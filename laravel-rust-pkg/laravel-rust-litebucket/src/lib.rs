@@ -856,9 +856,10 @@ impl ServiceProvider for LiteBucketServiceProvider {
             litebucket_vfs::register_default_vfs_with_defaults(self.builder.defaults);
             if !config.database.connections.contains_key(&config.database.default) {
                 let default_name = config.database.default.clone();
+                let prefix = default_prefix(None);
                 config.database.add_connection(
                     default_name,
-                    laravel::config::database::ConnectionConfig::new("sqlite://litebucket.sqlite?mode=rwc"),
+                    laravel::config::database::ConnectionConfig::new(database_url(&prefix)),
                 );
             }
             let write_lease_off = env
@@ -927,6 +928,8 @@ impl ServiceProvider for LiteBucketServiceProvider {
             .add::<SqliteCompact>()
             .add::<SqliteHistory>()
             .add::<SqlitePitr>()
+            .add::<SqliteRestore>()
+            .add::<SqliteRekey>()
             .add::<SqliteClone>()
             .add::<SqliteShred>();
     }
@@ -984,6 +987,16 @@ impl SqliteDoctor {
     }
 }
 
+fn resolve_tenant_key_id(cli_tid: Option<String>) -> Option<String> {
+    cli_tid
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("LITEBUCKET_TENANT_KEY_ID")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+}
+
 /// Print live S3/R2 lease status and LiteBucket LTX chain status.
 #[derive(clap::Parser)]
 #[command(name = "sqlite:status", about = "Show LiteBucket lease and LTX chain status")]
@@ -992,6 +1005,8 @@ pub struct SqliteStatus {
     pub prefix: Option<String>,
     #[arg(long)]
     pub lease_key: Option<String>,
+    #[arg(long)]
+    pub tenant_key_id: Option<String>,
 }
 
 #[laravel::console::command]
@@ -999,6 +1014,7 @@ impl SqliteStatus {
     async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
         let s3_cfg = S3Config::from_env().map_err(|e| laravel::Error::msg(e.to_string()))?;
         let prefix = default_prefix(self.prefix);
+        let tid = resolve_tenant_key_id(self.tenant_key_id);
         let lease_key = self
             .lease_key
             .or_else(|| std::env::var("LEASE_KEY").ok())
@@ -1009,7 +1025,9 @@ impl SqliteStatus {
         let lease_snap = lease.read().await.ok().flatten().map(|s| s.record);
 
         let vfs_stats = tokio::task::spawn_blocking(move || {
-            S3SqliteDb::open(s3_cfg, S3VfsOptions::new(&prefix)).map(|d| d.stats())
+            let mut opts = S3VfsOptions::new(&prefix);
+            opts.tenant_key_id = tid;
+            S3SqliteDb::open(s3_cfg, opts).map(|d| d.stats())
         })
         .await
         .ok()
@@ -1032,6 +1050,8 @@ impl SqliteStatus {
 pub struct SqliteVerify {
     #[arg(long)]
     pub prefix: Option<String>,
+    #[arg(long)]
+    pub tenant_key_id: Option<String>,
 }
 
 #[laravel::console::command]
@@ -1039,9 +1059,12 @@ impl SqliteVerify {
     async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
         let s3_cfg = S3Config::from_env().map_err(|e| laravel::Error::msg(e.to_string()))?;
         let prefix = default_prefix(self.prefix);
+        let tid = resolve_tenant_key_id(self.tenant_key_id);
 
         let report = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
-            let db = S3SqliteDb::open(s3_cfg, S3VfsOptions::new(&prefix)).map_err(|e| e.to_string())?;
+            let mut opts = S3VfsOptions::new(&prefix);
+            opts.tenant_key_id = tid;
+            let db = S3SqliteDb::open(s3_cfg, opts).map_err(|e| e.to_string())?;
             let check: String = db
                 .conn()
                 .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
@@ -1073,6 +1096,8 @@ pub struct SqliteCompact {
     pub prefix: Option<String>,
     #[arg(long, default_value_t = 32)]
     pub retain: u64,
+    #[arg(long)]
+    pub tenant_key_id: Option<String>,
 }
 
 #[laravel::console::command]
@@ -1081,10 +1106,12 @@ impl SqliteCompact {
         let s3_cfg = S3Config::from_env().map_err(|e| laravel::Error::msg(e.to_string()))?;
         let prefix = default_prefix(self.prefix);
         let retain = self.retain;
+        let tid = resolve_tenant_key_id(self.tenant_key_id);
 
         let report = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
             let mut opts = S3VfsOptions::new(&prefix);
             opts.retain_txids = retain;
+            opts.tenant_key_id = tid;
             let db = S3SqliteDb::open(s3_cfg, opts).map_err(|e| e.to_string())?;
             let r = db.compact_and_gc().map_err(|e| e.to_string())?;
             Ok(serde_json::to_value(r).unwrap())
@@ -1098,14 +1125,18 @@ impl SqliteCompact {
     }
 }
 
-/// Run a read-only point-in-time recovery (PITR) query pinned at a historical txid.
+/// Run a read-only point-in-time recovery (PITR) query pinned at a historical `--txid` or `--at` timestamp.
 #[derive(clap::Parser)]
-#[command(name = "sqlite:pitr", about = "Run a read-only time-travel query pinned to a historical txid")]
+#[command(name = "sqlite:pitr", about = "Run a read-only time-travel query pinned to a historical txid or timestamp")]
 pub struct SqlitePitr {
     #[arg(long)]
     pub prefix: Option<String>,
     #[arg(long)]
-    pub txid: u64,
+    pub txid: Option<u64>,
+    #[arg(long)]
+    pub at: Option<String>,
+    #[arg(long)]
+    pub tenant_key_id: Option<String>,
     #[arg(long, default_value = "SELECT COUNT(*) FROM sqlite_master")]
     pub sql: String,
 }
@@ -1115,12 +1146,28 @@ impl SqlitePitr {
     async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
         let s3_cfg = S3Config::from_env().map_err(|e| laravel::Error::msg(e.to_string()))?;
         let prefix = default_prefix(self.prefix);
-        let txid = self.txid;
+        let txid_opt = self.txid;
+        let at_opt = self.at;
+        let tid = resolve_tenant_key_id(self.tenant_key_id);
         let sql = self.sql;
 
         let res = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
+            let resolved_txid = match (txid_opt, at_opt) {
+                (Some(t), _) => t,
+                (None, Some(at)) => {
+                    let ts_ms = litebucket_vfs::parse_pitr_timestamp(&at, FencedLease::now_ms())?;
+                    let store: Arc<dyn BlockingObjectStore> =
+                        Arc::new(BlockingS3Client::new(s3_cfg.clone()).map_err(|e| e.to_string())?);
+                    litebucket_vfs::resolve_txid_at_timestamp_with_store(store, &prefix, ts_ms)
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| format!("no transaction found at or before {at:?}"))?
+                        .txid
+                }
+                (None, None) => return Err("provide either --txid <N> or --at <timestamp|10m ago>".into()),
+            };
             let mut opts = S3VfsOptions::new(&prefix);
-            opts.pin_txid = Some(txid);
+            opts.pin_txid = Some(resolved_txid);
+            opts.tenant_key_id = tid;
             let db = S3SqliteDb::open(s3_cfg, opts).map_err(|e| e.to_string())?;
             let val: String = db
                 .conn()
@@ -1134,7 +1181,7 @@ impl SqlitePitr {
                 .map_err(|e| e.to_string())?;
             Ok(serde_json::json!({
                 "prefix": prefix,
-                "pin_txid": txid,
+                "pin_txid": resolved_txid,
                 "sql": sql,
                 "result": val,
             }))
@@ -1144,6 +1191,113 @@ impl SqlitePitr {
         .map_err(laravel::Error::msg)?;
 
         console.line(res.to_string());
+        Ok(0)
+    }
+}
+
+/// `sqlite:restore` — non-destructive in-place PITR rollback (appends historical state at `head + 1`).
+#[derive(clap::Parser)]
+#[command(name = "sqlite:restore", about = "Non-destructive in-place PITR restore to a historical --txid or --at timestamp")]
+pub struct SqliteRestore {
+    #[arg(long)]
+    pub prefix: Option<String>,
+    #[arg(long)]
+    pub txid: Option<u64>,
+    #[arg(long)]
+    pub at: Option<String>,
+    #[arg(long)]
+    pub tenant_key_id: Option<String>,
+}
+
+#[laravel::console::command]
+impl SqliteRestore {
+    async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
+        let s3_cfg = S3Config::from_env().map_err(|e| laravel::Error::msg(e.to_string()))?;
+        let prefix = default_prefix(self.prefix);
+        let txid_opt = self.txid;
+        let at_opt = self.at;
+        let tid = resolve_tenant_key_id(self.tenant_key_id);
+
+        let rep = tokio::task::spawn_blocking(move || -> Result<_, String> {
+            let store: Arc<dyn BlockingObjectStore> =
+                Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
+            let resolved_txid = match (txid_opt, at_opt) {
+                (Some(t), _) => t,
+                (None, Some(at)) => {
+                    let ts_ms = litebucket_vfs::parse_pitr_timestamp(&at, FencedLease::now_ms())?;
+                    litebucket_vfs::resolve_txid_at_timestamp_with_store(Arc::clone(&store), &prefix, ts_ms)
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| format!("no transaction found at or before {at:?}"))?
+                        .txid
+                }
+                (None, None) => return Err("provide either --txid <N> or --at <timestamp|10m ago>".into()),
+            };
+            let base_key = EncryptionKey::from_env()?;
+            let key = match (base_key, tid) {
+                (Some(k), Some(t)) => Some(k.derive_for_tenant(&t)?),
+                (Some(k), None) => Some(k),
+                (None, _) => None,
+            };
+            litebucket_vfs::restore_in_place_with_store(store, &prefix, resolved_txid, key)
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| laravel::Error::msg(e.to_string()))?
+        .map_err(laravel::Error::msg)?;
+        console.line(serde_json::to_string_pretty(&rep).unwrap_or_default());
+        Ok(0)
+    }
+}
+
+/// `sqlite:rekey` — zero-downtime AES-256-GCM key rotation (`LITEBUCKET_PREVIOUS_ENCRYPTION_KEY` -> `LITEBUCKET_ENCRYPTION_KEY`).
+#[derive(clap::Parser)]
+#[command(name = "sqlite:rekey", about = "Zero-downtime AES-256-GCM key rotation for a LiteBucket prefix")]
+pub struct SqliteRekey {
+    #[arg(long)]
+    pub prefix: Option<String>,
+    #[arg(long)]
+    pub tenant_key_id: Option<String>,
+}
+
+#[laravel::console::command]
+impl SqliteRekey {
+    async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
+        let s3_cfg = S3Config::from_env().map_err(|e| laravel::Error::msg(e.to_string()))?;
+        let prefix = default_prefix(self.prefix);
+        let tid = resolve_tenant_key_id(self.tenant_key_id);
+        let new_raw = std::env::var("LITEBUCKET_ENCRYPTION_KEY")
+            .or_else(|_| std::env::var("S3LTX_ENCRYPTION_KEY"))
+            .map_err(|_| laravel::Error::msg("LITEBUCKET_ENCRYPTION_KEY must be set"))?;
+        let prev_raw = std::env::var("LITEBUCKET_PREVIOUS_ENCRYPTION_KEY")
+            .or_else(|_| std::env::var("S3LTX_PREVIOUS_ENCRYPTION_KEY"))
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+
+        let rep = tokio::task::spawn_blocking(move || -> Result<_, String> {
+            let store: Arc<dyn BlockingObjectStore> =
+                Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
+            let base_new = EncryptionKey::parse(&new_raw)?;
+            let new_key = match &tid {
+                Some(t) => base_new.derive_for_tenant(t)?,
+                None => base_new,
+            };
+            let prev_key = match prev_raw {
+                Some(raw) => {
+                    let base_prev = EncryptionKey::parse(&raw)?;
+                    Some(match &tid {
+                        Some(t) => base_prev.derive_for_tenant(t)?,
+                        None => base_prev,
+                    })
+                }
+                None => None,
+            };
+            litebucket_vfs::rekey_prefix_with_store(store, &prefix, new_key, prev_key)
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| laravel::Error::msg(e.to_string()))?
+        .map_err(laravel::Error::msg)?;
+        console.line(serde_json::to_string_pretty(&rep).unwrap_or_default());
         Ok(0)
     }
 }
