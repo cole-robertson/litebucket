@@ -102,6 +102,11 @@ laravel::Application::configure()
 Never pass custom `?prefix=` query parameters in `sqlite://` URLs (`sqlx-sqlite 0.9` rejects unknown query parameters). Always use `database_url`, `database_url_strict`, `tenanted_database_url`, or `t.litebucket()`, which emit RFC 3986 matrix parameters inside the path:
 `sqlite://tenants/acme/main;prefix=tenants/acme/main;sync=batched;write_lease=1;tenant_key_id=acme?mode=rwc&vfs=litebucket`.
 
+### Migrating Many Tenant Databases on S3 / R2
+
+- **Lazy on first touch (default):** Dormant tenants are never downloaded on deploy; the first request opens and migrates that tenant under a per-tenant lock with S3 conditional-PUT fencing preventing multi-pod races.
+- **Eager rollout:** `cargo run -- tenant:migrate --all` discovers tenants via `s3_discover_tenants` and migrates sequentially within the `TENANT_MAX_OPEN` LRU memory cap. For 10,000+ tenants, fan out `MigrateTenantJob` across a queue and use expand-and-contract additive migrations for rolling deploys.
+
 ---
 
 ## 4. Encryption & Per-Tenant HKDF

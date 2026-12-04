@@ -476,6 +476,13 @@ async fn cmd_pitr(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Sen
         opts.pin_txid = Some(txid);
         opts.encryption_key = EncryptionKey::from_env()?;
         let db = S3SqliteDb::open(s3_cfg, opts).map_err(|e| e.to_string())?;
+        let _ = db
+            .conn()
+            .set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_ATTACHED, 0);
+        let _ = db
+            .conn()
+            .set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true);
+        let _ = db.conn().execute_batch("PRAGMA query_only = ON;");
         let val: String = db
             .conn()
             .query_row(&sql, [], |r| {
@@ -656,9 +663,86 @@ async fn cmd_forward(args: &[String]) -> Result<u8, Box<dyn std::error::Error + 
         local_upstream: upstream.trim_end_matches('/').to_string(),
         my_advertise: advertise.map(|s| s.trim_end_matches('/').to_string()),
         http: reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(30))
             .build()?,
     };
+
+    fn is_hop_by_hop_hdr(name: &str) -> bool {
+        matches!(
+            name.to_ascii_lowercase().as_str(),
+            "connection"
+                | "keep-alive"
+                | "proxy-authenticate"
+                | "proxy-authorization"
+                | "te"
+                | "trailer"
+                | "trailers"
+                | "transfer-encoding"
+                | "upgrade"
+        )
+    }
+
+    fn is_safe_peer_url(raw: &str) -> bool {
+        let Ok(parsed) = reqwest::Url::parse(raw.trim()) else {
+            return false;
+        };
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return false;
+        }
+        if !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+        {
+            return false;
+        }
+        let Some(host) = parsed.host_str() else {
+            return false;
+        };
+        let host_lc = host.to_ascii_lowercase();
+        if matches!(
+            host_lc.as_str(),
+            "169.254.169.254"
+                | "metadata.google.internal"
+                | "metadata"
+                | "100.100.100.200"
+                | "fd00:ec2::254"
+                | "[fd00:ec2::254]"
+        ) {
+            return false;
+        }
+        if let Ok(ip) = host
+            .trim_matches(|c| c == '[' || c == ']')
+            .parse::<std::net::IpAddr>()
+        {
+            match ip {
+                std::net::IpAddr::V4(v4) if v4.is_link_local() => return false,
+                std::net::IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) == 0xfe80 => return false,
+                _ => {}
+            }
+        }
+        if let Ok(allow) = std::env::var("LITEBUCKET_ALLOWED_PEERS") {
+            let entries: Vec<&str> = allow
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !entries.is_empty() {
+                let host_port = match parsed.port() {
+                    Some(p) => format!("{host_lc}:{p}"),
+                    None => host_lc.clone(),
+                };
+                if !entries.iter().any(|e| {
+                    let elc = e.to_ascii_lowercase();
+                    elc == host_lc || elc == host_port
+                }) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
 
     async fn handle(State(st): State<FwdState>, req: Request<Body>) -> Response<Body> {
         let method = req.method().clone();
@@ -667,6 +751,12 @@ async fn cmd_forward(args: &[String]) -> Result<u8, Box<dyn std::error::Error + 
             .path_and_query()
             .map(|pq| pq.as_str().to_string())
             .unwrap_or_else(|| "/".to_string());
+        if !path_q.starts_with('/') || path_q.starts_with("//") {
+            return Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .body(Body::from("invalid request path"))
+                .unwrap();
+        }
         let is_write = !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
         let already_forwarded = req.headers().contains_key("x-litebucket-forwarded");
 
@@ -680,7 +770,10 @@ async fn cmd_forward(args: &[String]) -> Result<u8, Box<dyn std::error::Error + 
                     if expires > now_ms {
                         if let Some(addr) = v.get("owner_addr").and_then(|x| x.as_str()) {
                             let peer = addr.trim_end_matches('/');
-                            if !peer.is_empty() && st.my_advertise.as_deref() != Some(peer) {
+                            if !peer.is_empty()
+                                && st.my_advertise.as_deref() != Some(peer)
+                                && is_safe_peer_url(peer)
+                            {
                                 target_base = peer.to_string();
                                 forwarded_to_peer = true;
                             }
@@ -691,7 +784,7 @@ async fn cmd_forward(args: &[String]) -> Result<u8, Box<dyn std::error::Error + 
         }
 
         let headers_in = req.headers().clone();
-        let body_bytes = match axum::body::to_bytes(req.into_body(), 16 * 1024 * 1024).await {
+        let body_bytes = match axum::body::to_bytes(req.into_body(), 8 * 1024 * 1024).await {
             Ok(b) => b,
             Err(_) => {
                 return Response::builder()
@@ -706,9 +799,9 @@ async fn cmd_forward(args: &[String]) -> Result<u8, Box<dyn std::error::Error + 
             let mut rb = st.http.request(method.clone(), url);
             for (k, v) in headers_in.iter() {
                 // Preserve original `Host` header so TrustHosts / HostAuthorization checks pass!
-                if k.as_str().eq_ignore_ascii_case("content-length")
-                    || k.as_str().eq_ignore_ascii_case("connection")
-                    || k.as_str().eq_ignore_ascii_case("transfer-encoding")
+                if is_hop_by_hop_hdr(k.as_str())
+                    || k.as_str().eq_ignore_ascii_case("content-length")
+                    || k.as_str().eq_ignore_ascii_case("x-litebucket-forwarded")
                 {
                     continue;
                 }
@@ -727,17 +820,19 @@ async fn cmd_forward(args: &[String]) -> Result<u8, Box<dyn std::error::Error + 
                 match send_to(&st.local_upstream, false).await {
                     Ok(r) => r,
                     Err(e) => {
+                        tracing::warn!(error = %e, "litebucket forward local fallback failed");
                         return Response::builder()
                             .status(StatusCode::BAD_GATEWAY)
-                            .body(Body::from(format!("upstream error: {e}")))
+                            .body(Body::from("upstream bad gateway"))
                             .unwrap();
                     }
                 }
             }
             Err(e) => {
+                tracing::warn!(error = %e, "litebucket forward upstream request failed");
                 return Response::builder()
                     .status(StatusCode::BAD_GATEWAY)
-                    .body(Body::from(format!("upstream error: {e}")))
+                    .body(Body::from("upstream bad gateway"))
                     .unwrap();
             }
         };
@@ -745,6 +840,9 @@ async fn cmd_forward(args: &[String]) -> Result<u8, Box<dyn std::error::Error + 
         let status = resp.status();
         let mut out_builder = Response::builder().status(status);
         for (k, v) in resp.headers().iter() {
+            if is_hop_by_hop_hdr(k.as_str()) || k.as_str().eq_ignore_ascii_case("content-length") {
+                continue;
+            }
             if let (Ok(hn), Ok(hv)) = (
                 HeaderName::from_bytes(k.as_str().as_bytes()),
                 HeaderValue::from_bytes(v.as_bytes()),
@@ -1365,7 +1463,13 @@ async fn cmd_sql(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
             opts.pin_txid = Some(pin);
         }
         let db = S3SqliteDb::open(s3_cfg, opts).map_err(|e| e.to_string())?;
-        if !rw && pin_txid.is_none() {
+        if !rw {
+            let _ = db
+                .conn()
+                .set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_ATTACHED, 0);
+            let _ = db
+                .conn()
+                .set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true);
             let _ = db.conn().execute_batch("PRAGMA query_only = ON;");
         }
         let mut stmt = db.conn().prepare(&sql).map_err(|e| e.to_string())?;
@@ -1651,7 +1755,11 @@ async fn cmd_serve_metrics(args: &[String]) -> Result<u8, Box<dyn std::error::Er
                                 Arc::new(BlockingS3Client::new((*s3_cfg).clone()).map_err(|e| e.to_string())?);
                             let r = inspect_prefix_with_store(client, &prefix)
                                 .map_err(|e| e.to_string())?;
-                            let p = prefix.replace('"', "\\\"");
+                            let p = prefix
+                                .replace('\\', "\\\\")
+                                .replace('"', "\\\"")
+                                .replace('\n', "\\n")
+                                .replace('\r', "");
                             Ok(format!(
                                 "# TYPE litebucket_bucket_head_txid gauge\n\
                                  litebucket_bucket_head_txid{{prefix=\"{p}\"}} {}\n\
@@ -1682,8 +1790,20 @@ async fn cmd_serve_metrics(args: &[String]) -> Result<u8, Box<dyn std::error::Er
                         .await;
                         match res {
                             Ok(Ok(body)) => (axum::http::StatusCode::OK, body),
-                            Ok(Err(e)) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e),
-                            Err(e) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+                            Ok(Err(e)) => {
+                                tracing::warn!(error = %e, "litebucket metrics scrape failed");
+                                (
+                                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                    "metrics scrape failed\n".to_string(),
+                                )
+                            }
+                            Err(e) => {
+                                tracing::warn!(error = %e, "litebucket metrics task join failed");
+                                (
+                                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                    "metrics scrape failed\n".to_string(),
+                                )
+                            }
                         }
                     }
                 }

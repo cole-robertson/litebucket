@@ -1,0 +1,21 @@
+[package]
+name = "litebucket-sim"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "litebucket-sim"
+path = "src/main.rs"
+
+[dependencies]
+bytes.workspace = true
+hex.workspace = true
+parking_lot.workspace = true
+rusqlite.workspace = true
+litebucket-cas = { path = "../litebucket-cas" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+litebucket-vfs = { path = "../litebucket-vfs" }
+tracing.workspace = true
+tracing-subscriber.workspace = true

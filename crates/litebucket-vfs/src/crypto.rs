@@ -54,6 +54,14 @@ pub fn sanitize_tenant_id(raw: &str) -> Result<String, String> {
     Ok(lowered)
 }
 
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, aligned mutable reference to a `u8`.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Pure-Rust HMAC-SHA256 (RFC 2104) using `sha2::Sha256`.
 fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     const BLOCK_SIZE: usize = 64;
@@ -80,16 +88,21 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     outer.update(inner_hash);
     let mut out = [0u8; 32];
     out.copy_from_slice(&outer.finalize());
+    zeroize_bytes(&mut k_block);
+    zeroize_bytes(&mut ipad);
+    zeroize_bytes(&mut opad);
     out
 }
 
 /// RFC 5869 HKDF-SHA256 Extract + Expand (32-byte output key material).
 fn hkdf_sha256_32(salt: &[u8], ikm: &[u8], info: &[u8]) -> [u8; 32] {
-    let prk = hmac_sha256(salt, ikm);
+    let mut prk = hmac_sha256(salt, ikm);
     let mut t1_input = Vec::with_capacity(info.len() + 1);
     t1_input.extend_from_slice(info);
     t1_input.push(0x01);
-    hmac_sha256(&prk, &t1_input)
+    let out = hmac_sha256(&prk, &t1_input);
+    zeroize_bytes(&mut prk);
+    out
 }
 
 /// RFC 2898 PBKDF2-HMAC-SHA256 (32-byte derived key, single block `INT(1)`).
@@ -105,6 +118,7 @@ fn pbkdf2_hmac_sha256_32(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 
             *o ^= *b;
         }
     }
+    zeroize_bytes(&mut u);
     out
 }
 
@@ -122,6 +136,15 @@ pub struct EncryptionKey {
     cipher: Arc<Aes256Gcm>,
     previous_bytes: Option<[u8; 32]>,
     previous_cipher: Option<Arc<Aes256Gcm>>,
+}
+
+impl Drop for EncryptionKey {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.raw_bytes);
+        if let Some(ref mut prev) = self.previous_bytes {
+            zeroize_bytes(prev);
+        }
+    }
 }
 
 impl std::fmt::Debug for EncryptionKey {
@@ -144,7 +167,7 @@ impl EncryptionKey {
     /// Attach a previous key for zero-downtime key rotation (fallback on decrypt only).
     pub fn with_previous(mut self, previous: EncryptionKey) -> Self {
         self.previous_bytes = Some(previous.raw_bytes);
-        self.previous_cipher = Some(previous.cipher);
+        self.previous_cipher = Some(previous.cipher.clone());
         self
     }
 
@@ -305,6 +328,45 @@ impl EncryptionKey {
         Err(format!(
             "AES-256-GCM page decryption/authentication failed (txid={txid}, pgno={pgno}) — wrong key or tampered object"
         ))
+    }
+
+    /// Encrypt arbitrary bytes with AES-256-GCM bound to caller-supplied AAD (used by the L2
+    /// on-disk page cache so plaintext SQLite pages never touch disk when encryption is enabled).
+    pub(crate) fn encrypt_aead(&self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, String> {
+        let mut out = Vec::with_capacity(plaintext.len() + AES_GCM_OVERHEAD);
+        let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+        out.extend_from_slice(nonce.as_slice());
+        let start = out.len();
+        out.extend_from_slice(plaintext);
+        let tag = self
+            .cipher
+            .encrypt_in_place_detached(&nonce, aad, &mut out[start..])
+            .map_err(|_| "AES-256-GCM encryption failed".to_string())?;
+        out.extend_from_slice(tag.as_slice());
+        Ok(out)
+    }
+
+    /// Decrypt and authenticate bytes produced by [`Self::encrypt_aead`].
+    pub(crate) fn decrypt_aead(
+        &self,
+        aad: &[u8],
+        ciphertext_with_nonce_and_tag: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        if ciphertext_with_nonce_and_tag.len() < AES_GCM_OVERHEAD {
+            return Err("AES-256-GCM ciphertext too short".into());
+        }
+        let nonce = Nonce::from_slice(&ciphertext_with_nonce_and_tag[..AES_GCM_NONCE_LEN]);
+        let msg = &ciphertext_with_nonce_and_tag[AES_GCM_NONCE_LEN..];
+        let payload = Payload { msg, aad };
+        if let Ok(pt) = self.cipher.decrypt(nonce, payload) {
+            return Ok(pt);
+        }
+        if let Some(ref prev) = self.previous_cipher {
+            if let Ok(pt) = prev.decrypt(nonce, Payload { msg, aad }) {
+                return Ok(pt);
+            }
+        }
+        Err("AES-256-GCM authentication failed".into())
     }
 }
 

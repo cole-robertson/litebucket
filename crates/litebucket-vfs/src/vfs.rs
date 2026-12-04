@@ -162,6 +162,10 @@ pub struct S3VfsOptions {
     /// Optional client-side AES-256-GCM encryption key (encrypts every 4 KB page slot individually
     /// before upload so S3/R2 never sees plaintext while preserving random-access HTTP Range GETs).
     pub encryption_key: Option<EncryptionKey>,
+    /// Explicitly allow reading unencrypted LTX/snapshot pages when `encryption_key` is set.
+    /// Defaults to `false` (fail-closed against S3 encryption-downgrade / plaintext injection
+    /// attacks); enabled only during one-time plaintext -> encrypted `rekey` migration.
+    pub allow_plaintext_read: bool,
     /// Optional tenant identifier for RFC 5869 HKDF-SHA256 per-tenant key derivation:
     /// when set alongside `encryption_key`, derives a cryptographically isolated 256-bit key
     /// unique to this tenant (`EncryptionKey::derive_for_tenant`).
@@ -223,6 +227,7 @@ impl S3VfsOptions {
             retain_txids: 32,
             retain_duration_secs: 0,
             encryption_key: None,
+            allow_plaintext_read: false,
             tenant_key_id: None,
             advertise_addr: None,
             disk_cache_dir: None,
@@ -267,6 +272,7 @@ struct DbInner {
     retain_duration_secs: u64,
     snapshot_chunk_pages: u32,
     encryption_key: Option<EncryptionKey>,
+    allow_plaintext_read: bool,
     advertise_addr: Option<String>,
     known_owner_id: Option<String>,
     known_owner_addr: Option<String>,
@@ -284,6 +290,7 @@ struct DbInner {
     current_txid: u64,
     commit_pages: u32,
     page_index: PageIndex,
+    object_tags: HashMap<Arc<str>, u64>,
     cache: LruPageCache,
     disk_cache: Option<Arc<Mutex<DiskPageCache>>>,
     /// Pages modified inside the CURRENT uncommitted SQLite transaction (visible ONLY to `writer_owner`;
@@ -373,6 +380,15 @@ impl DbInner {
         self.dirty_pages.set_page_size(self.page_size);
         self.commit_pages = hdr.commit_pages;
         self.current_txid = hdr.max_txid;
+        // Mix payload CRC64 + timestamp into the per-object L2 cache tag so shredding & recreating
+        // a tenant (or `push --force`) at the same `ltx/0000000000000001.ltx` key can NEVER
+        // resurrect stale pages from a persistent L2 disk cache!
+        let tag = hdr.payload_crc64 ^ (hdr.timestamp_ms as u64);
+        self.object_tags.insert(Arc::from(key), tag);
+        if self.object_tags.len() > 4096 {
+            self.object_tags.clear();
+            self.object_tags.insert(Arc::from(key), tag);
+        }
         for (slot, &pgno) in pgnos.iter().enumerate() {
             let (start, _end) = hdr.page_byte_range(slot);
             self.page_index.insert_overlay(
@@ -702,8 +718,9 @@ impl DbInner {
             return Ok(cached.to_vec());
         }
         if let Some(loc) = self.page_index.get(pgno) {
+            let loc_l2_key = l2_tagged_key(&loc.key, &self.object_tags);
             if let Some(ref l2) = self.disk_cache {
-                if let Some(page) = l2.lock().get(&loc.key, loc.start) {
+                if let Some(page) = l2.lock().get(&loc_l2_key, loc.start) {
                     self.cache.insert(pgno, page.clone());
                     return Ok(page);
                 }
@@ -768,7 +785,7 @@ impl DbInner {
                         break;
                     }
                     if let Some(ref l2) = l2_peek {
-                        if l2.contains(&next_loc.key, next_loc.start) {
+                        if l2.contains(&loc_l2_key, next_loc.start) {
                             break;
                         }
                     }
@@ -793,9 +810,11 @@ impl DbInner {
                                 &new_loc,
                                 pgno,
                                 self.encryption_key.as_ref(),
+                                self.allow_plaintext_read,
                             )?;
                             if let Some(ref l2) = self.disk_cache {
-                                l2.lock().insert(&new_loc.key, new_loc.start, &page);
+                                let new_l2_key = l2_tagged_key(&new_loc.key, &self.object_tags);
+                                l2.lock().insert(&new_l2_key, new_loc.start, &page);
                             }
                             self.cache.insert(pgno, page.clone());
                             return Ok(page);
@@ -822,9 +841,10 @@ impl DbInner {
                     &loc,
                     b_pgno,
                     self.encryption_key.as_ref(),
+                    self.allow_plaintext_read,
                 )?;
                 if let Some(ref mut l2) = l2_guard {
-                    l2.insert(&loc.key, b_start, &page);
+                    l2.insert(&loc_l2_key, b_start, &page);
                 }
                 if idx == 0 {
                     target_page = page;
@@ -926,6 +946,7 @@ impl DbInner {
             let chunk_pages = self.snapshot_chunk_pages;
             let encryption_key = self.encryption_key.clone();
             let index_snap = self.page_index.clone();
+            let object_tags_snap = self.object_tags.clone();
             let disk_cache = self.disk_cache.clone();
             let db_weak = self.self_weak.clone();
             let flag = Arc::clone(&self.compacting_in_flight);
@@ -952,6 +973,7 @@ impl DbInner {
                         chunk_pages,
                         encryption_key.as_ref(),
                         &index_snap,
+                        &object_tags_snap,
                         disk_cache.as_ref(),
                         Some(&db_weak),
                     ) {
@@ -1000,6 +1022,7 @@ impl DbInner {
             self.snapshot_chunk_pages,
             self.encryption_key.as_ref(),
             &self.page_index,
+            &self.object_tags,
             self.disk_cache.as_ref(),
             None,
         )?;
@@ -1175,12 +1198,21 @@ impl DbInner {
     }
 }
 
+fn l2_tagged_key(key: &str, tags: &HashMap<Arc<str>, u64>) -> String {
+    if let Some(&tag) = tags.get(key) {
+        format!("{key}#{tag:016x}")
+    } else {
+        key.to_string()
+    }
+}
+
 fn decode_stored_page(
     raw: &[u8],
     page_size: usize,
     loc: &PageLocation,
     pgno: u32,
     encryption_key: Option<&EncryptionKey>,
+    allow_plaintext_read: bool,
 ) -> Result<Vec<u8>, VfsError> {
     if loc.encrypted {
         let key = encryption_key.ok_or_else(|| {
@@ -1192,6 +1224,11 @@ fn decode_stored_page(
             .decrypt_page(loc.txid, pgno, page_size as u32, loc.is_snapshot, raw)
             .map_err(|e| VfsError::Ltx(LtxError::Crypto(e)))?;
         Ok(plain)
+    } else if encryption_key.is_some() && !allow_plaintext_read {
+        Err(VfsError::Ltx(LtxError::Crypto(format!(
+            "refusing to read unencrypted page (txid={}, pgno={pgno}) while LITEBUCKET_ENCRYPTION_KEY is configured — possible encryption downgrade",
+            loc.txid
+        ))))
     } else {
         let mut v = vec![0u8; page_size];
         let take = raw.len().min(page_size);
@@ -1400,6 +1437,7 @@ fn build_chunked_manifest_and_upload(
     chunk_pages: u32,
     encryption_key: Option<&EncryptionKey>,
     index: &PageIndex,
+    object_tags: &HashMap<Arc<str>, u64>,
     disk_cache: Option<&Arc<Mutex<DiskPageCache>>>,
     mut dirty_override: Option<&mut DirtyPageBuffer>,
 ) -> Result<SnapshotManifest, VfsError> {
@@ -1474,7 +1512,8 @@ fn build_chunked_manifest_and_upload(
                     continue;
                 }
                 if let Some(loc) = index.get(pg) {
-                    if let Some(p) = l2_g.get(&loc.key, loc.start) {
+                    let l2_k = l2_tagged_key(&loc.key, object_tags);
+                    if let Some(p) = l2_g.get(&l2_k, loc.start) {
                         chunk_pages_vec[(pg - start_pg) as usize] = Some(p);
                         have_pages.insert(pg);
                     }
@@ -1494,7 +1533,8 @@ fn build_chunked_manifest_and_upload(
                 } else {
                     &[]
                 };
-                let page = decode_stored_page(raw, page_size, &sample_loc, pgno, encryption_key)?;
+                let page =
+                    decode_stored_page(raw, page_size, &sample_loc, pgno, encryption_key, false)?;
                 chunk_pages_vec[(pgno - start_pg) as usize] = Some(page);
             }
         }
@@ -1607,10 +1647,12 @@ fn build_chunked_manifest_and_upload(
 
 /// Spawn a non-blocking background thread that streams contiguous 256 KB runs of a newly opened
 /// database into the L2 ephemeral-SSD cache right after boot (zero DbInner Mutex contention!).
+#[allow(clippy::too_many_arguments)]
 fn spawn_l2_prefetcher(
     s3: Arc<dyn BlockingObjectStore>,
     disk_cache: Arc<Mutex<DiskPageCache>>,
     index: PageIndex,
+    object_tags: HashMap<Arc<str>, u64>,
     commit_pages: u32,
     page_size: usize,
     prefetch_bytes: usize,
@@ -1629,6 +1671,7 @@ fn spawn_l2_prefetcher(
                 let Ok(bytes) = s3.get_range(&key, start, end) else {
                     break;
                 };
+                let l2_k = l2_tagged_key(&key, &object_tags);
                 let mut l2 = disk_cache.lock();
                 for (idx, &(pgno, p_start)) in entries.iter().enumerate() {
                     let off = idx * slot_len;
@@ -1639,8 +1682,9 @@ fn spawn_l2_prefetcher(
                             &sample_loc,
                             pgno,
                             encryption_key.as_ref(),
+                            false,
                         ) {
-                            l2.insert(&key, p_start, &plain);
+                            l2.insert(&l2_k, p_start, &plain);
                         }
                     }
                 }
@@ -1660,6 +1704,7 @@ fn compact_and_gc_detached(
     chunk_pages: u32,
     encryption_key: Option<&EncryptionKey>,
     index: &PageIndex,
+    object_tags: &HashMap<Arc<str>, u64>,
     disk_cache: Option<&Arc<Mutex<DiskPageCache>>>,
     db_weak: Option<&Weak<Mutex<DbInner>>>,
 ) -> Result<CompactGcReport, VfsError> {
@@ -1672,6 +1717,7 @@ fn compact_and_gc_detached(
         chunk_pages,
         encryption_key,
         index,
+        object_tags,
         disk_cache,
         None,
     )?;
@@ -2163,14 +2209,32 @@ pub fn pull_sqlite_file_with_store_opts(
                 .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
         }
     }
-    let tmp_path = out_path.with_extension("sqlite3.tmp");
+    let tmp_path = out_path.with_extension(format!("sqlite3.tmp.{}", uuid::Uuid::new_v4()));
+    struct UnlinkOnDrop(PathBuf, bool);
+    impl Drop for UnlinkOnDrop {
+        fn drop(&mut self) {
+            if self.1 {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+    }
+    let mut tmp_guard = UnlinkOnDrop(tmp_path.clone(), true);
     let (txid, page_size, commit_pages, bytes_written) = {
         let mut g = db.state.inner.lock();
         let cp = g.commit_pages;
         let ps = g.page_size;
         let tx = g.current_txid;
-        let out_file = std::fs::File::create(&tmp_path)
-            .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+        let out_file = {
+            let mut oo = std::fs::OpenOptions::new();
+            oo.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                oo.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            }
+            oo.open(&tmp_path)
+                .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?
+        };
         let mut writer = BufWriter::with_capacity(256 * 1024, out_file);
         let mut written = 0u64;
         for pgno in 1..=cp {
@@ -2188,6 +2252,7 @@ pub fn pull_sqlite_file_with_store_opts(
 
     std::fs::rename(&tmp_path, out_path)
         .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+    tmp_guard.1 = false;
 
     let verify_conn = Connection::open(out_path)?;
     let check: String = verify_conn.query_row("PRAGMA integrity_check;", [], |r| r.get(0))?;
@@ -2281,6 +2346,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         let enc_key = g.encryption_key.clone();
         let disk_cache = g.disk_cache.clone();
         let index_snap = g.page_index.clone();
+        let object_tags_snap = g.object_tags.clone();
         let mkey = g.manifest_key();
         let ltx_key = g.ltx_key(next_txid);
         let corrupt_chunk_crc = g.mutant_hooks.corrupt_chunk_commit_manifest_crc;
@@ -2300,6 +2366,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
             chunk_pages,
             enc_key.as_ref(),
             &index_snap,
+            &object_tags_snap,
             disk_cache.as_ref(),
             Some(&mut dirty_buf),
         ) {
@@ -2492,12 +2559,15 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         let mut g = inner.lock();
         match verified_res {
             Ok(()) => {
+                let tag = hdr.payload_crc64 ^ (hdr.timestamp_ms as u64);
+                g.object_tags.insert(Arc::from(key.as_str()), tag);
+                let l2_k = format!("{key}#{tag:016x}");
                 let l2_arc = g.disk_cache.clone();
                 let mut l2_guard = l2_arc.as_ref().map(|d| d.lock());
                 for (slot, (pgno, page_bytes)) in dirty.into_iter().enumerate() {
                     let (start, _end) = hdr.page_byte_range(slot);
                     if let Some(ref mut l2) = l2_guard {
-                        l2.insert(&key, start, &page_bytes);
+                        l2.insert(&l2_k, start, &page_bytes);
                     }
                     g.page_index.insert_overlay(
                         pgno,
@@ -2803,12 +2873,15 @@ fn flush_staged_unlocked_impl(
         Ok(()) => {
             let flushed = std::mem::take(&mut g.flushing_pages);
             g.flushing_commit_pages = None;
+            let tag = hdr.payload_crc64 ^ (hdr.timestamp_ms as u64);
+            g.object_tags.insert(Arc::from(key.as_str()), tag);
+            let l2_k = format!("{key}#{tag:016x}");
             let l2_arc = g.disk_cache.clone();
             let mut l2_guard = l2_arc.as_ref().map(|d| d.lock());
             for (slot, (pgno, page_bytes)) in flushed.into_iter().enumerate() {
                 let (start, _end) = hdr.page_byte_range(slot);
                 if let Some(ref mut l2) = l2_guard {
-                    l2.insert(&key, start, &page_bytes);
+                    l2.insert(&l2_k, start, &page_bytes);
                 }
                 g.page_index.insert_overlay(
                     pgno,
@@ -3809,6 +3882,7 @@ impl S3SqliteDb {
             retain_duration_secs: opts.retain_duration_secs,
             snapshot_chunk_pages: opts.snapshot_chunk_pages.max(1),
             encryption_key: effective_key,
+            allow_plaintext_read: opts.allow_plaintext_read,
             advertise_addr: opts.advertise_addr.clone(),
             known_owner_id: None,
             known_owner_addr: None,
@@ -3826,6 +3900,7 @@ impl S3SqliteDb {
             current_txid: 0,
             commit_pages: 0,
             page_index: PageIndex::new(DEFAULT_PAGE_SIZE),
+            object_tags: HashMap::new(),
             cache: LruPageCache::new(opts.cache_pages),
             disk_cache: None,
             dirty_pages: {
@@ -3872,18 +3947,25 @@ impl S3SqliteDb {
 
         // Open L2 DiskPageCache AFTER `load_initial_index()` so it uses the database's actual
         // `page_size` (e.g. 8192 or 16384) rather than assuming 4096!
+        // When `encryption_key` is configured, every L2 slot is AES-256-GCM encrypted on disk.
         let disk_cache = if opts.disk_cache_bytes > 0 {
             let dir = disk_cache_dir_opt
                 .unwrap_or_else(|| std::env::temp_dir().join("litebucket-cache"));
             let res = if opts.disk_cache_persistent {
-                DiskPageCache::open_persistent(
+                DiskPageCache::open_persistent_with_key(
                     &dir,
                     &opts.prefix,
                     inner.page_size,
                     opts.disk_cache_bytes,
+                    inner.encryption_key.clone(),
                 )
             } else {
-                DiskPageCache::open(&dir, inner.page_size, opts.disk_cache_bytes)
+                DiskPageCache::open_with_key(
+                    &dir,
+                    inner.page_size,
+                    opts.disk_cache_bytes,
+                    inner.encryption_key.clone(),
+                )
             };
             res.ok().map(|c| Arc::new(Mutex::new(c)))
         } else {
@@ -3897,6 +3979,7 @@ impl S3SqliteDb {
                     Arc::clone(&s3),
                     Arc::clone(l2),
                     inner.page_index.clone(),
+                    inner.object_tags.clone(),
                     inner.commit_pages,
                     inner.page_size,
                     opts.prefetch_bytes,
@@ -4084,6 +4167,7 @@ impl S3SqliteDb {
             g.snapshot_chunk_pages,
             g.encryption_key.as_ref(),
             &g.page_index,
+            &g.object_tags,
             g.disk_cache.as_ref(),
             None,
         )
@@ -5041,7 +5125,10 @@ pub fn alloc_raw_vfs() -> *mut ffi::sqlite3_vfs {
     Box::into_raw(vfs)
 }
 
-unsafe fn parse_uri_params(z_name: *const c_char, flags: c_int) -> (String, HashMap<String, String>) {
+unsafe fn parse_uri_params(
+    z_name: *const c_char,
+    flags: c_int,
+) -> Result<(String, HashMap<String, String>), VfsError> {
     let mut params = HashMap::new();
     let first = unsafe { CStr::from_ptr(z_name) };
     let first_str = first.to_string_lossy().to_string();
@@ -5059,45 +5146,89 @@ unsafe fn parse_uri_params(z_name: *const c_char, flags: c_int) -> (String, Hash
             let v_cstr = unsafe { CStr::from_ptr(ptr_cur) };
             let v = v_cstr.to_string_lossy().to_string();
             ptr_cur = unsafe { ptr_cur.add(v_cstr.to_bytes_with_nul().len()) };
-            params.insert(k, v);
+            if params.insert(k.clone(), v).is_some() {
+                return Err(VfsError::S3(S3Error::Config(format!(
+                    "duplicate LiteBucket URI parameter `{k}` rejected"
+                ))));
+            }
         }
     }
 
     // Support RFC 3986 matrix parameters inside the path (`prefix;k1=v1;k2=v2`) so SQLite drivers
     // like `sqlx-sqlite` (which reject unknown `?query` parameters) pass LiteBucket options cleanly!
+    // Reject duplicate keys to prevent percent-decoded matrix-parameter injection (`%3Bkey=...`).
     if let Some((path, matrix)) = first_str.split_once(';') {
         for pair in matrix.split(';') {
+            if pair.is_empty() {
+                continue;
+            }
             if let Some((k, v)) = pair.split_once('=') {
-                params.entry(k.to_string()).or_insert_with(|| v.to_string());
+                if params.insert(k.to_string(), v.to_string()).is_some() {
+                    return Err(VfsError::S3(S3Error::Config(format!(
+                        "duplicate LiteBucket matrix parameter `{k}` rejected"
+                    ))));
+                }
             }
         }
-        return (path.to_string(), params);
+        return Ok((path.to_string(), params));
     }
 
     // Fallback if caller passed literal `prefix?k=v` without SQLITE_OPEN_URI
     if let Some((path, qs)) = first_str.split_once('?') {
         for pair in qs.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
             if let Some((k, v)) = pair.split_once('=') {
-                params.entry(k.to_string()).or_insert_with(|| v.to_string());
+                if params.insert(k.to_string(), v.to_string()).is_some() {
+                    return Err(VfsError::S3(S3Error::Config(format!(
+                        "duplicate LiteBucket query parameter `{k}` rejected"
+                    ))));
+                }
             }
         }
-        return (path.to_string(), params);
+        return Ok((path.to_string(), params));
     }
 
-    (first_str, params)
+    Ok((first_str, params))
+}
+
+fn uri_config_override_allowed() -> bool {
+    std::env::var("LITEBUCKET_ALLOW_URI_CONFIG_OVERRIDE")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
 }
 
 fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Result<S3DbState, VfsError> {
     let mut s3_cfg = S3Config::from_env()?;
+    let allow_override = uri_config_override_allowed();
     if let Some(ep) = params.get("endpoint") {
+        if !allow_override {
+            return Err(VfsError::S3(S3Error::Config(
+                "URI override of `endpoint` is forbidden by default (set LITEBUCKET_ALLOW_URI_CONFIG_OVERRIDE=1 to opt in)".into(),
+            )));
+        }
         s3_cfg.endpoint = ep.clone();
     }
     if let Some(b) = params.get("bucket") {
+        if !allow_override {
+            return Err(VfsError::S3(S3Error::Config(
+                "URI override of `bucket` is forbidden by default (set LITEBUCKET_ALLOW_URI_CONFIG_OVERRIDE=1 to opt in)".into(),
+            )));
+        }
         s3_cfg.bucket = b.clone();
     }
 
     let normalize_prefix = |raw: &str| -> Result<String, VfsError> {
-        if raw.contains('\0') || raw.contains('\\') || raw.contains('?') || raw.contains('#') {
+        if raw.contains('\0')
+            || raw.contains('\\')
+            || raw.contains('?')
+            || raw.contains('#')
+            || raw.contains(';')
+            || raw.contains('&')
+            || raw.contains('%')
+            || raw.chars().any(|c| c.is_control())
+        {
             return Err(VfsError::S3(S3Error::Config(format!(
                 "invalid LiteBucket prefix {:?}: forbidden character",
                 raw
@@ -5258,6 +5389,7 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         }
     }
 
+    let s3_bucket = s3_cfg.bucket.clone();
     let client = Arc::new(BlockingS3Client::new(s3_cfg)?);
 
     let disk_cache_mb = params
@@ -5278,15 +5410,19 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false)
         });
-    let disk_cache_dir_opt = params
-        .get("disk_cache_dir")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var("LITEBUCKET_DISK_CACHE_DIR")
-                .or_else(|_| std::env::var("S3LTX_DISK_CACHE_DIR"))
-                .ok()
-                .map(PathBuf::from)
-        });
+    let disk_cache_dir_opt = if let Some(d) = params.get("disk_cache_dir") {
+        if !allow_override {
+            return Err(VfsError::S3(S3Error::Config(
+                "URI override of `disk_cache_dir` is forbidden by default (configure LITEBUCKET_DISK_CACHE_DIR in env instead)".into(),
+            )));
+        }
+        Some(PathBuf::from(d))
+    } else {
+        std::env::var("LITEBUCKET_DISK_CACHE_DIR")
+            .or_else(|_| std::env::var("S3LTX_DISK_CACHE_DIR"))
+            .ok()
+            .map(PathBuf::from)
+    };
     let readahead_pages = params
         .get("readahead")
         .and_then(|s| s.parse::<usize>().ok())
@@ -5371,15 +5507,19 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         (Some(k), None) => Some(k),
         (None, _) => None,
     };
-    let advertise_addr = params
-        .get("advertise_addr")
-        .cloned()
-        .or_else(|| {
-            std::env::var("LITEBUCKET_ADVERTISE_ADDR")
-                .or_else(|_| std::env::var("LITEBUCKET_NODE_ADDR"))
-                .ok()
-        })
-        .filter(|s| !s.trim().is_empty());
+    let advertise_addr = if let Some(a) = params.get("advertise_addr") {
+        if !allow_override {
+            return Err(VfsError::S3(S3Error::Config(
+                "URI override of `advertise_addr` is forbidden by default (configure LITEBUCKET_ADVERTISE_ADDR in env instead)".into(),
+            )));
+        }
+        Some(a.clone())
+    } else {
+        std::env::var("LITEBUCKET_ADVERTISE_ADDR")
+            .or_else(|_| std::env::var("LITEBUCKET_NODE_ADDR"))
+            .ok()
+    }
+    .filter(|s| !s.trim().is_empty());
 
     let snapshot_chunk_pages: u32 = params
         .get("chunk_pages")
@@ -5408,6 +5548,7 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         retain_duration_secs,
         snapshot_chunk_pages,
         encryption_key,
+        allow_plaintext_read: false,
         advertise_addr,
         known_owner_id: None,
         known_owner_addr: None,
@@ -5425,6 +5566,7 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         current_txid: 0,
         commit_pages: 0,
         page_index: PageIndex::new(DEFAULT_PAGE_SIZE),
+        object_tags: HashMap::new(),
         cache: LruPageCache::new(cache_pages),
         disk_cache: None,
         dirty_pages: DirtyPageBuffer::new(DEFAULT_PAGE_SIZE, dirty_spill_pages),
@@ -5482,18 +5624,26 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
 
     // Open L2 DiskPageCache AFTER `load_initial_index()` so it uses the database's actual
     // `page_size` (e.g. 8192 or 16384) rather than assuming 4096!
+    // Scope persistent cache filename by `bucket:prefix` and encrypt slots when encryption is set.
     let disk_cache = if disk_cache_mb > 0 {
         let dir = disk_cache_dir_opt
             .unwrap_or_else(|| std::env::temp_dir().join("litebucket-cache"));
+        let persist_cache_name = format!("{s3_bucket}:{}", inner.prefix);
         let res = if disk_cache_persistent {
-            DiskPageCache::open_persistent(
+            DiskPageCache::open_persistent_with_key(
                 &dir,
-                &inner.prefix,
+                &persist_cache_name,
                 inner.page_size,
                 disk_cache_mb.saturating_mul(1024 * 1024),
+                inner.encryption_key.clone(),
             )
         } else {
-            DiskPageCache::open(&dir, inner.page_size, disk_cache_mb.saturating_mul(1024 * 1024))
+            DiskPageCache::open_with_key(
+                &dir,
+                inner.page_size,
+                disk_cache_mb.saturating_mul(1024 * 1024),
+                inner.encryption_key.clone(),
+            )
         };
         res.ok().map(|c| Arc::new(Mutex::new(c)))
     } else {
@@ -5507,6 +5657,7 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
                 Arc::clone(&s3_store),
                 Arc::clone(l2),
                 inner.page_index.clone(),
+                inner.object_tags.clone(),
                 inner.commit_pages,
                 inner.page_size,
                 prefetch_mb.saturating_mul(1024 * 1024),
@@ -5556,7 +5707,13 @@ unsafe extern "C" fn vfs_open(
             return ffi::SQLITE_OK;
         }
         // Dynamic URI open (used by sqlx / Laravel Rust / Rails / Python / Ruby / sqlite3 CLI!)
-        let (path, params) = unsafe { parse_uri_params(z_name, flags) };
+        let (path, params) = match unsafe { parse_uri_params(z_name, flags) } {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                warn!(error = %e, "litebucket VFS rejected malformed URI parameters");
+                return ffi::SQLITE_CANTOPEN;
+            }
+        };
         if path.is_empty() || path == ":memory:" {
             // Allow `:memory:` / anonymous temp main DBs even when s3ltx is the default VFS!
             let f = unsafe { &mut *(file as *mut MemFile) };
@@ -5645,14 +5802,12 @@ unsafe extern "C" fn vfs_randomness(
     n_byte: c_int,
     z_out: *mut c_char,
 ) -> c_int {
-    let slice = unsafe { std::slice::from_raw_parts_mut(z_out as *mut u8, n_byte as usize) };
-    let mut seed = Utc::now().timestamp_nanos_opt().unwrap_or(1) as u64;
-    for b in slice.iter_mut() {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        *b = seed as u8;
+    if n_byte <= 0 || z_out.is_null() {
+        return 0;
     }
+    let slice = unsafe { std::slice::from_raw_parts_mut(z_out as *mut u8, n_byte as usize) };
+    use aes_gcm::aead::rand_core::RngCore;
+    aes_gcm::aead::OsRng.fill_bytes(slice);
     n_byte
 }
 
@@ -6227,5 +6382,46 @@ mod tests {
         let cold = S3SqliteDb::open_with_store(store.clone(), S3VfsOptions::new("pipelined-flush")).unwrap();
         let cnt: i64 = cold.conn().query_row("SELECT COUNT(*) FROM ev", [], |r| r.get(0)).unwrap();
         assert_eq!(cnt, 11);
+    }
+
+    #[test]
+    fn security_regressions_encryption_downgrade_and_uri_override_blocked() {
+        let key = EncryptionKey::from_bytes([0x5Au8; 32]);
+        let plain_page = vec![0xAAu8; 4096];
+        let loc = PageLocation {
+            key: Arc::from("tenants/acme/main/ltx/0000000000000001.ltx"),
+            start: 68,
+            end: 68 + 4095,
+            encrypted: false,
+            txid: 1,
+            is_snapshot: false,
+        };
+
+        // 1. Encryption downgrade attack: unencrypted page MUST fail closed when key is set!
+        let err = decode_stored_page(&plain_page, 4096, &loc, 1, Some(&key), false).unwrap_err();
+        assert!(
+            err.to_string().contains("downgrade") || err.to_string().contains("unencrypted"),
+            "expected downgrade rejection, got: {err}"
+        );
+
+        // Explicit plaintext migration flag (`allow_plaintext_read = true`) permits one-time rekey.
+        assert_eq!(
+            decode_stored_page(&plain_page, 4096, &loc, 1, Some(&key), true).unwrap(),
+            plain_page
+        );
+
+        // 2. Duplicate matrix params (`%3Bprefix=...` decoded by SQLite) must be rejected.
+        let dup_uri = std::ffi::CString::new("tenants/acme;prefix=evil;prefix=tenants/acme").unwrap();
+        let parsed = unsafe { parse_uri_params(dup_uri.as_ptr(), 0) };
+        assert!(parsed.is_err(), "duplicate matrix parameter must be rejected");
+
+        // 3. S3Config Debug output must redact secret_key and session_token.
+        let mut cfg = S3Config::local_dev();
+        cfg.secret_key = "SUPER_SECRET_DO_NOT_LOG".into();
+        cfg.session_token = Some("SESSION_TOKEN_DO_NOT_LOG".into());
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("SUPER_SECRET_DO_NOT_LOG"));
+        assert!(!dbg.contains("SESSION_TOKEN_DO_NOT_LOG"));
+        assert!(dbg.contains("[REDACTED]"));
     }
 }

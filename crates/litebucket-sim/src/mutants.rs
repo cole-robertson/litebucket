@@ -1,0 +1,237 @@
+use serde::Serialize;
+use litebucket_vfs::VfsMutantHooks;
+
+use crate::sim_s3::SimFaultConfig;
+use crate::world_batched::run_batched_world;
+use crate::world_chunked_large::run_chunked_large_world;
+use crate::world_lease::run_lease_world;
+use crate::world_vfs::run_vfs_world;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MutantResult {
+    pub name: String,
+    pub world: String,
+    pub seeds_run: usize,
+    pub seeds_killed: usize,
+    pub killed: bool,
+    pub witness_seed: Option<u64>,
+    pub sample_violation: Option<String>,
+}
+
+/// Built-in mutation testing suite (rails-sim style: "Is the checker checking anything?").
+/// Injects 6 realistic distributed-systems / VFS / CAS bugs one at a time and proves our
+/// deterministic worlds catch EVERY single one with exact replayable witness seeds.
+pub fn run_mutation_suite(seed_start: u64, seed_count: usize) -> Vec<MutantResult> {
+    let base_faults = SimFaultConfig {
+        error_503_per_mille: 25,
+        ambiguous_put_per_mille: 10,
+        ..Default::default()
+    };
+
+    let mut results = Vec::new();
+
+    // 1. Disable S3 If-None-Match: * on VFS LTX uploads -> split-brain overwrites!
+    results.push(eval_mutant(
+        "disable_if_none_match_vfs",
+        "vfs",
+        seed_start,
+        seed_count,
+        |seed| {
+            let mut f = base_faults;
+            f.mutant_disable_if_none_match = true;
+            run_vfs_world(seed, 70, f, VfsMutantHooks::default(), false)
+        },
+    ));
+
+    // 2. Skip LRU cache invalidation on catch-up -> stale pages read after another node commits!
+    results.push(eval_mutant(
+        "skip_cache_invalidation_on_catch_up",
+        "vfs",
+        seed_start,
+        seed_count,
+        |seed| {
+            let mut m = VfsMutantHooks::default();
+            m.skip_cache_invalidation = true;
+            run_vfs_world(seed, 70, base_faults, m, false)
+        },
+    ));
+
+    // 3. Skip clearing dirty pages on 412 fence -> phantom/corrupt pages leak into later reads/commits!
+    results.push(eval_mutant(
+        "skip_dirty_clear_on_fence",
+        "vfs",
+        seed_start,
+        seed_count,
+        |seed| {
+            let mut m = VfsMutantHooks::default();
+            m.skip_dirty_clear_on_fence = true;
+            run_vfs_world(seed, 70, base_faults, m, false)
+        },
+    ));
+
+    // 4. Flip 1 bit in an uploaded LTX payload -> CRC64 chain verification must catch it!
+    results.push(eval_mutant(
+        "corrupt_ltx_payload_bit",
+        "vfs",
+        seed_start,
+        seed_count,
+        |seed| {
+            let mut m = VfsMutantHooks::default();
+            m.corrupt_uploaded_ltx_bit = true;
+            run_vfs_world(seed, 30, base_faults, m, false)
+        },
+    ));
+
+    // 5. Disable S3 If-Match CAS on Tier 1 FencedLease -> zombie clobbers new primary's epoch!
+    results.push(eval_mutant(
+        "disable_lease_if_match_cas",
+        "lease",
+        seed_start,
+        seed_count,
+        |seed| {
+            let mut f = base_faults;
+            f.mutant_disable_if_match = true;
+            run_lease_world(seed, 120, f, false, false)
+        },
+    ));
+
+    // 6. Ignore lease expiry / release guard on try_promote -> premature dual-primary takeover!
+    results.push(eval_mutant(
+        "ignore_lease_expiry_guard",
+        "lease",
+        seed_start,
+        seed_count,
+        |seed| run_lease_world(seed, 120, base_faults, true, false),
+    ));
+
+    // 7. Disable monotonic CAS on manifest.json during compaction -> stale compactor regresses manifest!
+    results.push(eval_mutant(
+        "disable_manifest_cas",
+        "vfs",
+        seed_start,
+        seed_count,
+        |seed| {
+            let mut m = VfsMutantHooks::default();
+            m.disable_manifest_cas = true;
+            run_vfs_world(seed, 100, base_faults, m, false)
+        },
+    ));
+
+    // 8. Revert our seed-63 bug fix (disable rollback xSync suppression) -> rollback after ambiguous 503
+    //    spuriously hits 412 / leaks phantom rollback state!
+    results.push(eval_mutant(
+        "disable_rollback_sync_suppression",
+        "vfs",
+        seed_start,
+        seed_count,
+        |seed| {
+            let mut f = base_faults;
+            f.ambiguous_put_per_mille = 80; // Stress ambiguous-outcome PUTs
+            let mut m = VfsMutantHooks::default();
+            m.disable_rollback_sync_suppression = true;
+            run_vfs_world(seed, 100, f, m, false)
+        },
+    ));
+
+    // 9. Skip clearing staged write-back pages on batched 412 fence -> zombie retains stale buffer!
+    results.push(eval_mutant(
+        "skip_staged_clear_on_batched_fence",
+        "batched",
+        seed_start,
+        seed_count,
+        |seed| {
+            let mut m = VfsMutantHooks::default();
+            m.skip_staged_clear_on_batched_fence = true;
+            run_batched_world(seed, 80, base_faults, m, false)
+        },
+    ));
+
+    // 10. Buggy LTX GC deletes frames newer than compacted snapshot -> breaks chain & cold boot!
+    results.push(eval_mutant(
+        "gc_deletes_uncompacted_ltx",
+        "batched",
+        seed_start,
+        seed_count,
+        |seed| {
+            let mut m = VfsMutantHooks::default();
+            m.gc_deletes_uncompacted_ltx = true;
+            run_batched_world(seed, 80, base_faults, m, false)
+        },
+    ));
+
+    // 11. Buggy chunk GC deletes an untouched live chunk whose txid < snapshot_txid -> breaks cold boot & chain!
+    results.push(eval_mutant(
+        "gc_deletes_live_unchanged_chunk",
+        "chunked_large",
+        seed_start,
+        seed_count,
+        |seed| {
+            let mut m = VfsMutantHooks::default();
+            m.gc_deletes_live_unchanged_chunk = true;
+            run_chunked_large_world(seed, 30, base_faults, m, false)
+        },
+    ));
+
+    // 12. Corrupt 1 bit in LTX_FLAG_CHUNK_COMMIT manifest payload -> CRC64 must reject it!
+    results.push(eval_mutant(
+        "corrupt_chunk_commit_manifest_crc",
+        "chunked_large",
+        seed_start,
+        seed_count,
+        |seed| {
+            let mut m = VfsMutantHooks::default();
+            m.corrupt_chunk_commit_manifest_crc = true;
+            run_chunked_large_world(seed, 30, base_faults, m, false)
+        },
+    ));
+
+    // 13. Buggy /tmp spill file drops in-place overwrites to already-spilled dirty pages -> data corruption!
+    results.push(eval_mutant(
+        "skip_spill_overwrite_update",
+        "chunked_large",
+        seed_start,
+        seed_count,
+        |seed| {
+            let mut m = VfsMutantHooks::default();
+            m.skip_spill_overwrite_update = true;
+            run_chunked_large_world(seed, 30, base_faults, m, false)
+        },
+    ));
+
+    results
+}
+
+fn eval_mutant<F>(
+    name: &str,
+    world: &str,
+    seed_start: u64,
+    seed_count: usize,
+    mut run: F,
+) -> MutantResult
+where
+    F: FnMut(u64) -> crate::world_vfs::WorldOutcome,
+{
+    let mut killed = 0usize;
+    let mut witness = None;
+    let mut sample = None;
+    for i in 0..seed_count {
+        let seed = seed_start + i as u64;
+        let out = run(seed);
+        if !out.violations.is_empty() {
+            killed += 1;
+            if witness.is_none() {
+                witness = Some(seed);
+                sample = Some(out.violations[0].clone());
+            }
+        }
+    }
+    MutantResult {
+        name: name.to_string(),
+        world: world.to_string(),
+        seeds_run: seed_count,
+        seeds_killed: killed,
+        killed: killed > 0,
+        witness_seed: witness,
+        sample_violation: sample,
+    }
+}

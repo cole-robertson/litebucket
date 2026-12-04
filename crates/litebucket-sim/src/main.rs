@@ -1,0 +1,269 @@
+mod mutants;
+mod rng;
+mod sim_s3;
+mod world_batched;
+mod world_chunked_large;
+mod world_lease;
+mod world_multitenant;
+mod world_vfs;
+mod world_write_lease;
+
+use std::time::Instant;
+
+use litebucket_vfs::VfsMutantHooks;
+
+use crate::mutants::run_mutation_suite;
+use crate::sim_s3::SimFaultConfig;
+use crate::world_batched::run_batched_world;
+use crate::world_chunked_large::run_chunked_large_world;
+use crate::world_lease::run_lease_world;
+use crate::world_multitenant::run_multitenant_world;
+use crate::world_vfs::{WorldOutcome, run_vfs_world};
+use crate::world_write_lease::run_write_lease_world;
+
+fn usage() -> ! {
+    eprintln!(
+        "litebucket-sim — Deterministic Simulation Testing (DST) & Mutation Suite for LiteBucket
+
+Usage:
+  litebucket-sim run --world <vfs|lease|multitenant|batched|write_lease|all> [--seeds START..END] [--steps N] [--fault-503 PM] [--ambiguous-put PM]
+  litebucket-sim replay --world <vfs|lease|multitenant|batched|write_lease> --seed N [--steps N] [--trace]
+  litebucket-sim mutate [--seeds N]"
+    );
+    std::process::exit(2);
+}
+
+fn parse_seed_range(s: &str) -> (u64, u64) {
+    if let Some((a, b)) = s.split_once("..") {
+        let lo = a.parse::<u64>().unwrap_or(1);
+        let hi = b.parse::<u64>().unwrap_or(lo);
+        (lo, hi)
+    } else {
+        let n = s.parse::<u64>().unwrap_or(1);
+        (n, n)
+    }
+}
+
+fn run_one(world: &str, seed: u64, steps: usize, faults: SimFaultConfig, trace: bool) -> WorldOutcome {
+    match world {
+        "vfs" => run_vfs_world(seed, steps, faults, VfsMutantHooks::default(), trace),
+        "lease" => run_lease_world(seed, steps, faults, false, trace),
+        "multitenant" => run_multitenant_world(seed, steps, faults, VfsMutantHooks::default(), trace),
+        "batched" => run_batched_world(seed, steps, faults, VfsMutantHooks::default(), trace),
+        "write_lease" => run_write_lease_world(seed, steps, faults, VfsMutantHooks::default(), trace),
+        "chunked_large" => run_chunked_large_world(seed, steps, faults, VfsMutantHooks::default(), trace),
+        other => {
+            eprintln!("unknown world: {other}");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "error".into()),
+        )
+        .init();
+
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 {
+        usage();
+    }
+
+    match args[1].as_str() {
+        "run" => {
+            let mut world = "all".to_string();
+            let mut seed_range = (1u64, 50u64);
+            let mut steps = 80usize;
+            let mut fault_503 = 30u64;
+            let mut ambiguous_put = 15u64;
+
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--world" => {
+                        i += 1;
+                        world = args.get(i).cloned().unwrap_or_else(|| usage());
+                    }
+                    "--seeds" => {
+                        i += 1;
+                        seed_range = parse_seed_range(args.get(i).map(|s| s.as_str()).unwrap_or("1..50"));
+                    }
+                    "--steps" => {
+                        i += 1;
+                        steps = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(80);
+                    }
+                    "--fault-503" => {
+                        i += 1;
+                        fault_503 = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(30);
+                    }
+                    "--ambiguous-put" => {
+                        i += 1;
+                        ambiguous_put = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(15);
+                    }
+                    _ => usage(),
+                }
+                i += 1;
+            }
+
+            let faults = SimFaultConfig {
+                error_503_per_mille: fault_503,
+                ambiguous_put_per_mille: ambiguous_put,
+                ..Default::default()
+            };
+
+            let worlds: Vec<&str> = if world == "all" {
+                vec!["vfs", "lease", "multitenant", "batched", "write_lease", "chunked_large"]
+            } else {
+                vec![world.as_str()]
+            };
+
+            let mut any_failed = false;
+            for w in worlds {
+                let t0 = Instant::now();
+                let mut passed = 0usize;
+                let mut failed = 0usize;
+                let mut total_412 = 0u64;
+                let mut total_503 = 0u64;
+                let mut total_ambig = 0u64;
+                let mut first_fail: Option<WorldOutcome> = None;
+
+                for seed in seed_range.0..=seed_range.1 {
+                    let out = run_one(w, seed, steps, faults, false);
+                    total_412 += out.stats.get("s3_412s").and_then(|v| v.as_u64()).unwrap_or(0);
+                    total_503 += out.stats.get("injected_503s").and_then(|v| v.as_u64()).unwrap_or(0);
+                    total_ambig += out
+                        .stats
+                        .get("injected_ambiguous_puts")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    if out.violations.is_empty() {
+                        passed += 1;
+                    } else {
+                        failed += 1;
+                        any_failed = true;
+                        if first_fail.is_none() {
+                            first_fail = Some(out);
+                        }
+                    }
+                }
+
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "world": w,
+                        "seeds": format!("{}..={}", seed_range.0, seed_range.1),
+                        "steps_per_seed": steps,
+                        "passed": passed,
+                        "failed": failed,
+                        "elapsed_ms": t0.elapsed().as_millis(),
+                        "total_s3_412_fences": total_412,
+                        "total_injected_503s": total_503,
+                        "total_injected_ambiguous_puts": total_ambig,
+                    })
+                );
+                if let Some(fail) = first_fail {
+                    eprintln!("FIRST FAILURE in world={} seed={}:", fail.world, fail.seed);
+                    for v in &fail.violations {
+                        eprintln!("  - {v}");
+                    }
+                    eprintln!(
+                        "Replay with: ephemeral-sim replay --world {} --seed {} --steps {} --trace",
+                        fail.world, fail.seed, steps
+                    );
+                }
+            }
+            if any_failed {
+                std::process::exit(1);
+            }
+        }
+
+        "replay" => {
+            let mut world = "vfs".to_string();
+            let mut seed = 1u64;
+            let mut steps = 80usize;
+            let mut show_trace = false;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--world" => {
+                        i += 1;
+                        world = args.get(i).cloned().unwrap_or_else(|| usage());
+                    }
+                    "--seed" => {
+                        i += 1;
+                        seed = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(1);
+                    }
+                    "--steps" => {
+                        i += 1;
+                        steps = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(80);
+                    }
+                    "--trace" => show_trace = true,
+                    _ => usage(),
+                }
+                i += 1;
+            }
+            let faults = SimFaultConfig {
+                error_503_per_mille: 30,
+                ambiguous_put_per_mille: 15,
+                ..Default::default()
+            };
+            let run1 = run_one(&world, seed, steps, faults, show_trace);
+            let run2 = run_one(&world, seed, steps, faults, false);
+            let identical = run1.trace_digest == run2.trace_digest && run1.violations == run2.violations;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "world": world,
+                    "seed": seed,
+                    "identical": identical,
+                    "digest_run1": run1.trace_digest,
+                    "digest_run2": run2.trace_digest,
+                    "violations": run1.violations,
+                    "stats": run1.stats,
+                })
+            );
+            if show_trace {
+                for line in &run1.trace {
+                    println!("  {line}");
+                }
+            }
+            if !identical || !run1.violations.is_empty() {
+                std::process::exit(1);
+            }
+        }
+
+        "mutate" => {
+            let mut seed_count = 15usize;
+            let mut i = 2;
+            while i < args.len() {
+                if args[i] == "--seeds" {
+                    i += 1;
+                    seed_count = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(15);
+                }
+                i += 1;
+            }
+            let t0 = Instant::now();
+            let results = run_mutation_suite(1, seed_count);
+            let total = results.len();
+            let killed = results.iter().filter(|r| r.killed).count();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "mutants_total": total,
+                    "mutants_killed": killed,
+                    "elapsed_ms": t0.elapsed().as_millis(),
+                    "results": results,
+                }))
+                .unwrap()
+            );
+            if killed != total {
+                std::process::exit(1);
+            }
+        }
+
+        _ => usage(),
+    }
+}

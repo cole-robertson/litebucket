@@ -10,7 +10,7 @@ use thiserror::Error;
 
 use crate::sigv4::{sign_request, uri_encode};
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct S3Config {
     pub endpoint: String,
     pub bucket: String,
@@ -24,6 +24,26 @@ pub struct S3Config {
     pub connect_timeout_ms: u64,
     pub request_timeout_ms: u64,
     pub max_retries: u32,
+}
+
+impl std::fmt::Debug for S3Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3Config")
+            .field("endpoint", &self.endpoint)
+            .field("bucket", &self.bucket)
+            .field("region", &self.region)
+            .field("access_key", &self.access_key)
+            .field("secret_key", &"[REDACTED]")
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("force_path_style", &self.force_path_style)
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
+            .field("request_timeout_ms", &self.request_timeout_ms)
+            .field("max_retries", &self.max_retries)
+            .finish()
+    }
 }
 
 impl S3Config {
@@ -420,6 +440,7 @@ pub struct S3Client {
 impl S3Client {
     pub fn new(config: S3Config) -> Result<Self, S3Error> {
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .pool_max_idle_per_host(32)
             .connect_timeout(Duration::from_millis(config.connect_timeout_ms))
             .timeout(Duration::from_millis(config.request_timeout_ms))
@@ -1104,6 +1125,7 @@ pub struct BlockingS3Client {
 impl BlockingS3Client {
     pub fn new(config: S3Config) -> Result<Self, S3Error> {
         let http = reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .pool_max_idle_per_host(32)
             .connect_timeout(Duration::from_millis(config.connect_timeout_ms))
             .timeout(Duration::from_millis(config.request_timeout_ms))

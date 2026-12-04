@@ -123,9 +123,15 @@ fn validate_prefix_template(raw: &str) -> Result<String, String> {
         || raw.contains('#')
         || raw.contains('&')
         || raw.contains(';')
+        || raw.contains('%')
+        || raw.chars().any(|c| {
+            c.is_control()
+                || !(c.is_ascii_alphanumeric()
+                    || matches!(c, '/' | '-' | '_' | '.' | '{' | '}'))
+        })
     {
         return Err(format!(
-            "invalid LiteBucket prefix template {:?}: forbidden query, matrix, or control character",
+            "invalid LiteBucket prefix template {:?}: only [a-zA-Z0-9._/{{}}-] allowed (percent-encoding, query, matrix, and control characters are forbidden)",
             raw
         ));
     }
@@ -171,12 +177,8 @@ fn build_sqlx_litebucket_url(clean_prefix: &str, sync: &str, tenant_key_id: Opti
             matrix.push(format!("retain_hours={trimmed}"));
         }
     }
-    if let Ok(d) = std::env::var("LITEBUCKET_DISK_CACHE_DIR") {
-        let trimmed = d.trim();
-        if !trimmed.is_empty() {
-            matrix.push(format!("disk_cache_dir={}", percent_encode_query_value(trimmed)));
-        }
-    }
+    // Note: `LITEBUCKET_DISK_CACHE_DIR` is read directly from the process environment by
+    // `litebucket-vfs` (URI overrides of `disk_cache_dir` are rejected by default for safety).
     if std::env::var("LITEBUCKET_DISK_CACHE_PERSISTENT")
         .map(|v| is_truthy_env(&v))
         .unwrap_or(false)
@@ -307,12 +309,11 @@ pub fn s3_discover_tenants(
             let objs = store.list_prefix(&search).map_err(|e| e.to_string())?;
             let mut ids = BTreeSet::new();
             for obj in objs {
-                if let Some(rest) = obj.key.strip_prefix(&search) {
-                    if let Some(seg) = rest.split('/').next() {
-                        if let Ok(clean) = sanitize_tenant_id(seg) {
-                            ids.insert(clean);
-                        }
-                    }
+                if let Some(rest) = obj.key.strip_prefix(&search)
+                    && let Some(seg) = rest.split('/').next()
+                    && let Ok(clean) = sanitize_tenant_id(seg)
+                {
+                    ids.insert(clean);
                 }
             }
             Ok(ids.into_iter().collect())
@@ -468,12 +469,131 @@ static FORWARD_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLoc
 fn forward_http_client() -> &'static reqwest::Client {
     FORWARD_CLIENT.get_or_init(|| {
         reqwest::Client::builder()
+            // Never follow 3xx redirects server-side: prevents SSRF via app `Location` headers
+            // AND preserves `Set-Cookie` / `Location` on Laravel/Inertia POST-Redirect-GET flows!
+            .redirect(reqwest::redirect::Policy::none())
             .pool_max_idle_per_host(16)
             .connect_timeout(std::time::Duration::from_secs(3))
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .expect("reqwest forward client")
     })
+}
+
+fn validate_peer_base_url(raw: &str) -> Result<reqwest::Url, &'static str> {
+    let parsed = reqwest::Url::parse(raw.trim()).map_err(|_| "invalid peer URL")?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("peer URL must use http or https scheme");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("peer URL must not contain userinfo");
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("peer URL must not contain query or fragment");
+    }
+    let host = parsed.host_str().ok_or("peer URL missing host")?;
+    let host_lc = host.to_ascii_lowercase();
+    if host_lc == "169.254.169.254"
+        || host_lc == "metadata.google.internal"
+        || host_lc == "metadata"
+        || host_lc == "100.100.100.200"
+        || host_lc == "[fd00:ec2::254]"
+        || host_lc == "fd00:ec2::254"
+    {
+        return Err("peer URL targets blocked metadata host");
+    }
+    if let Ok(ip) = host
+        .trim_matches(|c| c == '[' || c == ']')
+        .parse::<std::net::IpAddr>()
+    {
+        match ip {
+            std::net::IpAddr::V4(v4) if v4.is_link_local() => {
+                return Err("peer URL targets link-local address");
+            }
+            std::net::IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) == 0xfe80 => {
+                return Err("peer URL targets link-local address");
+            }
+            _ => {}
+        }
+    }
+    if let Ok(allow) = std::env::var("LITEBUCKET_ALLOWED_PEERS") {
+        let entries: Vec<&str> = allow
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !entries.is_empty() {
+            let host_port = match parsed.port() {
+                Some(p) => format!("{host_lc}:{p}"),
+                None => host_lc.clone(),
+            };
+            let matched = entries.iter().any(|e| {
+                let e_lc = e.to_ascii_lowercase();
+                e_lc == host_lc || e_lc == host_port
+            });
+            if !matched {
+                return Err("peer URL host is not in LITEBUCKET_ALLOWED_PEERS");
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+fn forward_loop_token() -> Option<String> {
+    for key in [
+        "LITEBUCKET_FORWARD_SECRET",
+        "APP_KEY",
+        "LITEBUCKET_ENCRYPTION_KEY",
+    ] {
+        if let Ok(v) = std::env::var(key) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                // Non-reversible domain-separated token (FNV/SHA-style fold using standard library?
+                // Wait: derive a stable hex tag without exposing the raw secret in headers!).
+                use std::collections::hash_map::DefaultHasher;
+                use std::hash::{Hash, Hasher};
+                let mut h1 = DefaultHasher::new();
+                "litebucket-fwd-v1".hash(&mut h1);
+                trimmed.hash(&mut h1);
+                let mut h2 = DefaultHasher::new();
+                trimmed.hash(&mut h2);
+                "litebucket-fwd-v1-salt".hash(&mut h2);
+                return Some(format!("{:016x}{:016x}", h1.finish(), h2.finish()));
+            }
+        }
+    }
+    None
+}
+
+fn ct_eq_str(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_valid_forwarded_header(val: Option<&str>) -> bool {
+    let Some(v) = val else {
+        return false;
+    };
+    match forward_loop_token() {
+        Some(expected) => ct_eq_str(v.trim(), &expected),
+        None => v.trim() == "1",
+    }
+}
+
+fn forward_max_body_bytes() -> usize {
+    std::env::var("LITEBUCKET_FORWARD_MAX_BODY_BYTES")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(8 * 1024 * 1024)
 }
 
 fn is_mutating_method(m: &laravel::http::Method) -> bool {
@@ -502,7 +622,7 @@ fn is_hop_by_hop_header(name: &str) -> bool {
 }
 
 /// Forward an incoming Axum request over private LAN to the replica currently holding
-/// `write_lock.json`, tagging `X-LiteBucket-Forwarded: 1` to prevent forwarding loops.
+/// `write_lock.json`, tagging `X-LiteBucket-Forwarded` to prevent forwarding loops.
 pub async fn forward_to_write_owner(
     req: laravel::axum::extract::Request,
     owner_base_url: &str,
@@ -511,20 +631,46 @@ pub async fn forward_to_write_owner(
     use laravel::axum::response::IntoResponse;
     use laravel::http::{HeaderValue, StatusCode};
 
+    let base_url = match validate_peer_base_url(owner_base_url) {
+        Ok(u) => u,
+        Err(_) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                "litebucket write-forwarding rejected invalid peer address",
+            )
+                .into_response();
+        }
+    };
+
     let (parts, body) = req.into_parts();
     let path_and_query = parts
         .uri
         .path_and_query()
         .map(|pq| pq.as_str())
         .unwrap_or("/");
-    let target_url = format!("{}{}", owner_base_url.trim_end_matches('/'), path_and_query);
+    if !path_and_query.starts_with('/') || path_and_query.starts_with("//") {
+        return (StatusCode::BAD_REQUEST, "invalid request path").into_response();
+    }
+    let target_str = format!("{}{}", owner_base_url.trim_end_matches('/'), path_and_query);
+    let target_url = match reqwest::Url::parse(&target_str) {
+        Ok(u)
+            if u.scheme() == base_url.scheme()
+                && u.host_str() == base_url.host_str()
+                && u.port_or_known_default() == base_url.port_or_known_default() =>
+        {
+            u
+        }
+        _ => {
+            return (StatusCode::BAD_REQUEST, "invalid forwarded target URL").into_response();
+        }
+    };
 
-    let body_bytes = match laravel::axum::body::to_bytes(body, 64 * 1024 * 1024).await {
+    let body_bytes = match laravel::axum::body::to_bytes(body, forward_max_body_bytes()).await {
         Ok(b) => b,
-        Err(e) => {
+        Err(_) => {
             return (
-                StatusCode::BAD_REQUEST,
-                format!("litebucket forward failed reading body: {e}"),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request body exceeds litebucket forward limit",
             )
                 .into_response();
         }
@@ -535,26 +681,14 @@ pub async fn forward_to_write_owner(
         Err(_) => return StatusCode::METHOD_NOT_ALLOWED.into_response(),
     };
 
-    // Collect any extra headers named in `Connection: ...` per RFC 9110 §7.6.1
-    let mut connection_tokens: Vec<String> = Vec::new();
-    for v in parts.headers.get_all("connection") {
-        if let Ok(s) = v.to_str() {
-            for tok in s.split(',') {
-                let t = tok.trim().to_ascii_lowercase();
-                if !t.is_empty() {
-                    connection_tokens.push(t);
-                }
-            }
-        }
-    }
-
-    let mut out = forward_http_client().request(method, &target_url);
+    let mut out = forward_http_client().request(method, target_url);
     for (k, v) in &parts.headers {
         let name = k.as_str();
-        // Preserve original `Host` so upstream TrustHosts checks pass when forwarding over LAN!
+        // Strip ONLY static RFC 9110 hop-by-hop headers (never honor untrusted client `Connection`
+        // lists to strip proxy-injected headers like `X-Forwarded-For`, `X-Real-IP`, or `Host`!).
         if is_hop_by_hop_header(name)
             || name.eq_ignore_ascii_case("content-length")
-            || connection_tokens.iter().any(|t| name.eq_ignore_ascii_case(t))
+            || name.eq_ignore_ascii_case("x-litebucket-forwarded")
         {
             continue;
         }
@@ -562,7 +696,8 @@ pub async fn forward_to_write_owner(
             out = out.header(name, val);
         }
     }
-    out = out.header("x-litebucket-forwarded", "1");
+    let fwd_val = forward_loop_token().unwrap_or_else(|| "1".to_string());
+    out = out.header("x-litebucket-forwarded", fwd_val);
     if !body_bytes.is_empty() {
         out = out.body(body_bytes);
     }
@@ -571,24 +706,10 @@ pub async fn forward_to_write_owner(
         Ok(resp) => {
             let status = StatusCode::from_u16(resp.status().as_u16())
                 .unwrap_or(StatusCode::BAD_GATEWAY);
-            let mut resp_conn_tokens: Vec<String> = Vec::new();
-            for v in resp.headers().get_all("connection") {
-                if let Ok(s) = v.to_str() {
-                    for tok in s.split(',') {
-                        let t = tok.trim().to_ascii_lowercase();
-                        if !t.is_empty() {
-                            resp_conn_tokens.push(t);
-                        }
-                    }
-                }
-            }
             let mut builder = laravel::axum::response::Response::builder().status(status);
             for (k, v) in resp.headers() {
                 let name = k.as_str();
-                if is_hop_by_hop_header(name)
-                    || name.eq_ignore_ascii_case("content-length")
-                    || resp_conn_tokens.iter().any(|t| name.eq_ignore_ascii_case(t))
-                {
+                if is_hop_by_hop_header(name) || name.eq_ignore_ascii_case("content-length") {
                     continue;
                 }
                 if let Ok(hv) = HeaderValue::from_bytes(v.as_bytes()) {
@@ -649,15 +770,33 @@ impl laravel::http::Middleware for WriteForwardingMiddleware {
         next: laravel::http::Next,
     ) -> laravel::Result<laravel::http::Response> {
         if is_mutating_method(request.method())
-            && request.header("x-litebucket-forwarded").is_none()
+            && !is_valid_forwarded_header(request.header("x-litebucket-forwarded"))
         {
-            if let Some(owner_url) = write_owner_addr_for(self.prefix.as_deref()) {
-                if !owner_url.is_empty() {
-                    let http_req = request.into_http();
-                    return Ok(laravel::http::Response::from_http(
-                        forward_to_write_owner(http_req, &owner_url).await,
-                    ));
+            let active_prefix_owned: Option<String> = if self.prefix.is_some() {
+                self.prefix.clone()
+            } else {
+                #[cfg(feature = "tenanted")]
+                {
+                    laravel_tenanted::current().and_then(|tid| {
+                        let needle = format!("/{tid}/");
+                        all_open_dbs_stats()
+                            .into_iter()
+                            .find(|s| s.prefix.contains(&needle) || s.prefix.ends_with(&format!("/{tid}")))
+                            .map(|s| s.prefix)
+                    })
                 }
+                #[cfg(not(feature = "tenanted"))]
+                {
+                    None
+                }
+            };
+            if let Some(owner_url) = write_owner_addr_for(active_prefix_owned.as_deref())
+                && !owner_url.is_empty()
+            {
+                let http_req = request.into_http();
+                return Ok(laravel::http::Response::from_http(
+                    forward_to_write_owner(http_req, &owner_url).await,
+                ));
             }
         }
         Ok(next.run(request).await)
@@ -687,12 +826,16 @@ pub async fn write_forwarding_middleware_with_resolver<F>(
 where
     F: FnOnce() -> Option<String>,
 {
-    if is_mutating_method(req.method()) && !req.headers().contains_key("x-litebucket-forwarded") {
-        if let Some(owner_url) = owner_resolver() {
-            if !owner_url.is_empty() {
-                return forward_to_write_owner(req, &owner_url).await;
-            }
-        }
+    let fwd_hdr = req
+        .headers()
+        .get("x-litebucket-forwarded")
+        .and_then(|v| v.to_str().ok());
+    if is_mutating_method(req.method())
+        && !is_valid_forwarded_header(fwd_hdr)
+        && let Some(owner_url) = owner_resolver()
+        && !owner_url.is_empty()
+    {
+        return forward_to_write_owner(req, &owner_url).await;
     }
     next.run(req).await
 }
@@ -987,28 +1130,27 @@ impl ServiceProvider for LiteBucketServiceProvider {
             } else {
                 "PRAGMA busy_timeout = 0"
             };
-            if let Some(conn) = config.database.connections.get_mut(&config.database.default) {
-                if is_sqlite_source(&conn.source) {
-                    for pragma in [busy_pragma, "PRAGMA foreign_keys = ON"] {
-                        conn.init_sql
-                            .push(laravel::db::sqlx::SqlSafeStr::into_sql_str(pragma));
-                    }
+            if let Some(conn) = config.database.connections.get_mut(&config.database.default)
+                && is_sqlite_source(&conn.source)
+            {
+                for pragma in [busy_pragma, "PRAGMA foreign_keys = ON"] {
+                    conn.init_sql
+                        .push(laravel::db::sqlx::SqlSafeStr::into_sql_str(pragma));
                 }
             }
-        } else if role != "standby" {
-            if let Some(conn) = config.database.connections.get_mut(&config.database.default) {
-                // Guard Tier-1 PRAGMAs strictly on SQLite URLs so Postgres/MySQL connections never fail!
-                if is_sqlite_source(&conn.source) {
-                    for pragma in [
-                        "PRAGMA journal_mode = WAL",
-                        "PRAGMA synchronous = NORMAL",
-                        "PRAGMA busy_timeout = 5000",
-                        "PRAGMA foreign_keys = ON",
-                    ] {
-                        conn.init_sql
-                            .push(laravel::db::sqlx::SqlSafeStr::into_sql_str(pragma));
-                    }
-                }
+        } else if role != "standby"
+            && let Some(conn) = config.database.connections.get_mut(&config.database.default)
+            && is_sqlite_source(&conn.source)
+        {
+            // Guard Tier-1 PRAGMAs strictly on SQLite URLs so Postgres/MySQL connections never fail!
+            for pragma in [
+                "PRAGMA journal_mode = WAL",
+                "PRAGMA synchronous = NORMAL",
+                "PRAGMA busy_timeout = 5000",
+                "PRAGMA foreign_keys = ON",
+            ] {
+                conn.init_sql
+                    .push(laravel::db::sqlx::SqlSafeStr::into_sql_str(pragma));
             }
         }
     }
@@ -1055,16 +1197,14 @@ impl ServiceProvider for LiteBucketServiceProvider {
                     std::sync::atomic::Ordering::SeqCst,
                 )
                 .is_ok()
-            {
-                if let Ok(mut sigterm) =
+                && let Ok(mut sigterm) =
                     tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                {
-                    tokio::spawn(async move {
-                        if sigterm.recv().await.is_some() {
-                            let _ = tokio::task::spawn_blocking(flush_all_open_dbs).await;
-                        }
-                    });
-                }
+            {
+                tokio::spawn(async move {
+                    if sigterm.recv().await.is_some() {
+                        let _ = tokio::task::spawn_blocking(flush_all_open_dbs).await;
+                    }
+                });
             }
         }
 
@@ -1275,6 +1415,16 @@ impl SqlitePitr {
             opts.pin_txid = Some(resolved_txid);
             opts.tenant_key_id = tid;
             let db = S3SqliteDb::open(s3_cfg, opts).map_err(|e| e.to_string())?;
+            // Lockdown PITR inspection query: prevent ATTACH DATABASE from reaching local DBs or
+            // other tenant prefixes and enforce SQLite defensive/read-only mode.
+            let _ = db
+                .conn()
+                .set_limit(litebucket_vfs::rusqlite::limits::Limit::SQLITE_LIMIT_ATTACHED, 0);
+            let _ = db.conn().set_db_config(
+                litebucket_vfs::rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE,
+                true,
+            );
+            let _ = db.conn().execute_batch("PRAGMA query_only = ON;");
             let val: String = db
                 .conn()
                 .query_row(&sql, [], |r| {
@@ -1689,6 +1839,20 @@ mod tests {
         assert!(validate_prefix_template("tenants/{tenant}?injected=1").is_err());
         assert!(validate_prefix_template("tenants/{tenant}&evil=1").is_err());
         assert!(validate_prefix_template("tenants/{tenant};evil=1").is_err());
+        assert!(validate_prefix_template("tenants/%3Bendpoint=https://evil.tld").is_err());
+        assert!(validate_prefix_template("tenants/%2E%2E/victim").is_err());
+    }
+
+    #[test]
+    fn peer_base_url_validation_blocks_ssrf_and_metadata() {
+        assert!(validate_peer_base_url("http://10.0.1.42:8080").is_ok());
+        assert!(validate_peer_base_url("https://pod-2.internal:8443").is_ok());
+        assert!(validate_peer_base_url("http://169.254.169.254").is_err());
+        assert!(validate_peer_base_url("http://169.254.169.254/latest/meta-data").is_err());
+        assert!(validate_peer_base_url("http://metadata.google.internal").is_err());
+        assert!(validate_peer_base_url("http://user:pass@10.0.1.42:8080").is_err());
+        assert!(validate_peer_base_url("file:///etc/passwd").is_err());
+        assert!(validate_peer_base_url("http://10.0.1.42:8080?foo=bar").is_err());
     }
 
     #[test]

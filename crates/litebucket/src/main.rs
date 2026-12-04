@@ -532,6 +532,20 @@ async fn proxy_handler(State(sup): State<Arc<ProxySupervisor>>, req: Request) ->
         Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     };
 
+    let is_hop_by_hop = |h: &str| {
+        matches!(
+            h.to_ascii_lowercase().as_str(),
+            "connection"
+                | "keep-alive"
+                | "proxy-authenticate"
+                | "proxy-authorization"
+                | "te"
+                | "trailer"
+                | "trailers"
+                | "transfer-encoding"
+                | "upgrade"
+        )
+    };
     let target_url = format!("http://{}{}", sup.cfg.upstream_addr, path_and_query);
     let mut upstream_resp = None;
     let mut last_err = None;
@@ -540,6 +554,7 @@ async fn proxy_handler(State(sup): State<Arc<ProxySupervisor>>, req: Request) ->
         for (name, val) in headers.iter() {
             if name.as_str().eq_ignore_ascii_case("host")
                 || name.as_str().eq_ignore_ascii_case("content-length")
+                || is_hop_by_hop(name.as_str())
             {
                 continue;
             }
@@ -562,7 +577,10 @@ async fn proxy_handler(State(sup): State<Arc<ProxySupervisor>>, req: Request) ->
     }
     let upstream_resp = match upstream_resp {
         Some(r) => r,
-        None => return (StatusCode::BAD_GATEWAY, format!("upstream error: {}", last_err.unwrap())).into_response(),
+        None => {
+            tracing::warn!(error = ?last_err, "litebucket-proxy upstream error");
+            return (StatusCode::BAD_GATEWAY, "upstream bad gateway").into_response();
+        }
     };
 
     let status = upstream_resp.status();
@@ -571,7 +589,7 @@ async fn proxy_handler(State(sup): State<Arc<ProxySupervisor>>, req: Request) ->
 
     let mut resp = Response::builder().status(status).body(Body::from(resp_bytes)).unwrap();
     for (k, v) in resp_headers.iter() {
-        if k.as_str().eq_ignore_ascii_case("transfer-encoding") {
+        if is_hop_by_hop(k.as_str()) || k.as_str().eq_ignore_ascii_case("content-length") {
             continue;
         }
         if let Ok(name) = HeaderName::from_bytes(k.as_str().as_bytes()) {

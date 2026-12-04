@@ -1,0 +1,284 @@
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+
+use bytes::Bytes;
+use parking_lot::Mutex;
+use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3MetricsSnapshot};
+use sha2::{Digest, Sha256};
+
+use crate::rng::SimRng;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SimFaultConfig {
+    /// Probability (out of 1000) of returning a transient S3 503 SlowDown on read/list/put.
+    pub error_503_per_mille: u64,
+    /// Probability (out of 1000) of an ambiguous-outcome PUT: S3 commits the object,
+    /// then drops the response so the caller gets HTTP 503!
+    pub ambiguous_put_per_mille: u64,
+    /// Mutant: disable `If-None-Match: *` enforcement (blindly overwrite).
+    pub mutant_disable_if_none_match: bool,
+    /// Mutant: disable `If-Match` enforcement (blindly overwrite).
+    pub mutant_disable_if_match: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SimS3Stats {
+    pub get_requests: u64,
+    pub range_requests: u64,
+    pub put_requests: u64,
+    pub precondition_failures: u64,
+    pub bytes_downloaded: u64,
+    pub bytes_uploaded: u64,
+    pub injected_503s: u64,
+    pub injected_ambiguous_puts: u64,
+    pub injected_partition_blocks: u64,
+}
+
+struct Inner {
+    objects: BTreeMap<String, (Vec<u8>, String)>,
+    partitioned_nodes: HashSet<String>,
+    faults: SimFaultConfig,
+    rng: SimRng,
+    stats: SimS3Stats,
+}
+
+/// Deterministic, fault-injecting in-memory S3/R2 object store shared by all simulated nodes.
+/// Supports strong S3 conditional writes (`If-None-Match: *`, `If-Match: <etag>`),
+/// exact HTTP Range reads, per-node network partitions, transient 503s, and ambiguous PUTs.
+pub struct SimulatedS3 {
+    inner: Mutex<Inner>,
+}
+
+impl SimulatedS3 {
+    pub fn new(seed: u64, faults: SimFaultConfig) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(Inner {
+                objects: BTreeMap::new(),
+                partitioned_nodes: HashSet::new(),
+                faults,
+                rng: SimRng::new(seed ^ 0x5333_F00D_CAFE_BEEF),
+                stats: SimS3Stats::default(),
+            }),
+        })
+    }
+
+    pub fn node_view(self: &Arc<Self>, node_id: impl Into<String>, fault_enabled: bool) -> Arc<NodeS3View> {
+        Arc::new(NodeS3View {
+            s3: Arc::clone(self),
+            node_id: node_id.into(),
+            fault_enabled,
+        })
+    }
+
+    /// Clean (fault-free) oracle view used by invariant checkers & cold-boot verifiers.
+    pub fn oracle_view(self: &Arc<Self>) -> Arc<NodeS3View> {
+        self.node_view("__oracle__", false)
+    }
+
+    pub fn set_partitioned(&self, node_id: &str, partitioned: bool) {
+        let mut g = self.inner.lock();
+        if partitioned {
+            g.partitioned_nodes.insert(node_id.to_string());
+        } else {
+            g.partitioned_nodes.remove(node_id);
+        }
+    }
+
+    pub fn clear_all_partitions(&self) {
+        self.inner.lock().partitioned_nodes.clear();
+    }
+
+    pub fn set_faults(&self, faults: SimFaultConfig) {
+        self.inner.lock().faults = faults;
+    }
+
+    pub fn stats(&self) -> SimS3Stats {
+        self.inner.lock().stats.clone()
+    }
+
+    #[allow(dead_code)]
+    pub fn object_count(&self) -> usize {
+        self.inner.lock().objects.len()
+    }
+
+    fn compute_etag(body: &[u8]) -> String {
+        let hash = Sha256::digest(body);
+        format!("\"{}\"", hex::encode(&hash[..16]))
+    }
+}
+
+pub struct NodeS3View {
+    s3: Arc<SimulatedS3>,
+    node_id: String,
+    fault_enabled: bool,
+}
+
+impl NodeS3View {
+    fn check_pre_fault(&self, g: &mut Inner, key: &str) -> Result<(), S3Error> {
+        if !self.fault_enabled {
+            return Ok(());
+        }
+        if g.partitioned_nodes.contains(&self.node_id) {
+            g.stats.injected_partition_blocks += 1;
+            return Err(S3Error::Status {
+                status: 599,
+                key: key.to_string(),
+                body: format!("network partition on {}", self.node_id),
+            });
+        }
+        if g.rng.chance(g.faults.error_503_per_mille, 1000) {
+            g.stats.injected_503s += 1;
+            return Err(S3Error::Status {
+                status: 503,
+                key: key.to_string(),
+                body: "injected S3 503 SlowDown".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    fn maybe_ambiguous_post_put(&self, g: &mut Inner, key: &str) -> Result<(), S3Error> {
+        if self.fault_enabled && g.rng.chance(g.faults.ambiguous_put_per_mille, 1000) {
+            g.stats.injected_ambiguous_puts += 1;
+            return Err(S3Error::Status {
+                status: 503,
+                key: key.to_string(),
+                body: "injected ambiguous-outcome PUT (committed in S3, response dropped)".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl BlockingObjectStore for NodeS3View {
+    fn ensure_bucket(&self) -> Result<(), S3Error> {
+        Ok(())
+    }
+
+    fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
+        let mut g = self.s3.inner.lock();
+        self.check_pre_fault(&mut g, key)?;
+        g.stats.get_requests += 1;
+        match g.objects.get(key) {
+            Some((body, etag)) => {
+                let b = Bytes::copy_from_slice(body);
+                let e = etag.clone();
+                g.stats.bytes_downloaded += b.len() as u64;
+                Ok(ObjectData { body: b, etag: e })
+            }
+            None => Err(S3Error::NotFound(key.to_string())),
+        }
+    }
+
+    fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Bytes, S3Error> {
+        let mut g = self.s3.inner.lock();
+        self.check_pre_fault(&mut g, key)?;
+        g.stats.range_requests += 1;
+        match g.objects.get(key) {
+            Some((body, _)) => {
+                let s = (start as usize).min(body.len());
+                let e = ((end_inclusive as usize) + 1).min(body.len());
+                let slice = if s <= e { &body[s..e] } else { &[] };
+                let b = Bytes::copy_from_slice(slice);
+                g.stats.bytes_downloaded += b.len() as u64;
+                Ok(b)
+            }
+            None => Err(S3Error::NotFound(key.to_string())),
+        }
+    }
+
+    fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+        let mut g = self.s3.inner.lock();
+        self.check_pre_fault(&mut g, key)?;
+        g.stats.put_requests += 1;
+        let len = body.len() as u64;
+        let etag = SimulatedS3::compute_etag(&body);
+        g.objects.insert(key.to_string(), (body, etag.clone()));
+        g.stats.bytes_uploaded += len;
+        self.maybe_ambiguous_post_put(&mut g, key)?;
+        Ok(etag)
+    }
+
+    fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+        let mut g = self.s3.inner.lock();
+        self.check_pre_fault(&mut g, key)?;
+        g.stats.put_requests += 1;
+        if !g.faults.mutant_disable_if_none_match && g.objects.contains_key(key) {
+            g.stats.precondition_failures += 1;
+            return Err(S3Error::PreconditionFailed(key.to_string()));
+        }
+        let len = body.len() as u64;
+        let etag = SimulatedS3::compute_etag(&body);
+        g.objects.insert(key.to_string(), (body, etag.clone()));
+        g.stats.bytes_uploaded += len;
+        self.maybe_ambiguous_post_put(&mut g, key)?;
+        Ok(etag)
+    }
+
+    fn put_if_match(&self, key: &str, body: Vec<u8>, expected_etag: &str) -> Result<String, S3Error> {
+        let mut g = self.s3.inner.lock();
+        self.check_pre_fault(&mut g, key)?;
+        g.stats.put_requests += 1;
+        if !g.faults.mutant_disable_if_match {
+            match g.objects.get(key) {
+                Some((_, cur_etag)) if cur_etag == expected_etag => {}
+                _ => {
+                    g.stats.precondition_failures += 1;
+                    return Err(S3Error::PreconditionFailed(key.to_string()));
+                }
+            }
+        }
+        let len = body.len() as u64;
+        let etag = SimulatedS3::compute_etag(&body);
+        g.objects.insert(key.to_string(), (body, etag.clone()));
+        g.stats.bytes_uploaded += len;
+        self.maybe_ambiguous_post_put(&mut g, key)?;
+        Ok(etag)
+    }
+
+    fn delete_object(&self, key: &str) -> Result<(), S3Error> {
+        let mut g = self.s3.inner.lock();
+        self.check_pre_fault(&mut g, key)?;
+        g.objects.remove(key);
+        Ok(())
+    }
+
+    fn list_prefix(&self, prefix: &str) -> Result<Vec<ListedObject>, S3Error> {
+        let mut g = self.s3.inner.lock();
+        self.check_pre_fault(&mut g, prefix)?;
+        let items = g
+            .objects
+            .range(prefix.to_string()..)
+            .take_while(|(k, _)| k.starts_with(prefix))
+            .map(|(k, (body, etag))| ListedObject {
+                key: k.clone(),
+                size: body.len() as u64,
+                etag: etag.clone(),
+            })
+            .collect();
+        Ok(items)
+    }
+
+    fn supports_parallel_io(&self) -> bool {
+        false
+    }
+
+    fn metrics_snapshot(&self) -> S3MetricsSnapshot {
+        let g = self.s3.inner.lock();
+        S3MetricsSnapshot {
+            bytes_downloaded: g.stats.bytes_downloaded,
+            bytes_uploaded: g.stats.bytes_uploaded,
+            get_requests: g.stats.get_requests,
+            range_requests: g.stats.range_requests,
+            put_requests: g.stats.put_requests,
+            delete_requests: 0,
+            retries: 0,
+            precondition_failures: g.stats.precondition_failures,
+        }
+    }
+
+    fn reset_metrics(&self) {
+        let mut g = self.s3.inner.lock();
+        g.stats = SimS3Stats::default();
+    }
+}

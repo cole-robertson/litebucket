@@ -92,40 +92,51 @@ impl LitestreamPaths {
 
     pub fn write_config(&self, s3: &S3Config) -> Result<(), LitestreamError> {
         std::fs::create_dir_all(&self.work_dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.work_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let yaml_str = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string());
         let mut dbs_yml = String::new();
         for spec in self.all_dbs() {
             ensure_parent(&spec.db_path)?;
             dbs_yml.push_str(&format!(
-                r#"  - path: "{db}"
-    monitor-interval: 100ms
-    replica:
-      type: s3
-      bucket: "{bucket}"
-      path: "{prefix}"
-      endpoint: "{endpoint}"
-      region: "{region}"
-      access-key-id: "{access_key}"
-      secret-access-key: "{secret_key}"
-      force-path-style: {force_path_style}
-      sync-interval: {sync_interval}
-"#,
-                db = spec.db_path.display(),
-                bucket = s3.bucket,
-                prefix = spec.replica_prefix,
-                endpoint = s3.endpoint,
-                region = s3.region,
-                access_key = s3.access_key,
-                secret_key = s3.secret_key,
+                "  - path: {db}\n    monitor-interval: 100ms\n    replica:\n      type: s3\n      bucket: {bucket}\n      path: {prefix}\n      endpoint: {endpoint}\n      region: {region}\n      access-key-id: {access_key}\n      secret-access-key: {secret_key}\n      force-path-style: {force_path_style}\n      sync-interval: {sync_interval}\n",
+                db = yaml_str(&spec.db_path.to_string_lossy()),
+                bucket = yaml_str(&s3.bucket),
+                prefix = yaml_str(&spec.replica_prefix),
+                endpoint = yaml_str(&s3.endpoint),
+                region = yaml_str(&s3.region),
+                access_key = yaml_str(&s3.access_key),
+                secret_key = yaml_str(&s3.secret_key),
                 force_path_style = s3.force_path_style,
-                sync_interval = self.sync_interval,
+                sync_interval = yaml_str(&self.sync_interval),
             ));
         }
         let yml = format!(
-            "socket:\n  enabled: true\n  path: \"{}\"\n\ndbs:\n{}",
-            self.socket_path.display(),
+            "socket:\n  enabled: true\n  path: {}\n\ndbs:\n{}",
+            yaml_str(&self.socket_path.to_string_lossy()),
             dbs_yml,
         );
-        std::fs::write(&self.config_path, yml)?;
+        {
+            use std::io::Write;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).write(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut file = opts.open(&self.config_path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+            }
+            file.write_all(yml.as_bytes())?;
+            file.sync_all()?;
+        }
         Ok(())
     }
 

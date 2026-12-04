@@ -1,0 +1,485 @@
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use litebucket_vfs::{S3SqliteDb, S3VfsOptions, SyncMode, VfsError, VfsMutantHooks};
+
+use crate::rng::{SimRng, TraceLog};
+use crate::sim_s3::{SimFaultConfig, SimulatedS3};
+use crate::world_vfs::WorldOutcome;
+
+const PREFIX: &str = "sim-batched";
+
+fn batched_opts(hooks: VfsMutantHooks, compact_every: u64, retain_txids: u64) -> S3VfsOptions {
+    let mut o = S3VfsOptions::new(PREFIX);
+    o.sync_mode = SyncMode::Batched;
+    o.flush_interval_ms = 0; // DST drives flushes deterministically
+    o.flush_max_pages = 32;
+    o.compact_every_txids = compact_every;
+    o.retain_txids = retain_txids;
+    o.cache_pages = 16;
+    o.mutant_hooks = hooks;
+    o
+}
+
+fn open_batched(
+    s3: &Arc<SimulatedS3>,
+    node: &str,
+    fault_enabled: bool,
+    hooks: VfsMutantHooks,
+    compact_every: u64,
+    retain_txids: u64,
+) -> Result<S3SqliteDb, VfsError> {
+    let store = s3.node_view(node, fault_enabled);
+    S3SqliteDb::open_with_store(store, batched_opts(hooks, compact_every, retain_txids))
+}
+
+fn read_all_ids(db: &S3SqliteDb) -> Result<BTreeSet<i64>, String> {
+    let mut stmt = db
+        .conn()
+        .prepare("SELECT id FROM items ORDER BY id")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, i64>(0))
+        .map_err(|e| e.to_string())?;
+    let mut set = BTreeSet::new();
+    for r in rows {
+        set.insert(r.map_err(|e| e.to_string())?);
+    }
+    Ok(set)
+}
+
+/// Deterministic simulation world for `SyncMode::Batched` write-back durability,
+/// rollback isolation, `PRAGMA litebucket_flush`, zombie 412 flush fencing, and automatic
+/// snapshot compaction + LTX garbage collection with PITR retention verification.
+pub fn run_batched_world(
+    seed: u64,
+    steps: usize,
+    faults: SimFaultConfig,
+    hooks: VfsMutantHooks,
+    record_trace: bool,
+) -> WorldOutcome {
+    let mut rng = SimRng::new(seed ^ 0xB47C_4ED1_0000_0001);
+    let mut trace = TraceLog::new(record_trace);
+    let mut violations = Vec::new();
+    let s3 = SimulatedS3::new(seed ^ 0xB47C_5300_0000_0002, faults);
+    let clean_faults = SimFaultConfig::default();
+
+    let compact_every = 5u64;
+    let retain_txids = 3u64;
+
+    // Bootstrap schema with faults paused so initial table exists cleanly
+    s3.set_faults(clean_faults);
+    let mut primary = match open_batched(&s3, "p0", true, hooks, compact_every, retain_txids) {
+        Ok(d) => d,
+        Err(e) => {
+            violations.push(format!("BOOTSTRAP_OPEN_FAILED: {e}"));
+            return WorldOutcome {
+                world: "batched".to_string(),
+                seed,
+                steps,
+                violations,
+                trace_digest: trace.digest_hex(),
+                trace: trace.lines,
+                stats: serde_json::json!({}),
+            };
+        }
+    };
+    if let Err(e) = primary.conn().execute_batch(
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT NOT NULL);
+         INSERT INTO items (id, val) VALUES (0, 'genesis');",
+    ) {
+        violations.push(format!("BOOTSTRAP_SQL_FAILED: {e}"));
+    }
+    if let Err(e) = primary.flush() {
+        violations.push(format!("BOOTSTRAP_FLUSH_FAILED: {e}"));
+    }
+    s3.set_faults(faults);
+
+    let mut durable_ids: BTreeSet<i64> = BTreeSet::from([0]);
+    let mut staged_ids: BTreeSet<i64> = BTreeSet::new();
+    let mut ambiguous_ids: BTreeSet<i64> = BTreeSet::new();
+    let mut rolled_back_ids: BTreeSet<i64> = BTreeSet::new();
+    let mut pitr_history: Vec<(u64, usize)> = vec![(primary.current_txid(), 1)];
+    let mut next_id: i64 = 1;
+    let mut generation: u64 = 1;
+    let mut local_batched_commits: u64 = 0;
+    let mut s3_flushes: u64 = 0;
+    let mut zombie_fences: u64 = 0;
+    let mut gc_runs: u64 = 0;
+    let mut sigkills: u64 = 0;
+    let mut rollbacks: u64 = 0;
+
+    for step in 0..steps {
+        let roll = rng.gen_range(100);
+
+        if roll < 38 {
+            // 1. Sub-ms local batched commit (must NOT require an S3 PUT when below flush_max_pages)
+            let id = next_id;
+            next_id += 1;
+            let payload = format!("step-{step}-id-{id}-{}", "x".repeat(rng.gen_range(64)));
+            let puts_before = primary.stats().s3.put_requests;
+            let staged_before = primary.stats().staged_pages;
+            let res = primary.conn().execute(
+                "INSERT INTO items (id, val) VALUES (?1, ?2)",
+                rusqlite::params![id, payload],
+            );
+            match res {
+                Ok(_) => {
+                    local_batched_commits += 1;
+                    let puts_after = primary.stats().s3.put_requests;
+                    if staged_before + 4 < 32 && puts_after != puts_before {
+                        if primary.stats().staged_pages == 0 {
+                            durable_ids.extend(std::mem::take(&mut staged_ids));
+                            durable_ids.insert(id);
+                            s3_flushes += 1;
+                        } else {
+                            violations.push(format!(
+                                "step {step}: UNEXPECTED_S3_PUT_IN_BATCHED_COMMIT (puts {puts_before}->{puts_after})"
+                            ));
+                        }
+                    } else if primary.stats().staged_pages == 0 && puts_after > puts_before {
+                        durable_ids.extend(std::mem::take(&mut staged_ids));
+                        durable_ids.insert(id);
+                        s3_flushes += 1;
+                    } else {
+                        staged_ids.insert(id);
+                    }
+                    match primary.conn().query_row(
+                        "SELECT count(*) FROM items WHERE id = ?1",
+                        [id],
+                        |r| r.get::<_, i64>(0),
+                    ) {
+                        Ok(1) => {}
+                        other => violations.push(format!(
+                            "step {step}: BATCHED_READ_YOUR_WRITES_MISSING id={id} got={other:?}"
+                        )),
+                    }
+                    trace.record(format!("step={step} batched_insert id={id}"));
+                }
+                Err(e) => {
+                    trace.record(format!("step={step} batched_insert_err id={id} err={e}"));
+                }
+            }
+        } else if roll < 50 {
+            // 2. Interleaved ROLLBACK while staged_pages may be non-empty
+            let bad_id = next_id;
+            next_id += 1;
+            let _ = primary.conn().execute_batch(&format!(
+                "BEGIN IMMEDIATE; INSERT INTO items (id, val) VALUES ({bad_id}, 'should-rollback'); ROLLBACK;"
+            ));
+            rolled_back_ids.insert(bad_id);
+            rollbacks += 1;
+            if let Ok(cur) = read_all_ids(&primary) {
+                if cur.contains(&bad_id) {
+                    violations.push(format!("step {step}: ROLLED_BACK_ROW_VISIBLE id={bad_id}"));
+                }
+                for &sid in &staged_ids {
+                    if !cur.contains(&sid) {
+                        violations.push(format!(
+                            "step {step}: ROLLBACK_CLOBBERED_STAGED_COMMIT id={sid}"
+                        ));
+                    }
+                }
+            }
+            trace.record(format!("step={step} rollback bad_id={bad_id}"));
+        } else if roll < 68 {
+            // 3. Explicit durability barrier via `PRAGMA litebucket_flush;` or `flush()`
+            let use_pragma = rng.chance(500, 1000);
+            let res: Result<bool, String> = if use_pragma {
+                primary
+                    .conn()
+                    .execute_batch("PRAGMA litebucket_flush;")
+                    .map(|_| true)
+                    .map_err(|e| e.to_string())
+            } else {
+                primary.flush().map_err(|e| e.to_string())
+            };
+            match res {
+                Ok(_) => {
+                    if !staged_ids.is_empty() {
+                        durable_ids.extend(std::mem::take(&mut staged_ids));
+                        s3_flushes += 1;
+                        pitr_history.push((primary.current_txid(), durable_ids.len()));
+                    }
+                    trace.record(format!(
+                        "step={step} flush_ok txid={} pragma={use_pragma}",
+                        primary.current_txid()
+                    ));
+                }
+                Err(e) => {
+                    if primary.was_fenced() {
+                        ambiguous_ids.extend(std::mem::take(&mut staged_ids));
+                        s3.set_faults(clean_faults);
+                        let _ = primary.catch_up();
+                        if let Ok(actual) = read_all_ids(&primary) {
+                            for id in actual {
+                                if ambiguous_ids.remove(&id) {
+                                    durable_ids.insert(id);
+                                }
+                            }
+                        }
+                        s3.set_faults(faults);
+                    } else {
+                        ambiguous_ids.extend(staged_ids.iter().copied());
+                    }
+                    trace.record(format!("step={step} flush_err err={e}"));
+                }
+            }
+        } else if roll < 80 {
+            // 4. Zombie SIGSTOP takeover + zombie flush MUST hit 412 fence & clear staged_pages!
+            s3.set_faults(clean_faults);
+            let _ = primary.flush();
+            if primary.was_fenced() {
+                let _ = primary.catch_up();
+            }
+            if let Ok(actual) = read_all_ids(&primary) {
+                durable_ids = actual;
+            }
+            staged_ids.clear();
+            ambiguous_ids.clear();
+
+            let node_name = format!("p{generation}");
+            generation += 1;
+            let takeover_id = next_id;
+            next_id += 1;
+            match open_batched(&s3, &node_name, true, hooks, compact_every, retain_txids) {
+                Ok(new_primary) => {
+                    let _ = new_primary.conn().execute(
+                        "INSERT INTO items (id, val) VALUES (?1, 'takeover')",
+                        [takeover_id],
+                    );
+                    if new_primary.flush().is_ok() {
+                        durable_ids.insert(takeover_id);
+                        s3_flushes += 1;
+                        pitr_history.push((new_primary.current_txid(), durable_ids.len()));
+
+                        // Paused old primary wakes up as ZOMBIE, writes locally, and flushes!
+                        let zombie_id = next_id;
+                        next_id += 1;
+                        let _ = primary.conn().execute(
+                            "INSERT INTO items (id, val) VALUES (?1, 'zombie-row')",
+                            [zombie_id],
+                        );
+                        match primary.flush() {
+                            Err(VfsError::Fenced) => {
+                                zombie_fences += 1;
+                                // Invariant: after 412 fence, staged_pages MUST be cleared (kills Mutant #9!)
+                                if primary.stats().staged_pages != 0 {
+                                    violations.push(format!(
+                                        "step {step}: ZOMBIE_STAGED_NOT_CLEARED_ON_FENCE (staged_pages={})",
+                                        primary.stats().staged_pages
+                                    ));
+                                }
+                                // Invariant: fenced batched zombie MUST refuse subsequent writes!
+                                let extra_write = primary.conn().execute(
+                                    "INSERT INTO items (id, val) VALUES (?1, 'post-fence')",
+                                    [zombie_id + 100_000],
+                                );
+                                if extra_write.is_ok() {
+                                    violations.push(format!(
+                                        "step {step}: FENCED_ZOMBIE_ACCEPTED_WRITE_AFTER_412"
+                                    ));
+                                }
+                            }
+                            Ok(_) => {
+                                violations.push(format!(
+                                    "step {step}: ZOMBIE_FLUSH_SUCCEEDED_OVER_NEW_PRIMARY"
+                                ));
+                            }
+                            Err(e) => {
+                                violations.push(format!("step {step}: ZOMBIE_FLUSH_UNEXPECTED_ERR {e}"));
+                            }
+                        }
+                        rolled_back_ids.insert(zombie_id);
+                        primary = new_primary;
+                    }
+                }
+                Err(e) => violations.push(format!("step {step}: TAKEOVER_OPEN_ERR {e}")),
+            }
+            s3.set_faults(faults);
+            trace.record(format!("step={step} zombie_takeover fences={zombie_fences}"));
+        } else if roll < 90 {
+            // 5. Hard SIGKILL (unflushed staged writes vanish, durable writes 100% survive!)
+            s3.set_faults(clean_faults);
+            let node_name = format!("p{generation}");
+            generation += 1;
+            match open_batched(&s3, &node_name, true, hooks, compact_every, retain_txids) {
+                Ok(fresh) => {
+                    let check: String = fresh
+                        .conn()
+                        .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+                        .unwrap_or_else(|e| format!("ERR:{e}"));
+                    if check != "ok" {
+                        violations.push(format!("step {step}: SIGKILL_INTEGRITY_FAILED: {check}"));
+                    }
+                    if let Ok(actual) = read_all_ids(&fresh) {
+                        for &did in &durable_ids {
+                            if !actual.contains(&did) {
+                                violations.push(format!(
+                                    "step {step}: DURABLE_ROW_LOST_AFTER_SIGKILL id={did}"
+                                ));
+                            }
+                        }
+                        for &bid in &rolled_back_ids {
+                            if actual.contains(&bid) {
+                                violations.push(format!(
+                                    "step {step}: ROLLED_BACK_ROW_RESURRECTED_AFTER_SIGKILL id={bid}"
+                                ));
+                            }
+                        }
+                        durable_ids = actual;
+                    }
+                    // Advance fresh by 1 txid so old `primary`'s Drop flush gets fenced cleanly
+                    let post_kill_id = next_id;
+                    next_id += 1;
+                    let _ = fresh.conn().execute(
+                        "INSERT INTO items (id, val) VALUES (?1, 'post-sigkill')",
+                        [post_kill_id],
+                    );
+                    if fresh.flush().is_ok() {
+                        durable_ids.insert(post_kill_id);
+                        s3_flushes += 1;
+                    }
+                    staged_ids.clear();
+                    ambiguous_ids.clear();
+                    sigkills += 1;
+                    primary = fresh;
+                }
+                Err(e) => violations.push(format!("step {step}: SIGKILL_COLD_BOOT_ERR {e}")),
+            }
+            s3.set_faults(faults);
+            trace.record(format!("step={step} sigkill count={sigkills}"));
+        } else {
+            // 6. Explicit compact_and_gc + chain & PITR verification (kills Mutant #10!)
+            s3.set_faults(clean_faults);
+            let _ = primary.flush();
+            if primary.was_fenced() {
+                let _ = primary.catch_up();
+            }
+            if let Ok(actual) = read_all_ids(&primary) {
+                durable_ids = actual;
+            }
+            staged_ids.clear();
+            ambiguous_ids.clear();
+
+            match primary.compact_and_gc() {
+                Ok(rep) => {
+                    gc_runs += 1;
+                    let post_gc_id = next_id;
+                    next_id += 1;
+                    let _ = primary.conn().execute(
+                        "INSERT INTO items (id, val) VALUES (?1, 'post-gc')",
+                        [post_gc_id],
+                    );
+                    if primary.flush().is_ok() {
+                        durable_ids.insert(post_gc_id);
+                        s3_flushes += 1;
+                        pitr_history.push((primary.current_txid(), durable_ids.len()));
+                    }
+                    if let Err(e) = primary.verify_ltx_chain() {
+                        violations.push(format!("step {step}: POST_GC_CHAIN_VERIFY_FAILED: {e}"));
+                    }
+                    match open_batched(&s3, "gc-verify", false, hooks, 0, retain_txids) {
+                        Ok(cold) => {
+                            let check: String = cold
+                                .conn()
+                                .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+                                .unwrap_or_else(|e| format!("ERR:{e}"));
+                            if check != "ok" {
+                                violations.push(format!("step {step}: POST_GC_COLD_INTEGRITY_FAILED: {check}"));
+                            }
+                            if let Ok(cold_ids) = read_all_ids(&cold) {
+                                if cold_ids != durable_ids {
+                                    violations.push(format!(
+                                        "step {step}: POST_GC_ROW_MISMATCH expected={} actual={}",
+                                        durable_ids.len(),
+                                        cold_ids.len()
+                                    ));
+                                }
+                            }
+                        }
+                        Err(e) => violations.push(format!("step {step}: POST_GC_COLD_OPEN_ERR {e}")),
+                    }
+                    let snap_tx = rep.manifest.snapshot_txid;
+                    let mut pitr_opts = S3VfsOptions::new(PREFIX);
+                    pitr_opts.pin_txid = Some(snap_tx);
+                    match S3SqliteDb::open_with_store(s3.oracle_view(), pitr_opts) {
+                        Ok(pitr_db) => {
+                            let check: String = pitr_db
+                                .conn()
+                                .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+                                .unwrap_or_else(|e| format!("ERR:{e}"));
+                            if check != "ok" {
+                                violations.push(format!(
+                                    "step {step}: POST_GC_PITR_INTEGRITY_FAILED txid={snap_tx}: {check}"
+                                ));
+                            }
+                        }
+                        Err(e) => violations.push(format!(
+                            "step {step}: POST_GC_PITR_OPEN_FAILED txid={snap_tx}: {e}"
+                        )),
+                    }
+                }
+                Err(e) => violations.push(format!("step {step}: COMPACT_GC_ERR {e}")),
+            }
+            s3.set_faults(faults);
+            trace.record(format!("step={step} compact_gc runs={gc_runs}"));
+        }
+    }
+
+    // Final end-of-world flush + full integrity & chain audit
+    s3.set_faults(clean_faults);
+    if !primary.was_fenced() {
+        if primary.flush().is_ok() {
+            durable_ids.extend(std::mem::take(&mut staged_ids));
+        }
+    }
+    if let Ok(cold) = open_batched(&s3, "final-audit", false, hooks, 0, retain_txids) {
+        let check: String = cold
+            .conn()
+            .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+            .unwrap_or_else(|e| format!("ERR:{e}"));
+        if check != "ok" {
+            violations.push(format!("FINAL_INTEGRITY_FAILED: {check}"));
+        }
+        if let Err(e) = cold.verify_ltx_chain() {
+            violations.push(format!("FINAL_CHAIN_VERIFY_FAILED: {e}"));
+        }
+        if let Ok(actual) = read_all_ids(&cold) {
+            for &did in &durable_ids {
+                if !actual.contains(&did) {
+                    violations.push(format!("FINAL_DURABLE_ROW_LOST id={did}"));
+                }
+            }
+            for &bid in &rolled_back_ids {
+                if actual.contains(&bid) {
+                    violations.push(format!("FINAL_ROLLED_BACK_ROW_PRESENT id={bid}"));
+                }
+            }
+        }
+    } else {
+        violations.push("FINAL_COLD_OPEN_FAILED".to_string());
+    }
+
+    let s3_stats = s3.stats();
+    WorldOutcome {
+        world: "batched".to_string(),
+        seed,
+        steps,
+        violations,
+        trace_digest: trace.digest_hex(),
+        trace: trace.lines,
+        stats: serde_json::json!({
+            "local_batched_commits": local_batched_commits,
+            "s3_flushes": s3_flushes,
+            "zombie_fences": zombie_fences,
+            "gc_runs": gc_runs,
+            "sigkills": sigkills,
+            "rollbacks": rollbacks,
+            "durable_rows": durable_ids.len(),
+            "s3_412s": s3_stats.precondition_failures,
+            "injected_503s": s3_stats.injected_503s,
+            "injected_ambiguous_puts": s3_stats.injected_ambiguous_puts,
+        }),
+    }
+}

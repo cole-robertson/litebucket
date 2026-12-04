@@ -7,8 +7,10 @@ use crc::{CRC_32_ISCSI, Crc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::crypto::{AES_GCM_OVERHEAD, EncryptionKey};
+
 #[cfg(unix)]
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 
 const CRC32: Crc<u32> = Crc::<u32>::new(&CRC_32_ISCSI);
 
@@ -17,8 +19,11 @@ const CRC32: Crc<u32> = Crc::<u32>::new(&CRC_32_ISCSI);
 /// Guarantees that even after an ungraceful `SIGKILL` mid-ring-wrap (when `idx.json` is stale
 /// relative to `.bin`), `get()` NEVER returns another page's bytes or torn writes — it detects
 /// the mismatch, drops the stale index entry, and falls back to S3.
+/// When an [`EncryptionKey`] is configured, every slot payload is additionally AES-256-GCM
+/// encrypted and authenticated with `key_hash || start_offset` as AAD so plaintext SQLite pages
+/// never touch local disk and CRC32 tampering cannot forge pages.
 const SLOT_HEADER_LEN: usize = 28;
-const INDEX_FORMAT_VERSION: u32 = 2;
+const INDEX_FORMAT_VERSION: u32 = 3;
 
 #[derive(Serialize, Deserialize)]
 struct PersistedIndex {
@@ -26,6 +31,8 @@ struct PersistedIndex {
     page_size: usize,
     max_slots: usize,
     next_slot: usize,
+    #[serde(default)]
+    encrypted: bool,
     entries: Vec<(String, u64, usize)>,
 }
 
@@ -36,25 +43,79 @@ fn hash_key_16(ltx_key: &str) -> [u8; 16] {
     out
 }
 
-fn slot_crc32(key_hash: &[u8; 16], start: u64, page: &[u8]) -> u32 {
+fn slot_crc32(key_hash: &[u8; 16], start: u64, payload: &[u8]) -> u32 {
     let mut d = CRC32.digest();
     d.update(key_hash);
     d.update(&start.to_be_bytes());
-    d.update(page);
+    d.update(payload);
     d.finalize()
 }
 
-fn open_private_file(path: &Path, truncate: bool) -> std::io::Result<File> {
-    let mut opts = OpenOptions::new();
-    opts.create(true).read(true).write(true);
-    if truncate {
-        opts.truncate(true);
+fn slot_aad(key_hash: &[u8; 16], start: u64) -> [u8; 24] {
+    let mut aad = [0u8; 24];
+    aad[0..16].copy_from_slice(key_hash);
+    aad[16..24].copy_from_slice(&start.to_be_bytes());
+    aad
+}
+
+fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    if !dir.exists() {
+        std::fs::create_dir_all(dir)?;
+        #[cfg(unix)]
+        {
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let meta = std::fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "L2 cache directory must be a real directory (symlinks are forbidden)",
+        ));
     }
     #[cfg(unix)]
     {
-        opts.mode(0o600);
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "L2 cache directory is not owned by the current user",
+            ));
+        }
+        if (meta.mode() & 0o077) != 0 {
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
     }
-    opts.open(path)
+    Ok(())
+}
+
+fn open_private_file(path: &Path, truncate: bool, create_new: bool) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    if create_new {
+        opts.create_new(true).read(true).write(true);
+    } else {
+        opts.create(true).read(true).write(true);
+        if truncate {
+            opts.truncate(true);
+        }
+    }
+    #[cfg(unix)]
+    {
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        let meta = file.metadata()?;
+        let euid = unsafe { libc::geteuid() };
+        if !meta.is_file() || meta.uid() != euid || (meta.mode() & 0o077) != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "L2 cache file failed ownership/permission verification (must be 0600 owned by current user)",
+            ));
+        }
+    }
+    Ok(file)
 }
 
 /// Bounded, content-addressed, self-verifying L2 SSD page cache backed by a single flat file
@@ -75,6 +136,7 @@ pub struct DiskPageCache {
     max_slots: usize,
     next_slot: usize,
     inserts_since_persist: usize,
+    encryption_key: Option<EncryptionKey>,
     /// `(ltx_key, start_offset) -> slot_index`
     index: HashMap<(String, u64), usize>,
     /// Reverse lookup `slot_index -> key` so ring overwrite cleanly removes the evicted key
@@ -85,16 +147,34 @@ pub struct DiskPageCache {
 }
 
 impl DiskPageCache {
+    fn slot_payload_len(&self) -> usize {
+        if self.encryption_key.is_some() {
+            self.page_size + AES_GCM_OVERHEAD
+        } else {
+            self.page_size
+        }
+    }
+
     fn slot_stride(&self) -> usize {
-        SLOT_HEADER_LEN + self.page_size
+        SLOT_HEADER_LEN + self.slot_payload_len()
     }
 
     /// Open an ephemeral L2 cache (auto-removed on Drop; ideal for zero-disk cloud pods).
     pub fn open(dir: &Path, page_size: usize, max_bytes: usize) -> std::io::Result<Self> {
-        std::fs::create_dir_all(dir)?;
+        Self::open_with_key(dir, page_size, max_bytes, None)
+    }
+
+    /// Open an ephemeral L2 cache, optionally AES-256-GCM encrypting every slot on disk.
+    pub fn open_with_key(
+        dir: &Path,
+        page_size: usize,
+        max_bytes: usize,
+        encryption_key: Option<EncryptionKey>,
+    ) -> std::io::Result<Self> {
+        ensure_private_dir(dir)?;
         let max_slots = (max_bytes / page_size.max(512)).max(1);
         let path = dir.join(format!("l2-{}.bin", uuid::Uuid::new_v4()));
-        let file = open_private_file(&path, true)?;
+        let file = open_private_file(&path, true, true)?;
         Ok(Self {
             path,
             index_path: None,
@@ -104,6 +184,7 @@ impl DiskPageCache {
             max_slots,
             next_slot: 0,
             inserts_since_persist: 0,
+            encryption_key,
             index: HashMap::new(),
             slot_keys: vec![None; max_slots],
             hits: 0,
@@ -122,38 +203,59 @@ impl DiskPageCache {
         page_size: usize,
         max_bytes: usize,
     ) -> std::io::Result<Self> {
-        std::fs::create_dir_all(dir)?;
+        Self::open_persistent_with_key(dir, cache_name, page_size, max_bytes, None)
+    }
+
+    /// Open a **persistent** L2 NVMe cache, optionally AES-256-GCM encrypting every slot on disk.
+    pub fn open_persistent_with_key(
+        dir: &Path,
+        cache_name: &str,
+        page_size: usize,
+        max_bytes: usize,
+        encryption_key: Option<EncryptionKey>,
+    ) -> std::io::Result<Self> {
+        ensure_private_dir(dir)?;
         let max_slots = (max_bytes / page_size.max(512)).max(1);
+        let encrypted = encryption_key.is_some();
         let name_hash = hex::encode(&Sha256::digest(cache_name.as_bytes())[..16]);
         let path = dir.join(format!("l2-persist-{name_hash}.bin"));
         let index_path = dir.join(format!("l2-persist-{name_hash}.idx.json"));
 
-        let file = open_private_file(&path, false)?;
+        let file = open_private_file(&path, false, false)?;
         if file.try_lock().is_err() {
             // Another process already owns this persistent cache — fall back to a private
             // ephemeral cache rather than risking concurrent ring corruption.
-            return Self::open(dir, page_size, max_bytes);
+            return Self::open_with_key(dir, page_size, max_bytes, encryption_key);
         }
 
         let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
-        let stride = (SLOT_HEADER_LEN + page_size) as u64;
+        let payload_len = if encrypted {
+            page_size + AES_GCM_OVERHEAD
+        } else {
+            page_size
+        };
+        let stride = (SLOT_HEADER_LEN + payload_len) as u64;
 
         let mut index = HashMap::new();
         let mut slot_keys = vec![None; max_slots];
         let mut next_slot = 0usize;
 
-        if let Ok(raw) = std::fs::read(&index_path) {
-            if let Ok(persisted) = serde_json::from_slice::<PersistedIndex>(&raw) {
-                if persisted.version == INDEX_FORMAT_VERSION
-                    && persisted.page_size == page_size
-                    && persisted.max_slots == max_slots
-                {
-                    next_slot = persisted.next_slot;
-                    for (k, start, slot) in persisted.entries {
-                        let end_off = ((slot as u64) + 1).saturating_mul(stride);
-                        if slot < max_slots && end_off <= file_len {
-                            slot_keys[slot] = Some((k.clone(), start));
-                            index.insert((k, start), slot);
+        if let Ok(mut idx_file) = open_private_file(&index_path, false, false) {
+            let mut raw = Vec::new();
+            if std::io::Read::read_to_end(&mut idx_file, &mut raw).is_ok() {
+                if let Ok(persisted) = serde_json::from_slice::<PersistedIndex>(&raw) {
+                    if persisted.version == INDEX_FORMAT_VERSION
+                        && persisted.page_size == page_size
+                        && persisted.max_slots == max_slots
+                        && persisted.encrypted == encrypted
+                    {
+                        next_slot = persisted.next_slot;
+                        for (k, start, slot) in persisted.entries {
+                            let end_off = ((slot as u64) + 1).saturating_mul(stride);
+                            if slot < max_slots && end_off <= file_len {
+                                slot_keys[slot] = Some((k.clone(), start));
+                                index.insert((k, start), slot);
+                            }
                         }
                     }
                 }
@@ -169,6 +271,7 @@ impl DiskPageCache {
             max_slots,
             next_slot,
             inserts_since_persist: 0,
+            encryption_key,
             index,
             slot_keys,
             hits: 0,
@@ -202,11 +305,12 @@ impl DiskPageCache {
             page_size: self.page_size,
             max_slots: self.max_slots,
             next_slot: self.next_slot,
+            encrypted: self.encryption_key.is_some(),
             entries,
         };
         if let Ok(bytes) = serde_json::to_vec(&snapshot) {
-            let tmp = idx_path.with_extension(format!("json.tmp.{}", std::process::id()));
-            if let Ok(mut tmp_file) = open_private_file(&tmp, true) {
+            let tmp = idx_path.with_extension(format!("json.tmp.{}", uuid::Uuid::new_v4()));
+            if let Ok(mut tmp_file) = open_private_file(&tmp, false, true) {
                 if tmp_file.write_all(&bytes).is_ok() && tmp_file.sync_data().is_ok() {
                     let _ = std::fs::rename(&tmp, idx_path);
                 } else {
@@ -263,11 +367,11 @@ impl DiskPageCache {
         let stored_hash = &raw[0..16];
         let stored_start = u64::from_be_bytes(raw[16..24].try_into().unwrap());
         let stored_crc = u32::from_be_bytes(raw[24..28].try_into().unwrap());
-        let page = &raw[SLOT_HEADER_LEN..];
+        let stored_payload = &raw[SLOT_HEADER_LEN..];
 
         if stored_hash != expected_hash
             || stored_start != start
-            || stored_crc != slot_crc32(&expected_hash, start, page)
+            || stored_crc != slot_crc32(&expected_hash, start, stored_payload)
         {
             // Stale index entry (e.g. crash after ring wrap) or corrupted slot: evict & re-fetch from S3.
             self.index.remove(&lookup);
@@ -278,8 +382,25 @@ impl DiskPageCache {
             return None;
         }
 
+        let page = if let Some(ref enc) = self.encryption_key {
+            let aad = slot_aad(&expected_hash, start);
+            match enc.decrypt_aead(&aad, stored_payload) {
+                Ok(pt) if pt.len() == self.page_size => pt,
+                _ => {
+                    self.index.remove(&lookup);
+                    if slot < self.slot_keys.len() {
+                        self.slot_keys[slot] = None;
+                    }
+                    self.misses += 1;
+                    return None;
+                }
+            }
+        } else {
+            stored_payload.to_vec()
+        };
+
         self.hits += 1;
-        Some(page.to_vec())
+        Some(page)
     }
 
     pub fn insert(&mut self, ltx_key: &str, start: u64, page: &[u8]) {
@@ -290,6 +411,22 @@ impl DiskPageCache {
         if self.index.contains_key(&k) {
             return;
         }
+
+        let key_hash = hash_key_16(ltx_key);
+        let encrypted_buf;
+        let payload: &[u8] = if let Some(ref enc) = self.encryption_key {
+            let aad = slot_aad(&key_hash, start);
+            match enc.encrypt_aead(&aad, page) {
+                Ok(ct) => {
+                    encrypted_buf = ct;
+                    &encrypted_buf
+                }
+                Err(_) => return,
+            }
+        } else {
+            page
+        };
+
         let slot = self.next_slot % self.max_slots;
         self.next_slot = self.next_slot.wrapping_add(1);
 
@@ -298,14 +435,13 @@ impl DiskPageCache {
             self.evictions += 1;
         }
 
-        let key_hash = hash_key_16(ltx_key);
-        let crc = slot_crc32(&key_hash, start, page);
+        let crc = slot_crc32(&key_hash, start, payload);
         let stride = self.slot_stride();
         let mut frame = Vec::with_capacity(stride);
         frame.extend_from_slice(&key_hash);
         frame.extend_from_slice(&start.to_be_bytes());
         frame.extend_from_slice(&crc.to_be_bytes());
-        frame.extend_from_slice(page);
+        frame.extend_from_slice(payload);
 
         let offset = (slot as u64) * (stride as u64);
         #[cfg(unix)]
@@ -446,6 +582,68 @@ mod tests {
         drop(c_dup);
         drop(c_under);
         drop(c_slash);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encrypted_l2_cache_never_writes_plaintext_and_rejects_crc_forged_tampering() {
+        let dir = std::env::temp_dir().join(format!("s3ltx-l2-enc-{}", uuid::Uuid::new_v4()));
+        let key = EncryptionKey::from_bytes([0x42u8; 32]);
+        let mut secret_page = vec![0x00u8; 4096];
+        let marker = b"SUPER_SECRET_TENANT_SSN_123_45_6789";
+        secret_page[100..100 + marker.len()].copy_from_slice(marker);
+
+        let bin_path;
+        {
+            let mut c = DiskPageCache::open_persistent_with_key(
+                &dir,
+                "bucket-a:tenants/acme/main",
+                4096,
+                16384,
+                Some(key.clone()),
+            )
+            .unwrap();
+            bin_path = c.path.clone();
+            c.insert("tenants/acme/main/ltx/1.ltx#deadbeef", 68, &secret_page);
+            assert_eq!(
+                c.get("tenants/acme/main/ltx/1.ltx#deadbeef", 68).unwrap(),
+                secret_page
+            );
+        }
+
+        // Plaintext marker MUST NOT appear anywhere on disk!
+        let on_disk = std::fs::read(&bin_path).unwrap();
+        assert!(
+            !on_disk.windows(marker.len()).any(|w| w == marker),
+            "encrypted L2 disk cache must NEVER store plaintext pages on disk"
+        );
+
+        // Even if a local attacker tampers with the slot AND recomputes a valid CRC32 header,
+        // AES-256-GCM authentication MUST reject the forged slot!
+        let mut forged = on_disk.clone();
+        forged[SLOT_HEADER_LEN + 20] ^= 0xAA;
+        let key_hash = hash_key_16("tenants/acme/main/ltx/1.ltx#deadbeef");
+        let new_crc = slot_crc32(
+            &key_hash,
+            68,
+            &forged[SLOT_HEADER_LEN..SLOT_HEADER_LEN + 4096 + AES_GCM_OVERHEAD],
+        );
+        forged[24..28].copy_from_slice(&new_crc.to_be_bytes());
+        std::fs::write(&bin_path, &forged).unwrap();
+
+        let mut c2 = DiskPageCache::open_persistent_with_key(
+            &dir,
+            "bucket-a:tenants/acme/main",
+            4096,
+            16384,
+            Some(key),
+        )
+        .unwrap();
+        assert!(
+            c2.get("tenants/acme/main/ltx/1.ltx#deadbeef", 68).is_none(),
+            "CRC32-recomputed tampered L2 slot must fail AES-GCM verification"
+        );
+        drop(c2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

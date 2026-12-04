@@ -401,6 +401,13 @@ pub fn clone_sqlite_prefix_with_store(
     }
 
     let tmp_path = std::env::temp_dir().join(format!("litebucket-clone-{}.sqlite3", uuid::Uuid::new_v4()));
+    struct CloneTmpGuard(std::path::PathBuf);
+    impl Drop for CloneTmpGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _tmp_guard = CloneTmpGuard(tmp_path.clone());
     let pull = pull_sqlite_file_with_store_opts(
         Arc::clone(&store),
         from_prefix,
@@ -413,11 +420,15 @@ pub fn clone_sqlite_prefix_with_store(
     if let Some(sql) = redact_sql {
         if !sql.trim().is_empty() {
             let conn = Connection::open(&tmp_path)?;
+            // Prevent redaction SQL from attaching external local DBs or other S3 tenant prefixes.
+            let _ = conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_ATTACHED, 0);
+            let _ = conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true);
             conn.execute_batch(sql)?;
+            // SQLite's `VACUUM` internally attaches a temporary database; re-allow 1 attachment for it.
+            let _ = conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_ATTACHED, 1);
             conn.execute_batch("VACUUM;")?;
             let check: String = conn.query_row("PRAGMA integrity_check;", [], |r| r.get(0))?;
             if check != "ok" {
-                let _ = std::fs::remove_file(&tmp_path);
                 return Err(VfsError::S3(S3Error::Config(format!(
                     "redaction script left corrupt DB ({check})"
                 ))));
@@ -426,15 +437,13 @@ pub fn clone_sqlite_prefix_with_store(
         }
     }
 
-    let push_res = push_sqlite_file_with_store_opts(
+    let push = push_sqlite_file_with_store_opts(
         Arc::clone(&store),
         to_prefix,
         &tmp_path,
         force,
         encryption_key,
-    );
-    let _ = std::fs::remove_file(&tmp_path);
-    let push = push_res?;
+    )?;
 
     let source_ts = list_ltx_history_with_store(store, from_prefix)
         .ok()
@@ -582,6 +591,7 @@ pub fn rekey_prefix_with_store(
     new_key: EncryptionKey,
     previous_key: Option<EncryptionKey>,
 ) -> Result<RekeyReport, VfsError> {
+    let migrating_from_plaintext = previous_key.is_none();
     let reader_key = match previous_key {
         Some(prev) => new_key.clone().with_previous(prev),
         None => new_key.clone(),
@@ -595,6 +605,7 @@ pub fn rekey_prefix_with_store(
         .filter(|&cp| cp > 0);
     let mut opts = S3VfsOptions::new(prefix);
     opts.encryption_key = Some(reader_key);
+    opts.allow_plaintext_read = migrating_from_plaintext;
     if let Some(cp) = existing_chunk_pages {
         opts.snapshot_chunk_pages = cp;
     }

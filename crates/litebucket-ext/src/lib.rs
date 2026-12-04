@@ -1,0 +1,86 @@
+use std::ffi::{CStr, c_char, c_int, c_void};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const SQLITE_OK_LOAD_PERMANENTLY: c_int = 256;
+
+unsafe extern "C" {
+    fn litebucket_c_register_vfs(p_api: *const c_void, vfs_ptr: *mut c_void) -> c_int;
+}
+
+static REGISTERED: AtomicBool = AtomicBool::new(false);
+
+/// Official SQLite loadable extension entrypoint for `liblitebucket.so` / `liblitebucket.dylib`.
+/// Load from any language (Ruby/Rails via `gem "litebucket"`, Python `sqlite3`, PHP `PDO_SQLite`,
+/// Node `better-sqlite3`, or `sqlite3` CLI), then open `file:<prefix>?vfs=litebucket`!
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_litebucket_init(
+    _db: *mut c_void,
+    _pz_err_msg: *mut *mut c_char,
+    p_api: *const c_void,
+) -> c_int {
+    if REGISTERED.swap(true, Ordering::SeqCst) {
+        return SQLITE_OK_LOAD_PERMANENTLY;
+    }
+    let vfs_ptr = litebucket_vfs::alloc_raw_vfs() as *mut c_void;
+    let rc = unsafe { litebucket_c_register_vfs(p_api, vfs_ptr) };
+    if rc != SQLITE_OK_LOAD_PERMANENTLY {
+        REGISTERED.store(false, Ordering::SeqCst);
+    }
+    rc
+}
+
+fn write_c_string_to_buf(s: &str, out_buf: *mut c_char, out_cap: usize) -> isize {
+    let bytes = s.as_bytes();
+    if out_buf.is_null() || out_cap == 0 {
+        return -(bytes.len() as isize + 1);
+    }
+    if bytes.len() + 1 > out_cap {
+        return -(bytes.len() as isize + 1);
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf as *mut u8, bytes.len());
+        *out_buf.add(bytes.len()) = 0;
+    }
+    bytes.len() as isize
+}
+
+/// Fast (~50 ns) C-ABI lookup for in-process write-forwarding middleware in Ruby (`Fiddle`),
+/// Python (`ctypes`), PHP (`FFI`), or Node.
+///
+/// Writes the private LAN URL of the peer replica currently holding `write_lock.json` into
+/// `out_buf` (NUL-terminated) and returns its byte length. Returns `0` when this process owns
+/// the write lease locally (or no peer is advertised). Returns `-(needed_bytes)` if `out_cap`
+/// is too small. Pass `prefix = NULL` to inspect the first open LiteBucket database.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn litebucket_write_owner_addr(
+    prefix: *const c_char,
+    out_buf: *mut c_char,
+    out_cap: usize,
+) -> isize {
+    let prefix_opt = if prefix.is_null() {
+        None
+    } else {
+        unsafe { CStr::from_ptr(prefix) }.to_str().ok()
+    };
+    match litebucket_vfs::current_write_owner_addr(prefix_opt) {
+        Some(addr) => write_c_string_to_buf(&addr, out_buf, out_cap),
+        None => {
+            if !out_buf.is_null() && out_cap > 0 {
+                unsafe { *out_buf = 0 };
+            }
+            0
+        }
+    }
+}
+
+/// C-ABI export rendering Prometheus metrics (`text/plain; version=0.0.4`) for all open LiteBucket
+/// databases in this process. Caller supplies `out_buf` / `out_cap`; returns byte length written,
+/// or `-(needed_bytes)` if `out_cap` is too small.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn litebucket_prometheus_metrics(
+    out_buf: *mut c_char,
+    out_cap: usize,
+) -> isize {
+    let text = litebucket_vfs::all_open_dbs_prometheus_metrics();
+    write_c_string_to_buf(&text, out_buf, out_cap)
+}

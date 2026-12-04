@@ -1,0 +1,26 @@
+[package]
+name = "litebucket-multitenant"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "tier3-web"
+path = "src/web.rs"
+
+[[bin]]
+name = "tier3-worker"
+path = "src/worker.rs"
+
+[dependencies]
+axum.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true
+rusqlite.workspace = true
+litebucket-cas = { path = "../litebucket-cas" }
+serde.workspace = true
+serde_json.workspace = true
+litebucket-vfs = { path = "../litebucket-vfs" }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
