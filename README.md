@@ -4,14 +4,14 @@
 
 No Postgres server. No sidecar. No proxy. No FUSE. No persistent disk required.
 
-- **Docs:** [https://litebucket.dev](https://litebucket.dev)
+- **Docs:** [https://litebucket.dev](https://litebucket.dev) ([`llms.txt`](https://litebucket.dev/llms.txt) · [`llms-full.txt`](https://litebucket.dev/llms-full.txt))
 - **Live Durable Demo (Laravel Cloud + R2):** [https://demo.litebucket.dev](https://demo.litebucket.dev)
 - **Multi-Tenant Partner:** [laravel-tenanted](https://tenanted.dev)
 
 ## 1-Line `laravel-rust` Quick Start
 
 ```rust,ignore
-use laravel_litebucket::WithLiteBucket;
+use laravel_litebucket::prelude::*;
 
 laravel::Application::configure()
     .with_litebucket()
@@ -19,27 +19,32 @@ laravel::Application::configure()
     .run();
 ```
 
-Set `LITEBUCKET_VFS=1` and attach an S3 / Cloudflare R2 / Laravel Cloud Object Storage bucket (`FILESYSTEM_*`, `AWS_*`, or `LITEBUCKET_*` environment variables are discovered automatically).
+Set `LITEBUCKET_VFS=1` and attach an S3 / Cloudflare R2 / Laravel Cloud Object Storage bucket (`FILESYSTEM_*`, `AWS_*`, or `LITEBUCKET_*` environment variables are discovered automatically — zero manual S3 credentials on Laravel Cloud).
 
-## Pair with `laravel-tenanted` (Durable Database-per-Tenant SQLite)
+## Pair with `laravel-tenanted` (1-Line Durable Multi-Tenant SQLite)
 
 ```rust,ignore
-use laravel_litebucket::{
-    WithLiteBucket, s3_discover_tenants, s3_shred_tenant, s3_tenant_exists,
-    tenanted_database_url,
-};
+use laravel_litebucket::prelude::*;
 use laravel_tenanted::WithTenancy;
 
 laravel::Application::configure()
     .with_litebucket()
     .with_tenancy_using(|t| {
-        t.database(tenanted_database_url("tenants/{tenant}/main"))
-            .check_exists(s3_tenant_exists("tenants/{tenant}/main"))
-            .discover_tenants(s3_discover_tenants("tenants/"))
-            .on_delete(s3_shred_tenant("tenants/{tenant}/main"));
+        t.litebucket() // or t.litebucket_from_env() to keep local SQLite in dev & tests
+            .subdomain("example.com");
     })
     .with_routing(...)
     .run();
+```
+
+`t.litebucket()` automatically wires the `sqlx-sqlite`-compatible LiteBucket URL (`tenants/{tenant}/main`), per-tenant HKDF AES-256-GCM encryption (`tenant_key_id`), `check_exists`, `discover_tenants`, and GDPR `on_delete` shred hooks.
+
+## Agent Skill & LLM Docs
+
+`laravel-litebucket` bundles version-matched Markdown documentation directly inside the crate (`docs/llms.txt` + `docs/guide.md`, matching `laravel-rust`) and ships an installable coding-agent skill:
+
+```sh
+npx skills@latest add cole-robertson/litebucket --skill laravel-litebucket
 ```
 
 ## Why LiteBucket vs Litestream, LiteFS, and Turso?
@@ -57,8 +62,8 @@ laravel::Application::configure()
 
 | Crate | Version | Description |
 | --- | --- | --- |
-| [`laravel-litebucket`](https://crates.io/crates/laravel-litebucket) | `0.1.2` | 1-line `.with_litebucket()`, S3 `laravel-tenanted` hooks, `WriteForwardingMiddleware`, Prometheus `/metrics`, and 11 `sqlite:*` Artisan commands |
-| [`litebucket`](https://crates.io/crates/litebucket) | `0.1.0` | CLI (`doctor`, `push`, `pull`, `inspect`, `history`, `sql --at=-10m`, `restore`, `rekey`, `clone`, `shred`) |
+| [`laravel-litebucket`](https://crates.io/crates/laravel-litebucket) | `0.2.1` | 1-line `.with_litebucket()` & `t.litebucket()`, Laravel Cloud R2 auto-discovery, `WriteForwardingMiddleware`, Prometheus `/metrics`, 11 `sqlite:*` Artisan commands, and bundled agent docs |
+| [`litebucket`](https://crates.io/crates/litebucket) | `0.1.0` | Standalone ops CLI (`doctor`, `push`, `pull`, `inspect`, `history`, `sql --at=-10m`, `restore`, `rekey`, `clone`, `shred`) |
 | [`litebucket-vfs`](https://crates.io/crates/litebucket-vfs) | `0.1.1` | Pure-Rust SQLite VFS with lazy 4 KB Range GETs, AES-256-GCM per-page encryption, S3 CAS fencing, self-verifying L2 NVMe cache, and PITR |
 | [`litebucket-cas`](https://crates.io/crates/litebucket-cas) | `0.1.0` | Pure-Rust AWS SigV4 S3/R2 client with `If-None-Match` / `If-Match` CAS and fenced leases |
 | [`litebucket-handoff`](https://crates.io/crates/litebucket-handoff) | `0.1.0` | Primary/standby handoff controller for rolling container deploys |
