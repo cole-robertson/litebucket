@@ -51,6 +51,16 @@ Need local SQLite in dev/tests and R2 in production? Use `t.litebucket_from_env(
 - `sqlite:clone` — zero-download S3 `CopyObject` or redacted SQL clone
 - `sqlite:shred` — permanently delete a prefix (GDPR offboarding)
 
+## Agent Skill & LLM Docs
+
+`laravel-litebucket` ships version-matched Markdown docs inside the crate (`docs/llms.txt` & `docs/guide.md`, just like `laravel-rust`) and an installable agent skill:
+
+```sh
+npx skills@latest add cole-robertson/litebucket --skill laravel-litebucket
+```
+
+Or point your coding agent at **[`https://litebucket.dev/llms.txt`](https://litebucket.dev/llms.txt)** ([`llms-full.txt`](https://litebucket.dev/llms-full.txt)).
+
 ## License
 
 MIT
