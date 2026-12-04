@@ -29,5 +29,5 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: laravel-rust-pkg
-      - run: cargo test -p laravel-rust-litebucket
-      - run: RUSTDOCFLAGS="-D warnings" cargo doc -p laravel-rust-litebucket --no-deps
+      - run: cargo test -p laravel-litebucket
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc -p laravel-litebucket --no-deps

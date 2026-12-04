@@ -11,7 +11,7 @@ No Postgres server. No sidecar. No proxy. No FUSE. No persistent disk required.
 ## 1-Line `laravel-rust` Quick Start
 
 ```rust,ignore
-use laravel_rust_litebucket::WithLiteBucket;
+use laravel_litebucket::WithLiteBucket;
 
 laravel::Application::configure()
     .with_litebucket()
@@ -24,7 +24,7 @@ Set `LITEBUCKET_VFS=1` and attach an S3 / Cloudflare R2 / Laravel Cloud Object S
 ## Pair with `laravel-tenanted` (Durable Database-per-Tenant SQLite)
 
 ```rust,ignore
-use laravel_rust_litebucket::{
+use laravel_litebucket::{
     WithLiteBucket, s3_discover_tenants, s3_shred_tenant, s3_tenant_exists,
     tenanted_database_url,
 };
@@ -57,7 +57,7 @@ laravel::Application::configure()
 
 | Crate | Version | Description |
 | --- | --- | --- |
-| [`laravel-rust-litebucket`](https://crates.io/crates/laravel-rust-litebucket) | `0.1.2` | 1-line `.with_litebucket()`, S3 `laravel-tenanted` hooks, `WriteForwardingMiddleware`, Prometheus `/metrics`, and 11 `sqlite:*` Artisan commands |
+| [`laravel-litebucket`](https://crates.io/crates/laravel-litebucket) | `0.1.2` | 1-line `.with_litebucket()`, S3 `laravel-tenanted` hooks, `WriteForwardingMiddleware`, Prometheus `/metrics`, and 11 `sqlite:*` Artisan commands |
 | [`litebucket`](https://crates.io/crates/litebucket) | `0.1.0` | CLI (`doctor`, `push`, `pull`, `inspect`, `history`, `sql --at=-10m`, `restore`, `rekey`, `clone`, `shred`) |
 | [`litebucket-vfs`](https://crates.io/crates/litebucket-vfs) | `0.1.1` | Pure-Rust SQLite VFS with lazy 4 KB Range GETs, AES-256-GCM per-page encryption, S3 CAS fencing, self-verifying L2 NVMe cache, and PITR |
 | [`litebucket-cas`](https://crates.io/crates/litebucket-cas) | `0.1.0` | Pure-Rust AWS SigV4 S3/R2 client with `If-None-Match` / `If-Match` CAS and fenced leases |
