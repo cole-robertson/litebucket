@@ -1,8 +1,8 @@
 [package]
 name = "laravel-rust-litebucket"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.99"
 license = "MIT"
 description = "Drop-in LiteBucket integration for laravel-rust: 1-line .with_litebucket(), durable SQLite on S3/R2/Laravel Cloud Object Storage, per-tenant hooks, write-forwarding middleware, and Artisan commands."
 homepage = "https://litebucket.dev"
@@ -13,7 +13,7 @@ keywords = ["laravel", "sqlite", "s3", "r2", "litebucket"]
 categories = ["database", "web-programming"]
 
 [dependencies]
-laravel-rust = { version = ">=0.1.2, <0.2", features = ["database-sqlite"] }
+laravel-rust = { version = "0.2", features = ["database-sqlite"] }
 litebucket-cas = { version = "0.1.0", path = "../../crates/litebucket-cas" }
 litebucket-vfs = { version = "0.1.1", path = "../../crates/litebucket-vfs" }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
@@ -21,4 +21,4 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "signal"] }
 
 [dev-dependencies]
-laravel-tenanted = "0.1.6"
+laravel-tenanted = "0.2.0"
