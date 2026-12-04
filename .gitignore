@@ -1,0 +1,7 @@
+/target
+/laravel-rust-pkg/target
+**/*.rs.bk
+*.sqlite
+*.sqlite3
+*.db
+.env

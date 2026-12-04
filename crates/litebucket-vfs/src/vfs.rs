@@ -1,0 +1,6220 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Once, OnceLock, Weak};
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use parking_lot::{Condvar, Mutex, RwLock};
+use rusqlite::ffi;
+use rusqlite::{Connection, OpenFlags};
+use litebucket_cas::{BlockingObjectStore, BlockingS3Client, S3Config, S3Error, S3MetricsSnapshot};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tracing::{debug, info, warn};
+
+use crate::cache::LruPageCache;
+use crate::crypto::{AES_GCM_OVERHEAD, EncryptionKey};
+use crate::dirty_buf::{DEFAULT_DIRTY_SPILL_PAGES, DirtyPageBuffer};
+use crate::disk_cache::DiskPageCache;
+use crate::ltx::{
+    LTX_FLAG_INCREMENTAL, LTX_FLAG_SNAPSHOT, LTX_HEADER_SIZE, LtxError, LtxHeader,
+    decode_chunk_commit_payload, decode_index, encode_chunk_commit_ltx,
+    encode_ltx_entries_with_key, encode_ltx_with_key, verify_full_ltx,
+};
+use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, PageIndex, PageLocation, SnapshotChunk};
+
+pub const VFS_NAME: &str = "litebucket";
+pub const DEFAULT_PAGE_SIZE: usize = 4096;
+
+/// Durability / commit mode for the `s3ltx` VFS:
+/// - `Strict`: every SQLite `COMMIT` (`xSync`) synchronously uploads an LTX frame to S3 with
+///   `If-None-Match: *` (RPO = 0 even on `SIGKILL`, multi-writer safe).
+/// - `Batched`: SQLite `COMMIT` writes instantaneously (~50–200 µs) into an in-memory staged
+///   write-back buffer (zero S3 blocking per insert!). A background flusher — plus `flush_max_pages`,
+///   `PRAGMA litebucket_flush`, connection close, and `SIGTERM` (`flush_all_open_dbs`) — ships all
+///   accumulated dirty pages as a single combined LTX1 frame via `PUT If-None-Match: *`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncMode {
+    Strict,
+    Batched,
+}
+
+impl SyncMode {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "batched" | "async" | "writeback" | "write_back" => SyncMode::Batched,
+            _ => SyncMode::Strict,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactGcReport {
+    pub manifest: SnapshotManifest,
+    pub deleted_ltx_files: u64,
+    pub deleted_snapshot_files: u64,
+}
+
+#[derive(Debug, Error)]
+pub enum VfsError {
+    #[error("s3 error: {0}")]
+    S3(#[from] S3Error),
+    #[error("ltx error: {0}")]
+    Ltx(#[from] LtxError),
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("writer fenced by concurrent commit (412 Precondition Failed)")]
+    Fenced,
+    #[error("batched write backpressure: unflushed staged pages exceeded max_unflushed_pages during S3 lag")]
+    Backpressure,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapshotManifest {
+    pub snapshot_txid: u64,
+    #[serde(default)]
+    pub snapshot_key: String,
+    pub page_size: u32,
+    pub commit_pages: u32,
+    pub updated_at_ms: i64,
+    /// Chunk size in pages (e.g. `4096` = 16 MB for 4 KB pages). 0 = legacy monolithic snapshot.
+    #[serde(default)]
+    pub chunk_pages: u32,
+    /// Ordered immutable dense snapshot chunks covering pages `1..=commit_pages`.
+    #[serde(default)]
+    pub chunks: Vec<SnapshotChunk>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VfsStats {
+    pub prefix: String,
+    pub sync_mode: SyncMode,
+    pub current_txid: u64,
+    pub commit_pages: u32,
+    pub db_logical_bytes: u64,
+    pub cached_pages: usize,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub cache_evictions: u64,
+    pub disk_cache_pages: usize,
+    pub disk_cache_hits: u64,
+    pub disk_cache_misses: u64,
+    pub snapshot_chunks: usize,
+    pub overlay_pages: usize,
+    pub page_index_bytes: usize,
+    pub dirty_spill_events: u64,
+    pub commits: u64,
+    pub flushes: u64,
+    pub staged_pages: usize,
+    pub staged_commits: u64,
+    pub unflushed_age_ms: u64,
+    pub compactions: u64,
+    pub gc_deleted_files: u64,
+    pub fenced_events: u64,
+    pub s3: S3MetricsSnapshot,
+}
+
+/// Optional mutation-testing hooks (always all-false in production).
+/// Used by `ephemeral-sim mutate` to prove invariants catch real VFS bugs.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VfsMutantHooks {
+    pub skip_cache_invalidation: bool,
+    pub skip_dirty_clear_on_fence: bool,
+    pub corrupt_uploaded_ltx_bit: bool,
+    pub disable_manifest_cas: bool,
+    pub disable_rollback_sync_suppression: bool,
+    pub skip_staged_clear_on_batched_fence: bool,
+    pub gc_deletes_uncompacted_ltx: bool,
+    pub gc_deletes_live_unchanged_chunk: bool,
+    pub corrupt_chunk_commit_manifest_crc: bool,
+    pub skip_spill_overwrite_update: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct S3VfsOptions {
+    pub prefix: String,
+    pub cache_pages: usize,
+    /// If `Some(txid)`, opens a read-only point-in-time (PITR) snapshot pinned at `txid`.
+    pub pin_txid: Option<u64>,
+    /// If `true`, refreshes LTX metadata from S3 automatically whenever SQLite takes a SHARED lock.
+    pub auto_refresh_on_lock: bool,
+    /// Minimum milliseconds between automatic `xLock(SHARED)` refreshes (0 = every lock).
+    pub refresh_interval_ms: u64,
+    /// `Strict` (synchronous S3 PUT per COMMIT) vs `Batched` (sub-ms local commits flushed asynchronously).
+    pub sync_mode: SyncMode,
+    /// Background flush interval in milliseconds when `sync_mode == SyncMode::Batched`.
+    /// Set to `0` to disable background thread (manual `flush()` / `PRAGMA litebucket_flush` / `xClose` only, ideal for DST).
+    pub flush_interval_ms: u64,
+    /// Immediate flush threshold in dirty staged pages for `SyncMode::Batched` (default 64 = 256 KB).
+    pub flush_max_pages: usize,
+    /// Automatically compact + GC every N S3 txids (0 = manual compaction only).
+    pub compact_every_txids: u64,
+    /// Number of historical LTX frames to keep before the compacted snapshot for PITR (default 32).
+    pub retain_txids: u64,
+    /// Minimum age in seconds before an old LTX frame may be garbage-collected (0 = txid-count only).
+    /// Set e.g. `retain_duration_secs = 7 * 86_400` (or `retain_hours=168`) for 7-day Litestream-style PITR!
+    pub retain_duration_secs: u64,
+    /// Optional client-side AES-256-GCM encryption key (encrypts every 4 KB page slot individually
+    /// before upload so S3/R2 never sees plaintext while preserving random-access HTTP Range GETs).
+    pub encryption_key: Option<EncryptionKey>,
+    /// Optional tenant identifier for RFC 5869 HKDF-SHA256 per-tenant key derivation:
+    /// when set alongside `encryption_key`, derives a cryptographically isolated 256-bit key
+    /// unique to this tenant (`EncryptionKey::derive_for_tenant`).
+    pub tenant_key_id: Option<String>,
+    /// Optional private LAN HTTP URL of this replica (e.g. `http://10.0.1.42:8080`), published in
+    /// `{prefix}/write_lock.json` so non-owner replicas can forward write requests directly to the
+    /// active lease holder with zero S3 handoff ping-pong!
+    pub advertise_addr: Option<String>,
+    /// Optional L2 SSD cache directory (e.g. `/tmp/litebucket-cache` or `/storage/litebucket-cache`).
+    pub disk_cache_dir: Option<PathBuf>,
+    /// Maximum L2 SSD cache size in bytes (0 = disabled).
+    pub disk_cache_bytes: usize,
+    /// When `true`, L2 cache survives restarts on persistent volumes (Kamal / VPS) so cold boots
+    /// start 100% warm with zero cold S3 Range GETs.
+    pub disk_cache_persistent: bool,
+    /// S3-outage backpressure cap for `SyncMode::Batched`: maximum total unflushed pages buffered
+    /// in RAM before new writes return `SQLITE_BUSY` cleanly to prevent OOM (default 16,384 = 64 MB;
+    /// set 0 to disable).
+    pub max_unflushed_pages: usize,
+    /// Run automatic compaction & LTX GC asynchronously on a background thread so commits
+    /// never block on large snapshot uploads (default `false` in `S3VfsOptions::new` for DST,
+    /// `true` in production dynamic URI opens!).
+    pub async_compact: bool,
+    /// Maximum number of contiguous pages (in the same S3/R2 LTX object) to coalesce into a
+    /// single HTTP Range GET on a cold page miss (default 32 = 128 KB; set to 1 to disable).
+    pub readahead_pages: usize,
+    /// Optional background L2 ephemeral-SSD warm-up limit in bytes: when `disk_cache_bytes > 0`
+    /// and the DB's logical size is `<= prefetch_bytes`, a background thread streams the DB's
+    /// pages into L2 SSD in 256 KB chunks right after boot without blocking startup.
+    pub prefetch_bytes: usize,
+    /// Enable cross-container distributed `xLock(RESERVED)` write-lease coordination
+    /// (`{prefix}/write_lock.json`) with cooperative instant handoff so overlapping containers
+    /// during rolling deploys serialize writes transparently via SQLite's native `busy_timeout`
+    /// with ZERO app-level retry wrappers.
+    pub write_lease: bool,
+    /// TTL in milliseconds for the distributed write lease (default 4000 ms; renewed off-thread).
+    pub write_lease_ttl_ms: i64,
+    /// Number of pages per immutable snapshot chunk (default `4096` = 16 MB for 4 KB pages).
+    /// Enables O(1)-RAM page tables and O(dirty-chunks) incremental compaction up to 100 GB+.
+    pub snapshot_chunk_pages: u32,
+    /// Uncommitted transaction dirty-page threshold before spilling transparently to `/tmp`
+    /// (default `8192` = 32 MB).
+    pub dirty_spill_pages: usize,
+    pub mutant_hooks: VfsMutantHooks,
+}
+
+impl S3VfsOptions {
+    pub fn new(prefix: impl Into<String>) -> Self {
+        Self {
+            prefix: prefix.into(),
+            cache_pages: 1024,
+            pin_txid: None,
+            auto_refresh_on_lock: false,
+            refresh_interval_ms: 0,
+            sync_mode: SyncMode::Strict,
+            flush_interval_ms: 100,
+            flush_max_pages: 64,
+            compact_every_txids: 0,
+            retain_txids: 32,
+            retain_duration_secs: 0,
+            encryption_key: None,
+            tenant_key_id: None,
+            advertise_addr: None,
+            disk_cache_dir: None,
+            disk_cache_bytes: 0,
+            disk_cache_persistent: false,
+            max_unflushed_pages: 16_384,
+            async_compact: false,
+            readahead_pages: 32,
+            prefetch_bytes: 0,
+            write_lease: false,
+            write_lease_ttl_ms: 4_000,
+            snapshot_chunk_pages: DEFAULT_SNAPSHOT_CHUNK_PAGES,
+            dirty_spill_pages: DEFAULT_DIRTY_SPILL_PAGES,
+            mutant_hooks: VfsMutantHooks::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WriteLockRecord {
+    owner: String,
+    epoch: u64,
+    expires_at_ms: i64,
+    #[serde(default)]
+    yield_to: Option<String>,
+    #[serde(default)]
+    owner_addr: Option<String>,
+}
+
+struct DbInner {
+    s3: Arc<dyn BlockingObjectStore>,
+    prefix: String,
+    page_size: usize,
+    pin_txid: Option<u64>,
+    auto_refresh_on_lock: bool,
+    refresh_interval_ms: u64,
+    last_refresh: Option<Instant>,
+    sync_mode: SyncMode,
+    flush_max_pages: usize,
+    compact_every_txids: u64,
+    retain_txids: u64,
+    retain_duration_secs: u64,
+    snapshot_chunk_pages: u32,
+    encryption_key: Option<EncryptionKey>,
+    advertise_addr: Option<String>,
+    known_owner_id: Option<String>,
+    known_owner_addr: Option<String>,
+    last_compacted_txid: u64,
+    async_compact: bool,
+    readahead_pages: usize,
+    last_ra_end_pgno: u32,
+    ra_window: usize,
+    compacting_in_flight: Arc<AtomicBool>,
+    flush_in_flight: Arc<AtomicBool>,
+    flush_notify: Arc<(Mutex<u64>, Condvar)>,
+    refresh_in_flight: Arc<AtomicBool>,
+    self_weak: Weak<Mutex<DbInner>>,
+    mutant_hooks: VfsMutantHooks,
+    current_txid: u64,
+    commit_pages: u32,
+    page_index: PageIndex,
+    cache: LruPageCache,
+    disk_cache: Option<Arc<Mutex<DiskPageCache>>>,
+    /// Pages modified inside the CURRENT uncommitted SQLite transaction (visible ONLY to `writer_owner`;
+    /// automatically spills to `/tmp` when exceeding `dirty_spill_pages`).
+    dirty_pages: DirtyPageBuffer,
+    pending_truncate_pages: Option<u32>,
+    /// Pages from locally COMMITTED transactions in `SyncMode::Batched` awaiting flush to S3.
+    staged_pages: BTreeMap<u32, Vec<u8>>,
+    staged_commit_pages: Option<u32>,
+    staged_commits: u64,
+    staged_since: Option<Instant>,
+    max_unflushed_pages: usize,
+    /// Pages currently being uploaded to S3 in a non-blocking `flush_staged_unlocked` call.
+    flushing_pages: BTreeMap<u32, Vec<u8>>,
+    flushing_commit_pages: Option<u32>,
+    commits: u64,
+    flushes: u64,
+    compactions: u64,
+    gc_deleted_files: u64,
+    fenced: bool,
+    fenced_events: u64,
+    /// Set when `xSync` fails inside a transaction (412 fence or S3 503) so that SQLite's
+    /// subsequent ROLLBACK writes/syncs stay strictly local and never upload a rollback LTX to S3.
+    failed_sync_in_txn: bool,
+    /// Pointer identity of the `S3MainFile` currently holding `>= SQLITE_LOCK_RESERVED`
+    /// (serializes concurrent connections in an in-process pool like `sqlx` sharing state).
+    writer_owner: Option<usize>,
+    /// Distributed cross-container write lease (`{prefix}/write_lock.json`).
+    write_lease_enabled: bool,
+    write_lease_ttl_ms: i64,
+    node_id: String,
+    lease_held_until: Option<Instant>,
+    lease_etag: Option<String>,
+    lease_epoch: u64,
+    last_write_at: Option<Instant>,
+    /// Simulation/test hook: pauses background threads (`s3ltx-flusher`, `s3ltx-lease`) to
+    /// model an OS `SIGSTOP` freeze cleanly inside multi-node in-process tests.
+    paused_bg: Arc<AtomicBool>,
+    /// Monotonically incremented on every remote LTX apply or 412 fence so every open SQLite
+    /// connection purges its internal `PCache` even if Page 1's 4-byte File Change Counter collided.
+    pager_reset_gen: u64,
+    /// Tracks an in-doubt `(attempted_txid, payload_crc64)` when a `Batched` flush hits a
+    /// transient 503/network error after `PUT`, so retry distinguishes OUR OWN committed PUT
+    /// from a competing writer's `412` fence and never drops newer `staged_pages`!
+    pending_ambiguous_flush: Option<(u64, u64)>,
+}
+
+impl DbInner {
+    fn ltx_prefix(&self) -> String {
+        format!("{}/ltx/", self.prefix.trim_end_matches('/'))
+    }
+
+    fn ltx_key(&self, txid: u64) -> String {
+        format!("{}ltx/{txid:016x}.ltx", self.prefix_slash())
+    }
+
+    fn snapshots_prefix(&self) -> String {
+        format!("{}snapshots/", self.prefix_slash())
+    }
+
+    fn manifest_key(&self) -> String {
+        format!("{}manifest.json", self.prefix_slash())
+    }
+
+    fn write_lock_key(&self) -> String {
+        format!("{}write_lock.json", self.prefix_slash())
+    }
+
+    fn prefix_slash(&self) -> String {
+        let p = self.prefix.trim_end_matches('/');
+        if p.is_empty() {
+            String::new()
+        } else {
+            format!("{p}/")
+        }
+    }
+
+    /// Fetch ONLY the 64-byte header + compact 4-byte-per-page index via Range GETs
+    /// (never downloading the 4 KB page payloads!).
+    fn fetch_ltx_header_and_index(&self, key: &str) -> Result<(LtxHeader, Vec<u32>), VfsError> {
+        fetch_ltx_header_and_index_store(self.s3.as_ref(), key)
+    }
+
+    fn apply_index_to_map(&mut self, key: &str, hdr: &LtxHeader, pgnos: &[u32]) {
+        self.page_size = hdr.page_size as usize;
+        self.page_index.set_page_size(self.page_size);
+        self.dirty_pages.set_page_size(self.page_size);
+        self.commit_pages = hdr.commit_pages;
+        self.current_txid = hdr.max_txid;
+        for (slot, &pgno) in pgnos.iter().enumerate() {
+            let (start, _end) = hdr.page_byte_range(slot);
+            self.page_index.insert_overlay(
+                pgno,
+                key,
+                start,
+                hdr.max_txid,
+                hdr.is_encrypted(),
+                hdr.is_snapshot(),
+            );
+            // Invalidate any stale cached copy of this page!
+            if !self.mutant_hooks.skip_cache_invalidation {
+                self.cache.invalidate(pgno);
+            }
+        }
+        self.page_index.retain_up_to(self.commit_pages);
+        if !self.mutant_hooks.skip_cache_invalidation {
+            self.cache.invalidate_above(self.commit_pages);
+        }
+        self.pager_reset_gen = self.pager_reset_gen.wrapping_add(1);
+    }
+
+    fn apply_chunk_manifest(&mut self, manifest: &SnapshotManifest, is_initial: bool) {
+        self.page_size = manifest.page_size as usize;
+        self.page_index.set_page_size(self.page_size);
+        self.dirty_pages.set_page_size(self.page_size);
+        self.commit_pages = manifest.commit_pages;
+        self.current_txid = manifest.snapshot_txid;
+        let cp = if manifest.chunk_pages > 0 {
+            manifest.chunk_pages
+        } else {
+            self.snapshot_chunk_pages
+        };
+        self.page_index.set_base_chunks(cp, manifest.chunks.clone());
+        self.page_index.prune_overlay_up_to_txid(manifest.snapshot_txid);
+        self.page_index.retain_up_to(self.commit_pages);
+        if !is_initial && !self.mutant_hooks.skip_cache_invalidation {
+            // Chunk commit replaced one or more 16 MB chunks: clear L1 so no stale page survives.
+            self.cache.clear();
+        }
+        self.last_compacted_txid = self.last_compacted_txid.max(manifest.snapshot_txid);
+        self.pager_reset_gen = self.pager_reset_gen.wrapping_add(1);
+    }
+
+    /// Cold-boot index load: reads manifest (if present and compatible with pin_txid) + any newer LTX headers.
+    /// For chunked snapshots (`manifest.chunks` non-empty), ZERO snapshot chunk headers need to be
+    /// fetched on cold boot — O(1) RAM page table & 2 WAN RTTs even on a 9 GB–100 GB database!
+    fn load_initial_index(&mut self) -> Result<(), VfsError> {
+        self.page_index.clear();
+        self.cache.clear();
+        self.current_txid = 0;
+        self.commit_pages = 0;
+
+        let manifest_key = self.manifest_key();
+        let ltx_prefix = self.ltx_prefix();
+
+        // Wave 1: fetch manifest.json and list ltx/ (in parallel on real S3/R2!)
+        let (manifest_res, list_res) = if self.s3.supports_parallel_io() {
+            let s3_a = Arc::clone(&self.s3);
+            let s3_b = Arc::clone(&self.s3);
+            let mk = manifest_key.clone();
+            let lp = ltx_prefix.clone();
+            std::thread::scope(|s| {
+                let h_manifest = s.spawn(move || s3_a.get_object(&mk));
+                let h_list = s.spawn(move || s3_b.list_prefix(&lp));
+                (
+                    h_manifest.join().expect("manifest thread panicked"),
+                    h_list.join().expect("list thread panicked"),
+                )
+            })
+        } else {
+            let m = self.s3.get_object(&manifest_key);
+            let l = match &m {
+                Err(S3Error::NotFound(_)) | Ok(_) => self.s3.list_prefix(&ltx_prefix),
+                Err(_) => Ok(Vec::new()),
+            };
+            (m, l)
+        };
+
+        let usable_manifest: Option<SnapshotManifest> = match manifest_res {
+            Ok(obj) => serde_json::from_slice::<SnapshotManifest>(&obj.body)
+                .ok()
+                .filter(|m| self.pin_txid.map(|pin| m.snapshot_txid <= pin).unwrap_or(true)),
+            Err(S3Error::NotFound(_)) => None,
+            Err(e) => return Err(VfsError::S3(e)),
+        };
+
+        let mut objects = list_res?;
+        objects.sort_by(|a, b| a.key.cmp(&b.key));
+
+        let base_txid = usable_manifest.as_ref().map(|m| m.snapshot_txid).unwrap_or(0);
+        let mut keys_to_fetch: Vec<String> = Vec::new();
+        let mut has_legacy_snapshot = false;
+        if let Some(ref m) = usable_manifest {
+            if !m.chunks.is_empty() {
+                // Chunked O(1) manifest: zero extra S3 GETs to index millions of pages!
+                self.apply_chunk_manifest(m, true);
+                debug!(
+                    prefix = %self.prefix,
+                    snapshot_txid = m.snapshot_txid,
+                    chunks = m.chunks.len(),
+                    pages = m.commit_pages,
+                    index_bytes = self.page_index.estimated_ram_bytes(),
+                    "loaded chunked snapshot manifest in O(1) RAM"
+                );
+            } else if !m.snapshot_key.is_empty() {
+                keys_to_fetch.push(m.snapshot_key.clone());
+                has_legacy_snapshot = true;
+            }
+        }
+        for obj in objects {
+            let Some(txid) = parse_txid_from_key(&obj.key) else {
+                continue;
+            };
+            if txid <= base_txid {
+                continue;
+            }
+            if let Some(pin) = self.pin_txid {
+                if txid > pin {
+                    break;
+                }
+            }
+            keys_to_fetch.push(obj.key);
+        }
+
+        // Wave 2: fetch legacy snapshot header (if any) + uncompacted LTX headers concurrently!
+        let mut saw_full_base = usable_manifest.is_some();
+        if !keys_to_fetch.is_empty() {
+            let fetched = fetch_ltx_headers_batch(&self.s3, &keys_to_fetch)?;
+            for (idx, (hdr, pgnos)) in fetched.into_iter().enumerate() {
+                let key = &keys_to_fetch[idx];
+                if hdr.is_chunk_commit() {
+                    let obj = self.s3.get_object(key)?;
+                    let (_, json_bytes) = decode_chunk_commit_payload(&obj.body)?;
+                    let m: SnapshotManifest = serde_json::from_slice(json_bytes).map_err(|e| {
+                        VfsError::S3(S3Error::Config(format!("invalid chunk commit manifest: {e}")))
+                    })?;
+                    self.apply_chunk_manifest(&m, false);
+                    saw_full_base = true;
+                } else {
+                    if !saw_full_base {
+                        if hdr.min_txid == 1 || hdr.is_snapshot() {
+                            saw_full_base = true;
+                        } else if let Some(pin) = self.pin_txid {
+                            return Err(VfsError::S3(S3Error::Config(format!(
+                                "requested PITR txid {pin} cannot be reconstructed: base snapshot before txid {} was already garbage-collected",
+                                hdr.min_txid
+                            ))));
+                        }
+                    }
+                    self.apply_index_to_map(key, &hdr, &pgnos);
+                }
+                if has_legacy_snapshot && idx == 0 {
+                    self.last_compacted_txid = hdr.max_txid;
+                    debug!(
+                        prefix = %self.prefix,
+                        snapshot_txid = hdr.max_txid,
+                        pages = pgnos.len(),
+                        "loaded legacy snapshot index lazily"
+                    );
+                }
+            }
+        }
+        if let Some(pin) = self.pin_txid {
+            if pin > 0 && self.current_txid == 0 {
+                return Err(VfsError::S3(S3Error::Config(format!(
+                    "requested PITR txid {pin} is unavailable or has already been garbage-collected"
+                ))));
+            }
+        }
+        self.fenced = false;
+        self.last_refresh = Some(Instant::now());
+        Ok(())
+    }
+
+    /// Incrementally discover and index all LTX files with `txid > current_txid` (up to `pin_txid`).
+    /// Uses server-side `start-after` on S3/R2 so retained PITR history is never re-listed.
+    /// If another container compacted & GC'd intermediate LTX files since our last sync (creating a
+    /// txid gap), transparently reloads the latest compacted snapshot via `load_initial_index()`.
+    fn catch_up_inner(&mut self) -> Result<u64, VfsError> {
+        let old_txid = self.current_txid;
+        let ltx_prefix = self.ltx_prefix();
+        let start_after = if self.current_txid > 0 {
+            Some(self.ltx_key(self.current_txid))
+        } else {
+            None
+        };
+        let mut objects = self
+            .s3
+            .list_prefix_after(&ltx_prefix, start_after.as_deref())?;
+        objects.sort_by(|a, b| a.key.cmp(&b.key));
+
+        let mut keys: Vec<String> = Vec::new();
+        let mut expected_next = self.current_txid + 1;
+        let mut has_gap = false;
+        for obj in objects {
+            let Some(txid) = parse_txid_from_key(&obj.key) else {
+                continue;
+            };
+            if txid <= self.current_txid {
+                continue;
+            }
+            if let Some(pin) = self.pin_txid {
+                if txid > pin {
+                    break;
+                }
+            }
+            if txid != expected_next {
+                has_gap = true;
+                break;
+            }
+            expected_next = txid + 1;
+            keys.push(obj.key);
+        }
+
+        if has_gap {
+            // Intermediate LTX files were compacted & GC'd by another container: reload from the
+            // latest snapshot manifest + tail LTX frames so zero history is ever skipped!
+            self.load_initial_index()?;
+            return Ok(self.current_txid.saturating_sub(old_txid).max(1));
+        }
+
+        let applied = keys.len() as u64;
+        if !keys.is_empty() {
+            let fetched = fetch_ltx_headers_batch(&self.s3, &keys)?;
+            for (key, (hdr, pgnos)) in keys.iter().zip(fetched.into_iter()) {
+                if hdr.is_chunk_commit() {
+                    let obj = self.s3.get_object(key)?;
+                    let (_, json_bytes) = decode_chunk_commit_payload(&obj.body)?;
+                    let m: SnapshotManifest = serde_json::from_slice(json_bytes).map_err(|e| {
+                        VfsError::S3(S3Error::Config(format!("invalid chunk commit manifest: {e}")))
+                    })?;
+                    self.apply_chunk_manifest(&m, false);
+                } else {
+                    self.apply_index_to_map(key, &hdr, &pgnos);
+                }
+            }
+            self.fenced = false;
+        }
+        self.last_refresh = Some(Instant::now());
+        Ok(applied)
+    }
+
+    /// Re-point any `page_index` entries whose old LTX file was GC'd by another container to the
+    /// live compacted snapshot in `manifest.json` (MVCC-safe).
+    fn reindex_from_manifest_on_gc_404(&mut self) -> Result<bool, VfsError> {
+        let obj = match self.s3.get_object(&self.manifest_key()) {
+            Ok(o) => o,
+            Err(S3Error::NotFound(_)) => return Ok(false),
+            Err(e) => return Err(VfsError::S3(e)),
+        };
+        let Ok(manifest) = serde_json::from_slice::<SnapshotManifest>(&obj.body) else {
+            return Ok(false);
+        };
+        if manifest.snapshot_txid > self.current_txid {
+            if self.dirty_pages.is_empty()
+                && !self.has_staged()
+                && self.flushing_pages.is_empty()
+            {
+                self.load_initial_index()?;
+                return Ok(true);
+            }
+            // Active uncommitted/staged transaction hit a GC'd LTX behind a newer compacted
+            // snapshot: never mix newer snapshot pages into an older transaction's view!
+            self.fenced = true;
+            self.fenced_events += 1;
+            self.pager_reset_gen = self.pager_reset_gen.wrapping_add(1);
+            return Err(VfsError::Fenced);
+        }
+        if !manifest.chunks.is_empty() {
+            let cp = if manifest.chunk_pages > 0 {
+                manifest.chunk_pages
+            } else {
+                self.snapshot_chunk_pages
+            };
+            self.page_index.set_base_chunks(cp, manifest.chunks.clone());
+            self.page_index.prune_overlay_up_to_txid(manifest.snapshot_txid);
+            if manifest.snapshot_txid > self.last_compacted_txid {
+                self.last_compacted_txid = manifest.snapshot_txid;
+            }
+            return Ok(true);
+        }
+        let (hdr, pgnos) = self.fetch_ltx_header_and_index(&manifest.snapshot_key)?;
+        let mut updated = false;
+        for (slot, &pgno) in pgnos.iter().enumerate() {
+            if let Some(loc) = self.page_index.get(pgno) {
+                if loc.txid <= manifest.snapshot_txid {
+                    let (start, _end) = hdr.page_byte_range(slot);
+                    self.page_index.insert_overlay(
+                        pgno,
+                        &manifest.snapshot_key,
+                        start,
+                        hdr.max_txid,
+                        hdr.is_encrypted(),
+                        hdr.is_snapshot(),
+                    );
+                    updated = true;
+                }
+            }
+        }
+        if manifest.snapshot_txid > self.last_compacted_txid {
+            self.last_compacted_txid = manifest.snapshot_txid;
+        }
+        Ok(updated)
+    }
+
+    /// Read a single 4 KB page (dirty txn -> batched staged -> L1 RAM LRU -> L2 ephemeral SSD -> L3 S3 Range GET).
+    /// On L3 miss, coalesces up to `readahead_pages` contiguous pages stored in the same LTX object
+    /// into ONE single HTTP Range GET (25x-40x faster cold scans over WAN!).
+    fn read_page(&mut self, pgno: u32) -> Result<Vec<u8>, VfsError> {
+        self.read_page_for(pgno, true)
+    }
+
+    fn read_page_for(&mut self, pgno: u32, is_writer: bool) -> Result<Vec<u8>, VfsError> {
+        if is_writer {
+            if let Some(dirty) = self.dirty_pages.get(pgno) {
+                return Ok(dirty);
+            }
+        }
+        if let Some(staged) = self.staged_pages.get(&pgno) {
+            return Ok(staged.clone());
+        }
+        if let Some(flushing) = self.flushing_pages.get(&pgno) {
+            return Ok(flushing.clone());
+        }
+        if let Some(cached) = self.cache.get(pgno) {
+            return Ok(cached.to_vec());
+        }
+        if let Some(loc) = self.page_index.get(pgno) {
+            if let Some(ref l2) = self.disk_cache {
+                if let Some(page) = l2.lock().get(&loc.key, loc.start) {
+                    self.cache.insert(pgno, page.clone());
+                    return Ok(page);
+                }
+            }
+
+            // Adaptive sequential read-ahead:
+            // - Random point lookups fetch just 1 page (4 KB, zero bandwidth waste!).
+            // - Sequential scans ramp exponentially: 1 -> 4 -> 16 -> readahead_pages (128 KB+),
+            //   and NEVER re-fetch pages already present in L1 RAM or L2 ephemeral SSD!
+            let max_ra = self.readahead_pages.max(1);
+            let target_ra = if max_ra <= 1 {
+                1
+            } else if self.last_ra_end_pgno > 0
+                && pgno > self.last_ra_end_pgno
+                && pgno <= self.last_ra_end_pgno.saturating_add(4)
+            {
+                let next_win = match self.ra_window {
+                    0 | 1 => 4,
+                    w => w.saturating_mul(4),
+                };
+                self.ra_window = next_win.min(max_ra);
+                self.ra_window
+            } else {
+                self.ra_window = 1;
+                1
+            };
+
+            let mut batch: Vec<(u32, u64)> = Vec::with_capacity(target_ra.min(64));
+            batch.push((pgno, loc.start));
+            let mut batch_end = loc.end;
+            let slot_len = if loc.encrypted {
+                self.page_size + AES_GCM_OVERHEAD
+            } else {
+                self.page_size
+            };
+            let slot_u64 = slot_len as u64;
+
+            if target_ra > 1 {
+                let l2_peek = self.disk_cache.as_ref().map(|d| d.lock());
+                for step in 1..target_ra {
+                    let next_pg = match pgno.checked_add(step as u32) {
+                        Some(p) => p,
+                        None => break,
+                    };
+                    if (is_writer && self.dirty_pages.contains_key(next_pg))
+                        || self.staged_pages.contains_key(&next_pg)
+                        || self.flushing_pages.contains_key(&next_pg)
+                        || self.cache.contains(next_pg)
+                    {
+                        break;
+                    }
+                    let Some(next_loc) = self.page_index.get(next_pg) else {
+                        break;
+                    };
+                    if next_loc.key != loc.key
+                        || next_loc.encrypted != loc.encrypted
+                        || next_loc.start != batch_end + 1
+                    {
+                        break;
+                    }
+                    if next_loc.end.saturating_sub(next_loc.start) + 1 != slot_u64 {
+                        break;
+                    }
+                    if let Some(ref l2) = l2_peek {
+                        if l2.contains(&next_loc.key, next_loc.start) {
+                            break;
+                        }
+                    }
+                    batch.push((next_pg, next_loc.start));
+                    batch_end = next_loc.end;
+                }
+            }
+            self.last_ra_end_pgno = batch.last().map(|&(p, _)| p).unwrap_or(pgno);
+
+            let bytes = match self.s3.get_range(&loc.key, loc.start, batch_end) {
+                Ok(b) => b,
+                Err(S3Error::NotFound(_)) => {
+                    // Peer container compacted & GC'd this LTX file while we held an older pointer!
+                    // Re-point GC'd entries to the live snapshot and retry once cleanly.
+                    if self.reindex_from_manifest_on_gc_404()? {
+                        if let Some(new_loc) = self.page_index.get(pgno) {
+                            let page_bytes =
+                                self.s3.get_range(&new_loc.key, new_loc.start, new_loc.end)?;
+                            let page = decode_stored_page(
+                                &page_bytes,
+                                self.page_size,
+                                &new_loc,
+                                pgno,
+                                self.encryption_key.as_ref(),
+                            )?;
+                            if let Some(ref l2) = self.disk_cache {
+                                l2.lock().insert(&new_loc.key, new_loc.start, &page);
+                            }
+                            self.cache.insert(pgno, page.clone());
+                            return Ok(page);
+                        }
+                    }
+                    return Err(VfsError::S3(S3Error::NotFound(loc.key.to_string())));
+                }
+                Err(e) => return Err(VfsError::S3(e)),
+            };
+            let mut target_page = vec![0u8; self.page_size];
+
+            let mut l2_guard = self.disk_cache.as_ref().map(|d| d.lock());
+            for (idx, &(b_pgno, b_start)) in batch.iter().enumerate() {
+                let off = idx * slot_len;
+                let end_off = (off + slot_len).min(bytes.len());
+                let raw_slice = if off < bytes.len() {
+                    &bytes[off..end_off]
+                } else {
+                    &[]
+                };
+                let page = decode_stored_page(
+                    raw_slice,
+                    self.page_size,
+                    &loc,
+                    b_pgno,
+                    self.encryption_key.as_ref(),
+                )?;
+                if let Some(ref mut l2) = l2_guard {
+                    l2.insert(&loc.key, b_start, &page);
+                }
+                if idx == 0 {
+                    target_page = page;
+                } else {
+                    self.cache.insert(b_pgno, page);
+                }
+            }
+            drop(l2_guard);
+            // Insert the requested page LAST so it is never evicted from a tiny L1 cache by read-ahead!
+            self.cache.insert(pgno, target_page.clone());
+            return Ok(target_page);
+        }
+        Ok(vec![0u8; self.page_size])
+    }
+
+    fn effective_pages_for(&self, is_writer: bool) -> u32 {
+        let base = if is_writer && self.pending_truncate_pages.is_some() {
+            self.pending_truncate_pages.unwrap()
+        } else if let Some(s) = self.staged_commit_pages {
+            s
+        } else if let Some(fl) = self.flushing_commit_pages {
+            fl
+        } else {
+            self.commit_pages
+        };
+        let max_staged = if is_writer && self.pending_truncate_pages.is_some() {
+            0
+        } else if self.staged_commit_pages.is_some() {
+            // A staged truncation supersedes any larger page numbers still in `flushing_pages`.
+            self.staged_pages.keys().next_back().copied().unwrap_or(0)
+        } else {
+            self.staged_pages
+                .keys()
+                .next_back()
+                .copied()
+                .unwrap_or(0)
+                .max(self.flushing_pages.keys().next_back().copied().unwrap_or(0))
+        };
+        let max_dirty = if is_writer {
+            self.dirty_pages.max_pgno().unwrap_or(0)
+        } else {
+            0
+        };
+        base.max(max_staged).max(max_dirty)
+    }
+
+    fn has_staged(&self) -> bool {
+        !self.staged_pages.is_empty() || self.staged_commit_pages.is_some()
+    }
+
+    fn check_not_behind_compacted_snapshot(
+        s3: &dyn BlockingObjectStore,
+        manifest_key: &str,
+        key: &str,
+        next_txid: u64,
+    ) -> Result<(), VfsError> {
+        match s3.get_object(manifest_key) {
+            Ok(obj) => {
+                if let Ok(m) = serde_json::from_slice::<SnapshotManifest>(&obj.body) {
+                    if m.snapshot_txid >= next_txid {
+                        // A long-paused zombie wrote a txid whose original LTX file was already
+                        // compacted into `manifest.json` and GC'd! Remove the ghost LTX and fence!
+                        let _ = s3.delete_object(key);
+                        return Err(VfsError::Fenced);
+                    }
+                }
+                Ok(())
+            }
+            Err(S3Error::NotFound(_)) => Ok(()),
+            Err(e) => Err(VfsError::S3(e)),
+        }
+    }
+
+    fn maybe_auto_compact(&mut self) {
+        if self.compact_every_txids == 0 || self.commit_pages == 0 {
+            return;
+        }
+        if self.current_txid.saturating_sub(self.last_compacted_txid) < self.compact_every_txids {
+            return;
+        }
+        if self.async_compact {
+            // Non-blocking background compaction: snapshot immutable page locations (zero Mutex
+            // contention while reading/uploading pages!), then run monotonic CAS + LTX GC off-thread!
+            if self
+                .compacting_in_flight
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return;
+            }
+            let s3 = Arc::clone(&self.s3);
+            let prefix_slash = self.prefix_slash();
+            let prefix = self.prefix.clone();
+            let page_size = self.page_size;
+            let commit_pages = self.commit_pages;
+            let txid = self.current_txid;
+            let retain_txids = self.retain_txids;
+            let retain_duration_secs = self.retain_duration_secs;
+            let chunk_pages = self.snapshot_chunk_pages;
+            let encryption_key = self.encryption_key.clone();
+            let index_snap = self.page_index.clone();
+            let disk_cache = self.disk_cache.clone();
+            let db_weak = self.self_weak.clone();
+            let flag = Arc::clone(&self.compacting_in_flight);
+            self.last_compacted_txid = txid;
+
+            let _ = std::thread::Builder::new()
+                .name("s3ltx-compactor".into())
+                .spawn(move || {
+                    struct ClearGuard(Arc<AtomicBool>);
+                    impl Drop for ClearGuard {
+                        fn drop(&mut self) {
+                            self.0.store(false, Ordering::SeqCst);
+                        }
+                    }
+                    let _g = ClearGuard(flag);
+                    match compact_and_gc_detached(
+                        s3,
+                        &prefix_slash,
+                        page_size,
+                        commit_pages,
+                        txid,
+                        retain_txids,
+                        retain_duration_secs,
+                        chunk_pages,
+                        encryption_key.as_ref(),
+                        &index_snap,
+                        disk_cache.as_ref(),
+                        Some(&db_weak),
+                    ) {
+                        Ok(rep) => info!(
+                            %prefix,
+                            snapshot_txid = rep.manifest.snapshot_txid,
+                            chunks = rep.manifest.chunks.len(),
+                            deleted_ltx = rep.deleted_ltx_files,
+                            "async background chunked compaction & LTX GC succeeded"
+                        ),
+                        Err(e) => warn!(%prefix, error = %e, "async background compaction warning"),
+                    }
+                });
+            return;
+        }
+
+        match self.compact_and_gc() {
+            Ok(rep) => {
+                debug!(
+                    prefix = %self.prefix,
+                    txid = rep.manifest.snapshot_txid,
+                    chunks = rep.manifest.chunks.len(),
+                    deleted_ltx = rep.deleted_ltx_files,
+                    "auto-compaction & LTX GC succeeded"
+                );
+            }
+            Err(e) => {
+                warn!(prefix = %self.prefix, error = %e, "auto-compaction warning (non-fatal)");
+            }
+        }
+    }
+
+    /// Incrementally compact ONLY modified 16 MB chunks into immutable snapshot chunk objects
+    /// and update `manifest.json` using monotonic fenced CAS (`If-None-Match: *` / `If-Match`).
+    /// Peak RAM is bounded to a single 16 MB chunk even for a 9 GB–100 GB database!
+    /// Callers MUST drain staged commits via `drain_all_staged_unlocked` before invoking.
+    fn compact(&mut self) -> Result<SnapshotManifest, VfsError> {
+        let txid = self.current_txid;
+        let prefix_slash = self.prefix_slash();
+        let manifest = build_chunked_manifest_and_upload(
+            self.s3.as_ref(),
+            &prefix_slash,
+            self.page_size,
+            self.commit_pages,
+            txid,
+            self.snapshot_chunk_pages,
+            self.encryption_key.as_ref(),
+            &self.page_index,
+            self.disk_cache.as_ref(),
+            None,
+        )?;
+        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+        let mkey = self.manifest_key();
+
+        if self.mutant_hooks.disable_manifest_cas {
+            let _ = self.s3.put_object(&mkey, manifest_bytes)?;
+            self.last_compacted_txid = txid;
+            self.compactions += 1;
+            if !manifest.chunks.is_empty() {
+                self.page_index
+                    .set_base_chunks(manifest.chunk_pages, manifest.chunks.clone());
+                self.page_index.prune_overlay_up_to_txid(txid);
+            }
+            return Ok(manifest);
+        }
+
+        // Atomic monotonic CAS update on manifest.json
+        for _ in 0..4 {
+            match self.s3.get_object(&mkey) {
+                Err(S3Error::NotFound(_)) => match self.s3.put_if_none_match(&mkey, manifest_bytes.clone()) {
+                    Ok(_) => {
+                        self.last_compacted_txid = txid;
+                        self.compactions += 1;
+                        if !manifest.chunks.is_empty() {
+                            self.page_index
+                                .set_base_chunks(manifest.chunk_pages, manifest.chunks.clone());
+                            self.page_index.prune_overlay_up_to_txid(txid);
+                        }
+                        info!(
+                            prefix = %self.prefix,
+                            snapshot_txid = txid,
+                            chunks = manifest.chunks.len(),
+                            pages = self.commit_pages,
+                            "compacted LTX history into chunked snapshot (initial)"
+                        );
+                        return Ok(manifest);
+                    }
+                    Err(S3Error::PreconditionFailed(_)) => continue,
+                    Err(e) => return Err(VfsError::S3(e)),
+                },
+                Ok(existing) => {
+                    if let Ok(cur) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
+                        if cur.snapshot_txid >= txid {
+                            // A newer or equal snapshot already exists; refuse to regress!
+                            self.last_compacted_txid = cur.snapshot_txid;
+                            return Ok(cur);
+                        }
+                    }
+                    match self.s3.put_if_match(&mkey, manifest_bytes.clone(), &existing.etag) {
+                        Ok(_) => {
+                            self.last_compacted_txid = txid;
+                            self.compactions += 1;
+                            if !manifest.chunks.is_empty() {
+                                self.page_index
+                                    .set_base_chunks(manifest.chunk_pages, manifest.chunks.clone());
+                                self.page_index.prune_overlay_up_to_txid(txid);
+                            }
+                            info!(
+                                prefix = %self.prefix,
+                                snapshot_txid = txid,
+                                chunks = manifest.chunks.len(),
+                                pages = self.commit_pages,
+                                "compacted LTX history into chunked snapshot (CAS)"
+                            );
+                            return Ok(manifest);
+                        }
+                        Err(S3Error::PreconditionFailed(_)) => continue,
+                        Err(e) => return Err(VfsError::S3(e)),
+                    }
+                }
+                Err(e) => return Err(VfsError::S3(e)),
+            }
+        }
+        Err(VfsError::Fenced)
+    }
+
+    /// Compact dirty chunks AND garbage-collect superseded LTX & unreferenced old snapshot
+    /// chunk files outside the `retain_txids` / `retain_duration_secs` PITR retention window.
+    fn compact_and_gc(&mut self) -> Result<CompactGcReport, VfsError> {
+        let manifest = self.compact()?;
+        let snap_txid = manifest.snapshot_txid;
+        let cutoff = if self.mutant_hooks.gc_deletes_uncompacted_ltx {
+            snap_txid.saturating_add(10)
+        } else {
+            // Always retain at least the snapshot's own txid watermark in `ltx/` so remote
+            // `ListObjectsV2(start_after)` catch-up calls can never see an empty tail after GC.
+            snap_txid.saturating_sub(self.retain_txids.max(1))
+        };
+
+        let mut deleted_ltx = 0u64;
+        let mut retained_ltx_keys = Vec::new();
+        let ltx_objs = self.s3.list_prefix(&self.ltx_prefix())?;
+        let min_keep_ts_ms = if self.retain_duration_secs > 0 {
+            Some(Utc::now().timestamp_millis() - (self.retain_duration_secs as i64) * 1_000)
+        } else {
+            None
+        };
+        for obj in ltx_objs {
+            let Some(t) = parse_txid_from_key(&obj.key) else {
+                continue;
+            };
+            if cutoff > 0 && t <= cutoff {
+                if let Some(min_ts) = min_keep_ts_ms {
+                    // Time-based PITR retention: fail CLOSED on transient header read error so we
+                    // never delete an LTX frame whose timestamp could not be verified!
+                    match self.fetch_ltx_header_and_index(&obj.key) {
+                        Ok((hdr, _)) if hdr.timestamp_ms >= min_ts => {
+                            retained_ltx_keys.push(obj.key);
+                            continue;
+                        }
+                        Err(_) => {
+                            retained_ltx_keys.push(obj.key);
+                            continue;
+                        }
+                        Ok(_) => {}
+                    }
+                }
+                self.s3.delete_object(&obj.key)?;
+                deleted_ltx += 1;
+            } else {
+                retained_ltx_keys.push(obj.key);
+            }
+        }
+
+        // Preserve every live chunk key referenced by the active manifest AND any retained
+        // `LTX_FLAG_CHUNK_COMMIT` frame!
+        let mut live_snap_keys: HashSet<String> = HashSet::new();
+        if !self.mutant_hooks.gc_deletes_live_unchanged_chunk {
+            if !manifest.snapshot_key.is_empty() {
+                live_snap_keys.insert(manifest.snapshot_key.clone());
+            }
+            for c in &manifest.chunks {
+                live_snap_keys.insert(c.key.clone());
+            }
+            collect_retained_chunk_commit_keys(
+                self.s3.as_ref(),
+                &retained_ltx_keys,
+                &mut live_snap_keys,
+            );
+        }
+        let mut deleted_snaps = 0u64;
+        let snap_objs = self.s3.list_prefix(&self.snapshots_prefix())?;
+        for obj in snap_objs {
+            if live_snap_keys.contains(obj.key.as_str()) {
+                continue;
+            }
+            if let Some(t) = parse_txid_from_key(&obj.key) {
+                if t < snap_txid {
+                    self.s3.delete_object(&obj.key)?;
+                    deleted_snaps += 1;
+                }
+            }
+        }
+
+        if deleted_ltx > 0 && !manifest.chunks.is_empty() {
+            let cp = if manifest.chunk_pages > 0 {
+                manifest.chunk_pages
+            } else {
+                self.snapshot_chunk_pages
+            };
+            self.page_index.set_base_chunks(cp, manifest.chunks.clone());
+            self.page_index.prune_overlay_up_to_txid(snap_txid);
+        }
+
+        self.gc_deleted_files += deleted_ltx + deleted_snaps;
+        Ok(CompactGcReport {
+            manifest,
+            deleted_ltx_files: deleted_ltx,
+            deleted_snapshot_files: deleted_snaps,
+        })
+    }
+}
+
+fn decode_stored_page(
+    raw: &[u8],
+    page_size: usize,
+    loc: &PageLocation,
+    pgno: u32,
+    encryption_key: Option<&EncryptionKey>,
+) -> Result<Vec<u8>, VfsError> {
+    if loc.encrypted {
+        let key = encryption_key.ok_or_else(|| {
+            VfsError::Ltx(LtxError::Crypto(
+                "encrypted LTX database requires LITEBUCKET_ENCRYPTION_KEY".into(),
+            ))
+        })?;
+        let plain = key
+            .decrypt_page(loc.txid, pgno, page_size as u32, loc.is_snapshot, raw)
+            .map_err(|e| VfsError::Ltx(LtxError::Crypto(e)))?;
+        Ok(plain)
+    } else {
+        let mut v = vec![0u8; page_size];
+        let take = raw.len().min(page_size);
+        v[..take].copy_from_slice(&raw[..take]);
+        Ok(v)
+    }
+}
+
+pub(crate) fn parse_txid_from_key_pub(key: &str) -> Option<u64> {
+    parse_txid_from_key(key)
+}
+
+fn parse_txid_from_key(key: &str) -> Option<u64> {
+    let fname = key.rsplit('/').next()?;
+    let stem = fname.strip_suffix(".ltx")?;
+    // Supports:
+    // - `000000000000002a.ltx`
+    // - `c00000000-000000000000002a.ltx`
+    // - `c00000000-000000000000002a-<uniq12>.ltx`
+    // - `c00000000-r4096-000000000000002a-<uniq12>.ltx`
+    if !stem.contains('-') {
+        return u64::from_str_radix(stem, 16).ok();
+    }
+    let parts: Vec<&str> = stem.split('-').collect();
+    // Skip leading chunk index (`c...`) and optional rechunk tag (`r...`), then match the
+    // 16-hex-char txid token (distinct from the 12-hex-char random uniqueness suffix).
+    for &part in parts.iter().skip(1) {
+        if part.len() == 16 && part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if let Ok(tx) = u64::from_str_radix(part, 16) {
+                return Some(tx);
+            }
+        }
+    }
+    // Fallback for any legacy shorter hex txid without suffix
+    let hex_part = parts.last()?;
+    u64::from_str_radix(hex_part, 16).ok()
+}
+
+/// Collect snapshot chunk keys referenced by retained `LTX_FLAG_CHUNK_COMMIT` frames so GC never
+/// deletes chunks still needed for PITR time-travel to a retained transaction!
+fn collect_retained_chunk_commit_keys(
+    s3: &dyn BlockingObjectStore,
+    retained_ltx_keys: &[String],
+    out_keys: &mut HashSet<String>,
+) {
+    for key in retained_ltx_keys {
+        if let Ok((hdr, _)) = fetch_ltx_header_and_index_store(s3, key) {
+            if hdr.is_chunk_commit() {
+                if let Ok(obj) = s3.get_object(key) {
+                    if let Ok((_, json_bytes)) = decode_chunk_commit_payload(&obj.body) {
+                        if let Ok(m) = serde_json::from_slice::<SnapshotManifest>(json_bytes) {
+                            if !m.snapshot_key.is_empty() {
+                                out_keys.insert(m.snapshot_key);
+                            }
+                            for c in m.chunks {
+                                out_keys.insert(c.key);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn fetch_ltx_header_and_index_store(
+    s3: &dyn BlockingObjectStore,
+    key: &str,
+) -> Result<(LtxHeader, Vec<u32>), VfsError> {
+    // Optimistically read first 4096 bytes (covers header + up to 1,008 dirty pages in 1 RTT!)
+    let chunk = s3.get_range(key, 0, 4095)?;
+    let hdr = LtxHeader::decode(&chunk)?;
+    let needed = LTX_HEADER_SIZE + hdr.index_byte_len();
+    if chunk.len() >= needed {
+        let pgnos = decode_index(&hdr, &chunk[LTX_HEADER_SIZE..needed])?;
+        return Ok((hdr, pgnos));
+    }
+    // Large snapshot index (> 1,008 pages): fetch the remainder of the index in 1 extra Range GET
+    let mut idx_buf = Vec::with_capacity(hdr.index_byte_len());
+    idx_buf.extend_from_slice(&chunk[LTX_HEADER_SIZE..]);
+    let start = chunk.len() as u64;
+    let end = (needed - 1) as u64;
+    let rest = s3.get_range(key, start, end)?;
+    idx_buf.extend_from_slice(&rest);
+    let pgnos = decode_index(&hdr, &idx_buf)?;
+    Ok((hdr, pgnos))
+}
+
+pub(crate) fn fetch_ltx_headers_batch_pub(
+    s3: &Arc<dyn BlockingObjectStore>,
+    keys: &[String],
+) -> Result<Vec<(LtxHeader, Vec<u32>)>, VfsError> {
+    fetch_ltx_headers_batch(s3, keys)
+}
+
+fn fetch_ltx_headers_batch(
+    s3: &Arc<dyn BlockingObjectStore>,
+    keys: &[String],
+) -> Result<Vec<(LtxHeader, Vec<u32>)>, VfsError> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    if keys.len() == 1 || !s3.supports_parallel_io() {
+        let mut out = Vec::with_capacity(keys.len());
+        for k in keys {
+            out.push(fetch_ltx_header_and_index_store(s3.as_ref(), k)?);
+        }
+        return Ok(out);
+    }
+
+    let workers = keys.len().min(12);
+    let next_idx = AtomicUsize::new(0);
+    let slots: Vec<Mutex<Option<Result<(LtxHeader, Vec<u32>), VfsError>>>> =
+        (0..keys.len()).map(|_| Mutex::new(None)).collect();
+
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            let s3 = Arc::clone(s3);
+            let next_idx = &next_idx;
+            let slots = &slots;
+            s.spawn(move || loop {
+                let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                if i >= keys.len() {
+                    break;
+                }
+                let res = fetch_ltx_header_and_index_store(s3.as_ref(), &keys[i]);
+                *slots[i].lock() = Some(res);
+            });
+        }
+    });
+
+    let mut out = Vec::with_capacity(keys.len());
+    for slot in slots {
+        let res = slot.into_inner().expect("missing fetched LTX header")?;
+        out.push(res);
+    }
+    Ok(out)
+}
+
+/// Group contiguous page locations in `[start_pg..=end_pg]` stored in the same S3 object into
+/// 256 KB coalesced Range GET runs.
+fn coalesce_page_runs_range(
+    index: &PageIndex,
+    start_pg: u32,
+    end_pg: u32,
+    skip_pages: &HashSet<u32>,
+    page_size: usize,
+    max_run_pages: usize,
+) -> Vec<(Arc<str>, u64, u64, PageLocation, usize, Vec<(u32, u64)>)> {
+    let mut runs = Vec::new();
+    let mut pg = start_pg.max(1);
+    while pg <= end_pg {
+        if skip_pages.contains(&pg) {
+            pg += 1;
+            continue;
+        }
+        let Some(first) = index.get(pg) else {
+            pg += 1;
+            continue;
+        };
+        let slot_len = if first.encrypted {
+            page_size + AES_GCM_OVERHEAD
+        } else {
+            page_size
+        };
+        let slot_u64 = slot_len as u64;
+        let key = Arc::clone(&first.key);
+        let start = first.start;
+        let mut end = first.end;
+        let mut entries = vec![(pg, first.start)];
+        pg += 1;
+        while pg <= end_pg && entries.len() < max_run_pages {
+            if skip_pages.contains(&pg) {
+                break;
+            }
+            let Some(next) = index.get(pg) else {
+                break;
+            };
+            if next.key != key
+                || next.encrypted != first.encrypted
+                || next.start != end + 1
+                || next.end.saturating_sub(next.start) + 1 != slot_u64
+            {
+                break;
+            }
+            end = next.end;
+            entries.push((pg, next.start));
+            pg += 1;
+        }
+        runs.push((key, start, end, first, slot_len, entries));
+    }
+    runs
+}
+
+/// Incrementally build and upload ONLY the dirty 16 MB chunks (`chunk_pages` pages per chunk)
+/// into immutable `snapshots/c{idx:08x}-{txid:016x}.ltx` objects. Untouched chunks keep their
+/// existing immutable S3 keys & txids. Peak RAM is strictly bounded to ONE chunk (~16–32 MB)
+/// regardless of whether the database is 50 MB, 9 GB, or 100 GB!
+#[allow(clippy::too_many_arguments)]
+fn build_chunked_manifest_and_upload(
+    s3: &dyn BlockingObjectStore,
+    prefix_slash: &str,
+    page_size: usize,
+    commit_pages: u32,
+    txid: u64,
+    chunk_pages: u32,
+    encryption_key: Option<&EncryptionKey>,
+    index: &PageIndex,
+    disk_cache: Option<&Arc<Mutex<DiskPageCache>>>,
+    mut dirty_override: Option<&mut DirtyPageBuffer>,
+) -> Result<SnapshotManifest, VfsError> {
+    let chunk_pages = chunk_pages.max(1);
+    let now_ms = Utc::now().timestamp_millis();
+    if commit_pages == 0 {
+        return Ok(SnapshotManifest {
+            snapshot_txid: txid,
+            snapshot_key: String::new(),
+            page_size: page_size as u32,
+            commit_pages: 0,
+            updated_at_ms: now_ms,
+            chunk_pages,
+            chunks: Vec::new(),
+        });
+    }
+
+    let total_chunks = commit_pages.div_ceil(chunk_pages);
+    let mut dirty_chunks = index.dirty_chunk_indices(commit_pages, chunk_pages);
+    if let Some(ref d) = dirty_override {
+        for c in d.touched_chunks(chunk_pages) {
+            if c < total_chunks {
+                dirty_chunks.insert(c);
+            }
+        }
+    }
+
+    // Seed resulting chunk list from existing base chunks (only reused when chunk_pages matches).
+    let mut out_chunks: Vec<Option<SnapshotChunk>> = vec![None; total_chunks as usize];
+    if index.chunk_pages() == chunk_pages {
+        for existing in index.chunks() {
+            if (existing.chunk_idx as usize) < out_chunks.len()
+                && !dirty_chunks.contains(&existing.chunk_idx)
+            {
+                out_chunks[existing.chunk_idx as usize] = Some(existing.clone());
+            }
+        }
+    }
+
+    let dirty_list: Vec<u32> = dirty_chunks
+        .into_iter()
+        .filter(|&c| c < total_chunks)
+        .collect();
+
+    // Never overwrite an existing snapshot chunk object at the same `txid` when re-chunking
+    // with a different `chunk_pages` (preserves strict S3 object immutability for self & peers!).
+    let rechunk_collision = index.chunk_pages() != chunk_pages
+        && index.chunks().iter().any(|c| c.txid == txid);
+
+    // Helper for processing & uploading ONE single 16 MB chunk (bounded to ~16-32 MB RAM).
+    let upload_one_chunk = |cidx: u32,
+                            dirty_slice: Option<BTreeMap<u32, Vec<u8>>>|
+     -> Result<SnapshotChunk, VfsError> {
+        let start_pg = cidx * chunk_pages + 1;
+        let end_pg = ((cidx + 1) * chunk_pages).min(commit_pages);
+        let count = (end_pg - start_pg + 1) as usize;
+
+        let mut chunk_pages_vec: Vec<Option<Vec<u8>>> = vec![None; count];
+        let mut have_pages: HashSet<u32> = HashSet::new();
+
+        if let Some(ds) = dirty_slice {
+            for (pg, bytes) in ds {
+                chunk_pages_vec[(pg - start_pg) as usize] = Some(bytes);
+                have_pages.insert(pg);
+            }
+        }
+
+        if let Some(l2) = disk_cache {
+            let mut l2_g = l2.lock();
+            for pg in start_pg..=end_pg {
+                if have_pages.contains(&pg) {
+                    continue;
+                }
+                if let Some(loc) = index.get(pg) {
+                    if let Some(p) = l2_g.get(&loc.key, loc.start) {
+                        chunk_pages_vec[(pg - start_pg) as usize] = Some(p);
+                        have_pages.insert(pg);
+                    }
+                }
+            }
+        }
+
+        for (key, start, end, sample_loc, slot_len, entries) in
+            coalesce_page_runs_range(index, start_pg, end_pg, &have_pages, page_size, 64)
+        {
+            let bytes = s3.get_range(&key, start, end)?;
+            for (idx, &(pgno, _)) in entries.iter().enumerate() {
+                let off = idx * slot_len;
+                let end_off = (off + slot_len).min(bytes.len());
+                let raw = if off < bytes.len() {
+                    &bytes[off..end_off]
+                } else {
+                    &[]
+                };
+                let page = decode_stored_page(raw, page_size, &sample_loc, pgno, encryption_key)?;
+                chunk_pages_vec[(pgno - start_pg) as usize] = Some(page);
+            }
+        }
+
+        let mut encoded_entries: Vec<(u32, Vec<u8>)> = Vec::with_capacity(count);
+        for (i, slot) in chunk_pages_vec.into_iter().enumerate() {
+            let pg = start_pg + (i as u32);
+            encoded_entries.push((pg, slot.unwrap_or_else(|| vec![0u8; page_size])));
+        }
+
+        let snap_bytes = encode_ltx_entries_with_key(
+            LTX_FLAG_SNAPSHOT,
+            page_size as u32,
+            commit_pages,
+            1,
+            txid,
+            now_ms,
+            &encoded_entries,
+            encryption_key,
+        )?;
+        let snap_hdr = LtxHeader::decode(&snap_bytes)?;
+        let uniq = &uuid::Uuid::new_v4().simple().to_string()[..12];
+        let snap_key = if rechunk_collision {
+            format!("{prefix_slash}snapshots/c{cidx:08x}-r{chunk_pages}-{txid:016x}-{uniq}.ltx")
+        } else {
+            format!("{prefix_slash}snapshots/c{cidx:08x}-{txid:016x}-{uniq}.ltx")
+        };
+        let _ = s3.put_if_none_match(&snap_key, snap_bytes)?;
+        Ok(SnapshotChunk {
+            chunk_idx: cidx,
+            key: snap_key,
+            txid,
+            page_count: count as u32,
+            data_offset: snap_hdr.data_start_offset(),
+            encrypted: snap_hdr.is_encrypted(),
+        })
+    };
+
+    // Parallelize up to 4 concurrent 16 MB chunk uploads on real S3/R2 when multiple chunks are dirty
+    // (3-4x faster over WAN, capped to ~64 MB peak RAM!). Deterministic simulators stay single-threaded.
+    if s3.supports_parallel_io() && dirty_override.is_none() && dirty_list.len() > 1 {
+        let workers = dirty_list.len().min(4);
+        let next_pos = AtomicUsize::new(0);
+        let results: Vec<Mutex<Option<Result<SnapshotChunk, VfsError>>>> =
+            (0..dirty_list.len()).map(|_| Mutex::new(None)).collect();
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let next_pos = &next_pos;
+                let dirty_list = &dirty_list;
+                let results = &results;
+                let upload_one_chunk = &upload_one_chunk;
+                scope.spawn(move || loop {
+                    let pos = next_pos.fetch_add(1, Ordering::Relaxed);
+                    if pos >= dirty_list.len() {
+                        break;
+                    }
+                    let cidx = dirty_list[pos];
+                    *results[pos].lock() = Some(upload_one_chunk(cidx, None));
+                });
+            }
+        });
+        for (pos, slot) in results.into_iter().enumerate() {
+            let chunk = slot.into_inner().expect("chunk worker result")?;
+            out_chunks[dirty_list[pos] as usize] = Some(chunk);
+        }
+    } else {
+        for cidx in dirty_list {
+            let start_pg = cidx * chunk_pages + 1;
+            let end_pg = ((cidx + 1) * chunk_pages).min(commit_pages);
+            let dirty_slice = if let Some(ref mut d) = dirty_override {
+                Some(
+                    d.read_range(start_pg, end_pg)
+                        .map_err(|e| VfsError::S3(S3Error::Config(format!("spill read error: {e}"))))?,
+                )
+            } else {
+                None
+            };
+            let chunk = upload_one_chunk(cidx, dirty_slice)?;
+            out_chunks[cidx as usize] = Some(chunk);
+        }
+    }
+
+    let final_chunks: Vec<SnapshotChunk> = out_chunks
+        .into_iter()
+        .enumerate()
+        .map(|(idx, c)| {
+            c.ok_or_else(|| {
+                VfsError::S3(S3Error::Config(format!(
+                    "missing compacted snapshot chunk {idx}"
+                )))
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let snapshot_key = final_chunks
+        .first()
+        .map(|c| c.key.clone())
+        .unwrap_or_default();
+
+    Ok(SnapshotManifest {
+        snapshot_txid: txid,
+        snapshot_key,
+        page_size: page_size as u32,
+        commit_pages,
+        updated_at_ms: now_ms,
+        chunk_pages,
+        chunks: final_chunks,
+    })
+}
+
+/// Spawn a non-blocking background thread that streams contiguous 256 KB runs of a newly opened
+/// database into the L2 ephemeral-SSD cache right after boot (zero DbInner Mutex contention!).
+fn spawn_l2_prefetcher(
+    s3: Arc<dyn BlockingObjectStore>,
+    disk_cache: Arc<Mutex<DiskPageCache>>,
+    index: PageIndex,
+    commit_pages: u32,
+    page_size: usize,
+    prefetch_bytes: usize,
+    encryption_key: Option<EncryptionKey>,
+) {
+    let logical_bytes = (commit_pages as usize).saturating_mul(page_size);
+    if commit_pages == 0 || prefetch_bytes == 0 || logical_bytes > prefetch_bytes {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("s3ltx-prefetch".into())
+        .spawn(move || {
+            let empty_skip = HashSet::new();
+            let runs = coalesce_page_runs_range(&index, 1, commit_pages, &empty_skip, page_size, 64);
+            for (key, start, end, sample_loc, slot_len, entries) in runs {
+                let Ok(bytes) = s3.get_range(&key, start, end) else {
+                    break;
+                };
+                let mut l2 = disk_cache.lock();
+                for (idx, &(pgno, p_start)) in entries.iter().enumerate() {
+                    let off = idx * slot_len;
+                    if off + slot_len <= bytes.len() {
+                        if let Ok(plain) = decode_stored_page(
+                            &bytes[off..off + slot_len],
+                            page_size,
+                            &sample_loc,
+                            pgno,
+                            encryption_key.as_ref(),
+                        ) {
+                            l2.insert(&key, p_start, &plain);
+                        }
+                    }
+                }
+            }
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compact_and_gc_detached(
+    s3: Arc<dyn BlockingObjectStore>,
+    prefix_slash: &str,
+    page_size: usize,
+    commit_pages: u32,
+    txid: u64,
+    retain_txids: u64,
+    retain_duration_secs: u64,
+    chunk_pages: u32,
+    encryption_key: Option<&EncryptionKey>,
+    index: &PageIndex,
+    disk_cache: Option<&Arc<Mutex<DiskPageCache>>>,
+    db_weak: Option<&Weak<Mutex<DbInner>>>,
+) -> Result<CompactGcReport, VfsError> {
+    let manifest = build_chunked_manifest_and_upload(
+        s3.as_ref(),
+        prefix_slash,
+        page_size,
+        commit_pages,
+        txid,
+        chunk_pages,
+        encryption_key,
+        index,
+        disk_cache,
+        None,
+    )?;
+    let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+    let mkey = format!("{prefix_slash}manifest.json");
+
+    let mut applied_manifest = manifest.clone();
+    let mut cas_committed = false;
+    for _ in 0..4 {
+        match s3.get_object(&mkey) {
+            Err(S3Error::NotFound(_)) => match s3.put_if_none_match(&mkey, manifest_bytes.clone()) {
+                Ok(_) => {
+                    cas_committed = true;
+                    break;
+                }
+                Err(S3Error::PreconditionFailed(_)) => continue,
+                Err(e) => return Err(VfsError::S3(e)),
+            },
+            Ok(existing) => {
+                if let Ok(cur) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
+                    if cur.snapshot_txid >= txid {
+                        applied_manifest = cur;
+                        cas_committed = true;
+                        break;
+                    }
+                }
+                match s3.put_if_match(&mkey, manifest_bytes.clone(), &existing.etag) {
+                    Ok(_) => {
+                        cas_committed = true;
+                        break;
+                    }
+                    Err(S3Error::PreconditionFailed(_)) => continue,
+                    Err(e) => return Err(VfsError::S3(e)),
+                }
+            }
+            Err(e) => return Err(VfsError::S3(e)),
+        }
+    }
+    if !cas_committed {
+        return Err(VfsError::Fenced);
+    }
+
+    let snap_txid = applied_manifest.snapshot_txid;
+    let cutoff = snap_txid.saturating_sub(retain_txids.max(1));
+
+    // BEFORE deleting any superseded LTX files, re-point live PageIndex base chunks so in-flight
+    // readers in this process never hit a 404 on a deleted LTX frame!
+    if let Some(weak) = db_weak {
+        if let Some(arc) = weak.upgrade() {
+            if !applied_manifest.chunks.is_empty() && applied_manifest.snapshot_txid == txid {
+                let mut g = arc.lock();
+                g.page_index.set_base_chunks(
+                    applied_manifest.chunk_pages,
+                    applied_manifest.chunks.clone(),
+                );
+                g.page_index.prune_overlay_up_to_txid(txid);
+                g.compactions += 1;
+            }
+        }
+    }
+
+    let mut deleted_ltx = 0u64;
+    let mut retained_ltx_keys = Vec::new();
+    let min_keep_ts_ms = if retain_duration_secs > 0 {
+        Some(Utc::now().timestamp_millis() - (retain_duration_secs as i64) * 1_000)
+    } else {
+        None
+    };
+    let ltx_objs = s3.list_prefix(&format!("{prefix_slash}ltx/"))?;
+    for obj in ltx_objs {
+        let Some(t) = parse_txid_from_key(&obj.key) else {
+            continue;
+        };
+        if cutoff > 0 && t <= cutoff {
+            if let Some(min_ts) = min_keep_ts_ms {
+                // Fail CLOSED on transient header read error so we never delete an LTX frame
+                // whose PITR timestamp could not be verified!
+                match fetch_ltx_header_and_index_store(s3.as_ref(), &obj.key) {
+                    Ok((hdr, _)) if hdr.timestamp_ms >= min_ts => {
+                        retained_ltx_keys.push(obj.key);
+                        continue;
+                    }
+                    Err(_) => {
+                        retained_ltx_keys.push(obj.key);
+                        continue;
+                    }
+                    Ok(_) => {}
+                }
+            }
+            let _ = s3.delete_object(&obj.key);
+            deleted_ltx += 1;
+        } else {
+            retained_ltx_keys.push(obj.key);
+        }
+    }
+
+    // Preserve every live chunk key referenced by the active manifest AND any retained
+    // `LTX_FLAG_CHUNK_COMMIT` frame!
+    let mut live_snap_keys: HashSet<String> = HashSet::new();
+    if !applied_manifest.snapshot_key.is_empty() {
+        live_snap_keys.insert(applied_manifest.snapshot_key.clone());
+    }
+    for c in &applied_manifest.chunks {
+        live_snap_keys.insert(c.key.clone());
+    }
+    collect_retained_chunk_commit_keys(s3.as_ref(), &retained_ltx_keys, &mut live_snap_keys);
+    let mut deleted_snaps = 0u64;
+    let snap_objs = s3.list_prefix(&format!("{prefix_slash}snapshots/"))?;
+    for obj in snap_objs {
+        if live_snap_keys.contains(obj.key.as_str()) {
+            continue;
+        }
+        if let Some(t) = parse_txid_from_key(&obj.key) {
+            if t < snap_txid {
+                let _ = s3.delete_object(&obj.key);
+                deleted_snaps += 1;
+            }
+        }
+    }
+    if deleted_ltx + deleted_snaps > 0 {
+        if let Some(weak) = db_weak {
+            if let Some(arc) = weak.upgrade() {
+                arc.lock().gc_deleted_files += deleted_ltx + deleted_snaps;
+            }
+        }
+    }
+    Ok(CompactGcReport {
+        manifest: applied_manifest,
+        deleted_ltx_files: deleted_ltx,
+        deleted_snapshot_files: deleted_snaps,
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PushReport {
+    pub prefix: String,
+    pub source_path: String,
+    pub page_size: u32,
+    pub commit_pages: u32,
+    pub bytes_uploaded: usize,
+    pub txid: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PullReport {
+    pub prefix: String,
+    pub output_path: String,
+    pub txid: u64,
+    pub page_size: u32,
+    pub commit_pages: u32,
+    pub bytes_written: u64,
+    pub integrity_check: String,
+}
+
+/// Import an existing local SQLite database file into S3/R2 as `txid=1` (checkpointing any
+/// pending WAL frames first and verifying `PRAGMA integrity_check == ok`).
+/// Refuses to overwrite an existing S3 prefix unless `force == true`.
+pub fn push_sqlite_file(
+    s3_cfg: S3Config,
+    prefix: &str,
+    local_path: &Path,
+    force: bool,
+) -> Result<PushReport, VfsError> {
+    let client = Arc::new(BlockingS3Client::new(s3_cfg)?);
+    client.ensure_bucket()?;
+    let key = EncryptionKey::from_env().map_err(|e| VfsError::Ltx(LtxError::Crypto(e)))?;
+    push_sqlite_file_with_store_opts(client, prefix, local_path, force, key)
+}
+
+pub fn push_sqlite_file_with_store(
+    client: Arc<dyn BlockingObjectStore>,
+    prefix: &str,
+    local_path: &Path,
+    force: bool,
+) -> Result<PushReport, VfsError> {
+    push_sqlite_file_with_store_opts(client, prefix, local_path, force, None)
+}
+
+pub fn push_sqlite_file_with_store_opts(
+    client: Arc<dyn BlockingObjectStore>,
+    prefix: &str,
+    local_path: &Path,
+    force: bool,
+    encryption_key: Option<EncryptionKey>,
+) -> Result<PushReport, VfsError> {
+    if !local_path.exists() {
+        return Err(VfsError::S3(S3Error::Config(format!(
+            "local sqlite file not found: {}",
+            local_path.display()
+        ))));
+    }
+    // Checkpoint any WAL frames into the main DB file and verify integrity before uploading!
+    {
+        let conn = Connection::open(local_path)?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let check: String = conn.query_row("PRAGMA integrity_check;", [], |r| r.get(0))?;
+        if check != "ok" {
+            return Err(VfsError::S3(S3Error::Config(format!(
+                "refusing to push corrupt sqlite file ({check})"
+            ))));
+        }
+    }
+
+    let mut file = std::fs::File::open(local_path)
+        .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?
+        .len();
+    if file_len < 100 {
+        return Err(VfsError::S3(S3Error::Config(
+            "input file is not a valid SQLite 3 database".into(),
+        )));
+    }
+    let mut header100 = [0u8; 100];
+    file.read_exact(&mut header100)
+        .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+    if &header100[..16] != b"SQLite format 3\0" {
+        return Err(VfsError::S3(S3Error::Config(
+            "input file is not a valid SQLite 3 database".into(),
+        )));
+    }
+    let raw_ps = u16::from_be_bytes([header100[16], header100[17]]) as usize;
+    let page_size = if raw_ps == 1 { 65536 } else { raw_ps };
+    if page_size == 0 || (file_len as usize) % page_size != 0 {
+        return Err(VfsError::S3(S3Error::Config(format!(
+            "unexpected sqlite file length {} for page_size {}",
+            file_len, page_size
+        ))));
+    }
+    let commit_pages = (file_len / (page_size as u64)) as u32;
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+
+    let p = prefix.trim_end_matches('/');
+    let prefix_slash = if p.is_empty() {
+        String::new()
+    } else {
+        format!("{p}/")
+    };
+
+    if force {
+        for sub in ["ltx/", "snapshots/"] {
+            if let Ok(objs) = client.list_prefix(&format!("{prefix_slash}{sub}")) {
+                for o in objs {
+                    let _ = client.delete_object(&o.key);
+                }
+            }
+        }
+        let _ = client.delete_object(&format!("{prefix_slash}manifest.json"));
+    }
+
+    let now_ms = Utc::now().timestamp_millis();
+    let chunk_pages = std::env::var("LITEBUCKET_SNAPSHOT_CHUNK_PAGES")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&n| n >= 4)
+        .unwrap_or(DEFAULT_SNAPSHOT_CHUNK_PAGES);
+
+    // Small DBs (<= 16 MB / 4,096 pages): upload directly as a single `ltx/0000...0001.ltx`.
+    // Large DBs (> 16 MB, e.g. 9 GB!): stream one 16 MB chunk at a time into immutable
+    // `snapshots/c{idx:08x}-0000...0001.ltx` chunks + atomic `LTX_FLAG_CHUNK_COMMIT` txid=1
+    // + `manifest.json` so peak RAM never exceeds ~32 MB and never hits S3's 5 GB PUT cap!
+    let uploaded_len = if commit_pages <= chunk_pages {
+        let mut entries = Vec::with_capacity(commit_pages as usize);
+        for pg in 1..=commit_pages {
+            let mut page = vec![0u8; page_size];
+            file.read_exact(&mut page)
+                .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+            if pg == 1 {
+                if page[18] == 2 {
+                    page[18] = 1;
+                }
+                if page[19] == 2 {
+                    page[19] = 1;
+                }
+            }
+            entries.push((pg, page));
+        }
+        let ltx_bytes = encode_ltx_entries_with_key(
+            LTX_FLAG_INCREMENTAL,
+            page_size as u32,
+            commit_pages,
+            1,
+            1,
+            now_ms,
+            &entries,
+            encryption_key.as_ref(),
+        )?;
+        let len = ltx_bytes.len();
+        let key = format!("{prefix_slash}ltx/{:016x}.ltx", 1u64);
+        if force {
+            client.put_object(&key, ltx_bytes)?;
+        } else {
+            match client.put_if_none_match(&key, ltx_bytes) {
+                Ok(_) => {}
+                Err(S3Error::PreconditionFailed(_)) => {
+                    return Err(VfsError::S3(S3Error::Config(format!(
+                        "prefix '{prefix}' already exists in S3 (pass --force to overwrite)"
+                    ))));
+                }
+                Err(e) => return Err(VfsError::S3(e)),
+            }
+        }
+        len
+    } else {
+        // Check prefix isn't already populated unless `--force`
+        if !force {
+            let ltx1_key = format!("{prefix_slash}ltx/{:016x}.ltx", 1u64);
+            if client.get_object(&ltx1_key).is_ok() {
+                return Err(VfsError::S3(S3Error::Config(format!(
+                    "prefix '{prefix}' already exists in S3 (pass --force to overwrite)"
+                ))));
+            }
+        }
+        let total_chunks = commit_pages.div_ceil(chunk_pages);
+        let mut chunks = Vec::with_capacity(total_chunks as usize);
+        let mut total_uploaded = 0usize;
+
+        let upload_push_chunk = |cidx: u32| -> Result<(SnapshotChunk, usize), VfsError> {
+            let mut f = std::fs::File::open(local_path)
+                .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+            let start_pg = cidx * chunk_pages + 1;
+            let end_pg = ((cidx + 1) * chunk_pages).min(commit_pages);
+            let count = (end_pg - start_pg + 1) as usize;
+            let start_byte = ((start_pg - 1) as u64) * (page_size as u64);
+            f.seek(SeekFrom::Start(start_byte))
+                .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+            let mut entries = Vec::with_capacity(count);
+            for pg in start_pg..=end_pg {
+                let mut page = vec![0u8; page_size];
+                f.read_exact(&mut page)
+                    .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+                if pg == 1 {
+                    if page[18] == 2 {
+                        page[18] = 1;
+                    }
+                    if page[19] == 2 {
+                        page[19] = 1;
+                    }
+                }
+                entries.push((pg, page));
+            }
+            let snap_bytes = encode_ltx_entries_with_key(
+                LTX_FLAG_SNAPSHOT,
+                page_size as u32,
+                commit_pages,
+                1,
+                1,
+                now_ms,
+                &entries,
+                encryption_key.as_ref(),
+            )?;
+            let snap_hdr = LtxHeader::decode(&snap_bytes)?;
+            let uniq = &uuid::Uuid::new_v4().simple().to_string()[..12];
+            let snap_key = format!("{prefix_slash}snapshots/c{cidx:08x}-{:016x}-{uniq}.ltx", 1u64);
+            let sz = snap_bytes.len();
+            client.put_if_none_match(&snap_key, snap_bytes)?;
+            Ok((
+                SnapshotChunk {
+                    chunk_idx: cidx,
+                    key: snap_key,
+                    txid: 1,
+                    page_count: count as u32,
+                    data_offset: snap_hdr.data_start_offset(),
+                    encrypted: snap_hdr.is_encrypted(),
+                },
+                sz,
+            ))
+        };
+
+        if client.supports_parallel_io() && total_chunks > 1 {
+            let workers = (total_chunks as usize).min(4);
+            let next_c = AtomicUsize::new(0);
+            let results: Vec<Mutex<Option<Result<(SnapshotChunk, usize), VfsError>>>> =
+                (0..total_chunks).map(|_| Mutex::new(None)).collect();
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    let next_c = &next_c;
+                    let results = &results;
+                    let upload_push_chunk = &upload_push_chunk;
+                    scope.spawn(move || loop {
+                        let c = next_c.fetch_add(1, Ordering::Relaxed) as u32;
+                        if c >= total_chunks {
+                            break;
+                        }
+                        *results[c as usize].lock() = Some(upload_push_chunk(c));
+                    });
+                }
+            });
+            for slot in results {
+                let (ch, sz) = slot.into_inner().expect("push worker result")?;
+                chunks.push(ch);
+                total_uploaded += sz;
+            }
+        } else {
+            for cidx in 0..total_chunks {
+                let (ch, sz) = upload_push_chunk(cidx)?;
+                chunks.push(ch);
+                total_uploaded += sz;
+            }
+        }
+        let snapshot_key = chunks.first().map(|c| c.key.clone()).unwrap_or_default();
+        let manifest = SnapshotManifest {
+            snapshot_txid: 1,
+            snapshot_key,
+            page_size: page_size as u32,
+            commit_pages,
+            updated_at_ms: now_ms,
+            chunk_pages,
+            chunks,
+        };
+        let manifest_json = serde_json::to_vec(&manifest).unwrap();
+        let ltx_bytes = encode_chunk_commit_ltx(
+            page_size as u32,
+            commit_pages,
+            1,
+            now_ms,
+            &manifest_json,
+        );
+        total_uploaded += ltx_bytes.len();
+        let ltx_key = format!("{prefix_slash}ltx/{:016x}.ltx", 1u64);
+        if force {
+            client.put_object(&ltx_key, ltx_bytes)?;
+        } else {
+            match client.put_if_none_match(&ltx_key, ltx_bytes) {
+                Ok(_) => {}
+                Err(S3Error::PreconditionFailed(_)) => {
+                    return Err(VfsError::S3(S3Error::Config(format!(
+                        "prefix '{prefix}' already exists in S3 (pass --force to overwrite)"
+                    ))));
+                }
+                Err(e) => return Err(VfsError::S3(e)),
+            }
+        }
+        client.put_object(&format!("{prefix_slash}manifest.json"), manifest_json)?;
+        total_uploaded
+    };
+
+    Ok(PushReport {
+        prefix: prefix.to_string(),
+        source_path: local_path.display().to_string(),
+        page_size: page_size as u32,
+        commit_pages,
+        bytes_uploaded: uploaded_len,
+        txid: 1,
+    })
+}
+
+/// Materialize an S3/R2 `s3ltx` database (either live head or a historical `pin_txid` PITR
+/// snapshot!) into a standard local `.sqlite3` file and verify `PRAGMA integrity_check == ok`.
+/// Streams pages directly to disk in 256 KB coalesced Range GETs (O(1) RAM even for a 9 GB DB!).
+pub fn pull_sqlite_file(
+    s3_cfg: S3Config,
+    prefix: &str,
+    out_path: &Path,
+    pin_txid: Option<u64>,
+) -> Result<PullReport, VfsError> {
+    let client = Arc::new(BlockingS3Client::new(s3_cfg)?);
+    let key = EncryptionKey::from_env().map_err(|e| VfsError::Ltx(LtxError::Crypto(e)))?;
+    pull_sqlite_file_with_store_opts(client, prefix, out_path, pin_txid, key)
+}
+
+pub fn pull_sqlite_file_with_store(
+    store: Arc<dyn BlockingObjectStore>,
+    prefix: &str,
+    out_path: &Path,
+    pin_txid: Option<u64>,
+) -> Result<PullReport, VfsError> {
+    pull_sqlite_file_with_store_opts(store, prefix, out_path, pin_txid, None)
+}
+
+pub fn pull_sqlite_file_with_store_opts(
+    store: Arc<dyn BlockingObjectStore>,
+    prefix: &str,
+    out_path: &Path,
+    pin_txid: Option<u64>,
+    encryption_key: Option<EncryptionKey>,
+) -> Result<PullReport, VfsError> {
+    let mut opts = S3VfsOptions::new(prefix);
+    opts.pin_txid = pin_txid;
+    opts.readahead_pages = 64;
+    opts.encryption_key = encryption_key;
+    let db = S3SqliteDb::open_with_store(store, opts)?;
+
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+        }
+    }
+    let tmp_path = out_path.with_extension("sqlite3.tmp");
+    let (txid, page_size, commit_pages, bytes_written) = {
+        let mut g = db.state.inner.lock();
+        let cp = g.commit_pages;
+        let ps = g.page_size;
+        let tx = g.current_txid;
+        let out_file = std::fs::File::create(&tmp_path)
+            .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+        let mut writer = BufWriter::with_capacity(256 * 1024, out_file);
+        let mut written = 0u64;
+        for pgno in 1..=cp {
+            let page = g.read_page(pgno)?;
+            writer
+                .write_all(&page)
+                .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+            written += page.len() as u64;
+        }
+        writer
+            .flush()
+            .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+        (tx, ps, cp, written)
+    };
+
+    std::fs::rename(&tmp_path, out_path)
+        .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+
+    let verify_conn = Connection::open(out_path)?;
+    let check: String = verify_conn.query_row("PRAGMA integrity_check;", [], |r| r.get(0))?;
+
+    Ok(PullReport {
+        prefix: prefix.to_string(),
+        output_path: out_path.display().to_string(),
+        txid,
+        page_size: page_size as u32,
+        commit_pages,
+        bytes_written,
+        integrity_check: check,
+    })
+}
+
+/// Shared handle registered with our custom SQLite VFS.
+#[derive(Clone)]
+struct S3DbState {
+    inner: Arc<Mutex<DbInner>>,
+}
+
+static REGISTRY: OnceLock<RwLock<HashMap<String, S3DbState>>> = OnceLock::new();
+static SHARED_BATCHED: OnceLock<RwLock<HashMap<String, Weak<Mutex<DbInner>>>>> = OnceLock::new();
+static OPEN_DBS: OnceLock<Mutex<Vec<Weak<Mutex<DbInner>>>>> = OnceLock::new();
+static VFS_INIT: Once = Once::new();
+
+fn registry() -> &'static RwLock<HashMap<String, S3DbState>> {
+    REGISTRY.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn shared_batched() -> &'static RwLock<HashMap<String, Weak<Mutex<DbInner>>>> {
+    SHARED_BATCHED.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn open_dbs() -> &'static Mutex<Vec<Weak<Mutex<DbInner>>>> {
+    OPEN_DBS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+struct AtomicClearGuard(Arc<AtomicBool>);
+impl Drop for AtomicClearGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Lock-free `xSync` commit: holds `inner.lock()` only for sub-millisecond in-memory encoding
+/// and index updates, releasing the mutex across the blocking S3 `PUT If-None-Match: *` so
+/// concurrent readers in the same process continue reading L1/L2 pages at sub-millisecond speed!
+fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
+    let mut g = inner.lock();
+    if g.pin_txid.is_some() {
+        return Err(VfsError::Fenced);
+    }
+    if g.sync_mode == SyncMode::Batched && g.fenced {
+        g.dirty_pages.clear();
+        g.pending_truncate_pages = None;
+        g.failed_sync_in_txn = true;
+        return Err(VfsError::Fenced);
+    }
+    if g.failed_sync_in_txn && !g.mutant_hooks.disable_rollback_sync_suppression {
+        if !g.mutant_hooks.skip_dirty_clear_on_fence {
+            g.dirty_pages.clear();
+            g.pending_truncate_pages = None;
+        }
+        return Ok(());
+    }
+    if g.dirty_pages.is_empty() && g.pending_truncate_pages.is_none() {
+        return Ok(());
+    }
+
+    // Huge transaction path (e.g. bulk load, CREATE INDEX on multi-GB table, or VACUUM):
+    // When a single transaction dirties > `snapshot_chunk_pages` (16 MB) or has already spilled
+    // to `/tmp`, stream ONLY the touched 16 MB chunks directly into immutable snapshot chunks
+    // and commit atomically via `LTX_FLAG_CHUNK_COMMIT` (`PUT If-None-Match: *`) — peak RAM
+    // stays bounded to ~32 MB even for a multi-GB single transaction!
+    let huge_chunk_commit = g.dirty_pages.is_spilled()
+        || g.dirty_pages.len() > (g.snapshot_chunk_pages as usize);
+    if huge_chunk_commit {
+        if g.has_staged() || !g.flushing_pages.is_empty() {
+            // Drain prior small staged/in-flight batched commits first so txid ordering is strictly monotonic.
+            drop(g);
+            drain_all_staged_unlocked(inner, false)?;
+            g = inner.lock();
+        }
+        let new_commit_pages = g.effective_pages_for(true);
+        let next_txid = g.current_txid + 1;
+        let prefix_slash = g.prefix_slash();
+        let page_size = g.page_size;
+        let chunk_pages = g.snapshot_chunk_pages;
+        let s3 = Arc::clone(&g.s3);
+        let enc_key = g.encryption_key.clone();
+        let disk_cache = g.disk_cache.clone();
+        let index_snap = g.page_index.clone();
+        let mkey = g.manifest_key();
+        let ltx_key = g.ltx_key(next_txid);
+        let corrupt_chunk_crc = g.mutant_hooks.corrupt_chunk_commit_manifest_crc;
+        let prefix = g.prefix.clone();
+        let mut dirty_buf = std::mem::replace(
+            &mut g.dirty_pages,
+            DirtyPageBuffer::new(page_size, DEFAULT_DIRTY_SPILL_PAGES),
+        );
+        drop(g);
+
+        let manifest = match build_chunked_manifest_and_upload(
+            s3.as_ref(),
+            &prefix_slash,
+            page_size,
+            new_commit_pages,
+            next_txid,
+            chunk_pages,
+            enc_key.as_ref(),
+            &index_snap,
+            disk_cache.as_ref(),
+            Some(&mut dirty_buf),
+        ) {
+            Ok(m) => m,
+            Err(e) => {
+                let mut g = inner.lock();
+                g.dirty_pages = dirty_buf;
+                g.failed_sync_in_txn = true;
+                return Err(e);
+            }
+        };
+        let manifest_json = serde_json::to_vec(&manifest).unwrap();
+        let mut ltx_bytes = encode_chunk_commit_ltx(
+            page_size as u32,
+            new_commit_pages,
+            next_txid,
+            manifest.updated_at_ms,
+            &manifest_json,
+        );
+        if corrupt_chunk_crc && ltx_bytes.len() > LTX_HEADER_SIZE + 4 {
+            let last = ltx_bytes.len() - 1;
+            ltx_bytes[last] ^= 0x01;
+        }
+
+        let verified_res: Result<(), VfsError> = match s3.put_if_none_match(&ltx_key, ltx_bytes) {
+            Ok(_) => DbInner::check_not_behind_compacted_snapshot(
+                s3.as_ref(),
+                &mkey,
+                &ltx_key,
+                next_txid,
+            ),
+            Err(S3Error::PreconditionFailed(_)) => Err(VfsError::Fenced),
+            Err(e) => Err(VfsError::S3(e)),
+        };
+
+        // Best-effort monotonic CAS on `manifest.json` so future cold boots see the new chunks in Wave 1!
+        if verified_res.is_ok() {
+            for _ in 0..4 {
+                match s3.get_object(&mkey) {
+                    Err(S3Error::NotFound(_)) => {
+                        if s3.put_if_none_match(&mkey, manifest_json.clone()).is_ok() {
+                            break;
+                        }
+                    }
+                    Ok(existing) => {
+                        if let Ok(cur) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
+                            if cur.snapshot_txid >= next_txid {
+                                break;
+                            }
+                        }
+                        if s3.put_if_match(&mkey, manifest_json.clone(), &existing.etag).is_ok() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+
+        let mut g = inner.lock();
+        // Restore the spill buffer (preserving configured spill_threshold_pages & spill_events counter).
+        dirty_buf.clear();
+        g.dirty_pages = dirty_buf;
+        match verified_res {
+            Ok(()) => {
+                g.apply_chunk_manifest(&manifest, false);
+                g.pending_truncate_pages = None;
+                g.commits += 1;
+                g.flushes += 1;
+                g.fenced = false;
+                g.last_write_at = Some(Instant::now());
+                Ok(())
+            }
+            Err(VfsError::Fenced) => {
+                warn!(
+                    %prefix,
+                    attempted_txid = next_txid,
+                    "HUGE CHUNK COMMIT FENCED BY S3 412 If-None-Match: *"
+                );
+                g.pending_truncate_pages = None;
+                g.fenced = true;
+                g.fenced_events += 1;
+                g.failed_sync_in_txn = true;
+                g.pager_reset_gen = g.pager_reset_gen.wrapping_add(1);
+                g.lease_held_until = None;
+                g.lease_etag = None;
+                Err(VfsError::Fenced)
+            }
+            Err(e) => {
+                g.pending_truncate_pages = None;
+                g.failed_sync_in_txn = true;
+                Err(e)
+            }
+        }
+    } else if g.sync_mode == SyncMode::Batched {
+        let new_commit_pages = g.effective_pages_for(true);
+        let schema_changed = if g.write_lease_enabled {
+            if let Some(new_p1) = g.dirty_pages.get(1) {
+                if new_p1.len() >= 44 {
+                    let old_cookie = g
+                        .staged_pages
+                        .get(&1)
+                        .or_else(|| g.flushing_pages.get(&1))
+                        .map(|v| v.as_slice())
+                        .or_else(|| g.cache.peek(1))
+                        .and_then(|p| p.get(40..44));
+                    old_cookie != Some(&new_p1[40..44])
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if g.max_unflushed_pages > 0
+            && g.staged_pages.len() + g.flushing_pages.len() >= g.max_unflushed_pages
+        {
+            g.dirty_pages.clear();
+            g.pending_truncate_pages = None;
+            return Err(VfsError::Backpressure);
+        }
+        let dirty = g
+            .dirty_pages
+            .take_all_to_map()
+            .map_err(|e| VfsError::S3(S3Error::Config(format!("dirty spill read error: {e}"))))?;
+        for (pgno, bytes) in dirty {
+            g.staged_pages.insert(pgno, bytes);
+        }
+        g.staged_pages.retain(|&pg, _| pg <= new_commit_pages);
+        g.staged_commit_pages = Some(new_commit_pages);
+        g.pending_truncate_pages = None;
+        g.commits += 1;
+        g.staged_commits += 1;
+        if g.staged_since.is_none() {
+            g.staged_since = Some(Instant::now());
+        }
+        g.last_write_at = Some(Instant::now());
+        let should_flush = schema_changed
+            || (g.flush_max_pages > 0 && g.staged_pages.len() >= g.flush_max_pages);
+        let notify = Arc::clone(&g.flush_notify);
+        drop(g);
+        if should_flush {
+            let _ = flush_staged_unlocked(inner)?;
+        } else {
+            // Wake pipelined background flusher immediately at t=0ms (no artificial sleep lag!).
+            let mut ep = notify.0.lock();
+            *ep = ep.wrapping_add(1);
+            notify.1.notify_one();
+        }
+        Ok(())
+    } else {
+        // Strict mode (normal transaction <= 16 MB): prepare immutable LTX frame under lock, upload LOCK-FREE!
+        let new_commit_pages = g.effective_pages_for(true);
+        let next_txid = g.current_txid + 1;
+        let now_ms = Utc::now().timestamp_millis();
+        let dirty = g
+            .dirty_pages
+            .take_all_to_map()
+            .map_err(|e| VfsError::S3(S3Error::Config(format!("dirty spill read error: {e}"))))?;
+        let mut ltx_bytes = encode_ltx_with_key(
+            LTX_FLAG_INCREMENTAL,
+            g.page_size as u32,
+            new_commit_pages,
+            next_txid,
+            next_txid,
+            now_ms,
+            &dirty,
+            g.encryption_key.as_ref(),
+        )?;
+        let hdr = LtxHeader::decode(&ltx_bytes)?;
+        if g.mutant_hooks.corrupt_uploaded_ltx_bit && ltx_bytes.len() > LTX_HEADER_SIZE + 8 {
+            let idx = ltx_bytes.len() - 1;
+            ltx_bytes[idx] ^= 0x01;
+        }
+        let key = g.ltx_key(next_txid);
+        let mkey = g.manifest_key();
+        let s3 = Arc::clone(&g.s3);
+        let prefix = g.prefix.clone();
+        drop(g);
+
+        // Blocking network PUT runs WITHOUT holding DbInner's Mutex!
+        let verified_res: Result<(), VfsError> = match s3.put_if_none_match(&key, ltx_bytes) {
+            Ok(_) => DbInner::check_not_behind_compacted_snapshot(s3.as_ref(), &mkey, &key, next_txid),
+            Err(S3Error::PreconditionFailed(_)) => Err(VfsError::Fenced),
+            Err(e) => Err(VfsError::S3(e)),
+        };
+
+        let mut g = inner.lock();
+        match verified_res {
+            Ok(()) => {
+                let l2_arc = g.disk_cache.clone();
+                let mut l2_guard = l2_arc.as_ref().map(|d| d.lock());
+                for (slot, (pgno, page_bytes)) in dirty.into_iter().enumerate() {
+                    let (start, _end) = hdr.page_byte_range(slot);
+                    if let Some(ref mut l2) = l2_guard {
+                        l2.insert(&key, start, &page_bytes);
+                    }
+                    g.page_index.insert_overlay(
+                        pgno,
+                        &key,
+                        start,
+                        hdr.max_txid,
+                        hdr.is_encrypted(),
+                        hdr.is_snapshot(),
+                    );
+                    g.cache.insert(pgno, page_bytes);
+                }
+                drop(l2_guard);
+                g.page_index.retain_up_to(new_commit_pages);
+                g.cache.invalidate_above(new_commit_pages);
+                g.commit_pages = new_commit_pages;
+                g.current_txid = next_txid;
+                g.pending_truncate_pages = None;
+                g.commits += 1;
+                g.flushes += 1;
+                g.fenced = false;
+                g.last_write_at = Some(Instant::now());
+                g.maybe_auto_compact();
+                Ok(())
+            }
+            Err(VfsError::Fenced) => {
+                warn!(
+                    %prefix,
+                    attempted_txid = next_txid,
+                    "FENCED BY S3 412 If-None-Match: *! Discarding uncommitted dirty pages"
+                );
+                if g.mutant_hooks.skip_dirty_clear_on_fence {
+                    g.dirty_pages.restore_from_map(dirty);
+                } else {
+                    g.dirty_pages.clear();
+                    g.pending_truncate_pages = None;
+                }
+                g.fenced = true;
+                g.fenced_events += 1;
+                g.failed_sync_in_txn = true;
+                g.pager_reset_gen = g.pager_reset_gen.wrapping_add(1);
+                g.lease_held_until = None;
+                g.lease_etag = None;
+                Err(VfsError::Fenced)
+            }
+            Err(e) => {
+                g.dirty_pages.clear();
+                g.pending_truncate_pages = None;
+                g.failed_sync_in_txn = true;
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Lock-free `SyncMode::Batched` flush: moves `staged_pages` into `flushing_pages`, drops
+/// `inner.lock()` across `s3.put_if_none_match`, and merges results back without blocking
+/// concurrent reads OR new local batched commits!
+/// Fully drain ALL staged AND currently in-flight `flushing_pages` commits to S3.
+/// Unlike checking `has_staged()` before flushing, this acquires the `flush_in_flight` barrier
+/// unconditionally and loops until BOTH `staged_pages` and `flushing_pages` are completely empty.
+fn drain_all_staged_unlocked(
+    inner: &Arc<Mutex<DbInner>>,
+    lease_already_verified: bool,
+) -> Result<bool, VfsError> {
+    let mut flushed_any = false;
+    loop {
+        let did_flush = flush_staged_unlocked_impl(inner, lease_already_verified)?;
+        if did_flush {
+            flushed_any = true;
+        }
+        let g = inner.lock();
+        if !g.has_staged() && g.flushing_pages.is_empty() {
+            return Ok(flushed_any);
+        }
+    }
+}
+
+fn flush_staged_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<bool, VfsError> {
+    flush_staged_unlocked_impl(inner, false)
+}
+
+fn flush_staged_unlocked_impl(
+    inner: &Arc<Mutex<DbInner>>,
+    lease_already_verified: bool,
+) -> Result<bool, VfsError> {
+    let flush_flag = Arc::clone(&inner.lock().flush_in_flight);
+    while flush_flag
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let _guard = AtomicClearGuard(flush_flag);
+
+    // Lease fence guard (for `write_lease = true`):
+    // Steady-state flushes pass the 50 ns in-RAM `lease_held_until > Instant::now()` check with
+    // ZERO extra S3 requests. If a SIGSTOP zombie wakes up AFTER its local lease deadline expired,
+    // verify `write_lock.json` still belongs to us BEFORE uploading `ltx/{next_txid}` so a zombie
+    // can NEVER race ahead of a new live Batched lease holder and steal `ltx/{next_txid}`!
+    let verify_lease = {
+        let g = inner.lock();
+        if !g.has_staged() {
+            return Ok(false);
+        }
+        if g.write_lease_enabled
+            && !lease_already_verified
+            && !g
+                .lease_held_until
+                .map(|t| t > Instant::now())
+                .unwrap_or(false)
+        {
+            Some((Arc::clone(&g.s3), g.write_lock_key(), g.node_id.clone()))
+        } else {
+            None
+        }
+    };
+    if let Some((s3_l, lock_key, my_node_id)) = verify_lease {
+        match s3_l.get_object(&lock_key) {
+            Ok(obj) => {
+                let stolen = serde_json::from_slice::<WriteLockRecord>(&obj.body)
+                    .map(|rec| !rec.owner.is_empty() && rec.owner != my_node_id)
+                    .unwrap_or(false);
+                if stolen {
+                    let mut g = inner.lock();
+                    if !g.mutant_hooks.skip_staged_clear_on_batched_fence {
+                        g.staged_pages.clear();
+                        g.staged_commit_pages = None;
+                        g.staged_commits = 0;
+                    }
+                    g.fenced = true;
+                    g.fenced_events += 1;
+                    g.pager_reset_gen = g.pager_reset_gen.wrapping_add(1);
+                    g.lease_held_until = None;
+                    g.lease_etag = None;
+                    g.pending_ambiguous_flush = None;
+                    return Err(VfsError::Fenced);
+                }
+            }
+            Err(S3Error::NotFound(_)) => {}
+            Err(e) => return Err(VfsError::S3(e)),
+        }
+    }
+
+    // Phase 0: If the previous Batched flush ended in an ambiguous 503/network error, probe
+    // `ltx/{attempted_txid}` first so we distinguish OUR OWN committed PUT (same CRC64!)
+    // from a competing container's 412 fence and never discard newer `staged_pages`!
+    let ambig_probe = {
+        let g = inner.lock();
+        g.pending_ambiguous_flush
+            .filter(|&(txid, _)| txid == g.current_txid + 1)
+            .map(|(txid, crc)| {
+                (
+                    Arc::clone(&g.s3),
+                    g.ltx_key(txid),
+                    g.manifest_key(),
+                    txid,
+                    crc,
+                )
+            })
+    };
+    if let Some((s3_p, key_p, mkey_p, txid_p, expected_crc)) = ambig_probe {
+        match fetch_ltx_header_and_index_store(s3_p.as_ref(), &key_p) {
+            Ok((hdr_p, pgnos_p)) => {
+                if hdr_p.payload_crc64 == expected_crc {
+                    if let Err(e) = DbInner::check_not_behind_compacted_snapshot(
+                        s3_p.as_ref(),
+                        &mkey_p,
+                        &key_p,
+                        txid_p,
+                    ) {
+                        if matches!(e, VfsError::Fenced) {
+                            let mut g = inner.lock();
+                            g.pending_ambiguous_flush = None;
+                            if !g.mutant_hooks.skip_staged_clear_on_batched_fence {
+                                g.staged_pages.clear();
+                                g.staged_commit_pages = None;
+                                g.staged_commits = 0;
+                            }
+                            g.fenced = true;
+                            g.fenced_events += 1;
+                            g.pager_reset_gen = g.pager_reset_gen.wrapping_add(1);
+                            g.lease_held_until = None;
+                            g.lease_etag = None;
+                        }
+                        return Err(e);
+                    }
+                    // Our own ambiguous PUT succeeded! Advance current_txid, update page_locations
+                    // AND invalidate/promote L1 cache so `g.cache` never serves stale pre-PUT pages!
+                    let mut g = inner.lock();
+                    g.pending_ambiguous_flush = None;
+                    for (slot, &pgno) in pgnos_p.iter().enumerate() {
+                        let (start, _end) = hdr_p.page_byte_range(slot);
+                        g.page_index.insert_overlay(
+                            pgno,
+                            &key_p,
+                            start,
+                            hdr_p.max_txid,
+                            hdr_p.is_encrypted(),
+                            hdr_p.is_snapshot(),
+                        );
+                        g.cache.invalidate(pgno);
+                    }
+                    g.page_index.retain_up_to(hdr_p.commit_pages);
+                    g.cache.invalidate_above(hdr_p.commit_pages);
+                    g.commit_pages = hdr_p.commit_pages;
+                    g.current_txid = txid_p;
+                    g.flushes += 1;
+                    g.fenced = false;
+                    if g.staged_commits == 0 {
+                        // Zero newer commits arrived after the ambiguous PUT: promote staged pages
+                        // cleanly into L1 cache and clear the staged buffer!
+                        let promoted = std::mem::take(&mut g.staged_pages);
+                        for (pgno, page_bytes) in promoted {
+                            if pgno <= hdr_p.commit_pages {
+                                g.cache.insert(pgno, page_bytes);
+                            }
+                        }
+                        g.staged_commit_pages = None;
+                        g.maybe_auto_compact();
+                        return Ok(true);
+                    }
+                    // Newer commits arrived after the ambiguous PUT: fall through and flush them as txid+1!
+                } else {
+                    // Different CRC64 at `txid_p`: a competing writer truly beat us -> fence!
+                    let mut g = inner.lock();
+                    g.pending_ambiguous_flush = None;
+                    if !g.mutant_hooks.skip_staged_clear_on_batched_fence {
+                        g.staged_pages.clear();
+                        g.staged_commit_pages = None;
+                        g.staged_commits = 0;
+                    }
+                    g.fenced = true;
+                    g.fenced_events += 1;
+                    g.pager_reset_gen = g.pager_reset_gen.wrapping_add(1);
+                    g.lease_held_until = None;
+                    g.lease_etag = None;
+                    return Err(VfsError::Fenced);
+                }
+            }
+            Err(VfsError::S3(S3Error::NotFound(_))) => {
+                // Ambiguous PUT did NOT land in S3: safe to clear marker and retry upload at txid_p!
+                inner.lock().pending_ambiguous_flush = None;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    let (s3, key, mkey, ltx_bytes, hdr, next_txid, new_commit_pages, prefix) = {
+        let mut g = inner.lock();
+        if !g.has_staged() {
+            return Ok(false);
+        }
+        if g.pin_txid.is_some() {
+            return Err(VfsError::Fenced);
+        }
+        let max_staged = g.staged_pages.keys().next_back().copied().unwrap_or(0);
+        let new_commit_pages = g
+            .staged_commit_pages
+            .unwrap_or(g.commit_pages)
+            .max(max_staged);
+        let next_txid = g.current_txid + 1;
+        let now_ms = Utc::now().timestamp_millis();
+        let mut ltx_bytes = encode_ltx_with_key(
+            LTX_FLAG_INCREMENTAL,
+            g.page_size as u32,
+            new_commit_pages,
+            next_txid,
+            next_txid,
+            now_ms,
+            &g.staged_pages,
+            g.encryption_key.as_ref(),
+        )?;
+        let hdr = LtxHeader::decode(&ltx_bytes)?;
+        if g.mutant_hooks.corrupt_uploaded_ltx_bit && ltx_bytes.len() > LTX_HEADER_SIZE + 8 {
+            let idx = ltx_bytes.len() - 1;
+            ltx_bytes[idx] ^= 0x01;
+        }
+        let key = g.ltx_key(next_txid);
+        let mkey = g.manifest_key();
+        g.flushing_pages = std::mem::take(&mut g.staged_pages);
+        g.flushing_commit_pages = g.staged_commit_pages.take();
+        g.staged_commits = 0;
+        (
+            Arc::clone(&g.s3),
+            key,
+            mkey,
+            ltx_bytes,
+            hdr,
+            next_txid,
+            new_commit_pages,
+            g.prefix.clone(),
+        )
+    };
+
+    let verified_res: Result<(), VfsError> = match s3.put_if_none_match(&key, ltx_bytes) {
+        Ok(_) => DbInner::check_not_behind_compacted_snapshot(s3.as_ref(), &mkey, &key, next_txid),
+        Err(S3Error::PreconditionFailed(_)) => Err(VfsError::Fenced),
+        Err(e) => Err(VfsError::S3(e)),
+    };
+
+    let mut g = inner.lock();
+    match verified_res {
+        Ok(()) => {
+            let flushed = std::mem::take(&mut g.flushing_pages);
+            g.flushing_commit_pages = None;
+            let l2_arc = g.disk_cache.clone();
+            let mut l2_guard = l2_arc.as_ref().map(|d| d.lock());
+            for (slot, (pgno, page_bytes)) in flushed.into_iter().enumerate() {
+                let (start, _end) = hdr.page_byte_range(slot);
+                if let Some(ref mut l2) = l2_guard {
+                    l2.insert(&key, start, &page_bytes);
+                }
+                g.page_index.insert_overlay(
+                    pgno,
+                    &key,
+                    start,
+                    hdr.max_txid,
+                    hdr.is_encrypted(),
+                    hdr.is_snapshot(),
+                );
+                if !g.staged_pages.contains_key(&pgno) {
+                    g.cache.insert(pgno, page_bytes);
+                }
+            }
+            drop(l2_guard);
+            g.page_index.retain_up_to(new_commit_pages);
+            g.cache.invalidate_above(new_commit_pages);
+            g.commit_pages = new_commit_pages;
+            g.current_txid = next_txid;
+            g.flushes += 1;
+            g.fenced = false;
+            g.pending_ambiguous_flush = None;
+            if g.staged_pages.is_empty() && g.flushing_pages.is_empty() {
+                g.staged_since = None;
+            }
+            g.maybe_auto_compact();
+            Ok(true)
+        }
+        Err(VfsError::Fenced) => {
+            warn!(
+                %prefix,
+                attempted_txid = next_txid,
+                "BATCHED FLUSH FENCED BY S3 412 If-None-Match: *! Clearing staged write-back buffer"
+            );
+            if !g.mutant_hooks.skip_staged_clear_on_batched_fence {
+                g.flushing_pages.clear();
+                g.flushing_commit_pages = None;
+                g.staged_pages.clear();
+                g.staged_commit_pages = None;
+                g.staged_commits = 0;
+                g.staged_since = None;
+            } else {
+                // Mutant #9: simulate forgetting to clear staged pages on 412 fence.
+                let prev_flushing = std::mem::take(&mut g.flushing_pages);
+                for (pgno, bytes) in prev_flushing {
+                    g.staged_pages.entry(pgno).or_insert(bytes);
+                }
+            }
+            g.fenced = true;
+            g.fenced_events += 1;
+            g.pager_reset_gen = g.pager_reset_gen.wrapping_add(1);
+            g.lease_held_until = None;
+            g.lease_etag = None;
+            g.pending_ambiguous_flush = None;
+            Err(VfsError::Fenced)
+        }
+        Err(e) => {
+            // Merge flushing_pages back UNDER any newer staged_pages so next flush retries safely,
+            // and trim to `staged_commit_pages` so truncated pages from the earlier flush cannot resurrect!
+            let prev_flushing = std::mem::take(&mut g.flushing_pages);
+            for (pgno, bytes) in prev_flushing {
+                g.staged_pages.entry(pgno).or_insert(bytes);
+            }
+            if g.staged_commit_pages.is_none() {
+                g.staged_commit_pages = g.flushing_commit_pages.take();
+            } else {
+                g.flushing_commit_pages = None;
+            }
+            if let Some(cp) = g.staged_commit_pages {
+                g.staged_pages.retain(|&pg, _| pg <= cp);
+            }
+            g.pending_ambiguous_flush = Some((next_txid, hdr.payload_crc64));
+            Err(e)
+        }
+    }
+}
+
+/// Non-blocking background refresh triggered when `refresh_interval_ms > 0`: performs
+/// `ListObjectsV2(start-after)` + parallel LTX header fetches WITHOUT holding `inner.lock()`,
+/// keeping warm `GET` reads at sub-millisecond latency even across refresh boundaries!
+fn spawn_background_catch_up(inner: Arc<Mutex<DbInner>>) {
+    let flag = Arc::clone(&inner.lock().refresh_in_flight);
+    if flag
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("s3ltx-refresh".into())
+        .spawn(move || {
+            let _guard = AtomicClearGuard(flag);
+            let (s3, ltx_prefix, start_after, base_txid, pin_txid) = {
+                let g = inner.lock();
+                if g.has_staged() || !g.flushing_pages.is_empty() {
+                    return;
+                }
+                let sa = if g.current_txid > 0 {
+                    Some(g.ltx_key(g.current_txid))
+                } else {
+                    None
+                };
+                (
+                    Arc::clone(&g.s3),
+                    g.ltx_prefix(),
+                    sa,
+                    g.current_txid,
+                    g.pin_txid,
+                )
+            };
+            let Ok(mut objects) = s3.list_prefix_after(&ltx_prefix, start_after.as_deref()) else {
+                return;
+            };
+            objects.sort_by(|a, b| a.key.cmp(&b.key));
+            let mut keys = Vec::new();
+            let mut expected_next = base_txid + 1;
+            let mut has_gap = false;
+            for obj in objects {
+                let Some(txid) = parse_txid_from_key(&obj.key) else {
+                    continue;
+                };
+                if txid <= base_txid {
+                    continue;
+                }
+                if let Some(pin) = pin_txid {
+                    if txid > pin {
+                        break;
+                    }
+                }
+                if txid != expected_next {
+                    has_gap = true;
+                    break;
+                }
+                expected_next = txid + 1;
+                keys.push(obj.key);
+            }
+            if has_gap {
+                let mut g = inner.lock();
+                if !g.has_staged() && g.flushing_pages.is_empty() {
+                    let _ = g.load_initial_index();
+                }
+                return;
+            }
+            if keys.is_empty() {
+                return;
+            }
+            let Ok(fetched) = fetch_ltx_headers_batch(&s3, &keys) else {
+                return;
+            };
+            // Pre-fetch any `LTX_FLAG_CHUNK_COMMIT` manifests OFF-LOCK so we never block readers
+            // and never skip applying chunked manifests (>16 MB txns, restores, or rekeys)!
+            enum FetchedFrame {
+                Standard {
+                    key: String,
+                    hdr: LtxHeader,
+                    pgnos: Vec<u32>,
+                },
+                ChunkCommit {
+                    max_txid: u64,
+                    manifest: SnapshotManifest,
+                },
+            }
+            let mut frames = Vec::with_capacity(keys.len());
+            for (key, (hdr, pgnos)) in keys.into_iter().zip(fetched.into_iter()) {
+                if hdr.is_chunk_commit() {
+                    let Ok(obj) = s3.get_object(&key) else {
+                        return;
+                    };
+                    let Ok((_, json_bytes)) = decode_chunk_commit_payload(&obj.body) else {
+                        return;
+                    };
+                    let Ok(manifest) = serde_json::from_slice::<SnapshotManifest>(json_bytes) else {
+                        return;
+                    };
+                    frames.push(FetchedFrame::ChunkCommit {
+                        max_txid: hdr.max_txid,
+                        manifest,
+                    });
+                } else {
+                    frames.push(FetchedFrame::Standard { key, hdr, pgnos });
+                }
+            }
+            let mut g = inner.lock();
+            if g.has_staged() || !g.flushing_pages.is_empty() {
+                return;
+            }
+            for frame in frames {
+                match frame {
+                    FetchedFrame::Standard { key, hdr, pgnos } => {
+                        if hdr.max_txid > g.current_txid {
+                            g.apply_index_to_map(&key, &hdr, &pgnos);
+                        }
+                    }
+                    FetchedFrame::ChunkCommit { max_txid, manifest } => {
+                        if max_txid > g.current_txid {
+                            g.apply_chunk_manifest(&manifest, false);
+                        }
+                    }
+                }
+            }
+            g.fenced = false;
+            g.last_refresh = Some(Instant::now());
+        });
+}
+
+enum LeaseClaim {
+    Claimed { etag: String, epoch: u64 },
+    Busy {
+        owner_id: Option<String>,
+        owner_addr: Option<String>,
+    },
+    Error,
+}
+
+fn try_claim_or_request_yield(
+    s3: &Arc<dyn BlockingObjectStore>,
+    lock_key: &str,
+    node_id: &str,
+    advertise_addr: Option<&str>,
+    ttl_ms: i64,
+) -> LeaseClaim {
+    let now = Utc::now().timestamp_millis();
+    let addr_opt = advertise_addr.map(|s| s.to_string());
+    match s3.get_object(lock_key) {
+        Err(S3Error::NotFound(_)) => {
+            let rec = WriteLockRecord {
+                owner: node_id.to_string(),
+                epoch: 1,
+                expires_at_ms: now + ttl_ms,
+                yield_to: None,
+                owner_addr: addr_opt,
+            };
+            let body = serde_json::to_vec(&rec).unwrap();
+            match s3.put_if_none_match(lock_key, body) {
+                Ok(etag) => LeaseClaim::Claimed { etag, epoch: 1 },
+                Err(S3Error::PreconditionFailed(_)) => LeaseClaim::Busy {
+                    owner_id: None,
+                    owner_addr: None,
+                },
+                Err(_) => LeaseClaim::Error,
+            }
+        }
+        Ok(obj) => {
+            let Ok(mut rec) = serde_json::from_slice::<WriteLockRecord>(&obj.body) else {
+                // Corrupt lock record: overwrite cleanly via If-Match.
+                let fresh = WriteLockRecord {
+                    owner: node_id.to_string(),
+                    epoch: 1,
+                    expires_at_ms: now + ttl_ms,
+                    yield_to: None,
+                    owner_addr: addr_opt,
+                };
+                return match s3.put_if_match(lock_key, serde_json::to_vec(&fresh).unwrap(), &obj.etag) {
+                    Ok(etag) => LeaseClaim::Claimed { etag, epoch: 1 },
+                    Err(S3Error::PreconditionFailed(_)) => LeaseClaim::Busy {
+                        owner_id: None,
+                        owner_addr: None,
+                    },
+                    Err(_) => LeaseClaim::Error,
+                };
+            };
+
+            // Already handed off to us, or free, or expired (e.g., old container SIGKILLed)!
+            if rec.owner == node_id || rec.owner.is_empty() || rec.expires_at_ms <= now {
+                let next_epoch = rec.epoch.saturating_add(1);
+                let claimed = WriteLockRecord {
+                    owner: node_id.to_string(),
+                    epoch: next_epoch,
+                    expires_at_ms: now + ttl_ms,
+                    yield_to: None,
+                    owner_addr: addr_opt,
+                };
+                match s3.put_if_match(lock_key, serde_json::to_vec(&claimed).unwrap(), &obj.etag) {
+                    Ok(etag) => LeaseClaim::Claimed {
+                        etag,
+                        epoch: next_epoch,
+                    },
+                    Err(S3Error::PreconditionFailed(_)) => LeaseClaim::Busy {
+                        owner_id: None,
+                        owner_addr: None,
+                    },
+                    Err(_) => LeaseClaim::Error,
+                }
+            } else {
+                let owner_id = Some(rec.owner.clone());
+                let owner_addr = rec.owner_addr.clone();
+                // Another live container currently owns the lease: request cooperative handoff!
+                if rec.yield_to.as_deref() != Some(node_id) {
+                    rec.yield_to = Some(node_id.to_string());
+                    let _ = s3.put_if_match(lock_key, serde_json::to_vec(&rec).unwrap(), &obj.etag);
+                }
+                LeaseClaim::Busy {
+                    owner_id,
+                    owner_addr,
+                }
+            }
+        }
+        Err(_) => LeaseClaim::Error,
+    }
+}
+
+/// Single cooperative lease poll/handoff/renewal step shared by the `s3ltx-lease` background
+/// thread and deterministic simulation (`litebucket-sim`). Returns `true` if the lease was
+/// handed off to another waiting container.
+fn poll_write_lease_unlocked(arc: &Arc<Mutex<DbInner>>) -> bool {
+    let (held, prev_held_until, s3, lock_key, node_id, advertise_addr, ttl_ms) = {
+        let g = arc.lock();
+        (
+            g.lease_held_until.is_some(),
+            g.lease_held_until,
+            Arc::clone(&g.s3),
+            g.write_lock_key(),
+            g.node_id.clone(),
+            g.advertise_addr.clone(),
+            g.write_lease_ttl_ms,
+        )
+    };
+    if !held {
+        return false;
+    }
+
+    let obj = match s3.get_object(&lock_key) {
+        Ok(o) => o,
+        Err(S3Error::NotFound(_)) => {
+            // Lease object was explicitly deleted (e.g. out-of-band `litebucket restore`):
+            // drop our local lease immediately and trigger a background catch-up!
+            {
+                let mut g = arc.lock();
+                g.lease_held_until = None;
+                g.lease_etag = None;
+                g.known_owner_id = None;
+                g.known_owner_addr = None;
+            }
+            spawn_background_catch_up(Arc::clone(arc));
+            return false;
+        }
+        Err(_) => return false,
+    };
+    let Ok(rec) = serde_json::from_slice::<WriteLockRecord>(&obj.body) else {
+        return false;
+    };
+    if rec.owner != node_id {
+        let mut g = arc.lock();
+        g.lease_held_until = None;
+        g.lease_etag = None;
+        g.known_owner_id = (!rec.owner.is_empty()).then_some(rec.owner);
+        g.known_owner_addr = rec.owner_addr;
+        return false;
+    }
+    if let Some(ref target) = rec.yield_to {
+        if target != &node_id {
+            // Another container requested write handoff!
+            // 1. Stop granting new local writes on this lease right away.
+            {
+                let mut g = arc.lock();
+                g.lease_held_until = None;
+            }
+            // 2. Wait briefly for any active in-flight SQLite commit to finish.
+            for _ in 0..80 {
+                if arc.lock().writer_owner.is_none() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if arc.lock().writer_owner.is_some() {
+                // Active SQLite write transaction is still open — NEVER hand off `write_lock.json`
+                // while a local writer holds `RESERVED`/`EXCLUSIVE`; retry on next poll tick!
+                let mut g = arc.lock();
+                if g.lease_held_until.is_none() {
+                    g.lease_held_until = prev_held_until;
+                }
+                return false;
+            }
+            // 3. Unconditionally drain ALL staged AND in-flight `flushing_pages` commits so
+            //    the target container gets 100% of our writes before handoff!
+            match drain_all_staged_unlocked(arc, true) {
+                Ok(_) => {}
+                Err(VfsError::Fenced) => {
+                    let mut g = arc.lock();
+                    g.lease_held_until = None;
+                    g.lease_etag = None;
+                    return false;
+                }
+                Err(_) => {
+                    // Transient 503 during pre-handoff drain: keep lease ownership so
+                    // the next tick retries draining before handing off to target!
+                    let mut g = arc.lock();
+                    if g.lease_held_until.is_none() {
+                        g.lease_held_until = prev_held_until;
+                    }
+                    return false;
+                }
+            }
+            // 4. Hand off write_lock.json directly to target container (with bounded retry on
+            //    transient S3 503 so a single blip never leaves the peer waiting for full TTL).
+            // CRITICAL: We already flushed all staged commits and revoked local ownership.
+            // NEVER restore `prev_held_until` if this PUT returns an ambiguous 503 — S3 may
+            // have already committed `owner = target`, and restoring `prev_held_until` would
+            // create dual in-RAM lease holders!
+            let mut cur_etag = obj.etag.clone();
+            let mut cur_epoch = rec.epoch;
+            let mut cur_target = target.clone();
+            let mut ok = false;
+            for attempt in 0..4 {
+                if attempt > 0 {
+                    match s3.get_object(&lock_key) {
+                        Ok(fresh) => {
+                            if let Ok(fresh_rec) = serde_json::from_slice::<WriteLockRecord>(&fresh.body) {
+                                if fresh_rec.owner != node_id {
+                                    // Ambiguous earlier PUT already succeeded (or peer took over)!
+                                    ok = true;
+                                    break;
+                                }
+                                cur_etag = fresh.etag;
+                                cur_epoch = fresh_rec.epoch;
+                                if let Some(t) = fresh_rec.yield_to {
+                                    if t != node_id {
+                                        cur_target = t;
+                                    }
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                        Err(_) => continue,
+                    }
+                }
+                let now = Utc::now().timestamp_millis();
+                let handoff = WriteLockRecord {
+                    owner: cur_target.clone(),
+                    epoch: cur_epoch.saturating_add(1),
+                    expires_at_ms: now + ttl_ms,
+                    yield_to: None,
+                    owner_addr: None,
+                };
+                if s3
+                    .put_if_match(
+                        &lock_key,
+                        serde_json::to_vec(&handoff).unwrap(),
+                        &cur_etag,
+                    )
+                    .is_ok()
+                {
+                    ok = true;
+                    break;
+                }
+            }
+            let mut g = arc.lock();
+            g.lease_held_until = None;
+            g.lease_etag = None;
+            return ok;
+        }
+    }
+
+    // Renew lease if less than half of TTL remains.
+    let now = Utc::now().timestamp_millis();
+    if rec.expires_at_ms - now <= ttl_ms / 2 {
+        let req_started = Instant::now();
+        let renewed = WriteLockRecord {
+            owner: node_id.clone(),
+            epoch: rec.epoch,
+            expires_at_ms: now + ttl_ms,
+            yield_to: None,
+            owner_addr: advertise_addr,
+        };
+        if let Ok(new_etag) = s3.put_if_match(
+            &lock_key,
+            serde_json::to_vec(&renewed).unwrap(),
+            &obj.etag,
+        ) {
+            let mut g = arc.lock();
+            if g.lease_held_until.is_some() {
+                let safety_ms = (ttl_ms - 800).max(400) as u64;
+                let candidate = req_started + Duration::from_millis(safety_ms);
+                g.lease_held_until = (candidate > Instant::now()).then_some(candidate);
+                g.lease_etag = Some(new_etag);
+            }
+        }
+    }
+    false
+}
+
+/// Immediately release `{prefix}/write_lock.json` if owned by this process (called on graceful
+/// shutdown / `flush_all_open_dbs`) so an overlapping container takes over without waiting for TTL.
+fn release_write_lease_unlocked(inner: &Arc<Mutex<DbInner>>) {
+    let (s3, lock_key, node_id, held) = {
+        let mut g = inner.lock();
+        let was_held = g.lease_held_until.take().is_some();
+        g.lease_etag = None;
+        if !g.write_lease_enabled || !was_held {
+            return;
+        }
+        (
+            Arc::clone(&g.s3),
+            g.write_lock_key(),
+            g.node_id.clone(),
+            was_held,
+        )
+    };
+    if !held {
+        return;
+    }
+    if let Ok(obj) = s3.get_object(&lock_key) {
+        if let Ok(rec) = serde_json::from_slice::<WriteLockRecord>(&obj.body) {
+            if rec.owner == node_id {
+                let has_yield = rec.yield_to.is_some();
+                let next_owner = rec.yield_to.unwrap_or_default();
+                let now = Utc::now().timestamp_millis();
+                let released = WriteLockRecord {
+                    owner: next_owner,
+                    epoch: rec.epoch.saturating_add(1),
+                    expires_at_ms: if has_yield { now + 4_000 } else { 0 },
+                    yield_to: None,
+                    owner_addr: None,
+                };
+                let _ = s3.put_if_match(&lock_key, serde_json::to_vec(&released).unwrap(), &obj.etag);
+            }
+        }
+    }
+}
+
+/// Acquire (or verify in-RAM ownership of) the distributed `{prefix}/write_lock.json` inside
+/// `xLock(RESERVED)`. On steady-state single-container writes this is a ~50 ns RAM check.
+/// During rolling-deploy overlap it cooperatively requests yield from the previous container,
+/// returns `SQLITE_BUSY` so SQLite's native `PRAGMA busy_timeout` retries transparently (ZERO
+/// app-level retry wrapper!), and runs `catch_up_inner()` before granting the write lock!
+fn ensure_write_lease_unlocked(
+    inner: &Arc<Mutex<DbInner>>,
+    file_id: usize,
+    prev_lock: c_int,
+    shared_commits: u64,
+    shared_txid: u64,
+) -> Result<(), c_int> {
+    let (s3, lock_key, node_id, advertise_addr, ttl_ms) = {
+        let mut g = inner.lock();
+        if let Some(owner) = g.writer_owner {
+            if owner != file_id {
+                return Err(ffi::SQLITE_BUSY);
+            }
+        }
+        // CRITICAL IN-PROCESS MVCC SNAPSHOT SAFETY:
+        // If another pooled connection (or remote background refresh) committed after this
+        // connection entered `SHARED`, its SQLite pager cache holds stale B-tree pages.
+        // Returning `SQLITE_BUSY` on `SHARED -> RESERVED` makes SQLite drop `SHARED`, re-read
+        // Page 1's File Change Counter, refresh its pager cache, and retry cleanly (ZERO lost updates!).
+        if prev_lock == ffi::SQLITE_LOCK_SHARED
+            && (g.commits != shared_commits || g.current_txid != shared_txid)
+        {
+            return Err(ffi::SQLITE_BUSY);
+        }
+        if !g.write_lease_enabled || g.pin_txid.is_some() {
+            g.writer_owner = Some(file_id);
+            return Ok(());
+        }
+        if g.lease_held_until
+            .map(|t| t > Instant::now())
+            .unwrap_or(false)
+        {
+            g.writer_owner = Some(file_id);
+            return Ok(());
+        }
+        // Reserve local writer slot while acquiring remote lease lock-free.
+        g.writer_owner = Some(file_id);
+        (
+            Arc::clone(&g.s3),
+            g.write_lock_key(),
+            g.node_id.clone(),
+            g.advertise_addr.clone(),
+            g.write_lease_ttl_ms,
+        )
+    };
+
+    let req_started = Instant::now();
+    match try_claim_or_request_yield(&s3, &lock_key, &node_id, advertise_addr.as_deref(), ttl_ms) {
+        LeaseClaim::Claimed { etag, epoch } => {
+            let mut g = inner.lock();
+            let applied = match g.catch_up_inner() {
+                Ok(n) => n,
+                Err(_) => {
+                    if g.writer_owner == Some(file_id) {
+                        g.writer_owner = None;
+                    }
+                    return Err(ffi::SQLITE_BUSY);
+                }
+            };
+            if applied > 0 {
+                // Another container advanced S3 while we didn't hold the write lease: any
+                // leftover local `staged_pages` belonged to a superseded pre-freeze timeline
+                // and MUST be discarded so they can never overwrite the newer S3 commits!
+                g.staged_pages.clear();
+                g.staged_commit_pages = None;
+                g.staged_commits = 0;
+                g.staged_since = None;
+                g.pending_ambiguous_flush = None;
+            }
+            let safety_ms = (ttl_ms - 800).max(400) as u64;
+            let candidate = req_started + Duration::from_millis(safety_ms);
+            if candidate <= Instant::now() {
+                // Claim + catch-up took longer than our lease safety margin; force a clean retry!
+                if g.writer_owner == Some(file_id) {
+                    g.writer_owner = None;
+                }
+                g.lease_held_until = None;
+                g.lease_etag = None;
+                return Err(ffi::SQLITE_BUSY);
+            }
+            g.lease_held_until = Some(candidate);
+            g.lease_etag = Some(etag);
+            g.lease_epoch = epoch;
+            g.known_owner_id = Some(g.node_id.clone());
+            g.known_owner_addr = g.advertise_addr.clone();
+            g.fenced = false;
+            g.last_write_at = Some(Instant::now());
+            // CRITICAL SQLITE PAGER SAFETY: if SQLite was upgrading an existing SHARED lock and
+            // remote txids were applied, return SQLITE_BUSY ONCE (while KEEPING our newly acquired
+            // lease in RAM!) so SQLite releases SHARED, re-reads Page 1's File Change Counter on
+            // the next busy_timeout tick, and re-enters RESERVED in ~50 ns on the fresh B-tree!
+            if applied > 0 && prev_lock == ffi::SQLITE_LOCK_SHARED {
+                if g.writer_owner == Some(file_id) {
+                    g.writer_owner = None;
+                }
+                return Err(ffi::SQLITE_BUSY);
+            }
+            Ok(())
+        }
+        LeaseClaim::Busy {
+            owner_id,
+            owner_addr,
+        } => {
+            let mut g = inner.lock();
+            if owner_id.is_some() {
+                g.known_owner_id = owner_id;
+                g.known_owner_addr = owner_addr;
+            }
+            if g.writer_owner == Some(file_id) {
+                g.writer_owner = None;
+            }
+            Err(ffi::SQLITE_BUSY)
+        }
+        LeaseClaim::Error => {
+            let mut g = inner.lock();
+            if g.writer_owner == Some(file_id) {
+                g.writer_owner = None;
+            }
+            Err(ffi::SQLITE_BUSY)
+        }
+    }
+}
+
+fn track_open_db(
+    inner: &Arc<Mutex<DbInner>>,
+    sync_mode: SyncMode,
+    flush_interval_ms: u64,
+    write_lease_enabled: bool,
+) {
+    static ATEXIT_INIT: Once = Once::new();
+    extern "C" fn atexit_flush_cb() {
+        let _ = flush_all_open_dbs();
+    }
+    unsafe extern "C" {
+        fn atexit(cb: extern "C" fn()) -> c_int;
+    }
+
+    {
+        let mut list = open_dbs().lock();
+        list.retain(|w| w.strong_count() > 0);
+        list.push(Arc::downgrade(inner));
+    }
+    if (sync_mode == SyncMode::Batched && flush_interval_ms > 0) || write_lease_enabled {
+        ATEXIT_INIT.call_once(|| unsafe {
+            let _ = atexit(atexit_flush_cb);
+        });
+    }
+    if sync_mode == SyncMode::Batched && flush_interval_ms > 0 {
+        let weak = Arc::downgrade(inner);
+        let notify = Arc::clone(&inner.lock().flush_notify);
+        let paused_bg = Arc::clone(&inner.lock().paused_bg);
+        let interval = Duration::from_millis(flush_interval_ms);
+        let _ = std::thread::Builder::new()
+            .name("s3ltx-flusher".into())
+            .spawn(move || {
+                let mut seen_epoch = 0u64;
+                loop {
+                    {
+                        let mut ep = notify.0.lock();
+                        while *ep == seen_epoch {
+                            if notify.1.wait_for(&mut ep, interval).timed_out() {
+                                break;
+                            }
+                        }
+                        seen_epoch = *ep;
+                    }
+                    let Some(arc) = weak.upgrade() else {
+                        break;
+                    };
+                    if paused_bg.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(20));
+                        continue;
+                    }
+                    // Pipelined drain: immediately coalesce any commits that arrived during PUT #1
+                    // into PUT #2 with zero sleep lag!
+                    loop {
+                        if paused_bg.load(Ordering::SeqCst) || !arc.lock().has_staged() {
+                            break;
+                        }
+                        match flush_staged_unlocked(&arc) {
+                            Ok(true) => continue,
+                            Ok(false) => break,
+                            Err(e) => {
+                                let prefix = arc.lock().prefix.clone();
+                                warn!(%prefix, error = %e, "background s3ltx flush error");
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+    }
+
+    if write_lease_enabled {
+        let weak = Arc::downgrade(inner);
+        let paused_bg = Arc::clone(&inner.lock().paused_bg);
+        let _ = std::thread::Builder::new()
+            .name("s3ltx-lease".into())
+            .spawn(move || {
+                let mut last_poll = Instant::now() - Duration::from_secs(10);
+                loop {
+                    let sleep_ms = weak
+                        .upgrade()
+                        .map(|a| {
+                            let ms = a.lock().refresh_interval_ms;
+                            if ms > 0 { ms.clamp(20, 120) } else { 120 }
+                        })
+                        .unwrap_or(120);
+                    std::thread::sleep(Duration::from_millis(sleep_ms));
+                    let Some(arc) = weak.upgrade() else {
+                        break;
+                    };
+                    if paused_bg.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    let (held, active_recently, standby_refresh) = {
+                        let mut g = arc.lock();
+                        let held = g.lease_held_until.is_some();
+                        let active = g
+                            .last_write_at
+                            .map(|t| t.elapsed() < Duration::from_secs(5))
+                            .unwrap_or(false);
+                        // Proactive non-blocking refresh for standby/overlapping containers that
+                        // do NOT hold the write lease: catches remote DDL (`ALTER TABLE`) & writes
+                        // BEFORE a query arrives, with ZERO overhead on the active writer!
+                        let standby_refresh = if !held
+                            && g.auto_refresh_on_lock
+                            && g.refresh_interval_ms > 0
+                            && g.pin_txid.is_none()
+                            && !g.has_staged()
+                            && g.flushing_pages.is_empty()
+                        {
+                            let due = g
+                                .last_refresh
+                                .map(|t| t.elapsed() >= Duration::from_millis(g.refresh_interval_ms))
+                                .unwrap_or(true);
+                            if due {
+                                g.last_refresh = Some(Instant::now());
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        (held, active, standby_refresh)
+                    };
+                    if standby_refresh {
+                        spawn_background_catch_up(Arc::clone(&arc));
+                        // Refresh cached `known_owner_addr` for write-forwarding when running
+                        // in a multi-replica cluster (`advertise_addr` configured).
+                        let peer_probe = {
+                            let g = arc.lock();
+                            if g.advertise_addr.is_some() {
+                                Some((Arc::clone(&g.s3), g.write_lock_key(), g.node_id.clone()))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some((s3_p, lock_key, my_id)) = peer_probe {
+                            if let Ok(obj) = s3_p.get_object(&lock_key) {
+                                if let Ok(rec) = serde_json::from_slice::<WriteLockRecord>(&obj.body) {
+                                    let now = Utc::now().timestamp_millis();
+                                    let mut g = arc.lock();
+                                    if !rec.owner.is_empty() && rec.owner != my_id && rec.expires_at_ms > now {
+                                        g.known_owner_id = Some(rec.owner);
+                                        g.known_owner_addr = rec.owner_addr;
+                                    } else if rec.owner.is_empty() || rec.expires_at_ms <= now {
+                                        g.known_owner_id = None;
+                                        g.known_owner_addr = None;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !held {
+                        continue;
+                    }
+                    let ttl_ms = arc.lock().write_lease_ttl_ms;
+                    let max_poll_ms = ((ttl_ms.max(400) as u64) / 4).clamp(100, 800);
+                    let poll_interval = if active_recently {
+                        Duration::from_millis(max_poll_ms.min(200))
+                    } else {
+                        Duration::from_millis(max_poll_ms)
+                    };
+                    if last_poll.elapsed() < poll_interval {
+                        continue;
+                    }
+                    last_poll = Instant::now();
+                    let _ = poll_write_lease_unlocked(&arc);
+                }
+            });
+    }
+}
+
+/// Synchronously flush all staged AND in-flight write-back buffers AND release distributed write
+/// leases across every open `litebucket` database in this process. Called automatically at process
+/// exit (`atexit`) and recommended in `SIGTERM` handlers so rolling deploys and hibernations hand
+/// off cleanly.
+pub fn flush_all_open_dbs() -> usize {
+    let arcs: Vec<Arc<Mutex<DbInner>>> = {
+        let mut list = open_dbs().lock();
+        list.retain(|w| w.strong_count() > 0);
+        list.iter().filter_map(|w| w.upgrade()).collect()
+    };
+    let mut flushed = 0usize;
+    for arc in arcs {
+        match drain_all_staged_unlocked(&arc, false) {
+            Ok(true) => flushed += 1,
+            Ok(false) => {}
+            Err(e) => {
+                let prefix = arc.lock().prefix.clone();
+                warn!(%prefix, error = %e, "shutdown flush_all_open_dbs error");
+            }
+        }
+        release_write_lease_unlocked(&arc);
+    }
+    flushed
+}
+
+/// Snapshot `VfsStats` for every currently open `litebucket` database in this process.
+pub fn all_open_dbs_stats() -> Vec<VfsStats> {
+    let arcs: Vec<Arc<Mutex<DbInner>>> = {
+        let mut list = open_dbs().lock();
+        list.retain(|w| w.strong_count() > 0);
+        list.iter().filter_map(|w| w.upgrade()).collect()
+    };
+    arcs.into_iter()
+        .map(|arc| {
+            let g = arc.lock();
+            stats_from_inner(&g)
+        })
+        .collect()
+}
+
+/// Render Prometheus exposition metrics (`text/plain; version=0.0.4`) for all open LiteBucket DBs.
+pub fn all_open_dbs_prometheus_metrics() -> String {
+    let stats = all_open_dbs_stats();
+    crate::ops::format_prometheus_metrics(&stats)
+}
+
+/// Fast ~50 ns lookup for write-forwarding middleware: returns `Some(peer_http_url)` if another
+/// live replica currently holds `write_lock.json` and advertises an `owner_addr`, or `None` if
+/// this process is the active writer (or no peer owner is known).
+pub fn current_write_owner_addr(prefix_filter: Option<&str>) -> Option<String> {
+    let arcs: Vec<Arc<Mutex<DbInner>>> = {
+        let mut list = open_dbs().lock();
+        list.retain(|w| w.strong_count() > 0);
+        list.iter().filter_map(|w| w.upgrade()).collect()
+    };
+    for arc in arcs {
+        let g = arc.lock();
+        if let Some(p) = prefix_filter {
+            if g.prefix != p {
+                continue;
+            }
+        }
+        if g.lease_held_until
+            .map(|t| t > Instant::now())
+            .unwrap_or(false)
+        {
+            return None; // We own the write lease locally!
+        }
+        if let Some(ref addr) = g.known_owner_addr {
+            if g.advertise_addr.as_deref() != Some(addr.as_str()) {
+                return Some(addr.clone());
+            }
+        }
+    }
+    None
+}
+
+fn stats_from_inner(g: &DbInner) -> VfsStats {
+    let (dc_pages, dc_hits, dc_misses) = g
+        .disk_cache
+        .as_ref()
+        .map(|d| {
+            let l2 = d.lock();
+            (l2.len(), l2.hits, l2.misses)
+        })
+        .unwrap_or((0, 0, 0));
+    VfsStats {
+        prefix: g.prefix.clone(),
+        sync_mode: g.sync_mode,
+        current_txid: g.current_txid,
+        commit_pages: g.commit_pages,
+        db_logical_bytes: (g.commit_pages as u64) * (g.page_size as u64),
+        cached_pages: g.cache.len(),
+        cache_hits: g.cache.hits,
+        cache_misses: g.cache.misses,
+        cache_evictions: g.cache.evictions,
+        disk_cache_pages: dc_pages,
+        disk_cache_hits: dc_hits,
+        disk_cache_misses: dc_misses,
+        snapshot_chunks: g.page_index.chunks().len(),
+        overlay_pages: g.page_index.overlay_len(),
+        page_index_bytes: g.page_index.estimated_ram_bytes(),
+        dirty_spill_events: g.dirty_pages.spill_events(),
+        commits: g.commits,
+        flushes: g.flushes,
+        staged_pages: g.staged_pages.len(),
+        staged_commits: g.staged_commits,
+        unflushed_age_ms: g
+            .staged_since
+            .map(|t| t.elapsed().as_millis() as u64)
+            .unwrap_or(0),
+        compactions: g.compactions,
+        gc_deleted_files: g.gc_deleted_files,
+        fenced_events: g.fenced_events,
+        s3: g.s3.metrics_snapshot(),
+    }
+}
+
+fn ensure_vfs_registered() {
+    VFS_INIT.call_once(|| unsafe {
+        register_s3ltx_vfs();
+    });
+}
+
+/// High-level handle to a SQLite database backed directly by S3/R2 LTX files with
+/// synchronous `If-None-Match: *` TXID fencing and lazy HTTP Range page faulting.
+pub struct S3SqliteDb {
+    reg_key: String,
+    state: S3DbState,
+    conn: Connection,
+}
+
+impl S3SqliteDb {
+    pub fn open(s3_cfg: S3Config, mut opts: S3VfsOptions) -> Result<Self, VfsError> {
+        if opts.encryption_key.is_none() {
+            opts.encryption_key =
+                EncryptionKey::from_env().map_err(|e| VfsError::Ltx(LtxError::Crypto(e)))?;
+        }
+        if opts.tenant_key_id.is_none() {
+            opts.tenant_key_id = std::env::var("LITEBUCKET_TENANT_KEY_ID")
+                .ok()
+                .filter(|s| !s.trim().is_empty());
+        }
+        let s3 = BlockingS3Client::new(s3_cfg)?;
+        Self::open_with_client(s3, opts)
+    }
+
+    pub fn open_with_client(s3: BlockingS3Client, opts: S3VfsOptions) -> Result<Self, VfsError> {
+        Self::open_with_store(Arc::new(s3), opts)
+    }
+
+    pub fn open_with_store(
+        s3: Arc<dyn BlockingObjectStore>,
+        opts: S3VfsOptions,
+    ) -> Result<Self, VfsError> {
+        ensure_vfs_registered();
+        let disk_cache_dir_opt = opts.disk_cache_dir.clone();
+        let effective_key = match (&opts.encryption_key, &opts.tenant_key_id) {
+            (Some(k), Some(tid)) => Some(
+                k.derive_for_tenant(tid)
+                    .map_err(|e| VfsError::Ltx(LtxError::Crypto(e)))?,
+            ),
+            (Some(k), None) => Some(k.clone()),
+            (None, _) => None,
+        };
+        let mut inner = DbInner {
+            s3: Arc::clone(&s3),
+            prefix: opts.prefix.clone(),
+            page_size: DEFAULT_PAGE_SIZE,
+            pin_txid: opts.pin_txid,
+            auto_refresh_on_lock: opts.auto_refresh_on_lock,
+            refresh_interval_ms: opts.refresh_interval_ms,
+            last_refresh: None,
+            sync_mode: opts.sync_mode,
+            flush_max_pages: opts.flush_max_pages,
+            compact_every_txids: opts.compact_every_txids,
+            retain_txids: opts.retain_txids,
+            retain_duration_secs: opts.retain_duration_secs,
+            snapshot_chunk_pages: opts.snapshot_chunk_pages.max(1),
+            encryption_key: effective_key,
+            advertise_addr: opts.advertise_addr.clone(),
+            known_owner_id: None,
+            known_owner_addr: None,
+            last_compacted_txid: 0,
+            async_compact: opts.async_compact,
+            readahead_pages: opts.readahead_pages.max(1),
+            last_ra_end_pgno: 0,
+            ra_window: 1,
+            compacting_in_flight: Arc::new(AtomicBool::new(false)),
+            flush_in_flight: Arc::new(AtomicBool::new(false)),
+            flush_notify: Arc::new((Mutex::new(0), Condvar::new())),
+            refresh_in_flight: Arc::new(AtomicBool::new(false)),
+            self_weak: Weak::new(),
+            mutant_hooks: opts.mutant_hooks,
+            current_txid: 0,
+            commit_pages: 0,
+            page_index: PageIndex::new(DEFAULT_PAGE_SIZE),
+            cache: LruPageCache::new(opts.cache_pages),
+            disk_cache: None,
+            dirty_pages: {
+                let mut dbuf = DirtyPageBuffer::new(DEFAULT_PAGE_SIZE, opts.dirty_spill_pages);
+                dbuf.skip_spill_overwrite_update = opts.mutant_hooks.skip_spill_overwrite_update;
+                dbuf
+            },
+            pending_truncate_pages: None,
+            staged_pages: BTreeMap::new(),
+            staged_commit_pages: None,
+            staged_commits: 0,
+            staged_since: None,
+            max_unflushed_pages: opts.max_unflushed_pages,
+            flushing_pages: BTreeMap::new(),
+            flushing_commit_pages: None,
+            commits: 0,
+            flushes: 0,
+            compactions: 0,
+            gc_deleted_files: 0,
+            fenced: false,
+            fenced_events: 0,
+            failed_sync_in_txn: false,
+            writer_owner: None,
+            write_lease_enabled: opts.write_lease,
+            write_lease_ttl_ms: opts.write_lease_ttl_ms.max(1_000),
+            node_id: format!("lv-{}", &uuid::Uuid::new_v4().to_string()[..12]),
+            lease_held_until: None,
+            lease_etag: None,
+            lease_epoch: 0,
+            last_write_at: None,
+            paused_bg: Arc::new(AtomicBool::new(false)),
+            pager_reset_gen: 0,
+            pending_ambiguous_flush: None,
+        };
+        match inner.load_initial_index() {
+            Ok(()) => {}
+            Err(VfsError::S3(S3Error::Status { status: 404, .. })) => {
+                // Bucket does not exist yet (e.g. fresh RustFS/MinIO): auto-create and retry once.
+                inner.s3.ensure_bucket()?;
+                inner.load_initial_index()?;
+            }
+            Err(e) => return Err(e),
+        }
+
+        // Open L2 DiskPageCache AFTER `load_initial_index()` so it uses the database's actual
+        // `page_size` (e.g. 8192 or 16384) rather than assuming 4096!
+        let disk_cache = if opts.disk_cache_bytes > 0 {
+            let dir = disk_cache_dir_opt
+                .unwrap_or_else(|| std::env::temp_dir().join("litebucket-cache"));
+            let res = if opts.disk_cache_persistent {
+                DiskPageCache::open_persistent(
+                    &dir,
+                    &opts.prefix,
+                    inner.page_size,
+                    opts.disk_cache_bytes,
+                )
+            } else {
+                DiskPageCache::open(&dir, inner.page_size, opts.disk_cache_bytes)
+            };
+            res.ok().map(|c| Arc::new(Mutex::new(c)))
+        } else {
+            None
+        };
+        inner.disk_cache = disk_cache.clone();
+
+        if let Some(ref l2) = disk_cache {
+            if opts.prefetch_bytes > 0 && inner.commit_pages > 0 {
+                spawn_l2_prefetcher(
+                    Arc::clone(&s3),
+                    Arc::clone(l2),
+                    inner.page_index.clone(),
+                    inner.commit_pages,
+                    inner.page_size,
+                    opts.prefetch_bytes,
+                    inner.encryption_key.clone(),
+                );
+            }
+        }
+
+        let is_empty_db = inner.commit_pages == 0;
+        let inner_arc = Arc::new(Mutex::new(inner));
+        inner_arc.lock().self_weak = Arc::downgrade(&inner_arc);
+        track_open_db(
+            &inner_arc,
+            opts.sync_mode,
+            opts.flush_interval_ms,
+            opts.write_lease,
+        );
+        let state = S3DbState { inner: inner_arc };
+        let reg_key = format!("s3ltx-{}", uuid::Uuid::new_v4());
+        registry().write().insert(reg_key.clone(), state.clone());
+
+        let flags = if opts.pin_txid.is_some() {
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+        } else {
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE
+        };
+
+        let conn = Connection::open_with_flags_and_vfs(&reg_key, flags, VFS_NAME)?;
+        if opts.pin_txid.is_none() {
+            let busy_ms = if opts.write_lease { 15_000 } else { 0 };
+            if is_empty_db {
+                conn.execute_batch(&format!(
+                    "PRAGMA busy_timeout = {busy_ms}; PRAGMA page_size = 4096; PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL; PRAGMA cache_size = 1000;"
+                ))?;
+            } else {
+                // Skip `PRAGMA journal_mode = DELETE` on already-initialized DBs so booting a
+                // new rolling-deploy container never steals `write_lock.json` during health checks!
+                conn.execute_batch(&format!(
+                    "PRAGMA busy_timeout = {busy_ms}; PRAGMA synchronous = FULL; PRAGMA cache_size = 1000;"
+                ))?;
+            }
+        }
+
+        Ok(Self {
+            reg_key,
+            state,
+            conn,
+        })
+    }
+
+    pub fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub fn conn_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+
+    /// Open an additional pooled `rusqlite::Connection` sharing the exact same underlying
+    /// `DbInner` (L1 RAM cache, L2 SSD cache, write lock, and S3 client), mirroring `sqlx::SqlitePool`.
+    pub fn open_pooled_conn(&self) -> Result<Connection, VfsError> {
+        let flags = if self.state.inner.lock().pin_txid.is_some() {
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+        } else {
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE
+        };
+        let conn = Connection::open_with_flags_and_vfs(&self.reg_key, flags, VFS_NAME)?;
+        if self.state.inner.lock().pin_txid.is_none() {
+            conn.execute_batch("PRAGMA busy_timeout = 15000;")?;
+        }
+        Ok(conn)
+    }
+
+    pub fn current_txid(&self) -> u64 {
+        self.state.inner.lock().current_txid
+    }
+
+    pub fn was_fenced(&self) -> bool {
+        self.state.inner.lock().fenced
+    }
+
+    /// Simulation/test hook: pause or resume this handle's background threads (`s3ltx-flusher`
+    /// and `s3ltx-lease`) to deterministically model an OS `SIGSTOP`/`SIGCONT` process freeze.
+    pub fn set_simulated_sigstop(&self, paused: bool) {
+        self.state
+            .inner
+            .lock()
+            .paused_bg
+            .store(paused, Ordering::SeqCst);
+    }
+
+    /// Execute one cooperative `write_lock.json` poll/yield/renewal step synchronously (used
+    /// by deterministic simulation to drive lease handoffs without wall-clock sleeps).
+    pub fn poll_write_lease_once(&self) -> bool {
+        poll_write_lease_unlocked(&self.state.inner)
+    }
+
+    /// Explicitly release `{prefix}/write_lock.json` if held by this handle (graceful shutdown).
+    pub fn release_write_lease(&self) {
+        release_write_lease_unlocked(&self.state.inner);
+    }
+
+    /// Returns whether this handle currently believes it owns the distributed write lease.
+    pub fn holds_write_lease(&self) -> bool {
+        self.state
+            .inner
+            .lock()
+            .lease_held_until
+            .map(|t| t > Instant::now())
+            .unwrap_or(false)
+    }
+
+    /// Returns the advertised private LAN HTTP URL of the current write-lease owner if it is a
+    /// *different* replica (used by write-forwarding middleware to route mutations with zero ping-pong).
+    pub fn remote_write_owner_addr(&self) -> Option<String> {
+        let g = self.state.inner.lock();
+        if g.lease_held_until
+            .map(|t| t > Instant::now())
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        if let Some(ref addr) = g.known_owner_addr {
+            if g.advertise_addr.as_deref() != Some(addr.as_str()) {
+                return Some(addr.clone());
+            }
+        }
+        None
+    }
+
+    /// Actively query `{prefix}/write_lock.json` to discover the current write owner's advertised
+    /// URL (refreshes `known_owner_addr` in RAM).
+    pub fn discover_write_owner_addr(&self) -> Option<String> {
+        let (s3, lock_key, my_id, my_addr) = {
+            let g = self.state.inner.lock();
+            if g.lease_held_until
+                .map(|t| t > Instant::now())
+                .unwrap_or(false)
+            {
+                return None;
+            }
+            (
+                Arc::clone(&g.s3),
+                g.write_lock_key(),
+                g.node_id.clone(),
+                g.advertise_addr.clone(),
+            )
+        };
+        let obj = s3.get_object(&lock_key).ok()?;
+        let rec = serde_json::from_slice::<WriteLockRecord>(&obj.body).ok()?;
+        let now = Utc::now().timestamp_millis();
+        let mut g = self.state.inner.lock();
+        if !rec.owner.is_empty() && rec.owner != my_id && rec.expires_at_ms > now {
+            g.known_owner_id = Some(rec.owner);
+            g.known_owner_addr = rec.owner_addr.clone();
+            if my_addr.as_deref() != rec.owner_addr.as_deref() {
+                return rec.owner_addr;
+            }
+        }
+        None
+    }
+
+    /// Read all live pages `1..=commit_pages` into memory (small DB fast path).
+    pub(crate) fn snapshot_all_pages(&self) -> Result<(usize, u32, BTreeMap<u32, Vec<u8>>), VfsError> {
+        let mut g = self.state.inner.lock();
+        let cp = g.commit_pages;
+        let ps = g.page_size;
+        let mut pages = BTreeMap::new();
+        for pgno in 1..=cp {
+            pages.insert(pgno, g.read_page(pgno)?);
+        }
+        Ok((ps, cp, pages))
+    }
+
+    /// Stream this database's state into immutable 16 MB snapshot chunks at `next_txid`
+    /// without buffering the entire DB in RAM (used for large-DB in-place PITR restore).
+    pub(crate) fn stream_snapshot_to_txid(&self, next_txid: u64) -> Result<SnapshotManifest, VfsError> {
+        let g = self.state.inner.lock();
+        build_chunked_manifest_and_upload(
+            g.s3.as_ref(),
+            &g.prefix_slash(),
+            g.page_size,
+            g.commit_pages,
+            next_txid,
+            g.snapshot_chunk_pages,
+            g.encryption_key.as_ref(),
+            &g.page_index,
+            g.disk_cache.as_ref(),
+            None,
+        )
+    }
+
+    /// Stream ALL chunks of this database re-encrypted with `new_key` at `next_txid`
+    /// (used for zero-downtime AES-256-GCM key rotation `litebucket rekey`).
+    pub(crate) fn stream_rekey_all_chunks_to_txid(
+        &self,
+        next_txid: u64,
+        new_key: &EncryptionKey,
+    ) -> Result<SnapshotManifest, VfsError> {
+        let mut g = self.state.inner.lock();
+        let cp = g.commit_pages;
+        let ps = g.page_size;
+        let chunk_pages = g.snapshot_chunk_pages.max(1);
+        let prefix_slash = g.prefix_slash();
+        let now_ms = Utc::now().timestamp_millis();
+        if cp == 0 {
+            return Ok(SnapshotManifest {
+                snapshot_txid: next_txid,
+                snapshot_key: String::new(),
+                page_size: ps as u32,
+                commit_pages: 0,
+                updated_at_ms: now_ms,
+                chunk_pages,
+                chunks: Vec::new(),
+            });
+        }
+        let total_chunks = cp.div_ceil(chunk_pages);
+        let mut chunks = Vec::with_capacity(total_chunks as usize);
+        for cidx in 0..total_chunks {
+            let start_pg = cidx * chunk_pages + 1;
+            let end_pg = ((cidx + 1) * chunk_pages).min(cp);
+            let count = (end_pg - start_pg + 1) as usize;
+            let mut entries = Vec::with_capacity(count);
+            for pg in start_pg..=end_pg {
+                let plain = g.read_page(pg)?;
+                entries.push((pg, plain));
+            }
+            let snap_bytes = encode_ltx_entries_with_key(
+                LTX_FLAG_SNAPSHOT,
+                ps as u32,
+                cp,
+                1,
+                next_txid,
+                now_ms,
+                &entries,
+                Some(new_key),
+            )?;
+            let snap_hdr = LtxHeader::decode(&snap_bytes)?;
+            let uniq = &uuid::Uuid::new_v4().simple().to_string()[..12];
+            let snap_key = format!("{prefix_slash}snapshots/c{cidx:08x}-{next_txid:016x}-{uniq}.ltx");
+            g.s3.put_if_none_match(&snap_key, snap_bytes)?;
+            chunks.push(SnapshotChunk {
+                chunk_idx: cidx,
+                key: snap_key,
+                txid: next_txid,
+                page_count: count as u32,
+                data_offset: snap_hdr.data_start_offset(),
+                encrypted: true,
+            });
+        }
+        let snapshot_key = chunks.first().map(|c| c.key.clone()).unwrap_or_default();
+        Ok(SnapshotManifest {
+            snapshot_txid: next_txid,
+            snapshot_key,
+            page_size: ps as u32,
+            commit_pages: cp,
+            updated_at_ms: now_ms,
+            chunk_pages,
+            chunks,
+        })
+    }
+
+    pub(crate) fn commit_pages_count(&self) -> u32 {
+        self.state.inner.lock().commit_pages
+    }
+
+    /// Export this database's metrics in standard Prometheus text format (`0.0.4`).
+    pub fn prometheus_metrics(&self) -> String {
+        crate::ops::format_prometheus_metrics(&[self.stats()])
+    }
+
+    /// Simulation/test hook: expire this handle's in-RAM `lease_held_until` timestamp (modeling
+    /// monotonic clock advancement past `write_lease_ttl_ms` without sleeping wall-clock seconds,
+    /// while leaving any buffered `staged_pages` intact so `SIGCONT` flush fencing is still tested!).
+    pub fn expire_local_lease_for_sim(&self) {
+        self.state.inner.lock().lease_held_until = None;
+    }
+
+    pub fn stats(&self) -> VfsStats {
+        let g = self.state.inner.lock();
+        stats_from_inner(&g)
+    }
+
+    /// Force an immediate S3 durability barrier for any staged or in-flight `SyncMode::Batched` commits.
+    /// Returns `Ok(true)` if staged pages were uploaded, `Ok(false)` if already clean.
+    pub fn flush(&self) -> Result<bool, VfsError> {
+        drain_all_staged_unlocked(&self.state.inner, false)
+    }
+
+    pub fn reset_s3_metrics(&self) {
+        self.state.inner.lock().s3.reset_metrics();
+    }
+
+    /// Verify the S3 snapshot (if compacted) and every remaining LTX file in S3 for this prefix
+    /// pass full header + payload CRC64 checksums with zero missing gaps up to `max_txid`.
+    pub fn verify_ltx_chain(&self) -> Result<u64, VfsError> {
+        let g = self.state.inner.lock();
+        let mut snap_txid = 0u64;
+        match g.s3.get_object(&g.manifest_key()) {
+            Ok(obj) => {
+                if let Ok(manifest) = serde_json::from_slice::<SnapshotManifest>(&obj.body) {
+                    if !manifest.chunks.is_empty() {
+                        for chunk in &manifest.chunks {
+                            let snap_raw = g.s3.get_object(&chunk.key)?;
+                            let (shdr, _) = verify_full_ltx(&snap_raw.body)?;
+                            if shdr.max_txid != chunk.txid {
+                                return Err(VfsError::S3(S3Error::Config(format!(
+                                    "snapshot chunk {} header max_txid {} != manifest {}",
+                                    chunk.chunk_idx, shdr.max_txid, chunk.txid
+                                ))));
+                            }
+                        }
+                    } else if !manifest.snapshot_key.is_empty() {
+                        let snap_raw = g.s3.get_object(&manifest.snapshot_key)?;
+                        let (shdr, _) = verify_full_ltx(&snap_raw.body)?;
+                        if shdr.max_txid != manifest.snapshot_txid {
+                            return Err(VfsError::S3(S3Error::Config(format!(
+                                "snapshot header max_txid {} != manifest {}",
+                                shdr.max_txid, manifest.snapshot_txid
+                            ))));
+                        }
+                    }
+                    snap_txid = manifest.snapshot_txid;
+                }
+            }
+            Err(S3Error::NotFound(_)) => {}
+            Err(e) => return Err(VfsError::S3(e)),
+        }
+
+        let mut objects = g.s3.list_prefix(&g.ltx_prefix())?;
+        objects.sort_by(|a, b| a.key.cmp(&b.key));
+        let mut expected_txid: Option<u64> = if snap_txid == 0 { Some(1) } else { None };
+        let mut max_verified = snap_txid;
+        let mut to_verify: Vec<(u64, String)> = Vec::new();
+
+        let mut saw_snap_watermark = snap_txid == 0;
+        for obj in objects {
+            let Some(txid) = parse_txid_from_key(&obj.key) else {
+                continue;
+            };
+            if snap_txid > 0 && txid <= snap_txid {
+                if txid == snap_txid {
+                    saw_snap_watermark = true;
+                }
+                // Superseded by the verified CRC64 snapshot at `snap_txid` (may have partial GC
+                // remnants if an earlier LTX GC hit a transient S3 503); still verify its CRC64!
+                to_verify.push((txid, obj.key));
+                continue;
+            }
+            let exp = expected_txid.unwrap_or(snap_txid + 1);
+            if txid != exp {
+                return Err(VfsError::S3(S3Error::Config(format!(
+                    "gap in LTX chain: expected txid {exp}, found {txid}"
+                ))));
+            }
+            expected_txid = Some(txid + 1);
+            if txid > max_verified {
+                max_verified = txid;
+            }
+            to_verify.push((txid, obj.key));
+        }
+        if !saw_snap_watermark {
+            return Err(VfsError::S3(S3Error::Config(format!(
+                "snapshot watermark LTX txid {snap_txid} was erroneously deleted by GC"
+            ))));
+        }
+
+        // Verify full LTX CRC64 checksums (in parallel up to 8 workers on real S3/R2!)
+        let verify_one = |s3: &dyn BlockingObjectStore, txid: u64, key: &str| -> Result<(), VfsError> {
+            let raw = s3.get_object(key)?;
+            let (hdr, _pgnos) = verify_full_ltx(&raw.body)?;
+            if hdr.min_txid != txid || hdr.max_txid != txid {
+                return Err(VfsError::S3(S3Error::Config(format!(
+                    "mismatched LTX header txid for key {key}: header {}..{}",
+                    hdr.min_txid, hdr.max_txid
+                ))));
+            }
+            Ok(())
+        };
+
+        if to_verify.len() <= 1 || !g.s3.supports_parallel_io() {
+            for (txid, key) in &to_verify {
+                verify_one(g.s3.as_ref(), *txid, key)?;
+            }
+        } else {
+            let workers = to_verify.len().min(8);
+            let next_idx = AtomicUsize::new(0);
+            let first_err: Mutex<Option<VfsError>> = Mutex::new(None);
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    let s3 = Arc::clone(&g.s3);
+                    let to_verify = &to_verify;
+                    let next_idx = &next_idx;
+                    let first_err = &first_err;
+                    s.spawn(move || loop {
+                        if first_err.lock().is_some() {
+                            break;
+                        }
+                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if i >= to_verify.len() {
+                            break;
+                        }
+                        let (txid, ref key) = to_verify[i];
+                        if let Err(e) = verify_one(s3.as_ref(), txid, key) {
+                            let mut err_slot = first_err.lock();
+                            if err_slot.is_none() {
+                                *err_slot = Some(e);
+                            }
+                            break;
+                        }
+                    });
+                }
+            });
+            if let Some(e) = first_err.into_inner() {
+                return Err(e);
+            }
+        }
+        Ok(max_verified)
+    }
+
+    /// Pull any newer LTX headers/indices from S3 (invalidating modified pages in our LRU cache)
+    /// and reset SQLite's lightweight pager/schema cache whenever remote txid advanced.
+    pub fn catch_up(&mut self) -> Result<u64, VfsError> {
+        let applied = self.state.inner.lock().catch_up_inner()?;
+        if applied > 0 {
+            self.reopen_conn()?;
+        }
+        Ok(applied)
+    }
+
+    /// Reopen the lightweight rusqlite Connection on the same registered `S3DbState`
+    /// (preserves the warm LRU page cache while resetting SQLite's internal pager & schema cache).
+    fn reopen_conn(&mut self) -> Result<(), VfsError> {
+        let (is_ro, write_lease_enabled, is_empty_db) = {
+            let g = self.state.inner.lock();
+            (g.pin_txid.is_some(), g.write_lease_enabled, g.commit_pages == 0)
+        };
+        let prev_busy_ms: i64 = self
+            .conn
+            .query_row("PRAGMA busy_timeout;", [], |r| r.get(0))
+            .unwrap_or(if write_lease_enabled { 15_000 } else { 0 });
+        let flags = if is_ro {
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+        } else {
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE
+        };
+        let conn = Connection::open_with_flags_and_vfs(&self.reg_key, flags, VFS_NAME)?;
+        if !is_ro {
+            if is_empty_db {
+                conn.execute_batch(&format!(
+                    "PRAGMA busy_timeout = {prev_busy_ms}; PRAGMA page_size = 4096; PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL; PRAGMA cache_size = 1000;"
+                ))?;
+            } else {
+                conn.execute_batch(&format!(
+                    "PRAGMA busy_timeout = {prev_busy_ms}; PRAGMA synchronous = FULL; PRAGMA cache_size = 1000;"
+                ))?;
+            }
+        }
+        self.conn = conn;
+        Ok(())
+    }
+
+    /// Execute a write closure with automatic catch-up & retry if fenced (412 Precondition Failed)
+    /// by a concurrent writer on another container!
+    pub fn write_with_retry<T, F>(&mut self, max_retries: usize, mut f: F) -> Result<T, VfsError>
+    where
+        F: FnMut(&Connection) -> Result<T, rusqlite::Error>,
+    {
+        // Always catch up before starting a write transaction so conditional mutations
+        // (e.g. `UPDATE jobs ... WHERE status='pending'` or balance checks) never evaluate
+        // against stale local state and exit cleanly with 0 dirty pages!
+        self.catch_up()?;
+        for attempt in 0..=max_retries {
+            if let Err(e) = self.conn.execute_batch("BEGIN IMMEDIATE") {
+                if attempt < max_retries {
+                    let _ = self.catch_up();
+                    let _ = self.reopen_conn();
+                    continue;
+                }
+                return Err(VfsError::Sqlite(e));
+            }
+            match f(&self.conn) {
+                Ok(val) => match self.conn.execute_batch("COMMIT") {
+                    Ok(()) => return Ok(val),
+                    Err(e) => {
+                        let _ = self.conn.execute_batch("ROLLBACK");
+                        let fenced = self.was_fenced();
+                        if fenced && attempt < max_retries {
+                            self.state.inner.lock().catch_up_inner()?;
+                            self.reopen_conn()?;
+                            continue;
+                        }
+                        // Recover from SQLITE_IOERR_FSYNC / PAGER_ERROR after transient S3 503
+                        let _ = self.reopen_conn();
+                        if fenced {
+                            return Err(VfsError::Fenced);
+                        }
+                        return Err(VfsError::Sqlite(e));
+                    }
+                },
+                Err(e) => {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                    if self.was_fenced() && attempt < max_retries {
+                        self.state.inner.lock().catch_up_inner()?;
+                        self.reopen_conn()?;
+                        continue;
+                    }
+                    return Err(VfsError::Sqlite(e));
+                }
+            }
+        }
+        Err(VfsError::Fenced)
+    }
+
+    /// Compact LTX history into a single snapshot file + manifest.json in S3.
+    pub fn compact(&self) -> Result<SnapshotManifest, VfsError> {
+        let _ = drain_all_staged_unlocked(&self.state.inner, false)?;
+        self.state.inner.lock().compact()
+    }
+
+    /// Compact LTX history into a snapshot AND delete superseded LTX/snapshot files outside `retain_txids`.
+    pub fn compact_and_gc(&self) -> Result<CompactGcReport, VfsError> {
+        let _ = drain_all_staged_unlocked(&self.state.inner, false)?;
+        self.state.inner.lock().compact_and_gc()
+    }
+}
+
+impl Drop for S3SqliteDb {
+    fn drop(&mut self) {
+        let _ = drain_all_staged_unlocked(&self.state.inner, false);
+        release_write_lease_unlocked(&self.state.inner);
+        registry().write().remove(&self.reg_key);
+    }
+}
+
+// ============================================================================
+// Raw SQLite C-ABI VFS Implementation (`rusqlite::ffi`)
+// ============================================================================
+
+#[repr(C)]
+struct S3MainFile {
+    base: ffi::sqlite3_file,
+    state: *mut S3DbState,
+    lock_level: c_int,
+    shared_commits: u64,
+    shared_txid: u64,
+    last_seen_reset_gen: u64,
+}
+
+#[repr(C)]
+struct MemFile {
+    base: ffi::sqlite3_file,
+    data: *mut Vec<u8>,
+}
+
+static MAIN_IO_METHODS: ffi::sqlite3_io_methods = ffi::sqlite3_io_methods {
+    iVersion: 1,
+    xClose: Some(main_close),
+    xRead: Some(main_read),
+    xWrite: Some(main_write),
+    xTruncate: Some(main_truncate),
+    xSync: Some(main_sync),
+    xFileSize: Some(main_file_size),
+    xLock: Some(main_lock),
+    xUnlock: Some(main_unlock),
+    xCheckReservedLock: Some(main_check_reserved_lock),
+    xFileControl: Some(main_file_control),
+    xSectorSize: Some(main_sector_size),
+    xDeviceCharacteristics: Some(main_device_characteristics),
+    xShmMap: None,
+    xShmLock: None,
+    xShmBarrier: None,
+    xShmUnmap: None,
+    xFetch: None,
+    xUnfetch: None,
+};
+
+static MEM_IO_METHODS: ffi::sqlite3_io_methods = ffi::sqlite3_io_methods {
+    iVersion: 1,
+    xClose: Some(mem_close),
+    xRead: Some(mem_read),
+    xWrite: Some(mem_write),
+    xTruncate: Some(mem_truncate),
+    xSync: Some(mem_sync),
+    xFileSize: Some(mem_file_size),
+    xLock: Some(mem_noop_lock),
+    xUnlock: Some(mem_noop_lock),
+    xCheckReservedLock: Some(mem_check_reserved),
+    xFileControl: Some(mem_file_control),
+    xSectorSize: Some(main_sector_size),
+    xDeviceCharacteristics: Some(main_device_characteristics),
+    xShmMap: None,
+    xShmLock: None,
+    xShmBarrier: None,
+    xShmUnmap: None,
+    xFetch: None,
+    xUnfetch: None,
+};
+
+unsafe extern "C" fn main_close(file: *mut ffi::sqlite3_file) -> c_int {
+    let file_id = file as usize;
+    let f = unsafe { &mut *(file as *mut S3MainFile) };
+    if !f.state.is_null() {
+        let state = unsafe { Box::from_raw(f.state) };
+        f.state = ptr::null_mut();
+        // Release writer lock & unconditionally drain any buffered/in-flight Batched writes on close!
+        {
+            let mut g = state.inner.lock();
+            if g.writer_owner == Some(file_id) {
+                g.writer_owner = None;
+            }
+        }
+        if let Err(e) = drain_all_staged_unlocked(&state.inner, false) {
+            let prefix = state.inner.lock().prefix.clone();
+            warn!(%prefix, error = %e, "s3ltx flush on close failed");
+        }
+        // If this was the last open handle referencing this DB state, release `write_lock.json`
+        // immediately so another container doesn't wait for lease TTL!
+        if Arc::strong_count(&state.inner) == 1 {
+            release_write_lease_unlocked(&state.inner);
+        }
+    }
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn main_read(
+    file: *mut ffi::sqlite3_file,
+    buf: *mut c_void,
+    i_amt: c_int,
+    i_ofst: ffi::sqlite3_int64,
+) -> c_int {
+    if i_amt <= 0 {
+        return ffi::SQLITE_OK;
+    }
+    let file_id = file as usize;
+    let f = unsafe { &mut *(file as *mut S3MainFile) };
+    let state = unsafe { &*f.state };
+    let out = unsafe { std::slice::from_raw_parts_mut(buf as *mut u8, i_amt as usize) };
+    let mut g = state.inner.lock();
+    let is_writer = g.writer_owner == Some(file_id);
+
+    let page_size = g.page_size;
+    let total_bytes = (g.effective_pages_for(is_writer) as u64) * (page_size as u64);
+    let req_start = i_ofst as u64;
+    let req_len = i_amt as usize;
+
+    if req_start >= total_bytes {
+        out.fill(0);
+        return ffi::SQLITE_IOERR_SHORT_READ;
+    }
+
+    let avail = (total_bytes - req_start).min(req_len as u64) as usize;
+    let mut copied = 0usize;
+    while copied < avail {
+        let cur = req_start + copied as u64;
+        let pgno = (cur / page_size as u64) as u32 + 1;
+        let in_page = (cur % page_size as u64) as usize;
+        let take = (avail - copied).min(page_size - in_page);
+        match g.read_page_for(pgno, is_writer) {
+            Ok(page) => {
+                out[copied..copied + take].copy_from_slice(&page[in_page..in_page + take]);
+            }
+            Err(_) => return ffi::SQLITE_IOERR_READ,
+        }
+        copied += take;
+    }
+
+    // CRITICAL SQLITE PCACHE INVALIDATION:
+    // SQLite's `sqlite3PagerSharedLock` probes bytes 24..40 (`dbFileVers`) to decide whether
+    // to purge its in-memory `PCache`. After a remote LTX apply or 412 fence, a remote writer
+    // may have produced the exact same 4-byte File Change Counter as our discarded local commit!
+    // Returning a unique `pager_reset_gen` token once guarantees `pager_reset()` purges 100%
+    // of stale pages from SQLite's `PCache` before SQLite re-reads real Page 1 at offset 0.
+    if i_ofst == 24 && i_amt == 16 && avail == 16 && f.last_seen_reset_gen != g.pager_reset_gen {
+        let reset_gen = g.pager_reset_gen;
+        let token = 0x8000_0000_0000_0000u64 | (reset_gen & 0x7FFF_FFFF_FFFF_FFFF);
+        out[0..8].copy_from_slice(&token.to_be_bytes());
+        f.last_seen_reset_gen = reset_gen;
+    }
+
+    if avail < req_len {
+        out[avail..].fill(0);
+        ffi::SQLITE_IOERR_SHORT_READ
+    } else {
+        ffi::SQLITE_OK
+    }
+}
+
+unsafe extern "C" fn main_write(
+    file: *mut ffi::sqlite3_file,
+    buf: *const c_void,
+    i_amt: c_int,
+    i_ofst: ffi::sqlite3_int64,
+) -> c_int {
+    if i_amt <= 0 {
+        return ffi::SQLITE_OK;
+    }
+    let f = unsafe { &*(file as *const S3MainFile) };
+    let state = unsafe { &*f.state };
+    let src = unsafe { std::slice::from_raw_parts(buf as *const u8, i_amt as usize) };
+    let mut g = state.inner.lock();
+    if g.pin_txid.is_some() {
+        return ffi::SQLITE_READONLY;
+    }
+    if g.sync_mode == SyncMode::Batched && g.fenced {
+        return ffi::SQLITE_READONLY;
+    }
+    if g.failed_sync_in_txn && !g.mutant_hooks.disable_rollback_sync_suppression {
+        // Ignore rollback page restorations after a failed xSync so local state stays pristine.
+        return ffi::SQLITE_OK;
+    }
+
+    let page_size = g.page_size;
+    let mut written = 0usize;
+    while written < src.len() {
+        let cur = (i_ofst as u64) + (written as u64);
+        let pgno = (cur / page_size as u64) as u32 + 1;
+        let in_page = (cur % page_size as u64) as usize;
+        let take = (src.len() - written).min(page_size - in_page);
+
+        let page = if in_page == 0 && take == page_size {
+            src[written..written + take].to_vec()
+        } else {
+            let mut base = if let Some(existing) = g.dirty_pages.get(pgno) {
+                existing
+            } else {
+                match g.read_page(pgno) {
+                    Ok(p) => p,
+                    Err(_) => return ffi::SQLITE_IOERR_WRITE,
+                }
+            };
+            base[in_page..in_page + take].copy_from_slice(&src[written..written + take]);
+            base
+        };
+        if g.dirty_pages.insert(pgno, page).is_err() {
+            return ffi::SQLITE_IOERR_WRITE;
+        }
+        written += take;
+    }
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn main_truncate(
+    file: *mut ffi::sqlite3_file,
+    size: ffi::sqlite3_int64,
+) -> c_int {
+    let f = unsafe { &*(file as *const S3MainFile) };
+    let state = unsafe { &*f.state };
+    let should_sync = {
+        let mut g = state.inner.lock();
+        if g.pin_txid.is_some() {
+            return ffi::SQLITE_READONLY;
+        }
+        if g.sync_mode == SyncMode::Batched && g.fenced {
+            return ffi::SQLITE_READONLY;
+        }
+        if g.failed_sync_in_txn && !g.mutant_hooks.disable_rollback_sync_suppression {
+            // Ignore rollback page restorations after a failed xSync so local state stays pristine.
+            return ffi::SQLITE_OK;
+        }
+        let new_pages = (size.max(0) as usize).div_ceil(g.page_size) as u32;
+        g.pending_truncate_pages = Some(new_pages);
+        g.dirty_pages.retain_up_to(new_pages);
+        // SQLite `VACUUM` (in rollback-journal mode) writes compacted pages, calls `xSync`,
+        // and THEN calls `xTruncate` right before `xUnlock` WITHOUT a second `xSync`!
+        // Persist post-`xSync` truncations immediately so the database actually shrinks in S3.
+        g.dirty_pages.is_empty() && new_pages < g.effective_pages_for(false)
+    };
+    if should_sync {
+        return match sync_commit_unlocked(&state.inner) {
+            Ok(()) => ffi::SQLITE_OK,
+            Err(VfsError::Fenced | VfsError::Backpressure) => ffi::SQLITE_BUSY,
+            Err(_) => ffi::SQLITE_IOERR_TRUNCATE,
+        };
+    }
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn main_sync(file: *mut ffi::sqlite3_file, _flags: c_int) -> c_int {
+    let f = unsafe { &*(file as *const S3MainFile) };
+    let state = unsafe { &*f.state };
+    match sync_commit_unlocked(&state.inner) {
+        Ok(()) => ffi::SQLITE_OK,
+        Err(VfsError::Fenced | VfsError::Backpressure) => ffi::SQLITE_BUSY,
+        Err(_) => ffi::SQLITE_IOERR_FSYNC,
+    }
+}
+
+unsafe extern "C" fn main_file_size(
+    file: *mut ffi::sqlite3_file,
+    p_size: *mut ffi::sqlite3_int64,
+) -> c_int {
+    let file_id = file as usize;
+    let f = unsafe { &*(file as *const S3MainFile) };
+    let state = unsafe { &*f.state };
+    let g = state.inner.lock();
+    let is_writer = g.writer_owner == Some(file_id);
+    let bytes = (g.effective_pages_for(is_writer) as i64) * (g.page_size as i64);
+    unsafe {
+        *p_size = bytes;
+    }
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c_int {
+    let file_id = file as usize;
+    let f = unsafe { &mut *(file as *mut S3MainFile) };
+    let prev = f.lock_level;
+    let state = unsafe { &*f.state };
+
+    if e_lock >= ffi::SQLITE_LOCK_RESERVED {
+        if let Err(rc) = ensure_write_lease_unlocked(
+            &state.inner,
+            file_id,
+            prev,
+            f.shared_commits,
+            f.shared_txid,
+        ) {
+            return rc;
+        }
+    }
+
+    f.lock_level = e_lock;
+    if prev == ffi::SQLITE_LOCK_NONE && e_lock >= ffi::SQLITE_LOCK_SHARED {
+        let (bg_refresh_arc, snap_commits, snap_txid) = {
+            let mut g = state.inner.lock();
+            let force_fence_catchup = g.fenced
+                && ((g.sync_mode == SyncMode::Strict && g.auto_refresh_on_lock)
+                    || g.write_lease_enabled);
+            let bg = if (g.auto_refresh_on_lock || force_fence_catchup)
+                && g.pin_txid.is_none()
+                && !g.has_staged()
+                && g.flushing_pages.is_empty()
+            {
+                if force_fence_catchup || g.refresh_interval_ms == 0 {
+                    let _ = g.catch_up_inner();
+                    None
+                } else {
+                    let due = g
+                        .last_refresh
+                        .map(|t| t.elapsed() >= Duration::from_millis(g.refresh_interval_ms))
+                        .unwrap_or(true);
+                    if due {
+                        g.last_refresh = Some(Instant::now());
+                        Some(Arc::clone(&state.inner))
+                    } else {
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            (bg, g.commits, g.current_txid)
+        };
+        f.shared_commits = snap_commits;
+        f.shared_txid = snap_txid;
+        if let Some(arc) = bg_refresh_arc {
+            spawn_background_catch_up(arc);
+        }
+    }
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn main_unlock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c_int {
+    let file_id = file as usize;
+    let f = unsafe { &mut *(file as *mut S3MainFile) };
+    f.lock_level = e_lock;
+    if e_lock <= ffi::SQLITE_LOCK_SHARED {
+        let state = unsafe { &*f.state };
+        let mut g = state.inner.lock();
+        if g.writer_owner == Some(file_id) {
+            g.writer_owner = None;
+        }
+        g.failed_sync_in_txn = false;
+        // Any dirty pages still lingering at unlock belonged to a rolled-back transaction.
+        if !g.mutant_hooks.skip_dirty_clear_on_fence
+            && (!g.dirty_pages.is_empty() || g.pending_truncate_pages.is_some())
+        {
+            g.dirty_pages.clear();
+            g.pending_truncate_pages = None;
+        }
+    }
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn main_check_reserved_lock(
+    file: *mut ffi::sqlite3_file,
+    p_res_out: *mut c_int,
+) -> c_int {
+    let f = unsafe { &*(file as *const S3MainFile) };
+    let state = unsafe { &*f.state };
+    let held = state.inner.lock().writer_owner.is_some();
+    unsafe { *p_res_out = i32::from(held) };
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn main_file_control(
+    file: *mut ffi::sqlite3_file,
+    op: c_int,
+    p_arg: *mut c_void,
+) -> c_int {
+    if op == ffi::SQLITE_FCNTL_SIZE_HINT || op == ffi::SQLITE_FCNTL_SYNC {
+        return ffi::SQLITE_OK;
+    }
+    if op == ffi::SQLITE_FCNTL_PRAGMA && !p_arg.is_null() {
+        let az = p_arg as *mut *mut c_char;
+        let name_ptr = unsafe { *az.add(1) };
+        if name_ptr.is_null() {
+            return ffi::SQLITE_NOTFOUND;
+        }
+        let name = unsafe { CStr::from_ptr(name_ptr) }.to_string_lossy();
+        let f = unsafe { &*(file as *const S3MainFile) };
+        let state = unsafe { &*f.state };
+        if name.eq_ignore_ascii_case("litebucket_flush") || name.eq_ignore_ascii_case("s3ltx_flush") {
+            return match drain_all_staged_unlocked(&state.inner, false) {
+                // Return SQLITE_NOTFOUND on success so SQLite emits a clean 0-column no-op
+                // without allocating via sqlite3_mprintf (cross-allocator safe in liblitebucket.so
+                // and avoids CPython sqlite3 MemoryError on NULL column names).
+                Ok(_) => ffi::SQLITE_NOTFOUND,
+                Err(VfsError::Fenced) => ffi::SQLITE_BUSY,
+                Err(_) => ffi::SQLITE_IOERR_FSYNC,
+            };
+        }
+        if name.eq_ignore_ascii_case("litebucket_compact") || name.eq_ignore_ascii_case("s3ltx_compact") {
+            if let Err(e) = drain_all_staged_unlocked(&state.inner, false) {
+                return match e {
+                    VfsError::Fenced => ffi::SQLITE_BUSY,
+                    _ => ffi::SQLITE_IOERR,
+                };
+            }
+            let mut g = state.inner.lock();
+            return match g.compact_and_gc() {
+                Ok(_) => ffi::SQLITE_NOTFOUND,
+                Err(VfsError::Fenced) => ffi::SQLITE_BUSY,
+                Err(_) => ffi::SQLITE_IOERR,
+            };
+        }
+        if name.eq_ignore_ascii_case("litebucket_catch_up") || name.eq_ignore_ascii_case("s3ltx_catch_up") {
+            let mut g = state.inner.lock();
+            return match g.catch_up_inner() {
+                Ok(_) => ffi::SQLITE_NOTFOUND,
+                Err(_) => ffi::SQLITE_IOERR,
+            };
+        }
+        return ffi::SQLITE_NOTFOUND;
+    }
+    ffi::SQLITE_NOTFOUND
+}
+
+unsafe extern "C" fn main_sector_size(_file: *mut ffi::sqlite3_file) -> c_int {
+    DEFAULT_PAGE_SIZE as c_int
+}
+
+unsafe extern "C" fn main_device_characteristics(_file: *mut ffi::sqlite3_file) -> c_int {
+    ffi::SQLITE_IOCAP_ATOMIC4K | ffi::SQLITE_IOCAP_SAFE_APPEND | ffi::SQLITE_IOCAP_SEQUENTIAL
+}
+
+// --- In-memory temporary / rollback journal file ---
+
+unsafe extern "C" fn mem_close(file: *mut ffi::sqlite3_file) -> c_int {
+    let f = unsafe { &mut *(file as *mut MemFile) };
+    if !f.data.is_null() {
+        let _ = unsafe { Box::from_raw(f.data) };
+        f.data = ptr::null_mut();
+    }
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn mem_read(
+    file: *mut ffi::sqlite3_file,
+    buf: *mut c_void,
+    i_amt: c_int,
+    i_ofst: ffi::sqlite3_int64,
+) -> c_int {
+    let f = unsafe { &*(file as *const MemFile) };
+    let data = unsafe { &*f.data };
+    let out = unsafe { std::slice::from_raw_parts_mut(buf as *mut u8, i_amt as usize) };
+    let start = i_ofst as usize;
+    if start >= data.len() {
+        out.fill(0);
+        return ffi::SQLITE_IOERR_SHORT_READ;
+    }
+    let avail = (data.len() - start).min(out.len());
+    out[..avail].copy_from_slice(&data[start..start + avail]);
+    if avail < out.len() {
+        out[avail..].fill(0);
+        ffi::SQLITE_IOERR_SHORT_READ
+    } else {
+        ffi::SQLITE_OK
+    }
+}
+
+unsafe extern "C" fn mem_write(
+    file: *mut ffi::sqlite3_file,
+    buf: *const c_void,
+    i_amt: c_int,
+    i_ofst: ffi::sqlite3_int64,
+) -> c_int {
+    let f = unsafe { &mut *(file as *mut MemFile) };
+    let data = unsafe { &mut *f.data };
+    let src = unsafe { std::slice::from_raw_parts(buf as *const u8, i_amt as usize) };
+    let start = i_ofst as usize;
+    let end = start + src.len();
+    if data.len() < end {
+        data.resize(end, 0);
+    }
+    data[start..end].copy_from_slice(src);
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn mem_truncate(
+    file: *mut ffi::sqlite3_file,
+    size: ffi::sqlite3_int64,
+) -> c_int {
+    let f = unsafe { &mut *(file as *mut MemFile) };
+    let data = unsafe { &mut *f.data };
+    data.truncate(size.max(0) as usize);
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn mem_sync(_file: *mut ffi::sqlite3_file, _flags: c_int) -> c_int {
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn mem_file_size(
+    file: *mut ffi::sqlite3_file,
+    p_size: *mut ffi::sqlite3_int64,
+) -> c_int {
+    let f = unsafe { &*(file as *const MemFile) };
+    let data = unsafe { &*f.data };
+    unsafe { *p_size = data.len() as i64 };
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn mem_noop_lock(_file: *mut ffi::sqlite3_file, _e_lock: c_int) -> c_int {
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn mem_check_reserved(
+    _file: *mut ffi::sqlite3_file,
+    p_res_out: *mut c_int,
+) -> c_int {
+    unsafe { *p_res_out = 0 };
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn mem_file_control(
+    _file: *mut ffi::sqlite3_file,
+    _op: c_int,
+    _p_arg: *mut c_void,
+) -> c_int {
+    ffi::SQLITE_NOTFOUND
+}
+
+// --- VFS entrypoints ---
+
+/// Register `"litebucket"` as a named SQLite VFS (`?vfs=litebucket`).
+pub fn register_uri_vfs() {
+    ensure_vfs_registered();
+}
+
+/// Register `"litebucket"` as a named SQLite VFS (`?vfs=litebucket`) with custom process-wide
+/// fallback defaults (used when an explicit URI query parameter or `LITEBUCKET_*` env var is not set).
+pub fn register_uri_vfs_with_defaults(defaults: DefaultVfsDefaults) {
+    *DEFAULT_VFS_DEFAULTS
+        .get_or_init(|| RwLock::new(DefaultVfsDefaults::default()))
+        .write() = defaults;
+    ensure_vfs_registered();
+}
+
+/// Safe process-wide fallback defaults used by `open_dynamic_uri_state` whenever an explicit
+/// URI parameter or `LITEBUCKET_*` environment variable is not set.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DefaultVfsDefaults {
+    pub sync_mode: Option<SyncMode>,
+    pub shared_pool: bool,
+    pub write_lease: bool,
+    pub refresh_interval_ms: u64,
+    pub disk_cache_mb: usize,
+    pub compact_every_txids: u64,
+}
+
+static DEFAULT_VFS_DEFAULTS: OnceLock<RwLock<DefaultVfsDefaults>> = OnceLock::new();
+
+fn default_vfs_defaults() -> DefaultVfsDefaults {
+    *DEFAULT_VFS_DEFAULTS
+        .get_or_init(|| RwLock::new(DefaultVfsDefaults::default()))
+        .read()
+}
+
+/// Register `"litebucket"` as the **default** SQLite VFS for this process (`make_default = 1`),
+/// so drivers like `sqlx-sqlite` / `laravel-rust` (which pass `vfs = NULL` to `sqlite3_open_v2`)
+/// transparently run all queries, transactions, and migrations directly over `litebucket` on S3/R2!
+pub fn register_default_vfs() {
+    static DEFAULT_INIT: Once = Once::new();
+    DEFAULT_INIT.call_once(|| unsafe {
+        let raw = alloc_raw_vfs();
+        let rc = ffi::sqlite3_vfs_register(raw, 1);
+        assert_eq!(rc, ffi::SQLITE_OK, "failed to register default s3ltx SQLite VFS");
+    });
+}
+
+/// Register `"litebucket"` as the default SQLite VFS with production-ready fallback defaults
+/// (e.g., `shared_pool = true`, `write_lease = true`, `refresh_interval_ms = 500`, `disk_cache_mb = 64`).
+/// Explicit URI parameters and `LITEBUCKET_*` environment variables always take precedence.
+pub fn register_default_vfs_with_defaults(defaults: DefaultVfsDefaults) {
+    *DEFAULT_VFS_DEFAULTS
+        .get_or_init(|| RwLock::new(DefaultVfsDefaults::default()))
+        .write() = defaults;
+    register_default_vfs();
+}
+
+/// Allocate a leaked `sqlite3_vfs` struct pointer suitable for registering into an external
+/// host SQLite instance (e.g. from `sqlite3_litebucket_init` in `liblitebucket.so` via `pApi->vfs_register`).
+pub fn alloc_raw_vfs() -> *mut ffi::sqlite3_vfs {
+    let name = CString::new(VFS_NAME).expect("valid vfs name");
+    let sz_os_file = std::mem::size_of::<S3MainFile>().max(std::mem::size_of::<MemFile>()) as c_int;
+    let vfs = Box::new(ffi::sqlite3_vfs {
+        iVersion: 2,
+        szOsFile: sz_os_file,
+        mxPathname: 512,
+        pNext: ptr::null_mut(),
+        zName: name.into_raw(),
+        pAppData: ptr::null_mut(),
+        xOpen: Some(vfs_open),
+        xDelete: Some(vfs_delete),
+        xAccess: Some(vfs_access),
+        xFullPathname: Some(vfs_full_pathname),
+        xDlOpen: None,
+        xDlError: None,
+        xDlSym: None,
+        xDlClose: None,
+        xRandomness: Some(vfs_randomness),
+        xSleep: Some(vfs_sleep),
+        xCurrentTime: Some(vfs_current_time),
+        xGetLastError: None,
+        xCurrentTimeInt64: Some(vfs_current_time_i64),
+        xSetSystemCall: None,
+        xGetSystemCall: None,
+        xNextSystemCall: None,
+    });
+    Box::into_raw(vfs)
+}
+
+unsafe fn parse_uri_params(z_name: *const c_char, flags: c_int) -> (String, HashMap<String, String>) {
+    let mut params = HashMap::new();
+    let first = unsafe { CStr::from_ptr(z_name) };
+    let first_str = first.to_string_lossy().to_string();
+
+    // Parse SQLite URI double-NUL parameter list: `path\0k1\0v1\0k2\0v2\0\0`
+    if (flags & ffi::SQLITE_OPEN_URI) != 0 {
+        let mut ptr_cur = unsafe { z_name.add(first.to_bytes_with_nul().len()) };
+        loop {
+            if unsafe { *ptr_cur } == 0 {
+                break;
+            }
+            let k_cstr = unsafe { CStr::from_ptr(ptr_cur) };
+            let k = k_cstr.to_string_lossy().to_string();
+            ptr_cur = unsafe { ptr_cur.add(k_cstr.to_bytes_with_nul().len()) };
+            let v_cstr = unsafe { CStr::from_ptr(ptr_cur) };
+            let v = v_cstr.to_string_lossy().to_string();
+            ptr_cur = unsafe { ptr_cur.add(v_cstr.to_bytes_with_nul().len()) };
+            params.insert(k, v);
+        }
+    }
+
+    // Fallback if caller passed literal `prefix?k=v` without SQLITE_OPEN_URI
+    if let Some((path, qs)) = first_str.split_once('?') {
+        for pair in qs.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                params.entry(k.to_string()).or_insert_with(|| v.to_string());
+            }
+        }
+        return (path.to_string(), params);
+    }
+
+    (first_str, params)
+}
+
+fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Result<S3DbState, VfsError> {
+    let mut s3_cfg = S3Config::from_env()?;
+    if let Some(ep) = params.get("endpoint") {
+        s3_cfg.endpoint = ep.clone();
+    }
+    if let Some(b) = params.get("bucket") {
+        s3_cfg.bucket = b.clone();
+    }
+
+    let normalize_prefix = |raw: &str| -> Result<String, VfsError> {
+        if raw.contains('\0') || raw.contains('\\') || raw.contains('?') || raw.contains('#') {
+            return Err(VfsError::S3(S3Error::Config(format!(
+                "invalid LiteBucket prefix {:?}: forbidden character",
+                raw
+            ))));
+        }
+        let mut segments = Vec::new();
+        for seg in raw.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                return Err(VfsError::S3(S3Error::Config(format!(
+                    "invalid LiteBucket prefix {:?}: '..' traversal is forbidden",
+                    raw
+                ))));
+            }
+            segments.push(seg);
+        }
+        if segments.is_empty() {
+            Ok("default".to_string())
+        } else {
+            Ok(segments.join("/"))
+        }
+    };
+    let looks_like_local_file = path.starts_with('/')
+        || path.starts_with("./")
+        || path.ends_with(".sqlite")
+        || path.ends_with(".sqlite3")
+        || path.ends_with(".db");
+    let prefix = if let Some(p) = params.get("prefix") {
+        normalize_prefix(p)?
+    } else if looks_like_local_file {
+        match std::env::var("LITEBUCKET_PREFIX")
+            .or_else(|_| std::env::var("S3_PREFIX"))
+            .ok()
+            .filter(|s| !s.is_empty())
+        {
+            Some(p) => normalize_prefix(&p)?,
+            None => normalize_prefix(path)?,
+        }
+    } else if !path.is_empty() {
+        normalize_prefix(path)?
+    } else {
+        match std::env::var("LITEBUCKET_PREFIX")
+            .or_else(|_| std::env::var("S3_PREFIX"))
+            .ok()
+            .filter(|s| !s.is_empty())
+        {
+            Some(p) => normalize_prefix(&p)?,
+            None => "default".to_string(),
+        }
+    };
+    let pin_txid = params.get("pin_txid").and_then(|s| s.parse::<u64>().ok());
+    let cache_pages = params
+        .get("cache_pages")
+        .and_then(|s| s.parse::<usize>().ok())
+        .or_else(|| {
+            std::env::var("LITEBUCKET_CACHE_PAGES")
+                .or_else(|_| std::env::var("S3LTX_CACHE_PAGES"))
+                .ok()
+                .and_then(|s| s.parse().ok())
+        })
+        .unwrap_or(1024);
+    let vfs_defaults = default_vfs_defaults();
+    let sync_mode = params
+        .get("sync")
+        .or_else(|| params.get("sync_mode"))
+        .map(|s| SyncMode::parse(s))
+        .or_else(|| {
+            std::env::var("LITEBUCKET_SYNC_MODE")
+                .or_else(|_| std::env::var("S3LTX_SYNC_MODE"))
+                .ok()
+                .map(|s| SyncMode::parse(&s))
+        })
+        .unwrap_or_else(|| vfs_defaults.sync_mode.unwrap_or(SyncMode::Strict));
+    let flush_interval_ms = params
+        .get("flush_ms")
+        .and_then(|s| s.parse::<u64>().ok())
+        .or_else(|| {
+            std::env::var("LITEBUCKET_FLUSH_INTERVAL_MS")
+                .or_else(|_| std::env::var("S3LTX_FLUSH_INTERVAL_MS"))
+                .ok()
+                .and_then(|s| s.parse().ok())
+        })
+        .unwrap_or(100);
+    let flush_max_pages = params
+        .get("flush_max_pages")
+        .and_then(|s| s.parse::<usize>().ok())
+        .or_else(|| {
+            std::env::var("LITEBUCKET_FLUSH_MAX_PAGES")
+                .or_else(|_| std::env::var("S3LTX_FLUSH_MAX_PAGES"))
+                .ok()
+                .and_then(|s| s.parse().ok())
+        })
+        .unwrap_or(64);
+    let compact_every_txids = params
+        .get("compact_every")
+        .and_then(|s| s.parse::<u64>().ok())
+        .or_else(|| {
+            std::env::var("LITEBUCKET_COMPACT_EVERY")
+                .or_else(|_| std::env::var("S3LTX_COMPACT_EVERY"))
+                .ok()
+                .and_then(|s| s.parse().ok())
+        })
+        .unwrap_or(vfs_defaults.compact_every_txids);
+    let retain_txids = params
+        .get("retain_txids")
+        .and_then(|s| s.parse::<u64>().ok())
+        .or_else(|| {
+            std::env::var("LITEBUCKET_RETAIN_TXIDS")
+                .or_else(|_| std::env::var("S3LTX_RETAIN_TXIDS"))
+                .ok()
+                .and_then(|s| s.parse().ok())
+        })
+        .unwrap_or(32);
+    let refresh_interval_ms = params
+        .get("refresh_ms")
+        .and_then(|s| s.parse::<u64>().ok())
+        .or_else(|| {
+            std::env::var("LITEBUCKET_REFRESH_MS")
+                .or_else(|_| std::env::var("S3LTX_REFRESH_MS"))
+                .ok()
+                .and_then(|s| s.parse().ok())
+        })
+        .unwrap_or(vfs_defaults.refresh_interval_ms);
+    let auto_refresh = params
+        .get("auto_refresh")
+        .map(|v| v != "0" && v != "false")
+        .unwrap_or_else(|| sync_mode == SyncMode::Strict || refresh_interval_ms > 0);
+
+    let tenant_key_id = params
+        .get("tenant_key_id")
+        .cloned()
+        .or_else(|| std::env::var("LITEBUCKET_TENANT_KEY_ID").ok())
+        .filter(|s| !s.trim().is_empty());
+
+    let shared_key = format!(
+        "{}|{}|{}|{:?}|{:?}|{:?}",
+        s3_cfg.endpoint, s3_cfg.bucket, prefix, pin_txid, sync_mode, tenant_key_id
+    );
+    let shared_strict = params
+        .get("shared")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or_else(|| {
+            std::env::var("LITEBUCKET_SHARED_POOL")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(vfs_defaults.shared_pool)
+        });
+    let share_pool = (sync_mode == SyncMode::Batched || shared_strict)
+        && params.get("isolated").map(|v| v != "1").unwrap_or(true);
+    if share_pool {
+        if let Some(existing) = shared_batched()
+            .read()
+            .get(&shared_key)
+            .and_then(|w| w.upgrade())
+        {
+            return Ok(S3DbState { inner: existing });
+        }
+    }
+
+    let client = Arc::new(BlockingS3Client::new(s3_cfg)?);
+
+    let disk_cache_mb = params
+        .get("disk_cache_mb")
+        .and_then(|s| s.parse::<usize>().ok())
+        .or_else(|| {
+            std::env::var("LITEBUCKET_DISK_CACHE_MB")
+                .or_else(|_| std::env::var("S3LTX_DISK_CACHE_MB"))
+                .ok()
+                .and_then(|s| s.parse().ok())
+        })
+        .unwrap_or(vfs_defaults.disk_cache_mb);
+    let disk_cache_persistent = params
+        .get("disk_cache_persistent")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or_else(|| {
+            std::env::var("LITEBUCKET_DISK_CACHE_PERSISTENT")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false)
+        });
+    let disk_cache_dir_opt = params
+        .get("disk_cache_dir")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("LITEBUCKET_DISK_CACHE_DIR")
+                .or_else(|_| std::env::var("S3LTX_DISK_CACHE_DIR"))
+                .ok()
+                .map(PathBuf::from)
+        });
+    let readahead_pages = params
+        .get("readahead")
+        .and_then(|s| s.parse::<usize>().ok())
+        .or_else(|| {
+            std::env::var("LITEBUCKET_READAHEAD_PAGES")
+                .or_else(|_| std::env::var("S3LTX_READAHEAD_PAGES"))
+                .ok()
+                .and_then(|s| s.parse().ok())
+        })
+        .unwrap_or(32)
+        .max(1);
+    let prefetch_full = params
+        .get("prefetch")
+        .map(|v| v.eq_ignore_ascii_case("full"))
+        .unwrap_or_else(|| {
+            std::env::var("LITEBUCKET_PREFETCH")
+                .map(|v| v.eq_ignore_ascii_case("full"))
+                .unwrap_or(false)
+        });
+    let prefetch_mb = if prefetch_full {
+        disk_cache_mb
+    } else {
+        params
+            .get("prefetch_mb")
+            .and_then(|s| s.parse::<usize>().ok())
+            .or_else(|| {
+                std::env::var("LITEBUCKET_PREFETCH_MB")
+                    .or_else(|_| std::env::var("S3LTX_PREFETCH_MB"))
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+            })
+            .unwrap_or(if disk_cache_mb > 0 { 32 } else { 0 })
+    };
+    let max_unflushed_pages = params
+        .get("max_unflushed_mb")
+        .and_then(|s| s.parse::<usize>().ok())
+        .or_else(|| {
+            std::env::var("LITEBUCKET_MAX_UNFLUSHED_MB")
+                .ok()
+                .and_then(|s| s.parse().ok())
+        })
+        .map(|mb| mb.saturating_mul(256))
+        .unwrap_or(16_384);
+
+    let write_lease_enabled = params
+        .get("write_lease")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or_else(|| {
+            std::env::var("LITEBUCKET_WRITE_LEASE")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(vfs_defaults.write_lease)
+        });
+    let write_lease_ttl_ms = params
+        .get("write_lease_ttl_ms")
+        .and_then(|s| s.parse::<i64>().ok())
+        .or_else(|| {
+            std::env::var("LITEBUCKET_WRITE_LEASE_TTL_MS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+        })
+        .unwrap_or(4_000)
+        .max(1_000);
+
+    let retain_duration_secs = params
+        .get("retain_hours")
+        .and_then(|s| s.parse::<u64>().ok())
+        .or_else(|| {
+            std::env::var("LITEBUCKET_RETAIN_HOURS")
+                .or_else(|_| std::env::var("S3LTX_RETAIN_HOURS"))
+                .ok()
+                .and_then(|s| s.parse().ok())
+        })
+        .unwrap_or(0)
+        .saturating_mul(3_600);
+    let base_encryption_key =
+        EncryptionKey::from_env().map_err(|e| VfsError::Ltx(LtxError::Crypto(e)))?;
+    let encryption_key = match (base_encryption_key, tenant_key_id) {
+        (Some(k), Some(tid)) => Some(
+            k.derive_for_tenant(&tid)
+                .map_err(|e| VfsError::Ltx(LtxError::Crypto(e)))?,
+        ),
+        (Some(k), None) => Some(k),
+        (None, _) => None,
+    };
+    let advertise_addr = params
+        .get("advertise_addr")
+        .cloned()
+        .or_else(|| {
+            std::env::var("LITEBUCKET_ADVERTISE_ADDR")
+                .or_else(|_| std::env::var("LITEBUCKET_NODE_ADDR"))
+                .ok()
+        })
+        .filter(|s| !s.trim().is_empty());
+
+    let snapshot_chunk_pages: u32 = params
+        .get("chunk_pages")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(DEFAULT_SNAPSHOT_CHUNK_PAGES)
+        .max(1);
+    let dirty_spill_pages: usize = params
+        .get("spill_pages")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(DEFAULT_DIRTY_SPILL_PAGES)
+        .max(16);
+
+    let s3_store: Arc<dyn BlockingObjectStore> = client;
+    let mut inner = DbInner {
+        s3: Arc::clone(&s3_store),
+        prefix,
+        page_size: DEFAULT_PAGE_SIZE,
+        pin_txid,
+        auto_refresh_on_lock: auto_refresh,
+        refresh_interval_ms,
+        last_refresh: None,
+        sync_mode,
+        flush_max_pages,
+        compact_every_txids,
+        retain_txids,
+        retain_duration_secs,
+        snapshot_chunk_pages,
+        encryption_key,
+        advertise_addr,
+        known_owner_id: None,
+        known_owner_addr: None,
+        last_compacted_txid: 0,
+        async_compact: params.get("async_compact").map(|v| v != "0").unwrap_or(true),
+        readahead_pages,
+        last_ra_end_pgno: 0,
+        ra_window: 1,
+        compacting_in_flight: Arc::new(AtomicBool::new(false)),
+        flush_in_flight: Arc::new(AtomicBool::new(false)),
+        flush_notify: Arc::new((Mutex::new(0), Condvar::new())),
+        refresh_in_flight: Arc::new(AtomicBool::new(false)),
+        self_weak: Weak::new(),
+        mutant_hooks: VfsMutantHooks::default(),
+        current_txid: 0,
+        commit_pages: 0,
+        page_index: PageIndex::new(DEFAULT_PAGE_SIZE),
+        cache: LruPageCache::new(cache_pages),
+        disk_cache: None,
+        dirty_pages: DirtyPageBuffer::new(DEFAULT_PAGE_SIZE, dirty_spill_pages),
+        pending_truncate_pages: None,
+        staged_pages: BTreeMap::new(),
+        staged_commit_pages: None,
+        staged_commits: 0,
+        staged_since: None,
+        max_unflushed_pages,
+        flushing_pages: BTreeMap::new(),
+        flushing_commit_pages: None,
+        commits: 0,
+        flushes: 0,
+        compactions: 0,
+        gc_deleted_files: 0,
+        fenced: false,
+        fenced_events: 0,
+        failed_sync_in_txn: false,
+        writer_owner: None,
+        write_lease_enabled,
+        write_lease_ttl_ms,
+        node_id: format!("lv-{}", &uuid::Uuid::new_v4().to_string()[..12]),
+        lease_held_until: None,
+        lease_etag: None,
+        lease_epoch: 0,
+        last_write_at: None,
+        paused_bg: Arc::new(AtomicBool::new(false)),
+        pager_reset_gen: 0,
+        pending_ambiguous_flush: None,
+    };
+    match inner.load_initial_index() {
+        Ok(()) => {}
+        Err(VfsError::S3(S3Error::Status { status: 404, .. })) => {
+            inner.s3.ensure_bucket()?;
+            inner.load_initial_index()?;
+        }
+        Err(e) => return Err(e),
+    }
+
+    // Immediately discover active write-lease owner on open when multi-replica write-forwarding
+    // is configured (`advertise_addr`), so the very first mutating HTTP request forwards cleanly
+    // without waiting for the first background refresh tick!
+    if inner.advertise_addr.is_some() && inner.write_lease_enabled {
+        let lock_key = inner.write_lock_key();
+        if let Ok(obj) = inner.s3.get_object(&lock_key) {
+            if let Ok(rec) = serde_json::from_slice::<WriteLockRecord>(&obj.body) {
+                let now = Utc::now().timestamp_millis();
+                if !rec.owner.is_empty() && rec.owner != inner.node_id && rec.expires_at_ms > now {
+                    inner.known_owner_id = Some(rec.owner);
+                    inner.known_owner_addr = rec.owner_addr;
+                }
+            }
+        }
+    }
+
+    // Open L2 DiskPageCache AFTER `load_initial_index()` so it uses the database's actual
+    // `page_size` (e.g. 8192 or 16384) rather than assuming 4096!
+    let disk_cache = if disk_cache_mb > 0 {
+        let dir = disk_cache_dir_opt
+            .unwrap_or_else(|| std::env::temp_dir().join("litebucket-cache"));
+        let res = if disk_cache_persistent {
+            DiskPageCache::open_persistent(
+                &dir,
+                &inner.prefix,
+                inner.page_size,
+                disk_cache_mb.saturating_mul(1024 * 1024),
+            )
+        } else {
+            DiskPageCache::open(&dir, inner.page_size, disk_cache_mb.saturating_mul(1024 * 1024))
+        };
+        res.ok().map(|c| Arc::new(Mutex::new(c)))
+    } else {
+        None
+    };
+    inner.disk_cache = disk_cache.clone();
+
+    if let Some(ref l2) = disk_cache {
+        if prefetch_mb > 0 && inner.commit_pages > 0 {
+            spawn_l2_prefetcher(
+                Arc::clone(&s3_store),
+                Arc::clone(l2),
+                inner.page_index.clone(),
+                inner.commit_pages,
+                inner.page_size,
+                prefetch_mb.saturating_mul(1024 * 1024),
+                inner.encryption_key.clone(),
+            );
+        }
+    }
+
+    let inner_arc = Arc::new(Mutex::new(inner));
+    inner_arc.lock().self_weak = Arc::downgrade(&inner_arc);
+    track_open_db(
+        &inner_arc,
+        sync_mode,
+        flush_interval_ms,
+        write_lease_enabled,
+    );
+    if share_pool {
+        let mut map = shared_batched().write();
+        map.retain(|_, w| w.strong_count() > 0);
+        map.insert(shared_key, Arc::downgrade(&inner_arc));
+    }
+    Ok(S3DbState { inner: inner_arc })
+}
+
+unsafe extern "C" fn vfs_open(
+    _vfs: *mut ffi::sqlite3_vfs,
+    z_name: *const c_char,
+    file: *mut ffi::sqlite3_file,
+    flags: c_int,
+    p_out_flags: *mut c_int,
+) -> c_int {
+    if !p_out_flags.is_null() {
+        unsafe { *p_out_flags = flags };
+    }
+    let is_main = (flags & ffi::SQLITE_OPEN_MAIN_DB) != 0;
+    if is_main && !z_name.is_null() {
+        let name = unsafe { CStr::from_ptr(z_name) }.to_string_lossy();
+        if let Some(state) = registry().read().get(name.as_ref()).cloned() {
+            let init_gen = state.inner.lock().pager_reset_gen;
+            let f = unsafe { &mut *(file as *mut S3MainFile) };
+            f.base.pMethods = &MAIN_IO_METHODS;
+            f.state = Box::into_raw(Box::new(state));
+            f.lock_level = ffi::SQLITE_LOCK_NONE;
+            f.shared_commits = 0;
+            f.shared_txid = 0;
+            f.last_seen_reset_gen = init_gen;
+            return ffi::SQLITE_OK;
+        }
+        // Dynamic URI open (used by sqlx / Laravel Rust / Rails / Python / Ruby / sqlite3 CLI!)
+        let (path, params) = unsafe { parse_uri_params(z_name, flags) };
+        if path.is_empty() || path == ":memory:" {
+            // Allow `:memory:` / anonymous temp main DBs even when s3ltx is the default VFS!
+            let f = unsafe { &mut *(file as *mut MemFile) };
+            f.base.pMethods = &MEM_IO_METHODS;
+            f.data = Box::into_raw(Box::new(Vec::new()));
+            return ffi::SQLITE_OK;
+        }
+        match open_dynamic_uri_state(&path, &params) {
+            Ok(state) => {
+                if !p_out_flags.is_null() && state.inner.lock().pin_txid.is_some() {
+                    unsafe {
+                        *p_out_flags =
+                            (flags & !ffi::SQLITE_OPEN_READWRITE) | ffi::SQLITE_OPEN_READONLY;
+                    }
+                }
+                let init_gen = state.inner.lock().pager_reset_gen;
+                let f = unsafe { &mut *(file as *mut S3MainFile) };
+                f.base.pMethods = &MAIN_IO_METHODS;
+                f.state = Box::into_raw(Box::new(state));
+                f.lock_level = ffi::SQLITE_LOCK_NONE;
+                f.shared_commits = 0;
+                f.shared_txid = 0;
+                f.last_seen_reset_gen = init_gen;
+                return ffi::SQLITE_OK;
+            }
+            Err(e) => {
+                warn!(path = %path, error = %e, "s3ltx dynamic URI open failed");
+                if std::env::var_os("LITEBUCKET_DEBUG").is_some() {
+                    eprintln!("[s3ltx] dynamic URI open failed for '{path}': {e}");
+                }
+                return ffi::SQLITE_CANTOPEN;
+            }
+        }
+    }
+
+    // Journals / temp DBs live purely in RAM (zero ephemeral disk footprint!)
+    let f = unsafe { &mut *(file as *mut MemFile) };
+    f.base.pMethods = &MEM_IO_METHODS;
+    f.data = Box::into_raw(Box::new(Vec::new()));
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn vfs_delete(
+    _vfs: *mut ffi::sqlite3_vfs,
+    _z_name: *const c_char,
+    _sync_dir: c_int,
+) -> c_int {
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn vfs_access(
+    _vfs: *mut ffi::sqlite3_vfs,
+    z_name: *const c_char,
+    _flags: c_int,
+    p_res_out: *mut c_int,
+) -> c_int {
+    let exists = if !z_name.is_null() {
+        let name = unsafe { CStr::from_ptr(z_name) }.to_string_lossy();
+        registry().read().contains_key(name.as_ref())
+    } else {
+        false
+    };
+    unsafe { *p_res_out = if exists { 1 } else { 0 } };
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn vfs_full_pathname(
+    _vfs: *mut ffi::sqlite3_vfs,
+    z_name: *const c_char,
+    n_out: c_int,
+    z_out: *mut c_char,
+) -> c_int {
+    let name = unsafe { CStr::from_ptr(z_name) }.to_bytes_with_nul();
+    let copy_len = name.len().min(n_out as usize);
+    unsafe {
+        ptr::copy_nonoverlapping(name.as_ptr() as *const c_char, z_out, copy_len);
+        if copy_len > 0 {
+            *z_out.add(copy_len - 1) = 0;
+        }
+    }
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn vfs_randomness(
+    _vfs: *mut ffi::sqlite3_vfs,
+    n_byte: c_int,
+    z_out: *mut c_char,
+) -> c_int {
+    let slice = unsafe { std::slice::from_raw_parts_mut(z_out as *mut u8, n_byte as usize) };
+    let mut seed = Utc::now().timestamp_nanos_opt().unwrap_or(1) as u64;
+    for b in slice.iter_mut() {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        *b = seed as u8;
+    }
+    n_byte
+}
+
+unsafe extern "C" fn vfs_sleep(_vfs: *mut ffi::sqlite3_vfs, microseconds: c_int) -> c_int {
+    if microseconds > 0 {
+        std::thread::sleep(std::time::Duration::from_micros(microseconds as u64));
+    }
+    microseconds
+}
+
+unsafe extern "C" fn vfs_current_time(_vfs: *mut ffi::sqlite3_vfs, pr_now: *mut f64) -> c_int {
+    let unix_ms = Utc::now().timestamp_millis() as f64;
+    // Julian day offset for Unix epoch 1970-01-01
+    unsafe { *pr_now = 2440587.5 + (unix_ms / 86_400_000.0) };
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn vfs_current_time_i64(
+    _vfs: *mut ffi::sqlite3_vfs,
+    pi_now: *mut ffi::sqlite3_int64,
+) -> c_int {
+    let unix_ms = Utc::now().timestamp_millis();
+    unsafe { *pi_now = 210_866_760_000_000 + unix_ms };
+    ffi::SQLITE_OK
+}
+
+unsafe fn register_s3ltx_vfs() {
+    let raw = alloc_raw_vfs();
+    let rc = unsafe { ffi::sqlite3_vfs_register(raw, 0) };
+    assert_eq!(rc, ffi::SQLITE_OK, "failed to register s3ltx SQLite VFS");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use litebucket_cas::{ListedObject, ObjectData};
+    use std::sync::atomic::AtomicU64;
+
+    #[derive(Default)]
+    struct MemStore {
+        objects: RwLock<BTreeMap<String, (Vec<u8>, String)>>,
+        etag_seq: AtomicU64,
+        gets: AtomicU64,
+        ranges: AtomicU64,
+        puts: AtomicU64,
+        deletes: AtomicU64,
+        list_after_used: AtomicU64,
+        put_delay_ms: AtomicU64,
+    }
+
+    impl BlockingObjectStore for MemStore {
+        fn ensure_bucket(&self) -> Result<(), S3Error> {
+            Ok(())
+        }
+        fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
+            self.gets.fetch_add(1, Ordering::Relaxed);
+            let g = self.objects.read();
+            let (body, etag) = g
+                .get(key)
+                .ok_or_else(|| S3Error::NotFound(key.to_string()))?;
+            Ok(ObjectData {
+                body: Bytes::copy_from_slice(body),
+                etag: etag.clone(),
+            })
+        }
+        fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Bytes, S3Error> {
+            self.ranges.fetch_add(1, Ordering::Relaxed);
+            let g = self.objects.read();
+            let (body, _) = g
+                .get(key)
+                .ok_or_else(|| S3Error::NotFound(key.to_string()))?;
+            let s = (start as usize).min(body.len());
+            let e = ((end_inclusive as usize) + 1).min(body.len());
+            Ok(Bytes::copy_from_slice(&body[s..e]))
+        }
+        fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+            self.puts.fetch_add(1, Ordering::Relaxed);
+            let etag = format!("\"e{}\"", self.etag_seq.fetch_add(1, Ordering::Relaxed) + 1);
+            self.objects.write().insert(key.to_string(), (body, etag.clone()));
+            Ok(etag)
+        }
+        fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+            let delay = self.put_delay_ms.load(Ordering::Relaxed);
+            if delay > 0 && key.contains("/ltx/") {
+                std::thread::sleep(Duration::from_millis(delay));
+            }
+            self.puts.fetch_add(1, Ordering::Relaxed);
+            let mut g = self.objects.write();
+            if g.contains_key(key) {
+                return Err(S3Error::PreconditionFailed(key.to_string()));
+            }
+            let etag = format!("\"e{}\"", self.etag_seq.fetch_add(1, Ordering::Relaxed) + 1);
+            g.insert(key.to_string(), (body, etag.clone()));
+            Ok(etag)
+        }
+        fn put_if_match(&self, key: &str, body: Vec<u8>, expected: &str) -> Result<String, S3Error> {
+            self.puts.fetch_add(1, Ordering::Relaxed);
+            let mut g = self.objects.write();
+            match g.get(key) {
+                Some((_, cur)) if cur == expected => {}
+                _ => return Err(S3Error::PreconditionFailed(key.to_string())),
+            }
+            let etag = format!("\"e{}\"", self.etag_seq.fetch_add(1, Ordering::Relaxed) + 1);
+            g.insert(key.to_string(), (body, etag.clone()));
+            Ok(etag)
+        }
+        fn delete_object(&self, key: &str) -> Result<(), S3Error> {
+            self.deletes.fetch_add(1, Ordering::Relaxed);
+            self.objects.write().remove(key);
+            Ok(())
+        }
+        fn list_prefix(&self, prefix: &str) -> Result<Vec<ListedObject>, S3Error> {
+            self.list_prefix_after(prefix, None)
+        }
+        fn list_prefix_after(
+            &self,
+            prefix: &str,
+            start_after: Option<&str>,
+        ) -> Result<Vec<ListedObject>, S3Error> {
+            if start_after.is_some() {
+                self.list_after_used.fetch_add(1, Ordering::Relaxed);
+            }
+            let g = self.objects.read();
+            Ok(g.iter()
+                .filter(|(k, _)| {
+                    k.starts_with(prefix) && start_after.map(|sa| k.as_str() > sa).unwrap_or(true)
+                })
+                .map(|(k, (b, e))| ListedObject {
+                    key: k.clone(),
+                    size: b.len() as u64,
+                    etag: e.clone(),
+                })
+                .collect())
+        }
+        fn metrics_snapshot(&self) -> S3MetricsSnapshot {
+            S3MetricsSnapshot {
+                bytes_downloaded: 0,
+                bytes_uploaded: 0,
+                get_requests: self.gets.load(Ordering::Relaxed),
+                range_requests: self.ranges.load(Ordering::Relaxed),
+                put_requests: self.puts.load(Ordering::Relaxed),
+                delete_requests: self.deletes.load(Ordering::Relaxed),
+                retries: 0,
+                precondition_failures: 0,
+            }
+        }
+        fn reset_metrics(&self) {
+            self.gets.store(0, Ordering::Relaxed);
+            self.ranges.store(0, Ordering::Relaxed);
+            self.puts.store(0, Ordering::Relaxed);
+            self.deletes.store(0, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn coalesced_readahead_slashes_cold_scan_range_gets() {
+        let store = Arc::new(MemStore::default());
+        let mut w_opts = S3VfsOptions::new("ra-test");
+        w_opts.sync_mode = SyncMode::Batched;
+        w_opts.flush_interval_ms = 0;
+        w_opts.flush_max_pages = 512;
+        let w = S3SqliteDb::open_with_store(store.clone(), w_opts).unwrap();
+        w.conn()
+            .execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, pad TEXT NOT NULL);")
+            .unwrap();
+        let pad = "x".repeat(1500);
+        for i in 1..=200i64 {
+            w.conn().execute("INSERT INTO t VALUES (?1, ?2)", (i, &pad)).unwrap();
+        }
+        w.flush().unwrap();
+        let pages = w.stats().commit_pages;
+        assert!(pages >= 80, "expected >= 80 pages, got {pages}");
+        drop(w);
+
+        // Cold open with coalesced read-ahead (32 pages = 128 KB) + L2 SSD cache + tiny 4-page L1
+        let l2_dir = std::env::temp_dir().join(format!("s3ltx-ra-test-{}", uuid::Uuid::new_v4()));
+        let mut r_opts = S3VfsOptions::new("ra-test");
+        r_opts.cache_pages = 4;
+        r_opts.readahead_pages = 32;
+        r_opts.disk_cache_dir = Some(l2_dir.clone());
+        r_opts.disk_cache_bytes = 8 * 1024 * 1024;
+        let r = S3SqliteDb::open_with_store(store.clone(), r_opts).unwrap();
+        r.reset_s3_metrics();
+
+        let cnt: i64 = r.conn().query_row("SELECT COUNT(*) FROM t", [], |row| row.get(0)).unwrap();
+        assert_eq!(cnt, 200);
+        let range_gets = r.stats().s3.range_requests;
+        assert!(
+            range_gets <= 8,
+            "coalesced read-ahead should scan {pages} pages in <= 8 Range GETs, used {range_gets}"
+        );
+
+        // Second scan must hit L2 SSD with ZERO S3 Range GETs
+        r.reset_s3_metrics();
+        let cnt2: i64 = r.conn().query_row("SELECT COUNT(*) FROM t", [], |row| row.get(0)).unwrap();
+        assert_eq!(cnt2, 200);
+        assert_eq!(r.stats().s3.range_requests, 0);
+        assert!(r.stats().disk_cache_hits >= 50);
+        drop(r);
+        let _ = std::fs::remove_dir_all(&l2_dir);
+    }
+
+    #[test]
+    fn push_and_pull_handles_wal_8k_pages_force_corrupt_and_pitr() {
+        let store = Arc::new(MemStore::default());
+        let dir = std::env::temp_dir().join(format!("s3ltx-pp-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. WAL-mode local DB with 8192-byte pages!
+        let wal_path = dir.join("wal8k.sqlite3");
+        {
+            let c = Connection::open(&wal_path).unwrap();
+            c.execute_batch(
+                "PRAGMA page_size = 8192; PRAGMA journal_mode = WAL;
+                 CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT);
+                 INSERT INTO items (name) VALUES ('one'), ('two');",
+            )
+            .unwrap();
+        }
+        let rep = push_sqlite_file_with_store(store.clone(), "mig8k", &wal_path, false).unwrap();
+        assert_eq!(rep.page_size, 8192);
+        assert_eq!(rep.txid, 1);
+
+        // Source file MUST still have untouched WAL header bytes (2, 2)!
+        let orig_hdr = std::fs::read(&wal_path).unwrap();
+        assert_eq!((orig_hdr[18], orig_hdr[19]), (2, 2));
+
+        // Second push without --force MUST fail; with --force MUST succeed!
+        assert!(push_sqlite_file_with_store(store.clone(), "mig8k", &wal_path, false).is_err());
+        assert!(push_sqlite_file_with_store(store.clone(), "mig8k", &wal_path, true).is_ok());
+
+        // Corrupt / non-SQLite file MUST be rejected
+        let bad = dir.join("corrupt.sqlite3");
+        std::fs::write(&bad, b"not a sqlite database at all").unwrap();
+        assert!(push_sqlite_file_with_store(store.clone(), "bad", &bad, false).is_err());
+
+        // Open pushed 8K DB in S3SqliteDb, write txid=2, then pull head AND pull --txid 1!
+        let db = S3SqliteDb::open_with_store(store.clone(), S3VfsOptions::new("mig8k")).unwrap();
+        db.conn().execute("INSERT INTO items (name) VALUES ('three')", []).unwrap();
+        drop(db);
+
+        let out_head = dir.join("head.sqlite3");
+        let r_head = pull_sqlite_file_with_store(store.clone(), "mig8k", &out_head, None).unwrap();
+        assert_eq!(r_head.integrity_check, "ok");
+        assert_eq!(r_head.page_size, 8192);
+        let c_head = Connection::open(&out_head).unwrap();
+        let n_head: i64 = c_head.query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0)).unwrap();
+        assert_eq!(n_head, 3);
+
+        let out_tx1 = dir.join("tx1.sqlite3");
+        let r_tx1 = pull_sqlite_file_with_store(store.clone(), "mig8k", &out_tx1, Some(1)).unwrap();
+        assert_eq!(r_tx1.integrity_check, "ok");
+        let c_tx1 = Connection::open(&out_tx1).unwrap();
+        let n_tx1: i64 = c_tx1.query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0)).unwrap();
+        assert_eq!(n_tx1, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_background_compaction_with_concurrent_commits_never_404s() {
+        let store = Arc::new(MemStore::default());
+        let mut opts = S3VfsOptions::new("async-gc");
+        opts.async_compact = true;
+        opts.compact_every_txids = 4;
+        opts.retain_txids = 2;
+        opts.cache_pages = 2; // Tiny L1 forces re-reads from S3 after background GC!
+        let db = S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
+        db.conn()
+            .execute_batch("CREATE TABLE log (id INTEGER PRIMARY KEY, msg TEXT);")
+            .unwrap();
+        for i in 1..=16i64 {
+            db.conn()
+                .execute("INSERT INTO log VALUES (?1, ?2)", (i, format!("row-{i}-{}", "z".repeat(400))))
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Wait for any in-flight background compactor to finish cleanly
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while db.state.inner.lock().compacting_in_flight.load(Ordering::SeqCst)
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Live connection with tiny 2-page L1 MUST still read every row with ZERO 404s!
+        let live_cnt: i64 = db.conn().query_row("SELECT COUNT(*) FROM log", [], |r| r.get(0)).unwrap();
+        assert_eq!(live_cnt, 16);
+        let chk: String = db.conn().query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+        assert_eq!(chk, "ok");
+        assert!(db.verify_ltx_chain().unwrap() >= 17);
+
+        // Fresh cold connection MUST also see all 16 rows & pass integrity_check
+        let cold = S3SqliteDb::open_with_store(store.clone(), S3VfsOptions::new("async-gc")).unwrap();
+        let cold_cnt: i64 = cold.conn().query_row("SELECT COUNT(*) FROM log", [], |r| r.get(0)).unwrap();
+        assert_eq!(cold_cnt, 16);
+    }
+
+    #[test]
+    fn parallel_cold_boot_and_start_after_catch_up() {
+        let store = Arc::new(MemStore::default());
+        let a = S3SqliteDb::open_with_store(store.clone(), S3VfsOptions::new("par-boot")).unwrap();
+        a.conn().execute_batch("CREATE TABLE k (id INTEGER PRIMARY KEY);").unwrap();
+        for i in 1..=20i64 {
+            a.conn().execute("INSERT INTO k VALUES (?1)", [i]).unwrap();
+        }
+
+        // Cold boot B across 21 uncompacted LTX files using parallel Wave 1 + Wave 2
+        let mut b = S3SqliteDb::open_with_store(store.clone(), S3VfsOptions::new("par-boot")).unwrap();
+        assert_eq!(b.current_txid(), 21);
+        let cnt: i64 = b.conn().query_row("SELECT COUNT(*) FROM k", [], |r| r.get(0)).unwrap();
+        assert_eq!(cnt, 20);
+
+        // Write 3 more txids on A, then catch_up on B -> must use start-after and fetch only 3 headers!
+        for i in 21..=23i64 {
+            a.conn().execute("INSERT INTO k VALUES (?1)", [i]).unwrap();
+        }
+        store.reset_metrics();
+        let before_sa = store.list_after_used.load(Ordering::Relaxed);
+        let applied = b.catch_up().unwrap();
+        assert_eq!(applied, 3);
+        assert!(store.list_after_used.load(Ordering::Relaxed) > before_sa);
+        // 3 new LTX headers + 1 page-1 read during reopen_conn() PRAGMA check (vs 24 without start-after!)
+        assert!(store.metrics_snapshot().range_requests <= 4);
+        let cnt2: i64 = b.conn().query_row("SELECT COUNT(*) FROM k", [], |r| r.get(0)).unwrap();
+        assert_eq!(cnt2, 23);
+    }
+
+    #[test]
+    fn fenced_strict_immediately_catches_up_despite_long_refresh_ms() {
+        let store = Arc::new(MemStore::default());
+        let a = S3SqliteDb::open_with_store(store.clone(), S3VfsOptions::new("fence-refresh")).unwrap();
+        a.conn().execute_batch("CREATE TABLE items (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO items VALUES (1, 'a');").unwrap();
+
+        let mut opts_b = S3VfsOptions::new("fence-refresh");
+        opts_b.auto_refresh_on_lock = true;
+        opts_b.refresh_interval_ms = 60_000; // 60s warm read cache window
+        let b = S3SqliteDb::open_with_store(store.clone(), opts_b).unwrap();
+        // Prime B's last_refresh
+        let n0: i64 = b.conn().query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0)).unwrap();
+        assert_eq!(n0, 1);
+
+        // A advances head while B's 60s refresh window is still active
+        a.conn().execute("INSERT INTO items VALUES (2, 'b')", []).unwrap();
+
+        // B attempts write -> hits 412 fence (SQLITE_BUSY)
+        let err = b.conn().execute("INSERT INTO items VALUES (3, 'c')", []);
+        assert!(err.is_err(), "stale writer B must be fenced by 412");
+
+        // Immediately retrying on B MUST bypass the 60s refresh_ms window via force_fence_catchup and succeed!
+        b.conn().execute("INSERT INTO items VALUES (3, 'c')", []).unwrap();
+        let n_final: i64 = b.conn().query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0)).unwrap();
+        assert_eq!(n_final, 3);
+    }
+
+    #[test]
+    fn non_blocking_put_allows_concurrent_sub_ms_reads() {
+        let store = Arc::new(MemStore::default());
+        let db = S3SqliteDb::open_with_store(store.clone(), S3VfsOptions::new("nonblock-put")).unwrap();
+        db.conn()
+            .execute_batch("CREATE TABLE items (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO items VALUES (1, 'committed');")
+            .unwrap();
+
+        // Open a second connection sharing the exact same registered S3DbState (just like sqlx::SqlitePool!)
+        let reader_conn = Connection::open_with_flags_and_vfs(
+            &db.reg_key,
+            OpenFlags::SQLITE_OPEN_READ_WRITE,
+            VFS_NAME,
+        )
+        .unwrap();
+
+        // Inject a 180 ms S3 PUT latency and launch a concurrent write
+        store.put_delay_ms.store(180, Ordering::Relaxed);
+        let reg_key = db.reg_key.clone();
+        let writer_handle = std::thread::spawn(move || {
+            let writer_conn = Connection::open_with_flags_and_vfs(
+                &reg_key,
+                OpenFlags::SQLITE_OPEN_READ_WRITE,
+                VFS_NAME,
+            )
+            .unwrap();
+            writer_conn
+                .execute("INSERT INTO items VALUES (2, 'in-flight')", [])
+                .unwrap();
+        });
+
+        // Wait briefly so the writer is squarely inside the 180 ms S3 PUT
+        std::thread::sleep(Duration::from_millis(35));
+
+        // Execute 5 concurrent reads: they MUST NOT block behind the 180 ms PUT AND MUST NOT see uncommitted row 2!
+        let t0 = Instant::now();
+        for _ in 0..5 {
+            let cnt: i64 = reader_conn
+                .query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(cnt, 1, "reader must see committed snapshot (no dirty read!)");
+        }
+        let read_elapsed_ms = t0.elapsed().as_millis();
+        assert!(
+            read_elapsed_ms < 50,
+            "5 concurrent reads blocked behind 180 ms S3 PUT! elapsed={read_elapsed_ms}ms"
+        );
+
+        writer_handle.join().unwrap();
+        // Once the writer's PUT completes, the reader sees row 2 cleanly!
+        let cnt_after: i64 = reader_conn
+            .query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cnt_after, 2);
+    }
+
+    #[test]
+    fn zero_wrapper_cross_node_writes_updates_deletes_with_write_lease() {
+        let store = Arc::new(MemStore::default());
+        let mut opts_a = S3VfsOptions::new("lease-zero-wrap");
+        opts_a.write_lease = true;
+        opts_a.write_lease_ttl_ms = 2_000;
+        let a = S3SqliteDb::open_with_store(store.clone(), opts_a).unwrap();
+        a.conn()
+            .execute_batch(
+                "CREATE TABLE posts (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL UNIQUE, edits INTEGER NOT NULL DEFAULT 0);",
+            )
+            .unwrap();
+
+        let mut opts_b = S3VfsOptions::new("lease-zero-wrap");
+        opts_b.write_lease = true;
+        opts_b.write_lease_ttl_ms = 2_000;
+        let b = S3SqliteDb::open_with_store(store.clone(), opts_b).unwrap();
+
+        // ZERO retry wrappers! Two independent nodes concurrently doing INSERT, UPDATE, and DELETE!
+        let t_a = std::thread::spawn(move || {
+            for i in 1..=6i64 {
+                a.conn()
+                    .execute("INSERT INTO posts (title) VALUES (?1)", [format!("a-{i}")])
+                    .unwrap();
+                a.conn()
+                    .execute("UPDATE posts SET edits = edits + 1 WHERE title = ?1", [format!("a-{i}")])
+                    .unwrap();
+            }
+            a.conn()
+                .execute("DELETE FROM posts WHERE title = 'a-6'", [])
+                .unwrap();
+            a
+        });
+        let t_b = std::thread::spawn(move || {
+            for i in 1..=6i64 {
+                b.conn()
+                    .execute("INSERT INTO posts (title) VALUES (?1)", [format!("b-{i}")])
+                    .unwrap();
+                b.conn()
+                    .execute("UPDATE posts SET edits = edits + 1 WHERE title = ?1", [format!("b-{i}")])
+                    .unwrap();
+            }
+            b.conn()
+                .execute("DELETE FROM posts WHERE title = 'b-6'", [])
+                .unwrap();
+            b
+        });
+
+        let _a = t_a.join().unwrap();
+        let _b = t_b.join().unwrap();
+
+        let cold = S3SqliteDb::open_with_store(store.clone(), S3VfsOptions::new("lease-zero-wrap")).unwrap();
+        let (cnt, sum_edits): (i64, i64) = cold
+            .conn()
+            .query_row("SELECT COUNT(*), COALESCE(SUM(edits), 0) FROM posts", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        let chk: String = cold
+            .conn()
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cnt, 10, "expected 5 a-rows + 5 b-rows after 2 deletes");
+        assert_eq!(sum_edits, 10, "every surviving row must have edits=1");
+        assert_eq!(chk, "ok");
+    }
+
+    #[test]
+    fn batched_mode_write_lease_handoff_preserves_all_staged_commits() {
+        let store = Arc::new(MemStore::default());
+        let mut opts_a = S3VfsOptions::new("batched-handoff");
+        opts_a.sync_mode = SyncMode::Batched;
+        opts_a.flush_interval_ms = 0; // disable bg flusher so all 20 rows stay staged in RAM until handoff!
+        opts_a.write_lease = true;
+        opts_a.write_lease_ttl_ms = 2_000;
+        let a = S3SqliteDb::open_with_store(store.clone(), opts_a).unwrap();
+        a.conn()
+            .execute_batch("CREATE TABLE ledger (id INTEGER PRIMARY KEY, val INTEGER NOT NULL);")
+            .unwrap();
+        for i in 1..=20i64 {
+            a.conn()
+                .execute("INSERT INTO ledger VALUES (?1, ?2)", (i, i * 10))
+                .unwrap();
+        }
+        assert!(a.stats().staged_commits >= 20, "writes must still be staged in RAM on node A");
+
+        // Node B boots in Batched mode and immediately writes + updates + deletes with ZERO retry wrapper!
+        let mut opts_b = S3VfsOptions::new("batched-handoff");
+        opts_b.sync_mode = SyncMode::Batched;
+        opts_b.flush_interval_ms = 0;
+        opts_b.write_lease = true;
+        opts_b.write_lease_ttl_ms = 2_000;
+        let b = S3SqliteDb::open_with_store(store.clone(), opts_b).unwrap();
+        b.conn().execute("INSERT INTO ledger VALUES (21, 210)", []).unwrap();
+        b.conn().execute("UPDATE ledger SET val = 999 WHERE id = 1", []).unwrap();
+        b.conn().execute("DELETE FROM ledger WHERE id = 20", []).unwrap();
+        b.flush().unwrap();
+
+        let cold = S3SqliteDb::open_with_store(store.clone(), S3VfsOptions::new("batched-handoff")).unwrap();
+        let cnt: i64 = cold.conn().query_row("SELECT COUNT(*) FROM ledger", [], |r| r.get(0)).unwrap();
+        let v1: i64 = cold.conn().query_row("SELECT val FROM ledger WHERE id = 1", [], |r| r.get(0)).unwrap();
+        let chk: String = cold.conn().query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+        assert_eq!(cnt, 20, "20 A rows + 1 B row - 1 deleted row = 20");
+        assert_eq!(v1, 999);
+        assert_eq!(chk, "ok");
+        drop(a);
+    }
+
+    #[test]
+    fn pipelined_batched_flushes_immediately_without_waiting_for_timer() {
+        let store = Arc::new(MemStore::default());
+        let mut opts = S3VfsOptions::new("pipelined-flush");
+        opts.sync_mode = SyncMode::Batched;
+        opts.flush_interval_ms = 60_000; // 60s fallback timer — Condvar MUST wake immediately at t=0ms!
+        let db = S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
+        db.conn()
+            .execute_batch("CREATE TABLE ev (id INTEGER PRIMARY KEY, msg TEXT);")
+            .unwrap();
+        db.flush().unwrap();
+
+        // Single write: must flush immediately via Condvar within ~40 ms (NOT 60 seconds!)
+        store.reset_metrics();
+        db.conn().execute("INSERT INTO ev VALUES (1, 'instant')", []).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while store.metrics_snapshot().put_requests == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            store.metrics_snapshot().put_requests,
+            1,
+            "Condvar pipelined flusher must upload immediately without waiting for 60s timer"
+        );
+
+        // Burst of 10 writes while a 120 ms PUT is in flight: all 10 commit at sub-ms speed and
+        // coalesce into at most 2 pipelined PUTs (1st wakes immediately, remaining 9 coalesce into 2nd)!
+        store.reset_metrics();
+        store.put_delay_ms.store(120, Ordering::Relaxed);
+        let t0 = Instant::now();
+        for i in 2..=11i64 {
+            db.conn()
+                .execute("INSERT INTO ev VALUES (?1, ?2)", (i, format!("burst-{i}")))
+                .unwrap();
+        }
+        let local_commit_ms = t0.elapsed().as_millis();
+        assert!(
+            local_commit_ms < 50,
+            "10 batched commits blocked on 120ms background PUT! elapsed={local_commit_ms}ms"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while (db.stats().staged_commits > 0 || db.state.inner.lock().flush_in_flight.load(Ordering::SeqCst))
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let puts = store.metrics_snapshot().put_requests;
+        assert!(puts >= 1 && puts <= 3, "expected 10 burst writes to coalesce into 1..=3 PUTs, got {puts}");
+
+        let cold = S3SqliteDb::open_with_store(store.clone(), S3VfsOptions::new("pipelined-flush")).unwrap();
+        let cnt: i64 = cold.conn().query_row("SELECT COUNT(*) FROM ev", [], |r| r.get(0)).unwrap();
+        assert_eq!(cnt, 11);
+    }
+}

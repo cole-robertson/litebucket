@@ -1,0 +1,383 @@
+//! Client-side AES-256-GCM per-page envelope encryption for LiteBucket LTX1 frames.
+//!
+//! Each 4 KB SQLite page is individually encrypted and authenticated (`4096 + 28 = 4124` bytes:
+//! `12-byte CSPRNG nonce || ciphertext || 16-byte GCM tag`) with authenticated associated data
+//! (AAD) binding `(txid, pgno, page_size, is_snapshot)`.
+//!
+//! Because every encrypted page gets a fresh CSPRNG 96-bit nonce, nonces are NEVER reused even
+//! across 412 CAS retries, batched retries, shared keys across databases, clones, or re-chunking.
+//! Because encryption operates per page slot, cold boot (2 WAN RTTs) and lazy HTTP Range GETs
+//! continue to fetch and decrypt single 4 KB pages (or coalesced sequential runs) without
+//! downloading the whole LTX file — while S3/R2 never sees a single plaintext SQLite byte.
+
+use std::sync::Arc;
+
+use aes_gcm::aead::{Aead, AeadCore, AeadInPlace, KeyInit, OsRng, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
+use base64::Engine;
+use sha2::{Digest, Sha256};
+
+pub const AES_GCM_NONCE_LEN: usize = 12;
+pub const AES_GCM_TAG_LEN: usize = 16;
+/// Total per-page overhead stored in encrypted LTX frames (`12-byte nonce + 16-byte GCM tag`).
+pub const AES_GCM_OVERHEAD: usize = AES_GCM_NONCE_LEN + AES_GCM_TAG_LEN;
+
+/// Strict InfoSec tenant identifier validation:
+/// - 1..=63 characters
+/// - ASCII lowercase alphanumeric, `-`, or `_`, starting with alphanumeric
+/// - Rejects path traversal (`..`, `/`, `\`), whitespace, null bytes, and control chars.
+pub fn sanitize_tenant_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 63 {
+        return Err(format!(
+            "invalid tenant_id {:?}: must be 1..=63 characters",
+            raw
+        ));
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    let bytes = lowered.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return Err(format!(
+            "invalid tenant_id {:?}: must start with ASCII alphanumeric",
+            raw
+        ));
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_')
+    {
+        return Err(format!(
+            "invalid tenant_id {:?}: only [a-z0-9_-] allowed (no slashes, dots, or spaces)",
+            raw
+        ));
+    }
+    Ok(lowered)
+}
+
+/// Pure-Rust HMAC-SHA256 (RFC 2104) using `sha2::Sha256`.
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    const BLOCK_SIZE: usize = 64;
+    let mut k_block = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let digest = Sha256::digest(key);
+        k_block[..32].copy_from_slice(&digest);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&outer.finalize());
+    out
+}
+
+/// RFC 5869 HKDF-SHA256 Extract + Expand (32-byte output key material).
+fn hkdf_sha256_32(salt: &[u8], ikm: &[u8], info: &[u8]) -> [u8; 32] {
+    let prk = hmac_sha256(salt, ikm);
+    let mut t1_input = Vec::with_capacity(info.len() + 1);
+    t1_input.extend_from_slice(info);
+    t1_input.push(0x01);
+    hmac_sha256(&prk, &t1_input)
+}
+
+/// RFC 2898 PBKDF2-HMAC-SHA256 (32-byte derived key, single block `INT(1)`).
+fn pbkdf2_hmac_sha256_32(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    let mut salt_block = Vec::with_capacity(salt.len() + 4);
+    salt_block.extend_from_slice(salt);
+    salt_block.extend_from_slice(&1u32.to_be_bytes());
+    let mut u = hmac_sha256(password, &salt_block);
+    let mut out = u;
+    for _ in 1..iterations {
+        u = hmac_sha256(password, &u);
+        for (o, b) in out.iter_mut().zip(u.iter()) {
+            *o ^= *b;
+        }
+    }
+    out
+}
+
+/// 256-bit client-side encryption key for AES-256-GCM page encryption.
+/// Caches the pre-expanded `Aes256Gcm` key schedule & GHASH table once per key so per-page
+/// encrypt/decrypt avoids redundant cipher initialization!
+/// Optionally carries a `previous_cipher` (`LITEBUCKET_PREVIOUS_ENCRYPTION_KEY`) for zero-downtime
+/// key rotation: new writes always encrypt with `cipher`, while reads transparently decrypt old
+/// chunks/frames encrypted with `previous_cipher` until `litebucket rekey` finishes.
+/// Supports RFC 5869 HKDF-SHA256 per-tenant key derivation (`derive_for_tenant`) for cryptographic
+/// tenant isolation in database-per-tenant architectures.
+#[derive(Clone)]
+pub struct EncryptionKey {
+    raw_bytes: [u8; 32],
+    cipher: Arc<Aes256Gcm>,
+    previous_bytes: Option<[u8; 32]>,
+    previous_cipher: Option<Arc<Aes256Gcm>>,
+}
+
+impl std::fmt::Debug for EncryptionKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EncryptionKey([REDACTED])")
+    }
+}
+
+impl EncryptionKey {
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        let cipher = Aes256Gcm::new_from_slice(&bytes).expect("32-byte AES-256 key is always valid");
+        Self {
+            raw_bytes: bytes,
+            cipher: Arc::new(cipher),
+            previous_bytes: None,
+            previous_cipher: None,
+        }
+    }
+
+    /// Attach a previous key for zero-downtime key rotation (fallback on decrypt only).
+    pub fn with_previous(mut self, previous: EncryptionKey) -> Self {
+        self.previous_bytes = Some(previous.raw_bytes);
+        self.previous_cipher = Some(previous.cipher);
+        self
+    }
+
+    pub fn has_previous(&self) -> bool {
+        self.previous_cipher.is_some()
+    }
+
+    /// Derive a cryptographically distinct 256-bit AES-256-GCM key for a specific tenant via
+    /// RFC 5869 HKDF-SHA256 (`salt="litebucket-tenant-v1"`, `info="tenant:<id>"`).
+    /// If a `previous` rotation key is attached, it is derived for the same tenant as well so
+    /// zero-downtime master-key rotation works seamlessly across all tenant databases!
+    pub fn derive_for_tenant(&self, tenant_id: &str) -> Result<Self, String> {
+        let clean = sanitize_tenant_id(tenant_id)?;
+        let info = format!("tenant:{clean}");
+        let derived = hkdf_sha256_32(b"litebucket-tenant-v1", &self.raw_bytes, info.as_bytes());
+        let mut out = Self::from_bytes(derived);
+        if let Some(prev) = self.previous_bytes {
+            let prev_derived = hkdf_sha256_32(b"litebucket-tenant-v1", &prev, info.as_bytes());
+            out = out.with_previous(Self::from_bytes(prev_derived));
+        }
+        Ok(out)
+    }
+
+    /// Parse a 32-byte key from:
+    /// - 64-char hex string (with optional `0x` or `hex:` prefix),
+    /// - standard/URL-safe base64 (44 chars, optional `base64:` prefix), or
+    /// - passphrase prefixed with `pass:` (stretched via SHA-256).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return Err("encryption key is empty".into());
+        }
+        if let Some(pass) = s.strip_prefix("pass:") {
+            let derived = pbkdf2_hmac_sha256_32(
+                pass.as_bytes(),
+                b"litebucket-passphrase-v1",
+                100_000,
+            );
+            return Ok(Self::from_bytes(derived));
+        }
+        let hex_candidate = s
+            .strip_prefix("hex:")
+            .or_else(|| s.strip_prefix("0x"))
+            .unwrap_or(s);
+        if hex_candidate.len() == 64 && hex_candidate.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let decoded = hex::decode(hex_candidate).map_err(|e| format!("invalid hex key: {e}"))?;
+            let mut out = [0u8; 32];
+            out.copy_from_slice(&decoded);
+            return Ok(Self::from_bytes(out));
+        }
+        let b64_candidate = s.strip_prefix("base64:").unwrap_or(s);
+        if let Ok(decoded) = base64::engine::general_purpose::STANDARD
+            .decode(b64_candidate)
+            .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(b64_candidate))
+            .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(b64_candidate))
+        {
+            if decoded.len() == 32 {
+                let mut out = [0u8; 32];
+                out.copy_from_slice(&decoded);
+                return Ok(Self::from_bytes(out));
+            }
+        }
+        Err("LITEBUCKET_ENCRYPTION_KEY must be 64-char hex, 32-byte base64, or `pass:<secret>`".into())
+    }
+
+    /// Load optional encryption key from `LITEBUCKET_ENCRYPTION_KEY` (or `S3LTX_ENCRYPTION_KEY`),
+    /// automatically attaching `LITEBUCKET_PREVIOUS_ENCRYPTION_KEY` if set for zero-downtime rotation.
+    pub fn from_env() -> Result<Option<Self>, String> {
+        let val = std::env::var("LITEBUCKET_ENCRYPTION_KEY")
+            .or_else(|_| std::env::var("S3LTX_ENCRYPTION_KEY"))
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let Some(v) = val else {
+            return Ok(None);
+        };
+        let mut key = Self::parse(&v)?;
+        if let Some(prev_val) = std::env::var("LITEBUCKET_PREVIOUS_ENCRYPTION_KEY")
+            .or_else(|_| std::env::var("S3LTX_PREVIOUS_ENCRYPTION_KEY"))
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+        {
+            key = key.with_previous(Self::parse(&prev_val)?);
+        }
+        Ok(Some(key))
+    }
+
+    fn build_aad(txid: u64, pgno: u32, page_size: u32, is_snapshot: bool) -> [u8; 17] {
+        let mut aad = [0u8; 17];
+        aad[0..8].copy_from_slice(&txid.to_be_bytes());
+        aad[8..12].copy_from_slice(&pgno.to_be_bytes());
+        aad[12..16].copy_from_slice(&page_size.to_be_bytes());
+        aad[16] = u8::from(is_snapshot);
+        aad
+    }
+
+    pub fn encrypt_page(
+        &self,
+        txid: u64,
+        pgno: u32,
+        is_snapshot: bool,
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        let mut out = Vec::with_capacity(plaintext.len() + AES_GCM_OVERHEAD);
+        self.encrypt_page_into(txid, pgno, is_snapshot, plaintext, &mut out)?;
+        Ok(out)
+    }
+
+    /// Zero-allocation in-place page encryption directly onto the tail of `out`.
+    /// Format appended: `nonce[12] || ciphertext[plaintext.len()] || tag[16]`.
+    pub fn encrypt_page_into(
+        &self,
+        txid: u64,
+        pgno: u32,
+        is_snapshot: bool,
+        plaintext: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        let aad = Self::build_aad(txid, pgno, plaintext.len() as u32, is_snapshot);
+        let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+        out.extend_from_slice(nonce.as_slice());
+        let start = out.len();
+        out.extend_from_slice(plaintext);
+        let tag = self
+            .cipher
+            .encrypt_in_place_detached(&nonce, &aad, &mut out[start..])
+            .map_err(|_| "AES-256-GCM page encryption failed".to_string())?;
+        out.extend_from_slice(tag.as_slice());
+        Ok(())
+    }
+
+    pub fn decrypt_page(
+        &self,
+        txid: u64,
+        pgno: u32,
+        page_size: u32,
+        is_snapshot: bool,
+        ciphertext_with_nonce_and_tag: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        let expected_len = (page_size as usize) + AES_GCM_OVERHEAD;
+        if ciphertext_with_nonce_and_tag.len() != expected_len {
+            return Err(format!(
+                "AES-256-GCM page length mismatch (txid={txid}, pgno={pgno}): expected {expected_len}, got {}",
+                ciphertext_with_nonce_and_tag.len()
+            ));
+        }
+        let aad = Self::build_aad(txid, pgno, page_size, is_snapshot);
+        let nonce = Nonce::from_slice(&ciphertext_with_nonce_and_tag[..AES_GCM_NONCE_LEN]);
+        let msg = &ciphertext_with_nonce_and_tag[AES_GCM_NONCE_LEN..];
+        let payload = Payload { msg, aad: &aad };
+        if let Ok(pt) = self.cipher.decrypt(nonce, payload) {
+            return Ok(pt);
+        }
+        if let Some(ref prev) = self.previous_cipher {
+            if let Ok(pt) = prev.decrypt(nonce, Payload { msg, aad: &aad }) {
+                return Ok(pt);
+            }
+        }
+        Err(format!(
+            "AES-256-GCM page decryption/authentication failed (txid={txid}, pgno={pgno}) — wrong key or tampered object"
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_and_tamper_detection() {
+        let key = EncryptionKey::parse(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
+        let plain = vec![0x42u8; 4096];
+        let mut ct = key.encrypt_page(7, 1, false, &plain).unwrap();
+        let ct2 = key.encrypt_page(7, 1, false, &plain).unwrap();
+        assert_eq!(ct.len(), 4096 + AES_GCM_OVERHEAD);
+        assert_ne!(&ct[AES_GCM_NONCE_LEN..AES_GCM_NONCE_LEN + 4096], &plain[..]);
+        // Random CSPRNG nonce: encrypting identical (txid, pgno, plaintext) twice produces distinct nonces & ciphertexts!
+        assert_ne!(&ct[..AES_GCM_NONCE_LEN], &ct2[..AES_GCM_NONCE_LEN]);
+        assert_ne!(ct, ct2);
+        assert_eq!(key.decrypt_page(7, 1, 4096, false, &ct2).unwrap(), plain);
+
+        let dec = key.decrypt_page(7, 1, 4096, false, &ct).unwrap();
+        assert_eq!(dec, plain);
+
+        // Wrong page number / txid / snapshot flag must fail AAD/nonce authentication
+        assert!(key.decrypt_page(7, 2, 4096, false, &ct).is_err());
+        assert!(key.decrypt_page(8, 1, 4096, false, &ct).is_err());
+        assert!(key.decrypt_page(7, 1, 4096, true, &ct).is_err());
+
+        // Wrong key must fail
+        let bad = EncryptionKey::parse("pass:wrong-secret").unwrap();
+        assert!(bad.decrypt_page(7, 1, 4096, false, &ct).is_err());
+
+        // Single-bit ciphertext tamper must fail
+        ct[123] ^= 0x01;
+        assert!(key.decrypt_page(7, 1, 4096, false, &ct).is_err());
+    }
+
+    #[test]
+    fn per_tenant_hkdf_key_isolation_and_rotation() {
+        let master_v1 = EncryptionKey::parse(
+            "1111111111111111111111111111111111111111111111111111111111111111",
+        )
+        .unwrap();
+        let master_v2 = EncryptionKey::parse(
+            "2222222222222222222222222222222222222222222222222222222222222222",
+        )
+        .unwrap();
+
+        let acme_v1 = master_v1.derive_for_tenant("acme").unwrap();
+        let globex_v1 = master_v1.derive_for_tenant("globex").unwrap();
+
+        let plain = vec![0x7au8; 4096];
+        let ct_acme = acme_v1.encrypt_page(1, 1, false, &plain).unwrap();
+
+        // Tenant acme decrypts its own page
+        assert_eq!(acme_v1.decrypt_page(1, 1, 4096, false, &ct_acme).unwrap(), plain);
+        // Tenant globex AND raw master key CANNOT decrypt tenant acme's ciphertext!
+        assert!(globex_v1.decrypt_page(1, 1, 4096, false, &ct_acme).is_err());
+        assert!(master_v1.decrypt_page(1, 1, 4096, false, &ct_acme).is_err());
+
+        // Zero-downtime master rotation derives BOTH v2 and previous v1 per tenant!
+        let dual_master = master_v2.clone().with_previous(master_v1);
+        let acme_dual = dual_master.derive_for_tenant("acme").unwrap();
+        assert_eq!(acme_dual.decrypt_page(1, 1, 4096, false, &ct_acme).unwrap(), plain);
+
+        // Strict tenant-ID sanitization blocks path traversal & weird chars
+        assert_eq!(sanitize_tenant_id("Acme_01-beta").unwrap(), "acme_01-beta");
+        assert!(sanitize_tenant_id("../other").is_err());
+        assert!(sanitize_tenant_id("acme/prod").is_err());
+        assert!(sanitize_tenant_id("").is_err());
+        assert!(sanitize_tenant_id("-leading-dash").is_err());
+    }
+}

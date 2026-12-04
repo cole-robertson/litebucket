@@ -1,0 +1,88 @@
+use bytes::Bytes;
+
+use crate::client::{BlockingS3Client, ListedObject, ObjectData, S3Error, S3MetricsSnapshot};
+
+/// Storage-backend trait for S3/R2 conditional writes and Range reads.
+/// Production uses `BlockingS3Client` (real HTTP/SigV4); deterministic simulation uses
+/// an in-memory fault-injecting `SimulatedS3` so the exact same VFS, LTX codec, and lease
+/// state machine run under seeded DST without mocks or rewrites.
+pub trait BlockingObjectStore: Send + Sync {
+    fn ensure_bucket(&self) -> Result<(), S3Error>;
+    fn get_object(&self, key: &str) -> Result<ObjectData, S3Error>;
+    fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Bytes, S3Error>;
+    fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error>;
+    fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error>;
+    fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error>;
+    fn delete_object(&self, key: &str) -> Result<(), S3Error>;
+    /// Server-side S3 `CopyObject` (`PUT` + `x-amz-copy-source`) for zero-download cloning.
+    /// Defaults to get+put for simple in-memory/test backends; `BlockingS3Client` overrides with
+    /// native zero-download server-side S3/R2 `CopyObject`.
+    fn copy_object(&self, src_key: &str, dst_key: &str) -> Result<String, S3Error> {
+        let obj = self.get_object(src_key)?;
+        self.put_object(dst_key, obj.body.to_vec())
+    }
+    fn list_prefix(&self, prefix: &str) -> Result<Vec<ListedObject>, S3Error>;
+    /// List objects under `prefix` strictly after `start_after` (uses S3 `start-after` server-side
+    /// when available so incremental catch-up skips retained historical LTX keys).
+    fn list_prefix_after(
+        &self,
+        prefix: &str,
+        start_after: Option<&str>,
+    ) -> Result<Vec<ListedObject>, S3Error> {
+        let mut items = self.list_prefix(prefix)?;
+        if let Some(sa) = start_after {
+            items.retain(|o| o.key.as_str() > sa);
+        }
+        Ok(items)
+    }
+    fn metrics_snapshot(&self) -> S3MetricsSnapshot;
+    fn reset_metrics(&self);
+    /// Whether callers may fan out independent read requests concurrently across OS threads.
+    /// Production S3/R2 clients return `true`; single-threaded deterministic simulators return `false`.
+    fn supports_parallel_io(&self) -> bool {
+        true
+    }
+}
+
+impl BlockingObjectStore for BlockingS3Client {
+    fn ensure_bucket(&self) -> Result<(), S3Error> {
+        BlockingS3Client::ensure_bucket(self)
+    }
+    fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
+        BlockingS3Client::get_object(self, key)
+    }
+    fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Bytes, S3Error> {
+        BlockingS3Client::get_range(self, key, start, end_inclusive)
+    }
+    fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+        BlockingS3Client::put_object(self, key, body)
+    }
+    fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+        BlockingS3Client::put_if_none_match(self, key, body)
+    }
+    fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error> {
+        BlockingS3Client::put_if_match(self, key, body, etag)
+    }
+    fn delete_object(&self, key: &str) -> Result<(), S3Error> {
+        BlockingS3Client::delete_object(self, key)
+    }
+    fn copy_object(&self, src_key: &str, dst_key: &str) -> Result<String, S3Error> {
+        BlockingS3Client::copy_object(self, src_key, dst_key)
+    }
+    fn list_prefix(&self, prefix: &str) -> Result<Vec<ListedObject>, S3Error> {
+        BlockingS3Client::list_prefix(self, prefix)
+    }
+    fn list_prefix_after(
+        &self,
+        prefix: &str,
+        start_after: Option<&str>,
+    ) -> Result<Vec<ListedObject>, S3Error> {
+        BlockingS3Client::list_prefix_after(self, prefix, start_after)
+    }
+    fn metrics_snapshot(&self) -> S3MetricsSnapshot {
+        self.metrics().snapshot()
+    }
+    fn reset_metrics(&self) {
+        self.metrics().reset()
+    }
+}

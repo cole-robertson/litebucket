@@ -1,0 +1,39 @@
+[package]
+name = "litebucket"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/litebucket"
+readme = "README.md"
+description = "Durable SQLite on S3, Cloudflare R2, and Laravel Cloud Object Storage — CLI & proxy for zero-sidecar cloud-native SQLite with PITR, encryption, and per-tenant isolation."
+keywords = ["sqlite", "s3", "r2", "litestream", "litebucket"]
+categories = ["database", "command-line-utilities"]
+
+[[bin]]
+name = "litebucket"
+path = "src/bin/litebucket.rs"
+
+[[bin]]
+name = "litebucket-proxy"
+path = "src/main.rs"
+
+[dependencies]
+axum.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+http.workspace = true
+libc = "0.2"
+litebucket-cas = { version = "0.1.0", path = "../litebucket-cas" }
+litebucket-handoff = { version = "0.1.0", path = "../litebucket-handoff" }
+litebucket-vfs = { version = "0.1.0", path = "../litebucket-vfs" }
+reqwest.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true

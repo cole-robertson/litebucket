@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p litebucket-cas -p litebucket-vfs --lib -p litebucket-handoff -p litebucket
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+
+  test-laravel-rust:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: laravel-rust-pkg
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: laravel-rust-pkg
+      - run: cargo test -p laravel-rust-litebucket
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc -p laravel-rust-litebucket --no-deps

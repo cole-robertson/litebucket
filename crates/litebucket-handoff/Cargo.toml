@@ -1,0 +1,29 @@
+[package]
+name = "litebucket-handoff"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/litebucket-handoff"
+readme = "README.md"
+autobins = false
+description = "Zero-downtime primary/standby SQLite handoff controller with S3/R2 CAS fenced leases for rolling container deployments."
+keywords = ["sqlite", "s3", "r2", "handoff", "litebucket"]
+categories = ["database", "concurrency"]
+
+[dependencies]
+axum.workspace = true
+chrono.workspace = true
+libc = "0.2"
+litebucket-cas = { version = "0.1.0", path = "../litebucket-cas" }
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tower.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true

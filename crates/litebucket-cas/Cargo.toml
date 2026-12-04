@@ -1,0 +1,27 @@
+[package]
+name = "litebucket-cas"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/litebucket-cas"
+readme = "README.md"
+description = "Zero-dependency AWS SigV4 S3/R2 conditional-CAS client (If-None-Match / If-Match), HTTP Range GETs, and fenced distributed leases for LiteBucket."
+keywords = ["s3", "r2", "cas", "sqlite", "litebucket"]
+categories = ["database", "web-programming::http-client"]
+
+[dependencies]
+bytes.workspace = true
+chrono.workspace = true
+hex.workspace = true
+hmac.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["time"] }
+tracing.workspace = true
+uuid.workspace = true

@@ -1,0 +1,36 @@
+[package]
+name = "litebucket-vfs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/litebucket-vfs"
+readme = "README.md"
+autobins = false
+description = "Pure-Rust SQLite VFS backed directly by S3, Cloudflare R2, and Laravel Cloud Object Storage: lazy 4 KB Range GETs, AES-256-GCM per-page encryption, If-None-Match fencing, and PITR."
+keywords = ["sqlite", "vfs", "s3", "r2", "litebucket"]
+categories = ["database", "database-implementations"]
+
+[dependencies]
+aes-gcm.workspace = true
+base64.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+crc.workspace = true
+hex.workspace = true
+litebucket-cas = { version = "0.1.0", path = "../litebucket-cas" }
+parking_lot.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["sync", "time"] }
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+tracing-subscriber.workspace = true
