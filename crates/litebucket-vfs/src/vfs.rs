@@ -5017,7 +5017,7 @@ pub fn alloc_raw_vfs() -> *mut ffi::sqlite3_vfs {
     let vfs = Box::new(ffi::sqlite3_vfs {
         iVersion: 2,
         szOsFile: sz_os_file,
-        mxPathname: 512,
+        mxPathname: 1024,
         pNext: ptr::null_mut(),
         zName: name.into_raw(),
         pAppData: ptr::null_mut(),
@@ -5061,6 +5061,17 @@ unsafe fn parse_uri_params(z_name: *const c_char, flags: c_int) -> (String, Hash
             ptr_cur = unsafe { ptr_cur.add(v_cstr.to_bytes_with_nul().len()) };
             params.insert(k, v);
         }
+    }
+
+    // Support RFC 3986 matrix parameters inside the path (`prefix;k1=v1;k2=v2`) so SQLite drivers
+    // like `sqlx-sqlite` (which reject unknown `?query` parameters) pass LiteBucket options cleanly!
+    if let Some((path, matrix)) = first_str.split_once(';') {
+        for pair in matrix.split(';') {
+            if let Some((k, v)) = pair.split_once('=') {
+                params.entry(k.to_string()).or_insert_with(|| v.to_string());
+            }
+        }
+        return (path.to_string(), params);
     }
 
     // Fallback if caller passed literal `prefix?k=v` without SQLITE_OPEN_URI

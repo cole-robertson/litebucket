@@ -118,9 +118,10 @@ fn validate_prefix_template(raw: &str) -> Result<String, String> {
         || raw.contains('?')
         || raw.contains('#')
         || raw.contains('&')
+        || raw.contains(';')
     {
         return Err(format!(
-            "invalid LiteBucket prefix template {:?}: forbidden query or control character",
+            "invalid LiteBucket prefix template {:?}: forbidden query, matrix, or control character",
             raw
         ));
     }
@@ -143,15 +144,78 @@ fn validate_prefix_template(raw: &str) -> Result<String, String> {
     Ok(segments.join("/"))
 }
 
+fn build_sqlx_litebucket_url(clean_prefix: &str, sync: &str, tenant_key_id: Option<&str>) -> String {
+    let encoded_prefix = percent_encode_query_value(clean_prefix);
+    // Embed LiteBucket options as RFC 3986 matrix parameters (`;k=v`) inside the path so
+    // `sqlx-sqlite` (which strictly whitelists `?mode`, `?cache`, `?immutable`, `?vfs`) parses
+    // the URL cleanly and forwards the full path + matrix parameters to `litebucket-vfs`!
+    let mut matrix = vec![
+        format!("prefix={encoded_prefix}"),
+        format!("sync={sync}"),
+        "write_lease=1".to_string(),
+        "refresh_ms=500".to_string(),
+        "disk_cache_mb=64".to_string(),
+        "compact_every=32".to_string(),
+        "retain_txids=32".to_string(),
+    ];
+    if let Some(tid) = tenant_key_id {
+        matrix.push(format!("tenant_key_id={tid}"));
+    }
+    if let Ok(h) = std::env::var("LITEBUCKET_RETAIN_HOURS") {
+        let trimmed = h.trim();
+        if !trimmed.is_empty() && trimmed.parse::<u64>().is_ok() {
+            matrix.push(format!("retain_hours={trimmed}"));
+        }
+    }
+    if let Ok(d) = std::env::var("LITEBUCKET_DISK_CACHE_DIR") {
+        let trimmed = d.trim();
+        if !trimmed.is_empty() {
+            matrix.push(format!("disk_cache_dir={}", percent_encode_query_value(trimmed)));
+        }
+    }
+    if std::env::var("LITEBUCKET_DISK_CACHE_PERSISTENT")
+        .map(|v| is_truthy_env(&v))
+        .unwrap_or(false)
+    {
+        matrix.push("disk_cache_persistent=1".to_string());
+    }
+    if let Ok(p) = std::env::var("LITEBUCKET_PREFETCH") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            matrix.push(format!("prefetch={}", percent_encode_query_value(trimmed)));
+        }
+    }
+    format!("sqlite://{clean_prefix};{}?mode=rwc&vfs=litebucket", matrix.join(";"))
+}
+
+/// Build a `sqlx-sqlite` / `laravel-rust`-compatible LiteBucket URL for a single database
+/// (e.g. `"central/main"` or `"app/main"`). Respects `LITEBUCKET_SYNC_MODE` (default `batched`).
+pub fn database_url(prefix: &str) -> String {
+    let clean = validate_prefix_template(prefix).expect("invalid LiteBucket prefix");
+    let sync_raw = std::env::var("LITEBUCKET_SYNC_MODE").unwrap_or_else(|_| "batched".into());
+    let sync = match sync_raw.trim().to_ascii_lowercase().as_str() {
+        "strict" => "strict",
+        _ => "batched",
+    };
+    build_sqlx_litebucket_url(&clean, sync, None)
+}
+
+/// Build a `sqlx-sqlite` / `laravel-rust`-compatible LiteBucket URL using synchronous `SyncMode::Strict`
+/// (`RPO = 0` on every commit — ideal for central auth/organization registries and billing ledgers).
+pub fn database_url_strict(prefix: &str) -> String {
+    let clean = validate_prefix_template(prefix).expect("invalid LiteBucket prefix");
+    build_sqlx_litebucket_url(&clean, "strict", None)
+}
+
 /// Build a drop-in LiteBucket SQLite URL template for `laravel-tenanted` (exact mirror of
 /// Rails' `LiteBucket.tenanted_database_uri("tenants/%{tenant}/main")`).
 ///
-/// - Emits an explicit `prefix=<clean>` URI parameter so global `LITEBUCKET_PREFIX`/`S3_PREFIX`
+/// - 100% compatible with `sqlx-sqlite 0.9+` (`?mode=rwc&vfs=litebucket` query string, with
+///   LiteBucket options carried as RFC 3986 matrix parameters `;k=v`).
+/// - Emits an explicit `prefix=<clean>` parameter so global `LITEBUCKET_PREFIX`/`S3_PREFIX`
 ///   can never override or alias a tenant database.
 /// - Automatically enables per-tenant HKDF-SHA256 AES-256-GCM encryption (`tenant_key_id={tenant}`)
 ///   when `LITEBUCKET_ENCRYPTION_KEY` is set.
-/// - Respects `LITEBUCKET_SYNC_MODE`, `LITEBUCKET_RETAIN_HOURS`, `LITEBUCKET_DISK_CACHE_DIR`,
-///   `LITEBUCKET_DISK_CACHE_PERSISTENT`, and `LITEBUCKET_PREFETCH`.
 pub fn tenanted_database_url(prefix_template: &str) -> String {
     tenanted_database_url_with_opts(prefix_template, true)
 }
@@ -159,7 +223,7 @@ pub fn tenanted_database_url(prefix_template: &str) -> String {
 /// Variant of [`tenanted_database_url`] allowing explicit toggle of per-tenant HKDF encryption.
 ///
 /// # Panics
-/// Panics if `prefix_template` is empty or contains forbidden characters (`..`, `?`, `#`, `&`, `\`).
+/// Panics if `prefix_template` is empty or contains forbidden characters (`..`, `?`, `#`, `&`, `;`, `\`).
 pub fn tenanted_database_url_with_opts(prefix_template: &str, per_tenant_key: bool) -> String {
     let clean = validate_prefix_template(prefix_template)
         .expect("invalid LiteBucket prefix_template");
@@ -169,45 +233,7 @@ pub fn tenanted_database_url_with_opts(prefix_template: &str, per_tenant_key: bo
         "batched" | "async" => "batched",
         _ => "batched",
     };
-    let encoded_prefix = percent_encode_query_value(&clean);
-    let mut params = vec![
-        "vfs=litebucket".to_string(),
-        format!("prefix={encoded_prefix}"),
-        format!("sync={sync}"),
-        "write_lease=1".to_string(),
-        "refresh_ms=500".to_string(),
-        "disk_cache_mb=64".to_string(),
-        "compact_every=32".to_string(),
-        "retain_txids=32".to_string(),
-    ];
-    if per_tenant_key {
-        params.push("tenant_key_id={tenant}".to_string());
-    }
-    if let Ok(h) = std::env::var("LITEBUCKET_RETAIN_HOURS") {
-        let trimmed = h.trim();
-        if !trimmed.is_empty() && trimmed.parse::<u64>().is_ok() {
-            params.push(format!("retain_hours={trimmed}"));
-        }
-    }
-    if let Ok(d) = std::env::var("LITEBUCKET_DISK_CACHE_DIR") {
-        let trimmed = d.trim();
-        if !trimmed.is_empty() {
-            params.push(format!("disk_cache_dir={}", percent_encode_query_value(trimmed)));
-        }
-    }
-    if std::env::var("LITEBUCKET_DISK_CACHE_PERSISTENT")
-        .map(|v| is_truthy_env(&v))
-        .unwrap_or(false)
-    {
-        params.push("disk_cache_persistent=1".to_string());
-    }
-    if let Ok(p) = std::env::var("LITEBUCKET_PREFETCH") {
-        let trimmed = p.trim();
-        if !trimmed.is_empty() {
-            params.push(format!("prefetch={}", percent_encode_query_value(trimmed)));
-        }
-    }
-    format!("sqlite://file:{clean}?{}", params.join("&"))
+    build_sqlx_litebucket_url(&clean, sync, per_tenant_key.then_some("{tenant}"))
 }
 
 /// Run a synchronous `BlockingS3Client` operation safely even when called from inside a Tokio
@@ -1374,20 +1400,34 @@ mod tests {
     }
 
     #[test]
-    fn tenanted_database_url_emits_explicit_prefix_and_rejects_injection() {
+    fn tenanted_database_url_emits_sqlx_compatible_matrix_url_and_rejects_injection() {
+        use std::str::FromStr;
+
         let tpl = tenanted_database_url("tenants/{tenant}/main");
         let cfg = laravel_tenanted::TenantConfig::new(tpl);
         let rendered = cfg.render_url("Acme_01").unwrap();
-        assert!(rendered.starts_with("sqlite://file:tenants/acme_01/main?"));
-        assert!(rendered.contains("vfs=litebucket"));
+        assert!(rendered.starts_with("sqlite://tenants/acme_01/main;"));
+        assert!(rendered.ends_with("?mode=rwc&vfs=litebucket"));
         assert!(rendered.contains("prefix=tenants/acme_01/main"));
         assert!(rendered.contains("tenant_key_id=acme_01"));
         assert!(rendered.contains("write_lease=1"));
-        assert!(cfg.render_url("../evil").is_err());
 
+        // Must parse cleanly through real `sqlx-sqlite` (`SqliteConnectOptions::from_str`)!
+        let parsed = laravel::db::sqlx::sqlite::SqliteConnectOptions::from_str(&rendered)
+            .expect("tenanted_database_url must be valid sqlx-sqlite URL");
+        assert!(parsed.get_filename().to_string_lossy().contains("tenant_key_id=acme_01"));
+
+        let central = database_url_strict("central/main");
+        assert!(central.ends_with("?mode=rwc&vfs=litebucket"));
+        assert!(central.contains("sync=strict"));
+        laravel::db::sqlx::sqlite::SqliteConnectOptions::from_str(&central)
+            .expect("database_url_strict must be valid sqlx-sqlite URL");
+
+        assert!(cfg.render_url("../evil").is_err());
         assert!(validate_prefix_template("tenants/../evil").is_err());
         assert!(validate_prefix_template("tenants/{tenant}?injected=1").is_err());
         assert!(validate_prefix_template("tenants/{tenant}&evil=1").is_err());
+        assert!(validate_prefix_template("tenants/{tenant};evil=1").is_err());
     }
 
     #[test]
