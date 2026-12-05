@@ -248,7 +248,7 @@ fn execute_batch(
     }
 
     if let Some(results) = final_results {
-        for (req, res) in batch.into_iter().zip(results.into_iter()) {
+        for (req, res) in batch.into_iter().zip(results) {
             let _ = req.reply.send(res);
         }
     }

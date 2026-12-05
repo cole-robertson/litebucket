@@ -223,13 +223,11 @@ impl EncryptionKey {
             .decode(b64_candidate)
             .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(b64_candidate))
             .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(b64_candidate))
-        {
-            if decoded.len() == 32 {
+            && decoded.len() == 32 {
                 let mut out = [0u8; 32];
                 out.copy_from_slice(&decoded);
                 return Ok(Self::from_bytes(out));
             }
-        }
         Err("LITEBUCKET_ENCRYPTION_KEY must be 64-char hex, 32-byte base64, or `pass:<secret>`".into())
     }
 
@@ -320,11 +318,10 @@ impl EncryptionKey {
         if let Ok(pt) = self.cipher.decrypt(nonce, payload) {
             return Ok(pt);
         }
-        if let Some(ref prev) = self.previous_cipher {
-            if let Ok(pt) = prev.decrypt(nonce, Payload { msg, aad: &aad }) {
+        if let Some(ref prev) = self.previous_cipher
+            && let Ok(pt) = prev.decrypt(nonce, Payload { msg, aad: &aad }) {
                 return Ok(pt);
             }
-        }
         Err(format!(
             "AES-256-GCM page decryption/authentication failed (txid={txid}, pgno={pgno}) — wrong key or tampered object"
         ))
@@ -361,11 +358,10 @@ impl EncryptionKey {
         if let Ok(pt) = self.cipher.decrypt(nonce, payload) {
             return Ok(pt);
         }
-        if let Some(ref prev) = self.previous_cipher {
-            if let Ok(pt) = prev.decrypt(nonce, Payload { msg, aad }) {
+        if let Some(ref prev) = self.previous_cipher
+            && let Ok(pt) = prev.decrypt(nonce, Payload { msg, aad }) {
                 return Ok(pt);
             }
-        }
         Err("AES-256-GCM authentication failed".into())
     }
 }

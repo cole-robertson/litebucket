@@ -413,8 +413,8 @@ impl WalReplicator {
         }
 
         let mut commit_pages = main_pages;
-        if let Some((hdr, frames)) = active_wal {
-            if hdr.page_size == page_size {
+        if let Some((hdr, frames)) = active_wal
+            && hdr.page_size == page_size {
                 for wf in frames {
                     let mut buf = wf.page.clone();
                     normalize_page1_for_vfs(wf.pgno, &mut buf);
@@ -424,7 +424,6 @@ impl WalReplicator {
                     }
                 }
             }
-        }
         pages.retain(|&pg, _| pg <= commit_pages);
         let entries: Vec<(u32, Vec<u8>)> = pages.into_iter().collect();
 

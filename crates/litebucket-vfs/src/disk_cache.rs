@@ -242,9 +242,9 @@ impl DiskPageCache {
 
         if let Ok(mut idx_file) = open_private_file(&index_path, false, false) {
             let mut raw = Vec::new();
-            if std::io::Read::read_to_end(&mut idx_file, &mut raw).is_ok() {
-                if let Ok(persisted) = serde_json::from_slice::<PersistedIndex>(&raw) {
-                    if persisted.version == INDEX_FORMAT_VERSION
+            if std::io::Read::read_to_end(&mut idx_file, &mut raw).is_ok()
+                && let Ok(persisted) = serde_json::from_slice::<PersistedIndex>(&raw)
+                    && persisted.version == INDEX_FORMAT_VERSION
                         && persisted.page_size == page_size
                         && persisted.max_slots == max_slots
                         && persisted.encrypted == encrypted
@@ -258,8 +258,6 @@ impl DiskPageCache {
                             }
                         }
                     }
-                }
-            }
         }
 
         Ok(Self {

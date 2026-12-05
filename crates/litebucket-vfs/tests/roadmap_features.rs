@@ -871,7 +871,7 @@ fn zero_download_copy_object_clone_and_inspect() {
     assert!(rep.zero_copy, "expected server-side CopyObject zero_copy=true");
     let copies_used = store.copies.load(Ordering::Relaxed) - copies_before;
     assert!(
-        copies_used >= info.chunk_count as u64 + 1,
+        copies_used > info.chunk_count as u64,
         "expected CopyObject for all chunks + tail LTX, got {copies_used}"
     );
     let bytes_downloaded = store.bytes_down.load(Ordering::Relaxed) - down_before;

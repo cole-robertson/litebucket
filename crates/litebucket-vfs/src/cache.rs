@@ -62,12 +62,11 @@ impl LruPageCache {
         self.order.push_back((pgno, stamp));
         while self.pages.len() > self.capacity {
             if let Some((cand, cand_stamp)) = self.order.pop_front() {
-                if let Some((_, cur_stamp)) = self.pages.get(&cand) {
-                    if *cur_stamp == cand_stamp {
+                if let Some((_, cur_stamp)) = self.pages.get(&cand)
+                    && *cur_stamp == cand_stamp {
                         self.pages.remove(&cand);
                         self.evictions += 1;
                     }
-                }
             } else {
                 break;
             }

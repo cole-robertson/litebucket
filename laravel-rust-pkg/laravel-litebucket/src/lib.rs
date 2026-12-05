@@ -166,7 +166,7 @@ fn build_sqlx_litebucket_url(clean_prefix: &str, sync: &str, tenant_key_id: Opti
         "write_lease=1".to_string(),
         "refresh_ms=500".to_string(),
         "disk_cache_mb=64".to_string(),
-        "compact_every=32".to_string(),
+        "compact_every=16".to_string(),
         "retain_txids=32".to_string(),
     ];
     if let Some(tid) = tenant_key_id {
@@ -909,7 +909,7 @@ impl LiteBucketBuilder {
     /// Start with production-ready env-driven defaults:
     /// - `SyncMode::Batched` (or `LITEBUCKET_SYNC_MODE`)
     /// - `shared_pool = true`, `write_lease = true`, `refresh_interval_ms = 500`
-    /// - `disk_cache_mb = 64`, `compact_every_txids = 32`
+    /// - `disk_cache_mb = 64`, `compact_every_txids = 16`
     /// - Named URI VFS (`?vfs=litebucket`) always registered; process-default VFS enabled when
     ///   `LITEBUCKET_VFS=1` / `true`
     pub fn from_env() -> Self {
@@ -933,7 +933,7 @@ impl LiteBucketBuilder {
         let compact_every_txids = std::env::var("LITEBUCKET_COMPACT_EVERY")
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or(32);
+            .unwrap_or(16);
 
         Self {
             defaults: DefaultVfsDefaults {

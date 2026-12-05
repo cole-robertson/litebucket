@@ -151,11 +151,10 @@ pub fn parse_pitr_timestamp(spec: &str, now_ms: i64) -> Result<i64, String> {
             return Ok(ndt.and_utc().timestamp_millis());
         }
     }
-    if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-        if let Some(ndt) = d.and_hms_opt(0, 0, 0) {
+    if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+        && let Some(ndt) = d.and_hms_opt(0, 0, 0) {
             return Ok(ndt.and_utc().timestamp_millis());
         }
-    }
     if let Ok(v) = s.parse::<i64>() {
         // Heuristic: >= 1e12 is already milliseconds; smaller positive values are Unix seconds.
         return Ok(if v >= 1_000_000_000_000 { v } else { v * 1_000 });
@@ -188,8 +187,8 @@ pub fn list_ltx_history_with_store(
     let mut by_txid: BTreeMap<u64, LtxFrameInfo> = BTreeMap::new();
     let mut keys: Vec<(u64, bool, String)> = Vec::new();
 
-    if let Ok(obj) = store.get_object(&format!("{ps}manifest.json")) {
-        if let Ok(m) = serde_json::from_slice::<SnapshotManifest>(&obj.body) {
+    if let Ok(obj) = store.get_object(&format!("{ps}manifest.json"))
+        && let Ok(m) = serde_json::from_slice::<SnapshotManifest>(&obj.body) {
             if !m.chunks.is_empty() {
                 by_txid.insert(
                     m.snapshot_txid,
@@ -208,7 +207,6 @@ pub fn list_ltx_history_with_store(
                 keys.push((m.snapshot_txid, true, m.snapshot_key));
             }
         }
-    }
     let mut ltx_objs = store.list_prefix(&format!("{ps}ltx/"))?;
     ltx_objs.sort_by(|a, b| a.key.cmp(&b.key));
     for obj in ltx_objs {
@@ -224,7 +222,7 @@ pub fn list_ltx_history_with_store(
     let fetched = fetch_ltx_headers_batch_pub(&store, &raw_keys)?;
 
     // Deduplicate by txid (prefer incremental LTX metadata if both snapshot & watermark LTX share a txid)
-    for ((txid, is_snap, key), (hdr, _)) in keys.into_iter().zip(fetched.into_iter()) {
+    for ((txid, is_snap, key), (hdr, _)) in keys.into_iter().zip(fetched) {
         let info = LtxFrameInfo {
             txid,
             key,
@@ -323,8 +321,8 @@ pub fn clone_sqlite_prefix_with_store(
     if !has_redact && pin_txid.is_none() {
         let src_ps = prefix_slash(from_prefix);
         let dst_ps = prefix_slash(to_prefix);
-        if let Ok(m_obj) = store.get_object(&format!("{src_ps}manifest.json")) {
-            if let Ok(src_manifest) = serde_json::from_slice::<SnapshotManifest>(&m_obj.body) {
+        if let Ok(m_obj) = store.get_object(&format!("{src_ps}manifest.json"))
+            && let Ok(src_manifest) = serde_json::from_slice::<SnapshotManifest>(&m_obj.body) {
                 let any_chunk_encrypted = src_manifest.chunks.iter().any(|c| c.encrypted);
                 // Only use server-side CopyObject when source and destination use the same
                 // encryption state (same key); with CSPRNG per-page nonces, subsequent writes on
@@ -362,8 +360,8 @@ pub fn clone_sqlite_prefix_with_store(
                     let mut head_txid = src_manifest.snapshot_txid;
                     let src_ltx = store.list_prefix(&format!("{src_ps}ltx/"))?;
                     for obj in src_ltx {
-                        if let Some(t) = parse_txid_from_key_pub(&obj.key) {
-                            if t >= src_manifest.snapshot_txid {
+                        if let Some(t) = parse_txid_from_key_pub(&obj.key)
+                            && t >= src_manifest.snapshot_txid {
                                 let fname = obj.key.rsplit('/').next().unwrap_or("frame.ltx");
                                 let dst_ltx_key = format!("{dst_ps}ltx/{fname}");
                                 store.copy_object(&obj.key, &dst_ltx_key)?;
@@ -371,7 +369,6 @@ pub fn clone_sqlite_prefix_with_store(
                                     head_txid = t;
                                 }
                             }
-                        }
                     }
                     let mut dst_manifest = src_manifest.clone();
                     dst_manifest.snapshot_key = new_chunks
@@ -397,7 +394,6 @@ pub fn clone_sqlite_prefix_with_store(
                     });
                 }
             }
-        }
     }
 
     let tmp_path = std::env::temp_dir().join(format!("litebucket-clone-{}.sqlite3", uuid::Uuid::new_v4()));
@@ -417,8 +413,8 @@ pub fn clone_sqlite_prefix_with_store(
     )?;
 
     let mut redacted = false;
-    if let Some(sql) = redact_sql {
-        if !sql.trim().is_empty() {
+    if let Some(sql) = redact_sql
+        && !sql.trim().is_empty() {
             let conn = Connection::open(&tmp_path)?;
             // Prevent redaction SQL from attaching external local DBs or other S3 tenant prefixes.
             let _ = conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_ATTACHED, 0);
@@ -435,7 +431,6 @@ pub fn clone_sqlite_prefix_with_store(
             }
             redacted = true;
         }
-    }
 
     let push = push_sqlite_file_with_store_opts(
         Arc::clone(&store),
@@ -542,11 +537,10 @@ pub fn restore_in_place_with_store(
                     }
                 }
                 Ok(existing) => {
-                    if let Ok(cur) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
-                        if cur.snapshot_txid >= next_txid {
+                    if let Ok(cur) = serde_json::from_slice::<SnapshotManifest>(&existing.body)
+                        && cur.snapshot_txid >= next_txid {
                             break;
                         }
-                    }
                     if store.put_if_match(&mkey, manifest_json.clone(), &existing.etag).is_ok() {
                         break;
                     }
@@ -642,11 +636,10 @@ pub fn rekey_prefix_with_store(
                 }
             }
             Ok(existing) => {
-                if let Ok(cur) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
-                    if cur.snapshot_txid >= next_txid {
+                if let Ok(cur) = serde_json::from_slice::<SnapshotManifest>(&existing.body)
+                    && cur.snapshot_txid >= next_txid {
                         break;
                     }
-                }
                 if store.put_if_match(&mkey, manifest_json.clone(), &existing.etag).is_ok() {
                     break;
                 }
@@ -708,8 +701,8 @@ pub fn inspect_prefix_with_store(
 
     let mut active_lease_owner = None;
     let mut active_lease_owner_addr = None;
-    if let Ok(wl) = store.get_object(&format!("{ps}write_lock.json")) {
-        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&wl.body) {
+    if let Ok(wl) = store.get_object(&format!("{ps}write_lock.json"))
+        && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&wl.body) {
             let exp = v.get("expires_at_ms").and_then(|x| x.as_i64()).unwrap_or(0);
             if exp > Utc::now().timestamp_millis() {
                 active_lease_owner = v
@@ -724,7 +717,6 @@ pub fn inspect_prefix_with_store(
                     .map(|s| s.to_string());
             }
         }
-    }
 
     Ok(InspectReport {
         prefix: prefix.to_string(),
@@ -775,7 +767,7 @@ pub fn poll_cdc_events_with_store(
     }
     let fetched = fetch_ltx_headers_batch_pub(&store, &keys)?;
     let mut events = Vec::with_capacity(keys.len());
-    for (key, (hdr, pgnos)) in keys.into_iter().zip(fetched.into_iter()) {
+    for (key, (hdr, pgnos)) in keys.into_iter().zip(fetched) {
         events.push(CdcCommitEvent {
             prefix: prefix.to_string(),
             txid: hdr.max_txid,
