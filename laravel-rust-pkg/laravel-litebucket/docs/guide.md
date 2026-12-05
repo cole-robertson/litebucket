@@ -137,7 +137,9 @@ Never pass custom `?prefix=` query parameters in `sqlite://` URLs (`sqlx-sqlite 
 - `laravel_litebucket::flush_prefix("tenants/acme/main")` / `flush_staged_dbs()` — request-boundary flush of staged Batched commits **without** releasing active write leases (keeps steady-state writes at 1 RTT / sub-ms).
 - `laravel_litebucket::flush_all_open_dbs()` — graceful shutdown / `SIGTERM` handoff: flushes all staged commits **and** releases distributed `write_lock.json` leases immediately. (Avoid calling this inside HTTP request handlers!)
 - `laravel_litebucket::with_retry(3, || async { ... }).await?` — retry transient `SQLITE_BUSY` / HTTP `412` contention in Strict mode.
-- `LITEBUCKET_ADVERTISE_ADDR=http://10.0.1.42:8080` — enables automatic `WriteForwardingMiddleware` (reads run locally; writes forward over private LAN to the lease owner).
+- `LITEBUCKET_ADVERTISE_ADDR=http://10.0.1.42:8080` — enables automatic `WriteForwardingMiddleware` with HTTP/2 multiplexing, HMAC-SHA256 loop protection, SSRF peer validation, and **deterministic read-your-writes** across replicas (primary flushes staged commits while keeping its hot lease; forwarding replica catches up immediately on `2xx`/`3xx`).
+- `LITEBUCKET_STANDBY_IDLE_SECS=30` — pauses background standby polling for tenants idle longer than N seconds (`0` disables), cutting idle read-replica R2 `LIST` traffic by 95–99%.
+- `litebucket-vfs 0.1.7+` uses a fixed shared global background scheduler (no per-DB OS threads), cold-open singleflight, non-blocking off-lock cold page faults, HTTP/2 multiplexing, and 1-RTT encrypted inline chunks in `manifest.json` (`<= 64 KB`).
 - `laravel_litebucket::metrics_prometheus()` — Prometheus exposition text; `all_open_dbs_stats()` — structured stats per open DB.
 
 ---

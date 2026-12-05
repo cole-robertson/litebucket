@@ -276,6 +276,37 @@ module LiteBucket
       exec_pragma(connection, "PRAGMA litebucket_flush;")
     end
 
+    # Flush staged writes for `prefix` (or all open DBs when `nil`) WITHOUT releasing the
+    # active write lease. Returns the highest committed `txid` (or nil if unsupported).
+    def flush_staged!(prefix = nil)
+      return nil unless @loaded
+
+      fn = fiddle_flush_staged_fn
+      return nil unless fn
+
+      ptr = prefix ? Fiddle::Pointer[prefix.to_s] : Fiddle::NULL
+      txid = fn.call(ptr)
+      txid >= 0 ? txid : nil
+    rescue StandardError
+      nil
+    end
+
+    # Synchronously catch up open read-replica DB(s) matching `prefix` (or all open DBs when `nil`)
+    # from S3/R2 so immediately-following reads see remote commits (read-your-writes after
+    # horizontal write forwarding!). Returns the highest observed `txid` (or nil if unsupported).
+    def catch_up_prefix!(prefix = nil)
+      return nil unless @loaded
+
+      fn = fiddle_catch_up_prefix_fn
+      return nil unless fn
+
+      ptr = prefix ? Fiddle::Pointer[prefix.to_s] : Fiddle::NULL
+      txid = fn.call(ptr)
+      txid >= 0 ? txid : nil
+    rescue StandardError
+      nil
+    end
+
     # Flush all open LiteBucket DBs in-process AND release distributed write leases cleanly
     # (safe for at_exit / SIGTERM). Falls back to per-pool `PRAGMA litebucket_flush;` when
     # running against an older `liblitebucket.so` without `litebucket_flush_all`.
@@ -452,6 +483,32 @@ module LiteBucket
 
         sym = fiddle_handle["litebucket_shred_prefix"]
         Fiddle::Function.new(sym, [Fiddle::TYPE_VOIDP], Fiddle::TYPE_SSIZE_T)
+      rescue StandardError
+        nil
+      end
+    end
+
+    def fiddle_flush_staged_fn
+      return @fiddle_flush_staged_fn if defined?(@fiddle_flush_staged_fn)
+
+      @fiddle_flush_staged_fn = begin
+        return nil unless fiddle_handle
+
+        sym = fiddle_handle["litebucket_flush_staged"]
+        Fiddle::Function.new(sym, [Fiddle::TYPE_VOIDP], Fiddle::TYPE_LONG_LONG)
+      rescue StandardError
+        nil
+      end
+    end
+
+    def fiddle_catch_up_prefix_fn
+      return @fiddle_catch_up_prefix_fn if defined?(@fiddle_catch_up_prefix_fn)
+
+      @fiddle_catch_up_prefix_fn = begin
+        return nil unless fiddle_handle
+
+        sym = fiddle_handle["litebucket_catch_up_prefix"]
+        Fiddle::Function.new(sym, [Fiddle::TYPE_VOIDP], Fiddle::TYPE_LONG_LONG)
       rescue StandardError
         nil
       end

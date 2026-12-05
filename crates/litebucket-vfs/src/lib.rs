@@ -26,8 +26,8 @@ pub use page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, SnapshotChunk};
 pub use vfs::{
     CompactGcReport, DefaultVfsDefaults, PullReport, PushReport, S3SqliteDb, S3VfsOptions,
     SnapshotManifest, SyncMode, VFS_NAME, VfsError, VfsMutantHooks, VfsStats, all_open_dbs_prometheus_metrics,
-    all_open_dbs_stats, alloc_raw_vfs, current_write_owner_addr, flush_all_open_dbs,
-    flush_prefix, flush_staged_dbs,
+    all_open_dbs_stats, alloc_raw_vfs, catch_up_prefix, current_write_owner_addr, flush_all_open_dbs,
+    flush_prefix, flush_staged_dbs, flush_staged_prefix_or_all,
     pull_sqlite_file, pull_sqlite_file_with_store, pull_sqlite_file_with_store_opts,
     push_sqlite_file, push_sqlite_file_with_store, push_sqlite_file_with_store_opts,
     register_default_vfs, register_default_vfs_with_defaults, register_uri_vfs,

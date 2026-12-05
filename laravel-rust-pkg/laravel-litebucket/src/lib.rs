@@ -718,7 +718,10 @@ pub async fn forward_to_write_owner(
             let mut builder = laravel::axum::response::Response::builder().status(status);
             for (k, v) in resp.headers() {
                 let name = k.as_str();
-                if is_hop_by_hop_header(name) || name.eq_ignore_ascii_case("content-length") {
+                if is_hop_by_hop_header(name)
+                    || name.eq_ignore_ascii_case("content-length")
+                    || name.eq_ignore_ascii_case("x-litebucket-txid")
+                {
                     continue;
                 }
                 if let Ok(hv) = HeaderValue::from_bytes(v.as_bytes()) {
@@ -778,10 +781,10 @@ impl laravel::http::Middleware for WriteForwardingMiddleware {
         request: laravel::http::Request,
         next: laravel::http::Next,
     ) -> laravel::Result<laravel::http::Response> {
-        if is_mutating_method(request.method())
-            && !is_valid_forwarded_header(request.header("x-litebucket-forwarded"))
-        {
-            let active_prefix_owned: Option<String> = if self.prefix.is_some() {
+        let is_mut = is_mutating_method(request.method());
+        let is_forwarded_in = is_valid_forwarded_header(request.header("x-litebucket-forwarded"));
+        let active_prefix_owned: Option<String> = if is_mut {
+            if self.prefix.is_some() {
                 self.prefix.clone()
             } else {
                 #[cfg(feature = "tenanted")]
@@ -790,7 +793,10 @@ impl laravel::http::Middleware for WriteForwardingMiddleware {
                         let needle = format!("/{tid}/");
                         all_open_dbs_stats()
                             .into_iter()
-                            .find(|s| s.prefix.contains(&needle) || s.prefix.ends_with(&format!("/{tid}")))
+                            .find(|s| {
+                                s.prefix.contains(&needle)
+                                    || s.prefix.ends_with(&format!("/{tid}"))
+                            })
                             .map(|s| s.prefix)
                     })
                 }
@@ -798,17 +804,54 @@ impl laravel::http::Middleware for WriteForwardingMiddleware {
                 {
                     None
                 }
-            };
-            if let Some(owner_url) = write_owner_addr_for(active_prefix_owned.as_deref())
-                && !owner_url.is_empty()
-            {
-                let http_req = request.into_http();
-                return Ok(laravel::http::Response::from_http(
-                    forward_to_write_owner(http_req, &owner_url).await,
-                ));
             }
+        } else {
+            None
+        };
+
+        if is_mut
+            && !is_forwarded_in
+            && let Some(owner_url) = write_owner_addr_for(active_prefix_owned.as_deref())
+            && !owner_url.is_empty()
+        {
+            let http_req = request.into_http();
+            let resp = forward_to_write_owner(http_req, &owner_url).await;
+            let code = resp.status().as_u16();
+            if (200..400).contains(&code) {
+                // Read-your-writes across horizontally scaled replicas: catch up our local L1
+                // index from S3/R2 right after the primary committed so an immediate browser
+                // `302 -> GET` landing back on this replica observes the fresh write in <1 ms!
+                let p = active_prefix_owned.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    litebucket_vfs::catch_up_prefix(p.as_deref())
+                })
+                .await;
+            }
+            return Ok(laravel::http::Response::from_http(resp));
         }
-        Ok(next.run(request).await)
+
+        let resp = next.run(request).await;
+        if is_mut && is_forwarded_in {
+            let mut http_resp = resp.into_http();
+            let code = http_resp.status().as_u16();
+            if (200..400).contains(&code) {
+                // Primary handling a forwarded write: flush staged writes to S3/R2 (without
+                // releasing our hot write lease) so the forwarding replica's read-your-writes
+                // catch-up sees the brand-new LTX frame immediately!
+                let p = active_prefix_owned.clone();
+                if let Ok(Ok(txid)) = tokio::task::spawn_blocking(move || {
+                    litebucket_vfs::flush_staged_prefix_or_all(p.as_deref())
+                })
+                .await
+                    && txid > 0
+                    && let Ok(hv) = laravel::http::HeaderValue::from_str(&txid.to_string())
+                {
+                    http_resp.headers_mut().insert("x-litebucket-txid", hv);
+                }
+            }
+            return Ok(laravel::http::Response::from_http(http_resp));
+        }
+        Ok(resp)
     }
 }
 
@@ -835,18 +878,35 @@ pub async fn write_forwarding_middleware_with_resolver<F>(
 where
     F: FnOnce() -> Option<String>,
 {
+    let is_mut = is_mutating_method(req.method());
     let fwd_hdr = req
         .headers()
         .get("x-litebucket-forwarded")
         .and_then(|v| v.to_str().ok());
-    if is_mutating_method(req.method())
-        && !is_valid_forwarded_header(fwd_hdr)
+    let is_forwarded_in = is_valid_forwarded_header(fwd_hdr);
+    if is_mut
+        && !is_forwarded_in
         && let Some(owner_url) = owner_resolver()
         && !owner_url.is_empty()
     {
-        return forward_to_write_owner(req, &owner_url).await;
+        let resp = forward_to_write_owner(req, &owner_url).await;
+        if (200..400).contains(&resp.status().as_u16()) {
+            let _ = tokio::task::spawn_blocking(|| litebucket_vfs::catch_up_prefix(None)).await;
+        }
+        return resp;
     }
-    next.run(req).await
+    let mut resp = next.run(req).await;
+    if is_mut
+        && is_forwarded_in
+        && (200..400).contains(&resp.status().as_u16())
+        && let Ok(Ok(txid)) =
+            tokio::task::spawn_blocking(|| litebucket_vfs::flush_staged_prefix_or_all(None)).await
+        && txid > 0
+        && let Ok(hv) = laravel::http::HeaderValue::from_str(&txid.to_string())
+    {
+        resp.headers_mut().insert("x-litebucket-txid", hv);
+    }
+    resp
 }
 
 /// Force an immediate S3/R2 durability barrier (`PRAGMA litebucket_flush`) on the active

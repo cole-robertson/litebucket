@@ -157,12 +157,70 @@ class LiteBucketTest < Minitest::Test
     server.close
 
     assert_equal 201, status
-    assert_equal owner, hdrs["x-litebucket-forwarded-to"]
+    assert_equal "1", hdrs["x-litebucket-forwarded"]
+    assert_nil hdrs["x-litebucket-forwarded-to"]
+    assert_nil hdrs["x-litebucket-txid"]
     assert_equal ['{"handled_by":"primary"}'], body
     assert_equal "POST /posts?a=1 HTTP/1.1", received[:req_line]
     assert_equal "1", received[:forwarded]
     assert_equal '{"title":"hello"}', received[:body]
     assert_equal 2, local_calls
+  end
+
+  def test_write_forwarding_security_hmac_ssrf_and_body_limit
+    local_calls = 0
+    inner_app = lambda do |_env|
+      local_calls += 1
+      [200, { "content-type" => "text/plain" }, ["local-ok"]]
+    end
+
+    # 1. SSRF metadata IP is rejected with 502!
+    ssrf_mw = LiteBucket::WriteForwardingMiddleware.new(
+      inner_app,
+      owner_resolver: -> { "http://169.254.169.254" }
+    )
+    status, _h, _b = ssrf_mw.call("REQUEST_METHOD" => "POST", "PATH_INFO" => "/items")
+    assert_equal 502, status
+    assert_equal 0, local_calls
+
+    # 2. Oversized request body is rejected with 413!
+    limit_mw = LiteBucket::WriteForwardingMiddleware.new(
+      inner_app,
+      owner_resolver: -> { "http://127.0.0.1:9" },
+      max_body_bytes: 16
+    )
+    status, _h, _b = limit_mw.call(
+      "REQUEST_METHOD" => "POST",
+      "PATH_INFO" => "/items",
+      "rack.input" => StringIO.new("x" * 64)
+    )
+    assert_equal 413, status
+    assert_equal 0, local_calls
+
+    # 3. Spoofed `X-LiteBucket-Forwarded: 1` is NOT trusted when secret is configured!
+    hmac_mw = LiteBucket::WriteForwardingMiddleware.new(
+      inner_app,
+      owner_resolver: -> { "http://169.254.169.254" },
+      forward_secret: "super-secret-cluster-key"
+    )
+    status, _h, _b = hmac_mw.call(
+      "REQUEST_METHOD" => "POST",
+      "PATH_INFO" => "/items",
+      "HTTP_X_LITEBUCKET_FORWARDED" => "1"
+    )
+    # Tried to forward (rejected by SSRF check as 502) instead of bypassing to local_calls!
+    assert_equal 502, status
+    assert_equal 0, local_calls
+
+    # Valid HMAC token IS accepted as already-forwarded!
+    valid_tok = hmac_mw.send(:forward_loop_token)
+    status, _h, _b = hmac_mw.call(
+      "REQUEST_METHOD" => "POST",
+      "PATH_INFO" => "/items",
+      "HTTP_X_LITEBUCKET_FORWARDED" => valid_tok
+    )
+    assert_equal 200, status
+    assert_equal 1, local_calls
   end
 
   def test_tenanted_database_uri_and_sanitize_tenant_id

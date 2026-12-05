@@ -21,7 +21,12 @@ pub fn uri_encode(input: &str, encode_slash: bool) -> String {
     out
 }
 
+const EMPTY_SHA256_HEX: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
 pub fn sha256_hex(data: &[u8]) -> String {
+    if data.is_empty() {
+        return EMPTY_SHA256_HEX.to_string();
+    }
     let mut hasher = Sha256::new();
     hasher.update(data);
     hex::encode(hasher.finalize())

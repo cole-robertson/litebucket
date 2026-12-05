@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -88,7 +88,17 @@ pub struct SnapshotManifest {
     /// Ordered immutable dense snapshot chunks covering pages `1..=commit_pages`.
     #[serde(default)]
     pub chunks: Vec<SnapshotChunk>,
+    /// Optional base64-encoded single snapshot chunk (when `chunks.len() == 1` and the raw LTX
+    /// chunk is `<= 64 KB`). Allows cold opens with no tail LTX frames to warm L1+L2 in a single
+    /// Wave 1 RTT (`GET manifest.json` + `LIST ltx/`) with zero Wave 2 Range GETs! The chunk
+    /// object is still uploaded to `chunks[0].key` so older readers stay 100% compatible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_chunk_b64: Option<String>,
 }
+
+/// Maximum raw LTX byte size for embedding a single-chunk compacted snapshot directly inside
+/// `manifest.json` (`inline_chunk_b64`) for true 1-RTT cold boots (~70-80 ms WAN).
+const INLINE_MANIFEST_CHUNK_MAX_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct VfsStats {
@@ -381,6 +391,7 @@ struct DbInner {
     refresh_interval_ms: u64,
     last_refresh: Option<Instant>,
     sync_mode: SyncMode,
+    flush_interval_ms: u64,
     flush_max_pages: usize,
     compact_every_txids: u64,
     retain_txids: u64,
@@ -398,7 +409,8 @@ struct DbInner {
     ra_window: usize,
     compacting_in_flight: Arc<AtomicBool>,
     flush_gate: Arc<FlushGate>,
-    flush_notify: Arc<(Mutex<u64>, Condvar)>,
+    bg_flush_queued: Arc<AtomicBool>,
+    lease_poll_in_flight: Arc<AtomicBool>,
     refresh_in_flight: Arc<AtomicBool>,
     self_weak: Weak<Mutex<DbInner>>,
     mutant_hooks: VfsMutantHooks,
@@ -441,6 +453,8 @@ struct DbInner {
     lease_etag: Option<String>,
     lease_epoch: u64,
     last_write_at: Option<Instant>,
+    last_activity_at: Instant,
+    last_lease_poll: Option<Instant>,
     /// Simulation/test hook: pauses background threads (`s3ltx-flusher`, `s3ltx-lease`) to
     /// model an OS `SIGSTOP` freeze cleanly inside multi-node in-process tests.
     paused_bg: Arc<AtomicBool>,
@@ -563,7 +577,12 @@ impl DbInner {
 
         // Wave 1: reuse fresh `s3_prefix_exists_and_prefetch` manifest + ltx listing when
         // available (0 RTTs for BOTH uncompacted and compacted databases!), otherwise fetch
-        // manifest.json and list ltx/ in parallel.
+        // manifest.json, list ltx/, and (when write-forwarding is enabled) write_lock.json in
+        // parallel over the shared HTTP/2 connection.
+        let want_write_lock = self.advertise_addr.is_some() && self.write_lease_enabled;
+        let lock_key = self.write_lock_key();
+        let mut lock_obj_opt: Option<litebucket_cas::ObjectData> = None;
+        let mut fetched_write_lock = false;
         let (manifest_res, list_res) =
             if let Some((manifest_obj, prefetched_ltx)) =
                 take_prefetched_list(&self.s3_bucket, &prefix_slash)
@@ -578,14 +597,34 @@ impl DbInner {
                 let s3_b = Arc::clone(&self.s3);
                 let mk = manifest_key.clone();
                 let lp = ltx_prefix.clone();
-                std::thread::scope(|s| {
-                    let h_manifest = s.spawn(move || s3_a.get_object(&mk));
-                    let h_list = s.spawn(move || s3_b.list_prefix(&lp));
-                    (
-                        h_manifest.join().expect("manifest thread panicked"),
-                        h_list.join().expect("list thread panicked"),
-                    )
-                })
+                if want_write_lock {
+                    let s3_c = Arc::clone(&self.s3);
+                    let lk = lock_key.clone();
+                    let (m, l, w) = std::thread::scope(|s| {
+                        let h_manifest = s.spawn(move || s3_a.get_object(&mk));
+                        let h_list = s.spawn(move || s3_b.list_prefix(&lp));
+                        let h_lock = s.spawn(move || s3_c.get_object(&lk));
+                        (
+                            h_manifest.join().expect("manifest thread panicked"),
+                            h_list.join().expect("list thread panicked"),
+                            h_lock.join().expect("write lock thread panicked"),
+                        )
+                    });
+                    fetched_write_lock = true;
+                    if let Ok(obj) = w {
+                        lock_obj_opt = Some(obj);
+                    }
+                    (m, l)
+                } else {
+                    std::thread::scope(|s| {
+                        let h_manifest = s.spawn(move || s3_a.get_object(&mk));
+                        let h_list = s.spawn(move || s3_b.list_prefix(&lp));
+                        (
+                            h_manifest.join().expect("manifest thread panicked"),
+                            h_list.join().expect("list thread panicked"),
+                        )
+                    })
+                }
             } else {
                 let m = self.s3.get_object(&manifest_key);
                 let l = match &m {
@@ -611,14 +650,34 @@ impl DbInner {
         let mut has_legacy_snapshot = false;
         let mut has_inline_chunk = false;
         let mut inline_budget_used: u64 = 0;
+        let mut inline_bodies: HashMap<String, bytes::Bytes> = HashMap::new();
         if let Some(ref m) = usable_manifest {
             if !m.chunks.is_empty() {
                 // Chunked O(1) manifest: zero extra S3 GETs to index millions of pages!
                 self.apply_chunk_manifest(m, true);
-                // For small compacted DBs (single chunk <= 128 KB), fetch that chunk inline in
-                // Wave 2 in parallel with any tail LTX frames so cold boot still warms L1 with
-                // 0 cold page-fault RTTs instead of regressing after compaction!
-                if m.chunks.len() == 1 {
+                // Fast path (1-RTT cold boot!): if `manifest.json` carries a verified
+                // `inline_chunk_b64` for this single-chunk DB (<= 64 KB), decode it right out of
+                // Wave 1 with ZERO Wave 2 Range GETs!
+                let mut warmed_from_manifest = false;
+                if m.chunks.len() == 1
+                    && let Some(ref b64) = m.inline_chunk_b64
+                {
+                    use base64::Engine as _;
+                    if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64)
+                        && let Ok((hdr, _pgnos)) = verify_full_ltx(&decoded)
+                        && hdr.max_txid == m.chunks[0].txid
+                    {
+                        let key = &m.chunks[0].key;
+                        let tag = hdr.payload_crc64 ^ (hdr.timestamp_ms as u64);
+                        self.object_tags.insert(Arc::from(key.as_str()), tag);
+                        inline_bodies.insert(key.clone(), bytes::Bytes::from(decoded));
+                        warmed_from_manifest = true;
+                    }
+                }
+                // Fallback (2-RTT): for older manifests or chunks 64..=128 KB, fetch the single
+                // chunk inline in Wave 2 in parallel with any tail LTX frames so cold boot still
+                // warms L1 with 0 cold page-fault RTTs.
+                if !warmed_from_manifest && m.chunks.len() == 1 {
                     let c = &m.chunks[0];
                     let slot_bytes = (m.page_size as u64)
                         + if c.encrypted {
@@ -641,7 +700,8 @@ impl DbInner {
                     chunks = m.chunks.len(),
                     pages = m.commit_pages,
                     index_bytes = self.page_index.estimated_ram_bytes(),
-                    inline_chunk = has_inline_chunk,
+                    inline_chunk = has_inline_chunk || warmed_from_manifest,
+                    warmed_from_manifest,
                     "loaded chunked snapshot manifest in O(1) RAM"
                 );
             } else if !m.snapshot_key.is_empty() {
@@ -672,13 +732,34 @@ impl DbInner {
             items_to_fetch.push((obj.key, inline_sz));
         }
 
-        // Wave 2: fetch legacy snapshot header (if any) + uncompacted LTX entries concurrently.
+        // Wave 2: fetch legacy snapshot header (if any) + uncompacted LTX entries concurrently
+        // (plus `write_lock.json` if Wave 1 came from prefetch and write-forwarding is active).
         // Small LTX deltas (<= 128 KB) are fetched in full in the exact same single Range GET so
         // their live pages warm L1 immediately (0 cold page-fault RTTs on first query!).
         let mut saw_full_base = usable_manifest.is_some();
-        let mut inline_bodies: HashMap<String, bytes::Bytes> = HashMap::new();
         if !items_to_fetch.is_empty() {
-            let fetched = fetch_ltx_entries_batch(&self.s3, &items_to_fetch)?;
+            let fetched = if want_write_lock && !fetched_write_lock && self.s3.supports_parallel_io()
+            {
+                let s3_a = Arc::clone(&self.s3);
+                let s3_b = Arc::clone(&self.s3);
+                let items_ref = &items_to_fetch;
+                let lk = lock_key.clone();
+                let (f_res, w_res) = std::thread::scope(|s| {
+                    let h_items = s.spawn(move || fetch_ltx_entries_batch(&s3_a, items_ref));
+                    let h_lock = s.spawn(move || s3_b.get_object(&lk));
+                    (
+                        h_items.join().expect("wave2 items thread panicked"),
+                        h_lock.join().expect("wave2 write lock thread panicked"),
+                    )
+                });
+                fetched_write_lock = true;
+                if let Ok(obj) = w_res {
+                    lock_obj_opt = Some(obj);
+                }
+                f_res?
+            } else {
+                fetch_ltx_entries_batch(&self.s3, &items_to_fetch)?
+            };
             for (idx, (hdr, pgnos, inline_body)) in fetched.into_iter().enumerate() {
                 let key = &items_to_fetch[idx].0;
                 if has_inline_chunk && idx == 0 {
@@ -761,6 +842,21 @@ impl DbInner {
                     "requested PITR txid {pin} is unavailable or has already been garbage-collected"
                 ))));
             }
+        if want_write_lock
+            && !fetched_write_lock
+            && let Ok(obj) = self.s3.get_object(&lock_key)
+        {
+            lock_obj_opt = Some(obj);
+        }
+        if let Some(obj) = lock_obj_opt
+            && let Ok(rec) = serde_json::from_slice::<WriteLockRecord>(&obj.body)
+        {
+            let now = Utc::now().timestamp_millis();
+            if !rec.owner.is_empty() && rec.owner != self.node_id && rec.expires_at_ms > now {
+                self.known_owner_id = Some(rec.owner);
+                self.known_owner_addr = rec.owner_addr;
+            }
+        }
         self.fenced = false;
         self.last_refresh = Some(Instant::now());
         Ok(())
@@ -951,158 +1047,169 @@ impl DbInner {
         self.read_page_for(pgno, true)
     }
 
-    fn read_page_for(&mut self, pgno: u32, is_writer: bool) -> Result<Vec<u8>, VfsError> {
+    /// Fast-path page lookup under `DbInner` lock. Returns `Hit` when the page is already in
+    /// dirty/staged/flushing/L1/L2 RAM/SSD (or past EOF), or returns a self-contained
+    /// `ColdPageFetchPlan` so the caller can drop `DbInner`'s mutex across the S3 HTTP Range GET
+    /// and AES-GCM decryption (preventing cold page faults from stalling warm readers/writers).
+    fn try_read_page_cached_or_plan(
+        &mut self,
+        pgno: u32,
+        is_writer: bool,
+    ) -> PageLookup {
         if is_writer
-            && let Some(dirty) = self.dirty_pages.get(pgno) {
-                return Ok(dirty);
-            }
+            && let Some(dirty) = self.dirty_pages.get(pgno)
+        {
+            return PageLookup::Hit(dirty);
+        }
         if let Some(staged) = self.staged_pages.get(&pgno) {
-            return Ok(staged.clone());
+            return PageLookup::Hit(staged.clone());
         }
         if let Some(flushing) = self.flushing_pages.get(&pgno) {
-            return Ok(flushing.clone());
+            return PageLookup::Hit(flushing.clone());
         }
         if let Some(cached) = self.cache.get(pgno) {
-            return Ok(cached.to_vec());
+            return PageLookup::Hit(cached.to_vec());
         }
-        if let Some(loc) = self.page_index.get(pgno) {
-            let loc_l2_key = l2_tagged_key(&loc.key, &self.object_tags);
-            if let Some(ref l2) = self.disk_cache
-                && let Some(page) = l2.lock().get(&loc_l2_key, loc.start) {
+        let Some(loc) = self.page_index.get(pgno) else {
+            return PageLookup::Hit(vec![0u8; self.page_size]);
+        };
+        let loc_l2_key = l2_tagged_key(&loc.key, &self.object_tags);
+        if let Some(ref l2) = self.disk_cache
+            && let Some(page) = l2.lock().get(&loc_l2_key, loc.start)
+        {
+            self.cache.insert(pgno, page.clone());
+            return PageLookup::Hit(page);
+        }
+
+        // Adaptive sequential read-ahead:
+        // - Random point lookups fetch just 1 page (4 KB, zero bandwidth waste!).
+        // - Sequential scans ramp exponentially: 1 -> 4 -> 16 -> readahead_pages (128 KB+),
+        //   and NEVER re-fetch pages already present in L1 RAM or L2 ephemeral SSD!
+        let max_ra = self.readahead_pages.max(1);
+        let target_ra = if max_ra <= 1 {
+            1
+        } else if self.last_ra_end_pgno > 0
+            && pgno > self.last_ra_end_pgno
+            && pgno <= self.last_ra_end_pgno.saturating_add(4)
+        {
+            let next_win = match self.ra_window {
+                0 | 1 => 4,
+                w => w.saturating_mul(4),
+            };
+            self.ra_window = next_win.min(max_ra);
+            self.ra_window
+        } else {
+            self.ra_window = 1;
+            1
+        };
+
+        let mut batch: Vec<(u32, u64)> = Vec::with_capacity(target_ra.min(64));
+        batch.push((pgno, loc.start));
+        let mut batch_end = loc.end;
+        let slot_len = if loc.encrypted {
+            self.page_size + AES_GCM_OVERHEAD
+        } else {
+            self.page_size
+        };
+        let slot_u64 = slot_len as u64;
+
+        if target_ra > 1 {
+            let l2_peek = self.disk_cache.as_ref().map(|d| d.lock());
+            for step in 1..target_ra {
+                let next_pg = match pgno.checked_add(step as u32) {
+                    Some(p) => p,
+                    None => break,
+                };
+                if (is_writer && self.dirty_pages.contains_key(next_pg))
+                    || self.staged_pages.contains_key(&next_pg)
+                    || self.flushing_pages.contains_key(&next_pg)
+                    || self.cache.contains(next_pg)
+                {
+                    break;
+                }
+                let Some(next_loc) = self.page_index.get(next_pg) else {
+                    break;
+                };
+                if next_loc.key != loc.key
+                    || next_loc.encrypted != loc.encrypted
+                    || next_loc.start != batch_end + 1
+                {
+                    break;
+                }
+                if next_loc.end.saturating_sub(next_loc.start) + 1 != slot_u64 {
+                    break;
+                }
+                if let Some(ref l2) = l2_peek
+                    && l2.contains(&loc_l2_key, next_loc.start)
+                {
+                    break;
+                }
+                batch.push((next_pg, next_loc.start));
+                batch_end = next_loc.end;
+            }
+        }
+        self.last_ra_end_pgno = batch.last().map(|&(p, _)| p).unwrap_or(pgno);
+
+        PageLookup::Fetch(Box::new(ColdPageFetchPlan {
+            s3: Arc::clone(&self.s3),
+            loc,
+            loc_l2_key,
+            batch,
+            batch_end,
+            slot_len,
+            page_size: self.page_size,
+            encryption_key: self.encryption_key.clone(),
+            allow_plaintext_read: self.allow_plaintext_read,
+            disk_cache: self.disk_cache.clone(),
+        }))
+    }
+
+    fn read_page_for(&mut self, pgno: u32, is_writer: bool) -> Result<Vec<u8>, VfsError> {
+        let plan = match self.try_read_page_cached_or_plan(pgno, is_writer) {
+            PageLookup::Hit(page) => return Ok(page),
+            PageLookup::Fetch(plan) => plan,
+        };
+        let bytes = match plan.s3.get_range(&plan.loc.key, plan.loc.start, plan.batch_end) {
+            Ok(b) => b,
+            Err(S3Error::NotFound(_)) => {
+                // Peer container compacted & GC'd this LTX file while we held an older pointer!
+                // Re-point GC'd entries to the live snapshot and retry once cleanly.
+                if self.reindex_from_manifest_on_gc_404()?
+                    && let Some(new_loc) = self.page_index.get(pgno)
+                {
+                    let page_bytes =
+                        self.s3.get_range(&new_loc.key, new_loc.start, new_loc.end)?;
+                    let page = decode_stored_page(
+                        &page_bytes,
+                        self.page_size,
+                        &new_loc,
+                        pgno,
+                        self.encryption_key.as_ref(),
+                        self.allow_plaintext_read,
+                    )?;
+                    if let Some(ref l2) = self.disk_cache {
+                        let new_l2_key = l2_tagged_key(&new_loc.key, &self.object_tags);
+                        l2.lock().insert(&new_l2_key, new_loc.start, &page);
+                    }
                     self.cache.insert(pgno, page.clone());
                     return Ok(page);
                 }
-
-            // Adaptive sequential read-ahead:
-            // - Random point lookups fetch just 1 page (4 KB, zero bandwidth waste!).
-            // - Sequential scans ramp exponentially: 1 -> 4 -> 16 -> readahead_pages (128 KB+),
-            //   and NEVER re-fetch pages already present in L1 RAM or L2 ephemeral SSD!
-            let max_ra = self.readahead_pages.max(1);
-            let target_ra = if max_ra <= 1 {
-                1
-            } else if self.last_ra_end_pgno > 0
-                && pgno > self.last_ra_end_pgno
-                && pgno <= self.last_ra_end_pgno.saturating_add(4)
-            {
-                let next_win = match self.ra_window {
-                    0 | 1 => 4,
-                    w => w.saturating_mul(4),
-                };
-                self.ra_window = next_win.min(max_ra);
-                self.ra_window
-            } else {
-                self.ra_window = 1;
-                1
-            };
-
-            let mut batch: Vec<(u32, u64)> = Vec::with_capacity(target_ra.min(64));
-            batch.push((pgno, loc.start));
-            let mut batch_end = loc.end;
-            let slot_len = if loc.encrypted {
-                self.page_size + AES_GCM_OVERHEAD
-            } else {
-                self.page_size
-            };
-            let slot_u64 = slot_len as u64;
-
-            if target_ra > 1 {
-                let l2_peek = self.disk_cache.as_ref().map(|d| d.lock());
-                for step in 1..target_ra {
-                    let next_pg = match pgno.checked_add(step as u32) {
-                        Some(p) => p,
-                        None => break,
-                    };
-                    if (is_writer && self.dirty_pages.contains_key(next_pg))
-                        || self.staged_pages.contains_key(&next_pg)
-                        || self.flushing_pages.contains_key(&next_pg)
-                        || self.cache.contains(next_pg)
-                    {
-                        break;
-                    }
-                    let Some(next_loc) = self.page_index.get(next_pg) else {
-                        break;
-                    };
-                    if next_loc.key != loc.key
-                        || next_loc.encrypted != loc.encrypted
-                        || next_loc.start != batch_end + 1
-                    {
-                        break;
-                    }
-                    if next_loc.end.saturating_sub(next_loc.start) + 1 != slot_u64 {
-                        break;
-                    }
-                    if let Some(ref l2) = l2_peek
-                        && l2.contains(&loc_l2_key, next_loc.start) {
-                            break;
-                        }
-                    batch.push((next_pg, next_loc.start));
-                    batch_end = next_loc.end;
-                }
+                return Err(VfsError::S3(S3Error::NotFound(plan.loc.key.to_string())));
             }
-            self.last_ra_end_pgno = batch.last().map(|&(p, _)| p).unwrap_or(pgno);
-
-            let bytes = match self.s3.get_range(&loc.key, loc.start, batch_end) {
-                Ok(b) => b,
-                Err(S3Error::NotFound(_)) => {
-                    // Peer container compacted & GC'd this LTX file while we held an older pointer!
-                    // Re-point GC'd entries to the live snapshot and retry once cleanly.
-                    if self.reindex_from_manifest_on_gc_404()?
-                        && let Some(new_loc) = self.page_index.get(pgno) {
-                            let page_bytes =
-                                self.s3.get_range(&new_loc.key, new_loc.start, new_loc.end)?;
-                            let page = decode_stored_page(
-                                &page_bytes,
-                                self.page_size,
-                                &new_loc,
-                                pgno,
-                                self.encryption_key.as_ref(),
-                                self.allow_plaintext_read,
-                            )?;
-                            if let Some(ref l2) = self.disk_cache {
-                                let new_l2_key = l2_tagged_key(&new_loc.key, &self.object_tags);
-                                l2.lock().insert(&new_l2_key, new_loc.start, &page);
-                            }
-                            self.cache.insert(pgno, page.clone());
-                            return Ok(page);
-                        }
-                    return Err(VfsError::S3(S3Error::NotFound(loc.key.to_string())));
-                }
-                Err(e) => return Err(VfsError::S3(e)),
-            };
-            let mut target_page = vec![0u8; self.page_size];
-
-            let mut l2_guard = self.disk_cache.as_ref().map(|d| d.lock());
-            for (idx, &(b_pgno, b_start)) in batch.iter().enumerate() {
-                let off = idx * slot_len;
-                let end_off = (off + slot_len).min(bytes.len());
-                let raw_slice = if off < bytes.len() {
-                    &bytes[off..end_off]
-                } else {
-                    &[]
-                };
-                let page = decode_stored_page(
-                    raw_slice,
-                    self.page_size,
-                    &loc,
-                    b_pgno,
-                    self.encryption_key.as_ref(),
-                    self.allow_plaintext_read,
-                )?;
-                if let Some(ref mut l2) = l2_guard {
-                    l2.insert(&loc_l2_key, b_start, &page);
-                }
-                if idx == 0 {
-                    target_page = page;
-                } else {
-                    self.cache.insert(b_pgno, page);
-                }
+            Err(e) => return Err(VfsError::S3(e)),
+        };
+        let decoded = decode_cold_page_batch(&plan, &bytes)?;
+        let mut target_page = vec![0u8; plan.page_size];
+        for (idx, (b_pgno, _b_start, page)) in decoded.into_iter().enumerate() {
+            if idx == 0 {
+                target_page = page;
+            } else {
+                self.cache.insert(b_pgno, page);
             }
-            drop(l2_guard);
-            // Insert the requested page LAST so it is never evicted from a tiny L1 cache by read-ahead!
-            self.cache.insert(pgno, target_page.clone());
-            return Ok(target_page);
         }
-        Ok(vec![0u8; self.page_size])
+        // Insert the requested page LAST so it is never evicted from a tiny L1 cache by read-ahead!
+        self.cache.insert(pgno, target_page.clone());
+        Ok(target_page)
     }
 
     fn effective_pages_for(&self, is_writer: bool) -> u32 {
@@ -1450,6 +1557,54 @@ fn l2_tagged_key(key: &str, tags: &HashMap<Arc<str>, u64>) -> String {
     }
 }
 
+struct ColdPageFetchPlan {
+    s3: Arc<dyn BlockingObjectStore>,
+    loc: PageLocation,
+    loc_l2_key: String,
+    batch: Vec<(u32, u64)>,
+    batch_end: u64,
+    slot_len: usize,
+    page_size: usize,
+    encryption_key: Option<EncryptionKey>,
+    allow_plaintext_read: bool,
+    disk_cache: Option<Arc<Mutex<DiskPageCache>>>,
+}
+
+enum PageLookup {
+    Hit(Vec<u8>),
+    Fetch(Box<ColdPageFetchPlan>),
+}
+
+fn decode_cold_page_batch(
+    plan: &ColdPageFetchPlan,
+    bytes: &[u8],
+) -> Result<Vec<(u32, u64, Vec<u8>)>, VfsError> {
+    let mut out = Vec::with_capacity(plan.batch.len());
+    let mut l2_guard = plan.disk_cache.as_ref().map(|d| d.lock());
+    for (idx, &(b_pgno, b_start)) in plan.batch.iter().enumerate() {
+        let off = idx * plan.slot_len;
+        let end_off = (off + plan.slot_len).min(bytes.len());
+        let raw_slice = if off < bytes.len() {
+            &bytes[off..end_off]
+        } else {
+            &[]
+        };
+        let page = decode_stored_page(
+            raw_slice,
+            plan.page_size,
+            &plan.loc,
+            b_pgno,
+            plan.encryption_key.as_ref(),
+            plan.allow_plaintext_read,
+        )?;
+        if let Some(ref mut l2) = l2_guard {
+            l2.insert(&plan.loc_l2_key, b_start, &page);
+        }
+        out.push((b_pgno, b_start, page));
+    }
+    Ok(out)
+}
+
 fn decode_stored_page(
     raw: &[u8],
     page_size: usize,
@@ -1759,6 +1914,7 @@ fn build_chunked_manifest_and_upload(
             updated_at_ms: now_ms,
             chunk_pages,
             chunks: Vec::new(),
+            inline_chunk_b64: None,
         });
     }
 
@@ -1797,7 +1953,7 @@ fn build_chunked_manifest_and_upload(
     // Helper for processing & uploading ONE single 16 MB chunk (bounded to ~16-32 MB RAM).
     let upload_one_chunk = |cidx: u32,
                             dirty_slice: Option<BTreeMap<u32, Vec<u8>>>|
-     -> Result<SnapshotChunk, VfsError> {
+     -> Result<(SnapshotChunk, Option<String>), VfsError> {
         let start_pg = cidx * chunk_pages + 1;
         let end_pg = ((cidx + 1) * chunk_pages).min(commit_pages);
         let count = (end_pg - start_pg + 1) as usize;
@@ -1869,23 +2025,35 @@ fn build_chunked_manifest_and_upload(
         } else {
             format!("{prefix_slash}snapshots/c{cidx:08x}-{txid:016x}-{uniq}.ltx")
         };
+        let inline_b64 = if total_chunks == 1 && snap_bytes.len() <= INLINE_MANIFEST_CHUNK_MAX_BYTES
+        {
+            use base64::Engine as _;
+            Some(base64::engine::general_purpose::STANDARD.encode(&snap_bytes))
+        } else {
+            None
+        };
         let _ = s3.put_if_none_match(&snap_key, snap_bytes)?;
-        Ok(SnapshotChunk {
-            chunk_idx: cidx,
-            key: snap_key,
-            txid,
-            page_count: count as u32,
-            data_offset: snap_hdr.data_start_offset(),
-            encrypted: snap_hdr.is_encrypted(),
-        })
+        Ok((
+            SnapshotChunk {
+                chunk_idx: cidx,
+                key: snap_key,
+                txid,
+                page_count: count as u32,
+                data_offset: snap_hdr.data_start_offset(),
+                encrypted: snap_hdr.is_encrypted(),
+            },
+            inline_b64,
+        ))
     };
 
     // Parallelize up to 4 concurrent 16 MB chunk uploads on real S3/R2 when multiple chunks are dirty
     // (3-4x faster over WAN, capped to ~64 MB peak RAM!). Deterministic simulators stay single-threaded.
+    let mut inline_chunk_b64: Option<String> = None;
     if s3.supports_parallel_io() && dirty_override.is_none() && dirty_list.len() > 1 {
+        type ChunkUploadSlot = Mutex<Option<Result<(SnapshotChunk, Option<String>), VfsError>>>;
         let workers = dirty_list.len().min(4);
         let next_pos = AtomicUsize::new(0);
-        let results: Vec<Mutex<Option<Result<SnapshotChunk, VfsError>>>> =
+        let results: Vec<ChunkUploadSlot> =
             (0..dirty_list.len()).map(|_| Mutex::new(None)).collect();
         std::thread::scope(|scope| {
             for _ in 0..workers {
@@ -1904,7 +2072,10 @@ fn build_chunked_manifest_and_upload(
             }
         });
         for (pos, slot) in results.into_iter().enumerate() {
-            let chunk = slot.into_inner().expect("chunk worker result")?;
+            let (chunk, b64) = slot.into_inner().expect("chunk worker result")?;
+            if b64.is_some() {
+                inline_chunk_b64 = b64;
+            }
             out_chunks[dirty_list[pos] as usize] = Some(chunk);
         }
     } else {
@@ -1919,7 +2090,10 @@ fn build_chunked_manifest_and_upload(
             } else {
                 None
             };
-            let chunk = upload_one_chunk(cidx, dirty_slice)?;
+            let (chunk, b64) = upload_one_chunk(cidx, dirty_slice)?;
+            if b64.is_some() {
+                inline_chunk_b64 = b64;
+            }
             out_chunks[cidx as usize] = Some(chunk);
         }
     }
@@ -1949,6 +2123,7 @@ fn build_chunked_manifest_and_upload(
         updated_at_ms: now_ms,
         chunk_pages,
         chunks: final_chunks,
+        inline_chunk_b64,
     })
 }
 
@@ -2434,6 +2609,7 @@ pub fn push_sqlite_file_with_store_opts(
             updated_at_ms: now_ms,
             chunk_pages,
             chunks,
+            inline_chunk_b64: None,
         };
         let manifest_json = serde_json::to_vec(&manifest).unwrap();
         let ltx_bytes = encode_chunk_commit_ltx(
@@ -2582,6 +2758,50 @@ static REGISTRY: OnceLock<RwLock<HashMap<String, S3DbState>>> = OnceLock::new();
 static SHARED_BATCHED: OnceLock<RwLock<HashMap<String, Weak<Mutex<DbInner>>>>> = OnceLock::new();
 static OPEN_DBS: OnceLock<Mutex<Vec<Weak<Mutex<DbInner>>>>> = OnceLock::new();
 static VFS_INIT: Once = Once::new();
+
+static OPEN_IN_FLIGHT: OnceLock<Mutex<HashMap<String, Arc<OpenFlight>>>> = OnceLock::new();
+
+struct OpenFlight {
+    done: Mutex<bool>,
+    cvar: Condvar,
+}
+
+impl OpenFlight {
+    fn new() -> Self {
+        Self {
+            done: Mutex::new(false),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn wait(&self) {
+        let mut done = self.done.lock();
+        while !*done {
+            self.cvar.wait(&mut done);
+        }
+    }
+
+    fn finish(&self) {
+        *self.done.lock() = true;
+        self.cvar.notify_all();
+    }
+}
+
+struct OpenFlightGuard {
+    key: String,
+    flight: Arc<OpenFlight>,
+}
+
+impl Drop for OpenFlightGuard {
+    fn drop(&mut self) {
+        open_in_flight().lock().remove(&self.key);
+        self.flight.finish();
+    }
+}
+
+fn open_in_flight() -> &'static Mutex<HashMap<String, Arc<OpenFlight>>> {
+    OPEN_IN_FLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 fn registry() -> &'static RwLock<HashMap<String, S3DbState>> {
     REGISTRY.get_or_init(|| RwLock::new(HashMap::new()))
@@ -2846,17 +3066,16 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
             g.staged_since = Some(Instant::now());
         }
         g.last_write_at = Some(Instant::now());
+        g.last_activity_at = Instant::now();
         let should_flush = schema_changed
             || (g.flush_max_pages > 0 && g.staged_pages.len() >= g.flush_max_pages);
-        let notify = Arc::clone(&g.flush_notify);
+        let bg_flush_enabled = g.flush_interval_ms > 0;
         drop(g);
         if should_flush {
             let _ = flush_staged_unlocked(inner)?;
-        } else {
-            // Wake pipelined background flusher immediately at t=0ms (no artificial sleep lag!).
-            let mut ep = notify.0.lock();
-            *ep = ep.wrapping_add(1);
-            notify.1.notify_one();
+        } else if bg_flush_enabled {
+            // Wake shared global background flusher immediately at t=0ms (zero per-DB OS threads!).
+            enqueue_global_flush(inner);
         }
         Ok(())
     } else {
@@ -3324,7 +3543,8 @@ fn flush_staged_unlocked_impl(
     }
 }
 
-/// Non-blocking background refresh triggered when `refresh_interval_ms > 0`: performs
+/// Non-blocking background refresh triggered when `refresh_interval_ms > 0`: dispatches onto
+/// the shared global background worker pool (zero per-refresh OS thread spawns!) and performs
 /// `ListObjectsV2(start-after)` + parallel LTX header fetches WITHOUT holding `inner.lock()`,
 /// keeping warm `GET` reads at sub-millisecond latency even across refresh boundaries!
 fn spawn_background_catch_up(inner: Arc<Mutex<DbInner>>) {
@@ -3335,9 +3555,10 @@ fn spawn_background_catch_up(inner: Arc<Mutex<DbInner>>) {
     {
         return;
     }
-    let _ = std::thread::Builder::new()
-        .name("s3ltx-refresh".into())
-        .spawn(move || {
+    enqueue_global_bg_task(GlobalBgTask::Refresh(inner, flag));
+}
+
+fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
             let _guard = AtomicClearGuard(flag);
             let (s3, ltx_prefix, start_after, base_txid, pin_txid) = {
                 let g = inner.lock();
@@ -3448,7 +3669,6 @@ fn spawn_background_catch_up(inner: Arc<Mutex<DbInner>>) {
             }
             g.fenced = false;
             g.last_refresh = Some(Instant::now());
-        });
 }
 
 enum LeaseClaim {
@@ -3890,6 +4110,346 @@ fn ensure_write_lease_unlocked(
     }
 }
 
+const GLOBAL_FLUSH_WORKERS: usize = 4;
+const GLOBAL_BG_WORKERS: usize = 4;
+
+fn standby_idle_timeout() -> Option<Duration> {
+    let secs = std::env::var("LITEBUCKET_STANDBY_IDLE_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(30);
+    if secs == 0 {
+        None
+    } else {
+        Some(Duration::from_secs(secs))
+    }
+}
+
+struct GlobalFlushQueue {
+    queue: Mutex<VecDeque<Weak<Mutex<DbInner>>>>,
+    cvar: Condvar,
+}
+
+fn global_flush_queue() -> &'static GlobalFlushQueue {
+    static Q: OnceLock<GlobalFlushQueue> = OnceLock::new();
+    Q.get_or_init(|| GlobalFlushQueue {
+        queue: Mutex::new(VecDeque::new()),
+        cvar: Condvar::new(),
+    })
+}
+
+fn ensure_global_flush_workers_started() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        let _ = global_flush_queue();
+        for idx in 0..GLOBAL_FLUSH_WORKERS {
+            let _ = std::thread::Builder::new()
+                .name(format!("litebucket-flush-{idx}"))
+                .spawn(move || {
+                    let q = global_flush_queue();
+                    loop {
+                        let weak = {
+                            let mut guard = q.queue.lock();
+                            loop {
+                                if let Some(w) = guard.pop_front() {
+                                    break w;
+                                }
+                                q.cvar.wait(&mut guard);
+                            }
+                        };
+                        let Some(arc) = weak.upgrade() else {
+                            continue;
+                        };
+                        let (paused_bg, queued_flag) = {
+                            let g = arc.lock();
+                            (Arc::clone(&g.paused_bg), Arc::clone(&g.bg_flush_queued))
+                        };
+                        // Pipelined drain: immediately coalesce any commits that arrived during PUT #1
+                        // into PUT #2 with zero sleep lag!
+                        loop {
+                            if paused_bg.load(Ordering::SeqCst) {
+                                queued_flag.store(false, Ordering::SeqCst);
+                                break;
+                            }
+                            if !arc.lock().has_staged() {
+                                queued_flag.store(false, Ordering::SeqCst);
+                                // Re-check once after clearing flag to eliminate any lost wakeup.
+                                if arc.lock().has_staged()
+                                    && !paused_bg.load(Ordering::SeqCst)
+                                    && queued_flag
+                                        .compare_exchange(
+                                            false,
+                                            true,
+                                            Ordering::SeqCst,
+                                            Ordering::SeqCst,
+                                        )
+                                        .is_ok()
+                                {
+                                    continue;
+                                }
+                                break;
+                            }
+                            match flush_staged_unlocked(&arc) {
+                                Ok(true) => continue,
+                                Ok(false) => {
+                                    queued_flag.store(false, Ordering::SeqCst);
+                                    break;
+                                }
+                                Err(e) => {
+                                    queued_flag.store(false, Ordering::SeqCst);
+                                    let prefix = arc.lock().prefix.clone();
+                                    warn!(%prefix, error = %e, "background s3ltx flush error");
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+        }
+    });
+}
+
+fn enqueue_global_flush(inner: &Arc<Mutex<DbInner>>) {
+    let flag = Arc::clone(&inner.lock().bg_flush_queued);
+    if flag
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    ensure_global_flush_workers_started();
+    let q = global_flush_queue();
+    q.queue.lock().push_back(Arc::downgrade(inner));
+    q.cvar.notify_one();
+}
+
+enum GlobalBgTask {
+    Refresh(Arc<Mutex<DbInner>>, Arc<AtomicBool>),
+    LeasePoll(Arc<Mutex<DbInner>>, Arc<AtomicBool>),
+    StandbyPeerProbe(Arc<Mutex<DbInner>>, Arc<AtomicBool>),
+}
+
+struct GlobalBgQueue {
+    queue: Mutex<VecDeque<GlobalBgTask>>,
+    cvar: Condvar,
+}
+
+fn global_bg_queue() -> &'static GlobalBgQueue {
+    static Q: OnceLock<GlobalBgQueue> = OnceLock::new();
+    Q.get_or_init(|| GlobalBgQueue {
+        queue: Mutex::new(VecDeque::new()),
+        cvar: Condvar::new(),
+    })
+}
+
+fn ensure_global_bg_workers_started() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        let _ = global_bg_queue();
+        for idx in 0..GLOBAL_BG_WORKERS {
+            let _ = std::thread::Builder::new()
+                .name(format!("litebucket-bg-{idx}"))
+                .spawn(move || {
+                    let q = global_bg_queue();
+                    loop {
+                        let task = {
+                            let mut guard = q.queue.lock();
+                            loop {
+                                if let Some(t) = guard.pop_front() {
+                                    break t;
+                                }
+                                q.cvar.wait(&mut guard);
+                            }
+                        };
+                        match task {
+                            GlobalBgTask::Refresh(arc, flag) => {
+                                run_background_catch_up(arc, flag);
+                            }
+                            GlobalBgTask::LeasePoll(arc, flag) => {
+                                let _guard = AtomicClearGuard(flag);
+                                let _ = poll_write_lease_unlocked(&arc);
+                            }
+                            GlobalBgTask::StandbyPeerProbe(arc, flag) => {
+                                let _guard = AtomicClearGuard(flag);
+                                let peer_probe = {
+                                    let g = arc.lock();
+                                    if g.advertise_addr.is_some() {
+                                        Some((
+                                            Arc::clone(&g.s3),
+                                            g.write_lock_key(),
+                                            g.node_id.clone(),
+                                        ))
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some((s3_p, lock_key, my_id)) = peer_probe
+                                    && let Ok(obj) = s3_p.get_object(&lock_key)
+                                    && let Ok(rec) =
+                                        serde_json::from_slice::<WriteLockRecord>(&obj.body)
+                                {
+                                    let now = Utc::now().timestamp_millis();
+                                    let mut g = arc.lock();
+                                    if !rec.owner.is_empty()
+                                        && rec.owner != my_id
+                                        && rec.expires_at_ms > now
+                                    {
+                                        g.known_owner_id = Some(rec.owner);
+                                        g.known_owner_addr = rec.owner_addr;
+                                    } else if rec.owner.is_empty() || rec.expires_at_ms <= now {
+                                        g.known_owner_id = None;
+                                        g.known_owner_addr = None;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+        }
+    });
+}
+
+fn enqueue_global_bg_task(task: GlobalBgTask) {
+    ensure_global_bg_workers_started();
+    let q = global_bg_queue();
+    q.queue.lock().push_back(task);
+    q.cvar.notify_one();
+}
+
+fn ensure_global_scheduler_started() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("litebucket-sched".into())
+            .spawn(move || loop {
+                std::thread::sleep(Duration::from_millis(35));
+                let arcs: Vec<Arc<Mutex<DbInner>>> = {
+                    let mut list = open_dbs().lock();
+                    list.retain(|w| w.strong_count() > 0);
+                    list.iter().filter_map(|w| w.upgrade()).collect()
+                };
+                if arcs.is_empty() {
+                    continue;
+                }
+                let idle_limit = standby_idle_timeout();
+                for arc in arcs {
+                    let (
+                        needs_retry_flush,
+                        standby_refresh,
+                        standby_peer_probe,
+                        lease_poll_flag,
+                    ) = {
+                        let mut g = arc.lock();
+                        if g.paused_bg.load(Ordering::SeqCst) {
+                            continue;
+                        }
+                        // Safety-net re-enqueue for Batched DBs after transient S3 errors or
+                        // un-pausing `paused_bg`.
+                        let retry_flush = g.sync_mode == SyncMode::Batched
+                            && g.flush_interval_ms > 0
+                            && g.has_staged()
+                            && g.staged_since
+                                .map(|t| t.elapsed() >= Duration::from_millis(g.flush_interval_ms))
+                                .unwrap_or(true);
+
+                        if !g.write_lease_enabled {
+                            (retry_flush, false, None, None)
+                        } else {
+                            let held = g.lease_held_until.is_some();
+                            if !held {
+                                // Activity-gated standby polling: active tenants stay fresh in
+                                // background, while dormant tenants idle > 30s stop burning R2
+                                // LIST/GET requests until the next query touches them!
+                                let recently_active = idle_limit
+                                    .map(|lim| g.last_activity_at.elapsed() < lim)
+                                    .unwrap_or(true);
+                                let do_refresh = recently_active
+                                    && g.auto_refresh_on_lock
+                                    && g.refresh_interval_ms > 0
+                                    && g.pin_txid.is_none()
+                                    && !g.has_staged()
+                                    && g.flushing_pages.is_empty()
+                                    && g.last_refresh
+                                        .map(|t| {
+                                            t.elapsed()
+                                                >= Duration::from_millis(g.refresh_interval_ms)
+                                        })
+                                        .unwrap_or(true);
+                                let peer_flag = if do_refresh {
+                                    g.last_refresh = Some(Instant::now());
+                                    if g.advertise_addr.is_some()
+                                        && g.lease_poll_in_flight
+                                            .compare_exchange(
+                                                false,
+                                                true,
+                                                Ordering::SeqCst,
+                                                Ordering::SeqCst,
+                                            )
+                                            .is_ok()
+                                    {
+                                        Some(Arc::clone(&g.lease_poll_in_flight))
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+                                (retry_flush, do_refresh, peer_flag, None)
+                            } else {
+                                let active_recently = g
+                                    .last_write_at
+                                    .map(|t| t.elapsed() < Duration::from_secs(5))
+                                    .unwrap_or(false);
+                                let max_poll_ms =
+                                    ((g.write_lease_ttl_ms.max(400) as u64) / 4).clamp(100, 800);
+                                let poll_interval = if active_recently {
+                                    Duration::from_millis(max_poll_ms.min(200))
+                                } else {
+                                    Duration::from_millis(max_poll_ms)
+                                };
+                                let due = g
+                                    .last_lease_poll
+                                    .map(|t| t.elapsed() >= poll_interval)
+                                    .unwrap_or(true);
+                                let poll_flag = if due
+                                    && g.lease_poll_in_flight
+                                        .compare_exchange(
+                                            false,
+                                            true,
+                                            Ordering::SeqCst,
+                                            Ordering::SeqCst,
+                                        )
+                                        .is_ok()
+                                {
+                                    g.last_lease_poll = Some(Instant::now());
+                                    Some(Arc::clone(&g.lease_poll_in_flight))
+                                } else {
+                                    None
+                                };
+                                (retry_flush, false, None, poll_flag)
+                            }
+                        }
+                    };
+                    if needs_retry_flush {
+                        enqueue_global_flush(&arc);
+                    }
+                    if standby_refresh {
+                        spawn_background_catch_up(Arc::clone(&arc));
+                    }
+                    if let Some(flag) = standby_peer_probe {
+                        enqueue_global_bg_task(GlobalBgTask::StandbyPeerProbe(
+                            Arc::clone(&arc),
+                            flag,
+                        ));
+                    }
+                    if let Some(flag) = lease_poll_flag {
+                        enqueue_global_bg_task(GlobalBgTask::LeasePoll(arc, flag));
+                    }
+                }
+            });
+    });
+}
+
 fn track_open_db(
     inner: &Arc<Mutex<DbInner>>,
     sync_mode: SyncMode,
@@ -3913,150 +4473,13 @@ fn track_open_db(
         ATEXIT_INIT.call_once(|| unsafe {
             let _ = atexit(atexit_flush_cb);
         });
+        ensure_global_scheduler_started();
     }
     if sync_mode == SyncMode::Batched && flush_interval_ms > 0 {
-        let weak = Arc::downgrade(inner);
-        let notify = Arc::clone(&inner.lock().flush_notify);
-        let paused_bg = Arc::clone(&inner.lock().paused_bg);
-        let interval = Duration::from_millis(flush_interval_ms);
-        let _ = std::thread::Builder::new()
-            .name("s3ltx-flusher".into())
-            .spawn(move || {
-                let mut seen_epoch = 0u64;
-                loop {
-                    {
-                        let mut ep = notify.0.lock();
-                        while *ep == seen_epoch {
-                            if notify.1.wait_for(&mut ep, interval).timed_out() {
-                                break;
-                            }
-                        }
-                        seen_epoch = *ep;
-                    }
-                    let Some(arc) = weak.upgrade() else {
-                        break;
-                    };
-                    if paused_bg.load(Ordering::SeqCst) {
-                        std::thread::sleep(Duration::from_millis(20));
-                        continue;
-                    }
-                    // Pipelined drain: immediately coalesce any commits that arrived during PUT #1
-                    // into PUT #2 with zero sleep lag!
-                    loop {
-                        if paused_bg.load(Ordering::SeqCst) || !arc.lock().has_staged() {
-                            break;
-                        }
-                        match flush_staged_unlocked(&arc) {
-                            Ok(true) => continue,
-                            Ok(false) => break,
-                            Err(e) => {
-                                let prefix = arc.lock().prefix.clone();
-                                warn!(%prefix, error = %e, "background s3ltx flush error");
-                                break;
-                            }
-                        }
-                    }
-                }
-            });
+        ensure_global_flush_workers_started();
     }
-
     if write_lease_enabled {
-        let weak = Arc::downgrade(inner);
-        let paused_bg = Arc::clone(&inner.lock().paused_bg);
-        let _ = std::thread::Builder::new()
-            .name("s3ltx-lease".into())
-            .spawn(move || {
-                let mut last_poll = Instant::now() - Duration::from_secs(10);
-                loop {
-                    let sleep_ms = weak
-                        .upgrade()
-                        .map(|a| {
-                            let ms = a.lock().refresh_interval_ms;
-                            if ms > 0 { ms.clamp(20, 120) } else { 120 }
-                        })
-                        .unwrap_or(120);
-                    std::thread::sleep(Duration::from_millis(sleep_ms));
-                    let Some(arc) = weak.upgrade() else {
-                        break;
-                    };
-                    if paused_bg.load(Ordering::SeqCst) {
-                        continue;
-                    }
-                    let (held, active_recently, standby_refresh) = {
-                        let mut g = arc.lock();
-                        let held = g.lease_held_until.is_some();
-                        let active = g
-                            .last_write_at
-                            .map(|t| t.elapsed() < Duration::from_secs(5))
-                            .unwrap_or(false);
-                        // Proactive non-blocking refresh for standby/overlapping containers that
-                        // do NOT hold the write lease: catches remote DDL (`ALTER TABLE`) & writes
-                        // BEFORE a query arrives, with ZERO overhead on the active writer!
-                        let standby_refresh = if !held
-                            && g.auto_refresh_on_lock
-                            && g.refresh_interval_ms > 0
-                            && g.pin_txid.is_none()
-                            && !g.has_staged()
-                            && g.flushing_pages.is_empty()
-                        {
-                            let due = g
-                                .last_refresh
-                                .map(|t| t.elapsed() >= Duration::from_millis(g.refresh_interval_ms))
-                                .unwrap_or(true);
-                            if due {
-                                g.last_refresh = Some(Instant::now());
-                                true
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        };
-                        (held, active, standby_refresh)
-                    };
-                    if standby_refresh {
-                        spawn_background_catch_up(Arc::clone(&arc));
-                        // Refresh cached `known_owner_addr` for write-forwarding when running
-                        // in a multi-replica cluster (`advertise_addr` configured).
-                        let peer_probe = {
-                            let g = arc.lock();
-                            if g.advertise_addr.is_some() {
-                                Some((Arc::clone(&g.s3), g.write_lock_key(), g.node_id.clone()))
-                            } else {
-                                None
-                            }
-                        };
-                        if let Some((s3_p, lock_key, my_id)) = peer_probe
-                            && let Ok(obj) = s3_p.get_object(&lock_key)
-                                && let Ok(rec) = serde_json::from_slice::<WriteLockRecord>(&obj.body) {
-                                    let now = Utc::now().timestamp_millis();
-                                    let mut g = arc.lock();
-                                    if !rec.owner.is_empty() && rec.owner != my_id && rec.expires_at_ms > now {
-                                        g.known_owner_id = Some(rec.owner);
-                                        g.known_owner_addr = rec.owner_addr;
-                                    } else if rec.owner.is_empty() || rec.expires_at_ms <= now {
-                                        g.known_owner_id = None;
-                                        g.known_owner_addr = None;
-                                    }
-                                }
-                    }
-                    if !held {
-                        continue;
-                    }
-                    let ttl_ms = arc.lock().write_lease_ttl_ms;
-                    let max_poll_ms = ((ttl_ms.max(400) as u64) / 4).clamp(100, 800);
-                    let poll_interval = if active_recently {
-                        Duration::from_millis(max_poll_ms.min(200))
-                    } else {
-                        Duration::from_millis(max_poll_ms)
-                    };
-                    if last_poll.elapsed() < poll_interval {
-                        continue;
-                    }
-                    last_poll = Instant::now();
-                    let _ = poll_write_lease_unlocked(&arc);
-                }
-            });
+        ensure_global_bg_workers_started();
     }
 }
 
@@ -4123,6 +4546,71 @@ pub fn flush_prefix(prefix: &str) -> Result<bool, VfsError> {
         }
     }
     Ok(flushed_any)
+}
+
+/// Flush staged write-back buffers for `prefix` (or all open DBs when `prefix` is `None`)
+/// **without** releasing distributed write leases, returning the highest committed `txid`.
+///
+/// Used on primary replicas when serving forwarded writes so the new LTX frame is already durable
+/// in S3/R2 before the forwarding replica triggers read-your-writes catch-up.
+pub fn flush_staged_prefix_or_all(prefix: Option<&str>) -> Result<u64, VfsError> {
+    let clean = prefix.map(|p| p.trim_matches('/'));
+    let arcs: Vec<Arc<Mutex<DbInner>>> = {
+        let mut list = open_dbs().lock();
+        list.retain(|w| w.strong_count() > 0);
+        list.iter()
+            .filter_map(|w| w.upgrade())
+            .filter(|a| match clean {
+                Some(c) => a.lock().prefix.trim_matches('/') == c,
+                None => true,
+            })
+            .collect()
+    };
+    let mut max_txid = 0u64;
+    for arc in arcs {
+        let needs_flush = {
+            let g = arc.lock();
+            g.has_staged() || !g.flushing_pages.is_empty()
+        };
+        if needs_flush {
+            let _ = drain_all_staged_unlocked(&arc, false)?;
+        }
+        let txid = arc.lock().current_txid;
+        if txid > max_txid {
+            max_txid = txid;
+        }
+    }
+    Ok(max_txid)
+}
+
+/// Synchronously catch up open read-replica DB(s) matching `prefix` (or all open DBs when `None`)
+/// from S3/R2 so immediately-following reads see freshly committed remote writes (read-your-writes
+/// after horizontal write forwarding!). Returns the highest `current_txid` observed.
+pub fn catch_up_prefix(prefix: Option<&str>) -> Result<u64, VfsError> {
+    let clean = prefix.map(|p| p.trim_matches('/'));
+    let arcs: Vec<Arc<Mutex<DbInner>>> = {
+        let mut list = open_dbs().lock();
+        list.retain(|w| w.strong_count() > 0);
+        list.iter()
+            .filter_map(|w| w.upgrade())
+            .filter(|a| match clean {
+                Some(c) => a.lock().prefix.trim_matches('/') == c,
+                None => true,
+            })
+            .collect()
+    };
+    let mut max_txid = 0u64;
+    for arc in arcs {
+        let mut g = arc.lock();
+        g.last_activity_at = Instant::now();
+        if g.pin_txid.is_none() && !g.has_staged() && g.flushing_pages.is_empty() {
+            let _ = g.catch_up_inner()?;
+        }
+        if g.current_txid > max_txid {
+            max_txid = g.current_txid;
+        }
+    }
+    Ok(max_txid)
 }
 
 /// Synchronously flush all staged AND in-flight write-back buffers AND release distributed write
@@ -4298,6 +4786,7 @@ impl S3SqliteDb {
             refresh_interval_ms: opts.refresh_interval_ms,
             last_refresh: None,
             sync_mode: opts.sync_mode,
+            flush_interval_ms: opts.flush_interval_ms,
             flush_max_pages: opts.flush_max_pages,
             compact_every_txids: opts.compact_every_txids,
             retain_txids: opts.retain_txids,
@@ -4315,7 +4804,8 @@ impl S3SqliteDb {
             ra_window: 1,
             compacting_in_flight: Arc::new(AtomicBool::new(false)),
             flush_gate: Arc::new(FlushGate::new()),
-            flush_notify: Arc::new((Mutex::new(0), Condvar::new())),
+            bg_flush_queued: Arc::new(AtomicBool::new(false)),
+            lease_poll_in_flight: Arc::new(AtomicBool::new(false)),
             refresh_in_flight: Arc::new(AtomicBool::new(false)),
             self_weak: Weak::new(),
             mutant_hooks: opts.mutant_hooks,
@@ -4353,6 +4843,8 @@ impl S3SqliteDb {
             lease_etag: None,
             lease_epoch: 0,
             last_write_at: None,
+            last_activity_at: Instant::now(),
+            last_lease_poll: None,
             paused_bg: Arc::new(AtomicBool::new(false)),
             pager_reset_gen: 0,
             pending_ambiguous_flush: None,
@@ -4630,6 +5122,7 @@ impl S3SqliteDb {
                 updated_at_ms: now_ms,
                 chunk_pages,
                 chunks: Vec::new(),
+                inline_chunk_b64: None,
             });
         }
         let total_chunks = cp.div_ceil(chunk_pages);
@@ -4675,6 +5168,7 @@ impl S3SqliteDb {
             updated_at_ms: now_ms,
             chunk_pages,
             chunks,
+            inline_chunk_b64: None,
         })
     }
 
@@ -5055,6 +5549,7 @@ unsafe extern "C" fn main_read(
     let state = unsafe { &*f.state };
     let out = unsafe { std::slice::from_raw_parts_mut(buf as *mut u8, i_amt as usize) };
     let mut g = state.inner.lock();
+    g.last_activity_at = Instant::now();
     let is_writer = g.writer_owner == Some(file_id);
 
     let page_size = g.page_size;
@@ -5074,12 +5569,60 @@ unsafe extern "C" fn main_read(
         let pgno = (cur / page_size as u64) as u32 + 1;
         let in_page = (cur % page_size as u64) as usize;
         let take = (avail - copied).min(page_size - in_page);
-        match g.read_page_for(pgno, is_writer) {
-            Ok(page) => {
-                out[copied..copied + take].copy_from_slice(&page[in_page..in_page + take]);
+        let page = match g.try_read_page_cached_or_plan(pgno, is_writer) {
+            PageLookup::Hit(page) => page,
+            PageLookup::Fetch(plan) => {
+                // Drop `state.inner.lock()` across the S3 HTTP Range GET + AES-GCM decryption so
+                // cold page faults on large DBs NEVER block concurrent warm readers or writers!
+                drop(g);
+                match plan.s3.get_range(&plan.loc.key, plan.loc.start, plan.batch_end) {
+                    Ok(bytes) => {
+                        let Ok(decoded) = decode_cold_page_batch(&plan, &bytes) else {
+                            return ffi::SQLITE_IOERR_READ;
+                        };
+                        g = state.inner.lock();
+                        let mut target_page = None;
+                        for (idx, (b_pgno, b_start, page)) in decoded.into_iter().enumerate() {
+                            let still_current = g
+                                .page_index
+                                .get(b_pgno)
+                                .map(|cur_loc| cur_loc.key == plan.loc.key && cur_loc.start == b_start)
+                                .unwrap_or(false);
+                            if idx == 0 {
+                                target_page = Some((still_current, page));
+                            } else if still_current {
+                                g.cache.insert(b_pgno, page);
+                            }
+                        }
+                        if let Some((still_current, page)) = target_page {
+                            let overridden = (is_writer && g.dirty_pages.contains_key(pgno))
+                                || g.staged_pages.contains_key(&pgno)
+                                || g.flushing_pages.contains_key(&pgno);
+                            if still_current && !overridden {
+                                // Insert requested page LAST so read-ahead never evicts it from tiny L1.
+                                g.cache.insert(pgno, page.clone());
+                                page
+                            } else {
+                                // A concurrent refresh/write superseded this page while off-lock; re-read!
+                                continue;
+                            }
+                        } else {
+                            continue;
+                        }
+                    }
+                    Err(S3Error::NotFound(_)) => {
+                        // Rare concurrent compaction GC 404: re-acquire lock and recover via manifest.
+                        g = state.inner.lock();
+                        match g.read_page_for(pgno, is_writer) {
+                            Ok(page) => page,
+                            Err(_) => return ffi::SQLITE_IOERR_READ,
+                        }
+                    }
+                    Err(_) => return ffi::SQLITE_IOERR_READ,
+                }
             }
-            Err(_) => return ffi::SQLITE_IOERR_READ,
-        }
+        };
+        out[copied..copied + take].copy_from_slice(&page[in_page..in_page + take]);
         copied += take;
     }
 
@@ -5241,6 +5784,7 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
     if prev == ffi::SQLITE_LOCK_NONE && e_lock >= ffi::SQLITE_LOCK_SHARED {
         let (bg_refresh_arc, snap_commits, snap_txid) = {
             let mut g = state.inner.lock();
+            g.last_activity_at = Instant::now();
             let force_fence_catchup = g.fenced
                 && ((g.sync_mode == SyncMode::Strict && g.auto_refresh_on_lock)
                     || g.write_lease_enabled);
@@ -5811,14 +6355,44 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         });
     let share_pool = (sync_mode == SyncMode::Batched || shared_strict)
         && params.get("isolated").map(|v| v != "1").unwrap_or(true);
-    if share_pool
-        && let Some(existing) = shared_batched()
-            .read()
-            .get(&shared_key)
-            .and_then(|w| w.upgrade())
-        {
-            return Ok(S3DbState { inner: existing });
+    let _open_flight_guard = if share_pool {
+        loop {
+            if let Some(existing) = shared_batched()
+                .read()
+                .get(&shared_key)
+                .and_then(|w| w.upgrade())
+            {
+                return Ok(S3DbState { inner: existing });
+            }
+            let maybe_wait = {
+                let mut map = open_in_flight().lock();
+                // Double-check after acquiring singleflight lock to eliminate race between
+                // `shared_batched().insert()` and `open_in_flight().remove()`.
+                if let Some(existing) = shared_batched()
+                    .read()
+                    .get(&shared_key)
+                    .and_then(|w| w.upgrade())
+                {
+                    return Ok(S3DbState { inner: existing });
+                }
+                if let Some(existing_flight) = map.get(&shared_key).cloned() {
+                    Some(existing_flight)
+                } else {
+                    let flight = Arc::new(OpenFlight::new());
+                    map.insert(shared_key.clone(), Arc::clone(&flight));
+                    break Some(OpenFlightGuard {
+                        key: shared_key.clone(),
+                        flight,
+                    });
+                }
+            };
+            if let Some(flight) = maybe_wait {
+                flight.wait();
+            }
         }
+    } else {
+        None
+    };
 
     let s3_bucket = s3_cfg.bucket.clone();
     let client = Arc::new(BlockingS3Client::new(s3_cfg)?);
@@ -5974,6 +6548,7 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         refresh_interval_ms,
         last_refresh: None,
         sync_mode,
+        flush_interval_ms,
         flush_max_pages,
         compact_every_txids,
         retain_txids,
@@ -5991,7 +6566,8 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         ra_window: 1,
         compacting_in_flight: Arc::new(AtomicBool::new(false)),
         flush_gate: Arc::new(FlushGate::new()),
-        flush_notify: Arc::new((Mutex::new(0), Condvar::new())),
+        bg_flush_queued: Arc::new(AtomicBool::new(false)),
+        lease_poll_in_flight: Arc::new(AtomicBool::new(false)),
         refresh_in_flight: Arc::new(AtomicBool::new(false)),
         self_weak: Weak::new(),
         mutant_hooks: VfsMutantHooks::default(),
@@ -6025,6 +6601,8 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         lease_etag: None,
         lease_epoch: 0,
         last_write_at: None,
+        last_activity_at: Instant::now(),
+        last_lease_poll: None,
         paused_bg: Arc::new(AtomicBool::new(false)),
         pager_reset_gen: 0,
         pending_ambiguous_flush: None,
@@ -6036,21 +6614,6 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
             inner.load_initial_index()?;
         }
         Err(e) => return Err(e),
-    }
-
-    // Immediately discover active write-lease owner on open when multi-replica write-forwarding
-    // is configured (`advertise_addr`), so the very first mutating HTTP request forwards cleanly
-    // without waiting for the first background refresh tick!
-    if inner.advertise_addr.is_some() && inner.write_lease_enabled {
-        let lock_key = inner.write_lock_key();
-        if let Ok(obj) = inner.s3.get_object(&lock_key)
-            && let Ok(rec) = serde_json::from_slice::<WriteLockRecord>(&obj.body) {
-                let now = Utc::now().timestamp_millis();
-                if !rec.owner.is_empty() && rec.owner != inner.node_id && rec.expires_at_ms > now {
-                    inner.known_owner_id = Some(rec.owner);
-                    inner.known_owner_addr = rec.owner_addr;
-                }
-            }
     }
 
     // Open L2 DiskPageCache AFTER `load_initial_index()` so it uses the database's actual
@@ -7054,6 +7617,33 @@ mod tests {
         // Compact into chunked snapshot (`manifest.json` + 1 small chunk), then add 1 tail LTX!
         let report = writer.compact_and_gc().unwrap();
         assert_eq!(report.manifest.chunks.len(), 1);
+        assert!(
+            report.manifest.inline_chunk_b64.is_some(),
+            "small single-chunk compacted DB must embed inline_chunk_b64 in manifest.json for 1-RTT cold boots"
+        );
+
+        // First verify TRUE 1-RTT cold boot (no tail LTX): 0 Range GETs, 0 cold cache misses!
+        store.reset_metrics();
+        {
+            let mut r0_opts = S3VfsOptions::new("compacted-inline");
+            r0_opts.encryption_key = Some(key.clone());
+            r0_opts.tenant_key_id = Some("globex".into());
+            let r0 = S3SqliteDb::open_with_store(store.clone(), r0_opts).unwrap();
+            assert_eq!(
+                store.metrics_snapshot().range_requests,
+                0,
+                "compacted small DB with no tail LTX must boot in 1 Wave-1 RTT with ZERO Range GETs!"
+            );
+            let sum0: i64 = r0
+                .conn()
+                .query_row("SELECT SUM(score) FROM projects", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(sum0, 30);
+            assert_eq!(r0.stats().cache_misses, 0);
+            assert_eq!(store.metrics_snapshot().range_requests, 0);
+        }
+
+        // Now add 1 tail LTX after compaction and verify Wave 2 fetches ONLY the 1 tail LTX!
         writer
             .conn()
             .execute("INSERT INTO projects VALUES (3, 'three', 30)", [])
@@ -7061,7 +7651,7 @@ mod tests {
         drop(writer);
 
         // Also verify `s3_prefix_exists_and_prefetch` stashes the full `manifest.json` body so
-        // compacted tenant cold opens take only 2 RTTs total (0 Wave 1 RTTs inside open!).
+        // compacted tenant cold opens skip Wave 1 completely!
         assert!(
             s3_prefix_exists_and_prefetch(store.as_ref(), "test-bucket", "compacted-inline")
                 .unwrap()
@@ -7082,8 +7672,8 @@ mod tests {
         let reader = S3SqliteDb::open_with_store(store.clone(), reader_opts).unwrap();
         let boot_ranges = store.metrics_snapshot().range_requests;
         assert_eq!(
-            boot_ranges, 2,
-            "Wave 2 should fetch exactly 1 compacted chunk + 1 tail LTX in parallel"
+            boot_ranges, 1,
+            "Wave 2 should fetch ONLY the 1 tail LTX (compacted chunk came inline from manifest.json!)"
         );
 
         let sum: i64 = reader
@@ -7100,6 +7690,69 @@ mod tests {
             store.metrics_snapshot().range_requests,
             boot_ranges,
             "first SELECT on compacted small DB must incur 0 post-boot S3 Range GETs"
+        );
+    }
+
+    #[test]
+    fn shared_global_scheduler_and_read_your_writes_catch_up_prefix() {
+        let store = Arc::new(MemStore::default());
+        let prefix = format!("ryw-{}", uuid::Uuid::new_v4().simple());
+
+        let mut primary_opts = S3VfsOptions::new(&prefix);
+        primary_opts.sync_mode = SyncMode::Batched;
+        primary_opts.flush_interval_ms = 50;
+        let primary = S3SqliteDb::open_with_store(store.clone(), primary_opts).unwrap();
+        primary
+            .conn()
+            .execute_batch("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT); INSERT INTO items VALUES (1, 'init');")
+            .unwrap();
+        let tx1 = flush_staged_prefix_or_all(Some(&prefix)).unwrap();
+        assert!(tx1 >= 1);
+
+        let mut replica_opts = S3VfsOptions::new(&prefix);
+        replica_opts.sync_mode = SyncMode::Batched;
+        replica_opts.flush_interval_ms = 0;
+        replica_opts.refresh_interval_ms = 60_000; // long poll interval to prove immediate catch_up_prefix!
+        let replica = S3SqliteDb::open_with_store(store.clone(), replica_opts).unwrap();
+        let v1: String = replica
+            .conn()
+            .query_row("SELECT val FROM items WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v1, "init");
+
+        // Primary commits a batched write (instant local commit) and flushes for forwarded-write RYW.
+        primary
+            .conn()
+            .execute("INSERT INTO items VALUES (2, 'fresh-from-primary')", [])
+            .unwrap();
+        let tx2 = flush_staged_prefix_or_all(Some(&prefix)).unwrap();
+        assert!(tx2 > tx1);
+
+        // Replica calls `catch_up_prefix` right after forwarded write returns -> sees row immediately!
+        let seen_tx = catch_up_prefix(Some(&prefix)).unwrap();
+        assert!(seen_tx >= tx2);
+        let v2: String = replica
+            .conn()
+            .query_row("SELECT val FROM items WHERE id = 2", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v2, "fresh-from-primary");
+
+        // Also verify background global scheduler flushes a batched write automatically without manual flush!
+        primary
+            .conn()
+            .execute("INSERT INTO items VALUES (3, 'auto-flushed')", [])
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if primary.stats().staged_commits == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            primary.stats().staged_commits,
+            0,
+            "shared global flusher pool must drain staged batched writes automatically"
         );
     }
 }

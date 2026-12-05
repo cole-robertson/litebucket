@@ -104,6 +104,53 @@ pub extern "C" fn litebucket_flush_all() -> usize {
     litebucket_vfs::flush_all_open_dbs()
 }
 
+/// C-ABI export flushing staged writes for `prefix` (or all open DBs when `prefix` is NULL)
+/// **without** releasing distributed write leases. Returns the highest committed `txid` (`>= 0`)
+/// or `-1` on error.
+///
+/// # Safety
+/// If `prefix` is non-null, it must point to a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn litebucket_flush_staged(prefix: *const c_char) -> i64 {
+    let prefix_opt = if prefix.is_null() {
+        None
+    } else {
+        match unsafe { CStr::from_ptr(prefix) }.to_str() {
+            Ok(s) if !s.is_empty() => Some(s),
+            Ok(_) => None,
+            Err(_) => return -1,
+        }
+    };
+    match litebucket_vfs::flush_staged_prefix_or_all(prefix_opt) {
+        Ok(txid) => txid as i64,
+        Err(_) => -1,
+    }
+}
+
+/// C-ABI export synchronously catching up open read-replica DB(s) matching `prefix` (or all open
+/// DBs when `prefix` is NULL) from S3/R2 so immediately-following reads observe freshly committed
+/// writes (read-your-writes after horizontal write forwarding). Returns the highest `txid`
+/// observed (`>= 0`) or `-1` on error.
+///
+/// # Safety
+/// If `prefix` is non-null, it must point to a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn litebucket_catch_up_prefix(prefix: *const c_char) -> i64 {
+    let prefix_opt = if prefix.is_null() {
+        None
+    } else {
+        match unsafe { CStr::from_ptr(prefix) }.to_str() {
+            Ok(s) if !s.is_empty() => Some(s),
+            Ok(_) => None,
+            Err(_) => return -1,
+        }
+    };
+    match litebucket_vfs::catch_up_prefix(prefix_opt) {
+        Ok(txid) => txid as i64,
+        Err(_) => -1,
+    }
+}
+
 /// C-ABI export checking whether a LiteBucket database exists under `prefix` in S3/R2 (reusing
 /// the process-wide warm HTTP/TLS pool) and stashing `manifest.json` + `ltx/` listing for a
 /// zero-RTT handoff into the immediately-following SQLite open!
