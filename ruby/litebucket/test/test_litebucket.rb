@@ -243,4 +243,12 @@ class LiteBucketTest < Minitest::Test
       Object.send(:remove_const, :ActiveRecord) if Object.const_get(:ActiveRecord) == fake_ar
     end
   end
+
+  def test_tenant_exists_and_shred_tenant_validate_ids
+    assert_raises(ArgumentError) { LiteBucket.tenant_exists?("../escape") }
+    assert_raises(ArgumentError) { LiteBucket.shred_tenant?("../escape") } if LiteBucket.respond_to?(:shred_tenant?)
+    assert_raises(ArgumentError) { LiteBucket.shred_tenant!("../escape") }
+    assert_raises(ArgumentError) { LiteBucket.tenant_exists?("acme", template: "no-placeholder") }
+    assert_raises(ArgumentError) { LiteBucket.shred_tenant!("acme", template: "no-placeholder") }
+  end
 end

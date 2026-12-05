@@ -11,4 +11,5 @@ crate-type = ["cdylib"]
 cc = "1"
 
 [dependencies]
+litebucket-cas = { path = "../litebucket-cas" }
 litebucket-vfs = { path = "../litebucket-vfs" }

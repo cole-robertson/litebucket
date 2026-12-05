@@ -27,7 +27,7 @@ laravel::Application::configure()
         b.sync_mode(SyncMode::Batched)
             .disk_cache_mb(64)
             .write_lease(true)
-            .compact_every(32);
+            .compact_every(16);
     })
     .with_routing(...)
     .run();
@@ -41,7 +41,7 @@ laravel::Application::configure()
 | `write_lease(bool)` | `true` | Fenced single-writer lease in `write_lock.json`. Env: `LITEBUCKET_WRITE_LEASE`. |
 | `disk_cache_mb(usize)` | `64` | L2 NVMe CRC32C-verified page cache budget (`0` disables). Env: `LITEBUCKET_DISK_CACHE_MB`. |
 | `refresh_interval_ms(u64)` | `500` | Reader catch-up poll interval. Env: `LITEBUCKET_REFRESH_MS`. |
-| `compact_every(u64)` | `32` | Auto-compact LTX history into snapshot chunks every N txids (`0` disables). Env: `LITEBUCKET_COMPACT_EVERY`. |
+| `compact_every(u64)` | `16` | Auto-compact LTX history into snapshot chunks every N txids (`0` disables). Env: `LITEBUCKET_COMPACT_EVERY`. |
 | `shared_pool(bool)` | `true` | Share L1/L2 caches across pooled connections in one process. |
 | `default_vfs(bool)` | env (`LITEBUCKET_VFS`) | Force process-default VFS on/off. |
 | `write_forwarding(bool)` | env (`LITEBUCKET_ADVERTISE_ADDR`) | Enable/disable `WriteForwardingMiddleware`. |
@@ -133,7 +133,9 @@ Never pass custom `?prefix=` query parameters in `sqlite://` URLs (`sqlx-sqlite 
 
 ## 6. Runtime Helpers, Scaling & Metrics
 
-- `laravel_litebucket::flush_db().await?` / `flush_all_open_dbs()` — flush staged Batched commits to the bucket immediately.
+- `laravel_litebucket::with_durable_commit("tenants/acme/main", || async { ... }).await?` — run an async write and immediately flush staged frames for that prefix to S3/R2 (RPO = 0) while keeping the active write lease hot in RAM (skips flushing if the closure returns `Err`).
+- `laravel_litebucket::flush_prefix("tenants/acme/main")` / `flush_staged_dbs()` — request-boundary flush of staged Batched commits **without** releasing active write leases (keeps steady-state writes at 1 RTT / sub-ms).
+- `laravel_litebucket::flush_all_open_dbs()` — graceful shutdown / `SIGTERM` handoff: flushes all staged commits **and** releases distributed `write_lock.json` leases immediately. (Avoid calling this inside HTTP request handlers!)
 - `laravel_litebucket::with_retry(3, || async { ... }).await?` — retry transient `SQLITE_BUSY` / HTTP `412` contention in Strict mode.
 - `LITEBUCKET_ADVERTISE_ADDR=http://10.0.1.42:8080` — enables automatic `WriteForwardingMiddleware` (reads run locally; writes forward over private LAN to the lease owner).
 - `laravel_litebucket::metrics_prometheus()` — Prometheus exposition text; `all_open_dbs_stats()` — structured stats per open DB.

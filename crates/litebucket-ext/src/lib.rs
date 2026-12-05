@@ -103,3 +103,63 @@ pub unsafe extern "C" fn litebucket_prometheus_metrics(
 pub extern "C" fn litebucket_flush_all() -> usize {
     litebucket_vfs::flush_all_open_dbs()
 }
+
+/// C-ABI export checking whether a LiteBucket database exists under `prefix` in S3/R2 (reusing
+/// the process-wide warm HTTP/TLS pool) and stashing `manifest.json` + `ltx/` listing for a
+/// zero-RTT handoff into the immediately-following SQLite open!
+///
+/// Returns `1` if the prefix exists, `0` if not found, or `-1` on invalid input / S3 error.
+///
+/// # Safety
+/// `prefix` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn litebucket_prefix_exists(prefix: *const c_char) -> c_int {
+    if prefix.is_null() {
+        return -1;
+    }
+    let Ok(prefix_str) = unsafe { CStr::from_ptr(prefix) }.to_str() else {
+        return -1;
+    };
+    let Ok(cfg) = litebucket_cas::S3Config::from_env() else {
+        return -1;
+    };
+    let bucket = cfg.bucket.clone();
+    let Ok(client) = litebucket_cas::BlockingS3Client::new(cfg) else {
+        return -1;
+    };
+    match litebucket_vfs::s3_prefix_exists_and_prefetch(&client, &bucket, prefix_str) {
+        Ok(true) => 1,
+        Ok(false) => 0,
+        Err(_) => -1,
+    }
+}
+
+/// C-ABI export permanently shredding every LTX, snapshot, manifest, and lease object under
+/// `prefix` in S3/R2 (GDPR tenant offboarding).
+///
+/// Returns the number of deleted objects (`>= 0`) when all objects are removed, or `-1` on
+/// invalid input / S3 error / incomplete deletion.
+///
+/// # Safety
+/// `prefix` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn litebucket_shred_prefix(prefix: *const c_char) -> isize {
+    if prefix.is_null() {
+        return -1;
+    }
+    let Ok(prefix_str) = unsafe { CStr::from_ptr(prefix) }.to_str() else {
+        return -1;
+    };
+    let Ok(cfg) = litebucket_cas::S3Config::from_env() else {
+        return -1;
+    };
+    let Ok(client) = litebucket_cas::BlockingS3Client::new(cfg) else {
+        return -1;
+    };
+    let store: std::sync::Arc<dyn litebucket_cas::BlockingObjectStore> =
+        std::sync::Arc::new(client);
+    match litebucket_vfs::shred_prefix_with_store(store, prefix_str) {
+        Ok(rep) if rep.remaining_objects == 0 => rep.deleted_objects as isize,
+        _ => -1,
+    }
+}

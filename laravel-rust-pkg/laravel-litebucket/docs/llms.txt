@@ -7,7 +7,8 @@
 - Docs: https://litebucket.dev
 - Full LLM reference: https://litebucket.dev/llms-full.txt
 - GitHub: https://github.com/cole-robertson/litebucket
-- Live R2 Demo: https://demo.litebucket.dev
+- Live R2 Demo (Laravel for Rust): https://demo.litebucket.dev (source: https://github.com/cole-robertson/litebucket-laravel-demo)
+- Live R2 Demo (Ruby on Rails 8): https://litebucket-rails-demo-production-4vmbpk.laravel.cloud (source: https://github.com/cole-robertson/litebucket-rails-demo)
 - Agent Skill: `npx skills@latest add cole-robertson/litebucket --skill laravel-litebucket`
 
 ## Quick Install

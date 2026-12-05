@@ -259,7 +259,7 @@ struct WriteLockRecord {
 
 struct PrefetchedPrefixList {
     fetched_at: Instant,
-    has_manifest: bool,
+    manifest_obj: Option<litebucket_cas::ObjectData>,
     ltx_objects: Vec<litebucket_cas::ListedObject>,
 }
 
@@ -271,9 +271,11 @@ fn prefetched_lists() -> &'static parking_lot::Mutex<HashMap<(String, String), P
 
 const PREFETCH_LIST_TTL: Duration = Duration::from_secs(3);
 
-/// Check whether any objects exist under `prefix` in S3/R2 and stash the discovered `ltx/` listing
-/// and `manifest.json` presence for a single-use 3-second handoff into the immediately-following
-/// `load_initial_index()` call (eliminating a full Wave 1 `LIST` + 404 `manifest.json` RTT!).
+/// Check whether a LiteBucket database exists under `prefix` in S3/R2 by fetching
+/// `{prefix}/manifest.json` and listing `{prefix}/ltx/` in parallel (1 RTT total, skipping
+/// `snapshots/` and `write_lock.json`), and stash both results for a single-use 3-second handoff
+/// into the immediately-following `load_initial_index()` call (eliminating ALL Wave 1 RTTs for
+/// both uncompacted and compacted databases!).
 pub fn s3_prefix_exists_and_prefetch(
     store: &dyn BlockingObjectStore,
     bucket: &str,
@@ -284,22 +286,38 @@ pub fn s3_prefix_exists_and_prefetch(
         return Ok(false);
     }
     let prefix_slash = format!("{trimmed}/");
-    let objs = store.list_prefix(&prefix_slash)?;
-    if objs.is_empty() {
+    let manifest_key = format!("{prefix_slash}manifest.json");
+    let ltx_prefix = format!("{prefix_slash}ltx/");
+
+    let (manifest_res, list_res) = if store.supports_parallel_io() {
+        std::thread::scope(|s| {
+            let h_manifest = s.spawn(|| store.get_object(&manifest_key));
+            let h_list = s.spawn(|| store.list_prefix(&ltx_prefix));
+            (
+                h_manifest.join().expect("prefetch manifest thread panicked"),
+                h_list.join().expect("prefetch list thread panicked"),
+            )
+        })
+    } else {
+        let m = store.get_object(&manifest_key);
+        let l = match &m {
+            Ok(_) | Err(S3Error::NotFound(_)) => store.list_prefix(&ltx_prefix),
+            Err(_) => Ok(Vec::new()),
+        };
+        (m, l)
+    };
+
+    let manifest_obj = match manifest_res {
+        Ok(obj) => Some(obj),
+        Err(S3Error::NotFound(_)) => None,
+        Err(e) => return Err(VfsError::S3(e)),
+    };
+    let ltx_objects = list_res?;
+    if manifest_obj.is_none() && ltx_objects.is_empty() {
         return Ok(false);
     }
+
     if !bucket.is_empty() {
-        let manifest_key = format!("{prefix_slash}manifest.json");
-        let ltx_prefix = format!("{prefix_slash}ltx/");
-        let mut has_manifest = false;
-        let mut ltx_objects = Vec::new();
-        for o in objs {
-            if o.key == manifest_key {
-                has_manifest = true;
-            } else if o.key.starts_with(&ltx_prefix) {
-                ltx_objects.push(o);
-            }
-        }
         let now = Instant::now();
         let mut map = prefetched_lists().lock();
         if map.len() >= 128 {
@@ -312,7 +330,7 @@ pub fn s3_prefix_exists_and_prefetch(
             (bucket.to_string(), prefix_slash),
             PrefetchedPrefixList {
                 fetched_at: now,
-                has_manifest,
+                manifest_obj,
                 ltx_objects,
             },
         );
@@ -331,10 +349,12 @@ pub fn invalidate_prefetched_prefix(prefix: &str) {
     map.retain(|(_, p), _| p != &prefix_slash);
 }
 
-fn take_prefetched_list(
-    bucket: &str,
-    prefix_slash: &str,
-) -> Option<(bool, Vec<litebucket_cas::ListedObject>)> {
+type PrefetchedWave1 = (
+    Option<litebucket_cas::ObjectData>,
+    Vec<litebucket_cas::ListedObject>,
+);
+
+fn take_prefetched_list(bucket: &str, prefix_slash: &str) -> Option<PrefetchedWave1> {
     if bucket.is_empty() {
         return None;
     }
@@ -342,7 +362,7 @@ fn take_prefetched_list(
         .lock()
         .remove(&(bucket.to_string(), prefix_slash.to_string()))?;
     if entry.fetched_at.elapsed() < PREFETCH_LIST_TTL {
-        Some((entry.has_manifest, entry.ltx_objects))
+        Some((entry.manifest_obj, entry.ltx_objects))
     } else {
         None
     }
@@ -541,14 +561,16 @@ impl DbInner {
         let ltx_prefix = self.ltx_prefix();
         let prefix_slash = self.prefix_slash();
 
-        // Wave 1: reuse fresh `s3_prefix_exists_and_prefetch` listing when available (0 RTTs when
-        // no manifest exists!), otherwise fetch manifest.json and list ltx/ in parallel.
+        // Wave 1: reuse fresh `s3_prefix_exists_and_prefetch` manifest + ltx listing when
+        // available (0 RTTs for BOTH uncompacted and compacted databases!), otherwise fetch
+        // manifest.json and list ltx/ in parallel.
         let (manifest_res, list_res) =
-            if let Some((has_manifest, prefetched_ltx)) = take_prefetched_list(&self.s3_bucket, &prefix_slash) {
-                let m = if has_manifest {
-                    self.s3.get_object(&manifest_key)
-                } else {
-                    Err(S3Error::NotFound(manifest_key.clone()))
+            if let Some((manifest_obj, prefetched_ltx)) =
+                take_prefetched_list(&self.s3_bucket, &prefix_slash)
+            {
+                let m = match manifest_obj {
+                    Some(obj) => Ok(obj),
+                    None => Err(S3Error::NotFound(manifest_key.clone())),
                 };
                 (m, Ok(prefetched_ltx))
             } else if self.s3.supports_parallel_io() {
@@ -6872,9 +6894,9 @@ mod tests {
         // Simulate `laravel-tenanted` `check_exists` calling `s3_prefix_exists_and_prefetch`
         // right before opening the tenant DB (non-empty bucket isolates prefetch entries).
         assert!(s3_prefix_exists_and_prefetch(store.as_ref(), "test-bucket", "inline-warm").unwrap());
-        let (has_manifest, prefetched_ltx) =
+        let (manifest_obj, prefetched_ltx) =
             take_prefetched_list("test-bucket", "inline-warm/").expect("prefetched list must be stashed");
-        assert!(!has_manifest);
+        assert!(manifest_obj.is_none());
         assert_eq!(prefetched_ltx.len(), 3);
         // Single-use: a second take must return None.
         assert!(take_prefetched_list("test-bucket", "inline-warm/").is_none());
@@ -7037,6 +7059,21 @@ mod tests {
             .execute("INSERT INTO projects VALUES (3, 'three', 30)", [])
             .unwrap();
         drop(writer);
+
+        // Also verify `s3_prefix_exists_and_prefetch` stashes the full `manifest.json` body so
+        // compacted tenant cold opens take only 2 RTTs total (0 Wave 1 RTTs inside open!).
+        assert!(
+            s3_prefix_exists_and_prefetch(store.as_ref(), "test-bucket", "compacted-inline")
+                .unwrap()
+        );
+        let (prefetched_manifest, prefetched_ltx) =
+            take_prefetched_list("test-bucket", "compacted-inline/")
+                .expect("compacted prefetch must be stashed");
+        assert!(
+            prefetched_manifest.is_some(),
+            "s3_prefix_exists_and_prefetch must prefetch manifest.json body in parallel with ltx/ LIST"
+        );
+        assert!(!prefetched_ltx.is_empty());
 
         store.reset_metrics();
         let mut reader_opts = S3VfsOptions::new("compacted-inline");

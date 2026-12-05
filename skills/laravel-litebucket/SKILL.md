@@ -40,7 +40,8 @@ If the crate is not yet in `Cargo.toml`, fetch `https://litebucket.dev/llms.txt`
    - Relative offsets use `-10m`, `-2h`, `-7d` (NOT `"10m ago"`).
    - With clap CLI/Artisan flags, always write `--at=-10m` (with `=`) so clap does not parse `-10m` as a short flag.
 6. **Critical writes in Batched mode:**
-   - Call `laravel_litebucket::flush_db().await?;` after high-value writes (e.g., payments/signups) if you need immediate bucket durability before responding, or switch that DB to `SyncMode::Strict` / `database_url_strict(...)`.
+   - Wrap high-value writes (e.g., payments/signups/org creation) in `laravel_litebucket::with_durable_commit("tenants/acme/main", || async { ... }).await?` (or `laravel_litebucket::flush_prefix("...")` / `flush_staged_dbs()`) for immediate RPO = 0 bucket durability **without releasing the active write lease**.
+   - **NEVER call `flush_all_open_dbs()` inside HTTP handlers** — `flush_all_open_dbs()` is for graceful `SIGTERM` shutdown and releases `write_lock.json` on every open DB, forcing 2–4 extra S3 RTTs on the next write.
 7. **Strict multi-writer retries:**
    - Wrap contended writes in `laravel_litebucket::with_retry(3, || async { ... }).await?` to retry transient `SQLITE_BUSY` / HTTP `412` lease/CAS conflicts (non-transient errors like `UNIQUE constraint failed` are never retried).
 8. **Metrics & stats endpoints:**
@@ -98,7 +99,7 @@ laravel::Application::configure()
         b.sync_mode(SyncMode::Batched)
             .disk_cache_mb(64)
             .write_lease(true)
-            .compact_every(32);
+            .compact_every(16);
     })
     .with_routing(...)
     .run();
