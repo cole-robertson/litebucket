@@ -7,7 +7,7 @@ class LiteBucketTest < Minitest::Test
   def test_database_uri_defaults_and_options
     uri = LiteBucket.database_uri("app/primary")
     assert_equal(
-      "file:app/primary?vfs=litebucket&sync=batched&flush_ms=100&write_lease=1&refresh_ms=500&disk_cache_mb=128&compact_every=64&retain_txids=32",
+      "file:app/primary?vfs=litebucket&sync=batched&flush_ms=100&write_lease=1&refresh_ms=500&disk_cache_mb=128&compact_every=16&retain_txids=32",
       uri
     )
 
@@ -185,5 +185,62 @@ class LiteBucketTest < Minitest::Test
     assert_raises(ArgumentError) { LiteBucket.sanitize_tenant_id("../other") }
     assert_raises(ArgumentError) { LiteBucket.sanitize_tenant_id("acme/prod") }
     assert_raises(ArgumentError) { LiteBucket.tenanted_database_uri("no-placeholder") }
+  end
+
+  def test_database_uri_from_env_and_compact_every_default
+    default_uri = LiteBucket.database_uri("app/primary")
+    assert_includes default_uri, "compact_every=16"
+
+    saved = %w[LITEBUCKET_BUCKET FILESYSTEM_BUCKET AWS_BUCKET S3_BUCKET LITEBUCKET_SYNC_MODE LITEBUCKET_COMPACT_EVERY].to_h { |k| [k, ENV[k]] }
+    begin
+      saved.each_key { |k| ENV.delete(k) }
+      refute LiteBucket.bucket_configured?
+      assert_equal "storage/production.sqlite3", LiteBucket.database_uri_from_env("app/primary")
+      assert_equal "storage/tenants/%{tenant}/main.sqlite3", LiteBucket.tenanted_database_uri_from_env
+
+      ENV["AWS_BUCKET"] = "my-r2-bucket"
+      ENV["LITEBUCKET_SYNC_MODE"] = "strict"
+      assert LiteBucket.bucket_configured?
+      uri = LiteBucket.database_uri_from_env("rails-demo/primary")
+      assert_includes uri, "file:rails-demo/primary?"
+      assert_includes uri, "sync=strict"
+      assert_includes uri, "compact_every=16"
+
+      t_uri = LiteBucket.tenanted_database_uri_from_env
+      assert_includes t_uri, "tenant_key_id=%{tenant}"
+    ensure
+      saved.each { |k, v| v.nil? ? ENV.delete(k) : ENV[k] = v }
+    end
+  end
+
+  def test_with_durable_commit_skips_flush_on_rollback
+    flushes = 0
+    fake_conn = Object.new
+    fake_conn.define_singleton_method(:execute) { |sql| flushes += 1 if sql.include?("litebucket_flush") }
+
+    fake_ar = Module.new
+    fake_ar.const_set(:Rollback, Class.new(StandardError))
+    fake_base = Object.new
+    fake_base.define_singleton_method(:connection) { fake_conn }
+    fake_base.define_singleton_method(:transaction) do |&blk|
+      blk.call
+    rescue fake_ar::Rollback
+      nil
+    end
+    fake_ar.const_set(:Base, fake_base)
+
+    Object.const_set(:ActiveRecord, fake_ar) unless defined?(ActiveRecord)
+    begin
+      # Rollback must NOT flush!
+      LiteBucket.with_durable_commit(fake_base) { raise fake_ar::Rollback }
+      assert_equal 0, flushes
+
+      # Committed block MUST flush once!
+      val = LiteBucket.with_durable_commit(fake_base) { :ok }
+      assert_equal :ok, val
+      assert_equal 1, flushes
+    ensure
+      Object.send(:remove_const, :ActiveRecord) if Object.const_get(:ActiveRecord) == fake_ar
+    end
   end
 end

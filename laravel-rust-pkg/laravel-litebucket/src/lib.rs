@@ -857,6 +857,29 @@ pub async fn flush_db() -> laravel::Result<()> {
     Ok(())
 }
 
+/// Execute an async write operation and immediately flush staged LiteBucket frames for `prefix`
+/// to S3/R2 before returning (without releasing the active distributed write lease!).
+///
+/// Gives `RPO = 0` durability on critical operations (checkout, billing, org creation) while
+/// keeping sub-millisecond `SyncMode::Batched` speed everywhere else. If `f` returns `Err`, no
+/// flush is performed.
+pub async fn with_durable_commit<T, F, Fut>(
+    prefix: impl Into<String>,
+    f: F,
+) -> laravel::Result<T>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = laravel::Result<T>>,
+{
+    let result = f().await?;
+    let target = prefix.into();
+    tokio::task::spawn_blocking(move || flush_prefix(&target))
+        .await
+        .map_err(|e| laravel::Error::msg(format!("litebucket flush task failed: {e}")))?
+        .map_err(|e| laravel::Error::msg(format!("litebucket durable flush failed: {e}")))?;
+    Ok(result)
+}
+
 /// Multi-writer optimistic concurrency helper for `SyncMode::Strict`:
 /// runs an async write closure and automatically catches up (`PRAGMA litebucket_catch_up`) and
 /// retries with brief backoff if another container won the S3 `If-None-Match: *` race

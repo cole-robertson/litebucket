@@ -28,7 +28,7 @@ http.workspace = true
 libc = "0.2"
 litebucket-cas = { version = "0.1.2", path = "../litebucket-cas" }
 litebucket-handoff = { version = "0.1.1", path = "../litebucket-handoff" }
-litebucket-vfs = { version = "0.1.4", path = "../litebucket-vfs" }
+litebucket-vfs = { version = "0.1.5", path = "../litebucket-vfs" }
 reqwest.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

@@ -122,7 +122,7 @@ module LiteBucket
       disk_cache_mb: 128,
       disk_cache_dir: nil,
       disk_cache_persistent: false,
-      compact_every: 64,
+      compact_every: 16,
       retain_txids: 32,
       retain_hours: nil,
       readahead: nil,
@@ -173,6 +173,61 @@ module LiteBucket
       opts = opts.dup
       opts[:tenant_key_id] = "%{tenant}" if per_tenant_key && !opts.key?(:tenant_key_id)
       database_uri(template, **opts)
+    end
+
+    # Return true when an S3/R2/Laravel Cloud Object Storage bucket env var is configured.
+    def bucket_configured?
+      %w[LITEBUCKET_BUCKET FILESYSTEM_BUCKET AWS_BUCKET S3_BUCKET].any? do |key|
+        v = ENV[key]
+        v && !v.strip.empty?
+      end
+    end
+
+    # 1-line `config/database.yml` helper: returns a LiteBucket URI whenever bucket env vars are
+    # present (reading `LITEBUCKET_SYNC_MODE`, `LITEBUCKET_FLUSH_MS`, `LITEBUCKET_DISK_CACHE_MB`,
+    # `LITEBUCKET_COMPACT_EVERY`, `LITEBUCKET_RETAIN_TXIDS`, `LITEBUCKET_RETAIN_HOURS`), or falls
+    # back to a local SQLite path during build steps (`rails assets:precompile`) and local dev.
+    def database_uri_from_env(prefix = ENV.fetch("LITEBUCKET_PREFIX", "app/primary"), fallback: "storage/production.sqlite3", **opts)
+      return fallback unless bucket_configured?
+
+      merged = {
+        sync: ENV.fetch("LITEBUCKET_SYNC_MODE", "batched").to_sym,
+        flush_ms: ENV.fetch("LITEBUCKET_FLUSH_MS", "100").to_i,
+        disk_cache_mb: ENV.fetch("LITEBUCKET_DISK_CACHE_MB", "64").to_i,
+        compact_every: ENV.fetch("LITEBUCKET_COMPACT_EVERY", "16").to_i,
+        retain_txids: ENV.fetch("LITEBUCKET_RETAIN_TXIDS", "32").to_i
+      }
+      if ENV["LITEBUCKET_RETAIN_HOURS"] && !ENV["LITEBUCKET_RETAIN_HOURS"].strip.empty?
+        merged[:retain_hours] = ENV["LITEBUCKET_RETAIN_HOURS"].to_i
+      end
+      if %w[1 true yes].include?(ENV["LITEBUCKET_DISK_CACHE_PERSISTENT"].to_s.strip.downcase)
+        merged[:disk_cache_persistent] = true
+      end
+      database_uri(prefix, **merged.merge(opts))
+    end
+
+    # 1-line `activerecord-tenanted` helper that switches from local SQLite to LiteBucket R2/S3
+    # automatically whenever bucket env vars are present.
+    def tenanted_database_uri_from_env(
+      template = "tenants/%{tenant}/main",
+      fallback: "storage/tenants/%{tenant}/main.sqlite3",
+      per_tenant_key: true,
+      **opts
+    )
+      return fallback unless bucket_configured?
+
+      opts = opts.dup
+      opts[:tenant_key_id] = "%{tenant}" if per_tenant_key && !opts.key?(:tenant_key_id)
+      database_uri_from_env(template, fallback: fallback, **opts)
+    end
+
+    # Safe hook for clustered Puma (`before_fork { LiteBucket.before_fork! }`):
+    # flushes all staged writes, releases distributed write leases, and disconnects ActiveRecord
+    # pools BEFORE `fork()` so child workers never inherit stale handles or dead background threads.
+    def before_fork!
+      flushed = flush_all!
+      ActiveRecord::Base.connection_handler.clear_all_connections!(:all) if defined?(ActiveRecord::Base)
+      flushed
     end
 
     # Force an immediate S3/R2 durability barrier (`PRAGMA litebucket_flush`) on the given connection.
@@ -251,11 +306,17 @@ module LiteBucket
 
     # Execute a block inside a transaction and immediately flush to S3/R2 before returning
     # (gives RPO = 0 on critical operations like checkout/billing while keeping batched speed everywhere else!).
+    # Skips the R2 flush automatically if the transaction rolls back (e.g. `raise ActiveRecord::Rollback`).
     def with_durable_commit(model_or_connection = nil, &block)
       if defined?(ActiveRecord::Base) && (model_or_connection.nil? || model_or_connection.respond_to?(:transaction))
         target = model_or_connection || ActiveRecord::Base
-        result = target.transaction(&block)
-        flush!(target.connection)
+        committed = false
+        result = target.transaction do
+          val = block.call
+          committed = true
+          val
+        end
+        flush!(target.connection) if committed
         result
       else
         conn = model_or_connection || default_connection

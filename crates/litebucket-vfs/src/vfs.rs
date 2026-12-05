@@ -587,17 +587,39 @@ impl DbInner {
         let base_txid = usable_manifest.as_ref().map(|m| m.snapshot_txid).unwrap_or(0);
         let mut items_to_fetch: Vec<(String, Option<u64>)> = Vec::new();
         let mut has_legacy_snapshot = false;
+        let mut has_inline_chunk = false;
         let mut inline_budget_used: u64 = 0;
         if let Some(ref m) = usable_manifest {
             if !m.chunks.is_empty() {
                 // Chunked O(1) manifest: zero extra S3 GETs to index millions of pages!
                 self.apply_chunk_manifest(m, true);
+                // For small compacted DBs (single chunk <= 128 KB), fetch that chunk inline in
+                // Wave 2 in parallel with any tail LTX frames so cold boot still warms L1 with
+                // 0 cold page-fault RTTs instead of regressing after compaction!
+                if m.chunks.len() == 1 {
+                    let c = &m.chunks[0];
+                    let slot_bytes = (m.page_size as u64)
+                        + if c.encrypted {
+                            AES_GCM_OVERHEAD as u64
+                        } else {
+                            0
+                        };
+                    let chunk_bytes = c
+                        .data_offset
+                        .saturating_add((c.page_count as u64).saturating_mul(slot_bytes));
+                    if chunk_bytes > 0 && chunk_bytes <= INLINE_LTX_MAX_BYTES {
+                        inline_budget_used = inline_budget_used.saturating_add(chunk_bytes);
+                        items_to_fetch.push((c.key.clone(), Some(chunk_bytes)));
+                        has_inline_chunk = true;
+                    }
+                }
                 debug!(
                     prefix = %self.prefix,
                     snapshot_txid = m.snapshot_txid,
                     chunks = m.chunks.len(),
                     pages = m.commit_pages,
                     index_bytes = self.page_index.estimated_ram_bytes(),
+                    inline_chunk = has_inline_chunk,
                     "loaded chunked snapshot manifest in O(1) RAM"
                 );
             } else if !m.snapshot_key.is_empty() {
@@ -637,6 +659,16 @@ impl DbInner {
             let fetched = fetch_ltx_entries_batch(&self.s3, &items_to_fetch)?;
             for (idx, (hdr, pgnos, inline_body)) in fetched.into_iter().enumerate() {
                 let key = &items_to_fetch[idx].0;
+                if has_inline_chunk && idx == 0 {
+                    // Chunk is already indexed in O(1) RAM via `apply_chunk_manifest`; only stash
+                    // its fetched bytes for inline L1/L2 page warming below.
+                    let tag = hdr.payload_crc64 ^ (hdr.timestamp_ms as u64);
+                    self.object_tags.insert(Arc::from(key.as_str()), tag);
+                    if let Some(body) = inline_body {
+                        inline_bodies.insert(key.clone(), body);
+                    }
+                    continue;
+                }
                 if hdr.is_chunk_commit() {
                     let body = match inline_body {
                         Some(b) => b,
@@ -794,7 +826,7 @@ impl DbInner {
                     }
                 }
             }
-            if !inline_bodies.is_empty() {
+            if !inline_bodies.is_empty() && !self.mutant_hooks.skip_cache_invalidation {
                 let mut l2_guard = self.disk_cache.as_ref().map(|l2| l2.lock());
                 for pgno in touched_pages {
                     let Some(loc) = self.page_index.get(pgno) else {
@@ -2833,11 +2865,28 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         let mkey = g.manifest_key();
         let s3 = Arc::clone(&g.s3);
         let prefix = g.prefix.clone();
+        let lease_deadline = if g.write_lease_enabled {
+            g.lease_held_until
+        } else {
+            None
+        };
         drop(g);
 
         // Blocking network PUT runs WITHOUT holding DbInner's Mutex!
+        // When we hold a valid distributed write lease with >1s safety margin BOTH before and
+        // after the PUT completes (ruling out a mid-PUT SIGSTOP freeze), no competing node can
+        // have compacted past `next_txid`, so we skip the extra post-PUT `GET manifest.json` RTT.
         let verified_res: Result<(), VfsError> = match s3.put_if_none_match(&key, ltx_bytes) {
-            Ok(_) => DbInner::check_not_behind_compacted_snapshot(s3.as_ref(), &mkey, &key, next_txid),
+            Ok(_) => {
+                let lease_still_fresh = lease_deadline
+                    .map(|deadline| Instant::now() + Duration::from_millis(1_000) < deadline)
+                    .unwrap_or(false);
+                if lease_still_fresh {
+                    Ok(())
+                } else {
+                    DbInner::check_not_behind_compacted_snapshot(s3.as_ref(), &mkey, &key, next_txid)
+                }
+            }
             Err(S3Error::PreconditionFailed(_)) => Err(VfsError::Fenced),
             Err(e) => Err(VfsError::S3(e)),
         };
@@ -3095,7 +3144,7 @@ fn flush_staged_unlocked_impl(
         }
     }
 
-    let (s3, key, mkey, ltx_bytes, hdr, next_txid, new_commit_pages, prefix) = {
+    let (s3, key, mkey, ltx_bytes, hdr, next_txid, new_commit_pages, prefix, lease_deadline) = {
         let mut g = inner.lock();
         if !g.has_staged() {
             return Ok(false);
@@ -3127,6 +3176,11 @@ fn flush_staged_unlocked_impl(
         }
         let key = g.ltx_key(next_txid);
         let mkey = g.manifest_key();
+        let lease_deadline = if g.write_lease_enabled {
+            g.lease_held_until
+        } else {
+            None
+        };
         g.flushing_pages = std::mem::take(&mut g.staged_pages);
         g.flushing_commit_pages = g.staged_commit_pages.take();
         g.staged_commits = 0;
@@ -3139,11 +3193,21 @@ fn flush_staged_unlocked_impl(
             next_txid,
             new_commit_pages,
             g.prefix.clone(),
+            lease_deadline,
         )
     };
 
     let verified_res: Result<(), VfsError> = match s3.put_if_none_match(&key, ltx_bytes) {
-        Ok(_) => DbInner::check_not_behind_compacted_snapshot(s3.as_ref(), &mkey, &key, next_txid),
+        Ok(_) => {
+            let lease_still_fresh = lease_deadline
+                .map(|deadline| Instant::now() + Duration::from_millis(1_000) < deadline)
+                .unwrap_or(false);
+            if lease_still_fresh {
+                Ok(())
+            } else {
+                DbInner::check_not_behind_compacted_snapshot(s3.as_ref(), &mkey, &key, next_txid)
+            }
+        }
         Err(S3Error::PreconditionFailed(_)) => Err(VfsError::Fenced),
         Err(e) => Err(VfsError::S3(e)),
     };
@@ -6928,15 +6992,15 @@ mod tests {
         db.state.inner.lock().paused_bg.store(true, Ordering::Relaxed);
         std::thread::sleep(Duration::from_millis(20));
 
-        // Next write + flush_staged_dbs must perform ONLY 1 LTX PUT + 1 manifest zombie-fence GET
-        // (ZERO write_lock.json release/re-acquire GETs or PUTs!).
+        // Next write + flush_staged_dbs must perform ONLY 1 LTX PUT and 0 GETs
+        // (active write lease with >1s margin skips both write_lock.json AND redundant manifest GET!).
         store.reset_metrics();
         db.conn().execute("INSERT INTO t VALUES (2)", []).unwrap();
         assert!(flush_staged_dbs() >= 1);
         let m = store.metrics_snapshot();
         assert_eq!(
-            m.get_requests, 1,
-            "expected only 1 manifest zombie-fence GET and 0 write_lock.json GETs"
+            m.get_requests, 0,
+            "active fresh write lease must perform 0 GETs (no write_lock.json and no redundant manifest GET)"
         );
         assert_eq!(m.put_requests, 1, "expected only 1 LTX frame PUT, no lease thrashing");
         assert!(db.state.inner.lock().lease_held_until.is_some());
@@ -6946,6 +7010,59 @@ mod tests {
         assert!(
             db.state.inner.lock().lease_held_until.is_none(),
             "flush_all_open_dbs must release write lease for graceful shutdown handoff"
+        );
+    }
+
+    #[test]
+    fn cold_open_compacted_small_db_inline_warms_chunk_with_zero_misses() {
+        let store = Arc::new(MemStore::default());
+        let key = EncryptionKey::from_bytes([0x6Du8; 32]);
+
+        let mut writer_opts = S3VfsOptions::new("compacted-inline");
+        writer_opts.encryption_key = Some(key.clone());
+        writer_opts.tenant_key_id = Some("globex".into());
+        let writer = S3SqliteDb::open_with_store(store.clone(), writer_opts).unwrap();
+        writer
+            .conn()
+            .execute_batch(
+                "CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT, score INTEGER);
+                 INSERT INTO projects VALUES (1, 'one', 10), (2, 'two', 20);",
+            )
+            .unwrap();
+        // Compact into chunked snapshot (`manifest.json` + 1 small chunk), then add 1 tail LTX!
+        let report = writer.compact_and_gc().unwrap();
+        assert_eq!(report.manifest.chunks.len(), 1);
+        writer
+            .conn()
+            .execute("INSERT INTO projects VALUES (3, 'three', 30)", [])
+            .unwrap();
+        drop(writer);
+
+        store.reset_metrics();
+        let mut reader_opts = S3VfsOptions::new("compacted-inline");
+        reader_opts.encryption_key = Some(key);
+        reader_opts.tenant_key_id = Some("globex".into());
+        let reader = S3SqliteDb::open_with_store(store.clone(), reader_opts).unwrap();
+        let boot_ranges = store.metrics_snapshot().range_requests;
+        assert_eq!(
+            boot_ranges, 2,
+            "Wave 2 should fetch exactly 1 compacted chunk + 1 tail LTX in parallel"
+        );
+
+        let sum: i64 = reader
+            .conn()
+            .query_row("SELECT SUM(score) FROM projects", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(sum, 60);
+        assert_eq!(
+            reader.stats().cache_misses,
+            0,
+            "compacted small encrypted DB must warm L1 inline with 0 cold page misses"
+        );
+        assert_eq!(
+            store.metrics_snapshot().range_requests,
+            boot_ranges,
+            "first SELECT on compacted small DB must incur 0 post-boot S3 Range GETs"
         );
     }
 }
