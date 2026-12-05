@@ -41,6 +41,7 @@ pub struct SignedHeaders {
 
 /// Sign an S3 request with AWS Signature Version 4.
 /// `extra_headers` must be lowercase header names; they will be sorted and included in the signature.
+#[allow(clippy::too_many_arguments)]
 pub fn sign_request(
     method: &str,
     host: &str,

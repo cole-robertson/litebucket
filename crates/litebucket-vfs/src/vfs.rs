@@ -257,8 +257,103 @@ struct WriteLockRecord {
     owner_addr: Option<String>,
 }
 
+struct PrefetchedPrefixList {
+    fetched_at: Instant,
+    has_manifest: bool,
+    ltx_objects: Vec<litebucket_cas::ListedObject>,
+}
+
+fn prefetched_lists() -> &'static parking_lot::Mutex<HashMap<(String, String), PrefetchedPrefixList>> {
+    static CACHE: OnceLock<parking_lot::Mutex<HashMap<(String, String), PrefetchedPrefixList>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+}
+
+const PREFETCH_LIST_TTL: Duration = Duration::from_secs(3);
+
+/// Check whether any objects exist under `prefix` in S3/R2 and stash the discovered `ltx/` listing
+/// + `manifest.json` presence for a single-use 3-second handoff into the immediately-following
+/// `load_initial_index()` call (eliminating a full Wave 1 `LIST` + 404 `manifest.json` RTT!).
+pub fn s3_prefix_exists_and_prefetch(
+    store: &dyn BlockingObjectStore,
+    bucket: &str,
+    prefix: &str,
+) -> Result<bool, VfsError> {
+    let trimmed = prefix.trim_matches('/');
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    let prefix_slash = format!("{trimmed}/");
+    let objs = store.list_prefix(&prefix_slash)?;
+    if objs.is_empty() {
+        return Ok(false);
+    }
+    if !bucket.is_empty() {
+        let manifest_key = format!("{prefix_slash}manifest.json");
+        let ltx_prefix = format!("{prefix_slash}ltx/");
+        let mut has_manifest = false;
+        let mut ltx_objects = Vec::new();
+        for o in objs {
+            if o.key == manifest_key {
+                has_manifest = true;
+            } else if o.key.starts_with(&ltx_prefix) {
+                ltx_objects.push(o);
+            }
+        }
+        let now = Instant::now();
+        let mut map = prefetched_lists().lock();
+        if map.len() >= 128 {
+            map.retain(|_, v| now.saturating_duration_since(v.fetched_at) < PREFETCH_LIST_TTL);
+            if map.len() >= 128 {
+                map.clear();
+            }
+        }
+        map.insert(
+            (bucket.to_string(), prefix_slash),
+            PrefetchedPrefixList {
+                fetched_at: now,
+                has_manifest,
+                ltx_objects,
+            },
+        );
+    }
+    Ok(true)
+}
+
+/// Remove any stashed existence/list prefetch entries for `prefix` (called on tenant shred/delete).
+pub fn invalidate_prefetched_prefix(prefix: &str) {
+    let trimmed = prefix.trim_matches('/');
+    if trimmed.is_empty() {
+        return;
+    }
+    let prefix_slash = format!("{trimmed}/");
+    let mut map = prefetched_lists().lock();
+    map.retain(|(_, p), _| p != &prefix_slash);
+}
+
+fn take_prefetched_list(
+    bucket: &str,
+    prefix_slash: &str,
+) -> Option<(bool, Vec<litebucket_cas::ListedObject>)> {
+    if bucket.is_empty() {
+        return None;
+    }
+    let entry = prefetched_lists()
+        .lock()
+        .remove(&(bucket.to_string(), prefix_slash.to_string()))?;
+    if entry.fetched_at.elapsed() < PREFETCH_LIST_TTL {
+        Some((entry.has_manifest, entry.ltx_objects))
+    } else {
+        None
+    }
+}
+
+const INLINE_LTX_MAX_BYTES: u64 = 128 * 1024;
+const INLINE_LTX_TOTAL_BUDGET: u64 = 1024 * 1024;
+
 struct DbInner {
     s3: Arc<dyn BlockingObjectStore>,
+    s3_bucket: String,
     prefix: String,
     page_size: usize,
     pin_txid: Option<u64>,
@@ -444,29 +539,39 @@ impl DbInner {
 
         let manifest_key = self.manifest_key();
         let ltx_prefix = self.ltx_prefix();
+        let prefix_slash = self.prefix_slash();
 
-        // Wave 1: fetch manifest.json and list ltx/ (in parallel on real S3/R2!)
-        let (manifest_res, list_res) = if self.s3.supports_parallel_io() {
-            let s3_a = Arc::clone(&self.s3);
-            let s3_b = Arc::clone(&self.s3);
-            let mk = manifest_key.clone();
-            let lp = ltx_prefix.clone();
-            std::thread::scope(|s| {
-                let h_manifest = s.spawn(move || s3_a.get_object(&mk));
-                let h_list = s.spawn(move || s3_b.list_prefix(&lp));
-                (
-                    h_manifest.join().expect("manifest thread panicked"),
-                    h_list.join().expect("list thread panicked"),
-                )
-            })
-        } else {
-            let m = self.s3.get_object(&manifest_key);
-            let l = match &m {
-                Err(S3Error::NotFound(_)) | Ok(_) => self.s3.list_prefix(&ltx_prefix),
-                Err(_) => Ok(Vec::new()),
+        // Wave 1: reuse fresh `s3_prefix_exists_and_prefetch` listing when available (0 RTTs when
+        // no manifest exists!), otherwise fetch manifest.json and list ltx/ in parallel.
+        let (manifest_res, list_res) =
+            if let Some((has_manifest, prefetched_ltx)) = take_prefetched_list(&self.s3_bucket, &prefix_slash) {
+                let m = if has_manifest {
+                    self.s3.get_object(&manifest_key)
+                } else {
+                    Err(S3Error::NotFound(manifest_key.clone()))
+                };
+                (m, Ok(prefetched_ltx))
+            } else if self.s3.supports_parallel_io() {
+                let s3_a = Arc::clone(&self.s3);
+                let s3_b = Arc::clone(&self.s3);
+                let mk = manifest_key.clone();
+                let lp = ltx_prefix.clone();
+                std::thread::scope(|s| {
+                    let h_manifest = s.spawn(move || s3_a.get_object(&mk));
+                    let h_list = s.spawn(move || s3_b.list_prefix(&lp));
+                    (
+                        h_manifest.join().expect("manifest thread panicked"),
+                        h_list.join().expect("list thread panicked"),
+                    )
+                })
+            } else {
+                let m = self.s3.get_object(&manifest_key);
+                let l = match &m {
+                    Err(S3Error::NotFound(_)) | Ok(_) => self.s3.list_prefix(&ltx_prefix),
+                    Err(_) => Ok(Vec::new()),
+                };
+                (m, l)
             };
-            (m, l)
-        };
 
         let usable_manifest: Option<SnapshotManifest> = match manifest_res {
             Ok(obj) => serde_json::from_slice::<SnapshotManifest>(&obj.body)
@@ -480,8 +585,9 @@ impl DbInner {
         objects.sort_by(|a, b| a.key.cmp(&b.key));
 
         let base_txid = usable_manifest.as_ref().map(|m| m.snapshot_txid).unwrap_or(0);
-        let mut keys_to_fetch: Vec<String> = Vec::new();
+        let mut items_to_fetch: Vec<(String, Option<u64>)> = Vec::new();
         let mut has_legacy_snapshot = false;
+        let mut inline_budget_used: u64 = 0;
         if let Some(ref m) = usable_manifest {
             if !m.chunks.is_empty() {
                 // Chunked O(1) manifest: zero extra S3 GETs to index millions of pages!
@@ -495,7 +601,7 @@ impl DbInner {
                     "loaded chunked snapshot manifest in O(1) RAM"
                 );
             } else if !m.snapshot_key.is_empty() {
-                keys_to_fetch.push(m.snapshot_key.clone());
+                items_to_fetch.push((m.snapshot_key.clone(), None));
                 has_legacy_snapshot = true;
             }
         }
@@ -511,18 +617,33 @@ impl DbInner {
                     break;
                 }
             }
-            keys_to_fetch.push(obj.key);
+            let inline_sz = if obj.size > 0
+                && obj.size <= INLINE_LTX_MAX_BYTES
+                && inline_budget_used.saturating_add(obj.size) <= INLINE_LTX_TOTAL_BUDGET
+            {
+                inline_budget_used = inline_budget_used.saturating_add(obj.size);
+                Some(obj.size)
+            } else {
+                None
+            };
+            items_to_fetch.push((obj.key, inline_sz));
         }
 
-        // Wave 2: fetch legacy snapshot header (if any) + uncompacted LTX headers concurrently!
+        // Wave 2: fetch legacy snapshot header (if any) + uncompacted LTX entries concurrently.
+        // Small LTX deltas (<= 128 KB) are fetched in full in the exact same single Range GET so
+        // their live pages warm L1 immediately (0 cold page-fault RTTs on first query!).
         let mut saw_full_base = usable_manifest.is_some();
-        if !keys_to_fetch.is_empty() {
-            let fetched = fetch_ltx_headers_batch(&self.s3, &keys_to_fetch)?;
-            for (idx, (hdr, pgnos)) in fetched.into_iter().enumerate() {
-                let key = &keys_to_fetch[idx];
+        let mut inline_bodies: HashMap<String, bytes::Bytes> = HashMap::new();
+        if !items_to_fetch.is_empty() {
+            let fetched = fetch_ltx_entries_batch(&self.s3, &items_to_fetch)?;
+            for (idx, (hdr, pgnos, inline_body)) in fetched.into_iter().enumerate() {
+                let key = &items_to_fetch[idx].0;
                 if hdr.is_chunk_commit() {
-                    let obj = self.s3.get_object(key)?;
-                    let (_, json_bytes) = decode_chunk_commit_payload(&obj.body)?;
+                    let body = match inline_body {
+                        Some(b) => b,
+                        None => self.s3.get_object(key)?.body,
+                    };
+                    let (_, json_bytes) = decode_chunk_commit_payload(&body)?;
                     let m: SnapshotManifest = serde_json::from_slice(json_bytes).map_err(|e| {
                         VfsError::S3(S3Error::Config(format!("invalid chunk commit manifest: {e}")))
                     })?;
@@ -540,6 +661,9 @@ impl DbInner {
                         }
                     }
                     self.apply_index_to_map(key, &hdr, &pgnos);
+                    if let Some(body) = inline_body {
+                        inline_bodies.insert(key.clone(), body);
+                    }
                 }
                 if has_legacy_snapshot && idx == 0 {
                     self.last_compacted_txid = hdr.max_txid;
@@ -549,6 +673,33 @@ impl DbInner {
                         pages = pgnos.len(),
                         "loaded legacy snapshot index lazily"
                     );
+                }
+            }
+        }
+
+        // Pre-populate L1 cache from inline-fetched small LTX payloads so the first queries hit
+        // RAM directly instead of paying 2-3 serial WAN page-fault RTTs.
+        if !inline_bodies.is_empty() && self.commit_pages > 0 {
+            for pgno in 1..=self.commit_pages {
+                let Some(loc) = self.page_index.get(pgno) else {
+                    continue;
+                };
+                let Some(raw) = inline_bodies.get(loc.key.as_ref()) else {
+                    continue;
+                };
+                let start = loc.start as usize;
+                let end = loc.end as usize;
+                if end < raw.len() && start <= end {
+                    if let Ok(plain) = decode_stored_page(
+                        &raw[start..=end],
+                        self.page_size,
+                        &loc,
+                        pgno,
+                        self.encryption_key.as_ref(),
+                        self.allow_plaintext_read,
+                    ) {
+                        self.cache.insert(pgno, plain);
+                    }
                 }
             }
         }
@@ -581,9 +732,10 @@ impl DbInner {
             .list_prefix_after(&ltx_prefix, start_after.as_deref())?;
         objects.sort_by(|a, b| a.key.cmp(&b.key));
 
-        let mut keys: Vec<String> = Vec::new();
+        let mut items: Vec<(String, Option<u64>)> = Vec::new();
         let mut expected_next = self.current_txid + 1;
         let mut has_gap = false;
+        let mut inline_budget_used: u64 = 0;
         for obj in objects {
             let Some(txid) = parse_txid_from_key(&obj.key) else {
                 continue;
@@ -601,7 +753,16 @@ impl DbInner {
                 break;
             }
             expected_next = txid + 1;
-            keys.push(obj.key);
+            let inline_sz = if obj.size > 0
+                && obj.size <= INLINE_LTX_MAX_BYTES
+                && inline_budget_used.saturating_add(obj.size) <= INLINE_LTX_TOTAL_BUDGET
+            {
+                inline_budget_used = inline_budget_used.saturating_add(obj.size);
+                Some(obj.size)
+            } else {
+                None
+            };
+            items.push((obj.key, inline_sz));
         }
 
         if has_gap {
@@ -611,19 +772,59 @@ impl DbInner {
             return Ok(self.current_txid.saturating_sub(old_txid).max(1));
         }
 
-        let applied = keys.len() as u64;
-        if !keys.is_empty() {
-            let fetched = fetch_ltx_headers_batch(&self.s3, &keys)?;
-            for (key, (hdr, pgnos)) in keys.iter().zip(fetched.into_iter()) {
+        let applied = items.len() as u64;
+        if !items.is_empty() {
+            let fetched = fetch_ltx_entries_batch(&self.s3, &items)?;
+            let mut inline_bodies: HashMap<String, bytes::Bytes> = HashMap::new();
+            let mut touched_pages: HashSet<u32> = HashSet::new();
+            for ((key, _), (hdr, pgnos, inline_body)) in items.iter().zip(fetched.into_iter()) {
                 if hdr.is_chunk_commit() {
-                    let obj = self.s3.get_object(key)?;
-                    let (_, json_bytes) = decode_chunk_commit_payload(&obj.body)?;
+                    let body = match inline_body {
+                        Some(b) => b,
+                        None => self.s3.get_object(key)?.body,
+                    };
+                    let (_, json_bytes) = decode_chunk_commit_payload(&body)?;
                     let m: SnapshotManifest = serde_json::from_slice(json_bytes).map_err(|e| {
                         VfsError::S3(S3Error::Config(format!("invalid chunk commit manifest: {e}")))
                     })?;
                     self.apply_chunk_manifest(&m, false);
                 } else {
+                    if inline_body.is_some() {
+                        touched_pages.extend(pgnos.iter().copied());
+                    }
                     self.apply_index_to_map(key, &hdr, &pgnos);
+                    if let Some(body) = inline_body {
+                        inline_bodies.insert(key.clone(), body);
+                    }
+                }
+            }
+            if !inline_bodies.is_empty() {
+                let mut l2_guard = self.disk_cache.as_ref().map(|l2| l2.lock());
+                for pgno in touched_pages {
+                    let Some(loc) = self.page_index.get(pgno) else {
+                        continue;
+                    };
+                    let Some(raw) = inline_bodies.get(loc.key.as_ref()) else {
+                        continue;
+                    };
+                    let start = loc.start as usize;
+                    let end = loc.end as usize;
+                    if end < raw.len() && start <= end {
+                        if let Ok(plain) = decode_stored_page(
+                            &raw[start..=end],
+                            self.page_size,
+                            &loc,
+                            pgno,
+                            self.encryption_key.as_ref(),
+                            self.allow_plaintext_read,
+                        ) {
+                            if let Some(ref mut l2) = l2_guard {
+                                let l2_k = l2_tagged_key(&loc.key, &self.object_tags);
+                                l2.insert(&l2_k, loc.start, &plain);
+                            }
+                            self.cache.insert(pgno, plain);
+                        }
+                    }
                 }
             }
             self.fenced = false;
@@ -1317,6 +1518,73 @@ fn fetch_ltx_header_and_index_store(
     Ok((hdr, pgnos))
 }
 
+fn fetch_ltx_entry_store(
+    s3: &dyn BlockingObjectStore,
+    key: &str,
+    inline_size: Option<u64>,
+) -> Result<(LtxHeader, Vec<u32>, Option<bytes::Bytes>), VfsError> {
+    if let Some(sz) = inline_size {
+        if sz > 0 && sz <= INLINE_LTX_MAX_BYTES {
+            let chunk = s3.get_range(key, 0, sz - 1)?;
+            let hdr = LtxHeader::decode(&chunk)?;
+            let needed = LTX_HEADER_SIZE + hdr.index_byte_len();
+            if chunk.len() >= needed {
+                let pgnos = decode_index(&hdr, &chunk[LTX_HEADER_SIZE..needed])?;
+                return Ok((hdr, pgnos, Some(chunk)));
+            }
+        }
+    }
+    let (hdr, pgnos) = fetch_ltx_header_and_index_store(s3, key)?;
+    Ok((hdr, pgnos, None))
+}
+
+type FetchedLtxEntry = (LtxHeader, Vec<u32>, Option<bytes::Bytes>);
+
+fn fetch_ltx_entries_batch(
+    s3: &Arc<dyn BlockingObjectStore>,
+    items: &[(String, Option<u64>)],
+) -> Result<Vec<FetchedLtxEntry>, VfsError> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    if items.len() == 1 || !s3.supports_parallel_io() {
+        let mut out = Vec::with_capacity(items.len());
+        for (k, sz) in items {
+            out.push(fetch_ltx_entry_store(s3.as_ref(), k, *sz)?);
+        }
+        return Ok(out);
+    }
+
+    let workers = items.len().min(12);
+    let next_idx = AtomicUsize::new(0);
+    let slots: Vec<Mutex<Option<Result<FetchedLtxEntry, VfsError>>>> =
+        (0..items.len()).map(|_| Mutex::new(None)).collect();
+
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            let s3 = Arc::clone(s3);
+            let next_idx = &next_idx;
+            let slots = &slots;
+            s.spawn(move || loop {
+                let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                if i >= items.len() {
+                    break;
+                }
+                let (ref k, sz) = items[i];
+                let res = fetch_ltx_entry_store(s3.as_ref(), k, sz);
+                *slots[i].lock() = Some(res);
+            });
+        }
+    });
+
+    let mut out = Vec::with_capacity(items.len());
+    for slot in slots {
+        let res = slot.into_inner().expect("missing fetched LTX entry")?;
+        out.push(res);
+    }
+    Ok(out)
+}
+
 pub(crate) fn fetch_ltx_headers_batch_pub(
     s3: &Arc<dyn BlockingObjectStore>,
     keys: &[String],
@@ -1657,16 +1925,20 @@ fn spawn_l2_prefetcher(
     page_size: usize,
     prefetch_bytes: usize,
     encryption_key: Option<EncryptionKey>,
+    skip_pages: HashSet<u32>,
 ) {
     let logical_bytes = (commit_pages as usize).saturating_mul(page_size);
-    if commit_pages == 0 || prefetch_bytes == 0 || logical_bytes > prefetch_bytes {
+    if commit_pages == 0
+        || prefetch_bytes == 0
+        || logical_bytes > prefetch_bytes
+        || skip_pages.len() >= commit_pages as usize
+    {
         return;
     }
     let _ = std::thread::Builder::new()
         .name("s3ltx-prefetch".into())
         .spawn(move || {
-            let empty_skip = HashSet::new();
-            let runs = coalesce_page_runs_range(&index, 1, commit_pages, &empty_skip, page_size, 64);
+            let runs = coalesce_page_runs_range(&index, 1, commit_pages, &skip_pages, page_size, 64);
             for (key, start, end, sample_loc, slot_len, entries) in runs {
                 let Ok(bytes) = s3.get_range(&key, start, end) else {
                     break;
@@ -3702,6 +3974,71 @@ fn track_open_db(
     }
 }
 
+/// Synchronously flush all staged AND in-flight write-back buffers across every open `litebucket`
+/// database in this process **without** releasing distributed write leases.
+///
+/// Ideal for request-boundary read-your-writes durability in `SyncMode::Batched` (keeps write
+/// leases hot in RAM for 50 ns steady-state writes instead of paying 2-4 S3 RTTs per request to
+/// release and re-acquire `write_lock.json`). For graceful process shutdown / rolling-deploy
+/// handoff, use [`flush_all_open_dbs`] instead.
+pub fn flush_staged_dbs() -> usize {
+    let arcs: Vec<Arc<Mutex<DbInner>>> = {
+        let mut list = open_dbs().lock();
+        list.retain(|w| w.strong_count() > 0);
+        list.iter().filter_map(|w| w.upgrade()).collect()
+    };
+    let mut flushed = 0usize;
+    for arc in arcs {
+        let needs_flush = {
+            let g = arc.lock();
+            g.has_staged() || !g.flushing_pages.is_empty()
+        };
+        if !needs_flush {
+            continue;
+        }
+        match drain_all_staged_unlocked(&arc, false) {
+            Ok(true) => flushed += 1,
+            Ok(false) => {}
+            Err(e) => {
+                let prefix = arc.lock().prefix.clone();
+                warn!(%prefix, error = %e, "flush_staged_dbs error");
+            }
+        }
+    }
+    flushed
+}
+
+/// Synchronously flush staged AND in-flight write-back buffers for a single open `litebucket`
+/// database matching `prefix` **without** releasing its distributed write lease.
+///
+/// Returns `Ok(true)` if staged writes were flushed to S3/R2, or `Ok(false)` if no open DB
+/// matched or it had nothing staged.
+pub fn flush_prefix(prefix: &str) -> Result<bool, VfsError> {
+    let clean = prefix.trim_matches('/');
+    let arcs: Vec<Arc<Mutex<DbInner>>> = {
+        let mut list = open_dbs().lock();
+        list.retain(|w| w.strong_count() > 0);
+        list.iter()
+            .filter_map(|w| w.upgrade())
+            .filter(|a| a.lock().prefix.trim_matches('/') == clean)
+            .collect()
+    };
+    let mut flushed_any = false;
+    for arc in arcs {
+        let needs_flush = {
+            let g = arc.lock();
+            g.has_staged() || !g.flushing_pages.is_empty()
+        };
+        if !needs_flush {
+            continue;
+        }
+        if drain_all_staged_unlocked(&arc, false)? {
+            flushed_any = true;
+        }
+    }
+    Ok(flushed_any)
+}
+
 /// Synchronously flush all staged AND in-flight write-back buffers AND release distributed write
 /// leases across every open `litebucket` database in this process. Called automatically at process
 /// exit (`atexit`) and recommended in `SIGTERM` handlers so rolling deploys and hibernations hand
@@ -3869,6 +4206,7 @@ impl S3SqliteDb {
         };
         let mut inner = DbInner {
             s3: Arc::clone(&s3),
+            s3_bucket: String::new(),
             prefix: opts.prefix.clone(),
             page_size: DEFAULT_PAGE_SIZE,
             pin_txid: opts.pin_txid,
@@ -3974,6 +4312,19 @@ impl S3SqliteDb {
         inner.disk_cache = disk_cache.clone();
 
         if let Some(ref l2) = disk_cache {
+            let mut skip_pages = HashSet::new();
+            if inner.commit_pages > 0 && !inner.cache.is_empty() {
+                let mut l2_guard = l2.lock();
+                for pgno in 1..=inner.commit_pages {
+                    if let Some(plain) = inner.cache.peek(pgno) {
+                        if let Some(loc) = inner.page_index.get(pgno) {
+                            let l2_k = l2_tagged_key(&loc.key, &inner.object_tags);
+                            l2_guard.insert(&l2_k, loc.start, plain);
+                            skip_pages.insert(pgno);
+                        }
+                    }
+                }
+            }
             if opts.prefetch_bytes > 0 && inner.commit_pages > 0 {
                 spawn_l2_prefetcher(
                     Arc::clone(&s3),
@@ -3984,6 +4335,7 @@ impl S3SqliteDb {
                     inner.page_size,
                     opts.prefetch_bytes,
                     inner.encryption_key.clone(),
+                    skip_pages,
                 );
             }
         }
@@ -5535,6 +5887,7 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
     let s3_store: Arc<dyn BlockingObjectStore> = client;
     let mut inner = DbInner {
         s3: Arc::clone(&s3_store),
+        s3_bucket: s3_bucket.clone(),
         prefix,
         page_size: DEFAULT_PAGE_SIZE,
         pin_txid,
@@ -5652,6 +6005,19 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
     inner.disk_cache = disk_cache.clone();
 
     if let Some(ref l2) = disk_cache {
+        let mut skip_pages = HashSet::new();
+        if inner.commit_pages > 0 && !inner.cache.is_empty() {
+            let mut l2_guard = l2.lock();
+            for pgno in 1..=inner.commit_pages {
+                if let Some(plain) = inner.cache.peek(pgno) {
+                    if let Some(loc) = inner.page_index.get(pgno) {
+                        let l2_k = l2_tagged_key(&loc.key, &inner.object_tags);
+                        l2_guard.insert(&l2_k, loc.start, plain);
+                        skip_pages.insert(pgno);
+                    }
+                }
+            }
+        }
         if prefetch_mb > 0 && inner.commit_pages > 0 {
             spawn_l2_prefetcher(
                 Arc::clone(&s3_store),
@@ -5662,6 +6028,7 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
                 inner.page_size,
                 prefetch_mb.saturating_mul(1024 * 1024),
                 inner.encryption_key.clone(),
+                skip_pages,
             );
         }
     }
@@ -6423,5 +6790,171 @@ mod tests {
         assert!(!dbg.contains("SUPER_SECRET_DO_NOT_LOG"));
         assert!(!dbg.contains("SESSION_TOKEN_DO_NOT_LOG"));
         assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn cold_open_inline_warms_l1_and_consumes_prefetched_list() {
+        let store = Arc::new(MemStore::default());
+        let key = EncryptionKey::from_bytes([0x3Cu8; 32]);
+
+        let mut writer_opts = S3VfsOptions::new("inline-warm");
+        writer_opts.encryption_key = Some(key.clone());
+        writer_opts.tenant_key_id = Some("acme".into());
+        let writer = S3SqliteDb::open_with_store(store.clone(), writer_opts).unwrap();
+        writer
+            .conn()
+            .execute_batch(
+                "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, val INTEGER);
+                 INSERT INTO items VALUES (1, 'alpha', 10), (2, 'beta', 20);",
+            )
+            .unwrap();
+        writer
+            .conn()
+            .execute("INSERT INTO items VALUES (3, 'gamma', 30)", [])
+            .unwrap();
+        drop(writer);
+
+        // Simulate `laravel-tenanted` `check_exists` calling `s3_prefix_exists_and_prefetch`
+        // right before opening the tenant DB (non-empty bucket isolates prefetch entries).
+        assert!(s3_prefix_exists_and_prefetch(store.as_ref(), "test-bucket", "inline-warm").unwrap());
+        let (has_manifest, prefetched_ltx) =
+            take_prefetched_list("test-bucket", "inline-warm/").expect("prefetched list must be stashed");
+        assert!(!has_manifest);
+        assert_eq!(prefetched_ltx.len(), 3);
+        // Single-use: a second take must return None.
+        assert!(take_prefetched_list("test-bucket", "inline-warm/").is_none());
+
+        store.reset_metrics();
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "litebucket-inline-warm-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let mut reader_opts = S3VfsOptions::new("inline-warm");
+        reader_opts.encryption_key = Some(key);
+        reader_opts.tenant_key_id = Some("acme".into());
+        reader_opts.disk_cache_dir = Some(tmp_cache.clone());
+        reader_opts.disk_cache_bytes = 2 * 1024 * 1024;
+        reader_opts.prefetch_bytes = 2 * 1024 * 1024;
+        let reader = S3SqliteDb::open_with_store(store.clone(), reader_opts).unwrap();
+
+        let boot_metrics = store.metrics_snapshot();
+        let boot_ranges = boot_metrics.range_requests;
+        assert!(
+            (1..=3).contains(&boot_ranges),
+            "expected 1 Range GET per LTX file, got {boot_ranges}"
+        );
+
+        let sum: i64 = reader
+            .conn()
+            .query_row("SELECT SUM(val) FROM items", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(sum, 60);
+
+        // Give any accidental background L2 prefetcher a brief moment to fire if it wasn't skipped.
+        std::thread::sleep(Duration::from_millis(40));
+        let after_metrics = store.metrics_snapshot();
+        let stats = reader.stats();
+        assert_eq!(
+            stats.cache_misses, 0,
+            "small encrypted DB must warm L1 inline during open with 0 cold page misses"
+        );
+        assert_eq!(
+            after_metrics.range_requests, boot_ranges,
+            "first SELECT + L2 mirror must incur 0 post-boot S3 Range GETs"
+        );
+        drop(reader);
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+    }
+
+    #[test]
+    fn catch_up_inline_warms_delta_ltx_into_l1() {
+        let store = Arc::new(MemStore::default());
+        let key = EncryptionKey::from_bytes([0x77u8; 32]);
+
+        let mut opts_w = S3VfsOptions::new("catchup-inline");
+        opts_w.encryption_key = Some(key.clone());
+        let writer = S3SqliteDb::open_with_store(store.clone(), opts_w).unwrap();
+        writer
+            .conn()
+            .execute_batch("CREATE TABLE kv (k INTEGER PRIMARY KEY, v TEXT); INSERT INTO kv VALUES (1, 'a');")
+            .unwrap();
+
+        let mut opts_r = S3VfsOptions::new("catchup-inline");
+        opts_r.encryption_key = Some(key);
+        let mut reader = S3SqliteDb::open_with_store(store.clone(), opts_r).unwrap();
+        let _: String = reader
+            .conn()
+            .query_row("SELECT v FROM kv WHERE k = 1", [], |r| r.get(0))
+            .unwrap();
+
+        writer
+            .conn()
+            .execute("INSERT INTO kv VALUES (2, 'b-delta')", [])
+            .unwrap();
+
+        let misses_before = reader.stats().cache_misses;
+        let applied = reader.catch_up().unwrap();
+        assert_eq!(applied, 1);
+        let ranges_after_catchup = store.metrics_snapshot().range_requests;
+
+        let val: String = reader
+            .conn()
+            .query_row("SELECT v FROM kv WHERE k = 2", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(val, "b-delta");
+        assert_eq!(
+            reader.stats().cache_misses, misses_before,
+            "catch_up must pre-populate small delta LTX frames directly into L1"
+        );
+        assert_eq!(
+            store.metrics_snapshot().range_requests, ranges_after_catchup,
+            "reading newly caught-up delta row must incur 0 extra S3 Range GETs"
+        );
+    }
+
+    #[test]
+    fn flush_staged_and_flush_prefix_preserve_write_lease() {
+        let store = Arc::new(MemStore::default());
+        let prefix = format!("lease-preserve-{}", uuid::Uuid::new_v4());
+        let mut opts = S3VfsOptions::new(&prefix);
+        opts.sync_mode = SyncMode::Batched;
+        opts.flush_interval_ms = 0;
+        opts.write_lease = true;
+        opts.write_lease_ttl_ms = 5_000;
+        let db = S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
+
+        db.conn()
+            .execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);")
+            .unwrap();
+        assert!(flush_prefix(&prefix).unwrap());
+        assert_eq!(db.stats().staged_commits, 0);
+        assert!(
+            db.state.inner.lock().lease_held_until.is_some(),
+            "flush_prefix must keep the active write lease hot in RAM"
+        );
+
+        // Pause background lease poller so we deterministically measure ONLY foreground write + flush S3 calls.
+        db.state.inner.lock().paused_bg.store(true, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(20));
+
+        // Next write + flush_staged_dbs must perform ONLY 1 LTX PUT + 1 manifest zombie-fence GET
+        // (ZERO write_lock.json release/re-acquire GETs or PUTs!).
+        store.reset_metrics();
+        db.conn().execute("INSERT INTO t VALUES (2)", []).unwrap();
+        assert!(flush_staged_dbs() >= 1);
+        let m = store.metrics_snapshot();
+        assert_eq!(
+            m.get_requests, 1,
+            "expected only 1 manifest zombie-fence GET and 0 write_lock.json GETs"
+        );
+        assert_eq!(m.put_requests, 1, "expected only 1 LTX frame PUT, no lease thrashing");
+        assert!(db.state.inner.lock().lease_held_until.is_some());
+
+        // Shutdown `flush_all_open_dbs` DOES release the lease cleanly.
+        let _ = flush_all_open_dbs();
+        assert!(
+            db.state.inner.lock().lease_held_until.is_none(),
+            "flush_all_open_dbs must release write lease for graceful shutdown handoff"
+        );
     }
 }

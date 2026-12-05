@@ -897,6 +897,7 @@ pub fn shred_prefix_with_store(
     store: Arc<dyn BlockingObjectStore>,
     prefix: &str,
 ) -> Result<ShredReport, VfsError> {
+    crate::vfs::invalidate_prefetched_prefix(prefix);
     let ps = prefix_slash(prefix);
     if ps.is_empty() {
         return Err(VfsError::S3(S3Error::Config(

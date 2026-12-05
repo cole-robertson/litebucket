@@ -62,7 +62,8 @@ use litebucket_vfs::{DefaultVfsDefaults, S3SqliteDb, S3VfsOptions};
 pub use litebucket_vfs::{
     CdcCommitEvent, CloneReport, CompactGcReport, EncryptionKey, InspectReport, LtxFrameInfo,
     ShredReport, SyncMode, VfsStats, all_open_dbs_prometheus_metrics, all_open_dbs_stats,
-    current_write_owner_addr, flush_all_open_dbs, sanitize_tenant_id,
+    current_write_owner_addr, flush_all_open_dbs, flush_prefix, flush_staged_dbs,
+    sanitize_tenant_id,
 };
 
 /// Common imports for 1-line LiteBucket setup (`use laravel_litebucket::prelude::*;`).
@@ -247,11 +248,18 @@ pub fn tenanted_database_url_with_opts(prefix_template: &str, per_tenant_key: bo
 fn run_blocking_s3<T: Send + 'static>(
     f: impl FnOnce(Arc<dyn BlockingObjectStore>) -> Result<T, String> + Send + 'static,
 ) -> laravel::Result<T> {
+    run_blocking_s3_with_bucket(move |store, _bucket| f(store))
+}
+
+fn run_blocking_s3_with_bucket<T: Send + 'static>(
+    f: impl FnOnce(Arc<dyn BlockingObjectStore>, String) -> Result<T, String> + Send + 'static,
+) -> laravel::Result<T> {
     let run = move || -> Result<T, String> {
         let s3_cfg = S3Config::from_env().map_err(|e| e.to_string())?;
+        let bucket = s3_cfg.bucket.clone();
         let store: Arc<dyn BlockingObjectStore> =
             Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
-        f(store)
+        f(store, bucket)
     };
     if tokio::runtime::Handle::try_current().is_ok() {
         let handle = std::thread::Builder::new()
@@ -279,17 +287,18 @@ fn render_tenant_prefix(template: &str, tenant_id: &str) -> Result<String, Strin
 /// Plug-and-play `laravel-tenanted` `check_exists` hook backed by S3/R2!
 ///
 /// Checks whether any LTX or manifest objects exist under the tenant's prefix (e.g.
-/// `"tenants/{tenant}/main"`). Ideal when paired with `auto_create(false)`.
+/// `"tenants/{tenant}/main"`) and stashes the discovered `ltx/` listing for a single-use
+/// zero-RTT handoff into the immediately-following VFS `open()`. Ideal when paired with
+/// `auto_create(false)`.
 pub fn s3_tenant_exists(
     prefix_template: impl Into<String>,
 ) -> impl Fn(&str) -> laravel::Result<bool> + Send + Sync + 'static {
     let template = prefix_template.into();
     move |tenant_id: &str| {
         let prefix = render_tenant_prefix(&template, tenant_id).map_err(laravel::Error::msg)?;
-        let search = format!("{}/", prefix.trim_end_matches('/'));
-        run_blocking_s3(move |store| {
-            let objs = store.list_prefix(&search).map_err(|e| e.to_string())?;
-            Ok(!objs.is_empty())
+        run_blocking_s3_with_bucket(move |store, bucket| {
+            litebucket_vfs::s3_prefix_exists_and_prefetch(store.as_ref(), &bucket, &prefix)
+                .map_err(|e| e.to_string())
         })
     }
 }

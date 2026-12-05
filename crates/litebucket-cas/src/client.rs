@@ -441,7 +441,9 @@ impl S3Client {
     pub fn new(config: S3Config) -> Result<Self, S3Error> {
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .pool_max_idle_per_host(32)
+            .pool_max_idle_per_host(64)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_nodelay(true)
             .connect_timeout(Duration::from_millis(config.connect_timeout_ms))
             .timeout(Duration::from_millis(config.request_timeout_ms))
             .build()?;
@@ -1114,6 +1116,37 @@ impl S3Client {
     }
 }
 
+fn shared_blocking_http_client(
+    connect_timeout_ms: u64,
+    request_timeout_ms: u64,
+) -> Result<reqwest::blocking::Client, S3Error> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    static POOL: OnceLock<Mutex<HashMap<(u64, u64), reqwest::blocking::Client>>> = OnceLock::new();
+    let map = POOL.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (connect_timeout_ms, request_timeout_ms);
+    if let Some(existing) = map.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return Ok(existing.clone());
+    }
+    let client = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(64)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .tcp_nodelay(true)
+        .connect_timeout(Duration::from_millis(connect_timeout_ms))
+        .timeout(Duration::from_millis(request_timeout_ms))
+        .build()?;
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.get(&key) {
+        return Ok(existing.clone());
+    }
+    if guard.len() < 32 {
+        guard.insert(key, client.clone());
+    }
+    Ok(client)
+}
+
 /// Blocking S3/R2 client for synchronous SQLite VFS callbacks (no Tokio nesting hazard).
 #[derive(Clone)]
 pub struct BlockingS3Client {
@@ -1124,12 +1157,7 @@ pub struct BlockingS3Client {
 
 impl BlockingS3Client {
     pub fn new(config: S3Config) -> Result<Self, S3Error> {
-        let http = reqwest::blocking::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .pool_max_idle_per_host(32)
-            .connect_timeout(Duration::from_millis(config.connect_timeout_ms))
-            .timeout(Duration::from_millis(config.request_timeout_ms))
-            .build()?;
+        let http = shared_blocking_http_client(config.connect_timeout_ms, config.request_timeout_ms)?;
         Ok(Self {
             config,
             http,

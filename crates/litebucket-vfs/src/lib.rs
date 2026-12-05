@@ -27,9 +27,10 @@ pub use vfs::{
     CompactGcReport, DefaultVfsDefaults, PullReport, PushReport, S3SqliteDb, S3VfsOptions,
     SnapshotManifest, SyncMode, VFS_NAME, VfsError, VfsMutantHooks, VfsStats, all_open_dbs_prometheus_metrics,
     all_open_dbs_stats, alloc_raw_vfs, current_write_owner_addr, flush_all_open_dbs,
+    flush_prefix, flush_staged_dbs,
     pull_sqlite_file, pull_sqlite_file_with_store, pull_sqlite_file_with_store_opts,
     push_sqlite_file, push_sqlite_file_with_store, push_sqlite_file_with_store_opts,
     register_default_vfs, register_default_vfs_with_defaults, register_uri_vfs,
-    register_uri_vfs_with_defaults,
+    register_uri_vfs_with_defaults, invalidate_prefetched_prefix, s3_prefix_exists_and_prefetch,
 };
 pub use wal_replicator::{WalReplicator, WalSyncReport};
