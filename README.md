@@ -5,7 +5,7 @@
 No Postgres server. No sidecar. No proxy. No FUSE. No persistent disk required.
 
 - **Docs:** [https://litebucket.dev](https://litebucket.dev) ([`llms.txt`](https://litebucket.dev/llms.txt) · [`llms-full.txt`](https://litebucket.dev/llms-full.txt))
-- **Live Durable Demo (Laravel Cloud + R2):** [https://demo.litebucket.dev](https://demo.litebucket.dev)
+- **Live Durable Demo (Laravel Cloud + R2):** [https://demo.litebucket.dev](https://demo.litebucket.dev) ([source](https://github.com/cole-robertson/litebucket-laravel-demo))
 - **Multi-Tenant Partner:** [laravel-tenanted](https://tenanted.dev)
 
 ## 1-Line `laravel-rust` Quick Start

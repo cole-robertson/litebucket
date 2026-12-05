@@ -2,7 +2,7 @@
 
 First-class `laravel-rust` integration for **LiteBucket** — durable SQLite directly on S3, Cloudflare R2, and Laravel Cloud Object Storage with 1-line setup.
 
-Docs: [https://litebucket.dev](https://litebucket.dev) · Live R2 Demo: [https://demo.litebucket.dev](https://demo.litebucket.dev)
+Docs: [https://litebucket.dev](https://litebucket.dev) · Live R2 Demo: [https://demo.litebucket.dev](https://demo.litebucket.dev) ([source](https://github.com/cole-robertson/litebucket-laravel-demo))
 
 ## Quick Start (1 Line)
 
