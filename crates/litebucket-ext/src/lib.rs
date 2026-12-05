@@ -12,6 +12,9 @@ static REGISTERED: AtomicBool = AtomicBool::new(false);
 /// Official SQLite loadable extension entrypoint for `liblitebucket.so` / `liblitebucket.dylib`.
 /// Load from any language (Ruby/Rails via `gem "litebucket"`, Python `sqlite3`, PHP `PDO_SQLite`,
 /// Node `better-sqlite3`, or `sqlite3` CLI), then open `file:<prefix>?vfs=litebucket`!
+///
+/// # Safety
+/// Must be called by SQLite's extension loader with a valid `sqlite3_api_routines` pointer in `p_api`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_litebucket_init(
     _db: *mut c_void,
@@ -51,6 +54,10 @@ fn write_c_string_to_buf(s: &str, out_buf: *mut c_char, out_cap: usize) -> isize
 /// `out_buf` (NUL-terminated) and returns its byte length. Returns `0` when this process owns
 /// the write lease locally (or no peer is advertised). Returns `-(needed_bytes)` if `out_cap`
 /// is too small. Pass `prefix = NULL` to inspect the first open LiteBucket database.
+///
+/// # Safety
+/// If `prefix` is non-null, it must point to a valid NUL-terminated C string. If `out_buf` is
+/// non-null, it must point to a writable buffer of at least `out_cap` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn litebucket_write_owner_addr(
     prefix: *const c_char,
@@ -76,6 +83,9 @@ pub unsafe extern "C" fn litebucket_write_owner_addr(
 /// C-ABI export rendering Prometheus metrics (`text/plain; version=0.0.4`) for all open LiteBucket
 /// databases in this process. Caller supplies `out_buf` / `out_cap`; returns byte length written,
 /// or `-(needed_bytes)` if `out_cap` is too small.
+///
+/// # Safety
+/// If `out_buf` is non-null, it must point to a writable buffer of at least `out_cap` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn litebucket_prometheus_metrics(
     out_buf: *mut c_char,
@@ -83,4 +93,13 @@ pub unsafe extern "C" fn litebucket_prometheus_metrics(
 ) -> isize {
     let text = litebucket_vfs::all_open_dbs_prometheus_metrics();
     write_c_string_to_buf(&text, out_buf, out_cap)
+}
+
+/// C-ABI export for graceful process shutdown (`at_exit` / `SIGTERM`): drains all staged
+/// buffered writes across every open LiteBucket database AND releases their distributed
+/// write leases (`write_lock.json`) immediately so replacement containers take over without
+/// waiting for lease TTL. Returns the number of databases flushed.
+#[unsafe(no_mangle)]
+pub extern "C" fn litebucket_flush_all() -> usize {
+    litebucket_vfs::flush_all_open_dbs()
 }

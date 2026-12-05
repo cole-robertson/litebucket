@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Build a self-contained platform-native litebucket gem bundling liblitebucket.{so,dylib}
+# Usage:
+#   ./ruby/litebucket/bin/build-native-gem [platform] [path-to-liblitebucket] [out-dir]
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+GEM_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+ROOT_DIR="$(cd "$GEM_DIR/../.." && pwd)"
+
+detect_platform() {
+  local cpu os
+  cpu="$(uname -m)"
+  os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+  case "$cpu" in
+    x86_64|amd64) cpu="x86_64" ;;
+    aarch64|arm64)
+      if [[ "$os" == "darwin" ]]; then cpu="arm64"; else cpu="aarch64"; fi
+      ;;
+  esac
+  echo "${cpu}-${os}"
+}
+
+PLATFORM="${1:-$(detect_platform)}"
+if [[ "$PLATFORM" == *darwin* ]]; then
+  LIB_NAME="liblitebucket.dylib"
+else
+  LIB_NAME="liblitebucket.so"
+fi
+
+SRC_LIB="${2:-$ROOT_DIR/target/release/$LIB_NAME}"
+OUT_DIR="${3:-$GEM_DIR}"
+
+[[ -f "$SRC_LIB" ]] || { echo "error: prebuilt library not found at $SRC_LIB (run: cargo build --release -p litebucket-ext)" >&2; exit 1; }
+
+STAGE_DIR="$GEM_DIR/lib/litebucket/native/$PLATFORM"
+mkdir -p "$STAGE_DIR" "$OUT_DIR"
+trap 'rm -rf "$GEM_DIR/lib/litebucket/native"' EXIT
+
+cp "$SRC_LIB" "$STAGE_DIR/$LIB_NAME"
+chmod 755 "$STAGE_DIR/$LIB_NAME"
+
+(
+  cd "$GEM_DIR"
+  LITEBUCKET_PLATFORM="$PLATFORM" gem build litebucket.gemspec --output "$OUT_DIR/litebucket-0.1.0-${PLATFORM}.gem"
+)
+
+ls -lh "$OUT_DIR/litebucket-0.1.0-${PLATFORM}.gem"

@@ -1,0 +1,189 @@
+require "minitest/autorun"
+require "tmpdir"
+require "fileutils"
+require_relative "../lib/litebucket"
+
+class LiteBucketTest < Minitest::Test
+  def test_database_uri_defaults_and_options
+    uri = LiteBucket.database_uri("app/primary")
+    assert_equal(
+      "file:app/primary?vfs=litebucket&sync=batched&flush_ms=100&write_lease=1&refresh_ms=500&disk_cache_mb=128&compact_every=64&retain_txids=32",
+      uri
+    )
+
+    strict_uri = LiteBucket.database_uri(
+      "app/strict",
+      sync: :strict,
+      disk_cache_mb: 64,
+      readahead: 32,
+      prefetch_mb: 16,
+      pin_txid: 7
+    )
+    assert_includes strict_uri, "vfs=litebucket"
+    assert_includes strict_uri, "sync=strict"
+    assert_includes strict_uri, "disk_cache_mb=64"
+    assert_includes strict_uri, "readahead=32"
+    assert_includes strict_uri, "prefetch_mb=16"
+    assert_includes strict_uri, "pin_txid=7"
+    refute_includes strict_uri, "flush_ms="
+    refute_includes strict_uri, "write_lease="
+    refute_includes strict_uri, "refresh_ms="
+  end
+
+  def test_native_platform_dir_and_lib_filename
+    assert_equal "x86_64-linux", LiteBucket.native_platform_dir(host_cpu: "x86_64", host_os: "linux-gnu")
+    assert_equal "aarch64-linux", LiteBucket.native_platform_dir(host_cpu: "aarch64", host_os: "linux-gnu")
+    assert_equal "arm64-darwin", LiteBucket.native_platform_dir(host_cpu: "arm64", host_os: "darwin23")
+    assert_equal "arm64-darwin", LiteBucket.native_platform_dir(host_cpu: "aarch64", host_os: "darwin23")
+    assert_equal "liblitebucket.so", LiteBucket.native_lib_filename(host_os: "linux-gnu")
+    assert_equal "liblitebucket.dylib", LiteBucket.native_lib_filename(host_os: "darwin23")
+  end
+
+  def test_bundled_extension_path_finds_native_library
+    Dir.mktmpdir do |dir|
+      plat = LiteBucket.native_platform_dir
+      lib  = LiteBucket.native_lib_filename
+      target = File.join(dir, plat, lib)
+      FileUtils.mkdir_p(File.dirname(target))
+      File.write(target, "stub")
+
+      assert_equal target, LiteBucket.bundled_extension_path(root: dir)
+    end
+  end
+
+  def test_with_retry_recovers_from_busy_and_412_and_runs_catch_up
+    attempts = 0
+    pragmas = []
+    fake_conn = Object.new
+    fake_conn.define_singleton_method(:execute) { |sql| pragmas << sql }
+
+    val = LiteBucket.with_retry(max_retries: 4, connection: fake_conn) do
+      attempts += 1
+      raise SQLite3::BusyException, "database is locked" if attempts == 1
+      raise StandardError, "S3 412 Precondition Failed" if attempts == 2
+
+      :ok
+    end
+
+    assert_equal :ok, val
+    assert_equal 3, attempts
+    assert_equal ["PRAGMA litebucket_catch_up;", "PRAGMA litebucket_catch_up;"], pragmas
+  end
+
+  def test_with_retry_does_not_retry_non_retryable_errors
+    attempts = 0
+    assert_raises(ArgumentError) do
+      LiteBucket.with_retry(max_retries: 5) do
+        attempts += 1
+        raise ArgumentError, "bad argument"
+      end
+    end
+    assert_equal 1, attempts
+  end
+
+  def test_with_durable_commit_flushes_connection
+    executed = []
+    fake_conn = Object.new
+    fake_conn.define_singleton_method(:execute) { |sql| executed << sql }
+
+    result = LiteBucket.with_durable_commit(fake_conn) do |c|
+      c.execute("INSERT INTO orders VALUES (1)")
+      :done
+    end
+
+    assert_equal :done, result
+    assert_equal ["INSERT INTO orders VALUES (1)", "PRAGMA litebucket_flush;"], executed
+  end
+
+  def test_write_forwarding_middleware_proxies_writes_and_keeps_reads_local
+    require "socket"
+    require "stringio"
+
+    # Spin up a tiny mock primary HTTP server on loopback
+    server = TCPServer.new("127.0.0.1", 0)
+    port = server.addr[1]
+    received = {}
+    t = Thread.new do
+      sock = server.accept
+      req_line = sock.gets
+      headers = {}
+      while (line = sock.gets) && line != "\r\n"
+        k, v = line.split(":", 2)
+        headers[k.downcase] = v.strip if k && v
+      end
+      len = headers["content-length"].to_i
+      body = len > 0 ? sock.read(len) : ""
+      received[:req_line] = req_line.strip
+      received[:forwarded] = headers["x-litebucket-forwarded"]
+      received[:body] = body
+      resp_body = '{"handled_by":"primary"}'
+      sock.write("HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: #{resp_body.bytesize}\r\nConnection: close\r\n\r\n#{resp_body}")
+      sock.close
+    end
+
+    local_calls = 0
+    inner_app = lambda do |_env|
+      local_calls += 1
+      [200, { "content-type" => "text/plain" }, ["local-ok"]]
+    end
+
+    owner = "http://127.0.0.1:#{port}"
+    mw = LiteBucket::WriteForwardingMiddleware.new(inner_app, owner_resolver: -> { owner })
+
+    # 1. GET stays local (never forwarded)
+    status, _hdrs, body = mw.call("REQUEST_METHOD" => "GET", "PATH_INFO" => "/posts")
+    assert_equal 200, status
+    assert_equal ["local-ok"], body
+    assert_equal 1, local_calls
+
+    # 2. Already-forwarded POST stays local (loop protection)
+    status, _hdrs, body = mw.call(
+      "REQUEST_METHOD" => "POST",
+      "PATH_INFO" => "/posts",
+      "HTTP_X_LITEBUCKET_FORWARDED" => "1"
+    )
+    assert_equal 200, status
+    assert_equal 2, local_calls
+
+    # 3. Fresh POST forwards to primary over LAN!
+    status, hdrs, body = mw.call(
+      "REQUEST_METHOD" => "POST",
+      "PATH_INFO" => "/posts",
+      "QUERY_STRING" => "a=1",
+      "CONTENT_TYPE" => "application/json",
+      "rack.input" => StringIO.new('{"title":"hello"}')
+    )
+    t.join(5)
+    server.close
+
+    assert_equal 201, status
+    assert_equal owner, hdrs["x-litebucket-forwarded-to"]
+    assert_equal ['{"handled_by":"primary"}'], body
+    assert_equal "POST /posts?a=1 HTTP/1.1", received[:req_line]
+    assert_equal "1", received[:forwarded]
+    assert_equal '{"title":"hello"}', received[:body]
+    assert_equal 2, local_calls
+  end
+
+  def test_tenanted_database_uri_and_sanitize_tenant_id
+    uri = LiteBucket.tenanted_database_uri(
+      "tenants/%{tenant}/main",
+      disk_cache_persistent: true,
+      disk_cache_dir: "/storage/lv-cache",
+      prefetch: :full,
+      retain_hours: 168
+    )
+    assert_includes uri, "file:tenants/%{tenant}/main?"
+    assert_includes uri, "vfs=litebucket"
+    assert_includes uri, "tenant_key_id=%{tenant}"
+    assert_includes uri, "disk_cache_persistent=1"
+    assert_includes uri, "disk_cache_dir=/storage/lv-cache"
+    assert_includes uri, "prefetch=full"
+    assert_includes uri, "retain_hours=168"
+
+    assert_equal "acme_corp-1", LiteBucket.sanitize_tenant_id("  Acme_Corp-1 ")
+    assert_raises(ArgumentError) { LiteBucket.sanitize_tenant_id("../other") }
+    assert_raises(ArgumentError) { LiteBucket.sanitize_tenant_id("acme/prod") }
+    assert_raises(ArgumentError) { LiteBucket.tenanted_database_uri("no-placeholder") }
+  end
+end

@@ -1,0 +1,366 @@
+require "rbconfig"
+begin
+  require "fiddle"
+rescue LoadError
+  # Optional C-ABI helpers (write_owner_addr, prometheus_metrics, flush_all!) degrade gracefully if fiddle is unavailable.
+end
+require "sqlite3"
+require_relative "litebucket/version"
+require_relative "litebucket/write_forwarding_middleware"
+
+module LiteBucket
+  DEFAULT_SEARCH_PATHS = [
+    "/usr/local/lib/liblitebucket.so",
+    "/usr/local/lib/liblitebucket.dylib",
+    "/usr/lib/liblitebucket.so"
+  ].freeze
+
+  @loaded = false
+  @loaded_path = nil
+
+  class << self
+    attr_reader :loaded_path
+
+    def loaded?
+      @loaded
+    end
+
+    # Normalized `<cpu>-<os>` directory name used for bundled platform-native gems
+    # (e.g. `x86_64-linux`, `aarch64-linux`, `arm64-darwin`, `x86_64-darwin`).
+    def native_platform_dir(host_cpu: RbConfig::CONFIG["host_cpu"], host_os: RbConfig::CONFIG["host_os"])
+      cpu = case host_cpu.to_s.downcase
+            when /x86_64|amd64|x64/ then "x86_64"
+            when /aarch64|arm64/ then (host_os.to_s.downcase.include?("darwin") ? "arm64" : "aarch64")
+            else host_cpu.to_s.downcase
+            end
+      os = case host_os.to_s.downcase
+           when /darwin/ then "darwin"
+           when /linux/ then "linux"
+           else host_os.to_s.downcase
+           end
+      "#{cpu}-#{os}"
+    end
+
+    def native_lib_filename(host_os: RbConfig::CONFIG["host_os"])
+      host_os.to_s.downcase.include?("darwin") ? "liblitebucket.dylib" : "liblitebucket.so"
+    end
+
+    # Path to the prebuilt liblitebucket shared library bundled inside a platform-native gem.
+    def bundled_extension_path(root: File.expand_path("litebucket/native", __dir__))
+      plat_path = File.join(root, native_platform_dir, native_lib_filename)
+      return plat_path if File.exist?(plat_path)
+
+      flat_path = File.join(root, native_lib_filename)
+      return flat_path if File.exist?(flat_path)
+
+      nil
+    end
+
+    # Locate liblitebucket shared library in priority order:
+    #   1. Explicit path argument
+    #   2. ENV["LITEBUCKET_EXT_PATH"] (or legacy S3LTX_EXT_PATH)
+    #   3. Prebuilt native binary bundled inside this platform gem (zero-Dockerfile!)
+    #   4. Standard system install paths (/usr/local/lib/liblitebucket.so, etc.)
+    def resolve_extension_path(explicit_path = nil)
+      candidates = [
+        explicit_path,
+        ENV["LITEBUCKET_EXT_PATH"],
+        ENV["S3LTX_EXT_PATH"],
+        bundled_extension_path
+      ].compact.reject(&:empty?) + DEFAULT_SEARCH_PATHS
+      candidates.find { |p| File.exist?(p) }
+    end
+
+    # Register the `litebucket` SQLite VFS permanently for this Ruby process.
+    # Safe to call multiple times (idempotent).
+    def register!(path = nil, required: false)
+      return true if @loaded
+
+      ext = resolve_extension_path(path)
+      unless ext
+        if required
+          raise LoadError,
+                "Could not locate liblitebucket (#{native_platform_dir}/#{native_lib_filename}). " \
+                "Install the platform-native litebucket gem or set LITEBUCKET_EXT_PATH."
+        end
+        return false
+      end
+
+      boot = SQLite3::Database.new(":memory:")
+      boot.enable_load_extension(true)
+      boot.load_extension(ext)
+      boot.close
+      @loaded = true
+      @loaded_path = ext
+      true
+    end
+
+    # Strict InfoSec tenant ID validation matching LiteBucket's Rust `sanitize_tenant_id`:
+    # 1..63 ASCII alphanumeric / `-` / `_`, starting with alphanumeric (blocks `..`, `/`, spaces).
+    def sanitize_tenant_id(tenant)
+      clean = tenant.to_s.strip.downcase
+      unless clean.match?(/\A[a-z0-9][a-z0-9_-]{0,62}\z/)
+        raise ArgumentError, "invalid LiteBucket tenant_id #{tenant.inspect}: must match /[a-z0-9][a-z0-9_-]{0,62}/"
+      end
+
+      clean
+    end
+
+    # Build a clean `file:` URI for config/database.yml or SQLite3::Database.new.
+    #
+    # Local-speed SQLite in RAM & ephemeral NVMe, backed durably by S3 & R2:
+    #   - Use `sync: :strict` when running stock Rails/Puma behind `kamal-proxy` with zero
+    #     Dockerfile changes (guarantees RPO = 0 across overlapping v1/v2 containers!).
+    #   - Use `sync: :batched` for sub-millisecond local commits (~0.007 ms/insert), paired
+    #     with `LiteBucket.with_durable_commit` on critical writes or `litebucket run --engine vfs`.
+    def database_uri(
+      prefix,
+      sync: :batched,
+      flush_ms: 100,
+      write_lease: true,
+      refresh_ms: 500,
+      disk_cache_mb: 128,
+      disk_cache_dir: nil,
+      disk_cache_persistent: false,
+      compact_every: 64,
+      retain_txids: 32,
+      retain_hours: nil,
+      readahead: nil,
+      prefetch_mb: nil,
+      prefetch: nil,
+      max_unflushed_mb: nil,
+      tenant_key_id: nil,
+      pin_txid: nil
+    )
+      params = ["vfs=litebucket", "sync=#{sync}"]
+      params << "flush_ms=#{flush_ms}" if sync.to_s == "batched" && flush_ms
+      params << "write_lease=1" if write_lease && !pin_txid
+      params << "refresh_ms=#{refresh_ms}" if refresh_ms && !pin_txid
+      params << "disk_cache_mb=#{disk_cache_mb}" if disk_cache_mb
+      params << "disk_cache_dir=#{disk_cache_dir}" if disk_cache_dir
+      params << "disk_cache_persistent=1" if disk_cache_persistent
+      params << "compact_every=#{compact_every}" if compact_every
+      params << "retain_txids=#{retain_txids}" if retain_txids
+      params << "retain_hours=#{retain_hours}" if retain_hours
+      params << "readahead=#{readahead}" if readahead
+      params << "prefetch_mb=#{prefetch_mb}" if prefetch_mb
+      params << "prefetch=#{prefetch}" if prefetch
+      params << "max_unflushed_mb=#{max_unflushed_mb}" if max_unflushed_mb
+      params << "tenant_key_id=#{tenant_key_id}" if tenant_key_id
+      params << "pin_txid=#{pin_txid}" if pin_txid
+      "file:#{prefix}?#{params.join('&')}"
+    end
+
+    # Drop-in database URI template for Basecamp's `activerecord-tenanted` (`config/database.yml`):
+    #
+    #   production:
+    #     adapter: sqlite3
+    #     tenanted: true
+    #     database: <%= LiteBucket.tenanted_database_uri("tenants/%{tenant}/main") %>
+    #
+    # When `per_tenant_key: true` (default) and `LITEBUCKET_ENCRYPTION_KEY` is set, LiteBucket derives
+    # a cryptographically distinct AES-256-GCM key per tenant via RFC 5869 HKDF-SHA256 so customers
+    # enjoy both physical database isolation and cryptographic ciphertext isolation!
+    def tenanted_database_uri(
+      template = "tenants/%{tenant}/main",
+      per_tenant_key: true,
+      **opts
+    )
+      unless template.include?("%{tenant}")
+        raise ArgumentError, "tenanted_database_uri template must include `%{tenant}` placeholder"
+      end
+
+      opts = opts.dup
+      opts[:tenant_key_id] = "%{tenant}" if per_tenant_key && !opts.key?(:tenant_key_id)
+      database_uri(template, **opts)
+    end
+
+    # Force an immediate S3/R2 durability barrier (`PRAGMA litebucket_flush`) on the given connection.
+    def flush!(connection = default_connection)
+      exec_pragma(connection, "PRAGMA litebucket_flush;")
+    end
+
+    # Flush all open LiteBucket DBs in-process AND release distributed write leases cleanly
+    # (safe for at_exit / SIGTERM). Falls back to per-pool `PRAGMA litebucket_flush;` when
+    # running against an older `liblitebucket.so` without `litebucket_flush_all`.
+    def flush_all!
+      return 0 unless @loaded
+
+      if (fn = fiddle_flush_all_fn)
+        return fn.call
+      end
+
+      flush_all_active_record_via_pragma!
+    rescue StandardError
+      flush_all_active_record_via_pragma!
+    end
+
+    # Flush all active ActiveRecord connections using the `litebucket` VFS (safe for at_exit / SIGTERM).
+    def flush_all_active_record!
+      return 0 unless @loaded
+
+      if (fn = fiddle_flush_all_fn)
+        return fn.call
+      end
+
+      flush_all_active_record_via_pragma!
+    rescue StandardError
+      flush_all_active_record_via_pragma!
+    end
+
+    # Trigger snapshot compaction + LTX garbage collection (`PRAGMA litebucket_compact`).
+    def compact!(connection = default_connection)
+      exec_pragma(connection, "PRAGMA litebucket_compact;")
+    end
+
+    # Fast (~50 ns) C-ABI lookup into `liblitebucket.so`: returns the private LAN URL of the
+    # peer replica currently holding `write_lock.json`, or nil when this process owns writes locally.
+    def write_owner_addr(prefix = nil)
+      return nil unless @loaded_path
+
+      fn = fiddle_write_owner_fn
+      return nil unless fn
+
+      buf = +"\0" * 512
+      prefix_arg = prefix ? Fiddle::Pointer[prefix.to_s] : Fiddle::NULL
+      n = fn.call(prefix_arg, buf, buf.bytesize)
+      n > 0 ? buf.byteslice(0, n) : nil
+    rescue StandardError
+      nil
+    end
+
+    # Render Prometheus metrics (`text/plain; version=0.0.4`) for all open LiteBucket DBs in-process.
+    def prometheus_metrics
+      return "" unless @loaded_path
+
+      fn = fiddle_metrics_fn
+      return "" unless fn
+
+      cap = 16_384
+      2.times do
+        buf = +"\0" * cap
+        n = fn.call(buf, cap)
+        return buf.byteslice(0, n) if n >= 0
+
+        cap = (-n) + 16
+      end
+      ""
+    rescue StandardError
+      ""
+    end
+
+    # Execute a block inside a transaction and immediately flush to S3/R2 before returning
+    # (gives RPO = 0 on critical operations like checkout/billing while keeping batched speed everywhere else!).
+    def with_durable_commit(model_or_connection = nil, &block)
+      if defined?(ActiveRecord::Base) && (model_or_connection.nil? || model_or_connection.respond_to?(:transaction))
+        target = model_or_connection || ActiveRecord::Base
+        result = target.transaction(&block)
+        flush!(target.connection)
+        result
+      else
+        conn = model_or_connection || default_connection
+        result = yield conn
+        flush!(conn)
+        result
+      end
+    end
+
+    # Multi-writer optimistic concurrency helper for `sync: :strict` (ideal for Kamal rolling
+    # overlaps and multi-replica Rails deployments): catches SQLite BUSY / 412 fencing conflicts,
+    # runs `PRAGMA litebucket_catch_up;`, and retries cleanly with brief backoff.
+    def with_retry(max_retries: 6, connection: nil)
+      attempt = 0
+      begin
+        yield
+      rescue StandardError => e
+        msg = e.message.to_s.downcase
+        retryable = e.is_a?(SQLite3::BusyException) ||
+                    msg.include?("database is locked") ||
+                    msg.include?("busy") ||
+                    msg.include?("412")
+        raise unless retryable && attempt < max_retries
+
+        attempt += 1
+        conn = connection || (defined?(ActiveRecord::Base) ? ActiveRecord::Base.connection : nil)
+        exec_pragma(conn, "PRAGMA litebucket_catch_up;") if conn
+        sleep(0.015 * attempt)
+        retry
+      end
+    end
+
+    private
+
+    def fiddle_handle
+      return nil unless defined?(Fiddle)
+
+      @fiddle_handle ||= Fiddle.dlopen(@loaded_path)
+    end
+
+    def fiddle_write_owner_fn
+      return nil unless fiddle_handle
+
+      @fiddle_write_owner_fn ||= Fiddle::Function.new(
+        fiddle_handle["litebucket_write_owner_addr"],
+        [Fiddle::TYPE_VOIDP, Fiddle::TYPE_VOIDP, Fiddle::TYPE_SIZE_T],
+        Fiddle::TYPE_SSIZE_T
+      )
+    end
+
+    def fiddle_metrics_fn
+      return nil unless fiddle_handle
+
+      @fiddle_metrics_fn ||= Fiddle::Function.new(
+        fiddle_handle["litebucket_prometheus_metrics"],
+        [Fiddle::TYPE_VOIDP, Fiddle::TYPE_SIZE_T],
+        Fiddle::TYPE_SSIZE_T
+      )
+    end
+
+    def fiddle_flush_all_fn
+      return @fiddle_flush_all_fn if defined?(@fiddle_flush_all_fn)
+
+      @fiddle_flush_all_fn = begin
+        return nil unless fiddle_handle
+
+        sym = fiddle_handle["litebucket_flush_all"]
+        Fiddle::Function.new(sym, [], Fiddle::TYPE_SIZE_T)
+      rescue StandardError
+        nil
+      end
+    end
+
+    def flush_all_active_record_via_pragma!
+      return 0 unless defined?(ActiveRecord::Base) && @loaded
+
+      flushed = 0
+      ActiveRecord::Base.connection_handler.each_connection_pool do |pool|
+        db_name = pool.db_config.database.to_s
+        next unless db_name.include?("vfs=litebucket")
+
+        pool.with_connection do |conn|
+          conn.execute("PRAGMA litebucket_flush;")
+          flushed += 1
+        end
+      rescue StandardError
+        nil
+      end
+      flushed
+    end
+
+    def default_connection
+      raise "No connection supplied and ActiveRecord::Base is not loaded" unless defined?(ActiveRecord::Base)
+
+      ActiveRecord::Base.connection
+    end
+
+    def exec_pragma(connection, sql)
+      if connection.respond_to?(:execute)
+        connection.execute(sql)
+      else
+        raise ArgumentError, "unsupported connection object: #{connection.class}"
+      end
+    end
+  end
+end
+
+require_relative "litebucket/railtie" if defined?(Rails::Railtie)
