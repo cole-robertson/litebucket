@@ -75,7 +75,33 @@ bin/rails litebucket:status   # loaded binary, PRAGMA integrity_check, write own
 bin/rails litebucket:verify   # PRAGMA integrity_check
 bin/rails litebucket:compact  # snapshot compaction + LTX GC
 bin/rails litebucket:flush    # flush all staged writes & release write leases
+bin/rails litebucket:replicate # Gear 1 Litestream-parity WAL replicator (no Rails boot)
 bin/rails 'litebucket:shred[tenants/acme/main]' CONFIRM=1
+```
+
+## Gear 1 — Local-NVMe WAL Replicator (Kamal / VPS Litestream Replacement)
+
+For persistent-disk VPS/Kamal apps (`activerecord-tenanted`, Falcon, Solid Queue) where you want stock local WAL SQLite in the hot path AND LiteBucket's `If-None-Match: *` S3/R2 replication without a separate Go binary, `liblitebucket.so` exposes `WalReplicatorPool` directly with zero GVL blocking:
+
+```ruby
+# Run in a Falcon/Kamal child process (or `bin/rails litebucket:replicate` — no Rails boot!):
+LiteBucket.replicate(
+  dbs: [{ path: "storage/production.sqlite3", prefix: "v2/primary" }],
+  tenants_dir: "storage/tenants",      # dynamically discovers new orgs with zero restart
+  prefix_root: "v2/tenants",
+  per_tenant_key: true,                # optional HKDF per-tenant AES-256-GCM
+  lock_file: "storage/litebucket.lock" # exclusive flock for zero-overlap Kamal deploys
+)
+```
+
+Or via environment variables:
+
+```bash
+LITEBUCKET_REPLICATE_DBS="storage/production.sqlite3=v2/primary" \
+LITEBUCKET_TENANTS_DIR="storage/tenants" \
+LITEBUCKET_TENANTS_PREFIX="v2/tenants" \
+LITEBUCKET_LOCK_FILE="storage/litebucket.lock" \
+  bin/rails litebucket:replicate
 ```
 
 Mount Prometheus metrics in 1 line in `config/routes.rb`:

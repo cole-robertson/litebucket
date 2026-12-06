@@ -20,12 +20,11 @@ use std::time::{Duration, Instant};
 use litebucket_cas::{BlockingS3Client, FencedLease, LeaseSnapshot, LeaseState, S3Client, S3Config, S3Error};
 use litebucket_handoff::litestream::{LitestreamDbSpec, LitestreamPaths, terminate_gracefully};
 use litebucket_vfs::{
-    EncryptionKey, S3SqliteDb, S3VfsOptions, SyncMode, VfsError, WalReplicator,
-    WalReplicatorConfig, clone_sqlite_prefix, inspect_prefix_with_store, list_ltx_history,
-    parse_pitr_timestamp, poll_cdc_events_with_store, pull_sqlite_file,
-    pull_sqlite_file_with_store_opts, push_sqlite_file, read_redact_sql, rekey_prefix_with_store,
-    resolve_txid_at_timestamp, restore_in_place_with_store, sanitize_tenant_id,
-    shred_prefix_with_store,
+    EncryptionKey, ReplicateDbTarget, ReplicatePoolConfig, S3SqliteDb, S3VfsOptions, SyncMode,
+    VfsError, VolumeLock, WalReplicatorConfig, WalReplicatorPool, clone_sqlite_prefix,
+    inspect_prefix_with_store, list_ltx_history, parse_pitr_timestamp, poll_cdc_events_with_store,
+    pull_sqlite_file, push_sqlite_file, read_redact_sql, rekey_prefix_with_store,
+    resolve_txid_at_timestamp, restore_in_place_with_store, shred_prefix_with_store,
 };
 use std::sync::Arc;
 use tokio::process::{Child, Command};
@@ -60,7 +59,7 @@ USAGE:
   litebucket rekey         [--prefix <prefix>]  (rotates LITEBUCKET_PREVIOUS_ENCRYPTION_KEY -> LITEBUCKET_ENCRYPTION_KEY)
   litebucket sql           [--prefix <prefix>] [--txid <N> | --at <ts>] [--rw] "<SQL>"
   litebucket sync-local    [--prefix <prefix>] -o <replica.sqlite3> [--interval-ms <ms>] [--once]
-  litebucket replicate     (--db <local.sqlite3> [--prefix <p>] | --tenants-dir <dir> [--prefix-root tenants] [--per-tenant-key]) [--interval-ms 100] [--compact-every 64] [--retain 32] [--retain-hours <H>] [--checkpoint-pages 1000] [--once] [--exec "<cmd>" | -- <cmd...>]
+  litebucket replicate     [--db <path>[=<prefix>]]... [--prefix <p>] [--tenants-dir <dir> [--prefix-root tenants] [--per-tenant-key]] [--lock-file <path>] [--interval-ms 100] [--compact-every 64] [--retain 32] [--retain-hours <H>] [--checkpoint-pages 1000] [--once] [--exec "<cmd>" | -- <cmd...>]
   litebucket shred         --prefix <prefix> --yes  (permanently deletes all objects for GDPR / tenant offboarding)
   litebucket serve-metrics --listen <addr> [--prefix <prefix>]
   litebucket watch-compact [--prefix <prefix>] [--interval-s <sec>] [--min-lag <N>] [--retain <N>] [--retain-hours <H>] [--once]
@@ -1567,43 +1566,21 @@ async fn cmd_sync_local(args: &[String]) -> Result<u8, Box<dyn std::error::Error
 /// - `<tenants_dir>/<tenant>.sqlite3` (or `<tenant>.sqlite`)
 ///
 /// Returns sorted `(tenant_id, db_path)` pairs after strict InfoSec `sanitize_tenant_id` validation.
-fn discover_tenant_dbs(tenants_dir: &std::path::Path) -> Vec<(String, PathBuf)> {
-    let mut found = Vec::new();
-    let Ok(entries) = std::fs::read_dir(tenants_dir) else {
-        return found;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = entry.file_name().to_str().map(|s| s.to_string()) else {
-            continue;
-        };
-        if path.is_dir() {
-            let Ok(tid) = sanitize_tenant_id(&name) else {
-                continue;
-            };
-            let candidates = [
-                path.join("main.sqlite3"),
-                path.join("main.sqlite"),
-                path.join("production.sqlite3"),
-                path.join(format!("{tid}.sqlite3")),
-            ];
-            if let Some(db) = candidates.into_iter().find(|p| p.is_file()) {
-                found.push((tid, db));
-            }
-        } else if path.is_file() {
-            let stem = name
-                .strip_suffix(".sqlite3")
-                .or_else(|| name.strip_suffix(".sqlite"))
-                .or_else(|| name.strip_suffix(".db"));
-            if let Some(raw_tid) = stem
-                && let Ok(tid) = sanitize_tenant_id(raw_tid)
-            {
-                found.push((tid, path));
-            }
+fn flag_vals(args: &[String], name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == name && i + 1 < args.len() {
+            out.push(args[i + 1].clone());
+            i += 2;
+        } else if let Some(rest) = args[i].strip_prefix(&format!("{name}=")) {
+            out.push(rest.to_string());
+            i += 1;
+        } else {
+            i += 1;
         }
     }
-    found.sort_by(|a, b| a.0.cmp(&b.0));
-    found
+    out
 }
 
 fn spawn_replicate_child(
@@ -1669,72 +1646,15 @@ fn exit_status_to_code(status: std::process::ExitStatus) -> u8 {
     }
 }
 
-/// Run one parallel multi-tenant WAL replication pass (up to 8 concurrent HTTP/2 workers),
-/// pruning deleted tenant DBs and recording any split-brain fenced (`412`) tenants.
-fn sync_tenants_parallel(
-    replicators: &mut std::collections::BTreeMap<String, WalReplicator>,
-    fenced_tenants: &mut std::collections::HashSet<String>,
-) -> Vec<Result<litebucket_vfs::WalSyncReport, (String, VfsError)>> {
-    // Prune deleted tenant databases cleanly (prevents memory leaks & warning spam after GDPR shred/delete).
-    replicators.retain(|_, r| r.db_path().exists());
-
-    let mut active: Vec<(String, WalReplicator)> = Vec::new();
-    let keys: Vec<String> = replicators.keys().cloned().collect();
-    for k in keys {
-        if fenced_tenants.contains(&k) {
-            continue;
-        }
-        if let Some(rep) = replicators.remove(&k) {
-            active.push((k, rep));
-        }
-    }
-    if active.is_empty() {
-        return Vec::new();
-    }
-
-    let workers = active.len().min(8);
-    let chunk_size = active.len().div_ceil(workers);
-    let mut results: Vec<Result<litebucket_vfs::WalSyncReport, (String, VfsError)>> = Vec::new();
-
-    std::thread::scope(|s| {
-        let mut handles = Vec::new();
-        for chunk in active.chunks_mut(chunk_size) {
-            handles.push(s.spawn(move || {
-                let mut local_out = Vec::with_capacity(chunk.len());
-                for (tid, rep) in chunk.iter_mut() {
-                    match rep.sync_once() {
-                        Ok(r) => local_out.push(Ok(r)),
-                        Err(e) => local_out.push(Err((tid.clone(), e))),
-                    }
-                }
-                local_out
-            }));
-        }
-        for h in handles {
-            if let Ok(mut part) = h.join() {
-                results.append(&mut part);
-            }
-        }
-    });
-
-    for (tid, rep) in active {
-        replicators.insert(tid, rep);
-    }
-    for res in &results {
-        if let Err((tid, VfsError::Fenced)) = res {
-            fenced_tenants.insert(tid.clone());
-        }
-    }
-    results
-}
-
 /// Gear 1 — Hardened Incremental SQLite WAL-Frame Replicator (Litestream-Parity Sidecar).
 ///
 /// Runs stock boring WAL SQLite on persistent local NVMe (Kamal / VPS) with ZERO VFS in the
 /// app's hot path while shipping incremental 4 KB `LTX1` diffs directly into LiteBucket's native
 /// S3/R2 bucket format (persistent SQLite read-mark, O(delta) tail-seek, lossless controlled
 /// checkpointing, periodic compaction + PITR retention GC, `If-None-Match: *` 412 fencing,
-/// `--exec` process supervision, and zero-RPO `SIGTERM` final WAL drain).
+/// optional `--lock-file` flock handoff for Kamal zero-downtime deploy overlaps, repeatable `--db`
+/// and `--tenants-dir` in one parallel pool, `--exec` process supervision, and zero-RPO `SIGTERM`
+/// final WAL drain).
 async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     // Split CLI flags before `--` from optional supervised child command after `--`.
     let (flag_args, trailing_cmd): (&[String], &[String]) =
@@ -1746,15 +1666,16 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
 
     if flag_args.iter().any(|a| a == "-h" || a == "--help") {
         eprintln!(
-            "usage: litebucket replicate (--db <local.sqlite3> [--prefix <p>] | --tenants-dir <dir> [--prefix-root tenants] [--per-tenant-key])\n\
+            "usage: litebucket replicate [--db <path>[=<prefix>]]... [--prefix <p>] [--tenants-dir <dir> [--prefix-root tenants] [--per-tenant-key]] [--lock-file <path>]\n\
              \n\
              OPTIONS:\n\
-             \x20 --db <path>                 Local SQLite file to replicate (restored from S3/R2 on boot if absent)\n\
-             \x20 --prefix <prefix>           S3/R2 key prefix (default: S3_PREFIX or \"app/db\")\n\
-             \x20 --tenants-dir <dir>         Watch & replicate all tenant SQLite files in parallel (up to 8 workers)\n\
+             \x20 --db <path>[=<prefix>]      Local SQLite file to replicate (repeatable; auto-restored on boot if absent)\n\
+             \x20 --prefix <prefix>           Default S3/R2 prefix for a single --db (default: S3_PREFIX or \"app/db\")\n\
+             \x20 --tenants-dir <dir>         Watch & replicate all tenant SQLite files in parallel (can combine with --db!)\n\
              \x20 --prefix-root <prefix>      Prefix root for --tenants-dir mode (default: \"tenants\")\n\
              \x20 --per-tenant-key            Derive HKDF per-tenant AES-256-GCM keys from LITEBUCKET_ENCRYPTION_KEY\n\
-             \x20 --tenant-key-id <id>        Derive HKDF key for a single tenant DB\n\
+             \x20 --tenant-key-id <id>        Derive HKDF key for explicit --db target(s)\n\
+             \x20 --lock-file <path>          Exclusive flock path on shared volume for Kamal zero-downtime deploy handoff\n\
              \x20 --interval-ms <ms>          WAL poll interval in ms (default: 100)\n\
              \x20 --checkpoint-pages <N>      Controlled WAL TRUNCATE checkpoint threshold in pages (default: 1000; 0 disables)\n\
              \x20 --compact-every <N>         Periodic S3 LTX compaction cadence in txids (default: 64; 0 disables)\n\
@@ -1777,6 +1698,12 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
         .or_else(|| std::env::var("LITEBUCKET_TENANT_KEY_ID").ok())
         .filter(|s| !s.trim().is_empty());
     let exec_cmd = flag_val(flag_args, "--exec");
+    let lock_file = flag_val(flag_args, "--lock-file").map(PathBuf::from);
+    let tenants_dir = flag_val(flag_args, "--tenants-dir").map(PathBuf::from);
+    let prefix_root = flag_val(flag_args, "--prefix-root")
+        .unwrap_or_else(|| "tenants".into())
+        .trim_matches('/')
+        .to_string();
 
     let mut rep_cfg = WalReplicatorConfig::production();
     if let Some(n) = flag_val(flag_args, "--compact-every").and_then(|s| s.parse::<u64>().ok()) {
@@ -1800,233 +1727,171 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
         rep_cfg.checkpoint_threshold_pages = n;
     }
 
+    // Parse repeatable `--db <path>[=<prefix>]` targets (falling back to $DB_PATH if no --tenants-dir).
+    let raw_dbs = flag_vals(flag_args, "--db");
+    let mut dbs: Vec<ReplicateDbTarget> = Vec::new();
+    let default_pfx = default_prefix(flag_args);
+    if raw_dbs.is_empty() && tenants_dir.is_none() {
+        let env_db = std::env::var("DB_PATH").map_err(|_| {
+            "usage: litebucket replicate [--db <path>[=<prefix>]]... [--prefix <p>] [--tenants-dir <dir> [--prefix-root tenants] [--per-tenant-key]] [--lock-file <path>] [--once] [--exec \"<cmd>\" | -- <cmd...>]"
+        })?;
+        dbs.push(ReplicateDbTarget {
+            path: PathBuf::from(env_db),
+            prefix: default_pfx.clone(),
+            tenant_key_id: tenant_key_id.clone(),
+        });
+    } else {
+        for spec in raw_dbs {
+            let (path_str, pfx) = match spec.split_once('=') {
+                Some((p, pf)) if !pf.trim().is_empty() => (p, pf.trim().to_string()),
+                _ => (spec.as_str(), default_pfx.clone()),
+            };
+            dbs.push(ReplicateDbTarget {
+                path: PathBuf::from(path_str),
+                prefix: pfx,
+                tenant_key_id: tenant_key_id.clone(),
+            });
+        }
+    }
+
     let store: Arc<dyn litebucket_cas::BlockingObjectStore> =
         Arc::new(BlockingS3Client::new(s3_cfg.clone())?);
     let base_key = EncryptionKey::from_env()?;
 
-    // Multi-tenant directory mode (`--tenants-dir storage/tenants --prefix-root tenants --per-tenant-key`)
-    if let Some(tdir_str) = flag_val(flag_args, "--tenants-dir") {
-        let tenants_dir = PathBuf::from(tdir_str);
-        let prefix_root = flag_val(flag_args, "--prefix-root")
-            .unwrap_or_else(|| "tenants".into())
-            .trim_matches('/')
-            .to_string();
+    let shutdown = wait_for_termination_signal();
+    tokio::pin!(shutdown);
 
-        let state = Arc::new(std::sync::Mutex::new((
-            std::collections::BTreeMap::<String, WalReplicator>::new(),
-            std::collections::HashSet::<String>::new(),
-        )));
-
-        let run_tenant_pass = {
-            let state = Arc::clone(&state);
-            let store = Arc::clone(&store);
-            let tenants_dir = tenants_dir.clone();
-            let prefix_root = prefix_root.clone();
-            let base_key = base_key.clone();
-            let rep_cfg = rep_cfg.clone();
-            move || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                let (ref mut replicators, ref mut fenced) = *guard;
-                let discovered = discover_tenant_dbs(&tenants_dir);
-                for (tid, db_path) in discovered {
-                    if let std::collections::btree_map::Entry::Vacant(e) = replicators.entry(tid) {
-                        let prefix = if prefix_root.is_empty() {
-                            e.key().clone()
-                        } else {
-                            format!("{prefix_root}/{}", e.key())
-                        };
-                        let key = match (&base_key, per_tenant_key) {
-                            (Some(k), true) => Some(k.derive_for_tenant(e.key())?),
-                            (Some(k), false) => Some(k.clone()),
-                            (None, _) => None,
-                        };
-                        e.insert(WalReplicator::with_config(
-                            Arc::clone(&store),
-                            db_path,
-                            prefix,
-                            key,
-                            rep_cfg.clone(),
-                        ));
+    // Optional exclusive volume flock handoff (Kamal zero-downtime deploy overlap!).
+    // Waits cleanly for the previous container's replicator to drain and release its lock.
+    let mut _volume_lock: Option<VolumeLock> = None;
+    if let Some(ref lock_path) = lock_file {
+        let mut logged_wait = false;
+        loop {
+            match VolumeLock::try_acquire(lock_path)? {
+                Some(lock) => {
+                    info!(lock = %lock.path().display(), "acquired exclusive replication volume lock");
+                    _volume_lock = Some(lock);
+                    break;
+                }
+                None => {
+                    if once {
+                        return Err(format!(
+                            "replication volume lock {} is held by another process",
+                            lock_path.display()
+                        )
+                        .into());
+                    }
+                    if !logged_wait {
+                        info!(lock = %lock_path.display(), "waiting for previous container to release replication volume lock");
+                        logged_wait = true;
+                    }
+                    tokio::select! {
+                        _ = &mut shutdown => {
+                            info!(lock = %lock_path.display(), "received termination signal while waiting for volume lock; exiting cleanly");
+                            return Ok(0);
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(100)) => {}
                     }
                 }
-                let outcomes = sync_tenants_parallel(replicators, fenced);
-                for out in outcomes {
-                    match out {
-                        Ok(r) if r.mode != "noop" || r.checkpointed || r.compacted => {
-                            println!("{}", serde_json::to_string(&r)?);
-                        }
-                        Ok(_) => {}
-                        Err((tid, VfsError::Fenced)) => {
-                            error!(
-                                tenant = %tid,
-                                "SPLIT-BRAIN FENCED (412 Precondition Failed): another host advanced this tenant's LTX txid; halting replication for this tenant"
-                            );
-                        }
-                        Err((tid, e)) => {
-                            warn!(tenant = %tid, error = %e, "tenant WAL replication pass failed; will retry");
-                        }
-                    }
-                }
-                Ok(())
             }
-        };
-
-        // Initial pass before spawning child app
-        let pass_init = run_tenant_pass.clone();
-        tokio::task::spawn_blocking(pass_init).await??;
-        if once {
-            return Ok(0);
         }
-
-        let mut child = spawn_replicate_child(exec_cmd.as_deref(), trailing_cmd)?;
-        let shutdown = wait_for_termination_signal();
-        tokio::pin!(shutdown);
-        let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms.max(10)));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-        let exit_code: u8 = loop {
-            tokio::select! {
-                _ = &mut shutdown => {
-                    info!("litebucket replicate received termination signal; draining child & final tenant WALs");
-                    let code = if let Some(ref mut c) = child {
-                        terminate_gracefully(c, Duration::from_secs(25)).await;
-                        c.try_wait().ok().flatten().map(exit_status_to_code).unwrap_or(0)
-                    } else {
-                        0
-                    };
-                    let final_pass = run_tenant_pass.clone();
-                    let _ = tokio::task::spawn_blocking(final_pass).await;
-                    break code;
-                }
-                status_res = async {
-                    if let Some(ref mut c) = child {
-                        c.wait().await
-                    } else {
-                        std::future::pending().await
-                    }
-                } => {
-                    let code = status_res.map(exit_status_to_code).unwrap_or(1);
-                    info!(exit_code = code, "supervised process exited; running final tenant WAL drain");
-                    let final_pass = run_tenant_pass.clone();
-                    let _ = tokio::task::spawn_blocking(final_pass).await;
-                    break code;
-                }
-                _ = ticker.tick() => {
-                    let pass = run_tenant_pass.clone();
-                    if let Err(e) = tokio::task::spawn_blocking(pass).await? {
-                        warn!(error = %e, "multi-tenant WAL sync tick error");
-                    }
-                }
-            }
-        };
-        return Ok(exit_code);
     }
 
-    // Single-database incremental WAL replication mode (`--db <local.sqlite3>`)
-    let prefix = default_prefix(flag_args);
-    let db_path = PathBuf::from(
-        flag_val(flag_args, "--db")
-            .or_else(|| std::env::var("DB_PATH").ok())
-            .ok_or("usage: litebucket replicate (--db <local.sqlite3> [--prefix <p>] | --tenants-dir <dir> [--prefix-root tenants] [--per-tenant-key]) [--interval-ms 100] [--compact-every 64] [--retain 32] [--retain-hours <H>] [--checkpoint-pages 1000] [--once] [--exec \"<cmd>\" | -- <cmd...>]")?,
-    );
-    let eff_key = match (base_key, tenant_key_id) {
-        (Some(k), Some(tid)) => Some(k.derive_for_tenant(&tid)?),
-        (Some(k), None) => Some(k),
-        (None, _) => None,
+    let single_explicit_mode = dbs.len() == 1 && tenants_dir.is_none();
+    let pool_cfg = ReplicatePoolConfig {
+        dbs,
+        tenants_dir,
+        prefix_root,
+        per_tenant_key,
+        auto_restore: true,
+        max_workers: 8,
+        replicator: rep_cfg,
     };
-
-    // On boot, if local file does not exist yet but S3 has data, restore automatically (Litestream parity!)
-    if !db_path.exists() {
-        let st = Arc::clone(&store);
-        let p = prefix.clone();
-        let out = db_path.clone();
-        let k = eff_key.clone();
-        match tokio::task::spawn_blocking(move || {
-            pull_sqlite_file_with_store_opts(st, &p, &out, None, k)
-        })
-        .await?
-        {
-            Ok(rep) => {
-                info!(
-                    prefix = %prefix,
-                    txid = rep.txid,
-                    bytes = rep.bytes_written,
-                    path = %db_path.display(),
-                    "restored local SQLite database from S3/R2 on boot"
-                );
-            }
-            Err(e) => {
-                // Brand-new empty bucket/prefix is expected on first boot; app will initialize DB.
-                info!(prefix = %prefix, detail = %e, "no existing remote snapshot to restore on boot (starting fresh)");
-            }
-        }
-    }
-
-    let replicator = Arc::new(std::sync::Mutex::new(WalReplicator::with_config(
-        store,
-        db_path.clone(),
-        prefix.clone(),
-        eff_key,
-        rep_cfg,
+    let pool = Arc::new(std::sync::Mutex::new(WalReplicatorPool::new(
+        store, base_key, pool_cfg,
     )));
 
-    let run_single_pass = {
-        let replicator = Arc::clone(&replicator);
-        let db_path = db_path.clone();
+    // Auto-restore missing explicit DBs from S3/R2 on boot (Litestream parity!)
+    {
+        let p = Arc::clone(&pool);
+        let restored = tokio::task::spawn_blocking(move || {
+            p.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .restore_missing_explicit_dbs()
+        })
+        .await?;
+        for (pfx, txid, bytes) in restored {
+            info!(prefix = %pfx, txid, bytes, "restored local SQLite database from S3/R2 on boot");
+        }
+    }
+
+    let run_pool_pass = {
+        let pool = Arc::clone(&pool);
         move |emit_noop: bool| -> Result<bool, VfsError> {
-            if !db_path.exists() {
-                return Ok(false);
-            }
-            let mut rep = replicator.lock().unwrap_or_else(|e| e.into_inner());
-            let report = rep.sync_once()?;
-            if report.mode != "noop" || report.checkpointed || report.compacted || emit_noop {
-                if let Ok(line) = serde_json::to_string(&report) {
-                    println!("{line}");
+            let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+            let outcomes = guard.sync_pass();
+            let mut single_fenced = false;
+            for out in outcomes {
+                match out {
+                    Ok(r) if r.mode != "noop" || r.checkpointed || r.compacted || emit_noop => {
+                        if let Ok(line) = serde_json::to_string(&r) {
+                            println!("{line}");
+                        }
+                    }
+                    Ok(_) => {}
+                    Err((pfx, VfsError::Fenced)) => {
+                        error!(
+                            prefix = %pfx,
+                            "SPLIT-BRAIN FENCED (412 Precondition Failed): another host advanced this prefix's LTX txid; halting replication for this prefix"
+                        );
+                        if single_explicit_mode {
+                            single_fenced = true;
+                        }
+                    }
+                    Err((pfx, e)) => {
+                        warn!(prefix = %pfx, error = %e, "WAL replication pass failed; will retry");
+                    }
                 }
-                return Ok(true);
             }
-            Ok(false)
+            if single_fenced {
+                return Err(VfsError::Fenced);
+            }
+            Ok(true)
         }
     };
 
-    // Perform an initial sync before starting child (or return immediately in `--once` mode).
+    // Initial pass before spawning child app (or exit immediately in --once mode).
     if once {
-        let pass = run_single_pass.clone();
-        tokio::task::spawn_blocking(move || pass(true)).await??;
+        let pass = run_pool_pass.clone();
+        tokio::task::spawn_blocking(move || pass(single_explicit_mode)).await??;
         return Ok(0);
     }
-    if db_path.exists() {
-        let pass = run_single_pass.clone();
+    {
+        let pass = run_pool_pass.clone();
         if let Err(VfsError::Fenced) = tokio::task::spawn_blocking(move || pass(false)).await? {
-            error!(
-                %prefix,
-                "SPLIT-BRAIN FENCED (412 Precondition Failed): another host advanced this prefix's LTX txid; refusing to start"
-            );
             return Ok(1);
         }
     }
 
     let mut child = spawn_replicate_child(exec_cmd.as_deref(), trailing_cmd)?;
-    let shutdown = wait_for_termination_signal();
-    tokio::pin!(shutdown);
     let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms.max(10)));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let exit_code: u8 = loop {
         tokio::select! {
             _ = &mut shutdown => {
-                info!(%prefix, "litebucket replicate received termination signal; stopping child & running final WAL drain");
+                info!("litebucket replicate received termination signal; stopping child & running final WAL drain");
                 let code = if let Some(ref mut c) = child {
                     terminate_gracefully(c, Duration::from_secs(25)).await;
                     c.try_wait().ok().flatten().map(exit_status_to_code).unwrap_or(0)
                 } else {
                     0
                 };
-                let final_pass = run_single_pass.clone();
+                let final_pass = run_pool_pass.clone();
                 match tokio::task::spawn_blocking(move || final_pass(false)).await {
-                    Ok(Ok(_)) => info!(%prefix, "final WAL drain to S3/R2 completed cleanly"),
-                    Ok(Err(e)) => error!(%prefix, error = %e, "final WAL drain error"),
-                    Err(e) => error!(%prefix, error = %e, "final WAL drain task panicked"),
+                    Ok(Ok(_)) => info!("final WAL drain to S3/R2 completed cleanly"),
+                    Ok(Err(e)) => error!(error = %e, "final WAL drain error"),
+                    Err(e) => error!(error = %e, "final WAL drain task panicked"),
                 }
                 break code;
             }
@@ -2038,34 +1903,32 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
                 }
             } => {
                 let code = status_res.map(exit_status_to_code).unwrap_or(1);
-                info!(%prefix, exit_code = code, "supervised process exited; running final WAL drain");
-                let final_pass = run_single_pass.clone();
+                info!(exit_code = code, "supervised process exited; running final WAL drain");
+                let final_pass = run_pool_pass.clone();
                 if let Ok(Err(e)) = tokio::task::spawn_blocking(move || final_pass(false)).await {
-                    error!(%prefix, error = %e, "final WAL drain error");
+                    error!(error = %e, "final WAL drain error");
                 }
                 break code;
             }
             _ = ticker.tick() => {
-                let pass = run_single_pass.clone();
+                let pass = run_pool_pass.clone();
                 match tokio::task::spawn_blocking(move || pass(false)).await? {
                     Ok(_) => {}
                     Err(VfsError::Fenced) => {
-                        error!(
-                            %prefix,
-                            "SPLIT-BRAIN FENCED (412 Precondition Failed): another host advanced this prefix's LTX txid; terminating supervised process"
-                        );
+                        error!("SPLIT-BRAIN FENCED (412 Precondition Failed); terminating supervised process");
                         if let Some(ref mut c) = child {
                             terminate_gracefully(c, Duration::from_secs(10)).await;
                         }
                         break 1;
                     }
                     Err(e) => {
-                        warn!(%prefix, error = %e, "WAL replication pass failed; will retry");
+                        warn!(error = %e, "WAL replication pass error");
                     }
                 }
             }
         }
     };
+    drop(_volume_lock);
     Ok(exit_code)
 }
 

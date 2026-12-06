@@ -19,22 +19,22 @@
 //! - **Strict split-brain fencing**: maps S3 `412 Precondition Failed` directly to
 //!   [`VfsError::Fenced`] so a duplicate writer halts cleanly instead of retrying blindly.
 
-use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::Utc;
 use litebucket_cas::{BlockingObjectStore, S3Error};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use crate::crypto::EncryptionKey;
+use crate::crypto::{EncryptionKey, sanitize_tenant_id};
 use crate::ltx::{LTX_FLAG_INCREMENTAL, encode_ltx_entries_with_key};
 use crate::ops::list_ltx_history_with_store;
 use crate::vfs::{
     S3SqliteDb, S3VfsOptions, VfsError, open_local_sqlite, open_local_sqlite_ro,
-    push_sqlite_file_with_store_opts,
+    pull_sqlite_file_with_store_opts, push_sqlite_file_with_store_opts,
 };
 
 const WAL_MAGIC_LE: u32 = 0x377f_0682;
@@ -61,7 +61,8 @@ struct WalFrame {
 }
 
 /// Configuration for [`WalReplicator`] controlling checkpointing, compaction, and PITR retention.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WalReplicatorConfig {
     /// Trigger controlled `PRAGMA wal_checkpoint(TRUNCATE)` once this many WAL frames have been
     /// durably synced to S3/R2 (default `1000` ≈ 4 MB; `0` disables automatic checkpointing).
@@ -890,6 +891,420 @@ fn file_stamp(path: &Path) -> Option<(u64, u64)> {
     Some((mtime, m.len()))
 }
 
+/// Exclusive non-blocking OS file lock (`flock(LOCK_EX | LOCK_NB)`) on a shared Docker/Kamal
+/// storage volume so a new container's replicator waits cleanly for the old container's replicator
+/// to finish its final `SIGTERM` WAL drain before taking over (zero deploy-overlap 412 fencing).
+pub struct VolumeLock {
+    #[allow(dead_code)]
+    file: File,
+    path: PathBuf,
+}
+
+impl VolumeLock {
+    /// Attempt to acquire an exclusive non-blocking lock on `path`.
+    /// Returns `Ok(Some(lock))` if acquired, `Ok(None)` if currently held by another process.
+    pub fn try_acquire(path: impl Into<PathBuf>) -> std::io::Result<Option<Self>> {
+        let path = path.into();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                    || err.raw_os_error() == Some(libc::EAGAIN)
+                {
+                    return Ok(None);
+                }
+                return Err(err);
+            }
+        }
+
+        let _ = file.set_len(0);
+        let _ = file.seek(SeekFrom::Start(0));
+        let _ = writeln!(file, "{}", std::process::id());
+        let _ = file.flush();
+        Ok(Some(Self { file, path }))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for VolumeLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            unsafe {
+                libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+    }
+}
+
+/// One explicit local SQLite file target for [`WalReplicatorPool`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplicateDbTarget {
+    pub path: PathBuf,
+    pub prefix: String,
+    #[serde(default)]
+    pub tenant_key_id: Option<String>,
+}
+
+/// Unified multi-target Gear 1 replication configuration supporting explicit DBs (e.g.
+/// `storage/production.sqlite3`) AND a dynamic `tenants_dir` (`storage/tenants/*.sqlite3` or
+/// `storage/tenants/<slug>/main.sqlite3`) in one shared parallel pool.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplicatePoolConfig {
+    #[serde(default)]
+    pub dbs: Vec<ReplicateDbTarget>,
+    #[serde(default)]
+    pub tenants_dir: Option<PathBuf>,
+    #[serde(default = "default_prefix_root")]
+    pub prefix_root: String,
+    #[serde(default)]
+    pub per_tenant_key: bool,
+    #[serde(default = "default_auto_restore")]
+    pub auto_restore: bool,
+    #[serde(default = "default_max_workers")]
+    pub max_workers: usize,
+    #[serde(default = "WalReplicatorConfig::production")]
+    pub replicator: WalReplicatorConfig,
+}
+
+fn default_prefix_root() -> String {
+    "tenants".into()
+}
+
+fn default_auto_restore() -> bool {
+    true
+}
+
+fn default_max_workers() -> usize {
+    8
+}
+
+impl Default for ReplicatePoolConfig {
+    fn default() -> Self {
+        Self {
+            dbs: Vec::new(),
+            tenants_dir: None,
+            prefix_root: default_prefix_root(),
+            per_tenant_key: false,
+            auto_restore: default_auto_restore(),
+            max_workers: default_max_workers(),
+            replicator: WalReplicatorConfig::production(),
+        }
+    }
+}
+
+/// Live telemetry snapshot of a [`WalReplicatorPool`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplicatePoolSnapshot {
+    pub active_databases: usize,
+    pub fenced_prefixes: Vec<String>,
+    pub total_syncs: u64,
+    pub total_checkpoints: u64,
+    pub total_compactions: u64,
+    pub total_errors: u64,
+}
+
+/// Discover per-tenant SQLite databases under `tenants_dir`.
+/// Supports both flat files (`tenants/<slug>.sqlite3`, e.g. Rails `activerecord-tenanted`)
+/// and nested dirs (`tenants/<slug>/main.sqlite3`, e.g. `laravel-tenanted`).
+pub fn discover_tenant_dbs(tenants_dir: &Path) -> Vec<(String, PathBuf)> {
+    let mut found = Vec::new();
+    let Ok(entries) = std::fs::read_dir(tenants_dir) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = entry.file_name().to_str().map(|s| s.to_string()) else {
+            continue;
+        };
+        if path.is_dir() {
+            let Ok(tid) = sanitize_tenant_id(&name) else {
+                continue;
+            };
+            let candidates = [
+                path.join("main.sqlite3"),
+                path.join("main.sqlite"),
+                path.join("production.sqlite3"),
+                path.join(format!("{tid}.sqlite3")),
+            ];
+            if let Some(db) = candidates.into_iter().find(|p| p.is_file()) {
+                found.push((tid, db));
+            }
+        } else if path.is_file() {
+            let stem = name
+                .strip_suffix(".sqlite3")
+                .or_else(|| name.strip_suffix(".sqlite"))
+                .or_else(|| name.strip_suffix(".db"));
+            if let Some(raw_tid) = stem
+                && let Ok(tid) = sanitize_tenant_id(raw_tid)
+            {
+                found.push((tid, path));
+            }
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found
+}
+
+/// Multi-target parallel Gear 1 WAL replicator pool managing explicit DB targets (such as a shared
+/// `primary` database) AND dynamically discovered per-tenant SQLite databases in one process.
+pub struct WalReplicatorPool {
+    store: Arc<dyn BlockingObjectStore>,
+    base_key: Option<EncryptionKey>,
+    config: ReplicatePoolConfig,
+    explicit_prefixes: HashSet<String>,
+    replicators: BTreeMap<String, WalReplicator>,
+    fenced_prefixes: HashSet<String>,
+    restored_attempted: HashSet<String>,
+    total_syncs: u64,
+    total_checkpoints: u64,
+    total_compactions: u64,
+    total_errors: u64,
+}
+
+impl WalReplicatorPool {
+    pub fn new(
+        store: Arc<dyn BlockingObjectStore>,
+        base_key: Option<EncryptionKey>,
+        config: ReplicatePoolConfig,
+    ) -> Self {
+        let explicit_prefixes = config
+            .dbs
+            .iter()
+            .map(|d| d.prefix.trim_matches('/').to_string())
+            .collect();
+        Self {
+            store,
+            base_key,
+            config,
+            explicit_prefixes,
+            replicators: BTreeMap::new(),
+            fenced_prefixes: HashSet::new(),
+            restored_attempted: HashSet::new(),
+            total_syncs: 0,
+            total_checkpoints: 0,
+            total_compactions: 0,
+            total_errors: 0,
+        }
+    }
+
+    /// Auto-restore any missing explicit `dbs` from S3/R2 on boot (once per target).
+    pub fn restore_missing_explicit_dbs(&mut self) -> Vec<(String, u64, u64)> {
+        if !self.config.auto_restore {
+            return Vec::new();
+        }
+        let mut restored = Vec::new();
+        for target in &self.config.dbs {
+            let prefix = target.prefix.trim_matches('/').to_string();
+            if target.path.exists() || !self.restored_attempted.insert(prefix.clone()) {
+                continue;
+            }
+            let key = match (&self.base_key, target.tenant_key_id.as_deref()) {
+                (Some(k), Some(tid)) => k.derive_for_tenant(tid).ok(),
+                (Some(k), None) => Some(k.clone()),
+                (None, _) => None,
+            };
+            if let Ok(rep) = pull_sqlite_file_with_store_opts(
+                Arc::clone(&self.store),
+                &prefix,
+                &target.path,
+                None,
+                key,
+            ) {
+                restored.push((prefix, rep.txid, rep.bytes_written));
+            }
+        }
+        restored
+    }
+
+    /// Discover new explicit/tenant DBs, prune deleted dynamic tenant DBs, and execute one parallel
+    /// replication pass (up to `config.max_workers` concurrent HTTP/2 workers).
+    pub fn sync_pass(&mut self) -> Vec<Result<WalSyncReport, (String, VfsError)>> {
+        // 1. Register explicit DB targets once their local files exist
+        for target in &self.config.dbs {
+            if !target.path.exists() {
+                continue;
+            }
+            let prefix = target.prefix.trim_matches('/').to_string();
+            if !self.replicators.contains_key(&prefix) {
+                let key = match (&self.base_key, target.tenant_key_id.as_deref()) {
+                    (Some(k), Some(tid)) => match k.derive_for_tenant(tid) {
+                        Ok(dk) => Some(dk),
+                        Err(e) => {
+                            self.total_errors += 1;
+                            tracing::warn!(prefix = %prefix, error = %e, "failed to derive tenant key");
+                            continue;
+                        }
+                    },
+                    (Some(k), None) => Some(k.clone()),
+                    (None, _) => None,
+                };
+                self.replicators.insert(
+                    prefix.clone(),
+                    WalReplicator::with_config(
+                        Arc::clone(&self.store),
+                        target.path.clone(),
+                        prefix,
+                        key,
+                        self.config.replicator.clone(),
+                    ),
+                );
+            }
+        }
+
+        // 2. Dynamically discover new per-tenant DBs under `tenants_dir` (zero restart!)
+        if let Some(ref tdir) = self.config.tenants_dir {
+            let root = self.config.prefix_root.trim_matches('/');
+            for (tid, db_path) in discover_tenant_dbs(tdir) {
+                let prefix = if root.is_empty() {
+                    tid.clone()
+                } else {
+                    format!("{root}/{tid}")
+                };
+                if !self.replicators.contains_key(&prefix) {
+                    let key = match (&self.base_key, self.config.per_tenant_key) {
+                        (Some(k), true) => match k.derive_for_tenant(&tid) {
+                            Ok(dk) => Some(dk),
+                            Err(e) => {
+                                self.total_errors += 1;
+                                tracing::warn!(tenant = %tid, error = %e, "failed to derive per-tenant key");
+                                continue;
+                            }
+                        },
+                        (Some(k), false) => Some(k.clone()),
+                        (None, _) => None,
+                    };
+                    self.replicators.insert(
+                        prefix.clone(),
+                        WalReplicator::with_config(
+                            Arc::clone(&self.store),
+                            db_path,
+                            prefix,
+                            key,
+                            self.config.replicator.clone(),
+                        ),
+                    );
+                }
+            }
+        }
+
+        // 3. Prune deleted dynamic tenant DBs cleanly (prevents leaks & log spam after offboarding)
+        let explicit = &self.explicit_prefixes;
+        self.replicators
+            .retain(|pfx, rep| explicit.contains(pfx) || rep.db_path().exists());
+
+        // 4. Collect unfenced, existing replicators for parallel execution
+        let mut active: Vec<(String, WalReplicator)> = Vec::new();
+        let keys: Vec<String> = self.replicators.keys().cloned().collect();
+        for k in keys {
+            if self.fenced_prefixes.contains(&k) {
+                continue;
+            }
+            if let Some(rep) = self.replicators.get(&k)
+                && !rep.db_path().exists()
+            {
+                continue;
+            }
+            if let Some(rep) = self.replicators.remove(&k) {
+                active.push((k, rep));
+            }
+        }
+        if active.is_empty() {
+            return Vec::new();
+        }
+
+        let max_w = self.config.max_workers.clamp(1, 16);
+        let workers = active.len().min(max_w);
+        let chunk_size = active.len().div_ceil(workers);
+        let mut results: Vec<Result<WalSyncReport, (String, VfsError)>> = Vec::new();
+
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for chunk in active.chunks_mut(chunk_size) {
+                handles.push(s.spawn(move || {
+                    let mut local_out = Vec::with_capacity(chunk.len());
+                    for (pfx, rep) in chunk.iter_mut() {
+                        match rep.sync_once() {
+                            Ok(r) => local_out.push(Ok(r)),
+                            Err(e) => local_out.push(Err((pfx.clone(), e))),
+                        }
+                    }
+                    local_out
+                }));
+            }
+            for h in handles {
+                if let Ok(mut part) = h.join() {
+                    results.append(&mut part);
+                }
+            }
+        });
+
+        for (pfx, rep) in active {
+            self.replicators.insert(pfx, rep);
+        }
+        for res in &results {
+            match res {
+                Ok(r) => {
+                    if r.mode != "noop" {
+                        self.total_syncs += 1;
+                    }
+                    if r.checkpointed {
+                        self.total_checkpoints += 1;
+                    }
+                    if r.compacted {
+                        self.total_compactions += 1;
+                    }
+                }
+                Err((pfx, VfsError::Fenced)) => {
+                    self.fenced_prefixes.insert(pfx.clone());
+                    self.total_errors += 1;
+                }
+                Err(_) => {
+                    self.total_errors += 1;
+                }
+            }
+        }
+        results
+    }
+
+    pub fn fenced_prefixes(&self) -> &HashSet<String> {
+        &self.fenced_prefixes
+    }
+
+    pub fn snapshot(&self) -> ReplicatePoolSnapshot {
+        let mut fenced: Vec<String> = self.fenced_prefixes.iter().cloned().collect();
+        fenced.sort();
+        ReplicatePoolSnapshot {
+            active_databases: self.replicators.len(),
+            fenced_prefixes: fenced,
+            total_syncs: self.total_syncs,
+            total_checkpoints: self.total_checkpoints,
+            total_compactions: self.total_compactions,
+            total_errors: self.total_errors,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1223,6 +1638,113 @@ mod tests {
 
         drop(rep);
         drop(local);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn volume_lock_enforces_exclusive_kamal_handoff() {
+        let dir = std::env::temp_dir().join(format!("lv-vlock-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock_path = dir.join("litebucket.lock");
+
+        let lock_a = VolumeLock::try_acquire(&lock_path)
+            .unwrap()
+            .expect("first container acquires lock");
+        let contender = VolumeLock::try_acquire(&lock_path).unwrap();
+        assert!(
+            contender.is_none(),
+            "second container must wait while first holds flock"
+        );
+
+        drop(lock_a);
+        let lock_b = VolumeLock::try_acquire(&lock_path)
+            .unwrap()
+            .expect("second container acquires lock immediately after first drains & drops");
+        assert_eq!(lock_b.path(), lock_path.as_path());
+        drop(lock_b);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pool_replicates_primary_plus_dynamic_tenants_and_prunes_deleted() {
+        let dir = std::env::temp_dir().join(format!("lv-pool-{}", uuid::Uuid::new_v4()));
+        let tdir = dir.join("tenants");
+        std::fs::create_dir_all(&tdir).unwrap();
+
+        let primary_path = dir.join("production.sqlite3");
+        let alpha_path = tdir.join("alpha.sqlite3");
+        let beta_path = tdir.join("beta.sqlite3");
+
+        for (p, label) in [
+            (&primary_path, "primary"),
+            (&alpha_path, "alpha"),
+            (&beta_path, "beta"),
+        ] {
+            let c = Connection::open(p).unwrap();
+            c.execute_batch(&format!(
+                "PRAGMA journal_mode=WAL; CREATE TABLE info (v TEXT); INSERT INTO info VALUES ('{label}');"
+            ))
+            .unwrap();
+        }
+
+        let store = Arc::new(MemStore::default());
+        let cfg = ReplicatePoolConfig {
+            dbs: vec![ReplicateDbTarget {
+                path: primary_path.clone(),
+                prefix: "v2/primary".into(),
+                tenant_key_id: None,
+            }],
+            tenants_dir: Some(tdir.clone()),
+            prefix_root: "v2/tenants".into(),
+            per_tenant_key: false,
+            auto_restore: true,
+            max_workers: 4,
+            replicator: WalReplicatorConfig::default(),
+        };
+        let mut pool = WalReplicatorPool::new(
+            Arc::clone(&store) as Arc<dyn BlockingObjectStore>,
+            None,
+            cfg,
+        );
+
+        // Pass 1: primary + alpha + beta all bootstrap in parallel
+        let res1 = pool.sync_pass();
+        assert_eq!(res1.len(), 3);
+        assert!(res1.iter().all(|r| r.is_ok()));
+        assert_eq!(pool.snapshot().active_databases, 3);
+
+        // Dynamically create tenant `gamma` and delete `beta` (zero restart!)
+        let gamma_path = tdir.join("gamma.sqlite3");
+        {
+            let c = Connection::open(&gamma_path).unwrap();
+            c.execute_batch(
+                "PRAGMA journal_mode=WAL; CREATE TABLE info (v TEXT); INSERT INTO info VALUES ('gamma');",
+            )
+            .unwrap();
+        }
+        let _ = std::fs::remove_file(&beta_path);
+        let _ = std::fs::remove_file(wal_path_for(&beta_path));
+
+        let res2 = pool.sync_pass();
+        assert!(res2.iter().all(|r| r.is_ok()));
+        assert_eq!(
+            pool.snapshot().active_databases,
+            3,
+            "primary + alpha + gamma active; beta pruned"
+        );
+
+        // Verify Gear 2 VFS reads `v2/primary` and `v2/tenants/gamma` directly!
+        let vfs_gamma = S3SqliteDb::open_with_store(
+            Arc::clone(&store) as Arc<dyn BlockingObjectStore>,
+            S3VfsOptions::new("v2/tenants/gamma"),
+        )
+        .unwrap();
+        let val: String = vfs_gamma
+            .conn()
+            .query_row("SELECT v FROM info", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(val, "gamma");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

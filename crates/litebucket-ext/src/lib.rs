@@ -372,3 +372,384 @@ pub unsafe extern "C" fn litebucket_doctor(out_buf: *mut c_char, out_cap: usize)
     };
     write_c_string_to_buf(&json, out_buf, out_cap)
 }
+
+// ---------- Gear 1 (Local WAL -> S3/R2) Non-Blocking Replicator FFI ----------
+
+#[derive(serde::Deserialize)]
+struct ReplicateFfiConfig {
+    #[serde(default)]
+    dbs: Vec<litebucket_vfs::ReplicateDbTarget>,
+    #[serde(default)]
+    tenants_dir: Option<std::path::PathBuf>,
+    #[serde(default = "default_ffi_prefix_root")]
+    prefix_root: String,
+    #[serde(default)]
+    per_tenant_key: bool,
+    #[serde(default)]
+    lock_file: Option<std::path::PathBuf>,
+    #[serde(default = "default_ffi_interval_ms")]
+    interval_ms: u64,
+    #[serde(default = "default_ffi_auto_restore")]
+    auto_restore: bool,
+    #[serde(default = "default_ffi_max_workers")]
+    max_workers: usize,
+    #[serde(default)]
+    checkpoint_pages: Option<usize>,
+    #[serde(default)]
+    compact_every: Option<u64>,
+    #[serde(default)]
+    retain_txids: Option<u64>,
+    #[serde(default)]
+    retain_hours: Option<u64>,
+    #[serde(default)]
+    once: bool,
+}
+
+fn default_ffi_prefix_root() -> String {
+    "tenants".into()
+}
+
+fn default_ffi_interval_ms() -> u64 {
+    100
+}
+
+fn default_ffi_auto_restore() -> bool {
+    true
+}
+
+fn default_ffi_max_workers() -> usize {
+    8
+}
+
+#[derive(Clone, serde::Serialize)]
+struct ReplicateFfiStatus {
+    running: bool,
+    waiting_for_lock: bool,
+    finished: bool,
+    active_databases: usize,
+    fenced_prefixes: Vec<String>,
+    total_syncs: u64,
+    total_checkpoints: u64,
+    total_compactions: u64,
+    total_errors: u64,
+    last_error: Option<String>,
+}
+
+struct ReplicateHandle {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    status: std::sync::Arc<std::sync::Mutex<ReplicateFfiStatus>>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+static REPLICATE_HANDLES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::BTreeMap<i64, ReplicateHandle>>,
+> = std::sync::OnceLock::new();
+static NEXT_REPLICATE_HANDLE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
+
+fn replicate_handles()
+-> &'static std::sync::Mutex<std::collections::BTreeMap<i64, ReplicateHandle>> {
+    REPLICATE_HANDLES.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+}
+
+/// C-ABI export starting a background Gear 1 incremental WAL replicator thread (local SQLite ->
+/// S3/R2 LTX) without blocking the host VM (e.g. Ruby GVL / Falcon / Puma signal handling).
+///
+/// Accepts JSON config (`dbs`, `tenants_dir`, `prefix_root`, `per_tenant_key`, `lock_file`,
+/// `interval_ms`, `auto_restore`, `max_workers`, `checkpoint_pages`, `compact_every`,
+/// `retain_txids`, `retain_hours`, `once`). Returns a positive handle id (`> 0`) on success, or
+/// `-1` on invalid config / missing credentials (writing the error message to `out_err_buf`).
+///
+/// # Safety
+/// `config_json` must be a valid NUL-terminated UTF-8 C string; if `out_err_buf` is non-null, it
+/// must point to a writable buffer of at least `out_err_cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn litebucket_replicate_start(
+    config_json: *const c_char,
+    out_err_buf: *mut c_char,
+    out_err_cap: usize,
+) -> i64 {
+    let write_err = |msg: &str| {
+        if !out_err_buf.is_null() && out_err_cap > 0 {
+            let _ = write_c_string_to_buf(msg, out_err_buf, out_err_cap);
+        }
+    };
+    if config_json.is_null() {
+        write_err("config_json must not be null");
+        return -1;
+    }
+    let Ok(cfg_str) = unsafe { CStr::from_ptr(config_json) }.to_str() else {
+        write_err("config_json is not valid UTF-8");
+        return -1;
+    };
+    let cfg: ReplicateFfiConfig = match serde_json::from_str(cfg_str) {
+        Ok(c) => c,
+        Err(e) => {
+            write_err(&format!("invalid replicate config JSON: {e}"));
+            return -1;
+        }
+    };
+    if cfg.dbs.is_empty() && cfg.tenants_dir.is_none() {
+        write_err("replicate config requires at least one entry in `dbs` or a `tenants_dir`");
+        return -1;
+    }
+
+    let s3_cfg = match litebucket_cas::S3Config::from_env() {
+        Ok(c) => c,
+        Err(e) => {
+            write_err(&format!("S3 config error: {e}"));
+            return -1;
+        }
+    };
+    let client = match litebucket_cas::BlockingS3Client::new(s3_cfg) {
+        Ok(c) => c,
+        Err(e) => {
+            write_err(&format!("S3 client init error: {e}"));
+            return -1;
+        }
+    };
+    let base_key = match litebucket_vfs::EncryptionKey::from_env() {
+        Ok(k) => k,
+        Err(e) => {
+            write_err(&format!("encryption key error: {e}"));
+            return -1;
+        }
+    };
+
+    let mut rep_cfg = litebucket_vfs::WalReplicatorConfig::production();
+    if let Some(n) = cfg.checkpoint_pages {
+        rep_cfg.checkpoint_threshold_pages = n;
+    }
+    if let Some(n) = cfg.compact_every {
+        rep_cfg.compact_every_txids = n;
+    }
+    if let Some(n) = cfg.retain_txids {
+        rep_cfg.retain_txids = n;
+    }
+    let retain_hours = cfg.retain_hours.unwrap_or_else(|| {
+        std::env::var("LITEBUCKET_RETAIN_HOURS")
+            .or_else(|_| std::env::var("S3LTX_RETAIN_HOURS"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    });
+    rep_cfg.retain_duration_secs = retain_hours.saturating_mul(3600);
+
+    let pool_cfg = litebucket_vfs::ReplicatePoolConfig {
+        dbs: cfg.dbs,
+        tenants_dir: cfg.tenants_dir,
+        prefix_root: cfg.prefix_root,
+        per_tenant_key: cfg.per_tenant_key,
+        auto_restore: cfg.auto_restore,
+        max_workers: cfg.max_workers,
+        replicator: rep_cfg,
+    };
+    let lock_file = cfg.lock_file;
+    let interval = std::time::Duration::from_millis(cfg.interval_ms.max(10));
+    let once = cfg.once;
+
+    let store: std::sync::Arc<dyn litebucket_cas::BlockingObjectStore> =
+        std::sync::Arc::new(client);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let status = std::sync::Arc::new(std::sync::Mutex::new(ReplicateFfiStatus {
+        running: true,
+        waiting_for_lock: lock_file.is_some(),
+        finished: false,
+        active_databases: 0,
+        fenced_prefixes: Vec::new(),
+        total_syncs: 0,
+        total_checkpoints: 0,
+        total_compactions: 0,
+        total_errors: 0,
+        last_error: None,
+    }));
+
+    let stop_bg = std::sync::Arc::clone(&stop);
+    let status_bg = std::sync::Arc::clone(&status);
+
+    let join = match std::thread::Builder::new()
+        .name("litebucket-replicate".into())
+        .spawn(move || {
+            use std::sync::atomic::Ordering;
+
+            let mut _volume_lock: Option<litebucket_vfs::VolumeLock> = None;
+            if let Some(ref lock_path) = lock_file {
+                loop {
+                    if stop_bg.load(Ordering::Acquire) {
+                        let mut st = status_bg.lock().unwrap_or_else(|e| e.into_inner());
+                        st.running = false;
+                        st.waiting_for_lock = false;
+                        st.finished = true;
+                        return;
+                    }
+                    match litebucket_vfs::VolumeLock::try_acquire(lock_path) {
+                        Ok(Some(lock)) => {
+                            _volume_lock = Some(lock);
+                            let mut st = status_bg.lock().unwrap_or_else(|e| e.into_inner());
+                            st.waiting_for_lock = false;
+                            break;
+                        }
+                        Ok(None) => {
+                            if once {
+                                let mut st = status_bg.lock().unwrap_or_else(|e| e.into_inner());
+                                st.running = false;
+                                st.waiting_for_lock = false;
+                                st.finished = true;
+                                st.total_errors += 1;
+                                st.last_error = Some(format!(
+                                    "replication volume lock {} is held by another process",
+                                    lock_path.display()
+                                ));
+                                return;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                        }
+                        Err(e) => {
+                            let mut st = status_bg.lock().unwrap_or_else(|e| e.into_inner());
+                            st.running = false;
+                            st.waiting_for_lock = false;
+                            st.finished = true;
+                            st.total_errors += 1;
+                            st.last_error = Some(format!("volume lock error: {e}"));
+                            return;
+                        }
+                    }
+                }
+            }
+
+            let mut pool = litebucket_vfs::WalReplicatorPool::new(store, base_key, pool_cfg);
+            let _ = pool.restore_missing_explicit_dbs();
+
+            let update_status = |pool: &litebucket_vfs::WalReplicatorPool,
+                                 outcomes: &[Result<
+                litebucket_vfs::WalSyncReport,
+                (String, litebucket_vfs::VfsError),
+            >]| {
+                let snap = pool.snapshot();
+                let mut last_err = None;
+                for out in outcomes {
+                    if let Err((pfx, e)) = out {
+                        last_err = Some(format!("{pfx}: {e}"));
+                    }
+                }
+                let mut st = status_bg.lock().unwrap_or_else(|e| e.into_inner());
+                st.active_databases = snap.active_databases;
+                st.fenced_prefixes = snap.fenced_prefixes;
+                st.total_syncs = snap.total_syncs;
+                st.total_checkpoints = snap.total_checkpoints;
+                st.total_compactions = snap.total_compactions;
+                st.total_errors = snap.total_errors;
+                if last_err.is_some() {
+                    st.last_error = last_err;
+                }
+            };
+
+            let first = pool.sync_pass();
+            update_status(&pool, &first);
+
+            if !once {
+                while !stop_bg.load(Ordering::Acquire) {
+                    // Sleep in short slices so stop requests trigger final WAL drain promptly.
+                    let mut slept = std::time::Duration::ZERO;
+                    let step = std::time::Duration::from_millis(25);
+                    while slept < interval && !stop_bg.load(Ordering::Acquire) {
+                        let rem = interval.saturating_sub(slept);
+                        let dt = rem.min(step);
+                        std::thread::sleep(dt);
+                        slept += dt;
+                    }
+                    if stop_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let outcomes = pool.sync_pass();
+                    update_status(&pool, &outcomes);
+                }
+
+                // Guaranteed final WAL drain before releasing `_volume_lock` (RPO = 0)!
+                let final_outcomes = pool.sync_pass();
+                update_status(&pool, &final_outcomes);
+            }
+
+            drop(_volume_lock);
+            let mut st = status_bg.lock().unwrap_or_else(|e| e.into_inner());
+            st.running = false;
+            st.waiting_for_lock = false;
+            st.finished = true;
+        }) {
+        Ok(j) => j,
+        Err(e) => {
+            write_err(&format!("failed to spawn replicator thread: {e}"));
+            return -1;
+        }
+    };
+
+    let id = NEXT_REPLICATE_HANDLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut map = replicate_handles()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.insert(
+        id,
+        ReplicateHandle {
+            stop,
+            status,
+            join: Some(join),
+        },
+    );
+    id
+}
+
+/// C-ABI export returning live JSON status for a running Gear 1 replicator handle.
+/// Returns byte length written (`>= 0`), `-(needed_bytes)` if `out_cap` is too small, or `-1`
+/// if `handle_id` is unknown.
+///
+/// # Safety
+/// If `out_buf` is non-null, it must point to a writable buffer of at least `out_cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn litebucket_replicate_status(
+    handle_id: i64,
+    out_buf: *mut c_char,
+    out_cap: usize,
+) -> isize {
+    let status_arc = {
+        let map = replicate_handles()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.get(&handle_id).map(|h| std::sync::Arc::clone(&h.status))
+    };
+    let Some(status_arc) = status_arc else {
+        return -1;
+    };
+    let snap = status_arc.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let json = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".into());
+    write_c_string_to_buf(&json, out_buf, out_cap)
+}
+
+/// C-ABI export stopping a Gear 1 replicator handle, running its final WAL drain, releasing any
+/// held `lock_file` (`flock`), joining its background thread, and writing final JSON status to
+/// `out_buf`. Returns byte length written (`>= 0`), `-(needed_bytes)` if `out_cap` is too small,
+/// or `-1` if `handle_id` is unknown.
+///
+/// # Safety
+/// If `out_buf` is non-null, it must point to a writable buffer of at least `out_cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn litebucket_replicate_stop(
+    handle_id: i64,
+    out_buf: *mut c_char,
+    out_cap: usize,
+) -> isize {
+    let mut handle = {
+        let mut map = replicate_handles()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.remove(&handle_id)
+    };
+    let Some(ref mut h) = handle else {
+        return -1;
+    };
+    h.stop.store(true, std::sync::atomic::Ordering::Release);
+    if let Some(j) = h.join.take() {
+        let _ = j.join();
+    }
+    let snap = h.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let json = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".into());
+    write_c_string_to_buf(&json, out_buf, out_cap)
+}

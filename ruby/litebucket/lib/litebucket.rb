@@ -294,6 +294,160 @@ module LiteBucket
       JSON.parse(raw)
     end
 
+    # Handle returned by `LiteBucket.start_replicator` for non-blocking Gear 1 (local WAL -> S3/R2)
+    # replication. Runs on a dedicated Rust OS thread so Ruby's GVL and `Signal.trap` stay responsive.
+    class ReplicatorHandle
+      attr_reader :id
+
+      def initialize(id)
+        @id = id
+        @stopped = false
+      end
+
+      def status
+        return @final_status if @stopped
+
+        LiteBucket.replicator_status(@id)
+      end
+
+      def running?
+        st = status
+        st && st["running"] == true
+      end
+
+      def finished?
+        st = status
+        st.nil? || st["finished"] == true
+      end
+
+      def waiting_for_lock?
+        st = status
+        st && st["waiting_for_lock"] == true
+      end
+
+      # Signal the background replicator to run its final zero-RPO WAL drain, release any held
+      # `lock_file` (`flock`), join its Rust thread, and return the final status Hash.
+      def stop!
+        return @final_status if @stopped
+
+        @stopped = true
+        @final_status = LiteBucket.stop_replicator!(@id)
+      end
+    end
+
+    # Start a non-blocking Gear 1 incremental WAL replicator (local SQLite -> S3/R2 LTX) on a
+    # dedicated Rust thread inside `liblitebucket.so`.
+    #
+    # Supports explicit `dbs` (e.g. `[{ path: "storage/production.sqlite3", prefix: "v2/primary" }]`)
+    # AND dynamic `tenants_dir` (`"storage/tenants"`) in one parallel pool, plus an optional
+    # `lock_file` (`flock`) for zero-overlap Kamal container handoffs.
+    def start_replicator(
+      dbs: [],
+      tenants_dir: nil,
+      prefix_root: "tenants",
+      per_tenant_key: false,
+      lock_file: nil,
+      interval_ms: 100,
+      auto_restore: true,
+      max_workers: 8,
+      checkpoint_pages: nil,
+      compact_every: nil,
+      retain_txids: nil,
+      retain_hours: nil,
+      once: false
+    )
+      register!(required: true)
+      fn = fiddle_replicate_start_fn
+      raise "liblitebucket does not export litebucket_replicate_start (upgrade liblitebucket.so)" unless fn
+
+      normalized_dbs = Array(dbs).map do |entry|
+        case entry
+        when Hash
+          h = entry.transform_keys(&:to_s)
+          {
+            "path" => h.fetch("path").to_s,
+            "prefix" => h.fetch("prefix").to_s,
+            "tenant_key_id" => h["tenant_key_id"]&.to_s
+          }.compact
+        else
+          raise ArgumentError, "each dbs entry must be a Hash with :path and :prefix"
+        end
+      end
+
+      payload = {
+        "dbs" => normalized_dbs,
+        "tenants_dir" => tenants_dir&.to_s,
+        "prefix_root" => prefix_root.to_s,
+        "per_tenant_key" => !!per_tenant_key,
+        "lock_file" => lock_file&.to_s,
+        "interval_ms" => interval_ms.to_i,
+        "auto_restore" => !!auto_restore,
+        "max_workers" => max_workers.to_i,
+        "checkpoint_pages" => checkpoint_pages&.to_i,
+        "compact_every" => compact_every&.to_i,
+        "retain_txids" => retain_txids&.to_i,
+        "retain_hours" => retain_hours&.to_i,
+        "once" => !!once
+      }.compact
+
+      json = JSON.generate(payload)
+      err_buf = +"\0" * 1024
+      id = fn.call(Fiddle::Pointer[json], Fiddle::Pointer[err_buf], err_buf.bytesize)
+      if id <= 0
+        msg = err_buf.split("\0", 2).first.to_s.strip
+        raise "LiteBucket.start_replicator failed: #{msg.empty? ? 'unknown error' : msg}"
+      end
+
+      ReplicatorHandle.new(id)
+    end
+
+    # Return live status Hash for a running Gear 1 replicator handle ID.
+    def replicator_status(handle_id)
+      fn = fiddle_replicate_status_fn
+      return nil unless fn
+
+      raw = read_c_string_from_handle_fn(fn, handle_id.to_i, initial_cap: 2048)
+      return nil if raw.nil? || raw.empty?
+
+      JSON.parse(raw)
+    end
+
+    # Stop a running Gear 1 replicator handle, running its final WAL drain and releasing `lock_file`.
+    def stop_replicator!(handle_id)
+      fn = fiddle_replicate_stop_fn
+      return nil unless fn
+
+      raw = read_c_string_from_handle_fn(fn, handle_id.to_i, initial_cap: 2048)
+      return nil if raw.nil? || raw.empty?
+
+      JSON.parse(raw)
+    end
+
+    # Run Gear 1 incremental WAL replication in the foreground with clean Ruby `SIGTERM`/`SIGINT`
+    # handling, guaranteed final WAL drain (`RPO = 0`), and `lock_file` release on exit.
+    def replicate(**opts)
+      handle = start_replicator(**opts)
+      stop_requested = false
+      prev_handlers = {}
+      %w[TERM INT].each do |sig|
+        prev_handlers[sig] = Signal.trap(sig) { stop_requested = true }
+      end
+
+      begin
+        until stop_requested || handle.finished?
+          sleep(0.05)
+        end
+      ensure
+        prev_handlers.each do |sig, prev|
+          Signal.trap(sig, prev) if prev
+        rescue ArgumentError
+          nil
+        end
+        final = handle.stop!
+      end
+      final
+    end
+
     # Safe hook for clustered Puma (`before_fork { LiteBucket.before_fork! }`):
     # flushes all staged writes, releases distributed write leases, and disconnects ActiveRecord
     # pools BEFORE `fork()` so child workers never inherit stale handles or dead background threads.
@@ -795,6 +949,71 @@ module LiteBucket
       rescue StandardError
         nil
       end
+    end
+
+    def fiddle_replicate_start_fn
+      return @fiddle_replicate_start_fn if defined?(@fiddle_replicate_start_fn)
+
+      @fiddle_replicate_start_fn = begin
+        return nil unless fiddle_handle
+
+        sym = fiddle_handle["litebucket_replicate_start"]
+        Fiddle::Function.new(
+          sym,
+          [Fiddle::TYPE_VOIDP, Fiddle::TYPE_VOIDP, Fiddle::TYPE_SIZE_T],
+          Fiddle::TYPE_LONG_LONG
+        )
+      rescue StandardError
+        nil
+      end
+    end
+
+    def fiddle_replicate_status_fn
+      return @fiddle_replicate_status_fn if defined?(@fiddle_replicate_status_fn)
+
+      @fiddle_replicate_status_fn = begin
+        return nil unless fiddle_handle
+
+        sym = fiddle_handle["litebucket_replicate_status"]
+        Fiddle::Function.new(
+          sym,
+          [Fiddle::TYPE_LONG_LONG, Fiddle::TYPE_VOIDP, Fiddle::TYPE_SIZE_T],
+          Fiddle::TYPE_SSIZE_T
+        )
+      rescue StandardError
+        nil
+      end
+    end
+
+    def fiddle_replicate_stop_fn
+      return @fiddle_replicate_stop_fn if defined?(@fiddle_replicate_stop_fn)
+
+      @fiddle_replicate_stop_fn = begin
+        return nil unless fiddle_handle
+
+        sym = fiddle_handle["litebucket_replicate_stop"]
+        Fiddle::Function.new(
+          sym,
+          [Fiddle::TYPE_LONG_LONG, Fiddle::TYPE_VOIDP, Fiddle::TYPE_SIZE_T],
+          Fiddle::TYPE_SSIZE_T
+        )
+      rescue StandardError
+        nil
+      end
+    end
+
+    def read_c_string_from_handle_fn(fn, handle_id, initial_cap: 1024)
+      buf = +"\0" * initial_cap
+      len = fn.call(handle_id, Fiddle::Pointer[buf], buf.bytesize)
+      return nil if len == -1
+
+      if len < 0
+        buf = +"\0" * (-len + 1)
+        len = fn.call(handle_id, Fiddle::Pointer[buf], buf.bytesize)
+      end
+      return nil if len <= 0
+
+      buf.byteslice(0, len)
     end
 
     def read_c_string_from_fn(fn, initial_cap: 1024)
