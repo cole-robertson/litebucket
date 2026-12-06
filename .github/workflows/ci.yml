@@ -23,7 +23,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Clippy (-D warnings)
-        run: cargo clippy -p litebucket-cas -p litebucket-vfs -p litebucket-ext --all-targets -- -D warnings
+        run: cargo clippy -p litebucket-cas -p litebucket-vfs -p litebucket-ext -p litebucket --all-targets -- -D warnings
       - name: Unit & write-forwarding tests
         run: cargo test -p litebucket-cas -p litebucket-vfs --lib -p litebucket-handoff -p litebucket
       - name: Integration, torture, roadmap, local-ops & shutdown drain tests
@@ -78,8 +78,8 @@ jobs:
           ruby-version: "3.4"
       - name: Install Ruby test dependencies
         run: gem install sqlite3 minitest webrick --no-document
-      - name: Build release liblitebucket.so
-        run: cargo build --release -p litebucket-ext
+      - name: Build release liblitebucket.so & litebucket CLI
+        run: cargo build --release -p litebucket-ext -p litebucket
       - name: Run Ruby gem unit tests & gemspec check
         working-directory: ruby/litebucket
         run: |
@@ -110,6 +110,16 @@ jobs:
           AWS_USE_PATH_STYLE_ENDPOINT: "true"
           LITEBUCKET_BUCKET: litebucket-ci
         run: ruby -Ilib test/test_multireplica_s3.rb
+      - name: Run live RustFS Gear 1 Litestream-parity proof (--exec, SIGTERM drain, checkpoint, compact, multi-tenant)
+        env:
+          AWS_ENDPOINT_URL: http://127.0.0.1:8989
+          AWS_REGION: us-east-1
+          AWS_ACCESS_KEY_ID: lsadmin
+          AWS_SECRET_ACCESS_KEY: lsadminsecret
+          AWS_USE_PATH_STYLE_ENDPOINT: "true"
+          S3_BUCKET: litebucket-ci
+          LITEBUCKET_BUCKET: litebucket-ci
+        run: ./scripts/test-litestream-parity.sh
       - name: Stop RustFS container
         if: always()
         run: docker rm -f ci-rustfs >/dev/null 2>&1 || true

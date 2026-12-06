@@ -17,8 +17,8 @@ import { createHighlighter } from 'shiki';
 const here = dirname(fileURLToPath(import.meta.url));
 
 const SITE = 'https://litebucket.dev';
-const VERSION = '0.2.11'; // laravel-litebucket
-const CLI_VERSION = '0.1.4'; // litebucket
+const VERSION = '0.2.12'; // laravel-litebucket
+const CLI_VERSION = '0.1.5'; // litebucket
 const LINKS = {
   demo: 'https://demo.litebucket.dev',
   github: 'https://github.com/cole-robertson/litebucket',
@@ -529,6 +529,7 @@ section('cli', 'CLI & Artisan', 'Operations', 'Operate it from <em>anywhere</em>
 ${h3('cli-commands', 'The <code>litebucket</code> CLI')}
 ${code(`cargo install litebucket`, 'bash')}
 ${table(['Command', 'What it does'], [
+  ['<code>litebucket replicate --db app.sqlite3 --exec "./app"</code>', 'Litestream-parity WAL replicator &amp; process supervisor: auto-restores on empty disk, persistent SQLite read-mark, O(delta) tail-seek, lossless controlled TRUNCATE checkpoints, periodic compaction/PITR GC, <code>SIGTERM</code> zero-RPO final WAL drain, and 8-worker parallel <code>--tenants-dir</code>.'],
   ['<code>litebucket doctor</code>', 'Proves the bucket enforces <code>If-None-Match: *</code> and <code>If-Match</code>, serves Range reads, and reports round-trip times.'],
   ['<code>litebucket push [--prefix p] [--force] app.sqlite3</code>', 'Uploads an existing SQLite file as a LiteBucket database.'],
   ['<code>litebucket pull [--prefix p] [--txid N | --at ts] -o out.sqlite3</code>', 'Downloads a consistent copy, optionally from the past.'],

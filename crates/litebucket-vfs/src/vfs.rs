@@ -2478,6 +2478,24 @@ pub(crate) fn open_local_sqlite(path: &Path) -> Result<Connection, rusqlite::Err
     }
 }
 
+/// Read-only sibling of [`open_local_sqlite`] (used by `WalReplicator` to pin WAL read-marks
+/// without interfering with `LITEBUCKET_VFS=1` or blocking concurrent local SQLite writers).
+pub(crate) fn open_local_sqlite_ro(path: &Path) -> Result<Connection, rusqlite::Error> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    #[cfg(unix)]
+    {
+        Connection::open_with_flags_and_vfs(path, flags, "unix")
+    }
+    #[cfg(windows)]
+    {
+        Connection::open_with_flags_and_vfs(path, flags, "win32")
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Connection::open_with_flags(path, flags)
+    }
+}
+
 pub fn push_sqlite_file_with_store_opts(
     client: Arc<dyn BlockingObjectStore>,
     prefix: &str,

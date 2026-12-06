@@ -80,6 +80,14 @@ curl -fsSL https://raw.githubusercontent.com/cole-robertson/litebucket/main/scri
 
 Or build from source: `cargo install litebucket`.
 
+For stock local-NVMe SQLite deployments (VPS / Kamal / Docker) with zero VFS in the hot path, `litebucket replicate` replaces Litestream in one static binary — auto-restoring on empty disk, holding a persistent SQLite read-mark, tail-seeking O(delta) WAL frames, running lossless controlled TRUNCATE checkpoints + periodic S3 compaction/PITR GC, supervising your app (`--exec` / `-- <cmd...>`), and draining final WAL frames on `SIGTERM` (RPO = 0):
+
+```bash
+litebucket replicate --db /data/app.sqlite3 --prefix prod/app -- ./your-app
+# Or replicate an entire multi-tenant directory in parallel (up to 8 workers, HKDF keys):
+litebucket replicate --tenants-dir /data/tenants --prefix-root tenants --per-tenant-key -- ./your-app
+```
+
 ## Horizontal Scaling & Deployment Safety
 
 - **Zero overhead on single-replica setups:** write forwarding, cold-tenant probing, and `_lb_txid` read-your-writes cookies stay completely inert when `LITEBUCKET_ADVERTISE_ADDR` is unset.

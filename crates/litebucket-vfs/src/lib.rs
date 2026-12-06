@@ -37,4 +37,4 @@ pub use vfs::{
     register_uri_vfs_with_defaults, s3_prefix_exists_and_prefetch, set_draining,
     try_flush_all_open_dbs,
 };
-pub use wal_replicator::{WalReplicator, WalSyncReport};
+pub use wal_replicator::{WalReplicator, WalReplicatorConfig, WalSyncReport};
