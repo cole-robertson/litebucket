@@ -66,14 +66,20 @@ module LiteBucket
         target_prefix = resolve_target_prefix(env)
         owner_url = resolve_owner_url(env, target_prefix)
         if owner_url && !owner_url.empty?
-          status, headers, body = forward_request(env, owner_url)
-          if status >= 200 && status < 400
-            # Read-your-writes across horizontally scaled replicas: pull the freshly committed
-            # LTX frame from S3/R2 into local L1 RAM right before returning so an immediate
-            # browser `302 -> GET` on this replica sees the write in < 1 ms!
-            LiteBucket.catch_up_prefix!(target_prefix)
+          result = forward_request(env, owner_url)
+          if result != :peer_unreachable
+            status, headers, body = result
+            if status >= 200 && status < 400
+              # Read-your-writes across horizontally scaled replicas: pull the freshly committed
+              # LTX frame from S3/R2 into local L1 RAM right before returning so an immediate
+              # browser `302 -> GET` on this replica sees the write in < 1 ms!
+              LiteBucket.catch_up_prefix!(target_prefix)
+            end
+            return [status, headers, body]
           end
-          return [status, headers, body]
+          # Peer refused connection before receiving the request (e.g. primary pod SIGKILLed or
+          # restarting): fall through to local execution so SQLite's write-lease takeover claims
+          # the expired lease seamlessly with zero 502 errors!
         end
       end
 
@@ -254,9 +260,16 @@ module LiteBucket
       req["X-LiteBucket-Forwarded"] = forward_loop_token || "1"
       req.body = body unless body.nil? || body.empty?
 
-      pool_key, http = checkout_http(uri)
+      pool_key, http = begin
+        checkout_http(uri)
+      rescue Errno::ECONNREFUSED, Errno::EHOSTUNREACH, Errno::ENETUNREACH, SocketError, Net::OpenTimeout
+        return :peer_unreachable
+      end
       res = begin
         http.request(req)
+      rescue Errno::ECONNREFUSED, Errno::EHOSTUNREACH, Errno::ENETUNREACH, SocketError, Net::OpenTimeout
+        http.finish rescue nil
+        return :peer_unreachable
       rescue EOFError, Errno::EPIPE, Errno::ECONNRESET
         # Re-open once if an idle keep-alive socket was closed by the peer before reading request.
         http.finish rescue nil
@@ -265,7 +278,11 @@ module LiteBucket
         http.open_timeout = @open_timeout
         http.read_timeout = @read_timeout
         http.keep_alive_timeout = 30
-        http.start
+        begin
+          http.start
+        rescue Errno::ECONNREFUSED, Errno::EHOSTUNREACH, Errno::ENETUNREACH, SocketError, Net::OpenTimeout
+          return :peer_unreachable
+        end
         http.request(req)
       end
       checkin_http(pool_key, http)

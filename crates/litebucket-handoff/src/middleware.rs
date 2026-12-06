@@ -82,10 +82,9 @@ pub async fn handoff_middleware(
     if let Ok(v) = HeaderValue::from_str(ctrl.node_id()) {
         resp.headers_mut().insert("x-sqlite-node", v);
     }
-    if let Some(ms) = waited_ms {
-        if let Ok(v) = HeaderValue::from_str(&ms.to_string()) {
+    if let Some(ms) = waited_ms
+        && let Ok(v) = HeaderValue::from_str(&ms.to_string()) {
             resp.headers_mut().insert("x-sqlite-handoff-wait-ms", v);
         }
-    }
     resp
 }

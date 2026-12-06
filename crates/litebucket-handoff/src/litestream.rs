@@ -319,11 +319,10 @@ fn extract_max_txid_from_ltx_list(raw: &str) -> Option<String> {
     let mut best: Option<String> = None;
     for item in arr {
         for key in ["max_txid", "maxTXID", "MaxTXID"] {
-            if let Some(s) = item.get(key).and_then(|v| v.as_str()) {
-                if best.as_deref().map(|b| s > b).unwrap_or(true) {
+            if let Some(s) = item.get(key).and_then(|v| v.as_str())
+                && best.as_deref().map(|b| s > b).unwrap_or(true) {
                     best = Some(s.to_string());
                 }
-            }
         }
     }
     best

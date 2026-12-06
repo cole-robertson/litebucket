@@ -221,6 +221,19 @@ class LiteBucketTest < Minitest::Test
     )
     assert_equal 200, status
     assert_equal 1, local_calls
+
+    # 4. Dead peer refusing connection falls back seamlessly to local execution (zero 502s during SIGKILL failover!)
+    dead_srv = TCPServer.new("127.0.0.1", 0)
+    dead_port = dead_srv.addr[1]
+    dead_srv.close
+    failover_mw = LiteBucket::WriteForwardingMiddleware.new(
+      inner_app,
+      owner_resolver: -> { "http://127.0.0.1:#{dead_port}" }
+    )
+    status, _h, body = failover_mw.call("REQUEST_METHOD" => "POST", "PATH_INFO" => "/items")
+    assert_equal 200, status
+    assert_equal ["local-ok"], body
+    assert_equal 2, local_calls
   end
 
   def test_tenanted_database_uri_and_sanitize_tenant_id
@@ -308,5 +321,52 @@ class LiteBucketTest < Minitest::Test
     assert_raises(ArgumentError) { LiteBucket.shred_tenant!("../escape") }
     assert_raises(ArgumentError) { LiteBucket.tenant_exists?("acme", template: "no-placeholder") }
     assert_raises(ArgumentError) { LiteBucket.shred_tenant!("acme", template: "no-placeholder") }
+  end
+
+  def test_rails8_solid_uri_helpers_and_gemspec_version
+    saved = %w[AWS_BUCKET LITEBUCKET_PREFIX LITEBUCKET_BUCKET FILESYSTEM_BUCKET S3_BUCKET].to_h { |k| [k, ENV[k]] }
+    begin
+      saved.each_key { |k| ENV.delete(k) }
+      assert_equal "storage/production_queue.sqlite3", LiteBucket.queue_database_uri_from_env
+      assert_equal "storage/production_cable.sqlite3", LiteBucket.cable_database_uri_from_env
+      assert_equal "storage/production_cache.sqlite3", LiteBucket.cache_database_uri_from_env
+
+      ENV["AWS_BUCKET"] = "my-bucket"
+      ENV["LITEBUCKET_PREFIX"] = "myapp/primary"
+      assert_includes LiteBucket.queue_database_uri_from_env, "file:myapp/queue?"
+      assert_includes LiteBucket.cable_database_uri_from_env, "file:myapp/cable?"
+      assert_includes LiteBucket.cache_database_uri_from_env, "file:myapp/cache?"
+    ensure
+      saved.each { |k, v| v.nil? ? ENV.delete(k) : ENV[k] = v }
+    end
+
+    spec = Gem::Specification.load(File.expand_path("../litebucket.gemspec", __dir__))
+    assert_equal LiteBucket::VERSION, spec.version.to_s
+  end
+
+  def test_metrics_endpoint_and_bearer_auth
+    ep = LiteBucket::MetricsEndpoint.new(token: "top-secret-token")
+    st, _h, _b = ep.call("REQUEST_METHOD" => "POST")
+    assert_equal 405, st
+
+    st, _h, _b = ep.call("REQUEST_METHOD" => "GET")
+    assert_equal 401, st
+
+    st, _h, _b = ep.call("REQUEST_METHOD" => "GET", "HTTP_AUTHORIZATION" => "Bearer wrong")
+    assert_equal 401, st
+
+    st, hdrs, _b = ep.call("REQUEST_METHOD" => "GET", "HTTP_AUTHORIZATION" => "Bearer top-secret-token")
+    assert_equal 200, st
+    assert_includes hdrs["content-type"], "text/plain"
+  end
+
+  def test_durable_commits_concern_hooks_after_commit
+    hooked = []
+    fake_model = Class.new do
+      define_singleton_method(:after_commit) { |sym| hooked << sym }
+      include LiteBucket::DurableCommits
+    end
+    assert_equal [:litebucket_flush_durable_commit], hooked
+    assert fake_model.private_instance_methods.include?(:litebucket_flush_durable_commit)
   end
 end

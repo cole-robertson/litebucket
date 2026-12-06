@@ -325,8 +325,8 @@ impl ProxySupervisor {
                         if !matches!(sup.role(), ProxyRole::Standby { .. }) {
                             continue;
                         }
-                        if let Ok(Some(snap)) = sup.lease.read().await {
-                            if snap.record.can_be_claimed(FencedLease::now_ms()) {
+                        if let Ok(Some(snap)) = sup.lease.read().await
+                            && snap.record.can_be_claimed(FencedLease::now_ms()) {
                                 let _ = sup.role_tx.send(ProxyRole::Promoting);
                                 match sup.lease.try_promote(&snap, &sup.cfg.node_id).await {
                                     Ok(claimed) => {
@@ -344,7 +344,6 @@ impl ProxySupervisor {
                                     }
                                 }
                             }
-                        }
                     }
                     ProxyRole::Stopped => break,
                     _ => tokio::time::sleep(Duration::from_millis(50)).await,
@@ -354,11 +353,10 @@ impl ProxySupervisor {
     }
 
     pub async fn signal_yield(&self) {
-        if let Ok(Some(snap)) = self.lease.read().await {
-            if snap.record.state == LeaseState::Active && snap.record.holder_id != self.cfg.node_id {
+        if let Ok(Some(snap)) = self.lease.read().await
+            && snap.record.state == LeaseState::Active && snap.record.holder_id != self.cfg.node_id {
                 let _ = self.lease.request_yield(&snap, &self.cfg.node_id).await;
             }
-        }
     }
 
     pub async fn wait_for_primary(&self) -> Result<u64, &'static str> {
@@ -596,11 +594,10 @@ async fn proxy_handler(State(sup): State<Arc<ProxySupervisor>>, req: Request) ->
             resp.headers_mut().append(name, v.clone());
         }
     }
-    if let Some(ms) = waited_ms {
-        if let Ok(v) = HeaderValue::from_str(&ms.to_string()) {
+    if let Some(ms) = waited_ms
+        && let Ok(v) = HeaderValue::from_str(&ms.to_string()) {
             resp.headers_mut().insert("x-ephemeral-handoff-wait-ms", v);
         }
-    }
     resp
 }
 

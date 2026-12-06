@@ -12,7 +12,7 @@ members = [
 
 [workspace.package]
 edition = "2024"
-version = "0.1.1"
+version = "0.1.2"
 rust-version = "1.89"
 license = "MIT"
 homepage = "https://litebucket.dev"
@@ -41,3 +41,11 @@ tower = "0.5"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
+
+# Size-optimized stripped + thin-LTO profile for distributing `liblitebucket.so` / `.dylib`
+[profile.dist]
+inherits = "release"
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

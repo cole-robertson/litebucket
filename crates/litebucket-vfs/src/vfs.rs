@@ -27,6 +27,28 @@ use crate::ltx::{
 };
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, PageIndex, PageLocation, SnapshotChunk};
 
+thread_local! {
+    static LAST_VFS_ERROR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+fn set_last_vfs_error(msg: impl Into<String>) {
+    LAST_VFS_ERROR.with(|slot| {
+        *slot.borrow_mut() = Some(msg.into());
+    });
+}
+
+fn clear_last_vfs_error() {
+    LAST_VFS_ERROR.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
+
+/// Return the last thread-local LiteBucket VFS error message (if any), e.g. why `vfs_open`
+/// returned `SQLITE_CANTOPEN` (missing S3 credentials, 403 AccessDenied, wrong encryption key).
+pub fn last_vfs_error() -> Option<String> {
+    LAST_VFS_ERROR.with(|slot| slot.borrow().clone())
+}
+
 pub const VFS_NAME: &str = "litebucket";
 pub const DEFAULT_PAGE_SIZE: usize = 4096;
 
@@ -1043,6 +1065,49 @@ impl DbInner {
     /// Read a single 4 KB page (dirty txn -> batched staged -> L1 RAM LRU -> L2 ephemeral SSD -> L3 S3 Range GET).
     /// On L3 miss, coalesces up to `readahead_pages` contiguous pages stored in the same LTX object
     /// into ONE single HTTP Range GET (25x-40x faster cold scans over WAN!).
+    /// Zero-allocation fast path for `main_read`: copies the requested slice directly from
+    /// dirty/staged/flushing/L1 RAM or L2 SSD into `dst` without allocating a 4 KB `Vec<u8>`.
+    /// Returns `None` on hit, or `Some(Box<ColdPageFetchPlan>)` when an off-lock S3 Range GET
+    /// is needed.
+    fn try_copy_page_cached(
+        &mut self,
+        pgno: u32,
+        is_writer: bool,
+        in_page: usize,
+        dst: &mut [u8],
+    ) -> Option<Box<ColdPageFetchPlan>> {
+        let end = in_page + dst.len();
+        if is_writer
+            && let Some(dirty) = self.dirty_pages.get(pgno)
+        {
+            dst.copy_from_slice(&dirty[in_page..end]);
+            return None;
+        }
+        if let Some(staged) = self.staged_pages.get(&pgno) {
+            dst.copy_from_slice(&staged[in_page..end]);
+            return None;
+        }
+        if let Some(flushing) = self.flushing_pages.get(&pgno) {
+            dst.copy_from_slice(&flushing[in_page..end]);
+            return None;
+        }
+        if let Some(cached) = self.cache.get(pgno) {
+            dst.copy_from_slice(&cached[in_page..end]);
+            return None;
+        }
+        if self.page_index.get(pgno).is_none() {
+            dst.fill(0);
+            return None;
+        }
+        match self.try_read_page_cached_or_plan(pgno, is_writer) {
+            PageLookup::Hit(page) => {
+                dst.copy_from_slice(&page[in_page..end]);
+                None
+            }
+            PageLookup::Fetch(plan) => Some(plan),
+        }
+    }
+
     fn read_page(&mut self, pgno: u32) -> Result<Vec<u8>, VfsError> {
         self.read_page_for(pgno, true)
     }
@@ -5569,57 +5634,66 @@ unsafe extern "C" fn main_read(
         let pgno = (cur / page_size as u64) as u32 + 1;
         let in_page = (cur % page_size as u64) as usize;
         let take = (avail - copied).min(page_size - in_page);
-        let page = match g.try_read_page_cached_or_plan(pgno, is_writer) {
-            PageLookup::Hit(page) => page,
-            PageLookup::Fetch(plan) => {
-                // Drop `state.inner.lock()` across the S3 HTTP Range GET + AES-GCM decryption so
-                // cold page faults on large DBs NEVER block concurrent warm readers or writers!
-                drop(g);
-                match plan.s3.get_range(&plan.loc.key, plan.loc.start, plan.batch_end) {
-                    Ok(bytes) => {
-                        let Ok(decoded) = decode_cold_page_batch(&plan, &bytes) else {
-                            return ffi::SQLITE_IOERR_READ;
-                        };
-                        g = state.inner.lock();
-                        let mut target_page = None;
-                        for (idx, (b_pgno, b_start, page)) in decoded.into_iter().enumerate() {
-                            let still_current = g
-                                .page_index
-                                .get(b_pgno)
-                                .map(|cur_loc| cur_loc.key == plan.loc.key && cur_loc.start == b_start)
-                                .unwrap_or(false);
-                            if idx == 0 {
-                                target_page = Some((still_current, page));
-                            } else if still_current {
-                                g.cache.insert(b_pgno, page);
-                            }
-                        }
-                        if let Some((still_current, page)) = target_page {
-                            let overridden = (is_writer && g.dirty_pages.contains_key(pgno))
-                                || g.staged_pages.contains_key(&pgno)
-                                || g.flushing_pages.contains_key(&pgno);
-                            if still_current && !overridden {
-                                // Insert requested page LAST so read-ahead never evicts it from tiny L1.
-                                g.cache.insert(pgno, page.clone());
-                                page
-                            } else {
-                                // A concurrent refresh/write superseded this page while off-lock; re-read!
-                                continue;
-                            }
-                        } else {
-                            continue;
-                        }
+        let Some(plan) = g.try_copy_page_cached(pgno, is_writer, in_page, &mut out[copied..copied + take]) else {
+            copied += take;
+            continue;
+        };
+        // Drop `state.inner.lock()` across the S3 HTTP Range GET + AES-GCM decryption so
+        // cold page faults on large DBs NEVER block concurrent warm readers or writers!
+        drop(g);
+        let page = match plan.s3.get_range(&plan.loc.key, plan.loc.start, plan.batch_end) {
+            Ok(bytes) => {
+                let decoded = match decode_cold_page_batch(&plan, &bytes) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        set_last_vfs_error(format!("read decode failed for pgno {pgno}: {e}"));
+                        return ffi::SQLITE_IOERR_READ;
                     }
-                    Err(S3Error::NotFound(_)) => {
-                        // Rare concurrent compaction GC 404: re-acquire lock and recover via manifest.
-                        g = state.inner.lock();
-                        match g.read_page_for(pgno, is_writer) {
-                            Ok(page) => page,
-                            Err(_) => return ffi::SQLITE_IOERR_READ,
-                        }
+                };
+                g = state.inner.lock();
+                let mut target_page = None;
+                for (idx, (b_pgno, b_start, page)) in decoded.into_iter().enumerate() {
+                    let still_current = g
+                        .page_index
+                        .get(b_pgno)
+                        .map(|cur_loc| cur_loc.key == plan.loc.key && cur_loc.start == b_start)
+                        .unwrap_or(false);
+                    if idx == 0 {
+                        target_page = Some((still_current, page));
+                    } else if still_current {
+                        g.cache.insert(b_pgno, page);
                     }
-                    Err(_) => return ffi::SQLITE_IOERR_READ,
                 }
+                if let Some((still_current, page)) = target_page {
+                    let overridden = (is_writer && g.dirty_pages.contains_key(pgno))
+                        || g.staged_pages.contains_key(&pgno)
+                        || g.flushing_pages.contains_key(&pgno);
+                    if still_current && !overridden {
+                        // Insert requested page LAST so read-ahead never evicts it from tiny L1.
+                        g.cache.insert(pgno, page.clone());
+                        page
+                    } else {
+                        // A concurrent refresh/write superseded this page while off-lock; re-read!
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+            }
+            Err(S3Error::NotFound(_)) => {
+                // Rare concurrent compaction GC 404: re-acquire lock and recover via manifest.
+                g = state.inner.lock();
+                match g.read_page_for(pgno, is_writer) {
+                    Ok(page) => page,
+                    Err(e) => {
+                        set_last_vfs_error(format!("read recovery failed for pgno {pgno}: {e}"));
+                        return ffi::SQLITE_IOERR_READ;
+                    }
+                }
+            }
+            Err(e) => {
+                set_last_vfs_error(format!("S3 range read failed for pgno {pgno}: {e}"));
+                return ffi::SQLITE_IOERR_READ;
             }
         };
         out[copied..copied + take].copy_from_slice(&page[in_page..in_page + take]);
@@ -6714,9 +6788,11 @@ unsafe extern "C" fn vfs_open(
             return ffi::SQLITE_OK;
         }
         // Dynamic URI open (used by sqlx / Laravel Rust / Rails / Python / Ruby / sqlite3 CLI!)
+        clear_last_vfs_error();
         let (path, params) = match unsafe { parse_uri_params(z_name, flags) } {
             Ok(parsed) => parsed,
             Err(e) => {
+                set_last_vfs_error(format!("invalid LiteBucket URI parameters: {e}"));
                 warn!(error = %e, "litebucket VFS rejected malformed URI parameters");
                 return ffi::SQLITE_CANTOPEN;
             }
@@ -6730,6 +6806,7 @@ unsafe extern "C" fn vfs_open(
         }
         match open_dynamic_uri_state(&path, &params) {
             Ok(state) => {
+                clear_last_vfs_error();
                 if !p_out_flags.is_null() && state.inner.lock().pin_txid.is_some() {
                     unsafe {
                         *p_out_flags =
@@ -6747,6 +6824,7 @@ unsafe extern "C" fn vfs_open(
                 return ffi::SQLITE_OK;
             }
             Err(e) => {
+                set_last_vfs_error(format!("open '{path}' failed: {e}"));
                 warn!(path = %path, error = %e, "s3ltx dynamic URI open failed");
                 if std::env::var_os("LITEBUCKET_DEBUG").is_some() {
                     eprintln!("[s3ltx] dynamic URI open failed for '{path}': {e}");

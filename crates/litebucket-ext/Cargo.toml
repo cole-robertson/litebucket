@@ -13,3 +13,4 @@ cc = "1"
 [dependencies]
 litebucket-cas = { path = "../litebucket-cas" }
 litebucket-vfs = { path = "../litebucket-vfs" }
+serde_json.workspace = true

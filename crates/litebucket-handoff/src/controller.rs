@@ -176,8 +176,8 @@ impl HandoffController {
     /// Called by middleware when a write arrives at a Standby container:
     /// asks the active Primary to drain & yield cleanly (handles LB switch before SIGTERM).
     pub async fn signal_primary_yield(&self) {
-        if let Ok(Some(snap)) = self.lease.read().await {
-            if snap.record.state == LeaseState::Active && snap.record.holder_id != self.cfg.node_id {
+        if let Ok(Some(snap)) = self.lease.read().await
+            && snap.record.state == LeaseState::Active && snap.record.holder_id != self.cfg.node_id {
                 match self.lease.request_yield(&snap, &self.cfg.node_id).await {
                     Ok(_) => info!(
                         node = %self.cfg.node_id,
@@ -188,7 +188,6 @@ impl HandoffController {
                     Err(e) => warn!(error = %e, "request_yield failed"),
                 }
             }
-        }
     }
 
     /// Wait until this node becomes Primary (or timeout / fatal stop).
@@ -319,11 +318,10 @@ impl HandoffController {
                     _ = &mut keepalive_stop_rx => break,
                     _ = tokio::time::sleep(ka_interval) => {
                         let cur = ka_ctrl.active_lease.lock().await.clone();
-                        if let Some(snap) = cur {
-                            if let Ok(next) = ka_ctrl.lease.renew(&snap).await {
+                        if let Some(snap) = cur
+                            && let Ok(next) = ka_ctrl.lease.renew(&snap).await {
                                 *ka_ctrl.active_lease.lock().await = Some(next);
                             }
-                        }
                     }
                 }
             }
@@ -518,16 +516,14 @@ impl HandoffController {
                                     }
                                 } else {
                                     // If standby booted before first snapshot existed, try opening RO pool once replica appears
-                                    if ctrl.ro_pool.read().await.is_none() {
-                                        if let Ok(true) = ctrl.ls.restore(true).await {
-                                            if let Ok(ro) = open_ro_pool(&ctrl.ls.db_path).await {
+                                    if ctrl.ro_pool.read().await.is_none()
+                                        && let Ok(true) = ctrl.ls.restore(true).await
+                                            && let Ok(ro) = open_ro_pool(&ctrl.ls.db_path).await {
                                                 *ctrl.ro_pool.write().await = Some(ro);
                                                 if let Ok(c) = ctrl.ls.spawn_follow("100ms") {
                                                     *ctrl.follow_child.lock().await = Some(c);
                                                 }
                                             }
-                                        }
-                                    }
                                 }
                             }
                             Ok(None) => {}
@@ -561,11 +557,10 @@ impl HandoffController {
                                 .bind(id)
                                 .execute(&pool)
                                 .await;
-                                if let Ok(r) = updated {
-                                    if r.rows_affected() > 0 {
+                                if let Ok(r) = updated
+                                    && r.rows_affected() > 0 {
                                         qctrl.jobs_processed.fetch_add(1, Ordering::Relaxed);
                                     }
-                                }
                             }
                         }
                         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -639,8 +634,8 @@ impl HandoffController {
         }
 
         // 6. Release the S3 lease atomically with `final_txid` so Standby can promote immediately!
-        if let Some(snap) = lease_snap {
-            if snap.record.holder_id == self.cfg.node_id {
+        if let Some(snap) = lease_snap
+            && snap.record.holder_id == self.cfg.node_id {
                 match self.lease.release(&snap, final_txid.clone()).await {
                     Ok(rel) => info!(
                         node = %self.cfg.node_id,
@@ -651,7 +646,6 @@ impl HandoffController {
                     Err(e) => warn!(error = %e, "lease release CAS failed"),
                 }
             }
-        }
 
         let _ = self.role_tx.send(NodeRole::Stopped);
     }
@@ -680,7 +674,7 @@ impl Drop for WriteGuard {
     }
 }
 
-async fn open_rw_pool(db_path: &PathBuf) -> Result<SqlitePool, sqlx::Error> {
+async fn open_rw_pool(db_path: &std::path::Path) -> Result<SqlitePool, sqlx::Error> {
     let opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", db_path.display()))?
         .create_if_missing(true)
         .journal_mode(SqliteJournalMode::Wal)
@@ -693,7 +687,7 @@ async fn open_rw_pool(db_path: &PathBuf) -> Result<SqlitePool, sqlx::Error> {
         .await
 }
 
-async fn open_ro_pool(db_path: &PathBuf) -> Result<SqlitePool, sqlx::Error> {
+async fn open_ro_pool(db_path: &std::path::Path) -> Result<SqlitePool, sqlx::Error> {
     let opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", db_path.display()))?
         .read_only(true)
         .busy_timeout(Duration::from_secs(5));

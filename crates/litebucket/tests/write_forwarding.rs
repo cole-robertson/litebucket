@@ -203,8 +203,8 @@ async fn handle_write(
         .await
         .unwrap();
 
-        if let Some(peer_url) = owner_opt {
-            if peer_url != st.self_url {
+        if let Some(peer_url) = owner_opt
+            && peer_url != st.self_url {
                 let target = format!("{}/items", peer_url.trim_end_matches('/'));
                 if let Ok(resp) = st
                     .http
@@ -213,19 +213,15 @@ async fn handle_write(
                     .json(&payload)
                     .send()
                     .await
-                {
-                    if resp.status().is_success() {
-                        if let Ok(mut body) = resp.json::<WriteResp>().await {
+                    && resp.status().is_success()
+                        && let Ok(mut body) = resp.json::<WriteResp>().await {
                             body.forwarded = true;
                             let mut hdrs = HeaderMap::new();
                             hdrs.insert("x-litebucket-routed", HeaderValue::from_static("peer-writer"));
                             return (StatusCode::OK, hdrs, Json(body)).into_response();
                         }
-                    }
-                }
                 // Peer unreachable (killed / restarting) -> fall through and take over locally!
             }
-        }
     }
 
     // 2. Execute write locally inside native SQLite VFS (acquires S3 write lease & publishes our `owner_addr`)

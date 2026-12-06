@@ -1745,6 +1745,126 @@ impl BlockingS3Client {
         }
         Ok(parse_list_v2_xml(&xml))
     }
+
+    /// Synchronous bucket self-test verifying `ensure_bucket`, `If-None-Match: *` create + 412 fence,
+    /// `If-Match` CAS + stale 412 rejection, HTTP Range 206 read, DELETE, and live RTTs.
+    pub fn doctor_check(&self) -> DoctorReport {
+        let mut report = DoctorReport {
+            ok: false,
+            endpoint: self.config.endpoint.clone(),
+            bucket: self.config.bucket.clone(),
+            region: self.config.region.clone(),
+            force_path_style: self.config.force_path_style,
+            bucket_ok: false,
+            if_none_match_create_ok: false,
+            if_none_match_412_fence_ok: false,
+            if_match_cas_ok: false,
+            if_match_stale_412_ok: false,
+            range_read_ok: false,
+            delete_ok: false,
+            put_rtt_ms: 0,
+            range_rtt_ms: 0,
+            error: None,
+        };
+
+        let probe_key = format!("_ephemeral_doctor/{}.probe", uuid::Uuid::new_v4());
+        if let Err(e) = self.ensure_bucket() {
+            report.error = Some(format!("ensure_bucket failed: {e}"));
+            return report;
+        }
+        report.bucket_ok = true;
+
+        let t0 = Instant::now();
+        let etag1 = match self.put_if_none_match(&probe_key, b"0123456789abcdef".to_vec()) {
+            Ok(et) => {
+                report.put_rtt_ms = t0.elapsed().as_millis() as u64;
+                report.if_none_match_create_ok = true;
+                et
+            }
+            Err(e) => {
+                report.error = Some(format!("put_if_none_match create failed: {e}"));
+                return report;
+            }
+        };
+
+        match self.put_if_none_match(&probe_key, b"overwrite-attempt".to_vec()) {
+            Err(S3Error::PreconditionFailed(_)) => report.if_none_match_412_fence_ok = true,
+            Ok(_) => {
+                report.error = Some(
+                    "CRITICAL: S3 endpoint ignored If-None-Match: * and allowed overwrite!"
+                        .to_string(),
+                );
+                let _ = self.delete_object(&probe_key);
+                return report;
+            }
+            Err(e) => {
+                report.error = Some(format!("put_if_none_match 412 probe failed: {e}"));
+                let _ = self.delete_object(&probe_key);
+                return report;
+            }
+        }
+
+        match self.put_if_match(&probe_key, b"ABCDEFGHIJKLMNOP".to_vec(), &etag1) {
+            Ok(_) => report.if_match_cas_ok = true,
+            Err(e) => {
+                report.error = Some(format!("put_if_match valid CAS failed: {e}"));
+                let _ = self.delete_object(&probe_key);
+                return report;
+            }
+        }
+
+        match self.put_if_match(&probe_key, b"stale-write".to_vec(), &etag1) {
+            Err(S3Error::PreconditionFailed(_)) => report.if_match_stale_412_ok = true,
+            Ok(_) => {
+                report.error = Some(
+                    "CRITICAL: S3 endpoint ignored stale If-Match ETag and allowed overwrite!"
+                        .to_string(),
+                );
+                let _ = self.delete_object(&probe_key);
+                return report;
+            }
+            Err(e) => {
+                report.error = Some(format!("put_if_match stale probe failed: {e}"));
+                let _ = self.delete_object(&probe_key);
+                return report;
+            }
+        }
+
+        let t1 = Instant::now();
+        match self.get_range(&probe_key, 4, 9) {
+            Ok(slice) if slice.as_ref() == b"EFGHIJ" => {
+                report.range_rtt_ms = t1.elapsed().as_millis() as u64;
+                report.range_read_ok = true;
+            }
+            Ok(slice) => {
+                report.error = Some(format!("unexpected range slice: {:?}", slice));
+                let _ = self.delete_object(&probe_key);
+                return report;
+            }
+            Err(e) => {
+                report.error = Some(format!("get_range failed: {e}"));
+                let _ = self.delete_object(&probe_key);
+                return report;
+            }
+        }
+
+        match self.delete_object(&probe_key) {
+            Ok(()) => report.delete_ok = true,
+            Err(e) => {
+                report.error = Some(format!("delete_object failed: {e}"));
+                return report;
+            }
+        }
+
+        report.ok = report.bucket_ok
+            && report.if_none_match_create_ok
+            && report.if_none_match_412_fence_ok
+            && report.if_match_cas_ok
+            && report.if_match_stale_412_ok
+            && report.range_read_ok
+            && report.delete_ok;
+        report
+    }
 }
 
 fn extract_tag<'a>(slice: &'a str, tag: &str) -> Option<&'a str> {

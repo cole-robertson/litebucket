@@ -31,6 +31,7 @@ pub use vfs::{
     pull_sqlite_file, pull_sqlite_file_with_store, pull_sqlite_file_with_store_opts,
     push_sqlite_file, push_sqlite_file_with_store, push_sqlite_file_with_store_opts,
     register_default_vfs, register_default_vfs_with_defaults, register_uri_vfs,
-    register_uri_vfs_with_defaults, invalidate_prefetched_prefix, s3_prefix_exists_and_prefetch,
+    register_uri_vfs_with_defaults, invalidate_prefetched_prefix, last_vfs_error,
+    s3_prefix_exists_and_prefetch,
 };
 pub use wal_replicator::{WalReplicator, WalSyncReport};

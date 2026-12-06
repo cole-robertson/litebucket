@@ -17,7 +17,7 @@ categories = ["database", "concurrency"]
 axum.workspace = true
 chrono.workspace = true
 libc = "0.2"
-litebucket-cas = { version = "0.1.1", path = "../litebucket-cas" }
+litebucket-cas = { version = "0.1.4", path = "../litebucket-cas" }
 serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true

@@ -210,3 +210,50 @@ pub unsafe extern "C" fn litebucket_shred_prefix(prefix: *const c_char) -> isize
         _ => -1,
     }
 }
+
+/// C-ABI export returning the last thread-local VFS error message (e.g. why `sqlite3_open_v2`
+/// returned `SQLITE_CANTOPEN`: missing bucket credentials, 403 AccessDenied, or wrong encryption
+/// key). Writes NUL-terminated UTF-8 into `out_buf` and returns byte length (`0` when no error
+/// is recorded, or `-(needed_bytes)` if `out_cap` is too small).
+///
+/// # Safety
+/// If `out_buf` is non-null, it must point to a writable buffer of at least `out_cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn litebucket_last_error(out_buf: *mut c_char, out_cap: usize) -> isize {
+    match litebucket_vfs::last_vfs_error() {
+        Some(msg) => write_c_string_to_buf(&msg, out_buf, out_cap),
+        None => {
+            if !out_buf.is_null() && out_cap > 0 {
+                unsafe { *out_buf = 0 };
+            }
+            0
+        }
+    }
+}
+
+/// C-ABI export running LiteBucket's live bucket self-test (`ensure_bucket`, `If-None-Match: *`
+/// create + 412 fence, `If-Match` CAS + stale 412 rejection, Range 206 read, DELETE, and RTTs)
+/// using the environment's S3/R2/Laravel Cloud credentials, writing the JSON `DoctorReport` into
+/// `out_buf`. Returns byte length written, or `-(needed_bytes)` if `out_cap` is too small.
+///
+/// # Safety
+/// If `out_buf` is non-null, it must point to a writable buffer of at least `out_cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn litebucket_doctor(out_buf: *mut c_char, out_cap: usize) -> isize {
+    let json = match litebucket_cas::S3Config::from_env()
+        .and_then(litebucket_cas::BlockingS3Client::new)
+    {
+        Ok(client) => {
+            let report = client.doctor_check();
+            serde_json::to_string(&report).unwrap_or_else(|e| {
+                format!(r#"{{"ok":false,"error":"failed to serialize doctor report: {e}"}}"#)
+            })
+        }
+        Err(e) => serde_json::json!({
+            "ok": false,
+            "error": format!("{e}")
+        })
+        .to_string(),
+    };
+    write_c_string_to_buf(&json, out_buf, out_cap)
+}

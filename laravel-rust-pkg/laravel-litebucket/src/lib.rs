@@ -630,12 +630,13 @@ fn is_hop_by_hop_header(name: &str) -> bool {
     )
 }
 
-/// Forward an incoming Axum request over private LAN to the replica currently holding
-/// `write_lock.json`, tagging `X-LiteBucket-Forwarded` to prevent forwarding loops.
-pub async fn forward_to_write_owner(
+/// Internal helper returning `Err(original_req)` ONLY when connecting to the peer failed before
+/// sending the request (`e.is_connect()`), allowing callers to fall back to local execution and
+/// claim an expired write lease seamlessly during primary pod SIGKILL/restart (zero 502s!).
+async fn try_forward_to_write_owner(
     req: laravel::axum::extract::Request,
     owner_base_url: &str,
-) -> laravel::axum::response::Response {
+) -> Result<laravel::axum::response::Response, Box<laravel::axum::extract::Request>> {
     use laravel::axum::body::Body;
     use laravel::axum::response::IntoResponse;
     use laravel::http::{HeaderValue, StatusCode};
@@ -643,11 +644,11 @@ pub async fn forward_to_write_owner(
     let base_url = match validate_peer_base_url(owner_base_url) {
         Ok(u) => u,
         Err(_) => {
-            return (
+            return Ok((
                 StatusCode::BAD_GATEWAY,
                 "litebucket write-forwarding rejected invalid peer address",
             )
-                .into_response();
+                .into_response());
         }
     };
 
@@ -658,7 +659,7 @@ pub async fn forward_to_write_owner(
         .map(|pq| pq.as_str())
         .unwrap_or("/");
     if !path_and_query.starts_with('/') || path_and_query.starts_with("//") {
-        return (StatusCode::BAD_REQUEST, "invalid request path").into_response();
+        return Ok((StatusCode::BAD_REQUEST, "invalid request path").into_response());
     }
     let target_str = format!("{}{}", owner_base_url.trim_end_matches('/'), path_and_query);
     let target_url = match reqwest::Url::parse(&target_str) {
@@ -670,24 +671,24 @@ pub async fn forward_to_write_owner(
             u
         }
         _ => {
-            return (StatusCode::BAD_REQUEST, "invalid forwarded target URL").into_response();
+            return Ok((StatusCode::BAD_REQUEST, "invalid forwarded target URL").into_response());
         }
     };
 
     let body_bytes = match laravel::axum::body::to_bytes(body, forward_max_body_bytes()).await {
         Ok(b) => b,
         Err(_) => {
-            return (
+            return Ok((
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "request body exceeds litebucket forward limit",
             )
-                .into_response();
+                .into_response());
         }
     };
 
     let method = match reqwest::Method::from_bytes(parts.method.as_str().as_bytes()) {
         Ok(m) => m,
-        Err(_) => return StatusCode::METHOD_NOT_ALLOWED.into_response(),
+        Err(_) => return Ok(StatusCode::METHOD_NOT_ALLOWED.into_response()),
     };
 
     let mut out = forward_http_client().request(method, target_url);
@@ -708,7 +709,7 @@ pub async fn forward_to_write_owner(
     let fwd_val = forward_loop_token().unwrap_or_else(|| "1".to_string());
     out = out.header("x-litebucket-forwarded", fwd_val);
     if !body_bytes.is_empty() {
-        out = out.body(body_bytes);
+        out = out.body(body_bytes.clone());
     }
 
     match out.send().await {
@@ -733,17 +734,39 @@ pub async fn forward_to_write_owner(
             let bytes = match resp.bytes().await {
                 Ok(b) => b,
                 Err(_) => {
-                    return (
+                    return Ok((
                         StatusCode::BAD_GATEWAY,
                         "litebucket upstream write-owner body read failed",
                     )
-                        .into_response();
+                        .into_response());
                 }
             };
-            builder
+            Ok(builder
                 .body(Body::from(bytes))
-                .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
+                .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response()))
         }
+        Err(e) if e.is_connect() => Err(Box::new(laravel::axum::extract::Request::from_parts(
+            parts,
+            Body::from(body_bytes),
+        ))),
+        Err(_) => Ok((
+            StatusCode::BAD_GATEWAY,
+            "litebucket write-forwarding to primary failed",
+        )
+            .into_response()),
+    }
+}
+
+/// Forward an incoming Axum request over private LAN to the replica currently holding
+/// `write_lock.json`, tagging `X-LiteBucket-Forwarded` to prevent forwarding loops.
+pub async fn forward_to_write_owner(
+    req: laravel::axum::extract::Request,
+    owner_base_url: &str,
+) -> laravel::axum::response::Response {
+    use laravel::axum::response::IntoResponse;
+    use laravel::http::StatusCode;
+    match try_forward_to_write_owner(req, owner_base_url).await {
+        Ok(resp) => resp,
         Err(_) => (
             StatusCode::BAD_GATEWAY,
             "litebucket write-forwarding to primary failed",
@@ -809,26 +832,37 @@ impl laravel::http::Middleware for WriteForwardingMiddleware {
             None
         };
 
-        if is_mut
+        let request = if is_mut
             && !is_forwarded_in
             && let Some(owner_url) = write_owner_addr_for(active_prefix_owned.as_deref())
             && !owner_url.is_empty()
         {
             let http_req = request.into_http();
-            let resp = forward_to_write_owner(http_req, &owner_url).await;
-            let code = resp.status().as_u16();
-            if (200..400).contains(&code) {
-                // Read-your-writes across horizontally scaled replicas: catch up our local L1
-                // index from S3/R2 right after the primary committed so an immediate browser
-                // `302 -> GET` landing back on this replica observes the fresh write in <1 ms!
-                let p = active_prefix_owned.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    litebucket_vfs::catch_up_prefix(p.as_deref())
-                })
-                .await;
+            match try_forward_to_write_owner(http_req, &owner_url).await {
+                Ok(resp) => {
+                    let code = resp.status().as_u16();
+                    if (200..400).contains(&code) {
+                        // Read-your-writes across horizontally scaled replicas: catch up our local L1
+                        // index from S3/R2 right after the primary committed so an immediate browser
+                        // `302 -> GET` landing back on this replica observes the fresh write in <1 ms!
+                        let p = active_prefix_owned.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            litebucket_vfs::catch_up_prefix(p.as_deref())
+                        })
+                        .await;
+                    }
+                    return Ok(laravel::http::Response::from_http(resp));
+                }
+                Err(rebuilt_req) => {
+                    // Dead primary pod refused connection before receiving the request: fall back
+                    // to local execution so SQLite's write-lease takeover claims the expired lease
+                    // seamlessly with zero 502 errors!
+                    laravel::http::Request::from_http(*rebuilt_req)
+                }
             }
-            return Ok(laravel::http::Response::from_http(resp));
-        }
+        } else {
+            request
+        };
 
         let resp = next.run(request).await;
         if is_mut && is_forwarded_in {
@@ -884,17 +918,24 @@ where
         .get("x-litebucket-forwarded")
         .and_then(|v| v.to_str().ok());
     let is_forwarded_in = is_valid_forwarded_header(fwd_hdr);
-    if is_mut
+    let req = if is_mut
         && !is_forwarded_in
         && let Some(owner_url) = owner_resolver()
         && !owner_url.is_empty()
     {
-        let resp = forward_to_write_owner(req, &owner_url).await;
-        if (200..400).contains(&resp.status().as_u16()) {
-            let _ = tokio::task::spawn_blocking(|| litebucket_vfs::catch_up_prefix(None)).await;
+        match try_forward_to_write_owner(req, &owner_url).await {
+            Ok(resp) => {
+                if (200..400).contains(&resp.status().as_u16()) {
+                    let _ =
+                        tokio::task::spawn_blocking(|| litebucket_vfs::catch_up_prefix(None)).await;
+                }
+                return resp;
+            }
+            Err(rebuilt_req) => *rebuilt_req,
         }
-        return resp;
-    }
+    } else {
+        req
+    };
     let mut resp = next.run(req).await;
     if is_mut
         && is_forwarded_in

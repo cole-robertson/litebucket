@@ -13,19 +13,27 @@ gem "litebucket"
 # to satisfy the platform's attached-bucket check with zero runtime memory overhead.
 ```
 
-The built-in `Railtie` registers `liblitebucket.so` in `before_configuration` (before `db:prepare` / `db:migrate` and ActiveRecord pool boot) and flushes staged writes + releases distributed write leases cleanly on `at_exit`.
+The built-in `Railtie` automatically:
+1. Registers `liblitebucket.so` in `before_configuration` (before `db:prepare` / `db:migrate` and ActiveRecord pool boot).
+2. Prepends `LiteBucket::WriteForwardingMiddleware` whenever `LITEBUCKET_ADVERTISE_ADDR` is set (horizontal multi-replica scaling with deterministic read-your-writes, HMAC-SHA256 loop protection, and SSRF validation).
+3. Loads `bin/rails litebucket:*` operational Rake tasks and flushes staged writes + releases distributed write leases cleanly on `at_exit`.
 
-## `config/database.yml` (1 Line)
+## `config/database.yml` (1 Line — Including Rails 8 Solid\* DBs)
 
 ```yaml
 production:
-  <<: *default
-  database: <%= LiteBucket.database_uri_from_env("myapp/primary") %>
+  primary:
+    <<: *default
+    database: <%= LiteBucket.database_uri_from_env("myapp/primary") %>
+  queue:
+    <<: *default
+    database: <%= LiteBucket.queue_database_uri_from_env %>
+    migrations_paths: db/queue_migrate
+  cable:
+    <<: *default
+    database: <%= LiteBucket.cable_database_uri_from_env %>
+    migrations_paths: db/cable_migrate
 ```
-
-`LiteBucket.database_uri_from_env` automatically:
-- Discovers `LITEBUCKET_BUCKET`, `FILESYSTEM_BUCKET`, `AWS_BUCKET`, or `S3_BUCKET` (falling back to `"storage/production.sqlite3"` during `rails assets:precompile` and local dev).
-- Honors `LITEBUCKET_SYNC_MODE` (default `batched`), `LITEBUCKET_FLUSH_MS` (`100`), `LITEBUCKET_DISK_CACHE_MB` (`64`), `LITEBUCKET_COMPACT_EVERY` (`16`), `LITEBUCKET_RETAIN_TXIDS` (`32`), `LITEBUCKET_RETAIN_HOURS`, and `LITEBUCKET_DISK_CACHE_PERSISTENT`.
 
 For **multi-tenant Rails** (`activerecord-tenanted`):
 
@@ -36,35 +44,57 @@ production:
   database: <%= LiteBucket.tenanted_database_uri_from_env("tenants/%{tenant}/main") %>
 ```
 
-## On-Demand `RPO = 0` Barrier on Critical Writes
+## On-Demand `RPO = 0` Durability on Critical Writes & Models
 
 ```ruby
+# Per-operation barrier (1 RTT, keeps write lease hot, skips flush on rollback):
 LiteBucket.with_durable_commit do
   order.update!(paid_at: Time.current)
   LedgerEntry.create!(order: order, amount_cents: order.total_cents)
 end
-# Guaranteed persisted to R2/S3 in 1 RTT before this line returns!
-# Skips flushing automatically if the transaction rolls back (e.g., ActiveRecord::Rollback).
+
+# Or model-level concern:
+class Order < ApplicationRecord
+  include LiteBucket::DurableCommits
+end
 ```
 
-## Tenant Lifecycle & Operations Helpers
+## Built-In Puma Plugin (`config/puma.rb`)
 
 ```ruby
-LiteBucket.prefix_exists?("tenants/acme/main")     # 1-RTT existence check + Wave 1 prefetch!
+plugin :litebucket
+```
+
+Automatically flushes staged writes, releases distributed write leases, and clears ActiveRecord pools in `before_fork` (safe for `WEB_CONCURRENCY > 1`) and drains cleanly on worker/server shutdown (`SIGTERM`).
+
+## Built-In Rake Tasks & Prometheus `/metrics`
+
+```bash
+bin/rails litebucket:doctor   # verifies R2/S3 credentials, If-None-Match 412, If-Match CAS, Range 206 & RTT
+bin/rails litebucket:status   # loaded binary, PRAGMA integrity_check, write owner, Prometheus metrics
+bin/rails litebucket:verify   # PRAGMA integrity_check
+bin/rails litebucket:compact  # snapshot compaction + LTX GC
+bin/rails litebucket:flush    # flush all staged writes & release write leases
+bin/rails 'litebucket:shred[tenants/acme/main]' CONFIRM=1
+```
+
+Mount Prometheus metrics in 1 line in `config/routes.rb`:
+
+```ruby
+mount LiteBucket::MetricsEndpoint => "/metrics"
+# Or protected by Bearer token:
+# mount LiteBucket::MetricsEndpoint.new(token: ENV["METRICS_TOKEN"]) => "/metrics"
+```
+
+## Tenant Lifecycle & Diagnostics Helpers
+
+```ruby
+LiteBucket.doctor                                  # live S3/R2 CAS + Range self-test Hash
+LiteBucket.last_error                              # actionable last VFS open/read error string
+LiteBucket.prefix_exists?("tenants/acme/main")     # 1-RTT existence check + Wave 1 prefetch
 LiteBucket.tenant_exists?("acme")                  # sanitized `tenants/%{tenant}/main` variant
 LiteBucket.shred_tenant!("acme")                   # GDPR-shred all LTX/snapshot/manifest objects
 LiteBucket.flush!                                  # flush active connection (keeps write lease hot)
 LiteBucket.flush_all!                              # shutdown flush + immediate write-lease release
-LiteBucket.prometheus_metrics                      # Prometheus exposition text for GET /metrics
-```
-
-## Clustered Puma (`WEB_CONCURRENCY > 1`)
-
-If running Puma with `preload_app!` and multiple forked workers, flush and disconnect ActiveRecord pools before `fork()` so child workers never inherit pre-fork background threads:
-
-```ruby
-# config/puma.rb
-before_fork do
-  LiteBucket.before_fork!
-end
+LiteBucket.prometheus_metrics                      # Prometheus exposition text
 ```

@@ -1,3 +1,4 @@
+require "json"
 require "rbconfig"
 begin
   require "fiddle"
@@ -7,6 +8,8 @@ end
 require "sqlite3"
 require_relative "litebucket/version"
 require_relative "litebucket/write_forwarding_middleware"
+require_relative "litebucket/metrics_endpoint"
+require_relative "litebucket/durable_commits"
 
 module LiteBucket
   DEFAULT_SEARCH_PATHS = [
@@ -221,6 +224,60 @@ module LiteBucket
       database_uri_from_env(template, fallback: fallback, **opts)
     end
 
+    # Rails 8 Solid Queue URI helper (stores `queue` DB cleanly under `<app>/queue` in S3/R2).
+    def queue_database_uri_from_env(
+      prefix = default_sub_prefix("queue"),
+      fallback: "storage/production_queue.sqlite3",
+      **opts
+    )
+      database_uri_from_env(prefix, fallback: fallback, **opts)
+    end
+
+    # Rails 8 Solid Cable URI helper (stores `cable` DB cleanly under `<app>/cable` in S3/R2).
+    def cable_database_uri_from_env(
+      prefix = default_sub_prefix("cable"),
+      fallback: "storage/production_cable.sqlite3",
+      **opts
+    )
+      database_uri_from_env(prefix, fallback: fallback, **opts)
+    end
+
+    # Rails 8 Solid Cache URI helper (stores `cache` DB cleanly under `<app>/cache` in S3/R2).
+    def cache_database_uri_from_env(
+      prefix = default_sub_prefix("cache"),
+      fallback: "storage/production_cache.sqlite3",
+      **opts
+    )
+      database_uri_from_env(prefix, fallback: fallback, **opts)
+    end
+
+    # Return the last actionable thread-local error from `liblitebucket.so` (e.g., why SQLite
+    # raised `SQLite3::CantOpenException`: wrong encryption key, 403 AccessDenied, missing env).
+    def last_error
+      return nil unless @loaded_path
+
+      fn = fiddle_last_error_fn
+      return nil unless fn
+
+      read_c_string_from_fn(fn, initial_cap: 1024)
+    rescue StandardError
+      nil
+    end
+
+    # Live bucket self-test verifying `ensure_bucket`, `If-None-Match: *` 412 fencing, `If-Match`
+    # CAS, Range 206 reads, DELETE, and live RTTs using the current environment credentials.
+    # Returns a parsed Hash (`{"ok" => true, "put_rtt_ms" => ..., "range_rtt_ms" => ..., ...}`).
+    def doctor
+      register!(required: true)
+      fn = fiddle_doctor_fn
+      raise "liblitebucket does not export litebucket_doctor (upgrade liblitebucket.so)" unless fn
+
+      raw = read_c_string_from_fn(fn, initial_cap: 4096)
+      raise "LiteBucket.doctor returned empty output" if raw.nil? || raw.empty?
+
+      JSON.parse(raw)
+    end
+
     # Safe hook for clustered Puma (`before_fork { LiteBucket.before_fork! }`):
     # flushes all staged writes, releases distributed write leases, and disconnects ActiveRecord
     # pools BEFORE `fork()` so child workers never inherit stale handles or dead background threads.
@@ -277,9 +334,15 @@ module LiteBucket
     end
 
     # Flush staged writes for `prefix` (or all open DBs when `nil`) WITHOUT releasing the
-    # active write lease. Returns the highest committed `txid` (or nil if unsupported).
-    def flush_staged!(prefix = nil)
+    # active write lease. When `connection:` is supplied, executes `PRAGMA litebucket_flush;`
+    # through `sqlite3` (which releases Ruby's GVL during S3 I/O!).
+    def flush_staged!(prefix = nil, connection: nil)
       return nil unless @loaded
+
+      if connection
+        exec_pragma(connection, "PRAGMA litebucket_flush;")
+        return 0
+      end
 
       fn = fiddle_flush_staged_fn
       return nil unless fn
@@ -293,9 +356,14 @@ module LiteBucket
 
     # Synchronously catch up open read-replica DB(s) matching `prefix` (or all open DBs when `nil`)
     # from S3/R2 so immediately-following reads see remote commits (read-your-writes after
-    # horizontal write forwarding!). Returns the highest observed `txid` (or nil if unsupported).
-    def catch_up_prefix!(prefix = nil)
+    # horizontal write forwarding!). Pass `connection:` to execute via GVL-releasing SQLite PRAGMA.
+    def catch_up_prefix!(prefix = nil, connection: nil)
       return nil unless @loaded
+
+      if connection
+        exec_pragma(connection, "PRAGMA litebucket_catch_up;")
+        return 0
+      end
 
       fn = fiddle_catch_up_prefix_fn
       return nil unless fn
@@ -512,6 +580,51 @@ module LiteBucket
       rescue StandardError
         nil
       end
+    end
+
+    def fiddle_last_error_fn
+      return @fiddle_last_error_fn if defined?(@fiddle_last_error_fn)
+
+      @fiddle_last_error_fn = begin
+        return nil unless fiddle_handle
+
+        sym = fiddle_handle["litebucket_last_error"]
+        Fiddle::Function.new(sym, [Fiddle::TYPE_VOIDP, Fiddle::TYPE_SIZE_T], Fiddle::TYPE_SSIZE_T)
+      rescue StandardError
+        nil
+      end
+    end
+
+    def fiddle_doctor_fn
+      return @fiddle_doctor_fn if defined?(@fiddle_doctor_fn)
+
+      @fiddle_doctor_fn = begin
+        return nil unless fiddle_handle
+
+        sym = fiddle_handle["litebucket_doctor"]
+        Fiddle::Function.new(sym, [Fiddle::TYPE_VOIDP, Fiddle::TYPE_SIZE_T], Fiddle::TYPE_SSIZE_T)
+      rescue StandardError
+        nil
+      end
+    end
+
+    def read_c_string_from_fn(fn, initial_cap: 1024)
+      buf = +"\0" * initial_cap
+      len = fn.call(Fiddle::Pointer[buf], buf.bytesize)
+      if len < 0
+        buf = +"\0" * (-len + 1)
+        len = fn.call(Fiddle::Pointer[buf], buf.bytesize)
+      end
+      return nil if len <= 0
+
+      buf.byteslice(0, len)
+    end
+
+    def default_sub_prefix(suffix)
+      base = ENV.fetch("LITEBUCKET_PREFIX", "app/primary").to_s.strip
+      base = "app/primary" if base.empty?
+      root = base.sub(%r{/primary\z}, "")
+      "#{root}/#{suffix}"
     end
 
     def render_tenant_prefix(template, clean_tenant)

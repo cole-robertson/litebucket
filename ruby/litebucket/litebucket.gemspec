@@ -1,21 +1,31 @@
+require_relative "lib/litebucket/version"
+
 Gem::Specification.new do |spec|
   spec.name          = "litebucket"
-  spec.version       = "0.1.0"
-  spec.authors       = ["LiteBucket Contributors"]
+  spec.version       = LiteBucket::VERSION
+  spec.authors       = ["Cole Robertson", "LiteBucket Contributors"]
   spec.summary       = "Local-speed SQLite in RAM & ephemeral NVMe, backed durably by S3 & R2."
-  spec.description   = "Zero-Dockerfile Rails & Ruby integration for LiteBucket: bundles liblitebucket and auto-registers the litebucket SQLite VFS via a Rails Railtie before ActiveRecord connects, giving local RAM/NVMe read/write speed with atomic S3/R2 durability, zero persistent volumes, multi-writer retry, and PITR."
+  spec.description   = "Zero-Dockerfile Rails & Ruby integration for LiteBucket: bundles liblitebucket and auto-registers the litebucket SQLite VFS via a Rails Railtie before ActiveRecord connects, giving local RAM/NVMe read/write speed with atomic S3/R2 durability, zero persistent volumes, write-forwarding with read-your-writes, Puma plugin, Rake ops tasks, and PITR."
+  spec.homepage      = "https://litebucket.dev"
   spec.license       = "MIT"
-  spec.required_ruby_version = ">= 3.1.0"
+  spec.required_ruby_version = ">= 3.2.0"
 
+  spec.metadata = {
+    "homepage_uri" => "https://litebucket.dev",
+    "source_code_uri" => "https://github.com/cole-robertson/litebucket",
+    "documentation_uri" => "https://litebucket.dev"
+  }
+
+  base_files = Dir["lib/**/*.rb", "lib/tasks/*.rake", "README.md"]
   native_platform = ENV["LITEBUCKET_PLATFORM"].to_s.strip
   if !native_platform.empty?
     spec.platform = Gem::Platform.new(native_platform)
     native_files  = Dir["lib/litebucket/native/#{native_platform}/liblitebucket.{so,dylib}"]
     raise "Missing prebuilt liblitebucket binary for platform #{native_platform}" if native_files.empty?
 
-    spec.files = Dir["lib/**/*.rb", "README.md"] + native_files
+    spec.files = base_files + native_files
   else
-    spec.files = Dir["lib/**/*.rb", "README.md"]
+    spec.files = base_files
   end
 
   spec.require_paths = ["lib"]
