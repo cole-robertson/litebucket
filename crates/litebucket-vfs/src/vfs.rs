@@ -5941,6 +5941,11 @@ unsafe extern "C" fn main_close(file: *mut ffi::sqlite3_file) -> c_int {
             let mut g = state.inner.lock();
             if g.writer_owner == Some(file_id) {
                 g.writer_owner = None;
+                g.failed_sync_in_txn = false;
+                if !g.mutant_hooks.skip_dirty_clear_on_fence {
+                    g.dirty_pages.clear();
+                    g.pending_truncate_pages = None;
+                }
             }
         }
         if let Err(e) = drain_all_staged_unlocked(&state.inner, false) {
@@ -6261,14 +6266,16 @@ unsafe extern "C" fn main_unlock(file: *mut ffi::sqlite3_file, e_lock: c_int) ->
         let mut g = state.inner.lock();
         if g.writer_owner == Some(file_id) {
             g.writer_owner = None;
-        }
-        g.failed_sync_in_txn = false;
-        // Any dirty pages still lingering at unlock belonged to a rolled-back transaction.
-        if !g.mutant_hooks.skip_dirty_clear_on_fence
-            && (!g.dirty_pages.is_empty() || g.pending_truncate_pages.is_some())
-        {
-            g.dirty_pages.clear();
-            g.pending_truncate_pages = None;
+            g.failed_sync_in_txn = false;
+            // Any dirty pages still lingering when the ACTIVE WRITER unlocks belonged to a
+            // rolled-back transaction. NEVER clear dirty_pages when a concurrent pooled reader
+            // unlocks SHARED -> NONE while a writer holds RESERVED/EXCLUSIVE!
+            if !g.mutant_hooks.skip_dirty_clear_on_fence
+                && (!g.dirty_pages.is_empty() || g.pending_truncate_pages.is_some())
+            {
+                g.dirty_pages.clear();
+                g.pending_truncate_pages = None;
+            }
         }
     }
     ffi::SQLITE_OK

@@ -26,8 +26,8 @@ jobs:
         run: cargo clippy -p litebucket-cas -p litebucket-vfs -p litebucket-ext --all-targets -- -D warnings
       - name: Unit & write-forwarding tests
         run: cargo test -p litebucket-cas -p litebucket-vfs --lib -p litebucket-handoff -p litebucket
-      - name: Integration, torture, roadmap & shutdown drain tests
-        run: cargo test -p litebucket-vfs --test shutdown_drain --test edge_case_torture --test roadmap_features
+      - name: Integration, torture, roadmap, local-ops & shutdown drain tests
+        run: cargo test -p litebucket-vfs --test shutdown_drain --test default_vfs_local_ops --test edge_case_torture --test roadmap_features
       - name: Rustdoc (-D warnings)
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
