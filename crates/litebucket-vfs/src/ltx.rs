@@ -348,8 +348,8 @@ pub fn decode_index(header: &LtxHeader, index_bytes: &[u8]) -> Result<Vec<u32>, 
         });
     }
     let mut pgnos = Vec::with_capacity(header.page_count as usize);
-    for chunk in index_bytes[..expected].chunks_exact(4) {
-        pgnos.push(u32::from_be_bytes(chunk.try_into().unwrap()));
+    for chunk in index_bytes[..expected].as_chunks::<4>().0 {
+        pgnos.push(u32::from_be_bytes(*chunk));
     }
     Ok(pgnos)
 }
