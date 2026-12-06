@@ -599,16 +599,15 @@ async fn cmd_tail(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Sen
             cursor = ev.txid;
             let line = serde_json::to_string(&ev)?;
             println!("{line}");
-            if let Some(ref url) = webhook {
-                if let Err(e) = http
+            if let Some(ref url) = webhook
+                && let Err(e) = http
                     .post(url)
                     .header("content-type", "application/json")
                     .body(line)
                     .send()
                     .await
-                {
-                    warn!(webhook = %url, error = %e, "CDC webhook delivery failed");
-                }
+            {
+                warn!(webhook = %url, error = %e, "CDC webhook delivery failed");
             }
         }
         if once {
@@ -762,23 +761,23 @@ async fn cmd_forward(args: &[String]) -> Result<u8, Box<dyn std::error::Error + 
 
         let mut target_base = st.local_upstream.clone();
         let mut forwarded_to_peer = false;
-        if is_write && !already_forwarded {
-            if let Ok(obj) = st.s3.get_object(&st.lock_key).await {
-                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&obj.body) {
-                    let now_ms = chrono::Utc::now().timestamp_millis();
-                    let expires = v.get("expires_at_ms").and_then(|x| x.as_i64()).unwrap_or(0);
-                    if expires > now_ms {
-                        if let Some(addr) = v.get("owner_addr").and_then(|x| x.as_str()) {
-                            let peer = addr.trim_end_matches('/');
-                            if !peer.is_empty()
-                                && st.my_advertise.as_deref() != Some(peer)
-                                && is_safe_peer_url(peer)
-                            {
-                                target_base = peer.to_string();
-                                forwarded_to_peer = true;
-                            }
-                        }
-                    }
+        if is_write
+            && !already_forwarded
+            && let Ok(obj) = st.s3.get_object(&st.lock_key).await
+            && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&obj.body)
+        {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let expires = v.get("expires_at_ms").and_then(|x| x.as_i64()).unwrap_or(0);
+            if expires > now_ms
+                && let Some(addr) = v.get("owner_addr").and_then(|x| x.as_str())
+            {
+                let peer = addr.trim_end_matches('/');
+                if !peer.is_empty()
+                    && st.my_advertise.as_deref() != Some(peer)
+                    && is_safe_peer_url(peer)
+                {
+                    target_base = peer.to_string();
+                    forwarded_to_peer = true;
                 }
             }
         }
@@ -933,7 +932,7 @@ fn sqlite_path_from_database_url(url: &str) -> Option<PathBuf> {
     Some(PathBuf::from(path_part))
 }
 
-fn resolve_litestream_dbs(work_dir: &PathBuf, prefix: &str) -> Vec<LitestreamDbSpec> {
+fn resolve_litestream_dbs(work_dir: &std::path::Path, prefix: &str) -> Vec<LitestreamDbSpec> {
     let base_prefix = prefix.trim_end_matches('/');
     // 1. Multi-DB `DB_PATHS=/rails/storage/production.sqlite3,/rails/storage/production_queue.sqlite3`
     if let Ok(paths_csv) = std::env::var("DB_PATHS") {
@@ -969,13 +968,13 @@ fn resolve_litestream_dbs(work_dir: &PathBuf, prefix: &str) -> Vec<LitestreamDbS
         }
     }
     // 3. Auto-detect local SQLite file path from `DATABASE_URL` (e.g. `laravel-rust-react-kit`)
-    if let Ok(url) = std::env::var("DATABASE_URL") {
-        if let Some(p) = sqlite_path_from_database_url(&url) {
-            return vec![LitestreamDbSpec {
-                db_path: p,
-                replica_prefix: base_prefix.to_string(),
-            }];
-        }
+    if let Ok(url) = std::env::var("DATABASE_URL")
+        && let Some(p) = sqlite_path_from_database_url(&url)
+    {
+        return vec![LitestreamDbSpec {
+            db_path: p,
+            replica_prefix: base_prefix.to_string(),
+        }];
     }
     // 4. Default work_dir/app.sqlite
     vec![LitestreamDbSpec {
@@ -1207,10 +1206,10 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
     if let Some(ref ls) = ls_opt {
         let rep = ls.spawn_replicate().await?;
         replicate_child = Some(rep);
-        if ls.db_path.metadata().map(|m| m.len() > 0).unwrap_or(false) {
-            if let Err(e) = ls.sync_wait(10).await {
-                warn!(error = %e, "initial litestream sync -wait warning");
-            }
+        if ls.db_path.metadata().map(|m| m.len() > 0).unwrap_or(false)
+            && let Err(e) = ls.sync_wait(10).await
+        {
+            warn!(error = %e, "initial litestream sync -wait warning");
         }
     }
 
@@ -1565,6 +1564,7 @@ async fn cmd_sync_local(args: &[String]) -> Result<u8, Box<dyn std::error::Error
 /// Discover tenant SQLite files inside `--tenants-dir` matching either:
 /// - `<tenants_dir>/<tenant>/main.sqlite3` (or `*.sqlite3` / `*.sqlite` inside `<tenant>/`)
 /// - `<tenants_dir>/<tenant>.sqlite3` (or `<tenant>.sqlite`)
+///
 /// Returns sorted `(tenant_id, db_path)` pairs after strict InfoSec `sanitize_tenant_id` validation.
 fn discover_tenant_dbs(tenants_dir: &std::path::Path) -> Vec<(String, PathBuf)> {
     let mut found = Vec::new();
@@ -1594,10 +1594,10 @@ fn discover_tenant_dbs(tenants_dir: &std::path::Path) -> Vec<(String, PathBuf)> 
                 .strip_suffix(".sqlite3")
                 .or_else(|| name.strip_suffix(".sqlite"))
                 .or_else(|| name.strip_suffix(".db"));
-            if let Some(raw_tid) = stem {
-                if let Ok(tid) = sanitize_tenant_id(raw_tid) {
-                    found.push((tid, path));
-                }
+            if let Some(raw_tid) = stem
+                && let Ok(tid) = sanitize_tenant_id(raw_tid)
+            {
+                found.push((tid, path));
             }
         }
     }
@@ -1639,21 +1639,18 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
         loop {
             let discovered = discover_tenant_dbs(&tenants_dir);
             for (tid, db_path) in discovered {
-                if !replicators.contains_key(&tid) {
+                if let std::collections::btree_map::Entry::Vacant(e) = replicators.entry(tid) {
                     let prefix = if prefix_root.is_empty() {
-                        tid.clone()
+                        e.key().clone()
                     } else {
-                        format!("{prefix_root}/{tid}")
+                        format!("{prefix_root}/{}", e.key())
                     };
                     let key = match (&base_key, per_tenant_key) {
-                        (Some(k), true) => Some(k.derive_for_tenant(&tid)?),
+                        (Some(k), true) => Some(k.derive_for_tenant(e.key())?),
                         (Some(k), false) => Some(k.clone()),
                         (None, _) => None,
                     };
-                    replicators.insert(
-                        tid,
-                        WalReplicator::new(Arc::clone(&store), db_path, prefix, key),
-                    );
+                    e.insert(WalReplicator::new(Arc::clone(&store), db_path, prefix, key));
                 }
             }
             for rep in replicators.values_mut() {

@@ -388,15 +388,14 @@ pub fn run_batched_world(
                             if check != "ok" {
                                 violations.push(format!("step {step}: POST_GC_COLD_INTEGRITY_FAILED: {check}"));
                             }
-                            if let Ok(cold_ids) = read_all_ids(&cold) {
-                                if cold_ids != durable_ids {
+                            if let Ok(cold_ids) = read_all_ids(&cold)
+                                && cold_ids != durable_ids {
                                     violations.push(format!(
                                         "step {step}: POST_GC_ROW_MISMATCH expected={} actual={}",
                                         durable_ids.len(),
                                         cold_ids.len()
                                     ));
                                 }
-                            }
                         }
                         Err(e) => violations.push(format!("step {step}: POST_GC_COLD_OPEN_ERR {e}")),
                     }
@@ -429,11 +428,10 @@ pub fn run_batched_world(
 
     // Final end-of-world flush + full integrity & chain audit
     s3.set_faults(clean_faults);
-    if !primary.was_fenced() {
-        if primary.flush().is_ok() {
+    if !primary.was_fenced()
+        && primary.flush().is_ok() {
             durable_ids.extend(std::mem::take(&mut staged_ids));
         }
-    }
     if let Ok(cold) = open_batched(&s3, "final-audit", false, hooks, 0, retain_txids) {
         let check: String = cold
             .conn()

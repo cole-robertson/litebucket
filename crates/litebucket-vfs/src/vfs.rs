@@ -2457,6 +2457,27 @@ pub fn push_sqlite_file_with_store(
     push_sqlite_file_with_store_opts(client, prefix, local_path, force, None)
 }
 
+/// Open a local filesystem SQLite database explicitly bypassing the process-default VFS so
+/// local operations (`pull` verification, `push` checkpointing, `clone --redact`) still work
+/// reliably when `"litebucket"` has been registered as the process-default VFS (`LITEBUCKET_VFS=1`).
+pub(crate) fn open_local_sqlite(path: &Path) -> Result<Connection, rusqlite::Error> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_CREATE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    #[cfg(unix)]
+    {
+        Connection::open_with_flags_and_vfs(path, flags, "unix")
+    }
+    #[cfg(windows)]
+    {
+        Connection::open_with_flags_and_vfs(path, flags, "win32")
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Connection::open_with_flags(path, flags)
+    }
+}
+
 pub fn push_sqlite_file_with_store_opts(
     client: Arc<dyn BlockingObjectStore>,
     prefix: &str,
@@ -2472,7 +2493,7 @@ pub fn push_sqlite_file_with_store_opts(
     }
     // Checkpoint any WAL frames into the main DB file and verify integrity before uploading!
     {
-        let conn = Connection::open(local_path)?;
+        let conn = open_local_sqlite(local_path)?;
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         let check: String = conn.query_row("PRAGMA integrity_check;", [], |r| r.get(0))?;
         if check != "ok" {
@@ -2816,7 +2837,7 @@ pub fn pull_sqlite_file_with_store_opts(
         .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
     tmp_guard.1 = false;
 
-    let verify_conn = Connection::open(out_path)?;
+    let verify_conn = open_local_sqlite(out_path)?;
     let check: String = verify_conn.query_row("PRAGMA integrity_check;", [], |r| r.get(0))?;
 
     Ok(PullReport {
@@ -4819,39 +4840,35 @@ pub fn begin_shutdown_drain() -> usize {
     flush_all_open_dbs()
 }
 
-/// Synchronously flush all staged AND in-flight write-back buffers AND release distributed write
-/// leases across every open `litebucket` database in this process.
-///
-/// When multiple databases are open (e.g. multi-tenant deployments), drains up to 16 databases in
-/// parallel over the shared HTTP/2 connection pool so rolling deploys stay well inside `SIGTERM`
-/// grace windows. For full graceful shutdown (also engaging the [`is_draining`] write barrier),
-/// call [`begin_shutdown_drain`].
-pub fn flush_all_open_dbs() -> usize {
+fn flush_all_open_dbs_inner() -> (usize, Vec<(String, VfsError)>) {
     let arcs: Vec<Arc<Mutex<DbInner>>> = {
         let mut list = open_dbs().lock();
         list.retain(|w| w.strong_count() > 0);
         list.iter().filter_map(|w| w.upgrade()).collect()
     };
     if arcs.is_empty() {
-        return 0;
+        return (0, Vec::new());
     }
     if arcs.len() == 1 {
         let arc = &arcs[0];
+        let mut errors = Vec::new();
         let flushed = match drain_all_staged_unlocked(arc, false) {
             Ok(true) => 1,
             Ok(false) => 0,
             Err(e) => {
                 let prefix = arc.lock().prefix.clone();
                 warn!(%prefix, error = %e, "shutdown flush_all_open_dbs error");
+                errors.push((prefix, e));
                 0
             }
         };
         release_write_lease_unlocked(arc);
-        return flushed;
+        return (flushed, errors);
     }
 
     let next_idx = AtomicUsize::new(0);
     let flushed = AtomicUsize::new(0);
+    let errors: Mutex<Vec<(String, VfsError)>> = Mutex::new(Vec::new());
     let workers = arcs.len().min(16);
     std::thread::scope(|s| {
         for _ in 0..workers {
@@ -4869,13 +4886,42 @@ pub fn flush_all_open_dbs() -> usize {
                     Err(e) => {
                         let prefix = arc.lock().prefix.clone();
                         warn!(%prefix, error = %e, "shutdown flush_all_open_dbs error");
+                        errors.lock().push((prefix, e));
                     }
                 }
                 release_write_lease_unlocked(arc);
             });
         }
     });
-    flushed.load(Ordering::Relaxed)
+    (flushed.load(Ordering::Relaxed), errors.into_inner())
+}
+
+/// Synchronously flush all staged AND in-flight write-back buffers AND release distributed write
+/// leases across every open `litebucket` database in this process.
+///
+/// When multiple databases are open (e.g. multi-tenant deployments), drains up to 16 databases in
+/// parallel over the shared HTTP/2 connection pool so rolling deploys stay well inside `SIGTERM`
+/// grace windows. For full graceful shutdown (also engaging the [`is_draining`] write barrier),
+/// call [`begin_shutdown_drain`]. For error reporting, call [`try_flush_all_open_dbs`].
+pub fn flush_all_open_dbs() -> usize {
+    flush_all_open_dbs_inner().0
+}
+
+/// Fallible variant of [`flush_all_open_dbs`]: synchronously flushes all staged AND in-flight
+/// write-back buffers AND releases distributed write leases across every open `litebucket`
+/// database in this process.
+///
+/// Returns `Ok(flushed_count)` when every open database flushed cleanly, or `Err(failures)`
+/// listing each `(prefix, VfsError)` that failed to flush (still attempting to flush and release
+/// leases on every remaining open database so one failing DB never blocks shutdown of healthy
+/// tenants).
+pub fn try_flush_all_open_dbs() -> Result<usize, Vec<(String, VfsError)>> {
+    let (flushed, errors) = flush_all_open_dbs_inner();
+    if errors.is_empty() {
+        Ok(flushed)
+    } else {
+        Err(errors)
+    }
 }
 
 /// Snapshot `VfsStats` for every currently open `litebucket` database in this process.
@@ -6422,12 +6468,18 @@ pub struct DefaultVfsDefaults {
     pub write_lease: bool,
     pub refresh_interval_ms: u64,
     pub disk_cache_mb: usize,
+    pub disk_cache_persistent: bool,
     pub compact_every_txids: u64,
+    pub retain_txids: Option<u64>,
+    pub retain_hours: u64,
+    pub prefetch_full: bool,
+    pub prefetch_mb: Option<usize>,
 }
 
 static DEFAULT_VFS_DEFAULTS: OnceLock<RwLock<DefaultVfsDefaults>> = OnceLock::new();
 
-fn default_vfs_defaults() -> DefaultVfsDefaults {
+/// Read the currently registered process-wide [`DefaultVfsDefaults`].
+pub fn default_vfs_defaults() -> DefaultVfsDefaults {
     *DEFAULT_VFS_DEFAULTS
         .get_or_init(|| RwLock::new(DefaultVfsDefaults::default()))
         .read()
@@ -6559,6 +6611,163 @@ fn uri_config_override_allowed() -> bool {
         .unwrap_or(false)
 }
 
+fn is_truthy_flag(v: &str) -> bool {
+    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ResolvedDynamicKnobs {
+    sync_mode: SyncMode,
+    compact_every_txids: u64,
+    retain_txids: u64,
+    retain_duration_secs: u64,
+    refresh_interval_ms: u64,
+    disk_cache_mb: usize,
+    disk_cache_persistent: bool,
+    prefetch_mb: usize,
+    write_lease_enabled: bool,
+}
+
+fn resolve_prefetch_mb(
+    params: &HashMap<String, String>,
+    disk_cache_mb: usize,
+    vfs_defaults: DefaultVfsDefaults,
+) -> usize {
+    if let Some(p) = params.get("prefetch")
+        && p.trim().eq_ignore_ascii_case("full")
+    {
+        return disk_cache_mb;
+    }
+    if let Some(mb) = params.get("prefetch_mb").and_then(|s| s.parse::<usize>().ok()) {
+        return mb;
+    }
+    if let Ok(p) = std::env::var("LITEBUCKET_PREFETCH") {
+        let trimmed = p.trim();
+        if trimmed.eq_ignore_ascii_case("full") {
+            return disk_cache_mb;
+        }
+        if !trimmed.is_empty() {
+            return std::env::var("LITEBUCKET_PREFETCH_MB")
+                .or_else(|_| std::env::var("S3LTX_PREFETCH_MB"))
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .or(vfs_defaults.prefetch_mb)
+                .unwrap_or(if disk_cache_mb > 0 { 32 } else { 0 });
+        }
+    }
+    if let Some(mb) = std::env::var("LITEBUCKET_PREFETCH_MB")
+        .or_else(|_| std::env::var("S3LTX_PREFETCH_MB"))
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+    {
+        return mb;
+    }
+    if vfs_defaults.prefetch_full {
+        return disk_cache_mb;
+    }
+    vfs_defaults
+        .prefetch_mb
+        .unwrap_or(if disk_cache_mb > 0 { 32 } else { 0 })
+}
+
+fn resolve_dynamic_knobs(
+    params: &HashMap<String, String>,
+    vfs_defaults: DefaultVfsDefaults,
+) -> ResolvedDynamicKnobs {
+    let sync_mode = params
+        .get("sync")
+        .or_else(|| params.get("sync_mode"))
+        .map(|s| SyncMode::parse(s))
+        .or_else(|| {
+            std::env::var("LITEBUCKET_SYNC_MODE")
+                .or_else(|_| std::env::var("S3LTX_SYNC_MODE"))
+                .ok()
+                .map(|s| SyncMode::parse(&s))
+        })
+        .unwrap_or_else(|| vfs_defaults.sync_mode.unwrap_or(SyncMode::Strict));
+    let compact_every_txids = params
+        .get("compact_every")
+        .and_then(|s| s.parse::<u64>().ok())
+        .or_else(|| {
+            std::env::var("LITEBUCKET_COMPACT_EVERY")
+                .or_else(|_| std::env::var("S3LTX_COMPACT_EVERY"))
+                .ok()
+                .and_then(|s| s.parse().ok())
+        })
+        .unwrap_or(vfs_defaults.compact_every_txids);
+    let retain_txids = params
+        .get("retain_txids")
+        .and_then(|s| s.parse::<u64>().ok())
+        .or_else(|| {
+            std::env::var("LITEBUCKET_RETAIN_TXIDS")
+                .or_else(|_| std::env::var("S3LTX_RETAIN_TXIDS"))
+                .ok()
+                .and_then(|s| s.parse().ok())
+        })
+        .or(vfs_defaults.retain_txids)
+        .unwrap_or(32);
+    let retain_duration_secs = params
+        .get("retain_hours")
+        .and_then(|s| s.parse::<u64>().ok())
+        .or_else(|| {
+            std::env::var("LITEBUCKET_RETAIN_HOURS")
+                .or_else(|_| std::env::var("S3LTX_RETAIN_HOURS"))
+                .ok()
+                .and_then(|s| s.parse().ok())
+        })
+        .unwrap_or(vfs_defaults.retain_hours)
+        .saturating_mul(3_600);
+    let refresh_interval_ms = params
+        .get("refresh_ms")
+        .and_then(|s| s.parse::<u64>().ok())
+        .or_else(|| {
+            std::env::var("LITEBUCKET_REFRESH_MS")
+                .or_else(|_| std::env::var("S3LTX_REFRESH_MS"))
+                .ok()
+                .and_then(|s| s.parse().ok())
+        })
+        .unwrap_or(vfs_defaults.refresh_interval_ms);
+    let disk_cache_mb = params
+        .get("disk_cache_mb")
+        .and_then(|s| s.parse::<usize>().ok())
+        .or_else(|| {
+            std::env::var("LITEBUCKET_DISK_CACHE_MB")
+                .or_else(|_| std::env::var("S3LTX_DISK_CACHE_MB"))
+                .ok()
+                .and_then(|s| s.parse().ok())
+        })
+        .unwrap_or(vfs_defaults.disk_cache_mb);
+    let disk_cache_persistent = params
+        .get("disk_cache_persistent")
+        .map(|v| is_truthy_flag(v))
+        .unwrap_or_else(|| {
+            std::env::var("LITEBUCKET_DISK_CACHE_PERSISTENT")
+                .map(|v| is_truthy_flag(&v))
+                .unwrap_or(vfs_defaults.disk_cache_persistent)
+        });
+    let prefetch_mb = resolve_prefetch_mb(params, disk_cache_mb, vfs_defaults);
+    let write_lease_enabled = params
+        .get("write_lease")
+        .map(|v| is_truthy_flag(v))
+        .unwrap_or_else(|| {
+            std::env::var("LITEBUCKET_WRITE_LEASE")
+                .map(|v| is_truthy_flag(&v))
+                .unwrap_or(vfs_defaults.write_lease)
+        });
+
+    ResolvedDynamicKnobs {
+        sync_mode,
+        compact_every_txids,
+        retain_txids,
+        retain_duration_secs,
+        refresh_interval_ms,
+        disk_cache_mb,
+        disk_cache_persistent,
+        prefetch_mb,
+        write_lease_enabled,
+    }
+}
+
 fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Result<S3DbState, VfsError> {
     let mut s3_cfg = S3Config::from_env()?;
     let allow_override = uri_config_override_allowed();
@@ -6653,17 +6862,8 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         })
         .unwrap_or(1024);
     let vfs_defaults = default_vfs_defaults();
-    let sync_mode = params
-        .get("sync")
-        .or_else(|| params.get("sync_mode"))
-        .map(|s| SyncMode::parse(s))
-        .or_else(|| {
-            std::env::var("LITEBUCKET_SYNC_MODE")
-                .or_else(|_| std::env::var("S3LTX_SYNC_MODE"))
-                .ok()
-                .map(|s| SyncMode::parse(&s))
-        })
-        .unwrap_or_else(|| vfs_defaults.sync_mode.unwrap_or(SyncMode::Strict));
+    let resolved = resolve_dynamic_knobs(params, vfs_defaults);
+    let sync_mode = resolved.sync_mode;
     let flush_interval_ms = params
         .get("flush_ms")
         .and_then(|s| s.parse::<u64>().ok())
@@ -6684,36 +6884,9 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
                 .and_then(|s| s.parse().ok())
         })
         .unwrap_or(64);
-    let compact_every_txids = params
-        .get("compact_every")
-        .and_then(|s| s.parse::<u64>().ok())
-        .or_else(|| {
-            std::env::var("LITEBUCKET_COMPACT_EVERY")
-                .or_else(|_| std::env::var("S3LTX_COMPACT_EVERY"))
-                .ok()
-                .and_then(|s| s.parse().ok())
-        })
-        .unwrap_or(vfs_defaults.compact_every_txids);
-    let retain_txids = params
-        .get("retain_txids")
-        .and_then(|s| s.parse::<u64>().ok())
-        .or_else(|| {
-            std::env::var("LITEBUCKET_RETAIN_TXIDS")
-                .or_else(|_| std::env::var("S3LTX_RETAIN_TXIDS"))
-                .ok()
-                .and_then(|s| s.parse().ok())
-        })
-        .unwrap_or(32);
-    let refresh_interval_ms = params
-        .get("refresh_ms")
-        .and_then(|s| s.parse::<u64>().ok())
-        .or_else(|| {
-            std::env::var("LITEBUCKET_REFRESH_MS")
-                .or_else(|_| std::env::var("S3LTX_REFRESH_MS"))
-                .ok()
-                .and_then(|s| s.parse().ok())
-        })
-        .unwrap_or(vfs_defaults.refresh_interval_ms);
+    let compact_every_txids = resolved.compact_every_txids;
+    let retain_txids = resolved.retain_txids;
+    let refresh_interval_ms = resolved.refresh_interval_ms;
     let auto_refresh = params
         .get("auto_refresh")
         .map(|v| v != "0" && v != "false")
@@ -6781,24 +6954,8 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
     let s3_bucket = s3_cfg.bucket.clone();
     let client = Arc::new(BlockingS3Client::new(s3_cfg)?);
 
-    let disk_cache_mb = params
-        .get("disk_cache_mb")
-        .and_then(|s| s.parse::<usize>().ok())
-        .or_else(|| {
-            std::env::var("LITEBUCKET_DISK_CACHE_MB")
-                .or_else(|_| std::env::var("S3LTX_DISK_CACHE_MB"))
-                .ok()
-                .and_then(|s| s.parse().ok())
-        })
-        .unwrap_or(vfs_defaults.disk_cache_mb);
-    let disk_cache_persistent = params
-        .get("disk_cache_persistent")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or_else(|| {
-            std::env::var("LITEBUCKET_DISK_CACHE_PERSISTENT")
-                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false)
-        });
+    let disk_cache_mb = resolved.disk_cache_mb;
+    let disk_cache_persistent = resolved.disk_cache_persistent;
     let disk_cache_dir_opt = if let Some(d) = params.get("disk_cache_dir") {
         if !allow_override {
             return Err(VfsError::S3(S3Error::Config(
@@ -6823,28 +6980,7 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         })
         .unwrap_or(32)
         .max(1);
-    let prefetch_full = params
-        .get("prefetch")
-        .map(|v| v.eq_ignore_ascii_case("full"))
-        .unwrap_or_else(|| {
-            std::env::var("LITEBUCKET_PREFETCH")
-                .map(|v| v.eq_ignore_ascii_case("full"))
-                .unwrap_or(false)
-        });
-    let prefetch_mb = if prefetch_full {
-        disk_cache_mb
-    } else {
-        params
-            .get("prefetch_mb")
-            .and_then(|s| s.parse::<usize>().ok())
-            .or_else(|| {
-                std::env::var("LITEBUCKET_PREFETCH_MB")
-                    .or_else(|_| std::env::var("S3LTX_PREFETCH_MB"))
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-            })
-            .unwrap_or(if disk_cache_mb > 0 { 32 } else { 0 })
-    };
+    let prefetch_mb = resolved.prefetch_mb;
     let max_unflushed_pages = params
         .get("max_unflushed_mb")
         .and_then(|s| s.parse::<usize>().ok())
@@ -6856,14 +6992,7 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         .map(|mb| mb.saturating_mul(256))
         .unwrap_or(16_384);
 
-    let write_lease_enabled = params
-        .get("write_lease")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or_else(|| {
-            std::env::var("LITEBUCKET_WRITE_LEASE")
-                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                .unwrap_or(vfs_defaults.write_lease)
-        });
+    let write_lease_enabled = resolved.write_lease_enabled;
     let write_lease_ttl_ms = params
         .get("write_lease_ttl_ms")
         .and_then(|s| s.parse::<i64>().ok())
@@ -6875,17 +7004,7 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         .unwrap_or(4_000)
         .max(1_000);
 
-    let retain_duration_secs = params
-        .get("retain_hours")
-        .and_then(|s| s.parse::<u64>().ok())
-        .or_else(|| {
-            std::env::var("LITEBUCKET_RETAIN_HOURS")
-                .or_else(|_| std::env::var("S3LTX_RETAIN_HOURS"))
-                .ok()
-                .and_then(|s| s.parse().ok())
-        })
-        .unwrap_or(0)
-        .saturating_mul(3_600);
+    let retain_duration_secs = resolved.retain_duration_secs;
     let base_encryption_key =
         EncryptionKey::from_env().map_err(|e| VfsError::Ltx(LtxError::Crypto(e)))?;
     let encryption_key = match (base_encryption_key, tenant_key_id) {
@@ -8251,5 +8370,131 @@ mod tests {
             current_write_owner_addr_or_probe_with_store(&prefix, "http://10.0.1.20:8080", store.as_ref()),
             None
         );
+    }
+
+    #[test]
+    fn resolve_dynamic_knobs_precedence_uri_over_env_over_defaults() {
+        const KEYS: &[&str] = &[
+            "LITEBUCKET_SYNC_MODE",
+            "S3LTX_SYNC_MODE",
+            "LITEBUCKET_COMPACT_EVERY",
+            "S3LTX_COMPACT_EVERY",
+            "LITEBUCKET_RETAIN_TXIDS",
+            "S3LTX_RETAIN_TXIDS",
+            "LITEBUCKET_RETAIN_HOURS",
+            "S3LTX_RETAIN_HOURS",
+            "LITEBUCKET_REFRESH_MS",
+            "S3LTX_REFRESH_MS",
+            "LITEBUCKET_DISK_CACHE_MB",
+            "S3LTX_DISK_CACHE_MB",
+            "LITEBUCKET_DISK_CACHE_PERSISTENT",
+            "LITEBUCKET_PREFETCH",
+            "LITEBUCKET_PREFETCH_MB",
+            "S3LTX_PREFETCH_MB",
+            "LITEBUCKET_WRITE_LEASE",
+        ];
+        struct EnvRestore(Vec<(&'static str, Option<String>)>);
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                for (k, v) in &self.0 {
+                    // SAFETY: test cleans up env vars before returning.
+                    unsafe {
+                        match v {
+                            Some(val) => std::env::set_var(k, val),
+                            None => std::env::remove_var(k),
+                        }
+                    }
+                }
+            }
+        }
+        let saved: Vec<_> = KEYS.iter().map(|&k| (k, std::env::var(k).ok())).collect();
+        let _restore = EnvRestore(saved);
+        for &k in KEYS {
+            unsafe {
+                std::env::remove_var(k);
+            }
+        }
+
+        // 1. No URI params & no env vars -> uses DefaultVfsDefaults!
+        let defaults = DefaultVfsDefaults {
+            sync_mode: Some(SyncMode::Batched),
+            shared_pool: true,
+            write_lease: true,
+            refresh_interval_ms: 750,
+            disk_cache_mb: 128,
+            disk_cache_persistent: true,
+            compact_every_txids: 24,
+            retain_txids: Some(64),
+            retain_hours: 168,
+            prefetch_full: true,
+            prefetch_mb: None,
+        };
+        let empty = HashMap::new();
+        let from_defaults = resolve_dynamic_knobs(&empty, defaults);
+        assert_eq!(from_defaults.sync_mode, SyncMode::Batched);
+        assert_eq!(from_defaults.compact_every_txids, 24);
+        assert_eq!(from_defaults.retain_txids, 64);
+        assert_eq!(from_defaults.retain_duration_secs, 168 * 3_600);
+        assert_eq!(from_defaults.refresh_interval_ms, 750);
+        assert_eq!(from_defaults.disk_cache_mb, 128);
+        assert!(from_defaults.disk_cache_persistent);
+        assert_eq!(from_defaults.prefetch_mb, 128);
+        assert!(from_defaults.write_lease_enabled);
+
+        // Explicit prefetch_mb default when prefetch_full is false
+        let defaults_mb = DefaultVfsDefaults {
+            prefetch_full: false,
+            prefetch_mb: Some(16),
+            retain_txids: Some(0),
+            ..defaults
+        };
+        let from_defaults_mb = resolve_dynamic_knobs(&empty, defaults_mb);
+        assert_eq!(from_defaults_mb.prefetch_mb, 16);
+        assert_eq!(from_defaults_mb.retain_txids, 0);
+
+        // 2. LITEBUCKET_* env vars override DefaultVfsDefaults!
+        unsafe {
+            std::env::set_var("LITEBUCKET_SYNC_MODE", "strict");
+            std::env::set_var("LITEBUCKET_COMPACT_EVERY", "50");
+            std::env::set_var("LITEBUCKET_RETAIN_TXIDS", "10");
+            std::env::set_var("LITEBUCKET_RETAIN_HOURS", "72");
+            std::env::set_var("LITEBUCKET_REFRESH_MS", "2000");
+            std::env::set_var("LITEBUCKET_DISK_CACHE_MB", "256");
+            std::env::set_var("LITEBUCKET_DISK_CACHE_PERSISTENT", "0");
+            std::env::set_var("LITEBUCKET_PREFETCH_MB", "48");
+            std::env::set_var("LITEBUCKET_WRITE_LEASE", "0");
+        }
+        let from_env = resolve_dynamic_knobs(&empty, defaults);
+        assert_eq!(from_env.sync_mode, SyncMode::Strict);
+        assert_eq!(from_env.compact_every_txids, 50);
+        assert_eq!(from_env.retain_txids, 10);
+        assert_eq!(from_env.retain_duration_secs, 72 * 3_600);
+        assert_eq!(from_env.refresh_interval_ms, 2000);
+        assert_eq!(from_env.disk_cache_mb, 256);
+        assert!(!from_env.disk_cache_persistent);
+        assert_eq!(from_env.prefetch_mb, 48);
+        assert!(!from_env.write_lease_enabled);
+
+        // 3. Explicit URI params override BOTH env vars and DefaultVfsDefaults!
+        let mut uri_params = HashMap::new();
+        uri_params.insert("sync".into(), "batched".into());
+        uri_params.insert("compact_every".into(), "8".into());
+        uri_params.insert("retain_txids".into(), "5".into());
+        uri_params.insert("retain_hours".into(), "24".into());
+        uri_params.insert("refresh_ms".into(), "100".into());
+        uri_params.insert("disk_cache_mb".into(), "512".into());
+        uri_params.insert("disk_cache_persistent".into(), "1".into());
+        uri_params.insert("prefetch".into(), "full".into());
+        uri_params.insert("write_lease".into(), "1".into());
+        let from_uri = resolve_dynamic_knobs(&uri_params, defaults);
+        assert_eq!(from_uri.sync_mode, SyncMode::Batched);
+        assert_eq!(from_uri.compact_every_txids, 8);
+        assert_eq!(from_uri.retain_txids, 5);
+        assert_eq!(from_uri.retain_duration_secs, 24 * 3_600);
+        assert_eq!(from_uri.refresh_interval_ms, 100);
+        assert_eq!(from_uri.disk_cache_mb, 512);
+        assert!(from_uri.disk_cache_persistent);
+        assert_eq!(from_uri.prefetch_mb, 512);
+        assert!(from_uri.write_lease_enabled);
     }
 }

@@ -483,18 +483,15 @@ pub fn run_vfs_world(
             67..=73 => {
                 let node_id = nodes[idx].id.clone();
                 let db = nodes[idx].db.as_mut().unwrap();
-                if db.catch_up().is_ok() {
-                    if let Ok(sum) =
+                if db.catch_up().is_ok()
+                    && let Ok(sum) =
                         db.conn()
                             .query_row("SELECT SUM(balance) FROM accounts", [], |r| r.get::<_, i64>(0))
-                    {
-                        if sum != INITIAL_TOTAL {
+                        && sum != INITIAL_TOTAL {
                             violations.push(format!(
                                 "CONSERVATION_READ_MISMATCH step={step} node={node_id} sum={sum} expected={INITIAL_TOTAL}"
                             ));
                         }
-                    }
-                }
                 trace.record(format!("step={step} read_check {node_id}"));
             }
 
@@ -594,8 +591,8 @@ pub fn run_vfs_world(
                 if let Ok(m) = db.compact() {
                     compactions += 1;
                     // Check manifest monotonicity directly on the clean oracle S3 view!
-                    if let Ok(obj) = s3.oracle_view().get_object(&format!("{prefix}/manifest.json")) {
-                        if let Ok(stored) = serde_json::from_slice::<SnapshotManifest>(&obj.body) {
+                    if let Ok(obj) = s3.oracle_view().get_object(&format!("{prefix}/manifest.json"))
+                        && let Ok(stored) = serde_json::from_slice::<SnapshotManifest>(&obj.body) {
                             if stored.snapshot_txid < highest_manifest_txid {
                                 violations.push(format!(
                                     "MANIFEST_REGRESSION step={step} node={node_id} stored={} prev_highest={highest_manifest_txid}",
@@ -605,14 +602,13 @@ pub fn run_vfs_world(
                                 highest_manifest_txid = stored.snapshot_txid;
                             }
                         }
-                    }
                     trace.record(format!(
                         "step={step} compact {node_id} snap_txid={}",
                         m.snapshot_txid
                     ));
                 }
-                if pitr_checkpoints.len() < 4 {
-                    if let Ok(oracle) =
+                if pitr_checkpoints.len() < 4
+                    && let Ok(oracle) =
                         S3SqliteDb::open_with_store(s3.oracle_view(), S3VfsOptions::new(prefix))
                     {
                         let txid = oracle.current_txid();
@@ -635,7 +631,6 @@ pub fn run_vfs_world(
                             expected_blobs: bcnt,
                         });
                     }
-                }
             }
 
             // 95..100: Full Cluster Hibernation Wipe (kill ALL nodes, clear partitions, wake cold node!)
@@ -709,13 +704,12 @@ pub fn run_vfs_world(
 
             // 4. Zero lost acknowledged writes & zero leaked rolled-back/fenced writes
             let mut present_tags: BTreeSet<String> = BTreeSet::new();
-            if let Ok(mut stmt) = oracle.conn().prepare("SELECT tag FROM transfers") {
-                if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+            if let Ok(mut stmt) = oracle.conn().prepare("SELECT tag FROM transfers")
+                && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
                     for tag in rows.flatten() {
                         present_tags.insert(tag);
                     }
                 }
-            }
             for tag in &acked_transfers {
                 if !present_tags.contains(tag) {
                     violations.push(format!("LOST_ACKNOWLEDGED_WRITE: {tag}"));
@@ -767,13 +761,12 @@ pub fn run_vfs_world(
             // 7. Verify all still-alive nodes catch up cleanly & agree with oracle (catches stale cache!)
             let oracle_bal: BTreeMap<i64, i64> = {
                 let mut m = BTreeMap::new();
-                if let Ok(mut stmt) = oracle.conn().prepare("SELECT id, balance FROM accounts") {
-                    if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))) {
+                if let Ok(mut stmt) = oracle.conn().prepare("SELECT id, balance FROM accounts")
+                    && let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))) {
                         for pair in rows.flatten() {
                             m.insert(pair.0, pair.1);
                         }
                     }
-                }
                 m
             };
             s3.set_faults(SimFaultConfig {
@@ -782,16 +775,15 @@ pub fn run_vfs_world(
                 ..faults
             });
             for n in &mut nodes {
-                if let Some(ref mut db) = n.db {
-                    if db.catch_up().is_ok() {
+                if let Some(ref mut db) = n.db
+                    && db.catch_up().is_ok() {
                         let mut node_bal = BTreeMap::new();
-                        if let Ok(mut stmt) = db.conn().prepare("SELECT id, balance FROM accounts") {
-                            if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))) {
+                        if let Ok(mut stmt) = db.conn().prepare("SELECT id, balance FROM accounts")
+                            && let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))) {
                                 for pair in rows.flatten() {
                                     node_bal.insert(pair.0, pair.1);
                                 }
                             }
-                        }
                         if node_bal != oracle_bal {
                             violations.push(format!(
                                 "STALE_NODE_CACHE_DIVERGENCE node={} got={node_bal:?} oracle={oracle_bal:?}",
@@ -799,7 +791,6 @@ pub fn run_vfs_world(
                             ));
                         }
                     }
-                }
             }
         }
     }
