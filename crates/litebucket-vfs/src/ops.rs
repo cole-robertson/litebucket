@@ -10,7 +10,6 @@ use std::sync::Arc;
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 use litebucket_cas::{BlockingObjectStore, BlockingS3Client, S3Config, S3Error};
-use rusqlite::Connection;
 use serde::Serialize;
 
 use crate::crypto::EncryptionKey;
@@ -18,7 +17,8 @@ use crate::ltx::{LTX_FLAG_INCREMENTAL, encode_chunk_commit_ltx, encode_ltx_with_
 use crate::page_index::DEFAULT_SNAPSHOT_CHUNK_PAGES;
 use crate::vfs::{
     S3SqliteDb, S3VfsOptions, SnapshotManifest, VfsError, VfsStats, fetch_ltx_headers_batch_pub,
-    parse_txid_from_key_pub, pull_sqlite_file_with_store_opts, push_sqlite_file_with_store_opts,
+    open_local_sqlite, parse_txid_from_key_pub, pull_sqlite_file_with_store_opts,
+    push_sqlite_file_with_store_opts,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -415,7 +415,7 @@ pub fn clone_sqlite_prefix_with_store(
     let mut redacted = false;
     if let Some(sql) = redact_sql
         && !sql.trim().is_empty() {
-            let conn = Connection::open(&tmp_path)?;
+            let conn = open_local_sqlite(&tmp_path)?;
             // Prevent redaction SQL from attaching external local DBs or other S3 tenant prefixes.
             let _ = conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_ATTACHED, 0);
             let _ = conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true);

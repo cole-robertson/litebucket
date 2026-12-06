@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3Metrics, S3MetricsSnapshot};
 use litebucket_vfs::{
     S3SqliteDb, S3VfsOptions, SyncMode, begin_shutdown_drain, flush_all_open_dbs, is_draining,
-    set_draining,
+    set_draining, try_flush_all_open_dbs,
 };
 use parking_lot::Mutex;
 
@@ -13,10 +14,18 @@ use parking_lot::Mutex;
 struct InMemStore {
     objects: Mutex<HashMap<String, (Vec<u8>, String)>>,
     metrics: S3Metrics,
+    fail_puts: AtomicBool,
 }
 
 impl BlockingObjectStore for InMemStore {
     fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+        if self.fail_puts.load(Ordering::SeqCst) {
+            return Err(S3Error::Status {
+                status: 503,
+                key: key.to_string(),
+                body: "injected S3 outage".into(),
+            });
+        }
         let mut map = self.objects.lock();
         if map.contains_key(key) {
             return Err(S3Error::PreconditionFailed(key.to_string()));
@@ -182,4 +191,55 @@ fn begin_shutdown_drain_sets_draining_and_promotes_late_batched_writes_to_sync()
             .unwrap();
         assert_eq!(v, *i as i64);
     }
+    drop(dbs);
+    drop(reader);
+    drop(db);
+
+    // Test fallible `try_flush_all_open_dbs()`:
+    // 1. Returns Ok(count) when all open DBs flush cleanly.
+    let ok_store = Arc::new(InMemStore::default());
+    let ok_prefix = format!("try-flush-ok-{run_id}");
+    let mut ok_opts = S3VfsOptions::new(&ok_prefix);
+    ok_opts.sync_mode = SyncMode::Batched;
+    ok_opts.flush_interval_ms = 0;
+    let ok_db = S3SqliteDb::open_with_store(ok_store.clone(), ok_opts).unwrap();
+    ok_db
+        .conn()
+        .execute_batch("CREATE TABLE items (id INTEGER PRIMARY KEY); INSERT INTO items VALUES (1);")
+        .unwrap();
+    let flushed_ok = try_flush_all_open_dbs().expect("healthy flush must return Ok");
+    assert_eq!(flushed_ok, 1);
+
+    // 2. Returns Err(failures) listing failing prefix while still flushing healthy sibling DBs!
+    let bad_store = Arc::new(InMemStore::default());
+    let bad_prefix = format!("try-flush-bad-{run_id}");
+    let mut bad_opts = S3VfsOptions::new(&bad_prefix);
+    bad_opts.sync_mode = SyncMode::Batched;
+    bad_opts.flush_interval_ms = 0;
+    let bad_db = S3SqliteDb::open_with_store(bad_store.clone(), bad_opts).unwrap();
+    bad_db
+        .conn()
+        .execute_batch("CREATE TABLE bad (id INTEGER PRIMARY KEY);")
+        .unwrap();
+    bad_db.flush().unwrap();
+
+    // Stage writes in BOTH healthy and failing DBs, then inject S3 503 on bad_store.
+    ok_db.conn().execute("INSERT INTO items VALUES (2)", []).unwrap();
+    bad_db.conn().execute("INSERT INTO bad VALUES (99)", []).unwrap();
+    bad_store.fail_puts.store(true, Ordering::SeqCst);
+
+    let errs = try_flush_all_open_dbs().expect_err("failing DB must return Err");
+    assert_eq!(errs.len(), 1);
+    assert_eq!(errs[0].0, bad_prefix);
+
+    // Healthy DB MUST still have flushed despite sibling failure!
+    let ok_reader = S3SqliteDb::open_with_store(ok_store.clone(), S3VfsOptions::new(&ok_prefix)).unwrap();
+    let ok_count: i64 = ok_reader
+        .conn()
+        .query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ok_count, 2);
+
+    // Clear fault injection so drop flush completes cleanly.
+    bad_store.fail_puts.store(false, Ordering::SeqCst);
 }

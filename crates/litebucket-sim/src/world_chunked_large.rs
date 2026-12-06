@@ -180,13 +180,12 @@ pub fn run_chunked_large_world(
                 let _ = primary.catch_up();
                 // Reconcile expected from actual S3 oracle if PUT was ambiguous
                 let mut cur = BTreeMap::new();
-                if let Ok(mut st) = primary.conn().prepare("SELECT id, tag FROM items") {
-                    if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
+                if let Ok(mut st) = primary.conn().prepare("SELECT id, tag FROM items")
+                    && let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
                         for (k, v) in rows.flatten() {
                             cur.insert(k, v);
                         }
                     }
-                }
                 expected = cur;
                 s3.set_faults(faults);
                 trace.record(format!("step={step} oltp_err_recovered"));

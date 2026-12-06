@@ -284,6 +284,46 @@ class LiteBucketTest < Minitest::Test
     end
   end
 
+  def test_database_uri_from_env_respects_all_tuning_env_vars
+    keys = %w[
+      AWS_BUCKET
+      LITEBUCKET_WRITE_LEASE
+      LITEBUCKET_REFRESH_MS
+      LITEBUCKET_FLUSH_MS
+      LITEBUCKET_FLUSH_INTERVAL_MS
+      LITEBUCKET_RETAIN_HOURS
+      LITEBUCKET_DISK_CACHE_PERSISTENT
+      LITEBUCKET_PREFETCH
+      LITEBUCKET_PREFETCH_MB
+    ]
+    saved = keys.to_h { |k| [k, ENV[k]] }
+    begin
+      keys.each { |k| ENV.delete(k) }
+      ENV["AWS_BUCKET"] = "my-r2-bucket"
+      ENV["LITEBUCKET_WRITE_LEASE"] = "0"
+      ENV["LITEBUCKET_REFRESH_MS"] = "2500"
+      ENV["LITEBUCKET_FLUSH_INTERVAL_MS"] = "250"
+      ENV["LITEBUCKET_RETAIN_HOURS"] = "168"
+      ENV["LITEBUCKET_DISK_CACHE_PERSISTENT"] = "1"
+      ENV["LITEBUCKET_PREFETCH"] = "full"
+
+      uri = LiteBucket.database_uri_from_env("app/primary")
+      assert_includes uri, "write_lease=0"
+      assert_includes uri, "refresh_ms=2500"
+      assert_includes uri, "flush_ms=250"
+      assert_includes uri, "retain_hours=168"
+      assert_includes uri, "disk_cache_persistent=1"
+      assert_includes uri, "prefetch=full"
+
+      ENV.delete("LITEBUCKET_PREFETCH")
+      ENV["LITEBUCKET_PREFETCH_MB"] = "24"
+      uri2 = LiteBucket.database_uri_from_env("app/primary")
+      assert_includes uri2, "prefetch_mb=24"
+    ensure
+      saved.each { |k, v| v.nil? ? ENV.delete(k) : ENV[k] = v }
+    end
+  end
+
   def test_with_durable_commit_skips_flush_on_rollback
     flushes = 0
     fake_conn = Object.new

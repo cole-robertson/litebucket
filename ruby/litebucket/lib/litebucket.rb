@@ -137,7 +137,7 @@ module LiteBucket
     )
       params = ["vfs=litebucket", "sync=#{sync}"]
       params << "flush_ms=#{flush_ms}" if sync.to_s == "batched" && flush_ms
-      params << "write_lease=1" if write_lease && !pin_txid
+      params << "write_lease=#{write_lease ? 1 : 0}" if !pin_txid && !write_lease.nil?
       params << "refresh_ms=#{refresh_ms}" if refresh_ms && !pin_txid
       params << "disk_cache_mb=#{disk_cache_mb}" if disk_cache_mb
       params << "disk_cache_dir=#{disk_cache_dir}" if disk_cache_dir
@@ -187,24 +187,40 @@ module LiteBucket
     end
 
     # 1-line `config/database.yml` helper: returns a LiteBucket URI whenever bucket env vars are
-    # present (reading `LITEBUCKET_SYNC_MODE`, `LITEBUCKET_FLUSH_MS`, `LITEBUCKET_DISK_CACHE_MB`,
-    # `LITEBUCKET_COMPACT_EVERY`, `LITEBUCKET_RETAIN_TXIDS`, `LITEBUCKET_RETAIN_HOURS`), or falls
+    # present (reading `LITEBUCKET_SYNC_MODE`, `LITEBUCKET_FLUSH_MS` / `LITEBUCKET_FLUSH_INTERVAL_MS`,
+    # `LITEBUCKET_WRITE_LEASE`, `LITEBUCKET_REFRESH_MS`, `LITEBUCKET_DISK_CACHE_MB`,
+    # `LITEBUCKET_DISK_CACHE_PERSISTENT`, `LITEBUCKET_COMPACT_EVERY`, `LITEBUCKET_RETAIN_TXIDS`,
+    # `LITEBUCKET_RETAIN_HOURS`, `LITEBUCKET_PREFETCH`, `LITEBUCKET_PREFETCH_MB`), or falls
     # back to a local SQLite path during build steps (`rails assets:precompile`) and local dev.
     def database_uri_from_env(prefix = ENV.fetch("LITEBUCKET_PREFIX", "app/primary"), fallback: "storage/production.sqlite3", **opts)
       return fallback unless bucket_configured?
 
+      flush_raw = ENV["LITEBUCKET_FLUSH_MS"] || ENV["LITEBUCKET_FLUSH_INTERVAL_MS"]
       merged = {
         sync: ENV.fetch("LITEBUCKET_SYNC_MODE", "batched").to_sym,
-        flush_ms: ENV.fetch("LITEBUCKET_FLUSH_MS", "100").to_i,
+        flush_ms: (flush_raw && !flush_raw.strip.empty? ? flush_raw : "100").to_i,
         disk_cache_mb: ENV.fetch("LITEBUCKET_DISK_CACHE_MB", "64").to_i,
         compact_every: ENV.fetch("LITEBUCKET_COMPACT_EVERY", "16").to_i,
         retain_txids: ENV.fetch("LITEBUCKET_RETAIN_TXIDS", "32").to_i
       }
-      if ENV["LITEBUCKET_RETAIN_HOURS"] && !ENV["LITEBUCKET_RETAIN_HOURS"].strip.empty?
-        merged[:retain_hours] = ENV["LITEBUCKET_RETAIN_HOURS"].to_i
+      if ENV["LITEBUCKET_WRITE_LEASE"] && !ENV["LITEBUCKET_WRITE_LEASE"].strip.empty?
+        merged[:write_lease] = %w[1 true yes].include?(ENV["LITEBUCKET_WRITE_LEASE"].strip.downcase)
+      end
+      if ENV["LITEBUCKET_REFRESH_MS"] && !ENV["LITEBUCKET_REFRESH_MS"].strip.empty?
+        merged[:refresh_ms] = ENV["LITEBUCKET_REFRESH_MS"].to_i
+      end
+      retain_hours_raw = ENV["LITEBUCKET_RETAIN_HOURS"] || ENV["S3LTX_RETAIN_HOURS"]
+      if retain_hours_raw && !retain_hours_raw.strip.empty?
+        merged[:retain_hours] = retain_hours_raw.to_i
       end
       if %w[1 true yes].include?(ENV["LITEBUCKET_DISK_CACHE_PERSISTENT"].to_s.strip.downcase)
         merged[:disk_cache_persistent] = true
+      end
+      if ENV["LITEBUCKET_PREFETCH"] && !ENV["LITEBUCKET_PREFETCH"].strip.empty?
+        merged[:prefetch] = ENV["LITEBUCKET_PREFETCH"].strip
+      end
+      if ENV["LITEBUCKET_PREFETCH_MB"] && !ENV["LITEBUCKET_PREFETCH_MB"].strip.empty?
+        merged[:prefetch_mb] = ENV["LITEBUCKET_PREFETCH_MB"].to_i
       end
       database_uri(prefix, **merged.merge(opts))
     end

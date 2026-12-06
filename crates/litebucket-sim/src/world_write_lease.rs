@@ -50,16 +50,16 @@ fn open_sim_node(
 fn expire_write_lock_in_s3(s3: &Arc<SimulatedS3>) {
     let oracle = s3.oracle_view();
     let lock_key = format!("{PREFIX}/write_lock.json");
-    if let Ok(obj) = oracle.get_object(&lock_key) {
-        if let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&obj.body) {
+    if let Ok(obj) = oracle.get_object(&lock_key)
+        && let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&obj.body) {
             v["expires_at_ms"] = serde_json::json!(1);
             let _ = oracle.put_object(&lock_key, serde_json::to_vec(&v).unwrap());
         }
-    }
 }
 
 /// Execute a single transfer on `nodes[actor]`, deterministically driving cooperative
 /// `yield_to` handoffs on any other live (non-frozen) node that holds the write lease!
+#[allow(clippy::too_many_arguments)]
 fn try_transfer_with_handoff(
     nodes: &mut [Option<S3SqliteDb>],
     frozen: &[bool],
@@ -115,11 +115,10 @@ fn try_transfer_with_handoff(
                     // Drive every live (non-frozen) peer's cooperative lease poller so `yield_to`
                     // flushes staged commits and hands `write_lock.json` directly to `actor`!
                     for (j, peer) in nodes.iter().enumerate() {
-                        if j != actor && !frozen[j] {
-                            if let Some(p) = peer {
+                        if j != actor && !frozen[j]
+                            && let Some(p) = peer {
                                 let _ = p.poll_write_lease_once();
                             }
-                        }
                     }
                     continue;
                 }
@@ -171,23 +170,21 @@ fn verify_cold_invariants(
     if min_bal < 0 {
         violations.push(format!("{step_label}: NEGATIVE_BALANCE min={min_bal}"));
     }
-    if migrated {
-        if let Err(e) = cold
+    if migrated
+        && let Err(e) = cold
             .conn()
             .query_row("SELECT COUNT(note) FROM ledger", [], |r| r.get::<_, i64>(0))
         {
             violations.push(format!("{step_label}: MIGRATED_COLUMN_MISSING ({e})"));
         }
-    }
 
     let mut actual_ids = BTreeSet::new();
-    if let Ok(mut st) = cold.conn().prepare("SELECT id FROM ledger ORDER BY id") {
-        if let Ok(rows) = st.query_map([], |r| r.get::<_, i64>(0)) {
+    if let Ok(mut st) = cold.conn().prepare("SELECT id FROM ledger ORDER BY id")
+        && let Ok(rows) = st.query_map([], |r| r.get::<_, i64>(0)) {
             for id in rows.flatten() {
                 actual_ids.insert(id);
             }
         }
-    }
     for &did in durable_ledger_ids {
         if !actual_ids.contains(&did) {
             violations.push(format!("{step_label}: DURABLE_TX_LOST id={did}"));
@@ -218,7 +215,7 @@ pub fn run_write_lease_world(
     let clean_faults = SimFaultConfig::default();
 
     // Alternate Batched (even seeds) and Strict (odd seeds) so BOTH production modes get fuzzed!
-    let mode = if seed % 2 == 0 {
+    let mode = if seed.is_multiple_of(2) {
         SyncMode::Batched
     } else {
         SyncMode::Strict
@@ -341,9 +338,9 @@ pub fn run_write_lease_world(
             // Any peer that cooperatively yielded flushed its staged rows to S3 (even if
             // `actor`'s own transfer subsequently hit insufficient funds or a transient 503!).
             for j in 0..3 {
-                if j != actor && !frozen[j] {
-                    if let Some(ref p) = nodes[j] {
-                        if p.stats().staged_pages == 0 && !staged_per_node[j].is_empty() {
+                if j != actor && !frozen[j]
+                    && let Some(ref p) = nodes[j]
+                        && p.stats().staged_pages == 0 && !staged_per_node[j].is_empty() {
                             if p.was_fenced() {
                                 rolled_back_ids.extend(std::mem::take(&mut staged_per_node[j]));
                             } else {
@@ -351,8 +348,6 @@ pub fn run_write_lease_world(
                                 handoffs += 1;
                             }
                         }
-                    }
-                }
             }
             match xfer_res {
                 Ok(true) => {
@@ -443,8 +438,8 @@ pub fn run_write_lease_world(
                     if let Ok(true) = try_transfer_with_handoff(
                         &mut nodes, &frozen, thief, 1, 2, 5, tx_id, false,
                     ) {
-                        if let Some(ref tdb) = nodes[thief] {
-                            if tdb.flush().is_ok() {
+                        if let Some(ref tdb) = nodes[thief]
+                            && tdb.flush().is_ok() {
                                 durable_ids.extend(std::mem::take(&mut staged_per_node[thief]));
                                 durable_ids.insert(tx_id);
                                 // S3 has now advanced past frozen zombie `h`: clear its unflushed
@@ -453,7 +448,6 @@ pub fn run_write_lease_world(
                                 // rather than rolled back; only genuinely unflushed rows vanish).
                                 staged_per_node[h].clear();
                             }
-                        }
                         commits_ok += 1;
                     }
                     s3.set_faults(faults);
@@ -464,8 +458,8 @@ pub fn run_write_lease_world(
             // 5. Live DDL schema migration (`ALTER TABLE ADD COLUMN` + `CREATE INDEX`)
             s3.set_faults(clean_faults);
             for (j, p) in nodes.iter().enumerate() {
-                if j != actor && !frozen[j] {
-                    if let Some(pdb) = p {
+                if j != actor && !frozen[j]
+                    && let Some(pdb) = p {
                         match pdb.flush() {
                             Ok(_) => durable_ids.extend(std::mem::take(&mut staged_per_node[j])),
                             Err(VfsError::Fenced) => {
@@ -476,10 +470,9 @@ pub fn run_write_lease_world(
                         }
                         pdb.release_write_lease();
                     }
-                }
             }
-            if let Some(ref db) = nodes[actor] {
-                if db
+            if let Some(ref db) = nodes[actor]
+                && db
                     .conn()
                     .execute_batch(
                         "ALTER TABLE ledger ADD COLUMN note TEXT NOT NULL DEFAULT 'ok';
@@ -492,15 +485,14 @@ pub fn run_write_lease_world(
                     }
                     migrated = true;
                 }
-            }
             s3.set_faults(faults);
             trace.record(format!("step={step} ddl_migrate c{actor} ok={migrated}"));
         } else if roll < 94 {
             // 6. Bloat + DELETE + VACUUM (`xTruncate`) under write_lease!
             s3.set_faults(clean_faults);
             for (j, p) in nodes.iter().enumerate() {
-                if j != actor && !frozen[j] {
-                    if let Some(pdb) = p {
+                if j != actor && !frozen[j]
+                    && let Some(pdb) = p {
                         match pdb.flush() {
                             Ok(_) => durable_ids.extend(std::mem::take(&mut staged_per_node[j])),
                             Err(VfsError::Fenced) => {
@@ -511,7 +503,6 @@ pub fn run_write_lease_world(
                         }
                         pdb.release_write_lease();
                     }
-                }
             }
             if let Some(ref db) = nodes[actor] {
                 let bloat = vec![0xABu8; 40_000];
@@ -573,8 +564,8 @@ pub fn run_write_lease_world(
     // Final graceful drain + cold-boot oracle verification!
     s3.set_faults(clean_faults);
     for (j, node) in nodes.iter().enumerate() {
-        if let Some(db) = node {
-            if !frozen[j] {
+        if let Some(db) = node
+            && !frozen[j] {
                 match db.flush() {
                     Ok(true) => durable_ids.extend(std::mem::take(&mut staged_per_node[j])),
                     Ok(false) => {
@@ -589,7 +580,6 @@ pub fn run_write_lease_world(
                 }
                 db.release_write_lease();
             }
-        }
     }
     let _ = verify_cold_invariants(
         &s3,

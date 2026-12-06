@@ -50,8 +50,10 @@ pub fn run_mutation_suite(seed_start: u64, seed_count: usize) -> Vec<MutantResul
         seed_start,
         seed_count,
         |seed| {
-            let mut m = VfsMutantHooks::default();
-            m.skip_cache_invalidation = true;
+            let m = VfsMutantHooks {
+                skip_cache_invalidation: true,
+                ..Default::default()
+            };
             run_vfs_world(seed, 70, base_faults, m, false)
         },
     ));
@@ -63,8 +65,10 @@ pub fn run_mutation_suite(seed_start: u64, seed_count: usize) -> Vec<MutantResul
         seed_start,
         seed_count,
         |seed| {
-            let mut m = VfsMutantHooks::default();
-            m.skip_dirty_clear_on_fence = true;
+            let m = VfsMutantHooks {
+                skip_dirty_clear_on_fence: true,
+                ..Default::default()
+            };
             run_vfs_world(seed, 70, base_faults, m, false)
         },
     ));
@@ -76,8 +80,10 @@ pub fn run_mutation_suite(seed_start: u64, seed_count: usize) -> Vec<MutantResul
         seed_start,
         seed_count,
         |seed| {
-            let mut m = VfsMutantHooks::default();
-            m.corrupt_uploaded_ltx_bit = true;
+            let m = VfsMutantHooks {
+                corrupt_uploaded_ltx_bit: true,
+                ..Default::default()
+            };
             run_vfs_world(seed, 30, base_faults, m, false)
         },
     ));
@@ -111,8 +117,10 @@ pub fn run_mutation_suite(seed_start: u64, seed_count: usize) -> Vec<MutantResul
         seed_start,
         seed_count,
         |seed| {
-            let mut m = VfsMutantHooks::default();
-            m.disable_manifest_cas = true;
+            let m = VfsMutantHooks {
+                disable_manifest_cas: true,
+                ..Default::default()
+            };
             run_vfs_world(seed, 100, base_faults, m, false)
         },
     ));
@@ -127,8 +135,10 @@ pub fn run_mutation_suite(seed_start: u64, seed_count: usize) -> Vec<MutantResul
         |seed| {
             let mut f = base_faults;
             f.ambiguous_put_per_mille = 80; // Stress ambiguous-outcome PUTs
-            let mut m = VfsMutantHooks::default();
-            m.disable_rollback_sync_suppression = true;
+            let m = VfsMutantHooks {
+                disable_rollback_sync_suppression: true,
+                ..Default::default()
+            };
             run_vfs_world(seed, 100, f, m, false)
         },
     ));
@@ -140,8 +150,10 @@ pub fn run_mutation_suite(seed_start: u64, seed_count: usize) -> Vec<MutantResul
         seed_start,
         seed_count,
         |seed| {
-            let mut m = VfsMutantHooks::default();
-            m.skip_staged_clear_on_batched_fence = true;
+            let m = VfsMutantHooks {
+                skip_staged_clear_on_batched_fence: true,
+                ..Default::default()
+            };
             run_batched_world(seed, 80, base_faults, m, false)
         },
     ));
@@ -153,8 +165,10 @@ pub fn run_mutation_suite(seed_start: u64, seed_count: usize) -> Vec<MutantResul
         seed_start,
         seed_count,
         |seed| {
-            let mut m = VfsMutantHooks::default();
-            m.gc_deletes_uncompacted_ltx = true;
+            let m = VfsMutantHooks {
+                gc_deletes_uncompacted_ltx: true,
+                ..Default::default()
+            };
             run_batched_world(seed, 80, base_faults, m, false)
         },
     ));
@@ -166,8 +180,10 @@ pub fn run_mutation_suite(seed_start: u64, seed_count: usize) -> Vec<MutantResul
         seed_start,
         seed_count,
         |seed| {
-            let mut m = VfsMutantHooks::default();
-            m.gc_deletes_live_unchanged_chunk = true;
+            let m = VfsMutantHooks {
+                gc_deletes_live_unchanged_chunk: true,
+                ..Default::default()
+            };
             run_chunked_large_world(seed, 30, base_faults, m, false)
         },
     ));
@@ -179,8 +195,10 @@ pub fn run_mutation_suite(seed_start: u64, seed_count: usize) -> Vec<MutantResul
         seed_start,
         seed_count,
         |seed| {
-            let mut m = VfsMutantHooks::default();
-            m.corrupt_chunk_commit_manifest_crc = true;
+            let m = VfsMutantHooks {
+                corrupt_chunk_commit_manifest_crc: true,
+                ..Default::default()
+            };
             run_chunked_large_world(seed, 30, base_faults, m, false)
         },
     ));
@@ -192,8 +210,10 @@ pub fn run_mutation_suite(seed_start: u64, seed_count: usize) -> Vec<MutantResul
         seed_start,
         seed_count,
         |seed| {
-            let mut m = VfsMutantHooks::default();
-            m.skip_spill_overwrite_update = true;
+            let m = VfsMutantHooks {
+                skip_spill_overwrite_update: true,
+                ..Default::default()
+            };
             run_chunked_large_world(seed, 30, base_faults, m, false)
         },
     ));
