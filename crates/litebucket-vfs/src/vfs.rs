@@ -4058,7 +4058,7 @@ fn ensure_write_lease_unlocked(
     file_id: usize,
     prev_lock: c_int,
     shared_commits: u64,
-    shared_txid: u64,
+    shared_reset_gen: u64,
 ) -> Result<(), c_int> {
     let (s3, lock_key, node_id, advertise_addr, ttl_ms) = {
         let mut g = inner.lock();
@@ -4067,12 +4067,13 @@ fn ensure_write_lease_unlocked(
                 return Err(ffi::SQLITE_BUSY);
             }
         // CRITICAL IN-PROCESS MVCC SNAPSHOT SAFETY:
-        // If another pooled connection (or remote background refresh) committed after this
-        // connection entered `SHARED`, its SQLite pager cache holds stale B-tree pages.
-        // Returning `SQLITE_BUSY` on `SHARED -> RESERVED` makes SQLite drop `SHARED`, re-read
-        // Page 1's File Change Counter, refresh its pager cache, and retry cleanly (ZERO lost updates!).
+        // If another pooled connection committed (`commits` changed) or a remote refresh/fence
+        // updated our index (`pager_reset_gen` changed) after this connection entered `SHARED`,
+        // its SQLite pager cache holds stale B-tree pages. Returning `SQLITE_BUSY` makes SQLite
+        // drop `SHARED`, refresh its pager cache, and retry cleanly (ZERO lost updates!), while
+        // NOT falsely triggering when our own background flusher ships already-staged local pages.
         if prev_lock == ffi::SQLITE_LOCK_SHARED
-            && (g.commits != shared_commits || g.current_txid != shared_txid)
+            && (g.commits != shared_commits || g.pager_reset_gen != shared_reset_gen)
         {
             return Err(ffi::SQLITE_BUSY);
         }
@@ -5520,7 +5521,7 @@ struct S3MainFile {
     state: *mut S3DbState,
     lock_level: c_int,
     shared_commits: u64,
-    shared_txid: u64,
+    shared_reset_gen: u64,
     last_seen_reset_gen: u64,
 }
 
@@ -5849,14 +5850,14 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
             file_id,
             prev,
             f.shared_commits,
-            f.shared_txid,
+            f.shared_reset_gen,
         ) {
             return rc;
         }
 
     f.lock_level = e_lock;
     if prev == ffi::SQLITE_LOCK_NONE && e_lock >= ffi::SQLITE_LOCK_SHARED {
-        let (bg_refresh_arc, snap_commits, snap_txid) = {
+        let (bg_refresh_arc, snap_commits, snap_reset_gen) = {
             let mut g = state.inner.lock();
             g.last_activity_at = Instant::now();
             let force_fence_catchup = g.fenced
@@ -5885,10 +5886,10 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
             } else {
                 None
             };
-            (bg, g.commits, g.current_txid)
+            (bg, g.commits, g.pager_reset_gen)
         };
         f.shared_commits = snap_commits;
-        f.shared_txid = snap_txid;
+        f.shared_reset_gen = snap_reset_gen;
         if let Some(arc) = bg_refresh_arc {
             spawn_background_catch_up(arc);
         }
@@ -6783,7 +6784,7 @@ unsafe extern "C" fn vfs_open(
             f.state = Box::into_raw(Box::new(state));
             f.lock_level = ffi::SQLITE_LOCK_NONE;
             f.shared_commits = 0;
-            f.shared_txid = 0;
+            f.shared_reset_gen = init_gen;
             f.last_seen_reset_gen = init_gen;
             return ffi::SQLITE_OK;
         }
@@ -6819,7 +6820,7 @@ unsafe extern "C" fn vfs_open(
                 f.state = Box::into_raw(Box::new(state));
                 f.lock_level = ffi::SQLITE_LOCK_NONE;
                 f.shared_commits = 0;
-                f.shared_txid = 0;
+                f.shared_reset_gen = init_gen;
                 f.last_seen_reset_gen = init_gen;
                 return ffi::SQLITE_OK;
             }
