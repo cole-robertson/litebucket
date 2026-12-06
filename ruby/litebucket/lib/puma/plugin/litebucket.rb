@@ -18,11 +18,11 @@ Puma::Plugin.create do
 
     if c.respond_to?(:on_worker_shutdown)
       c.on_worker_shutdown do
-        LiteBucket.flush_all!
+        LiteBucket.begin_shutdown_drain!
       end
     elsif c.respond_to?(:before_worker_shutdown)
       c.before_worker_shutdown do
-        LiteBucket.flush_all!
+        LiteBucket.begin_shutdown_drain!
       end
     end
   end
@@ -30,7 +30,7 @@ Puma::Plugin.create do
   def start(launcher)
     if launcher.respond_to?(:events) && launcher.events.respond_to?(:on_stopped)
       launcher.events.on_stopped do
-        LiteBucket.flush_all!
+        LiteBucket.begin_shutdown_drain!
       end
     end
   end

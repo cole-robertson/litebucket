@@ -369,4 +369,66 @@ class LiteBucketTest < Minitest::Test
     assert_equal [:litebucket_flush_durable_commit], hooked
     assert fake_model.private_instance_methods.include?(:litebucket_flush_durable_commit)
   end
+
+  def test_txid_ryw_cookie_is_inert_on_single_replica_and_works_horizontally
+    saved_adv = ENV["LITEBUCKET_ADVERTISE_ADDR"]
+    saved_sec = ENV["LITEBUCKET_FORWARD_SECRET"]
+    orig_eff = LiteBucket.method(:effective_txid)
+    orig_catch = LiteBucket.method(:catch_up_to_txid!)
+    begin
+      # 1. Single-replica mode (LITEBUCKET_ADVERTISE_ADDR unset): ZERO cookies emitted!
+      ENV.delete("LITEBUCKET_ADVERTISE_ADDR")
+      ENV["LITEBUCKET_FORWARD_SECRET"] = "cluster-hmac-secret"
+      LiteBucket.define_singleton_method(:effective_txid) { |_p = nil| 42 }
+
+      app = ->(_env) { [201, { "content-type" => "text/plain", "set-cookie" => "sid=abc; Path=/" }, ["ok"]] }
+      mw = LiteBucket::WriteForwardingMiddleware.new(app, owner_resolver: -> { nil })
+      st, hdrs, _body = mw.call("REQUEST_METHOD" => "POST", "PATH_INFO" => "/items")
+      assert_equal 201, st
+      assert_equal "sid=abc; Path=/", hdrs["set-cookie"], "single-replica mode must never emit _lb_txid cookie"
+
+      # 2. Horizontal mode (LITEBUCKET_ADVERTISE_ADDR set): stamps signed _lb_txid & preserves existing Set-Cookie!
+      ENV["LITEBUCKET_ADVERTISE_ADDR"] = "http://10.0.1.10:3000"
+      st2, hdrs2, _b2 = mw.call("REQUEST_METHOD" => "POST", "PATH_INFO" => "/items")
+      assert_equal 201, st2
+      cookies = Array(hdrs2["set-cookie"])
+      assert_equal 2, cookies.length
+      assert_equal "sid=abc; Path=/", cookies[0]
+      lb_cookie = cookies[1]
+      assert_includes lb_cookie, "_lb_txid=42."
+      assert_includes lb_cookie, "HttpOnly"
+      assert_includes lb_cookie, "SameSite=Lax"
+      cookie_pair = lb_cookie.split(";").first
+
+      # 3. Standby behind (eff=41 < 42) catches up automatically on GET!
+      catch_calls = []
+      LiteBucket.define_singleton_method(:effective_txid) { |_p = nil| 41 }
+      LiteBucket.define_singleton_method(:catch_up_to_txid!) do |prefix, target, max_wait_ms: 500|
+        catch_calls << [prefix, target, max_wait_ms]
+        target
+      end
+      mw.call("REQUEST_METHOD" => "GET", "PATH_INFO" => "/items", "HTTP_COOKIE" => "sid=abc; #{cookie_pair}")
+      assert_equal [[nil, 42, 500]], catch_calls
+
+      # 4. Standby already caught up (eff=42 >= 42): 0 catch_up_to_txid! calls!
+      catch_calls.clear
+      LiteBucket.define_singleton_method(:effective_txid) { |_p = nil| 42 }
+      mw.call("REQUEST_METHOD" => "GET", "PATH_INFO" => "/items", "HTTP_COOKIE" => cookie_pair)
+      assert_empty catch_calls
+
+      # 5. Forged/tampered _lb_txid cookie MUST be rejected with 0 catch_up calls (anti-DoS)!
+      LiteBucket.define_singleton_method(:effective_txid) { |_p = nil| 1 }
+      mw.call("REQUEST_METHOD" => "GET", "PATH_INFO" => "/items", "HTTP_COOKIE" => "_lb_txid=999999999.deadbeefdeadbeef")
+      assert_empty catch_calls
+      mw.call("REQUEST_METHOD" => "GET", "PATH_INFO" => "/items", "HTTP_COOKIE" => "_lb_txid=999999999")
+      assert_empty catch_calls
+
+      assert_equal false, LiteBucket.draining?
+    ensure
+      saved_adv.nil? ? ENV.delete("LITEBUCKET_ADVERTISE_ADDR") : ENV["LITEBUCKET_ADVERTISE_ADDR"] = saved_adv
+      saved_sec.nil? ? ENV.delete("LITEBUCKET_FORWARD_SECRET") : ENV["LITEBUCKET_FORWARD_SECRET"] = saved_sec
+      LiteBucket.define_singleton_method(:effective_txid, orig_eff)
+      LiteBucket.define_singleton_method(:catch_up_to_txid!, orig_catch)
+    end
+  end
 end

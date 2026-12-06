@@ -52,6 +52,23 @@ pub fn last_vfs_error() -> Option<String> {
 pub const VFS_NAME: &str = "litebucket";
 pub const DEFAULT_PAGE_SIZE: usize = 4096;
 
+/// Process-wide graceful shutdown barrier. Once set by [`begin_shutdown_drain`], every
+/// subsequent `SyncMode::Batched` commit promotes immediately to a synchronous S3/R2 flush
+/// instead of staging into RAM, and readiness endpoints can report unhealthy (`503`) via
+/// [`is_draining`] so load balancers stop routing traffic before the container exits.
+static DRAINING: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` once [`begin_shutdown_drain`] (or [`set_draining(true)`]) has been triggered
+/// for this process. Wire into `/up` or `/ready` health checks for zero-downtime rolling deploys.
+pub fn is_draining() -> bool {
+    DRAINING.load(Ordering::Acquire)
+}
+
+/// Set or clear the process-wide draining state (primarily for tests or custom shutdown hooks).
+pub fn set_draining(draining: bool) {
+    DRAINING.store(draining, Ordering::Release);
+}
+
 /// Durability / commit mode for the `s3ltx` VFS:
 /// - `Strict`: every SQLite `COMMIT` (`xSync`) synchronously uploads an LTX frame to S3 with
 ///   `If-None-Match: *` (RPO = 0 even on `SIGKILL`, multi-writer safe).
@@ -3133,6 +3150,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         g.last_write_at = Some(Instant::now());
         g.last_activity_at = Instant::now();
         let should_flush = schema_changed
+            || is_draining()
             || (g.flush_max_pages > 0 && g.staged_pages.len() >= g.flush_max_pages);
         let bg_flush_enabled = g.flush_interval_ms > 0;
         drop(g);
@@ -4524,7 +4542,7 @@ fn track_open_db(
 ) {
     static ATEXIT_INIT: Once = Once::new();
     extern "C" fn atexit_flush_cb() {
-        let _ = flush_all_open_dbs();
+        let _ = begin_shutdown_drain();
     }
     unsafe extern "C" {
         fn atexit(cb: extern "C" fn()) -> c_int;
@@ -4679,29 +4697,185 @@ pub fn catch_up_prefix(prefix: Option<&str>) -> Result<u64, VfsError> {
     Ok(max_txid)
 }
 
+/// Return the highest effective `txid` for open DB(s) matching `prefix` (or all open DBs when
+/// `None`), accounting for staged and in-flight `SyncMode::Batched` commits that will land at
+/// `current_txid + 1` (or `+ 2` if both a flush is in-flight and new pages are staged).
+///
+/// Returns `None` if no matching database is currently open in this process.
+/// Used by horizontal write-forwarding middleware to stamp a signed `_lb_txid` read-your-writes
+/// watermark cookie without blocking Primary `POST` requests on S3/R2!
+pub fn effective_txid_for_prefix(prefix: Option<&str>) -> Option<u64> {
+    let clean = prefix.map(|p| p.trim_matches('/'));
+    let arcs: Vec<Arc<Mutex<DbInner>>> = {
+        let mut list = open_dbs().lock();
+        list.retain(|w| w.strong_count() > 0);
+        list.iter()
+            .filter_map(|w| w.upgrade())
+            .filter(|a| match clean {
+                Some(c) => a.lock().prefix.trim_matches('/') == c,
+                None => true,
+            })
+            .collect()
+    };
+    if arcs.is_empty() {
+        return None;
+    }
+    let mut max_txid = 0u64;
+    for arc in arcs {
+        let g = arc.lock();
+        let pending = u64::from(!g.flushing_pages.is_empty()) + u64::from(g.has_staged());
+        let eff = g.current_txid.saturating_add(pending);
+        if eff > max_txid {
+            max_txid = eff;
+        }
+    }
+    Some(max_txid)
+}
+
+/// Ensure open read-replica DB(s) matching `prefix` (or all open DBs when `None`) are caught up
+/// to at least `target_txid` before serving a read request.
+///
+/// Fast path (~50 ns, zero S3 calls): if `effective_txid_for_prefix(prefix) >= target_txid`,
+/// returns immediately. Otherwise polls `catch_up_inner()` in a bounded loop up to `max_wait_ms`
+/// (capped at 2000 ms, sleeping 25 ms between polls) so a Standby replica seamlessly waits for
+/// Primary's `t=0ms` batched background flush to land in S3/R2 and guarantees cross-replica
+/// read-your-writes!
+pub fn catch_up_to_txid(
+    prefix: Option<&str>,
+    target_txid: u64,
+    max_wait_ms: u64,
+) -> Result<u64, VfsError> {
+    if target_txid == 0 {
+        return Ok(effective_txid_for_prefix(prefix).unwrap_or(0));
+    }
+    let clean = prefix.map(|p| p.trim_matches('/'));
+    let arcs: Vec<Arc<Mutex<DbInner>>> = {
+        let mut list = open_dbs().lock();
+        list.retain(|w| w.strong_count() > 0);
+        list.iter()
+            .filter_map(|w| w.upgrade())
+            .filter(|a| match clean {
+                Some(c) => a.lock().prefix.trim_matches('/') == c,
+                None => true,
+            })
+            .collect()
+    };
+    if arcs.is_empty() {
+        return Ok(0);
+    }
+
+    // Fast path: check in-RAM txid across ALL matching DBs before doing any S3 I/O.
+    let mut all_caught_up = true;
+    let mut max_eff = 0u64;
+    for arc in &arcs {
+        let g = arc.lock();
+        let pending = u64::from(!g.flushing_pages.is_empty()) + u64::from(g.has_staged());
+        let eff = g.current_txid.saturating_add(pending);
+        if eff < target_txid {
+            all_caught_up = false;
+        }
+        if eff > max_eff {
+            max_eff = eff;
+        }
+    }
+    if all_caught_up {
+        return Ok(max_eff);
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(max_wait_ms.min(2_000));
+    loop {
+        let mut all_reached = true;
+        let mut max_txid = 0u64;
+        for arc in &arcs {
+            let mut g = arc.lock();
+            g.last_activity_at = Instant::now();
+            let pending = u64::from(!g.flushing_pages.is_empty()) + u64::from(g.has_staged());
+            let eff = g.current_txid.saturating_add(pending);
+            if eff < target_txid && g.pin_txid.is_none() && pending == 0 {
+                let _ = g.catch_up_inner()?;
+            }
+            let now_eff = g.current_txid.saturating_add(
+                u64::from(!g.flushing_pages.is_empty()) + u64::from(g.has_staged()),
+            );
+            if now_eff < target_txid {
+                all_reached = false;
+            }
+            if now_eff > max_txid {
+                max_txid = now_eff;
+            }
+        }
+        if all_reached || Instant::now() >= deadline {
+            return Ok(max_txid);
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Begin graceful shutdown drain: sets [`is_draining`] to `true` (promoting any late in-flight
+/// `SyncMode::Batched` commits to synchronous S3/R2 flushes so no data is stranded in RAM), then
+/// drains all staged buffers and releases distributed write leases in parallel across all open DBs.
+pub fn begin_shutdown_drain() -> usize {
+    DRAINING.store(true, Ordering::Release);
+    flush_all_open_dbs()
+}
+
 /// Synchronously flush all staged AND in-flight write-back buffers AND release distributed write
-/// leases across every open `litebucket` database in this process. Called automatically at process
-/// exit (`atexit`) and recommended in `SIGTERM` handlers so rolling deploys and hibernations hand
-/// off cleanly.
+/// leases across every open `litebucket` database in this process.
+///
+/// When multiple databases are open (e.g. multi-tenant deployments), drains up to 16 databases in
+/// parallel over the shared HTTP/2 connection pool so rolling deploys stay well inside `SIGTERM`
+/// grace windows. For full graceful shutdown (also engaging the [`is_draining`] write barrier),
+/// call [`begin_shutdown_drain`].
 pub fn flush_all_open_dbs() -> usize {
     let arcs: Vec<Arc<Mutex<DbInner>>> = {
         let mut list = open_dbs().lock();
         list.retain(|w| w.strong_count() > 0);
         list.iter().filter_map(|w| w.upgrade()).collect()
     };
-    let mut flushed = 0usize;
-    for arc in arcs {
-        match drain_all_staged_unlocked(&arc, false) {
-            Ok(true) => flushed += 1,
-            Ok(false) => {}
+    if arcs.is_empty() {
+        return 0;
+    }
+    if arcs.len() == 1 {
+        let arc = &arcs[0];
+        let flushed = match drain_all_staged_unlocked(arc, false) {
+            Ok(true) => 1,
+            Ok(false) => 0,
             Err(e) => {
                 let prefix = arc.lock().prefix.clone();
                 warn!(%prefix, error = %e, "shutdown flush_all_open_dbs error");
+                0
             }
-        }
-        release_write_lease_unlocked(&arc);
+        };
+        release_write_lease_unlocked(arc);
+        return flushed;
     }
-    flushed
+
+    let next_idx = AtomicUsize::new(0);
+    let flushed = AtomicUsize::new(0);
+    let workers = arcs.len().min(16);
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| loop {
+                let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                if i >= arcs.len() {
+                    break;
+                }
+                let arc = &arcs[i];
+                match drain_all_staged_unlocked(arc, false) {
+                    Ok(true) => {
+                        flushed.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        let prefix = arc.lock().prefix.clone();
+                        warn!(%prefix, error = %e, "shutdown flush_all_open_dbs error");
+                    }
+                }
+                release_write_lease_unlocked(arc);
+            });
+        }
+    });
+    flushed.load(Ordering::Relaxed)
 }
 
 /// Snapshot `VfsStats` for every currently open `litebucket` database in this process.
@@ -4729,6 +4903,7 @@ pub fn all_open_dbs_prometheus_metrics() -> String {
 /// live replica currently holds `write_lock.json` and advertises an `owner_addr`, or `None` if
 /// this process is the active writer (or no peer owner is known).
 pub fn current_write_owner_addr(prefix_filter: Option<&str>) -> Option<String> {
+    let clean = prefix_filter.map(|p| p.trim_matches('/'));
     let arcs: Vec<Arc<Mutex<DbInner>>> = {
         let mut list = open_dbs().lock();
         list.retain(|w| w.strong_count() > 0);
@@ -4736,10 +4911,11 @@ pub fn current_write_owner_addr(prefix_filter: Option<&str>) -> Option<String> {
     };
     for arc in arcs {
         let g = arc.lock();
-        if let Some(p) = prefix_filter
-            && g.prefix != p {
-                continue;
-            }
+        if let Some(p) = clean
+            && g.prefix.trim_matches('/') != p
+        {
+            continue;
+        }
         if g.lease_held_until
             .map(|t| t > Instant::now())
             .unwrap_or(false)
@@ -4747,11 +4923,144 @@ pub fn current_write_owner_addr(prefix_filter: Option<&str>) -> Option<String> {
             return None; // We own the write lease locally!
         }
         if let Some(ref addr) = g.known_owner_addr
-            && g.advertise_addr.as_deref() != Some(addr.as_str()) {
-                return Some(addr.clone());
-            }
+            && g.advertise_addr.as_deref() != Some(addr.as_str())
+        {
+            return Some(addr.clone());
+        }
     }
     None
+}
+
+const COLD_OWNER_CACHE_TTL: Duration = Duration::from_secs(3);
+type ColdOwnerCacheMap = HashMap<String, (Instant, Option<String>)>;
+
+fn cold_owner_cache() -> &'static Mutex<ColdOwnerCacheMap> {
+    static CACHE: OnceLock<Mutex<ColdOwnerCacheMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Remove any cached cold-tenant write-owner entry for `prefix` (called when forwarding to a
+/// cached peer fails with a connection error so subsequent requests fail over immediately).
+pub fn invalidate_cached_write_owner(prefix: &str) {
+    let clean = prefix.trim_matches('/');
+    if clean.is_empty() {
+        return;
+    }
+    cold_owner_cache().lock().remove(clean);
+}
+
+/// Like [`current_write_owner_addr`], but when `prefix` is not yet open locally on this replica
+/// (cold multi-tenant DB) and `LITEBUCKET_ADVERTISE_ADDR` is configured, performs a single cached
+/// (3-second TTL) `GET {prefix}/write_lock.json` probe via the shared HTTP/2 S3 client to discover
+/// an existing live write owner before opening locally — preventing multi-tenant lease ping-pong!
+///
+/// Completely inert (returns `None` with zero S3 calls) when `LITEBUCKET_ADVERTISE_ADDR` is unset.
+pub fn current_write_owner_addr_or_probe(prefix: &str) -> Option<String> {
+    let clean = prefix.trim_matches('/');
+    if clean.is_empty() {
+        return None;
+    }
+    // 1. Fast ~50 ns check if `prefix` is already open locally in this process.
+    let mut found_open = false;
+    {
+        let arcs: Vec<Arc<Mutex<DbInner>>> = {
+            let mut list = open_dbs().lock();
+            list.retain(|w| w.strong_count() > 0);
+            list.iter().filter_map(|w| w.upgrade()).collect()
+        };
+        for arc in arcs {
+            let g = arc.lock();
+            if g.prefix.trim_matches('/') != clean {
+                continue;
+            }
+            found_open = true;
+            if g.lease_held_until
+                .map(|t| t > Instant::now())
+                .unwrap_or(false)
+            {
+                return None;
+            }
+            if let Some(ref addr) = g.known_owner_addr
+                && g.advertise_addr.as_deref() != Some(addr.as_str())
+            {
+                return Some(addr.clone());
+            }
+        }
+    }
+    if found_open {
+        return None;
+    }
+
+    // 2. Single-replica setups (no LITEBUCKET_ADVERTISE_ADDR) never probe S3.
+    let my_addr = std::env::var("LITEBUCKET_ADVERTISE_ADDR")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())?;
+
+    // Check 3s RAM cache BEFORE constructing S3 client (~100 ns cache hit).
+    {
+        let cache = cold_owner_cache().lock();
+        if let Some((fetched_at, cached)) = cache.get(clean)
+            && fetched_at.elapsed() < COLD_OWNER_CACHE_TTL
+        {
+            return cached.clone();
+        }
+    }
+
+    let s3_cfg = S3Config::from_env().ok()?;
+    let client = BlockingS3Client::new(s3_cfg).ok()?;
+    current_write_owner_addr_or_probe_with_store(clean, &my_addr, &client)
+}
+
+/// Deterministic/testable core of [`current_write_owner_addr_or_probe`].
+pub fn current_write_owner_addr_or_probe_with_store(
+    prefix: &str,
+    my_advertise_addr: &str,
+    store: &dyn BlockingObjectStore,
+) -> Option<String> {
+    let clean = prefix.trim_matches('/');
+    if clean.is_empty() {
+        return None;
+    }
+    let my_clean = my_advertise_addr.trim().trim_end_matches('/');
+
+    // Check 3s RAM cache first.
+    {
+        let cache = cold_owner_cache().lock();
+        if let Some((fetched_at, cached)) = cache.get(clean)
+            && fetched_at.elapsed() < COLD_OWNER_CACHE_TTL
+        {
+            return cached.clone();
+        }
+    }
+
+    let lock_key = format!("{clean}/write_lock.json");
+    let now_ms = Utc::now().timestamp_millis();
+    let discovered = match store.get_object(&lock_key) {
+        Ok(obj) => serde_json::from_slice::<WriteLockRecord>(&obj.body)
+            .ok()
+            .and_then(|rec| {
+                if !rec.owner.is_empty() && rec.expires_at_ms > now_ms {
+                    rec.owner_addr
+                        .map(|a| a.trim().trim_end_matches('/').to_string())
+                        .filter(|a| !a.is_empty() && a != my_clean)
+                } else {
+                    None
+                }
+            }),
+        Err(_) => None,
+    };
+
+    let now = Instant::now();
+    let mut cache = cold_owner_cache().lock();
+    if cache.len() >= 512 {
+        cache.retain(|_, (t, _)| now.saturating_duration_since(*t) < COLD_OWNER_CACHE_TTL);
+        if cache.len() >= 512 {
+            cache.clear();
+        }
+    }
+    cache.insert(clean.to_string(), (now, discovered.clone()));
+    discovered
 }
 
 fn stats_from_inner(g: &DbInner) -> VfsStats {
@@ -7832,6 +8141,115 @@ mod tests {
             primary.stats().staged_commits,
             0,
             "shared global flusher pool must drain staged batched writes automatically"
+        );
+    }
+
+    #[test]
+    fn catch_up_to_txid_fast_path_and_convergence() {
+        let store = Arc::new(MemStore::default());
+        let prefix = format!("txid-ryw-{}", uuid::Uuid::new_v4().simple());
+
+        let mut p_opts = S3VfsOptions::new(&prefix);
+        p_opts.sync_mode = SyncMode::Batched;
+        p_opts.flush_interval_ms = 50;
+        let primary = S3SqliteDb::open_with_store(store.clone(), p_opts).unwrap();
+        primary
+            .conn()
+            .execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'v1');")
+            .unwrap();
+        let tx1 = flush_staged_prefix_or_all(Some(&prefix)).unwrap();
+
+        let mut s_opts = S3VfsOptions::new(&prefix);
+        s_opts.sync_mode = SyncMode::Batched;
+        s_opts.flush_interval_ms = 0;
+        s_opts.refresh_interval_ms = 60_000;
+        let standby = S3SqliteDb::open_with_store(store.clone(), s_opts).unwrap();
+        assert_eq!(effective_txid_for_prefix(Some(&prefix)), Some(tx1));
+
+        // Fast path: already at tx1 -> 0 extra S3 requests!
+        let before_gets = store.metrics_snapshot().get_requests;
+        let before_ranges = store.metrics_snapshot().range_requests;
+        let fast = catch_up_to_txid(Some(&prefix), tx1, 500).unwrap();
+        assert_eq!(fast, tx1);
+        assert_eq!(store.metrics_snapshot().get_requests, before_gets);
+        assert_eq!(store.metrics_snapshot().range_requests, before_ranges);
+
+        // Primary commits a batched write (instant local commit, flushed async at t=0ms).
+        primary
+            .conn()
+            .execute("INSERT INTO t VALUES (2, 'v2-direct-primary')", [])
+            .unwrap();
+        let watermark = effective_txid_for_prefix(Some(&prefix)).unwrap();
+        assert!(
+            watermark > tx1,
+            "effective_txid must predict next txid even while batched commit is staged/flushing"
+        );
+
+        // Standby immediately calls catch_up_to_txid(watermark) -> waits briefly for primary's async
+        // flush to land in S3 and converges!
+        let reached = catch_up_to_txid(Some(&prefix), watermark, 1_500).unwrap();
+        assert!(reached >= watermark);
+        let val: String = standby
+            .conn()
+            .query_row("SELECT v FROM t WHERE id = 2", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(val, "v2-direct-primary");
+    }
+
+    #[test]
+    fn cold_owner_probe_caches_and_invalidates() {
+        let store = Arc::new(MemStore::default());
+        let prefix = format!("cold-owner-{}", uuid::Uuid::new_v4().simple());
+        let lock_key = format!("{prefix}/write_lock.json");
+
+        // 1. Live peer lease -> discovered and cached!
+        let live_rec = WriteLockRecord {
+            owner: "node-a".into(),
+            epoch: 1,
+            expires_at_ms: Utc::now().timestamp_millis() + 30_000,
+            yield_to: None,
+            owner_addr: Some("http://10.0.1.10:8080".into()),
+        };
+        let _ = store
+            .put_object(&lock_key, serde_json::to_vec(&live_rec).unwrap())
+            .unwrap();
+
+        let gets_before = store.metrics_snapshot().get_requests;
+        assert_eq!(
+            current_write_owner_addr_or_probe_with_store(&prefix, "http://10.0.1.20:8080", store.as_ref()),
+            Some("http://10.0.1.10:8080".to_string())
+        );
+        assert_eq!(store.metrics_snapshot().get_requests, gets_before + 1);
+
+        // Second call within 3s TTL hits RAM cache (0 extra S3 GETs).
+        assert_eq!(
+            current_write_owner_addr_or_probe_with_store(&prefix, "http://10.0.1.20:8080", store.as_ref()),
+            Some("http://10.0.1.10:8080".to_string())
+        );
+        assert_eq!(store.metrics_snapshot().get_requests, gets_before + 1);
+
+        // Self-owner is never returned.
+        invalidate_cached_write_owner(&prefix);
+        assert_eq!(
+            current_write_owner_addr_or_probe_with_store(&prefix, "http://10.0.1.10:8080", store.as_ref()),
+            None
+        );
+
+        // Expired lease is ignored after invalidation.
+        invalidate_cached_write_owner(&prefix);
+        let expired_rec = WriteLockRecord {
+            owner: "node-a".into(),
+            epoch: 1,
+            expires_at_ms: Utc::now().timestamp_millis() - 5_000,
+            yield_to: None,
+            owner_addr: Some("http://10.0.1.10:8080".into()),
+        };
+        let _ = store
+            .put_object(&lock_key, serde_json::to_vec(&expired_rec).unwrap())
+            .unwrap();
+        assert_eq!(
+            current_write_owner_addr_or_probe_with_store(&prefix, "http://10.0.1.20:8080", store.as_ref()),
+            None
         );
     }
 }

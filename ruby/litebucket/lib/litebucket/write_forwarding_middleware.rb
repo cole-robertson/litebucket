@@ -42,7 +42,9 @@ module LiteBucket
       open_timeout: 3,
       read_timeout: 30,
       max_body_bytes: DEFAULT_MAX_BODY_BYTES,
-      forward_secret: nil
+      forward_secret: nil,
+      ryw_cookie: nil,
+      ryw_max_wait_ms: 500
     )
       @app = app
       @prefix = prefix
@@ -53,6 +55,8 @@ module LiteBucket
       @read_timeout = read_timeout
       @max_body_bytes = max_body_bytes.to_i
       @forward_secret = forward_secret
+      @ryw_cookie = ryw_cookie
+      @ryw_max_wait_ms = ryw_max_wait_ms.to_i
       @pool_mutex = Mutex.new
       @http_pools = {}
     end
@@ -60,38 +64,61 @@ module LiteBucket
     def call(env)
       method = env["REQUEST_METHOD"].to_s.upcase
       is_mut = MUTATING_METHODS.include?(method)
+      is_read = (method == "GET" || method == "HEAD")
       is_forwarded_in = valid_forwarded_header?(env["HTTP_X_LITEBUCKET_FORWARDED"])
+      target_prefix = (is_mut || is_read) ? resolve_target_prefix(env) : nil
+
+      # Cross-replica read-your-writes: when a browser writes directly to Primary A and its
+      # follow-up GET lands on Standby B milliseconds later, the signed `_lb_txid` watermark
+      # cookie lets Standby B catch up cleanly (and is 100% inert when LITEBUCKET_ADVERTISE_ADDR
+      # is unset, and ~50 ns RAM fast-path when already caught up!).
+      if is_read && ryw_cookie_enabled?
+        maybe_catch_up_from_txid_cookie(env["HTTP_COOKIE"], target_prefix)
+      end
 
       if is_mut && !is_forwarded_in
-        target_prefix = resolve_target_prefix(env)
         owner_url = resolve_owner_url(env, target_prefix)
         if owner_url && !owner_url.empty?
           result = forward_request(env, owner_url)
           if result != :peer_unreachable
-            status, headers, body = result
+            status, headers, body, upstream_txid = result
             if status >= 200 && status < 400
               # Read-your-writes across horizontally scaled replicas: pull the freshly committed
               # LTX frame from S3/R2 into local L1 RAM right before returning so an immediate
               # browser `302 -> GET` on this replica sees the write in < 1 ms!
-              LiteBucket.catch_up_prefix!(target_prefix)
+              caught = LiteBucket.catch_up_prefix!(target_prefix)
+              if ryw_cookie_enabled?
+                mark = [upstream_txid.to_i, caught.to_i].max
+                append_txid_cookie(headers, mark, target_prefix) if mark > 0
+              end
             end
             return [status, headers, body]
           end
           # Peer refused connection before receiving the request (e.g. primary pod SIGKILLed or
-          # restarting): fall through to local execution so SQLite's write-lease takeover claims
-          # the expired lease seamlessly with zero 502 errors!
+          # restarting): evict any cached cold-owner entry and fall through to local execution so
+          # SQLite's write-lease takeover claims the expired lease seamlessly with zero 502 errors!
+          LiteBucket.invalidate_cached_owner(target_prefix) if target_prefix && !target_prefix.empty?
         end
       end
 
       status, headers, body = @app.call(env)
-      if is_mut && is_forwarded_in && status >= 200 && status < 400
-        # Primary handling a forwarded write: flush staged frames to S3/R2 (keeping our write
-        # lease hot!) so the forwarding replica's catch-up observes the new LTX immediately.
-        target_prefix = resolve_target_prefix(env)
-        txid = LiteBucket.flush_staged!(target_prefix)
-        if txid && txid > 0
-          headers = headers.dup
-          headers["x-litebucket-txid"] = txid.to_s
+      if is_mut && status >= 200 && status < 400
+        if is_forwarded_in
+          # Primary handling a forwarded write: flush staged frames to S3/R2 (keeping our write
+          # lease hot!) so the forwarding replica's catch-up observes the new LTX immediately.
+          txid = LiteBucket.flush_staged!(target_prefix)
+          if txid && txid > 0
+            headers = headers.dup
+            headers["x-litebucket-txid"] = txid.to_s
+          end
+        elsif ryw_cookie_enabled?
+          # Direct Primary write in multi-replica mode: stamp effective txid (~50 ns RAM, zero R2
+          # blocking!) so a follow-up GET hitting ANY Standby replica catches up automatically!
+          eff = LiteBucket.effective_txid(target_prefix)
+          if eff && eff > 0
+            headers = headers.dup
+            append_txid_cookie(headers, eff, target_prefix)
+          end
         end
       end
       [status, headers, body]
@@ -115,16 +142,127 @@ module LiteBucket
         return @owner_resolver.arity == 0 ? @owner_resolver.call : @owner_resolver.call(env)
       end
 
-      LiteBucket.write_owner_addr(target_prefix)
+      addr = LiteBucket.write_owner_addr(target_prefix)
+      return addr if addr && !addr.empty?
+
+      # Cold multi-tenant DB not yet open locally: probe write_lock.json via 3s RAM cache
+      # (completely inert when LITEBUCKET_ADVERTISE_ADDR is unset).
+      if horizontal_mode_enabled? && target_prefix && !target_prefix.empty? &&
+         LiteBucket.effective_txid(target_prefix).nil?
+        return LiteBucket.write_owner_addr_or_probe(target_prefix)
+      end
+
+      nil
     end
 
-    def forward_loop_token
-      secret = @forward_secret || %w[
+    def horizontal_mode_enabled?
+      !ENV["LITEBUCKET_ADVERTISE_ADDR"].to_s.strip.empty?
+    end
+
+    def ryw_cookie_enabled?
+      return @ryw_cookie unless @ryw_cookie.nil?
+
+      horizontal_mode_enabled?
+    end
+
+    def forward_secret_value
+      @forward_secret || %w[
         LITEBUCKET_FORWARD_SECRET
         LITEBUCKET_ENCRYPTION_KEY
         AWS_SECRET_ACCESS_KEY
         FILESYSTEM_SECRET_ACCESS_KEY
       ].map { |k| ENV[k] }.find { |v| v && !v.strip.empty? }
+    end
+
+    def safe_cookie_prefix?(prefix)
+      return false if prefix.nil? || prefix.empty? || prefix.bytesize > 192
+
+      prefix.match?(/\A[A-Za-z0-9._\/-]+\z/)
+    end
+
+    def sign_txid_cookie(txid, prefix)
+      secret = forward_secret_value
+      clean_p = prefix ? prefix.to_s.gsub(%r{\A/+|/+\z}, "") : nil
+      clean_p = nil unless safe_cookie_prefix?(clean_p)
+      payload = clean_p ? "#{txid}@#{clean_p}" : txid.to_s
+      val = if secret && !secret.empty?
+              sig = OpenSSL::HMAC.hexdigest("SHA256", secret, "lb-txid-v1:#{payload}")[0, 16]
+              clean_p ? "#{txid}.#{sig}@#{clean_p}" : "#{txid}.#{sig}"
+            else
+              payload
+            end
+      "_lb_txid=#{val}; Path=/; Max-Age=10; HttpOnly; SameSite=Lax"
+    end
+
+    def parse_txid_cookie(cookie_header)
+      return nil if cookie_header.nil? || cookie_header.empty?
+
+      secret = forward_secret_value
+      cookie_header.split(";").each do |part|
+        trimmed = part.strip
+        next unless trimmed.start_with?("_lb_txid=")
+
+        raw = trimmed.delete_prefix("_lb_txid=")
+        head, raw_prefix = raw.split("@", 2)
+        clean_p = nil
+        if raw_prefix
+          clean_p = raw_prefix.gsub(%r{\A/+|/+\z}, "")
+          return nil unless safe_cookie_prefix?(clean_p)
+        end
+
+        txid_str, sig = head.split(".", 2)
+        return nil unless txid_str && txid_str.match?(/\A[0-9]+\z/)
+
+        txid = txid_str.to_i
+        return nil if txid <= 0
+
+        if secret && !secret.empty?
+          return nil if sig.nil? || sig.empty?
+
+          payload = clean_p ? "#{txid}@#{clean_p}" : txid.to_s
+          expected = OpenSSL::HMAC.hexdigest("SHA256", secret, "lb-txid-v1:#{payload}")[0, 16]
+          return nil unless sig.bytesize == expected.bytesize &&
+                            OpenSSL.fixed_length_secure_compare(sig, expected)
+        end
+
+        return [txid, clean_p]
+      end
+      nil
+    end
+
+    def append_txid_cookie(headers, txid, prefix)
+      return if txid.nil? || txid <= 0
+
+      cookie_str = sign_txid_cookie(txid, prefix)
+      existing_key = headers.keys.find { |k| k.to_s.downcase == "set-cookie" } || "set-cookie"
+      existing = headers[existing_key]
+      headers[existing_key] = if existing.nil?
+                                cookie_str
+                              elsif existing.is_a?(Array)
+                                existing + [cookie_str]
+                              else
+                                [existing, cookie_str]
+                              end
+    end
+
+    def maybe_catch_up_from_txid_cookie(cookie_header, target_prefix)
+      parsed = parse_txid_cookie(cookie_header)
+      return unless parsed
+
+      target_txid, cookie_prefix = parsed
+      if target_prefix && !target_prefix.empty? && cookie_prefix && !cookie_prefix.empty?
+        return unless target_prefix.gsub(%r{\A/+|/+\z}, "") == cookie_prefix
+      end
+
+      lookup_prefix = (target_prefix && !target_prefix.empty?) ? target_prefix : cookie_prefix
+      eff = LiteBucket.effective_txid(lookup_prefix)
+      return unless eff && eff < target_txid
+
+      LiteBucket.catch_up_to_txid!(lookup_prefix, target_txid, max_wait_ms: @ryw_max_wait_ms)
+    end
+
+    def forward_loop_token
+      secret = forward_secret_value
       return nil if secret.nil? || secret.empty?
 
       OpenSSL::HMAC.hexdigest("SHA256", secret, "litebucket-write-forward-v1")[0, 32]
@@ -287,16 +425,21 @@ module LiteBucket
       end
       checkin_http(pool_key, http)
 
+      upstream_txid = nil
       headers = {}
       res.each_header do |k, v|
         lower = k.downcase
-        next if HOP_BY_HOP_HEADERS.include?(lower) || lower == "x-litebucket-txid"
+        if lower == "x-litebucket-txid"
+          upstream_txid = v.to_i if v.to_s.match?(/\A[0-9]+\z/)
+          next
+        end
+        next if HOP_BY_HOP_HEADERS.include?(lower)
 
         headers[k] = v
       end
       # Signal forwarding occurred without leaking internal peer pod IP/URL to public clients.
       headers["x-litebucket-forwarded"] = "1"
-      [res.code.to_i, headers, [res.body.to_s]]
+      [res.code.to_i, headers, [res.body.to_s], upstream_txid]
     rescue StandardError
       http.finish rescue nil
       [502, { "content-type" => "text/plain" }, ["LiteBucket write-forwarding to primary failed"]]

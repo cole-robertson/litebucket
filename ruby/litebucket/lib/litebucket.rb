@@ -375,6 +375,65 @@ module LiteBucket
       nil
     end
 
+    # Return the highest effective `txid` (including staged/in-flight batched commits) for open
+    # DB(s) matching `prefix` (or all open DBs when `nil`), or `nil` if no matching DB is open.
+    def effective_txid(prefix = nil)
+      return nil unless @loaded
+
+      fn = fiddle_effective_txid_fn
+      return nil unless fn
+
+      ptr = prefix ? Fiddle::Pointer[prefix.to_s] : Fiddle::NULL
+      txid = fn.call(ptr)
+      txid >= 0 ? txid : nil
+    rescue StandardError
+      nil
+    end
+
+    # Ensure open read-replica DB(s) matching `prefix` (or all open DBs when `nil`) are caught up
+    # to at least `target_txid`, waiting up to `max_wait_ms` (default 500 ms) for Primary's
+    # background batched flush to land in S3/R2. Fast-paths in ~50 ns with 0 S3 calls when warm.
+    def catch_up_to_txid!(prefix, target_txid, max_wait_ms: 500)
+      return nil unless @loaded
+
+      fn = fiddle_catch_up_to_txid_fn
+      return catch_up_prefix!(prefix) unless fn
+
+      ptr = prefix ? Fiddle::Pointer[prefix.to_s] : Fiddle::NULL
+      txid = fn.call(ptr, target_txid.to_i, max_wait_ms.to_i)
+      txid >= 0 ? txid : nil
+    rescue StandardError
+      nil
+    end
+
+    # Returns `true` once `begin_shutdown_drain!` has been called (SIGTERM / worker shutdown).
+    # Wire into `/up` or `/ready` health checks so load balancers drain traffic cleanly.
+    def draining?
+      return false unless @loaded
+
+      fn = fiddle_is_draining_fn
+      return false unless fn
+
+      fn.call == 1
+    rescue StandardError
+      false
+    end
+
+    # Engage the process-wide `DRAINING` write barrier (promoting any late in-flight batched
+    # commits to synchronous S3/R2 flushes) and drain all open DBs + release write leases in
+    # parallel (up to 16 concurrent HTTP/2 workers). Falls back to `flush_all!` on older `.so`.
+    def begin_shutdown_drain!
+      return 0 unless @loaded
+
+      if (fn = fiddle_begin_shutdown_drain_fn)
+        return fn.call
+      end
+
+      flush_all!
+    rescue StandardError
+      flush_all!
+    end
+
     # Flush all open LiteBucket DBs in-process AND release distributed write leases cleanly
     # (safe for at_exit / SIGTERM). Falls back to per-pool `PRAGMA litebucket_flush;` when
     # running against an older `liblitebucket.so` without `litebucket_flush_all`.
@@ -420,6 +479,34 @@ module LiteBucket
       prefix_arg = prefix ? Fiddle::Pointer[prefix.to_s] : Fiddle::NULL
       n = fn.call(prefix_arg, buf, buf.bytesize)
       n > 0 ? buf.byteslice(0, n) : nil
+    rescue StandardError
+      nil
+    end
+
+    # Like `write_owner_addr`, but when `prefix` is not yet open locally (cold multi-tenant DB)
+    # and `LITEBUCKET_ADVERTISE_ADDR` is configured, performs a cached (3s TTL) `write_lock.json`
+    # probe via the shared HTTP/2 S3 client to prevent multi-tenant lease ping-pong.
+    # Completely inert (returns `nil`) when `LITEBUCKET_ADVERTISE_ADDR` is unset.
+    def write_owner_addr_or_probe(prefix)
+      return nil unless @loaded_path && prefix && !prefix.to_s.empty?
+
+      fn = fiddle_write_owner_or_probe_fn
+      return write_owner_addr(prefix) unless fn
+
+      buf = +"\0" * 512
+      n = fn.call(Fiddle::Pointer[prefix.to_s], buf, buf.bytesize)
+      n > 0 ? buf.byteslice(0, n) : nil
+    rescue StandardError
+      nil
+    end
+
+    # Evict the 3s cached cold-tenant write-owner entry for `prefix` after a dead-peer connect error.
+    def invalidate_cached_owner(prefix)
+      return nil unless @loaded_path && prefix && !prefix.to_s.empty?
+
+      fn = fiddle_invalidate_cached_owner_fn
+      fn&.call(Fiddle::Pointer[prefix.to_s])
+      nil
     rescue StandardError
       nil
     end
@@ -603,6 +690,92 @@ module LiteBucket
 
         sym = fiddle_handle["litebucket_doctor"]
         Fiddle::Function.new(sym, [Fiddle::TYPE_VOIDP, Fiddle::TYPE_SIZE_T], Fiddle::TYPE_SSIZE_T)
+      rescue StandardError
+        nil
+      end
+    end
+
+    def fiddle_begin_shutdown_drain_fn
+      return @fiddle_begin_shutdown_drain_fn if defined?(@fiddle_begin_shutdown_drain_fn)
+
+      @fiddle_begin_shutdown_drain_fn = begin
+        return nil unless fiddle_handle
+
+        sym = fiddle_handle["litebucket_begin_shutdown_drain"]
+        Fiddle::Function.new(sym, [], Fiddle::TYPE_SIZE_T)
+      rescue StandardError
+        nil
+      end
+    end
+
+    def fiddle_is_draining_fn
+      return @fiddle_is_draining_fn if defined?(@fiddle_is_draining_fn)
+
+      @fiddle_is_draining_fn = begin
+        return nil unless fiddle_handle
+
+        sym = fiddle_handle["litebucket_is_draining"]
+        Fiddle::Function.new(sym, [], Fiddle::TYPE_INT)
+      rescue StandardError
+        nil
+      end
+    end
+
+    def fiddle_effective_txid_fn
+      return @fiddle_effective_txid_fn if defined?(@fiddle_effective_txid_fn)
+
+      @fiddle_effective_txid_fn = begin
+        return nil unless fiddle_handle
+
+        sym = fiddle_handle["litebucket_effective_txid"]
+        Fiddle::Function.new(sym, [Fiddle::TYPE_VOIDP], Fiddle::TYPE_LONG_LONG)
+      rescue StandardError
+        nil
+      end
+    end
+
+    def fiddle_catch_up_to_txid_fn
+      return @fiddle_catch_up_to_txid_fn if defined?(@fiddle_catch_up_to_txid_fn)
+
+      @fiddle_catch_up_to_txid_fn = begin
+        return nil unless fiddle_handle
+
+        sym = fiddle_handle["litebucket_catch_up_to_txid"]
+        Fiddle::Function.new(
+          sym,
+          [Fiddle::TYPE_VOIDP, Fiddle::TYPE_LONG_LONG, Fiddle::TYPE_LONG_LONG],
+          Fiddle::TYPE_LONG_LONG
+        )
+      rescue StandardError
+        nil
+      end
+    end
+
+    def fiddle_write_owner_or_probe_fn
+      return @fiddle_write_owner_or_probe_fn if defined?(@fiddle_write_owner_or_probe_fn)
+
+      @fiddle_write_owner_or_probe_fn = begin
+        return nil unless fiddle_handle
+
+        sym = fiddle_handle["litebucket_write_owner_addr_or_probe"]
+        Fiddle::Function.new(
+          sym,
+          [Fiddle::TYPE_VOIDP, Fiddle::TYPE_VOIDP, Fiddle::TYPE_SIZE_T],
+          Fiddle::TYPE_SSIZE_T
+        )
+      rescue StandardError
+        nil
+      end
+    end
+
+    def fiddle_invalidate_cached_owner_fn
+      return @fiddle_invalidate_cached_owner_fn if defined?(@fiddle_invalidate_cached_owner_fn)
+
+      @fiddle_invalidate_cached_owner_fn = begin
+        return nil unless fiddle_handle
+
+        sym = fiddle_handle["litebucket_invalidate_cached_owner"]
+        Fiddle::Function.new(sym, [Fiddle::TYPE_VOIDP], Fiddle::TYPE_VOID)
       rescue StandardError
         nil
       end

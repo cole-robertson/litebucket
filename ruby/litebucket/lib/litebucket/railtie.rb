@@ -18,7 +18,7 @@ module LiteBucket
 
     initializer "litebucket.register_vfs", before: "active_record.initialize_database" do
       LiteBucket.register!
-      at_exit { LiteBucket.flush_all_active_record! }
+      at_exit { LiteBucket.begin_shutdown_drain! }
     end
 
     rake_tasks do

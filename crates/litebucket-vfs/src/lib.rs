@@ -25,13 +25,15 @@ pub use ops::{
 pub use page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, SnapshotChunk};
 pub use vfs::{
     CompactGcReport, DefaultVfsDefaults, PullReport, PushReport, S3SqliteDb, S3VfsOptions,
-    SnapshotManifest, SyncMode, VFS_NAME, VfsError, VfsMutantHooks, VfsStats, all_open_dbs_prometheus_metrics,
-    all_open_dbs_stats, alloc_raw_vfs, catch_up_prefix, current_write_owner_addr, flush_all_open_dbs,
-    flush_prefix, flush_staged_dbs, flush_staged_prefix_or_all,
-    pull_sqlite_file, pull_sqlite_file_with_store, pull_sqlite_file_with_store_opts,
-    push_sqlite_file, push_sqlite_file_with_store, push_sqlite_file_with_store_opts,
-    register_default_vfs, register_default_vfs_with_defaults, register_uri_vfs,
-    register_uri_vfs_with_defaults, invalidate_prefetched_prefix, last_vfs_error,
-    s3_prefix_exists_and_prefetch,
+    SnapshotManifest, SyncMode, VFS_NAME, VfsError, VfsMutantHooks, VfsStats,
+    all_open_dbs_prometheus_metrics, all_open_dbs_stats, alloc_raw_vfs, begin_shutdown_drain,
+    catch_up_prefix, catch_up_to_txid, current_write_owner_addr, current_write_owner_addr_or_probe,
+    current_write_owner_addr_or_probe_with_store, effective_txid_for_prefix, flush_all_open_dbs,
+    flush_prefix, flush_staged_dbs, flush_staged_prefix_or_all, invalidate_cached_write_owner,
+    invalidate_prefetched_prefix, is_draining, last_vfs_error, pull_sqlite_file,
+    pull_sqlite_file_with_store, pull_sqlite_file_with_store_opts, push_sqlite_file,
+    push_sqlite_file_with_store, push_sqlite_file_with_store_opts, register_default_vfs,
+    register_default_vfs_with_defaults, register_uri_vfs, register_uri_vfs_with_defaults,
+    s3_prefix_exists_and_prefetch, set_draining,
 };
 pub use wal_replicator::{WalReplicator, WalSyncReport};

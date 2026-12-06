@@ -104,6 +104,121 @@ pub extern "C" fn litebucket_flush_all() -> usize {
     litebucket_vfs::flush_all_open_dbs()
 }
 
+/// C-ABI export engaging the process-wide `DRAINING` write barrier (promoting any late in-flight
+/// `SyncMode::Batched` commits to synchronous S3/R2 flushes) and draining all open databases +
+/// releasing write leases in parallel. Use in `SIGTERM` / worker-shutdown hooks.
+#[unsafe(no_mangle)]
+pub extern "C" fn litebucket_begin_shutdown_drain() -> usize {
+    litebucket_vfs::begin_shutdown_drain()
+}
+
+/// C-ABI export returning `1` once `litebucket_begin_shutdown_drain()` has been called for this
+/// process, or `0` otherwise. Wire into `/up` / `/ready` readiness probes so load balancers stop
+/// routing traffic immediately on `SIGTERM`.
+#[unsafe(no_mangle)]
+pub extern "C" fn litebucket_is_draining() -> c_int {
+    c_int::from(litebucket_vfs::is_draining())
+}
+
+/// C-ABI export returning the highest effective `txid` (including staged/in-flight batched
+/// commits) for open DB(s) matching `prefix` (or all open DBs when `prefix` is NULL), or `-1`
+/// if no matching DB is open.
+///
+/// # Safety
+/// If `prefix` is non-null, it must point to a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn litebucket_effective_txid(prefix: *const c_char) -> i64 {
+    let prefix_opt = if prefix.is_null() {
+        None
+    } else {
+        match unsafe { CStr::from_ptr(prefix) }.to_str() {
+            Ok(s) if !s.is_empty() => Some(s),
+            Ok(_) => None,
+            Err(_) => return -1,
+        }
+    };
+    match litebucket_vfs::effective_txid_for_prefix(prefix_opt) {
+        Some(txid) => txid as i64,
+        None => -1,
+    }
+}
+
+/// C-ABI export ensuring open read-replica DB(s) matching `prefix` (or all open DBs when `prefix`
+/// is NULL) have caught up to at least `target_txid`, waiting up to `max_wait_ms` (capped at
+/// 2000 ms) for Primary's background batched flush to land in S3/R2. Fast-paths in ~50 ns with
+/// zero S3 calls when already caught up. Returns the observed `txid` (`>= 0`) or `-1` on error.
+///
+/// # Safety
+/// If `prefix` is non-null, it must point to a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn litebucket_catch_up_to_txid(
+    prefix: *const c_char,
+    target_txid: u64,
+    max_wait_ms: u64,
+) -> i64 {
+    let prefix_opt = if prefix.is_null() {
+        None
+    } else {
+        match unsafe { CStr::from_ptr(prefix) }.to_str() {
+            Ok(s) if !s.is_empty() => Some(s),
+            Ok(_) => None,
+            Err(_) => return -1,
+        }
+    };
+    match litebucket_vfs::catch_up_to_txid(prefix_opt, target_txid, max_wait_ms) {
+        Ok(txid) => txid as i64,
+        Err(_) => -1,
+    }
+}
+
+/// C-ABI export like `litebucket_write_owner_addr`, but when `prefix` is not yet open locally
+/// (cold multi-tenant DB) and `LITEBUCKET_ADVERTISE_ADDR` is configured, performs a cached (3s TTL)
+/// `GET {prefix}/write_lock.json` probe to discover an active peer write owner before opening
+/// locally. Completely inert (returns `0`) when `LITEBUCKET_ADVERTISE_ADDR` is unset.
+///
+/// # Safety
+/// `prefix` must be a valid NUL-terminated UTF-8 C string; `out_buf` must be writable for `out_cap`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn litebucket_write_owner_addr_or_probe(
+    prefix: *const c_char,
+    out_buf: *mut c_char,
+    out_cap: usize,
+) -> isize {
+    if prefix.is_null() {
+        if !out_buf.is_null() && out_cap > 0 {
+            unsafe { *out_buf = 0 };
+        }
+        return 0;
+    }
+    let Ok(prefix_str) = unsafe { CStr::from_ptr(prefix) }.to_str() else {
+        return 0;
+    };
+    match litebucket_vfs::current_write_owner_addr_or_probe(prefix_str) {
+        Some(addr) => write_c_string_to_buf(&addr, out_buf, out_cap),
+        None => {
+            if !out_buf.is_null() && out_cap > 0 {
+                unsafe { *out_buf = 0 };
+            }
+            0
+        }
+    }
+}
+
+/// C-ABI export invalidating the 3s cold-tenant write-owner cache entry for `prefix` (called when
+/// forwarding to a cached peer fails with a connection error).
+///
+/// # Safety
+/// If `prefix` is non-null, it must point to a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn litebucket_invalidate_cached_owner(prefix: *const c_char) {
+    if prefix.is_null() {
+        return;
+    }
+    if let Ok(prefix_str) = unsafe { CStr::from_ptr(prefix) }.to_str() {
+        litebucket_vfs::invalidate_cached_write_owner(prefix_str);
+    }
+}
+
 /// C-ABI export flushing staged writes for `prefix` (or all open DBs when `prefix` is NULL)
 /// **without** releasing distributed write leases. Returns the highest committed `txid` (`>= 0`)
 /// or `-1` on error.

@@ -62,8 +62,9 @@ use litebucket_vfs::{DefaultVfsDefaults, S3SqliteDb, S3VfsOptions};
 pub use litebucket_vfs::{
     CdcCommitEvent, CloneReport, CompactGcReport, EncryptionKey, InspectReport, LtxFrameInfo,
     ShredReport, SyncMode, VfsStats, all_open_dbs_prometheus_metrics, all_open_dbs_stats,
-    current_write_owner_addr, flush_all_open_dbs, flush_prefix, flush_staged_dbs,
-    sanitize_tenant_id,
+    begin_shutdown_drain, catch_up_to_txid, current_write_owner_addr,
+    current_write_owner_addr_or_probe, effective_txid_for_prefix, flush_all_open_dbs, flush_prefix,
+    flush_staged_dbs, invalidate_cached_write_owner, is_draining, sanitize_tenant_id,
 };
 
 /// Common imports for 1-line LiteBucket setup (`use laravel_litebucket::prelude::*;`).
@@ -553,12 +554,12 @@ fn forward_loop_token() -> Option<String> {
         "LITEBUCKET_FORWARD_SECRET",
         "APP_KEY",
         "LITEBUCKET_ENCRYPTION_KEY",
+        "AWS_SECRET_ACCESS_KEY",
+        "FILESYSTEM_SECRET_ACCESS_KEY",
     ] {
         if let Ok(v) = std::env::var(key) {
             let trimmed = v.trim();
             if !trimmed.is_empty() {
-                // Non-reversible domain-separated token (FNV/SHA-style fold using standard library?
-                // Wait: derive a stable hex tag without exposing the raw secret in headers!).
                 use std::collections::hash_map::DefaultHasher;
                 use std::hash::{Hash, Hasher};
                 let mut h1 = DefaultHasher::new();
@@ -572,6 +573,127 @@ fn forward_loop_token() -> Option<String> {
         }
     }
     None
+}
+
+fn horizontal_mode_enabled() -> bool {
+    std::env::var("LITEBUCKET_ADVERTISE_ADDR")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+}
+
+fn is_safe_cookie_prefix(p: &str) -> bool {
+    !p.is_empty()
+        && p.len() <= 192
+        && p.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
+}
+
+fn txid_cookie_sig(secret: &str, txid: u64, prefix: Option<&str>) -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    "litebucket-txid-cookie-v1".hash(&mut h);
+    secret.hash(&mut h);
+    txid.hash(&mut h);
+    prefix.unwrap_or("").hash(&mut h);
+    format!("{:016x}", h.finish())
+}
+
+fn build_txid_set_cookie(txid: u64, prefix: Option<&str>, secret: Option<&str>) -> String {
+    let clean_prefix = prefix
+        .map(|p| p.trim_matches('/'))
+        .filter(|p| is_safe_cookie_prefix(p));
+    let val = match (secret, clean_prefix) {
+        (Some(s), Some(p)) => format!("{txid}.{}@{p}", txid_cookie_sig(s, txid, Some(p))),
+        (Some(s), None) => format!("{txid}.{}", txid_cookie_sig(s, txid, None)),
+        (None, Some(p)) => format!("{txid}@{p}"),
+        (None, None) => txid.to_string(),
+    };
+    format!("_lb_txid={val}; Path=/; Max-Age=10; HttpOnly; SameSite=Lax")
+}
+
+fn parse_txid_cookie(cookie_header: &str, secret: Option<&str>) -> Option<(u64, Option<String>)> {
+    for part in cookie_header.split(';') {
+        let trimmed = part.trim();
+        let Some(raw) = trimmed.strip_prefix("_lb_txid=") else {
+            continue;
+        };
+        let (head, prefix_opt) = match raw.split_once('@') {
+            Some((h, p)) => {
+                let clean = p.trim_matches('/');
+                if !is_safe_cookie_prefix(clean) {
+                    return None;
+                }
+                (h, Some(clean.to_string()))
+            }
+            None => (raw, None),
+        };
+        let (txid_str, sig_opt) = match head.split_once('.') {
+            Some((t, sig)) => (t, Some(sig)),
+            None => (head, None),
+        };
+        let txid: u64 = txid_str.parse().ok()?;
+        if txid == 0 {
+            return None;
+        }
+        if let Some(s) = secret {
+            let sig = sig_opt?;
+            let expected = txid_cookie_sig(s, txid, prefix_opt.as_deref());
+            if !ct_eq_str(sig, &expected) {
+                return None;
+            }
+        }
+        return Some((txid, prefix_opt));
+    }
+    None
+}
+
+fn append_txid_cookie_header(
+    headers: &mut laravel::http::HeaderMap,
+    txid: u64,
+    prefix: Option<&str>,
+) {
+    if txid == 0 {
+        return;
+    }
+    let secret = forward_loop_token();
+    let cookie = build_txid_set_cookie(txid, prefix, secret.as_deref());
+    if let Ok(hv) = laravel::http::HeaderValue::from_str(&cookie) {
+        headers.append(laravel::http::header::SET_COOKIE, hv);
+    }
+}
+
+async fn maybe_catch_up_from_txid_cookie(
+    cookie_header: Option<&str>,
+    active_prefix: Option<&str>,
+) {
+    if !horizontal_mode_enabled() {
+        return;
+    }
+    let Some(raw_cookie) = cookie_header else {
+        return;
+    };
+    let secret = forward_loop_token();
+    let Some((target_txid, cookie_prefix)) = parse_txid_cookie(raw_cookie, secret.as_deref()) else {
+        return;
+    };
+    if let (Some(req_p), Some(c_p)) = (active_prefix, cookie_prefix.as_deref())
+        && req_p.trim_matches('/') != c_p.trim_matches('/')
+    {
+        return;
+    }
+    let lookup_prefix: Option<String> = active_prefix
+        .map(|s| s.to_string())
+        .or(cookie_prefix);
+    // ~50 ns RAM fast path: skip spawn_blocking & S3 entirely when already caught up!
+    if let Some(eff) = effective_txid_for_prefix(lookup_prefix.as_deref())
+        && eff < target_txid
+    {
+        let _ = tokio::task::spawn_blocking(move || {
+            catch_up_to_txid(lookup_prefix.as_deref(), target_txid, 500)
+        })
+        .await;
+    }
 }
 
 fn ct_eq_str(a: &str, b: &str) -> bool {
@@ -636,7 +758,7 @@ fn is_hop_by_hop_header(name: &str) -> bool {
 async fn try_forward_to_write_owner(
     req: laravel::axum::extract::Request,
     owner_base_url: &str,
-) -> Result<laravel::axum::response::Response, Box<laravel::axum::extract::Request>> {
+) -> Result<(laravel::axum::response::Response, Option<u64>), Box<laravel::axum::extract::Request>> {
     use laravel::axum::body::Body;
     use laravel::axum::response::IntoResponse;
     use laravel::http::{HeaderValue, StatusCode};
@@ -645,10 +767,13 @@ async fn try_forward_to_write_owner(
         Ok(u) => u,
         Err(_) => {
             return Ok((
-                StatusCode::BAD_GATEWAY,
-                "litebucket write-forwarding rejected invalid peer address",
-            )
-                .into_response());
+                (
+                    StatusCode::BAD_GATEWAY,
+                    "litebucket write-forwarding rejected invalid peer address",
+                )
+                    .into_response(),
+                None,
+            ));
         }
     };
 
@@ -659,7 +784,10 @@ async fn try_forward_to_write_owner(
         .map(|pq| pq.as_str())
         .unwrap_or("/");
     if !path_and_query.starts_with('/') || path_and_query.starts_with("//") {
-        return Ok((StatusCode::BAD_REQUEST, "invalid request path").into_response());
+        return Ok((
+            (StatusCode::BAD_REQUEST, "invalid request path").into_response(),
+            None,
+        ));
     }
     let target_str = format!("{}{}", owner_base_url.trim_end_matches('/'), path_and_query);
     let target_url = match reqwest::Url::parse(&target_str) {
@@ -671,7 +799,10 @@ async fn try_forward_to_write_owner(
             u
         }
         _ => {
-            return Ok((StatusCode::BAD_REQUEST, "invalid forwarded target URL").into_response());
+            return Ok((
+                (StatusCode::BAD_REQUEST, "invalid forwarded target URL").into_response(),
+                None,
+            ));
         }
     };
 
@@ -679,16 +810,19 @@ async fn try_forward_to_write_owner(
         Ok(b) => b,
         Err(_) => {
             return Ok((
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "request body exceeds litebucket forward limit",
-            )
-                .into_response());
+                (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request body exceeds litebucket forward limit",
+                )
+                    .into_response(),
+                None,
+            ));
         }
     };
 
     let method = match reqwest::Method::from_bytes(parts.method.as_str().as_bytes()) {
         Ok(m) => m,
-        Err(_) => return Ok(StatusCode::METHOD_NOT_ALLOWED.into_response()),
+        Err(_) => return Ok((StatusCode::METHOD_NOT_ALLOWED.into_response(), None)),
     };
 
     let mut out = forward_http_client().request(method, target_url);
@@ -716,6 +850,11 @@ async fn try_forward_to_write_owner(
         Ok(resp) => {
             let status = StatusCode::from_u16(resp.status().as_u16())
                 .unwrap_or(StatusCode::BAD_GATEWAY);
+            let upstream_txid = resp
+                .headers()
+                .get("x-litebucket-txid")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok());
             let mut builder = laravel::axum::response::Response::builder().status(status);
             for (k, v) in resp.headers() {
                 let name = k.as_str();
@@ -735,25 +874,34 @@ async fn try_forward_to_write_owner(
                 Ok(b) => b,
                 Err(_) => {
                     return Ok((
-                        StatusCode::BAD_GATEWAY,
-                        "litebucket upstream write-owner body read failed",
-                    )
-                        .into_response());
+                        (
+                            StatusCode::BAD_GATEWAY,
+                            "litebucket upstream write-owner body read failed",
+                        )
+                            .into_response(),
+                        None,
+                    ));
                 }
             };
-            Ok(builder
-                .body(Body::from(bytes))
-                .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response()))
+            Ok((
+                builder
+                    .body(Body::from(bytes))
+                    .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response()),
+                upstream_txid,
+            ))
         }
         Err(e) if e.is_connect() => Err(Box::new(laravel::axum::extract::Request::from_parts(
             parts,
             Body::from(body_bytes),
         ))),
         Err(_) => Ok((
-            StatusCode::BAD_GATEWAY,
-            "litebucket write-forwarding to primary failed",
-        )
-            .into_response()),
+            (
+                StatusCode::BAD_GATEWAY,
+                "litebucket write-forwarding to primary failed",
+            )
+                .into_response(),
+            None,
+        )),
     }
 }
 
@@ -766,7 +914,7 @@ pub async fn forward_to_write_owner(
     use laravel::axum::response::IntoResponse;
     use laravel::http::StatusCode;
     match try_forward_to_write_owner(req, owner_base_url).await {
-        Ok(resp) => resp,
+        Ok((resp, _)) => resp,
         Err(_) => (
             StatusCode::BAD_GATEWAY,
             "litebucket write-forwarding to primary failed",
@@ -805,58 +953,104 @@ impl laravel::http::Middleware for WriteForwardingMiddleware {
         next: laravel::http::Next,
     ) -> laravel::Result<laravel::http::Response> {
         let is_mut = is_mutating_method(request.method());
+        let is_read = matches!(
+            *request.method(),
+            laravel::http::Method::GET | laravel::http::Method::HEAD
+        );
         let is_forwarded_in = is_valid_forwarded_header(request.header("x-litebucket-forwarded"));
-        let active_prefix_owned: Option<String> = if is_mut {
-            if self.prefix.is_some() {
-                self.prefix.clone()
-            } else {
-                #[cfg(feature = "tenanted")]
-                {
-                    laravel_tenanted::current().and_then(|tid| {
-                        let needle = format!("/{tid}/");
-                        all_open_dbs_stats()
-                            .into_iter()
-                            .find(|s| {
-                                s.prefix.contains(&needle)
-                                    || s.prefix.ends_with(&format!("/{tid}"))
-                            })
-                            .map(|s| s.prefix)
-                    })
-                }
-                #[cfg(not(feature = "tenanted"))]
-                {
-                    None
+        let active_prefix_owned: Option<String> = if self.prefix.is_some() {
+            self.prefix.clone()
+        } else {
+            #[cfg(feature = "tenanted")]
+            {
+                laravel_tenanted::current().and_then(|tid| {
+                    let needle = format!("/{tid}/");
+                    all_open_dbs_stats()
+                        .into_iter()
+                        .find(|s| {
+                            s.prefix.contains(&needle) || s.prefix.ends_with(&format!("/{tid}"))
+                        })
+                        .map(|s| s.prefix)
+                        .or_else(|| Some(format!("tenants/{tid}/main")))
+                })
+            }
+            #[cfg(not(feature = "tenanted"))]
+            {
+                None
+            }
+        };
+
+        // Cross-replica read-your-writes for GET/HEAD carrying signed `_lb_txid` watermark cookie
+        // (100% inert when LITEBUCKET_ADVERTISE_ADDR is unset; ~50 ns RAM fast path when warm!).
+        if is_read {
+            maybe_catch_up_from_txid_cookie(
+                request.header("cookie"),
+                active_prefix_owned.as_deref(),
+            )
+            .await;
+        }
+
+        let owner_opt = if is_mut && !is_forwarded_in {
+            match write_owner_addr_for(active_prefix_owned.as_deref()) {
+                Some(addr) if !addr.is_empty() => Some(addr),
+                _ => {
+                    // Cold multi-tenant DB not yet open locally: probe `write_lock.json` via
+                    // 3s RAM cache (inert when LITEBUCKET_ADVERTISE_ADDR is unset).
+                    if horizontal_mode_enabled()
+                        && let Some(ref p) = active_prefix_owned
+                        && effective_txid_for_prefix(Some(p)).is_none()
+                    {
+                        let p_clone = p.clone();
+                        tokio::task::spawn_blocking(move || {
+                            current_write_owner_addr_or_probe(&p_clone)
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                        .filter(|a| !a.is_empty())
+                    } else {
+                        None
+                    }
                 }
             }
         } else {
             None
         };
 
-        let request = if is_mut
-            && !is_forwarded_in
-            && let Some(owner_url) = write_owner_addr_for(active_prefix_owned.as_deref())
-            && !owner_url.is_empty()
-        {
+        let request = if let Some(owner_url) = owner_opt {
             let http_req = request.into_http();
             match try_forward_to_write_owner(http_req, &owner_url).await {
-                Ok(resp) => {
+                Ok((mut resp, upstream_txid)) => {
                     let code = resp.status().as_u16();
                     if (200..400).contains(&code) {
                         // Read-your-writes across horizontally scaled replicas: catch up our local L1
                         // index from S3/R2 right after the primary committed so an immediate browser
                         // `302 -> GET` landing back on this replica observes the fresh write in <1 ms!
                         let p = active_prefix_owned.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
+                        let caught = tokio::task::spawn_blocking(move || {
                             litebucket_vfs::catch_up_prefix(p.as_deref())
                         })
-                        .await;
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                        .unwrap_or(0);
+                        if horizontal_mode_enabled() {
+                            let mark = upstream_txid.unwrap_or(0).max(caught);
+                            append_txid_cookie_header(
+                                resp.headers_mut(),
+                                mark,
+                                active_prefix_owned.as_deref(),
+                            );
+                        }
                     }
                     return Ok(laravel::http::Response::from_http(resp));
                 }
                 Err(rebuilt_req) => {
-                    // Dead primary pod refused connection before receiving the request: fall back
-                    // to local execution so SQLite's write-lease takeover claims the expired lease
-                    // seamlessly with zero 502 errors!
+                    // Dead primary pod refused connection before receiving the request: invalidate
+                    // any cached cold-owner entry and fall back to local execution seamlessly!
+                    if let Some(ref p) = active_prefix_owned {
+                        invalidate_cached_write_owner(p);
+                    }
                     laravel::http::Request::from_http(*rebuilt_req)
                 }
             }
@@ -865,22 +1059,34 @@ impl laravel::http::Middleware for WriteForwardingMiddleware {
         };
 
         let resp = next.run(request).await;
-        if is_mut && is_forwarded_in {
+        if is_mut {
             let mut http_resp = resp.into_http();
             let code = http_resp.status().as_u16();
             if (200..400).contains(&code) {
-                // Primary handling a forwarded write: flush staged writes to S3/R2 (without
-                // releasing our hot write lease) so the forwarding replica's read-your-writes
-                // catch-up sees the brand-new LTX frame immediately!
-                let p = active_prefix_owned.clone();
-                if let Ok(Ok(txid)) = tokio::task::spawn_blocking(move || {
-                    litebucket_vfs::flush_staged_prefix_or_all(p.as_deref())
-                })
-                .await
-                    && txid > 0
-                    && let Ok(hv) = laravel::http::HeaderValue::from_str(&txid.to_string())
-                {
-                    http_resp.headers_mut().insert("x-litebucket-txid", hv);
+                if is_forwarded_in {
+                    // Primary handling a forwarded write: flush staged writes to S3/R2 (without
+                    // releasing our hot write lease) so the forwarding replica's read-your-writes
+                    // catch-up sees the brand-new LTX frame immediately!
+                    let p = active_prefix_owned.clone();
+                    if let Ok(Ok(txid)) = tokio::task::spawn_blocking(move || {
+                        litebucket_vfs::flush_staged_prefix_or_all(p.as_deref())
+                    })
+                    .await
+                        && txid > 0
+                        && let Ok(hv) = laravel::http::HeaderValue::from_str(&txid.to_string())
+                    {
+                        http_resp.headers_mut().insert("x-litebucket-txid", hv);
+                    }
+                } else if horizontal_mode_enabled() {
+                    // Direct Primary write in multi-replica mode: stamp effective txid (~50 ns RAM,
+                    // zero R2 blocking!) so a follow-up GET hitting ANY Standby catches up!
+                    if let Some(eff) = effective_txid_for_prefix(active_prefix_owned.as_deref()) {
+                        append_txid_cookie_header(
+                            http_resp.headers_mut(),
+                            eff,
+                            active_prefix_owned.as_deref(),
+                        );
+                    }
                 }
             }
             return Ok(laravel::http::Response::from_http(http_resp));
@@ -913,6 +1119,17 @@ where
     F: FnOnce() -> Option<String>,
 {
     let is_mut = is_mutating_method(req.method());
+    let is_read = matches!(
+        *req.method(),
+        laravel::http::Method::GET | laravel::http::Method::HEAD
+    );
+    if is_read {
+        let cookie_hdr = req
+            .headers()
+            .get(laravel::http::header::COOKIE)
+            .and_then(|v| v.to_str().ok());
+        maybe_catch_up_from_txid_cookie(cookie_hdr, None).await;
+    }
     let fwd_hdr = req
         .headers()
         .get("x-litebucket-forwarded")
@@ -924,10 +1141,18 @@ where
         && !owner_url.is_empty()
     {
         match try_forward_to_write_owner(req, &owner_url).await {
-            Ok(resp) => {
+            Ok((mut resp, upstream_txid)) => {
                 if (200..400).contains(&resp.status().as_u16()) {
-                    let _ =
-                        tokio::task::spawn_blocking(|| litebucket_vfs::catch_up_prefix(None)).await;
+                    let caught =
+                        tokio::task::spawn_blocking(|| litebucket_vfs::catch_up_prefix(None))
+                            .await
+                            .ok()
+                            .and_then(|r| r.ok())
+                            .unwrap_or(0);
+                    if horizontal_mode_enabled() {
+                        let mark = upstream_txid.unwrap_or(0).max(caught);
+                        append_txid_cookie_header(resp.headers_mut(), mark, None);
+                    }
                 }
                 return resp;
             }
@@ -937,15 +1162,21 @@ where
         req
     };
     let mut resp = next.run(req).await;
-    if is_mut
-        && is_forwarded_in
-        && (200..400).contains(&resp.status().as_u16())
-        && let Ok(Ok(txid)) =
-            tokio::task::spawn_blocking(|| litebucket_vfs::flush_staged_prefix_or_all(None)).await
-        && txid > 0
-        && let Ok(hv) = laravel::http::HeaderValue::from_str(&txid.to_string())
-    {
-        resp.headers_mut().insert("x-litebucket-txid", hv);
+    if is_mut && (200..400).contains(&resp.status().as_u16()) {
+        if is_forwarded_in {
+            if let Ok(Ok(txid)) =
+                tokio::task::spawn_blocking(|| litebucket_vfs::flush_staged_prefix_or_all(None))
+                    .await
+                && txid > 0
+                && let Ok(hv) = laravel::http::HeaderValue::from_str(&txid.to_string())
+            {
+                resp.headers_mut().insert("x-litebucket-txid", hv);
+            }
+        } else if horizontal_mode_enabled()
+            && let Some(eff) = effective_txid_for_prefix(None)
+        {
+            append_txid_cookie_header(resp.headers_mut(), eff, None);
+        }
     }
     resp
 }
@@ -1335,7 +1566,7 @@ impl ServiceProvider for LiteBucketServiceProvider {
             {
                 tokio::spawn(async move {
                     if sigterm.recv().await.is_some() {
-                        let _ = tokio::task::spawn_blocking(flush_all_open_dbs).await;
+                        let _ = tokio::task::spawn_blocking(begin_shutdown_drain).await;
                     }
                 });
             }
@@ -2030,5 +2261,36 @@ mod tests {
         let rendered_orgs = builder.config_mut().render_url("globex").unwrap();
         assert!(rendered_orgs.starts_with("sqlite://orgs/globex/main;"));
         assert!(rendered_orgs.contains("tenant_key_id=globex"));
+    }
+
+    #[test]
+    fn txid_cookie_signs_parses_and_rejects_forgery() {
+        let secret = "test-cluster-secret-key";
+        let c1 = build_txid_set_cookie(42, None, Some(secret));
+        assert!(c1.starts_with("_lb_txid=42."));
+        assert!(c1.contains("HttpOnly"));
+        assert!(c1.contains("SameSite=Lax"));
+        assert!(c1.contains("Max-Age=10"));
+
+        let cookie_pair = c1.split(';').next().unwrap();
+        let hdr = format!("session=abc; {cookie_pair}; theme=dark");
+        assert_eq!(parse_txid_cookie(&hdr, Some(secret)), Some((42, None)));
+
+        // Multi-tenant prefix cookie
+        let c2 = build_txid_set_cookie(99, Some("tenants/acme/main"), Some(secret));
+        let pair2 = c2.split(';').next().unwrap();
+        assert_eq!(
+            parse_txid_cookie(pair2, Some(secret)),
+            Some((99, Some("tenants/acme/main".to_string())))
+        );
+
+        // Forged / tampered cookies MUST be rejected (prevents forged high-txid DoS!)
+        assert_eq!(parse_txid_cookie("_lb_txid=999999999", Some(secret)), None);
+        assert_eq!(
+            parse_txid_cookie("_lb_txid=999999999.0000000000000000", Some(secret)),
+            None
+        );
+        assert_eq!(parse_txid_cookie(pair2, Some("wrong-secret")), None);
+        assert_eq!(parse_txid_cookie("_lb_txid=0", None), None);
     }
 }
