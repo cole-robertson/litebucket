@@ -410,6 +410,15 @@ class LiteBucketTest < Minitest::Test
     assert fake_model.private_instance_methods.include?(:litebucket_flush_durable_commit)
   end
 
+  def test_puma_plugin_does_not_eagerly_require_litebucket_before_rails_railtie
+    src = File.read(File.expand_path("../lib/puma/plugin/litebucket.rb", __dir__))
+    top_level_requires = src.lines.select { |l| l.match?(/\Arequire\s+["']litebucket["']/) }
+    assert_empty top_level_requires,
+                 "puma/plugin/litebucket.rb must not top-level require 'litebucket' before Rails::Railtie loads"
+    assert_includes src, "on_worker_boot"
+    assert_includes src, "LiteBucket.begin_shutdown_drain!"
+  end
+
   def test_txid_ryw_cookie_is_inert_on_single_replica_and_works_horizontally
     saved_adv = ENV["LITEBUCKET_ADVERTISE_ADDR"]
     saved_sec = ENV["LITEBUCKET_FORWARD_SECRET"]
