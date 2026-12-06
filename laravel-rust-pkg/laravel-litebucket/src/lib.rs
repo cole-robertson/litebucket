@@ -61,10 +61,11 @@ use litebucket_vfs::{DefaultVfsDefaults, S3SqliteDb, S3VfsOptions};
 
 pub use litebucket_vfs::{
     CdcCommitEvent, CloneReport, CompactGcReport, EncryptionKey, InspectReport, LtxFrameInfo,
-    ShredReport, SyncMode, VfsStats, all_open_dbs_prometheus_metrics, all_open_dbs_stats,
-    begin_shutdown_drain, catch_up_to_txid, current_write_owner_addr,
+    PullReport, ShredReport, SyncMode, VfsError, VfsStats, all_open_dbs_prometheus_metrics,
+    all_open_dbs_stats, begin_shutdown_drain, catch_up_to_txid, current_write_owner_addr,
     current_write_owner_addr_or_probe, effective_txid_for_prefix, flush_all_open_dbs, flush_prefix,
-    flush_staged_dbs, invalidate_cached_write_owner, is_draining, sanitize_tenant_id,
+    flush_staged_dbs, invalidate_cached_write_owner, is_draining, pull_sqlite_file,
+    sanitize_tenant_id, try_flush_all_open_dbs,
 };
 
 /// Common imports for 1-line LiteBucket setup (`use laravel_litebucket::prelude::*;`).
@@ -156,63 +157,42 @@ fn validate_prefix_template(raw: &str) -> Result<String, String> {
     Ok(segments.join("/"))
 }
 
-fn build_sqlx_litebucket_url(clean_prefix: &str, sync: &str, tenant_key_id: Option<&str>) -> String {
+fn build_sqlx_litebucket_url(
+    clean_prefix: &str,
+    sync: Option<&str>,
+    tenant_key_id: Option<&str>,
+) -> String {
     let encoded_prefix = percent_encode_query_value(clean_prefix);
-    // Embed LiteBucket options as RFC 3986 matrix parameters (`;k=v`) inside the path so
-    // `sqlx-sqlite` (which strictly whitelists `?mode`, `?cache`, `?immutable`, `?vfs`) parses
-    // the URL cleanly and forwards the full path + matrix parameters to `litebucket-vfs`!
-    let mut matrix = vec![
-        format!("prefix={encoded_prefix}"),
-        format!("sync={sync}"),
-        "write_lease=1".to_string(),
-        "refresh_ms=500".to_string(),
-        "disk_cache_mb=64".to_string(),
-        "compact_every=16".to_string(),
-        "retain_txids=32".to_string(),
-    ];
+    // Embed only identity/mode overrides as RFC 3986 matrix parameters (`;k=v`) inside the path
+    // so `sqlx-sqlite` (which strictly whitelists `?mode`, `?cache`, `?immutable`, `?vfs`) parses
+    // the URL cleanly, while all tuning knobs (`sync`, `write_lease`, `refresh_ms`,
+    // `disk_cache_mb`, `disk_cache_persistent`, `compact_every`, `retain_txids`, `retain_hours`,
+    // `prefetch`) resolve dynamically in `open_dynamic_uri_state()` from `LITEBUCKET_*` env vars
+    // -> `DefaultVfsDefaults` (configured via `LiteBucketBuilder`).
+    let mut matrix = vec![format!("prefix={encoded_prefix}")];
+    if let Some(s) = sync {
+        matrix.push(format!("sync={s}"));
+    }
     if let Some(tid) = tenant_key_id {
         matrix.push(format!("tenant_key_id={tid}"));
-    }
-    if let Ok(h) = std::env::var("LITEBUCKET_RETAIN_HOURS") {
-        let trimmed = h.trim();
-        if !trimmed.is_empty() && trimmed.parse::<u64>().is_ok() {
-            matrix.push(format!("retain_hours={trimmed}"));
-        }
-    }
-    // Note: `LITEBUCKET_DISK_CACHE_DIR` is read directly from the process environment by
-    // `litebucket-vfs` (URI overrides of `disk_cache_dir` are rejected by default for safety).
-    if std::env::var("LITEBUCKET_DISK_CACHE_PERSISTENT")
-        .map(|v| is_truthy_env(&v))
-        .unwrap_or(false)
-    {
-        matrix.push("disk_cache_persistent=1".to_string());
-    }
-    if let Ok(p) = std::env::var("LITEBUCKET_PREFETCH") {
-        let trimmed = p.trim();
-        if !trimmed.is_empty() {
-            matrix.push(format!("prefetch={}", percent_encode_query_value(trimmed)));
-        }
     }
     format!("sqlite://{clean_prefix};{}?mode=rwc&vfs=litebucket", matrix.join(";"))
 }
 
 /// Build a `sqlx-sqlite` / `laravel-rust`-compatible LiteBucket URL for a single database
-/// (e.g. `"central/main"` or `"app/main"`). Respects `LITEBUCKET_SYNC_MODE` (default `batched`).
+/// (e.g. `"central/main"` or `"app/main"`). Tuning knobs (`sync`, `write_lease`, `refresh_ms`,
+/// `disk_cache_mb`, `compact_every`, `retain_txids`, `retain_hours`, `prefetch`) resolve
+/// dynamically from `LITEBUCKET_*` env vars and [`LiteBucketBuilder`] defaults.
 pub fn database_url(prefix: &str) -> String {
     let clean = validate_prefix_template(prefix).expect("invalid LiteBucket prefix");
-    let sync_raw = std::env::var("LITEBUCKET_SYNC_MODE").unwrap_or_else(|_| "batched".into());
-    let sync = match sync_raw.trim().to_ascii_lowercase().as_str() {
-        "strict" => "strict",
-        _ => "batched",
-    };
-    build_sqlx_litebucket_url(&clean, sync, None)
+    build_sqlx_litebucket_url(&clean, None, None)
 }
 
 /// Build a `sqlx-sqlite` / `laravel-rust`-compatible LiteBucket URL using synchronous `SyncMode::Strict`
 /// (`RPO = 0` on every commit — ideal for central auth/organization registries and billing ledgers).
 pub fn database_url_strict(prefix: &str) -> String {
     let clean = validate_prefix_template(prefix).expect("invalid LiteBucket prefix");
-    build_sqlx_litebucket_url(&clean, "strict", None)
+    build_sqlx_litebucket_url(&clean, Some("strict"), None)
 }
 
 /// Build a drop-in LiteBucket SQLite URL template for `laravel-tenanted` (exact mirror of
@@ -235,13 +215,7 @@ pub fn tenanted_database_url(prefix_template: &str) -> String {
 pub fn tenanted_database_url_with_opts(prefix_template: &str, per_tenant_key: bool) -> String {
     let clean = validate_prefix_template(prefix_template)
         .expect("invalid LiteBucket prefix_template");
-    let sync_raw = std::env::var("LITEBUCKET_SYNC_MODE").unwrap_or_else(|_| "batched".into());
-    let sync = match sync_raw.trim().to_ascii_lowercase().as_str() {
-        "strict" => "strict",
-        "batched" | "async" => "batched",
-        _ => "batched",
-    };
-    build_sqlx_litebucket_url(&clean, sync, per_tenant_key.then_some("{tenant}"))
+    build_sqlx_litebucket_url(&clean, None, per_tenant_key.then_some("{tenant}"))
 }
 
 /// Run a synchronous `BlockingS3Client` operation safely even when called from inside a Tokio
@@ -1251,6 +1225,8 @@ pub struct LiteBucketBuilder {
     default_vfs: Option<bool>,
     write_forwarding: Option<bool>,
     write_forwarding_prefix: Option<String>,
+    write_forwarding_on_web: bool,
+    write_forwarding_registered: bool,
     install_shutdown_flush: bool,
 }
 
@@ -1281,6 +1257,10 @@ impl LiteBucketBuilder {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(64);
+        let disk_cache_persistent = std::env::var("LITEBUCKET_DISK_CACHE_PERSISTENT")
+            .ok()
+            .map(|v| is_truthy_env(&v))
+            .unwrap_or(false);
         let refresh_interval_ms = std::env::var("LITEBUCKET_REFRESH_MS")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -1289,6 +1269,23 @@ impl LiteBucketBuilder {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(16);
+        let retain_txids = std::env::var("LITEBUCKET_RETAIN_TXIDS")
+            .or_else(|_| std::env::var("S3LTX_RETAIN_TXIDS"))
+            .ok()
+            .and_then(|s| s.trim().parse().ok());
+        let retain_hours = std::env::var("LITEBUCKET_RETAIN_HOURS")
+            .or_else(|_| std::env::var("S3LTX_RETAIN_HOURS"))
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0);
+        let prefetch_full = std::env::var("LITEBUCKET_PREFETCH")
+            .ok()
+            .map(|v| v.trim().eq_ignore_ascii_case("full"))
+            .unwrap_or(false);
+        let prefetch_mb = std::env::var("LITEBUCKET_PREFETCH_MB")
+            .or_else(|_| std::env::var("S3LTX_PREFETCH_MB"))
+            .ok()
+            .and_then(|s| s.trim().parse().ok());
 
         Self {
             defaults: DefaultVfsDefaults {
@@ -1297,7 +1294,12 @@ impl LiteBucketBuilder {
                 write_lease,
                 refresh_interval_ms,
                 disk_cache_mb,
+                disk_cache_persistent,
                 compact_every_txids,
+                retain_txids,
+                retain_hours,
+                prefetch_full,
+                prefetch_mb,
             },
             default_vfs: None,
             write_forwarding: None,
@@ -1305,6 +1307,8 @@ impl LiteBucketBuilder {
                 .or_else(|_| std::env::var("S3_PREFIX"))
                 .ok()
                 .filter(|s| !s.trim().is_empty()),
+            write_forwarding_on_web: false,
+            write_forwarding_registered: false,
             install_shutdown_flush: true,
         }
     }
@@ -1327,15 +1331,50 @@ impl LiteBucketBuilder {
         self
     }
 
+    /// Persist the L2 SSD page cache across restarts on persistent volumes (default `false`).
+    pub fn disk_cache_persistent(&mut self, enabled: bool) -> &mut Self {
+        self.defaults.disk_cache_persistent = enabled;
+        self
+    }
+
     /// Set the background catch-up refresh interval in milliseconds (default `500`).
     pub fn refresh_interval_ms(&mut self, ms: u64) -> &mut Self {
         self.defaults.refresh_interval_ms = ms;
         self
     }
 
-    /// Set auto-compaction frequency in transactions (default `32`, `0` disables).
+    /// Set auto-compaction frequency in transactions (default `16`, `0` disables).
     pub fn compact_every(&mut self, txids: u64) -> &mut Self {
         self.defaults.compact_every_txids = txids;
+        self
+    }
+
+    /// Set the time-based PITR history retention window in hours (e.g. `168` for 7 days; `0`
+    /// disables time-based retention and uses only `retain_txids`).
+    pub fn retain_hours(&mut self, hours: u64) -> &mut Self {
+        self.defaults.retain_hours = hours;
+        self
+    }
+
+    /// Set the minimum number of historical LTX transactions retained across compaction GC
+    /// (default `32`).
+    pub fn retain_txids(&mut self, txids: u64) -> &mut Self {
+        self.defaults.retain_txids = Some(txids);
+        self
+    }
+
+    /// Warm the full database (up to `disk_cache_mb`) into the L2 SSD cache on startup in the
+    /// background without blocking boot.
+    pub fn prefetch_full(&mut self) -> &mut Self {
+        self.defaults.prefetch_full = true;
+        self.defaults.prefetch_mb = None;
+        self
+    }
+
+    /// Set the background L2 SSD warm-up prefetch budget in megabytes (`0` disables prefetching).
+    pub fn prefetch_mb(&mut self, mb: usize) -> &mut Self {
+        self.defaults.prefetch_full = false;
+        self.defaults.prefetch_mb = Some(mb);
         self
     }
 
@@ -1366,6 +1405,18 @@ impl LiteBucketBuilder {
         self
     }
 
+    /// Attach [`WriteForwardingMiddleware`] to the `web` middleware group (appended after session
+    /// and `laravel-tenanted` `.on_web_middleware()` / `.session()` tenant resolution) instead of
+    /// global `prepend`.
+    ///
+    /// Recommended whenever tenants are resolved inside the `web` middleware group (e.g. via
+    /// session-based org switchers) so `laravel_tenanted::current()` is already populated when
+    /// `WriteForwardingMiddleware` looks up the tenant's write-lease owner.
+    pub fn write_forwarding_on_web(&mut self) -> &mut Self {
+        self.write_forwarding_on_web = true;
+        self
+    }
+
     /// Disable installing the `SIGTERM` background flush listener (enabled by default).
     pub fn without_shutdown_flush(&mut self) -> &mut Self {
         self.install_shutdown_flush = false;
@@ -1373,11 +1424,36 @@ impl LiteBucketBuilder {
     }
 
     /// Apply this configuration onto a `laravel::foundation::ApplicationBuilder`.
-    pub fn apply(self, app: ApplicationBuilder) -> ApplicationBuilder {
+    pub fn apply(mut self, app: ApplicationBuilder) -> ApplicationBuilder {
+        let register_web_via_apply = self.write_forwarding_on_web;
+        let enable_fwd_opt = self.write_forwarding;
+        let fwd_prefix = self.write_forwarding_prefix.clone();
+        if register_web_via_apply {
+            self.write_forwarding_registered = true;
+        }
         let provider = LiteBucketServiceProvider::with_builder(self);
-        app.with_providers(move |providers| {
+        let app = app.with_providers(move |providers| {
             providers.add(provider);
-        })
+        });
+        if register_web_via_apply {
+            // Register via `with_middleware` so `WriteForwardingMiddleware` is appended to `web`
+            // AFTER all service providers (including `TenantedServiceProvider::register`'s
+            // `.on_web_middleware()` / `.session()` tenant resolver), regardless of provider order!
+            app.with_middleware(move |middleware, _config| {
+                let enable_fwd = enable_fwd_opt.unwrap_or_else(horizontal_mode_enabled);
+                if enable_fwd {
+                    let mw = match fwd_prefix {
+                        Some(p) => WriteForwardingMiddleware::for_prefix(p),
+                        None => WriteForwardingMiddleware::default(),
+                    };
+                    middleware.web(move |web| {
+                        web.append(mw);
+                    });
+                }
+            })
+        } else {
+            app
+        }
     }
 }
 
@@ -1520,17 +1596,24 @@ impl ServiceProvider for LiteBucketServiceProvider {
     }
 
     fn register(&self, app: &mut Registrar) {
-        let enable_fwd = self.builder.write_forwarding.unwrap_or_else(|| {
-            std::env::var("LITEBUCKET_ADVERTISE_ADDR")
-                .map(|v| !v.trim().is_empty())
-                .unwrap_or(false)
-        });
-        if enable_fwd {
-            let mw = match &self.builder.write_forwarding_prefix {
-                Some(p) => WriteForwardingMiddleware::for_prefix(p.clone()),
-                None => WriteForwardingMiddleware::default(),
-            };
-            app.middleware().prepend(mw);
+        if !self.builder.write_forwarding_registered {
+            let enable_fwd = self
+                .builder
+                .write_forwarding
+                .unwrap_or_else(horizontal_mode_enabled);
+            if enable_fwd {
+                let mw = match &self.builder.write_forwarding_prefix {
+                    Some(p) => WriteForwardingMiddleware::for_prefix(p.clone()),
+                    None => WriteForwardingMiddleware::default(),
+                };
+                if self.builder.write_forwarding_on_web {
+                    app.middleware().web(move |web| {
+                        web.append(mw);
+                    });
+                } else {
+                    app.middleware().prepend(mw);
+                }
+            }
         }
         app.commands()
             .add::<SqliteDoctor>()
@@ -1541,6 +1624,7 @@ impl ServiceProvider for LiteBucketServiceProvider {
             .add::<SqliteHistory>()
             .add::<SqlitePitr>()
             .add::<SqliteRestore>()
+            .add::<SqlitePull>()
             .add::<SqliteRekey>()
             .add::<SqliteClone>()
             .add::<SqliteShred>();
@@ -1607,12 +1691,69 @@ fn resolve_tenant_key_id(cli_tid: Option<String>) -> Option<String> {
         })
 }
 
+fn resolve_prefix_and_tenant(
+    cli_prefix: Option<String>,
+    cli_tenant: Option<String>,
+    cli_tid: Option<String>,
+) -> Result<(String, Option<String>), String> {
+    let clean_prefix = cli_prefix.filter(|s| !s.trim().is_empty());
+    let clean_tid = cli_tid.filter(|s| !s.trim().is_empty());
+    if let Some(raw_tenant) = cli_tenant.filter(|s| !s.trim().is_empty()) {
+        let slug = sanitize_tenant_id(&raw_tenant)?;
+        let prefix = clean_prefix.unwrap_or_else(|| format!("tenants/{slug}/main"));
+        let tid = clean_tid.or(Some(slug));
+        Ok((prefix, tid))
+    } else {
+        Ok((default_prefix(clean_prefix), resolve_tenant_key_id(clean_tid)))
+    }
+}
+
+fn resolve_compact_retention(
+    cli_retain: Option<u64>,
+    cli_retain_hours: Option<u64>,
+) -> (u64, u64) {
+    let defaults = litebucket_vfs::default_vfs_defaults();
+    let retain_txids = cli_retain
+        .or_else(|| {
+            std::env::var("LITEBUCKET_RETAIN_TXIDS")
+                .or_else(|_| std::env::var("S3LTX_RETAIN_TXIDS"))
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+        })
+        .or(defaults.retain_txids)
+        .unwrap_or(32);
+    let retain_hours = cli_retain_hours
+        .or_else(|| {
+            std::env::var("LITEBUCKET_RETAIN_HOURS")
+                .or_else(|_| std::env::var("S3LTX_RETAIN_HOURS"))
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+        })
+        .unwrap_or(defaults.retain_hours);
+    (retain_txids, retain_hours)
+}
+
+fn apply_history_limit<T>(mut frames: Vec<T>, limit: Option<usize>) -> Vec<T> {
+    if let Some(n) = limit {
+        if n == 0 {
+            frames.clear();
+        } else if frames.len() > n {
+            let drain_end = frames.len() - n;
+            frames.drain(..drain_end);
+        }
+    }
+    frames
+}
+
 /// Print live S3/R2 lease status and LiteBucket LTX chain status.
 #[derive(clap::Parser)]
 #[command(name = "sqlite:status", about = "Show LiteBucket lease and LTX chain status")]
 pub struct SqliteStatus {
     #[arg(long)]
     pub prefix: Option<String>,
+    /// Tenant slug shortcut: auto-wires `--prefix tenants/<slug>/main` and `--tenant-key-id <slug>`.
+    #[arg(long)]
+    pub tenant: Option<String>,
     #[arg(long)]
     pub lease_key: Option<String>,
     #[arg(long)]
@@ -1623,8 +1764,8 @@ pub struct SqliteStatus {
 impl SqliteStatus {
     async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
         let s3_cfg = S3Config::from_env().map_err(|e| laravel::Error::msg(e.to_string()))?;
-        let prefix = default_prefix(self.prefix);
-        let tid = resolve_tenant_key_id(self.tenant_key_id);
+        let (prefix, tid) = resolve_prefix_and_tenant(self.prefix, self.tenant, self.tenant_key_id)
+            .map_err(laravel::Error::msg)?;
         let lease_key = self
             .lease_key
             .or_else(|| std::env::var("LEASE_KEY").ok())
@@ -1660,6 +1801,9 @@ impl SqliteStatus {
 pub struct SqliteVerify {
     #[arg(long)]
     pub prefix: Option<String>,
+    /// Tenant slug shortcut: auto-wires `--prefix tenants/<slug>/main` and `--tenant-key-id <slug>`.
+    #[arg(long)]
+    pub tenant: Option<String>,
     #[arg(long)]
     pub tenant_key_id: Option<String>,
 }
@@ -1668,8 +1812,8 @@ pub struct SqliteVerify {
 impl SqliteVerify {
     async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
         let s3_cfg = S3Config::from_env().map_err(|e| laravel::Error::msg(e.to_string()))?;
-        let prefix = default_prefix(self.prefix);
-        let tid = resolve_tenant_key_id(self.tenant_key_id);
+        let (prefix, tid) = resolve_prefix_and_tenant(self.prefix, self.tenant, self.tenant_key_id)
+            .map_err(laravel::Error::msg)?;
 
         let report = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
             let mut opts = S3VfsOptions::new(&prefix);
@@ -1698,14 +1842,21 @@ impl SqliteVerify {
 }
 
 /// Compact the LiteBucket LTX history into a snapshot via monotonic CAS on `manifest.json`
-/// and garbage-collect superseded LTX/snapshot files outside `--retain`.
+/// and garbage-collect superseded LTX/snapshot files outside `--retain` / `--retain-hours`.
 #[derive(clap::Parser)]
 #[command(name = "sqlite:compact", about = "Compact LTX history into snapshot chunks and GC old frames")]
 pub struct SqliteCompact {
     #[arg(long)]
     pub prefix: Option<String>,
-    #[arg(long, default_value_t = 32)]
-    pub retain: u64,
+    /// Tenant slug shortcut: auto-wires `--prefix tenants/<slug>/main` and `--tenant-key-id <slug>`.
+    #[arg(long)]
+    pub tenant: Option<String>,
+    /// Minimum historical LTX transactions to retain (defaults to `LITEBUCKET_RETAIN_TXIDS` / builder / 32).
+    #[arg(long)]
+    pub retain: Option<u64>,
+    /// Minimum PITR retention window in hours (defaults to `LITEBUCKET_RETAIN_HOURS` / builder / 0).
+    #[arg(long)]
+    pub retain_hours: Option<u64>,
     #[arg(long)]
     pub tenant_key_id: Option<String>,
 }
@@ -1714,13 +1865,14 @@ pub struct SqliteCompact {
 impl SqliteCompact {
     async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
         let s3_cfg = S3Config::from_env().map_err(|e| laravel::Error::msg(e.to_string()))?;
-        let prefix = default_prefix(self.prefix);
-        let retain = self.retain;
-        let tid = resolve_tenant_key_id(self.tenant_key_id);
+        let (prefix, tid) = resolve_prefix_and_tenant(self.prefix, self.tenant, self.tenant_key_id)
+            .map_err(laravel::Error::msg)?;
+        let (retain_txids, retain_hours) = resolve_compact_retention(self.retain, self.retain_hours);
 
         let report = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
             let mut opts = S3VfsOptions::new(&prefix);
-            opts.retain_txids = retain;
+            opts.retain_txids = retain_txids;
+            opts.retain_duration_secs = retain_hours.saturating_mul(3_600);
             opts.tenant_key_id = tid;
             let db = S3SqliteDb::open(s3_cfg, opts).map_err(|e| e.to_string())?;
             let r = db.compact_and_gc().map_err(|e| e.to_string())?;
@@ -1741,9 +1893,12 @@ impl SqliteCompact {
 pub struct SqlitePitr {
     #[arg(long)]
     pub prefix: Option<String>,
+    /// Tenant slug shortcut: auto-wires `--prefix tenants/<slug>/main` and `--tenant-key-id <slug>`.
+    #[arg(long)]
+    pub tenant: Option<String>,
     #[arg(long)]
     pub txid: Option<u64>,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub at: Option<String>,
     #[arg(long)]
     pub tenant_key_id: Option<String>,
@@ -1755,10 +1910,10 @@ pub struct SqlitePitr {
 impl SqlitePitr {
     async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
         let s3_cfg = S3Config::from_env().map_err(|e| laravel::Error::msg(e.to_string()))?;
-        let prefix = default_prefix(self.prefix);
+        let (prefix, tid) = resolve_prefix_and_tenant(self.prefix, self.tenant, self.tenant_key_id)
+            .map_err(laravel::Error::msg)?;
         let txid_opt = self.txid;
         let at_opt = self.at;
-        let tid = resolve_tenant_key_id(self.tenant_key_id);
         let sql = self.sql;
 
         let res = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
@@ -1773,7 +1928,7 @@ impl SqlitePitr {
                         .ok_or_else(|| format!("no transaction found at or before {at:?}"))?
                         .txid
                 }
-                (None, None) => return Err("provide either --txid <N> or --at <timestamp|10m ago>".into()),
+                (None, None) => return Err("provide either --txid <N> or --at <timestamp|-10m>".into()),
             };
             let mut opts = S3VfsOptions::new(&prefix);
             opts.pin_txid = Some(resolved_txid);
@@ -1821,9 +1976,12 @@ impl SqlitePitr {
 pub struct SqliteRestore {
     #[arg(long)]
     pub prefix: Option<String>,
+    /// Tenant slug shortcut: auto-wires `--prefix tenants/<slug>/main` and `--tenant-key-id <slug>`.
+    #[arg(long)]
+    pub tenant: Option<String>,
     #[arg(long)]
     pub txid: Option<u64>,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub at: Option<String>,
     #[arg(long)]
     pub tenant_key_id: Option<String>,
@@ -1833,10 +1991,10 @@ pub struct SqliteRestore {
 impl SqliteRestore {
     async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
         let s3_cfg = S3Config::from_env().map_err(|e| laravel::Error::msg(e.to_string()))?;
-        let prefix = default_prefix(self.prefix);
+        let (prefix, tid) = resolve_prefix_and_tenant(self.prefix, self.tenant, self.tenant_key_id)
+            .map_err(laravel::Error::msg)?;
         let txid_opt = self.txid;
         let at_opt = self.at;
-        let tid = resolve_tenant_key_id(self.tenant_key_id);
 
         let rep = tokio::task::spawn_blocking(move || -> Result<_, String> {
             let store: Arc<dyn BlockingObjectStore> =
@@ -1850,7 +2008,7 @@ impl SqliteRestore {
                         .ok_or_else(|| format!("no transaction found at or before {at:?}"))?
                         .txid
                 }
-                (None, None) => return Err("provide either --txid <N> or --at <timestamp|10m ago>".into()),
+                (None, None) => return Err("provide either --txid <N> or --at <timestamp|-10m>".into()),
             };
             let base_key = EncryptionKey::from_env()?;
             let key = match (base_key, tid) {
@@ -1869,12 +2027,87 @@ impl SqliteRestore {
     }
 }
 
+/// `sqlite:pull` — materialize a LiteBucket S3/R2 database (live head or historical `--txid`/`--at`
+/// PITR snapshot) to a local `.sqlite3` file and verify `PRAGMA integrity_check == ok`.
+#[derive(clap::Parser)]
+#[command(name = "sqlite:pull", about = "Download a LiteBucket S3/R2 database to a local .sqlite3 file")]
+pub struct SqlitePull {
+    #[arg(long)]
+    pub prefix: Option<String>,
+    /// Tenant slug shortcut: auto-wires `--prefix tenants/<slug>/main` and `--tenant-key-id <slug>`.
+    #[arg(long)]
+    pub tenant: Option<String>,
+    #[arg(short = 'o', long, default_value = "pulled.sqlite3")]
+    pub out: std::path::PathBuf,
+    #[arg(long)]
+    pub txid: Option<u64>,
+    #[arg(long, allow_hyphen_values = true)]
+    pub at: Option<String>,
+    #[arg(long)]
+    pub tenant_key_id: Option<String>,
+}
+
+#[laravel::console::command]
+impl SqlitePull {
+    async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
+        let s3_cfg = S3Config::from_env().map_err(|e| laravel::Error::msg(e.to_string()))?;
+        let (prefix, tid) = resolve_prefix_and_tenant(self.prefix, self.tenant, self.tenant_key_id)
+            .map_err(laravel::Error::msg)?;
+        let out_path = self.out;
+        let txid_opt = self.txid;
+        let at_opt = self.at;
+
+        let rep = tokio::task::spawn_blocking(move || -> Result<PullReport, String> {
+            let store: Arc<dyn BlockingObjectStore> =
+                Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
+            let pin_txid = match (txid_opt, at_opt) {
+                (Some(t), _) => Some(t),
+                (None, Some(at)) => {
+                    let ts_ms = litebucket_vfs::parse_pitr_timestamp(&at, FencedLease::now_ms())?;
+                    let frame = litebucket_vfs::resolve_txid_at_timestamp_with_store(
+                        Arc::clone(&store),
+                        &prefix,
+                        ts_ms,
+                    )
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("no transaction found at or before {at:?}"))?;
+                    Some(frame.txid)
+                }
+                (None, None) => None,
+            };
+            let base_key = EncryptionKey::from_env()?;
+            let key = match (base_key, tid) {
+                (Some(k), Some(t)) => Some(k.derive_for_tenant(&t)?),
+                (Some(k), None) => Some(k),
+                (None, _) => None,
+            };
+            litebucket_vfs::pull_sqlite_file_with_store_opts(
+                store,
+                &prefix,
+                &out_path,
+                pin_txid,
+                key,
+            )
+            .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| laravel::Error::msg(e.to_string()))?
+        .map_err(laravel::Error::msg)?;
+
+        console.line(serde_json::to_string_pretty(&rep).unwrap_or_default());
+        Ok(if rep.integrity_check == "ok" { 0 } else { 1 })
+    }
+}
+
 /// `sqlite:rekey` — zero-downtime AES-256-GCM key rotation (`LITEBUCKET_PREVIOUS_ENCRYPTION_KEY` -> `LITEBUCKET_ENCRYPTION_KEY`).
 #[derive(clap::Parser)]
 #[command(name = "sqlite:rekey", about = "Zero-downtime AES-256-GCM key rotation for a LiteBucket prefix")]
 pub struct SqliteRekey {
     #[arg(long)]
     pub prefix: Option<String>,
+    /// Tenant slug shortcut: auto-wires `--prefix tenants/<slug>/main` and `--tenant-key-id <slug>`.
+    #[arg(long)]
+    pub tenant: Option<String>,
     #[arg(long)]
     pub tenant_key_id: Option<String>,
 }
@@ -1883,8 +2116,8 @@ pub struct SqliteRekey {
 impl SqliteRekey {
     async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
         let s3_cfg = S3Config::from_env().map_err(|e| laravel::Error::msg(e.to_string()))?;
-        let prefix = default_prefix(self.prefix);
-        let tid = resolve_tenant_key_id(self.tenant_key_id);
+        let (prefix, tid) = resolve_prefix_and_tenant(self.prefix, self.tenant, self.tenant_key_id)
+            .map_err(laravel::Error::msg)?;
         let new_raw = std::env::var("LITEBUCKET_ENCRYPTION_KEY")
             .or_else(|_| std::env::var("S3LTX_ENCRYPTION_KEY"))
             .map_err(|_| laravel::Error::msg("LITEBUCKET_ENCRYPTION_KEY must be set"))?;
@@ -1928,19 +2161,28 @@ impl SqliteRekey {
 pub struct SqliteHistory {
     #[arg(long)]
     pub prefix: Option<String>,
+    /// Tenant slug shortcut: auto-wires `--prefix tenants/<slug>/main`.
+    #[arg(long)]
+    pub tenant: Option<String>,
+    /// Show only the most recent N history entries.
+    #[arg(long)]
+    pub limit: Option<usize>,
 }
 
 #[laravel::console::command]
 impl SqliteHistory {
     async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
         let s3_cfg = S3Config::from_env().map_err(|e| laravel::Error::msg(e.to_string()))?;
-        let prefix = default_prefix(self.prefix);
+        let (prefix, _) =
+            resolve_prefix_and_tenant(self.prefix, self.tenant, None).map_err(laravel::Error::msg)?;
+        let limit = self.limit;
         let frames = tokio::task::spawn_blocking(move || {
             litebucket_vfs::list_ltx_history(s3_cfg, &prefix).map_err(|e| e.to_string())
         })
         .await
         .map_err(|e| laravel::Error::msg(e.to_string()))?
         .map_err(laravel::Error::msg)?;
+        let frames = apply_history_limit(frames, limit);
         console.line(serde_json::to_string_pretty(&frames).unwrap_or_default());
         Ok(0)
     }
@@ -1952,13 +2194,17 @@ impl SqliteHistory {
 pub struct SqliteInspect {
     #[arg(long)]
     pub prefix: Option<String>,
+    /// Tenant slug shortcut: auto-wires `--prefix tenants/<slug>/main`.
+    #[arg(long)]
+    pub tenant: Option<String>,
 }
 
 #[laravel::console::command]
 impl SqliteInspect {
     async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
         let s3_cfg = S3Config::from_env().map_err(|e| laravel::Error::msg(e.to_string()))?;
-        let prefix = default_prefix(self.prefix);
+        let (prefix, _) =
+            resolve_prefix_and_tenant(self.prefix, self.tenant, None).map_err(laravel::Error::msg)?;
         let rep = tokio::task::spawn_blocking(move || -> Result<_, String> {
             let store: Arc<dyn BlockingObjectStore> =
                 Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
@@ -1995,7 +2241,7 @@ impl SqliteClone {
         let from = self.from;
         let to = self.to;
         let redact = self.redact;
-        let tid = self.tenant_key_id;
+        let tid = resolve_tenant_key_id(self.tenant_key_id);
         let force = self.force;
         let rep = tokio::task::spawn_blocking(move || -> Result<_, String> {
             let store: Arc<dyn BlockingObjectStore> =
@@ -2029,12 +2275,15 @@ impl SqliteClone {
     }
 }
 
-/// `sqlite:shred` — permanently delete every S3/R2 object under `--prefix` (GDPR offboarding).
+/// `sqlite:shred` — permanently delete every S3/R2 object under `--prefix` or `--tenant` (GDPR offboarding).
 #[derive(clap::Parser)]
 #[command(name = "sqlite:shred", about = "Permanently shred a LiteBucket S3/R2 prefix (GDPR offboarding)")]
 pub struct SqliteShred {
     #[arg(long)]
-    pub prefix: String,
+    pub prefix: Option<String>,
+    /// Tenant slug shortcut: auto-wires `--prefix tenants/<slug>/main`.
+    #[arg(long)]
+    pub tenant: Option<String>,
     #[arg(long)]
     pub yes: bool,
 }
@@ -2045,8 +2294,17 @@ impl SqliteShred {
         if !self.yes {
             return Err(laravel::Error::msg("refusing to shred prefix without --yes"));
         }
+        let prefix = if let Some(p) = self.prefix.filter(|s| !s.trim().is_empty()) {
+            p
+        } else if let Some(t) = self.tenant.filter(|s| !s.trim().is_empty()) {
+            let slug = sanitize_tenant_id(&t).map_err(laravel::Error::msg)?;
+            format!("tenants/{slug}/main")
+        } else {
+            return Err(laravel::Error::msg(
+                "provide either --prefix <prefix> or --tenant <slug>",
+            ));
+        };
         let s3_cfg = S3Config::from_env().map_err(|e| laravel::Error::msg(e.to_string()))?;
-        let prefix = self.prefix;
         let rep = tokio::task::spawn_blocking(move || -> Result<_, String> {
             let store: Arc<dyn BlockingObjectStore> =
                 Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
@@ -2181,22 +2439,54 @@ mod tests {
         let tpl = tenanted_database_url("tenants/{tenant}/main");
         let cfg = laravel_tenanted::TenantConfig::new(tpl);
         let rendered = cfg.render_url("Acme_01").unwrap();
-        assert!(rendered.starts_with("sqlite://tenants/acme_01/main;"));
-        assert!(rendered.ends_with("?mode=rwc&vfs=litebucket"));
-        assert!(rendered.contains("prefix=tenants/acme_01/main"));
-        assert!(rendered.contains("tenant_key_id=acme_01"));
-        assert!(rendered.contains("write_lease=1"));
+        assert_eq!(
+            rendered,
+            "sqlite://tenants/acme_01/main;prefix=tenants/acme_01/main;tenant_key_id=acme_01?mode=rwc&vfs=litebucket"
+        );
+        // Must NOT hardcode tuning knobs so LITEBUCKET_* env vars and LiteBucketBuilder defaults work!
+        for forbidden in [
+            "write_lease=",
+            "refresh_ms=",
+            "disk_cache_mb=",
+            "compact_every=",
+            "retain_txids=",
+            "retain_hours=",
+            "disk_cache_persistent=",
+            "prefetch=",
+            "sync=",
+        ] {
+            assert!(
+                !rendered.contains(forbidden),
+                "URL must not hardcode {forbidden}: {rendered}"
+            );
+        }
 
         // Must parse cleanly through real `sqlx-sqlite` (`SqliteConnectOptions::from_str`)!
         let parsed = laravel::db::sqlx::sqlite::SqliteConnectOptions::from_str(&rendered)
             .expect("tenanted_database_url must be valid sqlx-sqlite URL");
         assert!(parsed.get_filename().to_string_lossy().contains("tenant_key_id=acme_01"));
 
+        let app_db = database_url("app/main");
+        assert_eq!(
+            app_db,
+            "sqlite://app/main;prefix=app/main?mode=rwc&vfs=litebucket"
+        );
+        laravel::db::sqlx::sqlite::SqliteConnectOptions::from_str(&app_db)
+            .expect("database_url must be valid sqlx-sqlite URL");
+
         let central = database_url_strict("central/main");
-        assert!(central.ends_with("?mode=rwc&vfs=litebucket"));
-        assert!(central.contains("sync=strict"));
+        assert_eq!(
+            central,
+            "sqlite://central/main;prefix=central/main;sync=strict?mode=rwc&vfs=litebucket"
+        );
         laravel::db::sqlx::sqlite::SqliteConnectOptions::from_str(&central)
             .expect("database_url_strict must be valid sqlx-sqlite URL");
+
+        let no_key = tenanted_database_url_with_opts("tenants/{tenant}/main", false);
+        assert_eq!(
+            no_key,
+            "sqlite://tenants/{tenant}/main;prefix=tenants/{tenant}/main?mode=rwc&vfs=litebucket"
+        );
 
         assert!(cfg.render_url("../evil").is_err());
         assert!(validate_prefix_template("tenants/../evil").is_err());
@@ -2229,13 +2519,227 @@ mod tests {
         let mut b = LiteBucketBuilder::from_env();
         b.sync_mode(SyncMode::Strict)
             .disk_cache_mb(128)
+            .disk_cache_persistent(true)
             .write_lease(true)
             .compact_every(16)
-            .write_forwarding_prefix("prod/main");
+            .retain_hours(168)
+            .retain_txids(64)
+            .prefetch_full()
+            .write_forwarding_prefix("prod/main")
+            .write_forwarding_on_web();
         assert_eq!(b.defaults.sync_mode, Some(SyncMode::Strict));
         assert_eq!(b.defaults.disk_cache_mb, 128);
+        assert!(b.defaults.disk_cache_persistent);
         assert_eq!(b.defaults.compact_every_txids, 16);
+        assert_eq!(b.defaults.retain_hours, 168);
+        assert_eq!(b.defaults.retain_txids, Some(64));
+        assert!(b.defaults.prefetch_full);
+        assert_eq!(b.defaults.prefetch_mb, None);
         assert_eq!(b.write_forwarding_prefix.as_deref(), Some("prod/main"));
+        assert!(b.write_forwarding_on_web);
+
+        b.prefetch_mb(24);
+        assert!(!b.defaults.prefetch_full);
+        assert_eq!(b.defaults.prefetch_mb, Some(24));
+    }
+
+    #[test]
+    fn artisan_cli_tenant_shortcut_pitr_hyphens_limit_compact_and_pull() {
+        use clap::Parser;
+
+        // 1. `--tenant` auto-wires prefix + tenant_key_id and rejects traversal.
+        let (p, tid) = resolve_prefix_and_tenant(None, Some("Acme_Corp".into()), None).unwrap();
+        assert_eq!(p, "tenants/acme_corp/main");
+        assert_eq!(tid.as_deref(), Some("acme_corp"));
+
+        // Explicit --prefix / --tenant-key-id override tenant defaults cleanly.
+        let (p2, tid2) = resolve_prefix_and_tenant(
+            Some("orgs/acme_corp/db".into()),
+            Some("acme_corp".into()),
+            Some("custom-key".into()),
+        )
+        .unwrap();
+        assert_eq!(p2, "orgs/acme_corp/db");
+        assert_eq!(tid2.as_deref(), Some("custom-key"));
+
+        assert!(resolve_prefix_and_tenant(None, Some("../escape".into()), None).is_err());
+
+        // 2. `sqlite:compact` parses `--retain-hours`, `--retain`, `--tenant`.
+        let compact = SqliteCompact::try_parse_from([
+            "sqlite:compact",
+            "--tenant",
+            "acme",
+            "--retain",
+            "64",
+            "--retain-hours",
+            "168",
+        ])
+        .unwrap();
+        assert_eq!(compact.tenant.as_deref(), Some("acme"));
+        assert_eq!(compact.retain, Some(64));
+        assert_eq!(compact.retain_hours, Some(168));
+        assert_eq!(resolve_compact_retention(Some(64), Some(168)), (64, 168));
+        assert_eq!(resolve_compact_retention(Some(0), Some(0)), (0, 0));
+
+        // 3. `sqlite:pitr` & `sqlite:restore` accept negative relative durations (`--at -5m`, `--at -2h`).
+        let pitr = SqlitePitr::try_parse_from([
+            "sqlite:pitr",
+            "--tenant",
+            "acme",
+            "--at",
+            "-5m",
+            "--sql",
+            "SELECT 1",
+        ])
+        .unwrap();
+        assert_eq!(pitr.tenant.as_deref(), Some("acme"));
+        assert_eq!(pitr.at.as_deref(), Some("-5m"));
+
+        let restore = SqliteRestore::try_parse_from([
+            "sqlite:restore",
+            "--tenant",
+            "acme",
+            "--at",
+            "-2h",
+        ])
+        .unwrap();
+        assert_eq!(restore.tenant.as_deref(), Some("acme"));
+        assert_eq!(restore.at.as_deref(), Some("-2h"));
+
+        // 4. `sqlite:history` supports `--tenant` and `--limit`.
+        let history = SqliteHistory::try_parse_from([
+            "sqlite:history",
+            "--tenant",
+            "acme",
+            "--limit",
+            "10",
+        ])
+        .unwrap();
+        assert_eq!(history.tenant.as_deref(), Some("acme"));
+        assert_eq!(history.limit, Some(10));
+        assert_eq!(apply_history_limit(vec![1, 2, 3, 4, 5], Some(2)), vec![4, 5]);
+        assert_eq!(apply_history_limit(vec![1, 2, 3], Some(10)), vec![1, 2, 3]);
+        assert_eq!(apply_history_limit(vec![1, 2, 3], Some(0)), Vec::<i32>::new());
+        assert_eq!(apply_history_limit(vec![1, 2, 3], None), vec![1, 2, 3]);
+
+        // 5. `sqlite:pull` supports `--tenant`, `--at -1d`, `-o /tmp/out.sqlite3`.
+        let pull = SqlitePull::try_parse_from([
+            "sqlite:pull",
+            "--tenant",
+            "acme",
+            "--at",
+            "-1d",
+            "-o",
+            "/tmp/out.sqlite3",
+        ])
+        .unwrap();
+        assert_eq!(pull.tenant.as_deref(), Some("acme"));
+        assert_eq!(pull.at.as_deref(), Some("-1d"));
+        assert_eq!(pull.out, std::path::PathBuf::from("/tmp/out.sqlite3"));
+
+        // 6. `sqlite:shred` supports `--tenant acme --yes`.
+        let shred = SqliteShred::try_parse_from([
+            "sqlite:shred",
+            "--tenant",
+            "acme",
+            "--yes",
+        ])
+        .unwrap();
+        assert_eq!(shred.tenant.as_deref(), Some("acme"));
+        assert!(shred.prefix.is_none());
+        assert!(shred.yes);
+    }
+
+    #[test]
+    fn compact_retention_falls_back_to_env_and_builder_defaults() {
+        const KEYS: &[&str] = &[
+            "LITEBUCKET_RETAIN_HOURS",
+            "S3LTX_RETAIN_HOURS",
+            "LITEBUCKET_RETAIN_TXIDS",
+            "S3LTX_RETAIN_TXIDS",
+        ];
+        struct Restore(Vec<(&'static str, Option<String>)>, DefaultVfsDefaults);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (k, v) in &self.0 {
+                    unsafe {
+                        match v {
+                            Some(val) => std::env::set_var(k, val),
+                            None => std::env::remove_var(k),
+                        }
+                    }
+                }
+                litebucket_vfs::register_uri_vfs_with_defaults(self.1);
+            }
+        }
+        let saved: Vec<_> = KEYS.iter().map(|&k| (k, std::env::var(k).ok())).collect();
+        let prev_defaults = litebucket_vfs::default_vfs_defaults();
+        let _guard = Restore(saved, prev_defaults);
+        for &k in KEYS {
+            unsafe {
+                std::env::remove_var(k);
+            }
+        }
+
+        // Builder defaults take effect when CLI & env are unset.
+        litebucket_vfs::register_uri_vfs_with_defaults(DefaultVfsDefaults {
+            retain_hours: 168,
+            retain_txids: Some(48),
+            ..DefaultVfsDefaults::default()
+        });
+        assert_eq!(resolve_compact_retention(None, None), (48, 168));
+
+        // Env vars override builder defaults.
+        unsafe {
+            std::env::set_var("LITEBUCKET_RETAIN_HOURS", "72");
+            std::env::set_var("LITEBUCKET_RETAIN_TXIDS", "20");
+        }
+        assert_eq!(resolve_compact_retention(None, None), (20, 72));
+
+        // Explicit CLI flags override env vars (including 0).
+        assert_eq!(resolve_compact_retention(Some(12), Some(0)), (12, 0));
+    }
+
+    #[cfg(feature = "tenanted")]
+    #[test]
+    fn write_forwarding_on_web_runs_after_tenancy_session_middleware() {
+        use laravel_tenanted::WithTenancy;
+        use std::sync::Mutex;
+
+        // 1. Register LiteBucket BEFORE tenancy (the documented order) — `write_forwarding_on_web()`
+        //    must still land AFTER `ResolveTenantMiddleware` in the `web` middleware group!
+        let captured_web: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_web_clone = Arc::clone(&captured_web);
+        let _app = laravel::Application::configure()
+            .with_litebucket_using(|b| {
+                b.default_vfs(false)
+                    .without_shutdown_flush()
+                    .write_forwarding(true)
+                    .write_forwarding_on_web();
+            })
+            .with_tenancy_using(|t| {
+                t.session("active_org");
+            })
+            .with_middleware(move |middleware, _| {
+                middleware.web(|web| {
+                    *captured_web_clone.lock().unwrap() = web.names().collect();
+                });
+            })
+            .create();
+
+        let names = captured_web.lock().unwrap();
+        let tenant_pos = names
+            .iter()
+            .position(|n| n.contains("ResolveTenantMiddleware"))
+            .expect("ResolveTenantMiddleware should be in web group");
+        let fwd_pos = names
+            .iter()
+            .position(|n| n.contains("WriteForwardingMiddleware"))
+            .expect("WriteForwardingMiddleware should be in web group");
+        assert!(
+            tenant_pos < fwd_pos,
+            "WriteForwardingMiddleware must run AFTER ResolveTenantMiddleware in web group: {names:?}"
+        );
     }
 
     #[cfg(feature = "tenanted")]

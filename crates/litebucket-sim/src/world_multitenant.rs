@@ -129,13 +129,11 @@ pub fn run_multitenant_world(
     }
     s3.set_faults(saved_faults);
 
-    let mut nodes = vec![
-        TenantLruNode::new("web-0", false, 2),
+    let mut nodes = [TenantLruNode::new("web-0", false, 2),
         TenantLruNode::new("web-1", false, 2),
         TenantLruNode::new("web-2", false, 2),
         TenantLruNode::new("worker-0", true, 2),
-        TenantLruNode::new("worker-1", true, 2),
-    ];
+        TenantLruNode::new("worker-1", true, 2)];
 
     let mut acked_events: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut pending_queue: VecDeque<(String, String)> = VecDeque::new();
@@ -269,8 +267,8 @@ pub fn run_multitenant_world(
                 let to = (from % 4) + 1;
                 let amt = rng.gen_range_i64(1, 40);
                 let wid = nodes[idx].id.clone();
-                if let Ok(db) = nodes[idx].get_or_open(&s3, tenant, vfs_mutants) {
-                    if db.catch_up().is_ok() {
+                if let Ok(db) = nodes[idx].get_or_open(&s3, tenant, vfs_mutants)
+                    && db.catch_up().is_ok() {
                         let ok = (|| -> rusqlite::Result<bool> {
                             db.conn().execute_batch("BEGIN IMMEDIATE")?;
                             let bal: i64 = db.conn().query_row(
@@ -294,7 +292,6 @@ pub fn run_multitenant_world(
                             let _ = db.conn().execute_batch("ROLLBACK");
                         }
                     }
-                }
             }
             // 55..75: Enqueue Flex Worker job in tenant DB
             55..=74 => {
@@ -386,13 +383,12 @@ pub fn run_multitenant_world(
                 }
                 // Zero lost acknowledged events
                 let mut present = BTreeSet::new();
-                if let Ok(mut stmt) = oracle.conn().prepare("SELECT tag FROM events") {
-                    if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                if let Ok(mut stmt) = oracle.conn().prepare("SELECT tag FROM events")
+                    && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
                         for tag in rows.flatten() {
                             present.insert(tag);
                         }
                     }
-                }
                 if let Some(expected) = acked_events.get(t) {
                     for tag in expected {
                         if !present.contains(tag) {

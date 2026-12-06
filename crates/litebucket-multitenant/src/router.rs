@@ -137,12 +137,12 @@ impl TenantDbRouter {
 
         while g.handles.len() > self.max_open_tenants {
             if let Some((cand, cand_stamp)) = g.lru.pop_front() {
-                if let Some((_, cur_stamp)) = g.handles.get(&cand) {
-                    if *cur_stamp == cand_stamp {
-                        g.handles.remove(&cand);
-                        g.evictions += 1;
-                        debug!(tenant = %cand, "evicted idle tenant DB handle from ephemeral LRU");
-                    }
+                if let Some((_, cur_stamp)) = g.handles.get(&cand)
+                    && *cur_stamp == cand_stamp
+                {
+                    g.handles.remove(&cand);
+                    g.evictions += 1;
+                    debug!(tenant = %cand, "evicted idle tenant DB handle from ephemeral LRU");
                 }
             } else {
                 break;
