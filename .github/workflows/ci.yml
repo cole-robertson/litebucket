@@ -5,20 +5,48 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   test-core:
+    name: Core Crates, Torture Tests, Clippy & Docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy (-D warnings)
+        run: cargo clippy -p litebucket-cas -p litebucket-vfs -p litebucket-ext --all-targets -- -D warnings
+      - name: Unit & write-forwarding tests
+        run: cargo test -p litebucket-cas -p litebucket-vfs --lib -p litebucket-handoff -p litebucket
+      - name: Integration, torture, roadmap & shutdown drain tests
+        run: cargo test -p litebucket-vfs --test shutdown_drain --test edge_case_torture --test roadmap_features
+      - name: Rustdoc (-D warnings)
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+
+  test-dst-mutants:
+    name: 6-World DST (300 seeds) & 13 Mutants
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test -p litebucket-cas -p litebucket-vfs --lib -p litebucket-handoff -p litebucket
-      - run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+      - name: Build litebucket-sim (release)
+        run: cargo build --release -p litebucket-sim
+      - name: Run 6-world deterministic simulation (300 seeds)
+        run: ./target/release/litebucket-sim run --world all
+      - name: Verify 13/13 fault-injection mutants killed
+        run: ./target/release/litebucket-sim mutate --seeds 5
 
   test-laravel-rust:
+    name: laravel-litebucket Tests, Clippy & Docs
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -26,8 +54,62 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: laravel-rust-pkg
-      - run: cargo test -p laravel-litebucket
-      - run: RUSTDOCFLAGS="-D warnings" cargo doc -p laravel-litebucket --no-deps
+      - name: Clippy (-D warnings)
+        run: cargo clippy -p laravel-litebucket --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test -p laravel-litebucket
+      - name: Rustdoc (-D warnings)
+        run: RUSTDOCFLAGS="-D warnings" cargo doc -p laravel-litebucket --no-deps
+
+  test-ruby-multireplica-s3:
+    name: Ruby Gem & Live 2-Replica RustFS S3 Proof
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+      - name: Install Ruby test dependencies
+        run: gem install sqlite3 minitest webrick --no-document
+      - name: Build release liblitebucket.so
+        run: cargo build --release -p litebucket-ext
+      - name: Run Ruby gem unit tests & gemspec check
+        working-directory: ruby/litebucket
+        run: |
+          ruby -Ilib test/test_litebucket.rb
+          gem build litebucket.gemspec -o /tmp/litebucket-ci.gem
+      - name: Start RustFS S3 container
+        run: |
+          docker run -d --name ci-rustfs -p 127.0.0.1:8989:9000 \
+            -e RUSTFS_ACCESS_KEY=lsadmin \
+            -e RUSTFS_SECRET_KEY=lsadminsecret \
+            rustfs/rustfs:latest
+          for i in $(seq 1 40); do
+            if curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8989 | grep -qE '200|403|404'; then
+              echo "RustFS ready on attempt $i"
+              exit 0
+            fi
+            sleep 0.25
+          done
+          docker logs ci-rustfs || true
+          exit 1
+      - name: Run live 2-process multi-replica RYW, cold-probe & failover proof
+        working-directory: ruby/litebucket
+        env:
+          AWS_ENDPOINT_URL: http://127.0.0.1:8989
+          AWS_REGION: us-east-1
+          AWS_ACCESS_KEY_ID: lsadmin
+          AWS_SECRET_ACCESS_KEY: lsadminsecret
+          AWS_USE_PATH_STYLE_ENDPOINT: "true"
+          LITEBUCKET_BUCKET: litebucket-ci
+        run: ruby -Ilib test/test_multireplica_s3.rb
+      - name: Stop RustFS container
+        if: always()
+        run: docker rm -f ci-rustfs >/dev/null 2>&1 || true

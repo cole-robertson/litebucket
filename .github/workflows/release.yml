@@ -1,0 +1,208 @@
+name: Release (Crates, RubyGems & Prebuilt CLI)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional existing GitHub Release tag (e.g. v0.2.10) to attach prebuilt CLI tarballs & gems to"
+        required: false
+        default: ""
+      publish_crates:
+        description: "Publish any unpublished crate versions to crates.io"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-artifacts:
+    name: Build CLI & Native Gem (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: x86_64-linux
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            lib_name: liblitebucket.so
+          - platform: aarch64-linux
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            lib_name: liblitebucket.so
+          - platform: arm64-darwin
+            os: macos-15
+            target: aarch64-apple-darwin
+            lib_name: liblitebucket.dylib
+          - platform: x86_64-darwin
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+            lib_name: liblitebucket.dylib
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build lean stripped LTO CLI & liblitebucket
+        run: cargo build --profile dist -p litebucket -p litebucket-ext --target ${{ matrix.target }}
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+      - name: Package CLI tarball, SHA-256 & platform Ruby gem (${{ matrix.platform }})
+        run: |
+          mkdir -p dist-out/pkg
+          cp "target/${{ matrix.target }}/dist/litebucket" dist-out/pkg/litebucket
+          cp "target/${{ matrix.target }}/dist/${{ matrix.lib_name }}" "dist-out/pkg/${{ matrix.lib_name }}"
+          chmod +x dist-out/pkg/litebucket
+          tar -czf "dist-out/litebucket-${{ matrix.platform }}.tar.gz" -C dist-out/pkg litebucket "${{ matrix.lib_name }}"
+          (
+            cd dist-out
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "litebucket-${{ matrix.platform }}.tar.gz" > "litebucket-${{ matrix.platform }}.tar.gz.sha256"
+            else
+              shasum -a 256 "litebucket-${{ matrix.platform }}.tar.gz" > "litebucket-${{ matrix.platform }}.tar.gz.sha256"
+            fi
+          )
+          rm -rf dist-out/pkg
+
+          mkdir -p "ruby/litebucket/lib/litebucket/native/${{ matrix.platform }}"
+          cp "target/${{ matrix.target }}/dist/${{ matrix.lib_name }}" "ruby/litebucket/lib/litebucket/native/${{ matrix.platform }}/"
+          (
+            cd ruby/litebucket
+            LITEBUCKET_PLATFORM="${{ matrix.platform }}" gem build litebucket.gemspec
+            mv ./*.gem ../../dist-out/
+          )
+          ls -lh dist-out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: dist-out/*
+
+  publish-release:
+    name: Publish RubyGems & GitHub Release
+    needs: build-artifacts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist-all
+          merge-multiple: true
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+      - name: Build pure-Ruby fallback gem
+        run: |
+          (
+            cd ruby/litebucket
+            gem build litebucket.gemspec
+            mv ./*.gem ../../dist-all/
+          )
+          ls -lh dist-all/
+      - name: Idempotently push unpublished RubyGems to RubyGems.org
+        env:
+          GEM_HOST_API_KEY: ${{ secrets.RUBYGEMS_API_KEY }}
+        run: |
+          if [ -z "$GEM_HOST_API_KEY" ]; then
+            echo "RUBYGEMS_API_KEY secret not set — skipping RubyGems push."
+            exit 0
+          fi
+          ruby -rjson -rnet/http -rrubygems/package -e '
+            uri = URI("https://rubygems.org/api/v1/versions/litebucket.json")
+            res = Net::HTTP.get_response(uri)
+            existing = if res.code == "200"
+                         JSON.parse(res.body).map { |v| [v["number"], v["platform"]] }
+                       else
+                         []
+                       end
+            Dir.glob("dist-all/*.gem").sort.each do |path|
+              spec = Gem::Package.new(path).spec
+              key = [spec.version.to_s, spec.platform.to_s]
+              if existing.include?(key)
+                puts "Skipping already-published gem: litebucket #{key.join(" ")}"
+                next
+              end
+              puts "Pushing #{path}..."
+              system("gem", "push", path, exception: true)
+            end
+          '
+      - name: Create or update GitHub Release with prebuilt CLI tarballs & gems
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_INPUT: ${{ inputs.release_tag }}
+        run: |
+          TAG=""
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          elif [ -n "$TAG_INPUT" ]; then
+            TAG="$TAG_INPUT"
+          fi
+          if [ -z "$TAG" ]; then
+            echo "No release tag specified — skipping GitHub Release upload."
+            exit 0
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Updating existing GitHub Release $TAG..."
+            gh release upload "$TAG" dist-all/* --clobber
+          else
+            echo "Creating GitHub Release $TAG..."
+            gh release create "$TAG" dist-all/* \
+              --title "LiteBucket $TAG" \
+              --generate-notes
+          fi
+
+  publish-crates:
+    name: Idempotently Publish Crates to crates.io
+    needs: build-artifacts
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_crates == true)
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Publish unpublished workspace & laravel-litebucket crates
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "CARGO_REGISTRY_TOKEN secret not set — skipping crates.io publish."
+            exit 0
+          fi
+          publish_if_new() {
+            local manifest="$1"
+            local crate="$2"
+            local toolchain="${3:-}"
+            local ver
+            ver=$(cargo metadata --manifest-path "$manifest" --no-deps --format-version 1 \
+              | jq -r --arg name "$crate" '.packages[] | select(.name == $name) | .version')
+            local code
+            code=$(curl -s -o /dev/null -w '%{http_code}' \
+              -A "litebucket-release-ci" \
+              "https://crates.io/api/v1/crates/${crate}/${ver}")
+            if [ "$code" = "200" ]; then
+              echo "Skipping already-published crate: ${crate} ${ver}"
+              return 0
+            fi
+            echo "Publishing ${crate} ${ver}..."
+            if [ -n "$toolchain" ]; then
+              rustup toolchain install "$toolchain" --profile minimal
+              cargo +"$toolchain" publish --manifest-path "$manifest" -p "$crate"
+            else
+              cargo publish --manifest-path "$manifest" -p "$crate"
+            fi
+            sleep 10
+          }
+          publish_if_new Cargo.toml litebucket-cas
+          publish_if_new Cargo.toml litebucket-vfs
+          publish_if_new Cargo.toml litebucket-handoff
+          publish_if_new Cargo.toml litebucket
+          publish_if_new laravel-rust-pkg/Cargo.toml laravel-litebucket nightly

@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+  <defs>
+    <pattern id="g" width="32" height="32" patternUnits="userSpaceOnUse"><path d="M32 0H0V32" fill="none" stroke="#1c1d21" stroke-width="1"/></pattern>
+    <radialGradient id="glow" cx="0.85" cy="0.15" r="0.6"><stop offset="0" stop-color="#2dd4bf" stop-opacity=".22"/><stop offset="1" stop-color="#2dd4bf" stop-opacity="0"/></radialGradient>
+  </defs>
+  <rect width="1200" height="630" fill="#08090a"/>
+  <rect width="1200" height="630" fill="url(#g)"/>
+  <rect width="1200" height="630" fill="url(#glow)"/>
+  <g transform="translate(80 84) scale(2.4)">
+    <rect x="2" y="2.5" width="20" height="5.5" rx="2" fill="#2dd4bf"/>
+    <rect x="3.75" y="9.75" width="16.5" height="5.5" rx="2" fill="#f4f4f5" opacity=".9"/>
+    <rect x="5.5" y="17" width="13" height="5" rx="2" fill="#f4f4f5" opacity=".38"/>
+  </g>
+  <text x="152" y="124" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="34" font-weight="650" fill="#f4f4f5" letter-spacing="-0.5">litebucket<tspan fill="#a1a1aa" font-weight="500">.dev</tspan></text>
+  <text font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="68" font-weight="700" fill="#f4f4f5" letter-spacing="-2.6">
+    <tspan x="80" y="280">Durable SQLite directly on</tspan>
+    <tspan x="80" y="362">S3, R2, and Laravel Cloud</tspan>
+    <tspan x="80" y="444">Object Storage.</tspan>
+  </text>
+  <text x="80" y="528" font-family="'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace" font-size="28" font-weight="500" fill="#5eead4">No sidecar.  No proxy.  No Postgres.</text>
+  <text x="1120" y="584" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace" font-size="20" fill="#71717a">cargo add laravel-litebucket</text>
+</svg>

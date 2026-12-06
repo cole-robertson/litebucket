@@ -1,0 +1,913 @@
+// Static site generator for litebucket.dev (sibling of tenanted.dev).
+// Writes a single self-contained index.html (CSS, JS, search index inlined; code highlighted at
+// build time with Shiki) plus favicon.svg, og-image.png and _headers into this directory.
+//
+// Usage:  npm install && npm run build      Deploy:  wrangler pages deploy docs-site
+//
+// Every API, flag, default and env var below was checked against:
+//   laravel-rust-pkg/laravel-litebucket/src/lib.rs        (== laravel-litebucket 0.2.1 on crates.io)
+//   crates/litebucket/src/bin/litebucket.rs               (litebucket CLI 0.1.0)
+//   crates/litebucket-cas/src/client.rs, crates/litebucket-vfs/src/{vfs,crypto,ops,disk_cache}.rs
+
+import { cpSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createHighlighter } from 'shiki';
+
+const here = dirname(fileURLToPath(import.meta.url));
+
+const SITE = 'https://litebucket.dev';
+const VERSION = '0.2.10'; // laravel-litebucket
+const CLI_VERSION = '0.1.3'; // litebucket
+const LINKS = {
+  demo: 'https://demo.litebucket.dev',
+  github: 'https://github.com/cole-robertson/litebucket',
+  crates: 'https://crates.io/crates/laravel-litebucket',
+  cratesCli: 'https://crates.io/crates/litebucket',
+  rubygems: 'https://rubygems.org/gems/litebucket',
+  docsrs: 'https://docs.rs/laravel-litebucket',
+  tenanted: 'https://tenanted.dev',
+  laravelRust: 'https://github.com/laravel/rust-framework',
+};
+
+// ---------- helpers ----------
+const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+const strip = (s) => s.replace(/<[^>]+>/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim();
+
+const highlighter = await createHighlighter({
+  themes: ['vitesse-dark'],
+  langs: ['rust', 'bash', 'dotenv', 'yaml', 'toml'],
+});
+const LANG_LABEL = { rust: 'Rust', bash: 'Shell', dotenv: '.env', yaml: 'YAML', toml: 'TOML', text: 'Text' };
+
+const ICON = {
+  sun: '<svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="3.5"/><path d="M10 1.5v2M10 16.5v2M1.5 10h2M16.5 10h2M4 4l1.4 1.4M14.6 14.6 16 16M4 16l1.4-1.4M14.6 5.4 16 4"/></svg>',
+  moon: '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M16.5 12.3A7 7 0 0 1 7.7 3.5a7 7 0 1 0 8.8 8.8Z"/></svg>',
+  menu: '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 6h14M3 10h14M3 14h14"/></svg>',
+  close: '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 5l10 10M15 5 5 15"/></svg>',
+  search: '<svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="5.5"/><path d="m13 13 4 4"/></svg>',
+  github: '<svg viewBox="0 0 16 16" aria-hidden="true" class="fill"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>',
+  arrow: '<svg viewBox="0 0 16 16" aria-hidden="true" class="arrow"><path d="M3 8h10M9 4l4 4-4 4"/></svg>',
+  ext: '<svg viewBox="0 0 16 16" aria-hidden="true" class="ext"><path d="M6 3h7v7M13 3 4 12"/></svg>',
+  crate: '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2 3 5.5v9L10 18l7-3.5v-9L10 2Z"/><path d="M3 5.5 10 9l7-3.5M10 9v9"/></svg>',
+};
+
+// Three stacked "pages" narrowing into a bucket: accent = the live page cache, below = durable layers.
+const LOGO = `<svg class="logo" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2.5" width="20" height="5.5" rx="2" fill="var(--accent)"/><rect x="3.75" y="9.75" width="16.5" height="5.5" rx="2" fill="currentColor" opacity=".9"/><rect x="5.5" y="17" width="13" height="5" rx="2" fill="currentColor" opacity=".38"/></svg>`;
+const TENANTED_LOGO = `<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2" width="9" height="9" rx="2.2" fill="currentColor" opacity=".9"/><rect x="13" y="2" width="9" height="9" rx="2.2" fill="currentColor" opacity=".35"/><rect x="2" y="13" width="9" height="9" rx="2.2" fill="currentColor" opacity=".35"/><rect x="13" y="13" width="9" height="9" rx="2.2" fill="#dc2626"/></svg>`;
+
+function code(src, lang = 'text', filename) {
+  const text = src.replace(/^\n/, '').replace(/\s+$/, '');
+  const l = lang;
+  const known = highlighter.getLoadedLanguages().includes(l);
+  const html = highlighter.codeToHtml(text, { lang: known ? l : 'text', theme: 'vitesse-dark' })
+    .replace(/ style="[^"]*"/, ''); // drop inline bg; CSS owns the panel
+  const label = filename || LANG_LABEL[l] || l;
+  return `<figure class="code" data-lang="${esc(l)}"><figcaption><span class="name"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>${esc(label)}</span><button class="copy" type="button" aria-label="Copy code"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M10.5 5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5H5"/></svg><span>Copy</span></button></figcaption>${html}</figure>`;
+}
+
+let tabGroup = 0;
+function tabs(items) {
+  const g = ++tabGroup;
+  const btns = items.map((t, i) => `<button type="button" role="tab" id="tab-${g}-${i}" aria-controls="panel-${g}-${i}" aria-selected="${i === 0}"${i ? ' tabindex="-1"' : ''}>${esc(t.label)}</button>`).join('');
+  const panels = items.map((t, i) => `<div class="tab-panel" role="tabpanel" id="panel-${g}-${i}" aria-labelledby="tab-${g}-${i}"${i ? ' hidden' : ''}>${code(t.code, t.lang, t.file)}</div>`).join('');
+  return `<div class="tabs" data-tabs><div class="tablist" role="tablist" aria-label="Example">${btns}</div>${panels}</div>`;
+}
+
+const h3 = (id, html) => `<h3 id="${id}"><a class="anchor" href="#${id}" aria-hidden="true" tabindex="-1">#</a>${html}</h3>`;
+const table = (head, rows) => `<div class="table-wrap"><table><thead><tr>${head.map((h) => `<th>${h}</th>`).join('')}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((c, i) => `<td data-label="${esc(strip(head[i]))}">${c}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+const callout = (title, html, kind = '') => `<aside class="callout ${kind}"><div class="callout-title">${title}</div>${html}</aside>`;
+const ext = (href, label) => `<a href="${href}" rel="noopener">${label}</a>`;
+
+// ---------- code samples (all symbols exist in laravel-litebucket 0.2.0) ----------
+const SNIP_MAIN = `
+use std::process::ExitCode;
+use laravel_litebucket::prelude::*;
+
+fn main() -> ExitCode {
+    laravel::Application::configure()
+        .with_litebucket()
+        .with_routing(|routing, _| {
+            routing.health("/up");
+            routing.routes(|route| {
+                route.get("/posts", list_posts);
+                route.post("/posts", create_post);
+            });
+        })
+        .run()
+}`;
+
+const SNIP_USING = `
+use laravel_litebucket::prelude::*;
+
+laravel::Application::configure()
+    .with_litebucket_using(|b| {
+        b.sync_mode(SyncMode::Batched)
+            .disk_cache_mb(64)
+            .write_lease(true)
+            .compact_every(16);
+    })
+    .with_routing(|routing, _| { /* ... */ })
+    .run()`;
+
+const SNIP_ENV_QUICK = `
+# Make LiteBucket the process-default SQLite VFS
+LITEBUCKET_VFS=1
+LITEBUCKET_PREFIX=prod/main
+
+# Bucket credentials are discovered automatically from
+# LITEBUCKET_*, S3_*, FILESYSTEM_* (Laravel Cloud) or AWS_* variables.`;
+
+const SNIP_TENANCY = `
+use laravel_litebucket::prelude::*;
+use laravel_tenanted::WithTenancy;
+
+laravel::Application::configure()
+    .with_litebucket()
+    .with_tenancy_using(|t| {
+        t.litebucket()
+            .subdomain("example.com");
+    })
+    .with_routing(|routing, _| { /* ... */ })
+    .run()`;
+
+const SNIP_METRICS = `
+async fn metrics() -> ([(laravel::http::header::HeaderName, &'static str); 1], String) {
+    (
+        [(laravel::http::header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
+        laravel_litebucket::metrics_prometheus(),
+    )
+}
+
+// routing.routes(|route| { route.get("/metrics", metrics); });`;
+
+const SNIP_FLUSH = `
+use laravel::db;
+
+db::query!("INSERT INTO payments (order_id, cents) VALUES ({order_id}, {cents})")
+    .insert()
+    .await?;
+
+// Durable in the bucket before we respond. Everything else stays sub-millisecond.
+laravel_litebucket::flush_db().await?;`;
+
+const SNIP_RETRY = `
+use laravel_litebucket::with_retry;
+
+// Strict mode with several writers: on SQLITE_BUSY / 412 it catches up and retries.
+with_retry(3, || async {
+    db::query!("UPDATE counters SET n = n + 1 WHERE id = 1").statement().await
+})
+.await?;`;
+
+// ---------- sections ----------
+const SECTIONS = [];
+const section = (id, nav, kicker, title, lede, body) => SECTIONS.push({ id, nav, kicker, title, lede, body });
+
+section('quick-start', 'Quick start', 'Quick start', 'Up and running in <em>one line</em>.',
+  'Add the crate, call <code>.with_litebucket()</code>, attach a bucket. Your existing queries, transactions and migrations now run on durable object storage.',
+  `
+${h3('install', 'Install')}
+${code(`
+cargo add laravel-litebucket
+
+# Optional: the standalone ops CLI
+cargo install litebucket
+
+# Optional: coding-agent skill (version-matched docs + rules)
+npx skills@latest add cole-robertson/litebucket --skill laravel-litebucket`, 'bash')}
+
+${h3('enable', 'Enable it')}
+<p>Import the <code>WithLiteBucket</code> trait and add one line to <code>Application::configure()</code>:</p>
+${code(SNIP_MAIN, 'rust', 'src/main.rs')}
+<p><code>.with_litebucket()</code> registers a service provider that:</p>
+<ul>
+  <li>Always registers <code>litebucket</code> as a named SQLite VFS, so explicit <code>?vfs=litebucket</code> URLs work next to a central Postgres or local database.</li>
+  <li>With <code>LITEBUCKET_VFS=1</code>, also makes it the <strong>process-default</strong> SQLite VFS, so <code>laravel::db::query!</code>, transactions and migrations run against the bucket. If no default connection is configured, it adds one.</li>
+  <li>Registers the <a href="#artisan">11 <code>sqlite:*</code> Artisan commands</a>.</li>
+  <li>Installs a <code>SIGTERM</code> hook that flushes every open database and releases its write lease before the container exits.</li>
+  <li>Prepends <a href="#write-forwarding"><code>WriteForwardingMiddleware</code></a> when <code>LITEBUCKET_ADVERTISE_ADDR</code> is set.</li>
+</ul>
+<p>Without <code>LITEBUCKET_VFS</code>, local SQLite connections get production pragmas instead (WAL, <code>synchronous = NORMAL</code>, <code>busy_timeout = 5000</code>, <code>foreign_keys = ON</code>). Postgres and MySQL connections are never touched.</p>
+
+${h3('customize', 'Customize fluently')}
+<p>Prefer code over env vars? <code>.with_litebucket_using</code> hands you a <code>LiteBucketBuilder</code>. It starts from the environment, so anything you don't set keeps its env value or default.</p>
+${code(SNIP_USING, 'rust', 'src/main.rs')}
+${table(['Builder method', 'Default', 'What it controls'], [
+  ['<code>sync_mode(SyncMode)</code>', '<code>Batched</code>', '<a href="#writes">Batched or Strict</a> commits. Env: <code>LITEBUCKET_SYNC_MODE</code>.'],
+  ['<code>write_lease(bool)</code>', '<code>true</code>', 'Fenced single-writer lease in <code>write_lock.json</code>. Env: <code>LITEBUCKET_WRITE_LEASE</code>.'],
+  ['<code>disk_cache_mb(usize)</code>', '<code>64</code>', 'L2 NVMe page cache budget; <code>0</code> disables. Env: <code>LITEBUCKET_DISK_CACHE_MB</code>.'],
+  ['<code>refresh_interval_ms(u64)</code>', '<code>500</code>', 'Background catch-up interval for readers. Env: <code>LITEBUCKET_REFRESH_MS</code>.'],
+  ['<code>compact_every(u64)</code>', '<code>16</code>', 'Auto-compact into snapshot chunks every N transactions; <code>0</code> disables. Env: <code>LITEBUCKET_COMPACT_EVERY</code>.'],
+  ['<code>shared_pool(bool)</code>', '<code>true</code>', 'Share L1/L2 caches across pooled connections in one process.'],
+  ['<code>default_vfs(bool)</code>', 'env', 'Force the process-default VFS on or off, ignoring <code>LITEBUCKET_VFS</code>.'],
+  ['<code>write_forwarding(bool)</code>', 'env', 'Force write forwarding on or off. On by default when <code>LITEBUCKET_ADVERTISE_ADDR</code> is set.'],
+  ['<code>write_forwarding_prefix(..)</code>', '<code>LITEBUCKET_PREFIX</code>', 'Scope write forwarding to one database prefix.'],
+  ['<code>without_shutdown_flush()</code>', 'flush on', 'Skip the <code>SIGTERM</code> flush listener.'],
+])}
+
+${h3('connect-a-bucket', 'Connect a bucket')}
+${code(SNIP_ENV_QUICK, 'dotenv', '.env')}
+<p>LiteBucket reads S3 settings from the first non-empty variable in each row, so Laravel Cloud Object Storage, Cloudflare R2 and AWS S3 work without renaming anything:</p>
+${table(['Setting', 'Looked up in order', 'Fallback'], [
+  ['Endpoint', '<code>LITEBUCKET_ENDPOINT</code>, <code>S3_ENDPOINT</code>, <code>LITESTREAM_ENDPOINT</code>, <code>FILESYSTEM_ENDPOINT</code>, <code>FILESYSTEM_URL</code>, <code>AWS_ENDPOINT</code>, <code>AWS_ENDPOINT_URL_S3</code>, <code>AWS_ENDPOINT_URL</code>, <code>AWS_URL</code>', 'required'],
+  ['Bucket', '<code>LITEBUCKET_BUCKET</code>, <code>S3_BUCKET</code>, <code>LITESTREAM_BUCKET</code>, <code>FILESYSTEM_BUCKET</code>, <code>AWS_BUCKET</code>', 'required'],
+  ['Region', '<code>LITEBUCKET_REGION</code>, <code>S3_REGION</code>, <code>FILESYSTEM_REGION</code>, <code>AWS_DEFAULT_REGION</code>, <code>AWS_REGION</code>', '<code>auto</code> for R2 and Laravel Cloud, else <code>us-east-1</code>'],
+  ['Access key', '<code>LITEBUCKET_ACCESS_KEY_ID</code>, <code>S3_ACCESS_KEY_ID</code>, <code>LITESTREAM_ACCESS_KEY_ID</code>, <code>FILESYSTEM_ACCESS_KEY_ID</code>, <code>AWS_ACCESS_KEY_ID</code>', 'required'],
+  ['Secret key', '<code>LITEBUCKET_SECRET_ACCESS_KEY</code>, <code>S3_SECRET_ACCESS_KEY</code>, <code>LITESTREAM_SECRET_ACCESS_KEY</code>, <code>FILESYSTEM_SECRET_ACCESS_KEY</code>, <code>AWS_SECRET_ACCESS_KEY</code>', 'required'],
+  ['Path-style', '<code>LITEBUCKET_FORCE_PATH_STYLE</code>, <code>S3_FORCE_PATH_STYLE</code>, <code>FILESYSTEM_USE_PATH_STYLE_ENDPOINT</code>, <code>AWS_USE_PATH_STYLE_ENDPOINT</code>', 'on, except for <code>*.amazonaws.com</code>'],
+])}
+<p>Then prove your bucket supports everything LiteBucket relies on: create-only writes, compare-and-swap, and range reads.</p>
+${code(`cargo run -- sqlite:doctor`, 'bash')}
+
+${h3('laravel-cloud', 'Laravel Cloud auto-setup (zero Postgres, zero disk)')}
+<p>Deploying on <strong>Laravel Cloud</strong> takes two variables and zero manual S3 credentials:</p>
+<ol>
+  <li><strong>Attach a Laravel Cloud Object Storage (R2) bucket</strong> to your environment. Laravel Cloud injects <code>FILESYSTEM_ENDPOINT</code>, <code>FILESYSTEM_BUCKET</code>, <code>FILESYSTEM_ACCESS_KEY_ID</code>, <code>FILESYSTEM_SECRET_ACCESS_KEY</code> and <code>FILESYSTEM_REGION</code> automatically — LiteBucket discovers all of them with zero renaming.</li>
+  <li><strong>Set two environment variables:</strong>
+${code(`LITEBUCKET_VFS=1
+LITEBUCKET_ENCRYPTION_KEY=pass:your-strong-secret-passphrase`, 'dotenv', 'Laravel Cloud Environment')}
+  </li>
+  <li><strong>Wire hybrid strict-central + batched-tenant storage</strong> so local dev and <code>cargo test</code> stay on plain local SQLite while Laravel Cloud runs 100% durable on R2:
+${code(`// src/config/database.rs — strict zero-RPO commits for central users & orgs
+let central_url = if env.get::<String>("LITEBUCKET_VFS").as_deref() == Ok("1") {
+    laravel_litebucket::database_url_strict("central/main")
+} else {
+    "sqlite://storage/database/central.sqlite3?mode=rwc".to_owned()
+};
+
+// src/app.rs — 1-line R2 tenant DBs when LITEBUCKET_VFS=1, local SQLite in dev/tests
+laravel::Application::configure()
+    .with_litebucket()
+    .with_tenancy_using(|t| {
+        t.litebucket_from_env()
+            .central_connection("central")
+            .auto_create(false);
+    })`, 'rust', 'Real-world Laravel Cloud setup')}
+  </li>
+</ol>
+<p>That exact setup powers <a href="${LINKS.demo}" rel="noopener">demo.litebucket.dev</a> on Laravel Cloud — zero database service, zero persistent volume, ~1 s cold-pod hydration from R2 after container stop/start.</p>
+
+${h3('url-helpers', 'URL &amp; runtime helpers')}
+${table(['Helper', 'What it returns / does'], [
+  ['<code>database_url("app/main")</code>', 'Builds a <code>sqlx-sqlite</code>-compatible LiteBucket URL using your configured defaults.'],
+  ['<code>database_url_strict("central/main")</code>', 'Same, pinned to <code>sync=strict</code> so every commit is durable in the bucket before returning (ideal for auth/billing/central DBs).'],
+  ['<code>tenanted_database_url("tenants/{tenant}/main")</code>', 'Per-tenant URL template with explicit prefix, write lease and <code>tenant_key_id={tenant}</code> (wired automatically by <code>t.litebucket()</code>).'],
+  ['<code>with_durable_commit(prefix, || async { … })</code>', 'Runs an async write and immediately flushes staged frames for <code>prefix</code> to the bucket (RPO = 0) while keeping the active write lease hot in RAM.'],
+  ['<code>flush_prefix(prefix)</code> / <code>flush_staged_dbs()</code>', 'Request-boundary flush of staged Batched commits without releasing distributed write leases.'],
+  ['<code>flush_all_open_dbs()</code> / <code>begin_shutdown_drain()</code>', 'Graceful shutdown / <code>SIGTERM</code> handoff: drains up to 16 open DBs in parallel over HTTP/2 and releases every <code>write_lock.json</code> lease. <code>begin_shutdown_drain()</code> also engages the <code>is_draining()</code> write barrier so late in-flight writes flush synchronously.'],
+  ['<code>is_draining()</code>', 'Returns <code>true</code> once <code>SIGTERM</code> / <code>begin_shutdown_drain()</code> has fired — wire into <code>/up</code> or <code>/ready</code> readiness probes to return <code>503</code> immediately during rolling deploys.'],
+  ['<code>with_retry(3, || async { … })</code>', 'Retries transient <code>SQLITE_BUSY</code> / 412 contention errors in Strict multi-writer mode.'],
+  ['<code>write_owner_addr()</code> / <code>write_owner_addr_for(prefix)</code>', 'Returns the private URL of the replica holding the write lease (~50 ns in RAM), or <code>None</code> when local. Cold multi-tenant DBs automatically probe <code>write_lock.json</code> via a 3 s RAM cache.'],
+])}
+${callout('Tip', '<p>Set <code>LITEBUCKET_PREFIX</code> explicitly for single-DB apps. The CLI and Artisan commands default to <code>app/db</code>, so an explicit prefix keeps your app and your tooling pointed at the same database.</p>')}
+`);
+
+const DIAGRAM = `
+<figure class="diagram" aria-labelledby="diagram-cap">
+<svg class="wide" viewBox="0 0 960 400" role="img" aria-label="Your app calls SQLite, which reads through the litebucket VFS, an L1 RAM cache and an L2 NVMe cache, and writes immutable LTX objects to the bucket.">
+  <defs>
+    <marker id="ah-w" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path class="d-head" d="M0 0L8 4L0 8z"/></marker>
+    <marker id="ahh-w" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path class="d-head hot" d="M0 0L8 4L0 8z"/></marker>
+  </defs>
+  <rect class="d-frame" x="16" y="16" width="604" height="368" rx="18"/>
+  <text class="d-label" x="40" y="46">YOUR CONTAINER · ONE PROCESS</text>
+
+  <rect class="d-box" x="36" y="68" width="196" height="88" rx="12"/>
+  <text class="d-title" x="56" y="102">Your app</text>
+  <text class="d-mono" x="56" y="126">query! · sqlx · rusqlite</text>
+
+  <path class="d-line" d="M232 112H266" marker-end="url(#ah-w)"/>
+
+  <rect class="d-box hot" x="272" y="68" width="200" height="88" rx="12"/>
+  <text class="d-title" x="292" y="102">litebucket-vfs</text>
+  <text class="d-sub" x="292" y="126">SQLite VFS, in-process (C ABI)</text>
+
+  <path class="d-line" d="M372 156V190" marker-end="url(#ah-w)"/>
+  <rect class="d-box" x="272" y="196" width="200" height="72" rx="12"/>
+  <text class="d-label" x="292" y="222">L1 · RAM</text>
+  <text class="d-sub" x="292" y="246">LRU of 4 KB pages</text>
+
+  <path class="d-line" d="M372 268V290" marker-end="url(#ah-w)"/>
+  <rect class="d-box" x="272" y="296" width="200" height="72" rx="12"/>
+  <text class="d-label" x="292" y="322">L2 · NVMe</text>
+  <text class="d-sub" x="292" y="346">CRC32C + key-hash per slot</text>
+
+  <rect class="d-pill" x="36" y="196" width="196" height="160" rx="12"/>
+  <text class="d-label" x="56" y="222">COMMIT PATH</text>
+  <text class="d-mono" x="56" y="252">Batched → RAM, upload</text>
+  <text class="d-mono" x="56" y="270">  at t = 0 by flusher</text>
+  <text class="d-mono" x="56" y="298">Strict  → upload, then</text>
+  <text class="d-mono" x="56" y="316">  COMMIT returns</text>
+  <text class="d-mono" x="56" y="342">SIGTERM → drain + release</text>
+
+  <path class="d-line hot" d="M472 100H652" marker-end="url(#ahh-w)"/>
+  <text class="d-accent" x="490" y="88">PUT If-None-Match: *</text>
+  <path class="d-line" d="M472 340H652" marker-end="url(#ah-w)"/>
+  <text class="d-mono" x="490" y="328">Range GET · 4 KB</text>
+
+  <rect class="d-bucket" x="660" y="16" width="284" height="368" rx="18"/>
+  <text class="d-label" x="684" y="46">OBJECT STORAGE BUCKET</text>
+  <text class="d-title" x="684" y="76">S3 · R2 · Laravel Cloud</text>
+  <text class="d-key" x="684" y="130">ltx/{txid}.ltx</text>
+  <text class="d-sub" x="684" y="150">one immutable frame per commit</text>
+  <text class="d-key" x="684" y="194">snapshots/c{idx}-{txid}-{uniq}.ltx</text>
+  <text class="d-sub" x="684" y="214">compacted page chunks</text>
+  <text class="d-key" x="684" y="258">manifest.json</text>
+  <text class="d-sub" x="684" y="278">current snapshot, CAS-updated</text>
+  <text class="d-key" x="684" y="322">write_lock.json</text>
+  <text class="d-sub" x="684" y="342">fenced write lease</text>
+</svg>
+<svg class="narrow" viewBox="0 0 400 760" role="img" aria-label="Your app calls SQLite, which reads through the litebucket VFS, an L1 RAM cache and an L2 NVMe cache, and writes immutable LTX objects to the bucket.">
+  <defs>
+    <marker id="ah-n" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path class="d-head" d="M0 0L8 4L0 8z"/></marker>
+    <marker id="ahh-n" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path class="d-head hot" d="M0 0L8 4L0 8z"/></marker>
+  </defs>
+  <rect class="d-frame" x="8" y="8" width="384" height="420" rx="18"/>
+  <text class="d-label" x="28" y="38">YOUR CONTAINER · ONE PROCESS</text>
+  <rect class="d-box" x="28" y="56" width="300" height="68" rx="12"/>
+  <text class="d-title" x="48" y="86">Your app</text>
+  <text class="d-mono" x="48" y="108">query! · sqlx · rusqlite</text>
+  <path class="d-line" d="M178 124V146" marker-end="url(#ah-n)"/>
+  <rect class="d-box hot" x="28" y="152" width="300" height="68" rx="12"/>
+  <text class="d-title" x="48" y="182">litebucket-vfs</text>
+  <text class="d-sub" x="48" y="204">SQLite VFS, in-process (C ABI)</text>
+  <path class="d-line" d="M178 220V242" marker-end="url(#ah-n)"/>
+  <rect class="d-box" x="28" y="248" width="300" height="68" rx="12"/>
+  <text class="d-label" x="48" y="274">L1 · RAM</text>
+  <text class="d-sub" x="48" y="298">LRU of 4 KB pages</text>
+  <path class="d-line" d="M178 316V338" marker-end="url(#ah-n)"/>
+  <rect class="d-box" x="28" y="344" width="300" height="68" rx="12"/>
+  <text class="d-label" x="48" y="370">L2 · NVMe</text>
+  <text class="d-sub" x="48" y="394">CRC32C + key-hash per slot</text>
+  <path class="d-line hot" d="M328 186H360V500" marker-end="url(#ahh-n)"/>
+  <path class="d-line" d="M100 412V500" marker-end="url(#ah-n)"/>
+  <text class="d-accent" x="346" y="470" text-anchor="end">PUT If-None-Match: *</text>
+  <text class="d-mono" x="112" y="470">Range GET</text>
+  <rect class="d-bucket" x="8" y="508" width="384" height="244" rx="18"/>
+  <text class="d-label" x="28" y="538">OBJECT STORAGE BUCKET</text>
+  <text class="d-title" x="28" y="566">S3 · R2 · Laravel Cloud</text>
+  <text class="d-key" x="28" y="606">ltx/{txid}.ltx</text>
+  <text class="d-sub" x="28" y="624">one immutable frame per commit</text>
+  <text class="d-key" x="28" y="654">snapshots/c{idx}-{txid}-{uniq}.ltx</text>
+  <text class="d-key" x="28" y="690">manifest.json</text>
+  <text class="d-key" x="28" y="726">write_lock.json</text>
+</svg>
+<figcaption id="diagram-cap">Reads come from RAM, then NVMe, then 4 KB Range GETs. Each commit is uploaded as a new immutable object.</figcaption>
+</figure>`;
+
+section('how-it-works', 'How it works', 'How it works', 'SQLite, with the bucket as its <em>disk</em>.',
+  'LiteBucket is a SQLite VFS that runs inside your process. SQLite asks for pages; LiteBucket serves them from memory, local NVMe, or the bucket, and ships every commit as an immutable object.',
+  `
+${DIAGRAM}
+
+${h3('reads', 'Reads: 1-RTT cold boots &amp; lazy 4 KB pages')}
+<p>Opening a database doesn't download it. LiteBucket multiplexes Wave 1 over a shared <strong>HTTP/2</strong> connection (with cold-open singleflight so concurrent pool opens share one boot), fetches only the 4 KB pages SQLite actually touches, and coalesces sequential runs. Small compacted databases (&le; 64 KB) carry an encrypted inline chunk inside <code>manifest.json</code> so cold opens warm L1+L2 in <strong>1 single RTT (~70–90 ms WAN)</strong> with zero Range GETs; multi-GB databases stay queryable after two round trips.</p>
+<ul>
+  <li><strong>L1 (RAM):</strong> a bounded LRU of pages (1,024 pages by default, <code>LITEBUCKET_CACHE_PAGES</code>), shared across pooled connections with zero-allocation warm reads (~1 &mu;s p50).</li>
+  <li><strong>L2 (NVMe):</strong> a 64 MB ring on local disk. Every slot carries <code>key_hash · offset · CRC32C</code>, so after a <code>SIGKILL</code> mid-write a torn or stale slot is detected and refetched from the bucket, never served.</li>
+  <li><strong>Non-blocking cold page faults:</strong> S3/R2 Range GETs and AES-GCM decryption run completely off-lock, so a cold page fault never stalls warm readers or writers on the same database.</li>
+</ul>
+
+${h3('writes', 'Writes: Batched or Strict')}
+<div class="duo">
+  <div>
+    <h4><code>SyncMode::Batched</code> <span class="tag">default</span></h4>
+    <div class="big">~50–200<small> µs per commit</small></div>
+    <p><code>COMMIT</code> lands in an in-memory staging buffer and wakes the background flusher immediately via a <code>Condvar</code>. Staged pages ship as one LTX frame. Flushes also happen at 64 staged pages, on <code>flush_db()</code>, on connection close, and on <code>SIGTERM</code>.</p>
+  </div>
+  <div>
+    <h4><code>SyncMode::Strict</code></h4>
+    <div class="big">RPO = 0<small> per commit</small></div>
+    <p>Every <code>COMMIT</code> uploads its LTX frame with <code>If-None-Match: *</code> before returning. Nothing acknowledged is lost, even on <code>SIGKILL</code>. Set <code>LITEBUCKET_SYNC_MODE=strict</code>.</p>
+  </div>
+</div>
+<p>Batched mode survives deploys, stops and hibernation because <code>SIGTERM</code> drains the buffer. A hard <code>SIGKILL</code> or power loss can drop commits that were still staged. When a single write must be durable before you respond, flush just that one:</p>
+${code(SNIP_FLUSH, 'rust', 'src/http/checkout.rs')}
+
+${h3('fencing', 'Fencing: no split-brain')}
+<p>Each commit is written to <code>ltx/{txid}.ltx</code> with <code>If-None-Match: *</code>. S3 lets exactly one writer create a given key, so two containers can never both commit transaction 42. The loser gets <code>412 Precondition Failed</code> and catches up. The write lease in <code>write_lock.json</code> moves with <code>If-Match</code> ETag compare-and-swap, so during a rolling deploy the old container drains, releases the lease, and the new one takes over.</p>
+<p><code>sqlite:doctor</code> checks that your bucket really enforces both conditions before you trust it with data. With several Strict writers, wrap contended writes in <code>with_retry</code>:</p>
+${code(SNIP_RETRY, 'rust')}
+
+${h3('bucket-layout', 'Bucket layout')}
+<div class="tree" role="figure" aria-label="Objects stored under a database prefix"><span class="k">prod/main/</span>
+├── <span class="k">ltx/0000000000000001.ltx</span>                    <span class="c">one immutable frame per commit (txid, 16 hex digits)</span>
+├── <span class="k">snapshots/c00000000-0000000000000040-3f9a1c2e7b4d.ltx</span>  <span class="c">compacted chunk</span>
+├── <span class="k">manifest.json</span>                               <span class="c">current snapshot + chunk map</span>
+└── <span class="k">write_lock.json</span>                             <span class="c">fenced write lease + owner address</span></div>
+<p>Every 16 transactions (<code>compact_every</code>) history is compacted into snapshot chunks. Untouched chunks are reused, small compacted chunks (&le; 64 KB) are embedded encrypted inside <code>manifest.json</code> for 1-RTT cold boots, and frames outside the retention window are garbage-collected. A fixed process-wide background scheduler (shared flush &amp; lease worker pools with activity-gated standby polling) handles thousands of open tenant databases without spawning per-database OS threads.</p>
+`);
+
+section('multi-tenancy', 'Multi-tenancy', 'Multi-tenancy', 'One database per tenant. <em>One bucket.</em>',
+  `Pair LiteBucket with <a href="${LINKS.tenanted}" rel="noopener">laravel-tenanted</a> and every tenant gets its own SQLite database under its own prefix, with its own encryption key.`,
+  `
+${code(SNIP_TENANCY, 'rust', 'src/main.rs')}
+<p><code>t.litebucket()</code> wires the tenant database URL, per-tenant HKDF encryption, existence check, discovery, and GDPR shred hooks for <code>tenants/{tenant}/main</code> in one call:</p>
+${table(['Method', 'Prefix', 'When to use'], [
+  ['<code>t.litebucket()</code>', '<code>tenants/{tenant}/main</code>', 'Default production multi-tenancy on S3 / R2.'],
+  ['<code>t.litebucket_prefix("orgs")</code>', '<code>orgs/{tenant}/main</code>', 'Custom root prefix inside your bucket.'],
+  ['<code>t.litebucket_from_env()</code>', '<code>tenants/{tenant}/main</code>', 'Activates LiteBucket when <code>LITEBUCKET_VFS=1</code>; falls back to local SQLite in dev &amp; tests.'],
+  ['<code>tenanted_database_url(…)</code> + <code>s3_*</code> hooks', 'Any template', 'Low-level building blocks if you need custom hook composition.'],
+])}
+<p>For tenant <code>acme</code>, the template renders to:</p>
+${code('sqlite://tenants/acme/main;prefix=tenants/acme/main;sync=batched;write_lease=1;refresh_ms=500;disk_cache_mb=64;compact_every=16;retain_txids=32;tenant_key_id=acme?mode=rwc&vfs=litebucket', 'text', 'Rendered URL')}
+<p>Tenant IDs are validated before they reach a URL or an object key: 1–63 characters of <code>[a-z0-9_-]</code>, starting with a letter or digit. <code>../evil</code> is rejected.</p>
+
+${h3('tenant-keys', 'Per-tenant encryption keys')}
+<p>Set one master key, <code>LITEBUCKET_ENCRYPTION_KEY</code>. Each tenant database derives its own 256-bit key with RFC 5869 HKDF-SHA256 (salt <code>litebucket-tenant-v1</code>, info <code>tenant:&lt;id&gt;</code>). Acme's key can't read Globex's pages, and neither can the raw master key. Rotating the master rotates every tenant, because the previous key is derived per tenant too.</p>
+<p>To opt a deployment out of per-tenant derivation, use <code>tenanted_database_url_with_opts(template, false)</code>.</p>
+
+${h3('tenant-migrations', 'Migrating across many tenant databases')}
+<p>With <code>laravel-tenanted</code> + LiteBucket, deploys stay fast whether you have 10 tenants or 50,000:</p>
+<ul>
+  <li><strong>Lazy on first touch (default):</strong> Dormant tenant buckets are never downloaded on deploy. The first request for a tenant acquires a per-tenant lock, runs only pending transactional migrations, and caches the tenant as migrated. Fenced write leases + <code>If-None-Match: *</code> prevent two cold pods from racing.</li>
+  <li><strong>Eager rollout:</strong> Run <code>cargo run -- tenant:migrate --all</code> (powered by <code>s3_discover_tenants</code>) to upgrade every discovered tenant bounded by <code>TENANT_MAX_OPEN</code>, or fan out jobs across a queue for 10,000+ tenants.</li>
+</ul>
+<p>See <a href="${LINKS.tenanted}/docs/models-migrations-and-central/#running-migrations-across-many-customer-databases" rel="noopener">Running migrations across many customer databases</a> for expand-and-contract rolling deploy guidelines.</p>
+
+${h3('offboarding', 'Offboarding and erasure')}
+${code(`
+# Through laravel-tenanted (calls s3_shred_tenant)
+cargo run -- tenant:delete acme --force
+
+# Or any prefix directly
+cargo run -- sqlite:shred --prefix tenants/acme/main --yes`, 'bash')}
+${callout('Versioned buckets', '<p>Shredding deletes every current object under the prefix and verifies none remain. If your bucket has object versioning enabled, the provider keeps noncurrent versions. Add a lifecycle rule that expires them so erasure is complete.</p>', 'warn')}
+<a class="family" href="${LINKS.tenanted}" rel="noopener"><span class="fam-logo">${TENANTED_LOGO}</span><span><strong>tenanted.dev</strong><span>Database-per-tenant multi-tenancy for Laravel for Rust: resolution, fail-closed guards, tenant-scoped cache, queues and files.</span></span>${ICON.arrow}</a>
+`);
+
+section('encryption', 'Encryption', 'Encryption &amp; security', 'The bucket never sees <em>plaintext</em>.',
+  'Set one key and every SQLite page is encrypted inside your process with AES-256-GCM before it is uploaded.',
+  `
+<div class="envelope" role="figure" aria-label="Encrypted page layout: 12-byte nonce, 4096-byte ciphertext, 16-byte tag">
+  <div class="env-row">
+    <div class="env-nonce">nonce<small>12 B · CSPRNG</small></div>
+    <div class="env-ct">ciphertext<small>4,096 B · one SQLite page</small></div>
+    <div class="env-tag">tag<small>16 B · GCM</small></div>
+  </div>
+  <div class="env-aad">AAD binds <span>txid</span><span>pgno</span><span>page_size</span><span>is_snapshot</span></div>
+</div>
+<p>Each page becomes <code>nonce ‖ ciphertext ‖ tag</code>, 4,124 bytes for a 4 KB page. The associated data binds the page to its transaction, page number, size and snapshot flag, so a page copied to another slot or replayed into another transaction fails authentication. Every encryption draws a fresh 96-bit nonce from the OS CSPRNG, so nonces are never reused across retries, clones or re-chunking.</p>
+<p>Because encryption is per page, lazy Range GETs still fetch and decrypt single pages. You keep cold-boot speed and the object store only ever holds ciphertext.</p>
+
+${h3('keys', 'Keys')}
+${code(`
+# 32 random bytes as 64 hex characters (recommended)
+#   openssl rand -hex 32
+LITEBUCKET_ENCRYPTION_KEY=hex:<64 hex characters>`, 'dotenv', '.env')}
+${table(['Format', 'Example', 'Notes'], [
+  ['64-character hex', '<code>hex:9f3c…</code>, <code>0x9f3c…</code> or bare', 'Recommended.'],
+  ['32-byte base64', '<code>base64:n8x…=</code> or bare', 'Standard or URL-safe alphabet.'],
+  ['Passphrase', '<code>pass:correct horse battery staple</code>', 'Stretched with PBKDF2-HMAC-SHA256, 100,000 iterations. Fine for development; use a random key in production.'],
+])}
+
+${h3('key-rotation', 'Zero-downtime key rotation')}
+<ol class="steps">
+  <li><strong>Deploy both keys.</strong> Put the new key in <code>LITEBUCKET_ENCRYPTION_KEY</code> and the old one in <code>LITEBUCKET_PREVIOUS_ENCRYPTION_KEY</code>. New writes use the new key; reads fall back to the old one.</li>
+  <li><strong>Re-encrypt.</strong> Run <code>litebucket rekey --prefix prod/main</code> (or <code>sqlite:rekey</code>). It checks <code>PRAGMA integrity_check</code>, re-encrypts every chunk under the new key at <code>head + 1</code>, and commits atomically. Add <code>--tenant-key-id acme</code> for tenant databases.</li>
+  <li><strong>Retire the old key.</strong> Remove <code>LITEBUCKET_PREVIOUS_ENCRYPTION_KEY</code>.</li>
+</ol>
+`);
+
+section('pitr', 'PITR & cloning', 'Point-in-time recovery', 'Every commit is a <em>restore point</em>.',
+  'History lives in the bucket as immutable frames. Query it, roll back to it, or fork it without downloading the database.',
+  `
+${h3('time-travel', 'Time-travel queries')}
+${code(`
+litebucket history --prefix prod/main --limit 20
+litebucket sql --prefix prod/main --at=-10m "SELECT count(*) FROM orders"
+litebucket sql --prefix prod/main --txid 41 "SELECT * FROM orders WHERE id = 7"`, 'bash')}
+<p><code>--at</code> accepts a relative offset (<code>-30s</code>, <code>-10m</code>, <code>-2h</code>, <code>-7d</code>), RFC 3339 (<code>2026-12-04T09:30:00Z</code>), a UTC datetime (<code>2026-12-04 09:30:00</code>), or a Unix timestamp. From your app binary, <code>sqlite:pitr</code> does the same:</p>
+${code(`cargo run -- sqlite:pitr --at=-10m --sql "SELECT count(*) FROM orders"`, 'bash')}
+
+${h3('restore', 'Non-destructive restore')}
+${code(`
+litebucket restore --prefix prod/main --at 2026-12-04T09:30:00Z
+
+# Or take a copy to inspect locally
+litebucket pull --prefix prod/main --at=-1h -o before-incident.sqlite3`, 'bash')}
+<p>Restore never rewrites history. It reads the database as it was and commits that state as the next transaction, <code>head + 1</code>. Everything after it is still in the bucket, so a restore can itself be undone. <code>sqlite:restore</code> is the Artisan equivalent.</p>
+<p>By default, 32 transactions are retained behind the latest snapshot. For a time-based window, set <code>LITEBUCKET_RETAIN_HOURS</code> (for example <code>168</code> for a week).</p>
+
+${h3('cloning', 'Zero-copy clones')}
+${code(`
+# Server-side CopyObject: 0 bytes downloaded
+litebucket clone --from prod/main --to staging/main
+
+# Scrub PII on the way: runs your SQL against the copy before it is written
+litebucket clone --from prod/main --to dev/main --redact scrub.sql`, 'bash')}
+<p>Cloning the live head without redaction copies immutable chunks inside the bucket with <code>CopyObject</code>. Redacted clones, clones at an earlier <code>--at</code>/<code>--txid</code>, or clones between different encryption keys fall back to a full copy. Pass <code>--force</code> to overwrite an existing destination.</p>
+`);
+
+section('scaling', 'Scaling & metrics', 'Horizontal scaling', 'Many replicas, <em>one writer</em>.',
+  'Reads run locally on every replica. Writes are forwarded to whichever replica holds the lease.',
+  `
+${h3('write-forwarding', 'Write forwarding')}
+${code(`
+# This replica's private address, published in write_lock.json
+LITEBUCKET_ADVERTISE_ADDR=http://10.0.1.42:8080`, 'dotenv', '.env')}
+<p>With <code>LITEBUCKET_ADVERTISE_ADDR</code> set, <code>.with_litebucket()</code> prepends <code>WriteForwardingMiddleware</code>:</p>
+<ul>
+  <li><code>GET</code>, <code>HEAD</code> and <code>OPTIONS</code> always run locally at L1 RAM speed.</li>
+  <li><code>POST</code>, <code>PUT</code>, <code>PATCH</code> and <code>DELETE</code> check, in memory (~50 ns), who holds the write lease — and for cold multi-tenant DBs not yet open locally, probe <code>write_lock.json</code> once (cached for 3 s) before opening locally to prevent lease ping-pong. If another replica owns the lease, the request is proxied there over a persistent HTTP/2 / keep-alive connection on your private network.</li>
+  <li><strong>Complete cross-replica read-your-writes (zero sticky sessions):</strong> forwarded writes flush on the primary and catch up the forwarding replica immediately, AND every <code>2xx</code>/<code>3xx</code> mutating response (including direct Primary writes at ~1–2 ms) stamps a short-lived HMAC-signed <code>_lb_txid</code> cookie (<code>Max-Age=10; HttpOnly; SameSite=Lax</code>). If the browser's next <code>GET</code> lands on any other standby replica, it checks its local txid in ~50 ns and catches up automatically if behind. Completely inert (zero cookies, zero probes) on single-replica setups where <code>LITEBUCKET_ADVERTISE_ADDR</code> is unset.</li>
+  <li>Forwarded requests carry an HMAC-SHA256 loop-prevention token in <code>X-LiteBucket-Forwarded</code>, validate peer URLs against SSRF/metadata IPs, preserve <code>Host</code>, strip hop-by-hop headers, and never leak internal peer addresses to clients.</li>
+  <li><strong>Zero-502 leader-kill failover:</strong> if the primary pod refuses connection before receiving a forwarded write (e.g. <code>SIGKILL</code> or restart), the replica evicts the stale peer entry, falls back to local execution, and claims the expired lease.</li>
+  <li><strong>Parallel <code>SIGTERM</code> drain + readiness barrier:</strong> on <code>SIGTERM</code>, <code>begin_shutdown_drain()</code> flips <code>is_draining()</code> / <code>LiteBucket.draining?</code> to <code>true</code> (promoting any late in-flight batched commits to synchronous flushes) and drains up to 16 open tenant databases + leases in parallel over HTTP/2.</li>
+</ul>
+<p>With several LiteBucket databases in one process, scope forwarding with <code>b.write_forwarding_prefix("prod/main")</code>. <code>write_owner_addr()</code> returns the current lease holder, or <code>None</code> when it's this replica.</p>
+
+${h3('metrics', 'Prometheus metrics')}
+${code(SNIP_METRICS, 'rust', 'src/http/metrics.rs')}
+<p><code>metrics_prometheus()</code> renders cache hits, misses and evictions, transaction IDs and sizes for every open LiteBucket database in the process. For structured access, use <code>all_open_dbs_stats()</code>.</p>
+`);
+
+section('cli', 'CLI & Artisan', 'Operations', 'Operate it from <em>anywhere</em>.',
+  'The same operations ship twice: as the standalone <code>litebucket</code> CLI for laptops and CI, and as Artisan commands inside your app binary.',
+  `
+${h3('cli-commands', 'The <code>litebucket</code> CLI')}
+${code(`cargo install litebucket`, 'bash')}
+${table(['Command', 'What it does'], [
+  ['<code>litebucket doctor</code>', 'Proves the bucket enforces <code>If-None-Match: *</code> and <code>If-Match</code>, serves Range reads, and reports round-trip times.'],
+  ['<code>litebucket push [--prefix p] [--force] app.sqlite3</code>', 'Uploads an existing SQLite file as a LiteBucket database.'],
+  ['<code>litebucket pull [--prefix p] [--txid N | --at ts] -o out.sqlite3</code>', 'Downloads a consistent copy, optionally from the past.'],
+  ['<code>litebucket inspect [--prefix p]</code>', 'Size, chunks, PITR window, encryption and the active lease.'],
+  ['<code>litebucket history [--prefix p] [--limit N]</code>', 'Restorable transactions with timestamps.'],
+  ['<code>litebucket sql [--prefix p] [--txid N | --at ts] "SQL"</code>', 'Queries live or historical state.'],
+  ['<code>litebucket restore (--txid N | --at ts) [--prefix p]</code>', 'Non-destructive restore at <code>head + 1</code>.'],
+  ['<code>litebucket clone --from a --to b [--redact f.sql] [--force]</code>', 'Zero-copy or redacted clone.'],
+  ['<code>litebucket rekey [--prefix p] [--tenant-key-id t]</code>', 'Re-encrypts under the new key.'],
+  ['<code>litebucket shred --prefix p --yes</code>', 'Permanently deletes every object under a prefix.'],
+])}
+<p>Also included: <code>run</code>, <code>init</code>, <code>bench</code>, <code>verify</code>, <code>compact</code>, <code>pitr</code>, <code>tail</code>, <code>forward</code>, <code>sync-local</code>, <code>replicate</code>, <code>serve-metrics</code> and <code>watch-compact</code>. Run <code>litebucket help</code> for usage.</p>
+
+${h3('artisan', 'Artisan commands')}
+<p>Registered automatically by <code>.with_litebucket()</code>. Run them with <code>cargo run -- &lt;command&gt;</code> locally, or <code>./your-app &lt;command&gt;</code> in production.</p>
+${table(['Command', 'What it does'], [
+  ['<code>sqlite:doctor</code>', 'Verifies bucket access, 412 fencing, <code>If-Match</code> CAS, Range reads and RTT.'],
+  ['<code>sqlite:status [--prefix] [--lease-key]</code>', 'Live write-lease and LTX chain status.'],
+  ['<code>sqlite:inspect [--prefix]</code>', 'Health, size, chunks, PITR window and encryption.'],
+  ['<code>sqlite:verify [--prefix]</code>', '<code>PRAGMA integrity_check</code> plus the full CRC64 LTX chain.'],
+  ['<code>sqlite:compact [--prefix] [--retain 32]</code>', 'Compacts history into snapshot chunks and garbage-collects old frames.'],
+  ['<code>sqlite:history [--prefix]</code>', 'Restorable transactions and timestamps.'],
+  ['<code>sqlite:pitr (--txid N | --at ts) [--sql "…"]</code>', 'Read-only time-travel query.'],
+  ['<code>sqlite:restore (--txid N | --at ts)</code>', 'Non-destructive restore at <code>head + 1</code>.'],
+  ['<code>sqlite:rekey [--prefix]</code>', 'Zero-downtime key rotation.'],
+  ['<code>sqlite:clone --from a --to b [--redact f.sql] [--force]</code>', 'Zero-copy or redacted clone.'],
+  ['<code>sqlite:shred --prefix p --yes</code>', 'Permanently deletes a prefix.'],
+])}
+<p>Commands that open an encrypted database (<code>status</code>, <code>verify</code>, <code>compact</code>, <code>pitr</code>, <code>restore</code>, <code>rekey</code>, <code>clone</code>) also accept <code>--tenant-key-id &lt;tenant&gt;</code>, defaulting to <code>LITEBUCKET_TENANT_KEY_ID</code>. Relative times start with a dash, so write them as <code>--at=-10m</code>.</p>
+`);
+
+section('deploy', 'Deployment', 'Deployment', 'Deploy anywhere you can <em>attach a bucket</em>.',
+  'No database server to provision. Containers stay stateless; the bucket is the source of truth.',
+  `
+${h3('laravel-cloud', 'Laravel Cloud')}
+<ol class="steps">
+  <li><strong>Attach an Object Storage bucket</strong> to your environment. Laravel Cloud injects its credentials and LiteBucket discovers them, no <code>S3_*</code> variables needed.</li>
+  <li><strong>Set <code>LITEBUCKET_VFS=1</code>.</strong> Optionally add <code>LITEBUCKET_PREFIX=prod/main</code> and an <code>LITEBUCKET_ENCRYPTION_KEY</code>.</li>
+  <li><strong>Deploy.</strong> On hibernation, stop or redeploy, <code>SIGTERM</code> drains staged commits and releases the lease. The next container cold-boots straight from the bucket. No Postgres.</li>
+</ol>
+${callout('Good to know', '<p>Laravel Cloud containers run on <code>aarch64</code> and route traffic over IPv6, so bind to <code>[::]:$PORT</code>. Start with one replica. To scale out, give each replica a <code>LITEBUCKET_ADVERTISE_ADDR</code> (see <a href="#write-forwarding">write forwarding</a>).</p>')}
+
+${h3('r2-s3', 'Cloudflare R2 and AWS S3')}
+${tabs([
+  { label: 'Cloudflare R2', lang: 'dotenv', file: '.env', code: `
+LITEBUCKET_VFS=1
+LITEBUCKET_PREFIX=prod/main
+LITEBUCKET_ENDPOINT=https://<ACCOUNT_ID>.r2.cloudflarestorage.com
+LITEBUCKET_BUCKET=my-app
+LITEBUCKET_ACCESS_KEY_ID=<R2_ACCESS_KEY_ID>
+LITEBUCKET_SECRET_ACCESS_KEY=<R2_SECRET_ACCESS_KEY>
+# Region defaults to "auto" for R2` },
+  { label: 'AWS S3', lang: 'dotenv', file: '.env', code: `
+LITEBUCKET_VFS=1
+LITEBUCKET_PREFIX=prod/main
+AWS_ENDPOINT=https://s3.us-east-1.amazonaws.com
+AWS_BUCKET=my-app
+AWS_DEFAULT_REGION=us-east-1
+AWS_ACCESS_KEY_ID=<ACCESS_KEY_ID>
+AWS_SECRET_ACCESS_KEY=<SECRET_ACCESS_KEY>
+# Virtual-hosted style is used automatically for *.amazonaws.com` },
+])}
+
+${h3('rails-ruby', 'Ruby on Rails (<code>litebucket</code> gem)')}
+<p>LiteBucket is published on <a href="${LINKS.rubygems}" rel="noopener">RubyGems.org</a> as a zero-sidecar Ruby gem + Rails 8+ Railtie with prebuilt native binaries (<code>liblitebucket.so</code> / <code>.dylib</code>, thin LTO, ~1.7 MB) for <code>aarch64-linux</code>, <code>x86_64-linux</code>, <code>arm64-darwin</code> and <code>x86_64-darwin</code>. Just <code>bundle add litebucket</code> — no Rust toolchain, no sidecars, no custom Dockerfile. The Railtie registers the VFS in <code>before_configuration</code>, auto-wires <code>WriteForwardingMiddleware</code> (with signed <code>_lb_txid</code> RYW and cold-tenant probing) when <code>LITEBUCKET_ADVERTISE_ADDR</code> is set, and ships built-in <code>rails litebucket:{doctor,status,verify,compact,flush,shred}</code> tasks:</p>
+${code(`# Install precompiled native gem straight from RubyGems.org
+bundle add litebucket
+
+# config/database.yml (1 line — works with Rails 8 Solid Queue / Cable too)
+production:
+  primary:
+    <<: *default
+    database: <%= LiteBucket.database_uri_from_env("myapp/primary") %>
+  queue:
+    <<: *default
+    database: <%= LiteBucket.queue_database_uri_from_env %>
+
+# config/puma.rb — automatic before_fork & parallel SIGTERM drain barrier
+plugin :litebucket
+
+# config/routes.rb — Prometheus /metrics endpoint & draining-aware readiness check
+mount LiteBucket::MetricsEndpoint => "/metrics"
+get "/ready" => ->(_env) { LiteBucket.draining? ? [503, {}, ["draining"]] : [200, {}, ["ok"]] }
+
+# Critical models: automatic RPO = 0 flush on commit (skips rollback)
+class Order < ApplicationRecord
+  include LiteBucket::DurableCommits
+end`, 'ruby', 'Rails 8+ setup')}
+
+${h3('kamal', 'Kamal or any VPS')}
+<p>On a server with a persistent disk, keep the L2 cache across restarts so a deploy starts warm:</p>
+${code(`
+env:
+  clear:
+    LITEBUCKET_VFS: 1
+    LITEBUCKET_PREFIX: prod/main
+    LITEBUCKET_DISK_CACHE_PERSISTENT: 1
+    LITEBUCKET_DISK_CACHE_DIR: /storage/litebucket-cache
+  secret:
+    - LITEBUCKET_ENDPOINT
+    - LITEBUCKET_BUCKET
+    - LITEBUCKET_ACCESS_KEY_ID
+    - LITEBUCKET_SECRET_ACCESS_KEY
+    - LITEBUCKET_ENCRYPTION_KEY
+volumes:
+  - /var/lib/my-app/storage:/storage`, 'yaml', 'config/deploy.yml')}
+<p>Whatever the platform, run <code>litebucket doctor</code> against the bucket once before the first deploy.</p>
+`);
+
+section('configuration', 'Configuration', 'Reference', 'Environment <em>variables</em>.',
+  'Everything has a production default. URL parameters override env vars, and env vars override builder defaults.',
+  `
+${table(['Variable', 'Default', 'Purpose'], [
+  ['<code>LITEBUCKET_VFS</code>', 'off', 'Make <code>litebucket</code> the process-default SQLite VFS.'],
+  ['<code>LITEBUCKET_PREFIX</code>', '—', 'Database prefix inside the bucket. CLI and Artisan default to <code>app/db</code>.'],
+  ['<code>LITEBUCKET_SYNC_MODE</code>', '<code>batched</code>', '<code>batched</code> or <code>strict</code>.'],
+  ['<code>LITEBUCKET_WRITE_LEASE</code>', '<code>1</code>', 'Fenced single-writer lease.'],
+  ['<code>LITEBUCKET_FLUSH_INTERVAL_MS</code>', '<code>100</code>', 'Fallback flush timer in Batched mode.'],
+  ['<code>LITEBUCKET_FLUSH_MAX_PAGES</code>', '<code>64</code>', 'Flush synchronously once this many pages are staged.'],
+  ['<code>LITEBUCKET_CACHE_PAGES</code>', '<code>1024</code>', 'L1 RAM cache size in 4 KB pages.'],
+  ['<code>LITEBUCKET_DISK_CACHE_MB</code>', '<code>64</code>', 'L2 NVMe cache budget; <code>0</code> disables.'],
+  ['<code>LITEBUCKET_DISK_CACHE_DIR</code>', 'OS temp dir', 'Where the L2 cache lives.'],
+  ['<code>LITEBUCKET_DISK_CACHE_PERSISTENT</code>', 'off', 'Keep the L2 cache across restarts.'],
+  ['<code>LITEBUCKET_REFRESH_MS</code>', '<code>500</code>', 'Background catch-up interval on active standbys.'],
+  ['<code>LITEBUCKET_STANDBY_IDLE_SECS</code>', '<code>30</code>', 'Pause background standby polling after N idle seconds (<code>0</code> disables).'],
+  ['<code>LITEBUCKET_COMPACT_EVERY</code>', '<code>16</code>', 'Auto-compact every N transactions.'],
+  ['<code>LITEBUCKET_RETAIN_TXIDS</code>', '<code>32</code>', 'Transactions kept for PITR during GC.'],
+  ['<code>LITEBUCKET_RETAIN_HOURS</code>', 'off', 'Time-based PITR window.'],
+  ['<code>LITEBUCKET_ENCRYPTION_KEY</code>', 'off', 'AES-256-GCM key: hex, base64 or <code>pass:</code>.'],
+  ['<code>LITEBUCKET_PREVIOUS_ENCRYPTION_KEY</code>', '—', 'Old key, read-only fallback during rotation.'],
+  ['<code>LITEBUCKET_TENANT_KEY_ID</code>', '—', 'Default tenant for CLI and Artisan key derivation.'],
+  ['<code>LITEBUCKET_ADVERTISE_ADDR</code>', '—', 'This replica\'s private URL; enables write forwarding.'],
+])}
+<p>Bucket credentials are covered in <a href="#connect-a-bucket">Connect a bucket</a>. The full API is on <a href="${LINKS.docsrs}" rel="noopener">docs.rs</a>.</p>
+`);
+
+// ---------- page chrome ----------
+const THEME_BOOT = `<script>(function(){try{var t=localStorage.getItem('theme');if(t!=='light'&&t!=='dark'){t=matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'}document.documentElement.dataset.theme=t}catch(e){document.documentElement.dataset.theme='light'}})()</script>`;
+
+const sectionHtml = SECTIONS.map((s, i) => {
+  const n = String(i + 1).padStart(2, '0');
+  s.n = n;
+  s.subs = [...s.body.matchAll(/<h3 id="([^"]+)">.*?<\/a>(.*?)<\/h3>/g)].map((m) => ({ id: m[1], html: m[2], text: strip(m[2]) }));
+  return `<section class="doc-section" aria-labelledby="${s.id}">
+  <div class="kicker"><span class="n">${n}</span>${s.kicker}</div>
+  <h2 id="${s.id}"><a class="anchor" href="#${s.id}" aria-hidden="true" tabindex="-1">#</a>${s.title}</h2>
+  <p class="lede">${s.lede}</p>
+  <div class="prose">${s.body}</div>
+</section>`;
+}).join('\n');
+
+// Search index: one entry per section and sub-section, with a text excerpt for matching.
+const searchIndex = SECTIONS.flatMap((s) => {
+  const parts = s.body.split(/(?=<h3 id=")/);
+  const entries = [{ t: s.nav, g: s.nav, u: `#${s.id}`, k: 'h2', x: strip(s.lede + ' ' + parts[0]).slice(0, 400) }];
+  parts.slice(1).forEach((p, j) => entries.push({ t: s.subs[j].text, g: s.nav, u: `#${s.subs[j].id}`, k: 'h3', x: strip(p).slice(0, 400) }));
+  return entries;
+});
+
+const sideToc = SECTIONS.map((s) => `<li><a href="#${s.id}"><span class="num">${s.n}</span>${esc(s.nav)}</a>${s.subs.length ? `<ul>${s.subs.map((h) => `<li><a href="#${h.id}">${h.html}</a></li>`).join('')}</ul>` : ''}</li>`).join('');
+
+const desc = 'Durable SQLite directly on S3, Cloudflare R2, and Laravel Cloud Object Storage for Laravel for Rust. No sidecar. No proxy. No Postgres.';
+const css = readFileSync(join(here, 'src', 'site.css'), 'utf8');
+const js = readFileSync(join(here, 'src', 'site.js'), 'utf8');
+const json = JSON.stringify(searchIndex).replace(/</g, '\\u003c');
+
+const html = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+${THEME_BOOT}
+<title>LiteBucket — Durable SQLite on S3, R2 &amp; Laravel Cloud</title>
+<meta name="description" content="${esc(desc)}">
+<link rel="canonical" href="${SITE}/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="litebucket.dev">
+<meta property="og:title" content="LiteBucket — SQLite on S3 or R2">
+<meta property="og:description" content="${esc(desc)}">
+<meta property="og:url" content="${SITE}/">
+<meta property="og:image" content="${SITE}/og-image.png">
+<meta property="og:image:width" content="1600">
+<meta property="og:image:height" content="900">
+<meta property="og:image:alt" content="LiteBucket — SQLite on S3 or R2 with zero persistent disk and no sidecar">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="${SITE}/og-image.png">
+<meta name="theme-color" content="#fafaf9" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#08090a" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="alternate" type="text/markdown" href="/llms.txt" title="LLM Documentation Index">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Instrument+Serif:ital@1&family=JetBrains+Mono:wght@400;500;600&display=swap">
+<style>
+${css}
+.wordmark .logo, .family .fam-logo svg { stroke: none; }
+</style>
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="topbar">
+  <div class="topbar-inner">
+    <button class="icon-btn menu-btn" type="button" aria-label="Open navigation" data-open-nav>${ICON.menu}</button>
+    <a class="wordmark" href="/" aria-label="litebucket.dev home">${LOGO}<span>litebucket<span class="tld">.dev</span></span></a>
+    <span class="ver">v${VERSION}</span>
+    <nav class="toplinks" aria-label="Primary">
+      <a href="#quick-start">Docs</a>
+      <a href="${LINKS.demo}" rel="noopener">Live Demo</a>
+      <a href="${LINKS.tenanted}" rel="noopener">tenanted.dev${ICON.ext}</a>
+      <a href="${LINKS.crates}" rel="noopener">crates.io</a>
+      <a href="${LINKS.docsrs}" rel="noopener">docs.rs</a>
+    </nav>
+    <div class="topbar-actions">
+      <button class="search-trigger" type="button" data-open-search aria-label="Search documentation">${ICON.search}<span>Search</span><kbd>⌘K</kbd></button>
+      <a class="icon-btn" href="${LINKS.github}" rel="noopener" aria-label="GitHub repository">${ICON.github}</a>
+      <button class="icon-btn" type="button" data-theme-toggle aria-label="Toggle dark mode"><span class="i-sun">${ICON.sun}</span><span class="i-moon">${ICON.moon}</span></button>
+    </div>
+  </div>
+</header>
+
+<main id="content">
+  <section class="hero">
+    <div class="wrap">
+      <a class="eyebrow" href="${LINKS.crates}" rel="noopener"><span class="dot"></span>laravel-litebucket ${VERSION} on crates.io</a>
+      <h1>Durable SQLite directly on S3, R2, and <em>Laravel&nbsp;Cloud</em> Object Storage.</h1>
+      <ul class="nots" aria-label="What you don't need"><li>No sidecar.</li><li>No proxy.</li><li>No Postgres.</li></ul>
+      <p class="sub">An in-process SQLite VFS for Laravel for Rust. Your app keeps its sub-millisecond local reads; every commit lands in your bucket as an immutable, fenced, optionally encrypted object.</p>
+      <div class="cta">
+        <a class="btn primary" href="${LINKS.demo}" rel="noopener">Live Durable Demo ${ICON.arrow}</a>
+        <a class="btn" href="#quick-start">Get Started</a>
+        <a class="btn ghost" href="${LINKS.github}" rel="noopener">${ICON.github}GitHub</a>
+        <a class="btn ghost" href="${LINKS.crates}" rel="noopener">${ICON.crate}crates.io</a>
+      </div>
+      <button class="install" type="button" data-copy="cargo add laravel-litebucket" aria-label="Copy install command"><span class="prompt">$</span><code>cargo add laravel-litebucket</code><span class="copy-label">Copy</span></button>
+    </div>
+  </section>
+
+  <section class="showcase" aria-label="Code examples">
+    <div class="wrap showcase-grid">
+      <div class="showcase-copy">
+        <h2>One line in <code>main.rs</code>.<br>Zero changes to your queries.</h2>
+        <p><code>.with_litebucket()</code> plugs a SQLite VFS into <code>laravel-rust</code>. Migrations, <code>db::query!</code>, transactions and Route Model Binding work unchanged; the database simply lives in your bucket.</p>
+        <ul class="checks">
+          <li>Configured from <code>FILESYSTEM_*</code>, <code>AWS_*</code> or <code>LITEBUCKET_*</code></li>
+          <li>Survives redeploys, hibernation and container stops</li>
+          <li>Pairs with <a href="${LINKS.tenanted}" rel="noopener">tenanted.dev</a> for a database per tenant</li>
+        </ul>
+        <a class="textlink" href="#quick-start">Quick start ${ICON.arrow}</a>
+      </div>
+      ${tabs([
+        { label: '.with_litebucket()', lang: 'rust', file: 'src/main.rs', code: SNIP_MAIN },
+        { label: '.with_litebucket_using(…)', lang: 'rust', file: 'src/main.rs', code: SNIP_USING },
+        { label: '.env', lang: 'dotenv', file: '.env', code: SNIP_ENV_QUICK },
+      ])}
+    </div>
+  </section>
+
+  <section class="pillars" aria-label="Highlights">
+    <div class="wrap pillars-grid">
+      <div class="pillar"><span class="k">Cold boot</span><strong>Lazy 4 KB Range GETs</strong><p>Open a multi-GB database without downloading it. Pages arrive on demand.</p></div>
+      <div class="pillar"><span class="k">Fencing</span><strong><code>If-None-Match: *</code></strong><p>Each commit is a create-only write. Two writers can't both win a transaction.</p></div>
+      <div class="pillar"><span class="k">Security</span><strong>AES-256-GCM per page</strong><p>Encrypted before upload, with a derived key per tenant.</p></div>
+      <div class="pillar"><span class="k">Recovery</span><strong>PITR &amp; zero-copy clones</strong><p>Query any recent commit. Fork production inside the bucket.</p></div>
+    </div>
+  </section>
+
+  <div class="docs-shell">
+    <aside class="sidebar" id="sidebar" aria-label="Documentation">
+      <div class="sidebar-head"><span class="wordmark">${LOGO}<span>litebucket<span class="tld">.dev</span></span></span><button class="icon-btn" type="button" aria-label="Close navigation" data-close-nav>${ICON.close}</button></div>
+      <button class="sidebar-search" type="button" data-open-search>${ICON.search}<span>Quick search</span><kbd>⌘K</kbd></button>
+      <div class="side-label">Documentation</div>
+      <ol class="side-toc">${sideToc}</ol>
+      <div class="side-label">Resources</div>
+      <ul class="side-links">
+        <li><a href="${LINKS.demo}" rel="noopener">Live demo</a></li>
+        <li><a href="${LINKS.tenanted}" rel="noopener">tenanted.dev</a></li>
+        <li><a href="${LINKS.docsrs}" rel="noopener">API reference (docs.rs)</a></li>
+        <li><a href="${LINKS.crates}" rel="noopener">crates.io</a></li>
+        <li><a href="${LINKS.github}" rel="noopener">GitHub</a></li>
+        <li><a href="/llms.txt">llms.txt</a></li>
+      </ul>
+    </aside>
+    <div class="nav-scrim" data-close-nav></div>
+    <div class="doc">
+${sectionHtml}
+    </div>
+  </div>
+</main>
+
+<footer class="footer">
+  <div class="footer-inner">
+    <div class="footer-brand">
+      <a class="wordmark" href="/">${LOGO}<span>litebucket<span class="tld">.dev</span></span></a>
+      <p>Durable SQLite on object storage for <a class="textlink" href="${LINKS.laravelRust}" rel="noopener">Laravel for Rust</a>. MIT licensed.</p>
+    </div>
+    <div class="footer-col"><h4>Docs</h4><ul>${SECTIONS.slice(0, 5).map((s) => `<li><a href="#${s.id}">${esc(s.nav)}</a></li>`).join('')}</ul></div>
+    <div class="footer-col"><h4>Packages</h4><ul>
+      <li><a href="${LINKS.crates}" rel="noopener">laravel-litebucket</a></li>
+      <li><a href="${LINKS.cratesCli}" rel="noopener">litebucket CLI</a></li>
+      <li><a href="${LINKS.docsrs}" rel="noopener">docs.rs</a></li>
+      <li><a href="${LINKS.github}" rel="noopener">GitHub</a></li>
+    </ul></div>
+    <div class="footer-col"><h4>Family</h4><ul>
+      <li><a href="${LINKS.tenanted}" rel="noopener">tenanted.dev</a></li>
+      <li><a href="${LINKS.demo}" rel="noopener">Live demo</a></li>
+      <li><a href="${LINKS.laravelRust}" rel="noopener">Laravel for Rust</a></li>
+      <li><a href="/llms.txt">llms.txt</a></li>
+      <li><a href="/llms-full.txt">llms-full.txt</a></li>
+    </ul></div>
+  </div>
+  <div class="footer-base"><span>laravel-litebucket v${VERSION} · litebucket CLI v${CLI_VERSION}</span><span>Not an official Laravel project.</span></div>
+</footer>
+
+<div class="search-overlay" id="search" hidden>
+  <div class="search-box" role="dialog" aria-modal="true" aria-label="Search documentation">
+    <div class="search-input">${ICON.search}<input type="search" placeholder="Search the docs…" autocomplete="off" spellcheck="false" aria-label="Search"><kbd>Esc</kbd></div>
+    <ul class="search-results" role="listbox"></ul>
+    <div class="search-foot"><span><kbd>↑</kbd><kbd>↓</kbd> navigate</span><span><kbd>↵</kbd> open</span></div>
+  </div>
+</div>
+<script type="application/json" id="search-index">${json}</script>
+<script>
+${js}
+</script>
+</body>
+</html>
+`;
+
+// ---------- static assets ----------
+const FAVICON = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><style>.i{fill:#141417}.a{fill:#0f766e}@media (prefers-color-scheme: dark){.i{fill:#f4f4f5}.a{fill:#2dd4bf}}</style><rect class="a" x="2" y="2.5" width="20" height="5.5" rx="2"/><rect class="i" x="3.75" y="9.75" width="16.5" height="5.5" rx="2" opacity=".9"/><rect class="i" x="5.5" y="17" width="13" height="5" rx="2" opacity=".38"/></svg>
+`;
+
+const OG = `<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+  <defs>
+    <pattern id="g" width="32" height="32" patternUnits="userSpaceOnUse"><path d="M32 0H0V32" fill="none" stroke="#1c1d21" stroke-width="1"/></pattern>
+    <radialGradient id="glow" cx="0.85" cy="0.15" r="0.6"><stop offset="0" stop-color="#2dd4bf" stop-opacity=".22"/><stop offset="1" stop-color="#2dd4bf" stop-opacity="0"/></radialGradient>
+  </defs>
+  <rect width="1200" height="630" fill="#08090a"/>
+  <rect width="1200" height="630" fill="url(#g)"/>
+  <rect width="1200" height="630" fill="url(#glow)"/>
+  <g transform="translate(80 84) scale(2.4)">
+    <rect x="2" y="2.5" width="20" height="5.5" rx="2" fill="#2dd4bf"/>
+    <rect x="3.75" y="9.75" width="16.5" height="5.5" rx="2" fill="#f4f4f5" opacity=".9"/>
+    <rect x="5.5" y="17" width="13" height="5" rx="2" fill="#f4f4f5" opacity=".38"/>
+  </g>
+  <text x="152" y="124" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="34" font-weight="650" fill="#f4f4f5" letter-spacing="-0.5">litebucket<tspan fill="#a1a1aa" font-weight="500">.dev</tspan></text>
+  <text font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="68" font-weight="700" fill="#f4f4f5" letter-spacing="-2.6">
+    <tspan x="80" y="280">Durable SQLite directly on</tspan>
+    <tspan x="80" y="362">S3, R2, and Laravel Cloud</tspan>
+    <tspan x="80" y="444">Object Storage.</tspan>
+  </text>
+  <text x="80" y="528" font-family="'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace" font-size="28" font-weight="500" fill="#5eead4">No sidecar.  No proxy.  No Postgres.</text>
+  <text x="1120" y="584" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace" font-size="20" fill="#71717a">cargo add laravel-litebucket</text>
+</svg>
+`;
+
+const HEADERS = `/*
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+  X-Frame-Options: DENY
+/favicon.svg
+  Cache-Control: public, max-age=86400
+/og-image.png
+  Cache-Control: public, max-age=86400
+`;
+
+const out = (p, s) => writeFileSync(join(here, p), s);
+const pkgDocs = join(here, '..', 'laravel-rust-pkg', 'laravel-litebucket', 'docs');
+out('index.html', html);
+out('favicon.svg', FAVICON);
+out('og-image.svg', OG);
+out('_headers', HEADERS);
+out('llms.txt', readFileSync(join(pkgDocs, 'llms.txt'), 'utf8'));
+out('llms-full.txt', `${readFileSync(join(pkgDocs, 'llms.txt'), 'utf8').trim()}\n\n---\n\n${readFileSync(join(pkgDocs, 'guide.md'), 'utf8').trim()}\n`);
+
+const dist = join(here, 'dist');
+mkdirSync(dist, { recursive: true });
+for (const file of ['index.html', 'favicon.svg', 'og-image.png', 'og-image.svg', '_headers', 'llms.txt', 'llms-full.txt']) {
+  cpSync(join(here, file), join(dist, file));
+}
+
+console.log(`Built index.html (${(Buffer.byteLength(html) / 1024).toFixed(1)} KiB, ${SECTIONS.length} sections, ${searchIndex.length} search entries) + favicon.svg, og-image.png, llms.txt, llms-full.txt, _headers -> dist/`);

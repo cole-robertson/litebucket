@@ -1,0 +1,11 @@
+{
+  "name": "litebucket-dev-site",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "devDependencies": {
+    "shiki": "1.29.2"
+  }
+}

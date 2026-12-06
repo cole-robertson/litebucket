@@ -1,0 +1,24 @@
+# laravel-litebucket
+
+> Durable SQLite directly on S3, Cloudflare R2, and Laravel Cloud Object Storage for Laravel for Rust (`laravel-rust 0.2`) — in-process Rust VFS, conditional-PUT fencing, per-tenant HKDF AES-256-GCM encryption, instant PITR, zero-download clones, and 1-line `laravel-tenanted` pairing.
+
+- Crate: https://crates.io/crates/laravel-litebucket
+- CLI Crate: https://crates.io/crates/litebucket
+- Docs: https://litebucket.dev
+- Full LLM reference: https://litebucket.dev/llms-full.txt
+- GitHub: https://github.com/cole-robertson/litebucket
+- Live R2 Demo (Laravel for Rust): https://demo.litebucket.dev (source: https://github.com/cole-robertson/litebucket-laravel-demo)
+- Live R2 Demo (Ruby on Rails 8): https://litebucket-rails-demo-production-4vmbpk.laravel.cloud (source: https://github.com/cole-robertson/litebucket-rails-demo)
+- Agent Skill: `npx skills@latest add cole-robertson/litebucket --skill laravel-litebucket`
+
+## Quick Install
+
+```sh
+cargo add laravel-litebucket
+# Optional: standalone ops CLI
+cargo install litebucket
+```
+
+## Bundled Docs
+
+- `guide.md` — Complete reference: 1-line setup, `LiteBucketBuilder`, Laravel Cloud auto-setup, `t.litebucket()` multi-tenancy, encryption & HKDF key rotation, PITR & clones, write forwarding, Prometheus metrics, env vars, and all 11 Artisan commands.

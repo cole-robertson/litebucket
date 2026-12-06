@@ -1,0 +1,1230 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<script>(function(){try{var t=localStorage.getItem('theme');if(t!=='light'&&t!=='dark'){t=matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'}document.documentElement.dataset.theme=t}catch(e){document.documentElement.dataset.theme='light'}})()</script>
+<title>LiteBucket — Durable SQLite on S3, R2 &amp; Laravel Cloud</title>
+<meta name="description" content="Durable SQLite directly on S3, Cloudflare R2, and Laravel Cloud Object Storage for Laravel for Rust. No sidecar. No proxy. No Postgres.">
+<link rel="canonical" href="https://litebucket.dev/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="litebucket.dev">
+<meta property="og:title" content="LiteBucket — SQLite on S3 or R2">
+<meta property="og:description" content="Durable SQLite directly on S3, Cloudflare R2, and Laravel Cloud Object Storage for Laravel for Rust. No sidecar. No proxy. No Postgres.">
+<meta property="og:url" content="https://litebucket.dev/">
+<meta property="og:image" content="https://litebucket.dev/og-image.png">
+<meta property="og:image:width" content="1600">
+<meta property="og:image:height" content="900">
+<meta property="og:image:alt" content="LiteBucket — SQLite on S3 or R2 with zero persistent disk and no sidecar">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://litebucket.dev/og-image.png">
+<meta name="theme-color" content="#fafaf9" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#08090a" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="alternate" type="text/markdown" href="/llms.txt" title="LLM Documentation Index">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Instrument+Serif:ital@1&family=JetBrains+Mono:wght@400;500;600&display=swap">
+<style>
+/* litebucket.dev — sibling of tenanted.dev */
+:root {
+  --bg: #fafaf9;
+  --surface: #ffffff;
+  --surface-2: #f4f4f2;
+  --ink: #141417;
+  --ink-2: #3f3f46;
+  --muted: #71717a;
+  --line: #e7e5e4;
+  --line-2: #d6d3d1;
+  --accent: #0f766e;
+  --accent-ink: #0f766e;
+  --accent-hover: #115e59;
+  --accent-soft: #f0fdfa;
+  --accent-line: #99f6e4;
+  --on-accent: #ffffff;
+  --code-bg: #141417;
+  --code-line: #26262b;
+  --code-head: #a1a1aa;
+  --inline-code-bg: #f4f4f2;
+  --inline-code-ink: #27272a;
+  --shadow: 0 1px 2px rgb(20 20 23 / 0.04), 0 4px 16px -4px rgb(20 20 23 / 0.06);
+  --font: 'Inter', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  --serif: 'Instrument Serif', 'Iowan Old Style', Georgia, serif;
+  --mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --top: 60px;
+  color-scheme: light;
+}
+:root[data-theme='dark'] {
+  --bg: #08090a;
+  --surface: #101113;
+  --surface-2: #17181b;
+  --ink: #f4f4f5;
+  --ink-2: #d4d4d8;
+  --muted: #a1a1aa;
+  --line: #222327;
+  --line-2: #2e2f34;
+  --accent: #2dd4bf;
+  --accent-ink: #5eead4;
+  --accent-hover: #5eead4;
+  --accent-soft: rgb(45 212 191 / 0.09);
+  --accent-line: rgb(45 212 191 / 0.35);
+  --on-accent: #042f2e;
+  --code-bg: #0c0d0f;
+  --code-line: #222327;
+  --code-head: #8b8b94;
+  --inline-code-bg: #1a1b1e;
+  --inline-code-ink: #e4e4e7;
+  --shadow: 0 1px 2px rgb(0 0 0 / 0.4);
+  color-scheme: dark;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; scroll-padding-top: calc(var(--top) + 24px); }
+body {
+  margin: 0; background: var(--bg); color: var(--ink);
+  font: 400 16px/1.65 var(--font); font-feature-settings: 'cv11', 'ss01';
+  -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility;
+  overflow-x: hidden;
+}
+a { color: inherit; }
+code, kbd, pre { font-family: var(--mono); }
+svg { width: 1em; height: 1em; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
+svg.fill { fill: currentColor; stroke: none; }
+button { font: inherit; color: inherit; }
+::selection { background: rgb(45 212 191 / 0.25); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+.skip { position: absolute; left: -9999px; }
+.skip:focus { left: 16px; top: 12px; z-index: 100; background: var(--surface); padding: 8px 12px; border-radius: 8px; }
+.wrap { max-width: 1200px; margin: 0 auto; padding: 0 24px; }
+
+/* ---------- top bar ---------- */
+.topbar {
+  position: sticky; top: 0; z-index: 40; height: var(--top);
+  background: color-mix(in srgb, var(--bg) 84%, transparent);
+  backdrop-filter: saturate(1.4) blur(12px); -webkit-backdrop-filter: saturate(1.4) blur(12px);
+  border-bottom: 1px solid var(--line);
+}
+.topbar-inner { height: 100%; max-width: 1200px; margin: 0 auto; padding: 0 24px; display: flex; align-items: center; gap: 14px; }
+.wordmark { display: inline-flex; align-items: center; gap: 9px; font-weight: 650; font-size: 16px; letter-spacing: -0.02em; text-decoration: none; color: var(--ink); }
+.wordmark .logo { width: 22px; height: 22px; }
+.wordmark .tld { color: var(--muted); font-weight: 500; }
+.ver { font: 500 11.5px/1 var(--mono); color: var(--muted); border: 1px solid var(--line); border-radius: 999px; padding: 4px 8px; }
+.toplinks { display: flex; gap: 2px; margin-left: 18px; }
+.toplinks a { display: inline-flex; align-items: center; gap: 4px; text-decoration: none; color: var(--ink-2); font-size: 14px; font-weight: 500; padding: 6px 10px; border-radius: 7px; transition: color .15s, background .15s; }
+.toplinks a:hover { color: var(--ink); background: var(--surface-2); }
+.toplinks .ext { width: 11px; height: 11px; color: var(--muted); }
+.topbar-actions { margin-left: auto; display: flex; align-items: center; gap: 4px; }
+.icon-btn { display: inline-grid; place-items: center; width: 36px; height: 36px; border-radius: 8px; border: 0; background: transparent; color: var(--ink-2); cursor: pointer; text-decoration: none; transition: background .15s, color .15s; }
+.icon-btn:hover { background: var(--surface-2); color: var(--ink); }
+.icon-btn svg { width: 18px; height: 18px; }
+[data-theme='dark'] .i-sun, :root:not([data-theme='dark']) .i-moon { display: none; }
+.i-sun, .i-moon { display: inline-grid; }
+.search-trigger { display: inline-flex; align-items: center; gap: 8px; height: 34px; padding: 0 8px 0 10px; margin-right: 6px; min-width: 200px; border: 1px solid var(--line); background: var(--surface); border-radius: 9px; color: var(--muted); font-size: 13.5px; cursor: pointer; transition: border-color .15s; }
+.search-trigger:hover { border-color: var(--line-2); }
+.search-trigger kbd { margin-left: auto; }
+kbd { font: 500 11px/1 var(--mono); color: var(--muted); border: 1px solid var(--line); background: var(--surface-2); border-radius: 5px; padding: 3px 5px; }
+.menu-btn { display: none; margin-left: -8px; }
+
+/* ---------- buttons ---------- */
+.btn { display: inline-flex; align-items: center; gap: 8px; height: 44px; padding: 0 18px; border-radius: 10px; font-weight: 600; font-size: 15px; text-decoration: none; border: 1px solid var(--line-2); background: var(--surface); color: var(--ink); transition: transform .12s, background .15s, border-color .15s; box-shadow: var(--shadow); white-space: nowrap; }
+.btn:hover { border-color: var(--muted); }
+.btn:active { transform: translateY(1px); }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); box-shadow: 0 1px 0 rgb(255 255 255 / .15) inset, 0 6px 18px -8px rgb(15 118 110 / .7); }
+.btn.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+.btn.ghost { background: transparent; box-shadow: none; border-color: transparent; color: var(--ink-2); padding: 0 12px; }
+.btn.ghost:hover { background: var(--surface-2); color: var(--ink); }
+.btn svg { width: 16px; height: 16px; }
+.btn .arrow { width: 15px; height: 15px; transition: transform .15s; }
+.btn:hover .arrow, .textlink:hover .arrow { transform: translateX(2px); }
+.textlink { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; font-size: 14.5px; color: var(--accent-ink); text-decoration: none; }
+.textlink .arrow { width: 14px; height: 14px; transition: transform .15s; }
+
+/* ---------- hero ---------- */
+.hero { padding: 92px 0 48px; position: relative; isolation: isolate; }
+.hero::before {
+  content: ''; position: absolute; inset: 0; z-index: -1;
+  background-image: linear-gradient(var(--line) 1px, transparent 1px), linear-gradient(90deg, var(--line) 1px, transparent 1px);
+  background-size: 24px 24px;
+  mask-image: radial-gradient(ellipse 60% 70% at 82% 10%, #000 10%, transparent 70%);
+  -webkit-mask-image: radial-gradient(ellipse 60% 70% at 82% 10%, #000 10%, transparent 70%);
+  opacity: .6;
+}
+.hero::after {
+  content: ''; position: absolute; z-index: -1; right: 6%; top: 40px; width: 360px; height: 360px; border-radius: 50%;
+  background: radial-gradient(circle, rgb(45 212 191 / .16), transparent 65%); filter: blur(10px); pointer-events: none;
+}
+.eyebrow { display: inline-flex; align-items: center; gap: 8px; font: 500 12.5px/1 var(--mono); color: var(--ink-2); text-decoration: none; border: 1px solid var(--line); background: var(--surface); border-radius: 999px; padding: 7px 12px 7px 10px; }
+.eyebrow:hover { border-color: var(--line-2); }
+.eyebrow .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.hero h1 { font-size: clamp(38px, 5.6vw, 70px); line-height: 1.03; letter-spacing: -0.045em; font-weight: 700; margin: 26px 0 0; max-width: 17ch; text-wrap: balance; }
+.hero h1 em { font-family: var(--serif); font-style: italic; font-weight: 400; letter-spacing: -0.02em; color: var(--accent-ink); }
+.hero .nots { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 22px 0 0; padding: 0; list-style: none; font: 500 clamp(15px, 1.5vw, 17px)/1.3 var(--mono); color: var(--ink-2); }
+.hero .nots li { display: inline-flex; align-items: center; gap: 8px; }
+.hero .nots li::before { content: ''; width: 14px; height: 2px; background: var(--accent); border-radius: 2px; }
+.hero .sub { font-size: clamp(17px, 1.6vw, 19px); color: var(--ink-2); max-width: 62ch; margin: 22px 0 0; line-height: 1.6; text-wrap: pretty; }
+.inline-code, .hero .sub code, .showcase-copy code, .card code, .lede code { font-size: .86em; background: var(--inline-code-bg); color: var(--inline-code-ink); border: 1px solid var(--line); padding: .08em .36em; border-radius: 5px; }
+.cta { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 34px; align-items: center; }
+.install { display: inline-flex; align-items: center; gap: 10px; height: 44px; padding: 0 8px 0 14px; border-radius: 10px; border: 1px dashed var(--line-2); background: transparent; cursor: pointer; font-size: 14px; color: var(--ink); transition: border-color .15s; margin-top: 14px; }
+.install:hover { border-color: var(--muted); }
+.install .prompt { font-family: var(--mono); color: var(--muted); }
+.install code { font-size: 13.5px; }
+.install .copy-label { font-size: 12px; font-weight: 600; color: var(--muted); background: var(--surface-2); border-radius: 6px; padding: 4px 8px; }
+.install.copied .copy-label { color: var(--accent-ink); }
+
+/* ---------- code blocks ---------- */
+.code { margin: 22px 0; background: var(--code-bg); border: 1px solid var(--code-line); border-radius: 12px; overflow: hidden; color-scheme: dark; }
+.code figcaption { display: flex; align-items: center; justify-content: space-between; height: 40px; padding: 0 8px 0 16px; border-bottom: 1px solid var(--code-line); font: 500 12px/1 var(--mono); color: var(--code-head); }
+.code figcaption .dots { display: inline-flex; gap: 6px; margin-right: 12px; }
+.code figcaption .dots i { width: 9px; height: 9px; border-radius: 50%; background: #2a2b30; }
+.code figcaption .name { display: inline-flex; align-items: center; }
+.copy { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 9px; border: 0; border-radius: 6px; background: transparent; color: var(--code-head); font: 500 12px/1 var(--font); cursor: pointer; transition: background .15s, color .15s; }
+.copy:hover { background: rgb(255 255 255 / .07); color: #f4f4f5; }
+.copy svg { width: 13px; height: 13px; }
+.copy.copied { color: #5eead4; }
+.code pre { margin: 0; padding: 16px 18px 18px; overflow-x: auto; font-size: 13.5px; line-height: 1.7; tab-size: 4; background: transparent !important; }
+.code pre code { font-family: inherit; }
+.code pre::-webkit-scrollbar { height: 8px; }
+.code pre::-webkit-scrollbar-thumb { background: #3f3f46; border-radius: 4px; }
+
+/* ---------- showcase ---------- */
+.showcase { padding: 16px 0 88px; }
+.showcase-grid { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 56px; align-items: start; }
+.showcase-copy { padding-top: 8px; }
+.showcase-copy h2 { font-size: clamp(26px, 3vw, 34px); line-height: 1.12; letter-spacing: -0.03em; font-weight: 700; margin: 0; text-wrap: balance; }
+.showcase-copy p { color: var(--ink-2); margin: 18px 0 0; }
+.checks { list-style: none; padding: 0; margin: 22px 0 26px; display: grid; gap: 10px; }
+.checks li { position: relative; padding-left: 26px; color: var(--ink-2); font-size: 15px; }
+.checks li::before { content: ''; position: absolute; left: 2px; top: .55em; width: 12px; height: 7px; border-left: 2px solid var(--accent); border-bottom: 2px solid var(--accent); transform: rotate(-45deg); }
+.tabs .code { margin: 0; border-top-left-radius: 0; border-top-right-radius: 0; }
+.tablist { display: flex; gap: 2px; background: var(--code-bg); border: 1px solid var(--code-line); border-bottom: 0; border-radius: 12px 12px 0 0; padding: 6px 6px 0; overflow-x: auto; scrollbar-width: none; }
+.tablist::-webkit-scrollbar { display: none; }
+.tablist button { font: 500 12.5px/1 var(--mono); color: #a1a1aa; background: transparent; border: 0; padding: 11px 12px; border-radius: 8px 8px 0 0; cursor: pointer; white-space: nowrap; position: relative; }
+.tablist button:hover { color: #f4f4f5; }
+.tablist button[aria-selected='true'] { color: #fafafa; background: rgb(255 255 255 / .05); }
+.tablist button[aria-selected='true']::after { content: ''; position: absolute; left: 10px; right: 10px; bottom: 0; height: 2px; background: #2dd4bf; border-radius: 2px; }
+.prose .tabs { margin: 22px 0; }
+
+/* ---------- pillars ---------- */
+.pillars { border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); background: var(--surface); }
+.pillars-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.pillar { padding: 32px 24px 32px 0; display: flex; flex-direction: column; gap: 8px; }
+.pillar + .pillar { padding-left: 24px; border-left: 1px solid var(--line); }
+.pillar .k { font: 600 11.5px/1 var(--mono); text-transform: uppercase; letter-spacing: .08em; color: var(--accent-ink); }
+.pillar strong { font-size: 17px; font-weight: 650; letter-spacing: -0.015em; }
+.pillar p { margin: 0; color: var(--ink-2); font-size: 14.5px; line-height: 1.55; }
+.pillar code { font-size: .88em; }
+
+/* ---------- docs layout ---------- */
+.docs-shell { max-width: 1200px; margin: 0 auto; display: grid; grid-template-columns: 248px minmax(0, 1fr); gap: 0; }
+.sidebar { position: sticky; top: var(--top); height: calc(100dvh - var(--top)); overflow-y: auto; padding: 40px 20px 40px 24px; border-right: 1px solid var(--line); scrollbar-width: thin; }
+.sidebar-head, .sidebar-search { display: none; }
+.side-label { font: 600 11.5px/1 var(--mono); text-transform: uppercase; letter-spacing: .08em; color: var(--muted); margin: 8px 0 12px; }
+.side-toc { list-style: none; padding: 0; margin: 0 0 28px; }
+.side-toc > li { margin: 1px 0; }
+.side-toc a { display: flex; align-items: baseline; gap: 10px; padding: 6px 10px; border-radius: 8px; text-decoration: none; color: var(--ink-2); font-size: 14px; font-weight: 500; transition: background .15s, color .15s; }
+.side-toc a:hover { background: var(--surface-2); color: var(--ink); }
+.side-toc .num { font: 500 11px/1 var(--mono); color: var(--muted); min-width: 16px; }
+.side-toc ul { list-style: none; margin: 2px 0 8px 27px; padding: 0 0 0 0; border-left: 1px solid var(--line); display: none; }
+.side-toc li.open > ul { display: block; }
+.side-toc ul a { font-size: 13px; font-weight: 400; color: var(--muted); padding: 4px 10px 4px 12px; border-radius: 0 6px 6px 0; margin-left: -1px; border-left: 1px solid transparent; }
+.side-toc a.active { color: var(--accent-ink); }
+.side-toc > li > a.active { background: var(--accent-soft); }
+.side-toc > li > a.active .num { color: var(--accent-ink); }
+.side-toc ul a.active { border-left-color: var(--accent); background: transparent; }
+.side-links { list-style: none; padding: 0; margin: 0; display: grid; gap: 2px; }
+.side-links a { display: block; padding: 6px 10px; text-decoration: none; color: var(--muted); font-size: 14px; border-radius: 8px; }
+.side-links a:hover { color: var(--ink); background: var(--surface-2); }
+
+.doc { padding: 56px 56px 96px; min-width: 0; max-width: 880px; width: 100%; }
+.doc-section + .doc-section { margin-top: 88px; padding-top: 56px; border-top: 1px solid var(--line); }
+.kicker { font: 600 12px/1 var(--mono); text-transform: uppercase; letter-spacing: .08em; color: var(--accent-ink); margin-bottom: 14px; display: flex; align-items: center; gap: 10px; }
+.kicker .n { color: var(--muted); }
+.doc-section > h2 { font-size: clamp(28px, 3.2vw, 38px); line-height: 1.1; letter-spacing: -0.035em; font-weight: 700; margin: 0; text-wrap: balance; scroll-margin-top: calc(var(--top) + 64px); }
+.doc-section > h2 em { font-family: var(--serif); font-style: italic; font-weight: 400; letter-spacing: -0.015em; }
+.lede { font-size: 18px; color: var(--ink-2); margin: 16px 0 8px; line-height: 1.6; text-wrap: pretty; }
+.prose { font-size: 16px; color: var(--ink-2); }
+.prose h3, .prose h4 { color: var(--ink); letter-spacing: -0.02em; position: relative; }
+.prose h3 { font-size: 20px; line-height: 1.35; font-weight: 650; margin: 44px 0 12px; }
+.prose h4 { font-size: 16px; font-weight: 650; margin: 28px 0 8px; }
+.prose h3 code, .prose h4 code { font-size: .85em; }
+.anchor { position: absolute; left: -1.1em; padding-right: .3em; color: var(--muted); text-decoration: none; opacity: 0; font-weight: 500; transition: opacity .15s; }
+.prose h3:hover .anchor, .doc-section > h2:hover .anchor { opacity: 1; }
+.doc-section > h2 { position: relative; }
+.prose p, .prose ul, .prose ol { margin: 14px 0; }
+.prose ul, .prose ol { padding-left: 1.4em; }
+.prose li { margin: 6px 0; }
+.prose li::marker { color: var(--muted); }
+.prose strong { color: var(--ink); font-weight: 600; }
+.prose a { color: var(--ink); text-decoration: underline; text-decoration-color: var(--accent); text-decoration-thickness: 1px; text-underline-offset: 3px; }
+.prose a:hover { color: var(--accent-ink); }
+.prose :not(pre) > code { font-size: .86em; background: var(--inline-code-bg); color: var(--inline-code-ink); border: 1px solid var(--line); padding: .1em .36em; border-radius: 5px; overflow-wrap: anywhere; }
+.table-wrap { overflow-x: auto; margin: 22px 0; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+.prose table { width: 100%; border-collapse: collapse; font-size: 14px; }
+.prose th { text-align: left; font-weight: 600; color: var(--ink); background: var(--surface-2); padding: 10px 14px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.prose td { padding: 10px 14px; border-bottom: 1px solid var(--line); vertical-align: top; }
+.prose tr:last-child td { border-bottom: 0; }
+.prose td code { white-space: nowrap; overflow-wrap: normal; }
+.prose td:last-child code { white-space: normal; overflow-wrap: anywhere; }
+.prose tr:target td { background: var(--accent-soft); }
+.callout { margin: 24px 0; padding: 14px 18px; border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: 0 10px 10px 0; background: var(--accent-soft); font-size: 15px; }
+.callout.warn { border-left-color: #d97706; background: rgb(217 119 6 / .07); }
+.callout-title { font: 600 11.5px/1 var(--mono); text-transform: uppercase; letter-spacing: .08em; color: var(--accent-ink); margin-bottom: 8px; }
+.callout.warn .callout-title { color: #b45309; }
+[data-theme='dark'] .callout.warn .callout-title { color: #fbbf24; }
+.callout p { margin: 0; }
+.callout p + p { margin-top: 8px; }
+
+/* two-up comparison cards */
+.duo { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; background: var(--line); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; margin: 24px 0; }
+.duo > div { background: var(--surface); padding: 22px 22px 20px; }
+.duo h4 { margin: 0 0 4px; font-size: 16px; color: var(--ink); display: flex; align-items: center; gap: 8px; }
+.duo .tag { font: 600 10.5px/1 var(--mono); text-transform: uppercase; letter-spacing: .08em; padding: 4px 6px; border-radius: 5px; background: var(--accent-soft); color: var(--accent-ink); border: 1px solid var(--accent-line); }
+.duo .big { font-size: 26px; font-weight: 650; letter-spacing: -0.03em; color: var(--ink); margin: 10px 0 2px; font-variant-numeric: tabular-nums; }
+.duo .big small { font-size: 14px; color: var(--muted); font-weight: 500; letter-spacing: 0; }
+.duo p { font-size: 14.5px; margin: 8px 0 0; }
+
+/* ---------- diagram ---------- */
+.diagram { margin: 28px 0 12px; border: 1px solid var(--line); border-radius: 16px; background: var(--surface); padding: 20px; }
+.diagram svg { width: 100%; height: auto; display: block; stroke: none; fill: none; }
+.diagram .narrow { display: none; }
+.diagram figcaption { font-size: 13px; color: var(--muted); margin-top: 12px; text-align: center; }
+.d-frame { stroke: var(--line-2); stroke-width: 1.2; stroke-dasharray: 5 5; fill: none; }
+.d-bucket { stroke: var(--line-2); stroke-width: 1.2; fill: var(--surface-2); }
+.d-box { stroke: var(--line-2); stroke-width: 1.2; fill: var(--surface); }
+.d-box.hot { stroke: var(--accent); fill: var(--accent-soft); }
+.d-pill { stroke: var(--line-2); stroke-width: 1; fill: var(--surface); }
+.d-label { fill: var(--muted); font: 600 10.5px var(--mono); letter-spacing: .08em; }
+.d-title { fill: var(--ink); font: 650 15px var(--font); letter-spacing: -0.01em; }
+.d-sub { fill: var(--muted); font: 400 12px var(--font); }
+.d-mono { fill: var(--ink-2); font: 500 11.5px var(--mono); }
+.d-key { fill: var(--ink); font: 500 12px var(--mono); }
+.d-accent { fill: var(--accent-ink); font: 600 12px var(--mono); }
+.d-line { stroke: var(--muted); stroke-width: 1.4; fill: none; }
+.d-line.hot { stroke: var(--accent); stroke-width: 1.6; }
+.d-head { fill: var(--muted); }
+.d-head.hot { fill: var(--accent); }
+
+/* bucket tree */
+.tree { font: 400 13.5px/1.75 var(--mono); background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; color: var(--ink-2); overflow-x: auto; white-space: pre; margin: 22px 0; }
+.tree .c { color: var(--muted); }
+.tree .k { color: var(--ink); }
+
+/* envelope */
+.envelope { margin: 24px 0; }
+.env-row { display: flex; border: 1px solid var(--line-2); border-radius: 10px; overflow: hidden; font: 500 12.5px/1.3 var(--mono); }
+.env-row > div { padding: 12px 12px; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.env-row > div + div { border-left: 1px solid var(--line-2); }
+.env-row small { color: var(--muted); font-size: 11px; }
+.env-nonce { flex: 0 0 22%; background: var(--surface-2); }
+.env-ct { flex: 1; background: var(--accent-soft); color: var(--accent-ink); }
+.env-tag { flex: 0 0 22%; background: var(--surface-2); }
+.env-aad { margin-top: 10px; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; font: 500 12px/1 var(--mono); color: var(--muted); }
+.env-aad span { border: 1px dashed var(--line-2); border-radius: 6px; padding: 6px 8px; color: var(--ink-2); }
+
+/* steps */
+.steps { list-style: none; counter-reset: s; padding: 0 !important; margin: 22px 0; display: grid; gap: 14px; }
+.steps > li { counter-increment: s; position: relative; padding-left: 44px; margin: 0; }
+.steps > li::before { content: counter(s); position: absolute; left: 0; top: 0; width: 28px; height: 28px; border-radius: 8px; display: grid; place-items: center; font: 600 13px/1 var(--mono); background: var(--surface-2); border: 1px solid var(--line); color: var(--ink); }
+.steps > li > strong { display: block; color: var(--ink); }
+.steps .code { margin: 12px 0 0; }
+
+/* family card */
+.family { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 18px; align-items: center; padding: 18px 20px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); text-decoration: none !important; margin: 24px 0; transition: border-color .15s; }
+.family:hover { border-color: var(--accent); }
+.family .fam-logo { width: 40px; height: 40px; border-radius: 10px; display: grid; place-items: center; background: var(--surface-2); border: 1px solid var(--line); }
+.family .fam-logo svg { width: 22px; height: 22px; stroke: none; }
+.family strong { display: block; color: var(--ink); font-size: 15.5px; }
+.family span { font-size: 14px; color: var(--muted); }
+.family .arrow { width: 16px; height: 16px; color: var(--muted); }
+
+/* ---------- footer ---------- */
+.footer { border-top: 1px solid var(--line); background: var(--bg); }
+.footer-inner { max-width: 1200px; margin: 0 auto; padding: 56px 24px 32px; display: grid; grid-template-columns: 2fr 1fr 1fr 1fr; gap: 40px; }
+.footer-brand p { color: var(--muted); font-size: 14px; max-width: 36ch; margin: 14px 0 0; }
+.footer h4 { margin: 0 0 14px; font-size: 13px; font-weight: 600; color: var(--ink); }
+.footer ul { list-style: none; padding: 0; margin: 0; display: grid; gap: 9px; }
+.footer-col a { color: var(--muted); text-decoration: none; font-size: 14px; }
+.footer-col a:hover { color: var(--ink); }
+.footer-base { max-width: 1200px; margin: 0 auto; padding: 20px 24px 40px; display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; font: 400 12.5px/1.4 var(--mono); color: var(--muted); border-top: 1px solid var(--line); }
+
+/* ---------- search ---------- */
+.search-overlay { position: fixed; inset: 0; z-index: 80; background: rgb(8 9 10 / .45); backdrop-filter: blur(3px); -webkit-backdrop-filter: blur(3px); display: flex; justify-content: center; align-items: flex-start; padding: 12vh 16px 16px; }
+.search-overlay[hidden] { display: none; }
+.search-box { width: 100%; max-width: 620px; background: var(--surface); border: 1px solid var(--line-2); border-radius: 14px; box-shadow: 0 24px 60px -12px rgb(0 0 0 / .35); overflow: hidden; animation: pop .14s ease-out; }
+@keyframes pop { from { opacity: 0; transform: translateY(-4px) scale(.99); } }
+.search-input { display: flex; align-items: center; gap: 10px; padding: 0 14px; border-bottom: 1px solid var(--line); color: var(--muted); }
+.search-input svg { width: 18px; height: 18px; }
+.search-input input { flex: 1; height: 54px; border: 0; outline: 0; background: transparent; font: 400 16px var(--font); color: var(--ink); min-width: 0; }
+.search-input input::-webkit-search-cancel-button { display: none; }
+.search-results { list-style: none; margin: 0; padding: 8px; max-height: min(440px, 55vh); overflow-y: auto; }
+.search-results a { display: flex; flex-direction: column; gap: 2px; padding: 10px 12px; border-radius: 9px; text-decoration: none; }
+.search-results a .t { color: var(--ink); font-size: 14.5px; font-weight: 500; }
+.search-results a .g { color: var(--muted); font-size: 12.5px; }
+.search-results a .t mark { background: none; color: var(--accent-ink); font-weight: 650; }
+.search-results li[aria-selected='true'] a { background: var(--accent-soft); }
+.search-results .empty { padding: 24px 12px; text-align: center; color: var(--muted); font-size: 14px; }
+.search-foot { display: flex; gap: 16px; padding: 10px 14px; border-top: 1px solid var(--line); font-size: 12px; color: var(--muted); }
+.search-foot kbd { margin-right: 3px; }
+
+.nav-scrim { display: none; }
+.notfound { padding-top: 120px; padding-bottom: 160px; }
+.notfound h1 { font-size: clamp(36px, 5vw, 56px); letter-spacing: -0.04em; margin: 0; }
+.notfound p { color: var(--ink-2); }
+
+/* ---------- responsive ---------- */
+@media (max-width: 1080px) {
+  .toplinks a:nth-child(n+4) { display: none; }
+  .pillars-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .pillar:nth-child(3) { border-left: 0; padding-left: 0; }
+  .pillar:nth-child(n+3) { border-top: 1px solid var(--line); }
+  .doc { padding: 48px 40px 88px; }
+}
+@media (max-width: 900px) {
+  :root { --top: 56px; }
+  .topbar-inner { padding: 0 16px; gap: 10px; }
+  .menu-btn { display: inline-grid; }
+  .toplinks, .ver { display: none; }
+  .search-trigger { min-width: 0; width: 36px; height: 36px; padding: 0; justify-content: center; border: 0; background: transparent; margin: 0; color: var(--ink-2); }
+  .search-trigger span, .search-trigger kbd { display: none; }
+  .search-trigger svg { width: 18px; height: 18px; }
+  .wrap { padding: 0 16px; }
+
+  .docs-shell { grid-template-columns: minmax(0, 1fr); }
+  .sidebar { position: fixed; z-index: 70; top: 0; left: 0; bottom: 0; width: min(320px, 86vw); height: 100dvh; background: var(--surface); border-right: 1px solid var(--line); padding: 14px 16px 32px; overflow-y: auto; transform: translateX(-100%); transition: transform .22s cubic-bezier(.3,.7,.2,1); visibility: hidden; }
+  .nav-open .sidebar { transform: none; visibility: visible; }
+  .sidebar-head { display: flex; align-items: center; justify-content: space-between; margin: 0 -6px 18px 0; }
+  .sidebar-search { display: flex; align-items: center; gap: 8px; width: 100%; height: 40px; padding: 0 10px; border: 1px solid var(--line); border-radius: 9px; background: var(--bg); color: var(--muted); font-size: 14px; margin-bottom: 22px; cursor: pointer; }
+  .sidebar-search kbd { margin-left: auto; }
+  .side-toc ul { display: block; }
+  .nav-scrim { position: fixed; inset: 0; z-index: 60; background: rgb(8 9 10 / .4); display: block; opacity: 0; pointer-events: none; transition: opacity .2s; }
+  .nav-open .nav-scrim { opacity: 1; pointer-events: auto; }
+  .doc { padding: 40px 16px 72px; }
+  .doc-section + .doc-section { margin-top: 64px; padding-top: 44px; }
+  .anchor { display: none; }
+  .code { border-radius: 10px; }
+  .code pre { font-size: 12.5px; padding: 14px 14px 16px; }
+
+  .hero { padding: 52px 0 36px; }
+  .hero::after { display: none; }
+  .hero h1 { margin-top: 22px; }
+  .cta { margin-top: 26px; }
+  .cta .btn.primary { flex: 1 1 100%; justify-content: center; }
+  .cta .btn:not(.primary) { flex: 1 1 auto; justify-content: center; }
+  .install { width: 100%; }
+  .install code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .install .copy-label { margin-left: auto; }
+  .showcase { padding: 8px 0 56px; }
+  .showcase-grid { grid-template-columns: minmax(0, 1fr); gap: 28px; }
+  .pillars-grid { grid-template-columns: minmax(0, 1fr); }
+  .pillar, .pillar + .pillar { padding: 22px 0; border-left: 0; }
+  .pillar + .pillar { border-top: 1px solid var(--line); }
+  .duo { grid-template-columns: minmax(0, 1fr); }
+  .diagram { padding: 14px; }
+  .diagram .wide { display: none; }
+  .diagram .narrow { display: block; max-width: 400px; margin: 0 auto; }
+  .env-row { flex-direction: column; }
+  .env-row > div + div { border-left: 0; border-top: 1px solid var(--line-2); }
+  /* stack reference tables into cards so descriptions stay readable on phones */
+  .table-wrap { overflow: visible; }
+  .prose table, .prose tbody, .prose tr, .prose td { display: block; width: 100%; }
+  .prose thead { display: none; }
+  .prose tr { padding: 12px 14px; border-bottom: 1px solid var(--line); }
+  .prose tr:last-child { border-bottom: 0; }
+  .prose td { padding: 0; border: 0; }
+  .prose td + td { margin-top: 6px; }
+  .prose td:first-child { color: var(--ink); font-weight: 500; }
+  .prose td:not(:first-child):not(:last-child)::before { content: attr(data-label) ' · '; font: 600 11px/1 var(--mono); text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+  .prose td code, .prose td:last-child code { white-space: normal; overflow-wrap: anywhere; }
+  .family { grid-template-columns: auto minmax(0, 1fr); }
+  .family .arrow { display: none; }
+  .footer-inner { grid-template-columns: 1fr 1fr; padding: 48px 16px 24px; }
+  .footer-brand { grid-column: 1 / -1; }
+  .footer-base { padding: 20px 16px 32px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; animation: none !important; }
+  html { scroll-behavior: auto; }
+}
+
+.wordmark .logo, .family .fam-logo svg { stroke: none; }
+</style>
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="topbar">
+  <div class="topbar-inner">
+    <button class="icon-btn menu-btn" type="button" aria-label="Open navigation" data-open-nav><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 6h14M3 10h14M3 14h14"/></svg></button>
+    <a class="wordmark" href="/" aria-label="litebucket.dev home"><svg class="logo" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2.5" width="20" height="5.5" rx="2" fill="var(--accent)"/><rect x="3.75" y="9.75" width="16.5" height="5.5" rx="2" fill="currentColor" opacity=".9"/><rect x="5.5" y="17" width="13" height="5" rx="2" fill="currentColor" opacity=".38"/></svg><span>litebucket<span class="tld">.dev</span></span></a>
+    <span class="ver">v0.2.10</span>
+    <nav class="toplinks" aria-label="Primary">
+      <a href="#quick-start">Docs</a>
+      <a href="https://demo.litebucket.dev" rel="noopener">Live Demo</a>
+      <a href="https://tenanted.dev" rel="noopener">tenanted.dev<svg viewBox="0 0 16 16" aria-hidden="true" class="ext"><path d="M6 3h7v7M13 3 4 12"/></svg></a>
+      <a href="https://crates.io/crates/laravel-litebucket" rel="noopener">crates.io</a>
+      <a href="https://docs.rs/laravel-litebucket" rel="noopener">docs.rs</a>
+    </nav>
+    <div class="topbar-actions">
+      <button class="search-trigger" type="button" data-open-search aria-label="Search documentation"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="5.5"/><path d="m13 13 4 4"/></svg><span>Search</span><kbd>⌘K</kbd></button>
+      <a class="icon-btn" href="https://github.com/cole-robertson/litebucket" rel="noopener" aria-label="GitHub repository"><svg viewBox="0 0 16 16" aria-hidden="true" class="fill"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg></a>
+      <button class="icon-btn" type="button" data-theme-toggle aria-label="Toggle dark mode"><span class="i-sun"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="3.5"/><path d="M10 1.5v2M10 16.5v2M1.5 10h2M16.5 10h2M4 4l1.4 1.4M14.6 14.6 16 16M4 16l1.4-1.4M14.6 5.4 16 4"/></svg></span><span class="i-moon"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M16.5 12.3A7 7 0 0 1 7.7 3.5a7 7 0 1 0 8.8 8.8Z"/></svg></span></button>
+    </div>
+  </div>
+</header>
+
+<main id="content">
+  <section class="hero">
+    <div class="wrap">
+      <a class="eyebrow" href="https://crates.io/crates/laravel-litebucket" rel="noopener"><span class="dot"></span>laravel-litebucket 0.2.10 on crates.io</a>
+      <h1>Durable SQLite directly on S3, R2, and <em>Laravel&nbsp;Cloud</em> Object Storage.</h1>
+      <ul class="nots" aria-label="What you don't need"><li>No sidecar.</li><li>No proxy.</li><li>No Postgres.</li></ul>
+      <p class="sub">An in-process SQLite VFS for Laravel for Rust. Your app keeps its sub-millisecond local reads; every commit lands in your bucket as an immutable, fenced, optionally encrypted object.</p>
+      <div class="cta">
+        <a class="btn primary" href="https://demo.litebucket.dev" rel="noopener">Live Durable Demo <svg viewBox="0 0 16 16" aria-hidden="true" class="arrow"><path d="M3 8h10M9 4l4 4-4 4"/></svg></a>
+        <a class="btn" href="#quick-start">Get Started</a>
+        <a class="btn ghost" href="https://github.com/cole-robertson/litebucket" rel="noopener"><svg viewBox="0 0 16 16" aria-hidden="true" class="fill"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>GitHub</a>
+        <a class="btn ghost" href="https://crates.io/crates/laravel-litebucket" rel="noopener"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2 3 5.5v9L10 18l7-3.5v-9L10 2Z"/><path d="M3 5.5 10 9l7-3.5M10 9v9"/></svg>crates.io</a>
+      </div>
+      <button class="install" type="button" data-copy="cargo add laravel-litebucket" aria-label="Copy install command"><span class="prompt">$</span><code>cargo add laravel-litebucket</code><span class="copy-label">Copy</span></button>
+    </div>
+  </section>
+
+  <section class="showcase" aria-label="Code examples">
+    <div class="wrap showcase-grid">
+      <div class="showcase-copy">
+        <h2>One line in <code>main.rs</code>.<br>Zero changes to your queries.</h2>
+        <p><code>.with_litebucket()</code> plugs a SQLite VFS into <code>laravel-rust</code>. Migrations, <code>db::query!</code>, transactions and Route Model Binding work unchanged; the database simply lives in your bucket.</p>
+        <ul class="checks">
+          <li>Configured from <code>FILESYSTEM_*</code>, <code>AWS_*</code> or <code>LITEBUCKET_*</code></li>
+          <li>Survives redeploys, hibernation and container stops</li>
+          <li>Pairs with <a href="https://tenanted.dev" rel="noopener">tenanted.dev</a> for a database per tenant</li>
+        </ul>
+        <a class="textlink" href="#quick-start">Quick start <svg viewBox="0 0 16 16" aria-hidden="true" class="arrow"><path d="M3 8h10M9 4l4 4-4 4"/></svg></a>
+      </div>
+      <div class="tabs" data-tabs><div class="tablist" role="tablist" aria-label="Example"><button type="button" role="tab" id="tab-2-0" aria-controls="panel-2-0" aria-selected="true">.with_litebucket()</button><button type="button" role="tab" id="tab-2-1" aria-controls="panel-2-1" aria-selected="false" tabindex="-1">.with_litebucket_using(…)</button><button type="button" role="tab" id="tab-2-2" aria-controls="panel-2-2" aria-selected="false" tabindex="-1">.env</button></div><div class="tab-panel" role="tabpanel" id="panel-2-0" aria-labelledby="tab-2-0"><figure class="code" data-lang="rust"><figcaption><span class="name"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>src/main.rs</span><button class="copy" type="button" aria-label="Copy code"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M10.5 5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5H5"/></svg><span>Copy</span></button></figcaption><pre class="shiki vitesse-dark" tabindex="0"><code><span class="line"><span style="color:#4D9375">use</span><span style="color:#80A665"> std</span><span style="color:#CB7676">::</span><span style="color:#80A665">process</span><span style="color:#CB7676">::</span><span style="color:#5DA994">ExitCode</span><span style="color:#666666">;</span></span>
+<span class="line"><span style="color:#4D9375">use</span><span style="color:#80A665"> laravel_litebucket</span><span style="color:#CB7676">::</span><span style="color:#80A665">prelude</span><span style="color:#CB7676">::*</span><span style="color:#666666">;</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#4D9375">fn</span><span style="color:#80A665"> main</span><span style="color:#666666">()</span><span style="color:#CB7676"> -></span><span style="color:#5DA994"> ExitCode</span><span style="color:#666666"> {</span></span>
+<span class="line"><span style="color:#80A665">    laravel</span><span style="color:#CB7676">::</span><span style="color:#5DA994">Application</span><span style="color:#CB7676">::</span><span style="color:#80A665">configure</span><span style="color:#666666">()</span></span>
+<span class="line"><span style="color:#CB7676">        .</span><span style="color:#80A665">with_litebucket</span><span style="color:#666666">()</span></span>
+<span class="line"><span style="color:#CB7676">        .</span><span style="color:#80A665">with_routing</span><span style="color:#666666">(</span><span style="color:#CB7676">|</span><span style="color:#BD976A">routing</span><span style="color:#666666">,</span><span style="color:#BD976A"> _</span><span style="color:#CB7676">|</span><span style="color:#666666"> {</span></span>
+<span class="line"><span style="color:#BD976A">            routing</span><span style="color:#CB7676">.</span><span style="color:#80A665">health</span><span style="color:#666666">(</span><span style="color:#C98A7D77">"</span><span style="color:#C98A7D">/up</span><span style="color:#C98A7D77">"</span><span style="color:#666666">);</span></span>
+<span class="line"><span style="color:#BD976A">            routing</span><span style="color:#CB7676">.</span><span style="color:#80A665">routes</span><span style="color:#666666">(</span><span style="color:#CB7676">|</span><span style="color:#BD976A">route</span><span style="color:#CB7676">|</span><span style="color:#666666"> {</span></span>
+<span class="line"><span style="color:#BD976A">                route</span><span style="color:#CB7676">.</span><span style="color:#80A665">get</span><span style="color:#666666">(</span><span style="color:#C98A7D77">"</span><span style="color:#C98A7D">/posts</span><span style="color:#C98A7D77">"</span><span style="color:#666666">,</span><span style="color:#BD976A"> list_posts</span><span style="color:#666666">);</span></span>
+<span class="line"><span style="color:#BD976A">                route</span><span style="color:#CB7676">.</span><span style="color:#80A665">post</span><span style="color:#666666">(</span><span style="color:#C98A7D77">"</span><span style="color:#C98A7D">/posts</span><span style="color:#C98A7D77">"</span><span style="color:#666666">,</span><span style="color:#BD976A"> create_post</span><span style="color:#666666">);</span></span>
+<span class="line"><span style="color:#666666">            });</span></span>
+<span class="line"><span style="color:#666666">        })</span></span>
+<span class="line"><span style="color:#CB7676">        .</span><span style="color:#80A665">run</span><span style="color:#666666">()</span></span>
+<span class="line"><span style="color:#666666">}</span></span></code></pre></figure></div><div class="tab-panel" role="tabpanel" id="panel-2-1" aria-labelledby="tab-2-1" hidden><figure class="code" data-lang="rust"><figcaption><span class="name"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>src/main.rs</span><button class="copy" type="button" aria-label="Copy code"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M10.5 5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5H5"/></svg><span>Copy</span></button></figcaption><pre class="shiki vitesse-dark" tabindex="0"><code><span class="line"><span style="color:#4D9375">use</span><span style="color:#80A665"> laravel_litebucket</span><span style="color:#CB7676">::</span><span style="color:#80A665">prelude</span><span style="color:#CB7676">::*</span><span style="color:#666666">;</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#80A665">laravel</span><span style="color:#CB7676">::</span><span style="color:#5DA994">Application</span><span style="color:#CB7676">::</span><span style="color:#80A665">configure</span><span style="color:#666666">()</span></span>
+<span class="line"><span style="color:#CB7676">    .</span><span style="color:#80A665">with_litebucket_using</span><span style="color:#666666">(</span><span style="color:#CB7676">|</span><span style="color:#BD976A">b</span><span style="color:#CB7676">|</span><span style="color:#666666"> {</span></span>
+<span class="line"><span style="color:#BD976A">        b</span><span style="color:#CB7676">.</span><span style="color:#80A665">sync_mode</span><span style="color:#666666">(</span><span style="color:#80A665">SyncMode</span><span style="color:#CB7676">::</span><span style="color:#5DA994">Batched</span><span style="color:#666666">)</span></span>
+<span class="line"><span style="color:#CB7676">            .</span><span style="color:#80A665">disk_cache_mb</span><span style="color:#666666">(</span><span style="color:#4C9A91">64</span><span style="color:#666666">)</span></span>
+<span class="line"><span style="color:#CB7676">            .</span><span style="color:#80A665">write_lease</span><span style="color:#666666">(</span><span style="color:#4D9375">true</span><span style="color:#666666">)</span></span>
+<span class="line"><span style="color:#CB7676">            .</span><span style="color:#80A665">compact_every</span><span style="color:#666666">(</span><span style="color:#4C9A91">16</span><span style="color:#666666">);</span></span>
+<span class="line"><span style="color:#666666">    })</span></span>
+<span class="line"><span style="color:#CB7676">    .</span><span style="color:#80A665">with_routing</span><span style="color:#666666">(</span><span style="color:#CB7676">|</span><span style="color:#BD976A">routing</span><span style="color:#666666">,</span><span style="color:#BD976A"> _</span><span style="color:#CB7676">|</span><span style="color:#666666"> {</span><span style="color:#758575DD"> /* ... */</span><span style="color:#666666"> })</span></span>
+<span class="line"><span style="color:#CB7676">    .</span><span style="color:#80A665">run</span><span style="color:#666666">()</span></span></code></pre></figure></div><div class="tab-panel" role="tabpanel" id="panel-2-2" aria-labelledby="tab-2-2" hidden><figure class="code" data-lang="dotenv"><figcaption><span class="name"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>.env</span><button class="copy" type="button" aria-label="Copy code"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M10.5 5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5H5"/></svg><span>Copy</span></button></figcaption><pre class="shiki vitesse-dark" tabindex="0"><code><span class="line"><span style="color:#758575DD"># Make LiteBucket the process-default SQLite VFS</span></span>
+<span class="line"><span style="color:#BD976A">LITEBUCKET_VFS</span><span style="color:#666666">=</span><span style="color:#B8A965">1</span></span>
+<span class="line"><span style="color:#BD976A">LITEBUCKET_PREFIX</span><span style="color:#666666">=</span><span style="color:#B8A965">prod/main</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#758575DD"># Bucket credentials are discovered automatically from</span></span>
+<span class="line"><span style="color:#758575DD"># LITEBUCKET_*, S3_*, FILESYSTEM_* (Laravel Cloud) or AWS_* variables.</span></span></code></pre></figure></div></div>
+    </div>
+  </section>
+
+  <section class="pillars" aria-label="Highlights">
+    <div class="wrap pillars-grid">
+      <div class="pillar"><span class="k">Cold boot</span><strong>Lazy 4 KB Range GETs</strong><p>Open a multi-GB database without downloading it. Pages arrive on demand.</p></div>
+      <div class="pillar"><span class="k">Fencing</span><strong><code>If-None-Match: *</code></strong><p>Each commit is a create-only write. Two writers can't both win a transaction.</p></div>
+      <div class="pillar"><span class="k">Security</span><strong>AES-256-GCM per page</strong><p>Encrypted before upload, with a derived key per tenant.</p></div>
+      <div class="pillar"><span class="k">Recovery</span><strong>PITR &amp; zero-copy clones</strong><p>Query any recent commit. Fork production inside the bucket.</p></div>
+    </div>
+  </section>
+
+  <div class="docs-shell">
+    <aside class="sidebar" id="sidebar" aria-label="Documentation">
+      <div class="sidebar-head"><span class="wordmark"><svg class="logo" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2.5" width="20" height="5.5" rx="2" fill="var(--accent)"/><rect x="3.75" y="9.75" width="16.5" height="5.5" rx="2" fill="currentColor" opacity=".9"/><rect x="5.5" y="17" width="13" height="5" rx="2" fill="currentColor" opacity=".38"/></svg><span>litebucket<span class="tld">.dev</span></span></span><button class="icon-btn" type="button" aria-label="Close navigation" data-close-nav><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 5l10 10M15 5 5 15"/></svg></button></div>
+      <button class="sidebar-search" type="button" data-open-search><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="5.5"/><path d="m13 13 4 4"/></svg><span>Quick search</span><kbd>⌘K</kbd></button>
+      <div class="side-label">Documentation</div>
+      <ol class="side-toc"><li><a href="#quick-start"><span class="num">01</span>Quick start</a><ul><li><a href="#install">Install</a></li><li><a href="#enable">Enable it</a></li><li><a href="#customize">Customize fluently</a></li><li><a href="#connect-a-bucket">Connect a bucket</a></li><li><a href="#laravel-cloud">Laravel Cloud auto-setup (zero Postgres, zero disk)</a></li><li><a href="#url-helpers">URL &amp; runtime helpers</a></li></ul></li><li><a href="#how-it-works"><span class="num">02</span>How it works</a><ul><li><a href="#reads">Reads: 1-RTT cold boots &amp; lazy 4 KB pages</a></li><li><a href="#writes">Writes: Batched or Strict</a></li><li><a href="#fencing">Fencing: no split-brain</a></li><li><a href="#bucket-layout">Bucket layout</a></li></ul></li><li><a href="#multi-tenancy"><span class="num">03</span>Multi-tenancy</a><ul><li><a href="#tenant-keys">Per-tenant encryption keys</a></li><li><a href="#tenant-migrations">Migrating across many tenant databases</a></li><li><a href="#offboarding">Offboarding and erasure</a></li></ul></li><li><a href="#encryption"><span class="num">04</span>Encryption</a><ul><li><a href="#keys">Keys</a></li><li><a href="#key-rotation">Zero-downtime key rotation</a></li></ul></li><li><a href="#pitr"><span class="num">05</span>PITR &amp; cloning</a><ul><li><a href="#time-travel">Time-travel queries</a></li><li><a href="#restore">Non-destructive restore</a></li><li><a href="#cloning">Zero-copy clones</a></li></ul></li><li><a href="#scaling"><span class="num">06</span>Scaling &amp; metrics</a><ul><li><a href="#write-forwarding">Write forwarding</a></li><li><a href="#metrics">Prometheus metrics</a></li></ul></li><li><a href="#cli"><span class="num">07</span>CLI &amp; Artisan</a><ul><li><a href="#cli-commands">The <code>litebucket</code> CLI</a></li><li><a href="#artisan">Artisan commands</a></li></ul></li><li><a href="#deploy"><span class="num">08</span>Deployment</a><ul><li><a href="#laravel-cloud">Laravel Cloud</a></li><li><a href="#r2-s3">Cloudflare R2 and AWS S3</a></li><li><a href="#rails-ruby">Ruby on Rails (<code>litebucket</code> gem)</a></li><li><a href="#kamal">Kamal or any VPS</a></li></ul></li><li><a href="#configuration"><span class="num">09</span>Configuration</a></li></ol>
+      <div class="side-label">Resources</div>
+      <ul class="side-links">
+        <li><a href="https://demo.litebucket.dev" rel="noopener">Live demo</a></li>
+        <li><a href="https://tenanted.dev" rel="noopener">tenanted.dev</a></li>
+        <li><a href="https://docs.rs/laravel-litebucket" rel="noopener">API reference (docs.rs)</a></li>
+        <li><a href="https://crates.io/crates/laravel-litebucket" rel="noopener">crates.io</a></li>
+        <li><a href="https://github.com/cole-robertson/litebucket" rel="noopener">GitHub</a></li>
+        <li><a href="/llms.txt">llms.txt</a></li>
+      </ul>
+    </aside>
+    <div class="nav-scrim" data-close-nav></div>
+    <div class="doc">
+<section class="doc-section" aria-labelledby="quick-start">
+  <div class="kicker"><span class="n">01</span>Quick start</div>
+  <h2 id="quick-start"><a class="anchor" href="#quick-start" aria-hidden="true" tabindex="-1">#</a>Up and running in <em>one line</em>.</h2>
+  <p class="lede">Add the crate, call <code>.with_litebucket()</code>, attach a bucket. Your existing queries, transactions and migrations now run on durable object storage.</p>
+  <div class="prose">
+<h3 id="install"><a class="anchor" href="#install" aria-hidden="true" tabindex="-1">#</a>Install</h3>
+<figure class="code" data-lang="bash"><figcaption><span class="name"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>Shell</span><button class="copy" type="button" aria-label="Copy code"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M10.5 5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5H5"/></svg><span>Copy</span></button></figcaption><pre class="shiki vitesse-dark" tabindex="0"><code><span class="line"><span style="color:#80A665">cargo</span><span style="color:#C98A7D"> add</span><span style="color:#C98A7D"> laravel-litebucket</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#758575DD"># Optional: the standalone ops CLI</span></span>
+<span class="line"><span style="color:#80A665">cargo</span><span style="color:#C98A7D"> install</span><span style="color:#C98A7D"> litebucket</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#758575DD"># Optional: coding-agent skill (version-matched docs + rules)</span></span>
+<span class="line"><span style="color:#80A665">npx</span><span style="color:#C98A7D"> skills@latest</span><span style="color:#C98A7D"> add</span><span style="color:#C98A7D"> cole-robertson/litebucket</span><span style="color:#C99076"> --skill</span><span style="color:#C98A7D"> laravel-litebucket</span></span></code></pre></figure>
+
+<h3 id="enable"><a class="anchor" href="#enable" aria-hidden="true" tabindex="-1">#</a>Enable it</h3>
+<p>Import the <code>WithLiteBucket</code> trait and add one line to <code>Application::configure()</code>:</p>
+<figure class="code" data-lang="rust"><figcaption><span class="name"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>src/main.rs</span><button class="copy" type="button" aria-label="Copy code"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M10.5 5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5H5"/></svg><span>Copy</span></button></figcaption><pre class="shiki vitesse-dark" tabindex="0"><code><span class="line"><span style="color:#4D9375">use</span><span style="color:#80A665"> std</span><span style="color:#CB7676">::</span><span style="color:#80A665">process</span><span style="color:#CB7676">::</span><span style="color:#5DA994">ExitCode</span><span style="color:#666666">;</span></span>
+<span class="line"><span style="color:#4D9375">use</span><span style="color:#80A665"> laravel_litebucket</span><span style="color:#CB7676">::</span><span style="color:#80A665">prelude</span><span style="color:#CB7676">::*</span><span style="color:#666666">;</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#4D9375">fn</span><span style="color:#80A665"> main</span><span style="color:#666666">()</span><span style="color:#CB7676"> -></span><span style="color:#5DA994"> ExitCode</span><span style="color:#666666"> {</span></span>
+<span class="line"><span style="color:#80A665">    laravel</span><span style="color:#CB7676">::</span><span style="color:#5DA994">Application</span><span style="color:#CB7676">::</span><span style="color:#80A665">configure</span><span style="color:#666666">()</span></span>
+<span class="line"><span style="color:#CB7676">        .</span><span style="color:#80A665">with_litebucket</span><span style="color:#666666">()</span></span>
+<span class="line"><span style="color:#CB7676">        .</span><span style="color:#80A665">with_routing</span><span style="color:#666666">(</span><span style="color:#CB7676">|</span><span style="color:#BD976A">routing</span><span style="color:#666666">,</span><span style="color:#BD976A"> _</span><span style="color:#CB7676">|</span><span style="color:#666666"> {</span></span>
+<span class="line"><span style="color:#BD976A">            routing</span><span style="color:#CB7676">.</span><span style="color:#80A665">health</span><span style="color:#666666">(</span><span style="color:#C98A7D77">"</span><span style="color:#C98A7D">/up</span><span style="color:#C98A7D77">"</span><span style="color:#666666">);</span></span>
+<span class="line"><span style="color:#BD976A">            routing</span><span style="color:#CB7676">.</span><span style="color:#80A665">routes</span><span style="color:#666666">(</span><span style="color:#CB7676">|</span><span style="color:#BD976A">route</span><span style="color:#CB7676">|</span><span style="color:#666666"> {</span></span>
+<span class="line"><span style="color:#BD976A">                route</span><span style="color:#CB7676">.</span><span style="color:#80A665">get</span><span style="color:#666666">(</span><span style="color:#C98A7D77">"</span><span style="color:#C98A7D">/posts</span><span style="color:#C98A7D77">"</span><span style="color:#666666">,</span><span style="color:#BD976A"> list_posts</span><span style="color:#666666">);</span></span>
+<span class="line"><span style="color:#BD976A">                route</span><span style="color:#CB7676">.</span><span style="color:#80A665">post</span><span style="color:#666666">(</span><span style="color:#C98A7D77">"</span><span style="color:#C98A7D">/posts</span><span style="color:#C98A7D77">"</span><span style="color:#666666">,</span><span style="color:#BD976A"> create_post</span><span style="color:#666666">);</span></span>
+<span class="line"><span style="color:#666666">            });</span></span>
+<span class="line"><span style="color:#666666">        })</span></span>
+<span class="line"><span style="color:#CB7676">        .</span><span style="color:#80A665">run</span><span style="color:#666666">()</span></span>
+<span class="line"><span style="color:#666666">}</span></span></code></pre></figure>
+<p><code>.with_litebucket()</code> registers a service provider that:</p>
+<ul>
+  <li>Always registers <code>litebucket</code> as a named SQLite VFS, so explicit <code>?vfs=litebucket</code> URLs work next to a central Postgres or local database.</li>
+  <li>With <code>LITEBUCKET_VFS=1</code>, also makes it the <strong>process-default</strong> SQLite VFS, so <code>laravel::db::query!</code>, transactions and migrations run against the bucket. If no default connection is configured, it adds one.</li>
+  <li>Registers the <a href="#artisan">11 <code>sqlite:*</code> Artisan commands</a>.</li>
+  <li>Installs a <code>SIGTERM</code> hook that flushes every open database and releases its write lease before the container exits.</li>
+  <li>Prepends <a href="#write-forwarding"><code>WriteForwardingMiddleware</code></a> when <code>LITEBUCKET_ADVERTISE_ADDR</code> is set.</li>
+</ul>
+<p>Without <code>LITEBUCKET_VFS</code>, local SQLite connections get production pragmas instead (WAL, <code>synchronous = NORMAL</code>, <code>busy_timeout = 5000</code>, <code>foreign_keys = ON</code>). Postgres and MySQL connections are never touched.</p>
+
+<h3 id="customize"><a class="anchor" href="#customize" aria-hidden="true" tabindex="-1">#</a>Customize fluently</h3>
+<p>Prefer code over env vars? <code>.with_litebucket_using</code> hands you a <code>LiteBucketBuilder</code>. It starts from the environment, so anything you don't set keeps its env value or default.</p>
+<figure class="code" data-lang="rust"><figcaption><span class="name"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>src/main.rs</span><button class="copy" type="button" aria-label="Copy code"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M10.5 5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5H5"/></svg><span>Copy</span></button></figcaption><pre class="shiki vitesse-dark" tabindex="0"><code><span class="line"><span style="color:#4D9375">use</span><span style="color:#80A665"> laravel_litebucket</span><span style="color:#CB7676">::</span><span style="color:#80A665">prelude</span><span style="color:#CB7676">::*</span><span style="color:#666666">;</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#80A665">laravel</span><span style="color:#CB7676">::</span><span style="color:#5DA994">Application</span><span style="color:#CB7676">::</span><span style="color:#80A665">configure</span><span style="color:#666666">()</span></span>
+<span class="line"><span style="color:#CB7676">    .</span><span style="color:#80A665">with_litebucket_using</span><span style="color:#666666">(</span><span style="color:#CB7676">|</span><span style="color:#BD976A">b</span><span style="color:#CB7676">|</span><span style="color:#666666"> {</span></span>
+<span class="line"><span style="color:#BD976A">        b</span><span style="color:#CB7676">.</span><span style="color:#80A665">sync_mode</span><span style="color:#666666">(</span><span style="color:#80A665">SyncMode</span><span style="color:#CB7676">::</span><span style="color:#5DA994">Batched</span><span style="color:#666666">)</span></span>
+<span class="line"><span style="color:#CB7676">            .</span><span style="color:#80A665">disk_cache_mb</span><span style="color:#666666">(</span><span style="color:#4C9A91">64</span><span style="color:#666666">)</span></span>
+<span class="line"><span style="color:#CB7676">            .</span><span style="color:#80A665">write_lease</span><span style="color:#666666">(</span><span style="color:#4D9375">true</span><span style="color:#666666">)</span></span>
+<span class="line"><span style="color:#CB7676">            .</span><span style="color:#80A665">compact_every</span><span style="color:#666666">(</span><span style="color:#4C9A91">16</span><span style="color:#666666">);</span></span>
+<span class="line"><span style="color:#666666">    })</span></span>
+<span class="line"><span style="color:#CB7676">    .</span><span style="color:#80A665">with_routing</span><span style="color:#666666">(</span><span style="color:#CB7676">|</span><span style="color:#BD976A">routing</span><span style="color:#666666">,</span><span style="color:#BD976A"> _</span><span style="color:#CB7676">|</span><span style="color:#666666"> {</span><span style="color:#758575DD"> /* ... */</span><span style="color:#666666"> })</span></span>
+<span class="line"><span style="color:#CB7676">    .</span><span style="color:#80A665">run</span><span style="color:#666666">()</span></span></code></pre></figure>
+<div class="table-wrap"><table><thead><tr><th>Builder method</th><th>Default</th><th>What it controls</th></tr></thead><tbody><tr><td data-label="Builder method"><code>sync_mode(SyncMode)</code></td><td data-label="Default"><code>Batched</code></td><td data-label="What it controls"><a href="#writes">Batched or Strict</a> commits. Env: <code>LITEBUCKET_SYNC_MODE</code>.</td></tr><tr><td data-label="Builder method"><code>write_lease(bool)</code></td><td data-label="Default"><code>true</code></td><td data-label="What it controls">Fenced single-writer lease in <code>write_lock.json</code>. Env: <code>LITEBUCKET_WRITE_LEASE</code>.</td></tr><tr><td data-label="Builder method"><code>disk_cache_mb(usize)</code></td><td data-label="Default"><code>64</code></td><td data-label="What it controls">L2 NVMe page cache budget; <code>0</code> disables. Env: <code>LITEBUCKET_DISK_CACHE_MB</code>.</td></tr><tr><td data-label="Builder method"><code>refresh_interval_ms(u64)</code></td><td data-label="Default"><code>500</code></td><td data-label="What it controls">Background catch-up interval for readers. Env: <code>LITEBUCKET_REFRESH_MS</code>.</td></tr><tr><td data-label="Builder method"><code>compact_every(u64)</code></td><td data-label="Default"><code>16</code></td><td data-label="What it controls">Auto-compact into snapshot chunks every N transactions; <code>0</code> disables. Env: <code>LITEBUCKET_COMPACT_EVERY</code>.</td></tr><tr><td data-label="Builder method"><code>shared_pool(bool)</code></td><td data-label="Default"><code>true</code></td><td data-label="What it controls">Share L1/L2 caches across pooled connections in one process.</td></tr><tr><td data-label="Builder method"><code>default_vfs(bool)</code></td><td data-label="Default">env</td><td data-label="What it controls">Force the process-default VFS on or off, ignoring <code>LITEBUCKET_VFS</code>.</td></tr><tr><td data-label="Builder method"><code>write_forwarding(bool)</code></td><td data-label="Default">env</td><td data-label="What it controls">Force write forwarding on or off. On by default when <code>LITEBUCKET_ADVERTISE_ADDR</code> is set.</td></tr><tr><td data-label="Builder method"><code>write_forwarding_prefix(..)</code></td><td data-label="Default"><code>LITEBUCKET_PREFIX</code></td><td data-label="What it controls">Scope write forwarding to one database prefix.</td></tr><tr><td data-label="Builder method"><code>without_shutdown_flush()</code></td><td data-label="Default">flush on</td><td data-label="What it controls">Skip the <code>SIGTERM</code> flush listener.</td></tr></tbody></table></div>
+
+<h3 id="connect-a-bucket"><a class="anchor" href="#connect-a-bucket" aria-hidden="true" tabindex="-1">#</a>Connect a bucket</h3>
+<figure class="code" data-lang="dotenv"><figcaption><span class="name"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>.env</span><button class="copy" type="button" aria-label="Copy code"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M10.5 5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5H5"/></svg><span>Copy</span></button></figcaption><pre class="shiki vitesse-dark" tabindex="0"><code><span class="line"><span style="color:#758575DD"># Make LiteBucket the process-default SQLite VFS</span></span>
+<span class="line"><span style="color:#BD976A">LITEBUCKET_VFS</span><span style="color:#666666">=</span><span style="color:#B8A965">1</span></span>
+<span class="line"><span style="color:#BD976A">LITEBUCKET_PREFIX</span><span style="color:#666666">=</span><span style="color:#B8A965">prod/main</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#758575DD"># Bucket credentials are discovered automatically from</span></span>
+<span class="line"><span style="color:#758575DD"># LITEBUCKET_*, S3_*, FILESYSTEM_* (Laravel Cloud) or AWS_* variables.</span></span></code></pre></figure>
+<p>LiteBucket reads S3 settings from the first non-empty variable in each row, so Laravel Cloud Object Storage, Cloudflare R2 and AWS S3 work without renaming anything:</p>
+<div class="table-wrap"><table><thead><tr><th>Setting</th><th>Looked up in order</th><th>Fallback</th></tr></thead><tbody><tr><td data-label="Setting">Endpoint</td><td data-label="Looked up in order"><code>LITEBUCKET_ENDPOINT</code>, <code>S3_ENDPOINT</code>, <code>LITESTREAM_ENDPOINT</code>, <code>FILESYSTEM_ENDPOINT</code>, <code>FILESYSTEM_URL</code>, <code>AWS_ENDPOINT</code>, <code>AWS_ENDPOINT_URL_S3</code>, <code>AWS_ENDPOINT_URL</code>, <code>AWS_URL</code></td><td data-label="Fallback">required</td></tr><tr><td data-label="Setting">Bucket</td><td data-label="Looked up in order"><code>LITEBUCKET_BUCKET</code>, <code>S3_BUCKET</code>, <code>LITESTREAM_BUCKET</code>, <code>FILESYSTEM_BUCKET</code>, <code>AWS_BUCKET</code></td><td data-label="Fallback">required</td></tr><tr><td data-label="Setting">Region</td><td data-label="Looked up in order"><code>LITEBUCKET_REGION</code>, <code>S3_REGION</code>, <code>FILESYSTEM_REGION</code>, <code>AWS_DEFAULT_REGION</code>, <code>AWS_REGION</code></td><td data-label="Fallback"><code>auto</code> for R2 and Laravel Cloud, else <code>us-east-1</code></td></tr><tr><td data-label="Setting">Access key</td><td data-label="Looked up in order"><code>LITEBUCKET_ACCESS_KEY_ID</code>, <code>S3_ACCESS_KEY_ID</code>, <code>LITESTREAM_ACCESS_KEY_ID</code>, <code>FILESYSTEM_ACCESS_KEY_ID</code>, <code>AWS_ACCESS_KEY_ID</code></td><td data-label="Fallback">required</td></tr><tr><td data-label="Setting">Secret key</td><td data-label="Looked up in order"><code>LITEBUCKET_SECRET_ACCESS_KEY</code>, <code>S3_SECRET_ACCESS_KEY</code>, <code>LITESTREAM_SECRET_ACCESS_KEY</code>, <code>FILESYSTEM_SECRET_ACCESS_KEY</code>, <code>AWS_SECRET_ACCESS_KEY</code></td><td data-label="Fallback">required</td></tr><tr><td data-label="Setting">Path-style</td><td data-label="Looked up in order"><code>LITEBUCKET_FORCE_PATH_STYLE</code>, <code>S3_FORCE_PATH_STYLE</code>, <code>FILESYSTEM_USE_PATH_STYLE_ENDPOINT</code>, <code>AWS_USE_PATH_STYLE_ENDPOINT</code></td><td data-label="Fallback">on, except for <code>*.amazonaws.com</code></td></tr></tbody></table></div>
+<p>Then prove your bucket supports everything LiteBucket relies on: create-only writes, compare-and-swap, and range reads.</p>
+<figure class="code" data-lang="bash"><figcaption><span class="name"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>Shell</span><button class="copy" type="button" aria-label="Copy code"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M10.5 5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5H5"/></svg><span>Copy</span></button></figcaption><pre class="shiki vitesse-dark" tabindex="0"><code><span class="line"><span style="color:#80A665">cargo</span><span style="color:#C98A7D"> run</span><span style="color:#C99076"> --</span><span style="color:#C98A7D"> sqlite:doctor</span></span></code></pre></figure>
+
+<h3 id="laravel-cloud"><a class="anchor" href="#laravel-cloud" aria-hidden="true" tabindex="-1">#</a>Laravel Cloud auto-setup (zero Postgres, zero disk)</h3>
+<p>Deploying on <strong>Laravel Cloud</strong> takes two variables and zero manual S3 credentials:</p>
+<ol>
+  <li><strong>Attach a Laravel Cloud Object Storage (R2) bucket</strong> to your environment. Laravel Cloud injects <code>FILESYSTEM_ENDPOINT</code>, <code>FILESYSTEM_BUCKET</code>, <code>FILESYSTEM_ACCESS_KEY_ID</code>, <code>FILESYSTEM_SECRET_ACCESS_KEY</code> and <code>FILESYSTEM_REGION</code> automatically — LiteBucket discovers all of them with zero renaming.</li>
+  <li><strong>Set two environment variables:</strong>
+<figure class="code" data-lang="dotenv"><figcaption><span class="name"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>Laravel Cloud Environment</span><button class="copy" type="button" aria-label="Copy code"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M10.5 5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5H5"/></svg><span>Copy</span></button></figcaption><pre class="shiki vitesse-dark" tabindex="0"><code><span class="line"><span style="color:#BD976A">LITEBUCKET_VFS</span><span style="color:#666666">=</span><span style="color:#B8A965">1</span></span>
+<span class="line"><span style="color:#BD976A">LITEBUCKET_ENCRYPTION_KEY</span><span style="color:#666666">=</span><span style="color:#B8A965">pass:your-strong-secret-passphrase</span></span></code></pre></figure>
+  </li>
+  <li><strong>Wire hybrid strict-central + batched-tenant storage</strong> so local dev and <code>cargo test</code> stay on plain local SQLite while Laravel Cloud runs 100% durable on R2:
+<figure class="code" data-lang="rust"><figcaption><span class="name"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>Real-world Laravel Cloud setup</span><button class="copy" type="button" aria-label="Copy code"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M10.5 5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5H5"/></svg><span>Copy</span></button></figcaption><pre class="shiki vitesse-dark" tabindex="0"><code><span class="line"><span style="color:#758575DD">// src/config/database.rs — strict zero-RPO commits for central users &#x26; orgs</span></span>
+<span class="line"><span style="color:#CB7676">let</span><span style="color:#BD976A"> central_url</span><span style="color:#666666"> =</span><span style="color:#4D9375"> if</span><span style="color:#BD976A"> env</span><span style="color:#CB7676">.</span><span style="color:#80A665">get</span><span style="color:#CB7676">::</span><span style="color:#666666">&#x3C;</span><span style="color:#5DA994">String</span><span style="color:#666666">>(</span><span style="color:#C98A7D77">"</span><span style="color:#C98A7D">LITEBUCKET_VFS</span><span style="color:#C98A7D77">"</span><span style="color:#666666">)</span><span style="color:#CB7676">.</span><span style="color:#80A665">as_deref</span><span style="color:#666666">()</span><span style="color:#CB7676"> ==</span><span style="color:#5DA994"> Ok</span><span style="color:#666666">(</span><span style="color:#C98A7D77">"</span><span style="color:#C98A7D">1</span><span style="color:#C98A7D77">"</span><span style="color:#666666">)</span><span style="color:#666666"> {</span></span>
+<span class="line"><span style="color:#80A665">    laravel_litebucket</span><span style="color:#CB7676">::</span><span style="color:#80A665">database_url_strict</span><span style="color:#666666">(</span><span style="color:#C98A7D77">"</span><span style="color:#C98A7D">central/main</span><span style="color:#C98A7D77">"</span><span style="color:#666666">)</span></span>
+<span class="line"><span style="color:#666666">}</span><span style="color:#4D9375"> else</span><span style="color:#666666"> {</span></span>
+<span class="line"><span style="color:#C98A7D77">    "</span><span style="color:#C98A7D">sqlite://storage/database/central.sqlite3?mode=rwc</span><span style="color:#C98A7D77">"</span><span style="color:#CB7676">.</span><span style="color:#80A665">to_owned</span><span style="color:#666666">()</span></span>
+<span class="line"><span style="color:#666666">};</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#758575DD">// src/app.rs — 1-line R2 tenant DBs when LITEBUCKET_VFS=1, local SQLite in dev/tests</span></span>
+<span class="line"><span style="color:#80A665">laravel</span><span style="color:#CB7676">::</span><span style="color:#5DA994">Application</span><span style="color:#CB7676">::</span><span style="color:#80A665">configure</span><span style="color:#666666">()</span></span>
+<span class="line"><span style="color:#CB7676">    .</span><span style="color:#80A665">with_litebucket</span><span style="color:#666666">()</span></span>
+<span class="line"><span style="color:#CB7676">    .</span><span style="color:#80A665">with_tenancy_using</span><span style="color:#666666">(</span><span style="color:#CB7676">|</span><span style="color:#BD976A">t</span><span style="color:#CB7676">|</span><span style="color:#666666"> {</span></span>
+<span class="line"><span style="color:#BD976A">        t</span><span style="color:#CB7676">.</span><span style="color:#80A665">litebucket_from_env</span><span style="color:#666666">()</span></span>
+<span class="line"><span style="color:#CB7676">            .</span><span style="color:#80A665">central_connection</span><span style="color:#666666">(</span><span style="color:#C98A7D77">"</span><span style="color:#C98A7D">central</span><span style="color:#C98A7D77">"</span><span style="color:#666666">)</span></span>
+<span class="line"><span style="color:#CB7676">            .</span><span style="color:#80A665">auto_create</span><span style="color:#666666">(</span><span style="color:#4D9375">false</span><span style="color:#666666">);</span></span>
+<span class="line"><span style="color:#666666">    })</span></span></code></pre></figure>
+  </li>
+</ol>
+<p>That exact setup powers <a href="https://demo.litebucket.dev" rel="noopener">demo.litebucket.dev</a> on Laravel Cloud — zero database service, zero persistent volume, ~1 s cold-pod hydration from R2 after container stop/start.</p>
+
+<h3 id="url-helpers"><a class="anchor" href="#url-helpers" aria-hidden="true" tabindex="-1">#</a>URL &amp; runtime helpers</h3>
+<div class="table-wrap"><table><thead><tr><th>Helper</th><th>What it returns / does</th></tr></thead><tbody><tr><td data-label="Helper"><code>database_url("app/main")</code></td><td data-label="What it returns / does">Builds a <code>sqlx-sqlite</code>-compatible LiteBucket URL using your configured defaults.</td></tr><tr><td data-label="Helper"><code>database_url_strict("central/main")</code></td><td data-label="What it returns / does">Same, pinned to <code>sync=strict</code> so every commit is durable in the bucket before returning (ideal for auth/billing/central DBs).</td></tr><tr><td data-label="Helper"><code>tenanted_database_url("tenants/{tenant}/main")</code></td><td data-label="What it returns / does">Per-tenant URL template with explicit prefix, write lease and <code>tenant_key_id={tenant}</code> (wired automatically by <code>t.litebucket()</code>).</td></tr><tr><td data-label="Helper"><code>with_durable_commit(prefix, || async { … })</code></td><td data-label="What it returns / does">Runs an async write and immediately flushes staged frames for <code>prefix</code> to the bucket (RPO = 0) while keeping the active write lease hot in RAM.</td></tr><tr><td data-label="Helper"><code>flush_prefix(prefix)</code> / <code>flush_staged_dbs()</code></td><td data-label="What it returns / does">Request-boundary flush of staged Batched commits without releasing distributed write leases.</td></tr><tr><td data-label="Helper"><code>flush_all_open_dbs()</code> / <code>begin_shutdown_drain()</code></td><td data-label="What it returns / does">Graceful shutdown / <code>SIGTERM</code> handoff: drains up to 16 open DBs in parallel over HTTP/2 and releases every <code>write_lock.json</code> lease. <code>begin_shutdown_drain()</code> also engages the <code>is_draining()</code> write barrier so late in-flight writes flush synchronously.</td></tr><tr><td data-label="Helper"><code>is_draining()</code></td><td data-label="What it returns / does">Returns <code>true</code> once <code>SIGTERM</code> / <code>begin_shutdown_drain()</code> has fired — wire into <code>/up</code> or <code>/ready</code> readiness probes to return <code>503</code> immediately during rolling deploys.</td></tr><tr><td data-label="Helper"><code>with_retry(3, || async { … })</code></td><td data-label="What it returns / does">Retries transient <code>SQLITE_BUSY</code> / 412 contention errors in Strict multi-writer mode.</td></tr><tr><td data-label="Helper"><code>write_owner_addr()</code> / <code>write_owner_addr_for(prefix)</code></td><td data-label="What it returns / does">Returns the private URL of the replica holding the write lease (~50 ns in RAM), or <code>None</code> when local. Cold multi-tenant DBs automatically probe <code>write_lock.json</code> via a 3 s RAM cache.</td></tr></tbody></table></div>
+<aside class="callout "><div class="callout-title">Tip</div><p>Set <code>LITEBUCKET_PREFIX</code> explicitly for single-DB apps. The CLI and Artisan commands default to <code>app/db</code>, so an explicit prefix keeps your app and your tooling pointed at the same database.</p></aside>
+</div>
+</section>
+<section class="doc-section" aria-labelledby="how-it-works">
+  <div class="kicker"><span class="n">02</span>How it works</div>
+  <h2 id="how-it-works"><a class="anchor" href="#how-it-works" aria-hidden="true" tabindex="-1">#</a>SQLite, with the bucket as its <em>disk</em>.</h2>
+  <p class="lede">LiteBucket is a SQLite VFS that runs inside your process. SQLite asks for pages; LiteBucket serves them from memory, local NVMe, or the bucket, and ships every commit as an immutable object.</p>
+  <div class="prose">
+
+<figure class="diagram" aria-labelledby="diagram-cap">
+<svg class="wide" viewBox="0 0 960 400" role="img" aria-label="Your app calls SQLite, which reads through the litebucket VFS, an L1 RAM cache and an L2 NVMe cache, and writes immutable LTX objects to the bucket.">
+  <defs>
+    <marker id="ah-w" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path class="d-head" d="M0 0L8 4L0 8z"/></marker>
+    <marker id="ahh-w" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path class="d-head hot" d="M0 0L8 4L0 8z"/></marker>
+  </defs>
+  <rect class="d-frame" x="16" y="16" width="604" height="368" rx="18"/>
+  <text class="d-label" x="40" y="46">YOUR CONTAINER · ONE PROCESS</text>
+
+  <rect class="d-box" x="36" y="68" width="196" height="88" rx="12"/>
+  <text class="d-title" x="56" y="102">Your app</text>
+  <text class="d-mono" x="56" y="126">query! · sqlx · rusqlite</text>
+
+  <path class="d-line" d="M232 112H266" marker-end="url(#ah-w)"/>
+
+  <rect class="d-box hot" x="272" y="68" width="200" height="88" rx="12"/>
+  <text class="d-title" x="292" y="102">litebucket-vfs</text>
+  <text class="d-sub" x="292" y="126">SQLite VFS, in-process (C ABI)</text>
+
+  <path class="d-line" d="M372 156V190" marker-end="url(#ah-w)"/>
+  <rect class="d-box" x="272" y="196" width="200" height="72" rx="12"/>
+  <text class="d-label" x="292" y="222">L1 · RAM</text>
+  <text class="d-sub" x="292" y="246">LRU of 4 KB pages</text>
+
+  <path class="d-line" d="M372 268V290" marker-end="url(#ah-w)"/>
+  <rect class="d-box" x="272" y="296" width="200" height="72" rx="12"/>
+  <text class="d-label" x="292" y="322">L2 · NVMe</text>
+  <text class="d-sub" x="292" y="346">CRC32C + key-hash per slot</text>
+
+  <rect class="d-pill" x="36" y="196" width="196" height="160" rx="12"/>
+  <text class="d-label" x="56" y="222">COMMIT PATH</text>
+  <text class="d-mono" x="56" y="252">Batched → RAM, upload</text>
+  <text class="d-mono" x="56" y="270">  at t = 0 by flusher</text>
+  <text class="d-mono" x="56" y="298">Strict  → upload, then</text>
+  <text class="d-mono" x="56" y="316">  COMMIT returns</text>
+  <text class="d-mono" x="56" y="342">SIGTERM → drain + release</text>
+
+  <path class="d-line hot" d="M472 100H652" marker-end="url(#ahh-w)"/>
+  <text class="d-accent" x="490" y="88">PUT If-None-Match: *</text>
+  <path class="d-line" d="M472 340H652" marker-end="url(#ah-w)"/>
+  <text class="d-mono" x="490" y="328">Range GET · 4 KB</text>
+
+  <rect class="d-bucket" x="660" y="16" width="284" height="368" rx="18"/>
+  <text class="d-label" x="684" y="46">OBJECT STORAGE BUCKET</text>
+  <text class="d-title" x="684" y="76">S3 · R2 · Laravel Cloud</text>
+  <text class="d-key" x="684" y="130">ltx/{txid}.ltx</text>
+  <text class="d-sub" x="684" y="150">one immutable frame per commit</text>
+  <text class="d-key" x="684" y="194">snapshots/c{idx}-{txid}-{uniq}.ltx</text>
+  <text class="d-sub" x="684" y="214">compacted page chunks</text>
+  <text class="d-key" x="684" y="258">manifest.json</text>
+  <text class="d-sub" x="684" y="278">current snapshot, CAS-updated</text>
+  <text class="d-key" x="684" y="322">write_lock.json</text>
+  <text class="d-sub" x="684" y="342">fenced write lease</text>
+</svg>
+<svg class="narrow" viewBox="0 0 400 760" role="img" aria-label="Your app calls SQLite, which reads through the litebucket VFS, an L1 RAM cache and an L2 NVMe cache, and writes immutable LTX objects to the bucket.">
+  <defs>
+    <marker id="ah-n" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path class="d-head" d="M0 0L8 4L0 8z"/></marker>
+    <marker id="ahh-n" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path class="d-head hot" d="M0 0L8 4L0 8z"/></marker>
+  </defs>
+  <rect class="d-frame" x="8" y="8" width="384" height="420" rx="18"/>
+  <text class="d-label" x="28" y="38">YOUR CONTAINER · ONE PROCESS</text>
+  <rect class="d-box" x="28" y="56" width="300" height="68" rx="12"/>
+  <text class="d-title" x="48" y="86">Your app</text>
+  <text class="d-mono" x="48" y="108">query! · sqlx · rusqlite</text>
+  <path class="d-line" d="M178 124V146" marker-end="url(#ah-n)"/>
+  <rect class="d-box hot" x="28" y="152" width="300" height="68" rx="12"/>
+  <text class="d-title" x="48" y="182">litebucket-vfs</text>
+  <text class="d-sub" x="48" y="204">SQLite VFS, in-process (C ABI)</text>
+  <path class="d-line" d="M178 220V242" marker-end="url(#ah-n)"/>
+  <rect class="d-box" x="28" y="248" width="300" height="68" rx="12"/>
+  <text class="d-label" x="48" y="274">L1 · RAM</text>
+  <text class="d-sub" x="48" y="298">LRU of 4 KB pages</text>
+  <path class="d-line" d="M178 316V338" marker-end="url(#ah-n)"/>
+  <rect class="d-box" x="28" y="344" width="300" height="68" rx="12"/>
+  <text class="d-label" x="48" y="370">L2 · NVMe</text>
+  <text class="d-sub" x="48" y="394">CRC32C + key-hash per slot</text>
+  <path class="d-line hot" d="M328 186H360V500" marker-end="url(#ahh-n)"/>
+  <path class="d-line" d="M100 412V500" marker-end="url(#ah-n)"/>
+  <text class="d-accent" x="346" y="470" text-anchor="end">PUT If-None-Match: *</text>
+  <text class="d-mono" x="112" y="470">Range GET</text>
+  <rect class="d-bucket" x="8" y="508" width="384" height="244" rx="18"/>
+  <text class="d-label" x="28" y="538">OBJECT STORAGE BUCKET</text>
+  <text class="d-title" x="28" y="566">S3 · R2 · Laravel Cloud</text>
+  <text class="d-key" x="28" y="606">ltx/{txid}.ltx</text>
+  <text class="d-sub" x="28" y="624">one immutable frame per commit</text>
+  <text class="d-key" x="28" y="654">snapshots/c{idx}-{txid}-{uniq}.ltx</text>
+  <text class="d-key" x="28" y="690">manifest.json</text>
+  <text class="d-key" x="28" y="726">write_lock.json</text>
+</svg>
+<figcaption id="diagram-cap">Reads come from RAM, then NVMe, then 4 KB Range GETs. Each commit is uploaded as a new immutable object.</figcaption>
+</figure>
+
+<h3 id="reads"><a class="anchor" href="#reads" aria-hidden="true" tabindex="-1">#</a>Reads: 1-RTT cold boots &amp; lazy 4 KB pages</h3>
+<p>Opening a database doesn't download it. LiteBucket multiplexes Wave 1 over a shared <strong>HTTP/2</strong> connection (with cold-open singleflight so concurrent pool opens share one boot), fetches only the 4 KB pages SQLite actually touches, and coalesces sequential runs. Small compacted databases (&le; 64 KB) carry an encrypted inline chunk inside <code>manifest.json</code> so cold opens warm L1+L2 in <strong>1 single RTT (~70–90 ms WAN)</strong> with zero Range GETs; multi-GB databases stay queryable after two round trips.</p>
+<ul>
+  <li><strong>L1 (RAM):</strong> a bounded LRU of pages (1,024 pages by default, <code>LITEBUCKET_CACHE_PAGES</code>), shared across pooled connections with zero-allocation warm reads (~1 &mu;s p50).</li>
+  <li><strong>L2 (NVMe):</strong> a 64 MB ring on local disk. Every slot carries <code>key_hash · offset · CRC32C</code>, so after a <code>SIGKILL</code> mid-write a torn or stale slot is detected and refetched from the bucket, never served.</li>
+  <li><strong>Non-blocking cold page faults:</strong> S3/R2 Range GETs and AES-GCM decryption run completely off-lock, so a cold page fault never stalls warm readers or writers on the same database.</li>
+</ul>
+
+<h3 id="writes"><a class="anchor" href="#writes" aria-hidden="true" tabindex="-1">#</a>Writes: Batched or Strict</h3>
+<div class="duo">
+  <div>
+    <h4><code>SyncMode::Batched</code> <span class="tag">default</span></h4>
+    <div class="big">~50–200<small> µs per commit</small></div>
+    <p><code>COMMIT</code> lands in an in-memory staging buffer and wakes the background flusher immediately via a <code>Condvar</code>. Staged pages ship as one LTX frame. Flushes also happen at 64 staged pages, on <code>flush_db()</code>, on connection close, and on <code>SIGTERM</code>.</p>
+  </div>
+  <div>
+    <h4><code>SyncMode::Strict</code></h4>
+    <div class="big">RPO = 0<small> per commit</small></div>
+    <p>Every <code>COMMIT</code> uploads its LTX frame with <code>If-None-Match: *</code> before returning. Nothing acknowledged is lost, even on <code>SIGKILL</code>. Set <code>LITEBUCKET_SYNC_MODE=strict</code>.</p>
+  </div>
+</div>
+<p>Batched mode survives deploys, stops and hibernation because <code>SIGTERM</code> drains the buffer. A hard <code>SIGKILL</code> or power loss can drop commits that were still staged. When a single write must be durable before you respond, flush just that one:</p>
+<figure class="code" data-lang="rust"><figcaption><span class="name"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>src/http/checkout.rs</span><button class="copy" type="button" aria-label="Copy code"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M10.5 5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5H5"/></svg><span>Copy</span></button></figcaption><pre class="shiki vitesse-dark" tabindex="0"><code><span class="line"><span style="color:#4D9375">use</span><span style="color:#80A665"> laravel</span><span style="color:#CB7676">::</span><span style="color:#DBD7CAEE">db</span><span style="color:#666666">;</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#80A665">db</span><span style="color:#CB7676">::</span><span style="color:#80A665">query!</span><span style="color:#666666">(</span><span style="color:#C98A7D77">"</span><span style="color:#C98A7D">INSERT INTO payments (order_id, cents) VALUES (</span><span style="color:#666666">{</span><span style="color:#C98A7D">order_id</span><span style="color:#666666">}</span><span style="color:#C98A7D">, </span><span style="color:#666666">{</span><span style="color:#C98A7D">cents</span><span style="color:#666666">}</span><span style="color:#C98A7D">)</span><span style="color:#C98A7D77">"</span><span style="color:#666666">)</span></span>
+<span class="line"><span style="color:#CB7676">    .</span><span style="color:#80A665">insert</span><span style="color:#666666">()</span></span>
+<span class="line"><span style="color:#CB7676">    .</span><span style="color:#4D9375">await</span><span style="color:#CB7676">?</span><span style="color:#666666">;</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#758575DD">// Durable in the bucket before we respond. Everything else stays sub-millisecond.</span></span>
+<span class="line"><span style="color:#80A665">laravel_litebucket</span><span style="color:#CB7676">::</span><span style="color:#80A665">flush_db</span><span style="color:#666666">()</span><span style="color:#CB7676">.</span><span style="color:#4D9375">await</span><span style="color:#CB7676">?</span><span style="color:#666666">;</span></span></code></pre></figure>
+
+<h3 id="fencing"><a class="anchor" href="#fencing" aria-hidden="true" tabindex="-1">#</a>Fencing: no split-brain</h3>
+<p>Each commit is written to <code>ltx/{txid}.ltx</code> with <code>If-None-Match: *</code>. S3 lets exactly one writer create a given key, so two containers can never both commit transaction 42. The loser gets <code>412 Precondition Failed</code> and catches up. The write lease in <code>write_lock.json</code> moves with <code>If-Match</code> ETag compare-and-swap, so during a rolling deploy the old container drains, releases the lease, and the new one takes over.</p>
+<p><code>sqlite:doctor</code> checks that your bucket really enforces both conditions before you trust it with data. With several Strict writers, wrap contended writes in <code>with_retry</code>:</p>
+<figure class="code" data-lang="rust"><figcaption><span class="name"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>Rust</span><button class="copy" type="button" aria-label="Copy code"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M10.5 5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5H5"/></svg><span>Copy</span></button></figcaption><pre class="shiki vitesse-dark" tabindex="0"><code><span class="line"><span style="color:#4D9375">use</span><span style="color:#80A665"> laravel_litebucket</span><span style="color:#CB7676">::</span><span style="color:#DBD7CAEE">with_retry</span><span style="color:#666666">;</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#758575DD">// Strict mode with several writers: on SQLITE_BUSY / 412 it catches up and retries.</span></span>
+<span class="line"><span style="color:#80A665">with_retry</span><span style="color:#666666">(</span><span style="color:#4C9A91">3</span><span style="color:#666666">,</span><span style="color:#CB7676"> ||</span><span style="color:#4D9375"> async</span><span style="color:#666666"> {</span></span>
+<span class="line"><span style="color:#80A665">    db</span><span style="color:#CB7676">::</span><span style="color:#80A665">query!</span><span style="color:#666666">(</span><span style="color:#C98A7D77">"</span><span style="color:#C98A7D">UPDATE counters SET n = n + 1 WHERE id = 1</span><span style="color:#C98A7D77">"</span><span style="color:#666666">)</span><span style="color:#CB7676">.</span><span style="color:#80A665">statement</span><span style="color:#666666">()</span><span style="color:#CB7676">.</span><span style="color:#4D9375">await</span></span>
+<span class="line"><span style="color:#666666">})</span></span>
+<span class="line"><span style="color:#CB7676">.</span><span style="color:#4D9375">await</span><span style="color:#CB7676">?</span><span style="color:#666666">;</span></span></code></pre></figure>
+
+<h3 id="bucket-layout"><a class="anchor" href="#bucket-layout" aria-hidden="true" tabindex="-1">#</a>Bucket layout</h3>
+<div class="tree" role="figure" aria-label="Objects stored under a database prefix"><span class="k">prod/main/</span>
+├── <span class="k">ltx/0000000000000001.ltx</span>                    <span class="c">one immutable frame per commit (txid, 16 hex digits)</span>
+├── <span class="k">snapshots/c00000000-0000000000000040-3f9a1c2e7b4d.ltx</span>  <span class="c">compacted chunk</span>
+├── <span class="k">manifest.json</span>                               <span class="c">current snapshot + chunk map</span>
+└── <span class="k">write_lock.json</span>                             <span class="c">fenced write lease + owner address</span></div>
+<p>Every 16 transactions (<code>compact_every</code>) history is compacted into snapshot chunks. Untouched chunks are reused, small compacted chunks (&le; 64 KB) are embedded encrypted inside <code>manifest.json</code> for 1-RTT cold boots, and frames outside the retention window are garbage-collected. A fixed process-wide background scheduler (shared flush &amp; lease worker pools with activity-gated standby polling) handles thousands of open tenant databases without spawning per-database OS threads.</p>
+</div>
+</section>
+<section class="doc-section" aria-labelledby="multi-tenancy">
+  <div class="kicker"><span class="n">03</span>Multi-tenancy</div>
+  <h2 id="multi-tenancy"><a class="anchor" href="#multi-tenancy" aria-hidden="true" tabindex="-1">#</a>One database per tenant. <em>One bucket.</em></h2>
+  <p class="lede">Pair LiteBucket with <a href="https://tenanted.dev" rel="noopener">laravel-tenanted</a> and every tenant gets its own SQLite database under its own prefix, with its own encryption key.</p>
+  <div class="prose">
+<figure class="code" data-lang="rust"><figcaption><span class="name"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>src/main.rs</span><button class="copy" type="button" aria-label="Copy code"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M10.5 5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5H5"/></svg><span>Copy</span></button></figcaption><pre class="shiki vitesse-dark" tabindex="0"><code><span class="line"><span style="color:#4D9375">use</span><span style="color:#80A665"> laravel_litebucket</span><span style="color:#CB7676">::</span><span style="color:#80A665">prelude</span><span style="color:#CB7676">::*</span><span style="color:#666666">;</span></span>
+<span class="line"><span style="color:#4D9375">use</span><span style="color:#80A665"> laravel_tenanted</span><span style="color:#CB7676">::</span><span style="color:#5DA994">WithTenancy</span><span style="color:#666666">;</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#80A665">laravel</span><span style="color:#CB7676">::</span><span style="color:#5DA994">Application</span><span style="color:#CB7676">::</span><span style="color:#80A665">configure</span><span style="color:#666666">()</span></span>
+<span class="line"><span style="color:#CB7676">    .</span><span style="color:#80A665">with_litebucket</span><span style="color:#666666">()</span></span>
+<span class="line"><span style="color:#CB7676">    .</span><span style="color:#80A665">with_tenancy_using</span><span style="color:#666666">(</span><span style="color:#CB7676">|</span><span style="color:#BD976A">t</span><span style="color:#CB7676">|</span><span style="color:#666666"> {</span></span>
+<span class="line"><span style="color:#BD976A">        t</span><span style="color:#CB7676">.</span><span style="color:#80A665">litebucket</span><span style="color:#666666">()</span></span>
+<span class="line"><span style="color:#CB7676">            .</span><span style="color:#80A665">subdomain</span><span style="color:#666666">(</span><span style="color:#C98A7D77">"</span><span style="color:#C98A7D">example.com</span><span style="color:#C98A7D77">"</span><span style="color:#666666">);</span></span>
+<span class="line"><span style="color:#666666">    })</span></span>
+<span class="line"><span style="color:#CB7676">    .</span><span style="color:#80A665">with_routing</span><span style="color:#666666">(</span><span style="color:#CB7676">|</span><span style="color:#BD976A">routing</span><span style="color:#666666">,</span><span style="color:#BD976A"> _</span><span style="color:#CB7676">|</span><span style="color:#666666"> {</span><span style="color:#758575DD"> /* ... */</span><span style="color:#666666"> })</span></span>
+<span class="line"><span style="color:#CB7676">    .</span><span style="color:#80A665">run</span><span style="color:#666666">()</span></span></code></pre></figure>
+<p><code>t.litebucket()</code> wires the tenant database URL, per-tenant HKDF encryption, existence check, discovery, and GDPR shred hooks for <code>tenants/{tenant}/main</code> in one call:</p>
+<div class="table-wrap"><table><thead><tr><th>Method</th><th>Prefix</th><th>When to use</th></tr></thead><tbody><tr><td data-label="Method"><code>t.litebucket()</code></td><td data-label="Prefix"><code>tenants/{tenant}/main</code></td><td data-label="When to use">Default production multi-tenancy on S3 / R2.</td></tr><tr><td data-label="Method"><code>t.litebucket_prefix("orgs")</code></td><td data-label="Prefix"><code>orgs/{tenant}/main</code></td><td data-label="When to use">Custom root prefix inside your bucket.</td></tr><tr><td data-label="Method"><code>t.litebucket_from_env()</code></td><td data-label="Prefix"><code>tenants/{tenant}/main</code></td><td data-label="When to use">Activates LiteBucket when <code>LITEBUCKET_VFS=1</code>; falls back to local SQLite in dev &amp; tests.</td></tr><tr><td data-label="Method"><code>tenanted_database_url(…)</code> + <code>s3_*</code> hooks</td><td data-label="Prefix">Any template</td><td data-label="When to use">Low-level building blocks if you need custom hook composition.</td></tr></tbody></table></div>
+<p>For tenant <code>acme</code>, the template renders to:</p>
+<figure class="code" data-lang="text"><figcaption><span class="name"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>Rendered URL</span><button class="copy" type="button" aria-label="Copy code"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M10.5 5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5H5"/></svg><span>Copy</span></button></figcaption><pre class="shiki vitesse-dark" tabindex="0"><code><span class="line"><span>sqlite://tenants/acme/main;prefix=tenants/acme/main;sync=batched;write_lease=1;refresh_ms=500;disk_cache_mb=64;compact_every=16;retain_txids=32;tenant_key_id=acme?mode=rwc&#x26;vfs=litebucket</span></span></code></pre></figure>
+<p>Tenant IDs are validated before they reach a URL or an object key: 1–63 characters of <code>[a-z0-9_-]</code>, starting with a letter or digit. <code>../evil</code> is rejected.</p>
+
+<h3 id="tenant-keys"><a class="anchor" href="#tenant-keys" aria-hidden="true" tabindex="-1">#</a>Per-tenant encryption keys</h3>
+<p>Set one master key, <code>LITEBUCKET_ENCRYPTION_KEY</code>. Each tenant database derives its own 256-bit key with RFC 5869 HKDF-SHA256 (salt <code>litebucket-tenant-v1</code>, info <code>tenant:&lt;id&gt;</code>). Acme's key can't read Globex's pages, and neither can the raw master key. Rotating the master rotates every tenant, because the previous key is derived per tenant too.</p>
+<p>To opt a deployment out of per-tenant derivation, use <code>tenanted_database_url_with_opts(template, false)</code>.</p>
+
+<h3 id="tenant-migrations"><a class="anchor" href="#tenant-migrations" aria-hidden="true" tabindex="-1">#</a>Migrating across many tenant databases</h3>
+<p>With <code>laravel-tenanted</code> + LiteBucket, deploys stay fast whether you have 10 tenants or 50,000:</p>
+<ul>
+  <li><strong>Lazy on first touch (default):</strong> Dormant tenant buckets are never downloaded on deploy. The first request for a tenant acquires a per-tenant lock, runs only pending transactional migrations, and caches the tenant as migrated. Fenced write leases + <code>If-None-Match: *</code> prevent two cold pods from racing.</li>
+  <li><strong>Eager rollout:</strong> Run <code>cargo run -- tenant:migrate --all</code> (powered by <code>s3_discover_tenants</code>) to upgrade every discovered tenant bounded by <code>TENANT_MAX_OPEN</code>, or fan out jobs across a queue for 10,000+ tenants.</li>
+</ul>
+<p>See <a href="https://tenanted.dev/docs/models-migrations-and-central/#running-migrations-across-many-customer-databases" rel="noopener">Running migrations across many customer databases</a> for expand-and-contract rolling deploy guidelines.</p>
+
+<h3 id="offboarding"><a class="anchor" href="#offboarding" aria-hidden="true" tabindex="-1">#</a>Offboarding and erasure</h3>
+<figure class="code" data-lang="bash"><figcaption><span class="name"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>Shell</span><button class="copy" type="button" aria-label="Copy code"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M10.5 5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5H5"/></svg><span>Copy</span></button></figcaption><pre class="shiki vitesse-dark" tabindex="0"><code><span class="line"><span style="color:#758575DD"># Through laravel-tenanted (calls s3_shred_tenant)</span></span>
+<span class="line"><span style="color:#80A665">cargo</span><span style="color:#C98A7D"> run</span><span style="color:#C99076"> --</span><span style="color:#C98A7D"> tenant:delete</span><span style="color:#C98A7D"> acme</span><span style="color:#C99076"> --force</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#758575DD"># Or any prefix directly</span></span>
+<span class="line"><span style="color:#80A665">cargo</span><span style="color:#C98A7D"> run</span><span style="color:#C99076"> --</span><span style="color:#C98A7D"> sqlite:shred</span><span style="color:#C99076"> --prefix</span><span style="color:#C98A7D"> tenants/acme/main</span><span style="color:#C99076"> --yes</span></span></code></pre></figure>
+<aside class="callout warn"><div class="callout-title">Versioned buckets</div><p>Shredding deletes every current object under the prefix and verifies none remain. If your bucket has object versioning enabled, the provider keeps noncurrent versions. Add a lifecycle rule that expires them so erasure is complete.</p></aside>
+<a class="family" href="https://tenanted.dev" rel="noopener"><span class="fam-logo"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2" width="9" height="9" rx="2.2" fill="currentColor" opacity=".9"/><rect x="13" y="2" width="9" height="9" rx="2.2" fill="currentColor" opacity=".35"/><rect x="2" y="13" width="9" height="9" rx="2.2" fill="currentColor" opacity=".35"/><rect x="13" y="13" width="9" height="9" rx="2.2" fill="#dc2626"/></svg></span><span><strong>tenanted.dev</strong><span>Database-per-tenant multi-tenancy for Laravel for Rust: resolution, fail-closed guards, tenant-scoped cache, queues and files.</span></span><svg viewBox="0 0 16 16" aria-hidden="true" class="arrow"><path d="M3 8h10M9 4l4 4-4 4"/></svg></a>
+</div>
+</section>
+<section class="doc-section" aria-labelledby="encryption">
+  <div class="kicker"><span class="n">04</span>Encryption &amp; security</div>
+  <h2 id="encryption"><a class="anchor" href="#encryption" aria-hidden="true" tabindex="-1">#</a>The bucket never sees <em>plaintext</em>.</h2>
+  <p class="lede">Set one key and every SQLite page is encrypted inside your process with AES-256-GCM before it is uploaded.</p>
+  <div class="prose">
+<div class="envelope" role="figure" aria-label="Encrypted page layout: 12-byte nonce, 4096-byte ciphertext, 16-byte tag">
+  <div class="env-row">
+    <div class="env-nonce">nonce<small>12 B · CSPRNG</small></div>
+    <div class="env-ct">ciphertext<small>4,096 B · one SQLite page</small></div>
+    <div class="env-tag">tag<small>16 B · GCM</small></div>
+  </div>
+  <div class="env-aad">AAD binds <span>txid</span><span>pgno</span><span>page_size</span><span>is_snapshot</span></div>
+</div>
+<p>Each page becomes <code>nonce ‖ ciphertext ‖ tag</code>, 4,124 bytes for a 4 KB page. The associated data binds the page to its transaction, page number, size and snapshot flag, so a page copied to another slot or replayed into another transaction fails authentication. Every encryption draws a fresh 96-bit nonce from the OS CSPRNG, so nonces are never reused across retries, clones or re-chunking.</p>
+<p>Because encryption is per page, lazy Range GETs still fetch and decrypt single pages. You keep cold-boot speed and the object store only ever holds ciphertext.</p>
+
+<h3 id="keys"><a class="anchor" href="#keys" aria-hidden="true" tabindex="-1">#</a>Keys</h3>
+<figure class="code" data-lang="dotenv"><figcaption><span class="name"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>.env</span><button class="copy" type="button" aria-label="Copy code"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M10.5 5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5H5"/></svg><span>Copy</span></button></figcaption><pre class="shiki vitesse-dark" tabindex="0"><code><span class="line"><span style="color:#758575DD"># 32 random bytes as 64 hex characters (recommended)</span></span>
+<span class="line"><span style="color:#758575DD">#   openssl rand -hex 32</span></span>
+<span class="line"><span style="color:#BD976A">LITEBUCKET_ENCRYPTION_KEY</span><span style="color:#666666">=</span><span style="color:#B8A965">hex:&#x3C;64 hex characters></span></span></code></pre></figure>
+<div class="table-wrap"><table><thead><tr><th>Format</th><th>Example</th><th>Notes</th></tr></thead><tbody><tr><td data-label="Format">64-character hex</td><td data-label="Example"><code>hex:9f3c…</code>, <code>0x9f3c…</code> or bare</td><td data-label="Notes">Recommended.</td></tr><tr><td data-label="Format">32-byte base64</td><td data-label="Example"><code>base64:n8x…=</code> or bare</td><td data-label="Notes">Standard or URL-safe alphabet.</td></tr><tr><td data-label="Format">Passphrase</td><td data-label="Example"><code>pass:correct horse battery staple</code></td><td data-label="Notes">Stretched with PBKDF2-HMAC-SHA256, 100,000 iterations. Fine for development; use a random key in production.</td></tr></tbody></table></div>
+
+<h3 id="key-rotation"><a class="anchor" href="#key-rotation" aria-hidden="true" tabindex="-1">#</a>Zero-downtime key rotation</h3>
+<ol class="steps">
+  <li><strong>Deploy both keys.</strong> Put the new key in <code>LITEBUCKET_ENCRYPTION_KEY</code> and the old one in <code>LITEBUCKET_PREVIOUS_ENCRYPTION_KEY</code>. New writes use the new key; reads fall back to the old one.</li>
+  <li><strong>Re-encrypt.</strong> Run <code>litebucket rekey --prefix prod/main</code> (or <code>sqlite:rekey</code>). It checks <code>PRAGMA integrity_check</code>, re-encrypts every chunk under the new key at <code>head + 1</code>, and commits atomically. Add <code>--tenant-key-id acme</code> for tenant databases.</li>
+  <li><strong>Retire the old key.</strong> Remove <code>LITEBUCKET_PREVIOUS_ENCRYPTION_KEY</code>.</li>
+</ol>
+</div>
+</section>
+<section class="doc-section" aria-labelledby="pitr">
+  <div class="kicker"><span class="n">05</span>Point-in-time recovery</div>
+  <h2 id="pitr"><a class="anchor" href="#pitr" aria-hidden="true" tabindex="-1">#</a>Every commit is a <em>restore point</em>.</h2>
+  <p class="lede">History lives in the bucket as immutable frames. Query it, roll back to it, or fork it without downloading the database.</p>
+  <div class="prose">
+<h3 id="time-travel"><a class="anchor" href="#time-travel" aria-hidden="true" tabindex="-1">#</a>Time-travel queries</h3>
+<figure class="code" data-lang="bash"><figcaption><span class="name"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>Shell</span><button class="copy" type="button" aria-label="Copy code"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M10.5 5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5H5"/></svg><span>Copy</span></button></figcaption><pre class="shiki vitesse-dark" tabindex="0"><code><span class="line"><span style="color:#80A665">litebucket</span><span style="color:#C98A7D"> history</span><span style="color:#C99076"> --prefix</span><span style="color:#C98A7D"> prod/main</span><span style="color:#C99076"> --limit</span><span style="color:#4C9A91"> 20</span></span>
+<span class="line"><span style="color:#80A665">litebucket</span><span style="color:#C98A7D"> sql</span><span style="color:#C99076"> --prefix</span><span style="color:#C98A7D"> prod/main</span><span style="color:#C99076"> --at=-10m</span><span style="color:#C98A7D77"> "</span><span style="color:#C98A7D">SELECT count(*) FROM orders</span><span style="color:#C98A7D77">"</span></span>
+<span class="line"><span style="color:#80A665">litebucket</span><span style="color:#C98A7D"> sql</span><span style="color:#C99076"> --prefix</span><span style="color:#C98A7D"> prod/main</span><span style="color:#C99076"> --txid</span><span style="color:#4C9A91"> 41</span><span style="color:#C98A7D77"> "</span><span style="color:#C98A7D">SELECT * FROM orders WHERE id = 7</span><span style="color:#C98A7D77">"</span></span></code></pre></figure>
+<p><code>--at</code> accepts a relative offset (<code>-30s</code>, <code>-10m</code>, <code>-2h</code>, <code>-7d</code>), RFC 3339 (<code>2026-12-04T09:30:00Z</code>), a UTC datetime (<code>2026-12-04 09:30:00</code>), or a Unix timestamp. From your app binary, <code>sqlite:pitr</code> does the same:</p>
+<figure class="code" data-lang="bash"><figcaption><span class="name"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>Shell</span><button class="copy" type="button" aria-label="Copy code"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M10.5 5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5H5"/></svg><span>Copy</span></button></figcaption><pre class="shiki vitesse-dark" tabindex="0"><code><span class="line"><span style="color:#80A665">cargo</span><span style="color:#C98A7D"> run</span><span style="color:#C99076"> --</span><span style="color:#C98A7D"> sqlite:pitr</span><span style="color:#C99076"> --at=-10m</span><span style="color:#C99076"> --sql</span><span style="color:#C98A7D77"> "</span><span style="color:#C98A7D">SELECT count(*) FROM orders</span><span style="color:#C98A7D77">"</span></span></code></pre></figure>
+
+<h3 id="restore"><a class="anchor" href="#restore" aria-hidden="true" tabindex="-1">#</a>Non-destructive restore</h3>
+<figure class="code" data-lang="bash"><figcaption><span class="name"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>Shell</span><button class="copy" type="button" aria-label="Copy code"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M10.5 5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5H5"/></svg><span>Copy</span></button></figcaption><pre class="shiki vitesse-dark" tabindex="0"><code><span class="line"><span style="color:#80A665">litebucket</span><span style="color:#C98A7D"> restore</span><span style="color:#C99076"> --prefix</span><span style="color:#C98A7D"> prod/main</span><span style="color:#C99076"> --at</span><span style="color:#C98A7D"> 2026-12-04T09:30:00Z</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#758575DD"># Or take a copy to inspect locally</span></span>
+<span class="line"><span style="color:#80A665">litebucket</span><span style="color:#C98A7D"> pull</span><span style="color:#C99076"> --prefix</span><span style="color:#C98A7D"> prod/main</span><span style="color:#C99076"> --at=-1h</span><span style="color:#C99076"> -o</span><span style="color:#C98A7D"> before-incident.sqlite3</span></span></code></pre></figure>
+<p>Restore never rewrites history. It reads the database as it was and commits that state as the next transaction, <code>head + 1</code>. Everything after it is still in the bucket, so a restore can itself be undone. <code>sqlite:restore</code> is the Artisan equivalent.</p>
+<p>By default, 32 transactions are retained behind the latest snapshot. For a time-based window, set <code>LITEBUCKET_RETAIN_HOURS</code> (for example <code>168</code> for a week).</p>
+
+<h3 id="cloning"><a class="anchor" href="#cloning" aria-hidden="true" tabindex="-1">#</a>Zero-copy clones</h3>
+<figure class="code" data-lang="bash"><figcaption><span class="name"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>Shell</span><button class="copy" type="button" aria-label="Copy code"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M10.5 5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5H5"/></svg><span>Copy</span></button></figcaption><pre class="shiki vitesse-dark" tabindex="0"><code><span class="line"><span style="color:#758575DD"># Server-side CopyObject: 0 bytes downloaded</span></span>
+<span class="line"><span style="color:#80A665">litebucket</span><span style="color:#C98A7D"> clone</span><span style="color:#C99076"> --from</span><span style="color:#C98A7D"> prod/main</span><span style="color:#C99076"> --to</span><span style="color:#C98A7D"> staging/main</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#758575DD"># Scrub PII on the way: runs your SQL against the copy before it is written</span></span>
+<span class="line"><span style="color:#80A665">litebucket</span><span style="color:#C98A7D"> clone</span><span style="color:#C99076"> --from</span><span style="color:#C98A7D"> prod/main</span><span style="color:#C99076"> --to</span><span style="color:#C98A7D"> dev/main</span><span style="color:#C99076"> --redact</span><span style="color:#C98A7D"> scrub.sql</span></span></code></pre></figure>
+<p>Cloning the live head without redaction copies immutable chunks inside the bucket with <code>CopyObject</code>. Redacted clones, clones at an earlier <code>--at</code>/<code>--txid</code>, or clones between different encryption keys fall back to a full copy. Pass <code>--force</code> to overwrite an existing destination.</p>
+</div>
+</section>
+<section class="doc-section" aria-labelledby="scaling">
+  <div class="kicker"><span class="n">06</span>Horizontal scaling</div>
+  <h2 id="scaling"><a class="anchor" href="#scaling" aria-hidden="true" tabindex="-1">#</a>Many replicas, <em>one writer</em>.</h2>
+  <p class="lede">Reads run locally on every replica. Writes are forwarded to whichever replica holds the lease.</p>
+  <div class="prose">
+<h3 id="write-forwarding"><a class="anchor" href="#write-forwarding" aria-hidden="true" tabindex="-1">#</a>Write forwarding</h3>
+<figure class="code" data-lang="dotenv"><figcaption><span class="name"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>.env</span><button class="copy" type="button" aria-label="Copy code"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M10.5 5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5H5"/></svg><span>Copy</span></button></figcaption><pre class="shiki vitesse-dark" tabindex="0"><code><span class="line"><span style="color:#758575DD"># This replica's private address, published in write_lock.json</span></span>
+<span class="line"><span style="color:#BD976A">LITEBUCKET_ADVERTISE_ADDR</span><span style="color:#666666">=</span><span style="color:#B8A965">http://10.0.1.42:8080</span></span></code></pre></figure>
+<p>With <code>LITEBUCKET_ADVERTISE_ADDR</code> set, <code>.with_litebucket()</code> prepends <code>WriteForwardingMiddleware</code>:</p>
+<ul>
+  <li><code>GET</code>, <code>HEAD</code> and <code>OPTIONS</code> always run locally at L1 RAM speed.</li>
+  <li><code>POST</code>, <code>PUT</code>, <code>PATCH</code> and <code>DELETE</code> check, in memory (~50 ns), who holds the write lease — and for cold multi-tenant DBs not yet open locally, probe <code>write_lock.json</code> once (cached for 3 s) before opening locally to prevent lease ping-pong. If another replica owns the lease, the request is proxied there over a persistent HTTP/2 / keep-alive connection on your private network.</li>
+  <li><strong>Complete cross-replica read-your-writes (zero sticky sessions):</strong> forwarded writes flush on the primary and catch up the forwarding replica immediately, AND every <code>2xx</code>/<code>3xx</code> mutating response (including direct Primary writes at ~1–2 ms) stamps a short-lived HMAC-signed <code>_lb_txid</code> cookie (<code>Max-Age=10; HttpOnly; SameSite=Lax</code>). If the browser's next <code>GET</code> lands on any other standby replica, it checks its local txid in ~50 ns and catches up automatically if behind. Completely inert (zero cookies, zero probes) on single-replica setups where <code>LITEBUCKET_ADVERTISE_ADDR</code> is unset.</li>
+  <li>Forwarded requests carry an HMAC-SHA256 loop-prevention token in <code>X-LiteBucket-Forwarded</code>, validate peer URLs against SSRF/metadata IPs, preserve <code>Host</code>, strip hop-by-hop headers, and never leak internal peer addresses to clients.</li>
+  <li><strong>Zero-502 leader-kill failover:</strong> if the primary pod refuses connection before receiving a forwarded write (e.g. <code>SIGKILL</code> or restart), the replica evicts the stale peer entry, falls back to local execution, and claims the expired lease.</li>
+  <li><strong>Parallel <code>SIGTERM</code> drain + readiness barrier:</strong> on <code>SIGTERM</code>, <code>begin_shutdown_drain()</code> flips <code>is_draining()</code> / <code>LiteBucket.draining?</code> to <code>true</code> (promoting any late in-flight batched commits to synchronous flushes) and drains up to 16 open tenant databases + leases in parallel over HTTP/2.</li>
+</ul>
+<p>With several LiteBucket databases in one process, scope forwarding with <code>b.write_forwarding_prefix("prod/main")</code>. <code>write_owner_addr()</code> returns the current lease holder, or <code>None</code> when it's this replica.</p>
+
+<h3 id="metrics"><a class="anchor" href="#metrics" aria-hidden="true" tabindex="-1">#</a>Prometheus metrics</h3>
+<figure class="code" data-lang="rust"><figcaption><span class="name"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>src/http/metrics.rs</span><button class="copy" type="button" aria-label="Copy code"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M10.5 5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5H5"/></svg><span>Copy</span></button></figcaption><pre class="shiki vitesse-dark" tabindex="0"><code><span class="line"><span style="color:#4D9375">async</span><span style="color:#4D9375"> fn</span><span style="color:#80A665"> metrics</span><span style="color:#666666">()</span><span style="color:#CB7676"> -></span><span style="color:#666666"> ([(</span><span style="color:#80A665">laravel</span><span style="color:#CB7676">::</span><span style="color:#80A665">http</span><span style="color:#CB7676">::</span><span style="color:#80A665">header</span><span style="color:#CB7676">::</span><span style="color:#5DA994">HeaderName</span><span style="color:#666666">,</span><span style="color:#CB7676"> &#x26;</span><span style="color:#666666">'</span><span style="color:#5DA994">static</span><span style="color:#5DA994"> str</span><span style="color:#666666">);</span><span style="color:#4C9A91"> 1</span><span style="color:#666666">],</span><span style="color:#5DA994"> String</span><span style="color:#666666">)</span><span style="color:#666666"> {</span></span>
+<span class="line"><span style="color:#666666">    (</span></span>
+<span class="line"><span style="color:#666666">        [(</span><span style="color:#80A665">laravel</span><span style="color:#CB7676">::</span><span style="color:#80A665">http</span><span style="color:#CB7676">::</span><span style="color:#80A665">header</span><span style="color:#CB7676">::</span><span style="color:#C99076">CONTENT_TYPE</span><span style="color:#666666">,</span><span style="color:#C98A7D77"> "</span><span style="color:#C98A7D">text/plain; version=0.0.4; charset=utf-8</span><span style="color:#C98A7D77">"</span><span style="color:#666666">)],</span></span>
+<span class="line"><span style="color:#80A665">        laravel_litebucket</span><span style="color:#CB7676">::</span><span style="color:#80A665">metrics_prometheus</span><span style="color:#666666">(),</span></span>
+<span class="line"><span style="color:#666666">    )</span></span>
+<span class="line"><span style="color:#666666">}</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#758575DD">// routing.routes(|route| { route.get("/metrics", metrics); });</span></span></code></pre></figure>
+<p><code>metrics_prometheus()</code> renders cache hits, misses and evictions, transaction IDs and sizes for every open LiteBucket database in the process. For structured access, use <code>all_open_dbs_stats()</code>.</p>
+</div>
+</section>
+<section class="doc-section" aria-labelledby="cli">
+  <div class="kicker"><span class="n">07</span>Operations</div>
+  <h2 id="cli"><a class="anchor" href="#cli" aria-hidden="true" tabindex="-1">#</a>Operate it from <em>anywhere</em>.</h2>
+  <p class="lede">The same operations ship twice: as the standalone <code>litebucket</code> CLI for laptops and CI, and as Artisan commands inside your app binary.</p>
+  <div class="prose">
+<h3 id="cli-commands"><a class="anchor" href="#cli-commands" aria-hidden="true" tabindex="-1">#</a>The <code>litebucket</code> CLI</h3>
+<figure class="code" data-lang="bash"><figcaption><span class="name"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>Shell</span><button class="copy" type="button" aria-label="Copy code"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M10.5 5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5H5"/></svg><span>Copy</span></button></figcaption><pre class="shiki vitesse-dark" tabindex="0"><code><span class="line"><span style="color:#80A665">cargo</span><span style="color:#C98A7D"> install</span><span style="color:#C98A7D"> litebucket</span></span></code></pre></figure>
+<div class="table-wrap"><table><thead><tr><th>Command</th><th>What it does</th></tr></thead><tbody><tr><td data-label="Command"><code>litebucket doctor</code></td><td data-label="What it does">Proves the bucket enforces <code>If-None-Match: *</code> and <code>If-Match</code>, serves Range reads, and reports round-trip times.</td></tr><tr><td data-label="Command"><code>litebucket push [--prefix p] [--force] app.sqlite3</code></td><td data-label="What it does">Uploads an existing SQLite file as a LiteBucket database.</td></tr><tr><td data-label="Command"><code>litebucket pull [--prefix p] [--txid N | --at ts] -o out.sqlite3</code></td><td data-label="What it does">Downloads a consistent copy, optionally from the past.</td></tr><tr><td data-label="Command"><code>litebucket inspect [--prefix p]</code></td><td data-label="What it does">Size, chunks, PITR window, encryption and the active lease.</td></tr><tr><td data-label="Command"><code>litebucket history [--prefix p] [--limit N]</code></td><td data-label="What it does">Restorable transactions with timestamps.</td></tr><tr><td data-label="Command"><code>litebucket sql [--prefix p] [--txid N | --at ts] "SQL"</code></td><td data-label="What it does">Queries live or historical state.</td></tr><tr><td data-label="Command"><code>litebucket restore (--txid N | --at ts) [--prefix p]</code></td><td data-label="What it does">Non-destructive restore at <code>head + 1</code>.</td></tr><tr><td data-label="Command"><code>litebucket clone --from a --to b [--redact f.sql] [--force]</code></td><td data-label="What it does">Zero-copy or redacted clone.</td></tr><tr><td data-label="Command"><code>litebucket rekey [--prefix p] [--tenant-key-id t]</code></td><td data-label="What it does">Re-encrypts under the new key.</td></tr><tr><td data-label="Command"><code>litebucket shred --prefix p --yes</code></td><td data-label="What it does">Permanently deletes every object under a prefix.</td></tr></tbody></table></div>
+<p>Also included: <code>run</code>, <code>init</code>, <code>bench</code>, <code>verify</code>, <code>compact</code>, <code>pitr</code>, <code>tail</code>, <code>forward</code>, <code>sync-local</code>, <code>replicate</code>, <code>serve-metrics</code> and <code>watch-compact</code>. Run <code>litebucket help</code> for usage.</p>
+
+<h3 id="artisan"><a class="anchor" href="#artisan" aria-hidden="true" tabindex="-1">#</a>Artisan commands</h3>
+<p>Registered automatically by <code>.with_litebucket()</code>. Run them with <code>cargo run -- &lt;command&gt;</code> locally, or <code>./your-app &lt;command&gt;</code> in production.</p>
+<div class="table-wrap"><table><thead><tr><th>Command</th><th>What it does</th></tr></thead><tbody><tr><td data-label="Command"><code>sqlite:doctor</code></td><td data-label="What it does">Verifies bucket access, 412 fencing, <code>If-Match</code> CAS, Range reads and RTT.</td></tr><tr><td data-label="Command"><code>sqlite:status [--prefix] [--lease-key]</code></td><td data-label="What it does">Live write-lease and LTX chain status.</td></tr><tr><td data-label="Command"><code>sqlite:inspect [--prefix]</code></td><td data-label="What it does">Health, size, chunks, PITR window and encryption.</td></tr><tr><td data-label="Command"><code>sqlite:verify [--prefix]</code></td><td data-label="What it does"><code>PRAGMA integrity_check</code> plus the full CRC64 LTX chain.</td></tr><tr><td data-label="Command"><code>sqlite:compact [--prefix] [--retain 32]</code></td><td data-label="What it does">Compacts history into snapshot chunks and garbage-collects old frames.</td></tr><tr><td data-label="Command"><code>sqlite:history [--prefix]</code></td><td data-label="What it does">Restorable transactions and timestamps.</td></tr><tr><td data-label="Command"><code>sqlite:pitr (--txid N | --at ts) [--sql "…"]</code></td><td data-label="What it does">Read-only time-travel query.</td></tr><tr><td data-label="Command"><code>sqlite:restore (--txid N | --at ts)</code></td><td data-label="What it does">Non-destructive restore at <code>head + 1</code>.</td></tr><tr><td data-label="Command"><code>sqlite:rekey [--prefix]</code></td><td data-label="What it does">Zero-downtime key rotation.</td></tr><tr><td data-label="Command"><code>sqlite:clone --from a --to b [--redact f.sql] [--force]</code></td><td data-label="What it does">Zero-copy or redacted clone.</td></tr><tr><td data-label="Command"><code>sqlite:shred --prefix p --yes</code></td><td data-label="What it does">Permanently deletes a prefix.</td></tr></tbody></table></div>
+<p>Commands that open an encrypted database (<code>status</code>, <code>verify</code>, <code>compact</code>, <code>pitr</code>, <code>restore</code>, <code>rekey</code>, <code>clone</code>) also accept <code>--tenant-key-id &lt;tenant&gt;</code>, defaulting to <code>LITEBUCKET_TENANT_KEY_ID</code>. Relative times start with a dash, so write them as <code>--at=-10m</code>.</p>
+</div>
+</section>
+<section class="doc-section" aria-labelledby="deploy">
+  <div class="kicker"><span class="n">08</span>Deployment</div>
+  <h2 id="deploy"><a class="anchor" href="#deploy" aria-hidden="true" tabindex="-1">#</a>Deploy anywhere you can <em>attach a bucket</em>.</h2>
+  <p class="lede">No database server to provision. Containers stay stateless; the bucket is the source of truth.</p>
+  <div class="prose">
+<h3 id="laravel-cloud"><a class="anchor" href="#laravel-cloud" aria-hidden="true" tabindex="-1">#</a>Laravel Cloud</h3>
+<ol class="steps">
+  <li><strong>Attach an Object Storage bucket</strong> to your environment. Laravel Cloud injects its credentials and LiteBucket discovers them, no <code>S3_*</code> variables needed.</li>
+  <li><strong>Set <code>LITEBUCKET_VFS=1</code>.</strong> Optionally add <code>LITEBUCKET_PREFIX=prod/main</code> and an <code>LITEBUCKET_ENCRYPTION_KEY</code>.</li>
+  <li><strong>Deploy.</strong> On hibernation, stop or redeploy, <code>SIGTERM</code> drains staged commits and releases the lease. The next container cold-boots straight from the bucket. No Postgres.</li>
+</ol>
+<aside class="callout "><div class="callout-title">Good to know</div><p>Laravel Cloud containers run on <code>aarch64</code> and route traffic over IPv6, so bind to <code>[::]:$PORT</code>. Start with one replica. To scale out, give each replica a <code>LITEBUCKET_ADVERTISE_ADDR</code> (see <a href="#write-forwarding">write forwarding</a>).</p></aside>
+
+<h3 id="r2-s3"><a class="anchor" href="#r2-s3" aria-hidden="true" tabindex="-1">#</a>Cloudflare R2 and AWS S3</h3>
+<div class="tabs" data-tabs><div class="tablist" role="tablist" aria-label="Example"><button type="button" role="tab" id="tab-1-0" aria-controls="panel-1-0" aria-selected="true">Cloudflare R2</button><button type="button" role="tab" id="tab-1-1" aria-controls="panel-1-1" aria-selected="false" tabindex="-1">AWS S3</button></div><div class="tab-panel" role="tabpanel" id="panel-1-0" aria-labelledby="tab-1-0"><figure class="code" data-lang="dotenv"><figcaption><span class="name"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>.env</span><button class="copy" type="button" aria-label="Copy code"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M10.5 5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5H5"/></svg><span>Copy</span></button></figcaption><pre class="shiki vitesse-dark" tabindex="0"><code><span class="line"><span style="color:#BD976A">LITEBUCKET_VFS</span><span style="color:#666666">=</span><span style="color:#B8A965">1</span></span>
+<span class="line"><span style="color:#BD976A">LITEBUCKET_PREFIX</span><span style="color:#666666">=</span><span style="color:#B8A965">prod/main</span></span>
+<span class="line"><span style="color:#BD976A">LITEBUCKET_ENDPOINT</span><span style="color:#666666">=</span><span style="color:#B8A965">https://&#x3C;ACCOUNT_ID>.r2.cloudflarestorage.com</span></span>
+<span class="line"><span style="color:#BD976A">LITEBUCKET_BUCKET</span><span style="color:#666666">=</span><span style="color:#B8A965">my-app</span></span>
+<span class="line"><span style="color:#BD976A">LITEBUCKET_ACCESS_KEY_ID</span><span style="color:#666666">=</span><span style="color:#B8A965">&#x3C;R2_ACCESS_KEY_ID></span></span>
+<span class="line"><span style="color:#BD976A">LITEBUCKET_SECRET_ACCESS_KEY</span><span style="color:#666666">=</span><span style="color:#B8A965">&#x3C;R2_SECRET_ACCESS_KEY></span></span>
+<span class="line"><span style="color:#758575DD"># Region defaults to "auto" for R2</span></span></code></pre></figure></div><div class="tab-panel" role="tabpanel" id="panel-1-1" aria-labelledby="tab-1-1" hidden><figure class="code" data-lang="dotenv"><figcaption><span class="name"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>.env</span><button class="copy" type="button" aria-label="Copy code"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M10.5 5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5H5"/></svg><span>Copy</span></button></figcaption><pre class="shiki vitesse-dark" tabindex="0"><code><span class="line"><span style="color:#BD976A">LITEBUCKET_VFS</span><span style="color:#666666">=</span><span style="color:#B8A965">1</span></span>
+<span class="line"><span style="color:#BD976A">LITEBUCKET_PREFIX</span><span style="color:#666666">=</span><span style="color:#B8A965">prod/main</span></span>
+<span class="line"><span style="color:#BD976A">AWS_ENDPOINT</span><span style="color:#666666">=</span><span style="color:#B8A965">https://s3.us-east-1.amazonaws.com</span></span>
+<span class="line"><span style="color:#BD976A">AWS_BUCKET</span><span style="color:#666666">=</span><span style="color:#B8A965">my-app</span></span>
+<span class="line"><span style="color:#BD976A">AWS_DEFAULT_REGION</span><span style="color:#666666">=</span><span style="color:#B8A965">us-east-1</span></span>
+<span class="line"><span style="color:#BD976A">AWS_ACCESS_KEY_ID</span><span style="color:#666666">=</span><span style="color:#B8A965">&#x3C;ACCESS_KEY_ID></span></span>
+<span class="line"><span style="color:#BD976A">AWS_SECRET_ACCESS_KEY</span><span style="color:#666666">=</span><span style="color:#B8A965">&#x3C;SECRET_ACCESS_KEY></span></span>
+<span class="line"><span style="color:#758575DD"># Virtual-hosted style is used automatically for *.amazonaws.com</span></span></code></pre></figure></div></div>
+
+<h3 id="rails-ruby"><a class="anchor" href="#rails-ruby" aria-hidden="true" tabindex="-1">#</a>Ruby on Rails (<code>litebucket</code> gem)</h3>
+<p>LiteBucket is published on <a href="https://rubygems.org/gems/litebucket" rel="noopener">RubyGems.org</a> as a zero-sidecar Ruby gem + Rails 8+ Railtie with prebuilt native binaries (<code>liblitebucket.so</code> / <code>.dylib</code>, thin LTO, ~1.7 MB) for <code>aarch64-linux</code>, <code>x86_64-linux</code>, <code>arm64-darwin</code> and <code>x86_64-darwin</code>. Just <code>bundle add litebucket</code> — no Rust toolchain, no sidecars, no custom Dockerfile. The Railtie registers the VFS in <code>before_configuration</code>, auto-wires <code>WriteForwardingMiddleware</code> (with signed <code>_lb_txid</code> RYW and cold-tenant probing) when <code>LITEBUCKET_ADVERTISE_ADDR</code> is set, and ships built-in <code>rails litebucket:{doctor,status,verify,compact,flush,shred}</code> tasks:</p>
+<figure class="code" data-lang="ruby"><figcaption><span class="name"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>Rails 8+ setup</span><button class="copy" type="button" aria-label="Copy code"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M10.5 5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5H5"/></svg><span>Copy</span></button></figcaption><pre class="shiki vitesse-dark" tabindex="0"><code><span class="line"><span># Install precompiled native gem straight from RubyGems.org</span></span>
+<span class="line"><span>bundle add litebucket</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span># config/database.yml (1 line — works with Rails 8 Solid Queue / Cable too)</span></span>
+<span class="line"><span>production:</span></span>
+<span class="line"><span>  primary:</span></span>
+<span class="line"><span>    &#x3C;&#x3C;: *default</span></span>
+<span class="line"><span>    database: &#x3C;%= LiteBucket.database_uri_from_env("myapp/primary") %></span></span>
+<span class="line"><span>  queue:</span></span>
+<span class="line"><span>    &#x3C;&#x3C;: *default</span></span>
+<span class="line"><span>    database: &#x3C;%= LiteBucket.queue_database_uri_from_env %></span></span>
+<span class="line"><span></span></span>
+<span class="line"><span># config/puma.rb — automatic before_fork &#x26; parallel SIGTERM drain barrier</span></span>
+<span class="line"><span>plugin :litebucket</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span># config/routes.rb — Prometheus /metrics endpoint &#x26; draining-aware readiness check</span></span>
+<span class="line"><span>mount LiteBucket::MetricsEndpoint => "/metrics"</span></span>
+<span class="line"><span>get "/ready" => ->(_env) { LiteBucket.draining? ? [503, {}, ["draining"]] : [200, {}, ["ok"]] }</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span># Critical models: automatic RPO = 0 flush on commit (skips rollback)</span></span>
+<span class="line"><span>class Order &#x3C; ApplicationRecord</span></span>
+<span class="line"><span>  include LiteBucket::DurableCommits</span></span>
+<span class="line"><span>end</span></span></code></pre></figure>
+
+<h3 id="kamal"><a class="anchor" href="#kamal" aria-hidden="true" tabindex="-1">#</a>Kamal or any VPS</h3>
+<p>On a server with a persistent disk, keep the L2 cache across restarts so a deploy starts warm:</p>
+<figure class="code" data-lang="yaml"><figcaption><span class="name"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>config/deploy.yml</span><button class="copy" type="button" aria-label="Copy code"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M10.5 5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5H5"/></svg><span>Copy</span></button></figcaption><pre class="shiki vitesse-dark" tabindex="0"><code><span class="line"><span style="color:#B8A965">env</span><span style="color:#666666">:</span></span>
+<span class="line"><span style="color:#B8A965">  clear</span><span style="color:#666666">:</span></span>
+<span class="line"><span style="color:#B8A965">    LITEBUCKET_VFS</span><span style="color:#666666">:</span><span style="color:#4C9A91"> 1</span></span>
+<span class="line"><span style="color:#B8A965">    LITEBUCKET_PREFIX</span><span style="color:#666666">:</span><span style="color:#C98A7D"> prod/main</span></span>
+<span class="line"><span style="color:#B8A965">    LITEBUCKET_DISK_CACHE_PERSISTENT</span><span style="color:#666666">:</span><span style="color:#4C9A91"> 1</span></span>
+<span class="line"><span style="color:#B8A965">    LITEBUCKET_DISK_CACHE_DIR</span><span style="color:#666666">:</span><span style="color:#C98A7D"> /storage/litebucket-cache</span></span>
+<span class="line"><span style="color:#B8A965">  secret</span><span style="color:#666666">:</span></span>
+<span class="line"><span style="color:#666666">    -</span><span style="color:#C98A7D"> LITEBUCKET_ENDPOINT</span></span>
+<span class="line"><span style="color:#666666">    -</span><span style="color:#C98A7D"> LITEBUCKET_BUCKET</span></span>
+<span class="line"><span style="color:#666666">    -</span><span style="color:#C98A7D"> LITEBUCKET_ACCESS_KEY_ID</span></span>
+<span class="line"><span style="color:#666666">    -</span><span style="color:#C98A7D"> LITEBUCKET_SECRET_ACCESS_KEY</span></span>
+<span class="line"><span style="color:#666666">    -</span><span style="color:#C98A7D"> LITEBUCKET_ENCRYPTION_KEY</span></span>
+<span class="line"><span style="color:#B8A965">volumes</span><span style="color:#666666">:</span></span>
+<span class="line"><span style="color:#666666">  -</span><span style="color:#C98A7D"> /var/lib/my-app/storage:/storage</span></span></code></pre></figure>
+<p>Whatever the platform, run <code>litebucket doctor</code> against the bucket once before the first deploy.</p>
+</div>
+</section>
+<section class="doc-section" aria-labelledby="configuration">
+  <div class="kicker"><span class="n">09</span>Reference</div>
+  <h2 id="configuration"><a class="anchor" href="#configuration" aria-hidden="true" tabindex="-1">#</a>Environment <em>variables</em>.</h2>
+  <p class="lede">Everything has a production default. URL parameters override env vars, and env vars override builder defaults.</p>
+  <div class="prose">
+<div class="table-wrap"><table><thead><tr><th>Variable</th><th>Default</th><th>Purpose</th></tr></thead><tbody><tr><td data-label="Variable"><code>LITEBUCKET_VFS</code></td><td data-label="Default">off</td><td data-label="Purpose">Make <code>litebucket</code> the process-default SQLite VFS.</td></tr><tr><td data-label="Variable"><code>LITEBUCKET_PREFIX</code></td><td data-label="Default">—</td><td data-label="Purpose">Database prefix inside the bucket. CLI and Artisan default to <code>app/db</code>.</td></tr><tr><td data-label="Variable"><code>LITEBUCKET_SYNC_MODE</code></td><td data-label="Default"><code>batched</code></td><td data-label="Purpose"><code>batched</code> or <code>strict</code>.</td></tr><tr><td data-label="Variable"><code>LITEBUCKET_WRITE_LEASE</code></td><td data-label="Default"><code>1</code></td><td data-label="Purpose">Fenced single-writer lease.</td></tr><tr><td data-label="Variable"><code>LITEBUCKET_FLUSH_INTERVAL_MS</code></td><td data-label="Default"><code>100</code></td><td data-label="Purpose">Fallback flush timer in Batched mode.</td></tr><tr><td data-label="Variable"><code>LITEBUCKET_FLUSH_MAX_PAGES</code></td><td data-label="Default"><code>64</code></td><td data-label="Purpose">Flush synchronously once this many pages are staged.</td></tr><tr><td data-label="Variable"><code>LITEBUCKET_CACHE_PAGES</code></td><td data-label="Default"><code>1024</code></td><td data-label="Purpose">L1 RAM cache size in 4 KB pages.</td></tr><tr><td data-label="Variable"><code>LITEBUCKET_DISK_CACHE_MB</code></td><td data-label="Default"><code>64</code></td><td data-label="Purpose">L2 NVMe cache budget; <code>0</code> disables.</td></tr><tr><td data-label="Variable"><code>LITEBUCKET_DISK_CACHE_DIR</code></td><td data-label="Default">OS temp dir</td><td data-label="Purpose">Where the L2 cache lives.</td></tr><tr><td data-label="Variable"><code>LITEBUCKET_DISK_CACHE_PERSISTENT</code></td><td data-label="Default">off</td><td data-label="Purpose">Keep the L2 cache across restarts.</td></tr><tr><td data-label="Variable"><code>LITEBUCKET_REFRESH_MS</code></td><td data-label="Default"><code>500</code></td><td data-label="Purpose">Background catch-up interval on active standbys.</td></tr><tr><td data-label="Variable"><code>LITEBUCKET_STANDBY_IDLE_SECS</code></td><td data-label="Default"><code>30</code></td><td data-label="Purpose">Pause background standby polling after N idle seconds (<code>0</code> disables).</td></tr><tr><td data-label="Variable"><code>LITEBUCKET_COMPACT_EVERY</code></td><td data-label="Default"><code>16</code></td><td data-label="Purpose">Auto-compact every N transactions.</td></tr><tr><td data-label="Variable"><code>LITEBUCKET_RETAIN_TXIDS</code></td><td data-label="Default"><code>32</code></td><td data-label="Purpose">Transactions kept for PITR during GC.</td></tr><tr><td data-label="Variable"><code>LITEBUCKET_RETAIN_HOURS</code></td><td data-label="Default">off</td><td data-label="Purpose">Time-based PITR window.</td></tr><tr><td data-label="Variable"><code>LITEBUCKET_ENCRYPTION_KEY</code></td><td data-label="Default">off</td><td data-label="Purpose">AES-256-GCM key: hex, base64 or <code>pass:</code>.</td></tr><tr><td data-label="Variable"><code>LITEBUCKET_PREVIOUS_ENCRYPTION_KEY</code></td><td data-label="Default">—</td><td data-label="Purpose">Old key, read-only fallback during rotation.</td></tr><tr><td data-label="Variable"><code>LITEBUCKET_TENANT_KEY_ID</code></td><td data-label="Default">—</td><td data-label="Purpose">Default tenant for CLI and Artisan key derivation.</td></tr><tr><td data-label="Variable"><code>LITEBUCKET_ADVERTISE_ADDR</code></td><td data-label="Default">—</td><td data-label="Purpose">This replica's private URL; enables write forwarding.</td></tr></tbody></table></div>
+<p>Bucket credentials are covered in <a href="#connect-a-bucket">Connect a bucket</a>. The full API is on <a href="https://docs.rs/laravel-litebucket" rel="noopener">docs.rs</a>.</p>
+</div>
+</section>
+    </div>
+  </div>
+</main>
+
+<footer class="footer">
+  <div class="footer-inner">
+    <div class="footer-brand">
+      <a class="wordmark" href="/"><svg class="logo" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2.5" width="20" height="5.5" rx="2" fill="var(--accent)"/><rect x="3.75" y="9.75" width="16.5" height="5.5" rx="2" fill="currentColor" opacity=".9"/><rect x="5.5" y="17" width="13" height="5" rx="2" fill="currentColor" opacity=".38"/></svg><span>litebucket<span class="tld">.dev</span></span></a>
+      <p>Durable SQLite on object storage for <a class="textlink" href="https://github.com/laravel/rust-framework" rel="noopener">Laravel for Rust</a>. MIT licensed.</p>
+    </div>
+    <div class="footer-col"><h4>Docs</h4><ul><li><a href="#quick-start">Quick start</a></li><li><a href="#how-it-works">How it works</a></li><li><a href="#multi-tenancy">Multi-tenancy</a></li><li><a href="#encryption">Encryption</a></li><li><a href="#pitr">PITR &amp; cloning</a></li></ul></div>
+    <div class="footer-col"><h4>Packages</h4><ul>
+      <li><a href="https://crates.io/crates/laravel-litebucket" rel="noopener">laravel-litebucket</a></li>
+      <li><a href="https://crates.io/crates/litebucket" rel="noopener">litebucket CLI</a></li>
+      <li><a href="https://docs.rs/laravel-litebucket" rel="noopener">docs.rs</a></li>
+      <li><a href="https://github.com/cole-robertson/litebucket" rel="noopener">GitHub</a></li>
+    </ul></div>
+    <div class="footer-col"><h4>Family</h4><ul>
+      <li><a href="https://tenanted.dev" rel="noopener">tenanted.dev</a></li>
+      <li><a href="https://demo.litebucket.dev" rel="noopener">Live demo</a></li>
+      <li><a href="https://github.com/laravel/rust-framework" rel="noopener">Laravel for Rust</a></li>
+      <li><a href="/llms.txt">llms.txt</a></li>
+      <li><a href="/llms-full.txt">llms-full.txt</a></li>
+    </ul></div>
+  </div>
+  <div class="footer-base"><span>laravel-litebucket v0.2.10 · litebucket CLI v0.1.3</span><span>Not an official Laravel project.</span></div>
+</footer>
+
+<div class="search-overlay" id="search" hidden>
+  <div class="search-box" role="dialog" aria-modal="true" aria-label="Search documentation">
+    <div class="search-input"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="5.5"/><path d="m13 13 4 4"/></svg><input type="search" placeholder="Search the docs…" autocomplete="off" spellcheck="false" aria-label="Search"><kbd>Esc</kbd></div>
+    <ul class="search-results" role="listbox"></ul>
+    <div class="search-foot"><span><kbd>↑</kbd><kbd>↓</kbd> navigate</span><span><kbd>↵</kbd> open</span></div>
+  </div>
+</div>
+<script type="application/json" id="search-index">[{"t":"Quick start","g":"Quick start","u":"#quick-start","k":"h2","x":"Add the crate, call .with_litebucket() , attach a bucket. Your existing queries, transactions and migrations now run on durable object storage."},{"t":"Install","g":"Quick start","u":"#install","k":"h3","x":"# Install Shell Copy cargo add laravel-litebucket # Optional: the standalone ops CLI cargo install litebucket # Optional: coding-agent skill (version-matched docs + rules) npx skills@latest add cole-robertson/litebucket --skill laravel-litebucket"},{"t":"Enable it","g":"Quick start","u":"#enable","k":"h3","x":"# Enable it Import the WithLiteBucket trait and add one line to Application::configure() : src/main.rs Copy use std :: process :: ExitCode ; use laravel_litebucket :: prelude ::* ; fn main () -> ExitCode { laravel :: Application :: configure () . with_litebucket () . with_routing ( | routing , _ | { routing . health ( \" /up \" ); routing . routes ( | route | { route . get ( \" /posts \" , list_posts "},{"t":"Customize fluently","g":"Quick start","u":"#customize","k":"h3","x":"# Customize fluently Prefer code over env vars? .with_litebucket_using hands you a LiteBucketBuilder . It starts from the environment, so anything you don't set keeps its env value or default. src/main.rs Copy use laravel_litebucket :: prelude ::* ; laravel :: Application :: configure () . with_litebucket_using ( | b | { b . sync_mode ( SyncMode :: Batched ) . disk_cache_mb ( 64 ) . write_lease ( "},{"t":"Connect a bucket","g":"Quick start","u":"#connect-a-bucket","k":"h3","x":"# Connect a bucket .env Copy # Make LiteBucket the process-default SQLite VFS LITEBUCKET_VFS = 1 LITEBUCKET_PREFIX = prod/main # Bucket credentials are discovered automatically from # LITEBUCKET_*, S3_*, FILESYSTEM_* (Laravel Cloud) or AWS_* variables. LiteBucket reads S3 settings from the first non-empty variable in each row, so Laravel Cloud Object Storage, Cloudflare R2 and AWS S3 work without "},{"t":"Laravel Cloud auto-setup (zero Postgres, zero disk)","g":"Quick start","u":"#laravel-cloud","k":"h3","x":"# Laravel Cloud auto-setup (zero Postgres, zero disk) Deploying on Laravel Cloud takes two variables and zero manual S3 credentials: Attach a Laravel Cloud Object Storage (R2) bucket to your environment. Laravel Cloud injects FILESYSTEM_ENDPOINT , FILESYSTEM_BUCKET , FILESYSTEM_ACCESS_KEY_ID , FILESYSTEM_SECRET_ACCESS_KEY and FILESYSTEM_REGION automatically — LiteBucket discovers all of them with "},{"t":"URL & runtime helpers","g":"Quick start","u":"#url-helpers","k":"h3","x":"# URL & runtime helpers Helper What it returns / does database_url(\"app/main\") Builds a sqlx-sqlite -compatible LiteBucket URL using your configured defaults. database_url_strict(\"central/main\") Same, pinned to sync=strict so every commit is durable in the bucket before returning (ideal for auth/billing/central DBs). tenanted_database_url(\"tenants/{tenant}/main\") Per-tenant URL template with expli"},{"t":"How it works","g":"How it works","u":"#how-it-works","k":"h2","x":"LiteBucket is a SQLite VFS that runs inside your process. SQLite asks for pages; LiteBucket serves them from memory, local NVMe, or the bucket, and ships every commit as an immutable object. YOUR CONTAINER · ONE PROCESS Your app query! · sqlx · rusqlite litebucket-vfs SQLite VFS, in-process (C ABI) L1 · RAM LRU of 4 KB pages L2 · NVMe CRC32C + key-hash per slot COMMIT PATH Batched → RAM, upload at"},{"t":"Reads: 1-RTT cold boots & lazy 4 KB pages","g":"How it works","u":"#reads","k":"h3","x":"# Reads: 1-RTT cold boots & lazy 4 KB pages Opening a database doesn't download it. LiteBucket multiplexes Wave 1 over a shared HTTP/2 connection (with cold-open singleflight so concurrent pool opens share one boot), fetches only the 4 KB pages SQLite actually touches, and coalesces sequential runs. Small compacted databases (&le; 64 KB) carry an encrypted inline chunk inside manifest.json so cold"},{"t":"Writes: Batched or Strict","g":"How it works","u":"#writes","k":"h3","x":"# Writes: Batched or Strict SyncMode::Batched default ~50–200 µs per commit COMMIT lands in an in-memory staging buffer and wakes the background flusher immediately via a Condvar . Staged pages ship as one LTX frame. Flushes also happen at 64 staged pages, on flush_db() , on connection close, and on SIGTERM . SyncMode::Strict RPO = 0 per commit Every COMMIT uploads its LTX frame with If-None-Match"},{"t":"Fencing: no split-brain","g":"How it works","u":"#fencing","k":"h3","x":"# Fencing: no split-brain Each commit is written to ltx/{txid}.ltx with If-None-Match: * . S3 lets exactly one writer create a given key, so two containers can never both commit transaction 42. The loser gets 412 Precondition Failed and catches up. The write lease in write_lock.json moves with If-Match ETag compare-and-swap, so during a rolling deploy the old container drains, releases the lease, "},{"t":"Bucket layout","g":"How it works","u":"#bucket-layout","k":"h3","x":"# Bucket layout prod/main/ ├── ltx/0000000000000001.ltx one immutable frame per commit (txid, 16 hex digits) ├── snapshots/c00000000-0000000000000040-3f9a1c2e7b4d.ltx compacted chunk ├── manifest.json current snapshot + chunk map └── write_lock.json fenced write lease + owner address Every 16 transactions ( compact_every ) history is compacted into snapshot chunks. Untouched chunks are reused, sma"},{"t":"Multi-tenancy","g":"Multi-tenancy","u":"#multi-tenancy","k":"h2","x":"Pair LiteBucket with laravel-tenanted and every tenant gets its own SQLite database under its own prefix, with its own encryption key. src/main.rs Copy use laravel_litebucket :: prelude ::* ; use laravel_tenanted :: WithTenancy ; laravel :: Application :: configure () . with_litebucket () . with_tenancy_using ( | t | { t . litebucket () . subdomain ( \" example.com \" ); }) . with_routing ( | routin"},{"t":"Per-tenant encryption keys","g":"Multi-tenancy","u":"#tenant-keys","k":"h3","x":"# Per-tenant encryption keys Set one master key, LITEBUCKET_ENCRYPTION_KEY . Each tenant database derives its own 256-bit key with RFC 5869 HKDF-SHA256 (salt litebucket-tenant-v1 , info tenant:\u003cid> ). Acme's key can't read Globex's pages, and neither can the raw master key. Rotating the master rotates every tenant, because the previous key is derived per tenant too. To opt a deployment out of per-"},{"t":"Migrating across many tenant databases","g":"Multi-tenancy","u":"#tenant-migrations","k":"h3","x":"# Migrating across many tenant databases With laravel-tenanted + LiteBucket, deploys stay fast whether you have 10 tenants or 50,000: Lazy on first touch (default): Dormant tenant buckets are never downloaded on deploy. The first request for a tenant acquires a per-tenant lock, runs only pending transactional migrations, and caches the tenant as migrated. Fenced write leases + If-None-Match: * pre"},{"t":"Offboarding and erasure","g":"Multi-tenancy","u":"#offboarding","k":"h3","x":"# Offboarding and erasure Shell Copy # Through laravel-tenanted (calls s3_shred_tenant) cargo run -- tenant:delete acme --force # Or any prefix directly cargo run -- sqlite:shred --prefix tenants/acme/main --yes Versioned buckets Shredding deletes every current object under the prefix and verifies none remain. If your bucket has object versioning enabled, the provider keeps noncurrent versions. Ad"},{"t":"Encryption","g":"Encryption","u":"#encryption","k":"h2","x":"Set one key and every SQLite page is encrypted inside your process with AES-256-GCM before it is uploaded. nonce 12 B · CSPRNG ciphertext 4,096 B · one SQLite page tag 16 B · GCM AAD binds txid pgno page_size is_snapshot Each page becomes nonce ‖ ciphertext ‖ tag , 4,124 bytes for a 4 KB page. The associated data binds the page to its transaction, page number, size and snapshot flag, so a page cop"},{"t":"Keys","g":"Encryption","u":"#keys","k":"h3","x":"# Keys .env Copy # 32 random bytes as 64 hex characters (recommended) # openssl rand -hex 32 LITEBUCKET_ENCRYPTION_KEY = hex:&#x3C;64 hex characters> Format Example Notes 64-character hex hex:9f3c… , 0x9f3c… or bare Recommended. 32-byte base64 base64:n8x…= or bare Standard or URL-safe alphabet. Passphrase pass:correct horse battery staple Stretched with PBKDF2-HMAC-SHA256, 100,000 iterations. Fine"},{"t":"Zero-downtime key rotation","g":"Encryption","u":"#key-rotation","k":"h3","x":"# Zero-downtime key rotation Deploy both keys. Put the new key in LITEBUCKET_ENCRYPTION_KEY and the old one in LITEBUCKET_PREVIOUS_ENCRYPTION_KEY . New writes use the new key; reads fall back to the old one. Re-encrypt. Run litebucket rekey --prefix prod/main (or sqlite:rekey ). It checks PRAGMA integrity_check , re-encrypts every chunk under the new key at head + 1 , and commits atomically. Add -"},{"t":"PITR & cloning","g":"PITR & cloning","u":"#pitr","k":"h2","x":"History lives in the bucket as immutable frames. Query it, roll back to it, or fork it without downloading the database."},{"t":"Time-travel queries","g":"PITR & cloning","u":"#time-travel","k":"h3","x":"# Time-travel queries Shell Copy litebucket history --prefix prod/main --limit 20 litebucket sql --prefix prod/main --at=-10m \" SELECT count(*) FROM orders \" litebucket sql --prefix prod/main --txid 41 \" SELECT * FROM orders WHERE id = 7 \" --at accepts a relative offset ( -30s , -10m , -2h , -7d ), RFC 3339 ( 2026-12-04T09:30:00Z ), a UTC datetime ( 2026-12-04 09:30:00 ), or a Unix timestamp. From"},{"t":"Non-destructive restore","g":"PITR & cloning","u":"#restore","k":"h3","x":"# Non-destructive restore Shell Copy litebucket restore --prefix prod/main --at 2026-12-04T09:30:00Z # Or take a copy to inspect locally litebucket pull --prefix prod/main --at=-1h -o before-incident.sqlite3 Restore never rewrites history. It reads the database as it was and commits that state as the next transaction, head + 1 . Everything after it is still in the bucket, so a restore can itself b"},{"t":"Zero-copy clones","g":"PITR & cloning","u":"#cloning","k":"h3","x":"# Zero-copy clones Shell Copy # Server-side CopyObject: 0 bytes downloaded litebucket clone --from prod/main --to staging/main # Scrub PII on the way: runs your SQL against the copy before it is written litebucket clone --from prod/main --to dev/main --redact scrub.sql Cloning the live head without redaction copies immutable chunks inside the bucket with CopyObject . Redacted clones, clones at an "},{"t":"Scaling & metrics","g":"Scaling & metrics","u":"#scaling","k":"h2","x":"Reads run locally on every replica. Writes are forwarded to whichever replica holds the lease."},{"t":"Write forwarding","g":"Scaling & metrics","u":"#write-forwarding","k":"h3","x":"# Write forwarding .env Copy # This replica's private address, published in write_lock.json LITEBUCKET_ADVERTISE_ADDR = http://10.0.1.42:8080 With LITEBUCKET_ADVERTISE_ADDR set, .with_litebucket() prepends WriteForwardingMiddleware : GET , HEAD and OPTIONS always run locally at L1 RAM speed. POST , PUT , PATCH and DELETE check, in memory (~50 ns), who holds the write lease — and for cold multi-ten"},{"t":"Prometheus metrics","g":"Scaling & metrics","u":"#metrics","k":"h3","x":"# Prometheus metrics src/http/metrics.rs Copy async fn metrics () -> ([( laravel :: http :: header :: HeaderName , &#x26; ' static str ); 1 ], String ) { ( [( laravel :: http :: header :: CONTENT_TYPE , \" text/plain; version=0.0.4; charset=utf-8 \" )], laravel_litebucket :: metrics_prometheus (), ) } // routing.routes(|route| { route.get(\"/metrics\", metrics); }); metrics_prometheus() renders cache "},{"t":"CLI & Artisan","g":"CLI & Artisan","u":"#cli","k":"h2","x":"The same operations ship twice: as the standalone litebucket CLI for laptops and CI, and as Artisan commands inside your app binary."},{"t":"The litebucket CLI","g":"CLI & Artisan","u":"#cli-commands","k":"h3","x":"# The litebucket CLI Shell Copy cargo install litebucket Command What it does litebucket doctor Proves the bucket enforces If-None-Match: * and If-Match , serves Range reads, and reports round-trip times. litebucket push [--prefix p] [--force] app.sqlite3 Uploads an existing SQLite file as a LiteBucket database. litebucket pull [--prefix p] [--txid N | --at ts] -o out.sqlite3 Downloads a consisten"},{"t":"Artisan commands","g":"CLI & Artisan","u":"#artisan","k":"h3","x":"# Artisan commands Registered automatically by .with_litebucket() . Run them with cargo run -- \u003ccommand> locally, or ./your-app \u003ccommand> in production. Command What it does sqlite:doctor Verifies bucket access, 412 fencing, If-Match CAS, Range reads and RTT. sqlite:status [--prefix] [--lease-key] Live write-lease and LTX chain status. sqlite:inspect [--prefix] Health, size, chunks, PITR window an"},{"t":"Deployment","g":"Deployment","u":"#deploy","k":"h2","x":"No database server to provision. Containers stay stateless; the bucket is the source of truth."},{"t":"Laravel Cloud","g":"Deployment","u":"#laravel-cloud","k":"h3","x":"# Laravel Cloud Attach an Object Storage bucket to your environment. Laravel Cloud injects its credentials and LiteBucket discovers them, no S3_* variables needed. Set LITEBUCKET_VFS=1 . Optionally add LITEBUCKET_PREFIX=prod/main and an LITEBUCKET_ENCRYPTION_KEY . Deploy. On hibernation, stop or redeploy, SIGTERM drains staged commits and releases the lease. The next container cold-boots straight "},{"t":"Cloudflare R2 and AWS S3","g":"Deployment","u":"#r2-s3","k":"h3","x":"# Cloudflare R2 and AWS S3 Cloudflare R2 AWS S3 .env Copy LITEBUCKET_VFS = 1 LITEBUCKET_PREFIX = prod/main LITEBUCKET_ENDPOINT = https://&#x3C;ACCOUNT_ID>.r2.cloudflarestorage.com LITEBUCKET_BUCKET = my-app LITEBUCKET_ACCESS_KEY_ID = &#x3C;R2_ACCESS_KEY_ID> LITEBUCKET_SECRET_ACCESS_KEY = &#x3C;R2_SECRET_ACCESS_KEY> # Region defaults to \"auto\" for R2 .env Copy LITEBUCKET_VFS = 1 LITEBUCKET_PREFIX ="},{"t":"Ruby on Rails ( litebucket gem)","g":"Deployment","u":"#rails-ruby","k":"h3","x":"# Ruby on Rails ( litebucket gem) LiteBucket is published on RubyGems.org as a zero-sidecar Ruby gem + Rails 8+ Railtie with prebuilt native binaries ( liblitebucket.so / .dylib , thin LTO, ~1.7 MB) for aarch64-linux , x86_64-linux , arm64-darwin and x86_64-darwin . Just bundle add litebucket — no Rust toolchain, no sidecars, no custom Dockerfile. The Railtie registers the VFS in before_configurat"},{"t":"Kamal or any VPS","g":"Deployment","u":"#kamal","k":"h3","x":"# Kamal or any VPS On a server with a persistent disk, keep the L2 cache across restarts so a deploy starts warm: config/deploy.yml Copy env : clear : LITEBUCKET_VFS : 1 LITEBUCKET_PREFIX : prod/main LITEBUCKET_DISK_CACHE_PERSISTENT : 1 LITEBUCKET_DISK_CACHE_DIR : /storage/litebucket-cache secret : - LITEBUCKET_ENDPOINT - LITEBUCKET_BUCKET - LITEBUCKET_ACCESS_KEY_ID - LITEBUCKET_SECRET_ACCESS_KEY "},{"t":"Configuration","g":"Configuration","u":"#configuration","k":"h2","x":"Everything has a production default. URL parameters override env vars, and env vars override builder defaults. Variable Default Purpose LITEBUCKET_VFS off Make litebucket the process-default SQLite VFS. LITEBUCKET_PREFIX — Database prefix inside the bucket. CLI and Artisan default to app/db . LITEBUCKET_SYNC_MODE batched batched or strict . LITEBUCKET_WRITE_LEASE 1 Fenced single-writer lease. LITE"}]</script>
+<script>
+(() => {
+  const root = document.documentElement;
+  const $ = (s, el = document) => el.querySelector(s);
+  const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+
+  // ---- theme ----
+  $$('[data-theme-toggle]').forEach((b) => b.addEventListener('click', () => {
+    const next = root.dataset.theme === 'dark' ? 'light' : 'dark';
+    root.dataset.theme = next;
+    try { localStorage.setItem('theme', next); } catch (e) {}
+  }));
+
+  // ---- copy ----
+  const copyText = async (text) => {
+    try { await navigator.clipboard.writeText(text); return true; } catch (e) {
+      const ta = document.createElement('textarea'); ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+      document.body.appendChild(ta); ta.select();
+      let ok = false; try { ok = document.execCommand('copy'); } catch (_) {}
+      ta.remove(); return ok;
+    }
+  };
+  const flash = (btn, labelEl, text) => {
+    btn.classList.add('copied'); const prev = labelEl.textContent; labelEl.textContent = text;
+    clearTimeout(btn._t); btn._t = setTimeout(() => { btn.classList.remove('copied'); labelEl.textContent = prev; }, 1600);
+  };
+  $$('.code .copy').forEach((btn) => btn.addEventListener('click', async () => {
+    const code = btn.closest('.code').querySelector('pre').innerText.replace(/\n$/, '');
+    const ok = await copyText(code);
+    flash(btn, btn.querySelector('span'), ok ? 'Copied' : 'Failed');
+  }));
+  $$('[data-copy]').forEach((btn) => btn.addEventListener('click', async () => {
+    const ok = await copyText(btn.dataset.copy);
+    flash(btn, btn.querySelector('.copy-label'), ok ? 'Copied' : 'Failed');
+  }));
+
+  // ---- tabs ----
+  $$('[data-tabs]').forEach((wrap) => {
+    const tabs = $$('[role=tab]', wrap);
+    const select = (t) => {
+      tabs.forEach((x) => { const on = x === t; x.setAttribute('aria-selected', on); x.tabIndex = on ? 0 : -1; $('#' + x.getAttribute('aria-controls')).hidden = !on; });
+    };
+    tabs.forEach((t, i) => {
+      t.addEventListener('click', () => select(t));
+      t.addEventListener('keydown', (e) => {
+        const d = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0;
+        if (!d) return; e.preventDefault();
+        const n = tabs[(i + d + tabs.length) % tabs.length]; select(n); n.focus();
+      });
+    });
+  });
+
+  // ---- mobile nav drawer ----
+  const openNav = () => { document.body.classList.add('nav-open'); const c = $('.sidebar [data-close-nav]'); c && c.focus(); };
+  const closeNav = () => document.body.classList.remove('nav-open');
+  $$('[data-open-nav]').forEach((b) => b.addEventListener('click', openNav));
+  $$('[data-close-nav]').forEach((b) => b.addEventListener('click', closeNav));
+  $$('.sidebar a').forEach((a) => a.addEventListener('click', closeNav));
+
+  // ---- sticky sidebar TOC: scroll-spy over sections (h2) and sub-sections (h3) ----
+  const tocLinks = $$('.side-toc a');
+  if (tocLinks.length) {
+    const map = new Map(tocLinks.map((a) => [decodeURIComponent(a.hash.slice(1)), a]));
+    const heads = [...map.keys()].map((id) => document.getElementById(id)).filter(Boolean);
+    const topOf = (el) => el.getBoundingClientRect().top + window.scrollY;
+    const update = () => {
+      const y = window.scrollY + 140;
+      let cur = null;
+      for (const h of heads) { if (topOf(h) <= y) cur = h; else break; }
+      if (window.innerHeight + window.scrollY >= document.body.scrollHeight - 4) cur = heads[heads.length - 1];
+      const curLink = cur && map.get(cur.id);
+      const section = curLink && (curLink.closest('.side-toc > li'));
+      tocLinks.forEach((a) => a.classList.toggle('active', a === curLink || (section && a.parentElement === section)));
+      $$('.side-toc > li').forEach((li) => li.classList.toggle('open', li === section));
+    };
+    let raf = 0;
+    window.addEventListener('scroll', () => { cancelAnimationFrame(raf); raf = requestAnimationFrame(update); }, { passive: true });
+    window.addEventListener('resize', update);
+    update();
+  }
+
+  // ---- search (index is inlined at build time) ----
+  const overlay = $('#search');
+  if (!overlay) return;
+  const indexEl = $('#search-index');
+  const index = indexEl ? JSON.parse(indexEl.textContent) : [];
+  const input = $('input', overlay);
+  const list = $('.search-results', overlay);
+  let results = [], sel = 0, lastFocus = null;
+  const escH = (s) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const highlight = (text, terms) => {
+    let h = escH(text);
+    terms.forEach((t) => { if (t) h = h.replace(new RegExp('(' + escH(t).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ')', 'ig'), '<mark>$1</mark>'); });
+    return h;
+  };
+  const render = () => {
+    const q = input.value.trim().toLowerCase();
+    const terms = q.split(/\s+/).filter(Boolean);
+    if (!terms.length) {
+      results = index.filter((r) => r.k === 'h2');
+    } else {
+      results = index.map((r) => {
+        const hay = (r.t + ' ' + r.g + ' ' + (r.x || '')).toLowerCase();
+        if (!terms.every((t) => hay.includes(t))) return null;
+        let s = 0; const tl = r.t.toLowerCase();
+        terms.forEach((t) => { if (tl.startsWith(t)) s += 5; else if (tl.includes(t)) s += 3; else if ((r.x || '').toLowerCase().includes(t)) s += 1; });
+        if (r.k === 'h2') s += 2;
+        return { r, s };
+      }).filter(Boolean).sort((a, b) => b.s - a.s).slice(0, 14).map((x) => x.r);
+    }
+    sel = 0;
+    list.innerHTML = results.length
+      ? results.map((r, i) => `<li role="option" aria-selected="${i === 0}"><a href="${r.u}"><span class="t">${highlight(r.t, terms)}</span><span class="g">${r.k === 'h2' ? 'Section' : escH(r.g)}</span></a></li>`).join('')
+      : `<li class="empty">No results for “${escH(input.value.trim())}”</li>`;
+  };
+  const move = (d) => {
+    const items = $$('li[role=option]', list); if (!items.length) return;
+    items[sel].setAttribute('aria-selected', 'false');
+    sel = (sel + d + items.length) % items.length;
+    items[sel].setAttribute('aria-selected', 'true');
+    items[sel].scrollIntoView({ block: 'nearest' });
+  };
+  const open = () => {
+    lastFocus = document.activeElement;
+    closeNav(); overlay.hidden = false; document.body.style.overflow = 'hidden';
+    input.value = ''; render(); input.focus();
+  };
+  const close = () => { overlay.hidden = true; document.body.style.overflow = ''; lastFocus && lastFocus.focus && lastFocus.focus(); };
+  const go = (u) => { close(); location.hash = u.slice(u.indexOf('#')); };
+  $$('[data-open-search]').forEach((b) => b.addEventListener('click', open));
+  overlay.addEventListener('click', (e) => { if (e.target === overlay) close(); });
+  list.addEventListener('click', (e) => { const a = e.target.closest('a'); if (a) { e.preventDefault(); go(a.getAttribute('href')); } });
+  input.addEventListener('input', render);
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown') { e.preventDefault(); move(1); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); move(-1); }
+    else if (e.key === 'Enter') { const r = results[sel]; if (r) { e.preventDefault(); go(r.u); } }
+  });
+  document.addEventListener('keydown', (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); overlay.hidden ? open() : close(); }
+    else if (e.key === '/' && overlay.hidden && !/input|textarea/i.test(document.activeElement.tagName)) { e.preventDefault(); open(); }
+    else if (e.key === 'Escape') { if (!overlay.hidden) close(); else closeNav(); }
+  });
+  if (!/Mac|iPhone|iPad/.test(navigator.platform)) $$('kbd').forEach((k) => { if (k.textContent === '⌘K') k.textContent = 'Ctrl K'; });
+})();
+
+</script>
+</body>
+</html>
