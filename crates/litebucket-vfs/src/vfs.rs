@@ -58,7 +58,7 @@ pub const DEFAULT_PAGE_SIZE: usize = 4096;
 /// [`is_draining`] so load balancers stop routing traffic before the container exits.
 static DRAINING: AtomicBool = AtomicBool::new(false);
 
-/// Returns `true` once [`begin_shutdown_drain`] (or [`set_draining(true)`]) has been triggered
+/// Returns `true` once [`begin_shutdown_drain`] (or [`set_draining`]) has been triggered
 /// for this process. Wire into `/up` or `/ready` health checks for zero-downtime rolling deploys.
 pub fn is_draining() -> bool {
     DRAINING.load(Ordering::Acquire)
