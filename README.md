@@ -7,7 +7,7 @@ No Postgres server. No sidecar. No proxy. No FUSE. No persistent disk required.
 - **Docs:** [https://litebucket.dev](https://litebucket.dev) ([`llms.txt`](https://litebucket.dev/llms.txt) · [`llms-full.txt`](https://litebucket.dev/llms-full.txt))
 - **Live Demos (Laravel Cloud + Cloudflare R2):**
   - **Laravel for Rust + `laravel-tenanted`:** [demo.litebucket.dev](https://demo.litebucket.dev) ([source](https://github.com/cole-robertson/litebucket-laravel-demo))
-  - **Ruby on Rails 8 + Inertia (live RubyGems `0.2.1`, 0 local SQLite files):** [litebucket-rails-demo](https://litebucket-rails-demo-production-4vmbpk.laravel.cloud) ([source](https://github.com/cole-robertson/litebucket-rails-demo))
+  - **Ruby on Rails 8 + Inertia (live RubyGems `0.2.2`, 0 local SQLite files):** [litebucket-rails-demo](https://litebucket-rails-demo-production-4vmbpk.laravel.cloud) ([source](https://github.com/cole-robertson/litebucket-rails-demo))
 - **RubyGems:** [`litebucket`](https://rubygems.org/gems/litebucket) (precompiled native gems for Linux `x86_64`/`aarch64` and macOS `arm64`/`x86_64`)
 - **Multi-Tenant Partner:** [laravel-tenanted](https://tenanted.dev)
 
@@ -110,10 +110,10 @@ npx skills@latest add cole-robertson/litebucket --skill laravel-litebucket
 
 | Package | Version | Description |
 | --- | --- | --- |
-| [`laravel-litebucket`](https://crates.io/crates/laravel-litebucket) | `0.2.10` | 1-line `.with_litebucket()` & `t.litebucket()`, Laravel Cloud R2 auto-discovery, `WriteForwardingMiddleware` with signed `_lb_txid` RYW, Prometheus `/metrics`, 11 `sqlite:*` Artisan commands, and bundled agent docs |
-| [`litebucket` (RubyGem)](https://rubygems.org/gems/litebucket) | `0.2.1` | Zero-sidecar Rails 8+ Railtie, Puma plugin, prebuilt native `.so`/`.dylib` across 4 platforms, `WriteForwardingMiddleware`, `DurableCommits`, `MetricsEndpoint`, and Rake tasks |
-| [`litebucket` (CLI)](https://crates.io/crates/litebucket) | `0.1.3` | Standalone ops CLI (`doctor`, `push`, `pull`, `inspect`, `history`, `sql --at=-10m`, `restore`, `rekey`, `clone`, `shred`) |
-| [`litebucket-vfs`](https://crates.io/crates/litebucket-vfs) | `0.1.9` | Pure-Rust SQLite VFS with 1-RTT inline boot, lazy 4 KB Range GETs, AES-256-GCM per-page encryption, S3 CAS fencing, self-verifying L2 NVMe cache, parallel `SIGTERM` drain, and PITR |
+| [`laravel-litebucket`](https://crates.io/crates/laravel-litebucket) | `0.2.11` | 1-line `.with_litebucket()` & `t.litebucket()`, Laravel Cloud R2 auto-discovery, `WriteForwardingMiddleware` with signed `_lb_txid` RYW, Prometheus `/metrics`, 12 `sqlite:*` Artisan commands, and bundled agent docs |
+| [`litebucket` (RubyGem)](https://rubygems.org/gems/litebucket) | `0.2.2` | Zero-sidecar Rails 8+ Railtie, Puma plugin, prebuilt native `.so`/`.dylib` across 4 platforms, `WriteForwardingMiddleware`, `DurableCommits`, `MetricsEndpoint`, and Rake tasks |
+| [`litebucket` (CLI)](https://crates.io/crates/litebucket) | `0.1.4` | Standalone ops CLI (`doctor`, `push`, `pull`, `inspect`, `history`, `sql --at=-10m`, `restore`, `rekey`, `clone`, `shred`) |
+| [`litebucket-vfs`](https://crates.io/crates/litebucket-vfs) | `0.1.10` | Pure-Rust SQLite VFS with 1-RTT inline boot, lazy 4 KB Range GETs, AES-256-GCM per-page encryption, S3 CAS fencing, self-verifying L2 NVMe cache, parallel `SIGTERM` drain, and PITR |
 | [`litebucket-cas`](https://crates.io/crates/litebucket-cas) | `0.1.4` | Pure-Rust HTTP/2 AWS SigV4 S3/R2 client with `If-None-Match` / `If-Match` CAS and fenced leases |
 | [`litebucket-handoff`](https://crates.io/crates/litebucket-handoff) | `0.1.2` | Primary/standby handoff controller for rolling container deploys |
 
