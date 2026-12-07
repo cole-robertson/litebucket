@@ -129,15 +129,16 @@ Never pass custom `?prefix=` query parameters in `sqlite://` URLs (`sqlx-sqlite 
 
 ## 5. S3 / R2 Environment Variable Lookup Order (3 Required for AWS S3)
 
-For standard AWS S3, only **3 variables** are required (`LITEBUCKET_BUCKET`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`) — Endpoint defaults automatically to `https://s3.<region>.amazonaws.com` (`us-east-1`). For Cloudflare R2 or MinIO, also set `AWS_ENDPOINT_URL`.
+For standard AWS S3, only **3 variables** are required (`LITEBUCKET_BUCKET`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`) — Endpoint defaults automatically to `https://s3.<region>.amazonaws.com` (virtual-hosted style, `us-east-1`). For Cloudflare R2 (`*.r2.cloudflarestorage.com` → path-style, `auto` region) or MinIO/Tigris/B2, set `LITEBUCKET_ENDPOINT` or `AWS_ENDPOINT_URL`. Public CDN vars (`AWS_URL`, `FILESYSTEM_URL`) are ignored, and AWS `301` redirects surface `x-amz-bucket-region`.
 
-> **Isolating from other AWS services:** `LITEBUCKET_*` always takes strict precedence over `AWS_*`. If your app already uses `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_BUCKET` for SES, Bedrock, or user file uploads, set `LITEBUCKET_BUCKET`, `LITEBUCKET_ACCESS_KEY_ID`, `LITEBUCKET_SECRET_ACCESS_KEY` (and `LITEBUCKET_ENDPOINT` / `LITEBUCKET_REGION` if different) so LiteBucket uses its own least-privilege IAM credentials with zero conflict.
+> **Isolated credential groups:** `LITEBUCKET_*` always takes strict precedence over `AWS_*`. Setting `LITEBUCKET_ACCESS_KEY_ID` + `LITEBUCKET_SECRET_ACCESS_KEY` (or `LITEBUCKET_ENDPOINT`) isolates LiteBucket from unrelated `AWS_SESSION_TOKEN`, `AWS_ENDPOINT_URL`, `AWS_REGION`, and `AWS_USE_PATH_STYLE_ENDPOINT` vars used by SES, Bedrock, or user file uploads. Setting only one half of `LITEBUCKET_ACCESS_KEY_ID`/`LITEBUCKET_SECRET_ACCESS_KEY` fails fast, and `*_SESSION_TOKEN` is only read from the same namespace as the access key.
 
 | Setting | Lookup order | Default |
 |---|---|---|
 | Bucket | `LITEBUCKET_BUCKET`, `S3_BUCKET`, `LITESTREAM_BUCKET`, `LITESTREAM_REPLICA_BUCKET`, `FILESYSTEM_BUCKET`, `AWS_BUCKET` | required |
 | Access key | `LITEBUCKET_ACCESS_KEY_ID`, `S3_ACCESS_KEY_ID`, `LITESTREAM_ACCESS_KEY_ID`, `FILESYSTEM_ACCESS_KEY_ID`, `AWS_ACCESS_KEY_ID` | required |
 | Secret key | `LITEBUCKET_SECRET_ACCESS_KEY`, `S3_SECRET_ACCESS_KEY`, `LITESTREAM_SECRET_ACCESS_KEY`, `FILESYSTEM_SECRET_ACCESS_KEY`, `AWS_SECRET_ACCESS_KEY` | required |
+| Session token | `LITEBUCKET_SESSION_TOKEN`, `S3_SESSION_TOKEN`, `LITESTREAM_SESSION_TOKEN`, `FILESYSTEM_SESSION_TOKEN`, `AWS_SESSION_TOKEN` | optional (matched to access key's namespace) |
 | Endpoint | `LITEBUCKET_ENDPOINT`, `S3_ENDPOINT`, `LITESTREAM_ENDPOINT`, `LITESTREAM_REPLICA_ENDPOINT`, `FILESYSTEM_ENDPOINT`, `AWS_ENDPOINT`, `AWS_ENDPOINT_URL_S3`, `AWS_ENDPOINT_URL` | `https://s3.<region>.amazonaws.com` (required when region=`auto`) |
 | Region | `LITEBUCKET_REGION`, `S3_REGION`, `LITESTREAM_REPLICA_REGION`, `FILESYSTEM_REGION`, `AWS_DEFAULT_REGION`, `AWS_REGION` | `auto` for R2 / Laravel Cloud, else `us-east-1` |
 | Path style | `LITEBUCKET_FORCE_PATH_STYLE`, `S3_FORCE_PATH_STYLE`, `FILESYSTEM_USE_PATH_STYLE_ENDPOINT`, `AWS_USE_PATH_STYLE_ENDPOINT` | on, except for `*.amazonaws.com` |

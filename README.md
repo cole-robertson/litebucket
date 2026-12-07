@@ -30,7 +30,7 @@ AWS_SECRET_ACCESS_KEY=...
 #           LITEBUCKET_ENCRYPTION_KEY, LITEBUCKET_RETAIN_HOURS (default 168 = 7d)
 ```
 
-> **Already using `AWS_*` for SES, Bedrock, or user file uploads?** Every `LITEBUCKET_*` variable takes strict precedence over `AWS_*`. Setting `LITEBUCKET_BUCKET` alone keeps your SQLite bucket separate from `AWS_BUCKET`; if you also want separate least-privilege IAM keys or a different endpoint/region, set `LITEBUCKET_ACCESS_KEY_ID`, `LITEBUCKET_SECRET_ACCESS_KEY`, `LITEBUCKET_ENDPOINT`, and/or `LITEBUCKET_REGION` (or scope secrets strictly to your Kamal `servers.replicator` role).
+> **How S3 vs. R2 works & isolating from other AWS services:** No provider flag is needed — omit the endpoint for AWS S3 (defaults to `https://s3.<region>.amazonaws.com`, virtual-hosted style, `us-east-1`), or set an endpoint for Cloudflare R2 (`https://<account>.r2.cloudflarestorage.com`, path-style, `auto` region) / MinIO / Tigris / B2. Public CDN vars (`AWS_URL`, `FILESYSTEM_URL`) are ignored. If your app already uses `AWS_*` for SES, Bedrock, or user file uploads, setting `LITEBUCKET_BUCKET` separates the bucket, and setting `LITEBUCKET_ACCESS_KEY_ID` + `LITEBUCKET_SECRET_ACCESS_KEY` (or `LITEBUCKET_ENDPOINT`) isolates LiteBucket into its own credential group so `AWS_SESSION_TOKEN`, `AWS_ENDPOINT_URL`, `AWS_REGION`, and `AWS_USE_PATH_STYLE_ENDPOINT` never bleed across.
 
 ## Ruby on Rails 8+ (`bundle add litebucket`)
 
