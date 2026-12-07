@@ -35,7 +35,7 @@ pub use vfs::{
     push_sqlite_file, push_sqlite_file_with_store, push_sqlite_file_with_store_opts,
     register_default_vfs, register_default_vfs_with_defaults, register_uri_vfs,
     register_uri_vfs_with_defaults, s3_prefix_exists_and_prefetch, set_draining,
-    try_flush_all_open_dbs,
+    try_flush_all_open_dbs, validate_http_origin_no_ssrf, validate_peer_url,
 };
 pub use wal_replicator::{
     ReplicateDbTarget, ReplicatePoolConfig, ReplicatePoolSnapshot, VolumeLock, WalReplicator,

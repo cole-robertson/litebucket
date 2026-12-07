@@ -63,7 +63,7 @@ fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
         #[cfg(unix)]
         {
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
         }
     }
     let meta = std::fs::symlink_metadata(dir)?;
@@ -83,7 +83,14 @@ fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
             ));
         }
         if (meta.mode() & 0o077) != 0 {
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+            let recheck = std::fs::symlink_metadata(dir)?;
+            if (recheck.mode() & 0o077) != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "L2 cache directory permissions could not be restricted to 0700",
+                ));
+            }
         }
     }
     Ok(())

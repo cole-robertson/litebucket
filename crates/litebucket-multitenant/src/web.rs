@@ -115,9 +115,11 @@ async fn create_item(
 
 async fn enqueue_job(
     State(st): State<Arc<AppState>>,
-    Path(tenant): Path<String>,
+    Path(raw_tenant): Path<String>,
     Json(body): Json<CreateJob>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
+    let tenant = litebucket_vfs::sanitize_tenant_id(&raw_tenant)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid tenant id: {e}")))?;
     let job_uid = format!("job-{}", &uuid::Uuid::new_v4().to_string()[..12]);
     let job_uid_c = job_uid.clone();
     let payload_c = body.payload.clone();

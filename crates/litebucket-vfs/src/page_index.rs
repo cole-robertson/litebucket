@@ -38,6 +38,7 @@ pub(crate) struct PageLocation {
     pub start: u64,
     pub end: u64,
     pub encrypted: bool,
+    pub min_txid: u64,
     pub txid: u64,
     pub is_snapshot: bool,
 }
@@ -46,6 +47,7 @@ pub(crate) struct PageLocation {
 struct CompactOverlayLoc {
     key_id: u32,
     start: u64,
+    min_txid: u64,
     txid: u64,
     flags: u8, // bit 0 = encrypted, bit 1 = is_snapshot
 }
@@ -121,11 +123,13 @@ impl PageIndex {
         id
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn insert_overlay(
         &mut self,
         pgno: u32,
         key: &str,
         start: u64,
+        min_txid: u64,
         txid: u64,
         encrypted: bool,
         is_snapshot: bool,
@@ -143,6 +147,7 @@ impl PageIndex {
             CompactOverlayLoc {
                 key_id,
                 start,
+                min_txid,
                 txid,
                 flags,
             },
@@ -167,6 +172,7 @@ impl PageIndex {
                 start: ov.start,
                 end: ov.start + slot_len - 1,
                 encrypted,
+                min_txid: ov.min_txid,
                 txid: ov.txid,
                 is_snapshot,
             });
@@ -192,6 +198,7 @@ impl PageIndex {
             start,
             end: start + slot_len - 1,
             encrypted: chunk.encrypted,
+            min_txid: 1,
             txid: chunk.txid,
             is_snapshot: true,
         })
@@ -307,8 +314,8 @@ mod tests {
 
         // Modify 100 random pages across 2 chunks in overlay
         for i in 0..50u32 {
-            idx.insert_overlay(100 + i, "prod/big/ltx/0000000000000002.ltx", 1024 + (i as u64) * 4096, 2, false, false);
-            idx.insert_overlay(2_000_000 + i, "prod/big/ltx/0000000000000002.ltx", 300_000 + (i as u64) * 4096, 2, false, false);
+            idx.insert_overlay(100 + i, "prod/big/ltx/0000000000000002.ltx", 1024 + (i as u64) * 4096, 2, 2, false, false);
+            idx.insert_overlay(2_000_000 + i, "prod/big/ltx/0000000000000002.ltx", 300_000 + (i as u64) * 4096, 2, 2, false, false);
         }
 
         let ram = idx.estimated_ram_bytes();

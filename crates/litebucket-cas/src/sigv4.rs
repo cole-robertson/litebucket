@@ -38,6 +38,17 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
     mac.finalize().into_bytes().to_vec()
 }
 
+/// Compute lowercase hex-encoded HMAC-SHA256(key, data).
+pub fn hmac_sha256_hex(key: &[u8], data: &[u8]) -> String {
+    hex::encode(hmac_sha256(key, data))
+}
+
+fn sanitize_header_component(s: &str) -> String {
+    s.chars()
+        .filter(|&c| c != '\r' && c != '\n' && c != '\0')
+        .collect()
+}
+
 pub struct SignedHeaders {
     pub amz_date: String,
     pub content_sha256: String,
@@ -75,12 +86,14 @@ pub fn sign_request(
         .join("&");
 
     let mut headers: Vec<(String, String)> = vec![
-        ("host".to_string(), host.to_string()),
+        ("host".to_string(), sanitize_header_component(host.trim())),
         ("x-amz-content-sha256".to_string(), content_sha256.clone()),
         ("x-amz-date".to_string(), amz_date.clone()),
     ];
     for (k, v) in extra_headers {
-        headers.push((k.to_ascii_lowercase(), v.trim().to_string()));
+        let clean_k = sanitize_header_component(&k.to_ascii_lowercase());
+        let clean_v = sanitize_header_component(v.trim());
+        headers.push((clean_k, clean_v));
     }
     headers.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -102,10 +115,12 @@ pub fn sign_request(
     let string_to_sign =
         format!("AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{canonical_hash}");
 
-    let k_date = hmac_sha256(
-        format!("AWS4{secret_key}").as_bytes(),
-        date_stamp.as_bytes(),
-    );
+    let mut k_secret = format!("AWS4{secret_key}").into_bytes();
+    let k_date = hmac_sha256(&k_secret, date_stamp.as_bytes());
+    for b in &mut k_secret {
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     let k_region = hmac_sha256(&k_date, region.as_bytes());
     let k_service = hmac_sha256(&k_region, b"s3");
     let k_signing = hmac_sha256(&k_service, b"aws4_request");

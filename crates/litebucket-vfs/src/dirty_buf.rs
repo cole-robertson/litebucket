@@ -11,6 +11,8 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
+use crate::crypto::{AES_GCM_OVERHEAD, EncryptionKey};
+
 /// Default dirty-page spill threshold: `8,192` pages × 4 KB = **32 MB**.
 pub const DEFAULT_DIRTY_SPILL_PAGES: usize = 8_192;
 
@@ -30,6 +32,7 @@ impl Drop for SpillFile {
 pub(crate) struct DirtyPageBuffer {
     page_size: usize,
     spill_threshold_pages: usize,
+    encryption_key: Option<EncryptionKey>,
     ram: BTreeMap<u32, Vec<u8>>,
     spill: Option<SpillFile>,
     spill_events: u64,
@@ -37,15 +40,70 @@ pub(crate) struct DirtyPageBuffer {
     pub skip_spill_overwrite_update: bool,
 }
 
+fn spill_aad(pgno: u32, off: u64) -> [u8; 12] {
+    let mut aad = [0u8; 12];
+    aad[0..4].copy_from_slice(&pgno.to_be_bytes());
+    aad[4..12].copy_from_slice(&off.to_be_bytes());
+    aad
+}
+
+fn encode_spill_bytes(
+    key: Option<&EncryptionKey>,
+    pgno: u32,
+    off: u64,
+    plain: &[u8],
+) -> std::io::Result<Vec<u8>> {
+    if let Some(k) = key {
+        let aad = spill_aad(pgno, off);
+        k.encrypt_aead(&aad, plain)
+            .map_err(|e| std::io::Error::other(format!("dirty spill encrypt failed: {e}")))
+    } else {
+        Ok(plain.to_vec())
+    }
+}
+
+fn decode_spill_bytes(
+    key: Option<&EncryptionKey>,
+    pgno: u32,
+    off: u64,
+    raw: Vec<u8>,
+) -> std::io::Result<Vec<u8>> {
+    if let Some(k) = key {
+        let aad = spill_aad(pgno, off);
+        k.decrypt_aead(&aad, &raw)
+            .map_err(|e| std::io::Error::other(format!("dirty spill decrypt failed: {e}")))
+    } else {
+        Ok(raw)
+    }
+}
+
 impl DirtyPageBuffer {
+    #[cfg(test)]
     pub fn new(page_size: usize, spill_threshold_pages: usize) -> Self {
+        Self::new_with_key(page_size, spill_threshold_pages, None)
+    }
+
+    pub fn new_with_key(
+        page_size: usize,
+        spill_threshold_pages: usize,
+        encryption_key: Option<EncryptionKey>,
+    ) -> Self {
         Self {
             page_size,
             spill_threshold_pages: spill_threshold_pages.max(16),
+            encryption_key,
             ram: BTreeMap::new(),
             spill: None,
             spill_events: 0,
             skip_spill_overwrite_update: false,
+        }
+    }
+
+    fn stored_page_len(&self) -> usize {
+        if self.encryption_key.is_some() {
+            self.page_size + AES_GCM_OVERHEAD
+        } else {
+            self.page_size
         }
     }
 
@@ -90,13 +148,14 @@ impl DirtyPageBuffer {
     }
 
     pub fn get(&mut self, pgno: u32) -> Option<Vec<u8>> {
+        let stored_len = self.stored_page_len();
         if let Some(ref mut s) = self.spill {
             let off = *s.offsets.get(&pgno)?;
-            let mut buf = vec![0u8; self.page_size];
-            if s.file.seek(SeekFrom::Start(off)).is_ok() && s.file.read_exact(&mut buf).is_ok() {
-                return Some(buf);
+            let mut buf = vec![0u8; stored_len];
+            if s.file.seek(SeekFrom::Start(off)).is_err() || s.file.read_exact(&mut buf).is_err() {
+                return None;
             }
-            return None;
+            return decode_spill_bytes(self.encryption_key.as_ref(), pgno, off, buf).ok();
         }
         self.ram.get(&pgno).cloned()
     }
@@ -111,16 +170,17 @@ impl DirtyPageBuffer {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
         let mut file = opts.open(&path)?;
         let mut offsets = BTreeMap::new();
         let mut next_offset = 0u64;
         let existing = std::mem::take(&mut self.ram);
         for (pgno, data) in existing {
-            file.write_all(&data)?;
+            let disk_bytes = encode_spill_bytes(self.encryption_key.as_ref(), pgno, next_offset, &data)?;
+            file.write_all(&disk_bytes)?;
             offsets.insert(pgno, next_offset);
-            next_offset += data.len() as u64;
+            next_offset += disk_bytes.len() as u64;
         }
         self.spill = Some(SpillFile {
             file,
@@ -140,6 +200,11 @@ impl DirtyPageBuffer {
             self.trigger_spill()?;
         }
         if let Some(ref mut s) = self.spill {
+            let stored_len = if self.encryption_key.is_some() {
+                data.len() + AES_GCM_OVERHEAD
+            } else {
+                data.len()
+            } as u64;
             let off = if let Some(&existing_off) = s.offsets.get(&pgno) {
                 if self.skip_spill_overwrite_update {
                     return Ok(());
@@ -147,12 +212,13 @@ impl DirtyPageBuffer {
                 existing_off
             } else {
                 let off = s.next_offset;
-                s.next_offset += data.len() as u64;
+                s.next_offset += stored_len;
                 s.offsets.insert(pgno, off);
                 off
             };
+            let disk_bytes = encode_spill_bytes(self.encryption_key.as_ref(), pgno, off, &data)?;
             s.file.seek(SeekFrom::Start(off))?;
-            s.file.write_all(&data)?;
+            s.file.write_all(&disk_bytes)?;
             return Ok(());
         }
         self.ram.insert(pgno, data);
@@ -198,13 +264,15 @@ impl DirtyPageBuffer {
     /// Take all dirty pages as a `BTreeMap` (O(1) zero-copy move when in RAM; streams from
     /// spill file only if small enough to fit into a normal single LTX frame).
     pub fn take_all_to_map(&mut self) -> std::io::Result<BTreeMap<u32, Vec<u8>>> {
+        let stored_len = self.stored_page_len();
         if let Some(mut s) = self.spill.take() {
             let mut map = BTreeMap::new();
             for (&pgno, &off) in &s.offsets {
-                let mut buf = vec![0u8; self.page_size];
+                let mut buf = vec![0u8; stored_len];
                 s.file.seek(SeekFrom::Start(off))?;
                 s.file.read_exact(&mut buf)?;
-                map.insert(pgno, buf);
+                let plain = decode_spill_bytes(self.encryption_key.as_ref(), pgno, off, buf)?;
+                map.insert(pgno, plain);
             }
             return Ok(map);
         }
@@ -215,6 +283,7 @@ impl DirtyPageBuffer {
     /// one 16 MB chunk in memory at a time!).
     pub fn read_range(&mut self, start_pg: u32, end_pg: u32) -> std::io::Result<BTreeMap<u32, Vec<u8>>> {
         let mut out = BTreeMap::new();
+        let stored_len = self.stored_page_len();
         if let Some(ref mut s) = self.spill {
             let keys: Vec<(u32, u64)> = s
                 .offsets
@@ -222,10 +291,11 @@ impl DirtyPageBuffer {
                 .map(|(&pg, &off)| (pg, off))
                 .collect();
             for (pg, off) in keys {
-                let mut buf = vec![0u8; self.page_size];
+                let mut buf = vec![0u8; stored_len];
                 s.file.seek(SeekFrom::Start(off))?;
                 s.file.read_exact(&mut buf)?;
-                out.insert(pg, buf);
+                let plain = decode_spill_bytes(self.encryption_key.as_ref(), pg, off, buf)?;
+                out.insert(pg, plain);
             }
         } else {
             for (&pg, data) in self.ram.range(start_pg..=end_pg) {
@@ -279,5 +349,45 @@ mod tests {
         buf.clear();
         assert!(!buf.is_spilled());
         assert!(!spill_path.exists(), "spill file must be unlinked on clear");
+    }
+
+    #[test]
+    fn security_encrypted_spill_file_never_writes_plaintext_and_detects_tampering() {
+        let key = EncryptionKey::parse(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
+        let mut buf = DirtyPageBuffer::new_with_key(4096, 16, Some(key));
+        let secret = b"TOP-SECRET-SSN-999-88-7777";
+        for pg in 1..=20u32 {
+            let mut page = vec![0x41u8; 4096];
+            page[..secret.len()].copy_from_slice(secret);
+            buf.insert(pg, page).unwrap();
+        }
+        assert!(buf.is_spilled());
+        let spill_path = buf.spill.as_ref().unwrap().path.clone();
+        let raw_on_disk = std::fs::read(&spill_path).unwrap();
+        assert!(
+            !raw_on_disk.windows(secret.len()).any(|w| w == secret),
+            "encrypted dirty spill file must NEVER contain plaintext SQLite page bytes on disk"
+        );
+        // Roundtrip read & overwrite still work cleanly
+        assert_eq!(&buf.get(1).unwrap()[..secret.len()], secret);
+        assert_eq!(&buf.get(20).unwrap()[..secret.len()], secret);
+
+        // Tampering with ciphertext on disk MUST fail AEAD authentication (return None / Err)!
+        {
+            let mut f = OpenOptions::new().read(true).write(true).open(&spill_path).unwrap();
+            let mut b = [0u8; 1];
+            f.seek(SeekFrom::Start(20)).unwrap();
+            f.read_exact(&mut b).unwrap();
+            f.seek(SeekFrom::Start(20)).unwrap();
+            f.write_all(&[b[0] ^ 0xFF]).unwrap();
+        }
+        assert!(
+            buf.get(1).is_none(),
+            "tampered encrypted spill slot must fail AEAD authentication"
+        );
+        assert!(buf.take_all_to_map().is_err());
     }
 }

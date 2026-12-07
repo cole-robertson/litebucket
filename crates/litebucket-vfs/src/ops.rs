@@ -18,7 +18,7 @@ use crate::page_index::DEFAULT_SNAPSHOT_CHUNK_PAGES;
 use crate::vfs::{
     S3SqliteDb, S3VfsOptions, SnapshotManifest, VfsError, VfsStats, fetch_ltx_headers_batch_pub,
     open_local_sqlite, parse_txid_from_key_pub, pull_sqlite_file_with_store_opts,
-    push_sqlite_file_with_store_opts,
+    push_sqlite_file_with_store_opts, validate_snapshot_manifest,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -165,7 +165,7 @@ pub fn parse_pitr_timestamp(spec: &str, now_ms: i64) -> Result<i64, String> {
 }
 
 fn prefix_slash(prefix: &str) -> String {
-    let p = prefix.trim_end_matches('/');
+    let p = prefix.trim_matches('/');
     if p.is_empty() {
         String::new()
     } else {
@@ -227,8 +227,10 @@ pub fn list_ltx_history_with_store(
     let mut keys: Vec<(u64, bool, String)> = Vec::new();
 
     if let Ok(obj) = store.get_object(&format!("{ps}manifest.json"))
-        && let Ok(m) = serde_json::from_slice::<SnapshotManifest>(&obj.body) {
-            if !m.chunks.is_empty() {
+        && let Ok(m) = serde_json::from_slice::<SnapshotManifest>(&obj.body)
+        && validate_snapshot_manifest(&m, &ps, false).is_ok()
+    {
+        if !m.chunks.is_empty() {
                 by_txid.insert(
                     m.snapshot_txid,
                     LtxFrameInfo {
@@ -361,13 +363,22 @@ pub fn clone_sqlite_prefix_with_store(
         let src_ps = prefix_slash(from_prefix);
         let dst_ps = prefix_slash(to_prefix);
         if let Ok(m_obj) = store.get_object(&format!("{src_ps}manifest.json"))
-            && let Ok(src_manifest) = serde_json::from_slice::<SnapshotManifest>(&m_obj.body) {
-                let any_chunk_encrypted = src_manifest.chunks.iter().any(|c| c.encrypted);
-                // Only use server-side CopyObject when source and destination use the same
-                // encryption state (same key); with CSPRNG per-page nonces, subsequent writes on
-                // the clone never reuse nonces. If encryption state differs, fall back to full
-                // decrypt + re-encrypt.
-                if !src_manifest.chunks.is_empty() && any_chunk_encrypted == encryption_key.is_some() {
+            && let Ok(src_manifest) = serde_json::from_slice::<SnapshotManifest>(&m_obj.body)
+            && validate_snapshot_manifest(&src_manifest, &src_ps, encryption_key.is_some()).is_ok()
+        {
+            let all_chunks_encrypted = !src_manifest.chunks.is_empty()
+                && src_manifest.chunks.iter().all(|c| c.encrypted);
+            let any_chunk_encrypted = src_manifest.chunks.iter().any(|c| c.encrypted);
+            let uniform_encryption = if encryption_key.is_some() {
+                all_chunks_encrypted
+            } else {
+                !any_chunk_encrypted
+            };
+            // Only use server-side CopyObject when source and destination use the same
+            // uniform encryption state (same key) and every chunk is strictly validated inside
+            // `{src_ps}snapshots/`; with CSPRNG per-page nonces, subsequent writes on the clone
+            // never reuse nonces. If encryption state differs, fall back to full decrypt + re-encrypt.
+            if !src_manifest.chunks.is_empty() && uniform_encryption {
                     let dst_existing = store.list_prefix(&format!("{dst_ps}ltx/"))?;
                     if !dst_existing.is_empty() {
                         if !force {
@@ -383,6 +394,7 @@ pub fn clone_sqlite_prefix_with_store(
                             }
                         }
                         let _ = store.delete_object(&format!("{dst_ps}manifest.json"));
+                        let _ = store.delete_object(&format!("{dst_ps}write_lock.json"));
                     }
 
                     // Copy all immutable snapshot chunks server-side inside S3/R2!

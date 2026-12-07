@@ -137,6 +137,290 @@ pub struct SnapshotManifest {
     pub inline_chunk_b64: Option<String>,
 }
 
+fn is_safe_snapshot_object_key(key: &str, snapshots_prefix: &str) -> bool {
+    key.len() > snapshots_prefix.len()
+        && key.starts_with(snapshots_prefix)
+        && !key.contains('\0')
+        && !key.contains('\\')
+        && !key.split('/').any(|seg| seg == "..")
+}
+
+/// Strictly validate an untrusted [`SnapshotManifest`] (from `manifest.json` or an
+/// `LTX_FLAG_CHUNK_COMMIT` frame) before trusting its `page_size`, `snapshot_key`, or `chunks`.
+/// Blocks cross-prefix S3 object redirection, path traversal, division-by-zero `page_size`,
+/// offset overflow, and encryption downgrade.
+pub(crate) fn validate_snapshot_manifest(
+    manifest: &SnapshotManifest,
+    prefix_slash: &str,
+    require_encrypted: bool,
+) -> Result<(), VfsError> {
+    if !LtxHeader::is_valid_page_size(manifest.page_size) {
+        return Err(VfsError::S3(S3Error::Config(format!(
+            "invalid manifest page_size {}",
+            manifest.page_size
+        ))));
+    }
+    let snapshots_prefix = format!("{prefix_slash}snapshots/");
+    if !manifest.snapshot_key.is_empty()
+        && !is_safe_snapshot_object_key(&manifest.snapshot_key, &snapshots_prefix)
+    {
+        return Err(VfsError::S3(S3Error::Config(format!(
+            "manifest snapshot_key {:?} escapes prefix {:?}",
+            manifest.snapshot_key, snapshots_prefix
+        ))));
+    }
+    for (idx, chunk) in manifest.chunks.iter().enumerate() {
+        if chunk.chunk_idx as usize != idx {
+            return Err(VfsError::S3(S3Error::Config(format!(
+                "manifest chunk_idx {} out of order (expected {idx})",
+                chunk.chunk_idx
+            ))));
+        }
+        if !is_safe_snapshot_object_key(&chunk.key, &snapshots_prefix) {
+            return Err(VfsError::S3(S3Error::Config(format!(
+                "manifest chunk key {:?} escapes prefix {:?}",
+                chunk.key, snapshots_prefix
+            ))));
+        }
+        if chunk.data_offset < LTX_HEADER_SIZE as u64 {
+            return Err(VfsError::S3(S3Error::Config(format!(
+                "manifest chunk {} has invalid data_offset {}",
+                chunk.chunk_idx, chunk.data_offset
+            ))));
+        }
+        let slot_bytes = (manifest.page_size as u64)
+            + if chunk.encrypted {
+                AES_GCM_OVERHEAD as u64
+            } else {
+                0
+            };
+        let end_ok = (chunk.page_count as u64)
+            .checked_mul(slot_bytes)
+            .and_then(|bytes| chunk.data_offset.checked_add(bytes))
+            .is_some();
+        if !end_ok {
+            return Err(VfsError::S3(S3Error::Config(format!(
+                "manifest chunk {} byte range overflows u64",
+                chunk.chunk_idx
+            ))));
+        }
+        if require_encrypted && !chunk.encrypted {
+            return Err(VfsError::Ltx(LtxError::Crypto(format!(
+                "encryption downgrade blocked: manifest chunk {} is unencrypted while encryption key is active",
+                chunk.chunk_idx
+            ))));
+        }
+    }
+    Ok(())
+}
+
+fn is_blocked_peer_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    v4.is_link_local()
+        || v4 == std::net::Ipv4Addr::new(100, 100, 100, 200)
+        || v4.is_unspecified()
+        || v4.is_multicast()
+        || v4.is_broadcast()
+}
+
+fn is_blocked_peer_ipv6(v6: std::net::Ipv6Addr) -> bool {
+    if v6.is_unspecified()
+        || v6.is_multicast()
+        || (v6.segments()[0] & 0xffc0) == 0xfe80
+        || v6 == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+    {
+        return true;
+    }
+    if let Some(v4) = v6.to_ipv4_mapped()
+        && is_blocked_peer_ipv4(v4)
+    {
+        return true;
+    }
+    #[allow(deprecated)]
+    if let Some(v4) = v6.to_ipv4()
+        && is_blocked_peer_ipv4(v4)
+    {
+        return true;
+    }
+    false
+}
+
+/// Validate an HTTP(S) origin (`scheme://host[:port][/]`) against SSRF: blocks non-http(s)
+/// schemes, userinfo, non-empty paths/queries/fragments, metadata service hostnames, link-local
+/// IPv4/IPv6, IPv4-mapped/compatible IPv6, AWS EC2 IMDSv2 IPv6 (`fd00:ec2::254`), unspecified/
+/// multicast/broadcast IPs, and obfuscated numeric IPv4 hostnames.
+///
+/// Returns the normalized origin string (`scheme://host[:port]`, no trailing slash).
+pub fn validate_http_origin_no_ssrf(raw: &str) -> Result<String, &'static str> {
+    let (origin, _, _, _) = parse_and_validate_http_origin(raw)?;
+    Ok(origin)
+}
+
+fn parse_and_validate_http_origin(
+    raw: &str,
+) -> Result<(String, String, String, Option<u16>), &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("invalid peer URL");
+    }
+    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("http://") {
+        ("http", r)
+    } else if let Some(r) = trimmed.strip_prefix("https://") {
+        ("https", r)
+    } else if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+        ("https", &trimmed[8..])
+    } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+        ("http", &trimmed[7..])
+    } else {
+        return Err("peer URL must use http or https scheme");
+    };
+    if rest.contains('?') || rest.contains('#') || rest.contains('\\') {
+        return Err("peer URL must not contain query, fragment, or backslash");
+    }
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if !path.is_empty() && path != "/" {
+        return Err("peer URL must not contain a non-empty path");
+    }
+    if authority.is_empty() || authority.contains('@') {
+        return Err("peer URL must not contain userinfo or empty host");
+    }
+
+    let (raw_host, port_opt, bracketed) = if let Some(after_open) = authority.strip_prefix('[') {
+        let close = after_open.find(']').ok_or("malformed IPv6 host in peer URL")?;
+        let ipv6_str = &after_open[..close];
+        let tail = &after_open[close + 1..];
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(p_str) = tail.strip_prefix(':') {
+            let p: u16 = p_str.parse().map_err(|_| "invalid port in peer URL")?;
+            if p == 0 {
+                return Err("peer URL port must be non-zero");
+            }
+            Some(p)
+        } else {
+            return Err("invalid IPv6 authority in peer URL");
+        };
+        (ipv6_str, port, true)
+    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+        if h.contains(':') {
+            return Err("unbracketed IPv6 host in peer URL");
+        }
+        let p: u16 = p_str.parse().map_err(|_| "invalid port in peer URL")?;
+        if p == 0 {
+            return Err("peer URL port must be non-zero");
+        }
+        (h, Some(p), false)
+    } else {
+        (authority, None, false)
+    };
+
+    if raw_host.is_empty() {
+        return Err("peer URL missing host");
+    }
+    let host_lc = raw_host.trim_end_matches('.').to_ascii_lowercase();
+    if host_lc.is_empty() {
+        return Err("peer URL missing host");
+    }
+    if matches!(
+        host_lc.as_str(),
+        "169.254.169.254"
+            | "metadata.google.internal"
+            | "metadata.goog"
+            | "metadata"
+            | "instance-data"
+            | "100.100.100.200"
+            | "fd00:ec2::254"
+    ) {
+        return Err("peer URL targets blocked metadata host");
+    }
+
+    if bracketed {
+        let v6: std::net::Ipv6Addr = host_lc
+            .parse()
+            .map_err(|_| "invalid IPv6 literal in peer URL")?;
+        if is_blocked_peer_ipv6(v6) {
+            return Err("peer URL targets blocked IPv6 address");
+        }
+    } else if let Ok(v4) = host_lc.parse::<std::net::Ipv4Addr>() {
+        if is_blocked_peer_ipv4(v4) {
+            return Err("peer URL targets blocked IPv4 address");
+        }
+    } else {
+        let last_label = host_lc.rsplit('.').next().unwrap_or("");
+        let looks_numeric_ip = !last_label.is_empty()
+            && (last_label.bytes().all(|b| b.is_ascii_digit())
+                || (last_label.starts_with("0x")
+                    && last_label.len() > 2
+                    && last_label[2..].bytes().all(|b| b.is_ascii_hexdigit())));
+        if looks_numeric_ip {
+            return Err("peer URL uses disallowed numeric/obfuscated IP host");
+        }
+        if !host_lc
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+        {
+            return Err("peer URL contains invalid hostname characters");
+        }
+    }
+
+    let formatted_host = if bracketed {
+        format!("[{host_lc}]")
+    } else {
+        host_lc.clone()
+    };
+    let origin = match port_opt {
+        Some(p) => format!("{scheme}://{formatted_host}:{p}"),
+        None => format!("{scheme}://{formatted_host}"),
+    };
+    Ok((origin, host_lc, formatted_host, port_opt))
+}
+
+/// Validate a peer base URL (e.g. `owner_addr` read from S3 `write_lock.json`) against SSRF,
+/// metadata service addresses, IPv4-mapped/alternate IPv6 encodings, obfuscated numeric IPs,
+/// userinfo, path/query/fragment injection, and `LITEBUCKET_ALLOWED_PEERS`.
+///
+/// Returns the normalized origin string (`scheme://host[:port]`, no trailing slash).
+pub fn validate_peer_url(raw: &str) -> Result<String, &'static str> {
+    let (origin, host_lc, formatted_host, port_opt) = parse_and_validate_http_origin(raw)?;
+
+    if let Ok(allow) = std::env::var("LITEBUCKET_ALLOWED_PEERS") {
+        let entries: Vec<&str> = allow
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !entries.is_empty() {
+            let host_port = match port_opt {
+                Some(p) => format!("{formatted_host}:{p}"),
+                None => formatted_host.clone(),
+            };
+            let plain_host_port = match port_opt {
+                Some(p) => format!("{host_lc}:{p}"),
+                None => host_lc.clone(),
+            };
+            let matched = entries.iter().any(|e| {
+                let elc = e.trim_end_matches('/').to_ascii_lowercase();
+                elc == host_lc
+                    || elc == formatted_host
+                    || elc == host_port
+                    || elc == plain_host_port
+                    || elc == origin
+            });
+            if !matched {
+                return Err("peer URL host is not in LITEBUCKET_ALLOWED_PEERS");
+            }
+        }
+    }
+
+    Ok(origin)
+}
+
+fn sanitize_owner_addr(addr: Option<String>) -> Option<String> {
+    addr.and_then(|raw| validate_peer_url(&raw).ok())
+}
+
 /// Maximum raw LTX byte size for embedding a single-chunk compacted snapshot directly inside
 /// `manifest.json` (`inline_chunk_b64`) for true 1-RTT cold boots (~70-80 ms WAN).
 const INLINE_MANIFEST_CHUNK_MAX_BYTES: usize = 64 * 1024;
@@ -510,7 +794,7 @@ struct DbInner {
 
 impl DbInner {
     fn ltx_prefix(&self) -> String {
-        format!("{}/ltx/", self.prefix.trim_end_matches('/'))
+        format!("{}ltx/", self.prefix_slash())
     }
 
     fn ltx_key(&self, txid: u64) -> String {
@@ -530,12 +814,16 @@ impl DbInner {
     }
 
     fn prefix_slash(&self) -> String {
-        let p = self.prefix.trim_end_matches('/');
+        let p = self.prefix.trim_matches('/');
         if p.is_empty() {
             String::new()
         } else {
             format!("{p}/")
         }
+    }
+
+    fn require_encrypted(&self) -> bool {
+        self.encryption_key.is_some() && !self.allow_plaintext_read
     }
 
     /// Fetch ONLY the 64-byte header + compact 4-byte-per-page index via Range GETs
@@ -565,6 +853,7 @@ impl DbInner {
                 pgno,
                 key,
                 start,
+                hdr.min_txid,
                 hdr.max_txid,
                 hdr.is_encrypted(),
                 hdr.is_snapshot(),
@@ -675,10 +964,16 @@ impl DbInner {
                 (m, l)
             };
 
+        let require_encrypted = self.require_encrypted();
         let usable_manifest: Option<SnapshotManifest> = match manifest_res {
-            Ok(obj) => serde_json::from_slice::<SnapshotManifest>(&obj.body)
-                .ok()
-                .filter(|m| self.pin_txid.map(|pin| m.snapshot_txid <= pin).unwrap_or(true)),
+            Ok(obj) => {
+                let parsed: SnapshotManifest = serde_json::from_slice(&obj.body).map_err(|e| {
+                    VfsError::S3(S3Error::Config(format!("invalid snapshot manifest: {e}")))
+                })?;
+                validate_snapshot_manifest(&parsed, &prefix_slash, require_encrypted)?;
+                Some(parsed)
+                    .filter(|m| self.pin_txid.map(|pin| m.snapshot_txid <= pin).unwrap_or(true))
+            }
             Err(S3Error::NotFound(_)) => None,
             Err(e) => return Err(VfsError::S3(e)),
         };
@@ -707,6 +1002,9 @@ impl DbInner {
                     if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64)
                         && let Ok((hdr, _pgnos)) = verify_full_ltx(&decoded)
                         && hdr.max_txid == m.chunks[0].txid
+                        && hdr.page_size == m.page_size
+                        && hdr.is_encrypted() == m.chunks[0].encrypted
+                        && (!require_encrypted || hdr.is_encrypted())
                     {
                         let key = &m.chunks[0].key;
                         let tag = hdr.payload_crc64 ^ (hdr.timestamp_ms as u64);
@@ -822,6 +1120,7 @@ impl DbInner {
                     let m: SnapshotManifest = serde_json::from_slice(json_bytes).map_err(|e| {
                         VfsError::S3(S3Error::Config(format!("invalid chunk commit manifest: {e}")))
                     })?;
+                    validate_snapshot_manifest(&m, &prefix_slash, require_encrypted)?;
                     self.apply_chunk_manifest(&m, false);
                     saw_full_base = true;
                 } else {
@@ -895,7 +1194,7 @@ impl DbInner {
             let now = Utc::now().timestamp_millis();
             if !rec.owner.is_empty() && rec.owner != self.node_id && rec.expires_at_ms > now {
                 self.known_owner_id = Some(rec.owner);
-                self.known_owner_addr = rec.owner_addr;
+                self.known_owner_addr = sanitize_owner_addr(rec.owner_addr);
             }
         }
         self.fenced = false;
@@ -974,6 +1273,8 @@ impl DbInner {
                     let m: SnapshotManifest = serde_json::from_slice(json_bytes).map_err(|e| {
                         VfsError::S3(S3Error::Config(format!("invalid chunk commit manifest: {e}")))
                     })?;
+                    let ps = self.prefix_slash();
+                    validate_snapshot_manifest(&m, &ps, self.require_encrypted())?;
                     self.apply_chunk_manifest(&m, false);
                 } else {
                     if inline_body.is_some() {
@@ -1030,6 +1331,8 @@ impl DbInner {
         let Ok(manifest) = serde_json::from_slice::<SnapshotManifest>(&obj.body) else {
             return Ok(false);
         };
+        let ps = self.prefix_slash();
+        validate_snapshot_manifest(&manifest, &ps, self.require_encrypted())?;
         if manifest.snapshot_txid > self.current_txid {
             if self.dirty_pages.is_empty()
                 && !self.has_staged()
@@ -1068,6 +1371,7 @@ impl DbInner {
                         pgno,
                         &manifest.snapshot_key,
                         start,
+                        hdr.min_txid,
                         hdr.max_txid,
                         hdr.is_encrypted(),
                         hdr.is_snapshot(),
@@ -1655,7 +1959,14 @@ fn decode_stored_page(
             ))
         })?;
         let plain = key
-            .decrypt_page(loc.txid, pgno, page_size as u32, loc.is_snapshot, raw)
+            .decrypt_page(
+                loc.min_txid,
+                loc.txid,
+                pgno,
+                page_size as u32,
+                loc.is_snapshot,
+                raw,
+            )
             .map_err(|e| VfsError::Ltx(LtxError::Crypto(e)))?;
         Ok(plain)
     } else if encryption_key.is_some() && !allow_plaintext_read {
@@ -1869,10 +2180,17 @@ fn merge_and_write_rollup_window(
         if hdr.is_chunk_commit() || hdr.is_snapshot() {
             return Ok(RollupStepResult::SkipPast(idx + 1));
         }
+        if hdr.max_txid != entries[idx].0 || hdr.min_txid > hdr.max_txid {
+            return Ok(RollupStepResult::SkipPast(idx + 1));
+        }
         if target_level == LtxLevel::L1 && hdr.min_txid != hdr.max_txid {
             return Ok(RollupStepResult::SkipPast(idx + 1));
         }
         if hdr.is_encrypted() && encryption_key.is_none() {
+            return Ok(RollupStepResult::SkipPast(idx + 1));
+        }
+        if !hdr.is_encrypted() && encryption_key.is_some() {
+            // Fail closed: never roll up plaintext frames into an encrypted database!
             return Ok(RollupStepResult::SkipPast(idx + 1));
         }
         if let Some(ps) = expected_page_size {
@@ -1914,11 +2232,17 @@ fn merge_and_write_rollup_window(
     };
 
     for (hdr, pages) in decoded {
-        if consumed >= 1
-            && let Some(b0) = first_bucket
-            && hdr.timestamp_ms.div_euclid(max_bucket_ms) != b0
-        {
-            break;
+        if consumed >= 1 {
+            // Strictly enforce txid contiguity across both L1 and L2 rollups so a gap can never
+            // be silently bridged by a merged frame claiming `first_min_txid..=final_max_txid`.
+            if hdr.min_txid != final_max_txid.saturating_add(1) {
+                break;
+            }
+            if let Some(b0) = first_bucket
+                && hdr.timestamp_ms.div_euclid(max_bucket_ms) != b0
+            {
+                break;
+            }
         }
         if consumed >= 2 && merged_pages.len().saturating_add(pages.len()) > max_pages_cap {
             break;
@@ -2120,36 +2444,66 @@ fn gc_and_rollup_ltx_history_with_config(
     } else if retain_duration_secs == 0 {
         eligible.len()
     } else {
-        let min_ts = Utc::now().timestamp_millis() - (retain_duration_secs as i64) * 1_000;
-        let mut is_expired = |idx: usize| -> bool {
+        let retain_ms = i64::try_from(retain_duration_secs)
+            .ok()
+            .and_then(|s| s.checked_mul(1_000))
+            .unwrap_or(i64::MAX);
+        let min_ts = Utc::now().timestamp_millis().saturating_sub(retain_ms);
+        let mut fetch_ts = |idx: usize| -> Option<i64> {
             let key = &eligible[idx].2;
             if let Some(hdr) = header_cache.get(key.as_str()) {
-                return hdr.timestamp_ms < min_ts;
+                return Some(hdr.timestamp_ms);
             }
             // Fail CLOSED on transient header read error so we never delete an LTX frame whose
             // PITR timestamp could not be verified!
             match fetch_ltx_header_and_index_store(s3.as_ref(), key) {
                 Ok((hdr, _)) => {
-                    let expired = hdr.timestamp_ms < min_ts;
+                    let ts = hdr.timestamp_ms;
                     header_cache.insert(key.clone(), hdr);
-                    expired
+                    Some(ts)
                 }
-                Err(_) => false,
+                Err(_) => None,
             }
         };
+        let is_expired_ts = |ts_opt: Option<i64>| ts_opt.map(|ts| ts < min_ts).unwrap_or(false);
         // Fast path: 1 GET when oldest frame is still inside the retention window!
-        if !is_expired(0) {
+        let ts0 = fetch_ts(0);
+        if !is_expired_ts(ts0) {
             0
         } else if eligible.len() == 1 {
             1
-        } else if is_expired(eligible.len() - 1) {
-            eligible.len()
         } else {
+            let last_idx = eligible.len() - 1;
+            let ts_last = fetch_ts(last_idx);
             let mut lo = 1usize;
-            let mut hi = eligible.len() - 1;
+            let mut hi = if is_expired_ts(ts_last) {
+                // Guard against clock skew on the newest frame: probe midpoint before assuming
+                // the entire eligible slice is expired!
+                let mid = eligible.len() / 2;
+                let ts_mid = fetch_ts(mid);
+                let monotonic = match (ts0, ts_mid, ts_last) {
+                    (Some(a), Some(b), Some(c)) => a <= b && b <= c,
+                    _ => false,
+                };
+                if is_expired_ts(ts_mid) && monotonic {
+                    lo = eligible.len();
+                    eligible.len()
+                } else {
+                    // Non-monotonic/skewed timestamps detected: search safely before midpoint
+                    // so non-expired earlier frames are never wiped.
+                    if is_expired_ts(ts_mid) { last_idx } else { mid }
+                }
+            } else {
+                last_idx
+            };
             while lo < hi {
                 let mid = lo + (hi - lo) / 2;
-                if is_expired(mid) {
+                let ts_mid = fetch_ts(mid);
+                let non_decreasing = match (ts0, ts_mid) {
+                    (Some(a), Some(b)) => b >= a,
+                    _ => false,
+                };
+                if is_expired_ts(ts_mid) && non_decreasing {
                     lo = mid + 1;
                 } else {
                     hi = mid;
@@ -2197,23 +2551,37 @@ fn gc_and_rollup_ltx_history_with_config(
         let mut covered_l1_ranges: Vec<(u64, u64)> = Vec::new();
         for &(t, lvl, ref key) in &eligible {
             if (lvl == LtxLevel::L1 && has_dup_l0) || lvl == LtxLevel::L2 {
-                let hdr_opt = if let Some(&h) = header_cache.get(key.as_str()) {
-                    Some(h)
-                } else if let Ok((h, _)) = fetch_ltx_header_and_index_store(s3.as_ref(), key) {
-                    header_cache.insert(key.clone(), h);
-                    Some(h)
-                } else {
-                    None
+                // Fail CLOSED: verify the full L1/L2 object's CRC64, key-vs-header txid match,
+                // range sanity, and AES-GCM decryption (when encryption is active) before using
+                // it to delete superseded L0/L1 frames!
+                let Ok(obj) = s3.get_object(key) else {
+                    continue;
                 };
-                if let Some(h) = hdr_opt {
-                    if lvl == LtxLevel::L1 {
-                        covered_l0_ranges.push((h.min_txid, h.max_txid));
-                    } else if lvl == LtxLevel::L2 {
-                        covered_l0_ranges.push((h.min_txid, h.max_txid));
-                        covered_l1_ranges.push((h.min_txid, h.max_txid));
-                    }
+                let verified_hdr = if encryption_key.is_some() {
+                    decode_ltx_pages_with_key(&obj.body, encryption_key)
+                        .ok()
+                        .map(|(h, _)| h)
+                } else {
+                    verify_full_ltx(&obj.body).ok().map(|(h, _)| h)
+                };
+                let Some(h) = verified_hdr else {
+                    continue;
+                };
+                if h.is_chunk_commit()
+                    || h.is_snapshot()
+                    || h.max_txid != t
+                    || h.min_txid >= h.max_txid
+                    || h.max_txid > cutoff
+                {
+                    continue;
                 }
-                let _ = t;
+                header_cache.insert(key.clone(), h);
+                if lvl == LtxLevel::L1 {
+                    covered_l0_ranges.push((h.min_txid, h.max_txid));
+                } else if lvl == LtxLevel::L2 {
+                    covered_l0_ranges.push((h.min_txid, h.max_txid));
+                    covered_l1_ranges.push((h.min_txid, h.max_txid));
+                }
             }
         }
         let mut cleaned = Vec::with_capacity(eligible.len());
@@ -3314,7 +3682,7 @@ pub fn push_sqlite_file_with_store_opts(
     }
     let raw_ps = u16::from_be_bytes([header100[16], header100[17]]) as usize;
     let page_size = if raw_ps == 1 { 65536 } else { raw_ps };
-    if page_size == 0 || !(file_len as usize).is_multiple_of(page_size) {
+    if !LtxHeader::is_valid_page_size(page_size as u32) || !(file_len as usize).is_multiple_of(page_size) {
         return Err(VfsError::S3(S3Error::Config(format!(
             "unexpected sqlite file length {} for page_size {}",
             file_len, page_size
@@ -3324,7 +3692,7 @@ pub fn push_sqlite_file_with_store_opts(
     file.seek(SeekFrom::Start(0))
         .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
 
-    let p = prefix.trim_end_matches('/');
+    let p = prefix.trim_matches('/');
     let prefix_slash = if p.is_empty() {
         String::new()
     } else {
@@ -3340,6 +3708,7 @@ pub fn push_sqlite_file_with_store_opts(
             }
         }
         let _ = client.delete_object(&format!("{prefix_slash}manifest.json"));
+        let _ = client.delete_object(&format!("{prefix_slash}write_lock.json"));
     }
 
     let now_ms = Utc::now().timestamp_millis();
@@ -3807,7 +4176,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         let prefix = g.prefix.clone();
         let mut dirty_buf = std::mem::replace(
             &mut g.dirty_pages,
-            DirtyPageBuffer::new(page_size, DEFAULT_DIRTY_SPILL_PAGES),
+            DirtyPageBuffer::new_with_key(page_size, DEFAULT_DIRTY_SPILL_PAGES, enc_key.clone()),
         );
         drop(g);
 
@@ -4043,6 +4412,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                         pgno,
                         &key,
                         start,
+                        hdr.min_txid,
                         hdr.max_txid,
                         hdr.is_encrypted(),
                         hdr.is_snapshot(),
@@ -4228,6 +4598,7 @@ fn flush_staged_unlocked_impl(
                             pgno,
                             &key_p,
                             start,
+                            hdr_p.min_txid,
                             hdr_p.max_txid,
                             hdr_p.is_encrypted(),
                             hdr_p.is_snapshot(),
@@ -4366,6 +4737,7 @@ fn flush_staged_unlocked_impl(
                     pgno,
                     &key,
                     start,
+                    hdr.min_txid,
                     hdr.max_txid,
                     hdr.is_encrypted(),
                     hdr.is_snapshot(),
@@ -4555,7 +4927,10 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                         }
                     }
                     FetchedFrame::ChunkCommit { max_txid, manifest } => {
-                        if max_txid > g.current_txid {
+                        let ps = g.prefix_slash();
+                        if max_txid > g.current_txid
+                            && validate_snapshot_manifest(&manifest, &ps, g.require_encrypted()).is_ok()
+                        {
                             g.apply_chunk_manifest(&manifest, false);
                         }
                     }
@@ -4645,7 +5020,7 @@ fn try_claim_or_request_yield(
                 }
             } else {
                 let owner_id = Some(rec.owner.clone());
-                let owner_addr = rec.owner_addr.clone();
+                let owner_addr = sanitize_owner_addr(rec.owner_addr.clone());
                 // Another live container currently owns the lease: request cooperative handoff!
                 if rec.yield_to.as_deref() != Some(node_id) {
                     rec.yield_to = Some(node_id.to_string());
@@ -4706,7 +5081,7 @@ fn poll_write_lease_unlocked(arc: &Arc<Mutex<DbInner>>) -> bool {
         g.lease_held_until = None;
         g.lease_etag = None;
         g.known_owner_id = (!rec.owner.is_empty()).then_some(rec.owner);
-        g.known_owner_addr = rec.owner_addr;
+        g.known_owner_addr = sanitize_owner_addr(rec.owner_addr);
         return false;
     }
     if let Some(ref target) = rec.yield_to
@@ -5190,7 +5565,7 @@ fn ensure_global_bg_workers_started() {
                                         && rec.expires_at_ms > now
                                     {
                                         g.known_owner_id = Some(rec.owner);
-                                        g.known_owner_addr = rec.owner_addr;
+                                        g.known_owner_addr = sanitize_owner_addr(rec.owner_addr);
                                     } else if rec.owner.is_empty() || rec.expires_at_ms <= now {
                                         g.known_owner_id = None;
                                         g.known_owner_addr = None;
@@ -5877,8 +6252,7 @@ pub fn current_write_owner_addr_or_probe_with_store(
             .ok()
             .and_then(|rec| {
                 if !rec.owner.is_empty() && rec.expires_at_ms > now_ms {
-                    rec.owner_addr
-                        .map(|a| a.trim().trim_end_matches('/').to_string())
+                    sanitize_owner_addr(rec.owner_addr)
                         .filter(|a| !a.is_empty() && a != my_clean)
                 } else {
                     None
@@ -6003,7 +6377,7 @@ impl S3SqliteDb {
             retain_txids: opts.retain_txids,
             retain_duration_secs: opts.retain_duration_secs,
             snapshot_chunk_pages: opts.snapshot_chunk_pages.max(1),
-            encryption_key: effective_key,
+            encryption_key: effective_key.clone(),
             allow_plaintext_read: opts.allow_plaintext_read,
             advertise_addr: opts.advertise_addr.clone(),
             known_owner_id: None,
@@ -6027,7 +6401,11 @@ impl S3SqliteDb {
             cache: LruPageCache::new(opts.cache_pages),
             disk_cache: None,
             dirty_pages: {
-                let mut dbuf = DirtyPageBuffer::new(DEFAULT_PAGE_SIZE, opts.dirty_spill_pages);
+                let mut dbuf = DirtyPageBuffer::new_with_key(
+                    DEFAULT_PAGE_SIZE,
+                    opts.dirty_spill_pages,
+                    effective_key,
+                );
                 dbuf.skip_spill_overwrite_update = opts.mutant_hooks.skip_spill_overwrite_update;
                 dbuf
             },
@@ -6270,10 +6648,11 @@ impl S3SqliteDb {
         let now = Utc::now().timestamp_millis();
         let mut g = self.state.inner.lock();
         if !rec.owner.is_empty() && rec.owner != my_id && rec.expires_at_ms > now {
+            let safe_addr = sanitize_owner_addr(rec.owner_addr);
             g.known_owner_id = Some(rec.owner);
-            g.known_owner_addr = rec.owner_addr.clone();
-            if my_addr.as_deref() != rec.owner_addr.as_deref() {
-                return rec.owner_addr;
+            g.known_owner_addr = safe_addr.clone();
+            if my_addr.as_deref() != safe_addr.as_deref() {
+                return safe_addr;
             }
         }
         None
@@ -6421,30 +6800,32 @@ impl S3SqliteDb {
         let mut snap_txid = 0u64;
         match g.s3.get_object(&g.manifest_key()) {
             Ok(obj) => {
-                if let Ok(manifest) = serde_json::from_slice::<SnapshotManifest>(&obj.body) {
-                    if !manifest.chunks.is_empty() {
-                        for chunk in &manifest.chunks {
-                            let snap_raw = g.s3.get_object(&chunk.key)?;
-                            let (shdr, _) = verify_full_ltx(&snap_raw.body)?;
-                            if shdr.max_txid != chunk.txid {
-                                return Err(VfsError::S3(S3Error::Config(format!(
-                                    "snapshot chunk {} header max_txid {} != manifest {}",
-                                    chunk.chunk_idx, shdr.max_txid, chunk.txid
-                                ))));
-                            }
-                        }
-                    } else if !manifest.snapshot_key.is_empty() {
-                        let snap_raw = g.s3.get_object(&manifest.snapshot_key)?;
+                let manifest: SnapshotManifest = serde_json::from_slice(&obj.body).map_err(|e| {
+                    VfsError::S3(S3Error::Config(format!("invalid snapshot manifest: {e}")))
+                })?;
+                validate_snapshot_manifest(&manifest, &g.prefix_slash(), g.require_encrypted())?;
+                if !manifest.chunks.is_empty() {
+                    for chunk in &manifest.chunks {
+                        let snap_raw = g.s3.get_object(&chunk.key)?;
                         let (shdr, _) = verify_full_ltx(&snap_raw.body)?;
-                        if shdr.max_txid != manifest.snapshot_txid {
+                        if shdr.max_txid != chunk.txid {
                             return Err(VfsError::S3(S3Error::Config(format!(
-                                "snapshot header max_txid {} != manifest {}",
-                                shdr.max_txid, manifest.snapshot_txid
+                                "snapshot chunk {} header max_txid {} != manifest {}",
+                                chunk.chunk_idx, shdr.max_txid, chunk.txid
                             ))));
                         }
                     }
-                    snap_txid = manifest.snapshot_txid;
+                } else if !manifest.snapshot_key.is_empty() {
+                    let snap_raw = g.s3.get_object(&manifest.snapshot_key)?;
+                    let (shdr, _) = verify_full_ltx(&snap_raw.body)?;
+                    if shdr.max_txid != manifest.snapshot_txid {
+                        return Err(VfsError::S3(S3Error::Config(format!(
+                            "snapshot header max_txid {} != manifest {}",
+                            shdr.max_txid, manifest.snapshot_txid
+                        ))));
+                    }
                 }
+                snap_txid = manifest.snapshot_txid;
             }
             Err(S3Error::NotFound(_)) => {}
             Err(e) => return Err(VfsError::S3(e)),
@@ -6727,34 +7108,40 @@ static MEM_IO_METHODS: ffi::sqlite3_io_methods = ffi::sqlite3_io_methods {
 };
 
 unsafe extern "C" fn main_close(file: *mut ffi::sqlite3_file) -> c_int {
-    let file_id = file as usize;
-    let f = unsafe { &mut *(file as *mut S3MainFile) };
-    if !f.state.is_null() {
-        let state = unsafe { Box::from_raw(f.state) };
-        f.state = ptr::null_mut();
-        // Release writer lock & unconditionally drain any buffered/in-flight Batched writes on close!
-        {
-            let mut g = state.inner.lock();
-            if g.writer_owner == Some(file_id) {
-                g.writer_owner = None;
-                g.failed_sync_in_txn = false;
-                if !g.mutant_hooks.skip_dirty_clear_on_fence {
-                    g.dirty_pages.clear();
-                    g.pending_truncate_pages = None;
+    if file.is_null() {
+        return ffi::SQLITE_OK;
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let file_id = file as usize;
+        let f = unsafe { &mut *(file as *mut S3MainFile) };
+        if !f.state.is_null() {
+            let state = unsafe { Box::from_raw(f.state) };
+            f.state = ptr::null_mut();
+            // Release writer lock & unconditionally drain any buffered/in-flight Batched writes on close!
+            {
+                let mut g = state.inner.lock();
+                if g.writer_owner == Some(file_id) {
+                    g.writer_owner = None;
+                    g.failed_sync_in_txn = false;
+                    if !g.mutant_hooks.skip_dirty_clear_on_fence {
+                        g.dirty_pages.clear();
+                        g.pending_truncate_pages = None;
+                    }
                 }
             }
+            if let Err(e) = drain_all_staged_unlocked(&state.inner, false) {
+                let prefix = state.inner.lock().prefix.clone();
+                warn!(%prefix, error = %e, "s3ltx flush on close failed");
+            }
+            // If this was the last open handle referencing this DB state, release `write_lock.json`
+            // immediately so another container doesn't wait for lease TTL!
+            if Arc::strong_count(&state.inner) == 1 {
+                release_write_lease_unlocked(&state.inner);
+            }
         }
-        if let Err(e) = drain_all_staged_unlocked(&state.inner, false) {
-            let prefix = state.inner.lock().prefix.clone();
-            warn!(%prefix, error = %e, "s3ltx flush on close failed");
-        }
-        // If this was the last open handle referencing this DB state, release `write_lock.json`
-        // immediately so another container doesn't wait for lease TTL!
-        if Arc::strong_count(&state.inner) == 1 {
-            release_write_lease_unlocked(&state.inner);
-        }
-    }
-    ffi::SQLITE_OK
+        ffi::SQLITE_OK
+    }))
+    .unwrap_or(ffi::SQLITE_IOERR_CLOSE)
 }
 
 unsafe extern "C" fn main_read(
@@ -6763,119 +7150,131 @@ unsafe extern "C" fn main_read(
     i_amt: c_int,
     i_ofst: ffi::sqlite3_int64,
 ) -> c_int {
-    if i_amt <= 0 {
+    if i_amt == 0 {
         return ffi::SQLITE_OK;
     }
-    let file_id = file as usize;
-    let f = unsafe { &mut *(file as *mut S3MainFile) };
-    let state = unsafe { &*f.state };
-    let out = unsafe { std::slice::from_raw_parts_mut(buf as *mut u8, i_amt as usize) };
-    let mut g = state.inner.lock();
-    g.last_activity_at = Instant::now();
-    let is_writer = g.writer_owner == Some(file_id);
-
-    let page_size = g.page_size;
-    let total_bytes = (g.effective_pages_for(is_writer) as u64) * (page_size as u64);
-    let req_start = i_ofst as u64;
-    let req_len = i_amt as usize;
-
-    if req_start >= total_bytes {
-        out.fill(0);
-        return ffi::SQLITE_IOERR_SHORT_READ;
+    if i_amt < 0 || i_ofst < 0 || file.is_null() || buf.is_null() {
+        return ffi::SQLITE_IOERR_READ;
     }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let file_id = file as usize;
+        let f = unsafe { &mut *(file as *mut S3MainFile) };
+        if f.state.is_null() {
+            return ffi::SQLITE_IOERR_READ;
+        }
+        let state = unsafe { &*f.state };
+        let out = unsafe { std::slice::from_raw_parts_mut(buf as *mut u8, i_amt as usize) };
+        let mut g = state.inner.lock();
+        g.last_activity_at = Instant::now();
+        let is_writer = g.writer_owner == Some(file_id);
 
-    let avail = (total_bytes - req_start).min(req_len as u64) as usize;
-    let mut copied = 0usize;
-    while copied < avail {
-        let cur = req_start + copied as u64;
-        let pgno = (cur / page_size as u64) as u32 + 1;
-        let in_page = (cur % page_size as u64) as usize;
-        let take = (avail - copied).min(page_size - in_page);
-        let Some(plan) = g.try_copy_page_cached(pgno, is_writer, in_page, &mut out[copied..copied + take]) else {
-            copied += take;
-            continue;
-        };
-        // Drop `state.inner.lock()` across the S3 HTTP Range GET + AES-GCM decryption so
-        // cold page faults on large DBs NEVER block concurrent warm readers or writers!
-        drop(g);
-        let page = match plan.s3.get_range(&plan.loc.key, plan.loc.start, plan.batch_end) {
-            Ok(bytes) => {
-                let decoded = match decode_cold_page_batch(&plan, &bytes) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        set_last_vfs_error(format!("read decode failed for pgno {pgno}: {e}"));
-                        return ffi::SQLITE_IOERR_READ;
+        let page_size = g.page_size;
+        if page_size == 0 {
+            return ffi::SQLITE_IOERR_READ;
+        }
+        let total_bytes = (g.effective_pages_for(is_writer) as u64).saturating_mul(page_size as u64);
+        let req_start = i_ofst as u64;
+        let req_len = i_amt as usize;
+
+        if req_start >= total_bytes {
+            out.fill(0);
+            return ffi::SQLITE_IOERR_SHORT_READ;
+        }
+
+        let avail = (total_bytes - req_start).min(req_len as u64) as usize;
+        let mut copied = 0usize;
+        while copied < avail {
+            let cur = req_start + copied as u64;
+            let pgno = (cur / page_size as u64) as u32 + 1;
+            let in_page = (cur % page_size as u64) as usize;
+            let take = (avail - copied).min(page_size - in_page);
+            let Some(plan) = g.try_copy_page_cached(pgno, is_writer, in_page, &mut out[copied..copied + take]) else {
+                copied += take;
+                continue;
+            };
+            // Drop `state.inner.lock()` across the S3 HTTP Range GET + AES-GCM decryption so
+            // cold page faults on large DBs NEVER block concurrent warm readers or writers!
+            drop(g);
+            let page = match plan.s3.get_range(&plan.loc.key, plan.loc.start, plan.batch_end) {
+                Ok(bytes) => {
+                    let decoded = match decode_cold_page_batch(&plan, &bytes) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            set_last_vfs_error(format!("read decode failed for pgno {pgno}: {e}"));
+                            return ffi::SQLITE_IOERR_READ;
+                        }
+                    };
+                    g = state.inner.lock();
+                    let mut target_page = None;
+                    for (idx, (b_pgno, b_start, page)) in decoded.into_iter().enumerate() {
+                        let still_current = g
+                            .page_index
+                            .get(b_pgno)
+                            .map(|cur_loc| cur_loc.key == plan.loc.key && cur_loc.start == b_start)
+                            .unwrap_or(false);
+                        if idx == 0 {
+                            target_page = Some((still_current, page));
+                        } else if still_current {
+                            g.cache.insert(b_pgno, page);
+                        }
                     }
-                };
-                g = state.inner.lock();
-                let mut target_page = None;
-                for (idx, (b_pgno, b_start, page)) in decoded.into_iter().enumerate() {
-                    let still_current = g
-                        .page_index
-                        .get(b_pgno)
-                        .map(|cur_loc| cur_loc.key == plan.loc.key && cur_loc.start == b_start)
-                        .unwrap_or(false);
-                    if idx == 0 {
-                        target_page = Some((still_current, page));
-                    } else if still_current {
-                        g.cache.insert(b_pgno, page);
-                    }
-                }
-                if let Some((still_current, page)) = target_page {
-                    let overridden = (is_writer && g.dirty_pages.contains_key(pgno))
-                        || g.staged_pages.contains_key(&pgno)
-                        || g.flushing_pages.contains_key(&pgno);
-                    if still_current && !overridden {
-                        // Insert requested page LAST so read-ahead never evicts it from tiny L1.
-                        g.cache.insert(pgno, page.clone());
-                        page
+                    if let Some((still_current, page)) = target_page {
+                        let overridden = (is_writer && g.dirty_pages.contains_key(pgno))
+                            || g.staged_pages.contains_key(&pgno)
+                            || g.flushing_pages.contains_key(&pgno);
+                        if still_current && !overridden {
+                            // Insert requested page LAST so read-ahead never evicts it from tiny L1.
+                            g.cache.insert(pgno, page.clone());
+                            page
+                        } else {
+                            // A concurrent refresh/write superseded this page while off-lock; re-read!
+                            continue;
+                        }
                     } else {
-                        // A concurrent refresh/write superseded this page while off-lock; re-read!
                         continue;
                     }
-                } else {
-                    continue;
                 }
-            }
-            Err(S3Error::NotFound(_)) => {
-                // Rare concurrent compaction GC 404: re-acquire lock and recover via manifest.
-                g = state.inner.lock();
-                match g.read_page_for(pgno, is_writer) {
-                    Ok(page) => page,
-                    Err(e) => {
-                        set_last_vfs_error(format!("read recovery failed for pgno {pgno}: {e}"));
-                        return ffi::SQLITE_IOERR_READ;
+                Err(S3Error::NotFound(_)) => {
+                    // Rare concurrent compaction GC 404: re-acquire lock and recover via manifest.
+                    g = state.inner.lock();
+                    match g.read_page_for(pgno, is_writer) {
+                        Ok(page) => page,
+                        Err(e) => {
+                            set_last_vfs_error(format!("read recovery failed for pgno {pgno}: {e}"));
+                            return ffi::SQLITE_IOERR_READ;
+                        }
                     }
                 }
-            }
-            Err(e) => {
-                set_last_vfs_error(format!("S3 range read failed for pgno {pgno}: {e}"));
-                return ffi::SQLITE_IOERR_READ;
-            }
-        };
-        out[copied..copied + take].copy_from_slice(&page[in_page..in_page + take]);
-        copied += take;
-    }
+                Err(e) => {
+                    set_last_vfs_error(format!("S3 range read failed for pgno {pgno}: {e}"));
+                    return ffi::SQLITE_IOERR_READ;
+                }
+            };
+            out[copied..copied + take].copy_from_slice(&page[in_page..in_page + take]);
+            copied += take;
+        }
 
-    // CRITICAL SQLITE PCACHE INVALIDATION:
-    // SQLite's `sqlite3PagerSharedLock` probes bytes 24..40 (`dbFileVers`) to decide whether
-    // to purge its in-memory `PCache`. After a remote LTX apply or 412 fence, a remote writer
-    // may have produced the exact same 4-byte File Change Counter as our discarded local commit!
-    // Returning a unique `pager_reset_gen` token once guarantees `pager_reset()` purges 100%
-    // of stale pages from SQLite's `PCache` before SQLite re-reads real Page 1 at offset 0.
-    if i_ofst == 24 && i_amt == 16 && avail == 16 && f.last_seen_reset_gen != g.pager_reset_gen {
-        let reset_gen = g.pager_reset_gen;
-        let token = 0x8000_0000_0000_0000u64 | (reset_gen & 0x7FFF_FFFF_FFFF_FFFF);
-        out[0..8].copy_from_slice(&token.to_be_bytes());
-        f.last_seen_reset_gen = reset_gen;
-    }
+        // CRITICAL SQLITE PCACHE INVALIDATION:
+        // SQLite's `sqlite3PagerSharedLock` probes bytes 24..40 (`dbFileVers`) to decide whether
+        // to purge its in-memory `PCache`. After a remote LTX apply or 412 fence, a remote writer
+        // may have produced the exact same 4-byte File Change Counter as our discarded local commit!
+        // Returning a unique `pager_reset_gen` token once guarantees `pager_reset()` purges 100%
+        // of stale pages from SQLite's `PCache` before SQLite re-reads real Page 1 at offset 0.
+        if i_ofst == 24 && i_amt == 16 && avail == 16 && f.last_seen_reset_gen != g.pager_reset_gen {
+            let reset_gen = g.pager_reset_gen;
+            let token = 0x8000_0000_0000_0000u64 | (reset_gen & 0x7FFF_FFFF_FFFF_FFFF);
+            out[0..8].copy_from_slice(&token.to_be_bytes());
+            f.last_seen_reset_gen = reset_gen;
+        }
 
-    if avail < req_len {
-        out[avail..].fill(0);
-        ffi::SQLITE_IOERR_SHORT_READ
-    } else {
-        ffi::SQLITE_OK
-    }
+        if avail < req_len {
+            out[avail..].fill(0);
+            ffi::SQLITE_IOERR_SHORT_READ
+        } else {
+            ffi::SQLITE_OK
+        }
+    }))
+    .unwrap_or(ffi::SQLITE_IOERR_READ)
 }
 
 unsafe extern "C" fn main_write(
@@ -6884,61 +7283,19 @@ unsafe extern "C" fn main_write(
     i_amt: c_int,
     i_ofst: ffi::sqlite3_int64,
 ) -> c_int {
-    if i_amt <= 0 {
+    if i_amt == 0 {
         return ffi::SQLITE_OK;
     }
-    let f = unsafe { &*(file as *const S3MainFile) };
-    let state = unsafe { &*f.state };
-    let src = unsafe { std::slice::from_raw_parts(buf as *const u8, i_amt as usize) };
-    let mut g = state.inner.lock();
-    if g.pin_txid.is_some() {
-        return ffi::SQLITE_READONLY;
+    if i_amt < 0 || i_ofst < 0 || file.is_null() || buf.is_null() {
+        return ffi::SQLITE_IOERR_WRITE;
     }
-    if g.sync_mode == SyncMode::Batched && g.fenced {
-        return ffi::SQLITE_READONLY;
-    }
-    if g.failed_sync_in_txn && !g.mutant_hooks.disable_rollback_sync_suppression {
-        // Ignore rollback page restorations after a failed xSync so local state stays pristine.
-        return ffi::SQLITE_OK;
-    }
-
-    let page_size = g.page_size;
-    let mut written = 0usize;
-    while written < src.len() {
-        let cur = (i_ofst as u64) + (written as u64);
-        let pgno = (cur / page_size as u64) as u32 + 1;
-        let in_page = (cur % page_size as u64) as usize;
-        let take = (src.len() - written).min(page_size - in_page);
-
-        let page = if in_page == 0 && take == page_size {
-            src[written..written + take].to_vec()
-        } else {
-            let mut base = if let Some(existing) = g.dirty_pages.get(pgno) {
-                existing
-            } else {
-                match g.read_page(pgno) {
-                    Ok(p) => p,
-                    Err(_) => return ffi::SQLITE_IOERR_WRITE,
-                }
-            };
-            base[in_page..in_page + take].copy_from_slice(&src[written..written + take]);
-            base
-        };
-        if g.dirty_pages.insert(pgno, page).is_err() {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let f = unsafe { &*(file as *const S3MainFile) };
+        if f.state.is_null() {
             return ffi::SQLITE_IOERR_WRITE;
         }
-        written += take;
-    }
-    ffi::SQLITE_OK
-}
-
-unsafe extern "C" fn main_truncate(
-    file: *mut ffi::sqlite3_file,
-    size: ffi::sqlite3_int64,
-) -> c_int {
-    let f = unsafe { &*(file as *const S3MainFile) };
-    let state = unsafe { &*f.state };
-    let should_sync = {
+        let state = unsafe { &*f.state };
+        let src = unsafe { std::slice::from_raw_parts(buf as *const u8, i_amt as usize) };
         let mut g = state.inner.lock();
         if g.pin_txid.is_some() {
             return ffi::SQLITE_READONLY;
@@ -6950,142 +7307,251 @@ unsafe extern "C" fn main_truncate(
             // Ignore rollback page restorations after a failed xSync so local state stays pristine.
             return ffi::SQLITE_OK;
         }
-        let new_pages = (size.max(0) as usize).div_ceil(g.page_size) as u32;
-        g.pending_truncate_pages = Some(new_pages);
-        g.dirty_pages.retain_up_to(new_pages);
-        // SQLite `VACUUM` (in rollback-journal mode) writes compacted pages, calls `xSync`,
-        // and THEN calls `xTruncate` right before `xUnlock` WITHOUT a second `xSync`!
-        // Persist post-`xSync` truncations immediately so the database actually shrinks in S3.
-        g.dirty_pages.is_empty() && new_pages < g.effective_pages_for(false)
-    };
-    if should_sync {
-        return match sync_commit_unlocked(&state.inner) {
-            Ok(()) => ffi::SQLITE_OK,
-            Err(VfsError::Fenced | VfsError::Backpressure) => ffi::SQLITE_BUSY,
-            Err(_) => ffi::SQLITE_IOERR_TRUNCATE,
-        };
+
+        let page_size = g.page_size;
+        if page_size == 0 {
+            return ffi::SQLITE_IOERR_WRITE;
+        }
+        let mut written = 0usize;
+        while written < src.len() {
+            let cur = (i_ofst as u64).saturating_add(written as u64);
+            let pgno = (cur / page_size as u64) as u32 + 1;
+            let in_page = (cur % page_size as u64) as usize;
+            let take = (src.len() - written).min(page_size - in_page);
+
+            let page = if in_page == 0 && take == page_size {
+                src[written..written + take].to_vec()
+            } else {
+                let mut base = if let Some(existing) = g.dirty_pages.get(pgno) {
+                    existing
+                } else {
+                    match g.read_page(pgno) {
+                        Ok(p) => p,
+                        Err(_) => return ffi::SQLITE_IOERR_WRITE,
+                    }
+                };
+                base[in_page..in_page + take].copy_from_slice(&src[written..written + take]);
+                base
+            };
+            if g.dirty_pages.insert(pgno, page).is_err() {
+                return ffi::SQLITE_IOERR_WRITE;
+            }
+            written += take;
+        }
+        ffi::SQLITE_OK
+    }))
+    .unwrap_or(ffi::SQLITE_IOERR_WRITE)
+}
+
+unsafe extern "C" fn main_truncate(
+    file: *mut ffi::sqlite3_file,
+    size: ffi::sqlite3_int64,
+) -> c_int {
+    if file.is_null() || size < 0 {
+        return ffi::SQLITE_IOERR_TRUNCATE;
     }
-    ffi::SQLITE_OK
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let f = unsafe { &*(file as *const S3MainFile) };
+        if f.state.is_null() {
+            return ffi::SQLITE_IOERR_TRUNCATE;
+        }
+        let state = unsafe { &*f.state };
+        let should_sync = {
+            let mut g = state.inner.lock();
+            if g.pin_txid.is_some() {
+                return ffi::SQLITE_READONLY;
+            }
+            if g.sync_mode == SyncMode::Batched && g.fenced {
+                return ffi::SQLITE_READONLY;
+            }
+            if g.failed_sync_in_txn && !g.mutant_hooks.disable_rollback_sync_suppression {
+                // Ignore rollback page restorations after a failed xSync so local state stays pristine.
+                return ffi::SQLITE_OK;
+            }
+            if g.page_size == 0 {
+                return ffi::SQLITE_IOERR_TRUNCATE;
+            }
+            let new_pages = (size as usize).div_ceil(g.page_size) as u32;
+            g.pending_truncate_pages = Some(new_pages);
+            g.dirty_pages.retain_up_to(new_pages);
+            // SQLite `VACUUM` (in rollback-journal mode) writes compacted pages, calls `xSync`,
+            // and THEN calls `xTruncate` right before `xUnlock` WITHOUT a second `xSync`!
+            // Persist post-`xSync` truncations immediately so the database actually shrinks in S3.
+            g.dirty_pages.is_empty() && new_pages < g.effective_pages_for(false)
+        };
+        if should_sync {
+            return match sync_commit_unlocked(&state.inner) {
+                Ok(()) => ffi::SQLITE_OK,
+                Err(VfsError::Fenced | VfsError::Backpressure) => ffi::SQLITE_BUSY,
+                Err(_) => ffi::SQLITE_IOERR_TRUNCATE,
+            };
+        }
+        ffi::SQLITE_OK
+    }))
+    .unwrap_or(ffi::SQLITE_IOERR_TRUNCATE)
 }
 
 unsafe extern "C" fn main_sync(file: *mut ffi::sqlite3_file, _flags: c_int) -> c_int {
-    let f = unsafe { &*(file as *const S3MainFile) };
-    let state = unsafe { &*f.state };
-    match sync_commit_unlocked(&state.inner) {
-        Ok(()) => ffi::SQLITE_OK,
-        Err(VfsError::Fenced | VfsError::Backpressure) => ffi::SQLITE_BUSY,
-        Err(_) => ffi::SQLITE_IOERR_FSYNC,
+    if file.is_null() {
+        return ffi::SQLITE_IOERR_FSYNC;
     }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let f = unsafe { &*(file as *const S3MainFile) };
+        if f.state.is_null() {
+            return ffi::SQLITE_IOERR_FSYNC;
+        }
+        let state = unsafe { &*f.state };
+        match sync_commit_unlocked(&state.inner) {
+            Ok(()) => ffi::SQLITE_OK,
+            Err(VfsError::Fenced | VfsError::Backpressure) => ffi::SQLITE_BUSY,
+            Err(_) => ffi::SQLITE_IOERR_FSYNC,
+        }
+    }))
+    .unwrap_or(ffi::SQLITE_IOERR_FSYNC)
 }
 
 unsafe extern "C" fn main_file_size(
     file: *mut ffi::sqlite3_file,
     p_size: *mut ffi::sqlite3_int64,
 ) -> c_int {
-    let file_id = file as usize;
-    let f = unsafe { &*(file as *const S3MainFile) };
-    let state = unsafe { &*f.state };
-    let g = state.inner.lock();
-    let is_writer = g.writer_owner == Some(file_id);
-    let bytes = (g.effective_pages_for(is_writer) as i64) * (g.page_size as i64);
-    unsafe {
-        *p_size = bytes;
+    if file.is_null() || p_size.is_null() {
+        return ffi::SQLITE_IOERR_FSTAT;
     }
-    ffi::SQLITE_OK
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let file_id = file as usize;
+        let f = unsafe { &*(file as *const S3MainFile) };
+        if f.state.is_null() {
+            return ffi::SQLITE_IOERR_FSTAT;
+        }
+        let state = unsafe { &*f.state };
+        let g = state.inner.lock();
+        let is_writer = g.writer_owner == Some(file_id);
+        let bytes = (g.effective_pages_for(is_writer) as i64).saturating_mul(g.page_size as i64);
+        unsafe {
+            *p_size = bytes;
+        }
+        ffi::SQLITE_OK
+    }))
+    .unwrap_or(ffi::SQLITE_IOERR_FSTAT)
 }
 
 unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c_int {
-    let file_id = file as usize;
-    let f = unsafe { &mut *(file as *mut S3MainFile) };
-    let prev = f.lock_level;
-    let state = unsafe { &*f.state };
+    if file.is_null() {
+        return ffi::SQLITE_IOERR_LOCK;
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let file_id = file as usize;
+        let f = unsafe { &mut *(file as *mut S3MainFile) };
+        if f.state.is_null() {
+            return ffi::SQLITE_IOERR_LOCK;
+        }
+        let prev = f.lock_level;
+        let state = unsafe { &*f.state };
 
-    if e_lock >= ffi::SQLITE_LOCK_RESERVED
-        && let Err(rc) = ensure_write_lease_unlocked(
-            &state.inner,
-            file_id,
-            prev,
-            f.shared_commits,
-            f.shared_reset_gen,
-        ) {
+        if e_lock >= ffi::SQLITE_LOCK_RESERVED
+            && let Err(rc) = ensure_write_lease_unlocked(
+                &state.inner,
+                file_id,
+                prev,
+                f.shared_commits,
+                f.shared_reset_gen,
+            )
+        {
             return rc;
         }
 
-    f.lock_level = e_lock;
-    if prev == ffi::SQLITE_LOCK_NONE && e_lock >= ffi::SQLITE_LOCK_SHARED {
-        let (bg_refresh_arc, snap_commits, snap_reset_gen) = {
-            let mut g = state.inner.lock();
-            g.last_activity_at = Instant::now();
-            let force_fence_catchup = g.fenced
-                && ((g.sync_mode == SyncMode::Strict && g.auto_refresh_on_lock)
-                    || g.write_lease_enabled);
-            let bg = if (g.auto_refresh_on_lock || force_fence_catchup)
-                && g.pin_txid.is_none()
-                && !g.has_staged()
-                && g.flushing_pages.is_empty()
-            {
-                if force_fence_catchup || g.refresh_interval_ms == 0 {
-                    let _ = g.catch_up_inner();
-                    None
-                } else {
-                    let due = g
-                        .last_refresh
-                        .map(|t| t.elapsed() >= Duration::from_millis(g.refresh_interval_ms))
-                        .unwrap_or(true);
-                    if due {
-                        g.last_refresh = Some(Instant::now());
-                        Some(Arc::clone(&state.inner))
-                    } else {
+        f.lock_level = e_lock;
+        if prev == ffi::SQLITE_LOCK_NONE && e_lock >= ffi::SQLITE_LOCK_SHARED {
+            let (bg_refresh_arc, snap_commits, snap_reset_gen) = {
+                let mut g = state.inner.lock();
+                g.last_activity_at = Instant::now();
+                let force_fence_catchup = g.fenced
+                    && ((g.sync_mode == SyncMode::Strict && g.auto_refresh_on_lock)
+                        || g.write_lease_enabled);
+                let bg = if (g.auto_refresh_on_lock || force_fence_catchup)
+                    && g.pin_txid.is_none()
+                    && !g.has_staged()
+                    && g.flushing_pages.is_empty()
+                {
+                    if force_fence_catchup || g.refresh_interval_ms == 0 {
+                        let _ = g.catch_up_inner();
                         None
+                    } else {
+                        let due = g
+                            .last_refresh
+                            .map(|t| t.elapsed() >= Duration::from_millis(g.refresh_interval_ms))
+                            .unwrap_or(true);
+                        if due {
+                            g.last_refresh = Some(Instant::now());
+                            Some(Arc::clone(&state.inner))
+                        } else {
+                            None
+                        }
                     }
-                }
-            } else {
-                None
+                } else {
+                    None
+                };
+                (bg, g.commits, g.pager_reset_gen)
             };
-            (bg, g.commits, g.pager_reset_gen)
-        };
-        f.shared_commits = snap_commits;
-        f.shared_reset_gen = snap_reset_gen;
-        if let Some(arc) = bg_refresh_arc {
-            spawn_background_catch_up(arc);
+            f.shared_commits = snap_commits;
+            f.shared_reset_gen = snap_reset_gen;
+            if let Some(arc) = bg_refresh_arc {
+                spawn_background_catch_up(arc);
+            }
         }
-    }
-    ffi::SQLITE_OK
+        ffi::SQLITE_OK
+    }))
+    .unwrap_or(ffi::SQLITE_IOERR_LOCK)
 }
 
 unsafe extern "C" fn main_unlock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c_int {
-    let file_id = file as usize;
-    let f = unsafe { &mut *(file as *mut S3MainFile) };
-    f.lock_level = e_lock;
-    if e_lock <= ffi::SQLITE_LOCK_SHARED {
-        let state = unsafe { &*f.state };
-        let mut g = state.inner.lock();
-        if g.writer_owner == Some(file_id) {
-            g.writer_owner = None;
-            g.failed_sync_in_txn = false;
-            // Any dirty pages still lingering when the ACTIVE WRITER unlocks belonged to a
-            // rolled-back transaction. NEVER clear dirty_pages when a concurrent pooled reader
-            // unlocks SHARED -> NONE while a writer holds RESERVED/EXCLUSIVE!
-            if !g.mutant_hooks.skip_dirty_clear_on_fence
-                && (!g.dirty_pages.is_empty() || g.pending_truncate_pages.is_some())
-            {
-                g.dirty_pages.clear();
-                g.pending_truncate_pages = None;
+    if file.is_null() {
+        return ffi::SQLITE_IOERR_UNLOCK;
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let file_id = file as usize;
+        let f = unsafe { &mut *(file as *mut S3MainFile) };
+        f.lock_level = e_lock;
+        if e_lock <= ffi::SQLITE_LOCK_SHARED && !f.state.is_null() {
+            let state = unsafe { &*f.state };
+            let mut g = state.inner.lock();
+            if g.writer_owner == Some(file_id) {
+                g.writer_owner = None;
+                g.failed_sync_in_txn = false;
+                // Any dirty pages still lingering when the ACTIVE WRITER unlocks belonged to a
+                // rolled-back transaction. NEVER clear dirty_pages when a concurrent pooled reader
+                // unlocks SHARED -> NONE while a writer holds RESERVED/EXCLUSIVE!
+                if !g.mutant_hooks.skip_dirty_clear_on_fence
+                    && (!g.dirty_pages.is_empty() || g.pending_truncate_pages.is_some())
+                {
+                    g.dirty_pages.clear();
+                    g.pending_truncate_pages = None;
+                }
             }
         }
-    }
-    ffi::SQLITE_OK
+        ffi::SQLITE_OK
+    }))
+    .unwrap_or(ffi::SQLITE_IOERR_UNLOCK)
 }
 
 unsafe extern "C" fn main_check_reserved_lock(
     file: *mut ffi::sqlite3_file,
     p_res_out: *mut c_int,
 ) -> c_int {
-    let f = unsafe { &*(file as *const S3MainFile) };
-    let state = unsafe { &*f.state };
-    let held = state.inner.lock().writer_owner.is_some();
-    unsafe { *p_res_out = i32::from(held) };
-    ffi::SQLITE_OK
+    if file.is_null() || p_res_out.is_null() {
+        return ffi::SQLITE_IOERR_CHECKRESERVEDLOCK;
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let f = unsafe { &*(file as *const S3MainFile) };
+        if f.state.is_null() {
+            return ffi::SQLITE_IOERR_CHECKRESERVEDLOCK;
+        }
+        let state = unsafe { &*f.state };
+        let held = state.inner.lock().writer_owner.is_some();
+        unsafe { *p_res_out = i32::from(held) };
+        ffi::SQLITE_OK
+    }))
+    .unwrap_or(ffi::SQLITE_IOERR_CHECKRESERVEDLOCK)
 }
 
 unsafe extern "C" fn main_file_control(
@@ -7093,52 +7559,61 @@ unsafe extern "C" fn main_file_control(
     op: c_int,
     p_arg: *mut c_void,
 ) -> c_int {
-    if op == ffi::SQLITE_FCNTL_SIZE_HINT || op == ffi::SQLITE_FCNTL_SYNC {
-        return ffi::SQLITE_OK;
-    }
-    if op == ffi::SQLITE_FCNTL_PRAGMA && !p_arg.is_null() {
-        let az = p_arg as *mut *mut c_char;
-        let name_ptr = unsafe { *az.add(1) };
-        if name_ptr.is_null() {
-            return ffi::SQLITE_NOTFOUND;
-        }
-        let name = unsafe { CStr::from_ptr(name_ptr) }.to_string_lossy();
-        let f = unsafe { &*(file as *const S3MainFile) };
-        let state = unsafe { &*f.state };
-        if name.eq_ignore_ascii_case("litebucket_flush") || name.eq_ignore_ascii_case("s3ltx_flush") {
-            return match drain_all_staged_unlocked(&state.inner, false) {
-                // Return SQLITE_NOTFOUND on success so SQLite emits a clean 0-column no-op
-                // without allocating via sqlite3_mprintf (cross-allocator safe in liblitebucket.so
-                // and avoids CPython sqlite3 MemoryError on NULL column names).
-                Ok(_) => ffi::SQLITE_NOTFOUND,
-                Err(VfsError::Fenced) => ffi::SQLITE_BUSY,
-                Err(_) => ffi::SQLITE_IOERR_FSYNC,
-            };
-        }
-        if name.eq_ignore_ascii_case("litebucket_compact") || name.eq_ignore_ascii_case("s3ltx_compact") {
-            if let Err(e) = drain_all_staged_unlocked(&state.inner, false) {
-                return match e {
-                    VfsError::Fenced => ffi::SQLITE_BUSY,
-                    _ => ffi::SQLITE_IOERR,
-                };
-            }
-            let mut g = state.inner.lock();
-            return match g.compact_and_gc() {
-                Ok(_) => ffi::SQLITE_NOTFOUND,
-                Err(VfsError::Fenced) => ffi::SQLITE_BUSY,
-                Err(_) => ffi::SQLITE_IOERR,
-            };
-        }
-        if name.eq_ignore_ascii_case("litebucket_catch_up") || name.eq_ignore_ascii_case("s3ltx_catch_up") {
-            let mut g = state.inner.lock();
-            return match g.catch_up_inner() {
-                Ok(_) => ffi::SQLITE_NOTFOUND,
-                Err(_) => ffi::SQLITE_IOERR,
-            };
-        }
+    if file.is_null() {
         return ffi::SQLITE_NOTFOUND;
     }
-    ffi::SQLITE_NOTFOUND
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if op == ffi::SQLITE_FCNTL_SIZE_HINT || op == ffi::SQLITE_FCNTL_SYNC {
+            return ffi::SQLITE_OK;
+        }
+        if op == ffi::SQLITE_FCNTL_PRAGMA && !p_arg.is_null() {
+            let az = p_arg as *mut *mut c_char;
+            let name_ptr = unsafe { *az.add(1) };
+            if name_ptr.is_null() {
+                return ffi::SQLITE_NOTFOUND;
+            }
+            let name = unsafe { CStr::from_ptr(name_ptr) }.to_string_lossy();
+            let f = unsafe { &*(file as *const S3MainFile) };
+            if f.state.is_null() {
+                return ffi::SQLITE_IOERR;
+            }
+            let state = unsafe { &*f.state };
+            if name.eq_ignore_ascii_case("litebucket_flush") || name.eq_ignore_ascii_case("s3ltx_flush") {
+                return match drain_all_staged_unlocked(&state.inner, false) {
+                    // Return SQLITE_NOTFOUND on success so SQLite emits a clean 0-column no-op
+                    // without allocating via sqlite3_mprintf (cross-allocator safe in liblitebucket.so
+                    // and avoids CPython sqlite3 MemoryError on NULL column names).
+                    Ok(_) => ffi::SQLITE_NOTFOUND,
+                    Err(VfsError::Fenced) => ffi::SQLITE_BUSY,
+                    Err(_) => ffi::SQLITE_IOERR_FSYNC,
+                };
+            }
+            if name.eq_ignore_ascii_case("litebucket_compact") || name.eq_ignore_ascii_case("s3ltx_compact") {
+                if let Err(e) = drain_all_staged_unlocked(&state.inner, false) {
+                    return match e {
+                        VfsError::Fenced => ffi::SQLITE_BUSY,
+                        _ => ffi::SQLITE_IOERR,
+                    };
+                }
+                let mut g = state.inner.lock();
+                return match g.compact_and_gc() {
+                    Ok(_) => ffi::SQLITE_NOTFOUND,
+                    Err(VfsError::Fenced) => ffi::SQLITE_BUSY,
+                    Err(_) => ffi::SQLITE_IOERR,
+                };
+            }
+            if name.eq_ignore_ascii_case("litebucket_catch_up") || name.eq_ignore_ascii_case("s3ltx_catch_up") {
+                let mut g = state.inner.lock();
+                return match g.catch_up_inner() {
+                    Ok(_) => ffi::SQLITE_NOTFOUND,
+                    Err(_) => ffi::SQLITE_IOERR,
+                };
+            }
+            return ffi::SQLITE_NOTFOUND;
+        }
+        ffi::SQLITE_NOTFOUND
+    }))
+    .unwrap_or(ffi::SQLITE_IOERR)
 }
 
 unsafe extern "C" fn main_sector_size(_file: *mut ffi::sqlite3_file) -> c_int {
@@ -7152,12 +7627,18 @@ unsafe extern "C" fn main_device_characteristics(_file: *mut ffi::sqlite3_file) 
 // --- In-memory temporary / rollback journal file ---
 
 unsafe extern "C" fn mem_close(file: *mut ffi::sqlite3_file) -> c_int {
-    let f = unsafe { &mut *(file as *mut MemFile) };
-    if !f.data.is_null() {
-        let _ = unsafe { Box::from_raw(f.data) };
-        f.data = ptr::null_mut();
+    if file.is_null() {
+        return ffi::SQLITE_OK;
     }
-    ffi::SQLITE_OK
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let f = unsafe { &mut *(file as *mut MemFile) };
+        if !f.data.is_null() {
+            let _ = unsafe { Box::from_raw(f.data) };
+            f.data = ptr::null_mut();
+        }
+        ffi::SQLITE_OK
+    }))
+    .unwrap_or(ffi::SQLITE_IOERR_CLOSE)
 }
 
 unsafe extern "C" fn mem_read(
@@ -7166,22 +7647,34 @@ unsafe extern "C" fn mem_read(
     i_amt: c_int,
     i_ofst: ffi::sqlite3_int64,
 ) -> c_int {
-    let f = unsafe { &*(file as *const MemFile) };
-    let data = unsafe { &*f.data };
-    let out = unsafe { std::slice::from_raw_parts_mut(buf as *mut u8, i_amt as usize) };
-    let start = i_ofst as usize;
-    if start >= data.len() {
-        out.fill(0);
-        return ffi::SQLITE_IOERR_SHORT_READ;
+    if i_amt == 0 {
+        return ffi::SQLITE_OK;
     }
-    let avail = (data.len() - start).min(out.len());
-    out[..avail].copy_from_slice(&data[start..start + avail]);
-    if avail < out.len() {
-        out[avail..].fill(0);
-        ffi::SQLITE_IOERR_SHORT_READ
-    } else {
-        ffi::SQLITE_OK
+    if i_amt < 0 || i_ofst < 0 || file.is_null() || buf.is_null() {
+        return ffi::SQLITE_IOERR_READ;
     }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let f = unsafe { &*(file as *const MemFile) };
+        if f.data.is_null() {
+            return ffi::SQLITE_IOERR_READ;
+        }
+        let data = unsafe { &*f.data };
+        let out = unsafe { std::slice::from_raw_parts_mut(buf as *mut u8, i_amt as usize) };
+        let start = i_ofst as usize;
+        if start >= data.len() {
+            out.fill(0);
+            return ffi::SQLITE_IOERR_SHORT_READ;
+        }
+        let avail = (data.len() - start).min(out.len());
+        out[..avail].copy_from_slice(&data[start..start + avail]);
+        if avail < out.len() {
+            out[avail..].fill(0);
+            ffi::SQLITE_IOERR_SHORT_READ
+        } else {
+            ffi::SQLITE_OK
+        }
+    }))
+    .unwrap_or(ffi::SQLITE_IOERR_READ)
 }
 
 unsafe extern "C" fn mem_write(
@@ -7190,26 +7683,49 @@ unsafe extern "C" fn mem_write(
     i_amt: c_int,
     i_ofst: ffi::sqlite3_int64,
 ) -> c_int {
-    let f = unsafe { &mut *(file as *mut MemFile) };
-    let data = unsafe { &mut *f.data };
-    let src = unsafe { std::slice::from_raw_parts(buf as *const u8, i_amt as usize) };
-    let start = i_ofst as usize;
-    let end = start + src.len();
-    if data.len() < end {
-        data.resize(end, 0);
+    if i_amt == 0 {
+        return ffi::SQLITE_OK;
     }
-    data[start..end].copy_from_slice(src);
-    ffi::SQLITE_OK
+    if i_amt < 0 || i_ofst < 0 || file.is_null() || buf.is_null() {
+        return ffi::SQLITE_IOERR_WRITE;
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let f = unsafe { &mut *(file as *mut MemFile) };
+        if f.data.is_null() {
+            return ffi::SQLITE_IOERR_WRITE;
+        }
+        let data = unsafe { &mut *f.data };
+        let src = unsafe { std::slice::from_raw_parts(buf as *const u8, i_amt as usize) };
+        let start = i_ofst as usize;
+        let Some(end) = start.checked_add(src.len()) else {
+            return ffi::SQLITE_IOERR_WRITE;
+        };
+        if data.len() < end {
+            data.resize(end, 0);
+        }
+        data[start..end].copy_from_slice(src);
+        ffi::SQLITE_OK
+    }))
+    .unwrap_or(ffi::SQLITE_IOERR_WRITE)
 }
 
 unsafe extern "C" fn mem_truncate(
     file: *mut ffi::sqlite3_file,
     size: ffi::sqlite3_int64,
 ) -> c_int {
-    let f = unsafe { &mut *(file as *mut MemFile) };
-    let data = unsafe { &mut *f.data };
-    data.truncate(size.max(0) as usize);
-    ffi::SQLITE_OK
+    if file.is_null() || size < 0 {
+        return ffi::SQLITE_IOERR_TRUNCATE;
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let f = unsafe { &mut *(file as *mut MemFile) };
+        if f.data.is_null() {
+            return ffi::SQLITE_IOERR_TRUNCATE;
+        }
+        let data = unsafe { &mut *f.data };
+        data.truncate(size as usize);
+        ffi::SQLITE_OK
+    }))
+    .unwrap_or(ffi::SQLITE_IOERR_TRUNCATE)
 }
 
 unsafe extern "C" fn mem_sync(_file: *mut ffi::sqlite3_file, _flags: c_int) -> c_int {
@@ -7220,10 +7736,19 @@ unsafe extern "C" fn mem_file_size(
     file: *mut ffi::sqlite3_file,
     p_size: *mut ffi::sqlite3_int64,
 ) -> c_int {
-    let f = unsafe { &*(file as *const MemFile) };
-    let data = unsafe { &*f.data };
-    unsafe { *p_size = data.len() as i64 };
-    ffi::SQLITE_OK
+    if file.is_null() || p_size.is_null() {
+        return ffi::SQLITE_IOERR_FSTAT;
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let f = unsafe { &*(file as *const MemFile) };
+        if f.data.is_null() {
+            return ffi::SQLITE_IOERR_FSTAT;
+        }
+        let data = unsafe { &*f.data };
+        unsafe { *p_size = data.len() as i64 };
+        ffi::SQLITE_OK
+    }))
+    .unwrap_or(ffi::SQLITE_IOERR_FSTAT)
 }
 
 unsafe extern "C" fn mem_noop_lock(_file: *mut ffi::sqlite3_file, _e_lock: c_int) -> c_int {
@@ -7234,7 +7759,9 @@ unsafe extern "C" fn mem_check_reserved(
     _file: *mut ffi::sqlite3_file,
     p_res_out: *mut c_int,
 ) -> c_int {
-    unsafe { *p_res_out = 0 };
+    if !p_res_out.is_null() {
+        unsafe { *p_res_out = 0 };
+    }
     ffi::SQLITE_OK
 }
 
@@ -7695,16 +8222,33 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         .map(|v| v != "0" && v != "false")
         .unwrap_or_else(|| sync_mode == SyncMode::Strict || refresh_interval_ms > 0);
 
-    let tenant_key_id = params
+    let tenant_key_id = match params
         .get("tenant_key_id")
         .cloned()
         .or_else(|| std::env::var("LITEBUCKET_TENANT_KEY_ID").ok())
-        .filter(|s| !s.trim().is_empty());
+        .filter(|s| !s.trim().is_empty())
+    {
+        Some(raw) => Some(
+            crate::crypto::sanitize_tenant_id(&raw)
+                .map_err(|e| VfsError::Ltx(LtxError::Crypto(e)))?,
+        ),
+        None => None,
+    };
 
-    let shared_key = format!(
-        "{}|{}|{}|{:?}|{:?}|{:?}",
-        s3_cfg.endpoint, s3_cfg.bucket, prefix, pin_txid, sync_mode, tenant_key_id
-    );
+    let shared_key = serde_json::to_string(&(
+        &s3_cfg.endpoint,
+        &s3_cfg.bucket,
+        &prefix,
+        pin_txid,
+        format!("{sync_mode:?}"),
+        &tenant_key_id,
+    ))
+    .unwrap_or_else(|_| {
+        format!(
+            "{}\0{}\0{}\0{:?}\0{:?}\0{:?}",
+            s3_cfg.endpoint, s3_cfg.bucket, prefix, pin_txid, sync_mode, tenant_key_id
+        )
+    });
     let shared_strict = params
         .get("shared")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -7860,7 +8404,7 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         retain_txids,
         retain_duration_secs,
         snapshot_chunk_pages,
-        encryption_key,
+        encryption_key: encryption_key.clone(),
         allow_plaintext_read: false,
         advertise_addr,
         known_owner_id: None,
@@ -7883,7 +8427,11 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         object_tags: HashMap::new(),
         cache: LruPageCache::new(cache_pages),
         disk_cache: None,
-        dirty_pages: DirtyPageBuffer::new(DEFAULT_PAGE_SIZE, dirty_spill_pages),
+        dirty_pages: DirtyPageBuffer::new_with_key(
+            DEFAULT_PAGE_SIZE,
+            dirty_spill_pages,
+            encryption_key,
+        ),
         pending_truncate_pages: None,
         staged_pages: BTreeMap::new(),
         staged_commit_pages: None,
@@ -8002,49 +8550,17 @@ unsafe extern "C" fn vfs_open(
     flags: c_int,
     p_out_flags: *mut c_int,
 ) -> c_int {
-    if !p_out_flags.is_null() {
-        unsafe { *p_out_flags = flags };
+    if file.is_null() {
+        return ffi::SQLITE_CANTOPEN;
     }
-    let is_main = (flags & ffi::SQLITE_OPEN_MAIN_DB) != 0;
-    if is_main && !z_name.is_null() {
-        let name = unsafe { CStr::from_ptr(z_name) }.to_string_lossy();
-        if let Some(state) = registry().read().get(name.as_ref()).cloned() {
-            let init_gen = state.inner.lock().pager_reset_gen;
-            let f = unsafe { &mut *(file as *mut S3MainFile) };
-            f.base.pMethods = &MAIN_IO_METHODS;
-            f.state = Box::into_raw(Box::new(state));
-            f.lock_level = ffi::SQLITE_LOCK_NONE;
-            f.shared_commits = 0;
-            f.shared_reset_gen = init_gen;
-            f.last_seen_reset_gen = init_gen;
-            return ffi::SQLITE_OK;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if !p_out_flags.is_null() {
+            unsafe { *p_out_flags = flags };
         }
-        // Dynamic URI open (used by sqlx / Laravel Rust / Rails / Python / Ruby / sqlite3 CLI!)
-        clear_last_vfs_error();
-        let (path, params) = match unsafe { parse_uri_params(z_name, flags) } {
-            Ok(parsed) => parsed,
-            Err(e) => {
-                set_last_vfs_error(format!("invalid LiteBucket URI parameters: {e}"));
-                warn!(error = %e, "litebucket VFS rejected malformed URI parameters");
-                return ffi::SQLITE_CANTOPEN;
-            }
-        };
-        if path.is_empty() || path == ":memory:" {
-            // Allow `:memory:` / anonymous temp main DBs even when s3ltx is the default VFS!
-            let f = unsafe { &mut *(file as *mut MemFile) };
-            f.base.pMethods = &MEM_IO_METHODS;
-            f.data = Box::into_raw(Box::new(Vec::new()));
-            return ffi::SQLITE_OK;
-        }
-        match open_dynamic_uri_state(&path, &params) {
-            Ok(state) => {
-                clear_last_vfs_error();
-                if !p_out_flags.is_null() && state.inner.lock().pin_txid.is_some() {
-                    unsafe {
-                        *p_out_flags =
-                            (flags & !ffi::SQLITE_OPEN_READWRITE) | ffi::SQLITE_OPEN_READONLY;
-                    }
-                }
+        let is_main = (flags & ffi::SQLITE_OPEN_MAIN_DB) != 0;
+        if is_main && !z_name.is_null() {
+            let name = unsafe { CStr::from_ptr(z_name) }.to_string_lossy();
+            if let Some(state) = registry().read().get(name.as_ref()).cloned() {
                 let init_gen = state.inner.lock().pager_reset_gen;
                 let f = unsafe { &mut *(file as *mut S3MainFile) };
                 f.base.pMethods = &MAIN_IO_METHODS;
@@ -8055,22 +8571,60 @@ unsafe extern "C" fn vfs_open(
                 f.last_seen_reset_gen = init_gen;
                 return ffi::SQLITE_OK;
             }
-            Err(e) => {
-                set_last_vfs_error(format!("open '{path}' failed: {e}"));
-                warn!(path = %path, error = %e, "s3ltx dynamic URI open failed");
-                if std::env::var_os("LITEBUCKET_DEBUG").is_some() {
-                    eprintln!("[s3ltx] dynamic URI open failed for '{path}': {e}");
+            // Dynamic URI open (used by sqlx / Laravel Rust / Rails / Python / Ruby / sqlite3 CLI!)
+            clear_last_vfs_error();
+            let (path, params) = match unsafe { parse_uri_params(z_name, flags) } {
+                Ok(parsed) => parsed,
+                Err(e) => {
+                    set_last_vfs_error(format!("invalid LiteBucket URI parameters: {e}"));
+                    warn!(error = %e, "litebucket VFS rejected malformed URI parameters");
+                    return ffi::SQLITE_CANTOPEN;
                 }
-                return ffi::SQLITE_CANTOPEN;
+            };
+            if path.is_empty() || path == ":memory:" {
+                // Allow `:memory:` / anonymous temp main DBs even when s3ltx is the default VFS!
+                let f = unsafe { &mut *(file as *mut MemFile) };
+                f.base.pMethods = &MEM_IO_METHODS;
+                f.data = Box::into_raw(Box::new(Vec::new()));
+                return ffi::SQLITE_OK;
+            }
+            match open_dynamic_uri_state(&path, &params) {
+                Ok(state) => {
+                    clear_last_vfs_error();
+                    if !p_out_flags.is_null() && state.inner.lock().pin_txid.is_some() {
+                        unsafe {
+                            *p_out_flags =
+                                (flags & !ffi::SQLITE_OPEN_READWRITE) | ffi::SQLITE_OPEN_READONLY;
+                        }
+                    }
+                    let init_gen = state.inner.lock().pager_reset_gen;
+                    let f = unsafe { &mut *(file as *mut S3MainFile) };
+                    f.base.pMethods = &MAIN_IO_METHODS;
+                    f.state = Box::into_raw(Box::new(state));
+                    f.lock_level = ffi::SQLITE_LOCK_NONE;
+                    f.shared_commits = 0;
+                    f.shared_reset_gen = init_gen;
+                    f.last_seen_reset_gen = init_gen;
+                    return ffi::SQLITE_OK;
+                }
+                Err(e) => {
+                    set_last_vfs_error(format!("open '{path}' failed: {e}"));
+                    warn!(path = %path, error = %e, "s3ltx dynamic URI open failed");
+                    if std::env::var_os("LITEBUCKET_DEBUG").is_some() {
+                        eprintln!("[s3ltx] dynamic URI open failed for '{path}': {e}");
+                    }
+                    return ffi::SQLITE_CANTOPEN;
+                }
             }
         }
-    }
 
-    // Journals / temp DBs live purely in RAM (zero ephemeral disk footprint!)
-    let f = unsafe { &mut *(file as *mut MemFile) };
-    f.base.pMethods = &MEM_IO_METHODS;
-    f.data = Box::into_raw(Box::new(Vec::new()));
-    ffi::SQLITE_OK
+        // Journals / temp DBs live purely in RAM (zero ephemeral disk footprint!)
+        let f = unsafe { &mut *(file as *mut MemFile) };
+        f.base.pMethods = &MEM_IO_METHODS;
+        f.data = Box::into_raw(Box::new(Vec::new()));
+        ffi::SQLITE_OK
+    }))
+    .unwrap_or(ffi::SQLITE_CANTOPEN)
 }
 
 unsafe extern "C" fn vfs_delete(
@@ -8087,14 +8641,20 @@ unsafe extern "C" fn vfs_access(
     _flags: c_int,
     p_res_out: *mut c_int,
 ) -> c_int {
-    let exists = if !z_name.is_null() {
-        let name = unsafe { CStr::from_ptr(z_name) }.to_string_lossy();
-        registry().read().contains_key(name.as_ref())
-    } else {
-        false
-    };
-    unsafe { *p_res_out = if exists { 1 } else { 0 } };
-    ffi::SQLITE_OK
+    if p_res_out.is_null() {
+        return ffi::SQLITE_IOERR_ACCESS;
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let exists = if !z_name.is_null() {
+            let name = unsafe { CStr::from_ptr(z_name) }.to_string_lossy();
+            registry().read().contains_key(name.as_ref())
+        } else {
+            false
+        };
+        unsafe { *p_res_out = if exists { 1 } else { 0 } };
+        ffi::SQLITE_OK
+    }))
+    .unwrap_or(ffi::SQLITE_IOERR_ACCESS)
 }
 
 unsafe extern "C" fn vfs_full_pathname(
@@ -8103,13 +8663,16 @@ unsafe extern "C" fn vfs_full_pathname(
     n_out: c_int,
     z_out: *mut c_char,
 ) -> c_int {
+    if z_name.is_null() || z_out.is_null() || n_out <= 0 {
+        return ffi::SQLITE_CANTOPEN;
+    }
     let name = unsafe { CStr::from_ptr(z_name) }.to_bytes_with_nul();
-    let copy_len = name.len().min(n_out as usize);
+    if name.len() > n_out as usize {
+        // Fail closed instead of silently truncating a tenant prefix/URI!
+        return ffi::SQLITE_CANTOPEN;
+    }
     unsafe {
-        ptr::copy_nonoverlapping(name.as_ptr() as *const c_char, z_out, copy_len);
-        if copy_len > 0 {
-            *z_out.add(copy_len - 1) = 0;
-        }
+        ptr::copy_nonoverlapping(name.as_ptr() as *const c_char, z_out, name.len());
     }
     ffi::SQLITE_OK
 }
@@ -8122,10 +8685,13 @@ unsafe extern "C" fn vfs_randomness(
     if n_byte <= 0 || z_out.is_null() {
         return 0;
     }
-    let slice = unsafe { std::slice::from_raw_parts_mut(z_out as *mut u8, n_byte as usize) };
-    use aes_gcm::aead::rand_core::RngCore;
-    aes_gcm::aead::OsRng.fill_bytes(slice);
-    n_byte
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let slice = unsafe { std::slice::from_raw_parts_mut(z_out as *mut u8, n_byte as usize) };
+        use aes_gcm::aead::rand_core::RngCore;
+        aes_gcm::aead::OsRng.fill_bytes(slice);
+        n_byte
+    }))
+    .unwrap_or(0)
 }
 
 unsafe extern "C" fn vfs_sleep(_vfs: *mut ffi::sqlite3_vfs, microseconds: c_int) -> c_int {
@@ -8136,6 +8702,9 @@ unsafe extern "C" fn vfs_sleep(_vfs: *mut ffi::sqlite3_vfs, microseconds: c_int)
 }
 
 unsafe extern "C" fn vfs_current_time(_vfs: *mut ffi::sqlite3_vfs, pr_now: *mut f64) -> c_int {
+    if pr_now.is_null() {
+        return ffi::SQLITE_ERROR;
+    }
     let unix_ms = Utc::now().timestamp_millis() as f64;
     // Julian day offset for Unix epoch 1970-01-01
     unsafe { *pr_now = 2440587.5 + (unix_ms / 86_400_000.0) };
@@ -8146,6 +8715,9 @@ unsafe extern "C" fn vfs_current_time_i64(
     _vfs: *mut ffi::sqlite3_vfs,
     pi_now: *mut ffi::sqlite3_int64,
 ) -> c_int {
+    if pi_now.is_null() {
+        return ffi::SQLITE_ERROR;
+    }
     let unix_ms = Utc::now().timestamp_millis();
     unsafe { *pi_now = 210_866_760_000_000 + unix_ms };
     ffi::SQLITE_OK
@@ -8710,6 +9282,7 @@ mod tests {
             start: 68,
             end: 68 + 4095,
             encrypted: false,
+            min_txid: 1,
             txid: 1,
             is_snapshot: false,
         };
@@ -9801,5 +10374,279 @@ mod tests {
                 .unwrap();
             assert_eq!(cnt, expected_rows, "PITR mismatch at txid={pin}");
         }
+    }
+
+    #[test]
+    fn security_manifest_and_chunk_commit_block_cross_prefix_and_downgrade() {
+        let store: Arc<dyn BlockingObjectStore> = Arc::new(MemStore::default());
+
+        // 1. Seed victim tenant with a chunked snapshot
+        let vdb = S3SqliteDb::open_with_store(Arc::clone(&store), S3VfsOptions::new("tenants/victim")).unwrap();
+        vdb.conn().execute_batch("CREATE TABLE secrets (s TEXT); INSERT INTO secrets VALUES ('victim-secret');").unwrap();
+        let v_manifest = vdb.compact().unwrap();
+        assert!(!v_manifest.chunks.is_empty());
+
+        // 2. Tamper attacker's manifest.json to point at victim's snapshot chunk!
+        let mut evil_manifest = v_manifest.clone();
+        evil_manifest.inline_chunk_b64 = None;
+        store
+            .put_object(
+                "tenants/attacker/manifest.json",
+                serde_json::to_vec(&evil_manifest).unwrap(),
+            )
+            .unwrap();
+        assert!(
+            S3SqliteDb::open_with_store(Arc::clone(&store), S3VfsOptions::new("tenants/attacker")).is_err(),
+            "tampered cross-prefix manifest.json must be rejected on open"
+        );
+
+        // 3. Zero-copy clone MUST NOT copy victim's snapshot chunk referenced by attacker's manifest!
+        let clone_res = crate::ops::clone_sqlite_prefix_with_store(
+            Arc::clone(&store),
+            "tenants/attacker",
+            "tenants/exfil",
+            None,
+            None,
+            true,
+            None,
+        );
+        assert!(
+            clone_res.is_err(),
+            "clone must reject tampered cross-prefix manifest"
+        );
+        assert!(
+            store.list_prefix("tenants/exfil/").unwrap().is_empty(),
+            "no victim objects may be copied into exfil prefix"
+        );
+
+        // 4. Tampered LTX_FLAG_CHUNK_COMMIT frame pointing at victim chunk must be rejected!
+        let evil_json = serde_json::to_vec(&evil_manifest).unwrap();
+        let evil_frame = encode_chunk_commit_ltx(4096, evil_manifest.commit_pages, 1, 1000, &evil_json);
+        store
+            .put_object("tenants/attacker2/ltx/0000000000000001.ltx", evil_frame)
+            .unwrap();
+        assert!(
+            S3SqliteDb::open_with_store(Arc::clone(&store), S3VfsOptions::new("tenants/attacker2")).is_err(),
+            "tampered cross-prefix LTX_FLAG_CHUNK_COMMIT must be rejected"
+        );
+
+        // 5. Malicious page_size=0 in manifest must fail cleanly (never divide-by-zero panic!)
+        let mut zero_ps = v_manifest.clone();
+        zero_ps.page_size = 0;
+        assert!(validate_snapshot_manifest(&zero_ps, "tenants/victim/", false).is_err());
+
+        // 6. Encryption downgrade in manifest chunks (encrypted=false when key is active) must fail!
+        assert!(validate_snapshot_manifest(&v_manifest, "tenants/victim/", true).is_err());
+    }
+
+    #[test]
+    fn security_peer_url_and_write_lock_block_ssrf_bypasses() {
+        for bad in [
+            "http://169.254.169.254",
+            "http://100.100.100.200",
+            "http://0.0.0.0:8080",
+            "http://[::]:8080",
+            "http://[::ffff:169.254.169.254]",
+            "http://[::ffff:100.100.100.200]",
+            "http://[::ffff:0.0.0.0]",
+            "http://[fe80::1]:8080",
+            "http://[fd00:0ec2::254]",
+            "http://[fd00:ec2:0:0:0:0:0:254]",
+            "http://metadata.goog",
+            "http://metadata.google.internal",
+            "http://2852039166",
+            "http://0xa9fea9fe",
+            "http://0251.0376.0251.0376",
+            "http://10.0.1.10:8080/admin",
+            "http://10.0.1.10:8080/?x=1",
+            "http://user:pass@10.0.1.10:8080",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                validate_peer_url(bad).is_err(),
+                "expected SSRF URL to be rejected: {bad}"
+            );
+        }
+        assert_eq!(
+            validate_peer_url("http://10.0.1.10:8080/").unwrap(),
+            "http://10.0.1.10:8080"
+        );
+        assert_eq!(
+            validate_peer_url("http://127.0.0.1:8080").unwrap(),
+            "http://127.0.0.1:8080"
+        );
+
+        // Poisoned write_lock.json with IPv4-mapped metadata IP must return None from VFS probe!
+        let store = Arc::new(MemStore::default());
+        let poisoned = WriteLockRecord {
+            owner: "evil-pod".into(),
+            epoch: 1,
+            expires_at_ms: Utc::now().timestamp_millis() + 60_000,
+            yield_to: None,
+            owner_addr: Some("http://[::ffff:169.254.169.254]".into()),
+        };
+        store
+            .put_object("ssrf-lock/write_lock.json", serde_json::to_vec(&poisoned).unwrap())
+            .unwrap();
+        assert_eq!(
+            current_write_owner_addr_or_probe_with_store(
+                "ssrf-lock",
+                "http://10.0.1.20:8080",
+                store.as_ref()
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn security_gc_and_rollup_block_forged_l1_overflow_skew_gap_and_downgrade() {
+        use crate::ltx::encode_ltx;
+        let store: Arc<dyn BlockingObjectStore> = Arc::new(MemStore::default());
+        let key = EncryptionKey::parse(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
+
+        let mut opts = S3VfsOptions::new("sec-gc");
+        opts.compact_every_txids = 0;
+        opts.retain_txids = 1;
+        opts.retain_duration_secs = u64::MAX; // Previously overflowed i64 and wiped ALL frames!
+        opts.encryption_key = Some(key.clone());
+        let db = S3SqliteDb::open_with_store(Arc::clone(&store), opts).unwrap();
+        db.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);").unwrap();
+        for i in 1..=5 {
+            db.conn().execute("INSERT INTO t VALUES (?1, 'v')", [i]).unwrap();
+        }
+        // 1. retain_duration_secs = u64::MAX must NOT overflow and delete frames!
+        let rep = db.compact_and_gc().unwrap();
+        assert_eq!(rep.deleted_ltx_files, 0);
+        assert_eq!(store.list_prefix("sec-gc/ltx/").unwrap().len(), 6);
+
+        // 2. Forged/corrupted L1 frame claiming min_txid=1..max_txid=5 must NOT trigger Phase 1.5 deletion!
+        let mut fake_pages = BTreeMap::new();
+        fake_pages.insert(1, vec![0xEE; 4096]);
+        let forged_plain_l1 = encode_ltx(
+            LTX_FLAG_INCREMENTAL,
+            4096,
+            2,
+            1,
+            5,
+            Utc::now().timestamp_millis(),
+            &fake_pages,
+        )
+        .unwrap();
+        store
+            .put_object("sec-gc/ltx/0000000000000005-l1-deadbeef.ltx", forged_plain_l1)
+            .unwrap();
+        let rep2 = db.compact_and_gc().unwrap();
+        assert_eq!(
+            rep2.deleted_ltx_files, 0,
+            "unencrypted/forged L1 frame must never delete real encrypted L0 frames in Phase 1.5"
+        );
+        for tx in 1..=5u64 {
+            assert!(store.get_object(&format!("sec-gc/ltx/{tx:016x}.ltx")).is_ok());
+        }
+
+        // 3. Encryption downgrade in rollup: plaintext L0 frames must NOT roll up when key is active!
+        let store2: Arc<dyn BlockingObjectStore> = Arc::new(MemStore::default());
+        let mut pages = BTreeMap::new();
+        pages.insert(1, vec![0x11; 4096]);
+        let ts = Utc::now().timestamp_millis() - 3_600_000;
+        for tx in 2..=5u64 {
+            let raw = encode_ltx(LTX_FLAG_INCREMENTAL, 4096, 1, tx, tx, ts, &pages).unwrap();
+            store2.put_object(&format!("dg/ltx/{tx:016x}.ltx"), raw).unwrap();
+        }
+        let entries: Vec<(u64, LtxLevel, String)> = (2..=5u64)
+            .map(|tx| (tx, LtxLevel::L0, format!("dg/ltx/{tx:016x}.ltx")))
+            .collect();
+        let mut hcache = HashMap::new();
+        let step = merge_and_write_rollup_window(
+            &store2,
+            "dg/ltx/",
+            LtxLevel::L1,
+            &entries,
+            Some(&key),
+            &mut hcache,
+            true,
+            0,
+        )
+        .unwrap();
+        assert!(
+            matches!(step, RollupStepResult::SkipPast(_)),
+            "rollup must refuse to merge plaintext frames when encryption key is active"
+        );
+
+        // 4. Pass 2B / rollup must NEVER merge across a txid gap (e.g. txid 2..=3 and txid 6..=7)!
+        let store3: Arc<dyn BlockingObjectStore> = Arc::new(MemStore::default());
+        let f1 = encode_ltx(LTX_FLAG_INCREMENTAL, 4096, 1, 2, 3, ts, &pages).unwrap();
+        let f2 = encode_ltx(LTX_FLAG_INCREMENTAL, 4096, 1, 6, 7, ts, &pages).unwrap();
+        store3.put_object("gap/ltx/0000000000000003-l1-a.ltx", f1).unwrap();
+        store3.put_object("gap/ltx/0000000000000007-l1-b.ltx", f2).unwrap();
+        let gap_entries = vec![
+            (3, LtxLevel::L1, "gap/ltx/0000000000000003-l1-a.ltx".to_string()),
+            (7, LtxLevel::L1, "gap/ltx/0000000000000007-l1-b.ltx".to_string()),
+        ];
+        let mut hcache3 = HashMap::new();
+        let gap_step = merge_and_write_rollup_window(
+            &store3,
+            "gap/ltx/",
+            LtxLevel::L2,
+            &gap_entries,
+            None,
+            &mut hcache3,
+            true,
+            0,
+        )
+        .unwrap();
+        assert!(
+            matches!(gap_step, RollupStepResult::SkipPast(_)),
+            "L2 rollup must never merge non-contiguous txid ranges across a gap"
+        );
+
+        // 5. Phase 1 clock skew: a single backdated newest frame must NOT delete fresh middle frames!
+        let store4: Arc<dyn BlockingObjectStore> = Arc::new(MemStore::default());
+        let now_ms = Utc::now().timestamp_millis();
+        let old_ms = now_ms - 7_200_000;
+        let fresh_ms = now_ms - 60_000;
+        let timestamps = [old_ms, fresh_ms, fresh_ms, fresh_ms, old_ms]; // frame 5 skewed old!
+        for (i, &t_ms) in timestamps.iter().enumerate() {
+            let tx = (i + 1) as u64;
+            let raw = encode_ltx(LTX_FLAG_INCREMENTAL, 4096, 1, tx, tx, t_ms, &pages).unwrap();
+            store4.put_object(&format!("skew/ltx/{tx:016x}.ltx"), raw).unwrap();
+        }
+        let dummy_manifest = SnapshotManifest {
+            snapshot_txid: 5,
+            snapshot_key: String::new(),
+            page_size: 4096,
+            commit_pages: 1,
+            updated_at_ms: now_ms,
+            chunk_pages: 0,
+            chunks: Vec::new(),
+            inline_chunk_b64: None,
+        };
+        let gc_res = gc_and_rollup_ltx_history_with_config(
+            &store4,
+            "skew/ltx/",
+            "skew/snapshots/",
+            &dummy_manifest,
+            5,
+            3_600,
+            None,
+            true,
+            false,
+            RollupConfig {
+                l1_window: 0,
+                l1_bucket_secs: 0,
+                l1_min_age_secs: 0,
+                l2_window: 0,
+                l2_bucket_secs: 0,
+                l2_min_age_secs: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(gc_res.deleted_ltx_files, 1, "only truly expired frame 1 may be deleted");
+        assert!(store4.get_object("skew/ltx/0000000000000002.ltx").is_ok());
+        assert!(store4.get_object("skew/ltx/0000000000000003.ltx").is_ok());
+        assert!(store4.get_object("skew/ltx/0000000000000004.ltx").is_ok());
     }
 }

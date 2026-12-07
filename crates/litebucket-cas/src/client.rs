@@ -26,6 +26,23 @@ pub struct S3Config {
     pub max_retries: u32,
 }
 
+impl Drop for S3Config {
+    fn drop(&mut self) {
+        fn wipe_string(s: &mut str) {
+            // SAFETY: replacing bytes with 0x00 keeps UTF-8 validity and scrubs secret material.
+            let bytes = unsafe { s.as_bytes_mut() };
+            for b in bytes {
+                unsafe { std::ptr::write_volatile(b, 0) };
+            }
+            std::sync::atomic::compiler_fence(Ordering::SeqCst);
+        }
+        wipe_string(&mut self.secret_key);
+        if let Some(ref mut tok) = self.session_token {
+            wipe_string(tok);
+        }
+    }
+}
+
 impl std::fmt::Debug for S3Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("S3Config")
@@ -225,7 +242,57 @@ impl S3Config {
         })
     }
 
+    pub fn validate(&self) -> Result<(), S3Error> {
+        let _ = self.scheme_and_host()?;
+        if self.bucket.is_empty()
+            || self.bucket.contains('/')
+            || self.bucket.contains('\\')
+            || self.bucket.contains('@')
+            || self.bucket.contains('?')
+            || self.bucket.contains('#')
+            || self.bucket.contains("..")
+            || self
+                .bucket
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(S3Error::Config(format!(
+                "invalid S3 bucket name: {:?}",
+                self.bucket
+            )));
+        }
+        for (field, val) in [
+            ("region", self.region.as_str()),
+            ("access_key", self.access_key.as_str()),
+            ("secret_key", self.secret_key.as_str()),
+        ] {
+            if val.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+                return Err(S3Error::Config(format!(
+                    "invalid S3 {field}: CR/LF/NUL characters are forbidden"
+                )));
+            }
+        }
+        if let Some(ref tok) = self.session_token
+            && tok.chars().any(|c| matches!(c, '\r' | '\n' | '\0'))
+        {
+            return Err(S3Error::Config(
+                "invalid S3 session_token: CR/LF/NUL characters are forbidden".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     fn scheme_and_host(&self) -> Result<(&str, &str), S3Error> {
+        if self
+            .endpoint
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(S3Error::Config(format!(
+                "invalid endpoint (control or whitespace characters forbidden): {}",
+                self.endpoint
+            )));
+        }
         let (scheme, rest) = if let Some(r) = self.endpoint.strip_prefix("https://") {
             ("https", r)
         } else if let Some(r) = self.endpoint.strip_prefix("http://") {
@@ -234,6 +301,17 @@ impl S3Config {
             return Err(S3Error::Config(format!("invalid endpoint: {}", self.endpoint)));
         };
         let host = rest.split('/').next().unwrap_or(rest);
+        if host.is_empty()
+            || host.contains('@')
+            || host.contains('?')
+            || host.contains('#')
+            || host.contains('\\')
+        {
+            return Err(S3Error::Config(format!(
+                "invalid endpoint authority: {}",
+                self.endpoint
+            )));
+        }
         Ok((scheme, host))
     }
 
@@ -242,6 +320,22 @@ impl S3Config {
         if self.force_path_style {
             Ok(host.to_string())
         } else {
+            if self.bucket.is_empty()
+                || self.bucket.contains('/')
+                || self.bucket.contains('\\')
+                || self.bucket.contains('@')
+                || self.bucket.contains('?')
+                || self.bucket.contains('#')
+                || self
+                    .bucket
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Err(S3Error::Config(format!(
+                    "invalid S3 bucket name for virtual-hosted routing: {:?}",
+                    self.bucket
+                )));
+            }
             Ok(format!("{}.{host}", self.bucket))
         }
     }
@@ -451,6 +545,7 @@ pub struct S3Client {
 
 impl S3Client {
     pub fn new(config: S3Config) -> Result<Self, S3Error> {
+        config.validate()?;
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .pool_max_idle_per_host(64)
@@ -898,9 +993,18 @@ impl S3Client {
         prefix: &str,
         start_after: Option<&str>,
     ) -> Result<Vec<ListedObject>, S3Error> {
+        const MAX_LIST_PAGES: usize = 10_000;
         let mut results = Vec::new();
         let mut continuation: Option<String> = None;
+        let mut seen_tokens = std::collections::HashSet::new();
+        let mut pages = 0usize;
         loop {
+            pages += 1;
+            if pages > MAX_LIST_PAGES {
+                return Err(S3Error::Config(format!(
+                    "S3 ListObjectsV2 pagination exceeded {MAX_LIST_PAGES} pages for prefix {prefix:?}"
+                )));
+            }
             let (page, next_token) = {
                 let mut res = None;
                 let sa = if continuation.is_none() {
@@ -926,9 +1030,24 @@ impl S3Client {
                 }
                 res.unwrap()
             };
-            results.extend(page);
+            for obj in page {
+                if !obj.key.starts_with(prefix) {
+                    return Err(S3Error::Config(format!(
+                        "S3 ListObjectsV2 returned out-of-prefix key {:?} for requested prefix {:?}",
+                        obj.key, prefix
+                    )));
+                }
+                results.push(obj);
+            }
             match next_token {
-                Some(t) if !t.is_empty() => continuation = Some(t),
+                Some(t) if !t.is_empty() => {
+                    if !seen_tokens.insert(t.clone()) {
+                        return Err(S3Error::Config(format!(
+                            "S3 ListObjectsV2 repeated continuation token for prefix {prefix:?}"
+                        )));
+                    }
+                    continuation = Some(t);
+                }
                 _ => break,
             }
         }
@@ -1174,6 +1293,7 @@ pub struct BlockingS3Client {
 
 impl BlockingS3Client {
     pub fn new(config: S3Config) -> Result<Self, S3Error> {
+        config.validate()?;
         let http = shared_blocking_http_client(config.connect_timeout_ms, config.request_timeout_ms)?;
         Ok(Self {
             config,
@@ -1555,7 +1675,7 @@ impl BlockingS3Client {
         let host = self.config.host_header()?;
         let encoded_src = format!(
             "/{}/{}",
-            uri_encode(&self.config.bucket, false),
+            uri_encode(&self.config.bucket, true),
             uri_encode(&clean_src, false)
         );
         let mut extra: Vec<(String, String)> =
@@ -1669,9 +1789,18 @@ impl BlockingS3Client {
         prefix: &str,
         start_after: Option<&str>,
     ) -> Result<Vec<ListedObject>, S3Error> {
+        const MAX_LIST_PAGES: usize = 10_000;
         let mut results = Vec::new();
         let mut continuation: Option<String> = None;
+        let mut seen_tokens = std::collections::HashSet::new();
+        let mut pages = 0usize;
         loop {
+            pages += 1;
+            if pages > MAX_LIST_PAGES {
+                return Err(S3Error::Config(format!(
+                    "S3 ListObjectsV2 pagination exceeded {MAX_LIST_PAGES} pages for prefix {prefix:?}"
+                )));
+            }
             let (page, next_token) = {
                 let mut res = None;
                 let sa = if continuation.is_none() {
@@ -1694,9 +1823,24 @@ impl BlockingS3Client {
                 }
                 res.unwrap()
             };
-            results.extend(page);
+            for obj in page {
+                if !obj.key.starts_with(prefix) {
+                    return Err(S3Error::Config(format!(
+                        "S3 ListObjectsV2 returned out-of-prefix key {:?} for requested prefix {:?}",
+                        obj.key, prefix
+                    )));
+                }
+                results.push(obj);
+            }
             match next_token {
-                Some(t) if !t.is_empty() => continuation = Some(t),
+                Some(t) if !t.is_empty() => {
+                    if !seen_tokens.insert(t.clone()) {
+                        return Err(S3Error::Config(format!(
+                            "S3 ListObjectsV2 repeated continuation token for prefix {prefix:?}"
+                        )));
+                    }
+                    continuation = Some(t);
+                }
                 _ => break,
             }
         }
@@ -1888,11 +2032,33 @@ fn extract_tag<'a>(slice: &'a str, tag: &str) -> Option<&'a str> {
 }
 
 fn unescape_xml(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp..];
+        if let Some(rem) = after.strip_prefix("&amp;") {
+            out.push('&');
+            rest = rem;
+        } else if let Some(rem) = after.strip_prefix("&lt;") {
+            out.push('<');
+            rest = rem;
+        } else if let Some(rem) = after.strip_prefix("&gt;") {
+            out.push('>');
+            rest = rem;
+        } else if let Some(rem) = after.strip_prefix("&quot;") {
+            out.push('"');
+            rest = rem;
+        } else if let Some(rem) = after.strip_prefix("&apos;") {
+            out.push('\'');
+            rest = rem;
+        } else {
+            out.push('&');
+            rest = &after[1..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn parse_list_v2_xml(xml: &str) -> (Vec<ListedObject>, Option<String>) {
@@ -1919,7 +2085,14 @@ fn parse_list_v2_xml(xml: &str) -> (Vec<ListedObject>, Option<String>) {
         }
         rest = &after[end + "</Contents>".len()..];
     }
-    let next_token = extract_tag(xml, "NextContinuationToken").map(unescape_xml);
+    let explicitly_not_truncated = extract_tag(xml, "IsTruncated")
+        .map(|v| v.trim().eq_ignore_ascii_case("false"))
+        .unwrap_or(false);
+    let next_token = if explicitly_not_truncated {
+        None
+    } else {
+        extract_tag(xml, "NextContinuationToken").map(unescape_xml)
+    };
     (items, next_token)
 }
 
@@ -2015,5 +2188,34 @@ mod tests {
         assert!(!S3Error::Status { status: 403, key: "k".into(), body: "".into() }.is_retryable());
         assert!(S3Error::Status { status: 503, key: "k".into(), body: "".into() }.is_retryable());
         assert!(S3Error::Status { status: 429, key: "k".into(), body: "".into() }.is_retryable());
+    }
+
+    #[test]
+    fn security_s3_config_validation_and_xml_hardening() {
+        // 1. Reject CR/LF/userinfo/traversal in endpoint and bucket
+        let bad_ep = cfg("https://user:pass@s3.example.com", true);
+        assert!(bad_ep.validate().is_err());
+        let crlf_ep = cfg("https://s3.example.com\r\nX-Evil: 1", true);
+        assert!(crlf_ep.validate().is_err());
+
+        let mut bad_bucket = cfg("https://s3.example.com", true);
+        bad_bucket.bucket = "foo/../bar".into();
+        assert!(bad_bucket.validate().is_err());
+        bad_bucket.bucket = "foo\r\nbar".into();
+        assert!(bad_bucket.validate().is_err());
+
+        // 2. Single-pass XML unescape must NOT double-unescape `&amp;lt;` into `<`
+        assert_eq!(unescape_xml("a&amp;lt;b&amp;amp;c"), "a&lt;b&amp;c");
+        assert_eq!(unescape_xml("&lt;tag&gt;&quot;&apos;"), "<tag>\"'");
+
+        // 3. Respect <IsTruncated>false</IsTruncated> even if a stray NextContinuationToken appears
+        let not_trunc = r#"<ListBucketResult>
+          <IsTruncated>false</IsTruncated>
+          <NextContinuationToken>should-be-ignored</NextContinuationToken>
+          <Contents><Key>app/ltx/0000000000000001.ltx</Key><Size>100</Size><ETag>&quot;e1&quot;</ETag></Contents>
+        </ListBucketResult>"#;
+        let (items, next) = parse_list_v2_xml(not_trunc);
+        assert_eq!(items.len(), 1);
+        assert_eq!(next, None);
     }
 }

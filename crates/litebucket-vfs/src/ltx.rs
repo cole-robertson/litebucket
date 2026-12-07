@@ -79,11 +79,18 @@ impl LtxHeader {
         (LTX_HEADER_SIZE + self.index_byte_len()) as u64
     }
 
+    /// Validate a SQLite page size: power of 2 in `512..=65536`.
+    pub fn is_valid_page_size(page_size: u32) -> bool {
+        (512..=65_536).contains(&page_size) && page_size.is_power_of_two()
+    }
+
     /// Exact byte range `[start, end_inclusive]` of the `slot`-th page in this LTX object.
     pub fn page_byte_range(&self, slot: usize) -> (u64, u64) {
         let sp = self.stored_page_size() as u64;
-        let start = self.data_start_offset() + (slot as u64) * sp;
-        let end = start + sp - 1;
+        let start = self
+            .data_start_offset()
+            .saturating_add((slot as u64).saturating_mul(sp));
+        let end = start.saturating_add(sp.saturating_sub(1));
         (start, end)
     }
 
@@ -122,7 +129,7 @@ impl LtxHeader {
                 actual: actual_crc,
             });
         }
-        Ok(Self {
+        let hdr = Self {
             flags: u32::from_be_bytes(buf[4..8].try_into().unwrap()),
             page_size: u32::from_be_bytes(buf[8..12].try_into().unwrap()),
             commit_pages: u32::from_be_bytes(buf[12..16].try_into().unwrap()),
@@ -131,7 +138,18 @@ impl LtxHeader {
             timestamp_ms: i64::from_be_bytes(buf[32..40].try_into().unwrap()),
             page_count: u32::from_be_bytes(buf[40..44].try_into().unwrap()),
             payload_crc64: u64::from_be_bytes(buf[48..56].try_into().unwrap()),
-        })
+        };
+        if !Self::is_valid_page_size(hdr.page_size) {
+            return Err(LtxError::BadPageSize {
+                pgno: 0,
+                len: hdr.page_size as usize,
+                page_size: 4096,
+            });
+        }
+        if hdr.min_txid > hdr.max_txid {
+            return Err(LtxError::BadMagic);
+        }
+        Ok(hdr)
     }
 }
 
@@ -201,7 +219,7 @@ pub fn encode_ltx_with_key(
     }
     for (&pgno, data) in pages {
         if let Some(k) = key {
-            k.encrypt_page_into(max_txid, pgno, is_snapshot, data, &mut out)
+            k.encrypt_page_into(min_txid, max_txid, pgno, is_snapshot, data, &mut out)
                 .map_err(LtxError::Crypto)?;
         } else {
             out.extend_from_slice(data);
@@ -265,7 +283,7 @@ pub fn encode_ltx_entries_with_key(
     }
     for (pgno, data) in pages {
         if let Some(k) = key {
-            k.encrypt_page_into(max_txid, *pgno, is_snapshot, data, &mut out)
+            k.encrypt_page_into(min_txid, max_txid, *pgno, is_snapshot, data, &mut out)
                 .map_err(LtxError::Crypto)?;
         } else {
             out.extend_from_slice(data);
@@ -317,7 +335,12 @@ pub fn encode_chunk_commit_ltx(
 pub fn decode_chunk_commit_payload(raw: &[u8]) -> Result<(LtxHeader, &[u8]), LtxError> {
     let hdr = LtxHeader::decode(raw)?;
     let len = hdr.page_count as usize;
-    let expected_total = LTX_HEADER_SIZE + len;
+    let expected_total = LTX_HEADER_SIZE
+        .checked_add(len)
+        .ok_or(LtxError::TooShort {
+            expected: usize::MAX,
+            actual: raw.len(),
+        })?;
     if raw.len() < expected_total {
         return Err(LtxError::TooShort {
             expected: expected_total,
@@ -362,8 +385,16 @@ pub fn verify_full_ltx(raw: &[u8]) -> Result<(LtxHeader, Vec<u32>), LtxError> {
         return Ok((h, Vec::new()));
     }
     let expected_total = LTX_HEADER_SIZE
-        + hdr.index_byte_len()
-        + (hdr.page_count as usize) * hdr.stored_page_size();
+        .checked_add(hdr.index_byte_len())
+        .and_then(|v| {
+            (hdr.page_count as usize)
+                .checked_mul(hdr.stored_page_size())
+                .and_then(|p| v.checked_add(p))
+        })
+        .ok_or(LtxError::TooShort {
+            expected: usize::MAX,
+            actual: raw.len(),
+        })?;
     if raw.len() < expected_total {
         return Err(LtxError::TooShort {
             expected: expected_total,
@@ -403,9 +434,15 @@ pub fn decode_ltx_pages_with_key(
             let k = key.ok_or_else(|| {
                 LtxError::Crypto("encrypted LTX frame requires encryption key".into())
             })?;
-            k.decrypt_page(hdr.max_txid, pgno, hdr.page_size, is_snapshot, slice)
+            k.decrypt_page(hdr.min_txid, hdr.max_txid, pgno, hdr.page_size, is_snapshot, slice)
                 .map_err(LtxError::Crypto)?
         } else {
+            if key.is_some() {
+                return Err(LtxError::Crypto(format!(
+                    "encryption downgrade blocked: unencrypted LTX frame (txid={}) encountered while encryption key is active",
+                    hdr.max_txid
+                )));
+            }
             slice.to_vec()
         };
         out.push((pgno, plain));
@@ -430,5 +467,40 @@ mod tests {
         let (s1, e1) = hdr.page_byte_range(1);
         assert_eq!(&encoded[s0 as usize..=e0 as usize], &[0xAA; 4096]);
         assert_eq!(&encoded[s1 as usize..=e1 as usize], &[0xBB; 4096]);
+    }
+
+    #[test]
+    fn security_ltx_rejects_bad_page_size_and_encryption_downgrade() {
+        // 1. Forged header with page_size=0 must be rejected cleanly (never divide-by-zero!)
+        let zero_ps = LtxHeader {
+            flags: LTX_FLAG_INCREMENTAL,
+            page_size: 0,
+            commit_pages: 1,
+            min_txid: 1,
+            max_txid: 1,
+            timestamp_ms: 1,
+            page_count: 0,
+            payload_crc64: 0,
+        };
+        assert!(LtxHeader::decode(&zero_ps.encode()).is_err());
+
+        // Non-power-of-2 page_size and inverted txid range must also fail
+        let bad_ps = LtxHeader { page_size: 3000, ..zero_ps };
+        assert!(LtxHeader::decode(&bad_ps.encode()).is_err());
+        let bad_tx = LtxHeader { page_size: 4096, min_txid: 10, max_txid: 5, ..zero_ps };
+        assert!(LtxHeader::decode(&bad_tx.encode()).is_err());
+
+        // 2. Encryption downgrade: decoding plaintext LTX frame with an active EncryptionKey MUST fail!
+        let mut pages = BTreeMap::new();
+        pages.insert(1, vec![0x42; 4096]);
+        let plain_ltx = encode_ltx(LTX_FLAG_INCREMENTAL, 4096, 1, 1, 1, 1234, &pages).unwrap();
+        let key = EncryptionKey::parse(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
+        assert!(
+            decode_ltx_pages_with_key(&plain_ltx, Some(&key)).is_err(),
+            "decode_ltx_pages_with_key must fail closed when encryption key is set and frame is plaintext"
+        );
     }
 }

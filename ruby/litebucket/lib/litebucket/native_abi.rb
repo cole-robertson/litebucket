@@ -91,7 +91,15 @@ module LiteBucket
             converted = args.each_with_index.map do |val, idx|
               case arg_types[idx]
               when :out_buf then val.arg
-              when :string then val.nil? ? nil : val.to_s
+              when :string
+                if val.nil?
+                  nil
+                else
+                  s = val.to_s
+                  raise ArgumentError, "FFI string argument contains NUL byte" if s.include?("\0")
+
+                  s
+                end
               else val
               end
             end
@@ -103,14 +111,28 @@ module LiteBucket
           fiddle_ret = map_fiddle_type(ret_type)
           fn = Fiddle::Function.new(sym, fiddle_args, fiddle_ret)
           lambda do |*args|
+            pinned_strings = []
             converted = args.each_with_index.map do |val, idx|
               case arg_types[idx]
               when :out_buf then val.arg
-              when :string then val.nil? ? Fiddle::NULL : Fiddle::Pointer[val.to_s]
+              when :string
+                if val.nil?
+                  Fiddle::NULL
+                else
+                  s = val.to_s
+                  raise ArgumentError, "FFI string argument contains NUL byte" if s.include?("\0")
+
+                  pinned_strings << s
+                  Fiddle::Pointer[s]
+                end
               else val
               end
             end
-            fn.call(*converted)
+            begin
+              fn.call(*converted)
+            ensure
+              pinned_strings.clear
+            end
           end
         end
       rescue StandardError

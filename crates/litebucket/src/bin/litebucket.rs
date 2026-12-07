@@ -609,8 +609,32 @@ async fn cmd_tail(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Sen
         .unwrap_or(500)
         .max(50);
     let once = args.iter().any(|a| a == "--once");
-    let webhook = flag_val(args, "--webhook");
-    let http = reqwest::Client::new();
+    let webhook = match flag_val(args, "--webhook") {
+        Some(raw) => {
+            let parsed = reqwest::Url::parse(raw.trim())
+                .map_err(|_| format!("invalid --webhook URL: {raw:?}"))?;
+            let origin = match parsed.port() {
+                Some(p) => format!(
+                    "{}://{}:{p}",
+                    parsed.scheme(),
+                    parsed.host_str().unwrap_or("")
+                ),
+                None => format!("{}://{}", parsed.scheme(), parsed.host_str().unwrap_or("")),
+            };
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                return Err("--webhook URL must not contain userinfo".into());
+            }
+            litebucket_vfs::validate_http_origin_no_ssrf(&origin)
+                .map_err(|e| format!("unsafe --webhook URL {raw:?}: {e}"))?;
+            Some(parsed.to_string())
+        }
+        None => None,
+    };
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(15))
+        .build()?;
     let store = Arc::new(BlockingS3Client::new(s3_cfg)?);
 
     loop {
@@ -709,64 +733,7 @@ async fn cmd_forward(args: &[String]) -> Result<u8, Box<dyn std::error::Error + 
     }
 
     fn is_safe_peer_url(raw: &str) -> bool {
-        let Ok(parsed) = reqwest::Url::parse(raw.trim()) else {
-            return false;
-        };
-        if !matches!(parsed.scheme(), "http" | "https") {
-            return false;
-        }
-        if !parsed.username().is_empty()
-            || parsed.password().is_some()
-            || parsed.query().is_some()
-            || parsed.fragment().is_some()
-        {
-            return false;
-        }
-        let Some(host) = parsed.host_str() else {
-            return false;
-        };
-        let host_lc = host.to_ascii_lowercase();
-        if matches!(
-            host_lc.as_str(),
-            "169.254.169.254"
-                | "metadata.google.internal"
-                | "metadata"
-                | "100.100.100.200"
-                | "fd00:ec2::254"
-                | "[fd00:ec2::254]"
-        ) {
-            return false;
-        }
-        if let Ok(ip) = host
-            .trim_matches(|c| c == '[' || c == ']')
-            .parse::<std::net::IpAddr>()
-        {
-            match ip {
-                std::net::IpAddr::V4(v4) if v4.is_link_local() => return false,
-                std::net::IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) == 0xfe80 => return false,
-                _ => {}
-            }
-        }
-        if let Ok(allow) = std::env::var("LITEBUCKET_ALLOWED_PEERS") {
-            let entries: Vec<&str> = allow
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect();
-            if !entries.is_empty() {
-                let host_port = match parsed.port() {
-                    Some(p) => format!("{host_lc}:{p}"),
-                    None => host_lc.clone(),
-                };
-                if !entries.iter().any(|e| {
-                    let elc = e.to_ascii_lowercase();
-                    elc == host_lc || elc == host_port
-                }) {
-                    return false;
-                }
-            }
-        }
-        true
+        litebucket_vfs::validate_peer_url(raw).is_ok()
     }
 
     async fn handle(State(st): State<FwdState>, req: Request<Body>) -> Response<Body> {

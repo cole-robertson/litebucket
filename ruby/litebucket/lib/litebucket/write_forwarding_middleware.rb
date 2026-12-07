@@ -89,7 +89,7 @@ module LiteBucket
               caught = LiteBucket.catch_up_prefix!(target_prefix)
               if ryw_cookie_enabled?
                 mark = [upstream_txid.to_i, caught.to_i].max
-                append_txid_cookie(headers, mark, target_prefix) if mark > 0
+                append_txid_cookie(headers, mark, target_prefix, secure: https_request?(env)) if mark > 0
               end
             end
             return [status, headers, body]
@@ -117,7 +117,7 @@ module LiteBucket
           eff = LiteBucket.effective_txid(target_prefix)
           if eff && eff > 0
             headers = headers.dup
-            append_txid_cookie(headers, eff, target_prefix)
+            append_txid_cookie(headers, eff, target_prefix, secure: https_request?(env))
           end
         end
       end
@@ -180,7 +180,13 @@ module LiteBucket
       prefix.match?(/\A[A-Za-z0-9._\/-]+\z/)
     end
 
-    def sign_txid_cookie(txid, prefix)
+    def https_request?(env)
+      env["rack.url_scheme"].to_s.downcase == "https" ||
+        env["HTTPS"].to_s.downcase == "on" ||
+        env["HTTP_X_FORWARDED_PROTO"].to_s.split(",").first.to_s.strip.downcase == "https"
+    end
+
+    def sign_txid_cookie(txid, prefix, secure: false)
       secret = forward_secret_value
       clean_p = prefix ? prefix.to_s.gsub(%r{\A/+|/+\z}, "") : nil
       clean_p = nil unless safe_cookie_prefix?(clean_p)
@@ -191,7 +197,8 @@ module LiteBucket
             else
               payload
             end
-      "_lb_txid=#{val}; Path=/; Max-Age=10; HttpOnly; SameSite=Lax"
+      cookie = "_lb_txid=#{val}; Path=/; Max-Age=10; HttpOnly; SameSite=Lax"
+      secure ? "#{cookie}; Secure" : cookie
     end
 
     def parse_txid_cookie(cookie_header)
@@ -230,10 +237,10 @@ module LiteBucket
       nil
     end
 
-    def append_txid_cookie(headers, txid, prefix)
+    def append_txid_cookie(headers, txid, prefix, secure: false)
       return if txid.nil? || txid <= 0
 
-      cookie_str = sign_txid_cookie(txid, prefix)
+      cookie_str = sign_txid_cookie(txid, prefix, secure: secure)
       existing_key = headers.keys.find { |k| k.to_s.downcase == "set-cookie" } || "set-cookie"
       existing = headers[existing_key]
       headers[existing_key] = if existing.nil?
@@ -281,25 +288,79 @@ module LiteBucket
       end
     end
 
+    def blocked_ipv4?(ip)
+      IPAddr.new("169.254.0.0/16").include?(ip) ||
+        ip == IPAddr.new("100.100.100.200") ||
+        ip == IPAddr.new("0.0.0.0") ||
+        IPAddr.new("224.0.0.0/4").include?(ip) ||
+        ip == IPAddr.new("255.255.255.255")
+    end
+
     def validate_peer_base_url(raw_url)
-      uri = URI.parse(raw_url.to_s.strip)
+      str = raw_url.to_s.strip
+      raise ArgumentError, "invalid peer URL" if str.empty? || str.match?(/[\x00-\x1f\s\\]/)
+
+      uri = URI.parse(str)
       unless %w[http https].include?(uri.scheme) && uri.host && !uri.host.empty?
         raise ArgumentError, "invalid peer scheme or host"
       end
       raise ArgumentError, "peer URL must not contain credentials" if uri.userinfo
+      if !uri.path.nil? && !uri.path.empty? && uri.path != "/"
+        raise ArgumentError, "peer URL must not contain a non-empty path"
+      end
+      raise ArgumentError, "peer URL must not contain query or fragment" if uri.query || uri.fragment
 
-      host_down = uri.host.downcase.delete_prefix("[").delete_suffix("]")
-      raise ArgumentError, "blocked metadata peer host" if METADATA_HOSTS.include?(host_down)
+      host_down = uri.host.downcase.delete_prefix("[").delete_suffix("]").sub(/\.+\z/, "")
+      if METADATA_HOSTS.include?(host_down) ||
+         %w[metadata.goog instance-data 100.100.100.200 fd00:ec2::254].include?(host_down)
+        raise ArgumentError, "blocked metadata peer host"
+      end
 
+      is_ip = false
       begin
         ip = IPAddr.new(host_down)
-        # Reject AWS/GCP/Azure link-local metadata range 169.254.0.0/16 and unspecified 0.0.0.0/::.
-        if IPAddr.new("169.254.0.0/16").include?(ip) || ip == IPAddr.new("0.0.0.0") || ip == IPAddr.new("::")
-          raise ArgumentError, "blocked link-local or unspecified peer IP"
+        is_ip = true
+        if ip.ipv4?
+          raise ArgumentError, "blocked peer IPv4 address" if blocked_ipv4?(ip)
+        elsif ip.ipv6?
+          if ip == IPAddr.new("::") ||
+             IPAddr.new("fe80::/10").include?(ip) ||
+             IPAddr.new("ff00::/8").include?(ip) ||
+             ip == IPAddr.new("fd00:ec2::254")
+            raise ArgumentError, "blocked peer IPv6 address"
+          end
+          if (ip.ipv4_mapped? || ip.ipv4_compat?) && blocked_ipv4?(ip.native)
+            raise ArgumentError, "blocked IPv4-mapped IPv6 peer address"
+          end
         end
       rescue IPAddr::InvalidAddressError
-        # Hostname (already checked against METADATA_HOSTS above)
+        # Reject obfuscated numeric IPv4 literals (decimal/octal/hex/short dotted).
+        last_label = host_down.split(".").last.to_s
+        if last_label.match?(/\A[0-9]+\z/) || last_label.match?(/\A0x[0-9a-f]+\z/)
+          raise ArgumentError, "blocked numeric/obfuscated IP peer host"
+        end
       end
+
+      allow_env = ENV["LITEBUCKET_ALLOWED_PEERS"].to_s.strip
+      unless allow_env.empty?
+        allowed = allow_env.split(",").map { |e| e.strip.sub(%r{/\z}, "").downcase }.reject(&:empty?)
+        unless allowed.empty?
+          formatted_host = is_ip && host_down.include?(":") ? "[#{host_down}]" : host_down
+          explicit_port = uri.port && !((uri.scheme == "http" && uri.port == 80) || (uri.scheme == "https" && uri.port == 443))
+          origin = explicit_port ? "#{uri.scheme}://#{formatted_host}:#{uri.port}" : "#{uri.scheme}://#{formatted_host}"
+          candidates = [
+            host_down,
+            formatted_host,
+            "#{formatted_host}:#{uri.port}",
+            "#{host_down}:#{uri.port}",
+            origin
+          ]
+          unless candidates.any? { |c| allowed.include?(c) }
+            raise ArgumentError, "peer URL host is not in LITEBUCKET_ALLOWED_PEERS"
+          end
+        end
+      end
+
       uri
     end
 
@@ -427,15 +488,23 @@ module LiteBucket
 
       upstream_txid = nil
       headers = {}
-      res.each_header do |k, v|
+      res.each_capitalized_name do |k|
         lower = k.downcase
+        vals = res.get_fields(k)
+        next if vals.nil? || vals.empty?
+
         if lower == "x-litebucket-txid"
+          v = vals.last
           upstream_txid = v.to_i if v.to_s.match?(/\A[0-9]+\z/)
           next
         end
         next if HOP_BY_HOP_HEADERS.include?(lower)
 
-        headers[k] = v
+        if lower == "set-cookie"
+          headers[lower] = vals.length == 1 ? vals.first : vals
+        else
+          headers[lower] = vals.join(", ")
+        end
       end
       # Signal forwarding occurred without leaking internal peer pod IP/URL to public clients.
       headers["x-litebucket-forwarded"] = "1"

@@ -194,7 +194,7 @@ impl EncryptionKey {
     /// Parse a 32-byte key from:
     /// - 64-char hex string (with optional `0x` or `hex:` prefix),
     /// - standard/URL-safe base64 (44 chars, optional `base64:` prefix), or
-    /// - passphrase prefixed with `pass:` (stretched via SHA-256).
+    /// - passphrase prefixed with `pass:` (stretched via PBKDF2-HMAC-SHA256, 600,000 iterations).
     pub fn parse(raw: &str) -> Result<Self, String> {
         let s = raw.trim();
         if s.is_empty() {
@@ -203,8 +203,8 @@ impl EncryptionKey {
         if let Some(pass) = s.strip_prefix("pass:") {
             let derived = pbkdf2_hmac_sha256_32(
                 pass.as_bytes(),
-                b"litebucket-passphrase-v1",
-                100_000,
+                b"litebucket-passphrase-v2",
+                600_000,
             );
             return Ok(Self::from_bytes(derived));
         }
@@ -213,21 +213,31 @@ impl EncryptionKey {
             .or_else(|| s.strip_prefix("0x"))
             .unwrap_or(s);
         if hex_candidate.len() == 64 && hex_candidate.bytes().all(|b| b.is_ascii_hexdigit()) {
-            let decoded = hex::decode(hex_candidate).map_err(|e| format!("invalid hex key: {e}"))?;
+            let mut decoded =
+                hex::decode(hex_candidate).map_err(|e| format!("invalid hex key: {e}"))?;
             let mut out = [0u8; 32];
             out.copy_from_slice(&decoded);
+            for b in &mut decoded {
+                unsafe { std::ptr::write_volatile(b, 0) };
+            }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
             return Ok(Self::from_bytes(out));
         }
         let b64_candidate = s.strip_prefix("base64:").unwrap_or(s);
-        if let Ok(decoded) = base64::engine::general_purpose::STANDARD
+        if let Ok(mut decoded) = base64::engine::general_purpose::STANDARD
             .decode(b64_candidate)
             .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(b64_candidate))
             .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(b64_candidate))
-            && decoded.len() == 32 {
-                let mut out = [0u8; 32];
-                out.copy_from_slice(&decoded);
-                return Ok(Self::from_bytes(out));
+            && decoded.len() == 32
+        {
+            let mut out = [0u8; 32];
+            out.copy_from_slice(&decoded);
+            for b in &mut decoded {
+                unsafe { std::ptr::write_volatile(b, 0) };
             }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+            return Ok(Self::from_bytes(out));
+        }
         Err("LITEBUCKET_ENCRYPTION_KEY must be 64-char hex, 32-byte base64, or `pass:<secret>`".into())
     }
 
@@ -252,24 +262,33 @@ impl EncryptionKey {
         Ok(Some(key))
     }
 
-    fn build_aad(txid: u64, pgno: u32, page_size: u32, is_snapshot: bool) -> [u8; 17] {
-        let mut aad = [0u8; 17];
-        aad[0..8].copy_from_slice(&txid.to_be_bytes());
-        aad[8..12].copy_from_slice(&pgno.to_be_bytes());
-        aad[12..16].copy_from_slice(&page_size.to_be_bytes());
-        aad[16] = u8::from(is_snapshot);
+    fn build_aad(
+        min_txid: u64,
+        max_txid: u64,
+        pgno: u32,
+        page_size: u32,
+        is_snapshot: bool,
+    ) -> [u8; 29] {
+        let mut aad = [0u8; 29];
+        aad[0..4].copy_from_slice(b"LTX2");
+        aad[4..12].copy_from_slice(&min_txid.to_be_bytes());
+        aad[12..20].copy_from_slice(&max_txid.to_be_bytes());
+        aad[20..24].copy_from_slice(&pgno.to_be_bytes());
+        aad[24..28].copy_from_slice(&page_size.to_be_bytes());
+        aad[28] = u8::from(is_snapshot);
         aad
     }
 
     pub fn encrypt_page(
         &self,
-        txid: u64,
+        min_txid: u64,
+        max_txid: u64,
         pgno: u32,
         is_snapshot: bool,
         plaintext: &[u8],
     ) -> Result<Vec<u8>, String> {
         let mut out = Vec::with_capacity(plaintext.len() + AES_GCM_OVERHEAD);
-        self.encrypt_page_into(txid, pgno, is_snapshot, plaintext, &mut out)?;
+        self.encrypt_page_into(min_txid, max_txid, pgno, is_snapshot, plaintext, &mut out)?;
         Ok(out)
     }
 
@@ -277,13 +296,14 @@ impl EncryptionKey {
     /// Format appended: `nonce[12] || ciphertext[plaintext.len()] || tag[16]`.
     pub fn encrypt_page_into(
         &self,
-        txid: u64,
+        min_txid: u64,
+        max_txid: u64,
         pgno: u32,
         is_snapshot: bool,
         plaintext: &[u8],
         out: &mut Vec<u8>,
     ) -> Result<(), String> {
-        let aad = Self::build_aad(txid, pgno, plaintext.len() as u32, is_snapshot);
+        let aad = Self::build_aad(min_txid, max_txid, pgno, plaintext.len() as u32, is_snapshot);
         let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
         out.extend_from_slice(nonce.as_slice());
         let start = out.len();
@@ -298,7 +318,8 @@ impl EncryptionKey {
 
     pub fn decrypt_page(
         &self,
-        txid: u64,
+        min_txid: u64,
+        max_txid: u64,
         pgno: u32,
         page_size: u32,
         is_snapshot: bool,
@@ -307,11 +328,11 @@ impl EncryptionKey {
         let expected_len = (page_size as usize) + AES_GCM_OVERHEAD;
         if ciphertext_with_nonce_and_tag.len() != expected_len {
             return Err(format!(
-                "AES-256-GCM page length mismatch (txid={txid}, pgno={pgno}): expected {expected_len}, got {}",
+                "AES-256-GCM page length mismatch (txid={min_txid}..={max_txid}, pgno={pgno}): expected {expected_len}, got {}",
                 ciphertext_with_nonce_and_tag.len()
             ));
         }
-        let aad = Self::build_aad(txid, pgno, page_size, is_snapshot);
+        let aad = Self::build_aad(min_txid, max_txid, pgno, page_size, is_snapshot);
         let nonce = Nonce::from_slice(&ciphertext_with_nonce_and_tag[..AES_GCM_NONCE_LEN]);
         let msg = &ciphertext_with_nonce_and_tag[AES_GCM_NONCE_LEN..];
         let payload = Payload { msg, aad: &aad };
@@ -319,11 +340,12 @@ impl EncryptionKey {
             return Ok(pt);
         }
         if let Some(ref prev) = self.previous_cipher
-            && let Ok(pt) = prev.decrypt(nonce, Payload { msg, aad: &aad }) {
-                return Ok(pt);
-            }
+            && let Ok(pt) = prev.decrypt(nonce, Payload { msg, aad: &aad })
+        {
+            return Ok(pt);
+        }
         Err(format!(
-            "AES-256-GCM page decryption/authentication failed (txid={txid}, pgno={pgno}) — wrong key or tampered object"
+            "AES-256-GCM page decryption/authentication failed (txid={min_txid}..={max_txid}, pgno={pgno}) — wrong key or tampered object"
         ))
     }
 
@@ -377,30 +399,31 @@ mod tests {
         )
         .unwrap();
         let plain = vec![0x42u8; 4096];
-        let mut ct = key.encrypt_page(7, 1, false, &plain).unwrap();
-        let ct2 = key.encrypt_page(7, 1, false, &plain).unwrap();
+        let mut ct = key.encrypt_page(7, 7, 1, false, &plain).unwrap();
+        let ct2 = key.encrypt_page(7, 7, 1, false, &plain).unwrap();
         assert_eq!(ct.len(), 4096 + AES_GCM_OVERHEAD);
         assert_ne!(&ct[AES_GCM_NONCE_LEN..AES_GCM_NONCE_LEN + 4096], &plain[..]);
         // Random CSPRNG nonce: encrypting identical (txid, pgno, plaintext) twice produces distinct nonces & ciphertexts!
         assert_ne!(&ct[..AES_GCM_NONCE_LEN], &ct2[..AES_GCM_NONCE_LEN]);
         assert_ne!(ct, ct2);
-        assert_eq!(key.decrypt_page(7, 1, 4096, false, &ct2).unwrap(), plain);
+        assert_eq!(key.decrypt_page(7, 7, 1, 4096, false, &ct2).unwrap(), plain);
 
-        let dec = key.decrypt_page(7, 1, 4096, false, &ct).unwrap();
+        let dec = key.decrypt_page(7, 7, 1, 4096, false, &ct).unwrap();
         assert_eq!(dec, plain);
 
-        // Wrong page number / txid / snapshot flag must fail AAD/nonce authentication
-        assert!(key.decrypt_page(7, 2, 4096, false, &ct).is_err());
-        assert!(key.decrypt_page(8, 1, 4096, false, &ct).is_err());
-        assert!(key.decrypt_page(7, 1, 4096, true, &ct).is_err());
+        // Wrong page number / min_txid / max_txid / snapshot flag must fail AAD authentication
+        assert!(key.decrypt_page(7, 7, 2, 4096, false, &ct).is_err());
+        assert!(key.decrypt_page(2, 7, 1, 4096, false, &ct).is_err()); // blocks L0 <-> L1/L2 transplant!
+        assert!(key.decrypt_page(7, 8, 1, 4096, false, &ct).is_err());
+        assert!(key.decrypt_page(7, 7, 1, 4096, true, &ct).is_err());
 
         // Wrong key must fail
         let bad = EncryptionKey::parse("pass:wrong-secret").unwrap();
-        assert!(bad.decrypt_page(7, 1, 4096, false, &ct).is_err());
+        assert!(bad.decrypt_page(7, 7, 1, 4096, false, &ct).is_err());
 
         // Single-bit ciphertext tamper must fail
         ct[123] ^= 0x01;
-        assert!(key.decrypt_page(7, 1, 4096, false, &ct).is_err());
+        assert!(key.decrypt_page(7, 7, 1, 4096, false, &ct).is_err());
     }
 
     #[test]
@@ -418,18 +441,18 @@ mod tests {
         let globex_v1 = master_v1.derive_for_tenant("globex").unwrap();
 
         let plain = vec![0x7au8; 4096];
-        let ct_acme = acme_v1.encrypt_page(1, 1, false, &plain).unwrap();
+        let ct_acme = acme_v1.encrypt_page(1, 1, 1, false, &plain).unwrap();
 
         // Tenant acme decrypts its own page
-        assert_eq!(acme_v1.decrypt_page(1, 1, 4096, false, &ct_acme).unwrap(), plain);
+        assert_eq!(acme_v1.decrypt_page(1, 1, 1, 4096, false, &ct_acme).unwrap(), plain);
         // Tenant globex AND raw master key CANNOT decrypt tenant acme's ciphertext!
-        assert!(globex_v1.decrypt_page(1, 1, 4096, false, &ct_acme).is_err());
-        assert!(master_v1.decrypt_page(1, 1, 4096, false, &ct_acme).is_err());
+        assert!(globex_v1.decrypt_page(1, 1, 1, 4096, false, &ct_acme).is_err());
+        assert!(master_v1.decrypt_page(1, 1, 1, 4096, false, &ct_acme).is_err());
 
         // Zero-downtime master rotation derives BOTH v2 and previous v1 per tenant!
         let dual_master = master_v2.clone().with_previous(master_v1);
         let acme_dual = dual_master.derive_for_tenant("acme").unwrap();
-        assert_eq!(acme_dual.decrypt_page(1, 1, 4096, false, &ct_acme).unwrap(), plain);
+        assert_eq!(acme_dual.decrypt_page(1, 1, 1, 4096, false, &ct_acme).unwrap(), plain);
 
         // Strict tenant-ID sanitization blocks path traversal & weird chars
         assert_eq!(sanitize_tenant_id("Acme_01-beta").unwrap(), "acme_01-beta");

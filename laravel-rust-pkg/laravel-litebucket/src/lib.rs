@@ -286,7 +286,12 @@ pub fn s3_discover_tenants(
     root_prefix: impl Into<String>,
 ) -> impl Fn() -> laravel::Result<Vec<String>> + Send + Sync + 'static {
     let raw = root_prefix.into();
-    let root = format!("{}/", raw.trim_matches('/'));
+    let trimmed = raw.trim_matches('/');
+    let root = if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!("{trimmed}/")
+    };
     move || {
         let search = root.clone();
         run_blocking_s3(move |store| {
@@ -465,62 +470,8 @@ fn forward_http_client() -> &'static reqwest::Client {
 }
 
 fn validate_peer_base_url(raw: &str) -> Result<reqwest::Url, &'static str> {
-    let parsed = reqwest::Url::parse(raw.trim()).map_err(|_| "invalid peer URL")?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err("peer URL must use http or https scheme");
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err("peer URL must not contain userinfo");
-    }
-    if parsed.query().is_some() || parsed.fragment().is_some() {
-        return Err("peer URL must not contain query or fragment");
-    }
-    let host = parsed.host_str().ok_or("peer URL missing host")?;
-    let host_lc = host.to_ascii_lowercase();
-    if host_lc == "169.254.169.254"
-        || host_lc == "metadata.google.internal"
-        || host_lc == "metadata"
-        || host_lc == "100.100.100.200"
-        || host_lc == "[fd00:ec2::254]"
-        || host_lc == "fd00:ec2::254"
-    {
-        return Err("peer URL targets blocked metadata host");
-    }
-    if let Ok(ip) = host
-        .trim_matches(|c| c == '[' || c == ']')
-        .parse::<std::net::IpAddr>()
-    {
-        match ip {
-            std::net::IpAddr::V4(v4) if v4.is_link_local() => {
-                return Err("peer URL targets link-local address");
-            }
-            std::net::IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) == 0xfe80 => {
-                return Err("peer URL targets link-local address");
-            }
-            _ => {}
-        }
-    }
-    if let Ok(allow) = std::env::var("LITEBUCKET_ALLOWED_PEERS") {
-        let entries: Vec<&str> = allow
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        if !entries.is_empty() {
-            let host_port = match parsed.port() {
-                Some(p) => format!("{host_lc}:{p}"),
-                None => host_lc.clone(),
-            };
-            let matched = entries.iter().any(|e| {
-                let e_lc = e.to_ascii_lowercase();
-                e_lc == host_lc || e_lc == host_port
-            });
-            if !matched {
-                return Err("peer URL host is not in LITEBUCKET_ALLOWED_PEERS");
-            }
-        }
-    }
-    Ok(parsed)
+    let origin = litebucket_vfs::validate_peer_url(raw)?;
+    reqwest::Url::parse(&origin).map_err(|_| "invalid peer URL")
 }
 
 fn forward_loop_token() -> Option<String> {
@@ -534,15 +485,11 @@ fn forward_loop_token() -> Option<String> {
         if let Ok(v) = std::env::var(key) {
             let trimmed = v.trim();
             if !trimmed.is_empty() {
-                use std::collections::hash_map::DefaultHasher;
-                use std::hash::{Hash, Hasher};
-                let mut h1 = DefaultHasher::new();
-                "litebucket-fwd-v1".hash(&mut h1);
-                trimmed.hash(&mut h1);
-                let mut h2 = DefaultHasher::new();
-                trimmed.hash(&mut h2);
-                "litebucket-fwd-v1-salt".hash(&mut h2);
-                return Some(format!("{:016x}{:016x}", h1.finish(), h2.finish()));
+                let mac = litebucket_cas::sigv4::hmac_sha256_hex(
+                    trimmed.as_bytes(),
+                    b"litebucket-write-forward-v1",
+                );
+                return Some(mac[..32].to_string());
             }
         }
     }
@@ -563,14 +510,12 @@ fn is_safe_cookie_prefix(p: &str) -> bool {
 }
 
 fn txid_cookie_sig(secret: &str, txid: u64, prefix: Option<&str>) -> String {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut h = DefaultHasher::new();
-    "litebucket-txid-cookie-v1".hash(&mut h);
-    secret.hash(&mut h);
-    txid.hash(&mut h);
-    prefix.unwrap_or("").hash(&mut h);
-    format!("{:016x}", h.finish())
+    let msg = match prefix {
+        Some(p) if !p.is_empty() => format!("lb-txid-v1:{txid}@{p}"),
+        _ => format!("lb-txid-v1:{txid}"),
+    };
+    let mac = litebucket_cas::sigv4::hmac_sha256_hex(secret.as_bytes(), msg.as_bytes());
+    mac[..32].to_string()
 }
 
 fn build_txid_set_cookie(txid: u64, prefix: Option<&str>, secret: Option<&str>) -> String {
@@ -905,6 +850,52 @@ pub async fn forward_to_write_owner(
 /// - `POST` / `PUT` / `PATCH` / `DELETE` check `write_owner_addr_for(prefix)` (~50 ns in-memory)
 ///   and transparently forward to the peer holding `write_lock.json` over private LAN with
 ///   `X-LiteBucket-Forwarded: 1` loop protection.
+#[cfg(feature = "tenanted")]
+fn percent_decode_simple(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(feature = "tenanted")]
+fn extract_prefix_from_sqlite_url(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("sqlite://")
+        .or_else(|| url.strip_prefix("sqlite:"))
+        .or_else(|| url.strip_prefix("file:"))
+        .unwrap_or(url);
+    let before_query = rest.split('?').next().unwrap_or(rest);
+    let mut parts = before_query.split(';');
+    let base_path = parts.next().unwrap_or("");
+    for seg in parts {
+        if let Some(val) = seg.strip_prefix("prefix=") {
+            let decoded = percent_decode_simple(val);
+            let clean = decoded.trim_matches('/');
+            if !clean.is_empty() {
+                return Some(clean.to_string());
+            }
+        }
+    }
+    let clean = base_path.trim_matches('/');
+    (!clean.is_empty()).then(|| clean.to_string())
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct WriteForwardingMiddleware {
     prefix: Option<String>,
@@ -932,21 +923,39 @@ impl laravel::http::Middleware for WriteForwardingMiddleware {
             laravel::http::Method::GET | laravel::http::Method::HEAD
         );
         let is_forwarded_in = is_valid_forwarded_header(request.header("x-litebucket-forwarded"));
-        let active_prefix_owned: Option<String> = if self.prefix.is_some() {
-            self.prefix.clone()
+        let active_prefix_owned: Option<String> = if let Some(ref p) = self.prefix {
+            #[cfg(feature = "tenanted")]
+            {
+                if p.contains("{tenant}") {
+                    laravel_tenanted::current()
+                        .and_then(|raw| sanitize_tenant_id(&raw).ok())
+                        .map(|tid| p.replace("{tenant}", &tid))
+                } else {
+                    Some(p.clone())
+                }
+            }
+            #[cfg(not(feature = "tenanted"))]
+            {
+                Some(p.clone())
+            }
         } else {
             #[cfg(feature = "tenanted")]
             {
-                laravel_tenanted::current().and_then(|tid| {
-                    let needle = format!("/{tid}/");
-                    all_open_dbs_stats()
-                        .into_iter()
-                        .find(|s| {
-                            s.prefix.contains(&needle) || s.prefix.ends_with(&format!("/{tid}"))
-                        })
-                        .map(|s| s.prefix)
-                        .or_else(|| Some(format!("tenants/{tid}/main")))
-                })
+                if let Some(tid) = laravel_tenanted::current()
+                    .and_then(|raw| sanitize_tenant_id(&raw).ok())
+                {
+                    let from_mgr = match laravel_tenanted::manager().await {
+                        Ok(mgr) => mgr
+                            .config
+                            .render_url(&tid)
+                            .ok()
+                            .and_then(|url| extract_prefix_from_sqlite_url(&url)),
+                        Err(_) => None,
+                    };
+                    Some(from_mgr.unwrap_or_else(|| format!("tenants/{tid}/main")))
+                } else {
+                    None
+                }
             }
             #[cfg(not(feature = "tenanted"))]
             {
@@ -2796,5 +2805,58 @@ mod tests {
         );
         assert_eq!(parse_txid_cookie(pair2, Some("wrong-secret")), None);
         assert_eq!(parse_txid_cookie("_lb_txid=0", None), None);
+    }
+
+    #[test]
+    fn security_hmac_sha256_and_ssrf_bypasses_blocked() {
+        // Verify txid_cookie_sig uses real cryptographic HMAC-SHA256 (32 hex chars = 128-bit tag),
+        // matching litebucket_cas::sigv4::hmac_sha256_hex deterministically.
+        let sig = txid_cookie_sig("my-secret", 42, Some("tenants/acme/main"));
+        let expected = litebucket_cas::sigv4::hmac_sha256_hex(
+            b"my-secret",
+            b"lb-txid-v1:42@tenants/acme/main",
+        );
+        assert_eq!(sig, &expected[..32]);
+
+        // Verify SSRF bypass vectors are all rejected
+        for bad in [
+            "http://[::ffff:169.254.169.254]",
+            "http://[::ffff:100.100.100.200]",
+            "http://[::ffff:0.0.0.0]",
+            "http://0.0.0.0:8080",
+            "http://[::]:8080",
+            "http://[fd00:0ec2::254]",
+            "http://[fd00:ec2:0:0:0:0:0:254]",
+            "http://[fe80::1]:8080",
+            "http://metadata.goog",
+            "http://2852039166",
+            "http://0xa9fea9fe",
+            "http://0251.0376.0251.0376",
+            "http://10.0.1.10:8080/admin",
+            "http://user:pass@10.0.1.10:8080",
+        ] {
+            assert!(
+                validate_peer_base_url(bad).is_err(),
+                "expected SSRF URL to be rejected: {bad}"
+            );
+        }
+        assert!(validate_peer_base_url("http://10.0.1.10:8080").is_ok());
+
+        // Verify exact prefix extraction avoids tenant slug `main` colliding with `tenants/victim/main`
+        #[cfg(feature = "tenanted")]
+        {
+            let url = tenanted_database_url("tenants/{tenant}/main")
+                .replace("{tenant}", "main");
+            assert_eq!(
+                extract_prefix_from_sqlite_url(&url).as_deref(),
+                Some("tenants/main/main")
+            );
+            let custom = tenanted_database_url("{tenant}/main")
+                .replace("{tenant}", "acme");
+            assert_eq!(
+                extract_prefix_from_sqlite_url(&custom).as_deref(),
+                Some("acme/main")
+            );
+        }
     }
 }

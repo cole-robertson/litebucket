@@ -480,4 +480,71 @@ class LiteBucketTest < Minitest::Test
       LiteBucket.define_singleton_method(:catch_up_to_txid!, orig_catch)
     end
   end
+
+  def test_security_ssrf_bypasses_and_allowed_peers_blocked
+    app = ->(_env) { [200, { "content-type" => "text/plain" }, ["ok"]] }
+    mw = LiteBucket::WriteForwardingMiddleware.new(app, owner_resolver: -> { nil })
+
+    blocked_urls = [
+      "http://169.254.169.254",
+      "http://100.100.100.200",
+      "http://0.0.0.0:8080",
+      "http://[::]:8080",
+      "http://[::ffff:169.254.169.254]",
+      "http://[::ffff:100.100.100.200]",
+      "http://[::ffff:0.0.0.0]",
+      "http://[fe80::1]:8080",
+      "http://[fd00:0ec2::254]",
+      "http://[fd00:ec2:0:0:0:0:0:254]",
+      "http://metadata.goog",
+      "http://metadata.google.internal",
+      "http://2852039166",
+      "http://0xa9fea9fe",
+      "http://0251.0376.0251.0376",
+      "http://10.0.1.10:3000/admin",
+      "http://10.0.1.10:3000/?evil=1",
+      "http://user:pass@10.0.1.10:3000",
+      "file:///etc/passwd"
+    ]
+    blocked_urls.each do |u|
+      assert_raises(ArgumentError, "expected SSRF URL to be blocked: #{u}") do
+        mw.send(:validate_peer_base_url, u)
+      end
+    end
+
+    saved_allow = ENV["LITEBUCKET_ALLOWED_PEERS"]
+    begin
+      ENV["LITEBUCKET_ALLOWED_PEERS"] = "10.0.1.10:3000,peer-a.internal"
+      assert_equal "10.0.1.10", mw.send(:validate_peer_base_url, "http://10.0.1.10:3000").host
+      assert_equal "peer-a.internal", mw.send(:validate_peer_base_url, "https://peer-a.internal").host
+      assert_raises(ArgumentError, "non-allowlisted peer must be blocked") do
+        mw.send(:validate_peer_base_url, "http://10.0.1.99:3000")
+      end
+    ensure
+      saved_allow.nil? ? ENV.delete("LITEBUCKET_ALLOWED_PEERS") : ENV["LITEBUCKET_ALLOWED_PEERS"] = saved_allow
+    end
+  end
+
+  def test_security_txid_cookie_sets_secure_on_https
+    saved_adv = ENV["LITEBUCKET_ADVERTISE_ADDR"]
+    saved_sec = ENV["LITEBUCKET_FORWARD_SECRET"]
+    orig_eff = LiteBucket.method(:effective_txid)
+    begin
+      ENV["LITEBUCKET_ADVERTISE_ADDR"] = "http://10.0.1.10:3000"
+      ENV["LITEBUCKET_FORWARD_SECRET"] = "cluster-hmac-secret"
+      LiteBucket.define_singleton_method(:effective_txid) { |_p = nil| 7 }
+      app = ->(_env) { [201, { "content-type" => "text/plain" }, ["ok"]] }
+      mw = LiteBucket::WriteForwardingMiddleware.new(app, owner_resolver: -> { nil })
+
+      _st, hdrs, _b = mw.call("REQUEST_METHOD" => "POST", "PATH_INFO" => "/items", "rack.url_scheme" => "https")
+      assert_includes hdrs["set-cookie"], "; Secure"
+
+      _st2, hdrs2, _b2 = mw.call("REQUEST_METHOD" => "POST", "PATH_INFO" => "/items", "HTTP_X_FORWARDED_PROTO" => "https")
+      assert_includes hdrs2["set-cookie"], "; Secure"
+    ensure
+      saved_adv.nil? ? ENV.delete("LITEBUCKET_ADVERTISE_ADDR") : ENV["LITEBUCKET_ADVERTISE_ADDR"] = saved_adv
+      saved_sec.nil? ? ENV.delete("LITEBUCKET_FORWARD_SECRET") : ENV["LITEBUCKET_FORWARD_SECRET"] = saved_sec
+      LiteBucket.define_singleton_method(:effective_txid, orig_eff)
+    end
+  end
 end

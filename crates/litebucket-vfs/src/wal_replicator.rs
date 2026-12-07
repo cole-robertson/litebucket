@@ -918,7 +918,7 @@ impl WalReplicator {
                     LTX_FLAG_SNAPSHOT,
                     page_size as u32,
                     commit_pages,
-                    target_txid,
+                    1,
                     target_txid,
                     now_ms,
                     &entries,
@@ -967,9 +967,23 @@ impl WalReplicator {
             self.store
                 .put_if_none_match(&ltx_key, ltx_bytes)
                 .map_err(map_put_err)?;
-            let _ = self
-                .store
-                .put_object(&format!("{pfx}manifest.json"), manifest_json);
+            // Monotonic CAS update on `manifest.json` so a delayed upload can never regress
+            // a newer manifest written by a peer or compactor.
+            let mkey = format!("{pfx}manifest.json");
+            match self.store.get_object(&mkey) {
+                Ok(existing) => {
+                    let cur_txid = serde_json::from_slice::<SnapshotManifest>(&existing.body)
+                        .map(|m| m.snapshot_txid)
+                        .unwrap_or(0);
+                    if target_txid > cur_txid {
+                        let _ = self.store.put_if_match(&mkey, manifest_json, &existing.etag);
+                    }
+                }
+                Err(S3Error::NotFound(_)) => {
+                    let _ = self.store.put_if_none_match(&mkey, manifest_json);
+                }
+                Err(_) => {}
+            }
             total_uploaded
         };
 
@@ -1034,15 +1048,29 @@ impl VolumeLock {
         {
             std::fs::create_dir_all(parent)?;
         }
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)?;
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = opts.open(&path)?;
 
         #[cfg(unix)]
         {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let meta = file.metadata()?;
+            let euid = unsafe { libc::geteuid() };
+            if !meta.is_file() || meta.uid() != euid {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "volume lock file must be a regular file owned by the current user",
+                ));
+            }
+            if (meta.mode() & 0o077) != 0 {
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
             use std::os::unix::io::AsRawFd;
             let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
             if rc != 0 {
@@ -1156,12 +1184,24 @@ pub fn discover_tenant_dbs(tenants_dir: &Path) -> Vec<(String, PathBuf)> {
     let Ok(entries) = std::fs::read_dir(tenants_dir) else {
         return found;
     };
+    let is_regular_non_symlink_file = |p: &Path| -> bool {
+        std::fs::symlink_metadata(p)
+            .map(|m| !m.file_type().is_symlink() && m.is_file())
+            .unwrap_or(false)
+    };
     for entry in entries.flatten() {
         let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            // Never follow symlinks inside `--tenants-dir` (prevents arbitrary host file exfiltration).
+            continue;
+        }
         let Some(name) = entry.file_name().to_str().map(|s| s.to_string()) else {
             continue;
         };
-        if path.is_dir() {
+        if meta.is_dir() {
             let Ok(tid) = sanitize_tenant_id(&name) else {
                 continue;
             };
@@ -1171,10 +1211,10 @@ pub fn discover_tenant_dbs(tenants_dir: &Path) -> Vec<(String, PathBuf)> {
                 path.join("production.sqlite3"),
                 path.join(format!("{tid}.sqlite3")),
             ];
-            if let Some(db) = candidates.into_iter().find(|p| p.is_file()) {
+            if let Some(db) = candidates.into_iter().find(|p| is_regular_non_symlink_file(p)) {
                 found.push((tid, db));
             }
-        } else if path.is_file() {
+        } else if meta.is_file() {
             let stem = name
                 .strip_suffix(".sqlite3")
                 .or_else(|| name.strip_suffix(".sqlite"))
@@ -1244,7 +1284,18 @@ impl WalReplicatorPool {
                 continue;
             }
             let key = match (&self.base_key, target.tenant_key_id.as_deref()) {
-                (Some(k), Some(tid)) => k.derive_for_tenant(tid).ok(),
+                (Some(k), Some(tid)) => match k.derive_for_tenant(tid) {
+                    Ok(dk) => Some(dk),
+                    Err(e) => {
+                        tracing::warn!(
+                            prefix = %prefix,
+                            tenant_key_id = %tid,
+                            error = %e,
+                            "skipping auto-restore: invalid tenant_key_id (refusing plaintext fallback)"
+                        );
+                        continue;
+                    }
+                },
                 (Some(k), None) => Some(k.clone()),
                 (None, _) => None,
             };
@@ -1964,6 +2015,57 @@ mod tests {
 
         drop(rep);
         drop(local);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn security_discover_tenant_dbs_and_volume_lock_reject_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = std::env::temp_dir().join(format!("lb-sec-wal-{}", uuid::Uuid::new_v4()));
+        let tenants = dir.join("tenants");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&tenants).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // Legitimate flat tenant DB
+        std::fs::write(tenants.join("legit.sqlite3"), b"SQLite format 3\0").unwrap();
+        // Outside secret file
+        let secret_file = outside.join("secret.sqlite3");
+        std::fs::write(&secret_file, b"DO-NOT-TOUCH").unwrap();
+
+        // 1. Symlinked flat file, symlinked dir, and nested symlinked main.sqlite3 must ALL be skipped!
+        symlink(&secret_file, tenants.join("evil-flat.sqlite3")).unwrap();
+        symlink(&outside, tenants.join("evil-dir")).unwrap();
+        let nested_dir = tenants.join("evil-nested");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        symlink(&secret_file, nested_dir.join("main.sqlite3")).unwrap();
+
+        let discovered = discover_tenant_dbs(&tenants);
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].0, "legit");
+
+        // 2. VolumeLock::try_acquire must refuse to follow/truncate a symlink!
+        let lock_symlink = dir.join("evil.lock");
+        symlink(&secret_file, &lock_symlink).unwrap();
+        assert!(
+            VolumeLock::try_acquire(&lock_symlink).is_err(),
+            "VolumeLock must reject symlink targets (O_NOFOLLOW)"
+        );
+        assert_eq!(
+            std::fs::read(&secret_file).unwrap(),
+            b"DO-NOT-TOUCH",
+            "symlink target must NOT be truncated!"
+        );
+
+        // 3. Regular VolumeLock must enforce 0600 permissions
+        let real_lock_path = dir.join("real.lock");
+        let lock = VolumeLock::try_acquire(&real_lock_path).unwrap().unwrap();
+        let mode = std::fs::metadata(&real_lock_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "VolumeLock file must be mode 0600");
+        drop(lock);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

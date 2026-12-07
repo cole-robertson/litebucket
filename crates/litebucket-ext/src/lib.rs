@@ -9,6 +9,10 @@ unsafe extern "C" {
 
 static REGISTERED: AtomicBool = AtomicBool::new(false);
 
+fn ffi_catch<T>(default: T, f: impl FnOnce() -> T) -> T {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(default)
+}
+
 /// Official SQLite loadable extension entrypoint for `liblitebucket.so` / `liblitebucket.dylib`.
 /// Load from any language (Ruby/Rails via `gem "litebucket"`, Python `sqlite3`, PHP `PDO_SQLite`,
 /// Node `better-sqlite3`, or `sqlite3` CLI), then open `file:<prefix>?vfs=litebucket`!
@@ -21,15 +25,20 @@ pub unsafe extern "C" fn sqlite3_litebucket_init(
     _pz_err_msg: *mut *mut c_char,
     p_api: *const c_void,
 ) -> c_int {
-    if REGISTERED.swap(true, Ordering::SeqCst) {
-        return SQLITE_OK_LOAD_PERMANENTLY;
+    if p_api.is_null() {
+        return 1; // SQLITE_ERROR
     }
-    let vfs_ptr = litebucket_vfs::alloc_raw_vfs() as *mut c_void;
-    let rc = unsafe { litebucket_c_register_vfs(p_api, vfs_ptr) };
-    if rc != SQLITE_OK_LOAD_PERMANENTLY {
-        REGISTERED.store(false, Ordering::SeqCst);
-    }
-    rc
+    ffi_catch(1, || {
+        if REGISTERED.swap(true, Ordering::SeqCst) {
+            return SQLITE_OK_LOAD_PERMANENTLY;
+        }
+        let vfs_ptr = litebucket_vfs::alloc_raw_vfs() as *mut c_void;
+        let rc = unsafe { litebucket_c_register_vfs(p_api, vfs_ptr) };
+        if rc != SQLITE_OK_LOAD_PERMANENTLY {
+            REGISTERED.store(false, Ordering::SeqCst);
+        }
+        rc
+    })
 }
 
 fn write_c_string_to_buf(s: &str, out_buf: *mut c_char, out_cap: usize) -> isize {
@@ -64,20 +73,22 @@ pub unsafe extern "C" fn litebucket_write_owner_addr(
     out_buf: *mut c_char,
     out_cap: usize,
 ) -> isize {
-    let prefix_opt = if prefix.is_null() {
-        None
-    } else {
-        unsafe { CStr::from_ptr(prefix) }.to_str().ok()
-    };
-    match litebucket_vfs::current_write_owner_addr(prefix_opt) {
-        Some(addr) => write_c_string_to_buf(&addr, out_buf, out_cap),
-        None => {
-            if !out_buf.is_null() && out_cap > 0 {
-                unsafe { *out_buf = 0 };
+    ffi_catch(0, || {
+        let prefix_opt = if prefix.is_null() {
+            None
+        } else {
+            unsafe { CStr::from_ptr(prefix) }.to_str().ok()
+        };
+        match litebucket_vfs::current_write_owner_addr(prefix_opt) {
+            Some(addr) => write_c_string_to_buf(&addr, out_buf, out_cap),
+            None => {
+                if !out_buf.is_null() && out_cap > 0 {
+                    unsafe { *out_buf = 0 };
+                }
+                0
             }
-            0
         }
-    }
+    })
 }
 
 /// C-ABI export rendering Prometheus metrics (`text/plain; version=0.0.4`) for all open LiteBucket
@@ -91,8 +102,10 @@ pub unsafe extern "C" fn litebucket_prometheus_metrics(
     out_buf: *mut c_char,
     out_cap: usize,
 ) -> isize {
-    let text = litebucket_vfs::all_open_dbs_prometheus_metrics();
-    write_c_string_to_buf(&text, out_buf, out_cap)
+    ffi_catch(-1, || {
+        let text = litebucket_vfs::all_open_dbs_prometheus_metrics();
+        write_c_string_to_buf(&text, out_buf, out_cap)
+    })
 }
 
 /// C-ABI export for graceful process shutdown (`at_exit` / `SIGTERM`): drains all staged
@@ -101,7 +114,7 @@ pub unsafe extern "C" fn litebucket_prometheus_metrics(
 /// waiting for lease TTL. Returns the number of databases flushed.
 #[unsafe(no_mangle)]
 pub extern "C" fn litebucket_flush_all() -> usize {
-    litebucket_vfs::flush_all_open_dbs()
+    ffi_catch(0, litebucket_vfs::flush_all_open_dbs)
 }
 
 /// C-ABI export engaging the process-wide `DRAINING` write barrier (promoting any late in-flight
@@ -109,7 +122,7 @@ pub extern "C" fn litebucket_flush_all() -> usize {
 /// releasing write leases in parallel. Use in `SIGTERM` / worker-shutdown hooks.
 #[unsafe(no_mangle)]
 pub extern "C" fn litebucket_begin_shutdown_drain() -> usize {
-    litebucket_vfs::begin_shutdown_drain()
+    ffi_catch(0, litebucket_vfs::begin_shutdown_drain)
 }
 
 /// C-ABI export returning `1` once `litebucket_begin_shutdown_drain()` has been called for this
@@ -117,7 +130,7 @@ pub extern "C" fn litebucket_begin_shutdown_drain() -> usize {
 /// routing traffic immediately on `SIGTERM`.
 #[unsafe(no_mangle)]
 pub extern "C" fn litebucket_is_draining() -> c_int {
-    c_int::from(litebucket_vfs::is_draining())
+    ffi_catch(0, || c_int::from(litebucket_vfs::is_draining()))
 }
 
 /// C-ABI export returning the highest effective `txid` (including staged/in-flight batched
@@ -128,19 +141,21 @@ pub extern "C" fn litebucket_is_draining() -> c_int {
 /// If `prefix` is non-null, it must point to a valid NUL-terminated UTF-8 C string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn litebucket_effective_txid(prefix: *const c_char) -> i64 {
-    let prefix_opt = if prefix.is_null() {
-        None
-    } else {
-        match unsafe { CStr::from_ptr(prefix) }.to_str() {
-            Ok(s) if !s.is_empty() => Some(s),
-            Ok(_) => None,
-            Err(_) => return -1,
+    ffi_catch(-1, || {
+        let prefix_opt = if prefix.is_null() {
+            None
+        } else {
+            match unsafe { CStr::from_ptr(prefix) }.to_str() {
+                Ok(s) if !s.is_empty() => Some(s),
+                Ok(_) => None,
+                Err(_) => return -1,
+            }
+        };
+        match litebucket_vfs::effective_txid_for_prefix(prefix_opt) {
+            Some(txid) => txid as i64,
+            None => -1,
         }
-    };
-    match litebucket_vfs::effective_txid_for_prefix(prefix_opt) {
-        Some(txid) => txid as i64,
-        None => -1,
-    }
+    })
 }
 
 /// C-ABI export ensuring open read-replica DB(s) matching `prefix` (or all open DBs when `prefix`
@@ -156,19 +171,21 @@ pub unsafe extern "C" fn litebucket_catch_up_to_txid(
     target_txid: u64,
     max_wait_ms: u64,
 ) -> i64 {
-    let prefix_opt = if prefix.is_null() {
-        None
-    } else {
-        match unsafe { CStr::from_ptr(prefix) }.to_str() {
-            Ok(s) if !s.is_empty() => Some(s),
-            Ok(_) => None,
-            Err(_) => return -1,
+    ffi_catch(-1, || {
+        let prefix_opt = if prefix.is_null() {
+            None
+        } else {
+            match unsafe { CStr::from_ptr(prefix) }.to_str() {
+                Ok(s) if !s.is_empty() => Some(s),
+                Ok(_) => None,
+                Err(_) => return -1,
+            }
+        };
+        match litebucket_vfs::catch_up_to_txid(prefix_opt, target_txid, max_wait_ms) {
+            Ok(txid) => txid as i64,
+            Err(_) => -1,
         }
-    };
-    match litebucket_vfs::catch_up_to_txid(prefix_opt, target_txid, max_wait_ms) {
-        Ok(txid) => txid as i64,
-        Err(_) => -1,
-    }
+    })
 }
 
 /// C-ABI export like `litebucket_write_owner_addr`, but when `prefix` is not yet open locally
@@ -184,24 +201,26 @@ pub unsafe extern "C" fn litebucket_write_owner_addr_or_probe(
     out_buf: *mut c_char,
     out_cap: usize,
 ) -> isize {
-    if prefix.is_null() {
-        if !out_buf.is_null() && out_cap > 0 {
-            unsafe { *out_buf = 0 };
-        }
-        return 0;
-    }
-    let Ok(prefix_str) = unsafe { CStr::from_ptr(prefix) }.to_str() else {
-        return 0;
-    };
-    match litebucket_vfs::current_write_owner_addr_or_probe(prefix_str) {
-        Some(addr) => write_c_string_to_buf(&addr, out_buf, out_cap),
-        None => {
+    ffi_catch(0, || {
+        if prefix.is_null() {
             if !out_buf.is_null() && out_cap > 0 {
                 unsafe { *out_buf = 0 };
             }
-            0
+            return 0;
         }
-    }
+        let Ok(prefix_str) = unsafe { CStr::from_ptr(prefix) }.to_str() else {
+            return 0;
+        };
+        match litebucket_vfs::current_write_owner_addr_or_probe(prefix_str) {
+            Some(addr) => write_c_string_to_buf(&addr, out_buf, out_cap),
+            None => {
+                if !out_buf.is_null() && out_cap > 0 {
+                    unsafe { *out_buf = 0 };
+                }
+                0
+            }
+        }
+    })
 }
 
 /// C-ABI export invalidating the 3s cold-tenant write-owner cache entry for `prefix` (called when
@@ -211,12 +230,14 @@ pub unsafe extern "C" fn litebucket_write_owner_addr_or_probe(
 /// If `prefix` is non-null, it must point to a valid NUL-terminated UTF-8 C string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn litebucket_invalidate_cached_owner(prefix: *const c_char) {
-    if prefix.is_null() {
-        return;
-    }
-    if let Ok(prefix_str) = unsafe { CStr::from_ptr(prefix) }.to_str() {
-        litebucket_vfs::invalidate_cached_write_owner(prefix_str);
-    }
+    ffi_catch((), || {
+        if prefix.is_null() {
+            return;
+        }
+        if let Ok(prefix_str) = unsafe { CStr::from_ptr(prefix) }.to_str() {
+            litebucket_vfs::invalidate_cached_write_owner(prefix_str);
+        }
+    });
 }
 
 /// C-ABI export flushing staged writes for `prefix` (or all open DBs when `prefix` is NULL)
@@ -227,19 +248,21 @@ pub unsafe extern "C" fn litebucket_invalidate_cached_owner(prefix: *const c_cha
 /// If `prefix` is non-null, it must point to a valid NUL-terminated UTF-8 C string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn litebucket_flush_staged(prefix: *const c_char) -> i64 {
-    let prefix_opt = if prefix.is_null() {
-        None
-    } else {
-        match unsafe { CStr::from_ptr(prefix) }.to_str() {
-            Ok(s) if !s.is_empty() => Some(s),
-            Ok(_) => None,
-            Err(_) => return -1,
+    ffi_catch(-1, || {
+        let prefix_opt = if prefix.is_null() {
+            None
+        } else {
+            match unsafe { CStr::from_ptr(prefix) }.to_str() {
+                Ok(s) if !s.is_empty() => Some(s),
+                Ok(_) => None,
+                Err(_) => return -1,
+            }
+        };
+        match litebucket_vfs::flush_staged_prefix_or_all(prefix_opt) {
+            Ok(txid) => txid as i64,
+            Err(_) => -1,
         }
-    };
-    match litebucket_vfs::flush_staged_prefix_or_all(prefix_opt) {
-        Ok(txid) => txid as i64,
-        Err(_) => -1,
-    }
+    })
 }
 
 /// C-ABI export synchronously catching up open read-replica DB(s) matching `prefix` (or all open
@@ -251,19 +274,21 @@ pub unsafe extern "C" fn litebucket_flush_staged(prefix: *const c_char) -> i64 {
 /// If `prefix` is non-null, it must point to a valid NUL-terminated UTF-8 C string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn litebucket_catch_up_prefix(prefix: *const c_char) -> i64 {
-    let prefix_opt = if prefix.is_null() {
-        None
-    } else {
-        match unsafe { CStr::from_ptr(prefix) }.to_str() {
-            Ok(s) if !s.is_empty() => Some(s),
-            Ok(_) => None,
-            Err(_) => return -1,
+    ffi_catch(-1, || {
+        let prefix_opt = if prefix.is_null() {
+            None
+        } else {
+            match unsafe { CStr::from_ptr(prefix) }.to_str() {
+                Ok(s) if !s.is_empty() => Some(s),
+                Ok(_) => None,
+                Err(_) => return -1,
+            }
+        };
+        match litebucket_vfs::catch_up_prefix(prefix_opt) {
+            Ok(txid) => txid as i64,
+            Err(_) => -1,
         }
-    };
-    match litebucket_vfs::catch_up_prefix(prefix_opt) {
-        Ok(txid) => txid as i64,
-        Err(_) => -1,
-    }
+    })
 }
 
 /// C-ABI export checking whether a LiteBucket database exists under `prefix` in S3/R2 (reusing
@@ -276,24 +301,26 @@ pub unsafe extern "C" fn litebucket_catch_up_prefix(prefix: *const c_char) -> i6
 /// `prefix` must be a valid NUL-terminated UTF-8 C string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn litebucket_prefix_exists(prefix: *const c_char) -> c_int {
-    if prefix.is_null() {
-        return -1;
-    }
-    let Ok(prefix_str) = unsafe { CStr::from_ptr(prefix) }.to_str() else {
-        return -1;
-    };
-    let Ok(cfg) = litebucket_cas::S3Config::from_env() else {
-        return -1;
-    };
-    let bucket = cfg.bucket.clone();
-    let Ok(client) = litebucket_cas::BlockingS3Client::new(cfg) else {
-        return -1;
-    };
-    match litebucket_vfs::s3_prefix_exists_and_prefetch(&client, &bucket, prefix_str) {
-        Ok(true) => 1,
-        Ok(false) => 0,
-        Err(_) => -1,
-    }
+    ffi_catch(-1, || {
+        if prefix.is_null() {
+            return -1;
+        }
+        let Ok(prefix_str) = unsafe { CStr::from_ptr(prefix) }.to_str() else {
+            return -1;
+        };
+        let Ok(cfg) = litebucket_cas::S3Config::from_env() else {
+            return -1;
+        };
+        let bucket = cfg.bucket.clone();
+        let Ok(client) = litebucket_cas::BlockingS3Client::new(cfg) else {
+            return -1;
+        };
+        match litebucket_vfs::s3_prefix_exists_and_prefetch(&client, &bucket, prefix_str) {
+            Ok(true) => 1,
+            Ok(false) => 0,
+            Err(_) => -1,
+        }
+    })
 }
 
 /// C-ABI export permanently shredding every LTX, snapshot, manifest, and lease object under
@@ -306,24 +333,26 @@ pub unsafe extern "C" fn litebucket_prefix_exists(prefix: *const c_char) -> c_in
 /// `prefix` must be a valid NUL-terminated UTF-8 C string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn litebucket_shred_prefix(prefix: *const c_char) -> isize {
-    if prefix.is_null() {
-        return -1;
-    }
-    let Ok(prefix_str) = unsafe { CStr::from_ptr(prefix) }.to_str() else {
-        return -1;
-    };
-    let Ok(cfg) = litebucket_cas::S3Config::from_env() else {
-        return -1;
-    };
-    let Ok(client) = litebucket_cas::BlockingS3Client::new(cfg) else {
-        return -1;
-    };
-    let store: std::sync::Arc<dyn litebucket_cas::BlockingObjectStore> =
-        std::sync::Arc::new(client);
-    match litebucket_vfs::shred_prefix_with_store(store, prefix_str) {
-        Ok(rep) if rep.remaining_objects == 0 => rep.deleted_objects as isize,
-        _ => -1,
-    }
+    ffi_catch(-1, || {
+        if prefix.is_null() {
+            return -1;
+        }
+        let Ok(prefix_str) = unsafe { CStr::from_ptr(prefix) }.to_str() else {
+            return -1;
+        };
+        let Ok(cfg) = litebucket_cas::S3Config::from_env() else {
+            return -1;
+        };
+        let Ok(client) = litebucket_cas::BlockingS3Client::new(cfg) else {
+            return -1;
+        };
+        let store: std::sync::Arc<dyn litebucket_cas::BlockingObjectStore> =
+            std::sync::Arc::new(client);
+        match litebucket_vfs::shred_prefix_with_store(store, prefix_str) {
+            Ok(rep) if rep.remaining_objects == 0 => rep.deleted_objects as isize,
+            _ => -1,
+        }
+    })
 }
 
 /// C-ABI export returning the last thread-local VFS error message (e.g. why `sqlite3_open_v2`
@@ -335,7 +364,7 @@ pub unsafe extern "C" fn litebucket_shred_prefix(prefix: *const c_char) -> isize
 /// If `out_buf` is non-null, it must point to a writable buffer of at least `out_cap` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn litebucket_last_error(out_buf: *mut c_char, out_cap: usize) -> isize {
-    match litebucket_vfs::last_vfs_error() {
+    ffi_catch(0, || match litebucket_vfs::last_vfs_error() {
         Some(msg) => write_c_string_to_buf(&msg, out_buf, out_cap),
         None => {
             if !out_buf.is_null() && out_cap > 0 {
@@ -343,7 +372,7 @@ pub unsafe extern "C" fn litebucket_last_error(out_buf: *mut c_char, out_cap: us
             }
             0
         }
-    }
+    })
 }
 
 /// C-ABI export running LiteBucket's live bucket self-test (`ensure_bucket`, `If-None-Match: *`
@@ -355,22 +384,24 @@ pub unsafe extern "C" fn litebucket_last_error(out_buf: *mut c_char, out_cap: us
 /// If `out_buf` is non-null, it must point to a writable buffer of at least `out_cap` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn litebucket_doctor(out_buf: *mut c_char, out_cap: usize) -> isize {
-    let json = match litebucket_cas::S3Config::from_env()
-        .and_then(litebucket_cas::BlockingS3Client::new)
-    {
-        Ok(client) => {
-            let report = client.doctor_check();
-            serde_json::to_string(&report).unwrap_or_else(|e| {
-                format!(r#"{{"ok":false,"error":"failed to serialize doctor report: {e}"}}"#)
+    ffi_catch(-1, || {
+        let json = match litebucket_cas::S3Config::from_env()
+            .and_then(litebucket_cas::BlockingS3Client::new)
+        {
+            Ok(client) => {
+                let report = client.doctor_check();
+                serde_json::to_string(&report).unwrap_or_else(|e| {
+                    format!(r#"{{"ok":false,"error":"failed to serialize doctor report: {e}"}}"#)
+                })
+            }
+            Err(e) => serde_json::json!({
+                "ok": false,
+                "error": format!("{e}")
             })
-        }
-        Err(e) => serde_json::json!({
-            "ok": false,
-            "error": format!("{e}")
-        })
-        .to_string(),
-    };
-    write_c_string_to_buf(&json, out_buf, out_cap)
+            .to_string(),
+        };
+        write_c_string_to_buf(&json, out_buf, out_cap)
+    })
 }
 
 // ---------- Gear 1 (Local WAL -> S3/R2) Non-Blocking Replicator FFI ----------
@@ -464,6 +495,16 @@ fn replicate_handles()
 /// must point to a writable buffer of at least `out_err_cap` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn litebucket_replicate_start(
+    config_json: *const c_char,
+    out_err_buf: *mut c_char,
+    out_err_cap: usize,
+) -> i64 {
+    ffi_catch(-1, || unsafe {
+        litebucket_replicate_start_inner(config_json, out_err_buf, out_err_cap)
+    })
+}
+
+unsafe fn litebucket_replicate_start_inner(
     config_json: *const c_char,
     out_err_buf: *mut c_char,
     out_err_cap: usize,
@@ -709,18 +750,20 @@ pub unsafe extern "C" fn litebucket_replicate_status(
     out_buf: *mut c_char,
     out_cap: usize,
 ) -> isize {
-    let status_arc = {
-        let map = replicate_handles()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        map.get(&handle_id).map(|h| std::sync::Arc::clone(&h.status))
-    };
-    let Some(status_arc) = status_arc else {
-        return -1;
-    };
-    let snap = status_arc.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let json = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".into());
-    write_c_string_to_buf(&json, out_buf, out_cap)
+    ffi_catch(-1, || {
+        let status_arc = {
+            let map = replicate_handles()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.get(&handle_id).map(|h| std::sync::Arc::clone(&h.status))
+        };
+        let Some(status_arc) = status_arc else {
+            return -1;
+        };
+        let snap = status_arc.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let json = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".into());
+        write_c_string_to_buf(&json, out_buf, out_cap)
+    })
 }
 
 /// C-ABI export stopping a Gear 1 replicator handle, running its final WAL drain, releasing any
@@ -736,20 +779,22 @@ pub unsafe extern "C" fn litebucket_replicate_stop(
     out_buf: *mut c_char,
     out_cap: usize,
 ) -> isize {
-    let mut handle = {
-        let mut map = replicate_handles()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        map.remove(&handle_id)
-    };
-    let Some(ref mut h) = handle else {
-        return -1;
-    };
-    h.stop.store(true, std::sync::atomic::Ordering::Release);
-    if let Some(j) = h.join.take() {
-        let _ = j.join();
-    }
-    let snap = h.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let json = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".into());
-    write_c_string_to_buf(&json, out_buf, out_cap)
+    ffi_catch(-1, || {
+        let mut handle = {
+            let mut map = replicate_handles()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.remove(&handle_id)
+        };
+        let Some(ref mut h) = handle else {
+            return -1;
+        };
+        h.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(j) = h.join.take() {
+            let _ = j.join();
+        }
+        let snap = h.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let json = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".into());
+        write_c_string_to_buf(&json, out_buf, out_cap)
+    })
 }
