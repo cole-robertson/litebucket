@@ -574,7 +574,60 @@ fn txid_cookie_sig(secret: &str, txid: u64, prefix: Option<&str>) -> String {
     mac[..32].to_string()
 }
 
+fn is_strict_production_env() -> bool {
+    std::env::var("APP_ENV")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .is_some_and(|env| matches!(env.as_str(), "production" | "prod" | "staging"))
+}
+
+fn should_set_secure_cookie_from_headers(
+    headers: &laravel::http::HeaderMap,
+    uri_scheme: Option<&str>,
+) -> bool {
+    if uri_scheme.is_some_and(|s| s.eq_ignore_ascii_case("https")) {
+        return true;
+    }
+    if headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(',')
+                .next()
+                .is_some_and(|first| first.trim().eq_ignore_ascii_case("https"))
+        })
+    {
+        return true;
+    }
+    if headers
+        .get("forwarded")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("proto=https"))
+    {
+        return true;
+    }
+    if std::env::var("SESSION_SECURE_COOKIE")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    {
+        return true;
+    }
+    std::env::var("APP_URL")
+        .ok()
+        .is_some_and(|v| v.trim().to_ascii_lowercase().starts_with("https://"))
+}
+
+#[cfg(test)]
 fn build_txid_set_cookie(txid: u64, prefix: Option<&str>, secret: Option<&str>) -> String {
+    build_txid_set_cookie_with_secure(txid, prefix, secret, false)
+}
+
+fn build_txid_set_cookie_with_secure(
+    txid: u64,
+    prefix: Option<&str>,
+    secret: Option<&str>,
+    secure: bool,
+) -> String {
     let clean_prefix = prefix
         .map(|p| p.trim_matches('/'))
         .filter(|p| is_safe_cookie_prefix(p));
@@ -584,7 +637,11 @@ fn build_txid_set_cookie(txid: u64, prefix: Option<&str>, secret: Option<&str>) 
         (None, Some(p)) => format!("{txid}@{p}"),
         (None, None) => txid.to_string(),
     };
-    format!("_lb_txid={val}; Path=/; Max-Age=10; HttpOnly; SameSite=Lax")
+    if secure {
+        format!("_lb_txid={val}; Path=/; Max-Age=10; HttpOnly; SameSite=Lax; Secure")
+    } else {
+        format!("_lb_txid={val}; Path=/; Max-Age=10; HttpOnly; SameSite=Lax")
+    }
 }
 
 fn parse_txid_cookie(cookie_header: &str, secret: Option<&str>) -> Option<(u64, Option<String>)> {
@@ -627,12 +684,17 @@ fn append_txid_cookie_header(
     headers: &mut laravel::http::HeaderMap,
     txid: u64,
     prefix: Option<&str>,
+    secure: bool,
 ) {
     if txid == 0 {
         return;
     }
     let secret = forward_loop_token();
-    let cookie = build_txid_set_cookie(txid, prefix, secret.as_deref());
+    if secret.is_none() && is_strict_production_env() {
+        // Fail closed in production/staging: never emit unsigned `_lb_txid` cookies.
+        return;
+    }
+    let cookie = build_txid_set_cookie_with_secure(txid, prefix, secret.as_deref(), secure);
     if let Ok(hv) = laravel::http::HeaderValue::from_str(&cookie) {
         headers.append(laravel::http::header::SET_COOKIE, hv);
     }
@@ -649,6 +711,11 @@ async fn maybe_catch_up_from_txid_cookie(
         return;
     };
     let secret = forward_loop_token();
+    if secret.is_none() && is_strict_production_env() {
+        // Fail closed in production/staging: never trust unsigned `_lb_txid` cookies
+        // (prevents forged high-txid S3 catch-up polling DoS).
+        return;
+    }
     let Some((target_txid, cookie_prefix)) = parse_txid_cookie(raw_cookie, secret.as_deref()) else {
         return;
     };
@@ -690,6 +757,9 @@ fn is_valid_forwarded_header(val: Option<&str>) -> bool {
     };
     match forward_loop_token() {
         Some(expected) => ct_eq_str(v.trim(), &expected),
+        // Fail closed in production/staging so external clients cannot spoof
+        // `X-LiteBucket-Forwarded: 1` when no cluster secret is configured.
+        None if is_strict_production_env() => false,
         None => v.trim() == "1",
     }
 }
@@ -978,6 +1048,8 @@ impl laravel::http::Middleware for WriteForwardingMiddleware {
             *request.method(),
             laravel::http::Method::GET | laravel::http::Method::HEAD
         );
+        let is_secure_req =
+            should_set_secure_cookie_from_headers(request.headers(), request.uri().scheme_str());
         let is_forwarded_in = is_valid_forwarded_header(request.header("x-litebucket-forwarded"));
         let active_prefix_owned: Option<String> = if let Some(ref p) = self.prefix {
             #[cfg(feature = "tenanted")]
@@ -1079,6 +1151,7 @@ impl laravel::http::Middleware for WriteForwardingMiddleware {
                                 resp.headers_mut(),
                                 mark,
                                 active_prefix_owned.as_deref(),
+                                is_secure_req,
                             );
                         }
                     }
@@ -1124,6 +1197,7 @@ impl laravel::http::Middleware for WriteForwardingMiddleware {
                             http_resp.headers_mut(),
                             eff,
                             active_prefix_owned.as_deref(),
+                            is_secure_req,
                         );
                     }
                 }
@@ -1162,6 +1236,8 @@ where
         *req.method(),
         laravel::http::Method::GET | laravel::http::Method::HEAD
     );
+    let is_secure_req =
+        should_set_secure_cookie_from_headers(req.headers(), req.uri().scheme_str());
     if is_read {
         let cookie_hdr = req
             .headers()
@@ -1190,7 +1266,7 @@ where
                             .unwrap_or(0);
                     if horizontal_mode_enabled() {
                         let mark = upstream_txid.unwrap_or(0).max(caught);
-                        append_txid_cookie_header(resp.headers_mut(), mark, None);
+                        append_txid_cookie_header(resp.headers_mut(), mark, None, is_secure_req);
                     }
                 }
                 return resp;
@@ -1214,7 +1290,7 @@ where
         } else if horizontal_mode_enabled()
             && let Some(eff) = effective_txid_for_prefix(None)
         {
-            append_txid_cookie_header(resp.headers_mut(), eff, None);
+            append_txid_cookie_header(resp.headers_mut(), eff, None, is_secure_req);
         }
     }
     resp
@@ -1291,6 +1367,7 @@ pub struct LiteBucketBuilder {
     write_forwarding: Option<bool>,
     write_forwarding_prefix: Option<String>,
     write_forwarding_on_web: bool,
+    write_forwarding_on_api: bool,
     write_forwarding_registered: bool,
     install_shutdown_flush: bool,
 }
@@ -1372,6 +1449,7 @@ impl LiteBucketBuilder {
                         .filter(|s| !s.trim().is_empty())
                 }),
             write_forwarding_on_web: false,
+            write_forwarding_on_api: false,
             write_forwarding_registered: false,
             install_shutdown_flush: true,
         }
@@ -1482,6 +1560,15 @@ impl LiteBucketBuilder {
         self
     }
 
+    /// Attach [`WriteForwardingMiddleware`] to BOTH the `web` and `api` middleware groups
+    /// (pairing with `laravel-tenanted`'s `.on_web_and_api_middleware()` so both browser and API
+    /// mutations are forwarded to the active tenant write-lease holder).
+    pub fn write_forwarding_on_web_and_api(&mut self) -> &mut Self {
+        self.write_forwarding_on_web = true;
+        self.write_forwarding_on_api = true;
+        self
+    }
+
     /// Disable installing the `SIGTERM` background flush listener (enabled by default).
     pub fn without_shutdown_flush(&mut self) -> &mut Self {
         self.install_shutdown_flush = false;
@@ -1491,19 +1578,20 @@ impl LiteBucketBuilder {
     /// Apply this configuration onto a `laravel::foundation::ApplicationBuilder`.
     pub fn apply(mut self, app: ApplicationBuilder) -> ApplicationBuilder {
         let register_web_via_apply = self.write_forwarding_on_web;
+        let register_api_via_apply = self.write_forwarding_on_api;
         let enable_fwd_opt = self.write_forwarding;
         let fwd_prefix = self.write_forwarding_prefix.clone();
-        if register_web_via_apply {
+        if register_web_via_apply || register_api_via_apply {
             self.write_forwarding_registered = true;
         }
         let provider = LiteBucketServiceProvider::with_builder(self);
         let app = app.with_providers(move |providers| {
             providers.add(provider);
         });
-        if register_web_via_apply {
-            // Register via `with_middleware` so `WriteForwardingMiddleware` is appended to `web`
-            // AFTER all service providers (including `TenantedServiceProvider::register`'s
-            // `.on_web_middleware()` / `.session()` tenant resolver), regardless of provider order!
+        if register_web_via_apply || register_api_via_apply {
+            // Register via `with_middleware` so `WriteForwardingMiddleware` is appended AFTER all
+            // service providers (including `TenantedServiceProvider::register`'s tenant resolver),
+            // regardless of provider order!
             app.with_middleware(move |middleware, _config| {
                 let enable_fwd = enable_fwd_opt.unwrap_or_else(horizontal_mode_enabled);
                 if enable_fwd {
@@ -1511,9 +1599,17 @@ impl LiteBucketBuilder {
                         Some(p) => WriteForwardingMiddleware::for_prefix(p),
                         None => WriteForwardingMiddleware::default(),
                     };
-                    middleware.web(move |web| {
-                        web.append(mw);
-                    });
+                    if register_web_via_apply {
+                        let mw_web = mw.clone();
+                        middleware.web(move |web| {
+                            web.append(mw_web);
+                        });
+                    }
+                    if register_api_via_apply {
+                        middleware.api(move |api| {
+                            api.append(mw);
+                        });
+                    }
                 }
             })
         } else {
@@ -1690,10 +1786,18 @@ impl ServiceProvider for LiteBucketServiceProvider {
                     Some(p) => WriteForwardingMiddleware::for_prefix(p.clone()),
                     None => WriteForwardingMiddleware::default(),
                 };
-                if self.builder.write_forwarding_on_web {
-                    app.middleware().web(move |web| {
-                        web.append(mw);
-                    });
+                if self.builder.write_forwarding_on_web || self.builder.write_forwarding_on_api {
+                    if self.builder.write_forwarding_on_web {
+                        let mw_web = mw.clone();
+                        app.middleware().web(move |web| {
+                            web.append(mw_web);
+                        });
+                    }
+                    if self.builder.write_forwarding_on_api {
+                        app.middleware().api(move |api| {
+                            api.append(mw);
+                        });
+                    }
                 } else {
                     app.middleware().prepend(mw);
                 }
@@ -2306,9 +2410,9 @@ impl SqliteInspect {
     }
 }
 
-/// `sqlite:clone` — clone an S3/R2 prefix (zero-download S3 CopyObject or redacted SQL clone).
+/// `sqlite:clone` — clone an S3/R2 prefix (zero-download S3 CopyObject or redacted/re-keyed SQL clone).
 #[derive(clap::Parser)]
-#[command(name = "sqlite:clone", about = "Clone a LiteBucket S3/R2 prefix (zero-copy or redacted)")]
+#[command(name = "sqlite:clone", about = "Clone a LiteBucket S3/R2 prefix (zero-copy, cross-tenant re-key, or redacted)")]
 pub struct SqliteClone {
     #[arg(long)]
     pub from: String,
@@ -2316,8 +2420,15 @@ pub struct SqliteClone {
     pub to: String,
     #[arg(long)]
     pub redact: Option<String>,
+    /// Shared tenant key ID (used for both source and destination unless overridden below).
     #[arg(long)]
     pub tenant_key_id: Option<String>,
+    /// Source tenant key ID for cross-tenant HKDF cloning (decrypts source with this tenant key).
+    #[arg(long)]
+    pub from_tenant_key_id: Option<String>,
+    /// Destination tenant key ID for cross-tenant HKDF cloning (re-encrypts clone with this tenant key).
+    #[arg(long)]
+    pub to_tenant_key_id: Option<String>,
     #[arg(long)]
     pub force: bool,
 }
@@ -2329,29 +2440,45 @@ impl SqliteClone {
         let from = self.from;
         let to = self.to;
         let redact = self.redact;
-        let tid = resolve_tenant_key_id(self.tenant_key_id);
+        let default_tid = resolve_tenant_key_id(self.tenant_key_id);
+        let src_tid = self
+            .from_tenant_key_id
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| default_tid.clone());
+        let dst_tid = self
+            .to_tenant_key_id
+            .filter(|s| !s.trim().is_empty())
+            .or(default_tid);
         let force = self.force;
         let rep = tokio::task::spawn_blocking(move || -> Result<_, String> {
             let store: Arc<dyn BlockingObjectStore> =
                 Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
             let base_key = EncryptionKey::from_env()?;
-            let key = match (base_key, tid) {
-                (Some(k), Some(t)) => Some(k.derive_for_tenant(&t)?),
-                (Some(k), None) => Some(k),
+            let src_key = match (&base_key, &src_tid) {
+                (Some(k), Some(t)) => Some(k.derive_for_tenant(t)?),
+                (Some(k), None) => Some(k.clone()),
                 (None, _) => None,
             };
+            let dst_key = match (&base_key, &dst_tid) {
+                (Some(k), Some(t)) => Some(k.derive_for_tenant(t)?),
+                (Some(k), None) => Some(k.clone()),
+                (None, _) => None,
+            };
+            let same_key = base_key.is_none() || src_tid == dst_tid;
             let sql = match redact {
                 Some(path) => Some(std::fs::read_to_string(path).map_err(|e| e.to_string())?),
                 None => None,
             };
-            litebucket_vfs::clone_sqlite_prefix_with_store(
+            litebucket_vfs::clone_sqlite_prefix_with_store_keys(
                 store,
                 &from,
                 &to,
                 None,
                 sql.as_deref(),
                 force,
-                key,
+                src_key,
+                dst_key,
+                same_key,
             )
             .map_err(|e| e.to_string())
         })
@@ -2828,6 +2955,49 @@ mod tests {
         );
     }
 
+    #[test]
+    fn write_forwarding_on_web_and_api_registers_both_groups() {
+        use std::sync::Mutex;
+
+        let captured_web: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_api: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+        let web_clone = Arc::clone(&captured_web);
+        let api_clone = Arc::clone(&captured_api);
+        let _app = laravel::Application::configure()
+            .with_litebucket_using(|b| {
+                b.default_vfs(false)
+                    .without_shutdown_flush()
+                    .write_forwarding(true)
+                    .write_forwarding_on_web_and_api();
+            })
+            .with_middleware(move |middleware, _| {
+                middleware.web(|web| {
+                    *web_clone.lock().unwrap() = web.names().collect();
+                });
+                middleware.api(|api| {
+                    *api_clone.lock().unwrap() = api.names().collect();
+                });
+            })
+            .create();
+
+        assert!(
+            captured_web
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|n| n.contains("WriteForwardingMiddleware")),
+            "WriteForwardingMiddleware should be in web group"
+        );
+        assert!(
+            captured_api
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|n| n.contains("WriteForwardingMiddleware")),
+            "WriteForwardingMiddleware should be in api group"
+        );
+    }
+
     #[cfg(feature = "tenanted")]
     #[test]
     fn litebucket_tenancy_extension_wires_prefix_and_discovery() {
@@ -2882,6 +3052,24 @@ mod tests {
         );
         assert_eq!(parse_txid_cookie(pair2, Some("wrong-secret")), None);
         assert_eq!(parse_txid_cookie("_lb_txid=0", None), None);
+
+        // HTTPS requests stamp the `Secure` attribute on `_lb_txid` cookies.
+        let secure_cookie = build_txid_set_cookie_with_secure(42, None, Some(secret), true);
+        assert!(secure_cookie.ends_with("; Secure"));
+        let mut https_hdrs = laravel::http::HeaderMap::new();
+        https_hdrs.insert("x-forwarded-proto", "https".parse().unwrap());
+        assert!(should_set_secure_cookie_from_headers(
+            &https_hdrs,
+            Some("http")
+        ));
+        assert!(should_set_secure_cookie_from_headers(
+            &laravel::http::HeaderMap::new(),
+            Some("https")
+        ));
+        assert!(!should_set_secure_cookie_from_headers(
+            &laravel::http::HeaderMap::new(),
+            Some("http")
+        ));
     }
 
     #[test]
