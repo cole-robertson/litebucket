@@ -30,10 +30,14 @@ use litebucket_cas::{BlockingObjectStore, S3Error};
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::{EncryptionKey, sanitize_tenant_id};
-use crate::ltx::{LTX_FLAG_INCREMENTAL, encode_ltx_entries_with_key};
+use crate::ltx::{
+    LTX_FLAG_INCREMENTAL, LTX_FLAG_SNAPSHOT, LtxHeader, encode_chunk_commit_ltx,
+    encode_ltx_entries_with_key,
+};
 use crate::ops::list_ltx_history_with_store;
+use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, SnapshotChunk};
 use crate::vfs::{
-    S3SqliteDb, S3VfsOptions, VfsError, open_local_sqlite, open_local_sqlite_ro,
+    S3SqliteDb, S3VfsOptions, SnapshotManifest, VfsError, open_local_sqlite, open_local_sqlite_ro,
     pull_sqlite_file_with_store_opts, push_sqlite_file_with_store_opts,
 };
 
@@ -74,6 +78,9 @@ pub struct WalReplicatorConfig {
     pub retain_txids: u64,
     /// Minimum time-based PITR retention window in seconds (`0` = txid-count only).
     pub retain_duration_secs: u64,
+    /// Snapshot chunk size in pages during streamed full bootstraps (`0` = env
+    /// `LITEBUCKET_SNAPSHOT_CHUNK_PAGES` or default `4096` ≈ 16 MB).
+    pub snapshot_chunk_pages: u32,
 }
 
 impl Default for WalReplicatorConfig {
@@ -83,6 +90,7 @@ impl Default for WalReplicatorConfig {
             compact_every_txids: 0,
             retain_txids: 32,
             retain_duration_secs: 0,
+            snapshot_chunk_pages: 0,
         }
     }
 }
@@ -96,6 +104,7 @@ impl WalReplicatorConfig {
             compact_every_txids: 64,
             retain_txids: 32,
             retain_duration_secs: 0,
+            snapshot_chunk_pages: 0,
         }
     }
 }
@@ -783,8 +792,8 @@ impl WalReplicator {
             });
         }
 
-        // Hold a local read transaction (explicitly bypassing default VFS!) while reading main DB
-        // + WAL so concurrent checkpoints cannot overwrite pages mid-read!
+        // Hold a local read transaction (explicitly bypassing default VFS!) while streaming main DB
+        // + WAL overlay so concurrent checkpoints cannot overwrite pages mid-upload!
         let _read_guard = open_local_sqlite_ro(&self.db_path).ok().and_then(|conn| {
             conn.execute_batch("BEGIN DEFERRED;").ok()?;
             let _ = conn.query_row("SELECT 1 FROM sqlite_master LIMIT 1;", [], |_| Ok(()));
@@ -794,30 +803,37 @@ impl WalReplicator {
         let fresh_parsed_wal = fresh_wal_bytes.as_deref().and_then(parse_committed_wal);
         let active_wal = fresh_parsed_wal.as_ref().or(parsed_wal);
 
-        // Read base main file pages and overlay any committed WAL frames under the read snapshot
+        // Read ONLY the 100-byte SQLite header + file length (never loads a multi-GB DB into RAM!).
         let mut f = File::open(&self.db_path)
             .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
-        let mut raw_main = Vec::new();
-        f.read_to_end(&mut raw_main)
-            .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
-        drop(_read_guard);
-        if raw_main.len() < 100 || !raw_main.starts_with(b"SQLite format 3\0") {
+        let file_len = f
+            .metadata()
+            .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?
+            .len();
+        if file_len < 100 {
             return Err(VfsError::S3(S3Error::Config(
                 "file is not an initialized SQLite database".into(),
             )));
         }
-        let ps_raw = u16::from_be_bytes([raw_main[16], raw_main[17]]);
-        let page_size = if ps_raw == 1 { 65536 } else { ps_raw as usize };
-        let main_pages = (raw_main.len() / page_size) as u32;
-
-        let mut pages: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
-        for pg in 1..=main_pages {
-            let start = ((pg - 1) as usize) * page_size;
-            let mut buf = raw_main[start..start + page_size].to_vec();
-            normalize_page1_for_vfs(pg, &mut buf);
-            pages.insert(pg, buf);
+        let mut hdr100 = [0u8; 100];
+        f.read_exact(&mut hdr100)
+            .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+        if !hdr100.starts_with(b"SQLite format 3\0") {
+            return Err(VfsError::S3(S3Error::Config(
+                "file is not an initialized SQLite database".into(),
+            )));
         }
+        let ps_raw = u16::from_be_bytes([hdr100[16], hdr100[17]]);
+        let page_size = if ps_raw == 1 { 65536 } else { ps_raw as usize };
+        if page_size == 0 || !(file_len as usize).is_multiple_of(page_size) {
+            return Err(VfsError::S3(S3Error::Config(format!(
+                "unexpected sqlite file length {file_len} for page_size {page_size}"
+            ))));
+        }
+        let main_pages = (file_len / (page_size as u64)) as u32;
 
+        // Build WAL overlay map (only the active WAL frames — typically KB to a few MB).
+        let mut wal_overlay: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
         let mut commit_pages = main_pages;
         if let Some((hdr, frames, _)) = active_wal
             && hdr.page_size == page_size
@@ -825,31 +841,141 @@ impl WalReplicator {
             for wf in frames {
                 let mut buf = wf.page.clone();
                 normalize_page1_for_vfs(wf.pgno, &mut buf);
-                pages.insert(wf.pgno, buf);
+                wal_overlay.insert(wf.pgno, buf);
                 if wf.db_size_after_commit > 0 {
                     commit_pages = wf.db_size_after_commit;
                 }
             }
         }
-        pages.retain(|&pg, _| pg <= commit_pages);
-        let entries: Vec<(u32, Vec<u8>)> = pages.into_iter().collect();
+        wal_overlay.retain(|&pg, _| pg <= commit_pages);
 
+        let chunk_pages = if self.config.snapshot_chunk_pages >= 4 {
+            self.config.snapshot_chunk_pages
+        } else {
+            std::env::var("LITEBUCKET_SNAPSHOT_CHUNK_PAGES")
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|&n| n >= 4)
+                .unwrap_or(DEFAULT_SNAPSHOT_CHUNK_PAGES)
+        };
         let now_ms = Utc::now().timestamp_millis();
-        let ltx_bytes = encode_ltx_entries_with_key(
-            LTX_FLAG_INCREMENTAL,
-            page_size as u32,
-            commit_pages,
-            target_txid,
-            target_txid,
-            now_ms,
-            &entries,
-            self.encryption_key.as_ref(),
-        )?;
-        let key = format!("{}ltx/{:016x}.ltx", prefix_slash(&self.prefix), target_txid);
-        let bytes_uploaded = ltx_bytes.len();
-        self.store
-            .put_if_none_match(&key, ltx_bytes)
-            .map_err(map_put_err)?;
+        let pfx = prefix_slash(&self.prefix);
+
+        let read_page_range = |file: &mut File,
+                               start_pg: u32,
+                               end_pg: u32|
+         -> Result<Vec<(u32, Vec<u8>)>, VfsError> {
+            let count = (end_pg - start_pg + 1) as usize;
+            let mut entries = Vec::with_capacity(count);
+            for pg in start_pg..=end_pg {
+                if let Some(overlay) = wal_overlay.get(&pg) {
+                    entries.push((pg, overlay.clone()));
+                } else if pg <= main_pages {
+                    let off = ((pg - 1) as u64) * (page_size as u64);
+                    file.seek(SeekFrom::Start(off))
+                        .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+                    let mut buf = vec![0u8; page_size];
+                    file.read_exact(&mut buf)
+                        .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+                    normalize_page1_for_vfs(pg, &mut buf);
+                    entries.push((pg, buf));
+                } else {
+                    entries.push((pg, vec![0u8; page_size]));
+                }
+            }
+            Ok(entries)
+        };
+
+        let bytes_uploaded = if commit_pages <= chunk_pages {
+            let entries = read_page_range(&mut f, 1, commit_pages)?;
+            drop(_read_guard);
+            let ltx_bytes = encode_ltx_entries_with_key(
+                LTX_FLAG_INCREMENTAL,
+                page_size as u32,
+                commit_pages,
+                target_txid,
+                target_txid,
+                now_ms,
+                &entries,
+                self.encryption_key.as_ref(),
+            )?;
+            let key = format!("{pfx}ltx/{target_txid:016x}.ltx");
+            let len = ltx_bytes.len();
+            self.store
+                .put_if_none_match(&key, ltx_bytes)
+                .map_err(map_put_err)?;
+            len
+        } else {
+            // Stream 16 MB chunks one at a time (~25 MB peak RAM even on multi-GB live DBs!),
+            // then atomically commit `LTX_FLAG_CHUNK_COMMIT` via `If-None-Match: *` (412 fenced!).
+            let total_chunks = commit_pages.div_ceil(chunk_pages);
+            let mut chunks = Vec::with_capacity(total_chunks as usize);
+            let mut total_uploaded = 0usize;
+            for cidx in 0..total_chunks {
+                let start_pg = cidx * chunk_pages + 1;
+                let end_pg = ((cidx + 1) * chunk_pages).min(commit_pages);
+                let count = (end_pg - start_pg + 1) as u32;
+                let entries = read_page_range(&mut f, start_pg, end_pg)?;
+                let snap_bytes = encode_ltx_entries_with_key(
+                    LTX_FLAG_SNAPSHOT,
+                    page_size as u32,
+                    commit_pages,
+                    target_txid,
+                    target_txid,
+                    now_ms,
+                    &entries,
+                    self.encryption_key.as_ref(),
+                )?;
+                let snap_hdr = LtxHeader::decode(&snap_bytes)?;
+                let uniq = &uuid::Uuid::new_v4().simple().to_string()[..12];
+                let snap_key = format!("{pfx}snapshots/c{cidx:08x}-{target_txid:016x}-{uniq}.ltx");
+                let sz = snap_bytes.len();
+                self.store
+                    .put_if_none_match(&snap_key, snap_bytes)
+                    .map_err(map_put_err)?;
+                total_uploaded += sz;
+                chunks.push(SnapshotChunk {
+                    chunk_idx: cidx,
+                    key: snap_key,
+                    txid: target_txid,
+                    page_count: count,
+                    data_offset: snap_hdr.data_start_offset(),
+                    encrypted: snap_hdr.is_encrypted(),
+                });
+            }
+            drop(_read_guard);
+
+            let snapshot_key = chunks.first().map(|c| c.key.clone()).unwrap_or_default();
+            let manifest = SnapshotManifest {
+                snapshot_txid: target_txid,
+                snapshot_key,
+                page_size: page_size as u32,
+                commit_pages,
+                updated_at_ms: now_ms,
+                chunk_pages,
+                chunks,
+                inline_chunk_b64: None,
+            };
+            let manifest_json = serde_json::to_vec(&manifest).unwrap();
+            let ltx_bytes = encode_chunk_commit_ltx(
+                page_size as u32,
+                commit_pages,
+                target_txid,
+                now_ms,
+                &manifest_json,
+            );
+            total_uploaded += ltx_bytes.len();
+            let ltx_key = format!("{pfx}ltx/{target_txid:016x}.ltx");
+            self.store
+                .put_if_none_match(&ltx_key, ltx_bytes)
+                .map_err(map_put_err)?;
+            let _ = self
+                .store
+                .put_object(&format!("{pfx}manifest.json"), manifest_json);
+            total_uploaded
+        };
+
+        let pages_shipped = commit_pages as usize;
 
         self.current_txid = target_txid;
         self.last_commit_pages = commit_pages;
@@ -870,7 +996,7 @@ impl WalReplicator {
             prefix: self.prefix.clone(),
             mode: mode.into(),
             txid: target_txid,
-            pages_shipped: entries.len(),
+            pages_shipped,
             commit_pages,
             bytes_uploaded,
             wal_frames_synced: self.synced_wal_frames,
@@ -1525,6 +1651,7 @@ mod tests {
             compact_every_txids: 4,
             retain_txids: 2,
             retain_duration_secs: 0,
+            ..WalReplicatorConfig::default()
         };
         let mut rep = WalReplicator::with_config(
             Arc::clone(&store) as Arc<dyn BlockingObjectStore>,
@@ -1745,6 +1872,100 @@ mod tests {
             .unwrap();
         assert_eq!(val, "gamma");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_chunked_bootstrap_with_active_wal_interoperates_with_vfs_and_pull() {
+        let dir = std::env::temp_dir().join(format!("lv-wal-chunked-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("big.sqlite3");
+
+        let local = Connection::open(&db_path).unwrap();
+        local
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 PRAGMA wal_autocheckpoint=0;
+                 CREATE TABLE blobs (id INTEGER PRIMARY KEY, body TEXT NOT NULL);",
+            )
+            .unwrap();
+        // Write ~24 pages into active WAL (uncheckpointed!) so upload_full_frame takes the
+        // streaming chunked path with WAL overlay!
+        let pad = "Z".repeat(2000);
+        for i in 1..=40 {
+            local
+                .execute("INSERT INTO blobs (id, body) VALUES (?1, ?2);", (i, &pad))
+                .unwrap();
+        }
+
+        let store = Arc::new(MemStore::default());
+        let cfg = WalReplicatorConfig {
+            checkpoint_threshold_pages: 0,
+            compact_every_txids: 0,
+            retain_txids: 32,
+            retain_duration_secs: 0,
+            snapshot_chunk_pages: 8, // force multi-chunk streaming!
+        };
+        let mut rep = WalReplicator::with_config(
+            Arc::clone(&store) as Arc<dyn BlockingObjectStore>,
+            &db_path,
+            "app/chunked",
+            None,
+            cfg,
+        );
+        let r1 = rep.sync_once().unwrap();
+        assert_eq!(r1.mode, "bootstrap");
+        assert_eq!(r1.txid, 1);
+        assert!(r1.commit_pages > 8, "expected >8 pages, got {}", r1.commit_pages);
+
+        // Confirm chunked snapshot objects + manifest.json were uploaded!
+        let snap_objs = store.list_prefix("app/chunked/snapshots/").unwrap();
+        assert!(
+            snap_objs.len() >= 2,
+            "expected >=2 streamed snapshot chunks, got {}",
+            snap_objs.len()
+        );
+        assert!(store.get_object("app/chunked/manifest.json").is_ok());
+
+        // Add one incremental WAL commit on top of the chunked bootstrap!
+        local
+            .execute("INSERT INTO blobs (id, body) VALUES (41, 'after-chunked');", [])
+            .unwrap();
+        let r2 = rep.sync_once().unwrap();
+        assert_eq!(r2.mode, "incremental_wal");
+        assert_eq!(r2.txid, 2);
+
+        // Verify Gear 2 VFS reads all 41 rows directly!
+        let vfs = S3SqliteDb::open_with_store(
+            Arc::clone(&store) as Arc<dyn BlockingObjectStore>,
+            S3VfsOptions::new("app/chunked"),
+        )
+        .unwrap();
+        let count: i64 = vfs
+            .conn()
+            .query_row("SELECT COUNT(*) FROM blobs", [], |r| r.get(0))
+            .unwrap();
+        let ic: String = vfs
+            .conn()
+            .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 41);
+        assert_eq!(ic, "ok");
+
+        // Verify pull_sqlite_file_with_store_opts restores all 41 rows cleanly!
+        let out_path = dir.join("pulled.sqlite3");
+        let pull_rep = pull_sqlite_file_with_store_opts(
+            Arc::clone(&store) as Arc<dyn BlockingObjectStore>,
+            "app/chunked",
+            &out_path,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(pull_rep.integrity_check, "ok");
+
+        drop(rep);
+        drop(local);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

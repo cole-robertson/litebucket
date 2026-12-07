@@ -77,7 +77,7 @@ jobs:
         with:
           ruby-version: "3.4"
       - name: Install Ruby test dependencies
-        run: gem install sqlite3 minitest webrick --no-document
+        run: gem install sqlite3 minitest webrick ffi --no-document
       - name: Build release liblitebucket.so & litebucket CLI
         run: cargo build --release -p litebucket-ext -p litebucket
       - name: Run Ruby gem unit tests & gemspec check

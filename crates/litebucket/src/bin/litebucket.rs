@@ -23,8 +23,9 @@ use litebucket_vfs::{
     EncryptionKey, ReplicateDbTarget, ReplicatePoolConfig, S3SqliteDb, S3VfsOptions, SyncMode,
     VfsError, VolumeLock, WalReplicatorConfig, WalReplicatorPool, clone_sqlite_prefix,
     inspect_prefix_with_store, list_ltx_history, parse_pitr_timestamp, poll_cdc_events_with_store,
-    pull_sqlite_file, push_sqlite_file, read_redact_sql, rekey_prefix_with_store,
-    resolve_txid_at_timestamp, restore_in_place_with_store, shred_prefix_with_store,
+    pull_sqlite_file, pull_sqlite_file_with_store_opts, push_sqlite_file, read_redact_sql,
+    rekey_prefix_with_store, resolve_txid_at_timestamp, restore_in_place_with_store,
+    shred_prefix_with_store,
 };
 use std::sync::Arc;
 use tokio::process::{Child, Command};
@@ -357,20 +358,45 @@ async fn cmd_verify(args: &[String]) -> Result<u8, Box<dyn std::error::Error + S
     let prefix = flag_val(args, "--prefix")
         .or_else(|| std::env::var("S3_PREFIX").ok())
         .unwrap_or_else(|| "app/db".into());
+    let tenant_key_id = flag_val(args, "--tenant-key-id")
+        .or_else(|| std::env::var("LITEBUCKET_TENANT_KEY_ID").ok())
+        .filter(|s| !s.trim().is_empty());
+    let base_key = EncryptionKey::from_env()?;
+    let eff_key = match (base_key, tenant_key_id) {
+        (Some(k), Some(tid)) => Some(k.derive_for_tenant(&tid)?),
+        (Some(k), None) => Some(k),
+        (None, _) => None,
+    };
 
+    // Stream-pull snapshot chunks + every LTX delta in parallel (verifying every LTX1 header,
+    // CRC64 checksum, and AES-GCM tag) to a temporary file, then run `PRAGMA integrity_check`
+    // locally at NVMe speed (seconds even on 500 MB - multi-GB DBs!).
     let report = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
-        let db = S3SqliteDb::open(s3_cfg, S3VfsOptions::new(&prefix)).map_err(|e| e.to_string())?;
-        let check: String = db
-            .conn()
-            .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
-            .map_err(|e| e.to_string())?;
-        let max_txid = db.verify_ltx_chain().map_err(|e| e.to_string())?;
+        let started = std::time::Instant::now();
+        let store: Arc<dyn litebucket_cas::BlockingObjectStore> =
+            Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
+        let tmp_path = std::env::temp_dir().join(format!(
+            "litebucket-verify-{}.sqlite3",
+            uuid::Uuid::new_v4()
+        ));
+        let pull_res = pull_sqlite_file_with_store_opts(
+            Arc::clone(&store),
+            &prefix,
+            &tmp_path,
+            None,
+            eff_key,
+        );
+        let _ = std::fs::remove_file(&tmp_path);
+        let rep = pull_res.map_err(|e| e.to_string())?;
         Ok(serde_json::json!({
-            "ok": check == "ok",
-            "prefix": prefix,
-            "integrity_check": check,
-            "verified_ltx_max_txid": max_txid,
-            "stats": db.stats(),
+            "ok": rep.integrity_check == "ok",
+            "prefix": rep.prefix,
+            "integrity_check": rep.integrity_check,
+            "verified_ltx_max_txid": rep.txid,
+            "commit_pages": rep.commit_pages,
+            "page_size": rep.page_size,
+            "bytes_verified": rep.bytes_written,
+            "elapsed_ms": started.elapsed().as_millis() as u64,
         }))
     })
     .await??;

@@ -89,10 +89,20 @@ impl S3Config {
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
 
+        let explicit_region = Self::first_non_empty_env(&[
+            "LITEBUCKET_REGION",
+            "S3_REGION",
+            "LITESTREAM_REPLICA_REGION",
+            "FILESYSTEM_REGION",
+            "AWS_DEFAULT_REGION",
+            "AWS_REGION",
+        ]);
+
         let endpoint = Self::first_non_empty_env(&[
             "LITEBUCKET_ENDPOINT",
             "S3_ENDPOINT",
             "LITESTREAM_ENDPOINT",
+            "LITESTREAM_REPLICA_ENDPOINT",
             "FILESYSTEM_ENDPOINT",
             "FILESYSTEM_URL",
             "AWS_ENDPOINT",
@@ -101,9 +111,17 @@ impl S3Config {
             "AWS_URL",
         ])
         .or_else(|| allow_dev_defaults.then(|| "http://127.0.0.1:59000".to_string()))
+        .or_else(|| {
+            // Standard AWS S3: when an explicit AWS region (not R2's `"auto"`) is set without
+            // a custom endpoint, default to the regional AWS S3 endpoint automatically.
+            explicit_region
+                .as_deref()
+                .filter(|r| !r.eq_ignore_ascii_case("auto"))
+                .map(|r| format!("https://s3.{r}.amazonaws.com"))
+        })
         .ok_or_else(|| {
             S3Error::Config(
-                "missing S3 endpoint: set LITEBUCKET_ENDPOINT, AWS_ENDPOINT, or FILESYSTEM_ENDPOINT"
+                "missing S3 endpoint: set LITEBUCKET_ENDPOINT, AWS_ENDPOINT_URL, or AWS_REGION"
                     .to_string(),
             )
         })?;
@@ -112,6 +130,7 @@ impl S3Config {
             "LITEBUCKET_BUCKET",
             "S3_BUCKET",
             "LITESTREAM_BUCKET",
+            "LITESTREAM_REPLICA_BUCKET",
             "FILESYSTEM_BUCKET",
             "AWS_BUCKET",
         ])
@@ -123,14 +142,7 @@ impl S3Config {
             )
         })?;
 
-        let region = Self::first_non_empty_env(&[
-            "LITEBUCKET_REGION",
-            "S3_REGION",
-            "FILESYSTEM_REGION",
-            "AWS_DEFAULT_REGION",
-            "AWS_REGION",
-        ])
-        .unwrap_or_else(|| {
+        let region = explicit_region.unwrap_or_else(|| {
             if endpoint.contains("r2.cloudflarestorage.com")
                 || endpoint.contains("laravel.cloud")
             {

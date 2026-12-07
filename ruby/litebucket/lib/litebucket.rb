@@ -1,12 +1,8 @@
 require "json"
 require "rbconfig"
-begin
-  require "fiddle"
-rescue LoadError
-  # Optional C-ABI helpers (write_owner_addr, prometheus_metrics, flush_all!) degrade gracefully if fiddle is unavailable.
-end
 require "sqlite3"
 require_relative "litebucket/version"
+require_relative "litebucket/native_abi"
 require_relative "litebucket/write_forwarding_middleware"
 require_relative "litebucket/metrics_endpoint"
 require_relative "litebucket/durable_commits"
@@ -391,10 +387,10 @@ module LiteBucket
       }.compact
 
       json = JSON.generate(payload)
-      err_buf = +"\0" * 1024
-      id = fn.call(Fiddle::Pointer[json], Fiddle::Pointer[err_buf], err_buf.bytesize)
+      err_buf = NativeABI::OutBuf.new(1024)
+      id = fn.call(json, err_buf, err_buf.size)
       if id <= 0
-        msg = err_buf.split("\0", 2).first.to_s.strip
+        msg = err_buf.read_c_string.strip
         raise "LiteBucket.start_replicator failed: #{msg.empty? ? 'unknown error' : msg}"
       end
 
@@ -465,7 +461,7 @@ module LiteBucket
       fn = fiddle_prefix_exists_fn
       raise "liblitebucket does not export litebucket_prefix_exists (upgrade liblitebucket.so)" unless fn
 
-      rc = fn.call(Fiddle::Pointer[prefix.to_s])
+      rc = fn.call(prefix.to_s)
       raise "LiteBucket.prefix_exists?(#{prefix.inspect}) failed (check S3/R2 credentials)" if rc < 0
 
       rc == 1
@@ -485,7 +481,7 @@ module LiteBucket
       fn = fiddle_shred_prefix_fn
       raise "liblitebucket does not export litebucket_shred_prefix (upgrade liblitebucket.so)" unless fn
 
-      deleted = fn.call(Fiddle::Pointer[prefix.to_s])
+      deleted = fn.call(prefix.to_s)
       raise "LiteBucket.shred_prefix!(#{prefix.inspect}) failed" if deleted < 0
 
       deleted
@@ -517,8 +513,7 @@ module LiteBucket
       fn = fiddle_flush_staged_fn
       return nil unless fn
 
-      ptr = prefix ? Fiddle::Pointer[prefix.to_s] : Fiddle::NULL
-      txid = fn.call(ptr)
+      txid = fn.call(prefix&.to_s)
       txid >= 0 ? txid : nil
     rescue StandardError
       nil
@@ -538,8 +533,7 @@ module LiteBucket
       fn = fiddle_catch_up_prefix_fn
       return nil unless fn
 
-      ptr = prefix ? Fiddle::Pointer[prefix.to_s] : Fiddle::NULL
-      txid = fn.call(ptr)
+      txid = fn.call(prefix&.to_s)
       txid >= 0 ? txid : nil
     rescue StandardError
       nil
@@ -553,8 +547,7 @@ module LiteBucket
       fn = fiddle_effective_txid_fn
       return nil unless fn
 
-      ptr = prefix ? Fiddle::Pointer[prefix.to_s] : Fiddle::NULL
-      txid = fn.call(ptr)
+      txid = fn.call(prefix&.to_s)
       txid >= 0 ? txid : nil
     rescue StandardError
       nil
@@ -569,8 +562,7 @@ module LiteBucket
       fn = fiddle_catch_up_to_txid_fn
       return catch_up_prefix!(prefix) unless fn
 
-      ptr = prefix ? Fiddle::Pointer[prefix.to_s] : Fiddle::NULL
-      txid = fn.call(ptr, target_txid.to_i, max_wait_ms.to_i)
+      txid = fn.call(prefix&.to_s, target_txid.to_i, max_wait_ms.to_i)
       txid >= 0 ? txid : nil
     rescue StandardError
       nil
@@ -645,10 +637,9 @@ module LiteBucket
       fn = fiddle_write_owner_fn
       return nil unless fn
 
-      buf = +"\0" * 512
-      prefix_arg = prefix ? Fiddle::Pointer[prefix.to_s] : Fiddle::NULL
-      n = fn.call(prefix_arg, buf, buf.bytesize)
-      n > 0 ? buf.byteslice(0, n) : nil
+      buf = NativeABI::OutBuf.new(512)
+      n = fn.call(prefix&.to_s, buf, buf.size)
+      n > 0 ? buf.read_bytes(n) : nil
     rescue StandardError
       nil
     end
@@ -663,9 +654,9 @@ module LiteBucket
       fn = fiddle_write_owner_or_probe_fn
       return write_owner_addr(prefix) unless fn
 
-      buf = +"\0" * 512
-      n = fn.call(Fiddle::Pointer[prefix.to_s], buf, buf.bytesize)
-      n > 0 ? buf.byteslice(0, n) : nil
+      buf = NativeABI::OutBuf.new(512)
+      n = fn.call(prefix.to_s, buf, buf.size)
+      n > 0 ? buf.read_bytes(n) : nil
     rescue StandardError
       nil
     end
@@ -675,7 +666,7 @@ module LiteBucket
       return nil unless @loaded_path && prefix && !prefix.to_s.empty?
 
       fn = fiddle_invalidate_cached_owner_fn
-      fn&.call(Fiddle::Pointer[prefix.to_s])
+      fn&.call(prefix.to_s)
       nil
     rescue StandardError
       nil
@@ -690,9 +681,9 @@ module LiteBucket
 
       cap = 16_384
       2.times do
-        buf = +"\0" * cap
+        buf = NativeABI::OutBuf.new(cap)
         n = fn.call(buf, cap)
-        return buf.byteslice(0, n) if n >= 0
+        return buf.read_bytes(n) if n >= 0
 
         cap = (-n) + 16
       end
@@ -748,284 +739,109 @@ module LiteBucket
 
     private
 
-    def fiddle_handle
-      return nil unless defined?(Fiddle)
+    def bind_native(ivar, sym, arg_types, ret_type, blocking: false)
+      return instance_variable_get(ivar) if instance_variable_defined?(ivar)
 
-      @fiddle_handle ||= Fiddle.dlopen(@loaded_path)
+      fn = NativeABI.bind(@loaded_path, sym, arg_types, ret_type, blocking: blocking)
+      instance_variable_set(ivar, fn)
     end
 
     def fiddle_write_owner_fn
-      return nil unless fiddle_handle
-
-      @fiddle_write_owner_fn ||= Fiddle::Function.new(
-        fiddle_handle["litebucket_write_owner_addr"],
-        [Fiddle::TYPE_VOIDP, Fiddle::TYPE_VOIDP, Fiddle::TYPE_SIZE_T],
-        Fiddle::TYPE_SSIZE_T
-      )
+      bind_native(:@fiddle_write_owner_fn, "litebucket_write_owner_addr", %i[string out_buf size_t], :ssize_t)
     end
 
     def fiddle_metrics_fn
-      return nil unless fiddle_handle
-
-      @fiddle_metrics_fn ||= Fiddle::Function.new(
-        fiddle_handle["litebucket_prometheus_metrics"],
-        [Fiddle::TYPE_VOIDP, Fiddle::TYPE_SIZE_T],
-        Fiddle::TYPE_SSIZE_T
-      )
+      bind_native(:@fiddle_metrics_fn, "litebucket_prometheus_metrics", %i[out_buf size_t], :ssize_t)
     end
 
     def fiddle_flush_all_fn
-      return @fiddle_flush_all_fn if defined?(@fiddle_flush_all_fn)
-
-      @fiddle_flush_all_fn = begin
-        return nil unless fiddle_handle
-
-        sym = fiddle_handle["litebucket_flush_all"]
-        Fiddle::Function.new(sym, [], Fiddle::TYPE_SIZE_T)
-      rescue StandardError
-        nil
-      end
+      bind_native(:@fiddle_flush_all_fn, "litebucket_flush_all", [], :size_t, blocking: true)
     end
 
     def fiddle_prefix_exists_fn
-      return @fiddle_prefix_exists_fn if defined?(@fiddle_prefix_exists_fn)
-
-      @fiddle_prefix_exists_fn = begin
-        return nil unless fiddle_handle
-
-        sym = fiddle_handle["litebucket_prefix_exists"]
-        Fiddle::Function.new(sym, [Fiddle::TYPE_VOIDP], Fiddle::TYPE_INT)
-      rescue StandardError
-        nil
-      end
+      bind_native(:@fiddle_prefix_exists_fn, "litebucket_prefix_exists", %i[string], :int, blocking: true)
     end
 
     def fiddle_shred_prefix_fn
-      return @fiddle_shred_prefix_fn if defined?(@fiddle_shred_prefix_fn)
-
-      @fiddle_shred_prefix_fn = begin
-        return nil unless fiddle_handle
-
-        sym = fiddle_handle["litebucket_shred_prefix"]
-        Fiddle::Function.new(sym, [Fiddle::TYPE_VOIDP], Fiddle::TYPE_SSIZE_T)
-      rescue StandardError
-        nil
-      end
+      bind_native(:@fiddle_shred_prefix_fn, "litebucket_shred_prefix", %i[string], :ssize_t, blocking: true)
     end
 
     def fiddle_flush_staged_fn
-      return @fiddle_flush_staged_fn if defined?(@fiddle_flush_staged_fn)
-
-      @fiddle_flush_staged_fn = begin
-        return nil unless fiddle_handle
-
-        sym = fiddle_handle["litebucket_flush_staged"]
-        Fiddle::Function.new(sym, [Fiddle::TYPE_VOIDP], Fiddle::TYPE_LONG_LONG)
-      rescue StandardError
-        nil
-      end
+      bind_native(:@fiddle_flush_staged_fn, "litebucket_flush_staged", %i[string], :int64, blocking: true)
     end
 
     def fiddle_catch_up_prefix_fn
-      return @fiddle_catch_up_prefix_fn if defined?(@fiddle_catch_up_prefix_fn)
-
-      @fiddle_catch_up_prefix_fn = begin
-        return nil unless fiddle_handle
-
-        sym = fiddle_handle["litebucket_catch_up_prefix"]
-        Fiddle::Function.new(sym, [Fiddle::TYPE_VOIDP], Fiddle::TYPE_LONG_LONG)
-      rescue StandardError
-        nil
-      end
+      bind_native(:@fiddle_catch_up_prefix_fn, "litebucket_catch_up_prefix", %i[string], :int64, blocking: true)
     end
 
     def fiddle_last_error_fn
-      return @fiddle_last_error_fn if defined?(@fiddle_last_error_fn)
-
-      @fiddle_last_error_fn = begin
-        return nil unless fiddle_handle
-
-        sym = fiddle_handle["litebucket_last_error"]
-        Fiddle::Function.new(sym, [Fiddle::TYPE_VOIDP, Fiddle::TYPE_SIZE_T], Fiddle::TYPE_SSIZE_T)
-      rescue StandardError
-        nil
-      end
+      bind_native(:@fiddle_last_error_fn, "litebucket_last_error", %i[out_buf size_t], :ssize_t)
     end
 
     def fiddle_doctor_fn
-      return @fiddle_doctor_fn if defined?(@fiddle_doctor_fn)
-
-      @fiddle_doctor_fn = begin
-        return nil unless fiddle_handle
-
-        sym = fiddle_handle["litebucket_doctor"]
-        Fiddle::Function.new(sym, [Fiddle::TYPE_VOIDP, Fiddle::TYPE_SIZE_T], Fiddle::TYPE_SSIZE_T)
-      rescue StandardError
-        nil
-      end
+      bind_native(:@fiddle_doctor_fn, "litebucket_doctor", %i[out_buf size_t], :ssize_t, blocking: true)
     end
 
     def fiddle_begin_shutdown_drain_fn
-      return @fiddle_begin_shutdown_drain_fn if defined?(@fiddle_begin_shutdown_drain_fn)
-
-      @fiddle_begin_shutdown_drain_fn = begin
-        return nil unless fiddle_handle
-
-        sym = fiddle_handle["litebucket_begin_shutdown_drain"]
-        Fiddle::Function.new(sym, [], Fiddle::TYPE_SIZE_T)
-      rescue StandardError
-        nil
-      end
+      bind_native(:@fiddle_begin_shutdown_drain_fn, "litebucket_begin_shutdown_drain", [], :size_t, blocking: true)
     end
 
     def fiddle_is_draining_fn
-      return @fiddle_is_draining_fn if defined?(@fiddle_is_draining_fn)
-
-      @fiddle_is_draining_fn = begin
-        return nil unless fiddle_handle
-
-        sym = fiddle_handle["litebucket_is_draining"]
-        Fiddle::Function.new(sym, [], Fiddle::TYPE_INT)
-      rescue StandardError
-        nil
-      end
+      bind_native(:@fiddle_is_draining_fn, "litebucket_is_draining", [], :int)
     end
 
     def fiddle_effective_txid_fn
-      return @fiddle_effective_txid_fn if defined?(@fiddle_effective_txid_fn)
-
-      @fiddle_effective_txid_fn = begin
-        return nil unless fiddle_handle
-
-        sym = fiddle_handle["litebucket_effective_txid"]
-        Fiddle::Function.new(sym, [Fiddle::TYPE_VOIDP], Fiddle::TYPE_LONG_LONG)
-      rescue StandardError
-        nil
-      end
+      bind_native(:@fiddle_effective_txid_fn, "litebucket_effective_txid", %i[string], :int64)
     end
 
     def fiddle_catch_up_to_txid_fn
-      return @fiddle_catch_up_to_txid_fn if defined?(@fiddle_catch_up_to_txid_fn)
-
-      @fiddle_catch_up_to_txid_fn = begin
-        return nil unless fiddle_handle
-
-        sym = fiddle_handle["litebucket_catch_up_to_txid"]
-        Fiddle::Function.new(
-          sym,
-          [Fiddle::TYPE_VOIDP, Fiddle::TYPE_LONG_LONG, Fiddle::TYPE_LONG_LONG],
-          Fiddle::TYPE_LONG_LONG
-        )
-      rescue StandardError
-        nil
-      end
+      bind_native(:@fiddle_catch_up_to_txid_fn, "litebucket_catch_up_to_txid", %i[string int64 int64], :int64, blocking: true)
     end
 
     def fiddle_write_owner_or_probe_fn
-      return @fiddle_write_owner_or_probe_fn if defined?(@fiddle_write_owner_or_probe_fn)
-
-      @fiddle_write_owner_or_probe_fn = begin
-        return nil unless fiddle_handle
-
-        sym = fiddle_handle["litebucket_write_owner_addr_or_probe"]
-        Fiddle::Function.new(
-          sym,
-          [Fiddle::TYPE_VOIDP, Fiddle::TYPE_VOIDP, Fiddle::TYPE_SIZE_T],
-          Fiddle::TYPE_SSIZE_T
-        )
-      rescue StandardError
-        nil
-      end
+      bind_native(:@fiddle_write_owner_or_probe_fn, "litebucket_write_owner_addr_or_probe", %i[string out_buf size_t], :ssize_t, blocking: true)
     end
 
     def fiddle_invalidate_cached_owner_fn
-      return @fiddle_invalidate_cached_owner_fn if defined?(@fiddle_invalidate_cached_owner_fn)
-
-      @fiddle_invalidate_cached_owner_fn = begin
-        return nil unless fiddle_handle
-
-        sym = fiddle_handle["litebucket_invalidate_cached_owner"]
-        Fiddle::Function.new(sym, [Fiddle::TYPE_VOIDP], Fiddle::TYPE_VOID)
-      rescue StandardError
-        nil
-      end
+      bind_native(:@fiddle_invalidate_cached_owner_fn, "litebucket_invalidate_cached_owner", %i[string], :void)
     end
 
     def fiddle_replicate_start_fn
-      return @fiddle_replicate_start_fn if defined?(@fiddle_replicate_start_fn)
-
-      @fiddle_replicate_start_fn = begin
-        return nil unless fiddle_handle
-
-        sym = fiddle_handle["litebucket_replicate_start"]
-        Fiddle::Function.new(
-          sym,
-          [Fiddle::TYPE_VOIDP, Fiddle::TYPE_VOIDP, Fiddle::TYPE_SIZE_T],
-          Fiddle::TYPE_LONG_LONG
-        )
-      rescue StandardError
-        nil
-      end
+      bind_native(:@fiddle_replicate_start_fn, "litebucket_replicate_start", %i[string out_buf size_t], :int64, blocking: true)
     end
 
     def fiddle_replicate_status_fn
-      return @fiddle_replicate_status_fn if defined?(@fiddle_replicate_status_fn)
-
-      @fiddle_replicate_status_fn = begin
-        return nil unless fiddle_handle
-
-        sym = fiddle_handle["litebucket_replicate_status"]
-        Fiddle::Function.new(
-          sym,
-          [Fiddle::TYPE_LONG_LONG, Fiddle::TYPE_VOIDP, Fiddle::TYPE_SIZE_T],
-          Fiddle::TYPE_SSIZE_T
-        )
-      rescue StandardError
-        nil
-      end
+      bind_native(:@fiddle_replicate_status_fn, "litebucket_replicate_status", %i[int64 out_buf size_t], :ssize_t)
     end
 
     def fiddle_replicate_stop_fn
-      return @fiddle_replicate_stop_fn if defined?(@fiddle_replicate_stop_fn)
-
-      @fiddle_replicate_stop_fn = begin
-        return nil unless fiddle_handle
-
-        sym = fiddle_handle["litebucket_replicate_stop"]
-        Fiddle::Function.new(
-          sym,
-          [Fiddle::TYPE_LONG_LONG, Fiddle::TYPE_VOIDP, Fiddle::TYPE_SIZE_T],
-          Fiddle::TYPE_SSIZE_T
-        )
-      rescue StandardError
-        nil
-      end
+      bind_native(:@fiddle_replicate_stop_fn, "litebucket_replicate_stop", %i[int64 out_buf size_t], :ssize_t, blocking: true)
     end
 
     def read_c_string_from_handle_fn(fn, handle_id, initial_cap: 1024)
-      buf = +"\0" * initial_cap
-      len = fn.call(handle_id, Fiddle::Pointer[buf], buf.bytesize)
+      buf = NativeABI::OutBuf.new(initial_cap)
+      len = fn.call(handle_id, buf, buf.size)
       return nil if len == -1
 
       if len < 0
-        buf = +"\0" * (-len + 1)
-        len = fn.call(handle_id, Fiddle::Pointer[buf], buf.bytesize)
+        buf = NativeABI::OutBuf.new(-len + 1)
+        len = fn.call(handle_id, buf, buf.size)
       end
       return nil if len <= 0
 
-      buf.byteslice(0, len)
+      buf.read_bytes(len)
     end
 
     def read_c_string_from_fn(fn, initial_cap: 1024)
-      buf = +"\0" * initial_cap
-      len = fn.call(Fiddle::Pointer[buf], buf.bytesize)
+      buf = NativeABI::OutBuf.new(initial_cap)
+      len = fn.call(buf, buf.size)
       if len < 0
-        buf = +"\0" * (-len + 1)
-        len = fn.call(Fiddle::Pointer[buf], buf.bytesize)
+        buf = NativeABI::OutBuf.new(-len + 1)
+        len = fn.call(buf, buf.size)
       end
       return nil if len <= 0
 
-      buf.byteslice(0, len)
+      buf.read_bytes(len)
     end
 
     def default_sub_prefix(suffix)
