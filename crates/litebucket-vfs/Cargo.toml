@@ -1,6 +1,6 @@
 [package]
 name = "litebucket-vfs"
-version = "0.1.22"
+version = "0.1.23"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -20,7 +20,7 @@ bytes.workspace = true
 chrono.workspace = true
 crc.workspace = true
 hex.workspace = true
-litebucket-cas = { version = "0.1.7", path = "../litebucket-cas" }
+litebucket-cas = { version = "0.1.8", path = "../litebucket-cas" }
 parking_lot.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

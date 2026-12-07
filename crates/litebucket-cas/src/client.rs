@@ -81,39 +81,79 @@ impl S3Config {
         }
     }
 
-    fn first_non_empty_env(names: &[&str]) -> Option<String> {
-        for name in names {
-            if let Ok(v) = std::env::var(name) {
+    fn first_non_empty_from<F>(get: &F, names: &[&'static str]) -> Option<(&'static str, String)>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        for &name in names {
+            if let Some(v) = get(name) {
                 let trimmed = v.trim();
                 if !trimmed.is_empty() {
-                    return Some(trimmed.to_string());
+                    return Some((name, trimmed.to_string()));
                 }
             }
         }
         None
     }
 
+    fn endpoint_host_lower(endpoint: &str) -> String {
+        let rest = endpoint
+            .strip_prefix("https://")
+            .or_else(|| endpoint.strip_prefix("http://"))
+            .unwrap_or(endpoint);
+        let authority = rest.split('/').next().unwrap_or(rest);
+        let host = authority.split(':').next().unwrap_or(authority);
+        host.to_ascii_lowercase()
+    }
+
+    fn host_is_r2(host_lower: &str) -> bool {
+        host_lower == "r2.cloudflarestorage.com"
+            || host_lower.ends_with(".r2.cloudflarestorage.com")
+            || host_lower == "laravel.cloud"
+            || host_lower.ends_with(".laravel.cloud")
+    }
+
+    fn host_is_aws(host_lower: &str) -> bool {
+        host_lower == "amazonaws.com" || host_lower.ends_with(".amazonaws.com")
+    }
+
     /// Load S3 / Cloudflare R2 / Laravel Cloud Object Storage configuration from environment
     /// variables. Recognizes `LITEBUCKET_*`, `S3_*`, `LITESTREAM_*`, Laravel Cloud
     /// `FILESYSTEM_*`, and standard `AWS_*` variable names.
+    ///
+    /// **Credential isolation:** when dedicated `LITEBUCKET_ACCESS_KEY_ID`,
+    /// `LITEBUCKET_SECRET_ACCESS_KEY`, or `LITEBUCKET_ENDPOINT` variables are set, LiteBucket
+    /// does not bleed unrelated `AWS_SESSION_TOKEN`, `AWS_ENDPOINT_URL`, or `AWS_REGION` values
+    /// from other AWS services (SES, Bedrock, user uploads) into the LiteBucket client.
     ///
     /// Fails fast with `S3Error::Config` when required settings (`endpoint`, `bucket`,
     /// `access_key`, `secret_key`) are missing — set `LITEBUCKET_DEV_DEFAULTS=1` (or call
     /// [`S3Config::local_dev`]) for local dev defaults.
     pub fn from_env() -> Result<Self, S3Error> {
-        let allow_dev_defaults = std::env::var("LITEBUCKET_DEV_DEFAULTS")
-            .ok()
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    /// Pure lookup-based constructor (used by [`Self::from_env`] and unit tests).
+    pub(crate) fn from_lookup<F>(get: F) -> Result<Self, S3Error>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let allow_dev_defaults = get("LITEBUCKET_DEV_DEFAULTS")
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
 
-        let bucket = Self::first_non_empty_env(&[
-            "LITEBUCKET_BUCKET",
-            "S3_BUCKET",
-            "LITESTREAM_BUCKET",
-            "LITESTREAM_REPLICA_BUCKET",
-            "FILESYSTEM_BUCKET",
-            "AWS_BUCKET",
-        ])
+        let bucket = Self::first_non_empty_from(
+            &get,
+            &[
+                "LITEBUCKET_BUCKET",
+                "S3_BUCKET",
+                "LITESTREAM_BUCKET",
+                "LITESTREAM_REPLICA_BUCKET",
+                "FILESYSTEM_BUCKET",
+                "AWS_BUCKET",
+            ],
+        )
+        .map(|(_, v)| v)
         .or_else(|| allow_dev_defaults.then(|| "frontier".to_string()))
         .ok_or_else(|| {
             S3Error::Config(
@@ -122,27 +162,52 @@ impl S3Config {
             )
         })?;
 
-        let explicit_region = Self::first_non_empty_env(&[
-            "LITEBUCKET_REGION",
-            "S3_REGION",
-            "LITESTREAM_REPLICA_REGION",
-            "FILESYSTEM_REGION",
-            "AWS_DEFAULT_REGION",
-            "AWS_REGION",
-        ]);
+        let dedicated_lb_creds = Self::first_non_empty_from(
+            &get,
+            &["LITEBUCKET_ACCESS_KEY_ID", "LITEBUCKET_SECRET_ACCESS_KEY"],
+        )
+        .is_some();
+        let dedicated_lb_endpoint =
+            Self::first_non_empty_from(&get, &["LITEBUCKET_ENDPOINT"]).is_some();
+        let dedicated_lb_provider = dedicated_lb_creds || dedicated_lb_endpoint;
 
-        let endpoint = Self::first_non_empty_env(&[
-            "LITEBUCKET_ENDPOINT",
-            "S3_ENDPOINT",
-            "LITESTREAM_ENDPOINT",
-            "LITESTREAM_REPLICA_ENDPOINT",
-            "FILESYSTEM_ENDPOINT",
-            "FILESYSTEM_URL",
-            "AWS_ENDPOINT",
-            "AWS_ENDPOINT_URL_S3",
-            "AWS_ENDPOINT_URL",
-            "AWS_URL",
-        ])
+        let explicit_region = if dedicated_lb_provider {
+            Self::first_non_empty_from(&get, &["LITEBUCKET_REGION"]).map(|(_, v)| v)
+        } else {
+            Self::first_non_empty_from(
+                &get,
+                &[
+                    "LITEBUCKET_REGION",
+                    "S3_REGION",
+                    "LITESTREAM_REPLICA_REGION",
+                    "FILESYSTEM_REGION",
+                    "AWS_DEFAULT_REGION",
+                    "AWS_REGION",
+                ],
+            )
+            .map(|(_, v)| v)
+        };
+
+        // Note: intentionally excludes `AWS_URL` and `FILESYSTEM_URL`, which in Laravel/Rails apps
+        // are public CloudFront/R2 CDN asset URLs rather than S3 API endpoints.
+        let endpoint = if dedicated_lb_provider {
+            Self::first_non_empty_from(&get, &["LITEBUCKET_ENDPOINT"]).map(|(_, v)| v)
+        } else {
+            Self::first_non_empty_from(
+                &get,
+                &[
+                    "LITEBUCKET_ENDPOINT",
+                    "S3_ENDPOINT",
+                    "LITESTREAM_ENDPOINT",
+                    "LITESTREAM_REPLICA_ENDPOINT",
+                    "FILESYSTEM_ENDPOINT",
+                    "AWS_ENDPOINT",
+                    "AWS_ENDPOINT_URL_S3",
+                    "AWS_ENDPOINT_URL",
+                ],
+            )
+            .map(|(_, v)| v)
+        }
         .or_else(|| allow_dev_defaults.then(|| "http://127.0.0.1:59000".to_string()))
         .or_else(|| {
             // Standard AWS S3: if no custom endpoint is set (and region isn't R2's `"auto"`),
@@ -161,72 +226,111 @@ impl S3Config {
             )
         })?;
 
+        let host_lower = Self::endpoint_host_lower(&endpoint);
+        let is_r2 = Self::host_is_r2(&host_lower);
+        let is_aws = Self::host_is_aws(&host_lower);
+
         let region = explicit_region.unwrap_or_else(|| {
-            if endpoint.contains("r2.cloudflarestorage.com")
-                || endpoint.contains("laravel.cloud")
-            {
+            if is_r2 {
                 "auto".to_string()
             } else {
                 "us-east-1".to_string()
             }
         });
 
-        let access_key = Self::first_non_empty_env(&[
-            "LITEBUCKET_ACCESS_KEY_ID",
-            "S3_ACCESS_KEY_ID",
-            "LITESTREAM_ACCESS_KEY_ID",
-            "FILESYSTEM_ACCESS_KEY_ID",
-            "AWS_ACCESS_KEY_ID",
-        ])
-        .or_else(|| allow_dev_defaults.then(|| "lsadmin".to_string()))
-        .ok_or_else(|| {
-            S3Error::Config(
-                "missing S3 access key: set LITEBUCKET_ACCESS_KEY_ID, AWS_ACCESS_KEY_ID, or FILESYSTEM_ACCESS_KEY_ID"
-                    .to_string(),
+        let (ak_source, access_key) = if dedicated_lb_creds {
+            Self::first_non_empty_from(&get, &["LITEBUCKET_ACCESS_KEY_ID"]).ok_or_else(|| {
+                S3Error::Config(
+                    "LITEBUCKET_SECRET_ACCESS_KEY is set without LITEBUCKET_ACCESS_KEY_ID"
+                        .to_string(),
+                )
+            })?
+        } else {
+            Self::first_non_empty_from(
+                &get,
+                &[
+                    "LITEBUCKET_ACCESS_KEY_ID",
+                    "S3_ACCESS_KEY_ID",
+                    "LITESTREAM_ACCESS_KEY_ID",
+                    "FILESYSTEM_ACCESS_KEY_ID",
+                    "AWS_ACCESS_KEY_ID",
+                ],
             )
-        })?;
+            .or_else(|| allow_dev_defaults.then(|| ("LITEBUCKET_DEV_DEFAULTS", "lsadmin".to_string())))
+            .ok_or_else(|| {
+                S3Error::Config(
+                    "missing S3 access key: set LITEBUCKET_ACCESS_KEY_ID, AWS_ACCESS_KEY_ID, or FILESYSTEM_ACCESS_KEY_ID"
+                        .to_string(),
+                )
+            })?
+        };
 
-        let secret_key = Self::first_non_empty_env(&[
-            "LITEBUCKET_SECRET_ACCESS_KEY",
-            "S3_SECRET_ACCESS_KEY",
-            "LITESTREAM_SECRET_ACCESS_KEY",
-            "FILESYSTEM_SECRET_ACCESS_KEY",
-            "AWS_SECRET_ACCESS_KEY",
-        ])
-        .or_else(|| allow_dev_defaults.then(|| "lsadminsecret".to_string()))
-        .ok_or_else(|| {
-            S3Error::Config(
-                "missing S3 secret key: set LITEBUCKET_SECRET_ACCESS_KEY, AWS_SECRET_ACCESS_KEY, or FILESYSTEM_SECRET_ACCESS_KEY"
-                    .to_string(),
+        let secret_key = if dedicated_lb_creds {
+            Self::first_non_empty_from(&get, &["LITEBUCKET_SECRET_ACCESS_KEY"])
+                .map(|(_, v)| v)
+                .ok_or_else(|| {
+                    S3Error::Config(
+                        "LITEBUCKET_ACCESS_KEY_ID is set without LITEBUCKET_SECRET_ACCESS_KEY"
+                            .to_string(),
+                    )
+                })?
+        } else {
+            Self::first_non_empty_from(
+                &get,
+                &[
+                    "LITEBUCKET_SECRET_ACCESS_KEY",
+                    "S3_SECRET_ACCESS_KEY",
+                    "LITESTREAM_SECRET_ACCESS_KEY",
+                    "FILESYSTEM_SECRET_ACCESS_KEY",
+                    "AWS_SECRET_ACCESS_KEY",
+                ],
             )
-        })?;
+            .map(|(_, v)| v)
+            .or_else(|| allow_dev_defaults.then(|| "lsadminsecret".to_string()))
+            .ok_or_else(|| {
+                S3Error::Config(
+                    "missing S3 secret key: set LITEBUCKET_SECRET_ACCESS_KEY, AWS_SECRET_ACCESS_KEY, or FILESYSTEM_SECRET_ACCESS_KEY"
+                        .to_string(),
+                )
+            })?
+        };
 
-        let session_token = Self::first_non_empty_env(&[
-            "LITEBUCKET_SESSION_TOKEN",
-            "S3_SESSION_TOKEN",
-            "FILESYSTEM_SESSION_TOKEN",
-            "AWS_SESSION_TOKEN",
-        ]);
+        // Match session token strictly to the namespace that supplied `access_key` so an unrelated
+        // AWS STS `AWS_SESSION_TOKEN` is never attached to dedicated `LITEBUCKET_*` or R2 keys!
+        let session_token_vars: &[&str] = match ak_source {
+            "LITEBUCKET_ACCESS_KEY_ID" => &["LITEBUCKET_SESSION_TOKEN"],
+            "S3_ACCESS_KEY_ID" => &["S3_SESSION_TOKEN"],
+            "LITESTREAM_ACCESS_KEY_ID" => &["LITESTREAM_SESSION_TOKEN"],
+            "FILESYSTEM_ACCESS_KEY_ID" => &["FILESYSTEM_SESSION_TOKEN"],
+            "AWS_ACCESS_KEY_ID" => &["AWS_SESSION_TOKEN"],
+            _ => &[],
+        };
+        let session_token = Self::first_non_empty_from(&get, session_token_vars).map(|(_, v)| v);
 
-        let force_path_style = Self::first_non_empty_env(&[
-            "LITEBUCKET_FORCE_PATH_STYLE",
-            "S3_FORCE_PATH_STYLE",
-            "FILESYSTEM_USE_PATH_STYLE_ENDPOINT",
-            "AWS_USE_PATH_STYLE_ENDPOINT",
-        ])
+        let force_path_style = if dedicated_lb_provider {
+            Self::first_non_empty_from(&get, &["LITEBUCKET_FORCE_PATH_STYLE"]).map(|(_, v)| v)
+        } else {
+            Self::first_non_empty_from(
+                &get,
+                &[
+                    "LITEBUCKET_FORCE_PATH_STYLE",
+                    "S3_FORCE_PATH_STYLE",
+                    "FILESYSTEM_USE_PATH_STYLE_ENDPOINT",
+                    "AWS_USE_PATH_STYLE_ENDPOINT",
+                ],
+            )
+            .map(|(_, v)| v)
+        }
         .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-        .unwrap_or_else(|| !endpoint.contains(".amazonaws.com"));
+        .unwrap_or(!is_aws);
 
-        let connect_timeout_ms = std::env::var("S3_CONNECT_TIMEOUT_MS")
-            .ok()
+        let connect_timeout_ms = get("S3_CONNECT_TIMEOUT_MS")
             .and_then(|s| s.parse().ok())
             .unwrap_or(5_000);
-        let request_timeout_ms = std::env::var("S3_REQUEST_TIMEOUT_MS")
-            .ok()
+        let request_timeout_ms = get("S3_REQUEST_TIMEOUT_MS")
             .and_then(|s| s.parse().ok())
             .unwrap_or(30_000);
-        let max_retries = std::env::var("S3_MAX_RETRIES")
-            .ok()
+        let max_retries = get("S3_MAX_RETRIES")
             .and_then(|s| s.parse().ok())
             .unwrap_or(3);
 
@@ -338,7 +442,13 @@ impl S3Config {
                     self.bucket
                 )));
             }
-            Ok(format!("{}.{host}", self.bucket))
+            let host_lower = host.to_ascii_lowercase();
+            let bucket_prefix = format!("{}.", self.bucket.to_ascii_lowercase());
+            if host_lower.starts_with(&bucket_prefix) {
+                Ok(host.to_string())
+            } else {
+                Ok(format!("{}.{host}", self.bucket))
+            }
         }
     }
 
@@ -623,6 +733,21 @@ impl S3Client {
         let head_status = head_resp.status().as_u16();
         if head_status == 200 {
             return Ok(());
+        }
+        if head_status == 301 {
+            let actual_region = head_resp
+                .headers()
+                .get("x-amz-bucket-region")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("unknown");
+            return Err(S3Error::Status {
+                status: 301,
+                key: self.config.bucket.clone(),
+                body: format!(
+                    "bucket '{}' is in region '{}' (configured '{}') — set LITEBUCKET_REGION={} or AWS_REGION={}",
+                    self.config.bucket, actual_region, self.config.region, actual_region, actual_region
+                ),
+            });
         }
         if head_status == 403 {
             // Some object-scoped R2/IAM tokens disallow HeadBucket while permitting ListObjectsV2.
@@ -1361,6 +1486,21 @@ impl BlockingS3Client {
         let head_status = head_resp.status().as_u16();
         if head_status == 200 {
             return Ok(());
+        }
+        if head_status == 301 {
+            let actual_region = head_resp
+                .headers()
+                .get("x-amz-bucket-region")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("unknown");
+            return Err(S3Error::Status {
+                status: 301,
+                key: self.config.bucket.clone(),
+                body: format!(
+                    "bucket '{}' is in region '{}' (configured '{}') — set LITEBUCKET_REGION={} or AWS_REGION={}",
+                    self.config.bucket, actual_region, self.config.region, actual_region, actual_region
+                ),
+            });
         }
         if head_status == 403 {
             if self.list_prefix("__litebucket_probe__/").is_ok() {
@@ -2219,5 +2359,85 @@ mod tests {
         let (items, next) = parse_list_v2_xml(not_trunc);
         assert_eq!(items.len(), 1);
         assert_eq!(next, None);
+    }
+
+    #[test]
+    fn from_lookup_isolates_litebucket_from_aws_and_ignores_cdn_urls() {
+        let lookup = |pairs: &[(&str, &str)]| {
+            let map: std::collections::HashMap<String, String> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect();
+            S3Config::from_lookup(move |k| map.get(k).cloned())
+        };
+
+        // 1. Dedicated LITEBUCKET_* for R2 must NOT inherit unrelated AWS_REGION or AWS_SESSION_TOKEN!
+        let r2 = lookup(&[
+            ("AWS_REGION", "us-west-2"),
+            ("AWS_ACCESS_KEY_ID", "aws-sts-key"),
+            ("AWS_SECRET_ACCESS_KEY", "aws-sts-secret"),
+            ("AWS_SESSION_TOKEN", "aws-sts-token"),
+            ("AWS_BUCKET", "user-uploads"),
+            ("LITEBUCKET_ENDPOINT", "https://acct123.r2.cloudflarestorage.com"),
+            ("LITEBUCKET_BUCKET", "sqlite-prod"),
+            ("LITEBUCKET_ACCESS_KEY_ID", "r2-key"),
+            ("LITEBUCKET_SECRET_ACCESS_KEY", "r2-secret"),
+        ])
+        .unwrap();
+        assert_eq!(r2.bucket, "sqlite-prod");
+        assert_eq!(r2.region, "auto");
+        assert_eq!(r2.access_key, "r2-key");
+        assert_eq!(r2.session_token, None);
+        assert!(r2.force_path_style);
+
+        // 2. Dedicated LITEBUCKET_* for AWS S3 must NOT inherit an unrelated R2 AWS_ENDPOINT_URL!
+        let aws_isolated = lookup(&[
+            ("AWS_ENDPOINT_URL", "https://acct999.r2.cloudflarestorage.com"),
+            ("AWS_REGION", "auto"),
+            ("AWS_ACCESS_KEY_ID", "r2-uploads-key"),
+            ("AWS_SECRET_ACCESS_KEY", "r2-uploads-secret"),
+            ("LITEBUCKET_BUCKET", "aws-sqlite-prod"),
+            ("LITEBUCKET_ACCESS_KEY_ID", "aws-db-key"),
+            ("LITEBUCKET_SECRET_ACCESS_KEY", "aws-db-secret"),
+        ])
+        .unwrap();
+        assert_eq!(aws_isolated.endpoint, "https://s3.us-east-1.amazonaws.com");
+        assert_eq!(aws_isolated.region, "us-east-1");
+        assert!(!aws_isolated.force_path_style);
+
+        // 3. Public CDN URLs (AWS_URL / FILESYSTEM_URL) must NOT hijack the S3 API endpoint!
+        let cdn = lookup(&[
+            ("AWS_URL", "https://cdn.example.com"),
+            ("FILESYSTEM_URL", "https://pub-123.r2.dev"),
+            ("LITEBUCKET_BUCKET", "my-aws-db"),
+            ("AWS_ACCESS_KEY_ID", "ak"),
+            ("AWS_SECRET_ACCESS_KEY", "sk"),
+        ])
+        .unwrap();
+        assert_eq!(cdn.endpoint, "https://s3.us-east-1.amazonaws.com");
+        assert_eq!(cdn.region, "us-east-1");
+        assert!(!cdn.force_path_style);
+
+        // 4. Half-configured dedicated LITEBUCKET_ACCESS_KEY_ID must fail fast instead of mixing with AWS_SECRET_ACCESS_KEY!
+        let half = lookup(&[
+            ("LITEBUCKET_BUCKET", "my-db"),
+            ("LITEBUCKET_ACCESS_KEY_ID", "lb-only-key"),
+            ("AWS_SECRET_ACCESS_KEY", "unrelated-aws-secret"),
+        ]);
+        assert!(half.is_err());
+
+        // 5. Bucket-qualified AWS endpoint must not double-prepend the bucket in Host header!
+        let mut prequalified = cfg("https://my-bucket.s3.us-east-1.amazonaws.com", false);
+        prequalified.bucket = "my-bucket".into();
+        assert_eq!(
+            prequalified.host_header().unwrap(),
+            "my-bucket.s3.us-east-1.amazonaws.com"
+        );
+
+        // 6. Hostname-only matching (substring in path does not fool AWS/R2 detection)
+        assert!(!S3Config::host_is_aws("evil-amazonaws.com"));
+        assert!(S3Config::host_is_aws("s3.us-east-1.amazonaws.com"));
+        assert!(!S3Config::host_is_r2("evil-r2.cloudflarestorage.com"));
+        assert!(S3Config::host_is_r2("acct.eu.r2.cloudflarestorage.com"));
     }
 }

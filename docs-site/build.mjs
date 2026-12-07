@@ -17,9 +17,9 @@ import { createHighlighter } from 'shiki';
 const here = dirname(fileURLToPath(import.meta.url));
 
 const SITE = 'https://litebucket.dev';
-const VERSION = '0.2.22'; // laravel-litebucket
-const CLI_VERSION = '0.1.15'; // litebucket
-const GEM_VERSION = '0.2.13'; // litebucket RubyGem
+const VERSION = '0.3.1'; // laravel-litebucket
+const CLI_VERSION = '0.1.17'; // litebucket
+const GEM_VERSION = '0.2.14'; // litebucket RubyGem
 const LINKS = {
   demo: 'https://demo.litebucket.dev',
   github: 'https://github.com/cole-robertson/litebucket',
