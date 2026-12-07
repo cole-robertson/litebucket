@@ -173,15 +173,25 @@ impl DirtyPageBuffer {
             opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
         let mut file = opts.open(&path)?;
+        struct UnlinkOnDrop(Option<PathBuf>);
+        impl Drop for UnlinkOnDrop {
+            fn drop(&mut self) {
+                if let Some(p) = self.0.take() {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+        let mut cleanup = UnlinkOnDrop(Some(path.clone()));
         let mut offsets = BTreeMap::new();
         let mut next_offset = 0u64;
-        let existing = std::mem::take(&mut self.ram);
-        for (pgno, data) in existing {
-            let disk_bytes = encode_spill_bytes(self.encryption_key.as_ref(), pgno, next_offset, &data)?;
+        for (&pgno, data) in &self.ram {
+            let disk_bytes = encode_spill_bytes(self.encryption_key.as_ref(), pgno, next_offset, data)?;
             file.write_all(&disk_bytes)?;
             offsets.insert(pgno, next_offset);
             next_offset += disk_bytes.len() as u64;
         }
+        cleanup.0 = None;
+        self.ram.clear();
         self.spill = Some(SpillFile {
             file,
             path,
@@ -200,25 +210,18 @@ impl DirtyPageBuffer {
             self.trigger_spill()?;
         }
         if let Some(ref mut s) = self.spill {
-            let stored_len = if self.encryption_key.is_some() {
-                data.len() + AES_GCM_OVERHEAD
-            } else {
-                data.len()
-            } as u64;
-            let off = if let Some(&existing_off) = s.offsets.get(&pgno) {
-                if self.skip_spill_overwrite_update {
-                    return Ok(());
-                }
-                existing_off
-            } else {
-                let off = s.next_offset;
-                s.next_offset += stored_len;
-                s.offsets.insert(pgno, off);
-                off
-            };
+            let existing = s.offsets.get(&pgno).copied();
+            if existing.is_some() && self.skip_spill_overwrite_update {
+                return Ok(());
+            }
+            let off = existing.unwrap_or(s.next_offset);
             let disk_bytes = encode_spill_bytes(self.encryption_key.as_ref(), pgno, off, &data)?;
             s.file.seek(SeekFrom::Start(off))?;
             s.file.write_all(&disk_bytes)?;
+            if existing.is_none() {
+                s.offsets.insert(pgno, off);
+                s.next_offset = off + (disk_bytes.len() as u64);
+            }
             return Ok(());
         }
         self.ram.insert(pgno, data);
@@ -389,5 +392,26 @@ mod tests {
             "tampered encrypted spill slot must fail AEAD authentication"
         );
         assert!(buf.take_all_to_map().is_err());
+    }
+
+    #[test]
+    fn low1_spill_write_failure_preserves_offsets_and_ram_integrity() {
+        // Verify that a failed write to an already-spilled read-only file handle does NOT
+        // corrupt s.offsets or s.next_offset!
+        let mut buf = DirtyPageBuffer::new(4096, 16);
+        for pg in 1..=17u32 {
+            buf.insert(pg, vec![pg as u8; 4096]).unwrap();
+        }
+        assert!(buf.is_spilled());
+        let spill_path = buf.spill.as_ref().unwrap().path.clone();
+        let ro = OpenOptions::new().read(true).open(&spill_path).unwrap();
+        let prev_next_off = buf.spill.as_ref().unwrap().next_offset;
+        buf.spill.as_mut().unwrap().file = ro;
+
+        assert!(buf.insert(18, vec![0x18; 4096]).is_err());
+        assert!(!buf.contains_key(18), "failed spill write must not record offset for page 18");
+        assert_eq!(buf.spill.as_ref().unwrap().next_offset, prev_next_off);
+        assert_eq!(buf.len(), 17);
+        assert_eq!(buf.get(1).unwrap()[0], 1);
     }
 }

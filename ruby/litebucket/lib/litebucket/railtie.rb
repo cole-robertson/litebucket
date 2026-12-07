@@ -37,7 +37,33 @@ module LiteBucket
               tenant_resolver: LiteBucket.default_rails_tenant_resolver
             )
           else
-            app.middleware.insert_before(0, LiteBucket::WriteForwardingMiddleware)
+            # Insert AFTER local host/TLS security middleware (`ActionDispatch::HostAuthorization`
+            # and `ActionDispatch::SSL`) when present so blocked hosts or unencrypted requests are
+            # rejected locally before write-forwarding proxies them to the primary peer.
+            anchor = nil
+            security_middlewares = []
+            security_middlewares << ActionDispatch::HostAuthorization if defined?(ActionDispatch::HostAuthorization)
+            security_middlewares << ActionDispatch::SSL if defined?(ActionDispatch::SSL)
+
+            if app.middleware.respond_to?(:index) && !security_middlewares.empty?
+              anchor = security_middlewares
+                       .map { |klass| [app.middleware.index(klass), klass] }
+                       .reject { |idx, _| idx.nil? }
+                       .max_by(&:first)&.last
+            elsif app.middleware.respond_to?(:include?)
+              if defined?(ActionDispatch::SSL) && app.middleware.include?(ActionDispatch::SSL)
+                anchor = ActionDispatch::SSL
+              elsif defined?(ActionDispatch::HostAuthorization) &&
+                    app.middleware.include?(ActionDispatch::HostAuthorization)
+                anchor = ActionDispatch::HostAuthorization
+              end
+            end
+
+            if anchor && app.middleware.respond_to?(:insert_after)
+              app.middleware.insert_after(anchor, LiteBucket::WriteForwardingMiddleware)
+            else
+              app.middleware.insert_before(0, LiteBucket::WriteForwardingMiddleware)
+            end
           end
         end
       end

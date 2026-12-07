@@ -56,19 +56,40 @@ namespace :litebucket do
     require "litebucket"
 
     default_prefix = LiteBucket.default_prefix_from_env("app/primary")
+    prefix_root = default_prefix.sub(%r{/(?:primary|main)\z}, "").gsub(%r{\A/+|/+\z}, "")
     dbs = []
     if (raw = LiteBucket.env_present("LITEBUCKET_REPLICATE_DBS"))
-      raw.split(",").each do |item|
-        path, prefix = item.strip.split("=", 2)
-        next if path.to_s.strip.empty?
+      items = raw.split(",").map(&:strip).reject(&:empty?)
+      items.each do |item|
+        path, prefix = item.split("=", 2)
+        path = path.to_s.strip
+        next if path.empty?
 
-        prefix = default_prefix if prefix.to_s.strip.empty?
-        dbs << { path: path.strip, prefix: prefix.strip }
+        prefix = prefix.to_s.strip
+        if prefix.empty?
+          if items.length == 1
+            prefix = default_prefix
+          else
+            stem = File.basename(path, File.extname(path))
+            prefix = prefix_root.empty? ? stem : "#{prefix_root}/#{stem}"
+          end
+        end
+        dbs << { path: path, prefix: prefix }
       end
     elsif (single = LiteBucket.env_present("LITEBUCKET_REPLICATE_DB"))
       dbs << { path: single, prefix: default_prefix }
     elsif LiteBucket.env_present("LITEBUCKET_TENANTS_DIR").nil? && File.exist?("storage/production.sqlite3")
       dbs << { path: "storage/production.sqlite3", prefix: default_prefix }
+    end
+
+    seen_prefixes = {}
+    dbs.each do |entry|
+      norm = entry[:prefix].to_s.gsub(%r{\A/+|/+\z}, "")
+      abort("Invalid empty LiteBucket replication prefix for #{entry[:path].inspect}") if norm.empty?
+      if seen_prefixes.key?(norm)
+        abort("Duplicate LiteBucket replication prefix #{norm.inspect} for #{seen_prefixes[norm].inspect} and #{entry[:path].inspect}; specify explicit path=prefix mappings")
+      end
+      seen_prefixes[norm] = entry[:path]
     end
 
     tenants_dir = LiteBucket.env_present("LITEBUCKET_TENANTS_DIR")
@@ -78,26 +99,32 @@ namespace :litebucket do
       abort("Set LITEBUCKET_REPLICATE_DBS='storage/production.sqlite3=v2/primary' and/or LITEBUCKET_TENANTS_DIR='storage/tenants'")
     end
 
+    parse_int = lambda do |key, val|
+      Integer(val.to_s.strip, 10)
+    rescue ArgumentError
+      abort("Invalid integer for #{key}=#{val.inspect}")
+    end
+
     opts = {
       dbs: dbs,
       tenants_dir: tenants_dir,
       prefix_root: LiteBucket.env_present("LITEBUCKET_TENANTS_PREFIX") || "tenants",
       per_tenant_key: LiteBucket.truthy_env?("LITEBUCKET_PER_TENANT_KEY"),
       lock_file: lock_file,
-      interval_ms: (LiteBucket.env_present("LITEBUCKET_REPLICATE_INTERVAL_MS") || "1000").to_i,
+      interval_ms: parse_int.call("LITEBUCKET_REPLICATE_INTERVAL_MS", LiteBucket.env_present("LITEBUCKET_REPLICATE_INTERVAL_MS") || "1000"),
       once: LiteBucket.truthy_env?("LITEBUCKET_REPLICATE_ONCE")
     }
     if (v = LiteBucket.env_present("LITEBUCKET_CHECKPOINT_PAGES"))
-      opts[:checkpoint_pages] = v.to_i
+      opts[:checkpoint_pages] = parse_int.call("LITEBUCKET_CHECKPOINT_PAGES", v)
     end
     if (v = LiteBucket.env_present("LITEBUCKET_COMPACT_EVERY"))
-      opts[:compact_every] = v.to_i
+      opts[:compact_every] = parse_int.call("LITEBUCKET_COMPACT_EVERY", v)
     end
     if (v = LiteBucket.env_present("LITEBUCKET_RETAIN_TXIDS"))
-      opts[:retain_txids] = v.to_i
+      opts[:retain_txids] = parse_int.call("LITEBUCKET_RETAIN_TXIDS", v)
     end
     if (v = LiteBucket.env_present("LITEBUCKET_RETAIN_HOURS"))
-      opts[:retain_hours] = v.to_i
+      opts[:retain_hours] = parse_int.call("LITEBUCKET_RETAIN_HOURS", v)
     end
 
     final = LiteBucket.replicate(**opts)

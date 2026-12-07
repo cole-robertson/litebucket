@@ -1,6 +1,8 @@
 require "ipaddr"
 require "net/http"
 require "openssl"
+require "resolv"
+require "socket"
 require "uri"
 
 module LiteBucket
@@ -24,6 +26,8 @@ module LiteBucket
       te trailer trailers transfer-encoding upgrade content-length
     ].freeze
     DEFAULT_MAX_BODY_BYTES = 10 * 1024 * 1024 # 10 MiB
+    TXID_COOKIE_TTL_SECS = 15
+    POOL_IDLE_TTL_SECS = 5.0
     METADATA_HOSTS = %w[
       metadata.google.internal
       metadata.goog
@@ -176,9 +180,15 @@ module LiteBucket
       horizontal_mode_enabled?
     end
 
-    def strict_production_env?
+    def dev_defaults_enabled?
+      LiteBucket.truthy_env?("LITEBUCKET_DEV_DEFAULTS")
+    end
+
+    def allow_unsigned_cluster_tokens?
+      return true if dev_defaults_enabled?
+
       env_name = (LiteBucket.env_present("RAILS_ENV") || LiteBucket.env_present("RACK_ENV") || "").downcase
-      %w[production prod staging].include?(env_name)
+      %w[development test].include?(env_name)
     end
 
     def forward_secret_value
@@ -192,10 +202,18 @@ module LiteBucket
       nil
     end
 
+    def txid_cookie_key
+      secret = forward_secret_value
+      return nil if secret.nil? || secret.empty?
+
+      OpenSSL::HMAC.hexdigest("SHA256", secret, "litebucket-txid-cookie-key-v1")
+    end
+
     def safe_cookie_prefix?(prefix)
       return false if prefix.nil? || prefix.empty? || prefix.bytesize > 192
+      return false unless prefix.match?(/\A[A-Za-z0-9._\/-]+\z/)
 
-      prefix.match?(/\A[A-Za-z0-9._\/-]+\z/)
+      !prefix.split("/", -1).any? { |seg| seg.empty? || seg == "." || seg == ".." }
     end
 
     def https_request?(env)
@@ -212,27 +230,29 @@ module LiteBucket
       false
     end
 
-    def sign_txid_cookie(txid, prefix, secure: false)
-      secret = forward_secret_value
+    def sign_txid_cookie(txid, prefix, secure: false, now: Time.now.to_i)
+      key = txid_cookie_key
+      exp = now.to_i + TXID_COOKIE_TTL_SECS
       clean_p = prefix ? prefix.to_s.gsub(%r{\A/+|/+\z}, "") : nil
       clean_p = nil unless safe_cookie_prefix?(clean_p)
-      payload = clean_p ? "#{txid}@#{clean_p}" : txid.to_s
-      val = if secret && !secret.empty?
-              sig = OpenSSL::HMAC.hexdigest("SHA256", secret, "lb-txid-v1:#{payload}")[0, 16]
-              clean_p ? "#{txid}.#{sig}@#{clean_p}" : "#{txid}.#{sig}"
+      payload = clean_p ? "#{txid}:#{exp}@#{clean_p}" : "#{txid}:#{exp}"
+      val = if key
+              sig = OpenSSL::HMAC.hexdigest("SHA256", key, "lb-txid-v2:#{payload}")[0, 32]
+              clean_p ? "#{txid}.#{exp}.#{sig}@#{clean_p}" : "#{txid}.#{exp}.#{sig}"
             else
-              payload
+              clean_p ? "#{txid}.#{exp}@#{clean_p}" : "#{txid}.#{exp}"
             end
       cookie = "_lb_txid=#{val}; Path=/; Max-Age=10; HttpOnly; SameSite=Lax"
       secure ? "#{cookie}; Secure" : cookie
     end
 
-    def parse_txid_cookie(cookie_header)
+    def parse_txid_cookie(cookie_header, now: Time.now.to_i)
       return nil if cookie_header.nil? || cookie_header.empty?
 
-      secret = forward_secret_value
-      return nil if secret.nil? && strict_production_env?
+      key = txid_cookie_key
+      return nil if key.nil? && !allow_unsigned_cluster_tokens?
 
+      now_i = now.to_i
       cookie_header.split(";").each do |part|
         trimmed = part.strip
         next unless trimmed.start_with?("_lb_txid=")
@@ -245,19 +265,26 @@ module LiteBucket
           return nil unless safe_cookie_prefix?(clean_p)
         end
 
-        txid_str, sig = head.split(".", 2)
+        fields = head.split(".", -1)
+        return nil if fields.length < 2 || fields.length > 3
+
+        txid_str, exp_str, sig = fields
         return nil unless txid_str && txid_str.match?(/\A[0-9]+\z/)
+        return nil unless exp_str && exp_str.match?(/\A[0-9]+\z/)
 
         txid = txid_str.to_i
-        return nil if txid <= 0
+        exp = exp_str.to_i
+        return nil if txid <= 0 || exp <= 0 || now_i > exp
 
-        if secret && !secret.empty?
-          return nil if sig.nil? || sig.empty?
+        if key
+          return nil if sig.nil? || sig.bytesize != 32
 
-          payload = clean_p ? "#{txid}@#{clean_p}" : txid.to_s
-          expected = OpenSSL::HMAC.hexdigest("SHA256", secret, "lb-txid-v1:#{payload}")[0, 16]
+          payload = clean_p ? "#{txid}:#{exp}@#{clean_p}" : "#{txid}:#{exp}"
+          expected = OpenSSL::HMAC.hexdigest("SHA256", key, "lb-txid-v2:#{payload}")[0, 32]
           return nil unless sig.bytesize == expected.bytesize &&
                             OpenSSL.fixed_length_secure_compare(sig, expected)
+        elsif exp > now_i + TXID_COOKIE_TTL_SECS + 5
+          return nil
         end
 
         return [txid, clean_p]
@@ -267,7 +294,7 @@ module LiteBucket
 
     def append_txid_cookie(headers, txid, prefix, secure: false)
       return if txid.nil? || txid <= 0
-      return if forward_secret_value.nil? && strict_production_env?
+      return if txid_cookie_key.nil? && !allow_unsigned_cluster_tokens?
 
       cookie_str = sign_txid_cookie(txid, prefix, secure: secure)
       existing_key = headers.keys.find { |k| k.to_s.downcase == "set-cookie" } || "set-cookie"
@@ -286,11 +313,13 @@ module LiteBucket
       return unless parsed
 
       target_txid, cookie_prefix = parsed
-      if target_prefix && !target_prefix.empty? && cookie_prefix && !cookie_prefix.empty?
-        return unless target_prefix.gsub(%r{\A/+|/+\z}, "") == cookie_prefix
-      end
+      norm_target = target_prefix && !target_prefix.empty? ? target_prefix.gsub(%r{\A/+|/+\z}, "") : nil
+      norm_target = nil if norm_target && norm_target.empty?
+      norm_cookie = cookie_prefix && !cookie_prefix.empty? ? cookie_prefix.gsub(%r{\A/+|/+\z}, "") : nil
+      norm_cookie = nil if norm_cookie && norm_cookie.empty?
+      return unless norm_target == norm_cookie
 
-      lookup_prefix = (target_prefix && !target_prefix.empty?) ? target_prefix : cookie_prefix
+      lookup_prefix = norm_target
       eff = LiteBucket.effective_txid(lookup_prefix)
       return unless eff && eff < target_txid
 
@@ -301,7 +330,7 @@ module LiteBucket
       secret = forward_secret_value
       return nil if secret.nil? || secret.empty?
 
-      OpenSSL::HMAC.hexdigest("SHA256", secret, "litebucket-write-forward-v1")[0, 32]
+      OpenSSL::HMAC.hexdigest("SHA256", secret, "litebucket-forward-header-v1")[0, 32]
     end
 
     def valid_forwarded_header?(header_value)
@@ -313,22 +342,49 @@ module LiteBucket
         return false unless val.bytesize == expected.bytesize
 
         OpenSSL.fixed_length_secure_compare(val, expected)
-      elsif strict_production_env?
-        false
-      else
+      elsif allow_unsigned_cluster_tokens?
         val == "1"
+      else
+        false
       end
     end
 
-    def blocked_ipv4?(ip)
-      IPAddr.new("169.254.0.0/16").include?(ip) ||
+    def blocked_ipv4?(ip, allow_loopback: false)
+      IPAddr.new("0.0.0.0/8").include?(ip) ||
+        (!allow_loopback && IPAddr.new("127.0.0.0/8").include?(ip)) ||
+        IPAddr.new("169.254.0.0/16").include?(ip) ||
         ip == IPAddr.new("100.100.100.200") ||
-        ip == IPAddr.new("0.0.0.0") ||
         IPAddr.new("224.0.0.0/4").include?(ip) ||
         ip == IPAddr.new("255.255.255.255")
     end
 
-    def validate_peer_base_url(raw_url)
+    def blocked_ipv6?(ip, allow_loopback: false)
+      return true if ip == IPAddr.new("::")
+      return true if !allow_loopback && ip == IPAddr.new("::1")
+      return true if IPAddr.new("fe80::/10").include?(ip)
+      return true if IPAddr.new("ff00::/8").include?(ip)
+      return true if ip == IPAddr.new("fd00:ec2::254")
+      # NAT64 well-known prefix 64:ff9b::/96
+      return true if IPAddr.new("64:ff9b::/96").include?(ip)
+      # SIIT IPv4-mapped ::ffff:0:0/96 and IPv4-translated ::ffff:0:0:0/96
+      return true if IPAddr.new("::ffff:0:0/96").include?(ip)
+      return true if IPAddr.new("::ffff:0:0:0/96").include?(ip)
+      return true if ip.ipv4_compat? && blocked_ipv4?(ip.native, allow_loopback: allow_loopback)
+
+      false
+    end
+
+    def blocked_ip?(ip, allow_loopback: false)
+      if ip.ipv4?
+        blocked_ipv4?(ip, allow_loopback: allow_loopback)
+      elsif ip.ipv6?
+        blocked_ipv6?(ip, allow_loopback: allow_loopback)
+      else
+        true
+      end
+    end
+
+    def validate_peer_base_url_with_policy(raw_url)
       str = raw_url.to_s.strip
       raise ArgumentError, "invalid peer URL" if str.empty? || str.match?(/[\x00-\x1f\s\\]/)
 
@@ -349,22 +405,10 @@ module LiteBucket
       end
 
       is_ip = false
+      parsed_ip = nil
       begin
-        ip = IPAddr.new(host_down)
+        parsed_ip = IPAddr.new(host_down)
         is_ip = true
-        if ip.ipv4?
-          raise ArgumentError, "blocked peer IPv4 address" if blocked_ipv4?(ip)
-        elsif ip.ipv6?
-          if ip == IPAddr.new("::") ||
-             IPAddr.new("fe80::/10").include?(ip) ||
-             IPAddr.new("ff00::/8").include?(ip) ||
-             ip == IPAddr.new("fd00:ec2::254")
-            raise ArgumentError, "blocked peer IPv6 address"
-          end
-          if (ip.ipv4_mapped? || ip.ipv4_compat?) && blocked_ipv4?(ip.native)
-            raise ArgumentError, "blocked IPv4-mapped IPv6 peer address"
-          end
-        end
       rescue IPAddr::InvalidAddressError
         # Reject obfuscated numeric IPv4 literals (decimal/octal/hex/short dotted).
         last_label = host_down.split(".").last.to_s
@@ -373,6 +417,7 @@ module LiteBucket
         end
       end
 
+      explicitly_allowed = false
       allow_env = LiteBucket.env_present("LITEBUCKET_ALLOWED_PEERS")
       if allow_env
         allowed = allow_env.split(",").map { |e| e.strip.sub(%r{/\z}, "").downcase }.reject(&:empty?)
@@ -390,23 +435,80 @@ module LiteBucket
           unless candidates.any? { |c| allowed.include?(c) }
             raise ArgumentError, "peer URL host is not in LITEBUCKET_ALLOWED_PEERS"
           end
+          explicitly_allowed = true
         end
       end
 
+      allow_loopback = explicitly_allowed || dev_defaults_enabled?
+      if parsed_ip
+        if blocked_ip?(parsed_ip, allow_loopback: allow_loopback)
+          raise ArgumentError, "blocked peer IP address"
+        end
+      elsif !allow_loopback && (host_down == "localhost" || host_down.end_with?(".localhost"))
+        raise ArgumentError, "blocked loopback peer host"
+      end
+
+      [uri, allow_loopback]
+    end
+
+    def validate_peer_base_url(raw_url)
+      uri, _allow_loopback = validate_peer_base_url_with_policy(raw_url)
       uri
     end
 
-    def checkout_http(uri)
-      key = "#{uri.scheme}://#{uri.host}:#{uri.port}"
-      conn = @pool_mutex.synchronize do
-        pool = (@http_pools[key] ||= [])
-        pool.pop
+    def resolve_peer_addresses(host)
+      addrs = Resolv.getaddresses(host)
+      if addrs.empty?
+        addrs = Addrinfo.getaddrinfo(host, nil, nil, :STREAM).map(&:ip_address).uniq
       end
-      if conn && conn.started?
-        return [key, conn]
+      addrs
+    rescue SocketError, Resolv::ResolvError
+      []
+    end
+
+    def resolve_and_validate_peer_ip(uri, allow_loopback: false)
+      host_down = uri.host.downcase.delete_prefix("[").delete_suffix("]").sub(/\.+\z/, "")
+      begin
+        ip = IPAddr.new(host_down)
+        raise ArgumentError, "blocked peer IP address" if blocked_ip?(ip, allow_loopback: allow_loopback)
+
+        return ip.to_s
+      rescue IPAddr::InvalidAddressError
+        # Domain name: resolve DNS and verify EVERY returned IP before pinning.
       end
 
+      addrs = resolve_peer_addresses(host_down)
+      raise ArgumentError, "peer DNS returned no addresses" if addrs.empty?
+
+      validated = addrs.map do |raw_ip|
+        ip = IPAddr.new(raw_ip)
+        raise ArgumentError, "peer DNS resolved to blocked IP address" if blocked_ip?(ip, allow_loopback: allow_loopback)
+
+        ip.to_s
+      end
+      validated.first
+    end
+
+    def checkout_http(uri, pinned_ip)
+      key = "#{uri.scheme}://#{uri.host}:#{uri.port}@#{pinned_ip}"
+      now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      conn = nil
+      @pool_mutex.synchronize do
+        pool = (@http_pools[key] ||= [])
+        while (entry = pool.pop)
+          candidate, checked_in_at = entry
+          if candidate && candidate.started? && (now - checked_in_at) <= POOL_IDLE_TTL_SECS
+            conn = candidate
+            break
+          else
+            candidate.finish rescue nil
+          end
+        end
+      end
+      return [key, conn] if conn
+
       conn = Net::HTTP.new(uri.host, uri.port)
+      conn.ipaddr = pinned_ip
       conn.use_ssl = (uri.scheme == "https")
       conn.open_timeout = @open_timeout
       conn.read_timeout = @read_timeout
@@ -418,14 +520,43 @@ module LiteBucket
     def checkin_http(key, conn)
       return unless conn && conn.started?
 
+      now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       @pool_mutex.synchronize do
         pool = (@http_pools[key] ||= [])
         if pool.length < 16
-          pool.push(conn)
+          pool.push([conn, now])
         else
           conn.finish rescue nil
         end
       end
+    end
+
+    def percent_encode_non_ascii(str)
+      str.b.gsub(/[^[:ascii:]]| /) { |ch| format("%%%02X", ch.getbyte(0)) }
+    end
+
+    def build_forward_request_target(env)
+      req_uri = env["REQUEST_URI"].to_s
+      if req_uri.start_with?("/") && !req_uri.start_with?("//") && !req_uri.match?(/[\x00-\x1f\x7f]/)
+        return percent_encode_non_ascii(req_uri)
+      end
+
+      script_name = env["SCRIPT_NAME"].to_s
+      path_info = env["PATH_INFO"].to_s
+      path = if !script_name.empty? && !path_info.empty? &&
+                script_name.end_with?("/") && path_info.start_with?("/")
+               "#{script_name.sub(%r{/+\z}, '')}#{path_info}"
+             else
+               "#{script_name}#{path_info}"
+             end
+      path = "/" if path.empty?
+      return nil if !path.start_with?("/") || path.start_with?("//") || path.match?(/[\x00-\x1f\x7f]/)
+
+      encoded_path = percent_encode_non_ascii(path)
+      query = env["QUERY_STRING"].to_s
+      return nil if query.match?(/[\x00-\x1f\x7f]/)
+
+      query.empty? ? encoded_path : "#{encoded_path}?#{percent_encode_non_ascii(query)}"
     end
 
     def read_bounded_body(input)
@@ -445,28 +576,26 @@ module LiteBucket
     end
 
     def forward_request(env, owner_url)
-      base_uri = begin
-        validate_peer_base_url(owner_url)
+      base_uri, pinned_ip = begin
+        u, allow_loopback = validate_peer_base_url_with_policy(owner_url)
+        ip = resolve_and_validate_peer_ip(u, allow_loopback: allow_loopback)
+        [u, ip]
       rescue ArgumentError
         return [502, { "content-type" => "text/plain" }, ["LiteBucket write-forwarding rejected invalid peer address"]]
       end
 
       base = base_uri.to_s.sub(%r{/\z}, "")
-      script_name = env["SCRIPT_NAME"].to_s
-      path_info = env["PATH_INFO"].to_s
-      path = if !script_name.empty? && !path_info.empty? &&
-                script_name.end_with?("/") && path_info.start_with?("/")
-               "#{script_name.sub(%r{/+\z}, '')}#{path_info}"
-             else
-               "#{script_name}#{path_info}"
-             end
-      path = "/" if path.empty?
-      if !path.start_with?("/") || path.start_with?("//")
+      request_target = build_forward_request_target(env)
+      if request_target.nil?
         return [400, { "content-type" => "text/plain" }, ["Invalid request path"]]
       end
-      query = env["QUERY_STRING"].to_s
-      target = query.empty? ? "#{base}#{path}" : "#{base}#{path}?#{query}"
-      uri = URI.parse(target)
+
+      target = "#{base}#{request_target}"
+      uri = begin
+        URI.parse(target)
+      rescue URI::InvalidURIError
+        return [400, { "content-type" => "text/plain" }, ["Invalid forwarded target URL"]]
+      end
       unless uri.scheme == base_uri.scheme && uri.host == base_uri.host && uri.port == base_uri.port
         return [400, { "content-type" => "text/plain" }, ["Invalid forwarded target URL"]]
       end
@@ -476,7 +605,9 @@ module LiteBucket
         return [413, { "content-type" => "text/plain" }, ["Request body exceeds LiteBucket forward limit"]]
       end
 
-      req_class = case env["REQUEST_METHOD"].to_s.upcase
+      method_str = env["REQUEST_METHOD"].to_s.upcase
+      idempotent = !MUTATING_METHODS.include?(method_str)
+      req_class = case method_str
                   when "POST" then Net::HTTP::Post
                   when "PUT" then Net::HTTP::Put
                   when "PATCH" then Net::HTTP::Patch
@@ -499,7 +630,7 @@ module LiteBucket
       req.body = body unless body.nil? || body.empty?
 
       pool_key, http = begin
-        checkout_http(uri)
+        checkout_http(uri, pinned_ip)
       rescue Errno::ECONNREFUSED, Errno::EHOSTUNREACH, Errno::ENETUNREACH, SocketError, Net::OpenTimeout
         return :peer_unreachable
       end
@@ -509,9 +640,15 @@ module LiteBucket
         http.finish rescue nil
         return :peer_unreachable
       rescue EOFError, Errno::EPIPE, Errno::ECONNRESET
-        # Re-open once if an idle keep-alive socket was closed by the peer before reading request.
         http.finish rescue nil
+        # NEVER retry non-idempotent mutations (POST/PUT/PATCH/DELETE) once request bytes may
+        # have been transmitted to the primary (prevents duplicate writes on mid-response crash).
+        unless idempotent
+          return [502, { "content-type" => "text/plain" }, ["LiteBucket write-forwarding to primary failed"]]
+        end
+
         http = Net::HTTP.new(uri.host, uri.port)
+        http.ipaddr = pinned_ip
         http.use_ssl = (uri.scheme == "https")
         http.open_timeout = @open_timeout
         http.read_timeout = @read_timeout

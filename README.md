@@ -8,7 +8,7 @@ One tool for both **persistent VPS/Kamal disks** (zero-overhead local SQLite + i
 - **Live Demos (Laravel Cloud + Cloudflare R2):**
   - **Laravel for Rust + `laravel-tenanted`:** [demo.litebucket.dev](https://demo.litebucket.dev) ([source](https://github.com/cole-robertson/litebucket-laravel-demo))
   - **Ruby on Rails 8 + Inertia (0 local SQLite files):** [litebucket-rails-demo](https://litebucket-rails-demo-production-4vmbpk.laravel.cloud) ([source](https://github.com/cole-robertson/litebucket-rails-demo))
-- **RubyGems:** [`litebucket`](https://rubygems.org/gems/litebucket) (`0.2.15` — precompiled native gems for Linux `x86_64`/`aarch64` and macOS `arm64`/`x86_64`)
+- **RubyGems:** [`litebucket`](https://rubygems.org/gems/litebucket) (`0.2.16` — precompiled native gems for Linux `x86_64`/`aarch64` and macOS `arm64`/`x86_64`)
 - **Multi-Tenant Partner:** [laravel-tenanted](https://tenanted.dev)
 
 ## Two Standard Patterns (Zero Mode Flags)
@@ -42,7 +42,7 @@ Keep stock local NVMe SQLite in `web` and `job` (`require: false`) and run the b
 
 ```ruby
 # Gemfile
-gem "litebucket", "~> 0.2.15", require: false
+gem "litebucket", "~> 0.2.16", require: false
 ```
 
 ```yaml
@@ -171,11 +171,11 @@ npx skills@latest add cole-robertson/litebucket --skill laravel-litebucket
 
 | Package | Version | Description |
 | --- | --- | --- |
-| [`laravel-litebucket`](https://crates.io/crates/laravel-litebucket) | `0.3.3` | 1-line `.with_litebucket()` (`DATABASE_URL=litebucket://<prefix>`) & `t.litebucket()`, Laravel Cloud R2 auto-discovery, `WriteForwardingMiddleware` with HMAC `_lb_txid` RYW, Prometheus `/metrics`, 11 `sqlite:*` Artisan commands, and bundled agent docs |
-| [`litebucket` (RubyGem)](https://rubygems.org/gems/litebucket) | `0.2.15` | Prebuilt native `.so`/`.dylib` across 4 platforms, built-in `bundle exec litebucket-replicate` for VPS/Kamal, `DATABASE_URL=litebucket://...` Rails 8+ Railtie, Puma plugin, `WriteForwardingMiddleware`, `DurableCommits`, `MetricsEndpoint`, and Rake tasks |
-| [`litebucket` (CLI)](https://crates.io/crates/litebucket) | `0.1.19` | Standalone ops & replication CLI (`replicate`, `run`, `init`, `doctor`, `push`, `pull`, `inspect`, `history`, `sql --at=-10m`, `restore`, `rekey`, `clone`, `shred`) |
-| [`litebucket-vfs`](https://crates.io/crates/litebucket-vfs) | `0.1.25` | Pure-Rust SQLite VFS + Disk `WalReplicatorPool` with `litebucket://` URL support, 1-RTT inline boot, lazy 4 KB Range GETs, LTX2 AES-256-GCM encryption, S3 CAS fencing, wall-clock 5m/1h PITR rollups, empty-DB anti-clobber guard, self-verifying L2 NVMe cache, and zero-RPO `SIGTERM` drain |
-| [`litebucket-cas`](https://crates.io/crates/litebucket-cas) | `0.1.9` | Pure-Rust HTTP/2 AWS SigV4 S3/R2 client with isolated `LITEBUCKET_*`/`S3_*`/`LITESTREAM_*`/`FILESYSTEM_*` credential groups, 3-env AWS defaults, `If-None-Match` / `If-Match` CAS, fenced leases, SSRF protection, and secret zeroization |
+| [`laravel-litebucket`](https://crates.io/crates/laravel-litebucket) | `0.3.4` | 1-line `.with_litebucket()` (`DATABASE_URL=litebucket://<prefix>`) & `t.litebucket()`, Laravel Cloud R2 auto-discovery, `WriteForwardingMiddleware` with HMAC `_lb_txid` RYW, Prometheus `/metrics`, 11 `sqlite:*` Artisan commands, and bundled agent docs |
+| [`litebucket` (RubyGem)](https://rubygems.org/gems/litebucket) | `0.2.16` | Prebuilt native `.so`/`.dylib` across 4 platforms, built-in `bundle exec litebucket-replicate` for VPS/Kamal, `DATABASE_URL=litebucket://...` Rails 8+ Railtie, Puma plugin, `WriteForwardingMiddleware`, `DurableCommits`, `MetricsEndpoint`, and Rake tasks |
+| [`litebucket` (CLI)](https://crates.io/crates/litebucket) | `0.1.20` | Standalone ops & replication CLI (`replicate`, `run`, `init`, `doctor`, `push`, `pull`, `inspect`, `history`, `sql --at=-10m`, `restore`, `rekey`, `clone`, `shred`) |
+| [`litebucket-vfs`](https://crates.io/crates/litebucket-vfs) | `0.1.26` | Pure-Rust SQLite VFS + Disk `WalReplicatorPool` with `litebucket://` URL support, 1-RTT inline boot, lazy 4 KB Range GETs, LTX2 AES-256-GCM encryption, S3 CAS fencing, wall-clock 5m/1h PITR rollups, empty-DB anti-clobber guard, self-verifying L2 NVMe cache, and zero-RPO `SIGTERM` drain |
+| [`litebucket-cas`](https://crates.io/crates/litebucket-cas) | `0.1.10` | Pure-Rust HTTP/2 AWS SigV4 S3/R2 client with isolated `LITEBUCKET_*`/`S3_*`/`LITESTREAM_*`/`FILESYSTEM_*` credential groups, 3-env AWS defaults, `If-None-Match` / `If-Match` CAS, fenced leases, SSRF protection, and secret zeroization |
 | [`litebucket-handoff`](https://crates.io/crates/litebucket-handoff) | `0.1.2` | Primary/standby handoff controller for rolling container deploys |
 
 ## License

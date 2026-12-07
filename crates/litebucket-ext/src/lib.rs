@@ -574,6 +574,24 @@ unsafe fn litebucket_replicate_start_inner(
     });
     rep_cfg.retain_duration_secs = retain_hours.saturating_mul(3600);
 
+    let mut seen_prefixes = std::collections::HashSet::new();
+    for target in &cfg.dbs {
+        let pfx = target.prefix.trim_matches('/').to_string();
+        if pfx.is_empty() {
+            write_err(&format!(
+                "invalid empty prefix for database {}",
+                target.path.display()
+            ));
+            return -1;
+        }
+        if !seen_prefixes.insert(pfx.clone()) {
+            write_err(&format!(
+                "duplicate replication prefix {pfx:?} configured for multiple databases"
+            ));
+            return -1;
+        }
+    }
+
     let pool_cfg = litebucket_vfs::ReplicatePoolConfig {
         dbs: cfg.dbs,
         tenants_dir: cfg.tenants_dir,
@@ -692,14 +710,61 @@ unsafe fn litebucket_replicate_start_inner(
                             continue;
                         }
                         Ok(_) => {
-                            if let Err(e) = litebucket_vfs::pull_sqlite_file_with_store_opts(
+                            match litebucket_vfs::pull_sqlite_file_with_store_opts(
                                 std::sync::Arc::clone(&store),
                                 &prefix,
                                 &target.path,
                                 None,
                                 key,
                             ) {
-                                let msg = format!("auto-restore {prefix} failed: {e}");
+                                Ok(_) => {}
+                                Err(litebucket_vfs::VfsError::S3(
+                                    litebucket_cas::S3Error::Status {
+                                        status: 404,
+                                        ref body,
+                                        ..
+                                    },
+                                )) if body.contains("NoSuchBucket") || body.is_empty() => {
+                                    if let Err(be) = store.ensure_bucket() {
+                                        let msg = format!(
+                                            "auto-restore {prefix} ensure_bucket failed: {be}"
+                                        );
+                                        eprintln!("[litebucket-replicate] {msg}");
+                                        drop(_volume_lock);
+                                        let mut st =
+                                            status_bg.lock().unwrap_or_else(|e| e.into_inner());
+                                        st.total_errors += 1;
+                                        st.last_error = Some(msg);
+                                        st.running = false;
+                                        st.waiting_for_lock = false;
+                                        st.finished = true;
+                                        return;
+                                    }
+                                    continue;
+                                }
+                                Err(e) => {
+                                    let msg = format!("auto-restore {prefix} failed: {e}");
+                                    eprintln!("[litebucket-replicate] {msg}");
+                                    drop(_volume_lock);
+                                    let mut st =
+                                        status_bg.lock().unwrap_or_else(|e| e.into_inner());
+                                    st.total_errors += 1;
+                                    st.last_error = Some(msg);
+                                    st.running = false;
+                                    st.waiting_for_lock = false;
+                                    st.finished = true;
+                                    return;
+                                }
+                            }
+                        }
+                        Err(litebucket_cas::S3Error::Status {
+                            status: 404,
+                            ref body,
+                            ..
+                        }) if body.contains("NoSuchBucket") || body.is_empty() => {
+                            if let Err(be) = store.ensure_bucket() {
+                                let msg =
+                                    format!("auto-restore {prefix} ensure_bucket failed: {be}");
                                 eprintln!("[litebucket-replicate] {msg}");
                                 drop(_volume_lock);
                                 let mut st = status_bg.lock().unwrap_or_else(|e| e.into_inner());
@@ -710,6 +775,8 @@ unsafe fn litebucket_replicate_start_inner(
                                 st.finished = true;
                                 return;
                             }
+                            // Brand-new bucket created via ensure_bucket; nothing to restore yet.
+                            continue;
                         }
                         Err(e) => {
                             let msg = format!("auto-restore {prefix} S3 list failed: {e}");

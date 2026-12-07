@@ -131,11 +131,13 @@ impl FencedLease {
         Ok(LeaseSnapshot { record: next, etag })
     }
 
-    /// Active primary transitions to `Draining` before final sync.
+    /// Active primary transitions to `Draining` before final sync, extending TTL for drain safety.
     pub async fn mark_draining(&self, current: &LeaseSnapshot) -> Result<LeaseSnapshot, S3Error> {
+        let now = Self::now_ms();
         let mut next = current.record.clone();
         next.state = LeaseState::Draining;
-        next.updated_at_ms = Self::now_ms();
+        next.expires_at_ms = now + self.ttl_ms;
+        next.updated_at_ms = now;
         let body = serde_json::to_vec(&next)?;
         let etag = self.s3.put_if_match(&self.key, body, &current.etag).await?;
         Ok(LeaseSnapshot { record: next, etag })

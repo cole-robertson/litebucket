@@ -23,7 +23,7 @@ use axum::routing::any;
 use axum::{Json, Router};
 use litebucket_cas::{FencedLease, LeaseSnapshot, LeaseState, S3Client, S3Config, S3Error};
 use serde::Serialize;
-use litebucket_handoff::litestream::{LitestreamPaths, terminate_gracefully};
+use litebucket_handoff::litestream::LitestreamPaths;
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, Notify, watch};
@@ -67,10 +67,11 @@ pub struct ProxySupervisor {
     role_rx: watch::Receiver<ProxyRole>,
     lifecycle_lock: Mutex<()>,
     active_lease: Arc<Mutex<Option<LeaseSnapshot>>>,
-    replicate_child: Mutex<Option<Child>>,
-    follow_child: Mutex<Option<Child>>,
-    app_child: Mutex<Option<Child>>,
-    worker_child: Mutex<Option<Child>>,
+    lease_deadline: Arc<Mutex<Option<Instant>>>,
+    replicate_child: Arc<Mutex<Option<Child>>>,
+    follow_child: Arc<Mutex<Option<Child>>>,
+    app_child: Arc<Mutex<Option<Child>>>,
+    worker_child: Arc<Mutex<Option<Child>>>,
     in_flight_writes: AtomicUsize,
     writes_drained: Notify,
     held_writes_total: AtomicU64,
@@ -103,10 +104,11 @@ impl ProxySupervisor {
             role_rx,
             lifecycle_lock: Mutex::new(()),
             active_lease: Arc::new(Mutex::new(None)),
-            replicate_child: Mutex::new(None),
-            follow_child: Mutex::new(None),
-            app_child: Mutex::new(None),
-            worker_child: Mutex::new(None),
+            lease_deadline: Arc::new(Mutex::new(None)),
+            replicate_child: Arc::new(Mutex::new(None)),
+            follow_child: Arc::new(Mutex::new(None)),
+            app_child: Arc::new(Mutex::new(None)),
+            worker_child: Arc::new(Mutex::new(None)),
             in_flight_writes: AtomicUsize::new(0),
             writes_drained: Notify::new(),
             held_writes_total: AtomicU64::new(0),
@@ -137,8 +139,8 @@ impl ProxySupervisor {
         let db_str = self.ls.db_path.display().to_string();
         let mode = if role_env == "standby" { "ro" } else { "rwc" };
         let db_url = format!("sqlite://{db_str}?mode={mode}");
-        let child = Command::new("sh")
-            .arg("-c")
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
             .arg(cmd_str)
             .env("PORT", self.cfg.upstream_addr.port().to_string())
             .env("APP_HOST", self.cfg.upstream_addr.ip().to_string())
@@ -148,14 +150,16 @@ impl ProxySupervisor {
             .env("NODE_ID", &self.cfg.node_id)
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
-            .kill_on_drop(true)
-            .spawn()?;
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let child = cmd.spawn()?;
         Ok(child)
     }
 
     async fn stop_child_slot(&self, slot: &Mutex<Option<Child>>, grace: Duration) {
         if let Some(mut child) = slot.lock().await.take() {
-            terminate_gracefully(&mut child, grace).await;
+            terminate_pgroup_gracefully(&mut child, grace).await;
         }
     }
 
@@ -224,16 +228,20 @@ impl ProxySupervisor {
             return Ok(());
         }
         *self.active_lease.lock().await = Some(lease_snap.clone());
+        let initial_deadline = Instant::now() + Duration::from_millis(self.cfg.lease_ttl_ms.max(500) as u64);
+        *self.lease_deadline.lock().await = Some(initial_deadline);
 
         // Renew the FencedLease in the background across the entire primary activation
-        // (restore + MIGRATE_CMD + app startup + litestream sync) so migrations >2.5s never
-        // lose the lease and cause split-brain!
+        // (restore + MIGRATE_CMD + app startup + litestream sync) with local TTL self-fencing!
         let renew_interval = Duration::from_millis((self.cfg.lease_ttl_ms as u64 / 4).max(150));
-        let (_keepalive, fenced, fenced_notify) = spawn_activation_lease_keepalive(
+        let (_keepalive, fenced, fenced_notify) = spawn_lease_keepalive(
             self.lease.clone(),
             Arc::clone(&self.active_lease),
+            Arc::clone(&self.lease_deadline),
             self.cfg.node_id.clone(),
             renew_interval,
+            self.cfg.lease_ttl_ms,
+            None,
         );
 
         // Stop standby upstream + follow process before restoring final snapshot
@@ -248,20 +256,22 @@ impl ProxySupervisor {
         // Run migrations (or create fresh DB file before starting litestream replicate!)
         if let Some(ref mig) = self.cfg.migrate_cmd {
             let db_str = self.ls.db_path.display().to_string();
-            let mut mig_child = Command::new("sh")
+            let mut mig_cmd = Command::new("sh");
+            mig_cmd
                 .arg("-c")
                 .arg(mig)
                 .env("DB_PATH", &db_str)
                 .env("DATABASE_URL", format!("sqlite://{db_str}"))
                 .env("SQLITE_ROLE", "primary")
-                .kill_on_drop(true)
-                .spawn()?;
+                .kill_on_drop(true);
+            #[cfg(unix)]
+            mig_cmd.process_group(0);
+            let mut mig_child = mig_cmd.spawn()?;
             let status = tokio::select! {
                 res = mig_child.wait() => res?,
                 _ = fenced_notify.notified() => {
-                    error!(node = %self.cfg.node_id, "FENCED OUT during MIGRATE_CMD; killing migration child");
-                    let _ = mig_child.kill().await;
-                    let _ = mig_child.wait().await;
+                    error!(node = %self.cfg.node_id, "FENCED OUT during MIGRATE_CMD; killing migration process group");
+                    kill_pgroup(&mut mig_child).await;
                     return Err("fenced out of lease during migrate_cmd".into());
                 }
             };
@@ -332,8 +342,18 @@ impl ProxySupervisor {
                         }
                         let snap_opt = sup.active_lease.lock().await.clone();
                         let Some(snap) = snap_opt else { continue };
+                        if let Some(dl) = *sup.lease_deadline.lock().await
+                            && Instant::now() >= dl
+                        {
+                            error!(node = %sup.cfg.node_id, "LOCAL LEASE TTL EXPIRED without renewal; self-fencing immediately!");
+                            sup.emergency_fence_stop().await;
+                            continue;
+                        }
+                        let req_start = Instant::now();
                         match sup.lease.renew(&snap).await {
                             Ok(next) => {
+                                *sup.lease_deadline.lock().await =
+                                    Some(req_start + Duration::from_millis(sup.cfg.lease_ttl_ms as u64));
                                 let y = next.record.yield_requested_by.clone();
                                 *sup.active_lease.lock().await = Some(next);
                                 if y.is_some() {
@@ -355,7 +375,15 @@ impl ProxySupervisor {
                                     sup.emergency_fence_stop().await;
                                 }
                             },
-                            Err(e) => warn!(error = %e, "lease renew error"),
+                            Err(e) => {
+                                warn!(error = %e, "lease renew error");
+                                if let Some(dl) = *sup.lease_deadline.lock().await
+                                    && Instant::now() >= dl
+                                {
+                                    error!(node = %sup.cfg.node_id, "LOCAL LEASE TTL EXPIRED during renew error; self-fencing!");
+                                    sup.emergency_fence_stop().await;
+                                }
+                            }
                         }
                     }
                     ProxyRole::Standby { .. } => {
@@ -441,9 +469,36 @@ impl ProxySupervisor {
             return;
         }
 
+        // Keep renewing the lease (marked `LeaseState::Draining`) throughout the ENTIRE drain
+        // pipeline (in-flight writes + worker + app + litestream sync + replicate) so no standby
+        // can promote early; if fenced or local TTL expires mid-drain, SIGKILL all child pgroups!
+        if let Some(snap) = self.active_lease.lock().await.clone() {
+            let req_start = Instant::now();
+            if let Ok(draining) = self.lease.mark_draining(&snap).await {
+                *self.lease_deadline.lock().await =
+                    Some(req_start + Duration::from_millis(self.cfg.lease_ttl_ms as u64));
+                *self.active_lease.lock().await = Some(draining);
+            }
+        }
+        let renew_interval = Duration::from_millis((self.cfg.lease_ttl_ms as u64 / 4).max(150));
+        let drain_slots = vec![
+            Arc::clone(&self.worker_child),
+            Arc::clone(&self.app_child),
+            Arc::clone(&self.replicate_child),
+        ];
+        let (drain_keepalive, drain_fenced, _drain_fenced_notify) = spawn_lease_keepalive(
+            self.lease.clone(),
+            Arc::clone(&self.active_lease),
+            Arc::clone(&self.lease_deadline),
+            self.cfg.node_id.clone(),
+            renew_interval,
+            self.cfg.lease_ttl_ms,
+            Some(drain_slots),
+        );
+
         // 1. Drain in-flight proxied writes
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while self.in_flight_writes.load(Ordering::SeqCst) > 0 {
+        while self.in_flight_writes.load(Ordering::SeqCst) > 0 && !drain_fenced.load(Ordering::SeqCst) {
             let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
             if rem.is_zero() {
                 break;
@@ -452,12 +507,26 @@ impl ProxySupervisor {
         }
 
         // 2. Stop wrapped upstream app & worker cleanly so SQLite WAL flushes
-        self.stop_child_slot(&self.worker_child, Duration::from_secs(3)).await;
-        self.stop_child_slot(&self.app_child, Duration::from_secs(4)).await;
+        if !drain_fenced.load(Ordering::SeqCst) {
+            self.stop_child_slot(&self.worker_child, Duration::from_secs(3)).await;
+            self.stop_child_slot(&self.app_child, Duration::from_secs(4)).await;
+        }
 
         // 3. Force remote sync via `litestream sync -wait` then gracefully stop replicate
-        let final_txid = self.ls.sync_wait(15).await.ok().flatten();
-        self.stop_child_slot(&self.replicate_child, Duration::from_secs(5)).await;
+        let final_txid = if !drain_fenced.load(Ordering::SeqCst) {
+            let tx = self.ls.sync_wait(15).await.ok().flatten();
+            self.stop_child_slot(&self.replicate_child, Duration::from_secs(5)).await;
+            tx
+        } else {
+            None
+        };
+
+        drop(drain_keepalive);
+
+        if drain_fenced.load(Ordering::SeqCst) {
+            self.emergency_fence_stop().await;
+            return;
+        }
 
         // 4. Release R2 lease with exact `final_txid`
         if let Some(snap) = self.active_lease.lock().await.take() {
@@ -466,6 +535,7 @@ impl ProxySupervisor {
                 let _ = self.lease.release(&cur, final_txid).await;
             }
         }
+        *self.lease_deadline.lock().await = None;
         let _ = self.role_tx.send(ProxyRole::Stopped);
     }
 
@@ -473,12 +543,38 @@ impl ProxySupervisor {
         let _ = self.role_tx.send(ProxyRole::Draining);
         for slot in [&self.worker_child, &self.app_child, &self.replicate_child] {
             if let Some(mut c) = slot.lock().await.take() {
-                let _ = c.kill().await;
-                let _ = c.wait().await;
+                kill_pgroup(&mut c).await;
             }
         }
         *self.active_lease.lock().await = None;
+        *self.lease_deadline.lock().await = None;
         let _ = self.role_tx.send(ProxyRole::Stopped);
+    }
+}
+
+async fn kill_pgroup(child: &mut Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
+async fn terminate_pgroup_gracefully(child: &mut Child, grace: Duration) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGTERM);
+        }
+    }
+    match tokio::time::timeout(grace, child.wait()).await {
+        Ok(_) => {}
+        Err(_) => {
+            kill_pgroup(child).await;
+        }
     }
 }
 
@@ -490,11 +586,14 @@ impl Drop for AbortOnDrop {
     }
 }
 
-fn spawn_activation_lease_keepalive(
+fn spawn_lease_keepalive(
     lease: FencedLease,
     active_lease: Arc<Mutex<Option<LeaseSnapshot>>>,
+    lease_deadline: Arc<Mutex<Option<Instant>>>,
     node_id: String,
     renew_interval: Duration,
+    lease_ttl_ms: i64,
+    fence_kill_slots: Option<Vec<Arc<Mutex<Option<Child>>>>>,
 ) -> (AbortOnDrop, Arc<AtomicBool>, Arc<Notify>) {
     let fenced = Arc::new(AtomicBool::new(false));
     let fenced_notify = Arc::new(Notify::new());
@@ -505,35 +604,76 @@ fn spawn_activation_lease_keepalive(
         let mut tick = tokio::time::interval(renew_interval);
         tick.tick().await;
         loop {
-            tick.tick().await;
-            let snap_opt = active_lease.lock().await.clone();
-            let Some(snap) = snap_opt else { break };
-            match lease.renew(&snap).await {
-                Ok(next) => {
-                    *active_lease.lock().await = Some(next);
+            let dl_opt = *lease_deadline.lock().await;
+            let sleep_dl = async {
+                if let Some(dl) = dl_opt {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(dl)).await;
+                } else {
+                    std::future::pending::<()>().await;
                 }
-                Err(S3Error::PreconditionFailed(_)) => match lease.read().await {
-                    Ok(Some(latest))
-                        if latest.record.holder_id == node_id
-                            && latest.record.epoch == snap.record.epoch =>
-                    {
-                        *active_lease.lock().await = Some(latest.clone());
-                        if let Ok(renewed) = lease.renew(&latest).await {
-                            *active_lease.lock().await = Some(renewed);
+            };
+            let trigger_fence = |reason: &str| {
+                error!(node = %node_id, reason, "FENCED OUT / TTL EXPIRED during keepalive!");
+            };
+            let mut should_fence = false;
+            tokio::select! {
+                _ = sleep_dl => {
+                    trigger_fence("local monotonic lease TTL expired without confirmed renewal");
+                    should_fence = true;
+                }
+                _ = tick.tick() => {
+                    let snap_opt = active_lease.lock().await.clone();
+                    let Some(snap) = snap_opt else { break };
+                    let req_start = Instant::now();
+                    match lease.renew(&snap).await {
+                        Ok(next) => {
+                            *lease_deadline.lock().await =
+                                Some(req_start + Duration::from_millis(lease_ttl_ms as u64));
+                            *active_lease.lock().await = Some(next);
+                        }
+                        Err(S3Error::PreconditionFailed(_)) => match lease.read().await {
+                            Ok(Some(latest))
+                                if latest.record.holder_id == node_id
+                                    && latest.record.epoch == snap.record.epoch =>
+                            {
+                                *active_lease.lock().await = Some(latest.clone());
+                                let r2 = Instant::now();
+                                if let Ok(renewed) = lease.renew(&latest).await {
+                                    *lease_deadline.lock().await =
+                                        Some(r2 + Duration::from_millis(lease_ttl_ms as u64));
+                                    *active_lease.lock().await = Some(renewed);
+                                }
+                            }
+                            _ => {
+                                trigger_fence("another node claimed the lease");
+                                should_fence = true;
+                            }
+                        },
+                        Err(e) => {
+                            warn!(error = %e, "lease renew error during keepalive");
+                            if let Some(dl) = *lease_deadline.lock().await
+                                && Instant::now() >= dl
+                            {
+                                trigger_fence("local TTL expired during transient renew error");
+                                should_fence = true;
+                            }
                         }
                     }
-                    _ => {
-                        error!(
-                            node = %node_id,
-                            "FENCED OUT during activate_primary! Another node claimed the lease"
-                        );
-                        *active_lease.lock().await = None;
-                        fenced_bg.store(true, Ordering::SeqCst);
-                        fenced_notify_bg.notify_waiters();
-                        break;
+                }
+            }
+            if should_fence {
+                *active_lease.lock().await = None;
+                *lease_deadline.lock().await = None;
+                if let Some(ref slots) = fence_kill_slots {
+                    for slot in slots {
+                        if let Some(mut c) = slot.lock().await.take() {
+                            kill_pgroup(&mut c).await;
+                        }
                     }
-                },
-                Err(e) => warn!(error = %e, "lease renew error during activate_primary"),
+                }
+                fenced_bg.store(true, Ordering::SeqCst);
+                fenced_notify_bg.notify_waiters();
+                break;
             }
         }
     });
@@ -853,11 +993,17 @@ mod tests {
         assert_eq!(put_count.load(Ordering::SeqCst), 1);
 
         let active_lease = Arc::new(Mutex::new(Some(snap)));
-        let (keepalive, fenced, _notify) = spawn_activation_lease_keepalive(
+        let lease_deadline = Arc::new(Mutex::new(Some(
+            Instant::now() + Duration::from_millis(400),
+        )));
+        let (keepalive, fenced, _notify) = spawn_lease_keepalive(
             lease,
             Arc::clone(&active_lease),
+            Arc::clone(&lease_deadline),
             "proxy-1".into(),
             Duration::from_millis(80),
+            400,
+            None,
         );
         tokio::time::sleep(Duration::from_millis(320)).await;
         drop(keepalive);

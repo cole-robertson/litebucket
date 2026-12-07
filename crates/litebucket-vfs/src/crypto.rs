@@ -102,6 +102,7 @@ fn hkdf_sha256_32(salt: &[u8], ikm: &[u8], info: &[u8]) -> [u8; 32] {
     t1_input.push(0x01);
     let out = hmac_sha256(&prk, &t1_input);
     zeroize_bytes(&mut prk);
+    zeroize_bytes(&mut t1_input);
     out
 }
 
@@ -134,15 +135,14 @@ fn pbkdf2_hmac_sha256_32(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 
 pub struct EncryptionKey {
     raw_bytes: [u8; 32],
     cipher: Arc<Aes256Gcm>,
-    previous_bytes: Option<[u8; 32]>,
-    previous_cipher: Option<Arc<Aes256Gcm>>,
+    fallback_keys: Vec<([u8; 32], Arc<Aes256Gcm>)>,
 }
 
 impl Drop for EncryptionKey {
     fn drop(&mut self) {
         zeroize_bytes(&mut self.raw_bytes);
-        if let Some(ref mut prev) = self.previous_bytes {
-            zeroize_bytes(prev);
+        for (raw, _) in &mut self.fallback_keys {
+            zeroize_bytes(raw);
         }
     }
 }
@@ -159,34 +159,44 @@ impl EncryptionKey {
         Self {
             raw_bytes: bytes,
             cipher: Arc::new(cipher),
-            previous_bytes: None,
-            previous_cipher: None,
+            fallback_keys: Vec::new(),
         }
     }
 
-    /// Attach a previous key for zero-downtime key rotation (fallback on decrypt only).
+    /// Attach a previous key (and any legacy fallback keys it carries) for zero-downtime key
+    /// rotation (fallback on decrypt only). Preserves ALL existing fallbacks so rotating `pass:`
+    /// keys retains both v2 and legacy v1 derivations across old and new passphrases.
     pub fn with_previous(mut self, previous: EncryptionKey) -> Self {
-        self.previous_bytes = Some(previous.raw_bytes);
-        self.previous_cipher = Some(previous.cipher.clone());
+        let mut push_unique = |raw: [u8; 32], cipher: Arc<Aes256Gcm>| {
+            if raw != self.raw_bytes && !self.fallback_keys.iter().any(|(b, _)| *b == raw) {
+                self.fallback_keys.push((raw, cipher));
+            }
+        };
+        push_unique(previous.raw_bytes, previous.cipher.clone());
+        for (fb_raw, fb_cipher) in &previous.fallback_keys {
+            push_unique(*fb_raw, fb_cipher.clone());
+        }
         self
     }
 
     pub fn has_previous(&self) -> bool {
-        self.previous_cipher.is_some()
+        !self.fallback_keys.is_empty()
     }
 
     /// Derive a cryptographically distinct 256-bit AES-256-GCM key for a specific tenant via
     /// RFC 5869 HKDF-SHA256 (`salt="litebucket-tenant-v1"`, `info="tenant:<id>"`).
-    /// If a `previous` rotation key is attached, it is derived for the same tenant as well so
+    /// All attached rotation/legacy fallback keys are derived for the same tenant as well so
     /// zero-downtime master-key rotation works seamlessly across all tenant databases!
     pub fn derive_for_tenant(&self, tenant_id: &str) -> Result<Self, String> {
         let clean = sanitize_tenant_id(tenant_id)?;
         let info = format!("tenant:{clean}");
-        let derived = hkdf_sha256_32(b"litebucket-tenant-v1", &self.raw_bytes, info.as_bytes());
+        let mut derived = hkdf_sha256_32(b"litebucket-tenant-v1", &self.raw_bytes, info.as_bytes());
         let mut out = Self::from_bytes(derived);
-        if let Some(prev) = self.previous_bytes {
-            let prev_derived = hkdf_sha256_32(b"litebucket-tenant-v1", &prev, info.as_bytes());
+        zeroize_bytes(&mut derived);
+        for (prev, _) in &self.fallback_keys {
+            let mut prev_derived = hkdf_sha256_32(b"litebucket-tenant-v1", prev, info.as_bytes());
             out = out.with_previous(Self::from_bytes(prev_derived));
+            zeroize_bytes(&mut prev_derived);
         }
         Ok(out)
     }
@@ -204,7 +214,7 @@ impl EncryptionKey {
             if pass.trim().is_empty() {
                 return Err("encryption passphrase after `pass:` must not be empty".into());
             }
-            let derived = pbkdf2_hmac_sha256_32(
+            let mut derived = pbkdf2_hmac_sha256_32(
                 pass.as_bytes(),
                 b"litebucket-passphrase-v2",
                 600_000,
@@ -212,12 +222,15 @@ impl EncryptionKey {
             // Attach legacy v1 passphrase derivation (100k PBKDF2, `litebucket-passphrase-v1`)
             // as a read-only fallback so databases encrypted by litebucket-vfs <= 0.1.16 remain
             // transparently readable across upgrades while all new writes use v2.
-            let legacy_v1 = pbkdf2_hmac_sha256_32(
+            let mut legacy_v1 = pbkdf2_hmac_sha256_32(
                 pass.as_bytes(),
                 b"litebucket-passphrase-v1",
                 100_000,
             );
-            return Ok(Self::from_bytes(derived).with_previous(Self::from_bytes(legacy_v1)));
+            let key = Self::from_bytes(derived).with_previous(Self::from_bytes(legacy_v1));
+            zeroize_bytes(&mut derived);
+            zeroize_bytes(&mut legacy_v1);
+            return Ok(key);
         }
         let hex_candidate = s
             .strip_prefix("hex:")
@@ -228,11 +241,10 @@ impl EncryptionKey {
                 hex::decode(hex_candidate).map_err(|e| format!("invalid hex key: {e}"))?;
             let mut out = [0u8; 32];
             out.copy_from_slice(&decoded);
-            for b in &mut decoded {
-                unsafe { std::ptr::write_volatile(b, 0) };
-            }
-            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-            return Ok(Self::from_bytes(out));
+            zeroize_bytes(&mut decoded);
+            let key = Self::from_bytes(out);
+            zeroize_bytes(&mut out);
+            return Ok(key);
         }
         let b64_candidate = s.strip_prefix("base64:").unwrap_or(s);
         if let Ok(mut decoded) = base64::engine::general_purpose::STANDARD
@@ -244,11 +256,10 @@ impl EncryptionKey {
         {
             let mut out = [0u8; 32];
             out.copy_from_slice(&decoded);
-            for b in &mut decoded {
-                unsafe { std::ptr::write_volatile(b, 0) };
-            }
-            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-            return Ok(Self::from_bytes(out));
+            zeroize_bytes(&mut decoded);
+            let key = Self::from_bytes(out);
+            zeroize_bytes(&mut out);
+            return Ok(key);
         }
         Err("LITEBUCKET_ENCRYPTION_KEY must be 64-char hex, 32-byte base64, or `pass:<secret>`".into())
     }
@@ -360,10 +371,10 @@ impl EncryptionKey {
         if let Ok(pt) = self.cipher.decrypt(nonce, payload) {
             return Ok(pt);
         }
-        if let Some(ref prev) = self.previous_cipher
-            && let Ok(pt) = prev.decrypt(nonce, Payload { msg, aad: &aad })
-        {
-            return Ok(pt);
+        for (_, prev) in &self.fallback_keys {
+            if let Ok(pt) = prev.decrypt(nonce, Payload { msg, aad: &aad }) {
+                return Ok(pt);
+            }
         }
         // Backward-compatible read fallback for pages encrypted by `litebucket-vfs <= 0.1.16`
         // (17-byte v1 AAD). New writes/compactions always use LTX2 AAD; AES-256-GCM's 128-bit
@@ -372,10 +383,10 @@ impl EncryptionKey {
         if let Ok(pt) = self.cipher.decrypt(nonce, Payload { msg, aad: &v1_aad }) {
             return Ok(pt);
         }
-        if let Some(ref prev) = self.previous_cipher
-            && let Ok(pt) = prev.decrypt(nonce, Payload { msg, aad: &v1_aad })
-        {
-            return Ok(pt);
+        for (_, prev) in &self.fallback_keys {
+            if let Ok(pt) = prev.decrypt(nonce, Payload { msg, aad: &v1_aad }) {
+                return Ok(pt);
+            }
         }
         Err(format!(
             "AES-256-GCM page decryption/authentication failed (txid={min_txid}..={max_txid}, pgno={pgno}) — wrong key or tampered object"
@@ -413,10 +424,11 @@ impl EncryptionKey {
         if let Ok(pt) = self.cipher.decrypt(nonce, payload) {
             return Ok(pt);
         }
-        if let Some(ref prev) = self.previous_cipher
-            && let Ok(pt) = prev.decrypt(nonce, Payload { msg, aad }) {
+        for (_, prev) in &self.fallback_keys {
+            if let Ok(pt) = prev.decrypt(nonce, Payload { msg, aad }) {
                 return Ok(pt);
             }
+        }
         Err("AES-256-GCM authentication failed".into())
     }
 }
@@ -556,5 +568,36 @@ mod tests {
         )
         .unwrap();
         assert!(wrong_key.decrypt_page(1, 28853, 1, 4096, true, &legacy_ct).is_err());
+    }
+
+    #[test]
+    fn med1_passphrase_rotation_preserves_legacy_v1_and_multi_tenant_fallbacks() {
+        // Simulate a legacy pre-0.1.17 `pass:old-secret` (100k PBKDF2 v1) page AND a v2 `pass:old-secret` page
+        let legacy_old_raw = pbkdf2_hmac_sha256_32(b"old-secret", b"litebucket-passphrase-v1", 100_000);
+        let legacy_old_key = EncryptionKey::from_bytes(legacy_old_raw);
+        let old_key = EncryptionKey::parse("pass:old-secret").unwrap();
+        let new_key = EncryptionKey::parse("pass:new-secret").unwrap();
+
+        let plain_legacy = vec![0x11u8; 4096];
+        let plain_old_v2 = vec![0x22u8; 4096];
+        let ct_legacy = legacy_old_key.encrypt_page(1, 1, 1, false, &plain_legacy).unwrap();
+        let ct_old_v2 = old_key.encrypt_page(2, 2, 1, false, &plain_old_v2).unwrap();
+
+        // Rotating `pass:new-secret` with `pass:old-secret` MUST retain v1(new), v2(old), AND v1(old)!
+        let rotated = new_key.with_previous(old_key);
+        assert!(rotated.has_previous());
+        assert_eq!(rotated.decrypt_page(1, 1, 1, 4096, false, &ct_legacy).unwrap(), plain_legacy);
+        assert_eq!(rotated.decrypt_page(2, 2, 1, 4096, false, &ct_old_v2).unwrap(), plain_old_v2);
+
+        // Tenant derivation must also preserve ALL fallback keys!
+        let legacy_tenant = legacy_old_key.derive_for_tenant("acme").unwrap();
+        let ct_tenant_legacy = legacy_tenant.encrypt_page(3, 3, 1, false, &plain_legacy).unwrap();
+        let rotated_tenant = rotated.derive_for_tenant("acme").unwrap();
+        assert_eq!(
+            rotated_tenant
+                .decrypt_page(3, 3, 1, 4096, false, &ct_tenant_legacy)
+                .unwrap(),
+            plain_legacy
+        );
     }
 }

@@ -199,26 +199,6 @@ impl S3Config {
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
 
-        let bucket = Self::first_non_empty_from(
-            &get,
-            &[
-                "LITEBUCKET_BUCKET",
-                "S3_BUCKET",
-                "LITESTREAM_BUCKET",
-                "LITESTREAM_REPLICA_BUCKET",
-                "FILESYSTEM_BUCKET",
-                "AWS_BUCKET",
-            ],
-        )
-        .map(|(_, v)| v)
-        .or_else(|| allow_dev_defaults.then(|| "frontier".to_string()))
-        .ok_or_else(|| {
-            S3Error::Config(
-                "missing S3 bucket: set LITEBUCKET_BUCKET (or AWS_BUCKET / LITESTREAM_REPLICA_BUCKET)"
-                    .to_string(),
-            )
-        })?;
-
         // 1. Determine the winning credential namespace (first namespace with either access_key or
         //    secret_key set) and fail fast on any half-configured namespace instead of falling
         //    through to mix keys with `AWS_*`.
@@ -285,6 +265,38 @@ impl S3Config {
             .ok_or_else(|| {
                 S3Error::Config(
                     "missing S3 credentials: set LITEBUCKET_ACCESS_KEY_ID/LITEBUCKET_SECRET_ACCESS_KEY, AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY, or FILESYSTEM_ACCESS_KEY_ID/FILESYSTEM_SECRET_ACCESS_KEY"
+                        .to_string(),
+                )
+            })?;
+
+        // Scope bucket lookup to the winning credential namespace so dedicated `LITEBUCKET_*`,
+        // `S3_*`, `LITESTREAM_*`, or `FILESYSTEM_*` credentials never silently bleed `AWS_BUCKET`
+        // (while still honoring `LITEBUCKET_BUCKET` as an explicit override, including the common
+        // 3-env AWS setup `LITEBUCKET_BUCKET` + `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY`).
+        let bucket_vars: &[&str] = match cred_ns {
+            CredNamespace::LiteBucket => &["LITEBUCKET_BUCKET"],
+            CredNamespace::S3 => &["LITEBUCKET_BUCKET", "S3_BUCKET"],
+            CredNamespace::Litestream => &[
+                "LITEBUCKET_BUCKET",
+                "LITESTREAM_BUCKET",
+                "LITESTREAM_REPLICA_BUCKET",
+            ],
+            CredNamespace::Filesystem => &["LITEBUCKET_BUCKET", "FILESYSTEM_BUCKET"],
+            CredNamespace::Aws | CredNamespace::DevDefaults => &[
+                "LITEBUCKET_BUCKET",
+                "S3_BUCKET",
+                "LITESTREAM_BUCKET",
+                "LITESTREAM_REPLICA_BUCKET",
+                "FILESYSTEM_BUCKET",
+                "AWS_BUCKET",
+            ],
+        };
+        let bucket = Self::first_non_empty_from(&get, bucket_vars)
+            .map(|(_, v)| v)
+            .or_else(|| allow_dev_defaults.then(|| "frontier".to_string()))
+            .ok_or_else(|| {
+                S3Error::Config(
+                    "missing S3 bucket: set LITEBUCKET_BUCKET (or matching namespace bucket env var)"
                         .to_string(),
                 )
             })?;
@@ -496,8 +508,18 @@ impl S3Config {
                 self.bucket
             )));
         }
+        if self.region.is_empty()
+            || !self
+                .region
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(S3Error::Config(format!(
+                "invalid S3 region {:?}: must match [a-zA-Z0-9_-]+",
+                self.region
+            )));
+        }
         for (field, val) in [
-            ("region", self.region.as_str()),
             ("access_key", self.access_key.as_str()),
             ("secret_key", self.secret_key.as_str()),
         ] {
@@ -616,16 +638,16 @@ impl S3Config {
         }
         let mut path_segments = Vec::new();
         for seg in raw_path.split('/') {
-            if seg.is_empty() || seg == "." {
+            if seg.is_empty() {
                 continue;
             }
-            if seg == ".." {
+            if seg == "." || seg == ".." {
                 return Err(S3Error::Config(format!(
-                    "invalid endpoint path ('..' traversal forbidden): {}",
+                    "invalid endpoint path ('.'/'..' traversal forbidden): {}",
                     self.endpoint
                 )));
             }
-            path_segments.push(seg);
+            path_segments.push(uri_encode(seg, true));
         }
         let base_path = if path_segments.is_empty() {
             String::new()
@@ -673,7 +695,7 @@ impl S3Config {
         }
     }
 
-    pub(crate) fn validate_and_normalize_key(key: &str) -> Result<String, S3Error> {
+    pub fn validate_and_normalize_key(key: &str) -> Result<String, S3Error> {
         if key.contains('\0') || key.contains('\\') {
             return Err(S3Error::Config(format!(
                 "invalid S3 object key {:?}: control or backslash characters are forbidden",
@@ -682,12 +704,12 @@ impl S3Config {
         }
         let mut segments = Vec::new();
         for seg in key.split('/') {
-            if seg.is_empty() || seg == "." {
+            if seg.is_empty() {
                 continue;
             }
-            if seg == ".." {
+            if seg == "." || seg == ".." {
                 return Err(S3Error::Config(format!(
-                    "invalid S3 object key {:?}: '..' path traversal segments are forbidden",
+                    "invalid S3 object key {:?}: '.' and '..' path segments are forbidden",
                     key
                 )));
             }
@@ -698,7 +720,7 @@ impl S3Config {
 
     /// Normalize a `ListObjectsV2` prefix or `start-after` key using the exact same segment rules
     /// as [`Self::validate_and_normalize_key`], preserving a single trailing `/` when non-empty.
-    pub(crate) fn validate_and_normalize_prefix(prefix: &str) -> Result<String, S3Error> {
+    pub fn validate_and_normalize_prefix(prefix: &str) -> Result<String, S3Error> {
         let norm = Self::validate_and_normalize_key(prefix)?;
         if !norm.is_empty() && prefix.ends_with('/') {
             Ok(format!("{norm}/"))
@@ -709,6 +731,12 @@ impl S3Config {
 
     pub(crate) fn object_path(&self, key: &str) -> Result<String, S3Error> {
         let normalized = Self::validate_and_normalize_key(key)?;
+        if normalized.is_empty() {
+            return Err(S3Error::Config(format!(
+                "invalid S3 object key {:?}: normalized key must not be empty",
+                key
+            )));
+        }
         let base = self.endpoint_base_path();
         if self.force_path_style {
             Ok(format!(
@@ -737,7 +765,7 @@ impl S3Config {
         if Self::host_is_aws(&host_lower) && !self.region.eq_ignore_ascii_case("us-east-1") {
             format!(
                 "<CreateBucketConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><LocationConstraint>{}</LocationConstraint></CreateBucketConfiguration>",
-                self.region
+                escape_xml(&self.region)
             )
             .into_bytes()
         } else {
@@ -1254,19 +1282,20 @@ impl S3Client {
         }
         let resp = req.send().await?;
         let status = resp.status().as_u16();
+        let headers = resp.headers().clone();
         if status == 404 {
             return Err(S3Error::NotFound(key.to_string()));
         }
         if status != 200 && status != 206 {
-            let headers = resp.headers().clone();
             let body = resp.text().await.unwrap_or_default();
             return Err(self.config.status_error(status, key, &headers, body));
         }
         let body = resp.bytes().await?;
+        let validated = validate_range_response(key, status, start, end_inclusive, &headers, body)?;
         self.metrics
             .bytes_downloaded
-            .fetch_add(body.len() as u64, Ordering::Relaxed);
-        Ok(body)
+            .fetch_add(validated.len() as u64, Ordering::Relaxed);
+        Ok(validated)
     }
 
     async fn put_internal(
@@ -1565,10 +1594,11 @@ impl S3Client {
         let resp = req.send().await?;
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
-        let xml = resp.text().await.unwrap_or_default();
         if status != 200 {
+            let xml = resp.text().await.unwrap_or_default();
             return Err(self.config.status_error(status, prefix, &headers, xml));
         }
+        let xml = resp.text().await?;
         parse_list_v2_xml(&xml, prefix)
     }
 
@@ -1772,6 +1802,10 @@ impl BlockingS3Client {
 
     pub fn config(&self) -> &S3Config {
         &self.config
+    }
+
+    pub(crate) fn bucket_scope_id(&self) -> String {
+        format!("{}|{}", self.config.endpoint, self.config.bucket)
     }
 
     pub fn metrics(&self) -> &Arc<S3Metrics> {
@@ -2023,19 +2057,20 @@ impl BlockingS3Client {
         }
         let resp = req.send()?;
         let status = resp.status().as_u16();
+        let headers = resp.headers().clone();
         if status == 404 {
             return Err(S3Error::NotFound(key.to_string()));
         }
         if status != 200 && status != 206 {
-            let headers = resp.headers().clone();
             let body = resp.text().unwrap_or_default();
             return Err(self.config.status_error(status, key, &headers, body));
         }
         let body = resp.bytes()?;
+        let validated = validate_range_response(key, status, start, end_inclusive, &headers, body)?;
         self.metrics
             .bytes_downloaded
-            .fetch_add(body.len() as u64, Ordering::Relaxed);
-        Ok(body)
+            .fetch_add(validated.len() as u64, Ordering::Relaxed);
+        Ok(validated)
     }
 
     fn put_internal(
@@ -2168,6 +2203,12 @@ impl BlockingS3Client {
     fn copy_object_once(&self, src_key: &str, dst_key: &str) -> Result<String, S3Error> {
         let path = self.config.object_path(dst_key)?;
         let clean_src = S3Config::validate_and_normalize_key(src_key)?;
+        if clean_src.is_empty() {
+            return Err(S3Error::Config(format!(
+                "invalid S3 copy source key {:?}: normalized key must not be empty",
+                src_key
+            )));
+        }
         let host = self.config.host_header()?;
         let encoded_src = format!(
             "/{}/{}",
@@ -2204,12 +2245,13 @@ impl BlockingS3Client {
         let resp = req.body(Vec::new()).send()?;
         let status = resp.status();
         let headers = resp.headers().clone();
-        let resp_body = resp.text().unwrap_or_default();
         if !status.is_success() {
+            let resp_body = resp.text().unwrap_or_default();
             return Err(self
                 .config
                 .status_error(status.as_u16(), dst_key, &headers, resp_body));
         }
+        let resp_body = resp.text()?;
         let header_etag = headers.get(ETAG).and_then(|v| v.to_str().ok());
         parse_copy_object_response(dst_key, &resp_body, header_etag)
     }
@@ -2384,10 +2426,11 @@ impl BlockingS3Client {
         let resp = req.send()?;
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
-        let xml = resp.text().unwrap_or_default();
         if status != 200 {
+            let xml = resp.text().unwrap_or_default();
             return Err(self.config.status_error(status, prefix, &headers, xml));
         }
+        let xml = resp.text()?;
         parse_list_v2_xml(&xml, prefix)
     }
 
@@ -2550,36 +2593,183 @@ fn unescape_xml(s: &str) -> String {
     out
 }
 
+fn escape_xml(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn validate_range_response(
+    key: &str,
+    status: u16,
+    start: u64,
+    end_inclusive: u64,
+    headers: &reqwest::header::HeaderMap,
+    body: Bytes,
+) -> Result<Bytes, S3Error> {
+    if end_inclusive < start {
+        return Err(S3Error::Config(format!(
+            "invalid byte range {start}-{end_inclusive} for key {key:?}"
+        )));
+    }
+    let requested_len = end_inclusive - start + 1;
+    if let Some(cl) = headers
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        && (body.len() as u64) != cl
+    {
+        return Err(S3Error::Status {
+            status: 502,
+            key: key.to_string(),
+            body: format!(
+                "truncated HTTP {status} range response: expected Content-Length {cl}, got {} bytes",
+                body.len()
+            ),
+        });
+    }
+
+    if status == 200 {
+        let len = body.len() as u64;
+        if start == 0 {
+            if len > end_inclusive {
+                return Ok(body.slice(0..=(end_inclusive as usize)));
+            }
+            return Ok(body);
+        }
+        if len > end_inclusive {
+            return Ok(body.slice((start as usize)..=(end_inclusive as usize)));
+        }
+        return Err(S3Error::Status {
+            status: 502,
+            key: key.to_string(),
+            body: format!(
+                "HTTP 200 response for Range bytes={start}-{end_inclusive} is too short ({len} bytes)"
+            ),
+        });
+    }
+
+    // status == 206 Partial Content
+    if let Some(cr) = headers
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        && let Some(spec) = cr.trim().strip_prefix("bytes ")
+        && let Some((span, total_str)) = spec.split_once('/')
+        && let Some((rs, re)) = span.split_once('-')
+        && let (Ok(r_start), Ok(r_end)) = (rs.trim().parse::<u64>(), re.trim().parse::<u64>())
+    {
+        if r_start != start || r_end < r_start || r_end > end_inclusive {
+            return Err(S3Error::Status {
+                status: 502,
+                key: key.to_string(),
+                body: format!(
+                    "mismatched Content-Range '{cr}' for requested bytes={start}-{end_inclusive}"
+                ),
+            });
+        }
+        let cr_len = r_end - r_start + 1;
+        if (body.len() as u64) != cr_len {
+            return Err(S3Error::Status {
+                status: 502,
+                key: key.to_string(),
+                body: format!(
+                    "truncated HTTP 206 body: Content-Range '{cr}' expects {cr_len} bytes, got {}",
+                    body.len()
+                ),
+            });
+        }
+        if let Ok(total) = total_str.trim().parse::<u64>()
+            && total > end_inclusive
+            && r_end != end_inclusive
+        {
+            return Err(S3Error::Status {
+                status: 502,
+                key: key.to_string(),
+                body: format!(
+                    "short HTTP 206 Content-Range '{cr}' for requested bytes={start}-{end_inclusive}"
+                ),
+            });
+        }
+    }
+    if (body.len() as u64) > requested_len {
+        return Err(S3Error::Status {
+            status: 502,
+            key: key.to_string(),
+            body: format!(
+                "oversized HTTP 206 body: requested at most {requested_len} bytes, got {}",
+                body.len()
+            ),
+        });
+    }
+    Ok(body)
+}
+
 fn parse_copy_object_response(
     dst_key: &str,
     resp_body: &str,
     header_etag: Option<&str>,
 ) -> Result<String, S3Error> {
-    // AWS S3 can return HTTP 200 OK with an XML `<Error>` body if an internal error occurred
-    // while streaming the copy server-side. Surface a retryable 500 error instead of succeeding!
-    if resp_body.contains("<Error>") && !resp_body.contains("<CopyObjectResult") {
+    // AWS S3 can return HTTP 200 OK with an XML `<Error>` (or `<Error xmlns="...">`) body,
+    // or disconnect mid-stream. Fail closed with a retryable 500 error unless `<CopyObjectResult`
+    // is properly closed AND a non-empty ETag is present!
+    if resp_body.contains("<Error>") || resp_body.contains("<Error ") {
         return Err(S3Error::Status {
             status: 500,
             key: dst_key.to_string(),
             body: resp_body.to_string(),
         });
     }
+    let has_valid_result = resp_body.contains("<CopyObjectResult")
+        && (resp_body.contains("</CopyObjectResult>") || resp_body.contains("<CopyObjectResult/>"));
+    if !has_valid_result {
+        let snippet: String = resp_body.chars().take(200).collect();
+        return Err(S3Error::Status {
+            status: 500,
+            key: dst_key.to_string(),
+            body: format!(
+                "invalid or truncated CopyObject XML response (missing complete <CopyObjectResult>): {snippet}"
+            ),
+        });
+    }
     let xml_etag = extract_tag(resp_body, "ETag")
         .map(unescape_xml)
+        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    Ok(xml_etag
-        .or_else(|| header_etag.map(ToString::to_string))
-        .unwrap_or_default())
+    let etag = xml_etag.or_else(|| {
+        header_etag
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    });
+    match etag {
+        Some(e) => Ok(e),
+        None => Err(S3Error::Status {
+            status: 500,
+            key: dst_key.to_string(),
+            body: "CopyObject XML response missing non-empty <ETag>".to_string(),
+        }),
+    }
 }
 
 fn parse_list_v2_xml(xml: &str, prefix: &str) -> Result<(Vec<ListedObject>, Option<String>), S3Error> {
-    if !xml.contains("<ListBucketResult") {
+    let has_complete_root = xml.contains("<ListBucketResult")
+        && (xml.contains("</ListBucketResult>") || xml.contains("<ListBucketResult/>"));
+    if !has_complete_root {
         let snippet: String = xml.chars().take(200).collect();
         return Err(S3Error::Status {
             status: 502,
             key: prefix.to_string(),
             body: format!(
-                "invalid ListObjectsV2 XML response (missing <ListBucketResult>): {snippet}"
+                "invalid or truncated ListObjectsV2 XML response (missing complete <ListBucketResult>): {snippet}"
             ),
         });
     }
@@ -2588,7 +2778,11 @@ fn parse_list_v2_xml(xml: &str, prefix: &str) -> Result<(Vec<ListedObject>, Opti
     while let Some(idx) = rest.find("<Contents>") {
         let after = &rest[idx + "<Contents>".len()..];
         let Some(end) = after.find("</Contents>") else {
-            break;
+            return Err(S3Error::Status {
+                status: 502,
+                key: prefix.to_string(),
+                body: "truncated ListObjectsV2 XML response (unclosed <Contents>)".to_string(),
+            });
         };
         let block = &after[..end];
         if let Some(key) = extract_tag(block, "Key") {
@@ -2606,14 +2800,28 @@ fn parse_list_v2_xml(xml: &str, prefix: &str) -> Result<(Vec<ListedObject>, Opti
         }
         rest = &after[end + "</Contents>".len()..];
     }
-    let explicitly_not_truncated = extract_tag(xml, "IsTruncated")
-        .map(|v| v.trim().eq_ignore_ascii_case("false"))
+    let is_truncated_val = extract_tag(xml, "IsTruncated").map(|v| v.trim());
+    let explicitly_not_truncated = is_truncated_val
+        .map(|v| v.eq_ignore_ascii_case("false"))
+        .unwrap_or(false);
+    let explicitly_truncated = is_truncated_val
+        .map(|v| v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
     let next_token = if explicitly_not_truncated {
         None
     } else {
-        extract_tag(xml, "NextContinuationToken").map(unescape_xml)
+        extract_tag(xml, "NextContinuationToken")
+            .map(unescape_xml)
+            .filter(|t| !t.is_empty())
     };
+    if explicitly_truncated && next_token.is_none() {
+        return Err(S3Error::Status {
+            status: 502,
+            key: prefix.to_string(),
+            body: "invalid ListObjectsV2 XML response: IsTruncated=true without NextContinuationToken"
+                .to_string(),
+        });
+    }
     Ok((items, next_token))
 }
 
@@ -2663,14 +2871,12 @@ mod tests {
             .unwrap(),
             "https://acct.r2.cloudflarestorage.com/my-bucket?list-type=2&prefix=app%2Fltx%2F&start-after=app%2Fltx%2F0001.ltx"
         );
-        assert_eq!(
-            ps.object_path("./litebucket.sqlite/manifest.json").unwrap(),
-            "/my-bucket/litebucket.sqlite/manifest.json"
-        );
-        assert_eq!(
-            vh.object_path("./litebucket.sqlite/manifest.json").unwrap(),
-            "/litebucket.sqlite/manifest.json"
-        );
+        assert!(ps.object_path("./litebucket.sqlite/manifest.json").is_err());
+        assert!(vh.object_path("./litebucket.sqlite/manifest.json").is_err());
+        assert!(ps.object_path(".").is_err());
+        assert!(ps.object_path("./").is_err());
+        assert!(ps.object_path("").is_err());
+        assert!(ps.object_path("/").is_err());
         assert!(ps.object_path("../escape/manifest.json").is_err());
         assert!(ps.object_path("tenants/acme/../../other/manifest.json").is_err());
         assert!(ps.object_path("tenants\\acme\\manifest.json").is_err());
@@ -3028,16 +3234,19 @@ mod tests {
             "https://proxy.example.com/s3/my-bucket/app/ltx/0001.ltx"
         );
 
-        // 4. Prefix normalization matches object_path normalization while preserving trailing slash
+        // 4. Prefix normalization rejects '.' and '..' segments while preserving trailing slash
         assert_eq!(
-            S3Config::validate_and_normalize_prefix("./app//ltx/").unwrap(),
+            S3Config::validate_and_normalize_prefix("/app//ltx/").unwrap(),
             "app/ltx/"
         );
         assert_eq!(
-            S3Config::validate_and_normalize_prefix("./app//ltx").unwrap(),
+            S3Config::validate_and_normalize_prefix("/app//ltx").unwrap(),
             "app/ltx"
         );
         assert_eq!(S3Config::validate_and_normalize_prefix("/").unwrap(), "");
+        assert!(S3Config::validate_and_normalize_prefix(".").is_err());
+        assert!(S3Config::validate_and_normalize_prefix("./").is_err());
+        assert!(S3Config::validate_and_normalize_prefix("./app//ltx/").is_err());
         assert!(S3Config::validate_and_normalize_prefix("../escape/").is_err());
 
         // 5. CreateBucketConfiguration XML body for non-us-east-1 AWS S3
@@ -3125,5 +3334,102 @@ mod tests {
         assert!(err.is_retryable(), "503 must remain retryable, got: {err}");
         assert_eq!(saw_put.load(Ordering::SeqCst), 0, "503 must never trigger PUT CreateBucket");
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn audit_regressions_crit1_high4_high6_med4() {
+        // CRIT-1: '.' and '..' and empty object keys must fail closed
+        let c = cfg("https://acct.r2.cloudflarestorage.com", true);
+        for bad in ["", "/", ".", "./", "./.", "a/./b", "../a", "a/../b"] {
+            assert!(c.object_path(bad).is_err(), "object_path({bad:?}) must fail");
+        }
+        for bad_pfx in [".", "./", "./.", "a/./b/", "../a/"] {
+            assert!(
+                S3Config::validate_and_normalize_prefix(bad_pfx).is_err(),
+                "prefix({bad_pfx:?}) must fail"
+            );
+        }
+
+        // HIGH-4: CopyObject fails closed on empty/truncated/XML-attributed-Error/missing-ETag
+        assert!(parse_copy_object_response("dst/k", "", None).unwrap_err().is_retryable());
+        assert!(parse_copy_object_response("dst/k", "<CopyObjectResult><ETag>\"e\"</ETag>", None)
+            .unwrap_err()
+            .is_retryable());
+        assert!(parse_copy_object_response(
+            "dst/k",
+            r#"<Error xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Code>InternalError</Code></Error>"#,
+            Some("\"hdr\"")
+        )
+        .unwrap_err()
+        .is_retryable());
+        assert!(parse_copy_object_response("dst/k", "<CopyObjectResult></CopyObjectResult>", None)
+            .unwrap_err()
+            .is_retryable());
+        assert!(parse_copy_object_response("dst/k", "<html>200 Error</html>", Some("\"hdr\""))
+            .unwrap_err()
+            .is_retryable());
+
+        // HIGH-6: get_range HTTP 200 slices strictly or rejects short bodies; 206 validates Content-Range
+        let hdrs = reqwest::header::HeaderMap::new();
+        let full = Bytes::from_static(b"0123456789abcdef");
+        let sliced = validate_range_response("k", 200, 4, 9, &hdrs, full.clone()).unwrap();
+        assert_eq!(sliced.as_ref(), b"456789");
+        // HTTP 200 too short for requested range start>0 must fail!
+        assert!(validate_range_response("k", 200, 10, 20, &hdrs, full.clone()).is_err());
+        // HTTP 200 start==0 on small object returns full object (e.g. header probe 0..4095)
+        let small = validate_range_response("k", 200, 0, 4095, &hdrs, full.clone()).unwrap();
+        assert_eq!(small.as_ref(), b"0123456789abcdef");
+        // HTTP 206 with mismatched Content-Range or truncated body must fail
+        let mut bad_cr = reqwest::header::HeaderMap::new();
+        bad_cr.insert(reqwest::header::CONTENT_RANGE, "bytes 0-5/16".parse().unwrap());
+        assert!(
+            validate_range_response("k", 206, 4, 9, &bad_cr, Bytes::from_static(b"012345")).is_err()
+        );
+        let mut short_206 = reqwest::header::HeaderMap::new();
+        short_206.insert(reqwest::header::CONTENT_RANGE, "bytes 4-9/16".parse().unwrap());
+        assert!(
+            validate_range_response("k", 206, 4, 9, &short_206, Bytes::from_static(b"4567")).is_err()
+        );
+
+        // MED-4: bucket namespace isolation (dedicated LITEBUCKET_* must NOT bleed AWS_BUCKET)
+        let lookup = |pairs: &[(&str, &str)]| {
+            let map: std::collections::HashMap<String, String> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect();
+            S3Config::from_lookup(move |k| map.get(k).cloned())
+        };
+        let bleed = lookup(&[
+            ("LITEBUCKET_ENDPOINT", "https://acct.r2.cloudflarestorage.com"),
+            ("LITEBUCKET_ACCESS_KEY_ID", "r2-ak"),
+            ("LITEBUCKET_SECRET_ACCESS_KEY", "r2-sk"),
+            ("AWS_BUCKET", "unrelated-aws-bucket"),
+        ]);
+        assert!(bleed.is_err(), "dedicated LITEBUCKET_* creds must not inherit AWS_BUCKET");
+        // 3-env AWS setup (LITEBUCKET_BUCKET + AWS_*) still works!
+        let three_env = lookup(&[
+            ("LITEBUCKET_BUCKET", "my-db"),
+            ("AWS_ACCESS_KEY_ID", "ak"),
+            ("AWS_SECRET_ACCESS_KEY", "sk"),
+        ])
+        .unwrap();
+        assert_eq!(three_env.bucket, "my-db");
+
+        // MED-4: region validation rejects XML injection chars & create_bucket_body escapes XML
+        let mut bad_reg = cfg("https://s3.eu-west-1.amazonaws.com", false);
+        bad_reg.region = "eu-west-1<evil>".into();
+        assert!(bad_reg.validate().is_err());
+        let escaped_body = String::from_utf8(bad_reg.create_bucket_body()).unwrap();
+        assert!(escaped_body.contains("&lt;evil&gt;"));
+
+        // MED-4: parse_list_v2_xml rejects truncated XML and IsTruncated=true without token
+        let trunc_xml = "<ListBucketResult><Contents><Key>a/1.ltx</Key><Size>1</Size></Contents>";
+        assert!(parse_list_v2_xml(trunc_xml, "a/").unwrap_err().is_retryable());
+        let no_tok_xml = "<ListBucketResult><IsTruncated>true</IsTruncated><Contents><Key>a/1.ltx</Key><Size>1</Size></Contents></ListBucketResult>";
+        assert!(parse_list_v2_xml(no_tok_xml, "a/").unwrap_err().is_retryable());
+
+        // MED-4: endpoint base_path percent-encodes non-unreserved chars consistently
+        let ep_enc = cfg("https://proxy.example.com/s3+store/v1", true);
+        assert_eq!(ep_enc.bucket_path(), "/s3%2Bstore/v1/my-bucket");
     }
 }

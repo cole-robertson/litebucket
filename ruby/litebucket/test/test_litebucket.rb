@@ -99,141 +99,155 @@ class LiteBucketTest < Minitest::Test
     require "socket"
     require "stringio"
 
-    # Spin up a tiny mock primary HTTP server on loopback
-    server = TCPServer.new("127.0.0.1", 0)
-    port = server.addr[1]
-    received = {}
-    t = Thread.new do
-      sock = server.accept
-      req_line = sock.gets
-      headers = {}
-      while (line = sock.gets) && line != "\r\n"
-        k, v = line.split(":", 2)
-        headers[k.downcase] = v.strip if k && v
+    saved_dev = ENV["LITEBUCKET_DEV_DEFAULTS"]
+    ENV["LITEBUCKET_DEV_DEFAULTS"] = "1"
+    begin
+      # Spin up a tiny mock primary HTTP server on loopback
+      server = TCPServer.new("127.0.0.1", 0)
+      port = server.addr[1]
+      received = {}
+      t = Thread.new do
+        sock = server.accept
+        req_line = sock.gets
+        headers = {}
+        while (line = sock.gets) && line != "\r\n"
+          k, v = line.split(":", 2)
+          headers[k.downcase] = v.strip if k && v
+        end
+        len = headers["content-length"].to_i
+        body = len > 0 ? sock.read(len) : ""
+        received[:req_line] = req_line.strip
+        received[:forwarded] = headers["x-litebucket-forwarded"]
+        received[:body] = body
+        resp_body = '{"handled_by":"primary"}'
+        sock.write("HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: #{resp_body.bytesize}\r\nConnection: close\r\n\r\n#{resp_body}")
+        sock.close
       end
-      len = headers["content-length"].to_i
-      body = len > 0 ? sock.read(len) : ""
-      received[:req_line] = req_line.strip
-      received[:forwarded] = headers["x-litebucket-forwarded"]
-      received[:body] = body
-      resp_body = '{"handled_by":"primary"}'
-      sock.write("HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: #{resp_body.bytesize}\r\nConnection: close\r\n\r\n#{resp_body}")
-      sock.close
+
+      local_calls = 0
+      inner_app = lambda do |_env|
+        local_calls += 1
+        [200, { "content-type" => "text/plain" }, ["local-ok"]]
+      end
+
+      owner = "http://127.0.0.1:#{port}"
+      mw = LiteBucket::WriteForwardingMiddleware.new(inner_app, owner_resolver: -> { owner })
+
+      # 1. GET stays local (never forwarded)
+      status, _hdrs, body = mw.call("REQUEST_METHOD" => "GET", "PATH_INFO" => "/posts")
+      assert_equal 200, status
+      assert_equal ["local-ok"], body
+      assert_equal 1, local_calls
+
+      # 2. Already-forwarded POST stays local (loop protection)
+      status, _hdrs, body = mw.call(
+        "REQUEST_METHOD" => "POST",
+        "PATH_INFO" => "/posts",
+        "HTTP_X_LITEBUCKET_FORWARDED" => "1"
+      )
+      assert_equal 200, status
+      assert_equal 2, local_calls
+
+      # 3. Fresh POST forwards to primary over LAN!
+      status, hdrs, body = mw.call(
+        "REQUEST_METHOD" => "POST",
+        "PATH_INFO" => "/posts",
+        "QUERY_STRING" => "a=1",
+        "CONTENT_TYPE" => "application/json",
+        "rack.input" => StringIO.new('{"title":"hello"}')
+      )
+      t.join(5)
+      server.close
+
+      assert_equal 201, status
+      assert_equal "1", hdrs["x-litebucket-forwarded"]
+      assert_nil hdrs["x-litebucket-forwarded-to"]
+      assert_nil hdrs["x-litebucket-txid"]
+      assert_equal ['{"handled_by":"primary"}'], body
+      assert_equal "POST /posts?a=1 HTTP/1.1", received[:req_line]
+      assert_equal "1", received[:forwarded]
+      assert_equal '{"title":"hello"}', received[:body]
+      assert_equal 2, local_calls
+    ensure
+      saved_dev.nil? ? ENV.delete("LITEBUCKET_DEV_DEFAULTS") : ENV["LITEBUCKET_DEV_DEFAULTS"] = saved_dev
     end
-
-    local_calls = 0
-    inner_app = lambda do |_env|
-      local_calls += 1
-      [200, { "content-type" => "text/plain" }, ["local-ok"]]
-    end
-
-    owner = "http://127.0.0.1:#{port}"
-    mw = LiteBucket::WriteForwardingMiddleware.new(inner_app, owner_resolver: -> { owner })
-
-    # 1. GET stays local (never forwarded)
-    status, _hdrs, body = mw.call("REQUEST_METHOD" => "GET", "PATH_INFO" => "/posts")
-    assert_equal 200, status
-    assert_equal ["local-ok"], body
-    assert_equal 1, local_calls
-
-    # 2. Already-forwarded POST stays local (loop protection)
-    status, _hdrs, body = mw.call(
-      "REQUEST_METHOD" => "POST",
-      "PATH_INFO" => "/posts",
-      "HTTP_X_LITEBUCKET_FORWARDED" => "1"
-    )
-    assert_equal 200, status
-    assert_equal 2, local_calls
-
-    # 3. Fresh POST forwards to primary over LAN!
-    status, hdrs, body = mw.call(
-      "REQUEST_METHOD" => "POST",
-      "PATH_INFO" => "/posts",
-      "QUERY_STRING" => "a=1",
-      "CONTENT_TYPE" => "application/json",
-      "rack.input" => StringIO.new('{"title":"hello"}')
-    )
-    t.join(5)
-    server.close
-
-    assert_equal 201, status
-    assert_equal "1", hdrs["x-litebucket-forwarded"]
-    assert_nil hdrs["x-litebucket-forwarded-to"]
-    assert_nil hdrs["x-litebucket-txid"]
-    assert_equal ['{"handled_by":"primary"}'], body
-    assert_equal "POST /posts?a=1 HTTP/1.1", received[:req_line]
-    assert_equal "1", received[:forwarded]
-    assert_equal '{"title":"hello"}', received[:body]
-    assert_equal 2, local_calls
   end
 
   def test_write_forwarding_security_hmac_ssrf_and_body_limit
+    saved_dev = ENV["LITEBUCKET_DEV_DEFAULTS"]
     local_calls = 0
     inner_app = lambda do |_env|
       local_calls += 1
       [200, { "content-type" => "text/plain" }, ["local-ok"]]
     end
 
-    # 1. SSRF metadata IP is rejected with 502!
-    ssrf_mw = LiteBucket::WriteForwardingMiddleware.new(
-      inner_app,
-      owner_resolver: -> { "http://169.254.169.254" }
-    )
-    status, _h, _b = ssrf_mw.call("REQUEST_METHOD" => "POST", "PATH_INFO" => "/items")
-    assert_equal 502, status
-    assert_equal 0, local_calls
+    begin
+      ENV.delete("LITEBUCKET_DEV_DEFAULTS")
 
-    # 2. Oversized request body is rejected with 413!
-    limit_mw = LiteBucket::WriteForwardingMiddleware.new(
-      inner_app,
-      owner_resolver: -> { "http://127.0.0.1:9" },
-      max_body_bytes: 16
-    )
-    status, _h, _b = limit_mw.call(
-      "REQUEST_METHOD" => "POST",
-      "PATH_INFO" => "/items",
-      "rack.input" => StringIO.new("x" * 64)
-    )
-    assert_equal 413, status
-    assert_equal 0, local_calls
+      # 1. SSRF metadata IP is rejected with 502!
+      ssrf_mw = LiteBucket::WriteForwardingMiddleware.new(
+        inner_app,
+        owner_resolver: -> { "http://169.254.169.254" }
+      )
+      status, _h, _b = ssrf_mw.call("REQUEST_METHOD" => "POST", "PATH_INFO" => "/items")
+      assert_equal 502, status
+      assert_equal 0, local_calls
 
-    # 3. Spoofed `X-LiteBucket-Forwarded: 1` is NOT trusted when secret is configured!
-    hmac_mw = LiteBucket::WriteForwardingMiddleware.new(
-      inner_app,
-      owner_resolver: -> { "http://169.254.169.254" },
-      forward_secret: "super-secret-cluster-key"
-    )
-    status, _h, _b = hmac_mw.call(
-      "REQUEST_METHOD" => "POST",
-      "PATH_INFO" => "/items",
-      "HTTP_X_LITEBUCKET_FORWARDED" => "1"
-    )
-    # Tried to forward (rejected by SSRF check as 502) instead of bypassing to local_calls!
-    assert_equal 502, status
-    assert_equal 0, local_calls
+      # 2. Oversized request body is rejected with 413!
+      ENV["LITEBUCKET_DEV_DEFAULTS"] = "1"
+      limit_mw = LiteBucket::WriteForwardingMiddleware.new(
+        inner_app,
+        owner_resolver: -> { "http://127.0.0.1:9" },
+        max_body_bytes: 16
+      )
+      status, _h, _b = limit_mw.call(
+        "REQUEST_METHOD" => "POST",
+        "PATH_INFO" => "/items",
+        "rack.input" => StringIO.new("x" * 64)
+      )
+      assert_equal 413, status
+      assert_equal 0, local_calls
 
-    # Valid HMAC token IS accepted as already-forwarded!
-    valid_tok = hmac_mw.send(:forward_loop_token)
-    status, _h, _b = hmac_mw.call(
-      "REQUEST_METHOD" => "POST",
-      "PATH_INFO" => "/items",
-      "HTTP_X_LITEBUCKET_FORWARDED" => valid_tok
-    )
-    assert_equal 200, status
-    assert_equal 1, local_calls
+      # 3. Spoofed `X-LiteBucket-Forwarded: 1` is NOT trusted when secret is configured!
+      hmac_mw = LiteBucket::WriteForwardingMiddleware.new(
+        inner_app,
+        owner_resolver: -> { "http://169.254.169.254" },
+        forward_secret: "super-secret-cluster-key"
+      )
+      status, _h, _b = hmac_mw.call(
+        "REQUEST_METHOD" => "POST",
+        "PATH_INFO" => "/items",
+        "HTTP_X_LITEBUCKET_FORWARDED" => "1"
+      )
+      # Tried to forward (rejected by SSRF check as 502) instead of bypassing to local_calls!
+      assert_equal 502, status
+      assert_equal 0, local_calls
 
-    # 4. Dead peer refusing connection falls back seamlessly to local execution (zero 502s during SIGKILL failover!)
-    dead_srv = TCPServer.new("127.0.0.1", 0)
-    dead_port = dead_srv.addr[1]
-    dead_srv.close
-    failover_mw = LiteBucket::WriteForwardingMiddleware.new(
-      inner_app,
-      owner_resolver: -> { "http://127.0.0.1:#{dead_port}" }
-    )
-    status, _h, body = failover_mw.call("REQUEST_METHOD" => "POST", "PATH_INFO" => "/items")
-    assert_equal 200, status
-    assert_equal ["local-ok"], body
-    assert_equal 2, local_calls
+      # Valid HMAC token IS accepted as already-forwarded!
+      valid_tok = hmac_mw.send(:forward_loop_token)
+      status, _h, _b = hmac_mw.call(
+        "REQUEST_METHOD" => "POST",
+        "PATH_INFO" => "/items",
+        "HTTP_X_LITEBUCKET_FORWARDED" => valid_tok
+      )
+      assert_equal 200, status
+      assert_equal 1, local_calls
+
+      # 4. Dead peer refusing connection falls back seamlessly to local execution (zero 502s during SIGKILL failover!)
+      dead_srv = TCPServer.new("127.0.0.1", 0)
+      dead_port = dead_srv.addr[1]
+      dead_srv.close
+      failover_mw = LiteBucket::WriteForwardingMiddleware.new(
+        inner_app,
+        owner_resolver: -> { "http://127.0.0.1:#{dead_port}" }
+      )
+      status, _h, body = failover_mw.call("REQUEST_METHOD" => "POST", "PATH_INFO" => "/items")
+      assert_equal 200, status
+      assert_equal ["local-ok"], body
+      assert_equal 2, local_calls
+    ensure
+      saved_dev.nil? ? ENV.delete("LITEBUCKET_DEV_DEFAULTS") : ENV["LITEBUCKET_DEV_DEFAULTS"] = saved_dev
+    end
   end
 
   def test_tenanted_database_uri_and_sanitize_tenant_id
@@ -613,16 +627,24 @@ class LiteBucketTest < Minitest::Test
       assert_includes patched["production"]["database"], "file:myapp/prod?"
       assert_includes patched["production"]["database"], "vfs=litebucket"
 
-      # Case B: unmodified config/database.yml (multi-DB) rewrites primary only
+      # Case B: unmodified config/database.yml (multi-DB) rewrites primary AND Rails 8 Solid
+      # SQLite entries (queue/cable/cache) while leaving non-SQLite secondary DBs untouched
       multi = {
         "production" => {
-          "primary" => { "adapter" => "sqlite3", "database" => "storage/production.sqlite3" },
-          "queue" => { "adapter" => "sqlite3", "database" => "storage/production_queue.sqlite3" }
+          "primary" => { "adapter" => "sqlite3", "database" => "storage/production.sqlite3", "url" => "litebucket://old" },
+          "queue" => { "adapter" => "sqlite3", "database" => "storage/production_queue.sqlite3" },
+          "cable" => { "adapter" => "sqlite3", "database" => "storage/production_cable.sqlite3" },
+          "cache" => { "adapter" => "sqlite3", "database" => "storage/production_cache.sqlite3" },
+          "analytics" => { "adapter" => "postgresql", "database" => "analytics_prod" }
         }
       }
       patched_multi = LiteBucket.apply_rails_database_configuration!(multi, env_name: "production")
       assert_includes patched_multi["production"]["primary"]["database"], "file:myapp/prod?"
-      assert_equal "storage/production_queue.sqlite3", patched_multi["production"]["queue"]["database"]
+      refute patched_multi["production"]["primary"].key?("url")
+      assert_includes patched_multi["production"]["queue"]["database"], "file:myapp/prod/queue?"
+      assert_includes patched_multi["production"]["cable"]["database"], "file:myapp/prod/cable?"
+      assert_includes patched_multi["production"]["cache"]["database"], "file:myapp/prod/cache?"
+      assert_equal "analytics_prod", patched_multi["production"]["analytics"]["database"]
 
       # Case C: already-configured database.yml keeps its custom LiteBucket URI intact
       already = {
@@ -722,6 +744,7 @@ class LiteBucketTest < Minitest::Test
       LITEBUCKET_FORWARD_SECRET LITEBUCKET_ENCRYPTION_KEY LITEBUCKET_SECRET_ACCESS_KEY
       S3_SECRET_ACCESS_KEY LITESTREAM_SECRET_ACCESS_KEY FILESYSTEM_SECRET_ACCESS_KEY
       AWS_SECRET_ACCESS_KEY SECRET_KEY_BASE RAILS_ENV RACK_ENV LITEBUCKET_ADVERTISE_ADDR
+      LITEBUCKET_ALLOWED_PEERS LITEBUCKET_DEV_DEFAULTS
     ]
     saved = secret_keys.to_h { |k| [k, ENV[k]] }
     orig_eff = LiteBucket.method(:effective_txid)
@@ -764,6 +787,7 @@ class LiteBucketTest < Minitest::Test
       # 4. SCRIPT_NAME preserved & whitespace-padded owner_url trimmed when forwarding
       server = TCPServer.new("127.0.0.1", 0)
       port = server.addr[1]
+      ENV["LITEBUCKET_ALLOWED_PEERS"] = "127.0.0.1:#{port}"
       req_line_seen = nil
       t = Thread.new do
         sock = server.accept
@@ -843,5 +867,432 @@ class LiteBucketTest < Minitest::Test
     refute status2.success?, "expected non-zero exit when credentials/ext are missing"
     assert_includes out, "dbs=myproj/production(production.sqlite3),myproj/production_queue(production_queue.sqlite3),myproj/production_cache(production_cache.sqlite3),myproj/production_cable(production_cable.sqlite3)"
     assert_includes out, "lock=/tmp/lb-test-storage/litebucket.lock"
+  end
+
+  def test_audit_high8_disk_cache_dir_env_not_injected_into_uri
+    keys = %w[DATABASE_URL SECRET_KEY_BASE_DUMMY LITEBUCKET_BUCKET LITEBUCKET_DISK_CACHE_DIR]
+    saved = keys.to_h { |k| [k, ENV[k]] }
+    begin
+      keys.each { |k| ENV.delete(k) }
+      LiteBucket.reset_database_url_cache!
+      ENV["LITEBUCKET_BUCKET"] = "my-bucket"
+      ENV["LITEBUCKET_DISK_CACHE_DIR"] = "/data/litebucket-cache"
+
+      uri = LiteBucket.database_uri_from_env("app/primary")
+      refute_includes uri, "disk_cache_dir=",
+                      "LITEBUCKET_DISK_CACHE_DIR env var must not be copied into SQLite URI (VFS reads it directly from env)"
+
+      # Explicit opts[:disk_cache_dir] is still honored
+      uri_opt = LiteBucket.database_uri_from_env("app/primary", disk_cache_dir: "/explicit/cache")
+      assert_includes uri_opt, "disk_cache_dir=/explicit/cache"
+
+      # Explicit DATABASE_URL query param is still honored
+      ENV["DATABASE_URL"] = "litebucket://app/primary?disk_cache_dir=/from-url/cache"
+      uri_url = LiteBucket.database_uri_from_env
+      assert_includes uri_url, "disk_cache_dir=/from-url/cache"
+    ensure
+      LiteBucket.reset_database_url_cache!
+      saved.each { |k, v| v.nil? ? ENV.delete(k) : ENV[k] = v }
+    end
+  end
+
+  def test_audit_high1_ssrf_expanded_denylist_dns_resolution_and_ip_pinning
+    saved_allow = ENV["LITEBUCKET_ALLOWED_PEERS"]
+    saved_dev = ENV["LITEBUCKET_DEV_DEFAULTS"]
+    begin
+      ENV.delete("LITEBUCKET_ALLOWED_PEERS")
+      ENV.delete("LITEBUCKET_DEV_DEFAULTS")
+
+      app = ->(_env) { [200, { "content-type" => "text/plain" }, ["ok"]] }
+      mw = LiteBucket::WriteForwardingMiddleware.new(app, owner_resolver: -> { nil })
+
+      # Expanded IP denylist blocks 0.0.0.0/8, loopback, NAT64, SIIT, multicast, IMDSv2
+      %w[
+        http://0.0.0.1:8080
+        http://127.0.0.1:8080
+        http://127.0.0.2:8080
+        http://[::1]:8080
+        http://localhost:8080
+        http://sub.localhost:8080
+        http://[64:ff9b::169.254.169.254]
+        http://[64:ff9b::a9fe:a9fe]
+        http://[::ffff:10.0.1.5]:8080
+        http://[::ffff:0:10.0.1.5]:8080
+        http://224.0.0.1:8080
+        http://[ff02::1]:8080
+        http://[fd00:ec2::254]
+      ].each do |bad|
+        assert_raises(ArgumentError, "expected blocked peer URL: #{bad}") do
+          mw.send(:validate_peer_base_url, bad)
+        end
+      end
+
+      # DNS resolution checks EVERY resolved IP; a single bad IP in multi-record response rejects all!
+      mw.define_singleton_method(:resolve_peer_addresses) { |_host| ["10.0.1.5", "169.254.169.254"] }
+      uri = mw.send(:validate_peer_base_url, "http://peer-rebind.internal:3000")
+      assert_raises(ArgumentError) do
+        mw.send(:resolve_and_validate_peer_ip, uri, allow_loopback: false)
+      end
+
+      # DNS returning loopback is rejected when loopback is disallowed
+      mw.define_singleton_method(:resolve_peer_addresses) { |_host| ["127.0.0.1"] }
+      assert_raises(ArgumentError) do
+        mw.send(:resolve_and_validate_peer_ip, uri, allow_loopback: false)
+      end
+
+      # DNS returning valid private LAN IP returns pinned IP
+      mw.define_singleton_method(:resolve_peer_addresses) { |_host| ["10.0.1.5"] }
+      assert_equal "10.0.1.5", mw.send(:resolve_and_validate_peer_ip, uri, allow_loopback: false)
+
+      # Loopback allowed when explicitly in LITEBUCKET_ALLOWED_PEERS or LITEBUCKET_DEV_DEFAULTS=1
+      ENV["LITEBUCKET_ALLOWED_PEERS"] = "127.0.0.1:3000,[::1]:3000"
+      assert_equal "127.0.0.1", mw.send(:validate_peer_base_url, "http://127.0.0.1:3000").host
+      assert_equal "[::1]", mw.send(:validate_peer_base_url, "http://[::1]:3000").host
+      ENV.delete("LITEBUCKET_ALLOWED_PEERS")
+      ENV["LITEBUCKET_DEV_DEFAULTS"] = "1"
+      assert_equal "127.0.0.1", mw.send(:validate_peer_base_url, "http://127.0.0.1:3000").host
+    ensure
+      saved_allow.nil? ? ENV.delete("LITEBUCKET_ALLOWED_PEERS") : ENV["LITEBUCKET_ALLOWED_PEERS"] = saved_allow
+      saved_dev.nil? ? ENV.delete("LITEBUCKET_DEV_DEFAULTS") : ENV["LITEBUCKET_DEV_DEFAULTS"] = saved_dev
+    end
+  end
+
+  def test_audit_high2_txid_128bit_expiry_key_separation_exact_prefix_and_fail_closed
+    keys = %w[
+      LITEBUCKET_FORWARD_SECRET LITEBUCKET_ENCRYPTION_KEY LITEBUCKET_SECRET_ACCESS_KEY
+      S3_SECRET_ACCESS_KEY LITESTREAM_SECRET_ACCESS_KEY FILESYSTEM_SECRET_ACCESS_KEY
+      AWS_SECRET_ACCESS_KEY SECRET_KEY_BASE RAILS_ENV RACK_ENV LITEBUCKET_DEV_DEFAULTS
+      LITEBUCKET_ADVERTISE_ADDR
+    ]
+    saved = keys.to_h { |k| [k, ENV[k]] }
+    orig_eff = LiteBucket.method(:effective_txid)
+    orig_catch = LiteBucket.method(:catch_up_to_txid!)
+    begin
+      keys.each { |k| ENV.delete(k) }
+      app = ->(_env) { [200, { "content-type" => "text/plain" }, ["ok"]] }
+      mw = LiteBucket::WriteForwardingMiddleware.new(app, owner_resolver: -> { nil })
+
+      # 1. Fail-closed when secret is missing and RAILS_ENV/RACK_ENV is unset or custom ("live")
+      refute mw.send(:valid_forwarded_header?, "1")
+      assert_nil mw.send(:parse_txid_cookie, "_lb_txid=10.#{Time.now.to_i + 10}")
+
+      ENV["RAILS_ENV"] = "live"
+      refute mw.send(:valid_forwarded_header?, "1")
+      assert_nil mw.send(:parse_txid_cookie, "_lb_txid=10.#{Time.now.to_i + 10}")
+
+      # Allowed only in development/test or with LITEBUCKET_DEV_DEFAULTS=1
+      ENV["RAILS_ENV"] = "development"
+      assert mw.send(:valid_forwarded_header?, "1")
+      ENV["RAILS_ENV"] = "live"
+      ENV["LITEBUCKET_DEV_DEFAULTS"] = "1"
+      assert mw.send(:valid_forwarded_header?, "1")
+      ENV.delete("LITEBUCKET_DEV_DEFAULTS")
+
+      # 2. Key separation & 32-hex-char (128-bit) HMAC & server-side expiry
+      ENV["LITEBUCKET_FORWARD_SECRET"] = "root-cluster-secret"
+      ENV["LITEBUCKET_ADVERTISE_ADDR"] = "http://10.0.1.5:3000"
+      fwd_tok = mw.send(:forward_loop_token)
+      cookie_key = mw.send(:txid_cookie_key)
+      refute_equal fwd_tok, cookie_key
+      refute_equal fwd_tok, cookie_key[0, 32]
+
+      now = 1_700_000_000
+      cookie_str = mw.send(:sign_txid_cookie, 88, "tenants/acme/main", now: now)
+      pair = cookie_str.split(";").first
+      # Verify 32-hex-char tag in {txid}.{exp}.{sig}@{prefix}
+      head, pfx = pair.delete_prefix("_lb_txid=").split("@", 2)
+      txid_s, exp_s, sig = head.split(".")
+      assert_equal "88", txid_s
+      assert_equal (now + 15).to_s, exp_s
+      assert_equal 32, sig.length
+      assert_equal "tenants/acme/main", pfx
+
+      assert_equal [88, "tenants/acme/main"], mw.send(:parse_txid_cookie, pair, now: now + 15)
+      assert_nil mw.send(:parse_txid_cookie, pair, now: now + 16), "expired cookie must be rejected server-side"
+
+      # Forging cookie with wire header token must fail
+      bad_sig = OpenSSL::HMAC.hexdigest("SHA256", fwd_tok, "lb-txid-v2:88:#{now + 15}@tenants/acme/main")[0, 32]
+      assert_nil mw.send(:parse_txid_cookie, "_lb_txid=88.#{now + 15}.#{bad_sig}@tenants/acme/main", now: now + 1)
+
+      # 3. Safe cookie prefix blocks `.` and `..`
+      [".", "..", "tenants/./main", "tenants/../main", "a//b", ""].each do |bad_pfx|
+        refute mw.send(:safe_cookie_prefix?, bad_pfx), "expected unsafe prefix rejected: #{bad_pfx.inspect}"
+      end
+
+      # 4. Exact prefix matching (rejects nil vs non-nil mismatches!)
+      catch_calls = []
+      LiteBucket.define_singleton_method(:effective_txid) { |_p = nil| 1 }
+      LiteBucket.define_singleton_method(:catch_up_to_txid!) do |prefix, target, max_wait_ms: 500|
+        catch_calls << [prefix, target, max_wait_ms]
+        target
+      end
+
+      central_cookie = mw.send(:sign_txid_cookie, 50, nil).split(";").first
+      tenant_a_cookie = mw.send(:sign_txid_cookie, 50, "tenants/a/main").split(";").first
+
+      # Central cookie on tenant route -> MUST NOT catch up
+      mw.send(:maybe_catch_up_from_txid_cookie, central_cookie, "tenants/b/main")
+      assert_empty catch_calls
+
+      # Tenant cookie on central route -> MUST NOT catch up
+      mw.send(:maybe_catch_up_from_txid_cookie, tenant_a_cookie, nil)
+      assert_empty catch_calls
+
+      # Tenant A cookie on Tenant B route -> MUST NOT catch up
+      mw.send(:maybe_catch_up_from_txid_cookie, tenant_a_cookie, "tenants/b/main")
+      assert_empty catch_calls
+
+      # Exact tenant A match -> DOES catch up
+      mw.send(:maybe_catch_up_from_txid_cookie, tenant_a_cookie, "tenants/a/main")
+      assert_equal [["tenants/a/main", 50, 500]], catch_calls
+    ensure
+      saved.each { |k, v| v.nil? ? ENV.delete(k) : ENV[k] = v }
+      LiteBucket.define_singleton_method(:effective_txid, orig_eff)
+      LiteBucket.define_singleton_method(:catch_up_to_txid!, orig_catch)
+    end
+  end
+
+  def test_audit_med3_no_mutation_retry_utf8_paths_and_railtie_middleware_order
+    require "socket"
+    require "stringio"
+
+    saved_dev = ENV["LITEBUCKET_DEV_DEFAULTS"]
+    ENV["LITEBUCKET_DEV_DEFAULTS"] = "1"
+    begin
+      # 1. Non-idempotent POST must NOT retry on peer reset/EOFError (prevents duplicate writes!)
+      accept_count = 0
+      reset_server = TCPServer.new("127.0.0.1", 0)
+      reset_port = reset_server.addr[1]
+      t_reset = Thread.new do
+        2.times do
+          ready = IO.select([reset_server], nil, nil, 0.5)
+          break unless ready
+
+          sock = reset_server.accept
+          accept_count += 1
+          sock.gets # read request line then abruptly close to trigger EOFError
+          sock.close
+        end
+      end
+
+      app = ->(_env) { [200, { "content-type" => "text/plain" }, ["local"]] }
+      mw_reset = LiteBucket::WriteForwardingMiddleware.new(
+        app,
+        owner_resolver: -> { "http://127.0.0.1:#{reset_port}" }
+      )
+      st, _h, _b = mw_reset.call(
+        "REQUEST_METHOD" => "POST",
+        "PATH_INFO" => "/charges",
+        "rack.input" => StringIO.new('{"amount":100}')
+      )
+      t_reset.join(2)
+      reset_server.close
+      assert_equal 502, st
+      assert_equal 1, accept_count, "non-idempotent POST must NEVER be retried after EOFError/reset"
+
+      # 2. UTF-8 non-ASCII paths (e.g. /café) must forward cleanly instead of 502 URI::InvalidURIError
+      utf8_server = TCPServer.new("127.0.0.1", 0)
+      utf8_port = utf8_server.addr[1]
+      seen_req_line = nil
+      t_utf8 = Thread.new do
+        sock = utf8_server.accept
+        seen_req_line = sock.gets.to_s.strip
+        while (line = sock.gets) && line != "\r\n"; end
+        sock.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+        sock.close
+      end
+      mw_utf8 = LiteBucket::WriteForwardingMiddleware.new(
+        app,
+        owner_resolver: -> { "http://127.0.0.1:#{utf8_port}" }
+      )
+      st_u, _hu, _bu = mw_utf8.call("REQUEST_METHOD" => "POST", "PATH_INFO" => "/caf\u00e9", "QUERY_STRING" => "q=cr\u00e8me")
+      t_utf8.join(5)
+      utf8_server.close
+      assert_equal 200, st_u
+      assert_equal "POST /caf%C3%A9?q=cr%C3%A8me HTTP/1.1", seen_req_line
+
+      # 3. Railtie inserts WriteForwardingMiddleware AFTER ActionDispatch::HostAuthorization & ActionDispatch::SSL
+      railtie_src = File.read(File.expand_path("../lib/litebucket/railtie.rb", __dir__))
+      assert_includes railtie_src, "ActionDispatch::HostAuthorization"
+      assert_includes railtie_src, "ActionDispatch::SSL"
+      assert_includes railtie_src, "insert_after"
+    ensure
+      saved_dev.nil? ? ENV.delete("LITEBUCKET_DEV_DEFAULTS") : ENV["LITEBUCKET_DEV_DEFAULTS"] = saved_dev
+    end
+  end
+
+  def test_audit_med6_parse_url_template_uri_injection_strict_ints_and_symbol_keys
+    # 1. parse_url allows %{tenant} placeholder while still rejecting %20 / %2E%2E / delimiters
+    assert_equal ["tenants/%{tenant}/main", { "tenant_key_id" => "%{tenant}" }],
+                 LiteBucket.parse_url("litebucket://tenants/%{tenant}/main?tenant_key_id=%{tenant}")
+    assert_nil LiteBucket.parse_url("litebucket://tenants/%2E%2E/victim")
+    assert_nil LiteBucket.parse_url("litebucket://prod/main?sync=strict%20x")
+
+    # 2. database_uri rejects URI parameter injection delimiters in prefix and option values
+    ["app/main&sync=batched", "app/main?evil=1", "app/main#frag", "app/main;x=1", "app/main\r\n", "app/main\0"].each do |bad|
+      assert_raises(ArgumentError, "expected URI injection rejected in prefix: #{bad.inspect}") do
+        LiteBucket.database_uri(bad)
+      end
+      assert_raises(ArgumentError, "expected URI injection rejected in disk_cache_dir: #{bad.inspect}") do
+        LiteBucket.database_uri("app/main", disk_cache_dir: bad)
+      end
+      assert_raises(ArgumentError, "expected URI injection rejected in tenant_key_id: #{bad.inspect}") do
+        LiteBucket.database_uri("app/main", tenant_key_id: bad)
+      end
+    end
+
+    # 3. Strict integer parsing rejects malformed values ("7d", "week") instead of silently coercing to 7 / 0
+    saved = %w[LITEBUCKET_BUCKET LITEBUCKET_RETAIN_HOURS DATABASE_URL].to_h { |k| [k, ENV[k]] }
+    begin
+      saved.each_key { |k| ENV.delete(k) }
+      LiteBucket.reset_database_url_cache!
+      ENV["LITEBUCKET_BUCKET"] = "my-bucket"
+
+      ENV["LITEBUCKET_RETAIN_HOURS"] = "week"
+      assert_raises(ArgumentError) { LiteBucket.database_uri_from_env("app/primary") }
+
+      ENV["LITEBUCKET_RETAIN_HOURS"] = "7d"
+      assert_raises(ArgumentError) { LiteBucket.database_uri_from_env("app/primary") }
+
+      # 4. Symbol-keyed config hash preserves symbol keys and deletes :url / "url"
+      ENV.delete("LITEBUCKET_RETAIN_HOURS")
+      ENV["DATABASE_URL"] = "litebucket://symapp/primary"
+      LiteBucket.intercept_rails_database_url!
+      sym_cfg = {
+        production: {
+          primary: { adapter: "sqlite3", database: "storage/production.sqlite3", url: "litebucket://stale" },
+          queue: { adapter: "sqlite3", database: "storage/production_queue.sqlite3" }
+        }
+      }
+      patched = LiteBucket.apply_rails_database_configuration!(sym_cfg, env_name: "production")
+      refute patched[:production][:primary].key?(:url)
+      refute patched[:production][:primary].key?("url")
+      assert_equal "sqlite3", patched[:production][:primary][:adapter]
+      assert_includes patched[:production][:primary][:database], "file:symapp/primary?"
+      assert_includes patched[:production][:queue][:database], "file:symapp/queue?"
+      refute patched[:production][:primary].key?("database"), "must preserve symbol key style"
+    ensure
+      LiteBucket.reset_database_url_cache!
+      saved.each { |k, v| v.nil? ? ENV.delete(k) : ENV[k] = v }
+    end
+  end
+
+  def test_audit_med7_duplicate_prefix_rejection_conditional_tenants_and_fence_exit
+    require "open3"
+    exe = File.expand_path("../exe/litebucket-replicate", __dir__)
+    lib_dir = File.expand_path("../lib", __dir__)
+
+    # 1. Duplicate target prefixes exit 2 immediately
+    dup_env = { "LITEBUCKET_REPLICATE_DBS" => "a/main.sqlite3,b/main.sqlite3" }
+    _out, err, st = Open3.capture3(dup_env, RbConfig.ruby, "-I#{lib_dir}", exe)
+    assert_equal 2, st.exitstatus
+    assert_includes err, "duplicate prefix"
+
+    # 2. Explicit --db disables default storage/tenants unless LITEBUCKET_TENANTS_DIR is explicitly set
+    explicit_env = {
+      "LITEBUCKET_BUCKET" => nil,
+      "S3_BUCKET" => nil,
+      "LITESTREAM_BUCKET" => nil,
+      "LITESTREAM_REPLICA_BUCKET" => nil,
+      "FILESYSTEM_BUCKET" => nil,
+      "AWS_BUCKET" => nil,
+      "LITEBUCKET_DEV_DEFAULTS" => nil,
+      "LITEBUCKET_TENANTS_DIR" => nil
+    }
+    out_ex, _err_ex, _st_ex = Open3.capture3(explicit_env, RbConfig.ruby, "-I#{lib_dir}", exe, "--db", "/tmp/one.sqlite3")
+    assert_includes out_ex, "tenants=disabled"
+
+    # 3. Continuous mode exits 75 when all explicit targets become 412-fenced (no zombie hang!)
+    Dir.mktmpdir do |dir|
+      stub_rb = File.join(dir, "stub_fenced.rb")
+      File.write(stub_rb, <<~RUBY)
+        require "litebucket"
+        fake_handle = Object.new
+        fake_handle.define_singleton_method(:finished?) { false }
+        fake_handle.define_singleton_method(:status) do
+          {
+            "running" => true,
+            "waiting_for_lock" => false,
+            "finished" => false,
+            "active_databases" => 1,
+            "fenced_prefixes" => ["litebucket/production"],
+            "total_syncs" => 0,
+            "total_errors" => 1,
+            "last_error" => "litebucket/production: fenced (412)"
+          }
+        end
+        fake_handle.define_singleton_method(:stop!) { fake_handle.status.merge("running" => false, "finished" => true) }
+        LiteBucket.define_singleton_method(:start_replicator) { |**_opts| fake_handle }
+      RUBY
+      _out_f, err_f, st_f = Open3.capture3(
+        { "LITEBUCKET_DB" => "/tmp/only.sqlite3" },
+        RbConfig.ruby, "-I#{lib_dir}", "-r#{stub_rb}", exe
+      )
+      assert_equal 75, st_f.exitstatus
+      assert_includes err_f, "412-fenced"
+    end
+
+    # 4. litebucket.rake derives distinct prefixes for multi-DB LITEBUCKET_REPLICATE_DBS and rejects duplicates
+    rake_src = File.read(File.expand_path("../lib/tasks/litebucket.rake", __dir__))
+    assert_includes rake_src, "Duplicate LiteBucket replication prefix"
+    assert_includes rake_src, "File.basename(path, File.extname(path))"
+  end
+
+  def test_audit_low4_with_durable_commit_nested_transaction_flushes_on_outer_commit
+    flushes = 0
+    fake_conn = Object.new
+    open_tx = 0
+    after_commit_hooks = []
+
+    fake_tx = Object.new
+    fake_tx.define_singleton_method(:after_commit) { |&blk| after_commit_hooks << blk }
+
+    fake_conn.define_singleton_method(:execute) { |sql| flushes += 1 if sql.include?("litebucket_flush") }
+    fake_conn.define_singleton_method(:open_transactions) { open_tx }
+    fake_conn.define_singleton_method(:current_transaction) { fake_tx }
+
+    fake_ar = Module.new
+    fake_ar.const_set(:Rollback, Class.new(StandardError))
+    fake_base = Object.new
+    fake_base.define_singleton_method(:connection) { fake_conn }
+    fake_base.define_singleton_method(:transaction) do |&blk|
+      open_tx += 1
+      rolled_back = false
+      begin
+        blk.call
+      rescue fake_ar::Rollback
+        rolled_back = true
+        nil
+      ensure
+        open_tx -= 1
+        if open_tx == 0
+          hooks = after_commit_hooks.dup
+          after_commit_hooks.clear
+          hooks.each(&:call) unless rolled_back
+        end
+      end
+    end
+    fake_ar.const_set(:Base, fake_base)
+
+    Object.const_set(:ActiveRecord, fake_ar) unless defined?(ActiveRecord)
+    begin
+      # 1. Nested inside outer transaction that commits -> flushes ONLY after outer commits!
+      fake_base.transaction do
+        LiteBucket.with_durable_commit(fake_base) { :inner_ok }
+        assert_equal 0, flushes, "must NOT flush while outer transaction is still open"
+      end
+      assert_equal 1, flushes, "must flush via after_commit once outer transaction commits"
+
+      # 2. Nested inside outer transaction that rolls back -> NEVER flushes!
+      flushes = 0
+      fake_base.transaction do
+        LiteBucket.with_durable_commit(fake_base) { :inner_ok }
+        assert_equal 0, flushes
+        raise fake_ar::Rollback
+      end
+      assert_equal 0, flushes, "must NOT flush if outer transaction rolls back"
+    ensure
+      Object.send(:remove_const, :ActiveRecord) if Object.const_get(:ActiveRecord) == fake_ar
+    end
   end
 end

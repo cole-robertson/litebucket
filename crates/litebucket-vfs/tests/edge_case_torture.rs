@@ -534,8 +534,8 @@ fn path_prefix_and_sigv4_edge_cases() {
     let ps = mk(true);
 
     let cases = [
-        ("./litebucket.sqlite/manifest.json", "/litebucket.sqlite/manifest.json", "/fls-123/litebucket.sqlite/manifest.json"),
-        ("//a//./b/./c.ltx", "/a/b/c.ltx", "/fls-123/a/b/c.ltx"),
+        ("/litebucket.sqlite/manifest.json", "/litebucket.sqlite/manifest.json", "/fls-123/litebucket.sqlite/manifest.json"),
+        ("//a//b//c.ltx", "/a/b/c.ltx", "/fls-123/a/b/c.ltx"),
         ("dir with spaces/a+b.ltx", "/dir%20with%20spaces/a%2Bb.ltx", "/fls-123/dir%20with%20spaces/a%2Bb.ltx"),
     ];
     for (raw, exp_vh, exp_ps) in cases {
@@ -545,6 +545,10 @@ fn path_prefix_and_sigv4_edge_cases() {
         assert!(got_ps.ends_with(exp_ps), "ps mismatch for {raw}: {got_ps}");
         assert!(!got_vh.contains("/./"), "SigV4 /./ hazard in {got_vh}");
         assert!(!got_ps.contains("/./"), "SigV4 /./ hazard in {got_ps}");
+    }
+    for bad in ["./litebucket.sqlite/manifest.json", "//a//./b/./c.ltx", ".", "./", ""] {
+        assert!(vh.normalized_object_url(bad).is_err(), "expected {bad:?} to be rejected");
+        assert!(ps.normalized_object_url(bad).is_err(), "expected {bad:?} to be rejected");
     }
 }
 

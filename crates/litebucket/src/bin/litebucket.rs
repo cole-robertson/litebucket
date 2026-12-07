@@ -18,7 +18,6 @@ use std::process::{ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 use litebucket_cas::{BlockingS3Client, FencedLease, LeaseSnapshot, LeaseState, S3Client, S3Config, S3Error};
-use litebucket_handoff::litestream::terminate_gracefully;
 use litebucket_vfs::{
     EncryptionKey, ReplicateDbTarget, ReplicatePoolConfig, S3SqliteDb, S3VfsOptions, SyncMode,
     VfsError, VolumeLock, WalReplicatorConfig, WalReplicatorPool,
@@ -720,10 +719,64 @@ async fn cmd_tail(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Sen
 /// SQLite file: serves GET/HEAD/OPTIONS locally on every replica at sub-ms latency, and forwards
 /// POST/PUT/PATCH/DELETE directly to the current `{prefix}/write_lock.json` owner's `owner_addr`
 /// over private LAN (falling back to local upstream automatically if owner is unreachable!).
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn env_is_true(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+fn forward_loop_token(secret: &str) -> String {
+    let hex_mac = litebucket_cas::sigv4::hmac_sha256_hex(
+        secret.as_bytes(),
+        b"litebucket-forward-loop-v1",
+    );
+    hex_mac[..32].to_string()
+}
+
+async fn kill_pgroup(child: &mut Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
+async fn terminate_pgroup_gracefully(child: &mut Child, grace: Duration) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGTERM);
+        }
+    }
+    match tokio::time::timeout(grace, child.wait()).await {
+        Ok(_) => {}
+        Err(_) => {
+            kill_pgroup(child).await;
+        }
+    }
+}
+
 async fn cmd_forward(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     use axum::body::Body;
     use axum::extract::State;
     use axum::http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode};
+
+    const MAX_FORWARD_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
     #[derive(Clone)]
     struct FwdState {
@@ -731,6 +784,9 @@ async fn cmd_forward(args: &[String]) -> Result<u8, Box<dyn std::error::Error + 
         lock_key: String,
         local_upstream: String,
         my_advertise: Option<String>,
+        forward_token: Option<String>,
+        dev_defaults: bool,
+        max_response_bytes: usize,
         http: reqwest::Client,
     }
 
@@ -741,6 +797,21 @@ async fn cmd_forward(args: &[String]) -> Result<u8, Box<dyn std::error::Error + 
         .ok_or("usage: litebucket forward --listen 0.0.0.0:8080 --upstream http://127.0.0.1:3000 [--prefix P] [--advertise http://pod-ip:8080]")?;
     let advertise = flag_val(args, "--advertise")
         .or_else(|| std::env::var("LITEBUCKET_ADVERTISE_ADDR").ok());
+
+    let dev_defaults = env_is_true("LITEBUCKET_DEV_DEFAULTS");
+    let fwd_secret = env_non_empty("LITEBUCKET_FORWARD_SECRET")
+        .or_else(|| (!s3_cfg.secret_key.is_empty()).then(|| s3_cfg.secret_key.clone()));
+    let forward_token = fwd_secret.as_deref().map(forward_loop_token);
+    if forward_token.is_none() && !dev_defaults {
+        return Err(
+            "litebucket forward requires LITEBUCKET_FORWARD_SECRET (or S3 secret key); set LITEBUCKET_DEV_DEFAULTS=1 for local dev"
+                .into(),
+        );
+    }
+    let max_response_bytes = env_non_empty("LITEBUCKET_FORWARD_MAX_RESPONSE_BYTES")
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(MAX_FORWARD_RESPONSE_BYTES);
 
     let p_trim = prefix.trim_end_matches('/');
     let lock_key = if p_trim.is_empty() {
@@ -753,6 +824,9 @@ async fn cmd_forward(args: &[String]) -> Result<u8, Box<dyn std::error::Error + 
         lock_key,
         local_upstream: upstream.trim_end_matches('/').to_string(),
         my_advertise: advertise.map(|s| s.trim_end_matches('/').to_string()),
+        forward_token,
+        dev_defaults,
+        max_response_bytes,
         http: reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(30))
@@ -774,8 +848,23 @@ async fn cmd_forward(args: &[String]) -> Result<u8, Box<dyn std::error::Error + 
         )
     }
 
-    fn is_safe_peer_url(raw: &str) -> bool {
-        litebucket_vfs::validate_peer_url(raw).is_ok()
+    async fn read_capped_body(
+        mut resp: reqwest::Response,
+        max_bytes: usize,
+    ) -> Result<bytes::Bytes, ()> {
+        if let Some(cl) = resp.content_length()
+            && cl as usize > max_bytes
+        {
+            return Err(());
+        }
+        let mut out = bytes::BytesMut::new();
+        while let Ok(Some(chunk)) = resp.chunk().await {
+            if out.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(());
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out.freeze())
     }
 
     async fn handle(State(st): State<FwdState>, req: Request<Body>) -> Response<Body> {
@@ -792,9 +881,17 @@ async fn cmd_forward(args: &[String]) -> Result<u8, Box<dyn std::error::Error + 
                 .unwrap();
         }
         let is_write = !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
-        let already_forwarded = req.headers().contains_key("x-litebucket-forwarded");
+        let already_forwarded = match (&st.forward_token, req.headers().get("x-litebucket-forwarded")) {
+            (Some(expected), Some(hdr)) => hdr
+                .to_str()
+                .map(|s| ct_eq(s.trim().as_bytes(), expected.as_bytes()))
+                .unwrap_or(false),
+            (None, Some(_)) => st.dev_defaults,
+            _ => false,
+        };
 
         let mut target_base = st.local_upstream.clone();
+        let mut pinned_peer_addrs: Option<Vec<std::net::SocketAddr>> = None;
         let mut forwarded_to_peer = false;
         if is_write
             && !already_forwarded
@@ -806,13 +903,19 @@ async fn cmd_forward(args: &[String]) -> Result<u8, Box<dyn std::error::Error + 
             if expires > now_ms
                 && let Some(addr) = v.get("owner_addr").and_then(|x| x.as_str())
             {
-                let peer = addr.trim_end_matches('/');
-                if !peer.is_empty()
-                    && st.my_advertise.as_deref() != Some(peer)
-                    && is_safe_peer_url(peer)
-                {
-                    target_base = peer.to_string();
-                    forwarded_to_peer = true;
+                let peer = addr.trim_end_matches('/').to_string();
+                if !peer.is_empty() && st.my_advertise.as_deref() != Some(peer.as_str()) {
+                    let resolved = tokio::task::spawn_blocking(move || {
+                        litebucket_vfs::resolve_and_validate_peer_url(&peer)
+                    })
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok());
+                    if let Some((origin, addrs)) = resolved {
+                        target_base = origin;
+                        pinned_peer_addrs = Some(addrs);
+                        forwarded_to_peer = true;
+                    }
                 }
             }
         }
@@ -828,33 +931,75 @@ async fn cmd_forward(args: &[String]) -> Result<u8, Box<dyn std::error::Error + 
             }
         };
 
-        let send_to = |base: &str, mark_fwd: bool| {
-            let url = format!("{base}{path_q}");
-            let mut rb = st.http.request(method.clone(), url);
-            for (k, v) in headers_in.iter() {
-                // Preserve original `Host` header so TrustHosts / HostAuthorization checks pass!
-                if is_hop_by_hop_hdr(k.as_str())
-                    || k.as_str().eq_ignore_ascii_case("content-length")
-                    || k.as_str().eq_ignore_ascii_case("x-litebucket-forwarded")
-                {
-                    continue;
-                }
-                rb = rb.header(k, v);
+        let build_url_and_client = |base: &str,
+                                    pinned: Option<&[std::net::SocketAddr]>|
+         -> Result<(reqwest::Url, reqwest::Client), &'static str> {
+            let base_url = reqwest::Url::parse(base).map_err(|_| "invalid base url")?;
+            let full_url =
+                reqwest::Url::parse(&format!("{base}{path_q}")).map_err(|_| "invalid target url")?;
+            if full_url.scheme() != base_url.scheme()
+                || full_url.host_str() != base_url.host_str()
+                || full_url.port_or_known_default() != base_url.port_or_known_default()
+            {
+                return Err("target url origin mismatch");
             }
-            if mark_fwd {
-                rb = rb.header("x-litebucket-forwarded", "1");
-            }
-            rb.body(body_bytes.clone()).send()
+            let client = if let Some(addrs) = pinned {
+                let host = base_url.host_str().ok_or("missing peer host")?;
+                reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(Duration::from_secs(30))
+                    .resolve_to_addrs(host, addrs)
+                    .build()
+                    .map_err(|_| "failed to build pinned peer client")?
+            } else {
+                st.http.clone()
+            };
+            Ok((full_url, client))
         };
 
-        let resp = match send_to(&target_base, forwarded_to_peer).await {
+        let send_to = |base: &str,
+                       pinned: Option<&[std::net::SocketAddr]>,
+                       mark_fwd: bool| {
+            let built = build_url_and_client(base, pinned);
+            let method_c = method.clone();
+            let headers_c = headers_in.clone();
+            let body_c = body_bytes.clone();
+            let fwd_tok = st.forward_token.clone();
+            async move {
+                let (url, client) = built.map_err(|msg| {
+                    tracing::warn!(reason = msg, "blocked invalid forward target");
+                    None::<reqwest::Error>
+                })?;
+                let mut rb = client.request(method_c, url);
+                for (k, v) in headers_c.iter() {
+                    if is_hop_by_hop_hdr(k.as_str())
+                        || k.as_str().eq_ignore_ascii_case("content-length")
+                        || k.as_str().eq_ignore_ascii_case("x-litebucket-forwarded")
+                    {
+                        continue;
+                    }
+                    rb = rb.header(k, v);
+                }
+                if mark_fwd {
+                    let tok = fwd_tok.as_deref().unwrap_or("1");
+                    rb = rb.header("x-litebucket-forwarded", tok);
+                }
+                rb.body(body_c).send().await.map_err(Some)
+            }
+        };
+
+        let resp = match send_to(&target_base, pinned_peer_addrs.as_deref(), forwarded_to_peer).await
+        {
             Ok(r) => r,
-            Err(_) if forwarded_to_peer => {
-                // Active lease owner died/unreachable: fall back immediately to local replica!
-                match send_to(&st.local_upstream, false).await {
+            Err(Some(e)) if forwarded_to_peer && e.is_connect() => {
+                // Only fall back locally on TCP connect failure (before request bytes were
+                // processed by the peer) so non-idempotent POST/PUT/DELETE are NEVER executed twice!
+                match send_to(&st.local_upstream, None, false).await {
                     Ok(r) => r,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "litebucket forward local fallback failed");
+                    Err(err_opt) => {
+                        if let Some(e2) = err_opt {
+                            tracing::warn!(error = %e2, "litebucket forward local fallback failed");
+                        }
                         return Response::builder()
                             .status(StatusCode::BAD_GATEWAY)
                             .body(Body::from("upstream bad gateway"))
@@ -862,8 +1007,10 @@ async fn cmd_forward(args: &[String]) -> Result<u8, Box<dyn std::error::Error + 
                     }
                 }
             }
-            Err(e) => {
-                tracing::warn!(error = %e, "litebucket forward upstream request failed");
+            Err(err_opt) => {
+                if let Some(e) = err_opt {
+                    tracing::warn!(error = %e, "litebucket forward upstream request failed");
+                }
                 return Response::builder()
                     .status(StatusCode::BAD_GATEWAY)
                     .body(Body::from("upstream bad gateway"))
@@ -887,7 +1034,12 @@ async fn cmd_forward(args: &[String]) -> Result<u8, Box<dyn std::error::Error + 
         if forwarded_to_peer {
             out_builder = out_builder.header("x-litebucket-routed", "peer-writer");
         }
-        let bytes = resp.bytes().await.unwrap_or_default();
+        let Ok(bytes) = read_capped_body(resp, st.max_response_bytes).await else {
+            return Response::builder()
+                .status(StatusCode::BAD_GATEWAY)
+                .body(Body::from("upstream response exceeded maximum allowed size"))
+                .unwrap();
+        };
         out_builder.body(Body::from(bytes)).unwrap()
     }
 
@@ -1012,6 +1164,7 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
 
     let lease = FencedLease::new(s3.clone(), lease_key.clone(), lease_ttl_ms);
     let mut active_lease: Option<LeaseSnapshot> = None;
+    let mut lease_deadline = Instant::now() + Duration::from_millis(lease_ttl_ms as u64);
     let mut took_over = false;
 
     // 1. Acquire fenced S3/R2 lease BEFORE binding $PORT (rolling deploy waits cleanly while old primary drains!)
@@ -1020,9 +1173,11 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
         let mut requested_yield = false;
         loop {
             let now = FencedLease::now_ms();
+            let req_start = Instant::now();
             match lease.read().await? {
                 None => match lease.try_acquire_fresh(&node_id).await {
                     Ok(snap) => {
+                        lease_deadline = req_start + Duration::from_millis(lease_ttl_ms as u64);
                         active_lease = Some(snap);
                         break;
                     }
@@ -1033,6 +1188,7 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
                     match lease.try_promote(&snap, &node_id).await {
                         Ok(claimed) => {
                             took_over = true;
+                            lease_deadline = req_start + Duration::from_millis(lease_ttl_ms as u64);
                             active_lease = Some(claimed);
                             break;
                         }
@@ -1085,17 +1241,26 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
     }
 
     // 3. Run migrations once safely under lease BEFORE spawning web traffic, renewing the
-    //    FencedLease in the background so migrations >2.5s never lose the lease!
+    //    FencedLease in the background with strict local TTL self-fencing!
     if let Some(ref mig) = migrate_cmd {
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg(mig).kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
         for (k, v) in &child_envs {
             cmd.env(k, v);
         }
         let renew_interval = Duration::from_millis((lease_ttl_ms as u64 / 4).max(150));
         let status = run_command_with_lease_renewal(
             cmd,
-            use_lease.then_some((&lease, &mut active_lease, node_id.as_str(), renew_interval)),
+            use_lease.then_some((
+                &lease,
+                &mut active_lease,
+                &mut lease_deadline,
+                node_id.as_str(),
+                renew_interval,
+                lease_ttl_ms,
+            )),
         )
         .await?;
         if !status.success() {
@@ -1109,7 +1274,7 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
         }
     }
 
-    // 4. Spawn app directly on $PORT (zero HTTP proxy in front of requests)
+    // 4. Spawn app directly on $PORT (zero HTTP proxy in front of requests) in its own pgroup
     let mut app_cmd = Command::new(&cmd_args[0]);
     if cmd_args.len() > 1 {
         app_cmd.args(&cmd_args[1..]);
@@ -1121,9 +1286,11 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    app_cmd.process_group(0);
     let mut app_child = app_cmd.spawn()?;
 
-    // 5. Supervise app + lease renewal + graceful drain + zombie self-fencing
+    // 5. Supervise app + lease renewal + graceful drain + strict monotonic TTL self-fencing
     let renew_interval = Duration::from_millis((lease_ttl_ms as u64 / 4).max(150));
     let mut renew_tick = tokio::time::interval(renew_interval);
     renew_tick.tick().await;
@@ -1176,10 +1343,18 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
                 info!(node = %node_id, "SIGTERM received; draining cleanly");
                 break;
             }
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(lease_deadline)), if use_lease => {
+                error!(node = %node_id, "LOCAL LEASE TTL EXPIRED without renewal; self-fencing immediately!");
+                fenced_out = true;
+                exit_code = 75;
+                break;
+            }
             _ = renew_tick.tick(), if use_lease => {
                 let Some(snap) = active_lease.clone() else { continue };
+                let req_start = Instant::now();
                 match lease.renew(&snap).await {
                     Ok(next) => {
+                        lease_deadline = req_start + Duration::from_millis(lease_ttl_ms as u64);
                         let yield_req = next.record.yield_requested_by.clone();
                         active_lease = Some(next);
                         if let Some(requester) = yield_req {
@@ -1200,7 +1375,7 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
                             }
                         }
                         _ => {
-                            error!(node = %node_id, "FENCED OUT! Lease taken by another node; SIGKILLing child immediately");
+                            error!(node = %node_id, "FENCED OUT! Lease taken by another node; SIGKILLing child pgroup immediately");
                             fenced_out = true;
                             exit_code = 75;
                             break;
@@ -1208,6 +1383,12 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
                     },
                     Err(e) => {
                         warn!(node = %node_id, error = %e, "transient lease renew error");
+                        if Instant::now() >= lease_deadline {
+                            error!(node = %node_id, "LOCAL LEASE TTL EXPIRED during renew error; self-fencing!");
+                            fenced_out = true;
+                            exit_code = 75;
+                            break;
+                        }
                     }
                 }
             }
@@ -1216,12 +1397,77 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
 
     // 6. Teardown
     if fenced_out {
-        let _ = app_child.kill().await;
-        let _ = app_child.wait().await;
+        kill_pgroup(&mut app_child).await;
         return Ok(exit_code);
     }
 
-    terminate_gracefully(&mut app_child, Duration::from_secs(6)).await;
+    // Keep renewing the lease (marked `LeaseState::Draining`) throughout graceful child teardown
+    // so no standby node can promote before `app_child` fully exits! If renewal fails past local
+    // monotonic `lease_deadline`, immediately SIGKILL the child process group!
+    if use_lease && let Some(snap) = active_lease.clone() {
+        let req_start = Instant::now();
+        if let Ok(draining) = lease.mark_draining(&snap).await {
+            lease_deadline = req_start + Duration::from_millis(lease_ttl_ms as u64);
+            active_lease = Some(draining);
+        }
+    }
+
+    #[cfg(unix)]
+    if let Some(pid) = app_child.id() {
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGTERM);
+        }
+    }
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    let mut drain_renew_tick = tokio::time::interval(renew_interval);
+    drain_renew_tick.tick().await;
+    loop {
+        tokio::select! {
+            _ = app_child.wait() => {
+                break;
+            }
+            _ = tokio::time::sleep_until(drain_deadline) => {
+                kill_pgroup(&mut app_child).await;
+                break;
+            }
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(lease_deadline)), if use_lease => {
+                error!(node = %node_id, "LOCAL LEASE TTL EXPIRED during graceful drain; SIGKILLing child pgroup!");
+                kill_pgroup(&mut app_child).await;
+                return Ok(75);
+            }
+            _ = drain_renew_tick.tick(), if use_lease => {
+                let Some(snap) = active_lease.clone() else { continue };
+                let req_start = Instant::now();
+                match lease.renew(&snap).await {
+                    Ok(next) => {
+                        lease_deadline = req_start + Duration::from_millis(lease_ttl_ms as u64);
+                        active_lease = Some(next);
+                    }
+                    Err(S3Error::PreconditionFailed(_)) => match lease.read().await {
+                        Ok(Some(latest))
+                            if latest.record.holder_id == node_id
+                                && latest.record.epoch == snap.record.epoch =>
+                        {
+                            active_lease = Some(latest.clone());
+                            let r2 = Instant::now();
+                            if let Ok(renewed) = lease.renew(&latest).await {
+                                lease_deadline = r2 + Duration::from_millis(lease_ttl_ms as u64);
+                                active_lease = Some(renewed);
+                            }
+                        }
+                        _ => {
+                            error!(node = %node_id, "FENCED OUT during graceful drain; SIGKILLing child pgroup!");
+                            kill_pgroup(&mut app_child).await;
+                            return Ok(75);
+                        }
+                    },
+                    Err(e) => {
+                        warn!(node = %node_id, error = %e, "transient lease renew error during graceful drain");
+                    }
+                }
+            }
+        }
+    }
 
     if let Some(snap) = active_lease.take() {
         let cur = lease.read().await.ok().flatten().unwrap_or(snap);
@@ -1234,23 +1480,42 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
     Ok(exit_code)
 }
 
+#[allow(clippy::type_complexity)]
 async fn run_command_with_lease_renewal(
     mut cmd: Command,
-    mut lease_ctx: Option<(&FencedLease, &mut Option<LeaseSnapshot>, &str, Duration)>,
+    mut lease_ctx: Option<(
+        &FencedLease,
+        &mut Option<LeaseSnapshot>,
+        &mut Instant,
+        &str,
+        Duration,
+        i64,
+    )>,
 ) -> Result<std::process::ExitStatus, Box<dyn std::error::Error + Send + Sync>> {
     let mut child = cmd.spawn()?;
-    let Some((lease, active_lease, node_id, renew_interval)) = lease_ctx.take() else {
+    let Some((lease, active_lease, lease_deadline, node_id, renew_interval, lease_ttl_ms)) =
+        lease_ctx.take()
+    else {
         return Ok(child.wait().await?);
     };
     let mut renew_tick = tokio::time::interval(renew_interval);
     renew_tick.tick().await;
     loop {
+        let cur_deadline = *lease_deadline;
         tokio::select! {
             status = child.wait() => return Ok(status?),
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(cur_deadline)) => {
+                error!(node = %node_id, "LOCAL LEASE TTL EXPIRED during MIGRATE_CMD! Killing migration process group immediately");
+                kill_pgroup(&mut child).await;
+                *active_lease = None;
+                return Err("lease TTL expired locally during MIGRATE_CMD (self-fenced)".into());
+            }
             _ = renew_tick.tick() => {
                 let Some(snap) = active_lease.clone() else { continue };
+                let req_start = Instant::now();
                 match lease.renew(&snap).await {
                     Ok(next) => {
+                        *lease_deadline = req_start + Duration::from_millis(lease_ttl_ms as u64);
                         *active_lease = Some(next);
                     }
                     Err(S3Error::PreconditionFailed(_)) => match lease.read().await {
@@ -1259,20 +1524,27 @@ async fn run_command_with_lease_renewal(
                                 && latest.record.epoch == snap.record.epoch =>
                         {
                             *active_lease = Some(latest.clone());
+                            let r2 = Instant::now();
                             if let Ok(renewed) = lease.renew(&latest).await {
+                                *lease_deadline = r2 + Duration::from_millis(lease_ttl_ms as u64);
                                 *active_lease = Some(renewed);
                             }
                         }
                         _ => {
-                            error!(node = %node_id, "FENCED OUT during MIGRATE_CMD! Killing migration child immediately");
-                            let _ = child.kill().await;
-                            let _ = child.wait().await;
+                            error!(node = %node_id, "FENCED OUT during MIGRATE_CMD! Killing migration process group immediately");
+                            kill_pgroup(&mut child).await;
                             *active_lease = None;
                             return Err("fenced out of S3/R2 lease during MIGRATE_CMD".into());
                         }
                     },
                     Err(e) => {
                         warn!(node = %node_id, error = %e, "transient lease renew error during MIGRATE_CMD");
+                        if Instant::now() >= *lease_deadline {
+                            error!(node = %node_id, "LOCAL LEASE TTL EXPIRED during MIGRATE_CMD renew error; self-fencing!");
+                            kill_pgroup(&mut child).await;
+                            *active_lease = None;
+                            return Err("lease TTL expired locally during MIGRATE_CMD (self-fenced)".into());
+                        }
                     }
                 }
             }
@@ -1513,6 +1785,8 @@ fn spawn_replicate_child(
         cmd.stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
+        #[cfg(unix)]
+        cmd.process_group(0);
         return Ok(Some(cmd.spawn()?));
     }
     if let Some(shell_cmd) = exec_cmd {
@@ -1522,6 +1796,8 @@ fn spawn_replicate_child(
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
+        #[cfg(unix)]
+        cmd.process_group(0);
         return Ok(Some(cmd.spawn()?));
     }
     Ok(None)
@@ -1753,6 +2029,7 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
     }
 
     let single_explicit_mode = dbs.len() == 1 && tenants_dir.is_none();
+    let explicit_count = dbs.len();
     let pool_cfg = ReplicatePoolConfig {
         dbs,
         tenants_dir,
@@ -1762,9 +2039,9 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
         max_workers: 8,
         replicator: rep_cfg,
     };
-    let pool = Arc::new(std::sync::Mutex::new(WalReplicatorPool::new(
+    let pool = Arc::new(std::sync::Mutex::new(WalReplicatorPool::try_new(
         store, base_key, pool_cfg,
-    )));
+    )?));
 
     // Auto-restore missing explicit DBs from S3/R2 on boot (Litestream parity!)
     // Propagate real S3/auth/decryption errors instead of silently swallowing them.
@@ -1809,7 +2086,12 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
                     }
                 }
             }
-            if single_fenced {
+            let snap = guard.snapshot();
+            if single_fenced
+                || (explicit_count > 0
+                    && snap.active_databases > 0
+                    && snap.fenced_prefixes.len() >= snap.active_databases)
+            {
                 return Err(VfsError::Fenced);
             }
             Ok(true)
@@ -1838,7 +2120,7 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
             _ = &mut shutdown => {
                 info!("litebucket replicate received termination signal; stopping child & running final WAL drain");
                 let code = if let Some(ref mut c) = child {
-                    terminate_gracefully(c, Duration::from_secs(25)).await;
+                    terminate_pgroup_gracefully(c, Duration::from_secs(25)).await;
                     c.try_wait().ok().flatten().map(exit_status_to_code).unwrap_or(0)
                 } else {
                     0
@@ -1873,7 +2155,7 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
                     Err(VfsError::Fenced) => {
                         error!("SPLIT-BRAIN FENCED (412 Precondition Failed); terminating supervised process");
                         if let Some(ref mut c) = child {
-                            terminate_gracefully(c, Duration::from_secs(10)).await;
+                            terminate_pgroup_gracefully(c, Duration::from_secs(10)).await;
                         }
                         break 1;
                     }
@@ -1909,26 +2191,60 @@ async fn cmd_shred(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Se
 
 /// Standalone Prometheus `/metrics` & `/healthz` HTTP sidecar exporting bucket-level LiteBucket health.
 async fn cmd_serve_metrics(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
-    use axum::{Router, routing::get};
+    use axum::{Router, http::HeaderMap, routing::get};
 
-    let s3_cfg = Arc::new(S3Config::from_env()?);
+    const METRICS_CACHE_TTL: Duration = Duration::from_secs(10);
+
+    let s3_cfg = S3Config::from_env()?;
+    let client: Arc<dyn litebucket_cas::BlockingObjectStore> =
+        Arc::new(BlockingS3Client::new(s3_cfg)?);
     let prefix = Arc::new(default_prefix(args));
-    let listen = flag_val(args, "--listen").unwrap_or_else(|| "0.0.0.0:9090".into());
+    let listen = flag_val(args, "--listen").unwrap_or_else(|| "127.0.0.1:9090".into());
+    let expected_token: Arc<Option<String>> = Arc::new(env_non_empty("LITEBUCKET_METRICS_TOKEN"));
+    let cache: Arc<tokio::sync::Mutex<Option<(Instant, String)>>> =
+        Arc::new(tokio::sync::Mutex::new(None));
 
     let app = Router::new()
         .route("/healthz", get(|| async { "ok\n" }))
         .route(
             "/metrics",
             get({
-                let s3_cfg = Arc::clone(&s3_cfg);
+                let client = Arc::clone(&client);
                 let prefix = Arc::clone(&prefix);
-                move || {
-                    let s3_cfg = Arc::clone(&s3_cfg);
+                let expected_token = Arc::clone(&expected_token);
+                let cache = Arc::clone(&cache);
+                move |headers: HeaderMap| {
+                    let client = Arc::clone(&client);
                     let prefix = Arc::clone(&prefix);
+                    let expected_token = Arc::clone(&expected_token);
+                    let cache = Arc::clone(&cache);
                     async move {
+                        if let Some(ref tok) = *expected_token {
+                            let authorized = headers
+                                .get(axum::http::header::AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(|s| s.strip_prefix("Bearer "))
+                                .map(|supplied| ct_eq(supplied.trim().as_bytes(), tok.as_bytes()))
+                                .unwrap_or(false);
+                            if !authorized {
+                                return (
+                                    axum::http::StatusCode::UNAUTHORIZED,
+                                    "unauthorized\n".to_string(),
+                                );
+                            }
+                        }
+
+                        // Serve cached scrape if within TTL to prevent S3-amplification DoS!
+                        {
+                            let g = cache.lock().await;
+                            if let Some((ts, ref body)) = *g
+                                && ts.elapsed() < METRICS_CACHE_TTL
+                            {
+                                return (axum::http::StatusCode::OK, body.clone());
+                            }
+                        }
+
                         let res = tokio::task::spawn_blocking(move || -> Result<String, String> {
-                            let client =
-                                Arc::new(BlockingS3Client::new((*s3_cfg).clone()).map_err(|e| e.to_string())?);
                             let r = inspect_prefix_with_store(client, &prefix)
                                 .map_err(|e| e.to_string())?;
                             let p = prefix
@@ -1965,7 +2281,10 @@ async fn cmd_serve_metrics(args: &[String]) -> Result<u8, Box<dyn std::error::Er
                         })
                         .await;
                         match res {
-                            Ok(Ok(body)) => (axum::http::StatusCode::OK, body),
+                            Ok(Ok(body)) => {
+                                *cache.lock().await = Some((Instant::now(), body.clone()));
+                                (axum::http::StatusCode::OK, body)
+                            }
                             Ok(Err(e)) => {
                                 tracing::warn!(error = %e, "litebucket metrics scrape failed");
                                 (
@@ -2233,11 +2552,21 @@ mod tests {
         assert_eq!(initial_puts, 1);
 
         let mut active = Some(snap);
+        let mut lease_deadline = Instant::now() + Duration::from_millis(400);
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg("sleep 0.35");
+        #[cfg(unix)]
+        cmd.process_group(0);
         let status = run_command_with_lease_renewal(
             cmd,
-            Some((&lease, &mut active, "node-1", Duration::from_millis(80))),
+            Some((
+                &lease,
+                &mut active,
+                &mut lease_deadline,
+                "node-1",
+                Duration::from_millis(80),
+                400,
+            )),
         )
         .await
         .unwrap();
@@ -2249,5 +2578,37 @@ mod tests {
             total_puts
         );
         server.abort();
+
+        // HIGH-7: local monotonic TTL self-fencing kills MIGRATE_CMD when S3 is unreachable!
+        let mut dead_deadline = Instant::now() + Duration::from_millis(120);
+        let mut dead_cmd = Command::new("sh");
+        dead_cmd.arg("-c").arg("sleep 5");
+        #[cfg(unix)]
+        dead_cmd.process_group(0);
+        let fenced_err = run_command_with_lease_renewal(
+            dead_cmd,
+            Some((
+                &lease,
+                &mut active,
+                &mut dead_deadline,
+                "node-1",
+                Duration::from_millis(50),
+                120,
+            )),
+        )
+        .await;
+        assert!(
+            fenced_err.is_err(),
+            "HIGH-7: unreachable S3 past lease TTL must self-fence MIGRATE_CMD"
+        );
+
+        // MED-3: forward_loop_token + ct_eq sanity
+        let t1 = forward_loop_token("super-secret");
+        let t2 = forward_loop_token("super-secret");
+        let t3 = forward_loop_token("other-secret");
+        assert_eq!(t1.len(), 32);
+        assert!(ct_eq(t1.as_bytes(), t2.as_bytes()));
+        assert!(!ct_eq(t1.as_bytes(), t3.as_bytes()));
+        assert!(!ct_eq(t1.as_bytes(), b"1"));
     }
 }

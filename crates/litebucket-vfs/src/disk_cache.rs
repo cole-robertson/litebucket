@@ -58,6 +58,20 @@ fn slot_aad(key_hash: &[u8; 16], start: u64) -> [u8; 24] {
     aad
 }
 
+/// Per-user default L2 cache directory (`/tmp/litebucket-cache-<euid>` on Unix) so multiple local
+/// users on a shared host never collide on `ensure_private_dir` ownership checks.
+pub fn default_disk_cache_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        let euid = unsafe { libc::geteuid() };
+        std::env::temp_dir().join(format!("litebucket-cache-{euid}"))
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir().join("litebucket-cache")
+    }
+}
+
 fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     if !dir.exists() {
         std::fs::create_dir_all(dir)?;

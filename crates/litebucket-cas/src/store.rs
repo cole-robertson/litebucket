@@ -42,6 +42,10 @@ pub trait BlockingObjectStore: Send + Sync {
     fn supports_parallel_io(&self) -> bool {
         true
     }
+    /// Optional bucket/endpoint scope string for isolating persistent L2 disk caches across buckets.
+    fn bucket_scope(&self) -> Option<String> {
+        None
+    }
 }
 
 impl BlockingObjectStore for BlockingS3Client {
@@ -84,5 +88,8 @@ impl BlockingObjectStore for BlockingS3Client {
     }
     fn reset_metrics(&self) {
         self.metrics().reset()
+    }
+    fn bucket_scope(&self) -> Option<String> {
+        Some(self.bucket_scope_id())
     }
 }

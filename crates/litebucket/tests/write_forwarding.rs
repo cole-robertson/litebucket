@@ -305,6 +305,10 @@ async fn spawn_replica(
 
 #[tokio::test]
 async fn three_replica_horizontal_write_forwarding_and_leader_failover() {
+    // Allow loopback peer addresses in this local 3-replica integration test.
+    unsafe {
+        std::env::set_var("LITEBUCKET_DEV_DEFAULTS", "1");
+    }
     let store = Arc::new(SharedMemStore::default());
     let prefix = "prod/shared-app";
 

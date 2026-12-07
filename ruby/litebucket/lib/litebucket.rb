@@ -129,7 +129,8 @@ module LiteBucket
 
     # Parse a standard `litebucket://<prefix>[?sync=strict&...]` URL into `[prefix, params_hash]`.
     # Returns `nil` if `url` does not start with `litebucket://` or contains invalid traversal,
-    # fragments (`#`), query/matrix delimiters (`;`, `&`, `%`), or whitespace.
+    # fragments (`#`), query/matrix delimiters (`;`, `&`), disallowed `%` escapes, or whitespace.
+    # Preserves `%{tenant}` placeholders for `activerecord-tenanted` templates.
     def parse_url(url)
       raw = url.to_s.strip
       return nil unless litebucket_url_scheme?(raw)
@@ -140,7 +141,8 @@ module LiteBucket
       return nil if raw_prefix.nil?
 
       prefix = raw_prefix.gsub(%r{\A/+|/+\z}, "")
-      return nil if prefix.empty? || prefix.match?(/[\0\\#;&%\s]/)
+      prefix_check = prefix.gsub("%{tenant}", "tenant")
+      return nil if prefix.empty? || prefix_check.match?(/[\0\\#;&%\s]/)
       return nil if prefix.split("/", -1).any? { |seg| seg.empty? || seg == "." || seg == ".." }
 
       params = {}
@@ -156,7 +158,8 @@ module LiteBucket
           return nil if k_clean.match?(/[\0\\#;&%\s]/)
 
           val = (v.nil? ? "1" : v).strip
-          return nil if val.match?(/[\0\\#;&%\s]/)
+          val_check = val.gsub("%{tenant}", "tenant")
+          return nil if val_check.match?(/[\0\\#;&%\s]/)
 
           params[k_clean] = val
         end
@@ -200,10 +203,17 @@ module LiteBucket
       target_env = (env_name || (defined?(Rails) && Rails.respond_to?(:env) ? Rails.env.to_s : nil) ||
                     env_present("RAILS_ENV") || env_present("RACK_ENV") || "development").to_s
       out = configs.dup
-      env_cfg = out[target_env]
+      env_key = if out.key?(target_env)
+                  target_env
+                elsif out.key?(target_env.to_sym)
+                  target_env.to_sym
+                else
+                  target_env
+                end
+      env_cfg = out[env_key]
 
       if env_cfg.nil?
-        out[target_env] = {
+        out[env_key] = {
           "adapter" => "sqlite3",
           "database" => database_uri_from_env
         }
@@ -214,13 +224,41 @@ module LiteBucket
 
       env_copy = env_cfg.dup
       if single_db_config_hash?(env_copy)
-        out[target_env] = normalize_rails_db_entry(env_copy)
+        out[env_key] = normalize_rails_db_entry(env_copy)
       else
-        primary_key = env_copy.key?("primary") ? "primary" : env_copy.keys.first
+        primary_key = if env_copy.key?("primary")
+                        "primary"
+                      elsif env_copy.key?(:primary)
+                        :primary
+                      else
+                        env_copy.keys.first
+                      end
         if primary_key && env_copy[primary_key].is_a?(Hash)
           env_copy[primary_key] = normalize_rails_db_entry(env_copy[primary_key].dup)
         end
-        out[target_env] = env_copy
+
+        # Also normalize Rails 8 Solid Queue / Cable / Cache entries when they still point
+        # to local ephemeral SQLite paths under `DATABASE_URL=litebucket://...`.
+        {
+          "queue" => :queue_database_uri_from_env,
+          "cable" => :cable_database_uri_from_env,
+          "cache" => :cache_database_uri_from_env
+        }.each do |sub_name, helper_method|
+          sub_key = if env_copy.key?(sub_name)
+                      sub_name
+                    elsif env_copy.key?(sub_name.to_sym)
+                      sub_name.to_sym
+                    end
+          next if sub_key.nil? || sub_key == primary_key
+
+          sub_entry = env_copy[sub_key]
+          next unless sub_entry.is_a?(Hash)
+          next unless local_sqlite_rails_db_entry?(sub_entry)
+
+          env_copy[sub_key] = normalize_rails_db_entry(sub_entry.dup, uri: public_send(helper_method))
+        end
+
+        out[env_key] = env_copy
       end
       out
     end
@@ -322,28 +360,31 @@ module LiteBucket
       flush_max_pages: nil,
       auto_refresh: nil
     )
-      params = ["vfs=litebucket", "sync=#{sync}"]
-      params << "flush_ms=#{flush_ms}" if sync.to_s == "batched" && flush_ms
+      clean_prefix = validate_uri_component!("prefix", prefix)
+      raise ArgumentError, "invalid LiteBucket URI prefix: must not be empty" if clean_prefix.strip.empty?
+
+      params = ["vfs=litebucket", "sync=#{validate_uri_component!('sync', sync)}"]
+      params << "flush_ms=#{validate_uri_component!('flush_ms', flush_ms)}" if sync.to_s == "batched" && flush_ms
       params << "write_lease=#{write_lease ? 1 : 0}" if !pin_txid && !write_lease.nil?
-      params << "refresh_ms=#{refresh_ms}" if refresh_ms && !pin_txid
-      params << "disk_cache_mb=#{disk_cache_mb}" if disk_cache_mb
-      params << "disk_cache_dir=#{disk_cache_dir}" if disk_cache_dir
+      params << "refresh_ms=#{validate_uri_component!('refresh_ms', refresh_ms)}" if refresh_ms && !pin_txid
+      params << "disk_cache_mb=#{validate_uri_component!('disk_cache_mb', disk_cache_mb)}" if disk_cache_mb
+      params << "disk_cache_dir=#{validate_uri_component!('disk_cache_dir', disk_cache_dir)}" if disk_cache_dir
       params << "disk_cache_persistent=1" if disk_cache_persistent
-      params << "compact_every=#{compact_every}" if compact_every
-      params << "retain_txids=#{retain_txids}" if retain_txids
-      params << "retain_hours=#{retain_hours}" if retain_hours
-      params << "readahead=#{readahead}" if readahead
-      params << "prefetch_mb=#{prefetch_mb}" if prefetch_mb
-      params << "prefetch=#{prefetch}" if prefetch
-      params << "max_unflushed_mb=#{max_unflushed_mb}" if max_unflushed_mb
-      params << "tenant_key_id=#{tenant_key_id}" if tenant_key_id
-      params << "pin_txid=#{pin_txid}" if pin_txid
+      params << "compact_every=#{validate_uri_component!('compact_every', compact_every)}" if compact_every
+      params << "retain_txids=#{validate_uri_component!('retain_txids', retain_txids)}" if retain_txids
+      params << "retain_hours=#{validate_uri_component!('retain_hours', retain_hours)}" if retain_hours
+      params << "readahead=#{validate_uri_component!('readahead', readahead)}" if readahead
+      params << "prefetch_mb=#{validate_uri_component!('prefetch_mb', prefetch_mb)}" if prefetch_mb
+      params << "prefetch=#{validate_uri_component!('prefetch', prefetch)}" if prefetch
+      params << "max_unflushed_mb=#{validate_uri_component!('max_unflushed_mb', max_unflushed_mb)}" if max_unflushed_mb
+      params << "tenant_key_id=#{validate_uri_component!('tenant_key_id', tenant_key_id)}" if tenant_key_id
+      params << "pin_txid=#{validate_uri_component!('pin_txid', pin_txid)}" if pin_txid
       params << "shared=#{truthy_value?(shared) ? 1 : 0}" unless shared.nil?
       params << "isolated=#{truthy_value?(isolated) ? 1 : 0}" unless isolated.nil?
-      params << "cache_pages=#{cache_pages}" if cache_pages
-      params << "flush_max_pages=#{flush_max_pages}" if flush_max_pages
+      params << "cache_pages=#{validate_uri_component!('cache_pages', cache_pages)}" if cache_pages
+      params << "flush_max_pages=#{validate_uri_component!('flush_max_pages', flush_max_pages)}" if flush_max_pages
       params << "auto_refresh=#{truthy_value?(auto_refresh) ? 1 : 0}" unless auto_refresh.nil?
-      "file:#{prefix}?#{params.join('&')}"
+      "file:#{clean_prefix}?#{params.join('&')}"
     end
 
     # Drop-in database URI template for Basecamp's `activerecord-tenanted` (`config/database.yml`):
@@ -435,19 +476,23 @@ module LiteBucket
 
       merged = {
         sync: sync_raw.downcase.to_sym,
-        flush_ms: flush_raw.to_i,
-        disk_cache_mb: disk_cache_raw.to_i,
-        compact_every: compact_raw.to_i,
-        retain_txids: retain_txids_raw.to_i,
-        retain_hours: retain_hours_raw.to_i
+        flush_ms: parse_strict_int("flush_ms", flush_raw),
+        disk_cache_mb: parse_strict_int("disk_cache_mb", disk_cache_raw),
+        compact_every: parse_strict_int("compact_every", compact_raw),
+        retain_txids: parse_strict_int("retain_txids", retain_txids_raw),
+        retain_hours: parse_strict_int("retain_hours", retain_hours_raw)
       }
       if (wl = present_value(url_params["write_lease"]) || env_present("LITEBUCKET_WRITE_LEASE"))
         merged[:write_lease] = truthy_value?(wl)
       end
       if (rm = present_value(url_params["refresh_ms"]) || env_present("LITEBUCKET_REFRESH_MS"))
-        merged[:refresh_ms] = rm.to_i
+        merged[:refresh_ms] = parse_strict_int("refresh_ms", rm)
       end
-      if (dcd = present_value(url_params["disk_cache_dir"]) || env_present("LITEBUCKET_DISK_CACHE_DIR"))
+      # Do NOT copy LITEBUCKET_DISK_CACHE_DIR from ENV into the SQLite URI: the Rust VFS reads
+      # LITEBUCKET_DISK_CACHE_DIR directly from ENV and rejects URI `disk_cache_dir` overrides
+      # unless LITEBUCKET_ALLOW_URI_OVERRIDE=1. Only include it when explicitly in DATABASE_URL
+      # query params or explicitly passed via `opts[:disk_cache_dir]`.
+      if (dcd = present_value(url_params["disk_cache_dir"]))
         merged[:disk_cache_dir] = dcd
       end
       if (dcp = present_value(url_params["disk_cache_persistent"]) || env_present("LITEBUCKET_DISK_CACHE_PERSISTENT"))
@@ -457,19 +502,19 @@ module LiteBucket
         merged[:prefetch] = pf
       end
       if (pfm = present_value(url_params["prefetch_mb"]) || env_present("LITEBUCKET_PREFETCH_MB"))
-        merged[:prefetch_mb] = pfm.to_i
+        merged[:prefetch_mb] = parse_strict_int("prefetch_mb", pfm)
       end
       if (ra = present_value(url_params["readahead"]) || env_present("LITEBUCKET_READAHEAD"))
-        merged[:readahead] = ra.to_i
+        merged[:readahead] = parse_strict_int("readahead", ra)
       end
       if (muf = present_value(url_params["max_unflushed_mb"]) || env_present("LITEBUCKET_MAX_UNFLUSHED_MB"))
-        merged[:max_unflushed_mb] = muf.to_i
+        merged[:max_unflushed_mb] = parse_strict_int("max_unflushed_mb", muf)
       end
       if (tk = present_value(url_params["tenant_key_id"]) || env_present("LITEBUCKET_TENANT_KEY_ID"))
         merged[:tenant_key_id] = tk
       end
       if (ptx = present_value(url_params["pin_txid"]))
-        merged[:pin_txid] = ptx.to_i
+        merged[:pin_txid] = parse_strict_int("pin_txid", ptx)
       end
       if (sh = present_value(url_params["shared"]) || env_present("LITEBUCKET_SHARED_POOL"))
         merged[:shared] = truthy_value?(sh)
@@ -478,10 +523,10 @@ module LiteBucket
         merged[:isolated] = truthy_value?(iso)
       end
       if (cp = present_value(url_params["cache_pages"]) || env_present("LITEBUCKET_CACHE_PAGES"))
-        merged[:cache_pages] = cp.to_i
+        merged[:cache_pages] = parse_strict_int("cache_pages", cp)
       end
       if (fmp = present_value(url_params["flush_max_pages"]) || env_present("LITEBUCKET_FLUSH_MAX_PAGES"))
-        merged[:flush_max_pages] = fmp.to_i
+        merged[:flush_max_pages] = parse_strict_int("flush_max_pages", fmp)
       end
       if (ar = present_value(url_params["auto_refresh"]))
         merged[:auto_refresh] = truthy_value?(ar)
@@ -986,13 +1031,34 @@ module LiteBucket
     def with_durable_commit(model_or_connection = nil, &block)
       if defined?(ActiveRecord::Base) && (model_or_connection.nil? || model_or_connection.respond_to?(:transaction))
         target = model_or_connection || ActiveRecord::Base
+        conn = target.connection
+        nested = conn.respond_to?(:open_transactions) && conn.open_transactions.to_i > 0
         committed = false
+        hooked_after_commit = false
         result = target.transaction do
           val = block.call
+          if nested
+            current_tx = conn.respond_to?(:current_transaction) ? conn.current_transaction : nil
+            if current_tx && current_tx.respond_to?(:after_commit)
+              current_tx.after_commit { LiteBucket.flush!(conn) }
+              hooked_after_commit = true
+            elsif conn.respond_to?(:add_transaction_record)
+              flush_hook = Object.new
+              flush_hook.define_singleton_method(:committed!) { |**| LiteBucket.flush!(conn) }
+              flush_hook.define_singleton_method(:rolledback!) { |**| nil }
+              flush_hook.define_singleton_method(:before_committed!) { |**| nil }
+              flush_hook.define_singleton_method(:trigger_transactional_callbacks?) { true }
+              conn.add_transaction_record(flush_hook)
+              hooked_after_commit = true
+            end
+          end
           committed = true
           val
         end
-        flush!(target.connection) if committed
+        if committed && !hooked_after_commit
+          open_tx = conn.respond_to?(:open_transactions) ? conn.open_transactions.to_i : 0
+          flush!(conn) if open_tx == 0
+        end
         result
       else
         conn = model_or_connection || default_connection
@@ -1169,23 +1235,55 @@ module LiteBucket
       %w[1 true yes].include?(val.to_s.strip.downcase)
     end
 
+    def parse_strict_int(name, raw)
+      Integer(raw.to_s.strip, 10)
+    rescue ArgumentError
+      raise ArgumentError, "invalid integer for #{name}: #{raw.inspect}"
+    end
+
+    def validate_uri_component!(name, value)
+      str = value.to_s
+      if str.match?(/[&?#;\r\n\0]/)
+        raise ArgumentError,
+              "invalid LiteBucket URI #{name} #{value.inspect}: must not contain &, ?, #, ;, CR, LF, or NUL"
+      end
+
+      str
+    end
+
     def single_db_config_hash?(hash)
       hash.key?("adapter") || hash.key?("database") || hash.key?(:adapter) || hash.key?(:database) ||
         hash.values.none? { |v| v.is_a?(Hash) }
     end
 
-    def normalize_rails_db_entry(entry)
+    def local_sqlite_rails_db_entry?(entry)
+      adapter = (entry["adapter"] || entry[:adapter]).to_s.strip.downcase
+      return false unless adapter.empty? || adapter == "sqlite3" || adapter == "litebucket"
+
+      db_val = (entry["database"] || entry[:database]).to_s.strip
+      return false if db_val.include?("vfs=litebucket") || db_val == ":memory:"
+
+      !db_val.empty? || !(entry["url"] || entry[:url]).to_s.strip.empty?
+    end
+
+    def normalize_rails_db_entry(entry, uri: nil)
+      entry.delete("url")
+      entry.delete(:url)
+      sym_keys = entry.keys.any? { |k| k.is_a?(Symbol) } && entry.keys.none? { |k| k.is_a?(String) }
+      adapter_key = sym_keys ? :adapter : "adapter"
+      database_key = sym_keys ? :database : "database"
+
       db_val = entry["database"] || entry[:database]
       if db_val.to_s.include?("vfs=litebucket")
-        adapter_key = entry.key?(:adapter) ? :adapter : "adapter"
-        if entry[adapter_key].nil? || entry[adapter_key].to_s.downcase == "litebucket"
+        existing_adapter = entry[adapter_key] || entry["adapter"] || entry[:adapter]
+        if existing_adapter.nil? || existing_adapter.to_s.downcase == "litebucket"
           entry[adapter_key] = "sqlite3"
         end
         return entry
       end
 
-      entry["adapter"] = "sqlite3"
-      entry["database"] = database_uri_from_env
+      entry[adapter_key] = "sqlite3"
+      entry[database_key] = uri || database_uri_from_env
       entry
     end
 

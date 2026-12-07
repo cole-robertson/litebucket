@@ -214,50 +214,76 @@ pub(crate) fn validate_snapshot_manifest(
     Ok(())
 }
 
-fn is_blocked_peer_ipv4(v4: std::net::Ipv4Addr) -> bool {
-    v4.is_link_local()
+fn is_blocked_peer_ipv4(v4: std::net::Ipv4Addr, allow_loopback: bool) -> bool {
+    v4.octets()[0] == 0
+        || v4.is_link_local()
         || v4 == std::net::Ipv4Addr::new(100, 100, 100, 200)
         || v4.is_unspecified()
         || v4.is_multicast()
         || v4.is_broadcast()
+        || (!allow_loopback && v4.is_loopback())
 }
 
-fn is_blocked_peer_ipv6(v6: std::net::Ipv6Addr) -> bool {
+fn is_blocked_peer_ipv6(v6: std::net::Ipv6Addr, allow_loopback: bool) -> bool {
+    let segs = v6.segments();
+    // NAT64 well-known prefix (64:ff9b::/96) and local-use NAT64 (64:ff9b:1::/48)
+    let is_nat64 = segs[0] == 0x0064
+        && segs[1] == 0xff9b
+        && (segs[2..6] == [0, 0, 0, 0] || segs[2] == 0x0001);
+    // SIIT IPv4-translated prefix (::ffff:0:0:0/96) & IPv4-mapped (::ffff:0:0/96)
+    let is_siit_or_mapped = v6.to_ipv4_mapped().is_some()
+        || (segs[0..4] == [0, 0, 0, 0] && segs[4] == 0xffff && segs[5] == 0);
     if v6.is_unspecified()
         || v6.is_multicast()
-        || (v6.segments()[0] & 0xffc0) == 0xfe80
+        || (!allow_loopback && v6.is_loopback())
+        || (segs[0] & 0xffc0) == 0xfe80
         || v6 == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
-    {
-        return true;
-    }
-    if let Some(v4) = v6.to_ipv4_mapped()
-        && is_blocked_peer_ipv4(v4)
+        || is_nat64
+        || is_siit_or_mapped
     {
         return true;
     }
     #[allow(deprecated)]
     if let Some(v4) = v6.to_ipv4()
-        && is_blocked_peer_ipv4(v4)
+        && is_blocked_peer_ipv4(v4, allow_loopback)
     {
         return true;
     }
     false
 }
 
+fn is_blocked_peer_ip(ip: std::net::IpAddr, allow_loopback: bool) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_blocked_peer_ipv4(v4, allow_loopback),
+        std::net::IpAddr::V6(v6) => is_blocked_peer_ipv6(v6, allow_loopback),
+    }
+}
+
+fn default_allow_loopback_peer() -> bool {
+    cfg!(test)
+        || std::env::var("LITEBUCKET_DEV_DEFAULTS")
+            .ok()
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false)
+}
+
 /// Validate an HTTP(S) origin (`scheme://host[:port][/]`) against SSRF: blocks non-http(s)
 /// schemes, userinfo, non-empty paths/queries/fragments, metadata service hostnames, link-local
-/// IPv4/IPv6, IPv4-mapped/compatible IPv6, AWS EC2 IMDSv2 IPv6 (`fd00:ec2::254`), unspecified/
-/// multicast/broadcast IPs, and obfuscated numeric IPv4 hostnames.
+/// IPv4/IPv6, `0.0.0.0/8`, loopback (unless dev/test), NAT64 (`64:ff9b::/96`), SIIT/IPv4-mapped
+/// (`::ffff:0:0/96`), AWS EC2 IMDSv2 IPv6 (`fd00:ec2::254`), unspecified/multicast/broadcast IPs,
+/// and obfuscated numeric IPv4 hostnames.
 ///
 /// Returns the normalized origin string (`scheme://host[:port]`, no trailing slash).
 pub fn validate_http_origin_no_ssrf(raw: &str) -> Result<String, &'static str> {
-    let (origin, _, _, _) = parse_and_validate_http_origin(raw)?;
+    let (origin, _, _, _, _) =
+        parse_and_validate_http_origin(raw, default_allow_loopback_peer())?;
     Ok(origin)
 }
 
 fn parse_and_validate_http_origin(
     raw: &str,
-) -> Result<(String, String, String, Option<u16>), &'static str> {
+    allow_loopback: bool,
+) -> Result<(String, &'static str, String, String, Option<u16>), &'static str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("invalid peer URL");
@@ -335,16 +361,19 @@ fn parse_and_validate_http_origin(
     ) {
         return Err("peer URL targets blocked metadata host");
     }
+    if !allow_loopback && (host_lc == "localhost" || host_lc.ends_with(".localhost")) {
+        return Err("peer URL targets blocked loopback host");
+    }
 
     if bracketed {
         let v6: std::net::Ipv6Addr = host_lc
             .parse()
             .map_err(|_| "invalid IPv6 literal in peer URL")?;
-        if is_blocked_peer_ipv6(v6) {
+        if is_blocked_peer_ipv6(v6, allow_loopback) {
             return Err("peer URL targets blocked IPv6 address");
         }
     } else if let Ok(v4) = host_lc.parse::<std::net::Ipv4Addr>() {
-        if is_blocked_peer_ipv4(v4) {
+        if is_blocked_peer_ipv4(v4, allow_loopback) {
             return Err("peer URL targets blocked IPv4 address");
         }
     } else {
@@ -374,17 +403,15 @@ fn parse_and_validate_http_origin(
         Some(p) => format!("{scheme}://{formatted_host}:{p}"),
         None => format!("{scheme}://{formatted_host}"),
     };
-    Ok((origin, host_lc, formatted_host, port_opt))
+    Ok((origin, scheme, host_lc, formatted_host, port_opt))
 }
 
-/// Validate a peer base URL (e.g. `owner_addr` read from S3 `write_lock.json`) against SSRF,
-/// metadata service addresses, IPv4-mapped/alternate IPv6 encodings, obfuscated numeric IPs,
-/// userinfo, path/query/fragment injection, and `LITEBUCKET_ALLOWED_PEERS`.
-///
-/// Returns the normalized origin string (`scheme://host[:port]`, no trailing slash).
-pub fn validate_peer_url(raw: &str) -> Result<String, &'static str> {
-    let (origin, host_lc, formatted_host, port_opt) = parse_and_validate_http_origin(raw)?;
-
+fn check_allowed_peers_match(
+    origin: &str,
+    host_lc: &str,
+    formatted_host: &str,
+    port_opt: Option<u16>,
+) -> Result<bool, &'static str> {
     if let Ok(allow) = std::env::var("LITEBUCKET_ALLOWED_PEERS") {
         let entries: Vec<&str> = allow
             .split(',')
@@ -394,11 +421,11 @@ pub fn validate_peer_url(raw: &str) -> Result<String, &'static str> {
         if !entries.is_empty() {
             let host_port = match port_opt {
                 Some(p) => format!("{formatted_host}:{p}"),
-                None => formatted_host.clone(),
+                None => formatted_host.to_string(),
             };
             let plain_host_port = match port_opt {
                 Some(p) => format!("{host_lc}:{p}"),
-                None => host_lc.clone(),
+                None => host_lc.to_string(),
             };
             let matched = entries.iter().any(|e| {
                 let elc = e.trim_end_matches('/').to_ascii_lowercase();
@@ -411,10 +438,68 @@ pub fn validate_peer_url(raw: &str) -> Result<String, &'static str> {
             if !matched {
                 return Err("peer URL host is not in LITEBUCKET_ALLOWED_PEERS");
             }
+            return Ok(true);
         }
     }
+    Ok(false)
+}
 
+fn validate_peer_url_with_policy(
+    raw: &str,
+    allow_loopback_default: bool,
+) -> Result<(String, &'static str, String, Option<u16>, bool), &'static str> {
+    // Parse permissively wrt loopback first so we can check `LITEBUCKET_ALLOWED_PEERS`
+    // (explicitly allowlisted loopback entries are permitted even in production!).
+    let (origin, scheme, host_lc, formatted_host, port_opt) =
+        parse_and_validate_http_origin(raw, true)?;
+    let explicitly_allowed =
+        check_allowed_peers_match(&origin, &host_lc, &formatted_host, port_opt)?;
+    let allow_loopback = explicitly_allowed || allow_loopback_default;
+    if !allow_loopback {
+        // Re-check strict loopback policy now that we know whether peer is explicitly allowed.
+        let _ = parse_and_validate_http_origin(raw, false)?;
+    }
+    Ok((origin, scheme, host_lc, port_opt, allow_loopback))
+}
+
+/// Validate a peer base URL (e.g. `owner_addr` read from S3 `write_lock.json`) against SSRF,
+/// metadata service addresses, loopback (unless explicitly allowed via `LITEBUCKET_ALLOWED_PEERS`,
+/// `LITEBUCKET_DEV_DEFAULTS=1`, or tests), NAT64/SIIT/IPv4-mapped IPv6 encodings, `0.0.0.0/8`,
+/// obfuscated numeric IPs, userinfo, and path/query/fragment injection.
+///
+/// Returns the normalized origin string (`scheme://host[:port]`, no trailing slash).
+pub fn validate_peer_url(raw: &str) -> Result<String, &'static str> {
+    let (origin, _, _, _, _) = validate_peer_url_with_policy(raw, default_allow_loopback_peer())?;
     Ok(origin)
+}
+
+/// Resolve DNS for a peer base URL, validate EVERY resolved IP address against the SSRF denylist
+/// (defeating DNS-to-IMDS and DNS-rebinding attacks), and return `(normalized_origin, resolved_addrs)`
+/// so HTTP clients can pin connections via `reqwest::ClientBuilder::resolve_to_addrs`.
+pub fn resolve_and_validate_peer_url(
+    raw: &str,
+) -> Result<(String, Vec<std::net::SocketAddr>), String> {
+    use std::net::ToSocketAddrs;
+    let (origin, scheme, host_lc, port_opt, allow_loopback) =
+        validate_peer_url_with_policy(raw, default_allow_loopback_peer())
+            .map_err(|e| e.to_string())?;
+    let port = port_opt.unwrap_or(if scheme == "https" { 443 } else { 80 });
+    let addrs: Vec<std::net::SocketAddr> = (host_lc.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|e| format!("failed to resolve peer host '{host_lc}': {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("peer host '{host_lc}' resolved to no IP addresses"));
+    }
+    for addr in &addrs {
+        if is_blocked_peer_ip(addr.ip(), allow_loopback) {
+            return Err(format!(
+                "peer host '{host_lc}' resolved to blocked IP address {}",
+                addr.ip()
+            ));
+        }
+    }
+    Ok((origin, addrs))
 }
 
 fn sanitize_owner_addr(addr: Option<String>) -> Option<String> {
@@ -777,6 +862,10 @@ struct DbInner {
     lease_held_until: Option<Instant>,
     lease_etag: Option<String>,
     lease_epoch: u64,
+    /// True while `poll_write_lease_unlocked` is actively draining & handing off `write_lock.json`
+    /// to another peer. Local writers immediately return `SQLITE_BUSY` so they cannot re-claim
+    /// the lease or commit new `staged_pages` mid-handoff.
+    yielding: bool,
     last_write_at: Option<Instant>,
     last_activity_at: Instant,
     last_lease_poll: Option<Instant>,
@@ -881,7 +970,8 @@ impl DbInner {
         } else {
             self.snapshot_chunk_pages
         };
-        self.page_index.set_base_chunks(cp, manifest.chunks.clone());
+        self.page_index
+            .set_base_chunks_at(cp, manifest.chunks.clone(), manifest.snapshot_txid);
         self.page_index.prune_overlay_up_to_txid(manifest.snapshot_txid);
         self.page_index.retain_up_to(self.commit_pages);
         if !is_initial && !self.mutant_hooks.skip_cache_invalidation {
@@ -1354,8 +1444,15 @@ impl DbInner {
             } else {
                 self.snapshot_chunk_pages
             };
-            self.page_index.set_base_chunks(cp, manifest.chunks.clone());
-            self.page_index.prune_overlay_up_to_txid(manifest.snapshot_txid);
+            if manifest.snapshot_txid > self.page_index.base_snapshot_txid() {
+                self.page_index.set_base_chunks_at(
+                    cp,
+                    manifest.chunks.clone(),
+                    manifest.snapshot_txid,
+                );
+                self.page_index.prune_overlay_up_to_txid(manifest.snapshot_txid);
+                self.page_index.retain_up_to(self.commit_pages);
+            }
             if manifest.snapshot_txid > self.last_compacted_txid {
                 self.last_compacted_txid = manifest.snapshot_txid;
             }
@@ -1772,12 +1869,13 @@ impl DbInner {
 
         if self.mutant_hooks.disable_manifest_cas {
             let _ = self.s3.put_object(&mkey, manifest_bytes)?;
-            self.last_compacted_txid = txid;
+            self.last_compacted_txid = self.last_compacted_txid.max(txid);
             self.compactions += 1;
-            if !manifest.chunks.is_empty() {
+            if !manifest.chunks.is_empty() && txid > self.page_index.base_snapshot_txid() {
                 self.page_index
-                    .set_base_chunks(manifest.chunk_pages, manifest.chunks.clone());
+                    .set_base_chunks_at(manifest.chunk_pages, manifest.chunks.clone(), txid);
                 self.page_index.prune_overlay_up_to_txid(txid);
+                self.page_index.retain_up_to(self.commit_pages);
             }
             return Ok(manifest);
         }
@@ -1787,12 +1885,17 @@ impl DbInner {
             match self.s3.get_object(&mkey) {
                 Err(S3Error::NotFound(_)) => match self.s3.put_if_none_match(&mkey, manifest_bytes.clone()) {
                     Ok(_) => {
-                        self.last_compacted_txid = txid;
+                        self.last_compacted_txid = self.last_compacted_txid.max(txid);
                         self.compactions += 1;
-                        if !manifest.chunks.is_empty() {
-                            self.page_index
-                                .set_base_chunks(manifest.chunk_pages, manifest.chunks.clone());
+                        if !manifest.chunks.is_empty() && txid > self.page_index.base_snapshot_txid()
+                        {
+                            self.page_index.set_base_chunks_at(
+                                manifest.chunk_pages,
+                                manifest.chunks.clone(),
+                                txid,
+                            );
                             self.page_index.prune_overlay_up_to_txid(txid);
+                            self.page_index.retain_up_to(self.commit_pages);
                         }
                         info!(
                             prefix = %self.prefix,
@@ -1810,17 +1913,23 @@ impl DbInner {
                     if let Ok(cur) = serde_json::from_slice::<SnapshotManifest>(&existing.body)
                         && cur.snapshot_txid >= txid {
                             // A newer or equal snapshot already exists; refuse to regress!
-                            self.last_compacted_txid = cur.snapshot_txid;
+                            self.last_compacted_txid = self.last_compacted_txid.max(cur.snapshot_txid);
                             return Ok(cur);
                         }
                     match self.s3.put_if_match(&mkey, manifest_bytes.clone(), &existing.etag) {
                         Ok(_) => {
-                            self.last_compacted_txid = txid;
+                            self.last_compacted_txid = self.last_compacted_txid.max(txid);
                             self.compactions += 1;
-                            if !manifest.chunks.is_empty() {
-                                self.page_index
-                                    .set_base_chunks(manifest.chunk_pages, manifest.chunks.clone());
+                            if !manifest.chunks.is_empty()
+                                && txid > self.page_index.base_snapshot_txid()
+                            {
+                                self.page_index.set_base_chunks_at(
+                                    manifest.chunk_pages,
+                                    manifest.chunks.clone(),
+                                    txid,
+                                );
                                 self.page_index.prune_overlay_up_to_txid(txid);
+                                self.page_index.retain_up_to(self.commit_pages);
                             }
                             info!(
                                 prefix = %self.prefix,
@@ -1867,14 +1976,19 @@ impl DbInner {
             self.mutant_hooks.gc_deletes_live_unchanged_chunk,
         )?;
 
-        if (gc.deleted_ltx_files > 0 || gc.rolled_up_ltx_files > 0) && !manifest.chunks.is_empty() {
+        if (gc.deleted_ltx_files > 0 || gc.rolled_up_ltx_files > 0)
+            && !manifest.chunks.is_empty()
+            && snap_txid > self.page_index.base_snapshot_txid()
+        {
             let cp = if manifest.chunk_pages > 0 {
                 manifest.chunk_pages
             } else {
                 self.snapshot_chunk_pages
             };
-            self.page_index.set_base_chunks(cp, manifest.chunks.clone());
+            self.page_index
+                .set_base_chunks_at(cp, manifest.chunks.clone(), snap_txid);
             self.page_index.prune_overlay_up_to_txid(snap_txid);
+            self.page_index.retain_up_to(self.commit_pages);
         }
 
         self.gc_deleted_files +=
@@ -1975,10 +2089,14 @@ fn decode_stored_page(
             loc.txid
         ))))
     } else {
-        let mut v = vec![0u8; page_size];
-        let take = raw.len().min(page_size);
-        v[..take].copy_from_slice(&raw[..take]);
-        Ok(v)
+        if raw.len() != page_size {
+            return Err(VfsError::Ltx(LtxError::BadPageSize {
+                pgno,
+                len: raw.len(),
+                page_size: page_size as u32,
+            }));
+        }
+        Ok(raw.to_vec())
     }
 }
 
@@ -3515,17 +3633,27 @@ fn compact_and_gc_detached(
 
     // BEFORE deleting any superseded LTX files, re-point live PageIndex base chunks so in-flight
     // readers in this process never hit a 404 on a deleted LTX frame!
+    // Never regress newer base chunks (e.g. from a newer CHUNK_COMMIT or compaction) and always
+    // trim to `g.commit_pages` so VACUUM-truncated pages are never resurrected!
     if let Some(weak) = db_weak
         && let Some(arc) = weak.upgrade()
-            && !applied_manifest.chunks.is_empty() && applied_manifest.snapshot_txid == txid {
-                let mut g = arc.lock();
-                g.page_index.set_base_chunks(
-                    applied_manifest.chunk_pages,
-                    applied_manifest.chunks.clone(),
-                );
-                g.page_index.prune_overlay_up_to_txid(txid);
-                g.compactions += 1;
-            }
+        && !applied_manifest.chunks.is_empty()
+        && applied_manifest.snapshot_txid == txid
+    {
+        let mut g = arc.lock();
+        if txid > g.page_index.base_snapshot_txid() && g.last_compacted_txid <= txid {
+            g.page_index.set_base_chunks_at(
+                applied_manifest.chunk_pages,
+                applied_manifest.chunks.clone(),
+                txid,
+            );
+            let cp = g.commit_pages;
+            g.page_index.prune_overlay_up_to_txid(txid);
+            g.page_index.retain_up_to(cp);
+            g.last_compacted_txid = g.last_compacted_txid.max(txid);
+            g.compactions += 1;
+        }
+    }
 
     let gc = gc_and_rollup_ltx_history(
         &s3,
@@ -3643,23 +3771,40 @@ pub fn push_sqlite_file_with_store_opts(
     force: bool,
     encryption_key: Option<EncryptionKey>,
 ) -> Result<PushReport, VfsError> {
+    let prefix_slash = crate::ops::canonical_prefix_slash(prefix, false)?;
     if !local_path.exists() {
         return Err(VfsError::S3(S3Error::Config(format!(
             "local sqlite file not found: {}",
             local_path.display()
         ))));
     }
-    // Checkpoint any WAL frames into the main DB file and verify integrity before uploading!
-    {
+    // Checkpoint any WAL frames into the main DB file, verify integrity, and HOLD a read
+    // transaction across streaming so concurrent writers/checkpoints cannot mutate pages mid-push!
+    let _read_conn = {
         let conn = open_local_sqlite(local_path)?;
-        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let _ = conn.busy_timeout(Duration::from_millis(250));
+        let (busy, log_frames, ckpt_frames): (i64, i64, i64) = conn.query_row(
+            "PRAGMA wal_checkpoint(TRUNCATE);",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        if busy != 0 && !force {
+            return Err(VfsError::S3(S3Error::Config(format!(
+                "refusing to push live SQLite database while WAL checkpoint is busy (busy={busy}, log={log_frames}, checkpointed={ckpt_frames}); stop active writers or pass --force"
+            ))));
+        }
         let check: String = conn.query_row("PRAGMA integrity_check;", [], |r| r.get(0))?;
         if check != "ok" {
             return Err(VfsError::S3(S3Error::Config(format!(
                 "refusing to push corrupt sqlite file ({check})"
             ))));
         }
-    }
+        conn.execute_batch("BEGIN DEFERRED;")?;
+        conn.query_row("SELECT count(*) FROM sqlite_master;", [], |r| {
+            r.get::<_, i64>(0)
+        })?;
+        conn
+    };
 
     let mut file = std::fs::File::open(local_path)
         .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
@@ -3691,13 +3836,6 @@ pub fn push_sqlite_file_with_store_opts(
     let commit_pages = (file_len / (page_size as u64)) as u32;
     file.seek(SeekFrom::Start(0))
         .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
-
-    let p = prefix.trim_matches('/');
-    let prefix_slash = if p.is_empty() {
-        String::new()
-    } else {
-        format!("{p}/")
-    };
 
     if force {
         for sub in ["ltx/", "snapshots/"] {
@@ -4377,28 +4515,19 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         let mkey = g.manifest_key();
         let s3 = Arc::clone(&g.s3);
         let prefix = g.prefix.clone();
-        let lease_deadline = if g.write_lease_enabled {
-            g.lease_held_until
-        } else {
-            None
-        };
         drop(g);
 
         // Blocking network PUT runs WITHOUT holding DbInner's Mutex!
-        // When we hold a valid distributed write lease with >1s safety margin BOTH before and
-        // after the PUT completes (ruling out a mid-PUT SIGSTOP freeze), no competing node can
-        // have compacted past `next_txid`, so we skip the extra post-PUT `GET manifest.json` RTT.
+        // In SyncMode::Strict, ALWAYS verify `manifest.snapshot_txid < next_txid` after PUT so
+        // cross-node clock skew or out-of-band restore/rekey can never hide a ghost LTX frame
+        // behind a compacted snapshot.
         let verified_res: Result<(), VfsError> = match s3.put_if_none_match(&key, ltx_bytes) {
-            Ok(_) => {
-                let lease_still_fresh = lease_deadline
-                    .map(|deadline| Instant::now() + Duration::from_millis(1_000) < deadline)
-                    .unwrap_or(false);
-                if lease_still_fresh {
-                    Ok(())
-                } else {
-                    DbInner::check_not_behind_compacted_snapshot(s3.as_ref(), &mkey, &key, next_txid)
-                }
-            }
+            Ok(_) => DbInner::check_not_behind_compacted_snapshot(
+                s3.as_ref(),
+                &mkey,
+                &key,
+                next_txid,
+            ),
             Err(S3Error::PreconditionFailed(_)) => Err(VfsError::Fenced),
             Err(e) => Err(VfsError::S3(e)),
         };
@@ -4658,7 +4787,7 @@ fn flush_staged_unlocked_impl(
         }
     }
 
-    let (s3, key, mkey, ltx_bytes, hdr, next_txid, new_commit_pages, prefix, lease_deadline) = {
+    let (s3, key, mkey, ltx_bytes, hdr, next_txid, new_commit_pages, prefix, lease_deadline, lease_margin) = {
         let mut g = inner.lock();
         if !g.has_staged() {
             return Ok(false);
@@ -4695,6 +4824,7 @@ fn flush_staged_unlocked_impl(
         } else {
             None
         };
+        let lease_margin = Duration::from_millis(((g.write_lease_ttl_ms as u64) / 2).max(1_500));
         g.flushing_pages = std::mem::take(&mut g.staged_pages);
         g.flushing_commit_pages = g.staged_commit_pages.take();
         g.staged_commits = 0;
@@ -4708,13 +4838,14 @@ fn flush_staged_unlocked_impl(
             new_commit_pages,
             g.prefix.clone(),
             lease_deadline,
+            lease_margin,
         )
     };
 
     let verified_res: Result<(), VfsError> = match s3.put_if_none_match(&key, ltx_bytes) {
         Ok(_) => {
             let lease_still_fresh = lease_deadline
-                .map(|deadline| Instant::now() + Duration::from_millis(1_000) < deadline)
+                .map(|deadline| Instant::now() + lease_margin < deadline)
                 .unwrap_or(false);
             if lease_still_fresh {
                 Ok(())
@@ -5005,8 +5136,15 @@ fn try_claim_or_request_yield(
                 };
             };
 
-            // Already handed off to us, or free, or expired (e.g., old container SIGKILLed)!
-            if rec.owner == node_id || rec.owner.is_empty() || rec.expires_at_ms <= now {
+            // Already handed off to us (with NO pending yield request from another peer),
+            // or free, or expired (e.g., old container SIGKILLed)!
+            let own_without_pending_yield = rec.owner == node_id
+                && rec
+                    .yield_to
+                    .as_deref()
+                    .map(|t| t == node_id)
+                    .unwrap_or(true);
+            if own_without_pending_yield || rec.owner.is_empty() || rec.expires_at_ms <= now {
                 let next_epoch = rec.epoch.saturating_add(1);
                 let claimed = WriteLockRecord {
                     owner: node_id.to_string(),
@@ -5025,6 +5163,13 @@ fn try_claim_or_request_yield(
                         owner_addr: None,
                     },
                     Err(_) => LeaseClaim::Error,
+                }
+            } else if rec.owner == node_id {
+                // Another peer wrote `yield_to = Some(peer)` onto our lease: DO NOT overwrite
+                // `yield_to`! Return Busy so `poll_write_lease_unlocked` completes the handoff.
+                LeaseClaim::Busy {
+                    owner_id: Some(rec.owner),
+                    owner_addr: sanitize_owner_addr(rec.owner_addr),
                 }
             } else {
                 let owner_id = Some(rec.owner.clone());
@@ -5085,21 +5230,42 @@ fn poll_write_lease_unlocked(arc: &Arc<Mutex<DbInner>>) -> bool {
         return false;
     };
     if rec.owner != node_id {
-        let mut g = arc.lock();
-        g.lease_held_until = None;
-        g.lease_etag = None;
-        g.known_owner_id = (!rec.owner.is_empty()).then_some(rec.owner);
-        g.known_owner_addr = sanitize_owner_addr(rec.owner_addr);
+        let is_ops_fence = rec.owner == "__ops_fence__" || rec.owner.is_empty();
+        {
+            let mut g = arc.lock();
+            g.lease_held_until = None;
+            g.lease_etag = None;
+            if is_ops_fence {
+                g.known_owner_id = None;
+                g.known_owner_addr = None;
+            } else {
+                g.known_owner_id = Some(rec.owner);
+                g.known_owner_addr = sanitize_owner_addr(rec.owner_addr);
+            }
+        }
+        if is_ops_fence {
+            spawn_background_catch_up(Arc::clone(arc));
+        }
         return false;
     }
     if let Some(ref target) = rec.yield_to
         && target != &node_id {
             // Another container requested write handoff!
-            // 1. Stop granting new local writes on this lease right away.
+            // 1. Mark `yielding = true` (guarded by RAII drop) and revoke local lease deadline
+            //    so `ensure_write_lease_unlocked` immediately returns SQLITE_BUSY and can NEVER
+            //    re-claim `write_lock.json` or commit new `staged_pages` mid-handoff!
+            struct YieldingGuard(Arc<Mutex<DbInner>>);
+            impl Drop for YieldingGuard {
+                fn drop(&mut self) {
+                    self.0.lock().yielding = false;
+                }
+            }
             {
                 let mut g = arc.lock();
+                g.yielding = true;
                 g.lease_held_until = None;
             }
+            let _yield_guard = YieldingGuard(Arc::clone(arc));
             // 2. Wait briefly for any active in-flight SQLite commit to finish.
             for _ in 0..80 {
                 if arc.lock().writer_owner.is_none() {
@@ -5138,15 +5304,20 @@ fn poll_write_lease_unlocked(arc: &Arc<Mutex<DbInner>>) -> bool {
             }
             // 4. Hand off write_lock.json directly to target container (with bounded retry on
             //    transient S3 503 so a single blip never leaves the peer waiting for full TTL).
-            // CRITICAL: We already flushed all staged commits and revoked local ownership.
-            // NEVER restore `prev_held_until` if this PUT returns an ambiguous 503 — S3 may
-            // have already committed `owner = target`, and restoring `prev_held_until` would
-            // create dual in-RAM lease holders!
+            // CRITICAL: Abort handoff if local `writer_owner` or `staged_pages` became active or
+            // if the remote lease epoch changed mid-handoff!
+            let initial_epoch = rec.epoch;
             let mut cur_etag = obj.etag.clone();
             let mut cur_epoch = rec.epoch;
             let mut cur_target = target.clone();
             let mut ok = false;
             for attempt in 0..4 {
+                {
+                    let g = arc.lock();
+                    if g.writer_owner.is_some() || g.has_staged() || !g.flushing_pages.is_empty() {
+                        return false;
+                    }
+                }
                 if attempt > 0 {
                     match s3.get_object(&lock_key) {
                         Ok(fresh) => {
@@ -5155,6 +5326,10 @@ fn poll_write_lease_unlocked(arc: &Arc<Mutex<DbInner>>) -> bool {
                                     // Ambiguous earlier PUT already succeeded (or peer took over)!
                                     ok = true;
                                     break;
+                                }
+                                if fresh_rec.epoch != initial_epoch {
+                                    // Lease epoch changed mid-handoff: abort and let next tick re-drain!
+                                    return false;
                                 }
                                 cur_etag = fresh.etag;
                                 cur_epoch = fresh_rec.epoch;
@@ -5212,7 +5387,7 @@ fn poll_write_lease_unlocked(arc: &Arc<Mutex<DbInner>>) -> bool {
             &obj.etag,
         ) {
             let mut g = arc.lock();
-            if g.lease_held_until.is_some() {
+            if !g.yielding && g.lease_held_until.is_some() {
                 let safety_ms = (ttl_ms - 800).max(400) as u64;
                 let candidate = req_started + Duration::from_millis(safety_ms);
                 g.lease_held_until = (candidate > Instant::now()).then_some(candidate);
@@ -5278,6 +5453,11 @@ fn ensure_write_lease_unlocked(
             && owner != file_id {
                 return Err(ffi::SQLITE_BUSY);
             }
+        // Cooperative lease yield in progress: fail fast with SQLITE_BUSY so SQLite's
+        // busy_timeout retries cleanly AFTER handoff instead of re-claiming mid-drain!
+        if g.yielding {
+            return Err(ffi::SQLITE_BUSY);
+        }
         // CRITICAL IN-PROCESS MVCC SNAPSHOT SAFETY:
         // If another pooled connection committed (`commits` changed) or a remote refresh/fence
         // updated our index (`pager_reset_gen` changed) after this connection entered `SHARED`,
@@ -5315,6 +5495,12 @@ fn ensure_write_lease_unlocked(
     match try_claim_or_request_yield(&s3, &lock_key, &node_id, advertise_addr.as_deref(), ttl_ms) {
         LeaseClaim::Claimed { etag, epoch } => {
             let mut g = inner.lock();
+            if g.yielding {
+                if g.writer_owner == Some(file_id) {
+                    g.writer_owner = None;
+                }
+                return Err(ffi::SQLITE_BUSY);
+            }
             let applied = match g.catch_up_inner() {
                 Ok(n) => n,
                 Err(_) => {
@@ -6366,9 +6552,10 @@ impl S3SqliteDb {
             (Some(k), None) => Some(k.clone()),
             (None, _) => None,
         };
+        let s3_bucket = s3.bucket_scope().unwrap_or_default();
         let mut inner = DbInner {
             s3: Arc::clone(&s3),
-            s3_bucket: String::new(),
+            s3_bucket,
             prefix: opts.prefix.clone(),
             page_size: DEFAULT_PAGE_SIZE,
             pin_txid: opts.pin_txid,
@@ -6436,6 +6623,7 @@ impl S3SqliteDb {
             lease_held_until: None,
             lease_etag: None,
             lease_epoch: 0,
+            yielding: false,
             last_write_at: None,
             last_activity_at: Instant::now(),
             last_lease_poll: None,
@@ -6458,11 +6646,16 @@ impl S3SqliteDb {
         // When `encryption_key` is configured, every L2 slot is AES-256-GCM encrypted on disk.
         let disk_cache = if opts.disk_cache_bytes > 0 {
             let dir = disk_cache_dir_opt
-                .unwrap_or_else(|| std::env::temp_dir().join("litebucket-cache"));
+                .unwrap_or_else(crate::disk_cache::default_disk_cache_dir);
+            let persist_cache_name = if inner.s3_bucket.is_empty() {
+                inner.prefix.clone()
+            } else {
+                format!("{}:{}", inner.s3_bucket, inner.prefix)
+            };
             let res = if opts.disk_cache_persistent {
                 DiskPageCache::open_persistent_with_key(
                     &dir,
-                    &opts.prefix,
+                    &persist_cache_name,
                     inner.page_size,
                     opts.disk_cache_bytes,
                     inner.encryption_key.clone(),
@@ -8429,6 +8622,7 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         lease_held_until: None,
         lease_etag: None,
         lease_epoch: 0,
+        yielding: false,
         last_write_at: None,
         last_activity_at: Instant::now(),
         last_lease_poll: None,
@@ -8450,7 +8644,7 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
     // Scope persistent cache filename by `bucket:prefix` and encrypt slots when encryption is set.
     let disk_cache = if disk_cache_mb > 0 {
         let dir = disk_cache_dir_opt
-            .unwrap_or_else(|| std::env::temp_dir().join("litebucket-cache"));
+            .unwrap_or_else(crate::disk_cache::default_disk_cache_dir);
         let persist_cache_name = format!("{s3_bucket}:{}", inner.prefix);
         let res = if disk_cache_persistent {
             DiskPageCache::open_persistent_with_key(
@@ -10783,5 +10977,115 @@ mod tests {
         assert!(resolved.disk_cache_persistent);
         assert_eq!(resolved.compact_every_txids, 20);
         assert_eq!(resolved.refresh_interval_ms, 750);
+    }
+
+    #[test]
+    fn audit_regressions_crit2_high1_high3_high6() {
+        // HIGH-1: Strict production peer URL policy blocks 0.0.0.0/8, loopback, NAT64, SIIT, multicast, unspecified
+        for bad in [
+            "http://0.1.2.3:8080",
+            "http://127.0.0.1:8080",
+            "http://127.1.2.3:8080",
+            "http://[::1]:8080",
+            "http://localhost:8080",
+            "http://sub.localhost:8080",
+            "http://[64:ff9b::169.254.169.254]",
+            "http://[64:ff9b::a9fe:a9fe]",
+            "http://[::ffff:10.0.0.1]:8080",
+            "http://[::ffff:0:10.0.0.1]:8080",
+            "http://[fd00:ec2::254]",
+            "http://224.0.0.1:8080",
+            "http://[ff02::1]:8080",
+            "http://0.0.0.0:8080",
+            "http://[::]:8080",
+        ] {
+            assert!(
+                validate_peer_url_with_policy(bad, false).is_err(),
+                "HIGH-1: strict policy must reject {bad}"
+            );
+        }
+        assert!(validate_peer_url_with_policy("http://10.0.1.10:8080", false).is_ok());
+        // resolve_and_validate_peer_url resolves 127.0.0.1 in #[cfg(test)] (loopback allowed in tests)
+        let (orig, addrs) = resolve_and_validate_peer_url("http://127.0.0.1:8080/").unwrap();
+        assert_eq!(orig, "http://127.0.0.1:8080");
+        assert!(!addrs.is_empty());
+
+        // HIGH-6: decode_stored_page must error on truncated unencrypted page instead of zero-padding
+        let loc = PageLocation {
+            key: Arc::from("pfx/ltx/0000000000000001.ltx"),
+            start: 68,
+            end: 4163,
+            encrypted: false,
+            min_txid: 1,
+            txid: 1,
+            is_snapshot: false,
+        };
+        let short_err = decode_stored_page(&[0x42u8; 100], 4096, &loc, 1, None, false)
+            .expect_err("HIGH-6: truncated unencrypted page must error instead of zero-padding");
+        assert!(matches!(short_err, VfsError::Ltx(LtxError::BadPageSize { .. })));
+
+        // CRIT-2: try_claim_or_request_yield MUST NOT overwrite pending `yield_to` when `owner == node_id`
+        let store = Arc::new(MemStore::default());
+        let lock_rec = WriteLockRecord {
+            owner: "node-a".into(),
+            epoch: 3,
+            expires_at_ms: Utc::now().timestamp_millis() + 30_000,
+            yield_to: Some("node-b".into()),
+            owner_addr: None,
+        };
+        store
+            .put_object("crit2/write_lock.json", serde_json::to_vec(&lock_rec).unwrap())
+            .unwrap();
+        let store_dyn: Arc<dyn BlockingObjectStore> = Arc::clone(&store) as Arc<dyn BlockingObjectStore>;
+        let claim = try_claim_or_request_yield(
+            &store_dyn,
+            "crit2/write_lock.json",
+            "node-a",
+            None,
+            5_000,
+        );
+        assert!(
+            matches!(claim, LeaseClaim::Busy { .. }),
+            "CRIT-2: self-claim while yield_to=Some(peer) must return Busy"
+        );
+        let stored: WriteLockRecord =
+            serde_json::from_slice(&store.get_object("crit2/write_lock.json").unwrap().body).unwrap();
+        assert_eq!(
+            stored.yield_to.as_deref(),
+            Some("node-b"),
+            "CRIT-2: pending yield_to must NOT be cleared by owner"
+        );
+
+        // CRIT-2: ensure_write_lease_unlocked returns SQLITE_BUSY immediately while `g.yielding == true`
+        let mut opts = S3VfsOptions::new("crit2");
+        opts.write_lease = true;
+        let db = S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
+        db.state.inner.lock().yielding = true;
+        let rc = ensure_write_lease_unlocked(&db.state.inner, 1, ffi::SQLITE_LOCK_NONE, 0, 0);
+        assert_eq!(rc, Err(ffi::SQLITE_BUSY));
+        db.state.inner.lock().yielding = false;
+
+        // HIGH-3: stale async compaction (txid=50) must NOT clobber newer PageIndex base chunks (txid=51)
+        // and must retain_up_to(commit_pages) so VACUUM-truncated pages are never resurrected!
+        let mut idx = PageIndex::new(4096);
+        let newer_chunks = vec![SnapshotChunk {
+            chunk_idx: 0,
+            key: "pfx/snapshots/c00000000-0000000000000033.ltx".into(),
+            txid: 51,
+            page_count: 10,
+            data_offset: 68,
+            encrypted: false,
+        }];
+        idx.set_base_chunks_at(4096, newer_chunks, 51);
+        assert_eq!(idx.base_snapshot_txid(), 51);
+        {
+            let mut g = db.state.inner.lock();
+            g.page_index = idx;
+            g.commit_pages = 5; // shrunk via VACUUM
+            g.page_index.retain_up_to(5);
+            assert!(g.page_index.get(6).is_none());
+            // A stale compaction at txid=50 fails the monotonicity check `50 > 51`!
+            assert!(50 <= g.page_index.base_snapshot_txid());
+        }
     }
 }

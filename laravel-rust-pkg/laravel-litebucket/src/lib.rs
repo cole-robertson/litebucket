@@ -642,28 +642,321 @@ pub fn write_owner_addr_for(prefix: Option<&str>) -> Option<String> {
     current_write_owner_addr(prefix)
 }
 
+type PinnedForwardClientCache =
+    std::collections::HashMap<(String, Vec<std::net::SocketAddr>), reqwest::Client>;
+type CachedColdStandbyClient = Option<(String, Arc<BlockingS3Client>)>;
+
 static FORWARD_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+static PINNED_FORWARD_CLIENTS: std::sync::OnceLock<std::sync::Mutex<PinnedForwardClientCache>> =
+    std::sync::OnceLock::new();
+static COLD_STANDBY_CLIENT: std::sync::OnceLock<std::sync::Mutex<CachedColdStandbyClient>> =
+    std::sync::OnceLock::new();
+static COLD_STANDBY_SEMAPHORE: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
+    std::sync::OnceLock::new();
+
+const MAX_CONCURRENT_COLD_STANDBY_WAITS: usize = 16;
+const MAX_PINNED_CLIENT_CACHE_ENTRIES: usize = 64;
+const TXID_COOKIE_TTL_SECS: u64 = 15;
+
+fn build_forward_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        // Never follow 3xx redirects server-side: prevents SSRF via app `Location` headers
+        // AND preserves `Set-Cookie` / `Location` on Laravel/Inertia POST-Redirect-GET flows!
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(16)
+        .connect_timeout(std::time::Duration::from_secs(3))
+        .timeout(std::time::Duration::from_secs(30))
+}
 
 fn forward_http_client() -> &'static reqwest::Client {
     FORWARD_CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            // Never follow 3xx redirects server-side: prevents SSRF via app `Location` headers
-            // AND preserves `Set-Cookie` / `Location` on Laravel/Inertia POST-Redirect-GET flows!
-            .redirect(reqwest::redirect::Policy::none())
-            .pool_max_idle_per_host(16)
-            .connect_timeout(std::time::Duration::from_secs(3))
-            .timeout(std::time::Duration::from_secs(30))
+        build_forward_client_builder()
             .build()
             .expect("reqwest forward client")
     })
 }
 
-fn validate_peer_base_url(raw: &str) -> Result<reqwest::Url, &'static str> {
-    let origin = litebucket_vfs::validate_peer_url(raw)?;
-    reqwest::Url::parse(&origin).map_err(|_| "invalid peer URL")
+fn pinned_forward_http_client(
+    host: &str,
+    validated_addrs: &[std::net::SocketAddr],
+) -> Result<reqwest::Client, &'static str> {
+    let cache = PINNED_FORWARD_CLIENTS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let key = (host.to_string(), validated_addrs.to_vec());
+    if let Ok(guard) = cache.lock()
+        && let Some(existing) = guard.get(&key)
+    {
+        return Ok(existing.clone());
+    }
+    let client = build_forward_client_builder()
+        .resolve_to_addrs(host, validated_addrs)
+        .build()
+        .map_err(|_| "failed to build pinned forward client")?;
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= MAX_PINNED_CLIENT_CACHE_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(key, client.clone());
+    }
+    Ok(client)
 }
 
-fn forward_loop_token() -> Option<String> {
+fn is_dev_defaults_enabled() -> bool {
+    std_env_non_empty("LITEBUCKET_DEV_DEFAULTS")
+        .and_then(|v| parse_optional_bool_str(&v))
+        .unwrap_or(false)
+}
+
+fn is_blocked_peer_ipv4(v4: std::net::Ipv4Addr, allow_loopback: bool) -> bool {
+    v4.octets()[0] == 0
+        || (!allow_loopback && v4.is_loopback())
+        || v4.is_link_local()
+        || v4 == std::net::Ipv4Addr::new(100, 100, 100, 200)
+        || v4.is_multicast()
+        || v4.is_broadcast()
+}
+
+fn is_blocked_peer_ipv6(v6: std::net::Ipv6Addr, allow_loopback: bool) -> bool {
+    let segs = v6.segments();
+    if v6.is_unspecified()
+        || (!allow_loopback && v6.is_loopback())
+        || v6.is_multicast()
+        || (segs[0] & 0xffc0) == 0xfe80
+        || v6 == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+        // NAT64 well-known prefix 64:ff9b::/96
+        || (segs[0] == 0x0064
+            && segs[1] == 0xff9b
+            && segs[2] == 0
+            && segs[3] == 0
+            && segs[4] == 0
+            && segs[5] == 0)
+        // SIIT IPv4-mapped ::ffff:0:0/96
+        || v6.to_ipv4_mapped().is_some()
+        // SIIT IPv4-translated ::ffff:0:0:0/96
+        || (segs[0] == 0
+            && segs[1] == 0
+            && segs[2] == 0
+            && segs[3] == 0
+            && segs[4] == 0xffff
+            && segs[5] == 0)
+    {
+        return true;
+    }
+    #[allow(deprecated)]
+    if !v6.is_loopback()
+        && let Some(v4) = v6.to_ipv4()
+        && is_blocked_peer_ipv4(v4, allow_loopback)
+    {
+        return true;
+    }
+    false
+}
+
+fn is_blocked_peer_ip(ip: std::net::IpAddr, allow_loopback: bool) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_blocked_peer_ipv4(v4, allow_loopback),
+        std::net::IpAddr::V6(v6) => is_blocked_peer_ipv6(v6, allow_loopback),
+    }
+}
+
+fn validate_peer_base_url_inner(
+    raw: &str,
+    allow_loopback_in_tests: bool,
+) -> Result<(reqwest::Url, bool), &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("invalid peer URL");
+    }
+    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("http://") {
+        ("http", r)
+    } else if let Some(r) = trimmed.strip_prefix("https://") {
+        ("https", r)
+    } else if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+        ("https", &trimmed[8..])
+    } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+        ("http", &trimmed[7..])
+    } else {
+        return Err("peer URL must use http or https scheme");
+    };
+    if rest.contains('?') || rest.contains('#') || rest.contains('\\') {
+        return Err("peer URL must not contain query, fragment, or backslash");
+    }
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if !path.is_empty() && path != "/" {
+        return Err("peer URL must not contain a non-empty path");
+    }
+    if authority.is_empty() || authority.contains('@') {
+        return Err("peer URL must not contain userinfo or empty host");
+    }
+
+    let (raw_host, port_opt, bracketed) = if let Some(after_open) = authority.strip_prefix('[') {
+        let close = after_open
+            .find(']')
+            .ok_or("malformed IPv6 host in peer URL")?;
+        let ipv6_str = &after_open[..close];
+        let tail = &after_open[close + 1..];
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(p_str) = tail.strip_prefix(':') {
+            let p: u16 = p_str.parse().map_err(|_| "invalid port in peer URL")?;
+            if p == 0 {
+                return Err("peer URL port must be non-zero");
+            }
+            Some(p)
+        } else {
+            return Err("invalid IPv6 authority in peer URL");
+        };
+        (ipv6_str, port, true)
+    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+        if h.contains(':') {
+            return Err("unbracketed IPv6 host in peer URL");
+        }
+        let p: u16 = p_str.parse().map_err(|_| "invalid port in peer URL")?;
+        if p == 0 {
+            return Err("peer URL port must be non-zero");
+        }
+        (h, Some(p), false)
+    } else {
+        (authority, None, false)
+    };
+
+    if raw_host.is_empty() {
+        return Err("peer URL missing host");
+    }
+    let host_lc = raw_host.trim_end_matches('.').to_ascii_lowercase();
+    if host_lc.is_empty() {
+        return Err("peer URL missing host");
+    }
+    if matches!(
+        host_lc.as_str(),
+        "169.254.169.254"
+            | "169.254.170.2"
+            | "metadata.google.internal"
+            | "metadata.goog"
+            | "metadata"
+            | "instance-data"
+            | "100.100.100.200"
+            | "fd00:ec2::254"
+    ) {
+        return Err("peer URL targets blocked metadata host");
+    }
+
+    let formatted_host = if bracketed {
+        format!("[{host_lc}]")
+    } else {
+        host_lc.clone()
+    };
+    let origin = match port_opt {
+        Some(p) => format!("{scheme}://{formatted_host}:{p}"),
+        None => format!("{scheme}://{formatted_host}"),
+    };
+
+    let mut explicitly_allowed = false;
+    if let Ok(allow) = std::env::var("LITEBUCKET_ALLOWED_PEERS") {
+        let entries: Vec<&str> = allow
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !entries.is_empty() {
+            let host_port = match port_opt {
+                Some(p) => format!("{formatted_host}:{p}"),
+                None => formatted_host.clone(),
+            };
+            let plain_host_port = match port_opt {
+                Some(p) => format!("{host_lc}:{p}"),
+                None => host_lc.clone(),
+            };
+            let matched = entries.iter().any(|e| {
+                let elc = e.trim_end_matches('/').to_ascii_lowercase();
+                elc == host_lc
+                    || elc == formatted_host
+                    || elc == host_port
+                    || elc == plain_host_port
+                    || elc == origin
+            });
+            if !matched {
+                return Err("peer URL host is not in LITEBUCKET_ALLOWED_PEERS");
+            }
+            explicitly_allowed = true;
+        }
+    }
+
+    let allow_loopback =
+        explicitly_allowed || is_dev_defaults_enabled() || allow_loopback_in_tests;
+
+    if bracketed {
+        let v6: std::net::Ipv6Addr = host_lc
+            .parse()
+            .map_err(|_| "invalid IPv6 literal in peer URL")?;
+        if is_blocked_peer_ipv6(v6, allow_loopback) {
+            return Err("peer URL targets blocked IPv6 address");
+        }
+    } else if let Ok(v4) = host_lc.parse::<std::net::Ipv4Addr>() {
+        if is_blocked_peer_ipv4(v4, allow_loopback) {
+            return Err("peer URL targets blocked IPv4 address");
+        }
+    } else {
+        let last_label = host_lc.rsplit('.').next().unwrap_or("");
+        let looks_numeric_ip = !last_label.is_empty()
+            && (last_label.bytes().all(|b| b.is_ascii_digit())
+                || (last_label.starts_with("0x")
+                    && last_label.len() > 2
+                    && last_label[2..].bytes().all(|b| b.is_ascii_hexdigit())));
+        if looks_numeric_ip {
+            return Err("peer URL uses disallowed numeric/obfuscated IP host");
+        }
+        if !host_lc
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+        {
+            return Err("peer URL contains invalid hostname characters");
+        }
+        if !allow_loopback && (host_lc == "localhost" || host_lc.ends_with(".localhost")) {
+            return Err("peer URL targets blocked loopback host");
+        }
+    }
+
+    let url = reqwest::Url::parse(&origin).map_err(|_| "invalid peer URL")?;
+    Ok((url, allow_loopback))
+}
+
+#[cfg(test)]
+fn validate_peer_base_url(raw: &str) -> Result<reqwest::Url, &'static str> {
+    validate_peer_base_url_inner(raw, cfg!(test)).map(|(u, _)| u)
+}
+
+async fn resolve_and_validate_peer_addrs(
+    host: &str,
+    port: u16,
+    allow_loopback: bool,
+) -> Result<Vec<std::net::SocketAddr>, &'static str> {
+    let bare_host = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare_host.parse::<std::net::IpAddr>() {
+        if is_blocked_peer_ip(ip, allow_loopback) {
+            return Err("peer URL resolves to blocked IP address");
+        }
+        return Ok(vec![std::net::SocketAddr::new(ip, port)]);
+    }
+    let resolved: Vec<std::net::SocketAddr> = tokio::net::lookup_host((bare_host, port))
+        .await
+        .map_err(|_| "peer DNS resolution failed")?
+        .collect();
+    if resolved.is_empty() {
+        return Err("peer DNS returned no addresses");
+    }
+    for addr in &resolved {
+        if is_blocked_peer_ip(addr.ip(), allow_loopback) {
+            return Err("peer DNS resolved to blocked IP address");
+        }
+    }
+    Ok(resolved)
+}
+
+fn base_cluster_secret() -> Option<String> {
     for key in [
         "LITEBUCKET_FORWARD_SECRET",
         "APP_KEY",
@@ -675,14 +968,27 @@ fn forward_loop_token() -> Option<String> {
         "AWS_SECRET_ACCESS_KEY",
     ] {
         if let Some(trimmed) = std_env_non_empty(key) {
-            let mac = litebucket_cas::sigv4::hmac_sha256_hex(
-                trimmed.as_bytes(),
-                b"litebucket-write-forward-v1",
-            );
-            return Some(mac[..32].to_string());
+            return Some(trimmed);
         }
     }
     None
+}
+
+fn forward_loop_token() -> Option<String> {
+    let secret = base_cluster_secret()?;
+    let mac = litebucket_cas::sigv4::hmac_sha256_hex(
+        secret.as_bytes(),
+        b"litebucket-forward-header-v1",
+    );
+    Some(mac[..32].to_string())
+}
+
+fn txid_cookie_key() -> Option<String> {
+    let secret = base_cluster_secret()?;
+    Some(litebucket_cas::sigv4::hmac_sha256_hex(
+        secret.as_bytes(),
+        b"litebucket-txid-cookie-key-v1",
+    ))
 }
 
 fn horizontal_mode_enabled() -> bool {
@@ -696,22 +1002,35 @@ fn is_safe_cookie_prefix(p: &str) -> bool {
         && p.len() <= 192
         && p.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
+        && !p
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
 }
 
-fn txid_cookie_sig(secret: &str, txid: u64, prefix: Option<&str>) -> String {
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn txid_cookie_sig(key: &str, txid: u64, exp: u64, prefix: Option<&str>) -> String {
     let msg = match prefix {
-        Some(p) if !p.is_empty() => format!("lb-txid-v1:{txid}@{p}"),
-        _ => format!("lb-txid-v1:{txid}"),
+        Some(p) if !p.is_empty() => format!("lb-txid-v2:{txid}:{exp}@{p}"),
+        _ => format!("lb-txid-v2:{txid}:{exp}"),
     };
-    let mac = litebucket_cas::sigv4::hmac_sha256_hex(secret.as_bytes(), msg.as_bytes());
+    let mac = litebucket_cas::sigv4::hmac_sha256_hex(key.as_bytes(), msg.as_bytes());
     mac[..32].to_string()
 }
 
-fn is_strict_production_env() -> bool {
+fn allow_unsigned_cluster_tokens() -> bool {
+    if is_dev_defaults_enabled() {
+        return true;
+    }
     std::env::var("APP_ENV")
         .ok()
         .map(|v| v.trim().to_ascii_lowercase())
-        .is_some_and(|env| matches!(env.as_str(), "production" | "prod" | "staging"))
+        .is_some_and(|env| matches!(env.as_str(), "local" | "testing" | "dev" | "development"))
 }
 
 fn forwarded_header_is_https(header_val: &str) -> bool {
@@ -769,24 +1088,35 @@ fn should_set_secure_cookie_from_headers(
 }
 
 #[cfg(test)]
-fn build_txid_set_cookie(txid: u64, prefix: Option<&str>, secret: Option<&str>) -> String {
-    build_txid_set_cookie_with_secure(txid, prefix, secret, false)
+fn build_txid_set_cookie(txid: u64, prefix: Option<&str>, key: Option<&str>) -> String {
+    build_txid_set_cookie_at(txid, prefix, key, false, unix_now_secs())
 }
 
 fn build_txid_set_cookie_with_secure(
     txid: u64,
     prefix: Option<&str>,
-    secret: Option<&str>,
+    key: Option<&str>,
     secure: bool,
 ) -> String {
+    build_txid_set_cookie_at(txid, prefix, key, secure, unix_now_secs())
+}
+
+fn build_txid_set_cookie_at(
+    txid: u64,
+    prefix: Option<&str>,
+    key: Option<&str>,
+    secure: bool,
+    now_secs: u64,
+) -> String {
+    let exp = now_secs.saturating_add(TXID_COOKIE_TTL_SECS);
     let clean_prefix = prefix
         .map(|p| p.trim_matches('/'))
         .filter(|p| is_safe_cookie_prefix(p));
-    let val = match (secret, clean_prefix) {
-        (Some(s), Some(p)) => format!("{txid}.{}@{p}", txid_cookie_sig(s, txid, Some(p))),
-        (Some(s), None) => format!("{txid}.{}", txid_cookie_sig(s, txid, None)),
-        (None, Some(p)) => format!("{txid}@{p}"),
-        (None, None) => txid.to_string(),
+    let val = match (key, clean_prefix) {
+        (Some(k), Some(p)) => format!("{txid}.{exp}.{}@{p}", txid_cookie_sig(k, txid, exp, Some(p))),
+        (Some(k), None) => format!("{txid}.{exp}.{}", txid_cookie_sig(k, txid, exp, None)),
+        (None, Some(p)) => format!("{txid}.{exp}@{p}"),
+        (None, None) => format!("{txid}.{exp}"),
     };
     if secure {
         format!("_lb_txid={val}; Path=/; Max-Age=10; HttpOnly; SameSite=Lax; Secure")
@@ -795,7 +1125,15 @@ fn build_txid_set_cookie_with_secure(
     }
 }
 
-fn parse_txid_cookie(cookie_header: &str, secret: Option<&str>) -> Option<(u64, Option<String>)> {
+fn parse_txid_cookie(cookie_header: &str, key: Option<&str>) -> Option<(u64, Option<String>)> {
+    parse_txid_cookie_at(cookie_header, key, unix_now_secs())
+}
+
+fn parse_txid_cookie_at(
+    cookie_header: &str,
+    key: Option<&str>,
+    now_secs: u64,
+) -> Option<(u64, Option<String>)> {
     for part in cookie_header.split(';') {
         let trimmed = part.trim();
         let Some(raw) = trimmed.strip_prefix("_lb_txid=") else {
@@ -811,20 +1149,24 @@ fn parse_txid_cookie(cookie_header: &str, secret: Option<&str>) -> Option<(u64, 
             }
             None => (raw, None),
         };
-        let (txid_str, sig_opt) = match head.split_once('.') {
-            Some((t, sig)) => (t, Some(sig)),
-            None => (head, None),
-        };
-        let txid: u64 = txid_str.parse().ok()?;
-        if txid == 0 {
+        let mut fields = head.split('.');
+        let txid: u64 = fields.next()?.parse().ok()?;
+        let exp: u64 = fields.next()?.parse().ok()?;
+        let sig_opt = fields.next();
+        if fields.next().is_some() {
             return None;
         }
-        if let Some(s) = secret {
+        if txid == 0 || exp == 0 || now_secs > exp {
+            return None;
+        }
+        if let Some(k) = key {
             let sig = sig_opt?;
-            let expected = txid_cookie_sig(s, txid, prefix_opt.as_deref());
+            let expected = txid_cookie_sig(k, txid, exp, prefix_opt.as_deref());
             if !ct_eq_str(sig, &expected) {
                 return None;
             }
+        } else if exp > now_secs.saturating_add(TXID_COOKIE_TTL_SECS + 5) {
+            return None;
         }
         return Some((txid, prefix_opt));
     }
@@ -840,29 +1182,98 @@ fn append_txid_cookie_header(
     if txid == 0 {
         return;
     }
-    let secret = forward_loop_token();
-    if secret.is_none() && is_strict_production_env() {
-        // Fail closed in production/staging: never emit unsigned `_lb_txid` cookies.
+    let key = txid_cookie_key();
+    if key.is_none() && !allow_unsigned_cluster_tokens() {
+        // Fail closed unless an explicit dev/test opt-in is configured.
         return;
     }
-    let cookie = build_txid_set_cookie_with_secure(txid, prefix, secret.as_deref(), secure);
+    let cookie = build_txid_set_cookie_with_secure(txid, prefix, key.as_deref(), secure);
     if let Ok(hv) = laravel::http::HeaderValue::from_str(&cookie) {
         headers.append(laravel::http::header::SET_COOKIE, hv);
     }
 }
 
-fn wait_cold_standby_for_txid(prefix: &str, target_txid: u64, max_wait_ms: u64) {
-    let Ok(s3_cfg) = S3Config::from_env() else {
-        return;
-    };
-    let bucket = s3_cfg.bucket.clone();
-    let Ok(client) = BlockingS3Client::new(s3_cfg) else {
-        return;
-    };
-    let store: Arc<dyn BlockingObjectStore> = Arc::new(client);
+fn cached_cold_standby_s3_client(s3_cfg: &S3Config) -> Option<Arc<BlockingS3Client>> {
+    let cache_key = format!(
+        "{}|{}|{}|{}",
+        s3_cfg.endpoint, s3_cfg.bucket, s3_cfg.region, s3_cfg.access_key
+    );
+    let slot = COLD_STANDBY_CLIENT.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = slot.lock()
+        && let Some((k, client)) = guard.as_ref()
+        && k == &cache_key
+    {
+        return Some(Arc::clone(client));
+    }
+    let client = Arc::new(BlockingS3Client::new(s3_cfg.clone()).ok()?);
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some((cache_key, Arc::clone(&client)));
+    }
+    Some(client)
+}
+
+fn parse_ltx_txid_from_key(key: &str) -> Option<u64> {
+    let fname = key.rsplit('/').next()?;
+    let stem = fname.strip_suffix(".ltx")?;
+    if !stem.contains('-') {
+        return u64::from_str_radix(stem, 16).ok();
+    }
+    let mut best: Option<u64> = None;
+    for part in stem.split('-') {
+        if part.len() == 16
+            && part.bytes().all(|b| b.is_ascii_hexdigit())
+            && let Ok(tx) = u64::from_str_radix(part, 16)
+        {
+            best = Some(best.map_or(tx, |prev| prev.max(tx)));
+        }
+    }
+    best
+}
+
+fn discover_remote_head_txid_with_store(
+    store: &dyn BlockingObjectStore,
+    prefix: &str,
+) -> Result<u64, litebucket_cas::S3Error> {
+    let clean = prefix.trim_matches('/');
+    if !is_safe_cookie_prefix(clean) {
+        return Ok(0);
+    }
+    let ps = format!("{clean}/");
+    let mut head_txid: u64 = 0;
+    let mut start_after: Option<String> = None;
+    match store.get_object(&format!("{ps}manifest.json")) {
+        Ok(obj) => {
+            if let Ok(m) = serde_json::from_slice::<litebucket_vfs::SnapshotManifest>(&obj.body) {
+                head_txid = m.snapshot_txid;
+                if m.snapshot_txid > 0 {
+                    start_after = Some(format!("{ps}ltx/{:016x}.ltx", m.snapshot_txid));
+                }
+            }
+        }
+        Err(litebucket_cas::S3Error::NotFound(_)) => {}
+        Err(e) => return Err(e),
+    }
+    let ltx_objs = store.list_prefix_after(&format!("{ps}ltx/"), start_after.as_deref())?;
+    for obj in ltx_objs {
+        if let Some(tx) = parse_ltx_txid_from_key(&obj.key) {
+            head_txid = head_txid.max(tx);
+        }
+    }
+    Ok(head_txid)
+}
+
+fn wait_cold_standby_for_txid_with_store(
+    store: &dyn BlockingObjectStore,
+    bucket: &str,
+    prefix: &str,
+    target_txid: u64,
+    max_wait_ms: u64,
+) -> u32 {
+    const BACKOFF_MS: [u64; 3] = [50, 150, 300];
     let deadline =
         std::time::Instant::now() + std::time::Duration::from_millis(max_wait_ms.min(2000));
-    loop {
+    let mut polls = 0u32;
+    for (attempt, &delay_ms) in BACKOFF_MS.iter().enumerate() {
         if let Some(eff) = effective_txid_for_prefix(Some(prefix)) {
             if eff < target_txid {
                 let rem = deadline
@@ -870,28 +1281,56 @@ fn wait_cold_standby_for_txid(prefix: &str, target_txid: u64, max_wait_ms: u64) 
                     .as_millis() as u64;
                 let _ = catch_up_to_txid(Some(prefix), target_txid, rem);
             }
-            return;
+            return polls;
         }
-        match litebucket_vfs::inspect_prefix_with_store(Arc::clone(&store), prefix) {
-            Ok(rep) if rep.head_txid >= target_txid => {
+        polls += 1;
+        match discover_remote_head_txid_with_store(store, prefix) {
+            Ok(head_txid) if head_txid >= target_txid => {
                 // Stash manifest + ltx listing for zero-RTT open by the handler.
-                let _ = litebucket_vfs::s3_prefix_exists_and_prefetch(
-                    store.as_ref(),
-                    &bucket,
-                    prefix,
-                );
-                return;
+                let _ = litebucket_vfs::s3_prefix_exists_and_prefetch(store, bucket, prefix);
+                return polls;
             }
             Ok(_) => {}
-            Err(_) => return,
+            Err(_) => return polls,
+        }
+        if attempt + 1 >= BACKOFF_MS.len() {
+            return polls;
         }
         let now = std::time::Instant::now();
         if now >= deadline {
-            return;
+            return polls;
         }
-        let sleep_for = (deadline - now).min(std::time::Duration::from_millis(25));
+        let sleep_for = (deadline - now).min(std::time::Duration::from_millis(delay_ms));
         std::thread::sleep(sleep_for);
     }
+    polls
+}
+
+fn wait_cold_standby_for_txid(prefix: &str, target_txid: u64, max_wait_ms: u64) {
+    let Ok(s3_cfg) = S3Config::from_env() else {
+        return;
+    };
+    let bucket = s3_cfg.bucket.clone();
+    let Some(client) = cached_cold_standby_s3_client(&s3_cfg) else {
+        return;
+    };
+    let _ = wait_cold_standby_for_txid_with_store(
+        client.as_ref(),
+        &bucket,
+        prefix,
+        target_txid,
+        max_wait_ms,
+    );
+}
+
+fn prefixes_match_exact(active_prefix: Option<&str>, cookie_prefix: Option<&str>) -> bool {
+    let norm_active = active_prefix
+        .map(|p| p.trim_matches('/'))
+        .filter(|p| !p.is_empty());
+    let norm_cookie = cookie_prefix
+        .map(|p| p.trim_matches('/'))
+        .filter(|p| !p.is_empty());
+    norm_active == norm_cookie
 }
 
 async fn maybe_catch_up_from_txid_cookie(
@@ -904,23 +1343,18 @@ async fn maybe_catch_up_from_txid_cookie(
     let Some(raw_cookie) = cookie_header else {
         return;
     };
-    let secret = forward_loop_token();
-    if secret.is_none() && is_strict_production_env() {
-        // Fail closed in production/staging: never trust unsigned `_lb_txid` cookies
-        // (prevents forged high-txid S3 catch-up polling DoS).
+    let key = txid_cookie_key();
+    if key.is_none() && !allow_unsigned_cluster_tokens() {
+        // Fail closed unless an explicit dev/test opt-in is configured.
         return;
     }
-    let Some((target_txid, cookie_prefix)) = parse_txid_cookie(raw_cookie, secret.as_deref()) else {
+    let Some((target_txid, cookie_prefix)) = parse_txid_cookie(raw_cookie, key.as_deref()) else {
         return;
     };
-    if let (Some(req_p), Some(c_p)) = (active_prefix, cookie_prefix.as_deref())
-        && req_p.trim_matches('/') != c_p.trim_matches('/')
-    {
+    if !prefixes_match_exact(active_prefix, cookie_prefix.as_deref()) {
         return;
     }
-    let lookup_prefix: Option<String> = active_prefix
-        .map(|s| s.to_string())
-        .or(cookie_prefix);
+    let lookup_prefix: Option<String> = active_prefix.map(|s| s.to_string()).or(cookie_prefix);
     // ~50 ns RAM fast path: skip spawn_blocking & S3 entirely when already caught up!
     match effective_txid_for_prefix(lookup_prefix.as_deref()) {
         Some(eff) if eff >= target_txid => {}
@@ -934,9 +1368,16 @@ async fn maybe_catch_up_from_txid_cookie(
             // Cold standby: DB is not open locally yet — wait briefly for Primary's batched flush
             // to land in S3 so the handler's cold open observes at least `target_txid`.
             let cold_prefix = lookup_prefix
-                .or_else(|| is_cloud_mode().then(|| default_prefix(None)));
+                .or_else(|| is_cloud_mode().then(|| default_prefix(None)))
+                .filter(|p| is_safe_cookie_prefix(p.trim_matches('/')));
             if let Some(p) = cold_prefix {
+                let sem = COLD_STANDBY_SEMAPHORE
+                    .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_COLD_STANDBY_WAITS)));
+                let Ok(permit) = Arc::clone(sem).try_acquire_owned() else {
+                    return;
+                };
                 let _ = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
                     wait_cold_standby_for_txid(&p, target_txid, 500);
                 })
                 .await;
@@ -965,10 +1406,9 @@ fn is_valid_forwarded_header(val: Option<&str>) -> bool {
     };
     match forward_loop_token() {
         Some(expected) => ct_eq_str(v.trim(), &expected),
-        // Fail closed in production/staging so external clients cannot spoof
-        // `X-LiteBucket-Forwarded: 1` when no cluster secret is configured.
-        None if is_strict_production_env() => false,
-        None => v.trim() == "1",
+        // Fail closed whenever no cluster secret is configured unless explicit dev/test opt-in.
+        None if allow_unsigned_cluster_tokens() => v.trim() == "1",
+        None => false,
     }
 }
 
@@ -1016,8 +1456,9 @@ async fn try_forward_to_write_owner(
     use laravel::axum::response::IntoResponse;
     use laravel::http::{HeaderValue, StatusCode};
 
-    let base_url = match validate_peer_base_url(owner_base_url) {
-        Ok(u) => u,
+    let (base_url, allow_loopback) = match validate_peer_base_url_inner(owner_base_url, cfg!(test))
+    {
+        Ok(v) => v,
         Err(_) => {
             return Ok((
                 (
@@ -1029,6 +1470,32 @@ async fn try_forward_to_write_owner(
             ));
         }
     };
+
+    let Some(peer_host) = base_url.host_str() else {
+        return Ok((
+            (
+                StatusCode::BAD_GATEWAY,
+                "litebucket write-forwarding rejected invalid peer address",
+            )
+                .into_response(),
+            None,
+        ));
+    };
+    let peer_port = base_url.port_or_known_default().unwrap_or(80);
+    let validated_addrs =
+        match resolve_and_validate_peer_addrs(peer_host, peer_port, allow_loopback).await {
+            Ok(addrs) => addrs,
+            Err(_) => {
+                return Ok((
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        "litebucket write-forwarding rejected invalid peer address",
+                    )
+                        .into_response(),
+                    None,
+                ));
+            }
+        };
 
     let (parts, body) = req.into_parts();
     let path_and_query = parts
@@ -1079,7 +1546,30 @@ async fn try_forward_to_write_owner(
         Err(_) => return Ok((StatusCode::METHOD_NOT_ALLOWED.into_response(), None)),
     };
 
-    let mut out = forward_http_client().request(method, target_url);
+    let bare_host = peer_host.trim_start_matches('[').trim_end_matches(']');
+    let pinned_client;
+    let client_ref: &reqwest::Client = if bare_host.parse::<std::net::IpAddr>().is_ok() {
+        forward_http_client()
+    } else {
+        match pinned_forward_http_client(bare_host, &validated_addrs) {
+            Ok(c) => {
+                pinned_client = c;
+                &pinned_client
+            }
+            Err(_) => {
+                return Ok((
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        "litebucket write-forwarding to primary failed",
+                    )
+                        .into_response(),
+                    None,
+                ));
+            }
+        }
+    };
+
+    let mut out = client_ref.request(method, target_url);
     let has_host_header = parts.headers.contains_key(laravel::http::header::HOST);
     for (k, v) in &parts.headers {
         let name = k.as_str();
@@ -2482,6 +2972,34 @@ pub struct SqliteStatus {
     pub tenant_key_id: Option<String>,
 }
 
+fn parse_status_lease_json(body: &[u8]) -> Option<serde_json::Value> {
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(body)
+        && let Some(obj) = val.as_object()
+        && let Some(owner) = obj.get("owner").and_then(|v| v.as_str())
+        && let Some(epoch) = obj.get("epoch").and_then(|v| v.as_u64())
+        && let Some(expires_at_ms) = obj.get("expires_at_ms").and_then(|v| v.as_i64())
+    {
+        let yield_to = obj
+            .get("yield_to")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let owner_addr = obj
+            .get("owner_addr")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        return Some(serde_json::json!({
+            "owner": owner,
+            "epoch": epoch,
+            "expires_at_ms": expires_at_ms,
+            "yield_to": yield_to,
+            "owner_addr": owner_addr,
+        }));
+    }
+    serde_json::from_slice::<litebucket_cas::LeaseRecord>(body)
+        .ok()
+        .and_then(|rec| serde_json::to_value(rec).ok())
+}
+
 #[laravel::console::command]
 impl SqliteStatus {
     async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
@@ -2494,8 +3012,10 @@ impl SqliteStatus {
             .unwrap_or_else(|| format!("{}/write_lock.json", prefix.trim_end_matches('/')));
 
         let s3 = S3Client::new(s3_cfg.clone()).map_err(|e| laravel::Error::msg(e.to_string()))?;
-        let lease = FencedLease::new(s3, lease_key, 2500);
-        let lease_snap = lease.read().await.ok().flatten().map(|s| s.record);
+        let lease_snap = match s3.get_object(&lease_key).await {
+            Ok(obj) => parse_status_lease_json(&obj.body),
+            Err(_) => None,
+        };
 
         let vfs_stats = tokio::task::spawn_blocking(move || {
             let mut opts = S3VfsOptions::new(&prefix);
@@ -3107,6 +3627,44 @@ mod tests {
     async fn write_forwarding_middleware_routes_writes_to_primary_and_hides_internal_url() {
         use laravel::axum::{Router, routing::{get, post}};
 
+        let _env_lock = env_test_mutex().lock().await;
+        const KEYS: &[&str] = &[
+            "APP_ENV",
+            "LITEBUCKET_DEV_DEFAULTS",
+            "LITEBUCKET_FORWARD_SECRET",
+            "APP_KEY",
+            "LITEBUCKET_ENCRYPTION_KEY",
+            "LITEBUCKET_SECRET_ACCESS_KEY",
+            "S3_SECRET_ACCESS_KEY",
+            "LITESTREAM_SECRET_ACCESS_KEY",
+            "FILESYSTEM_SECRET_ACCESS_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+            "LITEBUCKET_ALLOWED_PEERS",
+        ];
+        struct Restore(Vec<(&'static str, Option<String>)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (k, v) in &self.0 {
+                    unsafe {
+                        match v {
+                            Some(val) => std::env::set_var(k, val),
+                            None => std::env::remove_var(k),
+                        }
+                    }
+                }
+            }
+        }
+        let saved: Vec<_> = KEYS.iter().map(|&k| (k, std::env::var(k).ok())).collect();
+        let _guard = Restore(saved);
+        for &k in KEYS {
+            unsafe {
+                std::env::remove_var(k);
+            }
+        }
+        unsafe {
+            std::env::set_var("APP_ENV", "testing");
+        }
+
         let primary_app = Router::new().route(
             "/posts",
             post(|headers: laravel::http::HeaderMap, body: String| async move {
@@ -3602,25 +4160,38 @@ mod tests {
 
     #[test]
     fn security_hmac_sha256_and_ssrf_bypasses_blocked() {
-        // Verify txid_cookie_sig uses real cryptographic HMAC-SHA256 (32 hex chars = 128-bit tag),
-        // matching litebucket_cas::sigv4::hmac_sha256_hex deterministically.
-        let sig = txid_cookie_sig("my-secret", 42, Some("tenants/acme/main"));
+        let _env_lock = env_test_mutex().blocking_lock();
+        // Verify txid_cookie_sig uses real cryptographic HMAC-SHA256 (32 hex chars = 128-bit tag)
+        // with server-side expiry `exp`, matching litebucket_cas::sigv4::hmac_sha256_hex deterministically.
+        let sig = txid_cookie_sig("my-secret", 42, 1_700_000_015, Some("tenants/acme/main"));
         let expected = litebucket_cas::sigv4::hmac_sha256_hex(
             b"my-secret",
-            b"lb-txid-v1:42@tenants/acme/main",
+            b"lb-txid-v2:42:1700000015@tenants/acme/main",
         );
         assert_eq!(sig, &expected[..32]);
 
-        // Verify SSRF bypass vectors are all rejected
+        // Verify SSRF bypass vectors are all rejected (including 0.0.0.0/8, loopback, NAT64, SIIT)
         for bad in [
             "http://[::ffff:169.254.169.254]",
             "http://[::ffff:100.100.100.200]",
             "http://[::ffff:0.0.0.0]",
+            "http://[::ffff:10.0.1.10]",
+            "http://[::ffff:0:10.0.1.10]",
+            "http://[64:ff9b::169.254.169.254]",
+            "http://[64:ff9b::a9fe:a9fe]",
             "http://0.0.0.0:8080",
+            "http://0.0.0.1:8080",
+            "http://127.0.0.1:8080",
+            "http://127.0.0.2:8080",
+            "http://[::1]:8080",
+            "http://localhost:8080",
+            "http://sub.localhost:8080",
             "http://[::]:8080",
             "http://[fd00:0ec2::254]",
             "http://[fd00:ec2:0:0:0:0:0:254]",
             "http://[fe80::1]:8080",
+            "http://224.0.0.1:8080",
+            "http://[ff02::1]:8080",
             "http://metadata.goog",
             "http://2852039166",
             "http://0xa9fea9fe",
@@ -3629,11 +4200,11 @@ mod tests {
             "http://user:pass@10.0.1.10:8080",
         ] {
             assert!(
-                validate_peer_base_url(bad).is_err(),
+                validate_peer_base_url_inner(bad, false).is_err(),
                 "expected SSRF URL to be rejected: {bad}"
             );
         }
-        assert!(validate_peer_base_url("http://10.0.1.10:8080").is_ok());
+        assert!(validate_peer_base_url_inner("http://10.0.1.10:8080", false).is_ok());
 
         // Verify exact prefix extraction avoids tenant slug `main` colliding with `tenants/victim/main`
         #[cfg(feature = "tenanted")]
@@ -3859,6 +4430,7 @@ mod tests {
 
     #[test]
     fn secure_cookie_handles_rfc7239_quoted_proto_and_explicit_false_and_secret_parity() {
+        let _env_lock = env_test_mutex().blocking_lock();
         const KEYS: &[&str] = &[
             "SESSION_SECURE_COOKIE",
             "APP_URL",
@@ -3933,6 +4505,7 @@ mod tests {
     #[tokio::test]
     async fn forward_to_write_owner_preserves_http2_authority_host_and_trims_owner_url() {
         use laravel::axum::{Router, routing::post};
+        let _env_lock = env_test_mutex().lock().await;
 
         let primary_app = Router::new().route(
             "/items",
@@ -3968,5 +4541,326 @@ mod tests {
         assert_eq!(std::str::from_utf8(&bytes).unwrap(), "host=acme.example.com");
 
         primary_task.abort();
+    }
+
+    fn env_test_mutex() -> &'static tokio::sync::Mutex<()> {
+        static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
+    #[tokio::test]
+    async fn audit_high1_dns_resolution_loopback_policy_and_pinning() {
+        let _env_lock = env_test_mutex().lock().await;
+        const KEYS: &[&str] = &["LITEBUCKET_ALLOWED_PEERS", "LITEBUCKET_DEV_DEFAULTS"];
+        struct Restore(Vec<(&'static str, Option<String>)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (k, v) in &self.0 {
+                    unsafe {
+                        match v {
+                            Some(val) => std::env::set_var(k, val),
+                            None => std::env::remove_var(k),
+                        }
+                    }
+                }
+            }
+        }
+        let saved: Vec<_> = KEYS.iter().map(|&k| (k, std::env::var(k).ok())).collect();
+        let _guard = Restore(saved);
+        for &k in KEYS {
+            unsafe {
+                std::env::remove_var(k);
+            }
+        }
+
+        // Loopback blocked by default (when not in test-only bypass)
+        assert!(validate_peer_base_url_inner("http://127.0.0.1:8080", false).is_err());
+        assert!(validate_peer_base_url_inner("http://[::1]:8080", false).is_err());
+        assert!(resolve_and_validate_peer_addrs("localhost", 8080, false).await.is_err());
+
+        // Loopback allowed when explicitly listed in LITEBUCKET_ALLOWED_PEERS
+        unsafe {
+            std::env::set_var("LITEBUCKET_ALLOWED_PEERS", "127.0.0.1:8080,[::1]:8080");
+        }
+        let (_, allow_lb) = validate_peer_base_url_inner("http://127.0.0.1:8080", false).unwrap();
+        assert!(allow_lb);
+        assert!(validate_peer_base_url_inner("http://[::1]:8080", false).is_ok());
+        // Even with allowlist, IMDS / NAT64 / SIIT / 0.0.0.0/8 remain blocked!
+        unsafe {
+            std::env::set_var(
+                "LITEBUCKET_ALLOWED_PEERS",
+                "169.254.169.254,0.0.0.1,[64:ff9b::a9fe:a9fe]",
+            );
+        }
+        assert!(validate_peer_base_url_inner("http://169.254.169.254", false).is_err());
+        assert!(validate_peer_base_url_inner("http://0.0.0.1", false).is_err());
+        assert!(validate_peer_base_url_inner("http://[64:ff9b::a9fe:a9fe]", false).is_err());
+
+        // Loopback allowed when LITEBUCKET_DEV_DEFAULTS=1
+        unsafe {
+            std::env::remove_var("LITEBUCKET_ALLOWED_PEERS");
+            std::env::set_var("LITEBUCKET_DEV_DEFAULTS", "1");
+        }
+        assert!(validate_peer_base_url_inner("http://127.0.0.1:8080", false).is_ok());
+        let resolved = resolve_and_validate_peer_addrs("localhost", 8080, true)
+            .await
+            .expect("localhost should resolve when allow_loopback=true");
+        assert!(!resolved.is_empty());
+        assert!(pinned_forward_http_client("localhost", &resolved).is_ok());
+    }
+
+    #[test]
+    fn audit_high2_key_separation_expiry_exact_prefix_safe_prefix_and_fail_closed() {
+        let _env_lock = env_test_mutex().blocking_lock();
+        const KEYS: &[&str] = &[
+            "APP_ENV",
+            "LITEBUCKET_DEV_DEFAULTS",
+            "LITEBUCKET_FORWARD_SECRET",
+            "APP_KEY",
+            "LITEBUCKET_ENCRYPTION_KEY",
+            "LITEBUCKET_SECRET_ACCESS_KEY",
+            "S3_SECRET_ACCESS_KEY",
+            "LITESTREAM_SECRET_ACCESS_KEY",
+            "FILESYSTEM_SECRET_ACCESS_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+        ];
+        struct Restore(Vec<(&'static str, Option<String>)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (k, v) in &self.0 {
+                    unsafe {
+                        match v {
+                            Some(val) => std::env::set_var(k, val),
+                            None => std::env::remove_var(k),
+                        }
+                    }
+                }
+            }
+        }
+        let saved: Vec<_> = KEYS.iter().map(|&k| (k, std::env::var(k).ok())).collect();
+        let _guard = Restore(saved);
+        for &k in KEYS {
+            unsafe {
+                std::env::remove_var(k);
+            }
+        }
+
+        // 1. Fail-closed when secret is missing and APP_ENV is unset or custom ("live")
+        assert!(!allow_unsigned_cluster_tokens());
+        assert!(!is_valid_forwarded_header(Some("1")));
+
+        unsafe {
+            std::env::set_var("APP_ENV", "live");
+        }
+        assert!(!allow_unsigned_cluster_tokens());
+        assert!(!is_valid_forwarded_header(Some("1")));
+
+        unsafe {
+            std::env::set_var("APP_ENV", "local");
+        }
+        assert!(allow_unsigned_cluster_tokens());
+        assert!(is_valid_forwarded_header(Some("1")));
+
+        unsafe {
+            std::env::set_var("APP_ENV", "live");
+            std::env::set_var("LITEBUCKET_DEV_DEFAULTS", "1");
+        }
+        assert!(allow_unsigned_cluster_tokens());
+
+        // 2. Domain-separated keys: wire header token MUST NOT equal cookie signing key
+        unsafe {
+            std::env::remove_var("LITEBUCKET_DEV_DEFAULTS");
+            std::env::set_var("LITEBUCKET_FORWARD_SECRET", "cluster-root-secret");
+        }
+        let fwd_tok = forward_loop_token().unwrap();
+        let cookie_key = txid_cookie_key().unwrap();
+        assert_ne!(fwd_tok, cookie_key);
+        assert_ne!(fwd_tok, &cookie_key[..32]);
+        assert!(is_valid_forwarded_header(Some(&fwd_tok)));
+        assert!(!is_valid_forwarded_header(Some(&cookie_key)));
+
+        // Signing a cookie with the leaked wire token MUST fail verification against cookie_key
+        let forged_with_wire_tok = build_txid_set_cookie_at(55, Some("tenants/a/main"), Some(&fwd_tok), false, 1_700_000_000);
+        let forged_pair = forged_with_wire_tok.split(';').next().unwrap();
+        assert_eq!(parse_txid_cookie_at(forged_pair, Some(&cookie_key), 1_700_000_001), None);
+
+        // 3. Server-side expiry enforcement
+        let valid_cookie = build_txid_set_cookie_at(77, Some("tenants/a/main"), Some(&cookie_key), false, 1_700_000_000);
+        let valid_pair = valid_cookie.split(';').next().unwrap();
+        assert_eq!(
+            parse_txid_cookie_at(valid_pair, Some(&cookie_key), 1_700_000_015),
+            Some((77, Some("tenants/a/main".to_string())))
+        );
+        assert_eq!(
+            parse_txid_cookie_at(valid_pair, Some(&cookie_key), 1_700_000_016),
+            None,
+            "expired _lb_txid cookie must be rejected server-side"
+        );
+
+        // 4. Exact prefix matching (rejects Some/None mismatches!)
+        assert!(prefixes_match_exact(None, None));
+        assert!(prefixes_match_exact(Some("tenants/a/main"), Some("tenants/a/main")));
+        assert!(!prefixes_match_exact(Some("tenants/a/main"), None));
+        assert!(!prefixes_match_exact(None, Some("tenants/a/main")));
+        assert!(!prefixes_match_exact(Some("tenants/a/main"), Some("tenants/b/main")));
+
+        // 5. Reject `.` and `..` path segments in cookie prefix
+        for bad_pfx in [".", "..", "tenants/./main", "tenants/../main", "a//b", ""] {
+            assert!(!is_safe_cookie_prefix(bad_pfx), "prefix should be rejected: {bad_pfx:?}");
+        }
+        assert!(is_safe_cookie_prefix("tenants/acme_1/main"));
+    }
+
+    #[test]
+    fn audit_high2_cold_standby_is_o1_and_bounded_polls() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingMockStore {
+            manifest_body: Vec<u8>,
+            ltx_keys: Vec<String>,
+            get_calls: AtomicUsize,
+            range_calls: AtomicUsize,
+            list_calls: AtomicUsize,
+        }
+
+        impl BlockingObjectStore for CountingMockStore {
+            fn ensure_bucket(&self) -> Result<(), litebucket_cas::S3Error> {
+                Ok(())
+            }
+            fn get_object(&self, key: &str) -> Result<litebucket_cas::ObjectData, litebucket_cas::S3Error> {
+                self.get_calls.fetch_add(1, Ordering::Relaxed);
+                if key.ends_with("manifest.json") {
+                    Ok(litebucket_cas::ObjectData {
+                        body: self.manifest_body.clone().into(),
+                        etag: "\"m1\"".to_string(),
+                    })
+                } else {
+                    Err(litebucket_cas::S3Error::NotFound(key.to_string()))
+                }
+            }
+            fn get_range(
+                &self,
+                _key: &str,
+                _start: u64,
+                _end_inclusive: u64,
+            ) -> Result<laravel::storage::Bytes, litebucket_cas::S3Error> {
+                self.range_calls.fetch_add(1, Ordering::Relaxed);
+                Err(litebucket_cas::S3Error::NotFound("unexpected range get".into()))
+            }
+            fn list_prefix(&self, prefix: &str) -> Result<Vec<litebucket_cas::ListedObject>, litebucket_cas::S3Error> {
+                self.list_prefix_after(prefix, None)
+            }
+            fn list_prefix_after(
+                &self,
+                _prefix: &str,
+                start_after: Option<&str>,
+            ) -> Result<Vec<litebucket_cas::ListedObject>, litebucket_cas::S3Error> {
+                self.list_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(self
+                    .ltx_keys
+                    .iter()
+                    .filter(|k| start_after.is_none_or(|sa| k.as_str() > sa))
+                    .map(|k| litebucket_cas::ListedObject {
+                        key: k.clone(),
+                        size: 4096,
+                        etag: "\"e\"".into(),
+                    })
+                    .collect())
+            }
+            fn put_object(&self, _key: &str, _body: Vec<u8>) -> Result<String, litebucket_cas::S3Error> {
+                Ok("\"e\"".into())
+            }
+            fn put_if_none_match(&self, _key: &str, _body: Vec<u8>) -> Result<String, litebucket_cas::S3Error> {
+                Ok("\"e\"".into())
+            }
+            fn put_if_match(&self, _key: &str, _body: Vec<u8>, _etag: &str) -> Result<String, litebucket_cas::S3Error> {
+                Ok("\"e\"".into())
+            }
+            fn delete_object(&self, _key: &str) -> Result<(), litebucket_cas::S3Error> {
+                Ok(())
+            }
+            fn copy_object(&self, _src_key: &str, _dst_key: &str) -> Result<String, litebucket_cas::S3Error> {
+                Ok("\"e\"".into())
+            }
+            fn metrics_snapshot(&self) -> litebucket_cas::S3MetricsSnapshot {
+                litebucket_cas::S3MetricsSnapshot {
+                    bytes_downloaded: 0,
+                    bytes_uploaded: 0,
+                    get_requests: 0,
+                    range_requests: 0,
+                    put_requests: 0,
+                    delete_requests: 0,
+                    retries: 0,
+                    precondition_failures: 0,
+                }
+            }
+            fn reset_metrics(&self) {}
+        }
+
+        // Simulate 100 retained PITR frames with snapshot at txid=95 and tail up to txid=100
+        let manifest = serde_json::json!({
+            "version": 2,
+            "snapshot_txid": 95,
+            "page_size": 4096,
+            "commit_pages": 10,
+            "chunks": []
+        });
+        let ltx_keys: Vec<String> = (1..=100u64)
+            .map(|t| format!("app/main/ltx/{t:016x}.ltx"))
+            .collect();
+        let store = CountingMockStore {
+            manifest_body: serde_json::to_vec(&manifest).unwrap(),
+            ltx_keys,
+            get_calls: AtomicUsize::new(0),
+            range_calls: AtomicUsize::new(0),
+            list_calls: AtomicUsize::new(0),
+        };
+
+        let head = discover_remote_head_txid_with_store(&store, "app/main").unwrap();
+        assert_eq!(head, 100);
+        assert_eq!(store.get_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(store.list_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(store.range_calls.load(Ordering::Relaxed), 0, "must perform ZERO Range GETs");
+
+        // Waiting for a future txid=999 must cap at max 3 polls (not 20!)
+        let polls = wait_cold_standby_for_txid_with_store(&store, "bkt", "app/main", 999, 1000);
+        assert_eq!(polls, 3);
+        assert_eq!(store.range_calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn audit_low3_status_lease_deserializes_write_lock_and_falls_back_to_lease_record() {
+        let write_lock_json = serde_json::json!({
+            "owner": "node-abc",
+            "epoch": 7,
+            "expires_at_ms": 1_700_000_500_000i64,
+            "yield_to": "node-def",
+            "owner_addr": "http://10.0.1.5:8080"
+        });
+        let parsed = parse_status_lease_json(write_lock_json.to_string().as_bytes())
+            .expect("WriteLockRecord JSON should parse");
+        assert_eq!(parsed["owner"], "node-abc");
+        assert_eq!(parsed["epoch"], 7);
+        assert_eq!(parsed["expires_at_ms"], 1_700_000_500_000i64);
+        assert_eq!(parsed["yield_to"], "node-def");
+        assert_eq!(parsed["owner_addr"], "http://10.0.1.5:8080");
+
+        let lease_record = litebucket_cas::LeaseRecord {
+            holder_id: "proxy-1".into(),
+            epoch: 3,
+            state: litebucket_cas::LeaseState::Active,
+            expires_at_ms: 1_700_000_900_000,
+            updated_at_ms: 1_700_000_800_000,
+            yield_requested_by: None,
+            final_txid: None,
+        };
+        let lease_bytes = serde_json::to_vec(&lease_record).unwrap();
+        let parsed_fallback = parse_status_lease_json(&lease_bytes)
+            .expect("LeaseRecord fallback JSON should parse");
+        assert_eq!(parsed_fallback["holder_id"], "proxy-1");
+        assert_eq!(parsed_fallback["epoch"], 3);
+
+        assert!(parse_status_lease_json(b"not json").is_none());
+        assert!(parse_status_lease_json(b"{}").is_none());
     }
 }

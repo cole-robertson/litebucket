@@ -54,6 +54,7 @@ port_a = free_port
 port_b = free_port
 url_a = "http://127.0.0.1:#{port_a}"
 url_b = "http://127.0.0.1:#{port_b}"
+ENV["LITEBUCKET_ALLOWED_PEERS"] ||= "#{url_a},#{url_b}"
 
 WORKER_CODE = <<~RUBY
   require "json"

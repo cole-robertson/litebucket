@@ -13,7 +13,9 @@ use litebucket_cas::{BlockingObjectStore, BlockingS3Client, S3Config, S3Error};
 use serde::Serialize;
 
 use crate::crypto::EncryptionKey;
-use crate::ltx::{LTX_FLAG_INCREMENTAL, encode_chunk_commit_ltx, encode_ltx_with_key};
+use crate::ltx::{
+    LTX_FLAG_INCREMENTAL, LTX_HEADER_SIZE, LtxHeader, encode_chunk_commit_ltx, encode_ltx_with_key,
+};
 use crate::page_index::DEFAULT_SNAPSHOT_CHUNK_PAGES;
 use crate::vfs::{
     S3SqliteDb, S3VfsOptions, SnapshotManifest, VfsError, VfsStats, fetch_ltx_headers_batch_pub,
@@ -164,12 +166,49 @@ pub fn parse_pitr_timestamp(spec: &str, now_ms: i64) -> Result<i64, String> {
     ))
 }
 
-fn prefix_slash(prefix: &str) -> String {
-    let p = prefix.trim_matches('/');
-    if p.is_empty() {
-        String::new()
+pub(crate) fn canonical_prefix_slash(prefix: &str, allow_empty: bool) -> Result<String, VfsError> {
+    let norm = S3Config::validate_and_normalize_prefix(prefix).map_err(VfsError::S3)?;
+    let clean = norm.trim_matches('/');
+    if clean.is_empty() {
+        if !allow_empty {
+            return Err(VfsError::S3(S3Error::Config(format!(
+                "refusing empty or root prefix {prefix:?}"
+            ))));
+        }
+        Ok(String::new())
     } else {
-        format!("{p}/")
+        Ok(format!("{clean}/"))
+    }
+}
+
+/// CAS-advance `{ps}write_lock.json` epoch with an expired fence sentinel (`"__ops_fence__"`)
+/// instead of deleting `write_lock.json` out-of-band so stale lease holders observe the epoch
+/// change immediately while allowing new legitimate writers to claim at `epoch + 2`.
+fn fence_write_lock_epoch(store: &Arc<dyn BlockingObjectStore>, ps: &str) {
+    let lock_key = format!("{ps}write_lock.json");
+    for _ in 0..4 {
+        match store.get_object(&lock_key) {
+            Ok(obj) => {
+                let cur_epoch = serde_json::from_slice::<serde_json::Value>(&obj.body)
+                    .ok()
+                    .and_then(|v| v.get("epoch").and_then(|e| e.as_u64()))
+                    .unwrap_or(0);
+                let fenced = serde_json::json!({
+                    "owner": "__ops_fence__",
+                    "epoch": cur_epoch.saturating_add(1),
+                    "expires_at_ms": 0i64,
+                    "yield_to": serde_json::Value::Null,
+                    "owner_addr": serde_json::Value::Null,
+                });
+                let body = serde_json::to_vec(&fenced).unwrap_or_default();
+                match store.put_if_match(&lock_key, body, &obj.etag) {
+                    Ok(_) => return,
+                    Err(S3Error::PreconditionFailed(_)) => continue,
+                    Err(_) => return,
+                }
+            }
+            Err(_) => return,
+        }
     }
 }
 
@@ -180,7 +219,7 @@ pub(crate) fn discover_remote_head_with_store(
     store: &Arc<dyn BlockingObjectStore>,
     prefix: &str,
 ) -> Result<Option<(u64, u32)>, VfsError> {
-    let ps = prefix_slash(prefix);
+    let ps = canonical_prefix_slash(prefix, true)?;
     let mut head: Option<(u64, u32)> = None;
     let mut start_after: Option<String> = None;
     match store.get_object(&format!("{ps}manifest.json")) {
@@ -222,7 +261,7 @@ pub fn list_ltx_history_with_store(
     store: Arc<dyn BlockingObjectStore>,
     prefix: &str,
 ) -> Result<Vec<LtxFrameInfo>, VfsError> {
-    let ps = prefix_slash(prefix);
+    let ps = canonical_prefix_slash(prefix, true)?;
     let mut by_txid: BTreeMap<u64, LtxFrameInfo> = BTreeMap::new();
     let mut keys: Vec<(u64, bool, String)> = Vec::new();
 
@@ -386,98 +425,136 @@ pub fn clone_sqlite_prefix_with_store_keys(
     dst_encryption_key: Option<EncryptionKey>,
     same_key: bool,
 ) -> Result<CloneReport, VfsError> {
+    let src_ps = canonical_prefix_slash(from_prefix, false)?;
+    let dst_ps = canonical_prefix_slash(to_prefix, false)?;
+    if src_ps == dst_ps {
+        return Err(VfsError::S3(S3Error::Config(format!(
+            "refusing to clone prefix '{from_prefix}' onto itself ('{to_prefix}')"
+        ))));
+    }
     let has_redact = redact_sql.map(|s| !s.trim().is_empty()).unwrap_or(false);
 
     // Zero-download server-side S3 `CopyObject` fast path:
     // When cloning live head without SQL redaction, with identical source & destination keys,
     // and the source has a chunked `manifest.json`, copy immutable chunks + any tail LTX objects
     // directly inside S3/R2 (0 bytes downloaded!).
-    if !has_redact && pin_txid.is_none() && same_key {
-        let src_ps = prefix_slash(from_prefix);
-        let dst_ps = prefix_slash(to_prefix);
-        if let Ok(m_obj) = store.get_object(&format!("{src_ps}manifest.json"))
-            && let Ok(src_manifest) = serde_json::from_slice::<SnapshotManifest>(&m_obj.body)
-            && validate_snapshot_manifest(&src_manifest, &src_ps, src_encryption_key.is_some()).is_ok()
-        {
-            let all_chunks_encrypted = !src_manifest.chunks.is_empty()
-                && src_manifest.chunks.iter().all(|c| c.encrypted);
-            let any_chunk_encrypted = src_manifest.chunks.iter().any(|c| c.encrypted);
-            let uniform_encryption = if src_encryption_key.is_some() {
-                all_chunks_encrypted
-            } else {
-                !any_chunk_encrypted
-            };
-            // Only use server-side CopyObject when source and destination use the same
-            // uniform encryption state (same key) and every chunk is strictly validated inside
-            // `{src_ps}snapshots/`; with CSPRNG per-page nonces, subsequent writes on the clone
-            // never reuse nonces. If encryption state differs, fall back to full decrypt + re-encrypt.
-            if !src_manifest.chunks.is_empty() && uniform_encryption {
-                    let dst_existing = store.list_prefix(&format!("{dst_ps}ltx/"))?;
-                    if !dst_existing.is_empty() {
-                        if !force {
-                            return Err(VfsError::S3(S3Error::Config(format!(
-                                "destination prefix '{to_prefix}' already exists (pass --force to overwrite)"
-                            ))));
-                        }
-                        for sub in ["ltx/", "snapshots/"] {
-                            if let Ok(objs) = store.list_prefix(&format!("{dst_ps}{sub}")) {
-                                for o in objs {
-                                    let _ = store.delete_object(&o.key);
-                                }
-                            }
-                        }
-                        let _ = store.delete_object(&format!("{dst_ps}manifest.json"));
-                        let _ = store.delete_object(&format!("{dst_ps}write_lock.json"));
-                    }
-
-                    // Copy all immutable snapshot chunks server-side inside S3/R2!
-                    let mut new_chunks = Vec::with_capacity(src_manifest.chunks.len());
-                    for c in &src_manifest.chunks {
-                        let fname = c.key.rsplit('/').next().unwrap_or("chunk.ltx");
-                        let dst_chunk_key = format!("{dst_ps}snapshots/{fname}");
-                        store.copy_object(&c.key, &dst_chunk_key)?;
-                        let mut nc = c.clone();
-                        nc.key = dst_chunk_key;
-                        new_chunks.push(nc);
-                    }
-                    // Copy the snapshot watermark LTX + any uncompacted tail LTX frames server-side!
-                    let mut head_txid = src_manifest.snapshot_txid;
-                    let src_ltx = store.list_prefix(&format!("{src_ps}ltx/"))?;
-                    for obj in src_ltx {
-                        if let Some(t) = parse_txid_from_key_pub(&obj.key)
-                            && t >= src_manifest.snapshot_txid {
-                                let fname = obj.key.rsplit('/').next().unwrap_or("frame.ltx");
-                                let dst_ltx_key = format!("{dst_ps}ltx/{fname}");
-                                store.copy_object(&obj.key, &dst_ltx_key)?;
-                                if t > head_txid {
-                                    head_txid = t;
-                                }
-                            }
-                    }
-                    let mut dst_manifest = src_manifest.clone();
-                    dst_manifest.snapshot_key = new_chunks
-                        .first()
-                        .map(|c| c.key.clone())
-                        .unwrap_or_default();
-                    dst_manifest.chunks = new_chunks;
-                    let manifest_bytes = serde_json::to_vec(&dst_manifest).unwrap();
-                    let uploaded = manifest_bytes.len();
-                    store.put_object(&format!("{dst_ps}manifest.json"), manifest_bytes)?;
-
-                    return Ok(CloneReport {
-                        source_prefix: from_prefix.to_string(),
-                        dest_prefix: to_prefix.to_string(),
-                        source_txid: head_txid,
-                        source_timestamp_iso: Some(format_ts_iso(src_manifest.updated_at_ms)),
-                        redacted: false,
-                        zero_copy: true,
-                        commit_pages: src_manifest.commit_pages,
-                        bytes_uploaded: uploaded,
-                        dest_txid: head_txid,
-                        integrity_check: "ok".into(),
-                    });
+    if !has_redact && pin_txid.is_none() && same_key
+        && let Ok(m_obj) = store.get_object(&format!("{src_ps}manifest.json"))
+        && let Ok(src_manifest) = serde_json::from_slice::<SnapshotManifest>(&m_obj.body)
+        && validate_snapshot_manifest(&src_manifest, &src_ps, src_encryption_key.is_some()).is_ok()
+    {
+        let all_chunks_encrypted = !src_manifest.chunks.is_empty()
+            && src_manifest.chunks.iter().all(|c| c.encrypted);
+        let any_chunk_encrypted = src_manifest.chunks.iter().any(|c| c.encrypted);
+        let uniform_encryption = if src_encryption_key.is_some() {
+            all_chunks_encrypted
+        } else {
+            !any_chunk_encrypted
+        };
+        // Inspect all tail LTX frames BEFORE touching the destination: if ANY tail frame is
+        // `LTX_FLAG_CHUNK_COMMIT` (which embeds `{src_ps}snapshots/...` paths inside its payload)
+        // or has mismatched encryption flags, fall back cleanly to the streaming clone path!
+        let mut tail_objs: Vec<(u64, String)> = Vec::new();
+        let mut tail_compatible = !src_manifest.chunks.is_empty() && uniform_encryption;
+        if tail_compatible {
+            let src_ltx = store.list_prefix(&format!("{src_ps}ltx/"))?;
+            for obj in src_ltx {
+                if let Some(t) = parse_txid_from_key_pub(&obj.key)
+                    && t >= src_manifest.snapshot_txid
+                {
+                    tail_objs.push((t, obj.key));
                 }
             }
+            if !tail_objs.is_empty() {
+                for (_, key) in &tail_objs {
+                    match store
+                        .get_range(key, 0, (LTX_HEADER_SIZE - 1) as u64)
+                        .ok()
+                        .and_then(|b| LtxHeader::decode(&b).ok())
+                    {
+                        Some(hdr) => {
+                            if hdr.is_chunk_commit()
+                                || hdr.is_encrypted() != src_encryption_key.is_some()
+                            {
+                                tail_compatible = false;
+                                break;
+                            }
+                        }
+                        None => {
+                            tail_compatible = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        // Only use server-side CopyObject when source and destination use the same
+        // uniform encryption state (same key), no tail frame is a CHUNK_COMMIT, and every
+        // chunk is strictly validated inside `{src_ps}snapshots/`.
+        if tail_compatible {
+            let dst_has_ltx = !store.list_prefix(&format!("{dst_ps}ltx/"))?.is_empty();
+            let dst_has_snaps = !store.list_prefix(&format!("{dst_ps}snapshots/"))?.is_empty();
+            let dst_has_manifest = store.get_object(&format!("{dst_ps}manifest.json")).is_ok();
+            if dst_has_ltx || dst_has_snaps || dst_has_manifest {
+                if !force {
+                    return Err(VfsError::S3(S3Error::Config(format!(
+                        "destination prefix '{to_prefix}' already exists (pass --force to overwrite)"
+                    ))));
+                }
+                for sub in ["ltx/", "snapshots/"] {
+                    if let Ok(objs) = store.list_prefix(&format!("{dst_ps}{sub}")) {
+                        for o in objs {
+                            let _ = store.delete_object(&o.key);
+                        }
+                    }
+                }
+                let _ = store.delete_object(&format!("{dst_ps}manifest.json"));
+                fence_write_lock_epoch(&store, &dst_ps);
+            }
+
+            // Copy all immutable snapshot chunks server-side inside S3/R2!
+            let mut new_chunks = Vec::with_capacity(src_manifest.chunks.len());
+            for c in &src_manifest.chunks {
+                let fname = c.key.rsplit('/').next().unwrap_or("chunk.ltx");
+                let dst_chunk_key = format!("{dst_ps}snapshots/{fname}");
+                store.copy_object(&c.key, &dst_chunk_key)?;
+                let mut nc = c.clone();
+                nc.key = dst_chunk_key;
+                new_chunks.push(nc);
+            }
+            // Copy the snapshot watermark LTX + any uncompacted tail LTX frames server-side!
+            let mut head_txid = src_manifest.snapshot_txid;
+            for (t, key) in tail_objs {
+                let fname = key.rsplit('/').next().unwrap_or("frame.ltx");
+                let dst_ltx_key = format!("{dst_ps}ltx/{fname}");
+                store.copy_object(&key, &dst_ltx_key)?;
+                if t > head_txid {
+                    head_txid = t;
+                }
+            }
+            let mut dst_manifest = src_manifest.clone();
+            dst_manifest.snapshot_key = new_chunks
+                .first()
+                .map(|c| c.key.clone())
+                .unwrap_or_default();
+            dst_manifest.chunks = new_chunks;
+            let manifest_bytes = serde_json::to_vec(&dst_manifest).unwrap();
+            let uploaded = manifest_bytes.len();
+            store.put_object(&format!("{dst_ps}manifest.json"), manifest_bytes)?;
+
+            return Ok(CloneReport {
+                source_prefix: from_prefix.to_string(),
+                dest_prefix: to_prefix.to_string(),
+                source_txid: head_txid,
+                source_timestamp_iso: Some(format_ts_iso(src_manifest.updated_at_ms)),
+                redacted: false,
+                zero_copy: true,
+                commit_pages: src_manifest.commit_pages,
+                bytes_uploaded: uploaded,
+                dest_txid: head_txid,
+                integrity_check: "ok".into(),
+            });
+        }
     }
 
     let tmp_path = std::env::temp_dir().join(format!("litebucket-clone-{}.sqlite3", uuid::Uuid::new_v4()));
@@ -485,6 +562,11 @@ pub fn clone_sqlite_prefix_with_store_keys(
     impl Drop for CloneTmpGuard {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
+            for suffix in ["-wal", "-shm", "-journal"] {
+                let mut sidecar = self.0.as_os_str().to_os_string();
+                sidecar.push(suffix);
+                let _ = std::fs::remove_file(std::path::PathBuf::from(sidecar));
+            }
         }
     }
     let _tmp_guard = CloneTmpGuard(tmp_path.clone());
@@ -578,7 +660,8 @@ pub fn restore_in_place_with_store(
     let next_txid = head_db.current_txid() + 1;
     drop(head_db);
 
-    let key = format!("{}ltx/{next_txid:016x}.ltx", prefix_slash(prefix));
+    let ps = canonical_prefix_slash(prefix, true)?;
+    let key = format!("{ps}ltx/{next_txid:016x}.ltx");
     let (old_commit_pages, uploaded) = if old_db.commit_pages_count() <= DEFAULT_SNAPSHOT_CHUNK_PAGES {
         let (page_size, cp, pages) = old_db.snapshot_all_pages()?;
         drop(old_db);
@@ -611,7 +694,7 @@ pub fn restore_in_place_with_store(
         );
         let len = ltx_bytes.len();
         store.put_if_none_match(&key, ltx_bytes)?;
-        let mkey = format!("{}manifest.json", prefix_slash(prefix));
+        let mkey = format!("{ps}manifest.json");
         // Best-effort monotonic CAS on manifest.json (never overwrite a newer snapshot!)
         for _ in 0..4 {
             match store.get_object(&mkey) {
@@ -635,9 +718,9 @@ pub fn restore_in_place_with_store(
         (manifest.commit_pages, len)
     };
 
-    // Signal any currently-active lease holder to drop its stale lease on its next heartbeat
-    // so it immediately catches up to the newly restored `next_txid`!
-    let _ = store.delete_object(&format!("{}write_lock.json", prefix_slash(prefix)));
+    // CAS-advance write_lock.json epoch so any stale lease holder observes the change
+    // immediately and catches up to the newly restored `next_txid`!
+    fence_write_lock_epoch(&store, &ps);
 
     let source_ts = list_ltx_history_with_store(store, prefix)
         .ok()
@@ -674,7 +757,7 @@ pub fn rekey_prefix_with_store(
         Some(prev) => new_key.clone().with_previous(prev),
         None => new_key.clone(),
     };
-    let ps = prefix_slash(prefix);
+    let ps = canonical_prefix_slash(prefix, true)?;
     let existing_chunk_pages = store
         .get_object(&format!("{ps}manifest.json"))
         .ok()
@@ -709,7 +792,6 @@ pub fn rekey_prefix_with_store(
         manifest.updated_at_ms,
         &manifest_json,
     );
-    let ps = prefix_slash(prefix);
     store.put_if_none_match(&format!("{ps}ltx/{next_txid:016x}.ltx"), ltx_bytes)?;
     let mkey = format!("{ps}manifest.json");
     for _ in 0..4 {
@@ -731,8 +813,9 @@ pub fn rekey_prefix_with_store(
             Err(_) => break,
         }
     }
-    // Signal any active lease holder to drop its stale lease & catch up to the rekeyed txid!
-    let _ = store.delete_object(&format!("{ps}write_lock.json"));
+    // CAS-advance write_lock.json epoch so any stale lease holder observes the change
+    // immediately and catches up to the rekeyed txid!
+    fence_write_lock_epoch(&store, &ps);
 
     Ok(RekeyReport {
         prefix: prefix.to_string(),
@@ -749,7 +832,7 @@ pub fn inspect_prefix_with_store(
     store: Arc<dyn BlockingObjectStore>,
     prefix: &str,
 ) -> Result<InspectReport, VfsError> {
-    let ps = prefix_slash(prefix);
+    let ps = canonical_prefix_slash(prefix, true)?;
     let all_objs = store.list_prefix(&ps)?;
     let total_s3_objects = all_objs.len();
     let total_s3_bytes: u64 = all_objs.iter().map(|o| o.size).sum();
@@ -828,7 +911,7 @@ pub fn poll_cdc_events_with_store(
     prefix: &str,
     after_txid: u64,
 ) -> Result<Vec<CdcCommitEvent>, VfsError> {
-    let ps = prefix_slash(prefix);
+    let ps = canonical_prefix_slash(prefix, true)?;
     let ltx_prefix = format!("{ps}ltx/");
     let start_after = if after_txid > 0 {
         Some(format!("{ltx_prefix}{after_txid:016x}.ltx"))
@@ -973,13 +1056,8 @@ pub fn shred_prefix_with_store(
     store: Arc<dyn BlockingObjectStore>,
     prefix: &str,
 ) -> Result<ShredReport, VfsError> {
+    let ps = canonical_prefix_slash(prefix, false)?;
     crate::vfs::invalidate_prefetched_prefix(prefix);
-    let ps = prefix_slash(prefix);
-    if ps.is_empty() {
-        return Err(VfsError::S3(S3Error::Config(
-            "refusing to shred empty root prefix".into(),
-        )));
-    }
     let objs = store.list_prefix(&ps)?;
     let mut deleted_objects = 0usize;
     let mut deleted_bytes = 0u64;
@@ -1027,5 +1105,170 @@ mod tests {
         );
         assert_eq!(parse_pitr_timestamp("1764700000", now).unwrap(), 1_764_700_000_000);
         assert_eq!(parse_pitr_timestamp("1764700000123", now).unwrap(), 1_764_700_000_123);
+    }
+
+    #[derive(Default)]
+    struct OpsMemStore {
+        objs: parking_lot::RwLock<BTreeMap<String, (Vec<u8>, String)>>,
+        seq: std::sync::atomic::AtomicU64,
+    }
+
+    impl BlockingObjectStore for OpsMemStore {
+        fn ensure_bucket(&self) -> Result<(), S3Error> {
+            Ok(())
+        }
+        fn get_object(&self, key: &str) -> Result<litebucket_cas::ObjectData, S3Error> {
+            let norm = S3Config::validate_and_normalize_key(key)?;
+            let g = self.objs.read();
+            let (b, e) = g.get(&norm).ok_or_else(|| S3Error::NotFound(norm))?;
+            Ok(litebucket_cas::ObjectData {
+                body: bytes::Bytes::copy_from_slice(b),
+                etag: e.clone(),
+            })
+        }
+        fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<bytes::Bytes, S3Error> {
+            let norm = S3Config::validate_and_normalize_key(key)?;
+            let g = self.objs.read();
+            let (b, _) = g.get(&norm).ok_or_else(|| S3Error::NotFound(norm))?;
+            let s = (start as usize).min(b.len());
+            let e = ((end_inclusive as usize) + 1).min(b.len());
+            Ok(bytes::Bytes::copy_from_slice(&b[s..e]))
+        }
+        fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+            let norm = S3Config::validate_and_normalize_key(key)?;
+            let etag = format!("\"e{}\"", self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1);
+            self.objs.write().insert(norm, (body, etag.clone()));
+            Ok(etag)
+        }
+        fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+            let norm = S3Config::validate_and_normalize_key(key)?;
+            let mut g = self.objs.write();
+            if g.contains_key(&norm) {
+                return Err(S3Error::PreconditionFailed(norm));
+            }
+            let etag = format!("\"e{}\"", self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1);
+            g.insert(norm, (body, etag.clone()));
+            Ok(etag)
+        }
+        fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error> {
+            let norm = S3Config::validate_and_normalize_key(key)?;
+            let mut g = self.objs.write();
+            match g.get(&norm) {
+                Some((_, cur)) if cur == etag => {}
+                _ => return Err(S3Error::PreconditionFailed(norm)),
+            }
+            let new_etag = format!("\"e{}\"", self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1);
+            g.insert(norm, (body, new_etag.clone()));
+            Ok(new_etag)
+        }
+        fn delete_object(&self, key: &str) -> Result<(), S3Error> {
+            let norm = S3Config::validate_and_normalize_key(key)?;
+            self.objs.write().remove(&norm);
+            Ok(())
+        }
+        fn list_prefix(&self, prefix: &str) -> Result<Vec<litebucket_cas::ListedObject>, S3Error> {
+            let norm = S3Config::validate_and_normalize_prefix(prefix)?;
+            let g = self.objs.read();
+            Ok(g.iter()
+                .filter(|(k, _)| k.starts_with(&norm))
+                .map(|(k, (b, e))| litebucket_cas::ListedObject {
+                    key: k.clone(),
+                    size: b.len() as u64,
+                    etag: e.clone(),
+                })
+                .collect())
+        }
+        fn metrics_snapshot(&self) -> litebucket_cas::S3MetricsSnapshot {
+            litebucket_cas::S3MetricsSnapshot {
+                get_requests: 0,
+                range_requests: 0,
+                put_requests: 0,
+                delete_requests: 0,
+                bytes_downloaded: 0,
+                bytes_uploaded: 0,
+                retries: 0,
+                precondition_failures: 0,
+            }
+        }
+        fn reset_metrics(&self) {}
+    }
+
+    #[test]
+    fn crit1_and_high5_and_med2_ops_regressions() {
+        let store: Arc<dyn BlockingObjectStore> = Arc::new(OpsMemStore::default());
+        store.put_object("tenant-a/manifest.json", b"{}".to_vec()).unwrap();
+        store.put_object("tenant-b/ltx/0000000000000001.ltx", b"data".to_vec()).unwrap();
+
+        // CRIT-1: shred MUST reject ".", "./", "./.", "..", "", "/" without deleting anything!
+        for bad in ["", "/", ".", "./", "./.", "a/./b", "../escape"] {
+            assert!(
+                shred_prefix_with_store(Arc::clone(&store), bad).is_err(),
+                "shred({bad:?}) must be rejected"
+            );
+        }
+        assert!(store.get_object("tenant-a/manifest.json").is_ok());
+        assert!(store.get_object("tenant-b/ltx/0000000000000001.ltx").is_ok());
+
+        // Seed a real compacted DB at `prod/src`
+        let mut opts = S3VfsOptions::new("prod/src");
+        opts.snapshot_chunk_pages = 4;
+        let db = S3SqliteDb::open_with_store(Arc::clone(&store), opts).unwrap();
+        db.conn()
+            .execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'hello');")
+            .unwrap();
+        db.compact_and_gc().unwrap();
+        drop(db);
+
+        // HIGH-5: self-clone (even with --force and different slash normalization) must fail WITHOUT wiping source!
+        assert!(
+            clone_sqlite_prefix_with_store(Arc::clone(&store), "prod/src", "/prod/src/", None, None, true, None)
+                .is_err()
+        );
+        assert!(store.get_object("prod/src/manifest.json").is_ok());
+
+        // HIGH-5: destination having only `manifest.json` must fail without --force!
+        store.put_object("dst-manifest-only/manifest.json", b"{}".to_vec()).unwrap();
+        assert!(
+            clone_sqlite_prefix_with_store(Arc::clone(&store), "prod/src", "dst-manifest-only", None, None, false, None)
+                .is_err()
+        );
+
+        // MED-2: rekey advances write_lock.json epoch with `__ops_fence__` (expired) instead of deleting it!
+        let lock_body = serde_json::json!({
+            "owner": "stale-pod",
+            "epoch": 7u64,
+            "expires_at_ms": Utc::now().timestamp_millis() + 60_000,
+            "yield_to": null,
+            "owner_addr": null
+        });
+        store
+            .put_object("prod/src/write_lock.json", serde_json::to_vec(&lock_body).unwrap())
+            .unwrap();
+        let new_key = EncryptionKey::from_bytes([0xAB; 32]);
+        rekey_prefix_with_store(Arc::clone(&store), "prod/src", new_key.clone(), None).unwrap();
+        let post_lock = store.get_object("prod/src/write_lock.json").unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&post_lock.body).unwrap();
+        assert_eq!(v["owner"].as_str(), Some("__ops_fence__"));
+        assert_eq!(v["epoch"].as_u64(), Some(8));
+        assert_eq!(v["expires_at_ms"].as_i64(), Some(0));
+
+        // HIGH-5: `prod/src` now has an `LTX_FLAG_CHUNK_COMMIT` frame at head (written by rekey)!
+        // Cloning it MUST fall back from zero-copy to streaming clone so dst manifest paths belong to `prod/dst`!
+        let cloned = clone_sqlite_prefix_with_store(
+            Arc::clone(&store),
+            "prod/src",
+            "prod/dst",
+            None,
+            None,
+            false,
+            Some(new_key.clone()),
+        )
+        .unwrap();
+        assert!(!cloned.zero_copy, "CHUNK_COMMIT tail must fall back from zero-copy");
+        let mut dst_opts = S3VfsOptions::new("prod/dst");
+        dst_opts.encryption_key = Some(new_key);
+        let dst_db = S3SqliteDb::open_with_store(Arc::clone(&store), dst_opts).unwrap();
+        let val: String = dst_db.conn().query_row("SELECT v FROM t WHERE id=1", [], |r| r.get(0)).unwrap();
+        assert_eq!(val, "hello");
     }
 }

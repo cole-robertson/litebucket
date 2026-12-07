@@ -59,6 +59,7 @@ const FLAG_SNAP: u8 = 1 << 1;
 pub(crate) struct PageIndex {
     page_size: usize,
     chunk_pages: u32,
+    base_snapshot_txid: u64,
     chunks: Vec<SnapshotChunk>,
     chunk_keys: Vec<Arc<str>>,
     interned_keys: Vec<Arc<str>>,
@@ -71,6 +72,7 @@ impl PageIndex {
         Self {
             page_size,
             chunk_pages: 0,
+            base_snapshot_txid: 0,
             chunks: Vec::new(),
             chunk_keys: Vec::new(),
             interned_keys: Vec::new(),
@@ -85,11 +87,16 @@ impl PageIndex {
 
     pub fn clear(&mut self) {
         self.chunk_pages = 0;
+        self.base_snapshot_txid = 0;
         self.chunks.clear();
         self.chunk_keys.clear();
         self.interned_keys.clear();
         self.key_to_id.clear();
         self.overlay.clear();
+    }
+
+    pub fn base_snapshot_txid(&self) -> u64 {
+        self.base_snapshot_txid
     }
 
     pub fn chunk_pages(&self) -> u32 {
@@ -106,8 +113,21 @@ impl PageIndex {
 
     /// Replace the O(1) dense base snapshot chunks (e.g. on cold boot, compaction, or chunk-commit).
     /// Any existing overlay entries for `txid <= max_base_txid` can be pruned via `prune_overlay_up_to_txid`.
+    #[cfg(test)]
     pub fn set_base_chunks(&mut self, chunk_pages: u32, chunks: Vec<SnapshotChunk>) {
+        let max_tx = chunks.iter().map(|c| c.txid).max().unwrap_or(0);
+        self.set_base_chunks_at(chunk_pages, chunks, max_tx);
+    }
+
+    /// Replace the O(1) dense base snapshot chunks and record `snapshot_txid` monotonically.
+    pub fn set_base_chunks_at(
+        &mut self,
+        chunk_pages: u32,
+        chunks: Vec<SnapshotChunk>,
+        snapshot_txid: u64,
+    ) {
         self.chunk_pages = chunk_pages;
+        self.base_snapshot_txid = snapshot_txid;
         self.chunk_keys = chunks.iter().map(|c| Arc::<str>::from(c.key.as_str())).collect();
         self.chunks = chunks;
     }
