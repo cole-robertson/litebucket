@@ -17,9 +17,9 @@ import { createHighlighter } from 'shiki';
 const here = dirname(fileURLToPath(import.meta.url));
 
 const SITE = 'https://litebucket.dev';
-const VERSION = '0.3.1'; // laravel-litebucket
-const CLI_VERSION = '0.1.17'; // litebucket
-const GEM_VERSION = '0.2.14'; // litebucket RubyGem
+const VERSION = '0.3.3'; // laravel-litebucket
+const CLI_VERSION = '0.1.19'; // litebucket
+const GEM_VERSION = '0.2.15'; // litebucket RubyGem
 const LINKS = {
   demo: 'https://demo.litebucket.dev',
   github: 'https://github.com/cole-robertson/litebucket',
@@ -218,11 +218,11 @@ ${code(SNIP_ENV_QUICK, 'dotenv', '.env')}
 ${table(['Setting', 'Looked up in order', 'Fallback'], [
   ['Endpoint', '<code>LITEBUCKET_ENDPOINT</code>, <code>S3_ENDPOINT</code>, <code>LITESTREAM_ENDPOINT</code>, <code>FILESYSTEM_ENDPOINT</code>, <code>AWS_ENDPOINT_URL</code>', '<code>https://s3.&lt;region&gt;.amazonaws.com</code> (optional for AWS S3)'],
   ['Bucket', '<code>LITEBUCKET_BUCKET</code>, <code>S3_BUCKET</code>, <code>LITESTREAM_BUCKET</code>, <code>LITESTREAM_REPLICA_BUCKET</code>, <code>FILESYSTEM_BUCKET</code>, <code>AWS_BUCKET</code>', 'required'],
-  ['Region', '<code>LITEBUCKET_REGION</code>, <code>S3_REGION</code>, <code>LITESTREAM_REPLICA_REGION</code>, <code>FILESYSTEM_REGION</code>, <code>AWS_DEFAULT_REGION</code>, <code>AWS_REGION</code>', '<code>us-east-1</code> (or <code>auto</code> on R2)'],
+  ['Region', '<code>LITEBUCKET_REGION</code>, <code>S3_REGION</code>, <code>LITESTREAM_REGION</code>, <code>LITESTREAM_REPLICA_REGION</code>, <code>FILESYSTEM_REGION</code>, <code>AWS_REGION</code>, <code>AWS_DEFAULT_REGION</code>', '<code>us-east-1</code> (or <code>auto</code> on R2)'],
   ['Access key', '<code>LITEBUCKET_ACCESS_KEY_ID</code>, <code>S3_ACCESS_KEY_ID</code>, <code>LITESTREAM_ACCESS_KEY_ID</code>, <code>FILESYSTEM_ACCESS_KEY_ID</code>, <code>AWS_ACCESS_KEY_ID</code>', 'required'],
   ['Secret key', '<code>LITEBUCKET_SECRET_ACCESS_KEY</code>, <code>S3_SECRET_ACCESS_KEY</code>, <code>LITESTREAM_SECRET_ACCESS_KEY</code>, <code>FILESYSTEM_SECRET_ACCESS_KEY</code>, <code>AWS_SECRET_ACCESS_KEY</code>', 'required'],
   ['Session token', '<code>LITEBUCKET_SESSION_TOKEN</code>, <code>S3_SESSION_TOKEN</code>, <code>LITESTREAM_SESSION_TOKEN</code>, <code>FILESYSTEM_SESSION_TOKEN</code>, <code>AWS_SESSION_TOKEN</code>', 'optional (matched to the access key’s namespace)'],
-  ['Path-style', '<code>LITEBUCKET_FORCE_PATH_STYLE</code>, <code>S3_FORCE_PATH_STYLE</code>, <code>FILESYSTEM_USE_PATH_STYLE_ENDPOINT</code>, <code>AWS_USE_PATH_STYLE_ENDPOINT</code>', 'on, except for <code>*.amazonaws.com</code>'],
+  ['Path-style', '<code>LITEBUCKET_FORCE_PATH_STYLE</code>, <code>S3_FORCE_PATH_STYLE</code>, <code>FILESYSTEM_USE_PATH_STYLE_ENDPOINT</code>, <code>AWS_USE_PATH_STYLE_ENDPOINT</code>', 'on, except for non-dotted <code>*.amazonaws.com</code>'],
 ])}
 <p>Then prove your bucket supports everything LiteBucket relies on: create-only writes, compare-and-swap, and range reads.</p>
 ${code(`cargo run -- sqlite:doctor`, 'bash')}

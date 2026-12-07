@@ -33,6 +33,17 @@ module LiteBucket
       fd00:ec2::254
     ].freeze
 
+    FORWARD_SECRET_ENV_KEYS = %w[
+      LITEBUCKET_FORWARD_SECRET
+      LITEBUCKET_ENCRYPTION_KEY
+      LITEBUCKET_SECRET_ACCESS_KEY
+      S3_SECRET_ACCESS_KEY
+      LITESTREAM_SECRET_ACCESS_KEY
+      FILESYSTEM_SECRET_ACCESS_KEY
+      AWS_SECRET_ACCESS_KEY
+      SECRET_KEY_BASE
+    ].freeze
+
     def initialize(
       app,
       prefix: nil,
@@ -77,8 +88,8 @@ module LiteBucket
       end
 
       if is_mut && !is_forwarded_in
-        owner_url = resolve_owner_url(env, target_prefix)
-        if owner_url && !owner_url.empty?
+        owner_url = resolve_owner_url(env, target_prefix).to_s.strip
+        unless owner_url.empty?
           result = forward_request(env, owner_url)
           if result != :peer_unreachable
             status, headers, body, upstream_txid = result
@@ -156,7 +167,7 @@ module LiteBucket
     end
 
     def horizontal_mode_enabled?
-      !ENV["LITEBUCKET_ADVERTISE_ADDR"].to_s.strip.empty?
+      !LiteBucket.env_present("LITEBUCKET_ADVERTISE_ADDR").nil?
     end
 
     def ryw_cookie_enabled?
@@ -165,13 +176,20 @@ module LiteBucket
       horizontal_mode_enabled?
     end
 
+    def strict_production_env?
+      env_name = (LiteBucket.env_present("RAILS_ENV") || LiteBucket.env_present("RACK_ENV") || "").downcase
+      %w[production prod staging].include?(env_name)
+    end
+
     def forward_secret_value
-      @forward_secret || %w[
-        LITEBUCKET_FORWARD_SECRET
-        LITEBUCKET_ENCRYPTION_KEY
-        AWS_SECRET_ACCESS_KEY
-        FILESYSTEM_SECRET_ACCESS_KEY
-      ].map { |k| ENV[k] }.find { |v| v && !v.strip.empty? }
+      explicit = @forward_secret.to_s.strip
+      return explicit unless explicit.empty?
+
+      FORWARD_SECRET_ENV_KEYS.each do |k|
+        v = LiteBucket.env_present(k)
+        return v if v
+      end
+      nil
     end
 
     def safe_cookie_prefix?(prefix)
@@ -181,9 +199,17 @@ module LiteBucket
     end
 
     def https_request?(env)
-      env["rack.url_scheme"].to_s.downcase == "https" ||
-        env["HTTPS"].to_s.downcase == "on" ||
-        env["HTTP_X_FORWARDED_PROTO"].to_s.split(",").first.to_s.strip.downcase == "https"
+      return true if env["rack.url_scheme"].to_s.strip.downcase == "https"
+      return true if env["HTTPS"].to_s.strip.downcase == "on"
+      return true if env["HTTP_X_FORWARDED_SSL"].to_s.strip.downcase == "on"
+      return true if env["HTTP_X_FORWARDED_PROTO"].to_s.split(",").first.to_s.strip.downcase == "https"
+
+      forwarded = env["HTTP_FORWARDED"].to_s
+      unless forwarded.empty?
+        first_hop = forwarded.split(",").first.to_s
+        return true if first_hop.match?(/(?:\A|[;\s])proto\s*=\s*"?https"?(?:\z|[;\s])/i)
+      end
+      false
     end
 
     def sign_txid_cookie(txid, prefix, secure: false)
@@ -205,6 +231,8 @@ module LiteBucket
       return nil if cookie_header.nil? || cookie_header.empty?
 
       secret = forward_secret_value
+      return nil if secret.nil? && strict_production_env?
+
       cookie_header.split(";").each do |part|
         trimmed = part.strip
         next unless trimmed.start_with?("_lb_txid=")
@@ -239,6 +267,7 @@ module LiteBucket
 
     def append_txid_cookie(headers, txid, prefix, secure: false)
       return if txid.nil? || txid <= 0
+      return if forward_secret_value.nil? && strict_production_env?
 
       cookie_str = sign_txid_cookie(txid, prefix, secure: secure)
       existing_key = headers.keys.find { |k| k.to_s.downcase == "set-cookie" } || "set-cookie"
@@ -276,15 +305,18 @@ module LiteBucket
     end
 
     def valid_forwarded_header?(header_value)
-      return false if header_value.nil? || header_value.empty?
+      val = header_value.to_s.strip
+      return false if val.empty?
 
       expected = forward_loop_token
       if expected
-        return false unless header_value.bytesize == expected.bytesize
+        return false unless val.bytesize == expected.bytesize
 
-        OpenSSL.fixed_length_secure_compare(header_value, expected)
+        OpenSSL.fixed_length_secure_compare(val, expected)
+      elsif strict_production_env?
+        false
       else
-        header_value == "1"
+        val == "1"
       end
     end
 
@@ -341,8 +373,8 @@ module LiteBucket
         end
       end
 
-      allow_env = ENV["LITEBUCKET_ALLOWED_PEERS"].to_s.strip
-      unless allow_env.empty?
+      allow_env = LiteBucket.env_present("LITEBUCKET_ALLOWED_PEERS")
+      if allow_env
         allowed = allow_env.split(",").map { |e| e.strip.sub(%r{/\z}, "").downcase }.reject(&:empty?)
         unless allowed.empty?
           formatted_host = is_ip && host_down.include?(":") ? "[#{host_down}]" : host_down
@@ -419,8 +451,15 @@ module LiteBucket
         return [502, { "content-type" => "text/plain" }, ["LiteBucket write-forwarding rejected invalid peer address"]]
       end
 
-      base = owner_url.sub(%r{/\z}, "")
-      path = env["PATH_INFO"].to_s
+      base = base_uri.to_s.sub(%r{/\z}, "")
+      script_name = env["SCRIPT_NAME"].to_s
+      path_info = env["PATH_INFO"].to_s
+      path = if !script_name.empty? && !path_info.empty? &&
+                script_name.end_with?("/") && path_info.start_with?("/")
+               "#{script_name.sub(%r{/+\z}, '')}#{path_info}"
+             else
+               "#{script_name}#{path_info}"
+             end
       path = "/" if path.empty?
       if !path.start_with?("/") || path.start_with?("//")
         return [400, { "content-type" => "text/plain" }, ["Invalid request path"]]

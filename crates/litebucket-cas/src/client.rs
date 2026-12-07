@@ -97,12 +97,20 @@ impl S3Config {
     }
 
     fn endpoint_host_lower(endpoint: &str) -> String {
-        let rest = endpoint
-            .strip_prefix("https://")
-            .or_else(|| endpoint.strip_prefix("http://"))
-            .unwrap_or(endpoint);
-        let authority = rest.split('/').next().unwrap_or(rest);
-        let host = authority.split(':').next().unwrap_or(authority);
+        let rest = if let Some((_, r)) = endpoint.split_once("://") {
+            r
+        } else {
+            endpoint
+        };
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+        let host = if let Some(after_lbracket) = authority.strip_prefix('[') {
+            after_lbracket
+                .split(']')
+                .next()
+                .unwrap_or(after_lbracket)
+        } else {
+            authority.split(':').next().unwrap_or(authority)
+        };
         host.to_ascii_lowercase()
     }
 
@@ -114,21 +122,60 @@ impl S3Config {
     }
 
     fn host_is_aws(host_lower: &str) -> bool {
-        host_lower == "amazonaws.com" || host_lower.ends_with(".amazonaws.com")
+        host_lower == "amazonaws.com"
+            || host_lower.ends_with(".amazonaws.com")
+            || host_lower == "amazonaws.com.cn"
+            || host_lower.ends_with(".amazonaws.com.cn")
+    }
+
+    fn infer_aws_region_from_host(host_lower: &str) -> Option<String> {
+        let prefix = host_lower
+            .strip_suffix(".amazonaws.com.cn")
+            .or_else(|| host_lower.strip_suffix(".amazonaws.com"))?;
+        let labels: Vec<&str> = prefix.split('.').filter(|s| !s.is_empty()).collect();
+        let last = *labels.last()?;
+        let looks_like_region = |s: &str| -> bool {
+            !matches!(
+                s,
+                "s3" | "dualstack"
+                    | "fips"
+                    | "accelerate"
+                    | "external-1"
+                    | "s3-accelerate"
+                    | "s3-control"
+                    | "s3-accesspoint"
+                    | "s3-outposts"
+            ) && s.contains('-')
+                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        };
+        if labels.len() >= 2
+            && labels[..labels.len() - 1]
+                .iter()
+                .any(|&l| l == "s3" || l == "s3-fips")
+            && looks_like_region(last)
+        {
+            return Some(last.to_string());
+        }
+        if let Some(rem) = last.strip_prefix("s3-")
+            && looks_like_region(rem)
+        {
+            return Some(rem.to_string());
+        }
+        None
     }
 
     /// Load S3 / Cloudflare R2 / Laravel Cloud Object Storage configuration from environment
     /// variables. Recognizes `LITEBUCKET_*`, `S3_*`, `LITESTREAM_*`, Laravel Cloud
     /// `FILESYSTEM_*`, and standard `AWS_*` variable names.
     ///
-    /// **Credential isolation:** when dedicated `LITEBUCKET_ACCESS_KEY_ID`,
-    /// `LITEBUCKET_SECRET_ACCESS_KEY`, or `LITEBUCKET_ENDPOINT` variables are set, LiteBucket
-    /// does not bleed unrelated `AWS_SESSION_TOKEN`, `AWS_ENDPOINT_URL`, or `AWS_REGION` values
-    /// from other AWS services (SES, Bedrock, user uploads) into the LiteBucket client.
+    /// **Credential isolation:** when dedicated `LITEBUCKET_*`, `S3_*`, `LITESTREAM_*`, or
+    /// `FILESYSTEM_*` variables are set, LiteBucket scopes endpoint, region, session token, and
+    /// path-style defaults cleanly so unrelated `AWS_*` settings from other AWS services (SES,
+    /// Bedrock, user uploads) never bleed across namespaces.
     ///
     /// Fails fast with `S3Error::Config` when required settings (`endpoint`, `bucket`,
-    /// `access_key`, `secret_key`) are missing — set `LITEBUCKET_DEV_DEFAULTS=1` (or call
-    /// [`S3Config::local_dev`]) for local dev defaults.
+    /// `access_key`, `secret_key`) are missing or half-configured — set `LITEBUCKET_DEV_DEFAULTS=1`
+    /// (or call [`S3Config::local_dev`]) for local dev defaults.
     pub fn from_env() -> Result<Self, S3Error> {
         Self::from_lookup(|name| std::env::var(name).ok())
     }
@@ -138,6 +185,16 @@ impl S3Config {
     where
         F: Fn(&str) -> Option<String>,
     {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum CredNamespace {
+            LiteBucket,
+            S3,
+            Litestream,
+            Filesystem,
+            Aws,
+            DevDefaults,
+        }
+
         let allow_dev_defaults = get("LITEBUCKET_DEV_DEFAULTS")
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
@@ -162,69 +219,192 @@ impl S3Config {
             )
         })?;
 
-        let dedicated_lb_creds = Self::first_non_empty_from(
-            &get,
-            &["LITEBUCKET_ACCESS_KEY_ID", "LITEBUCKET_SECRET_ACCESS_KEY"],
-        )
-        .is_some();
-        let dedicated_lb_endpoint =
-            Self::first_non_empty_from(&get, &["LITEBUCKET_ENDPOINT"]).is_some();
-        let dedicated_lb_provider = dedicated_lb_creds || dedicated_lb_endpoint;
+        // 1. Determine the winning credential namespace (first namespace with either access_key or
+        //    secret_key set) and fail fast on any half-configured namespace instead of falling
+        //    through to mix keys with `AWS_*`.
+        let cred_namespaces = [
+            (
+                CredNamespace::LiteBucket,
+                "LITEBUCKET_ACCESS_KEY_ID",
+                "LITEBUCKET_SECRET_ACCESS_KEY",
+            ),
+            (
+                CredNamespace::S3,
+                "S3_ACCESS_KEY_ID",
+                "S3_SECRET_ACCESS_KEY",
+            ),
+            (
+                CredNamespace::Litestream,
+                "LITESTREAM_ACCESS_KEY_ID",
+                "LITESTREAM_SECRET_ACCESS_KEY",
+            ),
+            (
+                CredNamespace::Filesystem,
+                "FILESYSTEM_ACCESS_KEY_ID",
+                "FILESYSTEM_SECRET_ACCESS_KEY",
+            ),
+            (
+                CredNamespace::Aws,
+                "AWS_ACCESS_KEY_ID",
+                "AWS_SECRET_ACCESS_KEY",
+            ),
+        ];
 
-        let explicit_region = if dedicated_lb_provider {
-            Self::first_non_empty_from(&get, &["LITEBUCKET_REGION"]).map(|(_, v)| v)
-        } else {
-            Self::first_non_empty_from(
-                &get,
-                &[
+        let mut resolved_creds: Option<(CredNamespace, String, String)> = None;
+        for (ns, ak_var, sk_var) in cred_namespaces {
+            let ak = Self::first_non_empty_from(&get, &[ak_var]).map(|(_, v)| v);
+            let sk = Self::first_non_empty_from(&get, &[sk_var]).map(|(_, v)| v);
+            match (ak, sk) {
+                (Some(a), Some(s)) => {
+                    resolved_creds = Some((ns, a, s));
+                    break;
+                }
+                (Some(_), None) => {
+                    return Err(S3Error::Config(format!(
+                        "{ak_var} is set without {sk_var}"
+                    )));
+                }
+                (None, Some(_)) => {
+                    return Err(S3Error::Config(format!(
+                        "{sk_var} is set without {ak_var}"
+                    )));
+                }
+                (None, None) => {}
+            }
+        }
+        let (cred_ns, access_key, secret_key) = resolved_creds
+            .or_else(|| {
+                allow_dev_defaults.then(|| {
+                    (
+                        CredNamespace::DevDefaults,
+                        "lsadmin".to_string(),
+                        "lsadminsecret".to_string(),
+                    )
+                })
+            })
+            .ok_or_else(|| {
+                S3Error::Config(
+                    "missing S3 credentials: set LITEBUCKET_ACCESS_KEY_ID/LITEBUCKET_SECRET_ACCESS_KEY, AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY, or FILESYSTEM_ACCESS_KEY_ID/FILESYSTEM_SECRET_ACCESS_KEY"
+                        .to_string(),
+                )
+            })?;
+
+        // Match session token strictly to the namespace that supplied credentials so an unrelated
+        // AWS STS `AWS_SESSION_TOKEN` is never attached to dedicated `LITEBUCKET_*` or R2 keys.
+        let session_token_vars: &[&str] = match cred_ns {
+            CredNamespace::LiteBucket => &["LITEBUCKET_SESSION_TOKEN"],
+            CredNamespace::S3 => &["S3_SESSION_TOKEN"],
+            CredNamespace::Litestream => &["LITESTREAM_SESSION_TOKEN"],
+            CredNamespace::Filesystem => &["FILESYSTEM_SESSION_TOKEN"],
+            CredNamespace::Aws => &["AWS_SESSION_TOKEN"],
+            CredNamespace::DevDefaults => &[],
+        };
+        let session_token = Self::first_non_empty_from(&get, session_token_vars).map(|(_, v)| v);
+
+        // 2. Scope endpoint lookup to prevent unrelated `AWS_ENDPOINT_URL` from hijacking
+        //    `LITEBUCKET_*`, `S3_*`, `LITESTREAM_*`, or `FILESYSTEM_*` credentials.
+        //    Intentionally excludes `AWS_URL` and `FILESYSTEM_URL` (public CDN asset URLs).
+        let endpoint_vars: &[&str] = match cred_ns {
+            CredNamespace::LiteBucket => &["LITEBUCKET_ENDPOINT"],
+            CredNamespace::S3 => &["LITEBUCKET_ENDPOINT", "S3_ENDPOINT"],
+            CredNamespace::Litestream => &[
+                "LITEBUCKET_ENDPOINT",
+                "LITESTREAM_ENDPOINT",
+                "LITESTREAM_REPLICA_ENDPOINT",
+            ],
+            CredNamespace::Filesystem => &["LITEBUCKET_ENDPOINT", "FILESYSTEM_ENDPOINT"],
+            CredNamespace::Aws | CredNamespace::DevDefaults => &[
+                "LITEBUCKET_ENDPOINT",
+                "S3_ENDPOINT",
+                "LITESTREAM_ENDPOINT",
+                "LITESTREAM_REPLICA_ENDPOINT",
+                "FILESYSTEM_ENDPOINT",
+                "AWS_ENDPOINT",
+                "AWS_ENDPOINT_URL_S3",
+                "AWS_ENDPOINT_URL",
+            ],
+        };
+        let explicit_endpoint = Self::first_non_empty_from(&get, endpoint_vars);
+        let endpoint_ns = explicit_endpoint.as_ref().map(|(name, _)| match *name {
+            "LITEBUCKET_ENDPOINT" => CredNamespace::LiteBucket,
+            "S3_ENDPOINT" => CredNamespace::S3,
+            "LITESTREAM_ENDPOINT" | "LITESTREAM_REPLICA_ENDPOINT" => CredNamespace::Litestream,
+            "FILESYSTEM_ENDPOINT" => CredNamespace::Filesystem,
+            _ => CredNamespace::Aws,
+        });
+
+        // 3. Scope region lookup cleanly:
+        //    - Dedicated `LITEBUCKET_*` keys never inherit `AWS_REGION` / `AWS_DEFAULT_REGION`.
+        //    - `S3_*` / `LITESTREAM_*` / `FILESYSTEM_*` keys or endpoints never inherit `AWS_REGION`.
+        //    - `AWS_*` keys + `LITEBUCKET_ENDPOINT` honor `AWS_REGION` for non-R2 endpoints
+        //      (e.g. Backblaze B2), while R2 endpoints default to `"auto"` unless `LITEBUCKET_REGION`
+        //      is explicitly set.
+        //    - `AWS_REGION` takes precedence over `AWS_DEFAULT_REGION`; `LITESTREAM_REGION` takes
+        //      precedence over `LITESTREAM_REPLICA_REGION`.
+        let region_vars: &[&str] = match cred_ns {
+            CredNamespace::LiteBucket => &["LITEBUCKET_REGION"],
+            CredNamespace::S3 => &["LITEBUCKET_REGION", "S3_REGION"],
+            CredNamespace::Litestream => &[
+                "LITEBUCKET_REGION",
+                "LITESTREAM_REGION",
+                "LITESTREAM_REPLICA_REGION",
+            ],
+            CredNamespace::Filesystem => &["LITEBUCKET_REGION", "FILESYSTEM_REGION"],
+            CredNamespace::Aws | CredNamespace::DevDefaults => match endpoint_ns {
+                Some(CredNamespace::S3) => &["LITEBUCKET_REGION", "S3_REGION"],
+                Some(CredNamespace::Litestream) => &[
+                    "LITEBUCKET_REGION",
+                    "LITESTREAM_REGION",
+                    "LITESTREAM_REPLICA_REGION",
+                ],
+                Some(CredNamespace::Filesystem) => &["LITEBUCKET_REGION", "FILESYSTEM_REGION"],
+                Some(CredNamespace::LiteBucket) => {
+                    let ep_host = explicit_endpoint
+                        .as_ref()
+                        .map(|(_, v)| Self::endpoint_host_lower(v))
+                        .unwrap_or_default();
+                    if Self::host_is_r2(&ep_host) {
+                        &["LITEBUCKET_REGION"]
+                    } else {
+                        &["LITEBUCKET_REGION", "AWS_REGION", "AWS_DEFAULT_REGION"]
+                    }
+                }
+                Some(CredNamespace::Aws) | Some(CredNamespace::DevDefaults) | None => &[
                     "LITEBUCKET_REGION",
                     "S3_REGION",
+                    "LITESTREAM_REGION",
                     "LITESTREAM_REPLICA_REGION",
                     "FILESYSTEM_REGION",
-                    "AWS_DEFAULT_REGION",
                     "AWS_REGION",
+                    "AWS_DEFAULT_REGION",
                 ],
-            )
-            .map(|(_, v)| v)
+            },
         };
+        let explicit_region = Self::first_non_empty_from(&get, region_vars).map(|(_, v)| v);
 
-        // Note: intentionally excludes `AWS_URL` and `FILESYSTEM_URL`, which in Laravel/Rails apps
-        // are public CloudFront/R2 CDN asset URLs rather than S3 API endpoints.
-        let endpoint = if dedicated_lb_provider {
-            Self::first_non_empty_from(&get, &["LITEBUCKET_ENDPOINT"]).map(|(_, v)| v)
-        } else {
-            Self::first_non_empty_from(
-                &get,
-                &[
-                    "LITEBUCKET_ENDPOINT",
-                    "S3_ENDPOINT",
-                    "LITESTREAM_ENDPOINT",
-                    "LITESTREAM_REPLICA_ENDPOINT",
-                    "FILESYSTEM_ENDPOINT",
-                    "AWS_ENDPOINT",
-                    "AWS_ENDPOINT_URL_S3",
-                    "AWS_ENDPOINT_URL",
-                ],
-            )
+        let endpoint = explicit_endpoint
             .map(|(_, v)| v)
-        }
-        .or_else(|| allow_dev_defaults.then(|| "http://127.0.0.1:59000".to_string()))
-        .or_else(|| {
-            // Standard AWS S3: if no custom endpoint is set (and region isn't R2's `"auto"`),
-            // default cleanly to AWS S3 using explicit region or `us-east-1` so a 3-env-var setup
-            // (`LITEBUCKET_BUCKET`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`) works immediately.
-            match explicit_region.as_deref() {
-                Some(r) if r.eq_ignore_ascii_case("auto") => None,
-                Some(r) => Some(format!("https://s3.{r}.amazonaws.com")),
-                None => Some("https://s3.us-east-1.amazonaws.com".to_string()),
-            }
-        })
-        .ok_or_else(|| {
-            S3Error::Config(
-                "missing S3 endpoint for region=auto (R2/custom S3 requires AWS_ENDPOINT_URL or LITEBUCKET_ENDPOINT)"
-                    .to_string(),
-            )
-        })?;
+            .or_else(|| allow_dev_defaults.then(|| "http://127.0.0.1:59000".to_string()))
+            .or_else(|| {
+                // Standard AWS S3 (including AWS China `cn-*` -> `.amazonaws.com.cn`):
+                // if no custom endpoint is set (and region isn't R2's `"auto"`), default cleanly
+                // so a 3-env-var setup (`LITEBUCKET_BUCKET`, `AWS_ACCESS_KEY_ID`,
+                // `AWS_SECRET_ACCESS_KEY`) works immediately.
+                match explicit_region.as_deref() {
+                    Some(r) if r.eq_ignore_ascii_case("auto") => None,
+                    Some(r) if r.to_ascii_lowercase().starts_with("cn-") => {
+                        Some(format!("https://s3.{r}.amazonaws.com.cn"))
+                    }
+                    Some(r) => Some(format!("https://s3.{r}.amazonaws.com")),
+                    None => Some("https://s3.us-east-1.amazonaws.com".to_string()),
+                }
+            })
+            .ok_or_else(|| {
+                S3Error::Config(
+                    "missing S3 endpoint for region=auto (R2/custom S3 requires AWS_ENDPOINT_URL or LITEBUCKET_ENDPOINT)"
+                        .to_string(),
+                )
+            })?;
 
         let host_lower = Self::endpoint_host_lower(&endpoint);
         let is_r2 = Self::host_is_r2(&host_lower);
@@ -233,105 +413,54 @@ impl S3Config {
         let region = explicit_region.unwrap_or_else(|| {
             if is_r2 {
                 "auto".to_string()
+            } else if let Some(inferred) = Self::infer_aws_region_from_host(&host_lower) {
+                inferred
             } else {
                 "us-east-1".to_string()
             }
         });
 
-        let (ak_source, access_key) = if dedicated_lb_creds {
-            Self::first_non_empty_from(&get, &["LITEBUCKET_ACCESS_KEY_ID"]).ok_or_else(|| {
-                S3Error::Config(
-                    "LITEBUCKET_SECRET_ACCESS_KEY is set without LITEBUCKET_ACCESS_KEY_ID"
-                        .to_string(),
-                )
-            })?
-        } else {
-            Self::first_non_empty_from(
-                &get,
-                &[
-                    "LITEBUCKET_ACCESS_KEY_ID",
-                    "S3_ACCESS_KEY_ID",
-                    "LITESTREAM_ACCESS_KEY_ID",
-                    "FILESYSTEM_ACCESS_KEY_ID",
-                    "AWS_ACCESS_KEY_ID",
+        let force_path_style_vars: &[&str] = match cred_ns {
+            CredNamespace::LiteBucket => &["LITEBUCKET_FORCE_PATH_STYLE"],
+            CredNamespace::S3 => &["LITEBUCKET_FORCE_PATH_STYLE", "S3_FORCE_PATH_STYLE"],
+            CredNamespace::Litestream => &["LITEBUCKET_FORCE_PATH_STYLE"],
+            CredNamespace::Filesystem => &[
+                "LITEBUCKET_FORCE_PATH_STYLE",
+                "FILESYSTEM_USE_PATH_STYLE_ENDPOINT",
+            ],
+            CredNamespace::Aws | CredNamespace::DevDefaults => match endpoint_ns {
+                Some(CredNamespace::S3) => &["LITEBUCKET_FORCE_PATH_STYLE", "S3_FORCE_PATH_STYLE"],
+                Some(CredNamespace::Litestream) => &["LITEBUCKET_FORCE_PATH_STYLE"],
+                Some(CredNamespace::Filesystem) => &[
+                    "LITEBUCKET_FORCE_PATH_STYLE",
+                    "FILESYSTEM_USE_PATH_STYLE_ENDPOINT",
                 ],
-            )
-            .or_else(|| allow_dev_defaults.then(|| ("LITEBUCKET_DEV_DEFAULTS", "lsadmin".to_string())))
-            .ok_or_else(|| {
-                S3Error::Config(
-                    "missing S3 access key: set LITEBUCKET_ACCESS_KEY_ID, AWS_ACCESS_KEY_ID, or FILESYSTEM_ACCESS_KEY_ID"
-                        .to_string(),
-                )
-            })?
-        };
-
-        let secret_key = if dedicated_lb_creds {
-            Self::first_non_empty_from(&get, &["LITEBUCKET_SECRET_ACCESS_KEY"])
-                .map(|(_, v)| v)
-                .ok_or_else(|| {
-                    S3Error::Config(
-                        "LITEBUCKET_ACCESS_KEY_ID is set without LITEBUCKET_SECRET_ACCESS_KEY"
-                            .to_string(),
-                    )
-                })?
-        } else {
-            Self::first_non_empty_from(
-                &get,
-                &[
-                    "LITEBUCKET_SECRET_ACCESS_KEY",
-                    "S3_SECRET_ACCESS_KEY",
-                    "LITESTREAM_SECRET_ACCESS_KEY",
-                    "FILESYSTEM_SECRET_ACCESS_KEY",
-                    "AWS_SECRET_ACCESS_KEY",
-                ],
-            )
-            .map(|(_, v)| v)
-            .or_else(|| allow_dev_defaults.then(|| "lsadminsecret".to_string()))
-            .ok_or_else(|| {
-                S3Error::Config(
-                    "missing S3 secret key: set LITEBUCKET_SECRET_ACCESS_KEY, AWS_SECRET_ACCESS_KEY, or FILESYSTEM_SECRET_ACCESS_KEY"
-                        .to_string(),
-                )
-            })?
-        };
-
-        // Match session token strictly to the namespace that supplied `access_key` so an unrelated
-        // AWS STS `AWS_SESSION_TOKEN` is never attached to dedicated `LITEBUCKET_*` or R2 keys!
-        let session_token_vars: &[&str] = match ak_source {
-            "LITEBUCKET_ACCESS_KEY_ID" => &["LITEBUCKET_SESSION_TOKEN"],
-            "S3_ACCESS_KEY_ID" => &["S3_SESSION_TOKEN"],
-            "LITESTREAM_ACCESS_KEY_ID" => &["LITESTREAM_SESSION_TOKEN"],
-            "FILESYSTEM_ACCESS_KEY_ID" => &["FILESYSTEM_SESSION_TOKEN"],
-            "AWS_ACCESS_KEY_ID" => &["AWS_SESSION_TOKEN"],
-            _ => &[],
-        };
-        let session_token = Self::first_non_empty_from(&get, session_token_vars).map(|(_, v)| v);
-
-        let force_path_style = if dedicated_lb_provider {
-            Self::first_non_empty_from(&get, &["LITEBUCKET_FORCE_PATH_STYLE"]).map(|(_, v)| v)
-        } else {
-            Self::first_non_empty_from(
-                &get,
-                &[
+                Some(CredNamespace::LiteBucket) if is_r2 => &["LITEBUCKET_FORCE_PATH_STYLE"],
+                _ => &[
                     "LITEBUCKET_FORCE_PATH_STYLE",
                     "S3_FORCE_PATH_STYLE",
                     "FILESYSTEM_USE_PATH_STYLE_ENDPOINT",
                     "AWS_USE_PATH_STYLE_ENDPOINT",
                 ],
-            )
-            .map(|(_, v)| v)
-        }
-        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-        .unwrap_or(!is_aws);
+            },
+        };
+        let explicit_force_path_style = Self::first_non_empty_from(&get, force_path_style_vars)
+            .map(|(_, v)| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+        let is_https = endpoint.len() >= 8 && endpoint[..8].eq_ignore_ascii_case("https://");
+        // AWS S3 wildcard TLS certs (`*.s3.<region>.amazonaws.com`) reject multi-label bucket names
+        // containing dots (e.g. `my.app.sqlite`) under virtual-hosted routing over HTTPS.
+        let dotted_https_bucket = is_https && bucket.contains('.');
+        let force_path_style =
+            explicit_force_path_style.unwrap_or(!is_aws || dotted_https_bucket);
 
-        let connect_timeout_ms = get("S3_CONNECT_TIMEOUT_MS")
-            .and_then(|s| s.parse().ok())
+        let connect_timeout_ms = Self::first_non_empty_from(&get, &["S3_CONNECT_TIMEOUT_MS"])
+            .and_then(|(_, s)| s.parse().ok())
             .unwrap_or(5_000);
-        let request_timeout_ms = get("S3_REQUEST_TIMEOUT_MS")
-            .and_then(|s| s.parse().ok())
+        let request_timeout_ms = Self::first_non_empty_from(&get, &["S3_REQUEST_TIMEOUT_MS"])
+            .and_then(|(_, s)| s.parse().ok())
             .unwrap_or(30_000);
-        let max_retries = get("S3_MAX_RETRIES")
-            .and_then(|s| s.parse().ok())
+        let max_retries = Self::first_non_empty_from(&get, &["S3_MAX_RETRIES"])
+            .and_then(|(_, s)| s.parse().ok())
             .unwrap_or(3);
 
         Ok(Self {
@@ -349,7 +478,7 @@ impl S3Config {
     }
 
     pub fn validate(&self) -> Result<(), S3Error> {
-        let _ = self.scheme_and_host()?;
+        let _ = self.parse_endpoint()?;
         if self.bucket.is_empty()
             || self.bucket.contains('/')
             || self.bucket.contains('\\')
@@ -388,7 +517,14 @@ impl S3Config {
         Ok(())
     }
 
-    fn scheme_and_host(&self) -> Result<(&str, &str), S3Error> {
+    /// Parse `self.endpoint` into `(scheme, normalized_authority, base_path)`:
+    /// - `scheme` is `"https"` or `"http"`.
+    /// - `normalized_authority` has a lowercased host (preserving IPv6 brackets) and strips
+    ///   default ports (`:443` for `https`, `:80` for `http`) so SigV4 signed `host` always
+    ///   matches `reqwest`/`url::Url`'s wire `Host` header.
+    /// - `base_path` is `""` or a normalized leading-slash prefix (e.g. `"/s3"`) without a
+    ///   trailing slash so reverse-proxy S3 endpoints preserve their path prefix.
+    fn parse_endpoint(&self) -> Result<(&'static str, String, String), S3Error> {
         if self
             .endpoint
             .chars()
@@ -399,32 +535,117 @@ impl S3Config {
                 self.endpoint
             )));
         }
-        let (scheme, rest) = if let Some(r) = self.endpoint.strip_prefix("https://") {
-            ("https", r)
-        } else if let Some(r) = self.endpoint.strip_prefix("http://") {
-            ("http", r)
-        } else {
-            return Err(S3Error::Config(format!("invalid endpoint: {}", self.endpoint)));
+        let (scheme, rest) =
+            if self.endpoint.len() >= 8 && self.endpoint[..8].eq_ignore_ascii_case("https://") {
+                ("https", &self.endpoint[8..])
+            } else if self.endpoint.len() >= 7 && self.endpoint[..7].eq_ignore_ascii_case("http://")
+            {
+                ("http", &self.endpoint[7..])
+            } else {
+                return Err(S3Error::Config(format!(
+                    "invalid endpoint: {}",
+                    self.endpoint
+                )));
+            };
+        let (raw_authority, raw_path) = match rest.split_once('/') {
+            Some((a, p)) => (a, p),
+            None => (rest, ""),
         };
-        let host = rest.split('/').next().unwrap_or(rest);
-        if host.is_empty()
-            || host.contains('@')
-            || host.contains('?')
-            || host.contains('#')
-            || host.contains('\\')
+        if raw_authority.is_empty()
+            || raw_authority.contains('@')
+            || raw_authority.contains('?')
+            || raw_authority.contains('#')
+            || raw_authority.contains('\\')
         {
             return Err(S3Error::Config(format!(
                 "invalid endpoint authority: {}",
                 self.endpoint
             )));
         }
-        Ok((scheme, host))
+
+        let (host_lower, port_opt) = if let Some(after_lb) = raw_authority.strip_prefix('[') {
+            let Some(close_idx) = after_lb.find(']') else {
+                return Err(S3Error::Config(format!(
+                    "invalid IPv6 endpoint authority: {}",
+                    self.endpoint
+                )));
+            };
+            let ipv6_host = &raw_authority[..=close_idx + 1];
+            let rem = &raw_authority[close_idx + 2..];
+            let port = if rem.is_empty() {
+                None
+            } else if let Some(p_str) = rem.strip_prefix(':') {
+                let p: u16 = p_str.parse().map_err(|_| {
+                    S3Error::Config(format!("invalid endpoint port: {}", self.endpoint))
+                })?;
+                Some(p)
+            } else {
+                return Err(S3Error::Config(format!(
+                    "invalid IPv6 endpoint authority: {}",
+                    self.endpoint
+                )));
+            };
+            (ipv6_host.to_ascii_lowercase(), port)
+        } else if let Some((h, p_str)) = raw_authority.split_once(':') {
+            if h.is_empty() {
+                return Err(S3Error::Config(format!(
+                    "invalid endpoint host: {}",
+                    self.endpoint
+                )));
+            }
+            let p: u16 = p_str.parse().map_err(|_| {
+                S3Error::Config(format!("invalid endpoint port: {}", self.endpoint))
+            })?;
+            (h.to_ascii_lowercase(), Some(p))
+        } else {
+            (raw_authority.to_ascii_lowercase(), None)
+        };
+
+        let normalized_authority = match port_opt {
+            Some(443) if scheme == "https" => host_lower,
+            Some(80) if scheme == "http" => host_lower,
+            Some(p) => format!("{host_lower}:{p}"),
+            None => host_lower,
+        };
+
+        if raw_path.contains('?') || raw_path.contains('#') || raw_path.contains('\\') {
+            return Err(S3Error::Config(format!(
+                "invalid endpoint path (query/fragment/backslash forbidden): {}",
+                self.endpoint
+            )));
+        }
+        let mut path_segments = Vec::new();
+        for seg in raw_path.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                return Err(S3Error::Config(format!(
+                    "invalid endpoint path ('..' traversal forbidden): {}",
+                    self.endpoint
+                )));
+            }
+            path_segments.push(seg);
+        }
+        let base_path = if path_segments.is_empty() {
+            String::new()
+        } else {
+            format!("/{}", path_segments.join("/"))
+        };
+
+        Ok((scheme, normalized_authority, base_path))
+    }
+
+    fn endpoint_base_path(&self) -> String {
+        self.parse_endpoint()
+            .map(|(_, _, base_path)| base_path)
+            .unwrap_or_default()
     }
 
     pub(crate) fn host_header(&self) -> Result<String, S3Error> {
-        let (_scheme, host) = self.scheme_and_host()?;
+        let (_scheme, host, _base_path) = self.parse_endpoint()?;
         if self.force_path_style {
-            Ok(host.to_string())
+            Ok(host)
         } else {
             if self.bucket.is_empty()
                 || self.bucket.contains('/')
@@ -442,12 +663,12 @@ impl S3Config {
                     self.bucket
                 )));
             }
-            let host_lower = host.to_ascii_lowercase();
-            let bucket_prefix = format!("{}.", self.bucket.to_ascii_lowercase());
-            if host_lower.starts_with(&bucket_prefix) {
-                Ok(host.to_string())
+            let bucket_lower = self.bucket.to_ascii_lowercase();
+            let bucket_prefix = format!("{bucket_lower}.");
+            if host.starts_with(&bucket_prefix) {
+                Ok(host)
             } else {
-                Ok(format!("{}.{host}", self.bucket))
+                Ok(format!("{bucket_lower}.{host}"))
             }
         }
     }
@@ -475,29 +696,57 @@ impl S3Config {
         Ok(segments.join("/"))
     }
 
+    /// Normalize a `ListObjectsV2` prefix or `start-after` key using the exact same segment rules
+    /// as [`Self::validate_and_normalize_key`], preserving a single trailing `/` when non-empty.
+    pub(crate) fn validate_and_normalize_prefix(prefix: &str) -> Result<String, S3Error> {
+        let norm = Self::validate_and_normalize_key(prefix)?;
+        if !norm.is_empty() && prefix.ends_with('/') {
+            Ok(format!("{norm}/"))
+        } else {
+            Ok(norm)
+        }
+    }
+
     pub(crate) fn object_path(&self, key: &str) -> Result<String, S3Error> {
         let normalized = Self::validate_and_normalize_key(key)?;
+        let base = self.endpoint_base_path();
         if self.force_path_style {
             Ok(format!(
-                "/{}/{}",
+                "{base}/{}/{}",
                 uri_encode(&self.bucket, true),
                 uri_encode(&normalized, false)
             ))
         } else {
-            Ok(format!("/{}", uri_encode(&normalized, false)))
+            Ok(format!("{base}/{}", uri_encode(&normalized, false)))
         }
     }
 
     pub(crate) fn bucket_path(&self) -> String {
+        let base = self.endpoint_base_path();
         if self.force_path_style {
-            format!("/{}", uri_encode(&self.bucket, true))
-        } else {
+            format!("{base}/{}", uri_encode(&self.bucket, true))
+        } else if base.is_empty() {
             "/".to_string()
+        } else {
+            base
+        }
+    }
+
+    pub(crate) fn create_bucket_body(&self) -> Vec<u8> {
+        let host_lower = Self::endpoint_host_lower(&self.endpoint);
+        if Self::host_is_aws(&host_lower) && !self.region.eq_ignore_ascii_case("us-east-1") {
+            format!(
+                "<CreateBucketConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><LocationConstraint>{}</LocationConstraint></CreateBucketConfiguration>",
+                self.region
+            )
+            .into_bytes()
+        } else {
+            Vec::new()
         }
     }
 
     pub(crate) fn full_url(&self, path: &str, query: &[(String, String)]) -> Result<String, S3Error> {
-        let (scheme, _) = self.scheme_and_host()?;
+        let (scheme, _, _) = self.parse_endpoint()?;
         let host = self.host_header()?;
         let base = format!("{scheme}://{host}");
         if query.is_empty() {
@@ -528,6 +777,79 @@ impl S3Config {
             extra.push(("x-amz-security-token".to_string(), tok.clone()));
         }
     }
+
+    fn status_error(
+        &self,
+        status: u16,
+        key: &str,
+        headers: &reqwest::header::HeaderMap,
+        body: String,
+    ) -> S3Error {
+        if status == 301 {
+            let actual_region = headers
+                .get("x-amz-bucket-region")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let detail = if let Some(actual) = actual_region {
+                if body.is_empty() {
+                    format!(
+                        "bucket '{}' is in region '{}' (configured '{}') — set LITEBUCKET_REGION={} or AWS_REGION={}",
+                        self.bucket, actual, self.region, actual, actual
+                    )
+                } else {
+                    format!(
+                        "bucket '{}' is in region '{}' (configured '{}') — set LITEBUCKET_REGION={} or AWS_REGION={} (response: {})",
+                        self.bucket, actual, self.region, actual, actual, body
+                    )
+                }
+            } else if body.is_empty() {
+                format!(
+                    "bucket '{}' returned 301 PermanentRedirect (configured region '{}') — verify LITEBUCKET_REGION / AWS_REGION and endpoint",
+                    self.bucket, self.region
+                )
+            } else {
+                body
+            };
+            return S3Error::Status {
+                status: 301,
+                key: key.to_string(),
+                body: detail,
+            };
+        }
+        if status == 307 {
+            let location = headers
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let actual_region = headers
+                .get("x-amz-bucket-region")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut msg = format!("S3 temporary redirect (307) on bucket '{}'", self.bucket);
+            if let Some(r) = actual_region {
+                msg.push_str(&format!(" (x-amz-bucket-region={r})"));
+            }
+            if let Some(loc) = location {
+                msg.push_str(&format!(" (location={loc})"));
+            }
+            if !body.is_empty() {
+                msg.push_str(&format!(": {body}"));
+            }
+            return S3Error::Status {
+                status: 307,
+                key: key.to_string(),
+                body: msg,
+            };
+        }
+        S3Error::Status {
+            status,
+            key: key.to_string(),
+            body,
+        }
+    }
 }
 
 #[derive(Debug, Error)]
@@ -547,12 +869,14 @@ pub enum S3Error {
 }
 
 impl S3Error {
-    /// True for transient network or 5xx/429/408 errors safe to retry with backoff.
-    /// NEVER true for `PreconditionFailed (412)`, `NotFound (404)`, or `403`.
+    /// True for transient network or 5xx/429/408/307 errors safe to retry with backoff.
+    /// NEVER true for `PreconditionFailed (412)`, `NotFound (404)`, `301`, or `403`.
     pub fn is_retryable(&self) -> bool {
         match self {
             S3Error::Http(_) => true,
-            S3Error::Status { status, .. } => matches!(status, 408 | 429 | 500 | 502 | 503 | 504),
+            S3Error::Status { status, .. } => {
+                matches!(status, 307 | 408 | 429 | 500 | 502 | 503 | 504)
+            }
             _ => false,
         }
     }
@@ -731,44 +1055,62 @@ impl S3Client {
         }
         let head_resp = head_req.send().await?;
         let head_status = head_resp.status().as_u16();
+        let head_headers = head_resp.headers().clone();
         if head_status == 200 {
             return Ok(());
         }
         if head_status == 301 {
-            let actual_region = head_resp
-                .headers()
-                .get("x-amz-bucket-region")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("unknown");
-            return Err(S3Error::Status {
-                status: 301,
-                key: self.config.bucket.clone(),
-                body: format!(
-                    "bucket '{}' is in region '{}' (configured '{}') — set LITEBUCKET_REGION={} or AWS_REGION={}",
-                    self.config.bucket, actual_region, self.config.region, actual_region, actual_region
-                ),
-            });
+            return Err(self
+                .config
+                .status_error(301, &self.config.bucket, &head_headers, String::new()));
         }
         if head_status == 403 {
             // Some object-scoped R2/IAM tokens disallow HeadBucket while permitting ListObjectsV2.
-            if self.list_prefix("__litebucket_probe__/").await.is_ok() {
-                return Ok(());
-            }
-            return Err(S3Error::Status {
-                status: head_status,
-                key: self.config.bucket.clone(),
-                body: "HeadBucket and ListObjectsV2 both returned AccessDenied (403)".into(),
-            });
+            return match self.list_prefix("__litebucket_probe__/").await {
+                Ok(_) => Ok(()),
+                Err(e) if e.is_retryable() => Err(e),
+                Err(S3Error::Status {
+                    status: 301,
+                    key,
+                    body,
+                }) => Err(S3Error::Status {
+                    status: 301,
+                    key,
+                    body,
+                }),
+                Err(S3Error::Status { status, body, .. }) => Err(S3Error::Status {
+                    status: 403,
+                    key: self.config.bucket.clone(),
+                    body: format!(
+                        "HeadBucket returned 403 AccessDenied and ListObjectsV2 probe failed with status {status}: {body}"
+                    ),
+                }),
+                Err(e) => Err(e),
+            };
+        }
+        if head_status != 404 {
+            return Err(self.config.status_error(
+                head_status,
+                &self.config.bucket,
+                &head_headers,
+                String::new(),
+            ));
         }
 
         // 2. Bucket does not exist (404) — auto-create it (handy for RustFS/MinIO/fresh buckets).
+        //    For AWS S3 outside `us-east-1`, include `<CreateBucketConfiguration><LocationConstraint>`.
+        let create_body = self.config.create_bucket_body();
+        let mut put_extra = extra;
+        if !create_body.is_empty() {
+            put_extra.push(("content-type".to_string(), "application/xml".to_string()));
+        }
         let signed = sign_request(
             "PUT",
             &host,
             &path,
             &[],
-            &extra,
-            &[],
+            &put_extra,
+            &create_body,
             &self.config.access_key,
             &self.config.secret_key,
             &self.config.region,
@@ -783,17 +1125,21 @@ impl S3Client {
         if let Some(ref tok) = self.config.session_token {
             req = req.header("x-amz-security-token", tok);
         }
+        if !create_body.is_empty() {
+            req = req
+                .header("content-type", "application/xml")
+                .body(create_body);
+        }
         let resp = req.send().await?;
         let status = resp.status().as_u16();
+        let headers = resp.headers().clone();
         if status == 200 || status == 409 {
             Ok(())
         } else {
             let body = resp.text().await.unwrap_or_default();
-            Err(S3Error::Status {
-                status,
-                key: self.config.bucket.clone(),
-                body,
-            })
+            Err(self
+                .config
+                .status_error(status, &self.config.bucket, &headers, body))
         }
     }
 
@@ -845,12 +1191,9 @@ impl S3Client {
             return Err(S3Error::NotFound(key.to_string()));
         }
         if status != 200 {
+            let headers = resp.headers().clone();
             let body = resp.text().await.unwrap_or_default();
-            return Err(S3Error::Status {
-                status,
-                key: key.to_string(),
-                body,
-            });
+            return Err(self.config.status_error(status, key, &headers, body));
         }
         let etag = resp
             .headers()
@@ -915,12 +1258,9 @@ impl S3Client {
             return Err(S3Error::NotFound(key.to_string()));
         }
         if status != 200 && status != 206 {
+            let headers = resp.headers().clone();
             let body = resp.text().await.unwrap_or_default();
-            return Err(S3Error::Status {
-                status,
-                key: key.to_string(),
-                body,
-            });
+            return Err(self.config.status_error(status, key, &headers, body));
         }
         let body = resp.bytes().await?;
         self.metrics
@@ -1015,12 +1355,9 @@ impl S3Client {
             return Err(S3Error::PreconditionFailed(key.to_string()));
         }
         if status != 200 && status != 201 {
+            let headers = resp.headers().clone();
             let err_body = resp.text().await.unwrap_or_default();
-            return Err(S3Error::Status {
-                status,
-                key: key.to_string(),
-                body: err_body,
-            });
+            return Err(self.config.status_error(status, key, &headers, err_body));
         }
         self.metrics
             .bytes_uploaded
@@ -1100,12 +1437,9 @@ impl S3Client {
         if status == 204 || status == 200 || status == 404 {
             Ok(())
         } else {
+            let headers = resp.headers().clone();
             let body = resp.text().await.unwrap_or_default();
-            Err(S3Error::Status {
-                status,
-                key: key.to_string(),
-                body,
-            })
+            Err(self.config.status_error(status, key, &headers, body))
         }
     }
 
@@ -1121,6 +1455,11 @@ impl S3Client {
         start_after: Option<&str>,
     ) -> Result<Vec<ListedObject>, S3Error> {
         const MAX_LIST_PAGES: usize = 10_000;
+        let norm_prefix = S3Config::validate_and_normalize_prefix(prefix)?;
+        let norm_start_after = match start_after {
+            Some(sa) => Some(S3Config::validate_and_normalize_prefix(sa)?),
+            None => None,
+        };
         let mut results = Vec::new();
         let mut continuation: Option<String> = None;
         let mut seen_tokens = std::collections::HashSet::new();
@@ -1129,19 +1468,19 @@ impl S3Client {
             pages += 1;
             if pages > MAX_LIST_PAGES {
                 return Err(S3Error::Config(format!(
-                    "S3 ListObjectsV2 pagination exceeded {MAX_LIST_PAGES} pages for prefix {prefix:?}"
+                    "S3 ListObjectsV2 pagination exceeded {MAX_LIST_PAGES} pages for prefix {norm_prefix:?}"
                 )));
             }
             let (page, next_token) = {
                 let mut res = None;
                 let sa = if continuation.is_none() {
-                    start_after
+                    norm_start_after.as_deref()
                 } else {
                     None
                 };
                 for attempt in 0..=self.config.max_retries {
                     match self
-                        .list_prefix_page(prefix, sa, continuation.as_deref())
+                        .list_prefix_page(&norm_prefix, sa, continuation.as_deref())
                         .await
                     {
                         Ok(pair) => {
@@ -1158,10 +1497,10 @@ impl S3Client {
                 res.unwrap()
             };
             for obj in page {
-                if !obj.key.starts_with(prefix) {
+                if !obj.key.starts_with(&norm_prefix) {
                     return Err(S3Error::Config(format!(
                         "S3 ListObjectsV2 returned out-of-prefix key {:?} for requested prefix {:?}",
-                        obj.key, prefix
+                        obj.key, norm_prefix
                     )));
                 }
                 results.push(obj);
@@ -1170,7 +1509,7 @@ impl S3Client {
                 Some(t) if !t.is_empty() => {
                     if !seen_tokens.insert(t.clone()) {
                         return Err(S3Error::Config(format!(
-                            "S3 ListObjectsV2 repeated continuation token for prefix {prefix:?}"
+                            "S3 ListObjectsV2 repeated continuation token for prefix {norm_prefix:?}"
                         )));
                     }
                     continuation = Some(t);
@@ -1225,15 +1564,12 @@ impl S3Client {
         }
         let resp = req.send().await?;
         let status = resp.status().as_u16();
+        let headers = resp.headers().clone();
         let xml = resp.text().await.unwrap_or_default();
         if status != 200 {
-            return Err(S3Error::Status {
-                status,
-                key: prefix.to_string(),
-                body: xml,
-            });
+            return Err(self.config.status_error(status, prefix, &headers, xml));
         }
-        Ok(parse_list_v2_xml(&xml))
+        parse_list_v2_xml(&xml, prefix)
     }
 
     /// Live self-test verifying that this S3/R2 bucket supports every atomic CAS & Range primitive
@@ -1390,12 +1726,17 @@ fn shared_blocking_http_client(
     if let Some(existing) = map.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return Ok(existing.clone());
     }
+    // Note: `reqwest 0.12`'s `blocking::ClientBuilder` does not expose `http2_keep_alive_*`
+    // (added in `reqwest 0.13`), so we configure aggressive TCP keepalive probes alongside
+    // `pool_idle_timeout` to detect dead NAT/CDN connections quickly.
     let client = reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .pool_max_idle_per_host(64)
         .pool_idle_timeout(Duration::from_secs(90))
         .tcp_nodelay(true)
         .tcp_keepalive(Some(Duration::from_secs(30)))
+        .tcp_keepalive_interval(Some(Duration::from_secs(10)))
+        .tcp_keepalive_retries(3)
         .http2_adaptive_window(true)
         .connect_timeout(Duration::from_millis(connect_timeout_ms))
         .timeout(Duration::from_millis(request_timeout_ms))
@@ -1484,43 +1825,61 @@ impl BlockingS3Client {
         }
         let head_resp = head_req.send()?;
         let head_status = head_resp.status().as_u16();
+        let head_headers = head_resp.headers().clone();
         if head_status == 200 {
             return Ok(());
         }
         if head_status == 301 {
-            let actual_region = head_resp
-                .headers()
-                .get("x-amz-bucket-region")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("unknown");
-            return Err(S3Error::Status {
-                status: 301,
-                key: self.config.bucket.clone(),
-                body: format!(
-                    "bucket '{}' is in region '{}' (configured '{}') — set LITEBUCKET_REGION={} or AWS_REGION={}",
-                    self.config.bucket, actual_region, self.config.region, actual_region, actual_region
-                ),
-            });
+            return Err(self
+                .config
+                .status_error(301, &self.config.bucket, &head_headers, String::new()));
         }
         if head_status == 403 {
-            if self.list_prefix("__litebucket_probe__/").is_ok() {
-                return Ok(());
-            }
-            return Err(S3Error::Status {
-                status: head_status,
-                key: self.config.bucket.clone(),
-                body: "HeadBucket and ListObjectsV2 both returned AccessDenied (403)".into(),
-            });
+            return match self.list_prefix("__litebucket_probe__/") {
+                Ok(_) => Ok(()),
+                Err(e) if e.is_retryable() => Err(e),
+                Err(S3Error::Status {
+                    status: 301,
+                    key,
+                    body,
+                }) => Err(S3Error::Status {
+                    status: 301,
+                    key,
+                    body,
+                }),
+                Err(S3Error::Status { status, body, .. }) => Err(S3Error::Status {
+                    status: 403,
+                    key: self.config.bucket.clone(),
+                    body: format!(
+                        "HeadBucket returned 403 AccessDenied and ListObjectsV2 probe failed with status {status}: {body}"
+                    ),
+                }),
+                Err(e) => Err(e),
+            };
+        }
+        if head_status != 404 {
+            return Err(self.config.status_error(
+                head_status,
+                &self.config.bucket,
+                &head_headers,
+                String::new(),
+            ));
         }
 
         // 2. Bucket does not exist (404) — auto-create it.
+        //    For AWS S3 outside `us-east-1`, include `<CreateBucketConfiguration><LocationConstraint>`.
+        let create_body = self.config.create_bucket_body();
+        let mut put_extra = extra;
+        if !create_body.is_empty() {
+            put_extra.push(("content-type".to_string(), "application/xml".to_string()));
+        }
         let signed = sign_request(
             "PUT",
             &host,
             &path,
             &[],
-            &extra,
-            &[],
+            &put_extra,
+            &create_body,
             &self.config.access_key,
             &self.config.secret_key,
             &self.config.region,
@@ -1535,17 +1894,21 @@ impl BlockingS3Client {
         if let Some(ref tok) = self.config.session_token {
             req = req.header("x-amz-security-token", tok);
         }
+        if !create_body.is_empty() {
+            req = req
+                .header("content-type", "application/xml")
+                .body(create_body);
+        }
         let resp = req.send()?;
         let status = resp.status().as_u16();
+        let headers = resp.headers().clone();
         if status == 200 || status == 409 {
             Ok(())
         } else {
             let body = resp.text().unwrap_or_default();
-            Err(S3Error::Status {
-                status,
-                key: self.config.bucket.clone(),
-                body,
-            })
+            Err(self
+                .config
+                .status_error(status, &self.config.bucket, &headers, body))
         }
     }
 
@@ -1597,12 +1960,9 @@ impl BlockingS3Client {
             return Err(S3Error::NotFound(key.to_string()));
         }
         if status != 200 {
+            let headers = resp.headers().clone();
             let body = resp.text().unwrap_or_default();
-            return Err(S3Error::Status {
-                status,
-                key: key.to_string(),
-                body,
-            });
+            return Err(self.config.status_error(status, key, &headers, body));
         }
         let etag = resp
             .headers()
@@ -1667,12 +2027,9 @@ impl BlockingS3Client {
             return Err(S3Error::NotFound(key.to_string()));
         }
         if status != 200 && status != 206 {
+            let headers = resp.headers().clone();
             let body = resp.text().unwrap_or_default();
-            return Err(S3Error::Status {
-                status,
-                key: key.to_string(),
-                body,
-            });
+            return Err(self.config.status_error(status, key, &headers, body));
         }
         let body = resp.bytes()?;
         self.metrics
@@ -1764,12 +2121,9 @@ impl BlockingS3Client {
             return Err(S3Error::PreconditionFailed(key.to_string()));
         }
         if status != 200 && status != 201 {
+            let headers = resp.headers().clone();
             let err_body = resp.text().unwrap_or_default();
-            return Err(S3Error::Status {
-                status,
-                key: key.to_string(),
-                body: err_body,
-            });
+            return Err(self.config.status_error(status, key, &headers, err_body));
         }
         self.metrics
             .bytes_uploaded
@@ -1852,18 +2206,12 @@ impl BlockingS3Client {
         let headers = resp.headers().clone();
         let resp_body = resp.text().unwrap_or_default();
         if !status.is_success() {
-            return Err(S3Error::Status {
-                status: status.as_u16(),
-                key: dst_key.to_string(),
-                body: resp_body,
-            });
+            return Err(self
+                .config
+                .status_error(status.as_u16(), dst_key, &headers, resp_body));
         }
-        let etag = headers
-            .get(ETAG)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-        Ok(etag)
+        let header_etag = headers.get(ETAG).and_then(|v| v.to_str().ok());
+        parse_copy_object_response(dst_key, &resp_body, header_etag)
     }
 
     pub fn delete_object(&self, key: &str) -> Result<(), S3Error> {
@@ -1913,12 +2261,9 @@ impl BlockingS3Client {
         if status == 204 || status == 200 || status == 404 {
             Ok(())
         } else {
+            let headers = resp.headers().clone();
             let body = resp.text().unwrap_or_default();
-            Err(S3Error::Status {
-                status,
-                key: key.to_string(),
-                body,
-            })
+            Err(self.config.status_error(status, key, &headers, body))
         }
     }
 
@@ -1932,6 +2277,11 @@ impl BlockingS3Client {
         start_after: Option<&str>,
     ) -> Result<Vec<ListedObject>, S3Error> {
         const MAX_LIST_PAGES: usize = 10_000;
+        let norm_prefix = S3Config::validate_and_normalize_prefix(prefix)?;
+        let norm_start_after = match start_after {
+            Some(sa) => Some(S3Config::validate_and_normalize_prefix(sa)?),
+            None => None,
+        };
         let mut results = Vec::new();
         let mut continuation: Option<String> = None;
         let mut seen_tokens = std::collections::HashSet::new();
@@ -1940,18 +2290,18 @@ impl BlockingS3Client {
             pages += 1;
             if pages > MAX_LIST_PAGES {
                 return Err(S3Error::Config(format!(
-                    "S3 ListObjectsV2 pagination exceeded {MAX_LIST_PAGES} pages for prefix {prefix:?}"
+                    "S3 ListObjectsV2 pagination exceeded {MAX_LIST_PAGES} pages for prefix {norm_prefix:?}"
                 )));
             }
             let (page, next_token) = {
                 let mut res = None;
                 let sa = if continuation.is_none() {
-                    start_after
+                    norm_start_after.as_deref()
                 } else {
                     None
                 };
                 for attempt in 0..=self.config.max_retries {
-                    match self.list_prefix_page(prefix, sa, continuation.as_deref()) {
+                    match self.list_prefix_page(&norm_prefix, sa, continuation.as_deref()) {
                         Ok(pair) => {
                             res = Some(pair);
                             break;
@@ -1966,10 +2316,10 @@ impl BlockingS3Client {
                 res.unwrap()
             };
             for obj in page {
-                if !obj.key.starts_with(prefix) {
+                if !obj.key.starts_with(&norm_prefix) {
                     return Err(S3Error::Config(format!(
                         "S3 ListObjectsV2 returned out-of-prefix key {:?} for requested prefix {:?}",
-                        obj.key, prefix
+                        obj.key, norm_prefix
                     )));
                 }
                 results.push(obj);
@@ -1978,7 +2328,7 @@ impl BlockingS3Client {
                 Some(t) if !t.is_empty() => {
                     if !seen_tokens.insert(t.clone()) {
                         return Err(S3Error::Config(format!(
-                            "S3 ListObjectsV2 repeated continuation token for prefix {prefix:?}"
+                            "S3 ListObjectsV2 repeated continuation token for prefix {norm_prefix:?}"
                         )));
                     }
                     continuation = Some(t);
@@ -2033,15 +2383,12 @@ impl BlockingS3Client {
         }
         let resp = req.send()?;
         let status = resp.status().as_u16();
+        let headers = resp.headers().clone();
         let xml = resp.text().unwrap_or_default();
         if status != 200 {
-            return Err(S3Error::Status {
-                status,
-                key: prefix.to_string(),
-                body: xml,
-            });
+            return Err(self.config.status_error(status, prefix, &headers, xml));
         }
-        Ok(parse_list_v2_xml(&xml))
+        parse_list_v2_xml(&xml, prefix)
     }
 
     /// Synchronous bucket self-test verifying `ensure_bucket`, `If-None-Match: *` create + 412 fence,
@@ -2203,7 +2550,39 @@ fn unescape_xml(s: &str) -> String {
     out
 }
 
-fn parse_list_v2_xml(xml: &str) -> (Vec<ListedObject>, Option<String>) {
+fn parse_copy_object_response(
+    dst_key: &str,
+    resp_body: &str,
+    header_etag: Option<&str>,
+) -> Result<String, S3Error> {
+    // AWS S3 can return HTTP 200 OK with an XML `<Error>` body if an internal error occurred
+    // while streaming the copy server-side. Surface a retryable 500 error instead of succeeding!
+    if resp_body.contains("<Error>") && !resp_body.contains("<CopyObjectResult") {
+        return Err(S3Error::Status {
+            status: 500,
+            key: dst_key.to_string(),
+            body: resp_body.to_string(),
+        });
+    }
+    let xml_etag = extract_tag(resp_body, "ETag")
+        .map(unescape_xml)
+        .filter(|s| !s.is_empty());
+    Ok(xml_etag
+        .or_else(|| header_etag.map(ToString::to_string))
+        .unwrap_or_default())
+}
+
+fn parse_list_v2_xml(xml: &str, prefix: &str) -> Result<(Vec<ListedObject>, Option<String>), S3Error> {
+    if !xml.contains("<ListBucketResult") {
+        let snippet: String = xml.chars().take(200).collect();
+        return Err(S3Error::Status {
+            status: 502,
+            key: prefix.to_string(),
+            body: format!(
+                "invalid ListObjectsV2 XML response (missing <ListBucketResult>): {snippet}"
+            ),
+        });
+    }
     let mut items = Vec::new();
     let mut rest = xml;
     while let Some(idx) = rest.find("<Contents>") {
@@ -2235,7 +2614,7 @@ fn parse_list_v2_xml(xml: &str) -> (Vec<ListedObject>, Option<String>) {
     } else {
         extract_tag(xml, "NextContinuationToken").map(unescape_xml)
     };
-    (items, next_token)
+    Ok((items, next_token))
 }
 
 #[cfg(test)]
@@ -2314,7 +2693,7 @@ mod tests {
     <ETag>&quot;def456&quot;</ETag>
   </Contents>
 </ListBucketResult>"#;
-        let (items, next) = parse_list_v2_xml(xml);
+        let (items, next) = parse_list_v2_xml(xml, "app/").unwrap();
         assert_eq!(next.as_deref(), Some("tok&1+2"));
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].key, "app/ltx/0000000000000001.ltx");
@@ -2356,7 +2735,7 @@ mod tests {
           <NextContinuationToken>should-be-ignored</NextContinuationToken>
           <Contents><Key>app/ltx/0000000000000001.ltx</Key><Size>100</Size><ETag>&quot;e1&quot;</ETag></Contents>
         </ListBucketResult>"#;
-        let (items, next) = parse_list_v2_xml(not_trunc);
+        let (items, next) = parse_list_v2_xml(not_trunc, "app/").unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(next, None);
     }
@@ -2437,7 +2816,314 @@ mod tests {
         // 6. Hostname-only matching (substring in path does not fool AWS/R2 detection)
         assert!(!S3Config::host_is_aws("evil-amazonaws.com"));
         assert!(S3Config::host_is_aws("s3.us-east-1.amazonaws.com"));
+        assert!(S3Config::host_is_aws("s3.cn-north-1.amazonaws.com.cn"));
+        assert!(!S3Config::host_is_aws("evil-amazonaws.com.cn"));
         assert!(!S3Config::host_is_r2("evil-r2.cloudflarestorage.com"));
         assert!(S3Config::host_is_r2("acct.eu.r2.cloudflarestorage.com"));
+    }
+
+    #[test]
+    fn from_lookup_namespace_isolation_all_providers_and_edge_cases() {
+        let lookup = |pairs: &[(&str, &str)]| {
+            let map: std::collections::HashMap<String, String> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect();
+            S3Config::from_lookup(move |k| map.get(k).cloned())
+        };
+
+        // 1. Half-configured credentials in ANY namespace must fail fast (never mix with AWS_*)
+        for (ak_var, sk_var) in [
+            ("LITEBUCKET_ACCESS_KEY_ID", "LITEBUCKET_SECRET_ACCESS_KEY"),
+            ("S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY"),
+            ("LITESTREAM_ACCESS_KEY_ID", "LITESTREAM_SECRET_ACCESS_KEY"),
+            ("FILESYSTEM_ACCESS_KEY_ID", "FILESYSTEM_SECRET_ACCESS_KEY"),
+            ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"),
+        ] {
+            let only_ak = lookup(&[
+                ("LITEBUCKET_BUCKET", "bkt"),
+                (ak_var, "partial-ak"),
+                ("AWS_SECRET_ACCESS_KEY", "fallback-sk"),
+            ]);
+            if ak_var != "AWS_ACCESS_KEY_ID" {
+                assert!(only_ak.is_err(), "{ak_var} without {sk_var} must fail fast");
+            }
+            let only_sk = lookup(&[
+                ("LITEBUCKET_BUCKET", "bkt"),
+                (sk_var, "partial-sk"),
+                ("AWS_ACCESS_KEY_ID", "fallback-ak"),
+            ]);
+            if sk_var != "AWS_SECRET_ACCESS_KEY" {
+                assert!(only_sk.is_err(), "{sk_var} without {ak_var} must fail fast");
+            }
+        }
+
+        // 2. Laravel Cloud FILESYSTEM_* must NOT inherit AWS_REGION, AWS_ENDPOINT_URL, or AWS_USE_PATH_STYLE_ENDPOINT
+        let lc = lookup(&[
+            ("FILESYSTEM_BUCKET", "lc-bucket"),
+            ("FILESYSTEM_ACCESS_KEY_ID", "lc-ak"),
+            ("FILESYSTEM_SECRET_ACCESS_KEY", "lc-sk"),
+            ("FILESYSTEM_ENDPOINT", "https://acct.r2.cloudflarestorage.com"),
+            ("AWS_REGION", "us-west-2"),
+            ("AWS_DEFAULT_REGION", "eu-central-1"),
+            ("AWS_ENDPOINT_URL", "https://evil.example.com"),
+            ("AWS_USE_PATH_STYLE_ENDPOINT", "false"),
+            ("AWS_SESSION_TOKEN", "sts-tok"),
+        ])
+        .unwrap();
+        assert_eq!(lc.endpoint, "https://acct.r2.cloudflarestorage.com");
+        assert_eq!(lc.region, "auto");
+        assert!(lc.force_path_style);
+        assert_eq!(lc.session_token, None);
+
+        // 3. S3_* and LITESTREAM_* isolation from AWS_* + LITESTREAM_REGION precedence
+        let ls = lookup(&[
+            ("LITESTREAM_BUCKET", "ls-bucket"),
+            ("LITESTREAM_ACCESS_KEY_ID", "ls-ak"),
+            ("LITESTREAM_SECRET_ACCESS_KEY", "ls-sk"),
+            ("LITESTREAM_ENDPOINT", "https://minio.internal:9000"),
+            ("LITESTREAM_REGION", "eu-west-1"),
+            ("LITESTREAM_REPLICA_REGION", "ap-south-1"),
+            ("AWS_ENDPOINT_URL", "https://s3.us-east-1.amazonaws.com"),
+            ("AWS_REGION", "us-east-1"),
+            ("AWS_USE_PATH_STYLE_ENDPOINT", "false"),
+        ])
+        .unwrap();
+        assert_eq!(ls.endpoint, "https://minio.internal:9000");
+        assert_eq!(ls.region, "eu-west-1");
+        assert!(ls.force_path_style);
+
+        // 4. LITEBUCKET_ENDPOINT (non-R2 like Backblaze B2) + AWS_* credentials DOES honor AWS_REGION
+        let b2 = lookup(&[
+            ("LITEBUCKET_BUCKET", "b2-db"),
+            ("LITEBUCKET_ENDPOINT", "https://s3.us-west-004.backblazeb2.com"),
+            ("AWS_ACCESS_KEY_ID", "b2-ak"),
+            ("AWS_SECRET_ACCESS_KEY", "b2-sk"),
+            ("AWS_REGION", "us-west-004"),
+            ("AWS_DEFAULT_REGION", "us-east-1"),
+        ])
+        .unwrap();
+        assert_eq!(b2.endpoint, "https://s3.us-west-004.backblazeb2.com");
+        assert_eq!(b2.region, "us-west-004");
+        assert!(b2.force_path_style);
+
+        // 5. LITEBUCKET_ENDPOINT (R2) + AWS_* credentials defaults region to "auto" (ignores AWS_REGION)
+        let r2_aws_keys = lookup(&[
+            ("LITEBUCKET_BUCKET", "r2-db"),
+            ("LITEBUCKET_ENDPOINT", "https://acct.r2.cloudflarestorage.com"),
+            ("AWS_ACCESS_KEY_ID", "r2-ak"),
+            ("AWS_SECRET_ACCESS_KEY", "r2-sk"),
+            ("AWS_REGION", "us-west-2"),
+            ("AWS_USE_PATH_STYLE_ENDPOINT", "false"),
+        ])
+        .unwrap();
+        assert_eq!(r2_aws_keys.region, "auto");
+        assert!(r2_aws_keys.force_path_style);
+
+        // 6. AWS_REGION takes precedence over AWS_DEFAULT_REGION
+        let aws_reg = lookup(&[
+            ("LITEBUCKET_BUCKET", "prod-db"),
+            ("AWS_ACCESS_KEY_ID", "ak"),
+            ("AWS_SECRET_ACCESS_KEY", "sk"),
+            ("AWS_REGION", "eu-central-1"),
+            ("AWS_DEFAULT_REGION", "us-east-1"),
+        ])
+        .unwrap();
+        assert_eq!(aws_reg.region, "eu-central-1");
+        assert_eq!(aws_reg.endpoint, "https://s3.eu-central-1.amazonaws.com");
+
+        // 7. AWS China cn-* constructs .amazonaws.com.cn and infers region from regional endpoint
+        let cn = lookup(&[
+            ("LITEBUCKET_BUCKET", "cn-db"),
+            ("AWS_ACCESS_KEY_ID", "ak"),
+            ("AWS_SECRET_ACCESS_KEY", "sk"),
+            ("AWS_REGION", "cn-north-1"),
+        ])
+        .unwrap();
+        assert_eq!(cn.endpoint, "https://s3.cn-north-1.amazonaws.com.cn");
+        assert!(!cn.force_path_style);
+
+        let inferred = lookup(&[
+            ("LITEBUCKET_BUCKET", "eu-db"),
+            ("LITEBUCKET_ENDPOINT", "https://s3.eu-west-1.amazonaws.com"),
+            ("LITEBUCKET_ACCESS_KEY_ID", "ak"),
+            ("LITEBUCKET_SECRET_ACCESS_KEY", "sk"),
+        ])
+        .unwrap();
+        assert_eq!(inferred.region, "eu-west-1");
+        assert!(!inferred.force_path_style);
+
+        // 8. Dotted AWS bucket over HTTPS defaults force_path_style=true unless explicitly false
+        let dotted = lookup(&[
+            ("LITEBUCKET_BUCKET", "my.app.sqlite"),
+            ("AWS_ACCESS_KEY_ID", "ak"),
+            ("AWS_SECRET_ACCESS_KEY", "sk"),
+            ("AWS_REGION", "us-west-2"),
+        ])
+        .unwrap();
+        assert!(dotted.force_path_style);
+
+        let dotted_forced_vh = lookup(&[
+            ("LITEBUCKET_BUCKET", "my.app.sqlite"),
+            ("AWS_ACCESS_KEY_ID", "ak"),
+            ("AWS_SECRET_ACCESS_KEY", "sk"),
+            ("LITEBUCKET_FORCE_PATH_STYLE", "false"),
+        ])
+        .unwrap();
+        assert!(!dotted_forced_vh.force_path_style);
+
+        // 9. Numeric/bool env vars with whitespace/newlines & empty strings
+        let trimmed = lookup(&[
+            ("LITEBUCKET_BUCKET", "my-db"),
+            ("AWS_ACCESS_KEY_ID", "ak"),
+            ("AWS_SECRET_ACCESS_KEY", "sk"),
+            ("S3_CONNECT_TIMEOUT_MS", " 1234\n"),
+            ("S3_REQUEST_TIMEOUT_MS", "  "),
+            ("S3_MAX_RETRIES", "5\n"),
+            ("LITEBUCKET_FORCE_PATH_STYLE", "  true\n"),
+        ])
+        .unwrap();
+        assert_eq!(trimmed.connect_timeout_ms, 1234);
+        assert_eq!(trimmed.request_timeout_ms, 30_000);
+        assert_eq!(trimmed.max_retries, 5);
+        assert!(trimmed.force_path_style);
+    }
+
+    #[test]
+    fn sigv4_host_normalization_ipv6_and_endpoint_path_prefix() {
+        // 1. IPv6 host extraction and default port stripping
+        assert_eq!(S3Config::endpoint_host_lower("http://[::1]:9000"), "::1");
+        assert_eq!(S3Config::endpoint_host_lower("https://[2001:db8::1]:443/s3"), "2001:db8::1");
+
+        let ipv6 = cfg("http://[::1]:9000", true);
+        assert_eq!(ipv6.host_header().unwrap(), "[::1]:9000");
+        assert_eq!(
+            ipv6.normalized_object_url("app/1.ltx").unwrap(),
+            "http://[::1]:9000/my-bucket/app/1.ltx"
+        );
+
+        let ipv6_default_port = cfg("http://[::1]:80", true);
+        assert_eq!(ipv6_default_port.host_header().unwrap(), "[::1]");
+
+        // 2. Uppercase host & default ports stripped (:443 for https, :80 for http)
+        let upper_https = cfg("HTTPS://S3.US-EAST-1.AMAZONAWS.COM:443", false);
+        assert_eq!(
+            upper_https.host_header().unwrap(),
+            "my-bucket.s3.us-east-1.amazonaws.com"
+        );
+        let upper_http = cfg("http://MINIO.LOCAL:80", true);
+        assert_eq!(upper_http.host_header().unwrap(), "minio.local");
+        let custom_port = cfg("https://MINIO.LOCAL:9443", true);
+        assert_eq!(custom_port.host_header().unwrap(), "minio.local:9443");
+
+        // 3. Endpoint path prefixes preserved in bucket_path, object_path, and full_url
+        let proxy = cfg("https://proxy.example.com/s3/", true);
+        assert_eq!(proxy.bucket_path(), "/s3/my-bucket");
+        assert_eq!(
+            proxy.object_path("app/ltx/0001.ltx").unwrap(),
+            "/s3/my-bucket/app/ltx/0001.ltx"
+        );
+        assert_eq!(
+            proxy.normalized_object_url("app/ltx/0001.ltx").unwrap(),
+            "https://proxy.example.com/s3/my-bucket/app/ltx/0001.ltx"
+        );
+
+        // 4. Prefix normalization matches object_path normalization while preserving trailing slash
+        assert_eq!(
+            S3Config::validate_and_normalize_prefix("./app//ltx/").unwrap(),
+            "app/ltx/"
+        );
+        assert_eq!(
+            S3Config::validate_and_normalize_prefix("./app//ltx").unwrap(),
+            "app/ltx"
+        );
+        assert_eq!(S3Config::validate_and_normalize_prefix("/").unwrap(), "");
+        assert!(S3Config::validate_and_normalize_prefix("../escape/").is_err());
+
+        // 5. CreateBucketConfiguration XML body for non-us-east-1 AWS S3
+        let mut eu_aws = cfg("https://s3.eu-west-1.amazonaws.com", false);
+        eu_aws.region = "eu-west-1".into();
+        let body = String::from_utf8(eu_aws.create_bucket_body()).unwrap();
+        assert_eq!(
+            body,
+            "<CreateBucketConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><LocationConstraint>eu-west-1</LocationConstraint></CreateBucketConfiguration>"
+        );
+        let us_aws = cfg("https://s3.us-east-1.amazonaws.com", false);
+        assert!(us_aws.create_bucket_body().is_empty());
+        let r2_cfg = cfg("https://acct.r2.cloudflarestorage.com", true);
+        assert!(r2_cfg.create_bucket_body().is_empty());
+    }
+
+    #[test]
+    fn parse_list_v2_fails_closed_on_html_and_copy_object_detects_200_xml_error() {
+        // 1. HTML proxy/CDN 200 OK page must fail closed (never return empty Ok)
+        let html = "<!doctype html><html><body>502 Bad Gateway</body></html>";
+        let err = parse_list_v2_xml(html, "app/").expect_err("HTML must not be parsed as empty list");
+        assert!(err.is_retryable());
+
+        // 2. CopyObject 200 OK with XML <Error> must return retryable server error
+        let xml_err = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Error><Code>InternalError</Code><Message>We encountered an internal error.</Message></Error>"#;
+        let copy_err = parse_copy_object_response("dst/key", xml_err, None)
+            .expect_err("200 OK XML <Error> must fail");
+        assert!(copy_err.is_retryable());
+
+        // 3. CopyObject 200 OK parses <ETag> from <CopyObjectResult> XML, falling back to header
+        let ok_xml = r#"<CopyObjectResult><ETag>&quot;deadbeef&quot;</ETag></CopyObjectResult>"#;
+        assert_eq!(
+            parse_copy_object_response("dst/key", ok_xml, Some("\"hdr\"")).unwrap(),
+            "\"deadbeef\""
+        );
+        assert_eq!(
+            parse_copy_object_response("dst/key", "<CopyObjectResult/>", Some("\"hdr\"")).unwrap(),
+            "\"hdr\""
+        );
+
+        // 4. 307 is retryable; 301 surfaces x-amz-bucket-region
+        assert!(S3Error::Status { status: 307, key: "k".into(), body: "".into() }.is_retryable());
+        assert!(!S3Error::Status { status: 301, key: "k".into(), body: "".into() }.is_retryable());
+
+        let mut hdrs = reqwest::header::HeaderMap::new();
+        hdrs.insert("x-amz-bucket-region", "eu-west-1".parse().unwrap());
+        let err301 = cfg("https://s3.us-east-1.amazonaws.com", false).status_error(
+            301,
+            "app/ltx/0001.ltx",
+            &hdrs,
+            String::new(),
+        );
+        assert!(err301.to_string().contains("eu-west-1"));
+    }
+
+    #[test]
+    fn ensure_bucket_only_creates_on_404_and_preserves_transient_errors() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Mock HTTP server that returns 503 on HEAD; ensure_bucket MUST NOT issue PUT CreateBucket!
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let saw_put = Arc::new(AtomicUsize::new(0));
+        let saw_put_bg = Arc::clone(&saw_put);
+        let handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("PUT ") {
+                    saw_put_bg.fetch_add(1, Ordering::SeqCst);
+                }
+                let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+
+        let mut c = cfg(&format!("http://{addr}"), true);
+        c.max_retries = 1;
+        let client = BlockingS3Client::new(c).unwrap();
+        let err = client.ensure_bucket().expect_err("503 must fail");
+        assert!(err.is_retryable(), "503 must remain retryable, got: {err}");
+        assert_eq!(saw_put.load(Ordering::SeqCst), 0, "503 must never trigger PUT CreateBucket");
+        handle.join().unwrap();
     }
 }

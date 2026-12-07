@@ -12,7 +12,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::body::{Body, to_bytes};
@@ -66,7 +66,7 @@ pub struct ProxySupervisor {
     role_tx: watch::Sender<ProxyRole>,
     role_rx: watch::Receiver<ProxyRole>,
     lifecycle_lock: Mutex<()>,
-    active_lease: Mutex<Option<LeaseSnapshot>>,
+    active_lease: Arc<Mutex<Option<LeaseSnapshot>>>,
     replicate_child: Mutex<Option<Child>>,
     follow_child: Mutex<Option<Child>>,
     app_child: Mutex<Option<Child>>,
@@ -102,7 +102,7 @@ impl ProxySupervisor {
             role_tx,
             role_rx,
             lifecycle_lock: Mutex::new(()),
-            active_lease: Mutex::new(None),
+            active_lease: Arc::new(Mutex::new(None)),
             replicate_child: Mutex::new(None),
             follow_child: Mutex::new(None),
             app_child: Mutex::new(None),
@@ -225,26 +225,58 @@ impl ProxySupervisor {
         }
         *self.active_lease.lock().await = Some(lease_snap.clone());
 
+        // Renew the FencedLease in the background across the entire primary activation
+        // (restore + MIGRATE_CMD + app startup + litestream sync) so migrations >2.5s never
+        // lose the lease and cause split-brain!
+        let renew_interval = Duration::from_millis((self.cfg.lease_ttl_ms as u64 / 4).max(150));
+        let (_keepalive, fenced, fenced_notify) = spawn_activation_lease_keepalive(
+            self.lease.clone(),
+            Arc::clone(&self.active_lease),
+            self.cfg.node_id.clone(),
+            renew_interval,
+        );
+
         // Stop standby upstream + follow process before restoring final snapshot
         self.stop_child_slot(&self.app_child, Duration::from_secs(3)).await;
         self.stop_child_slot(&self.follow_child, Duration::from_secs(2)).await;
 
         let _restored = self.ls.restore(force_restore).await?;
+        if fenced.load(Ordering::SeqCst) {
+            return Err("fenced out of lease during restore".into());
+        }
 
         // Run migrations (or create fresh DB file before starting litestream replicate!)
         if let Some(ref mig) = self.cfg.migrate_cmd {
             let db_str = self.ls.db_path.display().to_string();
-            let status = Command::new("sh")
+            let mut mig_child = Command::new("sh")
                 .arg("-c")
                 .arg(mig)
                 .env("DB_PATH", &db_str)
                 .env("DATABASE_URL", format!("sqlite://{db_str}"))
                 .env("SQLITE_ROLE", "primary")
-                .status()
-                .await?;
+                .kill_on_drop(true)
+                .spawn()?;
+            let status = tokio::select! {
+                res = mig_child.wait() => res?,
+                _ = fenced_notify.notified() => {
+                    error!(node = %self.cfg.node_id, "FENCED OUT during MIGRATE_CMD; killing migration child");
+                    let _ = mig_child.kill().await;
+                    let _ = mig_child.wait().await;
+                    return Err("fenced out of lease during migrate_cmd".into());
+                }
+            };
             if !status.success() {
+                if let Some(snap) = self.active_lease.lock().await.take() {
+                    let cur = self.lease.read().await.ok().flatten().unwrap_or(snap);
+                    if cur.record.holder_id == self.cfg.node_id {
+                        let _ = self.lease.release(&cur, None).await;
+                    }
+                }
                 return Err(format!("migrate command failed with {status}").into());
             }
+        }
+        if fenced.load(Ordering::SeqCst) {
+            return Err("fenced out of lease after migrate_cmd".into());
         }
 
         // Start wrapped upstream app in Primary RW mode
@@ -262,6 +294,12 @@ impl ProxySupervisor {
         *self.replicate_child.lock().await = Some(rep);
         if let Err(e) = self.ls.sync_wait(10).await {
             warn!(error = %e, "initial litestream sync -wait warning");
+        }
+
+        if fenced.load(Ordering::SeqCst) {
+            self.stop_child_slot(&self.app_child, Duration::from_secs(2)).await;
+            self.stop_child_slot(&self.replicate_child, Duration::from_secs(2)).await;
+            return Err("fenced out of lease before primary activation completed".into());
         }
 
         // Start optional background worker ONLY while Primary
@@ -442,6 +480,64 @@ impl ProxySupervisor {
         *self.active_lease.lock().await = None;
         let _ = self.role_tx.send(ProxyRole::Stopped);
     }
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn spawn_activation_lease_keepalive(
+    lease: FencedLease,
+    active_lease: Arc<Mutex<Option<LeaseSnapshot>>>,
+    node_id: String,
+    renew_interval: Duration,
+) -> (AbortOnDrop, Arc<AtomicBool>, Arc<Notify>) {
+    let fenced = Arc::new(AtomicBool::new(false));
+    let fenced_notify = Arc::new(Notify::new());
+    let fenced_bg = Arc::clone(&fenced);
+    let fenced_notify_bg = Arc::clone(&fenced_notify);
+
+    let handle = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(renew_interval);
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            let snap_opt = active_lease.lock().await.clone();
+            let Some(snap) = snap_opt else { break };
+            match lease.renew(&snap).await {
+                Ok(next) => {
+                    *active_lease.lock().await = Some(next);
+                }
+                Err(S3Error::PreconditionFailed(_)) => match lease.read().await {
+                    Ok(Some(latest))
+                        if latest.record.holder_id == node_id
+                            && latest.record.epoch == snap.record.epoch =>
+                    {
+                        *active_lease.lock().await = Some(latest.clone());
+                        if let Ok(renewed) = lease.renew(&latest).await {
+                            *active_lease.lock().await = Some(renewed);
+                        }
+                    }
+                    _ => {
+                        error!(
+                            node = %node_id,
+                            "FENCED OUT during activate_primary! Another node claimed the lease"
+                        );
+                        *active_lease.lock().await = None;
+                        fenced_bg.store(true, Ordering::SeqCst);
+                        fenced_notify_bg.notify_waiters();
+                        break;
+                    }
+                },
+                Err(e) => warn!(error = %e, "lease renew error during activate_primary"),
+            }
+        }
+    });
+    (AbortOnDrop(handle), fenced, fenced_notify)
 }
 
 fn is_write_method(m: &Method) -> bool {
@@ -696,5 +792,86 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn activation_lease_keepalive_renews_in_background_and_stops_on_drop() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let put_count = Arc::new(AtomicUsize::new(0));
+        let put_count_bg = Arc::clone(&put_count);
+
+        let server = tokio::spawn(async move {
+            let mut etag_seq = 0usize;
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("PUT ") {
+                    etag_seq += 1;
+                    put_count_bg.fetch_add(1, Ordering::SeqCst);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nETag: \"e{etag_seq}\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                }
+            }
+        });
+
+        let s3_cfg = S3Config {
+            endpoint: format!("http://{addr}"),
+            bucket: "test-bkt".into(),
+            region: "us-east-1".into(),
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            session_token: None,
+            force_path_style: true,
+            connect_timeout_ms: 2000,
+            request_timeout_ms: 2000,
+            max_retries: 0,
+        };
+        let s3 = S3Client::new(s3_cfg).unwrap();
+        let lease = FencedLease::new(s3, "proxy/lease.json", 400);
+        let snap = lease.try_acquire_fresh("proxy-1").await.unwrap();
+        assert_eq!(put_count.load(Ordering::SeqCst), 1);
+
+        let active_lease = Arc::new(Mutex::new(Some(snap)));
+        let (keepalive, fenced, _notify) = spawn_activation_lease_keepalive(
+            lease,
+            Arc::clone(&active_lease),
+            "proxy-1".into(),
+            Duration::from_millis(80),
+        );
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        drop(keepalive);
+
+        assert!(!fenced.load(Ordering::SeqCst));
+        let count_after_drop = put_count.load(Ordering::SeqCst);
+        assert!(
+            count_after_drop >= 3,
+            "expected >=2 background lease renewals during activation, got {} total PUTs",
+            count_after_drop
+        );
+        // Confirm keepalive actually stopped after drop
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        assert_eq!(put_count.load(Ordering::SeqCst), count_after_drop);
+        server.abort();
     }
 }

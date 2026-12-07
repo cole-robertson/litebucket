@@ -86,7 +86,10 @@ pub fn sign_request(
         .join("&");
 
     let mut headers: Vec<(String, String)> = vec![
-        ("host".to_string(), sanitize_header_component(host.trim())),
+        (
+            "host".to_string(),
+            sanitize_header_component(&host.trim().to_ascii_lowercase()),
+        ),
         ("x-amz-content-sha256".to_string(), content_sha256.clone()),
         ("x-amz-date".to_string(), amz_date.clone()),
     ];

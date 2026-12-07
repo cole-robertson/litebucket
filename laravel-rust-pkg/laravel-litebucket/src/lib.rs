@@ -75,31 +75,178 @@ pub mod prelude {
     pub use crate::LiteBucketTenancy;
 }
 
-fn is_truthy_env(val: &str) -> bool {
-    matches!(val.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+fn parse_optional_bool_str(val: &str) -> Option<bool> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" => Some(true),
+        "0" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_optional_sync_mode(val: &str) -> Option<SyncMode> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "strict" => Some(SyncMode::Strict),
+        "batched" | "async" => Some(SyncMode::Batched),
+        _ => None,
+    }
+}
+
+fn std_env_non_empty(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn env_non_empty(env: &Env, key: &str) -> Option<String> {
+    match env.get::<String>(key) {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        None => std_env_non_empty(key),
+    }
+}
+
+fn is_litebucket_scheme(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.len() >= 13 && trimmed[..13].eq_ignore_ascii_case("litebucket://")
 }
 
 /// Returns `true` when Cloud VFS is configured via `DATABASE_URL=litebucket://<prefix>` or
 /// `DB_CONNECTION=litebucket`.
 pub fn is_cloud_mode() -> bool {
-    std::env::var("DATABASE_URL")
-        .ok()
-        .and_then(|u| parse_litebucket_url(&u))
-        .is_some()
-        || std::env::var("DB_CONNECTION")
-            .ok()
-            .map(|v| v.trim().eq_ignore_ascii_case("litebucket"))
-            .unwrap_or(false)
+    std_env_non_empty("DATABASE_URL")
+        .is_some_and(|u| is_litebucket_scheme(&u))
+        || std_env_non_empty("DB_CONNECTION")
+            .is_some_and(|v| v.eq_ignore_ascii_case("litebucket"))
 }
 
 fn is_cloud_mode_from_env(env: &Env) -> bool {
-    env.get::<String>("DATABASE_URL")
-        .and_then(|u| parse_litebucket_url(&u))
-        .is_some()
-        || env
-            .get::<String>("DB_CONNECTION")
-            .map(|v| v.trim().eq_ignore_ascii_case("litebucket"))
-            .unwrap_or(false)
+    env_non_empty(env, "DATABASE_URL").is_some_and(|u| is_litebucket_scheme(&u))
+        || env_non_empty(env, "DB_CONNECTION").is_some_and(|v| v.eq_ignore_ascii_case("litebucket"))
+}
+
+/// Parse and translate a `litebucket://<prefix>[?sync=strict&...]` URL into a
+/// `sqlx-sqlite`-compatible LiteBucket RFC 3986 matrix URL
+/// (`sqlite://<prefix>;prefix=...;...?mode=rwc&vfs=litebucket`).
+///
+/// - Returns `Ok(None)` when `url` does not use the `litebucket://` scheme.
+/// - Returns `Err(reason)` when `url` uses `litebucket://` (case-insensitive) but is malformed
+///   (empty/traversal prefix, `#fragment`, whitespace, forbidden characters, or unknown query param).
+pub fn try_translate_litebucket_url(url: &str) -> Result<Option<String>, String> {
+    let trimmed = url.trim();
+    if !is_litebucket_scheme(trimmed) {
+        return Ok(None);
+    }
+    if trimmed.contains('#') {
+        return Err(format!(
+            "invalid litebucket:// URL {trimmed:?}: URL fragments ('#') are not allowed"
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!(
+            "invalid litebucket:// URL {trimmed:?}: whitespace and control characters are not allowed"
+        ));
+    }
+
+    let rest = &trimmed[13..];
+    let (raw_prefix, raw_query) = match rest.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (rest, None),
+    };
+    let trimmed_prefix = raw_prefix.trim_matches('/');
+    if trimmed_prefix.is_empty()
+        || trimmed_prefix
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(format!(
+            "invalid litebucket:// URL {trimmed:?}: prefix must be non-empty without empty/dot/traversal segments"
+        ));
+    }
+    let clean = validate_prefix_template(trimmed_prefix)?;
+    let encoded_prefix = percent_encode_query_value(&clean);
+
+    let mut deduped: Vec<(String, String)> = Vec::new();
+    if let Some(q) = raw_query {
+        if q.contains('?') {
+            return Err(format!(
+                "invalid litebucket:// URL {trimmed:?}: unexpected extra '?' in query string"
+            ));
+        }
+        for pair in q.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (raw_k, raw_v) = match pair.split_once('=') {
+                Some((k, v)) => (k.trim(), v.trim()),
+                None => (pair.trim(), "1"),
+            };
+            if raw_k.is_empty() {
+                continue;
+            }
+            let lower_key = raw_k.to_ascii_lowercase();
+            let canonical_key = match lower_key.as_str() {
+                "sync" | "sync_mode" => "sync",
+                "write_lease" => "write_lease",
+                "refresh_ms" => "refresh_ms",
+                "flush_ms" => "flush_ms",
+                "disk_cache_mb" => "disk_cache_mb",
+                "disk_cache_dir" => "disk_cache_dir",
+                "disk_cache_persistent" => "disk_cache_persistent",
+                "compact_every" => "compact_every",
+                "retain_txids" => "retain_txids",
+                "retain_hours" => "retain_hours",
+                "prefetch" => "prefetch",
+                "prefetch_mb" => "prefetch_mb",
+                "readahead" => "readahead",
+                "max_unflushed_mb" => "max_unflushed_mb",
+                "tenant_key_id" => "tenant_key_id",
+                "pin_txid" => "pin_txid",
+                "shared" => "shared",
+                "isolated" => "isolated",
+                "cache_pages" => "cache_pages",
+                "flush_max_pages" => "flush_max_pages",
+                "auto_refresh" => "auto_refresh",
+                _ => {
+                    return Err(format!(
+                        "invalid litebucket:// URL {trimmed:?}: unknown query parameter {raw_k:?}"
+                    ));
+                }
+            };
+            if raw_v.is_empty()
+                || raw_v.contains(';')
+                || raw_v.contains('&')
+                || raw_v.contains('?')
+                || raw_v.contains('#')
+                || raw_v.contains('%')
+                || raw_v.contains('\0')
+            {
+                return Err(format!(
+                    "invalid litebucket:// URL {trimmed:?}: invalid value {raw_v:?} for parameter {canonical_key:?}"
+                ));
+            }
+            // Dedupe case-insensitive query keys (last wins, no duplicate matrix params).
+            if let Some(pos) = deduped.iter().position(|(k, _)| k == canonical_key) {
+                deduped.remove(pos);
+            }
+            deduped.push((canonical_key.to_string(), raw_v.to_string()));
+        }
+    }
+
+    let mut matrix = vec![format!("prefix={encoded_prefix}")];
+    for (k, v) in deduped {
+        matrix.push(format!("{k}={}", percent_encode_query_value(&v)));
+    }
+    Ok(Some(format!(
+        "sqlite://{clean};{}?mode=rwc&vfs=litebucket",
+        matrix.join(";")
+    )))
 }
 
 /// Translate a `litebucket://<prefix>[?sync=strict&...]` URL into a `sqlx-sqlite`-compatible
@@ -107,60 +254,47 @@ fn is_cloud_mode_from_env(env: &Env) -> bool {
 ///
 /// Returns `None` if `url` is not a valid `litebucket://` URL.
 pub fn translate_litebucket_url(url: &str) -> Option<String> {
-    let (raw_prefix, params) = parse_litebucket_url(url)?;
-    let clean = validate_prefix_template(&raw_prefix).ok()?;
-    let encoded_prefix = percent_encode_query_value(&clean);
-    let mut matrix = vec![format!("prefix={encoded_prefix}")];
-    for (k, v) in params {
-        let key = k.to_ascii_lowercase();
-        if matches!(
-            key.as_str(),
-            "sync"
-                | "write_lease"
-                | "refresh_ms"
-                | "flush_ms"
-                | "disk_cache_mb"
-                | "disk_cache_persistent"
-                | "compact_every"
-                | "retain_txids"
-                | "retain_hours"
-                | "prefetch"
-                | "prefetch_mb"
-                | "tenant_key_id"
-        ) && !v.is_empty()
-            && !v.contains(';')
-            && !v.contains('&')
-            && !v.contains('?')
-            && !v.contains('\0')
-        {
-            matrix.push(format!("{key}={}", percent_encode_query_value(&v)));
-        }
-    }
-    Some(format!(
-        "sqlite://{clean};{}?mode=rwc&vfs=litebucket",
-        matrix.join(";")
-    ))
+    try_translate_litebucket_url(url).ok().flatten()
 }
 
 fn default_prefix(cli_prefix: Option<String>) -> String {
     cli_prefix
-        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
         .or_else(|| {
-            std::env::var("DATABASE_URL")
-                .ok()
+            std_env_non_empty("DATABASE_URL")
                 .and_then(|u| parse_litebucket_url(&u).map(|(p, _)| p))
         })
-        .or_else(|| {
-            std::env::var("LITEBUCKET_PREFIX")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        })
-        .or_else(|| {
-            std::env::var("S3_PREFIX")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        })
+        .or_else(|| std_env_non_empty("LITEBUCKET_PREFIX"))
+        .or_else(|| std_env_non_empty("S3_PREFIX"))
         .unwrap_or_else(|| "app/db".to_string())
+}
+
+fn default_prefix_from_env(env: &Env, cli_prefix: Option<String>) -> String {
+    cli_prefix
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            env_non_empty(env, "DATABASE_URL")
+                .and_then(|u| {
+                    try_translate_litebucket_url(&u)
+                        .ok()
+                        .flatten()
+                        .and_then(|_| parse_litebucket_url_ci(&u).map(|(p, _)| p))
+                })
+        })
+        .or_else(|| env_non_empty(env, "LITEBUCKET_PREFIX"))
+        .or_else(|| env_non_empty(env, "S3_PREFIX"))
+        .unwrap_or_else(|| "app/db".to_string())
+}
+
+fn parse_litebucket_url_ci(url: &str) -> Option<(String, Vec<(String, String)>)> {
+    let trimmed = url.trim();
+    if !is_litebucket_scheme(trimmed) {
+        return None;
+    }
+    let normalized = format!("litebucket://{}", &trimmed[13..]);
+    parse_litebucket_url(&normalized)
 }
 
 fn percent_encode_query_value(raw: &str) -> String {
@@ -309,10 +443,9 @@ fn run_blocking_s3_with_bucket<T: Send + 'static>(
 
 fn render_tenant_prefix(template: &str, tenant_id: &str) -> Result<String, String> {
     let clean_tid = sanitize_tenant_id(tenant_id)?;
-    let clean_tpl = validate_prefix_template(template)?;
-    Ok(clean_tpl
-        .replace("%{tenant}", &clean_tid)
-        .replace("{tenant}", &clean_tid))
+    let normalized_tpl = template.replace("%{tenant}", "{tenant}");
+    let clean_tpl = validate_prefix_template(&normalized_tpl)?;
+    Ok(clean_tpl.replace("{tenant}", &clean_tid))
 }
 
 /// Plug-and-play `laravel-tenanted` `check_exists` hook backed by S3/R2!
@@ -535,18 +668,18 @@ fn forward_loop_token() -> Option<String> {
         "LITEBUCKET_FORWARD_SECRET",
         "APP_KEY",
         "LITEBUCKET_ENCRYPTION_KEY",
-        "AWS_SECRET_ACCESS_KEY",
+        "LITEBUCKET_SECRET_ACCESS_KEY",
+        "S3_SECRET_ACCESS_KEY",
+        "LITESTREAM_SECRET_ACCESS_KEY",
         "FILESYSTEM_SECRET_ACCESS_KEY",
+        "AWS_SECRET_ACCESS_KEY",
     ] {
-        if let Ok(v) = std::env::var(key) {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                let mac = litebucket_cas::sigv4::hmac_sha256_hex(
-                    trimmed.as_bytes(),
-                    b"litebucket-write-forward-v1",
-                );
-                return Some(mac[..32].to_string());
-            }
+        if let Some(trimmed) = std_env_non_empty(key) {
+            let mac = litebucket_cas::sigv4::hmac_sha256_hex(
+                trimmed.as_bytes(),
+                b"litebucket-write-forward-v1",
+            );
+            return Some(mac[..32].to_string());
         }
     }
     None
@@ -581,10 +714,28 @@ fn is_strict_production_env() -> bool {
         .is_some_and(|env| matches!(env.as_str(), "production" | "prod" | "staging"))
 }
 
+fn forwarded_header_is_https(header_val: &str) -> bool {
+    let first_hop = header_val.split(',').next().unwrap_or("");
+    for param in first_hop.split(';') {
+        if let Some((k, v)) = param.split_once('=')
+            && k.trim().eq_ignore_ascii_case("proto")
+        {
+            let cleaned = v.trim().trim_matches('"');
+            return cleaned.eq_ignore_ascii_case("https");
+        }
+    }
+    false
+}
+
 fn should_set_secure_cookie_from_headers(
     headers: &laravel::http::HeaderMap,
     uri_scheme: Option<&str>,
 ) -> bool {
+    if let Some(explicit) = std_env_non_empty("SESSION_SECURE_COOKIE")
+        .and_then(|v| parse_optional_bool_str(&v))
+    {
+        return explicit;
+    }
     if uri_scheme.is_some_and(|s| s.eq_ignore_ascii_case("https")) {
         return true;
     }
@@ -600,21 +751,21 @@ fn should_set_secure_cookie_from_headers(
         return true;
     }
     if headers
+        .get("x-forwarded-ssl")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("on"))
+    {
+        return true;
+    }
+    if headers
         .get("forwarded")
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.to_ascii_lowercase().contains("proto=https"))
+        .is_some_and(forwarded_header_is_https)
     {
         return true;
     }
-    if std::env::var("SESSION_SECURE_COOKIE")
-        .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-    {
-        return true;
-    }
-    std::env::var("APP_URL")
-        .ok()
-        .is_some_and(|v| v.trim().to_ascii_lowercase().starts_with("https://"))
+    std_env_non_empty("APP_URL")
+        .is_some_and(|v| v.to_ascii_lowercase().starts_with("https://"))
 }
 
 #[cfg(test)]
@@ -700,6 +851,49 @@ fn append_txid_cookie_header(
     }
 }
 
+fn wait_cold_standby_for_txid(prefix: &str, target_txid: u64, max_wait_ms: u64) {
+    let Ok(s3_cfg) = S3Config::from_env() else {
+        return;
+    };
+    let bucket = s3_cfg.bucket.clone();
+    let Ok(client) = BlockingS3Client::new(s3_cfg) else {
+        return;
+    };
+    let store: Arc<dyn BlockingObjectStore> = Arc::new(client);
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_millis(max_wait_ms.min(2000));
+    loop {
+        if let Some(eff) = effective_txid_for_prefix(Some(prefix)) {
+            if eff < target_txid {
+                let rem = deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .as_millis() as u64;
+                let _ = catch_up_to_txid(Some(prefix), target_txid, rem);
+            }
+            return;
+        }
+        match litebucket_vfs::inspect_prefix_with_store(Arc::clone(&store), prefix) {
+            Ok(rep) if rep.head_txid >= target_txid => {
+                // Stash manifest + ltx listing for zero-RTT open by the handler.
+                let _ = litebucket_vfs::s3_prefix_exists_and_prefetch(
+                    store.as_ref(),
+                    &bucket,
+                    prefix,
+                );
+                return;
+            }
+            Ok(_) => {}
+            Err(_) => return,
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return;
+        }
+        let sleep_for = (deadline - now).min(std::time::Duration::from_millis(25));
+        std::thread::sleep(sleep_for);
+    }
+}
+
 async fn maybe_catch_up_from_txid_cookie(
     cookie_header: Option<&str>,
     active_prefix: Option<&str>,
@@ -728,13 +922,27 @@ async fn maybe_catch_up_from_txid_cookie(
         .map(|s| s.to_string())
         .or(cookie_prefix);
     // ~50 ns RAM fast path: skip spawn_blocking & S3 entirely when already caught up!
-    if let Some(eff) = effective_txid_for_prefix(lookup_prefix.as_deref())
-        && eff < target_txid
-    {
-        let _ = tokio::task::spawn_blocking(move || {
-            catch_up_to_txid(lookup_prefix.as_deref(), target_txid, 500)
-        })
-        .await;
+    match effective_txid_for_prefix(lookup_prefix.as_deref()) {
+        Some(eff) if eff >= target_txid => {}
+        Some(_) => {
+            let _ = tokio::task::spawn_blocking(move || {
+                catch_up_to_txid(lookup_prefix.as_deref(), target_txid, 500)
+            })
+            .await;
+        }
+        None if target_txid > 0 => {
+            // Cold standby: DB is not open locally yet — wait briefly for Primary's batched flush
+            // to land in S3 so the handler's cold open observes at least `target_txid`.
+            let cold_prefix = lookup_prefix
+                .or_else(|| is_cloud_mode().then(|| default_prefix(None)));
+            if let Some(p) = cold_prefix {
+                let _ = tokio::task::spawn_blocking(move || {
+                    wait_cold_standby_for_txid(&p, target_txid, 500);
+                })
+                .await;
+            }
+        }
+        None => {}
     }
 }
 
@@ -834,7 +1042,8 @@ async fn try_forward_to_write_owner(
             None,
         ));
     }
-    let target_str = format!("{}{}", owner_base_url.trim_end_matches('/'), path_and_query);
+    let normalized_base = base_url.as_str().trim_end_matches('/');
+    let target_str = format!("{normalized_base}{path_and_query}");
     let target_url = match reqwest::Url::parse(&target_str) {
         Ok(u)
             if u.scheme() == base_url.scheme()
@@ -871,6 +1080,7 @@ async fn try_forward_to_write_owner(
     };
 
     let mut out = forward_http_client().request(method, target_url);
+    let has_host_header = parts.headers.contains_key(laravel::http::header::HOST);
     for (k, v) in &parts.headers {
         let name = k.as_str();
         // Strip ONLY static RFC 9110 hop-by-hop headers (never honor untrusted client `Connection`
@@ -884,6 +1094,11 @@ async fn try_forward_to_write_owner(
         if let Ok(val) = v.to_str() {
             out = out.header(name, val);
         }
+    }
+    if !has_host_header
+        && let Some(authority) = parts.uri.authority()
+    {
+        out = out.header("host", authority.as_str());
     }
     let fwd_val = forward_loop_token().unwrap_or_else(|| "1".to_string());
     out = out.header("x-litebucket-forwarded", fwd_val);
@@ -1035,6 +1250,33 @@ impl WriteForwardingMiddleware {
             prefix: Some(prefix.into()),
         }
     }
+
+    async fn resolve_active_prefix(&self) -> Option<String> {
+        #[cfg(feature = "tenanted")]
+        if let Some(tid) = laravel_tenanted::current()
+            .and_then(|raw| sanitize_tenant_id(&raw).ok())
+        {
+            if let Some(ref p) = self.prefix
+                && (p.contains("{tenant}") || p.contains("%{tenant}"))
+            {
+                return Some(p.replace("%{tenant}", &tid).replace("{tenant}", &tid));
+            }
+            let from_mgr = match laravel_tenanted::manager().await {
+                Ok(mgr) => mgr
+                    .config
+                    .render_url(&tid)
+                    .ok()
+                    .and_then(|url| extract_prefix_from_sqlite_url(&url)),
+                Err(_) => None,
+            };
+            return Some(from_mgr.unwrap_or_else(|| format!("tenants/{tid}/main")));
+        }
+
+        self.prefix
+            .as_ref()
+            .filter(|p| !p.contains("{tenant}") && !p.contains("%{tenant}"))
+            .cloned()
+    }
 }
 
 impl laravel::http::Middleware for WriteForwardingMiddleware {
@@ -1051,45 +1293,7 @@ impl laravel::http::Middleware for WriteForwardingMiddleware {
         let is_secure_req =
             should_set_secure_cookie_from_headers(request.headers(), request.uri().scheme_str());
         let is_forwarded_in = is_valid_forwarded_header(request.header("x-litebucket-forwarded"));
-        let active_prefix_owned: Option<String> = if let Some(ref p) = self.prefix {
-            #[cfg(feature = "tenanted")]
-            {
-                if p.contains("{tenant}") {
-                    laravel_tenanted::current()
-                        .and_then(|raw| sanitize_tenant_id(&raw).ok())
-                        .map(|tid| p.replace("{tenant}", &tid))
-                } else {
-                    Some(p.clone())
-                }
-            }
-            #[cfg(not(feature = "tenanted"))]
-            {
-                Some(p.clone())
-            }
-        } else {
-            #[cfg(feature = "tenanted")]
-            {
-                if let Some(tid) = laravel_tenanted::current()
-                    .and_then(|raw| sanitize_tenant_id(&raw).ok())
-                {
-                    let from_mgr = match laravel_tenanted::manager().await {
-                        Ok(mgr) => mgr
-                            .config
-                            .render_url(&tid)
-                            .ok()
-                            .and_then(|url| extract_prefix_from_sqlite_url(&url)),
-                        Err(_) => None,
-                    };
-                    Some(from_mgr.unwrap_or_else(|| format!("tenants/{tid}/main")))
-                } else {
-                    None
-                }
-            }
-            #[cfg(not(feature = "tenanted"))]
-            {
-                None
-            }
-        };
+        let active_prefix_owned = self.resolve_active_prefix().await;
 
         // Cross-replica read-your-writes for GET/HEAD carrying signed `_lb_txid` watermark cookie
         // (100% inert when LITEBUCKET_ADVERTISE_ADDR is unset; ~50 ns RAM fast path when warm!).
@@ -1102,9 +1306,12 @@ impl laravel::http::Middleware for WriteForwardingMiddleware {
         }
 
         let owner_opt = if is_mut && !is_forwarded_in {
-            match write_owner_addr_for(active_prefix_owned.as_deref()) {
-                Some(addr) if !addr.is_empty() => Some(addr),
-                _ => {
+            match write_owner_addr_for(active_prefix_owned.as_deref())
+                .map(|a| a.trim().to_string())
+                .filter(|a| !a.is_empty())
+            {
+                Some(addr) => Some(addr),
+                None => {
                     // Cold multi-tenant DB not yet open locally: probe `write_lock.json` via
                     // 3s RAM cache (inert when LITEBUCKET_ADVERTISE_ADDR is unset).
                     if horizontal_mode_enabled()
@@ -1118,6 +1325,7 @@ impl laravel::http::Middleware for WriteForwardingMiddleware {
                         .await
                         .ok()
                         .flatten()
+                        .map(|a| a.trim().to_string())
                         .filter(|a| !a.is_empty())
                     } else {
                         None
@@ -1253,7 +1461,8 @@ where
     let req = if is_mut
         && !is_forwarded_in
         && let Some(owner_url) = owner_resolver()
-        && !owner_url.is_empty()
+            .map(|a| a.trim().to_string())
+            .filter(|a| !a.is_empty())
     {
         match try_forward_to_write_owner(req, &owner_url).await {
             Ok((mut resp, upstream_txid)) => {
@@ -1359,10 +1568,33 @@ where
     unreachable!()
 }
 
+#[derive(Debug, Clone, Default)]
+struct BuilderOverrides {
+    sync_mode: bool,
+    write_lease: bool,
+    disk_cache_mb: bool,
+    disk_cache_persistent: bool,
+    refresh_interval_ms: bool,
+    compact_every_txids: bool,
+    retain_txids: bool,
+    retain_hours: bool,
+    prefetch: bool,
+    write_forwarding_prefix: bool,
+}
+
+#[derive(Debug, Default)]
+struct ResolvedProviderState {
+    advertise_addr_present: bool,
+    write_forwarding_prefix: Option<String>,
+    cloud_mode_detected: bool,
+    config_error: Option<String>,
+}
+
 /// Fluent configuration builder passed to [`WithLiteBucket::with_litebucket_using`].
 #[derive(Debug, Clone)]
 pub struct LiteBucketBuilder {
     defaults: DefaultVfsDefaults,
+    overrides: BuilderOverrides,
     default_vfs: Option<bool>,
     write_forwarding: Option<bool>,
     write_forwarding_prefix: Option<String>,
@@ -1384,44 +1616,34 @@ impl LiteBucketBuilder {
     /// - `retain_hours = 168` (7-day wall-clock PITR with 5m L1 / 1h L2 rollup)
     /// - `SyncMode::Batched`, `shared_pool = true`, `write_lease = true`, `disk_cache_mb = 64`
     pub fn from_env() -> Self {
-        let sync_mode = std::env::var("LITEBUCKET_SYNC_MODE")
-            .ok()
-            .map(|s| SyncMode::parse(&s))
+        let sync_mode = std_env_non_empty("LITEBUCKET_SYNC_MODE")
+            .and_then(|s| parse_optional_sync_mode(&s))
             .unwrap_or(SyncMode::Batched);
-        let write_lease = std::env::var("LITEBUCKET_WRITE_LEASE")
-            .ok()
-            .map(|v| is_truthy_env(&v))
+        let write_lease = std_env_non_empty("LITEBUCKET_WRITE_LEASE")
+            .and_then(|v| parse_optional_bool_str(&v))
             .unwrap_or(true);
-        let disk_cache_mb = std::env::var("LITEBUCKET_DISK_CACHE_MB")
-            .ok()
+        let disk_cache_mb = std_env_non_empty("LITEBUCKET_DISK_CACHE_MB")
             .and_then(|s| s.parse().ok())
             .unwrap_or(64);
-        let disk_cache_persistent = std::env::var("LITEBUCKET_DISK_CACHE_PERSISTENT")
-            .ok()
-            .map(|v| is_truthy_env(&v))
+        let disk_cache_persistent = std_env_non_empty("LITEBUCKET_DISK_CACHE_PERSISTENT")
+            .and_then(|v| parse_optional_bool_str(&v))
             .unwrap_or(false);
-        let refresh_interval_ms = std::env::var("LITEBUCKET_REFRESH_MS")
-            .ok()
+        let refresh_interval_ms = std_env_non_empty("LITEBUCKET_REFRESH_MS")
             .and_then(|s| s.parse().ok())
             .unwrap_or(500);
-        let compact_every_txids = std::env::var("LITEBUCKET_COMPACT_EVERY")
-            .ok()
+        let compact_every_txids = std_env_non_empty("LITEBUCKET_COMPACT_EVERY")
             .and_then(|s| s.parse().ok())
             .unwrap_or(16);
-        let retain_txids = std::env::var("LITEBUCKET_RETAIN_TXIDS")
-            .ok()
-            .and_then(|s| s.trim().parse().ok());
-        let retain_hours = std::env::var("LITEBUCKET_RETAIN_HOURS")
-            .ok()
-            .and_then(|s| s.trim().parse().ok())
+        let retain_txids = std_env_non_empty("LITEBUCKET_RETAIN_TXIDS")
+            .and_then(|s| s.parse().ok());
+        let retain_hours = std_env_non_empty("LITEBUCKET_RETAIN_HOURS")
+            .and_then(|s| s.parse().ok())
             .unwrap_or(168);
-        let prefetch_full = std::env::var("LITEBUCKET_PREFETCH")
-            .ok()
-            .map(|v| v.trim().eq_ignore_ascii_case("full"))
+        let prefetch_full = std_env_non_empty("LITEBUCKET_PREFETCH")
+            .map(|v| v.eq_ignore_ascii_case("full"))
             .unwrap_or(false);
-        let prefetch_mb = std::env::var("LITEBUCKET_PREFETCH_MB")
-            .ok()
-            .and_then(|s| s.trim().parse().ok());
+        let prefetch_mb = std_env_non_empty("LITEBUCKET_PREFETCH_MB")
+            .and_then(|s| s.parse().ok());
 
         Self {
             defaults: DefaultVfsDefaults {
@@ -1437,17 +1659,13 @@ impl LiteBucketBuilder {
                 prefetch_full,
                 prefetch_mb,
             },
+            overrides: BuilderOverrides::default(),
             default_vfs: None,
             write_forwarding: None,
-            write_forwarding_prefix: std::env::var("DATABASE_URL")
-                .ok()
-                .and_then(|u| parse_litebucket_url(&u).map(|(p, _)| p))
-                .or_else(|| {
-                    std::env::var("LITEBUCKET_PREFIX")
-                        .or_else(|_| std::env::var("S3_PREFIX"))
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                }),
+            write_forwarding_prefix: std_env_non_empty("DATABASE_URL")
+                .and_then(|u| parse_litebucket_url_ci(&u).map(|(p, _)| p))
+                .or_else(|| std_env_non_empty("LITEBUCKET_PREFIX"))
+                .or_else(|| std_env_non_empty("S3_PREFIX")),
             write_forwarding_on_web: false,
             write_forwarding_on_api: false,
             write_forwarding_registered: false,
@@ -1455,39 +1673,108 @@ impl LiteBucketBuilder {
         }
     }
 
+    fn resolve_defaults_with_env(&self, env: &Env) -> DefaultVfsDefaults {
+        let mut d = self.defaults;
+        if !self.overrides.sync_mode
+            && let Some(mode) =
+                env_non_empty(env, "LITEBUCKET_SYNC_MODE").and_then(|s| parse_optional_sync_mode(&s))
+        {
+            d.sync_mode = Some(mode);
+        }
+        if !self.overrides.write_lease
+            && let Some(wl) =
+                env_non_empty(env, "LITEBUCKET_WRITE_LEASE").and_then(|v| parse_optional_bool_str(&v))
+        {
+            d.write_lease = wl;
+        }
+        if !self.overrides.disk_cache_mb
+            && let Some(mb) =
+                env_non_empty(env, "LITEBUCKET_DISK_CACHE_MB").and_then(|s| s.parse().ok())
+        {
+            d.disk_cache_mb = mb;
+        }
+        if !self.overrides.disk_cache_persistent
+            && let Some(p) = env_non_empty(env, "LITEBUCKET_DISK_CACHE_PERSISTENT")
+                .and_then(|v| parse_optional_bool_str(&v))
+        {
+            d.disk_cache_persistent = p;
+        }
+        if !self.overrides.refresh_interval_ms
+            && let Some(ms) =
+                env_non_empty(env, "LITEBUCKET_REFRESH_MS").and_then(|s| s.parse().ok())
+        {
+            d.refresh_interval_ms = ms;
+        }
+        if !self.overrides.compact_every_txids
+            && let Some(c) =
+                env_non_empty(env, "LITEBUCKET_COMPACT_EVERY").and_then(|s| s.parse().ok())
+        {
+            d.compact_every_txids = c;
+        }
+        if !self.overrides.retain_txids
+            && let Some(r) =
+                env_non_empty(env, "LITEBUCKET_RETAIN_TXIDS").and_then(|s| s.parse().ok())
+        {
+            d.retain_txids = Some(r);
+        }
+        if !self.overrides.retain_hours
+            && let Some(h) =
+                env_non_empty(env, "LITEBUCKET_RETAIN_HOURS").and_then(|s| s.parse().ok())
+        {
+            d.retain_hours = h;
+        }
+        if !self.overrides.prefetch {
+            if let Some(pf) = env_non_empty(env, "LITEBUCKET_PREFETCH") {
+                d.prefetch_full = pf.eq_ignore_ascii_case("full");
+            }
+            if let Some(mb) =
+                env_non_empty(env, "LITEBUCKET_PREFETCH_MB").and_then(|s| s.parse().ok())
+            {
+                d.prefetch_mb = Some(mb);
+            }
+        }
+        d
+    }
+
     /// Set the default sync mode (`SyncMode::Batched` or `SyncMode::Strict`).
     pub fn sync_mode(&mut self, mode: SyncMode) -> &mut Self {
         self.defaults.sync_mode = Some(mode);
+        self.overrides.sync_mode = true;
         self
     }
 
     /// Enable or disable the distributed `write_lock.json` lease (default `true`).
     pub fn write_lease(&mut self, enabled: bool) -> &mut Self {
         self.defaults.write_lease = enabled;
+        self.overrides.write_lease = true;
         self
     }
 
     /// Set the L2 SSD page cache budget in megabytes (default `64`, `0` disables).
     pub fn disk_cache_mb(&mut self, mb: usize) -> &mut Self {
         self.defaults.disk_cache_mb = mb;
+        self.overrides.disk_cache_mb = true;
         self
     }
 
     /// Persist the L2 SSD page cache across restarts on persistent volumes (default `false`).
     pub fn disk_cache_persistent(&mut self, enabled: bool) -> &mut Self {
         self.defaults.disk_cache_persistent = enabled;
+        self.overrides.disk_cache_persistent = true;
         self
     }
 
     /// Set the background catch-up refresh interval in milliseconds (default `500`).
     pub fn refresh_interval_ms(&mut self, ms: u64) -> &mut Self {
         self.defaults.refresh_interval_ms = ms;
+        self.overrides.refresh_interval_ms = true;
         self
     }
 
     /// Set auto-compaction frequency in transactions (default `16`, `0` disables).
     pub fn compact_every(&mut self, txids: u64) -> &mut Self {
         self.defaults.compact_every_txids = txids;
+        self.overrides.compact_every_txids = true;
         self
     }
 
@@ -1495,6 +1782,7 @@ impl LiteBucketBuilder {
     /// disables time-based retention and uses only `retain_txids`).
     pub fn retain_hours(&mut self, hours: u64) -> &mut Self {
         self.defaults.retain_hours = hours;
+        self.overrides.retain_hours = true;
         self
     }
 
@@ -1502,6 +1790,7 @@ impl LiteBucketBuilder {
     /// (default `32`).
     pub fn retain_txids(&mut self, txids: u64) -> &mut Self {
         self.defaults.retain_txids = Some(txids);
+        self.overrides.retain_txids = true;
         self
     }
 
@@ -1510,6 +1799,7 @@ impl LiteBucketBuilder {
     pub fn prefetch_full(&mut self) -> &mut Self {
         self.defaults.prefetch_full = true;
         self.defaults.prefetch_mb = None;
+        self.overrides.prefetch = true;
         self
     }
 
@@ -1517,6 +1807,7 @@ impl LiteBucketBuilder {
     pub fn prefetch_mb(&mut self, mb: usize) -> &mut Self {
         self.defaults.prefetch_full = false;
         self.defaults.prefetch_mb = Some(mb);
+        self.overrides.prefetch = true;
         self
     }
 
@@ -1526,10 +1817,10 @@ impl LiteBucketBuilder {
         self
     }
 
-    /// Force-enable or disable registering `litebucket` as the process-default SQLite VFS.
+    /// Force-enable or disable Cloud VFS mode for the default database connection.
     /// When unset, activates automatically when `DATABASE_URL=litebucket://<prefix>` or
     /// `DB_CONNECTION=litebucket` is configured. The named `?vfs=litebucket` URI VFS is ALWAYS
-    /// registered regardless of this setting.
+    /// registered (without hijacking the process-default SQLite VFS for local `sqlite://` DBs).
     pub fn default_vfs(&mut self, enabled: bool) -> &mut Self {
         self.default_vfs = Some(enabled);
         self
@@ -1545,6 +1836,7 @@ impl LiteBucketBuilder {
     /// Scope `WriteForwardingMiddleware` to a specific LiteBucket database prefix.
     pub fn write_forwarding_prefix(&mut self, prefix: impl Into<String>) -> &mut Self {
         self.write_forwarding_prefix = Some(prefix.into());
+        self.overrides.write_forwarding_prefix = true;
         self
     }
 
@@ -1580,22 +1872,48 @@ impl LiteBucketBuilder {
         let register_web_via_apply = self.write_forwarding_on_web;
         let register_api_via_apply = self.write_forwarding_on_api;
         let enable_fwd_opt = self.write_forwarding;
-        let fwd_prefix = self.write_forwarding_prefix.clone();
+        let explicit_fwd_prefix = self
+            .overrides
+            .write_forwarding_prefix
+            .then(|| self.write_forwarding_prefix.clone())
+            .flatten();
+        let fallback_fwd_prefix = self.write_forwarding_prefix.clone();
         if register_web_via_apply || register_api_via_apply {
             self.write_forwarding_registered = true;
         }
-        let provider = LiteBucketServiceProvider::with_builder(self);
-        let app = app.with_providers(move |providers| {
-            providers.add(provider);
-        });
+        let state = Arc::new(std::sync::Mutex::new(ResolvedProviderState::default()));
+        let builder_for_config = self.clone();
+        let state_for_config = Arc::clone(&state);
+        let state_for_mw = Arc::clone(&state);
+
+        let provider = LiteBucketServiceProvider::with_builder_and_state(self, state);
+        let app = app
+            .with_providers(move |providers| {
+                providers.add(provider);
+            })
+            // Run after `config.discover("app", &env)` so apps with a custom `src/config/database.rs`
+            // still get `litebucket://` URLs translated and `DB_CONNECTION=litebucket` wired cleanly!
+            .with_config(move |config, env| {
+                apply_litebucket_config(&builder_for_config, &state_for_config, config, env);
+            });
+
         if register_web_via_apply || register_api_via_apply {
             // Register via `with_middleware` so `WriteForwardingMiddleware` is appended AFTER all
             // service providers (including `TenantedServiceProvider::register`'s tenant resolver),
             // regardless of provider order!
             app.with_middleware(move |middleware, _config| {
-                let enable_fwd = enable_fwd_opt.unwrap_or_else(horizontal_mode_enabled);
+                let (adv_from_env, prefix_from_env) = {
+                    let g = state_for_mw.lock().unwrap_or_else(|e| e.into_inner());
+                    (g.advertise_addr_present, g.write_forwarding_prefix.clone())
+                };
+                let enable_fwd =
+                    enable_fwd_opt.unwrap_or_else(|| adv_from_env || horizontal_mode_enabled());
                 if enable_fwd {
-                    let mw = match fwd_prefix {
+                    let resolved_prefix = explicit_fwd_prefix
+                        .clone()
+                        .or(prefix_from_env)
+                        .or_else(|| fallback_fwd_prefix.clone());
+                    let mw = match resolved_prefix {
                         Some(p) => WriteForwardingMiddleware::for_prefix(p),
                         None => WriteForwardingMiddleware::default(),
                     };
@@ -1643,19 +1961,21 @@ impl WithLiteBucket for ApplicationBuilder {
 }
 
 /// Drop-in `laravel-rust` ServiceProvider:
-/// - **Always** registers `"litebucket"` as a named SQLite URI VFS (`?vfs=litebucket`) so
-///   [`tenanted_database_url`] and explicit URI connections work even alongside a central
-///   Postgres or local SQLite database.
+/// - **Always** registers `"litebucket"` as a named SQLite URI VFS (`?vfs=litebucket`) without
+///   hijacking the process-default SQLite VFS, so secondary local `sqlite://` DBs (such as
+///   `cache.sqlite3`) and central Postgres/local SQLite DBs remain untouched.
 /// - When `DATABASE_URL=litebucket://<prefix>` or `DB_CONNECTION=litebucket` (or
 ///   [`LiteBucketBuilder::default_vfs`]`(true)`): translates `litebucket://` URLs into
-///   `sqlx-sqlite`-compatible matrix URIs, registers `"litebucket"` as the process-default VFS,
-///   and fails fast at boot if S3/R2 bucket credentials are missing.
+///   `sqlx-sqlite`-compatible matrix URIs (`?mode=rwc&vfs=litebucket`), configures
+///   `PRAGMA busy_timeout`, and fails fast at boot if URLs are malformed or S3/R2 bucket
+///   credentials are missing.
 /// - Otherwise on local SQLite connections (`sqlite:` URLs only; never Postgres/MySQL):
 ///   configures WAL + `synchronous=NORMAL` + `busy_timeout=5000` + `foreign_keys=ON`.
-/// - Registers all 9 `sqlite:*` Artisan commands and installs a `SIGTERM` flush hook calling
-///   [`flush_all_open_dbs`] so batched writes are never lost on container shutdown/redeploy.
+/// - Registers all 12 `sqlite:*` Artisan commands and installs a `SIGTERM` flush hook calling
+///   [`begin_shutdown_drain`] so batched writes are never lost on container shutdown/redeploy.
 pub struct LiteBucketServiceProvider {
     builder: LiteBucketBuilder,
+    state: Arc<std::sync::Mutex<ResolvedProviderState>>,
 }
 
 impl Default for LiteBucketServiceProvider {
@@ -1668,11 +1988,22 @@ impl LiteBucketServiceProvider {
     pub fn new() -> Self {
         Self {
             builder: LiteBucketBuilder::from_env(),
+            state: Arc::new(std::sync::Mutex::new(ResolvedProviderState::default())),
         }
     }
 
     pub fn with_builder(builder: LiteBucketBuilder) -> Self {
-        Self { builder }
+        Self {
+            builder,
+            state: Arc::new(std::sync::Mutex::new(ResolvedProviderState::default())),
+        }
+    }
+
+    fn with_builder_and_state(
+        builder: LiteBucketBuilder,
+        state: Arc<std::sync::Mutex<ResolvedProviderState>>,
+    ) -> Self {
+        Self { builder, state }
     }
 }
 
@@ -1689,101 +2020,265 @@ fn is_sqlite_source(source: &laravel::config::database::Source) -> bool {
     }
 }
 
-impl ServiceProvider for LiteBucketServiceProvider {
-    fn config(&self, config: &mut Config, env: &Env) {
-        // Always register the named `?vfs=litebucket` URI VFS with configured defaults so
-        // per-tenant or explicit URI connections work even when the central DB is Postgres/local!
-        litebucket_vfs::register_uri_vfs_with_defaults(self.builder.defaults);
+fn source_uses_litebucket_vfs(source: &laravel::config::database::Source) -> bool {
+    match source {
+        laravel::config::database::Source::Url(url) => {
+            url.to_ascii_lowercase().contains("vfs=litebucket")
+        }
+        _ => false,
+    }
+}
 
-        // Translate any configured `litebucket://<prefix>[?params]` connection URLs into
-        // `sqlx-sqlite`-compatible matrix URLs (`sqlite://<prefix>;prefix=...;...?mode=rwc&vfs=litebucket`).
-        let mut translated_any_connection = false;
-        for conn in config.database.connections.values_mut() {
-            if let laravel::config::database::Source::Url(url) = &conn.source
-                && let Some(translated) = translate_litebucket_url(url)
-            {
-                conn.source = laravel::config::database::Source::Url(translated);
-                translated_any_connection = true;
+/// Extract a parameter value from either RFC 3986 matrix parameters (`;k=v`) or query parameters
+/// (`?k=v&...`) in a SQLite / LiteBucket URL. Case-insensitive key lookup; last occurrence wins.
+fn extract_url_param(url: &str, keys: &[&str]) -> Option<String> {
+    let mut found = None;
+    let (before_q, after_q) = match url.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (url, None),
+    };
+    for seg in before_q.split(';').skip(1) {
+        if let Some((k, v)) = seg.split_once('=')
+            && keys.iter().any(|target| k.trim().eq_ignore_ascii_case(target))
+        {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                found = Some(trimmed.to_string());
             }
         }
-
-        let env_url_translated = env
-            .get::<String>("DATABASE_URL")
-            .and_then(|u| translate_litebucket_url(&u));
-
-        let vfs_mode = self
-            .builder
-            .default_vfs
-            .unwrap_or_else(|| translated_any_connection || is_cloud_mode_from_env(env));
-        let role = env
-            .get::<String>("SQLITE_ROLE")
-            .unwrap_or_else(|| "primary".to_string());
-
-        if vfs_mode {
-            litebucket_vfs::register_default_vfs_with_defaults(self.builder.defaults);
-            if !config.database.connections.contains_key(&config.database.default) {
-                let default_name = config.database.default.clone();
-                let url = env_url_translated.unwrap_or_else(|| {
-                    let prefix = default_prefix(None);
-                    database_url(&prefix)
-                });
-                config.database.add_connection(
-                    default_name,
-                    laravel::config::database::ConnectionConfig::new(url),
-                );
-            }
-            let write_lease_off = env
-                .get::<String>("LITEBUCKET_WRITE_LEASE")
-                .map(|v| v == "0" || v.eq_ignore_ascii_case("false"))
-                .unwrap_or(!self.builder.defaults.write_lease);
-            let sync_mode = env
-                .get::<String>("LITEBUCKET_SYNC_MODE")
-                .unwrap_or_else(|| match self.builder.defaults.sync_mode {
-                    Some(SyncMode::Strict) => "strict".to_string(),
-                    _ => "batched".to_string(),
-                });
-            let busy_pragma = if !write_lease_off
-                || sync_mode.eq_ignore_ascii_case("batched")
-                || sync_mode.eq_ignore_ascii_case("async")
+    }
+    if let Some(q) = after_q {
+        for pair in q.split('&') {
+            if let Some((k, v)) = pair.split_once('=')
+                && keys.iter().any(|target| k.trim().eq_ignore_ascii_case(target))
             {
-                "PRAGMA busy_timeout = 15000"
-            } else {
-                "PRAGMA busy_timeout = 0"
-            };
-            if let Some(conn) = config.database.connections.get_mut(&config.database.default)
-                && is_sqlite_source(&conn.source)
-            {
-                for pragma in [busy_pragma, "PRAGMA foreign_keys = ON"] {
-                    conn.init_sql
-                        .push(laravel::db::sqlx::SqlSafeStr::into_sql_str(pragma));
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    found = Some(trimmed.to_string());
                 }
             }
-        } else if role != "standby"
-            && let Some(conn) = config.database.connections.get_mut(&config.database.default)
-            && is_sqlite_source(&conn.source)
-        {
-            // Guard Tier-1 PRAGMAs strictly on SQLite URLs so Postgres/MySQL connections never fail!
-            for pragma in [
-                "PRAGMA journal_mode = WAL",
-                "PRAGMA synchronous = NORMAL",
-                "PRAGMA busy_timeout = 5000",
-                "PRAGMA foreign_keys = ON",
-            ] {
-                conn.init_sql
-                    .push(laravel::db::sqlx::SqlSafeStr::into_sql_str(pragma));
+        }
+    }
+    found
+}
+
+fn push_pragma_idempotent(
+    init_sql: &mut Vec<laravel::db::sqlx::SqlStr>,
+    pragma: &'static str,
+    replace_prefix: Option<&str>,
+) {
+    if let Some(pfx) = replace_prefix {
+        let lower_pfx = pfx.to_ascii_lowercase();
+        init_sql.retain(|s| !s.as_str().trim().to_ascii_lowercase().starts_with(&lower_pfx));
+    }
+    if !init_sql
+        .iter()
+        .any(|s| s.as_str().trim().eq_ignore_ascii_case(pragma))
+    {
+        init_sql.push(laravel::db::sqlx::SqlSafeStr::into_sql_str(pragma));
+    }
+}
+
+fn compute_litebucket_busy_pragma(
+    conn_url: Option<&str>,
+    env: &Env,
+    defaults: DefaultVfsDefaults,
+) -> &'static str {
+    let write_lease = conn_url
+        .and_then(|u| extract_url_param(u, &["write_lease"]))
+        .and_then(|v| parse_optional_bool_str(&v))
+        .or_else(|| {
+            env_non_empty(env, "LITEBUCKET_WRITE_LEASE").and_then(|v| parse_optional_bool_str(&v))
+        })
+        .unwrap_or(defaults.write_lease);
+
+    let sync_mode = conn_url
+        .and_then(|u| extract_url_param(u, &["sync", "sync_mode"]))
+        .and_then(|v| parse_optional_sync_mode(&v))
+        .or_else(|| {
+            env_non_empty(env, "LITEBUCKET_SYNC_MODE").and_then(|v| parse_optional_sync_mode(&v))
+        })
+        .or(defaults.sync_mode)
+        .unwrap_or(SyncMode::Batched);
+
+    if write_lease || sync_mode == SyncMode::Batched {
+        "PRAGMA busy_timeout = 15000"
+    } else {
+        "PRAGMA busy_timeout = 0"
+    }
+}
+
+fn apply_litebucket_config(
+    builder: &LiteBucketBuilder,
+    state: &Arc<std::sync::Mutex<ResolvedProviderState>>,
+    config: &mut Config,
+    env: &Env,
+) {
+    // Resolve VFS defaults using `env: &Env` (includes `.env` before `dotenv::export`) merged under
+    // explicit `LiteBucketBuilder` overrides, and ALWAYS register `"litebucket"` as a named URI VFS
+    // (`make_default = 0`) so secondary local `sqlite://` DBs are never hijacked into S3!
+    let resolved_defaults = builder.resolve_defaults_with_env(env);
+    litebucket_vfs::register_uri_vfs_with_defaults(resolved_defaults);
+
+    let mut config_error: Option<String> = None;
+    let mut translated_any_connection = false;
+    for conn in config.database.connections.values_mut() {
+        if let laravel::config::database::Source::Url(url) = &conn.source {
+            match try_translate_litebucket_url(url) {
+                Ok(Some(translated)) => {
+                    conn.source = laravel::config::database::Source::Url(translated);
+                    translated_any_connection = true;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    if config_error.is_none() {
+                        config_error = Some(e);
+                    }
+                }
             }
         }
     }
 
+    let env_url_translated = match env_non_empty(env, "DATABASE_URL") {
+        Some(raw) => match try_translate_litebucket_url(&raw) {
+            Ok(opt) => opt,
+            Err(e) => {
+                if config_error.is_none() {
+                    config_error = Some(e);
+                }
+                None
+            }
+        },
+        None => None,
+    };
+
+    let default_name = config.database.default.clone();
+    let default_is_litebucket = default_name.eq_ignore_ascii_case("litebucket");
+
+    // When `DB_CONNECTION=litebucket`, ensure the `"litebucket"` connection is configured as a
+    // LiteBucket VFS URL even if a leftover non-litebucket `DATABASE_URL` (e.g. local SQLite)
+    // existed in `.env` or the process environment.
+    if default_is_litebucket {
+        let already_lb = config
+            .database
+            .connections
+            .get(&default_name)
+            .is_some_and(|c| source_uses_litebucket_vfs(&c.source));
+        if !already_lb {
+            let lb_url = env_url_translated.clone().unwrap_or_else(|| {
+                let prefix = default_prefix_from_env(env, None);
+                database_url(&prefix)
+            });
+            match config.database.connections.get_mut(&default_name) {
+                Some(conn) => {
+                    conn.source = laravel::config::database::Source::Url(lb_url);
+                }
+                None => {
+                    config.database.add_connection(
+                        default_name.clone(),
+                        laravel::config::database::ConnectionConfig::new(lb_url),
+                    );
+                }
+            }
+        }
+    }
+
+    let default_conn_uses_lb = config
+        .database
+        .connections
+        .get(&default_name)
+        .is_some_and(|c| source_uses_litebucket_vfs(&c.source));
+
+    let vfs_mode = builder.default_vfs.unwrap_or_else(|| {
+        translated_any_connection
+            || default_is_litebucket
+            || default_conn_uses_lb
+            || is_cloud_mode_from_env(env)
+    });
+
+    if vfs_mode && !config.database.connections.contains_key(&default_name) {
+        let lb_url = env_url_translated.unwrap_or_else(|| {
+            let prefix = default_prefix_from_env(env, None);
+            database_url(&prefix)
+        });
+        config.database.add_connection(
+            default_name.clone(),
+            laravel::config::database::ConnectionConfig::new(lb_url),
+        );
+    }
+
+    let advertise_addr_present = env_non_empty(env, "LITEBUCKET_ADVERTISE_ADDR").is_some();
+    let resolved_fwd_prefix = if builder.overrides.write_forwarding_prefix {
+        builder.write_forwarding_prefix.clone()
+    } else {
+        env_non_empty(env, "DATABASE_URL")
+            .and_then(|u| parse_litebucket_url_ci(&u).map(|(p, _)| p))
+            .or_else(|| env_non_empty(env, "LITEBUCKET_PREFIX"))
+            .or_else(|| env_non_empty(env, "S3_PREFIX"))
+            .or_else(|| builder.write_forwarding_prefix.clone())
+    };
+    {
+        let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+        g.advertise_addr_present = advertise_addr_present;
+        g.write_forwarding_prefix = resolved_fwd_prefix;
+        g.cloud_mode_detected |= vfs_mode;
+        if config_error.is_some() {
+            g.config_error = config_error;
+        }
+    }
+
+    let role = env_non_empty(env, "SQLITE_ROLE").unwrap_or_else(|| "primary".to_string());
+    if vfs_mode {
+        if let Some(conn) = config.database.connections.get_mut(&default_name)
+            && is_sqlite_source(&conn.source)
+        {
+            let conn_url = match &conn.source {
+                laravel::config::database::Source::Url(u) => Some(u.as_str()),
+                _ => None,
+            };
+            let busy_pragma = compute_litebucket_busy_pragma(conn_url, env, resolved_defaults);
+            push_pragma_idempotent(&mut conn.init_sql, busy_pragma, Some("PRAGMA busy_timeout"));
+            push_pragma_idempotent(&mut conn.init_sql, "PRAGMA foreign_keys = ON", None);
+        }
+    } else if !role.eq_ignore_ascii_case("standby")
+        && let Some(conn) = config.database.connections.get_mut(&default_name)
+        && is_sqlite_source(&conn.source)
+    {
+        // Guard Tier-1 PRAGMAs strictly on SQLite URLs so Postgres/MySQL connections never fail!
+        for pragma in [
+            "PRAGMA journal_mode = WAL",
+            "PRAGMA synchronous = NORMAL",
+            "PRAGMA busy_timeout = 5000",
+            "PRAGMA foreign_keys = ON",
+        ] {
+            push_pragma_idempotent(&mut conn.init_sql, pragma, None);
+        }
+    }
+}
+
+impl ServiceProvider for LiteBucketServiceProvider {
+    fn config(&self, config: &mut Config, env: &Env) {
+        apply_litebucket_config(&self.builder, &self.state, config, env);
+    }
+
     fn register(&self, app: &mut Registrar) {
         if !self.builder.write_forwarding_registered {
+            let (adv_from_env, prefix_from_env) = {
+                let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                (g.advertise_addr_present, g.write_forwarding_prefix.clone())
+            };
             let enable_fwd = self
                 .builder
                 .write_forwarding
-                .unwrap_or_else(horizontal_mode_enabled);
+                .unwrap_or_else(|| adv_from_env || horizontal_mode_enabled());
             if enable_fwd {
-                let mw = match &self.builder.write_forwarding_prefix {
-                    Some(p) => WriteForwardingMiddleware::for_prefix(p.clone()),
+                let resolved_prefix = if self.builder.overrides.write_forwarding_prefix {
+                    self.builder.write_forwarding_prefix.clone()
+                } else {
+                    prefix_from_env.or_else(|| self.builder.write_forwarding_prefix.clone())
+                };
+                let mw = match resolved_prefix {
+                    Some(p) => WriteForwardingMiddleware::for_prefix(p),
                     None => WriteForwardingMiddleware::default(),
                 };
                 if self.builder.write_forwarding_on_web || self.builder.write_forwarding_on_api {
@@ -1818,7 +2313,7 @@ impl ServiceProvider for LiteBucketServiceProvider {
             .add::<SqliteShred>();
     }
 
-    async fn boot(&self, _app: &laravel::container::Container) -> laravel::Result<()> {
+    async fn boot(&self, app: &laravel::container::Container) -> laravel::Result<()> {
         // Install a cooperative SIGTERM listener to flush all open LiteBucket DBs & release
         // write leases cleanly on container stop/redeploy/hibernation.
         #[cfg(unix)]
@@ -1844,10 +2339,43 @@ impl ServiceProvider for LiteBucketServiceProvider {
             }
         }
 
-        let vfs_mode = self
-            .builder
-            .default_vfs
-            .unwrap_or_else(is_cloud_mode);
+        let (config_err, cloud_from_config) = {
+            let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (g.config_error.clone(), g.cloud_mode_detected)
+        };
+        if let Some(err) = config_err {
+            return Err(laravel::Error::msg(err));
+        }
+
+        // Inspect resolved `app.config().database` so any raw/untranslated `litebucket://` URL
+        // (for instance added by a later `with_config` callback) fails fast with an actionable error.
+        let db_cfg = &app.config().database;
+        let mut any_lb_vfs_connection = false;
+        for (name, conn) in &db_cfg.connections {
+            if let laravel::config::database::Source::Url(url) = &conn.source {
+                if is_litebucket_scheme(url) {
+                    if let Err(e) = try_translate_litebucket_url(url) {
+                        return Err(laravel::Error::msg(format!(
+                            "database connection {name:?} has {e}"
+                        )));
+                    }
+                    return Err(laravel::Error::msg(format!(
+                        "database connection {name:?} still contains an untranslated litebucket:// URL ({url:?}); \
+                         call `.with_litebucket()` after `.with_config(...)` or translate it with `laravel_litebucket::translate_litebucket_url(...)`"
+                    )));
+                }
+                if url.to_ascii_lowercase().contains("vfs=litebucket") {
+                    any_lb_vfs_connection = true;
+                }
+            }
+        }
+
+        let vfs_mode = self.builder.default_vfs.unwrap_or_else(|| {
+            any_lb_vfs_connection
+                || db_cfg.default.eq_ignore_ascii_case("litebucket")
+                || cloud_from_config
+                || is_cloud_mode()
+        });
         if vfs_mode {
             S3Config::from_env().map_err(|e| {
                 laravel::Error::msg(format!(
@@ -3137,5 +3665,308 @@ mod tests {
             translate_litebucket_url("litebucket://central/main?sync=strict&disk_cache_mb=128").as_deref(),
             Some("sqlite://central/main;prefix=central/main;sync=strict;disk_cache_mb=128?mode=rwc&vfs=litebucket")
         );
+
+        // Supports all VFS query params + sync_mode alias + case-insensitive dedupe (last wins)
+        let full = try_translate_litebucket_url(
+            "LITEBUCKET://app/main?Sync=batched&sync_mode=strict&pin_txid=9&disk_cache_dir=/var/lb&shared=1&isolated=0&cache_pages=2048&flush_max_pages=128&auto_refresh=1",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            full,
+            "sqlite://app/main;prefix=app/main;sync=strict;pin_txid=9;disk_cache_dir=/var/lb;shared=1;isolated=0;cache_pages=2048;flush_max_pages=128;auto_refresh=1?mode=rwc&vfs=litebucket"
+        );
+        // Never emits duplicate keys
+        assert_eq!(full.matches(";sync=").count(), 1);
+
+        // Rejects fragments, empty/double-slash prefixes, whitespace, and unknown query params
+        for bad in [
+            "litebucket://",
+            "litebucket://prod//main",
+            "litebucket://prod/main#frag",
+            "litebucket://prod/main?sync=strict#frag",
+            "litebucket://prod/main?unknown_param=1",
+            "litebucket://prod/main?sync=str ict",
+            "litebucket://prod/main?sync=strict;evil=1",
+            "litebucket://prod/main?sync=",
+        ] {
+            assert!(
+                try_translate_litebucket_url(bad).is_err(),
+                "expected malformed litebucket URL to return Err: {bad}"
+            );
+            assert_eq!(translate_litebucket_url(bad), None);
+        }
+    }
+
+    #[test]
+    fn render_tenant_prefix_supports_both_placeholder_styles_and_blocks_escapes() {
+        assert_eq!(
+            render_tenant_prefix("tenants/{tenant}/main", "Acme_1").unwrap(),
+            "tenants/acme_1/main"
+        );
+        assert_eq!(
+            render_tenant_prefix("tenants/%{tenant}/main", "Acme_1").unwrap(),
+            "tenants/acme_1/main"
+        );
+        assert!(render_tenant_prefix("tenants/%2E%2E/victim", "acme").is_err());
+        assert!(render_tenant_prefix("tenants/%3Bevil=1/{tenant}", "acme").is_err());
+    }
+
+    #[cfg(feature = "tenanted")]
+    #[tokio::test]
+    async fn write_forwarding_middleware_resolves_active_tenant_over_central_prefix() {
+        let dir = std::env::temp_dir().join(format!(
+            "lb-tenanted-mw-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let tpl = format!("sqlite://{}/{{tenant}}.sqlite3?mode=rwc", dir.display());
+        let db_cfg = laravel::config::database::Database::default();
+        let db_mgr = Arc::new(laravel::db::DatabaseManager::new(&db_cfg, &dir));
+        let mgr = laravel_tenanted::TenantManager::new(
+            db_mgr,
+            laravel_tenanted::TenantConfig::new(tpl).auto_create(true),
+        );
+
+        // Central prefix from DATABASE_URL=litebucket://prod/main must NOT short-circuit
+        // tenant routing when laravel_tenanted::current() is active!
+        let mw = WriteForwardingMiddleware::for_prefix("prod/main");
+        assert_eq!(mw.resolve_active_prefix().await.as_deref(), Some("prod/main"));
+
+        let resolved_in_tenant = mgr
+            .run("acme", async { Ok(mw.resolve_active_prefix().await) })
+            .await
+            .unwrap();
+        assert_eq!(resolved_in_tenant.as_deref(), Some("tenants/acme/main"));
+
+        // Explicit tenant template prefix overrides default tenants/{tenant}/main
+        let mw_tpl = WriteForwardingMiddleware::for_prefix("orgs/{tenant}/db");
+        let resolved_tpl = mgr
+            .run("globex", async { Ok(mw_tpl.resolve_active_prefix().await) })
+            .await
+            .unwrap();
+        assert_eq!(resolved_tpl.as_deref(), Some("orgs/globex/db"));
+        // Outside tenant scope, unresolved template returns None instead of literal "{tenant}"
+        assert_eq!(mw_tpl.resolve_active_prefix().await, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn provider_config_reads_env_handles_db_connection_litebucket_and_busy_timeout() {
+        // 1. DB_CONNECTION=litebucket with leftover local DATABASE_URL still configures LiteBucket VFS
+        //    AND leaves secondary local sqlite:// connections untouched (no make_default=1 hijacking!).
+        let mut env = Env::default();
+        env.set(vec![
+            ("DB_CONNECTION".into(), "litebucket".into()),
+            (
+                "DATABASE_URL".into(),
+                "sqlite://database/local-leftover.sqlite3".into(),
+            ),
+            ("LITEBUCKET_PREFIX".into(), "envapp/primary".into()),
+            ("LITEBUCKET_SYNC_MODE".into(), String::new()),
+            ("LITEBUCKET_WRITE_LEASE".into(), String::new()),
+            (
+                "LITEBUCKET_ADVERTISE_ADDR".into(),
+                "http://10.0.1.5:8080".into(),
+            ),
+        ]);
+        let mut config = Config::from_env(&env);
+        config.database.add_connection(
+            "cache",
+            laravel::config::database::ConnectionConfig::new("sqlite://storage/cache.sqlite3?mode=rwc"),
+        );
+
+        let provider = LiteBucketServiceProvider::new();
+        provider.config(&mut config, &env);
+
+        let lb_conn = config.database.connections.get("litebucket").unwrap();
+        match &lb_conn.source {
+            laravel::config::database::Source::Url(u) => {
+                assert_eq!(
+                    u,
+                    "sqlite://envapp/primary;prefix=envapp/primary?mode=rwc&vfs=litebucket"
+                );
+            }
+            other => panic!("expected LiteBucket URL, got {other:?}"),
+        }
+        // Empty LITEBUCKET_SYNC_MODE / LITEBUCKET_WRITE_LEASE fall back to batched + write_lease=true => 15000
+        assert!(
+            lb_conn
+                .init_sql
+                .iter()
+                .any(|s| s.as_str() == "PRAGMA busy_timeout = 15000")
+        );
+        // Secondary local SQLite connection was NOT rewritten or hijacked!
+        let cache_conn = config.database.connections.get("cache").unwrap();
+        match &cache_conn.source {
+            laravel::config::database::Source::Url(u) => {
+                assert_eq!(u, "sqlite://storage/cache.sqlite3?mode=rwc");
+            }
+            other => panic!("expected untouched cache URL, got {other:?}"),
+        }
+        // Advertise addr from `.env` (`Env`) was captured for `register()` before `dotenv::export`!
+        let st = provider.state.lock().unwrap();
+        assert!(st.advertise_addr_present);
+        assert_eq!(st.write_forwarding_prefix.as_deref(), Some("envapp/primary"));
+        drop(st);
+
+        // 2. URL params `?sync=strict&write_lease=0` drive `PRAGMA busy_timeout = 0`!
+        let mut env_strict = Env::default();
+        env_strict.set(vec![(
+            "DATABASE_URL".into(),
+            "litebucket://strictapp/main?sync=strict&write_lease=0".into(),
+        )]);
+        let mut cfg_strict = Config::from_env(&env_strict);
+        let provider2 = LiteBucketServiceProvider::new();
+        provider2.config(&mut cfg_strict, &env_strict);
+        let strict_conn = cfg_strict
+            .database
+            .connections
+            .get(&cfg_strict.database.default)
+            .unwrap();
+        assert!(
+            strict_conn
+                .init_sql
+                .iter()
+                .any(|s| s.as_str() == "PRAGMA busy_timeout = 0"),
+            "strict + write_lease=0 URL must set busy_timeout = 0"
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_boot_fails_fast_on_malformed_litebucket_url() {
+        let mut env = Env::default();
+        env.set(vec![(
+            "DATABASE_URL".into(),
+            "litebucket://prod/main#bad-fragment".into(),
+        )]);
+        let app = laravel::Application::configure()
+            .replace_env(env)
+            .with_litebucket_using(|b| {
+                b.without_shutdown_flush();
+            })
+            .create();
+        let err = app
+            .boot()
+            .await
+            .expect_err("malformed litebucket:// URL must fail fast on boot");
+        assert!(
+            err.to_string().contains("fragments"),
+            "unexpected error message: {err}"
+        );
+    }
+
+    #[test]
+    fn secure_cookie_handles_rfc7239_quoted_proto_and_explicit_false_and_secret_parity() {
+        const KEYS: &[&str] = &[
+            "SESSION_SECURE_COOKIE",
+            "APP_URL",
+            "LITEBUCKET_FORWARD_SECRET",
+            "APP_KEY",
+            "LITEBUCKET_ENCRYPTION_KEY",
+            "LITEBUCKET_SECRET_ACCESS_KEY",
+            "S3_SECRET_ACCESS_KEY",
+            "LITESTREAM_SECRET_ACCESS_KEY",
+            "FILESYSTEM_SECRET_ACCESS_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+        ];
+        struct Restore(Vec<(&'static str, Option<String>)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (k, v) in &self.0 {
+                    unsafe {
+                        match v {
+                            Some(val) => std::env::set_var(k, val),
+                            None => std::env::remove_var(k),
+                        }
+                    }
+                }
+            }
+        }
+        let saved: Vec<_> = KEYS.iter().map(|&k| (k, std::env::var(k).ok())).collect();
+        let _guard = Restore(saved);
+        for &k in KEYS {
+            unsafe {
+                std::env::remove_var(k);
+            }
+        }
+
+        // RFC 7239 quoted proto="https" and X-Forwarded-Ssl: on
+        let mut hdrs = laravel::http::HeaderMap::new();
+        hdrs.insert("forwarded", r#"for=192.0.2.60;proto="https";by=203.0.113.43"#.parse().unwrap());
+        assert!(should_set_secure_cookie_from_headers(&hdrs, Some("http")));
+
+        let mut hdrs_http_first = laravel::http::HeaderMap::new();
+        hdrs_http_first.insert("forwarded", "for=1.2.3.4;proto=http, proto=https".parse().unwrap());
+        assert!(!should_set_secure_cookie_from_headers(&hdrs_http_first, Some("http")));
+
+        let mut hdrs_ssl = laravel::http::HeaderMap::new();
+        hdrs_ssl.insert("x-forwarded-ssl", "on".parse().unwrap());
+        assert!(should_set_secure_cookie_from_headers(&hdrs_ssl, Some("http")));
+
+        // Explicit SESSION_SECURE_COOKIE=false overrides APP_URL=https://... and headers!
+        unsafe {
+            std::env::set_var("APP_URL", "https://example.com");
+            std::env::set_var("SESSION_SECURE_COOKIE", "false");
+        }
+        assert!(!should_set_secure_cookie_from_headers(&hdrs, Some("https")));
+
+        // Secret parity: LITEBUCKET_SECRET_ACCESS_KEY / S3_SECRET_ACCESS_KEY / LITESTREAM_SECRET_ACCESS_KEY
+        assert!(forward_loop_token().is_none());
+        unsafe {
+            std::env::set_var("LITESTREAM_SECRET_ACCESS_KEY", "  ls-sec  ");
+        }
+        let t_ls = forward_loop_token().expect("LITESTREAM_SECRET_ACCESS_KEY should derive token");
+        unsafe {
+            std::env::set_var("S3_SECRET_ACCESS_KEY", "s3-sec");
+        }
+        let t_s3 = forward_loop_token().expect("S3_SECRET_ACCESS_KEY should derive token");
+        assert_ne!(t_ls, t_s3);
+        unsafe {
+            std::env::set_var("LITEBUCKET_SECRET_ACCESS_KEY", "lb-sec");
+        }
+        let t_lb = forward_loop_token().expect("LITEBUCKET_SECRET_ACCESS_KEY should derive token");
+        assert_ne!(t_s3, t_lb);
+    }
+
+    #[tokio::test]
+    async fn forward_to_write_owner_preserves_http2_authority_host_and_trims_owner_url() {
+        use laravel::axum::{Router, routing::post};
+
+        let primary_app = Router::new().route(
+            "/items",
+            post(|headers: laravel::http::HeaderMap| async move {
+                let host = headers
+                    .get(laravel::http::header::HOST)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                (laravel::http::StatusCode::OK, format!("host={host}"))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let primary_task = tokio::spawn(async move {
+            let _ = laravel::axum::serve(listener, primary_app).await;
+        });
+
+        // HTTP/2 style request: authority is in URI, NO `Host` header in HeaderMap;
+        // owner_base_url has surrounding whitespace.
+        let req = laravel::axum::extract::Request::builder()
+            .method(laravel::http::Method::POST)
+            .uri("https://acme.example.com/items")
+            .body(laravel::axum::body::Body::empty())
+            .unwrap();
+        let (resp, _) = try_forward_to_write_owner(req, &format!("  http://{addr}  "))
+            .await
+            .expect("forwarding should succeed");
+        assert_eq!(resp.status().as_u16(), 200);
+        let bytes = laravel::axum::body::to_bytes(resp.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(std::str::from_utf8(&bytes).unwrap(), "host=acme.example.com");
+
+        primary_task.abort();
     }
 }

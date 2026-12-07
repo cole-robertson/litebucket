@@ -14,30 +14,75 @@ module LiteBucket
     "/usr/lib/liblitebucket.so"
   ].freeze
 
+  BUCKET_ENV_KEYS = %w[
+    LITEBUCKET_BUCKET
+    S3_BUCKET
+    LITESTREAM_BUCKET
+    LITESTREAM_REPLICA_BUCKET
+    FILESYSTEM_BUCKET
+    AWS_BUCKET
+  ].freeze
+
   @loaded = false
   @loaded_path = nil
+  @raw_database_url = nil
 
   class << self
-    attr_reader :loaded_path
+    attr_reader :loaded_path, :raw_database_url
 
     def loaded?
       @loaded
     end
 
+    # Return trimmed non-empty ENV value, or `nil` when unset or blank/whitespace.
+    def env_present(key)
+      v = ENV[key]
+      return nil if v.nil?
+
+      trimmed = v.to_s.strip
+      trimmed.empty? ? nil : trimmed
+    end
+
+    def truthy_env?(key)
+      truthy_value?(env_present(key))
+    end
+
+    def dummy_build?
+      !env_present("SECRET_KEY_BASE_DUMMY").nil?
+    end
+
+    def default_prefix_from_env(fallback = "app/primary")
+      env_present("LITEBUCKET_PREFIX") || env_present("S3_PREFIX") || fallback
+    end
+
     # Normalized `<cpu>-<os>` directory name used for bundled platform-native gems
-    # (e.g. `x86_64-linux`, `aarch64-linux`, `arm64-darwin`, `x86_64-darwin`).
+    # (e.g. `x86_64-linux`, `x86_64-linux-musl`, `aarch64-linux`, `arm64-darwin`, `x86_64-darwin`).
     def native_platform_dir(host_cpu: RbConfig::CONFIG["host_cpu"], host_os: RbConfig::CONFIG["host_os"])
-      cpu = case host_cpu.to_s.downcase
-            when /x86_64|amd64|x64/ then "x86_64"
-            when /aarch64|arm64/ then (host_os.to_s.downcase.include?("darwin") ? "arm64" : "aarch64")
-            else host_cpu.to_s.downcase
-            end
-      os = case host_os.to_s.downcase
+      cpu = normalized_host_cpu(host_cpu, host_os)
+      os_str = host_os.to_s.downcase
+      os = case os_str
            when /darwin/ then "darwin"
+           when /linux.*musl/ then "linux-musl"
            when /linux/ then "linux"
-           else host_os.to_s.downcase
+           else os_str
            end
       "#{cpu}-#{os}"
+    end
+
+    # Candidate platform directories in priority order for bundled native gem lookup.
+    # Matches `-gnu` and `-musl` RubyGems platform builds without cross-loading incompatible libc binaries.
+    def native_platform_dirs(host_cpu: RbConfig::CONFIG["host_cpu"], host_os: RbConfig::CONFIG["host_os"])
+      cpu = normalized_host_cpu(host_cpu, host_os)
+      os_str = host_os.to_s.downcase
+      if os_str.include?("linux")
+        if os_str.include?("musl")
+          ["#{cpu}-linux-musl", "#{cpu}-linux"]
+        else
+          ["#{cpu}-linux-gnu", "#{cpu}-linux"]
+        end
+      else
+        [native_platform_dir(host_cpu: host_cpu, host_os: host_os)]
+      end
     end
 
     def native_lib_filename(host_os: RbConfig::CONFIG["host_os"])
@@ -45,11 +90,18 @@ module LiteBucket
     end
 
     # Path to the prebuilt liblitebucket shared library bundled inside a platform-native gem.
-    def bundled_extension_path(root: File.expand_path("litebucket/native", __dir__))
-      plat_path = File.join(root, native_platform_dir, native_lib_filename)
-      return plat_path if File.exist?(plat_path)
+    def bundled_extension_path(
+      root: File.expand_path("litebucket/native", __dir__),
+      host_cpu: RbConfig::CONFIG["host_cpu"],
+      host_os: RbConfig::CONFIG["host_os"]
+    )
+      lib_name = native_lib_filename(host_os: host_os)
+      native_platform_dirs(host_cpu: host_cpu, host_os: host_os).each do |dir_name|
+        plat_path = File.join(root, dir_name, lib_name)
+        return plat_path if File.exist?(plat_path)
+      end
 
-      flat_path = File.join(root, native_lib_filename)
+      flat_path = File.join(root, lib_name)
       return flat_path if File.exist?(flat_path)
 
       nil
@@ -62,42 +114,146 @@ module LiteBucket
     #   4. Standard system install paths (/usr/local/lib/liblitebucket.so, etc.)
     def resolve_extension_path(explicit_path = nil)
       candidates = [
-        explicit_path,
-        ENV["LITEBUCKET_EXT_PATH"],
+        present_value(explicit_path),
+        env_present("LITEBUCKET_EXT_PATH"),
         bundled_extension_path
-      ].compact.reject(&:empty?) + DEFAULT_SEARCH_PATHS
+      ].compact + DEFAULT_SEARCH_PATHS
       candidates.find { |p| File.exist?(p) }
     end
 
+    # True when `url` starts with `litebucket://` (case-insensitive).
+    def litebucket_url_scheme?(url)
+      raw = url.to_s.strip
+      raw.length >= 13 && raw[0, 13].downcase == "litebucket://"
+    end
+
     # Parse a standard `litebucket://<prefix>[?sync=strict&...]` URL into `[prefix, params_hash]`.
-    # Returns `nil` if `url` does not start with `litebucket://` or contains invalid traversal segments.
+    # Returns `nil` if `url` does not start with `litebucket://` or contains invalid traversal,
+    # fragments (`#`), query/matrix delimiters (`;`, `&`, `%`), or whitespace.
     def parse_url(url)
       raw = url.to_s.strip
-      return nil unless raw.start_with?("litebucket://")
+      return nil unless litebucket_url_scheme?(raw)
+      return nil if raw.include?("#") || raw.match?(/[\x00-\x1f\x7f\s]/)
 
-      rest = raw.delete_prefix("litebucket://")
+      rest = raw[13..]
       raw_prefix, raw_query = rest.split("?", 2)
-      prefix = raw_prefix.to_s.gsub(%r{\A/+|/+\z}, "")
-      return nil if prefix.empty? || prefix.include?("\0") || prefix.include?("\\")
-      return nil if prefix.split("/").any? { |seg| seg.empty? || seg == "." || seg == ".." }
+      return nil if raw_prefix.nil?
+
+      prefix = raw_prefix.gsub(%r{\A/+|/+\z}, "")
+      return nil if prefix.empty? || prefix.match?(/[\0\\#;&%\s]/)
+      return nil if prefix.split("/", -1).any? { |seg| seg.empty? || seg == "." || seg == ".." }
 
       params = {}
       if raw_query && !raw_query.empty?
+        return nil if raw_query.include?("?")
+
         raw_query.split("&").each do |pair|
           next if pair.empty?
 
           k, v = pair.split("=", 2)
-          next if k.to_s.strip.empty?
+          k_clean = k.to_s.strip.downcase
+          next if k_clean.empty?
+          return nil if k_clean.match?(/[\0\\#;&%\s]/)
 
-          params[k.strip.downcase] = (v || "1").strip
+          val = (v.nil? ? "1" : v).strip
+          return nil if val.match?(/[\0\\#;&%\s]/)
+
+          params[k_clean] = val
         end
       end
       [prefix, params]
     end
 
+    # Active `DATABASE_URL` (falls back to `@raw_database_url` after Rails Railtie interception).
+    def effective_database_url
+      env_present("DATABASE_URL") || @raw_database_url
+    end
+
+    # Clear cached `raw_database_url` (used in tests).
+    def reset_database_url_cache!
+      @raw_database_url = nil
+    end
+
+    # Intercept `DATABASE_URL=litebucket://...` before Rails' `ActiveRecord::DatabaseConfigurations`
+    # parses it with `ConnectionUrlResolver` (which would otherwise crash with
+    # `ActiveRecord::AdapterNotFound` for the `"litebucket"` scheme).
+    # Caches the raw value in `LiteBucket.raw_database_url` and removes `ENV["DATABASE_URL"]`.
+    def intercept_rails_database_url!
+      raw = env_present("DATABASE_URL")
+      return nil unless raw && litebucket_url_scheme?(raw)
+
+      unless dummy_build? || !parse_url(raw).nil?
+        raise ArgumentError, "Invalid DATABASE_URL #{raw.inspect}: expected litebucket://<prefix>[?params]"
+      end
+
+      @raw_database_url = raw
+      ENV.delete("DATABASE_URL")
+      raw
+    end
+
+    # Ensure Rails `database_configuration` resolves an intercepted `DATABASE_URL=litebucket://...`
+    # cleanly even when `config/database.yml` was NOT edited to call `LiteBucket.database_uri_from_env`.
+    def apply_rails_database_configuration!(configs, env_name: nil)
+      return configs unless @raw_database_url && !dummy_build?
+      return configs unless configs.is_a?(Hash)
+
+      target_env = (env_name || (defined?(Rails) && Rails.respond_to?(:env) ? Rails.env.to_s : nil) ||
+                    env_present("RAILS_ENV") || env_present("RACK_ENV") || "development").to_s
+      out = configs.dup
+      env_cfg = out[target_env]
+
+      if env_cfg.nil?
+        out[target_env] = {
+          "adapter" => "sqlite3",
+          "database" => database_uri_from_env
+        }
+        return out
+      end
+
+      return out unless env_cfg.is_a?(Hash)
+
+      env_copy = env_cfg.dup
+      if single_db_config_hash?(env_copy)
+        out[target_env] = normalize_rails_db_entry(env_copy)
+      else
+        primary_key = env_copy.key?("primary") ? "primary" : env_copy.keys.first
+        if primary_key && env_copy[primary_key].is_a?(Hash)
+          env_copy[primary_key] = normalize_rails_db_entry(env_copy[primary_key].dup)
+        end
+        out[target_env] = env_copy
+      end
+      out
+    end
+
+    # Inspect Rails `app.config.database_configuration` to determine if any configured DB uses `vfs=litebucket`.
+    def rails_config_uses_litebucket?(app)
+      return false unless app.respond_to?(:config) && app.config.respond_to?(:database_configuration)
+
+      configs = app.config.database_configuration
+      return false unless configs.is_a?(Hash)
+
+      env_name = (defined?(Rails) && Rails.respond_to?(:env) ? Rails.env.to_s : nil) ||
+                 env_present("RAILS_ENV") || env_present("RACK_ENV")
+      scope = env_name && configs.key?(env_name) ? configs[env_name] : configs
+      hash_uses_litebucket_vfs?(scope)
+    rescue StandardError
+      false
+    end
+
+    # Default tenant resolver for `ActiveRecord::Tenanted` when auto-registering `WriteForwardingMiddleware`.
+    def default_rails_tenant_resolver
+      lambda do |_env|
+        if defined?(ActiveRecord::Tenanted) && ActiveRecord::Tenanted.respond_to?(:current_tenant)
+          ActiveRecord::Tenanted.current_tenant
+        elsif defined?(ApplicationRecord) && ApplicationRecord.respond_to?(:current_tenant)
+          ApplicationRecord.current_tenant
+        end
+      end
+    end
+
     # True when `DATABASE_URL` uses the `litebucket://` scheme.
     def cloud_mode?
-      !parse_url(ENV["DATABASE_URL"]).nil?
+      !parse_url(effective_database_url).nil?
     end
 
     # Register the `litebucket` SQLite VFS permanently for this Ruby process.
@@ -159,7 +315,12 @@ module LiteBucket
       prefetch: nil,
       max_unflushed_mb: nil,
       tenant_key_id: nil,
-      pin_txid: nil
+      pin_txid: nil,
+      shared: nil,
+      isolated: nil,
+      cache_pages: nil,
+      flush_max_pages: nil,
+      auto_refresh: nil
     )
       params = ["vfs=litebucket", "sync=#{sync}"]
       params << "flush_ms=#{flush_ms}" if sync.to_s == "batched" && flush_ms
@@ -177,6 +338,11 @@ module LiteBucket
       params << "max_unflushed_mb=#{max_unflushed_mb}" if max_unflushed_mb
       params << "tenant_key_id=#{tenant_key_id}" if tenant_key_id
       params << "pin_txid=#{pin_txid}" if pin_txid
+      params << "shared=#{truthy_value?(shared) ? 1 : 0}" unless shared.nil?
+      params << "isolated=#{truthy_value?(isolated) ? 1 : 0}" unless isolated.nil?
+      params << "cache_pages=#{cache_pages}" if cache_pages
+      params << "flush_max_pages=#{flush_max_pages}" if flush_max_pages
+      params << "auto_refresh=#{truthy_value?(auto_refresh) ? 1 : 0}" unless auto_refresh.nil?
       "file:#{prefix}?#{params.join('&')}"
     end
 
@@ -204,68 +370,124 @@ module LiteBucket
       database_uri(template, **opts)
     end
 
-    # Return true when an S3/R2/Laravel Cloud Object Storage bucket env var is configured.
+    # Return true when an S3/R2/Laravel Cloud Object Storage bucket env var (or dev defaults) is configured.
     def bucket_configured?
-      %w[LITEBUCKET_BUCKET FILESYSTEM_BUCKET AWS_BUCKET S3_BUCKET LITESTREAM_REPLICA_BUCKET].any? do |key|
-        v = ENV[key]
-        v && !v.strip.empty?
-      end
+      return true if truthy_env?("LITEBUCKET_DEV_DEFAULTS")
+
+      BUCKET_ENV_KEYS.any? { |key| !env_present(key).nil? }
     end
 
     # 1-line `config/database.yml` helper for ephemeral cloud deployments:
     # - During Docker build (`SECRET_KEY_BASE_DUMMY=1`), returns `fallback` cleanly.
     # - When `DATABASE_URL=litebucket://<prefix>[?sync=strict&...]` is set, uses that prefix/params
-    #   and FAILS FAST if bucket credentials are missing (never silently writes to disposable disk).
-    # - Otherwise, if `LITEBUCKET_BUCKET` / `FILESYSTEM_BUCKET` / `AWS_BUCKET` is configured inside
-    #   your `production:` block, returns a LiteBucket VFS URI for `prefix`; else returns `fallback`.
-    def database_uri_from_env(prefix = ENV.fetch("LITEBUCKET_PREFIX", "app/primary"), fallback: "storage/production.sqlite3", **opts)
-      return fallback if ENV["SECRET_KEY_BASE_DUMMY"] && !ENV["SECRET_KEY_BASE_DUMMY"].strip.empty?
+    #   and FAILS FAST if the URL is malformed or bucket credentials are missing (never silently
+    #   writes to disposable disk).
+    # - Otherwise, if `LITEBUCKET_BUCKET` / `S3_BUCKET` / `LITESTREAM_BUCKET` / `FILESYSTEM_BUCKET` /
+    #   `AWS_BUCKET` (or `LITEBUCKET_DEV_DEFAULTS=1`) is configured inside your `production:` block,
+    #   returns a LiteBucket VFS URI for `prefix`; else returns `fallback`.
+    def database_uri_from_env(prefix = nil, fallback: "storage/production.sqlite3", preserve_prefix: false, **opts)
+      return fallback if dummy_build?
 
-      parsed = parse_url(ENV["DATABASE_URL"])
-      if parsed
-        unless bucket_configured?
-          raise "DATABASE_URL=litebucket://... requires a bucket env var (set LITEBUCKET_BUCKET, FILESYSTEM_BUCKET, or AWS_BUCKET)"
+      raw_db_url = effective_database_url
+      if raw_db_url && litebucket_url_scheme?(raw_db_url)
+        parsed = parse_url(raw_db_url)
+        unless parsed
+          raise ArgumentError, "Invalid DATABASE_URL #{raw_db_url.inspect}: expected litebucket://<prefix>[?params]"
         end
+        unless bucket_configured?
+          raise "DATABASE_URL=litebucket://... requires a bucket env var (set LITEBUCKET_BUCKET, S3_BUCKET, LITESTREAM_BUCKET, FILESYSTEM_BUCKET, or AWS_BUCKET)"
+        end
+
         url_prefix, url_params = parsed
-        prefix = url_prefix if prefix == ENV.fetch("LITEBUCKET_PREFIX", "app/primary") || prefix.to_s.empty?
+        clean_arg = present_value(prefix)
+        resolved_prefix = if (preserve_prefix && clean_arg) || (clean_arg && clean_arg.include?("%{tenant}"))
+                            clean_arg
+                          else
+                            url_prefix
+                          end
       else
         return fallback unless bucket_configured?
+
         url_params = {}
+        resolved_prefix = present_value(prefix) || default_prefix_from_env("app/primary")
       end
 
-      flush_raw = url_params["flush_ms"] || ENV["LITEBUCKET_FLUSH_MS"] || ENV["LITEBUCKET_FLUSH_INTERVAL_MS"]
+      sync_raw = present_value(url_params["sync"]) ||
+                 present_value(url_params["sync_mode"]) ||
+                 env_present("LITEBUCKET_SYNC_MODE") ||
+                 "batched"
+      flush_raw = present_value(url_params["flush_ms"]) ||
+                  env_present("LITEBUCKET_FLUSH_MS") ||
+                  env_present("LITEBUCKET_FLUSH_INTERVAL_MS") ||
+                  "100"
+      disk_cache_raw = present_value(url_params["disk_cache_mb"]) ||
+                       env_present("LITEBUCKET_DISK_CACHE_MB") ||
+                       "64"
+      compact_raw = present_value(url_params["compact_every"]) ||
+                    env_present("LITEBUCKET_COMPACT_EVERY") ||
+                    "16"
+      retain_txids_raw = present_value(url_params["retain_txids"]) ||
+                         env_present("LITEBUCKET_RETAIN_TXIDS") ||
+                         "32"
+      retain_hours_raw = present_value(url_params["retain_hours"]) ||
+                         env_present("LITEBUCKET_RETAIN_HOURS") ||
+                         "168"
+
       merged = {
-        sync: (url_params["sync"] || ENV.fetch("LITEBUCKET_SYNC_MODE", "batched")).to_sym,
-        flush_ms: (flush_raw && !flush_raw.strip.empty? ? flush_raw : "100").to_i,
-        disk_cache_mb: (url_params["disk_cache_mb"] || ENV.fetch("LITEBUCKET_DISK_CACHE_MB", "64")).to_i,
-        compact_every: (url_params["compact_every"] || ENV.fetch("LITEBUCKET_COMPACT_EVERY", "16")).to_i,
-        retain_txids: (url_params["retain_txids"] || ENV.fetch("LITEBUCKET_RETAIN_TXIDS", "32")).to_i
+        sync: sync_raw.downcase.to_sym,
+        flush_ms: flush_raw.to_i,
+        disk_cache_mb: disk_cache_raw.to_i,
+        compact_every: compact_raw.to_i,
+        retain_txids: retain_txids_raw.to_i,
+        retain_hours: retain_hours_raw.to_i
       }
-      wl = url_params["write_lease"] || ENV["LITEBUCKET_WRITE_LEASE"]
-      if wl && !wl.strip.empty?
-        merged[:write_lease] = %w[1 true yes].include?(wl.strip.downcase)
+      if (wl = present_value(url_params["write_lease"]) || env_present("LITEBUCKET_WRITE_LEASE"))
+        merged[:write_lease] = truthy_value?(wl)
       end
-      rm = url_params["refresh_ms"] || ENV["LITEBUCKET_REFRESH_MS"]
-      if rm && !rm.strip.empty?
+      if (rm = present_value(url_params["refresh_ms"]) || env_present("LITEBUCKET_REFRESH_MS"))
         merged[:refresh_ms] = rm.to_i
       end
-      retain_hours_raw = url_params["retain_hours"] || ENV["LITEBUCKET_RETAIN_HOURS"]
-      if retain_hours_raw && !retain_hours_raw.strip.empty?
-        merged[:retain_hours] = retain_hours_raw.to_i
+      if (dcd = present_value(url_params["disk_cache_dir"]) || env_present("LITEBUCKET_DISK_CACHE_DIR"))
+        merged[:disk_cache_dir] = dcd
       end
-      dcp = url_params["disk_cache_persistent"] || ENV["LITEBUCKET_DISK_CACHE_PERSISTENT"]
-      if %w[1 true yes].include?(dcp.to_s.strip.downcase)
-        merged[:disk_cache_persistent] = true
+      if (dcp = present_value(url_params["disk_cache_persistent"]) || env_present("LITEBUCKET_DISK_CACHE_PERSISTENT"))
+        merged[:disk_cache_persistent] = truthy_value?(dcp)
       end
-      pf = url_params["prefetch"] || ENV["LITEBUCKET_PREFETCH"]
-      if pf && !pf.strip.empty?
-        merged[:prefetch] = pf.strip
+      if (pf = present_value(url_params["prefetch"]) || env_present("LITEBUCKET_PREFETCH"))
+        merged[:prefetch] = pf
       end
-      pfm = url_params["prefetch_mb"] || ENV["LITEBUCKET_PREFETCH_MB"]
-      if pfm && !pfm.strip.empty?
+      if (pfm = present_value(url_params["prefetch_mb"]) || env_present("LITEBUCKET_PREFETCH_MB"))
         merged[:prefetch_mb] = pfm.to_i
       end
-      database_uri(prefix, **merged.merge(opts))
+      if (ra = present_value(url_params["readahead"]) || env_present("LITEBUCKET_READAHEAD"))
+        merged[:readahead] = ra.to_i
+      end
+      if (muf = present_value(url_params["max_unflushed_mb"]) || env_present("LITEBUCKET_MAX_UNFLUSHED_MB"))
+        merged[:max_unflushed_mb] = muf.to_i
+      end
+      if (tk = present_value(url_params["tenant_key_id"]) || env_present("LITEBUCKET_TENANT_KEY_ID"))
+        merged[:tenant_key_id] = tk
+      end
+      if (ptx = present_value(url_params["pin_txid"]))
+        merged[:pin_txid] = ptx.to_i
+      end
+      if (sh = present_value(url_params["shared"]) || env_present("LITEBUCKET_SHARED_POOL"))
+        merged[:shared] = truthy_value?(sh)
+      end
+      if (iso = present_value(url_params["isolated"]))
+        merged[:isolated] = truthy_value?(iso)
+      end
+      if (cp = present_value(url_params["cache_pages"]) || env_present("LITEBUCKET_CACHE_PAGES"))
+        merged[:cache_pages] = cp.to_i
+      end
+      if (fmp = present_value(url_params["flush_max_pages"]) || env_present("LITEBUCKET_FLUSH_MAX_PAGES"))
+        merged[:flush_max_pages] = fmp.to_i
+      end
+      if (ar = present_value(url_params["auto_refresh"]))
+        merged[:auto_refresh] = truthy_value?(ar)
+      end
+
+      database_uri(resolved_prefix, **merged.merge(opts))
     end
 
     # 1-line `activerecord-tenanted` helper for `config/database.yml` (`production:`):
@@ -277,8 +499,11 @@ module LiteBucket
       per_tenant_key: true,
       **opts
     )
-      return fallback if ENV["SECRET_KEY_BASE_DUMMY"] && !ENV["SECRET_KEY_BASE_DUMMY"].strip.empty?
-      return fallback unless cloud_mode? || bucket_configured?
+      return fallback if dummy_build?
+
+      raw_db_url = effective_database_url
+      has_lb_scheme = raw_db_url && litebucket_url_scheme?(raw_db_url)
+      return fallback unless has_lb_scheme || bucket_configured?
 
       opts = opts.dup
       opts[:tenant_key_id] = "%{tenant}" if per_tenant_key && !opts.key?(:tenant_key_id)
@@ -287,29 +512,38 @@ module LiteBucket
 
     # Rails 8 Solid Queue URI helper (stores `queue` DB cleanly under `<app>/queue` in S3/R2).
     def queue_database_uri_from_env(
-      prefix = default_sub_prefix("queue"),
+      prefix = nil,
       fallback: "storage/production_queue.sqlite3",
       **opts
     )
-      database_uri_from_env(prefix, fallback: fallback, **opts)
+      return fallback if dummy_build?
+
+      resolved = present_value(prefix) || default_sub_prefix("queue")
+      database_uri_from_env(resolved, fallback: fallback, preserve_prefix: true, **opts)
     end
 
     # Rails 8 Solid Cable URI helper (stores `cable` DB cleanly under `<app>/cable` in S3/R2).
     def cable_database_uri_from_env(
-      prefix = default_sub_prefix("cable"),
+      prefix = nil,
       fallback: "storage/production_cable.sqlite3",
       **opts
     )
-      database_uri_from_env(prefix, fallback: fallback, **opts)
+      return fallback if dummy_build?
+
+      resolved = present_value(prefix) || default_sub_prefix("cable")
+      database_uri_from_env(resolved, fallback: fallback, preserve_prefix: true, **opts)
     end
 
     # Rails 8 Solid Cache URI helper (stores `cache` DB cleanly under `<app>/cache` in S3/R2).
     def cache_database_uri_from_env(
-      prefix = default_sub_prefix("cache"),
+      prefix = nil,
       fallback: "storage/production_cache.sqlite3",
       **opts
     )
-      database_uri_from_env(prefix, fallback: fallback, **opts)
+      return fallback if dummy_build?
+
+      resolved = present_value(prefix) || default_sub_prefix("cache")
+      database_uri_from_env(resolved, fallback: fallback, preserve_prefix: true, **opts)
     end
 
     # Return the last actionable thread-local error from `liblitebucket.so` (e.g., why SQLite
@@ -483,12 +717,17 @@ module LiteBucket
           sleep(0.05)
         end
       ensure
-        prev_handlers.each do |sig, prev|
-          Signal.trap(sig, prev) if prev
-        rescue ArgumentError
-          nil
+        # Drain & release flock BEFORE restoring default TERM/INT traps so a second
+        # SIGTERM cannot terminate Ruby mid-upload during RPO=0 shutdown drain!
+        begin
+          final = handle.stop!
+        ensure
+          prev_handlers.each do |sig, prev|
+            Signal.trap(sig, prev) if prev
+          rescue ArgumentError
+            nil
+          end
         end
-        final = handle.stop!
       end
       final
     end
@@ -894,10 +1133,70 @@ module LiteBucket
     end
 
     def default_sub_prefix(suffix)
-      base = ENV.fetch("LITEBUCKET_PREFIX", "app/primary").to_s.strip
-      base = "app/primary" if base.empty?
-      root = base.sub(%r{/primary\z}, "")
+      raw_url = effective_database_url
+      base = if raw_url && litebucket_url_scheme?(raw_url)
+               parsed = parse_url(raw_url)
+               unless parsed
+                 raise ArgumentError, "Invalid DATABASE_URL #{raw_url.inspect}: expected litebucket://<prefix>[?params]"
+               end
+
+               parsed[0]
+             else
+               default_prefix_from_env("app/primary")
+             end
+      root = base.sub(%r{/(?:primary|main)\z}, "")
       "#{root}/#{suffix}"
+    end
+
+    def normalized_host_cpu(host_cpu, host_os)
+      case host_cpu.to_s.downcase
+      when /x86_64|amd64|x64/ then "x86_64"
+      when /aarch64|arm64/ then (host_os.to_s.downcase.include?("darwin") ? "arm64" : "aarch64")
+      else host_cpu.to_s.downcase
+      end
+    end
+
+    def present_value(val)
+      return nil if val.nil?
+
+      s = val.to_s.strip
+      s.empty? ? nil : s
+    end
+
+    def truthy_value?(val)
+      return val if val == true || val == false
+
+      %w[1 true yes].include?(val.to_s.strip.downcase)
+    end
+
+    def single_db_config_hash?(hash)
+      hash.key?("adapter") || hash.key?("database") || hash.key?(:adapter) || hash.key?(:database) ||
+        hash.values.none? { |v| v.is_a?(Hash) }
+    end
+
+    def normalize_rails_db_entry(entry)
+      db_val = entry["database"] || entry[:database]
+      if db_val.to_s.include?("vfs=litebucket")
+        adapter_key = entry.key?(:adapter) ? :adapter : "adapter"
+        if entry[adapter_key].nil? || entry[adapter_key].to_s.downcase == "litebucket"
+          entry[adapter_key] = "sqlite3"
+        end
+        return entry
+      end
+
+      entry["adapter"] = "sqlite3"
+      entry["database"] = database_uri_from_env
+      entry
+    end
+
+    def hash_uses_litebucket_vfs?(obj)
+      return false unless obj.is_a?(Hash)
+
+      obj.each do |k, v|
+        return true if k.to_s == "database" && v.to_s.include?("vfs=litebucket")
+        return true if v.is_a?(Hash) && hash_uses_litebucket_vfs?(v)
+      end
+      false
     end
 
     def render_tenant_prefix(template, clean_tenant)

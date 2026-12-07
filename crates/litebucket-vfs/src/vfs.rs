@@ -3712,9 +3712,7 @@ pub fn push_sqlite_file_with_store_opts(
     }
 
     let now_ms = Utc::now().timestamp_millis();
-    let chunk_pages = std::env::var("LITEBUCKET_SNAPSHOT_CHUNK_PAGES")
-        .ok()
-        .and_then(|s| s.parse::<u32>().ok())
+    let chunk_pages = env_parse::<u32>("LITEBUCKET_SNAPSHOT_CHUNK_PAGES")
         .filter(|&n| n >= 4)
         .unwrap_or(DEFAULT_SNAPSHOT_CHUNK_PAGES);
 
@@ -3755,11 +3753,7 @@ pub fn push_sqlite_file_with_store_opts(
         } else {
             match client.put_if_none_match(&key, ltx_bytes) {
                 Ok(_) => {}
-                Err(S3Error::PreconditionFailed(_)) => {
-                    return Err(VfsError::S3(S3Error::Config(format!(
-                        "prefix '{prefix}' already exists in S3 (pass --force to overwrite)"
-                    ))));
-                }
+                Err(S3Error::PreconditionFailed(_)) => return Err(VfsError::Fenced),
                 Err(e) => return Err(VfsError::S3(e)),
             }
         }
@@ -3769,9 +3763,7 @@ pub fn push_sqlite_file_with_store_opts(
         if !force {
             let ltx1_key = format!("{prefix_slash}ltx/{:016x}.ltx", 1u64);
             if client.get_object(&ltx1_key).is_ok() {
-                return Err(VfsError::S3(S3Error::Config(format!(
-                    "prefix '{prefix}' already exists in S3 (pass --force to overwrite)"
-                ))));
+                return Err(VfsError::Fenced);
             }
         }
         let total_chunks = commit_pages.div_ceil(chunk_pages);
@@ -3816,7 +3808,10 @@ pub fn push_sqlite_file_with_store_opts(
             let uniq = &uuid::Uuid::new_v4().simple().to_string()[..12];
             let snap_key = format!("{prefix_slash}snapshots/c{cidx:08x}-{:016x}-{uniq}.ltx", 1u64);
             let sz = snap_bytes.len();
-            client.put_if_none_match(&snap_key, snap_bytes)?;
+            client.put_if_none_match(&snap_key, snap_bytes).map_err(|e| match e {
+                S3Error::PreconditionFailed(_) => VfsError::Fenced,
+                other => VfsError::S3(other),
+            })?;
             Ok((
                 SnapshotChunk {
                     chunk_idx: cidx,
@@ -3888,11 +3883,7 @@ pub fn push_sqlite_file_with_store_opts(
         } else {
             match client.put_if_none_match(&ltx_key, ltx_bytes) {
                 Ok(_) => {}
-                Err(S3Error::PreconditionFailed(_)) => {
-                    return Err(VfsError::S3(S3Error::Config(format!(
-                        "prefix '{prefix}' already exists in S3 (pass --force to overwrite)"
-                    ))));
-                }
+                Err(S3Error::PreconditionFailed(_)) => return Err(VfsError::Fenced),
                 Err(e) => return Err(VfsError::S3(e)),
             }
         }
@@ -3945,6 +3936,23 @@ pub fn pull_sqlite_file_with_store_opts(
     opts.readahead_pages = 64;
     opts.encryption_key = encryption_key;
     let db = S3SqliteDb::open_with_store(store, opts)?;
+
+    // Remote prefix is genuinely empty (`txid == 0 && commit_pages == 0`): return cleanly without
+    // creating or renaming a bogus 0-byte `.sqlite3` file on disk.
+    {
+        let g = db.state.inner.lock();
+        if g.current_txid == 0 && g.commit_pages == 0 {
+            return Ok(PullReport {
+                prefix: prefix.to_string(),
+                output_path: out_path.display().to_string(),
+                txid: 0,
+                page_size: g.page_size as u32,
+                commit_pages: 0,
+                bytes_written: 0,
+                integrity_check: "empty".to_string(),
+            });
+        }
+    }
 
     if let Some(parent) = out_path.parent()
         && !parent.as_os_str().is_empty() {
@@ -5384,10 +5392,7 @@ const GLOBAL_FLUSH_WORKERS: usize = 4;
 const GLOBAL_BG_WORKERS: usize = 4;
 
 fn standby_idle_timeout() -> Option<Duration> {
-    let secs = std::env::var("LITEBUCKET_STANDBY_IDLE_SECS")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(30);
+    let secs = env_parse::<u64>("LITEBUCKET_STANDBY_IDLE_SECS").unwrap_or(30);
     if secs == 0 {
         None
     } else {
@@ -7898,46 +7903,66 @@ unsafe fn parse_uri_params(
         }
     }
 
-    // Support RFC 3986 matrix parameters inside the path (`prefix;k1=v1;k2=v2`) so SQLite drivers
-    // like `sqlx-sqlite` (which reject unknown `?query` parameters) pass LiteBucket options cleanly!
-    // Reject duplicate keys to prevent percent-decoded matrix-parameter injection (`%3Bkey=...`).
-    if let Some((path, matrix)) = first_str.split_once(';') {
-        for pair in matrix.split(';') {
-            if pair.is_empty() {
-                continue;
-            }
-            if let Some((k, v)) = pair.split_once('=')
-                && params.insert(k.to_string(), v.to_string()).is_some() {
-                    return Err(VfsError::S3(S3Error::Config(format!(
-                        "duplicate LiteBucket matrix parameter `{k}` rejected"
-                    ))));
-                }
-        }
-        return Ok((path.to_string(), params));
-    }
-
-    // Fallback if caller passed literal `prefix?k=v` without SQLITE_OPEN_URI
-    if let Some((path, qs)) = first_str.split_once('?') {
+    // Parse combined `?query` and `;matrix` parameters on `first_str`:
+    // 1. Split off `?query` (and strip any `#fragment`) FIRST so combined strings like
+    //    `prod/main;sync=batched?vfs=litebucket&shared` do not glue `?vfs=...` onto the matrix value.
+    // 2. Support valueless flags (`?shared` or `;shared` -> `"1"`).
+    // 3. Reject duplicate keys across all parameter sources to prevent `%3Bkey=...` injection.
+    let (path_and_matrix, maybe_qs) = match first_str.split_once('?') {
+        Some((p, q)) => (p, Some(q.split('#').next().unwrap_or(q))),
+        None => (first_str.as_str(), None),
+    };
+    if let Some(qs) = maybe_qs {
         for pair in qs.split('&') {
             if pair.is_empty() {
                 continue;
             }
-            if let Some((k, v)) = pair.split_once('=')
-                && params.insert(k.to_string(), v.to_string()).is_some() {
-                    return Err(VfsError::S3(S3Error::Config(format!(
-                        "duplicate LiteBucket query parameter `{k}` rejected"
-                    ))));
-                }
+            let (k, v) = match pair.split_once('=') {
+                Some((k, v)) => (k, v),
+                None => (pair, "1"),
+            };
+            if !k.is_empty() && params.insert(k.to_string(), v.to_string()).is_some() {
+                return Err(VfsError::S3(S3Error::Config(format!(
+                    "duplicate LiteBucket query parameter `{k}` rejected"
+                ))));
+            }
+        }
+    }
+    if let Some((path, matrix)) = path_and_matrix.split_once(';') {
+        for pair in matrix.split(';') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (k, v) = match pair.split_once('=') {
+                Some((k, v)) => (k, v),
+                None => (pair, "1"),
+            };
+            if !k.is_empty() && params.insert(k.to_string(), v.to_string()).is_some() {
+                return Err(VfsError::S3(S3Error::Config(format!(
+                    "duplicate LiteBucket matrix parameter `{k}` rejected"
+                ))));
+            }
         }
         return Ok((path.to_string(), params));
     }
 
-    Ok((first_str, params))
+    Ok((path_and_matrix.to_string(), params))
+}
+
+fn env_non_empty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn env_parse<T: std::str::FromStr>(name: &str) -> Option<T> {
+    env_non_empty(name).and_then(|s| s.parse::<T>().ok())
 }
 
 fn uri_config_override_allowed() -> bool {
-    std::env::var("LITEBUCKET_ALLOW_URI_CONFIG_OVERRIDE")
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    env_non_empty("LITEBUCKET_ALLOW_URI_CONFIG_OVERRIDE")
+        .map(|v| is_truthy_flag(&v))
         .unwrap_or(false)
 }
 
@@ -7968,26 +7993,21 @@ fn resolve_prefetch_mb(
     {
         return disk_cache_mb;
     }
-    if let Some(mb) = params.get("prefetch_mb").and_then(|s| s.parse::<usize>().ok()) {
+    if let Some(mb) = params
+        .get("prefetch_mb")
+        .and_then(|s| s.trim().parse::<usize>().ok())
+    {
         return mb;
     }
-    if let Ok(p) = std::env::var("LITEBUCKET_PREFETCH") {
-        let trimmed = p.trim();
-        if trimmed.eq_ignore_ascii_case("full") {
+    if let Some(p) = env_non_empty("LITEBUCKET_PREFETCH") {
+        if p.eq_ignore_ascii_case("full") {
             return disk_cache_mb;
         }
-        if !trimmed.is_empty() {
-            return std::env::var("LITEBUCKET_PREFETCH_MB")
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
-                .or(vfs_defaults.prefetch_mb)
-                .unwrap_or(if disk_cache_mb > 0 { 32 } else { 0 });
-        }
+        return env_parse::<usize>("LITEBUCKET_PREFETCH_MB")
+            .or(vfs_defaults.prefetch_mb)
+            .unwrap_or(if disk_cache_mb > 0 { 32 } else { 0 });
     }
-    if let Some(mb) = std::env::var("LITEBUCKET_PREFETCH_MB")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-    {
+    if let Some(mb) = env_parse::<usize>("LITEBUCKET_PREFETCH_MB") {
         return mb;
     }
     if vfs_defaults.prefetch_full {
@@ -8005,74 +8025,54 @@ fn resolve_dynamic_knobs(
     let sync_mode = params
         .get("sync")
         .or_else(|| params.get("sync_mode"))
-        .map(|s| SyncMode::parse(s))
-        .or_else(|| {
-            std::env::var("LITEBUCKET_SYNC_MODE")
-                .ok()
-                .map(|s| SyncMode::parse(&s))
-        })
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(SyncMode::parse)
+        .or_else(|| env_non_empty("LITEBUCKET_SYNC_MODE").map(|s| SyncMode::parse(&s)))
         .unwrap_or_else(|| vfs_defaults.sync_mode.unwrap_or(SyncMode::Strict));
     let compact_every_txids = params
         .get("compact_every")
-        .and_then(|s| s.parse::<u64>().ok())
-        .or_else(|| {
-            std::env::var("LITEBUCKET_COMPACT_EVERY")
-                .ok()
-                .and_then(|s| s.parse().ok())
-        })
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .or_else(|| env_parse::<u64>("LITEBUCKET_COMPACT_EVERY"))
         .unwrap_or(vfs_defaults.compact_every_txids);
     let retain_txids = params
         .get("retain_txids")
-        .and_then(|s| s.parse::<u64>().ok())
-        .or_else(|| {
-            std::env::var("LITEBUCKET_RETAIN_TXIDS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-        })
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .or_else(|| env_parse::<u64>("LITEBUCKET_RETAIN_TXIDS"))
         .or(vfs_defaults.retain_txids)
         .unwrap_or(32);
     let retain_duration_secs = params
         .get("retain_hours")
-        .and_then(|s| s.parse::<u64>().ok())
-        .or_else(|| {
-            std::env::var("LITEBUCKET_RETAIN_HOURS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-        })
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .or_else(|| env_parse::<u64>("LITEBUCKET_RETAIN_HOURS"))
         .unwrap_or(vfs_defaults.retain_hours)
         .saturating_mul(3_600);
     let refresh_interval_ms = params
         .get("refresh_ms")
-        .and_then(|s| s.parse::<u64>().ok())
-        .or_else(|| {
-            std::env::var("LITEBUCKET_REFRESH_MS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-        })
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .or_else(|| env_parse::<u64>("LITEBUCKET_REFRESH_MS"))
         .unwrap_or(vfs_defaults.refresh_interval_ms);
     let disk_cache_mb = params
         .get("disk_cache_mb")
-        .and_then(|s| s.parse::<usize>().ok())
-        .or_else(|| {
-            std::env::var("LITEBUCKET_DISK_CACHE_MB")
-                .ok()
-                .and_then(|s| s.parse().ok())
-        })
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .or_else(|| env_parse::<usize>("LITEBUCKET_DISK_CACHE_MB"))
         .unwrap_or(vfs_defaults.disk_cache_mb);
     let disk_cache_persistent = params
         .get("disk_cache_persistent")
+        .filter(|v| !v.trim().is_empty())
         .map(|v| is_truthy_flag(v))
         .unwrap_or_else(|| {
-            std::env::var("LITEBUCKET_DISK_CACHE_PERSISTENT")
+            env_non_empty("LITEBUCKET_DISK_CACHE_PERSISTENT")
                 .map(|v| is_truthy_flag(&v))
                 .unwrap_or(vfs_defaults.disk_cache_persistent)
         });
     let prefetch_mb = resolve_prefetch_mb(params, disk_cache_mb, vfs_defaults);
     let write_lease_enabled = params
         .get("write_lease")
+        .filter(|v| !v.trim().is_empty())
         .map(|v| is_truthy_flag(v))
         .unwrap_or_else(|| {
-            std::env::var("LITEBUCKET_WRITE_LEASE")
+            env_non_empty("LITEBUCKET_WRITE_LEASE")
                 .map(|v| is_truthy_flag(&v))
                 .unwrap_or(vfs_defaults.write_lease)
         });
@@ -8090,26 +8090,19 @@ fn resolve_dynamic_knobs(
     }
 }
 
-fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Result<S3DbState, VfsError> {
-    let mut s3_cfg = S3Config::from_env()?;
-    let allow_override = uri_config_override_allowed();
-    if let Some(ep) = params.get("endpoint") {
-        if !allow_override {
-            return Err(VfsError::S3(S3Error::Config(
-                "URI override of `endpoint` is forbidden by default (set LITEBUCKET_ALLOW_URI_CONFIG_OVERRIDE=1 to opt in)".into(),
-            )));
-        }
-        s3_cfg.endpoint = ep.clone();
-    }
-    if let Some(b) = params.get("bucket") {
-        if !allow_override {
-            return Err(VfsError::S3(S3Error::Config(
-                "URI override of `bucket` is forbidden by default (set LITEBUCKET_ALLOW_URI_CONFIG_OVERRIDE=1 to opt in)".into(),
-            )));
-        }
-        s3_cfg.bucket = b.clone();
-    }
-
+fn resolve_dynamic_prefix_from<F>(
+    path: &str,
+    params: &HashMap<String, String>,
+    get: F,
+) -> Result<String, VfsError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let env_lookup = |name: &str| {
+        get(name)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
     let normalize_prefix = |raw: &str| -> Result<String, VfsError> {
         if raw.contains('\0')
             || raw.contains('\\')
@@ -8144,78 +8137,89 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
             Ok(segments.join("/"))
         }
     };
-    let looks_like_local_file = path.starts_with('/')
-        || path.starts_with("./")
-        || path.ends_with(".sqlite")
-        || path.ends_with(".sqlite3")
-        || path.ends_with(".db");
-    let prefix = if let Some(p) = params.get("prefix") {
-        normalize_prefix(p)?
+    // Only treat paths with SQLite file extensions (or relative `./...` paths) as local-file
+    // placeholders that defer to `LITEBUCKET_PREFIX`/`S3_PREFIX`; explicit URI paths such as
+    // `file:///tenants/acme?vfs=litebucket` (`path = "/tenants/acme"`) must keep `tenants/acme`!
+    let path_lower = path.to_ascii_lowercase();
+    let looks_like_local_file = path.starts_with("./")
+        || path_lower.ends_with(".sqlite")
+        || path_lower.ends_with(".sqlite3")
+        || path_lower.ends_with(".db");
+    if let Some(p) = params.get("prefix") {
+        normalize_prefix(p)
     } else if looks_like_local_file {
-        match std::env::var("LITEBUCKET_PREFIX")
-            .or_else(|_| std::env::var("S3_PREFIX"))
-            .ok()
-            .filter(|s| !s.is_empty())
-        {
-            Some(p) => normalize_prefix(&p)?,
-            None => normalize_prefix(path)?,
+        match env_lookup("LITEBUCKET_PREFIX").or_else(|| env_lookup("S3_PREFIX")) {
+            Some(p) => normalize_prefix(&p),
+            None => normalize_prefix(path),
         }
     } else if !path.is_empty() {
-        normalize_prefix(path)?
+        normalize_prefix(path)
     } else {
-        match std::env::var("LITEBUCKET_PREFIX")
-            .or_else(|_| std::env::var("S3_PREFIX"))
-            .ok()
-            .filter(|s| !s.is_empty())
-        {
-            Some(p) => normalize_prefix(&p)?,
-            None => "default".to_string(),
+        match env_lookup("LITEBUCKET_PREFIX").or_else(|| env_lookup("S3_PREFIX")) {
+            Some(p) => normalize_prefix(&p),
+            None => Ok("default".to_string()),
         }
-    };
-    let pin_txid = params.get("pin_txid").and_then(|s| s.parse::<u64>().ok());
+    }
+}
+
+fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Result<S3DbState, VfsError> {
+    let mut s3_cfg = S3Config::from_env()?;
+    let allow_override = uri_config_override_allowed();
+    if let Some(ep) = params.get("endpoint") {
+        if !allow_override {
+            return Err(VfsError::S3(S3Error::Config(
+                "URI override of `endpoint` is forbidden by default (set LITEBUCKET_ALLOW_URI_CONFIG_OVERRIDE=1 to opt in)".into(),
+            )));
+        }
+        s3_cfg.endpoint = ep.clone();
+    }
+    if let Some(b) = params.get("bucket") {
+        if !allow_override {
+            return Err(VfsError::S3(S3Error::Config(
+                "URI override of `bucket` is forbidden by default (set LITEBUCKET_ALLOW_URI_CONFIG_OVERRIDE=1 to opt in)".into(),
+            )));
+        }
+        s3_cfg.bucket = b.clone();
+    }
+
+    let prefix = resolve_dynamic_prefix_from(path, params, |k| std::env::var(k).ok())?;
+    let pin_txid = params
+        .get("pin_txid")
+        .and_then(|s| s.trim().parse::<u64>().ok());
     let cache_pages = params
         .get("cache_pages")
-        .and_then(|s| s.parse::<usize>().ok())
-        .or_else(|| {
-            std::env::var("LITEBUCKET_CACHE_PAGES")
-                .ok()
-                .and_then(|s| s.parse().ok())
-        })
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .or_else(|| env_parse::<usize>("LITEBUCKET_CACHE_PAGES"))
         .unwrap_or(1024);
     let vfs_defaults = default_vfs_defaults();
     let resolved = resolve_dynamic_knobs(params, vfs_defaults);
     let sync_mode = resolved.sync_mode;
     let flush_interval_ms = params
         .get("flush_ms")
-        .and_then(|s| s.parse::<u64>().ok())
-        .or_else(|| {
-            std::env::var("LITEBUCKET_FLUSH_INTERVAL_MS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-        })
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .or_else(|| env_parse::<u64>("LITEBUCKET_FLUSH_INTERVAL_MS"))
         .unwrap_or(100);
     let flush_max_pages = params
         .get("flush_max_pages")
-        .and_then(|s| s.parse::<usize>().ok())
-        .or_else(|| {
-            std::env::var("LITEBUCKET_FLUSH_MAX_PAGES")
-                .ok()
-                .and_then(|s| s.parse().ok())
-        })
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .or_else(|| env_parse::<usize>("LITEBUCKET_FLUSH_MAX_PAGES"))
         .unwrap_or(64);
     let compact_every_txids = resolved.compact_every_txids;
     let retain_txids = resolved.retain_txids;
     let refresh_interval_ms = resolved.refresh_interval_ms;
     let auto_refresh = params
         .get("auto_refresh")
-        .map(|v| v != "0" && v != "false")
+        .map(|v| {
+            let t = v.trim();
+            t != "0" && !t.eq_ignore_ascii_case("false")
+        })
         .unwrap_or_else(|| sync_mode == SyncMode::Strict || refresh_interval_ms > 0);
 
     let tenant_key_id = match params
         .get("tenant_key_id")
-        .cloned()
-        .or_else(|| std::env::var("LITEBUCKET_TENANT_KEY_ID").ok())
-        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| env_non_empty("LITEBUCKET_TENANT_KEY_ID"))
     {
         Some(raw) => Some(
             crate::crypto::sanitize_tenant_id(&raw)
@@ -8240,14 +8244,14 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
     });
     let shared_strict = params
         .get("shared")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .map(|v| v.trim().is_empty() || is_truthy_flag(v))
         .unwrap_or_else(|| {
-            std::env::var("LITEBUCKET_SHARED_POOL")
-                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            env_non_empty("LITEBUCKET_SHARED_POOL")
+                .map(|v| is_truthy_flag(&v))
                 .unwrap_or(vfs_defaults.shared_pool)
         });
     let share_pool = (sync_mode == SyncMode::Batched || shared_strict)
-        && params.get("isolated").map(|v| v != "1").unwrap_or(true);
+        && params.get("isolated").map(|v| v.trim() != "1").unwrap_or(true);
     let _open_flight_guard = if share_pool {
         loop {
             if let Some(existing) = shared_batched()
@@ -8300,41 +8304,27 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         }
         Some(PathBuf::from(d))
     } else {
-        std::env::var("LITEBUCKET_DISK_CACHE_DIR")
-            .ok()
-            .map(PathBuf::from)
+        env_non_empty("LITEBUCKET_DISK_CACHE_DIR").map(PathBuf::from)
     };
     let readahead_pages = params
         .get("readahead")
-        .and_then(|s| s.parse::<usize>().ok())
-        .or_else(|| {
-            std::env::var("LITEBUCKET_READAHEAD_PAGES")
-                .ok()
-                .and_then(|s| s.parse().ok())
-        })
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .or_else(|| env_parse::<usize>("LITEBUCKET_READAHEAD_PAGES"))
         .unwrap_or(32)
         .max(1);
     let prefetch_mb = resolved.prefetch_mb;
     let max_unflushed_pages = params
         .get("max_unflushed_mb")
-        .and_then(|s| s.parse::<usize>().ok())
-        .or_else(|| {
-            std::env::var("LITEBUCKET_MAX_UNFLUSHED_MB")
-                .ok()
-                .and_then(|s| s.parse().ok())
-        })
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .or_else(|| env_parse::<usize>("LITEBUCKET_MAX_UNFLUSHED_MB"))
         .map(|mb| mb.saturating_mul(256))
         .unwrap_or(16_384);
 
     let write_lease_enabled = resolved.write_lease_enabled;
     let write_lease_ttl_ms = params
         .get("write_lease_ttl_ms")
-        .and_then(|s| s.parse::<i64>().ok())
-        .or_else(|| {
-            std::env::var("LITEBUCKET_WRITE_LEASE_TTL_MS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-        })
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .or_else(|| env_parse::<i64>("LITEBUCKET_WRITE_LEASE_TTL_MS"))
         .unwrap_or(4_000)
         .max(1_000);
 
@@ -8355,13 +8345,11 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
                 "URI override of `advertise_addr` is forbidden by default (configure LITEBUCKET_ADVERTISE_ADDR in env instead)".into(),
             )));
         }
-        Some(a.clone())
+        Some(a.trim().to_string()).filter(|s| !s.is_empty())
     } else {
-        std::env::var("LITEBUCKET_ADVERTISE_ADDR")
-            .or_else(|_| std::env::var("LITEBUCKET_NODE_ADDR"))
-            .ok()
-    }
-    .filter(|s| !s.trim().is_empty());
+        env_non_empty("LITEBUCKET_ADVERTISE_ADDR")
+            .or_else(|| env_non_empty("LITEBUCKET_NODE_ADDR"))
+    };
 
     let snapshot_chunk_pages: u32 = params
         .get("chunk_pages")
@@ -9735,8 +9723,11 @@ mod tests {
         );
     }
 
+    static ENV_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn resolve_dynamic_knobs_precedence_uri_over_env_over_defaults() {
+        let _lock = ENV_TEST_LOCK.lock();
         const KEYS: &[&str] = &[
             "LITEBUCKET_SYNC_MODE",
             "LITEBUCKET_COMPACT_EVERY",
@@ -10628,5 +10619,169 @@ mod tests {
         assert!(store4.get_object("skew/ltx/0000000000000002.ltx").is_ok());
         assert!(store4.get_object("skew/ltx/0000000000000003.ltx").is_ok());
         assert!(store4.get_object("skew/ltx/0000000000000004.ltx").is_ok());
+    }
+
+    #[test]
+    fn pull_empty_prefix_does_not_create_zero_byte_file_and_push_412_maps_to_fenced() {
+        let store: Arc<dyn BlockingObjectStore> = Arc::new(MemStore::default());
+        let dir = std::env::temp_dir().join(format!("lb-empty-pull-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Pulling an empty remote prefix returns Ok(txid=0, bytes_written=0) without creating a file
+        let out_path = dir.join("missing.sqlite3");
+        let rep = pull_sqlite_file_with_store_opts(
+            Arc::clone(&store),
+            "brand-new/empty",
+            &out_path,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(rep.txid, 0);
+        assert_eq!(rep.commit_pages, 0);
+        assert_eq!(rep.bytes_written, 0);
+        assert!(!out_path.exists(), "must not create a bogus 0-byte sqlite3 file");
+
+        // 2. Bootstrap push collision (412 PreconditionFailed) maps directly to VfsError::Fenced
+        let src_path = dir.join("src.sqlite3");
+        {
+            let c = open_local_sqlite(&src_path).unwrap();
+            c.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);")
+                .unwrap();
+        }
+        push_sqlite_file_with_store_opts(Arc::clone(&store), "race-pfx", &src_path, false, None)
+            .unwrap();
+        let err = push_sqlite_file_with_store_opts(
+            Arc::clone(&store),
+            "race-pfx",
+            &src_path,
+            false,
+            None,
+        )
+        .expect_err("duplicate bootstrap push without force must fence");
+        assert!(
+            matches!(err, VfsError::Fenced),
+            "expected VfsError::Fenced, got {err:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uri_parsing_combined_matrix_query_valueless_flags_and_prefix_resolution() {
+        // 1. Combined matrix + query + valueless flags parse cleanly
+        let uri = std::ffi::CString::new("prod/main;sync=batched?vfs=litebucket&shared").unwrap();
+        let (path, params) = unsafe { parse_uri_params(uri.as_ptr(), 0) }.unwrap();
+        assert_eq!(path, "prod/main");
+        assert_eq!(params.get("sync").map(String::as_str), Some("batched"));
+        assert_eq!(params.get("vfs").map(String::as_str), Some("litebucket"));
+        assert_eq!(params.get("shared").map(String::as_str), Some("1"));
+
+        // Duplicate across matrix and query must still be rejected
+        let dup = std::ffi::CString::new("prod/main;sync=strict?sync=batched").unwrap();
+        assert!(unsafe { parse_uri_params(dup.as_ptr(), 0) }.is_err());
+
+        // 2. Explicit URI path `file:///tenants/acme?vfs=litebucket` (`path = "/tenants/acme"`)
+        //    must NOT collide onto LITEBUCKET_PREFIX!
+        let empty_params = HashMap::new();
+        let with_env = |pairs: &[(&str, &str)]| {
+            let map: HashMap<String, String> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect();
+            move |k: &str| map.get(k).cloned()
+        };
+        let tenant_pfx = resolve_dynamic_prefix_from(
+            "/tenants/acme",
+            &empty_params,
+            with_env(&[("LITEBUCKET_PREFIX", "prod/main")]),
+        )
+        .unwrap();
+        assert_eq!(tenant_pfx, "tenants/acme");
+
+        // Local sqlite file path DOES use LITEBUCKET_PREFIX, and empty LITEBUCKET_PREFIX=""
+        // falls back cleanly to S3_PREFIX!
+        let local_pfx = resolve_dynamic_prefix_from(
+            "/rails/storage/production.sqlite3",
+            &empty_params,
+            with_env(&[("LITEBUCKET_PREFIX", ""), ("S3_PREFIX", "fallback/prod")]),
+        )
+        .unwrap();
+        assert_eq!(local_pfx, "fallback/prod");
+
+        let empty_path_pfx = resolve_dynamic_prefix_from(
+            "",
+            &empty_params,
+            with_env(&[("LITEBUCKET_PREFIX", "   "), ("S3_PREFIX", "fallback/s3")]),
+        )
+        .unwrap();
+        assert_eq!(empty_path_pfx, "fallback/s3");
+    }
+
+    #[test]
+    fn resolve_dynamic_knobs_ignores_empty_env_and_trims_newlines() {
+        let _lock = ENV_TEST_LOCK.lock();
+        const KEYS: &[&str] = &[
+            "LITEBUCKET_SYNC_MODE",
+            "LITEBUCKET_COMPACT_EVERY",
+            "LITEBUCKET_RETAIN_TXIDS",
+            "LITEBUCKET_RETAIN_HOURS",
+            "LITEBUCKET_REFRESH_MS",
+            "LITEBUCKET_DISK_CACHE_MB",
+            "LITEBUCKET_DISK_CACHE_PERSISTENT",
+            "LITEBUCKET_PREFETCH",
+            "LITEBUCKET_PREFETCH_MB",
+            "LITEBUCKET_WRITE_LEASE",
+        ];
+        struct EnvRestore(Vec<(&'static str, Option<String>)>);
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                for (k, v) in &self.0 {
+                    unsafe {
+                        match v {
+                            Some(val) => std::env::set_var(k, val),
+                            None => std::env::remove_var(k),
+                        }
+                    }
+                }
+            }
+        }
+        let saved: Vec<_> = KEYS.iter().map(|&k| (k, std::env::var(k).ok())).collect();
+        let _restore = EnvRestore(saved);
+        for &k in KEYS {
+            unsafe {
+                std::env::remove_var(k);
+            }
+        }
+
+        let defaults = DefaultVfsDefaults {
+            sync_mode: Some(SyncMode::Batched),
+            shared_pool: true,
+            write_lease: true,
+            refresh_interval_ms: 500,
+            disk_cache_mb: 64,
+            disk_cache_persistent: true,
+            compact_every_txids: 16,
+            retain_txids: Some(32),
+            retain_hours: 168,
+            prefetch_full: false,
+            prefetch_mb: Some(16),
+        };
+
+        unsafe {
+            std::env::set_var("LITEBUCKET_SYNC_MODE", "");
+            std::env::set_var("LITEBUCKET_WRITE_LEASE", "   ");
+            std::env::set_var("LITEBUCKET_RETAIN_HOURS", "");
+            std::env::set_var("LITEBUCKET_DISK_CACHE_PERSISTENT", "");
+            std::env::set_var("LITEBUCKET_COMPACT_EVERY", "20\n");
+            std::env::set_var("LITEBUCKET_REFRESH_MS", " 750\n");
+        }
+        let resolved = resolve_dynamic_knobs(&HashMap::new(), defaults);
+        assert_eq!(resolved.sync_mode, SyncMode::Batched);
+        assert!(resolved.write_lease_enabled);
+        assert_eq!(resolved.retain_duration_secs, 168 * 3_600);
+        assert!(resolved.disk_cache_persistent);
+        assert_eq!(resolved.compact_every_txids, 20);
+        assert_eq!(resolved.refresh_interval_ms, 750);
     }
 }

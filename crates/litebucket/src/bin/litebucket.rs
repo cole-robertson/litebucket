@@ -21,11 +21,12 @@ use litebucket_cas::{BlockingS3Client, FencedLease, LeaseSnapshot, LeaseState, S
 use litebucket_handoff::litestream::terminate_gracefully;
 use litebucket_vfs::{
     EncryptionKey, ReplicateDbTarget, ReplicatePoolConfig, S3SqliteDb, S3VfsOptions, SyncMode,
-    VfsError, VolumeLock, WalReplicatorConfig, WalReplicatorPool, clone_sqlite_prefix,
-    inspect_prefix_with_store, list_ltx_history, parse_litebucket_url, parse_pitr_timestamp,
-    poll_cdc_events_with_store, pull_sqlite_file, pull_sqlite_file_with_store_opts,
-    push_sqlite_file, read_redact_sql, rekey_prefix_with_store, resolve_txid_at_timestamp,
-    restore_in_place_with_store, shred_prefix_with_store,
+    VfsError, VolumeLock, WalReplicatorConfig, WalReplicatorPool,
+    clone_sqlite_prefix_with_store_keys, inspect_prefix_with_store, list_ltx_history,
+    parse_litebucket_url, parse_pitr_timestamp, poll_cdc_events_with_store,
+    pull_sqlite_file_with_store_opts, push_sqlite_file_with_store_opts, read_redact_sql,
+    rekey_prefix_with_store, resolve_txid_at_timestamp, restore_in_place_with_store,
+    shred_prefix_with_store,
 };
 use std::sync::Arc;
 use tokio::process::{Child, Command};
@@ -323,25 +324,75 @@ async fn cmd_bench(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Se
 }
 
 fn flag_val(args: &[String], name: &str) -> Option<String> {
-    args.windows(2)
-        .find(|w| w[0] == name)
-        .map(|w| w[1].clone())
+    let eq_prefix = format!("{name}=");
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == name {
+            return args.get(i + 1).cloned();
+        }
+        if let Some(val) = args[i].strip_prefix(&eq_prefix) {
+            return Some(val.to_string());
+        }
+        i += 1;
+    }
+    None
+}
+
+fn env_non_empty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn resolve_explicit_prefix_from<F>(args: &[String], get: F) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let lookup = |name: &str| {
+        get(name)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    flag_val(args, "--prefix")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            lookup("DATABASE_URL")
+                .and_then(|u| parse_litebucket_url(&u).map(|(p, _)| p))
+        })
+        .or_else(|| lookup("LITEBUCKET_PREFIX"))
+        .or_else(|| lookup("S3_PREFIX"))
+}
+
+fn resolve_prefix_from<F>(args: &[String], get: F) -> String
+where
+    F: Fn(&str) -> Option<String>,
+{
+    resolve_explicit_prefix_from(args, get).unwrap_or_else(|| "app/db".into())
+}
+
+fn resolve_tenant_key_id(args: &[String]) -> Option<String> {
+    flag_val(args, "--tenant-key-id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| env_non_empty("LITEBUCKET_TENANT_KEY_ID"))
+}
+
+fn resolve_encryption_key(args: &[String]) -> Result<Option<EncryptionKey>, String> {
+    let base_key = EncryptionKey::from_env()?;
+    let tenant_key_id = resolve_tenant_key_id(args);
+    match (base_key, tenant_key_id) {
+        (Some(k), Some(tid)) => Ok(Some(k.derive_for_tenant(&tid)?)),
+        (Some(k), None) => Ok(Some(k)),
+        (None, _) => Ok(None),
+    }
 }
 
 async fn cmd_verify(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     let s3_cfg = S3Config::from_env()?;
-    let prefix = flag_val(args, "--prefix")
-        .or_else(|| std::env::var("S3_PREFIX").ok())
-        .unwrap_or_else(|| "app/db".into());
-    let tenant_key_id = flag_val(args, "--tenant-key-id")
-        .or_else(|| std::env::var("LITEBUCKET_TENANT_KEY_ID").ok())
-        .filter(|s| !s.trim().is_empty());
-    let base_key = EncryptionKey::from_env()?;
-    let eff_key = match (base_key, tenant_key_id) {
-        (Some(k), Some(tid)) => Some(k.derive_for_tenant(&tid)?),
-        (Some(k), None) => Some(k),
-        (None, _) => None,
-    };
+    let prefix = default_prefix(args);
+    let eff_key = resolve_encryption_key(args)?;
 
     // Stream-pull snapshot chunks + every LTX delta in parallel (verifying every LTX1 header,
     // CRC64 checksum, and AES-GCM tag) to a temporary file, then run `PRAGMA integrity_check`
@@ -384,20 +435,22 @@ async fn cmd_compact(args: &[String]) -> Result<u8, Box<dyn std::error::Error + 
     let s3_cfg = S3Config::from_env()?;
     let prefix = default_prefix(args);
     let retain: u64 = flag_val(args, "--retain")
-        .or_else(|| std::env::var("LITEBUCKET_RETAIN_TXIDS").ok())
-        .and_then(|s| s.parse().ok())
+        .or_else(|| env_non_empty("LITEBUCKET_RETAIN_TXIDS"))
+        .and_then(|s| s.trim().parse().ok())
         .unwrap_or(32);
 
     let retain_hours: u64 = flag_val(args, "--retain-hours")
-        .or_else(|| std::env::var("LITEBUCKET_RETAIN_HOURS").ok())
-        .and_then(|s| s.parse().ok())
+        .or_else(|| env_non_empty("LITEBUCKET_RETAIN_HOURS"))
+        .and_then(|s| s.trim().parse().ok())
         .unwrap_or(168);
+    let tenant_key_id = resolve_tenant_key_id(args);
 
     let report = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
         let mut opts = S3VfsOptions::new(&prefix);
         opts.retain_txids = retain;
         opts.retain_duration_secs = retain_hours.saturating_mul(3_600);
         opts.encryption_key = EncryptionKey::from_env()?;
+        opts.tenant_key_id = tenant_key_id;
         let db = S3SqliteDb::open(s3_cfg, opts).map_err(|e| e.to_string())?;
         let rep = db.compact_and_gc().map_err(|e| e.to_string())?;
         Ok(serde_json::to_value(rep).unwrap())
@@ -435,11 +488,8 @@ fn resolve_cli_target_txid(
 
 async fn cmd_history(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     let s3_cfg = S3Config::from_env()?;
-    let prefix = flag_val(args, "--prefix")
-        .or_else(|| std::env::var("LITEBUCKET_PREFIX").ok())
-        .or_else(|| std::env::var("S3_PREFIX").ok())
-        .unwrap_or_else(|| "app/db".into());
-    let limit = flag_val(args, "--limit").and_then(|s| s.parse::<usize>().ok());
+    let prefix = default_prefix(args);
+    let limit = flag_val(args, "--limit").and_then(|s| s.trim().parse::<usize>().ok());
 
     let frames = tokio::task::spawn_blocking(move || {
         list_ltx_history(s3_cfg, &prefix).map_err(|e| e.to_string())
@@ -455,10 +505,7 @@ async fn cmd_history(args: &[String]) -> Result<u8, Box<dyn std::error::Error + 
 
 async fn cmd_pitr(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     let s3_cfg = S3Config::from_env()?;
-    let prefix = flag_val(args, "--prefix")
-        .or_else(|| std::env::var("LITEBUCKET_PREFIX").ok())
-        .or_else(|| std::env::var("S3_PREFIX").ok())
-        .unwrap_or_else(|| "app/db".into());
+    let prefix = default_prefix(args);
     let txid_flag = flag_val(args, "--txid");
     let at_flag = flag_val(args, "--at");
     if txid_flag.is_none() && at_flag.is_none() {
@@ -466,6 +513,7 @@ async fn cmd_pitr(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Sen
     }
     let sql = flag_val(args, "--sql")
         .unwrap_or_else(|| "PRAGMA integrity_check;".into());
+    let tenant_key_id = resolve_tenant_key_id(args);
 
     let report = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
         let (txid, resolved_ts) = resolve_cli_target_txid(&s3_cfg, &prefix, txid_flag, at_flag)?
@@ -473,6 +521,7 @@ async fn cmd_pitr(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Sen
         let mut opts = S3VfsOptions::new(&prefix);
         opts.pin_txid = Some(txid);
         opts.encryption_key = EncryptionKey::from_env()?;
+        opts.tenant_key_id = tenant_key_id;
         let db = S3SqliteDb::open(s3_cfg, opts).map_err(|e| e.to_string())?;
         let _ = db
             .conn()
@@ -507,21 +556,18 @@ async fn cmd_pitr(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Sen
 
 async fn cmd_restore(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     let s3_cfg = S3Config::from_env()?;
-    let prefix = flag_val(args, "--prefix")
-        .or_else(|| std::env::var("LITEBUCKET_PREFIX").ok())
-        .or_else(|| std::env::var("S3_PREFIX").ok())
-        .unwrap_or_else(|| "app/db".into());
+    let prefix = default_prefix(args);
     let txid_flag = flag_val(args, "--txid");
     let at_flag = flag_val(args, "--at");
     if txid_flag.is_none() && at_flag.is_none() {
         return Err("usage: litebucket restore --prefix <p> (--txid <N> | --at <ISO8601|-5m>)".into());
     }
+    let key = resolve_encryption_key(args)?;
 
     let report = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
         let (txid, _) = resolve_cli_target_txid(&s3_cfg, &prefix, txid_flag, at_flag)?
             .ok_or_else(|| "missing --txid or --at".to_string())?;
         let client = Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
-        let key = EncryptionKey::from_env()?;
         let rep = restore_in_place_with_store(client, &prefix, txid, key)
             .map_err(|e| e.to_string())?;
         Ok(serde_json::to_value(rep).unwrap())
@@ -534,13 +580,40 @@ async fn cmd_restore(args: &[String]) -> Result<u8, Box<dyn std::error::Error + 
 async fn cmd_clone(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     let s3_cfg = S3Config::from_env()?;
     let from_prefix = flag_val(args, "--from")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| resolve_explicit_prefix_from(args, |k| std::env::var(k).ok()))
         .ok_or("usage: litebucket clone --from <src_prefix> --to <dst_prefix> [--txid N | --at ts] [--redact file.sql] [--force]")?;
     let to_prefix = flag_val(args, "--to")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
         .ok_or("missing --to <dst_prefix>")?;
     let txid_flag = flag_val(args, "--txid");
     let at_flag = flag_val(args, "--at");
     let redact_path = flag_val(args, "--redact").map(PathBuf::from);
     let force = args.iter().any(|a| a == "--force");
+
+    let base_key = EncryptionKey::from_env()?;
+    let shared_tid = resolve_tenant_key_id(args);
+    let src_tid = flag_val(args, "--src-tenant-key-id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| shared_tid.clone());
+    let dst_tid = flag_val(args, "--dst-tenant-key-id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or(shared_tid);
+    let src_key = match (&base_key, &src_tid) {
+        (Some(k), Some(tid)) => Some(k.derive_for_tenant(tid)?),
+        (Some(k), None) => Some(k.clone()),
+        (None, _) => None,
+    };
+    let dst_key = match (&base_key, &dst_tid) {
+        (Some(k), Some(tid)) => Some(k.derive_for_tenant(tid)?),
+        (Some(k), None) => Some(k.clone()),
+        (None, _) => None,
+    };
+    let same_key = src_tid == dst_tid;
 
     let report = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
         let pin_txid = resolve_cli_target_txid(&s3_cfg, &from_prefix, txid_flag, at_flag)?
@@ -549,15 +622,18 @@ async fn cmd_clone(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Se
             Some(ref p) => Some(read_redact_sql(p).map_err(|e| e.to_string())?),
             None => None,
         };
-        let key = EncryptionKey::from_env()?;
-        let rep = clone_sqlite_prefix(
-            s3_cfg,
+        let client = Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
+        client.ensure_bucket().map_err(|e| e.to_string())?;
+        let rep = clone_sqlite_prefix_with_store_keys(
+            client,
             &from_prefix,
             &to_prefix,
             pin_txid,
             redact_sql.as_deref(),
             force,
-            key,
+            src_key,
+            dst_key,
+            same_key,
         )
         .map_err(|e| e.to_string())?;
         Ok(serde_json::to_value(rep).unwrap())
@@ -569,10 +645,7 @@ async fn cmd_clone(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Se
 
 async fn cmd_tail(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     let s3_cfg = S3Config::from_env()?;
-    let prefix = flag_val(args, "--prefix")
-        .or_else(|| std::env::var("LITEBUCKET_PREFIX").ok())
-        .or_else(|| std::env::var("S3_PREFIX").ok())
-        .unwrap_or_else(|| "app/db".into());
+    let prefix = default_prefix(args);
     let mut cursor: u64 = flag_val(args, "--since-txid")
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
@@ -662,10 +735,7 @@ async fn cmd_forward(args: &[String]) -> Result<u8, Box<dyn std::error::Error + 
     }
 
     let s3_cfg = S3Config::from_env()?;
-    let prefix = flag_val(args, "--prefix")
-        .or_else(|| std::env::var("LITEBUCKET_PREFIX").ok())
-        .or_else(|| std::env::var("S3_PREFIX").ok())
-        .unwrap_or_else(|| "app/db".into());
+    let prefix = default_prefix(args);
     let listen = flag_val(args, "--listen").unwrap_or_else(|| "0.0.0.0:8080".into());
     let upstream = flag_val(args, "--upstream")
         .ok_or("usage: litebucket forward --listen 0.0.0.0:8080 --upstream http://127.0.0.1:3000 [--prefix P] [--advertise http://pod-ip:8080]")?;
@@ -832,17 +902,23 @@ async fn cmd_forward(args: &[String]) -> Result<u8, Box<dyn std::error::Error + 
 
 async fn cmd_push(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     let s3_cfg = S3Config::from_env()?;
-    let prefix = flag_val(args, "--prefix")
-        .or_else(|| std::env::var("S3_PREFIX").ok())
-        .unwrap_or_else(|| "app/db".into());
+    let prefix = default_prefix(args);
     let force = args.iter().any(|a| a == "--force");
-    // Find positional file path argument (skipping flags and --prefix value)
+    let eff_key = resolve_encryption_key(args)?;
+    // Find positional file path argument (skipping flags and their values)
     let mut file_arg: Option<PathBuf> = flag_val(args, "--from").map(PathBuf::from);
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--prefix" | "--from" => i += 2,
+            "--prefix" | "--from" | "--tenant-key-id" => i += 2,
             "--force" => i += 1,
+            other
+                if other.starts_with("--prefix=")
+                    || other.starts_with("--from=")
+                    || other.starts_with("--tenant-key-id=") =>
+            {
+                i += 1;
+            }
             other => {
                 if file_arg.is_none() {
                     file_arg = Some(PathBuf::from(other));
@@ -852,8 +928,17 @@ async fn cmd_push(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Sen
         }
     }
     let local_path = file_arg.ok_or("usage: litebucket push [--prefix <p>] [--force] <local.sqlite3>")?;
-    let report = tokio::task::spawn_blocking(move || {
-        push_sqlite_file(s3_cfg, &prefix, &local_path, force).map_err(|e| e.to_string())
+    let report = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let client = Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
+        client.ensure_bucket().map_err(|e| e.to_string())?;
+        push_sqlite_file_with_store_opts(client, &prefix, &local_path, force, eff_key).map_err(
+            |e| match e {
+                VfsError::Fenced => format!(
+                    "prefix '{prefix}' already exists in S3 (412 Precondition Failed; pass --force to overwrite)"
+                ),
+                other => other.to_string(),
+            },
+        )
     })
     .await??;
     println!("{}", serde_json::to_string_pretty(&report)?);
@@ -862,10 +947,7 @@ async fn cmd_push(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Sen
 
 async fn cmd_pull(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     let s3_cfg = S3Config::from_env()?;
-    let prefix = flag_val(args, "--prefix")
-        .or_else(|| std::env::var("LITEBUCKET_PREFIX").ok())
-        .or_else(|| std::env::var("S3_PREFIX").ok())
-        .unwrap_or_else(|| "app/db".into());
+    let prefix = default_prefix(args);
     let txid_flag = flag_val(args, "--txid");
     let at_flag = flag_val(args, "--at");
     let out_path = PathBuf::from(
@@ -873,10 +955,13 @@ async fn cmd_pull(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Sen
             .or_else(|| flag_val(args, "--out"))
             .unwrap_or_else(|| "pulled.sqlite3".into()),
     );
+    let eff_key = resolve_encryption_key(args)?;
     let report = tokio::task::spawn_blocking(move || -> Result<_, String> {
         let pin_txid = resolve_cli_target_txid(&s3_cfg, &prefix, txid_flag, at_flag)?
             .map(|(t, _)| t);
-        pull_sqlite_file(s3_cfg, &prefix, &out_path, pin_txid).map_err(|e| e.to_string())
+        let client = Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
+        pull_sqlite_file_with_store_opts(client, &prefix, &out_path, pin_txid, eff_key)
+            .map_err(|e| e.to_string())
     })
     .await??;
     println!("{}", serde_json::to_string_pretty(&report)?);
@@ -913,8 +998,8 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
     }
 
     // Cloud VFS lease-handoff runner (use `litebucket replicate` for persistent local-disk WAL replication)
-    let node_id = std::env::var("NODE_ID")
-        .unwrap_or_else(|_| format!("node-{}", &uuid::Uuid::new_v4().to_string()[..8]));
+    let node_id = env_non_empty("NODE_ID")
+        .unwrap_or_else(|| format!("node-{}", &uuid::Uuid::new_v4().to_string()[..8]));
     let s3_cfg = S3Config::from_env()?;
     let s3 = S3Client::new(s3_cfg.clone())?;
     s3.ensure_bucket().await?;
@@ -923,7 +1008,7 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
     let lease_key = format!("{prefix}/lease.json");
     let lease_ttl_ms: i64 = 2500;
     let acquire_timeout_ms: u64 = 25_000;
-    let migrate_cmd = std::env::var("MIGRATE_CMD").ok().filter(|s| !s.is_empty());
+    let migrate_cmd = env_non_empty("MIGRATE_CMD");
 
     let lease = FencedLease::new(s3.clone(), lease_key.clone(), lease_ttl_ms);
     let mut active_lease: Option<LeaseSnapshot> = None;
@@ -986,30 +1071,39 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
 
     // 2. Configure Cloud VFS child environment
     let default_sync = if use_lease { "batched" } else { "strict" };
-    let sync_mode = std::env::var("LITEBUCKET_SYNC_MODE").unwrap_or_else(|_| default_sync.into());
+    let sync_mode = env_non_empty("LITEBUCKET_SYNC_MODE").unwrap_or_else(|| default_sync.into());
     let mut child_envs: Vec<(String, String)> = vec![
         ("NODE_ID".into(), node_id.clone()),
         ("LITEBUCKET_PREFIX".into(), prefix.clone()),
         ("LITEBUCKET_SYNC_MODE".into(), sync_mode.clone()),
     ];
-    if std::env::var("DATABASE_URL").is_err() {
+    if env_non_empty("DATABASE_URL").is_none() {
         child_envs.push((
             "DATABASE_URL".into(),
             format!("litebucket://{prefix}?sync={sync_mode}"),
         ));
     }
 
-    // 3. Run migrations once safely under lease BEFORE spawning web traffic
+    // 3. Run migrations once safely under lease BEFORE spawning web traffic, renewing the
+    //    FencedLease in the background so migrations >2.5s never lose the lease!
     if let Some(ref mig) = migrate_cmd {
         let mut cmd = Command::new("sh");
-        cmd.arg("-c").arg(mig);
+        cmd.arg("-c").arg(mig).kill_on_drop(true);
         for (k, v) in &child_envs {
             cmd.env(k, v);
         }
-        let status = cmd.status().await?;
+        let renew_interval = Duration::from_millis((lease_ttl_ms as u64 / 4).max(150));
+        let status = run_command_with_lease_renewal(
+            cmd,
+            use_lease.then_some((&lease, &mut active_lease, node_id.as_str(), renew_interval)),
+        )
+        .await?;
         if !status.success() {
             if let Some(snap) = active_lease.take() {
-                let _ = lease.release(&snap, None).await;
+                let cur = lease.read().await.ok().flatten().unwrap_or(snap);
+                if cur.record.holder_id == node_id {
+                    let _ = lease.release(&cur, None).await;
+                }
             }
             return Err(format!("MIGRATE_CMD failed with {status}").into());
         }
@@ -1140,16 +1234,54 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
     Ok(exit_code)
 }
 
+async fn run_command_with_lease_renewal(
+    mut cmd: Command,
+    mut lease_ctx: Option<(&FencedLease, &mut Option<LeaseSnapshot>, &str, Duration)>,
+) -> Result<std::process::ExitStatus, Box<dyn std::error::Error + Send + Sync>> {
+    let mut child = cmd.spawn()?;
+    let Some((lease, active_lease, node_id, renew_interval)) = lease_ctx.take() else {
+        return Ok(child.wait().await?);
+    };
+    let mut renew_tick = tokio::time::interval(renew_interval);
+    renew_tick.tick().await;
+    loop {
+        tokio::select! {
+            status = child.wait() => return Ok(status?),
+            _ = renew_tick.tick() => {
+                let Some(snap) = active_lease.clone() else { continue };
+                match lease.renew(&snap).await {
+                    Ok(next) => {
+                        *active_lease = Some(next);
+                    }
+                    Err(S3Error::PreconditionFailed(_)) => match lease.read().await {
+                        Ok(Some(latest))
+                            if latest.record.holder_id == node_id
+                                && latest.record.epoch == snap.record.epoch =>
+                        {
+                            *active_lease = Some(latest.clone());
+                            if let Ok(renewed) = lease.renew(&latest).await {
+                                *active_lease = Some(renewed);
+                            }
+                        }
+                        _ => {
+                            error!(node = %node_id, "FENCED OUT during MIGRATE_CMD! Killing migration child immediately");
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                            *active_lease = None;
+                            return Err("fenced out of S3/R2 lease during MIGRATE_CMD".into());
+                        }
+                    },
+                    Err(e) => {
+                        warn!(node = %node_id, error = %e, "transient lease renew error during MIGRATE_CMD");
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn default_prefix(args: &[String]) -> String {
-    flag_val(args, "--prefix")
-        .or_else(|| {
-            std::env::var("DATABASE_URL")
-                .ok()
-                .and_then(|u| parse_litebucket_url(&u).map(|(p, _)| p))
-        })
-        .or_else(|| std::env::var("LITEBUCKET_PREFIX").ok())
-        .or_else(|| std::env::var("S3_PREFIX").ok())
-        .unwrap_or_else(|| "app/db".into())
+    resolve_prefix_from(args, |k| std::env::var(k).ok())
 }
 
 async fn cmd_inspect(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
@@ -1210,8 +1342,17 @@ async fn cmd_sql(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
         let mut i = 0;
         while i < args.len() {
             match args[i].as_str() {
-                "--prefix" | "--txid" | "--at" | "--sql" => i += 2,
+                "--prefix" | "--txid" | "--at" | "--sql" | "--tenant-key-id" => i += 2,
                 "--rw" => i += 1,
+                other
+                    if other.starts_with("--prefix=")
+                        || other.starts_with("--txid=")
+                        || other.starts_with("--at=")
+                        || other.starts_with("--sql=")
+                        || other.starts_with("--tenant-key-id=") =>
+                {
+                    i += 1;
+                }
                 other => {
                     sql_arg = Some(other.to_string());
                     i += 1;
@@ -1220,6 +1361,7 @@ async fn cmd_sql(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
         }
     }
     let sql = sql_arg.ok_or("usage: litebucket sql [--prefix <p>] [--at <ts>|--txid <N>] [--rw] \"<SQL>\"")?;
+    let tenant_key_id = resolve_tenant_key_id(args);
 
     let output = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
         let pin_txid = resolve_cli_target_txid(&s3_cfg, &prefix, txid_flag, at_flag)?
@@ -1227,6 +1369,7 @@ async fn cmd_sql(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
         let enc_key = EncryptionKey::from_env()?;
         let mut opts = S3VfsOptions::new(&prefix);
         opts.encryption_key = enc_key;
+        opts.tenant_key_id = tenant_key_id;
         opts.sync_mode = SyncMode::Strict;
         opts.write_lease = rw;
         if let Some(pin) = pin_txid {
@@ -1291,23 +1434,27 @@ async fn cmd_sync_local(args: &[String]) -> Result<u8, Box<dyn std::error::Error
             .ok_or("usage: litebucket sync-local [--prefix <p>] -o <replica.sqlite3> [--interval-ms 2000] [--once]")?,
     );
     let interval_ms: u64 = flag_val(args, "--interval-ms")
-        .and_then(|s| s.parse().ok())
+        .and_then(|s| s.trim().parse().ok())
         .unwrap_or(2_000);
     let once = args.iter().any(|a| a == "--once");
+    let eff_key = resolve_encryption_key(args)?;
 
     let mut last_txid = 0u64;
     loop {
         let cfg = s3_cfg.clone();
         let p = prefix.clone();
         let out = out_path.clone();
+        let key_c = eff_key.clone();
         let prev = last_txid;
         let synced = tokio::task::spawn_blocking(move || -> Result<Option<(u64, u64)>, String> {
-            let client = Arc::new(BlockingS3Client::new(cfg.clone()).map_err(|e| e.to_string())?);
-            let info = inspect_prefix_with_store(client, &p).map_err(|e| e.to_string())?;
+            let client: Arc<dyn litebucket_cas::BlockingObjectStore> =
+                Arc::new(BlockingS3Client::new(cfg).map_err(|e| e.to_string())?);
+            let info = inspect_prefix_with_store(Arc::clone(&client), &p).map_err(|e| e.to_string())?;
             if info.head_txid == 0 || (info.head_txid == prev && out.exists()) {
                 return Ok(None);
             }
-            let rep = pull_sqlite_file(cfg, &p, &out, None).map_err(|e| e.to_string())?;
+            let rep = pull_sqlite_file_with_store_opts(client, &p, &out, None, key_c)
+                .map_err(|e| e.to_string())?;
             Ok(Some((rep.txid, rep.bytes_written)))
         })
         .await??;
@@ -1447,11 +1594,11 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
              \x20 --per-tenant-key            Derive HKDF per-tenant AES-256-GCM keys from LITEBUCKET_ENCRYPTION_KEY\n\
              \x20 --tenant-key-id <id>        Derive HKDF key for explicit --db target(s)\n\
              \x20 --lock-file <path>          Exclusive flock path on shared volume for Kamal zero-downtime deploy handoff\n\
-             \x20 --interval-ms <ms>          WAL poll interval in ms (default: 100)\n\
+             \x20 --interval-ms <ms>          WAL poll interval in ms (default: 1000)\n\
              \x20 --checkpoint-pages <N>      Controlled WAL TRUNCATE checkpoint threshold in pages (default: 1000; 0 disables)\n\
              \x20 --compact-every <N>         Periodic S3 LTX compaction cadence in txids (default: 64; 0 disables)\n\
-             \x20 --retain <N>                Minimum recent LTX txids retained for PITR during GC (default: 32)\n\
-             \x20 --retain-hours <H>          Time-based PITR retention window in hours (default: 0 / LITEBUCKET_RETAIN_HOURS)\n\
+             \x20 --retain <N>                Minimum recent LTX txids retained for PITR during GC (default: 32 / LITEBUCKET_RETAIN_TXIDS)\n\
+             \x20 --retain-hours <H>          Time-based PITR retention window in hours (default: 168 / LITEBUCKET_RETAIN_HOURS)\n\
              \x20 --once                      Run one replication pass (and auto-restore if absent) then exit\n\
              \x20 --exec \"<shell cmd>\"        Supervise app process, forward SIGTERM/SIGINT, and drain final WAL before exit\n\
              \x20 -- <cmd...>                 Supervise app argv directly (alternative to --exec)"
@@ -1461,13 +1608,12 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
 
     let s3_cfg = S3Config::from_env()?;
     let interval_ms: u64 = flag_val(flag_args, "--interval-ms")
-        .and_then(|s| s.parse().ok())
+        .or_else(|| env_non_empty("LITEBUCKET_REPLICATE_INTERVAL_MS"))
+        .and_then(|s| s.trim().parse().ok())
         .unwrap_or(1000);
     let once = flag_args.iter().any(|a| a == "--once");
     let per_tenant_key = flag_args.iter().any(|a| a == "--per-tenant-key");
-    let tenant_key_id = flag_val(flag_args, "--tenant-key-id")
-        .or_else(|| std::env::var("LITEBUCKET_TENANT_KEY_ID").ok())
-        .filter(|s| !s.trim().is_empty());
+    let tenant_key_id = resolve_tenant_key_id(flag_args);
     let exec_cmd = flag_val(flag_args, "--exec");
     let mut lock_file = flag_val(flag_args, "--lock-file").map(PathBuf::from);
     let mut tenants_dir = flag_val(flag_args, "--tenants-dir").map(PathBuf::from);
@@ -1477,22 +1623,21 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
         .to_string();
 
     let mut rep_cfg = WalReplicatorConfig::production();
-    if let Some(n) = flag_val(flag_args, "--compact-every").and_then(|s| s.parse::<u64>().ok()) {
+    if let Some(n) = flag_val(flag_args, "--compact-every").and_then(|s| s.trim().parse::<u64>().ok()) {
         rep_cfg.compact_every_txids = n;
     }
-    if let Some(n) = flag_val(flag_args, "--retain").and_then(|s| s.parse::<u64>().ok()) {
+    if let Some(n) = flag_val(flag_args, "--retain")
+        .or_else(|| env_non_empty("LITEBUCKET_RETAIN_TXIDS"))
+        .and_then(|s| s.trim().parse::<u64>().ok())
+    {
         rep_cfg.retain_txids = n;
     }
     let retain_hours = flag_val(flag_args, "--retain-hours")
-        .and_then(|s| s.parse::<u64>().ok())
-        .or_else(|| {
-            std::env::var("LITEBUCKET_RETAIN_HOURS")
-                .ok()
-                .and_then(|s| s.trim().parse::<u64>().ok())
-        })
+        .or_else(|| env_non_empty("LITEBUCKET_RETAIN_HOURS"))
+        .and_then(|s| s.trim().parse::<u64>().ok())
         .unwrap_or(168);
     rep_cfg.retain_duration_secs = retain_hours.saturating_mul(3600);
-    if let Some(n) = flag_val(flag_args, "--checkpoint-pages").and_then(|s| s.parse::<usize>().ok())
+    if let Some(n) = flag_val(flag_args, "--checkpoint-pages").and_then(|s| s.trim().parse::<usize>().ok())
     {
         rep_cfg.checkpoint_threshold_pages = n;
     }
@@ -1501,14 +1646,12 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
     }
 
     // Parse repeatable `--db <path>[=<prefix>]` targets, or auto-discover a storage directory
-    // (`litebucket replicate /rails/storage` or default `/rails/storage` / `./storage`).
+    // (`litebucket replicate /rails/storage`, `litebucket replicate --once /rails/storage`,
+    // or default `/rails/storage` / `./storage`).
     let raw_dbs = flag_vals(flag_args, "--db");
     let mut dbs: Vec<ReplicateDbTarget> = Vec::new();
     let default_pfx = default_prefix(flag_args);
-    let positional_dir: Option<PathBuf> = flag_args
-        .first()
-        .filter(|a| !a.starts_with('-'))
-        .map(PathBuf::from);
+    let positional_dir: Option<PathBuf> = find_replicate_positional_dir(flag_args);
 
     if raw_dbs.is_empty() && tenants_dir.is_none() {
         let storage_dir = positional_dir
@@ -1624,6 +1767,7 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
     )));
 
     // Auto-restore missing explicit DBs from S3/R2 on boot (Litestream parity!)
+    // Propagate real S3/auth/decryption errors instead of silently swallowing them.
     {
         let p = Arc::clone(&pool);
         let restored = tokio::task::spawn_blocking(move || {
@@ -1631,7 +1775,7 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
                 .unwrap_or_else(|e| e.into_inner())
                 .restore_missing_explicit_dbs()
         })
-        .await?;
+        .await??;
         for (pfx, txid, bytes) in restored {
             info!(prefix = %pfx, txid, bytes, "restored local SQLite database from S3/R2 on boot");
         }
@@ -1848,42 +1992,75 @@ async fn cmd_serve_metrics(args: &[String]) -> Result<u8, Box<dyn std::error::Er
     Ok(0)
 }
 
+fn find_replicate_positional_dir(flag_args: &[String]) -> Option<PathBuf> {
+    const VALUE_FLAGS: &[&str] = &[
+        "--db",
+        "--prefix",
+        "--tenants-dir",
+        "--prefix-root",
+        "--tenant-key-id",
+        "--lock-file",
+        "--interval-ms",
+        "--checkpoint-pages",
+        "--compact-every",
+        "--retain",
+        "--retain-hours",
+        "--exec",
+    ];
+    let mut i = 0;
+    while i < flag_args.len() {
+        let arg = flag_args[i].as_str();
+        if VALUE_FLAGS.contains(&arg) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return Some(PathBuf::from(arg));
+    }
+    None
+}
+
 /// Dedicated off-box compactor & PITR retention enforcer (ideal for multi-GB DBs so web pods
 /// never spend CPU compacting chunks).
 async fn cmd_watch_compact(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     let s3_cfg = S3Config::from_env()?;
     let prefix = default_prefix(args);
     let interval_s: u64 = flag_val(args, "--interval-s")
-        .and_then(|s| s.parse().ok())
+        .and_then(|s| s.trim().parse().ok())
         .unwrap_or(300);
     let min_lag: usize = flag_val(args, "--min-lag")
-        .and_then(|s| s.parse().ok())
+        .and_then(|s| s.trim().parse().ok())
         .unwrap_or(32);
     let retain_txids: u64 = flag_val(args, "--retain")
-        .and_then(|s| s.parse().ok())
+        .or_else(|| env_non_empty("LITEBUCKET_RETAIN_TXIDS"))
+        .and_then(|s| s.trim().parse().ok())
         .unwrap_or(32);
     let retain_hours: u64 = flag_val(args, "--retain-hours")
-        .or_else(|| std::env::var("LITEBUCKET_RETAIN_HOURS").ok())
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
+        .or_else(|| env_non_empty("LITEBUCKET_RETAIN_HOURS"))
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(168);
     let once = args.iter().any(|a| a == "--once");
+    let eff_key = resolve_encryption_key(args)?;
 
     loop {
         let cfg = s3_cfg.clone();
         let p = prefix.clone();
+        let key_c = eff_key.clone();
         let res = tokio::task::spawn_blocking(move || -> Result<Option<serde_json::Value>, String> {
             let store: Arc<dyn litebucket_cas::BlockingObjectStore> =
-                Arc::new(BlockingS3Client::new(cfg.clone()).map_err(|e| e.to_string())?);
+                Arc::new(BlockingS3Client::new(cfg).map_err(|e| e.to_string())?);
             let info = inspect_prefix_with_store(Arc::clone(&store), &p)
                 .map_err(|e| e.to_string())?;
             if info.uncompacted_ltx_count < min_lag && !once {
                 return Ok(None);
             }
-            let enc = EncryptionKey::from_env()?;
             let mut opts = S3VfsOptions::new(&p);
             opts.retain_txids = retain_txids;
             opts.retain_duration_secs = retain_hours.saturating_mul(3_600);
-            opts.encryption_key = enc;
+            opts.encryption_key = key_c;
             let db = S3SqliteDb::open_with_store(store, opts).map_err(|e| e.to_string())?;
             let rep = db.compact_and_gc().map_err(|e| e.to_string())?;
             Ok(Some(serde_json::to_value(rep).unwrap()))
@@ -1897,5 +2074,180 @@ async fn cmd_watch_compact(args: &[String]) -> Result<u8, Box<dyn std::error::Er
             return Ok(0);
         }
         tokio::time::sleep(Duration::from_secs(interval_s)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    #[test]
+    fn flag_val_supports_space_and_equals_forms() {
+        let args = s(&["--prefix=prod/main", "--retain", "64", "--once"]);
+        assert_eq!(flag_val(&args, "--prefix").as_deref(), Some("prod/main"));
+        assert_eq!(flag_val(&args, "--retain").as_deref(), Some("64"));
+        assert_eq!(flag_val(&args, "--missing"), None);
+        let trailing = s(&["--prefix"]);
+        assert_eq!(flag_val(&trailing, "--prefix"), None);
+    }
+
+    #[test]
+    fn resolve_prefix_from_unifies_precedence_and_filters_empty_values() {
+        let env = |pairs: &[(&str, &str)]| {
+            let map: std::collections::HashMap<String, String> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect();
+            move |k: &str| map.get(k).cloned()
+        };
+
+        // --prefix wins over everything (both --prefix=val and --prefix val)
+        assert_eq!(
+            resolve_prefix_from(
+                &s(&["--prefix=cli/pfx"]),
+                env(&[
+                    ("DATABASE_URL", "litebucket://url/pfx"),
+                    ("LITEBUCKET_PREFIX", "lb/pfx"),
+                    ("S3_PREFIX", "s3/pfx"),
+                ])
+            ),
+            "cli/pfx"
+        );
+        // DATABASE_URL=litebucket://... wins over LITEBUCKET_PREFIX / S3_PREFIX
+        assert_eq!(
+            resolve_prefix_from(
+                &[],
+                env(&[
+                    ("DATABASE_URL", "litebucket://url/pfx?sync=batched"),
+                    ("LITEBUCKET_PREFIX", "lb/pfx"),
+                    ("S3_PREFIX", "s3/pfx"),
+                ])
+            ),
+            "url/pfx"
+        );
+        // Empty DATABASE_URL="" and LITEBUCKET_PREFIX="" fall through cleanly to S3_PREFIX
+        assert_eq!(
+            resolve_prefix_from(
+                &[],
+                env(&[
+                    ("DATABASE_URL", ""),
+                    ("LITEBUCKET_PREFIX", "   "),
+                    ("S3_PREFIX", "s3/pfx"),
+                ])
+            ),
+            "s3/pfx"
+        );
+        // Default fallback when all unset/empty
+        assert_eq!(
+            resolve_prefix_from(&[], env(&[("DATABASE_URL", ""), ("S3_PREFIX", "")])),
+            "app/db"
+        );
+    }
+
+    #[test]
+    fn find_replicate_positional_dir_handles_flags_before_dir() {
+        assert_eq!(
+            find_replicate_positional_dir(&s(&["/rails/storage"])),
+            Some(PathBuf::from("/rails/storage"))
+        );
+        assert_eq!(
+            find_replicate_positional_dir(&s(&["--once", "/rails/storage"])),
+            Some(PathBuf::from("/rails/storage"))
+        );
+        assert_eq!(
+            find_replicate_positional_dir(&s(&[
+                "--interval-ms",
+                "500",
+                "--force-overwrite",
+                "/data"
+            ])),
+            Some(PathBuf::from("/data"))
+        );
+        assert_eq!(
+            find_replicate_positional_dir(&s(&["--interval-ms=500", "/data"])),
+            Some(PathBuf::from("/data"))
+        );
+        assert_eq!(
+            find_replicate_positional_dir(&s(&["--db", "/data/app.sqlite3", "--once"])),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn run_command_with_lease_renewal_renews_lease_during_slow_migration() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let put_count = Arc::new(AtomicUsize::new(0));
+        let put_count_bg = Arc::clone(&put_count);
+
+        let server = tokio::spawn(async move {
+            let mut etag_seq = 0usize;
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("PUT ") {
+                    etag_seq += 1;
+                    put_count_bg.fetch_add(1, Ordering::SeqCst);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nETag: \"e{etag_seq}\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                }
+            }
+        });
+
+        let s3_cfg = S3Config {
+            endpoint: format!("http://{addr}"),
+            bucket: "test-bkt".into(),
+            region: "us-east-1".into(),
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            session_token: None,
+            force_path_style: true,
+            connect_timeout_ms: 2000,
+            request_timeout_ms: 2000,
+            max_retries: 0,
+        };
+        let s3 = S3Client::new(s3_cfg).unwrap();
+        let lease = FencedLease::new(s3, "app/lease.json", 400);
+        let snap = lease.try_acquire_fresh("node-1").await.unwrap();
+        let initial_puts = put_count.load(Ordering::SeqCst);
+        assert_eq!(initial_puts, 1);
+
+        let mut active = Some(snap);
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("sleep 0.35");
+        let status = run_command_with_lease_renewal(
+            cmd,
+            Some((&lease, &mut active, "node-1", Duration::from_millis(80))),
+        )
+        .await
+        .unwrap();
+        assert!(status.success());
+        let total_puts = put_count.load(Ordering::SeqCst);
+        assert!(
+            total_puts >= 3,
+            "expected >=2 background lease renewals during slow migration, got {} total PUTs",
+            total_puts
+        );
+        server.abort();
     }
 }

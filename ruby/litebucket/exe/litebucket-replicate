@@ -5,33 +5,36 @@
 # Kamal / VPS / persistent-disk Ruby & Rails apps.
 #
 # Usage:
-#   bundle exec litebucket-replicate [storage_dir]
+#   bundle exec litebucket-replicate [options] [storage_dir]
 #
 # Required env (3 vars for AWS S3; add AWS_ENDPOINT_URL for R2/MinIO):
-#   LITEBUCKET_BUCKET      (also reads AWS_BUCKET / LITESTREAM_REPLICA_BUCKET)
+#   LITEBUCKET_BUCKET      (also reads S3_BUCKET / LITESTREAM_BUCKET / LITESTREAM_REPLICA_BUCKET / FILESYSTEM_BUCKET / AWS_BUCKET)
 #   AWS_ACCESS_KEY_ID      (also reads LITESTREAM_ACCESS_KEY_ID)
 #   AWS_SECRET_ACCESS_KEY  (also reads LITESTREAM_SECRET_ACCESS_KEY)
 #
-# Automatically discovers `<storage_dir>/production.sqlite3` + dynamic
+# Automatically discovers `<storage_dir>/production.sqlite3` (+ Rails 8 Solid multi-DBs
+# `production_queue.sqlite3`, `production_cache.sqlite3`, `production_cable.sqlite3`) and dynamic
 # `<storage_dir>/tenants/*.sqlite3`, acquires `<storage_dir>/litebucket.lock`
 # (`flock`) for zero-overlap Kamal deploys, replicates every 1s with wall-clock
 # 5m L1 / 1h L2 PITR rollup and 7-day retention, and drains cleanly on SIGTERM.
 
 require "json"
+require "optparse"
 require "litebucket"
 
 $stdout.sync = true
 $stderr.sync = true
 
-if ARGV.include?("-h") || ARGV.include?("--help")
-  puts <<~HELP
+cli = {}
+parser = OptionParser.new do |o|
+  o.banner = <<~HELP
     litebucket-replicate #{LiteBucket::VERSION} — Zero-config SQLite WAL replicator for Ruby & Rails
 
     USAGE:
-      bundle exec litebucket-replicate [storage_dir]
+      bundle exec litebucket-replicate [options] [storage_dir]
 
     ENVIRONMENT (3 required):
-      LITEBUCKET_BUCKET          S3/R2 bucket name (also reads AWS_BUCKET, LITESTREAM_REPLICA_BUCKET)
+      LITEBUCKET_BUCKET          S3/R2 bucket name (also reads S3_BUCKET, LITESTREAM_BUCKET, LITESTREAM_REPLICA_BUCKET, FILESYSTEM_BUCKET, AWS_BUCKET)
       AWS_ACCESS_KEY_ID          S3/R2 access key (also reads LITESTREAM_ACCESS_KEY_ID)
       AWS_SECRET_ACCESS_KEY      S3/R2 secret key (also reads LITESTREAM_SECRET_ACCESS_KEY)
 
@@ -41,60 +44,156 @@ if ARGV.include?("-h") || ARGV.include?("--help")
       LITEBUCKET_ENCRYPTION_KEY  32-byte AES-256-GCM key (64-char hex, base64, or pass:<secret>)
       LITEBUCKET_RETAIN_HOURS    Wall-clock PITR retention in hours (default: 168 = 7 days)
       LITEBUCKET_PREFIX_ROOT     S3 prefix namespace (default: litebucket)
+      LITEBUCKET_REPLICATE_DBS   Comma-separated `path=prefix` overrides (overrides auto-discovery)
+      LITEBUCKET_DB              Explicit single SQLite DB path override
       STORAGE_ROOT               Local SQLite storage directory (default: /rails/storage or ./storage)
+
+    OPTIONS:
   HELP
-  exit 0
+
+  o.on("--prefix PREFIX", "--prefix-root PREFIX", "S3 prefix namespace (overrides LITEBUCKET_PREFIX_ROOT)") do |v|
+    cli[:prefix_root] = v
+  end
+  o.on("--db PATH", "Explicit single SQLite DB path (overrides LITEBUCKET_DB)") do |v|
+    cli[:db] = v
+  end
+  o.on("--lock-file PATH", "Path to flock file (overrides LITEBUCKET_LOCK_FILE)") do |v|
+    cli[:lock_file] = v
+  end
+  o.on("--interval-ms MS", Integer, "Replication interval in milliseconds") do |v|
+    cli[:interval_ms] = v
+  end
+  o.on("--retain-hours HOURS", Integer, "Wall-clock PITR retention in hours") do |v|
+    cli[:retain_hours] = v
+  end
+  o.on("--once", "Run a single replication pass and exit") do
+    cli[:once] = true
+  end
+  o.on("-v", "--version", "Print version and exit") do
+    puts "litebucket-replicate #{LiteBucket::VERSION}"
+    exit 0
+  end
+  o.on("-h", "--help", "Show this help message") do
+    puts o
+    exit 0
+  end
 end
 
-if ARGV.include?("-v") || ARGV.include?("--version")
-  puts "litebucket-replicate #{LiteBucket::VERSION}"
-  exit 0
+begin
+  parser.parse!(ARGV)
+rescue OptionParser::ParseError => e
+  warn "[litebucket-replicate] #{e.message}"
+  warn parser.to_s
+  exit 2
 end
 
-arg_dir = ARGV.find { |a| !a.start_with?("-") }
-storage_root = arg_dir || ENV["STORAGE_ROOT"]
-if storage_root.nil? || storage_root.strip.empty?
+if ARGV.length > 1
+  warn "[litebucket-replicate] unexpected extra arguments: #{ARGV[1..].join(' ')}"
+  warn parser.to_s
+  exit 2
+end
+
+def parse_env_int(key, default)
+  raw = LiteBucket.env_present(key)
+  return default if raw.nil?
+
+  Integer(raw, 10)
+rescue ArgumentError
+  warn "[litebucket-replicate] invalid integer for #{key}=#{raw.inspect}"
+  exit 2
+end
+
+def join_prefix(root, leaf)
+  root.empty? ? leaf : "#{root}/#{leaf}"
+end
+
+arg_dir = ARGV.first
+storage_root = (arg_dir && !arg_dir.strip.empty? ? arg_dir.strip : nil) || LiteBucket.env_present("STORAGE_ROOT")
+if storage_root.nil?
   storage_root = Dir.exist?("/rails/storage") ? "/rails/storage" : File.expand_path("storage")
 end
 
-prefix_root = ENV.fetch("LITEBUCKET_PREFIX_ROOT", "litebucket").gsub(%r{\A/+|/+\z}, "")
-primary_prefix = prefix_root.empty? ? "production" : "#{prefix_root}/production"
-tenants_prefix = prefix_root.empty? ? "tenants" : "#{prefix_root}/tenants"
-primary_db = ENV["LITEBUCKET_DB"]
-primary_db = File.join(storage_root, "production.sqlite3") if primary_db.nil? || primary_db.strip.empty?
-lock_file = ENV["LITEBUCKET_LOCK_FILE"]
-lock_file = File.join(storage_root, "litebucket.lock") if lock_file.nil? || lock_file.strip.empty?
+raw_prefix_root = cli.key?(:prefix_root) ? cli[:prefix_root].to_s.strip : (LiteBucket.env_present("LITEBUCKET_PREFIX_ROOT") || "litebucket")
+prefix_root = raw_prefix_root.gsub(%r{\A/+|/+\z}, "")
+primary_prefix = join_prefix(prefix_root, "production")
+tenants_prefix = join_prefix(prefix_root, "tenants")
 
+dbs = []
+if (raw_dbs = LiteBucket.env_present("LITEBUCKET_REPLICATE_DBS"))
+  raw_dbs.split(",").each do |item|
+    path, pfx = item.strip.split("=", 2)
+    path = path.to_s.strip
+    next if path.empty?
+
+    pfx = pfx.to_s.strip
+    if pfx.empty?
+      stem = File.basename(path, File.extname(path))
+      pfx = join_prefix(prefix_root, stem)
+    end
+    dbs << { path: path, prefix: pfx }
+  end
+  if dbs.empty?
+    warn "[litebucket-replicate] LITEBUCKET_REPLICATE_DBS was set but contained no valid entries"
+    exit 2
+  end
+elsif (explicit_db = (cli[:db] && !cli[:db].strip.empty? ? cli[:db].strip : nil) || LiteBucket.env_present("LITEBUCKET_DB"))
+  dbs << { path: explicit_db, prefix: primary_prefix }
+else
+  # Default zero-config Rails 8 discovery: primary DB + Solid Queue / Cache / Cable DBs.
+  %w[production production_queue production_cache production_cable].each do |stem|
+    dbs << {
+      path: File.join(storage_root, "#{stem}.sqlite3"),
+      prefix: join_prefix(prefix_root, stem)
+    }
+  end
+end
+
+lock_file = (cli[:lock_file] && !cli[:lock_file].strip.empty? ? cli[:lock_file].strip : nil) ||
+            LiteBucket.env_present("LITEBUCKET_LOCK_FILE") ||
+            File.join(storage_root, "litebucket.lock")
+
+auto_restore_raw = LiteBucket.env_present("LITEBUCKET_AUTO_RESTORE")
 opts = {
-  dbs: [{ path: primary_db, prefix: primary_prefix }],
+  dbs: dbs,
   tenants_dir: File.join(storage_root, "tenants"),
   prefix_root: tenants_prefix,
-  per_tenant_key: %w[1 true yes].include?(ENV["LITEBUCKET_PER_TENANT_KEY"].to_s.strip.downcase),
+  per_tenant_key: LiteBucket.truthy_env?("LITEBUCKET_PER_TENANT_KEY"),
   lock_file: lock_file,
-  interval_ms: Integer(ENV.fetch("LITEBUCKET_REPLICATE_INTERVAL_MS", "1000")),
-  checkpoint_pages: Integer(ENV.fetch("LITEBUCKET_CHECKPOINT_PAGES", "1000")),
-  compact_every: Integer(ENV.fetch("LITEBUCKET_COMPACT_EVERY", "64")),
-  retain_txids: Integer(ENV.fetch("LITEBUCKET_RETAIN_TXIDS", "32")),
-  retain_hours: Integer(ENV.fetch("LITEBUCKET_RETAIN_HOURS", "168")),
-  auto_restore: !%w[0 false no].include?(ENV.fetch("LITEBUCKET_AUTO_RESTORE", "1").to_s.strip.downcase),
-  once: %w[1 true yes].include?(ENV["LITEBUCKET_REPLICATE_ONCE"].to_s.strip.downcase)
+  interval_ms: cli[:interval_ms] || parse_env_int("LITEBUCKET_REPLICATE_INTERVAL_MS", 1000),
+  checkpoint_pages: parse_env_int("LITEBUCKET_CHECKPOINT_PAGES", 1000),
+  compact_every: parse_env_int("LITEBUCKET_COMPACT_EVERY", 64),
+  retain_txids: parse_env_int("LITEBUCKET_RETAIN_TXIDS", 32),
+  retain_hours: cli[:retain_hours] || parse_env_int("LITEBUCKET_RETAIN_HOURS", 168),
+  auto_restore: !%w[0 false no].include?(auto_restore_raw&.downcase),
+  once: cli[:once] || LiteBucket.truthy_env?("LITEBUCKET_REPLICATE_ONCE")
 }
 
-bucket = ENV["LITEBUCKET_BUCKET"] || ENV["AWS_BUCKET"] || ENV["S3_BUCKET"] ||
-         ENV["LITESTREAM_REPLICA_BUCKET"] || ENV["FILESYSTEM_BUCKET"]
-puts "[litebucket-replicate] starting v#{LiteBucket::VERSION} bucket=#{bucket} primary=#{primary_prefix} tenants=#{tenants_prefix} lock=#{lock_file}"
+bucket = LiteBucket::BUCKET_ENV_KEYS.map { |k| LiteBucket.env_present(k) }.find { |v| !v.nil? }
+bucket ||= "frontier" if LiteBucket.truthy_env?("LITEBUCKET_DEV_DEFAULTS")
+db_summary = dbs.map { |d| "#{d[:prefix]}(#{File.basename(d[:path])})" }.join(",")
+puts "[litebucket-replicate] starting v#{LiteBucket::VERSION} bucket=#{bucket} dbs=#{db_summary} tenants=#{tenants_prefix} lock=#{lock_file}"
 
-handle = LiteBucket.start_replicator(**opts)
+handle = begin
+  LiteBucket.start_replicator(**opts)
+rescue StandardError => e
+  warn "[litebucket-replicate] fatal: #{e.message}"
+  exit 1
+end
+
 stop_requested = false
 %w[TERM INT].each do |sig|
   Signal.trap(sig) { stop_requested = true }
 end
 
 last_log_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+last_error_log_at = last_log_at
 started_at = last_log_at
 last_syncs = -1
+last_errors = 0
+last_fenced = []
 logged_waiting = false
 logged_acquired = false
+final = nil
 
 begin
   until stop_requested || handle.finished?
@@ -111,7 +210,19 @@ begin
         logged_acquired = true
       end
 
-      if st["total_syncs"] != last_syncs && (now - last_log_at) >= 10.0
+      cur_errors = st["total_errors"].to_i
+      cur_fenced = Array(st["fenced_prefixes"])
+      if cur_errors != last_errors || cur_fenced != last_fenced
+        warn "[litebucket-replicate] ERROR status #{JSON.generate(st)}"
+        last_errors = cur_errors
+        last_fenced = cur_fenced
+        last_error_log_at = now
+        last_log_at = now
+      elsif cur_errors > 0 && (now - last_error_log_at) >= 10.0
+        warn "[litebucket-replicate] ERROR heartbeat #{JSON.generate(st)}"
+        last_error_log_at = now
+        last_log_at = now
+      elsif st["total_syncs"] != last_syncs && (now - last_log_at) >= 10.0
         puts "[litebucket-replicate] status #{JSON.generate(st)}"
         last_syncs = st["total_syncs"]
         last_log_at = now
@@ -122,4 +233,22 @@ begin
 ensure
   final = handle.stop!
   puts "[litebucket-replicate] drained & stopped #{JSON.generate(final)}" if final
+end
+
+if final.nil?
+  warn "[litebucket-replicate] fatal: replicator terminated unexpectedly with no status"
+  exit 1
+end
+
+final_errors = final["total_errors"].to_i
+final_fenced = Array(final["fenced_prefixes"])
+if opts[:once]
+  if final_errors > 0 || !final_fenced.empty?
+    warn "[litebucket-replicate] failing (--once): errors=#{final_errors} fenced=#{final_fenced.inspect} last_error=#{final['last_error'].inspect}"
+    exit 1
+  end
+elsif !stop_requested
+  # Continuous mode exited prematurely without SIGTERM/SIGINT (e.g. lock error, auto-restore failure, or crash).
+  warn "[litebucket-replicate] fatal: replicator exited unexpectedly: errors=#{final_errors} last_error=#{final['last_error'].inspect}"
+  exit 1
 end

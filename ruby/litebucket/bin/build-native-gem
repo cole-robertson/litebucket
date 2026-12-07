@@ -34,6 +34,9 @@ OUT_DIR="${3:-$GEM_DIR}"
 
 [[ -f "$SRC_LIB" ]] || { echo "error: prebuilt library not found at $SRC_LIB (run: cargo build --release -p litebucket-ext)" >&2; exit 1; }
 
+VERSION="$(ruby -I"$GEM_DIR/lib" -r litebucket/version -e 'print LiteBucket::VERSION')"
+GEM_OUT="$OUT_DIR/litebucket-${VERSION}-${PLATFORM}.gem"
+
 STAGE_DIR="$GEM_DIR/lib/litebucket/native/$PLATFORM"
 mkdir -p "$STAGE_DIR" "$OUT_DIR"
 trap 'rm -rf "$GEM_DIR/lib/litebucket/native"' EXIT
@@ -43,7 +46,7 @@ chmod 755 "$STAGE_DIR/$LIB_NAME"
 
 (
   cd "$GEM_DIR"
-  LITEBUCKET_PLATFORM="$PLATFORM" gem build litebucket.gemspec --output "$OUT_DIR/litebucket-0.1.0-${PLATFORM}.gem"
+  LITEBUCKET_PLATFORM="$PLATFORM" gem build litebucket.gemspec --output "$GEM_OUT"
 )
 
-ls -lh "$OUT_DIR/litebucket-0.1.0-${PLATFORM}.gem"
+ls -lh "$GEM_OUT"

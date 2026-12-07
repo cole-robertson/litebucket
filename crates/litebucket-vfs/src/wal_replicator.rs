@@ -338,6 +338,7 @@ pub struct WalReplicator {
     full_sync_count: u64,
     checkpoint_count: u64,
     compaction_count: u64,
+    warned_non_wal: bool,
 }
 
 impl Drop for WalReplicator {
@@ -388,6 +389,25 @@ impl WalReplicator {
             full_sync_count: 0,
             checkpoint_count: 0,
             compaction_count: 0,
+            warned_non_wal: false,
+        }
+    }
+
+    fn warn_if_not_wal_mode(&mut self) {
+        if self.warned_non_wal {
+            return;
+        }
+        if let Ok(conn) = open_local_sqlite_ro(&self.db_path)
+            && let Ok(mode) = conn.query_row("PRAGMA journal_mode;", [], |r| r.get::<_, String>(0))
+            && !mode.trim().eq_ignore_ascii_case("wal")
+        {
+            self.warned_non_wal = true;
+            tracing::warn!(
+                prefix = %self.prefix,
+                path = %self.db_path.display(),
+                journal_mode = %mode,
+                "local SQLite database is not in WAL mode (run `PRAGMA journal_mode=WAL;`); falling back to full-DB snapshots on every write instead of incremental WAL streaming"
+            );
         }
     }
 
@@ -582,6 +602,13 @@ impl WalReplicator {
                     self.last_commit_pages = commit_pages;
                 }
                 Ok(None) | Err(VfsError::S3(S3Error::NotFound(_))) => {}
+                Err(VfsError::S3(S3Error::Status {
+                    status: 404,
+                    ref body,
+                    ..
+                })) if body.contains("NoSuchBucket") || body.is_empty() => {
+                    self.store.ensure_bucket()?;
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -590,6 +617,9 @@ impl WalReplicator {
         if self.current_txid == 0 {
             let wal_bytes = std::fs::read(&wal_path).ok();
             let parsed_wal = wal_bytes.as_deref().and_then(parse_committed_wal);
+            if parsed_wal.is_none() {
+                self.warn_if_not_wal_mode();
+            }
             return self.upload_full_frame(1, parsed_wal.as_ref(), "bootstrap");
         }
 
@@ -702,6 +732,7 @@ impl WalReplicator {
             });
         }
         self.cleanly_truncated = false;
+        self.warn_if_not_wal_mode();
         let next_txid = self.current_txid + 1;
         self.upload_full_frame(next_txid, None, "wal_reset_sync")
     }
@@ -881,7 +912,7 @@ impl WalReplicator {
         } else {
             std::env::var("LITEBUCKET_SNAPSHOT_CHUNK_PAGES")
                 .ok()
-                .and_then(|s| s.parse::<u32>().ok())
+                .and_then(|s| s.trim().parse::<u32>().ok())
                 .filter(|&n| n >= 4)
                 .unwrap_or(DEFAULT_SNAPSHOT_CHUNK_PAGES)
         };
@@ -1334,9 +1365,14 @@ impl WalReplicatorPool {
     }
 
     /// Auto-restore any missing explicit `dbs` from S3/R2 on boot (once per target).
-    pub fn restore_missing_explicit_dbs(&mut self) -> Vec<(String, u64, u64)> {
+    ///
+    /// Distinguishes a genuinely empty remote prefix (`txid == 0 && commit_pages == 0`, or
+    /// `404 NoSuchBucket` after `ensure_bucket`) from real S3/auth/region/decryption failures
+    /// (`403`, wrong encryption key, `301`, `503`), logging and returning any real error instead
+    /// of silently swallowing it.
+    pub fn restore_missing_explicit_dbs(&mut self) -> Result<Vec<(String, u64, u64)>, VfsError> {
         if !self.config.auto_restore {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let mut restored = Vec::new();
         for target in &self.config.dbs {
@@ -1348,29 +1384,61 @@ impl WalReplicatorPool {
                 (Some(k), Some(tid)) => match k.derive_for_tenant(tid) {
                     Ok(dk) => Some(dk),
                     Err(e) => {
-                        tracing::warn!(
+                        self.total_errors += 1;
+                        self.restored_attempted.remove(&prefix);
+                        tracing::error!(
                             prefix = %prefix,
                             tenant_key_id = %tid,
                             error = %e,
-                            "skipping auto-restore: invalid tenant_key_id (refusing plaintext fallback)"
+                            "auto-restore failed: invalid tenant_key_id (refusing plaintext fallback)"
                         );
-                        continue;
+                        return Err(VfsError::Ltx(crate::ltx::LtxError::Crypto(e)));
                     }
                 },
                 (Some(k), None) => Some(k.clone()),
                 (None, _) => None,
             };
-            if let Ok(rep) = pull_sqlite_file_with_store_opts(
+            match pull_sqlite_file_with_store_opts(
                 Arc::clone(&self.store),
                 &prefix,
                 &target.path,
                 None,
                 key,
             ) {
-                restored.push((prefix, rep.txid, rep.bytes_written));
+                Ok(rep) if rep.txid == 0 && rep.commit_pages == 0 => {
+                    tracing::info!(
+                        prefix = %prefix,
+                        "remote prefix is empty; skipping boot auto-restore"
+                    );
+                }
+                Ok(rep) => {
+                    restored.push((prefix, rep.txid, rep.bytes_written));
+                }
+                Err(VfsError::S3(S3Error::Status {
+                    status: 404,
+                    ref body,
+                    ..
+                })) if body.contains("NoSuchBucket") || body.is_empty() => {
+                    self.store.ensure_bucket()?;
+                    tracing::info!(
+                        prefix = %prefix,
+                        "remote bucket did not exist yet (created via ensure_bucket); skipping boot auto-restore"
+                    );
+                }
+                Err(e) => {
+                    self.total_errors += 1;
+                    self.restored_attempted.remove(&prefix);
+                    tracing::error!(
+                        prefix = %prefix,
+                        path = %target.path.display(),
+                        error = %e,
+                        "auto-restore from S3/R2 failed"
+                    );
+                    return Err(e);
+                }
             }
         }
-        restored
+        Ok(restored)
     }
 
     /// Discover new explicit/tenant DBs, prune deleted dynamic tenant DBs, and execute one parallel
@@ -2290,6 +2358,215 @@ mod tests {
             forced_cfg,
         );
         assert_eq!(forced.sync_once().unwrap().txid, 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_missing_explicit_dbs_propagates_errors_and_handles_empty_prefix() {
+        let dir = std::env::temp_dir().join(format!("lb-restore-err-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Empty remote prefix succeeds cleanly without creating a 0-byte file on disk
+        let store: Arc<dyn BlockingObjectStore> = Arc::new(MemStore::default());
+        let missing_path = dir.join("fresh.sqlite3");
+        let pool_cfg = ReplicatePoolConfig {
+            dbs: vec![ReplicateDbTarget {
+                path: missing_path.clone(),
+                prefix: "fresh/main".into(),
+                tenant_key_id: None,
+            }],
+            ..ReplicatePoolConfig::default()
+        };
+        let mut pool = WalReplicatorPool::new(Arc::clone(&store), None, pool_cfg);
+        let restored = pool.restore_missing_explicit_dbs().unwrap();
+        assert!(restored.is_empty());
+        assert!(!missing_path.exists(), "empty prefix must not create a 0-byte file");
+
+        // 2. Wrong encryption key MUST fail loudly instead of being swallowed
+        let seeded_path = dir.join("seeded.sqlite3");
+        {
+            let c = open_local_sqlite(&seeded_path).unwrap();
+            c.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE s (v TEXT); INSERT INTO s VALUES ('secret');")
+                .unwrap();
+        }
+        let good_key = EncryptionKey::from_bytes([0x11u8; 32]);
+        let wrong_key = EncryptionKey::from_bytes([0x22u8; 32]);
+        let mut rep = WalReplicator::new(
+            Arc::clone(&store),
+            &seeded_path,
+            "enc/main",
+            Some(good_key),
+        );
+        rep.sync_once().unwrap();
+
+        let restore_target = dir.join("restored_enc.sqlite3");
+        let bad_pool_cfg = ReplicatePoolConfig {
+            dbs: vec![ReplicateDbTarget {
+                path: restore_target.clone(),
+                prefix: "enc/main".into(),
+                tenant_key_id: None,
+            }],
+            ..ReplicatePoolConfig::default()
+        };
+        let mut bad_pool = WalReplicatorPool::new(Arc::clone(&store), Some(wrong_key), bad_pool_cfg);
+        let err = bad_pool
+            .restore_missing_explicit_dbs()
+            .expect_err("wrong encryption key must propagate error");
+        assert!(!restore_target.exists());
+        assert_eq!(bad_pool.snapshot().total_errors, 1);
+        assert!(
+            !err.to_string().is_empty(),
+            "expected non-empty decryption/IO error"
+        );
+
+        // 3. 403 / 503 S3 error during restore MUST propagate instead of being swallowed
+        struct FailingStore {
+            status: u16,
+        }
+        impl BlockingObjectStore for FailingStore {
+            fn ensure_bucket(&self) -> Result<(), S3Error> { Ok(()) }
+            fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
+                Err(S3Error::Status { status: self.status, key: key.into(), body: "AccessDenied".into() })
+            }
+            fn get_range(&self, key: &str, _: u64, _: u64) -> Result<Bytes, S3Error> {
+                Err(S3Error::Status { status: self.status, key: key.into(), body: "AccessDenied".into() })
+            }
+            fn put_object(&self, key: &str, _: Vec<u8>) -> Result<String, S3Error> {
+                Err(S3Error::Status { status: self.status, key: key.into(), body: "AccessDenied".into() })
+            }
+            fn put_if_none_match(&self, key: &str, _: Vec<u8>) -> Result<String, S3Error> {
+                Err(S3Error::Status { status: self.status, key: key.into(), body: "AccessDenied".into() })
+            }
+            fn put_if_match(&self, key: &str, _: Vec<u8>, _: &str) -> Result<String, S3Error> {
+                Err(S3Error::Status { status: self.status, key: key.into(), body: "AccessDenied".into() })
+            }
+            fn delete_object(&self, key: &str) -> Result<(), S3Error> {
+                Err(S3Error::Status { status: self.status, key: key.into(), body: "AccessDenied".into() })
+            }
+            fn list_prefix(&self, prefix: &str) -> Result<Vec<ListedObject>, S3Error> {
+                Err(S3Error::Status { status: self.status, key: prefix.into(), body: "AccessDenied".into() })
+            }
+            fn metrics_snapshot(&self) -> S3MetricsSnapshot { S3MetricsSnapshot { bytes_downloaded: 0, bytes_uploaded: 0, get_requests: 0, range_requests: 0, put_requests: 0, delete_requests: 0, retries: 0, precondition_failures: 0 } }
+            fn reset_metrics(&self) {}
+        }
+        let err_pool_cfg = ReplicatePoolConfig {
+            dbs: vec![ReplicateDbTarget {
+                path: dir.join("denied.sqlite3"),
+                prefix: "prod/main".into(),
+                tenant_key_id: None,
+            }],
+            ..ReplicatePoolConfig::default()
+        };
+        let mut err_pool = WalReplicatorPool::new(Arc::new(FailingStore { status: 403 }), None, err_pool_cfg);
+        let err403 = err_pool
+            .restore_missing_explicit_dbs()
+            .expect_err("403 must propagate");
+        assert!(err403.to_string().contains("403"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_replicator_ensures_bucket_on_404_nosuchbucket_and_fences_bootstrap_412() {
+        use std::sync::atomic::AtomicBool;
+
+        struct LazyBucketStore {
+            bucket_exists: AtomicBool,
+            inner: MemStore,
+        }
+        impl BlockingObjectStore for LazyBucketStore {
+            fn ensure_bucket(&self) -> Result<(), S3Error> {
+                self.bucket_exists.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
+                if !self.bucket_exists.load(Ordering::SeqCst) {
+                    return Err(S3Error::Status {
+                        status: 404,
+                        key: key.into(),
+                        body: "<Error><Code>NoSuchBucket</Code></Error>".into(),
+                    });
+                }
+                self.inner.get_object(key)
+            }
+            fn get_range(&self, key: &str, s: u64, e: u64) -> Result<Bytes, S3Error> {
+                self.inner.get_range(key, s, e)
+            }
+            fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+                self.inner.put_object(key, body)
+            }
+            fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+                if !self.bucket_exists.load(Ordering::SeqCst) {
+                    return Err(S3Error::Status {
+                        status: 404,
+                        key: key.into(),
+                        body: "<Error><Code>NoSuchBucket</Code></Error>".into(),
+                    });
+                }
+                self.inner.put_if_none_match(key, body)
+            }
+            fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error> {
+                self.inner.put_if_match(key, body, etag)
+            }
+            fn delete_object(&self, key: &str) -> Result<(), S3Error> {
+                self.inner.delete_object(key)
+            }
+            fn list_prefix(&self, prefix: &str) -> Result<Vec<ListedObject>, S3Error> {
+                if !self.bucket_exists.load(Ordering::SeqCst) {
+                    return Err(S3Error::Status {
+                        status: 404,
+                        key: prefix.into(),
+                        body: "<Error><Code>NoSuchBucket</Code></Error>".into(),
+                    });
+                }
+                self.inner.list_prefix(prefix)
+            }
+            fn metrics_snapshot(&self) -> S3MetricsSnapshot {
+                self.inner.metrics_snapshot()
+            }
+            fn reset_metrics(&self) {
+                self.inner.reset_metrics();
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("lb-wal-404-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("app.sqlite3");
+        {
+            let c = open_local_sqlite(&db_path).unwrap();
+            c.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE k (id INTEGER PRIMARY KEY); INSERT INTO k VALUES (1);")
+                .unwrap();
+        }
+
+        let store = Arc::new(LazyBucketStore {
+            bucket_exists: AtomicBool::new(false),
+            inner: MemStore::default(),
+        });
+        let mut rep = WalReplicator::new(
+            Arc::clone(&store) as Arc<dyn BlockingObjectStore>,
+            &db_path,
+            "lazy/db",
+            None,
+        );
+        let r1 = rep.sync_once().unwrap();
+        assert_eq!(r1.txid, 1);
+        assert!(store.bucket_exists.load(Ordering::SeqCst));
+
+        // Simulate split-brain bootstrap 412 race directly in upload_full_frame(1, ...)
+        let mut rep2 = WalReplicator::new(
+            Arc::clone(&store) as Arc<dyn BlockingObjectStore>,
+            &db_path,
+            "lazy/db",
+            None,
+        );
+        let err = rep2
+            .upload_full_frame(1, None, "bootstrap")
+            .expect_err("concurrent txid=1 bootstrap must fence");
+        assert!(
+            matches!(err, VfsError::Fenced),
+            "expected VfsError::Fenced, got {err:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

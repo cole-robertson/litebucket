@@ -55,25 +55,24 @@ namespace :litebucket do
     require "json"
     require "litebucket"
 
+    default_prefix = LiteBucket.default_prefix_from_env("app/primary")
     dbs = []
-    if (raw = ENV["LITEBUCKET_REPLICATE_DBS"].to_s.strip) && !raw.empty?
+    if (raw = LiteBucket.env_present("LITEBUCKET_REPLICATE_DBS"))
       raw.split(",").each do |item|
         path, prefix = item.strip.split("=", 2)
-        next if path.to_s.empty?
+        next if path.to_s.strip.empty?
 
-        prefix = ENV.fetch("LITEBUCKET_PREFIX", "app/primary") if prefix.to_s.empty?
+        prefix = default_prefix if prefix.to_s.strip.empty?
         dbs << { path: path.strip, prefix: prefix.strip }
       end
-    elsif (single = ENV["LITEBUCKET_REPLICATE_DB"].to_s.strip) && !single.empty?
-      dbs << { path: single, prefix: ENV.fetch("LITEBUCKET_PREFIX", "app/primary") }
-    elsif ENV["LITEBUCKET_TENANTS_DIR"].to_s.strip.empty? && File.exist?("storage/production.sqlite3")
-      dbs << { path: "storage/production.sqlite3", prefix: ENV.fetch("LITEBUCKET_PREFIX", "app/primary") }
+    elsif (single = LiteBucket.env_present("LITEBUCKET_REPLICATE_DB"))
+      dbs << { path: single, prefix: default_prefix }
+    elsif LiteBucket.env_present("LITEBUCKET_TENANTS_DIR").nil? && File.exist?("storage/production.sqlite3")
+      dbs << { path: "storage/production.sqlite3", prefix: default_prefix }
     end
 
-    tenants_dir = ENV["LITEBUCKET_TENANTS_DIR"].to_s.strip
-    tenants_dir = nil if tenants_dir.empty?
-    lock_file = ENV["LITEBUCKET_LOCK_FILE"].to_s.strip
-    lock_file = nil if lock_file.empty?
+    tenants_dir = LiteBucket.env_present("LITEBUCKET_TENANTS_DIR")
+    lock_file = LiteBucket.env_present("LITEBUCKET_LOCK_FILE")
 
     if dbs.empty? && tenants_dir.nil?
       abort("Set LITEBUCKET_REPLICATE_DBS='storage/production.sqlite3=v2/primary' and/or LITEBUCKET_TENANTS_DIR='storage/tenants'")
@@ -82,16 +81,24 @@ namespace :litebucket do
     opts = {
       dbs: dbs,
       tenants_dir: tenants_dir,
-      prefix_root: ENV.fetch("LITEBUCKET_TENANTS_PREFIX", "tenants"),
-      per_tenant_key: %w[1 true yes].include?(ENV["LITEBUCKET_PER_TENANT_KEY"].to_s.downcase),
+      prefix_root: LiteBucket.env_present("LITEBUCKET_TENANTS_PREFIX") || "tenants",
+      per_tenant_key: LiteBucket.truthy_env?("LITEBUCKET_PER_TENANT_KEY"),
       lock_file: lock_file,
-      interval_ms: ENV.fetch("LITEBUCKET_REPLICATE_INTERVAL_MS", "1000").to_i,
-      once: %w[1 true yes].include?(ENV["LITEBUCKET_REPLICATE_ONCE"].to_s.downcase)
+      interval_ms: (LiteBucket.env_present("LITEBUCKET_REPLICATE_INTERVAL_MS") || "1000").to_i,
+      once: LiteBucket.truthy_env?("LITEBUCKET_REPLICATE_ONCE")
     }
-    opts[:checkpoint_pages] = ENV["LITEBUCKET_CHECKPOINT_PAGES"].to_i if ENV["LITEBUCKET_CHECKPOINT_PAGES"]
-    opts[:compact_every] = ENV["LITEBUCKET_COMPACT_EVERY"].to_i if ENV["LITEBUCKET_COMPACT_EVERY"]
-    opts[:retain_txids] = ENV["LITEBUCKET_RETAIN_TXIDS"].to_i if ENV["LITEBUCKET_RETAIN_TXIDS"]
-    opts[:retain_hours] = ENV["LITEBUCKET_RETAIN_HOURS"].to_i if ENV["LITEBUCKET_RETAIN_HOURS"]
+    if (v = LiteBucket.env_present("LITEBUCKET_CHECKPOINT_PAGES"))
+      opts[:checkpoint_pages] = v.to_i
+    end
+    if (v = LiteBucket.env_present("LITEBUCKET_COMPACT_EVERY"))
+      opts[:compact_every] = v.to_i
+    end
+    if (v = LiteBucket.env_present("LITEBUCKET_RETAIN_TXIDS"))
+      opts[:retain_txids] = v.to_i
+    end
+    if (v = LiteBucket.env_present("LITEBUCKET_RETAIN_HOURS"))
+      opts[:retain_hours] = v.to_i
+    end
 
     final = LiteBucket.replicate(**opts)
     puts JSON.pretty_generate(final) if final

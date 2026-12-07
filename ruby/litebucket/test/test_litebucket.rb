@@ -562,10 +562,286 @@ class LiteBucketTest < Minitest::Test
     assert_nil LiteBucket.parse_url("sqlite://storage/dev.sqlite3")
     assert_nil LiteBucket.parse_url("litebucket://")
     assert_nil LiteBucket.parse_url("litebucket://../escape")
+    assert_nil LiteBucket.parse_url("litebucket://prod//main")
+    assert_nil LiteBucket.parse_url("litebucket://prod/main#frag")
+    assert_nil LiteBucket.parse_url("litebucket://prod/main?sync=strict#frag")
+    assert_nil LiteBucket.parse_url("litebucket://prod/main?sync=strict;evil=1")
+    assert_nil LiteBucket.parse_url("litebucket://prod/main?sync=strict%20x")
+    assert_nil LiteBucket.parse_url("litebucket://prod/main?sync=str ict")
     assert_equal ["prod/main", { "sync" => "strict" }],
                  LiteBucket.parse_url("litebucket://prod/main?sync=strict")
+    assert_equal ["prod/main", { "sync" => "strict" }],
+                 LiteBucket.parse_url("LITEBUCKET://prod/main?Sync=strict")
 
     exe = File.expand_path("../exe/litebucket-replicate", __dir__)
     assert File.executable?(exe), "exe/litebucket-replicate must be executable"
+  end
+
+  def test_rails_database_url_interception_prevents_adapter_not_found
+    keys = %w[DATABASE_URL LITEBUCKET_BUCKET SECRET_KEY_BASE_DUMMY RAILS_ENV RACK_ENV]
+    saved = keys.to_h { |k| [k, ENV[k]] }
+    begin
+      keys.each { |k| ENV.delete(k) }
+      LiteBucket.reset_database_url_cache!
+
+      # 1. Malformed DATABASE_URL=litebucket:// fails fast during interception
+      ENV["DATABASE_URL"] = "litebucket://prod//main"
+      assert_raises(ArgumentError) { LiteBucket.intercept_rails_database_url! }
+      assert_nil LiteBucket.raw_database_url
+
+      # 2. Valid DATABASE_URL=litebucket://... is cached & removed from ENV so Rails
+      #    ConnectionUrlResolver never sees adapter: "litebucket" (no AdapterNotFound!)
+      ENV["DATABASE_URL"] = "litebucket://myapp/prod?sync=strict"
+      ENV["LITEBUCKET_BUCKET"] = "my-r2-bucket"
+      intercepted = LiteBucket.intercept_rails_database_url!
+      assert_equal "litebucket://myapp/prod?sync=strict", intercepted
+      assert_nil ENV["DATABASE_URL"]
+      assert_equal "litebucket://myapp/prod?sync=strict", LiteBucket.raw_database_url
+      assert LiteBucket.cloud_mode?
+
+      # database_uri_from_env STILL sees the intercepted URL and overrides default prefix!
+      uri = LiteBucket.database_uri_from_env("app/primary")
+      assert_includes uri, "file:myapp/prod?"
+      assert_includes uri, "sync=strict"
+
+      # Case A: unmodified config/database.yml (single DB) is rewritten cleanly
+      unmodified = {
+        "production" => { "adapter" => "sqlite3", "database" => "storage/production.sqlite3" }
+      }
+      patched = LiteBucket.apply_rails_database_configuration!(unmodified, env_name: "production")
+      assert_equal "sqlite3", patched["production"]["adapter"]
+      assert_includes patched["production"]["database"], "file:myapp/prod?"
+      assert_includes patched["production"]["database"], "vfs=litebucket"
+
+      # Case B: unmodified config/database.yml (multi-DB) rewrites primary only
+      multi = {
+        "production" => {
+          "primary" => { "adapter" => "sqlite3", "database" => "storage/production.sqlite3" },
+          "queue" => { "adapter" => "sqlite3", "database" => "storage/production_queue.sqlite3" }
+        }
+      }
+      patched_multi = LiteBucket.apply_rails_database_configuration!(multi, env_name: "production")
+      assert_includes patched_multi["production"]["primary"]["database"], "file:myapp/prod?"
+      assert_equal "storage/production_queue.sqlite3", patched_multi["production"]["queue"]["database"]
+
+      # Case C: already-configured database.yml keeps its custom LiteBucket URI intact
+      already = {
+        "production" => { "adapter" => "sqlite3", "database" => "file:custom/main?vfs=litebucket&sync=batched" }
+      }
+      patched_already = LiteBucket.apply_rails_database_configuration!(already, env_name: "production")
+      assert_equal "file:custom/main?vfs=litebucket&sync=batched", patched_already["production"]["database"]
+
+      # Case D: missing env entry creates adapter: sqlite3 + LiteBucket URI
+      patched_empty = LiteBucket.apply_rails_database_configuration!({}, env_name: "production")
+      assert_equal "sqlite3", patched_empty["production"]["adapter"]
+      assert_includes patched_empty["production"]["database"], "file:myapp/prod?"
+    ensure
+      LiteBucket.reset_database_url_cache!
+      saved.each { |k, v| v.nil? ? ENV.delete(k) : ENV[k] = v }
+    end
+  end
+
+  def test_env_var_parity_empty_strings_and_all_url_params
+    keys = %w[
+      DATABASE_URL SECRET_KEY_BASE_DUMMY LITEBUCKET_BUCKET S3_BUCKET LITESTREAM_BUCKET
+      LITESTREAM_REPLICA_BUCKET FILESYSTEM_BUCKET AWS_BUCKET LITEBUCKET_DEV_DEFAULTS
+      LITEBUCKET_PREFIX S3_PREFIX LITEBUCKET_SYNC_MODE LITEBUCKET_DISK_CACHE_MB
+      LITEBUCKET_COMPACT_EVERY LITEBUCKET_RETAIN_TXIDS LITEBUCKET_RETAIN_HOURS
+    ]
+    saved = keys.to_h { |k| [k, ENV[k]] }
+    begin
+      keys.each { |k| ENV.delete(k) }
+      LiteBucket.reset_database_url_cache!
+
+      # LITESTREAM_BUCKET and LITEBUCKET_DEV_DEFAULTS=1 activate bucket_configured?
+      refute LiteBucket.bucket_configured?
+      ENV["LITESTREAM_BUCKET"] = "ls-bucket"
+      assert LiteBucket.bucket_configured?
+      ENV.delete("LITESTREAM_BUCKET")
+      ENV["LITEBUCKET_DEV_DEFAULTS"] = "1"
+      assert LiteBucket.bucket_configured?
+
+      # Empty strings must NEVER collapse into 0 or :""!
+      ENV["LITEBUCKET_PREFIX"] = "   "
+      ENV["S3_PREFIX"] = "s3app/primary"
+      ENV["LITEBUCKET_SYNC_MODE"] = ""
+      ENV["LITEBUCKET_DISK_CACHE_MB"] = ""
+      ENV["LITEBUCKET_COMPACT_EVERY"] = "  "
+      ENV["LITEBUCKET_RETAIN_TXIDS"] = ""
+      ENV["LITEBUCKET_RETAIN_HOURS"] = ""
+
+      uri = LiteBucket.database_uri_from_env
+      assert_includes uri, "file:s3app/primary?"
+      assert_includes uri, "sync=batched"
+      assert_includes uri, "disk_cache_mb=64"
+      assert_includes uri, "compact_every=16"
+      assert_includes uri, "retain_txids=32"
+      assert_includes uri, "retain_hours=168"
+
+      # Fail fast on malformed litebucket:// URL instead of silent fallback
+      ENV["DATABASE_URL"] = "LITEBUCKET://bad//prefix"
+      assert_raises(ArgumentError) { LiteBucket.database_uri_from_env }
+      assert_raises(ArgumentError) { LiteBucket.tenanted_database_uri_from_env }
+
+      # Valid DATABASE_URL overrides default prefix, derives solid sub-prefixes, preserves %{tenant},
+      # and passes through all supported query params!
+      ENV["DATABASE_URL"] = "litebucket://app1/primary?sync=strict&disk_cache_dir=/tmp/lb&readahead=16&max_unflushed_mb=32&tenant_key_id=org1&pin_txid=9&shared=1&isolated=0&cache_pages=2048&flush_max_pages=128"
+      primary_uri = LiteBucket.database_uri_from_env("custom/default")
+      assert_includes primary_uri, "file:app1/primary?"
+      assert_includes primary_uri, "sync=strict"
+      assert_includes primary_uri, "disk_cache_dir=/tmp/lb"
+      assert_includes primary_uri, "readahead=16"
+      assert_includes primary_uri, "max_unflushed_mb=32"
+      assert_includes primary_uri, "tenant_key_id=org1"
+      assert_includes primary_uri, "pin_txid=9"
+      assert_includes primary_uri, "shared=1"
+      assert_includes primary_uri, "isolated=0"
+      assert_includes primary_uri, "cache_pages=2048"
+      assert_includes primary_uri, "flush_max_pages=128"
+
+      # Solid Queue / Cable / Cache derive from app1/primary -> app1/{queue,cable,cache}
+      assert_includes LiteBucket.queue_database_uri_from_env, "file:app1/queue?"
+      assert_includes LiteBucket.cable_database_uri_from_env, "file:app1/cable?"
+      assert_includes LiteBucket.cache_database_uri_from_env, "file:app1/cache?"
+
+      # tenanted_database_uri_from_env preserves %{tenant} template!
+      t_uri = LiteBucket.tenanted_database_uri_from_env
+      assert_includes t_uri, "file:tenants/%{tenant}/main?"
+      assert_includes t_uri, "tenant_key_id=%{tenant}"
+    ensure
+      LiteBucket.reset_database_url_cache!
+      saved.each { |k, v| v.nil? ? ENV.delete(k) : ENV[k] = v }
+    end
+  end
+
+  def test_write_forwarding_secret_parity_prod_fail_closed_script_name_and_https_headers
+    require "socket"
+    require "stringio"
+
+    secret_keys = %w[
+      LITEBUCKET_FORWARD_SECRET LITEBUCKET_ENCRYPTION_KEY LITEBUCKET_SECRET_ACCESS_KEY
+      S3_SECRET_ACCESS_KEY LITESTREAM_SECRET_ACCESS_KEY FILESYSTEM_SECRET_ACCESS_KEY
+      AWS_SECRET_ACCESS_KEY SECRET_KEY_BASE RAILS_ENV RACK_ENV LITEBUCKET_ADVERTISE_ADDR
+    ]
+    saved = secret_keys.to_h { |k| [k, ENV[k]] }
+    orig_eff = LiteBucket.method(:effective_txid)
+    begin
+      secret_keys.each { |k| ENV.delete(k) }
+
+      # 1. Fail closed in RAILS_ENV=production when no secret is configured
+      ENV["RAILS_ENV"] = "production"
+      ENV["LITEBUCKET_ADVERTISE_ADDR"] = "http://10.0.1.10:3000"
+      LiteBucket.define_singleton_method(:effective_txid) { |_p = nil| 12 }
+      app = ->(_env) { [201, { "content-type" => "text/plain" }, ["ok"]] }
+      mw = LiteBucket::WriteForwardingMiddleware.new(app, owner_resolver: -> { "http://169.254.169.254" })
+
+      # Unauthenticated X-LiteBucket-Forwarded: 1 must NOT bypass forwarding in production!
+      st, _h, _b = mw.call("REQUEST_METHOD" => "POST", "PATH_INFO" => "/x", "HTTP_X_LITEBUCKET_FORWARDED" => "1")
+      assert_equal 502, st
+
+      # Unsigned _lb_txid cookie must NOT be emitted or trusted in production!
+      mw_local = LiteBucket::WriteForwardingMiddleware.new(app, owner_resolver: -> { nil })
+      _st, hdrs, _b = mw_local.call("REQUEST_METHOD" => "POST", "PATH_INFO" => "/x")
+      assert_nil hdrs["set-cookie"]
+      assert_nil mw_local.send(:parse_txid_cookie, "_lb_txid=99")
+
+      # 2. Secret parity: S3_SECRET_ACCESS_KEY / SECRET_KEY_BASE / LITEBUCKET_SECRET_ACCESS_KEY
+      ENV["SECRET_KEY_BASE"] = "  rails-secret-key-base  "
+      assert_equal "rails-secret-key-base", mw_local.send(:forward_secret_value)
+      ENV["LITESTREAM_SECRET_ACCESS_KEY"] = "ls-secret"
+      assert_equal "ls-secret", mw_local.send(:forward_secret_value)
+      ENV["S3_SECRET_ACCESS_KEY"] = "s3-secret"
+      assert_equal "s3-secret", mw_local.send(:forward_secret_value)
+      ENV["LITEBUCKET_SECRET_ACCESS_KEY"] = "lb-secret"
+      assert_equal "lb-secret", mw_local.send(:forward_secret_value)
+
+      # 3. https_request? recognizes Forwarded: proto="https" and X-Forwarded-Ssl: on
+      assert mw_local.send(:https_request?, "HTTP_FORWARDED" => 'for=192.0.2.60;proto="https";by=203.0.113.43')
+      assert mw_local.send(:https_request?, "HTTP_FORWARDED" => "for=192.0.2.60; proto=https")
+      refute mw_local.send(:https_request?, "HTTP_FORWARDED" => "for=192.0.2.60; proto=http, proto=https")
+      assert mw_local.send(:https_request?, "HTTP_X_FORWARDED_SSL" => "on")
+
+      # 4. SCRIPT_NAME preserved & whitespace-padded owner_url trimmed when forwarding
+      server = TCPServer.new("127.0.0.1", 0)
+      port = server.addr[1]
+      req_line_seen = nil
+      t = Thread.new do
+        sock = server.accept
+        req_line_seen = sock.gets.to_s.strip
+        while (line = sock.gets) && line != "\r\n"; end
+        sock.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+        sock.close
+      end
+      mw_script = LiteBucket::WriteForwardingMiddleware.new(
+        app,
+        owner_resolver: -> { "  http://127.0.0.1:#{port}  " }
+      )
+      st_s, _hs, _bs = mw_script.call(
+        "REQUEST_METHOD" => "POST",
+        "SCRIPT_NAME" => "/api/v1",
+        "PATH_INFO" => "/orders",
+        "QUERY_STRING" => "x=1"
+      )
+      t.join(5)
+      server.close
+      assert_equal 200, st_s
+      assert_equal "POST /api/v1/orders?x=1 HTTP/1.1", req_line_seen
+    ensure
+      saved.each { |k, v| v.nil? ? ENV.delete(k) : ENV[k] = v }
+      LiteBucket.define_singleton_method(:effective_txid, orig_eff)
+    end
+  end
+
+  def test_native_platform_musl_gnu_matching_and_build_script_version
+    assert_equal "x86_64-linux-musl", LiteBucket.native_platform_dir(host_cpu: "x86_64", host_os: "linux-musl")
+    assert_equal %w[x86_64-linux-gnu x86_64-linux],
+                 LiteBucket.native_platform_dirs(host_cpu: "x86_64", host_os: "linux-gnu")
+    assert_equal %w[x86_64-linux-musl x86_64-linux],
+                 LiteBucket.native_platform_dirs(host_cpu: "x86_64", host_os: "linux-musl")
+
+    Dir.mktmpdir do |dir|
+      gnu_lib = File.join(dir, "x86_64-linux-gnu", "liblitebucket.so")
+      musl_lib = File.join(dir, "x86_64-linux-musl", "liblitebucket.so")
+      FileUtils.mkdir_p(File.dirname(gnu_lib))
+      FileUtils.mkdir_p(File.dirname(musl_lib))
+      File.write(gnu_lib, "gnu")
+      File.write(musl_lib, "musl")
+
+      assert_equal gnu_lib,
+                   LiteBucket.bundled_extension_path(root: dir, host_cpu: "x86_64", host_os: "linux-gnu")
+      assert_equal musl_lib,
+                   LiteBucket.bundled_extension_path(root: dir, host_cpu: "x86_64", host_os: "linux-musl")
+    end
+
+    script = File.read(File.expand_path("../bin/build-native-gem", __dir__))
+    refute_includes script, "litebucket-0.1.0-"
+    assert_includes script, "LiteBucket::VERSION"
+  end
+
+  def test_exe_cli_flags_and_multi_db_discovery
+    require "open3"
+    exe = File.expand_path("../exe/litebucket-replicate", __dir__)
+    lib_dir = File.expand_path("../lib", __dir__)
+
+    # Unknown flag exits 2 cleanly
+    _out, err, status = Open3.capture3(RbConfig.ruby, "-I#{lib_dir}", exe, "--no-such-flag")
+    assert_equal 2, status.exitstatus
+    assert_includes err, "invalid option"
+
+    # --prefix foo /tmp/storage parses prefix=foo (NOT treating foo as storage_root) & discovers Rails 8 DBs
+    clean_env = {
+      "LITEBUCKET_BUCKET" => nil,
+      "S3_BUCKET" => nil,
+      "LITESTREAM_BUCKET" => nil,
+      "LITESTREAM_REPLICA_BUCKET" => nil,
+      "FILESYSTEM_BUCKET" => nil,
+      "AWS_BUCKET" => nil,
+      "LITEBUCKET_DEV_DEFAULTS" => nil,
+      "LITEBUCKET_RETAIN_HOURS" => ""
+    }
+    out, _err, status2 = Open3.capture3(clean_env, RbConfig.ruby, "-I#{lib_dir}", exe, "--prefix", "myproj", "/tmp/lb-test-storage")
+    refute status2.success?, "expected non-zero exit when credentials/ext are missing"
+    assert_includes out, "dbs=myproj/production(production.sqlite3),myproj/production_queue(production_queue.sqlite3),myproj/production_cache(production_cache.sqlite3),myproj/production_cable(production_cable.sqlite3)"
+    assert_includes out, "lock=/tmp/lb-test-storage/litebucket.lock"
   end
 end

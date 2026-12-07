@@ -1,23 +1,53 @@
 module LiteBucket
+  module RailsDatabaseConfigPatch
+    def database_configuration
+      LiteBucket.apply_rails_database_configuration!(super)
+    end
+  end
+
   class Railtie < Rails::Railtie
-    # Register `litebucket` SQLite VFS as early as possible (before `db:prepare`/`db:create`
-    # AND before ActiveRecord initializes its connection pool!).
-    config.before_configuration do
-      LiteBucket.register!
+    # Intercept `DATABASE_URL=litebucket://...` before Rails parses `config/database.yml` or
+    # merges `ENV["DATABASE_URL"]` via `ConnectionUrlResolver` (which would otherwise raise
+    # `ActiveRecord::AdapterNotFound`), and register the `litebucket` SQLite VFS early.
+    config.before_configuration do |app|
+      LiteBucket.intercept_rails_database_url!
+      if LiteBucket.raw_database_url && app&.respond_to?(:config) &&
+         app.config.respond_to?(:database_configuration) &&
+         !app.config.singleton_class.ancestors.include?(LiteBucket::RailsDatabaseConfigPatch)
+        app.config.singleton_class.prepend(LiteBucket::RailsDatabaseConfigPatch)
+      end
+      LiteBucket.register!(required: LiteBucket.cloud_mode? && !LiteBucket.dummy_build?)
     end
 
-    # Zero-config horizontal scaling: automatically prepend `WriteForwardingMiddleware` whenever
+    # Zero-config horizontal scaling: automatically register `WriteForwardingMiddleware` whenever
     # `LITEBUCKET_ADVERTISE_ADDR` is configured (unless disabled via `LITEBUCKET_WRITE_FORWARDING=0`).
+    # When `ActiveRecord::Tenanted` is active, append with the tenant resolver so tenant middleware
+    # resolves the active tenant before write-forwarding runs.
     initializer "litebucket.write_forwarding" do |app|
-      adv = ENV["LITEBUCKET_ADVERTISE_ADDR"].to_s.strip
-      enabled = !%w[0 false no].include?(ENV["LITEBUCKET_WRITE_FORWARDING"].to_s.strip.downcase)
-      if !adv.empty? && enabled
-        app.middleware.insert_before(0, LiteBucket::WriteForwardingMiddleware)
+      adv = LiteBucket.env_present("LITEBUCKET_ADVERTISE_ADDR")
+      wf_raw = LiteBucket.env_present("LITEBUCKET_WRITE_FORWARDING")
+      enabled = !%w[0 false no].include?(wf_raw&.downcase)
+      if adv && enabled
+        already_added = app.middleware.respond_to?(:include?) &&
+                        app.middleware.include?(LiteBucket::WriteForwardingMiddleware)
+        unless already_added
+          if defined?(ActiveRecord::Tenanted)
+            app.middleware.use(
+              LiteBucket::WriteForwardingMiddleware,
+              tenant_resolver: LiteBucket.default_rails_tenant_resolver
+            )
+          else
+            app.middleware.insert_before(0, LiteBucket::WriteForwardingMiddleware)
+          end
+        end
       end
     end
 
-    initializer "litebucket.register_vfs", before: "active_record.initialize_database" do
-      LiteBucket.register!
+    initializer "litebucket.register_vfs", before: "active_record.initialize_database" do |app|
+      need_vfs = !LiteBucket.dummy_build? && (
+        LiteBucket.cloud_mode? || LiteBucket.rails_config_uses_litebucket?(app)
+      )
+      LiteBucket.register!(required: need_vfs)
       at_exit { LiteBucket.begin_shutdown_drain! }
     end
 

@@ -52,13 +52,19 @@ pub fn parse_litebucket_url(url: &str) -> Option<(String, Vec<(String, String)>)
     let trimmed = url.trim();
     let rest = trimmed.strip_prefix("litebucket://")?;
     let (raw_prefix, raw_query) = match rest.split_once('?') {
-        Some((p, q)) => (p, Some(q)),
+        Some((p, q)) => (p, Some(q.split('#').next().unwrap_or(q))),
         None => (rest, None),
     };
     let prefix = raw_prefix.trim_matches('/');
     if prefix.is_empty()
         || prefix.contains('\0')
         || prefix.contains('\\')
+        || prefix.contains('#')
+        || prefix.contains(';')
+        || prefix.contains('?')
+        || prefix.contains('&')
+        || prefix.contains('%')
+        || prefix.chars().any(|c| c.is_control())
         || prefix.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
     {
         return None;
@@ -107,5 +113,17 @@ mod litebucket_url_tests {
                 ("disk_cache_mb".to_string(), "128".to_string()),
             ]
         );
+
+        // Reject forbidden delimiter characters `#;?&%` in prefix
+        assert_eq!(parse_litebucket_url("litebucket://prod/main#frag"), None);
+        assert_eq!(parse_litebucket_url("litebucket://prod/main;sync=batched"), None);
+        assert_eq!(parse_litebucket_url("litebucket://prod/main&x=1"), None);
+        assert_eq!(parse_litebucket_url("litebucket://prod/main%2Fother"), None);
+
+        // Strip trailing #fragment from query string so last param value stays clean
+        let (pfx, params) =
+            parse_litebucket_url("litebucket://prod/main?sync=strict#section").unwrap();
+        assert_eq!(pfx, "prod/main");
+        assert_eq!(params, vec![("sync".to_string(), "strict".to_string())]);
     }
 }

@@ -201,6 +201,9 @@ impl EncryptionKey {
             return Err("encryption key is empty".into());
         }
         if let Some(pass) = s.strip_prefix("pass:") {
+            if pass.trim().is_empty() {
+                return Err("encryption passphrase after `pass:` must not be empty".into());
+            }
             let derived = pbkdf2_hmac_sha256_32(
                 pass.as_bytes(),
                 b"litebucket-passphrase-v2",
@@ -234,6 +237,7 @@ impl EncryptionKey {
         let b64_candidate = s.strip_prefix("base64:").unwrap_or(s);
         if let Ok(mut decoded) = base64::engine::general_purpose::STANDARD
             .decode(b64_candidate)
+            .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(b64_candidate))
             .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(b64_candidate))
             .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(b64_candidate))
             && decoded.len() == 32
@@ -489,6 +493,35 @@ mod tests {
         assert!(sanitize_tenant_id("acme/prod").is_err());
         assert!(sanitize_tenant_id("").is_err());
         assert!(sanitize_tenant_id("-leading-dash").is_err());
+    }
+
+    #[test]
+    fn parse_supports_padded_url_safe_base64_and_rejects_empty_passphrase() {
+        // Key bytes that produce `-`, `_`, and trailing `=` under URL_SAFE base64
+        let raw = [
+            0xfb, 0xff, 0xfe, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b,
+            0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19,
+            0x1a, 0x1b, 0x1c, 0x1d,
+        ];
+        let url_safe_padded = base64::engine::general_purpose::URL_SAFE.encode(raw);
+        assert!(url_safe_padded.contains('-') || url_safe_padded.contains('_'));
+        assert!(url_safe_padded.ends_with('='));
+
+        let parsed = EncryptionKey::parse(&url_safe_padded)
+            .expect("padded URL_SAFE base64 key must parse");
+        let parsed_prefixed = EncryptionKey::parse(&format!("base64:{url_safe_padded}"))
+            .expect("base64:-prefixed padded URL_SAFE key must parse");
+        let plain = vec![0x55u8; 4096];
+        let ct = parsed.encrypt_page(1, 1, 1, false, &plain).unwrap();
+        assert_eq!(
+            parsed_prefixed.decrypt_page(1, 1, 1, 4096, false, &ct).unwrap(),
+            plain
+        );
+
+        // Empty passphrase must be rejected
+        assert!(EncryptionKey::parse("pass:").is_err());
+        assert!(EncryptionKey::parse("pass:   ").is_err());
+        assert!(EncryptionKey::parse("  pass:\t\n ").is_err());
     }
 
     #[test]

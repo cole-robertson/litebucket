@@ -656,8 +656,78 @@ unsafe fn litebucket_replicate_start_inner(
                 }
             }
 
+            if pool_cfg.auto_restore {
+                let mut restored_attempted = std::collections::BTreeSet::new();
+                for target in &pool_cfg.dbs {
+                    let prefix = target.prefix.trim_matches('/').to_string();
+                    if target.path.exists() || !restored_attempted.insert(prefix.clone()) {
+                        continue;
+                    }
+                    let key = match (&base_key, target.tenant_key_id.as_deref()) {
+                        (Some(k), Some(tid)) => match k.derive_for_tenant(tid) {
+                            Ok(dk) => Some(dk),
+                            Err(e) => {
+                                let msg = format!(
+                                    "auto-restore {prefix}: invalid tenant_key_id {tid:?}: {e}"
+                                );
+                                eprintln!("[litebucket-replicate] {msg}");
+                                drop(_volume_lock);
+                                let mut st = status_bg.lock().unwrap_or_else(|e| e.into_inner());
+                                st.total_errors += 1;
+                                st.last_error = Some(msg);
+                                st.running = false;
+                                st.waiting_for_lock = false;
+                                st.finished = true;
+                                return;
+                            }
+                        },
+                        (Some(k), None) => Some(k.clone()),
+                        (None, _) => None,
+                    };
+
+                    let list_prefix = format!("{prefix}/");
+                    match store.list_prefix(&list_prefix) {
+                        Ok(objs) if objs.is_empty() => {
+                            // Brand-new database not yet backed up in S3; nothing to restore.
+                            continue;
+                        }
+                        Ok(_) => {
+                            if let Err(e) = litebucket_vfs::pull_sqlite_file_with_store_opts(
+                                std::sync::Arc::clone(&store),
+                                &prefix,
+                                &target.path,
+                                None,
+                                key,
+                            ) {
+                                let msg = format!("auto-restore {prefix} failed: {e}");
+                                eprintln!("[litebucket-replicate] {msg}");
+                                drop(_volume_lock);
+                                let mut st = status_bg.lock().unwrap_or_else(|e| e.into_inner());
+                                st.total_errors += 1;
+                                st.last_error = Some(msg);
+                                st.running = false;
+                                st.waiting_for_lock = false;
+                                st.finished = true;
+                                return;
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("auto-restore {prefix} S3 list failed: {e}");
+                            eprintln!("[litebucket-replicate] {msg}");
+                            drop(_volume_lock);
+                            let mut st = status_bg.lock().unwrap_or_else(|e| e.into_inner());
+                            st.total_errors += 1;
+                            st.last_error = Some(msg);
+                            st.running = false;
+                            st.waiting_for_lock = false;
+                            st.finished = true;
+                            return;
+                        }
+                    }
+                }
+            }
+
             let mut pool = litebucket_vfs::WalReplicatorPool::new(store, base_key, pool_cfg);
-            let _ = pool.restore_missing_explicit_dbs();
 
             let update_status = |pool: &litebucket_vfs::WalReplicatorPool,
                                  outcomes: &[Result<
@@ -789,8 +859,15 @@ pub unsafe extern "C" fn litebucket_replicate_stop(
             return -1;
         };
         h.stop.store(true, std::sync::atomic::Ordering::Release);
-        if let Some(j) = h.join.take() {
-            let _ = j.join();
+        if let Some(j) = h.join.take()
+            && j.join().is_err()
+        {
+            let mut st = h.status.lock().unwrap_or_else(|e| e.into_inner());
+            st.running = false;
+            st.waiting_for_lock = false;
+            st.finished = true;
+            st.total_errors += 1;
+            st.last_error = Some("replicator background thread panicked".into());
         }
         let snap = h.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let json = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".into());

@@ -28,6 +28,9 @@ gem "litebucket", require: false
 2. Add the replicator role in `config/deploy.yml`:
 
 ```yaml
+volumes:
+  - "app_storage:/rails/storage"
+
 servers:
   web:
     hosts: [your-server-ip]
