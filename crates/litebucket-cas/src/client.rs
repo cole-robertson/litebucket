@@ -106,6 +106,22 @@ impl S3Config {
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
 
+        let bucket = Self::first_non_empty_env(&[
+            "LITEBUCKET_BUCKET",
+            "S3_BUCKET",
+            "LITESTREAM_BUCKET",
+            "LITESTREAM_REPLICA_BUCKET",
+            "FILESYSTEM_BUCKET",
+            "AWS_BUCKET",
+        ])
+        .or_else(|| allow_dev_defaults.then(|| "frontier".to_string()))
+        .ok_or_else(|| {
+            S3Error::Config(
+                "missing S3 bucket: set LITEBUCKET_BUCKET (or AWS_BUCKET / LITESTREAM_REPLICA_BUCKET)"
+                    .to_string(),
+            )
+        })?;
+
         let explicit_region = Self::first_non_empty_env(&[
             "LITEBUCKET_REGION",
             "S3_REGION",
@@ -129,32 +145,18 @@ impl S3Config {
         ])
         .or_else(|| allow_dev_defaults.then(|| "http://127.0.0.1:59000".to_string()))
         .or_else(|| {
-            // Standard AWS S3: when an explicit AWS region (not R2's `"auto"`) is set without
-            // a custom endpoint, default to the regional AWS S3 endpoint automatically.
-            explicit_region
-                .as_deref()
-                .filter(|r| !r.eq_ignore_ascii_case("auto"))
-                .map(|r| format!("https://s3.{r}.amazonaws.com"))
+            // Standard AWS S3: if no custom endpoint is set (and region isn't R2's `"auto"`),
+            // default cleanly to AWS S3 using explicit region or `us-east-1` so a 3-env-var setup
+            // (`LITEBUCKET_BUCKET`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`) works immediately.
+            match explicit_region.as_deref() {
+                Some(r) if r.eq_ignore_ascii_case("auto") => None,
+                Some(r) => Some(format!("https://s3.{r}.amazonaws.com")),
+                None => Some("https://s3.us-east-1.amazonaws.com".to_string()),
+            }
         })
         .ok_or_else(|| {
             S3Error::Config(
-                "missing S3 endpoint: set LITEBUCKET_ENDPOINT, AWS_ENDPOINT_URL, or AWS_REGION"
-                    .to_string(),
-            )
-        })?;
-
-        let bucket = Self::first_non_empty_env(&[
-            "LITEBUCKET_BUCKET",
-            "S3_BUCKET",
-            "LITESTREAM_BUCKET",
-            "LITESTREAM_REPLICA_BUCKET",
-            "FILESYSTEM_BUCKET",
-            "AWS_BUCKET",
-        ])
-        .or_else(|| allow_dev_defaults.then(|| "frontier".to_string()))
-        .ok_or_else(|| {
-            S3Error::Config(
-                "missing S3 bucket: set LITEBUCKET_BUCKET, AWS_BUCKET, or FILESYSTEM_BUCKET"
+                "missing S3 endpoint for region=auto (R2/custom S3 requires AWS_ENDPOINT_URL or LITEBUCKET_ENDPOINT)"
                     .to_string(),
             )
         })?;

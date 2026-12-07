@@ -57,17 +57,37 @@ module LiteBucket
 
     # Locate liblitebucket shared library in priority order:
     #   1. Explicit path argument
-    #   2. ENV["LITEBUCKET_EXT_PATH"] (or legacy S3LTX_EXT_PATH)
+    #   2. ENV["LITEBUCKET_EXT_PATH"]
     #   3. Prebuilt native binary bundled inside this platform gem (zero-Dockerfile!)
     #   4. Standard system install paths (/usr/local/lib/liblitebucket.so, etc.)
     def resolve_extension_path(explicit_path = nil)
       candidates = [
         explicit_path,
         ENV["LITEBUCKET_EXT_PATH"],
-        ENV["S3LTX_EXT_PATH"],
         bundled_extension_path
       ].compact.reject(&:empty?) + DEFAULT_SEARCH_PATHS
       candidates.find { |p| File.exist?(p) }
+    end
+
+    EPHEMERAL_CLOUD_MARKERS = %w[
+      LARAVEL_CLOUD FLY_APP_NAME K_SERVICE RENDER RAILWAY_ENVIRONMENT
+      ECS_CONTAINER_METADATA_URI ECS_CONTAINER_METADATA_URI_V4
+      KUBERNETES_SERVICE_HOST NOMAD_ALLOC_ID VERCEL
+    ].freeze
+
+    # True when running inside a known ephemeral/multi-pod cloud runtime.
+    def ephemeral_cloud?
+      EPHEMERAL_CLOUD_MARKERS.any? { |k| ENV[k] && !ENV[k].strip.empty? }
+    end
+
+    # Unified storage mode (:disk or :cloud). Reads LITEBUCKET_MODE=auto|disk|cloud
+    # (default: auto -> :cloud on ephemeral platforms, :disk on persistent servers/VPS).
+    def storage_mode
+      case ENV["LITEBUCKET_MODE"].to_s.strip.downcase
+      when "disk", "local", "replicate" then :disk
+      when "cloud", "vfs", "ephemeral"  then :cloud
+      else ephemeral_cloud? ? :cloud : :disk
+      end
     end
 
     # Register the `litebucket` SQLite VFS permanently for this Ruby process.
@@ -111,7 +131,7 @@ module LiteBucket
     #   - Use `sync: :strict` when running stock Rails/Puma behind `kamal-proxy` with zero
     #     Dockerfile changes (guarantees RPO = 0 across overlapping v1/v2 containers!).
     #   - Use `sync: :batched` for sub-millisecond local commits (~0.007 ms/insert), paired
-    #     with `LiteBucket.with_durable_commit` on critical writes or `litebucket run --engine vfs`.
+    #     with `LiteBucket.with_durable_commit` on critical writes or `litebucket run --mode cloud`.
     def database_uri(
       prefix,
       sync: :batched,
@@ -176,20 +196,18 @@ module LiteBucket
 
     # Return true when an S3/R2/Laravel Cloud Object Storage bucket env var is configured.
     def bucket_configured?
-      %w[LITEBUCKET_BUCKET FILESYSTEM_BUCKET AWS_BUCKET S3_BUCKET].any? do |key|
+      %w[LITEBUCKET_BUCKET FILESYSTEM_BUCKET AWS_BUCKET S3_BUCKET LITESTREAM_REPLICA_BUCKET].any? do |key|
         v = ENV[key]
         v && !v.strip.empty?
       end
     end
 
-    # 1-line `config/database.yml` helper: returns a LiteBucket URI whenever bucket env vars are
-    # present (reading `LITEBUCKET_SYNC_MODE`, `LITEBUCKET_FLUSH_MS` / `LITEBUCKET_FLUSH_INTERVAL_MS`,
-    # `LITEBUCKET_WRITE_LEASE`, `LITEBUCKET_REFRESH_MS`, `LITEBUCKET_DISK_CACHE_MB`,
-    # `LITEBUCKET_DISK_CACHE_PERSISTENT`, `LITEBUCKET_COMPACT_EVERY`, `LITEBUCKET_RETAIN_TXIDS`,
-    # `LITEBUCKET_RETAIN_HOURS`, `LITEBUCKET_PREFETCH`, `LITEBUCKET_PREFETCH_MB`), or falls
-    # back to a local SQLite path during build steps (`rails assets:precompile`) and local dev.
+    # 1-line `config/database.yml` helper: returns a LiteBucket cloud VFS URI whenever bucket env
+    # vars are present (unless `LITEBUCKET_MODE=disk`), or falls back to a local SQLite path
+    # during build steps (`rails assets:precompile`), local dev, or disk-backed VPS deploys.
     def database_uri_from_env(prefix = ENV.fetch("LITEBUCKET_PREFIX", "app/primary"), fallback: "storage/production.sqlite3", **opts)
       return fallback unless bucket_configured?
+      return fallback if ENV["LITEBUCKET_MODE"].to_s.strip.downcase == "disk"
 
       flush_raw = ENV["LITEBUCKET_FLUSH_MS"] || ENV["LITEBUCKET_FLUSH_INTERVAL_MS"]
       merged = {
@@ -205,7 +223,7 @@ module LiteBucket
       if ENV["LITEBUCKET_REFRESH_MS"] && !ENV["LITEBUCKET_REFRESH_MS"].strip.empty?
         merged[:refresh_ms] = ENV["LITEBUCKET_REFRESH_MS"].to_i
       end
-      retain_hours_raw = ENV["LITEBUCKET_RETAIN_HOURS"] || ENV["S3LTX_RETAIN_HOURS"]
+      retain_hours_raw = ENV["LITEBUCKET_RETAIN_HOURS"]
       if retain_hours_raw && !retain_hours_raw.strip.empty?
         merged[:retain_hours] = retain_hours_raw.to_i
       end
@@ -290,7 +308,7 @@ module LiteBucket
       JSON.parse(raw)
     end
 
-    # Handle returned by `LiteBucket.start_replicator` for non-blocking Gear 1 (local WAL -> S3/R2)
+    # Handle returned by `LiteBucket.start_replicator` for non-blocking Disk-mode (local WAL -> S3/R2)
     # replication. Runs on a dedicated Rust OS thread so Ruby's GVL and `Signal.trap` stay responsive.
     class ReplicatorHandle
       attr_reader :id
@@ -331,7 +349,7 @@ module LiteBucket
       end
     end
 
-    # Start a non-blocking Gear 1 incremental WAL replicator (local SQLite -> S3/R2 LTX) on a
+    # Start a non-blocking Disk-mode incremental WAL replicator (local SQLite -> S3/R2 LTX) on a
     # dedicated Rust thread inside `liblitebucket.so`.
     #
     # Supports explicit `dbs` (e.g. `[{ path: "storage/production.sqlite3", prefix: "v2/primary" }]`)
@@ -343,7 +361,7 @@ module LiteBucket
       prefix_root: "tenants",
       per_tenant_key: false,
       lock_file: nil,
-      interval_ms: 100,
+      interval_ms: 1000,
       auto_restore: true,
       max_workers: 8,
       checkpoint_pages: nil,
@@ -397,7 +415,7 @@ module LiteBucket
       ReplicatorHandle.new(id)
     end
 
-    # Return live status Hash for a running Gear 1 replicator handle ID.
+    # Return live status Hash for a running Disk-mode replicator handle ID.
     def replicator_status(handle_id)
       fn = fiddle_replicate_status_fn
       return nil unless fn
@@ -408,7 +426,7 @@ module LiteBucket
       JSON.parse(raw)
     end
 
-    # Stop a running Gear 1 replicator handle, running its final WAL drain and releasing `lock_file`.
+    # Stop a running Disk-mode replicator handle, running its final WAL drain and releasing `lock_file`.
     def stop_replicator!(handle_id)
       fn = fiddle_replicate_stop_fn
       return nil unless fn
@@ -419,7 +437,7 @@ module LiteBucket
       JSON.parse(raw)
     end
 
-    # Run Gear 1 incremental WAL replication in the foreground with clean Ruby `SIGTERM`/`SIGINT`
+    # Run Disk-mode incremental WAL replication in the foreground with clean Ruby `SIGTERM`/`SIGINT`
     # handling, guaranteed final WAL drain (`RPO = 0`), and `lock_file` release on exit.
     def replicate(**opts)
       handle = start_replicator(**opts)

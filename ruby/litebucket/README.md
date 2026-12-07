@@ -1,126 +1,71 @@
-# `litebucket` (Ruby Gem + Rails Railtie)
+# litebucket (Ruby & Rails)
 
-Zero-sidecar Rails 8+ integration for S3, Cloudflare R2, and Laravel Cloud Object Storage SQLite (`liblitebucket.so` VFS) — Ruby 3.2–4.0+, x86_64 & ARM64 (`aarch64-linux`).
+Durable SQLite on S3 & Cloudflare R2 — **3 env vars**, zero Dockerfile compilation, zero external sidecar images, with `If-None-Match: *` split-brain fencing, wall-clock 5-minute / 1-hour PITR rollup, dynamic multi-tenant discovery, and optional client-side AES-256-GCM encryption.
 
-- **Docs:** [litebucket.dev](https://litebucket.dev)
-- **Live Rails 8 Demo (Laravel Cloud ARM64 + R2):** [litebucket-rails-demo](https://litebucket-rails-demo-production-4vmbpk.laravel.cloud) ([source](https://github.com/cole-robertson/litebucket-rails-demo))
+## 3 Required Env Vars
 
-## Install
+```bash
+LITEBUCKET_BUCKET=my-app-backups          # also reads AWS_BUCKET or LITESTREAM_REPLICA_BUCKET
+AWS_ACCESS_KEY_ID=...                     # also reads LITESTREAM_ACCESS_KEY_ID
+AWS_SECRET_ACCESS_KEY=...                 # also reads LITESTREAM_SECRET_ACCESS_KEY
+```
+
+*(Using Cloudflare R2 or MinIO? Add `AWS_ENDPOINT_URL=https://<account>.r2.cloudflarestorage.com`. Want client-side encryption? Add `LITEBUCKET_ENCRYPTION_KEY`. Retention defaults to 7 days — override with `LITEBUCKET_RETAIN_HOURS`.)*
+
+---
+
+## Single Server / Kamal VPS (Persistent Disk)
+
+Drop-in Litestream replacement with zero Rails code changes, dynamic `storage/tenants/*.sqlite3` discovery (no reboot when onboarding new tenants), and `flock` zero-overlap Kamal deploy handoff.
+
+1. Add the gem (keeps `web` and `job` untouched):
 
 ```ruby
-gem "litebucket"
-# Note: on Laravel Cloud with an attached R2 bucket, add `gem "aws-sdk-s3", require: false`
-# to satisfy the platform's attached-bucket check with zero runtime memory overhead.
+# Gemfile
+gem "litebucket", require: false
 ```
 
-The built-in `Railtie` automatically:
-1. Registers `liblitebucket.so` in `before_configuration` (before `db:prepare` / `db:migrate` and ActiveRecord pool boot).
-2. Prepends `LiteBucket::WriteForwardingMiddleware` whenever `LITEBUCKET_ADVERTISE_ADDR` is set (horizontal multi-replica scaling with deterministic read-your-writes, HMAC-SHA256 loop protection, and SSRF validation).
-3. Loads `bin/rails litebucket:*` operational Rake tasks and flushes staged writes + releases distributed write leases cleanly on `at_exit`.
-
-## `config/database.yml` (1 Line — Including Rails 8 Solid\* DBs)
+2. Add the replicator role in `config/deploy.yml`:
 
 ```yaml
-production:
-  primary:
-    <<: *default
-    database: <%= LiteBucket.database_uri_from_env("myapp/primary") %>
-  queue:
-    <<: *default
-    database: <%= LiteBucket.queue_database_uri_from_env %>
-    migrations_paths: db/queue_migrate
-  cable:
-    <<: *default
-    database: <%= LiteBucket.cable_database_uri_from_env %>
-    migrations_paths: db/cable_migrate
+servers:
+  web:
+    hosts: [your-server-ip]
+  replicator:
+    hosts: [your-server-ip]
+    cmd: bundle exec litebucket-replicate
 ```
 
-For **multi-tenant Rails** (`activerecord-tenanted`):
+That's it — `bundle exec litebucket-replicate` boots with zero Rails overhead (~32 MiB RAM), replicates `/rails/storage/production.sqlite3` + `/rails/storage/tenants/*.sqlite3` every 1s with 5m L1 / 1h L2 wall-clock PITR and 7-day retention, and drains cleanly on `SIGTERM`.
+
+---
+
+## Ephemeral / Multi-Pod Cloud (No Persistent Disk)
+
+When deploying to ephemeral containers without a persistent volume (Fly, Cloud Run, Render, Kubernetes), LiteBucket registers its native SQLite VFS directly in-process via a Rails Railtie:
+
+1. Add the gem:
+
+```ruby
+# Gemfile
+gem "litebucket"
+```
+
+2. Point `config/database.yml` to LiteBucket:
 
 ```yaml
 production:
   adapter: sqlite3
-  tenanted: true
-  database: <%= LiteBucket.tenanted_database_uri_from_env("tenants/%{tenant}/main") %>
+  database: <%= LiteBucket.database_uri_from_env("app/primary", fallback: "storage/production.sqlite3") %>
 ```
 
-## On-Demand `RPO = 0` Durability on Critical Writes & Models
+Both modes read and write the **exact same S3 LTX1 bucket format**, so you can restore, inspect, or move between a VPS and ephemeral cloud with zero migration.
 
-```ruby
-# Per-operation barrier (1 RTT, keeps write lease hot, skips flush on rollback):
-LiteBucket.with_durable_commit do
-  order.update!(paid_at: Time.current)
-  LedgerEntry.create!(order: order, amount_cents: order.total_cents)
-end
-
-# Or model-level concern:
-class Order < ApplicationRecord
-  include LiteBucket::DurableCommits
-end
-```
-
-## Built-In Puma Plugin (`config/puma.rb`)
-
-```ruby
-plugin :litebucket
-```
-
-Automatically flushes staged writes, releases distributed write leases, and clears ActiveRecord pools in `before_fork` (safe for `WEB_CONCURRENCY > 1`) and drains cleanly on worker/server shutdown (`SIGTERM`).
-
-## Built-In Rake Tasks & Prometheus `/metrics`
+## Restore & Inspect
 
 ```bash
-bin/rails litebucket:doctor   # verifies R2/S3 credentials, If-None-Match 412, If-Match CAS, Range 206 & RTT
-bin/rails litebucket:status   # loaded binary, PRAGMA integrity_check, write owner, Prometheus metrics
-bin/rails litebucket:verify   # PRAGMA integrity_check
-bin/rails litebucket:compact  # snapshot compaction + LTX GC
-bin/rails litebucket:flush    # flush all staged writes & release write leases
-bin/rails litebucket:replicate # Gear 1 Litestream-parity WAL replicator (no Rails boot)
-bin/rails 'litebucket:shred[tenants/acme/main]' CONFIRM=1
-```
-
-## Gear 1 — Local-NVMe WAL Replicator (Kamal / VPS Litestream Replacement)
-
-For persistent-disk VPS/Kamal apps (`activerecord-tenanted`, Falcon, Solid Queue) where you want stock local WAL SQLite in the hot path AND LiteBucket's `If-None-Match: *` S3/R2 replication without a separate Go binary, `liblitebucket.so` exposes `WalReplicatorPool` directly with zero GVL blocking:
-
-```ruby
-# Run in a Falcon/Kamal child process (or `bin/rails litebucket:replicate` — no Rails boot!):
-LiteBucket.replicate(
-  dbs: [{ path: "storage/production.sqlite3", prefix: "v2/primary" }],
-  tenants_dir: "storage/tenants",      # dynamically discovers new orgs with zero restart
-  prefix_root: "v2/tenants",
-  per_tenant_key: true,                # optional HKDF per-tenant AES-256-GCM
-  lock_file: "storage/litebucket.lock" # exclusive flock for zero-overlap Kamal deploys
-)
-```
-
-Or via environment variables:
-
-```bash
-LITEBUCKET_REPLICATE_DBS="storage/production.sqlite3=v2/primary" \
-LITEBUCKET_TENANTS_DIR="storage/tenants" \
-LITEBUCKET_TENANTS_PREFIX="v2/tenants" \
-LITEBUCKET_LOCK_FILE="storage/litebucket.lock" \
-  bin/rails litebucket:replicate
-```
-
-Mount Prometheus metrics in 1 line in `config/routes.rb`:
-
-```ruby
-mount LiteBucket::MetricsEndpoint => "/metrics"
-# Or protected by Bearer token:
-# mount LiteBucket::MetricsEndpoint.new(token: ENV["METRICS_TOKEN"]) => "/metrics"
-```
-
-## Tenant Lifecycle & Diagnostics Helpers
-
-```ruby
-LiteBucket.doctor                                  # live S3/R2 CAS + Range self-test Hash
-LiteBucket.last_error                              # actionable last VFS open/read error string
-LiteBucket.prefix_exists?("tenants/acme/main")     # 1-RTT existence check + Wave 1 prefetch
-LiteBucket.tenant_exists?("acme")                  # sanitized `tenants/%{tenant}/main` variant
-LiteBucket.shred_tenant!("acme")                   # GDPR-shred all LTX/snapshot/manifest objects
-LiteBucket.flush!                                  # flush active connection (keeps write lease hot)
-LiteBucket.flush_all!                              # shutdown flush + immediate write-lease release
-LiteBucket.prometheus_metrics                      # Prometheus exposition text
+litebucket inspect --prefix litebucket/production
+litebucket pull    --prefix litebucket/production -o restored.sqlite3
+litebucket pull    --prefix litebucket/production --at -30m -o before-mistake.sqlite3
+litebucket verify  --prefix litebucket/production
 ```

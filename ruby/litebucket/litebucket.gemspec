@@ -4,8 +4,8 @@ Gem::Specification.new do |spec|
   spec.name          = "litebucket"
   spec.version       = LiteBucket::VERSION
   spec.authors       = ["Cole Robertson", "LiteBucket Contributors"]
-  spec.summary       = "Local-speed SQLite in RAM & ephemeral NVMe, backed durably by S3 & R2."
-  spec.description   = "Zero-Dockerfile Rails & Ruby integration for LiteBucket: bundles liblitebucket and auto-registers the litebucket SQLite VFS via a Rails Railtie before ActiveRecord connects, giving local RAM/NVMe read/write speed with atomic S3/R2 durability, zero persistent volumes, write-forwarding with read-your-writes, Puma plugin, Rake ops tasks, and PITR."
+  spec.summary       = "Durable SQLite on S3 & Cloudflare R2 — local disk replication or ephemeral cloud VFS, automatically."
+  spec.description   = "Zero-Dockerfile Ruby & Rails integration for LiteBucket: bundles liblitebucket and `bundle exec litebucket-replicate` for single-server/Kamal WAL replication with If-None-Match fencing, wall-clock 5m/1h PITR, dynamic tenant discovery, and ephemeral cloud VFS mode with write-forwarding."
   spec.homepage      = "https://litebucket.dev"
   spec.license       = "MIT"
   spec.required_ruby_version = ">= 3.2.0"
@@ -16,7 +16,7 @@ Gem::Specification.new do |spec|
     "documentation_uri" => "https://litebucket.dev"
   }
 
-  base_files = Dir["lib/**/*.rb", "lib/tasks/*.rake", "README.md"]
+  base_files = Dir["exe/*", "lib/**/*.rb", "lib/tasks/*.rake", "README.md"]
   native_platform = ENV["LITEBUCKET_PLATFORM"].to_s.strip
   if !native_platform.empty?
     spec.platform = Gem::Platform.new(native_platform)
@@ -28,6 +28,8 @@ Gem::Specification.new do |spec|
     spec.files = base_files
   end
 
+  spec.bindir        = "exe"
+  spec.executables   = ["litebucket-replicate"]
   spec.require_paths = ["lib"]
   spec.add_dependency "sqlite3", ">= 2.0"
   spec.add_dependency "ffi", "~> 1.17"

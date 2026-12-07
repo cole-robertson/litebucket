@@ -1,0 +1,125 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Zero-config, zero-Rails-boot incremental SQLite WAL -> S3/R2 replicator for
+# Kamal / VPS / persistent-disk Ruby & Rails apps.
+#
+# Usage:
+#   bundle exec litebucket-replicate [storage_dir]
+#
+# Required env (3 vars for AWS S3; add AWS_ENDPOINT_URL for R2/MinIO):
+#   LITEBUCKET_BUCKET      (also reads AWS_BUCKET / LITESTREAM_REPLICA_BUCKET)
+#   AWS_ACCESS_KEY_ID      (also reads LITESTREAM_ACCESS_KEY_ID)
+#   AWS_SECRET_ACCESS_KEY  (also reads LITESTREAM_SECRET_ACCESS_KEY)
+#
+# Automatically discovers `<storage_dir>/production.sqlite3` + dynamic
+# `<storage_dir>/tenants/*.sqlite3`, acquires `<storage_dir>/litebucket.lock`
+# (`flock`) for zero-overlap Kamal deploys, replicates every 1s with wall-clock
+# 5m L1 / 1h L2 PITR rollup and 7-day retention, and drains cleanly on SIGTERM.
+
+require "json"
+require "litebucket"
+
+$stdout.sync = true
+$stderr.sync = true
+
+if ARGV.include?("-h") || ARGV.include?("--help")
+  puts <<~HELP
+    litebucket-replicate #{LiteBucket::VERSION} — Zero-config SQLite WAL replicator for Ruby & Rails
+
+    USAGE:
+      bundle exec litebucket-replicate [storage_dir]
+
+    ENVIRONMENT (3 required):
+      LITEBUCKET_BUCKET          S3/R2 bucket name (also reads AWS_BUCKET, LITESTREAM_REPLICA_BUCKET)
+      AWS_ACCESS_KEY_ID          S3/R2 access key (also reads LITESTREAM_ACCESS_KEY_ID)
+      AWS_SECRET_ACCESS_KEY      S3/R2 secret key (also reads LITESTREAM_SECRET_ACCESS_KEY)
+
+    OPTIONAL:
+      AWS_ENDPOINT_URL           Custom S3 endpoint (Cloudflare R2 / MinIO; omitted for AWS S3)
+      AWS_REGION                 AWS region (default: us-east-1; auto for R2)
+      LITEBUCKET_ENCRYPTION_KEY  32-byte AES-256-GCM key (64-char hex, base64, or pass:<secret>)
+      LITEBUCKET_RETAIN_HOURS    Wall-clock PITR retention in hours (default: 168 = 7 days)
+      LITEBUCKET_PREFIX_ROOT     S3 prefix namespace (default: litebucket)
+      STORAGE_ROOT               Local SQLite storage directory (default: /rails/storage or ./storage)
+  HELP
+  exit 0
+end
+
+if ARGV.include?("-v") || ARGV.include?("--version")
+  puts "litebucket-replicate #{LiteBucket::VERSION}"
+  exit 0
+end
+
+arg_dir = ARGV.find { |a| !a.start_with?("-") }
+storage_root = arg_dir || ENV["STORAGE_ROOT"]
+if storage_root.nil? || storage_root.strip.empty?
+  storage_root = Dir.exist?("/rails/storage") ? "/rails/storage" : File.expand_path("storage")
+end
+
+prefix_root = ENV.fetch("LITEBUCKET_PREFIX_ROOT", "litebucket").gsub(%r{\A/+|/+\z}, "")
+primary_prefix = prefix_root.empty? ? "production" : "#{prefix_root}/production"
+tenants_prefix = prefix_root.empty? ? "tenants" : "#{prefix_root}/tenants"
+primary_db = ENV["LITEBUCKET_DB"]
+primary_db = File.join(storage_root, "production.sqlite3") if primary_db.nil? || primary_db.strip.empty?
+lock_file = ENV["LITEBUCKET_LOCK_FILE"]
+lock_file = File.join(storage_root, "litebucket.lock") if lock_file.nil? || lock_file.strip.empty?
+
+opts = {
+  dbs: [{ path: primary_db, prefix: primary_prefix }],
+  tenants_dir: File.join(storage_root, "tenants"),
+  prefix_root: tenants_prefix,
+  per_tenant_key: %w[1 true yes].include?(ENV["LITEBUCKET_PER_TENANT_KEY"].to_s.strip.downcase),
+  lock_file: lock_file,
+  interval_ms: Integer(ENV.fetch("LITEBUCKET_REPLICATE_INTERVAL_MS", "1000")),
+  checkpoint_pages: Integer(ENV.fetch("LITEBUCKET_CHECKPOINT_PAGES", "1000")),
+  compact_every: Integer(ENV.fetch("LITEBUCKET_COMPACT_EVERY", "64")),
+  retain_txids: Integer(ENV.fetch("LITEBUCKET_RETAIN_TXIDS", "32")),
+  retain_hours: Integer(ENV.fetch("LITEBUCKET_RETAIN_HOURS", "168")),
+  auto_restore: !%w[0 false no].include?(ENV.fetch("LITEBUCKET_AUTO_RESTORE", "1").to_s.strip.downcase),
+  once: %w[1 true yes].include?(ENV["LITEBUCKET_REPLICATE_ONCE"].to_s.strip.downcase)
+}
+
+bucket = ENV["LITEBUCKET_BUCKET"] || ENV["AWS_BUCKET"] || ENV["S3_BUCKET"] ||
+         ENV["LITESTREAM_REPLICA_BUCKET"] || ENV["FILESYSTEM_BUCKET"]
+puts "[litebucket-replicate] starting v#{LiteBucket::VERSION} bucket=#{bucket} primary=#{primary_prefix} tenants=#{tenants_prefix} lock=#{lock_file}"
+
+handle = LiteBucket.start_replicator(**opts)
+stop_requested = false
+%w[TERM INT].each do |sig|
+  Signal.trap(sig) { stop_requested = true }
+end
+
+last_log_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+started_at = last_log_at
+last_syncs = -1
+logged_waiting = false
+logged_acquired = false
+
+begin
+  until stop_requested || handle.finished?
+    st = handle.status
+    if st
+      now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      if st["waiting_for_lock"]
+        if !logged_waiting && (now - started_at) >= 0.15
+          puts "[litebucket-replicate] waiting for previous container to release #{lock_file}"
+          logged_waiting = true
+        end
+      elsif !logged_acquired
+        puts "[litebucket-replicate] acquired #{lock_file}; streaming WAL frames"
+        logged_acquired = true
+      end
+
+      if st["total_syncs"] != last_syncs && (now - last_log_at) >= 10.0
+        puts "[litebucket-replicate] status #{JSON.generate(st)}"
+        last_syncs = st["total_syncs"]
+        last_log_at = now
+      end
+    end
+    sleep(0.05)
+  end
+ensure
+  final = handle.stop!
+  puts "[litebucket-replicate] drained & stopped #{JSON.generate(final)}" if final
+end

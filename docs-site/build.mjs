@@ -17,8 +17,8 @@ import { createHighlighter } from 'shiki';
 const here = dirname(fileURLToPath(import.meta.url));
 
 const SITE = 'https://litebucket.dev';
-const VERSION = '0.2.17'; // laravel-litebucket
-const CLI_VERSION = '0.1.10'; // litebucket
+const VERSION = '0.2.18'; // laravel-litebucket
+const CLI_VERSION = '0.1.11'; // litebucket
 const LINKS = {
   demo: 'https://demo.litebucket.dev',
   github: 'https://github.com/cole-robertson/litebucket',
@@ -194,6 +194,7 @@ ${h3('customize', 'Customize fluently')}
 <p>Prefer code over env vars? <code>.with_litebucket_using</code> hands you a <code>LiteBucketBuilder</code>. It starts from the environment, so anything you don't set keeps its env value or default.</p>
 ${code(SNIP_USING, 'rust', 'src/main.rs')}
 ${table(['Builder method', 'Default', 'What it controls'], [
+  ['<code>mode(StorageMode)</code>', '<code>Auto</code>', '<code>Auto</code> (ephemeral cloud → Cloud VFS, persistent VPS → in-process Disk WAL replicator), <code>Disk</code>, or <code>Cloud</code>. Env: <code>LITEBUCKET_MODE</code>.'],
   ['<code>sync_mode(SyncMode)</code>', '<code>Batched</code>', '<a href="#writes">Batched or Strict</a> commits. Env: <code>LITEBUCKET_SYNC_MODE</code>.'],
   ['<code>write_lease(bool)</code>', '<code>true</code>', 'Fenced single-writer lease in <code>write_lock.json</code>. Env: <code>LITEBUCKET_WRITE_LEASE</code>.'],
   ['<code>disk_cache_mb(usize)</code>', '<code>64</code>', 'L2 NVMe page cache budget; <code>0</code> disables. Env: <code>LITEBUCKET_DISK_CACHE_MB</code>.'],
@@ -210,11 +211,11 @@ ${h3('connect-a-bucket', 'Connect a bucket')}
 ${code(SNIP_ENV_QUICK, 'dotenv', '.env')}
 <p>LiteBucket reads S3 settings from the first non-empty variable in each row, so Laravel Cloud Object Storage, Cloudflare R2 and AWS S3 work without renaming anything:</p>
 ${table(['Setting', 'Looked up in order', 'Fallback'], [
-  ['Endpoint', '<code>LITEBUCKET_ENDPOINT</code>, <code>S3_ENDPOINT</code>, <code>LITESTREAM_ENDPOINT</code>, <code>FILESYSTEM_ENDPOINT</code>, <code>FILESYSTEM_URL</code>, <code>AWS_ENDPOINT</code>, <code>AWS_ENDPOINT_URL_S3</code>, <code>AWS_ENDPOINT_URL</code>, <code>AWS_URL</code>', 'required'],
+  ['Endpoint', '<code>AWS_ENDPOINT_URL</code>, <code>LITEBUCKET_ENDPOINT</code>, <code>S3_ENDPOINT</code>, <code>LITESTREAM_ENDPOINT</code>, <code>FILESYSTEM_ENDPOINT</code>', '<code>https://s3.&lt;region&gt;.amazonaws.com</code> (optional for AWS S3)'],
   ['Bucket', '<code>LITEBUCKET_BUCKET</code>, <code>S3_BUCKET</code>, <code>LITESTREAM_BUCKET</code>, <code>FILESYSTEM_BUCKET</code>, <code>AWS_BUCKET</code>', 'required'],
-  ['Region', '<code>LITEBUCKET_REGION</code>, <code>S3_REGION</code>, <code>FILESYSTEM_REGION</code>, <code>AWS_DEFAULT_REGION</code>, <code>AWS_REGION</code>', '<code>auto</code> for R2 and Laravel Cloud, else <code>us-east-1</code>'],
-  ['Access key', '<code>LITEBUCKET_ACCESS_KEY_ID</code>, <code>S3_ACCESS_KEY_ID</code>, <code>LITESTREAM_ACCESS_KEY_ID</code>, <code>FILESYSTEM_ACCESS_KEY_ID</code>, <code>AWS_ACCESS_KEY_ID</code>', 'required'],
-  ['Secret key', '<code>LITEBUCKET_SECRET_ACCESS_KEY</code>, <code>S3_SECRET_ACCESS_KEY</code>, <code>LITESTREAM_SECRET_ACCESS_KEY</code>, <code>FILESYSTEM_SECRET_ACCESS_KEY</code>, <code>AWS_SECRET_ACCESS_KEY</code>', 'required'],
+  ['Region', '<code>AWS_REGION</code>, <code>LITEBUCKET_REGION</code>, <code>S3_REGION</code>, <code>FILESYSTEM_REGION</code>, <code>AWS_DEFAULT_REGION</code>', '<code>us-east-1</code> (or <code>auto</code> on R2)'],
+  ['Access key', '<code>AWS_ACCESS_KEY_ID</code>, <code>LITEBUCKET_ACCESS_KEY_ID</code>, <code>S3_ACCESS_KEY_ID</code>, <code>LITESTREAM_ACCESS_KEY_ID</code>, <code>FILESYSTEM_ACCESS_KEY_ID</code>', 'required'],
+  ['Secret key', '<code>AWS_SECRET_ACCESS_KEY</code>, <code>LITEBUCKET_SECRET_ACCESS_KEY</code>, <code>S3_SECRET_ACCESS_KEY</code>, <code>LITESTREAM_SECRET_ACCESS_KEY</code>, <code>FILESYSTEM_SECRET_ACCESS_KEY</code>', 'required'],
   ['Path-style', '<code>LITEBUCKET_FORCE_PATH_STYLE</code>, <code>S3_FORCE_PATH_STYLE</code>, <code>FILESYSTEM_USE_PATH_STYLE_ENDPOINT</code>, <code>AWS_USE_PATH_STYLE_ENDPOINT</code>', 'on, except for <code>*.amazonaws.com</code>'],
 ])}
 <p>Then prove your bucket supports everything LiteBucket relies on: create-only writes, compare-and-swap, and range reads.</p>
@@ -529,7 +530,7 @@ section('cli', 'CLI & Artisan', 'Operations', 'Operate it from <em>anywhere</em>
 ${h3('cli-commands', 'The <code>litebucket</code> CLI')}
 ${code(`cargo install litebucket`, 'bash')}
 ${table(['Command', 'What it does'], [
-  ['<code>litebucket replicate --db app.sqlite3 --exec "./app"</code>', 'Litestream-parity WAL replicator &amp; process supervisor: auto-restores on empty disk, persistent SQLite read-mark, O(delta) tail-seek, lossless controlled TRUNCATE checkpoints, periodic compaction/PITR GC, <code>--lock-file</code> Kamal flock handoff, <code>SIGTERM</code> zero-RPO final WAL drain, and combined <code>--db</code> + 8-worker parallel <code>--tenants-dir</code> (also exposed in the Ruby gem as <code>LiteBucket.replicate</code> / <code>bin/rails litebucket:replicate</code>).'],
+  ['<code>litebucket replicate [storage_dir]</code>', 'Zero-config WAL replicator &amp; supervisor (auto-discovers <code>production.sqlite3</code>, <code>tenants/</code>, and <code>litebucket.lock</code> with 1s sync + 7-day PITR retention + immutable L1/L2 rollups + <code>SIGTERM</code> zero-RPO final WAL drain). Ships directly in the Ruby gem as <code>bundle exec litebucket-replicate</code>.'],
   ['<code>litebucket doctor</code>', 'Proves the bucket enforces <code>If-None-Match: *</code> and <code>If-Match</code>, serves Range reads, and reports round-trip times.'],
   ['<code>litebucket push [--prefix p] [--force] app.sqlite3</code>', 'Uploads an existing SQLite file as a LiteBucket database.'],
   ['<code>litebucket pull [--prefix p] [--txid N | --at ts] -o out.sqlite3</code>', 'Downloads a consistent copy, optionally from the past.'],

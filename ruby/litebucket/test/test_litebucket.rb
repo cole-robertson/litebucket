@@ -547,4 +547,29 @@ class LiteBucketTest < Minitest::Test
       LiteBucket.define_singleton_method(:effective_txid, orig_eff)
     end
   end
+
+  def test_storage_mode_auto_override_and_exe_present
+    saved = %w[LITEBUCKET_MODE LITEBUCKET_BUCKET FLY_APP_NAME].to_h { |k| [k, ENV[k]] }
+    begin
+      %w[LITEBUCKET_MODE FLY_APP_NAME].each { |k| ENV.delete(k) }
+      assert_equal :disk, LiteBucket.storage_mode
+
+      ENV["FLY_APP_NAME"] = "my-fly-app"
+      assert_equal :cloud, LiteBucket.storage_mode
+
+      ENV["LITEBUCKET_MODE"] = "disk"
+      assert_equal :disk, LiteBucket.storage_mode
+      ENV["LITEBUCKET_BUCKET"] = "test-bucket"
+      assert_equal "storage/production.sqlite3", LiteBucket.database_uri_from_env("app/primary")
+
+      ENV["LITEBUCKET_MODE"] = "cloud"
+      assert_equal :cloud, LiteBucket.storage_mode
+      assert_includes LiteBucket.database_uri_from_env("app/primary"), "vfs=litebucket"
+
+      exe = File.expand_path("../exe/litebucket-replicate", __dir__)
+      assert File.executable?(exe), "exe/litebucket-replicate must be executable"
+    ensure
+      saved.each { |k, v| v.nil? ? ENV.delete(k) : ENV[k] = v }
+    end
+  end
 end

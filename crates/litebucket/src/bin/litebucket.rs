@@ -18,71 +18,61 @@ use std::process::{ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 use litebucket_cas::{BlockingS3Client, FencedLease, LeaseSnapshot, LeaseState, S3Client, S3Config, S3Error};
-use litebucket_handoff::litestream::{LitestreamDbSpec, LitestreamPaths, terminate_gracefully};
+use litebucket_handoff::litestream::terminate_gracefully;
 use litebucket_vfs::{
-    EncryptionKey, ReplicateDbTarget, ReplicatePoolConfig, S3SqliteDb, S3VfsOptions, SyncMode,
-    VfsError, VolumeLock, WalReplicatorConfig, WalReplicatorPool, clone_sqlite_prefix,
-    inspect_prefix_with_store, list_ltx_history, parse_pitr_timestamp, poll_cdc_events_with_store,
-    pull_sqlite_file, pull_sqlite_file_with_store_opts, push_sqlite_file, read_redact_sql,
-    rekey_prefix_with_store, resolve_txid_at_timestamp, restore_in_place_with_store,
-    shred_prefix_with_store,
+    EncryptionKey, ReplicateDbTarget, ReplicatePoolConfig, S3SqliteDb, S3VfsOptions, StorageMode,
+    SyncMode, VfsError, VolumeLock, WalReplicatorConfig, WalReplicatorPool, clone_sqlite_prefix,
+    detect_ephemeral_cloud, inspect_prefix_with_store, list_ltx_history, parse_pitr_timestamp,
+    poll_cdc_events_with_store, pull_sqlite_file, pull_sqlite_file_with_store_opts,
+    push_sqlite_file, read_redact_sql, rekey_prefix_with_store, resolve_txid_at_timestamp,
+    restore_in_place_with_store, shred_prefix_with_store,
 };
 use std::sync::Arc;
 use tokio::process::{Child, Command};
 use tracing::{error, info, warn};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Engine {
-    Litestream,
-    Vfs,
-}
-
 fn print_usage() {
     eprintln!(
-        r#"litebucket — Zero-Proxy SQLite Launcher & Ops CLI for Ephemeral Clouds
+        r#"litebucket {} — Durable SQLite on S3 & Cloudflare R2 (Disk or Cloud, Automatically)
 
 USAGE:
-  litebucket run     [--engine litestream|vfs] [--no-lease] -- <app_cmd...>
-  litebucket init    [--write]
+  litebucket replicate [storage_dir] [--db <path>[=<prefix>]]... [--tenants-dir <dir>] [--lock-file <path>] [-- <cmd...>]
+  litebucket run       [--mode auto|disk|cloud] [--storage-dir <dir>] [--no-lease] -- <cmd...>
+  litebucket init      [--write]
   litebucket doctor
-  litebucket bench   [--prefix <prefix>]
-  litebucket verify  [--prefix <prefix>]
-  litebucket compact [--prefix <prefix>] [--retain <txids>] [--retain-hours <H>]
-  litebucket history [--prefix <prefix>] [--limit <N>]
-  litebucket pitr    (--txid <N> | --at <ISO8601|-5m>) [--prefix <prefix>] [--sql "<query>"]
-  litebucket restore (--txid <N> | --at <ISO8601|-5m>) [--prefix <prefix>]
-  litebucket clone   --from <src_prefix> --to <dst_prefix> [--txid <N> | --at <ts>] [--redact <file.sql>] [--force]
-  litebucket tail    [--prefix <prefix>] [--since-txid <N>] [--poll-ms <ms>] [--once] [--webhook <url>]
-  litebucket forward --listen <addr> --upstream <local_url> [--prefix <prefix>] [--advertise <peer_url>]
-  litebucket push          [--prefix <prefix>] [--force] <local.sqlite3>
-  litebucket pull          [--prefix <prefix>] [--txid <N> | --at <ISO8601|-5m>] -o <out.sqlite3>
-  litebucket inspect       [--prefix <prefix>]
-  litebucket rekey         [--prefix <prefix>]  (rotates LITEBUCKET_PREVIOUS_ENCRYPTION_KEY -> LITEBUCKET_ENCRYPTION_KEY)
-  litebucket sql           [--prefix <prefix>] [--txid <N> | --at <ts>] [--rw] "<SQL>"
-  litebucket sync-local    [--prefix <prefix>] -o <replica.sqlite3> [--interval-ms <ms>] [--once]
-  litebucket replicate     [--db <path>[=<prefix>]]... [--prefix <p>] [--tenants-dir <dir> [--prefix-root tenants] [--per-tenant-key]] [--lock-file <path>] [--interval-ms 100] [--compact-every 64] [--retain 32] [--retain-hours <H>] [--checkpoint-pages 1000] [--once] [--exec "<cmd>" | -- <cmd...>]
-  litebucket shred         --prefix <prefix> --yes  (permanently deletes all objects for GDPR / tenant offboarding)
-  litebucket serve-metrics --listen <addr> [--prefix <prefix>]
+  litebucket inspect   [--prefix <prefix>]
+  litebucket verify    [--prefix <prefix>]
+  litebucket history   [--prefix <prefix>] [--limit <N>]
+  litebucket pull      [--prefix <prefix>] [--txid <N> | --at <ISO8601|-5m>] -o <out.sqlite3>
+  litebucket push      [--prefix <prefix>] [--force] <local.sqlite3>
+  litebucket pitr      (--txid <N> | --at <ISO8601|-5m>) [--prefix <prefix>] [--sql "<query>"]
+  litebucket restore   (--txid <N> | --at <ISO8601|-5m>) [--prefix <prefix>]
+  litebucket clone     --from <src_prefix> --to <dst_prefix> [--txid <N> | --at <ts>] [--redact <file.sql>] [--force]
+  litebucket compact   [--prefix <prefix>] [--retain <txids>] [--retain-hours <H>]
+  litebucket sql       [--prefix <prefix>] [--txid <N> | --at <ts>] [--rw] "<SQL>"
+  litebucket rekey     [--prefix <prefix>]
+  litebucket shred     --prefix <prefix> --yes
+  litebucket sync-local [--prefix <prefix>] -o <replica.sqlite3> [--interval-ms <ms>] [--once]
+  litebucket tail      [--prefix <prefix>] [--since-txid <N>] [--poll-ms <ms>] [--once] [--webhook <url>]
+  litebucket forward   --listen <addr> --upstream <local_url> [--prefix <prefix>] [--advertise <peer_url>]
+  litebucket bench     [--prefix <prefix>]
+  litebucket serve-metrics [--listen <addr>] [--prefix <prefix>]
   litebucket watch-compact [--prefix <prefix>] [--interval-s <sec>] [--min-lag <N>] [--retain <N>] [--retain-hours <H>] [--once]
 
-ENVIRONMENT:
-  S3_ENDPOINT, S3_BUCKET, S3_REGION, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY (or AWS_*)
-  S3_PREFIX / LITEBUCKET_PREFIX         Database prefix (default: "app/db")
-  LITEBUCKET_ENCRYPTION_KEY             Optional 32-byte AES-256-GCM key (64-char hex, base64, or pass:<secret>)
-  LITEBUCKET_RETAIN_HOURS               Time-based PITR retention window in hours (e.g. 168 = 7 days)
-  LITEBUCKET_ADVERTISE_ADDR             Private LAN URL for multi-replica automatic write forwarding
-  LEASE_KEY                            R2/S3 fenced lease object key (default: "app/lease.json")
-  LEASE_TTL_MS                         Lease TTL in milliseconds (default: 2500)
-  DB_PATH / DB_PATHS                   Local SQLite path(s) for engine=litestream
-  MIGRATE_CMD                          Optional shell command run once after acquiring lease
-  WORKER_CMD                           Optional background worker command supervised under lease
-  LITESTREAM_BIN                       Path to litestream binary (engine=litestream)
-  S3LTX_SYNC_MODE                      "batched" (sub-ms local commits) or "strict" (RPO=0 per commit)
-  S3LTX_FLUSH_INTERVAL_MS              Background flush interval in batched mode (default: 100)
-  S3LTX_DISK_CACHE_MB                  L2 ephemeral-SSD cache size in MB (default: 128 in vfs engine)
-  S3LTX_COMPACT_EVERY                  Auto-compact every N S3 txids (default: 64 in vfs engine)
-  S3LTX_RETAIN_TXIDS                   PITR retention window during GC (default: 32)
-"#
+ENVIRONMENT (3 required):
+  LITEBUCKET_BUCKET          S3/R2 bucket name (also reads AWS_BUCKET, LITESTREAM_REPLICA_BUCKET)
+  AWS_ACCESS_KEY_ID          S3/R2 access key (also reads LITESTREAM_ACCESS_KEY_ID)
+  AWS_SECRET_ACCESS_KEY      S3/R2 secret key (also reads LITESTREAM_SECRET_ACCESS_KEY)
+
+OPTIONAL:
+  AWS_ENDPOINT_URL           Custom S3 endpoint (R2/MinIO; omitted for standard AWS S3)
+  AWS_REGION                 AWS region (default: us-east-1; auto for R2)
+  LITEBUCKET_MODE            auto (default: disk on VPS, cloud on ephemeral platforms), disk, or cloud
+  LITEBUCKET_ENCRYPTION_KEY  32-byte AES-256-GCM key (64-char hex, base64, or pass:<secret>)
+  LITEBUCKET_RETAIN_HOURS    Wall-clock PITR retention window in hours (default: 168 = 7 days)
+  LITEBUCKET_PREFIX          Default S3 prefix (default: "app/db")
+"#,
+        env!("CARGO_PKG_VERSION")
     );
 }
 
@@ -99,6 +89,10 @@ async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
         print_usage();
+        return ExitCode::SUCCESS;
+    }
+    if matches!(args[0].as_str(), "-V" | "--version" | "version") {
+        println!("litebucket {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
 
@@ -170,33 +164,28 @@ fn cmd_init(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sy
     };
 
     let mut written_files: Vec<String> = Vec::new();
-    let env_template = r#"# Ephemeral SQLite R2/S3 Configuration
-S3_ENDPOINT=https://<ACCOUNT_ID>.r2.cloudflarestorage.com
-S3_BUCKET=my-app-sqlite
-S3_REGION=auto
-S3_ACCESS_KEY_ID=<R2_ACCESS_KEY_ID>
-S3_SECRET_ACCESS_KEY=<R2_SECRET_ACCESS_KEY>
-S3_PREFIX=prod/main
-LITEBUCKET_ENGINE=vfs
-S3LTX_SYNC_MODE=batched
-S3LTX_FLUSH_INTERVAL_MS=100
-S3LTX_DISK_CACHE_MB=128
-S3LTX_COMPACT_EVERY=64
-S3LTX_RETAIN_TXIDS=32
+    let env_template = r#"# LiteBucket S3 / Cloudflare R2 Configuration (3 required vars for AWS S3)
+LITEBUCKET_BUCKET=my-app-sqlite
+AWS_ACCESS_KEY_ID=<ACCESS_KEY_ID>
+AWS_SECRET_ACCESS_KEY=<SECRET_ACCESS_KEY>
+# Optional: custom endpoint for Cloudflare R2 / MinIO (omit for standard AWS S3)
+# AWS_ENDPOINT_URL=https://<ACCOUNT_ID>.r2.cloudflarestorage.com
+# Optional: client-side AES-256-GCM encryption (64-char hex, base64, or pass:<secret>)
+# LITEBUCKET_ENCRYPTION_KEY=
 "#;
 
     let next_steps: Vec<&str> = match stack {
         "rails" => vec![
-            "Option A (Zero Rails code changes, multi-DB Litestream): copy litebucket + litestream in Dockerfile and set ENTRYPOINT [\"/usr/local/bin/litebucket\", \"run\", \"--engine\", \"litestream\", \"--\", \"/rails/bin/docker-entrypoint\"].",
-            "Option B (Zero Litestream, zero local .sqlite3 files): add `gem \"litebucket\"` (or keep config/initializers/litebucket.rb) and point production database in config/database.yml to `file:myapp/primary?vfs=litebucket&sync=batched`.",
-            "In Kamal config/deploy.yml: remove `volumes:` and add S3_* env vars + secrets.",
-            "Run `litebucket doctor` to verify R2 CAS + Range support.",
+            "Add `gem \"litebucket\", require: false` to Gemfile (or `gem \"litebucket\"` for ephemeral cloud VFS mode).",
+            "On a Kamal VPS / persistent disk: add a `replicator:` role with `cmd: bundle exec litebucket-replicate` and set the 3 S3 env vars.",
+            "On ephemeral cloud (no persistent volume): set `LITEBUCKET_MODE=cloud` (auto-detected on Fly/Laravel Cloud/Cloud Run) and point database.yml to `file:app/primary?vfs=litebucket`.",
+            "Run `litebucket doctor` to verify S3/R2 conditional-write & Range support.",
         ],
         "laravel-rust" => vec![
-            "Add `laravel-rust-litebucket` to Cargo.toml.",
-            "Add `.with_providers(|p| p.add(laravel_rust_litebucket::LiteBucketServiceProvider))` to Application::configure().",
-            "Set S3_* env vars + LITEBUCKET_ENGINE=vfs + MIGRATE_CMD=\"./app migrate --force\" (leave Laravel Cloud pre-deploy migrate hook empty).",
-            "Start command: `litebucket run -- ./app serve` (zero HTTP proxy!).",
+            "Add `laravel-litebucket` to Cargo.toml.",
+            "Add `.with_litebucket()` to `laravel::Application::configure()` (auto-selects local disk + background WAL sync on a VPS, or S3 VFS on ephemeral clouds like Laravel Cloud).",
+            "Set `LITEBUCKET_BUCKET`, `AWS_ACCESS_KEY_ID`, and `AWS_SECRET_ACCESS_KEY`.",
+            "Run `litebucket doctor` to verify S3/R2 conditional-write & Range support.",
         ],
         _ => vec![
             "Wrap your start command with `litebucket run -- <your app>` (zero HTTP proxy!).",
@@ -407,19 +396,16 @@ async fn cmd_verify(args: &[String]) -> Result<u8, Box<dyn std::error::Error + S
 
 async fn cmd_compact(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     let s3_cfg = S3Config::from_env()?;
-    let prefix = flag_val(args, "--prefix")
-        .or_else(|| std::env::var("S3_PREFIX").ok())
-        .unwrap_or_else(|| "app/db".into());
+    let prefix = default_prefix(args);
     let retain: u64 = flag_val(args, "--retain")
-        .or_else(|| std::env::var("S3LTX_RETAIN_TXIDS").ok())
+        .or_else(|| std::env::var("LITEBUCKET_RETAIN_TXIDS").ok())
         .and_then(|s| s.parse().ok())
         .unwrap_or(32);
 
     let retain_hours: u64 = flag_val(args, "--retain-hours")
         .or_else(|| std::env::var("LITEBUCKET_RETAIN_HOURS").ok())
-        .or_else(|| std::env::var("S3LTX_RETAIN_HOURS").ok())
         .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
+        .unwrap_or(168);
 
     let report = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
         let mut opts = S3VfsOptions::new(&prefix);
@@ -925,67 +911,9 @@ fn sqlite_path_from_database_url(url: &str) -> Option<PathBuf> {
     Some(PathBuf::from(path_part))
 }
 
-fn resolve_litestream_dbs(work_dir: &std::path::Path, prefix: &str) -> Vec<LitestreamDbSpec> {
-    let base_prefix = prefix.trim_end_matches('/');
-    // 1. Multi-DB `DB_PATHS=/rails/storage/production.sqlite3,/rails/storage/production_queue.sqlite3`
-    if let Ok(paths_csv) = std::env::var("DB_PATHS") {
-        let mut specs = Vec::new();
-        for (idx, raw) in paths_csv.split(',').map(str::trim).filter(|s| !s.is_empty()).enumerate() {
-            let p = PathBuf::from(raw);
-            let stem = p
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("db");
-            let rep_prefix = if idx == 0 {
-                base_prefix.to_string()
-            } else {
-                format!("{base_prefix}/{stem}")
-            };
-            specs.push(LitestreamDbSpec {
-                db_path: p,
-                replica_prefix: rep_prefix,
-            });
-        }
-        if !specs.is_empty() {
-            return specs;
-        }
-    }
-    // 2. Single explicit `DB_PATH` (e.g. `/rails/storage/production.sqlite3`)
-    if let Ok(p) = std::env::var("DB_PATH") {
-        let trimmed = p.trim();
-        if !trimmed.is_empty() {
-            return vec![LitestreamDbSpec {
-                db_path: PathBuf::from(trimmed),
-                replica_prefix: base_prefix.to_string(),
-            }];
-        }
-    }
-    // 3. Auto-detect local SQLite file path from `DATABASE_URL` (e.g. `laravel-rust-react-kit`)
-    if let Ok(url) = std::env::var("DATABASE_URL")
-        && let Some(p) = sqlite_path_from_database_url(&url)
-    {
-        return vec![LitestreamDbSpec {
-            db_path: p,
-            replica_prefix: base_prefix.to_string(),
-        }];
-    }
-    // 4. Default work_dir/app.sqlite
-    vec![LitestreamDbSpec {
-        db_path: work_dir.join("app.sqlite"),
-        replica_prefix: base_prefix.to_string(),
-    }]
-}
-
 async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
-    let mut engine_opt: Option<Engine> = std::env::var("LITEBUCKET_ENGINE")
-        .ok()
-        .map(|s| {
-            if s.eq_ignore_ascii_case("litestream") {
-                Engine::Litestream
-            } else {
-                Engine::Vfs
-            }
-        });
+    let mut mode_opt: Option<StorageMode> = None;
+    let mut storage_dir_opt: Option<PathBuf> = None;
     let mut use_lease = std::env::var("LITEBUCKET_LEASE")
         .ok()
         .map(|v| v != "0" && v != "false")
@@ -999,13 +927,14 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
                 cmd_args = args[i + 1..].to_vec();
                 break;
             }
-            "--engine" => {
-                let v = args.get(i + 1).ok_or("--engine requires litestream|vfs")?;
-                engine_opt = Some(if v.eq_ignore_ascii_case("litestream") {
-                    Engine::Litestream
-                } else {
-                    Engine::Vfs
-                });
+            "--mode" => {
+                let v = args.get(i + 1).ok_or("--mode requires auto|disk|cloud")?;
+                mode_opt = Some(StorageMode::parse(v));
+                i += 2;
+            }
+            "--storage-dir" => {
+                let v = args.get(i + 1).ok_or("--storage-dir requires a path")?;
+                storage_dir_opt = Some(PathBuf::from(v));
                 i += 2;
             }
             "--no-lease" => {
@@ -1020,47 +949,53 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
     }
 
     if cmd_args.is_empty() {
-        if let Ok(app_cmd) = std::env::var("APP_CMD") {
-            cmd_args = vec!["sh".into(), "-c".into(), app_cmd];
-        } else {
-            return Err("no app command supplied (use: litebucket run -- <cmd...>)".into());
-        }
+        return Err("no app command supplied (use: litebucket run -- <cmd...>)".into());
     }
 
-    let engine = engine_opt.unwrap_or_else(|| {
-        if std::env::var("LITESTREAM_BIN").is_ok() {
-            Engine::Litestream
-        } else {
-            Engine::Vfs
-        }
-    });
+    let configured_mode = mode_opt.unwrap_or_else(StorageMode::from_env);
+    let resolved_mode = configured_mode.resolve();
+    info!(
+        configured_mode = configured_mode.as_str(),
+        resolved_mode = resolved_mode.as_str(),
+        cloud_marker = detect_ephemeral_cloud().unwrap_or("none"),
+        "litebucket run resolved storage mode"
+    );
 
+    // Local persistent disk mode: delegate directly to native WAL replication + app supervision
+    // (zero external Litestream binary, zero VFS overhead, automatic flock & SIGTERM drain!).
+    if resolved_mode == StorageMode::Disk {
+        let mut rep_args: Vec<String> = Vec::new();
+        if let Some(dir) = storage_dir_opt {
+            rep_args.push(dir.display().to_string());
+        } else if let Ok(url) = std::env::var("DATABASE_URL")
+            && let Some(p) = sqlite_path_from_database_url(&url)
+        {
+            rep_args.push("--db".into());
+            rep_args.push(p.display().to_string());
+        }
+        rep_args.push("--".into());
+        rep_args.extend(cmd_args);
+        return Box::pin(cmd_replicate(&rep_args)).await;
+    }
+
+    // Ephemeral / multi-pod Cloud VFS mode
     let node_id = std::env::var("NODE_ID")
         .unwrap_or_else(|_| format!("node-{}", &uuid::Uuid::new_v4().to_string()[..8]));
     let s3_cfg = S3Config::from_env()?;
     let s3 = S3Client::new(s3_cfg.clone())?;
     s3.ensure_bucket().await?;
 
-    let prefix = std::env::var("S3_PREFIX")
-        .or_else(|_| std::env::var("REPLICA_PREFIX"))
-        .unwrap_or_else(|_| "app/db".into());
-    let lease_key = std::env::var("LEASE_KEY").unwrap_or_else(|_| format!("{prefix}/lease.json"));
-    let lease_ttl_ms: i64 = std::env::var("LEASE_TTL_MS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(2500);
-    let acquire_timeout_ms: u64 = std::env::var("LEASE_ACQUIRE_TIMEOUT_MS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(25_000);
+    let prefix = default_prefix(&[]);
+    let lease_key = format!("{prefix}/lease.json");
+    let lease_ttl_ms: i64 = 2500;
+    let acquire_timeout_ms: u64 = 25_000;
     let migrate_cmd = std::env::var("MIGRATE_CMD").ok().filter(|s| !s.is_empty());
-    let worker_cmd = std::env::var("WORKER_CMD").ok().filter(|s| !s.is_empty());
 
     let lease = FencedLease::new(s3.clone(), lease_key.clone(), lease_ttl_ms);
     let mut active_lease: Option<LeaseSnapshot> = None;
     let mut took_over = false;
 
-    // 1. Acquire fenced R2/S3 lease BEFORE binding $PORT (rolling deploy waits cleanly while old primary drains!)
+    // 1. Acquire fenced S3/R2 lease BEFORE binding $PORT (rolling deploy waits cleanly while old primary drains!)
     if use_lease {
         let deadline = Instant::now() + Duration::from_millis(acquire_timeout_ms);
         let mut requested_yield = false;
@@ -1095,7 +1030,7 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
                             node = %node_id,
                             holder = %snap.record.holder_id,
                             epoch = snap.record.epoch,
-                            "requesting graceful yield from current primary (zero-proxy handoff)"
+                            "requesting graceful yield from current primary"
                         );
                         let _ = lease.request_yield(&snap, &node_id).await;
                         requested_yield = true;
@@ -1103,7 +1038,7 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
                 }
             }
             if Instant::now() >= deadline {
-                return Err("timed out waiting to acquire R2/S3 lease".into());
+                return Err("timed out waiting to acquire S3/R2 lease".into());
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -1111,70 +1046,25 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
             node = %node_id,
             epoch = active_lease.as_ref().map(|s| s.record.epoch).unwrap_or(0),
             took_over,
-            engine = ?engine,
-            "acquired R2/S3 fenced lease (zero-proxy direct mode)"
+            "acquired S3/R2 fenced lease (cloud VFS mode)"
         );
     }
 
-    // 2. Prepare storage backend (Litestream restore OR zero-disk s3ltx VFS)
-    let mut ls_opt: Option<LitestreamPaths> = None;
-    let mut replicate_child: Option<Child> = None;
+    // 2. Configure Cloud VFS child environment
+    let default_sync = if use_lease { "batched" } else { "strict" };
+    let sync_mode = std::env::var("LITEBUCKET_SYNC_MODE").unwrap_or_else(|_| default_sync.into());
     let mut child_envs: Vec<(String, String)> = vec![
         ("NODE_ID".into(), node_id.clone()),
-        ("SQLITE_ROLE".into(), "primary".into()),
-        ("S3_PREFIX".into(), prefix.clone()),
+        ("LITEBUCKET_MODE".into(), "cloud".into()),
+        ("LITEBUCKET_VFS".into(), "1".into()),
+        ("LITEBUCKET_PREFIX".into(), prefix.clone()),
+        ("LITEBUCKET_SYNC_MODE".into(), sync_mode),
     ];
-
-    match engine {
-        Engine::Litestream => {
-            let work_dir = PathBuf::from(
-                std::env::var("WORK_DIR")
-                    .unwrap_or_else(|_| format!("/tmp/ephemeral-run-{node_id}")),
-            );
-            let litestream_bin = PathBuf::from(
-                std::env::var("LITESTREAM_BIN").unwrap_or_else(|_| "litestream".into()),
-            );
-            let sync_interval =
-                std::env::var("SYNC_INTERVAL").unwrap_or_else(|_| "150ms".into());
-            let dbs = resolve_litestream_dbs(&work_dir, &prefix);
-            let ls = LitestreamPaths::with_dbs(litestream_bin, work_dir, dbs, sync_interval);
-            ls.write_config(&s3_cfg)?;
-            let _restored = ls.restore(took_over).await?;
-            let db_str = ls.db_path.display().to_string();
-            child_envs.push(("DB_PATH".into(), db_str.clone()));
-            if std::env::var("DATABASE_URL").is_err() {
-                child_envs.push(("DATABASE_URL".into(), format!("sqlite://{db_str}?mode=rwc")));
-            }
-            ls_opt = Some(ls);
-        }
-        Engine::Vfs => {
-            // Default to sub-ms batched write-back when protected by a single-writer lease AND
-            // running a single process. If `WORKER_CMD` is also set (two separate OS processes)
-            // or `--no-lease` (multi-replica), default to `strict` so processes never collide!
-            let default_sync = if use_lease && worker_cmd.is_none() {
-                "batched".to_string()
-            } else {
-                "strict".to_string()
-            };
-            let sync_mode = std::env::var("S3LTX_SYNC_MODE")
-                .or_else(|_| std::env::var("LITEBUCKET_SYNC_MODE"))
-                .unwrap_or(default_sync);
-            let compact_every = std::env::var("S3LTX_COMPACT_EVERY")
-                .or_else(|_| std::env::var("LITEBUCKET_COMPACT_EVERY"))
-                .unwrap_or_else(|_| "64".into());
-            let disk_cache_mb = std::env::var("S3LTX_DISK_CACHE_MB")
-                .unwrap_or_else(|_| "128".into());
-            child_envs.push(("LITEBUCKET_VFS".into(), "1".into()));
-            child_envs.push(("S3LTX_SYNC_MODE".into(), sync_mode));
-            child_envs.push(("S3LTX_COMPACT_EVERY".into(), compact_every));
-            child_envs.push(("S3LTX_DISK_CACHE_MB".into(), disk_cache_mb));
-            if std::env::var("DATABASE_URL").is_err() {
-                child_envs.push((
-                    "DATABASE_URL".into(),
-                    format!("sqlite://{prefix}?mode=rwc"),
-                ));
-            }
-        }
+    if std::env::var("DATABASE_URL").is_err() {
+        child_envs.push((
+            "DATABASE_URL".into(),
+            format!("sqlite://{prefix}?mode=rwc"),
+        ));
     }
 
     // 3. Run migrations once safely under lease BEFORE spawning web traffic
@@ -1193,20 +1083,7 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
         }
     }
 
-    // For Litestream engine: start `litestream replicate` BEFORE spawning the app so even
-    // entrypoint migrations (`./bin/rails db:prepare` or `kit migrate`) replicate in real time,
-    // without ever creating a bogus 0-byte file before SQLite initializes!
-    if let Some(ref ls) = ls_opt {
-        let rep = ls.spawn_replicate().await?;
-        replicate_child = Some(rep);
-        if ls.db_path.metadata().map(|m| m.len() > 0).unwrap_or(false)
-            && let Err(e) = ls.sync_wait(10).await
-        {
-            warn!(error = %e, "initial litestream sync -wait warning");
-        }
-    }
-
-    // 4. Spawn web app directly on $PORT (ZERO HTTP proxy in front of requests!)
+    // 4. Spawn app directly on $PORT (zero HTTP proxy in front of requests)
     let mut app_cmd = Command::new(&cmd_args[0]);
     if cmd_args.len() > 1 {
         app_cmd.args(&cmd_args[1..]);
@@ -1220,25 +1097,10 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
         .kill_on_drop(true);
     let mut app_child = app_cmd.spawn()?;
 
-    // Optional background worker supervised under the same lease
-    let mut worker_child: Option<Child> = if let Some(ref wcmd) = worker_cmd {
-        let mut wc = Command::new("sh");
-        wc.arg("-c").arg(wcmd);
-        for (k, v) in &child_envs {
-            wc.env(k, v);
-        }
-        wc.stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .kill_on_drop(true);
-        Some(wc.spawn()?)
-    } else {
-        None
-    };
-
     // 5. Supervise app + lease renewal + graceful drain + zombie self-fencing
     let renew_interval = Duration::from_millis((lease_ttl_ms as u64 / 4).max(150));
     let mut renew_tick = tokio::time::interval(renew_interval);
-    renew_tick.tick().await; // consume immediate first tick
+    renew_tick.tick().await;
 
     let mut exit_code: u8 = 0;
     let mut fenced_out = false;
@@ -1326,39 +1188,20 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
         }
     }
 
-    // 6. Teardown: hard SIGKILL if fenced, graceful drain + final flush + lease release otherwise!
+    // 6. Teardown
     if fenced_out {
-        if let Some(mut w) = worker_child.take() {
-            let _ = w.kill().await;
-            let _ = w.wait().await;
-        }
         let _ = app_child.kill().await;
         let _ = app_child.wait().await;
-        if let Some(mut rep) = replicate_child.take() {
-            let _ = rep.kill().await;
-            let _ = rep.wait().await;
-        }
         return Ok(exit_code);
     }
 
-    if let Some(mut w) = worker_child.take() {
-        terminate_gracefully(&mut w, Duration::from_secs(4)).await;
-    }
     terminate_gracefully(&mut app_child, Duration::from_secs(6)).await;
-
-    let mut final_txid: Option<String> = None;
-    if let Some(ref ls) = ls_opt {
-        final_txid = ls.sync_wait(15).await.ok().flatten();
-    }
-    if let Some(mut rep) = replicate_child.take() {
-        terminate_gracefully(&mut rep, Duration::from_secs(5)).await;
-    }
 
     if let Some(snap) = active_lease.take() {
         let cur = lease.read().await.ok().flatten().unwrap_or(snap);
         if cur.record.holder_id == node_id {
-            let _ = lease.release(&cur, final_txid).await;
-            info!(node = %node_id, "released R2/S3 fenced lease cleanly");
+            let _ = lease.release(&cur, None).await;
+            info!(node = %node_id, "released S3/R2 fenced lease cleanly");
         }
     }
 
@@ -1388,7 +1231,6 @@ async fn cmd_rekey(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Se
     let s3_cfg = S3Config::from_env()?;
     let prefix = default_prefix(args);
     let new_raw = std::env::var("LITEBUCKET_ENCRYPTION_KEY")
-        .or_else(|_| std::env::var("S3LTX_ENCRYPTION_KEY"))
         .map_err(|_| "LITEBUCKET_ENCRYPTION_KEY must be set to the NEW target encryption key")?;
     let tenant_key_id = flag_val(args, "--tenant-key-id")
         .or_else(|| std::env::var("LITEBUCKET_TENANT_KEY_ID").ok())
@@ -1399,7 +1241,6 @@ async fn cmd_rekey(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Se
         None => base_new,
     };
     let prev_key = match std::env::var("LITEBUCKET_PREVIOUS_ENCRYPTION_KEY")
-        .or_else(|_| std::env::var("S3LTX_PREVIOUS_ENCRYPTION_KEY"))
         .ok()
         .filter(|s| !s.trim().is_empty())
     {
@@ -1684,16 +1525,16 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
     let s3_cfg = S3Config::from_env()?;
     let interval_ms: u64 = flag_val(flag_args, "--interval-ms")
         .and_then(|s| s.parse().ok())
-        .unwrap_or(100);
+        .unwrap_or(1000);
     let once = flag_args.iter().any(|a| a == "--once");
     let per_tenant_key = flag_args.iter().any(|a| a == "--per-tenant-key");
     let tenant_key_id = flag_val(flag_args, "--tenant-key-id")
         .or_else(|| std::env::var("LITEBUCKET_TENANT_KEY_ID").ok())
         .filter(|s| !s.trim().is_empty());
     let exec_cmd = flag_val(flag_args, "--exec");
-    let lock_file = flag_val(flag_args, "--lock-file").map(PathBuf::from);
-    let tenants_dir = flag_val(flag_args, "--tenants-dir").map(PathBuf::from);
-    let prefix_root = flag_val(flag_args, "--prefix-root")
+    let mut lock_file = flag_val(flag_args, "--lock-file").map(PathBuf::from);
+    let mut tenants_dir = flag_val(flag_args, "--tenants-dir").map(PathBuf::from);
+    let mut prefix_root = flag_val(flag_args, "--prefix-root")
         .unwrap_or_else(|| "tenants".into())
         .trim_matches('/')
         .to_string();
@@ -1709,30 +1550,68 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
         .and_then(|s| s.parse::<u64>().ok())
         .or_else(|| {
             std::env::var("LITEBUCKET_RETAIN_HOURS")
-                .or_else(|_| std::env::var("S3LTX_RETAIN_HOURS"))
                 .ok()
                 .and_then(|s| s.trim().parse::<u64>().ok())
         })
-        .unwrap_or(0);
+        .unwrap_or(168);
     rep_cfg.retain_duration_secs = retain_hours.saturating_mul(3600);
     if let Some(n) = flag_val(flag_args, "--checkpoint-pages").and_then(|s| s.parse::<usize>().ok())
     {
         rep_cfg.checkpoint_threshold_pages = n;
     }
 
-    // Parse repeatable `--db <path>[=<prefix>]` targets (falling back to $DB_PATH if no --tenants-dir).
+    // Parse repeatable `--db <path>[=<prefix>]` targets, or auto-discover a storage directory
+    // (`litebucket replicate /rails/storage` or default `/rails/storage` / `./storage`).
     let raw_dbs = flag_vals(flag_args, "--db");
     let mut dbs: Vec<ReplicateDbTarget> = Vec::new();
     let default_pfx = default_prefix(flag_args);
+    let positional_dir: Option<PathBuf> = flag_args
+        .first()
+        .filter(|a| !a.starts_with('-'))
+        .map(PathBuf::from);
+
     if raw_dbs.is_empty() && tenants_dir.is_none() {
-        let env_db = std::env::var("DB_PATH").map_err(|_| {
-            "usage: litebucket replicate [--db <path>[=<prefix>]]... [--prefix <p>] [--tenants-dir <dir> [--prefix-root tenants] [--per-tenant-key]] [--lock-file <path>] [--once] [--exec \"<cmd>\" | -- <cmd...>]"
-        })?;
-        dbs.push(ReplicateDbTarget {
-            path: PathBuf::from(env_db),
-            prefix: default_pfx.clone(),
-            tenant_key_id: tenant_key_id.clone(),
-        });
+        let storage_dir = positional_dir
+            .or_else(|| std::env::var("STORAGE_ROOT").ok().filter(|s| !s.trim().is_empty()).map(PathBuf::from))
+            .or_else(|| {
+                let rails = PathBuf::from("/rails/storage");
+                if rails.is_dir() {
+                    Some(rails)
+                } else {
+                    let local = PathBuf::from("storage");
+                    local.is_dir().then_some(local)
+                }
+            });
+        if let Some(dir) = storage_dir {
+            let pfx_root = std::env::var("LITEBUCKET_PREFIX_ROOT")
+                .unwrap_or_else(|_| "litebucket".into())
+                .trim_matches('/')
+                .to_string();
+            let primary_pfx = if pfx_root.is_empty() {
+                "production".to_string()
+            } else {
+                format!("{pfx_root}/production")
+            };
+            prefix_root = if pfx_root.is_empty() {
+                "tenants".to_string()
+            } else {
+                format!("{pfx_root}/tenants")
+            };
+            dbs.push(ReplicateDbTarget {
+                path: dir.join("production.sqlite3"),
+                prefix: primary_pfx,
+                tenant_key_id: tenant_key_id.clone(),
+            });
+            tenants_dir = Some(dir.join("tenants"));
+            if lock_file.is_none() {
+                lock_file = Some(dir.join("litebucket.lock"));
+            }
+        } else {
+            return Err(
+                "usage: litebucket replicate [storage_dir] [--db <path>[=<prefix>]]... [--tenants-dir <dir>] [--lock-file <path>] [-- <cmd...>]"
+                    .into(),
+            );
+        }
     } else {
         for spec in raw_dbs {
             let (path_str, pfx) = match spec.split_once('=') {

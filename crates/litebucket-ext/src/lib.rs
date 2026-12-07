@@ -441,7 +441,7 @@ fn default_ffi_prefix_root() -> String {
 }
 
 fn default_ffi_interval_ms() -> u64 {
-    100
+    1000
 }
 
 fn default_ffi_auto_restore() -> bool {
@@ -568,10 +568,9 @@ unsafe fn litebucket_replicate_start_inner(
     }
     let retain_hours = cfg.retain_hours.unwrap_or_else(|| {
         std::env::var("LITEBUCKET_RETAIN_HOURS")
-            .or_else(|_| std::env::var("S3LTX_RETAIN_HOURS"))
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(0)
+            .unwrap_or(168)
     });
     rep_cfg.retain_duration_secs = retain_hours.saturating_mul(3600);
 

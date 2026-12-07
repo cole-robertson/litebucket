@@ -41,3 +41,105 @@ pub use wal_replicator::{
     ReplicateDbTarget, ReplicatePoolConfig, ReplicatePoolSnapshot, VolumeLock, WalReplicator,
     WalReplicatorConfig, WalReplicatorPool, WalSyncReport, discover_tenant_dbs,
 };
+
+/// Unified storage mode for LiteBucket: automatically picks local persistent disk + background
+/// WAL streaming on single-server / VPS deployments, and S3 VFS + ephemeral L2 cache on ephemeral
+/// or multi-pod cloud platforms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StorageMode {
+    /// Detect automatically from the runtime environment (`Cloud` on ephemeral/multi-pod clouds,
+    /// `Disk` on persistent single-server hosts).
+    #[default]
+    Auto,
+    /// Local persistent SQLite file on disk with background incremental WAL replication to S3/R2.
+    Disk,
+    /// Ephemeral/multi-pod cloud VFS backed directly by S3/R2 with lazy 4 KB Range GETs & L2 cache.
+    Cloud,
+}
+
+/// Environment variables that indicate an ephemeral or horizontally scaled container platform
+/// where local disk is NOT shared/persistent across instances.
+const EPHEMERAL_CLOUD_ENV_MARKERS: &[&str] = &[
+    "LARAVEL_CLOUD",
+    "FLY_APP_NAME",
+    "K_SERVICE",
+    "RENDER",
+    "RAILWAY_ENVIRONMENT",
+    "ECS_CONTAINER_METADATA_URI",
+    "ECS_CONTAINER_METADATA_URI_V4",
+    "KUBERNETES_SERVICE_HOST",
+    "NOMAD_ALLOC_ID",
+    "VERCEL",
+];
+
+/// Return the first detected ephemeral cloud platform env marker (if any).
+pub fn detect_ephemeral_cloud() -> Option<&'static str> {
+    EPHEMERAL_CLOUD_ENV_MARKERS
+        .iter()
+        .copied()
+        .find(|name| {
+            std::env::var(name)
+                .ok()
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false)
+        })
+}
+
+impl StorageMode {
+    /// Parse `"auto"`, `"disk"`, or `"cloud"` (case-insensitive; defaults to [`StorageMode::Auto`]).
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "disk" | "local" | "replicate" => Self::Disk,
+            "cloud" | "vfs" | "ephemeral" => Self::Cloud,
+            _ => Self::Auto,
+        }
+    }
+
+    /// Read `LITEBUCKET_MODE` from environment (defaults to [`StorageMode::Auto`]).
+    pub fn from_env() -> Self {
+        std::env::var("LITEBUCKET_MODE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| Self::parse(&s))
+            .unwrap_or(Self::Auto)
+    }
+
+    /// Resolve `Auto` to a concrete [`StorageMode::Disk`] or [`StorageMode::Cloud`].
+    pub fn resolve(self) -> Self {
+        match self {
+            Self::Disk => Self::Disk,
+            Self::Cloud => Self::Cloud,
+            Self::Auto => {
+                if detect_ephemeral_cloud().is_some() {
+                    Self::Cloud
+                } else {
+                    Self::Disk
+                }
+            }
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Disk => "disk",
+            Self::Cloud => "cloud",
+        }
+    }
+}
+
+#[cfg(test)]
+mod storage_mode_tests {
+    use super::*;
+
+    #[test]
+    fn parses_storage_modes_cleanly() {
+        assert_eq!(StorageMode::parse("auto"), StorageMode::Auto);
+        assert_eq!(StorageMode::parse("disk"), StorageMode::Disk);
+        assert_eq!(StorageMode::parse("cloud"), StorageMode::Cloud);
+        assert_eq!(StorageMode::parse("VFS"), StorageMode::Cloud);
+        assert_eq!(StorageMode::parse("unknown"), StorageMode::Auto);
+        assert_eq!(StorageMode::Disk.resolve(), StorageMode::Disk);
+        assert_eq!(StorageMode::Cloud.resolve(), StorageMode::Cloud);
+    }
+}

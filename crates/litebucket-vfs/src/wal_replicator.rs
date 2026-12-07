@@ -97,13 +97,14 @@ impl Default for WalReplicatorConfig {
 
 impl WalReplicatorConfig {
     /// Production defaults for `litebucket replicate`: controlled checkpointing every 1,000 WAL
-    /// pages (~4 MB) and automatic snapshot compaction + GC every 64 synced transactions.
+    /// pages (~4 MB), automatic snapshot compaction + wall-clock L1/L2 rollup every 64 synced
+    /// transactions, and 7-day (`168h`) time-based PITR retention.
     pub fn production() -> Self {
         Self {
             checkpoint_threshold_pages: 1000,
             compact_every_txids: 64,
             retain_txids: 32,
-            retain_duration_secs: 0,
+            retain_duration_secs: 168 * 3_600,
             snapshot_chunk_pages: 0,
         }
     }

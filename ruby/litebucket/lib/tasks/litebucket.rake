@@ -50,7 +50,7 @@ namespace :litebucket do
     puts "Shredded #{deleted} object(s) under #{prefix.inspect}."
   end
 
-  desc "Stream local WAL SQLite DB(s) & tenants directory to S3/R2 (Litestream-parity Gear 1, no Rails boot)"
+  desc "Stream local WAL SQLite DB(s) & tenants directory to S3/R2 (no Rails boot)"
   task :replicate do
     require "json"
     require "litebucket"
@@ -85,7 +85,7 @@ namespace :litebucket do
       prefix_root: ENV.fetch("LITEBUCKET_TENANTS_PREFIX", "tenants"),
       per_tenant_key: %w[1 true yes].include?(ENV["LITEBUCKET_PER_TENANT_KEY"].to_s.downcase),
       lock_file: lock_file,
-      interval_ms: ENV.fetch("LITEBUCKET_REPLICATE_INTERVAL_MS", "100").to_i,
+      interval_ms: ENV.fetch("LITEBUCKET_REPLICATE_INTERVAL_MS", "1000").to_i,
       once: %w[1 true yes].include?(ENV["LITEBUCKET_REPLICATE_ONCE"].to_s.downcase)
     }
     opts[:checkpoint_pages] = ENV["LITEBUCKET_CHECKPOINT_PAGES"].to_i if ENV["LITEBUCKET_CHECKPOINT_PAGES"]

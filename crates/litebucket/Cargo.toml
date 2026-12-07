@@ -1,6 +1,6 @@
 [package]
 name = "litebucket"
-version = "0.1.10"
+version = "0.1.11"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -26,9 +26,9 @@ bytes.workspace = true
 chrono.workspace = true
 http.workspace = true
 libc = "0.2"
-litebucket-cas = { version = "0.1.6", path = "../litebucket-cas" }
+litebucket-cas = { version = "0.1.7", path = "../litebucket-cas" }
 litebucket-handoff = { version = "0.1.2", path = "../litebucket-handoff" }
-litebucket-vfs = { version = "0.1.16", path = "../litebucket-vfs" }
+litebucket-vfs = { version = "0.1.17", path = "../litebucket-vfs" }
 reqwest.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

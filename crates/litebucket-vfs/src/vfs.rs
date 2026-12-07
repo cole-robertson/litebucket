@@ -7978,7 +7978,6 @@ fn resolve_prefetch_mb(
         }
         if !trimmed.is_empty() {
             return std::env::var("LITEBUCKET_PREFETCH_MB")
-                .or_else(|_| std::env::var("S3LTX_PREFETCH_MB"))
                 .ok()
                 .and_then(|s| s.parse::<usize>().ok())
                 .or(vfs_defaults.prefetch_mb)
@@ -7986,7 +7985,6 @@ fn resolve_prefetch_mb(
         }
     }
     if let Some(mb) = std::env::var("LITEBUCKET_PREFETCH_MB")
-        .or_else(|_| std::env::var("S3LTX_PREFETCH_MB"))
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
     {
@@ -8010,7 +8008,6 @@ fn resolve_dynamic_knobs(
         .map(|s| SyncMode::parse(s))
         .or_else(|| {
             std::env::var("LITEBUCKET_SYNC_MODE")
-                .or_else(|_| std::env::var("S3LTX_SYNC_MODE"))
                 .ok()
                 .map(|s| SyncMode::parse(&s))
         })
@@ -8020,7 +8017,6 @@ fn resolve_dynamic_knobs(
         .and_then(|s| s.parse::<u64>().ok())
         .or_else(|| {
             std::env::var("LITEBUCKET_COMPACT_EVERY")
-                .or_else(|_| std::env::var("S3LTX_COMPACT_EVERY"))
                 .ok()
                 .and_then(|s| s.parse().ok())
         })
@@ -8030,7 +8026,6 @@ fn resolve_dynamic_knobs(
         .and_then(|s| s.parse::<u64>().ok())
         .or_else(|| {
             std::env::var("LITEBUCKET_RETAIN_TXIDS")
-                .or_else(|_| std::env::var("S3LTX_RETAIN_TXIDS"))
                 .ok()
                 .and_then(|s| s.parse().ok())
         })
@@ -8041,7 +8036,6 @@ fn resolve_dynamic_knobs(
         .and_then(|s| s.parse::<u64>().ok())
         .or_else(|| {
             std::env::var("LITEBUCKET_RETAIN_HOURS")
-                .or_else(|_| std::env::var("S3LTX_RETAIN_HOURS"))
                 .ok()
                 .and_then(|s| s.parse().ok())
         })
@@ -8052,7 +8046,6 @@ fn resolve_dynamic_knobs(
         .and_then(|s| s.parse::<u64>().ok())
         .or_else(|| {
             std::env::var("LITEBUCKET_REFRESH_MS")
-                .or_else(|_| std::env::var("S3LTX_REFRESH_MS"))
                 .ok()
                 .and_then(|s| s.parse().ok())
         })
@@ -8062,7 +8055,6 @@ fn resolve_dynamic_knobs(
         .and_then(|s| s.parse::<usize>().ok())
         .or_else(|| {
             std::env::var("LITEBUCKET_DISK_CACHE_MB")
-                .or_else(|_| std::env::var("S3LTX_DISK_CACHE_MB"))
                 .ok()
                 .and_then(|s| s.parse().ok())
         })
@@ -8186,7 +8178,6 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         .and_then(|s| s.parse::<usize>().ok())
         .or_else(|| {
             std::env::var("LITEBUCKET_CACHE_PAGES")
-                .or_else(|_| std::env::var("S3LTX_CACHE_PAGES"))
                 .ok()
                 .and_then(|s| s.parse().ok())
         })
@@ -8199,7 +8190,6 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         .and_then(|s| s.parse::<u64>().ok())
         .or_else(|| {
             std::env::var("LITEBUCKET_FLUSH_INTERVAL_MS")
-                .or_else(|_| std::env::var("S3LTX_FLUSH_INTERVAL_MS"))
                 .ok()
                 .and_then(|s| s.parse().ok())
         })
@@ -8209,7 +8199,6 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         .and_then(|s| s.parse::<usize>().ok())
         .or_else(|| {
             std::env::var("LITEBUCKET_FLUSH_MAX_PAGES")
-                .or_else(|_| std::env::var("S3LTX_FLUSH_MAX_PAGES"))
                 .ok()
                 .and_then(|s| s.parse().ok())
         })
@@ -8312,7 +8301,6 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         Some(PathBuf::from(d))
     } else {
         std::env::var("LITEBUCKET_DISK_CACHE_DIR")
-            .or_else(|_| std::env::var("S3LTX_DISK_CACHE_DIR"))
             .ok()
             .map(PathBuf::from)
     };
@@ -8321,7 +8309,6 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         .and_then(|s| s.parse::<usize>().ok())
         .or_else(|| {
             std::env::var("LITEBUCKET_READAHEAD_PAGES")
-                .or_else(|_| std::env::var("S3LTX_READAHEAD_PAGES"))
                 .ok()
                 .and_then(|s| s.parse().ok())
         })
@@ -9752,21 +9739,14 @@ mod tests {
     fn resolve_dynamic_knobs_precedence_uri_over_env_over_defaults() {
         const KEYS: &[&str] = &[
             "LITEBUCKET_SYNC_MODE",
-            "S3LTX_SYNC_MODE",
             "LITEBUCKET_COMPACT_EVERY",
-            "S3LTX_COMPACT_EVERY",
             "LITEBUCKET_RETAIN_TXIDS",
-            "S3LTX_RETAIN_TXIDS",
             "LITEBUCKET_RETAIN_HOURS",
-            "S3LTX_RETAIN_HOURS",
             "LITEBUCKET_REFRESH_MS",
-            "S3LTX_REFRESH_MS",
             "LITEBUCKET_DISK_CACHE_MB",
-            "S3LTX_DISK_CACHE_MB",
             "LITEBUCKET_DISK_CACHE_PERSISTENT",
             "LITEBUCKET_PREFETCH",
             "LITEBUCKET_PREFETCH_MB",
-            "S3LTX_PREFETCH_MB",
             "LITEBUCKET_WRITE_LEASE",
         ];
         struct EnvRestore(Vec<(&'static str, Option<String>)>);

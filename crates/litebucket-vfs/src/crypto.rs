@@ -241,11 +241,10 @@ impl EncryptionKey {
         Err("LITEBUCKET_ENCRYPTION_KEY must be 64-char hex, 32-byte base64, or `pass:<secret>`".into())
     }
 
-    /// Load optional encryption key from `LITEBUCKET_ENCRYPTION_KEY` (or `S3LTX_ENCRYPTION_KEY`),
-    /// automatically attaching `LITEBUCKET_PREVIOUS_ENCRYPTION_KEY` if set for zero-downtime rotation.
+    /// Load optional encryption key from `LITEBUCKET_ENCRYPTION_KEY`, automatically attaching
+    /// `LITEBUCKET_PREVIOUS_ENCRYPTION_KEY` if set for zero-downtime key rotation.
     pub fn from_env() -> Result<Option<Self>, String> {
         let val = std::env::var("LITEBUCKET_ENCRYPTION_KEY")
-            .or_else(|_| std::env::var("S3LTX_ENCRYPTION_KEY"))
             .ok()
             .filter(|s| !s.trim().is_empty());
         let Some(v) = val else {
@@ -253,7 +252,6 @@ impl EncryptionKey {
         };
         let mut key = Self::parse(&v)?;
         if let Some(prev_val) = std::env::var("LITEBUCKET_PREVIOUS_ENCRYPTION_KEY")
-            .or_else(|_| std::env::var("S3LTX_PREVIOUS_ENCRYPTION_KEY"))
             .ok()
             .filter(|s| !s.trim().is_empty())
         {

@@ -61,16 +61,17 @@ use litebucket_vfs::{DefaultVfsDefaults, S3SqliteDb, S3VfsOptions};
 
 pub use litebucket_vfs::{
     CdcCommitEvent, CloneReport, CompactGcReport, EncryptionKey, InspectReport, LtxFrameInfo,
-    PullReport, ShredReport, SyncMode, VfsError, VfsStats, all_open_dbs_prometheus_metrics,
-    all_open_dbs_stats, begin_shutdown_drain, catch_up_to_txid, current_write_owner_addr,
-    current_write_owner_addr_or_probe, effective_txid_for_prefix, flush_all_open_dbs, flush_prefix,
-    flush_staged_dbs, invalidate_cached_write_owner, is_draining, pull_sqlite_file,
-    sanitize_tenant_id, try_flush_all_open_dbs,
+    PullReport, ShredReport, StorageMode, SyncMode, VfsError, VfsStats,
+    all_open_dbs_prometheus_metrics, all_open_dbs_stats, begin_shutdown_drain, catch_up_to_txid,
+    current_write_owner_addr, current_write_owner_addr_or_probe, detect_ephemeral_cloud,
+    effective_txid_for_prefix, flush_all_open_dbs, flush_prefix, flush_staged_dbs,
+    invalidate_cached_write_owner, is_draining, pull_sqlite_file, sanitize_tenant_id,
+    try_flush_all_open_dbs,
 };
 
 /// Common imports for 1-line LiteBucket setup (`use laravel_litebucket::prelude::*;`).
 pub mod prelude {
-    pub use crate::{LiteBucketBuilder, SyncMode, WithLiteBucket};
+    pub use crate::{LiteBucketBuilder, StorageMode, SyncMode, WithLiteBucket};
     #[cfg(feature = "tenanted")]
     pub use crate::LiteBucketTenancy;
 }
@@ -1230,6 +1231,7 @@ where
 /// Fluent configuration builder passed to [`WithLiteBucket::with_litebucket_using`].
 #[derive(Debug, Clone)]
 pub struct LiteBucketBuilder {
+    storage_mode: StorageMode,
     defaults: DefaultVfsDefaults,
     default_vfs: Option<bool>,
     write_forwarding: Option<bool>,
@@ -1246,15 +1248,14 @@ impl Default for LiteBucketBuilder {
 }
 
 impl LiteBucketBuilder {
-    /// Start with production-ready env-driven defaults:
-    /// - `SyncMode::Batched` (or `LITEBUCKET_SYNC_MODE`)
-    /// - `shared_pool = true`, `write_lease = true`, `refresh_interval_ms = 500`
-    /// - `disk_cache_mb = 64`, `compact_every_txids = 16`
-    /// - Named URI VFS (`?vfs=litebucket`) always registered; process-default VFS enabled when
-    ///   `LITEBUCKET_VFS=1` / `true`
+    /// Start with production-ready defaults (3 required S3 env vars, zero manual tuning needed):
+    /// - `storage_mode`: `StorageMode::Auto` (local disk + background WAL sync on VPS, S3 VFS on
+    ///   ephemeral clouds; override via `LITEBUCKET_MODE=disk|cloud`)
+    /// - `retain_hours = 168` (7-day wall-clock PITR with 5m L1 / 1h L2 rollup)
+    /// - `SyncMode::Batched`, `shared_pool = true`, `write_lease = true`, `disk_cache_mb = 64`
     pub fn from_env() -> Self {
+        let storage_mode = StorageMode::from_env();
         let sync_mode = std::env::var("LITEBUCKET_SYNC_MODE")
-            .or_else(|_| std::env::var("S3LTX_SYNC_MODE"))
             .ok()
             .map(|s| SyncMode::parse(&s))
             .unwrap_or(SyncMode::Batched);
@@ -1279,24 +1280,22 @@ impl LiteBucketBuilder {
             .and_then(|s| s.parse().ok())
             .unwrap_or(16);
         let retain_txids = std::env::var("LITEBUCKET_RETAIN_TXIDS")
-            .or_else(|_| std::env::var("S3LTX_RETAIN_TXIDS"))
             .ok()
             .and_then(|s| s.trim().parse().ok());
         let retain_hours = std::env::var("LITEBUCKET_RETAIN_HOURS")
-            .or_else(|_| std::env::var("S3LTX_RETAIN_HOURS"))
             .ok()
             .and_then(|s| s.trim().parse().ok())
-            .unwrap_or(0);
+            .unwrap_or(168);
         let prefetch_full = std::env::var("LITEBUCKET_PREFETCH")
             .ok()
             .map(|v| v.trim().eq_ignore_ascii_case("full"))
             .unwrap_or(false);
         let prefetch_mb = std::env::var("LITEBUCKET_PREFETCH_MB")
-            .or_else(|_| std::env::var("S3LTX_PREFETCH_MB"))
             .ok()
             .and_then(|s| s.trim().parse().ok());
 
         Self {
+            storage_mode,
             defaults: DefaultVfsDefaults {
                 sync_mode: Some(sync_mode),
                 shared_pool: true,
@@ -1320,6 +1319,12 @@ impl LiteBucketBuilder {
             write_forwarding_registered: false,
             install_shutdown_flush: true,
         }
+    }
+
+    /// Set storage mode (`StorageMode::Auto`, `StorageMode::Disk`, or `StorageMode::Cloud`).
+    pub fn mode(&mut self, mode: StorageMode) -> &mut Self {
+        self.storage_mode = mode;
+        self
     }
 
     /// Set the default sync mode (`SyncMode::Batched` or `SyncMode::Strict`).
@@ -1536,12 +1541,111 @@ fn is_sqlite_source(source: &laravel::config::database::Source) -> bool {
     }
 }
 
+fn local_sqlite_path_from_env() -> Option<std::path::PathBuf> {
+    let raw = std::env::var("DATABASE_URL").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.contains("vfs=litebucket") || trimmed.contains(":memory:") {
+        return None;
+    }
+    let without_scheme = trimmed
+        .strip_prefix("sqlite://")
+        .or_else(|| trimmed.strip_prefix("sqlite:"))
+        .or_else(|| trimmed.strip_prefix("file:"))?;
+    let path_part = without_scheme.split('?').next().unwrap_or("").trim();
+    if path_part.is_empty() || path_part == ":memory:" {
+        return None;
+    }
+    Some(std::path::PathBuf::from(path_part))
+}
+
+static DISK_REPLICATOR_STOP: std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>> =
+    std::sync::OnceLock::new();
+
+fn start_in_process_disk_replicator_if_configured(retain_hours: u64) {
+    let Ok(s3_cfg) = S3Config::from_env() else {
+        return;
+    };
+    let Some(db_path) = local_sqlite_path_from_env() else {
+        return;
+    };
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if DISK_REPLICATOR_STOP.set(Arc::clone(&stop)).is_err() {
+        return;
+    }
+    let prefix = default_prefix(None);
+    let lock_path = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.join("litebucket.lock"))
+        .unwrap_or_else(|| std::path::PathBuf::from("litebucket.lock"));
+    let tenants_dir = db_path
+        .parent()
+        .map(|p| p.join("tenants"))
+        .filter(|p| p.is_dir());
+
+    let _ = std::thread::Builder::new()
+        .name("litebucket-disk-replicator".into())
+        .spawn(move || {
+            let Ok(client) = BlockingS3Client::new(s3_cfg) else {
+                return;
+            };
+            let store: Arc<dyn BlockingObjectStore> = Arc::new(client);
+            let base_key = EncryptionKey::from_env().ok().flatten();
+            let mut rep_cfg = litebucket_vfs::WalReplicatorConfig::production();
+            rep_cfg.retain_duration_secs = retain_hours.saturating_mul(3_600);
+            let pool_cfg = litebucket_vfs::ReplicatePoolConfig {
+                dbs: vec![litebucket_vfs::ReplicateDbTarget {
+                    path: db_path,
+                    prefix,
+                    tenant_key_id: None,
+                }],
+                tenants_dir,
+                prefix_root: "tenants".to_string(),
+                per_tenant_key: false,
+                auto_restore: true,
+                max_workers: 8,
+                replicator: rep_cfg,
+            };
+            let mut lock_guard = None;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                match litebucket_vfs::VolumeLock::try_acquire(&lock_path) {
+                    Ok(Some(lock)) => {
+                        lock_guard = Some(lock);
+                        break;
+                    }
+                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
+                    Err(_) => return,
+                }
+            }
+            if lock_guard.is_none() {
+                return;
+            }
+            let mut pool = litebucket_vfs::WalReplicatorPool::new(store, base_key, pool_cfg);
+            let _ = pool.restore_missing_explicit_dbs();
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let results = pool.sync_pass();
+                if results.iter().any(|r| matches!(r, Err((_, VfsError::Fenced)))) {
+                    break;
+                }
+                for _ in 0..20 {
+                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+            let _ = pool.sync_pass();
+            drop(lock_guard);
+        });
+}
+
 impl ServiceProvider for LiteBucketServiceProvider {
     fn config(&self, config: &mut Config, env: &Env) {
-        let vfs_mode = self
-            .builder
-            .default_vfs
-            .unwrap_or_else(|| env_vfs_enabled_from_env(env));
+        let resolved_mode = self.builder.storage_mode.resolve();
+        let vfs_mode = self.builder.default_vfs.unwrap_or_else(|| {
+            env_vfs_enabled_from_env(env)
+                || (resolved_mode == StorageMode::Cloud && S3Config::from_env().is_ok())
+        });
         let role = env
             .get::<String>("SQLITE_ROLE")
             .unwrap_or_else(|| "primary".to_string());
@@ -1566,7 +1670,6 @@ impl ServiceProvider for LiteBucketServiceProvider {
                 .unwrap_or(!self.builder.defaults.write_lease);
             let sync_mode = env
                 .get::<String>("LITEBUCKET_SYNC_MODE")
-                .or_else(|| env.get::<String>("S3LTX_SYNC_MODE"))
                 .unwrap_or_else(|| match self.builder.defaults.sync_mode {
                     Some(SyncMode::Strict) => "strict".to_string(),
                     _ => "batched".to_string(),
@@ -1659,15 +1762,24 @@ impl ServiceProvider for LiteBucketServiceProvider {
             {
                 tokio::spawn(async move {
                     if sigterm.recv().await.is_some() {
+                        if let Some(stop) = DISK_REPLICATOR_STOP.get() {
+                            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
                         let _ = tokio::task::spawn_blocking(begin_shutdown_drain).await;
                     }
                 });
             }
         }
 
-        let vfs_mode = self.builder.default_vfs.unwrap_or_else(env_vfs_enabled);
+        let resolved_mode = self.builder.storage_mode.resolve();
+        let vfs_mode = self.builder.default_vfs.unwrap_or_else(|| {
+            env_vfs_enabled()
+                || (resolved_mode == StorageMode::Cloud && S3Config::from_env().is_ok())
+        });
         if vfs_mode {
             let _ = laravel::db::query!("SELECT 1").select().await;
+        } else if resolved_mode == StorageMode::Disk {
+            start_in_process_disk_replicator_if_configured(self.builder.defaults.retain_hours);
         }
         Ok(())
     }
@@ -1725,7 +1837,6 @@ fn resolve_compact_retention(
     let retain_txids = cli_retain
         .or_else(|| {
             std::env::var("LITEBUCKET_RETAIN_TXIDS")
-                .or_else(|_| std::env::var("S3LTX_RETAIN_TXIDS"))
                 .ok()
                 .and_then(|s| s.trim().parse().ok())
         })
@@ -1734,7 +1845,6 @@ fn resolve_compact_retention(
     let retain_hours = cli_retain_hours
         .or_else(|| {
             std::env::var("LITEBUCKET_RETAIN_HOURS")
-                .or_else(|_| std::env::var("S3LTX_RETAIN_HOURS"))
                 .ok()
                 .and_then(|s| s.trim().parse().ok())
         })
@@ -2128,10 +2238,8 @@ impl SqliteRekey {
         let (prefix, tid) = resolve_prefix_and_tenant(self.prefix, self.tenant, self.tenant_key_id)
             .map_err(laravel::Error::msg)?;
         let new_raw = std::env::var("LITEBUCKET_ENCRYPTION_KEY")
-            .or_else(|_| std::env::var("S3LTX_ENCRYPTION_KEY"))
             .map_err(|_| laravel::Error::msg("LITEBUCKET_ENCRYPTION_KEY must be set"))?;
         let prev_raw = std::env::var("LITEBUCKET_PREVIOUS_ENCRYPTION_KEY")
-            .or_else(|_| std::env::var("S3LTX_PREVIOUS_ENCRYPTION_KEY"))
             .ok()
             .filter(|s| !s.trim().is_empty());
 
@@ -2663,9 +2771,7 @@ mod tests {
     fn compact_retention_falls_back_to_env_and_builder_defaults() {
         const KEYS: &[&str] = &[
             "LITEBUCKET_RETAIN_HOURS",
-            "S3LTX_RETAIN_HOURS",
             "LITEBUCKET_RETAIN_TXIDS",
-            "S3LTX_RETAIN_TXIDS",
         ];
         struct Restore(Vec<(&'static str, Option<String>)>, DefaultVfsDefaults);
         impl Drop for Restore {
