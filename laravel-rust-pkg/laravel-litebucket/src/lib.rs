@@ -47,7 +47,7 @@
 //! `t.litebucket()` automatically wires [`tenanted_database_url`], [`s3_tenant_exists`],
 //! [`s3_discover_tenants`], and [`s3_shred_tenant`] for `"tenants/{tenant}/main"`.
 //! Use `t.litebucket_from_env()` to keep local SQLite in dev/tests and activate Cloud VFS
-//! automatically whenever running on an ephemeral cloud with a bucket attached (or `LITEBUCKET_MODE=cloud`).
+//! explicitly whenever `LITEBUCKET_MODE=cloud` is set.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -63,7 +63,7 @@ pub use litebucket_vfs::{
     CdcCommitEvent, CloneReport, CompactGcReport, EncryptionKey, InspectReport, LtxFrameInfo,
     PullReport, ShredReport, StorageMode, SyncMode, VfsError, VfsStats,
     all_open_dbs_prometheus_metrics, all_open_dbs_stats, begin_shutdown_drain, catch_up_to_txid,
-    current_write_owner_addr, current_write_owner_addr_or_probe, detect_ephemeral_cloud,
+    current_write_owner_addr, current_write_owner_addr_or_probe,
     effective_txid_for_prefix, flush_all_open_dbs, flush_prefix, flush_staged_dbs,
     invalidate_cached_write_owner, is_draining, pull_sqlite_file, sanitize_tenant_id,
     try_flush_all_open_dbs,
@@ -80,16 +80,14 @@ fn is_truthy_env(val: &str) -> bool {
     matches!(val.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
 }
 
-/// Returns `true` when LiteBucket is active in Cloud VFS mode (i.e. `LITEBUCKET_MODE=cloud`,
-/// or `LITEBUCKET_MODE=auto` on an ephemeral cloud runtime, AND S3/R2 bucket credentials are set).
+/// Returns `true` when `LITEBUCKET_MODE=cloud` is explicitly set.
 pub fn is_cloud_mode() -> bool {
-    StorageMode::from_env().resolve() == StorageMode::Cloud && S3Config::from_env().is_ok()
+    StorageMode::from_env() == StorageMode::Cloud
 }
 
-/// Returns `true` when LiteBucket is active in either Disk or Cloud mode (i.e. `LITEBUCKET_MODE`
-/// is not `off` AND S3/R2 bucket credentials are present in the environment).
+/// Returns `true` when `LITEBUCKET_MODE` is explicitly set to `cloud` or `disk`.
 pub fn is_enabled() -> bool {
-    StorageMode::from_env().resolve() != StorageMode::Off && S3Config::from_env().is_ok()
+    StorageMode::from_env() != StorageMode::Off
 }
 
 fn default_prefix(cli_prefix: Option<String>) -> String {
@@ -392,10 +390,9 @@ pub trait LiteBucketTenancy {
     /// containing `{tenant}` (e.g. `"apps/prod/{tenant}/db"`).
     fn litebucket_template(&mut self, prefix_template: &str) -> &mut Self;
 
-    /// Wire LiteBucket Cloud VFS tenant storage (`tenants/{tenant}/main`) automatically when
-    /// [`is_cloud_mode`] is true (ephemeral cloud with a bucket attached, or `LITEBUCKET_MODE=cloud`);
-    /// otherwise leaves `laravel-tenanted`'s local SQLite storage untouched (for dev, tests, or
-    /// persistent VPS Disk mode where the background replicator streams `storage/tenants/`).
+    /// Wire LiteBucket Cloud VFS tenant storage (`tenants/{tenant}/main`) when `LITEBUCKET_MODE=cloud`
+    /// is set ([`is_cloud_mode`]); otherwise leaves `laravel-tenanted`'s local SQLite storage
+    /// untouched (for local dev, tests, or persistent VPS Disk mode).
     fn litebucket_from_env(&mut self) -> &mut Self;
 
     /// Like [`Self::litebucket_from_env`], using a custom prefix (e.g. `"orgs"`).
@@ -1400,7 +1397,7 @@ impl LiteBucketBuilder {
     }
 
     /// Force-enable or disable registering `litebucket` as the process-default SQLite VFS.
-    /// When unset, follows `StorageMode` (`LITEBUCKET_MODE=auto|disk|cloud|off` + bucket presence).
+    /// When unset, follows `StorageMode` (`LITEBUCKET_MODE=off|disk|cloud`, default `off`).
     /// The named `?vfs=litebucket` URI VFS is ALWAYS registered regardless of this setting.
     pub fn default_vfs(&mut self, enabled: bool) -> &mut Self {
         self.default_vfs = Some(enabled);
@@ -1500,10 +1497,10 @@ impl WithLiteBucket for ApplicationBuilder {
 /// - **Always** registers `"litebucket"` as a named SQLite URI VFS (`?vfs=litebucket`) so
 ///   [`tenanted_database_url`] and explicit URI connections work even alongside a central
 ///   Postgres or local SQLite database.
-/// - In Cloud mode (`LITEBUCKET_MODE=cloud`, or `auto` on an ephemeral cloud when bucket
-///   credentials are present, or [`LiteBucketBuilder::default_vfs`]`(true)`): registers
-///   `"litebucket"` as the process-default SQLite VFS so `laravel::db::query!`, transactions,
-///   and migrations run directly over S3/R2/Laravel Cloud Object Storage.
+/// - In Cloud mode (`LITEBUCKET_MODE=cloud`, or [`LiteBucketBuilder::default_vfs`]`(true)`):
+///   registers `"litebucket"` as the process-default SQLite VFS so `laravel::db::query!`,
+///   transactions, and migrations run directly over S3/R2/Laravel Cloud Object Storage (fails
+///   fast at boot if bucket credentials are missing).
 /// - Otherwise on local SQLite connections (`sqlite:` URLs only; never Postgres/MySQL):
 ///   configures WAL + `synchronous=NORMAL` + `busy_timeout=5000` + `foreign_keys=ON`.
 /// - Registers all 9 `sqlite:*` Artisan commands and installs a `SIGTERM` flush hook calling
@@ -1563,16 +1560,19 @@ fn local_sqlite_path_from_env() -> Option<std::path::PathBuf> {
 static DISK_REPLICATOR_STOP: std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>> =
     std::sync::OnceLock::new();
 
-fn start_in_process_disk_replicator_if_configured(retain_hours: u64) {
-    let Ok(s3_cfg) = S3Config::from_env() else {
-        return;
-    };
+async fn start_in_process_disk_replicator(
+    s3_cfg: S3Config,
+    retain_hours: u64,
+) -> Result<(), String> {
     let Some(db_path) = local_sqlite_path_from_env() else {
-        return;
+        return Err(
+            "LITEBUCKET_MODE=disk requires a local SQLite DATABASE_URL (e.g. sqlite://storage/production.sqlite3)"
+                .to_string(),
+        );
     };
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     if DISK_REPLICATOR_STOP.set(Arc::clone(&stop)).is_err() {
-        return;
+        return Ok(());
     }
     let prefix = default_prefix(None);
     let lock_path = db_path
@@ -1585,45 +1585,44 @@ fn start_in_process_disk_replicator_if_configured(retain_hours: u64) {
         .map(|p| p.join("tenants"))
         .filter(|p| p.is_dir());
 
+    // Acquire the volume lock and restore any missing DB from S3 synchronously BEFORE boot()
+    // returns so app migrations or requests can never race an empty-disk restore.
+    let (mut pool, lock_guard) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let client = BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?;
+        let store: Arc<dyn BlockingObjectStore> = Arc::new(client);
+        let base_key = EncryptionKey::from_env().map_err(|e| e.to_string())?;
+        let mut rep_cfg = litebucket_vfs::WalReplicatorConfig::production();
+        rep_cfg.retain_duration_secs = retain_hours.saturating_mul(3_600);
+        let pool_cfg = litebucket_vfs::ReplicatePoolConfig {
+            dbs: vec![litebucket_vfs::ReplicateDbTarget {
+                path: db_path,
+                prefix,
+                tenant_key_id: None,
+            }],
+            tenants_dir,
+            prefix_root: "tenants".to_string(),
+            per_tenant_key: false,
+            auto_restore: true,
+            max_workers: 8,
+            replicator: rep_cfg,
+        };
+        let lock_guard = loop {
+            match litebucket_vfs::VolumeLock::try_acquire(&lock_path) {
+                Ok(Some(lock)) => break lock,
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
+                Err(e) => return Err(format!("failed to acquire volume lock: {e}")),
+            }
+        };
+        let mut pool = litebucket_vfs::WalReplicatorPool::new(store, base_key, pool_cfg);
+        let _ = pool.restore_missing_explicit_dbs();
+        Ok((pool, lock_guard))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
     let _ = std::thread::Builder::new()
         .name("litebucket-disk-replicator".into())
         .spawn(move || {
-            let Ok(client) = BlockingS3Client::new(s3_cfg) else {
-                return;
-            };
-            let store: Arc<dyn BlockingObjectStore> = Arc::new(client);
-            let base_key = EncryptionKey::from_env().ok().flatten();
-            let mut rep_cfg = litebucket_vfs::WalReplicatorConfig::production();
-            rep_cfg.retain_duration_secs = retain_hours.saturating_mul(3_600);
-            let pool_cfg = litebucket_vfs::ReplicatePoolConfig {
-                dbs: vec![litebucket_vfs::ReplicateDbTarget {
-                    path: db_path,
-                    prefix,
-                    tenant_key_id: None,
-                }],
-                tenants_dir,
-                prefix_root: "tenants".to_string(),
-                per_tenant_key: false,
-                auto_restore: true,
-                max_workers: 8,
-                replicator: rep_cfg,
-            };
-            let mut lock_guard = None;
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                match litebucket_vfs::VolumeLock::try_acquire(&lock_path) {
-                    Ok(Some(lock)) => {
-                        lock_guard = Some(lock);
-                        break;
-                    }
-                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
-                    Err(_) => return,
-                }
-            }
-            if lock_guard.is_none() {
-                return;
-            }
-            let mut pool = litebucket_vfs::WalReplicatorPool::new(store, base_key, pool_cfg);
-            let _ = pool.restore_missing_explicit_dbs();
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                 let results = pool.sync_pass();
                 if results.iter().any(|r| matches!(r, Err((_, VfsError::Fenced)))) {
@@ -1639,15 +1638,16 @@ fn start_in_process_disk_replicator_if_configured(retain_hours: u64) {
             let _ = pool.sync_pass();
             drop(lock_guard);
         });
+    Ok(())
 }
 
 impl ServiceProvider for LiteBucketServiceProvider {
     fn config(&self, config: &mut Config, env: &Env) {
-        let resolved_mode = self.builder.storage_mode.resolve();
+        let mode = self.builder.storage_mode;
         let vfs_mode = self
             .builder
             .default_vfs
-            .unwrap_or_else(|| resolved_mode == StorageMode::Cloud && S3Config::from_env().is_ok());
+            .unwrap_or(mode == StorageMode::Cloud);
         let role = env
             .get::<String>("SQLITE_ROLE")
             .unwrap_or_else(|| "primary".to_string());
@@ -1773,15 +1773,27 @@ impl ServiceProvider for LiteBucketServiceProvider {
             }
         }
 
-        let resolved_mode = self.builder.storage_mode.resolve();
+        let mode = self.builder.storage_mode;
         let vfs_mode = self
             .builder
             .default_vfs
-            .unwrap_or_else(|| resolved_mode == StorageMode::Cloud && S3Config::from_env().is_ok());
+            .unwrap_or(mode == StorageMode::Cloud);
         if vfs_mode {
+            S3Config::from_env().map_err(|e| {
+                laravel::Error::msg(format!(
+                    "LITEBUCKET_MODE=cloud requires valid S3/R2 bucket credentials: {e}"
+                ))
+            })?;
             let _ = laravel::db::query!("SELECT 1").select().await;
-        } else if resolved_mode == StorageMode::Disk {
-            start_in_process_disk_replicator_if_configured(self.builder.defaults.retain_hours);
+        } else if mode == StorageMode::Disk {
+            let s3_cfg = S3Config::from_env().map_err(|e| {
+                laravel::Error::msg(format!(
+                    "LITEBUCKET_MODE=disk requires valid S3/R2 bucket credentials: {e}"
+                ))
+            })?;
+            start_in_process_disk_replicator(s3_cfg, self.builder.defaults.retain_hours)
+                .await
+                .map_err(laravel::Error::msg)?;
         }
         Ok(())
     }

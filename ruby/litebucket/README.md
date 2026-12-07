@@ -10,7 +10,7 @@ AWS_ACCESS_KEY_ID=...                     # also reads LITESTREAM_ACCESS_KEY_ID
 AWS_SECRET_ACCESS_KEY=...                 # also reads LITESTREAM_SECRET_ACCESS_KEY
 ```
 
-*(Using Cloudflare R2 or MinIO? Add `AWS_ENDPOINT_URL=https://<account>.r2.cloudflarestorage.com`. Want client-side encryption? Add `LITEBUCKET_ENCRYPTION_KEY`. Retention defaults to 7 days — override with `LITEBUCKET_RETAIN_HOURS`. Set `LITEBUCKET_MODE=off` to disable completely even when bucket env vars exist.)*
+*(Using Cloudflare R2 or MinIO? Add `AWS_ENDPOINT_URL=https://<account>.r2.cloudflarestorage.com`. Want client-side encryption? Add `LITEBUCKET_ENCRYPTION_KEY`. Retention defaults to 7 days — override with `LITEBUCKET_RETAIN_HOURS`.)*
 
 ---
 
@@ -42,7 +42,7 @@ That's it — `bundle exec litebucket-replicate` boots with zero Rails overhead 
 
 ## Ephemeral / Multi-Pod Cloud (No Persistent Disk)
 
-When deploying to ephemeral containers without a persistent volume (Fly, Cloud Run, Render, Kubernetes), LiteBucket registers its native SQLite VFS directly in-process via a Rails Railtie:
+When deploying to ephemeral containers without a persistent volume (Laravel Cloud, Fly, Cloud Run, Render, DigitalOcean App Platform, Kubernetes), set `LITEBUCKET_MODE=cloud` so LiteBucket mounts its native SQLite VFS directly in-process via the Rails Railtie (and fails fast if bucket credentials are missing):
 
 1. Add the gem:
 

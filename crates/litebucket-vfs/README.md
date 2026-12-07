@@ -6,7 +6,7 @@ Part of [LiteBucket](https://litebucket.dev).
 
 ## Highlights
 
-- **Unified `StorageMode` (`Auto` | `Disk` | `Cloud`)**: automatically chooses Cloud VFS on ephemeral container platforms or local Disk WAL replication (`WalReplicatorPool`) on persistent VPS/Kamal hosts.
+- **Explicit, Fail-Fast `StorageMode` (`Off` | `Disk` | `Cloud`)**: defaults to `Off` (plain local SQLite in dev/tests) and never guesses between persistent disk and ephemeral cloud; includes a cold-start anti-clobber guard refusing to overwrite populated remote DBs with tiny/empty local files.
 - **Lazy 4 KB HTTP Range GETs (Cloud VFS)**: cold-boot a multi-gigabyte SQLite database in milliseconds by fetching only the pages your query touches.
 - **O(delta) Incremental WAL Replication (Disk Mode)**: persistent SQLite WAL read-mark, lossless controlled `TRUNCATE` checkpoints, dynamic multi-tenant directory discovery (symlink-safe), `VolumeLock` (`flock` + `0600` + `O_NOFOLLOW`), wall-clock 5-minute L1 & 1-hour L2 immutable rollups, 7-day PITR retention, and zero-RPO `SIGTERM` final drain.
 - **S3 Conditional CAS Fencing (`If-None-Match: *`)**: prevents split-brain writes across rolling deploys and ephemeral containers.

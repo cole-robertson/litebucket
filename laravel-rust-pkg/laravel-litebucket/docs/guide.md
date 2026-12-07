@@ -1,6 +1,6 @@
 # Laravel LiteBucket — Complete Reference
 
-`laravel-litebucket` integrates **LiteBucket** (durable SQLite on S3, Cloudflare R2, and Laravel Cloud Object Storage) into `laravel-rust 0.2` with zero sidecars, zero FUSE mounts, and zero database server — supporting both **ephemeral cloud VFS** and **persistent VPS/Kamal Disk WAL replication** automatically via `StorageMode::Auto`.
+`laravel-litebucket` integrates **LiteBucket** (durable SQLite on S3, Cloudflare R2, and Laravel Cloud Object Storage) into `laravel-rust 0.2` with zero sidecars, zero FUSE mounts, and zero database server — supporting explicit, fail-fast **Cloud VFS** (`LITEBUCKET_MODE=cloud`) and **Disk WAL replication** (`LITEBUCKET_MODE=disk`).
 
 ---
 
@@ -24,7 +24,7 @@ use laravel_litebucket::prelude::*;
 
 laravel::Application::configure()
     .with_litebucket_using(|b| {
-        b.mode(StorageMode::Auto)
+        b.mode(StorageMode::Cloud)
             .sync_mode(SyncMode::Batched)
             .disk_cache_mb(64)
             .write_lease(true)
@@ -34,27 +34,26 @@ laravel::Application::configure()
     .run();
 ```
 
-### Unified `StorageMode` (`LITEBUCKET_MODE=auto|disk|cloud|off`)
+### Explicit, Fail-Fast `StorageMode` (`LITEBUCKET_MODE=off|disk|cloud`)
 
-- **`StorageMode::Auto` (default):** stays inactive when no bucket credentials are present (plain local SQLite in dev/tests). When a bucket is configured, detects ephemeral container platforms (`LARAVEL_CLOUD`, `FLY_APP_NAME`, `K_SERVICE`, `RENDER`, `RAILWAY_ENVIRONMENT`, `ECS_CONTAINER_METADATA_URI`, `ECS_CONTAINER_METADATA_URI_V4`, `KUBERNETES_SERVICE_HOST`, `NOMAD_ALLOC_ID`, `VERCEL`):
-  - On ephemeral clouds: registers the in-process **Cloud VFS** as process-default (0 extra env vars required!).
-  - On persistent VPS / Kamal hosts: keeps local NVMe SQLite in WAL mode with production pragmas and spawns an in-process background `WalReplicatorPool` (`flock` volume lock, O(delta) WAL streaming, 5m/1h immutable PITR rollups, 7-day retention, `SIGTERM` zero-RPO final drain).
-- **`StorageMode::Cloud` (`LITEBUCKET_MODE=cloud`):** force the in-process S3/R2 VFS even on a VPS or laptop.
-- **`StorageMode::Disk` (`LITEBUCKET_MODE=disk`):** force local NVMe SQLite + background WAL replication even on a cloud host with a mounted volume.
-- **`StorageMode::Off` (`LITEBUCKET_MODE=off`):** disable LiteBucket completely (plain local SQLite even when S3 credentials are present).
+LiteBucket **never guesses** between persistent disk and ephemeral cloud from platform heuristics:
+
+- **`StorageMode::Off` (default when `LITEBUCKET_MODE` is unset):** plain local SQLite with production WAL pragmas — safe for local dev, `cargo test`, CLI commands, and apps that already have `AWS_BUCKET` set for file uploads.
+- **`StorageMode::Cloud` (`LITEBUCKET_MODE=cloud`):** registers the in-process S3/R2 **Cloud VFS** as process-default and **fails fast at boot** if bucket credentials are missing (never silently writes to ephemeral container disk).
+- **`StorageMode::Disk` (`LITEBUCKET_MODE=disk`):** keeps local NVMe SQLite in WAL mode, fails fast if bucket credentials are missing, restores any missing DB synchronously before `boot()` returns, and runs an in-process background `WalReplicatorPool` (`flock` lock, O(delta) WAL streaming, 5m/1h immutable PITR rollups, 7-day retention, empty-DB anti-clobber guard, `SIGTERM` zero-RPO final drain).
 
 ### `LiteBucketBuilder` Methods
 
 | Method | Default | Purpose |
 |---|---|---|
-| `mode(StorageMode)` | `Auto` | `Auto`, `Disk`, `Cloud`, or `Off`. Env: `LITEBUCKET_MODE`. |
+| `mode(StorageMode)` | `Off` | `Off` (default), `Disk`, or `Cloud` (fail-fast if bucket credentials missing). Env: `LITEBUCKET_MODE`. |
 | `sync_mode(SyncMode)` | `Batched` | `Batched` (~1 ms local commits, immediate Condvar flush) or `Strict` (durable in bucket before `COMMIT` returns). Env: `LITEBUCKET_SYNC_MODE`. |
 | `write_lease(bool)` | `true` | Fenced single-writer lease in `write_lock.json`. Env: `LITEBUCKET_WRITE_LEASE`. |
 | `disk_cache_mb(usize)` | `64` | L2 NVMe CRC32C-verified page cache budget (`0` disables). Env: `LITEBUCKET_DISK_CACHE_MB`. |
 | `refresh_interval_ms(u64)` | `500` | Reader catch-up poll interval. Env: `LITEBUCKET_REFRESH_MS`. |
 | `compact_every(u64)` | `16` | Auto-compact LTX history into snapshot chunks every N txids (`0` disables). Env: `LITEBUCKET_COMPACT_EVERY`. |
 | `shared_pool(bool)` | `true` | Share L1/L2 caches across pooled connections in one process. |
-| `default_vfs(bool)` | auto (`StorageMode`) | Force process-default VFS on/off. |
+| `default_vfs(bool)` | `StorageMode::Cloud` | Force process-default VFS on/off. |
 | `write_forwarding(bool)` | env (`LITEBUCKET_ADVERTISE_ADDR`) | Enable/disable `WriteForwardingMiddleware`. |
 | `write_forwarding_prefix(prefix)` | `LITEBUCKET_PREFIX` | Scope write forwarding to one prefix. |
 | `without_shutdown_flush()` | flush on | Disable `SIGTERM` drain / `flush_all_open_dbs` listener. |
@@ -64,8 +63,9 @@ laravel::Application::configure()
 ## 2. Laravel Cloud Object Storage Auto-Setup (Zero Postgres, Zero Disk)
 
 1. Attach a **Laravel Cloud Object Storage (R2)** bucket to your environment. Laravel Cloud injects `FILESYSTEM_ENDPOINT`, `FILESYSTEM_BUCKET`, `FILESYSTEM_ACCESS_KEY_ID`, `FILESYSTEM_SECRET_ACCESS_KEY`, and `FILESYSTEM_REGION` automatically — `laravel-litebucket` discovers all of them with zero manual S3 credentials.
-2. Because `LARAVEL_CLOUD=1` is detected by `StorageMode::Auto`, Cloud VFS activates automatically with **0** LiteBucket mode flags! Optionally set an encryption key:
+2. Set **`LITEBUCKET_MODE=cloud`** (plus an optional encryption key):
    ```dotenv
+   LITEBUCKET_MODE=cloud
    LITEBUCKET_ENCRYPTION_KEY=hex:<64-char-random-hex>
    ```
 3. Wire hybrid strict-central + batched-tenant storage:
@@ -104,7 +104,7 @@ laravel::Application::configure()
 | `t.litebucket()` | `tenants/{tenant}/main` | Wires `sqlx-sqlite`-compatible URL with `tenant_key_id={tenant}`, `check_exists`, `discover_tenants`, and GDPR `on_delete` shred. |
 | `t.litebucket_prefix("orgs")` | `orgs/{tenant}/main` | Same, under a custom root prefix. |
 | `t.litebucket_template("apps/{tenant}/db")` | custom | Same, with explicit `{tenant}` template. |
-| `t.litebucket_from_env()` | `tenants/{tenant}/main` | Activates Cloud VFS automatically when `is_cloud_mode()` is true; keeps local SQLite in dev/tests/Disk mode. |
+| `t.litebucket_from_env()` | `tenants/{tenant}/main` | Activates Cloud VFS when `LITEBUCKET_MODE=cloud` (`is_cloud_mode()`); keeps local SQLite in dev, tests, and Disk mode. |
 | `t.litebucket_prefix_from_env("orgs")` | `orgs/{tenant}/main` | Env-gated custom prefix variant. |
 
 ### URL Format Note (`sqlx-sqlite 0.9+`)

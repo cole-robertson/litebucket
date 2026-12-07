@@ -81,6 +81,9 @@ pub struct WalReplicatorConfig {
     /// Snapshot chunk size in pages during streamed full bootstraps (`0` = env
     /// `LITEBUCKET_SNAPSHOT_CHUNK_PAGES` or default `4096` ≈ 16 MB).
     pub snapshot_chunk_pages: u32,
+    /// Allow overwriting a populated remote DB (`txid > 1`, `>= 64` pages) with a tiny/empty local
+    /// DB (`<= 16` pages) on replicator cold start (default `false` to prevent accidental wipes).
+    pub allow_destructive_shrink: bool,
 }
 
 impl Default for WalReplicatorConfig {
@@ -91,6 +94,7 @@ impl Default for WalReplicatorConfig {
             retain_txids: 32,
             retain_duration_secs: 0,
             snapshot_chunk_pages: 0,
+            allow_destructive_shrink: false,
         }
     }
 }
@@ -106,6 +110,7 @@ impl WalReplicatorConfig {
             retain_txids: 32,
             retain_duration_secs: 168 * 3_600,
             snapshot_chunk_pages: 0,
+            allow_destructive_shrink: false,
         }
     }
 }
@@ -551,11 +556,28 @@ impl WalReplicator {
             ))));
         }
 
+        let wal_path = wal_path_for(&self.db_path);
+
         // Discover existing remote head in O(1) S3 calls if we haven't bootstrapped yet (NEVER
         // swallow S3 errors here or a transient network blip could attempt to bootstrap at txid=1!)
         if self.current_txid == 0 {
             match discover_remote_head_with_store(&self.store, &self.prefix) {
                 Ok(Some((txid, commit_pages))) => {
+                    // Cold-start anti-clobber guard: refuse to silently overwrite a populated
+                    // remote production DB with a brand-new tiny/empty local SQLite file (e.g.
+                    // fresh migrations before restore, or accidental dev laptop run).
+                    if !self.config.allow_destructive_shrink
+                        && txid > 1
+                        && commit_pages >= 64
+                        && let Some(local_pages) = local_db_committed_pages(&self.db_path, &wal_path)
+                        && local_pages <= 16
+                        && local_pages.saturating_mul(4) < commit_pages
+                    {
+                        return Err(VfsError::S3(S3Error::Config(format!(
+                            "refusing to overwrite populated remote DB '{}' (txid={}, {} pages) with tiny/empty local DB ({} pages); delete the local file to auto-restore from S3, or pass --force-overwrite if intentional",
+                            self.prefix, txid, commit_pages, local_pages
+                        ))));
+                    }
                     self.current_txid = txid;
                     self.last_commit_pages = commit_pages;
                 }
@@ -563,8 +585,6 @@ impl WalReplicator {
                 Err(e) => return Err(e),
             }
         }
-
-        let wal_path = wal_path_for(&self.db_path);
 
         // Case 1: Brand-new S3 prefix -> bootstrap cleanly as txid=1 (pin read-mark after!).
         if self.current_txid == 0 {
@@ -1036,6 +1056,38 @@ fn file_stamp(path: &Path) -> Option<(u64, u64)> {
         .ok()?
         .as_nanos() as u64;
     Some((mtime, m.len()))
+}
+
+/// Fast local SQLite committed page count (main DB pages + any committed WAL size update) used by
+/// the cold-start anti-clobber guard.
+fn local_db_committed_pages(db_path: &Path, wal_path: &Path) -> Option<u32> {
+    let mut f = File::open(db_path).ok()?;
+    let len = f.metadata().ok()?.len();
+    if len < 100 {
+        return Some(0);
+    }
+    let mut hdr = [0u8; 100];
+    f.read_exact(&mut hdr).ok()?;
+    if !hdr.starts_with(b"SQLite format 3\0") {
+        return None;
+    }
+    let ps_raw = u16::from_be_bytes([hdr[16], hdr[17]]);
+    let page_size = if ps_raw == 1 { 65536u64 } else { ps_raw as u64 };
+    if page_size == 0 {
+        return None;
+    }
+    let mut pages = (len / page_size) as u32;
+    if let Ok(wal_bytes) = std::fs::read(wal_path)
+        && let Some((whdr, frames, _)) = parse_committed_wal(&wal_bytes)
+        && whdr.page_size as u64 == page_size
+    {
+        for wf in frames {
+            if wf.db_size_after_commit > 0 {
+                pages = wf.db_size_after_commit;
+            }
+        }
+    }
+    Some(pages)
 }
 
 /// Exclusive non-blocking OS file lock (`flock(LOCK_EX | LOCK_NB)`) on a shared Docker/Kamal
@@ -1963,6 +2015,7 @@ mod tests {
             retain_txids: 32,
             retain_duration_secs: 0,
             snapshot_chunk_pages: 8, // force multi-chunk streaming!
+            ..WalReplicatorConfig::default()
         };
         let mut rep = WalReplicator::with_config(
             Arc::clone(&store) as Arc<dyn BlockingObjectStore>,
@@ -2148,6 +2201,95 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
             .unwrap();
         assert_eq!(cnt, 56, "all 56 rows (including post-checkpoint close rows) must restore");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cold_start_refuses_to_overwrite_populated_remote_db_with_tiny_empty_local_db() {
+        let dir = std::env::temp_dir().join(format!("lb-anticlobber-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prod_path = dir.join("prod.sqlite3");
+        let empty_path = dir.join("empty.sqlite3");
+
+        // 1. Seed a populated "production" DB (> 64 pages, txid = 2 in S3)
+        let conn = open_local_sqlite(&prod_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE customers (id INTEGER PRIMARY KEY AUTOINCREMENT, payload TEXT NOT NULL);",
+        )
+        .unwrap();
+        let blob = "P".repeat(2500);
+        for i in 0..160 {
+            conn.execute(
+                "INSERT INTO customers (payload) VALUES (?1)",
+                [format!("cust-{i}-{blob}")],
+            )
+            .unwrap();
+        }
+        let store: Arc<dyn BlockingObjectStore> = Arc::new(MemStore::default());
+        let mut prod_rep = WalReplicator::with_config(
+            Arc::clone(&store),
+            prod_path.clone(),
+            "prod-db",
+            None,
+            WalReplicatorConfig::default(),
+        );
+        assert_eq!(prod_rep.sync_once().unwrap().txid, 1);
+        conn.execute("INSERT INTO customers (payload) VALUES ('tx2')", [])
+            .unwrap();
+        assert_eq!(prod_rep.sync_once().unwrap().txid, 2);
+        drop(conn);
+        drop(prod_rep);
+
+        // 2. Create a brand-new tiny empty local DB (2 pages) and point a fresh replicator at `prod-db`
+        let empty_conn = open_local_sqlite(&empty_path).unwrap();
+        empty_conn
+            .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE customers (id INTEGER PRIMARY KEY);")
+            .unwrap();
+        drop(empty_conn);
+
+        let mut rogue = WalReplicator::with_config(
+            Arc::clone(&store),
+            empty_path.clone(),
+            "prod-db",
+            None,
+            WalReplicatorConfig::default(),
+        );
+        let err = rogue
+            .sync_once()
+            .expect_err("must refuse to overwrite populated remote DB with tiny local DB");
+        assert!(
+            err.to_string().contains("refusing to overwrite populated remote DB"),
+            "unexpected error: {err}"
+        );
+        // Must KEEP refusing on subsequent retries too!
+        assert!(rogue.sync_once().is_err());
+
+        // Remote DB must remain untouched at txid=2 with all 161 rows!
+        let restored = dir.join("restored.sqlite3");
+        let rep = pull_sqlite_file_with_store_opts(Arc::clone(&store), "prod-db", &restored, None, None)
+            .unwrap();
+        assert_eq!(rep.txid, 2);
+        let vconn = open_local_sqlite(&restored).unwrap();
+        let count: i64 = vconn
+            .query_row("SELECT COUNT(*) FROM customers", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 161);
+
+        // 3. Explicit allow_destructive_shrink=true permits intentional override
+        let forced_cfg = WalReplicatorConfig {
+            allow_destructive_shrink: true,
+            ..WalReplicatorConfig::default()
+        };
+        let mut forced = WalReplicator::with_config(
+            Arc::clone(&store),
+            empty_path.clone(),
+            "prod-db",
+            None,
+            forced_cfg,
+        );
+        assert_eq!(forced.sync_once().unwrap().txid, 3);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,6 +1,6 @@
 # laravel-litebucket
 
-First-class `laravel-rust` integration for **LiteBucket** — durable SQLite on S3, Cloudflare R2, and Laravel Cloud Object Storage with 1-line setup and automatic Disk/Cloud mode detection.
+First-class `laravel-rust` integration for **LiteBucket** — durable SQLite on S3, Cloudflare R2, and Laravel Cloud Object Storage with 1-line setup and explicit, fail-fast `cloud` / `disk` modes.
 
 Docs: [https://litebucket.dev](https://litebucket.dev) · Live R2 Demo: [https://demo.litebucket.dev](https://demo.litebucket.dev) ([source](https://github.com/cole-robertson/litebucket-laravel-demo))
 
@@ -15,10 +15,11 @@ laravel::Application::configure()
     .run();
 ```
 
-Set your 3 AWS S3 environment variables (`LITEBUCKET_BUCKET`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` — plus `AWS_ENDPOINT_URL` for Cloudflare R2/MinIO, or attach a Laravel Cloud Object Storage bucket for **0** manual S3 vars):
+Set `LITEBUCKET_MODE` and your bucket credentials (3 AWS S3 vars: `LITEBUCKET_BUCKET`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`; add `AWS_ENDPOINT_URL` for Cloudflare R2/MinIO; or attach a Laravel Cloud Object Storage bucket for **0** manual S3 vars):
 
-- **Ephemeral clouds** (Laravel Cloud, Fly, Cloud Run, Render, Railway, ECS, K8s): `LITEBUCKET_MODE=auto` activates the in-process **Cloud VFS** automatically (or override anywhere with `LITEBUCKET_MODE=cloud|disk|off`).
-- **Persistent VPS / Kamal servers**: `LITEBUCKET_MODE=auto` keeps local NVMe SQLite in WAL mode and runs an in-process background `WalReplicatorPool` (`flock` handoff, 5m/1h PITR rollups, 7-day retention, `SIGTERM` zero-RPO drain).
+- **Unset / `LITEBUCKET_MODE=off` (default):** plain local SQLite with production WAL pragmas (safe for local dev, `cargo test`, and apps with an `AWS_BUCKET` for file uploads).
+- **`LITEBUCKET_MODE=cloud` (ephemeral clouds):** activates the in-process **Cloud VFS** and fails fast at boot if bucket credentials are missing.
+- **`LITEBUCKET_MODE=disk` (persistent VPS / Kamal / Fly Volume):** keeps local NVMe SQLite in WAL mode, restores any missing DB synchronously before boot finishes, and runs an in-process background `WalReplicatorPool` (`flock` handoff, 5m/1h PITR rollups, 7-day retention, `SIGTERM` zero-RPO drain).
 
 ## Pair with `laravel-tenanted` (1 Line)
 
@@ -38,7 +39,7 @@ laravel::Application::configure()
 
 `t.litebucket()` automatically wires the `sqlx-sqlite`-compatible LiteBucket URL (`tenants/{tenant}/main`), per-tenant HKDF AES-256-GCM encryption (`tenant_key_id`), `check_exists`, `discover_tenants`, and GDPR `on_delete` shred hooks.
 
-Need local SQLite in dev/tests and R2 in production? Use `t.litebucket_from_env()` (activates Cloud VFS automatically on ephemeral clouds with a bucket attached or when `LITEBUCKET_MODE=cloud`). Need a custom prefix? Use `t.litebucket_prefix("orgs")`.
+Need local SQLite in dev/tests and R2 in production? Use `t.litebucket_from_env()` (activates Cloud VFS when `LITEBUCKET_MODE=cloud` is set). Need a custom prefix? Use `t.litebucket_prefix("orgs")`.
 
 ## Included Artisan Commands
 

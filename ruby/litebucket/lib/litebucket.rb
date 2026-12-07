@@ -69,31 +69,19 @@ module LiteBucket
       candidates.find { |p| File.exist?(p) }
     end
 
-    EPHEMERAL_CLOUD_MARKERS = %w[
-      LARAVEL_CLOUD FLY_APP_NAME K_SERVICE RENDER RAILWAY_ENVIRONMENT
-      ECS_CONTAINER_METADATA_URI ECS_CONTAINER_METADATA_URI_V4
-      KUBERNETES_SERVICE_HOST NOMAD_ALLOC_ID VERCEL
-    ].freeze
-
-    # True when running inside a known ephemeral/multi-pod cloud runtime.
-    def ephemeral_cloud?
-      EPHEMERAL_CLOUD_MARKERS.any? { |k| ENV[k] && !ENV[k].strip.empty? }
-    end
-
-    # Unified storage mode (:off, :disk, or :cloud). Reads LITEBUCKET_MODE=auto|disk|cloud|off
-    # (default: auto -> :cloud on ephemeral platforms, :disk on persistent servers/VPS).
+    # Explicit storage mode (:off, :disk, or :cloud). Reads LITEBUCKET_MODE (default :off).
+    # LiteBucket never guesses between local disk and ephemeral cloud from platform heuristics.
     def storage_mode
       case ENV["LITEBUCKET_MODE"].to_s.strip.downcase
-      when "disk", "local", "replicate"             then :disk
-      when "cloud", "vfs", "ephemeral"              then :cloud
-      when "off", "0", "false", "disabled", "none"  then :off
-      else ephemeral_cloud? ? :cloud : :disk
+      when "disk", "local", "replicate" then :disk
+      when "cloud", "vfs", "ephemeral"  then :cloud
+      else :off
       end
     end
 
-    # True when running in Cloud VFS mode with bucket credentials configured.
+    # True when `LITEBUCKET_MODE=cloud` is explicitly enabled.
     def cloud_mode?
-      storage_mode == :cloud && bucket_configured?
+      storage_mode == :cloud
     end
 
     # Register the `litebucket` SQLite VFS permanently for this Ruby process.
@@ -208,12 +196,16 @@ module LiteBucket
       end
     end
 
-    # 1-line `config/database.yml` helper: returns a LiteBucket cloud VFS URI whenever bucket env
-    # vars are present (unless `LITEBUCKET_MODE=disk` or `LITEBUCKET_MODE=off`), or falls back to
-    # a local SQLite path during build steps (`rails assets:precompile`), local dev, or disk VPS deploys.
+    # 1-line `config/database.yml` helper: returns a LiteBucket Cloud VFS URI when
+    # `LITEBUCKET_MODE=cloud` is explicitly set (failing fast if bucket credentials are missing so
+    # an ephemeral container can never silently write to disposable local disk), or falls back to
+    # `fallback` during build steps (`rails assets:precompile`), local dev, tests, or VPS Disk mode.
     def database_uri_from_env(prefix = ENV.fetch("LITEBUCKET_PREFIX", "app/primary"), fallback: "storage/production.sqlite3", **opts)
-      return fallback unless bucket_configured?
-      return fallback if %w[disk local replicate off 0 false disabled none].include?(ENV["LITEBUCKET_MODE"].to_s.strip.downcase)
+      return fallback unless cloud_mode?
+
+      unless bucket_configured?
+        raise "LITEBUCKET_MODE=cloud requires a bucket env var (set LITEBUCKET_BUCKET, AWS_BUCKET, or FILESYSTEM_BUCKET)"
+      end
 
       flush_raw = ENV["LITEBUCKET_FLUSH_MS"] || ENV["LITEBUCKET_FLUSH_INTERVAL_MS"]
       merged = {
@@ -245,15 +237,15 @@ module LiteBucket
       database_uri(prefix, **merged.merge(opts))
     end
 
-    # 1-line `activerecord-tenanted` helper that switches from local SQLite to LiteBucket R2/S3
-    # automatically whenever bucket env vars are present.
+    # 1-line `activerecord-tenanted` helper that switches from local SQLite to LiteBucket Cloud VFS
+    # when `LITEBUCKET_MODE=cloud` is explicitly set (failing fast if bucket credentials are missing).
     def tenanted_database_uri_from_env(
       template = "tenants/%{tenant}/main",
       fallback: "storage/tenants/%{tenant}/main.sqlite3",
       per_tenant_key: true,
       **opts
     )
-      return fallback unless bucket_configured?
+      return fallback unless cloud_mode?
 
       opts = opts.dup
       opts[:tenant_key_id] = "%{tenant}" if per_tenant_key && !opts.key?(:tenant_key_id)

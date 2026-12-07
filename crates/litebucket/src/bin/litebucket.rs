@@ -22,7 +22,7 @@ use litebucket_handoff::litestream::terminate_gracefully;
 use litebucket_vfs::{
     EncryptionKey, ReplicateDbTarget, ReplicatePoolConfig, S3SqliteDb, S3VfsOptions, StorageMode,
     SyncMode, VfsError, VolumeLock, WalReplicatorConfig, WalReplicatorPool, clone_sqlite_prefix,
-    detect_ephemeral_cloud, inspect_prefix_with_store, list_ltx_history, parse_pitr_timestamp,
+    inspect_prefix_with_store, list_ltx_history, parse_pitr_timestamp,
     poll_cdc_events_with_store, pull_sqlite_file, pull_sqlite_file_with_store_opts,
     push_sqlite_file, read_redact_sql, rekey_prefix_with_store, resolve_txid_at_timestamp,
     restore_in_place_with_store, shred_prefix_with_store,
@@ -33,11 +33,11 @@ use tracing::{error, info, warn};
 
 fn print_usage() {
     eprintln!(
-        r#"litebucket {} — Durable SQLite on S3 & Cloudflare R2 (Disk or Cloud, Automatically)
+        r#"litebucket {} — Durable SQLite on S3 & Cloudflare R2 (Disk WAL Replication or Cloud VFS)
 
 USAGE:
-  litebucket replicate [storage_dir] [--db <path>[=<prefix>]]... [--tenants-dir <dir>] [--lock-file <path>] [-- <cmd...>]
-  litebucket run       [--mode auto|disk|cloud] [--storage-dir <dir>] [--no-lease] -- <cmd...>
+  litebucket replicate [storage_dir] [--db <path>[=<prefix>]]... [--tenants-dir <dir>] [--lock-file <path>] [--force-overwrite] [-- <cmd...>]
+  litebucket run       [--mode cloud|disk] [--storage-dir <dir>] [--no-lease] -- <cmd...>
   litebucket init      [--write]
   litebucket doctor
   litebucket inspect   [--prefix <prefix>]
@@ -67,7 +67,7 @@ ENVIRONMENT (3 required):
 OPTIONAL:
   AWS_ENDPOINT_URL           Custom S3 endpoint (R2/MinIO; omitted for standard AWS S3)
   AWS_REGION                 AWS region (default: us-east-1; auto for R2)
-  LITEBUCKET_MODE            auto (default: disk on VPS, cloud on ephemeral platforms), disk, cloud, or off
+  LITEBUCKET_MODE            off (default for app libraries), disk, or cloud (fail-fast if bucket missing)
   LITEBUCKET_ENCRYPTION_KEY  32-byte AES-256-GCM key (64-char hex, base64, or pass:<secret>)
   LITEBUCKET_RETAIN_HOURS    Wall-clock PITR retention window in hours (default: 168 = 7 days)
   LITEBUCKET_PREFIX          Default S3 prefix (default: "app/db")
@@ -928,7 +928,7 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
                 break;
             }
             "--mode" => {
-                let v = args.get(i + 1).ok_or("--mode requires auto|disk|cloud")?;
+                let v = args.get(i + 1).ok_or("--mode requires cloud|disk|off")?;
                 mode_opt = Some(StorageMode::parse(v));
                 i += 2;
             }
@@ -952,13 +952,18 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
         return Err("no app command supplied (use: litebucket run -- <cmd...>)".into());
     }
 
-    let configured_mode = mode_opt.unwrap_or_else(StorageMode::from_env);
-    let resolved_mode = configured_mode.resolve();
+    // `litebucket run` defaults to Cloud VFS when no explicit mode is set (`litebucket replicate`
+    // is the explicit Disk command). Explicit `LITEBUCKET_MODE=off` runs the command untouched.
+    let resolved_mode = match mode_opt {
+        Some(m) => m,
+        None => match std::env::var("LITEBUCKET_MODE").ok().filter(|s| !s.trim().is_empty()) {
+            Some(raw) => StorageMode::parse(&raw),
+            None => StorageMode::Cloud,
+        },
+    };
     info!(
-        configured_mode = configured_mode.as_str(),
-        resolved_mode = resolved_mode.as_str(),
-        cloud_marker = detect_ephemeral_cloud().unwrap_or("none"),
-        "litebucket run resolved storage mode"
+        mode = resolved_mode.as_str(),
+        "litebucket run starting"
     );
 
     if resolved_mode == StorageMode::Off {
@@ -1565,6 +1570,9 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
     if let Some(n) = flag_val(flag_args, "--checkpoint-pages").and_then(|s| s.parse::<usize>().ok())
     {
         rep_cfg.checkpoint_threshold_pages = n;
+    }
+    if flag_args.iter().any(|a| a == "--force-overwrite") {
+        rep_cfg.allow_destructive_shrink = true;
     }
 
     // Parse repeatable `--db <path>[=<prefix>]` targets, or auto-discover a storage directory

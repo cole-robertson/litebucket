@@ -34,7 +34,7 @@ litebucket doctor
 # Replicate local storage/production.sqlite3 + storage/tenants/*.sqlite3 (1s sync, 7d PITR)
 litebucket replicate /rails/storage
 
-# Auto-detect Disk vs Cloud mode and supervise your app
+# Run an app in Cloud VFS mode with fenced lease handoff (or --mode disk for WAL replication)
 litebucket run -- ./your-app
 
 # Push, inspect, time-travel query, and pull/restore
