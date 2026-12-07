@@ -1,6 +1,6 @@
 # laravel-litebucket
 
-> Durable SQLite directly on S3, Cloudflare R2, and Laravel Cloud Object Storage for Laravel for Rust (`laravel-rust 0.2`) and Ruby/Rails — explicit fail-fast `LITEBUCKET_MODE=cloud|disk` (default `off`), 3-env-var AWS S3 defaults, conditional-PUT fencing, LTX2 per-tenant HKDF AES-256-GCM encryption, wall-clock 5m/1h PITR rollups, empty-DB anti-clobber protection, zero-download clones, and 1-line `laravel-tenanted` pairing.
+> Durable SQLite directly on S3, Cloudflare R2, and Laravel Cloud Object Storage for Laravel for Rust (`laravel-rust 0.2`) and Ruby/Rails — standard `DATABASE_URL=litebucket://<prefix>` for ephemeral Cloud VFS, `litebucket replicate` / `bundle exec litebucket-replicate` for persistent VPS WAL replication, 3-env-var AWS S3 defaults (`LITEBUCKET_*` overrides `AWS_*`), conditional-PUT fencing, LTX2 per-tenant HKDF AES-256-GCM encryption, wall-clock 5m/1h PITR rollups, empty-DB anti-clobber protection, zero-download clones, and 1-line `laravel-tenanted` pairing.
 
 - Crate: https://crates.io/crates/laravel-litebucket
 - CLI Crate: https://crates.io/crates/litebucket
@@ -24,13 +24,13 @@ bundle add litebucket
 
 ## Bundled Docs
 
-- `guide.md` — Complete reference: 1-line setup, explicit `StorageMode` (`off`/`disk`/`cloud`), `LiteBucketBuilder`, 3-env-var S3 defaults, Laravel Cloud setup, `t.litebucket()` multi-tenancy, LTX2 encryption & 600k PBKDF2 / HKDF key rotation, PITR & clones, HMAC write forwarding, Prometheus metrics, env vars, and all 11 Artisan commands.
+- `guide.md` — Complete reference: 1-line setup, `DATABASE_URL=litebucket://<prefix>` & `litebucket replicate`, `LiteBucketBuilder`, 3-env-var S3 defaults & `LITEBUCKET_*` isolation, Laravel Cloud setup, `t.litebucket()` multi-tenancy, LTX2 encryption & 600k PBKDF2 / HKDF key rotation, PITR & clones, HMAC write forwarding, Prometheus metrics, env vars, and all 11 Artisan commands.
 
 ---
 
 # Laravel LiteBucket — Complete Reference
 
-`laravel-litebucket` integrates **LiteBucket** (durable SQLite on S3, Cloudflare R2, and Laravel Cloud Object Storage) into `laravel-rust 0.2` with zero sidecars, zero FUSE mounts, and zero database server — supporting explicit, fail-fast **Cloud VFS** (`LITEBUCKET_MODE=cloud`) and **Disk WAL replication** (`LITEBUCKET_MODE=disk`).
+`laravel-litebucket` integrates **LiteBucket** (durable SQLite on S3, Cloudflare R2, and Laravel Cloud Object Storage) into `laravel-rust 0.2` with zero sidecars, zero FUSE mounts, zero mode flags, and zero database server — configured via standard `DATABASE_URL=litebucket://<prefix>` (ephemeral cloud VFS) or `litebucket replicate` (persistent VPS disk).
 
 ---
 
@@ -54,8 +54,7 @@ use laravel_litebucket::prelude::*;
 
 laravel::Application::configure()
     .with_litebucket_using(|b| {
-        b.mode(StorageMode::Cloud)
-            .sync_mode(SyncMode::Batched)
+        b.sync_mode(SyncMode::Batched)
             .disk_cache_mb(64)
             .write_lease(true)
             .compact_every(16);
@@ -64,26 +63,25 @@ laravel::Application::configure()
     .run();
 ```
 
-### Explicit, Fail-Fast `StorageMode` (`LITEBUCKET_MODE=off|disk|cloud`)
+### Standard Configuration: `DATABASE_URL` (Cloud) + `litebucket replicate` (VPS)
 
-LiteBucket **never guesses** between persistent disk and ephemeral cloud from platform heuristics:
+LiteBucket uses zero custom mode flags and never guesses between persistent disk and ephemeral cloud:
 
-- **`StorageMode::Off` (default when `LITEBUCKET_MODE` is unset):** plain local SQLite with production WAL pragmas — safe for local dev, `cargo test`, CLI commands, and apps that already have `AWS_BUCKET` set for file uploads.
-- **`StorageMode::Cloud` (`LITEBUCKET_MODE=cloud`):** registers the in-process S3/R2 **Cloud VFS** as process-default and **fails fast at boot** if bucket credentials are missing (never silently writes to ephemeral container disk).
-- **`StorageMode::Disk` (`LITEBUCKET_MODE=disk`):** keeps local NVMe SQLite in WAL mode, fails fast if bucket credentials are missing, restores any missing DB synchronously before `boot()` returns, and runs an in-process background `WalReplicatorPool` (`flock` lock, O(delta) WAL streaming, 5m/1h immutable PITR rollups, 7-day retention, empty-DB anti-clobber guard, `SIGTERM` zero-RPO final drain).
+- **Local dev & tests (`DATABASE_URL=sqlite://storage/dev.sqlite3`):** plain local SQLite with production WAL pragmas — never touches S3 even if `AWS_BUCKET` is set for file uploads.
+- **Ephemeral cloud VFS (`DATABASE_URL=litebucket://prod/main` or `DB_CONNECTION=litebucket`):** translates `litebucket://<prefix>[?sync=strict&...]` into a `sqlx-sqlite`-compatible VFS URI, registers `"litebucket"` as the process-default VFS, sets the default prefix for `sqlite:*` Artisan commands, and **fails fast at boot** if bucket credentials are missing.
+- **Persistent VPS / Kamal / Fly Volume:** keep `DATABASE_URL=sqlite:///data/production.sqlite3` and run `litebucket replicate /data -- ./your-app` (O(delta) WAL streaming, `flock` handoff, 5m/1h PITR rollups, 7-day retention, cold-start empty-DB anti-clobber guard, `SIGTERM` zero-RPO final drain).
 
 ### `LiteBucketBuilder` Methods
 
 | Method | Default | Purpose |
 |---|---|---|
-| `mode(StorageMode)` | `Off` | `Off` (default), `Disk`, or `Cloud` (fail-fast if bucket credentials missing). Env: `LITEBUCKET_MODE`. |
 | `sync_mode(SyncMode)` | `Batched` | `Batched` (~1 ms local commits, immediate Condvar flush) or `Strict` (durable in bucket before `COMMIT` returns). Env: `LITEBUCKET_SYNC_MODE`. |
 | `write_lease(bool)` | `true` | Fenced single-writer lease in `write_lock.json`. Env: `LITEBUCKET_WRITE_LEASE`. |
 | `disk_cache_mb(usize)` | `64` | L2 NVMe CRC32C-verified page cache budget (`0` disables). Env: `LITEBUCKET_DISK_CACHE_MB`. |
 | `refresh_interval_ms(u64)` | `500` | Reader catch-up poll interval. Env: `LITEBUCKET_REFRESH_MS`. |
 | `compact_every(u64)` | `16` | Auto-compact LTX history into snapshot chunks every N txids (`0` disables). Env: `LITEBUCKET_COMPACT_EVERY`. |
 | `shared_pool(bool)` | `true` | Share L1/L2 caches across pooled connections in one process. |
-| `default_vfs(bool)` | `StorageMode::Cloud` | Force process-default VFS on/off. |
+| `default_vfs(bool)` | `DATABASE_URL=litebucket://...` | Force process-default VFS on/off. |
 | `write_forwarding(bool)` | env (`LITEBUCKET_ADVERTISE_ADDR`) | Enable/disable `WriteForwardingMiddleware`. |
 | `write_forwarding_prefix(prefix)` | `LITEBUCKET_PREFIX` | Scope write forwarding to one prefix. |
 | `without_shutdown_flush()` | flush on | Disable `SIGTERM` drain / `flush_all_open_dbs` listener. |
@@ -93,9 +91,9 @@ LiteBucket **never guesses** between persistent disk and ephemeral cloud from pl
 ## 2. Laravel Cloud Object Storage Auto-Setup (Zero Postgres, Zero Disk)
 
 1. Attach a **Laravel Cloud Object Storage (R2)** bucket to your environment. Laravel Cloud injects `FILESYSTEM_ENDPOINT`, `FILESYSTEM_BUCKET`, `FILESYSTEM_ACCESS_KEY_ID`, `FILESYSTEM_SECRET_ACCESS_KEY`, and `FILESYSTEM_REGION` automatically — `laravel-litebucket` discovers all of them with zero manual S3 credentials.
-2. Set **`LITEBUCKET_MODE=cloud`** (plus an optional encryption key):
+2. Set **`DATABASE_URL=litebucket://prod/main`** (plus an optional encryption key):
    ```dotenv
-   LITEBUCKET_MODE=cloud
+   DATABASE_URL=litebucket://prod/main
    LITEBUCKET_ENCRYPTION_KEY=hex:<64-char-random-hex>
    ```
 3. Wire hybrid strict-central + batched-tenant storage:
@@ -134,7 +132,7 @@ LiteBucket **never guesses** between persistent disk and ephemeral cloud from pl
 | `t.litebucket()` | `tenants/{tenant}/main` | Wires `sqlx-sqlite`-compatible URL with `tenant_key_id={tenant}`, `check_exists`, `discover_tenants`, and GDPR `on_delete` shred. |
 | `t.litebucket_prefix("orgs")` | `orgs/{tenant}/main` | Same, under a custom root prefix. |
 | `t.litebucket_template("apps/{tenant}/db")` | custom | Same, with explicit `{tenant}` template. |
-| `t.litebucket_from_env()` | `tenants/{tenant}/main` | Activates Cloud VFS when `LITEBUCKET_MODE=cloud` (`is_cloud_mode()`); keeps local SQLite in dev, tests, and Disk mode. |
+| `t.litebucket_from_env()` | `tenants/{tenant}/main` | Activates Cloud VFS when `DATABASE_URL=litebucket://...` or `DB_CONNECTION=litebucket` (`is_cloud_mode()`); keeps local SQLite in dev/tests. |
 | `t.litebucket_prefix_from_env("orgs")` | `orgs/{tenant}/main` | Env-gated custom prefix variant. |
 
 ### URL Format Note (`sqlx-sqlite 0.9+`)
@@ -162,6 +160,8 @@ Never pass custom `?prefix=` query parameters in `sqlite://` URLs (`sqlx-sqlite 
 ## 5. S3 / R2 Environment Variable Lookup Order (3 Required for AWS S3)
 
 For standard AWS S3, only **3 variables** are required (`LITEBUCKET_BUCKET`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`) — Endpoint defaults automatically to `https://s3.<region>.amazonaws.com` (`us-east-1`). For Cloudflare R2 or MinIO, also set `AWS_ENDPOINT_URL`.
+
+> **Isolating from other AWS services:** `LITEBUCKET_*` always takes strict precedence over `AWS_*`. If your app already uses `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_BUCKET` for SES, Bedrock, or user file uploads, set `LITEBUCKET_BUCKET`, `LITEBUCKET_ACCESS_KEY_ID`, `LITEBUCKET_SECRET_ACCESS_KEY` (and `LITEBUCKET_ENDPOINT` / `LITEBUCKET_REGION` if different) so LiteBucket uses its own least-privilege IAM credentials with zero conflict.
 
 | Setting | Lookup order | Default |
 |---|---|---|

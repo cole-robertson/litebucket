@@ -42,66 +42,69 @@ pub use wal_replicator::{
     WalReplicatorConfig, WalReplicatorPool, WalSyncReport, discover_tenant_dbs,
 };
 
-/// Explicit storage mode for LiteBucket (`LITEBUCKET_MODE=off|disk|cloud`, default `off`).
+/// Parse a standard `litebucket://<prefix>[?key=val&...]` connection URL into its cleaned S3
+/// prefix and optional query parameters.
 ///
-/// LiteBucket never guesses between local disk and ephemeral cloud from environment heuristics:
-/// - [`StorageMode::Off`] (default): plain local SQLite (safe for local dev, tests, and apps with
-///   unrelated `AWS_BUCKET` upload credentials).
-/// - [`StorageMode::Disk`]: local persistent SQLite file on disk with incremental WAL replication
-///   to S3/R2.
-/// - [`StorageMode::Cloud`]: in-process SQLite VFS backed directly by S3/R2 with lazy 4 KB Range
-///   GETs and L2 cache (for ephemeral or horizontally scaled containers).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum StorageMode {
-    /// Disabled (default): plain local SQLite — never touches S3/R2 implicitly.
-    #[default]
-    Off,
-    /// Local persistent SQLite file on disk with incremental WAL replication to S3/R2.
-    Disk,
-    /// Ephemeral/multi-pod Cloud VFS backed directly by S3/R2 with lazy 4 KB Range GETs & L2 cache.
-    Cloud,
-}
-
-impl StorageMode {
-    /// Parse `"off"`, `"disk"`, or `"cloud"` (case-insensitive; unknown/empty defaults to [`StorageMode::Off`]).
-    pub fn parse(raw: &str) -> Self {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "disk" | "local" | "replicate" => Self::Disk,
-            "cloud" | "vfs" | "ephemeral" => Self::Cloud,
-            _ => Self::Off,
+/// Returns `None` if `url` does not start with `litebucket://` or if the prefix is empty or
+/// contains path traversal segments (`..`).
+pub fn parse_litebucket_url(url: &str) -> Option<(String, Vec<(String, String)>)> {
+    let trimmed = url.trim();
+    let rest = trimmed.strip_prefix("litebucket://")?;
+    let (raw_prefix, raw_query) = match rest.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (rest, None),
+    };
+    let prefix = raw_prefix.trim_matches('/');
+    if prefix.is_empty()
+        || prefix.contains('\0')
+        || prefix.contains('\\')
+        || prefix.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return None;
+    }
+    let mut params = Vec::new();
+    if let Some(q) = raw_query {
+        for pair in q.split('&') {
+            let pair = pair.trim();
+            if pair.is_empty() {
+                continue;
+            }
+            let (k, v) = match pair.split_once('=') {
+                Some((k, v)) => (k.trim(), v.trim()),
+                None => (pair, "1"),
+            };
+            if !k.is_empty() {
+                params.push((k.to_string(), v.to_string()));
+            }
         }
     }
-
-    /// Read `LITEBUCKET_MODE` from environment (defaults to [`StorageMode::Off`]).
-    pub fn from_env() -> Self {
-        std::env::var("LITEBUCKET_MODE")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| Self::parse(&s))
-            .unwrap_or(Self::Off)
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Disk => "disk",
-            Self::Cloud => "cloud",
-        }
-    }
+    Some((prefix.to_string(), params))
 }
 
 #[cfg(test)]
-mod storage_mode_tests {
+mod litebucket_url_tests {
     use super::*;
 
     #[test]
-    fn parses_storage_modes_cleanly() {
-        assert_eq!(StorageMode::default(), StorageMode::Off);
-        assert_eq!(StorageMode::parse("disk"), StorageMode::Disk);
-        assert_eq!(StorageMode::parse("cloud"), StorageMode::Cloud);
-        assert_eq!(StorageMode::parse("VFS"), StorageMode::Cloud);
-        assert_eq!(StorageMode::parse("off"), StorageMode::Off);
-        assert_eq!(StorageMode::parse("false"), StorageMode::Off);
-        assert_eq!(StorageMode::parse("unknown"), StorageMode::Off);
+    fn parses_litebucket_urls_and_rejects_traversal() {
+        assert_eq!(parse_litebucket_url("sqlite://storage/dev.sqlite3"), None);
+        assert_eq!(parse_litebucket_url("litebucket://"), None);
+        assert_eq!(parse_litebucket_url("litebucket://../etc/passwd"), None);
+        assert_eq!(parse_litebucket_url("litebucket://prod/../other"), None);
+
+        let (pfx, params) = parse_litebucket_url("litebucket://prod/main").unwrap();
+        assert_eq!(pfx, "prod/main");
+        assert!(params.is_empty());
+
+        let (pfx, params) =
+            parse_litebucket_url("litebucket:///prod/main/?sync=strict&disk_cache_mb=128").unwrap();
+        assert_eq!(pfx, "prod/main");
+        assert_eq!(
+            params,
+            vec![
+                ("sync".to_string(), "strict".to_string()),
+                ("disk_cache_mb".to_string(), "128".to_string()),
+            ]
+        );
     }
 }

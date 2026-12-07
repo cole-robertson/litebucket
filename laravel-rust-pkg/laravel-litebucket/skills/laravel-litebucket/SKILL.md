@@ -1,11 +1,11 @@
 ---
 name: laravel-litebucket
-description: Integrates LiteBucket durable SQLite on S3, Cloudflare R2, and Laravel Cloud Object Storage into Laravel for Rust apps using laravel-litebucket. Use when configuring S3/R2 SQLite VFS (LITEBUCKET_MODE=cloud) or Disk WAL replication (LITEBUCKET_MODE=disk), Laravel Cloud setup, pairing with laravel-tenanted (t.litebucket()), per-tenant HKDF encryption, PITR, clones, write forwarding, Prometheus metrics, or sqlite:* Artisan commands.
+description: Integrates LiteBucket durable SQLite on S3, Cloudflare R2, and Laravel Cloud Object Storage into Laravel for Rust apps using laravel-litebucket. Use when configuring S3/R2 SQLite VFS (DATABASE_URL=litebucket://<prefix>) or VPS WAL replication (litebucket replicate), Laravel Cloud setup, pairing with laravel-tenanted (t.litebucket()), per-tenant HKDF encryption, PITR, clones, write forwarding, Prometheus metrics, or sqlite:* Artisan commands.
 ---
 
 # Laravel LiteBucket (`laravel-litebucket`)
 
-`laravel-litebucket` runs SQLite **directly on S3, Cloudflare R2, and Laravel Cloud Object Storage** with zero sidecars, zero FUSE mounts, zero proxy, and zero Postgres bill — supporting explicit, fail-fast **Cloud VFS** (`LITEBUCKET_MODE=cloud`) for ephemeral containers and **in-process Disk WAL replication** (`LITEBUCKET_MODE=disk`) for persistent VPS/Kamal hosts (default `off` = plain local SQLite).
+`laravel-litebucket` runs SQLite **directly on S3, Cloudflare R2, and Laravel Cloud Object Storage** with zero sidecars, zero FUSE mounts, zero mode flags, zero proxy, and zero Postgres bill — configured via standard `DATABASE_URL=litebucket://<prefix>` for ephemeral Cloud VFS (fails fast if bucket credentials are missing) or `litebucket replicate` for persistent VPS hosts.
 
 ## 1. Consult the Installed Crate Docs First
 
@@ -31,11 +31,12 @@ If the crate is not yet in `Cargo.toml`, fetch `https://litebucket.dev/llms.txt`
    - Always use `laravel_litebucket::database_url("app/main")`, `database_url_strict("central/main")`, `tenanted_database_url("tenants/{tenant}/main")`, or `t.litebucket()` / `t.litebucket_from_env()`. These emit RFC 3986 matrix parameters (`sqlite://tenants/{tenant}/main;prefix=...;tenant_key_id={tenant}?mode=rwc&vfs=litebucket`) parsed cleanly by both `sqlx-sqlite` and `litebucket-vfs`.
 3. **3-env-var AWS S3 setup & 0-credential Laravel Cloud auto-setup:**
    - For AWS S3, only `LITEBUCKET_BUCKET`, `AWS_ACCESS_KEY_ID`, and `AWS_SECRET_ACCESS_KEY` are required (`AWS_ENDPOINT_URL` defaults to `https://s3.<region>.amazonaws.com`, region `us-east-1`; set `AWS_ENDPOINT_URL` for Cloudflare R2/MinIO).
-   - On **Laravel Cloud**, attach a Laravel Cloud Object Storage (R2) bucket: `FILESYSTEM_*` credentials are injected automatically, so you only set **`LITEBUCKET_MODE=cloud`** (zero manual S3 credentials; fails fast if the bucket isn't attached) and optional `LITEBUCKET_ENCRYPTION_KEY=hex:<64 hex chars>` (or `pass:...`, stretched with 600,000 PBKDF2-HMAC-SHA256 iterations).
+   - On **Laravel Cloud**, attach a Laravel Cloud Object Storage (R2) bucket: `FILESYSTEM_*` credentials are injected automatically, so you only set **`DATABASE_URL=litebucket://prod/main`** (zero manual S3 credentials; fails fast if the bucket isn't attached) and optional `LITEBUCKET_ENCRYPTION_KEY=hex:<64 hex chars>` (or `pass:...`, stretched with 600,000 PBKDF2-HMAC-SHA256 iterations).
+   - If the app already uses `AWS_*` for other AWS services (SES, uploads, another R2 account), use `LITEBUCKET_BUCKET`, `LITEBUCKET_ACCESS_KEY_ID`, `LITEBUCKET_SECRET_ACCESS_KEY`, `LITEBUCKET_ENDPOINT`, `LITEBUCKET_REGION` — `LITEBUCKET_*` always overrides `AWS_*`.
 4. **Always use hybrid durability for central + tenant databases:**
    - Use `database_url_strict("central/main")` for central auth/org/billing DBs (every commit is durable in S3/R2 before returning — zero RPO).
    - Use `t.litebucket()` or `t.litebucket_from_env()` for tenant DBs (Batched sub-ms writes, per-tenant HKDF AES-256-GCM encryption with LTX2 AAD via `tenant_key_id={tenant}`, existence check, discovery, and GDPR shred on `tenant:delete`).
-   - Use `t.litebucket_from_env()` when you want local SQLite during `cargo test` and local dev, and R2 Cloud VFS whenever `LITEBUCKET_MODE=cloud` is set.
+   - Use `t.litebucket_from_env()` when you want local SQLite during `cargo test` and local dev, and R2 Cloud VFS whenever `DATABASE_URL=litebucket://...` or `DB_CONNECTION=litebucket` is set.
 5. **PITR timestamp syntax:**
    - Relative offsets use `-10m`, `-2h`, `-7d` (NOT `"10m ago"`).
    - With clap CLI/Artisan flags, always write `--at=-10m` (with `=`) so clap does not parse `-10m` as a short flag.
@@ -48,7 +49,7 @@ If the crate is not yet in `Cargo.toml`, fetch `https://litebucket.dev/llms.txt`
 
 ## 3. Canonical Setup Patterns
 
-### Single-database app (1 line — set LITEBUCKET_MODE=cloud or disk in production)
+### Single-database app (1 line — set DATABASE_URL=litebucket://prod/main in cloud prod)
 ```rust
 use laravel_litebucket::prelude::*;
 
@@ -95,8 +96,7 @@ use laravel_litebucket::prelude::*;
 
 laravel::Application::configure()
     .with_litebucket_using(|b| {
-        b.mode(StorageMode::Cloud)
-            .sync_mode(SyncMode::Batched)
+        b.sync_mode(SyncMode::Batched)
             .disk_cache_mb(64)
             .write_lease(true)
             .compact_every(32);

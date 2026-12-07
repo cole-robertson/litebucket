@@ -1,6 +1,6 @@
 # laravel-litebucket
 
-First-class `laravel-rust` integration for **LiteBucket** — durable SQLite on S3, Cloudflare R2, and Laravel Cloud Object Storage with 1-line setup and explicit, fail-fast `cloud` / `disk` modes.
+First-class `laravel-rust` integration for **LiteBucket** — durable SQLite on S3, Cloudflare R2, and Laravel Cloud Object Storage with 1-line setup via standard `DATABASE_URL=litebucket://<prefix>`.
 
 Docs: [https://litebucket.dev](https://litebucket.dev) · Live R2 Demo: [https://demo.litebucket.dev](https://demo.litebucket.dev) ([source](https://github.com/cole-robertson/litebucket-laravel-demo))
 
@@ -15,11 +15,11 @@ laravel::Application::configure()
     .run();
 ```
 
-Set `LITEBUCKET_MODE` and your bucket credentials (3 AWS S3 vars: `LITEBUCKET_BUCKET`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`; add `AWS_ENDPOINT_URL` for Cloudflare R2/MinIO; or attach a Laravel Cloud Object Storage bucket for **0** manual S3 vars):
+Choose your database the standard way — **zero mode flags**:
 
-- **Unset / `LITEBUCKET_MODE=off` (default):** plain local SQLite with production WAL pragmas (safe for local dev, `cargo test`, and apps with an `AWS_BUCKET` for file uploads).
-- **`LITEBUCKET_MODE=cloud` (ephemeral clouds):** activates the in-process **Cloud VFS** and fails fast at boot if bucket credentials are missing.
-- **`LITEBUCKET_MODE=disk` (persistent VPS / Kamal / Fly Volume):** keeps local NVMe SQLite in WAL mode, restores any missing DB synchronously before boot finishes, and runs an in-process background `WalReplicatorPool` (`flock` handoff, 5m/1h PITR rollups, 7-day retention, `SIGTERM` zero-RPO drain).
+- **Local dev & tests:** `DATABASE_URL=sqlite://storage/dev.sqlite3` — plain local SQLite with production WAL pragmas (never touches S3, even if `AWS_BUCKET` is set for file uploads).
+- **Ephemeral cloud (Laravel Cloud, Fly, Cloud Run, K8s):** set **`DATABASE_URL=litebucket://prod/main`** (optional `?sync=strict`). Fails fast at boot if bucket credentials are missing. On Laravel Cloud, attach an Object Storage bucket for **0** manual S3 vars; elsewhere set `LITEBUCKET_BUCKET`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` (or `LITEBUCKET_ACCESS_KEY_ID` / `LITEBUCKET_SECRET_ACCESS_KEY` if `AWS_*` is used for other AWS services).
+- **Persistent VPS / Kamal / Fly Volume:** keep `DATABASE_URL=sqlite:///data/production.sqlite3` and run `litebucket replicate /data -- ./your-app` (Litestream precedent).
 
 ## Pair with `laravel-tenanted` (1 Line)
 
@@ -39,7 +39,7 @@ laravel::Application::configure()
 
 `t.litebucket()` automatically wires the `sqlx-sqlite`-compatible LiteBucket URL (`tenants/{tenant}/main`), per-tenant HKDF AES-256-GCM encryption (`tenant_key_id`), `check_exists`, `discover_tenants`, and GDPR `on_delete` shred hooks.
 
-Need local SQLite in dev/tests and R2 in production? Use `t.litebucket_from_env()` (activates Cloud VFS when `LITEBUCKET_MODE=cloud` is set). Need a custom prefix? Use `t.litebucket_prefix("orgs")`.
+Need local SQLite in dev/tests and R2 in production? Use `t.litebucket_from_env()` (activates Cloud VFS when `DATABASE_URL=litebucket://...` or `DB_CONNECTION=litebucket` is set). Need a custom prefix? Use `t.litebucket_prefix("orgs")`.
 
 ## Included Artisan Commands
 

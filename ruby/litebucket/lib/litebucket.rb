@@ -69,19 +69,35 @@ module LiteBucket
       candidates.find { |p| File.exist?(p) }
     end
 
-    # Explicit storage mode (:off, :disk, or :cloud). Reads LITEBUCKET_MODE (default :off).
-    # LiteBucket never guesses between local disk and ephemeral cloud from platform heuristics.
-    def storage_mode
-      case ENV["LITEBUCKET_MODE"].to_s.strip.downcase
-      when "disk", "local", "replicate" then :disk
-      when "cloud", "vfs", "ephemeral"  then :cloud
-      else :off
+    # Parse a standard `litebucket://<prefix>[?sync=strict&...]` URL into `[prefix, params_hash]`.
+    # Returns `nil` if `url` does not start with `litebucket://` or contains invalid traversal segments.
+    def parse_url(url)
+      raw = url.to_s.strip
+      return nil unless raw.start_with?("litebucket://")
+
+      rest = raw.delete_prefix("litebucket://")
+      raw_prefix, raw_query = rest.split("?", 2)
+      prefix = raw_prefix.to_s.gsub(%r{\A/+|/+\z}, "")
+      return nil if prefix.empty? || prefix.include?("\0") || prefix.include?("\\")
+      return nil if prefix.split("/").any? { |seg| seg.empty? || seg == "." || seg == ".." }
+
+      params = {}
+      if raw_query && !raw_query.empty?
+        raw_query.split("&").each do |pair|
+          next if pair.empty?
+
+          k, v = pair.split("=", 2)
+          next if k.to_s.strip.empty?
+
+          params[k.strip.downcase] = (v || "1").strip
+        end
       end
+      [prefix, params]
     end
 
-    # True when `LITEBUCKET_MODE=cloud` is explicitly enabled.
+    # True when `DATABASE_URL` uses the `litebucket://` scheme.
     def cloud_mode?
-      storage_mode == :cloud
+      !parse_url(ENV["DATABASE_URL"]).nil?
     end
 
     # Register the `litebucket` SQLite VFS permanently for this Ruby process.
@@ -196,56 +212,73 @@ module LiteBucket
       end
     end
 
-    # 1-line `config/database.yml` helper: returns a LiteBucket Cloud VFS URI when
-    # `LITEBUCKET_MODE=cloud` is explicitly set (failing fast if bucket credentials are missing so
-    # an ephemeral container can never silently write to disposable local disk), or falls back to
-    # `fallback` during build steps (`rails assets:precompile`), local dev, tests, or VPS Disk mode.
+    # 1-line `config/database.yml` helper for ephemeral cloud deployments:
+    # - During Docker build (`SECRET_KEY_BASE_DUMMY=1`), returns `fallback` cleanly.
+    # - When `DATABASE_URL=litebucket://<prefix>[?sync=strict&...]` is set, uses that prefix/params
+    #   and FAILS FAST if bucket credentials are missing (never silently writes to disposable disk).
+    # - Otherwise, if `LITEBUCKET_BUCKET` / `FILESYSTEM_BUCKET` / `AWS_BUCKET` is configured inside
+    #   your `production:` block, returns a LiteBucket VFS URI for `prefix`; else returns `fallback`.
     def database_uri_from_env(prefix = ENV.fetch("LITEBUCKET_PREFIX", "app/primary"), fallback: "storage/production.sqlite3", **opts)
-      return fallback unless cloud_mode?
+      return fallback if ENV["SECRET_KEY_BASE_DUMMY"] && !ENV["SECRET_KEY_BASE_DUMMY"].strip.empty?
 
-      unless bucket_configured?
-        raise "LITEBUCKET_MODE=cloud requires a bucket env var (set LITEBUCKET_BUCKET, AWS_BUCKET, or FILESYSTEM_BUCKET)"
+      parsed = parse_url(ENV["DATABASE_URL"])
+      if parsed
+        unless bucket_configured?
+          raise "DATABASE_URL=litebucket://... requires a bucket env var (set LITEBUCKET_BUCKET, FILESYSTEM_BUCKET, or AWS_BUCKET)"
+        end
+        url_prefix, url_params = parsed
+        prefix = url_prefix if prefix == ENV.fetch("LITEBUCKET_PREFIX", "app/primary") || prefix.to_s.empty?
+      else
+        return fallback unless bucket_configured?
+        url_params = {}
       end
 
-      flush_raw = ENV["LITEBUCKET_FLUSH_MS"] || ENV["LITEBUCKET_FLUSH_INTERVAL_MS"]
+      flush_raw = url_params["flush_ms"] || ENV["LITEBUCKET_FLUSH_MS"] || ENV["LITEBUCKET_FLUSH_INTERVAL_MS"]
       merged = {
-        sync: ENV.fetch("LITEBUCKET_SYNC_MODE", "batched").to_sym,
+        sync: (url_params["sync"] || ENV.fetch("LITEBUCKET_SYNC_MODE", "batched")).to_sym,
         flush_ms: (flush_raw && !flush_raw.strip.empty? ? flush_raw : "100").to_i,
-        disk_cache_mb: ENV.fetch("LITEBUCKET_DISK_CACHE_MB", "64").to_i,
-        compact_every: ENV.fetch("LITEBUCKET_COMPACT_EVERY", "16").to_i,
-        retain_txids: ENV.fetch("LITEBUCKET_RETAIN_TXIDS", "32").to_i
+        disk_cache_mb: (url_params["disk_cache_mb"] || ENV.fetch("LITEBUCKET_DISK_CACHE_MB", "64")).to_i,
+        compact_every: (url_params["compact_every"] || ENV.fetch("LITEBUCKET_COMPACT_EVERY", "16")).to_i,
+        retain_txids: (url_params["retain_txids"] || ENV.fetch("LITEBUCKET_RETAIN_TXIDS", "32")).to_i
       }
-      if ENV["LITEBUCKET_WRITE_LEASE"] && !ENV["LITEBUCKET_WRITE_LEASE"].strip.empty?
-        merged[:write_lease] = %w[1 true yes].include?(ENV["LITEBUCKET_WRITE_LEASE"].strip.downcase)
+      wl = url_params["write_lease"] || ENV["LITEBUCKET_WRITE_LEASE"]
+      if wl && !wl.strip.empty?
+        merged[:write_lease] = %w[1 true yes].include?(wl.strip.downcase)
       end
-      if ENV["LITEBUCKET_REFRESH_MS"] && !ENV["LITEBUCKET_REFRESH_MS"].strip.empty?
-        merged[:refresh_ms] = ENV["LITEBUCKET_REFRESH_MS"].to_i
+      rm = url_params["refresh_ms"] || ENV["LITEBUCKET_REFRESH_MS"]
+      if rm && !rm.strip.empty?
+        merged[:refresh_ms] = rm.to_i
       end
-      retain_hours_raw = ENV["LITEBUCKET_RETAIN_HOURS"]
+      retain_hours_raw = url_params["retain_hours"] || ENV["LITEBUCKET_RETAIN_HOURS"]
       if retain_hours_raw && !retain_hours_raw.strip.empty?
         merged[:retain_hours] = retain_hours_raw.to_i
       end
-      if %w[1 true yes].include?(ENV["LITEBUCKET_DISK_CACHE_PERSISTENT"].to_s.strip.downcase)
+      dcp = url_params["disk_cache_persistent"] || ENV["LITEBUCKET_DISK_CACHE_PERSISTENT"]
+      if %w[1 true yes].include?(dcp.to_s.strip.downcase)
         merged[:disk_cache_persistent] = true
       end
-      if ENV["LITEBUCKET_PREFETCH"] && !ENV["LITEBUCKET_PREFETCH"].strip.empty?
-        merged[:prefetch] = ENV["LITEBUCKET_PREFETCH"].strip
+      pf = url_params["prefetch"] || ENV["LITEBUCKET_PREFETCH"]
+      if pf && !pf.strip.empty?
+        merged[:prefetch] = pf.strip
       end
-      if ENV["LITEBUCKET_PREFETCH_MB"] && !ENV["LITEBUCKET_PREFETCH_MB"].strip.empty?
-        merged[:prefetch_mb] = ENV["LITEBUCKET_PREFETCH_MB"].to_i
+      pfm = url_params["prefetch_mb"] || ENV["LITEBUCKET_PREFETCH_MB"]
+      if pfm && !pfm.strip.empty?
+        merged[:prefetch_mb] = pfm.to_i
       end
       database_uri(prefix, **merged.merge(opts))
     end
 
-    # 1-line `activerecord-tenanted` helper that switches from local SQLite to LiteBucket Cloud VFS
-    # when `LITEBUCKET_MODE=cloud` is explicitly set (failing fast if bucket credentials are missing).
+    # 1-line `activerecord-tenanted` helper for `config/database.yml` (`production:`):
+    # switches to LiteBucket Cloud VFS when `DATABASE_URL=litebucket://...` or bucket env vars are
+    # configured, and falls back cleanly during `SECRET_KEY_BASE_DUMMY=1` builds or local dev/tests.
     def tenanted_database_uri_from_env(
       template = "tenants/%{tenant}/main",
       fallback: "storage/tenants/%{tenant}/main.sqlite3",
       per_tenant_key: true,
       **opts
     )
-      return fallback unless cloud_mode?
+      return fallback if ENV["SECRET_KEY_BASE_DUMMY"] && !ENV["SECRET_KEY_BASE_DUMMY"].strip.empty?
+      return fallback unless cloud_mode? || bucket_configured?
 
       opts = opts.dup
       opts[:tenant_key_id] = "%{tenant}" if per_tenant_key && !opts.key?(:tenant_key_id)

@@ -34,7 +34,7 @@ litebucket doctor
 # Replicate local storage/production.sqlite3 + storage/tenants/*.sqlite3 (1s sync, 7d PITR)
 litebucket replicate /rails/storage
 
-# Run an app in Cloud VFS mode with fenced lease handoff (or --mode disk for WAL replication)
+# Run an app in Cloud VFS mode with fenced lease handoff (sets DATABASE_URL=litebucket://<prefix>)
 litebucket run -- ./your-app
 
 # Push, inspect, time-travel query, and pull/restore

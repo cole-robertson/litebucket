@@ -262,21 +262,21 @@ class LiteBucketTest < Minitest::Test
     default_uri = LiteBucket.database_uri("app/primary")
     assert_includes default_uri, "compact_every=16"
 
-    saved = %w[LITEBUCKET_MODE LITEBUCKET_BUCKET FILESYSTEM_BUCKET AWS_BUCKET S3_BUCKET LITEBUCKET_SYNC_MODE LITEBUCKET_COMPACT_EVERY].to_h { |k| [k, ENV[k]] }
+    saved = %w[DATABASE_URL SECRET_KEY_BASE_DUMMY LITEBUCKET_BUCKET FILESYSTEM_BUCKET AWS_BUCKET S3_BUCKET LITEBUCKET_SYNC_MODE LITEBUCKET_COMPACT_EVERY].to_h { |k| [k, ENV[k]] }
     begin
       saved.each_key { |k| ENV.delete(k) }
       refute LiteBucket.bucket_configured?
       assert_equal "storage/production.sqlite3", LiteBucket.database_uri_from_env("app/primary")
       assert_equal "storage/tenants/%{tenant}/main.sqlite3", LiteBucket.tenanted_database_uri_from_env
 
-      # Unrelated AWS_BUCKET (e.g. ActiveStorage uploads) must NOT activate Cloud VFS when mode is unset!
-      ENV["AWS_BUCKET"] = "my-uploads-bucket"
-      assert LiteBucket.bucket_configured?
-      assert_equal "storage/production.sqlite3", LiteBucket.database_uri_from_env("app/primary")
+      # Fail-fast: DATABASE_URL=litebucket://... without bucket creds must raise loudly!
+      ENV["DATABASE_URL"] = "litebucket://rails-demo/primary?sync=strict"
+      assert LiteBucket.cloud_mode?
+      assert_raises(RuntimeError) { LiteBucket.database_uri_from_env }
 
-      ENV["LITEBUCKET_MODE"] = "cloud"
-      ENV["LITEBUCKET_SYNC_MODE"] = "strict"
-      uri = LiteBucket.database_uri_from_env("rails-demo/primary")
+      ENV["LITEBUCKET_BUCKET"] = "my-r2-bucket"
+      assert LiteBucket.bucket_configured?
+      uri = LiteBucket.database_uri_from_env
       assert_includes uri, "file:rails-demo/primary?"
       assert_includes uri, "sync=strict"
       assert_includes uri, "compact_every=16"
@@ -284,9 +284,9 @@ class LiteBucketTest < Minitest::Test
       t_uri = LiteBucket.tenanted_database_uri_from_env
       assert_includes t_uri, "tenant_key_id=%{tenant}"
 
-      # Fail-fast: LITEBUCKET_MODE=cloud without any bucket env var must raise loudly!
-      ENV.delete("AWS_BUCKET")
-      assert_raises(RuntimeError) { LiteBucket.database_uri_from_env("rails-demo/primary") }
+      # Docker assets:precompile (SECRET_KEY_BASE_DUMMY=1) must always fall back cleanly!
+      ENV["SECRET_KEY_BASE_DUMMY"] = "1"
+      assert_equal "storage/production.sqlite3", LiteBucket.database_uri_from_env
     ensure
       saved.each { |k, v| v.nil? ? ENV.delete(k) : ENV[k] = v }
     end
@@ -294,7 +294,8 @@ class LiteBucketTest < Minitest::Test
 
   def test_database_uri_from_env_respects_all_tuning_env_vars
     keys = %w[
-      LITEBUCKET_MODE
+      DATABASE_URL
+      SECRET_KEY_BASE_DUMMY
       AWS_BUCKET
       LITEBUCKET_WRITE_LEASE
       LITEBUCKET_REFRESH_MS
@@ -308,7 +309,6 @@ class LiteBucketTest < Minitest::Test
     saved = keys.to_h { |k| [k, ENV[k]] }
     begin
       keys.each { |k| ENV.delete(k) }
-      ENV["LITEBUCKET_MODE"] = "cloud"
       ENV["AWS_BUCKET"] = "my-r2-bucket"
       ENV["LITEBUCKET_WRITE_LEASE"] = "0"
       ENV["LITEBUCKET_REFRESH_MS"] = "2500"
@@ -374,14 +374,13 @@ class LiteBucketTest < Minitest::Test
   end
 
   def test_rails8_solid_uri_helpers_and_gemspec_version
-    saved = %w[LITEBUCKET_MODE AWS_BUCKET LITEBUCKET_PREFIX LITEBUCKET_BUCKET FILESYSTEM_BUCKET S3_BUCKET].to_h { |k| [k, ENV[k]] }
+    saved = %w[DATABASE_URL SECRET_KEY_BASE_DUMMY AWS_BUCKET LITEBUCKET_PREFIX LITEBUCKET_BUCKET FILESYSTEM_BUCKET S3_BUCKET].to_h { |k| [k, ENV[k]] }
     begin
       saved.each_key { |k| ENV.delete(k) }
       assert_equal "storage/production_queue.sqlite3", LiteBucket.queue_database_uri_from_env
       assert_equal "storage/production_cable.sqlite3", LiteBucket.cable_database_uri_from_env
       assert_equal "storage/production_cache.sqlite3", LiteBucket.cache_database_uri_from_env
 
-      ENV["LITEBUCKET_MODE"] = "cloud"
       ENV["AWS_BUCKET"] = "my-bucket"
       ENV["LITEBUCKET_PREFIX"] = "myapp/primary"
       assert_includes LiteBucket.queue_database_uri_from_env, "file:myapp/queue?"
@@ -559,39 +558,14 @@ class LiteBucketTest < Minitest::Test
     end
   end
 
-  def test_explicit_storage_modes_fail_fast_and_exe_present
-    saved = %w[LITEBUCKET_MODE LITEBUCKET_BUCKET FLY_APP_NAME].to_h { |k| [k, ENV[k]] }
-    begin
-      %w[LITEBUCKET_MODE LITEBUCKET_BUCKET FLY_APP_NAME].each { |k| ENV.delete(k) }
-      assert_equal :off, LiteBucket.storage_mode
-      assert_equal false, LiteBucket.cloud_mode?
+  def test_litebucket_url_parsing_and_exe_present
+    assert_nil LiteBucket.parse_url("sqlite://storage/dev.sqlite3")
+    assert_nil LiteBucket.parse_url("litebucket://")
+    assert_nil LiteBucket.parse_url("litebucket://../escape")
+    assert_equal ["prod/main", { "sync" => "strict" }],
+                 LiteBucket.parse_url("litebucket://prod/main?sync=strict")
 
-      # Platform env vars alone must NEVER guess a storage mode!
-      ENV["FLY_APP_NAME"] = "my-fly-app"
-      assert_equal :off, LiteBucket.storage_mode
-
-      ENV["LITEBUCKET_MODE"] = "disk"
-      assert_equal :disk, LiteBucket.storage_mode
-      ENV["LITEBUCKET_BUCKET"] = "test-bucket"
-      assert_equal "storage/production.sqlite3", LiteBucket.database_uri_from_env("app/primary")
-
-      ENV["LITEBUCKET_MODE"] = "cloud"
-      assert_equal :cloud, LiteBucket.storage_mode
-      assert_equal true, LiteBucket.cloud_mode?
-      assert_includes LiteBucket.database_uri_from_env("app/primary"), "vfs=litebucket"
-
-      ENV.delete("LITEBUCKET_BUCKET")
-      assert_raises(RuntimeError) { LiteBucket.database_uri_from_env("app/primary") }
-
-      ENV["LITEBUCKET_MODE"] = "off"
-      assert_equal :off, LiteBucket.storage_mode
-      assert_equal false, LiteBucket.cloud_mode?
-      assert_equal "storage/production.sqlite3", LiteBucket.database_uri_from_env("app/primary")
-
-      exe = File.expand_path("../exe/litebucket-replicate", __dir__)
-      assert File.executable?(exe), "exe/litebucket-replicate must be executable"
-    ensure
-      saved.each { |k, v| v.nil? ? ENV.delete(k) : ENV[k] = v }
-    end
+    exe = File.expand_path("../exe/litebucket-replicate", __dir__)
+    assert File.executable?(exe), "exe/litebucket-replicate must be executable"
   end
 end

@@ -47,7 +47,7 @@
 //! `t.litebucket()` automatically wires [`tenanted_database_url`], [`s3_tenant_exists`],
 //! [`s3_discover_tenants`], and [`s3_shred_tenant`] for `"tenants/{tenant}/main"`.
 //! Use `t.litebucket_from_env()` to keep local SQLite in dev/tests and activate Cloud VFS
-//! explicitly whenever `LITEBUCKET_MODE=cloud` is set.
+//! whenever `DATABASE_URL=litebucket://...` (or `DB_CONNECTION=litebucket`) is set.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -61,17 +61,16 @@ use litebucket_vfs::{DefaultVfsDefaults, S3SqliteDb, S3VfsOptions};
 
 pub use litebucket_vfs::{
     CdcCommitEvent, CloneReport, CompactGcReport, EncryptionKey, InspectReport, LtxFrameInfo,
-    PullReport, ShredReport, StorageMode, SyncMode, VfsError, VfsStats,
-    all_open_dbs_prometheus_metrics, all_open_dbs_stats, begin_shutdown_drain, catch_up_to_txid,
-    current_write_owner_addr, current_write_owner_addr_or_probe,
-    effective_txid_for_prefix, flush_all_open_dbs, flush_prefix, flush_staged_dbs,
-    invalidate_cached_write_owner, is_draining, pull_sqlite_file, sanitize_tenant_id,
-    try_flush_all_open_dbs,
+    PullReport, ShredReport, SyncMode, VfsError, VfsStats, all_open_dbs_prometheus_metrics,
+    all_open_dbs_stats, begin_shutdown_drain, catch_up_to_txid, current_write_owner_addr,
+    current_write_owner_addr_or_probe, effective_txid_for_prefix, flush_all_open_dbs, flush_prefix,
+    flush_staged_dbs, invalidate_cached_write_owner, is_draining, parse_litebucket_url,
+    pull_sqlite_file, sanitize_tenant_id, try_flush_all_open_dbs,
 };
 
 /// Common imports for 1-line LiteBucket setup (`use laravel_litebucket::prelude::*;`).
 pub mod prelude {
-    pub use crate::{LiteBucketBuilder, StorageMode, SyncMode, WithLiteBucket};
+    pub use crate::{LiteBucketBuilder, SyncMode, WithLiteBucket};
     #[cfg(feature = "tenanted")]
     pub use crate::LiteBucketTenancy;
 }
@@ -80,19 +79,77 @@ fn is_truthy_env(val: &str) -> bool {
     matches!(val.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
 }
 
-/// Returns `true` when `LITEBUCKET_MODE=cloud` is explicitly set.
+/// Returns `true` when Cloud VFS is configured via `DATABASE_URL=litebucket://<prefix>` or
+/// `DB_CONNECTION=litebucket`.
 pub fn is_cloud_mode() -> bool {
-    StorageMode::from_env() == StorageMode::Cloud
+    std::env::var("DATABASE_URL")
+        .ok()
+        .and_then(|u| parse_litebucket_url(&u))
+        .is_some()
+        || std::env::var("DB_CONNECTION")
+            .ok()
+            .map(|v| v.trim().eq_ignore_ascii_case("litebucket"))
+            .unwrap_or(false)
 }
 
-/// Returns `true` when `LITEBUCKET_MODE` is explicitly set to `cloud` or `disk`.
-pub fn is_enabled() -> bool {
-    StorageMode::from_env() != StorageMode::Off
+fn is_cloud_mode_from_env(env: &Env) -> bool {
+    env.get::<String>("DATABASE_URL")
+        .and_then(|u| parse_litebucket_url(&u))
+        .is_some()
+        || env
+            .get::<String>("DB_CONNECTION")
+            .map(|v| v.trim().eq_ignore_ascii_case("litebucket"))
+            .unwrap_or(false)
+}
+
+/// Translate a `litebucket://<prefix>[?sync=strict&...]` URL into a `sqlx-sqlite`-compatible
+/// LiteBucket RFC 3986 matrix URL (`sqlite://<prefix>;prefix=...;...?mode=rwc&vfs=litebucket`).
+///
+/// Returns `None` if `url` is not a valid `litebucket://` URL.
+pub fn translate_litebucket_url(url: &str) -> Option<String> {
+    let (raw_prefix, params) = parse_litebucket_url(url)?;
+    let clean = validate_prefix_template(&raw_prefix).ok()?;
+    let encoded_prefix = percent_encode_query_value(&clean);
+    let mut matrix = vec![format!("prefix={encoded_prefix}")];
+    for (k, v) in params {
+        let key = k.to_ascii_lowercase();
+        if matches!(
+            key.as_str(),
+            "sync"
+                | "write_lease"
+                | "refresh_ms"
+                | "flush_ms"
+                | "disk_cache_mb"
+                | "disk_cache_persistent"
+                | "compact_every"
+                | "retain_txids"
+                | "retain_hours"
+                | "prefetch"
+                | "prefetch_mb"
+                | "tenant_key_id"
+        ) && !v.is_empty()
+            && !v.contains(';')
+            && !v.contains('&')
+            && !v.contains('?')
+            && !v.contains('\0')
+        {
+            matrix.push(format!("{key}={}", percent_encode_query_value(&v)));
+        }
+    }
+    Some(format!(
+        "sqlite://{clean};{}?mode=rwc&vfs=litebucket",
+        matrix.join(";")
+    ))
 }
 
 fn default_prefix(cli_prefix: Option<String>) -> String {
     cli_prefix
         .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("DATABASE_URL")
+                .ok()
+                .and_then(|u| parse_litebucket_url(&u).map(|(p, _)| p))
+        })
         .or_else(|| {
             std::env::var("LITEBUCKET_PREFIX")
                 .ok()
@@ -390,9 +447,9 @@ pub trait LiteBucketTenancy {
     /// containing `{tenant}` (e.g. `"apps/prod/{tenant}/db"`).
     fn litebucket_template(&mut self, prefix_template: &str) -> &mut Self;
 
-    /// Wire LiteBucket Cloud VFS tenant storage (`tenants/{tenant}/main`) when `LITEBUCKET_MODE=cloud`
-    /// is set ([`is_cloud_mode`]); otherwise leaves `laravel-tenanted`'s local SQLite storage
-    /// untouched (for local dev, tests, or persistent VPS Disk mode).
+    /// Wire LiteBucket Cloud VFS tenant storage (`tenants/{tenant}/main`) when
+    /// `DATABASE_URL=litebucket://...` or `DB_CONNECTION=litebucket` ([`is_cloud_mode`]); otherwise
+    /// leaves `laravel-tenanted`'s local SQLite storage untouched (dev, tests, or VPS Disk setups).
     fn litebucket_from_env(&mut self) -> &mut Self;
 
     /// Like [`Self::litebucket_from_env`], using a custom prefix (e.g. `"orgs"`).
@@ -1229,7 +1286,6 @@ where
 /// Fluent configuration builder passed to [`WithLiteBucket::with_litebucket_using`].
 #[derive(Debug, Clone)]
 pub struct LiteBucketBuilder {
-    storage_mode: StorageMode,
     defaults: DefaultVfsDefaults,
     default_vfs: Option<bool>,
     write_forwarding: Option<bool>,
@@ -1246,13 +1302,11 @@ impl Default for LiteBucketBuilder {
 }
 
 impl LiteBucketBuilder {
-    /// Start with production-ready defaults (3 required S3 env vars, zero manual tuning needed):
-    /// - `storage_mode`: `StorageMode::Auto` (local disk + background WAL sync on VPS, S3 VFS on
-    ///   ephemeral clouds; override via `LITEBUCKET_MODE=disk|cloud`)
+    /// Start with production-ready defaults (activate Cloud VFS via `DATABASE_URL=litebucket://<prefix>`
+    /// or `DB_CONNECTION=litebucket`; for VPS persistent-disk replication run `litebucket replicate`):
     /// - `retain_hours = 168` (7-day wall-clock PITR with 5m L1 / 1h L2 rollup)
     /// - `SyncMode::Batched`, `shared_pool = true`, `write_lease = true`, `disk_cache_mb = 64`
     pub fn from_env() -> Self {
-        let storage_mode = StorageMode::from_env();
         let sync_mode = std::env::var("LITEBUCKET_SYNC_MODE")
             .ok()
             .map(|s| SyncMode::parse(&s))
@@ -1293,7 +1347,6 @@ impl LiteBucketBuilder {
             .and_then(|s| s.trim().parse().ok());
 
         Self {
-            storage_mode,
             defaults: DefaultVfsDefaults {
                 sync_mode: Some(sync_mode),
                 shared_pool: true,
@@ -1309,20 +1362,19 @@ impl LiteBucketBuilder {
             },
             default_vfs: None,
             write_forwarding: None,
-            write_forwarding_prefix: std::env::var("LITEBUCKET_PREFIX")
-                .or_else(|_| std::env::var("S3_PREFIX"))
+            write_forwarding_prefix: std::env::var("DATABASE_URL")
                 .ok()
-                .filter(|s| !s.trim().is_empty()),
+                .and_then(|u| parse_litebucket_url(&u).map(|(p, _)| p))
+                .or_else(|| {
+                    std::env::var("LITEBUCKET_PREFIX")
+                        .or_else(|_| std::env::var("S3_PREFIX"))
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                }),
             write_forwarding_on_web: false,
             write_forwarding_registered: false,
             install_shutdown_flush: true,
         }
-    }
-
-    /// Set storage mode (`StorageMode::Auto`, `StorageMode::Disk`, or `StorageMode::Cloud`).
-    pub fn mode(&mut self, mode: StorageMode) -> &mut Self {
-        self.storage_mode = mode;
-        self
     }
 
     /// Set the default sync mode (`SyncMode::Batched` or `SyncMode::Strict`).
@@ -1397,8 +1449,9 @@ impl LiteBucketBuilder {
     }
 
     /// Force-enable or disable registering `litebucket` as the process-default SQLite VFS.
-    /// When unset, follows `StorageMode` (`LITEBUCKET_MODE=off|disk|cloud`, default `off`).
-    /// The named `?vfs=litebucket` URI VFS is ALWAYS registered regardless of this setting.
+    /// When unset, activates automatically when `DATABASE_URL=litebucket://<prefix>` or
+    /// `DB_CONNECTION=litebucket` is configured. The named `?vfs=litebucket` URI VFS is ALWAYS
+    /// registered regardless of this setting.
     pub fn default_vfs(&mut self, enabled: bool) -> &mut Self {
         self.default_vfs = Some(enabled);
         self
@@ -1497,10 +1550,10 @@ impl WithLiteBucket for ApplicationBuilder {
 /// - **Always** registers `"litebucket"` as a named SQLite URI VFS (`?vfs=litebucket`) so
 ///   [`tenanted_database_url`] and explicit URI connections work even alongside a central
 ///   Postgres or local SQLite database.
-/// - In Cloud mode (`LITEBUCKET_MODE=cloud`, or [`LiteBucketBuilder::default_vfs`]`(true)`):
-///   registers `"litebucket"` as the process-default SQLite VFS so `laravel::db::query!`,
-///   transactions, and migrations run directly over S3/R2/Laravel Cloud Object Storage (fails
-///   fast at boot if bucket credentials are missing).
+/// - When `DATABASE_URL=litebucket://<prefix>` or `DB_CONNECTION=litebucket` (or
+///   [`LiteBucketBuilder::default_vfs`]`(true)`): translates `litebucket://` URLs into
+///   `sqlx-sqlite`-compatible matrix URIs, registers `"litebucket"` as the process-default VFS,
+///   and fails fast at boot if S3/R2 bucket credentials are missing.
 /// - Otherwise on local SQLite connections (`sqlite:` URLs only; never Postgres/MySQL):
 ///   configures WAL + `synchronous=NORMAL` + `busy_timeout=5000` + `foreign_keys=ON`.
 /// - Registers all 9 `sqlite:*` Artisan commands and installs a `SIGTERM` flush hook calling
@@ -1540,130 +1593,47 @@ fn is_sqlite_source(source: &laravel::config::database::Source) -> bool {
     }
 }
 
-fn local_sqlite_path_from_env() -> Option<std::path::PathBuf> {
-    let raw = std::env::var("DATABASE_URL").ok()?;
-    let trimmed = raw.trim();
-    if trimmed.contains("vfs=litebucket") || trimmed.contains(":memory:") {
-        return None;
-    }
-    let without_scheme = trimmed
-        .strip_prefix("sqlite://")
-        .or_else(|| trimmed.strip_prefix("sqlite:"))
-        .or_else(|| trimmed.strip_prefix("file:"))?;
-    let path_part = without_scheme.split('?').next().unwrap_or("").trim();
-    if path_part.is_empty() || path_part == ":memory:" {
-        return None;
-    }
-    Some(std::path::PathBuf::from(path_part))
-}
-
-static DISK_REPLICATOR_STOP: std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>> =
-    std::sync::OnceLock::new();
-
-async fn start_in_process_disk_replicator(
-    s3_cfg: S3Config,
-    retain_hours: u64,
-) -> Result<(), String> {
-    let Some(db_path) = local_sqlite_path_from_env() else {
-        return Err(
-            "LITEBUCKET_MODE=disk requires a local SQLite DATABASE_URL (e.g. sqlite://storage/production.sqlite3)"
-                .to_string(),
-        );
-    };
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    if DISK_REPLICATOR_STOP.set(Arc::clone(&stop)).is_err() {
-        return Ok(());
-    }
-    let prefix = default_prefix(None);
-    let lock_path = db_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(|p| p.join("litebucket.lock"))
-        .unwrap_or_else(|| std::path::PathBuf::from("litebucket.lock"));
-    let tenants_dir = db_path
-        .parent()
-        .map(|p| p.join("tenants"))
-        .filter(|p| p.is_dir());
-
-    // Acquire the volume lock and restore any missing DB from S3 synchronously BEFORE boot()
-    // returns so app migrations or requests can never race an empty-disk restore.
-    let (mut pool, lock_guard) = tokio::task::spawn_blocking(move || -> Result<_, String> {
-        let client = BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?;
-        let store: Arc<dyn BlockingObjectStore> = Arc::new(client);
-        let base_key = EncryptionKey::from_env().map_err(|e| e.to_string())?;
-        let mut rep_cfg = litebucket_vfs::WalReplicatorConfig::production();
-        rep_cfg.retain_duration_secs = retain_hours.saturating_mul(3_600);
-        let pool_cfg = litebucket_vfs::ReplicatePoolConfig {
-            dbs: vec![litebucket_vfs::ReplicateDbTarget {
-                path: db_path,
-                prefix,
-                tenant_key_id: None,
-            }],
-            tenants_dir,
-            prefix_root: "tenants".to_string(),
-            per_tenant_key: false,
-            auto_restore: true,
-            max_workers: 8,
-            replicator: rep_cfg,
-        };
-        let lock_guard = loop {
-            match litebucket_vfs::VolumeLock::try_acquire(&lock_path) {
-                Ok(Some(lock)) => break lock,
-                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
-                Err(e) => return Err(format!("failed to acquire volume lock: {e}")),
-            }
-        };
-        let mut pool = litebucket_vfs::WalReplicatorPool::new(store, base_key, pool_cfg);
-        let _ = pool.restore_missing_explicit_dbs();
-        Ok((pool, lock_guard))
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-
-    let _ = std::thread::Builder::new()
-        .name("litebucket-disk-replicator".into())
-        .spawn(move || {
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                let results = pool.sync_pass();
-                if results.iter().any(|r| matches!(r, Err((_, VfsError::Fenced)))) {
-                    break;
-                }
-                for _ in 0..20 {
-                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-            }
-            let _ = pool.sync_pass();
-            drop(lock_guard);
-        });
-    Ok(())
-}
-
 impl ServiceProvider for LiteBucketServiceProvider {
     fn config(&self, config: &mut Config, env: &Env) {
-        let mode = self.builder.storage_mode;
-        let vfs_mode = self
-            .builder
-            .default_vfs
-            .unwrap_or(mode == StorageMode::Cloud);
-        let role = env
-            .get::<String>("SQLITE_ROLE")
-            .unwrap_or_else(|| "primary".to_string());
-
         // Always register the named `?vfs=litebucket` URI VFS with configured defaults so
         // per-tenant or explicit URI connections work even when the central DB is Postgres/local!
         litebucket_vfs::register_uri_vfs_with_defaults(self.builder.defaults);
+
+        // Translate any configured `litebucket://<prefix>[?params]` connection URLs into
+        // `sqlx-sqlite`-compatible matrix URLs (`sqlite://<prefix>;prefix=...;...?mode=rwc&vfs=litebucket`).
+        let mut translated_any_connection = false;
+        for conn in config.database.connections.values_mut() {
+            if let laravel::config::database::Source::Url(url) = &conn.source
+                && let Some(translated) = translate_litebucket_url(url)
+            {
+                conn.source = laravel::config::database::Source::Url(translated);
+                translated_any_connection = true;
+            }
+        }
+
+        let env_url_translated = env
+            .get::<String>("DATABASE_URL")
+            .and_then(|u| translate_litebucket_url(&u));
+
+        let vfs_mode = self
+            .builder
+            .default_vfs
+            .unwrap_or_else(|| translated_any_connection || is_cloud_mode_from_env(env));
+        let role = env
+            .get::<String>("SQLITE_ROLE")
+            .unwrap_or_else(|| "primary".to_string());
 
         if vfs_mode {
             litebucket_vfs::register_default_vfs_with_defaults(self.builder.defaults);
             if !config.database.connections.contains_key(&config.database.default) {
                 let default_name = config.database.default.clone();
-                let prefix = default_prefix(None);
+                let url = env_url_translated.unwrap_or_else(|| {
+                    let prefix = default_prefix(None);
+                    database_url(&prefix)
+                });
                 config.database.add_connection(
                     default_name,
-                    laravel::config::database::ConnectionConfig::new(database_url(&prefix)),
+                    laravel::config::database::ConnectionConfig::new(url),
                 );
             }
             let write_lease_off = env
@@ -1764,36 +1734,23 @@ impl ServiceProvider for LiteBucketServiceProvider {
             {
                 tokio::spawn(async move {
                     if sigterm.recv().await.is_some() {
-                        if let Some(stop) = DISK_REPLICATOR_STOP.get() {
-                            stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                        }
                         let _ = tokio::task::spawn_blocking(begin_shutdown_drain).await;
                     }
                 });
             }
         }
 
-        let mode = self.builder.storage_mode;
         let vfs_mode = self
             .builder
             .default_vfs
-            .unwrap_or(mode == StorageMode::Cloud);
+            .unwrap_or_else(is_cloud_mode);
         if vfs_mode {
             S3Config::from_env().map_err(|e| {
                 laravel::Error::msg(format!(
-                    "LITEBUCKET_MODE=cloud requires valid S3/R2 bucket credentials: {e}"
+                    "LiteBucket Cloud VFS (DATABASE_URL=litebucket://...) requires valid S3/R2 bucket credentials: {e}"
                 ))
             })?;
             let _ = laravel::db::query!("SELECT 1").select().await;
-        } else if mode == StorageMode::Disk {
-            let s3_cfg = S3Config::from_env().map_err(|e| {
-                laravel::Error::msg(format!(
-                    "LITEBUCKET_MODE=disk requires valid S3/R2 bucket credentials: {e}"
-                ))
-            })?;
-            start_in_process_disk_replicator(s3_cfg, self.builder.defaults.retain_hours)
-                .await
-                .map_err(laravel::Error::msg)?;
         }
         Ok(())
     }
@@ -2978,5 +2935,19 @@ mod tests {
                 Some("acme/main")
             );
         }
+    }
+
+    #[test]
+    fn translate_litebucket_url_rewrites_scheme_and_rejects_traversal() {
+        assert_eq!(translate_litebucket_url("sqlite://storage/dev.sqlite3"), None);
+        assert_eq!(translate_litebucket_url("litebucket://../secret"), None);
+        assert_eq!(
+            translate_litebucket_url("litebucket://prod/main").as_deref(),
+            Some("sqlite://prod/main;prefix=prod/main?mode=rwc&vfs=litebucket")
+        );
+        assert_eq!(
+            translate_litebucket_url("litebucket://central/main?sync=strict&disk_cache_mb=128").as_deref(),
+            Some("sqlite://central/main;prefix=central/main;sync=strict;disk_cache_mb=128?mode=rwc&vfs=litebucket")
+        );
     }
 }

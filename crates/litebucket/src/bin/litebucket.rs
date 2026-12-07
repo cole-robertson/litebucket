@@ -20,9 +20,9 @@ use std::time::{Duration, Instant};
 use litebucket_cas::{BlockingS3Client, FencedLease, LeaseSnapshot, LeaseState, S3Client, S3Config, S3Error};
 use litebucket_handoff::litestream::terminate_gracefully;
 use litebucket_vfs::{
-    EncryptionKey, ReplicateDbTarget, ReplicatePoolConfig, S3SqliteDb, S3VfsOptions, StorageMode,
-    SyncMode, VfsError, VolumeLock, WalReplicatorConfig, WalReplicatorPool, clone_sqlite_prefix,
-    inspect_prefix_with_store, list_ltx_history, parse_pitr_timestamp,
+    EncryptionKey, ReplicateDbTarget, ReplicatePoolConfig, S3SqliteDb, S3VfsOptions, SyncMode,
+    VfsError, VolumeLock, WalReplicatorConfig, WalReplicatorPool, clone_sqlite_prefix,
+    inspect_prefix_with_store, list_ltx_history, parse_litebucket_url, parse_pitr_timestamp,
     poll_cdc_events_with_store, pull_sqlite_file, pull_sqlite_file_with_store_opts,
     push_sqlite_file, read_redact_sql, rekey_prefix_with_store, resolve_txid_at_timestamp,
     restore_in_place_with_store, shred_prefix_with_store,
@@ -33,11 +33,11 @@ use tracing::{error, info, warn};
 
 fn print_usage() {
     eprintln!(
-        r#"litebucket {} — Durable SQLite on S3 & Cloudflare R2 (Disk WAL Replication or Cloud VFS)
+        r#"litebucket {} — Durable SQLite on S3 & Cloudflare R2
 
 USAGE:
   litebucket replicate [storage_dir] [--db <path>[=<prefix>]]... [--tenants-dir <dir>] [--lock-file <path>] [--force-overwrite] [-- <cmd...>]
-  litebucket run       [--mode cloud|disk] [--storage-dir <dir>] [--no-lease] -- <cmd...>
+  litebucket run       [--no-lease] -- <cmd...>
   litebucket init      [--write]
   litebucket doctor
   litebucket inspect   [--prefix <prefix>]
@@ -59,18 +59,18 @@ USAGE:
   litebucket serve-metrics [--listen <addr>] [--prefix <prefix>]
   litebucket watch-compact [--prefix <prefix>] [--interval-s <sec>] [--min-lag <N>] [--retain <N>] [--retain-hours <H>] [--once]
 
-ENVIRONMENT (3 required):
+ENVIRONMENT (3 required — LITEBUCKET_* always overrides AWS_* if the app uses AWS for other services):
   LITEBUCKET_BUCKET          S3/R2 bucket name (also reads AWS_BUCKET, LITESTREAM_REPLICA_BUCKET)
-  AWS_ACCESS_KEY_ID          S3/R2 access key (also reads LITESTREAM_ACCESS_KEY_ID)
-  AWS_SECRET_ACCESS_KEY      S3/R2 secret key (also reads LITESTREAM_SECRET_ACCESS_KEY)
+  AWS_ACCESS_KEY_ID          S3/R2 access key (or LITEBUCKET_ACCESS_KEY_ID for isolated IAM creds)
+  AWS_SECRET_ACCESS_KEY      S3/R2 secret key (or LITEBUCKET_SECRET_ACCESS_KEY)
 
 OPTIONAL:
-  AWS_ENDPOINT_URL           Custom S3 endpoint (R2/MinIO; omitted for standard AWS S3)
-  AWS_REGION                 AWS region (default: us-east-1; auto for R2)
-  LITEBUCKET_MODE            off (default for app libraries), disk, or cloud (fail-fast if bucket missing)
+  AWS_ENDPOINT_URL           Custom S3 endpoint / LITEBUCKET_ENDPOINT (R2/MinIO; omitted for AWS S3)
+  AWS_REGION                 AWS region / LITEBUCKET_REGION (default: us-east-1; auto for R2)
+  DATABASE_URL               litebucket://<prefix> (sets Cloud VFS prefix automatically for apps & CLI)
   LITEBUCKET_ENCRYPTION_KEY  32-byte AES-256-GCM key (64-char hex, base64, or pass:<secret>)
   LITEBUCKET_RETAIN_HOURS    Wall-clock PITR retention window in hours (default: 168 = 7 days)
-  LITEBUCKET_PREFIX          Default S3 prefix (default: "app/db")
+  LITEBUCKET_PREFIX          Override S3 prefix (default: from DATABASE_URL or "app/db")
 "#,
         env!("CARGO_PKG_VERSION")
     );
@@ -176,42 +176,28 @@ AWS_SECRET_ACCESS_KEY=<SECRET_ACCESS_KEY>
 
     let next_steps: Vec<&str> = match stack {
         "rails" => vec![
-            "Add `gem \"litebucket\", require: false` to Gemfile (or `gem \"litebucket\"` for ephemeral cloud VFS mode).",
-            "On a Kamal VPS / persistent disk: add a `replicator:` role with `cmd: bundle exec litebucket-replicate` and set the 3 S3 env vars.",
-            "On ephemeral cloud (no persistent volume): set `LITEBUCKET_MODE=cloud` (auto-detected on Fly/Laravel Cloud/Cloud Run) and point database.yml to `file:app/primary?vfs=litebucket`.",
+            "Persistent VPS / Kamal: add `gem \"litebucket\", require: false`, add a `replicator:` role with `cmd: bundle exec litebucket-replicate`, and set `LITEBUCKET_BUCKET`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` (or `LITEBUCKET_ACCESS_KEY_ID` / `LITEBUCKET_SECRET_ACCESS_KEY` to isolate from other AWS services).",
+            "Ephemeral cloud (zero disk): add `gem \"litebucket\"`, set `DATABASE_URL=litebucket://myapp/primary`, and point `config/database.yml` production at `LiteBucket.database_uri_from_env(\"myapp/primary\")`.",
             "Run `litebucket doctor` to verify S3/R2 conditional-write & Range support.",
         ],
         "laravel-rust" => vec![
-            "Add `laravel-litebucket` to Cargo.toml.",
-            "Add `.with_litebucket()` to `laravel::Application::configure()` (auto-selects local disk + background WAL sync on a VPS, or S3 VFS on ephemeral clouds like Laravel Cloud).",
-            "Set `LITEBUCKET_BUCKET`, `AWS_ACCESS_KEY_ID`, and `AWS_SECRET_ACCESS_KEY`.",
+            "Add `laravel-litebucket` to Cargo.toml and call `.with_litebucket()` in `laravel::Application::configure()`.",
+            "Ephemeral cloud: set `DATABASE_URL=litebucket://prod/main` plus your bucket credentials (0 S3 vars needed on Laravel Cloud).",
+            "Persistent VPS: keep `DATABASE_URL=sqlite:///data/production.sqlite3` and run `litebucket replicate /data -- ./your-app`.",
             "Run `litebucket doctor` to verify S3/R2 conditional-write & Range support.",
         ],
         _ => vec![
-            "Wrap your start command with `litebucket run -- <your app>` (zero HTTP proxy!).",
-            "For zero-disk VFS in Python/Ruby/PHP/Node/CLI, load `/usr/local/lib/liblitebucket.so` and open `file:prod/main?vfs=litebucket&sync=batched`.",
-            "Run `litebucket doctor` to verify R2/S3 CAS + Range support.",
+            "Persistent VPS: replicate local SQLite with `litebucket replicate /data -- ./your-app`.",
+            "Ephemeral cloud VFS: wrap with `litebucket run -- ./your-app` (sets `DATABASE_URL=litebucket://<prefix>`).",
+            "Run `litebucket doctor` to verify S3/R2 CAS + Range support.",
         ],
     };
 
     if write {
-        let env_path = cwd.join(".env.ephemeral.example");
+        let env_path = cwd.join(".env.litebucket.example");
         if !env_path.exists() {
             std::fs::write(&env_path, env_template)?;
-            written_files.push(".env.ephemeral.example".into());
-        }
-        if is_rails {
-            let init_path = cwd.join("config/initializers/litebucket.rb");
-            if !init_path.exists() {
-                if let Some(p) = init_path.parent() {
-                    std::fs::create_dir_all(p)?;
-                }
-                std::fs::write(
-                    &init_path,
-                    "# Auto-registers the s3ltx zero-disk SQLite VFS when LITEBUCKET_EXT_PATH is set.\nif ENV[\"LITEBUCKET_EXT_PATH\"].present?\n  boot = SQLite3::Database.new(\":memory:\")\n  boot.enable_load_extension(true)\n  boot.load_extension(ENV[\"LITEBUCKET_EXT_PATH\"])\n  boot.close\nend\n",
-                )?;
-                written_files.push("config/initializers/litebucket.rb".into());
-            }
+            written_files.push(".env.litebucket.example".into());
         }
     }
 
@@ -897,23 +883,7 @@ async fn cmd_pull(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Sen
     Ok(if report.integrity_check == "ok" { 0 } else { 1 })
 }
 
-/// Extract a local SQLite filesystem path from `DATABASE_URL` (e.g. `sqlite:/app/storage/production.sqlite?mode=rwc`
-/// or `sqlite://storage/app.sqlite`), returning `None` for `:memory:` or non-SQLite URLs.
-fn sqlite_path_from_database_url(url: &str) -> Option<PathBuf> {
-    let rest = url
-        .strip_prefix("sqlite3://")
-        .or_else(|| url.strip_prefix("sqlite://"))
-        .or_else(|| url.strip_prefix("sqlite:"))?;
-    let path_part = rest.split('?').next().unwrap_or(rest).trim();
-    if path_part.is_empty() || path_part == ":memory:" {
-        return None;
-    }
-    Some(PathBuf::from(path_part))
-}
-
 async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
-    let mut mode_opt: Option<StorageMode> = None;
-    let mut storage_dir_opt: Option<PathBuf> = None;
     let mut use_lease = std::env::var("LITEBUCKET_LEASE")
         .ok()
         .map(|v| v != "0" && v != "false")
@@ -926,16 +896,6 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
             "--" => {
                 cmd_args = args[i + 1..].to_vec();
                 break;
-            }
-            "--mode" => {
-                let v = args.get(i + 1).ok_or("--mode requires cloud|disk|off")?;
-                mode_opt = Some(StorageMode::parse(v));
-                i += 2;
-            }
-            "--storage-dir" => {
-                let v = args.get(i + 1).ok_or("--storage-dir requires a path")?;
-                storage_dir_opt = Some(PathBuf::from(v));
-                i += 2;
             }
             "--no-lease" => {
                 use_lease = false;
@@ -952,46 +912,7 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
         return Err("no app command supplied (use: litebucket run -- <cmd...>)".into());
     }
 
-    // `litebucket run` defaults to Cloud VFS when no explicit mode is set (`litebucket replicate`
-    // is the explicit Disk command). Explicit `LITEBUCKET_MODE=off` runs the command untouched.
-    let resolved_mode = match mode_opt {
-        Some(m) => m,
-        None => match std::env::var("LITEBUCKET_MODE").ok().filter(|s| !s.trim().is_empty()) {
-            Some(raw) => StorageMode::parse(&raw),
-            None => StorageMode::Cloud,
-        },
-    };
-    info!(
-        mode = resolved_mode.as_str(),
-        "litebucket run starting"
-    );
-
-    if resolved_mode == StorageMode::Off {
-        let mut child = tokio::process::Command::new(&cmd_args[0])
-            .args(&cmd_args[1..])
-            .spawn()?;
-        let status = child.wait().await?;
-        return Ok(exit_status_to_code(status));
-    }
-
-    // Local persistent disk mode: delegate directly to native WAL replication + app supervision
-    // (zero external Litestream binary, zero VFS overhead, automatic flock & SIGTERM drain!).
-    if resolved_mode == StorageMode::Disk {
-        let mut rep_args: Vec<String> = Vec::new();
-        if let Some(dir) = storage_dir_opt {
-            rep_args.push(dir.display().to_string());
-        } else if let Ok(url) = std::env::var("DATABASE_URL")
-            && let Some(p) = sqlite_path_from_database_url(&url)
-        {
-            rep_args.push("--db".into());
-            rep_args.push(p.display().to_string());
-        }
-        rep_args.push("--".into());
-        rep_args.extend(cmd_args);
-        return Box::pin(cmd_replicate(&rep_args)).await;
-    }
-
-    // Ephemeral / multi-pod Cloud VFS mode
+    // Cloud VFS lease-handoff runner (use `litebucket replicate` for persistent local-disk WAL replication)
     let node_id = std::env::var("NODE_ID")
         .unwrap_or_else(|_| format!("node-{}", &uuid::Uuid::new_v4().to_string()[..8]));
     let s3_cfg = S3Config::from_env()?;
@@ -1068,14 +989,13 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
     let sync_mode = std::env::var("LITEBUCKET_SYNC_MODE").unwrap_or_else(|_| default_sync.into());
     let mut child_envs: Vec<(String, String)> = vec![
         ("NODE_ID".into(), node_id.clone()),
-        ("LITEBUCKET_MODE".into(), "cloud".into()),
         ("LITEBUCKET_PREFIX".into(), prefix.clone()),
-        ("LITEBUCKET_SYNC_MODE".into(), sync_mode),
+        ("LITEBUCKET_SYNC_MODE".into(), sync_mode.clone()),
     ];
     if std::env::var("DATABASE_URL").is_err() {
         child_envs.push((
             "DATABASE_URL".into(),
-            format!("sqlite://{prefix}?mode=rwc"),
+            format!("litebucket://{prefix}?sync={sync_mode}"),
         ));
     }
 
@@ -1222,6 +1142,11 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
 
 fn default_prefix(args: &[String]) -> String {
     flag_val(args, "--prefix")
+        .or_else(|| {
+            std::env::var("DATABASE_URL")
+                .ok()
+                .and_then(|u| parse_litebucket_url(&u).map(|(p, _)| p))
+        })
         .or_else(|| std::env::var("LITEBUCKET_PREFIX").ok())
         .or_else(|| std::env::var("S3_PREFIX").ok())
         .unwrap_or_else(|| "app/db".into())
@@ -1492,7 +1417,7 @@ fn exit_status_to_code(status: std::process::ExitStatus) -> u8 {
     }
 }
 
-/// Gear 1 — Hardened Incremental SQLite WAL-Frame Replicator (Litestream-Parity Sidecar).
+/// Hardened Incremental SQLite WAL-Frame Replicator (Disk mode).
 ///
 /// Runs stock boring WAL SQLite on persistent local NVMe (Kamal / VPS) with ZERO VFS in the
 /// app's hot path while shipping incremental 4 KB `LTX1` diffs directly into LiteBucket's native
