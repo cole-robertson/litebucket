@@ -34,7 +34,7 @@ use crate::ltx::{
     LTX_FLAG_INCREMENTAL, LTX_FLAG_SNAPSHOT, LtxHeader, encode_chunk_commit_ltx,
     encode_ltx_entries_with_key,
 };
-use crate::ops::list_ltx_history_with_store;
+use crate::ops::discover_remote_head_with_store;
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, SnapshotChunk};
 use crate::vfs::{
     S3SqliteDb, S3VfsOptions, SnapshotManifest, VfsError, open_local_sqlite, open_local_sqlite_ro,
@@ -542,17 +542,15 @@ impl WalReplicator {
             ))));
         }
 
-        // Discover existing remote head if we haven't bootstrapped yet (NEVER swallow S3 errors
-        // here or a transient network blip could attempt to bootstrap at txid=1!)
+        // Discover existing remote head in O(1) S3 calls if we haven't bootstrapped yet (NEVER
+        // swallow S3 errors here or a transient network blip could attempt to bootstrap at txid=1!)
         if self.current_txid == 0 {
-            match list_ltx_history_with_store(Arc::clone(&self.store), &self.prefix) {
-                Ok(hist) => {
-                    if let Some(last) = hist.last() {
-                        self.current_txid = last.txid;
-                        self.last_commit_pages = last.commit_pages;
-                    }
+            match discover_remote_head_with_store(&self.store, &self.prefix) {
+                Ok(Some((txid, commit_pages))) => {
+                    self.current_txid = txid;
+                    self.last_commit_pages = commit_pages;
                 }
-                Err(VfsError::S3(S3Error::NotFound(_))) => {}
+                Ok(None) | Err(VfsError::S3(S3Error::NotFound(_))) => {}
                 Err(e) => return Err(e),
             }
         }

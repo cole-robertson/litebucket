@@ -173,6 +173,45 @@ fn prefix_slash(prefix: &str) -> String {
     }
 }
 
+/// Discover only the latest remote `(txid, commit_pages)` in O(1) S3 calls (`manifest.json` +
+/// `list_prefix_after(manifest_txid)` + 1 Range GET on the highest LTX frame), avoiding an O(N)
+/// scan of retained PITR history on replicator cold start.
+pub(crate) fn discover_remote_head_with_store(
+    store: &Arc<dyn BlockingObjectStore>,
+    prefix: &str,
+) -> Result<Option<(u64, u32)>, VfsError> {
+    let ps = prefix_slash(prefix);
+    let mut head: Option<(u64, u32)> = None;
+    let mut start_after: Option<String> = None;
+    match store.get_object(&format!("{ps}manifest.json")) {
+        Ok(obj) => {
+            if let Ok(m) = serde_json::from_slice::<SnapshotManifest>(&obj.body) {
+                head = Some((m.snapshot_txid, m.commit_pages));
+                if m.snapshot_txid > 0 {
+                    start_after = Some(format!("{ps}ltx/{:016x}.ltx", m.snapshot_txid));
+                }
+            }
+        }
+        Err(S3Error::NotFound(_)) => {}
+        Err(e) => return Err(VfsError::S3(e)),
+    }
+    let mut ltx_objs = store.list_prefix_after(&format!("{ps}ltx/"), start_after.as_deref())?;
+    ltx_objs.sort_by(|a, b| a.key.cmp(&b.key));
+    let latest = ltx_objs
+        .into_iter()
+        .rev()
+        .find_map(|o| parse_txid_from_key_pub(&o.key).map(|tx| (tx, o.key)));
+    if let Some((tx, key)) = latest
+        && tx > head.map(|h| h.0).unwrap_or(0)
+    {
+        let fetched = fetch_ltx_headers_batch_pub(store, &[key])?;
+        if let Some((hdr, _)) = fetched.into_iter().next() {
+            return Ok(Some((hdr.max_txid, hdr.commit_pages)));
+        }
+    }
+    Ok(head)
+}
+
 /// List all restorable historical points (compacted snapshot + incremental LTX frames) sorted by txid.
 pub fn list_ltx_history(s3_cfg: S3Config, prefix: &str) -> Result<Vec<LtxFrameInfo>, VfsError> {
     let client = Arc::new(BlockingS3Client::new(s3_cfg)?);

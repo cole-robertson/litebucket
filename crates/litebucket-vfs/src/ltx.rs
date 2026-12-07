@@ -381,6 +381,38 @@ pub fn verify_full_ltx(raw: &[u8]) -> Result<(LtxHeader, Vec<u32>), LtxError> {
     Ok((hdr, pgnos))
 }
 
+/// A CRC64-verified and decrypted LTX1 frame: `(header, [(pgno, plaintext_page_bytes), ...])`.
+pub type DecodedLtxFrame = (LtxHeader, Vec<(u32, Vec<u8>)>);
+
+/// Verify full LTX CRC64 checksum and decode all `(pgno, plaintext_page_bytes)` pairs.
+/// Handles both plaintext and AES-256-GCM encrypted (`LTX_FLAG_ENCRYPTED`) LTX1 frames.
+pub fn decode_ltx_pages_with_key(
+    raw: &[u8],
+    key: Option<&EncryptionKey>,
+) -> Result<DecodedLtxFrame, LtxError> {
+    let (hdr, pgnos) = verify_full_ltx(raw)?;
+    if hdr.is_chunk_commit() {
+        return Ok((hdr, Vec::new()));
+    }
+    let is_snapshot = hdr.is_snapshot();
+    let mut out = Vec::with_capacity(pgnos.len());
+    for (slot, &pgno) in pgnos.iter().enumerate() {
+        let (start, end) = hdr.page_byte_range(slot);
+        let slice = &raw[start as usize..=end as usize];
+        let plain = if hdr.is_encrypted() {
+            let k = key.ok_or_else(|| {
+                LtxError::Crypto("encrypted LTX frame requires encryption key".into())
+            })?;
+            k.decrypt_page(hdr.max_txid, pgno, hdr.page_size, is_snapshot, slice)
+                .map_err(LtxError::Crypto)?
+        } else {
+            slice.to_vec()
+        };
+        out.push((pgno, plain));
+    }
+    Ok((hdr, out))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
