@@ -1701,7 +1701,10 @@ fn parse_txid_from_key(key: &str) -> Option<u64> {
 }
 
 const DEFAULT_L1_ROLLUP_WINDOW: usize = 64;
+const DEFAULT_L1_BUCKET_SECS: i64 = 300;
+const DEFAULT_L1_MIN_AGE_SECS: i64 = 300;
 const DEFAULT_L2_ROLLUP_WINDOW: usize = 16;
+const DEFAULT_L2_BUCKET_SECS: i64 = 3_600;
 const DEFAULT_L2_MIN_AGE_SECS: i64 = 3_600;
 const MAX_ROLLUP_MERGED_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ROLLUP_WINDOWS_PER_PASS: usize = 4;
@@ -1735,7 +1738,10 @@ fn ltx_rollup_key(ltx_prefix: &str, level: LtxLevel, max_txid: u64) -> String {
 #[derive(Debug, Clone, Copy)]
 struct RollupConfig {
     l1_window: usize,
+    l1_bucket_secs: i64,
+    l1_min_age_secs: i64,
     l2_window: usize,
+    l2_bucket_secs: i64,
     l2_min_age_secs: i64,
 }
 
@@ -1745,11 +1751,26 @@ fn rollup_settings() -> RollupConfig {
         .and_then(|v| v.trim().parse::<usize>().ok())
         .map(|v| if v == 0 { 0 } else { v.max(2) })
         .unwrap_or(DEFAULT_L1_ROLLUP_WINDOW);
+    let l1_bucket_secs = std::env::var("LITEBUCKET_L1_BUCKET_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .map(|v| v.max(0))
+        .unwrap_or(DEFAULT_L1_BUCKET_SECS);
+    let l1_min_age_secs = std::env::var("LITEBUCKET_L1_MIN_AGE_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .map(|v| v.max(0))
+        .unwrap_or(DEFAULT_L1_MIN_AGE_SECS);
     let l2_window = std::env::var("LITEBUCKET_L2_ROLLUP_WINDOW")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .map(|v| if v == 0 { 0 } else { v.max(2) })
         .unwrap_or(DEFAULT_L2_ROLLUP_WINDOW);
+    let l2_bucket_secs = std::env::var("LITEBUCKET_L2_BUCKET_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .map(|v| v.max(0))
+        .unwrap_or(DEFAULT_L2_BUCKET_SECS);
     let l2_min_age_secs = std::env::var("LITEBUCKET_L2_MIN_AGE_SECS")
         .ok()
         .and_then(|v| v.trim().parse::<i64>().ok())
@@ -1757,7 +1778,10 @@ fn rollup_settings() -> RollupConfig {
         .unwrap_or(DEFAULT_L2_MIN_AGE_SECS);
     RollupConfig {
         l1_window,
+        l1_bucket_secs,
+        l1_min_age_secs,
         l2_window,
+        l2_bucket_secs,
         l2_min_age_secs,
     }
 }
@@ -1823,6 +1847,7 @@ fn merge_and_write_rollup_window(
     encryption_key: Option<&EncryptionKey>,
     header_cache: &mut HashMap<String, LtxHeader>,
     fail_on_delete_err: bool,
+    max_bucket_ms: i64,
 ) -> Result<RollupStepResult, VfsError> {
     if entries.len() < 2 {
         return Ok(RollupStepResult::SkipPast(entries.len()));
@@ -1882,8 +1907,19 @@ fn merge_and_write_rollup_window(
     let mut final_max_txid = 0u64;
     let mut final_timestamp_ms = 0i64;
     let first_min_txid = decoded[0].0.min_txid;
+    let first_bucket = if max_bucket_ms > 0 {
+        Some(decoded[0].0.timestamp_ms.div_euclid(max_bucket_ms))
+    } else {
+        None
+    };
 
     for (hdr, pages) in decoded {
+        if consumed >= 1
+            && let Some(b0) = first_bucket
+            && hdr.timestamp_ms.div_euclid(max_bucket_ms) != b0
+        {
+            break;
+        }
         if consumed >= 2 && merged_pages.len().saturating_add(pages.len()) > max_pages_cap {
             break;
         }
@@ -2203,19 +2239,42 @@ fn gc_and_rollup_ltx_history_with_config(
     }
 
     // -------------------------------------------------------------------------
-    // Phase 2: Multi-Level Immutable L1 (64x L0) & L2 (16x L1 >= 1h) Rollup
+    // Phase 2: Wall-Clock Bucketed Immutable L1 (<= 5m / 64x) & L2 (<= 1h / 16x) Rollup
     // -------------------------------------------------------------------------
     let RollupConfig {
         l1_window,
+        l1_bucket_secs,
+        l1_min_age_secs,
         l2_window,
+        l2_bucket_secs,
         l2_min_age_secs,
     } = rollup;
+    let l1_bucket_ms = l1_bucket_secs.saturating_mul(1_000);
+    let l1_min_age_ms = l1_min_age_secs.saturating_mul(1_000);
+    let l2_bucket_ms = l2_bucket_secs.saturating_mul(1_000);
+    let l2_min_age_ms = l2_min_age_secs.saturating_mul(1_000);
+    let now_ms = Utc::now().timestamp_millis();
     let mut windows_done = 0usize;
 
-    // Pass 2A: L0 -> L1 rollup (strictly contiguous +1 txids with 1 < txid <= cutoff).
-    if l1_window >= 2 && eligible.len() >= l1_window {
+    let cached_ts = |key: &str, cache: &mut HashMap<String, LtxHeader>| -> Option<i64> {
+        if let Some(h) = cache.get(key) {
+            return Some(h.timestamp_ms);
+        }
+        let (h, _) = fetch_ltx_header_and_index_store(s3.as_ref(), key).ok()?;
+        let ts = h.timestamp_ms;
+        cache.insert(key.to_string(), h);
+        Some(ts)
+    };
+
+    // Pass 2A: L0 -> L1 rollup.
+    // - Busy DBs (>= l1_window consecutive L0s): roll up immediately, never crossing a 5-min bucket.
+    // - Moderate/quiet DBs (< l1_window L0s): once a 5-min wall-clock bucket is closed and >= 5m old,
+    //   collapse all L0s in that bucket (>= 2 frames) into 1 immutable L1 frame.
+    if l1_window >= 2 && eligible.len() >= 2 {
+        let l1_age_cutoff_ms = now_ms - l1_min_age_ms;
         let mut next_eligible = Vec::with_capacity(eligible.len());
         let mut i = 0usize;
+        let mut l1_age_reached = false;
         while i < eligible.len() {
             if windows_done >= MAX_ROLLUP_WINDOWS_PER_PASS
                 || eligible[i].0 <= 1
@@ -2233,12 +2292,54 @@ fn gc_and_rollup_ltx_history_with_config(
             {
                 end += 1;
             }
-            if end - i < l1_window {
+            let run_len = end - i;
+            if run_len < 2 {
                 next_eligible.extend_from_slice(&eligible[i..end]);
                 i = end;
                 continue;
             }
-            let slice_end = (i + l1_window).min(end);
+
+            let slice_end = if run_len >= l1_window {
+                (i + l1_window).min(end)
+            } else if l1_bucket_ms > 0 && !l1_age_reached {
+                // Wall-clock 5-min bucket check: 1 Range GET on oldest L0; stop immediately if recent!
+                let Some(first_ts) = cached_ts(&eligible[i].2, &mut header_cache) else {
+                    next_eligible.extend_from_slice(&eligible[i..end]);
+                    i = end;
+                    continue;
+                };
+                let first_bucket = first_ts.div_euclid(l1_bucket_ms);
+                let bucket_end_ms = (first_bucket + 1).saturating_mul(l1_bucket_ms);
+                if bucket_end_ms > l1_age_cutoff_ms {
+                    l1_age_reached = true;
+                    next_eligible.extend_from_slice(&eligible[i..end]);
+                    i = end;
+                    continue;
+                }
+                // Gather consecutive L0 frames belonging to `first_bucket` (up to `l1_window`).
+                let limit = (i + l1_window).min(end);
+                let mut k = i + 1;
+                while k < limit {
+                    let Some(ts) = cached_ts(&eligible[k].2, &mut header_cache) else {
+                        break;
+                    };
+                    if ts.div_euclid(l1_bucket_ms) != first_bucket {
+                        break;
+                    }
+                    k += 1;
+                }
+                if k - i < 2 {
+                    next_eligible.push(eligible[i].clone());
+                    i += 1;
+                    continue;
+                }
+                k
+            } else {
+                next_eligible.extend_from_slice(&eligible[i..end]);
+                i = end;
+                continue;
+            };
+
             match merge_and_write_rollup_window(
                 s3,
                 ltx_prefix,
@@ -2247,6 +2348,7 @@ fn gc_and_rollup_ltx_history_with_config(
                 encryption_key,
                 &mut header_cache,
                 fail_on_delete_err,
+                l1_bucket_ms,
             )? {
                 RollupStepResult::Merged {
                     consumed,
@@ -2267,55 +2369,89 @@ fn gc_and_rollup_ltx_history_with_config(
         eligible = next_eligible;
     }
 
-    // Pass 2B: L1 -> L2 rollup (16x L1 frames older than `l2_min_age_secs` -> 1 L2 frame).
+    // Pass 2B: L0/L1 -> L2 rollup (<= 1-hour wall-clock buckets older than `l2_min_age_secs`,
+    // capped at `l2_window` frames per L2 so busy hours stay tight and quiet/moderate hours are
+    // guaranteed <= 1-hour PITR granularity!).
     if l1_window >= 2
         && l2_window >= 2
         && windows_done < MAX_ROLLUP_WINDOWS_PER_PASS
-        && eligible.len() >= l2_window
+        && eligible.len() >= 2
     {
-        let now_ms = Utc::now().timestamp_millis();
-        let l2_cutoff_ms = now_ms - l2_min_age_secs.saturating_mul(1_000);
+        let l2_cutoff_ms = now_ms - l2_min_age_ms;
         let mut next_eligible = Vec::with_capacity(eligible.len());
         let mut i = 0usize;
         while i < eligible.len() {
             if windows_done >= MAX_ROLLUP_WINDOWS_PER_PASS
                 || eligible[i].0 <= 1
-                || eligible[i].1 != LtxLevel::L1
+                || eligible[i].1 == LtxLevel::L2
             {
                 next_eligible.push(eligible[i].clone());
                 i += 1;
                 continue;
             }
             let mut end = i + 1;
-            while end < eligible.len() && eligible[end].1 == LtxLevel::L1 {
+            while end < eligible.len() && eligible[end].1 != LtxLevel::L2 {
                 end += 1;
             }
-            if end - i < l2_window {
+            let run_len = end - i;
+            if run_len < 2 {
                 next_eligible.extend_from_slice(&eligible[i..end]);
                 i = end;
                 continue;
             }
-            // Check ONLY the last L1 frame in this candidate window (1 Range GET!): if it is not
-            // yet old enough, all later windows are even newer -> stop immediately!
-            let last_key = &eligible[i + l2_window - 1].2;
-            let last_ts = if let Some(h) = header_cache.get(last_key.as_str()) {
-                Some(h.timestamp_ms)
-            } else if let Ok((h, _)) = fetch_ltx_header_and_index_store(s3.as_ref(), last_key) {
-                let ts = h.timestamp_ms;
-                header_cache.insert(last_key.clone(), h);
-                Some(ts)
+
+            let slice_end = if l2_bucket_ms > 0 {
+                // Wall-clock 1-hour bucket mode: 1 Range GET on oldest non-L2 entry; stop if recent!
+                let Some(first_ts) = cached_ts(&eligible[i].2, &mut header_cache) else {
+                    next_eligible.extend_from_slice(&eligible[i..]);
+                    break;
+                };
+                let first_bucket = first_ts.div_euclid(l2_bucket_ms);
+                let bucket_end_ms = (first_bucket + 1).saturating_mul(l2_bucket_ms);
+                if bucket_end_ms > l2_cutoff_ms {
+                    next_eligible.extend_from_slice(&eligible[i..]);
+                    break;
+                }
+                let limit = (i + l2_window).min(end);
+                let mut k = i + 1;
+                while k < limit {
+                    let Some(ts) = cached_ts(&eligible[k].2, &mut header_cache) else {
+                        break;
+                    };
+                    if ts.div_euclid(l2_bucket_ms) != first_bucket {
+                        break;
+                    }
+                    k += 1;
+                }
+                if k - i < 2 {
+                    next_eligible.push(eligible[i].clone());
+                    i += 1;
+                    continue;
+                }
+                k
             } else {
-                None
+                // Count-only mode (when `l2_bucket_secs == 0`): requires `l2_window` consecutive L1s.
+                let mut l1_end = i;
+                while l1_end < end && eligible[l1_end].1 == LtxLevel::L1 {
+                    l1_end += 1;
+                }
+                if l1_end - i < l2_window {
+                    next_eligible.extend_from_slice(&eligible[i..l1_end.max(i + 1)]);
+                    i = l1_end.max(i + 1);
+                    continue;
+                }
+                let last_key = &eligible[i + l2_window - 1].2;
+                let Some(ts) = cached_ts(last_key, &mut header_cache) else {
+                    next_eligible.extend_from_slice(&eligible[i..]);
+                    break;
+                };
+                if ts > l2_cutoff_ms {
+                    next_eligible.extend_from_slice(&eligible[i..]);
+                    break;
+                }
+                i + l2_window
             };
-            let Some(ts) = last_ts else {
-                next_eligible.extend_from_slice(&eligible[i..]);
-                break;
-            };
-            if ts > l2_cutoff_ms {
-                next_eligible.extend_from_slice(&eligible[i..]);
-                break;
-            }
-            let slice_end = i + l2_window;
+
             match merge_and_write_rollup_window(
                 s3,
                 ltx_prefix,
@@ -2324,6 +2460,7 @@ fn gc_and_rollup_ltx_history_with_config(
                 encryption_key,
                 &mut header_cache,
                 fail_on_delete_err,
+                l2_bucket_ms,
             )? {
                 RollupStepResult::Merged {
                     consumed,
@@ -9321,7 +9458,10 @@ mod tests {
         // Pass 1: 4 L1 windows (2..=9, 10..=17, 18..=25, 26..=33) = 28 collapsed into 4 L1s!
         let cfg = RollupConfig {
             l1_window: 8,
+            l1_bucket_secs: 0,
+            l1_min_age_secs: 0,
             l2_window: 4,
+            l2_bucket_secs: 0,
             l2_min_age_secs: 0,
         };
         let st1 = gc_and_rollup_ltx_history_with_config(
@@ -9474,7 +9614,10 @@ mod tests {
             .collect();
         let cfg = RollupConfig {
             l1_window: 8,
+            l1_bucket_secs: 0,
+            l1_min_age_secs: 0,
             l2_window: 16,
+            l2_bucket_secs: 0,
             l2_min_age_secs: 3_600,
         };
         let st = gc_and_rollup_ltx_history_with_config(
@@ -9524,5 +9667,139 @@ mod tests {
         .unwrap();
         assert_eq!(st2.deleted_ltx_files, 8);
         assert_eq!(db.verify_ltx_chain().unwrap(), 16);
+    }
+
+    #[test]
+    fn wall_clock_buckets_never_cross_5m_or_1h_boundaries() {
+        let store: Arc<dyn BlockingObjectStore> = Arc::new(MemStore::default());
+        let mut opts = S3VfsOptions::new("wall-clock-rollup");
+        opts.compact_every_txids = 0;
+        opts.retain_txids = 2;
+        opts.retain_duration_secs = 24 * 3_600;
+        let db = S3SqliteDb::open_with_store(Arc::clone(&store), opts).unwrap();
+        let conn = db.conn();
+        conn.execute_batch("CREATE TABLE log (id INTEGER PRIMARY KEY, note TEXT);")
+            .unwrap();
+        // txid=1: CREATE TABLE
+        // txids 2..=5:   hour H-3 (3h+ ago -> L2 bucket A)
+        // txids 6..=9:   hour H-2 (2h+ ago -> L2 bucket B)
+        // txids 10..=13: 20m ago (closed 5m bucket C -> L1)
+        // txids 14..=17: 12m ago (closed 5m bucket D -> L1)
+        // txids 18..=21: 1m ago  (recent < 5m -> stays exact L0!)
+        for i in 1..=20 {
+            conn.execute(
+                "INSERT INTO log VALUES (?1, ?2)",
+                rusqlite::params![i, format!("entry-{i}")],
+            )
+            .unwrap();
+        }
+        let manifest = db.compact().unwrap();
+        assert_eq!(manifest.snapshot_txid, 21);
+
+        // Stamp each txid with deterministic wall-clock bucket timestamps!
+        let now_ms = Utc::now().timestamp_millis();
+        let hour_ms = 3_600_000i64;
+        let five_min_ms = 300_000i64;
+        let cur_hour_start = now_ms.div_euclid(hour_ms) * hour_ms;
+        let cur_5m_start = now_ms.div_euclid(five_min_ms) * five_min_ms;
+
+        let ts_for = |tx: u64| -> i64 {
+            match tx {
+                1 => cur_hour_start - 4 * hour_ms + 1_000,
+                // Hour H-3 across two distinct 5-min buckets (+1m and +25m) -> 2 L1s -> 1 L2!
+                2..=3 => cur_hour_start - 3 * hour_ms + 60_000 + ((tx as i64) * 1_000),
+                4..=5 => cur_hour_start - 3 * hour_ms + 25 * 60_000 + ((tx as i64) * 1_000),
+                // Hour H-2 across two distinct 5-min buckets (+1m and +25m) -> 2 L1s -> 1 L2!
+                6..=7 => cur_hour_start - 2 * hour_ms + 60_000 + ((tx as i64) * 1_000),
+                8..=9 => cur_hour_start - 2 * hour_ms + 25 * 60_000 + ((tx as i64) * 1_000),
+                10..=13 => cur_5m_start - 4 * five_min_ms + ((tx as i64) * 1_000),
+                14..=17 => cur_5m_start - 3 * five_min_ms + ((tx as i64) * 1_000),
+                _ => now_ms - 60_000 + ((tx as i64) * 1_000),
+            }
+        };
+        for tx in 1..=21u64 {
+            let key = format!("wall-clock-rollup/ltx/{tx:016x}.ltx");
+            let obj = store.get_object(&key).unwrap();
+            let (hdr, pages) = decode_ltx_pages_with_key(&obj.body, None).unwrap();
+            let mut map = BTreeMap::new();
+            for (pg, data) in pages {
+                map.insert(pg, data);
+            }
+            let updated = encode_ltx_with_key(
+                hdr.flags,
+                hdr.page_size,
+                hdr.commit_pages,
+                hdr.min_txid,
+                hdr.max_txid,
+                ts_for(tx),
+                &map,
+                None,
+            )
+            .unwrap();
+            store.put_if_match(&key, updated, &obj.etag).unwrap();
+        }
+
+        // Run default wall-clock compaction (5-min L1, 1-hour L2)!
+        let rep = db.compact_and_gc().unwrap();
+        assert_eq!(rep.deleted_ltx_files, 0);
+        // 4 buckets collapsed (each 4 -> 1 = 3 collapsed × 4 = 12) + 2 aged L1s merged in Pass 2B!
+        // Run a second pass to ensure all aged buckets settle cleanly.
+        let _ = db.compact_and_gc().unwrap();
+
+        let keys: Vec<String> = store
+            .list_prefix("wall-clock-rollup/ltx/")
+            .unwrap()
+            .into_iter()
+            .map(|o| o.key)
+            .collect();
+
+        // Expect:
+        // - txid=1 (base L0)
+        // - txid=5-l2 (hour H-3, NEVER merged with hour H-2!)
+        // - txid=9-l2 (hour H-2)
+        // - txid=13-l1 (5m bucket C, NEVER merged with bucket D!)
+        // - txid=17-l1 (5m bucket D)
+        // - txids 18, 19, 20, 21 (exact L0 because < 5 min old!)
+        assert!(
+            keys.iter().any(|k| k.contains("0000000000000005-l2-")),
+            "expected hour H-3 L2 at txid=5, got {keys:?}"
+        );
+        assert!(
+            keys.iter().any(|k| k.contains("0000000000000009-l2-")),
+            "expected hour H-2 L2 at txid=9, got {keys:?}"
+        );
+        assert!(
+            keys.iter().any(|k| k.contains("000000000000000d-l1-")),
+            "expected 5m bucket C L1 at txid=13, got {keys:?}"
+        );
+        assert!(
+            keys.iter().any(|k| k.contains("0000000000000011-l1-")),
+            "expected 5m bucket D L1 at txid=17, got {keys:?}"
+        );
+        for recent_tx in 18..=21u64 {
+            let expected = format!("wall-clock-rollup/ltx/{recent_tx:016x}.ltx");
+            assert!(
+                keys.contains(&expected),
+                "expected recent (<5m) txid={recent_tx} to remain exact L0, got {keys:?}"
+            );
+        }
+        assert_eq!(keys.len(), 9, "expected exact 9 objects, got {keys:?}");
+        assert_eq!(db.verify_ltx_chain().unwrap(), 21);
+
+        // Verify exact PITR at EVERY hourly L2 and 5-min L1 boundary!
+        for (pin, expected_rows) in [(5, 4), (9, 8), (13, 12), (17, 16), (19, 18)] {
+            let mut p = S3VfsOptions::new("wall-clock-rollup");
+            p.pin_txid = Some(pin);
+            let pdb = S3SqliteDb::open_with_store(Arc::clone(&store), p).unwrap();
+            let pconn = pdb.conn();
+            let ic: String = pconn
+                .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(ic, "ok");
+            let cnt: i64 = pconn
+                .query_row("SELECT COUNT(*) FROM log", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(cnt, expected_rows, "PITR mismatch at txid={pin}");
+        }
     }
 }
