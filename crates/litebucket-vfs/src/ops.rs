@@ -354,22 +354,55 @@ pub fn clone_sqlite_prefix_with_store(
     force: bool,
     encryption_key: Option<EncryptionKey>,
 ) -> Result<CloneReport, VfsError> {
+    clone_sqlite_prefix_with_store_keys(
+        store,
+        from_prefix,
+        to_prefix,
+        pin_txid,
+        redact_sql,
+        force,
+        encryption_key.clone(),
+        encryption_key,
+        true,
+    )
+}
+
+/// Clone `from_prefix` to `to_prefix` using distinct source and destination [`EncryptionKey`]s
+/// (for example when cloning across tenants with per-tenant HKDF keys).
+///
+/// Set `same_key = true` only when `src_encryption_key` and `dst_encryption_key` are identical
+/// (allowing the zero-download server-side S3 `CopyObject` fast path when unredacted). When
+/// `same_key = false`, the source DB is decrypted with `src_encryption_key` and re-encrypted
+/// cleanly under `dst_encryption_key`.
+#[allow(clippy::too_many_arguments)]
+pub fn clone_sqlite_prefix_with_store_keys(
+    store: Arc<dyn BlockingObjectStore>,
+    from_prefix: &str,
+    to_prefix: &str,
+    pin_txid: Option<u64>,
+    redact_sql: Option<&str>,
+    force: bool,
+    src_encryption_key: Option<EncryptionKey>,
+    dst_encryption_key: Option<EncryptionKey>,
+    same_key: bool,
+) -> Result<CloneReport, VfsError> {
     let has_redact = redact_sql.map(|s| !s.trim().is_empty()).unwrap_or(false);
 
     // Zero-download server-side S3 `CopyObject` fast path:
-    // When cloning live head without SQL redaction and the source has a chunked `manifest.json`,
-    // copy immutable chunks + any tail LTX objects directly inside S3/R2 (0 bytes downloaded!).
-    if !has_redact && pin_txid.is_none() {
+    // When cloning live head without SQL redaction, with identical source & destination keys,
+    // and the source has a chunked `manifest.json`, copy immutable chunks + any tail LTX objects
+    // directly inside S3/R2 (0 bytes downloaded!).
+    if !has_redact && pin_txid.is_none() && same_key {
         let src_ps = prefix_slash(from_prefix);
         let dst_ps = prefix_slash(to_prefix);
         if let Ok(m_obj) = store.get_object(&format!("{src_ps}manifest.json"))
             && let Ok(src_manifest) = serde_json::from_slice::<SnapshotManifest>(&m_obj.body)
-            && validate_snapshot_manifest(&src_manifest, &src_ps, encryption_key.is_some()).is_ok()
+            && validate_snapshot_manifest(&src_manifest, &src_ps, src_encryption_key.is_some()).is_ok()
         {
             let all_chunks_encrypted = !src_manifest.chunks.is_empty()
                 && src_manifest.chunks.iter().all(|c| c.encrypted);
             let any_chunk_encrypted = src_manifest.chunks.iter().any(|c| c.encrypted);
-            let uniform_encryption = if encryption_key.is_some() {
+            let uniform_encryption = if src_encryption_key.is_some() {
                 all_chunks_encrypted
             } else {
                 !any_chunk_encrypted
@@ -460,7 +493,7 @@ pub fn clone_sqlite_prefix_with_store(
         from_prefix,
         &tmp_path,
         pin_txid,
-        encryption_key.clone(),
+        src_encryption_key,
     )?;
 
     let mut redacted = false;
@@ -488,7 +521,7 @@ pub fn clone_sqlite_prefix_with_store(
         to_prefix,
         &tmp_path,
         force,
-        encryption_key,
+        dst_encryption_key,
     )?;
 
     let source_ts = list_ltx_history_with_store(store, from_prefix)

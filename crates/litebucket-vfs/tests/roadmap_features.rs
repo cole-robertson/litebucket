@@ -18,9 +18,9 @@ use bytes::Bytes;
 use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3MetricsSnapshot};
 use litebucket_vfs::{
     EncryptionKey, S3SqliteDb, S3VfsOptions, SyncMode, clone_sqlite_prefix_with_store,
-    format_prometheus_metrics, inspect_prefix_with_store, list_ltx_history_with_store,
-    parse_pitr_timestamp, poll_cdc_events_with_store, rekey_prefix_with_store,
-    resolve_txid_at_timestamp_with_store, restore_in_place_with_store,
+    clone_sqlite_prefix_with_store_keys, format_prometheus_metrics, inspect_prefix_with_store,
+    list_ltx_history_with_store, parse_pitr_timestamp, poll_cdc_events_with_store,
+    rekey_prefix_with_store, resolve_txid_at_timestamp_with_store, restore_in_place_with_store,
 };
 use parking_lot::RwLock;
 use rusqlite::Connection;
@@ -1053,4 +1053,79 @@ fn pitr_fails_closed_for_gced_txid() {
         .query_row("SELECT COUNT(*) FROM t;", [], |r| r.get(0))
         .unwrap();
     assert_eq!(cnt, 8);
+}
+
+#[test]
+fn cross_tenant_hkdf_clone_reencrypts_under_destination_tenant_key() {
+    let store = Arc::new(TestMemStore::default());
+    let master = EncryptionKey::parse(
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    )
+    .unwrap();
+    let key_a = master.derive_for_tenant("tenant-a").unwrap();
+    let key_b = master.derive_for_tenant("tenant-b").unwrap();
+
+    let mut src_opts = S3VfsOptions::new("tenants/tenant-a/main");
+    src_opts.encryption_key = Some(key_a.clone());
+    src_opts.compact_every_txids = 1;
+    let src = S3SqliteDb::open_with_store(
+        Arc::clone(&store) as Arc<dyn BlockingObjectStore>,
+        src_opts,
+    )
+    .expect("open tenant-a");
+    src.conn()
+        .execute_batch(
+            "CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT); \
+             INSERT INTO items(name) VALUES ('corn'), ('soy');",
+        )
+        .unwrap();
+    drop(src);
+
+    // Cross-tenant clone (`same_key = false`) MUST bypass zero-copy CopyObject and re-encrypt
+    // with tenant-b's HKDF key!
+    let rep = clone_sqlite_prefix_with_store_keys(
+        Arc::clone(&store) as Arc<dyn BlockingObjectStore>,
+        "tenants/tenant-a/main",
+        "tenants/tenant-b/main",
+        None,
+        None,
+        true,
+        Some(key_a.clone()),
+        Some(key_b.clone()),
+        false,
+    )
+    .expect("cross-tenant HKDF clone");
+    assert!(!rep.zero_copy);
+    assert_eq!(rep.integrity_check, "ok");
+
+    // Tenant B decrypts cleanly with key_b.
+    let mut dst_opts = S3VfsOptions::new("tenants/tenant-b/main");
+    dst_opts.encryption_key = Some(key_b);
+    let dst = S3SqliteDb::open_with_store(
+        Arc::clone(&store) as Arc<dyn BlockingObjectStore>,
+        dst_opts,
+    )
+    .expect("open tenant-b with key_b");
+    let cnt: i64 = dst
+        .conn()
+        .query_row("SELECT COUNT(*) FROM items;", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(cnt, 2);
+    drop(dst);
+
+    // Tenant A's key MUST fail to decrypt Tenant B's clone!
+    let mut wrong_opts = S3VfsOptions::new("tenants/tenant-b/main");
+    wrong_opts.encryption_key = Some(key_a);
+    let wrong_open = S3SqliteDb::open_with_store(
+        Arc::clone(&store) as Arc<dyn BlockingObjectStore>,
+        wrong_opts,
+    );
+    let wrong_failed = match wrong_open {
+        Err(_) => true,
+        Ok(db) => db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM items;", [], |r| r.get::<_, i64>(0))
+            .is_err(),
+    };
+    assert!(wrong_failed, "tenant-a key must not decrypt tenant-b clone");
 }
