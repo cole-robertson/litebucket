@@ -60,7 +60,7 @@ LiteBucket uses zero custom mode flags and never guesses between persistent disk
 
 ## 2. Laravel Cloud Object Storage Auto-Setup (Zero Postgres, Zero Disk)
 
-1. Attach a **Laravel Cloud Object Storage (R2)** bucket to your environment. Laravel Cloud injects `FILESYSTEM_ENDPOINT`, `FILESYSTEM_BUCKET`, `FILESYSTEM_ACCESS_KEY_ID`, `FILESYSTEM_SECRET_ACCESS_KEY`, and `FILESYSTEM_REGION` automatically — `laravel-litebucket` discovers all of them with zero manual S3 credentials.
+1. Attach a **Laravel Cloud Object Storage (R2)** bucket to your environment. Laravel Cloud injects `LARAVEL_CLOUD_DISK_CONFIG` (or `FILESYSTEM_*`) automatically — `laravel-litebucket` discovers the attached bucket's endpoint, credentials, bucket name, and region with zero manual S3 credentials (use `LITEBUCKET_DISK=<name>` if multiple buckets are attached and you want a non-default one).
 2. Set **`DATABASE_URL=litebucket://prod/main`** (plus an optional encryption key):
    ```dotenv
    DATABASE_URL=litebucket://prod/main
@@ -135,12 +135,13 @@ For standard AWS S3, only **3 variables** are required (`LITEBUCKET_BUCKET`, `AW
 
 | Setting | Lookup order | Default |
 |---|---|---|
-| Bucket | `LITEBUCKET_BUCKET`, `S3_BUCKET`, `LITESTREAM_BUCKET`, `LITESTREAM_REPLICA_BUCKET`, `FILESYSTEM_BUCKET`, `AWS_BUCKET` | required |
-| Access key | `LITEBUCKET_ACCESS_KEY_ID`, `S3_ACCESS_KEY_ID`, `LITESTREAM_ACCESS_KEY_ID`, `FILESYSTEM_ACCESS_KEY_ID`, `AWS_ACCESS_KEY_ID` | required |
-| Secret key | `LITEBUCKET_SECRET_ACCESS_KEY`, `S3_SECRET_ACCESS_KEY`, `LITESTREAM_SECRET_ACCESS_KEY`, `FILESYSTEM_SECRET_ACCESS_KEY`, `AWS_SECRET_ACCESS_KEY` | required |
+| Bucket | `LITEBUCKET_BUCKET`, `S3_BUCKET`, `LITESTREAM_BUCKET`, `LITESTREAM_REPLICA_BUCKET`, `FILESYSTEM_BUCKET`, `AWS_BUCKET`, `LARAVEL_CLOUD_DISK_CONFIG` | required |
+| Access key | `LITEBUCKET_ACCESS_KEY_ID`, `S3_ACCESS_KEY_ID`, `LITESTREAM_ACCESS_KEY_ID`, `FILESYSTEM_ACCESS_KEY_ID`, `AWS_ACCESS_KEY_ID`, `LARAVEL_CLOUD_DISK_CONFIG` | required |
+| Secret key | `LITEBUCKET_SECRET_ACCESS_KEY`, `S3_SECRET_ACCESS_KEY`, `LITESTREAM_SECRET_ACCESS_KEY`, `FILESYSTEM_SECRET_ACCESS_KEY`, `AWS_SECRET_ACCESS_KEY`, `LARAVEL_CLOUD_DISK_CONFIG` | required |
 | Session token | `LITEBUCKET_SESSION_TOKEN`, `S3_SESSION_TOKEN`, `LITESTREAM_SESSION_TOKEN`, `FILESYSTEM_SESSION_TOKEN`, `AWS_SESSION_TOKEN` | optional (matched to access key's namespace) |
-| Endpoint | `LITEBUCKET_ENDPOINT`, `S3_ENDPOINT`, `LITESTREAM_ENDPOINT`, `LITESTREAM_REPLICA_ENDPOINT`, `FILESYSTEM_ENDPOINT`, `AWS_ENDPOINT`, `AWS_ENDPOINT_URL_S3`, `AWS_ENDPOINT_URL` | `https://s3.<region>.amazonaws.com` (required when region=`auto`) |
-| Region | `LITEBUCKET_REGION`, `S3_REGION`, `LITESTREAM_REGION`, `LITESTREAM_REPLICA_REGION`, `FILESYSTEM_REGION`, `AWS_REGION`, `AWS_DEFAULT_REGION` | `auto` for R2 / Laravel Cloud, else `us-east-1` |
+| Endpoint | `LITEBUCKET_ENDPOINT`, `S3_ENDPOINT`, `LITESTREAM_ENDPOINT`, `LITESTREAM_REPLICA_ENDPOINT`, `FILESYSTEM_ENDPOINT`, `AWS_ENDPOINT`, `AWS_ENDPOINT_URL_S3`, `AWS_ENDPOINT_URL`, `LARAVEL_CLOUD_DISK_CONFIG` | `https://s3.<region>.amazonaws.com` (required when region=`auto`) |
+| Region | `LITEBUCKET_REGION`, `S3_REGION`, `LITESTREAM_REGION`, `LITESTREAM_REPLICA_REGION`, `FILESYSTEM_REGION`, `AWS_REGION`, `AWS_DEFAULT_REGION`, `LARAVEL_CLOUD_DISK_CONFIG` | `auto` for R2 / Laravel Cloud, else `us-east-1` |
+| Cloud disk selector | `LITEBUCKET_DISK`, `LITEBUCKET_CLOUD_DISK` | optional (`is_default: true` → `FILESYSTEM_DISK` → `"s3"` → first entry) |
 | Path style | `LITEBUCKET_FORCE_PATH_STYLE`, `S3_FORCE_PATH_STYLE`, `FILESYSTEM_USE_PATH_STYLE_ENDPOINT`, `AWS_USE_PATH_STYLE_ENDPOINT` | on, except for non-dotted `*.amazonaws.com` |
 
 ---

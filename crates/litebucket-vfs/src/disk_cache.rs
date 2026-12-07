@@ -340,6 +340,10 @@ impl DiskPageCache {
         self.inserts_since_persist = 0;
     }
 
+    pub fn max_slots(&self) -> usize {
+        self.max_slots
+    }
+
     pub fn max_bytes(&self) -> usize {
         self.max_slots.saturating_mul(self.page_size)
     }
@@ -423,56 +427,78 @@ impl DiskPageCache {
     }
 
     pub fn insert(&mut self, ltx_key: &str, start: u64, page: &[u8]) {
-        if page.len() != self.page_size {
-            return;
-        }
-        let k = (ltx_key.to_string(), start);
-        if self.index.contains_key(&k) {
-            return;
-        }
+        self.insert_batch(ltx_key, std::iter::once((start, page)));
+    }
 
+    /// Insert a batch of pages belonging to the SAME immutable `ltx_key` into L2 SSD cache:
+    /// computes `SHA-256(ltx_key)` once, reuses one frame buffer, and persists the index at most
+    /// once at the end of the batch (eliminating per-page SHA-256 + repeated fsync stalls during
+    /// chunked commits, compaction, readahead, and L2 prefetch!).
+    pub fn insert_batch<'a, I>(&mut self, ltx_key: &str, items: I)
+    where
+        I: IntoIterator<Item = (u64, &'a [u8])>,
+    {
+        let mut iter = items.into_iter().peekable();
+        if iter.peek().is_none() {
+            return;
+        }
         let key_hash = hash_key_16(ltx_key);
-        let encrypted_buf;
-        let payload: &[u8] = if let Some(ref enc) = self.encryption_key {
-            let aad = slot_aad(&key_hash, start);
-            match enc.encrypt_aead(&aad, page) {
-                Ok(ct) => {
-                    encrypted_buf = ct;
-                    &encrypted_buf
-                }
-                Err(_) => return,
-            }
-        } else {
-            page
-        };
-
-        let slot = self.next_slot % self.max_slots;
-        self.next_slot = self.next_slot.wrapping_add(1);
-
-        if let Some(old_key) = self.slot_keys[slot].take() {
-            self.index.remove(&old_key);
-            self.evictions += 1;
-        }
-
-        let crc = slot_crc32(&key_hash, start, payload);
         let stride = self.slot_stride();
         let mut frame = Vec::with_capacity(stride);
-        frame.extend_from_slice(&key_hash);
-        frame.extend_from_slice(&start.to_be_bytes());
-        frame.extend_from_slice(&crc.to_be_bytes());
-        frame.extend_from_slice(payload);
+        let mut inserted_any = false;
 
-        let offset = (slot as u64) * (stride as u64);
-        #[cfg(unix)]
-        if self.file.write_all_at(&frame, offset).is_ok() {
-            self.slot_keys[slot] = Some(k.clone());
-            self.index.insert(k, slot);
-            if self.persistent {
-                self.inserts_since_persist += 1;
-                if self.inserts_since_persist >= 128 {
-                    self.persist_index();
+        for (start, page) in iter {
+            if page.len() != self.page_size {
+                continue;
+            }
+            let k = (ltx_key.to_string(), start);
+            if self.index.contains_key(&k) {
+                continue;
+            }
+
+            let encrypted_buf;
+            let payload: &[u8] = if let Some(ref enc) = self.encryption_key {
+                let aad = slot_aad(&key_hash, start);
+                match enc.encrypt_aead(&aad, page) {
+                    Ok(ct) => {
+                        encrypted_buf = ct;
+                        &encrypted_buf
+                    }
+                    Err(_) => continue,
+                }
+            } else {
+                page
+            };
+
+            let slot = self.next_slot % self.max_slots;
+            self.next_slot = self.next_slot.wrapping_add(1);
+
+            if let Some(old_key) = self.slot_keys[slot].take() {
+                self.index.remove(&old_key);
+                self.evictions += 1;
+            }
+
+            let crc = slot_crc32(&key_hash, start, payload);
+            frame.clear();
+            frame.extend_from_slice(&key_hash);
+            frame.extend_from_slice(&start.to_be_bytes());
+            frame.extend_from_slice(&crc.to_be_bytes());
+            frame.extend_from_slice(payload);
+
+            let offset = (slot as u64) * (stride as u64);
+            #[cfg(unix)]
+            if self.file.write_all_at(&frame, offset).is_ok() {
+                self.slot_keys[slot] = Some(k.clone());
+                self.index.insert(k, slot);
+                inserted_any = true;
+                if self.persistent {
+                    self.inserts_since_persist += 1;
                 }
             }
+        }
+
+        if inserted_any && self.persistent && self.inserts_since_persist >= 128 {
+            self.persist_index();
         }
     }
 }

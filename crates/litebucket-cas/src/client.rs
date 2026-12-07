@@ -166,7 +166,9 @@ impl S3Config {
 
     /// Load S3 / Cloudflare R2 / Laravel Cloud Object Storage configuration from environment
     /// variables. Recognizes `LITEBUCKET_*`, `S3_*`, `LITESTREAM_*`, Laravel Cloud
-    /// `FILESYSTEM_*`, and standard `AWS_*` variable names.
+    /// `FILESYSTEM_*`, standard `AWS_*`, and Laravel Cloud's injected `LARAVEL_CLOUD_DISK_CONFIG`
+    /// JSON array (selecting `LITEBUCKET_DISK`, then `is_default: true`, then `FILESYSTEM_DISK`,
+    /// then `"s3"`, then the first attached bucket).
     ///
     /// **Credential isolation:** when dedicated `LITEBUCKET_*`, `S3_*`, `LITESTREAM_*`, or
     /// `FILESYSTEM_*` variables are set, LiteBucket scopes endpoint, region, session token, and
@@ -192,8 +194,80 @@ impl S3Config {
             Litestream,
             Filesystem,
             Aws,
+            LaravelCloud,
             DevDefaults,
         }
+
+        #[derive(serde::Deserialize)]
+        struct LaravelCloudDiskEntry {
+            #[serde(default)]
+            disk: String,
+            bucket: String,
+            endpoint: String,
+            access_key_id: String,
+            access_key_secret: String,
+            #[serde(default)]
+            region: Option<String>,
+            #[serde(default)]
+            is_default: bool,
+        }
+
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum LaravelCloudDiskConfigRaw {
+            List(Vec<LaravelCloudDiskEntry>),
+            Single(LaravelCloudDiskEntry),
+        }
+
+        let parse_laravel_cloud_disk = |raw: &str| -> Result<Option<LaravelCloudDiskEntry>, S3Error> {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            let parsed: LaravelCloudDiskConfigRaw = serde_json::from_str(trimmed).map_err(|e| {
+                S3Error::Config(format!("invalid LARAVEL_CLOUD_DISK_CONFIG JSON: {e}"))
+            })?;
+            let disks = match parsed {
+                LaravelCloudDiskConfigRaw::List(v) => v,
+                LaravelCloudDiskConfigRaw::Single(one) => vec![one],
+            };
+            if disks.is_empty() {
+                return Ok(None);
+            }
+            let chosen = if let Some((_, wanted)) =
+                Self::first_non_empty_from(&get, &["LITEBUCKET_DISK", "LITEBUCKET_CLOUD_DISK"])
+            {
+                disks
+                    .into_iter()
+                    .find(|d| d.disk.trim() == wanted)
+                    .ok_or_else(|| {
+                        S3Error::Config(format!(
+                            "disk {wanted:?} not found in LARAVEL_CLOUD_DISK_CONFIG"
+                        ))
+                    })?
+            } else if let Some(idx) = disks.iter().rposition(|d| d.is_default) {
+                disks.into_iter().nth(idx).unwrap()
+            } else if let Some((_, fs_disk)) = Self::first_non_empty_from(&get, &["FILESYSTEM_DISK"])
+                && let Some(idx) = disks.iter().position(|d| d.disk.trim() == fs_disk)
+            {
+                disks.into_iter().nth(idx).unwrap()
+            } else if let Some(idx) = disks.iter().position(|d| d.disk.trim() == "s3") {
+                disks.into_iter().nth(idx).unwrap()
+            } else {
+                disks.into_iter().next().unwrap()
+            };
+            if chosen.access_key_id.trim().is_empty()
+                || chosen.access_key_secret.trim().is_empty()
+                || chosen.bucket.trim().is_empty()
+                || chosen.endpoint.trim().is_empty()
+            {
+                return Err(S3Error::Config(format!(
+                    "LARAVEL_CLOUD_DISK_CONFIG disk {:?} is missing required bucket/endpoint/access_key_id/access_key_secret fields",
+                    chosen.disk
+                )));
+            }
+            Ok(Some(chosen))
+        };
 
         let allow_dev_defaults = get("LITEBUCKET_DEV_DEFAULTS")
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
@@ -252,6 +326,20 @@ impl S3Config {
                 (None, None) => {}
             }
         }
+        let mut laravel_cloud_disk: Option<LaravelCloudDiskEntry> = None;
+        if resolved_creds.is_none()
+            && let Some((_, raw_lc)) =
+                Self::first_non_empty_from(&get, &["LARAVEL_CLOUD_DISK_CONFIG"])
+            && let Some(disk) = parse_laravel_cloud_disk(&raw_lc)?
+        {
+            resolved_creds = Some((
+                CredNamespace::LaravelCloud,
+                disk.access_key_id.trim().to_string(),
+                disk.access_key_secret.trim().to_string(),
+            ));
+            laravel_cloud_disk = Some(disk);
+        }
+
         let (cred_ns, access_key, secret_key) = resolved_creds
             .or_else(|| {
                 allow_dev_defaults.then(|| {
@@ -264,15 +352,16 @@ impl S3Config {
             })
             .ok_or_else(|| {
                 S3Error::Config(
-                    "missing S3 credentials: set LITEBUCKET_ACCESS_KEY_ID/LITEBUCKET_SECRET_ACCESS_KEY, AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY, or FILESYSTEM_ACCESS_KEY_ID/FILESYSTEM_SECRET_ACCESS_KEY"
+                    "missing S3 credentials: set LITEBUCKET_ACCESS_KEY_ID/LITEBUCKET_SECRET_ACCESS_KEY, AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY, FILESYSTEM_ACCESS_KEY_ID/FILESYSTEM_SECRET_ACCESS_KEY, or LARAVEL_CLOUD_DISK_CONFIG"
                         .to_string(),
                 )
             })?;
 
         // Scope bucket lookup to the winning credential namespace so dedicated `LITEBUCKET_*`,
-        // `S3_*`, `LITESTREAM_*`, or `FILESYSTEM_*` credentials never silently bleed `AWS_BUCKET`
-        // (while still honoring `LITEBUCKET_BUCKET` as an explicit override, including the common
-        // 3-env AWS setup `LITEBUCKET_BUCKET` + `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY`).
+        // `S3_*`, `LITESTREAM_*`, `FILESYSTEM_*`, or `LARAVEL_CLOUD_DISK_CONFIG` credentials never
+        // silently bleed `AWS_BUCKET` (while still honoring `LITEBUCKET_BUCKET` as an explicit
+        // override, including the common 3-env AWS setup `LITEBUCKET_BUCKET` + `AWS_ACCESS_KEY_ID`
+        // + `AWS_SECRET_ACCESS_KEY`).
         let bucket_vars: &[&str] = match cred_ns {
             CredNamespace::LiteBucket => &["LITEBUCKET_BUCKET"],
             CredNamespace::S3 => &["LITEBUCKET_BUCKET", "S3_BUCKET"],
@@ -282,6 +371,7 @@ impl S3Config {
                 "LITESTREAM_REPLICA_BUCKET",
             ],
             CredNamespace::Filesystem => &["LITEBUCKET_BUCKET", "FILESYSTEM_BUCKET"],
+            CredNamespace::LaravelCloud => &["LITEBUCKET_BUCKET"],
             CredNamespace::Aws | CredNamespace::DevDefaults => &[
                 "LITEBUCKET_BUCKET",
                 "S3_BUCKET",
@@ -293,6 +383,7 @@ impl S3Config {
         };
         let bucket = Self::first_non_empty_from(&get, bucket_vars)
             .map(|(_, v)| v)
+            .or_else(|| laravel_cloud_disk.as_ref().map(|d| d.bucket.trim().to_string()))
             .or_else(|| allow_dev_defaults.then(|| "frontier".to_string()))
             .ok_or_else(|| {
                 S3Error::Config(
@@ -309,13 +400,14 @@ impl S3Config {
             CredNamespace::Litestream => &["LITESTREAM_SESSION_TOKEN"],
             CredNamespace::Filesystem => &["FILESYSTEM_SESSION_TOKEN"],
             CredNamespace::Aws => &["AWS_SESSION_TOKEN"],
-            CredNamespace::DevDefaults => &[],
+            CredNamespace::LaravelCloud | CredNamespace::DevDefaults => &[],
         };
         let session_token = Self::first_non_empty_from(&get, session_token_vars).map(|(_, v)| v);
 
         // 2. Scope endpoint lookup to prevent unrelated `AWS_ENDPOINT_URL` from hijacking
-        //    `LITEBUCKET_*`, `S3_*`, `LITESTREAM_*`, or `FILESYSTEM_*` credentials.
-        //    Intentionally excludes `AWS_URL` and `FILESYSTEM_URL` (public CDN asset URLs).
+        //    `LITEBUCKET_*`, `S3_*`, `LITESTREAM_*`, `FILESYSTEM_*`, or `LARAVEL_CLOUD_DISK_CONFIG`.
+        //    Intentionally excludes `AWS_URL`, `FILESYSTEM_URL`, and `LARAVEL_CLOUD_DISK_CONFIG[].url`
+        //    (public CDN asset URLs).
         let endpoint_vars: &[&str] = match cred_ns {
             CredNamespace::LiteBucket => &["LITEBUCKET_ENDPOINT"],
             CredNamespace::S3 => &["LITEBUCKET_ENDPOINT", "S3_ENDPOINT"],
@@ -325,6 +417,7 @@ impl S3Config {
                 "LITESTREAM_REPLICA_ENDPOINT",
             ],
             CredNamespace::Filesystem => &["LITEBUCKET_ENDPOINT", "FILESYSTEM_ENDPOINT"],
+            CredNamespace::LaravelCloud => &["LITEBUCKET_ENDPOINT"],
             CredNamespace::Aws | CredNamespace::DevDefaults => &[
                 "LITEBUCKET_ENDPOINT",
                 "S3_ENDPOINT",
@@ -347,7 +440,7 @@ impl S3Config {
 
         // 3. Scope region lookup cleanly:
         //    - Dedicated `LITEBUCKET_*` keys never inherit `AWS_REGION` / `AWS_DEFAULT_REGION`.
-        //    - `S3_*` / `LITESTREAM_*` / `FILESYSTEM_*` keys or endpoints never inherit `AWS_REGION`.
+        //    - `S3_*` / `LITESTREAM_*` / `FILESYSTEM_*` / `LARAVEL_CLOUD_DISK_CONFIG` never inherit `AWS_REGION`.
         //    - `AWS_*` keys + `LITEBUCKET_ENDPOINT` honor `AWS_REGION` for non-R2 endpoints
         //      (e.g. Backblaze B2), while R2 endpoints default to `"auto"` unless `LITEBUCKET_REGION`
         //      is explicitly set.
@@ -362,6 +455,7 @@ impl S3Config {
                 "LITESTREAM_REPLICA_REGION",
             ],
             CredNamespace::Filesystem => &["LITEBUCKET_REGION", "FILESYSTEM_REGION"],
+            CredNamespace::LaravelCloud => &["LITEBUCKET_REGION"],
             CredNamespace::Aws | CredNamespace::DevDefaults => match endpoint_ns {
                 Some(CredNamespace::S3) => &["LITEBUCKET_REGION", "S3_REGION"],
                 Some(CredNamespace::Litestream) => &[
@@ -381,7 +475,10 @@ impl S3Config {
                         &["LITEBUCKET_REGION", "AWS_REGION", "AWS_DEFAULT_REGION"]
                     }
                 }
-                Some(CredNamespace::Aws) | Some(CredNamespace::DevDefaults) | None => &[
+                Some(CredNamespace::Aws)
+                | Some(CredNamespace::LaravelCloud)
+                | Some(CredNamespace::DevDefaults)
+                | None => &[
                     "LITEBUCKET_REGION",
                     "S3_REGION",
                     "LITESTREAM_REGION",
@@ -392,10 +489,20 @@ impl S3Config {
                 ],
             },
         };
-        let explicit_region = Self::first_non_empty_from(&get, region_vars).map(|(_, v)| v);
+        let explicit_region = Self::first_non_empty_from(&get, region_vars)
+            .map(|(_, v)| v)
+            .or_else(|| {
+                laravel_cloud_disk
+                    .as_ref()
+                    .and_then(|d| d.region.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            });
 
         let endpoint = explicit_endpoint
             .map(|(_, v)| v)
+            .or_else(|| laravel_cloud_disk.as_ref().map(|d| d.endpoint.trim().to_string()))
             .or_else(|| allow_dev_defaults.then(|| "http://127.0.0.1:59000".to_string()))
             .or_else(|| {
                 // Standard AWS S3 (including AWS China `cn-*` -> `.amazonaws.com.cn`):
@@ -423,7 +530,7 @@ impl S3Config {
         let is_aws = Self::host_is_aws(&host_lower);
 
         let region = explicit_region.unwrap_or_else(|| {
-            if is_r2 {
+            if is_r2 || cred_ns == CredNamespace::LaravelCloud {
                 "auto".to_string()
             } else if let Some(inferred) = Self::infer_aws_region_from_host(&host_lower) {
                 inferred
@@ -433,7 +540,9 @@ impl S3Config {
         });
 
         let force_path_style_vars: &[&str] = match cred_ns {
-            CredNamespace::LiteBucket => &["LITEBUCKET_FORCE_PATH_STYLE"],
+            CredNamespace::LiteBucket | CredNamespace::LaravelCloud => {
+                &["LITEBUCKET_FORCE_PATH_STYLE"]
+            }
             CredNamespace::S3 => &["LITEBUCKET_FORCE_PATH_STYLE", "S3_FORCE_PATH_STYLE"],
             CredNamespace::Litestream => &["LITEBUCKET_FORCE_PATH_STYLE"],
             CredNamespace::Filesystem => &[
@@ -462,8 +571,8 @@ impl S3Config {
         // AWS S3 wildcard TLS certs (`*.s3.<region>.amazonaws.com`) reject multi-label bucket names
         // containing dots (e.g. `my.app.sqlite`) under virtual-hosted routing over HTTPS.
         let dotted_https_bucket = is_https && bucket.contains('.');
-        let force_path_style =
-            explicit_force_path_style.unwrap_or(!is_aws || dotted_https_bucket);
+        let force_path_style = explicit_force_path_style
+            .unwrap_or(cred_ns == CredNamespace::LaravelCloud || !is_aws || dotted_https_bucket);
 
         let connect_timeout_ms = Self::first_non_empty_from(&get, &["S3_CONNECT_TIMEOUT_MS"])
             .and_then(|(_, s)| s.parse().ok())
@@ -3431,5 +3540,145 @@ mod tests {
         // MED-4: endpoint base_path percent-encodes non-unreserved chars consistently
         let ep_enc = cfg("https://proxy.example.com/s3+store/v1", true);
         assert_eq!(ep_enc.bucket_path(), "/s3%2Bstore/v1/my-bucket");
+    }
+
+    #[test]
+    fn from_lookup_discovers_laravel_cloud_disk_config_with_safe_precedence() {
+        let lookup = |pairs: &[(&str, &str)]| {
+            let map: std::collections::HashMap<String, String> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect();
+            S3Config::from_lookup(move |k| map.get(k).cloned())
+        };
+
+        // Exact JSON shape injected by Laravel Cloud (mirrors laravel-rust-core's CloudDisk schema)
+        let lc_json = r#"[
+            {
+                "disk": "avatars",
+                "access_key_id": "key-avatars",
+                "access_key_secret": "secret-avatars",
+                "bucket": "fls-public",
+                "url": "https://fls-public.laravel.cloud",
+                "endpoint": "https://acct.r2.cloudflarestorage.com",
+                "region": "eu",
+                "is_default": false,
+                "credentials": null
+            },
+            {
+                "disk": "s3",
+                "access_key_id": "key-default",
+                "access_key_secret": "secret-default",
+                "bucket": "fls-private",
+                "url": null,
+                "endpoint": "https://acct.r2.cloudflarestorage.com",
+                "is_default": true
+            }
+        ]"#;
+
+        // 1. Default disk (`is_default: true`) is selected automatically; ignores unrelated AWS_* vars
+        let cfg_default = lookup(&[
+            ("LARAVEL_CLOUD_DISK_CONFIG", lc_json),
+            ("AWS_REGION", "us-west-2"),
+            ("AWS_ENDPOINT_URL", "https://unrelated.example.com"),
+            ("AWS_SESSION_TOKEN", "sts-should-not-bleed"),
+        ])
+        .unwrap();
+        assert_eq!(cfg_default.bucket, "fls-private");
+        assert_eq!(cfg_default.endpoint, "https://acct.r2.cloudflarestorage.com");
+        assert_eq!(cfg_default.access_key, "key-default");
+        assert_eq!(cfg_default.secret_key, "secret-default");
+        assert_eq!(cfg_default.region, "auto");
+        assert_eq!(cfg_default.session_token, None);
+        assert!(cfg_default.force_path_style);
+
+        // 2. Explicit `LITEBUCKET_DISK` selects a non-default attached bucket and honors its region
+        let cfg_named = lookup(&[
+            ("LARAVEL_CLOUD_DISK_CONFIG", lc_json),
+            ("LITEBUCKET_DISK", "avatars"),
+        ])
+        .unwrap();
+        assert_eq!(cfg_named.bucket, "fls-public");
+        assert_eq!(cfg_named.access_key, "key-avatars");
+        assert_eq!(cfg_named.secret_key, "secret-avatars");
+        assert_eq!(cfg_named.region, "eu");
+        assert!(cfg_named.force_path_style);
+
+        // 3. Unknown `LITEBUCKET_DISK` fails fast
+        assert!(
+            lookup(&[
+                ("LARAVEL_CLOUD_DISK_CONFIG", lc_json),
+                ("LITEBUCKET_DISK", "nonexistent"),
+            ])
+            .is_err()
+        );
+
+        // 4. When no disk has `is_default: true`, falls back to FILESYSTEM_DISK -> "s3" -> first disk
+        let no_default_json = r#"[
+            {"disk":"media","access_key_id":"ak1","access_key_secret":"sk1","bucket":"b-media","endpoint":"https://acct.r2.cloudflarestorage.com"},
+            {"disk":"s3","access_key_id":"ak2","access_key_secret":"sk2","bucket":"b-s3","endpoint":"https://acct.r2.cloudflarestorage.com"}
+        ]"#;
+        let by_fs_disk = lookup(&[
+            ("LARAVEL_CLOUD_DISK_CONFIG", no_default_json),
+            ("FILESYSTEM_DISK", "media"),
+        ])
+        .unwrap();
+        assert_eq!(by_fs_disk.bucket, "b-media");
+
+        let by_s3_name = lookup(&[("LARAVEL_CLOUD_DISK_CONFIG", no_default_json)]).unwrap();
+        assert_eq!(by_s3_name.bucket, "b-s3");
+
+        let first_only = lookup(&[(
+            "LARAVEL_CLOUD_DISK_CONFIG",
+            r#"[{"disk":"custom","access_key_id":"ak9","access_key_secret":"sk9","bucket":"b-custom","endpoint":"https://custom.storage.internal"}]"#,
+        )])
+        .unwrap();
+        assert_eq!(first_only.bucket, "b-custom");
+        assert_eq!(first_only.region, "auto");
+        assert!(first_only.force_path_style);
+
+        // 5. Single JSON object form also parses cleanly
+        let single_obj = lookup(&[(
+            "LARAVEL_CLOUD_DISK_CONFIG",
+            r#"{"disk":"s3","access_key_id":"ak-one","access_key_secret":"sk-one","bucket":"b-one","endpoint":"https://acct.r2.cloudflarestorage.com"}"#,
+        )])
+        .unwrap();
+        assert_eq!(single_obj.bucket, "b-one");
+        assert_eq!(single_obj.access_key, "ak-one");
+
+        // 6. Explicit LITEBUCKET_* / S3_* / FILESYSTEM_* / AWS_* ALWAYS take precedence over LARAVEL_CLOUD_DISK_CONFIG
+        //    (even if LARAVEL_CLOUD_DISK_CONFIG is malformed!)
+        let explicit_aws = lookup(&[
+            ("LARAVEL_CLOUD_DISK_CONFIG", "{not valid json"),
+            ("LITEBUCKET_BUCKET", "my-aws-bucket"),
+            ("AWS_ACCESS_KEY_ID", "aws-ak"),
+            ("AWS_SECRET_ACCESS_KEY", "aws-sk"),
+        ])
+        .unwrap();
+        assert_eq!(explicit_aws.bucket, "my-aws-bucket");
+        assert_eq!(explicit_aws.access_key, "aws-ak");
+
+        let explicit_lb = lookup(&[
+            ("LARAVEL_CLOUD_DISK_CONFIG", lc_json),
+            ("LITEBUCKET_BUCKET", "override-bucket"),
+            ("LITEBUCKET_ACCESS_KEY_ID", "lb-ak"),
+            ("LITEBUCKET_SECRET_ACCESS_KEY", "lb-sk"),
+            ("LITEBUCKET_ENDPOINT", "https://minio.local:9000"),
+        ])
+        .unwrap();
+        assert_eq!(explicit_lb.bucket, "override-bucket");
+        assert_eq!(explicit_lb.access_key, "lb-ak");
+
+        // 7. Malformed JSON, missing required fields, or empty array fail cleanly with S3Error::Config
+        assert!(lookup(&[("LARAVEL_CLOUD_DISK_CONFIG", "not-json")]).is_err());
+        assert!(lookup(&[("LARAVEL_CLOUD_DISK_CONFIG", r#"[{"disk":"s3"}]"#)]).is_err());
+        assert!(lookup(&[("LARAVEL_CLOUD_DISK_CONFIG", "[]")]).is_err());
+        assert!(
+            lookup(&[(
+                "LARAVEL_CLOUD_DISK_CONFIG",
+                r#"[{"disk":"s3","access_key_id":"ak","access_key_secret":"","bucket":"b","endpoint":"https://acct.r2.cloudflarestorage.com"}]"#,
+            )])
+            .is_err()
+        );
     }
 }

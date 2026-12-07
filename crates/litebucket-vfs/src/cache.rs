@@ -26,6 +26,10 @@ impl LruPageCache {
         }
     }
 
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
     pub fn len(&self) -> usize {
         self.pages.len()
     }

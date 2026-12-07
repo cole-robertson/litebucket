@@ -17,8 +17,8 @@ import { createHighlighter } from 'shiki';
 const here = dirname(fileURLToPath(import.meta.url));
 
 const SITE = 'https://litebucket.dev';
-const VERSION = '0.3.4'; // laravel-litebucket
-const CLI_VERSION = '0.1.20'; // litebucket
+const VERSION = '0.3.5'; // laravel-litebucket
+const CLI_VERSION = '0.1.21'; // litebucket
 const GEM_VERSION = '0.2.16'; // litebucket RubyGem
 const LINKS = {
   demo: 'https://demo.litebucket.dev',
@@ -216,11 +216,11 @@ ${code(SNIP_ENV_QUICK, 'dotenv', '.env')}
 <p>No provider flag is needed: omit the endpoint for <strong>AWS S3</strong> (defaults to <code>https://s3.&lt;region&gt;.amazonaws.com</code>, virtual-hosted style, <code>us-east-1</code>), or point it at <strong>Cloudflare R2</strong> (<code>*.r2.cloudflarestorage.com</code> → path-style, <code>auto</code> region) or any S3-compatible store (MinIO, Tigris, Backblaze B2). Public CDN variables (<code>AWS_URL</code>, <code>FILESYSTEM_URL</code>) are ignored, and AWS <code>301</code> redirects report the expected <code>x-amz-bucket-region</code>.</p>
 <p><strong>Isolated credential groups:</strong> <code>LITEBUCKET_*</code> always takes strict precedence over <code>AWS_*</code>. Setting <code>LITEBUCKET_ACCESS_KEY_ID</code> + <code>LITEBUCKET_SECRET_ACCESS_KEY</code> (or <code>LITEBUCKET_ENDPOINT</code>) isolates LiteBucket from unrelated <code>AWS_SESSION_TOKEN</code>, <code>AWS_ENDPOINT_URL</code>, <code>AWS_REGION</code>, and <code>AWS_USE_PATH_STYLE_ENDPOINT</code> variables used by SES, Bedrock, or file-upload buckets:</p>
 ${table(['Setting', 'Looked up in order', 'Fallback'], [
-  ['Endpoint', '<code>LITEBUCKET_ENDPOINT</code>, <code>S3_ENDPOINT</code>, <code>LITESTREAM_ENDPOINT</code>, <code>FILESYSTEM_ENDPOINT</code>, <code>AWS_ENDPOINT_URL</code>', '<code>https://s3.&lt;region&gt;.amazonaws.com</code> (optional for AWS S3)'],
-  ['Bucket', '<code>LITEBUCKET_BUCKET</code>, <code>S3_BUCKET</code>, <code>LITESTREAM_BUCKET</code>, <code>LITESTREAM_REPLICA_BUCKET</code>, <code>FILESYSTEM_BUCKET</code>, <code>AWS_BUCKET</code>', 'required'],
-  ['Region', '<code>LITEBUCKET_REGION</code>, <code>S3_REGION</code>, <code>LITESTREAM_REGION</code>, <code>LITESTREAM_REPLICA_REGION</code>, <code>FILESYSTEM_REGION</code>, <code>AWS_REGION</code>, <code>AWS_DEFAULT_REGION</code>', '<code>us-east-1</code> (or <code>auto</code> on R2)'],
-  ['Access key', '<code>LITEBUCKET_ACCESS_KEY_ID</code>, <code>S3_ACCESS_KEY_ID</code>, <code>LITESTREAM_ACCESS_KEY_ID</code>, <code>FILESYSTEM_ACCESS_KEY_ID</code>, <code>AWS_ACCESS_KEY_ID</code>', 'required'],
-  ['Secret key', '<code>LITEBUCKET_SECRET_ACCESS_KEY</code>, <code>S3_SECRET_ACCESS_KEY</code>, <code>LITESTREAM_SECRET_ACCESS_KEY</code>, <code>FILESYSTEM_SECRET_ACCESS_KEY</code>, <code>AWS_SECRET_ACCESS_KEY</code>', 'required'],
+  ['Endpoint', '<code>LITEBUCKET_ENDPOINT</code>, <code>S3_ENDPOINT</code>, <code>LITESTREAM_ENDPOINT</code>, <code>FILESYSTEM_ENDPOINT</code>, <code>AWS_ENDPOINT_URL</code>, <code>LARAVEL_CLOUD_DISK_CONFIG</code>', '<code>https://s3.&lt;region&gt;.amazonaws.com</code> (optional for AWS S3)'],
+  ['Bucket', '<code>LITEBUCKET_BUCKET</code>, <code>S3_BUCKET</code>, <code>LITESTREAM_BUCKET</code>, <code>LITESTREAM_REPLICA_BUCKET</code>, <code>FILESYSTEM_BUCKET</code>, <code>AWS_BUCKET</code>, <code>LARAVEL_CLOUD_DISK_CONFIG</code>', 'required'],
+  ['Region', '<code>LITEBUCKET_REGION</code>, <code>S3_REGION</code>, <code>LITESTREAM_REGION</code>, <code>LITESTREAM_REPLICA_REGION</code>, <code>FILESYSTEM_REGION</code>, <code>AWS_REGION</code>, <code>AWS_DEFAULT_REGION</code>, <code>LARAVEL_CLOUD_DISK_CONFIG</code>', '<code>us-east-1</code> (or <code>auto</code> on R2)'],
+  ['Access key', '<code>LITEBUCKET_ACCESS_KEY_ID</code>, <code>S3_ACCESS_KEY_ID</code>, <code>LITESTREAM_ACCESS_KEY_ID</code>, <code>FILESYSTEM_ACCESS_KEY_ID</code>, <code>AWS_ACCESS_KEY_ID</code>, <code>LARAVEL_CLOUD_DISK_CONFIG</code>', 'required'],
+  ['Secret key', '<code>LITEBUCKET_SECRET_ACCESS_KEY</code>, <code>S3_SECRET_ACCESS_KEY</code>, <code>LITESTREAM_SECRET_ACCESS_KEY</code>, <code>FILESYSTEM_SECRET_ACCESS_KEY</code>, <code>AWS_SECRET_ACCESS_KEY</code>, <code>LARAVEL_CLOUD_DISK_CONFIG</code>', 'required'],
   ['Session token', '<code>LITEBUCKET_SESSION_TOKEN</code>, <code>S3_SESSION_TOKEN</code>, <code>LITESTREAM_SESSION_TOKEN</code>, <code>FILESYSTEM_SESSION_TOKEN</code>, <code>AWS_SESSION_TOKEN</code>', 'optional (matched to the access key’s namespace)'],
   ['Path-style', '<code>LITEBUCKET_FORCE_PATH_STYLE</code>, <code>S3_FORCE_PATH_STYLE</code>, <code>FILESYSTEM_USE_PATH_STYLE_ENDPOINT</code>, <code>AWS_USE_PATH_STYLE_ENDPOINT</code>', 'on, except for non-dotted <code>*.amazonaws.com</code>'],
 ])}
@@ -230,7 +230,7 @@ ${code(`cargo run -- sqlite:doctor`, 'bash')}
 ${h3('laravel-cloud', 'Laravel Cloud setup (zero Postgres, zero disk, zero manual S3 credentials)')}
 <p>Deploying on <strong>Laravel Cloud</strong> takes <strong>1</strong> standard <code>DATABASE_URL</code> variable and <strong>0</strong> manual S3 credentials:</p>
 <ol>
-  <li><strong>Attach a Laravel Cloud Object Storage (R2) bucket</strong> to your environment. Laravel Cloud injects <code>FILESYSTEM_*</code> credentials automatically — LiteBucket discovers them with zero renaming.</li>
+  <li><strong>Attach a Laravel Cloud Object Storage (R2) bucket</strong> to your environment. Laravel Cloud injects <code>LARAVEL_CLOUD_DISK_CONFIG</code> (or <code>FILESYSTEM_*</code>) automatically — LiteBucket discovers them with zero renaming (use <code>LITEBUCKET_DISK</code> to choose a non-default attached bucket).</li>
   <li><strong>Set <code>DATABASE_URL=litebucket://prod/main</code></strong> (and optionally client-side encryption):
 ${code(`DATABASE_URL=litebucket://prod/main
 LITEBUCKET_ENCRYPTION_KEY=hex:<64-char-random-hex>`, 'dotenv', 'Laravel Cloud Environment')}
@@ -574,7 +574,7 @@ section('deploy', 'Deployment', 'Deployment', 'Deploy anywhere you can <em>attac
   `
 ${h3('laravel-cloud', 'Laravel Cloud')}
 <ol class="steps">
-  <li><strong>Attach an Object Storage bucket</strong> to your environment. Laravel Cloud injects its <code>FILESYSTEM_*</code> credentials automatically — <strong>0</strong> manual S3 variables needed.</li>
+  <li><strong>Attach an Object Storage bucket</strong> to your environment. Laravel Cloud injects <code>LARAVEL_CLOUD_DISK_CONFIG</code> (or <code>FILESYSTEM_*</code>) automatically — <strong>0</strong> manual S3 variables needed.</li>
   <li><strong>Set <code>DATABASE_URL=litebucket://prod/main</code></strong> (fails fast at boot if the bucket isn't attached). Optionally add <code>LITEBUCKET_ENCRYPTION_KEY</code>.</li>
   <li><strong>Deploy.</strong> On hibernation, stop or redeploy, <code>SIGTERM</code> drains staged commits and releases the lease. The next container cold-boots straight from the bucket. No Postgres.</li>
 </ol>

@@ -791,6 +791,51 @@ fn take_prefetched_list(bucket: &str, prefix_slash: &str) -> Option<PrefetchedWa
 const INLINE_LTX_MAX_BYTES: u64 = 128 * 1024;
 const INLINE_LTX_TOTAL_BUDGET: u64 = 1024 * 1024;
 
+enum FetchedRemoteFrame {
+    Standard {
+        key: String,
+        hdr: LtxHeader,
+        pgnos: Vec<u32>,
+    },
+    ChunkCommit {
+        max_txid: u64,
+        manifest: SnapshotManifest,
+    },
+}
+
+struct PreloadedRemoteSnapshot {
+    page_size: usize,
+    commit_pages: u32,
+    current_txid: u64,
+    last_compacted_txid: u64,
+    page_index: PageIndex,
+    object_tags: HashMap<Arc<str>, u64>,
+    warm_pages: Vec<(u32, Vec<u8>)>,
+}
+
+enum PendingRemoteRefresh {
+    Frames(Vec<FetchedRemoteFrame>),
+    Snapshot(Box<PreloadedRemoteSnapshot>),
+    NeedsReload,
+}
+
+impl PendingRemoteRefresh {
+    fn max_txid(&self) -> u64 {
+        match self {
+            Self::Frames(frames) => frames
+                .iter()
+                .map(|f| match f {
+                    FetchedRemoteFrame::Standard { hdr, .. } => hdr.max_txid,
+                    FetchedRemoteFrame::ChunkCommit { max_txid, .. } => *max_txid,
+                })
+                .max()
+                .unwrap_or(0),
+            Self::Snapshot(snap) => snap.current_txid,
+            Self::NeedsReload => u64::MAX,
+        }
+    }
+}
+
 struct DbInner {
     s3: Arc<dyn BlockingObjectStore>,
     s3_bucket: String,
@@ -816,6 +861,7 @@ struct DbInner {
     async_compact: bool,
     readahead_pages: usize,
     last_ra_end_pgno: u32,
+    last_ra_key: Option<Arc<str>>,
     ra_window: usize,
     compacting_in_flight: Arc<AtomicBool>,
     flush_gate: Arc<FlushGate>,
@@ -855,6 +901,22 @@ struct DbInner {
     /// Pointer identity of the `S3MainFile` currently holding `>= SQLITE_LOCK_RESERVED`
     /// (serializes concurrent connections in an in-process pool like `sqlx` sharing state).
     writer_owner: Option<usize>,
+    /// Current SQLite lock level held by `writer_owner` (`NONE`, `RESERVED`, `PENDING`, `EXCLUSIVE`).
+    writer_lock_level: c_int,
+    /// Pointer identities of all `S3MainFile` connections currently holding `>= SQLITE_LOCK_SHARED`.
+    /// Remote refreshes NEVER swap `page_index`/`cache` while `shared_readers` is non-empty,
+    /// preventing mid-scan torn B-tree reads (`SQLITE_CORRUPT`)!
+    shared_readers: HashSet<usize>,
+    /// Subset of `shared_readers` that have already read at least one data page (beyond SQLite's
+    /// initial 16-byte `dbFileVers` header probe at offset 24) in their active `SHARED` transaction.
+    readers_with_data_reads: HashSet<usize>,
+    /// Pre-fetched remote refresh deferred because `shared_readers` was non-empty when the
+    /// background refresh finished; applied in ~1 µs as soon as `shared_readers` becomes empty.
+    pending_refresh: Option<PendingRemoteRefresh>,
+    /// True during the brief in-memory commit-publish window so new `SHARED` readers wait for the
+    /// publish while any reader that entered during a slow S3 `PUT` finishes cleanly first.
+    publishing_commit: bool,
+    readers_drained: Arc<Condvar>,
     /// Distributed cross-container write lease (`{prefix}/write_lock.json`).
     write_lease_enabled: bool,
     write_lease_ttl_ms: i64,
@@ -980,6 +1042,138 @@ impl DbInner {
         }
         self.last_compacted_txid = self.last_compacted_txid.max(manifest.snapshot_txid);
         self.pager_reset_gen = self.pager_reset_gen.wrapping_add(1);
+    }
+
+    fn apply_fetched_frames(&mut self, frames: Vec<FetchedRemoteFrame>) -> u64 {
+        let mut applied = 0u64;
+        for frame in frames {
+            match frame {
+                FetchedRemoteFrame::Standard { key, hdr, pgnos } => {
+                    if hdr.max_txid > self.current_txid {
+                        self.apply_index_to_map(&key, &hdr, &pgnos);
+                        applied += 1;
+                    }
+                }
+                FetchedRemoteFrame::ChunkCommit { max_txid, manifest } => {
+                    let ps = self.prefix_slash();
+                    if max_txid > self.current_txid
+                        && validate_snapshot_manifest(&manifest, &ps, self.require_encrypted())
+                            .is_ok()
+                    {
+                        self.apply_chunk_manifest(&manifest, false);
+                        applied += 1;
+                    }
+                }
+            }
+        }
+        if applied > 0 {
+            self.fenced = false;
+        }
+        self.last_refresh = Some(Instant::now());
+        applied
+    }
+
+    fn apply_preloaded_snapshot(&mut self, snap: PreloadedRemoteSnapshot) -> bool {
+        if snap.current_txid <= self.current_txid && self.current_txid > 0 {
+            self.last_refresh = Some(Instant::now());
+            return false;
+        }
+        self.page_size = snap.page_size;
+        self.page_index = snap.page_index;
+        self.dirty_pages.set_page_size(self.page_size);
+        self.commit_pages = snap.commit_pages;
+        self.current_txid = snap.current_txid;
+        self.last_compacted_txid = self.last_compacted_txid.max(snap.last_compacted_txid);
+        self.object_tags = snap.object_tags;
+        if !self.mutant_hooks.skip_cache_invalidation {
+            self.cache.clear();
+            for (pgno, plain) in snap.warm_pages {
+                self.cache.insert(pgno, plain);
+            }
+        }
+        self.fenced = false;
+        self.last_refresh = Some(Instant::now());
+        self.pager_reset_gen = self.pager_reset_gen.wrapping_add(1);
+        true
+    }
+
+    fn stash_pending_refresh(&mut self, incoming: PendingRemoteRefresh) {
+        let incoming_max = incoming.max_txid();
+        match (&self.pending_refresh, &incoming) {
+            (None, _) => {
+                self.pending_refresh = Some(incoming);
+            }
+            (_, PendingRemoteRefresh::NeedsReload) => {
+                self.pending_refresh = Some(PendingRemoteRefresh::NeedsReload);
+            }
+            (Some(PendingRemoteRefresh::NeedsReload), PendingRemoteRefresh::Snapshot(_)) => {
+                self.pending_refresh = Some(incoming);
+            }
+            (Some(PendingRemoteRefresh::NeedsReload), PendingRemoteRefresh::Frames(_)) => {
+                // Keep NeedsReload so we reload full compacted state when idle.
+            }
+            (Some(PendingRemoteRefresh::Snapshot(old)), PendingRemoteRefresh::Snapshot(new)) => {
+                if new.current_txid >= old.current_txid {
+                    self.pending_refresh = Some(incoming);
+                }
+            }
+            (Some(PendingRemoteRefresh::Snapshot(old)), PendingRemoteRefresh::Frames(_)) => {
+                if incoming_max > old.current_txid {
+                    self.pending_refresh = Some(PendingRemoteRefresh::NeedsReload);
+                }
+            }
+            (Some(PendingRemoteRefresh::Frames(old)), PendingRemoteRefresh::Snapshot(new)) => {
+                let old_max = PendingRemoteRefresh::Frames(Vec::new())
+                    .max_txid()
+                    .max(
+                        old.iter()
+                            .map(|f| match f {
+                                FetchedRemoteFrame::Standard { hdr, .. } => hdr.max_txid,
+                                FetchedRemoteFrame::ChunkCommit { max_txid, .. } => *max_txid,
+                            })
+                            .max()
+                            .unwrap_or(0),
+                    );
+                if new.current_txid >= old_max {
+                    self.pending_refresh = Some(incoming);
+                } else {
+                    self.pending_refresh = Some(PendingRemoteRefresh::NeedsReload);
+                }
+            }
+            (Some(PendingRemoteRefresh::Frames(_)), PendingRemoteRefresh::Frames(_)) => {
+                if incoming_max >= self.pending_refresh.as_ref().map(|p| p.max_txid()).unwrap_or(0)
+                {
+                    self.pending_refresh = Some(incoming);
+                }
+            }
+        }
+    }
+
+    /// Apply any deferred remote refresh in-memory (~1 µs, zero S3 I/O) once no readers or writers
+    /// are active. Returns `true` if a `NeedsReload` requires spawning a background reload.
+    fn apply_pending_refresh_if_idle(&mut self) -> bool {
+        if !self.shared_readers.is_empty()
+            || self.writer_owner.is_some()
+            || self.has_staged()
+            || !self.flushing_pages.is_empty()
+        {
+            return false;
+        }
+        match self.pending_refresh.take() {
+            None => false,
+            Some(PendingRemoteRefresh::Frames(frames)) => {
+                let _ = self.apply_fetched_frames(frames);
+                false
+            }
+            Some(PendingRemoteRefresh::Snapshot(snap)) => {
+                let _ = self.apply_preloaded_snapshot(*snap);
+                false
+            }
+            Some(PendingRemoteRefresh::NeedsReload) => {
+                self.pending_refresh = Some(PendingRemoteRefresh::NeedsReload);
+                true
+            }
+        }
     }
 
     /// Cold-boot index load: reads manifest (if present and compatible with pin_txid) + any newer LTX headers.
@@ -1427,12 +1621,20 @@ impl DbInner {
             if self.dirty_pages.is_empty()
                 && !self.has_staged()
                 && self.flushing_pages.is_empty()
+                && self.readers_with_data_reads.is_empty()
             {
                 self.load_initial_index()?;
                 return Ok(true);
             }
-            // Active uncommitted/staged transaction hit a GC'd LTX behind a newer compacted
-            // snapshot: never mix newer snapshot pages into an older transaction's view!
+            // Active reader that already read B-tree pages (or uncommitted/staged writer) hit a
+            // GC'd LTX behind a newer compacted snapshot: NEVER mix newer snapshot pages into an
+            // older transaction's view (that causes SQLITE_CORRUPT!). Schedule a reload once idle.
+            if self.dirty_pages.is_empty()
+                && !self.has_staged()
+                && self.flushing_pages.is_empty()
+            {
+                self.stash_pending_refresh(PendingRemoteRefresh::NeedsReload);
+            }
             self.fenced = true;
             self.fenced_events += 1;
             self.pager_reset_gen = self.pager_reset_gen.wrapping_add(1);
@@ -1497,10 +1699,7 @@ impl DbInner {
         dst: &mut [u8],
     ) -> Option<Box<ColdPageFetchPlan>> {
         let end = in_page + dst.len();
-        if is_writer
-            && let Some(dirty) = self.dirty_pages.get(pgno)
-        {
-            dst.copy_from_slice(&dirty[in_page..end]);
+        if is_writer && self.dirty_pages.copy_slice_into(pgno, in_page, dst) {
             return None;
         }
         if let Some(staged) = self.staged_pages.get(&pgno) {
@@ -1566,19 +1765,34 @@ impl DbInner {
             return PageLookup::Hit(page);
         }
 
-        // Adaptive sequential read-ahead:
+        // Adaptive stride-aware read-ahead:
         // - Random point lookups fetch just 1 page (4 KB, zero bandwidth waste!).
-        // - Sequential scans ramp exponentially: 1 -> 4 -> 16 -> readahead_pages (128 KB+),
-        //   and NEVER re-fetch pages already present in L1 RAM or L2 ephemeral SSD!
-        let max_ra = self.readahead_pages.max(1);
+        // - Sequential AND interleaved B-tree index scans (which step across pages of a table/index
+        //   interleaved with secondary indexes in the same chunk) ramp exponentially:
+        //   1 -> 8 -> 32 -> 128 -> effective_max_ra, populating L2 SSD in large coalesced Range GETs
+        //   so subsequent interleaved leaf accesses hit L1/L2 at 0 RTT!
+        let max_ra = if self.disk_cache.is_some() {
+            self.readahead_pages.max(1)
+        } else {
+            self.readahead_pages
+                .max(1)
+                .min((self.cache.capacity() / 2).max(1))
+        };
+        let same_obj = self
+            .last_ra_key
+            .as_ref()
+            .is_some_and(|k| k.as_ref() == loc.key.as_ref());
+        let continues_scan = self.last_ra_end_pgno > 0
+            && ((pgno > self.last_ra_end_pgno
+                && pgno <= self.last_ra_end_pgno.saturating_add(if same_obj { 256 } else { 64 }))
+                || (same_obj
+                    && pgno < self.last_ra_end_pgno
+                    && self.last_ra_end_pgno.saturating_sub(pgno) <= 64));
         let target_ra = if max_ra <= 1 {
             1
-        } else if self.last_ra_end_pgno > 0
-            && pgno > self.last_ra_end_pgno
-            && pgno <= self.last_ra_end_pgno.saturating_add(4)
-        {
+        } else if continues_scan {
             let next_win = match self.ra_window {
-                0 | 1 => 4,
+                0 | 1 => 8,
                 w => w.saturating_mul(4),
             };
             self.ra_window = next_win.min(max_ra);
@@ -1588,7 +1802,7 @@ impl DbInner {
             1
         };
 
-        let mut batch: Vec<(u32, u64)> = Vec::with_capacity(target_ra.min(64));
+        let mut batch: Vec<(u32, u64)> = Vec::with_capacity(target_ra.min(256));
         batch.push((pgno, loc.start));
         let mut batch_end = loc.end;
         let slot_len = if loc.encrypted {
@@ -1634,6 +1848,7 @@ impl DbInner {
             }
         }
         self.last_ra_end_pgno = batch.last().map(|&(p, _)| p).unwrap_or(pgno);
+        self.last_ra_key = Some(Arc::clone(&loc.key));
 
         PageLookup::Fetch(Box::new(ColdPageFetchPlan {
             s3: Arc::clone(&self.s3),
@@ -2033,7 +2248,6 @@ fn decode_cold_page_batch(
     bytes: &[u8],
 ) -> Result<Vec<(u32, u64, Vec<u8>)>, VfsError> {
     let mut out = Vec::with_capacity(plan.batch.len());
-    let mut l2_guard = plan.disk_cache.as_ref().map(|d| d.lock());
     for (idx, &(b_pgno, b_start)) in plan.batch.iter().enumerate() {
         let off = idx * plan.slot_len;
         let end_off = (off + plan.slot_len).min(bytes.len());
@@ -2050,10 +2264,13 @@ fn decode_cold_page_batch(
             plan.encryption_key.as_ref(),
             plan.allow_plaintext_read,
         )?;
-        if let Some(ref mut l2) = l2_guard {
-            l2.insert(&plan.loc_l2_key, b_start, &page);
-        }
         out.push((b_pgno, b_start, page));
+    }
+    if let Some(ref l2) = plan.disk_cache {
+        l2.lock().insert_batch(
+            &plan.loc_l2_key,
+            out.iter().map(|(_, start, page)| (*start, page.as_slice())),
+        );
     }
     Ok(out)
 }
@@ -2987,7 +3204,14 @@ fn gc_and_rollup_ltx_history_with_config(
             continue;
         }
         if let Some(t) = parse_txid_from_key(&obj.key)
-            && t < snap_txid
+            && if skip_live_snap_protection {
+                t < snap_txid
+            } else {
+                // Respect the `retain_txids` window (`t <= cutoff`) for superseded snapshot chunks
+                // too so active readers on other pods scanning the previous snapshot don't get
+                // their chunks deleted mid-query the instant a compaction completes!
+                cutoff > 0 && t <= cutoff
+            }
         {
             orphan_candidates.push((t, obj.key));
         }
@@ -3369,7 +3593,7 @@ fn build_chunked_manifest_and_upload(
         }
 
         for (key, start, end, sample_loc, slot_len, entries) in
-            coalesce_page_runs_range(index, start_pg, end_pg, &have_pages, page_size, 64)
+            coalesce_page_runs_range(index, start_pg, end_pg, &have_pages, page_size, 1024)
         {
             let bytes = s3.get_range(&key, start, end)?;
             for (idx, &(pgno, _)) in entries.iter().enumerate() {
@@ -3417,6 +3641,29 @@ fn build_chunked_manifest_and_upload(
             None
         };
         let _ = s3.put_if_none_match(&snap_key, snap_bytes)?;
+        // Keep L2 SSD cache 100% WARM under the newly uploaded immutable chunk key so subsequent
+        // bulk transactions or post-compaction queries never suffer a cold-cache cliff!
+        if let Some(l2) = disk_cache {
+            let mut l2_g = l2.lock();
+            if count <= l2_g.max_slots() {
+                let data_off = snap_hdr.data_start_offset();
+                let slot_bytes = (page_size
+                    + if snap_hdr.is_encrypted() {
+                        AES_GCM_OVERHEAD
+                    } else {
+                        0
+                    }) as u64;
+                l2_g.insert_batch(
+                    &snap_key,
+                    encoded_entries
+                        .iter()
+                        .enumerate()
+                        .map(|(slot, (_, plain))| {
+                            (data_off + (slot as u64) * slot_bytes, plain.as_slice())
+                        }),
+                );
+            }
+        }
         Ok((
             SnapshotChunk {
                 chunk_idx: cidx,
@@ -3431,19 +3678,22 @@ fn build_chunked_manifest_and_upload(
     };
 
     // Parallelize up to 4 concurrent 16 MB chunk uploads on real S3/R2 when multiple chunks are dirty
-    // (3-4x faster over WAN, capped to ~64 MB peak RAM!). Deterministic simulators stay single-threaded.
+    // (3-4x faster over WAN for BOTH compaction AND huge bulk commits, capped to ~64 MB peak RAM!).
+    // Deterministic simulators stay single-threaded.
     let mut inline_chunk_b64: Option<String> = None;
-    if s3.supports_parallel_io() && dirty_override.is_none() && dirty_list.len() > 1 {
+    if s3.supports_parallel_io() && dirty_list.len() > 1 {
         type ChunkUploadSlot = Mutex<Option<Result<(SnapshotChunk, Option<String>), VfsError>>>;
         let workers = dirty_list.len().min(4);
         let next_pos = AtomicUsize::new(0);
         let results: Vec<ChunkUploadSlot> =
             (0..dirty_list.len()).map(|_| Mutex::new(None)).collect();
+        let dirty_lock = Mutex::new(&mut dirty_override);
         std::thread::scope(|scope| {
             for _ in 0..workers {
                 let next_pos = &next_pos;
                 let dirty_list = &dirty_list;
                 let results = &results;
+                let dirty_lock = &dirty_lock;
                 let upload_one_chunk = &upload_one_chunk;
                 scope.spawn(move || loop {
                     let pos = next_pos.fetch_add(1, Ordering::Relaxed);
@@ -3451,7 +3701,23 @@ fn build_chunked_manifest_and_upload(
                         break;
                     }
                     let cidx = dirty_list[pos];
-                    *results[pos].lock() = Some(upload_one_chunk(cidx, None));
+                    let start_pg = cidx * chunk_pages + 1;
+                    let end_pg = ((cidx + 1) * chunk_pages).min(commit_pages);
+                    let dirty_slice_res = {
+                        let mut guard = dirty_lock.lock();
+                        if let Some(ref mut d) = **guard {
+                            d.read_range(start_pg, end_pg)
+                                .map(Some)
+                                .map_err(|e| VfsError::S3(S3Error::Config(format!("spill read error: {e}"))))
+                        } else {
+                            Ok(None)
+                        }
+                    };
+                    let res = match dirty_slice_res {
+                        Ok(slice) => upload_one_chunk(cidx, slice),
+                        Err(e) => Err(e),
+                    };
+                    *results[pos].lock() = Some(res);
                 });
             }
         });
@@ -3536,26 +3802,66 @@ fn spawn_l2_prefetcher(
     let _ = std::thread::Builder::new()
         .name("s3ltx-prefetch".into())
         .spawn(move || {
-            let runs = coalesce_page_runs_range(&index, 1, commit_pages, &skip_pages, page_size, 64);
-            for (key, start, end, sample_loc, slot_len, entries) in runs {
-                let Ok(bytes) = s3.get_range(&key, start, end) else {
-                    break;
+            let runs = coalesce_page_runs_range(&index, 1, commit_pages, &skip_pages, page_size, 512);
+            let process_run = |(key, start, end, sample_loc, slot_len, entries): &CoalescedPageRun| -> bool {
+                let Ok(bytes) = s3.get_range(key, *start, *end) else {
+                    return false;
                 };
-                let l2_k = l2_tagged_key(&key, &object_tags);
-                let mut l2 = disk_cache.lock();
+                let l2_k = l2_tagged_key(key, &object_tags);
+                let mut decoded: Vec<(u64, Vec<u8>)> = Vec::with_capacity(entries.len());
                 for (idx, &(pgno, p_start)) in entries.iter().enumerate() {
                     let off = idx * slot_len;
                     if off + slot_len <= bytes.len()
                         && let Ok(plain) = decode_stored_page(
                             &bytes[off..off + slot_len],
                             page_size,
-                            &sample_loc,
+                            sample_loc,
                             pgno,
                             encryption_key.as_ref(),
                             false,
-                        ) {
-                            l2.insert(&l2_k, p_start, &plain);
-                        }
+                        )
+                    {
+                        decoded.push((p_start, plain));
+                    }
+                }
+                if !decoded.is_empty() {
+                    disk_cache.lock().insert_batch(
+                        &l2_k,
+                        decoded.iter().map(|(s, p)| (*s, p.as_slice())),
+                    );
+                }
+                true
+            };
+            if s3.supports_parallel_io() && runs.len() > 1 {
+                let workers = runs.len().min(4);
+                let next_idx = AtomicUsize::new(0);
+                let aborted = AtomicBool::new(false);
+                std::thread::scope(|scope| {
+                    for _ in 0..workers {
+                        let next_idx = &next_idx;
+                        let aborted = &aborted;
+                        let runs = &runs;
+                        let process_run = &process_run;
+                        scope.spawn(move || loop {
+                            if aborted.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                            if i >= runs.len() {
+                                break;
+                            }
+                            if !process_run(&runs[i]) {
+                                aborted.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                        });
+                    }
+                });
+            } else {
+                for run in &runs {
+                    if !process_run(run) {
+                        break;
+                    }
                 }
             }
         });
@@ -4394,13 +4700,23 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
             }
         }
 
-        let mut g = inner.lock();
+        let dirty_pgnos = dirty_buf.dirty_pgnos();
+        let mut g = wait_for_commit_publish_slot(inner);
         // Restore the spill buffer (preserving configured spill_threshold_pages & spill_events counter).
         dirty_buf.clear();
         g.dirty_pages = dirty_buf;
-        match verified_res {
+        let res = match verified_res {
             Ok(()) => {
-                g.apply_chunk_manifest(&manifest, false);
+                // Local huge_chunk_commit: untouched clean pages in L1 remain 100% valid, and
+                // dirty pages were already warmed into L2 under the new chunk keys! Invalidate
+                // ONLY the modified + truncated pages in L1 instead of wiping the whole L1 cache.
+                g.apply_chunk_manifest(&manifest, true);
+                if !g.mutant_hooks.skip_cache_invalidation {
+                    for pg in dirty_pgnos {
+                        g.cache.invalidate(pg);
+                    }
+                    g.cache.invalidate_above(new_commit_pages);
+                }
                 g.pending_truncate_pages = None;
                 g.commits += 1;
                 g.flushes += 1;
@@ -4428,8 +4744,21 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                 g.failed_sync_in_txn = true;
                 Err(e)
             }
-        }
+        };
+        g.publishing_commit = false;
+        res
     } else if g.sync_mode == SyncMode::Batched {
+        // If an MVCC reader entered SHARED while this writer was in xWrite, briefly wait for it
+        // to finish before publishing dirty pages into `staged_pages` so it never sees a torn tree!
+        if g.shared_readers.iter().any(|&id| Some(id) != g.writer_owner) {
+            g.publishing_commit = true;
+            let cvar = Arc::clone(&g.readers_drained);
+            let writer = g.writer_owner;
+            while g.shared_readers.iter().any(|&id| Some(id) != writer) {
+                cvar.wait_for(&mut g, Duration::from_millis(50));
+            }
+            g.publishing_commit = false;
+        }
         let new_commit_pages = g.effective_pages_for(true);
         let schema_changed = if g.write_lease_enabled {
             if let Some(new_p1) = g.dirty_pages.get(1) {
@@ -4532,8 +4861,8 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
             Err(e) => Err(VfsError::S3(e)),
         };
 
-        let mut g = inner.lock();
-        match verified_res {
+        let mut g = wait_for_commit_publish_slot(inner);
+        let res = match verified_res {
             Ok(()) => {
                 let tag = hdr.payload_crc64 ^ (hdr.timestamp_ms as u64);
                 g.object_tags.insert(Arc::from(key.as_str()), tag);
@@ -4595,8 +4924,26 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                 g.failed_sync_in_txn = true;
                 Err(e)
             }
-        }
+        };
+        g.publishing_commit = false;
+        res
     }
+}
+
+/// Acquire `inner`'s mutex for publishing a committed transaction, briefly waiting for any
+/// concurrent MVCC reader that entered `SHARED` during an off-lock S3 `PUT` to finish its query
+/// so publishing new pages can NEVER tear an active reader's B-tree scan.
+fn wait_for_commit_publish_slot(
+    inner: &Arc<Mutex<DbInner>>,
+) -> parking_lot::MutexGuard<'_, DbInner> {
+    let mut g = inner.lock();
+    g.publishing_commit = true;
+    let cvar = Arc::clone(&g.readers_drained);
+    let writer = g.writer_owner;
+    while g.shared_readers.iter().any(|&id| Some(id) != writer) {
+        cvar.wait_for(&mut g, Duration::from_millis(50));
+    }
+    g
 }
 
 /// Lock-free `SyncMode::Batched` flush: moves `staged_pages` into `flushing_pages`, drops
@@ -4963,9 +5310,272 @@ fn spawn_background_catch_up(inner: Arc<Mutex<DbInner>>) {
     enqueue_global_bg_task(GlobalBgTask::Refresh(inner, flag));
 }
 
+/// Build a complete `PreloadedRemoteSnapshot` entirely OFF-LOCK (never holding `DbInner`'s mutex!)
+/// so background gap reloads (after peer compaction + GC) NEVER stall warm readers and NEVER tear
+/// an active reader's B-tree scan!
+#[allow(clippy::too_many_arguments)]
+fn fetch_full_index_off_lock(
+    s3: &Arc<dyn BlockingObjectStore>,
+    prefix_slash: &str,
+    manifest_key: &str,
+    ltx_prefix: &str,
+    pin_txid: Option<u64>,
+    snapshot_chunk_pages: u32,
+    encryption_key: Option<&EncryptionKey>,
+    allow_plaintext_read: bool,
+) -> Result<PreloadedRemoteSnapshot, VfsError> {
+    let require_encrypted = encryption_key.is_some() && !allow_plaintext_read;
+    let (manifest_res, list_res) = if s3.supports_parallel_io() {
+        let s3_a = Arc::clone(s3);
+        let s3_b = Arc::clone(s3);
+        let mk = manifest_key.to_string();
+        let lp = ltx_prefix.to_string();
+        std::thread::scope(|s| {
+            let h_manifest = s.spawn(move || s3_a.get_object(&mk));
+            let h_list = s.spawn(move || s3_b.list_prefix(&lp));
+            (
+                h_manifest.join().expect("bg reload manifest thread panicked"),
+                h_list.join().expect("bg reload list thread panicked"),
+            )
+        })
+    } else {
+        let m = s3.get_object(manifest_key);
+        let l = match &m {
+            Err(S3Error::NotFound(_)) | Ok(_) => s3.list_prefix(ltx_prefix),
+            Err(_) => Ok(Vec::new()),
+        };
+        (m, l)
+    };
+
+    let usable_manifest: Option<SnapshotManifest> = match manifest_res {
+        Ok(obj) => {
+            let parsed: SnapshotManifest = serde_json::from_slice(&obj.body).map_err(|e| {
+                VfsError::S3(S3Error::Config(format!("invalid snapshot manifest: {e}")))
+            })?;
+            validate_snapshot_manifest(&parsed, prefix_slash, require_encrypted)?;
+            Some(parsed).filter(|m| pin_txid.map(|pin| m.snapshot_txid <= pin).unwrap_or(true))
+        }
+        Err(S3Error::NotFound(_)) => None,
+        Err(e) => return Err(VfsError::S3(e)),
+    };
+
+    let mut objects = list_res?;
+    objects.sort_by(|a, b| a.key.cmp(&b.key));
+
+    let mut page_size = DEFAULT_PAGE_SIZE;
+    let mut commit_pages = 0u32;
+    let mut current_txid = 0u64;
+    let mut last_compacted_txid = 0u64;
+    let mut page_index = PageIndex::new(DEFAULT_PAGE_SIZE);
+    let mut object_tags: HashMap<Arc<str>, u64> = HashMap::new();
+    let mut inline_bodies: HashMap<String, bytes::Bytes> = HashMap::new();
+
+    let base_txid = usable_manifest.as_ref().map(|m| m.snapshot_txid).unwrap_or(0);
+    let mut items_to_fetch: Vec<(String, Option<u64>)> = Vec::new();
+    let mut has_legacy_snapshot = false;
+    let mut has_inline_chunk = false;
+    let mut inline_budget_used: u64 = 0;
+
+    if let Some(ref m) = usable_manifest {
+        if !m.chunks.is_empty() {
+            page_size = m.page_size as usize;
+            page_index.set_page_size(page_size);
+            commit_pages = m.commit_pages;
+            current_txid = m.snapshot_txid;
+            last_compacted_txid = m.snapshot_txid;
+            let cp = if m.chunk_pages > 0 {
+                m.chunk_pages
+            } else {
+                snapshot_chunk_pages
+            };
+            page_index.set_base_chunks_at(cp, m.chunks.clone(), m.snapshot_txid);
+            page_index.prune_overlay_up_to_txid(m.snapshot_txid);
+            page_index.retain_up_to(commit_pages);
+
+            let mut warmed_from_manifest = false;
+            if m.chunks.len() == 1
+                && let Some(ref b64) = m.inline_chunk_b64
+            {
+                use base64::Engine as _;
+                if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64)
+                    && let Ok((hdr, _)) = verify_full_ltx(&decoded)
+                    && hdr.max_txid == m.chunks[0].txid
+                    && hdr.page_size == m.page_size
+                    && hdr.is_encrypted() == m.chunks[0].encrypted
+                    && (!require_encrypted || hdr.is_encrypted())
+                {
+                    let key = &m.chunks[0].key;
+                    let tag = hdr.payload_crc64 ^ (hdr.timestamp_ms as u64);
+                    object_tags.insert(Arc::from(key.as_str()), tag);
+                    inline_bodies.insert(key.clone(), bytes::Bytes::from(decoded));
+                    warmed_from_manifest = true;
+                }
+            }
+            if !warmed_from_manifest && m.chunks.len() == 1 {
+                let c = &m.chunks[0];
+                let slot_bytes = (m.page_size as u64)
+                    + if c.encrypted {
+                        AES_GCM_OVERHEAD as u64
+                    } else {
+                        0
+                    };
+                let chunk_bytes = c
+                    .data_offset
+                    .saturating_add((c.page_count as u64).saturating_mul(slot_bytes));
+                if chunk_bytes > 0 && chunk_bytes <= INLINE_LTX_MAX_BYTES {
+                    inline_budget_used = inline_budget_used.saturating_add(chunk_bytes);
+                    items_to_fetch.push((c.key.clone(), Some(chunk_bytes)));
+                    has_inline_chunk = true;
+                }
+            }
+        } else if !m.snapshot_key.is_empty() {
+            items_to_fetch.push((m.snapshot_key.clone(), None));
+            has_legacy_snapshot = true;
+        }
+    }
+
+    for obj in objects {
+        let Some(txid) = parse_txid_from_key(&obj.key) else {
+            continue;
+        };
+        if txid <= base_txid {
+            continue;
+        }
+        if let Some(pin) = pin_txid
+            && txid > pin
+        {
+            break;
+        }
+        let inline_sz = if obj.size > 0
+            && obj.size <= INLINE_LTX_MAX_BYTES
+            && inline_budget_used.saturating_add(obj.size) <= INLINE_LTX_TOTAL_BUDGET
+        {
+            inline_budget_used = inline_budget_used.saturating_add(obj.size);
+            Some(obj.size)
+        } else {
+            None
+        };
+        items_to_fetch.push((obj.key, inline_sz));
+    }
+
+    if !items_to_fetch.is_empty() {
+        let fetched = fetch_ltx_entries_batch(s3, &items_to_fetch)?;
+        for (idx, (hdr, pgnos, inline_body)) in fetched.into_iter().enumerate() {
+            let key = &items_to_fetch[idx].0;
+            if has_inline_chunk && idx == 0 {
+                let tag = hdr.payload_crc64 ^ (hdr.timestamp_ms as u64);
+                object_tags.insert(Arc::from(key.as_str()), tag);
+                if let Some(body) = inline_body {
+                    inline_bodies.insert(key.clone(), body);
+                }
+                continue;
+            }
+            if hdr.is_chunk_commit() {
+                let body = match inline_body {
+                    Some(b) => b,
+                    None => s3.get_object(key)?.body,
+                };
+                let (_, json_bytes) = decode_chunk_commit_payload(&body)?;
+                let m: SnapshotManifest = serde_json::from_slice(json_bytes).map_err(|e| {
+                    VfsError::S3(S3Error::Config(format!("invalid chunk commit manifest: {e}")))
+                })?;
+                validate_snapshot_manifest(&m, prefix_slash, require_encrypted)?;
+                page_size = m.page_size as usize;
+                page_index.set_page_size(page_size);
+                commit_pages = m.commit_pages;
+                current_txid = m.snapshot_txid;
+                last_compacted_txid = last_compacted_txid.max(m.snapshot_txid);
+                let cp = if m.chunk_pages > 0 {
+                    m.chunk_pages
+                } else {
+                    snapshot_chunk_pages
+                };
+                page_index.set_base_chunks_at(cp, m.chunks.clone(), m.snapshot_txid);
+                page_index.prune_overlay_up_to_txid(m.snapshot_txid);
+                page_index.retain_up_to(commit_pages);
+            } else {
+                page_size = hdr.page_size as usize;
+                page_index.set_page_size(page_size);
+                commit_pages = hdr.commit_pages;
+                current_txid = hdr.max_txid;
+                let tag = hdr.payload_crc64 ^ (hdr.timestamp_ms as u64);
+                object_tags.insert(Arc::from(key.as_str()), tag);
+                for (slot, &pgno) in pgnos.iter().enumerate() {
+                    let (start, _end) = hdr.page_byte_range(slot);
+                    page_index.insert_overlay(
+                        pgno,
+                        key,
+                        start,
+                        hdr.min_txid,
+                        hdr.max_txid,
+                        hdr.is_encrypted(),
+                        hdr.is_snapshot(),
+                    );
+                }
+                page_index.retain_up_to(commit_pages);
+                if let Some(body) = inline_body {
+                    inline_bodies.insert(key.clone(), body);
+                }
+            }
+            if has_legacy_snapshot && idx == 0 {
+                last_compacted_txid = hdr.max_txid;
+            }
+        }
+    }
+
+    let mut warm_pages = Vec::new();
+    if !inline_bodies.is_empty() && commit_pages > 0 {
+        for pgno in 1..=commit_pages {
+            let Some(loc) = page_index.get(pgno) else {
+                continue;
+            };
+            let Some(raw) = inline_bodies.get(loc.key.as_ref()) else {
+                continue;
+            };
+            let start = loc.start as usize;
+            let end = loc.end as usize;
+            if end < raw.len()
+                && start <= end
+                && let Ok(plain) = decode_stored_page(
+                    &raw[start..=end],
+                    page_size,
+                    &loc,
+                    pgno,
+                    encryption_key,
+                    allow_plaintext_read,
+                )
+            {
+                warm_pages.push((pgno, plain));
+            }
+        }
+    }
+
+    Ok(PreloadedRemoteSnapshot {
+        page_size,
+        commit_pages,
+        current_txid,
+        last_compacted_txid,
+        page_index,
+        object_tags,
+        warm_pages,
+    })
+}
+
 fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
             let _guard = AtomicClearGuard(flag);
-            let (s3, ltx_prefix, start_after, base_txid, pin_txid) = {
+            let (
+                s3,
+                prefix_slash,
+                manifest_key,
+                ltx_prefix,
+                start_after,
+                base_txid,
+                pin_txid,
+                snapshot_chunk_pages,
+                encryption_key,
+                allow_plaintext_read,
+                force_full_reload,
+            ) = {
                 let g = inner.lock();
                 if g.has_staged() || !g.flushing_pages.is_empty() {
                     return;
@@ -4975,43 +5585,74 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                 } else {
                     None
                 };
+                let force_reload = matches!(g.pending_refresh, Some(PendingRemoteRefresh::NeedsReload));
                 (
                     Arc::clone(&g.s3),
+                    g.prefix_slash(),
+                    g.manifest_key(),
                     g.ltx_prefix(),
                     sa,
                     g.current_txid,
                     g.pin_txid,
+                    g.snapshot_chunk_pages,
+                    g.encryption_key.clone(),
+                    g.allow_plaintext_read,
+                    force_reload,
                 )
             };
-            let Ok(mut objects) = s3.list_prefix_after(&ltx_prefix, start_after.as_deref()) else {
-                return;
-            };
-            objects.sort_by(|a, b| a.key.cmp(&b.key));
+            let mut has_gap = force_full_reload;
             let mut keys = Vec::new();
-            let mut expected_next = base_txid + 1;
-            let mut has_gap = false;
-            for obj in objects {
-                let Some(txid) = parse_txid_from_key(&obj.key) else {
-                    continue;
+            if !has_gap {
+                let Ok(mut objects) = s3.list_prefix_after(&ltx_prefix, start_after.as_deref()) else {
+                    return;
                 };
-                if txid <= base_txid {
-                    continue;
-                }
-                if let Some(pin) = pin_txid
-                    && txid > pin {
+                objects.sort_by(|a, b| a.key.cmp(&b.key));
+                let mut expected_next = base_txid + 1;
+                for obj in objects {
+                    let Some(txid) = parse_txid_from_key(&obj.key) else {
+                        continue;
+                    };
+                    if txid <= base_txid {
+                        continue;
+                    }
+                    if let Some(pin) = pin_txid
+                        && txid > pin
+                    {
                         break;
                     }
-                if txid != expected_next {
-                    has_gap = true;
-                    break;
+                    if txid != expected_next {
+                        has_gap = true;
+                        break;
+                    }
+                    expected_next = txid + 1;
+                    keys.push(obj.key);
                 }
-                expected_next = txid + 1;
-                keys.push(obj.key);
             }
             if has_gap {
+                // Fetch the full compacted snapshot + tail LTX OFF-LOCK, then apply immediately
+                // ONLY if no SQLite connection currently holds `SHARED`; otherwise defer until
+                // `shared_readers` drops to 0 so active B-tree scans NEVER see torn pages!
+                let Ok(snap) = fetch_full_index_off_lock(
+                    &s3,
+                    &prefix_slash,
+                    &manifest_key,
+                    &ltx_prefix,
+                    pin_txid,
+                    snapshot_chunk_pages,
+                    encryption_key.as_ref(),
+                    allow_plaintext_read,
+                ) else {
+                    return;
+                };
                 let mut g = inner.lock();
-                if !g.has_staged() && g.flushing_pages.is_empty() {
-                    let _ = g.load_initial_index();
+                if g.has_staged() || !g.flushing_pages.is_empty() {
+                    return;
+                }
+                if g.shared_readers.is_empty() && g.writer_owner.is_none() {
+                    g.pending_refresh = None;
+                    let _ = g.apply_preloaded_snapshot(snap);
+                } else if snap.current_txid > g.current_txid {
+                    g.stash_pending_refresh(PendingRemoteRefresh::Snapshot(Box::new(snap)));
                 }
                 return;
             }
@@ -5023,17 +5664,6 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
             };
             // Pre-fetch any `LTX_FLAG_CHUNK_COMMIT` manifests OFF-LOCK so we never block readers
             // and never skip applying chunked manifests (>16 MB txns, restores, or rekeys)!
-            enum FetchedFrame {
-                Standard {
-                    key: String,
-                    hdr: LtxHeader,
-                    pgnos: Vec<u32>,
-                },
-                ChunkCommit {
-                    max_txid: u64,
-                    manifest: SnapshotManifest,
-                },
-            }
             let mut frames = Vec::with_capacity(keys.len());
             for (key, (hdr, pgnos)) in keys.into_iter().zip(fetched) {
                 if hdr.is_chunk_commit() {
@@ -5046,37 +5676,25 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                     let Ok(manifest) = serde_json::from_slice::<SnapshotManifest>(json_bytes) else {
                         return;
                     };
-                    frames.push(FetchedFrame::ChunkCommit {
+                    frames.push(FetchedRemoteFrame::ChunkCommit {
                         max_txid: hdr.max_txid,
                         manifest,
                     });
                 } else {
-                    frames.push(FetchedFrame::Standard { key, hdr, pgnos });
+                    frames.push(FetchedRemoteFrame::Standard { key, hdr, pgnos });
                 }
             }
             let mut g = inner.lock();
             if g.has_staged() || !g.flushing_pages.is_empty() {
                 return;
             }
-            for frame in frames {
-                match frame {
-                    FetchedFrame::Standard { key, hdr, pgnos } => {
-                        if hdr.max_txid > g.current_txid {
-                            g.apply_index_to_map(&key, &hdr, &pgnos);
-                        }
-                    }
-                    FetchedFrame::ChunkCommit { max_txid, manifest } => {
-                        let ps = g.prefix_slash();
-                        if max_txid > g.current_txid
-                            && validate_snapshot_manifest(&manifest, &ps, g.require_encrypted()).is_ok()
-                        {
-                            g.apply_chunk_manifest(&manifest, false);
-                        }
-                    }
-                }
+            // CRITICAL SNAPSHOT ISOLATION: never swap `page_index` / evict `cache` while any
+            // connection holds `SQLITE_LOCK_SHARED`! Defer until `shared_readers` becomes empty.
+            if g.shared_readers.is_empty() && g.writer_owner.is_none() {
+                let _ = g.apply_fetched_frames(frames);
+            } else {
+                g.stash_pending_refresh(PendingRemoteRefresh::Frames(frames));
             }
-            g.fenced = false;
-            g.last_refresh = Some(Instant::now());
 }
 
 enum LeaseClaim {
@@ -5465,12 +6083,18 @@ fn ensure_write_lease_unlocked(
         // drop `SHARED`, refresh its pager cache, and retry cleanly (ZERO lost updates!), while
         // NOT falsely triggering when our own background flusher ships already-staged local pages.
         if prev_lock == ffi::SQLITE_LOCK_SHARED
-            && (g.commits != shared_commits || g.pager_reset_gen != shared_reset_gen)
+            && (g.commits != shared_commits
+                || g.pager_reset_gen != shared_reset_gen
+                || g.pending_refresh
+                    .as_ref()
+                    .map(|p| p.max_txid() > g.current_txid)
+                    .unwrap_or(false))
         {
             return Err(ffi::SQLITE_BUSY);
         }
         if !g.write_lease_enabled || g.pin_txid.is_some() {
             g.writer_owner = Some(file_id);
+            g.writer_lock_level = g.writer_lock_level.max(ffi::SQLITE_LOCK_RESERVED);
             return Ok(());
         }
         if g.lease_held_until
@@ -5478,10 +6102,12 @@ fn ensure_write_lease_unlocked(
             .unwrap_or(false)
         {
             g.writer_owner = Some(file_id);
+            g.writer_lock_level = g.writer_lock_level.max(ffi::SQLITE_LOCK_RESERVED);
             return Ok(());
         }
         // Reserve local writer slot while acquiring remote lease lock-free.
         g.writer_owner = Some(file_id);
+        g.writer_lock_level = g.writer_lock_level.max(ffi::SQLITE_LOCK_RESERVED);
         (
             Arc::clone(&g.s3),
             g.write_lock_key(),
@@ -5498,14 +6124,33 @@ fn ensure_write_lease_unlocked(
             if g.yielding {
                 if g.writer_owner == Some(file_id) {
                     g.writer_owner = None;
+                    g.writer_lock_level = ffi::SQLITE_LOCK_NONE;
                 }
                 return Err(ffi::SQLITE_BUSY);
+            }
+            // Never tear OTHER active SHARED readers in the same pool (or a DEFERRED transaction
+            // on this connection that has already read B-tree data pages)!
+            let other_readers = g.shared_readers.iter().any(|&id| id != file_id);
+            let self_read_data = g.readers_with_data_reads.contains(&file_id);
+            if other_readers || self_read_data {
+                if g.writer_owner == Some(file_id) {
+                    g.writer_owner = None;
+                    g.writer_lock_level = ffi::SQLITE_LOCK_NONE;
+                }
+                return Err(ffi::SQLITE_BUSY);
+            }
+            // Apply any already-fetched pending refresh before checking S3 for any newer frames.
+            if let Some(PendingRemoteRefresh::Frames(frames)) = g.pending_refresh.take() {
+                let _ = g.apply_fetched_frames(frames);
+            } else if let Some(PendingRemoteRefresh::Snapshot(snap)) = g.pending_refresh.take() {
+                let _ = g.apply_preloaded_snapshot(*snap);
             }
             let applied = match g.catch_up_inner() {
                 Ok(n) => n,
                 Err(_) => {
                     if g.writer_owner == Some(file_id) {
                         g.writer_owner = None;
+                        g.writer_lock_level = ffi::SQLITE_LOCK_NONE;
                     }
                     return Err(ffi::SQLITE_BUSY);
                 }
@@ -5526,6 +6171,7 @@ fn ensure_write_lease_unlocked(
                 // Claim + catch-up took longer than our lease safety margin; force a clean retry!
                 if g.writer_owner == Some(file_id) {
                     g.writer_owner = None;
+                    g.writer_lock_level = ffi::SQLITE_LOCK_NONE;
                 }
                 g.lease_held_until = None;
                 g.lease_etag = None;
@@ -5545,6 +6191,7 @@ fn ensure_write_lease_unlocked(
             if applied > 0 && prev_lock == ffi::SQLITE_LOCK_SHARED {
                 if g.writer_owner == Some(file_id) {
                     g.writer_owner = None;
+                    g.writer_lock_level = ffi::SQLITE_LOCK_NONE;
                 }
                 return Err(ffi::SQLITE_BUSY);
             }
@@ -5561,6 +6208,7 @@ fn ensure_write_lease_unlocked(
             }
             if g.writer_owner == Some(file_id) {
                 g.writer_owner = None;
+                g.writer_lock_level = ffi::SQLITE_LOCK_NONE;
             }
             Err(ffi::SQLITE_BUSY)
         }
@@ -5568,6 +6216,7 @@ fn ensure_write_lease_unlocked(
             let mut g = inner.lock();
             if g.writer_owner == Some(file_id) {
                 g.writer_owner = None;
+                g.writer_lock_level = ffi::SQLITE_LOCK_NONE;
             }
             Err(ffi::SQLITE_BUSY)
         }
@@ -6062,13 +6711,32 @@ pub fn catch_up_prefix(prefix: Option<&str>) -> Result<u64, VfsError> {
     };
     let mut max_txid = 0u64;
     for arc in arcs {
-        let mut g = arc.lock();
-        g.last_activity_at = Instant::now();
-        if g.pin_txid.is_none() && !g.has_staged() && g.flushing_pages.is_empty() {
-            let _ = g.catch_up_inner()?;
-        }
-        if g.current_txid > max_txid {
-            max_txid = g.current_txid;
+        let wait_deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            let mut g = arc.lock();
+            g.last_activity_at = Instant::now();
+            if g.pin_txid.is_none() && !g.has_staged() && g.flushing_pages.is_empty() {
+                if g.shared_readers.is_empty() && g.writer_owner.is_none() {
+                    let _ = g.apply_pending_refresh_if_idle();
+                    let _ = g.catch_up_inner()?;
+                } else if Instant::now() < wait_deadline {
+                    drop(g);
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                } else {
+                    drop(g);
+                    spawn_background_catch_up(Arc::clone(&arc));
+                    let cur = arc.lock().current_txid;
+                    if cur > max_txid {
+                        max_txid = cur;
+                    }
+                    break;
+                }
+            }
+            if g.current_txid > max_txid {
+                max_txid = g.current_txid;
+            }
+            break;
         }
     }
     Ok(max_txid)
@@ -6168,7 +6836,13 @@ pub fn catch_up_to_txid(
             g.last_activity_at = Instant::now();
             let pending = u64::from(!g.flushing_pages.is_empty()) + u64::from(g.has_staged());
             let eff = g.current_txid.saturating_add(pending);
-            if eff < target_txid && g.pin_txid.is_none() && pending == 0 {
+            if eff < target_txid
+                && g.pin_txid.is_none()
+                && pending == 0
+                && g.shared_readers.is_empty()
+                && g.writer_owner.is_none()
+            {
+                let _ = g.apply_pending_refresh_if_idle();
                 let _ = g.catch_up_inner()?;
             }
             let now_eff = g.current_txid.saturating_add(
@@ -6578,6 +7252,7 @@ impl S3SqliteDb {
             async_compact: opts.async_compact,
             readahead_pages: opts.readahead_pages.max(1),
             last_ra_end_pgno: 0,
+            last_ra_key: None,
             ra_window: 1,
             compacting_in_flight: Arc::new(AtomicBool::new(false)),
             flush_gate: Arc::new(FlushGate::new()),
@@ -6617,6 +7292,12 @@ impl S3SqliteDb {
             fenced_events: 0,
             failed_sync_in_txn: false,
             writer_owner: None,
+            writer_lock_level: ffi::SQLITE_LOCK_NONE,
+            shared_readers: HashSet::new(),
+            readers_with_data_reads: HashSet::new(),
+            pending_refresh: None,
+            publishing_commit: false,
+            readers_drained: Arc::new(Condvar::new()),
             write_lease_enabled: opts.write_lease,
             write_lease_ttl_ms: opts.write_lease_ttl_ms.max(1_000),
             node_id: format!("lv-{}", &uuid::Uuid::new_v4().to_string()[..12]),
@@ -7318,14 +7999,19 @@ unsafe extern "C" fn main_close(file: *mut ffi::sqlite3_file) -> c_int {
             // Release writer lock & unconditionally drain any buffered/in-flight Batched writes on close!
             {
                 let mut g = state.inner.lock();
+                g.shared_readers.remove(&file_id);
+                g.readers_with_data_reads.remove(&file_id);
+                g.readers_drained.notify_all();
                 if g.writer_owner == Some(file_id) {
                     g.writer_owner = None;
+                    g.writer_lock_level = ffi::SQLITE_LOCK_NONE;
                     g.failed_sync_in_txn = false;
                     if !g.mutant_hooks.skip_dirty_clear_on_fence {
                         g.dirty_pages.clear();
                         g.pending_truncate_pages = None;
                     }
                 }
+                let _ = g.apply_pending_refresh_if_idle();
             }
             if let Err(e) = drain_all_staged_unlocked(&state.inner, false) {
                 let prefix = state.inner.lock().prefix.clone();
@@ -7365,6 +8051,10 @@ unsafe extern "C" fn main_read(
         let mut g = state.inner.lock();
         g.last_activity_at = Instant::now();
         let is_writer = g.writer_owner == Some(file_id);
+        let is_header_version_probe = i_ofst == 24 && i_amt == 16;
+        if !is_header_version_probe && f.lock_level >= ffi::SQLITE_LOCK_SHARED {
+            g.readers_with_data_reads.insert(file_id);
+        }
 
         let page_size = g.page_size;
         if page_size == 0 {
@@ -7646,23 +8336,76 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
         let prev = f.lock_level;
         let state = unsafe { &*f.state };
 
-        if e_lock >= ffi::SQLITE_LOCK_RESERVED
-            && let Err(rc) = ensure_write_lease_unlocked(
+        if e_lock >= ffi::SQLITE_LOCK_RESERVED {
+            if prev == ffi::SQLITE_LOCK_NONE {
+                let mut g = state.inner.lock();
+                let _ = g.apply_pending_refresh_if_idle();
+            }
+            if let Err(rc) = ensure_write_lease_unlocked(
                 &state.inner,
                 file_id,
                 prev,
                 f.shared_commits,
                 f.shared_reset_gen,
-            )
-        {
-            return rc;
+            ) {
+                return rc;
+            }
+            let (final_level, snap_commits, snap_reset_gen, busy_for_readers) = {
+                let mut g = state.inner.lock();
+                g.last_activity_at = Instant::now();
+                g.shared_readers.insert(file_id);
+                if e_lock == ffi::SQLITE_LOCK_EXCLUSIVE
+                    && g.shared_readers.iter().any(|&id| id != file_id)
+                {
+                    // SQLite locking contract: hold PENDING (blocks new SHARED readers) and
+                    // return SQLITE_BUSY until existing in-process SHARED readers drain so a
+                    // writer can NEVER tear an active reader's B-tree scan!
+                    g.writer_lock_level = ffi::SQLITE_LOCK_PENDING;
+                    (ffi::SQLITE_LOCK_PENDING, g.commits, g.pager_reset_gen, true)
+                } else {
+                    g.writer_lock_level = e_lock;
+                    (e_lock, g.commits, g.pager_reset_gen, false)
+                }
+            };
+            f.lock_level = final_level;
+            if prev == ffi::SQLITE_LOCK_NONE {
+                f.shared_commits = snap_commits;
+                f.shared_reset_gen = snap_reset_gen;
+            }
+            if busy_for_readers {
+                return ffi::SQLITE_BUSY;
+            }
+            return ffi::SQLITE_OK;
         }
 
-        f.lock_level = e_lock;
         if prev == ffi::SQLITE_LOCK_NONE && e_lock >= ffi::SQLITE_LOCK_SHARED {
             let (bg_refresh_arc, snap_commits, snap_reset_gen) = {
                 let mut g = state.inner.lock();
+                // Reject new SHARED locks while another connection holds PENDING (draining
+                // existing readers before EXCLUSIVE) or is in its brief commit-publish window;
+                // allow non-blocking MVCC reads while a writer is inside a slow off-lock S3 PUT!
+                if g.publishing_commit
+                    || (g.writer_owner.is_some()
+                        && g.writer_owner != Some(file_id)
+                        && g.writer_lock_level == ffi::SQLITE_LOCK_PENDING)
+                {
+                    return ffi::SQLITE_BUSY;
+                }
                 g.last_activity_at = Instant::now();
+                let idle_for_swap = g.shared_readers.is_empty()
+                    && g.writer_owner.is_none()
+                    && !g.has_staged()
+                    && g.flushing_pages.is_empty();
+                let mut needs_reload_sync = false;
+                if idle_for_swap {
+                    if g.apply_pending_refresh_if_idle() {
+                        needs_reload_sync = true;
+                    }
+                    if needs_reload_sync && g.pin_txid.is_none() {
+                        g.pending_refresh = None;
+                        let _ = g.load_initial_index();
+                    }
+                }
                 let force_fence_catchup = g.fenced
                     && ((g.sync_mode == SyncMode::Strict && g.auto_refresh_on_lock)
                         || g.write_lease_enabled);
@@ -7671,9 +8414,15 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                     && !g.has_staged()
                     && g.flushing_pages.is_empty()
                 {
-                    if force_fence_catchup || g.refresh_interval_ms == 0 {
-                        let _ = g.catch_up_inner();
+                    if (force_fence_catchup || g.refresh_interval_ms == 0) && idle_for_swap {
+                        if !needs_reload_sync {
+                            let _ = g.catch_up_inner();
+                        }
                         None
+                    } else if force_fence_catchup || g.refresh_interval_ms == 0 {
+                        // Another reader currently holds SHARED: fetch off-lock and defer swap
+                        // until all readers unlock!
+                        Some(Arc::clone(&state.inner))
                     } else {
                         let due = g
                             .last_refresh
@@ -7689,14 +8438,19 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                 } else {
                     None
                 };
+                g.shared_readers.insert(file_id);
                 (bg, g.commits, g.pager_reset_gen)
             };
+            f.lock_level = e_lock;
             f.shared_commits = snap_commits;
             f.shared_reset_gen = snap_reset_gen;
             if let Some(arc) = bg_refresh_arc {
                 spawn_background_catch_up(arc);
             }
+            return ffi::SQLITE_OK;
         }
+
+        f.lock_level = e_lock;
         ffi::SQLITE_OK
     }))
     .unwrap_or(ffi::SQLITE_IOERR_LOCK)
@@ -7712,19 +8466,31 @@ unsafe extern "C" fn main_unlock(file: *mut ffi::sqlite3_file, e_lock: c_int) ->
         f.lock_level = e_lock;
         if e_lock <= ffi::SQLITE_LOCK_SHARED && !f.state.is_null() {
             let state = unsafe { &*f.state };
-            let mut g = state.inner.lock();
-            if g.writer_owner == Some(file_id) {
-                g.writer_owner = None;
-                g.failed_sync_in_txn = false;
-                // Any dirty pages still lingering when the ACTIVE WRITER unlocks belonged to a
-                // rolled-back transaction. NEVER clear dirty_pages when a concurrent pooled reader
-                // unlocks SHARED -> NONE while a writer holds RESERVED/EXCLUSIVE!
-                if !g.mutant_hooks.skip_dirty_clear_on_fence
-                    && (!g.dirty_pages.is_empty() || g.pending_truncate_pages.is_some())
-                {
-                    g.dirty_pages.clear();
-                    g.pending_truncate_pages = None;
+            let trigger_bg = {
+                let mut g = state.inner.lock();
+                if g.writer_owner == Some(file_id) {
+                    g.writer_owner = None;
+                    g.writer_lock_level = ffi::SQLITE_LOCK_NONE;
+                    g.failed_sync_in_txn = false;
+                    // Any dirty pages still lingering when the ACTIVE WRITER unlocks belonged to a
+                    // rolled-back transaction. NEVER clear dirty_pages when a concurrent pooled reader
+                    // unlocks SHARED -> NONE while a writer holds RESERVED/EXCLUSIVE!
+                    if !g.mutant_hooks.skip_dirty_clear_on_fence
+                        && (!g.dirty_pages.is_empty() || g.pending_truncate_pages.is_some())
+                    {
+                        g.dirty_pages.clear();
+                        g.pending_truncate_pages = None;
+                    }
                 }
+                if e_lock == ffi::SQLITE_LOCK_NONE {
+                    g.shared_readers.remove(&file_id);
+                    g.readers_with_data_reads.remove(&file_id);
+                    g.readers_drained.notify_all();
+                }
+                g.apply_pending_refresh_if_idle()
+            };
+            if trigger_bg {
+                spawn_background_catch_up(Arc::clone(&state.inner));
             }
         }
         ffi::SQLITE_OK
@@ -7801,7 +8567,15 @@ unsafe extern "C" fn main_file_control(
                 };
             }
             if name.eq_ignore_ascii_case("litebucket_catch_up") || name.eq_ignore_ascii_case("s3ltx_catch_up") {
+                let file_id = file as usize;
                 let mut g = state.inner.lock();
+                let other_readers = g.shared_readers.iter().any(|&id| id != file_id);
+                if other_readers || !g.readers_with_data_reads.is_empty() {
+                    drop(g);
+                    spawn_background_catch_up(Arc::clone(&state.inner));
+                    return ffi::SQLITE_NOTFOUND;
+                }
+                let _ = g.apply_pending_refresh_if_idle();
                 return match g.catch_up_inner() {
                     Ok(_) => ffi::SQLITE_NOTFOUND,
                     Err(_) => ffi::SQLITE_IOERR,
@@ -8198,7 +8972,7 @@ fn resolve_prefetch_mb(
         }
         return env_parse::<usize>("LITEBUCKET_PREFETCH_MB")
             .or(vfs_defaults.prefetch_mb)
-            .unwrap_or(if disk_cache_mb > 0 { 32 } else { 0 });
+            .unwrap_or(if disk_cache_mb > 0 { disk_cache_mb.min(128) } else { 0 });
     }
     if let Some(mb) = env_parse::<usize>("LITEBUCKET_PREFETCH_MB") {
         return mb;
@@ -8208,7 +8982,7 @@ fn resolve_prefetch_mb(
     }
     vfs_defaults
         .prefetch_mb
-        .unwrap_or(if disk_cache_mb > 0 { 32 } else { 0 })
+        .unwrap_or(if disk_cache_mb > 0 { disk_cache_mb.min(128) } else { 0 })
 }
 
 fn resolve_dynamic_knobs(
@@ -8383,7 +9157,7 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         .get("cache_pages")
         .and_then(|s| s.trim().parse::<usize>().ok())
         .or_else(|| env_parse::<usize>("LITEBUCKET_CACHE_PAGES"))
-        .unwrap_or(1024);
+        .unwrap_or(4096);
     let vfs_defaults = default_vfs_defaults();
     let resolved = resolve_dynamic_knobs(params, vfs_defaults);
     let sync_mode = resolved.sync_mode;
@@ -8499,11 +9273,12 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
     } else {
         env_non_empty("LITEBUCKET_DISK_CACHE_DIR").map(PathBuf::from)
     };
+    let default_readahead = if disk_cache_mb >= 32 { 256 } else { 128 };
     let readahead_pages = params
         .get("readahead")
         .and_then(|s| s.trim().parse::<usize>().ok())
         .or_else(|| env_parse::<usize>("LITEBUCKET_READAHEAD_PAGES"))
-        .unwrap_or(32)
+        .unwrap_or(default_readahead)
         .max(1);
     let prefetch_mb = resolved.prefetch_mb;
     let max_unflushed_pages = params
@@ -8581,6 +9356,7 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         async_compact: params.get("async_compact").map(|v| v != "0").unwrap_or(true),
         readahead_pages,
         last_ra_end_pgno: 0,
+        last_ra_key: None,
         ra_window: 1,
         compacting_in_flight: Arc::new(AtomicBool::new(false)),
         flush_gate: Arc::new(FlushGate::new()),
@@ -8616,6 +9392,12 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         fenced_events: 0,
         failed_sync_in_txn: false,
         writer_owner: None,
+        writer_lock_level: ffi::SQLITE_LOCK_NONE,
+        shared_readers: HashSet::new(),
+        readers_with_data_reads: HashSet::new(),
+        pending_refresh: None,
+        publishing_commit: false,
+        readers_drained: Arc::new(Condvar::new()),
         write_lease_enabled,
         write_lease_ttl_ms,
         node_id: format!("lv-{}", &uuid::Uuid::new_v4().to_string()[..12]),
@@ -11087,5 +11869,649 @@ mod tests {
             // A stale compaction at txid=50 fails the monotonicity check `50 > 51`!
             assert!(50 <= g.page_index.base_snapshot_txid());
         }
+    }
+
+    #[test]
+    fn concurrent_background_refresh_never_tears_active_reader_across_compaction() {
+        let store = Arc::new(MemStore::default());
+
+        // 1. Writer A populates a multi-page B-tree with secondary index (`facilities` + `idx_layer`)
+        //    and compacts to establish a multi-page snapshot at txid A.
+        let mut w_opts = S3VfsOptions::new("torn-read-test");
+        w_opts.sync_mode = SyncMode::Strict;
+        w_opts.snapshot_chunk_pages = 32; // small chunks to exercise chunked compaction & splits
+        w_opts.retain_txids = 16;
+        let writer = S3SqliteDb::open_with_store(store.clone(), w_opts).unwrap();
+        writer
+            .conn()
+            .execute_batch(
+                "CREATE TABLE facilities (
+                    id INTEGER PRIMARY KEY,
+                    layer TEXT NOT NULL,
+                    payload TEXT NOT NULL
+                );
+                CREATE INDEX idx_facilities_layer ON facilities(layer);",
+            )
+            .unwrap();
+        {
+            let tx = writer.conn().unchecked_transaction().unwrap();
+            let mut stmt = tx
+                .prepare("INSERT INTO facilities (id, layer, payload) VALUES (?1, ?2, ?3)")
+                .unwrap();
+            let pad = "A".repeat(220);
+            for i in 1..=600i64 {
+                let layer = format!("layer-{}", i % 5);
+                stmt.execute(rusqlite::params![i, layer, format!("{pad}-{i}")])
+                    .unwrap();
+            }
+            drop(stmt);
+            tx.commit().unwrap();
+        }
+        writer.compact_and_gc().unwrap();
+        let txid_before = writer.stats().current_txid;
+
+        // 2. Reader B opens on the same bucket with tiny L1 cache (16 pages) so B-tree scans
+        //    must perform many page reads from the store while holding SQLITE_LOCK_SHARED.
+        let mut r_opts = S3VfsOptions::new("torn-read-test");
+        r_opts.auto_refresh_on_lock = true;
+        r_opts.refresh_interval_ms = 50;
+        r_opts.cache_pages = 16;
+        r_opts.readahead_pages = 1;
+        let reader = S3SqliteDb::open_with_store(store.clone(), r_opts).unwrap();
+        assert_eq!(reader.stats().current_txid, txid_before);
+
+        // 3. Reader B begins a read transaction and steps halfway through the B-tree index scan,
+        //    actively holding SQLITE_LOCK_SHARED with txid_before pages cached in SQLite's PCache.
+        reader.conn().execute_batch("BEGIN").unwrap();
+        let mut stmt = reader
+            .conn()
+            .prepare("SELECT id, layer FROM facilities ORDER BY layer, id")
+            .unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        let mut seen = 0usize;
+        while seen < 120 {
+            let row = rows
+                .next()
+                .expect("first half of scan must succeed")
+                .expect("expected row");
+            let _id: i64 = row.get(0).unwrap();
+            seen += 1;
+        }
+        assert!(
+            !reader.state.inner.lock().shared_readers.is_empty(),
+            "Reader B must actively hold SQLITE_LOCK_SHARED mid-scan"
+        );
+
+        // 4. WHILE Reader B is paused mid-scan, Writer A upserts/overwrites all rows + adds 800
+        //    more rows across 10 commits (within `retain_txids = 16`, so previous snapshot chunks
+        //    remain intact for active readers!) AND runs chunked compaction.
+        for batch in 0..10i64 {
+            let tx = writer.conn().unchecked_transaction().unwrap();
+            let mut up = tx
+                .prepare(
+                    "INSERT INTO facilities (id, layer, payload) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(id) DO UPDATE SET layer = excluded.layer, payload = excluded.payload",
+                )
+                .unwrap();
+            let pad = "B".repeat(260);
+            for j in 0..140i64 {
+                let id = batch * 140 + j + 1;
+                let layer = format!("layer-{}", (id + 2) % 7);
+                up.execute(rusqlite::params![id, layer, format!("{pad}-{id}")])
+                    .unwrap();
+            }
+            drop(up);
+            tx.commit().unwrap();
+        }
+        writer.compact_and_gc().unwrap();
+        let txid_after = writer.stats().current_txid;
+        assert!(txid_after > txid_before);
+
+        // 5. Deterministically run background catch-up right in the middle of Reader B's scan!
+        run_background_catch_up(
+            Arc::clone(&reader.state.inner),
+            Arc::new(AtomicBool::new(true)),
+        );
+        {
+            let g = reader.state.inner.lock();
+            assert_eq!(
+                g.current_txid, txid_before,
+                "background catch-up MUST NOT advance current_txid while a SHARED reader is active"
+            );
+            assert!(
+                g.pending_refresh.is_some(),
+                "background catch-up MUST defer fetched updates into pending_refresh"
+            );
+        }
+
+        // 6. Reader B finishes the rest of the scan AND runs GROUP BY on the same transaction:
+        //    zero SQLITE_CORRUPT errors, exact consistent txid_before row count (600)!
+        while let Some(row) = rows
+            .next()
+            .expect("second half of scan must NEVER hit SQLITE_CORRUPT")
+        {
+            let _id: i64 = row.get(0).unwrap();
+            seen += 1;
+        }
+        drop(rows);
+        drop(stmt);
+        assert_eq!(seen, 600, "active reader must see full consistent pre-update snapshot");
+
+        let grouped_before: i64 = reader
+            .conn()
+            .query_row("SELECT COUNT(*) FROM facilities", [], |r| r.get(0))
+            .expect("COUNT(*) inside same transaction must stay consistent");
+        assert_eq!(grouped_before, 600);
+
+        // 7. Reader B releases SHARED -> deferred pending_refresh applies immediately on unlock!
+        reader.conn().execute_batch("COMMIT").unwrap();
+        {
+            let g = reader.state.inner.lock();
+            assert!(g.shared_readers.is_empty());
+            assert!(
+                g.pending_refresh.is_none(),
+                "pending_refresh must be applied automatically when last SHARED reader unlocks"
+            );
+            assert_eq!(
+                g.current_txid, txid_after,
+                "Reader B must immediately advance to Writer A's compacted txid on unlock"
+            );
+        }
+
+        // 8. Next transaction sees ALL of Writer A's new rows and passes integrity_check!
+        let count_after: i64 = reader
+            .conn()
+            .query_row("SELECT COUNT(*) FROM facilities", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count_after, 1400);
+        let layers: Vec<(String, i64)> = {
+            let mut st = reader
+                .conn()
+                .prepare("SELECT layer, COUNT(*) FROM facilities GROUP BY layer ORDER BY layer")
+                .unwrap();
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(layers.len(), 7);
+        assert_eq!(layers.iter().map(|(_, c)| *c).sum::<i64>(), 1400);
+        let integrity: String = reader
+            .conn()
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+
+        // 9. Also verify the `has_gap` full-snapshot reload path (`PendingRemoteRefresh::Snapshot`):
+        //    Warm Reader B's L1 cache on txid_after, start a scan, then let Writer A advance
+        //    beyond `retain_txids` + compact_and_gc (creating a real txid gap in ltx/).
+        //    Background catch-up MUST preload the new snapshot off-lock, defer it in
+        //    `pending_refresh`, never tear the active scan, and swap cleanly on unlock!
+        reader.conn().execute_batch("BEGIN").unwrap();
+        let mut st_gap = reader
+            .conn()
+            .prepare("SELECT id, layer FROM facilities ORDER BY id")
+            .unwrap();
+        let mut rows_gap = st_gap.query([]).unwrap();
+        let mut gap_seen = 0usize;
+        while gap_seen < 50 {
+            rows_gap.next().unwrap().unwrap();
+            gap_seen += 1;
+        }
+        // Populate Reader B's L1 cache? Actually L1 is 16 pages; keep old chunks readable by
+        // only deleting LTX gap (not chunks) — wait: let's insert a single row per txid 20 times
+        // into a separate table or keep retain_txids small, and verify `PendingRemoteRefresh::Snapshot`!
+        for k in 1..=22i64 {
+            writer
+                .conn()
+                .execute(
+                    "INSERT INTO facilities (id, layer, payload) VALUES (?1, 'gap-layer', 'gap-row')",
+                    rusqlite::params![10_000 + k],
+                )
+                .unwrap();
+        }
+        writer.compact_and_gc().unwrap();
+        let txid_gap = writer.stats().current_txid;
+        assert!(txid_gap >= txid_after + 22);
+
+        run_background_catch_up(
+            Arc::clone(&reader.state.inner),
+            Arc::new(AtomicBool::new(true)),
+        );
+        {
+            let g = reader.state.inner.lock();
+            assert_eq!(
+                g.current_txid, txid_after,
+                "gap reload MUST defer while Reader B holds SHARED"
+            );
+            assert!(
+                matches!(g.pending_refresh, Some(PendingRemoteRefresh::Snapshot(_))),
+                "txid gap must preload PendingRemoteRefresh::Snapshot off-lock"
+            );
+        }
+        drop(rows_gap);
+        drop(st_gap);
+        reader.conn().execute_batch("COMMIT").unwrap();
+        {
+            let g = reader.state.inner.lock();
+            assert!(g.pending_refresh.is_none());
+            assert_eq!(g.current_txid, txid_gap);
+        }
+        let final_count: i64 = reader
+            .conn()
+            .query_row("SELECT COUNT(*) FROM facilities", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(final_count, 1422);
+    }
+
+    #[test]
+    fn in_process_shared_pool_exclusive_lock_waits_for_active_shared_reader() {
+        let store = Arc::new(MemStore::default());
+        let mut opts = S3VfsOptions::new("pool-lock-isolation");
+        opts.sync_mode = SyncMode::Batched;
+        opts.flush_interval_ms = 0;
+        opts.cache_pages = 16;
+        let db1 = S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
+        db1.conn()
+            .execute_batch(
+                "CREATE TABLE items (id INTEGER PRIMARY KEY, v TEXT NOT NULL);
+                 CREATE INDEX idx_items_v ON items(v);",
+            )
+            .unwrap();
+        {
+            let tx = db1.conn().unchecked_transaction().unwrap();
+            let mut st = tx.prepare("INSERT INTO items (id, v) VALUES (?1, ?2)").unwrap();
+            for i in 1..=400i64 {
+                st.execute(rusqlite::params![i, format!("val-{i:04}-{}", "X".repeat(200))])
+                    .unwrap();
+            }
+            drop(st);
+            tx.commit().unwrap();
+        }
+
+        // Open a second connection sharing the EXACT SAME `DbInner` (mirrors sqlx connection pool)
+        let conn2 = Connection::open_with_flags_and_vfs(
+            &db1.reg_key,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            VFS_NAME,
+        )
+        .unwrap();
+        conn2.busy_timeout(Duration::from_secs(5)).unwrap();
+
+        // Conn 1 starts scanning and holds SHARED mid-query
+        db1.conn().execute_batch("BEGIN").unwrap();
+        let mut st = db1
+            .conn()
+            .prepare("SELECT id, v FROM items ORDER BY v")
+            .unwrap();
+        let mut rows = st.query([]).unwrap();
+        let mut count = 0usize;
+        while count < 100 {
+            rows.next().unwrap().unwrap();
+            count += 1;
+        }
+
+        // Spawn Conn 2 trying to write & commit while Conn 1 holds SHARED
+        let writer_done = Arc::new(AtomicBool::new(false));
+        let writer_done_t = Arc::clone(&writer_done);
+        let handle = std::thread::spawn(move || {
+            conn2
+                .execute_batch(
+                    "BEGIN IMMEDIATE;
+                     UPDATE items SET v = 'updated-' || id WHERE id <= 200;
+                     INSERT INTO items (id, v) VALUES (9999, 'new-row');
+                     COMMIT;",
+                )
+                .unwrap();
+            writer_done_t.store(true, Ordering::SeqCst);
+            drop(conn2);
+        });
+
+        // Give writer thread time to attempt EXCLUSIVE (it MUST wait on PENDING while Conn 1 holds SHARED)
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(
+            !writer_done.load(Ordering::SeqCst),
+            "writer MUST NOT commit EXCLUSIVE while another pooled connection holds SHARED"
+        );
+
+        // Conn 1 finishes its scan cleanly with zero torn reads and sees pre-update values!
+        while let Some(row) = rows.next().expect("active reader must never see torn write") {
+            let v: String = row.get(1).unwrap();
+            assert!(
+                v.starts_with("val-"),
+                "active reader must not observe uncommitted/concurrently committed values: {v}"
+            );
+            count += 1;
+        }
+        drop(rows);
+        drop(st);
+        assert_eq!(count, 400);
+
+        // Conn 1 unlocks -> Conn 2 immediately acquires EXCLUSIVE and commits!
+        db1.conn().execute_batch("COMMIT").unwrap();
+        handle.join().expect("writer thread must succeed cleanly");
+        assert!(writer_done.load(Ordering::SeqCst));
+
+        let total: i64 = db1
+            .conn()
+            .query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(total, 401);
+    }
+
+    #[test]
+    fn gc_404_mid_scan_refuses_to_mix_newer_snapshot_and_reloads_on_next_txn() {
+        let store = Arc::new(MemStore::default());
+
+        let mut w_opts = S3VfsOptions::new("gc-404-isolation");
+        w_opts.sync_mode = SyncMode::Strict;
+        w_opts.retain_txids = 1;
+        let writer = S3SqliteDb::open_with_store(store.clone(), w_opts).unwrap();
+        writer
+            .conn()
+            .execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT);")
+            .unwrap();
+        for i in 1..=50i64 {
+            writer
+                .conn()
+                .execute(
+                    "INSERT INTO t VALUES (?1, ?2)",
+                    rusqlite::params![i, format!("{}-{i}", "Z".repeat(300))],
+                )
+                .unwrap();
+        }
+
+        // Reader opens at txid A with tiny L1 cache and NO auto-refresh
+        let mut r_opts = S3VfsOptions::new("gc-404-isolation");
+        r_opts.auto_refresh_on_lock = false;
+        r_opts.cache_pages = 16;
+        r_opts.readahead_pages = 1;
+        let reader = S3SqliteDb::open_with_store(store.clone(), r_opts).unwrap();
+        let txid_a = reader.stats().current_txid;
+
+        // Reader enters SHARED and reads row 1 (populates `readers_with_data_reads`), then clear
+        // L1 cache so subsequent pages in this scan MUST fault from S3!
+        reader.conn().execute_batch("BEGIN").unwrap();
+        let _: i64 = reader
+            .conn()
+            .query_row("SELECT id FROM t WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        reader.state.inner.lock().cache.clear();
+        assert!(!reader.state.inner.lock().readers_with_data_reads.is_empty());
+
+        // Writer commits more txids + compacts + GCs ALL old LTX files from txid A!
+        for i in 51..=65i64 {
+            writer
+                .conn()
+                .execute(
+                    "INSERT INTO t VALUES (?1, ?2)",
+                    rusqlite::params![i, format!("{}-{i}", "W".repeat(300))],
+                )
+                .unwrap();
+        }
+        writer.compact_and_gc().unwrap();
+        let txid_b = writer.stats().current_txid;
+        assert!(txid_b > txid_a);
+
+        // Reader now attempts a full scan that faults on a GC'd LTX page:
+        // It MUST fail cleanly with IOERR (NOT SQLITE_CORRUPT!), and schedule NeedsReload.
+        let res: Result<Vec<i64>, _> = reader
+            .conn()
+            .prepare("SELECT id FROM t ORDER BY id")
+            .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect());
+        let err = res.expect_err("faulting on a GC'd LTX page mid-scan must fail instead of mixing newer snapshot pages");
+        let msg = err.to_string().to_lowercase();
+        assert!(
+            !msg.contains("malformed") && !msg.contains("corrupt"),
+            "GC 404 mid-scan must NEVER produce SQLITE_CORRUPT, got: {err}"
+        );
+        let _ = reader.conn().execute_batch("ROLLBACK");
+
+        // Next transaction reloads cleanly and sees all 65 rows with integrity_check == ok!
+        let count: i64 = reader
+            .conn()
+            .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 65);
+        assert_eq!(reader.stats().current_txid, txid_b);
+        let integrity: String = reader
+            .conn()
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+    }
+
+    #[test]
+    fn huge_chunk_commit_and_compaction_keep_l2_warm_zero_cold_cliff() {
+        let store = Arc::new(MemStore::default());
+        let l2_dir = std::env::temp_dir().join(format!("lb-l2-warm-{}", uuid::Uuid::new_v4()));
+
+        let mut opts = S3VfsOptions::new("l2-warm-chunk-commit");
+        opts.sync_mode = SyncMode::Batched;
+        opts.flush_interval_ms = 0;
+        opts.cache_pages = 16; // Tiny L1 so post-commit reads MUST rely on L2 SSD!
+        opts.snapshot_chunk_pages = 32; // 128 KB chunks -> bulk txn reliably triggers huge_chunk_commit
+        opts.disk_cache_dir = Some(l2_dir.clone());
+        opts.disk_cache_bytes = 16 * 1024 * 1024;
+        let db = S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
+
+        db.conn()
+            .execute_batch(
+                "CREATE TABLE facilities (
+                    id INTEGER PRIMARY KEY,
+                    layer TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    city TEXT NOT NULL,
+                    code TEXT NOT NULL,
+                    payload TEXT NOT NULL
+                );
+                CREATE INDEX idx_f_layer ON facilities(layer);
+                CREATE INDEX idx_f_state ON facilities(state);
+                CREATE INDEX idx_f_city ON facilities(city);
+                CREATE INDEX idx_f_code ON facilities(code);",
+            )
+            .unwrap();
+
+        // Transaction 1: bulk insert (> 32 dirty pages -> triggers `huge_chunk_commit`!)
+        {
+            let tx = db.conn().unchecked_transaction().unwrap();
+            let mut st = tx
+                .prepare("INSERT INTO facilities VALUES (?1, ?2, ?3, ?4, ?5, ?6)")
+                .unwrap();
+            let pad = "P".repeat(200);
+            for i in 1..=900i64 {
+                st.execute(rusqlite::params![
+                    i,
+                    format!("layer-{}", i % 9),
+                    format!("ST-{}", i % 50),
+                    format!("city-{}", i % 120),
+                    format!("code-{:06}", (i * 7919) % 10000),
+                    format!("{pad}-{i}")
+                ])
+                .unwrap();
+            }
+            drop(st);
+            tx.commit().unwrap();
+        }
+        assert!(
+            db.stats().snapshot_chunks >= 2,
+            "expected multi-chunk huge_chunk_commit, got {} chunks",
+            db.stats().snapshot_chunks
+        );
+
+        // Immediately after huge_chunk_commit, L2 SSD MUST already contain the new chunk keys
+        // -> full index scan + Transaction 2 read/upsert needs ZERO S3 Range GETs!
+        db.reset_s3_metrics();
+        let cnt: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM facilities", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cnt, 900);
+        let groups: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM (SELECT layer, COUNT(*) FROM facilities GROUP BY layer)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(groups, 9);
+        assert_eq!(
+            db.stats().s3.range_requests,
+            0,
+            "post-huge_chunk_commit index scans must hit warm L2 with 0 S3 Range GETs"
+        );
+
+        // Transaction 2: upsert into existing indexes + small commit + compact_and_gc
+        db.reset_s3_metrics();
+        {
+            let tx = db.conn().unchecked_transaction().unwrap();
+            let mut st = tx
+                .prepare(
+                    "INSERT INTO facilities VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(id) DO UPDATE SET layer = excluded.layer, code = excluded.code",
+                )
+                .unwrap();
+            for i in 1..=120i64 {
+                st.execute(rusqlite::params![
+                    i * 7,
+                    format!("layer-{}", (i + 3) % 9),
+                    format!("ST-{}", i % 50),
+                    format!("city-{}", i % 120),
+                    format!("code-{:06}", (i * 104729) % 10000),
+                    "updated"
+                ])
+                .unwrap();
+            }
+            drop(st);
+            tx.commit().unwrap();
+        }
+        assert_eq!(
+            db.stats().s3.range_requests,
+            0,
+            "Transaction 2 upsert after huge_chunk_commit must NOT re-download pages from S3"
+        );
+
+        db.flush().unwrap();
+        db.compact_and_gc().unwrap();
+        db.reset_s3_metrics();
+        let cnt2: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM facilities", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cnt2, 900);
+        assert_eq!(
+            db.stats().s3.range_requests,
+            0,
+            "post-compaction scan must hit warm L2 with 0 S3 Range GETs"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&l2_dir);
+    }
+
+    #[test]
+    fn interleaved_secondary_index_cold_scan_uses_coalesced_readahead() {
+        let store = Arc::new(MemStore::default());
+        let mut w_opts = S3VfsOptions::new("interleaved-idx-ra");
+        w_opts.sync_mode = SyncMode::Batched;
+        w_opts.flush_interval_ms = 0;
+        let w = S3SqliteDb::open_with_store(store.clone(), w_opts).unwrap();
+        w.conn()
+            .execute_batch(
+                "CREATE TABLE facilities (
+                    id INTEGER PRIMARY KEY,
+                    layer TEXT NOT NULL,
+                    a TEXT NOT NULL,
+                    b TEXT NOT NULL,
+                    c TEXT NOT NULL,
+                    d TEXT NOT NULL,
+                    e TEXT NOT NULL,
+                    payload TEXT NOT NULL
+                );
+                CREATE INDEX idx_layer ON facilities(layer);
+                CREATE INDEX idx_a ON facilities(a);
+                CREATE INDEX idx_b ON facilities(b);
+                CREATE INDEX idx_c ON facilities(c);
+                CREATE INDEX idx_d ON facilities(d);
+                CREATE INDEX idx_e ON facilities(e);",
+            )
+            .unwrap();
+        {
+            let tx = w.conn().unchecked_transaction().unwrap();
+            let mut st = tx
+                .prepare("INSERT INTO facilities VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")
+                .unwrap();
+            let pad = "M".repeat(180);
+            for i in 1..=2500i64 {
+                st.execute(rusqlite::params![
+                    i,
+                    format!("layer-{:02}", i % 12),
+                    format!("a-{:06}", (i * 7919) % 50000),
+                    format!("b-{:06}", (i * 104729) % 50000),
+                    format!("c-{:06}", (i * 3571) % 50000),
+                    format!("d-{:06}", (i * 65521) % 50000),
+                    format!("e-{:06}", (i * 15485863) % 50000),
+                    format!("{pad}-{i}")
+                ])
+                .unwrap();
+            }
+            drop(st);
+            tx.commit().unwrap();
+        }
+        w.flush().unwrap();
+        w.compact_and_gc().unwrap();
+        let total_pages = w.stats().commit_pages;
+        assert!(total_pages >= 200, "expected >= 200 pages, got {total_pages}");
+        drop(w);
+
+        // Cold open with L2 SSD cache (empty!) + stride-aware coalesced readahead (128 pages = 512 KB)
+        let l2_dir = std::env::temp_dir().join(format!("lb-idx-ra-{}", uuid::Uuid::new_v4()));
+        let mut r_opts = S3VfsOptions::new("interleaved-idx-ra");
+        r_opts.cache_pages = 16;
+        r_opts.readahead_pages = 128;
+        r_opts.disk_cache_dir = Some(l2_dir.clone());
+        r_opts.disk_cache_bytes = 16 * 1024 * 1024;
+        r_opts.prefetch_bytes = 0; // force true cold scan!
+        let r = S3SqliteDb::open_with_store(store.clone(), r_opts).unwrap();
+        r.reset_s3_metrics();
+
+        let grouped: Vec<(String, i64)> = {
+            let mut st = r
+                .conn()
+                .prepare("SELECT layer, COUNT(*) FROM facilities GROUP BY layer ORDER BY layer")
+                .unwrap();
+            st.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(grouped.len(), 12);
+        assert_eq!(grouped.iter().map(|(_, c)| *c).sum::<i64>(), 2500);
+        let cold_range_gets = r.stats().s3.range_requests;
+        assert!(
+            cold_range_gets <= 16,
+            "stride-aware readahead must scan interleaved index across {total_pages} pages in <= 16 Range GETs, used {cold_range_gets}"
+        );
+
+        // Second scan of the same index must be 100% warm in L2 with ZERO S3 Range GETs!
+        r.reset_s3_metrics();
+        let grouped2: Vec<(String, i64)> = {
+            let mut st = r
+                .conn()
+                .prepare("SELECT layer, COUNT(*) FROM facilities GROUP BY layer ORDER BY layer")
+                .unwrap();
+            st.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(grouped2, grouped);
+        assert_eq!(r.stats().s3.range_requests, 0);
+
+        drop(r);
+        let _ = std::fs::remove_dir_all(&l2_dir);
     }
 }

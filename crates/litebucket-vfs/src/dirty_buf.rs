@@ -160,6 +160,33 @@ impl DirtyPageBuffer {
         self.ram.get(&pgno).cloned()
     }
 
+    /// Zero-allocation slice copy when dirty page is in RAM; falls back to spill read otherwise.
+    pub fn copy_slice_into(&mut self, pgno: u32, in_page: usize, dst: &mut [u8]) -> bool {
+        let end = in_page + dst.len();
+        if self.spill.is_none() {
+            if let Some(page) = self.ram.get(&pgno) {
+                dst.copy_from_slice(&page[in_page..end]);
+                return true;
+            }
+            return false;
+        }
+        if let Some(page) = self.get(pgno) {
+            dst.copy_from_slice(&page[in_page..end]);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Return all dirty page numbers currently buffered (in RAM or spilled).
+    pub fn dirty_pgnos(&self) -> Vec<u32> {
+        if let Some(ref s) = self.spill {
+            s.offsets.keys().copied().collect()
+        } else {
+            self.ram.keys().copied().collect()
+        }
+    }
+
     fn trigger_spill(&mut self) -> std::io::Result<()> {
         if self.spill.is_some() {
             return Ok(());
