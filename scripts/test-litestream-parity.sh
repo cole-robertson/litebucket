@@ -114,7 +114,7 @@ while true; do
     cat "$LOG_FILE" >&2 || true
     exit 1
   fi
-  if [[ -f "$READY_FILE" ]] && grep -q '"checkpointed":true' "$LOG_FILE" && grep -q '"compacted":true' "$LOG_FILE"; then
+  if [[ -f "$READY_FILE" ]] && grep -q '"checkpointed":true' "$LOG_FILE" && grep -q '"compacted":true' "$LOG_FILE" && (( $(grep -c '"mode":"incremental_wal"' "$LOG_FILE" || true) >= 3 )); then
     break
   fi
   WAITED=$((WAITED + 1))
