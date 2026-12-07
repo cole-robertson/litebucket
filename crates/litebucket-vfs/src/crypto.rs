@@ -206,7 +206,15 @@ impl EncryptionKey {
                 b"litebucket-passphrase-v2",
                 600_000,
             );
-            return Ok(Self::from_bytes(derived));
+            // Attach legacy v1 passphrase derivation (100k PBKDF2, `litebucket-passphrase-v1`)
+            // as a read-only fallback so databases encrypted by litebucket-vfs <= 0.1.16 remain
+            // transparently readable across upgrades while all new writes use v2.
+            let legacy_v1 = pbkdf2_hmac_sha256_32(
+                pass.as_bytes(),
+                b"litebucket-passphrase-v1",
+                100_000,
+            );
+            return Ok(Self::from_bytes(derived).with_previous(Self::from_bytes(legacy_v1)));
         }
         let hex_candidate = s
             .strip_prefix("hex:")
@@ -277,6 +285,17 @@ impl EncryptionKey {
         aad
     }
 
+    /// Legacy 17-byte AAD used by `litebucket-vfs <= 0.1.16` (read-only fallback on decrypt so
+    /// existing encrypted S3/R2 databases upgrade seamlessly with zero downtime).
+    fn build_legacy_v1_aad(txid: u64, pgno: u32, page_size: u32, is_snapshot: bool) -> [u8; 17] {
+        let mut aad = [0u8; 17];
+        aad[0..8].copy_from_slice(&txid.to_be_bytes());
+        aad[8..12].copy_from_slice(&pgno.to_be_bytes());
+        aad[12..16].copy_from_slice(&page_size.to_be_bytes());
+        aad[16] = u8::from(is_snapshot);
+        aad
+    }
+
     pub fn encrypt_page(
         &self,
         min_txid: u64,
@@ -339,6 +358,18 @@ impl EncryptionKey {
         }
         if let Some(ref prev) = self.previous_cipher
             && let Ok(pt) = prev.decrypt(nonce, Payload { msg, aad: &aad })
+        {
+            return Ok(pt);
+        }
+        // Backward-compatible read fallback for pages encrypted by `litebucket-vfs <= 0.1.16`
+        // (17-byte v1 AAD). New writes/compactions always use LTX2 AAD; AES-256-GCM's 128-bit
+        // authentication tag prevents forgery or downgrade.
+        let v1_aad = Self::build_legacy_v1_aad(max_txid, pgno, page_size, is_snapshot);
+        if let Ok(pt) = self.cipher.decrypt(nonce, Payload { msg, aad: &v1_aad }) {
+            return Ok(pt);
+        }
+        if let Some(ref prev) = self.previous_cipher
+            && let Ok(pt) = prev.decrypt(nonce, Payload { msg, aad: &v1_aad })
         {
             return Ok(pt);
         }
@@ -458,5 +489,39 @@ mod tests {
         assert!(sanitize_tenant_id("acme/prod").is_err());
         assert!(sanitize_tenant_id("").is_err());
         assert!(sanitize_tenant_id("-leading-dash").is_err());
+    }
+
+    #[test]
+    fn decrypts_legacy_v1_aad_pages_for_zero_downtime_upgrade() {
+        let key = EncryptionKey::parse(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
+        let plain = vec![0x55u8; 4096];
+        let v1_aad = EncryptionKey::build_legacy_v1_aad(28853, 1, 4096, true);
+        let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+        let mut legacy_ct = Vec::with_capacity(plain.len() + AES_GCM_OVERHEAD);
+        legacy_ct.extend_from_slice(nonce.as_slice());
+        let start = legacy_ct.len();
+        legacy_ct.extend_from_slice(&plain);
+        let tag = key
+            .cipher
+            .encrypt_in_place_detached(&nonce, &v1_aad, &mut legacy_ct[start..])
+            .unwrap();
+        legacy_ct.extend_from_slice(tag.as_slice());
+
+        // Decryption transparently reads legacy v1 AAD pages from pre-0.1.17 databases.
+        let dec = key.decrypt_page(1, 28853, 1, 4096, true, &legacy_ct).unwrap();
+        assert_eq!(dec, plain);
+
+        // Tampered metadata or wrong key STILL fails authentication!
+        assert!(key.decrypt_page(1, 28853, 2, 4096, true, &legacy_ct).is_err());
+        assert!(key.decrypt_page(1, 28854, 1, 4096, true, &legacy_ct).is_err());
+        assert!(key.decrypt_page(1, 28853, 1, 4096, false, &legacy_ct).is_err());
+        let wrong_key = EncryptionKey::parse(
+            "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+        )
+        .unwrap();
+        assert!(wrong_key.decrypt_page(1, 28853, 1, 4096, true, &legacy_ct).is_err());
     }
 }
