@@ -67,7 +67,7 @@ ENVIRONMENT (3 required):
 OPTIONAL:
   AWS_ENDPOINT_URL           Custom S3 endpoint (R2/MinIO; omitted for standard AWS S3)
   AWS_REGION                 AWS region (default: us-east-1; auto for R2)
-  LITEBUCKET_MODE            auto (default: disk on VPS, cloud on ephemeral platforms), disk, or cloud
+  LITEBUCKET_MODE            auto (default: disk on VPS, cloud on ephemeral platforms), disk, cloud, or off
   LITEBUCKET_ENCRYPTION_KEY  32-byte AES-256-GCM key (64-char hex, base64, or pass:<secret>)
   LITEBUCKET_RETAIN_HOURS    Wall-clock PITR retention window in hours (default: 168 = 7 days)
   LITEBUCKET_PREFIX          Default S3 prefix (default: "app/db")
@@ -961,6 +961,14 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
         "litebucket run resolved storage mode"
     );
 
+    if resolved_mode == StorageMode::Off {
+        let mut child = tokio::process::Command::new(&cmd_args[0])
+            .args(&cmd_args[1..])
+            .spawn()?;
+        let status = child.wait().await?;
+        return Ok(exit_status_to_code(status));
+    }
+
     // Local persistent disk mode: delegate directly to native WAL replication + app supervision
     // (zero external Litestream binary, zero VFS overhead, automatic flock & SIGTERM drain!).
     if resolved_mode == StorageMode::Disk {
@@ -1056,7 +1064,6 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
     let mut child_envs: Vec<(String, String)> = vec![
         ("NODE_ID".into(), node_id.clone()),
         ("LITEBUCKET_MODE".into(), "cloud".into()),
-        ("LITEBUCKET_VFS".into(), "1".into()),
         ("LITEBUCKET_PREFIX".into(), prefix.clone()),
         ("LITEBUCKET_SYNC_MODE".into(), sync_mode),
     ];

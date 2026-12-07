@@ -46,8 +46,8 @@
 //!
 //! `t.litebucket()` automatically wires [`tenanted_database_url`], [`s3_tenant_exists`],
 //! [`s3_discover_tenants`], and [`s3_shred_tenant`] for `"tenants/{tenant}/main"`.
-//! Use `t.litebucket_from_env()` to keep local SQLite in dev/tests and activate LiteBucket
-//! whenever `LITEBUCKET_VFS=1` is set.
+//! Use `t.litebucket_from_env()` to keep local SQLite in dev/tests and activate Cloud VFS
+//! automatically whenever running on an ephemeral cloud with a bucket attached (or `LITEBUCKET_MODE=cloud`).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -80,16 +80,16 @@ fn is_truthy_env(val: &str) -> bool {
     matches!(val.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
 }
 
-fn env_vfs_enabled_from_env(env: &Env) -> bool {
-    env.get::<String>("LITEBUCKET_VFS")
-        .map(|v| is_truthy_env(&v))
-        .unwrap_or(false)
+/// Returns `true` when LiteBucket is active in Cloud VFS mode (i.e. `LITEBUCKET_MODE=cloud`,
+/// or `LITEBUCKET_MODE=auto` on an ephemeral cloud runtime, AND S3/R2 bucket credentials are set).
+pub fn is_cloud_mode() -> bool {
+    StorageMode::from_env().resolve() == StorageMode::Cloud && S3Config::from_env().is_ok()
 }
 
-fn env_vfs_enabled() -> bool {
-    std::env::var("LITEBUCKET_VFS")
-        .map(|v| is_truthy_env(&v))
-        .unwrap_or(false)
+/// Returns `true` when LiteBucket is active in either Disk or Cloud mode (i.e. `LITEBUCKET_MODE`
+/// is not `off` AND S3/R2 bucket credentials are present in the environment).
+pub fn is_enabled() -> bool {
+    StorageMode::from_env().resolve() != StorageMode::Off && S3Config::from_env().is_ok()
 }
 
 fn default_prefix(cli_prefix: Option<String>) -> String {
@@ -392,9 +392,10 @@ pub trait LiteBucketTenancy {
     /// containing `{tenant}` (e.g. `"apps/prod/{tenant}/db"`).
     fn litebucket_template(&mut self, prefix_template: &str) -> &mut Self;
 
-    /// Wire LiteBucket tenant storage (`tenants/{tenant}/main`) only when `LITEBUCKET_VFS=1`
-    /// (`1`/`true`/`yes`) is set; otherwise leaves `laravel-tenanted`'s default local SQLite
-    /// storage untouched for local dev and tests.
+    /// Wire LiteBucket Cloud VFS tenant storage (`tenants/{tenant}/main`) automatically when
+    /// [`is_cloud_mode`] is true (ephemeral cloud with a bucket attached, or `LITEBUCKET_MODE=cloud`);
+    /// otherwise leaves `laravel-tenanted`'s local SQLite storage untouched (for dev, tests, or
+    /// persistent VPS Disk mode where the background replicator streams `storage/tenants/`).
     fn litebucket_from_env(&mut self) -> &mut Self;
 
     /// Like [`Self::litebucket_from_env`], using a custom prefix (e.g. `"orgs"`).
@@ -421,7 +422,7 @@ impl LiteBucketTenancy for laravel_tenanted::TenancyBuilder {
     }
 
     fn litebucket_from_env(&mut self) -> &mut Self {
-        if env_vfs_enabled() {
+        if is_cloud_mode() {
             self.litebucket()
         } else {
             self
@@ -429,7 +430,7 @@ impl LiteBucketTenancy for laravel_tenanted::TenancyBuilder {
     }
 
     fn litebucket_prefix_from_env(&mut self, prefix: &str) -> &mut Self {
-        if env_vfs_enabled() {
+        if is_cloud_mode() {
             self.litebucket_prefix(prefix)
         } else {
             self
@@ -1399,8 +1400,8 @@ impl LiteBucketBuilder {
     }
 
     /// Force-enable or disable registering `litebucket` as the process-default SQLite VFS.
-    /// When unset, follows `LITEBUCKET_VFS=1|true`. The named `?vfs=litebucket` URI VFS is
-    /// ALWAYS registered regardless of this setting.
+    /// When unset, follows `StorageMode` (`LITEBUCKET_MODE=auto|disk|cloud|off` + bucket presence).
+    /// The named `?vfs=litebucket` URI VFS is ALWAYS registered regardless of this setting.
     pub fn default_vfs(&mut self, enabled: bool) -> &mut Self {
         self.default_vfs = Some(enabled);
         self
@@ -1499,7 +1500,8 @@ impl WithLiteBucket for ApplicationBuilder {
 /// - **Always** registers `"litebucket"` as a named SQLite URI VFS (`?vfs=litebucket`) so
 ///   [`tenanted_database_url`] and explicit URI connections work even alongside a central
 ///   Postgres or local SQLite database.
-/// - When `LITEBUCKET_VFS=1|true` (or [`LiteBucketBuilder::default_vfs`]`(true)`): registers
+/// - In Cloud mode (`LITEBUCKET_MODE=cloud`, or `auto` on an ephemeral cloud when bucket
+///   credentials are present, or [`LiteBucketBuilder::default_vfs`]`(true)`): registers
 ///   `"litebucket"` as the process-default SQLite VFS so `laravel::db::query!`, transactions,
 ///   and migrations run directly over S3/R2/Laravel Cloud Object Storage.
 /// - Otherwise on local SQLite connections (`sqlite:` URLs only; never Postgres/MySQL):
@@ -1642,10 +1644,10 @@ fn start_in_process_disk_replicator_if_configured(retain_hours: u64) {
 impl ServiceProvider for LiteBucketServiceProvider {
     fn config(&self, config: &mut Config, env: &Env) {
         let resolved_mode = self.builder.storage_mode.resolve();
-        let vfs_mode = self.builder.default_vfs.unwrap_or_else(|| {
-            env_vfs_enabled_from_env(env)
-                || (resolved_mode == StorageMode::Cloud && S3Config::from_env().is_ok())
-        });
+        let vfs_mode = self
+            .builder
+            .default_vfs
+            .unwrap_or_else(|| resolved_mode == StorageMode::Cloud && S3Config::from_env().is_ok());
         let role = env
             .get::<String>("SQLITE_ROLE")
             .unwrap_or_else(|| "primary".to_string());
@@ -1772,10 +1774,10 @@ impl ServiceProvider for LiteBucketServiceProvider {
         }
 
         let resolved_mode = self.builder.storage_mode.resolve();
-        let vfs_mode = self.builder.default_vfs.unwrap_or_else(|| {
-            env_vfs_enabled()
-                || (resolved_mode == StorageMode::Cloud && S3Config::from_env().is_ok())
-        });
+        let vfs_mode = self
+            .builder
+            .default_vfs
+            .unwrap_or_else(|| resolved_mode == StorageMode::Cloud && S3Config::from_env().is_ok());
         if vfs_mode {
             let _ = laravel::db::query!("SELECT 1").select().await;
         } else if resolved_mode == StorageMode::Disk {

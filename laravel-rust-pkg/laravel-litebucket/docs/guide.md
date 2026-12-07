@@ -1,6 +1,6 @@
 # Laravel LiteBucket — Complete Reference
 
-`laravel-litebucket` integrates **LiteBucket** (an in-process Rust SQLite VFS backed by S3, Cloudflare R2, and Laravel Cloud Object Storage) into `laravel-rust 0.2` with zero sidecars, zero FUSE mounts, and zero database server.
+`laravel-litebucket` integrates **LiteBucket** (durable SQLite on S3, Cloudflare R2, and Laravel Cloud Object Storage) into `laravel-rust 0.2` with zero sidecars, zero FUSE mounts, and zero database server — supporting both **ephemeral cloud VFS** and **persistent VPS/Kamal Disk WAL replication** automatically via `StorageMode::Auto`.
 
 ---
 
@@ -24,7 +24,8 @@ use laravel_litebucket::prelude::*;
 
 laravel::Application::configure()
     .with_litebucket_using(|b| {
-        b.sync_mode(SyncMode::Batched)
+        b.mode(StorageMode::Auto)
+            .sync_mode(SyncMode::Batched)
             .disk_cache_mb(64)
             .write_lease(true)
             .compact_every(16);
@@ -33,35 +34,44 @@ laravel::Application::configure()
     .run();
 ```
 
+### Unified `StorageMode` (`LITEBUCKET_MODE=auto|disk|cloud|off`)
+
+- **`StorageMode::Auto` (default):** stays inactive when no bucket credentials are present (plain local SQLite in dev/tests). When a bucket is configured, detects ephemeral container platforms (`LARAVEL_CLOUD`, `FLY_APP_NAME`, `K_SERVICE`, `RENDER`, `RAILWAY_ENVIRONMENT`, `ECS_CONTAINER_METADATA_URI`, `ECS_CONTAINER_METADATA_URI_V4`, `KUBERNETES_SERVICE_HOST`, `NOMAD_ALLOC_ID`, `VERCEL`):
+  - On ephemeral clouds: registers the in-process **Cloud VFS** as process-default (0 extra env vars required!).
+  - On persistent VPS / Kamal hosts: keeps local NVMe SQLite in WAL mode with production pragmas and spawns an in-process background `WalReplicatorPool` (`flock` volume lock, O(delta) WAL streaming, 5m/1h immutable PITR rollups, 7-day retention, `SIGTERM` zero-RPO final drain).
+- **`StorageMode::Cloud` (`LITEBUCKET_MODE=cloud`):** force the in-process S3/R2 VFS even on a VPS or laptop.
+- **`StorageMode::Disk` (`LITEBUCKET_MODE=disk`):** force local NVMe SQLite + background WAL replication even on a cloud host with a mounted volume.
+- **`StorageMode::Off` (`LITEBUCKET_MODE=off`):** disable LiteBucket completely (plain local SQLite even when S3 credentials are present).
+
 ### `LiteBucketBuilder` Methods
 
 | Method | Default | Purpose |
 |---|---|---|
-| `sync_mode(SyncMode)` | `Batched` | `Batched` (~1 ms local commits, periodic flush) or `Strict` (durable in bucket before `COMMIT` returns). Env: `LITEBUCKET_SYNC_MODE`. |
+| `mode(StorageMode)` | `Auto` | `Auto`, `Disk`, `Cloud`, or `Off`. Env: `LITEBUCKET_MODE`. |
+| `sync_mode(SyncMode)` | `Batched` | `Batched` (~1 ms local commits, immediate Condvar flush) or `Strict` (durable in bucket before `COMMIT` returns). Env: `LITEBUCKET_SYNC_MODE`. |
 | `write_lease(bool)` | `true` | Fenced single-writer lease in `write_lock.json`. Env: `LITEBUCKET_WRITE_LEASE`. |
 | `disk_cache_mb(usize)` | `64` | L2 NVMe CRC32C-verified page cache budget (`0` disables). Env: `LITEBUCKET_DISK_CACHE_MB`. |
 | `refresh_interval_ms(u64)` | `500` | Reader catch-up poll interval. Env: `LITEBUCKET_REFRESH_MS`. |
 | `compact_every(u64)` | `16` | Auto-compact LTX history into snapshot chunks every N txids (`0` disables). Env: `LITEBUCKET_COMPACT_EVERY`. |
 | `shared_pool(bool)` | `true` | Share L1/L2 caches across pooled connections in one process. |
-| `default_vfs(bool)` | env (`LITEBUCKET_VFS`) | Force process-default VFS on/off. |
+| `default_vfs(bool)` | auto (`StorageMode`) | Force process-default VFS on/off. |
 | `write_forwarding(bool)` | env (`LITEBUCKET_ADVERTISE_ADDR`) | Enable/disable `WriteForwardingMiddleware`. |
 | `write_forwarding_prefix(prefix)` | `LITEBUCKET_PREFIX` | Scope write forwarding to one prefix. |
-| `without_shutdown_flush()` | flush on | Disable `SIGTERM` `flush_all_open_dbs` listener. |
+| `without_shutdown_flush()` | flush on | Disable `SIGTERM` drain / `flush_all_open_dbs` listener. |
 
 ---
 
 ## 2. Laravel Cloud Object Storage Auto-Setup (Zero Postgres, Zero Disk)
 
 1. Attach a **Laravel Cloud Object Storage (R2)** bucket to your environment. Laravel Cloud injects `FILESYSTEM_ENDPOINT`, `FILESYSTEM_BUCKET`, `FILESYSTEM_ACCESS_KEY_ID`, `FILESYSTEM_SECRET_ACCESS_KEY`, and `FILESYSTEM_REGION` automatically — `laravel-litebucket` discovers all of them with zero manual S3 credentials.
-2. Set two env vars in Laravel Cloud:
+2. Because `LARAVEL_CLOUD=1` is detected by `StorageMode::Auto`, Cloud VFS activates automatically with **0** LiteBucket mode flags! Optionally set an encryption key:
    ```dotenv
-   LITEBUCKET_VFS=1
-   LITEBUCKET_ENCRYPTION_KEY=pass:replace-with-strong-passphrase
+   LITEBUCKET_ENCRYPTION_KEY=hex:<64-char-random-hex>
    ```
 3. Wire hybrid strict-central + batched-tenant storage:
    ```rust
    // src/config/database.rs
-   let central_url = if env.get::<String>("LITEBUCKET_VFS").as_deref() == Ok("1") {
+   let central_url = if laravel_litebucket::is_cloud_mode() {
        laravel_litebucket::database_url_strict("central/main")
    } else {
        "sqlite://storage/database/central.sqlite3?mode=rwc".to_owned()
@@ -94,7 +104,7 @@ laravel::Application::configure()
 | `t.litebucket()` | `tenants/{tenant}/main` | Wires `sqlx-sqlite`-compatible URL with `tenant_key_id={tenant}`, `check_exists`, `discover_tenants`, and GDPR `on_delete` shred. |
 | `t.litebucket_prefix("orgs")` | `orgs/{tenant}/main` | Same, under a custom root prefix. |
 | `t.litebucket_template("apps/{tenant}/db")` | custom | Same, with explicit `{tenant}` template. |
-| `t.litebucket_from_env()` | `tenants/{tenant}/main` | Activates LiteBucket only when `LITEBUCKET_VFS=1`; keeps local SQLite in dev/tests. |
+| `t.litebucket_from_env()` | `tenants/{tenant}/main` | Activates Cloud VFS automatically when `is_cloud_mode()` is true; keeps local SQLite in dev/tests/Disk mode. |
 | `t.litebucket_prefix_from_env("orgs")` | `orgs/{tenant}/main` | Env-gated custom prefix variant. |
 
 ### URL Format Note (`sqlx-sqlite 0.9+`)
@@ -109,37 +119,40 @@ Never pass custom `?prefix=` query parameters in `sqlite://` URLs (`sqlx-sqlite 
 
 ---
 
-## 4. Encryption & Per-Tenant HKDF
+## 4. Encryption, LTX2 AAD & Per-Tenant HKDF
 
-- `LITEBUCKET_ENCRYPTION_KEY`: `pass:<passphrase>` (PBKDF2-HMAC-SHA256, 100k iterations) or 64-char hex / 44-char base64 256-bit key.
+- `LITEBUCKET_ENCRYPTION_KEY`: 64-char hex (recommended, `openssl rand -hex 32`), 44-char base64 256-bit key, or `pass:<passphrase>` (stretched with **600,000 iterations** of PBKDF2-HMAC-SHA256).
 - `LITEBUCKET_PREVIOUS_ENCRYPTION_KEY`: Old key during zero-downtime `sqlite:rekey` rotation.
-- Every 4 KB page is encrypted with AES-256-GCM + CSPRNG 12-byte random nonce before leaving the container.
+- Every 4 KB page is encrypted with AES-256-GCM + CSPRNG 12-byte random nonce and **LTX2 AAD** binding `(min_txid, max_txid, pgno, page_size, is_snapshot)` before leaving the container. Plaintext downgrade frames are rejected whenever an encryption key is configured.
 - Multi-tenant DBs derive unique per-tenant 256-bit keys via RFC 5869 HKDF-SHA256 (salt `litebucket-tenant-v1`, info `tenant:<id>`).
+- Dirty-page spill files in `/tmp` are encrypted with AES-256-GCM and created with `0600` + `O_NOFOLLOW`; secret keys and SigV4 credentials are zeroized on drop.
 
 ---
 
-## 5. S3 / R2 Environment Variable Lookup Order
+## 5. S3 / R2 Environment Variable Lookup Order (3 Required for AWS S3)
 
-| Setting | Lookup order |
-|---|---|
-| Endpoint | `LITEBUCKET_ENDPOINT`, `S3_ENDPOINT`, `LITESTREAM_ENDPOINT`, `FILESYSTEM_ENDPOINT`, `FILESYSTEM_URL`, `AWS_ENDPOINT`, `AWS_ENDPOINT_URL_S3`, `AWS_ENDPOINT_URL`, `AWS_URL` |
-| Bucket | `LITEBUCKET_BUCKET`, `S3_BUCKET`, `LITESTREAM_BUCKET`, `FILESYSTEM_BUCKET`, `AWS_BUCKET` |
-| Region | `LITEBUCKET_REGION`, `S3_REGION`, `FILESYSTEM_REGION`, `AWS_DEFAULT_REGION`, `AWS_REGION` (`auto` for R2 / Laravel Cloud) |
-| Access key | `LITEBUCKET_ACCESS_KEY_ID`, `S3_ACCESS_KEY_ID`, `LITESTREAM_ACCESS_KEY_ID`, `FILESYSTEM_ACCESS_KEY_ID`, `AWS_ACCESS_KEY_ID` |
-| Secret key | `LITEBUCKET_SECRET_ACCESS_KEY`, `S3_SECRET_ACCESS_KEY`, `LITESTREAM_SECRET_ACCESS_KEY`, `FILESYSTEM_SECRET_ACCESS_KEY`, `AWS_SECRET_ACCESS_KEY` |
-| Path style | `LITEBUCKET_FORCE_PATH_STYLE`, `S3_FORCE_PATH_STYLE`, `FILESYSTEM_USE_PATH_STYLE_ENDPOINT`, `AWS_USE_PATH_STYLE_ENDPOINT` |
+For standard AWS S3, only **3 variables** are required (`LITEBUCKET_BUCKET`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`) — Endpoint defaults automatically to `https://s3.<region>.amazonaws.com` (`us-east-1`). For Cloudflare R2 or MinIO, also set `AWS_ENDPOINT_URL`.
+
+| Setting | Lookup order | Default |
+|---|---|---|
+| Bucket | `LITEBUCKET_BUCKET`, `S3_BUCKET`, `LITESTREAM_BUCKET`, `LITESTREAM_REPLICA_BUCKET`, `FILESYSTEM_BUCKET`, `AWS_BUCKET` | required |
+| Access key | `LITEBUCKET_ACCESS_KEY_ID`, `S3_ACCESS_KEY_ID`, `LITESTREAM_ACCESS_KEY_ID`, `FILESYSTEM_ACCESS_KEY_ID`, `AWS_ACCESS_KEY_ID` | required |
+| Secret key | `LITEBUCKET_SECRET_ACCESS_KEY`, `S3_SECRET_ACCESS_KEY`, `LITESTREAM_SECRET_ACCESS_KEY`, `FILESYSTEM_SECRET_ACCESS_KEY`, `AWS_SECRET_ACCESS_KEY` | required |
+| Endpoint | `LITEBUCKET_ENDPOINT`, `S3_ENDPOINT`, `LITESTREAM_ENDPOINT`, `LITESTREAM_REPLICA_ENDPOINT`, `FILESYSTEM_ENDPOINT`, `FILESYSTEM_URL`, `AWS_ENDPOINT`, `AWS_ENDPOINT_URL_S3`, `AWS_ENDPOINT_URL`, `AWS_URL` | `https://s3.<region>.amazonaws.com` (required when region=`auto`) |
+| Region | `LITEBUCKET_REGION`, `S3_REGION`, `LITESTREAM_REPLICA_REGION`, `FILESYSTEM_REGION`, `AWS_DEFAULT_REGION`, `AWS_REGION` | `auto` for R2 / Laravel Cloud, else `us-east-1` |
+| Path style | `LITEBUCKET_FORCE_PATH_STYLE`, `S3_FORCE_PATH_STYLE`, `FILESYSTEM_USE_PATH_STYLE_ENDPOINT`, `AWS_USE_PATH_STYLE_ENDPOINT` | on, except for `*.amazonaws.com` |
 
 ---
 
-## 6. Runtime Helpers, Scaling & Metrics
+## 6. Runtime Helpers, Scaling, PITR & Metrics
 
 - `laravel_litebucket::with_durable_commit("tenants/acme/main", || async { ... }).await?` — run an async write and immediately flush staged frames for that prefix to S3/R2 (RPO = 0) while keeping the active write lease hot in RAM (skips flushing if the closure returns `Err`).
 - `laravel_litebucket::flush_prefix("tenants/acme/main")` / `flush_staged_dbs()` — request-boundary flush of staged Batched commits **without** releasing active write leases (keeps steady-state writes at 1 RTT / sub-ms).
 - `laravel_litebucket::flush_all_open_dbs()` — graceful shutdown / `SIGTERM` handoff: flushes all staged commits **and** releases distributed `write_lock.json` leases immediately. (Avoid calling this inside HTTP request handlers!)
 - `laravel_litebucket::with_retry(3, || async { ... }).await?` — retry transient `SQLITE_BUSY` / HTTP `412` contention in Strict mode.
-- `LITEBUCKET_ADVERTISE_ADDR=http://10.0.1.42:8080` — enables automatic `WriteForwardingMiddleware` with HTTP/2 multiplexing, HMAC-SHA256 loop protection, SSRF peer validation, and **deterministic read-your-writes** across replicas (primary flushes staged commits while keeping its hot lease; forwarding replica catches up immediately on `2xx`/`3xx`).
+- `LITEBUCKET_ADVERTISE_ADDR=http://10.0.1.42:8080` — enables automatic `WriteForwardingMiddleware` with HTTP/2 multiplexing, HMAC-SHA256 loop protection, canonical SSRF peer validation (blocking metadata IPs, IPv4-mapped IPv6, userinfo, and path injection), and **deterministic read-your-writes** via HMAC-SHA256 `_lb_txid` cookies.
 - `LITEBUCKET_STANDBY_IDLE_SECS=30` — pauses background standby polling for tenants idle longer than N seconds (`0` disables), cutting idle read-replica R2 `LIST` traffic by 95–99%.
-- `litebucket-vfs 0.1.7+` uses a fixed shared global background scheduler (no per-DB OS threads), cold-open singleflight, non-blocking off-lock cold page faults, HTTP/2 multiplexing, and 1-RTT encrypted inline chunks in `manifest.json` (`<= 64 KB`).
+- **Wall-clock PITR rollups:** Disk replication retains 7 days (`LITEBUCKET_RETAIN_HOURS=168`) by default, rolling up L0 frames into immutable 5-minute L1 and 1-hour L2 frames via `PUT If-None-Match: *` with O(log N) retention GC.
 - `laravel_litebucket::metrics_prometheus()` — Prometheus exposition text; `all_open_dbs_stats()` — structured stats per open DB.
 
 ---

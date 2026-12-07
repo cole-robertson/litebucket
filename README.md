@@ -2,53 +2,57 @@
 
 **Durable SQLite directly on S3, Cloudflare R2, and Laravel Cloud Object Storage.**
 
-No Postgres server. No sidecar. No proxy. No FUSE. No persistent disk required.
+One tool for both **persistent VPS/Kamal disks** (zero-overhead local SQLite + incremental WAL replication) and **ephemeral cloud containers** (in-process Rust SQLite VFS with lazy 4 KB Range GETs). No Postgres server. No Litestream sidecar. No FUSE. No proxy.
 
 - **Docs:** [https://litebucket.dev](https://litebucket.dev) ([`llms.txt`](https://litebucket.dev/llms.txt) · [`llms-full.txt`](https://litebucket.dev/llms-full.txt))
 - **Live Demos (Laravel Cloud + Cloudflare R2):**
   - **Laravel for Rust + `laravel-tenanted`:** [demo.litebucket.dev](https://demo.litebucket.dev) ([source](https://github.com/cole-robertson/litebucket-laravel-demo))
-  - **Ruby on Rails 8 + Inertia (live RubyGems `0.2.3`, 0 local SQLite files):** [litebucket-rails-demo](https://litebucket-rails-demo-production-4vmbpk.laravel.cloud) ([source](https://github.com/cole-robertson/litebucket-rails-demo))
-- **RubyGems:** [`litebucket`](https://rubygems.org/gems/litebucket) (precompiled native gems for Linux `x86_64`/`aarch64` and macOS `arm64`/`x86_64`)
+  - **Ruby on Rails 8 + Inertia (0 local SQLite files):** [litebucket-rails-demo](https://litebucket-rails-demo-production-4vmbpk.laravel.cloud) ([source](https://github.com/cole-robertson/litebucket-rails-demo))
+- **RubyGems:** [`litebucket`](https://rubygems.org/gems/litebucket) (`0.2.11` — precompiled native gems for Linux `x86_64`/`aarch64` and macOS `arm64`/`x86_64`)
 - **Multi-Tenant Partner:** [laravel-tenanted](https://tenanted.dev)
 
-## 1-Line `laravel-rust` Quick Start
+## 3 Environment Variables (Auto Mode)
 
-```rust,ignore
-use laravel_litebucket::prelude::*;
+For AWS S3, only **3 environment variables** are required (add `AWS_ENDPOINT_URL` for Cloudflare R2 / MinIO; on Laravel Cloud, attach an Object Storage bucket and set **0** S3 variables):
 
-laravel::Application::configure()
-    .with_litebucket()
-    .with_routing(...)
-    .run();
+```dotenv
+LITEBUCKET_BUCKET=my-app-sqlite
+AWS_ACCESS_KEY_ID=...
+AWS_SECRET_ACCESS_KEY=...
+# Optional: AWS_ENDPOINT_URL (R2/MinIO), AWS_REGION (default us-east-1),
+#           LITEBUCKET_MODE=auto|disk|cloud|off (default auto),
+#           LITEBUCKET_ENCRYPTION_KEY, LITEBUCKET_RETAIN_HOURS (default 168 = 7d)
 ```
 
-Set `LITEBUCKET_VFS=1` and attach an S3 / Cloudflare R2 / Laravel Cloud Object Storage bucket (`FILESYSTEM_*`, `AWS_*`, or `LITEBUCKET_*` environment variables are discovered automatically — zero manual S3 credentials on Laravel Cloud).
-
-## Pair with `laravel-tenanted` (1-Line Durable Multi-Tenant SQLite)
-
-```rust,ignore
-use laravel_litebucket::prelude::*;
-use laravel_tenanted::WithTenancy;
-
-laravel::Application::configure()
-    .with_litebucket()
-    .with_tenancy_using(|t| {
-        t.litebucket() // or t.litebucket_from_env() to keep local SQLite in dev & tests
-            .subdomain("example.com");
-    })
-    .with_routing(...)
-    .run();
-```
-
-`t.litebucket()` automatically wires the `sqlx-sqlite`-compatible LiteBucket URL (`tenants/{tenant}/main`), per-tenant HKDF AES-256-GCM encryption (`tenant_key_id`), `check_exists`, `discover_tenants`, and GDPR `on_delete` shred hooks.
+`LITEBUCKET_MODE=auto` (the default) stays **off** when no bucket credentials are present (local dev/tests), and automatically selects **Cloud VFS** on ephemeral container platforms (`LARAVEL_CLOUD`, `FLY_APP_NAME`, `K_SERVICE`, `RENDER`, `RAILWAY_ENVIRONMENT`, ECS, Kubernetes, Nomad, Vercel) or **Disk WAL replication** on persistent VPS/Kamal servers. Override anytime with `LITEBUCKET_MODE=disk`, `cloud`, or `off`.
 
 ## Ruby on Rails 8+ (`bundle add litebucket`)
 
-Prebuilt native `liblitebucket.so` / `.dylib` binaries (~1.7 MB, thin LTO) ship inside platform gems on RubyGems.org — no Rust toolchain, no custom Dockerfile, no sidecar:
+Prebuilt native `liblitebucket.so` / `.dylib` binaries (~1.7 MB, thin LTO) ship inside platform gems on RubyGems.org — no Rust toolchain, no custom Dockerfile, no Litestream binary.
 
-```bash
-bundle add litebucket
+### Persistent VPS / Kamal (Zero-Script WAL Replication)
+
+Keep stock local NVMe SQLite in `web` and `job` (`require: false`) and run the built-in `bundle exec litebucket-replicate` executable as a Kamal role:
+
+```ruby
+# Gemfile
+gem "litebucket", "~> 0.2.11", require: false
 ```
+
+```yaml
+# config/deploy.yml
+servers:
+  web:
+    - 192.168.0.1
+  replicator:
+    hosts:
+      - 192.168.0.1
+    cmd: bundle exec litebucket-replicate
+```
+
+`bundle exec litebucket-replicate` automatically discovers `/rails/storage/production.sqlite3` + dynamic `/rails/storage/tenants/*.sqlite3` (zero reboot on new tenants), coordinates zero-overlap Kamal rolling deploys via `/rails/storage/litebucket.lock` (`flock` + `O_NOFOLLOW`), streams O(delta) WAL frames every 1 s with `If-None-Match: *` split-brain fencing, rolls up immutable 5-minute L1 and 1-hour L2 PITR frames (7-day retention), and guarantees RPO = 0 on `SIGTERM`.
+
+### Ephemeral Cloud Containers (Zero-Disk VFS Mode)
 
 ```yaml
 # config/database.yml
@@ -70,9 +74,40 @@ mount LiteBucket::MetricsEndpoint => "/metrics"
 get "/ready" => ->(_env) { LiteBucket.draining? ? [503, {}, ["draining"]] : [200, {}, ["ok"]] }
 ```
 
+## 1-Line `laravel-rust` Quick Start
+
+```rust,ignore
+use laravel_litebucket::prelude::*;
+
+laravel::Application::configure()
+    .with_litebucket()
+    .with_routing(...)
+    .run();
+```
+
+On ephemeral clouds (Laravel Cloud, Fly, Cloud Run, K8s) with a bucket attached, `.with_litebucket()` activates the in-process Cloud VFS automatically. On a persistent VPS with bucket credentials, it keeps local WAL SQLite and runs an in-process background `WalReplicatorPool` with `flock` + `SIGTERM` zero-RPO drain.
+
+## Pair with `laravel-tenanted` (1-Line Durable Multi-Tenant SQLite)
+
+```rust,ignore
+use laravel_litebucket::prelude::*;
+use laravel_tenanted::WithTenancy;
+
+laravel::Application::configure()
+    .with_litebucket()
+    .with_tenancy_using(|t| {
+        t.litebucket() // or t.litebucket_from_env() to keep local SQLite in dev & tests
+            .subdomain("example.com");
+    })
+    .with_routing(...)
+    .run();
+```
+
+`t.litebucket()` wires the `sqlx-sqlite`-compatible LiteBucket URL (`tenants/{tenant}/main`), per-tenant HKDF AES-256-GCM encryption (`tenant_key_id`), `check_exists`, `discover_tenants`, and GDPR `on_delete` shred hooks.
+
 ## Standalone CLI (`litebucket`)
 
-Install prebuilt binaries (Linux x86_64/ARM64 & macOS) in ~2 seconds:
+Install prebuilt binaries (Linux `x86_64`/`aarch64` & macOS `arm64`/`x86_64`) in ~2 seconds:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/cole-robertson/litebucket/main/scripts/install.sh | sh
@@ -80,24 +115,35 @@ curl -fsSL https://raw.githubusercontent.com/cole-robertson/litebucket/main/scri
 
 Or build from source: `cargo install litebucket`.
 
-For stock local-NVMe SQLite deployments (VPS / Kamal / Docker) with zero VFS in the hot path, `litebucket replicate` replaces Litestream in one static binary — auto-restoring on empty disk, holding a persistent SQLite read-mark, tail-seeking O(delta) WAL frames, running lossless controlled TRUNCATE checkpoints + periodic S3 compaction/PITR GC, supervising your app (`--exec` / `-- <cmd...>`), and draining final WAL frames on `SIGTERM` (RPO = 0):
-
 ```bash
-litebucket replicate --db /data/app.sqlite3 --prefix prod/app -- ./your-app
-# Or replicate an entire multi-tenant directory in parallel (up to 8 workers, HKDF keys):
-litebucket replicate --tenants-dir /data/tenants --prefix-root tenants --per-tenant-key -- ./your-app
+# Auto-discover storage/production.sqlite3 + storage/tenants/*.sqlite3 and replicate (1s, 7d PITR)
+litebucket replicate /rails/storage
+
+# Supervise an app process with zero-RPO SIGTERM drain
+litebucket replicate /data -- ./your-app
+
+# Auto-detect Disk vs Cloud mode and run your app
+litebucket run -- ./your-app
+
+# Operations: verify bucket CAS, inspect, time-travel SQL, restore, zero-copy clone
+litebucket doctor
+litebucket inspect --prefix litebucket/production
+litebucket sql --prefix litebucket/production --at=-10m "SELECT COUNT(*) FROM users"
+litebucket pull --prefix litebucket/production --at=-1h -o restored.sqlite3
 ```
 
-## Horizontal Scaling & Deployment Safety
+## Security, Horizontal Scaling & Correctness
 
-- **Zero overhead on single-replica setups:** write forwarding, cold-tenant probing, and `_lb_txid` read-your-writes cookies stay completely inert when `LITEBUCKET_ADVERTISE_ADDR` is unset.
-- **Multi-replica write forwarding + signed `_lb_txid` read-your-writes:** set `LITEBUCKET_ADVERTISE_ADDR` on each replica and `WriteForwardingMiddleware` runs reads locally at L1 RAM speed (~1 µs), forwards mutations to the active lease holder over HTTP/2 keep-alive, probes cold multi-tenant owners via a 3 s RAM cache, stamps HMAC-signed `_lb_txid` cookies so follow-up reads on *any* replica see fresh writes without sticky sessions, and fails over with zero 502s if a primary pod is `SIGKILL`ed.
-- **Parallel `SIGTERM` drain + `is_draining()` write barrier:** drains up to 16 open tenant databases + leases in parallel over HTTP/2 and promotes late in-flight batched commits to synchronous flushes.
-- **Deterministic Simulation & Mutation Testing:** verified in CI across 300 6-world DST seeds and 13/13 fault-injection mutants, plus live 2-process RustFS multi-replica E2E tests.
+- **Defense-in-Depth Security (`v0.2.17+`):**
+  - Per-page AES-256-GCM with CSPRNG 96-bit nonces and **LTX2 AAD** binding `(min_txid, max_txid, pgno, page_size, is_snapshot)`.
+  - Per-tenant RFC 5869 HKDF-SHA256 key derivation (`tenant_key_id`), `pass:` stretched with **600,000 PBKDF2-HMAC-SHA256** iterations, encrypted `/tmp` dirty-page spill files (`0600` + `O_NOFOLLOW`), encryption-downgrade rejection, and zeroized secret buffers.
+  - HMAC-SHA256 write-forwarding loop tokens & `_lb_txid` read-your-writes cookies, strict SSRF peer validation (`LITEBUCKET_ALLOWED_PEERS`, blocking metadata IPs / IPv4-mapped IPv6 / userinfo / path injection), and symlink-safe tenant discovery & `VolumeLock` (`0600` + `O_NOFOLLOW`).
+- **Multi-Replica Write Forwarding & Read-Your-Writes:** set `LITEBUCKET_ADVERTISE_ADDR` and `WriteForwardingMiddleware` serves reads locally at L1 RAM speed (~1 µs), forwards writes to the active lease holder over HTTP/2 keep-alive, stamps HMAC-signed `_lb_txid` cookies so follow-up reads on *any* replica see fresh writes without sticky sessions, and fails over with zero 502s on leader `SIGKILL`. Completely inert when `LITEBUCKET_ADVERTISE_ADDR` is unset.
+- **Deterministic Simulation & Mutation Testing:** verified in CI across **306** 6-world DST seeds, **13/13** fault-injection mutants, live 2-process RustFS multi-replica E2E tests, and live RustFS WAL-replication & RPO=0 `SIGTERM` drain proofs.
 
 ## Agent Skill & LLM Docs
 
-`laravel-litebucket` bundles version-matched Markdown documentation directly inside the crate (`docs/llms.txt` + `docs/guide.md`, matching `laravel-rust`) and ships an installable coding-agent skill:
+`laravel-litebucket` bundles version-matched Markdown documentation directly inside the crate (`docs/llms.txt` + `docs/guide.md`) and ships an installable coding-agent skill:
 
 ```sh
 npx skills@latest add cole-robertson/litebucket --skill laravel-litebucket
@@ -107,22 +153,23 @@ npx skills@latest add cole-robertson/litebucket --skill laravel-litebucket
 
 | Capability | LiteBucket | Litestream | LiteFS | Turso / libSQL |
 | --- | --- | --- | --- | --- |
-| Zero sidecar / zero proxy | **Yes (in-process VFS)** | No (Go daemon) | No (FUSE + Consul) | Managed server |
-| Works on unprivileged ephemeral containers (Laravel Cloud, Fly, Cloud Run) | **Yes** | Full restore on cold boot | No (`CAP_SYS_ADMIN`) | Yes |
+| Zero sidecar / zero proxy | **Yes (in-process VFS or gem CLI)** | No (Go daemon) | No (FUSE + Consul) | Managed server |
+| Persistent VPS **and** unprivileged ephemeral clouds | **Yes (`LITEBUCKET_MODE=auto`)** | Full restore on cold boot | No (`CAP_SYS_ADMIN`) | Yes |
 | Cold boot on small / multi-GB DB | **1–2 RTTs (inline chunk + lazy 4 KB Range GETs)** | Downloads entire DB | Replicates stream | Remote RTT / sync |
 | Multi-node split-brain fencing | **S3 `If-None-Match: *` (412 CAS)** | None | Consul lease | Server primary |
-| Client-side per-page AES-256-GCM + per-tenant HKDF | **Built-in** | No | No | Vendor-managed |
+| Client-side per-page AES-256-GCM + per-tenant HKDF | **Built-in (LTX2 AAD)** | No | No | Vendor-managed |
+| Dynamic multi-tenant directory discovery | **Built-in (zero restart)** | Config reload / 0.5 watch | Single dir | Separate DBs |
 | Storage cost | **Your own S3/R2 bucket ($0.015/GB, $0 egress on R2)** | Your bucket | Local volume | Per-row billing |
 
 ## Crates & Packages
 
 | Package | Version | Description |
 | --- | --- | --- |
-| [`laravel-litebucket`](https://crates.io/crates/laravel-litebucket) | `0.2.11` | 1-line `.with_litebucket()` & `t.litebucket()`, Laravel Cloud R2 auto-discovery, `WriteForwardingMiddleware` with signed `_lb_txid` RYW, Prometheus `/metrics`, 12 `sqlite:*` Artisan commands, and bundled agent docs |
-| [`litebucket` (RubyGem)](https://rubygems.org/gems/litebucket) | `0.2.3` | Zero-sidecar Rails 8+ Railtie, Puma plugin, prebuilt native `.so`/`.dylib` across 4 platforms, `WriteForwardingMiddleware`, `DurableCommits`, `MetricsEndpoint`, and Rake tasks |
-| [`litebucket` (CLI)](https://crates.io/crates/litebucket) | `0.1.4` | Standalone ops CLI (`doctor`, `push`, `pull`, `inspect`, `history`, `sql --at=-10m`, `restore`, `rekey`, `clone`, `shred`) |
-| [`litebucket-vfs`](https://crates.io/crates/litebucket-vfs) | `0.1.10` | Pure-Rust SQLite VFS with 1-RTT inline boot, lazy 4 KB Range GETs, AES-256-GCM per-page encryption, S3 CAS fencing, self-verifying L2 NVMe cache, parallel `SIGTERM` drain, and PITR |
-| [`litebucket-cas`](https://crates.io/crates/litebucket-cas) | `0.1.4` | Pure-Rust HTTP/2 AWS SigV4 S3/R2 client with `If-None-Match` / `If-Match` CAS and fenced leases |
+| [`laravel-litebucket`](https://crates.io/crates/laravel-litebucket) | `0.2.20` | 1-line `.with_litebucket()` (auto Disk/Cloud mode) & `t.litebucket()`, Laravel Cloud R2 auto-discovery, `WriteForwardingMiddleware` with HMAC `_lb_txid` RYW, Prometheus `/metrics`, 11 `sqlite:*` Artisan commands, and bundled agent docs |
+| [`litebucket` (RubyGem)](https://rubygems.org/gems/litebucket) | `0.2.11` | Prebuilt native `.so`/`.dylib` across 4 platforms, built-in `bundle exec litebucket-replicate` for VPS/Kamal, Rails 8+ Railtie, Puma plugin, `WriteForwardingMiddleware`, `DurableCommits`, `MetricsEndpoint`, and Rake tasks |
+| [`litebucket` (CLI)](https://crates.io/crates/litebucket) | `0.1.13` | Standalone ops & replication CLI (`replicate`, `run`, `init`, `doctor`, `push`, `pull`, `inspect`, `history`, `sql --at=-10m`, `restore`, `rekey`, `clone`, `shred`) |
+| [`litebucket-vfs`](https://crates.io/crates/litebucket-vfs) | `0.1.19` | Pure-Rust SQLite VFS + Disk `WalReplicatorPool` with 1-RTT inline boot, lazy 4 KB Range GETs, LTX2 AES-256-GCM encryption, S3 CAS fencing, wall-clock 5m/1h PITR rollups, self-verifying L2 NVMe cache, and zero-RPO `SIGTERM` drain |
+| [`litebucket-cas`](https://crates.io/crates/litebucket-cas) | `0.1.7` | Pure-Rust HTTP/2 AWS SigV4 S3/R2 client with 3-env AWS defaults, `If-None-Match` / `If-Match` CAS, fenced leases, SSRF protection, and secret zeroization |
 | [`litebucket-handoff`](https://crates.io/crates/litebucket-handoff) | `0.1.2` | Primary/standby handoff controller for rolling container deploys |
 
 ## License

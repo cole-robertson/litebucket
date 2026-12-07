@@ -17,8 +17,9 @@ import { createHighlighter } from 'shiki';
 const here = dirname(fileURLToPath(import.meta.url));
 
 const SITE = 'https://litebucket.dev';
-const VERSION = '0.2.19'; // laravel-litebucket
-const CLI_VERSION = '0.1.12'; // litebucket
+const VERSION = '0.2.20'; // laravel-litebucket
+const CLI_VERSION = '0.1.13'; // litebucket
+const GEM_VERSION = '0.2.11'; // litebucket RubyGem
 const LINKS = {
   demo: 'https://demo.litebucket.dev',
   github: 'https://github.com/cole-robertson/litebucket',
@@ -111,12 +112,17 @@ laravel::Application::configure()
     .run()`;
 
 const SNIP_ENV_QUICK = `
-# Make LiteBucket the process-default SQLite VFS
-LITEBUCKET_VFS=1
-LITEBUCKET_PREFIX=prod/main
+# 3 required env vars for AWS S3 (add AWS_ENDPOINT_URL for Cloudflare R2 / MinIO;
+# on Laravel Cloud, attach an Object Storage bucket and set 0 S3 env vars)
+LITEBUCKET_BUCKET=my-app-sqlite
+AWS_ACCESS_KEY_ID=<ACCESS_KEY_ID>
+AWS_SECRET_ACCESS_KEY=<SECRET_ACCESS_KEY>
 
-# Bucket credentials are discovered automatically from
-# LITEBUCKET_*, S3_*, FILESYSTEM_* (Laravel Cloud) or AWS_* variables.`;
+# LITEBUCKET_MODE defaults to "auto":
+#   - No bucket env vars          -> off (plain local SQLite in dev/tests)
+#   - Ephemeral cloud (Laravel Cloud, Fly, Cloud Run, K8s) -> Cloud VFS
+#   - Persistent VPS / Kamal      -> Disk WAL replication
+# Override anytime with LITEBUCKET_MODE=cloud | disk | off.`;
 
 const SNIP_TENANCY = `
 use laravel_litebucket::prelude::*;
@@ -183,25 +189,25 @@ ${code(SNIP_MAIN, 'rust', 'src/main.rs')}
 <p><code>.with_litebucket()</code> registers a service provider that:</p>
 <ul>
   <li>Always registers <code>litebucket</code> as a named SQLite VFS, so explicit <code>?vfs=litebucket</code> URLs work next to a central Postgres or local database.</li>
-  <li>With <code>LITEBUCKET_VFS=1</code>, also makes it the <strong>process-default</strong> SQLite VFS, so <code>laravel::db::query!</code>, transactions and migrations run against the bucket. If no default connection is configured, it adds one.</li>
+  <li>Uses <strong><code>LITEBUCKET_MODE=auto</code></strong> (default): when no bucket credentials exist (dev/tests), it leaves local SQLite untouched with production pragmas. On ephemeral clouds (Laravel Cloud, Fly, Cloud Run, Render, Railway, ECS, K8s) it automatically enables the in-process <strong>Cloud VFS</strong> as process-default. On persistent VPS/Kamal hosts it keeps local NVMe WAL SQLite and runs an in-process background <code>WalReplicatorPool</code>. Override anytime with <code>LITEBUCKET_MODE=cloud|disk|off</code>.</li>
   <li>Registers the <a href="#artisan">11 <code>sqlite:*</code> Artisan commands</a>.</li>
-  <li>Installs a <code>SIGTERM</code> hook that flushes every open database and releases its write lease before the container exits.</li>
+  <li>Installs a <code>SIGTERM</code> hook that drains staged commits / final WAL frames (RPO = 0) and releases write leases before the container exits.</li>
   <li>Prepends <a href="#write-forwarding"><code>WriteForwardingMiddleware</code></a> when <code>LITEBUCKET_ADVERTISE_ADDR</code> is set.</li>
 </ul>
-<p>Without <code>LITEBUCKET_VFS</code>, local SQLite connections get production pragmas instead (WAL, <code>synchronous = NORMAL</code>, <code>busy_timeout = 5000</code>, <code>foreign_keys = ON</code>). Postgres and MySQL connections are never touched.</p>
+<p>Postgres and MySQL connections are never touched.</p>
 
 ${h3('customize', 'Customize fluently')}
 <p>Prefer code over env vars? <code>.with_litebucket_using</code> hands you a <code>LiteBucketBuilder</code>. It starts from the environment, so anything you don't set keeps its env value or default.</p>
 ${code(SNIP_USING, 'rust', 'src/main.rs')}
 ${table(['Builder method', 'Default', 'What it controls'], [
-  ['<code>mode(StorageMode)</code>', '<code>Auto</code>', '<code>Auto</code> (ephemeral cloud → Cloud VFS, persistent VPS → in-process Disk WAL replicator), <code>Disk</code>, or <code>Cloud</code>. Env: <code>LITEBUCKET_MODE</code>.'],
+  ['<code>mode(StorageMode)</code>', '<code>Auto</code>', '<code>Auto</code> (ephemeral cloud → Cloud VFS, persistent VPS → Disk WAL replicator, no bucket → off), <code>Disk</code>, <code>Cloud</code>, or <code>Off</code>. Env: <code>LITEBUCKET_MODE</code>.'],
   ['<code>sync_mode(SyncMode)</code>', '<code>Batched</code>', '<a href="#writes">Batched or Strict</a> commits. Env: <code>LITEBUCKET_SYNC_MODE</code>.'],
   ['<code>write_lease(bool)</code>', '<code>true</code>', 'Fenced single-writer lease in <code>write_lock.json</code>. Env: <code>LITEBUCKET_WRITE_LEASE</code>.'],
   ['<code>disk_cache_mb(usize)</code>', '<code>64</code>', 'L2 NVMe page cache budget; <code>0</code> disables. Env: <code>LITEBUCKET_DISK_CACHE_MB</code>.'],
   ['<code>refresh_interval_ms(u64)</code>', '<code>500</code>', 'Background catch-up interval for readers. Env: <code>LITEBUCKET_REFRESH_MS</code>.'],
   ['<code>compact_every(u64)</code>', '<code>16</code>', 'Auto-compact into snapshot chunks every N transactions; <code>0</code> disables. Env: <code>LITEBUCKET_COMPACT_EVERY</code>.'],
   ['<code>shared_pool(bool)</code>', '<code>true</code>', 'Share L1/L2 caches across pooled connections in one process.'],
-  ['<code>default_vfs(bool)</code>', 'env', 'Force the process-default VFS on or off, ignoring <code>LITEBUCKET_VFS</code>.'],
+  ['<code>default_vfs(bool)</code>', 'auto', 'Force the process-default VFS on or off, overriding <code>StorageMode</code>.'],
   ['<code>write_forwarding(bool)</code>', 'env', 'Force write forwarding on or off. On by default when <code>LITEBUCKET_ADVERTISE_ADDR</code> is set.'],
   ['<code>write_forwarding_prefix(..)</code>', '<code>LITEBUCKET_PREFIX</code>', 'Scope write forwarding to one database prefix.'],
   ['<code>without_shutdown_flush()</code>', 'flush on', 'Skip the <code>SIGTERM</code> flush listener.'],
@@ -221,23 +227,22 @@ ${table(['Setting', 'Looked up in order', 'Fallback'], [
 <p>Then prove your bucket supports everything LiteBucket relies on: create-only writes, compare-and-swap, and range reads.</p>
 ${code(`cargo run -- sqlite:doctor`, 'bash')}
 
-${h3('laravel-cloud', 'Laravel Cloud auto-setup (zero Postgres, zero disk)')}
-<p>Deploying on <strong>Laravel Cloud</strong> takes two variables and zero manual S3 credentials:</p>
+${h3('laravel-cloud', 'Laravel Cloud auto-setup (zero Postgres, zero disk, zero mode flags)')}
+<p>Deploying on <strong>Laravel Cloud</strong> takes <strong>zero</strong> manual S3 credentials and <strong>zero</strong> mode flags:</p>
 <ol>
-  <li><strong>Attach a Laravel Cloud Object Storage (R2) bucket</strong> to your environment. Laravel Cloud injects <code>FILESYSTEM_ENDPOINT</code>, <code>FILESYSTEM_BUCKET</code>, <code>FILESYSTEM_ACCESS_KEY_ID</code>, <code>FILESYSTEM_SECRET_ACCESS_KEY</code> and <code>FILESYSTEM_REGION</code> automatically — LiteBucket discovers all of them with zero renaming.</li>
-  <li><strong>Set two environment variables:</strong>
-${code(`LITEBUCKET_VFS=1
-LITEBUCKET_ENCRYPTION_KEY=pass:your-strong-secret-passphrase`, 'dotenv', 'Laravel Cloud Environment')}
+  <li><strong>Attach a Laravel Cloud Object Storage (R2) bucket</strong> to your environment. Laravel Cloud injects <code>LARAVEL_CLOUD=1</code> plus <code>FILESYSTEM_*</code> credentials automatically — <code>StorageMode::Auto</code> discovers them and activates Cloud VFS with zero renaming.</li>
+  <li><strong>Optionally add client-side encryption:</strong>
+${code(`LITEBUCKET_ENCRYPTION_KEY=hex:<64-char-random-hex>`, 'dotenv', 'Laravel Cloud Environment')}
   </li>
   <li><strong>Wire hybrid strict-central + batched-tenant storage</strong> so local dev and <code>cargo test</code> stay on plain local SQLite while Laravel Cloud runs 100% durable on R2:
 ${code(`// src/config/database.rs — strict zero-RPO commits for central users & orgs
-let central_url = if env.get::<String>("LITEBUCKET_VFS").as_deref() == Ok("1") {
+let central_url = if laravel_litebucket::is_cloud_mode() {
     laravel_litebucket::database_url_strict("central/main")
 } else {
     "sqlite://storage/database/central.sqlite3?mode=rwc".to_owned()
 };
 
-// src/app.rs — 1-line R2 tenant DBs when LITEBUCKET_VFS=1, local SQLite in dev/tests
+// src/app.rs — 1-line R2 tenant DBs on cloud, local SQLite in dev/tests
 laravel::Application::configure()
     .with_litebucket()
     .with_tenancy_using(|t| {
@@ -251,6 +256,7 @@ laravel::Application::configure()
 
 ${h3('url-helpers', 'URL &amp; runtime helpers')}
 ${table(['Helper', 'What it returns / does'], [
+  ['<code>is_cloud_mode()</code> / <code>is_enabled()</code>', 'True when LiteBucket is active in Cloud VFS mode (or in either Disk/Cloud mode) with bucket credentials present.'],
   ['<code>database_url("app/main")</code>', 'Builds a <code>sqlx-sqlite</code>-compatible LiteBucket URL using your configured defaults.'],
   ['<code>database_url_strict("central/main")</code>', 'Same, pinned to <code>sync=strict</code> so every commit is durable in the bucket before returning (ideal for auth/billing/central DBs).'],
   ['<code>tenanted_database_url("tenants/{tenant}/main")</code>', 'Per-tenant URL template with explicit prefix, write lease and <code>tenant_key_id={tenant}</code> (wired automatically by <code>t.litebucket()</code>).'],
@@ -408,7 +414,7 @@ ${code(SNIP_TENANCY, 'rust', 'src/main.rs')}
 ${table(['Method', 'Prefix', 'When to use'], [
   ['<code>t.litebucket()</code>', '<code>tenants/{tenant}/main</code>', 'Default production multi-tenancy on S3 / R2.'],
   ['<code>t.litebucket_prefix("orgs")</code>', '<code>orgs/{tenant}/main</code>', 'Custom root prefix inside your bucket.'],
-  ['<code>t.litebucket_from_env()</code>', '<code>tenants/{tenant}/main</code>', 'Activates LiteBucket when <code>LITEBUCKET_VFS=1</code>; falls back to local SQLite in dev &amp; tests.'],
+  ['<code>t.litebucket_from_env()</code>', '<code>tenants/{tenant}/main</code>', 'Activates Cloud VFS automatically when <code>is_cloud_mode()</code> is true; falls back to local SQLite in dev, tests, and Disk mode.'],
   ['<code>tenanted_database_url(…)</code> + <code>s3_*</code> hooks', 'Any template', 'Low-level building blocks if you need custom hook composition.'],
 ])}
 <p>For tenant <code>acme</code>, the template renders to:</p>
@@ -447,9 +453,9 @@ section('encryption', 'Encryption', 'Encryption &amp; security', 'The bucket nev
     <div class="env-ct">ciphertext<small>4,096 B · one SQLite page</small></div>
     <div class="env-tag">tag<small>16 B · GCM</small></div>
   </div>
-  <div class="env-aad">AAD binds <span>txid</span><span>pgno</span><span>page_size</span><span>is_snapshot</span></div>
+  <div class="env-aad">LTX2 AAD binds <span>min_txid</span><span>max_txid</span><span>pgno</span><span>page_size</span><span>is_snapshot</span></div>
 </div>
-<p>Each page becomes <code>nonce ‖ ciphertext ‖ tag</code>, 4,124 bytes for a 4 KB page. The associated data binds the page to its transaction, page number, size and snapshot flag, so a page copied to another slot or replayed into another transaction fails authentication. Every encryption draws a fresh 96-bit nonce from the OS CSPRNG, so nonces are never reused across retries, clones or re-chunking.</p>
+<p>Each page becomes <code>nonce ‖ ciphertext ‖ tag</code>, 4,124 bytes for a 4 KB page. The <strong>LTX2 associated data</strong> binds every page to its transaction range, page number, page size, and snapshot flag, so a page copied to another slot or replayed into another transaction fails authentication. Plaintext downgrade frames are rejected whenever an encryption key is configured. Every encryption draws a fresh 96-bit nonce from the OS CSPRNG, dirty-page spill files in <code>/tmp</code> are encrypted with AES-256-GCM (<code>0600</code> + <code>O_NOFOLLOW</code>), and secret key buffers are zeroized on drop.</p>
 <p>Because encryption is per page, lazy Range GETs still fetch and decrypt single pages. You keep cold-boot speed and the object store only ever holds ciphertext.</p>
 
 ${h3('keys', 'Keys')}
@@ -460,7 +466,7 @@ LITEBUCKET_ENCRYPTION_KEY=hex:<64 hex characters>`, 'dotenv', '.env')}
 ${table(['Format', 'Example', 'Notes'], [
   ['64-character hex', '<code>hex:9f3c…</code>, <code>0x9f3c…</code> or bare', 'Recommended.'],
   ['32-byte base64', '<code>base64:n8x…=</code> or bare', 'Standard or URL-safe alphabet.'],
-  ['Passphrase', '<code>pass:correct horse battery staple</code>', 'Stretched with PBKDF2-HMAC-SHA256, 100,000 iterations. Fine for development; use a random key in production.'],
+  ['Passphrase', '<code>pass:correct horse battery staple</code>', 'Stretched with PBKDF2-HMAC-SHA256, <strong>600,000 iterations</strong>. Fine for development; use a random key in production.'],
 ])}
 
 ${h3('key-rotation', 'Zero-downtime key rotation')}
@@ -489,7 +495,7 @@ litebucket restore --prefix prod/main --at 2026-12-04T09:30:00Z
 # Or take a copy to inspect locally
 litebucket pull --prefix prod/main --at=-1h -o before-incident.sqlite3`, 'bash')}
 <p>Restore never rewrites history. It reads the database as it was and commits that state as the next transaction, <code>head + 1</code>. Everything after it is still in the bucket, so a restore can itself be undone. <code>sqlite:restore</code> is the Artisan equivalent.</p>
-<p>By default, 32 transactions are retained behind the latest snapshot. For a time-based window, set <code>LITEBUCKET_RETAIN_HOURS</code> (for example <code>168</code> for a week).</p>
+<p>In <strong>Disk WAL replication</strong>, 7 days of wall-clock PITR history are retained by default (<code>LITEBUCKET_RETAIN_HOURS=168</code>): L0 frames roll up into immutable <strong>5-minute L1</strong> and <strong>1-hour L2</strong> frames via <code>If-None-Match: *</code> with O(log N) retention GC. In <strong>Cloud VFS</strong> mode, 32 transactions are kept by default (set <code>LITEBUCKET_RETAIN_HOURS</code> for a time-based window).</p>
 
 ${h3('cloning', 'Zero-copy clones')}
 ${code(`
@@ -567,39 +573,52 @@ section('deploy', 'Deployment', 'Deployment', 'Deploy anywhere you can <em>attac
   `
 ${h3('laravel-cloud', 'Laravel Cloud')}
 <ol class="steps">
-  <li><strong>Attach an Object Storage bucket</strong> to your environment. Laravel Cloud injects its credentials and LiteBucket discovers them, no <code>S3_*</code> variables needed.</li>
-  <li><strong>Set <code>LITEBUCKET_VFS=1</code>.</strong> Optionally add <code>LITEBUCKET_PREFIX=prod/main</code> and an <code>LITEBUCKET_ENCRYPTION_KEY</code>.</li>
+  <li><strong>Attach an Object Storage bucket</strong> to your environment. Laravel Cloud injects <code>LARAVEL_CLOUD=1</code> and its <code>FILESYSTEM_*</code> credentials automatically — <strong>0</strong> manual S3 or mode variables needed.</li>
+  <li><strong>Optionally add</strong> <code>LITEBUCKET_PREFIX=prod/main</code> and <code>LITEBUCKET_ENCRYPTION_KEY</code>.</li>
   <li><strong>Deploy.</strong> On hibernation, stop or redeploy, <code>SIGTERM</code> drains staged commits and releases the lease. The next container cold-boots straight from the bucket. No Postgres.</li>
 </ol>
 ${callout('Good to know', '<p>Laravel Cloud containers run on <code>aarch64</code> and route traffic over IPv6, so bind to <code>[::]:$PORT</code>. Start with one replica. To scale out, give each replica a <code>LITEBUCKET_ADVERTISE_ADDR</code> (see <a href="#write-forwarding">write forwarding</a>).</p>')}
 
-${h3('r2-s3', 'Cloudflare R2 and AWS S3')}
+${h3('r2-s3', 'AWS S3 and Cloudflare R2 (3 Env Vars)')}
 ${tabs([
-  { label: 'Cloudflare R2', lang: 'dotenv', file: '.env', code: `
-LITEBUCKET_VFS=1
-LITEBUCKET_PREFIX=prod/main
-LITEBUCKET_ENDPOINT=https://<ACCOUNT_ID>.r2.cloudflarestorage.com
+  { label: 'AWS S3 (3 vars)', lang: 'dotenv', file: '.env', code: `
 LITEBUCKET_BUCKET=my-app
-LITEBUCKET_ACCESS_KEY_ID=<R2_ACCESS_KEY_ID>
-LITEBUCKET_SECRET_ACCESS_KEY=<R2_SECRET_ACCESS_KEY>
-# Region defaults to "auto" for R2` },
-  { label: 'AWS S3', lang: 'dotenv', file: '.env', code: `
-LITEBUCKET_VFS=1
-LITEBUCKET_PREFIX=prod/main
-AWS_ENDPOINT=https://s3.us-east-1.amazonaws.com
-AWS_BUCKET=my-app
-AWS_DEFAULT_REGION=us-east-1
 AWS_ACCESS_KEY_ID=<ACCESS_KEY_ID>
 AWS_SECRET_ACCESS_KEY=<SECRET_ACCESS_KEY>
-# Virtual-hosted style is used automatically for *.amazonaws.com` },
+# Endpoint defaults to https://s3.us-east-1.amazonaws.com (override with AWS_REGION).
+# Virtual-hosted style is used automatically for *.amazonaws.com.` },
+  { label: 'Cloudflare R2 (4 vars)', lang: 'dotenv', file: '.env', code: `
+LITEBUCKET_BUCKET=my-app
+AWS_ENDPOINT_URL=https://<ACCOUNT_ID>.r2.cloudflarestorage.com
+AWS_ACCESS_KEY_ID=<R2_ACCESS_KEY_ID>
+AWS_SECRET_ACCESS_KEY=<R2_SECRET_ACCESS_KEY>
+# Region defaults to "auto" for R2; path-style enabled automatically.` },
 ])}
 
-${h3('rails-ruby', 'Ruby on Rails (<code>litebucket</code> gem)')}
-<p>LiteBucket is published on <a href="${LINKS.rubygems}" rel="noopener">RubyGems.org</a> as a zero-sidecar Ruby gem + Rails 8+ Railtie with prebuilt native binaries (<code>liblitebucket.so</code> / <code>.dylib</code>, thin LTO, ~1.7 MB) for <code>aarch64-linux</code>, <code>x86_64-linux</code>, <code>arm64-darwin</code> and <code>x86_64-darwin</code>. Just <code>bundle add litebucket</code> — no Rust toolchain, no sidecars, no custom Dockerfile. The Railtie registers the VFS in <code>before_configuration</code>, auto-wires <code>WriteForwardingMiddleware</code> (with signed <code>_lb_txid</code> RYW and cold-tenant probing) when <code>LITEBUCKET_ADVERTISE_ADDR</code> is set, and ships built-in <code>rails litebucket:{doctor,status,verify,compact,flush,shred}</code> tasks:</p>
-${code(`# Install precompiled native gem straight from RubyGems.org
-bundle add litebucket
+${h3('rails-ruby', 'Ruby on Rails (<code>litebucket</code> gem v' + GEM_VERSION + ')')}
+<p>LiteBucket is published on <a href="${LINKS.rubygems}" rel="noopener">RubyGems.org</a> with prebuilt native binaries (<code>liblitebucket.so</code> / <code>.dylib</code>, ~1.7 MB) for <code>aarch64-linux</code>, <code>x86_64-linux</code>, <code>arm64-darwin</code> and <code>x86_64-darwin</code> — no Rust toolchain, no Dockerfile edits, and no external Litestream binary.</p>
+<p><strong>Persistent VPS / Kamal (recommended):</strong> keep local NVMe SQLite in <code>web</code> and <code>job</code> (<code>require: false</code>) and run the built-in <code>bundle exec litebucket-replicate</code> role — auto-discovers <code>production.sqlite3</code> + dynamic <code>tenants/*.sqlite3</code>, coordinates rolling deploys via <code>flock</code>, and drains with RPO = 0 on <code>SIGTERM</code>:</p>
+${code(`# Gemfile
+gem "litebucket", "~> ${GEM_VERSION}", require: false
 
-# config/database.yml (1 line — works with Rails 8 Solid Queue / Cable too)
+# config/deploy.yml
+servers:
+  web:
+    - 192.168.0.1
+  replicator:
+    hosts:
+      - 192.168.0.1
+    cmd: bundle exec litebucket-replicate
+    env:
+      secret:
+        - LITEBUCKET_BUCKET
+        - AWS_ACCESS_KEY_ID
+        - AWS_SECRET_ACCESS_KEY`, 'yaml', 'Kamal VPS (0 scripts, 3 secrets)')}
+<p><strong>Ephemeral cloud containers (zero disk):</strong> let the Rails Railtie mount the in-process Cloud VFS directly:</p>
+${code(`# Gemfile
+gem "litebucket", "~> ${GEM_VERSION}"
+
+# config/database.yml (works with Rails 8 Solid Queue / Cable too)
 production:
   primary:
     <<: *default
@@ -611,29 +630,30 @@ production:
 # config/puma.rb — automatic before_fork & parallel SIGTERM drain barrier
 plugin :litebucket
 
-# config/routes.rb — Prometheus /metrics endpoint & draining-aware readiness check
+# config/routes.rb — Prometheus /metrics & draining-aware readiness check
 mount LiteBucket::MetricsEndpoint => "/metrics"
 get "/ready" => ->(_env) { LiteBucket.draining? ? [503, {}, ["draining"]] : [200, {}, ["ok"]] }
 
 # Critical models: automatic RPO = 0 flush on commit (skips rollback)
 class Order < ApplicationRecord
   include LiteBucket::DurableCommits
-end`, 'ruby', 'Rails 8+ setup')}
+end`, 'ruby', 'Rails 8+ Cloud VFS setup')}
 
-${h3('kamal', 'Kamal or any VPS')}
-<p>On a server with a persistent disk, keep the L2 cache across restarts so a deploy starts warm:</p>
+${h3('kamal', 'Kamal or any VPS (CLI or Cloud VFS)')}
+<p>For non-Ruby apps on a VPS, supervise your process with one command (auto-discovers <code>production.sqlite3</code> + <code>tenants/</code> + <code>litebucket.lock</code>):</p>
+${code(`litebucket replicate /data -- ./your-app`, 'bash')}
+<p>Or force Cloud VFS with a persistent L2 cache across restarts:</p>
 ${code(`
 env:
   clear:
-    LITEBUCKET_VFS: 1
+    LITEBUCKET_MODE: cloud
     LITEBUCKET_PREFIX: prod/main
     LITEBUCKET_DISK_CACHE_PERSISTENT: 1
     LITEBUCKET_DISK_CACHE_DIR: /storage/litebucket-cache
   secret:
-    - LITEBUCKET_ENDPOINT
     - LITEBUCKET_BUCKET
-    - LITEBUCKET_ACCESS_KEY_ID
-    - LITEBUCKET_SECRET_ACCESS_KEY
+    - AWS_ACCESS_KEY_ID
+    - AWS_SECRET_ACCESS_KEY
     - LITEBUCKET_ENCRYPTION_KEY
 volumes:
   - /var/lib/my-app/storage:/storage`, 'yaml', 'config/deploy.yml')}
@@ -644,10 +664,10 @@ section('configuration', 'Configuration', 'Reference', 'Environment <em>variable
   'Everything has a production default. URL parameters override env vars, and env vars override builder defaults.',
   `
 ${table(['Variable', 'Default', 'Purpose'], [
-  ['<code>LITEBUCKET_VFS</code>', 'off', 'Make <code>litebucket</code> the process-default SQLite VFS.'],
+  ['<code>LITEBUCKET_MODE</code>', '<code>auto</code>', '<code>auto</code> (Cloud VFS on ephemeral clouds, Disk WAL replication on VPS, off when no bucket is set), <code>disk</code>, <code>cloud</code>, or <code>off</code>.'],
   ['<code>LITEBUCKET_PREFIX</code>', '—', 'Database prefix inside the bucket. CLI and Artisan default to <code>app/db</code>.'],
-  ['<code>LITEBUCKET_SYNC_MODE</code>', '<code>batched</code>', '<code>batched</code> or <code>strict</code>.'],
-  ['<code>LITEBUCKET_WRITE_LEASE</code>', '<code>1</code>', 'Fenced single-writer lease.'],
+  ['<code>LITEBUCKET_SYNC_MODE</code>', '<code>batched</code>', '<code>batched</code> or <code>strict</code> (Cloud VFS).'],
+  ['<code>LITEBUCKET_WRITE_LEASE</code>', '<code>1</code>', 'Fenced single-writer lease (Cloud VFS).'],
   ['<code>LITEBUCKET_FLUSH_INTERVAL_MS</code>', '<code>100</code>', 'Fallback flush timer in Batched mode.'],
   ['<code>LITEBUCKET_FLUSH_MAX_PAGES</code>', '<code>64</code>', 'Flush synchronously once this many pages are staged.'],
   ['<code>LITEBUCKET_CACHE_PAGES</code>', '<code>1024</code>', 'L1 RAM cache size in 4 KB pages.'],
@@ -658,11 +678,12 @@ ${table(['Variable', 'Default', 'Purpose'], [
   ['<code>LITEBUCKET_STANDBY_IDLE_SECS</code>', '<code>30</code>', 'Pause background standby polling after N idle seconds (<code>0</code> disables).'],
   ['<code>LITEBUCKET_COMPACT_EVERY</code>', '<code>16</code>', 'Auto-compact every N transactions.'],
   ['<code>LITEBUCKET_RETAIN_TXIDS</code>', '<code>32</code>', 'Transactions kept for PITR during GC.'],
-  ['<code>LITEBUCKET_RETAIN_HOURS</code>', 'off', 'Time-based PITR window.'],
-  ['<code>LITEBUCKET_ENCRYPTION_KEY</code>', 'off', 'AES-256-GCM key: hex, base64 or <code>pass:</code>.'],
+  ['<code>LITEBUCKET_RETAIN_HOURS</code>', '<code>168</code> (Disk) / off (VFS)', 'Wall-clock PITR retention window in hours (<code>168</code> = 7 days with 5m L1 / 1h L2 rollups).'],
+  ['<code>LITEBUCKET_ENCRYPTION_KEY</code>', 'off', 'AES-256-GCM key: 64-char hex, base64, or <code>pass:</code> (600k PBKDF2).'],
   ['<code>LITEBUCKET_PREVIOUS_ENCRYPTION_KEY</code>', '—', 'Old key, read-only fallback during rotation.'],
   ['<code>LITEBUCKET_TENANT_KEY_ID</code>', '—', 'Default tenant for CLI and Artisan key derivation.'],
-  ['<code>LITEBUCKET_ADVERTISE_ADDR</code>', '—', 'This replica\'s private URL; enables write forwarding.'],
+  ['<code>LITEBUCKET_ADVERTISE_ADDR</code>', '—', 'This replica\'s private URL; enables HMAC write forwarding &amp; RYW cookies.'],
+  ['<code>LITEBUCKET_ALLOWED_PEERS</code>', '—', 'Optional comma-separated allowlist of peer host[:port] targets for write forwarding.'],
 ])}
 <p>Bucket credentials are covered in <a href="#connect-a-bucket">Connect a bucket</a>. The full API is on <a href="${LINKS.docsrs}" rel="noopener">docs.rs</a>.</p>
 `);
@@ -841,7 +862,7 @@ ${sectionHtml}
       <li><a href="/llms-full.txt">llms-full.txt</a></li>
     </ul></div>
   </div>
-  <div class="footer-base"><span>laravel-litebucket v${VERSION} · litebucket CLI v${CLI_VERSION}</span><span>Not an official Laravel project.</span></div>
+  <div class="footer-base"><span>laravel-litebucket v${VERSION} · litebucket CLI v${CLI_VERSION} · RubyGem v${GEM_VERSION}</span><span>Not an official Laravel project.</span></div>
 </footer>
 
 <div class="search-overlay" id="search" hidden>

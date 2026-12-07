@@ -80,14 +80,20 @@ module LiteBucket
       EPHEMERAL_CLOUD_MARKERS.any? { |k| ENV[k] && !ENV[k].strip.empty? }
     end
 
-    # Unified storage mode (:disk or :cloud). Reads LITEBUCKET_MODE=auto|disk|cloud
+    # Unified storage mode (:off, :disk, or :cloud). Reads LITEBUCKET_MODE=auto|disk|cloud|off
     # (default: auto -> :cloud on ephemeral platforms, :disk on persistent servers/VPS).
     def storage_mode
       case ENV["LITEBUCKET_MODE"].to_s.strip.downcase
-      when "disk", "local", "replicate" then :disk
-      when "cloud", "vfs", "ephemeral"  then :cloud
+      when "disk", "local", "replicate"             then :disk
+      when "cloud", "vfs", "ephemeral"              then :cloud
+      when "off", "0", "false", "disabled", "none"  then :off
       else ephemeral_cloud? ? :cloud : :disk
       end
+    end
+
+    # True when running in Cloud VFS mode with bucket credentials configured.
+    def cloud_mode?
+      storage_mode == :cloud && bucket_configured?
     end
 
     # Register the `litebucket` SQLite VFS permanently for this Ruby process.
@@ -203,11 +209,11 @@ module LiteBucket
     end
 
     # 1-line `config/database.yml` helper: returns a LiteBucket cloud VFS URI whenever bucket env
-    # vars are present (unless `LITEBUCKET_MODE=disk`), or falls back to a local SQLite path
-    # during build steps (`rails assets:precompile`), local dev, or disk-backed VPS deploys.
+    # vars are present (unless `LITEBUCKET_MODE=disk` or `LITEBUCKET_MODE=off`), or falls back to
+    # a local SQLite path during build steps (`rails assets:precompile`), local dev, or disk VPS deploys.
     def database_uri_from_env(prefix = ENV.fetch("LITEBUCKET_PREFIX", "app/primary"), fallback: "storage/production.sqlite3", **opts)
       return fallback unless bucket_configured?
-      return fallback if ENV["LITEBUCKET_MODE"].to_s.strip.downcase == "disk"
+      return fallback if %w[disk local replicate off 0 false disabled none].include?(ENV["LITEBUCKET_MODE"].to_s.strip.downcase)
 
       flush_raw = ENV["LITEBUCKET_FLUSH_MS"] || ENV["LITEBUCKET_FLUSH_INTERVAL_MS"]
       merged = {

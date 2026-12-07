@@ -564,7 +564,13 @@ class LiteBucketTest < Minitest::Test
 
       ENV["LITEBUCKET_MODE"] = "cloud"
       assert_equal :cloud, LiteBucket.storage_mode
+      assert_equal true, LiteBucket.cloud_mode?
       assert_includes LiteBucket.database_uri_from_env("app/primary"), "vfs=litebucket"
+
+      ENV["LITEBUCKET_MODE"] = "off"
+      assert_equal :off, LiteBucket.storage_mode
+      assert_equal false, LiteBucket.cloud_mode?
+      assert_equal "storage/production.sqlite3", LiteBucket.database_uri_from_env("app/primary")
 
       exe = File.expand_path("../exe/litebucket-replicate", __dir__)
       assert File.executable?(exe), "exe/litebucket-replicate must be executable"

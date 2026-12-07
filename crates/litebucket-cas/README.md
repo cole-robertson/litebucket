@@ -6,10 +6,10 @@ Part of [LiteBucket](https://litebucket.dev).
 
 ## Features
 
-- Pure-Rust AWS SigV4 signing (path-style and virtual-hosted-style).
+- Pure-Rust AWS SigV4 signing (path-style and virtual-hosted-style) with secret buffer zeroization.
 - Conditional CAS PUTs (`put_if_none_match`, `put_if_match`) without unsafe auto-retries on ambiguous transport errors.
-- Automatic environment discovery across `LITEBUCKET_*`, `S3_*`, `FILESYSTEM_*` (Laravel Cloud Object Storage), and `AWS_*`.
-- Fenced distributed leases (`FencedLease` / `BlockingFencedLease`).
+- 3-env-var AWS S3 defaults (`LITEBUCKET_BUCKET`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` — endpoint defaults to `https://s3.<region>.amazonaws.com`), plus automatic discovery across `LITEBUCKET_*`, `S3_*`, `LITESTREAM_*`, Laravel Cloud `FILESYSTEM_*`, and `AWS_*`.
+- Fenced distributed leases (`FencedLease` / `BlockingFencedLease`), SSRF peer URL validation, and bounded/prefix-checked `ListObjectsV2` pagination.
 
 ## License
 

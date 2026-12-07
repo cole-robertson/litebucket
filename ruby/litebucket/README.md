@@ -10,7 +10,7 @@ AWS_ACCESS_KEY_ID=...                     # also reads LITESTREAM_ACCESS_KEY_ID
 AWS_SECRET_ACCESS_KEY=...                 # also reads LITESTREAM_SECRET_ACCESS_KEY
 ```
 
-*(Using Cloudflare R2 or MinIO? Add `AWS_ENDPOINT_URL=https://<account>.r2.cloudflarestorage.com`. Want client-side encryption? Add `LITEBUCKET_ENCRYPTION_KEY`. Retention defaults to 7 days — override with `LITEBUCKET_RETAIN_HOURS`.)*
+*(Using Cloudflare R2 or MinIO? Add `AWS_ENDPOINT_URL=https://<account>.r2.cloudflarestorage.com`. Want client-side encryption? Add `LITEBUCKET_ENCRYPTION_KEY`. Retention defaults to 7 days — override with `LITEBUCKET_RETAIN_HOURS`. Set `LITEBUCKET_MODE=off` to disable completely even when bucket env vars exist.)*
 
 ---
 
@@ -66,6 +66,6 @@ Both modes read and write the **exact same S3 LTX1 bucket format**, so you can r
 ```bash
 litebucket inspect --prefix litebucket/production
 litebucket pull    --prefix litebucket/production -o restored.sqlite3
-litebucket pull    --prefix litebucket/production --at -30m -o before-mistake.sqlite3
+litebucket pull    --prefix litebucket/production --at=-30m -o before-mistake.sqlite3
 litebucket verify  --prefix litebucket/production
 ```
