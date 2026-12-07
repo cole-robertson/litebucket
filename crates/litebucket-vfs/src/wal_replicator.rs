@@ -483,14 +483,22 @@ impl WalReplicator {
         match ckpt_res {
             Some((0, log_frames, ckpt_frames)) if log_frames == ckpt_frames => {
                 // WAL has been cleanly checkpointed and truncated to 0 bytes!
+                let lossless = log_frames <= synced_before;
                 self.last_wal_header = None;
                 self.synced_wal_frames = 0;
                 self.running_wal_cksum = (0, 0);
-                self.last_main_mtime_and_len = file_stamp(&self.db_path);
                 self.checkpoint_count += 1;
-                // Only mark `cleanly_truncated = true` when SQLite confirms NO concurrent frame
-                // slipped in after our last upload (`log_frames <= synced_before`)!
-                self.cleanly_truncated = log_frames <= synced_before;
+                // Only mark `cleanly_truncated = true` and trust `last_main_mtime_and_len` when
+                // SQLite confirms NO concurrent frame slipped in after our last upload!
+                // If `log_frames > synced_before`, clear `last_main_mtime_and_len` so the very
+                // next `sync_once()` (including final SIGTERM drain) is guaranteed to upload
+                // the checkpointed state instead of returning a false `noop`.
+                self.cleanly_truncated = lossless;
+                self.last_main_mtime_and_len = if lossless {
+                    file_stamp(&self.db_path)
+                } else {
+                    None
+                };
                 true
             }
             _ => {
@@ -652,22 +660,15 @@ impl WalReplicator {
             return self.upload_full_frame(next_txid, parsed_wal.as_ref(), "wal_reset_sync");
         }
 
-        // Case 3: No active WAL (either cleanly truncated awaiting next write, or DELETE journal mode)
-        if self.cleanly_truncated {
-            return Ok(WalSyncReport {
-                prefix: self.prefix.clone(),
-                mode: "noop".into(),
-                txid: self.current_txid,
-                pages_shipped: 0,
-                commit_pages: self.last_commit_pages,
-                bytes_uploaded: 0,
-                wal_frames_synced: 0,
-                checkpointed: false,
-                compacted: false,
-            });
-        }
+        // Case 3: No active WAL (either cleanly truncated awaiting next write, or DELETE journal mode).
+        // Always verify `cur_stamp == self.last_main_mtime_and_len` (and `is_some()`) so neither
+        // an external checkpoint nor a non-lossless controlled checkpoint (`last_main_mtime_and_len = None`)
+        // can ever be misclassified as a `noop`.
         let cur_stamp = file_stamp(&self.db_path);
-        if cur_stamp == self.last_main_mtime_and_len && self.last_wal_header.is_none() {
+        if cur_stamp.is_some()
+            && cur_stamp == self.last_main_mtime_and_len
+            && (self.cleanly_truncated || self.last_wal_header.is_none())
+        {
             return Ok(WalSyncReport {
                 prefix: self.prefix.clone(),
                 mode: "noop".into(),
@@ -680,6 +681,7 @@ impl WalReplicator {
                 compacted: false,
             });
         }
+        self.cleanly_truncated = false;
         let next_txid = self.current_txid + 1;
         self.upload_full_frame(next_txid, None, "wal_reset_sync")
     }
@@ -728,6 +730,12 @@ impl WalReplicator {
 
         // Advance read-mark to newly synced position, then run controlled checkpoint & compaction.
         let checkpointed = self.maybe_controlled_checkpoint();
+        if checkpointed && !self.cleanly_truncated {
+            // Concurrent writes slipped into the TRUNCATE checkpoint after our incremental upload;
+            // immediately upload the checkpointed state so even a single final-drain `sync_once()`
+            // call can never exit with unsynced committed frames.
+            return self.upload_full_frame(self.current_txid + 1, None, "wal_reset_sync");
+        }
         if !checkpointed {
             self.pin_or_advance_read_mark();
         }
@@ -2066,6 +2074,80 @@ mod tests {
         let mode = std::fs::metadata(&real_lock_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "VolumeLock file must be mode 0600");
         drop(lock);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanly_truncated_catches_subsequent_write_and_close_auto_checkpoint() {
+        let dir = std::env::temp_dir().join(format!("lb-ckpt-close-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("app.sqlite3");
+        let restored_path = dir.join("restored.sqlite3");
+
+        let conn = open_local_sqlite(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL);",
+        )
+        .unwrap();
+        let pad = "X".repeat(1600);
+        for i in 0..20 {
+            conn.execute("INSERT INTO events (body) VALUES (?1)", [format!("init-{i}-{pad}")])
+                .unwrap();
+        }
+
+        let store: Arc<dyn BlockingObjectStore> = Arc::new(MemStore::default());
+        let mut cfg = WalReplicatorConfig::production();
+        cfg.checkpoint_threshold_pages = 4;
+        cfg.compact_every_txids = 0;
+        let mut rep =
+            WalReplicator::with_config(Arc::clone(&store), db_path.clone(), "ckpt-race", None, cfg);
+
+        let r1 = rep.sync_once().unwrap();
+        assert_eq!(r1.mode, "bootstrap");
+
+        // Write enough frames to trigger a controlled TRUNCATE checkpoint (`cleanly_truncated = true`)
+        for i in 0..20 {
+            conn.execute("INSERT INTO events (body) VALUES (?1)", [format!("batch2-{i}-{pad}")])
+                .unwrap();
+        }
+        let r2 = rep.sync_once().unwrap();
+        assert_eq!(r2.mode, "incremental_wal");
+        assert!(r2.checkpointed, "expected controlled TRUNCATE checkpoint");
+        assert!(rep.cleanly_truncated, "expected cleanly_truncated = true");
+
+        // Drop our read_mark_conn to simulate an external close/checkpoint deleting `-wal`
+        // right after the writer commits a final sentinel row and closes the last connection.
+        rep.read_mark_conn = None;
+        rep.read_mark_active = false;
+        for i in 0..16 {
+            conn.execute(
+                "INSERT INTO events (body) VALUES (?1)",
+                [format!("final-{i}-{pad}")],
+            )
+            .unwrap();
+        }
+        drop(conn); // SQLite auto-checkpoints into main DB and deletes `-wal`!
+        assert!(!wal_path_for(&db_path).exists(), "expected -wal deleted on last close");
+
+        // Next sync_once() MUST NOT return `noop` — it must upload the checkpointed final rows!
+        let r3 = rep.sync_once().unwrap();
+        assert_eq!(
+            r3.mode, "wal_reset_sync",
+            "expected wal_reset_sync after external close checkpoint, got {:?}",
+            r3
+        );
+
+        let pulled =
+            pull_sqlite_file_with_store_opts(Arc::clone(&store), "ckpt-race", &restored_path, None, None)
+                .unwrap();
+        assert!(pulled.bytes_written > 0);
+        let verify = open_local_sqlite(&restored_path).unwrap();
+        let cnt: i64 = verify
+            .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cnt, 56, "all 56 rows (including post-checkpoint close rows) must restore");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
