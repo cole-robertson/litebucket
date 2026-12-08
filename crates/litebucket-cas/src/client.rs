@@ -1282,7 +1282,29 @@ impl S3Client {
 
     pub async fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
         for attempt in 0..=self.config.max_retries {
-            match self.get_object_once(key).await {
+            match self.get_object_once(key, None).await {
+                Ok(Some(d)) => return Ok(d),
+                Ok(None) => return Err(S3Error::NotFound(key.to_string())),
+                Err(e) if e.is_retryable() && attempt < self.config.max_retries => {
+                    self.metrics.retries.fetch_add(1, Ordering::Relaxed);
+                    tokio::time::sleep(retry_backoff(attempt)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!()
+    }
+
+    /// Conditional GET with `If-None-Match: <etag>`. Returns `Ok(None)` on HTTP `304 Not Modified`
+    /// (zero response body downloaded), `Ok(Some(ObjectData))` on `200 OK`, or `Err(S3Error::NotFound)`.
+    pub async fn get_object_if_none_match(
+        &self,
+        key: &str,
+        etag: &str,
+    ) -> Result<Option<ObjectData>, S3Error> {
+        let cond = if etag.trim().is_empty() { None } else { Some(etag.trim()) };
+        for attempt in 0..=self.config.max_retries {
+            match self.get_object_once(key, cond).await {
                 Ok(d) => return Ok(d),
                 Err(e) if e.is_retryable() && attempt < self.config.max_retries => {
                     self.metrics.retries.fetch_add(1, Ordering::Relaxed);
@@ -1294,10 +1316,17 @@ impl S3Client {
         unreachable!()
     }
 
-    async fn get_object_once(&self, key: &str) -> Result<ObjectData, S3Error> {
+    async fn get_object_once(
+        &self,
+        key: &str,
+        if_none_match: Option<&str>,
+    ) -> Result<Option<ObjectData>, S3Error> {
         let path = self.config.object_path(key)?;
         let host = self.config.host_header()?;
         let mut extra = Vec::new();
+        if let Some(etag) = if_none_match {
+            extra.push(("if-none-match".to_string(), etag.to_string()));
+        }
         self.config.append_session_header(&mut extra);
         let signed = sign_request(
             "GET",
@@ -1319,11 +1348,17 @@ impl S3Client {
             .header("x-amz-date", signed.amz_date)
             .header("x-amz-content-sha256", signed.content_sha256)
             .header(AUTHORIZATION, signed.authorization);
+        if let Some(etag) = if_none_match {
+            req = req.header(IF_NONE_MATCH, etag);
+        }
         if let Some(ref tok) = self.config.session_token {
             req = req.header("x-amz-security-token", tok);
         }
         let resp = req.send().await?;
         let status = resp.status().as_u16();
+        if status == 304 && if_none_match.is_some() {
+            return Ok(None);
+        }
         if status == 404 {
             return Err(S3Error::NotFound(key.to_string()));
         }
@@ -1342,7 +1377,7 @@ impl S3Client {
         self.metrics
             .bytes_downloaded
             .fetch_add(body.len() as u64, Ordering::Relaxed);
-        Ok(ObjectData { body, etag })
+        Ok(Some(ObjectData { body, etag }))
     }
 
     pub async fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Bytes, S3Error> {
@@ -2057,7 +2092,29 @@ impl BlockingS3Client {
 
     pub fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
         for attempt in 0..=self.config.max_retries {
-            match self.get_object_once(key) {
+            match self.get_object_once(key, None) {
+                Ok(Some(d)) => return Ok(d),
+                Ok(None) => return Err(S3Error::NotFound(key.to_string())),
+                Err(e) if e.is_retryable() && attempt < self.config.max_retries => {
+                    self.metrics.retries.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(retry_backoff(attempt));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!()
+    }
+
+    /// Conditional GET with `If-None-Match: <etag>`. Returns `Ok(None)` on HTTP `304 Not Modified`
+    /// (zero response body downloaded), `Ok(Some(ObjectData))` on `200 OK`, or `Err(S3Error::NotFound)`.
+    pub fn get_object_if_none_match(
+        &self,
+        key: &str,
+        etag: &str,
+    ) -> Result<Option<ObjectData>, S3Error> {
+        let cond = if etag.trim().is_empty() { None } else { Some(etag.trim()) };
+        for attempt in 0..=self.config.max_retries {
+            match self.get_object_once(key, cond) {
                 Ok(d) => return Ok(d),
                 Err(e) if e.is_retryable() && attempt < self.config.max_retries => {
                     self.metrics.retries.fetch_add(1, Ordering::Relaxed);
@@ -2069,10 +2126,17 @@ impl BlockingS3Client {
         unreachable!()
     }
 
-    fn get_object_once(&self, key: &str) -> Result<ObjectData, S3Error> {
+    fn get_object_once(
+        &self,
+        key: &str,
+        if_none_match: Option<&str>,
+    ) -> Result<Option<ObjectData>, S3Error> {
         let path = self.config.object_path(key)?;
         let host = self.config.host_header()?;
         let mut extra = Vec::new();
+        if let Some(etag) = if_none_match {
+            extra.push(("if-none-match".to_string(), etag.to_string()));
+        }
         self.config.append_session_header(&mut extra);
         let signed = sign_request(
             "GET",
@@ -2094,11 +2158,17 @@ impl BlockingS3Client {
             .header("x-amz-date", signed.amz_date)
             .header("x-amz-content-sha256", signed.content_sha256)
             .header(AUTHORIZATION, signed.authorization);
+        if let Some(etag) = if_none_match {
+            req = req.header(IF_NONE_MATCH, etag);
+        }
         if let Some(ref tok) = self.config.session_token {
             req = req.header("x-amz-security-token", tok);
         }
         let resp = req.send()?;
         let status = resp.status().as_u16();
+        if status == 304 && if_none_match.is_some() {
+            return Ok(None);
+        }
         if status == 404 {
             return Err(S3Error::NotFound(key.to_string()));
         }
@@ -2117,7 +2187,7 @@ impl BlockingS3Client {
         self.metrics
             .bytes_downloaded
             .fetch_add(body.len() as u64, Ordering::Relaxed);
-        Ok(ObjectData { body, etag })
+        Ok(Some(ObjectData { body, etag }))
     }
 
     pub fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Bytes, S3Error> {
@@ -3680,5 +3750,64 @@ mod tests {
             )])
             .is_err()
         );
+    }
+
+    #[test]
+    fn blocking_get_object_if_none_match_handles_304_and_200() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                if req.contains("if-none-match: \"etag-v1\"") {
+                    let resp = "HTTP/1.1 304 Not Modified\r\nETag: \"etag-v1\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    sock.write_all(resp.as_bytes()).unwrap();
+                } else {
+                    let body = b"{\"snapshot_txid\":2}";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nETag: \"etag-v2\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    sock.write_all(resp.as_bytes()).unwrap();
+                    sock.write_all(body).unwrap();
+                }
+            }
+        });
+
+        let cfg = S3Config {
+            endpoint: format!("http://{addr}"),
+            bucket: "test-bucket".into(),
+            region: "us-east-1".into(),
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            session_token: None,
+            force_path_style: true,
+            connect_timeout_ms: 2_000,
+            request_timeout_ms: 2_000,
+            max_retries: 0,
+        };
+        let client = BlockingS3Client::new(cfg).unwrap();
+
+        // Matching ETag -> 304 Not Modified -> Ok(None) with 0 bytes downloaded
+        let r1 = client
+            .get_object_if_none_match("app/manifest.json", "\"etag-v1\"")
+            .unwrap();
+        assert!(r1.is_none());
+        assert_eq!(client.metrics().snapshot().bytes_downloaded, 0);
+
+        // Stale ETag -> 200 OK -> Ok(Some(ObjectData)) with new body + ETag
+        let r2 = client
+            .get_object_if_none_match("app/manifest.json", "\"etag-old\"")
+            .unwrap()
+            .expect("stale ETag must return new object");
+        assert_eq!(r2.etag, "\"etag-v2\"");
+        assert_eq!(r2.body.as_ref(), b"{\"snapshot_txid\":2}");
+        srv.join().unwrap();
     }
 }

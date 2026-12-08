@@ -17,8 +17,8 @@ import { createHighlighter } from 'shiki';
 const here = dirname(fileURLToPath(import.meta.url));
 
 const SITE = 'https://litebucket.dev';
-const VERSION = '0.4.2'; // laravel-litebucket
-const CLI_VERSION = '0.2.2'; // litebucket
+const VERSION = '0.4.3'; // laravel-litebucket
+const CLI_VERSION = '0.2.3'; // litebucket
 const GEM_VERSION = '0.2.16'; // litebucket RubyGem
 const LINKS = {
   demo: 'https://demo.litebucket.dev',
@@ -374,7 +374,7 @@ section('how-it-works', 'How it works', 'How it works', 'SQLite, with the bucket
 ${DIAGRAM}
 
 ${h3('reads', 'Reads: RAM-first L1, 1-RTT boots &amp; manifest hotlist warmup')}
-<p>Opening a database doesn't block on downloading it. LiteBucket multiplexes Wave 1 over a shared <strong>HTTP/2</strong> connection (with cold-open singleflight so concurrent pool opens share one boot), fetches only the 4 KB pages SQLite actually touches, and uses a 4-stream bidirectional (forward &amp; <code>ORDER BY ... DESC</code>) coalesced readahead engine with pipelined HTTP/2 lookahead for large scans and <code>JOIN</code>s. Small compacted databases (&le; 64 KB) carry an encrypted inline chunk inside <code>manifest.json</code> so cold opens warm L1 in <strong>1 single RTT (~70–90 ms WAN)</strong> with zero Range GETs; multi-GB databases stay queryable after two round trips.</p>
+<p>Opening a database doesn't block on downloading it. LiteBucket multiplexes Wave 1 over a shared <strong>HTTP/2</strong> connection (with cold-open &amp; cold-page-fault singleflight deduplication so concurrent requests never thundering-herd S3/R2), fetches only the 4 KB pages SQLite actually touches, and uses a 4-stream bidirectional (forward &amp; <code>ORDER BY ... DESC</code>) coalesced readahead engine with pipelined HTTP/2 lookahead for large scans and <code>JOIN</code>s. Small compacted databases (&le; 256 KB logical) carry an LZ4-compressed (and AES-256-GCM encrypted when enabled) inline chunk inside <code>manifest.json</code> so cold opens warm L1 in <strong>1 single RTT (~70–90 ms WAN)</strong> with zero Range GETs; multi-GB databases stay queryable after two round trips.</p>
 <ul>
   <li><strong>L1 (shared RAM, default 64 MB):</strong> a process-wide bounded LRU of 4 KB pages (<code>LITEBUCKET_RAM_CACHE_MB</code>) shared across all open databases and tenants with zero-allocation warm reads (~1 &mu;s p50).</li>
   <li><strong><code>WarmupMode::Auto</code> + manifest <code>hot_page_ranges</code>:</strong> uses only <em>free</em> L1 headroom so opening a new tenant or DB never evicts live hot pages belonging to other active DBs. When a DB fits inside free L1, LiteBucket streams it straight into L1 over up to 8 parallel HTTP/2 Range GETs (~0.5 s for ~100 MB on Laravel Cloud). When a large DB (1 GB – 50 GB+) exceeds free L1, LiteBucket selectively warms <em>only</em> its priority-ordered working set + B-tree interior pages from <code>manifest.json</code>.</li>
@@ -382,7 +382,7 @@ ${h3('reads', 'Reads: RAM-first L1, 1-RTT boots &amp; manifest hotlist warmup')}
   <li><strong>Non-blocking cold page faults:</strong> S3/R2 Range GETs and AES-GCM decryption run completely off-lock, so a cold page fault never stalls warm readers or writers on the same database.</li>
 </ul>
 ${table(['Workload tier', 'Recommended config', 'Behavior'], [
-  ['<strong>Multi-tenant SaaS</strong> (100s–50,000+ tenant DBs, TB total in R2)', 'Cloud VFS defaults (<code>ram_cache_mb=64</code>, <code>disk_cache_mb=0</code>, <code>warmup=auto</code>)', '1-RTT inline boot for <code>&le;64 KB</code> DBs (~70–90 ms WAN), bounded shared L1 across tenants, zero cross-tenant warmup thrashing, 0 <code>/tmp</code> bloat.'],
+  ['<strong>Multi-tenant SaaS</strong> (100s–50,000+ tenant DBs, TB total in R2)', 'Cloud VFS defaults (<code>ram_cache_mb=64</code>, <code>disk_cache_mb=0</code>, <code>warmup=auto</code>)', '1-RTT LZ4 inline boot for <code>&le;256 KB</code> DBs (~70–90 ms WAN), bounded shared L1 across tenants, zero cross-tenant warmup thrashing, 0 <code>/tmp</code> bloat.'],
   ['<strong>Single / few DBs &le; 500 MB</strong> (e.g. <code>flex-1gb</code> pod)', 'Cloud VFS <code>ram_cache_mb</code> &ge; DB size (<code>128–512</code>), <code>disk_cache_mb=0</code>, <code>warmup=auto</code>', 'Parallel HTTP/2 full-DB stream into L1 RAM (&lt;1 s cold start, &gt;99% L1 hit rate).'],
   ['<strong>Large DBs (1 GB – 50 GB+ indexed OLTP)</strong> on ephemeral pods', 'Cloud VFS <code>ram_cache_mb=256–1024</code>, <code>disk_cache_mb=0</code>, <code>warmup=auto</code>', '16 MB chunks (&lt;550 KB index RAM at 100 GB); warms active working set + B-tree into free L1; cold leaf miss = 1 &times; 4 KB Range GET (~20–40 ms). Avoid cold multi-GB scans or <code>VACUUM</code> on diskless pods.'],
   ['<strong>10 GB – 100 GB+ monolithic DBs (scans, <code>VACUUM</code>) or heavy multi-writer OLTP</strong>', '<strong>VPS / Kamal NVMe (<code>litebucket replicate</code>)</strong> or <strong>Postgres</strong>', 'Native local NVMe speed + 1 s O(delta) WAL replication + O(dirty-chunk) compaction + 7d PITR; choose Postgres when concurrent multi-node write throughput exceeds single-primary SQLite.'],

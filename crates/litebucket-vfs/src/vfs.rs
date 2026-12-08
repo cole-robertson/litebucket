@@ -711,9 +711,173 @@ fn sanitize_owner_addr(addr: Option<String>) -> Option<String> {
     addr.and_then(|raw| validate_peer_url(&raw).ok())
 }
 
-/// Maximum raw LTX byte size for embedding a single-chunk compacted snapshot directly inside
+/// Maximum encoded byte size for embedding a single-chunk compacted snapshot directly inside
 /// `manifest.json` (`inline_chunk_b64`) for true 1-RTT cold boots (~70-80 ms WAN).
 const INLINE_MANIFEST_CHUNK_MAX_BYTES: usize = 64 * 1024;
+/// Maximum uncompressed logical LTX size considered for LZ4-compressed `b"LBZ4"` inline
+/// manifest embedding (up to 256 KiB logical compresses to `<= 64 KiB`, giving 4× larger
+/// multi-tenant/small DBs true 1-RTT cold boots for both plaintext and encrypted buckets!).
+const INLINE_MANIFEST_LZ4_MAX_RAW_BYTES: usize = 256 * 1024;
+/// Strict upper bound on decompressed `b"LBZ4"` payload size (zip-bomb defense).
+const INLINE_MANIFEST_LZ4_MAX_DECOMPRESSED: usize = 512 * 1024;
+const INLINE_LZ4_MAGIC: &[u8; 4] = b"LBZ4";
+
+/// Build AAD binding an encrypted `b"LBZ4"` inline manifest chunk to its exact snapshot identity.
+fn build_inline_lz4_aad(txid: u64, page_size: u32, commit_pages: u32) -> [u8; 20] {
+    let mut aad = [0u8; 20];
+    aad[0..4].copy_from_slice(INLINE_LZ4_MAGIC);
+    aad[4..12].copy_from_slice(&txid.to_be_bytes());
+    aad[12..16].copy_from_slice(&page_size.to_be_bytes());
+    aad[16..20].copy_from_slice(&commit_pages.to_be_bytes());
+    aad
+}
+
+/// Encode a single-chunk snapshot for 1-RTT inline embedding in `manifest.json`:
+/// - Uses LZ4 (`b"LBZ4"`) over the plaintext LTX (compressed *before* AES-256-GCM encryption
+///   when an encryption key is configured) whenever `plain_ltx.len() <= 256 KiB` and the
+///   resulting envelope is `<= 64 KiB` (4× larger 1-RTT cold-boot coverage!).
+/// - Falls back to raw `LTX1` if `snap_bytes` itself is `<= 64 KiB` and incompressible.
+fn encode_inline_manifest_chunk(
+    encoded_entries: &[(u32, Vec<u8>)],
+    page_size: u32,
+    commit_pages: u32,
+    txid: u64,
+    timestamp_ms: i64,
+    encryption_key: Option<&EncryptionKey>,
+    snap_bytes: &[u8],
+) -> Option<String> {
+    use base64::Engine as _;
+    let est_plain = 64usize
+        .saturating_add(encoded_entries.len().saturating_mul(4 + page_size as usize));
+    if est_plain <= INLINE_MANIFEST_LZ4_MAX_RAW_BYTES {
+        let plain_ltx_owned: Option<Vec<u8>> = if encryption_key.is_some() {
+            encode_ltx_entries_with_key(
+                LTX_FLAG_SNAPSHOT,
+                page_size,
+                commit_pages,
+                txid,
+                txid,
+                timestamp_ms,
+                encoded_entries,
+                None,
+            )
+            .ok()
+        } else {
+            None
+        };
+        let plain_ltx: &[u8] = plain_ltx_owned.as_deref().unwrap_or(snap_bytes);
+        let compressed = lz4_flex::compress_prepend_size(plain_ltx);
+        let payload_res = if let Some(key) = encryption_key {
+            let aad = build_inline_lz4_aad(txid, page_size, commit_pages);
+            key.encrypt_aead(&aad, &compressed).ok().map(|ct| (1u8, ct))
+        } else {
+            Some((0u8, compressed))
+        };
+        if let Some((flag, body)) = payload_res
+            && 5usize.saturating_add(body.len()) <= INLINE_MANIFEST_CHUNK_MAX_BYTES
+        {
+            let mut env = Vec::with_capacity(5 + body.len());
+            env.extend_from_slice(INLINE_LZ4_MAGIC);
+            env.push(flag);
+            env.extend_from_slice(&body);
+            return Some(base64::engine::general_purpose::STANDARD.encode(&env));
+        }
+    }
+    if snap_bytes.len() <= INLINE_MANIFEST_CHUNK_MAX_BYTES {
+        return Some(base64::engine::general_purpose::STANDARD.encode(snap_bytes));
+    }
+    None
+}
+
+type DecodedPageList = Vec<(u32, Vec<u8>)>;
+
+/// Decode and authenticate an inline snapshot chunk (`b"LBZ4"` compressed or legacy `b"LTX1"` raw)
+/// from `manifest.inline_chunk_b64`, returning `(object_tag, decoded_plaintext_pages)`.
+fn decode_inline_manifest_chunk(
+    b64: &str,
+    m: &SnapshotManifest,
+    encryption_key: Option<&EncryptionKey>,
+    require_encrypted: bool,
+) -> Option<(u64, DecodedPageList)> {
+    use base64::Engine as _;
+    if m.chunks.len() != 1 {
+        return None;
+    }
+    let decoded = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    if decoded.len() >= 9 && &decoded[0..4] == INLINE_LZ4_MAGIC {
+        let flag = decoded[4];
+        if flag > 1 {
+            return None;
+        }
+        let is_enc = flag == 1;
+        if is_enc != m.chunks[0].encrypted || (require_encrypted && !is_enc) {
+            return None;
+        }
+        let compressed: Vec<u8> = if is_enc {
+            let key = encryption_key?;
+            let aad = build_inline_lz4_aad(m.chunks[0].txid, m.page_size, m.commit_pages);
+            key.decrypt_aead(&aad, &decoded[5..]).ok()?
+        } else {
+            decoded[5..].to_vec()
+        };
+        if compressed.len() < 4 {
+            return None;
+        }
+        let uncomp_len = u32::from_le_bytes(compressed[0..4].try_into().ok()?) as usize;
+        if uncomp_len == 0 || uncomp_len > INLINE_MANIFEST_LZ4_MAX_DECOMPRESSED {
+            return None;
+        }
+        let plain_ltx = lz4_flex::decompress(&compressed[4..], uncomp_len).ok()?;
+        let (hdr, _) = verify_full_ltx(&plain_ltx).ok()?;
+        if hdr.max_txid != m.chunks[0].txid
+            || hdr.page_size != m.page_size
+            || hdr.is_encrypted()
+        {
+            return None;
+        }
+        let (_, pages) = decode_ltx_pages_with_key(&plain_ltx, None).ok()?;
+        let tag = hdr.payload_crc64 ^ (hdr.timestamp_ms as u64);
+        return Some((tag, pages));
+    }
+
+    // Legacy raw `LTX1` inline chunk path (100% backwards-compatible).
+    let (hdr, _) = verify_full_ltx(&decoded).ok()?;
+    if hdr.max_txid != m.chunks[0].txid
+        || hdr.page_size != m.page_size
+        || hdr.is_encrypted() != m.chunks[0].encrypted
+        || (require_encrypted && !hdr.is_encrypted())
+    {
+        return None;
+    }
+    let (_, pages) = decode_ltx_pages_with_key(&decoded, encryption_key).ok()?;
+    let tag = hdr.payload_crc64 ^ (hdr.timestamp_ms as u64);
+    Some((tag, pages))
+}
+
+/// Cumulative S3/R2 Range GET latency histogram buckets in milliseconds:
+/// `<=10, <=25, <=50, <=100, <=250, <=1000, +Inf`.
+pub const RANGE_LATENCY_BUCKET_BOUNDS_MS: [u64; 6] = [10, 25, 50, 100, 250, 1000];
+
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct RangeLatencyStats {
+    pub count: u64,
+    pub sum_ms: u64,
+    /// Non-cumulative per-bucket counts for `[<=10, <=25, <=50, <=100, <=250, <=1000, >1000]` ms.
+    pub buckets: [u64; 7],
+}
+
+impl RangeLatencyStats {
+    pub(crate) fn record(&mut self, elapsed: Duration) {
+        let ms = elapsed.as_millis().min(u64::MAX as u128) as u64;
+        self.count = self.count.saturating_add(1);
+        self.sum_ms = self.sum_ms.saturating_add(ms);
+        let idx = RANGE_LATENCY_BUCKET_BOUNDS_MS
+            .iter()
+            .position(|&bound| ms <= bound)
+            .unwrap_or(6);
+        self.buckets[idx] = self.buckets[idx].saturating_add(1);
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct VfsStats {
@@ -728,6 +892,9 @@ pub struct VfsStats {
     pub cache_evictions: u64,
     pub hotlist_pages_warmed: u64,
     pub warmup_in_progress: bool,
+    pub singleflight_coalesced: u64,
+    pub cold_scatter_warnings: u64,
+    pub range_latency: RangeLatencyStats,
     pub disk_cache_pages: usize,
     pub disk_cache_hits: u64,
     pub disk_cache_misses: u64,
@@ -1068,6 +1235,81 @@ struct RaStream {
     last_used_seq: u64,
 }
 
+#[derive(Debug)]
+struct PageFlight {
+    done: Mutex<bool>,
+    cvar: Condvar,
+}
+
+impl PageFlight {
+    fn new() -> Self {
+        Self {
+            done: Mutex::new(false),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn wait(&self) {
+        let mut done = self.done.lock();
+        while !*done {
+            self.cvar.wait(&mut done);
+        }
+    }
+
+    fn finish(&self) {
+        let mut done = self.done.lock();
+        *done = true;
+        self.cvar.notify_all();
+    }
+}
+
+/// Panic-safe RAII guard removing singleflight page entries and waking coalesced readers.
+struct PageFlightGuard {
+    inner: Arc<Mutex<DbInner>>,
+    pgnos: Vec<u32>,
+    flight: Arc<PageFlight>,
+    cleaned: bool,
+}
+
+impl PageFlightGuard {
+    fn finish_with_guard(mut self, g: &mut DbInner) {
+        for pg in &self.pgnos {
+            if g.in_flight_pages
+                .get(pg)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.flight))
+            {
+                g.in_flight_pages.remove(pg);
+            }
+        }
+        self.flight.finish();
+        self.cleaned = true;
+    }
+}
+
+impl Drop for PageFlightGuard {
+    fn drop(&mut self) {
+        if !self.cleaned {
+            let mut g = self.inner.lock();
+            for pg in &self.pgnos {
+                if g.in_flight_pages
+                    .get(pg)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &self.flight))
+                {
+                    g.in_flight_pages.remove(pg);
+                }
+            }
+            self.flight.finish();
+            self.cleaned = true;
+        }
+    }
+}
+
+enum CopyPageResult {
+    Copied,
+    Wait(Arc<PageFlight>),
+    Fetch(Box<ColdPageFetchPlan>),
+}
+
 struct DbInner {
     s3: Arc<dyn BlockingObjectStore>,
     s3_bucket: String,
@@ -1112,6 +1354,14 @@ struct DbInner {
     structural_pages: BTreeSet<u32>,
     hotlist_pages_warmed: u64,
     bg_warmup_inflight: Arc<AtomicUsize>,
+    in_flight_pages: HashMap<u32, Arc<PageFlight>>,
+    singleflight_coalesced: u64,
+    scatter_window_start: Option<Instant>,
+    scatter_single_misses: u32,
+    last_scatter_warn: Option<Instant>,
+    cold_scatter_warnings: u64,
+    range_latency: RangeLatencyStats,
+    last_manifest_etag: Option<String>,
     /// Pages modified inside the CURRENT uncommitted SQLite transaction (visible ONLY to `writer_owner`;
     /// automatically spills to `/tmp` when exceeding `dirty_spill_pages`).
     dirty_pages: DirtyPageBuffer,
@@ -1487,6 +1737,9 @@ impl DbInner {
         let require_encrypted = self.require_encrypted();
         let usable_manifest: Option<SnapshotManifest> = match manifest_res {
             Ok(obj) => {
+                if !obj.etag.is_empty() {
+                    self.last_manifest_etag = Some(obj.etag.clone());
+                }
                 let parsed: SnapshotManifest = serde_json::from_slice(&obj.body).map_err(|e| {
                     VfsError::S3(S3Error::Config(format!("invalid snapshot manifest: {e}")))
                 })?;
@@ -1507,6 +1760,7 @@ impl DbInner {
         let mut has_inline_chunk = false;
         let mut inline_budget_used: u64 = 0;
         let mut inline_bodies: HashMap<String, bytes::Bytes> = HashMap::new();
+        let mut inline_manifest_pages: Option<(String, DecodedPageList)> = None;
         if let Some(ref m) = usable_manifest {
             if !m.hot_page_ranges.is_empty() {
                 self.manifest_hot_ranges = m.hot_page_ranges.clone();
@@ -1515,26 +1769,22 @@ impl DbInner {
                 // Chunked O(1) manifest: zero extra S3 GETs to index millions of pages!
                 self.apply_chunk_manifest(m, true);
                 // Fast path (1-RTT cold boot!): if `manifest.json` carries a verified
-                // `inline_chunk_b64` for this single-chunk DB (<= 64 KB), decode it right out of
-                // Wave 1 with ZERO Wave 2 Range GETs!
+                // `inline_chunk_b64` (LZ4-compressed up to 256 KiB logical or legacy raw <= 64 KiB),
+                // decode it right out of Wave 1 with ZERO Wave 2 Range GETs!
                 let mut warmed_from_manifest = false;
                 if m.chunks.len() == 1
                     && let Some(ref b64) = m.inline_chunk_b64
+                    && let Some((tag, decoded_pages)) = decode_inline_manifest_chunk(
+                        b64,
+                        m,
+                        self.encryption_key.as_ref(),
+                        require_encrypted,
+                    )
                 {
-                    use base64::Engine as _;
-                    if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64)
-                        && let Ok((hdr, _pgnos)) = verify_full_ltx(&decoded)
-                        && hdr.max_txid == m.chunks[0].txid
-                        && hdr.page_size == m.page_size
-                        && hdr.is_encrypted() == m.chunks[0].encrypted
-                        && (!require_encrypted || hdr.is_encrypted())
-                    {
-                        let key = &m.chunks[0].key;
-                        let tag = hdr.payload_crc64 ^ (hdr.timestamp_ms as u64);
-                        self.object_tags.insert(Arc::from(key.as_str()), tag);
-                        inline_bodies.insert(key.clone(), bytes::Bytes::from(decoded));
-                        warmed_from_manifest = true;
-                    }
+                    let key = &m.chunks[0].key;
+                    self.object_tags.insert(Arc::from(key.as_str()), tag);
+                    inline_manifest_pages = Some((key.clone(), decoded_pages));
+                    warmed_from_manifest = true;
                 }
                 // Fallback (2-RTT): for older manifests or chunks 64..=128 KB, fetch the single
                 // chunk inline in Wave 2 in parallel with any tail LTX frames so cold boot still
@@ -1674,8 +1924,20 @@ impl DbInner {
             }
         }
 
-        // Pre-populate L1 cache from inline-fetched small LTX payloads so the first queries hit
-        // RAM directly instead of paying 2-3 serial WAN page-fault RTTs.
+        // Pre-populate L1 cache from inline-fetched small LTX payloads (and 1-RTT LZ4/raw inline
+        // manifest chunks) so the first queries hit RAM directly with zero cold page-fault RTTs.
+        if let Some((chunk_key, pages_map)) = inline_manifest_pages {
+            for (pgno, plain) in pages_map {
+                if pgno <= self.commit_pages
+                    && self
+                        .page_index
+                        .get(pgno)
+                        .is_some_and(|loc| loc.key.as_ref() == chunk_key.as_str())
+                {
+                    self.cache.insert(pgno, plain);
+                }
+            }
+        }
         if !inline_bodies.is_empty() && self.commit_pages > 0 {
             for pgno in 1..=self.commit_pages {
                 let Some(loc) = self.page_index.get(pgno) else {
@@ -1846,10 +2108,29 @@ impl DbInner {
     /// Re-point any `page_index` entries whose old LTX file was GC'd by another container to the
     /// live compacted snapshot in `manifest.json` (MVCC-safe).
     fn reindex_from_manifest_on_gc_404(&mut self) -> Result<bool, VfsError> {
-        let obj = match self.s3.get_object(&self.manifest_key()) {
-            Ok(o) => o,
-            Err(S3Error::NotFound(_)) => return Ok(false),
-            Err(e) => return Err(VfsError::S3(e)),
+        let obj = if let Some(ref etag) = self.last_manifest_etag {
+            match self.s3.get_object_if_none_match(&self.manifest_key(), etag) {
+                Ok(Some(o)) => {
+                    if !o.etag.is_empty() {
+                        self.last_manifest_etag = Some(o.etag.clone());
+                    }
+                    o
+                }
+                Ok(None) => return Ok(false),
+                Err(S3Error::NotFound(_)) => return Ok(false),
+                Err(e) => return Err(VfsError::S3(e)),
+            }
+        } else {
+            match self.s3.get_object(&self.manifest_key()) {
+                Ok(o) => {
+                    if !o.etag.is_empty() {
+                        self.last_manifest_etag = Some(o.etag.clone());
+                    }
+                    o
+                }
+                Err(S3Error::NotFound(_)) => return Ok(false),
+                Err(e) => return Err(VfsError::S3(e)),
+            }
         };
         let Ok(manifest) = serde_json::from_slice::<SnapshotManifest>(&obj.body) else {
             return Ok(false);
@@ -1936,32 +2217,38 @@ impl DbInner {
         is_writer: bool,
         in_page: usize,
         dst: &mut [u8],
-    ) -> Option<Box<ColdPageFetchPlan>> {
+    ) -> CopyPageResult {
         let end = in_page + dst.len();
         if is_writer && self.dirty_pages.copy_slice_into(pgno, in_page, dst) {
-            return None;
+            return CopyPageResult::Copied;
         }
         if let Some(staged) = self.staged_pages.get(&pgno) {
             dst.copy_from_slice(&staged[in_page..end]);
-            return None;
+            return CopyPageResult::Copied;
         }
         if let Some(flushing) = self.flushing_pages.get(&pgno) {
             dst.copy_from_slice(&flushing[in_page..end]);
-            return None;
+            return CopyPageResult::Copied;
         }
         if self.cache.get_into(pgno, in_page, end, dst) {
-            return None;
+            return CopyPageResult::Copied;
         }
         if self.page_index.get(pgno).is_none() {
             dst.fill(0);
-            return None;
+            return CopyPageResult::Copied;
+        }
+        // Singleflight deduplication: if another thread is already fetching this cold page (or a
+        // coalesced batch containing it), wait for that fetch instead of firing a duplicate S3 GET!
+        if let Some(flight) = self.in_flight_pages.get(&pgno).cloned() {
+            self.singleflight_coalesced = self.singleflight_coalesced.saturating_add(1);
+            return CopyPageResult::Wait(flight);
         }
         match self.try_read_page_cached_or_plan(pgno, is_writer) {
             PageLookup::Hit(page) => {
                 dst.copy_from_slice(&page[in_page..end]);
-                None
+                CopyPageResult::Copied
             }
-            PageLookup::Fetch(plan) => Some(plan),
+            PageLookup::Fetch(plan) => CopyPageResult::Fetch(plan),
         }
     }
 
@@ -2167,6 +2454,35 @@ impl DbInner {
         }
         let min_pg = batch.iter().map(|&(p, _)| p).min().unwrap_or(pgno);
         let max_pg = batch.iter().map(|&(p, _)| p).max().unwrap_or(pgno);
+        // Cold random-scatter storm guardrail: if a workload emits >= 50 uncoalesced 1-page cold
+        // misses in 1 second, log a rate-limited warning (once per 60 s per DB) so missing
+        // covering indexes or undersized L1 RAM are immediately visible in production logs.
+        if target_ra == 1 && batch.len() == 1 {
+            let now = Instant::now();
+            match self.scatter_window_start {
+                Some(win) if now.saturating_duration_since(win) < Duration::from_secs(1) => {
+                    self.scatter_single_misses = self.scatter_single_misses.saturating_add(1);
+                }
+                _ => {
+                    self.scatter_window_start = Some(now);
+                    self.scatter_single_misses = 1;
+                }
+            }
+            if self.scatter_single_misses >= 50
+                && self
+                    .last_scatter_warn
+                    .is_none_or(|prev| now.saturating_duration_since(prev) >= Duration::from_secs(60))
+            {
+                self.last_scatter_warn = Some(now);
+                self.cold_scatter_warnings = self.cold_scatter_warnings.saturating_add(1);
+                warn!(
+                    prefix = %self.prefix,
+                    single_page_misses_1s = self.scatter_single_misses,
+                    l1_cached_pages = self.cache.len(),
+                    "high rate of uncoalesced random cold page misses; consider adding a covering index, raising LITEBUCKET_RAM_CACHE_MB, or using local NVMe"
+                );
+            }
+        }
         self.ra_seq = self.ra_seq.saturating_add(1);
         let seq = self.ra_seq;
         {
@@ -2265,8 +2581,12 @@ impl DbInner {
             PageLookup::Hit(page) => return Ok(page),
             PageLookup::Fetch(plan) => plan,
         };
+        let started = Instant::now();
         let bytes = match plan.s3.get_range(&plan.loc.key, plan.batch_start, plan.batch_end) {
-            Ok(b) => b,
+            Ok(b) => {
+                self.range_latency.record(started.elapsed());
+                b
+            }
             Err(S3Error::NotFound(_)) => {
                 // Peer container compacted & GC'd this LTX file while we held an older pointer!
                 // Re-point GC'd entries to the live snapshot and retry once cleanly.
@@ -4157,10 +4477,16 @@ fn build_chunked_manifest_and_upload(
         } else {
             format!("{prefix_slash}snapshots/c{cidx:08x}-{txid:016x}-{uniq}.ltx")
         };
-        let inline_b64 = if total_chunks == 1 && snap_bytes.len() <= INLINE_MANIFEST_CHUNK_MAX_BYTES
-        {
-            use base64::Engine as _;
-            Some(base64::engine::general_purpose::STANDARD.encode(&snap_bytes))
+        let inline_b64 = if total_chunks == 1 {
+            encode_inline_manifest_chunk(
+                &encoded_entries,
+                page_size as u32,
+                commit_pages,
+                txid,
+                now_ms,
+                encryption_key,
+                &snap_bytes,
+            )
         } else {
             None
         };
@@ -4611,9 +4937,11 @@ fn run_bg_warmup_job(job: BgWarmupJob) {
         drop(arc);
 
         let _permit = PrefetchPermitGuard::acquire();
+        let started = Instant::now();
         let Ok(bytes) = s3.get_range(key, *start, *end) else {
             return false;
         };
+        let elapsed = started.elapsed();
         let l2_k = l2_scoped_key(&s3_bucket, key, &object_tags);
         let mut decoded: Vec<(u32, u64, Vec<u8>)> = Vec::with_capacity(entries.len());
         for &(pgno, p_start) in entries {
@@ -4648,6 +4976,7 @@ fn run_bg_warmup_job(job: BgWarmupJob) {
                 return false;
             };
             let mut g = arc.lock();
+            g.range_latency.record(elapsed);
             if g.current_txid != expected_txid {
                 return false;
             }
@@ -6303,6 +6632,7 @@ fn fetch_full_index_off_lock(
     let mut has_legacy_snapshot = false;
     let mut has_inline_chunk = false;
     let mut inline_budget_used: u64 = 0;
+    let mut inline_manifest_pages: Option<(String, DecodedPageList)> = None;
 
     if let Some(ref m) = usable_manifest {
         if !m.chunks.is_empty() {
@@ -6323,21 +6653,13 @@ fn fetch_full_index_off_lock(
             let mut warmed_from_manifest = false;
             if m.chunks.len() == 1
                 && let Some(ref b64) = m.inline_chunk_b64
+                && let Some((tag, decoded_pages)) =
+                    decode_inline_manifest_chunk(b64, m, encryption_key, require_encrypted)
             {
-                use base64::Engine as _;
-                if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64)
-                    && let Ok((hdr, _)) = verify_full_ltx(&decoded)
-                    && hdr.max_txid == m.chunks[0].txid
-                    && hdr.page_size == m.page_size
-                    && hdr.is_encrypted() == m.chunks[0].encrypted
-                    && (!require_encrypted || hdr.is_encrypted())
-                {
-                    let key = &m.chunks[0].key;
-                    let tag = hdr.payload_crc64 ^ (hdr.timestamp_ms as u64);
-                    object_tags.insert(Arc::from(key.as_str()), tag);
-                    inline_bodies.insert(key.clone(), bytes::Bytes::from(decoded));
-                    warmed_from_manifest = true;
-                }
+                let key = &m.chunks[0].key;
+                object_tags.insert(Arc::from(key.as_str()), tag);
+                inline_manifest_pages = Some((key.clone(), decoded_pages));
+                warmed_from_manifest = true;
             }
             if !warmed_from_manifest && m.chunks.len() == 1 {
                 let c = &m.chunks[0];
@@ -6452,6 +6774,17 @@ fn fetch_full_index_off_lock(
     }
 
     let mut warm_pages = Vec::new();
+    if let Some((chunk_key, pages_map)) = inline_manifest_pages {
+        for (pgno, plain) in pages_map {
+            if pgno <= commit_pages
+                && page_index
+                    .get(pgno)
+                    .is_some_and(|loc| loc.key.as_ref() == chunk_key.as_str())
+            {
+                warm_pages.push((pgno, plain));
+            }
+        }
+    }
     if !inline_bodies.is_empty() && commit_pages > 0 {
         for pgno in 1..=commit_pages {
             let Some(loc) = page_index.get(pgno) else {
@@ -6739,11 +7072,12 @@ fn try_claim_or_request_yield(
 /// thread and deterministic simulation (`litebucket-sim`). Returns `true` if the lease was
 /// handed off to another waiting container.
 fn poll_write_lease_unlocked(arc: &Arc<Mutex<DbInner>>) -> bool {
-    let (held, prev_held_until, s3, lock_key, node_id, advertise_addr, ttl_ms) = {
+    let (held, prev_held_until, prev_etag, s3, lock_key, node_id, advertise_addr, ttl_ms) = {
         let g = arc.lock();
         (
             g.lease_held_until.is_some(),
             g.lease_held_until,
+            g.lease_etag.clone(),
             Arc::clone(&g.s3),
             g.write_lock_key(),
             g.node_id.clone(),
@@ -6755,22 +7089,47 @@ fn poll_write_lease_unlocked(arc: &Arc<Mutex<DbInner>>) -> bool {
         return false;
     }
 
-    let obj = match s3.get_object(&lock_key) {
-        Ok(o) => o,
-        Err(S3Error::NotFound(_)) => {
-            // Lease object was explicitly deleted (e.g. out-of-band `litebucket restore`):
-            // drop our local lease immediately and trigger a background catch-up!
-            {
-                let mut g = arc.lock();
-                g.lease_held_until = None;
-                g.lease_etag = None;
-                g.known_owner_id = None;
-                g.known_owner_addr = None;
+    // Fast path: when our lease still has > half of its TTL left and we know the last ETag,
+    // send `If-None-Match: <etag>` so an unchanged lease returns HTTP `304 Not Modified` (0 bytes!).
+    let needs_renewal = prev_held_until
+        .is_none_or(|until| until.saturating_duration_since(Instant::now()) <= Duration::from_millis((ttl_ms.max(1_000) / 2) as u64));
+    let obj = if !needs_renewal
+        && let Some(ref etag) = prev_etag
+    {
+        match s3.get_object_if_none_match(&lock_key, etag) {
+            Ok(None) => return false, // 304 Not Modified: lease unchanged, nobody asked us to yield!
+            Ok(Some(o)) => o,
+            Err(S3Error::NotFound(_)) => {
+                {
+                    let mut g = arc.lock();
+                    g.lease_held_until = None;
+                    g.lease_etag = None;
+                    g.known_owner_id = None;
+                    g.known_owner_addr = None;
+                }
+                spawn_background_catch_up(Arc::clone(arc));
+                return false;
             }
-            spawn_background_catch_up(Arc::clone(arc));
-            return false;
+            Err(_) => return false,
         }
-        Err(_) => return false,
+    } else {
+        match s3.get_object(&lock_key) {
+            Ok(o) => o,
+            Err(S3Error::NotFound(_)) => {
+                // Lease object was explicitly deleted (e.g. out-of-band `litebucket restore`):
+                // drop our local lease immediately and trigger a background catch-up!
+                {
+                    let mut g = arc.lock();
+                    g.lease_held_until = None;
+                    g.lease_etag = None;
+                    g.known_owner_id = None;
+                    g.known_owner_addr = None;
+                }
+                spawn_background_catch_up(Arc::clone(arc));
+                return false;
+            }
+            Err(_) => return false,
+        }
     };
     let Ok(rec) = serde_json::from_slice::<WriteLockRecord>(&obj.body) else {
         return false;
@@ -8181,6 +8540,9 @@ fn stats_from_inner(g: &DbInner) -> VfsStats {
         cache_evictions: g.cache.evictions(),
         hotlist_pages_warmed: g.hotlist_pages_warmed,
         warmup_in_progress: g.bg_warmup_inflight.load(Ordering::Acquire) > 0,
+        singleflight_coalesced: g.singleflight_coalesced,
+        cold_scatter_warnings: g.cold_scatter_warnings,
+        range_latency: g.range_latency,
         disk_cache_pages: dc_pages,
         disk_cache_hits: dc_hits,
         disk_cache_misses: dc_misses,
@@ -8298,6 +8660,14 @@ impl S3SqliteDb {
             structural_pages: BTreeSet::new(),
             hotlist_pages_warmed: 0,
             bg_warmup_inflight: Arc::new(AtomicUsize::new(0)),
+            in_flight_pages: HashMap::new(),
+            singleflight_coalesced: 0,
+            scatter_window_start: None,
+            scatter_single_misses: 0,
+            last_scatter_warn: None,
+            cold_scatter_warnings: 0,
+            range_latency: RangeLatencyStats::default(),
+            last_manifest_etag: None,
             dirty_pages: {
                 let mut dbuf = DirtyPageBuffer::new_with_key(
                     DEFAULT_PAGE_SIZE,
@@ -9201,15 +9571,45 @@ unsafe extern "C" fn main_read(
             let pgno = (cur / page_size as u64) as u32 + 1;
             let in_page = (cur % page_size as u64) as usize;
             let take = (avail - copied).min(page_size - in_page);
-            let Some(plan) = g.try_copy_page_cached(pgno, is_writer, in_page, &mut out[copied..copied + take]) else {
-                copied += take;
-                continue;
+            let plan = match g.try_copy_page_cached(pgno, is_writer, in_page, &mut out[copied..copied + take]) {
+                CopyPageResult::Copied => {
+                    copied += take;
+                    continue;
+                }
+                CopyPageResult::Wait(flight) => {
+                    drop(g);
+                    flight.wait();
+                    g = state.inner.lock();
+                    continue;
+                }
+                CopyPageResult::Fetch(plan) => plan,
+            };
+            // Register singleflight entries for EVERY page in `plan.batch` so concurrent readers
+            // hitting this page (or any neighbor in our coalesced batch) wait on this single HTTP
+            // Range GET instead of thundering-herding S3/R2!
+            let flight = Arc::new(PageFlight::new());
+            let mut registered_pgnos = Vec::with_capacity(plan.batch.len());
+            for &(b_pgno, _) in &plan.batch {
+                if let std::collections::hash_map::Entry::Vacant(e) =
+                    g.in_flight_pages.entry(b_pgno)
+                {
+                    e.insert(Arc::clone(&flight));
+                    registered_pgnos.push(b_pgno);
+                }
+            }
+            let flight_guard = PageFlightGuard {
+                inner: Arc::clone(&state.inner),
+                pgnos: registered_pgnos,
+                flight,
+                cleaned: false,
             };
             // Drop `state.inner.lock()` across the S3 HTTP Range GET + AES-GCM decryption so
             // cold page faults on large DBs NEVER block concurrent warm readers or writers!
             drop(g);
+            let started = Instant::now();
             let page = match plan.s3.get_range(&plan.loc.key, plan.batch_start, plan.batch_end) {
                 Ok(bytes) => {
+                    let elapsed = started.elapsed();
                     let decoded = match decode_cold_page_batch(&plan, &bytes) {
                         Ok(d) => d,
                         Err(e) => {
@@ -9218,6 +9618,7 @@ unsafe extern "C" fn main_read(
                         }
                     };
                     g = state.inner.lock();
+                    g.range_latency.record(elapsed);
                     let mut target_page = None;
                     for (idx, (b_pgno, b_start, page)) in decoded.into_iter().enumerate() {
                         let still_current = g
@@ -9231,25 +9632,32 @@ unsafe extern "C" fn main_read(
                             g.cache.insert(b_pgno, page);
                         }
                     }
-                    if let Some((still_current, page)) = target_page {
+                    let result = if let Some((still_current, page)) = target_page {
                         let overridden = (is_writer && g.dirty_pages.contains_key(pgno))
                             || g.staged_pages.contains_key(&pgno)
                             || g.flushing_pages.contains_key(&pgno);
                         if still_current && !overridden {
                             // Insert requested page LAST so read-ahead never evicts it from tiny L1.
                             g.cache.insert(pgno, page.clone());
-                            page
+                            Some(page)
                         } else {
                             // A concurrent refresh/write superseded this page while off-lock; re-read!
-                            continue;
+                            None
                         }
                     } else {
-                        continue;
+                        None
+                    };
+                    // Wake all coalesced readers AFTER pages are inserted into L1!
+                    flight_guard.finish_with_guard(&mut g);
+                    match result {
+                        Some(page) => page,
+                        None => continue,
                     }
                 }
                 Err(S3Error::NotFound(_)) => {
                     // Rare concurrent compaction GC 404: re-acquire lock and recover via manifest.
                     g = state.inner.lock();
+                    flight_guard.finish_with_guard(&mut g);
                     match g.read_page_for(pgno, is_writer) {
                         Ok(page) => page,
                         Err(e) => {
@@ -10555,6 +10963,14 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         structural_pages: BTreeSet::new(),
         hotlist_pages_warmed: 0,
         bg_warmup_inflight: Arc::new(AtomicUsize::new(0)),
+        in_flight_pages: HashMap::new(),
+        singleflight_coalesced: 0,
+        scatter_window_start: None,
+        scatter_single_misses: 0,
+        last_scatter_warn: None,
+        cold_scatter_warnings: 0,
+        range_latency: RangeLatencyStats::default(),
+        last_manifest_etag: None,
         dirty_pages: DirtyPageBuffer::new_with_key(
             DEFAULT_PAGE_SIZE,
             dirty_spill_pages,
@@ -14734,5 +15150,236 @@ mod tests {
             "pipelined cold scan should complete in <= 20 Range GETs, used {}",
             r.stats().s3.range_requests
         );
+    }
+
+    #[test]
+    fn cold_page_fault_singleflight_deduplicates_concurrent_readers() {
+        use std::sync::Barrier;
+
+        struct SlowRangeStore {
+            inner: Arc<MemStore>,
+            delay: Duration,
+        }
+        impl BlockingObjectStore for SlowRangeStore {
+            fn ensure_bucket(&self) -> Result<(), S3Error> {
+                self.inner.ensure_bucket()
+            }
+            fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
+                self.inner.get_object(key)
+            }
+            fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Bytes, S3Error> {
+                std::thread::sleep(self.delay);
+                self.inner.get_range(key, start, end_inclusive)
+            }
+            fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+                self.inner.put_object(key, body)
+            }
+            fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+                self.inner.put_if_none_match(key, body)
+            }
+            fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error> {
+                self.inner.put_if_match(key, body, etag)
+            }
+            fn delete_object(&self, key: &str) -> Result<(), S3Error> {
+                self.inner.delete_object(key)
+            }
+            fn list_prefix(&self, prefix: &str) -> Result<Vec<ListedObject>, S3Error> {
+                self.inner.list_prefix(prefix)
+            }
+            fn metrics_snapshot(&self) -> S3MetricsSnapshot {
+                self.inner.metrics_snapshot()
+            }
+            fn reset_metrics(&self) {
+                self.inner.reset_metrics()
+            }
+        }
+
+        let inner_store = Arc::new(MemStore::default());
+        let mut w_opts = S3VfsOptions::new("singleflight-cold");
+        w_opts.sync_mode = SyncMode::Batched;
+        w_opts.flush_interval_ms = 0;
+        let w = S3SqliteDb::open_with_store(inner_store.clone(), w_opts).unwrap();
+        w.conn()
+            .execute_batch("CREATE TABLE kv (id INTEGER PRIMARY KEY, val TEXT NOT NULL);")
+            .unwrap();
+        {
+            let tx = w.conn().unchecked_transaction().unwrap();
+            let pad = "S".repeat(1500);
+            for i in 1..=300i64 {
+                tx.execute(
+                    "INSERT INTO kv VALUES (?1, ?2)",
+                    rusqlite::params![i, format!("{pad}-{i}")],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        w.flush().unwrap();
+        w.compact_and_gc().unwrap();
+        drop(w);
+
+        let slow_store: Arc<dyn BlockingObjectStore> = Arc::new(SlowRangeStore {
+            inner: inner_store.clone(),
+            delay: Duration::from_millis(30),
+        });
+        let mut r_opts = S3VfsOptions::new("singleflight-cold");
+        r_opts.cache_pages = 512;
+        r_opts.disk_cache_bytes = 0;
+        r_opts.warmup_mode = WarmupMode::Off;
+        r_opts.readahead_pages = 1;
+        let r = S3SqliteDb::open_with_store(slow_store, r_opts).unwrap();
+        // Ensure L1 is empty so all 8 concurrent connections miss the exact same cold row pages!
+        r.state.inner.lock().cache.clear();
+        r.reset_s3_metrics();
+
+        let reg_key = r.reg_key.clone();
+        let barrier = Arc::new(Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let rk = reg_key.clone();
+            let bar = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let conn = Connection::open_with_flags_and_vfs(
+                    &rk,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY,
+                    VFS_NAME,
+                )
+                .unwrap();
+                bar.wait();
+                let v: String = conn
+                    .query_row("SELECT val FROM kv WHERE id = 150", [], |row| row.get(0))
+                    .unwrap();
+                assert!(v.ends_with("-150"));
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let st = r.stats();
+        assert!(
+            st.singleflight_coalesced >= 1,
+            "8 concurrent cold readers must coalesce via singleflight (coalesced={}, range_requests={})",
+            st.singleflight_coalesced,
+            st.s3.range_requests
+        );
+        assert!(
+            st.s3.range_requests <= 8,
+            "singleflight must prevent 8x thundering herd (range_requests={})",
+            st.s3.range_requests
+        );
+        assert!(st.range_latency.count >= 1);
+    }
+
+    #[test]
+    fn lz4_inline_manifest_boots_encrypted_and_plain_160kb_db_in_one_rtt() {
+        for encrypted in [false, true] {
+            let store = Arc::new(MemStore::default());
+            let prefix = if encrypted { "lz4-inline-enc" } else { "lz4-inline-plain" };
+            let key = encrypted.then(|| EncryptionKey::from_bytes([0x42u8; 32]));
+            let mut w_opts = S3VfsOptions::new(prefix);
+            w_opts.sync_mode = SyncMode::Batched;
+            w_opts.flush_interval_ms = 0;
+            w_opts.encryption_key = key.clone();
+            let w = S3SqliteDb::open_with_store(store.clone(), w_opts).unwrap();
+            w.conn()
+                .execute_batch("CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT NOT NULL);")
+                .unwrap();
+            {
+                let tx = w.conn().unchecked_transaction().unwrap();
+                let pad = "compressible-json-payload-repeated-".repeat(30);
+                for i in 1..=140i64 {
+                    tx.execute(
+                        "INSERT INTO docs VALUES (?1, ?2)",
+                        rusqlite::params![i, format!("{pad}-{i}")],
+                    )
+                    .unwrap();
+                }
+                tx.commit().unwrap();
+            }
+            w.flush().unwrap();
+            let rep = w.compact_and_gc().unwrap();
+            let logical_bytes = (rep.manifest.commit_pages as usize) * (rep.manifest.page_size as usize);
+            assert!(
+                logical_bytes > INLINE_MANIFEST_CHUNK_MAX_BYTES,
+                "DB should be > 64 KiB raw ({logical_bytes} bytes) to prove LZ4 4x 1-RTT expansion"
+            );
+            assert!(
+                rep.manifest.inline_chunk_b64.is_some(),
+                "LZ4-compressed {logical_bytes}-byte DB (encrypted={encrypted}) must embed inline_chunk_b64"
+            );
+            drop(w);
+
+            // Cold open: MUST hydrate 100% from manifest.json in 1 RTT with ZERO Range GETs!
+            store.reset_metrics();
+            let mut r_opts = S3VfsOptions::new(prefix);
+            r_opts.encryption_key = key;
+            r_opts.warmup_mode = WarmupMode::Off;
+            r_opts.disk_cache_bytes = 0;
+            let r = S3SqliteDb::open_with_store(store.clone(), r_opts).unwrap();
+            let cnt: i64 = r
+                .conn()
+                .query_row("SELECT COUNT(*) FROM docs", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(cnt, 140);
+            assert_eq!(
+                r.stats().s3.range_requests,
+                0,
+                "160 KB LZ4 inline manifest (encrypted={encrypted}) must boot & query with ZERO S3 Range GETs"
+            );
+        }
+    }
+
+    #[test]
+    fn cold_scatter_storm_emits_warning_and_prometheus_histogram() {
+        let store = Arc::new(MemStore::default());
+        let mut w_opts = S3VfsOptions::new("scatter-obs");
+        w_opts.sync_mode = SyncMode::Batched;
+        w_opts.flush_interval_ms = 0;
+        let w = S3SqliteDb::open_with_store(store.clone(), w_opts).unwrap();
+        w.conn()
+            .execute_batch("CREATE TABLE big (id INTEGER PRIMARY KEY, pad TEXT NOT NULL);")
+            .unwrap();
+        {
+            let tx = w.conn().unchecked_transaction().unwrap();
+            let pad = "R".repeat(3500);
+            for i in 1..=200i64 {
+                tx.execute(
+                    "INSERT INTO big VALUES (?1, ?2)",
+                    rusqlite::params![i, format!("{pad}-{i}")],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        w.flush().unwrap();
+        w.compact_and_gc().unwrap();
+        drop(w);
+
+        let mut r_opts = S3VfsOptions::new("scatter-obs");
+        r_opts.cache_pages = 8; // Tiny L1 + random jumps + readahead=1 triggers scatter storm
+        r_opts.disk_cache_bytes = 0;
+        r_opts.warmup_mode = WarmupMode::Off;
+        r_opts.readahead_pages = 1;
+        let r = S3SqliteDb::open_with_store(store.clone(), r_opts).unwrap();
+        // Issue 60 non-contiguous random point lookups in <1 second
+        for step in 0..60i64 {
+            let id = ((step * 37) % 199) + 1;
+            let _: i64 = r
+                .conn()
+                .query_row("SELECT LENGTH(pad) FROM big WHERE id = ?1", [id], |row| row.get(0))
+                .unwrap();
+        }
+        let st = r.stats();
+        assert!(
+            st.cold_scatter_warnings >= 1,
+            "60 uncoalesced 1-page cold misses in 1s must trigger cold_scatter_warnings"
+        );
+        assert!(st.range_latency.count >= 50);
+
+        let prom = crate::ops::format_prometheus_metrics(&[st]);
+        assert!(prom.contains("litebucket_singleflight_coalesced_total"));
+        assert!(prom.contains("litebucket_cold_scatter_warnings_total"));
+        assert!(prom.contains("litebucket_s3_range_get_duration_ms_bucket"));
+        assert!(prom.contains("litebucket_s3_range_get_duration_ms_count"));
     }
 }

@@ -1033,6 +1033,42 @@ pub fn format_prometheus_metrics(stats: &[VfsStats]) -> String {
         let p = escape_prom_label(&s.prefix);
         out.push_str(&format!("litebucket_fenced_events_total{{prefix=\"{p}\"}} {}\n", s.fenced_events));
     }
+    out.push_str("# HELP litebucket_singleflight_coalesced_total Concurrent cold page faults coalesced onto an in-flight S3 Range GET.\n");
+    out.push_str("# TYPE litebucket_singleflight_coalesced_total counter\n");
+    for s in stats {
+        let p = escape_prom_label(&s.prefix);
+        out.push_str(&format!("litebucket_singleflight_coalesced_total{{prefix=\"{p}\"}} {}\n", s.singleflight_coalesced));
+    }
+    out.push_str("# HELP litebucket_cold_scatter_warnings_total Rate-limited warnings emitted for uncoalesced random cold page miss storms.\n");
+    out.push_str("# TYPE litebucket_cold_scatter_warnings_total counter\n");
+    for s in stats {
+        let p = escape_prom_label(&s.prefix);
+        out.push_str(&format!("litebucket_cold_scatter_warnings_total{{prefix=\"{p}\"}} {}\n", s.cold_scatter_warnings));
+    }
+    out.push_str("# HELP litebucket_s3_range_get_duration_ms S3/R2 Range GET latency distribution in milliseconds.\n");
+    out.push_str("# TYPE litebucket_s3_range_get_duration_ms histogram\n");
+    for s in stats {
+        let p = escape_prom_label(&s.prefix);
+        let mut cumulative = 0u64;
+        for (idx, &bound) in crate::vfs::RANGE_LATENCY_BUCKET_BOUNDS_MS.iter().enumerate() {
+            cumulative = cumulative.saturating_add(s.range_latency.buckets[idx]);
+            out.push_str(&format!(
+                "litebucket_s3_range_get_duration_ms_bucket{{prefix=\"{p}\",le=\"{bound}\"}} {cumulative}\n"
+            ));
+        }
+        cumulative = cumulative.saturating_add(s.range_latency.buckets[6]);
+        out.push_str(&format!(
+            "litebucket_s3_range_get_duration_ms_bucket{{prefix=\"{p}\",le=\"+Inf\"}} {cumulative}\n"
+        ));
+        out.push_str(&format!(
+            "litebucket_s3_range_get_duration_ms_sum{{prefix=\"{p}\"}} {}\n",
+            s.range_latency.sum_ms
+        ));
+        out.push_str(&format!(
+            "litebucket_s3_range_get_duration_ms_count{{prefix=\"{p}\"}} {}\n",
+            s.range_latency.count
+        ));
+    }
     out.push_str("# HELP litebucket_s3_requests_total S3/R2 object-store requests by operation.\n");
     out.push_str("# TYPE litebucket_s3_requests_total counter\n");
     for s in stats {

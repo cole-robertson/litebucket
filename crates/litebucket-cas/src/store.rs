@@ -9,6 +9,20 @@ use crate::client::{BlockingS3Client, ListedObject, ObjectData, S3Error, S3Metri
 pub trait BlockingObjectStore: Send + Sync {
     fn ensure_bucket(&self) -> Result<(), S3Error>;
     fn get_object(&self, key: &str) -> Result<ObjectData, S3Error>;
+    /// Conditional GET with `If-None-Match: <etag>`. Returns `Ok(None)` when the object's ETag
+    /// still matches (`304 Not Modified`, zero bytes downloaded). Defaults to unconditional `get_object`.
+    fn get_object_if_none_match(
+        &self,
+        key: &str,
+        etag: &str,
+    ) -> Result<Option<ObjectData>, S3Error> {
+        let obj = self.get_object(key)?;
+        if !etag.is_empty() && obj.etag == etag {
+            Ok(None)
+        } else {
+            Ok(Some(obj))
+        }
+    }
     fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Bytes, S3Error>;
     fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error>;
     fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error>;
@@ -54,6 +68,13 @@ impl BlockingObjectStore for BlockingS3Client {
     }
     fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
         BlockingS3Client::get_object(self, key)
+    }
+    fn get_object_if_none_match(
+        &self,
+        key: &str,
+        etag: &str,
+    ) -> Result<Option<ObjectData>, S3Error> {
+        BlockingS3Client::get_object_if_none_match(self, key, etag)
     }
     fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Bytes, S3Error> {
         BlockingS3Client::get_range(self, key, start, end_inclusive)

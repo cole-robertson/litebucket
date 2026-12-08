@@ -1,6 +1,6 @@
 [package]
 name = "laravel-litebucket"
-version = "0.4.2"
+version = "0.4.3"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -19,8 +19,8 @@ tenanted = ["dep:laravel-tenanted"]
 [dependencies]
 laravel-rust = { version = "0.2", features = ["database-sqlite"] }
 laravel-tenanted = { version = ">=0.3.1, <0.5", optional = true }
-litebucket-cas = { version = "0.1.11", path = "../../crates/litebucket-cas" }
-litebucket-vfs = { version = "0.2.2", path = "../../crates/litebucket-vfs" }
+litebucket-cas = { version = "0.1.12", path = "../../crates/litebucket-cas" }
+litebucket-vfs = { version = "0.2.3", path = "../../crates/litebucket-vfs" }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "signal", "net", "sync"] }

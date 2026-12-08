@@ -27,7 +27,8 @@ pub use ops::{
 pub use page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, SnapshotChunk};
 pub use vfs::{
     CompactGcReport, DEFAULT_HOTLIST_MAX_PAGES, DefaultVfsDefaults, MAX_HOT_PAGE_RANGES,
-    MAX_HOT_PAGES_TOTAL, PullReport, PushReport, S3SqliteDb, S3VfsOptions, SnapshotManifest,
+    MAX_HOT_PAGES_TOTAL, PullReport, PushReport, RANGE_LATENCY_BUCKET_BOUNDS_MS, RangeLatencyStats,
+    S3SqliteDb, S3VfsOptions, SnapshotManifest,
     SyncMode, VFS_NAME, VfsError, VfsMutantHooks, VfsStats, WarmupMode,
     all_open_dbs_prometheus_metrics, all_open_dbs_stats, alloc_raw_vfs, begin_shutdown_drain,
     catch_up_prefix, catch_up_to_txid, current_write_owner_addr, current_write_owner_addr_or_probe,
