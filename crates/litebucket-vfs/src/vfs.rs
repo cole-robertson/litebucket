@@ -1389,6 +1389,16 @@ struct DbInner {
     writer_owner: Option<usize>,
     /// Current SQLite lock level held by `writer_owner` (`NONE`, `RESERVED`, `PENDING`, `EXCLUSIVE`).
     writer_lock_level: c_int,
+    /// Exact `(commits, pager_reset_gen)` validated when `writer_owner` acquired `RESERVED`.
+    /// `sync_commit_unlocked` asserts these still match before encoding or uploading any LTX frame
+    /// (immune to false positives when our own Batched background flusher persists already-staged
+    /// pages, while catching 100% of remote updates, fences, and concurrent local commits).
+    writer_base_commits: Option<u64>,
+    writer_base_reset_gen: Option<u64>,
+    /// SQLite Page 1 File Change Counter (bytes `24..28`, big-endian `u32`) of the current
+    /// committed DB head. Used as a defense-in-depth commit barrier so a stale SQLite `PCache`
+    /// can NEVER overwrite a newer remote commit even if every lock check were bypassed.
+    last_committed_change_counter: Option<u32>,
     /// Pointer identities of all `S3MainFile` connections currently holding `>= SQLITE_LOCK_SHARED`.
     /// Remote refreshes NEVER swap `page_index`/`cache` while `shared_readers` is non-empty,
     /// preventing mid-scan torn B-tree reads (`SQLITE_CORRUPT`)!
@@ -1499,6 +1509,9 @@ impl DbInner {
             if !self.mutant_hooks.skip_cache_invalidation {
                 self.cache.invalidate(pgno);
             }
+            if pgno == 1 {
+                self.last_committed_change_counter = None;
+            }
         }
         self.page_index.retain_up_to(self.commit_pages);
         if !self.mutant_hooks.skip_cache_invalidation {
@@ -1525,6 +1538,7 @@ impl DbInner {
         if !is_initial && !self.mutant_hooks.skip_cache_invalidation {
             // Chunk commit replaced one or more 16 MB chunks: clear L1 so no stale page survives.
             self.cache.clear();
+            self.last_committed_change_counter = None;
         }
         self.last_compacted_txid = self.last_compacted_txid.max(manifest.snapshot_txid);
         self.pager_reset_gen = self.pager_reset_gen.wrapping_add(1);
@@ -1573,8 +1587,12 @@ impl DbInner {
         self.object_tags = snap.object_tags;
         if !self.mutant_hooks.skip_cache_invalidation {
             self.cache.clear();
+            self.last_committed_change_counter = None;
             for (pgno, plain) in snap.warm_pages {
-                self.cache.insert(pgno, plain);
+                if pgno == 1 {
+                    self.last_committed_change_counter = page1_change_counter(&plain);
+                }
+                self.cache.insert_main(pgno, plain);
             }
         }
         self.fenced = false;
@@ -1666,10 +1684,15 @@ impl DbInner {
     /// For chunked snapshots (`manifest.chunks` non-empty), ZERO snapshot chunk headers need to be
     /// fetched on cold boot — O(1) RAM page table & 2 WAN RTTs even on a 9 GB–100 GB database!
     fn load_initial_index(&mut self) -> Result<(), VfsError> {
+        let had_prior_state = self.current_txid > 0 || self.commit_pages > 0;
         self.page_index.clear();
         self.cache.clear();
+        self.last_committed_change_counter = None;
         self.current_txid = 0;
         self.commit_pages = 0;
+        if had_prior_state {
+            self.pager_reset_gen = self.pager_reset_gen.wrapping_add(1);
+        }
 
         let manifest_key = self.manifest_key();
         let ltx_prefix = self.ltx_prefix();
@@ -1937,6 +1960,9 @@ impl DbInner {
                         .get(pgno)
                         .is_some_and(|loc| loc.key.as_ref() == chunk_key.as_str())
                 {
+                    if pgno == 1 {
+                        self.last_committed_change_counter = page1_change_counter(&plain);
+                    }
                     self.cache.insert_main(pgno, plain);
                 }
             }
@@ -1965,6 +1991,9 @@ impl DbInner {
                         self.encryption_key.as_ref(),
                         self.allow_plaintext_read,
                     ) {
+                        if pgno == 1 {
+                            self.last_committed_change_counter = page1_change_counter(&plain);
+                        }
                         self.cache.insert_main(pgno, plain);
                     }
             }
@@ -2000,6 +2029,10 @@ impl DbInner {
     /// If another container compacted & GC'd intermediate LTX files since our last sync (creating a
     /// txid gap), transparently reloads the latest compacted snapshot via `load_initial_index()`.
     fn catch_up_inner(&mut self) -> Result<u64, VfsError> {
+        self.catch_up_inner_opts(false)
+    }
+
+    fn catch_up_inner_opts(&mut self, check_manifest: bool) -> Result<u64, VfsError> {
         let old_txid = self.current_txid;
         let ltx_prefix = self.ltx_prefix();
         let start_after = if self.current_txid > 0 {
@@ -2042,6 +2075,35 @@ impl DbInner {
                 None
             };
             items.push((obj.key, inline_sz));
+        }
+
+        // If `ltx/` returned 0 newer frames during a lease claim, also verify `manifest.json`
+        // via 0-byte `If-None-Match` (`304 Not Modified`) so a compaction/GC/restore that removed
+        // all `ltx/` files <= `snapshot_txid` is NEVER missed!
+        if !has_gap && items.is_empty() && check_manifest && self.pin_txid.is_none() {
+            let manifest_obj = if let Some(ref etag) = self.last_manifest_etag {
+                match self.s3.get_object_if_none_match(&self.manifest_key(), etag) {
+                    Ok(opt) => opt,
+                    Err(S3Error::NotFound(_)) => None,
+                    Err(e) => return Err(VfsError::S3(e)),
+                }
+            } else {
+                match self.s3.get_object(&self.manifest_key()) {
+                    Ok(o) => Some(o),
+                    Err(S3Error::NotFound(_)) => None,
+                    Err(e) => return Err(VfsError::S3(e)),
+                }
+            };
+            if let Some(obj) = manifest_obj {
+                if !obj.etag.is_empty() {
+                    self.last_manifest_etag = Some(obj.etag.clone());
+                }
+                if let Ok(m) = serde_json::from_slice::<SnapshotManifest>(&obj.body)
+                    && m.snapshot_txid > self.current_txid
+                {
+                    has_gap = true;
+                }
+            }
         }
 
         if has_gap {
@@ -2099,11 +2161,14 @@ impl DbInner {
                             self.encryption_key.as_ref(),
                             self.allow_plaintext_read,
                         ) {
+                            if pgno == 1 {
+                                self.last_committed_change_counter = page1_change_counter(&plain);
+                            }
                             if let Some(ref mut l2) = l2_guard {
                                 let l2_k = l2_scoped_key(&self.s3_bucket, &loc.key, &self.object_tags);
                                 l2.insert_with_key(&l2_k, loc.start, &plain, self.encryption_key.as_ref());
                             }
-                            self.cache.insert(pgno, plain);
+                            self.cache.insert_main(pgno, plain);
                         }
                 }
             }
@@ -5923,6 +5988,15 @@ impl Drop for FlushGateGuard {
     }
 }
 
+#[inline]
+fn page1_change_counter(page1: &[u8]) -> Option<u32> {
+    if page1.len() >= 28 {
+        Some(u32::from_be_bytes([page1[24], page1[25], page1[26], page1[27]]))
+    } else {
+        None
+    }
+}
+
 /// Lock-free `xSync` commit: holds `inner.lock()` only for sub-millisecond in-memory encoding
 /// and index updates, releasing the mutex across the blocking S3 `PUT If-None-Match: *` so
 /// concurrent readers in the same process continue reading L1/L2 pages at sub-millisecond speed!
@@ -5946,6 +6020,75 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
     }
     if g.dirty_pages.is_empty() && g.pending_truncate_pages.is_none() {
         return Ok(());
+    }
+
+    // DEFENSE-IN-DEPTH CORRUPTION BARRIER #1:
+    // Verify the database state `(commits, pager_reset_gen)` has NOT advanced since this
+    // writer validated its SQLite `PCache` and acquired `RESERVED`.
+    let base_mismatch = g.writer_base_commits != Some(g.commits)
+        || g.writer_base_reset_gen != Some(g.pager_reset_gen);
+    if base_mismatch && !g.mutant_hooks.skip_cache_invalidation {
+        tracing::error!(
+            prefix = %g.prefix,
+            commits = g.commits,
+            writer_base_commits = ?g.writer_base_commits,
+            pager_reset_gen = g.pager_reset_gen,
+            writer_base_reset_gen = ?g.writer_base_reset_gen,
+            "BLOCKED STALE WRITER COMMIT: DB state advanced after RESERVED lock"
+        );
+        g.dirty_pages.clear();
+        g.pending_truncate_pages = None;
+        g.fenced = true;
+        g.fenced_events += 1;
+        g.failed_sync_in_txn = true;
+        g.pager_reset_gen = g.pager_reset_gen.wrapping_add(1);
+        g.lease_held_until = None;
+        g.lease_etag = None;
+        return Err(VfsError::Fenced);
+    }
+
+    // DEFENSE-IN-DEPTH CORRUPTION BARRIER #2 (Page 1 File Change Counter Monotonicity):
+    // Every SQLite commit on a non-empty DB increments Page 1 bytes `24..28` (`change_counter`).
+    // A stale SQLite `PCache` writing on top of a newer remote commit produces `new_cc <= prev_cc`
+    // (or writes without ever reading Page 1 at `current_txid`). Hard-fence BEFORE uploading a
+    // single byte to S3/R2!
+    let new_page1_cc = g.dirty_pages.get(1).and_then(|p1| page1_change_counter(&p1));
+    if g.commit_pages > 0
+        && !g.mutant_hooks.skip_cache_invalidation
+        && let Some(new_cc) = new_page1_cc
+    {
+        let prev_cc = g
+            .staged_pages
+            .get(&1)
+            .and_then(|p| page1_change_counter(p))
+            .or_else(|| g.flushing_pages.get(&1).and_then(|p| page1_change_counter(p)))
+            .or_else(|| g.cache.peek_with(1, page1_change_counter).flatten())
+            .or(g.last_committed_change_counter);
+        let stale_cc = match prev_cc {
+            None => true,
+            Some(prev) => {
+                let delta = new_cc.wrapping_sub(prev);
+                delta == 0 || delta > 64
+            }
+        };
+        if stale_cc {
+            tracing::error!(
+                prefix = %g.prefix,
+                current_txid = g.current_txid,
+                prev_change_counter = ?prev_cc,
+                new_change_counter = new_cc,
+                "BLOCKED STALE SQLITE PCACHE COMMIT: Page 1 File Change Counter did not advance monotonically"
+            );
+            g.dirty_pages.clear();
+            g.pending_truncate_pages = None;
+            g.fenced = true;
+            g.fenced_events += 1;
+            g.failed_sync_in_txn = true;
+            g.pager_reset_gen = g.pager_reset_gen.wrapping_add(1);
+            g.lease_held_until = None;
+            g.lease_etag = None;
+            return Err(VfsError::Fenced);
+        }
     }
 
     // Huge transaction path (e.g. bulk load, CREATE INDEX on multi-GB table, or VACUUM):
@@ -6080,6 +6223,9 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                 // dirty pages were already warmed into L2 under the new chunk keys! Invalidate
                 // ONLY the modified + truncated pages in L1 instead of wiping the whole L1 cache.
                 g.apply_chunk_manifest(&manifest, true);
+                if let Some(cc) = new_page1_cc {
+                    g.last_committed_change_counter = Some(cc);
+                }
                 if !g.mutant_hooks.skip_cache_invalidation {
                     for pg in dirty_pgnos {
                         g.cache.invalidate(pg);
@@ -6088,6 +6234,8 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                 }
                 g.pending_truncate_pages = None;
                 g.commits += 1;
+                g.writer_base_commits = Some(g.commits);
+                g.writer_base_reset_gen = Some(g.pager_reset_gen);
                 g.flushes += 1;
                 g.fenced = false;
                 g.last_write_at = Some(Instant::now());
@@ -6168,8 +6316,12 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         }
         g.staged_pages.retain(|&pg, _| pg <= new_commit_pages);
         g.staged_commit_pages = Some(new_commit_pages);
+        if let Some(cc) = new_page1_cc {
+            g.last_committed_change_counter = Some(cc);
+        }
         g.pending_truncate_pages = None;
         g.commits += 1;
+        g.writer_base_commits = Some(g.commits);
         g.staged_commits += 1;
         if g.staged_since.is_none() {
             g.staged_since = Some(Instant::now());
@@ -6263,8 +6415,12 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                 g.cache.invalidate_above(new_commit_pages);
                 g.commit_pages = new_commit_pages;
                 g.current_txid = next_txid;
+                if let Some(cc) = new_page1_cc {
+                    g.last_committed_change_counter = Some(cc);
+                }
                 g.pending_truncate_pages = None;
                 g.commits += 1;
+                g.writer_base_commits = Some(g.commits);
                 g.flushes += 1;
                 g.fenced = false;
                 g.last_write_at = Some(Instant::now());
@@ -7418,7 +7574,7 @@ fn poll_write_lease_unlocked(arc: &Arc<Mutex<DbInner>>) -> bool {
         ) {
             let mut g = arc.lock();
             if !g.yielding && g.lease_held_until.is_some() {
-                let safety_ms = (ttl_ms - 800).max(400) as u64;
+                let safety_ms = ((ttl_ms * 3) / 4).min(ttl_ms - 800).max(400) as u64;
                 let candidate = req_started + Duration::from_millis(safety_ms);
                 g.lease_held_until = (candidate > Instant::now()).then_some(candidate);
                 g.lease_etag = Some(new_etag);
@@ -7476,6 +7632,7 @@ fn ensure_write_lease_unlocked(
     prev_lock: c_int,
     shared_commits: u64,
     shared_reset_gen: u64,
+    last_seen_reset_gen: u64,
 ) -> Result<(), c_int> {
     let (s3, lock_key, node_id, advertise_addr, ttl_ms) = {
         let mut g = inner.lock();
@@ -7488,25 +7645,43 @@ fn ensure_write_lease_unlocked(
         if g.yielding {
             return Err(ffi::SQLITE_BUSY);
         }
-        // CRITICAL IN-PROCESS MVCC SNAPSHOT SAFETY:
-        // If another pooled connection committed (`commits` changed) or a remote refresh/fence
-        // updated our index (`pager_reset_gen` changed) after this connection entered `SHARED`,
-        // its SQLite pager cache holds stale B-tree pages. Returning `SQLITE_BUSY` makes SQLite
-        // drop `SHARED`, refresh its pager cache, and retry cleanly (ZERO lost updates!), while
-        // NOT falsely triggering when our own background flusher ships already-staged local pages.
-        if prev_lock == ffi::SQLITE_LOCK_SHARED
+        // CRITICAL SNAPSHOT & PCACHE SAFETY:
+        // If another pooled connection committed (`commits` changed), a remote refresh/fence
+        // updated our index (`pager_reset_gen` changed), this connection has not yet observed
+        // the current `pager_reset_gen` via `dbFileVers` (`last_seen_reset_gen`), or a deferred
+        // `pending_refresh` (Frames / Snapshot / NeedsReload) is waiting, SQLite's pager cache
+        // may hold stale B-tree/freelist pages! Return `SQLITE_BUSY` so SQLite drops its lock,
+        // refreshes its pager cache via `dbFileVers`, and retries cleanly — while NOT falsely
+        // triggering when our own Batched background flusher persists already-staged local pages.
+        let snapshot_stale = (prev_lock >= ffi::SQLITE_LOCK_SHARED
             && (g.commits != shared_commits
                 || g.pager_reset_gen != shared_reset_gen
-                || g.pending_refresh
-                    .as_ref()
-                    .map(|p| p.max_txid() > g.current_txid)
-                    .unwrap_or(false))
-        {
+                || g.pending_refresh.is_some()))
+            || last_seen_reset_gen != g.pager_reset_gen;
+        if snapshot_stale {
+            if g.writer_owner == Some(file_id) {
+                g.writer_owner = None;
+                g.writer_lock_level = ffi::SQLITE_LOCK_NONE;
+                g.writer_base_commits = None;
+                g.writer_base_reset_gen = None;
+            }
             return Err(ffi::SQLITE_BUSY);
         }
         if !g.write_lease_enabled || g.pin_txid.is_some() {
+            if g.fenced && g.pin_txid.is_none() {
+                // Force fenced non-lease writer to drop SHARED and catch up before writing.
+                if g.writer_owner == Some(file_id) {
+                    g.writer_owner = None;
+                    g.writer_lock_level = ffi::SQLITE_LOCK_NONE;
+                    g.writer_base_commits = None;
+                    g.writer_base_reset_gen = None;
+                }
+                return Err(ffi::SQLITE_BUSY);
+            }
             g.writer_owner = Some(file_id);
             g.writer_lock_level = g.writer_lock_level.max(ffi::SQLITE_LOCK_RESERVED);
+            g.writer_base_commits = Some(g.commits);
+            g.writer_base_reset_gen = Some(g.pager_reset_gen);
             return Ok(());
         }
         if g.lease_held_until
@@ -7515,6 +7690,8 @@ fn ensure_write_lease_unlocked(
         {
             g.writer_owner = Some(file_id);
             g.writer_lock_level = g.writer_lock_level.max(ffi::SQLITE_LOCK_RESERVED);
+            g.writer_base_commits = Some(g.commits);
+            g.writer_base_reset_gen = Some(g.pager_reset_gen);
             return Ok(());
         }
         // Reserve local writer slot while acquiring remote lease lock-free.
@@ -7537,6 +7714,8 @@ fn ensure_write_lease_unlocked(
                 if g.writer_owner == Some(file_id) {
                     g.writer_owner = None;
                     g.writer_lock_level = ffi::SQLITE_LOCK_NONE;
+                    g.writer_base_commits = None;
+                    g.writer_base_reset_gen = None;
                 }
                 return Err(ffi::SQLITE_BUSY);
             }
@@ -7548,26 +7727,49 @@ fn ensure_write_lease_unlocked(
                 if g.writer_owner == Some(file_id) {
                     g.writer_owner = None;
                     g.writer_lock_level = ffi::SQLITE_LOCK_NONE;
+                    g.writer_base_commits = None;
+                    g.writer_base_reset_gen = None;
                 }
                 return Err(ffi::SQLITE_BUSY);
             }
-            // Apply any already-fetched pending refresh before checking S3 for any newer frames.
-            if let Some(PendingRemoteRefresh::Frames(frames)) = g.pending_refresh.take() {
-                let _ = g.apply_fetched_frames(frames);
-            } else if let Some(PendingRemoteRefresh::Snapshot(snap)) = g.pending_refresh.take() {
-                let _ = g.apply_preloaded_snapshot(*snap);
+            // Apply ALL variants of any already-fetched pending refresh (including `NeedsReload`)
+            // BEFORE checking S3 for any newer frames or manifest updates!
+            let pre_claim_txid = g.current_txid;
+            let pre_claim_reset_gen = g.pager_reset_gen;
+            match g.pending_refresh.take() {
+                Some(PendingRemoteRefresh::Frames(frames)) => {
+                    let _ = g.apply_fetched_frames(frames);
+                }
+                Some(PendingRemoteRefresh::Snapshot(snap)) => {
+                    let _ = g.apply_preloaded_snapshot(*snap);
+                }
+                Some(PendingRemoteRefresh::NeedsReload) if g.load_initial_index().is_err() => {
+                    if g.writer_owner == Some(file_id) {
+                        g.writer_owner = None;
+                        g.writer_lock_level = ffi::SQLITE_LOCK_NONE;
+                        g.writer_base_commits = None;
+                        g.writer_base_reset_gen = None;
+                    }
+                    return Err(ffi::SQLITE_BUSY);
+                }
+                Some(PendingRemoteRefresh::NeedsReload) | None => {}
             }
-            let applied = match g.catch_up_inner() {
+            let catch_up_applied = match g.catch_up_inner_opts(true) {
                 Ok(n) => n,
                 Err(_) => {
                     if g.writer_owner == Some(file_id) {
                         g.writer_owner = None;
                         g.writer_lock_level = ffi::SQLITE_LOCK_NONE;
+                        g.writer_base_commits = None;
+                        g.writer_base_reset_gen = None;
                     }
                     return Err(ffi::SQLITE_BUSY);
                 }
             };
-            if applied > 0 {
+            let remote_advanced = catch_up_applied > 0
+                || g.current_txid != pre_claim_txid
+                || g.pager_reset_gen != pre_claim_reset_gen;
+            if remote_advanced {
                 // Another container advanced S3 while we didn't hold the write lease: any
                 // leftover local `staged_pages` belonged to a superseded pre-freeze timeline
                 // and MUST be discarded so they can never overwrite the newer S3 commits!
@@ -7577,13 +7779,15 @@ fn ensure_write_lease_unlocked(
                 g.staged_since = None;
                 g.pending_ambiguous_flush = None;
             }
-            let safety_ms = (ttl_ms - 800).max(400) as u64;
+            let safety_ms = ((ttl_ms * 3) / 4).min(ttl_ms - 800).max(400) as u64;
             let candidate = req_started + Duration::from_millis(safety_ms);
             if candidate <= Instant::now() {
                 // Claim + catch-up took longer than our lease safety margin; force a clean retry!
                 if g.writer_owner == Some(file_id) {
                     g.writer_owner = None;
                     g.writer_lock_level = ffi::SQLITE_LOCK_NONE;
+                    g.writer_base_commits = None;
+                    g.writer_base_reset_gen = None;
                 }
                 g.lease_held_until = None;
                 g.lease_etag = None;
@@ -7596,17 +7800,28 @@ fn ensure_write_lease_unlocked(
             g.known_owner_addr = g.advertise_addr.clone();
             g.fenced = false;
             g.last_write_at = Some(Instant::now());
-            // CRITICAL SQLITE PAGER SAFETY: if SQLite was upgrading an existing SHARED lock and
-            // remote txids were applied, return SQLITE_BUSY ONCE (while KEEPING our newly acquired
-            // lease in RAM!) so SQLite releases SHARED, re-reads Page 1's File Change Counter on
-            // the next busy_timeout tick, and re-enters RESERVED in ~50 ns on the fresh B-tree!
-            if applied > 0 && prev_lock == ffi::SQLITE_LOCK_SHARED {
+            // CRITICAL SQLITE PAGER SAFETY (applies to SHARED, RESERVED, PENDING, AND stale NONE!):
+            // If ANY remote txid or pending_refresh advanced `pager_reset_gen` since this
+            // connection last validated `dbFileVers`, return `SQLITE_BUSY` ONCE (while KEEPING our
+            // newly acquired lease in RAM!) so SQLite releases its lock, re-reads Page 1's File
+            // Change Counter (receiving our synthetic `pager_reset_gen` token and purging 100% of
+            // stale `PCache` pages!), and re-enters `RESERVED` in ~50 ns!
+            let state_changed = remote_advanced
+                || (prev_lock >= ffi::SQLITE_LOCK_SHARED
+                    && (g.pager_reset_gen != shared_reset_gen
+                        || g.commits != shared_commits))
+                || last_seen_reset_gen != g.pager_reset_gen;
+            if state_changed {
                 if g.writer_owner == Some(file_id) {
                     g.writer_owner = None;
                     g.writer_lock_level = ffi::SQLITE_LOCK_NONE;
+                    g.writer_base_commits = None;
+                    g.writer_base_reset_gen = None;
                 }
                 return Err(ffi::SQLITE_BUSY);
             }
+            g.writer_base_commits = Some(g.commits);
+            g.writer_base_reset_gen = Some(g.pager_reset_gen);
             Ok(())
         }
         LeaseClaim::Busy {
@@ -7621,6 +7836,8 @@ fn ensure_write_lease_unlocked(
             if g.writer_owner == Some(file_id) {
                 g.writer_owner = None;
                 g.writer_lock_level = ffi::SQLITE_LOCK_NONE;
+                g.writer_base_commits = None;
+                g.writer_base_reset_gen = None;
             }
             Err(ffi::SQLITE_BUSY)
         }
@@ -7629,6 +7846,8 @@ fn ensure_write_lease_unlocked(
             if g.writer_owner == Some(file_id) {
                 g.writer_owner = None;
                 g.writer_lock_level = ffi::SQLITE_LOCK_NONE;
+                g.writer_base_commits = None;
+                g.writer_base_reset_gen = None;
             }
             Err(ffi::SQLITE_BUSY)
         }
@@ -8819,6 +9038,9 @@ impl S3SqliteDb {
             failed_sync_in_txn: false,
             writer_owner: None,
             writer_lock_level: ffi::SQLITE_LOCK_NONE,
+            writer_base_commits: None,
+            writer_base_reset_gen: None,
+            last_committed_change_counter: None,
             shared_readers: HashSet::new(),
             readers_with_data_reads: HashSet::new(),
             pending_refresh: None,
@@ -9617,6 +9839,8 @@ unsafe extern "C" fn main_close(file: *mut ffi::sqlite3_file) -> c_int {
                 if g.writer_owner == Some(file_id) {
                     g.writer_owner = None;
                     g.writer_lock_level = ffi::SQLITE_LOCK_NONE;
+                    g.writer_base_commits = None;
+                    g.writer_base_reset_gen = None;
                     g.failed_sync_in_txn = false;
                     if !g.mutant_hooks.skip_dirty_clear_on_fence {
                         g.dirty_pages.clear();
@@ -9801,6 +10025,23 @@ unsafe extern "C" fn main_read(
             };
             out[copied..copied + take].copy_from_slice(&page[in_page..in_page + take]);
             copied += take;
+        }
+
+        // Capture the real committed SQLite Page 1 File Change Counter (bytes 24..28) BEFORE
+        // substituting any synthetic `pager_reset_gen` token, so our defense-in-depth commit
+        // barrier always knows the true committed counter at `current_txid`.
+        if (!is_writer || !g.dirty_pages.contains_key(1))
+            && req_start <= 24
+            && req_start + (avail as u64) >= 28
+        {
+            let cc_off = (24 - req_start) as usize;
+            let real_cc = u32::from_be_bytes([
+                out[cc_off],
+                out[cc_off + 1],
+                out[cc_off + 2],
+                out[cc_off + 3],
+            ]);
+            g.last_committed_change_counter = Some(real_cc);
         }
 
         // CRITICAL SQLITE PCACHE INVALIDATION:
@@ -10008,6 +10249,7 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                 prev,
                 f.shared_commits,
                 f.shared_reset_gen,
+                f.last_seen_reset_gen,
             ) {
                 return rc;
             }
@@ -10077,7 +10319,7 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                 {
                     if (force_fence_catchup || g.refresh_interval_ms == 0) && idle_for_swap {
                         if !needs_reload_sync {
-                            let _ = g.catch_up_inner();
+                            let _ = g.catch_up_inner_opts(force_fence_catchup);
                         }
                         None
                     } else if force_fence_catchup || g.refresh_interval_ms == 0 {
@@ -10132,6 +10374,8 @@ unsafe extern "C" fn main_unlock(file: *mut ffi::sqlite3_file, e_lock: c_int) ->
                 if g.writer_owner == Some(file_id) {
                     g.writer_owner = None;
                     g.writer_lock_level = ffi::SQLITE_LOCK_NONE;
+                    g.writer_base_commits = None;
+                    g.writer_base_reset_gen = None;
                     g.failed_sync_in_txn = false;
                     // Any dirty pages still lingering when the ACTIVE WRITER unlocks belonged to a
                     // rolled-back transaction. NEVER clear dirty_pages when a concurrent pooled reader
@@ -11121,6 +11365,9 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         failed_sync_in_txn: false,
         writer_owner: None,
         writer_lock_level: ffi::SQLITE_LOCK_NONE,
+        writer_base_commits: None,
+        writer_base_reset_gen: None,
+        last_committed_change_counter: None,
         shared_readers: HashSet::new(),
         readers_with_data_reads: HashSet::new(),
         pending_refresh: None,
@@ -13645,7 +13892,7 @@ mod tests {
         opts.write_lease = true;
         let db = S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
         db.state.inner.lock().yielding = true;
-        let rc = ensure_write_lease_unlocked(&db.state.inner, 1, ffi::SQLITE_LOCK_NONE, 0, 0);
+        let rc = ensure_write_lease_unlocked(&db.state.inner, 1, ffi::SQLITE_LOCK_NONE, 0, 0, 0);
         assert_eq!(rc, Err(ffi::SQLITE_BUSY));
         db.state.inner.lock().yielding = false;
 
@@ -15766,6 +16013,461 @@ mod tests {
         assert!(
             expanded.len() >= 2,
             "push hot_page_ranges must include discovered B-tree interior pages (got {expanded:?})"
+        );
+    }
+
+    /// Deterministic repro for Bug 1A:
+    /// Process B enters `SHARED` at txid=N with hot SQLite `PCache`, Process A commits txid=N+1
+    /// allocating freelist pages, and a background catch-up deposits txid=N+1 into Process B's
+    /// `pending_refresh` right during `try_claim_or_request_yield`.
+    /// Process B MUST NEVER commit stale txid=N `PCache` mutations on top of txid=N+1!
+    #[test]
+    fn repro_pending_refresh_during_lease_claim_never_corrupts_db() {
+        let base_store = Arc::new(MemStore::default());
+        let prefix = "repro-bug1a";
+
+        // 1. Seed schema + create & delete rows so the DB has freelist pages ready to allocate!
+        let mut init_opts = S3VfsOptions::new(prefix);
+        init_opts.sync_mode = SyncMode::Strict;
+        init_opts.write_lease = true;
+        init_opts.write_lease_ttl_ms = 2_000;
+        init_opts.refresh_interval_ms = 0;
+        let db_a = S3SqliteDb::open_with_store(base_store.clone(), init_opts.clone()).unwrap();
+        db_a.conn()
+            .execute_batch(
+                "CREATE TABLE cache_locks (key TEXT PRIMARY KEY, owner TEXT NOT NULL, expiration INTEGER NOT NULL);
+                 CREATE TABLE jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, queue TEXT NOT NULL, payload TEXT NOT NULL);
+                 CREATE TABLE pipeline_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL);",
+            )
+            .unwrap();
+        {
+            let tx = db_a.conn().unchecked_transaction().unwrap();
+            let big = "Z".repeat(3000);
+            for i in 1..=30i64 {
+                tx.execute(
+                    "INSERT INTO pipeline_runs (body) VALUES (?1)",
+                    [format!("{big}-{i}")],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        // Free half the pages into SQLite's freelist so concurrent writers compete for the exact same page numbers!
+        db_a.conn()
+            .execute("DELETE FROM pipeline_runs WHERE id % 2 = 0", [])
+            .unwrap();
+        db_a.conn()
+            .execute(
+                "INSERT INTO cache_locks VALUES ('tick-0', 'a', 100)",
+                [],
+            )
+            .unwrap();
+
+        // 2. Open Process B with a store wrapper that triggers a remote write from Process A +
+        //    deposits the new frame into Process B's `pending_refresh` right when Process B
+        //    claims `write_lock.json`!
+        let hook_inner: Arc<Mutex<Option<Arc<Mutex<DbInner>>>>> = Arc::new(Mutex::new(None));
+        let hook_fired = Arc::new(AtomicBool::new(false));
+        let hook_arm = Arc::new(AtomicBool::new(false));
+
+        #[derive(Clone)]
+        struct RaceHookStore {
+            inner: Arc<MemStore>,
+            prefix: String,
+            b_inner: Arc<Mutex<Option<Arc<Mutex<DbInner>>>>>,
+            arm: Arc<AtomicBool>,
+            fired: Arc<AtomicBool>,
+        }
+        impl BlockingObjectStore for RaceHookStore {
+            fn ensure_bucket(&self) -> Result<(), S3Error> {
+                self.inner.ensure_bucket()
+            }
+            fn get_object(&self, key: &str) -> Result<litebucket_cas::ObjectData, S3Error> {
+                let res = self.inner.get_object(key);
+                if key.ends_with("/write_lock.json")
+                    && self.arm.load(Ordering::SeqCst)
+                    && !self.fired.swap(true, Ordering::SeqCst)
+                {
+                    // Simulate `spawn_background_catch_up` landing Process A's new LTX frame into
+                    // Process B's `pending_refresh` while Process B is inside `try_claim_or_request_yield`!
+                    if let Some(b_arc) = self.b_inner.lock().clone() {
+                        let cur_tx = b_arc.lock().current_txid;
+                        let ltx_prefix = format!("{}/ltx/", self.prefix);
+                        let mut objs = self.inner.list_prefix(&ltx_prefix).unwrap();
+                        objs.sort_by(|a, b| a.key.cmp(&b.key));
+                        let mut frames = Vec::new();
+                        for o in objs {
+                            if let Some(txid) = parse_txid_from_key(&o.key)
+                                && txid > cur_tx
+                            {
+                                let (hdr, pgnos) =
+                                    fetch_ltx_header_and_index_store(self.inner.as_ref(), &o.key)
+                                        .unwrap();
+                                frames.push(FetchedRemoteFrame::Standard {
+                                    key: o.key,
+                                    hdr,
+                                    pgnos,
+                                });
+                            }
+                        }
+                        if !frames.is_empty() {
+                            b_arc
+                                .lock()
+                                .stash_pending_refresh(PendingRemoteRefresh::Frames(frames));
+                        }
+                    }
+                }
+                res
+            }
+            fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<bytes::Bytes, S3Error> {
+                self.inner.get_range(key, start, end_inclusive)
+            }
+            fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+                self.inner.put_object(key, body)
+            }
+            fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+                self.inner.put_if_none_match(key, body)
+            }
+            fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error> {
+                self.inner.put_if_match(key, body, etag)
+            }
+            fn delete_object(&self, key: &str) -> Result<(), S3Error> {
+                self.inner.delete_object(key)
+            }
+            fn list_prefix(&self, prefix: &str) -> Result<Vec<litebucket_cas::ListedObject>, S3Error> {
+                self.inner.list_prefix(prefix)
+            }
+            fn metrics_snapshot(&self) -> litebucket_cas::S3MetricsSnapshot {
+                self.inner.metrics_snapshot()
+            }
+            fn reset_metrics(&self) {
+                self.inner.reset_metrics()
+            }
+        }
+
+        let hook_store = Arc::new(RaceHookStore {
+            inner: base_store.clone(),
+            prefix: prefix.to_owned(),
+            b_inner: hook_inner.clone(),
+            arm: hook_arm.clone(),
+            fired: hook_fired.clone(),
+        });
+
+        let mut b_opts = S3VfsOptions::new(prefix);
+        b_opts.sync_mode = SyncMode::Strict;
+        b_opts.write_lease = true;
+        b_opts.write_lease_ttl_ms = 2_000;
+        b_opts.refresh_interval_ms = 60_000; // Keep Process B's PCache pinned on txid=N until write!
+        let db_b = S3SqliteDb::open_with_store(hook_store.clone(), b_opts).unwrap();
+        *hook_inner.lock() = Some(Arc::clone(&db_b.state.inner));
+
+        // Warm Process B's SQLite PCache on all tables + page 1 + freelist at txid=N.
+        let _: i64 = db_b
+            .conn()
+            .query_row("SELECT COUNT(*) FROM cache_locks", [], |r| r.get(0))
+            .unwrap();
+        let _: i64 = db_b
+            .conn()
+            .query_row("SELECT COUNT(*) FROM pipeline_runs", [], |r| r.get(0))
+            .unwrap();
+        let _: i64 = db_b
+            .conn()
+            .query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get(0))
+            .unwrap();
+
+        // 3. Process A now allocates freelist pages into `jobs` and releases its lease!
+        {
+            let tx = db_a.conn().unchecked_transaction().unwrap();
+            let payload = "A".repeat(3000);
+            for i in 1..=8i64 {
+                tx.execute(
+                    "INSERT INTO jobs (queue, payload) VALUES ('default', ?1)",
+                    [format!("{payload}-{i}")],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        release_write_lease_unlocked(&db_a.state.inner);
+
+        // 4. Arm the race hook and have Process B allocate freelist pages into `pipeline_runs`!
+        //    BEFORE the fix: `pending_refresh` applies Process A's commit during lease claim,
+        //    `catch_up_inner()` returns 0, `RESERVED` succeeds with stale PCache, and Process B
+        //    re-allocates the EXACT same freelist pages as Process A -> CORRUPTS THE DB!
+        hook_arm.store(true, Ordering::SeqCst);
+        {
+            let payload = "B".repeat(3000);
+            for i in 1..=4i64 {
+                db_b.conn()
+                    .execute(
+                        "INSERT INTO pipeline_runs (body) VALUES (?1)",
+                        [format!("{payload}-{i}")],
+                    )
+                    .unwrap();
+            }
+        }
+        assert!(hook_fired.load(Ordering::SeqCst), "race hook must have fired");
+
+        // 5. Cold verify from S3: `PRAGMA integrity_check` MUST be `"ok"` AND both A's jobs
+        //    AND B's pipeline_runs MUST be intact!
+        let mut v_opts = S3VfsOptions::new(prefix);
+        v_opts.warmup_mode = WarmupMode::Off;
+        let verifier = S3SqliteDb::open_with_store(base_store.clone(), v_opts).unwrap();
+        let checks: Vec<String> = verifier
+            .conn()
+            .prepare("PRAGMA integrity_check")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(
+            checks,
+            vec!["ok".to_string()],
+            "DB corrupted after pending_refresh lease-claim race: {checks:?}"
+        );
+        let jobs_cnt: i64 = verifier
+            .conn()
+            .query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(jobs_cnt, 8, "Process A's committed jobs must not be lost");
+    }
+
+    /// Defense-in-depth Barrier #2 test:
+    /// Even if a stale `PCache` somehow reached `sync_commit_unlocked` with a Page 1 whose
+    /// SQLite File Change Counter (bytes 24..28) failed to advance past `last_committed_change_counter`,
+    /// `sync_commit_unlocked` MUST hard-fence and upload ZERO bytes to S3!
+    #[test]
+    fn sync_commit_change_counter_barrier_blocks_stale_pcache_commit() {
+        let store = Arc::new(MemStore::default());
+        let mut opts = S3VfsOptions::new("cc-barrier");
+        opts.sync_mode = SyncMode::Strict;
+        opts.write_lease = false;
+        let db = S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
+        db.conn()
+            .execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'ok');")
+            .unwrap();
+
+        let tx_before = db.stats().current_txid;
+        let p1 = db.state.inner.lock().cache.get_vec(1).expect("page 1 cached");
+        let cur_cc = page1_change_counter(&p1).expect("valid page 1 header");
+
+        // Simulate a stale SQLite PCache writing Page 1 with the SAME (non-advancing) change_counter!
+        {
+            let mut g = db.state.inner.lock();
+            g.writer_base_commits = Some(g.commits);
+            g.writer_base_reset_gen = Some(g.pager_reset_gen);
+            g.last_committed_change_counter = Some(cur_cc);
+            g.dirty_pages.insert(1, p1.clone()).unwrap();
+        }
+        store.reset_metrics();
+        let res = sync_commit_unlocked(&db.state.inner);
+        assert!(
+            matches!(res, Err(VfsError::Fenced)),
+            "stale Page 1 change_counter must be hard-fenced before S3 PUT, got {res:?}"
+        );
+        assert_eq!(
+            store.metrics_snapshot().put_requests,
+            0,
+            "stale commit must upload ZERO objects to S3"
+        );
+        assert_eq!(db.stats().current_txid, tx_before);
+    }
+
+    /// Full multi-process concurrent stress test reproducing `rebulk-data`'s exact 3-process
+    /// topology (`serve`, `queue:work`, `schedule:work`) sharing one bucket with `SyncMode::Strict`,
+    /// `write_lease = true`, aggressive compaction (`compact_every = 8`), background refreshes,
+    /// and heavy freelist/B-tree churn across `cache_locks`, `jobs`, `pipeline_runs`, and `sessions`.
+    #[test]
+    fn multi_process_rebulk_data_stress_three_concurrent_writers_with_compaction() {
+        let store = Arc::new(MemStore::default());
+        let prefix = "rebulk-control-stress";
+
+        // Bootstrap schema + freelist pages
+        {
+            let mut init = S3VfsOptions::new(prefix);
+            init.sync_mode = SyncMode::Strict;
+            init.write_lease = true;
+            init.write_lease_ttl_ms = 1_200;
+            init.compact_every_txids = 8;
+            init.refresh_interval_ms = 5;
+            let db = S3SqliteDb::open_with_store(store.clone(), init).unwrap();
+            db.conn()
+                .execute_batch(
+                    "CREATE TABLE cache_locks (key TEXT PRIMARY KEY, owner TEXT NOT NULL, expiration INTEGER NOT NULL);
+                     CREATE TABLE jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, queue TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, payload TEXT NOT NULL);
+                     CREATE TABLE pipeline_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL, body TEXT NOT NULL);
+                     CREATE TABLE sessions (id TEXT PRIMARY KEY, payload TEXT NOT NULL, last_activity INTEGER NOT NULL);",
+                )
+                .unwrap();
+            let tx = db.conn().unchecked_transaction().unwrap();
+            let pad = "S".repeat(2500);
+            for i in 1..=20i64 {
+                tx.execute(
+                    "INSERT INTO pipeline_runs (source, body) VALUES ('seed', ?1)",
+                    [format!("{pad}-{i}")],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+            db.conn()
+                .execute("DELETE FROM pipeline_runs WHERE id % 2 = 0", [])
+                .unwrap();
+            release_write_lease_unlocked(&db.state.inner);
+        }
+
+        let make_proc = |store: Arc<MemStore>| {
+            let mut o = S3VfsOptions::new(prefix);
+            o.sync_mode = SyncMode::Strict;
+            o.write_lease = true;
+            o.write_lease_ttl_ms = 1_200;
+            o.compact_every_txids = 8;
+            o.refresh_interval_ms = 5;
+            o.disk_cache_bytes = 0;
+            S3SqliteDb::open_with_store(store, o).unwrap()
+        };
+
+        let proc_serve = make_proc(store.clone());
+        let proc_queue = make_proc(store.clone());
+        let proc_sched = make_proc(store.clone());
+
+        let committed_runs = Arc::new(AtomicUsize::new(0));
+        let committed_jobs = Arc::new(AtomicUsize::new(0));
+        let committed_sessions = Arc::new(AtomicUsize::new(0));
+
+        // Helper: retry SQLITE_BUSY (the normal application contract under multi-process Strict mode)
+        fn exec_retry(conn: &Connection, mut f: impl FnMut(&Connection) -> rusqlite::Result<()>) -> bool {
+            for _ in 0..40 {
+                match f(conn) {
+                    Ok(()) => return true,
+                    Err(rusqlite::Error::SqliteFailure(err, _))
+                        if err.code == rusqlite::ErrorCode::DatabaseBusy
+                            || err.code == rusqlite::ErrorCode::DatabaseLocked =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("unexpected SQLite error during concurrent stress: {e}"),
+                }
+            }
+            false
+        }
+
+        std::thread::scope(|s| {
+            // Process 1: `schedule:work` — cache_locks + enqueue jobs
+            let jobs_ok = Arc::clone(&committed_jobs);
+            s.spawn(move || {
+                let payload = "J".repeat(2400);
+                for i in 0..20usize {
+                    let key = format!("sched-lock-{}", i % 5);
+                    exec_retry(proc_sched.conn(), |c| {
+                        c.execute(
+                            "INSERT OR REPLACE INTO cache_locks (key, owner, expiration) VALUES (?1, 'sched', ?2)",
+                            rusqlite::params![&key, (i as i64) + 1000],
+                        )?;
+                        Ok(())
+                    });
+                    if exec_retry(proc_sched.conn(), |c| {
+                        c.execute(
+                            "INSERT INTO jobs (queue, payload) VALUES ('default', ?1)",
+                            [format!("{payload}-{i}")],
+                        )?;
+                        Ok(())
+                    }) {
+                        jobs_ok.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if i % 3 == 0 {
+                        exec_retry(proc_sched.conn(), |c| {
+                            c.execute("DELETE FROM cache_locks WHERE key = ?1", [&key])?;
+                            Ok(())
+                        });
+                    }
+                    let _ = proc_sched.poll_write_lease_once();
+                }
+                release_write_lease_unlocked(&proc_sched.state.inner);
+            });
+
+            // Process 2: `queue:work` — poll/update/delete jobs + insert pipeline_runs (freelist churn!)
+            let runs_ok = Arc::clone(&committed_runs);
+            s.spawn(move || {
+                let body = "R".repeat(2600);
+                for i in 0..20usize {
+                    let _: i64 = proc_queue
+                        .conn()
+                        .query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get(0))
+                        .unwrap_or(0);
+                    if exec_retry(proc_queue.conn(), |c| {
+                        c.execute(
+                            "INSERT INTO pipeline_runs (source, body) VALUES ('worker', ?1)",
+                            [format!("{body}-{i}")],
+                        )?;
+                        Ok(())
+                    }) {
+                        runs_ok.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if i % 2 == 0 {
+                        exec_retry(proc_queue.conn(), |c| {
+                            c.execute(
+                                "DELETE FROM jobs WHERE id = (SELECT MIN(id) FROM jobs)",
+                                [],
+                            )?;
+                            Ok(())
+                        });
+                    }
+                    let _ = proc_queue.poll_write_lease_once();
+                }
+                release_write_lease_unlocked(&proc_queue.state.inner);
+            });
+
+            // Process 3: `serve` — sessions writes + read queries
+            let sess_ok = Arc::clone(&committed_sessions);
+            s.spawn(move || {
+                let payload = "W".repeat(1800);
+                for i in 0..20usize {
+                    let _: i64 = proc_serve
+                        .conn()
+                        .query_row("SELECT COUNT(*) FROM pipeline_runs", [], |r| r.get(0))
+                        .unwrap_or(0);
+                    if exec_retry(proc_serve.conn(), |c| {
+                        c.execute(
+                            "INSERT OR REPLACE INTO sessions (id, payload, last_activity) VALUES (?1, ?2, ?3)",
+                            rusqlite::params![format!("sess-{}", i % 10), format!("{payload}-{i}"), i as i64],
+                        )?;
+                        Ok(())
+                    }) {
+                        sess_ok.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let _ = proc_serve.poll_write_lease_once();
+                }
+                release_write_lease_unlocked(&proc_serve.state.inner);
+            });
+        });
+
+        assert!(
+            committed_jobs.load(Ordering::Relaxed) >= 5
+                && committed_runs.load(Ordering::Relaxed) >= 5
+                && committed_sessions.load(Ordering::Relaxed) >= 5,
+            "all 3 concurrent processes must make write progress (jobs={}, runs={}, sess={})",
+            committed_jobs.load(Ordering::Relaxed),
+            committed_runs.load(Ordering::Relaxed),
+            committed_sessions.load(Ordering::Relaxed)
+        );
+
+        // Cold-open a brand new verifier straight from S3 and run full PRAGMA integrity_check!
+        let mut v_opts = S3VfsOptions::new(prefix);
+        v_opts.warmup_mode = WarmupMode::Off;
+        let verifier = S3SqliteDb::open_with_store(store.clone(), v_opts).unwrap();
+        let checks: Vec<String> = verifier
+            .conn()
+            .prepare("PRAGMA integrity_check")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(
+            checks,
+            vec!["ok".to_string()],
+            "DB corrupted after 3-process concurrent stress + compaction: {checks:?}"
         );
     }
 }
