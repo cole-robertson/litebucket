@@ -18,6 +18,7 @@ rsync -a --delete "$SRC/ruby/litebucket/" "$DST/ruby/litebucket/"
 rsync -a --delete "$SRC/.github/workflows/" "$DST/.github/workflows/"
 rsync -a --delete "$SRC/scripts/" "$DST/scripts/"
 rsync -a --delete --exclude node_modules --exclude .wrangler --exclude dist "$SRC/docs-site/" "$DST/docs-site/"
+cp "$SRC/Cargo.toml" "$DST/Cargo.toml"
 cp "$SRC/README.md" "$DST/README.md"
 
 # Public repo resolves `laravel-tenanted` from crates.io (not sibling monorepo path).

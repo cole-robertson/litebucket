@@ -19,7 +19,7 @@ homepage = "https://litebucket.dev"
 repository = "https://github.com/cole-robertson/litebucket"
 
 [workspace.dependencies]
-aes-gcm = "0.10"
+aes-gcm = { version = "0.10", features = ["zeroize"] }
 axum = "0.8"
 base64 = "0.22"
 bytes = "1"
@@ -30,11 +30,10 @@ hmac = "0.12"
 http = "1"
 parking_lot = "0.12"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "json", "blocking"] }
-rusqlite = { version = "0.37", features = ["bundled", "limits"] }
+rusqlite = { version = "0.43", features = ["bundled", "limits"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite"] }
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal", "process", "io-util"] }
 tower = "0.5"
