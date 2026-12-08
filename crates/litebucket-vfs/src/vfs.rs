@@ -174,9 +174,17 @@ pub(crate) fn is_sqlite_btree_structural_page(pgno: u32, page: &[u8], commit_pag
         && 12usize.saturating_add(cell_count.saturating_mul(2)) <= page.len()
 }
 
-/// Merge prioritized B-tree `structural` pages and hottest recently accessed `live_hot` pages
-/// into sorted, coalesced `[start_pgno, count]` runs strictly bounded by `max_pages` and
+/// Merge page 1, hottest recently accessed `live_hot` pages (priority), and B-tree `structural`
+/// pages into sorted, coalesced `[start_pgno, count]` runs strictly bounded by `max_pages` and
 /// `MAX_HOT_PAGE_RANGES` / `MAX_HOT_PAGES_TOTAL`.
+///
+/// Priority order prevents >10 GB DBs with tens of thousands of cold-table interior pages from
+/// starving the actively queried `live_hot` working set (which already includes hot B-tree
+/// interior pages), and preserves high-priority ranges even when `MAX_HOT_PAGE_RANGES` is tight:
+/// 1. Page 1 (`sqlite_master` + header)
+/// 2. `live_hot` (hottest-first, up to 75% of budget)
+/// 3. `structural` B-tree interior pages (filling up to budget)
+/// 4. Remaining `live_hot` pages (using any leftover budget)
 pub(crate) fn encode_hot_page_ranges(
     structural: &[u32],
     live_hot: &[u32],
@@ -187,9 +195,45 @@ pub(crate) fn encode_hot_page_ranges(
     if commit_pages == 0 || cap == 0 {
         return Vec::new();
     }
-    let mut selected = HashSet::with_capacity(cap.min(1024));
-    // Always prioritize page 1 + interior B-tree structural pages first so cold B-tree root-to-leaf
-    // traversal runs at 0 RTT!
+    let mut selected: BTreeSet<u32> = BTreeSet::new();
+    let mut range_count: usize = 0;
+
+    let try_insert = |pg: u32,
+                      limit: usize,
+                      selected: &mut BTreeSet<u32>,
+                      range_count: &mut usize|
+     -> bool {
+        if pg == 0 || pg > commit_pages || selected.len() >= limit || selected.contains(&pg) {
+            return false;
+        }
+        let has_prev = pg > 1 && selected.contains(&(pg - 1));
+        let has_next = selected.contains(&(pg + 1));
+        if !has_prev && !has_next && *range_count >= MAX_HOT_PAGE_RANGES {
+            return false;
+        }
+        selected.insert(pg);
+        match (has_prev, has_next) {
+            (true, true) => *range_count = range_count.saturating_sub(1),
+            (false, false) => *range_count += 1,
+            _ => {}
+        }
+        true
+    };
+
+    // 1. Page 1 always goes in first (`sqlite_master` + DB header).
+    try_insert(1, cap, &mut selected, &mut range_count);
+
+    // 2. Reserve up to 75% of budget for `live_hot` (already ordered hottest-first; naturally
+    //    includes every actively traversed B-tree interior + hot leaf page even on 10–100 GB DBs).
+    let live_primary_limit = ((cap.saturating_mul(3)) / 4).max(1).min(cap);
+    for &pg in live_hot {
+        if selected.len() >= live_primary_limit {
+            break;
+        }
+        try_insert(pg, live_primary_limit, &mut selected, &mut range_count);
+    }
+
+    // 3. Add structural B-tree interior pages up to `cap`.
     let mut struct_sorted: Vec<u32> = structural
         .iter()
         .copied()
@@ -201,41 +245,35 @@ pub(crate) fn encode_hot_page_ranges(
         if selected.len() >= cap {
             break;
         }
-        selected.insert(pg);
+        try_insert(pg, cap, &mut selected, &mut range_count);
     }
-    // Fill remaining budget with live hottest recently accessed pages (already ordered hottest-first).
+
+    // 4. Fill any leftover budget with remaining `live_hot` pages.
     for &pg in live_hot {
         if selected.len() >= cap {
             break;
         }
-        if pg >= 1 && pg <= commit_pages {
-            selected.insert(pg);
-        }
+        try_insert(pg, cap, &mut selected, &mut range_count);
     }
+
     if selected.is_empty() {
         return Vec::new();
     }
-    let mut sorted: Vec<u32> = selected.into_iter().collect();
-    sorted.sort_unstable();
 
-    let mut ranges: Vec<[u32; 2]> = Vec::new();
-    let mut start = sorted[0];
+    let mut ranges: Vec<[u32; 2]> = Vec::with_capacity(range_count.min(MAX_HOT_PAGE_RANGES));
+    let mut iter = selected.into_iter();
+    let mut start = iter.next().unwrap();
     let mut count: u32 = 1;
-    for &pg in &sorted[1..] {
+    for pg in iter {
         if pg == start.saturating_add(count) {
             count = count.saturating_add(1);
         } else {
             ranges.push([start, count]);
-            if ranges.len() >= MAX_HOT_PAGE_RANGES {
-                return ranges;
-            }
             start = pg;
             count = 1;
         }
     }
-    if ranges.len() < MAX_HOT_PAGE_RANGES {
-        ranges.push([start, count]);
-    }
+    ranges.push([start, count]);
     ranges
 }
 
@@ -800,6 +838,9 @@ pub struct S3VfsOptions {
     /// Uncommitted transaction dirty-page threshold before spilling transparently to `/tmp`
     /// (default `8192` = 32 MB).
     pub dirty_spill_pages: usize,
+    /// Optional shared L1 RAM cache pool (when `Some`, overrides per-DB `cache_pages` so multiple
+    /// databases share one bounded RAM ceiling).
+    pub shared_ram_cache: Option<crate::cache::SharedRamCache>,
     pub mutant_hooks: VfsMutantHooks,
 }
 
@@ -833,6 +874,7 @@ impl S3VfsOptions {
             write_lease_ttl_ms: 4_000,
             snapshot_chunk_pages: DEFAULT_SNAPSHOT_CHUNK_PAGES,
             dirty_spill_pages: DEFAULT_DIRTY_SPILL_PAGES,
+            shared_ram_cache: None,
             mutant_hooks: VfsMutantHooks::default(),
         }
     }
@@ -4121,6 +4163,11 @@ fn build_chunked_manifest_and_upload(
         .map(|c| c.key.clone())
         .unwrap_or_default();
 
+    // Bound in-memory `structural_set` so 50–100 GB DBs never bloat `DbInner` RAM.
+    while structural_set.len() > MAX_HOT_PAGES_TOTAL as usize {
+        structural_set.pop_last();
+    }
+
     let hot_page_ranges = if hotlist_enabled {
         let mut structural_vec: Vec<u32> = structural_set.iter().copied().collect();
         if commit_pages >= 1 && !structural_set.contains(&1) {
@@ -4328,6 +4375,9 @@ struct BgWarmupJob {
     /// using gap-tolerant coalescing; when `None`, warms all pages `1..=commit_pages`.
     selected_pages: Option<Vec<u32>>,
     is_hotlist: bool,
+    /// When `true` (`WarmupMode::Auto`), speculative warmup only fills *free* L1 headroom and
+    /// stops cleanly rather than evicting live hot pages from this or other open databases.
+    no_evict: bool,
     encryption_key: Option<EncryptionKey>,
     skip_pages: HashSet<u32>,
     _inflight_guard: BgWarmupDoneGuard,
@@ -4361,6 +4411,7 @@ fn run_bg_warmup_job(job: BgWarmupJob) {
         warm_l2,
         selected_pages,
         is_hotlist,
+        no_evict,
         encryption_key,
         skip_pages,
         _inflight_guard,
@@ -4392,11 +4443,13 @@ fn run_bg_warmup_job(job: BgWarmupJob) {
             if g.current_txid != expected_txid {
                 return false;
             }
-            if warm_l1
-                && !warm_l2
-                && entries.iter().all(|&(pgno, _)| g.cache.contains(pgno))
-            {
-                return true;
+            if warm_l1 && !warm_l2 {
+                if no_evict && g.cache.available_bytes(page_size) < page_size {
+                    return false;
+                }
+                if entries.iter().all(|&(pgno, _)| g.cache.contains(pgno)) {
+                    return true;
+                }
             }
         }
         drop(arc);
@@ -4443,18 +4496,32 @@ fn run_bg_warmup_job(job: BgWarmupJob) {
                 return false;
             }
             let mut warmed_here = 0u64;
-            for (pgno, _, plain) in decoded {
+            let mut l1_full = false;
+            // Insert high-to-low so page 1 & B-tree roots get newer LRU timestamps than tail pages.
+            for (pgno, _, plain) in decoded.into_iter().rev() {
                 if !g.dirty_pages.contains_key(pgno)
                     && !g.staged_pages.contains_key(&pgno)
                     && !g.flushing_pages.contains_key(&pgno)
                     && !g.cache.contains(pgno)
                 {
-                    g.cache.insert(pgno, plain);
-                    warmed_here += 1;
+                    if no_evict {
+                        if g.cache.insert_if_room(pgno, plain) {
+                            warmed_here += 1;
+                        } else {
+                            l1_full = true;
+                            break;
+                        }
+                    } else {
+                        g.cache.insert(pgno, plain);
+                        warmed_here += 1;
+                    }
                 }
             }
             if is_hotlist && warmed_here > 0 {
                 g.hotlist_pages_warmed = g.hotlist_pages_warmed.saturating_add(warmed_here);
+            }
+            if l1_full && !warm_l2 {
+                return false;
             }
         }
         true
@@ -8066,7 +8133,10 @@ impl S3SqliteDb {
             commit_pages: 0,
             page_index: PageIndex::new(DEFAULT_PAGE_SIZE),
             object_tags: HashMap::new(),
-            cache: DbPageCache::local(opts.cache_pages),
+            cache: match opts.shared_ram_cache {
+                Some(ref pool) => DbPageCache::shared_pool(pool),
+                None => DbPageCache::local(opts.cache_pages),
+            },
             disk_cache: None,
             hotlist_enabled: opts.hotlist,
             manifest_hot_ranges: Vec::new(),
@@ -8173,18 +8243,29 @@ impl S3SqliteDb {
             }
         }
         let logical_bytes = (inner.commit_pages as usize).saturating_mul(inner.page_size);
+        let remaining_pages = inner.commit_pages.saturating_sub(skip_pages.len() as u32);
+        let remaining_bytes = (remaining_pages as usize).saturating_mul(inner.page_size);
         let l1_cap_bytes = inner.cache.capacity().saturating_mul(inner.page_size);
+        let no_evict = opts.warmup_mode == WarmupMode::Auto;
+        // `WarmupMode::Auto` only fills *free* L1 headroom so opening a new tenant/DB never
+        // evicts live hot pages belonging to other active DBs in a shared L1 pool.
+        let l1_budget_bytes = if no_evict {
+            inner.cache.available_bytes(inner.page_size)
+        } else {
+            l1_cap_bytes
+        };
         let full_l1 = matches!(opts.warmup_mode, WarmupMode::Auto | WarmupMode::Full)
-            && l1_cap_bytes > 0
-            && inner.commit_pages > 0
-            && logical_bytes <= l1_cap_bytes;
+            && l1_budget_bytes > 0
+            && remaining_pages > 0
+            && remaining_bytes <= l1_budget_bytes;
         let selected_hot_pages = if !full_l1
             && opts.warmup_mode != WarmupMode::Off
-            && l1_cap_bytes > 0
-            && inner.commit_pages > 0
+            && l1_budget_bytes > 0
+            && remaining_pages > 0
             && !inner.manifest_hot_ranges.is_empty()
         {
-            let max_hot = (l1_cap_bytes / inner.page_size.max(512)).min(inner.cache.capacity());
+            let max_hot =
+                (l1_budget_bytes / inner.page_size.max(512)).min(inner.cache.capacity());
             let expanded = expand_hot_page_ranges(
                 &inner.manifest_hot_ranges,
                 inner.commit_pages,
@@ -8240,6 +8321,7 @@ impl S3SqliteDb {
                 warm_l2,
                 selected_pages: if full_l1 { None } else { selected_hot_pages },
                 is_hotlist,
+                no_evict,
                 encryption_key,
                 skip_pages,
                 _inflight_guard: BgWarmupDoneGuard(inflight),
@@ -10414,18 +10496,28 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         }
     }
     let logical_bytes = (inner.commit_pages as usize).saturating_mul(inner.page_size);
+    let remaining_pages = inner.commit_pages.saturating_sub(skip_pages.len() as u32);
+    let remaining_bytes = (remaining_pages as usize).saturating_mul(inner.page_size);
     let l1_cap_bytes = inner.cache.capacity().saturating_mul(inner.page_size);
+    let no_evict = warmup_mode == WarmupMode::Auto;
+    // `WarmupMode::Auto` only fills *free* L1 headroom so opening a new tenant/DB never
+    // evicts live hot pages belonging to other active DBs in a shared L1 pool.
+    let l1_budget_bytes = if no_evict {
+        inner.cache.available_bytes(inner.page_size)
+    } else {
+        l1_cap_bytes
+    };
     let full_l1 = matches!(warmup_mode, WarmupMode::Auto | WarmupMode::Full)
-        && l1_cap_bytes > 0
-        && inner.commit_pages > 0
-        && logical_bytes <= l1_cap_bytes;
+        && l1_budget_bytes > 0
+        && remaining_pages > 0
+        && remaining_bytes <= l1_budget_bytes;
     let selected_hot_pages = if !full_l1
         && warmup_mode != WarmupMode::Off
-        && l1_cap_bytes > 0
-        && inner.commit_pages > 0
+        && l1_budget_bytes > 0
+        && remaining_pages > 0
         && !inner.manifest_hot_ranges.is_empty()
     {
-        let max_hot = (l1_cap_bytes / inner.page_size.max(512)).min(inner.cache.capacity());
+        let max_hot = (l1_budget_bytes / inner.page_size.max(512)).min(inner.cache.capacity());
         let expanded = expand_hot_page_ranges(
             &inner.manifest_hot_ranges,
             inner.commit_pages,
@@ -10480,6 +10572,7 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
             warm_l2,
             selected_pages: if full_l1 { None } else { selected_hot_pages },
             is_hotlist,
+            no_evict,
             encryption_key,
             skip_pages,
             _inflight_guard: BgWarmupDoneGuard(inflight),
@@ -14117,5 +14210,162 @@ mod tests {
             );
             assert_eq!(mem_close((&mut mf as *mut MemFile).cast()), ffi::SQLITE_OK);
         }
+    }
+
+    #[test]
+    fn encode_hot_page_ranges_prioritizes_live_hot_pages_on_twenty_gb_db_with_many_structural_pages() {
+        // Simulate a 20 GiB DB (5,242,880 pages) where cold archive tables have 50,000 scattered
+        // interior B-tree pages at low page numbers, while the active working set lives near the
+        // tail of the DB (`5_200_000..5_200_500`).
+        let commit_pages: u32 = 5_242_880;
+        let cold_structural: Vec<u32> = (1..=50_000u32).map(|i| i * 2).collect();
+        let live_hot: Vec<u32> = (5_200_000..5_200_500u32).collect();
+
+        let ranges = encode_hot_page_ranges(
+            &cold_structural,
+            &live_hot,
+            commit_pages,
+            DEFAULT_HOTLIST_MAX_PAGES,
+        );
+        assert!(!ranges.is_empty());
+        assert!(ranges.len() <= MAX_HOT_PAGE_RANGES);
+        let expanded: HashSet<u32> =
+            expand_hot_page_ranges(&ranges, commit_pages, MAX_HOT_PAGES_TOTAL as usize)
+                .into_iter()
+                .collect();
+        assert!(expanded.contains(&1), "page 1 must always be prioritized");
+        for pg in 5_200_000..5_200_500u32 {
+            assert!(
+                expanded.contains(&pg),
+                "hot working-set page {pg} on 20 GiB DB must NEVER be starved by cold structural pages"
+            );
+        }
+        assert!(expanded.len() <= DEFAULT_HOTLIST_MAX_PAGES);
+
+        // Must pass strict manifest validation!
+        let manifest = SnapshotManifest {
+            snapshot_txid: 1,
+            snapshot_key: "big/snapshots/c0.ltx".into(),
+            page_size: 4096,
+            commit_pages,
+            updated_at_ms: 1,
+            chunk_pages: 4096,
+            chunks: Vec::new(),
+            inline_chunk_b64: None,
+            hot_page_ranges: ranges,
+        };
+        validate_snapshot_manifest(&manifest, "big/", false).unwrap();
+    }
+
+    #[test]
+    fn multi_tenant_auto_warmup_uses_free_l1_headroom_and_never_thrashes_live_tenants() {
+        let store = Arc::new(MemStore::default());
+        // Seed 6 distinct ~400 KB tenant DBs (~100 pages each, > 64 KB inline threshold)
+        for t in 1..=6usize {
+            let mut w_opts = S3VfsOptions::new(format!("tenants/t{t}/main"));
+            w_opts.sync_mode = SyncMode::Batched;
+            w_opts.flush_interval_ms = 0;
+            let w = S3SqliteDb::open_with_store(store.clone(), w_opts).unwrap();
+            w.conn()
+                .execute_batch("CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT NOT NULL);")
+                .unwrap();
+            let tx = w.conn().unchecked_transaction().unwrap();
+            let pad = format!("T{t}-") + &"X".repeat(1200);
+            for i in 1..=250i64 {
+                tx.execute(
+                    "INSERT INTO docs VALUES (?1, ?2)",
+                    rusqlite::params![i, format!("{pad}-{i}")],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+            w.flush().unwrap();
+            w.compact_and_gc().unwrap();
+            drop(w);
+        }
+
+        // Tight shared L1 pool: 1 MiB (256 pages) shared across all 6 tenants (~516 pages total).
+        // Tenants 1–3 fill free headroom cleanly; Tenant 1 is actively queried (hot live tenant);
+        // opening Tenants 4–6 with `WarmupMode::Auto` MUST skip speculative warmup and NEVER
+        // thrash Tenant 1's live hot pages out of shared L1!
+        let shared = crate::cache::SharedRamCache::new(1024 * 1024);
+        let mut readers = Vec::new();
+        for t in 1..=3usize {
+            let mut r_opts = S3VfsOptions::new(format!("tenants/t{t}/main"));
+            r_opts.shared_ram_cache = Some(shared.clone());
+            r_opts.disk_cache_bytes = 0;
+            r_opts.warmup_mode = WarmupMode::Auto;
+            let r = S3SqliteDb::open_with_store(store.clone(), r_opts).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while r.stats().warmup_in_progress {
+                assert!(Instant::now() < deadline, "warmup timed out for tenant {t}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            readers.push(r);
+        }
+
+        // Tenant 1 is an actively queried hot tenant (full scan hits 0 S3 Range GETs!).
+        readers[0].reset_s3_metrics();
+        let cnt0: i64 = readers[0]
+            .conn()
+            .query_row("SELECT COUNT(*) FROM docs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(cnt0, 250);
+        assert_eq!(readers[0].stats().s3.range_requests, 0);
+
+        // Now open Tenants 4..=6 while the 1 MiB shared L1 pool is already full!
+        for t in 4..=6usize {
+            let mut r_opts = S3VfsOptions::new(format!("tenants/t{t}/main"));
+            r_opts.shared_ram_cache = Some(shared.clone());
+            r_opts.disk_cache_bytes = 0;
+            r_opts.warmup_mode = WarmupMode::Auto;
+            let r = S3SqliteDb::open_with_store(store.clone(), r_opts).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while r.stats().warmup_in_progress {
+                assert!(Instant::now() < deadline, "warmup timed out for tenant {t}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            readers.push(r);
+        }
+
+        assert!(shared.current_bytes() <= 1024 * 1024);
+        // Opening tenants 4..=6 when shared L1 is already full MUST NOT stream their ~86 pages
+        // into L1 (only SQLite's 1-page demand header read touches L1; 0 warmup thrashing!).
+        for (idx, r) in readers.iter().enumerate() {
+            let st = r.stats();
+            assert!(
+                st.cache_evictions <= 2,
+                "WarmupMode::Auto on tenant {} must NOT thrash shared L1 (evictions={}, cached={})",
+                idx + 1,
+                st.cache_evictions,
+                st.cached_pages
+            );
+            if idx >= 3 {
+                assert!(
+                    st.cached_pages <= 2,
+                    "tenant {} opened into a full L1 pool should skip speculative warmup (cached_pages={})",
+                    idx + 1,
+                    st.cached_pages
+                );
+                assert_eq!(
+                    st.hotlist_pages_warmed, 0,
+                    "tenant {} opened into a full L1 pool should warm 0 speculative pages",
+                    idx + 1
+                );
+            }
+        }
+
+        // Tenant 1's hot working set MUST STILL serve its full scan at ZERO S3 Range GETs!
+        readers[0].reset_s3_metrics();
+        let cnt: i64 = readers[0]
+            .conn()
+            .query_row("SELECT COUNT(*) FROM docs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(cnt, 250);
+        assert_eq!(
+            readers[0].stats().s3.range_requests,
+            0,
+            "Tenant 1's live hot pages must remain 100% resident in L1 after Tenants 4..6 opened"
+        );
     }
 }

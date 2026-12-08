@@ -50,8 +50,8 @@ LiteBucket uses zero custom mode flags and never guesses between persistent disk
 | `write_lease(bool)` | `true` | Fenced single-writer lease in `write_lock.json`. Env: `LITEBUCKET_WRITE_LEASE`. |
 | `ram_cache_mb(usize)` | `64` | Process-wide shared L1 RAM page cache budget across all open DBs/tenants (`0` disables). Env: `LITEBUCKET_RAM_CACHE_MB`. |
 | `disk_cache_mb(usize)` | `0` (cloud) / `64` (VPS) | Process-wide shared L2 NVMe CRC32C-verified page cache budget across all open DBs, auto-clamped by `statvfs` free-space headroom (`0` disables). Env: `LITEBUCKET_DISK_CACHE_MB`. |
-| `warmup(WarmupMode)` | `WarmupMode::Auto` | `Auto` (parallel full-DB L1 stream when `logical_bytes <= ram_cache_mb`, else selective manifest `hot_page_ranges` warmup), `Full`, `Hotlist`, or `Off`. Env: `LITEBUCKET_WARMUP`. |
-| `hotlist(bool)` | `true` | Persist SQLite B-tree interior + hot L1 working-set `hot_page_ranges` into `manifest.json` on compaction & graceful shutdown. Env: `LITEBUCKET_HOTLIST`. |
+| `warmup(WarmupMode)` | `WarmupMode::Auto` | `Auto` (uses only *free* L1 headroom — full DB when it fits in free L1, else manifest `hot_page_ranges`, never evicting live pages from other DBs/tenants), `Full`, `Hotlist`, or `Off`. Env: `LITEBUCKET_WARMUP`. |
+| `hotlist(bool)` | `true` | Persist page 1 + hottest L1 working-set pages (priority) + B-tree interior `hot_page_ranges` into `manifest.json` on compaction & graceful shutdown. Env: `LITEBUCKET_HOTLIST`. |
 | `refresh_interval_ms(u64)` | `500` | Reader catch-up poll interval. Env: `LITEBUCKET_REFRESH_MS`. |
 | `compact_every(u64)` | `16` | Auto-compact LTX history into snapshot chunks every N txids (`0` disables). Env: `LITEBUCKET_COMPACT_EVERY`. |
 | `shared_pool(bool)` | `true` | Share L1/L2 caches across pooled connections in one process. |
@@ -66,10 +66,10 @@ LiteBucket uses one unified RAM-first model (`ram_cache_mb`, `disk_cache_mb`, `w
 
 | Workload tier | Recommended config | Cold-pod behavior |
 |---|---|---|
-| **Multi-tenant SaaS** (100s–10,000s of small tenant DBs) | Defaults (`ram_cache_mb=64`, `disk_cache_mb=0`, `warmup=auto`) | 1-RTT inline chunk boot (~70–90 ms WAN), bounded shared L1 across tenants, 0 `/tmp` bloat. |
-| **Single / few DBs ≤ 500 MB** (e.g. `flex-1gb` pod) | `ram_cache_mb` ≥ DB size (`128–512`), `disk_cache_mb=0`, `warmup=auto` | Parallel HTTP/2 full-DB stream straight into L1 RAM (<1 s cold start, >99% L1 hit rate). |
-| **Large single DBs (1 GB – 10 GB+)** on ephemeral pods | `ram_cache_mb=256–1024`, `disk_cache_mb=0`, `warmup=auto` (or `hotlist`) | Selectively warms B-tree interior + hot working-set pages from `manifest.hot_page_ranges` into L1 RAM (never self-evicts); cold tail uses gapped coalesced readahead. |
-| **Persistent VPS / NVMe or heavy multi-writer OLTP** | `litebucket replicate /data -- ./your-app` (VPS) or Postgres (multi-writer OLTP) | Full local NVMe speed + 1 s WAL replication + 7d PITR; choose Postgres when concurrent multi-node write throughput exceeds single-primary SQLite. |
+| **Multi-tenant SaaS** (100s–50,000+ tenant DBs, TB total in R2) | Cloud VFS defaults (`ram_cache_mb=64`, `disk_cache_mb=0`, `warmup=auto`) | 1-RTT inline boot for `<=64 KB` DBs (~70–90 ms WAN), bounded shared L1 across tenants, zero cross-tenant warmup thrashing, 0 `/tmp` bloat. |
+| **Single / few DBs ≤ 500 MB** (e.g. `flex-1gb` pod) | Cloud VFS `ram_cache_mb` ≥ DB size (`128–512`), `disk_cache_mb=0`, `warmup=auto` | Parallel HTTP/2 full-DB stream straight into L1 RAM (<1 s cold start, >99% L1 hit rate). |
+| **Large DBs (1 GB – 50 GB+ indexed OLTP)** on ephemeral pods | Cloud VFS `ram_cache_mb=256–1024`, `disk_cache_mb=0`, `warmup=auto` | 16 MB dense chunks (`<550 KB` PageIndex RAM even at 100 GB); `hot_page_ranges` warms active working set + B-tree into free L1; cold leaf miss = 1 × 4 KB Range GET (~20–40 ms). Avoid cold multi-GB full scans or `VACUUM` on diskless pods. |
+| **10 GB – 100 GB+ monolithic DBs (scans, `VACUUM`) or heavy multi-writer OLTP** | **VPS / Kamal NVMe (`litebucket replicate /data -- ./app`)** or **Postgres** | Native local NVMe speed + 1 s O(delta) WAL replication + O(dirty-chunk) compaction + 7d PITR; choose Postgres when concurrent multi-node write throughput exceeds single-primary SQLite. |
 
 ---
 

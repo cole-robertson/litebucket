@@ -88,6 +88,28 @@ impl LruPageCache {
         self.compact_queue();
     }
 
+    pub fn available_bytes(&self, page_size: usize) -> usize {
+        self.capacity
+            .saturating_sub(self.pages.len())
+            .saturating_mul(page_size)
+    }
+
+    /// Insert `pgno` ONLY if free capacity remains (never evicts existing cached pages).
+    pub fn insert_if_room(&mut self, pgno: u32, data: Vec<u8>) -> bool {
+        if self.capacity == 0
+            || self.pages.contains_key(&pgno)
+            || self.pages.len() >= self.capacity
+        {
+            return false;
+        }
+        self.tick += 1;
+        let stamp = self.tick;
+        self.pages.insert(pgno, (data, stamp));
+        self.order.push_back((pgno, stamp));
+        self.compact_queue();
+        true
+    }
+
     pub fn invalidate(&mut self, pgno: u32) {
         self.pages.remove(&pgno);
     }
@@ -350,6 +372,33 @@ impl SharedRamCacheHandle {
         g.compact_queue();
     }
 
+    pub fn available_bytes(&self) -> usize {
+        let g = self.pool.inner.lock();
+        g.max_bytes.saturating_sub(g.current_bytes)
+    }
+
+    /// Insert `pgno` ONLY if free headroom remains in the shared pool (never evicts live pages
+    /// belonging to this or any other open database).
+    pub fn insert_if_room(&mut self, pgno: u32, data: Vec<u8>) -> bool {
+        let mut g = self.pool.inner.lock();
+        let len = data.len();
+        let key = (self.db_id, pgno);
+        if g.max_bytes == 0
+            || g.pages.contains_key(&key)
+            || g.current_bytes.saturating_add(len) > g.max_bytes
+        {
+            return false;
+        }
+        g.tick += 1;
+        let stamp = g.tick;
+        g.pages.insert(key, (data, stamp));
+        g.current_bytes = g.current_bytes.saturating_add(len);
+        g.by_db.entry(self.db_id).or_default().insert(pgno);
+        g.order.push_back((key, stamp));
+        g.compact_queue();
+        true
+    }
+
     pub fn invalidate(&mut self, pgno: u32) {
         let mut g = self.pool.inner.lock();
         if let Some((old, _)) = g.pages.remove(&(self.db_id, pgno)) {
@@ -437,6 +486,17 @@ impl DbPageCache {
         Self::Shared(SharedRamCache::global().handle())
     }
 
+    pub fn shared_pool(pool: &SharedRamCache) -> Self {
+        Self::Shared(pool.handle())
+    }
+
+    pub fn available_bytes(&self, page_size: usize) -> usize {
+        match self {
+            Self::Local(c) => c.available_bytes(page_size),
+            Self::Shared(c) => c.available_bytes(),
+        }
+    }
+
     pub fn capacity(&self) -> usize {
         match self {
             Self::Local(c) => c.capacity(),
@@ -497,6 +557,13 @@ impl DbPageCache {
         match self {
             Self::Local(c) => c.insert(pgno, data),
             Self::Shared(c) => c.insert(pgno, data),
+        }
+    }
+
+    pub fn insert_if_room(&mut self, pgno: u32, data: Vec<u8>) -> bool {
+        match self {
+            Self::Local(c) => c.insert_if_room(pgno, data),
+            Self::Shared(c) => c.insert_if_room(pgno, data),
         }
     }
 
@@ -594,5 +661,26 @@ mod tests {
         pool.set_max_bytes(0);
         assert_eq!(pool.current_bytes(), 0);
         assert_eq!(pool.total_pages(), 0);
+    }
+
+    #[test]
+    fn insert_if_room_uses_free_headroom_without_evicting_other_dbs() {
+        let pool = SharedRamCache::new(12 * 1024); // 3 pages
+        let mut db_a = pool.handle();
+        let mut db_b = pool.handle();
+
+        assert_eq!(db_a.available_bytes(), 12 * 1024);
+        assert!(db_a.insert_if_room(1, vec![0xAA; 4096]));
+        assert!(db_a.insert_if_room(2, vec![0xA2; 4096]));
+        assert_eq!(db_b.available_bytes(), 4096);
+
+        // db_b can use the 1 remaining free slot, then stops with ZERO evictions of db_a!
+        assert!(db_b.insert_if_room(1, vec![0xBB; 4096]));
+        assert!(!db_b.insert_if_room(2, vec![0xB2; 4096]));
+        assert_eq!(db_b.evictions, 0);
+        assert!(db_a.contains(1));
+        assert!(db_a.contains(2));
+        assert!(db_b.contains(1));
+        assert!(!db_b.contains(2));
     }
 }

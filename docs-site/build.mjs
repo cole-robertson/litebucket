@@ -17,8 +17,8 @@ import { createHighlighter } from 'shiki';
 const here = dirname(fileURLToPath(import.meta.url));
 
 const SITE = 'https://litebucket.dev';
-const VERSION = '0.4.0'; // laravel-litebucket
-const CLI_VERSION = '0.2.0'; // litebucket
+const VERSION = '0.4.1'; // laravel-litebucket
+const CLI_VERSION = '0.2.1'; // litebucket
 const GEM_VERSION = '0.2.16'; // litebucket RubyGem
 const LINKS = {
   demo: 'https://demo.litebucket.dev',
@@ -204,8 +204,8 @@ ${table(['Builder method', 'Default', 'What it controls'], [
   ['<code>write_lease(bool)</code>', '<code>true</code>', 'Fenced single-writer lease in <code>write_lock.json</code>. Env: <code>LITEBUCKET_WRITE_LEASE</code>.'],
   ['<code>ram_cache_mb(usize)</code>', '<code>64</code>', 'Process-wide shared L1 RAM page cache budget across all open DBs/tenants; <code>0</code> disables. Env: <code>LITEBUCKET_RAM_CACHE_MB</code>.'],
   ['<code>disk_cache_mb(usize)</code>', '<code>0</code> cloud / <code>64</code> VPS', 'Process-wide shared L2 NVMe page cache budget across all open DBs, auto-clamped by <code>statvfs</code> headroom; <code>0</code> disables. Env: <code>LITEBUCKET_DISK_CACHE_MB</code>.'],
-  ['<code>warmup(WarmupMode)</code>', '<code>Auto</code>', '<code>Auto</code> (full DB into L1 when it fits, else manifest <code>hot_page_ranges</code>), <code>Full</code>, <code>Hotlist</code>, or <code>Off</code>. Env: <code>LITEBUCKET_WARMUP</code>.'],
-  ['<code>hotlist(bool)</code>', '<code>true</code>', 'Persist SQLite B-tree interior + hot working-set <code>hot_page_ranges</code> in <code>manifest.json</code> on compaction &amp; shutdown. Env: <code>LITEBUCKET_HOTLIST</code>.'],
+  ['<code>warmup(WarmupMode)</code>', '<code>Auto</code>', '<code>Auto</code> (uses only <em>free</em> L1 headroom — full DB when it fits, else manifest <code>hot_page_ranges</code>, never evicting live pages from other DBs/tenants), <code>Full</code>, <code>Hotlist</code>, or <code>Off</code>. Env: <code>LITEBUCKET_WARMUP</code>.'],
+  ['<code>hotlist(bool)</code>', '<code>true</code>', 'Persist page 1 + hottest L1 working-set pages (priority) + B-tree interior <code>hot_page_ranges</code> in <code>manifest.json</code> on compaction &amp; shutdown. Env: <code>LITEBUCKET_HOTLIST</code>.'],
   ['<code>refresh_interval_ms(u64)</code>', '<code>500</code>', 'Background catch-up interval for readers. Env: <code>LITEBUCKET_REFRESH_MS</code>.'],
   ['<code>compact_every(u64)</code>', '<code>16</code>', 'Auto-compact into snapshot chunks every N transactions; <code>0</code> disables. Env: <code>LITEBUCKET_COMPACT_EVERY</code>.'],
   ['<code>shared_pool(bool)</code>', '<code>true</code>', 'Share L1/L2 caches across pooled connections in one process.'],
@@ -377,15 +377,15 @@ ${h3('reads', 'Reads: RAM-first L1, 1-RTT boots &amp; manifest hotlist warmup')}
 <p>Opening a database doesn't block on downloading it. LiteBucket multiplexes Wave 1 over a shared <strong>HTTP/2</strong> connection (with cold-open singleflight so concurrent pool opens share one boot), fetches only the 4 KB pages SQLite actually touches, and coalesces sequential and gapped index runs. Small compacted databases (&le; 64 KB) carry an encrypted inline chunk inside <code>manifest.json</code> so cold opens warm L1 in <strong>1 single RTT (~70–90 ms WAN)</strong> with zero Range GETs; multi-GB databases stay queryable after two round trips.</p>
 <ul>
   <li><strong>L1 (shared RAM, default 64 MB):</strong> a process-wide bounded LRU of 4 KB pages (<code>LITEBUCKET_RAM_CACHE_MB</code>) shared across all open databases and tenants with zero-allocation warm reads (~1 &mu;s p50).</li>
-  <li><strong><code>WarmupMode::Auto</code> + manifest <code>hot_page_ranges</code>:</strong> when a DB fits inside your L1 budget, LiteBucket streams it straight into L1 RAM over up to 8 parallel HTTP/2 Range GETs (~0.5 s for ~100 MB on Laravel Cloud). When a large DB (1 GB – 10 GB+) exceeds L1 RAM, LiteBucket selectively warms <em>only</em> the B-tree interior pages and hottest working set recorded in <code>manifest.json</code> (never overfilling or self-evicting L1).</li>
+  <li><strong><code>WarmupMode::Auto</code> + manifest <code>hot_page_ranges</code>:</strong> uses only <em>free</em> L1 headroom so opening a new tenant or DB never evicts live hot pages belonging to other active DBs. When a DB fits inside free L1, LiteBucket streams it straight into L1 over up to 8 parallel HTTP/2 Range GETs (~0.5 s for ~100 MB on Laravel Cloud). When a large DB (1 GB – 50 GB+) exceeds free L1, LiteBucket selectively warms <em>only</em> its priority-ordered working set + B-tree interior pages from <code>manifest.json</code>.</li>
   <li><strong>L2 (optional NVMe ring):</strong> disabled by default (<code>0 MB</code>) on ephemeral cloud containers so <code>/tmp</code> never fills up, and <code>64 MB</code> on persistent hosts (auto-clamped by <code>statvfs</code> headroom). Every slot carries <code>key_hash · offset · CRC32C</code> so torn slots after <code>SIGKILL</code> are never served.</li>
   <li><strong>Non-blocking cold page faults:</strong> S3/R2 Range GETs and AES-GCM decryption run completely off-lock, so a cold page fault never stalls warm readers or writers on the same database.</li>
 </ul>
 ${table(['Workload tier', 'Recommended config', 'Behavior'], [
-  ['<strong>Multi-tenant SaaS</strong> (100s–10,000s of small DBs)', 'Defaults (<code>ram_cache_mb=64</code>, <code>disk_cache_mb=0</code>, <code>warmup=auto</code>)', '1-RTT inline boot (~70–90 ms WAN), bounded shared RAM across tenants, 0 <code>/tmp</code> bloat.'],
-  ['<strong>Single / few DBs &le; 500 MB</strong> (e.g. <code>flex-1gb</code> pod)', '<code>ram_cache_mb</code> &ge; DB size (e.g. <code>128–512</code>), <code>disk_cache_mb=0</code>, <code>warmup=auto</code>', 'Parallel HTTP/2 full-DB stream into L1 RAM (&lt;1 s cold start, &gt;99% L1 hit rate).'],
-  ['<strong>Large single DBs (1 GB – 10 GB+)</strong> on ephemeral pods', '<code>ram_cache_mb=256–1024</code>, <code>disk_cache_mb=0</code>, <code>warmup=auto</code>', 'Selectively warms B-tree interior + hot working set from <code>manifest.hot_page_ranges</code>; cold tail uses gapped coalesced readahead.'],
-  ['<strong>Persistent VPS / NVMe or heavy multi-writer OLTP</strong>', '<code>litebucket replicate</code> (VPS) or Postgres (multi-writer OLTP)', 'Local NVMe speed + 1 s WAL replication + 7d PITR; choose Postgres when concurrent multi-node write throughput exceeds single-primary SQLite.'],
+  ['<strong>Multi-tenant SaaS</strong> (100s–50,000+ tenant DBs, TB total in R2)', 'Cloud VFS defaults (<code>ram_cache_mb=64</code>, <code>disk_cache_mb=0</code>, <code>warmup=auto</code>)', '1-RTT inline boot for <code>&le;64 KB</code> DBs (~70–90 ms WAN), bounded shared L1 across tenants, zero cross-tenant warmup thrashing, 0 <code>/tmp</code> bloat.'],
+  ['<strong>Single / few DBs &le; 500 MB</strong> (e.g. <code>flex-1gb</code> pod)', 'Cloud VFS <code>ram_cache_mb</code> &ge; DB size (<code>128–512</code>), <code>disk_cache_mb=0</code>, <code>warmup=auto</code>', 'Parallel HTTP/2 full-DB stream into L1 RAM (&lt;1 s cold start, &gt;99% L1 hit rate).'],
+  ['<strong>Large DBs (1 GB – 50 GB+ indexed OLTP)</strong> on ephemeral pods', 'Cloud VFS <code>ram_cache_mb=256–1024</code>, <code>disk_cache_mb=0</code>, <code>warmup=auto</code>', '16 MB chunks (&lt;550 KB index RAM at 100 GB); warms active working set + B-tree into free L1; cold leaf miss = 1 &times; 4 KB Range GET (~20–40 ms). Avoid cold multi-GB scans or <code>VACUUM</code> on diskless pods.'],
+  ['<strong>10 GB – 100 GB+ monolithic DBs (scans, <code>VACUUM</code>) or heavy multi-writer OLTP</strong>', '<strong>VPS / Kamal NVMe (<code>litebucket replicate</code>)</strong> or <strong>Postgres</strong>', 'Native local NVMe speed + 1 s O(delta) WAL replication + O(dirty-chunk) compaction + 7d PITR; choose Postgres when concurrent multi-node write throughput exceeds single-primary SQLite.'],
 ])}
 
 ${h3('writes', 'Writes: Batched or Strict')}
