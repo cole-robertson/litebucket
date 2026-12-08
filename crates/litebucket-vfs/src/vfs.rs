@@ -1591,8 +1591,8 @@ impl DbInner {
                             self.allow_plaintext_read,
                         ) {
                             if let Some(ref mut l2) = l2_guard {
-                                let l2_k = l2_tagged_key(&loc.key, &self.object_tags);
-                                l2.insert(&l2_k, loc.start, &plain);
+                                let l2_k = l2_scoped_key(&self.s3_bucket, &loc.key, &self.object_tags);
+                                l2.insert_with_key(&l2_k, loc.start, &plain, self.encryption_key.as_ref());
                             }
                             self.cache.insert(pgno, plain);
                         }
@@ -1757,9 +1757,9 @@ impl DbInner {
         let Some(loc) = self.page_index.get(pgno) else {
             return PageLookup::Hit(vec![0u8; self.page_size]);
         };
-        let loc_l2_key = l2_tagged_key(&loc.key, &self.object_tags);
+        let loc_l2_key = l2_scoped_key(&self.s3_bucket, &loc.key, &self.object_tags);
         if let Some(ref l2) = self.disk_cache
-            && let Some(page) = l2.lock().get(&loc_l2_key, loc.start)
+            && let Some(page) = l2.lock().get_with_key(&loc_l2_key, loc.start, self.encryption_key.as_ref())
         {
             self.cache.insert(pgno, page.clone());
             return PageLookup::Hit(page);
@@ -1888,8 +1888,13 @@ impl DbInner {
                         self.allow_plaintext_read,
                     )?;
                     if let Some(ref l2) = self.disk_cache {
-                        let new_l2_key = l2_tagged_key(&new_loc.key, &self.object_tags);
-                        l2.lock().insert(&new_l2_key, new_loc.start, &page);
+                        let new_l2_key = l2_scoped_key(&self.s3_bucket, &new_loc.key, &self.object_tags);
+                        l2.lock().insert_with_key(
+                            &new_l2_key,
+                            new_loc.start,
+                            &page,
+                            self.encryption_key.as_ref(),
+                        );
                     }
                     self.cache.insert(pgno, page.clone());
                     return Ok(page);
@@ -1989,6 +1994,7 @@ impl DbInner {
                 return;
             }
             let s3 = Arc::clone(&self.s3);
+            let s3_bucket = self.s3_bucket.clone();
             let prefix_slash = self.prefix_slash();
             let prefix = self.prefix.clone();
             let page_size = self.page_size;
@@ -2017,6 +2023,7 @@ impl DbInner {
                     let _g = ClearGuard(flag);
                     match compact_and_gc_detached(
                         s3,
+                        &s3_bucket,
                         &prefix_slash,
                         page_size,
                         commit_pages,
@@ -2068,6 +2075,7 @@ impl DbInner {
         let prefix_slash = self.prefix_slash();
         let manifest = build_chunked_manifest_and_upload(
             self.s3.as_ref(),
+            &self.s3_bucket,
             &prefix_slash,
             self.page_size,
             self.commit_pages,
@@ -2217,11 +2225,12 @@ impl DbInner {
     }
 }
 
-fn l2_tagged_key(key: &str, tags: &HashMap<Arc<str>, u64>) -> String {
-    if let Some(&tag) = tags.get(key) {
-        format!("{key}#{tag:016x}")
-    } else {
-        key.to_string()
+fn l2_scoped_key(bucket: &str, key: &str, tags: &HashMap<Arc<str>, u64>) -> String {
+    match (bucket.is_empty(), tags.get(key)) {
+        (true, Some(&tag)) => format!("{key}#{tag:016x}"),
+        (true, None) => key.to_string(),
+        (false, Some(&tag)) => format!("{bucket}:{key}#{tag:016x}"),
+        (false, None) => format!("{bucket}:{key}"),
     }
 }
 
@@ -2267,8 +2276,9 @@ fn decode_cold_page_batch(
         out.push((b_pgno, b_start, page));
     }
     if let Some(ref l2) = plan.disk_cache {
-        l2.lock().insert_batch(
+        l2.lock().insert_batch_with_key(
             &plan.loc_l2_key,
+            plan.encryption_key.as_ref(),
             out.iter().map(|(_, start, page)| (*start, page.as_slice())),
         );
     }
@@ -3500,6 +3510,7 @@ fn coalesce_page_runs_range(
 #[allow(clippy::too_many_arguments)]
 fn build_chunked_manifest_and_upload(
     s3: &dyn BlockingObjectStore,
+    s3_bucket: &str,
     prefix_slash: &str,
     page_size: usize,
     commit_pages: u32,
@@ -3583,8 +3594,8 @@ fn build_chunked_manifest_and_upload(
                     continue;
                 }
                 if let Some(loc) = index.get(pg) {
-                    let l2_k = l2_tagged_key(&loc.key, object_tags);
-                    if let Some(p) = l2_g.get(&l2_k, loc.start) {
+                    let l2_k = l2_scoped_key(s3_bucket, &loc.key, object_tags);
+                    if let Some(p) = l2_g.get_with_key(&l2_k, loc.start, encryption_key) {
                         chunk_pages_vec[(pg - start_pg) as usize] = Some(p);
                         have_pages.insert(pg);
                     }
@@ -3653,8 +3664,10 @@ fn build_chunked_manifest_and_upload(
                     } else {
                         0
                     }) as u64;
-                l2_g.insert_batch(
-                    &snap_key,
+                let snap_l2_key = l2_scoped_key(s3_bucket, &snap_key, object_tags);
+                l2_g.insert_batch_with_key(
+                    &snap_l2_key,
+                    encryption_key,
                     encoded_entries
                         .iter()
                         .enumerate()
@@ -3782,6 +3795,7 @@ fn build_chunked_manifest_and_upload(
 #[allow(clippy::too_many_arguments)]
 fn spawn_l2_prefetcher(
     s3: Arc<dyn BlockingObjectStore>,
+    s3_bucket: String,
     disk_cache: Arc<Mutex<DiskPageCache>>,
     index: PageIndex,
     object_tags: HashMap<Arc<str>, u64>,
@@ -3807,7 +3821,7 @@ fn spawn_l2_prefetcher(
                 let Ok(bytes) = s3.get_range(key, *start, *end) else {
                     return false;
                 };
-                let l2_k = l2_tagged_key(key, &object_tags);
+                let l2_k = l2_scoped_key(&s3_bucket, key, &object_tags);
                 let mut decoded: Vec<(u64, Vec<u8>)> = Vec::with_capacity(entries.len());
                 for (idx, &(pgno, p_start)) in entries.iter().enumerate() {
                     let off = idx * slot_len;
@@ -3825,8 +3839,9 @@ fn spawn_l2_prefetcher(
                     }
                 }
                 if !decoded.is_empty() {
-                    disk_cache.lock().insert_batch(
+                    disk_cache.lock().insert_batch_with_key(
                         &l2_k,
+                        encryption_key.as_ref(),
                         decoded.iter().map(|(s, p)| (*s, p.as_slice())),
                     );
                 }
@@ -3870,6 +3885,7 @@ fn spawn_l2_prefetcher(
 #[allow(clippy::too_many_arguments)]
 fn compact_and_gc_detached(
     s3: Arc<dyn BlockingObjectStore>,
+    s3_bucket: &str,
     prefix_slash: &str,
     page_size: usize,
     commit_pages: u32,
@@ -3885,6 +3901,7 @@ fn compact_and_gc_detached(
 ) -> Result<CompactGcReport, VfsError> {
     let manifest = build_chunked_manifest_and_upload(
         s3.as_ref(),
+        s3_bucket,
         prefix_slash,
         page_size,
         commit_pages,
@@ -4614,6 +4631,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         }
         let new_commit_pages = g.effective_pages_for(true);
         let next_txid = g.current_txid + 1;
+        let s3_bucket = g.s3_bucket.clone();
         let prefix_slash = g.prefix_slash();
         let page_size = g.page_size;
         let chunk_pages = g.snapshot_chunk_pages;
@@ -4634,6 +4652,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
 
         let manifest = match build_chunked_manifest_and_upload(
             s3.as_ref(),
+            &s3_bucket,
             &prefix_slash,
             page_size,
             new_commit_pages,
@@ -4866,13 +4885,14 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
             Ok(()) => {
                 let tag = hdr.payload_crc64 ^ (hdr.timestamp_ms as u64);
                 g.object_tags.insert(Arc::from(key.as_str()), tag);
-                let l2_k = format!("{key}#{tag:016x}");
+                let l2_k = l2_scoped_key(&g.s3_bucket, &key, &g.object_tags);
+                let enc_key = g.encryption_key.clone();
                 let l2_arc = g.disk_cache.clone();
                 let mut l2_guard = l2_arc.as_ref().map(|d| d.lock());
                 for (slot, (pgno, page_bytes)) in dirty.into_iter().enumerate() {
                     let (start, _end) = hdr.page_byte_range(slot);
                     if let Some(ref mut l2) = l2_guard {
-                        l2.insert(&l2_k, start, &page_bytes);
+                        l2.insert_with_key(&l2_k, start, &page_bytes, enc_key.as_ref());
                     }
                     g.page_index.insert_overlay(
                         pgno,
@@ -5211,13 +5231,14 @@ fn flush_staged_unlocked_impl(
             g.flushing_commit_pages = None;
             let tag = hdr.payload_crc64 ^ (hdr.timestamp_ms as u64);
             g.object_tags.insert(Arc::from(key.as_str()), tag);
-            let l2_k = format!("{key}#{tag:016x}");
+            let l2_k = l2_scoped_key(&g.s3_bucket, &key, &g.object_tags);
+            let enc_key = g.encryption_key.clone();
             let l2_arc = g.disk_cache.clone();
             let mut l2_guard = l2_arc.as_ref().map(|d| d.lock());
             for (slot, (pgno, page_bytes)) in flushed.into_iter().enumerate() {
                 let (start, _end) = hdr.page_byte_range(slot);
                 if let Some(ref mut l2) = l2_guard {
-                    l2.insert(&l2_k, start, &page_bytes);
+                    l2.insert_with_key(&l2_k, start, &page_bytes, enc_key.as_ref());
                 }
                 g.page_index.insert_overlay(
                     pgno,
@@ -7322,34 +7343,20 @@ impl S3SqliteDb {
             Err(e) => return Err(e),
         }
 
-        // Open L2 DiskPageCache AFTER `load_initial_index()` so it uses the database's actual
-        // `page_size` (e.g. 8192 or 16384) rather than assuming 4096!
-        // When `encryption_key` is configured, every L2 slot is AES-256-GCM encrypted on disk.
+        // Open process-wide shared L2 DiskPageCache AFTER `load_initial_index()` so it uses the
+        // database's actual `page_size` and enforces ONE bounded disk cap across ALL open DBs
+        // (5 app DBs or 500 tenant DBs share one bounded ring file on disk!).
         let disk_cache = if opts.disk_cache_bytes > 0 {
             let dir = disk_cache_dir_opt
                 .unwrap_or_else(crate::disk_cache::default_disk_cache_dir);
-            let persist_cache_name = if inner.s3_bucket.is_empty() {
-                inner.prefix.clone()
-            } else {
-                format!("{}:{}", inner.s3_bucket, inner.prefix)
-            };
-            let res = if opts.disk_cache_persistent {
-                DiskPageCache::open_persistent_with_key(
-                    &dir,
-                    &persist_cache_name,
-                    inner.page_size,
-                    opts.disk_cache_bytes,
-                    inner.encryption_key.clone(),
-                )
-            } else {
-                DiskPageCache::open_with_key(
-                    &dir,
-                    inner.page_size,
-                    opts.disk_cache_bytes,
-                    inner.encryption_key.clone(),
-                )
-            };
-            res.ok().map(|c| Arc::new(Mutex::new(c)))
+            DiskPageCache::open_shared(
+                &dir,
+                inner.page_size,
+                opts.disk_cache_bytes,
+                opts.disk_cache_persistent,
+                inner.encryption_key.is_some(),
+            )
+            .ok()
         } else {
             None
         };
@@ -7362,8 +7369,13 @@ impl S3SqliteDb {
                 for pgno in 1..=inner.commit_pages {
                     if let Some(plain) = inner.cache.peek(pgno)
                         && let Some(loc) = inner.page_index.get(pgno) {
-                            let l2_k = l2_tagged_key(&loc.key, &inner.object_tags);
-                            l2_guard.insert(&l2_k, loc.start, plain);
+                            let l2_k = l2_scoped_key(&inner.s3_bucket, &loc.key, &inner.object_tags);
+                            l2_guard.insert_with_key(
+                                &l2_k,
+                                loc.start,
+                                plain,
+                                inner.encryption_key.as_ref(),
+                            );
                             skip_pages.insert(pgno);
                         }
                 }
@@ -7371,6 +7383,7 @@ impl S3SqliteDb {
             if opts.prefetch_bytes > 0 && inner.commit_pages > 0 {
                 spawn_l2_prefetcher(
                     Arc::clone(&s3),
+                    inner.s3_bucket.clone(),
                     Arc::clone(l2),
                     inner.page_index.clone(),
                     inner.object_tags.clone(),
@@ -7556,6 +7569,7 @@ impl S3SqliteDb {
         let g = self.state.inner.lock();
         build_chunked_manifest_and_upload(
             g.s3.as_ref(),
+            &g.s3_bucket,
             &g.prefix_slash(),
             g.page_size,
             g.commit_pages,
@@ -9421,30 +9435,20 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         Err(e) => return Err(e),
     }
 
-    // Open L2 DiskPageCache AFTER `load_initial_index()` so it uses the database's actual
-    // `page_size` (e.g. 8192 or 16384) rather than assuming 4096!
-    // Scope persistent cache filename by `bucket:prefix` and encrypt slots when encryption is set.
+    // Open process-wide shared L2 DiskPageCache AFTER `load_initial_index()` so it uses the
+    // database's actual `page_size` and enforces ONE bounded disk cap across ALL open DBs
+    // (5 app DBs or 500 tenant DBs share one bounded ring file on disk!).
     let disk_cache = if disk_cache_mb > 0 {
         let dir = disk_cache_dir_opt
             .unwrap_or_else(crate::disk_cache::default_disk_cache_dir);
-        let persist_cache_name = format!("{s3_bucket}:{}", inner.prefix);
-        let res = if disk_cache_persistent {
-            DiskPageCache::open_persistent_with_key(
-                &dir,
-                &persist_cache_name,
-                inner.page_size,
-                disk_cache_mb.saturating_mul(1024 * 1024),
-                inner.encryption_key.clone(),
-            )
-        } else {
-            DiskPageCache::open_with_key(
-                &dir,
-                inner.page_size,
-                disk_cache_mb.saturating_mul(1024 * 1024),
-                inner.encryption_key.clone(),
-            )
-        };
-        res.ok().map(|c| Arc::new(Mutex::new(c)))
+        DiskPageCache::open_shared(
+            &dir,
+            inner.page_size,
+            disk_cache_mb.saturating_mul(1024 * 1024),
+            disk_cache_persistent,
+            inner.encryption_key.is_some(),
+        )
+        .ok()
     } else {
         None
     };
@@ -9457,8 +9461,13 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
             for pgno in 1..=inner.commit_pages {
                 if let Some(plain) = inner.cache.peek(pgno)
                     && let Some(loc) = inner.page_index.get(pgno) {
-                        let l2_k = l2_tagged_key(&loc.key, &inner.object_tags);
-                        l2_guard.insert(&l2_k, loc.start, plain);
+                        let l2_k = l2_scoped_key(&inner.s3_bucket, &loc.key, &inner.object_tags);
+                        l2_guard.insert_with_key(
+                            &l2_k,
+                            loc.start,
+                            plain,
+                            inner.encryption_key.as_ref(),
+                        );
                         skip_pages.insert(pgno);
                     }
             }
@@ -9466,6 +9475,7 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         if prefetch_mb > 0 && inner.commit_pages > 0 {
             spawn_l2_prefetcher(
                 Arc::clone(&s3_store),
+                inner.s3_bucket.clone(),
                 Arc::clone(l2),
                 inner.page_index.clone(),
                 inner.object_tags.clone(),
@@ -12512,6 +12522,138 @@ mod tests {
         assert_eq!(r.stats().s3.range_requests, 0);
 
         drop(r);
+        let _ = std::fs::remove_dir_all(&l2_dir);
+    }
+
+    #[test]
+    fn multiple_dbs_share_single_bounded_l2_disk_cache() {
+        let store = Arc::new(MemStore::default());
+        let l2_dir =
+            std::env::temp_dir().join(format!("lb-multi-db-shared-l2-{}", uuid::Uuid::new_v4()));
+        let db_names = ["control", "catalog", "signals", "shippers", "crawl"];
+        let cap_bytes = 64 * 1024; // 16 pages TOTAL across all 5 DBs
+
+        let mut dbs = Vec::new();
+        for (idx, name) in db_names.iter().enumerate() {
+            let mut opts = S3VfsOptions::new(format!("app/{name}"));
+            opts.sync_mode = SyncMode::Batched;
+            opts.flush_interval_ms = 0;
+            opts.cache_pages = 4;
+            opts.disk_cache_dir = Some(l2_dir.clone());
+            opts.disk_cache_bytes = cap_bytes;
+            opts.disk_cache_persistent = false;
+            let db = S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
+            db.conn()
+                .execute_batch(
+                    "CREATE TABLE items (id INTEGER PRIMARY KEY, db_tag TEXT NOT NULL, body TEXT NOT NULL);",
+                )
+                .unwrap();
+            let pad = format!("{name}-{}", "X".repeat(600));
+            {
+                let tx = db.conn().unchecked_transaction().unwrap();
+                let mut st = tx
+                    .prepare("INSERT INTO items VALUES (?1, ?2, ?3)")
+                    .unwrap();
+                for row in 1..=80i64 {
+                    st.execute(rusqlite::params![row, *name, format!("{idx}-{row}-{pad}")])
+                        .unwrap();
+                }
+                drop(st);
+                tx.commit().unwrap();
+            }
+            db.flush().unwrap();
+            dbs.push(db);
+        }
+
+        // Read back from all 5 DBs (exercising L2 hits + evictions across all 5 DBs).
+        for (name, db) in db_names.iter().zip(dbs.iter()) {
+            let (cnt, tag): (i64, String) = db
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*), MIN(db_tag) FROM items",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(cnt, 80);
+            assert_eq!(tag, *name);
+        }
+
+        // Strictly ONE shared `l2-*.bin` file must exist in `l2_dir`, bounded by the single 64 KiB
+        // cap (+ 28B header per slot), NOT 5 × 64 KiB!
+        let bin_files: Vec<_> = std::fs::read_dir(&l2_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_str().is_some_and(|n| n.ends_with(".bin")))
+            .collect();
+        assert_eq!(
+            bin_files.len(),
+            1,
+            "5 open DBs must share ONE process-wide L2 disk cache ring file, found {}",
+            bin_files.len()
+        );
+        let max_expected = 16 * (28 + 4096) as u64;
+        let actual_len = bin_files[0].metadata().unwrap().len();
+        assert!(
+            actual_len <= max_expected,
+            "shared L2 ring ({actual_len} B) exceeded single-cap bound ({max_expected} B)"
+        );
+
+        // Also verify per-tenant HKDF encrypted DBs share ONE encrypted ring file without mixing!
+        let master = EncryptionKey::from_bytes([0x55u8; 32]);
+        let mut enc_dbs = Vec::new();
+        for tenant in ["tenant-alpha", "tenant-beta"] {
+            let mut opts = S3VfsOptions::new(format!("tenants/{tenant}/main"));
+            opts.sync_mode = SyncMode::Batched;
+            opts.flush_interval_ms = 0;
+            opts.cache_pages = 4;
+            opts.disk_cache_dir = Some(l2_dir.clone());
+            opts.disk_cache_bytes = cap_bytes;
+            opts.encryption_key = Some(master.derive_for_tenant(tenant).unwrap());
+            let db = S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
+            db.conn()
+                .execute_batch("CREATE TABLE secrets (k TEXT PRIMARY KEY, v TEXT NOT NULL);")
+                .unwrap();
+            db.conn()
+                .execute(
+                    "INSERT INTO secrets VALUES (?1, ?2)",
+                    rusqlite::params!["who", tenant],
+                )
+                .unwrap();
+            db.flush().unwrap();
+            enc_dbs.push(db);
+        }
+        for (tenant, db) in ["tenant-alpha", "tenant-beta"].iter().zip(enc_dbs.iter()) {
+            let v: String = db
+                .conn()
+                .query_row("SELECT v FROM secrets WHERE k = 'who'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, *tenant);
+        }
+        let all_bins: Vec<_> = std::fs::read_dir(&l2_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_str().is_some_and(|n| n.ends_with(".bin")))
+            .collect();
+        assert_eq!(
+            all_bins.len(),
+            2,
+            "5 plaintext DBs + 2 encrypted tenant DBs must allocate only 2 shared ring files total (1 plaintext + 1 encrypted), found {}",
+            all_bins.len()
+        );
+
+        drop(enc_dbs);
+        drop(dbs);
+        // After all DBs drop, all ephemeral shared ring files must be auto-removed!
+        let remaining_bins: Vec<_> = std::fs::read_dir(&l2_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_str().is_some_and(|n| n.ends_with(".bin")))
+            .collect();
+        assert!(
+            remaining_bins.is_empty(),
+            "shared ephemeral L2 ring files must be cleaned up when all DBs close"
+        );
         let _ = std::fs::remove_dir_all(&l2_dir);
     }
 }

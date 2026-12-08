@@ -47,7 +47,7 @@ LiteBucket uses zero custom mode flags and never guesses between persistent disk
 |---|---|---|
 | `sync_mode(SyncMode)` | `Batched` | `Batched` (~1 ms local commits, immediate Condvar flush) or `Strict` (durable in bucket before `COMMIT` returns). Env: `LITEBUCKET_SYNC_MODE`. |
 | `write_lease(bool)` | `true` | Fenced single-writer lease in `write_lock.json`. Env: `LITEBUCKET_WRITE_LEASE`. |
-| `disk_cache_mb(usize)` | `64` | L2 NVMe CRC32C-verified page cache budget (`0` disables). Env: `LITEBUCKET_DISK_CACHE_MB`. |
+| `disk_cache_mb(usize)` | `64` (`48` on ephemeral cloud pods) | Process-wide shared L2 NVMe CRC32C-verified page cache budget across all open DBs (`0` disables). Env: `LITEBUCKET_DISK_CACHE_MB`. |
 | `refresh_interval_ms(u64)` | `500` | Reader catch-up poll interval. Env: `LITEBUCKET_REFRESH_MS`. |
 | `compact_every(u64)` | `16` | Auto-compact LTX history into snapshot chunks every N txids (`0` disables). Env: `LITEBUCKET_COMPACT_EVERY`. |
 | `shared_pool(bool)` | `true` | Share L1/L2 caches across pooled connections in one process. |

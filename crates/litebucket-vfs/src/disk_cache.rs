@@ -2,8 +2,11 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, Weak};
+use std::time::{Duration, SystemTime};
 
 use crc::{CRC_32_ISCSI, Crc};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -139,6 +142,95 @@ fn open_private_file(path: &Path, truncate: bool, create_new: bool) -> std::io::
     Ok(file)
 }
 
+/// Sweep orphaned ephemeral `l2-*.bin` files left behind in `dir` by crashed / `SIGKILL`'d
+/// processes whose advisory `flock` is no longer held.
+///
+/// - Never touches `l2-persist-*` files, symlinks, non-regular files, or files owned by another user.
+/// - Never disturbs live sibling processes (which hold an exclusive `flock` on their `l2-*.bin`).
+/// - Skips brand-new 0-byte files modified `< 2s` ago to avoid racing a sibling mid-creation.
+///
+/// Returns the number of orphaned files removed.
+pub fn sweep_orphaned_caches(dir: &Path) -> usize {
+    if !dir.exists() {
+        return 0;
+    }
+    if ensure_private_dir(dir).is_err() {
+        return 0;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("l2-")
+            || name_str.starts_with("l2-persist-")
+            || !name_str.ends_with(".bin")
+        {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            let euid = unsafe { libc::geteuid() };
+            if meta.uid() != euid {
+                continue;
+            }
+        }
+        // Protect a brand-new 0-byte file that a sibling process just created microseconds ago
+        // before calling `try_lock()`.
+        if meta.len() == 0
+            && let Ok(modified) = meta.modified()
+            && now.duration_since(modified).unwrap_or(Duration::ZERO) < Duration::from_secs(2)
+        {
+            continue;
+        }
+
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true);
+        #[cfg(unix)]
+        {
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let Ok(file) = opts.open(&path) else {
+            continue;
+        };
+        // Non-blocking exclusive flock: fails immediately if a live process holds the file!
+        if file.try_lock().is_ok() {
+            if std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+            drop(file);
+        }
+    }
+    removed
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SharedCacheKey {
+    dir: PathBuf,
+    page_size: usize,
+    encrypted: bool,
+    persistent: bool,
+}
+
+type SharedCacheRegistry = Mutex<HashMap<SharedCacheKey, Weak<Mutex<DiskPageCache>>>>;
+
+fn shared_disk_caches() -> &'static SharedCacheRegistry {
+    static REG: OnceLock<SharedCacheRegistry> = OnceLock::new();
+    REG.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// Bounded, content-addressed, self-verifying L2 SSD page cache backed by a single flat file
 /// on either an ephemeral container temp dir (`/tmp/litebucket-cache`, auto-removed on drop)
 /// or a persistent volume (`LITEBUCKET_DISK_CACHE_PERSISTENT=1`, survives Kamal/VPS restarts
@@ -146,12 +238,14 @@ fn open_private_file(path: &Path, truncate: bool, create_new: bool) -> std::io::
 ///
 /// Keyed by immutable `(ltx_object_key, byte_start_offset)` with an inline per-slot
 /// `(key_hash, start_offset, crc32)` header so stale/corrupt reads after `SIGKILL` or ring wrap
-/// are impossible. Uses an exclusive non-blocking file lock on persistent caches and falls back
-/// safely to an ephemeral cache if another process already holds the lock.
+/// are impossible. Holds an exclusive advisory `flock` on BOTH ephemeral and persistent cache
+/// files so orphaned files from `SIGKILL`'d processes can be swept safely without disturbing live
+/// sibling processes.
 pub struct DiskPageCache {
     path: PathBuf,
     index_path: Option<PathBuf>,
     persistent: bool,
+    encrypted: bool,
     file: File,
     page_size: usize,
     max_slots: usize,
@@ -169,7 +263,7 @@ pub struct DiskPageCache {
 
 impl DiskPageCache {
     fn slot_payload_len(&self) -> usize {
-        if self.encryption_key.is_some() {
+        if self.encrypted {
             self.page_size + AES_GCM_OVERHEAD
         } else {
             self.page_size
@@ -178,6 +272,48 @@ impl DiskPageCache {
 
     fn slot_stride(&self) -> usize {
         SLOT_HEADER_LEN + self.slot_payload_len()
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Open (or reuse) a **process-wide shared** L2 `DiskPageCache` bounded strictly by `max_bytes`
+    /// across ALL databases opened in this process (e.g., 5 app DBs or 500 tenant DBs share ONE
+    /// single bounded ring file on disk instead of multiplying `max_bytes × N`).
+    ///
+    /// When `encrypted == true`, each caller supplies its own per-DB or per-tenant HKDF
+    /// [`EncryptionKey`] on [`Self::get_with_key`] / [`Self::insert_batch_with_key`] so all
+    /// tenants share one bounded ring file while keeping cryptographic tenant isolation intact.
+    pub fn open_shared(
+        dir: &Path,
+        page_size: usize,
+        max_bytes: usize,
+        persistent: bool,
+        encrypted: bool,
+    ) -> std::io::Result<Arc<Mutex<Self>>> {
+        ensure_private_dir(dir)?;
+        let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let key = SharedCacheKey {
+            dir: canon_dir,
+            page_size,
+            encrypted,
+            persistent,
+        };
+        let mut reg = shared_disk_caches().lock();
+        reg.retain(|_, w| w.strong_count() > 0);
+        if let Some(existing) = reg.get(&key).and_then(|w| w.upgrade()) {
+            return Ok(existing);
+        }
+        let cache = if persistent {
+            let shared_name = format!("shared-p{page_size}-e{}", u8::from(encrypted));
+            Self::open_persistent_inner(dir, &shared_name, page_size, max_bytes, None, encrypted)?
+        } else {
+            Self::open_ephemeral_inner(dir, page_size, max_bytes, None, encrypted)?
+        };
+        let arc = Arc::new(Mutex::new(cache));
+        reg.insert(key, Arc::downgrade(&arc));
+        Ok(arc)
     }
 
     /// Open an ephemeral L2 cache (auto-removed on Drop; ideal for zero-disk cloud pods).
@@ -192,14 +328,30 @@ impl DiskPageCache {
         max_bytes: usize,
         encryption_key: Option<EncryptionKey>,
     ) -> std::io::Result<Self> {
+        let encrypted = encryption_key.is_some();
+        Self::open_ephemeral_inner(dir, page_size, max_bytes, encryption_key, encrypted)
+    }
+
+    fn open_ephemeral_inner(
+        dir: &Path,
+        page_size: usize,
+        max_bytes: usize,
+        encryption_key: Option<EncryptionKey>,
+        encrypted: bool,
+    ) -> std::io::Result<Self> {
         ensure_private_dir(dir)?;
+        let _ = sweep_orphaned_caches(dir);
         let max_slots = (max_bytes / page_size.max(512)).max(1);
         let path = dir.join(format!("l2-{}.bin", uuid::Uuid::new_v4()));
         let file = open_private_file(&path, true, true)?;
+        // Hold an exclusive advisory flock for this file's lifetime so sibling processes know it
+        // is live (and if we are SIGKILL'd, the kernel drops the flock so next startup sweeps it).
+        let _ = file.try_lock();
         Ok(Self {
             path,
             index_path: None,
             persistent: false,
+            encrypted,
             file,
             page_size,
             max_slots,
@@ -235,9 +387,21 @@ impl DiskPageCache {
         max_bytes: usize,
         encryption_key: Option<EncryptionKey>,
     ) -> std::io::Result<Self> {
-        ensure_private_dir(dir)?;
-        let max_slots = (max_bytes / page_size.max(512)).max(1);
         let encrypted = encryption_key.is_some();
+        Self::open_persistent_inner(dir, cache_name, page_size, max_bytes, encryption_key, encrypted)
+    }
+
+    fn open_persistent_inner(
+        dir: &Path,
+        cache_name: &str,
+        page_size: usize,
+        max_bytes: usize,
+        encryption_key: Option<EncryptionKey>,
+        encrypted: bool,
+    ) -> std::io::Result<Self> {
+        ensure_private_dir(dir)?;
+        let _ = sweep_orphaned_caches(dir);
+        let max_slots = (max_bytes / page_size.max(512)).max(1);
         let name_hash = hex::encode(&Sha256::digest(cache_name.as_bytes())[..16]);
         let path = dir.join(format!("l2-persist-{name_hash}.bin"));
         let index_path = dir.join(format!("l2-persist-{name_hash}.idx.json"));
@@ -246,7 +410,7 @@ impl DiskPageCache {
         if file.try_lock().is_err() {
             // Another process already owns this persistent cache — fall back to a private
             // ephemeral cache rather than risking concurrent ring corruption.
-            return Self::open_with_key(dir, page_size, max_bytes, encryption_key);
+            return Self::open_ephemeral_inner(dir, page_size, max_bytes, encryption_key, encrypted);
         }
 
         let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
@@ -281,10 +445,17 @@ impl DiskPageCache {
                     }
         }
 
+        // If the persisted index was rejected (e.g. `disk_cache_mb` was reduced) and the existing
+        // file exceeds our new ring capacity, truncate it so local disk space is reclaimed.
+        if index.is_empty() && file_len > (max_slots as u64).saturating_mul(stride) {
+            let _ = file.set_len(0);
+        }
+
         Ok(Self {
             path,
             index_path: Some(index_path),
             persistent: true,
+            encrypted,
             file,
             page_size,
             max_slots,
@@ -324,7 +495,7 @@ impl DiskPageCache {
             page_size: self.page_size,
             max_slots: self.max_slots,
             next_slot: self.next_slot,
-            encrypted: self.encryption_key.is_some(),
+            encrypted: self.encrypted,
             entries,
         };
         if let Ok(bytes) = serde_json::to_vec(&snapshot) {
@@ -361,6 +532,15 @@ impl DiskPageCache {
     }
 
     pub fn get(&mut self, ltx_key: &str, start: u64) -> Option<Vec<u8>> {
+        self.get_with_key(ltx_key, start, None)
+    }
+
+    pub fn get_with_key(
+        &mut self,
+        ltx_key: &str,
+        start: u64,
+        key_override: Option<&EncryptionKey>,
+    ) -> Option<Vec<u8>> {
         let lookup = (ltx_key.to_string(), start);
         let slot = match self.index.get(&lookup).copied() {
             Some(s) => s,
@@ -405,7 +585,11 @@ impl DiskPageCache {
             return None;
         }
 
-        let page = if let Some(ref enc) = self.encryption_key {
+        let page = if self.encrypted {
+            let Some(enc) = key_override.or(self.encryption_key.as_ref()) else {
+                self.misses += 1;
+                return None;
+            };
             let aad = slot_aad(&expected_hash, start);
             match enc.decrypt_aead(&aad, stored_payload) {
                 Ok(pt) if pt.len() == self.page_size => pt,
@@ -427,7 +611,17 @@ impl DiskPageCache {
     }
 
     pub fn insert(&mut self, ltx_key: &str, start: u64, page: &[u8]) {
-        self.insert_batch(ltx_key, std::iter::once((start, page)));
+        self.insert_batch_with_key(ltx_key, None, std::iter::once((start, page)));
+    }
+
+    pub fn insert_with_key(
+        &mut self,
+        ltx_key: &str,
+        start: u64,
+        page: &[u8],
+        key_override: Option<&EncryptionKey>,
+    ) {
+        self.insert_batch_with_key(ltx_key, key_override, std::iter::once((start, page)));
     }
 
     /// Insert a batch of pages belonging to the SAME immutable `ltx_key` into L2 SSD cache:
@@ -438,10 +632,29 @@ impl DiskPageCache {
     where
         I: IntoIterator<Item = (u64, &'a [u8])>,
     {
+        self.insert_batch_with_key(ltx_key, None, items);
+    }
+
+    pub fn insert_batch_with_key<'a, I>(
+        &mut self,
+        ltx_key: &str,
+        key_override: Option<&EncryptionKey>,
+        items: I,
+    ) where
+        I: IntoIterator<Item = (u64, &'a [u8])>,
+    {
         let mut iter = items.into_iter().peekable();
         if iter.peek().is_none() {
             return;
         }
+        let enc_opt = if self.encrypted {
+            let Some(enc) = key_override.or(self.encryption_key.as_ref()) else {
+                return;
+            };
+            Some(enc)
+        } else {
+            None
+        };
         let key_hash = hash_key_16(ltx_key);
         let stride = self.slot_stride();
         let mut frame = Vec::with_capacity(stride);
@@ -457,7 +670,7 @@ impl DiskPageCache {
             }
 
             let encrypted_buf;
-            let payload: &[u8] = if let Some(ref enc) = self.encryption_key {
+            let payload: &[u8] = if let Some(enc) = enc_opt {
                 let aad = slot_aad(&key_hash, start);
                 match enc.encrypt_aead(&aad, page) {
                     Ok(ct) => {
@@ -689,6 +902,109 @@ mod tests {
             "CRC32-recomputed tampered L2 slot must fail AES-GCM verification"
         );
         drop(c2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sweep_orphaned_caches_reclaims_unlocked_ephemeral_files_and_spares_live_and_persistent() {
+        let dir = std::env::temp_dir().join(format!("s3ltx-l2-sweep-{}", uuid::Uuid::new_v4()));
+        let live_ephemeral = DiskPageCache::open(&dir, 4096, 8192).expect("open live ephemeral");
+        let live_persistent =
+            DiskPageCache::open_persistent(&dir, "prod/persist", 4096, 8192).expect("open persist");
+
+        // Simulate an orphaned `l2-<uuid>.bin` file left behind by a SIGKILL'd process (non-empty,
+        // no flock held).
+        let orphan_path = dir.join(format!("l2-{}.bin", uuid::Uuid::new_v4()));
+        {
+            let mut f = open_private_file(&orphan_path, true, true).expect("create orphan");
+            f.write_all(&vec![0xEEu8; 4096]).expect("write orphan");
+        }
+        assert!(orphan_path.exists());
+
+        let removed = sweep_orphaned_caches(&dir);
+        assert_eq!(removed, 1, "must reclaim exactly the unlocked orphan file");
+        assert!(!orphan_path.exists(), "orphan file must be removed");
+        assert!(
+            live_ephemeral.path().exists(),
+            "live locked ephemeral cache must NOT be disturbed"
+        );
+        assert!(
+            live_persistent.path().exists(),
+            "persistent cache must NOT be swept"
+        );
+
+        drop(live_ephemeral);
+        drop(live_persistent);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_shared_caps_disk_across_multiple_encrypted_tenants_in_one_ring() {
+        let dir = std::env::temp_dir().join(format!("s3ltx-l2-shared-{}", uuid::Uuid::new_v4()));
+        let master = EncryptionKey::from_bytes([0x77u8; 32]);
+        let key_a = master.derive_for_tenant("tenant-a").unwrap();
+        let key_b = master.derive_for_tenant("tenant-b").unwrap();
+
+        // Two tenants open the shared encrypted L2 cache with a tight 3-page (12 KiB) cap.
+        let shared_a = DiskPageCache::open_shared(&dir, 4096, 12_288, false, true).unwrap();
+        let shared_b = DiskPageCache::open_shared(&dir, 4096, 12_288, false, true).unwrap();
+        assert!(
+            Arc::ptr_eq(&shared_a, &shared_b),
+            "both tenants must share ONE process-wide DiskPageCache instance"
+        );
+
+        let page_a = vec![0xA1u8; 4096];
+        let page_b = vec![0xB2u8; 4096];
+        let page_c = vec![0xC3u8; 4096];
+        let page_d = vec![0xD4u8; 4096];
+
+        {
+            let mut g = shared_a.lock();
+            g.insert_with_key("b:t/a/ltx/1.ltx", 64, &page_a, Some(&key_a));
+            g.insert_with_key("b:t/b/ltx/1.ltx", 64, &page_b, Some(&key_b));
+            assert_eq!(
+                g.get_with_key("b:t/a/ltx/1.ltx", 64, Some(&key_a)).unwrap(),
+                page_a
+            );
+            assert_eq!(
+                g.get_with_key("b:t/b/ltx/1.ltx", 64, Some(&key_b)).unwrap(),
+                page_b
+            );
+            // Cross-tenant key MUST fail closed (AES-GCM authentication failure)!
+            assert!(
+                g.get_with_key("b:t/a/ltx/1.ltx", 64, Some(&key_b)).is_none(),
+                "tenant B key must never decrypt tenant A slot"
+            );
+            // Filling past 3 slots wraps in-place instead of growing disk usage!
+            g.insert_with_key("b:t/a/ltx/2.ltx", 64, &page_c, Some(&key_a));
+            g.insert_with_key("b:t/b/ltx/2.ltx", 64, &page_d, Some(&key_b));
+        }
+
+        // Verify strictly ONE `l2-*.bin` file exists in `dir` and its size never exceeds 3 slots.
+        let bin_files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_str().is_some_and(|n| n.ends_with(".bin")))
+            .collect();
+        assert_eq!(bin_files.len(), 1, "must allocate only 1 shared ring file");
+        let max_expected_bytes = 3 * (SLOT_HEADER_LEN + 4096 + AES_GCM_OVERHEAD) as u64;
+        let actual_bytes = bin_files[0].metadata().unwrap().len();
+        assert!(
+            actual_bytes <= max_expected_bytes,
+            "shared ring file ({actual_bytes} B) exceeded global cap ({max_expected_bytes} B)"
+        );
+
+        let ring_path = shared_a.lock().path().to_path_buf();
+        drop(shared_a);
+        assert!(
+            ring_path.exists(),
+            "ring file stays alive while tenant B still holds Arc"
+        );
+        drop(shared_b);
+        assert!(
+            !ring_path.exists(),
+            "ephemeral shared ring file must be removed once the last DB drops it"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
