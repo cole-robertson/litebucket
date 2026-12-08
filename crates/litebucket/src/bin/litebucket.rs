@@ -1723,7 +1723,7 @@ async fn cmd_sql(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
             let _ = db.conn().execute_batch("PRAGMA query_only = ON;");
         }
         let mut stmt = db.conn().prepare(&sql).map_err(|e| e.to_string())?;
-        let col_names: Vec<String> = stmt.column_names().into_iter().map(|s| s.to_string()).collect();
+        let col_names: Vec<String> = stmt.column_names().map(|s| s.to_string()).collect();
         if col_names.is_empty() {
             let changed = db.conn().execute(&sql, []).map_err(|e| e.to_string())?;
             return Ok(serde_json::json!({

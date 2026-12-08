@@ -1,6 +1,6 @@
 # Laravel LiteBucket — Complete Reference
 
-`laravel-litebucket` integrates **LiteBucket** (durable SQLite on S3, Cloudflare R2, and Laravel Cloud Object Storage) into `laravel-rust 0.2` with zero sidecars, zero FUSE mounts, zero mode flags, and zero database server — configured via standard `DATABASE_URL=litebucket://<prefix>` (ephemeral cloud VFS) or `litebucket replicate` (persistent VPS disk).
+`laravel-litebucket` integrates **LiteBucket** (durable SQLite on S3, Cloudflare R2, and Laravel Cloud Object Storage) into `laravel-rust 0.3` with zero sidecars, zero FUSE mounts, zero mode flags, and zero database server — configured via standard `DATABASE_URL=litebucket://<prefix>` (ephemeral cloud VFS) or `litebucket replicate` (persistent VPS disk).
 
 ---
 
@@ -60,7 +60,7 @@ LiteBucket uses zero custom mode flags and never guesses between persistent disk
 | `write_forwarding_prefix(prefix)` | `LITEBUCKET_PREFIX` | Scope write forwarding to one prefix. |
 | `without_shutdown_flush()` | flush on | Disable `SIGTERM` drain / `flush_all_open_dbs` listener. |
 
-### Caching, Warmup, Boot Packs, Readahead & Sizing Tiers (`0.4.9`)
+### Caching, Warmup, Boot Packs, Readahead & Sizing Tiers (`0.5.0`)
 
 LiteBucket uses one unified RAM-first model (`ram_cache_mb`, `disk_cache_mb`, `warmup`, `hotlist`), paired with automatic cold-path optimizations (zero extra config):
 

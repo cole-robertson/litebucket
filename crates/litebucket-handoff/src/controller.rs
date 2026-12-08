@@ -1,18 +1,46 @@
 use std::path::PathBuf;
-use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use litebucket_cas::{FencedLease, LeaseSnapshot, LeaseState, S3Client, S3Config, S3Error};
+use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
-use sqlx::SqlitePool;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use tokio::process::Child;
 use tokio::sync::{Mutex, Notify, RwLock, watch};
 use tracing::{error, info, warn};
 
 use crate::litestream::{LitestreamPaths, terminate_gracefully};
+
+#[derive(Clone)]
+pub struct SqlitePool {
+    conn: Arc<Mutex<Option<Connection>>>,
+}
+
+impl SqlitePool {
+    pub async fn with_conn<T, F>(&self, f: F) -> Result<T, rusqlite::Error>
+    where
+        F: FnOnce(&Connection) -> Result<T, rusqlite::Error> + Send + 'static,
+        T: Send + 'static,
+    {
+        let arc = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let guard = arc.blocking_lock();
+            let conn = guard.as_ref().ok_or(rusqlite::Error::InvalidQuery)?;
+            f(conn)
+        })
+        .await
+        .map_err(|_| rusqlite::Error::InvalidQuery)?
+    }
+
+    pub async fn close(&self) {
+        let arc = Arc::clone(&self.conn);
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = arc.blocking_lock().take();
+        })
+        .await;
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "role", rename_all = "snake_case")]
@@ -543,24 +571,30 @@ impl HandoffController {
                 match qctrl.role() {
                     NodeRole::Primary { .. } => {
                         if let Some((pool, _guard)) = qctrl.begin_write().await {
-                            let res: Result<Option<(i64, String)>, _> = sqlx::query_as(
-                                "SELECT id, payload FROM jobs WHERE status = 'pending' ORDER BY id ASC LIMIT 1",
-                            )
-                            .fetch_optional(&pool)
-                            .await;
-                            if let Ok(Some((id, _payload))) = res {
-                                let updated = sqlx::query(
-                                    "UPDATE jobs SET status = 'done', processed_by = ?, processed_at = ? WHERE id = ? AND status = 'pending'",
-                                )
-                                .bind(qctrl.node_id())
-                                .bind(chrono::Utc::now().to_rfc3339())
-                                .bind(id)
-                                .execute(&pool)
-                                .await;
-                                if let Ok(r) = updated
-                                    && r.rows_affected() > 0 {
-                                        qctrl.jobs_processed.fetch_add(1, Ordering::Relaxed);
+                            let node_id = qctrl.node_id().to_string();
+                            let now = chrono::Utc::now().to_rfc3339();
+                            let processed = pool
+                                .with_conn(move |conn| {
+                                    let mut stmt = conn.prepare(
+                                        "SELECT id, payload FROM jobs WHERE status = 'pending' ORDER BY id ASC LIMIT 1",
+                                    )?;
+                                    let mut rows = stmt.query([])?;
+                                    if let Some(row) = rows.next()? {
+                                        let id: i64 = row.get(0)?;
+                                        drop(rows);
+                                        drop(stmt);
+                                        let changed = conn.execute(
+                                            "UPDATE jobs SET status = 'done', processed_by = ?1, processed_at = ?2 WHERE id = ?3 AND status = 'pending'",
+                                            rusqlite::params![node_id, now, id],
+                                        )?;
+                                        Ok(changed > 0)
+                                    } else {
+                                        Ok(false)
                                     }
+                                })
+                                .await;
+                            if matches!(processed, Ok(true)) {
+                                qctrl.jobs_processed.fetch_add(1, Ordering::Relaxed);
                             }
                         }
                         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -674,32 +708,49 @@ impl Drop for WriteGuard {
     }
 }
 
-async fn open_rw_pool(db_path: &std::path::Path) -> Result<SqlitePool, sqlx::Error> {
-    let opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", db_path.display()))?
-        .create_if_missing(true)
-        .journal_mode(SqliteJournalMode::Wal)
-        .synchronous(SqliteSynchronous::Normal)
-        .busy_timeout(Duration::from_secs(5))
-        .foreign_keys(true);
-    SqlitePoolOptions::new()
-        .max_connections(4)
-        .connect_with(opts)
-        .await
+async fn open_rw_pool(db_path: &std::path::Path) -> Result<SqlitePool, rusqlite::Error> {
+    let path = db_path.to_path_buf();
+    let conn = tokio::task::spawn_blocking(move || -> Result<Connection, rusqlite::Error> {
+        let conn = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;",
+        )?;
+        Ok(conn)
+    })
+    .await
+    .map_err(|_| rusqlite::Error::InvalidQuery)??;
+    Ok(SqlitePool {
+        conn: Arc::new(Mutex::new(Some(conn))),
+    })
 }
 
-async fn open_ro_pool(db_path: &std::path::Path) -> Result<SqlitePool, sqlx::Error> {
-    let opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", db_path.display()))?
-        .read_only(true)
-        .busy_timeout(Duration::from_secs(5));
-    SqlitePoolOptions::new()
-        .max_connections(4)
-        .connect_with(opts)
-        .await
+async fn open_ro_pool(db_path: &std::path::Path) -> Result<SqlitePool, rusqlite::Error> {
+    let path = db_path.to_path_buf();
+    let conn = tokio::task::spawn_blocking(move || -> Result<Connection, rusqlite::Error> {
+        let conn = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        Ok(conn)
+    })
+    .await
+    .map_err(|_| rusqlite::Error::InvalidQuery)??;
+    Ok(SqlitePool {
+        conn: Arc::new(Mutex::new(Some(conn))),
+    })
 }
 
-async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        r#"
+async fn run_migrations(pool: &SqlitePool) -> Result<(), rusqlite::Error> {
+    pool.with_conn(|conn| {
+        conn.execute_batch(
+            r#"
         CREATE TABLE IF NOT EXISTS items (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             key TEXT NOT NULL UNIQUE,
@@ -714,8 +765,7 @@ async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             processed_at TEXT
         );
         "#,
-    )
-    .execute(pool)
-    .await?;
-    Ok(())
+        )
+    })
+    .await
 }

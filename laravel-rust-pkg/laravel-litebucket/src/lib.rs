@@ -2684,7 +2684,7 @@ fn extract_url_param(url: &str, keys: &[&str]) -> Option<String> {
 }
 
 fn push_pragma_idempotent(
-    init_sql: &mut Vec<laravel::db::sqlx::SqlStr>,
+    init_sql: &mut Vec<laravel::db::SqlStr>,
     pragma: &'static str,
     replace_prefix: Option<&str>,
 ) {
@@ -2696,7 +2696,7 @@ fn push_pragma_idempotent(
         .iter()
         .any(|s| s.as_str().trim().eq_ignore_ascii_case(pragma))
     {
-        init_sql.push(laravel::db::sqlx::SqlSafeStr::into_sql_str(pragma));
+        init_sql.push(laravel::db::SqlSafeStr::into_sql_str(pragma));
     }
 }
 
@@ -2736,11 +2736,13 @@ fn apply_litebucket_config(
     env: &Env,
 ) {
     // Resolve VFS defaults using `env: &Env` (includes `.env` before `dotenv::export`) merged under
-    // explicit `LiteBucketBuilder` overrides, and ALWAYS register `"litebucket"` as a named URI VFS
-    // (`make_default = 0`) so secondary local `sqlite://` DBs are never hijacked into S3!
+    // explicit `LiteBucketBuilder` overrides, and register the selective `"litebucket-router"`
+    // default VFS (plus named `"litebucket"` URI VFS) so `laravel-rust 0.3`'s `rusqlite` driver
+    // routes LiteBucket `;prefix=` URIs to S3/R2 while passing plain local SQLite files directly
+    // to the native OS VFS without ever hijacking them into S3!
     let resolved_defaults = builder.resolve_defaults_with_env(env);
     litebucket_vfs::set_global_ram_cache_mb(resolved_defaults.ram_cache_mb);
-    litebucket_vfs::register_uri_vfs_with_defaults(resolved_defaults);
+    litebucket_vfs::register_router_default_vfs_with_defaults(resolved_defaults);
 
     let mut config_error: Option<String> = None;
     let mut translated_any_connection = false;
@@ -4013,8 +4015,6 @@ mod tests {
     #[cfg(feature = "tenanted")]
     #[test]
     fn tenanted_database_url_emits_sqlx_compatible_matrix_url_and_rejects_injection() {
-        use std::str::FromStr;
-
         let tpl = tenanted_database_url("tenants/{tenant}/main");
         let cfg = laravel_tenanted::TenantConfig::new(tpl);
         let rendered = cfg.render_url("Acme_01").unwrap();
@@ -4042,26 +4042,27 @@ mod tests {
             );
         }
 
-        // Must parse cleanly through real `sqlx-sqlite` (`SqliteConnectOptions::from_str`)!
-        let parsed = laravel::db::sqlx::sqlite::SqliteConnectOptions::from_str(&rendered)
-            .expect("tenanted_database_url must be valid sqlx-sqlite URL");
-        assert!(parsed.get_filename().to_string_lossy().contains("tenant_key_id=acme_01"));
+        // Must preserve matrix parameters inside the path segment for `laravel-rust 0.3` / `rusqlite`!
+        let path_part = rendered
+            .strip_prefix("sqlite://")
+            .unwrap()
+            .split('?')
+            .next()
+            .unwrap();
+        assert!(path_part.contains("prefix=tenants/acme_01/main"));
+        assert!(path_part.contains("tenant_key_id=acme_01"));
 
         let app_db = database_url("app/main");
         assert_eq!(
             app_db,
             "sqlite://app/main;prefix=app/main?mode=rwc&vfs=litebucket"
         );
-        laravel::db::sqlx::sqlite::SqliteConnectOptions::from_str(&app_db)
-            .expect("database_url must be valid sqlx-sqlite URL");
 
         let central = database_url_strict("central/main");
         assert_eq!(
             central,
             "sqlite://central/main;prefix=central/main;sync=strict?mode=rwc&vfs=litebucket"
         );
-        laravel::db::sqlx::sqlite::SqliteConnectOptions::from_str(&central)
-            .expect("database_url_strict must be valid sqlx-sqlite URL");
 
         let no_key = tenanted_database_url_with_opts("tenants/{tenant}/main", false);
         assert_eq!(
@@ -4612,20 +4613,13 @@ mod tests {
     fn provider_config_reads_env_handles_db_connection_litebucket_and_busy_timeout() {
         // 1. DB_CONNECTION=litebucket with leftover local DATABASE_URL still configures LiteBucket VFS
         //    AND leaves secondary local sqlite:// connections untouched (no make_default=1 hijacking!).
-        let mut env = Env::default();
-        env.set(vec![
-            ("DB_CONNECTION".into(), "litebucket".into()),
-            (
-                "DATABASE_URL".into(),
-                "sqlite://database/local-leftover.sqlite3".into(),
-            ),
-            ("LITEBUCKET_PREFIX".into(), "envapp/primary".into()),
-            ("LITEBUCKET_SYNC_MODE".into(), String::new()),
-            ("LITEBUCKET_WRITE_LEASE".into(), String::new()),
-            (
-                "LITEBUCKET_ADVERTISE_ADDR".into(),
-                "http://10.0.1.5:8080".into(),
-            ),
+        let env = Env::from_iter([
+            ("DB_CONNECTION", "litebucket"),
+            ("DATABASE_URL", "sqlite://database/local-leftover.sqlite3"),
+            ("LITEBUCKET_PREFIX", "envapp/primary"),
+            ("LITEBUCKET_SYNC_MODE", ""),
+            ("LITEBUCKET_WRITE_LEASE", ""),
+            ("LITEBUCKET_ADVERTISE_ADDR", "http://10.0.1.5:8080"),
         ]);
         let mut config = Config::from_env(&env);
         config.database.add_connection(
@@ -4668,10 +4662,9 @@ mod tests {
         drop(st);
 
         // 2. URL params `?sync=strict&write_lease=0` drive `PRAGMA busy_timeout = 0`!
-        let mut env_strict = Env::default();
-        env_strict.set(vec![(
-            "DATABASE_URL".into(),
-            "litebucket://strictapp/main?sync=strict&write_lease=0".into(),
+        let env_strict = Env::from_iter([(
+            "DATABASE_URL",
+            "litebucket://strictapp/main?sync=strict&write_lease=0",
         )]);
         let mut cfg_strict = Config::from_env(&env_strict);
         let provider2 = LiteBucketServiceProvider::new();
@@ -4692,10 +4685,9 @@ mod tests {
 
     #[tokio::test]
     async fn provider_boot_fails_fast_on_malformed_litebucket_url() {
-        let mut env = Env::default();
-        env.set(vec![(
-            "DATABASE_URL".into(),
-            "litebucket://prod/main#bad-fragment".into(),
+        let env = Env::from_iter([(
+            "DATABASE_URL",
+            "litebucket://prod/main#bad-fragment",
         )]);
         let app = laravel::Application::configure()
             .replace_env(env)
@@ -5206,10 +5198,9 @@ mod tests {
         //    RAM-first: defaults L2 disk cache to 0 MB (zero `/tmp` usage across multi-process
         //    pods, relying on the 64 MB process-wide shared L1 RAM pool) and keeps
         //    `disk_cache_persistent = false` even when builder requested `.disk_cache_persistent(true)`.
-        let mut cloud_env = Env::default();
-        cloud_env.set(vec![(
-            "LARAVEL_CLOUD_DISK_CONFIG".into(),
-            r#"[{"disk":"r2","bucket":"app-bucket"}]"#.into(),
+        let cloud_env = Env::from_iter([(
+            "LARAVEL_CLOUD_DISK_CONFIG",
+            r#"[{"disk":"r2","bucket":"app-bucket"}]"#,
         )]);
         let default_cloud = LiteBucketBuilder::from_env().resolve_defaults_with_env(&cloud_env);
         assert_eq!(default_cloud.disk_cache_mb, 0);
@@ -5226,13 +5217,12 @@ mod tests {
 
         // 3. Explicit `LITEBUCKET_DISK_CACHE_DIR` (persistent volume mounted) preserves
         //    `.disk_cache_persistent(true)` and standard 64 MB default.
-        let mut mounted_env = Env::default();
-        mounted_env.set(vec![
+        let mounted_env = Env::from_iter([
             (
-                "LARAVEL_CLOUD_DISK_CONFIG".into(),
-                r#"[{"disk":"r2","bucket":"app-bucket"}]"#.into(),
+                "LARAVEL_CLOUD_DISK_CONFIG",
+                r#"[{"disk":"r2","bucket":"app-bucket"}]"#,
             ),
-            ("LITEBUCKET_DISK_CACHE_DIR".into(), "/var/cache/litebucket".into()),
+            ("LITEBUCKET_DISK_CACHE_DIR", "/var/cache/litebucket"),
         ]);
         let resolved_mounted = cloud_builder.resolve_defaults_with_env(&mounted_env);
         assert_eq!(resolved_mounted.disk_cache_mb, 64);
@@ -5240,14 +5230,13 @@ mod tests {
 
         // 4. Explicit `LITEBUCKET_DISK_CACHE_PERSISTENT=1` and `LITEBUCKET_DISK_CACHE_MB=96`
         //    override the cloud defaults.
-        let mut override_env = Env::default();
-        override_env.set(vec![
+        let override_env = Env::from_iter([
             (
-                "LARAVEL_CLOUD_DISK_CONFIG".into(),
-                r#"[{"disk":"r2","bucket":"app-bucket"}]"#.into(),
+                "LARAVEL_CLOUD_DISK_CONFIG",
+                r#"[{"disk":"r2","bucket":"app-bucket"}]"#,
             ),
-            ("LITEBUCKET_DISK_CACHE_MB".into(), "96".into()),
-            ("LITEBUCKET_DISK_CACHE_PERSISTENT".into(), "1".into()),
+            ("LITEBUCKET_DISK_CACHE_MB", "96"),
+            ("LITEBUCKET_DISK_CACHE_PERSISTENT", "1"),
         ]);
         let resolved_override =
             LiteBucketBuilder::from_env().resolve_defaults_with_env(&override_env);

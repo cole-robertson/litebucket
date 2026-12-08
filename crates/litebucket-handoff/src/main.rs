@@ -58,20 +58,23 @@ async fn list_items(
         .read_pool()
         .await
         .ok_or((StatusCode::SERVICE_UNAVAILABLE, "db not ready".into()))?;
-    let rows: Vec<(i64, String, String, String)> =
-        sqlx::query_as("SELECT id, key, written_by, created_at FROM items ORDER BY id ASC")
-            .fetch_all(&pool)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let items: Vec<ItemRow> = rows
-        .into_iter()
-        .map(|(id, key, written_by, created_at)| ItemRow {
-            id,
-            key,
-            written_by,
-            created_at,
+    let items: Vec<ItemRow> = pool
+        .with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, key, written_by, created_at FROM items ORDER BY id ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(ItemRow {
+                    id: r.get(0)?,
+                    key: r.get(1)?,
+                    written_by: r.get(2)?,
+                    created_at: r.get(3)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()
         })
-        .collect();
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let count = items.len();
     Ok(Json(serde_json::json!({ "count": count, "items": items })))
 }
@@ -85,17 +88,22 @@ async fn create_item(
         .await
         .ok_or((StatusCode::SERVICE_UNAVAILABLE, "not primary".into()))?;
     let now = Utc::now().to_rfc3339();
-    let res = sqlx::query("INSERT INTO items (key, written_by, created_at) VALUES (?, ?, ?)")
-        .bind(&body.key)
-        .bind(ctrl.node_id())
-        .bind(&now)
-        .execute(&pool)
+    let key = body.key.clone();
+    let node_id = ctrl.node_id().to_string();
+    let row_id = pool
+        .with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO items (key, written_by, created_at) VALUES (?1, ?2, ?3)",
+                rusqlite::params![key, node_id, now],
+            )?;
+            Ok(conn.last_insert_rowid())
+        })
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok((
         StatusCode::CREATED,
         Json(serde_json::json!({
-            "id": res.last_insert_rowid(),
+            "id": row_id,
             "key": body.key,
             "written_by": ctrl.node_id(),
         })),
@@ -110,14 +118,20 @@ async fn create_job(
         .begin_write()
         .await
         .ok_or((StatusCode::SERVICE_UNAVAILABLE, "not primary".into()))?;
-    let res = sqlx::query("INSERT INTO jobs (payload, status) VALUES (?, 'pending')")
-        .bind(&body.payload)
-        .execute(&pool)
+    let payload = body.payload.clone();
+    let row_id = pool
+        .with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO jobs (payload, status) VALUES (?1, 'pending')",
+                rusqlite::params![payload],
+            )?;
+            Ok(conn.last_insert_rowid())
+        })
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok((
         StatusCode::CREATED,
-        Json(serde_json::json!({ "id": res.last_insert_rowid(), "payload": body.payload })),
+        Json(serde_json::json!({ "id": row_id, "payload": body.payload })),
     ))
 }
 
@@ -128,20 +142,23 @@ async fn list_jobs(
         .read_pool()
         .await
         .ok_or((StatusCode::SERVICE_UNAVAILABLE, "db not ready".into()))?;
-    let rows: Vec<(i64, String, String, Option<String>)> =
-        sqlx::query_as("SELECT id, payload, status, processed_by FROM jobs ORDER BY id ASC")
-            .fetch_all(&pool)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let jobs: Vec<JobRow> = rows
-        .into_iter()
-        .map(|(id, payload, status, processed_by)| JobRow {
-            id,
-            payload,
-            status,
-            processed_by,
+    let jobs: Vec<JobRow> = pool
+        .with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, payload, status, processed_by FROM jobs ORDER BY id ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(JobRow {
+                    id: r.get(0)?,
+                    payload: r.get(1)?,
+                    status: r.get(2)?,
+                    processed_by: r.get(3)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()
         })
-        .collect();
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(serde_json::json!({ "count": jobs.len(), "jobs": jobs })))
 }
 
@@ -152,12 +169,12 @@ async fn integrity(
         .read_pool()
         .await
         .ok_or((StatusCode::SERVICE_UNAVAILABLE, "db not ready".into()))?;
-    let (check,): (String,) = sqlx::query_as("PRAGMA integrity_check;")
-        .fetch_one(&pool)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let (journal,): (String,) = sqlx::query_as("PRAGMA journal_mode;")
-        .fetch_one(&pool)
+    let (check, journal): (String, String) = pool
+        .with_conn(|conn| {
+            let check: String = conn.query_row("PRAGMA integrity_check;", [], |r| r.get(0))?;
+            let journal: String = conn.query_row("PRAGMA journal_mode;", [], |r| r.get(0))?;
+            Ok((check, journal))
+        })
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(serde_json::json!({
