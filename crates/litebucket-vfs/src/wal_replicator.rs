@@ -1102,6 +1102,7 @@ impl WalReplicator {
                 chunk_pages,
                 chunks,
                 inline_chunk_b64: None,
+                hot_page_ranges: Vec::new(),
             };
             let manifest_json = serde_json::to_vec(&manifest).unwrap();
             let ltx_bytes = encode_chunk_commit_ltx(

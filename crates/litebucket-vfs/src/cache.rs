@@ -101,6 +101,21 @@ impl LruPageCache {
         self.order.clear();
     }
 
+    /// Return up to `limit` cached page numbers ordered most-recently-used (hottest) first.
+    pub fn hottest_pages(&self, limit: usize) -> Vec<u32> {
+        if limit == 0 || self.pages.is_empty() {
+            return Vec::new();
+        }
+        let mut entries: Vec<(u32, u64)> = self
+            .pages
+            .iter()
+            .map(|(&pg, &(_, stamp))| (pg, stamp))
+            .collect();
+        entries.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        entries.truncate(limit);
+        entries.into_iter().map(|(pg, _)| pg).collect()
+    }
+
     fn compact_queue(&mut self) {
         if self.order.len() > self.capacity * 4 {
             let pages = &self.pages;
@@ -384,6 +399,25 @@ impl SharedRamCacheHandle {
             g.compact_queue();
         }
     }
+
+    /// Return up to `limit` cached page numbers belonging to this DB ordered hottest-first.
+    pub fn hottest_pages(&self, limit: usize) -> Vec<u32> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let g = self.pool.inner.lock();
+        let Some(set) = g.by_db.get(&self.db_id) else {
+            return Vec::new();
+        };
+        let mut entries: Vec<(u32, u64)> = set
+            .iter()
+            .filter_map(|&pg| g.pages.get(&(self.db_id, pg)).map(|(_, st)| (pg, *st)))
+            .collect();
+        drop(g);
+        entries.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        entries.truncate(limit);
+        entries.into_iter().map(|(pg, _)| pg).collect()
+    }
 }
 
 /// Unified L1 cache used by `DbInner`: either a dedicated local [`LruPageCache`] (when an explicit
@@ -505,6 +539,13 @@ impl DbPageCache {
         match self {
             Self::Local(c) => c.evictions,
             Self::Shared(c) => c.evictions,
+        }
+    }
+
+    pub fn hottest_pages(&self, limit: usize) -> Vec<u32> {
+        match self {
+            Self::Local(c) => c.hottest_pages(limit),
+            Self::Shared(c) => c.hottest_pages(limit),
         }
     }
 }

@@ -1008,6 +1008,12 @@ pub fn format_prometheus_metrics(stats: &[VfsStats]) -> String {
         out.push_str(&format!("litebucket_cache_hits_total{{prefix=\"{p}\",tier=\"l1\"}} {}\n", s.cache_hits));
         out.push_str(&format!("litebucket_cache_hits_total{{prefix=\"{p}\",tier=\"l2\"}} {}\n", s.disk_cache_hits));
     }
+    out.push_str("# HELP litebucket_hotlist_pages_warmed Number of manifest hotlist pages warmed into L1 RAM.\n");
+    out.push_str("# TYPE litebucket_hotlist_pages_warmed gauge\n");
+    for s in stats {
+        let p = escape_prom_label(&s.prefix);
+        out.push_str(&format!("litebucket_hotlist_pages_warmed{{prefix=\"{p}\"}} {}\n", s.hotlist_pages_warmed));
+    }
     out.push_str("# HELP litebucket_cache_misses_total Page cache misses by tier.\n");
     out.push_str("# TYPE litebucket_cache_misses_total counter\n");
     for s in stats {

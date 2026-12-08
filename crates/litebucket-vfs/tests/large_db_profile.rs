@@ -729,6 +729,7 @@ fn profile_nine_gigabyte_576_chunk_scale_proof() {
         chunk_pages,
         chunks,
         inline_chunk_b64: None,
+        hot_page_ranges: Vec::new(),
     };
     let manifest_json = serde_json::to_vec(&manifest).unwrap();
     let manifest_kb = manifest_json.len() as f64 / 1024.0;

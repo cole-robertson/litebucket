@@ -61,7 +61,7 @@ use litebucket_vfs::{DefaultVfsDefaults, S3SqliteDb, S3VfsOptions};
 
 pub use litebucket_vfs::{
     CdcCommitEvent, CloneReport, CompactGcReport, EncryptionKey, InspectReport, LtxFrameInfo,
-    PullReport, SharedRamCache, ShredReport, SyncMode, VfsError, VfsStats,
+    PullReport, SharedRamCache, ShredReport, SyncMode, VfsError, VfsStats, WarmupMode,
     all_open_dbs_prometheus_metrics, all_open_dbs_stats, begin_shutdown_drain, catch_up_to_txid,
     current_write_owner_addr, current_write_owner_addr_or_probe, default_disk_cache_dir,
     effective_txid_for_prefix, flush_all_open_dbs, flush_prefix, flush_staged_dbs,
@@ -71,7 +71,7 @@ pub use litebucket_vfs::{
 
 /// Common imports for 1-line LiteBucket setup (`use laravel_litebucket::prelude::*;`).
 pub mod prelude {
-    pub use crate::{LiteBucketBuilder, SyncMode, WithLiteBucket};
+    pub use crate::{LiteBucketBuilder, SyncMode, WarmupMode, WithLiteBucket};
     #[cfg(feature = "tenanted")]
     pub use crate::LiteBucketTenancy;
 }
@@ -212,16 +212,15 @@ pub fn try_translate_litebucket_url(url: &str) -> Result<Option<String>, String>
                 "write_lease" => "write_lease",
                 "refresh_ms" => "refresh_ms",
                 "flush_ms" => "flush_ms",
+                "ram_cache_mb" => "ram_cache_mb",
                 "disk_cache_mb" => "disk_cache_mb",
                 "disk_cache_dir" => "disk_cache_dir",
                 "disk_cache_persistent" => "disk_cache_persistent",
+                "warmup" => "warmup",
+                "hotlist" => "hotlist",
                 "compact_every" => "compact_every",
                 "retain_txids" => "retain_txids",
                 "retain_hours" => "retain_hours",
-                "prefetch" => "prefetch",
-                "prefetch_mb" => "prefetch_mb",
-                "prefetch_ram" => "prefetch_ram",
-                "prefetch_ram_mb" => "prefetch_ram_mb",
                 "readahead" => "readahead",
                 "max_unflushed_mb" => "max_unflushed_mb",
                 "tenant_key_id" => "tenant_key_id",
@@ -374,9 +373,10 @@ fn build_sqlx_litebucket_url(
     // Embed only identity/mode overrides as RFC 3986 matrix parameters (`;k=v`) inside the path
     // so `sqlx-sqlite` (which strictly whitelists `?mode`, `?cache`, `?immutable`, `?vfs`) parses
     // the URL cleanly, while all tuning knobs (`sync`, `write_lease`, `refresh_ms`,
-    // `disk_cache_mb`, `disk_cache_persistent`, `compact_every`, `retain_txids`, `retain_hours`,
-    // `prefetch`) resolve dynamically in `open_dynamic_uri_state()` from `LITEBUCKET_*` env vars
-    // -> `DefaultVfsDefaults` (configured via `LiteBucketBuilder`).
+    // `ram_cache_mb`, `disk_cache_mb`, `disk_cache_persistent`, `warmup`, `hotlist`,
+    // `compact_every`, `retain_txids`, `retain_hours`) resolve dynamically in
+    // `open_dynamic_uri_state()` from `LITEBUCKET_*` env vars -> `DefaultVfsDefaults`
+    // (configured via `LiteBucketBuilder`).
     let mut matrix = vec![format!("prefix={encoded_prefix}")];
     if let Some(s) = sync {
         matrix.push(format!("sync={s}"));
@@ -389,8 +389,9 @@ fn build_sqlx_litebucket_url(
 
 /// Build a `sqlx-sqlite` / `laravel-rust`-compatible LiteBucket URL for a single database
 /// (e.g. `"central/main"` or `"app/main"`). Tuning knobs (`sync`, `write_lease`, `refresh_ms`,
-/// `disk_cache_mb`, `compact_every`, `retain_txids`, `retain_hours`, `prefetch`) resolve
-/// dynamically from `LITEBUCKET_*` env vars and [`LiteBucketBuilder`] defaults.
+/// `ram_cache_mb`, `disk_cache_mb`, `warmup`, `hotlist`, `compact_every`, `retain_txids`,
+/// `retain_hours`) resolve dynamically from `LITEBUCKET_*` env vars and [`LiteBucketBuilder`]
+/// defaults.
 pub fn database_url(prefix: &str) -> String {
     let clean = validate_prefix_template(prefix).expect("invalid LiteBucket prefix");
     build_sqlx_litebucket_url(&clean, None, None)
@@ -2080,13 +2081,15 @@ where
 struct BuilderOverrides {
     sync_mode: bool,
     write_lease: bool,
+    ram_cache_mb: bool,
     disk_cache_mb: bool,
     disk_cache_persistent: bool,
+    warmup: bool,
+    hotlist: bool,
     refresh_interval_ms: bool,
     compact_every_txids: bool,
     retain_txids: bool,
     retain_hours: bool,
-    prefetch: bool,
     write_forwarding_prefix: bool,
 }
 
@@ -2103,7 +2106,6 @@ struct ResolvedProviderState {
 pub struct LiteBucketBuilder {
     defaults: DefaultVfsDefaults,
     overrides: BuilderOverrides,
-    ram_cache_mb: Option<usize>,
     default_vfs: Option<bool>,
     write_forwarding: Option<bool>,
     write_forwarding_prefix: Option<String>,
@@ -2128,6 +2130,8 @@ impl LiteBucketBuilder {
     /// - Process-wide shared L2 `disk_cache_mb = 64` on persistent hosts, or **`0` (RAM-first)** on
     ///   ephemeral cloud pods (such as Laravel Cloud when `LARAVEL_CLOUD_DISK_CONFIG` is set without
     ///   `LITEBUCKET_DISK_CACHE_DIR`) so `/tmp` is never exhausted across multi-process pods
+    /// - `WarmupMode::Auto` (`LITEBUCKET_WARMUP`): parallel full-DB L1 warmup when DB fits in L1,
+    ///   otherwise selective manifest `hot_page_ranges` warmup into L1 (`LITEBUCKET_HOTLIST=1`)
     pub fn from_env() -> Self {
         let ephemeral_cloud = is_ephemeral_cloud_env_from_std();
         let sync_mode = std_env_non_empty("LITEBUCKET_SYNC_MODE")
@@ -2136,6 +2140,9 @@ impl LiteBucketBuilder {
         let write_lease = std_env_non_empty("LITEBUCKET_WRITE_LEASE")
             .and_then(|v| parse_optional_bool_str(&v))
             .unwrap_or(true);
+        let ram_cache_mb = std_env_non_empty("LITEBUCKET_RAM_CACHE_MB")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(64);
         let default_disk_cache_mb = if ephemeral_cloud { 0 } else { 64 };
         let disk_cache_mb = std_env_non_empty("LITEBUCKET_DISK_CACHE_MB")
             .and_then(|s| s.parse().ok())
@@ -2143,6 +2150,12 @@ impl LiteBucketBuilder {
         let disk_cache_persistent = std_env_non_empty("LITEBUCKET_DISK_CACHE_PERSISTENT")
             .and_then(|v| parse_optional_bool_str(&v))
             .unwrap_or(false);
+        let warmup_mode = std_env_non_empty("LITEBUCKET_WARMUP")
+            .and_then(|v| WarmupMode::parse(&v))
+            .unwrap_or(WarmupMode::Auto);
+        let hotlist = std_env_non_empty("LITEBUCKET_HOTLIST")
+            .and_then(|v| parse_optional_bool_str(&v))
+            .unwrap_or(true);
         let refresh_interval_ms = std_env_non_empty("LITEBUCKET_REFRESH_MS")
             .and_then(|s| s.parse().ok())
             .unwrap_or(500);
@@ -2154,11 +2167,6 @@ impl LiteBucketBuilder {
         let retain_hours = std_env_non_empty("LITEBUCKET_RETAIN_HOURS")
             .and_then(|s| s.parse().ok())
             .unwrap_or(168);
-        let prefetch_full = std_env_non_empty("LITEBUCKET_PREFETCH")
-            .map(|v| v.eq_ignore_ascii_case("full"))
-            .unwrap_or(false);
-        let prefetch_mb = std_env_non_empty("LITEBUCKET_PREFETCH_MB")
-            .and_then(|s| s.parse().ok());
 
         Self {
             defaults: DefaultVfsDefaults {
@@ -2166,16 +2174,16 @@ impl LiteBucketBuilder {
                 shared_pool: true,
                 write_lease,
                 refresh_interval_ms,
+                ram_cache_mb,
                 disk_cache_mb,
                 disk_cache_persistent,
+                warmup_mode,
+                hotlist,
                 compact_every_txids,
                 retain_txids,
                 retain_hours,
-                prefetch_full,
-                prefetch_mb,
             },
             overrides: BuilderOverrides::default(),
-            ram_cache_mb: None,
             default_vfs: None,
             write_forwarding: None,
             write_forwarding_prefix: std_env_non_empty("DATABASE_URL")
@@ -2204,6 +2212,12 @@ impl LiteBucketBuilder {
         {
             d.write_lease = wl;
         }
+        if !self.overrides.ram_cache_mb
+            && let Some(mb) =
+                env_non_empty(env, "LITEBUCKET_RAM_CACHE_MB").and_then(|s| s.parse().ok())
+        {
+            d.ram_cache_mb = mb;
+        }
         if !self.overrides.disk_cache_mb {
             if let Some(mb) =
                 env_non_empty(env, "LITEBUCKET_DISK_CACHE_MB").and_then(|s| s.parse().ok())
@@ -2225,6 +2239,18 @@ impl LiteBucketBuilder {
             // (`LITEBUCKET_DISK_CACHE_DIR`) or explicit `LITEBUCKET_DISK_CACHE_PERSISTENT=1`, keep
             // L2 cache ephemeral so `/tmp` never accumulates persistent + sibling fallback rings.
             d.disk_cache_persistent = false;
+        }
+        if !self.overrides.warmup
+            && let Some(w) =
+                env_non_empty(env, "LITEBUCKET_WARMUP").and_then(|v| WarmupMode::parse(&v))
+        {
+            d.warmup_mode = w;
+        }
+        if !self.overrides.hotlist
+            && let Some(h) =
+                env_non_empty(env, "LITEBUCKET_HOTLIST").and_then(|v| parse_optional_bool_str(&v))
+        {
+            d.hotlist = h;
         }
         if !self.overrides.refresh_interval_ms
             && let Some(ms) =
@@ -2250,16 +2276,6 @@ impl LiteBucketBuilder {
         {
             d.retain_hours = h;
         }
-        if !self.overrides.prefetch {
-            if let Some(pf) = env_non_empty(env, "LITEBUCKET_PREFETCH") {
-                d.prefetch_full = pf.eq_ignore_ascii_case("full");
-            }
-            if let Some(mb) =
-                env_non_empty(env, "LITEBUCKET_PREFETCH_MB").and_then(|s| s.parse().ok())
-            {
-                d.prefetch_mb = Some(mb);
-            }
-        }
         d
     }
 
@@ -2281,13 +2297,15 @@ impl LiteBucketBuilder {
     /// databases and tenants in this process (default `64`; `0` disables shared L1).
     /// Env: `LITEBUCKET_RAM_CACHE_MB`.
     pub fn ram_cache_mb(&mut self, mb: usize) -> &mut Self {
-        self.ram_cache_mb = Some(mb);
+        self.defaults.ram_cache_mb = mb;
+        self.overrides.ram_cache_mb = true;
         self
     }
 
     /// Set the process-wide shared L2 SSD page cache budget in megabytes across all LiteBucket
     /// databases in this process (default `64` on persistent hosts, `0` RAM-first on ephemeral
     /// cloud pods; automatically clamped by filesystem `statvfs` free-space headroom).
+    /// Env: `LITEBUCKET_DISK_CACHE_MB`.
     pub fn disk_cache_mb(&mut self, mb: usize) -> &mut Self {
         self.defaults.disk_cache_mb = mb;
         self.overrides.disk_cache_mb = true;
@@ -2295,9 +2313,29 @@ impl LiteBucketBuilder {
     }
 
     /// Persist the L2 SSD page cache across restarts on persistent volumes (default `false`).
+    /// Env: `LITEBUCKET_DISK_CACHE_PERSISTENT`.
     pub fn disk_cache_persistent(&mut self, enabled: bool) -> &mut Self {
         self.defaults.disk_cache_persistent = enabled;
         self.overrides.disk_cache_persistent = true;
+        self
+    }
+
+    /// Set the background startup warmup mode: [`WarmupMode::Auto`] (default — warms full DB into
+    /// L1 RAM when `logical_bytes <= ram_cache_mb`, otherwise selectively warms `manifest.json`'s
+    /// `hot_page_ranges`), [`WarmupMode::Full`], [`WarmupMode::Hotlist`], or [`WarmupMode::Off`].
+    /// Env: `LITEBUCKET_WARMUP`.
+    pub fn warmup(&mut self, mode: WarmupMode) -> &mut Self {
+        self.defaults.warmup_mode = mode;
+        self.overrides.warmup = true;
+        self
+    }
+
+    /// Enable or disable persisting B-tree interior + hot L1 working-set `hot_page_ranges` in
+    /// `manifest.json` during compaction and graceful shutdown (default `true`).
+    /// Env: `LITEBUCKET_HOTLIST`.
+    pub fn hotlist(&mut self, enabled: bool) -> &mut Self {
+        self.defaults.hotlist = enabled;
+        self.overrides.hotlist = true;
         self
     }
 
@@ -2328,23 +2366,6 @@ impl LiteBucketBuilder {
     pub fn retain_txids(&mut self, txids: u64) -> &mut Self {
         self.defaults.retain_txids = Some(txids);
         self.overrides.retain_txids = true;
-        self
-    }
-
-    /// Warm the full database (up to `disk_cache_mb`) into the L2 SSD cache on startup in the
-    /// background without blocking boot.
-    pub fn prefetch_full(&mut self) -> &mut Self {
-        self.defaults.prefetch_full = true;
-        self.defaults.prefetch_mb = None;
-        self.overrides.prefetch = true;
-        self
-    }
-
-    /// Set the background L2 SSD warm-up prefetch budget in megabytes (`0` disables prefetching).
-    pub fn prefetch_mb(&mut self, mb: usize) -> &mut Self {
-        self.defaults.prefetch_full = false;
-        self.defaults.prefetch_mb = Some(mb);
-        self.overrides.prefetch = true;
         self
     }
 
@@ -2655,11 +2676,7 @@ fn apply_litebucket_config(
     // explicit `LiteBucketBuilder` overrides, and ALWAYS register `"litebucket"` as a named URI VFS
     // (`make_default = 0`) so secondary local `sqlite://` DBs are never hijacked into S3!
     let resolved_defaults = builder.resolve_defaults_with_env(env);
-    if let Some(ram_mb) = builder.ram_cache_mb.or_else(|| {
-        env_non_empty(env, "LITEBUCKET_RAM_CACHE_MB").and_then(|s| s.parse::<usize>().ok())
-    }) {
-        litebucket_vfs::set_global_ram_cache_mb(ram_mb);
-    }
+    litebucket_vfs::set_global_ram_cache_mb(resolved_defaults.ram_cache_mb);
     litebucket_vfs::register_uri_vfs_with_defaults(resolved_defaults);
 
     let mut config_error: Option<String> = None;
@@ -3807,12 +3824,14 @@ mod tests {
         for forbidden in [
             "write_lease=",
             "refresh_ms=",
+            "ram_cache_mb=",
             "disk_cache_mb=",
             "compact_every=",
             "retain_txids=",
             "retain_hours=",
             "disk_cache_persistent=",
-            "prefetch=",
+            "warmup=",
+            "hotlist=",
             "sync=",
         ] {
             assert!(
@@ -3878,29 +3897,32 @@ mod tests {
 
         let mut b = LiteBucketBuilder::from_env();
         b.sync_mode(SyncMode::Strict)
+            .ram_cache_mb(160)
             .disk_cache_mb(128)
             .disk_cache_persistent(true)
+            .warmup(WarmupMode::Hotlist)
+            .hotlist(false)
             .write_lease(true)
             .compact_every(16)
             .retain_hours(168)
             .retain_txids(64)
-            .prefetch_full()
             .write_forwarding_prefix("prod/main")
             .write_forwarding_on_web();
         assert_eq!(b.defaults.sync_mode, Some(SyncMode::Strict));
+        assert_eq!(b.defaults.ram_cache_mb, 160);
         assert_eq!(b.defaults.disk_cache_mb, 128);
         assert!(b.defaults.disk_cache_persistent);
+        assert_eq!(b.defaults.warmup_mode, WarmupMode::Hotlist);
+        assert!(!b.defaults.hotlist);
         assert_eq!(b.defaults.compact_every_txids, 16);
         assert_eq!(b.defaults.retain_hours, 168);
         assert_eq!(b.defaults.retain_txids, Some(64));
-        assert!(b.defaults.prefetch_full);
-        assert_eq!(b.defaults.prefetch_mb, None);
         assert_eq!(b.write_forwarding_prefix.as_deref(), Some("prod/main"));
         assert!(b.write_forwarding_on_web);
 
-        b.prefetch_mb(24);
-        assert!(!b.defaults.prefetch_full);
-        assert_eq!(b.defaults.prefetch_mb, Some(24));
+        b.warmup(WarmupMode::Off).hotlist(true);
+        assert_eq!(b.defaults.warmup_mode, WarmupMode::Off);
+        assert!(b.defaults.hotlist);
     }
 
     #[test]
@@ -4298,24 +4320,26 @@ mod tests {
 
         // Supports all VFS query params + sync_mode alias + case-insensitive dedupe (last wins)
         let full = try_translate_litebucket_url(
-            "LITEBUCKET://app/main?Sync=batched&sync_mode=strict&pin_txid=9&disk_cache_dir=/var/lb&shared=1&isolated=0&cache_pages=2048&flush_max_pages=128&auto_refresh=1",
+            "LITEBUCKET://app/main?Sync=batched&sync_mode=strict&pin_txid=9&ram_cache_mb=128&disk_cache_dir=/var/lb&warmup=hotlist&hotlist=1&shared=1&isolated=0&cache_pages=2048&flush_max_pages=128&auto_refresh=1",
         )
         .unwrap()
         .unwrap();
         assert_eq!(
             full,
-            "sqlite://app/main;prefix=app/main;sync=strict;pin_txid=9;disk_cache_dir=/var/lb;shared=1;isolated=0;cache_pages=2048;flush_max_pages=128;auto_refresh=1?mode=rwc&vfs=litebucket"
+            "sqlite://app/main;prefix=app/main;sync=strict;pin_txid=9;ram_cache_mb=128;disk_cache_dir=/var/lb;warmup=hotlist;hotlist=1;shared=1;isolated=0;cache_pages=2048;flush_max_pages=128;auto_refresh=1?mode=rwc&vfs=litebucket"
         );
         // Never emits duplicate keys
         assert_eq!(full.matches(";sync=").count(), 1);
 
-        // Rejects fragments, empty/double-slash prefixes, whitespace, and unknown query params
+        // Rejects fragments, empty/double-slash prefixes, whitespace, and unknown/removed query params
         for bad in [
             "litebucket://",
             "litebucket://prod//main",
             "litebucket://prod/main#frag",
             "litebucket://prod/main?sync=strict#frag",
             "litebucket://prod/main?unknown_param=1",
+            "litebucket://prod/main?prefetch=full",
+            "litebucket://prod/main?prefetch_mb=128",
             "litebucket://prod/main?sync=str ict",
             "litebucket://prod/main?sync=strict;evil=1",
             "litebucket://prod/main?sync=",

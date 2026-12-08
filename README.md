@@ -138,6 +138,22 @@ litebucket sql --prefix litebucket/production --at=-10m "SELECT COUNT(*) FROM us
 litebucket pull --prefix litebucket/production --at=-1h -o restored.sqlite3
 ```
 
+## Caching, Warmup & Sizing Tiers (`v0.4.0`)
+
+LiteBucket uses one unified **RAM-first** cache & warmup model:
+
+- **`ram_cache_mb` / `LITEBUCKET_RAM_CACHE_MB`** (default `64`): process-wide shared L1 RAM LRU across all open DBs/tenants.
+- **`disk_cache_mb` / `LITEBUCKET_DISK_CACHE_MB`** (default `0` on ephemeral cloud pods, `64` on persistent hosts): process-wide shared L2 NVMe ring, auto-clamped by `statvfs` free-space headroom.
+- **`warmup=auto|full|hotlist|off` / `LITEBUCKET_WARMUP`** (default `auto`): warms the full DB into L1 RAM in parallel when `logical_bytes <= ram_cache_mb`, or selectively warms `manifest.json`'s `hot_page_ranges` working set when `logical_bytes > ram_cache_mb` (never self-evicts L1).
+- **`hotlist=1|0` / `LITEBUCKET_HOTLIST`** (default `1`): persists SQLite B-tree interior pages + hottest L1 working-set pages into `manifest.json` (`hot_page_ranges`) on compaction and graceful shutdown.
+
+| Workload tier | Recommended config | Cold-pod behavior |
+| --- | --- | --- |
+| **Multi-tenant SaaS (100s–10,000s of small tenant DBs)** | Defaults (`ram_cache_mb=64`, `disk_cache_mb=0`, `warmup=auto`) | 1-RTT inline chunk boot (~70–90 ms WAN), bounded shared L1 across all tenants, 0 `/tmp` disk bloat. |
+| **Single / few DBs up to ~500 MB (e.g. `flex-1gb` pod)** | `ram_cache_mb` ≥ DB size (e.g. `128–512`), `disk_cache_mb=0`, `warmup=auto` | Parallel HTTP/2 full-DB stream straight into L1 RAM (<1 s cold start, >99% L1 hit rate). |
+| **Large single DBs (1 GB – 10 GB+) on ephemeral pods** | `ram_cache_mb=256–1024`, `disk_cache_mb=0`, `warmup=auto` (or `hotlist`) | Selectively warms B-tree interior + hot working-set pages from `manifest.hot_page_ranges` into L1 RAM; cold tail uses gapped coalesced readahead. |
+| **Persistent VPS / NVMe or high-write multi-writer OLTP** | `litebucket replicate /data -- ./your-app` (VPS) or Postgres (high multi-writer OLTP) | Full local NVMe speed + 1 s WAL replication + 7d PITR; use Postgres when you need concurrent multi-node write throughput beyond single-primary SQLite. |
+
 ## Security, Horizontal Scaling & Correctness
 
 - **Defense-in-Depth Security (`v0.2.17+`):**
@@ -171,10 +187,10 @@ npx skills@latest add cole-robertson/litebucket --skill laravel-litebucket
 
 | Package | Version | Description |
 | --- | --- | --- |
-| [`laravel-litebucket`](https://crates.io/crates/laravel-litebucket) | `0.3.8` | 1-line `.with_litebucket()` (`DATABASE_URL=litebucket://<prefix>`) & `t.litebucket()`, Laravel Cloud R2 auto-discovery, RAM-first ephemeral cloud defaults, `WriteForwardingMiddleware` with HMAC `_lb_txid` RYW, Prometheus `/metrics`, 11 `sqlite:*` Artisan commands, and bundled agent docs |
+| [`laravel-litebucket`](https://crates.io/crates/laravel-litebucket) | `0.4.0` | 1-line `.with_litebucket()` (`DATABASE_URL=litebucket://<prefix>`) & `t.litebucket()`, Laravel Cloud R2 auto-discovery, unified `ram_cache_mb`/`disk_cache_mb`/`warmup`/`hotlist` API, `WriteForwardingMiddleware` with HMAC `_lb_txid` RYW, Prometheus `/metrics`, 11 `sqlite:*` Artisan commands, and bundled agent docs |
 | [`litebucket` (RubyGem)](https://rubygems.org/gems/litebucket) | `0.2.16` | Prebuilt native `.so`/`.dylib` across 4 platforms, built-in `bundle exec litebucket-replicate` for VPS/Kamal, `DATABASE_URL=litebucket://...` Rails 8+ Railtie, Puma plugin, `WriteForwardingMiddleware`, `DurableCommits`, `MetricsEndpoint`, and Rake tasks |
-| [`litebucket` (CLI)](https://crates.io/crates/litebucket) | `0.1.24` | Standalone ops & replication CLI (`replicate`, `run`, `init`, `doctor`, `push`, `pull`, `inspect`, `history`, `sql --at=-10m`, `restore`, `rekey`, `clone`, `shred`) |
-| [`litebucket-vfs`](https://crates.io/crates/litebucket-vfs) | `0.1.30` | Pure-Rust SQLite VFS + Disk `WalReplicatorPool` with `litebucket://` URL support, 1-RTT inline boot, parallel L1 RAM warmup, gapped coalesced readahead, LTX2 AES-256-GCM encryption, S3 CAS fencing, wall-clock 5m/1h PITR rollups, shared L1 RAM & `statvfs`-guarded L2 caches, and zero-RPO `SIGTERM` drain |
+| [`litebucket` (CLI)](https://crates.io/crates/litebucket) | `0.2.0` | Standalone ops & replication CLI (`replicate`, `run`, `init`, `doctor`, `push`, `pull`, `inspect`, `history`, `sql --at=-10m`, `restore`, `rekey`, `clone`, `shred`) |
+| [`litebucket-vfs`](https://crates.io/crates/litebucket-vfs) | `0.2.0` | Pure-Rust SQLite VFS + Disk `WalReplicatorPool` with `litebucket://` URL support, 1-RTT inline boot, `WarmupMode::Auto` full-L1 & manifest `hot_page_ranges` B-tree working-set warmup, gapped coalesced readahead, LTX2 AES-256-GCM encryption, S3 CAS fencing, wall-clock 5m/1h PITR rollups, shared L1 RAM & `statvfs`-guarded L2 caches, and zero-RPO `SIGTERM` drain |
 | [`litebucket-cas`](https://crates.io/crates/litebucket-cas) | `0.1.11` | Pure-Rust HTTP/2 AWS SigV4 S3/R2 client with isolated `LITEBUCKET_*`/`S3_*`/`LITESTREAM_*`/`FILESYSTEM_*` credential groups, `LARAVEL_CLOUD_DISK_CONFIG` auto-discovery, 3-env AWS defaults, `If-None-Match` / `If-Match` CAS, fenced leases, SSRF protection, and secret zeroization |
 | [`litebucket-handoff`](https://crates.io/crates/litebucket-handoff) | `0.1.2` | Primary/standby handoff controller for rolling container deploys |
 

@@ -17,8 +17,8 @@ import { createHighlighter } from 'shiki';
 const here = dirname(fileURLToPath(import.meta.url));
 
 const SITE = 'https://litebucket.dev';
-const VERSION = '0.3.8'; // laravel-litebucket
-const CLI_VERSION = '0.1.24'; // litebucket
+const VERSION = '0.4.0'; // laravel-litebucket
+const CLI_VERSION = '0.2.0'; // litebucket
 const GEM_VERSION = '0.2.16'; // litebucket RubyGem
 const LINKS = {
   demo: 'https://demo.litebucket.dev',
@@ -104,7 +104,8 @@ use laravel_litebucket::prelude::*;
 laravel::Application::configure()
     .with_litebucket_using(|b| {
         b.sync_mode(SyncMode::Batched)
-            .disk_cache_mb(64)
+            .ram_cache_mb(128)
+            .warmup(WarmupMode::Auto)
             .write_lease(true)
             .compact_every(16);
     })
@@ -202,7 +203,9 @@ ${table(['Builder method', 'Default', 'What it controls'], [
   ['<code>sync_mode(SyncMode)</code>', '<code>Batched</code>', '<a href="#writes">Batched or Strict</a> commits. Env: <code>LITEBUCKET_SYNC_MODE</code>.'],
   ['<code>write_lease(bool)</code>', '<code>true</code>', 'Fenced single-writer lease in <code>write_lock.json</code>. Env: <code>LITEBUCKET_WRITE_LEASE</code>.'],
   ['<code>ram_cache_mb(usize)</code>', '<code>64</code>', 'Process-wide shared L1 RAM page cache budget across all open DBs/tenants; <code>0</code> disables. Env: <code>LITEBUCKET_RAM_CACHE_MB</code>.'],
-  ['<code>disk_cache_mb(usize)</code>', '<code>64</code> (<code>0</code> cloud)', 'Process-wide shared L2 NVMe page cache budget across all open DBs, auto-clamped by <code>statvfs</code> headroom; <code>0</code> disables. Env: <code>LITEBUCKET_DISK_CACHE_MB</code>.'],
+  ['<code>disk_cache_mb(usize)</code>', '<code>0</code> cloud / <code>64</code> VPS', 'Process-wide shared L2 NVMe page cache budget across all open DBs, auto-clamped by <code>statvfs</code> headroom; <code>0</code> disables. Env: <code>LITEBUCKET_DISK_CACHE_MB</code>.'],
+  ['<code>warmup(WarmupMode)</code>', '<code>Auto</code>', '<code>Auto</code> (full DB into L1 when it fits, else manifest <code>hot_page_ranges</code>), <code>Full</code>, <code>Hotlist</code>, or <code>Off</code>. Env: <code>LITEBUCKET_WARMUP</code>.'],
+  ['<code>hotlist(bool)</code>', '<code>true</code>', 'Persist SQLite B-tree interior + hot working-set <code>hot_page_ranges</code> in <code>manifest.json</code> on compaction &amp; shutdown. Env: <code>LITEBUCKET_HOTLIST</code>.'],
   ['<code>refresh_interval_ms(u64)</code>', '<code>500</code>', 'Background catch-up interval for readers. Env: <code>LITEBUCKET_REFRESH_MS</code>.'],
   ['<code>compact_every(u64)</code>', '<code>16</code>', 'Auto-compact into snapshot chunks every N transactions; <code>0</code> disables. Env: <code>LITEBUCKET_COMPACT_EVERY</code>.'],
   ['<code>shared_pool(bool)</code>', '<code>true</code>', 'Share L1/L2 caches across pooled connections in one process.'],
@@ -370,13 +373,20 @@ section('how-it-works', 'How it works', 'How it works', 'SQLite, with the bucket
   `
 ${DIAGRAM}
 
-${h3('reads', 'Reads: 1-RTT cold boots &amp; lazy 4 KB pages')}
-<p>Opening a database doesn't download it. LiteBucket multiplexes Wave 1 over a shared <strong>HTTP/2</strong> connection (with cold-open singleflight so concurrent pool opens share one boot), fetches only the 4 KB pages SQLite actually touches, and coalesces sequential runs. Small compacted databases (&le; 64 KB) carry an encrypted inline chunk inside <code>manifest.json</code> so cold opens warm L1+L2 in <strong>1 single RTT (~70–90 ms WAN)</strong> with zero Range GETs; multi-GB databases stay queryable after two round trips.</p>
+${h3('reads', 'Reads: RAM-first L1, 1-RTT boots &amp; manifest hotlist warmup')}
+<p>Opening a database doesn't block on downloading it. LiteBucket multiplexes Wave 1 over a shared <strong>HTTP/2</strong> connection (with cold-open singleflight so concurrent pool opens share one boot), fetches only the 4 KB pages SQLite actually touches, and coalesces sequential and gapped index runs. Small compacted databases (&le; 64 KB) carry an encrypted inline chunk inside <code>manifest.json</code> so cold opens warm L1 in <strong>1 single RTT (~70–90 ms WAN)</strong> with zero Range GETs; multi-GB databases stay queryable after two round trips.</p>
 <ul>
-  <li><strong>L1 (RAM):</strong> a bounded LRU of pages (1,024 pages by default, <code>LITEBUCKET_CACHE_PAGES</code>), shared across pooled connections with zero-allocation warm reads (~1 &mu;s p50).</li>
-  <li><strong>L2 (NVMe):</strong> a 64 MB ring on local disk. Every slot carries <code>key_hash · offset · CRC32C</code>, so after a <code>SIGKILL</code> mid-write a torn or stale slot is detected and refetched from the bucket, never served.</li>
+  <li><strong>L1 (shared RAM, default 64 MB):</strong> a process-wide bounded LRU of 4 KB pages (<code>LITEBUCKET_RAM_CACHE_MB</code>) shared across all open databases and tenants with zero-allocation warm reads (~1 &mu;s p50).</li>
+  <li><strong><code>WarmupMode::Auto</code> + manifest <code>hot_page_ranges</code>:</strong> when a DB fits inside your L1 budget, LiteBucket streams it straight into L1 RAM over up to 8 parallel HTTP/2 Range GETs (~0.5 s for ~100 MB on Laravel Cloud). When a large DB (1 GB – 10 GB+) exceeds L1 RAM, LiteBucket selectively warms <em>only</em> the B-tree interior pages and hottest working set recorded in <code>manifest.json</code> (never overfilling or self-evicting L1).</li>
+  <li><strong>L2 (optional NVMe ring):</strong> disabled by default (<code>0 MB</code>) on ephemeral cloud containers so <code>/tmp</code> never fills up, and <code>64 MB</code> on persistent hosts (auto-clamped by <code>statvfs</code> headroom). Every slot carries <code>key_hash · offset · CRC32C</code> so torn slots after <code>SIGKILL</code> are never served.</li>
   <li><strong>Non-blocking cold page faults:</strong> S3/R2 Range GETs and AES-GCM decryption run completely off-lock, so a cold page fault never stalls warm readers or writers on the same database.</li>
 </ul>
+${table(['Workload tier', 'Recommended config', 'Behavior'], [
+  ['<strong>Multi-tenant SaaS</strong> (100s–10,000s of small DBs)', 'Defaults (<code>ram_cache_mb=64</code>, <code>disk_cache_mb=0</code>, <code>warmup=auto</code>)', '1-RTT inline boot (~70–90 ms WAN), bounded shared RAM across tenants, 0 <code>/tmp</code> bloat.'],
+  ['<strong>Single / few DBs &le; 500 MB</strong> (e.g. <code>flex-1gb</code> pod)', '<code>ram_cache_mb</code> &ge; DB size (e.g. <code>128–512</code>), <code>disk_cache_mb=0</code>, <code>warmup=auto</code>', 'Parallel HTTP/2 full-DB stream into L1 RAM (&lt;1 s cold start, &gt;99% L1 hit rate).'],
+  ['<strong>Large single DBs (1 GB – 10 GB+)</strong> on ephemeral pods', '<code>ram_cache_mb=256–1024</code>, <code>disk_cache_mb=0</code>, <code>warmup=auto</code>', 'Selectively warms B-tree interior + hot working set from <code>manifest.hot_page_ranges</code>; cold tail uses gapped coalesced readahead.'],
+  ['<strong>Persistent VPS / NVMe or heavy multi-writer OLTP</strong>', '<code>litebucket replicate</code> (VPS) or Postgres (multi-writer OLTP)', 'Local NVMe speed + 1 s WAL replication + 7d PITR; choose Postgres when concurrent multi-node write throughput exceeds single-primary SQLite.'],
+])}
 
 ${h3('writes', 'Writes: Batched or Strict')}
 <div class="duo">
@@ -420,7 +430,7 @@ ${table(['Method', 'Prefix', 'When to use'], [
   ['<code>tenanted_database_url(…)</code> + <code>s3_*</code> hooks', 'Any template', 'Low-level building blocks if you need custom hook composition.'],
 ])}
 <p>For tenant <code>acme</code>, the template renders to:</p>
-${code('sqlite://tenants/acme/main;prefix=tenants/acme/main;sync=batched;write_lease=1;refresh_ms=500;disk_cache_mb=64;compact_every=16;retain_txids=32;tenant_key_id=acme?mode=rwc&vfs=litebucket', 'text', 'Rendered URL')}
+${code('sqlite://tenants/acme/main;prefix=tenants/acme/main;tenant_key_id=acme?mode=rwc&vfs=litebucket', 'text', 'Rendered URL')}
 <p>Tenant IDs are validated before they reach a URL or an object key: 1–63 characters of <code>[a-z0-9_-]</code>, starting with a letter or digit. <code>../evil</code> is rejected.</p>
 
 ${h3('tenant-keys', 'Per-tenant encryption keys')}
@@ -671,9 +681,11 @@ ${table(['Variable', 'Default', 'Purpose'], [
   ['<code>LITEBUCKET_WRITE_LEASE</code>', '<code>1</code>', 'Fenced single-writer lease (Cloud VFS).'],
   ['<code>LITEBUCKET_FLUSH_INTERVAL_MS</code>', '<code>100</code>', 'Fallback flush timer in Batched mode.'],
   ['<code>LITEBUCKET_FLUSH_MAX_PAGES</code>', '<code>64</code>', 'Flush synchronously once this many pages are staged.'],
-  ['<code>LITEBUCKET_CACHE_PAGES</code>', '<code>1024</code>', 'L1 RAM cache size in 4 KB pages.'],
   ['<code>LITEBUCKET_RAM_CACHE_MB</code>', '<code>64</code>', 'Process-wide shared L1 RAM page cache budget across all open DBs/tenants; <code>0</code> disables.'],
-  ['<code>LITEBUCKET_DISK_CACHE_MB</code>', '<code>64</code> (<code>0</code> cloud)', 'Process-wide shared L2 NVMe cache budget across all open DBs, auto-clamped by <code>statvfs</code> headroom; <code>0</code> disables.'],
+  ['<code>LITEBUCKET_DISK_CACHE_MB</code>', '<code>0</code> cloud / <code>64</code> VPS', 'Process-wide shared L2 NVMe cache budget across all open DBs, auto-clamped by <code>statvfs</code> headroom; <code>0</code> disables.'],
+  ['<code>LITEBUCKET_WARMUP</code>', '<code>auto</code>', 'Cold-open warmup strategy: <code>auto</code> (full DB when it fits in L1, else manifest <code>hot_page_ranges</code>), <code>full</code>, <code>hotlist</code>, or <code>off</code>.'],
+  ['<code>LITEBUCKET_HOTLIST</code>', '<code>1</code>', 'Persist SQLite B-tree interior + hot L1 working-set <code>hot_page_ranges</code> in <code>manifest.json</code> on compaction and shutdown.'],
+  ['<code>LITEBUCKET_CACHE_PAGES</code>', 'shared L1', 'Optional per-DB L1 override in 4 KB pages (normally use <code>LITEBUCKET_RAM_CACHE_MB</code>).'],
   ['<code>LITEBUCKET_DISK_CACHE_DIR</code>', 'OS temp dir', 'Where the L2 cache lives.'],
   ['<code>LITEBUCKET_DISK_CACHE_PERSISTENT</code>', 'off', 'Keep the L2 cache across restarts.'],
   ['<code>LITEBUCKET_REFRESH_MS</code>', '<code>500</code>', 'Background catch-up interval on active standbys.'],

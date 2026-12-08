@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -115,6 +115,13 @@ pub enum VfsError {
     Backpressure,
 }
 
+/// Maximum number of coalesced `[start_pgno, count]` runs allowed in `SnapshotManifest::hot_page_ranges`.
+pub const MAX_HOT_PAGE_RANGES: usize = 4_096;
+/// Maximum total pages allowed in `SnapshotManifest::hot_page_ranges` (32,768 × 4 KB = 128 MiB).
+pub const MAX_HOT_PAGES_TOTAL: u32 = 32_768;
+/// Default cap on hotlist pages persisted during compaction (16,384 × 4 KB = 64 MiB).
+pub const DEFAULT_HOTLIST_MAX_PAGES: usize = 16_384;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotManifest {
     pub snapshot_txid: u64,
@@ -135,6 +142,127 @@ pub struct SnapshotManifest {
     /// object is still uploaded to `chunks[0].key` so older readers stay 100% compatible.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inline_chunk_b64: Option<String>,
+    /// Sorted, non-overlapping `[start_pgno, count]` page runs capturing SQLite B-tree structural
+    /// pages (page 1 + interior index/table B-tree pages `0x02`/`0x05`) and hot working-set pages.
+    /// Enables fast selective parallel L1 RAM warmup on cold boots when `logical_bytes > L1 RAM`
+    /// (e.g. 1 GB – 10 GB+ single DBs on ephemeral cloud pods).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hot_page_ranges: Vec<[u32; 2]>,
+}
+
+/// Detect whether `page` is a SQLite structural B-tree page worth prioritizing in cold L1 warmup:
+/// - Page `1` (`sqlite_master` + DB header)
+/// - Interior index B-tree (`0x02`) or interior table B-tree (`0x05`) pages (verified with
+///   SQLite B-tree header bounds so random BLOB/overflow payloads are excluded).
+pub(crate) fn is_sqlite_btree_structural_page(pgno: u32, page: &[u8], commit_pages: u32) -> bool {
+    if pgno == 1 {
+        return true;
+    }
+    if page.len() < 12 || commit_pages == 0 {
+        return false;
+    }
+    let page_type = page[0];
+    if page_type != 0x02 && page_type != 0x05 {
+        return false;
+    }
+    let cell_count = u16::from_be_bytes([page[3], page[4]]) as usize;
+    let frag_bytes = page[7];
+    let right_child = u32::from_be_bytes([page[8], page[9], page[10], page[11]]);
+    frag_bytes <= 60
+        && right_child >= 1
+        && right_child <= commit_pages
+        && 12usize.saturating_add(cell_count.saturating_mul(2)) <= page.len()
+}
+
+/// Merge prioritized B-tree `structural` pages and hottest recently accessed `live_hot` pages
+/// into sorted, coalesced `[start_pgno, count]` runs strictly bounded by `max_pages` and
+/// `MAX_HOT_PAGE_RANGES` / `MAX_HOT_PAGES_TOTAL`.
+pub(crate) fn encode_hot_page_ranges(
+    structural: &[u32],
+    live_hot: &[u32],
+    commit_pages: u32,
+    max_pages: usize,
+) -> Vec<[u32; 2]> {
+    let cap = max_pages.min(MAX_HOT_PAGES_TOTAL as usize);
+    if commit_pages == 0 || cap == 0 {
+        return Vec::new();
+    }
+    let mut selected = HashSet::with_capacity(cap.min(1024));
+    // Always prioritize page 1 + interior B-tree structural pages first so cold B-tree root-to-leaf
+    // traversal runs at 0 RTT!
+    let mut struct_sorted: Vec<u32> = structural
+        .iter()
+        .copied()
+        .filter(|&p| p >= 1 && p <= commit_pages)
+        .collect();
+    struct_sorted.sort_unstable();
+    struct_sorted.dedup();
+    for pg in struct_sorted {
+        if selected.len() >= cap {
+            break;
+        }
+        selected.insert(pg);
+    }
+    // Fill remaining budget with live hottest recently accessed pages (already ordered hottest-first).
+    for &pg in live_hot {
+        if selected.len() >= cap {
+            break;
+        }
+        if pg >= 1 && pg <= commit_pages {
+            selected.insert(pg);
+        }
+    }
+    if selected.is_empty() {
+        return Vec::new();
+    }
+    let mut sorted: Vec<u32> = selected.into_iter().collect();
+    sorted.sort_unstable();
+
+    let mut ranges: Vec<[u32; 2]> = Vec::new();
+    let mut start = sorted[0];
+    let mut count: u32 = 1;
+    for &pg in &sorted[1..] {
+        if pg == start.saturating_add(count) {
+            count = count.saturating_add(1);
+        } else {
+            ranges.push([start, count]);
+            if ranges.len() >= MAX_HOT_PAGE_RANGES {
+                return ranges;
+            }
+            start = pg;
+            count = 1;
+        }
+    }
+    if ranges.len() < MAX_HOT_PAGE_RANGES {
+        ranges.push([start, count]);
+    }
+    ranges
+}
+
+/// Expand validated `[start_pgno, count]` ranges into sorted page numbers, strictly capped to
+/// `max_pages` so selective L1 warmup never overfills or self-evicts L1 RAM.
+pub(crate) fn expand_hot_page_ranges(
+    ranges: &[[u32; 2]],
+    commit_pages: u32,
+    max_pages: usize,
+) -> Vec<u32> {
+    if commit_pages == 0 || max_pages == 0 || ranges.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(max_pages.min(4096));
+    for &[start, count] in ranges {
+        if start == 0 || count == 0 || start > commit_pages {
+            continue;
+        }
+        let end = start.saturating_add(count - 1).min(commit_pages);
+        for pg in start..=end {
+            out.push(pg);
+            if out.len() >= max_pages {
+                return out;
+            }
+        }
+    }
+    out
 }
 
 fn is_safe_snapshot_object_key(key: &str, snapshots_prefix: &str) -> bool {
@@ -210,6 +338,45 @@ pub(crate) fn validate_snapshot_manifest(
                 chunk.chunk_idx
             ))));
         }
+    }
+    if manifest.hot_page_ranges.len() > MAX_HOT_PAGE_RANGES {
+        return Err(VfsError::S3(S3Error::Config(format!(
+            "manifest hot_page_ranges length {} exceeds max {}",
+            manifest.hot_page_ranges.len(),
+            MAX_HOT_PAGE_RANGES
+        ))));
+    }
+    let mut prev_end: u32 = 0;
+    let mut total_hot: u64 = 0;
+    for &[start, count] in &manifest.hot_page_ranges {
+        if start == 0 || count == 0 {
+            return Err(VfsError::S3(S3Error::Config(format!(
+                "manifest hot_page_ranges contains invalid range [{start}, {count}]"
+            ))));
+        }
+        let Some(end) = start.checked_add(count - 1) else {
+            return Err(VfsError::S3(S3Error::Config(format!(
+                "manifest hot_page_ranges range [{start}, {count}] overflows u32"
+            ))));
+        };
+        if end > manifest.commit_pages {
+            return Err(VfsError::S3(S3Error::Config(format!(
+                "manifest hot_page_ranges range [{start}, {count}] exceeds commit_pages {}",
+                manifest.commit_pages
+            ))));
+        }
+        if start <= prev_end {
+            return Err(VfsError::S3(S3Error::Config(format!(
+                "manifest hot_page_ranges range [{start}, {count}] is unsorted or overlaps previous end {prev_end}"
+            ))));
+        }
+        total_hot = total_hot.saturating_add(count as u64);
+        if total_hot > MAX_HOT_PAGES_TOTAL as u64 {
+            return Err(VfsError::S3(S3Error::Config(format!(
+                "manifest hot_page_ranges total pages {total_hot} exceeds max {MAX_HOT_PAGES_TOTAL}"
+            ))));
+        }
+        prev_end = end;
     }
     Ok(())
 }
@@ -521,6 +688,8 @@ pub struct VfsStats {
     pub cache_hits: u64,
     pub cache_misses: u64,
     pub cache_evictions: u64,
+    pub hotlist_pages_warmed: u64,
+    pub warmup_in_progress: bool,
     pub disk_cache_pages: usize,
     pub disk_cache_hits: u64,
     pub disk_cache_misses: u64,
@@ -612,10 +781,12 @@ pub struct S3VfsOptions {
     /// Maximum number of contiguous pages (in the same S3/R2 LTX object) to coalesce into a
     /// single HTTP Range GET on a cold page miss (default 32 = 128 KB; set to 1 to disable).
     pub readahead_pages: usize,
-    /// Optional background L2 ephemeral-SSD warm-up limit in bytes: when `disk_cache_bytes > 0`
-    /// and the DB's logical size is `<= prefetch_bytes`, a background thread streams the DB's
-    /// pages into L2 SSD in 256 KB chunks right after boot without blocking startup.
-    pub prefetch_bytes: usize,
+    /// Background startup warmup policy (`WarmupMode::Off` in `S3VfsOptions::new` for deterministic
+    /// low-level tests; `WarmupMode::Auto` in dynamic URI / `laravel-litebucket` production opens).
+    pub warmup_mode: WarmupMode,
+    /// Persist SQLite B-tree interior + live hot working-set `hot_page_ranges` in `manifest.json`
+    /// during compaction and graceful shutdown (default `true`).
+    pub hotlist: bool,
     /// Enable cross-container distributed `xLock(RESERVED)` write-lease coordination
     /// (`{prefix}/write_lock.json`) with cooperative instant handoff so overlapping containers
     /// during rolling deploys serialize writes transparently via SQLite's native `busy_timeout`
@@ -656,7 +827,8 @@ impl S3VfsOptions {
             max_unflushed_pages: 16_384,
             async_compact: false,
             readahead_pages: 32,
-            prefetch_bytes: 0,
+            warmup_mode: WarmupMode::Off,
+            hotlist: true,
             write_lease: false,
             write_lease_ttl_ms: 4_000,
             snapshot_chunk_pages: DEFAULT_SNAPSHOT_CHUNK_PAGES,
@@ -876,6 +1048,11 @@ struct DbInner {
     object_tags: HashMap<Arc<str>, u64>,
     cache: DbPageCache,
     disk_cache: Option<Arc<Mutex<DiskPageCache>>>,
+    hotlist_enabled: bool,
+    manifest_hot_ranges: Vec<[u32; 2]>,
+    structural_pages: BTreeSet<u32>,
+    hotlist_pages_warmed: u64,
+    bg_warmup_inflight: Arc<AtomicUsize>,
     /// Pages modified inside the CURRENT uncommitted SQLite transaction (visible ONLY to `writer_owner`;
     /// automatically spills to `/tmp` when exceeding `dirty_spill_pages`).
     dirty_pages: DirtyPageBuffer,
@@ -1272,6 +1449,9 @@ impl DbInner {
         let mut inline_budget_used: u64 = 0;
         let mut inline_bodies: HashMap<String, bytes::Bytes> = HashMap::new();
         if let Some(ref m) = usable_manifest {
+            if !m.hot_page_ranges.is_empty() {
+                self.manifest_hot_ranges = m.hot_page_ranges.clone();
+            }
             if !m.chunks.is_empty() {
                 // Chunked O(1) manifest: zero extra S3 GETs to index millions of pages!
                 self.apply_chunk_manifest(m, true);
@@ -2047,6 +2227,14 @@ impl DbInner {
                 disk_cache,
                 db_weak,
                 flag,
+                hotlist_enabled: self.hotlist_enabled,
+                prev_hot_ranges: self.manifest_hot_ranges.clone(),
+                prev_structural_pages: self.structural_pages.clone(),
+                live_hot_pages: if self.hotlist_enabled {
+                    self.cache.hottest_pages(DEFAULT_HOTLIST_MAX_PAGES)
+                } else {
+                    Vec::new()
+                },
             });
             return;
         }
@@ -2074,7 +2262,12 @@ impl DbInner {
     fn compact(&mut self) -> Result<SnapshotManifest, VfsError> {
         let txid = self.current_txid;
         let prefix_slash = self.prefix_slash();
-        let manifest = build_chunked_manifest_and_upload(
+        let live_hot = if self.hotlist_enabled {
+            self.cache.hottest_pages(DEFAULT_HOTLIST_MAX_PAGES)
+        } else {
+            Vec::new()
+        };
+        let (manifest, discovered_structural) = build_chunked_manifest_and_upload(
             self.s3.as_ref(),
             &self.s3_bucket,
             &prefix_slash,
@@ -2087,7 +2280,17 @@ impl DbInner {
             &self.object_tags,
             self.disk_cache.as_ref(),
             None,
+            self.hotlist_enabled,
+            &self.manifest_hot_ranges,
+            &self.structural_pages,
+            &live_hot,
         )?;
+        if self.hotlist_enabled {
+            self.structural_pages = discovered_structural;
+            self.manifest_hot_ranges = manifest.hot_page_ranges.clone();
+        } else {
+            self.manifest_hot_ranges.clear();
+        }
         let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
         let mkey = self.manifest_key();
 
@@ -2134,12 +2337,32 @@ impl DbInner {
                     Err(e) => return Err(VfsError::S3(e)),
                 },
                 Ok(existing) => {
-                    if let Ok(cur) = serde_json::from_slice::<SnapshotManifest>(&existing.body)
-                        && cur.snapshot_txid >= txid {
-                            // A newer or equal snapshot already exists; refuse to regress!
-                            self.last_compacted_txid = self.last_compacted_txid.max(cur.snapshot_txid);
-                            return Ok(cur);
+                    if let Ok(mut cur) = serde_json::from_slice::<SnapshotManifest>(&existing.body)
+                        && cur.snapshot_txid >= txid
+                    {
+                        // A newer or equal snapshot already exists; refuse to regress snapshot_txid.
+                        // If it is the exact same txid and our hotlist changed, persist the updated
+                        // hot_page_ranges via CAS without rewriting chunks.
+                        if cur.snapshot_txid == txid
+                            && self.hotlist_enabled
+                            && cur.hot_page_ranges != manifest.hot_page_ranges
+                        {
+                            cur.hot_page_ranges = manifest.hot_page_ranges.clone();
+                            cur.updated_at_ms = Utc::now().timestamp_millis();
+                            let updated_bytes = serde_json::to_vec(&cur).unwrap();
+                            match self.s3.put_if_match(&mkey, updated_bytes, &existing.etag) {
+                                Ok(_) => {
+                                    self.last_compacted_txid =
+                                        self.last_compacted_txid.max(cur.snapshot_txid);
+                                    return Ok(cur);
+                                }
+                                Err(S3Error::PreconditionFailed(_)) => continue,
+                                Err(e) => return Err(VfsError::S3(e)),
+                            }
                         }
+                        self.last_compacted_txid = self.last_compacted_txid.max(cur.snapshot_txid);
+                        return Ok(cur);
+                    }
                     match self.s3.put_if_match(&mkey, manifest_bytes.clone(), &existing.etag) {
                         Ok(_) => {
                             self.last_compacted_txid = self.last_compacted_txid.max(txid);
@@ -3504,6 +3727,83 @@ fn coalesce_page_runs_range(
     runs
 }
 
+/// Coalesce a sorted list of selected page numbers (such as manifest `hot_page_ranges`) into
+/// gap-tolerant HTTP Range GET runs within the same S3 object (up to `max_span_pages` = 4 MiB
+/// total span and `max_gap_pages` = 256 KiB gap tolerance between hot pages).
+fn coalesce_selected_page_runs(
+    index: &PageIndex,
+    selected_pgnos: &[u32],
+    skip_pages: &HashSet<u32>,
+    page_size: usize,
+    max_span_pages: usize,
+    max_gap_pages: usize,
+) -> Vec<CoalescedPageRun> {
+    let mut items: Vec<(u32, PageLocation)> = Vec::with_capacity(selected_pgnos.len());
+    for &pg in selected_pgnos {
+        if skip_pages.contains(&pg) {
+            continue;
+        }
+        if let Some(loc) = index.get(pg) {
+            items.push((pg, loc));
+        }
+    }
+    if items.is_empty() {
+        return Vec::new();
+    }
+    // Sort by (S3 object key, byte start offset) so all hot pages inside a snapshot chunk
+    // coalesce into a handful of large Range GETs!
+    items.sort_unstable_by(|a, b| {
+        a.1.key
+            .as_ref()
+            .cmp(b.1.key.as_ref())
+            .then_with(|| a.1.start.cmp(&b.1.start))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let mut runs: Vec<CoalescedPageRun> = Vec::new();
+    let mut i = 0;
+    while i < items.len() {
+        let (first_pg, first_loc) = items[i].clone();
+        let slot_len = if first_loc.encrypted {
+            page_size + AES_GCM_OVERHEAD
+        } else {
+            page_size
+        };
+        let slot_u64 = slot_len as u64;
+        let max_span_bytes = (max_span_pages.max(1) as u64).saturating_mul(slot_u64);
+        let max_gap_bytes = (max_gap_pages as u64).saturating_mul(slot_u64);
+        let start = first_loc.start;
+        let mut end = first_loc.end;
+        let key = Arc::clone(&first_loc.key);
+        let mut entries = vec![(first_pg, first_loc.start)];
+        i += 1;
+
+        while i < items.len() {
+            let (pg, ref loc) = items[i];
+            if loc.key != key
+                || loc.encrypted != first_loc.encrypted
+                || loc.min_txid != first_loc.min_txid
+                || loc.txid != first_loc.txid
+                || loc.is_snapshot != first_loc.is_snapshot
+                || loc.end.saturating_sub(loc.start) + 1 != slot_u64
+                || loc.start <= end
+            {
+                break;
+            }
+            let gap_bytes = loc.start.saturating_sub(end + 1);
+            let new_span = loc.end.saturating_sub(start).saturating_add(1);
+            if gap_bytes > max_gap_bytes || new_span > max_span_bytes {
+                break;
+            }
+            entries.push((pg, loc.start));
+            end = loc.end;
+            i += 1;
+        }
+        runs.push((key, start, end, first_loc, slot_len, entries));
+    }
+    runs
+}
+
 /// Incrementally build and upload ONLY the dirty 16 MB chunks (`chunk_pages` pages per chunk)
 /// into immutable `snapshots/c{idx:08x}-{txid:016x}.ltx` objects. Untouched chunks keep their
 /// existing immutable S3 keys & txids. Peak RAM is strictly bounded to ONE chunk (~16–32 MB)
@@ -3522,20 +3822,28 @@ fn build_chunked_manifest_and_upload(
     object_tags: &HashMap<Arc<str>, u64>,
     disk_cache: Option<&Arc<Mutex<DiskPageCache>>>,
     mut dirty_override: Option<&mut DirtyPageBuffer>,
-) -> Result<SnapshotManifest, VfsError> {
+    hotlist_enabled: bool,
+    prev_hot_ranges: &[[u32; 2]],
+    prev_structural_pages: &BTreeSet<u32>,
+    live_hot_pages: &[u32],
+) -> Result<(SnapshotManifest, BTreeSet<u32>), VfsError> {
     let chunk_pages = chunk_pages.max(1);
     let now_ms = Utc::now().timestamp_millis();
     if commit_pages == 0 {
-        return Ok(SnapshotManifest {
-            snapshot_txid: txid,
-            snapshot_key: String::new(),
-            page_size: page_size as u32,
-            commit_pages: 0,
-            updated_at_ms: now_ms,
-            chunk_pages,
-            chunks: Vec::new(),
-            inline_chunk_b64: None,
-        });
+        return Ok((
+            SnapshotManifest {
+                snapshot_txid: txid,
+                snapshot_key: String::new(),
+                page_size: page_size as u32,
+                commit_pages: 0,
+                updated_at_ms: now_ms,
+                chunk_pages,
+                chunks: Vec::new(),
+                inline_chunk_b64: None,
+                hot_page_ranges: Vec::new(),
+            },
+            BTreeSet::new(),
+        ));
     }
 
     let total_chunks = commit_pages.div_ceil(chunk_pages);
@@ -3561,7 +3869,8 @@ fn build_chunked_manifest_and_upload(
     }
 
     let dirty_list: Vec<u32> = dirty_chunks
-        .into_iter()
+        .iter()
+        .copied()
         .filter(|&c| c < total_chunks)
         .collect();
 
@@ -3573,7 +3882,7 @@ fn build_chunked_manifest_and_upload(
     // Helper for processing & uploading ONE single 16 MB chunk (bounded to ~16-32 MB RAM).
     let upload_one_chunk = |cidx: u32,
                             dirty_slice: Option<BTreeMap<u32, Vec<u8>>>|
-     -> Result<(SnapshotChunk, Option<String>), VfsError> {
+     -> Result<(SnapshotChunk, Option<String>, Vec<u32>), VfsError> {
         let start_pg = cidx * chunk_pages + 1;
         let end_pg = ((cidx + 1) * chunk_pages).min(commit_pages);
         let count = (end_pg - start_pg + 1) as usize;
@@ -3623,9 +3932,14 @@ fn build_chunked_manifest_and_upload(
         }
 
         let mut encoded_entries: Vec<(u32, Vec<u8>)> = Vec::with_capacity(count);
+        let mut chunk_structural: Vec<u32> = Vec::new();
         for (i, slot) in chunk_pages_vec.into_iter().enumerate() {
             let pg = start_pg + (i as u32);
-            encoded_entries.push((pg, slot.unwrap_or_else(|| vec![0u8; page_size])));
+            let plain = slot.unwrap_or_else(|| vec![0u8; page_size]);
+            if hotlist_enabled && is_sqlite_btree_structural_page(pg, &plain, commit_pages) {
+                chunk_structural.push(pg);
+            }
+            encoded_entries.push((pg, plain));
         }
 
         let snap_bytes = encode_ltx_entries_with_key(
@@ -3688,15 +4002,37 @@ fn build_chunked_manifest_and_upload(
                 encrypted: snap_hdr.is_encrypted(),
             },
             inline_b64,
+            chunk_structural,
         ))
     };
+
+    // Preserve structural/hot pages inside untouched chunks; refresh rebuilt dirty chunks.
+    let mut structural_set: BTreeSet<u32> = BTreeSet::new();
+    let mut untouched_prev_hot: Vec<u32> = Vec::new();
+    if hotlist_enabled {
+        for &pg in prev_structural_pages {
+            if pg >= 1 && pg <= commit_pages {
+                let cidx = (pg - 1) / chunk_pages;
+                if !dirty_chunks.contains(&cidx) {
+                    structural_set.insert(pg);
+                }
+            }
+        }
+        for pg in expand_hot_page_ranges(prev_hot_ranges, commit_pages, DEFAULT_HOTLIST_MAX_PAGES) {
+            let cidx = (pg - 1) / chunk_pages;
+            if !dirty_chunks.contains(&cidx) {
+                untouched_prev_hot.push(pg);
+            }
+        }
+    }
 
     // Parallelize up to 4 concurrent 16 MB chunk uploads on real S3/R2 when multiple chunks are dirty
     // (3-4x faster over WAN for BOTH compaction AND huge bulk commits, capped to ~64 MB peak RAM!).
     // Deterministic simulators stay single-threaded.
     let mut inline_chunk_b64: Option<String> = None;
     if s3.supports_parallel_io() && dirty_list.len() > 1 {
-        type ChunkUploadSlot = Mutex<Option<Result<(SnapshotChunk, Option<String>), VfsError>>>;
+        type ChunkUploadSlot =
+            Mutex<Option<Result<(SnapshotChunk, Option<String>, Vec<u32>), VfsError>>>;
         let workers = dirty_list.len().min(4);
         let next_pos = AtomicUsize::new(0);
         let results: Vec<ChunkUploadSlot> =
@@ -3736,9 +4072,12 @@ fn build_chunked_manifest_and_upload(
             }
         });
         for (pos, slot) in results.into_iter().enumerate() {
-            let (chunk, b64) = slot.into_inner().expect("chunk worker result")?;
+            let (chunk, b64, chunk_struct) = slot.into_inner().expect("chunk worker result")?;
             if b64.is_some() {
                 inline_chunk_b64 = b64;
+            }
+            for pg in chunk_struct {
+                structural_set.insert(pg);
             }
             out_chunks[dirty_list[pos] as usize] = Some(chunk);
         }
@@ -3754,9 +4093,12 @@ fn build_chunked_manifest_and_upload(
             } else {
                 None
             };
-            let (chunk, b64) = upload_one_chunk(cidx, dirty_slice)?;
+            let (chunk, b64, chunk_struct) = upload_one_chunk(cidx, dirty_slice)?;
             if b64.is_some() {
                 inline_chunk_b64 = b64;
+            }
+            for pg in chunk_struct {
+                structural_set.insert(pg);
             }
             out_chunks[cidx as usize] = Some(chunk);
         }
@@ -3779,16 +4121,38 @@ fn build_chunked_manifest_and_upload(
         .map(|c| c.key.clone())
         .unwrap_or_default();
 
-    Ok(SnapshotManifest {
-        snapshot_txid: txid,
-        snapshot_key,
-        page_size: page_size as u32,
-        commit_pages,
-        updated_at_ms: now_ms,
-        chunk_pages,
-        chunks: final_chunks,
-        inline_chunk_b64,
-    })
+    let hot_page_ranges = if hotlist_enabled {
+        let mut structural_vec: Vec<u32> = structural_set.iter().copied().collect();
+        if commit_pages >= 1 && !structural_set.contains(&1) {
+            structural_vec.insert(0, 1);
+        }
+        let mut merged_hot = Vec::with_capacity(live_hot_pages.len() + untouched_prev_hot.len());
+        merged_hot.extend_from_slice(live_hot_pages);
+        merged_hot.extend(untouched_prev_hot);
+        encode_hot_page_ranges(
+            &structural_vec,
+            &merged_hot,
+            commit_pages,
+            DEFAULT_HOTLIST_MAX_PAGES,
+        )
+    } else {
+        Vec::new()
+    };
+
+    Ok((
+        SnapshotManifest {
+            snapshot_txid: txid,
+            snapshot_key,
+            page_size: page_size as u32,
+            commit_pages,
+            updated_at_ms: now_ms,
+            chunk_pages,
+            chunks: final_chunks,
+            inline_chunk_b64,
+            hot_page_ranges,
+        },
+        structural_set,
+    ))
 }
 
 /// Spawn a non-blocking background thread that streams contiguous 256 KB runs of a newly opened
@@ -3815,6 +4179,10 @@ struct CompactionJob {
     disk_cache: Option<Arc<Mutex<DiskPageCache>>>,
     db_weak: Weak<Mutex<DbInner>>,
     flag: Arc<AtomicBool>,
+    hotlist_enabled: bool,
+    prev_hot_ranges: Vec<[u32; 2]>,
+    prev_structural_pages: BTreeSet<u32>,
+    live_hot_pages: Vec<u32>,
 }
 
 struct GlobalCompactionQueue {
@@ -3869,6 +4237,10 @@ fn ensure_global_compaction_workers_started() {
                             &job.object_tags_snap,
                             job.disk_cache.as_ref(),
                             Some(&job.db_weak),
+                            job.hotlist_enabled,
+                            &job.prev_hot_ranges,
+                            &job.prev_structural_pages,
+                            &job.live_hot_pages,
                         ) {
                             Ok(rep) => info!(
                                 prefix = %job.prefix,
@@ -3932,6 +4304,14 @@ impl Drop for PrefetchPermitGuard {
     }
 }
 
+struct BgWarmupDoneGuard(Arc<AtomicUsize>);
+
+impl Drop for BgWarmupDoneGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 struct BgWarmupJob {
     inner_weak: Weak<Mutex<DbInner>>,
     s3: Arc<dyn BlockingObjectStore>,
@@ -3944,8 +4324,13 @@ struct BgWarmupJob {
     expected_txid: u64,
     warm_l1: bool,
     warm_l2: bool,
+    /// When `Some`, selectively warms ONLY these page numbers (from `manifest.hot_page_ranges`)
+    /// using gap-tolerant coalescing; when `None`, warms all pages `1..=commit_pages`.
+    selected_pages: Option<Vec<u32>>,
+    is_hotlist: bool,
     encryption_key: Option<EncryptionKey>,
     skip_pages: HashSet<u32>,
+    _inflight_guard: BgWarmupDoneGuard,
 }
 
 struct GlobalPrefetchQueue {
@@ -3974,18 +4359,26 @@ fn run_bg_warmup_job(job: BgWarmupJob) {
         expected_txid,
         warm_l1,
         warm_l2,
+        selected_pages,
+        is_hotlist,
         encryption_key,
         skip_pages,
+        _inflight_guard,
     } = job;
     if commit_pages == 0
         || (!warm_l1 && !warm_l2)
-        || skip_pages.len() >= commit_pages as usize
+        || (selected_pages.is_none() && skip_pages.len() >= commit_pages as usize)
     {
         return;
     }
-    // 1024-page (4 MB) coalesced runs: streams a 100 MB DB into L1 RAM in ~25 parallel Range GETs
-    // (~1-2s on R2/S3 across 8 concurrent workers) with zero `/tmp` disk footprint!
-    let runs = coalesce_page_runs_range(&index, 1, commit_pages, &skip_pages, page_size, 1024);
+    // 1024-page (4 MB) coalesced runs: streams full DBs OR gap-tolerant manifest hotlists
+    // straight into L1 RAM across up to 8 parallel workers with zero `/tmp` disk footprint!
+    let runs = match selected_pages {
+        Some(ref pgnos) => {
+            coalesce_selected_page_runs(&index, pgnos, &skip_pages, page_size, 1024, 64)
+        }
+        None => coalesce_page_runs_range(&index, 1, commit_pages, &skip_pages, page_size, 1024),
+    };
     if runs.is_empty() {
         return;
     }
@@ -3994,8 +4387,17 @@ fn run_bg_warmup_job(job: BgWarmupJob) {
         let Some(arc) = inner_weak.upgrade() else {
             return false;
         };
-        if arc.lock().current_txid != expected_txid {
-            return false;
+        {
+            let g = arc.lock();
+            if g.current_txid != expected_txid {
+                return false;
+            }
+            if warm_l1
+                && !warm_l2
+                && entries.iter().all(|&(pgno, _)| g.cache.contains(pgno))
+            {
+                return true;
+            }
         }
         drop(arc);
 
@@ -4005,8 +4407,8 @@ fn run_bg_warmup_job(job: BgWarmupJob) {
         };
         let l2_k = l2_scoped_key(&s3_bucket, key, &object_tags);
         let mut decoded: Vec<(u32, u64, Vec<u8>)> = Vec::with_capacity(entries.len());
-        for (idx, &(pgno, p_start)) in entries.iter().enumerate() {
-            let off = idx * slot_len;
+        for &(pgno, p_start) in entries {
+            let off = p_start.saturating_sub(*start) as usize;
             if off + slot_len <= bytes.len()
                 && let Ok(plain) = decode_stored_page(
                     &bytes[off..off + slot_len],
@@ -4040,6 +4442,7 @@ fn run_bg_warmup_job(job: BgWarmupJob) {
             if g.current_txid != expected_txid {
                 return false;
             }
+            let mut warmed_here = 0u64;
             for (pgno, _, plain) in decoded {
                 if !g.dirty_pages.contains_key(pgno)
                     && !g.staged_pages.contains_key(&pgno)
@@ -4047,7 +4450,11 @@ fn run_bg_warmup_job(job: BgWarmupJob) {
                     && !g.cache.contains(pgno)
                 {
                     g.cache.insert(pgno, plain);
+                    warmed_here += 1;
                 }
+            }
+            if is_hotlist && warmed_here > 0 {
+                g.hotlist_pages_warmed = g.hotlist_pages_warmed.saturating_add(warmed_here);
             }
         }
         true
@@ -4116,7 +4523,7 @@ fn ensure_global_prefetch_workers_started() {
 fn enqueue_bg_warmup(job: BgWarmupJob) {
     if job.commit_pages == 0
         || (!job.warm_l1 && !job.warm_l2)
-        || job.skip_pages.len() >= job.commit_pages as usize
+        || (job.selected_pages.is_none() && job.skip_pages.len() >= job.commit_pages as usize)
     {
         return;
     }
@@ -4142,8 +4549,12 @@ fn compact_and_gc_detached(
     object_tags: &HashMap<Arc<str>, u64>,
     disk_cache: Option<&Arc<Mutex<DiskPageCache>>>,
     db_weak: Option<&Weak<Mutex<DbInner>>>,
+    hotlist_enabled: bool,
+    prev_hot_ranges: &[[u32; 2]],
+    prev_structural_pages: &BTreeSet<u32>,
+    live_hot_pages: &[u32],
 ) -> Result<CompactGcReport, VfsError> {
-    let manifest = build_chunked_manifest_and_upload(
+    let (manifest, discovered_structural) = build_chunked_manifest_and_upload(
         s3.as_ref(),
         s3_bucket,
         prefix_slash,
@@ -4156,6 +4567,10 @@ fn compact_and_gc_detached(
         object_tags,
         disk_cache,
         None,
+        hotlist_enabled,
+        prev_hot_ranges,
+        prev_structural_pages,
+        live_hot_pages,
     )?;
     let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
     let mkey = format!("{prefix_slash}manifest.json");
@@ -4219,6 +4634,10 @@ fn compact_and_gc_detached(
             g.page_index.retain_up_to(cp);
             g.last_compacted_txid = g.last_compacted_txid.max(txid);
             g.compactions += 1;
+            if hotlist_enabled {
+                g.structural_pages = discovered_structural;
+                g.manifest_hot_ranges = applied_manifest.hot_page_ranges.clone();
+            }
         }
     }
 
@@ -4572,6 +4991,7 @@ pub fn push_sqlite_file_with_store_opts(
             chunk_pages,
             chunks,
             inline_chunk_b64: None,
+            hot_page_ranges: Vec::new(),
         };
         let manifest_json = serde_json::to_vec(&manifest).unwrap();
         let ltx_bytes = encode_chunk_commit_ltx(
@@ -4888,13 +5308,21 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         let ltx_key = g.ltx_key(next_txid);
         let corrupt_chunk_crc = g.mutant_hooks.corrupt_chunk_commit_manifest_crc;
         let prefix = g.prefix.clone();
+        let hotlist_enabled = g.hotlist_enabled;
+        let prev_hot_ranges = g.manifest_hot_ranges.clone();
+        let prev_structural = g.structural_pages.clone();
+        let live_hot = if hotlist_enabled {
+            g.cache.hottest_pages(DEFAULT_HOTLIST_MAX_PAGES)
+        } else {
+            Vec::new()
+        };
         let mut dirty_buf = std::mem::replace(
             &mut g.dirty_pages,
             DirtyPageBuffer::new_with_key(page_size, DEFAULT_DIRTY_SPILL_PAGES, enc_key.clone()),
         );
         drop(g);
 
-        let manifest = match build_chunked_manifest_and_upload(
+        let (manifest, discovered_structural) = match build_chunked_manifest_and_upload(
             s3.as_ref(),
             &s3_bucket,
             &prefix_slash,
@@ -4907,8 +5335,12 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
             &object_tags_snap,
             disk_cache.as_ref(),
             Some(&mut dirty_buf),
+            hotlist_enabled,
+            &prev_hot_ranges,
+            &prev_structural,
+            &live_hot,
         ) {
-            Ok(m) => m,
+            Ok(res) => res,
             Err(e) => {
                 let mut g = inner.lock();
                 g.dirty_pages = dirty_buf;
@@ -4916,6 +5348,11 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                 return Err(e);
             }
         };
+        if hotlist_enabled {
+            let mut g = inner.lock();
+            g.structural_pages = discovered_structural;
+            g.manifest_hot_ranges = manifest.hot_page_ranges.clone();
+        }
         let manifest_json = serde_json::to_vec(&manifest).unwrap();
         let mut ltx_bytes = encode_chunk_commit_ltx(
             page_size as u32,
@@ -7130,12 +7567,106 @@ pub fn catch_up_to_txid(
     }
 }
 
+/// Best-effort monotonic CAS update of `manifest.json`'s `hot_page_ranges` with the DB's live
+/// hottest L1 pages merged over its structural B-tree pages (never modifying `snapshot_txid` or
+/// `chunks`, and skipping cleanly on concurrent compaction).
+///
+/// Returns the total number of hot pages encoded into `manifest.json` (0 if skipped/unchanged).
+fn update_manifest_hotlist_unlocked(arc: &Arc<Mutex<DbInner>>) -> Result<usize, VfsError> {
+    let (s3, mkey, prefix_slash, require_enc, commit_pages, structural_pages, prev_ranges, live_hot) = {
+        let g = arc.lock();
+        if !g.hotlist_enabled || g.pin_txid.is_some() || g.commit_pages == 0 {
+            return Ok(0);
+        }
+        let live_hot = g.cache.hottest_pages(DEFAULT_HOTLIST_MAX_PAGES);
+        if live_hot.is_empty() && g.structural_pages.is_empty() {
+            return Ok(0);
+        }
+        (
+            Arc::clone(&g.s3),
+            g.manifest_key(),
+            g.prefix_slash(),
+            g.require_encrypted(),
+            g.commit_pages,
+            g.structural_pages.clone(),
+            g.manifest_hot_ranges.clone(),
+            live_hot,
+        )
+    };
+    let existing = match s3.get_object(&mkey) {
+        Ok(obj) => obj,
+        Err(S3Error::NotFound(_)) => return Ok(0),
+        Err(e) => return Err(VfsError::S3(e)),
+    };
+    let mut cur: SnapshotManifest = serde_json::from_slice(&existing.body)
+        .map_err(|e| VfsError::S3(S3Error::Config(format!("invalid snapshot manifest: {e}"))))?;
+    validate_snapshot_manifest(&cur, &prefix_slash, require_enc)?;
+    if cur.commit_pages == 0 || cur.chunks.is_empty() {
+        return Ok(0);
+    }
+    let effective_cp = cur.commit_pages.min(commit_pages);
+    let mut structural_vec: Vec<u32> = structural_pages.into_iter().collect();
+    if effective_cp >= 1 && !structural_vec.contains(&1) {
+        structural_vec.insert(0, 1);
+    }
+    let mut merged_hot = live_hot;
+    merged_hot.extend(expand_hot_page_ranges(
+        &cur.hot_page_ranges,
+        effective_cp,
+        DEFAULT_HOTLIST_MAX_PAGES,
+    ));
+    merged_hot.extend(expand_hot_page_ranges(
+        &prev_ranges,
+        effective_cp,
+        DEFAULT_HOTLIST_MAX_PAGES,
+    ));
+    let new_ranges = encode_hot_page_ranges(
+        &structural_vec,
+        &merged_hot,
+        effective_cp,
+        DEFAULT_HOTLIST_MAX_PAGES,
+    );
+    if new_ranges == cur.hot_page_ranges {
+        return Ok(new_ranges.iter().map(|r| r[1] as usize).sum());
+    }
+    cur.hot_page_ranges = new_ranges.clone();
+    let manifest_bytes = serde_json::to_vec(&cur).unwrap();
+    match s3.put_if_match(&mkey, manifest_bytes, &existing.etag) {
+        Ok(_) => {
+            let total: usize = new_ranges.iter().map(|r| r[1] as usize).sum();
+            arc.lock().manifest_hot_ranges = new_ranges;
+            Ok(total)
+        }
+        Err(S3Error::PreconditionFailed(_)) => Ok(0),
+        Err(e) => Err(VfsError::S3(e)),
+    }
+}
+
 /// Begin graceful shutdown drain: sets [`is_draining`] to `true` (promoting any late in-flight
 /// `SyncMode::Batched` commits to synchronous S3/R2 flushes so no data is stranded in RAM), then
-/// drains all staged buffers and releases distributed write leases in parallel across all open DBs.
+/// drains all staged buffers, persists updated hotlists (best-effort), and releases distributed
+/// write leases in parallel across all open DBs.
 pub fn begin_shutdown_drain() -> usize {
     DRAINING.store(true, Ordering::Release);
-    flush_all_open_dbs()
+    let flushed = flush_all_open_dbs();
+    let arcs: Vec<Arc<Mutex<DbInner>>> = {
+        let mut list = open_dbs().lock();
+        list.retain(|w| w.strong_count() > 0);
+        list.iter().filter_map(|w| w.upgrade()).collect()
+    };
+    for arc in arcs {
+        let should_persist = {
+            let g = arc.lock();
+            g.hotlist_enabled
+                && g.pin_txid.is_none()
+                && g.cache.hits() > 0
+                && !g.page_index.chunks().is_empty()
+        };
+        if should_persist {
+            let _ = update_manifest_hotlist_unlocked(&arc);
+        }
+    }
+    flushed
 }
 
 fn flush_all_open_dbs_inner() -> (usize, Vec<(String, VfsError)>) {
@@ -7425,6 +7956,8 @@ fn stats_from_inner(g: &DbInner) -> VfsStats {
         cache_hits: g.cache.hits(),
         cache_misses: g.cache.misses(),
         cache_evictions: g.cache.evictions(),
+        hotlist_pages_warmed: g.hotlist_pages_warmed,
+        warmup_in_progress: g.bg_warmup_inflight.load(Ordering::Acquire) > 0,
         disk_cache_pages: dc_pages,
         disk_cache_hits: dc_hits,
         disk_cache_misses: dc_misses,
@@ -7535,6 +8068,11 @@ impl S3SqliteDb {
             object_tags: HashMap::new(),
             cache: DbPageCache::local(opts.cache_pages),
             disk_cache: None,
+            hotlist_enabled: opts.hotlist,
+            manifest_hot_ranges: Vec::new(),
+            structural_pages: BTreeSet::new(),
+            hotlist_pages_warmed: 0,
+            bg_warmup_inflight: Arc::new(AtomicUsize::new(0)),
             dirty_pages: {
                 let mut dbuf = DirtyPageBuffer::new_with_key(
                     DEFAULT_PAGE_SIZE,
@@ -7636,14 +8174,36 @@ impl S3SqliteDb {
         }
         let logical_bytes = (inner.commit_pages as usize).saturating_mul(inner.page_size);
         let l1_cap_bytes = inner.cache.capacity().saturating_mul(inner.page_size);
-        let warm_l1 = opts.prefetch_bytes > 0
+        let full_l1 = matches!(opts.warmup_mode, WarmupMode::Auto | WarmupMode::Full)
+            && l1_cap_bytes > 0
             && inner.commit_pages > 0
-            && logical_bytes <= l1_cap_bytes.min(opts.prefetch_bytes);
-        let warm_l2 = opts.prefetch_bytes > 0
+            && logical_bytes <= l1_cap_bytes;
+        let selected_hot_pages = if !full_l1
+            && opts.warmup_mode != WarmupMode::Off
+            && l1_cap_bytes > 0
             && inner.commit_pages > 0
-            && disk_cache
-                .as_ref()
-                .is_some_and(|l2| logical_bytes <= l2.lock().max_bytes().min(opts.prefetch_bytes));
+            && !inner.manifest_hot_ranges.is_empty()
+        {
+            let max_hot = (l1_cap_bytes / inner.page_size.max(512)).min(inner.cache.capacity());
+            let expanded = expand_hot_page_ranges(
+                &inner.manifest_hot_ranges,
+                inner.commit_pages,
+                max_hot,
+            );
+            (!expanded.is_empty()).then_some(expanded)
+        } else {
+            None
+        };
+        let warm_l1 = full_l1 || selected_hot_pages.is_some();
+        let is_hotlist = selected_hot_pages.is_some();
+        let warm_l2 = opts.warmup_mode != WarmupMode::Off
+            && opts.warmup_mode != WarmupMode::Hotlist
+            && inner.commit_pages > 0
+            && disk_cache.as_ref().is_some_and(|l2| {
+                let l2_g = l2.lock();
+                (l2_g.is_persistent() || opts.warmup_mode == WarmupMode::Full)
+                    && logical_bytes <= l2_g.max_bytes()
+            });
         let warmup_meta = if warm_l1 || warm_l2 {
             Some((
                 inner.s3_bucket.clone(),
@@ -7664,6 +8224,8 @@ impl S3SqliteDb {
         if let Some((s3_bucket, index, object_tags, commit_pages, page_size, expected_txid, encryption_key)) =
             warmup_meta
         {
+            let inflight = Arc::clone(&inner_arc.lock().bg_warmup_inflight);
+            inflight.fetch_add(1, Ordering::AcqRel);
             enqueue_bg_warmup(BgWarmupJob {
                 inner_weak: Arc::downgrade(&inner_arc),
                 s3: Arc::clone(&s3),
@@ -7676,8 +8238,11 @@ impl S3SqliteDb {
                 expected_txid,
                 warm_l1,
                 warm_l2,
+                selected_pages: if full_l1 { None } else { selected_hot_pages },
+                is_hotlist,
                 encryption_key,
                 skip_pages,
+                _inflight_guard: BgWarmupDoneGuard(inflight),
             });
         }
         track_open_db(
@@ -7848,7 +8413,12 @@ impl S3SqliteDb {
     /// without buffering the entire DB in RAM (used for large-DB in-place PITR restore).
     pub(crate) fn stream_snapshot_to_txid(&self, next_txid: u64) -> Result<SnapshotManifest, VfsError> {
         let g = self.state.inner.lock();
-        build_chunked_manifest_and_upload(
+        let live_hot = if g.hotlist_enabled {
+            g.cache.hottest_pages(DEFAULT_HOTLIST_MAX_PAGES)
+        } else {
+            Vec::new()
+        };
+        let (manifest, _) = build_chunked_manifest_and_upload(
             g.s3.as_ref(),
             &g.s3_bucket,
             &g.prefix_slash(),
@@ -7861,7 +8431,12 @@ impl S3SqliteDb {
             &g.object_tags,
             g.disk_cache.as_ref(),
             None,
-        )
+            g.hotlist_enabled,
+            &g.manifest_hot_ranges,
+            &g.structural_pages,
+            &live_hot,
+        )?;
+        Ok(manifest)
     }
 
     /// Stream ALL chunks of this database re-encrypted with `new_key` at `next_txid`
@@ -7887,6 +8462,7 @@ impl S3SqliteDb {
                 chunk_pages,
                 chunks: Vec::new(),
                 inline_chunk_b64: None,
+                hot_page_ranges: Vec::new(),
             });
         }
         let total_chunks = cp.div_ceil(chunk_pages);
@@ -7933,6 +8509,11 @@ impl S3SqliteDb {
             chunk_pages,
             chunks,
             inline_chunk_b64: None,
+            hot_page_ranges: if g.hotlist_enabled {
+                g.manifest_hot_ranges.clone()
+            } else {
+                Vec::new()
+            },
         })
     }
 
@@ -8206,6 +8787,18 @@ impl S3SqliteDb {
     pub fn compact_and_gc(&self) -> Result<CompactGcReport, VfsError> {
         let _ = drain_all_staged_unlocked(&self.state.inner, false)?;
         self.state.inner.lock().compact_and_gc()
+    }
+
+    /// Enable or disable persisting `hot_page_ranges` metadata into `manifest.json` (default `true`,
+    /// or controlled via `LITEBUCKET_HOTLIST=0` / `?hotlist=0`).
+    pub fn set_hotlist_enabled(&self, enabled: bool) {
+        self.state.inner.lock().hotlist_enabled = enabled;
+    }
+
+    /// Persist the database's current structural B-tree + live hot L1 working set into
+    /// `manifest.json` (`hot_page_ranges`) via monotonic CAS without rewriting snapshot chunks.
+    pub fn update_hotlist(&self) -> Result<usize, VfsError> {
+        update_manifest_hotlist_unlocked(&self.state.inner)
     }
 }
 
@@ -9061,21 +9654,69 @@ pub fn register_uri_vfs_with_defaults(defaults: DefaultVfsDefaults) {
     ensure_vfs_registered();
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WarmupMode {
+    /// Default: parallel full-DB L1 RAM warmup when `logical_bytes <= L1 budget`; otherwise
+    /// selective parallel warmup of `manifest.hot_page_ranges` (B-tree interior + hot working set)
+    /// into L1 RAM.
+    #[default]
+    Auto,
+    /// Parallel full-DB L1 RAM warmup (and persistent L2 if enabled), falling back to manifest
+    /// `hot_page_ranges` when `logical_bytes > L1 budget`.
+    Full,
+    /// Selective parallel warmup of ONLY `manifest.hot_page_ranges` into L1 RAM.
+    Hotlist,
+    /// Disable background startup warmup (warm purely on demand via coalesced readahead).
+    Off,
+}
+
+impl WarmupMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "full" => Some(Self::Full),
+            "hotlist" => Some(Self::Hotlist),
+            "off" | "0" | "false" | "none" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
 /// Safe process-wide fallback defaults used by `open_dynamic_uri_state` whenever an explicit
 /// URI parameter or `LITEBUCKET_*` environment variable is not set.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct DefaultVfsDefaults {
     pub sync_mode: Option<SyncMode>,
     pub shared_pool: bool,
     pub write_lease: bool,
     pub refresh_interval_ms: u64,
+    pub ram_cache_mb: usize,
     pub disk_cache_mb: usize,
     pub disk_cache_persistent: bool,
+    pub warmup_mode: WarmupMode,
+    pub hotlist: bool,
     pub compact_every_txids: u64,
     pub retain_txids: Option<u64>,
     pub retain_hours: u64,
-    pub prefetch_full: bool,
-    pub prefetch_mb: Option<usize>,
+}
+
+impl Default for DefaultVfsDefaults {
+    fn default() -> Self {
+        Self {
+            sync_mode: None,
+            shared_pool: false,
+            write_lease: false,
+            refresh_interval_ms: 0,
+            ram_cache_mb: crate::cache::DEFAULT_SHARED_RAM_CACHE_BYTES / (1024 * 1024),
+            disk_cache_mb: 0,
+            disk_cache_persistent: false,
+            warmup_mode: WarmupMode::Auto,
+            hotlist: true,
+            compact_every_txids: 0,
+            retain_txids: None,
+            retain_hours: 0,
+        }
+    }
 }
 
 static DEFAULT_VFS_DEFAULTS: OnceLock<RwLock<DefaultVfsDefaults>> = OnceLock::new();
@@ -9244,105 +9885,12 @@ struct ResolvedDynamicKnobs {
     retain_txids: u64,
     retain_duration_secs: u64,
     refresh_interval_ms: u64,
+    ram_cache_mb: usize,
     disk_cache_mb: usize,
     disk_cache_persistent: bool,
-    prefetch_mb: usize,
+    warmup_mode: WarmupMode,
+    hotlist: bool,
     write_lease_enabled: bool,
-}
-
-fn resolve_prefetch_mb(
-    params: &HashMap<String, String>,
-    disk_cache_mb: usize,
-    disk_cache_persistent: bool,
-    vfs_defaults: DefaultVfsDefaults,
-) -> usize {
-    if let Some(p) = params.get("prefetch")
-        && p.trim().eq_ignore_ascii_case("full")
-    {
-        return disk_cache_mb;
-    }
-    if let Some(mb) = params
-        .get("prefetch_mb")
-        .and_then(|s| s.trim().parse::<usize>().ok())
-    {
-        return mb;
-    }
-    if let Some(p) = env_non_empty("LITEBUCKET_PREFETCH") {
-        if p.eq_ignore_ascii_case("full") {
-            return disk_cache_mb;
-        }
-        return env_parse::<usize>("LITEBUCKET_PREFETCH_MB")
-            .or(vfs_defaults.prefetch_mb)
-            .unwrap_or(if disk_cache_mb > 0 && disk_cache_persistent {
-                disk_cache_mb.min(128)
-            } else {
-                0
-            });
-    }
-    if let Some(mb) = env_parse::<usize>("LITEBUCKET_PREFETCH_MB") {
-        return mb;
-    }
-    if vfs_defaults.prefetch_full {
-        return disk_cache_mb;
-    }
-    vfs_defaults.prefetch_mb.unwrap_or(
-        // Only auto-prefetch on startup when L2 is persistent (VPS / mounted volume); for
-        // ephemeral `/tmp` caches (e.g. cloud pods & short-lived CLI/scheduler runs), warm
-        // on demand via coalesced stride-aware readahead instead of flooding `/tmp` on boot!
-        if disk_cache_mb > 0 && disk_cache_persistent {
-            disk_cache_mb.min(128)
-        } else {
-            0
-        },
-    )
-}
-
-fn resolve_prefetch_ram_mb(
-    params: &HashMap<String, String>,
-    l1_capacity_mb: usize,
-    vfs_defaults: DefaultVfsDefaults,
-) -> usize {
-    if l1_capacity_mb == 0 {
-        return 0;
-    }
-    if let Some(p) = params.get("prefetch_ram") {
-        let t = p.trim();
-        if t == "0" || t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("off") {
-            return 0;
-        }
-        if t.eq_ignore_ascii_case("full") {
-            return l1_capacity_mb;
-        }
-    }
-    if let Some(mb) = params
-        .get("prefetch_ram_mb")
-        .and_then(|s| s.trim().parse::<usize>().ok())
-    {
-        return mb.min(l1_capacity_mb);
-    }
-    if let Some(mb) = params
-        .get("prefetch_mb")
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        && mb == 0
-    {
-        return 0;
-    }
-    if let Some(p) = env_non_empty("LITEBUCKET_PREFETCH_RAM") {
-        if p == "0" || p.eq_ignore_ascii_case("false") || p.eq_ignore_ascii_case("off") {
-            return 0;
-        }
-        if p.eq_ignore_ascii_case("full") {
-            return l1_capacity_mb;
-        }
-    }
-    if let Some(mb) = env_parse::<usize>("LITEBUCKET_PREFETCH_RAM_MB") {
-        return mb.min(l1_capacity_mb);
-    }
-    if env_parse::<usize>("LITEBUCKET_PREFETCH_MB") == Some(0) || vfs_defaults.prefetch_mb == Some(0)
-    {
-        return 0;
-    }
-    l1_capacity_mb
 }
 
 fn resolve_dynamic_knobs(
@@ -9379,6 +9927,11 @@ fn resolve_dynamic_knobs(
         .and_then(|s| s.trim().parse::<u64>().ok())
         .or_else(|| env_parse::<u64>("LITEBUCKET_REFRESH_MS"))
         .unwrap_or(vfs_defaults.refresh_interval_ms);
+    let ram_cache_mb = params
+        .get("ram_cache_mb")
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .or_else(|| env_parse::<usize>("LITEBUCKET_RAM_CACHE_MB"))
+        .unwrap_or(vfs_defaults.ram_cache_mb);
     let disk_cache_mb = params
         .get("disk_cache_mb")
         .and_then(|s| s.trim().parse::<usize>().ok())
@@ -9393,7 +9946,20 @@ fn resolve_dynamic_knobs(
                 .map(|v| is_truthy_flag(&v))
                 .unwrap_or(vfs_defaults.disk_cache_persistent)
         });
-    let prefetch_mb = resolve_prefetch_mb(params, disk_cache_mb, disk_cache_persistent, vfs_defaults);
+    let warmup_mode = params
+        .get("warmup")
+        .and_then(|v| WarmupMode::parse(v))
+        .or_else(|| env_non_empty("LITEBUCKET_WARMUP").and_then(|v| WarmupMode::parse(&v)))
+        .unwrap_or(vfs_defaults.warmup_mode);
+    let hotlist = params
+        .get("hotlist")
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| is_truthy_flag(v))
+        .unwrap_or_else(|| {
+            env_non_empty("LITEBUCKET_HOTLIST")
+                .map(|v| is_truthy_flag(&v))
+                .unwrap_or(vfs_defaults.hotlist)
+        });
     let write_lease_enabled = params
         .get("write_lease")
         .filter(|v| !v.trim().is_empty())
@@ -9410,9 +9976,11 @@ fn resolve_dynamic_knobs(
         retain_txids,
         retain_duration_secs,
         refresh_interval_ms,
+        ram_cache_mb,
         disk_cache_mb,
         disk_cache_persistent,
-        prefetch_mb,
+        warmup_mode,
+        hotlist,
         write_lease_enabled,
     }
 }
@@ -9632,8 +10200,12 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
     } else {
         env_non_empty("LITEBUCKET_DISK_CACHE_DIR").map(PathBuf::from)
     };
-    let effective_l1_pages = explicit_cache_pages
-        .unwrap_or_else(|| crate::cache::SharedRamCache::global().max_bytes() / DEFAULT_PAGE_SIZE);
+    let effective_l1_pages = explicit_cache_pages.unwrap_or_else(|| {
+        if params.contains_key("ram_cache_mb") {
+            crate::cache::set_global_ram_cache_mb(resolved.ram_cache_mb);
+        }
+        crate::cache::SharedRamCache::global().max_bytes() / DEFAULT_PAGE_SIZE
+    });
     let default_readahead = if effective_l1_pages >= 4096 {
         512
     } else if disk_cache_mb >= 32 {
@@ -9647,12 +10219,8 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         .or_else(|| env_parse::<usize>("LITEBUCKET_READAHEAD_PAGES"))
         .unwrap_or(default_readahead)
         .max(1);
-    let prefetch_mb = resolved.prefetch_mb;
-    let prefetch_ram_mb = resolve_prefetch_ram_mb(
-        params,
-        effective_l1_pages.saturating_mul(DEFAULT_PAGE_SIZE) / (1024 * 1024),
-        vfs_defaults,
-    );
+    let warmup_mode = resolved.warmup_mode;
+    let hotlist_enabled = resolved.hotlist;
     let max_unflushed_pages = params
         .get("max_unflushed_mb")
         .and_then(|s| s.trim().parse::<usize>().ok())
@@ -9746,6 +10314,11 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
             None => DbPageCache::shared_global(),
         },
         disk_cache: None,
+        hotlist_enabled,
+        manifest_hot_ranges: Vec::new(),
+        structural_pages: BTreeSet::new(),
+        hotlist_pages_warmed: 0,
+        bg_warmup_inflight: Arc::new(AtomicUsize::new(0)),
         dirty_pages: DirtyPageBuffer::new_with_key(
             DEFAULT_PAGE_SIZE,
             dirty_spill_pages,
@@ -9842,18 +10415,36 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
     }
     let logical_bytes = (inner.commit_pages as usize).saturating_mul(inner.page_size);
     let l1_cap_bytes = inner.cache.capacity().saturating_mul(inner.page_size);
-    let effective_l1_prefetch_bytes = prefetch_ram_mb
-        .saturating_mul(1024 * 1024)
-        .min(l1_cap_bytes);
-    let warm_l1 = effective_l1_prefetch_bytes > 0
+    let full_l1 = matches!(warmup_mode, WarmupMode::Auto | WarmupMode::Full)
+        && l1_cap_bytes > 0
         && inner.commit_pages > 0
-        && logical_bytes <= effective_l1_prefetch_bytes;
-    let warm_l2 = disk_cache.as_ref().is_some_and(|l2| {
-        let l2_budget = prefetch_mb
-            .saturating_mul(1024 * 1024)
-            .min(l2.lock().max_bytes());
-        l2_budget > 0 && inner.commit_pages > 0 && logical_bytes <= l2_budget
-    });
+        && logical_bytes <= l1_cap_bytes;
+    let selected_hot_pages = if !full_l1
+        && warmup_mode != WarmupMode::Off
+        && l1_cap_bytes > 0
+        && inner.commit_pages > 0
+        && !inner.manifest_hot_ranges.is_empty()
+    {
+        let max_hot = (l1_cap_bytes / inner.page_size.max(512)).min(inner.cache.capacity());
+        let expanded = expand_hot_page_ranges(
+            &inner.manifest_hot_ranges,
+            inner.commit_pages,
+            max_hot,
+        );
+        (!expanded.is_empty()).then_some(expanded)
+    } else {
+        None
+    };
+    let warm_l1 = full_l1 || selected_hot_pages.is_some();
+    let is_hotlist = selected_hot_pages.is_some();
+    let warm_l2 = warmup_mode != WarmupMode::Off
+        && warmup_mode != WarmupMode::Hotlist
+        && inner.commit_pages > 0
+        && disk_cache.as_ref().is_some_and(|l2| {
+            let l2_g = l2.lock();
+            (l2_g.is_persistent() || warmup_mode == WarmupMode::Full)
+                && logical_bytes <= l2_g.max_bytes()
+        });
     let warmup_meta = if warm_l1 || warm_l2 {
         Some((
             inner.s3_bucket.clone(),
@@ -9873,6 +10464,8 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
     if let Some((s3_bucket, index, object_tags, commit_pages, page_size, expected_txid, encryption_key)) =
         warmup_meta
     {
+        let inflight = Arc::clone(&inner_arc.lock().bg_warmup_inflight);
+        inflight.fetch_add(1, Ordering::AcqRel);
         enqueue_bg_warmup(BgWarmupJob {
             inner_weak: Arc::downgrade(&inner_arc),
             s3: Arc::clone(&s3_store),
@@ -9885,8 +10478,11 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
             expected_txid,
             warm_l1,
             warm_l2,
+            selected_pages: if full_l1 { None } else { selected_hot_pages },
+            is_hotlist,
             encryption_key,
             skip_pages,
+            _inflight_guard: BgWarmupDoneGuard(inflight),
         });
     }
     track_open_db(
@@ -10717,7 +11313,7 @@ mod tests {
         reader_opts.tenant_key_id = Some("acme".into());
         reader_opts.disk_cache_dir = Some(tmp_cache.clone());
         reader_opts.disk_cache_bytes = 2 * 1024 * 1024;
-        reader_opts.prefetch_bytes = 2 * 1024 * 1024;
+        reader_opts.warmup_mode = WarmupMode::Auto;
         let reader = S3SqliteDb::open_with_store(store.clone(), reader_opts).unwrap();
 
         let boot_metrics = store.metrics_snapshot();
@@ -11119,10 +11715,11 @@ mod tests {
             "LITEBUCKET_RETAIN_TXIDS",
             "LITEBUCKET_RETAIN_HOURS",
             "LITEBUCKET_REFRESH_MS",
+            "LITEBUCKET_RAM_CACHE_MB",
             "LITEBUCKET_DISK_CACHE_MB",
             "LITEBUCKET_DISK_CACHE_PERSISTENT",
-            "LITEBUCKET_PREFETCH",
-            "LITEBUCKET_PREFETCH_MB",
+            "LITEBUCKET_WARMUP",
+            "LITEBUCKET_HOTLIST",
             "LITEBUCKET_WRITE_LEASE",
         ];
         struct EnvRestore(Vec<(&'static str, Option<String>)>);
@@ -11153,13 +11750,14 @@ mod tests {
             shared_pool: true,
             write_lease: true,
             refresh_interval_ms: 750,
+            ram_cache_mb: 128,
             disk_cache_mb: 128,
             disk_cache_persistent: true,
+            warmup_mode: WarmupMode::Full,
+            hotlist: true,
             compact_every_txids: 24,
             retain_txids: Some(64),
             retain_hours: 168,
-            prefetch_full: true,
-            prefetch_mb: None,
         };
         let empty = HashMap::new();
         let from_defaults = resolve_dynamic_knobs(&empty, defaults);
@@ -11168,21 +11766,23 @@ mod tests {
         assert_eq!(from_defaults.retain_txids, 64);
         assert_eq!(from_defaults.retain_duration_secs, 168 * 3_600);
         assert_eq!(from_defaults.refresh_interval_ms, 750);
+        assert_eq!(from_defaults.ram_cache_mb, 128);
         assert_eq!(from_defaults.disk_cache_mb, 128);
         assert!(from_defaults.disk_cache_persistent);
-        assert_eq!(from_defaults.prefetch_mb, 128);
+        assert_eq!(from_defaults.warmup_mode, WarmupMode::Full);
+        assert!(from_defaults.hotlist);
         assert!(from_defaults.write_lease_enabled);
 
-        // Explicit prefetch_mb default when prefetch_full is false
-        let defaults_mb = DefaultVfsDefaults {
-            prefetch_full: false,
-            prefetch_mb: Some(16),
+        let defaults_hotlist = DefaultVfsDefaults {
+            warmup_mode: WarmupMode::Hotlist,
+            hotlist: false,
             retain_txids: Some(0),
             ..defaults
         };
-        let from_defaults_mb = resolve_dynamic_knobs(&empty, defaults_mb);
-        assert_eq!(from_defaults_mb.prefetch_mb, 16);
-        assert_eq!(from_defaults_mb.retain_txids, 0);
+        let from_defaults_hl = resolve_dynamic_knobs(&empty, defaults_hotlist);
+        assert_eq!(from_defaults_hl.warmup_mode, WarmupMode::Hotlist);
+        assert!(!from_defaults_hl.hotlist);
+        assert_eq!(from_defaults_hl.retain_txids, 0);
 
         // 2. LITEBUCKET_* env vars override DefaultVfsDefaults!
         unsafe {
@@ -11191,9 +11791,11 @@ mod tests {
             std::env::set_var("LITEBUCKET_RETAIN_TXIDS", "10");
             std::env::set_var("LITEBUCKET_RETAIN_HOURS", "72");
             std::env::set_var("LITEBUCKET_REFRESH_MS", "2000");
+            std::env::set_var("LITEBUCKET_RAM_CACHE_MB", "96");
             std::env::set_var("LITEBUCKET_DISK_CACHE_MB", "256");
             std::env::set_var("LITEBUCKET_DISK_CACHE_PERSISTENT", "0");
-            std::env::set_var("LITEBUCKET_PREFETCH_MB", "48");
+            std::env::set_var("LITEBUCKET_WARMUP", "off");
+            std::env::set_var("LITEBUCKET_HOTLIST", "0");
             std::env::set_var("LITEBUCKET_WRITE_LEASE", "0");
         }
         let from_env = resolve_dynamic_knobs(&empty, defaults);
@@ -11202,9 +11804,11 @@ mod tests {
         assert_eq!(from_env.retain_txids, 10);
         assert_eq!(from_env.retain_duration_secs, 72 * 3_600);
         assert_eq!(from_env.refresh_interval_ms, 2000);
+        assert_eq!(from_env.ram_cache_mb, 96);
         assert_eq!(from_env.disk_cache_mb, 256);
         assert!(!from_env.disk_cache_persistent);
-        assert_eq!(from_env.prefetch_mb, 48);
+        assert_eq!(from_env.warmup_mode, WarmupMode::Off);
+        assert!(!from_env.hotlist);
         assert!(!from_env.write_lease_enabled);
 
         // 3. Explicit URI params override BOTH env vars and DefaultVfsDefaults!
@@ -11214,9 +11818,11 @@ mod tests {
         uri_params.insert("retain_txids".into(), "5".into());
         uri_params.insert("retain_hours".into(), "24".into());
         uri_params.insert("refresh_ms".into(), "100".into());
+        uri_params.insert("ram_cache_mb".into(), "192".into());
         uri_params.insert("disk_cache_mb".into(), "512".into());
         uri_params.insert("disk_cache_persistent".into(), "1".into());
-        uri_params.insert("prefetch".into(), "full".into());
+        uri_params.insert("warmup".into(), "hotlist".into());
+        uri_params.insert("hotlist".into(), "1".into());
         uri_params.insert("write_lease".into(), "1".into());
         let from_uri = resolve_dynamic_knobs(&uri_params, defaults);
         assert_eq!(from_uri.sync_mode, SyncMode::Batched);
@@ -11224,9 +11830,11 @@ mod tests {
         assert_eq!(from_uri.retain_txids, 5);
         assert_eq!(from_uri.retain_duration_secs, 24 * 3_600);
         assert_eq!(from_uri.refresh_interval_ms, 100);
+        assert_eq!(from_uri.ram_cache_mb, 192);
         assert_eq!(from_uri.disk_cache_mb, 512);
         assert!(from_uri.disk_cache_persistent);
-        assert_eq!(from_uri.prefetch_mb, 512);
+        assert_eq!(from_uri.warmup_mode, WarmupMode::Hotlist);
+        assert!(from_uri.hotlist);
         assert!(from_uri.write_lease_enabled);
     }
 
@@ -11979,6 +12587,7 @@ mod tests {
             chunk_pages: 0,
             chunks: Vec::new(),
             inline_chunk_b64: None,
+            hot_page_ranges: Vec::new(),
         };
         let gc_res = gc_and_rollup_ltx_history_with_config(
             &store4,
@@ -12112,10 +12721,11 @@ mod tests {
             "LITEBUCKET_RETAIN_TXIDS",
             "LITEBUCKET_RETAIN_HOURS",
             "LITEBUCKET_REFRESH_MS",
+            "LITEBUCKET_RAM_CACHE_MB",
             "LITEBUCKET_DISK_CACHE_MB",
             "LITEBUCKET_DISK_CACHE_PERSISTENT",
-            "LITEBUCKET_PREFETCH",
-            "LITEBUCKET_PREFETCH_MB",
+            "LITEBUCKET_WARMUP",
+            "LITEBUCKET_HOTLIST",
             "LITEBUCKET_WRITE_LEASE",
         ];
         struct EnvRestore(Vec<(&'static str, Option<String>)>);
@@ -12144,13 +12754,14 @@ mod tests {
             shared_pool: true,
             write_lease: true,
             refresh_interval_ms: 500,
+            ram_cache_mb: 64,
             disk_cache_mb: 64,
             disk_cache_persistent: true,
+            warmup_mode: WarmupMode::Auto,
+            hotlist: true,
             compact_every_txids: 16,
             retain_txids: Some(32),
             retain_hours: 168,
-            prefetch_full: false,
-            prefetch_mb: Some(16),
         };
 
         unsafe {
@@ -12883,7 +13494,7 @@ mod tests {
         r_opts.readahead_pages = 128;
         r_opts.disk_cache_dir = Some(l2_dir.clone());
         r_opts.disk_cache_bytes = 16 * 1024 * 1024;
-        r_opts.prefetch_bytes = 0; // force true cold scan!
+        r_opts.warmup_mode = WarmupMode::Off; // force true cold scan!
         let r = S3SqliteDb::open_with_store(store.clone(), r_opts).unwrap();
         r.reset_s3_metrics();
 
@@ -13066,93 +13677,247 @@ mod tests {
     }
 
     #[test]
-    fn ephemeral_l2_does_not_auto_prefetch_while_persistent_l2_still_does() {
-        let _guard = ENV_TEST_LOCK.lock();
-        let prev_pf = std::env::var("LITEBUCKET_PREFETCH").ok();
-        let prev_pf_mb = std::env::var("LITEBUCKET_PREFETCH_MB").ok();
-        unsafe {
-            std::env::remove_var("LITEBUCKET_PREFETCH");
-            std::env::remove_var("LITEBUCKET_PREFETCH_MB");
+    fn large_db_manifest_hotlist_selectively_warms_btree_and_hot_set_without_self_eviction() {
+        let store = Arc::new(MemStore::default());
+        let mut w_opts = S3VfsOptions::new("hotlist-large-db");
+        w_opts.sync_mode = SyncMode::Batched;
+        w_opts.flush_interval_ms = 0;
+        w_opts.cache_pages = 128; // Small L1 so hot queries stay sharply concentrated!
+        let w = S3SqliteDb::open_with_store(store.clone(), w_opts).unwrap();
+        w.conn()
+            .execute_batch(
+                "CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT NOT NULL, payload TEXT NOT NULL);
+                 CREATE INDEX idx_items_code ON items(code);",
+            )
+            .unwrap();
+        {
+            let tx = w.conn().unchecked_transaction().unwrap();
+            let mut st = tx
+                .prepare("INSERT INTO items VALUES (?1, ?2, ?3)")
+                .unwrap();
+            let pad = "H".repeat(1500);
+            for i in 1..=2600i64 {
+                st.execute(rusqlite::params![i, format!("code-{i:06}"), format!("{pad}-{i}")])
+                    .unwrap();
+            }
+            drop(st);
+            tx.commit().unwrap();
         }
-        let empty = HashMap::new();
-        let base_defaults = DefaultVfsDefaults {
-            sync_mode: Some(SyncMode::Batched),
-            shared_pool: true,
-            write_lease: true,
-            refresh_interval_ms: 500,
-            disk_cache_mb: 64,
-            disk_cache_persistent: false,
-            compact_every_txids: 16,
-            retain_txids: Some(32),
-            retain_hours: 168,
-            prefetch_full: false,
-            prefetch_mb: None,
-        };
-        // Ephemeral L2 (`disk_cache_persistent = false`) -> 0 MB boot prefetch (warm on demand!)
-        assert_eq!(resolve_prefetch_mb(&empty, 64, false, base_defaults), 0);
-        // Persistent L2 (`disk_cache_persistent = true`) -> auto-prefetch up to min(64, 128) = 64 MB
-        assert_eq!(resolve_prefetch_mb(&empty, 64, true, base_defaults), 64);
-        // Explicit `prefetch_mb` still honored even on ephemeral L2
-        let mut explicit_params = HashMap::new();
-        explicit_params.insert("prefetch_mb".into(), "16".into());
-        assert_eq!(
-            resolve_prefetch_mb(&explicit_params, 64, false, base_defaults),
-            16
+        w.flush().unwrap();
+        drop(w);
+
+        // Open a fresh server instance (empty SQLite connection pager cache) to serve hot
+        // queries through the VFS, then compact so `manifest.json` captures B-tree interior
+        // pages + the live hot working set deterministically.
+        let mut w2_opts = S3VfsOptions::new("hotlist-large-db");
+        w2_opts.sync_mode = SyncMode::Batched;
+        w2_opts.flush_interval_ms = 0;
+        w2_opts.cache_pages = 128;
+        w2_opts.warmup_mode = WarmupMode::Off;
+        let w = S3SqliteDb::open_with_store(store.clone(), w2_opts).unwrap();
+        // Query a specific hot subset of rows via secondary index so those pages are hottest in L1
+        for i in 1..=20i64 {
+            let id: i64 = w
+                .conn()
+                .query_row(
+                    "SELECT id FROM items WHERE code = ?1",
+                    rusqlite::params![format!("code-{i:06}")],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(id, i);
+        }
+        w.compact_and_gc().unwrap();
+        let total_pages = w.stats().commit_pages as usize;
+        assert!(
+            total_pages >= 1000,
+            "expected > 4 MiB DB (>= 1000 pages), got {total_pages}"
         );
 
-        unsafe {
-            match prev_pf {
-                Some(v) => std::env::set_var("LITEBUCKET_PREFETCH", v),
-                None => std::env::remove_var("LITEBUCKET_PREFETCH"),
-            }
-            match prev_pf_mb {
-                Some(v) => std::env::set_var("LITEBUCKET_PREFETCH_MB", v),
-                None => std::env::remove_var("LITEBUCKET_PREFETCH_MB"),
-            }
+        // Verify `manifest.json` persisted valid non-empty `hot_page_ranges` starting with page 1
+        // and including B-tree interior + hot leaf pages!
+        let manifest_obj = store.get_object("hotlist-large-db/manifest.json").unwrap();
+        let manifest: SnapshotManifest = serde_json::from_slice(&manifest_obj.body).unwrap();
+        assert!(
+            !manifest.hot_page_ranges.is_empty(),
+            "compaction must persist hot_page_ranges in manifest.json"
+        );
+        assert_eq!(
+            manifest.hot_page_ranges[0][0], 1,
+            "hot_page_ranges must prioritize page 1"
+        );
+        let hot_total: usize = manifest.hot_page_ranges.iter().map(|r| r[1] as usize).sum();
+        assert!(
+            hot_total < total_pages,
+            "hotlist ({hot_total} pages) should be a selective subset of {total_pages}-page DB"
+        );
+        drop(w);
+
+        // Cold open with L1 cap (256 pages = 1 MiB) STRICTLY SMALLER than logical DB (> 4 MiB),
+        // disk_cache_bytes = 0, and `WarmupMode::Auto` -> MUST selectively warm hotlist into L1
+        // without self-evicting!
+        let mut r_opts = S3VfsOptions::new("hotlist-large-db");
+        r_opts.cache_pages = 256;
+        r_opts.disk_cache_bytes = 0;
+        r_opts.warmup_mode = WarmupMode::Auto;
+        let r = S3SqliteDb::open_with_store(store.clone(), r_opts).unwrap();
+
+        let expected_warm = hot_total.min(256) as u64;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while r.stats().warmup_in_progress || (r.stats().cached_pages as u64) < expected_warm {
+            assert!(
+                Instant::now() < deadline,
+                "selective hotlist L1 warmup timed out: cached {} / {expected_warm} (hotlist_warmed={}, active={})",
+                r.stats().cached_pages,
+                r.stats().hotlist_pages_warmed,
+                r.stats().warmup_in_progress
+            );
+            std::thread::sleep(Duration::from_millis(10));
         }
+        let st = r.stats();
+        assert!(
+            st.hotlist_pages_warmed >= expected_warm.saturating_sub(4),
+            "expected hotlist_pages_warmed ({}) near {expected_warm}",
+            st.hotlist_pages_warmed
+        );
+        assert_eq!(st.disk_cache_pages, 0);
+        assert!(st.cached_pages <= 256);
+        assert_eq!(
+            st.cache_evictions, 0,
+            "selective hotlist warmup must NEVER overfill/self-evict L1 RAM"
+        );
+
+        // Indexed lookups against our hot subset hit L1 RAM with ZERO S3 Range GETs!
+        r.reset_s3_metrics();
+        for i in 1..=20i64 {
+            let id: i64 = r
+                .conn()
+                .query_row(
+                    "SELECT id FROM items WHERE code = ?1",
+                    rusqlite::params![format!("code-{i:06}")],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(id, i);
+        }
+        assert_eq!(
+            r.stats().s3.range_requests,
+            0,
+            "hot-set indexed queries after manifest hotlist warmup must use 0 S3 Range GETs (before={st:?}, after={:?}, hot_total={hot_total}, hot_ranges={:?})",
+            r.stats(),
+            manifest.hot_page_ranges
+        );
+
+        // Accessing a brand-new working set + calling `update_hotlist()` updates manifest.json
+        // via CAS without rewriting chunks!
+        for i in 2400..=2410i64 {
+            let id: i64 = r
+                .conn()
+                .query_row(
+                    "SELECT id FROM items WHERE code = ?1",
+                    rusqlite::params![format!("code-{i:06}")],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(id, i);
+        }
+        let updated_count = r.update_hotlist().unwrap();
+        assert!(updated_count > 0);
+        let manifest_after: SnapshotManifest =
+            serde_json::from_slice(&store.get_object("hotlist-large-db/manifest.json").unwrap().body)
+                .unwrap();
+        assert_eq!(manifest_after.chunks, manifest.chunks);
+        assert!(
+            manifest_after.hot_page_ranges.iter().map(|r| r[1] as usize).sum::<usize>() >= hot_total
+        );
     }
 
     #[test]
-    fn resolve_prefetch_ram_mb_auto_warms_l1_and_respects_explicit_opt_out() {
-        let _guard = ENV_TEST_LOCK.lock();
-        let prev_ram = std::env::var("LITEBUCKET_PREFETCH_RAM").ok();
-        let prev_ram_mb = std::env::var("LITEBUCKET_PREFETCH_RAM_MB").ok();
-        let prev_pf_mb = std::env::var("LITEBUCKET_PREFETCH_MB").ok();
-        unsafe {
-            std::env::remove_var("LITEBUCKET_PREFETCH_RAM");
-            std::env::remove_var("LITEBUCKET_PREFETCH_RAM_MB");
-            std::env::remove_var("LITEBUCKET_PREFETCH_MB");
+    fn validate_manifest_rejects_malformed_hot_page_ranges_and_accepts_legacy_manifests() {
+        let base = SnapshotManifest {
+            snapshot_txid: 1,
+            snapshot_key: String::new(),
+            page_size: 4096,
+            commit_pages: 100,
+            updated_at_ms: 1_700_000_000_000,
+            chunk_pages: 4096,
+            chunks: Vec::new(),
+            inline_chunk_b64: None,
+            hot_page_ranges: Vec::new(),
+        };
+        assert!(validate_snapshot_manifest(&base, "app/", false).is_ok());
+
+        // Legacy manifest JSON without `hot_page_ranges` deserializes cleanly!
+        let legacy_json = r#"{
+            "snapshot_txid": 5,
+            "snapshot_key": "",
+            "page_size": 4096,
+            "commit_pages": 100,
+            "updated_at_ms": 1700000000000,
+            "chunk_pages": 4096,
+            "chunks": []
+        }"#;
+        let parsed_legacy: SnapshotManifest = serde_json::from_str(legacy_json).unwrap();
+        assert!(parsed_legacy.hot_page_ranges.is_empty());
+        assert!(validate_snapshot_manifest(&parsed_legacy, "app/", false).is_ok());
+
+        // Invalid start == 0, count == 0, OOB > commit_pages, unsorted/overlapping
+        for bad in [
+            vec![[0, 1]],
+            vec![[1, 0]],
+            vec![[95, 10]],
+            vec![[u32::MAX, 2]],
+            vec![[10, 5], [12, 2]],
+            vec![[20, 2], [5, 2]],
+        ] {
+            let mut m = base.clone();
+            m.hot_page_ranges = bad.clone();
+            assert!(
+                validate_snapshot_manifest(&m, "app/", false).is_err(),
+                "expected invalid hot_page_ranges to fail validation: {bad:?}"
+            );
         }
-        let defaults = DefaultVfsDefaults::default();
-        let empty = HashMap::new();
-        assert_eq!(resolve_prefetch_ram_mb(&empty, 128, defaults), 128);
 
-        let mut capped = HashMap::new();
-        capped.insert("prefetch_ram_mb".into(), "48".into());
-        assert_eq!(resolve_prefetch_ram_mb(&capped, 128, defaults), 48);
+        // Oversized total pages (> MAX_HOT_PAGES_TOTAL)
+        let mut too_many_pages = base.clone();
+        too_many_pages.commit_pages = MAX_HOT_PAGES_TOTAL + 100;
+        too_many_pages.hot_page_ranges = vec![[1, MAX_HOT_PAGES_TOTAL + 1]];
+        assert!(validate_snapshot_manifest(&too_many_pages, "app/", false).is_err());
 
-        let mut disabled_ram = HashMap::new();
-        disabled_ram.insert("prefetch_ram_mb".into(), "0".into());
-        assert_eq!(resolve_prefetch_ram_mb(&disabled_ram, 128, defaults), 0);
+        // Oversized range count (> MAX_HOT_PAGE_RANGES)
+        let mut too_many_ranges = base.clone();
+        too_many_ranges.commit_pages = (MAX_HOT_PAGE_RANGES as u32) * 3;
+        too_many_ranges.hot_page_ranges = (0..=MAX_HOT_PAGE_RANGES)
+            .map(|i| [(i as u32) * 2 + 1, 1])
+            .collect();
+        assert!(validate_snapshot_manifest(&too_many_ranges, "app/", false).is_err());
+    }
 
-        let mut disabled_legacy = HashMap::new();
-        disabled_legacy.insert("prefetch_mb".into(), "0".into());
-        assert_eq!(resolve_prefetch_ram_mb(&disabled_legacy, 128, defaults), 0);
+    #[test]
+    fn hotlist_disabled_omits_hot_page_ranges_from_manifest() {
+        let store = Arc::new(MemStore::default());
+        let mut opts = S3VfsOptions::new("no-hotlist");
+        opts.sync_mode = SyncMode::Batched;
+        opts.flush_interval_ms = 0;
+        opts.hotlist = false;
+        let db = S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
+        db.conn()
+            .execute_batch(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);
+                 INSERT INTO t VALUES (1, 'a'), (2, 'b');",
+            )
+            .unwrap();
+        db.flush().unwrap();
+        db.compact_and_gc().unwrap();
 
-        unsafe {
-            match prev_ram {
-                Some(v) => std::env::set_var("LITEBUCKET_PREFETCH_RAM", v),
-                None => std::env::remove_var("LITEBUCKET_PREFETCH_RAM"),
-            }
-            match prev_ram_mb {
-                Some(v) => std::env::set_var("LITEBUCKET_PREFETCH_RAM_MB", v),
-                None => std::env::remove_var("LITEBUCKET_PREFETCH_RAM_MB"),
-            }
-            match prev_pf_mb {
-                Some(v) => std::env::set_var("LITEBUCKET_PREFETCH_MB", v),
-                None => std::env::remove_var("LITEBUCKET_PREFETCH_MB"),
-            }
-        }
+        let raw = store.get_object("no-hotlist/manifest.json").unwrap().body;
+        let json_str = std::str::from_utf8(&raw).unwrap();
+        assert!(
+            !json_str.contains("hot_page_ranges"),
+            "hotlist=false must omit hot_page_ranges from manifest.json"
+        );
+        let parsed: SnapshotManifest = serde_json::from_slice(&raw).unwrap();
+        assert!(parsed.hot_page_ranges.is_empty());
     }
 
     #[test]
@@ -13193,7 +13958,7 @@ mod tests {
         let mut r_opts = S3VfsOptions::new("cold-l1-warmup");
         r_opts.cache_pages = 4096;
         r_opts.disk_cache_bytes = 0;
-        r_opts.prefetch_bytes = 16 * 1024 * 1024;
+        r_opts.warmup_mode = WarmupMode::Auto;
         let r = S3SqliteDb::open_with_store(store.clone(), r_opts).unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -13290,7 +14055,7 @@ mod tests {
         let mut r_opts = S3VfsOptions::new("gapped-btree-ra");
         r_opts.cache_pages = 4096;
         r_opts.disk_cache_bytes = 0;
-        r_opts.prefetch_bytes = 0;
+        r_opts.warmup_mode = WarmupMode::Off;
         r_opts.readahead_pages = 512;
         let r = S3SqliteDb::open_with_store(store.clone(), r_opts).unwrap();
 

@@ -55,7 +55,8 @@ use laravel_litebucket::prelude::*;
 laravel::Application::configure()
     .with_litebucket_using(|b| {
         b.sync_mode(SyncMode::Batched)
-            .disk_cache_mb(64)
+            .ram_cache_mb(128)
+            .warmup(WarmupMode::Auto)
             .write_lease(true)
             .compact_every(16);
     })
@@ -78,7 +79,9 @@ LiteBucket uses zero custom mode flags and never guesses between persistent disk
 | `sync_mode(SyncMode)` | `Batched` | `Batched` (~1 ms local commits, immediate Condvar flush) or `Strict` (durable in bucket before `COMMIT` returns). Env: `LITEBUCKET_SYNC_MODE`. |
 | `write_lease(bool)` | `true` | Fenced single-writer lease in `write_lock.json`. Env: `LITEBUCKET_WRITE_LEASE`. |
 | `ram_cache_mb(usize)` | `64` | Process-wide shared L1 RAM page cache budget across all open DBs/tenants (`0` disables). Env: `LITEBUCKET_RAM_CACHE_MB`. |
-| `disk_cache_mb(usize)` | `64` (`0` RAM-first on ephemeral cloud pods) | Process-wide shared L2 NVMe CRC32C-verified page cache budget across all open DBs, auto-clamped by `statvfs` free-space headroom (`0` disables). Env: `LITEBUCKET_DISK_CACHE_MB`. |
+| `disk_cache_mb(usize)` | `0` (cloud) / `64` (VPS) | Process-wide shared L2 NVMe CRC32C-verified page cache budget across all open DBs, auto-clamped by `statvfs` free-space headroom (`0` disables). Env: `LITEBUCKET_DISK_CACHE_MB`. |
+| `warmup(WarmupMode)` | `WarmupMode::Auto` | `Auto` (parallel full-DB L1 stream when `logical_bytes <= ram_cache_mb`, else selective manifest `hot_page_ranges` warmup), `Full`, `Hotlist`, or `Off`. Env: `LITEBUCKET_WARMUP`. |
+| `hotlist(bool)` | `true` | Persist SQLite B-tree interior + hot L1 working-set `hot_page_ranges` into `manifest.json` on compaction & graceful shutdown. Env: `LITEBUCKET_HOTLIST`. |
 | `refresh_interval_ms(u64)` | `500` | Reader catch-up poll interval. Env: `LITEBUCKET_REFRESH_MS`. |
 | `compact_every(u64)` | `16` | Auto-compact LTX history into snapshot chunks every N txids (`0` disables). Env: `LITEBUCKET_COMPACT_EVERY`. |
 | `shared_pool(bool)` | `true` | Share L1/L2 caches across pooled connections in one process. |
@@ -86,6 +89,17 @@ LiteBucket uses zero custom mode flags and never guesses between persistent disk
 | `write_forwarding(bool)` | env (`LITEBUCKET_ADVERTISE_ADDR`) | Enable/disable `WriteForwardingMiddleware`. |
 | `write_forwarding_prefix(prefix)` | `LITEBUCKET_PREFIX` | Scope write forwarding to one prefix. |
 | `without_shutdown_flush()` | flush on | Disable `SIGTERM` drain / `flush_all_open_dbs` listener. |
+
+### Caching, Warmup & Sizing Tiers (`0.4.0`)
+
+LiteBucket uses one unified RAM-first model (`ram_cache_mb`, `disk_cache_mb`, `warmup`, `hotlist`):
+
+| Workload tier | Recommended config | Cold-pod behavior |
+|---|---|---|
+| **Multi-tenant SaaS** (100s–10,000s of small tenant DBs) | Defaults (`ram_cache_mb=64`, `disk_cache_mb=0`, `warmup=auto`) | 1-RTT inline chunk boot (~70–90 ms WAN), bounded shared L1 across tenants, 0 `/tmp` bloat. |
+| **Single / few DBs ≤ 500 MB** (e.g. `flex-1gb` pod) | `ram_cache_mb` ≥ DB size (`128–512`), `disk_cache_mb=0`, `warmup=auto` | Parallel HTTP/2 full-DB stream straight into L1 RAM (<1 s cold start, >99% L1 hit rate). |
+| **Large single DBs (1 GB – 10 GB+)** on ephemeral pods | `ram_cache_mb=256–1024`, `disk_cache_mb=0`, `warmup=auto` (or `hotlist`) | Selectively warms B-tree interior + hot working-set pages from `manifest.hot_page_ranges` into L1 RAM (never self-evicts); cold tail uses gapped coalesced readahead. |
+| **Persistent VPS / NVMe or heavy multi-writer OLTP** | `litebucket replicate /data -- ./your-app` (VPS) or Postgres (multi-writer OLTP) | Full local NVMe speed + 1 s WAL replication + 7d PITR; choose Postgres when concurrent multi-node write throughput exceeds single-primary SQLite. |
 
 ---
 
@@ -139,7 +153,7 @@ LiteBucket uses zero custom mode flags and never guesses between persistent disk
 ### URL Format Note (`sqlx-sqlite 0.9+`)
 
 Never pass custom `?prefix=` query parameters in `sqlite://` URLs (`sqlx-sqlite 0.9` rejects unknown query parameters). Always use `database_url`, `database_url_strict`, `tenanted_database_url`, or `t.litebucket()`, which emit RFC 3986 matrix parameters inside the path:
-`sqlite://tenants/acme/main;prefix=tenants/acme/main;sync=batched;write_lease=1;tenant_key_id=acme?mode=rwc&vfs=litebucket`.
+`sqlite://tenants/acme/main;prefix=tenants/acme/main;tenant_key_id=acme?mode=rwc&vfs=litebucket`.
 
 ### Migrating Many Tenant Databases on S3 / R2
 

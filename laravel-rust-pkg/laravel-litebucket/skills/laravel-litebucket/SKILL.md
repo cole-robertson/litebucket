@@ -90,16 +90,19 @@ laravel::Application::configure()
     .run();
 ```
 
-### Custom builder tuning
+### Custom builder tuning (`0.4.0` unified RAM-first API)
 ```rust
 use laravel_litebucket::prelude::*;
 
 laravel::Application::configure()
     .with_litebucket_using(|b| {
         b.sync_mode(SyncMode::Batched)
-            .disk_cache_mb(64)
+            .ram_cache_mb(128)
+            .disk_cache_mb(0)
+            .warmup(WarmupMode::Auto)
+            .hotlist(true)
             .write_lease(true)
-            .compact_every(32);
+            .compact_every(16);
     })
     .with_routing(...)
     .run();
