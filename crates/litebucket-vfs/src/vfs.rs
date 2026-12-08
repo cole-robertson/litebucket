@@ -5997,6 +5997,20 @@ fn page1_change_counter(page1: &[u8]) -> Option<u32> {
     }
 }
 
+/// Extract SQLite's validated in-header database size in pages from Page 1 (bytes `28..32`).
+/// Per SQLite file format spec §1.3.4, this field is valid iff it is non-zero AND the 4-byte
+/// File Change Counter (bytes `24..28`) equals the 4-byte version-valid-for number (bytes `92..96`).
+/// Allows `VACUUM` shrinks to commit their final `commit_pages` atomically inside `xSync`
+/// (one single LTX frame instead of a half-truncated `xSync` followed by a 0-page `xTruncate`).
+#[inline]
+fn page1_validated_db_size(page1: &[u8]) -> Option<u32> {
+    if page1.len() < 96 || page1[24..28] != page1[92..96] {
+        return None;
+    }
+    let db_size = u32::from_be_bytes([page1[28], page1[29], page1[30], page1[31]]);
+    (db_size > 0).then_some(db_size)
+}
+
 /// Lock-free `xSync` commit: holds `inner.lock()` only for sub-millisecond in-memory encoding
 /// and index updates, releasing the mutex across the blocking S3 `PUT If-None-Match: *` so
 /// concurrent readers in the same process continue reading L1/L2 pages at sub-millisecond speed!
@@ -6052,7 +6066,9 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
     // A stale SQLite `PCache` writing on top of a newer remote commit produces `new_cc <= prev_cc`
     // (or writes without ever reading Page 1 at `current_txid`). Hard-fence BEFORE uploading a
     // single byte to S3/R2!
-    let new_page1_cc = g.dirty_pages.get(1).and_then(|p1| page1_change_counter(&p1));
+    let page1_dirty = g.dirty_pages.get(1);
+    let new_page1_cc = page1_dirty.as_deref().and_then(page1_change_counter);
+    let new_page1_db_size = page1_dirty.as_deref().and_then(page1_validated_db_size);
     if g.commit_pages > 0
         && !g.mutant_hooks.skip_cache_invalidation
         && let Some(new_cc) = new_page1_cc
@@ -6089,6 +6105,19 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
             g.lease_etag = None;
             return Err(VfsError::Fenced);
         }
+    }
+
+    // Atomic 1-commit `VACUUM` / `auto_vacuum` shrink:
+    // SQLite writes Page 1 with the exact shrunk `db_size` (bytes 28..32, validated by
+    // `version_valid_for` at bytes 92..96) BEFORE `xSync`, and only calls `xTruncate` AFTER `xSync`.
+    // Adopting `hdr_db_size` right inside `xSync` publishes the shrunk `commit_pages` atomically
+    // in ONE single LTX frame instead of leaving a half-truncated intermediate txid in S3/R2!
+    if g.pending_truncate_pages.is_none()
+        && let Some(hdr_db_size) = new_page1_db_size
+        && hdr_db_size < g.effective_pages_for(true)
+        && g.dirty_pages.max_pgno().unwrap_or(0) <= hdr_db_size
+    {
+        g.pending_truncate_pages = Some(hdr_db_size);
     }
 
     // Huge transaction path (e.g. bulk load, CREATE INDEX on multi-GB table, or VACUUM):
@@ -6329,12 +6358,22 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         g.last_write_at = Some(Instant::now());
         g.last_activity_at = Instant::now();
         let should_flush = schema_changed
+            || new_commit_pages < g.commit_pages
             || is_draining()
             || (g.flush_max_pages > 0 && g.staged_pages.len() >= g.flush_max_pages);
         let bg_flush_enabled = g.flush_interval_ms > 0;
         drop(g);
         if should_flush {
-            let _ = flush_staged_unlocked(inner)?;
+            if let Err(e) = flush_staged_unlocked(inner) {
+                // Suppress SQLite's rollback `pager_playback` writes after a failed synchronous
+                // Batched flush so rollback pages can never overwrite `staged_pages` or hit
+                // `SQLITE_READONLY` mid-rollback!
+                let mut g = inner.lock();
+                g.dirty_pages.clear();
+                g.pending_truncate_pages = None;
+                g.failed_sync_in_txn = true;
+                return Err(e);
+            }
         } else if bg_flush_enabled {
             // Wake shared global background flusher immediately at t=0ms (zero per-DB OS threads!).
             enqueue_global_flush(inner);
@@ -6547,6 +6586,7 @@ fn flush_staged_unlocked_impl(
                     g.fenced = true;
                     g.fenced_events += 1;
                     g.pager_reset_gen = g.pager_reset_gen.wrapping_add(1);
+                    g.last_committed_change_counter = None;
                     g.lease_held_until = None;
                     g.lease_etag = None;
                     g.pending_ambiguous_flush = None;
@@ -6596,6 +6636,7 @@ fn flush_staged_unlocked_impl(
                             g.fenced = true;
                             g.fenced_events += 1;
                             g.pager_reset_gen = g.pager_reset_gen.wrapping_add(1);
+                            g.last_committed_change_counter = None;
                             g.lease_held_until = None;
                             g.lease_etag = None;
                         }
@@ -6650,6 +6691,7 @@ fn flush_staged_unlocked_impl(
                     g.fenced = true;
                     g.fenced_events += 1;
                     g.pager_reset_gen = g.pager_reset_gen.wrapping_add(1);
+                    g.last_committed_change_counter = None;
                     g.lease_held_until = None;
                     g.lease_etag = None;
                     return Err(VfsError::Fenced);
@@ -6758,9 +6800,14 @@ fn flush_staged_unlocked_impl(
                     hdr.is_encrypted(),
                     hdr.is_snapshot(),
                 );
-                if !g.staged_pages.contains_key(&pgno) {
-                    g.cache.insert_main(pgno, page_bytes);
-                }
+                // CRITICAL L1 CACHE INVARIANT: `g.cache` MUST ALWAYS reflect the committed state
+                // at `g.current_txid` (`page_index`), NEVER lagging behind even if a newer local
+                // commit is currently buffered in `g.staged_pages`! (`try_copy_page_cached` always
+                // checks `staged_pages` BEFORE `g.cache`, so newer staged writes stay visible;
+                // skipping this update left stale pre-flush `v0` pages in `g.cache` whenever a
+                // later `staged_pages` flush got 412-fenced and cleared, splitting table vs index
+                // pages!)
+                g.cache.insert_main(pgno, page_bytes);
             }
             drop(l2_guard);
             g.page_index.retain_up_to(new_commit_pages);
@@ -6799,6 +6846,7 @@ fn flush_staged_unlocked_impl(
             g.fenced = true;
             g.fenced_events += 1;
             g.pager_reset_gen = g.pager_reset_gen.wrapping_add(1);
+            g.last_committed_change_counter = None;
             g.lease_held_until = None;
             g.lease_etag = None;
             g.pending_ambiguous_flush = None;
@@ -7437,9 +7485,11 @@ fn poll_write_lease_unlocked(arc: &Arc<Mutex<DbInner>>) -> bool {
     if let Some(ref target) = rec.yield_to
         && target != &node_id {
             // Another container requested write handoff!
-            // 1. Mark `yielding = true` (guarded by RAII drop) and revoke local lease deadline
-            //    so `ensure_write_lease_unlocked` immediately returns SQLITE_BUSY and can NEVER
-            //    re-claim `write_lock.json` or commit new `staged_pages` mid-handoff!
+            // 1. Mark `yielding = true` (guarded by RAII drop) so NEW writers immediately return
+            //    `SQLITE_BUSY` and cannot start new transactions or re-claim `write_lock.json`
+            //    mid-handoff, while keeping `lease_held_until` intact briefly so any ALREADY-ACTIVE
+            //    `RESERVED` writer finishes its `RESERVED -> EXCLUSIVE` commit in milliseconds
+            //    instead of livelocking!
             struct YieldingGuard(Arc<Mutex<DbInner>>);
             impl Drop for YieldingGuard {
                 fn drop(&mut self) {
@@ -7449,24 +7499,30 @@ fn poll_write_lease_unlocked(arc: &Arc<Mutex<DbInner>>) -> bool {
             {
                 let mut g = arc.lock();
                 g.yielding = true;
-                g.lease_held_until = None;
             }
             let _yield_guard = YieldingGuard(Arc::clone(arc));
             // 2. Wait briefly for any active in-flight SQLite commit to finish.
             for _ in 0..80 {
-                if arc.lock().writer_owner.is_none() {
+                let mut g = arc.lock();
+                if g.writer_owner.is_none() {
+                    // Atomically revoke local lease under the mutex now that no writer is active!
+                    g.lease_held_until = None;
                     break;
                 }
+                drop(g);
                 std::thread::sleep(Duration::from_millis(10));
             }
-            if arc.lock().writer_owner.is_some() {
-                // Active SQLite write transaction is still open — NEVER hand off `write_lock.json`
-                // while a local writer holds `RESERVED`/`EXCLUSIVE`; retry on next poll tick!
+            {
                 let mut g = arc.lock();
-                if g.lease_held_until.is_none() {
-                    g.lease_held_until = prev_held_until;
+                if g.writer_owner.is_some() {
+                    // Active SQLite write transaction is still open — NEVER hand off `write_lock.json`
+                    // while a local writer holds `RESERVED`/`EXCLUSIVE`; retry on next poll tick!
+                    if g.lease_held_until.is_none() {
+                        g.lease_held_until = prev_held_until;
+                    }
+                    return false;
                 }
-                return false;
+                g.lease_held_until = None;
             }
             // 3. Unconditionally drain ALL staged AND in-flight `flushing_pages` commits so
             //    the target container gets 100% of our writes before handoff!
@@ -7634,15 +7690,28 @@ fn ensure_write_lease_unlocked(
     shared_reset_gen: u64,
     last_seen_reset_gen: u64,
 ) -> Result<(), c_int> {
-    let (s3, lock_key, node_id, advertise_addr, ttl_ms) = {
+    let held_reserved_before = prev_lock >= ffi::SQLITE_LOCK_RESERVED;
+    let release_tentative_writer = |g: &mut DbInner| {
+        // NEVER clear `writer_owner` if SQLite ALREADY held `RESERVED`/`PENDING` before this call:
+        // SQLite retains that lock across `SQLITE_BUSY` retries and releases it via `main_unlock`.
+        if !held_reserved_before && g.writer_owner == Some(file_id) {
+            g.writer_owner = None;
+            g.writer_lock_level = ffi::SQLITE_LOCK_NONE;
+            g.writer_base_commits = None;
+            g.writer_base_reset_gen = None;
+        }
+    };
+    let (s3, lock_key, node_id, advertise_addr, ttl_ms, ltx_prefix, start_after, base_txid, manifest_key, last_manifest_etag, pin_txid) = {
         let mut g = inner.lock();
         if let Some(owner) = g.writer_owner
             && owner != file_id {
                 return Err(ffi::SQLITE_BUSY);
             }
-        // Cooperative lease yield in progress: fail fast with SQLITE_BUSY so SQLite's
-        // busy_timeout retries cleanly AFTER handoff instead of re-claiming mid-drain!
-        if g.yielding {
+        let already_writer = held_reserved_before && g.writer_owner == Some(file_id);
+        // Cooperative lease yield in progress: fail fast with SQLITE_BUSY for NEW writers so
+        // SQLite's busy_timeout retries cleanly AFTER handoff, while allowing an ALREADY-ACTIVE
+        // `RESERVED` writer to finish its `RESERVED -> EXCLUSIVE` upgrade in <5 ms!
+        if g.yielding && !already_writer {
             return Err(ffi::SQLITE_BUSY);
         }
         // CRITICAL SNAPSHOT & PCACHE SAFETY:
@@ -7659,23 +7728,13 @@ fn ensure_write_lease_unlocked(
                 || g.pending_refresh.is_some()))
             || last_seen_reset_gen != g.pager_reset_gen;
         if snapshot_stale {
-            if g.writer_owner == Some(file_id) {
-                g.writer_owner = None;
-                g.writer_lock_level = ffi::SQLITE_LOCK_NONE;
-                g.writer_base_commits = None;
-                g.writer_base_reset_gen = None;
-            }
+            release_tentative_writer(&mut g);
             return Err(ffi::SQLITE_BUSY);
         }
         if !g.write_lease_enabled || g.pin_txid.is_some() {
             if g.fenced && g.pin_txid.is_none() {
                 // Force fenced non-lease writer to drop SHARED and catch up before writing.
-                if g.writer_owner == Some(file_id) {
-                    g.writer_owner = None;
-                    g.writer_lock_level = ffi::SQLITE_LOCK_NONE;
-                    g.writer_base_commits = None;
-                    g.writer_base_reset_gen = None;
-                }
+                release_tentative_writer(&mut g);
                 return Err(ffi::SQLITE_BUSY);
             }
             g.writer_owner = Some(file_id);
@@ -7694,29 +7753,101 @@ fn ensure_write_lease_unlocked(
             g.writer_base_reset_gen = Some(g.pager_reset_gen);
             return Ok(());
         }
+        // If this connection ALREADY held `RESERVED` and the lease expired while yielding,
+        // return `SQLITE_BUSY` without clearing `writer_owner` so SQLite unlocks cleanly.
+        if g.yielding {
+            return Err(ffi::SQLITE_BUSY);
+        }
         // Reserve local writer slot while acquiring remote lease lock-free.
         g.writer_owner = Some(file_id);
         g.writer_lock_level = g.writer_lock_level.max(ffi::SQLITE_LOCK_RESERVED);
+        let sa = if g.current_txid > 0 {
+            Some(g.ltx_key(g.current_txid))
+        } else {
+            None
+        };
         (
             Arc::clone(&g.s3),
             g.write_lock_key(),
             g.node_id.clone(),
             g.advertise_addr.clone(),
             g.write_lease_ttl_ms,
+            g.ltx_prefix(),
+            sa,
+            g.current_txid,
+            g.manifest_key(),
+            g.last_manifest_etag.clone(),
+            g.pin_txid,
         )
     };
 
     let req_started = Instant::now();
     match try_claim_or_request_yield(&s3, &lock_key, &node_id, advertise_addr.as_deref(), ttl_ms) {
         LeaseClaim::Claimed { etag, epoch } => {
+            if held_reserved_before {
+                // This connection ALREADY holds `RESERVED` and has likely already read B-tree data
+                // pages (`self_read_data == true`), so we MUST NOT mutate `page_index`/`cache`
+                // underneath it. Probe S3 read-only off-lock: if ZERO newer commits exist, we can
+                // safely renew `lease_held_until` and proceed immediately; if S3 advanced, abort
+                // immediately with `SQLITE_BUSY_SNAPSHOT` so SQLite unlocks and retries fresh!
+                let remote_unchanged = match s3.list_prefix_after(&ltx_prefix, start_after.as_deref())
+                {
+                    Ok(objs) => {
+                        let any_newer_ltx = objs.iter().any(|o| {
+                            parse_txid_from_key(&o.key).is_some_and(|t| t > base_txid)
+                        });
+                        if any_newer_ltx {
+                            false
+                        } else if pin_txid.is_none() {
+                            let m_res = if let Some(ref et) = last_manifest_etag {
+                                s3.get_object_if_none_match(&manifest_key, et)
+                            } else {
+                                s3.get_object(&manifest_key).map(Some)
+                            };
+                            match m_res {
+                                Ok(None) | Err(S3Error::NotFound(_)) => true,
+                                Ok(Some(obj)) => serde_json::from_slice::<SnapshotManifest>(&obj.body)
+                                    .map(|m| m.snapshot_txid <= base_txid)
+                                    .unwrap_or(false),
+                                Err(_) => false,
+                            }
+                        } else {
+                            true
+                        }
+                    }
+                    Err(_) => false,
+                };
+                let mut g = inner.lock();
+                if g.yielding
+                    || !remote_unchanged
+                    || g.pending_refresh.is_some()
+                    || g.commits != shared_commits
+                    || g.pager_reset_gen != shared_reset_gen
+                    || last_seen_reset_gen != g.pager_reset_gen
+                {
+                    return Err(ffi::SQLITE_BUSY);
+                }
+                let safety_ms = ((ttl_ms * 3) / 4).min(ttl_ms - 800).max(400) as u64;
+                let candidate = req_started + Duration::from_millis(safety_ms);
+                if candidate <= Instant::now() {
+                    g.lease_held_until = None;
+                    g.lease_etag = None;
+                    return Err(ffi::SQLITE_BUSY);
+                }
+                g.lease_held_until = Some(candidate);
+                g.lease_etag = Some(etag);
+                g.lease_epoch = epoch;
+                g.known_owner_id = Some(g.node_id.clone());
+                g.known_owner_addr = g.advertise_addr.clone();
+                g.fenced = false;
+                g.last_write_at = Some(Instant::now());
+                g.writer_base_commits = Some(g.commits);
+                g.writer_base_reset_gen = Some(g.pager_reset_gen);
+                return Ok(());
+            }
             let mut g = inner.lock();
             if g.yielding {
-                if g.writer_owner == Some(file_id) {
-                    g.writer_owner = None;
-                    g.writer_lock_level = ffi::SQLITE_LOCK_NONE;
-                    g.writer_base_commits = None;
-                    g.writer_base_reset_gen = None;
-                }
+                release_tentative_writer(&mut g);
                 return Err(ffi::SQLITE_BUSY);
             }
             // Never tear OTHER active SHARED readers in the same pool (or a DEFERRED transaction
@@ -7724,12 +7855,7 @@ fn ensure_write_lease_unlocked(
             let other_readers = g.shared_readers.iter().any(|&id| id != file_id);
             let self_read_data = g.readers_with_data_reads.contains(&file_id);
             if other_readers || self_read_data {
-                if g.writer_owner == Some(file_id) {
-                    g.writer_owner = None;
-                    g.writer_lock_level = ffi::SQLITE_LOCK_NONE;
-                    g.writer_base_commits = None;
-                    g.writer_base_reset_gen = None;
-                }
+                release_tentative_writer(&mut g);
                 return Err(ffi::SQLITE_BUSY);
             }
             // Apply ALL variants of any already-fetched pending refresh (including `NeedsReload`)
@@ -7744,12 +7870,7 @@ fn ensure_write_lease_unlocked(
                     let _ = g.apply_preloaded_snapshot(*snap);
                 }
                 Some(PendingRemoteRefresh::NeedsReload) if g.load_initial_index().is_err() => {
-                    if g.writer_owner == Some(file_id) {
-                        g.writer_owner = None;
-                        g.writer_lock_level = ffi::SQLITE_LOCK_NONE;
-                        g.writer_base_commits = None;
-                        g.writer_base_reset_gen = None;
-                    }
+                    release_tentative_writer(&mut g);
                     return Err(ffi::SQLITE_BUSY);
                 }
                 Some(PendingRemoteRefresh::NeedsReload) | None => {}
@@ -7757,12 +7878,7 @@ fn ensure_write_lease_unlocked(
             let catch_up_applied = match g.catch_up_inner_opts(true) {
                 Ok(n) => n,
                 Err(_) => {
-                    if g.writer_owner == Some(file_id) {
-                        g.writer_owner = None;
-                        g.writer_lock_level = ffi::SQLITE_LOCK_NONE;
-                        g.writer_base_commits = None;
-                        g.writer_base_reset_gen = None;
-                    }
+                    release_tentative_writer(&mut g);
                     return Err(ffi::SQLITE_BUSY);
                 }
             };
@@ -7783,12 +7899,7 @@ fn ensure_write_lease_unlocked(
             let candidate = req_started + Duration::from_millis(safety_ms);
             if candidate <= Instant::now() {
                 // Claim + catch-up took longer than our lease safety margin; force a clean retry!
-                if g.writer_owner == Some(file_id) {
-                    g.writer_owner = None;
-                    g.writer_lock_level = ffi::SQLITE_LOCK_NONE;
-                    g.writer_base_commits = None;
-                    g.writer_base_reset_gen = None;
-                }
+                release_tentative_writer(&mut g);
                 g.lease_held_until = None;
                 g.lease_etag = None;
                 return Err(ffi::SQLITE_BUSY);
@@ -7812,12 +7923,7 @@ fn ensure_write_lease_unlocked(
                         || g.commits != shared_commits))
                 || last_seen_reset_gen != g.pager_reset_gen;
             if state_changed {
-                if g.writer_owner == Some(file_id) {
-                    g.writer_owner = None;
-                    g.writer_lock_level = ffi::SQLITE_LOCK_NONE;
-                    g.writer_base_commits = None;
-                    g.writer_base_reset_gen = None;
-                }
+                release_tentative_writer(&mut g);
                 return Err(ffi::SQLITE_BUSY);
             }
             g.writer_base_commits = Some(g.commits);
@@ -7833,22 +7939,12 @@ fn ensure_write_lease_unlocked(
                 g.known_owner_id = owner_id;
                 g.known_owner_addr = owner_addr;
             }
-            if g.writer_owner == Some(file_id) {
-                g.writer_owner = None;
-                g.writer_lock_level = ffi::SQLITE_LOCK_NONE;
-                g.writer_base_commits = None;
-                g.writer_base_reset_gen = None;
-            }
+            release_tentative_writer(&mut g);
             Err(ffi::SQLITE_BUSY)
         }
         LeaseClaim::Error => {
             let mut g = inner.lock();
-            if g.writer_owner == Some(file_id) {
-                g.writer_owner = None;
-                g.writer_lock_level = ffi::SQLITE_LOCK_NONE;
-                g.writer_base_commits = None;
-                g.writer_base_reset_gen = None;
-            }
+            release_tentative_writer(&mut g);
             Err(ffi::SQLITE_BUSY)
         }
     }
@@ -16469,5 +16565,768 @@ mod tests {
             vec!["ok".to_string()],
             "DB corrupted after 3-process concurrent stress + compaction: {checks:?}"
         );
+    }
+
+    /// Repro stress test for concurrent `DROP TABLE; VACUUM; CREATE TABLE` (shrinking
+    /// `commit_pages` via `xSync` + `xTruncate`) overlapping with a multi-connection `serve`
+    /// process executing `INSERT OR REPLACE / UPDATE` on `sessions` with a secondary index
+    /// (`sessions_last_activity_index`).
+    #[test]
+    fn concurrent_vacuum_and_sessions_index_writes_never_corrupt() {
+        let store = Arc::new(MemStore::default());
+        let prefix = "vacuum-sessions-stress";
+
+        // Seed schema matching rebulk-data's control/main (`sessions` + `sessions_last_activity_index`
+        // + a large drop/recreate table so VACUUM shrinks `commit_pages` substantially).
+        {
+            let mut init = S3VfsOptions::new(prefix);
+            init.sync_mode = SyncMode::Strict;
+            init.write_lease = true;
+            init.write_lease_ttl_ms = 1_200;
+            init.compact_every_txids = 8;
+            init.refresh_interval_ms = 5;
+            let db = S3SqliteDb::open_with_store(store.clone(), init).unwrap();
+            db.conn()
+                .execute_batch(
+                    "CREATE TABLE sessions (
+                         id TEXT PRIMARY KEY,
+                         user_id INTEGER,
+                         ip_address TEXT,
+                         user_agent TEXT,
+                         payload TEXT NOT NULL,
+                         last_activity INTEGER NOT NULL
+                     );
+                     CREATE INDEX sessions_user_id_index ON sessions(user_id);
+                     CREATE INDEX sessions_last_activity_index ON sessions(last_activity);
+                     CREATE TABLE bloat (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL);",
+                )
+                .unwrap();
+            let tx = db.conn().unchecked_transaction().unwrap();
+            let pad = "B".repeat(3200);
+            for i in 1..=100i64 {
+                tx.execute("INSERT INTO bloat (body) VALUES (?1)", [format!("{pad}-{i}")])
+                    .unwrap();
+            }
+            for i in 1..=15i64 {
+                tx.execute(
+                    "INSERT INTO sessions (id, user_id, ip_address, user_agent, payload, last_activity)
+                     VALUES (?1, ?2, '127.0.0.1', 'ua', ?3, ?4)",
+                    rusqlite::params![format!("seed-{i}"), i, "p".repeat(400), 1000 + i],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+            release_write_lease_unlocked(&db.state.inner);
+        }
+
+        // Open Process B (`serve`) with TWO pooled connections sharing one `DbInner` (like sqlx!)
+        let mut serve_opts = S3VfsOptions::new(prefix);
+        serve_opts.sync_mode = SyncMode::Strict;
+        serve_opts.write_lease = true;
+        serve_opts.write_lease_ttl_ms = 1_200;
+        serve_opts.compact_every_txids = 8;
+        serve_opts.refresh_interval_ms = 5;
+        serve_opts.disk_cache_bytes = 0;
+        let serve_db = S3SqliteDb::open_with_store(store.clone(), serve_opts).unwrap();
+        let serve_reg = format!("s3ltx-vac-serve-{}", uuid::Uuid::new_v4());
+        registry()
+            .write()
+            .insert(serve_reg.clone(), serve_db.state.clone());
+        let serve_conn2 = Connection::open_with_flags_and_vfs(
+            &serve_reg,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+            VFS_NAME,
+        )
+        .unwrap();
+        serve_conn2
+            .execute_batch("PRAGMA busy_timeout = 15000; PRAGMA synchronous = FULL;")
+            .unwrap();
+
+        fn exec_retry(
+            conn: &Connection,
+            mut f: impl FnMut(&Connection) -> rusqlite::Result<()>,
+        ) -> bool {
+            for _ in 0..80 {
+                match f(conn) {
+                    Ok(()) => return true,
+                    Err(rusqlite::Error::SqliteFailure(err, _))
+                        if err.code == rusqlite::ErrorCode::DatabaseBusy
+                            || err.code == rusqlite::ErrorCode::DatabaseLocked
+                            || err.code == rusqlite::ErrorCode::SchemaChanged =>
+                    {
+                        std::thread::sleep(Duration::from_millis(4));
+                    }
+                    Err(e) => panic!("unexpected SQLite error: {e}"),
+                }
+            }
+            false
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_b1 = Arc::clone(&stop);
+        let stop_b2 = Arc::clone(&stop);
+        let logins_ok = Arc::new(AtomicUsize::new(0));
+        let logins_1 = Arc::clone(&logins_ok);
+        let logins_2 = Arc::clone(&logins_ok);
+
+        std::thread::scope(|s| {
+            // Serve connection 1: POST /login (INSERT OR REPLACE + UPDATE sessions)
+            let serve_state = serve_db.state.clone();
+            s.spawn(move || {
+                let mut i = 0i64;
+                while !stop_b1.load(Ordering::Relaxed) {
+                    i += 1;
+                    let sid = format!("login-{}", i % 25);
+                    let ok = exec_retry(serve_db.conn(), |c| {
+                        c.execute(
+                            "INSERT OR REPLACE INTO sessions (id, user_id, ip_address, user_agent, payload, last_activity)
+                             VALUES (?1, ?2, '10.0.0.1', 'chrome', ?3, ?4)",
+                            rusqlite::params![&sid, i % 7, format!("sess-payload-{i}"), 2000 + i],
+                        )?;
+                        Ok(())
+                    });
+                    if ok {
+                        logins_1.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let _ = poll_write_lease_unlocked(&serve_state.inner);
+                }
+                release_write_lease_unlocked(&serve_state.inner);
+            });
+
+            // Serve connection 2 (same process pool!): concurrent reads + session updates
+            s.spawn(move || {
+                let mut i = 0i64;
+                while !stop_b2.load(Ordering::Relaxed) {
+                    i += 1;
+                    let _ = serve_conn2.query_row(
+                        "SELECT COUNT(*) FROM sessions WHERE last_activity > 0",
+                        [],
+                        |r| r.get::<_, i64>(0),
+                    );
+                    let ok = exec_retry(&serve_conn2, |c| {
+                        c.execute(
+                            "UPDATE sessions SET last_activity = ?1, payload = ?2 WHERE id = ?3",
+                            rusqlite::params![5000 + i, format!("upd-{i}"), format!("seed-{}", (i % 15) + 1)],
+                        )?;
+                        Ok(())
+                    });
+                    if ok {
+                        logins_2.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+
+            // Process A (ephemeral command containers): repeatedly DROP TABLE bloat; VACUUM; CREATE TABLE bloat + re-seed!
+            for round in 0..6usize {
+                let mut cmd_opts = S3VfsOptions::new(prefix);
+                cmd_opts.sync_mode = SyncMode::Strict;
+                cmd_opts.write_lease = true;
+                cmd_opts.write_lease_ttl_ms = 1_200;
+                cmd_opts.compact_every_txids = 8;
+                cmd_opts.refresh_interval_ms = 5;
+                cmd_opts.disk_cache_bytes = 0;
+                let cmd_db = S3SqliteDb::open_with_store(store.clone(), cmd_opts).unwrap();
+
+                assert!(
+                    exec_retry(cmd_db.conn(), |c| {
+                        c.execute_batch("DROP TABLE IF EXISTS bloat;")
+                    }),
+                    "round {round}: DROP TABLE must succeed"
+                );
+                assert!(
+                    exec_retry(cmd_db.conn(), |c| c.execute_batch("VACUUM;")),
+                    "round {round}: VACUUM must succeed"
+                );
+                assert!(
+                    exec_retry(cmd_db.conn(), |c| {
+                        c.execute_batch(
+                            "CREATE TABLE bloat (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL);",
+                        )
+                    }),
+                    "round {round}: CREATE TABLE must succeed"
+                );
+                assert!(
+                    exec_retry(cmd_db.conn(), |c| {
+                        let tx = c.unchecked_transaction()?;
+                        let pad = "B".repeat(3200);
+                        for j in 1..=40i64 {
+                            tx.execute(
+                                "INSERT INTO bloat (body) VALUES (?1)",
+                                [format!("{pad}-{round}-{j}")],
+                            )?;
+                        }
+                        tx.commit()
+                    }),
+                    "round {round}: re-seed bloat must succeed"
+                );
+                let _ = poll_write_lease_unlocked(&cmd_db.state.inner);
+                drop(cmd_db); // Releases lease cleanly like ephemeral container exit!
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+
+        registry().write().remove(&serve_reg);
+        assert!(
+            logins_ok.load(Ordering::Relaxed) >= 5,
+            "serve process must have completed session writes during VACUUM rounds"
+        );
+
+        let mut v_opts = S3VfsOptions::new(prefix);
+        v_opts.warmup_mode = WarmupMode::Off;
+        let verifier = S3SqliteDb::open_with_store(store.clone(), v_opts).unwrap();
+        let checks: Vec<String> = verifier
+            .conn()
+            .prepare("PRAGMA integrity_check")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(
+            checks,
+            vec!["ok".to_string()],
+            "DB corrupted during concurrent VACUUM + sessions index writes: {checks:?}"
+        );
+    }
+
+    /// Repro stress test matching exact `rebulk-data` production settings (`SyncMode::Batched`,
+    /// `write_lease = true`, `disk_cache_bytes = 4MB`, `compact_every = 8`, `async_compact = true`,
+    /// `refresh_interval_ms = 20`, `flush_interval_ms = 15`, `put_delay_ms = 3`) while an ephemeral
+    /// command runs `DROP TABLE; VACUUM; BEGIN; CREATE TABLE; COMMIT; flush` against a live
+    /// multi-connection `serve` process continuously writing `sessions`
+    /// (`sessions_last_activity_index`)!
+    #[test]
+    fn batched_concurrent_vacuum_and_sessions_index_writes_never_corrupt() {
+        let store = Arc::new(MemStore::default());
+        store.put_delay_ms.store(3, Ordering::Relaxed);
+        let prefix = "batched-vacuum-sessions";
+        let l2_dir_serve =
+            std::env::temp_dir().join(format!("s3ltx-bvac-serve-{}", uuid::Uuid::new_v4()));
+        let l2_dir_cmd =
+            std::env::temp_dir().join(format!("s3ltx-bvac-cmd-{}", uuid::Uuid::new_v4()));
+
+        // Seed schema matching rebulk-data `control/main`
+        {
+            let mut init = S3VfsOptions::new(prefix);
+            init.sync_mode = SyncMode::Batched;
+            init.write_lease = true;
+            init.write_lease_ttl_ms = 1_200;
+            init.compact_every_txids = 8;
+            init.async_compact = true;
+            init.auto_refresh_on_lock = true;
+            init.refresh_interval_ms = 20;
+            init.flush_interval_ms = 15;
+            init.flush_max_pages = 64;
+            let db = S3SqliteDb::open_with_store(store.clone(), init).unwrap();
+            db.conn()
+                .execute_batch(
+                    "CREATE TABLE sessions (
+                         id VARCHAR(255) PRIMARY KEY,
+                         user_id INTEGER,
+                         ip_address VARCHAR(45),
+                         user_agent TEXT,
+                         payload TEXT NOT NULL,
+                         last_activity DATETIME NOT NULL
+                     );
+                     CREATE INDEX sessions_user_id_index ON sessions(user_id);
+                     CREATE INDEX sessions_last_activity_index ON sessions(last_activity);
+                     CREATE TABLE jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, queue TEXT, payload TEXT);
+                     CREATE TABLE pipeline_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL);",
+                )
+                .unwrap();
+            let tx = db.conn().unchecked_transaction().unwrap();
+            let pad = "B".repeat(3200);
+            for i in 1..=120i64 {
+                tx.execute(
+                    "INSERT INTO pipeline_runs (body) VALUES (?1)",
+                    [format!("{pad}-{i}")],
+                )
+                .unwrap();
+            }
+            for i in 1..=20i64 {
+                tx.execute(
+                    "INSERT INTO sessions (id, user_id, ip_address, user_agent, payload, last_activity)
+                     VALUES (?1, ?2, '127.0.0.1', 'ua', ?3, ?4)",
+                    rusqlite::params![format!("seed-{i}"), i, "p".repeat(400), 1700000000 + i],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+            db.flush().unwrap();
+            release_write_lease_unlocked(&db.state.inner);
+        }
+
+        // Open Process B (`serve`) with TWO pooled connections sharing one `DbInner`
+        let mut serve_opts = S3VfsOptions::new(prefix);
+        serve_opts.sync_mode = SyncMode::Batched;
+        serve_opts.write_lease = true;
+        serve_opts.write_lease_ttl_ms = 1_200;
+        serve_opts.compact_every_txids = 8;
+        serve_opts.async_compact = true;
+        serve_opts.auto_refresh_on_lock = true;
+        serve_opts.refresh_interval_ms = 20;
+        serve_opts.flush_interval_ms = 15;
+        serve_opts.flush_max_pages = 64;
+        serve_opts.disk_cache_dir = Some(l2_dir_serve.clone());
+        serve_opts.disk_cache_bytes = 4 * 1024 * 1024;
+        let serve_db = S3SqliteDb::open_with_store(store.clone(), serve_opts).unwrap();
+        let serve_reg = format!("s3ltx-bvac-serve-{}", uuid::Uuid::new_v4());
+        registry()
+            .write()
+            .insert(serve_reg.clone(), serve_db.state.clone());
+        let serve_conn2 = Connection::open_with_flags_and_vfs(
+            &serve_reg,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+            VFS_NAME,
+        )
+        .unwrap();
+        serve_conn2
+            .execute_batch("PRAGMA busy_timeout = 15000; PRAGMA synchronous = FULL;")
+            .unwrap();
+
+        fn exec_retry(
+            conn: &Connection,
+            mut f: impl FnMut(&Connection) -> rusqlite::Result<()>,
+        ) -> bool {
+            for _ in 0..120 {
+                match f(conn) {
+                    Ok(()) => return true,
+                    Err(rusqlite::Error::SqliteFailure(err, _))
+                        if err.code == rusqlite::ErrorCode::DatabaseBusy
+                            || err.code == rusqlite::ErrorCode::DatabaseLocked
+                            || err.code == rusqlite::ErrorCode::SchemaChanged
+                            || err.code == rusqlite::ErrorCode::ReadOnly =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("unexpected SQLite error: {e}"),
+                }
+            }
+            false
+        }
+
+        struct StopOnDrop(Arc<AtomicBool>);
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_b1 = Arc::clone(&stop);
+        let stop_b2 = Arc::clone(&stop);
+        let logins_ok = Arc::new(AtomicUsize::new(0));
+        let logins_1 = Arc::clone(&logins_ok);
+        let logins_2 = Arc::clone(&logins_ok);
+
+        std::thread::scope(|s| {
+            let _stop_guard = StopOnDrop(Arc::clone(&stop));
+            let serve_state = serve_db.state.clone();
+            s.spawn(move || {
+                let mut i = 0i64;
+                while !stop_b1.load(Ordering::Relaxed) {
+                    i += 1;
+                    let sid = format!("login-{}", i % 30);
+                    let ok = exec_retry(serve_db.conn(), |c| {
+                        c.execute(
+                            "INSERT OR REPLACE INTO sessions (id, user_id, ip_address, user_agent, payload, last_activity)
+                             VALUES (?1, ?2, '10.0.0.1', 'chrome', ?3, ?4)",
+                            rusqlite::params![&sid, i % 7, format!("sess-payload-{i}"), 1700002000 + i],
+                        )?;
+                        Ok(())
+                    });
+                    if ok {
+                        logins_1.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let _ = poll_write_lease_unlocked(&serve_state.inner);
+                }
+                let _ = drain_all_staged_unlocked(&serve_state.inner, false);
+                release_write_lease_unlocked(&serve_state.inner);
+            });
+
+            s.spawn(move || {
+                let mut i = 0i64;
+                while !stop_b2.load(Ordering::Relaxed) {
+                    i += 1;
+                    let _ = serve_conn2.query_row(
+                        "SELECT COUNT(*) FROM sessions WHERE last_activity > 0",
+                        [],
+                        |r| r.get::<_, i64>(0),
+                    );
+                    let ok = exec_retry(&serve_conn2, |c| {
+                        c.execute(
+                            "UPDATE sessions SET last_activity = ?1, payload = ?2 WHERE id = ?3",
+                            rusqlite::params![1700005000 + i, format!("upd-{i}"), format!("seed-{}", (i % 20) + 1)],
+                        )?;
+                        Ok(())
+                    });
+                    if ok {
+                        logins_2.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+
+            // Process A (ephemeral command containers): exact `data:repair-control` sequence!
+            for round in 0..8usize {
+                let mut cmd_opts = S3VfsOptions::new(prefix);
+                cmd_opts.sync_mode = SyncMode::Batched;
+                cmd_opts.write_lease = true;
+                cmd_opts.write_lease_ttl_ms = 1_200;
+                cmd_opts.compact_every_txids = 8;
+                cmd_opts.async_compact = true;
+                cmd_opts.auto_refresh_on_lock = true;
+                cmd_opts.refresh_interval_ms = 20;
+                cmd_opts.flush_interval_ms = 15;
+                cmd_opts.flush_max_pages = 64;
+                cmd_opts.disk_cache_dir = Some(l2_dir_cmd.clone());
+                cmd_opts.disk_cache_bytes = 4 * 1024 * 1024;
+                let cmd_db = S3SqliteDb::open_with_store(store.clone(), cmd_opts).unwrap();
+
+                assert!(
+                    exec_retry(cmd_db.conn(), |c| {
+                        c.execute_batch(
+                            "DROP TABLE IF EXISTS pipeline_runs; DROP TABLE IF EXISTS jobs;",
+                        )
+                    }),
+                    "round {round}: DROP TABLE must succeed"
+                );
+                assert!(
+                    exec_retry(cmd_db.conn(), |c| c.execute_batch("VACUUM;")),
+                    "round {round}: VACUUM must succeed"
+                );
+                assert!(
+                    exec_retry(cmd_db.conn(), |c| {
+                        let tx = c.unchecked_transaction()?;
+                        tx.execute_batch(
+                            "CREATE TABLE jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, queue TEXT, payload TEXT);
+                             CREATE TABLE pipeline_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL);",
+                        )?;
+                        let pad = "B".repeat(3200);
+                        for j in 1..=50i64 {
+                            tx.execute(
+                                "INSERT INTO pipeline_runs (body) VALUES (?1)",
+                                [format!("{pad}-{round}-{j}")],
+                            )?;
+                        }
+                        tx.commit()
+                    }),
+                    "round {round}: CREATE TABLE + re-seed must succeed"
+                );
+                let _ = cmd_db.flush();
+                let chk: Vec<String> = cmd_db
+                    .conn()
+                    .prepare("PRAGMA integrity_check")
+                    .unwrap()
+                    .query_map([], |r| r.get(0))
+                    .unwrap()
+                    .map(|r| r.unwrap())
+                    .collect();
+                assert_eq!(
+                    chk,
+                    vec!["ok".to_string()],
+                    "round {round}: same-process integrity_check failed after VACUUM: {chk:?}"
+                );
+                let _ = poll_write_lease_unlocked(&cmd_db.state.inner);
+                drop(cmd_db);
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+
+        registry().write().remove(&serve_reg);
+        let _ = std::fs::remove_dir_all(&l2_dir_serve);
+        let _ = std::fs::remove_dir_all(&l2_dir_cmd);
+
+        let mut v_opts = S3VfsOptions::new(prefix);
+        v_opts.warmup_mode = WarmupMode::Off;
+        let verifier = S3SqliteDb::open_with_store(store.clone(), v_opts).unwrap();
+        let checks: Vec<String> = verifier
+            .conn()
+            .prepare("PRAGMA integrity_check")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(
+            checks,
+            vec!["ok".to_string()],
+            "DB corrupted during Batched concurrent VACUUM + sessions index writes: {checks:?}"
+        );
+    }
+
+    /// Deterministic repro for the `SyncMode::Batched` L1 cache split-page corruption bug:
+    /// 1. Process B has `(P_tbl = v0, P_idx = v0)` cached in L1.
+    /// 2. Tx 1 (`INSERT INTO sessions`) stages `(Page 1 = v1, P_tbl = v1, P_idx = v1)`.
+    /// 3. Flush #1 starts uploading Tx 1 (`txid = N`) to S3/R2 (slow PUT).
+    /// 4. While Flush #1 is in flight, Tx 2 (`UPDATE sessions SET payload = ...`, touching `P_tbl`
+    ///    but NOT `P_idx`!) stages `(Page 1 = v2, P_tbl = v2)` into `staged_pages`.
+    /// 5. Flush #1 SUCCEEDS (`txid = N`). Previously, `if !g.staged_pages.contains_key(&pgno)`
+    ///    updated `g.cache[P_idx] = v1` while LEAVING `g.cache[P_tbl] = v0` (stale)!
+    /// 6. Process A commits `txid = N+1` on an unrelated table (does NOT touch `P_tbl`), fencing
+    ///    Process B's Flush #2 with `412 PreconditionFailed` and clearing `staged_pages`.
+    /// 7. Process B catches up `txid = N+1` (still never invalidates `P_tbl`!), then runs
+    ///    `INSERT INTO sessions` -> reads stale `P_tbl = v0` + fresh `P_idx = v1` from L1 and
+    ///    commits `wrong # of entries in index sessions_last_activity_index` into S3/R2!
+    #[test]
+    fn repro_batched_inflight_flush_overlap_never_corrupts_sessions_index() {
+        let store = Arc::new(MemStore::default());
+        let prefix = "repro-batched-l1-split-index";
+
+        // 1. Seed DB with `sessions` + `sessions_last_activity_index` + unrelated `jobs` table.
+        {
+            let mut init = S3VfsOptions::new(prefix);
+            init.sync_mode = SyncMode::Strict;
+            let db = S3SqliteDb::open_with_store(store.clone(), init).unwrap();
+            db.conn()
+                .execute_batch(
+                    "CREATE TABLE sessions (
+                         id VARCHAR(255) PRIMARY KEY,
+                         user_id INTEGER,
+                         payload TEXT NOT NULL,
+                         last_activity INTEGER NOT NULL
+                     );
+                     CREATE INDEX sessions_last_activity_index ON sessions(last_activity);
+                     CREATE TABLE jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL);",
+                )
+                .unwrap();
+            db.conn()
+                .execute(
+                    "INSERT INTO sessions (id, user_id, payload, last_activity) VALUES ('s1', 1, 'v0', 100)",
+                    [],
+                )
+                .unwrap();
+        }
+
+        // 2. Open Process B (`serve`) in Batched mode (manual flush control) and prime L1 cache
+        //    with `v0` of BOTH `sessions` table page AND `sessions_last_activity_index` page!
+        let mut b_opts = S3VfsOptions::new(prefix);
+        b_opts.sync_mode = SyncMode::Batched;
+        b_opts.flush_interval_ms = 0;
+        b_opts.flush_max_pages = 512;
+        b_opts.auto_refresh_on_lock = true;
+        b_opts.refresh_interval_ms = 0;
+        let b = S3SqliteDb::open_with_store(store.clone(), b_opts).unwrap();
+        let cnt0: i64 = b
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM sessions INDEXED BY sessions_last_activity_index",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cnt0, 1);
+
+        // 3. Tx 1 on Process B: INSERT a second session (touches Page 1, P_tbl, AND P_idx!).
+        b.conn()
+            .execute(
+                "INSERT INTO sessions (id, user_id, payload, last_activity) VALUES ('s2', 2, 'v1', 200)",
+                [],
+            )
+            .unwrap();
+
+        // 4. Start Flush #1 on a background thread with a 120ms simulated R2 PUT delay so Tx 2
+        //    commits into `staged_pages` while Flush #1 is in flight!
+        store.put_delay_ms.store(120, Ordering::Relaxed);
+        let b_inner = Arc::clone(&b.state.inner);
+        let flush1 = std::thread::spawn(move || flush_staged_unlocked(&b_inner));
+
+        // Wait until Flush #1 has moved Tx 1 into `flushing_pages` and dropped the mutex.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while b.state.inner.lock().flushing_pages.is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            !b.state.inner.lock().flushing_pages.is_empty(),
+            "Flush #1 must be in flight"
+        );
+
+        // 5. While Flush #1 is in flight, Tx 2 on Process B updates ONLY `payload` (touches Page 1
+        //    and `P_tbl`, NOT `sessions_last_activity_index` page `P_idx`!).
+        b.conn()
+            .execute("UPDATE sessions SET payload = 'v2' WHERE id = 's1'", [])
+            .unwrap();
+
+        // Wait for Flush #1 to succeed (`txid = N`).
+        assert!(flush1.join().unwrap().unwrap(), "Flush #1 must succeed");
+        store.put_delay_ms.store(0, Ordering::Relaxed);
+
+        // 6. Process A commits an unrelated table (`jobs`) at `txid = N+1` (does NOT touch `sessions`!).
+        {
+            let mut a_opts = S3VfsOptions::new(prefix);
+            a_opts.sync_mode = SyncMode::Strict;
+            let a = S3SqliteDb::open_with_store(store.clone(), a_opts).unwrap();
+            a.conn()
+                .execute("INSERT INTO jobs (body) VALUES ('job-1')", [])
+                .unwrap();
+        }
+
+        // 7. Process B's Flush #2 (uploading Tx 2) gets fenced by S3 412 and clears `staged_pages`!
+        let f2 = b.flush();
+        assert!(
+            matches!(f2, Err(VfsError::Fenced)),
+            "Flush #2 must be fenced by Process A's commit, got {f2:?}"
+        );
+
+        // 8. Process B catches up Process A's `jobs` commit (does NOT touch `P_tbl`!) and runs
+        //    `PRAGMA integrity_check` + a new `INSERT INTO sessions`!
+        let local_chk: Vec<String> = b
+            .conn()
+            .prepare("PRAGMA integrity_check")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(
+            local_chk,
+            vec!["ok".to_string()],
+            "Process B L1 cache became corrupted after in-flight flush + 412 fence: {local_chk:?}"
+        );
+
+        b.conn()
+            .execute(
+                "INSERT INTO sessions (id, user_id, payload, last_activity) VALUES ('s3', 3, 'v3', 300)",
+                [],
+            )
+            .unwrap();
+        b.flush().unwrap();
+
+        // 9. Fresh verifier reading straight from S3/R2 MUST report `ok`!
+        let verifier = S3SqliteDb::open_with_store(store.clone(), S3VfsOptions::new(prefix)).unwrap();
+        let remote_chk: Vec<String> = verifier
+            .conn()
+            .prepare("PRAGMA integrity_check")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(
+            remote_chk,
+            vec!["ok".to_string()],
+            "S3/R2 DB corrupted with split table/index pages: {remote_chk:?}"
+        );
+    }
+
+    /// Verify `VACUUM` shrinking `commit_pages` adopts SQLite's validated Page 1 in-header
+    /// `db_size` directly inside `xSync`, committing the shrunk page count ATOMICALLY in ONE
+    /// single LTX frame (zero half-truncated intermediate txid and zero redundant 0-page truncate)!
+    #[test]
+    fn vacuum_shrink_commits_atomically_in_one_ltx_frame() {
+        let store = Arc::new(MemStore::default());
+        let prefix = "atomic-vacuum-one-frame";
+        let db = S3SqliteDb::open_with_store(store.clone(), S3VfsOptions::new(prefix)).unwrap();
+        db.conn()
+            .execute_batch(
+                "CREATE TABLE big (id INTEGER PRIMARY KEY, pad TEXT NOT NULL);
+                 CREATE TABLE keep (id INTEGER PRIMARY KEY, v TEXT NOT NULL);
+                 CREATE INDEX keep_v_idx ON keep(v);",
+            )
+            .unwrap();
+        {
+            let tx = db.conn().unchecked_transaction().unwrap();
+            let pad = "X".repeat(3200);
+            for i in 1..=100i64 {
+                tx.execute("INSERT INTO big VALUES (?1, ?2)", (i, &pad))
+                    .unwrap();
+            }
+            for i in 1..=10i64 {
+                tx.execute("INSERT INTO keep VALUES (?1, ?2)", (i, format!("v-{i}")))
+                    .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        db.conn().execute_batch("DROP TABLE big;").unwrap();
+        let before_pages = db.stats().commit_pages;
+        let before_txid = db.current_txid();
+        assert!(before_pages >= 80, "expected >= 80 pages before VACUUM, got {before_pages}");
+
+        db.conn().execute_batch("VACUUM;").unwrap();
+        let after_pages = db.stats().commit_pages;
+        let after_txid = db.current_txid();
+        assert!(
+            after_pages < 20,
+            "expected VACUUM to shrink DB below 20 pages, got {after_pages}"
+        );
+        assert_eq!(
+            after_txid,
+            before_txid + 1,
+            "VACUUM shrink must commit atomically in ONE single LTX frame (expected txid {}, got {})",
+            before_txid + 1,
+            after_txid
+        );
+
+        let verifier = S3SqliteDb::open_with_store(store.clone(), S3VfsOptions::new(prefix)).unwrap();
+        assert_eq!(verifier.stats().commit_pages, after_pages);
+        let chk: String = verifier
+            .conn()
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(chk, "ok");
+    }
+
+    /// Verify an already-active `RESERVED` writer completes its `RESERVED -> EXCLUSIVE` upgrade
+    /// immediately (no 800ms livelock and no `writer_owner` desync!) when a peer requests
+    /// cooperative lease yield mid-transaction.
+    #[test]
+    fn reserved_to_exclusive_upgrade_finishes_cleanly_during_lease_yield() {
+        let store = Arc::new(MemStore::default());
+        let prefix = "reserved-yield-upgrade";
+        let mut opts = S3VfsOptions::new(prefix);
+        opts.sync_mode = SyncMode::Batched;
+        opts.flush_interval_ms = 0;
+        opts.write_lease = true;
+        opts.write_lease_ttl_ms = 2_000;
+        let a = S3SqliteDb::open_with_store(store.clone(), opts.clone()).unwrap();
+        a.conn()
+            .execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);")
+            .unwrap();
+        a.flush().unwrap();
+
+        // Begin IMMEDIATE transaction on A -> A now holds `SQLITE_LOCK_RESERVED` (`writer_owner`).
+        a.conn().execute_batch("BEGIN IMMEDIATE;").unwrap();
+        assert!(a.state.inner.lock().writer_owner.is_some());
+
+        // Peer B requests cooperative yield by writing `yield_to = nodeB` onto `write_lock.json`.
+        let lock_key = format!("{prefix}/write_lock.json");
+        let obj = store.get_object(&lock_key).unwrap();
+        let mut rec: WriteLockRecord = serde_json::from_slice(&obj.body).unwrap();
+        rec.yield_to = Some("peer-b".to_string());
+        store
+            .put_if_match(&lock_key, serde_json::to_vec(&rec).unwrap(), &obj.etag)
+            .unwrap();
+
+        // Start cooperative lease handoff on a background thread (sets `g.yielding = true` and
+        // waits for A's active `RESERVED` writer to finish!).
+        let a_inner = Arc::clone(&a.state.inner);
+        let handoff = std::thread::spawn(move || poll_write_lease_unlocked(&a_inner));
+
+        // Wait until `g.yielding` is active.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !a.state.inner.lock().yielding && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(a.state.inner.lock().yielding, "poll_write_lease must enter yielding state");
+
+        // Now A finishes its INSERT + COMMIT (`RESERVED -> EXCLUSIVE` upgrade while `yielding == true`)!
+        // Must succeed rapidly (< 200ms) instead of livelocking 800ms!
+        let started = Instant::now();
+        a.conn()
+            .execute("INSERT INTO t VALUES (1, 'committed-before-yield')", [])
+            .unwrap();
+        a.conn().execute_batch("COMMIT;").unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "RESERVED -> EXCLUSIVE upgrade livelocked during yield ({:?})",
+            started.elapsed()
+        );
+
+        // Handoff must now complete cleanly, draining A's staged commit BEFORE transferring lease!
+        assert!(handoff.join().unwrap(), "cooperative lease handoff must succeed");
+        let verifier = S3SqliteDb::open_with_store(store.clone(), S3VfsOptions::new(prefix)).unwrap();
+        let cnt: i64 = verifier
+            .conn()
+            .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cnt, 1);
     }
 }

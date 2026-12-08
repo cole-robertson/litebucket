@@ -5,8 +5,8 @@
 // Usage:  npm install && npm run build      Deploy:  wrangler pages deploy docs-site
 //
 // Every API, flag, default and env var below was checked against:
-//   laravel-rust-pkg/laravel-litebucket/src/lib.rs        (== laravel-litebucket 0.4.5 on crates.io)
-//   crates/litebucket/src/bin/litebucket.rs               (litebucket CLI 0.2.5)
+//   laravel-rust-pkg/laravel-litebucket/src/lib.rs        (== laravel-litebucket 0.4.6 on crates.io)
+//   crates/litebucket/src/bin/litebucket.rs               (litebucket CLI 0.2.6)
 //   crates/litebucket-cas/src/client.rs, crates/litebucket-vfs/src/{vfs,crypto,ops,disk_cache}.rs
 
 import { cpSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -17,8 +17,8 @@ import { createHighlighter } from 'shiki';
 const here = dirname(fileURLToPath(import.meta.url));
 
 const SITE = 'https://litebucket.dev';
-const VERSION = '0.4.5'; // laravel-litebucket
-const CLI_VERSION = '0.2.5'; // litebucket
+const VERSION = '0.4.6'; // laravel-litebucket
+const CLI_VERSION = '0.2.6'; // litebucket
 const GEM_VERSION = '0.2.16'; // litebucket RubyGem
 const LINKS = {
   demo: 'https://demo.litebucket.dev',
@@ -80,7 +80,7 @@ const table = (head, rows) => `<div class="table-wrap"><table><thead><tr>${head.
 const callout = (title, html, kind = '') => `<aside class="callout ${kind}"><div class="callout-title">${title}</div>${html}</aside>`;
 const ext = (href, label) => `<a href="${href}" rel="noopener">${label}</a>`;
 
-// ---------- code samples (all symbols exist in laravel-litebucket 0.4.5) ----------
+// ---------- code samples (all symbols exist in laravel-litebucket 0.4.6) ----------
 const SNIP_MAIN = `
 use std::process::ExitCode;
 use laravel_litebucket::prelude::*;
