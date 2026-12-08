@@ -1783,10 +1783,10 @@ impl DbInner {
             .is_some_and(|k| k.as_ref() == loc.key.as_ref());
         let continues_scan = self.last_ra_end_pgno > 0
             && ((pgno > self.last_ra_end_pgno
-                && pgno <= self.last_ra_end_pgno.saturating_add(if same_obj { 256 } else { 64 }))
+                && pgno <= self.last_ra_end_pgno.saturating_add(if same_obj { 1024 } else { 256 }))
                 || (same_obj
                     && pgno < self.last_ra_end_pgno
-                    && self.last_ra_end_pgno.saturating_sub(pgno) <= 64));
+                    && self.last_ra_end_pgno.saturating_sub(pgno) <= 1024));
         let target_ra = if max_ra <= 1 {
             1
         } else if continues_scan {
@@ -1801,7 +1801,7 @@ impl DbInner {
             1
         };
 
-        let mut batch: Vec<(u32, u64)> = Vec::with_capacity(target_ra.min(256));
+        let mut batch: Vec<(u32, u64)> = Vec::with_capacity(target_ra.min(512));
         batch.push((pgno, loc.start));
         let mut batch_end = loc.end;
         let slot_len = if loc.encrypted {
@@ -1812,35 +1812,55 @@ impl DbInner {
         let slot_u64 = slot_len as u64;
 
         if target_ra > 1 {
+            // Coalesce contiguous AND gapped/interleaved pages within the same S3 object up to
+            // `max_span_bytes = target_ra * slot_len`, skipping already-cached pages or small
+            // gaps (up to 64 slots = 256 KB) from interleaved secondary indexes / delta LTXs so
+            // cold B-tree scans issue 2–4 large Range GETs instead of hundreds of 4 KB serial GETs!
+            let max_span_bytes = (target_ra as u64).saturating_mul(slot_u64);
+            let max_gap_bytes = 64u64.saturating_mul(slot_u64);
+            let max_scan_steps = target_ra.saturating_mul(2).min(2048);
             let l2_peek = self.disk_cache.as_ref().map(|d| d.lock());
-            for step in 1..target_ra {
+            for step in 1..=max_scan_steps {
+                if batch.len() >= target_ra {
+                    break;
+                }
                 let next_pg = match pgno.checked_add(step as u32) {
-                    Some(p) => p,
-                    None => break,
+                    Some(p) if p <= self.commit_pages => p,
+                    _ => break,
                 };
                 if (is_writer && self.dirty_pages.contains_key(next_pg))
                     || self.staged_pages.contains_key(&next_pg)
                     || self.flushing_pages.contains_key(&next_pg)
                     || self.cache.contains(next_pg)
                 {
-                    break;
+                    continue;
                 }
                 let Some(next_loc) = self.page_index.get(next_pg) else {
-                    break;
+                    continue;
                 };
                 if next_loc.key != loc.key
                     || next_loc.encrypted != loc.encrypted
-                    || next_loc.start != batch_end + 1
+                    || next_loc.min_txid != loc.min_txid
+                    || next_loc.txid != loc.txid
+                    || next_loc.is_snapshot != loc.is_snapshot
                 {
-                    break;
+                    continue;
                 }
                 if next_loc.end.saturating_sub(next_loc.start) + 1 != slot_u64 {
+                    continue;
+                }
+                if next_loc.start <= batch_end {
+                    continue;
+                }
+                let gap_bytes = next_loc.start.saturating_sub(batch_end + 1);
+                let new_span = next_loc.end.saturating_sub(loc.start).saturating_add(1);
+                if gap_bytes > max_gap_bytes || new_span > max_span_bytes {
                     break;
                 }
                 if let Some(ref l2) = l2_peek
                     && l2.contains(&loc_l2_key, next_loc.start)
                 {
-                    break;
+                    continue;
                 }
                 batch.push((next_pg, next_loc.start));
                 batch_end = next_loc.end;
@@ -2010,42 +2030,24 @@ impl DbInner {
             let flag = Arc::clone(&self.compacting_in_flight);
             self.last_compacted_txid = txid;
 
-            let _ = std::thread::Builder::new()
-                .name("s3ltx-compactor".into())
-                .spawn(move || {
-                    struct ClearGuard(Arc<AtomicBool>);
-                    impl Drop for ClearGuard {
-                        fn drop(&mut self) {
-                            self.0.store(false, Ordering::SeqCst);
-                        }
-                    }
-                    let _g = ClearGuard(flag);
-                    match compact_and_gc_detached(
-                        s3,
-                        &s3_bucket,
-                        &prefix_slash,
-                        page_size,
-                        commit_pages,
-                        txid,
-                        retain_txids,
-                        retain_duration_secs,
-                        chunk_pages,
-                        encryption_key.as_ref(),
-                        &index_snap,
-                        &object_tags_snap,
-                        disk_cache.as_ref(),
-                        Some(&db_weak),
-                    ) {
-                        Ok(rep) => info!(
-                            %prefix,
-                            snapshot_txid = rep.manifest.snapshot_txid,
-                            chunks = rep.manifest.chunks.len(),
-                            deleted_ltx = rep.deleted_ltx_files,
-                            "async background chunked compaction & LTX GC succeeded"
-                        ),
-                        Err(e) => warn!(%prefix, error = %e, "async background compaction warning"),
-                    }
-                });
+            enqueue_global_compaction(CompactionJob {
+                s3,
+                s3_bucket,
+                prefix_slash,
+                prefix,
+                page_size,
+                commit_pages,
+                txid,
+                retain_txids,
+                retain_duration_secs,
+                chunk_pages,
+                encryption_key,
+                index_snap,
+                object_tags_snap,
+                disk_cache,
+                db_weak,
+                flag,
+            });
             return;
         }
 
@@ -2256,8 +2258,8 @@ fn decode_cold_page_batch(
     bytes: &[u8],
 ) -> Result<Vec<(u32, u64, Vec<u8>)>, VfsError> {
     let mut out = Vec::with_capacity(plan.batch.len());
-    for (idx, &(b_pgno, b_start)) in plan.batch.iter().enumerate() {
-        let off = idx * plan.slot_len;
+    for &(b_pgno, b_start) in &plan.batch {
+        let off = b_start.saturating_sub(plan.loc.start) as usize;
         let end_off = (off + plan.slot_len).min(bytes.len());
         let raw_slice = if off < bytes.len() {
             &bytes[off..end_off]
@@ -3792,93 +3794,336 @@ fn build_chunked_manifest_and_upload(
 /// Spawn a non-blocking background thread that streams contiguous 256 KB runs of a newly opened
 /// database into the L2 ephemeral-SSD cache right after boot (zero DbInner Mutex contention!).
 #[allow(clippy::too_many_arguments)]
-fn spawn_l2_prefetcher(
+const GLOBAL_COMPACT_WORKERS: usize = 2;
+const GLOBAL_PREFETCH_COORDINATORS: usize = 2;
+const MAX_CONCURRENT_PREFETCH_STREAMS: usize = 8;
+
+struct CompactionJob {
     s3: Arc<dyn BlockingObjectStore>,
     s3_bucket: String,
-    disk_cache: Arc<Mutex<DiskPageCache>>,
+    prefix_slash: String,
+    prefix: String,
+    page_size: usize,
+    commit_pages: u32,
+    txid: u64,
+    retain_txids: u64,
+    retain_duration_secs: u64,
+    chunk_pages: u32,
+    encryption_key: Option<EncryptionKey>,
+    index_snap: PageIndex,
+    object_tags_snap: HashMap<Arc<str>, u64>,
+    disk_cache: Option<Arc<Mutex<DiskPageCache>>>,
+    db_weak: Weak<Mutex<DbInner>>,
+    flag: Arc<AtomicBool>,
+}
+
+struct GlobalCompactionQueue {
+    queue: Mutex<VecDeque<CompactionJob>>,
+    cvar: Condvar,
+}
+
+fn global_compaction_queue() -> &'static GlobalCompactionQueue {
+    static Q: OnceLock<GlobalCompactionQueue> = OnceLock::new();
+    Q.get_or_init(|| GlobalCompactionQueue {
+        queue: Mutex::new(VecDeque::new()),
+        cvar: Condvar::new(),
+    })
+}
+
+fn ensure_global_compaction_workers_started() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        let _ = global_compaction_queue();
+        for idx in 0..GLOBAL_COMPACT_WORKERS {
+            let _ = std::thread::Builder::new()
+                .name(format!("litebucket-compact-{idx}"))
+                .spawn(move || {
+                    let q = global_compaction_queue();
+                    loop {
+                        let job = {
+                            let mut guard = q.queue.lock();
+                            loop {
+                                if let Some(j) = guard.pop_front() {
+                                    break j;
+                                }
+                                q.cvar.wait(&mut guard);
+                            }
+                        };
+                        let _g = AtomicClearGuard(job.flag);
+                        // Skip compaction cleanly if the DB has already been closed/dropped.
+                        if job.db_weak.strong_count() == 0 {
+                            continue;
+                        }
+                        match compact_and_gc_detached(
+                            job.s3,
+                            &job.s3_bucket,
+                            &job.prefix_slash,
+                            job.page_size,
+                            job.commit_pages,
+                            job.txid,
+                            job.retain_txids,
+                            job.retain_duration_secs,
+                            job.chunk_pages,
+                            job.encryption_key.as_ref(),
+                            &job.index_snap,
+                            &job.object_tags_snap,
+                            job.disk_cache.as_ref(),
+                            Some(&job.db_weak),
+                        ) {
+                            Ok(rep) => info!(
+                                prefix = %job.prefix,
+                                snapshot_txid = rep.manifest.snapshot_txid,
+                                chunks = rep.manifest.chunks.len(),
+                                deleted_ltx = rep.deleted_ltx_files,
+                                "async background chunked compaction & LTX GC succeeded"
+                            ),
+                            Err(e) => warn!(
+                                prefix = %job.prefix,
+                                error = %e,
+                                "async background compaction warning"
+                            ),
+                        }
+                    }
+                });
+        }
+    });
+}
+
+fn enqueue_global_compaction(job: CompactionJob) {
+    ensure_global_compaction_workers_started();
+    let q = global_compaction_queue();
+    q.queue.lock().push_back(job);
+    q.cvar.notify_one();
+}
+
+struct PrefetchPermitPool {
+    avail: Mutex<usize>,
+    cvar: Condvar,
+}
+
+fn prefetch_permit_pool() -> &'static PrefetchPermitPool {
+    static POOL: OnceLock<PrefetchPermitPool> = OnceLock::new();
+    POOL.get_or_init(|| PrefetchPermitPool {
+        avail: Mutex::new(MAX_CONCURRENT_PREFETCH_STREAMS),
+        cvar: Condvar::new(),
+    })
+}
+
+struct PrefetchPermitGuard;
+
+impl PrefetchPermitGuard {
+    fn acquire() -> Self {
+        let pool = prefetch_permit_pool();
+        let mut avail = pool.avail.lock();
+        while *avail == 0 {
+            pool.cvar.wait(&mut avail);
+        }
+        *avail -= 1;
+        Self
+    }
+}
+
+impl Drop for PrefetchPermitGuard {
+    fn drop(&mut self) {
+        let pool = prefetch_permit_pool();
+        let mut avail = pool.avail.lock();
+        *avail += 1;
+        pool.cvar.notify_one();
+    }
+}
+
+struct BgWarmupJob {
+    inner_weak: Weak<Mutex<DbInner>>,
+    s3: Arc<dyn BlockingObjectStore>,
+    s3_bucket: String,
+    disk_cache: Option<Arc<Mutex<DiskPageCache>>>,
     index: PageIndex,
     object_tags: HashMap<Arc<str>, u64>,
     commit_pages: u32,
     page_size: usize,
-    prefetch_bytes: usize,
+    expected_txid: u64,
+    warm_l1: bool,
+    warm_l2: bool,
     encryption_key: Option<EncryptionKey>,
     skip_pages: HashSet<u32>,
-) {
-    let logical_bytes = (commit_pages as usize).saturating_mul(page_size);
+}
+
+struct GlobalPrefetchQueue {
+    queue: Mutex<VecDeque<BgWarmupJob>>,
+    cvar: Condvar,
+}
+
+fn global_prefetch_queue() -> &'static GlobalPrefetchQueue {
+    static Q: OnceLock<GlobalPrefetchQueue> = OnceLock::new();
+    Q.get_or_init(|| GlobalPrefetchQueue {
+        queue: Mutex::new(VecDeque::new()),
+        cvar: Condvar::new(),
+    })
+}
+
+fn run_bg_warmup_job(job: BgWarmupJob) {
+    let BgWarmupJob {
+        inner_weak,
+        s3,
+        s3_bucket,
+        disk_cache,
+        index,
+        object_tags,
+        commit_pages,
+        page_size,
+        expected_txid,
+        warm_l1,
+        warm_l2,
+        encryption_key,
+        skip_pages,
+    } = job;
     if commit_pages == 0
-        || prefetch_bytes == 0
-        || logical_bytes > prefetch_bytes
+        || (!warm_l1 && !warm_l2)
         || skip_pages.len() >= commit_pages as usize
     {
         return;
     }
-    let _ = std::thread::Builder::new()
-        .name("s3ltx-prefetch".into())
-        .spawn(move || {
-            let runs = coalesce_page_runs_range(&index, 1, commit_pages, &skip_pages, page_size, 512);
-            let process_run = |(key, start, end, sample_loc, slot_len, entries): &CoalescedPageRun| -> bool {
-                let Ok(bytes) = s3.get_range(key, *start, *end) else {
-                    return false;
-                };
-                let l2_k = l2_scoped_key(&s3_bucket, key, &object_tags);
-                let mut decoded: Vec<(u64, Vec<u8>)> = Vec::with_capacity(entries.len());
-                for (idx, &(pgno, p_start)) in entries.iter().enumerate() {
-                    let off = idx * slot_len;
-                    if off + slot_len <= bytes.len()
-                        && let Ok(plain) = decode_stored_page(
-                            &bytes[off..off + slot_len],
-                            page_size,
-                            sample_loc,
-                            pgno,
-                            encryption_key.as_ref(),
-                            false,
-                        )
-                    {
-                        decoded.push((p_start, plain));
-                    }
-                }
-                if !decoded.is_empty() {
-                    disk_cache.lock().insert_batch_with_key(
-                        &l2_k,
-                        encryption_key.as_ref(),
-                        decoded.iter().map(|(s, p)| (*s, p.as_slice())),
-                    );
-                }
-                true
+    // 1024-page (4 MB) coalesced runs: streams a 100 MB DB into L1 RAM in ~25 parallel Range GETs
+    // (~1-2s on R2/S3 across 8 concurrent workers) with zero `/tmp` disk footprint!
+    let runs = coalesce_page_runs_range(&index, 1, commit_pages, &skip_pages, page_size, 1024);
+    if runs.is_empty() {
+        return;
+    }
+    let process_run = |(key, start, end, sample_loc, slot_len, entries): &CoalescedPageRun| -> bool {
+        // Abort cleanly if the DB closed or advanced to a newer txid before starting this run.
+        let Some(arc) = inner_weak.upgrade() else {
+            return false;
+        };
+        if arc.lock().current_txid != expected_txid {
+            return false;
+        }
+        drop(arc);
+
+        let _permit = PrefetchPermitGuard::acquire();
+        let Ok(bytes) = s3.get_range(key, *start, *end) else {
+            return false;
+        };
+        let l2_k = l2_scoped_key(&s3_bucket, key, &object_tags);
+        let mut decoded: Vec<(u32, u64, Vec<u8>)> = Vec::with_capacity(entries.len());
+        for (idx, &(pgno, p_start)) in entries.iter().enumerate() {
+            let off = idx * slot_len;
+            if off + slot_len <= bytes.len()
+                && let Ok(plain) = decode_stored_page(
+                    &bytes[off..off + slot_len],
+                    page_size,
+                    sample_loc,
+                    pgno,
+                    encryption_key.as_ref(),
+                    false,
+                )
+            {
+                decoded.push((pgno, p_start, plain));
+            }
+        }
+        if decoded.is_empty() {
+            return true;
+        }
+        if warm_l2
+            && let Some(ref l2) = disk_cache
+        {
+            l2.lock().insert_batch_with_key(
+                &l2_k,
+                encryption_key.as_ref(),
+                decoded.iter().map(|(_, s, p)| (*s, p.as_slice())),
+            );
+        }
+        if warm_l1 {
+            let Some(arc) = inner_weak.upgrade() else {
+                return false;
             };
-            if s3.supports_parallel_io() && runs.len() > 1 {
-                let workers = runs.len().min(4);
-                let next_idx = AtomicUsize::new(0);
-                let aborted = AtomicBool::new(false);
-                std::thread::scope(|scope| {
-                    for _ in 0..workers {
-                        let next_idx = &next_idx;
-                        let aborted = &aborted;
-                        let runs = &runs;
-                        let process_run = &process_run;
-                        scope.spawn(move || loop {
-                            if aborted.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                            if i >= runs.len() {
-                                break;
-                            }
-                            if !process_run(&runs[i]) {
-                                aborted.store(true, Ordering::Relaxed);
-                                break;
-                            }
-                        });
-                    }
-                });
-            } else {
-                for run in &runs {
-                    if !process_run(run) {
-                        break;
-                    }
+            let mut g = arc.lock();
+            if g.current_txid != expected_txid {
+                return false;
+            }
+            for (pgno, _, plain) in decoded {
+                if !g.dirty_pages.contains_key(pgno)
+                    && !g.staged_pages.contains_key(&pgno)
+                    && !g.flushing_pages.contains_key(&pgno)
+                    && !g.cache.contains(pgno)
+                {
+                    g.cache.insert(pgno, plain);
                 }
             }
+        }
+        true
+    };
+
+    if s3.supports_parallel_io() && runs.len() > 1 {
+        let workers = runs.len().min(MAX_CONCURRENT_PREFETCH_STREAMS);
+        let next_idx = AtomicUsize::new(0);
+        let aborted = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let next_idx = &next_idx;
+                let aborted = &aborted;
+                let runs = &runs;
+                let process_run = &process_run;
+                scope.spawn(move || loop {
+                    if aborted.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if i >= runs.len() {
+                        break;
+                    }
+                    if !process_run(&runs[i]) {
+                        aborted.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                });
+            }
         });
+    } else {
+        for run in &runs {
+            if !process_run(run) {
+                break;
+            }
+        }
+    }
+}
+
+fn ensure_global_prefetch_workers_started() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        let _ = global_prefetch_queue();
+        for idx in 0..GLOBAL_PREFETCH_COORDINATORS {
+            let _ = std::thread::Builder::new()
+                .name(format!("litebucket-warmup-{idx}"))
+                .spawn(move || {
+                    let q = global_prefetch_queue();
+                    loop {
+                        let job = {
+                            let mut guard = q.queue.lock();
+                            loop {
+                                if let Some(j) = guard.pop_front() {
+                                    break j;
+                                }
+                                q.cvar.wait(&mut guard);
+                            }
+                        };
+                        run_bg_warmup_job(job);
+                    }
+                });
+        }
+    });
+}
+
+fn enqueue_bg_warmup(job: BgWarmupJob) {
+    if job.commit_pages == 0
+        || (!job.warm_l1 && !job.warm_l2)
+        || job.skip_pages.len() >= job.commit_pages as usize
+    {
+        return;
+    }
+    ensure_global_prefetch_workers_started();
+    let q = global_prefetch_queue();
+    q.queue.lock().push_back(job);
+    q.cvar.notify_one();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7364,49 +7609,77 @@ impl S3SqliteDb {
         };
         inner.disk_cache = disk_cache.clone();
 
-        if let Some(ref l2) = disk_cache {
-            let mut skip_pages = HashSet::new();
-            if inner.commit_pages > 0 && !inner.cache.is_empty() {
-                let mut l2_guard = l2.lock();
-                for pgno in 1..=inner.commit_pages {
-                    if let Some(loc) = inner.page_index.get(pgno)
-                        && inner
-                            .cache
-                            .peek_with(pgno, |plain| {
+        let mut skip_pages = HashSet::new();
+        if inner.commit_pages > 0 && !inner.cache.is_empty() {
+            let mut l2_guard = disk_cache.as_ref().map(|l2| l2.lock());
+            for pgno in 1..=inner.commit_pages {
+                if let Some(loc) = inner.page_index.get(pgno)
+                    && inner
+                        .cache
+                        .peek_with(pgno, |plain| {
+                            if let Some(ref mut l2_g) = l2_guard {
                                 let l2_k =
                                     l2_scoped_key(&inner.s3_bucket, &loc.key, &inner.object_tags);
-                                l2_guard.insert_with_key(
+                                l2_g.insert_with_key(
                                     &l2_k,
                                     loc.start,
                                     plain,
                                     inner.encryption_key.as_ref(),
                                 );
-                            })
-                            .is_some()
-                    {
-                        skip_pages.insert(pgno);
-                    }
+                            }
+                        })
+                        .is_some()
+                {
+                    skip_pages.insert(pgno);
                 }
             }
-            if opts.prefetch_bytes > 0 && inner.commit_pages > 0 {
-                spawn_l2_prefetcher(
-                    Arc::clone(&s3),
-                    inner.s3_bucket.clone(),
-                    Arc::clone(l2),
-                    inner.page_index.clone(),
-                    inner.object_tags.clone(),
-                    inner.commit_pages,
-                    inner.page_size,
-                    opts.prefetch_bytes,
-                    inner.encryption_key.clone(),
-                    skip_pages,
-                );
-            }
         }
+        let logical_bytes = (inner.commit_pages as usize).saturating_mul(inner.page_size);
+        let l1_cap_bytes = inner.cache.capacity().saturating_mul(inner.page_size);
+        let warm_l1 = opts.prefetch_bytes > 0
+            && inner.commit_pages > 0
+            && logical_bytes <= l1_cap_bytes.min(opts.prefetch_bytes);
+        let warm_l2 = opts.prefetch_bytes > 0
+            && inner.commit_pages > 0
+            && disk_cache
+                .as_ref()
+                .is_some_and(|l2| logical_bytes <= l2.lock().max_bytes().min(opts.prefetch_bytes));
+        let warmup_meta = if warm_l1 || warm_l2 {
+            Some((
+                inner.s3_bucket.clone(),
+                inner.page_index.clone(),
+                inner.object_tags.clone(),
+                inner.commit_pages,
+                inner.page_size,
+                inner.current_txid,
+                inner.encryption_key.clone(),
+            ))
+        } else {
+            None
+        };
 
         let is_empty_db = inner.commit_pages == 0;
         let inner_arc = Arc::new(Mutex::new(inner));
         inner_arc.lock().self_weak = Arc::downgrade(&inner_arc);
+        if let Some((s3_bucket, index, object_tags, commit_pages, page_size, expected_txid, encryption_key)) =
+            warmup_meta
+        {
+            enqueue_bg_warmup(BgWarmupJob {
+                inner_weak: Arc::downgrade(&inner_arc),
+                s3: Arc::clone(&s3),
+                s3_bucket,
+                disk_cache,
+                index,
+                object_tags,
+                commit_pages,
+                page_size,
+                expected_txid,
+                warm_l1,
+                warm_l2,
+                encryption_key,
+                skip_pages,
+            });
+        }
         track_open_db(
             &inner_arc,
             opts.sync_mode,
@@ -8717,6 +8990,11 @@ unsafe extern "C" fn mem_truncate(
         }
         let data = unsafe { &mut *f.data };
         data.truncate(size as usize);
+        // Reclaim oversized heap allocations from large rollback journals / temp sorters so
+        // pooled connections never pin 50-200 MB of dead `Vec` capacity in RSS forever.
+        if data.capacity() > 1024 * 1024 && data.len() <= data.capacity() / 4 {
+            data.shrink_to(data.len().max(64 * 1024));
+        }
         ffi::SQLITE_OK
     }))
     .unwrap_or(ffi::SQLITE_IOERR_TRUNCATE)
@@ -9019,6 +9297,54 @@ fn resolve_prefetch_mb(
     )
 }
 
+fn resolve_prefetch_ram_mb(
+    params: &HashMap<String, String>,
+    l1_capacity_mb: usize,
+    vfs_defaults: DefaultVfsDefaults,
+) -> usize {
+    if l1_capacity_mb == 0 {
+        return 0;
+    }
+    if let Some(p) = params.get("prefetch_ram") {
+        let t = p.trim();
+        if t == "0" || t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("off") {
+            return 0;
+        }
+        if t.eq_ignore_ascii_case("full") {
+            return l1_capacity_mb;
+        }
+    }
+    if let Some(mb) = params
+        .get("prefetch_ram_mb")
+        .and_then(|s| s.trim().parse::<usize>().ok())
+    {
+        return mb.min(l1_capacity_mb);
+    }
+    if let Some(mb) = params
+        .get("prefetch_mb")
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        && mb == 0
+    {
+        return 0;
+    }
+    if let Some(p) = env_non_empty("LITEBUCKET_PREFETCH_RAM") {
+        if p == "0" || p.eq_ignore_ascii_case("false") || p.eq_ignore_ascii_case("off") {
+            return 0;
+        }
+        if p.eq_ignore_ascii_case("full") {
+            return l1_capacity_mb;
+        }
+    }
+    if let Some(mb) = env_parse::<usize>("LITEBUCKET_PREFETCH_RAM_MB") {
+        return mb.min(l1_capacity_mb);
+    }
+    if env_parse::<usize>("LITEBUCKET_PREFETCH_MB") == Some(0) || vfs_defaults.prefetch_mb == Some(0)
+    {
+        return 0;
+    }
+    l1_capacity_mb
+}
+
 fn resolve_dynamic_knobs(
     params: &HashMap<String, String>,
     vfs_defaults: DefaultVfsDefaults,
@@ -9306,7 +9632,15 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
     } else {
         env_non_empty("LITEBUCKET_DISK_CACHE_DIR").map(PathBuf::from)
     };
-    let default_readahead = if disk_cache_mb >= 32 { 256 } else { 128 };
+    let effective_l1_pages = explicit_cache_pages
+        .unwrap_or_else(|| crate::cache::SharedRamCache::global().max_bytes() / DEFAULT_PAGE_SIZE);
+    let default_readahead = if effective_l1_pages >= 4096 {
+        512
+    } else if disk_cache_mb >= 32 {
+        256
+    } else {
+        128
+    };
     let readahead_pages = params
         .get("readahead")
         .and_then(|s| s.trim().parse::<usize>().ok())
@@ -9314,6 +9648,11 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         .unwrap_or(default_readahead)
         .max(1);
     let prefetch_mb = resolved.prefetch_mb;
+    let prefetch_ram_mb = resolve_prefetch_ram_mb(
+        params,
+        effective_l1_pages.saturating_mul(DEFAULT_PAGE_SIZE) / (1024 * 1024),
+        vfs_defaults,
+    );
     let max_unflushed_pages = params
         .get("max_unflushed_mb")
         .and_then(|s| s.trim().parse::<usize>().ok())
@@ -9476,51 +9815,80 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
     };
     inner.disk_cache = disk_cache.clone();
 
-    if let Some(ref l2) = disk_cache {
-        let mut skip_pages = HashSet::new();
-        if inner.commit_pages > 0 && !inner.cache.is_empty() {
-            let mut l2_guard = l2.lock();
-            for pgno in 1..=inner.commit_pages {
-                if let Some(loc) = inner.page_index.get(pgno)
-                    && inner
-                        .cache
-                        .peek_with(pgno, |plain| {
+    let mut skip_pages = HashSet::new();
+    if inner.commit_pages > 0 && !inner.cache.is_empty() {
+        let mut l2_guard = disk_cache.as_ref().map(|l2| l2.lock());
+        for pgno in 1..=inner.commit_pages {
+            if let Some(loc) = inner.page_index.get(pgno)
+                && inner
+                    .cache
+                    .peek_with(pgno, |plain| {
+                        if let Some(ref mut l2_g) = l2_guard {
                             let l2_k =
                                 l2_scoped_key(&inner.s3_bucket, &loc.key, &inner.object_tags);
-                            l2_guard.insert_with_key(
+                            l2_g.insert_with_key(
                                 &l2_k,
                                 loc.start,
                                 plain,
                                 inner.encryption_key.as_ref(),
                             );
-                        })
-                        .is_some()
-                {
-                    skip_pages.insert(pgno);
-                }
+                        }
+                    })
+                    .is_some()
+            {
+                skip_pages.insert(pgno);
             }
         }
-        let effective_prefetch_bytes = prefetch_mb
+    }
+    let logical_bytes = (inner.commit_pages as usize).saturating_mul(inner.page_size);
+    let l1_cap_bytes = inner.cache.capacity().saturating_mul(inner.page_size);
+    let effective_l1_prefetch_bytes = prefetch_ram_mb
+        .saturating_mul(1024 * 1024)
+        .min(l1_cap_bytes);
+    let warm_l1 = effective_l1_prefetch_bytes > 0
+        && inner.commit_pages > 0
+        && logical_bytes <= effective_l1_prefetch_bytes;
+    let warm_l2 = disk_cache.as_ref().is_some_and(|l2| {
+        let l2_budget = prefetch_mb
             .saturating_mul(1024 * 1024)
             .min(l2.lock().max_bytes());
-        if effective_prefetch_bytes > 0 && inner.commit_pages > 0 {
-            spawn_l2_prefetcher(
-                Arc::clone(&s3_store),
-                inner.s3_bucket.clone(),
-                Arc::clone(l2),
-                inner.page_index.clone(),
-                inner.object_tags.clone(),
-                inner.commit_pages,
-                inner.page_size,
-                effective_prefetch_bytes,
-                inner.encryption_key.clone(),
-                skip_pages,
-            );
-        }
-    }
+        l2_budget > 0 && inner.commit_pages > 0 && logical_bytes <= l2_budget
+    });
+    let warmup_meta = if warm_l1 || warm_l2 {
+        Some((
+            inner.s3_bucket.clone(),
+            inner.page_index.clone(),
+            inner.object_tags.clone(),
+            inner.commit_pages,
+            inner.page_size,
+            inner.current_txid,
+            inner.encryption_key.clone(),
+        ))
+    } else {
+        None
+    };
 
     let inner_arc = Arc::new(Mutex::new(inner));
     inner_arc.lock().self_weak = Arc::downgrade(&inner_arc);
+    if let Some((s3_bucket, index, object_tags, commit_pages, page_size, expected_txid, encryption_key)) =
+        warmup_meta
+    {
+        enqueue_bg_warmup(BgWarmupJob {
+            inner_weak: Arc::downgrade(&inner_arc),
+            s3: Arc::clone(&s3_store),
+            s3_bucket,
+            disk_cache,
+            index,
+            object_tags,
+            commit_pages,
+            page_size,
+            expected_txid,
+            warm_l1,
+            warm_l2,
+            encryption_key,
+            skip_pages,
+        });
+    }
     track_open_db(
         &inner_arc,
         sync_mode,
@@ -12741,6 +13109,248 @@ mod tests {
                 Some(v) => std::env::set_var("LITEBUCKET_PREFETCH_MB", v),
                 None => std::env::remove_var("LITEBUCKET_PREFETCH_MB"),
             }
+        }
+    }
+
+    #[test]
+    fn resolve_prefetch_ram_mb_auto_warms_l1_and_respects_explicit_opt_out() {
+        let _guard = ENV_TEST_LOCK.lock();
+        let prev_ram = std::env::var("LITEBUCKET_PREFETCH_RAM").ok();
+        let prev_ram_mb = std::env::var("LITEBUCKET_PREFETCH_RAM_MB").ok();
+        let prev_pf_mb = std::env::var("LITEBUCKET_PREFETCH_MB").ok();
+        unsafe {
+            std::env::remove_var("LITEBUCKET_PREFETCH_RAM");
+            std::env::remove_var("LITEBUCKET_PREFETCH_RAM_MB");
+            std::env::remove_var("LITEBUCKET_PREFETCH_MB");
+        }
+        let defaults = DefaultVfsDefaults::default();
+        let empty = HashMap::new();
+        assert_eq!(resolve_prefetch_ram_mb(&empty, 128, defaults), 128);
+
+        let mut capped = HashMap::new();
+        capped.insert("prefetch_ram_mb".into(), "48".into());
+        assert_eq!(resolve_prefetch_ram_mb(&capped, 128, defaults), 48);
+
+        let mut disabled_ram = HashMap::new();
+        disabled_ram.insert("prefetch_ram_mb".into(), "0".into());
+        assert_eq!(resolve_prefetch_ram_mb(&disabled_ram, 128, defaults), 0);
+
+        let mut disabled_legacy = HashMap::new();
+        disabled_legacy.insert("prefetch_mb".into(), "0".into());
+        assert_eq!(resolve_prefetch_ram_mb(&disabled_legacy, 128, defaults), 0);
+
+        unsafe {
+            match prev_ram {
+                Some(v) => std::env::set_var("LITEBUCKET_PREFETCH_RAM", v),
+                None => std::env::remove_var("LITEBUCKET_PREFETCH_RAM"),
+            }
+            match prev_ram_mb {
+                Some(v) => std::env::set_var("LITEBUCKET_PREFETCH_RAM_MB", v),
+                None => std::env::remove_var("LITEBUCKET_PREFETCH_RAM_MB"),
+            }
+            match prev_pf_mb {
+                Some(v) => std::env::set_var("LITEBUCKET_PREFETCH_MB", v),
+                None => std::env::remove_var("LITEBUCKET_PREFETCH_MB"),
+            }
+        }
+    }
+
+    #[test]
+    fn cold_boot_l1_ram_warmup_serves_full_scan_with_zero_s3_gets_and_zero_disk_cache() {
+        let store = Arc::new(MemStore::default());
+        let mut w_opts = S3VfsOptions::new("cold-l1-warmup");
+        w_opts.sync_mode = SyncMode::Batched;
+        w_opts.flush_interval_ms = 0;
+        let w = S3SqliteDb::open_with_store(store.clone(), w_opts).unwrap();
+        w.conn()
+            .execute_batch(
+                "CREATE TABLE catalog (id INTEGER PRIMARY KEY, name TEXT NOT NULL, payload TEXT NOT NULL);",
+            )
+            .unwrap();
+        {
+            let tx = w.conn().unchecked_transaction().unwrap();
+            let mut st = tx
+                .prepare("INSERT INTO catalog VALUES (?1, ?2, ?3)")
+                .unwrap();
+            let pad = "G".repeat(1200);
+            for i in 1..=2200i64 {
+                st.execute(rusqlite::params![i, format!("grain-{i:05}"), format!("{pad}-{i}")])
+                    .unwrap();
+            }
+            drop(st);
+            tx.commit().unwrap();
+        }
+        w.flush().unwrap();
+        w.compact_and_gc().unwrap();
+        let total_pages = w.stats().commit_pages as usize;
+        assert!(
+            total_pages > 512,
+            "DB must exceed inline-warm threshold so background L1 warmup is exercised (got {total_pages} pages)"
+        );
+        drop(w);
+
+        // Cold open with ZERO L2 disk cache (`disk_cache_bytes = 0`), 16 MB L1 RAM, and L1 warmup!
+        let mut r_opts = S3VfsOptions::new("cold-l1-warmup");
+        r_opts.cache_pages = 4096;
+        r_opts.disk_cache_bytes = 0;
+        r_opts.prefetch_bytes = 16 * 1024 * 1024;
+        let r = S3SqliteDb::open_with_store(store.clone(), r_opts).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while r.stats().cached_pages < total_pages {
+            assert!(
+                Instant::now() < deadline,
+                "background L1 RAM warmup timed out: cached {} / {total_pages} pages",
+                r.stats().cached_pages
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(r.stats().disk_cache_pages, 0, "must use 0 L2 disk pages");
+
+        // Full table scan after background L1 RAM warmup MUST hit 100% L1 RAM with ZERO S3 GETs!
+        r.reset_s3_metrics();
+        let (cnt, matched): (i64, i64) = r
+            .conn()
+            .query_row(
+                "SELECT COUNT(*), SUM(CASE WHEN name LIKE 'grain-%' THEN 1 ELSE 0 END) FROM catalog",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(cnt, 2200);
+        assert_eq!(matched, 2200);
+        assert_eq!(
+            r.stats().s3.range_requests,
+            0,
+            "full scan after L1 RAM warmup must perform ZERO S3 Range GETs"
+        );
+    }
+
+    #[test]
+    fn gapped_interleaved_btree_cold_scan_coalesces_across_delta_gaps_and_cached_pages() {
+        let store = Arc::new(MemStore::default());
+        let mut w_opts = S3VfsOptions::new("gapped-btree-ra");
+        w_opts.sync_mode = SyncMode::Batched;
+        w_opts.flush_interval_ms = 0;
+        w_opts.compact_every_txids = 0;
+        let w = S3SqliteDb::open_with_store(store.clone(), w_opts).unwrap();
+        w.conn()
+            .execute_batch(
+                "CREATE TABLE orgs (id INTEGER PRIMARY KEY, name TEXT NOT NULL, body TEXT NOT NULL);
+                 CREATE TABLE people (id INTEGER PRIMARY KEY, org_id INTEGER NOT NULL, bio TEXT NOT NULL);
+                 CREATE TABLE facts (id INTEGER PRIMARY KEY, org_id INTEGER NOT NULL, val TEXT NOT NULL);
+                 CREATE INDEX idx_orgs_name ON orgs(name);",
+            )
+            .unwrap();
+        // Interleave inserts across 3 tables so `orgs` leaf pages are non-consecutive!
+        {
+            let tx = w.conn().unchecked_transaction().unwrap();
+            let mut st_o = tx.prepare("INSERT INTO orgs VALUES (?1, ?2, ?3)").unwrap();
+            let mut st_p = tx.prepare("INSERT INTO people VALUES (?1, ?2, ?3)").unwrap();
+            let mut st_f = tx.prepare("INSERT INTO facts VALUES (?1, ?2, ?3)").unwrap();
+            let pad_o = "O".repeat(600);
+            let pad_p = "P".repeat(700);
+            let pad_f = "F".repeat(700);
+            for i in 1..=900i64 {
+                st_o.execute(rusqlite::params![i, format!("org-{:05}", (i * 7919) % 10000), format!("{pad_o}-{i}")])
+                    .unwrap();
+                st_p.execute(rusqlite::params![i, i, format!("{pad_p}-{i}")])
+                    .unwrap();
+                st_f.execute(rusqlite::params![i, i, format!("{pad_f}-{i}")])
+                    .unwrap();
+            }
+            drop(st_o);
+            drop(st_p);
+            drop(st_f);
+            tx.commit().unwrap();
+        }
+        w.flush().unwrap();
+        w.compact_and_gc().unwrap();
+
+        // Update scattered `orgs` rows in a separate delta LTX so the compacted snapshot chunk
+        // has genuine cross-object holes in `page_index`!
+        {
+            let tx = w.conn().unchecked_transaction().unwrap();
+            let mut upd = tx
+                .prepare("UPDATE orgs SET name = ?2 WHERE id = ?1")
+                .unwrap();
+            for i in (10..=900i64).step_by(37) {
+                upd.execute(rusqlite::params![i, format!("org-updated-{i:05}")])
+                    .unwrap();
+            }
+            drop(upd);
+            tx.commit().unwrap();
+        }
+        w.flush().unwrap();
+        let total_pages = w.stats().commit_pages;
+        assert!(total_pages >= 400);
+        drop(w);
+
+        // Cold reader: NO L2 disk, NO background prefetch — pure demand-path cold scan!
+        let mut r_opts = S3VfsOptions::new("gapped-btree-ra");
+        r_opts.cache_pages = 4096;
+        r_opts.disk_cache_bytes = 0;
+        r_opts.prefetch_bytes = 0;
+        r_opts.readahead_pages = 512;
+        let r = S3SqliteDb::open_with_store(store.clone(), r_opts).unwrap();
+
+        // Warm a couple of scattered rows first so L1 already contains pages mid-chunk!
+        let _: String = r
+            .conn()
+            .query_row("SELECT name FROM orgs WHERE id = 200", [], |row| row.get(0))
+            .unwrap();
+        let _: String = r
+            .conn()
+            .query_row("SELECT name FROM orgs WHERE id = 500", [], |row| row.get(0))
+            .unwrap();
+        r.reset_s3_metrics();
+
+        let (cnt, updated_cnt): (i64, i64) = r
+            .conn()
+            .query_row(
+                "SELECT COUNT(*), SUM(CASE WHEN name LIKE 'org-updated-%' THEN 1 ELSE 0 END) FROM orgs",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(cnt, 900);
+        assert_eq!(updated_cnt, 25);
+        let range_gets = r.stats().s3.range_requests;
+        assert!(
+            range_gets <= 16,
+            "gapped interleaved cold scan across {total_pages} pages must coalesce into <= 16 Range GETs, used {range_gets}"
+        );
+    }
+
+    #[test]
+    fn mem_truncate_reclaims_oversized_journal_heap_capacity() {
+        let mut mf = MemFile {
+            base: unsafe { std::mem::zeroed() },
+            data: Box::into_raw(Box::new(Vec::<u8>::with_capacity(4 * 1024 * 1024))),
+        };
+        let payload = vec![0x5Au8; 2 * 1024 * 1024];
+        unsafe {
+            assert_eq!(
+                mem_write(
+                    (&mut mf as *mut MemFile).cast(),
+                    payload.as_ptr().cast(),
+                    payload.len() as c_int,
+                    0
+                ),
+                ffi::SQLITE_OK
+            );
+            assert!((*mf.data).capacity() >= 2 * 1024 * 1024);
+            assert_eq!(
+                mem_truncate((&mut mf as *mut MemFile).cast(), 0),
+                ffi::SQLITE_OK
+            );
+            assert_eq!((*mf.data).len(), 0);
+            assert!(
+                (*mf.data).capacity() <= 128 * 1024,
+                "mem_truncate(0) must shrink oversized capacity, still {} bytes",
+                (*mf.data).capacity()
+            );
+            assert_eq!(mem_close((&mut mf as *mut MemFile).cast()), ffi::SQLITE_OK);
         }
     }
 }

@@ -220,6 +220,8 @@ pub fn try_translate_litebucket_url(url: &str) -> Result<Option<String>, String>
                 "retain_hours" => "retain_hours",
                 "prefetch" => "prefetch",
                 "prefetch_mb" => "prefetch_mb",
+                "prefetch_ram" => "prefetch_ram",
+                "prefetch_ram_mb" => "prefetch_ram_mb",
                 "readahead" => "readahead",
                 "max_unflushed_mb" => "max_unflushed_mb",
                 "tenant_key_id" => "tenant_key_id",

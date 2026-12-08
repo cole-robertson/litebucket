@@ -11,7 +11,12 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
+use tracing::warn;
+
 use crate::crypto::{AES_GCM_OVERHEAD, EncryptionKey};
+use crate::disk_cache::{
+    MIN_FREE_DISK_HEADROOM_BYTES, available_disk_bytes, default_disk_cache_dir, ensure_private_dir,
+};
 
 /// Default dirty-page spill threshold: `8,192` pages × 4 KB = **32 MB**.
 pub const DEFAULT_DIRTY_SPILL_PAGES: usize = 8_192;
@@ -36,8 +41,14 @@ pub(crate) struct DirtyPageBuffer {
     ram: BTreeMap<u32, Vec<u8>>,
     spill: Option<SpillFile>,
     spill_events: u64,
+    spill_skipped_low_disk: bool,
     /// Mutation-testing hook (always `false` in production): drops overwrites to already-spilled pages.
     pub skip_spill_overwrite_update: bool,
+}
+
+pub(crate) fn should_spill_to_disk(dirty_bytes: u64, avail_bytes: u64) -> bool {
+    let required = MIN_FREE_DISK_HEADROOM_BYTES.saturating_add(dirty_bytes.saturating_mul(2));
+    avail_bytes >= required
 }
 
 fn spill_aad(pgno: u32, off: u64) -> [u8; 12] {
@@ -95,6 +106,7 @@ impl DirtyPageBuffer {
             ram: BTreeMap::new(),
             spill: None,
             spill_events: 0,
+            spill_skipped_low_disk: false,
             skip_spill_overwrite_update: false,
         }
     }
@@ -191,7 +203,28 @@ impl DirtyPageBuffer {
         if self.spill.is_some() {
             return Ok(());
         }
-        let path = std::env::temp_dir().join(format!("litebucket-txn-{}.spill", uuid::Uuid::new_v4()));
+        let dir = default_disk_cache_dir();
+        let spill_dir = if ensure_private_dir(&dir).is_ok() {
+            dir
+        } else {
+            std::env::temp_dir()
+        };
+        let dirty_bytes = (self.ram.len() as u64).saturating_mul(self.stored_page_len() as u64);
+        if let Some(avail) = available_disk_bytes(&spill_dir)
+            && !should_spill_to_disk(dirty_bytes, avail)
+        {
+            if !self.spill_skipped_low_disk {
+                self.spill_skipped_low_disk = true;
+                warn!(
+                    dir = %spill_dir.display(),
+                    dirty_bytes,
+                    available_bytes = avail,
+                    "skipping transaction spill-to-disk: filesystem free space is tight; keeping dirty pages in RAM"
+                );
+            }
+            return Ok(());
+        }
+        let path = spill_dir.join(format!("litebucket-txn-{}.spill", uuid::Uuid::new_v4()));
         let mut opts = OpenOptions::new();
         opts.create_new(true).read(true).write(true);
         #[cfg(unix)]
@@ -200,6 +233,9 @@ impl DirtyPageBuffer {
             opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
         let mut file = opts.open(&path)?;
+        // Hold an exclusive advisory flock so `sweep_orphaned_caches` never disturbs a live spill
+        // file while immediately reclaiming orphans left behind if this process is `SIGKILL`'d.
+        let _ = file.try_lock();
         struct UnlinkOnDrop(Option<PathBuf>);
         impl Drop for UnlinkOnDrop {
             fn drop(&mut self) {
@@ -265,8 +301,9 @@ impl DirtyPageBuffer {
 
     pub fn clear(&mut self) {
         self.ram.clear();
-        // Dropping `SpillFile` automatically unlinks the temporary file in `/tmp`!
+        // Dropping `SpillFile` automatically unlinks the temporary spill file!
         self.spill = None;
+        self.spill_skipped_low_disk = false;
     }
 
     /// Collect all touched `chunk_idx` values for chunked commit streaming.
@@ -440,5 +477,36 @@ mod tests {
         assert_eq!(buf.spill.as_ref().unwrap().next_offset, prev_next_off);
         assert_eq!(buf.len(), 17);
         assert_eq!(buf.get(1).unwrap()[0], 1);
+    }
+
+    #[test]
+    fn spill_headroom_guard_and_orphan_sweep_protect_tight_cloud_pods() {
+        let mib = 1024 * 1024u64;
+        // 32 MiB dirty requires 64 MiB headroom + 64 MiB (2x) = 128 MiB free
+        assert!(!should_spill_to_disk(32 * mib, 100 * mib));
+        assert!(should_spill_to_disk(32 * mib, 128 * mib));
+
+        // Orphaned unlocked `.spill` file in a private dir is swept cleanly while a live locked
+        // spill file is untouched!
+        let dir = std::env::temp_dir().join(format!("lb-spill-sweep-{}", uuid::Uuid::new_v4()));
+        ensure_private_dir(&dir).unwrap();
+        let orphan = dir.join(format!("litebucket-txn-{}.spill", uuid::Uuid::new_v4()));
+        std::fs::write(&orphan, vec![0xABu8; 4096]).unwrap();
+        let live = dir.join(format!("litebucket-txn-{}.spill", uuid::Uuid::new_v4()));
+        let live_file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&live)
+            .unwrap();
+        live_file.try_lock().unwrap();
+        std::fs::write(&live, vec![0xCDu8; 4096]).unwrap();
+
+        let removed = crate::disk_cache::sweep_orphaned_caches(&dir);
+        assert_eq!(removed, 1);
+        assert!(!orphan.exists());
+        assert!(live.exists());
+        drop(live_file);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

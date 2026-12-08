@@ -35,7 +35,7 @@ const INDEX_FORMAT_VERSION: u32 = 3;
 pub const MIN_FREE_DISK_HEADROOM_BYTES: u64 = 64 * 1024 * 1024;
 
 #[cfg(unix)]
-fn available_disk_bytes(dir: &Path) -> Option<u64> {
+pub(crate) fn available_disk_bytes(dir: &Path) -> Option<u64> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     let c_path = CString::new(dir.as_os_str().as_bytes()).ok()?;
@@ -53,7 +53,7 @@ fn available_disk_bytes(dir: &Path) -> Option<u64> {
 }
 
 #[cfg(not(unix))]
-fn available_disk_bytes(_dir: &Path) -> Option<u64> {
+pub(crate) fn available_disk_bytes(_dir: &Path) -> Option<u64> {
     None
 }
 
@@ -129,7 +129,7 @@ pub fn default_disk_cache_dir() -> PathBuf {
     }
 }
 
-fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     if !dir.exists() {
         std::fs::create_dir_all(dir)?;
         #[cfg(unix)]
@@ -196,11 +196,14 @@ fn open_private_file(path: &Path, truncate: bool, create_new: bool) -> std::io::
     Ok(file)
 }
 
-/// Sweep orphaned ephemeral `l2-*.bin` files left behind in `dir` by crashed / `SIGKILL`'d
-/// processes whose advisory `flock` is no longer held.
+/// Sweep orphaned ephemeral `l2-*.bin`, transaction spill (`litebucket-txn-*.spill`), and stale
+/// `l2-persist-*.idx.json.tmp.*` files left behind in `dir` by crashed / `SIGKILL`'d processes
+/// whose advisory `flock` is no longer held.
 ///
-/// - Never touches `l2-persist-*` files, symlinks, non-regular files, or files owned by another user.
-/// - Never disturbs live sibling processes (which hold an exclusive `flock` on their `l2-*.bin`).
+/// - Never touches active `l2-persist-*.bin` / `.idx.json` files, symlinks, non-regular files, or
+///   files owned by another user.
+/// - Never disturbs live sibling processes (which hold an exclusive `flock` on their `l2-*.bin`
+///   and `litebucket-txn-*.spill` files).
 /// - Skips brand-new 0-byte files modified `< 2s` ago to avoid racing a sibling mid-creation.
 ///
 /// Returns the number of orphaned files removed.
@@ -221,10 +224,14 @@ pub fn sweep_orphaned_caches(dir: &Path) -> usize {
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if !name_str.starts_with("l2-")
-            || name_str.starts_with("l2-persist-")
-            || !name_str.ends_with(".bin")
-        {
+        let is_ephemeral_l2 = name_str.starts_with("l2-")
+            && !name_str.starts_with("l2-persist-")
+            && name_str.ends_with(".bin");
+        let is_txn_spill =
+            name_str.starts_with("litebucket-txn-") && name_str.ends_with(".spill");
+        let is_stale_idx_tmp =
+            name_str.starts_with("l2-persist-") && name_str.contains(".idx.json.tmp.");
+        if !is_ephemeral_l2 && !is_txn_spill && !is_stale_idx_tmp {
             continue;
         }
         let path = entry.path();
@@ -240,6 +247,16 @@ pub fn sweep_orphaned_caches(dir: &Path) -> usize {
             if meta.uid() != euid {
                 continue;
             }
+        }
+        if is_stale_idx_tmp {
+            // Only remove stale index tmp files older than 60s so we never race an active atomic rename.
+            if let Ok(modified) = meta.modified()
+                && now.duration_since(modified).unwrap_or(Duration::ZERO) >= Duration::from_secs(60)
+                && std::fs::remove_file(&path).is_ok()
+            {
+                removed += 1;
+            }
+            continue;
         }
         // Protect a brand-new 0-byte file that a sibling process just created microseconds ago
         // before calling `try_lock()`.
@@ -412,6 +429,7 @@ impl DiskPageCache {
                 effective_max_bytes,
                 None,
                 encrypted,
+                true,
             )?
         } else {
             Self::open_ephemeral_inner(dir, page_size, effective_max_bytes, None, encrypted)?
@@ -493,7 +511,15 @@ impl DiskPageCache {
         encryption_key: Option<EncryptionKey>,
     ) -> std::io::Result<Self> {
         let encrypted = encryption_key.is_some();
-        Self::open_persistent_inner(dir, cache_name, page_size, max_bytes, encryption_key, encrypted)
+        Self::open_persistent_inner(
+            dir,
+            cache_name,
+            page_size,
+            max_bytes,
+            encryption_key,
+            encrypted,
+            false,
+        )
     }
 
     fn open_persistent_inner(
@@ -503,6 +529,7 @@ impl DiskPageCache {
         max_bytes: usize,
         encryption_key: Option<EncryptionKey>,
         encrypted: bool,
+        enforce_ephemeral_clamp: bool,
     ) -> std::io::Result<Self> {
         ensure_private_dir(dir)?;
         let _ = sweep_orphaned_caches(dir);
@@ -514,8 +541,35 @@ impl DiskPageCache {
         let file = open_private_file(&path, false, false)?;
         if file.try_lock().is_err() {
             // Another process already owns this persistent cache — fall back to a private
-            // ephemeral cache rather than risking concurrent ring corruption.
-            return Self::open_ephemeral_inner(dir, page_size, max_bytes, encryption_key, encrypted);
+            // ephemeral cache, re-clamping strictly against ACTUAL free space (never crediting
+            // the sibling process's existing persistent file!).
+            let fallback_max = if enforce_ephemeral_clamp
+                && let Some(avail) = available_disk_bytes(dir)
+            {
+                let clamped =
+                    clamp_l2_bytes_for_available_space(max_bytes, page_size, avail, 0, false);
+                if clamped == 0 {
+                    warn!(
+                        dir = %dir.display(),
+                        available_bytes = avail,
+                        "persistent L2 lock held by sibling and free disk headroom < 64 MiB; skipping ephemeral fallback (running L1 RAM + S3 only)"
+                    );
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::StorageFull,
+                        "insufficient free disk headroom for ephemeral L2 fallback",
+                    ));
+                }
+                clamped
+            } else {
+                max_bytes
+            };
+            return Self::open_ephemeral_inner(
+                dir,
+                page_size,
+                fallback_max,
+                encryption_key,
+                encrypted,
+            );
         }
 
         let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);

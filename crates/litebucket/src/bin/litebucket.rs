@@ -404,15 +404,26 @@ async fn cmd_verify(args: &[String]) -> Result<u8, Box<dyn std::error::Error + S
             "litebucket-verify-{}.sqlite3",
             uuid::Uuid::new_v4()
         ));
-        let pull_res = pull_sqlite_file_with_store_opts(
+        struct VerifyTmpGuard(std::path::PathBuf);
+        impl Drop for VerifyTmpGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+                for suffix in ["-wal", "-shm", "-journal"] {
+                    let mut sidecar = self.0.as_os_str().to_os_string();
+                    sidecar.push(suffix);
+                    let _ = std::fs::remove_file(std::path::PathBuf::from(sidecar));
+                }
+            }
+        }
+        let _tmp_guard = VerifyTmpGuard(tmp_path.clone());
+        let rep = pull_sqlite_file_with_store_opts(
             Arc::clone(&store),
             &prefix,
             &tmp_path,
             None,
             eff_key,
-        );
-        let _ = std::fs::remove_file(&tmp_path);
-        let rep = pull_res.map_err(|e| e.to_string())?;
+        )
+        .map_err(|e| e.to_string())?;
         Ok(serde_json::json!({
             "ok": rep.integrity_check == "ok",
             "prefix": rep.prefix,
