@@ -60,7 +60,7 @@ LiteBucket uses zero custom mode flags and never guesses between persistent disk
 | `write_forwarding_prefix(prefix)` | `LITEBUCKET_PREFIX` | Scope write forwarding to one prefix. |
 | `without_shutdown_flush()` | flush on | Disable `SIGTERM` drain / `flush_all_open_dbs` listener. |
 
-### Caching, Warmup, Boot Packs, Readahead & Sizing Tiers (`0.5.0`)
+### Caching, Warmup, Boot Packs, Readahead & Sizing Tiers (`0.5.1`)
 
 LiteBucket uses one unified RAM-first model (`ram_cache_mb`, `disk_cache_mb`, `warmup`, `hotlist`), paired with automatic cold-path optimizations (zero extra config):
 
@@ -177,7 +177,7 @@ For standard AWS S3, only **3 variables** are required (`LITEBUCKET_BUCKET`, `AW
 - `laravel_litebucket::flush_all_open_dbs()` — graceful shutdown / `SIGTERM` handoff: flushes all staged commits **and** releases distributed `write_lock.json` leases immediately. (Avoid calling this inside HTTP request handlers!)
 - `laravel_litebucket::with_retry(3, || async { ... }).await?` — retry transient `SQLITE_BUSY` / HTTP `412` contention in Strict mode.
 - `laravel_litebucket::encode_bookmark(prefix, txid)` / `decode_bookmark(token)` / `catch_up_to_bookmark(prefix, token, timeout)` — opaque prefix-bound causal session bookmarks (`lb1:<prefix_hash>:<txid>`) for explicit read-your-writes consistency across API clients, workers, and read replicas.
-- `LITEBUCKET_ADVERTISE_ADDR=http://10.0.1.42:8080` — enables automatic `WriteForwardingMiddleware` with HTTP/2 multiplexing, HMAC-SHA256 loop protection, canonical SSRF peer validation (blocking metadata IPs, IPv4-mapped IPv6, userinfo, and path injection), and **deterministic read-your-writes** via HMAC-SHA256 `_lb_txid` cookies.
+- `LITEBUCKET_ADVERTISE_ADDR=http://10.0.1.42:8080` — enables automatic `WriteForwardingMiddleware` with HTTP/2 multiplexing, HMAC-SHA256 loop protection, canonical SSRF peer validation (blocking metadata IPs, IPv4-mapped IPv6, userinfo, and path injection), **Primary→Standby commit push invalidations** (`POST /_litebucket/notify`, auto-discovered from `X-LiteBucket-Peer` or configured via `LITEBUCKET_STANDBY_PEERS`) with exponential backoff during quiet periods, and **deterministic read-your-writes** via HMAC-SHA256 `_lb_txid` cookies.
 - `LITEBUCKET_STANDBY_IDLE_SECS=30` — pauses background standby polling for tenants idle longer than N seconds (`0` disables), cutting idle read-replica R2 `LIST` traffic by 95–99%.
 - **Wall-clock PITR rollups:** Disk replication retains 7 days (`LITEBUCKET_RETAIN_HOURS=168`) by default, rolling up L0 frames into immutable 5-minute L1 and 1-hour L2 frames via `PUT If-None-Match: *` with O(log N) retention GC.
 - `laravel_litebucket::metrics_prometheus()` — Prometheus exposition text (L1/L2 cache hits & misses, `litebucket_hotlist_pages_warmed`, `litebucket_singleflight_coalesced_total`, `litebucket_cold_scatter_warnings_total`, and `litebucket_s3_range_get_duration_ms_{bucket,sum,count}` latency histogram); `all_open_dbs_stats()` — structured stats per open DB. A rate-limited `tracing::warn!` also fires if `>= 50` uncoalesced 1-page cold misses hit S3 within 1 s.
@@ -198,5 +198,5 @@ For standard AWS S3, only **3 variables** are required (`LITEBUCKET_BUCKET`, `AW
 - `sqlite:pull [--prefix p] [--at=-1h] -o out.sqlite3` — download a consistent local `.sqlite3` copy
 - `sqlite:rekey [--prefix p] [--tenant-key-id t]` — zero-downtime AES-256-GCM key rotation
 - `sqlite:clone --from a --to b [--redact scrub.sql] [--force]` — zero-download S3 `CopyObject` or redacted clone
-- `sqlite:branch --from a --to b [--at=-10m | --txid N] [--force]` — instant zero-download CoW or PITR database branch
+- `sqlite:branch --from a --to b [--copy] [--at=-10m | --txid N] [--force]` — instant 1-PUT virtual CoW branch (0 chunk copies, fail-closed parent GC pins) or `--copy`/PITR branch
 - `sqlite:shred --prefix p --yes` — permanently delete every object under a prefix

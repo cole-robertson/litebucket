@@ -159,6 +159,56 @@ pub struct SnapshotManifest {
     /// 10 MB – 10 GB DBs hydrate the entire B-tree spine in ONE single GET!
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot_pack_key: Option<String>,
+    /// Ancestor prefixes for instant 1-PUT virtual CoW branches (Neon-style branching).
+    /// Chunks or boot packs under `{parent}/snapshots/` are immutable shared parent objects:
+    /// reads fetch them with zero copies, compaction rewrites only dirty chunks under this
+    /// branch's own prefix, and parent Phase 3 GC preserves any chunk pinned under
+    /// `{parent}/branches/*.json`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parent_prefixes: Vec<String>,
+}
+
+/// Pin marker stored under `{parent_prefix}/branches/{hash}.json` so parent compaction GC never
+/// deletes immutable snapshot chunks still referenced by a live virtual CoW branch.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct BranchPinRecord {
+    pub branch_prefix: String,
+    pub manifest_txid: u64,
+    pub pinned_keys: Vec<String>,
+    pub created_at_ms: i64,
+}
+
+pub(crate) const MAX_VIRTUAL_BRANCH_ANCESTORS: usize = 16;
+
+/// Deterministic object key for a virtual CoW branch pin marker under `owner_prefix_slash`.
+pub(crate) fn branch_pin_object_key(owner_prefix_slash: &str, branch_prefix_slash: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(branch_prefix_slash.as_bytes());
+    let mut id = String::with_capacity(16);
+    for b in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(id, "{b:02x}");
+    }
+    format!("{owner_prefix_slash}branches/{id}.json")
+}
+
+/// Delete ancestor `branches/{hash}.json` GC pin markers that were referenced by `prev_parents`
+/// but are no longer referenced by `new_parents` after a manifest replacement (compaction,
+/// chunk commit, or rekey).
+pub(crate) fn release_retired_branch_pins(
+    s3: &dyn BlockingObjectStore,
+    branch_prefix_slash: &str,
+    prev_parents: &[String],
+    new_parents: &[String],
+) {
+    for parent in prev_parents {
+        if !new_parents.iter().any(|p| p == parent)
+            && let Ok(parent_ps) = crate::ops::canonical_prefix_slash(parent, false)
+        {
+            let pin_key = branch_pin_object_key(&parent_ps, branch_prefix_slash);
+            let _ = s3.delete_object(&pin_key);
+        }
+    }
 }
 
 /// Detect whether `page` is a SQLite structural B-tree page worth prioritizing in cold L1 warmup:
@@ -338,16 +388,32 @@ pub(crate) fn validate_snapshot_manifest(
         ))));
     }
     let snapshots_prefix = format!("{prefix_slash}snapshots/");
-    if !manifest.snapshot_key.is_empty()
-        && !is_safe_snapshot_object_key(&manifest.snapshot_key, &snapshots_prefix)
-    {
+    if manifest.parent_prefixes.len() > MAX_VIRTUAL_BRANCH_ANCESTORS {
+        return Err(VfsError::S3(S3Error::Config(format!(
+            "manifest parent_prefixes count {} exceeds max {}",
+            manifest.parent_prefixes.len(),
+            MAX_VIRTUAL_BRANCH_ANCESTORS
+        ))));
+    }
+    let mut allowed_snaps: Vec<String> = Vec::with_capacity(1 + manifest.parent_prefixes.len());
+    allowed_snaps.push(snapshots_prefix.clone());
+    for parent in &manifest.parent_prefixes {
+        let p_slash = crate::ops::canonical_prefix_slash(parent, false)?;
+        allowed_snaps.push(format!("{p_slash}snapshots/"));
+    }
+    let is_allowed_snap = |key: &str| {
+        allowed_snaps
+            .iter()
+            .any(|pfx| is_safe_snapshot_object_key(key, pfx))
+    };
+    if !manifest.snapshot_key.is_empty() && !is_allowed_snap(&manifest.snapshot_key) {
         return Err(VfsError::S3(S3Error::Config(format!(
             "manifest snapshot_key {:?} escapes prefix {:?}",
             manifest.snapshot_key, snapshots_prefix
         ))));
     }
     if let Some(ref bp_key) = manifest.boot_pack_key
-        && !is_safe_snapshot_object_key(bp_key, &snapshots_prefix)
+        && !is_allowed_snap(bp_key)
     {
         return Err(VfsError::S3(S3Error::Config(format!(
             "manifest boot_pack_key {:?} escapes prefix {:?}",
@@ -361,7 +427,7 @@ pub(crate) fn validate_snapshot_manifest(
                 chunk.chunk_idx
             ))));
         }
-        if !is_safe_snapshot_object_key(&chunk.key, &snapshots_prefix) {
+        if !is_allowed_snap(&chunk.key) {
             return Err(VfsError::S3(S3Error::Config(format!(
                 "manifest chunk key {:?} escapes prefix {:?}",
                 chunk.key, snapshots_prefix
@@ -1356,6 +1422,7 @@ struct DbInner {
     auto_refresh_on_lock: bool,
     refresh_interval_ms: u64,
     last_refresh: Option<Instant>,
+    standby_unchanged_polls: u32,
     sync_mode: SyncMode,
     flush_interval_ms: u64,
     flush_max_pages: usize,
@@ -3174,6 +3241,14 @@ impl DbInner {
                     }
                     match self.s3.put_if_match(&mkey, manifest_bytes.clone(), &existing.etag) {
                         Ok(_) => {
+                            if let Ok(prev) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
+                                release_retired_branch_pins(
+                                    self.s3.as_ref(),
+                                    &prefix_slash,
+                                    &prev.parent_prefixes,
+                                    &manifest.parent_prefixes,
+                                );
+                            }
                             self.last_compacted_txid = self.last_compacted_txid.max(txid);
                             self.compactions += 1;
                             if !manifest.chunks.is_empty()
@@ -4292,6 +4367,41 @@ fn gc_and_rollup_ltx_history_with_config(
     // Fast path: 0 S3 GETs whenever no orphan snapshot chunks exist!
     let mut safe_to_delete_orphans = true;
     if !orphan_candidates.is_empty() && !skip_live_snap_protection {
+        // Protect any snapshot chunks pinned by live virtual CoW branches (`{prefix}/branches/*.json`).
+        // Fail closed on any list/read/parse error so a parent compaction can NEVER break a branch.
+        if let Some(prefix_root) = snapshots_prefix.strip_suffix("snapshots/") {
+            let branches_prefix = format!("{prefix_root}branches/");
+            match s3.list_prefix(&branches_prefix) {
+                Ok(pin_objs) => {
+                    for pin_obj in pin_objs {
+                        if !pin_obj.key.ends_with(".json") {
+                            continue;
+                        }
+                        match s3
+                            .get_object(&pin_obj.key)
+                            .ok()
+                            .and_then(|o| serde_json::from_slice::<BranchPinRecord>(&o.body).ok())
+                        {
+                            Some(rec) => {
+                                for k in rec.pinned_keys {
+                                    live_snap_keys.insert(k);
+                                }
+                            }
+                            None => {
+                                safe_to_delete_orphans = false;
+                                break;
+                            }
+                        }
+                    }
+                    orphan_candidates.retain(|(_, k)| !live_snap_keys.contains(k.as_str()));
+                }
+                Err(_) => {
+                    safe_to_delete_orphans = false;
+                }
+            }
+        }
+    }
+    if safe_to_delete_orphans && !orphan_candidates.is_empty() && !skip_live_snap_protection {
         // Only L0 frames can ever be `LTX_FLAG_CHUNK_COMMIT` (L1/L2 rollups are strictly
         // incremental page merges), so every rolled-up L1/L2 frame is skipped with 0 S3 GETs!
         let retained_l0: Vec<(u64, String)> = eligible
@@ -4681,6 +4791,7 @@ fn build_chunked_manifest_and_upload(
                 hot_page_ranges: Vec::new(),
                 db_checksum: Some(0),
                 boot_pack_key: None,
+                parent_prefixes: Vec::new(),
             },
             BTreeSet::new(),
         ));
@@ -5057,6 +5168,26 @@ fn build_chunked_manifest_and_upload(
         None
     };
 
+    let own_snaps = format!("{prefix_slash}snapshots/");
+    let mut parent_prefixes: Vec<String> = Vec::new();
+    let mut record_parent = |key: &str| {
+        if !key.is_empty()
+            && !key.starts_with(&own_snaps)
+            && let Some((owner_ps, _)) = key.split_once("snapshots/")
+        {
+            let p = owner_ps.trim_end_matches('/');
+            if !p.is_empty() && !parent_prefixes.iter().any(|x| x == p) {
+                parent_prefixes.push(p.to_string());
+            }
+        }
+    };
+    for c in &final_chunks {
+        record_parent(&c.key);
+    }
+    if let Some(ref bp) = boot_pack_key {
+        record_parent(bp);
+    }
+
     Ok((
         SnapshotManifest {
             snapshot_txid: txid,
@@ -5070,6 +5201,7 @@ fn build_chunked_manifest_and_upload(
             hot_page_ranges,
             db_checksum,
             boot_pack_key,
+            parent_prefixes,
         },
         structural_set,
     ))
@@ -5615,6 +5747,14 @@ fn compact_and_gc_detached(
                     }
                 match s3.put_if_match(&mkey, manifest_bytes.clone(), &existing.etag) {
                     Ok(_) => {
+                        if let Ok(prev) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
+                            release_retired_branch_pins(
+                                s3.as_ref(),
+                                prefix_slash,
+                                &prev.parent_prefixes,
+                                &manifest.parent_prefixes,
+                            );
+                        }
                         cas_committed = true;
                         break;
                     }
@@ -6074,6 +6214,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages(
             hot_page_ranges,
             db_checksum,
             boot_pack_key: None,
+            parent_prefixes: Vec::new(),
         };
         let manifest_json = serde_json::to_vec(&manifest).unwrap();
         let ltx_bytes = encode_chunk_commit_ltx(
@@ -6625,6 +6766,14 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                                 break;
                             }
                         if s3.put_if_match(&mkey, manifest_json.clone(), &existing.etag).is_ok() {
+                            if let Ok(prev) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
+                                release_retired_branch_pins(
+                                    s3.as_ref(),
+                                    &prefix_slash,
+                                    &prev.parent_prefixes,
+                                    &manifest.parent_prefixes,
+                                );
+                            }
                             break;
                         }
                     }
@@ -6685,6 +6834,10 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         };
         g.publishing_commit = false;
         g.sync_fast_read();
+        drop(g);
+        if res.is_ok() {
+            fire_commit_push_hook(&prefix, next_txid);
+        }
         res
     } else if g.sync_mode == SyncMode::Batched {
         // If an MVCC reader entered SHARED while this writer was in xWrite, briefly wait for it
@@ -6968,6 +7121,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                 g.flushes += 1;
                 g.fenced = false;
                 g.last_write_at = Some(Instant::now());
+                g.standby_unchanged_polls = 0;
                 g.maybe_auto_compact();
                 Ok(())
             }
@@ -7000,6 +7154,10 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         };
         g.publishing_commit = false;
         g.sync_fast_read();
+        drop(g);
+        if res.is_ok() {
+            fire_commit_push_hook(&prefix, next_txid);
+        }
         res
     }
 }
@@ -7344,7 +7502,10 @@ fn flush_staged_unlocked_impl(
                 g.staged_since = None;
             }
             g.sync_fast_read();
+            g.standby_unchanged_polls = 0;
             g.maybe_auto_compact();
+            drop(g);
+            fire_commit_push_hook(&prefix, next_txid);
             Ok(true)
         }
         Err(VfsError::Fenced) => {
@@ -7770,13 +7931,24 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                 }
                 if g.shared_readers.is_empty() && g.writer_owner.is_none() {
                     g.pending_refresh = None;
+                    let prev_tx = g.current_txid;
                     let _ = g.apply_preloaded_snapshot(snap);
+                    if g.current_txid > prev_tx {
+                        g.standby_unchanged_polls = 0;
+                    } else {
+                        g.standby_unchanged_polls = g.standby_unchanged_polls.saturating_add(1).min(3);
+                    }
                 } else if snap.current_txid > g.current_txid {
+                    g.standby_unchanged_polls = 0;
                     g.stash_pending_refresh(PendingRemoteRefresh::Snapshot(Box::new(snap)));
+                } else {
+                    g.standby_unchanged_polls = g.standby_unchanged_polls.saturating_add(1).min(3);
                 }
                 return;
             }
             if keys.is_empty() {
+                let mut g = inner.lock();
+                g.standby_unchanged_polls = g.standby_unchanged_polls.saturating_add(1).min(3);
                 return;
             }
             let Ok(fetched) = fetch_ltx_headers_batch(&s3, &keys) else {
@@ -7810,6 +7982,7 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
             }
             // CRITICAL SNAPSHOT ISOLATION: never swap `page_index` / evict `cache` while any
             // connection holds `SQLITE_LOCK_SHARED`! Defer until `shared_readers` becomes empty.
+            g.standby_unchanged_polls = 0;
             if g.shared_readers.is_empty() && g.writer_owner.is_none() {
                 let _ = g.apply_fetched_frames(frames);
             } else {
@@ -8766,6 +8939,11 @@ fn ensure_global_scheduler_started() {
                                 let recently_active = idle_limit
                                     .map(|lim| g.last_activity_at.elapsed() < lim)
                                     .unwrap_or(true);
+                                let eff_refresh_ms = g
+                                    .refresh_interval_ms
+                                    .saturating_mul(1u64 << g.standby_unchanged_polls.min(3))
+                                    .min(5_000)
+                                    .max(g.refresh_interval_ms);
                                 let do_refresh = recently_active
                                     && g.auto_refresh_on_lock
                                     && g.refresh_interval_ms > 0
@@ -8775,7 +8953,7 @@ fn ensure_global_scheduler_started() {
                                     && g.last_refresh
                                         .map(|t| {
                                             t.elapsed()
-                                                >= Duration::from_millis(g.refresh_interval_ms)
+                                                >= Duration::from_millis(eff_refresh_ms)
                                         })
                                         .unwrap_or(true);
                                 let peer_flag = if do_refresh {
@@ -8984,6 +9162,69 @@ pub fn flush_staged_prefix_or_all(prefix: Option<&str>) -> Result<u64, VfsError>
         }
     }
     Ok(max_txid)
+}
+
+type CommitPushHook = Arc<dyn Fn(&str, u64) + Send + Sync>;
+
+static COMMIT_PUSH_HOOK: OnceLock<RwLock<Option<CommitPushHook>>> = OnceLock::new();
+
+/// Register a non-blocking process-wide callback invoked right after any local commit is
+/// durably published to S3/R2 (`(prefix, new_txid)`). Used by `WriteForwardingMiddleware` to push
+/// sub-RTT invalidation notices to standby replicas.
+pub fn set_commit_push_hook(hook: Option<CommitPushHook>) {
+    *COMMIT_PUSH_HOOK
+        .get_or_init(|| RwLock::new(None))
+        .write() = hook;
+}
+
+pub(crate) fn fire_commit_push_hook(prefix: &str, txid: u64) {
+    let hook = COMMIT_PUSH_HOOK
+        .get()
+        .and_then(|lock| lock.read().clone());
+    if let Some(cb) = hook {
+        cb(prefix, txid);
+    }
+}
+
+/// Immediately wake standby catch-up for any open read-replica DB matching `prefix` whose
+/// `current_txid < min_txid`, bypassing adaptive standby polling backoff for sub-RTT freshness.
+/// Returns `true` if at least one open DB was woken.
+pub fn notify_remote_commit(prefix: &str, min_txid: u64) -> bool {
+    let clean = prefix.trim_matches('/');
+    if clean.is_empty() {
+        return false;
+    }
+    let arcs: Vec<Arc<Mutex<DbInner>>> = {
+        let mut list = open_dbs().lock();
+        list.retain(|w| w.strong_count() > 0);
+        list.iter()
+            .filter_map(|w| w.upgrade())
+            .filter(|a| a.lock().prefix.trim_matches('/') == clean)
+            .collect()
+    };
+    let mut woke = false;
+    for arc in arcs {
+        let should_wake = {
+            let mut g = arc.lock();
+            g.standby_unchanged_polls = 0;
+            g.last_activity_at = Instant::now();
+            if g.pin_txid.is_none()
+                && !g.has_staged()
+                && g.flushing_pages.is_empty()
+                && g.current_txid < min_txid
+            {
+                g.last_refresh = Some(Instant::now());
+                true
+            } else {
+                false
+            }
+        };
+        if should_wake {
+            spawn_background_catch_up(arc);
+            woke = true;
+        }
+    }
+    woke
 }
 
 /// Synchronously catch up open read-replica DB(s) matching `prefix` (or all open DBs when `None`)
@@ -9674,6 +9915,7 @@ impl S3SqliteDb {
             auto_refresh_on_lock: opts.auto_refresh_on_lock,
             refresh_interval_ms: opts.refresh_interval_ms,
             last_refresh: None,
+            standby_unchanged_polls: 0,
             sync_mode: opts.sync_mode,
             flush_interval_ms: opts.flush_interval_ms,
             flush_max_pages: opts.flush_max_pages,
@@ -10126,6 +10368,7 @@ impl S3SqliteDb {
                 hot_page_ranges: Vec::new(),
                 db_checksum: Some(0),
                 boot_pack_key: None,
+                parent_prefixes: Vec::new(),
             });
         }
         let total_chunks = cp.div_ceil(chunk_pages);
@@ -10202,6 +10445,7 @@ impl S3SqliteDb {
             hot_page_ranges,
             db_checksum: Some(total_checksum),
             boot_pack_key: None,
+            parent_prefixes: Vec::new(),
         })
     }
 
@@ -12350,6 +12594,7 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         auto_refresh_on_lock: auto_refresh,
         refresh_interval_ms,
         last_refresh: None,
+        standby_unchanged_polls: 0,
         sync_mode,
         flush_interval_ms,
         flush_max_pages,
@@ -14681,6 +14926,7 @@ mod tests {
             hot_page_ranges: Vec::new(),
             db_checksum: None,
             boot_pack_key: None,
+            parent_prefixes: Vec::new(),
         };
         let gc_res = gc_and_rollup_ltx_history_with_config(
             &store4,
@@ -15940,6 +16186,7 @@ mod tests {
             hot_page_ranges: Vec::new(),
             db_checksum: None,
             boot_pack_key: None,
+            parent_prefixes: Vec::new(),
         };
         assert!(validate_snapshot_manifest(&base, "app/", false).is_ok());
 
@@ -16258,6 +16505,7 @@ mod tests {
             hot_page_ranges: ranges,
             db_checksum: None,
             boot_pack_key: None,
+            parent_prefixes: Vec::new(),
         };
         validate_snapshot_manifest(&manifest, "big/", false).unwrap();
     }
@@ -16992,6 +17240,7 @@ mod tests {
             hot_page_ranges: vec![[1, 1]],
             db_checksum: None,
             boot_pack_key: None,
+            parent_prefixes: Vec::new(),
         };
         store
             .put_object("ten-gb/manifest.json", serde_json::to_vec(&manifest).unwrap())

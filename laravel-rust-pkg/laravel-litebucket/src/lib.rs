@@ -63,11 +63,12 @@ pub use litebucket_vfs::{
     CdcCommitEvent, CloneReport, CompactGcReport, EncryptionKey, InspectReport, LtxFrameInfo,
     PullReport, RepairReport, SharedRamCache, ShredReport, SyncMode, VfsError, VfsStats,
     WarmupMode, all_open_dbs_prometheus_metrics, all_open_dbs_stats, begin_shutdown_drain,
-    bookmark_prefix_hash, catch_up_to_bookmark, catch_up_to_txid, current_write_owner_addr,
-    current_write_owner_addr_or_probe, decode_bookmark, default_disk_cache_dir,
-    effective_txid_for_prefix, encode_bookmark, flush_all_open_dbs, flush_prefix,
-    flush_staged_dbs, invalidate_cached_write_owner, is_draining, parse_litebucket_url,
-    pull_sqlite_file, repair_prefix_with_store, repair_prefix_with_store_opts, sanitize_tenant_id,
+    bookmark_prefix_hash, branch_sqlite_prefix_with_store_keys, catch_up_to_bookmark,
+    catch_up_to_txid, current_write_owner_addr, current_write_owner_addr_or_probe, decode_bookmark,
+    default_disk_cache_dir, effective_txid_for_prefix, encode_bookmark, flush_all_open_dbs,
+    flush_prefix, flush_staged_dbs, invalidate_cached_write_owner, is_draining,
+    notify_remote_commit, parse_litebucket_url, pull_sqlite_file, repair_prefix_with_store,
+    repair_prefix_with_store_opts, sanitize_tenant_id, set_commit_push_hook,
     set_global_ram_cache_mb, sweep_orphaned_caches, try_flush_all_open_dbs,
 };
 
@@ -1617,6 +1618,7 @@ async fn try_forward_to_write_owner(
         if is_hop_by_hop_header(name)
             || name.eq_ignore_ascii_case("content-length")
             || name.eq_ignore_ascii_case("x-litebucket-forwarded")
+            || name.eq_ignore_ascii_case("x-litebucket-peer")
         {
             continue;
         }
@@ -1640,6 +1642,11 @@ async fn try_forward_to_write_owner(
         )));
     };
     out = out.header("x-litebucket-forwarded", fwd_val);
+    if let Some(my_addr) = std_env_non_empty("LITEBUCKET_ADVERTISE_ADDR")
+        && let Some(signed_peer) = sign_standby_peer_header(&my_addr)
+    {
+        out = out.header("x-litebucket-peer", signed_peer);
+    }
     if !body_bytes.is_empty() {
         out = out.body(body_bytes.clone());
     }
@@ -1848,12 +1855,268 @@ impl WriteForwardingMiddleware {
     }
 }
 
+const COMMIT_NOTIFY_PATH: &str = "/_litebucket/notify";
+const COMMIT_NOTIFY_REPLAY_WINDOW_SECS: u64 = 60;
+const MAX_KNOWN_STANDBY_PEERS: usize = 32;
+const STANDBY_PEER_TTL_SECS: u64 = 300;
+const COMMIT_PUSH_DEBOUNCE_MS: u64 = 25;
+
+static KNOWN_STANDBY_PEERS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+> = std::sync::OnceLock::new();
+static LAST_PUSH_BY_PREFIX: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+> = std::sync::OnceLock::new();
+
+fn notify_hmac_key() -> Option<String> {
+    let secret = base_cluster_secret()?;
+    Some(litebucket_cas::sigv4::hmac_sha256_hex(
+        secret.as_bytes(),
+        b"litebucket-notify-v1",
+    ))
+}
+
+fn sign_standby_peer_header(peer_url: &str) -> Option<String> {
+    let key = notify_hmac_key()?;
+    let trimmed = peer_url.trim().trim_end_matches('/');
+    let mac = litebucket_cas::sigv4::hmac_sha256_hex(
+        key.as_bytes(),
+        format!("peer:{trimmed}").as_bytes(),
+    );
+    Some(format!("{trimmed}|{}", &mac[..32]))
+}
+
+fn verify_and_extract_standby_peer(header: Option<&str>) -> Option<String> {
+    let raw = header?.trim();
+    let (url, sig) = raw.rsplit_once('|')?;
+    let key = notify_hmac_key()?;
+    let expected = litebucket_cas::sigv4::hmac_sha256_hex(
+        key.as_bytes(),
+        format!("peer:{url}").as_bytes(),
+    );
+    if !ct_eq_str(sig, &expected[..32]) {
+        return None;
+    }
+    let (parsed, _) = validate_peer_base_url_inner(url, false).ok()?;
+    Some(parsed.as_str().trim_end_matches('/').to_string())
+}
+
+fn record_standby_peer(peer_url: String) {
+    if let Some(my_addr) = std_env_non_empty("LITEBUCKET_ADVERTISE_ADDR")
+        && my_addr.trim_end_matches('/').eq_ignore_ascii_case(&peer_url)
+    {
+        return;
+    }
+    let map = KNOWN_STANDBY_PEERS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+    let ttl = std::time::Duration::from_secs(STANDBY_PEER_TTL_SECS);
+    g.retain(|_, seen| seen.elapsed() < ttl);
+    if g.len() >= MAX_KNOWN_STANDBY_PEERS
+        && !g.contains_key(&peer_url)
+        && let Some(oldest) = g
+            .iter()
+            .min_by_key(|(_, seen)| *seen)
+            .map(|(k, _)| k.clone())
+    {
+        g.remove(&oldest);
+    }
+    g.insert(peer_url, std::time::Instant::now());
+}
+
+fn collect_standby_peers() -> Vec<String> {
+    let my_addr = std_env_non_empty("LITEBUCKET_ADVERTISE_ADDR")
+        .map(|s| s.trim_end_matches('/').to_string());
+    let mut out = Vec::new();
+    if let Some(raw) = std_env_non_empty("LITEBUCKET_STANDBY_PEERS") {
+        for part in raw.split(',') {
+            let trimmed = part.trim().trim_end_matches('/');
+            if trimmed.is_empty() {
+                continue;
+            }
+            if my_addr
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case(trimmed))
+            {
+                continue;
+            }
+            if validate_peer_base_url_inner(trimmed, false).is_ok()
+                && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(trimmed))
+            {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    if let Some(map) = KNOWN_STANDBY_PEERS.get() {
+        let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+        let ttl = std::time::Duration::from_secs(STANDBY_PEER_TTL_SECS);
+        g.retain(|_, seen| seen.elapsed() < ttl);
+        for k in g.keys() {
+            if !out.iter().any(|x| x.eq_ignore_ascii_case(k)) {
+                out.push(k.clone());
+            }
+        }
+    }
+    out
+}
+
+fn sign_commit_notify_at(key: &str, prefix: &str, txid: u64, ts_secs: u64) -> String {
+    let msg = format!("notify:{ts_secs}:{txid}:{prefix}");
+    let mac = litebucket_cas::sigv4::hmac_sha256_hex(key.as_bytes(), msg.as_bytes());
+    format!("{ts_secs}.{}", &mac[..32])
+}
+
+fn verify_commit_notify_at(
+    key: &str,
+    sig_header: &str,
+    prefix: &str,
+    txid: u64,
+    now_secs: u64,
+) -> bool {
+    if !is_safe_cookie_prefix(prefix) || txid == 0 {
+        return false;
+    }
+    let Some((ts_str, mac)) = sig_header.trim().split_once('.') else {
+        return false;
+    };
+    let Ok(ts) = ts_str.parse::<u64>() else {
+        return false;
+    };
+    if now_secs.abs_diff(ts) > COMMIT_NOTIFY_REPLAY_WINDOW_SECS {
+        return false;
+    }
+    let expected = sign_commit_notify_at(key, prefix, txid, ts);
+    let expected_mac = expected.split_once('.').map(|(_, m)| m).unwrap_or("");
+    ct_eq_str(mac, expected_mac)
+}
+
+fn install_standby_push_hook() {
+    static INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !horizontal_mode_enabled() {
+        return;
+    }
+    if INSTALLED
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        return;
+    }
+    let handle = tokio::runtime::Handle::try_current().ok();
+    litebucket_vfs::set_commit_push_hook(Some(Arc::new(move |prefix: &str, txid: u64| {
+        if !is_safe_cookie_prefix(prefix) || txid == 0 {
+            return;
+        }
+        let peers = collect_standby_peers();
+        if peers.is_empty() {
+            return;
+        }
+        let Some(key) = notify_hmac_key() else {
+            return;
+        };
+        {
+            let debounce = LAST_PUSH_BY_PREFIX
+                .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+            let mut g = debounce.lock().unwrap_or_else(|e| e.into_inner());
+            let min_gap = std::time::Duration::from_millis(COMMIT_PUSH_DEBOUNCE_MS);
+            if g.get(prefix).is_some_and(|t| t.elapsed() < min_gap) {
+                return;
+            }
+            g.insert(prefix.to_string(), std::time::Instant::now());
+        }
+        let Some(rt) = handle.as_ref().cloned().or_else(|| tokio::runtime::Handle::try_current().ok()) else {
+            return;
+        };
+        let pfx = prefix.to_string();
+        let sig = sign_commit_notify_at(&key, &pfx, txid, unix_now_secs());
+        let payload = serde_json::json!({ "prefix": pfx, "txid": txid }).to_string();
+        rt.spawn(async move {
+            for peer in peers {
+                let Ok((base_url, allow_loopback)) = validate_peer_base_url_inner(&peer, false) else {
+                    continue;
+                };
+                let Some(host) = base_url.host_str().map(str::to_string) else {
+                    continue;
+                };
+                let Some(port) = base_url.port_or_known_default() else {
+                    continue;
+                };
+                let Ok(addrs) = resolve_and_validate_peer_addrs(&host, port, allow_loopback).await else {
+                    continue;
+                };
+                let Ok(url) = base_url.join(COMMIT_NOTIFY_PATH) else {
+                    continue;
+                };
+                let bare_host = host.trim_start_matches('[').trim_end_matches(']');
+                let pinned;
+                let client = if bare_host.parse::<std::net::IpAddr>().is_ok() {
+                    forward_http_client()
+                } else if let Ok(c) = pinned_forward_http_client(bare_host, &addrs) {
+                    pinned = c;
+                    &pinned
+                } else {
+                    continue;
+                };
+                let _ = client
+                    .post(url)
+                    .header("content-type", "application/json")
+                    .header("x-litebucket-notify-sig", &sig)
+                    .timeout(std::time::Duration::from_millis(500))
+                    .body(payload.clone())
+                    .send()
+                    .await;
+            }
+        });
+    })));
+}
+
 impl laravel::http::Middleware for WriteForwardingMiddleware {
     async fn handle(
         &self,
         request: laravel::http::Request,
         next: laravel::http::Next,
     ) -> laravel::Result<laravel::http::Response> {
+        // Intercept signed Primary -> Standby commit invalidation pushes for sub-RTT freshness!
+        // Completely inert when `LITEBUCKET_ADVERTISE_ADDR` is unset.
+        if horizontal_mode_enabled()
+            && *request.method() == laravel::http::Method::POST
+            && request.uri().path() == COMMIT_NOTIFY_PATH
+        {
+            use laravel::http::{IntoResponse, StatusCode};
+            let sig = request
+                .header("x-litebucket-notify-sig")
+                .map(str::to_string);
+            let Some(key) = notify_hmac_key() else {
+                return Ok(StatusCode::FORBIDDEN.into_response());
+            };
+            let Some(sig_val) = sig else {
+                return Ok(StatusCode::FORBIDDEN.into_response());
+            };
+            let body_bytes =
+                match laravel::axum::body::to_bytes(request.into_http().into_body(), 4096).await {
+                    Ok(b) => b,
+                    Err(_) => return Ok(StatusCode::BAD_REQUEST.into_response()),
+                };
+            let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body_bytes) else {
+                return Ok(StatusCode::BAD_REQUEST.into_response());
+            };
+            let Some(prefix) = v.get("prefix").and_then(|x| x.as_str()) else {
+                return Ok(StatusCode::BAD_REQUEST.into_response());
+            };
+            let Some(txid) = v.get("txid").and_then(|x| x.as_u64()) else {
+                return Ok(StatusCode::BAD_REQUEST.into_response());
+            };
+            if !verify_commit_notify_at(&key, &sig_val, prefix, txid, unix_now_secs()) {
+                return Ok(StatusCode::FORBIDDEN.into_response());
+            }
+            let _ = litebucket_vfs::notify_remote_commit(prefix, txid);
+            return Ok(StatusCode::NO_CONTENT.into_response());
+        }
+
         let is_mut = is_mutating_method(request.method());
         let is_read = matches!(
             *request.method(),
@@ -1862,6 +2125,11 @@ impl laravel::http::Middleware for WriteForwardingMiddleware {
         let is_secure_req =
             should_set_secure_cookie_from_headers(request.headers(), request.uri().scheme_str());
         let is_forwarded_in = is_valid_forwarded_header(request.header("x-litebucket-forwarded"));
+        if is_forwarded_in
+            && let Some(peer) = verify_and_extract_standby_peer(request.header("x-litebucket-peer"))
+        {
+            record_standby_peer(peer);
+        }
         let active_prefix_owned = self.resolve_active_prefix().await;
 
         // Cross-replica read-your-writes for GET/HEAD carrying signed `_lb_txid` watermark cookie
@@ -2952,6 +3220,7 @@ impl ServiceProvider for LiteBucketServiceProvider {
             .map(std::path::PathBuf::from)
             .unwrap_or_else(litebucket_vfs::default_disk_cache_dir);
         let _ = litebucket_vfs::sweep_orphaned_caches(&cache_dir);
+        install_standby_push_hook();
 
         // Install a cooperative SIGTERM listener to flush all open LiteBucket DBs & release
         // write leases cleanly on container stop/redeploy/hibernation.
@@ -3744,10 +4013,10 @@ impl SqliteClone {
     }
 }
 
-/// `sqlite:branch` — instant zero-download S3/R2 database branch (CoW `CopyObject` from live head
-/// or historical `--txid` / `--at` PITR timestamp).
+/// `sqlite:branch` — instant 1-PUT virtual CoW S3/R2 database branch (zero chunk copies from live
+/// head; pass `--copy` to materialize an independent `CopyObject` clone, or `--txid`/`--at` for PITR).
 #[derive(clap::Parser)]
-#[command(name = "sqlite:branch", about = "Create an instant S3/R2 database branch (zero-download CoW or PITR)")]
+#[command(name = "sqlite:branch", about = "Create an instant S3/R2 database branch (1-PUT virtual CoW, --copy, or PITR)")]
 pub struct SqliteBranch {
     #[arg(long)]
     pub from: String,
@@ -3759,6 +4028,9 @@ pub struct SqliteBranch {
     pub at: Option<String>,
     #[arg(long)]
     pub tenant_key_id: Option<String>,
+    /// Materialize independent server-side `CopyObject` chunks instead of a 1-PUT virtual CoW branch.
+    #[arg(long)]
+    pub copy: bool,
     #[arg(long)]
     pub force: bool,
 }
@@ -3772,6 +4044,7 @@ impl SqliteBranch {
         let txid_opt = self.txid;
         let at_opt = self.at;
         let tid = resolve_tenant_key_id(self.tenant_key_id);
+        let copy = self.copy;
         let force = self.force;
         let rep = tokio::task::spawn_blocking(move || -> Result<_, String> {
             let store: Arc<dyn BlockingObjectStore> =
@@ -3797,17 +4070,30 @@ impl SqliteBranch {
                 (Some(k), None) => Some(k),
                 (None, _) => None,
             };
-            litebucket_vfs::clone_sqlite_prefix_with_store_keys(
-                store,
-                &from,
-                &to,
-                pin_txid,
-                None,
-                force,
-                key.clone(),
-                key,
-                true,
-            )
+            if copy {
+                litebucket_vfs::clone_sqlite_prefix_with_store_keys(
+                    store,
+                    &from,
+                    &to,
+                    pin_txid,
+                    None,
+                    force,
+                    key.clone(),
+                    key,
+                    true,
+                )
+            } else {
+                litebucket_vfs::branch_sqlite_prefix_with_store_keys(
+                    store,
+                    &from,
+                    &to,
+                    pin_txid,
+                    force,
+                    key.clone(),
+                    key,
+                    true,
+                )
+            }
             .map_err(|e| e.to_string())
         })
         .await
@@ -5257,5 +5543,18 @@ mod tests {
             parse_txid_cookie_at(&combined, Some(key), now),
             Some((42, Some("app/db".to_string())))
         );
+    }
+
+    #[test]
+    fn commit_notify_hmac_verifies_fresh_and_rejects_tampered_or_replayed() {
+        let key = "test-notify-key";
+        let now = 1_800_000_000u64;
+        let sig = sign_commit_notify_at(key, "tenants/acme/main", 99, now);
+        assert!(verify_commit_notify_at(key, &sig, "tenants/acme/main", 99, now + 5));
+        assert!(!verify_commit_notify_at(key, &sig, "tenants/other/main", 99, now + 5));
+        assert!(!verify_commit_notify_at(key, &sig, "tenants/acme/main", 100, now + 5));
+        assert!(!verify_commit_notify_at(key, &sig, "tenants/acme/main", 99, now + 120));
+        assert!(!verify_commit_notify_at(key, &sig, "../escape", 99, now));
+        assert!(!verify_commit_notify_at("wrong-key", &sig, "tenants/acme/main", 99, now));
     }
 }

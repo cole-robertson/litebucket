@@ -1223,6 +1223,7 @@ impl WalReplicator {
                 hot_page_ranges: Vec::new(),
                 db_checksum,
                 boot_pack_key: None,
+                parent_prefixes: Vec::new(),
             };
             let manifest_json = serde_json::to_vec(&manifest).unwrap();
             let ltx_bytes = encode_chunk_commit_ltx(

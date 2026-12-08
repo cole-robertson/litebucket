@@ -109,7 +109,8 @@ async fn main() -> ExitCode {
         "history" => cmd_history(&args[1..]).await,
         "pitr" => cmd_pitr(&args[1..]).await,
         "restore" => cmd_restore(&args[1..]).await,
-        "clone" | "branch" => cmd_clone(&args[1..]).await,
+        "clone" => cmd_clone(&args[1..], false).await,
+        "branch" => cmd_clone(&args[1..], true).await,
         "tail" => cmd_tail(&args[1..]).await,
         "forward" => cmd_forward(&args[1..]).await,
         "push" => cmd_push(&args[1..]).await,
@@ -627,13 +628,16 @@ async fn cmd_restore(args: &[String]) -> Result<u8, Box<dyn std::error::Error + 
     Ok(0)
 }
 
-async fn cmd_clone(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
+async fn cmd_clone(
+    args: &[String],
+    default_virtual_branch: bool,
+) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     let s3_cfg = S3Config::from_env()?;
     let from_prefix = flag_val(args, "--from")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .or_else(|| resolve_explicit_prefix_from(args, |k| std::env::var(k).ok()))
-        .ok_or("usage: litebucket clone --from <src_prefix> --to <dst_prefix> [--txid N | --at ts] [--redact file.sql] [--force]")?;
+        .ok_or("usage: litebucket clone|branch --from <src_prefix> --to <dst_prefix> [--txid N | --at ts] [--redact file.sql] [--copy] [--force]")?;
     let to_prefix = flag_val(args, "--to")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -642,6 +646,8 @@ async fn cmd_clone(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Se
     let at_flag = flag_val(args, "--at");
     let redact_path = flag_val(args, "--redact").map(PathBuf::from);
     let force = args.iter().any(|a| a == "--force");
+    let materialize_copy = args.iter().any(|a| a == "--copy" || a == "--materialize");
+    let use_virtual_branch = default_virtual_branch && !materialize_copy && redact_path.is_none();
 
     let base_key = EncryptionKey::from_env()?;
     let shared_tid = resolve_tenant_key_id(args);
@@ -674,18 +680,32 @@ async fn cmd_clone(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Se
         };
         let client = Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
         client.ensure_bucket().map_err(|e| e.to_string())?;
-        let rep = clone_sqlite_prefix_with_store_keys(
-            client,
-            &from_prefix,
-            &to_prefix,
-            pin_txid,
-            redact_sql.as_deref(),
-            force,
-            src_key,
-            dst_key,
-            same_key,
-        )
-        .map_err(|e| e.to_string())?;
+        let rep = if use_virtual_branch {
+            litebucket_vfs::branch_sqlite_prefix_with_store_keys(
+                client,
+                &from_prefix,
+                &to_prefix,
+                pin_txid,
+                force,
+                src_key,
+                dst_key,
+                same_key,
+            )
+            .map_err(|e| e.to_string())?
+        } else {
+            clone_sqlite_prefix_with_store_keys(
+                client,
+                &from_prefix,
+                &to_prefix,
+                pin_txid,
+                redact_sql.as_deref(),
+                force,
+                src_key,
+                dst_key,
+                same_key,
+            )
+            .map_err(|e| e.to_string())?
+        };
         Ok(serde_json::to_value(rep).unwrap())
     })
     .await??;

@@ -124,7 +124,7 @@ laravel::Application::configure()
 - `sqlite:pull [--prefix p] [--at=-1h] -o out.sqlite3` — download a consistent local `.sqlite3` copy
 - `sqlite:rekey [--prefix p] [--tenant-key-id t]` — zero-downtime AES-256-GCM key rotation
 - `sqlite:clone --from a --to b [--redact scrub.sql]` — zero-download S3 `CopyObject` or redacted clone
-- `sqlite:branch --from a --to b [--at=-10m | --txid N]` — instant zero-download CoW or PITR branch
+- `sqlite:branch --from a --to b [--copy] [--at=-10m | --txid N]` — instant 1-PUT virtual CoW branch (0 chunk copies) or `--copy`/PITR branch
 - `sqlite:shred --prefix p --yes` — permanently delete every object under a prefix
 
 ## 5. Verification Checklist

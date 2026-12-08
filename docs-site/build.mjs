@@ -5,8 +5,8 @@
 // Usage:  npm install && npm run build      Deploy:  wrangler pages deploy docs-site
 //
 // Every API, flag, default and env var below was checked against:
-//   laravel-rust-pkg/laravel-litebucket/src/lib.rs        (== laravel-litebucket 0.5.0 on crates.io)
-//   crates/litebucket/src/bin/litebucket.rs               (litebucket CLI 0.3.0)
+//   laravel-rust-pkg/laravel-litebucket/src/lib.rs        (== laravel-litebucket 0.5.1 on crates.io)
+//   crates/litebucket/src/bin/litebucket.rs               (litebucket CLI 0.3.1)
 //   crates/litebucket-cas/src/client.rs, crates/litebucket-vfs/src/{vfs,crypto,ops,disk_cache}.rs
 
 import { cpSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -17,9 +17,9 @@ import { createHighlighter } from 'shiki';
 const here = dirname(fileURLToPath(import.meta.url));
 
 const SITE = 'https://litebucket.dev';
-const VERSION = '0.5.0'; // laravel-litebucket
-const CLI_VERSION = '0.3.0'; // litebucket
-const GEM_VERSION = '0.2.16'; // litebucket RubyGem
+const VERSION = '0.5.1'; // laravel-litebucket
+const CLI_VERSION = '0.3.1'; // litebucket
+const GEM_VERSION = '0.3.0'; // litebucket RubyGem
 const LINKS = {
   demo: 'https://demo.litebucket.dev',
   github: 'https://github.com/cole-robertson/litebucket',
@@ -513,15 +513,16 @@ litebucket pull --prefix prod/main --at=-1h -o before-incident.sqlite3`, 'bash')
 <p>Restore never rewrites history. It reads the database as it was and commits that state as the next transaction, <code>head + 1</code>. Everything after it is still in the bucket, so a restore can itself be undone. <code>sqlite:restore</code> is the Artisan equivalent.</p>
 <p>In <strong>Disk WAL replication</strong>, 7 days of wall-clock PITR history are retained by default (<code>LITEBUCKET_RETAIN_HOURS=168</code>): L0 frames roll up into immutable <strong>5-minute L1</strong> and <strong>1-hour L2</strong> frames via <code>If-None-Match: *</code> with O(log N) retention GC. In <strong>Cloud VFS</strong> mode, 32 transactions are kept by default (set <code>LITEBUCKET_RETAIN_HOURS</code> for a time-based window).</p>
 
-${h3('cloning', 'Zero-copy clones &amp; instant CoW branches')}
+${h3('cloning', 'Zero-copy clones &amp; 1-PUT virtual CoW branches')}
 ${code(`
-# Instant CoW branch (server-side CopyObject: 0 bytes downloaded)
+# 1-PUT virtual CoW branch (0 chunk copies, O(1) even on 50 GB+ DBs)
 litebucket branch --from prod/main --to staging/pr-42
 
-# Or branch from a point in time, or clone with PII redaction
+# Force independent server-side CopyObject clone, or branch from a point in time
+litebucket branch --from prod/main --to staging/isolated --copy
 litebucket branch --from prod/main --to debug/incident --at=-10m
 litebucket clone --from prod/main --to dev/main --redact scrub.sql`, 'bash')}
-<p>Branching or cloning the live head without redaction copies immutable chunks and the compacted <code>.lbp</code> <code>boot_pack</code> inside the bucket with server-side <code>CopyObject</code> (0 bytes downloaded). Redacted clones, branches at an earlier <code>--at</code>/<code>--txid</code>, or clones between different encryption keys fall back to a full copy. Pass <code>--force</code> to overwrite an existing destination. <code>sqlite:branch</code> and <code>sqlite:clone</code> are the Artisan equivalents.</p>
+<p><code>litebucket branch</code> (and <code>sqlite:branch</code>) creates an instant <strong>1-PUT virtual Copy-on-Write branch</strong> that references the parent's immutable snapshot chunks directly (0 bytes downloaded, 0 chunks copied — O(1) even for 50 GB+ databases). A fail-closed pin marker (<code>{parent}/branches/{hash}.json</code>) is written before publishing the branch manifest so parent compaction GC never reclaims chunks still needed by live branches; pins are released automatically when the branch is shredded or rewrites all inherited chunks. Pass <code>--copy</code> to materialize independent chunks via server-side <code>CopyObject</code>. Redacted clones, PITR branches (<code>--at</code>/<code>--txid</code>), or cross-key clones fall back automatically.</p>
 `);
 
 section('scaling', 'Scaling & metrics', 'Horizontal scaling', 'Many replicas, <em>one writer</em>.',
@@ -535,6 +536,7 @@ LITEBUCKET_ADVERTISE_ADDR=http://10.0.1.42:8080`, 'dotenv', '.env')}
 <ul>
   <li><code>GET</code>, <code>HEAD</code> and <code>OPTIONS</code> always run locally at L1 RAM speed.</li>
   <li><code>POST</code>, <code>PUT</code>, <code>PATCH</code> and <code>DELETE</code> check, in memory (~50 ns), who holds the write lease — and for cold multi-tenant DBs not yet open locally, probe <code>write_lock.json</code> once (cached for 3 s) before opening locally to prevent lease ping-pong. If another replica owns the lease, the request is proxied there over a persistent HTTP/2 / keep-alive connection on your private network.</li>
+  <li><strong>Sub-RTT Primary→Standby push invalidations + adaptive polling:</strong> when the primary commits, it pushes a debounced, HMAC-signed HTTP/2 <code>POST /_litebucket/notify</code> to known standby peers (discovered automatically from forwarded writes via signed <code>X-LiteBucket-Peer</code> headers, or configured via <code>LITEBUCKET_STANDBY_PEERS</code>), waking standbys immediately via <code>notify_remote_commit</code> instead of waiting for the next poll. Between commits, idle standby polling backs off exponentially (<code>1x</code> &rarr; <code>8x</code>, capped at 5 s), cutting idle bucket traffic even further.</li>
   <li><strong>Complete cross-replica read-your-writes (zero sticky sessions):</strong> forwarded writes flush on the primary and catch up the forwarding replica immediately, AND every <code>2xx</code>/<code>3xx</code> mutating response (including direct Primary writes at ~1–2 ms) stamps a short-lived HMAC-signed <code>_lb_txid</code> cookie (<code>Max-Age=10; HttpOnly; SameSite=Lax</code>). If the browser's next <code>GET</code> lands on any other standby replica, it checks its local txid in ~50 ns and catches up automatically if behind. Completely inert (zero cookies, zero probes) on single-replica setups where <code>LITEBUCKET_ADVERTISE_ADDR</code> is unset.</li>
   <li>Forwarded requests carry an HMAC-SHA256 loop-prevention token in <code>X-LiteBucket-Forwarded</code>, validate peer URLs against SSRF/metadata IPs, preserve <code>Host</code>, strip hop-by-hop headers, and never leak internal peer addresses to clients.</li>
   <li><strong>Zero-502 leader-kill failover:</strong> if the primary pod refuses connection before receiving a forwarded write (e.g. <code>SIGKILL</code> or restart), the replica evicts the stale peer entry, falls back to local execution, and claims the expired lease.</li>
@@ -562,7 +564,7 @@ ${table(['Command', 'What it does'], [
   ['<code>litebucket sql [--prefix p] [--txid N | --at ts] "SQL"</code>', 'Queries live or historical state.'],
   ['<code>litebucket restore (--txid N | --at ts) [--prefix p]</code>', 'Non-destructive restore at <code>head + 1</code>.'],
   ['<code>litebucket clone --from a --to b [--redact f.sql] [--force]</code>', 'Zero-copy or redacted clone.'],
-  ['<code>litebucket branch --from a --to b [--at ts | --txid N] [--force]</code>', 'Instant zero-download CoW or PITR database branch.'],
+  ['<code>litebucket branch --from a --to b [--copy] [--at ts | --txid N] [--force]</code>', 'Instant 1-PUT virtual CoW branch (0 chunk copies) or PITR/materialized branch.'],
   ['<code>litebucket rekey [--prefix p] [--tenant-key-id t]</code>', 'Re-encrypts under the new key.'],
   ['<code>litebucket shred --prefix p --yes</code>', 'Permanently deletes every object under a prefix.'],
 ])}
@@ -583,7 +585,7 @@ ${table(['Command', 'What it does'], [
   ['<code>sqlite:pull [--prefix] [--at ts] -o out.sqlite3</code>', 'Downloads a consistent local copy with <code>db_checksum</code> verification.'],
   ['<code>sqlite:rekey [--prefix]</code>', 'Zero-downtime key rotation.'],
   ['<code>sqlite:clone --from a --to b [--redact f.sql] [--force]</code>', 'Zero-copy or redacted clone.'],
-  ['<code>sqlite:branch --from a --to b [--at ts | --txid N] [--force]</code>', 'Instant zero-download CoW or PITR branch.'],
+  ['<code>sqlite:branch --from a --to b [--copy] [--at ts | --txid N] [--force]</code>', 'Instant 1-PUT virtual CoW branch (0 chunk copies) or PITR/materialized branch.'],
   ['<code>sqlite:shred --prefix p --yes</code>', 'Permanently deletes a prefix.'],
 ])}
 <p>Commands that open an encrypted database (<code>status</code>, <code>verify</code>, <code>compact</code>, <code>pitr</code>, <code>restore</code>, <code>rekey</code>, <code>clone</code>) also accept <code>--tenant-key-id &lt;tenant&gt;</code>, defaulting to <code>LITEBUCKET_TENANT_KEY_ID</code>. Relative times start with a dash, so write them as <code>--at=-10m</code>.</p>
@@ -706,8 +708,9 @@ ${table(['Variable', 'Default', 'Purpose'], [
   ['<code>LITEBUCKET_ENCRYPTION_KEY</code>', 'off', 'AES-256-GCM key: 64-char hex, base64, or <code>pass:</code> (600k PBKDF2).'],
   ['<code>LITEBUCKET_PREVIOUS_ENCRYPTION_KEY</code>', '—', 'Old key, read-only fallback during rotation.'],
   ['<code>LITEBUCKET_TENANT_KEY_ID</code>', '—', 'Default tenant for CLI and Artisan key derivation.'],
-  ['<code>LITEBUCKET_ADVERTISE_ADDR</code>', '—', 'This replica\'s private URL; enables HMAC write forwarding &amp; RYW cookies.'],
-  ['<code>LITEBUCKET_ALLOWED_PEERS</code>', '—', 'Optional comma-separated allowlist of peer host[:port] targets for write forwarding.'],
+  ['<code>LITEBUCKET_ADVERTISE_ADDR</code>', '—', 'This replica\'s private URL; enables HMAC write forwarding, push invalidations &amp; RYW cookies.'],
+  ['<code>LITEBUCKET_STANDBY_PEERS</code>', 'auto-discovered', 'Optional comma-separated private URLs of standby replicas for immediate Primary→Standby commit push invalidations (<code>POST /_litebucket/notify</code>).'],
+  ['<code>LITEBUCKET_ALLOWED_PEERS</code>', '—', 'Optional comma-separated allowlist of peer host[:port] targets for write forwarding &amp; push notifications.'],
 ])}
 <p>Bucket credentials are covered in <a href="#connect-a-bucket">Connect a bucket</a>. The full API is on <a href="${LINKS.docsrs}" rel="noopener">docs.rs</a>.</p>
 `);
