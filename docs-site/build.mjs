@@ -5,8 +5,8 @@
 // Usage:  npm install && npm run build      Deploy:  wrangler pages deploy docs-site
 //
 // Every API, flag, default and env var below was checked against:
-//   laravel-rust-pkg/laravel-litebucket/src/lib.rs        (== laravel-litebucket 0.2.1 on crates.io)
-//   crates/litebucket/src/bin/litebucket.rs               (litebucket CLI 0.1.0)
+//   laravel-rust-pkg/laravel-litebucket/src/lib.rs        (== laravel-litebucket 0.4.3 on crates.io)
+//   crates/litebucket/src/bin/litebucket.rs               (litebucket CLI 0.2.3)
 //   crates/litebucket-cas/src/client.rs, crates/litebucket-vfs/src/{vfs,crypto,ops,disk_cache}.rs
 
 import { cpSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -415,7 +415,7 @@ ${h3('bucket-layout', 'Bucket layout')}
 ├── <span class="k">snapshots/c00000000-0000000000000040-3f9a1c2e7b4d.ltx</span>  <span class="c">compacted chunk</span>
 ├── <span class="k">manifest.json</span>                               <span class="c">current snapshot + chunk map</span>
 └── <span class="k">write_lock.json</span>                             <span class="c">fenced write lease + owner address</span></div>
-<p>Every 16 transactions (<code>compact_every</code>) history is compacted into snapshot chunks. Untouched chunks are reused, small compacted chunks (&le; 64 KB) are embedded encrypted inside <code>manifest.json</code> for 1-RTT cold boots, and frames outside the retention window are garbage-collected. A fixed process-wide background scheduler (shared flush &amp; lease worker pools with activity-gated standby polling) handles thousands of open tenant databases without spawning per-database OS threads.</p>
+<p>Every 16 transactions (<code>compact_every</code>) history is compacted into 16 MB snapshot chunks. Untouched chunks are reused, small compacted databases (&le; 256 KB logical, &le; 64 KB LZ4-compressed) are embedded inside <code>manifest.json</code> (AES-256-GCM encrypted when enabled) for 1-RTT cold boots, unchanged lease/manifest polls use conditional <code>If-None-Match</code> (<code>304 Not Modified</code>, 0 bytes downloaded), and frames outside the retention window are garbage-collected. A fixed process-wide background scheduler (shared flush &amp; lease worker pools with activity-gated standby polling) handles thousands of open tenant databases without spawning per-database OS threads.</p>
 `);
 
 section('multi-tenancy', 'Multi-tenancy', 'Multi-tenancy', 'One database per tenant. <em>One bucket.</em>',
@@ -537,9 +537,9 @@ LITEBUCKET_ADVERTISE_ADDR=http://10.0.1.42:8080`, 'dotenv', '.env')}
 </ul>
 <p>With several LiteBucket databases in one process, scope forwarding with <code>b.write_forwarding_prefix("prod/main")</code>. <code>write_owner_addr()</code> returns the current lease holder, or <code>None</code> when it's this replica.</p>
 
-${h3('metrics', 'Prometheus metrics')}
+${h3('metrics', 'Prometheus metrics &amp; cold-path diagnostics')}
 ${code(SNIP_METRICS, 'rust', 'src/http/metrics.rs')}
-<p><code>metrics_prometheus()</code> renders cache hits, misses and evictions, transaction IDs and sizes for every open LiteBucket database in the process. For structured access, use <code>all_open_dbs_stats()</code>.</p>
+<p><code>metrics_prometheus()</code> renders live Prometheus exposition text for every open LiteBucket database in the process, including L1/L2 cache hits &amp; misses, hotlist pages warmed (<code>litebucket_hotlist_pages_warmed</code>), <code>PageIndex</code> footprint, singleflight-coalesced cold faults (<code>litebucket_singleflight_coalesced_total</code>), S3/R2 Range GET latency histograms (<code>litebucket_s3_range_get_duration_ms_{bucket,sum,count}</code> across <code>10..1000 ms</code> buckets), and cold random-scatter warnings (<code>litebucket_cold_scatter_warnings_total</code>, paired with a rate-limited <code>tracing::warn!</code> when &ge; 50 uncoalesced 1-page cold misses hit S3 within 1 s). For structured access, use <code>all_open_dbs_stats()</code>.</p>
 `);
 
 section('cli', 'CLI & Artisan', 'Operations', 'Operate it from <em>anywhere</em>.',
@@ -825,7 +825,7 @@ ${css}
 
   <section class="pillars" aria-label="Highlights">
     <div class="wrap pillars-grid">
-      <div class="pillar"><span class="k">Cold boot</span><strong>Lazy 4 KB Range GETs</strong><p>Open a multi-GB database without downloading it. Pages arrive on demand.</p></div>
+      <div class="pillar"><span class="k">Cold boot</span><strong>1-RTT LZ4 &amp; Lazy Range GETs</strong><p>1-RTT inline boot for &le; 256 KB DBs, parallel L1 warmup, and singleflight 4 KB Range GETs at multi-GB scale.</p></div>
       <div class="pillar"><span class="k">Fencing</span><strong><code>If-None-Match: *</code></strong><p>Each commit is a create-only write. Two writers can't both win a transaction.</p></div>
       <div class="pillar"><span class="k">Security</span><strong>AES-256-GCM per page</strong><p>Encrypted before upload, with a derived key per tenant.</p></div>
       <div class="pillar"><span class="k">Recovery</span><strong>PITR &amp; zero-copy clones</strong><p>Query any recent commit. Fork production inside the bucket.</p></div>
