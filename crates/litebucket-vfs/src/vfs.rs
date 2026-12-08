@@ -1760,6 +1760,7 @@ impl DbInner {
         let mut has_inline_chunk = false;
         let mut inline_budget_used: u64 = 0;
         let mut inline_bodies: HashMap<String, bytes::Bytes> = HashMap::new();
+        let mut inline_candidate_pgnos: Vec<u32> = Vec::new();
         let mut inline_manifest_pages: Option<(String, DecodedPageList)> = None;
         if let Some(ref m) = usable_manifest {
             if !m.hot_page_ranges.is_empty() {
@@ -1880,6 +1881,7 @@ impl DbInner {
                     let tag = hdr.payload_crc64 ^ (hdr.timestamp_ms as u64);
                     self.object_tags.insert(Arc::from(key.as_str()), tag);
                     if let Some(body) = inline_body {
+                        inline_candidate_pgnos.extend(pgnos.iter().copied());
                         inline_bodies.insert(key.clone(), body);
                     }
                     continue;
@@ -1909,6 +1911,7 @@ impl DbInner {
                     }
                     self.apply_index_to_map(key, &hdr, &pgnos);
                     if let Some(body) = inline_body {
+                        inline_candidate_pgnos.extend(pgnos.iter().copied());
                         inline_bodies.insert(key.clone(), body);
                     }
                 }
@@ -1934,12 +1937,17 @@ impl DbInner {
                         .get(pgno)
                         .is_some_and(|loc| loc.key.as_ref() == chunk_key.as_str())
                 {
-                    self.cache.insert(pgno, plain);
+                    self.cache.insert_main(pgno, plain);
                 }
             }
         }
-        if !inline_bodies.is_empty() && self.commit_pages > 0 {
-            for pgno in 1..=self.commit_pages {
+        if !inline_bodies.is_empty() && !inline_candidate_pgnos.is_empty() && self.commit_pages > 0 {
+            inline_candidate_pgnos.sort_unstable();
+            inline_candidate_pgnos.dedup();
+            for pgno in inline_candidate_pgnos {
+                if pgno == 0 || pgno > self.commit_pages {
+                    continue;
+                }
                 let Some(loc) = self.page_index.get(pgno) else {
                     continue;
                 };
@@ -1957,7 +1965,7 @@ impl DbInner {
                         self.encryption_key.as_ref(),
                         self.allow_plaintext_read,
                     ) {
-                        self.cache.insert(pgno, plain);
+                        self.cache.insert_main(pgno, plain);
                     }
             }
         }
@@ -2550,6 +2558,7 @@ impl DbInner {
                             warm_l1: true,
                             warm_l2: self.disk_cache.is_some(),
                             selected_pages: Some((la_start..=la_end).collect()),
+                            priority_pages: None,
                             is_hotlist: false,
                             no_evict: false,
                             encryption_key: self.encryption_key.clone(),
@@ -2631,6 +2640,37 @@ impl DbInner {
         // Insert the requested page LAST so it is never evicted from a tiny L1 cache by read-ahead!
         self.cache.insert(pgno, target_page.clone());
         Ok(target_page)
+    }
+
+    /// Seed L2 disk cache (if enabled) from pages already warmed into L1 during cold open, and
+    /// return the set of already-cached page numbers in O(cached_pages) instead of O(commit_pages).
+    fn seed_l2_and_collect_skip_pages(&self) -> HashSet<u32> {
+        let mut skip_pages = HashSet::new();
+        if self.commit_pages == 0 || self.cache.is_empty() {
+            return skip_pages;
+        }
+        let cached = self.cache.cached_pgnos();
+        let mut l2_guard = self.disk_cache.as_ref().map(|l2| l2.lock());
+        for pgno in cached {
+            if pgno == 0 || pgno > self.commit_pages {
+                continue;
+            }
+            if let Some(loc) = self.page_index.get(pgno) {
+                if let Some(ref mut l2_g) = l2_guard {
+                    let _ = self.cache.peek_with(pgno, |plain| {
+                        let l2_k = l2_scoped_key(&self.s3_bucket, &loc.key, &self.object_tags);
+                        l2_g.insert_with_key(
+                            &l2_k,
+                            loc.start,
+                            plain,
+                            self.encryption_key.as_ref(),
+                        );
+                    });
+                }
+                skip_pages.insert(pgno);
+            }
+        }
+        skip_pages
     }
 
     fn effective_pages_for(&self, is_writer: bool) -> u32 {
@@ -4856,6 +4896,10 @@ struct BgWarmupJob {
     /// When `Some`, selectively warms ONLY these page numbers (from `manifest.hot_page_ranges`)
     /// using gap-tolerant coalescing; when `None`, warms all pages `1..=commit_pages`.
     selected_pages: Option<Vec<u32>>,
+    /// When `selected_pages` is `None` (full-DB warmup), optional priority hotlist pages warmed in
+    /// Phase 1 (into S3-FIFO `Main`) before streaming the remaining bulk pages in Phase 2 (zero
+    /// duplicate downloads).
+    priority_pages: Option<Vec<u32>>,
     is_hotlist: bool,
     /// When `true` (`WarmupMode::Auto`), speculative warmup only fills *free* L1 headroom and
     /// stops cleanly rather than evicting live hot pages from this or other open databases.
@@ -4892,10 +4936,11 @@ fn run_bg_warmup_job(job: BgWarmupJob) {
         warm_l1,
         warm_l2,
         selected_pages,
+        priority_pages,
         is_hotlist,
         no_evict,
         encryption_key,
-        skip_pages,
+        mut skip_pages,
         _inflight_guard,
     } = job;
     if commit_pages == 0
@@ -4904,144 +4949,183 @@ fn run_bg_warmup_job(job: BgWarmupJob) {
     {
         return;
     }
-    // 1024-page (4 MB) coalesced runs: streams full DBs OR gap-tolerant manifest hotlists
-    // straight into L1 RAM across up to 8 parallel workers with zero `/tmp` disk footprint!
-    let runs = match selected_pages {
-        Some(ref pgnos) => {
-            coalesce_selected_page_runs(&index, pgnos, &skip_pages, page_size, 1024, 64)
-        }
-        None => coalesce_page_runs_range(&index, 1, commit_pages, &skip_pages, page_size, 1024),
-    };
-    if runs.is_empty() {
-        return;
-    }
-    let process_run = |(key, start, end, sample_loc, slot_len, entries): &CoalescedPageRun| -> bool {
-        // Abort cleanly if the DB closed or advanced to a newer txid before starting this run.
-        let Some(arc) = inner_weak.upgrade() else {
-            return false;
-        };
-        {
-            let g = arc.lock();
-            if g.current_txid != expected_txid {
-                return false;
-            }
-            if warm_l1 && !warm_l2 {
-                if no_evict && g.cache.available_bytes(page_size) < page_size {
-                    return false;
-                }
-                if entries.iter().all(|&(pgno, _)| g.cache.contains(pgno)) {
-                    return true;
-                }
-            }
-        }
-        drop(arc);
 
-        let _permit = PrefetchPermitGuard::acquire();
-        let started = Instant::now();
-        let Ok(bytes) = s3.get_range(key, *start, *end) else {
-            return false;
-        };
-        let elapsed = started.elapsed();
-        let l2_k = l2_scoped_key(&s3_bucket, key, &object_tags);
-        let mut decoded: Vec<(u32, u64, Vec<u8>)> = Vec::with_capacity(entries.len());
-        for &(pgno, p_start) in entries {
-            let off = p_start.saturating_sub(*start) as usize;
-            if off + slot_len <= bytes.len()
-                && let Ok(plain) = decode_stored_page(
-                    &bytes[off..off + slot_len],
-                    page_size,
-                    sample_loc,
-                    pgno,
-                    encryption_key.as_ref(),
-                    false,
-                )
-            {
-                decoded.push((pgno, p_start, plain));
-            }
-        }
-        if decoded.is_empty() {
+    let execute_runs = |runs: &[CoalescedPageRun], prefer_main: bool, mark_hotlist: bool| -> bool {
+        if runs.is_empty() {
             return true;
         }
-        if warm_l2
-            && let Some(ref l2) = disk_cache
-        {
-            l2.lock().insert_batch_with_key(
-                &l2_k,
-                encryption_key.as_ref(),
-                decoded.iter().map(|(_, s, p)| (*s, p.as_slice())),
-            );
-        }
-        if warm_l1 {
+        let process_run = |(key, start, end, sample_loc, slot_len, entries): &CoalescedPageRun| -> bool {
+            // Abort cleanly if the DB closed or advanced to a newer txid before starting this run.
             let Some(arc) = inner_weak.upgrade() else {
                 return false;
             };
-            let mut g = arc.lock();
-            g.range_latency.record(elapsed);
-            if g.current_txid != expected_txid {
-                return false;
-            }
-            let mut warmed_here = 0u64;
-            let mut l1_full = false;
-            // Insert high-to-low so page 1 & B-tree roots get newer LRU timestamps than tail pages.
-            for (pgno, _, plain) in decoded.into_iter().rev() {
-                if !g.dirty_pages.contains_key(pgno)
-                    && !g.staged_pages.contains_key(&pgno)
-                    && !g.flushing_pages.contains_key(&pgno)
-                    && !g.cache.contains(pgno)
-                {
-                    if no_evict {
-                        if g.cache.insert_if_room(pgno, plain) {
-                            warmed_here += 1;
-                        } else {
-                            l1_full = true;
-                            break;
-                        }
-                    } else {
-                        g.cache.insert(pgno, plain);
-                        warmed_here += 1;
+            {
+                let g = arc.lock();
+                if g.current_txid != expected_txid {
+                    return false;
+                }
+                if warm_l1 && !warm_l2 {
+                    if no_evict && g.cache.available_bytes(page_size) < page_size {
+                        return false;
+                    }
+                    if entries.iter().all(|&(pgno, _)| g.cache.contains(pgno)) {
+                        return true;
                     }
                 }
             }
-            if is_hotlist && warmed_here > 0 {
-                g.hotlist_pages_warmed = g.hotlist_pages_warmed.saturating_add(warmed_here);
-            }
-            if l1_full && !warm_l2 {
+            drop(arc);
+
+            let _permit = PrefetchPermitGuard::acquire();
+            let started = Instant::now();
+            let Ok(bytes) = s3.get_range(key, *start, *end) else {
                 return false;
+            };
+            let elapsed = started.elapsed();
+            let l2_k = l2_scoped_key(&s3_bucket, key, &object_tags);
+            let mut decoded: Vec<(u32, u64, Vec<u8>)> = Vec::with_capacity(entries.len());
+            for &(pgno, p_start) in entries {
+                let off = p_start.saturating_sub(*start) as usize;
+                if off + slot_len <= bytes.len()
+                    && let Ok(plain) = decode_stored_page(
+                        &bytes[off..off + slot_len],
+                        page_size,
+                        sample_loc,
+                        pgno,
+                        encryption_key.as_ref(),
+                        false,
+                    )
+                {
+                    decoded.push((pgno, p_start, plain));
+                }
             }
+            if decoded.is_empty() {
+                return true;
+            }
+            if warm_l2
+                && let Some(ref l2) = disk_cache
+            {
+                l2.lock().insert_batch_with_key(
+                    &l2_k,
+                    encryption_key.as_ref(),
+                    decoded.iter().map(|(_, s, p)| (*s, p.as_slice())),
+                );
+            }
+            if warm_l1 {
+                let Some(arc) = inner_weak.upgrade() else {
+                    return false;
+                };
+                let mut g = arc.lock();
+                g.range_latency.record(elapsed);
+                if g.current_txid != expected_txid {
+                    return false;
+                }
+                let mut warmed_here = 0u64;
+                let mut l1_full = false;
+                // Insert high-to-low so page 1 & B-tree roots stay freshest. Structural & hotlist
+                // pages enter S3-FIFO `Main` directly so scans cannot evict them.
+                for (pgno, _, plain) in decoded.into_iter().rev() {
+                    if !g.dirty_pages.contains_key(pgno)
+                        && !g.staged_pages.contains_key(&pgno)
+                        && !g.flushing_pages.contains_key(&pgno)
+                        && !g.cache.contains(pgno)
+                    {
+                        let to_main = prefer_main
+                            || is_sqlite_btree_structural_page(pgno, &plain, commit_pages);
+                        if no_evict {
+                            let inserted = if to_main {
+                                g.cache.insert_main_if_room(pgno, plain)
+                            } else {
+                                g.cache.insert_if_room(pgno, plain)
+                            };
+                            if inserted {
+                                warmed_here += 1;
+                            } else {
+                                l1_full = true;
+                                break;
+                            }
+                        } else {
+                            if to_main {
+                                g.cache.insert_main(pgno, plain);
+                            } else {
+                                g.cache.insert(pgno, plain);
+                            }
+                            warmed_here += 1;
+                        }
+                    }
+                }
+                if mark_hotlist && warmed_here > 0 {
+                    g.hotlist_pages_warmed = g.hotlist_pages_warmed.saturating_add(warmed_here);
+                }
+                if l1_full && !warm_l2 {
+                    return false;
+                }
+            }
+            true
+        };
+
+        if s3.supports_parallel_io() && runs.len() > 1 {
+            let workers = runs.len().min(MAX_CONCURRENT_PREFETCH_STREAMS);
+            let next_idx = AtomicUsize::new(0);
+            let aborted = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    let next_idx = &next_idx;
+                    let aborted = &aborted;
+                    let process_run = &process_run;
+                    scope.spawn(move || loop {
+                        if aborted.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if i >= runs.len() {
+                            break;
+                        }
+                        if !process_run(&runs[i]) {
+                            aborted.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                    });
+                }
+            });
+            !aborted.load(Ordering::Relaxed)
+        } else {
+            for run in runs {
+                if !process_run(run) {
+                    return false;
+                }
+            }
+            true
         }
-        true
     };
 
-    if s3.supports_parallel_io() && runs.len() > 1 {
-        let workers = runs.len().min(MAX_CONCURRENT_PREFETCH_STREAMS);
-        let next_idx = AtomicUsize::new(0);
-        let aborted = AtomicBool::new(false);
-        std::thread::scope(|scope| {
-            for _ in 0..workers {
-                let next_idx = &next_idx;
-                let aborted = &aborted;
-                let runs = &runs;
-                let process_run = &process_run;
-                scope.spawn(move || loop {
-                    if aborted.load(Ordering::Relaxed) {
-                        break;
+    // 1024-page (4 MB) coalesced runs: streams full DBs OR gap-tolerant manifest hotlists
+    // straight into L1 RAM across up to 8 parallel workers with zero `/tmp` disk footprint!
+    match selected_pages {
+        Some(ref pgnos) => {
+            let runs =
+                coalesce_selected_page_runs(&index, pgnos, &skip_pages, page_size, 1024, 64);
+            let _ = execute_runs(&runs, is_hotlist, is_hotlist);
+        }
+        None => {
+            // Two-phase priority warmup: when `manifest.hot_page_ranges` is available during a
+            // full-DB warmup, warm page 1 + hot B-tree interior + hot working-set pages FIRST
+            // (~50–100 ms into S3-FIFO `Main`), then stream the remaining bulk pages with zero
+            // duplicate Range GETs!
+            if let Some(ref prio) = priority_pages {
+                let prio_runs =
+                    coalesce_selected_page_runs(&index, prio, &skip_pages, page_size, 1024, 64);
+                if !execute_runs(&prio_runs, true, true) {
+                    return;
+                }
+                for (_, _, _, _, _, entries) in &prio_runs {
+                    for &(pgno, _) in entries {
+                        skip_pages.insert(pgno);
                     }
-                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                    if i >= runs.len() {
-                        break;
-                    }
-                    if !process_run(&runs[i]) {
-                        aborted.store(true, Ordering::Relaxed);
-                        break;
-                    }
-                });
+                }
             }
-        });
-    } else {
-        for run in &runs {
-            if !process_run(run) {
-                break;
-            }
+            let bulk_runs =
+                coalesce_page_runs_range(&index, 1, commit_pages, &skip_pages, page_size, 1024);
+            let _ = execute_runs(&bulk_runs, false, false);
         }
     }
 }
@@ -5309,6 +5393,27 @@ pub fn push_sqlite_file_with_store_opts(
     force: bool,
     encryption_key: Option<EncryptionKey>,
 ) -> Result<PushReport, VfsError> {
+    let chunk_pages = env_parse::<u32>("LITEBUCKET_SNAPSHOT_CHUNK_PAGES")
+        .filter(|&n| n >= 4)
+        .unwrap_or(DEFAULT_SNAPSHOT_CHUNK_PAGES);
+    push_sqlite_file_with_store_chunk_pages(
+        client,
+        prefix,
+        local_path,
+        force,
+        encryption_key,
+        chunk_pages,
+    )
+}
+
+pub(crate) fn push_sqlite_file_with_store_chunk_pages(
+    client: Arc<dyn BlockingObjectStore>,
+    prefix: &str,
+    local_path: &Path,
+    force: bool,
+    encryption_key: Option<EncryptionKey>,
+    chunk_pages: u32,
+) -> Result<PushReport, VfsError> {
     let prefix_slash = crate::ops::canonical_prefix_slash(prefix, false)?;
     if !local_path.exists() {
         return Err(VfsError::S3(S3Error::Config(format!(
@@ -5388,9 +5493,7 @@ pub fn push_sqlite_file_with_store_opts(
     }
 
     let now_ms = Utc::now().timestamp_millis();
-    let chunk_pages = env_parse::<u32>("LITEBUCKET_SNAPSHOT_CHUNK_PAGES")
-        .filter(|&n| n >= 4)
-        .unwrap_or(DEFAULT_SNAPSHOT_CHUNK_PAGES);
+    let chunk_pages = chunk_pages.max(4);
 
     // Small DBs (<= 16 MB / 4,096 pages): upload directly as a single `ltx/0000...0001.ltx`.
     // Large DBs (> 16 MB, e.g. 9 GB!): stream one 16 MB chunk at a time into immutable
@@ -5446,7 +5549,7 @@ pub fn push_sqlite_file_with_store_opts(
         let mut chunks = Vec::with_capacity(total_chunks as usize);
         let mut total_uploaded = 0usize;
 
-        let upload_push_chunk = |cidx: u32| -> Result<(SnapshotChunk, usize), VfsError> {
+        let upload_push_chunk = |cidx: u32| -> Result<(SnapshotChunk, usize, Vec<u32>), VfsError> {
             let mut f = std::fs::File::open(local_path)
                 .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
             let start_pg = cidx * chunk_pages + 1;
@@ -5456,6 +5559,7 @@ pub fn push_sqlite_file_with_store_opts(
             f.seek(SeekFrom::Start(start_byte))
                 .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
             let mut entries = Vec::with_capacity(count);
+            let mut structural = Vec::new();
             for pg in start_pg..=end_pg {
                 let mut page = vec![0u8; page_size];
                 f.read_exact(&mut page)
@@ -5467,6 +5571,9 @@ pub fn push_sqlite_file_with_store_opts(
                     if page[19] == 2 {
                         page[19] = 1;
                     }
+                }
+                if is_sqlite_btree_structural_page(pg, &page, commit_pages) {
+                    structural.push(pg);
                 }
                 entries.push((pg, page));
             }
@@ -5498,13 +5605,15 @@ pub fn push_sqlite_file_with_store_opts(
                     encrypted: snap_hdr.is_encrypted(),
                 },
                 sz,
+                structural,
             ))
         };
 
+        let mut push_structural_pages: Vec<u32> = Vec::new();
         if client.supports_parallel_io() && total_chunks > 1 {
             let workers = (total_chunks as usize).min(4);
             let next_c = AtomicUsize::new(0);
-            type ChunkUploadSlot = Mutex<Option<Result<(SnapshotChunk, usize), VfsError>>>;
+            type ChunkUploadSlot = Mutex<Option<Result<(SnapshotChunk, usize, Vec<u32>), VfsError>>>;
             let results: Vec<ChunkUploadSlot> =
                 (0..total_chunks).map(|_| Mutex::new(None)).collect();
             std::thread::scope(|scope| {
@@ -5522,18 +5631,26 @@ pub fn push_sqlite_file_with_store_opts(
                 }
             });
             for slot in results {
-                let (ch, sz) = slot.into_inner().expect("push worker result")?;
+                let (ch, sz, st) = slot.into_inner().expect("push worker result")?;
                 chunks.push(ch);
                 total_uploaded += sz;
+                push_structural_pages.extend(st);
             }
         } else {
             for cidx in 0..total_chunks {
-                let (ch, sz) = upload_push_chunk(cidx)?;
+                let (ch, sz, st) = upload_push_chunk(cidx)?;
                 chunks.push(ch);
                 total_uploaded += sz;
+                push_structural_pages.extend(st);
             }
         }
         let snapshot_key = chunks.first().map(|c| c.key.clone()).unwrap_or_default();
+        let hot_page_ranges = encode_hot_page_ranges(
+            &push_structural_pages,
+            &[],
+            commit_pages,
+            DEFAULT_HOTLIST_MAX_PAGES,
+        );
         let manifest = SnapshotManifest {
             snapshot_txid: 1,
             snapshot_key,
@@ -5543,7 +5660,7 @@ pub fn push_sqlite_file_with_store_opts(
             chunk_pages,
             chunks,
             inline_chunk_b64: None,
-            hot_page_ranges: Vec::new(),
+            hot_page_ranges,
         };
         let manifest_json = serde_json::to_vec(&manifest).unwrap();
         let ltx_bytes = encode_chunk_commit_ltx(
@@ -6139,7 +6256,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                         hdr.is_encrypted(),
                         hdr.is_snapshot(),
                     );
-                    g.cache.insert(pgno, page_bytes);
+                    g.cache.insert_main(pgno, page_bytes);
                 }
                 drop(l2_guard);
                 g.page_index.retain_up_to(new_commit_pages);
@@ -6357,7 +6474,7 @@ fn flush_staged_unlocked_impl(
                         let promoted = std::mem::take(&mut g.staged_pages);
                         for (pgno, page_bytes) in promoted {
                             if pgno <= hdr_p.commit_pages {
-                                g.cache.insert(pgno, page_bytes);
+                                g.cache.insert_main(pgno, page_bytes);
                             }
                         }
                         g.staged_commit_pages = None;
@@ -6486,7 +6603,7 @@ fn flush_staged_unlocked_impl(
                     hdr.is_snapshot(),
                 );
                 if !g.staged_pages.contains_key(&pgno) {
-                    g.cache.insert(pgno, page_bytes);
+                    g.cache.insert_main(pgno, page_bytes);
                 }
             }
             drop(l2_guard);
@@ -6626,6 +6743,7 @@ fn fetch_full_index_off_lock(
     let mut page_index = PageIndex::new(DEFAULT_PAGE_SIZE);
     let mut object_tags: HashMap<Arc<str>, u64> = HashMap::new();
     let mut inline_bodies: HashMap<String, bytes::Bytes> = HashMap::new();
+    let mut inline_candidate_pgnos: Vec<u32> = Vec::new();
 
     let base_txid = usable_manifest.as_ref().map(|m| m.snapshot_txid).unwrap_or(0);
     let mut items_to_fetch: Vec<(String, Option<u64>)> = Vec::new();
@@ -6716,6 +6834,7 @@ fn fetch_full_index_off_lock(
                 let tag = hdr.payload_crc64 ^ (hdr.timestamp_ms as u64);
                 object_tags.insert(Arc::from(key.as_str()), tag);
                 if let Some(body) = inline_body {
+                    inline_candidate_pgnos.extend(pgnos.iter().copied());
                     inline_bodies.insert(key.clone(), body);
                 }
                 continue;
@@ -6764,6 +6883,7 @@ fn fetch_full_index_off_lock(
                 }
                 page_index.retain_up_to(commit_pages);
                 if let Some(body) = inline_body {
+                    inline_candidate_pgnos.extend(pgnos.iter().copied());
                     inline_bodies.insert(key.clone(), body);
                 }
             }
@@ -6785,8 +6905,13 @@ fn fetch_full_index_off_lock(
             }
         }
     }
-    if !inline_bodies.is_empty() && commit_pages > 0 {
-        for pgno in 1..=commit_pages {
+    if !inline_bodies.is_empty() && !inline_candidate_pgnos.is_empty() && commit_pages > 0 {
+        inline_candidate_pgnos.sort_unstable();
+        inline_candidate_pgnos.dedup();
+        for pgno in inline_candidate_pgnos {
+            if pgno == 0 || pgno > commit_pages {
+                continue;
+            }
             let Some(loc) = page_index.get(pgno) else {
                 continue;
             };
@@ -8742,31 +8867,7 @@ impl S3SqliteDb {
         };
         inner.disk_cache = disk_cache.clone();
 
-        let mut skip_pages = HashSet::new();
-        if inner.commit_pages > 0 && !inner.cache.is_empty() {
-            let mut l2_guard = disk_cache.as_ref().map(|l2| l2.lock());
-            for pgno in 1..=inner.commit_pages {
-                if let Some(loc) = inner.page_index.get(pgno)
-                    && inner
-                        .cache
-                        .peek_with(pgno, |plain| {
-                            if let Some(ref mut l2_g) = l2_guard {
-                                let l2_k =
-                                    l2_scoped_key(&inner.s3_bucket, &loc.key, &inner.object_tags);
-                                l2_g.insert_with_key(
-                                    &l2_k,
-                                    loc.start,
-                                    plain,
-                                    inner.encryption_key.as_ref(),
-                                );
-                            }
-                        })
-                        .is_some()
-                {
-                    skip_pages.insert(pgno);
-                }
-            }
-        }
+        let skip_pages = inner.seed_l2_and_collect_skip_pages();
         let logical_bytes = (inner.commit_pages as usize).saturating_mul(inner.page_size);
         let remaining_pages = inner.commit_pages.saturating_sub(skip_pages.len() as u32);
         let remaining_bytes = (remaining_pages as usize).saturating_mul(inner.page_size);
@@ -8783,6 +8884,21 @@ impl S3SqliteDb {
             && l1_budget_bytes > 0
             && remaining_pages > 0
             && remaining_bytes <= l1_budget_bytes;
+        let priority_hot_pages = if full_l1
+            && !inner.manifest_hot_ranges.is_empty()
+            && remaining_pages > 0
+        {
+            let max_hot =
+                (l1_budget_bytes / inner.page_size.max(512)).min(inner.cache.capacity());
+            let expanded = expand_hot_page_ranges(
+                &inner.manifest_hot_ranges,
+                inner.commit_pages,
+                max_hot,
+            );
+            (!expanded.is_empty()).then_some(expanded)
+        } else {
+            None
+        };
         let selected_hot_pages = if !full_l1
             && opts.warmup_mode != WarmupMode::Off
             && l1_budget_bytes > 0
@@ -8845,6 +8961,7 @@ impl S3SqliteDb {
                 warm_l1,
                 warm_l2,
                 selected_pages: if full_l1 { None } else { selected_hot_pages },
+                priority_pages: priority_hot_pages,
                 is_hotlist,
                 no_evict,
                 encryption_key,
@@ -9619,6 +9736,7 @@ unsafe extern "C" fn main_read(
                     };
                     g = state.inner.lock();
                     g.range_latency.record(elapsed);
+                    let commit_pages = g.commit_pages;
                     let mut target_page = None;
                     for (idx, (b_pgno, b_start, page)) in decoded.into_iter().enumerate() {
                         let still_current = g
@@ -9629,7 +9747,11 @@ unsafe extern "C" fn main_read(
                         if idx == 0 {
                             target_page = Some((still_current, page));
                         } else if still_current {
-                            g.cache.insert(b_pgno, page);
+                            if is_sqlite_btree_structural_page(b_pgno, &page, commit_pages) {
+                                g.cache.insert_main(b_pgno, page);
+                            } else {
+                                g.cache.insert(b_pgno, page);
+                            }
                         }
                     }
                     let result = if let Some((still_current, page)) = target_page {
@@ -9638,7 +9760,13 @@ unsafe extern "C" fn main_read(
                             || g.flushing_pages.contains_key(&pgno);
                         if still_current && !overridden {
                             // Insert requested page LAST so read-ahead never evicts it from tiny L1.
-                            g.cache.insert(pgno, page.clone());
+                            // Page 1 & B-tree interior pages enter S3-FIFO Main directly so sequential
+                            // table scans can never evict B-tree roots.
+                            if is_sqlite_btree_structural_page(pgno, &page, commit_pages) {
+                                g.cache.insert_main(pgno, page.clone());
+                            } else {
+                                g.cache.insert(pgno, page.clone());
+                            }
                             Some(page)
                         } else {
                             // A concurrent refresh/write superseded this page while off-lock; re-read!
@@ -11040,31 +11168,7 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
     };
     inner.disk_cache = disk_cache.clone();
 
-    let mut skip_pages = HashSet::new();
-    if inner.commit_pages > 0 && !inner.cache.is_empty() {
-        let mut l2_guard = disk_cache.as_ref().map(|l2| l2.lock());
-        for pgno in 1..=inner.commit_pages {
-            if let Some(loc) = inner.page_index.get(pgno)
-                && inner
-                    .cache
-                    .peek_with(pgno, |plain| {
-                        if let Some(ref mut l2_g) = l2_guard {
-                            let l2_k =
-                                l2_scoped_key(&inner.s3_bucket, &loc.key, &inner.object_tags);
-                            l2_g.insert_with_key(
-                                &l2_k,
-                                loc.start,
-                                plain,
-                                inner.encryption_key.as_ref(),
-                            );
-                        }
-                    })
-                    .is_some()
-            {
-                skip_pages.insert(pgno);
-            }
-        }
-    }
+    let skip_pages = inner.seed_l2_and_collect_skip_pages();
     let logical_bytes = (inner.commit_pages as usize).saturating_mul(inner.page_size);
     let remaining_pages = inner.commit_pages.saturating_sub(skip_pages.len() as u32);
     let remaining_bytes = (remaining_pages as usize).saturating_mul(inner.page_size);
@@ -11081,6 +11185,20 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         && l1_budget_bytes > 0
         && remaining_pages > 0
         && remaining_bytes <= l1_budget_bytes;
+    let priority_hot_pages = if full_l1
+        && !inner.manifest_hot_ranges.is_empty()
+        && remaining_pages > 0
+    {
+        let max_hot = (l1_budget_bytes / inner.page_size.max(512)).min(inner.cache.capacity());
+        let expanded = expand_hot_page_ranges(
+            &inner.manifest_hot_ranges,
+            inner.commit_pages,
+            max_hot,
+        );
+        (!expanded.is_empty()).then_some(expanded)
+    } else {
+        None
+    };
     let selected_hot_pages = if !full_l1
         && warmup_mode != WarmupMode::Off
         && l1_budget_bytes > 0
@@ -11141,6 +11259,7 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
             warm_l1,
             warm_l2,
             selected_pages: if full_l1 { None } else { selected_hot_pages },
+            priority_pages: priority_hot_pages,
             is_hotlist,
             no_evict,
             encryption_key,
@@ -15381,5 +15500,272 @@ mod tests {
         assert!(prom.contains("litebucket_cold_scatter_warnings_total"));
         assert!(prom.contains("litebucket_s3_range_get_duration_ms_bucket"));
         assert!(prom.contains("litebucket_s3_range_get_duration_ms_count"));
+    }
+
+    #[test]
+    fn two_phase_priority_warmup_warms_hotlist_before_bulk_without_duplicates() {
+        let store = Arc::new(MemStore::default());
+        let mut w_opts = S3VfsOptions::new("two-phase");
+        w_opts.sync_mode = SyncMode::Batched;
+        w_opts.flush_interval_ms = 0;
+        w_opts.snapshot_chunk_pages = 32; // Force multi-chunk DB (~6+ chunks)
+        let w = S3SqliteDb::open_with_store(store.clone(), w_opts).unwrap();
+        w.conn()
+            .execute_batch("CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT NOT NULL);")
+            .unwrap();
+        {
+            let tx = w.conn().unchecked_transaction().unwrap();
+            let body = "P".repeat(3500);
+            for i in 1..=180i64 {
+                tx.execute(
+                    "INSERT INTO items VALUES (?1, ?2)",
+                    rusqlite::params![i, format!("{body}-{i}")],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        w.flush().unwrap();
+        w.compact_and_gc().unwrap();
+        drop(w);
+
+        // Pin hot_page_ranges explicitly to page 1 + the final chunk's pages so we can verify
+        // Phase 1 fetches the last chunk BEFORE Phase 2 streams chunk 0/1/2...
+        let m_obj = store.get_object("two-phase/manifest.json").unwrap();
+        let mut manifest: SnapshotManifest = serde_json::from_slice(&m_obj.body).unwrap();
+        assert!(manifest.chunks.len() >= 4, "need multi-chunk DB for two-phase test");
+        let last_chunk_key = manifest.chunks.last().unwrap().key.clone();
+        let last_pg = manifest.commit_pages;
+        manifest.inline_chunk_b64 = None;
+        manifest.hot_page_ranges = vec![[1, 1], [last_pg.saturating_sub(3), 4]];
+        store
+            .put_object(
+                "two-phase/manifest.json",
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+
+        #[derive(Clone)]
+        struct RangeLogStore {
+            inner: Arc<MemStore>,
+            ranges: Arc<Mutex<Vec<(String, u64, u64)>>>,
+        }
+        impl BlockingObjectStore for RangeLogStore {
+            fn ensure_bucket(&self) -> Result<(), S3Error> {
+                self.inner.ensure_bucket()
+            }
+            fn get_object(&self, key: &str) -> Result<litebucket_cas::ObjectData, S3Error> {
+                self.inner.get_object(key)
+            }
+            fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<bytes::Bytes, S3Error> {
+                self.ranges
+                    .lock()
+                    .push((key.to_owned(), start, end_inclusive));
+                self.inner.get_range(key, start, end_inclusive)
+            }
+            fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+                self.inner.put_object(key, body)
+            }
+            fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+                self.inner.put_if_none_match(key, body)
+            }
+            fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error> {
+                self.inner.put_if_match(key, body, etag)
+            }
+            fn delete_object(&self, key: &str) -> Result<(), S3Error> {
+                self.inner.delete_object(key)
+            }
+            fn list_prefix(&self, prefix: &str) -> Result<Vec<litebucket_cas::ListedObject>, S3Error> {
+                self.inner.list_prefix(prefix)
+            }
+            fn metrics_snapshot(&self) -> litebucket_cas::S3MetricsSnapshot {
+                self.inner.metrics_snapshot()
+            }
+            fn reset_metrics(&self) {
+                self.inner.reset_metrics()
+            }
+        }
+
+        let log_store = Arc::new(RangeLogStore {
+            inner: store.clone(),
+            ranges: Arc::new(Mutex::new(Vec::new())),
+        });
+        let mut r_opts = S3VfsOptions::new("two-phase");
+        r_opts.cache_pages = 4096; // Entire DB fits in L1 -> triggers full_l1 + priority_pages!
+        r_opts.disk_cache_bytes = 0;
+        r_opts.warmup_mode = WarmupMode::Auto;
+        let r = S3SqliteDb::open_with_store(log_store.clone(), r_opts).unwrap();
+
+        // Wait for background two-phase warmup to finish filling L1
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if r.stats().cached_pages >= manifest.commit_pages as usize {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let st = r.stats();
+        assert_eq!(st.cached_pages, manifest.commit_pages as usize);
+        assert!(
+            st.hotlist_pages_warmed >= 4,
+            "Phase 1 priority warmup must warm hot_page_ranges first (got {})",
+            st.hotlist_pages_warmed
+        );
+
+        let ranges = log_store.ranges.lock().clone();
+        let last_chunk_first_idx = ranges
+            .iter()
+            .position(|(k, _, _)| k == &last_chunk_key)
+            .expect("last chunk must be fetched");
+        let mid_chunk_key = manifest.chunks[2].key.clone();
+        let mid_chunk_first_idx = ranges
+            .iter()
+            .position(|(k, _, _)| k == &mid_chunk_key)
+            .expect("mid chunk must be fetched");
+        assert!(
+            last_chunk_first_idx < mid_chunk_first_idx,
+            "Phase 1 priority hotlist chunk ({last_chunk_key} @ {last_chunk_first_idx}) must be fetched BEFORE Phase 2 bulk chunk ({mid_chunk_key} @ {mid_chunk_first_idx})"
+        );
+    }
+
+    #[test]
+    fn ten_gb_cold_open_with_delta_ltx_completes_in_o_of_delta_time() {
+        let store = Arc::new(MemStore::default());
+        // Build a valid 1-page SQLite DB header for page 1 so SQLite can open cleanly.
+        let tmp_path = std::env::temp_dir()
+            .join(format!("lb-10gb-test-{}.sqlite3", uuid::Uuid::new_v4()));
+        {
+            let c = open_local_sqlite(&tmp_path).unwrap();
+            c.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);")
+                .unwrap();
+        }
+        let mut page1 = vec![0u8; 4096];
+        {
+            use std::io::Read;
+            let mut f = std::fs::File::open(&tmp_path).unwrap();
+            f.read_exact(&mut page1).unwrap();
+        }
+        let _ = std::fs::remove_file(&tmp_path);
+
+        // Synthesize a 10 GiB (2,621,440 pages = 640 x 16 MiB chunks) manifest.json + ONE
+        // tiny 4 KiB uncompacted delta LTX at txid=2 touching page 1!
+        let commit_pages: u32 = 2_621_440; // 10 GiB logical
+        let chunk_pages: u32 = 4_096;
+        let total_chunks = commit_pages / chunk_pages;
+        let chunks: Vec<SnapshotChunk> = (0..total_chunks)
+            .map(|cidx| SnapshotChunk {
+                chunk_idx: cidx,
+                key: format!("ten-gb/snapshots/c{cidx:08x}-0000000000000001-aabbccddeeff.ltx"),
+                txid: 1,
+                page_count: chunk_pages,
+                data_offset: 16_456,
+                encrypted: false,
+            })
+            .collect();
+        let manifest = SnapshotManifest {
+            snapshot_txid: 1,
+            snapshot_key: chunks[0].key.clone(),
+            page_size: 4096,
+            commit_pages,
+            updated_at_ms: Utc::now().timestamp_millis(),
+            chunk_pages,
+            chunks,
+            inline_chunk_b64: None,
+            hot_page_ranges: vec![[1, 1]],
+        };
+        store
+            .put_object("ten-gb/manifest.json", serde_json::to_vec(&manifest).unwrap())
+            .unwrap();
+        let delta_ltx = encode_ltx_entries_with_key(
+            LTX_FLAG_INCREMENTAL,
+            4096,
+            commit_pages,
+            2,
+            2,
+            Utc::now().timestamp_millis(),
+            &[(1, page1)],
+            None,
+        )
+        .unwrap();
+        store
+            .put_object("ten-gb/ltx/0000000000000002.ltx", delta_ltx)
+            .unwrap();
+
+        let started = Instant::now();
+        let mut opts = S3VfsOptions::new("ten-gb");
+        opts.warmup_mode = WarmupMode::Off;
+        opts.disk_cache_bytes = 0;
+        let db = S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "10 GiB DB cold open with 1-page delta LTX must be O(delta), not O(commit_pages) (took {elapsed:?})"
+        );
+        let st = db.stats();
+        assert_eq!(st.commit_pages, commit_pages);
+        assert_eq!(st.cached_pages, 1, "delta LTX page 1 must be warmed in L1");
+        assert!(
+            st.page_index_bytes < 512 * 1024,
+            "PageIndex RAM at 10 GiB must stay O(chunks) (<512 KiB, got {})",
+            st.page_index_bytes
+        );
+    }
+
+    #[test]
+    fn chunked_push_populates_manifest_hot_page_ranges_with_btree_interior_pages() {
+        let store = Arc::new(MemStore::default());
+        let tmp_path = std::env::temp_dir()
+            .join(format!("lb-push-hotlist-{}.sqlite3", uuid::Uuid::new_v4()));
+        {
+            let c = open_local_sqlite(&tmp_path).unwrap();
+            c.execute_batch(
+                "PRAGMA page_size = 4096;
+                 CREATE TABLE catalog (id INTEGER PRIMARY KEY, code TEXT NOT NULL, pad TEXT NOT NULL);
+                 CREATE INDEX idx_catalog_code ON catalog(code);",
+            )
+            .unwrap();
+            let tx = c.unchecked_transaction().unwrap();
+            let pad = "X".repeat(1200);
+            for i in 1..=300i64 {
+                tx.execute(
+                    "INSERT INTO catalog VALUES (?1, ?2, ?3)",
+                    rusqlite::params![i, format!("CODE-{i:06}"), pad],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        // Push with 16-page chunks to exercise the chunked push path cleanly.
+        let rep = push_sqlite_file_with_store_chunk_pages(
+            store.clone(),
+            "pushed-cat",
+            &tmp_path,
+            false,
+            None,
+            16,
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&tmp_path);
+        assert!(rep.commit_pages > 32);
+
+        let m_obj = store.get_object("pushed-cat/manifest.json").unwrap();
+        let manifest: SnapshotManifest = serde_json::from_slice(&m_obj.body).unwrap();
+        assert!(
+            !manifest.hot_page_ranges.is_empty(),
+            "chunked push must populate manifest.hot_page_ranges immediately"
+        );
+        let expanded = expand_hot_page_ranges(
+            &manifest.hot_page_ranges,
+            manifest.commit_pages,
+            DEFAULT_HOTLIST_MAX_PAGES,
+        );
+        assert!(expanded.contains(&1), "push hot_page_ranges must include page 1");
+        assert!(
+            expanded.len() >= 2,
+            "push hot_page_ranges must include discovered B-tree interior pages (got {expanded:?})"
+        );
     }
 }

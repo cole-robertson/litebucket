@@ -94,6 +94,8 @@ LiteBucket uses zero custom mode flags and never guesses between persistent disk
 
 LiteBucket uses one unified RAM-first model (`ram_cache_mb`, `disk_cache_mb`, `warmup`, `hotlist`), paired with automatic cold-path optimizations (zero extra config):
 
+- **Scan-resistant S3-FIFO shared L1 (`RwLock` + 2-bit atomic hit counters):** large scans churn only the 10% probationary queue so 90% of hot B-tree roots, indexes, and other tenants' working sets survive intact, concurrent warm readers scale lock-free across cores, and `manifest.json`'s `hot_page_ranges` never gets polluted by a pre-shutdown scan.
+- **Two-phase priority warmup + instant `push` hotlists + O(delta) multi-GB opens:** `litebucket push` populates B-tree interior `hot_page_ranges` immediately, full-DB warmups fetch `hot_page_ranges` first into S3-FIFO `Main` before bulk streaming (zero duplicate Range GETs), and 10+ GB DBs with uncompacted delta LTX frames open in O(delta) time.
 - **Cold-open & cold-page-fault singleflight deduplication:** concurrent requests faulting on the same uncached page coalesce onto a single S3/R2 Range GET (`litebucket_singleflight_coalesced_total`).
 - **4-stream bidirectional readahead + pipelined HTTP/2 lookahead:** coalesces both forward scans and `ORDER BY ... DESC` backward scans across up to 4 concurrent cursors (`JOIN`s), with async HTTP/2 lookahead for confirmed active scans.
 - **LZ4-compressed 1-RTT inline manifests (`<= 256 KB` logical):** small compacted databases (plaintext or AES-256-GCM encrypted) boot straight from `manifest.json` in 1 RTT with zero Range GETs.

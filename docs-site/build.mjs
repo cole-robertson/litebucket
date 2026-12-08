@@ -5,8 +5,8 @@
 // Usage:  npm install && npm run build      Deploy:  wrangler pages deploy docs-site
 //
 // Every API, flag, default and env var below was checked against:
-//   laravel-rust-pkg/laravel-litebucket/src/lib.rs        (== laravel-litebucket 0.4.3 on crates.io)
-//   crates/litebucket/src/bin/litebucket.rs               (litebucket CLI 0.2.3)
+//   laravel-rust-pkg/laravel-litebucket/src/lib.rs        (== laravel-litebucket 0.4.4 on crates.io)
+//   crates/litebucket/src/bin/litebucket.rs               (litebucket CLI 0.2.4)
 //   crates/litebucket-cas/src/client.rs, crates/litebucket-vfs/src/{vfs,crypto,ops,disk_cache}.rs
 
 import { cpSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -17,8 +17,8 @@ import { createHighlighter } from 'shiki';
 const here = dirname(fileURLToPath(import.meta.url));
 
 const SITE = 'https://litebucket.dev';
-const VERSION = '0.4.3'; // laravel-litebucket
-const CLI_VERSION = '0.2.3'; // litebucket
+const VERSION = '0.4.4'; // laravel-litebucket
+const CLI_VERSION = '0.2.4'; // litebucket
 const GEM_VERSION = '0.2.16'; // litebucket RubyGem
 const LINKS = {
   demo: 'https://demo.litebucket.dev',
@@ -80,7 +80,7 @@ const table = (head, rows) => `<div class="table-wrap"><table><thead><tr>${head.
 const callout = (title, html, kind = '') => `<aside class="callout ${kind}"><div class="callout-title">${title}</div>${html}</aside>`;
 const ext = (href, label) => `<a href="${href}" rel="noopener">${label}</a>`;
 
-// ---------- code samples (all symbols exist in laravel-litebucket 0.4.3) ----------
+// ---------- code samples (all symbols exist in laravel-litebucket 0.4.4) ----------
 const SNIP_MAIN = `
 use std::process::ExitCode;
 use laravel_litebucket::prelude::*;
@@ -300,7 +300,7 @@ const DIAGRAM = `
   <path class="d-line" d="M372 156V190" marker-end="url(#ah-w)"/>
   <rect class="d-box" x="272" y="196" width="200" height="72" rx="12"/>
   <text class="d-label" x="292" y="222">L1 · RAM</text>
-  <text class="d-sub" x="292" y="246">LRU of 4 KB pages</text>
+  <text class="d-sub" x="292" y="246">S3-FIFO · 4 KB pages</text>
 
   <path class="d-line" d="M372 268V290" marker-end="url(#ah-w)"/>
   <rect class="d-box" x="272" y="296" width="200" height="72" rx="12"/>
@@ -349,7 +349,7 @@ const DIAGRAM = `
   <path class="d-line" d="M178 220V242" marker-end="url(#ah-n)"/>
   <rect class="d-box" x="28" y="248" width="300" height="68" rx="12"/>
   <text class="d-label" x="48" y="274">L1 · RAM</text>
-  <text class="d-sub" x="48" y="298">LRU of 4 KB pages</text>
+  <text class="d-sub" x="48" y="298">S3-FIFO · 4 KB pages</text>
   <path class="d-line" d="M178 316V338" marker-end="url(#ah-n)"/>
   <rect class="d-box" x="28" y="344" width="300" height="68" rx="12"/>
   <text class="d-label" x="48" y="370">L2 · NVMe</text>
@@ -378,8 +378,8 @@ ${DIAGRAM}
 ${h3('reads', 'Reads: RAM-first L1, 1-RTT boots &amp; manifest hotlist warmup')}
 <p>Opening a database doesn't block on downloading it. LiteBucket multiplexes Wave 1 over a shared <strong>HTTP/2</strong> connection (with cold-open &amp; cold-page-fault singleflight deduplication so concurrent requests never thundering-herd S3/R2), fetches only the 4 KB pages SQLite actually touches, and uses a 4-stream bidirectional (forward &amp; <code>ORDER BY ... DESC</code>) coalesced readahead engine with pipelined HTTP/2 lookahead for large scans and <code>JOIN</code>s. Small compacted databases (&le; 256 KB logical) carry an LZ4-compressed (and AES-256-GCM encrypted when enabled) inline chunk inside <code>manifest.json</code> so cold opens warm L1 in <strong>1 single RTT (~70–90 ms WAN)</strong> with zero Range GETs; multi-GB databases stay queryable after two round trips.</p>
 <ul>
-  <li><strong>L1 (shared RAM, default 64 MB):</strong> a process-wide bounded LRU of 4 KB pages (<code>LITEBUCKET_RAM_CACHE_MB</code>) shared across all open databases and tenants with zero-allocation warm reads (~1 &mu;s p50).</li>
-  <li><strong><code>WarmupMode::Auto</code> + manifest <code>hot_page_ranges</code>:</strong> uses only <em>free</em> L1 headroom so opening a new tenant or DB never evicts live hot pages belonging to other active DBs. When a DB fits inside free L1, LiteBucket streams it straight into L1 over up to 8 parallel HTTP/2 Range GETs (~0.5 s for ~100 MB on Laravel Cloud). When a large DB (1 GB – 50 GB+) exceeds free L1, LiteBucket selectively warms <em>only</em> its priority-ordered working set + B-tree interior pages from <code>manifest.json</code>.</li>
+  <li><strong>L1 (scan-resistant S3-FIFO shared RAM, default 64 MB):</strong> a process-wide <code>RwLock</code> + 2-bit atomic-counter S3-FIFO cache (<code>LITEBUCKET_RAM_CACHE_MB</code>) shared across all open databases and tenants with parallel zero-allocation warm reads (~1 &mu;s p50). Sequential table scans churn only the 10% probationary queue, preserving 90% of hot B-tree roots, indexes, and other tenants' working sets.</li>
+  <li><strong><code>WarmupMode::Auto</code> + two-phase manifest <code>hot_page_ranges</code>:</strong> uses only <em>free</em> L1 headroom so opening a new tenant or DB never evicts live hot pages belonging to other active DBs. When a DB fits inside free L1, LiteBucket warms <code>hot_page_ranges</code> into S3-FIFO <code>Main</code> first (~50–100 ms) and then streams remaining pages over up to 8 parallel HTTP/2 Range GETs with zero duplicates (~0.5 s for ~100 MB on Laravel Cloud). When a large DB (1 GB – 50 GB+) exceeds free L1, LiteBucket opens in O(delta) time and selectively warms <em>only</em> its priority-ordered working set + B-tree interior pages (populated automatically on <code>litebucket push</code>, compaction, and shutdown).</li>
   <li><strong>L2 (optional NVMe ring):</strong> disabled by default (<code>0 MB</code>) on ephemeral cloud containers so <code>/tmp</code> never fills up, and <code>64 MB</code> on persistent hosts (auto-clamped by <code>statvfs</code> headroom). Every slot carries <code>key_hash · offset · CRC32C</code> so torn slots after <code>SIGKILL</code> are never served.</li>
   <li><strong>Non-blocking cold page faults:</strong> S3/R2 Range GETs and AES-GCM decryption run completely off-lock, so a cold page fault never stalls warm readers or writers on the same database.</li>
 </ul>
