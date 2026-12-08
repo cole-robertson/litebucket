@@ -61,12 +61,12 @@ use litebucket_vfs::{DefaultVfsDefaults, S3SqliteDb, S3VfsOptions};
 
 pub use litebucket_vfs::{
     CdcCommitEvent, CloneReport, CompactGcReport, EncryptionKey, InspectReport, LtxFrameInfo,
-    PullReport, ShredReport, SyncMode, VfsError, VfsStats, all_open_dbs_prometheus_metrics,
-    all_open_dbs_stats, begin_shutdown_drain, catch_up_to_txid, current_write_owner_addr,
-    current_write_owner_addr_or_probe, default_disk_cache_dir, effective_txid_for_prefix,
-    flush_all_open_dbs, flush_prefix, flush_staged_dbs, invalidate_cached_write_owner, is_draining,
-    parse_litebucket_url, pull_sqlite_file, sanitize_tenant_id, sweep_orphaned_caches,
-    try_flush_all_open_dbs,
+    PullReport, SharedRamCache, ShredReport, SyncMode, VfsError, VfsStats,
+    all_open_dbs_prometheus_metrics, all_open_dbs_stats, begin_shutdown_drain, catch_up_to_txid,
+    current_write_owner_addr, current_write_owner_addr_or_probe, default_disk_cache_dir,
+    effective_txid_for_prefix, flush_all_open_dbs, flush_prefix, flush_staged_dbs,
+    invalidate_cached_write_owner, is_draining, parse_litebucket_url, pull_sqlite_file,
+    sanitize_tenant_id, set_global_ram_cache_mb, sweep_orphaned_caches, try_flush_all_open_dbs,
 };
 
 /// Common imports for 1-line LiteBucket setup (`use laravel_litebucket::prelude::*;`).
@@ -2101,6 +2101,7 @@ struct ResolvedProviderState {
 pub struct LiteBucketBuilder {
     defaults: DefaultVfsDefaults,
     overrides: BuilderOverrides,
+    ram_cache_mb: Option<usize>,
     default_vfs: Option<bool>,
     write_forwarding: Option<bool>,
     write_forwarding_prefix: Option<String>,
@@ -2121,8 +2122,10 @@ impl LiteBucketBuilder {
     /// or `DB_CONNECTION=litebucket`; for VPS persistent-disk replication run `litebucket replicate`):
     /// - `retain_hours = 168` (7-day wall-clock PITR with 5m L1 / 1h L2 rollup)
     /// - `SyncMode::Batched`, `shared_pool = true`, `write_lease = true`
-    /// - Process-wide shared L2 `disk_cache_mb = 64` (or `48` on ephemeral cloud pods such as
-    ///   Laravel Cloud when `LARAVEL_CLOUD_DISK_CONFIG` is set without `LITEBUCKET_DISK_CACHE_DIR`)
+    /// - Process-wide shared L1 RAM cache `64 MB` (`LITEBUCKET_RAM_CACHE_MB`) across all DBs/tenants
+    /// - Process-wide shared L2 `disk_cache_mb = 64` on persistent hosts, or **`0` (RAM-first)** on
+    ///   ephemeral cloud pods (such as Laravel Cloud when `LARAVEL_CLOUD_DISK_CONFIG` is set without
+    ///   `LITEBUCKET_DISK_CACHE_DIR`) so `/tmp` is never exhausted across multi-process pods
     pub fn from_env() -> Self {
         let ephemeral_cloud = is_ephemeral_cloud_env_from_std();
         let sync_mode = std_env_non_empty("LITEBUCKET_SYNC_MODE")
@@ -2131,7 +2134,7 @@ impl LiteBucketBuilder {
         let write_lease = std_env_non_empty("LITEBUCKET_WRITE_LEASE")
             .and_then(|v| parse_optional_bool_str(&v))
             .unwrap_or(true);
-        let default_disk_cache_mb = if ephemeral_cloud { 48 } else { 64 };
+        let default_disk_cache_mb = if ephemeral_cloud { 0 } else { 64 };
         let disk_cache_mb = std_env_non_empty("LITEBUCKET_DISK_CACHE_MB")
             .and_then(|s| s.parse().ok())
             .unwrap_or(default_disk_cache_mb);
@@ -2170,6 +2173,7 @@ impl LiteBucketBuilder {
                 prefetch_mb,
             },
             overrides: BuilderOverrides::default(),
+            ram_cache_mb: None,
             default_vfs: None,
             write_forwarding: None,
             write_forwarding_prefix: std_env_non_empty("DATABASE_URL")
@@ -2204,7 +2208,7 @@ impl LiteBucketBuilder {
             {
                 d.disk_cache_mb = mb;
             } else if ephemeral_cloud && std_env_non_empty("LITEBUCKET_DISK_CACHE_MB").is_none() {
-                d.disk_cache_mb = 48;
+                d.disk_cache_mb = 0;
             }
         }
         let env_persistent = env_non_empty(env, "LITEBUCKET_DISK_CACHE_PERSISTENT")
@@ -2271,8 +2275,17 @@ impl LiteBucketBuilder {
         self
     }
 
+    /// Set the process-wide shared L1 RAM page cache budget in megabytes across all LiteBucket
+    /// databases and tenants in this process (default `64`; `0` disables shared L1).
+    /// Env: `LITEBUCKET_RAM_CACHE_MB`.
+    pub fn ram_cache_mb(&mut self, mb: usize) -> &mut Self {
+        self.ram_cache_mb = Some(mb);
+        self
+    }
+
     /// Set the process-wide shared L2 SSD page cache budget in megabytes across all LiteBucket
-    /// databases in this process (default `64`, or `48` on ephemeral cloud pods; `0` disables).
+    /// databases in this process (default `64` on persistent hosts, `0` RAM-first on ephemeral
+    /// cloud pods; automatically clamped by filesystem `statvfs` free-space headroom).
     pub fn disk_cache_mb(&mut self, mb: usize) -> &mut Self {
         self.defaults.disk_cache_mb = mb;
         self.overrides.disk_cache_mb = true;
@@ -2640,6 +2653,11 @@ fn apply_litebucket_config(
     // explicit `LiteBucketBuilder` overrides, and ALWAYS register `"litebucket"` as a named URI VFS
     // (`make_default = 0`) so secondary local `sqlite://` DBs are never hijacked into S3!
     let resolved_defaults = builder.resolve_defaults_with_env(env);
+    if let Some(ram_mb) = builder.ram_cache_mb.or_else(|| {
+        env_non_empty(env, "LITEBUCKET_RAM_CACHE_MB").and_then(|s| s.parse::<usize>().ok())
+    }) {
+        litebucket_vfs::set_global_ram_cache_mb(ram_mb);
+    }
     litebucket_vfs::register_uri_vfs_with_defaults(resolved_defaults);
 
     let mut config_error: Option<String> = None;
@@ -4945,21 +4963,22 @@ mod tests {
         );
 
         // 2. Laravel Cloud (`LARAVEL_CLOUD_DISK_CONFIG` set, no `LITEBUCKET_DISK_CACHE_DIR`):
-        //    defaults to conservative 48 MB total and keeps `disk_cache_persistent = false` even
-        //    when builder requested `.disk_cache_persistent(true)`.
+        //    RAM-first: defaults L2 disk cache to 0 MB (zero `/tmp` usage across multi-process
+        //    pods, relying on the 64 MB process-wide shared L1 RAM pool) and keeps
+        //    `disk_cache_persistent = false` even when builder requested `.disk_cache_persistent(true)`.
         let mut cloud_env = Env::default();
         cloud_env.set(vec![(
             "LARAVEL_CLOUD_DISK_CONFIG".into(),
             r#"[{"disk":"r2","bucket":"app-bucket"}]"#.into(),
         )]);
         let default_cloud = LiteBucketBuilder::from_env().resolve_defaults_with_env(&cloud_env);
-        assert_eq!(default_cloud.disk_cache_mb, 48);
+        assert_eq!(default_cloud.disk_cache_mb, 0);
         assert!(!default_cloud.disk_cache_persistent);
 
         let mut cloud_builder = LiteBucketBuilder::from_env();
         cloud_builder.disk_cache_persistent(true);
         let resolved_cloud = cloud_builder.resolve_defaults_with_env(&cloud_env);
-        assert_eq!(resolved_cloud.disk_cache_mb, 48);
+        assert_eq!(resolved_cloud.disk_cache_mb, 0);
         assert!(
             !resolved_cloud.disk_cache_persistent,
             "ephemeral cloud pod without LITEBUCKET_DISK_CACHE_DIR must keep L2 non-persistent"

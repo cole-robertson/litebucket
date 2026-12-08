@@ -10,6 +10,7 @@ pub mod vfs;
 pub mod wal_replicator;
 
 pub use rusqlite;
+pub use cache::{DEFAULT_SHARED_RAM_CACHE_BYTES, SharedRamCache, set_global_ram_cache_mb};
 pub use crypto::{EncryptionKey, sanitize_tenant_id};
 pub use dirty_buf::DEFAULT_DIRTY_SPILL_PAGES;
 pub use disk_cache::{DiskPageCache, default_disk_cache_dir, sweep_orphaned_caches};

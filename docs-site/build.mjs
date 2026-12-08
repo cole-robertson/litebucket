@@ -17,8 +17,8 @@ import { createHighlighter } from 'shiki';
 const here = dirname(fileURLToPath(import.meta.url));
 
 const SITE = 'https://litebucket.dev';
-const VERSION = '0.3.6'; // laravel-litebucket
-const CLI_VERSION = '0.1.22'; // litebucket
+const VERSION = '0.3.7'; // laravel-litebucket
+const CLI_VERSION = '0.1.23'; // litebucket
 const GEM_VERSION = '0.2.16'; // litebucket RubyGem
 const LINKS = {
   demo: 'https://demo.litebucket.dev',
@@ -201,7 +201,8 @@ ${code(SNIP_USING, 'rust', 'src/main.rs')}
 ${table(['Builder method', 'Default', 'What it controls'], [
   ['<code>sync_mode(SyncMode)</code>', '<code>Batched</code>', '<a href="#writes">Batched or Strict</a> commits. Env: <code>LITEBUCKET_SYNC_MODE</code>.'],
   ['<code>write_lease(bool)</code>', '<code>true</code>', 'Fenced single-writer lease in <code>write_lock.json</code>. Env: <code>LITEBUCKET_WRITE_LEASE</code>.'],
-  ['<code>disk_cache_mb(usize)</code>', '<code>64</code> (<code>48</code> cloud)', 'Process-wide shared L2 NVMe page cache budget across all open DBs; <code>0</code> disables. Env: <code>LITEBUCKET_DISK_CACHE_MB</code>.'],
+  ['<code>ram_cache_mb(usize)</code>', '<code>64</code>', 'Process-wide shared L1 RAM page cache budget across all open DBs/tenants; <code>0</code> disables. Env: <code>LITEBUCKET_RAM_CACHE_MB</code>.'],
+  ['<code>disk_cache_mb(usize)</code>', '<code>64</code> (<code>0</code> cloud)', 'Process-wide shared L2 NVMe page cache budget across all open DBs, auto-clamped by <code>statvfs</code> headroom; <code>0</code> disables. Env: <code>LITEBUCKET_DISK_CACHE_MB</code>.'],
   ['<code>refresh_interval_ms(u64)</code>', '<code>500</code>', 'Background catch-up interval for readers. Env: <code>LITEBUCKET_REFRESH_MS</code>.'],
   ['<code>compact_every(u64)</code>', '<code>16</code>', 'Auto-compact into snapshot chunks every N transactions; <code>0</code> disables. Env: <code>LITEBUCKET_COMPACT_EVERY</code>.'],
   ['<code>shared_pool(bool)</code>', '<code>true</code>', 'Share L1/L2 caches across pooled connections in one process.'],
@@ -671,7 +672,8 @@ ${table(['Variable', 'Default', 'Purpose'], [
   ['<code>LITEBUCKET_FLUSH_INTERVAL_MS</code>', '<code>100</code>', 'Fallback flush timer in Batched mode.'],
   ['<code>LITEBUCKET_FLUSH_MAX_PAGES</code>', '<code>64</code>', 'Flush synchronously once this many pages are staged.'],
   ['<code>LITEBUCKET_CACHE_PAGES</code>', '<code>1024</code>', 'L1 RAM cache size in 4 KB pages.'],
-  ['<code>LITEBUCKET_DISK_CACHE_MB</code>', '<code>64</code> (<code>48</code> cloud)', 'Process-wide shared L2 NVMe cache budget across all open DBs; <code>0</code> disables.'],
+  ['<code>LITEBUCKET_RAM_CACHE_MB</code>', '<code>64</code>', 'Process-wide shared L1 RAM page cache budget across all open DBs/tenants; <code>0</code> disables.'],
+  ['<code>LITEBUCKET_DISK_CACHE_MB</code>', '<code>64</code> (<code>0</code> cloud)', 'Process-wide shared L2 NVMe cache budget across all open DBs, auto-clamped by <code>statvfs</code> headroom; <code>0</code> disables.'],
   ['<code>LITEBUCKET_DISK_CACHE_DIR</code>', 'OS temp dir', 'Where the L2 cache lives.'],
   ['<code>LITEBUCKET_DISK_CACHE_PERSISTENT</code>', 'off', 'Keep the L2 cache across restarts.'],
   ['<code>LITEBUCKET_REFRESH_MS</code>', '<code>500</code>', 'Background catch-up interval on active standbys.'],

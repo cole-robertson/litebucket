@@ -9,6 +9,7 @@ use crc::{CRC_32_ISCSI, Crc};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tracing::warn;
 
 use crate::crypto::{AES_GCM_OVERHEAD, EncryptionKey};
 
@@ -27,6 +28,59 @@ const CRC32: Crc<u32> = Crc::<u32>::new(&CRC_32_ISCSI);
 /// never touch local disk and CRC32 tampering cannot forge pages.
 const SLOT_HEADER_LEN: usize = 28;
 const INDEX_FORMAT_VERSION: u32 = 3;
+
+/// Minimum free disk headroom preserved on the target filesystem before allocating a shared L2
+/// disk cache ring (64 MiB). Protects ephemeral cloud containers (such as Laravel Cloud `flex-1gb`)
+/// from disk exhaustion even when an application requests a large `.disk_cache_mb(...)`.
+pub const MIN_FREE_DISK_HEADROOM_BYTES: u64 = 64 * 1024 * 1024;
+
+#[cfg(unix)]
+fn available_disk_bytes(dir: &Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return None;
+    }
+    let frsize = if stat.f_frsize > 0 {
+        stat.f_frsize as u64
+    } else {
+        stat.f_bsize as u64
+    };
+    Some((stat.f_bavail as u64).saturating_mul(frsize))
+}
+
+#[cfg(not(unix))]
+fn available_disk_bytes(_dir: &Path) -> Option<u64> {
+    None
+}
+
+pub(crate) fn clamp_l2_bytes_for_available_space(
+    requested: usize,
+    page_size: usize,
+    avail_bytes: u64,
+    existing_file_bytes: u64,
+    persistent: bool,
+) -> usize {
+    if requested == 0 {
+        return 0;
+    }
+    let effective_avail = if persistent {
+        avail_bytes.saturating_add(existing_file_bytes)
+    } else {
+        avail_bytes
+    };
+    let spare = effective_avail.saturating_sub(MIN_FREE_DISK_HEADROOM_BYTES);
+    let safe_cap = if persistent { spare } else { spare / 2 };
+    let min_useful = (page_size.max(512) as u64).saturating_mul(4);
+    if safe_cap < min_useful {
+        return 0;
+    }
+    let clamped = (requested as u64).min(safe_cap);
+    usize::try_from(clamped).unwrap_or(usize::MAX)
+}
 
 #[derive(Serialize, Deserialize)]
 struct PersistedIndex {
@@ -305,11 +359,62 @@ impl DiskPageCache {
         if let Some(existing) = reg.get(&key).and_then(|w| w.upgrade()) {
             return Ok(existing);
         }
-        let cache = if persistent {
-            let shared_name = format!("shared-p{page_size}-e{}", u8::from(encrypted));
-            Self::open_persistent_inner(dir, &shared_name, page_size, max_bytes, None, encrypted)?
+        // Reclaim dead orphans BEFORE checking filesystem headroom so stale files from crashed
+        // processes do not falsely starve this process.
+        let _ = sweep_orphaned_caches(dir);
+        let shared_name = format!("shared-p{page_size}-e{}", u8::from(encrypted));
+        let existing_persist_bytes = if persistent {
+            let name_hash = hex::encode(&Sha256::digest(shared_name.as_bytes())[..16]);
+            std::fs::metadata(dir.join(format!("l2-persist-{name_hash}.bin")))
+                .map(|m| m.len())
+                .unwrap_or(0)
         } else {
-            Self::open_ephemeral_inner(dir, page_size, max_bytes, None, encrypted)?
+            0
+        };
+        let effective_max_bytes = if let Some(avail) = available_disk_bytes(dir) {
+            let clamped = clamp_l2_bytes_for_available_space(
+                max_bytes,
+                page_size,
+                avail,
+                existing_persist_bytes,
+                persistent,
+            );
+            if clamped == 0 {
+                warn!(
+                    dir = %dir.display(),
+                    requested_bytes = max_bytes,
+                    available_bytes = avail,
+                    "skipping L2 disk cache: filesystem free space is below 64 MiB safety headroom (running L1 RAM + S3 only)"
+                );
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::StorageFull,
+                    "insufficient free disk headroom for L2 cache",
+                ));
+            }
+            if clamped < max_bytes {
+                warn!(
+                    dir = %dir.display(),
+                    requested_bytes = max_bytes,
+                    clamped_bytes = clamped,
+                    available_bytes = avail,
+                    "clamped L2 disk cache budget to preserve filesystem free headroom"
+                );
+            }
+            clamped
+        } else {
+            max_bytes
+        };
+        let cache = if persistent {
+            Self::open_persistent_inner(
+                dir,
+                &shared_name,
+                page_size,
+                effective_max_bytes,
+                None,
+                encrypted,
+            )?
+        } else {
+            Self::open_ephemeral_inner(dir, page_size, effective_max_bytes, None, encrypted)?
         };
         let arc = Arc::new(Mutex::new(cache));
         reg.insert(key, Arc::downgrade(&arc));
@@ -1006,5 +1111,53 @@ mod tests {
             "ephemeral shared ring file must be removed once the last DB drops it"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn statvfs_headroom_clamp_protects_tiny_cloud_pods_and_preserves_mounted_volumes() {
+        let mib = 1024 * 1024usize;
+        let mib64 = 1024 * 1024u64;
+
+        // 1. Laravel Cloud flex-1gb pod with 128 MiB free on /tmp and hardcoded 128 MiB request:
+        //    leaves 64 MiB headroom AND splits remaining 64 MiB in half for sibling processes -> 32 MiB!
+        assert_eq!(
+            clamp_l2_bytes_for_available_space(128 * mib, 4096, 128 * mib64, 0, false),
+            32 * mib
+        );
+
+        // 2. Tight pod already below 64 MiB headroom -> disables L2 cleanly (returns 0).
+        assert_eq!(
+            clamp_l2_bytes_for_available_space(128 * mib, 4096, 50 * mib64, 0, false),
+            0
+        );
+        assert_eq!(
+            clamp_l2_bytes_for_available_space(64 * mib, 4096, 64 * mib64, 0, false),
+            0
+        );
+
+        // 3. Large VPS/dev host (20 GiB free) -> requested 128 MiB is untouched.
+        assert_eq!(
+            clamp_l2_bytes_for_available_space(128 * mib, 4096, 20 * 1024 * mib64, 0, false),
+            128 * mib
+        );
+
+        // 4. Persistent volume (256 MiB total: 128 MiB already owned by cache + 128 MiB free)
+        //    -> credits existing file size and preserves full 128 MiB persistent cache!
+        assert_eq!(
+            clamp_l2_bytes_for_available_space(
+                128 * mib,
+                4096,
+                128 * mib64,
+                128 * mib64,
+                true
+            ),
+            128 * mib
+        );
+
+        // 5. Persistent volume with only 40 MiB free and no existing file -> disabled (0).
+        assert_eq!(
+            clamp_l2_bytes_for_available_space(128 * mib, 4096, 40 * mib64, 0, true),
+            0
+        );
     }
 }

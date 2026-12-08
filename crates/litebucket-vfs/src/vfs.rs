@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{debug, info, warn};
 
-use crate::cache::LruPageCache;
+use crate::cache::DbPageCache;
 use crate::crypto::{AES_GCM_OVERHEAD, EncryptionKey};
 use crate::dirty_buf::{DEFAULT_DIRTY_SPILL_PAGES, DirtyPageBuffer};
 use crate::disk_cache::DiskPageCache;
@@ -874,7 +874,7 @@ struct DbInner {
     commit_pages: u32,
     page_index: PageIndex,
     object_tags: HashMap<Arc<str>, u64>,
-    cache: LruPageCache,
+    cache: DbPageCache,
     disk_cache: Option<Arc<Mutex<DiskPageCache>>>,
     /// Pages modified inside the CURRENT uncommitted SQLite transaction (visible ONLY to `writer_owner`;
     /// automatically spills to `/tmp` when exceeding `dirty_spill_pages`).
@@ -1710,8 +1710,7 @@ impl DbInner {
             dst.copy_from_slice(&flushing[in_page..end]);
             return None;
         }
-        if let Some(cached) = self.cache.get(pgno) {
-            dst.copy_from_slice(&cached[in_page..end]);
+        if self.cache.get_into(pgno, in_page, end, dst) {
             return None;
         }
         if self.page_index.get(pgno).is_none() {
@@ -1751,8 +1750,8 @@ impl DbInner {
         if let Some(flushing) = self.flushing_pages.get(&pgno) {
             return PageLookup::Hit(flushing.clone());
         }
-        if let Some(cached) = self.cache.get(pgno) {
-            return PageLookup::Hit(cached.to_vec());
+        if let Some(cached) = self.cache.get_vec(pgno) {
+            return PageLookup::Hit(cached);
         }
         let Some(loc) = self.page_index.get(pgno) else {
             return PageLookup::Hit(vec![0u8; self.page_size]);
@@ -4782,14 +4781,17 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         let schema_changed = if g.write_lease_enabled {
             if let Some(new_p1) = g.dirty_pages.get(1) {
                 if new_p1.len() >= 44 {
-                    let old_cookie = g
+                    let old_cookie: Option<[u8; 4]> = g
                         .staged_pages
                         .get(&1)
                         .or_else(|| g.flushing_pages.get(&1))
-                        .map(|v| v.as_slice())
-                        .or_else(|| g.cache.peek(1))
-                        .and_then(|p| p.get(40..44));
-                    old_cookie != Some(&new_p1[40..44])
+                        .and_then(|p| p.get(40..44).and_then(|s| s.try_into().ok()))
+                        .or_else(|| {
+                            g.cache
+                                .peek_with(1, |p| p.get(40..44).and_then(|s| s.try_into().ok()))
+                                .flatten()
+                        });
+                    old_cookie.as_ref().map(|c| c.as_slice()) != Some(&new_p1[40..44])
                 } else {
                     false
                 }
@@ -7175,9 +7177,9 @@ fn stats_from_inner(g: &DbInner) -> VfsStats {
         commit_pages: g.commit_pages,
         db_logical_bytes: (g.commit_pages as u64) * (g.page_size as u64),
         cached_pages: g.cache.len(),
-        cache_hits: g.cache.hits,
-        cache_misses: g.cache.misses,
-        cache_evictions: g.cache.evictions,
+        cache_hits: g.cache.hits(),
+        cache_misses: g.cache.misses(),
+        cache_evictions: g.cache.evictions(),
         disk_cache_pages: dc_pages,
         disk_cache_hits: dc_hits,
         disk_cache_misses: dc_misses,
@@ -7286,7 +7288,7 @@ impl S3SqliteDb {
             commit_pages: 0,
             page_index: PageIndex::new(DEFAULT_PAGE_SIZE),
             object_tags: HashMap::new(),
-            cache: LruPageCache::new(opts.cache_pages),
+            cache: DbPageCache::local(opts.cache_pages),
             disk_cache: None,
             dirty_pages: {
                 let mut dbuf = DirtyPageBuffer::new_with_key(
@@ -7367,17 +7369,23 @@ impl S3SqliteDb {
             if inner.commit_pages > 0 && !inner.cache.is_empty() {
                 let mut l2_guard = l2.lock();
                 for pgno in 1..=inner.commit_pages {
-                    if let Some(plain) = inner.cache.peek(pgno)
-                        && let Some(loc) = inner.page_index.get(pgno) {
-                            let l2_k = l2_scoped_key(&inner.s3_bucket, &loc.key, &inner.object_tags);
-                            l2_guard.insert_with_key(
-                                &l2_k,
-                                loc.start,
-                                plain,
-                                inner.encryption_key.as_ref(),
-                            );
-                            skip_pages.insert(pgno);
-                        }
+                    if let Some(loc) = inner.page_index.get(pgno)
+                        && inner
+                            .cache
+                            .peek_with(pgno, |plain| {
+                                let l2_k =
+                                    l2_scoped_key(&inner.s3_bucket, &loc.key, &inner.object_tags);
+                                l2_guard.insert_with_key(
+                                    &l2_k,
+                                    loc.start,
+                                    plain,
+                                    inner.encryption_key.as_ref(),
+                                );
+                            })
+                            .is_some()
+                    {
+                        skip_pages.insert(pgno);
+                    }
                 }
             }
             if opts.prefetch_bytes > 0 && inner.commit_pages > 0 {
@@ -8967,6 +8975,7 @@ struct ResolvedDynamicKnobs {
 fn resolve_prefetch_mb(
     params: &HashMap<String, String>,
     disk_cache_mb: usize,
+    disk_cache_persistent: bool,
     vfs_defaults: DefaultVfsDefaults,
 ) -> usize {
     if let Some(p) = params.get("prefetch")
@@ -8986,7 +8995,11 @@ fn resolve_prefetch_mb(
         }
         return env_parse::<usize>("LITEBUCKET_PREFETCH_MB")
             .or(vfs_defaults.prefetch_mb)
-            .unwrap_or(if disk_cache_mb > 0 { disk_cache_mb.min(128) } else { 0 });
+            .unwrap_or(if disk_cache_mb > 0 && disk_cache_persistent {
+                disk_cache_mb.min(128)
+            } else {
+                0
+            });
     }
     if let Some(mb) = env_parse::<usize>("LITEBUCKET_PREFETCH_MB") {
         return mb;
@@ -8994,9 +9007,16 @@ fn resolve_prefetch_mb(
     if vfs_defaults.prefetch_full {
         return disk_cache_mb;
     }
-    vfs_defaults
-        .prefetch_mb
-        .unwrap_or(if disk_cache_mb > 0 { disk_cache_mb.min(128) } else { 0 })
+    vfs_defaults.prefetch_mb.unwrap_or(
+        // Only auto-prefetch on startup when L2 is persistent (VPS / mounted volume); for
+        // ephemeral `/tmp` caches (e.g. cloud pods & short-lived CLI/scheduler runs), warm
+        // on demand via coalesced stride-aware readahead instead of flooding `/tmp` on boot!
+        if disk_cache_mb > 0 && disk_cache_persistent {
+            disk_cache_mb.min(128)
+        } else {
+            0
+        },
+    )
 }
 
 fn resolve_dynamic_knobs(
@@ -9047,7 +9067,7 @@ fn resolve_dynamic_knobs(
                 .map(|v| is_truthy_flag(&v))
                 .unwrap_or(vfs_defaults.disk_cache_persistent)
         });
-    let prefetch_mb = resolve_prefetch_mb(params, disk_cache_mb, vfs_defaults);
+    let prefetch_mb = resolve_prefetch_mb(params, disk_cache_mb, disk_cache_persistent, vfs_defaults);
     let write_lease_enabled = params
         .get("write_lease")
         .filter(|v| !v.trim().is_empty())
@@ -9167,11 +9187,10 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
     let pin_txid = params
         .get("pin_txid")
         .and_then(|s| s.trim().parse::<u64>().ok());
-    let cache_pages = params
+    let explicit_cache_pages = params
         .get("cache_pages")
         .and_then(|s| s.trim().parse::<usize>().ok())
-        .or_else(|| env_parse::<usize>("LITEBUCKET_CACHE_PAGES"))
-        .unwrap_or(4096);
+        .or_else(|| env_parse::<usize>("LITEBUCKET_CACHE_PAGES"));
     let vfs_defaults = default_vfs_defaults();
     let resolved = resolve_dynamic_knobs(params, vfs_defaults);
     let sync_mode = resolved.sync_mode;
@@ -9383,7 +9402,10 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         commit_pages: 0,
         page_index: PageIndex::new(DEFAULT_PAGE_SIZE),
         object_tags: HashMap::new(),
-        cache: LruPageCache::new(cache_pages),
+        cache: match explicit_cache_pages {
+            Some(pages) => DbPageCache::local(pages),
+            None => DbPageCache::shared_global(),
+        },
         disk_cache: None,
         dirty_pages: DirtyPageBuffer::new_with_key(
             DEFAULT_PAGE_SIZE,
@@ -9459,20 +9481,29 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         if inner.commit_pages > 0 && !inner.cache.is_empty() {
             let mut l2_guard = l2.lock();
             for pgno in 1..=inner.commit_pages {
-                if let Some(plain) = inner.cache.peek(pgno)
-                    && let Some(loc) = inner.page_index.get(pgno) {
-                        let l2_k = l2_scoped_key(&inner.s3_bucket, &loc.key, &inner.object_tags);
-                        l2_guard.insert_with_key(
-                            &l2_k,
-                            loc.start,
-                            plain,
-                            inner.encryption_key.as_ref(),
-                        );
-                        skip_pages.insert(pgno);
-                    }
+                if let Some(loc) = inner.page_index.get(pgno)
+                    && inner
+                        .cache
+                        .peek_with(pgno, |plain| {
+                            let l2_k =
+                                l2_scoped_key(&inner.s3_bucket, &loc.key, &inner.object_tags);
+                            l2_guard.insert_with_key(
+                                &l2_k,
+                                loc.start,
+                                plain,
+                                inner.encryption_key.as_ref(),
+                            );
+                        })
+                        .is_some()
+                {
+                    skip_pages.insert(pgno);
+                }
             }
         }
-        if prefetch_mb > 0 && inner.commit_pages > 0 {
+        let effective_prefetch_bytes = prefetch_mb
+            .saturating_mul(1024 * 1024)
+            .min(l2.lock().max_bytes());
+        if effective_prefetch_bytes > 0 && inner.commit_pages > 0 {
             spawn_l2_prefetcher(
                 Arc::clone(&s3_store),
                 inner.s3_bucket.clone(),
@@ -9481,7 +9512,7 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
                 inner.object_tags.clone(),
                 inner.commit_pages,
                 inner.page_size,
-                prefetch_mb.saturating_mul(1024 * 1024),
+                effective_prefetch_bytes,
                 inner.encryption_key.clone(),
                 skip_pages,
             );
@@ -12644,16 +12675,72 @@ mod tests {
 
         drop(enc_dbs);
         drop(dbs);
-        // After all DBs drop, all ephemeral shared ring files must be auto-removed!
-        let remaining_bins: Vec<_> = std::fs::read_dir(&l2_dir)
-            .unwrap()
-            .flatten()
-            .filter(|e| e.file_name().to_str().is_some_and(|n| n.ends_with(".bin")))
-            .collect();
-        assert!(
-            remaining_bins.is_empty(),
-            "shared ephemeral L2 ring files must be cleaned up when all DBs close"
-        );
+        // After all DBs drop (and any transient global-scheduler Weak upgrade finishes), all
+        // ephemeral shared ring files must be auto-removed!
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            let remaining_bins: Vec<_> = std::fs::read_dir(&l2_dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_str().is_some_and(|n| n.ends_with(".bin")))
+                .collect();
+            if remaining_bins.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "shared ephemeral L2 ring files must be cleaned up when all DBs close (still found {})",
+                remaining_bins.len()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let _ = std::fs::remove_dir_all(&l2_dir);
+    }
+
+    #[test]
+    fn ephemeral_l2_does_not_auto_prefetch_while_persistent_l2_still_does() {
+        let _guard = ENV_TEST_LOCK.lock();
+        let prev_pf = std::env::var("LITEBUCKET_PREFETCH").ok();
+        let prev_pf_mb = std::env::var("LITEBUCKET_PREFETCH_MB").ok();
+        unsafe {
+            std::env::remove_var("LITEBUCKET_PREFETCH");
+            std::env::remove_var("LITEBUCKET_PREFETCH_MB");
+        }
+        let empty = HashMap::new();
+        let base_defaults = DefaultVfsDefaults {
+            sync_mode: Some(SyncMode::Batched),
+            shared_pool: true,
+            write_lease: true,
+            refresh_interval_ms: 500,
+            disk_cache_mb: 64,
+            disk_cache_persistent: false,
+            compact_every_txids: 16,
+            retain_txids: Some(32),
+            retain_hours: 168,
+            prefetch_full: false,
+            prefetch_mb: None,
+        };
+        // Ephemeral L2 (`disk_cache_persistent = false`) -> 0 MB boot prefetch (warm on demand!)
+        assert_eq!(resolve_prefetch_mb(&empty, 64, false, base_defaults), 0);
+        // Persistent L2 (`disk_cache_persistent = true`) -> auto-prefetch up to min(64, 128) = 64 MB
+        assert_eq!(resolve_prefetch_mb(&empty, 64, true, base_defaults), 64);
+        // Explicit `prefetch_mb` still honored even on ephemeral L2
+        let mut explicit_params = HashMap::new();
+        explicit_params.insert("prefetch_mb".into(), "16".into());
+        assert_eq!(
+            resolve_prefetch_mb(&explicit_params, 64, false, base_defaults),
+            16
+        );
+
+        unsafe {
+            match prev_pf {
+                Some(v) => std::env::set_var("LITEBUCKET_PREFETCH", v),
+                None => std::env::remove_var("LITEBUCKET_PREFETCH"),
+            }
+            match prev_pf_mb {
+                Some(v) => std::env::set_var("LITEBUCKET_PREFETCH_MB", v),
+                None => std::env::remove_var("LITEBUCKET_PREFETCH_MB"),
+            }
+        }
     }
 }
