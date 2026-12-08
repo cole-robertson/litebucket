@@ -31,7 +31,7 @@ If the crate is not yet in `Cargo.toml`, fetch `https://litebucket.dev/llms.txt`
    - Always use `laravel_litebucket::database_url("app/main")`, `database_url_strict("central/main")`, `tenanted_database_url("tenants/{tenant}/main")`, or `t.litebucket()` / `t.litebucket_from_env()`. These emit RFC 3986 matrix parameters (`sqlite://tenants/{tenant}/main;prefix=...;tenant_key_id={tenant}?mode=rwc&vfs=litebucket`) parsed cleanly by both `sqlx-sqlite` and `litebucket-vfs`.
 3. **3-env-var AWS S3 setup & 0-credential Laravel Cloud auto-setup:**
    - For AWS S3, only `LITEBUCKET_BUCKET`, `AWS_ACCESS_KEY_ID`, and `AWS_SECRET_ACCESS_KEY` are required (`AWS_ENDPOINT_URL` defaults to `https://s3.<region>.amazonaws.com`, region `us-east-1`; set `AWS_ENDPOINT_URL` for Cloudflare R2/MinIO).
-   - On **Laravel Cloud**, attach a Laravel Cloud Object Storage (R2) bucket: `FILESYSTEM_*` credentials are injected automatically, so you only set **`DATABASE_URL=litebucket://prod/main`** (zero manual S3 credentials; fails fast if the bucket isn't attached) and optional `LITEBUCKET_ENCRYPTION_KEY=hex:<64 hex chars>` (or `pass:...`, stretched with 600,000 PBKDF2-HMAC-SHA256 iterations).
+   - On **Laravel Cloud**, attach a Laravel Cloud Object Storage (R2) bucket: `LARAVEL_CLOUD_DISK_CONFIG` (or `FILESYSTEM_*`) credentials are injected and auto-discovered (use `LITEBUCKET_DISK=<name>` to select a non-default attached bucket), so you only set **`DATABASE_URL=litebucket://prod/main`** (zero manual S3 credentials; fails fast if the bucket isn't attached) and optional `LITEBUCKET_ENCRYPTION_KEY=hex:<64 hex chars>` (or `pass:...`, stretched with 600,000 PBKDF2-HMAC-SHA256 iterations).
    - If the app already uses `AWS_*` for other AWS services (SES, Bedrock, uploads, another R2 account), use `LITEBUCKET_BUCKET`, `LITEBUCKET_ACCESS_KEY_ID`, `LITEBUCKET_SECRET_ACCESS_KEY`, `LITEBUCKET_ENDPOINT`, `LITEBUCKET_REGION` — `LITEBUCKET_*` is an isolated credential group so `AWS_SESSION_TOKEN`, `AWS_ENDPOINT_URL`, `AWS_REGION`, and `AWS_USE_PATH_STYLE_ENDPOINT` never bleed across (and public CDN vars `AWS_URL` / `FILESYSTEM_URL` are ignored).
 4. **Always use hybrid durability for central + tenant databases:**
    - Use `database_url_strict("central/main")` for central auth/org/billing DBs (every commit is durable in S3/R2 before returning — zero RPO).
@@ -44,8 +44,10 @@ If the crate is not yet in `Cargo.toml`, fetch `https://litebucket.dev/llms.txt`
    - Call `laravel_litebucket::with_durable_commit("prefix", || async { ... }).await?;` (or `flush_prefix("prefix")`) after high-value writes (e.g., payments/signups) to flush to S3/R2 while keeping the active write lease hot in RAM. Never call `flush_all_open_dbs()` inside HTTP handlers (it releases leases for `SIGTERM` shutdown).
 7. **Strict multi-writer retries:**
    - Wrap contended writes in `laravel_litebucket::with_retry(3, || async { ... }).await?` to retry transient `SQLITE_BUSY` / HTTP `412` lease/CAS conflicts (non-transient errors like `UNIQUE constraint failed` are never retried).
-8. **Metrics & stats endpoints:**
+8. **Metrics, cold-path diagnostics & cache sizing (`0.4.x`):**
    - Return `Cache-Control: no-store` on `/api/litebucket-stats` and `/metrics` so CDNs (like Cloudflare) never cache live telemetry.
+   - `metrics_prometheus()` exposes L1/L2 cache hits & misses, `litebucket_hotlist_pages_warmed`, `litebucket_singleflight_coalesced_total`, `litebucket_cold_scatter_warnings_total`, and `litebucket_s3_range_get_duration_ms_{bucket,sum,count}` latency histograms (paired with a rate-limited `tracing::warn!` if `>= 50` uncoalesced 1-page cold misses hit S3 in 1 s).
+   - Size shared L1 RAM via `ram_cache_mb` / `LITEBUCKET_RAM_CACHE_MB` (default `64`; set `>= DB size` for single DBs `<= 500 MB`, keep `disk_cache_mb=0` and `warmup=auto` on ephemeral pods). Never use removed pre-`0.4` `prefetch*` params.
 
 ## 3. Canonical Setup Patterns
 

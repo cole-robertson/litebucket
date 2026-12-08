@@ -80,7 +80,7 @@ const table = (head, rows) => `<div class="table-wrap"><table><thead><tr>${head.
 const callout = (title, html, kind = '') => `<aside class="callout ${kind}"><div class="callout-title">${title}</div>${html}</aside>`;
 const ext = (href, label) => `<a href="${href}" rel="noopener">${label}</a>`;
 
-// ---------- code samples (all symbols exist in laravel-litebucket 0.2.0) ----------
+// ---------- code samples (all symbols exist in laravel-litebucket 0.4.3) ----------
 const SNIP_MAIN = `
 use std::process::ExitCode;
 use laravel_litebucket::prelude::*;
@@ -204,10 +204,12 @@ ${table(['Builder method', 'Default', 'What it controls'], [
   ['<code>write_lease(bool)</code>', '<code>true</code>', 'Fenced single-writer lease in <code>write_lock.json</code>. Env: <code>LITEBUCKET_WRITE_LEASE</code>.'],
   ['<code>ram_cache_mb(usize)</code>', '<code>64</code>', 'Process-wide shared L1 RAM page cache budget across all open DBs/tenants; <code>0</code> disables. Env: <code>LITEBUCKET_RAM_CACHE_MB</code>.'],
   ['<code>disk_cache_mb(usize)</code>', '<code>0</code> cloud / <code>64</code> VPS', 'Process-wide shared L2 NVMe page cache budget across all open DBs, auto-clamped by <code>statvfs</code> headroom; <code>0</code> disables. Env: <code>LITEBUCKET_DISK_CACHE_MB</code>.'],
+  ['<code>disk_cache_persistent(bool)</code>', '<code>false</code>', 'Keep the L2 NVMe cache across restarts on persistent volumes. Env: <code>LITEBUCKET_DISK_CACHE_PERSISTENT</code>.'],
   ['<code>warmup(WarmupMode)</code>', '<code>Auto</code>', '<code>Auto</code> (uses only <em>free</em> L1 headroom — full DB when it fits, else manifest <code>hot_page_ranges</code>, never evicting live pages from other DBs/tenants), <code>Full</code>, <code>Hotlist</code>, or <code>Off</code>. Env: <code>LITEBUCKET_WARMUP</code>.'],
   ['<code>hotlist(bool)</code>', '<code>true</code>', 'Persist page 1 + hottest L1 working-set pages (priority) + B-tree interior <code>hot_page_ranges</code> in <code>manifest.json</code> on compaction &amp; shutdown. Env: <code>LITEBUCKET_HOTLIST</code>.'],
   ['<code>refresh_interval_ms(u64)</code>', '<code>500</code>', 'Background catch-up interval for readers. Env: <code>LITEBUCKET_REFRESH_MS</code>.'],
   ['<code>compact_every(u64)</code>', '<code>16</code>', 'Auto-compact into snapshot chunks every N transactions; <code>0</code> disables. Env: <code>LITEBUCKET_COMPACT_EVERY</code>.'],
+  ['<code>retain_hours(u64)</code> / <code>retain_txids(u64)</code>', '<code>32</code> txids (VFS)', 'PITR history retention window by hours or transaction count. Env: <code>LITEBUCKET_RETAIN_HOURS</code> / <code>LITEBUCKET_RETAIN_TXIDS</code>.'],
   ['<code>shared_pool(bool)</code>', '<code>true</code>', 'Share L1/L2 caches across pooled connections in one process.'],
   ['<code>default_vfs(bool)</code>', '<code>litebucket://</code> URL', 'Force the process-default VFS on or off explicitly.'],
   ['<code>write_forwarding(bool)</code>', 'env', 'Force write forwarding on or off. On by default when <code>LITEBUCKET_ADVERTISE_ADDR</code> is set.'],
@@ -676,6 +678,7 @@ section('configuration', 'Configuration', 'Reference', 'Environment <em>variable
   `
 ${table(['Variable', 'Default', 'Purpose'], [
   ['<code>DATABASE_URL</code>', '—', 'Set <code>litebucket://&lt;prefix&gt;</code> (e.g. <code>litebucket://prod/main?sync=strict</code>) for Cloud VFS; local <code>sqlite://...</code> stays plain local SQLite.'],
+  ['<code>LITEBUCKET_DISK</code>', 'default attached bucket', 'Optional disk name selector when multiple buckets are attached via <code>LARAVEL_CLOUD_DISK_CONFIG</code>.'],
   ['<code>LITEBUCKET_PREFIX</code>', 'from <code>DATABASE_URL</code> or <code>app/db</code>', 'Optional override when not using <code>DATABASE_URL=litebucket://...</code>.'],
   ['<code>LITEBUCKET_SYNC_MODE</code>', '<code>batched</code>', '<code>batched</code> or <code>strict</code> (Cloud VFS).'],
   ['<code>LITEBUCKET_WRITE_LEASE</code>', '<code>1</code>', 'Fenced single-writer lease (Cloud VFS).'],
