@@ -5,6 +5,7 @@ mod world_batched;
 mod world_chunked_large;
 mod world_lease;
 mod world_multitenant;
+mod world_pooled_chaos;
 mod world_vfs;
 mod world_write_lease;
 
@@ -18,6 +19,7 @@ use crate::world_batched::run_batched_world;
 use crate::world_chunked_large::run_chunked_large_world;
 use crate::world_lease::run_lease_world;
 use crate::world_multitenant::run_multitenant_world;
+use crate::world_pooled_chaos::run_pooled_chaos_world;
 use crate::world_vfs::{WorldOutcome, run_vfs_world};
 use crate::world_write_lease::run_write_lease_world;
 
@@ -26,8 +28,8 @@ fn usage() -> ! {
         "litebucket-sim — Deterministic Simulation Testing (DST) & Mutation Suite for LiteBucket
 
 Usage:
-  litebucket-sim run --world <vfs|lease|multitenant|batched|write_lease|all> [--seeds START..END] [--steps N] [--fault-503 PM] [--ambiguous-put PM]
-  litebucket-sim replay --world <vfs|lease|multitenant|batched|write_lease> --seed N [--steps N] [--trace]
+  litebucket-sim run --world <vfs|lease|multitenant|batched|write_lease|chunked_large|pooled_chaos|all> [--seeds START..END] [--steps N] [--fault-503 PM] [--ambiguous-put PM]
+  litebucket-sim replay --world <vfs|lease|multitenant|batched|write_lease|chunked_large|pooled_chaos> --seed N [--steps N] [--trace]
   litebucket-sim mutate [--seeds N]"
     );
     std::process::exit(2);
@@ -52,6 +54,7 @@ fn run_one(world: &str, seed: u64, steps: usize, faults: SimFaultConfig, trace: 
         "batched" => run_batched_world(seed, steps, faults, VfsMutantHooks::default(), trace),
         "write_lease" => run_write_lease_world(seed, steps, faults, VfsMutantHooks::default(), trace),
         "chunked_large" => run_chunked_large_world(seed, steps, faults, VfsMutantHooks::default(), trace),
+        "pooled_chaos" => run_pooled_chaos_world(seed, steps, faults, VfsMutantHooks::default(), trace),
         other => {
             eprintln!("unknown world: {other}");
             std::process::exit(2);
@@ -115,7 +118,15 @@ fn main() {
             };
 
             let worlds: Vec<&str> = if world == "all" {
-                vec!["vfs", "lease", "multitenant", "batched", "write_lease", "chunked_large"]
+                vec![
+                    "vfs",
+                    "lease",
+                    "multitenant",
+                    "batched",
+                    "write_lease",
+                    "chunked_large",
+                    "pooled_chaos",
+                ]
             } else {
                 vec![world.as_str()]
             };

@@ -24,8 +24,8 @@ use litebucket_vfs::{
     clone_sqlite_prefix_with_store_keys, inspect_prefix_with_store, list_ltx_history,
     parse_litebucket_url, parse_pitr_timestamp, poll_cdc_events_with_store,
     pull_sqlite_file_with_store_opts, push_sqlite_file_with_store_opts, read_redact_sql,
-    rekey_prefix_with_store, resolve_txid_at_timestamp, restore_in_place_with_store,
-    shred_prefix_with_store,
+    rekey_prefix_with_store, repair_prefix_with_store_opts, resolve_txid_at_timestamp,
+    restore_in_place_with_store, shred_prefix_with_store,
 };
 use std::sync::Arc;
 use tokio::process::{Child, Command};
@@ -42,6 +42,7 @@ USAGE:
   litebucket doctor
   litebucket inspect   [--prefix <prefix>]
   litebucket verify    [--prefix <prefix>]
+  litebucket repair    [--prefix <prefix>]
   litebucket history   [--prefix <prefix>] [--limit <N>]
   litebucket pull      [--prefix <prefix>] [--txid <N> | --at <ISO8601|-5m>] -o <out.sqlite3>
   litebucket push      [--prefix <prefix>] [--force] <local.sqlite3>
@@ -102,6 +103,7 @@ async fn main() -> ExitCode {
         "doctor" => cmd_doctor().await,
         "bench" => cmd_bench(&args[1..]).await,
         "verify" => cmd_verify(&args[1..]).await,
+        "repair" => cmd_repair(&args[1..]).await,
         "compact" => cmd_compact(&args[1..]).await,
         "history" => cmd_history(&args[1..]).await,
         "pitr" => cmd_pitr(&args[1..]).await,
@@ -432,6 +434,35 @@ async fn cmd_verify(args: &[String]) -> Result<u8, Box<dyn std::error::Error + S
             "commit_pages": rep.commit_pages,
             "page_size": rep.page_size,
             "bytes_verified": rep.bytes_written,
+            "elapsed_ms": started.elapsed().as_millis() as u64,
+        }))
+    })
+    .await??;
+
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(if report["ok"].as_bool().unwrap_or(false) { 0 } else { 1 })
+}
+
+async fn cmd_repair(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
+    let s3_cfg = S3Config::from_env()?;
+    let prefix = default_prefix(args);
+    let eff_key = resolve_encryption_key(args)?;
+
+    let report = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
+        let started = std::time::Instant::now();
+        let store: Arc<dyn litebucket_cas::BlockingObjectStore> =
+            Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
+        let rep = repair_prefix_with_store_opts(store, &prefix, eff_key, None)
+            .map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({
+            "ok": rep.ok,
+            "repaired": rep.repaired,
+            "prefix": rep.prefix,
+            "action": rep.action,
+            "before_errors": rep.before_errors,
+            "after_errors": rep.after_errors,
+            "txid": rep.txid,
+            "commit_pages": rep.commit_pages,
             "elapsed_ms": started.elapsed().as_millis() as u64,
         }))
     })

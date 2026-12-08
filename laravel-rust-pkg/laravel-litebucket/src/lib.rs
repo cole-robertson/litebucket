@@ -61,12 +61,13 @@ use litebucket_vfs::{DefaultVfsDefaults, S3SqliteDb, S3VfsOptions};
 
 pub use litebucket_vfs::{
     CdcCommitEvent, CloneReport, CompactGcReport, EncryptionKey, InspectReport, LtxFrameInfo,
-    PullReport, SharedRamCache, ShredReport, SyncMode, VfsError, VfsStats, WarmupMode,
-    all_open_dbs_prometheus_metrics, all_open_dbs_stats, begin_shutdown_drain, catch_up_to_txid,
-    current_write_owner_addr, current_write_owner_addr_or_probe, default_disk_cache_dir,
-    effective_txid_for_prefix, flush_all_open_dbs, flush_prefix, flush_staged_dbs,
-    invalidate_cached_write_owner, is_draining, parse_litebucket_url, pull_sqlite_file,
-    sanitize_tenant_id, set_global_ram_cache_mb, sweep_orphaned_caches, try_flush_all_open_dbs,
+    PullReport, RepairReport, SharedRamCache, ShredReport, SyncMode, VfsError, VfsStats,
+    WarmupMode, all_open_dbs_prometheus_metrics, all_open_dbs_stats, begin_shutdown_drain,
+    catch_up_to_txid, current_write_owner_addr, current_write_owner_addr_or_probe,
+    default_disk_cache_dir, effective_txid_for_prefix, flush_all_open_dbs, flush_prefix,
+    flush_staged_dbs, invalidate_cached_write_owner, is_draining, parse_litebucket_url,
+    pull_sqlite_file, repair_prefix_with_store, repair_prefix_with_store_opts, sanitize_tenant_id,
+    set_global_ram_cache_mb, sweep_orphaned_caches, try_flush_all_open_dbs,
 };
 
 /// Common imports for 1-line LiteBucket setup (`use laravel_litebucket::prelude::*;`).
@@ -2862,6 +2863,7 @@ impl ServiceProvider for LiteBucketServiceProvider {
             .add::<SqliteStatus>()
             .add::<SqliteInspect>()
             .add::<SqliteVerify>()
+            .add::<SqliteRepair>()
             .add::<SqliteCompact>()
             .add::<SqliteHistory>()
             .add::<SqlitePitr>()
@@ -3137,18 +3139,67 @@ impl SqliteVerify {
             let mut opts = S3VfsOptions::new(&prefix);
             opts.tenant_key_id = tid;
             let db = S3SqliteDb::open(s3_cfg, opts).map_err(|e| e.to_string())?;
-            let check: String = db
-                .conn()
-                .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
-                .map_err(|e| e.to_string())?;
+            let rows: Vec<String> = {
+                let mut stmt = db
+                    .conn()
+                    .prepare("PRAGMA integrity_check;")
+                    .map_err(|e| e.to_string())?;
+                stmt.query_map([], |r| r.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?
+            };
+            let ok = rows.len() == 1 && rows[0] == "ok";
+            let check = if ok {
+                "ok".to_string()
+            } else {
+                rows.join("; ")
+            };
             let max_txid = db.verify_ltx_chain().map_err(|e| e.to_string())?;
             Ok(serde_json::json!({
-                "ok": check == "ok",
+                "ok": ok,
                 "prefix": prefix,
                 "integrity_check": check,
                 "verified_ltx_max_txid": max_txid,
                 "commit_pages": db.stats().commit_pages,
             }))
+        })
+        .await
+        .map_err(|e| laravel::Error::msg(e.to_string()))?
+        .map_err(laravel::Error::msg)?;
+
+        console.line(report.to_string());
+        Ok(if report["ok"].as_bool().unwrap_or(false) { 0 } else { 1 })
+    }
+}
+
+/// Self-healing SQLite index/freelist repair (`REINDEX;` + optional `VACUUM;`) for a live LiteBucket database.
+#[derive(clap::Parser)]
+#[command(name = "sqlite:repair", about = "Check integrity and auto-repair corrupt SQLite indexes via REINDEX / VACUUM")]
+pub struct SqliteRepair {
+    #[arg(long)]
+    pub prefix: Option<String>,
+    /// Tenant slug shortcut: auto-wires `--prefix tenants/<slug>/main` and `--tenant-key-id <slug>`.
+    #[arg(long)]
+    pub tenant: Option<String>,
+    #[arg(long)]
+    pub tenant_key_id: Option<String>,
+}
+
+#[laravel::console::command]
+impl SqliteRepair {
+    async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
+        let s3_cfg = S3Config::from_env().map_err(|e| laravel::Error::msg(e.to_string()))?;
+        let (prefix, tid) = resolve_prefix_and_tenant(self.prefix, self.tenant, self.tenant_key_id)
+            .map_err(laravel::Error::msg)?;
+
+        let report = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
+            let store: Arc<dyn BlockingObjectStore> =
+                Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
+            let enc_key = EncryptionKey::from_env().map_err(|e| e.to_string())?;
+            let rep = repair_prefix_with_store_opts(store, &prefix, enc_key, tid)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(rep).map_err(|e| e.to_string())
         })
         .await
         .map_err(|e| laravel::Error::msg(e.to_string()))?

@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use litebucket_vfs::{
-    EncryptionKey, S3SqliteDb, S3VfsOptions, SyncMode, VfsMutantHooks, rekey_prefix_with_store,
-    restore_in_place_with_store,
+    EncryptionKey, S3SqliteDb, S3VfsOptions, SyncMode, VfsMutantHooks,
+    rekey_prefix_with_store_hooks, restore_in_place_with_store,
 };
 
 use crate::rng::{SimRng, TraceLog};
@@ -151,6 +151,7 @@ pub fn run_chunked_large_world(
     let mut huge_commits = 0u64;
     let mut compactions = 0u64;
     let mut restores = 0u64;
+    let mut vacuumed_since_compact = false;
     let mut rekeyed = false;
 
     s3.set_faults(faults);
@@ -245,6 +246,7 @@ pub fn run_chunked_large_world(
             match primary.compact_and_gc() {
                 Ok(rep) => {
                     compactions += 1;
+                    vacuumed_since_compact = false;
                     trace.record(format!(
                         "step={step} compact_gc tx={} chunks={} del_ltx={} del_snap={}",
                         rep.manifest.snapshot_txid,
@@ -267,9 +269,26 @@ pub fn run_chunked_large_world(
             }
             s3.set_faults(faults);
         } else if roll < 86 && expected.len() > 6 {
-            // 4. Delete half the rows + VACUUM shrink across multiple chunks!
+            // 4. Read full tail BLOB + compact (recording high hot_page_ranges), then delete half
+            //    the rows + VACUUM shrink across multiple chunks!
             s3.set_faults(clean_faults);
-            let victims: Vec<i64> = expected.keys().skip(2).take(4).copied().collect();
+            let _ = primary.conn().query_row(
+                "SELECT payload FROM items ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get::<_, Vec<u8>>(0),
+            );
+            if !rekeyed {
+                let _ = primary.compact_and_gc();
+            }
+            let del_count = if !rekeyed && expected.len() > 4 {
+                // Shrink down to 2 rows so VACUUM writes <= dirty_spill_pages (incremental LTX
+                // shrink, matching <16 MB production DBs) and leaves pre-VACUUM manifest_hot_ranges
+                // > post-VACUUM commit_pages until compaction or rekey!
+                expected.len().saturating_sub(2)
+            } else {
+                (expected.len() / 2).max(4)
+            };
+            let victims: Vec<i64> = expected.keys().skip(2).take(del_count).copied().collect();
             let ok = (|| -> Result<(), rusqlite::Error> {
                 primary.conn().execute_batch("BEGIN;")?;
                 for vid in &victims {
@@ -283,27 +302,39 @@ pub fn run_chunked_large_world(
                 for vid in victims {
                     expected.remove(&vid);
                 }
+                vacuumed_since_compact = true;
                 history_snapshots.push((primary.current_txid(), expected.clone()));
                 trace.record(format!("step={step} vacuum_shrink tx={}", primary.current_txid()));
             }
             s3.set_faults(faults);
-        } else if roll < 93 && !rekeyed && use_encryption {
+        } else if !rekeyed && vacuumed_since_compact && use_encryption {
             // 5. Zero-downtime AES-256-GCM key rotation (`key_v1` -> `key_v2`), then retire `key_v1`!
             s3.set_faults(clean_faults);
-            match rekey_prefix_with_store(
+            match rekey_prefix_with_store_hooks(
                 s3.oracle_view(),
                 PREFIX,
                 key_v2.clone(),
                 Some(key_v1.clone()),
+                hooks,
             ) {
                 Ok(rep) => {
                     rekeyed = true;
                     // Retire `key_v1`: from now on ONLY `key_v2` is allowed!
                     active_key = Some(key_v2.clone());
-                    primary = open_node(&s3, "primary", active_key.clone(), hooks)
-                        .expect("reopen primary with key_v2");
-                    replica = open_node(&s3, "replica", active_key.clone(), hooks)
-                        .expect("reopen replica with key_v2");
+                    match open_node(&s3, "primary", active_key.clone(), hooks) {
+                        Ok(p) => primary = p,
+                        Err(e) => {
+                            violations.push(format!("step={step}: REOPEN_PRIMARY_POST_REKEY_FAILED ({e})"));
+                            break;
+                        }
+                    }
+                    match open_node(&s3, "replica", active_key.clone(), hooks) {
+                        Ok(r) => replica = r,
+                        Err(e) => {
+                            violations.push(format!("step={step}: REOPEN_REPLICA_POST_REKEY_FAILED ({e})"));
+                            break;
+                        }
+                    }
                     history_snapshots.clear();
                     history_snapshots.push((primary.current_txid(), expected.clone()));
                     trace.record(format!(

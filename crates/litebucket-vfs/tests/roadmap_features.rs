@@ -20,7 +20,8 @@ use litebucket_vfs::{
     EncryptionKey, S3SqliteDb, S3VfsOptions, SyncMode, clone_sqlite_prefix_with_store,
     clone_sqlite_prefix_with_store_keys, format_prometheus_metrics, inspect_prefix_with_store,
     list_ltx_history_with_store, parse_pitr_timestamp, poll_cdc_events_with_store,
-    rekey_prefix_with_store, resolve_txid_at_timestamp_with_store, restore_in_place_with_store,
+    rekey_prefix_with_store, repair_prefix_with_store, resolve_txid_at_timestamp_with_store,
+    restore_in_place_with_store,
 };
 use parking_lot::RwLock;
 use rusqlite::Connection;
@@ -609,6 +610,132 @@ fn passive_cdc_and_prometheus_metrics() {
     assert!(prom.contains("litebucket_commits_total{prefix=\"prod/cdc-metrics\"} 3"));
     assert!(prom.contains("litebucket_s3_requests_total{prefix=\"prod/cdc-metrics\",op=\"put\"}"));
     assert!(prom.contains("# TYPE litebucket_cache_hits_total counter"));
+    assert!(prom.contains("litebucket_stale_pcache_blocks_total{prefix=\"prod/cdc-metrics\"} 0"));
+    assert!(prom.contains("litebucket_lease_handoffs_total{prefix=\"prod/cdc-metrics\"} 0"));
+    assert!(prom.contains("litebucket_batched_fences_total{prefix=\"prod/cdc-metrics\"} 0"));
+}
+
+#[test]
+fn repair_prefix_handles_healthy_and_corrupt_secondary_index() {
+    let store = Arc::new(TestMemStore::default());
+    let prefix = "prod/repair-test";
+    {
+        let db = S3SqliteDb::open_with_store(
+            Arc::clone(&store) as Arc<dyn BlockingObjectStore>,
+            S3VfsOptions::new(prefix),
+        )
+        .unwrap();
+        db.conn()
+            .execute_batch(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, last_activity INTEGER NOT NULL);
+                 CREATE INDEX sessions_last_activity_idx ON sessions(last_activity);
+                 INSERT INTO sessions VALUES ('s1', 100), ('s2', 200), ('s3', 300);",
+            )
+            .unwrap();
+    }
+
+    // 1. Healthy DB is a clean no-op
+    let rep_clean = repair_prefix_with_store(
+        Arc::clone(&store) as Arc<dyn BlockingObjectStore>,
+        prefix,
+    )
+    .unwrap();
+    assert!(rep_clean.ok);
+    assert!(!rep_clean.repaired);
+    assert_eq!(rep_clean.action, "none");
+    assert!(rep_clean.before_errors.is_empty());
+
+    // 2. Deliberately construct an LTX snapshot with a stale secondary index rootpage (from before
+    //    the 3 rows were inserted -> exact `wrong # of entries in index sessions_last_activity_idx`),
+    //    put it directly into S3, and prove `repair_prefix_with_store` heals it via `REINDEX;`!
+    let bad_prefix = "prod/repair-corrupt-idx";
+    let tmp = std::env::temp_dir().join(format!("repair-corrupt-{}.sqlite3", uuid::Uuid::new_v4()));
+    let bad_pages = {
+        let conn = Connection::open(&tmp).unwrap();
+        conn.execute_batch(
+            "PRAGMA page_size = 4096;
+             CREATE TABLE sessions (id TEXT PRIMARY KEY, last_activity INTEGER NOT NULL);
+             CREATE INDEX sessions_last_activity_idx ON sessions(last_activity);",
+        )
+        .unwrap();
+        let idx_root: u32 = conn
+            .query_row(
+                "SELECT rootpage FROM sqlite_master WHERE name = 'sessions_last_activity_idx'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        drop(conn);
+        let empty_bytes = std::fs::read(&tmp).unwrap();
+        let idx_off = ((idx_root as usize) - 1) * 4096;
+        let stale_idx_page = empty_bytes[idx_off..idx_off + 4096].to_vec();
+
+        let conn = Connection::open(&tmp).unwrap();
+        conn.execute_batch(
+            "INSERT INTO sessions VALUES ('s1', 100), ('s2', 200), ('s3', 300);",
+        )
+        .unwrap();
+        drop(conn);
+        let full_bytes = std::fs::read(&tmp).unwrap();
+        let total_pages = (full_bytes.len() / 4096) as u32;
+        let mut map = BTreeMap::new();
+        for pg in 1..=total_pages {
+            let off = ((pg as usize) - 1) * 4096;
+            if pg == idx_root {
+                map.insert(pg, stale_idx_page.clone());
+            } else {
+                map.insert(pg, full_bytes[off..off + 4096].to_vec());
+            }
+        }
+        (total_pages, map)
+    };
+    let _ = std::fs::remove_file(&tmp);
+    let ltx = litebucket_vfs::ltx::encode_ltx(
+        litebucket_vfs::ltx::LTX_FLAG_SNAPSHOT,
+        4096,
+        bad_pages.0,
+        1,
+        1,
+        1_700_000_000_000,
+        &bad_pages.1,
+    )
+    .unwrap();
+    store
+        .put_object(&format!("{bad_prefix}/ltx/{:016x}.ltx", 1u64), ltx)
+        .unwrap();
+
+    let rep = repair_prefix_with_store(
+        Arc::clone(&store) as Arc<dyn BlockingObjectStore>,
+        bad_prefix,
+    )
+    .unwrap();
+    assert!(rep.ok, "repair should heal corrupt secondary index: {rep:?}");
+    assert!(rep.repaired);
+    assert_eq!(rep.action, "reindex");
+    assert!(
+        rep.before_errors
+            .iter()
+            .any(|e| e.contains("sessions_last_activity_idx")),
+        "expected sessions_last_activity_idx error before repair, got {:?}",
+        rep.before_errors
+    );
+    assert!(rep.after_errors.is_empty());
+
+    // Verify cold boot sees 3 rows across BOTH table scan and repaired index!
+    let cold = S3SqliteDb::open_with_store(
+        Arc::clone(&store) as Arc<dyn BlockingObjectStore>,
+        S3VfsOptions::new(bad_prefix),
+    )
+    .unwrap();
+    let idx_cnt: i64 = cold
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM sessions INDEXED BY sessions_last_activity_idx",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(idx_cnt, 3);
 }
 
 /// Test 6: Real head-to-head overhead benchmark comparing plain local SQLite (WAL & DELETE on SSD)

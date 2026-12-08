@@ -5,8 +5,8 @@
 // Usage:  npm install && npm run build      Deploy:  wrangler pages deploy docs-site
 //
 // Every API, flag, default and env var below was checked against:
-//   laravel-rust-pkg/laravel-litebucket/src/lib.rs        (== laravel-litebucket 0.4.6 on crates.io)
-//   crates/litebucket/src/bin/litebucket.rs               (litebucket CLI 0.2.6)
+//   laravel-rust-pkg/laravel-litebucket/src/lib.rs        (== laravel-litebucket 0.4.7 on crates.io)
+//   crates/litebucket/src/bin/litebucket.rs               (litebucket CLI 0.2.7)
 //   crates/litebucket-cas/src/client.rs, crates/litebucket-vfs/src/{vfs,crypto,ops,disk_cache}.rs
 
 import { cpSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -17,8 +17,8 @@ import { createHighlighter } from 'shiki';
 const here = dirname(fileURLToPath(import.meta.url));
 
 const SITE = 'https://litebucket.dev';
-const VERSION = '0.4.6'; // laravel-litebucket
-const CLI_VERSION = '0.2.6'; // litebucket
+const VERSION = '0.4.7'; // laravel-litebucket
+const CLI_VERSION = '0.2.7'; // litebucket
 const GEM_VERSION = '0.2.16'; // litebucket RubyGem
 const LINKS = {
   demo: 'https://demo.litebucket.dev',
@@ -80,7 +80,7 @@ const table = (head, rows) => `<div class="table-wrap"><table><thead><tr>${head.
 const callout = (title, html, kind = '') => `<aside class="callout ${kind}"><div class="callout-title">${title}</div>${html}</aside>`;
 const ext = (href, label) => `<a href="${href}" rel="noopener">${label}</a>`;
 
-// ---------- code samples (all symbols exist in laravel-litebucket 0.4.6) ----------
+// ---------- code samples (all symbols exist in laravel-litebucket 0.4.7) ----------
 const SNIP_MAIN = `
 use std::process::ExitCode;
 use laravel_litebucket::prelude::*;
@@ -570,7 +570,8 @@ ${table(['Command', 'What it does'], [
   ['<code>sqlite:doctor</code>', 'Verifies bucket access, 412 fencing, <code>If-Match</code> CAS, Range reads and RTT.'],
   ['<code>sqlite:status [--prefix] [--lease-key]</code>', 'Live write-lease and LTX chain status.'],
   ['<code>sqlite:inspect [--prefix]</code>', 'Health, size, chunks, PITR window and encryption.'],
-  ['<code>sqlite:verify [--prefix]</code>', '<code>PRAGMA integrity_check</code> plus the full CRC64 LTX chain.'],
+  ['<code>sqlite:verify [--prefix]</code>', 'Full multi-row <code>PRAGMA integrity_check</code> plus the complete CRC64 LTX chain.'],
+  ['<code>sqlite:repair [--prefix]</code>', 'Auto-repairs corrupt secondary indexes/freelists via <code>REINDEX</code> (+ fallback <code>VACUUM; REINDEX</code>) under write lease.'],
   ['<code>sqlite:compact [--prefix] [--retain 32]</code>', 'Compacts history into snapshot chunks and garbage-collects old frames.'],
   ['<code>sqlite:history [--prefix]</code>', 'Restorable transactions and timestamps.'],
   ['<code>sqlite:pitr (--txid N | --at ts) [--sql "…"]</code>', 'Read-only time-travel query.'],

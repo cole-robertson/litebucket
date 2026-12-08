@@ -216,7 +216,8 @@ For standard AWS S3, only **3 variables** are required (`LITEBUCKET_BUCKET`, `AW
 - `sqlite:doctor` — verify bucket access, 412 conditional PUT fencing, Range 206 GETs, RTT
 - `sqlite:status [--prefix p] [--tenant-key-id t]` — live write-lease & LTX chain status
 - `sqlite:inspect [--prefix p]` — chunks, logical size, PITR window, encryption
-- `sqlite:verify [--prefix p]` — `PRAGMA integrity_check` + full CRC64 LTX chain verification
+- `sqlite:verify [--prefix p]` — Full multi-row `PRAGMA integrity_check` + CRC64 LTX chain verification
+- `sqlite:repair [--prefix p]` — Self-healing index/freelist repair (`REINDEX;` + optional `VACUUM; REINDEX;`) under cooperative write lease
 - `sqlite:compact [--prefix p] [--retain 32]` — compact history into snapshot chunks & GC old frames
 - `sqlite:history [--prefix p] [--limit 20]` — list restorable PITR transactions & timestamps
 - `sqlite:pitr --at=-10m --sql "SELECT ..."` (or `--txid N`) — read-only time-travel query (always use `--at=-10m` with `=`)

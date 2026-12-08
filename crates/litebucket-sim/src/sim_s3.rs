@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use bytes::Bytes;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3MetricsSnapshot};
 use sha2::{Digest, Sha256};
 
@@ -42,11 +42,21 @@ struct Inner {
     stats: SimS3Stats,
 }
 
+struct PutPauseGate {
+    armed: bool,
+    entered: bool,
+    epoch: u64,
+    released_epoch: u64,
+}
+
 /// Deterministic, fault-injecting in-memory S3/R2 object store shared by all simulated nodes.
 /// Supports strong S3 conditional writes (`If-None-Match: *`, `If-Match: <etag>`),
-/// exact HTTP Range reads, per-node network partitions, transient 503s, and ambiguous PUTs.
+/// exact HTTP Range reads, per-node network partitions, transient 503s, ambiguous PUTs,
+/// and deterministic in-flight PUT pausing for concurrent flush overlap testing.
 pub struct SimulatedS3 {
     inner: Mutex<Inner>,
+    put_gate: Mutex<PutPauseGate>,
+    put_gate_cv: Condvar,
 }
 
 impl SimulatedS3 {
@@ -59,7 +69,66 @@ impl SimulatedS3 {
                 rng: SimRng::new(seed ^ 0x5333_F00D_CAFE_BEEF),
                 stats: SimS3Stats::default(),
             }),
+            put_gate: Mutex::new(PutPauseGate {
+                armed: false,
+                entered: false,
+                epoch: 0,
+                released_epoch: 0,
+            }),
+            put_gate_cv: Condvar::new(),
         })
+    }
+
+    /// Arm a one-shot deterministic pause on the next `/ltx/` `put_if_none_match` call.
+    pub fn arm_ltx_put_pause(&self) {
+        let mut g = self.put_gate.lock();
+        g.epoch += 1;
+        g.armed = true;
+        g.entered = false;
+    }
+
+    /// Wait until a worker thread has entered the armed `/ltx/` `put_if_none_match` call
+    /// (or until disarmed by `release_ltx_put_pause`).
+    pub fn wait_ltx_put_entered(&self) {
+        let mut g = self.put_gate.lock();
+        while !g.entered && g.armed {
+            self.put_gate_cv.wait(&mut g);
+        }
+    }
+
+    /// Atomically release the currently paused PUT AND arm a pause for the very next PUT!
+    pub fn release_and_rearm_ltx_put_pause(&self) {
+        let mut g = self.put_gate.lock();
+        g.released_epoch = g.epoch;
+        g.epoch += 1;
+        g.armed = true;
+        g.entered = false;
+        self.put_gate_cv.notify_all();
+    }
+
+    /// Release the paused `/ltx/` `put_if_none_match` call (and disarm if not yet entered).
+    pub fn release_ltx_put_pause(&self) {
+        let mut g = self.put_gate.lock();
+        g.armed = false;
+        g.released_epoch = g.epoch;
+        self.put_gate_cv.notify_all();
+    }
+
+    fn maybe_pause_ltx_put(&self, key: &str) {
+        if !key.contains("/ltx/") {
+            return;
+        }
+        let mut g = self.put_gate.lock();
+        if !g.armed {
+            return;
+        }
+        let my_epoch = g.epoch;
+        g.armed = false;
+        g.entered = true;
+        self.put_gate_cv.notify_all();
+        while g.released_epoch < my_epoch {
+            self.put_gate_cv.wait(&mut g);
+        }
     }
 
     pub fn node_view(self: &Arc<Self>, node_id: impl Into<String>, fault_enabled: bool) -> Arc<NodeS3View> {
@@ -200,6 +269,9 @@ impl BlockingObjectStore for NodeS3View {
     }
 
     fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+        if self.fault_enabled {
+            self.s3.maybe_pause_ltx_put(key);
+        }
         let mut g = self.s3.inner.lock();
         self.check_pre_fault(&mut g, key)?;
         g.stats.put_requests += 1;

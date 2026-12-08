@@ -5,6 +5,7 @@ use crate::sim_s3::SimFaultConfig;
 use crate::world_batched::run_batched_world;
 use crate::world_chunked_large::run_chunked_large_world;
 use crate::world_lease::run_lease_world;
+use crate::world_pooled_chaos::run_pooled_chaos_world;
 use crate::world_vfs::run_vfs_world;
 
 #[derive(Debug, Clone, Serialize)]
@@ -215,6 +216,54 @@ pub fn run_mutation_suite(seed_start: u64, seed_count: usize) -> Vec<MutantResul
                 ..Default::default()
             };
             run_chunked_large_world(seed, 30, base_faults, m, false)
+        },
+    ));
+
+    // 14. Skip updating L1 cache in flush_staged_unlocked_impl when pgno is in staged_pages ->
+    //     stale L1 page survives 412 fence and corrupts multi-index `sessions`!
+    results.push(eval_mutant(
+        "skip_cache_update_when_staged",
+        "pooled_chaos",
+        seed_start,
+        seed_count,
+        |seed| {
+            let m = VfsMutantHooks {
+                skip_cache_update_when_staged: true,
+                ..Default::default()
+            };
+            run_pooled_chaos_world(seed, 40, base_faults, m, false)
+        },
+    ));
+
+    // 15. Skip setting failed_sync_in_txn when Batched should_flush fails -> SQLite ROLLBACK
+    //     stages rollback pages into staged_pages!
+    results.push(eval_mutant(
+        "skip_batched_should_flush_rollback_suppression",
+        "pooled_chaos",
+        seed_start,
+        seed_count,
+        |seed| {
+            let m = VfsMutantHooks {
+                skip_batched_should_flush_rollback_suppression: true,
+                ..Default::default()
+            };
+            run_pooled_chaos_world(seed, 40, base_faults, m, false)
+        },
+    ));
+
+    // 16. Skip clamping manifest hot_page_ranges to commit_pages during rekey after VACUUM ->
+    //     out-of-bounds hot_page_ranges fails manifest validation on reopen!
+    results.push(eval_mutant(
+        "skip_rekey_hotlist_clamp",
+        "chunked_large",
+        seed_start,
+        seed_count,
+        |seed| {
+            let m = VfsMutantHooks {
+                skip_rekey_hotlist_clamp: true,
+                ..Default::default()
+            };
+            run_chunked_large_world(seed, 60, base_faults, m, false)
         },
     ));
 

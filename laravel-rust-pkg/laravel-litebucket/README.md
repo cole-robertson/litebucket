@@ -50,7 +50,8 @@ Need local SQLite in dev/tests and R2 in production? Use `t.litebucket_from_env(
 - `sqlite:doctor` — verify bucket access, 412 CAS fencing, Range GETs, and RTT
 - `sqlite:status` — live lease & LTX chain status (supports `--tenant-key-id`)
 - `sqlite:inspect` — bucket health, chunks, size, PITR window, encryption
-- `sqlite:verify` — `PRAGMA integrity_check` + full CRC64 LTX chain verification
+- `sqlite:verify` — Full multi-row `PRAGMA integrity_check` + CRC64 LTX chain verification
+- `sqlite:repair` — Self-healing index/freelist repair (`REINDEX;` + optional `VACUUM; REINDEX;`) under write lease
 - `sqlite:compact` — compact LTX history into snapshot chunks & GC old frames
 - `sqlite:history` — list restorable PITR transactions & timestamps
 - `sqlite:pitr` — read-only time-travel query at `--txid` or `--at=-10m`

@@ -26,13 +26,13 @@ jobs:
         run: cargo clippy -p litebucket-cas -p litebucket-vfs -p litebucket-ext -p litebucket --all-targets -- -D warnings
       - name: Unit & write-forwarding tests
         run: cargo test -p litebucket-cas -p litebucket-vfs --lib -p litebucket-handoff -p litebucket
-      - name: Integration, torture, roadmap, local-ops & shutdown drain tests
-        run: cargo test -p litebucket-vfs --test shutdown_drain --test default_vfs_local_ops --test edge_case_torture --test roadmap_features
+      - name: Integration, torture, roadmap, local-ops, shutdown drain & OS chaos tests
+        run: cargo test -p litebucket-vfs --test shutdown_drain --test default_vfs_local_ops --test edge_case_torture --test roadmap_features --test multiprocess_os_chaos
       - name: Rustdoc (-D warnings)
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
   test-dst-mutants:
-    name: 6-World DST (300 seeds) & 13 Mutants
+    name: 7-World DST (350 seeds) & 16 Mutants
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -40,10 +40,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build litebucket-sim (release)
         run: cargo build --release -p litebucket-sim
-      - name: Run 6-world deterministic simulation (300 seeds)
+      - name: Run 7-world deterministic simulation (350 seeds)
         run: ./target/release/litebucket-sim run --world all
-      - name: Verify 13/13 fault-injection mutants killed
-        run: ./target/release/litebucket-sim mutate --seeds 5
+      - name: Verify 16/16 fault-injection mutants killed
+        run: ./target/release/litebucket-sim mutate --seeds 10
 
   test-laravel-rust:
     name: laravel-litebucket Tests, Clippy & Docs

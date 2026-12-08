@@ -741,6 +741,108 @@ pub fn restore_in_place_with_store(
     })
 }
 
+/// Result of [`repair_prefix_with_store`] / `litebucket repair` / `sqlite:repair`.
+#[derive(Debug, Clone, Serialize)]
+pub struct RepairReport {
+    pub ok: bool,
+    pub repaired: bool,
+    pub prefix: String,
+    pub action: String,
+    pub before_errors: Vec<String>,
+    pub after_errors: Vec<String>,
+    pub txid: u64,
+    pub commit_pages: u32,
+}
+
+fn collect_integrity_errors(conn: &rusqlite::Connection) -> Result<Vec<String>, VfsError> {
+    let mut stmt = conn.prepare("PRAGMA integrity_check;")?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    let mut errs = Vec::new();
+    for r in rows {
+        let s = r?;
+        if s != "ok" {
+            errs.push(s);
+        }
+    }
+    Ok(errs)
+}
+
+/// Self-healing SQLite index/freelist repair for a live LiteBucket prefix in S3/R2.
+///
+/// Opens `prefix` in `SyncMode::Strict` with cooperative `write_lease = true`, runs a full
+/// multi-row `PRAGMA integrity_check;`, and when corruption is detected:
+/// 1. Runs `REINDEX;` (fixes mismatched/ghost secondary and auto-indexes cleanly in 1 commit).
+/// 2. If errors remain, runs `VACUUM; REINDEX;` (rebuilds freelists and repacks all B-trees).
+/// 3. Re-runs `PRAGMA integrity_check;` and reports whether the DB is now `"ok"` or requires
+///    offline `sqlite3 .dump` / reload recovery.
+pub fn repair_prefix_with_store(
+    store: Arc<dyn BlockingObjectStore>,
+    prefix: &str,
+) -> Result<RepairReport, VfsError> {
+    repair_prefix_with_store_opts(store, prefix, None, None)
+}
+
+/// Same as [`repair_prefix_with_store`] with optional encryption key and tenant key ID.
+pub fn repair_prefix_with_store_opts(
+    store: Arc<dyn BlockingObjectStore>,
+    prefix: &str,
+    encryption_key: Option<EncryptionKey>,
+    tenant_key_id: Option<String>,
+) -> Result<RepairReport, VfsError> {
+    let mut opts = S3VfsOptions::new(prefix);
+    opts.sync_mode = crate::vfs::SyncMode::Strict;
+    opts.write_lease = true;
+    opts.auto_refresh_on_lock = true;
+    opts.refresh_interval_ms = 0;
+    opts.encryption_key = encryption_key;
+    opts.tenant_key_id = tenant_key_id;
+    let db = S3SqliteDb::open_with_store(store, opts)?;
+    let before_errors = collect_integrity_errors(db.conn())?;
+    if before_errors.is_empty() {
+        let st = db.stats();
+        db.release_write_lease();
+        return Ok(RepairReport {
+            ok: true,
+            repaired: false,
+            prefix: prefix.to_string(),
+            action: "none".to_string(),
+            before_errors,
+            after_errors: Vec::new(),
+            txid: st.current_txid,
+            commit_pages: st.commit_pages,
+        });
+    }
+
+    // Stage 1: REINDEX fixes corrupt secondary/unique index entries (which even VACUUM alone can preserve!).
+    let mut action = "reindex";
+    let _ = db.conn().execute_batch("REINDEX;");
+    let mut after_errors = collect_integrity_errors(db.conn())?;
+
+    // Stage 2: If errors persist, attempt VACUUM + REINDEX to rebuild B-trees & freelists.
+    if !after_errors.is_empty() {
+        action = "vacuum_reindex";
+        let _ = db.conn().execute_batch("VACUUM; REINDEX;");
+        after_errors = collect_integrity_errors(db.conn())?;
+    }
+
+    let ok = after_errors.is_empty();
+    if !ok {
+        action = "manual_dump_reload_required";
+    }
+    let st = db.stats();
+    db.release_write_lease();
+    Ok(RepairReport {
+        ok,
+        repaired: ok,
+        prefix: prefix.to_string(),
+        action: action.to_string(),
+        before_errors,
+        after_errors,
+        txid: st.current_txid,
+        commit_pages: st.commit_pages,
+    })
+}
+
 /// Zero-downtime AES-256-GCM key rotation: opens `prefix` with `new_key` (attached with
 /// `previous_key` fallback if provided), verifies `PRAGMA integrity_check == ok`, streams ALL
 /// chunks re-encrypted under `new_key` at `head + 1`, commits atomically via
@@ -751,6 +853,23 @@ pub fn rekey_prefix_with_store(
     prefix: &str,
     new_key: EncryptionKey,
     previous_key: Option<EncryptionKey>,
+) -> Result<RekeyReport, VfsError> {
+    rekey_prefix_with_store_hooks(
+        store,
+        prefix,
+        new_key,
+        previous_key,
+        crate::vfs::VfsMutantHooks::default(),
+    )
+}
+
+#[doc(hidden)]
+pub fn rekey_prefix_with_store_hooks(
+    store: Arc<dyn BlockingObjectStore>,
+    prefix: &str,
+    new_key: EncryptionKey,
+    previous_key: Option<EncryptionKey>,
+    mutant_hooks: crate::vfs::VfsMutantHooks,
 ) -> Result<RekeyReport, VfsError> {
     let migrating_from_plaintext = previous_key.is_none();
     let reader_key = match previous_key {
@@ -767,6 +886,7 @@ pub fn rekey_prefix_with_store(
     let mut opts = S3VfsOptions::new(prefix);
     opts.encryption_key = Some(reader_key);
     opts.allow_plaintext_read = migrating_from_plaintext;
+    opts.mutant_hooks = mutant_hooks;
     if let Some(cp) = existing_chunk_pages {
         opts.snapshot_chunk_pages = cp;
     }
@@ -1032,6 +1152,24 @@ pub fn format_prometheus_metrics(stats: &[VfsStats]) -> String {
     for s in stats {
         let p = escape_prom_label(&s.prefix);
         out.push_str(&format!("litebucket_fenced_events_total{{prefix=\"{p}\"}} {}\n", s.fenced_events));
+    }
+    out.push_str("# HELP litebucket_stale_pcache_blocks_total Commits hard-fenced before upload by stale SQLite PCache/RESERVED guards.\n");
+    out.push_str("# TYPE litebucket_stale_pcache_blocks_total counter\n");
+    for s in stats {
+        let p = escape_prom_label(&s.prefix);
+        out.push_str(&format!("litebucket_stale_pcache_blocks_total{{prefix=\"{p}\"}} {}\n", s.stale_pcache_blocks));
+    }
+    out.push_str("# HELP litebucket_lease_handoffs_total Cooperative write-lease handoffs completed to peer containers.\n");
+    out.push_str("# TYPE litebucket_lease_handoffs_total counter\n");
+    for s in stats {
+        let p = escape_prom_label(&s.prefix);
+        out.push_str(&format!("litebucket_lease_handoffs_total{{prefix=\"{p}\"}} {}\n", s.lease_handoffs));
+    }
+    out.push_str("# HELP litebucket_batched_fences_total Batched write-back flushes fenced by S3 412 If-None-Match.\n");
+    out.push_str("# TYPE litebucket_batched_fences_total counter\n");
+    for s in stats {
+        let p = escape_prom_label(&s.prefix);
+        out.push_str(&format!("litebucket_batched_fences_total{{prefix=\"{p}\"}} {}\n", s.batched_fences));
     }
     out.push_str("# HELP litebucket_singleflight_coalesced_total Concurrent cold page faults coalesced onto an in-flight S3 Range GET.\n");
     out.push_str("# TYPE litebucket_singleflight_coalesced_total counter\n");

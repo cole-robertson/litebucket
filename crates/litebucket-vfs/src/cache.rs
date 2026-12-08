@@ -615,6 +615,40 @@ impl SharedRamCache {
         self.inner.read().pages.len()
     }
 
+    /// Lock-free (shared `RwLock::read`) fast-path copy of a contiguous byte range `[req_start, req_start + avail)`
+    /// spanning 1 or more cached pages for `db_id`. Returns `true` ONLY when every page in the
+    /// range is present in L1 RAM (zero allocations, zero `Mutex<DbInner>` contention!).
+    pub(crate) fn copy_range_fast(
+        &self,
+        db_id: u64,
+        page_size: usize,
+        req_start: u64,
+        avail: usize,
+        out: &mut [u8],
+    ) -> bool {
+        if page_size == 0 || avail == 0 {
+            return true;
+        }
+        let g = self.inner.read();
+        let mut copied = 0usize;
+        while copied < avail {
+            let cur = req_start + copied as u64;
+            let pgno = (cur / page_size as u64) as u32 + 1;
+            let in_page = (cur % page_size as u64) as usize;
+            let take = (avail - copied).min(page_size - in_page);
+            let Some(entry) = g.pages.get(&(db_id, pgno)) else {
+                return false;
+            };
+            if entry.data.len() < in_page + take {
+                return false;
+            }
+            entry.touch();
+            out[copied..copied + take].copy_from_slice(&entry.data[in_page..in_page + take]);
+            copied += take;
+        }
+        true
+    }
+
     /// Create an isolated per-database handle backed by this shared RAM pool.
     /// Dropping the handle automatically evicts all pages belonging to that database.
     pub fn handle(&self) -> SharedRamCacheHandle {
@@ -922,6 +956,13 @@ impl DbPageCache {
 
     pub fn shared_pool(pool: &SharedRamCache) -> Self {
         Self::Shared(pool.handle())
+    }
+
+    pub fn shared_fast_handle(&self) -> Option<(u64, SharedRamCache)> {
+        match self {
+            Self::Local(_) => None,
+            Self::Shared(c) => Some((c.db_id, c.pool.clone())),
+        }
     }
 
     pub fn available_bytes(&self, page_size: usize) -> usize {

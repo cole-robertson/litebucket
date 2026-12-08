@@ -3,7 +3,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Once, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{debug, info, warn};
 
-use crate::cache::DbPageCache;
+use crate::cache::{DbPageCache, SharedRamCache};
 use crate::crypto::{AES_GCM_OVERHEAD, EncryptionKey};
 use crate::dirty_buf::{DEFAULT_DIRTY_SPILL_PAGES, DirtyPageBuffer};
 use crate::disk_cache::DiskPageCache;
@@ -910,6 +910,9 @@ pub struct VfsStats {
     pub compactions: u64,
     pub gc_deleted_files: u64,
     pub fenced_events: u64,
+    pub stale_pcache_blocks: u64,
+    pub lease_handoffs: u64,
+    pub batched_fences: u64,
     pub s3: S3MetricsSnapshot,
 }
 
@@ -927,6 +930,9 @@ pub struct VfsMutantHooks {
     pub gc_deletes_live_unchanged_chunk: bool,
     pub corrupt_chunk_commit_manifest_crc: bool,
     pub skip_spill_overwrite_update: bool,
+    pub skip_cache_update_when_staged: bool,
+    pub skip_batched_should_flush_rollback_suppression: bool,
+    pub skip_rekey_hotlist_clamp: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1034,7 +1040,7 @@ impl S3VfsOptions {
             disk_cache_persistent: false,
             max_unflushed_pages: 16_384,
             async_compact: false,
-            readahead_pages: 32,
+            readahead_pages: 256,
             warmup_mode: WarmupMode::Off,
             hotlist: true,
             write_lease: false,
@@ -1310,6 +1316,17 @@ enum CopyPageResult {
     Fetch(Box<ColdPageFetchPlan>),
 }
 
+/// Lock-free / `RwLock::read` snapshot for concurrent warm L1 reads (`main_read` & `main_file_size`)
+/// bypassing exclusive `Mutex<DbInner>` serialization across multi-core pooled readers.
+#[derive(Default)]
+struct FastReadState {
+    enabled: bool,
+    page_size: usize,
+    commit_pages: u32,
+    pager_reset_gen: u64,
+    shared_cache: Option<(u64, SharedRamCache)>,
+}
+
 struct DbInner {
     s3: Arc<dyn BlockingObjectStore>,
     s3_bucket: String,
@@ -1381,6 +1398,9 @@ struct DbInner {
     gc_deleted_files: u64,
     fenced: bool,
     fenced_events: u64,
+    stale_pcache_blocks: u64,
+    lease_handoffs: u64,
+    batched_fences: u64,
     /// Set when `xSync` fails inside a transaction (412 fence or S3 503) so that SQLite's
     /// subsequent ROLLBACK writes/syncs stay strictly local and never upload a rollback LTX to S3.
     failed_sync_in_txn: bool,
@@ -1437,9 +1457,27 @@ struct DbInner {
     /// transient 503/network error after `PUT`, so retry distinguishes OUR OWN committed PUT
     /// from a competing writer's `412` fence and never drops newer `staged_pages`!
     pending_ambiguous_flush: Option<(u64, u64)>,
+    /// Shared `RwLock` fast-read state updated via `sync_fast_read()` whenever commit/staged/reset
+    /// metadata changes so concurrent pooled readers hit `SharedRamCache` with zero mutex contention.
+    fast_read: Arc<RwLock<FastReadState>>,
+    fast_read_hits: Arc<AtomicU64>,
 }
 
 impl DbInner {
+    fn sync_fast_read(&self) {
+        let mut fr = self.fast_read.write();
+        if fr.shared_cache.is_none() {
+            fr.shared_cache = self.cache.shared_fast_handle();
+        }
+        fr.enabled = self.page_size > 0
+            && self.staged_pages.is_empty()
+            && self.flushing_pages.is_empty()
+            && !self.publishing_commit
+            && self.last_committed_change_counter.is_some();
+        fr.page_size = self.page_size;
+        fr.commit_pages = self.commit_pages;
+        fr.pager_reset_gen = self.pager_reset_gen;
+    }
     fn ltx_prefix(&self) -> String {
         format!("{}ltx/", self.prefix_slash())
     }
@@ -1518,6 +1556,7 @@ impl DbInner {
             self.cache.invalidate_above(self.commit_pages);
         }
         self.pager_reset_gen = self.pager_reset_gen.wrapping_add(1);
+        self.sync_fast_read();
     }
 
     fn apply_chunk_manifest(&mut self, manifest: &SnapshotManifest, is_initial: bool) {
@@ -1542,6 +1581,7 @@ impl DbInner {
         }
         self.last_compacted_txid = self.last_compacted_txid.max(manifest.snapshot_txid);
         self.pager_reset_gen = self.pager_reset_gen.wrapping_add(1);
+        self.sync_fast_read();
     }
 
     fn apply_fetched_frames(&mut self, frames: Vec<FetchedRemoteFrame>) -> u64 {
@@ -1598,6 +1638,7 @@ impl DbInner {
         self.fenced = false;
         self.last_refresh = Some(Instant::now());
         self.pager_reset_gen = self.pager_reset_gen.wrapping_add(1);
+        self.sync_fast_read();
         true
     }
 
@@ -2021,6 +2062,7 @@ impl DbInner {
         }
         self.fenced = false;
         self.last_refresh = Some(Instant::now());
+        self.sync_fast_read();
         Ok(())
     }
 
@@ -2180,30 +2222,19 @@ impl DbInner {
 
     /// Re-point any `page_index` entries whose old LTX file was GC'd by another container to the
     /// live compacted snapshot in `manifest.json` (MVCC-safe).
+    /// Always fetches `manifest.json` unconditionally (never short-circuiting on `last_manifest_etag`
+    /// `304 Not Modified`, because `catch_up_inner_opts` may have already cached the new ETag when
+    /// `manifest.snapshot_txid == self.current_txid` without yet pruning `page_index`!).
     fn reindex_from_manifest_on_gc_404(&mut self) -> Result<bool, VfsError> {
-        let obj = if let Some(ref etag) = self.last_manifest_etag {
-            match self.s3.get_object_if_none_match(&self.manifest_key(), etag) {
-                Ok(Some(o)) => {
-                    if !o.etag.is_empty() {
-                        self.last_manifest_etag = Some(o.etag.clone());
-                    }
-                    o
+        let obj = match self.s3.get_object(&self.manifest_key()) {
+            Ok(o) => {
+                if !o.etag.is_empty() {
+                    self.last_manifest_etag = Some(o.etag.clone());
                 }
-                Ok(None) => return Ok(false),
-                Err(S3Error::NotFound(_)) => return Ok(false),
-                Err(e) => return Err(VfsError::S3(e)),
+                o
             }
-        } else {
-            match self.s3.get_object(&self.manifest_key()) {
-                Ok(o) => {
-                    if !o.etag.is_empty() {
-                        self.last_manifest_etag = Some(o.etag.clone());
-                    }
-                    o
-                }
-                Err(S3Error::NotFound(_)) => return Ok(false),
-                Err(e) => return Err(VfsError::S3(e)),
-            }
+            Err(S3Error::NotFound(_)) => return Ok(false),
+            Err(e) => return Err(VfsError::S3(e)),
         };
         let Ok(manifest) = serde_json::from_slice::<SnapshotManifest>(&obj.body) else {
             return Ok(false);
@@ -2231,6 +2262,7 @@ impl DbInner {
             self.fenced = true;
             self.fenced_events += 1;
             self.pager_reset_gen = self.pager_reset_gen.wrapping_add(1);
+            self.sync_fast_read();
             return Err(VfsError::Fenced);
         }
         if !manifest.chunks.is_empty() {
@@ -2781,15 +2813,42 @@ impl DbInner {
         key: &str,
         next_txid: u64,
     ) -> Result<(), VfsError> {
-        match s3.get_object(manifest_key) {
-            Ok(obj) => {
+        Self::check_not_behind_compacted_snapshot_conditional(
+            s3,
+            manifest_key,
+            key,
+            next_txid,
+            None,
+            0,
+        )
+    }
+
+    fn check_not_behind_compacted_snapshot_conditional(
+        s3: &dyn BlockingObjectStore,
+        manifest_key: &str,
+        key: &str,
+        next_txid: u64,
+        prev_etag: Option<&str>,
+        prev_compacted_txid: u64,
+    ) -> Result<(), VfsError> {
+        let obj_opt = if let Some(etag) = prev_etag
+            && prev_compacted_txid < next_txid
+        {
+            s3.get_object_if_none_match(manifest_key, etag)
+        } else {
+            s3.get_object(manifest_key).map(Some)
+        };
+        match obj_opt {
+            Ok(None) => Ok(()), // 304 Not Modified: manifest unchanged & snapshot_txid < next_txid!
+            Ok(Some(obj)) => {
                 if let Ok(m) = serde_json::from_slice::<SnapshotManifest>(&obj.body)
-                    && m.snapshot_txid >= next_txid {
-                        // A long-paused zombie wrote a txid whose original LTX file was already
-                        // compacted into `manifest.json` and GC'd! Remove the ghost LTX and fence!
-                        let _ = s3.delete_object(key);
-                        return Err(VfsError::Fenced);
-                    }
+                    && m.snapshot_txid >= next_txid
+                {
+                    // A long-paused zombie wrote a txid whose original LTX file was already
+                    // compacted into `manifest.json` and GC'd! Remove the ghost LTX and fence!
+                    let _ = s3.delete_object(key);
+                    return Err(VfsError::Fenced);
+                }
                 Ok(())
             }
             Err(S3Error::NotFound(_)) => Ok(()),
@@ -5021,11 +5080,14 @@ fn run_bg_warmup_job(job: BgWarmupJob) {
         }
         let process_run = |(key, start, end, sample_loc, slot_len, entries): &CoalescedPageRun| -> bool {
             // Abort cleanly if the DB closed or advanced to a newer txid before starting this run.
+            // Also register uncached pages into `in_flight_pages` (singleflight!) so a foreground
+            // sequential scan or concurrent query that reaches this window mid-flight coalesces
+            // onto our already-in-flight Range GET instead of firing a duplicate S3 request!
             let Some(arc) = inner_weak.upgrade() else {
                 return false;
             };
-            {
-                let g = arc.lock();
+            let flight_guard = {
+                let mut g = arc.lock();
                 if g.current_txid != expected_txid {
                     return false;
                 }
@@ -5033,11 +5095,35 @@ fn run_bg_warmup_job(job: BgWarmupJob) {
                     if no_evict && g.cache.available_bytes(page_size) < page_size {
                         return false;
                     }
-                    if entries.iter().all(|&(pgno, _)| g.cache.contains(pgno)) {
+                    if entries
+                        .iter()
+                        .all(|&(pgno, _)| g.cache.contains(pgno) || g.in_flight_pages.contains_key(&pgno))
+                    {
                         return true;
                     }
                 }
-            }
+                if warm_l1 {
+                    let flight = Arc::new(PageFlight::new());
+                    let mut reg = Vec::with_capacity(entries.len());
+                    for &(pgno, _) in entries {
+                        if !g.cache.contains(pgno)
+                            && let std::collections::hash_map::Entry::Vacant(e) =
+                                g.in_flight_pages.entry(pgno)
+                        {
+                            e.insert(Arc::clone(&flight));
+                            reg.push(pgno);
+                        }
+                    }
+                    Some(PageFlightGuard {
+                        inner: Arc::clone(&arc),
+                        pgnos: reg,
+                        flight,
+                        cleaned: false,
+                    })
+                } else {
+                    None
+                }
+            };
             drop(arc);
 
             let _permit = PrefetchPermitGuard::acquire();
@@ -5120,6 +5206,9 @@ fn run_bg_warmup_job(job: BgWarmupJob) {
                 }
                 if mark_hotlist && warmed_here > 0 {
                     g.hotlist_pages_warmed = g.hotlist_pages_warmed.saturating_add(warmed_here);
+                }
+                if let Some(fg) = flight_guard {
+                    fg.finish_with_guard(&mut g);
                 }
                 if l1_full && !warm_l2 {
                     return false;
@@ -5881,6 +5970,23 @@ pub fn pull_sqlite_file_with_store_opts(
 #[derive(Clone)]
 struct S3DbState {
     inner: Arc<Mutex<DbInner>>,
+    fast_read: Arc<RwLock<FastReadState>>,
+    fast_read_hits: Arc<AtomicU64>,
+}
+
+impl S3DbState {
+    fn from_inner(inner: Arc<Mutex<DbInner>>) -> Self {
+        let (fast_read, fast_read_hits) = {
+            let g = inner.lock();
+            g.sync_fast_read();
+            (Arc::clone(&g.fast_read), Arc::clone(&g.fast_read_hits))
+        };
+        Self {
+            inner,
+            fast_read,
+            fast_read_hits,
+        }
+    }
 }
 
 static REGISTRY: OnceLock<RwLock<HashMap<String, S3DbState>>> = OnceLock::new();
@@ -6054,10 +6160,12 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         g.pending_truncate_pages = None;
         g.fenced = true;
         g.fenced_events += 1;
+        g.stale_pcache_blocks += 1;
         g.failed_sync_in_txn = true;
         g.pager_reset_gen = g.pager_reset_gen.wrapping_add(1);
         g.lease_held_until = None;
         g.lease_etag = None;
+        g.sync_fast_read();
         return Err(VfsError::Fenced);
     }
 
@@ -6099,10 +6207,12 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
             g.pending_truncate_pages = None;
             g.fenced = true;
             g.fenced_events += 1;
+            g.stale_pcache_blocks += 1;
             g.failed_sync_in_txn = true;
             g.pager_reset_gen = g.pager_reset_gen.wrapping_add(1);
             g.lease_held_until = None;
             g.lease_etag = None;
+            g.sync_fast_read();
             return Err(VfsError::Fenced);
         }
     }
@@ -6292,12 +6402,14 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
             }
         };
         g.publishing_commit = false;
+        g.sync_fast_read();
         res
     } else if g.sync_mode == SyncMode::Batched {
         // If an MVCC reader entered SHARED while this writer was in xWrite, briefly wait for it
         // to finish before publishing dirty pages into `staged_pages` so it never sees a torn tree!
         if g.shared_readers.iter().any(|&id| Some(id) != g.writer_owner) {
             g.publishing_commit = true;
+            g.sync_fast_read();
             let cvar = Arc::clone(&g.readers_drained);
             let writer = g.writer_owner;
             while g.shared_readers.iter().any(|&id| Some(id) != writer) {
@@ -6340,6 +6452,25 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
             .dirty_pages
             .take_all_to_map()
             .map_err(|e| VfsError::S3(S3Error::Config(format!("dirty spill read error: {e}"))))?;
+        let projected_staged = g.staged_pages.len().saturating_add(dirty.len());
+        let should_flush_pre = schema_changed
+            || new_commit_pages < g.commit_pages
+            || is_draining()
+            || (g.flush_max_pages > 0 && projected_staged >= g.flush_max_pages);
+        // If this commit will flush synchronously (`should_flush`), snapshot the pre-merge staged
+        // state so a transient S3 503 rolls back ONLY this failed transaction instead of leaving
+        // its dirty pages stranded in `staged_pages` to be silently committed on a later flush!
+        let pre_merge_snapshot = if should_flush_pre {
+            Some((
+                g.staged_pages.clone(),
+                g.staged_commit_pages,
+                g.staged_commits,
+                g.staged_since,
+                g.commits,
+            ))
+        } else {
+            None
+        };
         for (pgno, bytes) in dirty {
             g.staged_pages.insert(pgno, bytes);
         }
@@ -6357,6 +6488,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         }
         g.last_write_at = Some(Instant::now());
         g.last_activity_at = Instant::now();
+        g.sync_fast_read();
         let should_flush = schema_changed
             || new_commit_pages < g.commit_pages
             || is_draining()
@@ -6365,13 +6497,34 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         drop(g);
         if should_flush {
             if let Err(e) = flush_staged_unlocked(inner) {
-                // Suppress SQLite's rollback `pager_playback` writes after a failed synchronous
-                // Batched flush so rollback pages can never overwrite `staged_pages` or hit
-                // `SQLITE_READONLY` mid-rollback!
+                // Roll back this failed transaction's pages from `staged_pages` (unless already
+                // fenced and cleared) AND suppress SQLite's rollback `pager_playback` writes so
+                // rollback pages can never overwrite `staged_pages` or commit rolled-back state!
                 let mut g = inner.lock();
-                g.dirty_pages.clear();
-                g.pending_truncate_pages = None;
-                g.failed_sync_in_txn = true;
+                if !g.mutant_hooks.skip_batched_should_flush_rollback_suppression {
+                    if !g.fenced
+                        && let Some((
+                            prev_staged,
+                            prev_staged_commit_pages,
+                            prev_staged_commits,
+                            prev_staged_since,
+                            prev_commits,
+                        )) = pre_merge_snapshot
+                    {
+                        g.staged_pages = prev_staged;
+                        g.staged_commit_pages = prev_staged_commit_pages;
+                        g.staged_commits = prev_staged_commits;
+                        g.staged_since = prev_staged_since;
+                        g.commits = prev_commits;
+                        g.writer_base_commits = Some(prev_commits);
+                        g.last_committed_change_counter = None;
+                        g.pager_reset_gen = g.pager_reset_gen.wrapping_add(1);
+                    }
+                    g.dirty_pages.clear();
+                    g.pending_truncate_pages = None;
+                    g.failed_sync_in_txn = true;
+                }
+                g.sync_fast_read();
                 return Err(e);
             }
         } else if bg_flush_enabled {
@@ -6407,19 +6560,39 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         let mkey = g.manifest_key();
         let s3 = Arc::clone(&g.s3);
         let prefix = g.prefix.clone();
+        let prev_manifest_etag = g.last_manifest_etag.clone();
+        let prev_compacted_txid = g.last_compacted_txid;
+        let lease_deadline = if g.write_lease_enabled {
+            g.lease_held_until
+        } else {
+            None
+        };
+        let lease_margin = Duration::from_millis(((g.write_lease_ttl_ms as u64) / 2).max(1_500));
         drop(g);
 
         // Blocking network PUT runs WITHOUT holding DbInner's Mutex!
-        // In SyncMode::Strict, ALWAYS verify `manifest.snapshot_txid < next_txid` after PUT so
-        // cross-node clock skew or out-of-band restore/rekey can never hide a ghost LTX frame
-        // behind a compacted snapshot.
+        // When we hold a fresh distributed write lease (well within safety margin), no peer can
+        // compact/GC ahead of us — saving a full WAN RTT (1-RTT Strict commits!). Otherwise, verify
+        // `manifest.snapshot_txid < next_txid` via conditional `304 Not Modified` GET so a paused
+        // zombie can never hide a ghost LTX behind a compacted snapshot.
         let verified_res: Result<(), VfsError> = match s3.put_if_none_match(&key, ltx_bytes) {
-            Ok(_) => DbInner::check_not_behind_compacted_snapshot(
-                s3.as_ref(),
-                &mkey,
-                &key,
-                next_txid,
-            ),
+            Ok(_) => {
+                let lease_still_fresh = lease_deadline
+                    .map(|deadline| Instant::now() + lease_margin < deadline)
+                    .unwrap_or(false);
+                if lease_still_fresh {
+                    Ok(())
+                } else {
+                    DbInner::check_not_behind_compacted_snapshot_conditional(
+                        s3.as_ref(),
+                        &mkey,
+                        &key,
+                        next_txid,
+                        prev_manifest_etag.as_deref(),
+                        prev_compacted_txid,
+                    )
+                }
+            }
             Err(S3Error::PreconditionFailed(_)) => Err(VfsError::Fenced),
             Err(e) => Err(VfsError::S3(e)),
         };
@@ -6494,6 +6667,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
             }
         };
         g.publishing_commit = false;
+        g.sync_fast_read();
         res
     }
 }
@@ -6506,6 +6680,7 @@ fn wait_for_commit_publish_slot(
 ) -> parking_lot::MutexGuard<'_, DbInner> {
     let mut g = inner.lock();
     g.publishing_commit = true;
+    g.sync_fast_read();
     let cvar = Arc::clone(&g.readers_drained);
     let writer = g.writer_owner;
     while g.shared_readers.iter().any(|&id| Some(id) != writer) {
@@ -6590,6 +6765,7 @@ fn flush_staged_unlocked_impl(
                     g.lease_held_until = None;
                     g.lease_etag = None;
                     g.pending_ambiguous_flush = None;
+                    g.sync_fast_read();
                     return Err(VfsError::Fenced);
                 }
             }
@@ -6639,6 +6815,7 @@ fn flush_staged_unlocked_impl(
                             g.last_committed_change_counter = None;
                             g.lease_held_until = None;
                             g.lease_etag = None;
+                            g.sync_fast_read();
                         }
                         return Err(e);
                     }
@@ -6675,9 +6852,11 @@ fn flush_staged_unlocked_impl(
                             }
                         }
                         g.staged_commit_pages = None;
+                        g.sync_fast_read();
                         g.maybe_auto_compact();
                         return Ok(true);
                     }
+                    g.sync_fast_read();
                     // Newer commits arrived after the ambiguous PUT: fall through and flush them as txid+1!
                 } else {
                     // Different CRC64 at `txid_p`: a competing writer truly beat us -> fence!
@@ -6690,10 +6869,12 @@ fn flush_staged_unlocked_impl(
                     }
                     g.fenced = true;
                     g.fenced_events += 1;
+                    g.batched_fences += 1;
                     g.pager_reset_gen = g.pager_reset_gen.wrapping_add(1);
                     g.last_committed_change_counter = None;
                     g.lease_held_until = None;
                     g.lease_etag = None;
+                    g.sync_fast_read();
                     return Err(VfsError::Fenced);
                 }
             }
@@ -6746,6 +6927,7 @@ fn flush_staged_unlocked_impl(
         g.flushing_pages = std::mem::take(&mut g.staged_pages);
         g.flushing_commit_pages = g.staged_commit_pages.take();
         g.staged_commits = 0;
+        g.sync_fast_read();
         (
             Arc::clone(&g.s3),
             key,
@@ -6807,7 +6989,11 @@ fn flush_staged_unlocked_impl(
                 // skipping this update left stale pre-flush `v0` pages in `g.cache` whenever a
                 // later `staged_pages` flush got 412-fenced and cleared, splitting table vs index
                 // pages!)
-                g.cache.insert_main(pgno, page_bytes);
+                if !g.mutant_hooks.skip_cache_update_when_staged
+                    || !g.staged_pages.contains_key(&pgno)
+                {
+                    g.cache.insert_main(pgno, page_bytes);
+                }
             }
             drop(l2_guard);
             g.page_index.retain_up_to(new_commit_pages);
@@ -6820,6 +7006,7 @@ fn flush_staged_unlocked_impl(
             if g.staged_pages.is_empty() && g.flushing_pages.is_empty() {
                 g.staged_since = None;
             }
+            g.sync_fast_read();
             g.maybe_auto_compact();
             Ok(true)
         }
@@ -6845,11 +7032,13 @@ fn flush_staged_unlocked_impl(
             }
             g.fenced = true;
             g.fenced_events += 1;
+            g.batched_fences += 1;
             g.pager_reset_gen = g.pager_reset_gen.wrapping_add(1);
             g.last_committed_change_counter = None;
             g.lease_held_until = None;
             g.lease_etag = None;
             g.pending_ambiguous_flush = None;
+            g.sync_fast_read();
             Err(VfsError::Fenced)
         }
         Err(e) => {
@@ -6868,6 +7057,7 @@ fn flush_staged_unlocked_impl(
                 g.staged_pages.retain(|&pg, _| pg <= cp);
             }
             g.pending_ambiguous_flush = Some((next_txid, hdr.payload_crc64));
+            g.sync_fast_read();
             Err(e)
         }
     }
@@ -7609,6 +7799,9 @@ fn poll_write_lease_unlocked(arc: &Arc<Mutex<DbInner>>) -> bool {
             let mut g = arc.lock();
             g.lease_held_until = None;
             g.lease_etag = None;
+            if ok {
+                g.lease_handoffs += 1;
+            }
             return ok;
         }
 
@@ -7894,6 +8087,7 @@ fn ensure_write_lease_unlocked(
                 g.staged_commits = 0;
                 g.staged_since = None;
                 g.pending_ambiguous_flush = None;
+                g.sync_fast_read();
             }
             let safety_ms = ((ttl_ms * 3) / 4).min(ttl_ms - 800).max(400) as u64;
             let candidate = req_started + Duration::from_millis(safety_ms);
@@ -8975,7 +9169,7 @@ fn stats_from_inner(g: &DbInner) -> VfsStats {
         commit_pages: g.commit_pages,
         db_logical_bytes: (g.commit_pages as u64) * (g.page_size as u64),
         cached_pages: g.cache.len(),
-        cache_hits: g.cache.hits(),
+        cache_hits: g.cache.hits().saturating_add(g.fast_read_hits.load(Ordering::Relaxed)),
         cache_misses: g.cache.misses(),
         cache_evictions: g.cache.evictions(),
         hotlist_pages_warmed: g.hotlist_pages_warmed,
@@ -9001,6 +9195,9 @@ fn stats_from_inner(g: &DbInner) -> VfsStats {
         compactions: g.compactions,
         gc_deleted_files: g.gc_deleted_files,
         fenced_events: g.fenced_events,
+        stale_pcache_blocks: g.stale_pcache_blocks,
+        lease_handoffs: g.lease_handoffs,
+        batched_fences: g.batched_fences,
         s3: g.s3.metrics_snapshot(),
     }
 }
@@ -9131,6 +9328,9 @@ impl S3SqliteDb {
             gc_deleted_files: 0,
             fenced: false,
             fenced_events: 0,
+            stale_pcache_blocks: 0,
+            lease_handoffs: 0,
+            batched_fences: 0,
             failed_sync_in_txn: false,
             writer_owner: None,
             writer_lock_level: ffi::SQLITE_LOCK_NONE,
@@ -9155,6 +9355,8 @@ impl S3SqliteDb {
             paused_bg: Arc::new(AtomicBool::new(false)),
             pager_reset_gen: 0,
             pending_ambiguous_flush: None,
+            fast_read: Arc::new(RwLock::new(FastReadState::default())),
+            fast_read_hits: Arc::new(AtomicU64::new(0)),
         };
         match inner.load_initial_index() {
             Ok(()) => {}
@@ -9293,7 +9495,7 @@ impl S3SqliteDb {
             opts.flush_interval_ms,
             opts.write_lease,
         );
-        let state = S3DbState { inner: inner_arc };
+        let state = S3DbState::from_inner(inner_arc);
         let reg_key = format!("s3ltx-{}", uuid::Uuid::new_v4());
         registry().write().insert(reg_key.clone(), state.clone());
 
@@ -9509,6 +9711,7 @@ impl S3SqliteDb {
         }
         let total_chunks = cp.div_ceil(chunk_pages);
         let mut chunks = Vec::with_capacity(total_chunks as usize);
+        let mut discovered_structural = Vec::new();
         for cidx in 0..total_chunks {
             let start_pg = cidx * chunk_pages + 1;
             let end_pg = ((cidx + 1) * chunk_pages).min(cp);
@@ -9516,6 +9719,9 @@ impl S3SqliteDb {
             let mut entries = Vec::with_capacity(count);
             for pg in start_pg..=end_pg {
                 let plain = g.read_page(pg)?;
+                if g.hotlist_enabled && is_sqlite_btree_structural_page(pg, &plain, cp) {
+                    discovered_structural.push(pg);
+                }
                 entries.push((pg, plain));
             }
             let snap_bytes = encode_ltx_entries_with_key(
@@ -9542,6 +9748,24 @@ impl S3SqliteDb {
             });
         }
         let snapshot_key = chunks.first().map(|c| c.key.clone()).unwrap_or_default();
+        let hot_page_ranges = if g.hotlist_enabled {
+            if g.mutant_hooks.skip_rekey_hotlist_clamp {
+                g.manifest_hot_ranges.clone()
+            } else {
+                // Re-encode and clamp strictly to `1..=cp` so a prior `VACUUM` shrink before `rekey`
+                // can never leave out-of-bounds `hot_page_ranges` that fail `validate_snapshot_manifest`!
+                let prev_hot =
+                    expand_hot_page_ranges(&g.manifest_hot_ranges, cp, DEFAULT_HOTLIST_MAX_PAGES);
+                encode_hot_page_ranges(
+                    &discovered_structural,
+                    &prev_hot,
+                    cp,
+                    DEFAULT_HOTLIST_MAX_PAGES,
+                )
+            }
+        } else {
+            Vec::new()
+        };
         Ok(SnapshotManifest {
             snapshot_txid: next_txid,
             snapshot_key,
@@ -9551,11 +9775,7 @@ impl S3SqliteDb {
             chunk_pages,
             chunks,
             inline_chunk_b64: None,
-            hot_page_ranges: if g.hotlist_enabled {
-                g.manifest_hot_ranges.clone()
-            } else {
-                Vec::new()
-            },
+            hot_page_ranges,
         })
     }
 
@@ -9864,6 +10084,7 @@ struct S3MainFile {
     shared_commits: u64,
     shared_reset_gen: u64,
     last_seen_reset_gen: u64,
+    recorded_data_read: bool,
 }
 
 #[repr(C)]
@@ -9980,12 +10201,40 @@ unsafe extern "C" fn main_read(
         }
         let state = unsafe { &*f.state };
         let out = unsafe { std::slice::from_raw_parts_mut(buf as *mut u8, i_amt as usize) };
+        let is_header_version_probe = i_ofst == 24 && i_amt == 16;
+
+        // Zero-mutex concurrent warm L1 read fast path (shared `RwLock::read` into SharedRamCache):
+        // Multiple pooled reader threads execute in parallel across cores without acquiring `Mutex<DbInner>`!
+        if f.lock_level == ffi::SQLITE_LOCK_SHARED && (f.recorded_data_read || is_header_version_probe) {
+            let fr = state.fast_read.read();
+            if fr.enabled
+                && (!is_header_version_probe || f.last_seen_reset_gen == fr.pager_reset_gen)
+                && let Some((db_id, ref pool)) = fr.shared_cache
+            {
+                let page_size = fr.page_size;
+                let total_bytes = (fr.commit_pages as u64).saturating_mul(page_size as u64);
+                let req_start = i_ofst as u64;
+                let req_len = i_amt as usize;
+                if req_start < total_bytes {
+                    let avail = (total_bytes - req_start).min(req_len as u64) as usize;
+                    if pool.copy_range_fast(db_id, page_size, req_start, avail, out) {
+                        state.fast_read_hits.fetch_add(1, Ordering::Relaxed);
+                        if avail < req_len {
+                            out[avail..].fill(0);
+                            return ffi::SQLITE_IOERR_SHORT_READ;
+                        }
+                        return ffi::SQLITE_OK;
+                    }
+                }
+            }
+        }
+
         let mut g = state.inner.lock();
         g.last_activity_at = Instant::now();
         let is_writer = g.writer_owner == Some(file_id);
-        let is_header_version_probe = i_ofst == 24 && i_amt == 16;
         if !is_header_version_probe && f.lock_level >= ffi::SQLITE_LOCK_SHARED {
             g.readers_with_data_reads.insert(file_id);
+            f.recorded_data_read = true;
         }
 
         let page_size = g.page_size;
@@ -10137,7 +10386,11 @@ unsafe extern "C" fn main_read(
                 out[cc_off + 2],
                 out[cc_off + 3],
             ]);
+            let prev_cc_missing = g.last_committed_change_counter.is_none();
             g.last_committed_change_counter = Some(real_cc);
+            if prev_cc_missing {
+                g.sync_fast_read();
+            }
         }
 
         // CRITICAL SQLITE PCACHE INVALIDATION:
@@ -10310,6 +10563,16 @@ unsafe extern "C" fn main_file_size(
             return ffi::SQLITE_IOERR_FSTAT;
         }
         let state = unsafe { &*f.state };
+        if f.lock_level == ffi::SQLITE_LOCK_SHARED {
+            let fr = state.fast_read.read();
+            if fr.enabled && fr.shared_cache.is_some() {
+                let bytes = (fr.commit_pages as i64).saturating_mul(fr.page_size as i64);
+                unsafe {
+                    *p_size = bytes;
+                }
+                return ffi::SQLITE_OK;
+            }
+        }
         let g = state.inner.lock();
         let is_writer = g.writer_owner == Some(file_id);
         let bytes = (g.effective_pages_for(is_writer) as i64).saturating_mul(g.page_size as i64);
@@ -10463,6 +10726,9 @@ unsafe extern "C" fn main_unlock(file: *mut ffi::sqlite3_file, e_lock: c_int) ->
         let file_id = file as usize;
         let f = unsafe { &mut *(file as *mut S3MainFile) };
         f.lock_level = e_lock;
+        if e_lock == ffi::SQLITE_LOCK_NONE {
+            f.recorded_data_read = false;
+        }
         if e_lock <= ffi::SQLITE_LOCK_SHARED && !f.state.is_null() {
             let state = unsafe { &*f.state };
             let trigger_bg = {
@@ -11266,7 +11532,7 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
                 .get(&shared_key)
                 .and_then(|w| w.upgrade())
             {
-                return Ok(S3DbState { inner: existing });
+                return Ok(S3DbState::from_inner(existing));
             }
             let maybe_wait = {
                 let mut map = open_in_flight().lock();
@@ -11277,7 +11543,7 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
                     .get(&shared_key)
                     .and_then(|w| w.upgrade())
                 {
-                    return Ok(S3DbState { inner: existing });
+                    return Ok(S3DbState::from_inner(existing));
                 }
                 if let Some(existing_flight) = map.get(&shared_key).cloned() {
                     Some(existing_flight)
@@ -11458,6 +11724,9 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         gc_deleted_files: 0,
         fenced: false,
         fenced_events: 0,
+        stale_pcache_blocks: 0,
+        lease_handoffs: 0,
+        batched_fences: 0,
         failed_sync_in_txn: false,
         writer_owner: None,
         writer_lock_level: ffi::SQLITE_LOCK_NONE,
@@ -11482,6 +11751,8 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         paused_bg: Arc::new(AtomicBool::new(false)),
         pager_reset_gen: 0,
         pending_ambiguous_flush: None,
+        fast_read: Arc::new(RwLock::new(FastReadState::default())),
+        fast_read_hits: Arc::new(AtomicU64::new(0)),
     };
     match inner.load_initial_index() {
         Ok(()) => {}
@@ -11621,7 +11892,7 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         map.retain(|_, w| w.strong_count() > 0);
         map.insert(shared_key, Arc::downgrade(&inner_arc));
     }
-    Ok(S3DbState { inner: inner_arc })
+    Ok(S3DbState::from_inner(inner_arc))
 }
 
 unsafe extern "C" fn vfs_open(
@@ -11650,6 +11921,7 @@ unsafe extern "C" fn vfs_open(
                 f.shared_commits = 0;
                 f.shared_reset_gen = init_gen;
                 f.last_seen_reset_gen = init_gen;
+                f.recorded_data_read = false;
                 return ffi::SQLITE_OK;
             }
             // Dynamic URI open (used by sqlx / Laravel Rust / Rails / Python / Ruby / sqlite3 CLI!)
@@ -11686,6 +11958,7 @@ unsafe extern "C" fn vfs_open(
                     f.shared_commits = 0;
                     f.shared_reset_gen = init_gen;
                     f.last_seen_reset_gen = init_gen;
+                    f.recorded_data_read = false;
                     return ffi::SQLITE_OK;
                 }
                 Err(e) => {
@@ -16656,7 +16929,7 @@ mod tests {
                     {
                         std::thread::sleep(Duration::from_millis(4));
                     }
-                    Err(e) => panic!("unexpected SQLite error: {e}"),
+                    Err(e) => panic!("unexpected SQLite error: {e} (last_vfs_error={:?})", last_vfs_error()),
                 }
             }
             false
@@ -16899,7 +17172,7 @@ mod tests {
                     {
                         std::thread::sleep(Duration::from_millis(5));
                     }
-                    Err(e) => panic!("unexpected SQLite error: {e}"),
+                    Err(e) => panic!("unexpected SQLite error: {e} (last_vfs_error={:?})", last_vfs_error()),
                 }
             }
             false

@@ -1,0 +1,607 @@
+//! Real Multi-Process OS Chaos Harness for LiteBucket VFS.
+//!
+//! Spawns genuine OS child processes (via self-re-exec) talking over real TCP loopback HTTP to a
+//! fault-injecting S3/R2 mock server (`If-None-Match: *`, `If-Match`, `Range`, `304`, `503`s, and
+//! simulated network latency):
+//! - 2 concurrent OS writer processes, each running 2 pooled SQLite connections via
+//!   `register_uri_vfs()` (`open_dynamic_uri_state` + `BlockingS3Client` + `SyncMode::Batched` +
+//!   `write_lease=1` + background flusher), mutating multi-index `sessions`.
+//! - 1 concurrent OS `vacuum` process running `DROP TABLE ephemeral_work; VACUUM; CREATE TABLE ...`.
+//! - Real OS `SIGKILL` of a writer process mid-flight + fresh OS replacement process.
+//! - Cold-boot verification asserting `PRAGMA integrity_check == ["ok"]`, secondary index parity,
+//!   complete LTX CRC64 chain verification, and 100% survival of every explicitly flushed commit.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+
+use litebucket_cas::{BlockingS3Client, S3Config};
+use litebucket_vfs::{
+    S3SqliteDb, S3VfsOptions, VFS_NAME, flush_all_open_dbs, register_uri_vfs,
+};
+use parking_lot::Mutex;
+use rusqlite::{Connection, OpenFlags};
+use sha2::{Digest, Sha256};
+
+struct MockS3State {
+    objects: Mutex<BTreeMap<String, (Vec<u8>, String)>>,
+    stop: AtomicBool,
+    req_counter: AtomicU64,
+    injected_503s: AtomicU64,
+    fences_412: AtomicU64,
+    faults_enabled: AtomicBool,
+    latency_ms: u64,
+}
+
+impl MockS3State {
+    fn compute_etag(body: &[u8]) -> String {
+        let hash = Sha256::digest(body);
+        format!("\"{}\"", hex::encode(&hash[..16]))
+    }
+}
+
+fn spawn_mock_s3_server(latency_ms: u64) -> (String, Arc<MockS3State>, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock S3");
+    listener
+        .set_nonblocking(true)
+        .expect("set_nonblocking listener");
+    let addr = listener.local_addr().unwrap();
+    let state = Arc::new(MockS3State {
+        objects: Mutex::new(BTreeMap::new()),
+        stop: AtomicBool::new(false),
+        req_counter: AtomicU64::new(0),
+        injected_503s: AtomicU64::new(0),
+        fences_412: AtomicU64::new(0),
+        faults_enabled: AtomicBool::new(false),
+        latency_ms,
+    });
+    let st_bg = Arc::clone(&state);
+    let handle = std::thread::spawn(move || {
+        while !st_bg.stop.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let st = Arc::clone(&st_bg);
+                    std::thread::spawn(move || handle_http_conn(stream, st));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (format!("http://{addr}"), state, handle)
+}
+
+fn write_http_response(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    headers: &[(&str, String)],
+    body: &[u8],
+) -> std::io::Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n",
+        body.len()
+    );
+    for (k, v) in headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes())?;
+    if !body.is_empty() {
+        stream.write_all(body)?;
+    }
+    stream.flush()
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex_str, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn handle_http_conn(stream: TcpStream, state: Arc<MockS3State>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_nodelay(true);
+    let mut writer = match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let mut reader = BufReader::new(stream);
+
+    loop {
+        let mut req_line = String::new();
+        match reader.read_line(&mut req_line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let req_line = req_line.trim_end_matches(['\r', '\n']);
+        if req_line.is_empty() {
+            continue;
+        }
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap_or("");
+        let target = parts.next().unwrap_or("/");
+
+        let mut headers: BTreeMap<String, String> = BTreeMap::new();
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = trimmed.split_once(':') {
+                        headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                    }
+                }
+            }
+        }
+
+        let content_len: usize = headers
+            .get("content-length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let mut body = vec![0u8; content_len];
+        if content_len > 0 && reader.read_exact(&mut body).is_err() {
+            break;
+        }
+
+        if state.latency_ms > 0 {
+            std::thread::sleep(Duration::from_millis(state.latency_ms));
+        }
+        let n = state.req_counter.fetch_add(1, Ordering::Relaxed);
+        if state.faults_enabled.load(Ordering::Relaxed) && n % 47 == 13 {
+            state.injected_503s.fetch_add(1, Ordering::Relaxed);
+            if write_http_response(&mut writer, 503, "SlowDown", &[], b"injected 503").is_err() {
+                break;
+            }
+            continue;
+        }
+
+        let (raw_path, raw_query) = match target.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (target, None),
+        };
+        let path_trimmed = raw_path.trim_start_matches('/');
+        let key_opt = match path_trimmed.split_once('/') {
+            Some((_bucket, k)) if !k.is_empty() => Some(percent_decode(k)),
+            _ => None,
+        };
+
+        let resp_ok = match (method, key_opt) {
+            ("HEAD", None) | ("PUT", None) => {
+                write_http_response(&mut writer, 200, "OK", &[], &[])
+            }
+            ("GET", None) => {
+                let mut prefix = String::new();
+                if let Some(q) = raw_query {
+                    for pair in q.split('&') {
+                        if let Some((k, v)) = pair.split_once('=')
+                            && k == "prefix"
+                        {
+                            prefix = percent_decode(v);
+                        }
+                    }
+                }
+                let map = state.objects.lock();
+                let mut xml = String::from(
+                    r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><Name>chaos</Name><IsTruncated>false</IsTruncated>"#,
+                );
+                for (k, (b, etag)) in map.range(prefix.clone()..).take_while(|(k, _)| k.starts_with(&prefix)) {
+                    xml.push_str(&format!(
+                        "<Contents><Key>{}</Key><Size>{}</Size><ETag>{}</ETag></Contents>",
+                        xml_escape(k),
+                        b.len(),
+                        xml_escape(etag)
+                    ));
+                }
+                xml.push_str("</ListBucketResult>");
+                write_http_response(
+                    &mut writer,
+                    200,
+                    "OK",
+                    &[("Content-Type", "application/xml".to_string())],
+                    xml.as_bytes(),
+                )
+            }
+            ("GET", Some(key)) => {
+                let map = state.objects.lock();
+                match map.get(&key) {
+                    None => write_http_response(
+                        &mut writer,
+                        404,
+                        "Not Found",
+                        &[],
+                        b"<Error><Code>NoSuchKey</Code></Error>",
+                    ),
+                    Some((data, etag)) => {
+                        if let Some(inm) = headers.get("if-none-match")
+                            && (inm.trim() == etag.as_str()
+                                || inm.trim().trim_matches('"') == etag.trim_matches('"'))
+                        {
+                            write_http_response(
+                                &mut writer,
+                                304,
+                                "Not Modified",
+                                &[("ETag", etag.clone())],
+                                &[],
+                            )
+                        } else if let Some(rng) = headers.get("range")
+                            && let Some(spec) = rng.strip_prefix("bytes=")
+                            && let Some((s_str, e_str)) = spec.split_once('-')
+                            && let (Ok(s), Ok(e)) = (s_str.parse::<usize>(), e_str.parse::<usize>())
+                        {
+                            let s_clamped = s.min(data.len());
+                            let e_clamped = (e + 1).min(data.len());
+                            let slice = if s_clamped <= e_clamped {
+                                &data[s_clamped..e_clamped]
+                            } else {
+                                &[]
+                            };
+                            write_http_response(
+                                &mut writer,
+                                206,
+                                "Partial Content",
+                                &[("ETag", etag.clone())],
+                                slice,
+                            )
+                        } else {
+                            write_http_response(
+                                &mut writer,
+                                200,
+                                "OK",
+                                &[("ETag", etag.clone())],
+                                data,
+                            )
+                        }
+                    }
+                }
+            }
+            ("PUT", Some(key)) => {
+                let mut map = state.objects.lock();
+                if let Some(inm) = headers.get("if-none-match")
+                    && inm.trim() == "*"
+                    && map.contains_key(&key)
+                {
+                    state.fences_412.fetch_add(1, Ordering::Relaxed);
+                    write_http_response(
+                        &mut writer,
+                        412,
+                        "Precondition Failed",
+                        &[],
+                        b"<Error><Code>PreconditionFailed</Code></Error>",
+                    )
+                } else if let Some(im) = headers.get("if-match") {
+                    let matches = map
+                        .get(&key)
+                        .map(|(_, cur)| cur == im.trim() || cur.trim_matches('"') == im.trim().trim_matches('"'))
+                        .unwrap_or(false);
+                    if !matches {
+                        state.fences_412.fetch_add(1, Ordering::Relaxed);
+                        write_http_response(
+                            &mut writer,
+                            412,
+                            "Precondition Failed",
+                            &[],
+                            b"<Error><Code>PreconditionFailed</Code></Error>",
+                        )
+                    } else {
+                        let etag = MockS3State::compute_etag(&body);
+                        map.insert(key, (body, etag.clone()));
+                        write_http_response(
+                            &mut writer,
+                            200,
+                            "OK",
+                            &[("ETag", etag)],
+                            &[],
+                        )
+                    }
+                } else {
+                    let etag = MockS3State::compute_etag(&body);
+                    map.insert(key, (body, etag.clone()));
+                    write_http_response(&mut writer, 200, "OK", &[("ETag", etag)], &[])
+                }
+            }
+            ("DELETE", Some(key)) => {
+                state.objects.lock().remove(&key);
+                write_http_response(&mut writer, 204, "No Content", &[], &[])
+            }
+            _ => write_http_response(&mut writer, 400, "Bad Request", &[], &[]),
+        };
+        if resp_ok.is_err() {
+            break;
+        }
+    }
+}
+
+/// Child-process worker entrypoint invoked by `real_multiprocess_os_chaos_sigkill_and_vacuum`.
+/// Does nothing when run directly by `cargo test` without `LITEBUCKET_CHAOS_ROLE`.
+#[test]
+fn os_chaos_worker_entrypoint() {
+    let Ok(role) = std::env::var("LITEBUCKET_CHAOS_ROLE") else {
+        return;
+    };
+    let prefix = std::env::var("LITEBUCKET_CHAOS_PREFIX").expect("prefix");
+    let worker_id = std::env::var("LITEBUCKET_CHAOS_WORKER_ID").unwrap_or_else(|_| "w0".into());
+    let iters: usize = std::env::var("LITEBUCKET_CHAOS_ITERS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(18);
+
+    register_uri_vfs();
+    let uri = format!(
+        "file:{prefix}?vfs={VFS_NAME}&sync_mode=batched&write_lease=1&write_lease_ttl_ms=1200&flush_ms=25&compact_every=12&refresh_ms=40"
+    );
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_CREATE
+        | OpenFlags::SQLITE_OPEN_URI;
+
+    let open_conn = || -> Connection {
+        let c = Connection::open_with_flags_and_vfs(&uri, flags, VFS_NAME)
+            .expect("worker open_with_flags_and_vfs");
+        c.execute_batch("PRAGMA busy_timeout = 5000;").unwrap();
+        c
+    };
+
+    match role.as_str() {
+        "writer" => {
+            let conn0 = open_conn();
+            let conn1 = open_conn();
+            for i in 0..iters {
+                let conn = if i % 2 == 0 { &conn0 } else { &conn1 };
+                let sid = format!("{worker_id}-s-{i}");
+                let uid = (i as i64 % 5) + 1;
+                let payload = format!("payload-{worker_id}-{i}-{}", "a".repeat((i % 8) * 64 + 16));
+                let ts = 1_000 + (i as i64);
+                for _attempt in 0..6 {
+                    match conn.execute(
+                        "INSERT OR REPLACE INTO sessions (id, user_id, payload, last_activity) VALUES (?1, ?2, ?3, ?4)",
+                        rusqlite::params![&sid, uid, &payload, ts],
+                    ) {
+                        Ok(_) => {
+                            // Explicitly flush every 3rd commit and record durable ID on stdout!
+                            if i % 3 == 0 && conn.execute_batch("PRAGMA litebucket_flush;").is_ok() {
+                                println!("DURABLE:{sid}");
+                                let _ = std::io::stdout().flush();
+                            }
+                            break;
+                        }
+                        Err(_) => {
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(12));
+            }
+            let _ = flush_all_open_dbs();
+        }
+        "vacuum" => {
+            let conn = open_conn();
+            for i in 0..iters {
+                let sql = format!(
+                    "DROP TABLE IF EXISTS ephemeral_work;
+                     VACUUM;
+                     CREATE TABLE IF NOT EXISTS ephemeral_work (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
+                     INSERT INTO ephemeral_work (body) VALUES ('vac-{i}-' || hex(zeroblob(4096)));"
+                );
+                let _ = conn.execute_batch(&sql);
+                let _ = conn.execute_batch("PRAGMA litebucket_flush;");
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            let _ = flush_all_open_dbs();
+        }
+        other => panic!("unknown chaos role: {other}"),
+    }
+}
+
+#[test]
+fn real_multiprocess_os_chaos_sigkill_and_vacuum() {
+    let (endpoint, state, server_handle) = spawn_mock_s3_server(2);
+    let prefix = "os-chaos/main";
+
+    // Bootstrap schema cleanly via real BlockingS3Client over TCP loopback
+    let s3_cfg = S3Config {
+        endpoint: endpoint.clone(),
+        bucket: "chaos".to_string(),
+        region: "us-east-1".to_string(),
+        access_key: "test".to_string(),
+        secret_key: "test".to_string(),
+        session_token: None,
+        force_path_style: true,
+        connect_timeout_ms: 5_000,
+        request_timeout_ms: 10_000,
+        max_retries: 3,
+    };
+    {
+        let client = Arc::new(BlockingS3Client::new(s3_cfg.clone()).expect("bootstrap s3 client"));
+        let mut opts = S3VfsOptions::new(prefix);
+        opts.write_lease = true;
+        opts.write_lease_ttl_ms = 1_200;
+        let db = S3SqliteDb::open_with_store(client, opts).expect("bootstrap db");
+        db.conn()
+            .execute_batch(
+                "CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY,
+                    user_id INTEGER NOT NULL,
+                    payload TEXT NOT NULL,
+                    last_activity INTEGER NOT NULL
+                 );
+                 CREATE INDEX sessions_user_id_index ON sessions(user_id);
+                 CREATE INDEX sessions_last_activity_index ON sessions(last_activity);
+                 CREATE TABLE ephemeral_work (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
+                 INSERT INTO sessions (id, user_id, payload, last_activity) VALUES ('genesis', 1, 'ok', 1);
+                 INSERT INTO ephemeral_work (body) VALUES (hex(zeroblob(4096))), (hex(zeroblob(4096)));",
+            )
+            .expect("bootstrap schema");
+        db.release_write_lease();
+    }
+
+    // Enable transient 503 injection during multi-process chaos
+    state.faults_enabled.store(true, Ordering::Relaxed);
+
+    let exe = std::env::current_exe().expect("current_exe");
+    let spawn_child = |role: &str, worker_id: &str, iters: usize| {
+        Command::new(&exe)
+            .args(["--exact", "os_chaos_worker_entrypoint", "--nocapture"])
+            .env("LITEBUCKET_CHAOS_ROLE", role)
+            .env("LITEBUCKET_CHAOS_PREFIX", prefix)
+            .env("LITEBUCKET_CHAOS_WORKER_ID", worker_id)
+            .env("LITEBUCKET_CHAOS_ITERS", iters.to_string())
+            .env("LITEBUCKET_ENDPOINT", &endpoint)
+            .env("LITEBUCKET_BUCKET", "chaos")
+            .env("LITEBUCKET_REGION", "us-east-1")
+            .env("LITEBUCKET_ACCESS_KEY_ID", "test")
+            .env("LITEBUCKET_SECRET_ACCESS_KEY", "test")
+            .env("LITEBUCKET_FORCE_PATH_STYLE", "true")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn child OS process")
+    };
+
+    // Launch 2 OS writers (each with 2 pooled connections) + 1 OS VACUUM container concurrently!
+    let mut writer_victim = spawn_child("writer", "w-victim", 40);
+    let writer_survivor = spawn_child("writer", "w-surv", 14);
+    let vacuum_proc = spawn_child("vacuum", "vac", 4);
+
+    // Let them hammer the DB concurrently over real TCP, then hard SIGKILL writer_victim mid-flight!
+    std::thread::sleep(Duration::from_millis(650));
+    let _ = writer_victim.kill();
+    let victim_out = writer_victim.wait_with_output().expect("wait killed victim");
+
+    // Spawn a fresh replacement OS writer right after SIGKILL!
+    let writer_repl = spawn_child("writer", "w-repl", 10);
+
+    let surv_out = writer_survivor.wait_with_output().expect("wait survivor");
+    let vac_out = vacuum_proc.wait_with_output().expect("wait vacuum");
+    let repl_out = writer_repl.wait_with_output().expect("wait replacement");
+
+    assert!(
+        surv_out.status.success(),
+        "writer_survivor failed: stderr={}",
+        String::from_utf8_lossy(&surv_out.stderr)
+    );
+    assert!(
+        vac_out.status.success(),
+        "vacuum_proc failed: stderr={}",
+        String::from_utf8_lossy(&vac_out.stderr)
+    );
+    assert!(
+        repl_out.status.success(),
+        "writer_repl failed: stderr={}",
+        String::from_utf8_lossy(&repl_out.stderr)
+    );
+
+    let mut expected_durable: BTreeSet<String> = BTreeSet::from(["genesis".to_string()]);
+    for out in [&victim_out, &surv_out, &repl_out] {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Some(sid) = line.strip_prefix("DURABLE:") {
+                expected_durable.insert(sid.trim().to_string());
+            }
+        }
+    }
+
+    // Pause fault injection and perform a brand-new cold boot verification over TCP!
+    state.faults_enabled.store(false, Ordering::Relaxed);
+    let verifier_client = Arc::new(BlockingS3Client::new(s3_cfg).expect("verifier client"));
+    let cold = S3SqliteDb::open_with_store(verifier_client, S3VfsOptions::new(prefix))
+        .expect("cold boot after multi-process OS chaos");
+
+    // 1. Full PRAGMA integrity_check (ALL rows!)
+    let mut stmt = cold.conn().prepare("PRAGMA integrity_check;").unwrap();
+    let integrity_rows: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(
+        integrity_rows,
+        vec!["ok".to_string()],
+        "CRITICAL: PRAGMA integrity_check failed after multi-process OS chaos: {integrity_rows:?}"
+    );
+
+    // 2. Complete LTX CRC64 chain verification
+    cold.verify_ltx_chain()
+        .expect("LTX chain verification must pass after multi-process OS chaos");
+
+    // 3. Secondary index vs table scan exact count parity (catches ghost index entries!)
+    let actual_ids: BTreeSet<String> = {
+        let mut s = cold.conn().prepare("SELECT id FROM sessions").unwrap();
+        s.query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+    let idx_act: i64 = cold
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM sessions INDEXED BY sessions_last_activity_index",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let idx_usr: i64 = cold
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM sessions INDEXED BY sessions_user_id_index",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(idx_act, actual_ids.len() as i64, "last_activity index count mismatch");
+    assert_eq!(idx_usr, actual_ids.len() as i64, "user_id index count mismatch");
+
+    // 4. Every explicitly flushed durable row MUST survive SIGKILL + concurrent VACUUM!
+    assert!(
+        expected_durable.len() >= 3,
+        "expected >= 3 durable flushed rows from child OS processes, got {}",
+        expected_durable.len()
+    );
+    for sid in &expected_durable {
+        assert!(
+            actual_ids.contains(sid),
+            "DURABLE ROW LOST AFTER MULTI-PROCESS OS CHAOS: {sid}"
+        );
+    }
+
+    eprintln!(
+        "multi-process OS chaos passed: total_rows={} verified_durable={} s3_reqs={} injected_503s={} s3_412s={}",
+        actual_ids.len(),
+        expected_durable.len(),
+        state.req_counter.load(Ordering::Relaxed),
+        state.injected_503s.load(Ordering::Relaxed),
+        state.fences_412.load(Ordering::Relaxed),
+    );
+
+    state.stop.store(true, Ordering::Relaxed);
+    let _ = server_handle.join();
+}
