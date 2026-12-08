@@ -1050,6 +1050,24 @@ impl PendingRemoteRefresh {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RaDir {
+    Forward,
+    Backward,
+}
+
+#[derive(Debug, Clone, Default)]
+struct RaStream {
+    last_start_pgno: u32,
+    last_end_pgno: u32,
+    last_key: Option<Arc<str>>,
+    dir: Option<RaDir>,
+    window: usize,
+    last_lookahead_start: u32,
+    last_lookahead_end: u32,
+    last_used_seq: u64,
+}
+
 struct DbInner {
     s3: Arc<dyn BlockingObjectStore>,
     s3_bucket: String,
@@ -1074,9 +1092,8 @@ struct DbInner {
     last_compacted_txid: u64,
     async_compact: bool,
     readahead_pages: usize,
-    last_ra_end_pgno: u32,
-    last_ra_key: Option<Arc<str>>,
-    ra_window: usize,
+    ra_streams: [RaStream; 4],
+    ra_seq: u64,
     compacting_in_flight: Arc<AtomicBool>,
     flush_gate: Arc<FlushGate>,
     bg_flush_queued: Arc<AtomicBool>,
@@ -1986,12 +2003,14 @@ impl DbInner {
             return PageLookup::Hit(page);
         }
 
-        // Adaptive stride-aware read-ahead:
+        // Adaptive bidirectional multi-stream read-ahead (4 independent cursor streams):
         // - Random point lookups fetch just 1 page (4 KB, zero bandwidth waste!).
-        // - Sequential AND interleaved B-tree index scans (which step across pages of a table/index
-        //   interleaved with secondary indexes in the same chunk) ramp exponentially:
-        //   1 -> 8 -> 32 -> 128 -> effective_max_ra, populating L2 SSD in large coalesced Range GETs
-        //   so subsequent interleaved leaf accesses hit L1/L2 at 0 RTT!
+        // - Forward AND backward (`ORDER BY ... DESC`) scans, multi-cursor `JOIN`s, secondary
+        //   index -> table lookups, and concurrent queries each maintain their own stream slot so
+        //   alternating cursors never reset each other's window: 1 -> 8 -> 32 -> 128 -> max_ra.
+        // - Once confirmed (`target_ra >= 64`), pipelines an asynchronous HTTP/2 lookahead batch
+        //   for the next scan window (including across 16 MB chunk boundaries) while SQLite
+        //   processes the current batch!
         let max_ra = if self.disk_cache.is_some() {
             self.readahead_pages.max(1)
         } else {
@@ -1999,32 +2018,66 @@ impl DbInner {
                 .max(1)
                 .min((self.cache.capacity() / 2).max(1))
         };
-        let same_obj = self
-            .last_ra_key
-            .as_ref()
-            .is_some_and(|k| k.as_ref() == loc.key.as_ref());
-        let continues_scan = self.last_ra_end_pgno > 0
-            && ((pgno > self.last_ra_end_pgno
-                && pgno <= self.last_ra_end_pgno.saturating_add(if same_obj { 1024 } else { 256 }))
-                || (same_obj
-                    && pgno < self.last_ra_end_pgno
-                    && self.last_ra_end_pgno.saturating_sub(pgno) <= 1024));
-        let target_ra = if max_ra <= 1 {
-            1
-        } else if continues_scan {
-            let next_win = match self.ra_window {
-                0 | 1 => 8,
-                w => w.saturating_mul(4),
+
+        let mut matched: Option<(usize, RaDir)> = None;
+        let mut best_seq: u64 = 0;
+        for (idx, s) in self.ra_streams.iter().enumerate() {
+            if s.last_end_pgno == 0 {
+                continue;
+            }
+            let same_obj = s
+                .last_key
+                .as_ref()
+                .is_some_and(|k| k.as_ref() == loc.key.as_ref());
+            let max_jump = if same_obj { 1024 } else { 256 };
+            let dir_opt = if pgno > s.last_end_pgno
+                && pgno <= s.last_end_pgno.saturating_add(max_jump)
+            {
+                Some(RaDir::Forward)
+            } else if pgno < s.last_start_pgno
+                && s.last_start_pgno.saturating_sub(pgno) <= max_jump
+            {
+                Some(RaDir::Backward)
+            } else if same_obj && pgno >= s.last_start_pgno && pgno <= s.last_end_pgno {
+                Some(s.dir.unwrap_or(RaDir::Forward))
+            } else {
+                None
             };
-            self.ra_window = next_win.min(max_ra);
-            self.ra_window
+            if let Some(dir) = dir_opt
+                && (matched.is_none() || s.last_used_seq >= best_seq)
+            {
+                matched = Some((idx, dir));
+                best_seq = s.last_used_seq;
+            }
+        }
+
+        let (slot_idx, scan_dir, target_ra) = if let Some((idx, dir)) = matched {
+            let next_win = if max_ra <= 1 {
+                1
+            } else {
+                match self.ra_streams[idx].window {
+                    0 | 1 => 8,
+                    w => w.saturating_mul(4),
+                }
+                .min(max_ra)
+            };
+            (idx, dir, next_win)
         } else {
-            self.ra_window = 1;
-            1
+            // Pick first empty slot, or evict least-recently-used stream slot.
+            let idx = self
+                .ra_streams
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, s)| if s.last_end_pgno == 0 { 0 } else { s.last_used_seq.max(1) })
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            self.ra_streams[idx] = RaStream::default();
+            (idx, RaDir::Forward, 1)
         };
 
         let mut batch: Vec<(u32, u64)> = Vec::with_capacity(target_ra.min(512));
         batch.push((pgno, loc.start));
+        let mut batch_start = loc.start;
         let mut batch_end = loc.end;
         let slot_len = if loc.encrypted {
             self.page_size + AES_GCM_OVERHEAD
@@ -2034,10 +2087,11 @@ impl DbInner {
         let slot_u64 = slot_len as u64;
 
         if target_ra > 1 {
-            // Coalesce contiguous AND gapped/interleaved pages within the same S3 object up to
-            // `max_span_bytes = target_ra * slot_len`, skipping already-cached pages or small
-            // gaps (up to 64 slots = 256 KB) from interleaved secondary indexes / delta LTXs so
-            // cold B-tree scans issue 2–4 large Range GETs instead of hundreds of 4 KB serial GETs!
+            // Coalesce contiguous AND gapped/interleaved pages within the same S3 object (forward
+            // OR backward!) up to `max_span_bytes = target_ra * slot_len`, skipping already-cached
+            // pages or small gaps (up to 64 slots = 256 KB) from interleaved secondary indexes /
+            // delta LTXs so cold B-tree scans issue a few large Range GETs instead of hundreds of
+            // 4 KB serial GETs!
             let max_span_bytes = (target_ra as u64).saturating_mul(slot_u64);
             let max_gap_bytes = 64u64.saturating_mul(slot_u64);
             let max_scan_steps = target_ra.saturating_mul(2).min(2048);
@@ -2046,9 +2100,15 @@ impl DbInner {
                 if batch.len() >= target_ra {
                     break;
                 }
-                let next_pg = match pgno.checked_add(step as u32) {
-                    Some(p) if p <= self.commit_pages => p,
-                    _ => break,
+                let next_pg = match scan_dir {
+                    RaDir::Forward => match pgno.checked_add(step as u32) {
+                        Some(p) if p <= self.commit_pages => p,
+                        _ => break,
+                    },
+                    RaDir::Backward => match pgno.checked_sub(step as u32) {
+                        Some(p) if p >= 1 => p,
+                        _ => break,
+                    },
                 };
                 if (is_writer && self.dirty_pages.contains_key(next_pg))
                     || self.staged_pages.contains_key(&next_pg)
@@ -2071,13 +2131,27 @@ impl DbInner {
                 if next_loc.end.saturating_sub(next_loc.start) + 1 != slot_u64 {
                     continue;
                 }
-                if next_loc.start <= batch_end {
-                    continue;
-                }
-                let gap_bytes = next_loc.start.saturating_sub(batch_end + 1);
-                let new_span = next_loc.end.saturating_sub(loc.start).saturating_add(1);
-                if gap_bytes > max_gap_bytes || new_span > max_span_bytes {
-                    break;
+                match scan_dir {
+                    RaDir::Forward => {
+                        if next_loc.start <= batch_end {
+                            continue;
+                        }
+                        let gap_bytes = next_loc.start.saturating_sub(batch_end + 1);
+                        let new_span = next_loc.end.saturating_sub(batch_start).saturating_add(1);
+                        if gap_bytes > max_gap_bytes || new_span > max_span_bytes {
+                            break;
+                        }
+                    }
+                    RaDir::Backward => {
+                        if next_loc.end >= batch_start {
+                            continue;
+                        }
+                        let gap_bytes = batch_start.saturating_sub(next_loc.end + 1);
+                        let new_span = batch_end.saturating_sub(next_loc.start).saturating_add(1);
+                        if gap_bytes > max_gap_bytes || new_span > max_span_bytes {
+                            break;
+                        }
+                    }
                 }
                 if let Some(ref l2) = l2_peek
                     && l2.contains(&loc_l2_key, next_loc.start)
@@ -2085,17 +2159,98 @@ impl DbInner {
                     continue;
                 }
                 batch.push((next_pg, next_loc.start));
-                batch_end = next_loc.end;
+                match scan_dir {
+                    RaDir::Forward => batch_end = next_loc.end,
+                    RaDir::Backward => batch_start = next_loc.start,
+                }
             }
         }
-        self.last_ra_end_pgno = batch.last().map(|&(p, _)| p).unwrap_or(pgno);
-        self.last_ra_key = Some(Arc::clone(&loc.key));
+        let min_pg = batch.iter().map(|&(p, _)| p).min().unwrap_or(pgno);
+        let max_pg = batch.iter().map(|&(p, _)| p).max().unwrap_or(pgno);
+        self.ra_seq = self.ra_seq.saturating_add(1);
+        let seq = self.ra_seq;
+        {
+            let stream = &mut self.ra_streams[slot_idx];
+            stream.last_start_pgno = min_pg;
+            stream.last_end_pgno = max_pg;
+            stream.last_key = Some(Arc::clone(&loc.key));
+            stream.dir = Some(scan_dir);
+            stream.window = target_ra;
+            stream.last_used_seq = seq;
+        }
+
+        // Pipelined async HTTP/2 lookahead for confirmed active scans (`target_ra >= 64`):
+        // Prefetches the next contiguous window (including across 16 MB chunk boundaries) into L1
+        // while SQLite processes the current batch, capped at <= 25% of L1 and <= 2 in-flight jobs
+        // per DB so large cold scans saturate R2 bandwidth instead of stalling on serial WAN RTTs.
+        if target_ra >= 64
+            && self.s3.supports_parallel_io()
+            && self.commit_pages > 0
+            && self.bg_warmup_inflight.load(Ordering::Acquire) < 2
+            && self.self_weak.upgrade().is_some()
+        {
+            let la_pages = target_ra.min((self.cache.capacity() / 4).max(1));
+            if la_pages >= 32 {
+                let la_range = match scan_dir {
+                    RaDir::Forward => {
+                        let s = max_pg.saturating_add(1);
+                        if s <= self.commit_pages {
+                            let e = s.saturating_add(la_pages as u32 - 1).min(self.commit_pages);
+                            Some((s, e))
+                        } else {
+                            None
+                        }
+                    }
+                    RaDir::Backward => {
+                        if min_pg > 1 {
+                            let e = min_pg.saturating_sub(1);
+                            let s = e.saturating_sub(la_pages as u32 - 1).max(1);
+                            Some((s, e))
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if let Some((la_start, la_end)) = la_range {
+                    let stream = &mut self.ra_streams[slot_idx];
+                    let already_queued = stream.last_lookahead_end > 0
+                        && la_start >= stream.last_lookahead_start
+                        && la_end <= stream.last_lookahead_end;
+                    if !already_queued {
+                        stream.last_lookahead_start = la_start;
+                        stream.last_lookahead_end = la_end;
+                        let inflight = Arc::clone(&self.bg_warmup_inflight);
+                        inflight.fetch_add(1, Ordering::AcqRel);
+                        enqueue_bg_warmup(BgWarmupJob {
+                            inner_weak: self.self_weak.clone(),
+                            s3: Arc::clone(&self.s3),
+                            s3_bucket: self.s3_bucket.clone(),
+                            disk_cache: self.disk_cache.clone(),
+                            index: self.page_index.clone(),
+                            object_tags: self.object_tags.clone(),
+                            commit_pages: self.commit_pages,
+                            page_size: self.page_size,
+                            expected_txid: self.current_txid,
+                            warm_l1: true,
+                            warm_l2: self.disk_cache.is_some(),
+                            selected_pages: Some((la_start..=la_end).collect()),
+                            is_hotlist: false,
+                            no_evict: false,
+                            encryption_key: self.encryption_key.clone(),
+                            skip_pages: HashSet::new(),
+                            _inflight_guard: BgWarmupDoneGuard(inflight),
+                        });
+                    }
+                }
+            }
+        }
 
         PageLookup::Fetch(Box::new(ColdPageFetchPlan {
             s3: Arc::clone(&self.s3),
             loc,
             loc_l2_key,
             batch,
+            batch_start,
             batch_end,
             slot_len,
             page_size: self.page_size,
@@ -2110,7 +2265,7 @@ impl DbInner {
             PageLookup::Hit(page) => return Ok(page),
             PageLookup::Fetch(plan) => plan,
         };
-        let bytes = match plan.s3.get_range(&plan.loc.key, plan.loc.start, plan.batch_end) {
+        let bytes = match plan.s3.get_range(&plan.loc.key, plan.batch_start, plan.batch_end) {
             Ok(b) => b,
             Err(S3Error::NotFound(_)) => {
                 // Peer container compacted & GC'd this LTX file while we held an older pointer!
@@ -2505,6 +2660,7 @@ struct ColdPageFetchPlan {
     loc: PageLocation,
     loc_l2_key: String,
     batch: Vec<(u32, u64)>,
+    batch_start: u64,
     batch_end: u64,
     slot_len: usize,
     page_size: usize,
@@ -2524,7 +2680,7 @@ fn decode_cold_page_batch(
 ) -> Result<Vec<(u32, u64, Vec<u8>)>, VfsError> {
     let mut out = Vec::with_capacity(plan.batch.len());
     for &(b_pgno, b_start) in &plan.batch {
-        let off = b_start.saturating_sub(plan.loc.start) as usize;
+        let off = b_start.saturating_sub(plan.batch_start) as usize;
         let end_off = (off + plan.slot_len).min(bytes.len());
         let raw_slice = if off < bytes.len() {
             &bytes[off..end_off]
@@ -8119,9 +8275,8 @@ impl S3SqliteDb {
             last_compacted_txid: 0,
             async_compact: opts.async_compact,
             readahead_pages: opts.readahead_pages.max(1),
-            last_ra_end_pgno: 0,
-            last_ra_key: None,
-            ra_window: 1,
+            ra_streams: std::array::from_fn(|_| RaStream::default()),
+            ra_seq: 0,
             compacting_in_flight: Arc::new(AtomicBool::new(false)),
             flush_gate: Arc::new(FlushGate::new()),
             bg_flush_queued: Arc::new(AtomicBool::new(false)),
@@ -9053,7 +9208,7 @@ unsafe extern "C" fn main_read(
             // Drop `state.inner.lock()` across the S3 HTTP Range GET + AES-GCM decryption so
             // cold page faults on large DBs NEVER block concurrent warm readers or writers!
             drop(g);
-            let page = match plan.s3.get_range(&plan.loc.key, plan.loc.start, plan.batch_end) {
+            let page = match plan.s3.get_range(&plan.loc.key, plan.batch_start, plan.batch_end) {
                 Ok(bytes) => {
                     let decoded = match decode_cold_page_batch(&plan, &bytes) {
                         Ok(d) => d,
@@ -10377,9 +10532,8 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         last_compacted_txid: 0,
         async_compact: params.get("async_compact").map(|v| v != "0").unwrap_or(true),
         readahead_pages,
-        last_ra_end_pgno: 0,
-        last_ra_key: None,
-        ra_window: 1,
+        ra_streams: std::array::from_fn(|_| RaStream::default()),
+        ra_seq: 0,
         compacting_in_flight: Arc::new(AtomicBool::new(false)),
         flush_gate: Arc::new(FlushGate::new()),
         bg_flush_queued: Arc::new(AtomicBool::new(false)),
@@ -14366,6 +14520,219 @@ mod tests {
             readers[0].stats().s3.range_requests,
             0,
             "Tenant 1's live hot pages must remain 100% resident in L1 after Tenants 4..6 opened"
+        );
+    }
+
+    #[test]
+    fn cold_backward_order_by_desc_scan_coalesces_without_serial_meltdown() {
+        let store = Arc::new(MemStore::default());
+        let mut w_opts = S3VfsOptions::new("backward-scan");
+        w_opts.sync_mode = SyncMode::Batched;
+        w_opts.flush_interval_ms = 0;
+        let w = S3SqliteDb::open_with_store(store.clone(), w_opts).unwrap();
+        w.conn()
+            .execute_batch("CREATE TABLE events (id INTEGER PRIMARY KEY, body TEXT NOT NULL);")
+            .unwrap();
+        {
+            let tx = w.conn().unchecked_transaction().unwrap();
+            let mut st = tx.prepare("INSERT INTO events VALUES (?1, ?2)").unwrap();
+            let pad = "D".repeat(1500);
+            for i in 1..=2600i64 {
+                st.execute(rusqlite::params![i, format!("{pad}-{i}")]).unwrap();
+            }
+            drop(st);
+            tx.commit().unwrap();
+        }
+        w.flush().unwrap();
+        w.compact_and_gc().unwrap();
+        let total_pages = w.stats().commit_pages;
+        assert!(total_pages >= 1000, "expected >= 1000 pages, got {total_pages}");
+        drop(w);
+
+        // Cold reader: NO background warmup, NO L2 disk — pure demand-path `ORDER BY id DESC`!
+        let mut r_opts = S3VfsOptions::new("backward-scan");
+        r_opts.cache_pages = 2048;
+        r_opts.disk_cache_bytes = 0;
+        r_opts.warmup_mode = WarmupMode::Off;
+        r_opts.readahead_pages = 256;
+        let r = S3SqliteDb::open_with_store(store.clone(), r_opts).unwrap();
+        r.reset_s3_metrics();
+
+        let mut stmt = r
+            .conn()
+            .prepare("SELECT id, LENGTH(body) FROM events ORDER BY id DESC")
+            .unwrap();
+        let rows: Vec<(i64, i64)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(|x| x.unwrap())
+            .collect();
+        assert_eq!(rows.len(), 2600);
+        assert_eq!(rows[0].0, 2600);
+        assert_eq!(rows[2599].0, 1);
+
+        let range_gets = r.stats().s3.range_requests;
+        assert!(
+            range_gets <= 16,
+            "cold ORDER BY id DESC over {total_pages} pages must coalesce backward into <= 16 Range GETs (not ~{total_pages} serial GETs!), used {range_gets}"
+        );
+    }
+
+    #[test]
+    fn cold_multi_cursor_join_keeps_independent_readahead_streams_ramped() {
+        let store = Arc::new(MemStore::default());
+        let mut w_opts = S3VfsOptions::new("multi-cursor-join");
+        w_opts.sync_mode = SyncMode::Batched;
+        w_opts.flush_interval_ms = 0;
+        let w = S3SqliteDb::open_with_store(store.clone(), w_opts).unwrap();
+        w.conn()
+            .execute_batch(
+                "CREATE TABLE left_t (id INTEGER PRIMARY KEY, val TEXT NOT NULL);
+                 CREATE TABLE right_t (id INTEGER PRIMARY KEY, val TEXT NOT NULL);",
+            )
+            .unwrap();
+        {
+            let tx = w.conn().unchecked_transaction().unwrap();
+            let mut st_l = tx.prepare("INSERT INTO left_t VALUES (?1, ?2)").unwrap();
+            let mut st_r = tx.prepare("INSERT INTO right_t VALUES (?1, ?2)").unwrap();
+            let pad = "M".repeat(1500);
+            for i in 1..=2000i64 {
+                st_l.execute(rusqlite::params![i, format!("L-{pad}-{i}")]).unwrap();
+            }
+            for i in 1..=2000i64 {
+                st_r.execute(rusqlite::params![i, format!("R-{pad}-{i}")]).unwrap();
+            }
+            drop(st_l);
+            drop(st_r);
+            tx.commit().unwrap();
+        }
+        w.flush().unwrap();
+        w.compact_and_gc().unwrap();
+        let total_pages = w.stats().commit_pages;
+        assert!(total_pages >= 1500, "expected >= 1500 pages, got {total_pages}");
+        drop(w);
+
+        // Cold reader: NO warmup, NO L2 disk — run a merge/nested JOIN touching BOTH tables
+        // simultaneously (separated by ~800+ pages!) so two cursors alternate every row!
+        let mut r_opts = S3VfsOptions::new("multi-cursor-join");
+        r_opts.cache_pages = 4096;
+        r_opts.disk_cache_bytes = 0;
+        r_opts.warmup_mode = WarmupMode::Off;
+        r_opts.readahead_pages = 256;
+        let r = S3SqliteDb::open_with_store(store.clone(), r_opts).unwrap();
+        r.reset_s3_metrics();
+
+        let (matched_rows, total_len): (i64, i64) = r
+            .conn()
+            .query_row(
+                "SELECT COUNT(*), SUM(LENGTH(l.val) + LENGTH(r.val))
+                 FROM left_t l
+                 JOIN right_t r ON r.id = l.id",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(matched_rows, 2000);
+        assert!(total_len > 6_000_000);
+
+        let range_gets = r.stats().s3.range_requests;
+        assert!(
+            range_gets <= 32,
+            "cold multi-cursor JOIN over {total_pages} pages must keep independent streams ramped (<= 32 Range GETs), used {range_gets}"
+        );
+    }
+
+    #[test]
+    fn cold_large_scan_pipelines_async_lookahead_on_parallel_store() {
+        struct ParallelMemStore {
+            inner: Arc<MemStore>,
+        }
+        impl BlockingObjectStore for ParallelMemStore {
+            fn supports_parallel_io(&self) -> bool {
+                true
+            }
+            fn ensure_bucket(&self) -> Result<(), S3Error> {
+                self.inner.ensure_bucket()
+            }
+            fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
+                self.inner.get_object(key)
+            }
+            fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Bytes, S3Error> {
+                self.inner.get_range(key, start, end_inclusive)
+            }
+            fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+                self.inner.put_object(key, body)
+            }
+            fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+                self.inner.put_if_none_match(key, body)
+            }
+            fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error> {
+                self.inner.put_if_match(key, body, etag)
+            }
+            fn delete_object(&self, key: &str) -> Result<(), S3Error> {
+                self.inner.delete_object(key)
+            }
+            fn list_prefix(&self, prefix: &str) -> Result<Vec<ListedObject>, S3Error> {
+                self.inner.list_prefix(prefix)
+            }
+            fn metrics_snapshot(&self) -> S3MetricsSnapshot {
+                self.inner.metrics_snapshot()
+            }
+            fn reset_metrics(&self) {
+                self.inner.reset_metrics()
+            }
+        }
+
+        let inner = Arc::new(MemStore::default());
+        let store: Arc<dyn BlockingObjectStore> = Arc::new(ParallelMemStore {
+            inner: inner.clone(),
+        });
+        let mut w_opts = S3VfsOptions::new("pipelined-scan");
+        w_opts.sync_mode = SyncMode::Batched;
+        w_opts.flush_interval_ms = 0;
+        let w = S3SqliteDb::open_with_store(store.clone(), w_opts).unwrap();
+        w.conn()
+            .execute_batch("CREATE TABLE logs (id INTEGER PRIMARY KEY, msg TEXT NOT NULL);")
+            .unwrap();
+        {
+            let tx = w.conn().unchecked_transaction().unwrap();
+            let mut st = tx.prepare("INSERT INTO logs VALUES (?1, ?2)").unwrap();
+            let pad = "P".repeat(1500);
+            for i in 1..=2600i64 {
+                st.execute(rusqlite::params![i, format!("{pad}-{i}")]).unwrap();
+            }
+            drop(st);
+            tx.commit().unwrap();
+        }
+        w.flush().unwrap();
+        w.compact_and_gc().unwrap();
+        drop(w);
+
+        let mut r_opts = S3VfsOptions::new("pipelined-scan");
+        r_opts.cache_pages = 2048;
+        r_opts.disk_cache_bytes = 0;
+        r_opts.warmup_mode = WarmupMode::Off;
+        r_opts.readahead_pages = 256;
+        let r = S3SqliteDb::open_with_store(store.clone(), r_opts).unwrap();
+        r.reset_s3_metrics();
+
+        let (cnt, sum_len): (i64, i64) = r
+            .conn()
+            .query_row("SELECT COUNT(*), SUM(LENGTH(msg)) FROM logs", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(cnt, 2600);
+        assert!(sum_len > 3_900_000);
+        // Wait briefly for any in-flight lookahead job to finish cleanly before dropping.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while r.stats().warmup_in_progress && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            r.stats().s3.range_requests <= 20,
+            "pipelined cold scan should complete in <= 20 Range GETs, used {}",
+            r.stats().s3.range_requests
         );
     }
 }

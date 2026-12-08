@@ -17,8 +17,8 @@ import { createHighlighter } from 'shiki';
 const here = dirname(fileURLToPath(import.meta.url));
 
 const SITE = 'https://litebucket.dev';
-const VERSION = '0.4.1'; // laravel-litebucket
-const CLI_VERSION = '0.2.1'; // litebucket
+const VERSION = '0.4.2'; // laravel-litebucket
+const CLI_VERSION = '0.2.2'; // litebucket
 const GEM_VERSION = '0.2.16'; // litebucket RubyGem
 const LINKS = {
   demo: 'https://demo.litebucket.dev',
@@ -374,7 +374,7 @@ section('how-it-works', 'How it works', 'How it works', 'SQLite, with the bucket
 ${DIAGRAM}
 
 ${h3('reads', 'Reads: RAM-first L1, 1-RTT boots &amp; manifest hotlist warmup')}
-<p>Opening a database doesn't block on downloading it. LiteBucket multiplexes Wave 1 over a shared <strong>HTTP/2</strong> connection (with cold-open singleflight so concurrent pool opens share one boot), fetches only the 4 KB pages SQLite actually touches, and coalesces sequential and gapped index runs. Small compacted databases (&le; 64 KB) carry an encrypted inline chunk inside <code>manifest.json</code> so cold opens warm L1 in <strong>1 single RTT (~70–90 ms WAN)</strong> with zero Range GETs; multi-GB databases stay queryable after two round trips.</p>
+<p>Opening a database doesn't block on downloading it. LiteBucket multiplexes Wave 1 over a shared <strong>HTTP/2</strong> connection (with cold-open singleflight so concurrent pool opens share one boot), fetches only the 4 KB pages SQLite actually touches, and uses a 4-stream bidirectional (forward &amp; <code>ORDER BY ... DESC</code>) coalesced readahead engine with pipelined HTTP/2 lookahead for large scans and <code>JOIN</code>s. Small compacted databases (&le; 64 KB) carry an encrypted inline chunk inside <code>manifest.json</code> so cold opens warm L1 in <strong>1 single RTT (~70–90 ms WAN)</strong> with zero Range GETs; multi-GB databases stay queryable after two round trips.</p>
 <ul>
   <li><strong>L1 (shared RAM, default 64 MB):</strong> a process-wide bounded LRU of 4 KB pages (<code>LITEBUCKET_RAM_CACHE_MB</code>) shared across all open databases and tenants with zero-allocation warm reads (~1 &mu;s p50).</li>
   <li><strong><code>WarmupMode::Auto</code> + manifest <code>hot_page_ranges</code>:</strong> uses only <em>free</em> L1 headroom so opening a new tenant or DB never evicts live hot pages belonging to other active DBs. When a DB fits inside free L1, LiteBucket streams it straight into L1 over up to 8 parallel HTTP/2 Range GETs (~0.5 s for ~100 MB on Laravel Cloud). When a large DB (1 GB – 50 GB+) exceeds free L1, LiteBucket selectively warms <em>only</em> its priority-ordered working set + B-tree interior pages from <code>manifest.json</code>.</li>
