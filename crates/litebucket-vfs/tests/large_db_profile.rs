@@ -379,6 +379,7 @@ fn profile_large_realistic_ci_database_end_to_end() {
     opts.cache_pages = 2048; // 8 MB L1 RAM cap
     opts.encryption_key = Some(enc_key.clone());
     opts.dirty_spill_pages = 256; // 1 MB spill threshold to exercise spill-to-/tmp cleanly!
+    opts.warmup_mode = litebucket_vfs::WarmupMode::Off; // Measure pure demand-paged cold point-lookup bandwidth deterministically.
     let db = S3SqliteDb::open_with_store(
         Arc::clone(&store) as Arc<dyn BlockingObjectStore>,
         opts.clone(),
@@ -718,6 +719,7 @@ fn profile_nine_gigabyte_576_chunk_scale_proof() {
             page_count: chunk_pages,
             data_offset: c0_hdr.data_start_offset(),
             encrypted: false,
+            checksum: None,
         })
         .collect();
     let manifest = SnapshotManifest {
@@ -730,6 +732,8 @@ fn profile_nine_gigabyte_576_chunk_scale_proof() {
         chunks,
         inline_chunk_b64: None,
         hot_page_ranges: Vec::new(),
+        db_checksum: None,
+        boot_pack_key: None,
     };
     let manifest_json = serde_json::to_vec(&manifest).unwrap();
     let manifest_kb = manifest_json.len() as f64 / 1024.0;

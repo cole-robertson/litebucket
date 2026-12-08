@@ -319,12 +319,33 @@ impl LruPageCache {
         true
     }
 
+    fn prune_stale_queues_if_bloated(&mut self) {
+        let threshold = self.pages.len().max(64).saturating_mul(3);
+        if self.small.len() > threshold {
+            let pages = &self.pages;
+            self.small.retain(|(pg, seq)| {
+                pages
+                    .get(pg)
+                    .is_some_and(|e| e.queue == QueueKind::Small && e.seq == *seq)
+            });
+        }
+        if self.main.len() > threshold {
+            let pages = &self.pages;
+            self.main.retain(|(pg, seq)| {
+                pages
+                    .get(pg)
+                    .is_some_and(|e| e.queue == QueueKind::Main && e.seq == *seq)
+            });
+        }
+    }
+
     pub fn invalidate(&mut self, pgno: u32) {
         if let Some(old) = self.pages.remove(&pgno) {
             match old.queue {
                 QueueKind::Small => self.small_len = self.small_len.saturating_sub(1),
                 QueueKind::Main => self.main_len = self.main_len.saturating_sub(1),
             }
+            self.prune_stale_queues_if_bloated();
         }
     }
 
@@ -344,6 +365,9 @@ impl LruPageCache {
         });
         self.small_len = self.small_len.saturating_sub(s_dec);
         self.main_len = self.main_len.saturating_sub(m_dec);
+        if s_dec > 0 || m_dec > 0 {
+            self.prune_stale_queues_if_bloated();
+        }
     }
 
     pub fn clear(&mut self) {
@@ -871,7 +895,9 @@ impl SharedRamCacheHandle {
 
     pub fn invalidate(&mut self, pgno: u32) {
         let mut g = self.pool.inner.write();
-        g.remove_live((self.db_id, pgno));
+        if g.remove_live((self.db_id, pgno)).is_some() {
+            g.prune_stale_queues_if_bloated();
+        }
     }
 
     pub fn invalidate_above(&mut self, max_pgno: u32) {

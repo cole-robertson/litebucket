@@ -25,6 +25,10 @@ pub use ops::{
     resolve_txid_at_timestamp, resolve_txid_at_timestamp_with_store, restore_in_place_with_store,
     shred_prefix_with_store,
 };
+pub use ltx::{
+    BOOT_PACK_MAX_COMPRESSED_BYTES, BOOT_PACK_MAX_PAGES, compute_db_checksum, decode_boot_pack,
+    encode_boot_pack, page_checksum,
+};
 pub use page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, SnapshotChunk};
 pub use vfs::{
     CompactGcReport, DEFAULT_HOTLIST_MAX_PAGES, DefaultVfsDefaults, MAX_HOT_PAGE_RANGES,
@@ -32,15 +36,17 @@ pub use vfs::{
     S3SqliteDb, S3VfsOptions, SnapshotManifest,
     SyncMode, VFS_NAME, VfsError, VfsMutantHooks, VfsStats, WarmupMode,
     all_open_dbs_prometheus_metrics, all_open_dbs_stats, alloc_raw_vfs, begin_shutdown_drain,
-    catch_up_prefix, catch_up_to_txid, current_write_owner_addr, current_write_owner_addr_or_probe,
-    current_write_owner_addr_or_probe_with_store, default_vfs_defaults, effective_txid_for_prefix,
-    flush_all_open_dbs, flush_prefix, flush_staged_dbs, flush_staged_prefix_or_all,
-    invalidate_cached_write_owner, invalidate_prefetched_prefix, is_draining, last_vfs_error,
-    pull_sqlite_file, pull_sqlite_file_with_store, pull_sqlite_file_with_store_opts,
-    push_sqlite_file, push_sqlite_file_with_store, push_sqlite_file_with_store_opts,
-    register_default_vfs, register_default_vfs_with_defaults, register_uri_vfs,
-    register_uri_vfs_with_defaults, resolve_and_validate_peer_url, s3_prefix_exists_and_prefetch,
-    set_draining, try_flush_all_open_dbs, validate_http_origin_no_ssrf, validate_peer_url,
+    bookmark_prefix_hash, catch_up_prefix, catch_up_to_bookmark, catch_up_to_txid,
+    current_write_owner_addr, current_write_owner_addr_or_probe,
+    current_write_owner_addr_or_probe_with_store, decode_bookmark, default_vfs_defaults,
+    effective_txid_for_prefix, encode_bookmark, flush_all_open_dbs, flush_prefix,
+    flush_staged_dbs, flush_staged_prefix_or_all, invalidate_cached_write_owner,
+    invalidate_prefetched_prefix, is_draining, last_vfs_error, pull_sqlite_file,
+    pull_sqlite_file_with_store, pull_sqlite_file_with_store_opts, push_sqlite_file,
+    push_sqlite_file_with_store, push_sqlite_file_with_store_opts, register_default_vfs,
+    register_default_vfs_with_defaults, register_uri_vfs, register_uri_vfs_with_defaults,
+    resolve_and_validate_peer_url, s3_prefix_exists_and_prefetch, set_draining,
+    try_flush_all_open_dbs, validate_http_origin_no_ssrf, validate_peer_url,
 };
 pub use wal_replicator::{
     ReplicateDbTarget, ReplicatePoolConfig, ReplicatePoolSnapshot, VolumeLock, WalReplicator,

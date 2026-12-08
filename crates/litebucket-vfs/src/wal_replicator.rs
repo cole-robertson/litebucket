@@ -31,8 +31,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::crypto::{EncryptionKey, sanitize_tenant_id};
 use crate::ltx::{
-    LTX_FLAG_INCREMENTAL, LTX_FLAG_SNAPSHOT, LtxHeader, encode_chunk_commit_ltx,
-    encode_ltx_entries_with_key,
+    LTX_FLAG_INCREMENTAL, LTX_FLAG_SNAPSHOT, LTX_HEADER_SIZE, LtxHeader, encode_chunk_commit_ltx,
+    encode_ltx_entries_with_key, page_checksum,
 };
 use crate::ops::discover_remote_head_with_store;
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, SnapshotChunk};
@@ -312,6 +312,19 @@ fn map_put_err(err: S3Error) -> VfsError {
     }
 }
 
+#[derive(Debug, Clone)]
+struct PendingAmbiguousPut {
+    txid: u64,
+    expected_crc: u64,
+    commit_pages: u32,
+    next_wal_header: Option<WalHeader>,
+    next_synced_wal_frames: usize,
+    next_running_wal_cksum: (u32, u32),
+    next_main_stamp: Option<(u64, u64)>,
+    next_cc: Option<u32>,
+    is_full_sync: bool,
+}
+
 /// Hardened incremental SQLite WAL-frame replicator shipping native LiteBucket `LTX1` frames to S3/R2.
 pub struct WalReplicator {
     store: Arc<dyn BlockingObjectStore>,
@@ -324,13 +337,21 @@ pub struct WalReplicator {
     last_wal_header: Option<WalHeader>,
     synced_wal_frames: usize,
     running_wal_cksum: (u32, u32),
-    /// True only after a mathematically verified `PRAGMA wal_checkpoint(TRUNCATE)` where
-    /// `busy == 0 && log_frames == synced_wal_frames`, allowing the next fresh WAL salt to
-    /// stream incrementally from frame 0 with ZERO full-DB re-upload!
+    /// True only after a mathematically verified `PRAGMA wal_checkpoint(RESTART)` (or clean
+    /// empty-WAL bootstrap) where `busy == 0 && log_frames == synced_wal_frames`, allowing the
+    /// next fresh WAL salt to stream incrementally from frame 0 with ZERO full-DB re-upload!
     cleanly_truncated: bool,
+    /// When `cleanly_truncated` came from a lossless `PRAGMA wal_checkpoint(RESTART)`, stores
+    /// `(salt1, salt2, checkpoint_seq)` of the restarted WAL so idle ticks return `noop` and
+    /// Fast Path B proves ZERO external checkpoints intervened before the next WAL salt!
+    restarted_wal: Option<(u32, u32, u32)>,
     last_main_mtime_and_len: Option<(u64, u64)>,
     /// SQLite Page 1 File Change Counter (bytes 24..28) from our last durably synced state.
     last_synced_change_counter: Option<u32>,
+    /// Tracks an in-doubt `(txid, payload_crc64)` when a PUT fails with a transient 503/network
+    /// error so the next `sync_once()` distinguishes our own landed PUT from a competing writer's
+    /// 412 fence!
+    pending_ambiguous_put: Option<PendingAmbiguousPut>,
     txids_since_compact: u64,
     /// Persistent read-only SQLite connection holding an open read-mark (`BEGIN DEFERRED; SELECT 1`)
     /// so SQLite's auto-checkpoint cannot wrap/overwrite unsynced WAL frames between sync ticks.
@@ -384,8 +405,10 @@ impl WalReplicator {
             synced_wal_frames: 0,
             running_wal_cksum: (0, 0),
             cleanly_truncated: false,
+            restarted_wal: None,
             last_main_mtime_and_len: None,
             last_synced_change_counter: None,
+            pending_ambiguous_put: None,
             txids_since_compact: 0,
             read_mark_conn: None,
             read_mark_active: false,
@@ -484,22 +507,38 @@ impl WalReplicator {
             return false;
         };
         let expected_salt = (last_hdr.salt1, last_hdr.salt2);
-        // If new unsynced frames already arrived in `-wal` during our HTTP PUT, defer
-        // checkpointing until the next tick uploads them so TRUNCATE stays 100% lossless!
+        let expected_ckpt_seq = last_hdr.checkpoint_seq;
+        // Already cleanly restarted this exact WAL salt — don't loop checkpoints while idle.
+        if self.restarted_wal == Some((expected_salt.0, expected_salt.1, expected_ckpt_seq)) {
+            return false;
+        }
+        // If new unsynced frames in the CURRENT salt already arrived in `-wal` during our HTTP PUT,
+        // defer checkpointing until the next tick uploads them so RESTART stays 100% lossless!
+        // Note: after a previous `RESTART`, `-wal` retains its pre-allocated length with old-salt
+        // tail frames, so inspect the 24-byte frame header at `synced_bytes` rather than `wal_len`!
         let wal_path = wal_path_for(&self.db_path);
         if let Some((cur_hdr, wal_len)) = read_wal_header_and_len(&wal_path) {
+            if cur_hdr.salt1 != expected_salt.0 || cur_hdr.salt2 != expected_salt.1 {
+                return false;
+            }
             let frame_size = (WAL_FRAME_HEADER_SIZE + cur_hdr.page_size) as u64;
             let synced_bytes = (WAL_HEADER_SIZE as u64)
                 + (self.synced_wal_frames as u64).saturating_mul(frame_size);
-            if cur_hdr.salt1 != expected_salt.0
-                || cur_hdr.salt2 != expected_salt.1
-                || wal_len >= synced_bytes + frame_size
+            if wal_len >= synced_bytes + frame_size
+                && let Ok(mut f) = File::open(&wal_path)
+                && f.seek(SeekFrom::Start(synced_bytes)).is_ok()
             {
-                return false;
+                let mut fh = [0u8; WAL_FRAME_HEADER_SIZE];
+                if f.read_exact(&mut fh).is_ok() {
+                    let f_salt1 = u32::from_be_bytes([fh[8], fh[9], fh[10], fh[11]]);
+                    let f_salt2 = u32::from_be_bytes([fh[12], fh[13], fh[14], fh[15]]);
+                    if f_salt1 == expected_salt.0 && f_salt2 == expected_salt.1 {
+                        return false;
+                    }
+                }
             }
         }
         let synced_before = self.synced_wal_frames as i64;
-        let expected_cc = self.last_synced_change_counter;
         self.release_read_mark();
 
         // Check immediately before checkpoint whether an external autocheckpoint rotated or
@@ -509,10 +548,12 @@ impl WalReplicator {
             None => false,
         };
 
-        // Run `PRAGMA wal_checkpoint(RESTART)` FIRST to get the true WAL frame count (`mxFrame`)
-        // from SQLite BEFORE truncating (since `wal_checkpoint(TRUNCATE)` resets `mxFrame = 0`
-        // and returns `(0, 0, 0)` on success!), then verify salt identity & `TRUNCATE` to 0 bytes,
-        // and finally verify the main DB's Page 1 File Change Counter matches our synced state!
+        // Run a SINGLE atomic `PRAGMA wal_checkpoint(RESTART)` (never a second `TRUNCATE`!) so
+        // no concurrent writer can slip a frame that doesn't touch Page 1 between two pragmas.
+        // `RESTART` returns the exact `mxFrame` (`restart.1`) and `checkpointed` (`restart.2`):
+        // when `restart == (0, synced_before, synced_before)` and salt is unchanged, SQLite
+        // guarantees ZERO unsynced frames were checkpointed and the next write will start at
+        // frame 1 with an incremented `salt1` and `checkpoint_seq`!
         let ckpt_outcome: Option<(bool, bool)> = open_local_sqlite(&self.db_path).ok().and_then(|conn| {
             let _ = conn.busy_timeout(std::time::Duration::from_millis(50));
             let restart: (i64, i64, i64) = conn
@@ -524,56 +565,38 @@ impl WalReplicator {
                 return None;
             }
             let salt_after_restart_ok = match read_wal_header_and_len(&wal_path) {
-                Some((h, _)) => h.salt1 == expected_salt.0 && h.salt2 == expected_salt.1,
+                Some((h, _)) => {
+                    h.salt1 == expected_salt.0
+                        && h.salt2 == expected_salt.1
+                        && h.checkpoint_seq == expected_ckpt_seq
+                }
                 None => false,
             };
             let restart_exact = synced_before > 0
                 && restart.1 == synced_before
                 && restart.2 == synced_before;
-            let trunc: (i64, i64, i64) = conn
-                .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
-                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
-                })
-                .ok()?;
-            if trunc.0 != 0 || trunc.1 != trunc.2 {
-                return None;
-            }
-            // If a concurrent writer slipped in between RESTART and TRUNCATE, either `trunc.1 > 0`
-            // (if non-zero) or the main DB File Change Counter changed!
-            let cc_ok = match (expected_cc, read_main_db_change_counter(&self.db_path)) {
-                (Some(exp), Some(actual)) => exp == actual,
-                _ => false,
-            };
-            let post_wal_empty = match read_wal_header_and_len(&wal_path) {
-                None => true,
-                Some((_, len)) => len == 0,
-            };
-            let lossless = pre_ckpt_salt_ok
-                && salt_after_restart_ok
-                && restart_exact
-                && trunc == (0, 0, 0)
-                && post_wal_empty
-                && cc_ok;
+            let lossless = pre_ckpt_salt_ok && salt_after_restart_ok && restart_exact;
             Some((true, lossless))
         });
 
         match ckpt_outcome {
             Some((true, lossless)) => {
-                // WAL has been checkpointed and truncated to 0 bytes!
-                self.last_wal_header = None;
-                self.synced_wal_frames = 0;
-                self.running_wal_cksum = (0, 0);
                 self.checkpoint_count += 1;
-                // Only mark `cleanly_truncated = true` and trust `last_main_mtime_and_len` when
-                // SQLite confirms NO concurrent frame or external checkpoint slipped in!
-                // If `!lossless`, clear `last_main_mtime_and_len` so callers immediately upload
-                // the checkpointed state instead of returning a false `noop`.
-                self.cleanly_truncated = lossless;
-                self.last_main_mtime_and_len = if lossless {
-                    file_stamp(&self.db_path)
+                if lossless {
+                    // Keep `last_wal_header` / `synced_wal_frames` for the restarted salt so
+                    // idle ticks see `same_salt` + `noop` instead of re-shipping old frames;
+                    // the next write will increment `salt1` and hit Fast Path B cleanly!
+                    self.cleanly_truncated = true;
+                    self.restarted_wal = Some((expected_salt.0, expected_salt.1, expected_ckpt_seq));
+                    self.last_main_mtime_and_len = file_stamp(&self.db_path);
                 } else {
-                    None
-                };
+                    self.last_wal_header = None;
+                    self.synced_wal_frames = 0;
+                    self.running_wal_cksum = (0, 0);
+                    self.cleanly_truncated = false;
+                    self.restarted_wal = None;
+                    self.last_main_mtime_and_len = None;
+                }
                 true
             }
             _ => {
@@ -627,6 +650,40 @@ impl WalReplicator {
         }
 
         let wal_path = wal_path_for(&self.db_path);
+
+        // Resolve any prior ambiguous 503/network PUT BEFORE uploading a new txid so we never
+        // falsely self-fence with 412 when our own previous PUT actually persisted on S3!
+        if let Some(ambig) = self.pending_ambiguous_put.clone() {
+            let key = format!("{}ltx/{:016x}.ltx", prefix_slash(&self.prefix), ambig.txid);
+            match self.store.get_range(&key, 0, (LTX_HEADER_SIZE - 1) as u64) {
+                Ok(bytes) => {
+                    let hdr = LtxHeader::decode(&bytes)?;
+                    self.pending_ambiguous_put = None;
+                    if hdr.payload_crc64 == ambig.expected_crc {
+                        self.current_txid = ambig.txid;
+                        self.last_commit_pages = ambig.commit_pages;
+                        self.last_wal_header = ambig.next_wal_header;
+                        self.synced_wal_frames = ambig.next_synced_wal_frames;
+                        self.running_wal_cksum = ambig.next_running_wal_cksum;
+                        self.last_main_mtime_and_len = ambig.next_main_stamp;
+                        self.last_synced_change_counter = ambig.next_cc;
+                        self.txids_since_compact += 1;
+                        if ambig.is_full_sync {
+                            self.full_sync_count += 1;
+                        }
+                        if self.last_wal_header.is_some() {
+                            self.pin_or_advance_read_mark();
+                        }
+                    } else {
+                        return Err(VfsError::Fenced);
+                    }
+                }
+                Err(S3Error::NotFound(_)) => {
+                    self.pending_ambiguous_put = None;
+                }
+                Err(e) => return Err(VfsError::S3(e)),
+            }
+        }
 
         // Discover existing remote head in O(1) S3 calls if we haven't bootstrapped yet (NEVER
         // swallow S3 errors here or a transient network blip could attempt to bootstrap at txid=1!)
@@ -718,6 +775,15 @@ impl WalReplicator {
                     read_wal_tail_frames(&wal_path, &hdr, self.synced_wal_frames, self.running_wal_cksum)
                 {
                     if new_frames.is_empty() {
+                        let checkpointed = self.maybe_controlled_checkpoint();
+                        if checkpointed && !self.cleanly_truncated {
+                            return self.upload_full_frame_inner(
+                                self.current_txid + 1,
+                                None,
+                                "wal_reset_sync",
+                                false,
+                            );
+                        }
                         return Ok(WalSyncReport {
                             prefix: self.prefix.clone(),
                             mode: "noop".into(),
@@ -726,7 +792,7 @@ impl WalReplicator {
                             commit_pages: self.last_commit_pages,
                             bytes_uploaded: 0,
                             wal_frames_synced: self.synced_wal_frames,
-                            checkpointed: false,
+                            checkpointed,
                             compacted: false,
                         });
                     }
@@ -735,14 +801,20 @@ impl WalReplicator {
             }
 
             // Fast path B: First write into a brand-new WAL right after a mathematically
-            // verified clean bootstrap or `PRAGMA wal_checkpoint(TRUNCATE)` where the main DB
+            // verified clean bootstrap or `PRAGMA wal_checkpoint(RESTART)` where the main DB
             // file has NOT changed -> stream incrementally from frame 0 with ZERO full-DB re-upload!
+            let ckpt_seq_ok = match self.restarted_wal {
+                Some((_, _, prev_seq)) => hdr.checkpoint_seq == prev_seq.wrapping_add(1),
+                None => true,
+            };
             if self.cleanly_truncated
+                && ckpt_seq_ok
                 && file_stamp(&self.db_path) == self.last_main_mtime_and_len
                 && let Some((new_frames, new_cksum)) =
                     read_wal_tail_frames(&wal_path, &hdr, 0, (hdr.cksum1, hdr.cksum2))
             {
                 self.cleanly_truncated = false;
+                self.restarted_wal = None;
                 self.last_wal_header = Some(hdr.clone());
                 self.synced_wal_frames = 0;
                 self.running_wal_cksum = (hdr.cksum1, hdr.cksum2);
@@ -766,6 +838,7 @@ impl WalReplicator {
             // Uncontrolled WAL salt rotation (e.g., external checkpoint or first run resuming
             // an existing S3 prefix): safely upload monotonic full state at current_txid + 1.
             self.cleanly_truncated = false;
+            self.restarted_wal = None;
             let wal_bytes = std::fs::read(&wal_path).ok();
             let parsed_wal = wal_bytes.as_deref().and_then(parse_committed_wal);
             let next_txid = self.current_txid + 1;
@@ -794,6 +867,7 @@ impl WalReplicator {
             });
         }
         self.cleanly_truncated = false;
+        self.restarted_wal = None;
         self.warn_if_not_wal_mode();
         let next_txid = self.current_txid + 1;
         self.upload_full_frame(next_txid, None, "wal_reset_sync")
@@ -822,6 +896,7 @@ impl WalReplicator {
         let entries: Vec<(u32, Vec<u8>)> = dirty.into_iter().collect();
         let next_txid = self.current_txid + 1;
         let now_ms = Utc::now().timestamp_millis();
+        let pre_upload_stamp = file_stamp(&self.db_path);
         let ltx_bytes = encode_ltx_entries_with_key(
             LTX_FLAG_INCREMENTAL,
             hdr.page_size as u32,
@@ -832,17 +907,31 @@ impl WalReplicator {
             &entries,
             self.encryption_key.as_ref(),
         )?;
+        let expected_crc = LtxHeader::decode(&ltx_bytes)?.payload_crc64;
         let key = format!("{}ltx/{:016x}.ltx", prefix_slash(&self.prefix), next_txid);
         let bytes_uploaded = ltx_bytes.len();
-        self.store
-            .put_if_none_match(&key, ltx_bytes)
-            .map_err(map_put_err)?;
+        if let Err(e) = self.store.put_if_none_match(&key, ltx_bytes) {
+            if !matches!(e, S3Error::PreconditionFailed(_)) {
+                self.pending_ambiguous_put = Some(PendingAmbiguousPut {
+                    txid: next_txid,
+                    expected_crc,
+                    commit_pages,
+                    next_wal_header: self.last_wal_header.clone(),
+                    next_synced_wal_frames: self.synced_wal_frames + new_frames.len(),
+                    next_running_wal_cksum: new_cksum,
+                    next_main_stamp: pre_upload_stamp,
+                    next_cc: latest_cc,
+                    is_full_sync: false,
+                });
+            }
+            return Err(map_put_err(e));
+        }
 
         self.current_txid = next_txid;
         self.last_commit_pages = commit_pages;
         self.synced_wal_frames += new_frames.len();
         self.running_wal_cksum = new_cksum;
-        self.last_main_mtime_and_len = file_stamp(&self.db_path);
+        self.last_main_mtime_and_len = pre_upload_stamp;
         self.last_synced_change_counter = latest_cc;
         self.txids_since_compact += 1;
 
@@ -893,6 +982,7 @@ impl WalReplicator {
         // For initial txid=1 without an active WAL overlay, reuse our streaming chunked pusher
         // (supports multi-GB files with 4-worker parallel upload!).
         if target_txid == 1 && parsed_wal.map(|(_, f, _)| f.is_empty()).unwrap_or(true) {
+            let pre_upload_stamp = file_stamp(&self.db_path);
             let rep = push_sqlite_file_with_store_opts(
                 Arc::clone(&self.store),
                 &self.prefix,
@@ -905,12 +995,15 @@ impl WalReplicator {
             self.last_wal_header = parsed_wal.map(|(h, _, _)| h.clone());
             self.synced_wal_frames = parsed_wal.map(|(_, f, _)| f.len()).unwrap_or(0);
             self.running_wal_cksum = parsed_wal.map(|(_, _, c)| *c).unwrap_or((0, 0));
-            self.last_main_mtime_and_len = file_stamp(&self.db_path);
+            self.last_main_mtime_and_len = pre_upload_stamp;
             self.last_synced_change_counter = read_main_db_change_counter(&self.db_path);
             let wal_empty_after_push = std::fs::metadata(wal_path_for(&self.db_path))
                 .map(|m| m.len() == 0)
                 .unwrap_or(true);
-            self.cleanly_truncated = self.last_wal_header.is_none() && wal_empty_after_push;
+            self.cleanly_truncated = self.last_wal_header.is_none()
+                && wal_empty_after_push
+                && file_stamp(&self.db_path) == pre_upload_stamp;
+            self.restarted_wal = None;
             self.full_sync_count += 1;
             if self.last_wal_header.is_some() {
                 self.pin_or_advance_read_mark();
@@ -1033,8 +1126,10 @@ impl WalReplicator {
             Ok(entries)
         };
 
+        let pre_upload_stamp = file_stamp(&self.db_path);
         let bytes_uploaded = if commit_pages <= chunk_pages {
             let entries = read_page_range(&mut f, 1, commit_pages)?;
+            let pre_upload_stamp = file_stamp(&self.db_path).or(pre_upload_stamp);
             drop(_read_guard);
             let ltx_bytes = encode_ltx_entries_with_key(
                 LTX_FLAG_INCREMENTAL,
@@ -1046,11 +1141,25 @@ impl WalReplicator {
                 &entries,
                 self.encryption_key.as_ref(),
             )?;
+            let expected_crc = LtxHeader::decode(&ltx_bytes)?.payload_crc64;
             let key = format!("{pfx}ltx/{target_txid:016x}.ltx");
             let len = ltx_bytes.len();
-            self.store
-                .put_if_none_match(&key, ltx_bytes)
-                .map_err(map_put_err)?;
+            if let Err(e) = self.store.put_if_none_match(&key, ltx_bytes) {
+                if !matches!(e, S3Error::PreconditionFailed(_)) {
+                    self.pending_ambiguous_put = Some(PendingAmbiguousPut {
+                        txid: target_txid,
+                        expected_crc,
+                        commit_pages,
+                        next_wal_header: active_wal.map(|(h, _, _)| h.clone()),
+                        next_synced_wal_frames: active_wal.map(|(_, fr, _)| fr.len()).unwrap_or(0),
+                        next_running_wal_cksum: active_wal.map(|(_, _, c)| *c).unwrap_or((0, 0)),
+                        next_main_stamp: pre_upload_stamp,
+                        next_cc: latest_cc,
+                        is_full_sync: true,
+                    });
+                }
+                return Err(map_put_err(e));
+            }
             len
         } else {
             // Stream 16 MB chunks one at a time (~25 MB peak RAM even on multi-GB live DBs!),
@@ -1063,6 +1172,9 @@ impl WalReplicator {
                 let end_pg = ((cidx + 1) * chunk_pages).min(commit_pages);
                 let count = (end_pg - start_pg + 1) as u32;
                 let entries = read_page_range(&mut f, start_pg, end_pg)?;
+                let chunk_cs = entries
+                    .iter()
+                    .fold(0u64, |acc, (pg, data)| acc ^ page_checksum(*pg, data));
                 let snap_bytes = encode_ltx_entries_with_key(
                     LTX_FLAG_SNAPSHOT,
                     page_size as u32,
@@ -1088,11 +1200,17 @@ impl WalReplicator {
                     page_count: count,
                     data_offset: snap_hdr.data_start_offset(),
                     encrypted: snap_hdr.is_encrypted(),
+                    checksum: Some(chunk_cs),
                 });
             }
             drop(_read_guard);
 
             let snapshot_key = chunks.first().map(|c| c.key.clone()).unwrap_or_default();
+            let db_checksum = Some(
+                chunks
+                    .iter()
+                    .fold(0u64, |acc, c| acc ^ c.checksum.unwrap_or(0)),
+            );
             let manifest = SnapshotManifest {
                 snapshot_txid: target_txid,
                 snapshot_key,
@@ -1103,6 +1221,8 @@ impl WalReplicator {
                 chunks,
                 inline_chunk_b64: None,
                 hot_page_ranges: Vec::new(),
+                db_checksum,
+                boot_pack_key: None,
             };
             let manifest_json = serde_json::to_vec(&manifest).unwrap();
             let ltx_bytes = encode_chunk_commit_ltx(
@@ -1112,11 +1232,25 @@ impl WalReplicator {
                 now_ms,
                 &manifest_json,
             );
+            let expected_crc = LtxHeader::decode(&ltx_bytes)?.payload_crc64;
             total_uploaded += ltx_bytes.len();
             let ltx_key = format!("{pfx}ltx/{target_txid:016x}.ltx");
-            self.store
-                .put_if_none_match(&ltx_key, ltx_bytes)
-                .map_err(map_put_err)?;
+            if let Err(e) = self.store.put_if_none_match(&ltx_key, ltx_bytes) {
+                if !matches!(e, S3Error::PreconditionFailed(_)) {
+                    self.pending_ambiguous_put = Some(PendingAmbiguousPut {
+                        txid: target_txid,
+                        expected_crc,
+                        commit_pages,
+                        next_wal_header: active_wal.map(|(h, _, _)| h.clone()),
+                        next_synced_wal_frames: active_wal.map(|(_, fr, _)| fr.len()).unwrap_or(0),
+                        next_running_wal_cksum: active_wal.map(|(_, _, c)| *c).unwrap_or((0, 0)),
+                        next_main_stamp: pre_upload_stamp,
+                        next_cc: latest_cc,
+                        is_full_sync: true,
+                    });
+                }
+                return Err(map_put_err(e));
+            }
             // Monotonic CAS update on `manifest.json` so a delayed upload can never regress
             // a newer manifest written by a peer or compactor.
             let mkey = format!("{pfx}manifest.json");
@@ -1144,7 +1278,7 @@ impl WalReplicator {
         self.last_wal_header = active_wal.map(|(h, _, _)| h.clone());
         self.synced_wal_frames = active_wal.map(|(_, f, _)| f.len()).unwrap_or(0);
         self.running_wal_cksum = active_wal.map(|(_, _, c)| *c).unwrap_or((0, 0));
-        self.last_main_mtime_and_len = file_stamp(&self.db_path);
+        self.last_main_mtime_and_len = pre_upload_stamp;
         self.last_synced_change_counter = latest_cc;
         self.full_sync_count += 1;
         self.txids_since_compact += 1;
@@ -2816,6 +2950,109 @@ mod tests {
             WalReplicatorPool::try_new(Arc::clone(&store), None, dup_cfg).is_err(),
             "MED-7: duplicate normalized prefixes must be rejected"
         );
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ambiguous_503_after_put_landed_recovers_via_crc64_without_false_412_fence() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct AmbiguousPutStore {
+            inner: Arc<MemStore>,
+            fail_next_put_after_write: AtomicBool,
+        }
+        impl BlockingObjectStore for AmbiguousPutStore {
+            fn ensure_bucket(&self) -> Result<(), S3Error> {
+                self.inner.ensure_bucket()
+            }
+            fn get_object(&self, key: &str) -> Result<litebucket_cas::ObjectData, S3Error> {
+                self.inner.get_object(key)
+            }
+            fn get_range(
+                &self,
+                key: &str,
+                start: u64,
+                end_inclusive: u64,
+            ) -> Result<bytes::Bytes, S3Error> {
+                self.inner.get_range(key, start, end_inclusive)
+            }
+            fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+                self.inner.put_object(key, body)
+            }
+            fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+                let etag = self.inner.put_if_none_match(key, body)?;
+                if self.fail_next_put_after_write.swap(false, Ordering::SeqCst) {
+                    return Err(S3Error::Status {
+                        status: 503,
+                        key: key.to_string(),
+                        body: "simulated ambiguous 503 after write persisted".into(),
+                    });
+                }
+                Ok(etag)
+            }
+            fn put_if_match(
+                &self,
+                key: &str,
+                body: Vec<u8>,
+                etag: &str,
+            ) -> Result<String, S3Error> {
+                self.inner.put_if_match(key, body, etag)
+            }
+            fn delete_object(&self, key: &str) -> Result<(), S3Error> {
+                self.inner.delete_object(key)
+            }
+            fn list_prefix(&self, prefix: &str) -> Result<Vec<litebucket_cas::ListedObject>, S3Error> {
+                self.inner.list_prefix(prefix)
+            }
+            fn metrics_snapshot(&self) -> litebucket_cas::S3MetricsSnapshot {
+                self.inner.metrics_snapshot()
+            }
+            fn reset_metrics(&self) {
+                self.inner.reset_metrics()
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("lb-ambig-wal-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("app.sqlite3");
+        let restored = dir.join("restored.sqlite3");
+
+        let conn = open_local_sqlite(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);
+             INSERT INTO t VALUES (1, 'boot');",
+        )
+        .unwrap();
+
+        let inner = Arc::new(MemStore::default());
+        let faulty = Arc::new(AmbiguousPutStore {
+            inner: Arc::clone(&inner),
+            fail_next_put_after_write: AtomicBool::new(false),
+        });
+        let store: Arc<dyn BlockingObjectStore> = faulty.clone();
+        let mut rep = WalReplicator::new(Arc::clone(&store), &db_path, "ambig-wal", None);
+        assert_eq!(rep.sync_once().unwrap().txid, 1);
+
+        // Next incremental write lands in S3, then returns a simulated 503!
+        conn.execute("INSERT INTO t VALUES (2, 'ambiguous-503-row')", [])
+            .unwrap();
+        faulty.fail_next_put_after_write.store(true, Ordering::SeqCst);
+        let err = rep.sync_once().unwrap_err();
+        assert!(!matches!(err, VfsError::Fenced), "expected 503, got {err}");
+
+        // Next write + sync_once() MUST resolve the ambiguous txid=2 via CRC64 header probe
+        // and ship txid=3 cleanly instead of falsely self-fencing with 412!
+        conn.execute("INSERT INTO t VALUES (3, 'post-recovery-row')", [])
+            .unwrap();
+        let ok = rep.sync_once().unwrap();
+        assert_eq!(ok.txid, 3);
+
+        pull_sqlite_file_with_store_opts(inner, "ambig-wal", &restored, None, None).unwrap();
+        let check = open_local_sqlite(&restored).unwrap();
+        let cnt: i64 = check.query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0)).unwrap();
+        assert_eq!(cnt, 3);
 
         drop(conn);
         let _ = std::fs::remove_dir_all(&dir);

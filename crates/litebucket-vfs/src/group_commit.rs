@@ -177,11 +177,18 @@ fn execute_batch(
             match (req.op)(db.conn()) {
                 Ok(val) => {
                     if let Err(e) = db.conn().execute_batch(&format!("RELEASE SAVEPOINT {sp};")) {
-                        let _ = db
+                        if db
                             .conn()
-                            .execute_batch(&format!("ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp};"));
+                            .execute_batch(&format!("ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp};"))
+                            .is_err()
+                        {
+                            batch_aborted = true;
+                        }
                         rolled_back_here += 1;
                         per_req.push(Err(VfsError::Sqlite(e)));
+                        if batch_aborted {
+                            break;
+                        }
                     } else {
                         per_req.push(Ok(val));
                     }
@@ -204,6 +211,7 @@ fn execute_batch(
         }
         if batch_aborted {
             let _ = db.conn().execute_batch("ROLLBACK");
+            let _ = db.recover_conn();
             let err_msg = "group-commit savepoint failure; batch rolled back".to_string();
             for req in batch {
                 let _ = req.reply.send(Err(VfsError::S3(litebucket_cas::S3Error::Config(
@@ -232,8 +240,10 @@ fn execute_batch(
                 if fenced && attempt < cfg.max_412_retries {
                     metrics.batch_412_retries.fetch_add(1, Ordering::Relaxed);
                     let _ = db.catch_up();
+                    let _ = db.recover_conn();
                     continue;
                 }
+                let _ = db.recover_conn();
                 let err_msg = e.to_string();
                 for req in batch {
                     let _ = req.reply.send(Err(if fenced {

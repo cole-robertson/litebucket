@@ -450,6 +450,179 @@ pub fn decode_ltx_pages_with_key(
     Ok((hdr, out))
 }
 
+/// Maximum number of B-tree spine + hot pages bundled into a single 1-RTT `.lbp` boot pack.
+pub const BOOT_PACK_MAX_PAGES: usize = 128;
+/// Maximum compressed payload size (256 KiB) for a 1-RTT `.lbp` boot pack.
+pub const BOOT_PACK_MAX_COMPRESSED_BYTES: usize = 256 * 1024;
+
+const BOOT_PACK_INNER_MAGIC: &[u8; 4] = b"LBP1";
+const BOOT_PACK_OUTER_PLAIN: &[u8; 4] = b"LBPC";
+const BOOT_PACK_OUTER_ENC: &[u8; 4] = b"LBPE";
+
+/// Deterministic, order-independent, non-linear per-page checksum binding `(pgno, plain_bytes)`.
+/// Uses `CRC64_XZ(plain_page)` mixed non-linearly with `pgno` via SplitMix64 so GF(2) linearity
+/// cannot cancel swapped pages across page numbers when XORed into `SnapshotManifest::db_checksum`.
+pub fn page_checksum(pgno: u32, plain_page: &[u8]) -> u64 {
+    let crc = CRC64.checksum(plain_page);
+    let mut z = crc.wrapping_add((pgno as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Compute the cumulative XOR rolling checksum over `(pgno, plain_page)` pairs.
+pub fn compute_db_checksum<'a>(pages: impl IntoIterator<Item = (u32, &'a [u8])>) -> u64 {
+    let mut acc = 0u64;
+    for (pgno, plain) in pages {
+        acc ^= page_checksum(pgno, plain);
+    }
+    acc
+}
+
+/// Encode a 1-RTT B-tree spine & hot-set boot pack (`snapshots/boot-{txid}-{uniq}.lbp`).
+/// Compresses with LZ4 and optionally encrypts with AES-256-GCM bound to `snapshot_txid`.
+/// Returns `Ok(None)` if `pages` is empty or the compressed bundle exceeds
+/// [`BOOT_PACK_MAX_COMPRESSED_BYTES`].
+pub fn encode_boot_pack(
+    page_size: u32,
+    snapshot_txid: u64,
+    pages: &[(u32, Vec<u8>)],
+    encryption_key: Option<&EncryptionKey>,
+) -> Result<Option<Vec<u8>>, LtxError> {
+    if pages.is_empty() || !LtxHeader::is_valid_page_size(page_size) {
+        return Ok(None);
+    }
+    let ps = page_size as usize;
+    let count = pages.len().min(BOOT_PACK_MAX_PAGES);
+    let mut inner = Vec::with_capacity(20 + count * (4 + ps));
+    inner.extend_from_slice(BOOT_PACK_INNER_MAGIC);
+    inner.extend_from_slice(&page_size.to_le_bytes());
+    inner.extend_from_slice(&(count as u32).to_le_bytes());
+    inner.extend_from_slice(&snapshot_txid.to_le_bytes());
+    for (pgno, plain) in pages.iter().take(count) {
+        if plain.len() != ps {
+            return Err(LtxError::BadPageSize {
+                pgno: *pgno,
+                len: plain.len(),
+                page_size,
+            });
+        }
+        inner.extend_from_slice(&pgno.to_le_bytes());
+        inner.extend_from_slice(plain);
+    }
+    let compressed = lz4_flex::compress_prepend_size(&inner);
+    if compressed.len() > BOOT_PACK_MAX_COMPRESSED_BYTES {
+        return Ok(None);
+    }
+    let (magic, payload) = if let Some(key) = encryption_key {
+        let mut aad = [0u8; 20];
+        aad[0..12].copy_from_slice(b"lb-bootpk-v1");
+        aad[12..20].copy_from_slice(&snapshot_txid.to_le_bytes());
+        let ct = key
+            .encrypt_aead(&aad, &compressed)
+            .map_err(LtxError::Crypto)?;
+        (BOOT_PACK_OUTER_ENC, ct)
+    } else {
+        (BOOT_PACK_OUTER_PLAIN, compressed)
+    };
+    let crc = CRC64.checksum(&payload);
+    let mut out = Vec::with_capacity(12 + payload.len());
+    out.extend_from_slice(magic);
+    out.extend_from_slice(&crc.to_be_bytes());
+    out.extend_from_slice(&payload);
+    Ok(Some(out))
+}
+
+/// Decode and strictly verify a 1-RTT `.lbp` boot pack (CRC64, AES-256-GCM AAD, anti-downgrade,
+/// LZ4 size cap, and `page_size` / `snapshot_txid` match).
+pub fn decode_boot_pack(
+    raw: &[u8],
+    expected_page_size: u32,
+    expected_txid: u64,
+    encryption_key: Option<&EncryptionKey>,
+    require_encrypted: bool,
+) -> Result<Vec<(u32, Vec<u8>)>, LtxError> {
+    if raw.len() < 12 {
+        return Err(LtxError::TooShort {
+            expected: 12,
+            actual: raw.len(),
+        });
+    }
+    let magic = &raw[0..4];
+    let expected_crc = u64::from_be_bytes(raw[4..12].try_into().unwrap());
+    let payload = &raw[12..];
+    let actual_crc = CRC64.checksum(payload);
+    if actual_crc != expected_crc {
+        return Err(LtxError::PayloadChecksum {
+            expected: expected_crc,
+            actual: actual_crc,
+        });
+    }
+    let compressed = if magic == BOOT_PACK_OUTER_ENC {
+        let key = encryption_key.ok_or_else(|| {
+            LtxError::Crypto("encrypted boot pack requires an active EncryptionKey".into())
+        })?;
+        let mut aad = [0u8; 20];
+        aad[0..12].copy_from_slice(b"lb-bootpk-v1");
+        aad[12..20].copy_from_slice(&expected_txid.to_le_bytes());
+        key.decrypt_aead(&aad, payload).map_err(LtxError::Crypto)?
+    } else if magic == BOOT_PACK_OUTER_PLAIN {
+        if require_encrypted {
+            return Err(LtxError::Crypto(
+                "encryption downgrade blocked: plaintext boot pack rejected while encryption is active".into(),
+            ));
+        }
+        payload.to_vec()
+    } else {
+        return Err(LtxError::BadMagic);
+    };
+
+    if compressed.len() < 4 {
+        return Err(LtxError::TooShort {
+            expected: 4,
+            actual: compressed.len(),
+        });
+    }
+    let max_uncompressed = 20usize + BOOT_PACK_MAX_PAGES * (4 + (expected_page_size as usize));
+    let declared_len = u32::from_le_bytes(compressed[0..4].try_into().unwrap()) as usize;
+    if declared_len > max_uncompressed {
+        return Err(LtxError::Crypto(format!(
+            "boot pack uncompressed size {declared_len} exceeds cap {max_uncompressed}"
+        )));
+    }
+    let inner = lz4_flex::decompress_size_prepended(&compressed)
+        .map_err(|e| LtxError::Crypto(format!("boot pack LZ4 decode failed: {e}")))?;
+    if inner.len() < 20 || &inner[0..4] != BOOT_PACK_INNER_MAGIC {
+        return Err(LtxError::BadMagic);
+    }
+    let page_size = u32::from_le_bytes(inner[4..8].try_into().unwrap());
+    let count = u32::from_le_bytes(inner[8..12].try_into().unwrap()) as usize;
+    let txid = u64::from_le_bytes(inner[12..20].try_into().unwrap());
+    if page_size != expected_page_size || txid != expected_txid || count > BOOT_PACK_MAX_PAGES {
+        return Err(LtxError::BadMagic);
+    }
+    let ps = page_size as usize;
+    let expected_inner = 20usize
+        .checked_add(count.checked_mul(4 + ps).ok_or(LtxError::BadMagic)?)
+        .ok_or(LtxError::BadMagic)?;
+    if inner.len() != expected_inner {
+        return Err(LtxError::TooShort {
+            expected: expected_inner,
+            actual: inner.len(),
+        });
+    }
+    let mut out = Vec::with_capacity(count);
+    let mut pos = 20usize;
+    for _ in 0..count {
+        let pgno = u32::from_le_bytes(inner[pos..pos + 4].try_into().unwrap());
+        pos += 4;
+        let page = inner[pos..pos + ps].to_vec();
+        pos += ps;
+        out.push((pgno, page));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -502,5 +675,38 @@ mod tests {
             decode_ltx_pages_with_key(&plain_ltx, Some(&key)).is_err(),
             "decode_ltx_pages_with_key must fail closed when encryption key is set and frame is plaintext"
         );
+    }
+
+    #[test]
+    fn page_checksum_is_order_independent_and_pgno_bound() {
+        let p1 = vec![0x11; 4096];
+        let p2 = vec![0x22; 4096];
+        assert_eq!(
+            compute_db_checksum([(1, p1.as_slice()), (2, p2.as_slice())]),
+            compute_db_checksum([(2, p2.as_slice()), (1, p1.as_slice())])
+        );
+        // Swapping page contents across page numbers MUST change the checksum!
+        assert_ne!(
+            compute_db_checksum([(1, p1.as_slice()), (2, p2.as_slice())]),
+            compute_db_checksum([(1, p2.as_slice()), (2, p1.as_slice())])
+        );
+    }
+
+    #[test]
+    fn boot_pack_roundtrips_plain_and_encrypted_and_blocks_downgrade() {
+        let key = EncryptionKey::parse(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
+        let pages = vec![(1, vec![0xAA; 4096]), (42, vec![0xBB; 4096])];
+        let plain = encode_boot_pack(4096, 7, &pages, None).unwrap().unwrap();
+        assert_eq!(decode_boot_pack(&plain, 4096, 7, None, false).unwrap(), pages);
+        assert!(
+            decode_boot_pack(&plain, 4096, 7, Some(&key), true).is_err(),
+            "plaintext boot pack must fail closed when encryption is active"
+        );
+        let enc = encode_boot_pack(4096, 7, &pages, Some(&key)).unwrap().unwrap();
+        assert_eq!(decode_boot_pack(&enc, 4096, 7, Some(&key), true).unwrap(), pages);
+        assert!(decode_boot_pack(&enc, 4096, 8, Some(&key), true).is_err());
     }
 }

@@ -24,4 +24,4 @@ bundle add litebucket
 
 ## Bundled Docs
 
-- `guide.md` — Complete reference: 1-line setup, `DATABASE_URL=litebucket://<prefix>` & `litebucket replicate`, `LiteBucketBuilder`, 3-env-var S3 defaults & `LITEBUCKET_*` isolation, Laravel Cloud setup, `t.litebucket()` multi-tenancy, LTX2 encryption & 600k PBKDF2 / HKDF key rotation, PITR & clones, HMAC write forwarding, Prometheus metrics, env vars, and all 11 Artisan commands.
+- `guide.md` — Complete reference: 1-line setup, `DATABASE_URL=litebucket://<prefix>` & `litebucket replicate`, `LiteBucketBuilder`, 1-RTT `.lbp` `boot_pack` & rolling `db_checksum`, 3-env-var S3 defaults & `LITEBUCKET_*` isolation, Laravel Cloud setup, `t.litebucket()` multi-tenancy, LTX2 encryption & 600k PBKDF2 / HKDF key rotation, PITR & instant CoW branches/clones, HMAC write forwarding & causal session bookmarks, Prometheus metrics, env vars, and all 14 Artisan commands.

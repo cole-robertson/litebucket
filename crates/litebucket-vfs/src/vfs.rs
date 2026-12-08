@@ -21,9 +21,10 @@ use crate::crypto::{AES_GCM_OVERHEAD, EncryptionKey};
 use crate::dirty_buf::{DEFAULT_DIRTY_SPILL_PAGES, DirtyPageBuffer};
 use crate::disk_cache::DiskPageCache;
 use crate::ltx::{
-    DecodedLtxFrame, LTX_FLAG_INCREMENTAL, LTX_FLAG_SNAPSHOT, LTX_HEADER_SIZE, LtxError, LtxHeader,
-    decode_chunk_commit_payload, decode_index, decode_ltx_pages_with_key, encode_chunk_commit_ltx,
-    encode_ltx_entries_with_key, encode_ltx_with_key, verify_full_ltx,
+    BOOT_PACK_MAX_PAGES, DecodedLtxFrame, LTX_FLAG_INCREMENTAL, LTX_FLAG_SNAPSHOT, LTX_HEADER_SIZE,
+    LtxError, LtxHeader, decode_boot_pack, decode_chunk_commit_payload, decode_index,
+    decode_ltx_pages_with_key, encode_boot_pack, encode_chunk_commit_ltx,
+    encode_ltx_entries_with_key, encode_ltx_with_key, page_checksum, verify_full_ltx,
 };
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, PageIndex, PageLocation, SnapshotChunk};
 
@@ -148,6 +149,16 @@ pub struct SnapshotManifest {
     /// (e.g. 1 GB – 10 GB+ single DBs on ephemeral cloud pods).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hot_page_ranges: Vec<[u32; 2]>,
+    /// Cumulative XOR of `page_checksum(pgno, plain_bytes)` across pages `1..=commit_pages`
+    /// at `snapshot_txid` (Litestream-grade whole-database rolling integrity checksum).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db_checksum: Option<u64>,
+    /// Optional 1-RTT B-tree spine & hot-set boot pack (`snapshots/boot-{txid}-{uniq}.lbp`):
+    /// LZ4-compressed (and AES-256-GCM encrypted when encryption is active) bundle of Page 1,
+    /// B-tree interior pages, and hot pages (up to 256 KiB compressed) so cold boots on
+    /// 10 MB – 10 GB DBs hydrate the entire B-tree spine in ONE single GET!
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_pack_key: Option<String>,
 }
 
 /// Detect whether `page` is a SQLite structural B-tree page worth prioritizing in cold L1 warmup:
@@ -333,6 +344,14 @@ pub(crate) fn validate_snapshot_manifest(
         return Err(VfsError::S3(S3Error::Config(format!(
             "manifest snapshot_key {:?} escapes prefix {:?}",
             manifest.snapshot_key, snapshots_prefix
+        ))));
+    }
+    if let Some(ref bp_key) = manifest.boot_pack_key
+        && !is_safe_snapshot_object_key(bp_key, &snapshots_prefix)
+    {
+        return Err(VfsError::S3(S3Error::Config(format!(
+            "manifest boot_pack_key {:?} escapes prefix {:?}",
+            bp_key, snapshots_prefix
         ))));
     }
     for (idx, chunk) in manifest.chunks.iter().enumerate() {
@@ -1314,6 +1333,7 @@ enum CopyPageResult {
     Copied,
     Wait(Arc<PageFlight>),
     Fetch(Box<ColdPageFetchPlan>),
+    Err(VfsError),
 }
 
 /// Lock-free / `RwLock::read` snapshot for concurrent warm L1 reads (`main_read` & `main_file_size`)
@@ -1366,6 +1386,7 @@ struct DbInner {
     object_tags: HashMap<Arc<str>, u64>,
     cache: DbPageCache,
     disk_cache: Option<Arc<Mutex<DiskPageCache>>>,
+    warmup_mode: WarmupMode,
     hotlist_enabled: bool,
     manifest_hot_ranges: Vec<[u32; 2]>,
     structural_pages: BTreeSet<u32>,
@@ -1378,7 +1399,10 @@ struct DbInner {
     last_scatter_warn: Option<Instant>,
     cold_scatter_warnings: u64,
     range_latency: RangeLatencyStats,
-    last_manifest_etag: Option<String>,
+    last_manifest_etag: Option<(String, u64)>,
+    /// `(snapshot_txid, db_checksum)` recorded from the latest loaded `SnapshotManifest` for
+    /// end-to-end whole-database verification during `pull` / `verify`.
+    last_manifest_db_checksum: Option<(u64, u64)>,
     /// Pages modified inside the CURRENT uncommitted SQLite transaction (visible ONLY to `writer_owner`;
     /// automatically spills to `/tmp` when exceeding `dirty_spill_pages`).
     dirty_pages: DirtyPageBuffer,
@@ -1470,8 +1494,9 @@ impl DbInner {
             fr.shared_cache = self.cache.shared_fast_handle();
         }
         fr.enabled = self.page_size > 0
-            && self.staged_pages.is_empty()
+            && !self.has_staged()
             && self.flushing_pages.is_empty()
+            && self.flushing_commit_pages.is_none()
             && !self.publishing_commit
             && self.last_committed_change_counter.is_some();
         fr.page_size = self.page_size;
@@ -1734,6 +1759,9 @@ impl DbInner {
         if had_prior_state {
             self.pager_reset_gen = self.pager_reset_gen.wrapping_add(1);
         }
+        // Immediately disable fast_read so a transient error mid-reload can NEVER expose stale
+        // `commit_pages` or `shared_cache` entries to concurrent pooled readers.
+        self.sync_fast_read();
 
         let manifest_key = self.manifest_key();
         let ltx_prefix = self.ltx_prefix();
@@ -1801,13 +1829,13 @@ impl DbInner {
         let require_encrypted = self.require_encrypted();
         let usable_manifest: Option<SnapshotManifest> = match manifest_res {
             Ok(obj) => {
-                if !obj.etag.is_empty() {
-                    self.last_manifest_etag = Some(obj.etag.clone());
-                }
                 let parsed: SnapshotManifest = serde_json::from_slice(&obj.body).map_err(|e| {
                     VfsError::S3(S3Error::Config(format!("invalid snapshot manifest: {e}")))
                 })?;
                 validate_snapshot_manifest(&parsed, &prefix_slash, require_encrypted)?;
+                if !obj.etag.is_empty() {
+                    self.last_manifest_etag = Some((obj.etag.clone(), parsed.snapshot_txid));
+                }
                 Some(parsed)
                     .filter(|m| self.pin_txid.map(|pin| m.snapshot_txid <= pin).unwrap_or(true))
             }
@@ -1826,7 +1854,9 @@ impl DbInner {
         let mut inline_bodies: HashMap<String, bytes::Bytes> = HashMap::new();
         let mut inline_candidate_pgnos: Vec<u32> = Vec::new();
         let mut inline_manifest_pages: Option<(String, DecodedPageList)> = None;
+        let mut boot_pack_to_fetch: Option<(String, u32, u64)> = None;
         if let Some(ref m) = usable_manifest {
+            self.last_manifest_db_checksum = m.db_checksum.map(|cs| (m.snapshot_txid, cs));
             if !m.hot_page_ranges.is_empty() {
                 self.manifest_hot_ranges = m.hot_page_ranges.clone();
             }
@@ -1850,6 +1880,20 @@ impl DbInner {
                     self.object_tags.insert(Arc::from(key.as_str()), tag);
                     inline_manifest_pages = Some((key.clone(), decoded_pages));
                     warmed_from_manifest = true;
+                }
+                // 1-RTT B-Tree Spine & Hot-Set `boot_pack` fast path for multi-chunk DBs (10 MB – 10 GB+):
+                // fetch Page 1 + all B-tree interior + hot pages in ONE single Wave 2 GET!
+                // Under `WarmupMode::Auto`, respect shared L1 headroom so a cold tenant never
+                // thrashes live tenants on a saturated multi-tenant RAM pool.
+                let boot_pack_has_headroom = self.warmup_mode != WarmupMode::Auto
+                    || self.cache.available_bytes(m.page_size as usize) >= (m.page_size as usize);
+                if !warmed_from_manifest
+                    && self.warmup_mode != WarmupMode::Off
+                    && self.cache.capacity() > 0
+                    && boot_pack_has_headroom
+                    && let Some(ref bp_key) = m.boot_pack_key
+                {
+                    boot_pack_to_fetch = Some((bp_key.clone(), m.page_size, m.snapshot_txid));
                 }
                 // Fallback (2-RTT): for older manifests or chunks 64..=128 KB, fetch the single
                 // chunk inline in Wave 2 in parallel with any tail LTX frames so cold boot still
@@ -1909,33 +1953,60 @@ impl DbInner {
             items_to_fetch.push((obj.key, inline_sz));
         }
 
-        // Wave 2: fetch legacy snapshot header (if any) + uncompacted LTX entries concurrently
-        // (plus `write_lock.json` if Wave 1 came from prefetch and write-forwarding is active).
-        // Small LTX deltas (<= 128 KB) are fetched in full in the exact same single Range GET so
-        // their live pages warm L1 immediately (0 cold page-fault RTTs on first query!).
+        // Wave 2: fetch legacy snapshot header (if any) + uncompacted LTX entries + optional
+        // 1-RTT `boot_pack` concurrently (plus `write_lock.json` if Wave 1 came from prefetch and
+        // write-forwarding is active).
         let mut saw_full_base = usable_manifest.is_some();
-        if !items_to_fetch.is_empty() {
-            let fetched = if want_write_lock && !fetched_write_lock && self.s3.supports_parallel_io()
+        let mut boot_pack_raw: Option<(bytes::Bytes, u32, u64)> = None;
+        if !items_to_fetch.is_empty() || boot_pack_to_fetch.is_some() {
+            let need_lock_w2 = want_write_lock && !fetched_write_lock;
+            let fetched = if self.s3.supports_parallel_io()
+                && (!items_to_fetch.is_empty() as usize
+                    + boot_pack_to_fetch.is_some() as usize
+                    + need_lock_w2 as usize)
+                    > 1
             {
                 let s3_a = Arc::clone(&self.s3);
                 let s3_b = Arc::clone(&self.s3);
+                let s3_c = Arc::clone(&self.s3);
                 let items_ref = &items_to_fetch;
                 let lk = lock_key.clone();
-                let (f_res, w_res) = std::thread::scope(|s| {
-                    let h_items = s.spawn(move || fetch_ltx_entries_batch(&s3_a, items_ref));
-                    let h_lock = s.spawn(move || s3_b.get_object(&lk));
+                let bp_key_opt = boot_pack_to_fetch.as_ref().map(|(k, _, _)| k.clone());
+                let (f_res, bp_res, w_res) = std::thread::scope(|s| {
+                    let h_items = (!items_ref.is_empty())
+                        .then(|| s.spawn(move || fetch_ltx_entries_batch(&s3_a, items_ref)));
+                    let h_bp = bp_key_opt.map(|bk| s.spawn(move || s3_c.get_object(&bk)));
+                    let h_lock = need_lock_w2.then(|| s.spawn(move || s3_b.get_object(&lk)));
                     (
-                        h_items.join().expect("wave2 items thread panicked"),
-                        h_lock.join().expect("wave2 write lock thread panicked"),
+                        h_items.map(|h| h.join().expect("wave2 items thread panicked")),
+                        h_bp.map(|h| h.join().expect("wave2 boot_pack thread panicked")),
+                        h_lock.map(|h| h.join().expect("wave2 write lock thread panicked")),
                     )
                 });
-                fetched_write_lock = true;
-                if let Ok(obj) = w_res {
-                    lock_obj_opt = Some(obj);
+                if let Some(w) = w_res {
+                    fetched_write_lock = true;
+                    if let Ok(obj) = w {
+                        lock_obj_opt = Some(obj);
+                    }
                 }
-                f_res?
+                if let (Some(Ok(bp_obj)), Some((_, bp_ps, bp_txid))) = (bp_res, boot_pack_to_fetch.as_ref()) {
+                    boot_pack_raw = Some((bp_obj.body, *bp_ps, *bp_txid));
+                }
+                match f_res {
+                    Some(res) => res?,
+                    None => Vec::new(),
+                }
             } else {
-                fetch_ltx_entries_batch(&self.s3, &items_to_fetch)?
+                if let Some((ref bp_key, bp_ps, bp_txid)) = boot_pack_to_fetch
+                    && let Ok(bp_obj) = self.s3.get_object(bp_key)
+                {
+                    boot_pack_raw = Some((bp_obj.body, bp_ps, bp_txid));
+                }
+                if !items_to_fetch.is_empty() {
+                    fetch_ltx_entries_batch(&self.s3, &items_to_fetch)?
+                } else {
+                    Vec::new()
+                }
             };
             for (idx, (hdr, pgnos, inline_body)) in fetched.into_iter().enumerate() {
                 let key = &items_to_fetch[idx].0;
@@ -1991,6 +2062,37 @@ impl DbInner {
             }
         }
 
+        // Hydrate L1 (and L2) directly from the 1-RTT B-tree spine `boot_pack` (if fetched in Wave 2)
+        // for any page whose current `page_index` entry still belongs to `txid <= bp_txid`!
+        if let Some((raw_bp, bp_ps, bp_txid)) = boot_pack_raw
+            && let Ok(bp_pages) = decode_boot_pack(
+                &raw_bp,
+                bp_ps,
+                bp_txid,
+                self.encryption_key.as_ref(),
+                require_encrypted,
+            )
+        {
+            let no_evict = self.warmup_mode == WarmupMode::Auto;
+            for (pgno, plain) in bp_pages {
+                if no_evict && self.cache.available_bytes(self.page_size) < self.page_size {
+                    break;
+                }
+                if pgno >= 1
+                    && pgno <= self.commit_pages
+                    && self
+                        .page_index
+                        .get(pgno)
+                        .is_some_and(|loc| loc.txid <= bp_txid)
+                {
+                    if pgno == 1 {
+                        self.last_committed_change_counter = page1_change_counter(&plain);
+                    }
+                    self.cache.insert_main(pgno, plain);
+                    self.hotlist_pages_warmed = self.hotlist_pages_warmed.saturating_add(1);
+                }
+            }
+        }
         // Pre-populate L1 cache from inline-fetched small LTX payloads (and 1-RTT LZ4/raw inline
         // manifest chunks) so the first queries hit RAM directly with zero cold page-fault RTTs.
         if let Some((chunk_key, pages_map)) = inline_manifest_pages {
@@ -2123,7 +2225,7 @@ impl DbInner {
         // via 0-byte `If-None-Match` (`304 Not Modified`) so a compaction/GC/restore that removed
         // all `ltx/` files <= `snapshot_txid` is NEVER missed!
         if !has_gap && items.is_empty() && check_manifest && self.pin_txid.is_none() {
-            let manifest_obj = if let Some(ref etag) = self.last_manifest_etag {
+            let manifest_obj = if let Some((ref etag, _)) = self.last_manifest_etag {
                 match self.s3.get_object_if_none_match(&self.manifest_key(), etag) {
                     Ok(opt) => opt,
                     Err(S3Error::NotFound(_)) => None,
@@ -2136,13 +2238,13 @@ impl DbInner {
                     Err(e) => return Err(VfsError::S3(e)),
                 }
             };
-            if let Some(obj) = manifest_obj {
+            if let Some(obj) = manifest_obj
+                && let Ok(m) = serde_json::from_slice::<SnapshotManifest>(&obj.body)
+            {
                 if !obj.etag.is_empty() {
-                    self.last_manifest_etag = Some(obj.etag.clone());
+                    self.last_manifest_etag = Some((obj.etag.clone(), m.snapshot_txid));
                 }
-                if let Ok(m) = serde_json::from_slice::<SnapshotManifest>(&obj.body)
-                    && m.snapshot_txid > self.current_txid
-                {
+                if m.snapshot_txid > self.current_txid {
                     has_gap = true;
                 }
             }
@@ -2215,6 +2317,9 @@ impl DbInner {
                 }
             }
             self.fenced = false;
+        } else if check_manifest {
+            // Verified against both `ltx/` and `manifest.json` that we are at S3 head.
+            self.fenced = false;
         }
         self.last_refresh = Some(Instant::now());
         Ok(applied)
@@ -2227,12 +2332,7 @@ impl DbInner {
     /// `manifest.snapshot_txid == self.current_txid` without yet pruning `page_index`!).
     fn reindex_from_manifest_on_gc_404(&mut self) -> Result<bool, VfsError> {
         let obj = match self.s3.get_object(&self.manifest_key()) {
-            Ok(o) => {
-                if !o.etag.is_empty() {
-                    self.last_manifest_etag = Some(o.etag.clone());
-                }
-                o
-            }
+            Ok(o) => o,
             Err(S3Error::NotFound(_)) => return Ok(false),
             Err(e) => return Err(VfsError::S3(e)),
         };
@@ -2241,6 +2341,9 @@ impl DbInner {
         };
         let ps = self.prefix_slash();
         validate_snapshot_manifest(&manifest, &ps, self.require_encrypted())?;
+        if !obj.etag.is_empty() {
+            self.last_manifest_etag = Some((obj.etag.clone(), manifest.snapshot_txid));
+        }
         if manifest.snapshot_txid > self.current_txid {
             if self.dirty_pages.is_empty()
                 && !self.has_staged()
@@ -2324,8 +2427,16 @@ impl DbInner {
         dst: &mut [u8],
     ) -> CopyPageResult {
         let end = in_page + dst.len();
-        if is_writer && self.dirty_pages.copy_slice_into(pgno, in_page, dst) {
-            return CopyPageResult::Copied;
+        if is_writer {
+            match self.dirty_pages.copy_slice_into(pgno, in_page, dst) {
+                Ok(true) => return CopyPageResult::Copied,
+                Ok(false) => {}
+                Err(e) => {
+                    return CopyPageResult::Err(VfsError::S3(S3Error::Config(format!(
+                        "dirty spill read error for pgno {pgno}: {e}"
+                    ))));
+                }
+            }
         }
         if let Some(staged) = self.staged_pages.get(&pgno) {
             dst.copy_from_slice(&staged[in_page..end]);
@@ -2354,6 +2465,7 @@ impl DbInner {
                 CopyPageResult::Copied
             }
             PageLookup::Fetch(plan) => CopyPageResult::Fetch(plan),
+            PageLookup::Err(e) => CopyPageResult::Err(e),
         }
     }
 
@@ -2370,10 +2482,16 @@ impl DbInner {
         pgno: u32,
         is_writer: bool,
     ) -> PageLookup {
-        if is_writer
-            && let Some(dirty) = self.dirty_pages.get(pgno)
-        {
-            return PageLookup::Hit(dirty);
+        if is_writer {
+            match self.dirty_pages.get(pgno) {
+                Ok(Some(dirty)) => return PageLookup::Hit(dirty),
+                Ok(None) => {}
+                Err(e) => {
+                    return PageLookup::Err(VfsError::S3(S3Error::Config(format!(
+                        "dirty spill read error for pgno {pgno}: {e}"
+                    ))));
+                }
+            }
         }
         if let Some(staged) = self.staged_pages.get(&pgno) {
             return PageLookup::Hit(staged.clone());
@@ -2421,7 +2539,18 @@ impl DbInner {
                 .last_key
                 .as_ref()
                 .is_some_and(|k| k.as_ref() == loc.key.as_ref());
-            let max_jump = if same_obj { 1024 } else { 256 };
+            // Require tight locality (`<= 48` pages) before promoting an unconfirmed `window <= 1`
+            // cursor into sequential read-ahead so B-tree root-to-leaf point lookups on 90 MB–10 GB
+            // DBs never falsely ramp to 256-page scans, while interleaved table scans promote to
+            // full 256-page coalesced throughput immediately; once confirmed (`window >= 8`), allow
+            // wider gaps (`512`/`128`) so interleaved index/table scans stay coalesced at full speed.
+            let max_jump = if s.window <= 1 {
+                16
+            } else if same_obj {
+                1024
+            } else {
+                256
+            };
             let dir_opt = if pgno > s.last_end_pgno
                 && pgno <= s.last_end_pgno.saturating_add(max_jump)
             {
@@ -2686,6 +2815,7 @@ impl DbInner {
         let plan = match self.try_read_page_cached_or_plan(pgno, is_writer) {
             PageLookup::Hit(page) => return Ok(page),
             PageLookup::Fetch(plan) => plan,
+            PageLookup::Err(e) => return Err(e),
         };
         let started = Instant::now();
         let bytes = match plan.s3.get_range(&plan.loc.key, plan.batch_start, plan.batch_end) {
@@ -2819,7 +2949,6 @@ impl DbInner {
             key,
             next_txid,
             None,
-            0,
         )
     }
 
@@ -2828,11 +2957,10 @@ impl DbInner {
         manifest_key: &str,
         key: &str,
         next_txid: u64,
-        prev_etag: Option<&str>,
-        prev_compacted_txid: u64,
+        prev_manifest_etag: Option<(&str, u64)>,
     ) -> Result<(), VfsError> {
-        let obj_opt = if let Some(etag) = prev_etag
-            && prev_compacted_txid < next_txid
+        let obj_opt = if let Some((etag, etag_snapshot_txid)) = prev_manifest_etag
+            && etag_snapshot_txid < next_txid
         {
             s3.get_object_if_none_match(manifest_key, etag)
         } else {
@@ -3156,6 +3284,7 @@ struct ColdPageFetchPlan {
 enum PageLookup {
     Hit(Vec<u8>),
     Fetch(Box<ColdPageFetchPlan>),
+    Err(VfsError),
 }
 
 fn decode_cold_page_batch(
@@ -3239,7 +3368,9 @@ pub(crate) fn parse_txid_from_key_pub(key: &str) -> Option<u64> {
 
 fn parse_txid_from_key(key: &str) -> Option<u64> {
     let fname = key.rsplit('/').next()?;
-    let stem = fname.strip_suffix(".ltx")?;
+    let stem = fname
+        .strip_suffix(".ltx")
+        .or_else(|| fname.strip_suffix(".lbp"))?;
     // Supports:
     // - `000000000000002a.ltx`
     // - `c00000000-000000000000002a.ltx`
@@ -4108,6 +4239,9 @@ fn gc_and_rollup_ltx_history_with_config(
         if !manifest.snapshot_key.is_empty() {
             live_snap_keys.insert(manifest.snapshot_key.clone());
         }
+        if let Some(ref bp_key) = manifest.boot_pack_key {
+            live_snap_keys.insert(bp_key.clone());
+        }
         for c in &manifest.chunks {
             live_snap_keys.insert(c.key.clone());
         }
@@ -4131,6 +4265,28 @@ fn gc_and_rollup_ltx_history_with_config(
         {
             orphan_candidates.push((t, obj.key));
         }
+    }
+
+    // Respect `retain_duration_secs` for superseded snapshot chunks too (fail-closed on unreadable
+    // header) so long-running PITR or readers within the time retention window never lose chunks.
+    // Superseded `.lbp` boot packs are purely cold-start hints (never needed for PITR) and can
+    // be deleted as soon as their txid <= cutoff and no live manifest references them.
+    if retain_duration_secs > 0 && !orphan_candidates.is_empty() && !skip_live_snap_protection {
+        let retain_ms = i64::try_from(retain_duration_secs)
+            .ok()
+            .and_then(|s| s.checked_mul(1_000))
+            .unwrap_or(i64::MAX);
+        let min_ts = Utc::now().timestamp_millis().saturating_sub(retain_ms);
+        orphan_candidates.retain(|(_, key)| {
+            if key.ends_with(".lbp") {
+                return true;
+            }
+            s3.get_range(key, 0, (LTX_HEADER_SIZE - 1) as u64)
+                .ok()
+                .and_then(|b| LtxHeader::decode(&b).ok())
+                .map(|hdr| hdr.timestamp_ms < min_ts)
+                .unwrap_or(false)
+        });
     }
 
     // Fast path: 0 S3 GETs whenever no orphan snapshot chunks exist!
@@ -4523,6 +4679,8 @@ fn build_chunked_manifest_and_upload(
                 chunks: Vec::new(),
                 inline_chunk_b64: None,
                 hot_page_ranges: Vec::new(),
+                db_checksum: Some(0),
+                boot_pack_key: None,
             },
             BTreeSet::new(),
         ));
@@ -4560,6 +4718,15 @@ fn build_chunked_manifest_and_upload(
     // with a different `chunk_pages` (preserves strict S3 object immutability for self & peers!).
     let rechunk_collision = index.chunk_pages() != chunk_pages
         && index.chunks().iter().any(|c| c.txid == txid);
+
+    // Capture Page 1 + B-tree structural + top live hot pages directly from chunks already in RAM
+    // (0 extra S3 GETs!) to emit a 1-RTT `.lbp` boot pack for multi-chunk DBs (> 256 KiB).
+    let live_hot_set: HashSet<u32> = live_hot_pages
+        .iter()
+        .copied()
+        .take(BOOT_PACK_MAX_PAGES)
+        .collect();
+    let boot_pack_samples: Mutex<BTreeMap<u32, Vec<u8>>> = Mutex::new(BTreeMap::new());
 
     // Helper for processing & uploading ONE single 16 MB chunk (bounded to ~16-32 MB RAM).
     let upload_one_chunk = |cidx: u32,
@@ -4615,13 +4782,31 @@ fn build_chunked_manifest_and_upload(
 
         let mut encoded_entries: Vec<(u32, Vec<u8>)> = Vec::with_capacity(count);
         let mut chunk_structural: Vec<u32> = Vec::new();
+        let mut chunk_checksum: u64 = 0;
+        let mut local_bp: Vec<(u32, Vec<u8>)> = Vec::new();
         for (i, slot) in chunk_pages_vec.into_iter().enumerate() {
             let pg = start_pg + (i as u32);
             let plain = slot.unwrap_or_else(|| vec![0u8; page_size]);
-            if hotlist_enabled && is_sqlite_btree_structural_page(pg, &plain, commit_pages) {
+            chunk_checksum ^= page_checksum(pg, &plain);
+            let is_struct = hotlist_enabled && is_sqlite_btree_structural_page(pg, &plain, commit_pages);
+            if is_struct {
                 chunk_structural.push(pg);
             }
+            if hotlist_enabled
+                && (pg == 1 || is_struct || live_hot_set.contains(&pg))
+                && local_bp.len() < BOOT_PACK_MAX_PAGES
+            {
+                local_bp.push((pg, plain.clone()));
+            }
             encoded_entries.push((pg, plain));
+        }
+        if !local_bp.is_empty() {
+            let mut bp_g = boot_pack_samples.lock();
+            for (pg, bytes) in local_bp {
+                if bp_g.len() < BOOT_PACK_MAX_PAGES || pg == 1 {
+                    bp_g.insert(pg, bytes);
+                }
+            }
         }
 
         let snap_bytes = encode_ltx_entries_with_key(
@@ -4688,6 +4873,7 @@ fn build_chunked_manifest_and_upload(
                 page_count: count as u32,
                 data_offset: snap_hdr.data_start_offset(),
                 encrypted: snap_hdr.is_encrypted(),
+                checksum: Some(chunk_checksum),
             },
             inline_b64,
             chunk_structural,
@@ -4832,6 +5018,45 @@ fn build_chunked_manifest_and_upload(
         Vec::new()
     };
 
+    // Compute O(1) whole-database cumulative XOR checksum across all chunks (present whenever
+    // every chunk carries its `checksum`, including untouched CoW chunks!).
+    let db_checksum = if final_chunks.iter().all(|c| c.checksum.is_some()) {
+        Some(
+            final_chunks
+                .iter()
+                .fold(0u64, |acc, c| acc ^ c.checksum.unwrap_or(0)),
+        )
+    } else {
+        None
+    };
+
+    // Emit a 1-RTT `.lbp` B-tree spine & hot-set boot pack when the DB didn't already fit inside
+    // `inline_chunk_b64` and we have Page 1 + structural/hot pages ready in RAM!
+    let boot_pack_key = if hotlist_enabled && inline_chunk_b64.is_none() && commit_pages > 1 {
+        let mut bp_map = boot_pack_samples.into_inner();
+        bp_map.retain(|&pg, _| pg >= 1 && pg <= commit_pages);
+        if bp_map.contains_key(&1) {
+            let bp_vec: Vec<(u32, Vec<u8>)> = bp_map.into_iter().take(BOOT_PACK_MAX_PAGES).collect();
+            if let Ok(Some(bp_bytes)) =
+                encode_boot_pack(page_size as u32, txid, &bp_vec, encryption_key)
+            {
+                let uniq = &uuid::Uuid::new_v4().simple().to_string()[..12];
+                let bp_key = format!("{prefix_slash}snapshots/boot-{txid:016x}-{uniq}.lbp");
+                if s3.put_if_none_match(&bp_key, bp_bytes).is_ok() {
+                    Some(bp_key)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     Ok((
         SnapshotManifest {
             snapshot_txid: txid,
@@ -4843,6 +5068,8 @@ fn build_chunked_manifest_and_upload(
             chunks: final_chunks,
             inline_chunk_b64,
             hot_page_ranges,
+            db_checksum,
+            boot_pack_key,
         },
         structural_set,
     ))
@@ -5079,6 +5306,9 @@ fn run_bg_warmup_job(job: BgWarmupJob) {
             return true;
         }
         let process_run = |(key, start, end, sample_loc, slot_len, entries): &CoalescedPageRun| -> bool {
+            // Acquire the global prefetch concurrency permit BEFORE inserting into `in_flight_pages`
+            // so a foreground `main_read` never stalls behind another tenant's warmup permit wait!
+            let _permit = PrefetchPermitGuard::acquire();
             // Abort cleanly if the DB closed or advanced to a newer txid before starting this run.
             // Also register uncached pages into `in_flight_pages` (singleflight!) so a foreground
             // sequential scan or concurrent query that reaches this window mid-flight coalesces
@@ -5126,7 +5356,6 @@ fn run_bg_warmup_job(job: BgWarmupJob) {
             };
             drop(arc);
 
-            let _permit = PrefetchPermitGuard::acquire();
             let started = Instant::now();
             let Ok(bytes) = s3.get_range(key, *start, *end) else {
                 return false;
@@ -5475,6 +5704,9 @@ pub struct PullReport {
     pub commit_pages: u32,
     pub bytes_written: u64,
     pub integrity_check: String,
+    /// Cumulative XOR of `page_checksum(pgno, plain_bytes)` across all pulled pages `1..=commit_pages`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db_checksum: Option<u64>,
 }
 
 /// Import an existing local SQLite database file into S3/R2 as `txid=1` (checkpointing any
@@ -5684,6 +5916,17 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages(
         if force {
             client.put_object(&key, ltx_bytes)?;
         } else {
+            // Refuse to overwrite an existing compacted/GC'd database where `ltx/0000...0001.ltx`
+            // was already GC'd but `manifest.json` or newer `ltx/` objects exist!
+            let manifest_key = format!("{prefix_slash}manifest.json");
+            match client.get_object(&manifest_key) {
+                Ok(_) => return Err(VfsError::Fenced),
+                Err(S3Error::NotFound(_)) => {}
+                Err(e) => return Err(VfsError::S3(e)),
+            }
+            if !client.list_prefix(&format!("{prefix_slash}ltx/"))?.is_empty() {
+                return Err(VfsError::Fenced);
+            }
             match client.put_if_none_match(&key, ltx_bytes) {
                 Ok(_) => {}
                 Err(S3Error::PreconditionFailed(_)) => return Err(VfsError::Fenced),
@@ -5692,10 +5935,16 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages(
         }
         len
     } else {
-        // Check prefix isn't already populated unless `--force`
+        // Check prefix isn't already populated unless `--force` (including compacted DBs whose
+        // `ltx/0000...0001.ltx` was already GC'd!).
         if !force {
-            let ltx1_key = format!("{prefix_slash}ltx/{:016x}.ltx", 1u64);
-            if client.get_object(&ltx1_key).is_ok() {
+            let manifest_key = format!("{prefix_slash}manifest.json");
+            match client.get_object(&manifest_key) {
+                Ok(_) => return Err(VfsError::Fenced),
+                Err(S3Error::NotFound(_)) => {}
+                Err(e) => return Err(VfsError::S3(e)),
+            }
+            if !client.list_prefix(&format!("{prefix_slash}ltx/"))?.is_empty() {
                 return Err(VfsError::Fenced);
             }
         }
@@ -5714,6 +5963,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages(
                 .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
             let mut entries = Vec::with_capacity(count);
             let mut structural = Vec::new();
+            let mut chunk_checksum = 0u64;
             for pg in start_pg..=end_pg {
                 let mut page = vec![0u8; page_size];
                 f.read_exact(&mut page)
@@ -5726,6 +5976,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages(
                         page[19] = 1;
                     }
                 }
+                chunk_checksum ^= page_checksum(pg, &page);
                 if is_sqlite_btree_structural_page(pg, &page, commit_pages) {
                     structural.push(pg);
                 }
@@ -5757,6 +6008,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages(
                     page_count: count as u32,
                     data_offset: snap_hdr.data_start_offset(),
                     encrypted: snap_hdr.is_encrypted(),
+                    checksum: Some(chunk_checksum),
                 },
                 sz,
                 structural,
@@ -5805,6 +6057,11 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages(
             commit_pages,
             DEFAULT_HOTLIST_MAX_PAGES,
         );
+        let db_checksum = if chunks.iter().all(|c| c.checksum.is_some()) {
+            Some(chunks.iter().fold(0u64, |acc, c| acc ^ c.checksum.unwrap_or(0)))
+        } else {
+            None
+        };
         let manifest = SnapshotManifest {
             snapshot_txid: 1,
             snapshot_key,
@@ -5815,6 +6072,8 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages(
             chunks,
             inline_chunk_b64: None,
             hot_page_ranges,
+            db_checksum,
+            boot_pack_key: None,
         };
         let manifest_json = serde_json::to_vec(&manifest).unwrap();
         let ltx_bytes = encode_chunk_commit_ltx(
@@ -5828,14 +6087,19 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages(
         let ltx_key = format!("{prefix_slash}ltx/{:016x}.ltx", 1u64);
         if force {
             client.put_object(&ltx_key, ltx_bytes)?;
+            client.put_object(&format!("{prefix_slash}manifest.json"), manifest_json)?;
         } else {
             match client.put_if_none_match(&ltx_key, ltx_bytes) {
                 Ok(_) => {}
                 Err(S3Error::PreconditionFailed(_)) => return Err(VfsError::Fenced),
                 Err(e) => return Err(VfsError::S3(e)),
             }
+            match client.put_if_none_match(&format!("{prefix_slash}manifest.json"), manifest_json) {
+                Ok(_) => {}
+                Err(S3Error::PreconditionFailed(_)) => return Err(VfsError::Fenced),
+                Err(e) => return Err(VfsError::S3(e)),
+            }
         }
-        client.put_object(&format!("{prefix_slash}manifest.json"), manifest_json)?;
         total_uploaded
     };
 
@@ -5898,6 +6162,7 @@ pub fn pull_sqlite_file_with_store_opts(
                 commit_pages: 0,
                 bytes_written: 0,
                 integrity_check: "empty".to_string(),
+                db_checksum: None,
             });
         }
     }
@@ -5917,11 +6182,12 @@ pub fn pull_sqlite_file_with_store_opts(
         }
     }
     let mut tmp_guard = UnlinkOnDrop(tmp_path.clone(), true);
-    let (txid, page_size, commit_pages, bytes_written) = {
+    let (txid, page_size, commit_pages, bytes_written, pulled_checksum) = {
         let mut g = db.state.inner.lock();
         let cp = g.commit_pages;
         let ps = g.page_size;
         let tx = g.current_txid;
+        let expected_manifest_cs = g.last_manifest_db_checksum;
         let out_file = {
             let mut oo = std::fs::OpenOptions::new();
             oo.create_new(true).write(true);
@@ -5935,8 +6201,10 @@ pub fn pull_sqlite_file_with_store_opts(
         };
         let mut writer = BufWriter::with_capacity(256 * 1024, out_file);
         let mut written = 0u64;
+        let mut acc_checksum = 0u64;
         for pgno in 1..=cp {
             let page = g.read_page(pgno)?;
+            acc_checksum ^= page_checksum(pgno, &page);
             writer
                 .write_all(&page)
                 .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
@@ -5945,7 +6213,17 @@ pub fn pull_sqlite_file_with_store_opts(
         writer
             .flush()
             .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
-        (tx, ps, cp, written)
+        if pin_txid.is_none()
+            && let Some((snap_txid, expected_cs)) = expected_manifest_cs
+            && snap_txid == tx
+            && acc_checksum != expected_cs
+        {
+            return Err(VfsError::Ltx(LtxError::PayloadChecksum {
+                expected: expected_cs,
+                actual: acc_checksum,
+            }));
+        }
+        (tx, ps, cp, written, acc_checksum)
     };
 
     std::fs::rename(&tmp_path, out_path)
@@ -5963,6 +6241,7 @@ pub fn pull_sqlite_file_with_store_opts(
         commit_pages,
         bytes_written,
         integrity_check: check,
+        db_checksum: Some(pulled_checksum),
     })
 }
 
@@ -6174,7 +6453,10 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
     // A stale SQLite `PCache` writing on top of a newer remote commit produces `new_cc <= prev_cc`
     // (or writes without ever reading Page 1 at `current_txid`). Hard-fence BEFORE uploading a
     // single byte to S3/R2!
-    let page1_dirty = g.dirty_pages.get(1);
+    let page1_dirty = g
+        .dirty_pages
+        .get(1)
+        .map_err(|e| VfsError::S3(S3Error::Config(format!("dirty spill read error: {e}"))))?;
     let new_page1_cc = page1_dirty.as_deref().and_then(page1_change_counter);
     let new_page1_db_size = page1_dirty.as_deref().and_then(page1_validated_db_size);
     if g.commit_pages > 0
@@ -6419,7 +6701,11 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         }
         let new_commit_pages = g.effective_pages_for(true);
         let schema_changed = if g.write_lease_enabled {
-            if let Some(new_p1) = g.dirty_pages.get(1) {
+            let p1_opt = g
+                .dirty_pages
+                .get(1)
+                .map_err(|e| VfsError::S3(S3Error::Config(format!("dirty spill read error: {e}"))))?;
+            if let Some(new_p1) = p1_opt {
                 if new_p1.len() >= 44 {
                     let old_cookie: Option<[u8; 4]> = g
                         .staged_pages
@@ -6448,25 +6734,60 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
             g.pending_truncate_pages = None;
             return Err(VfsError::Backpressure);
         }
+        let projected_staged = g.staged_pages.len().saturating_add(g.dirty_pages.len());
+        let should_flush = schema_changed
+            || new_commit_pages < g.commit_pages
+            || is_draining()
+            || (g.flush_max_pages > 0 && projected_staged >= g.flush_max_pages);
+        // If this commit will flush synchronously (`should_flush`) and prior batched commits are
+        // still staged/in-flight/ambiguous, drain prior commits FIRST so rolling back this
+        // transaction on a transient S3 503 can NEVER drop already-committed prior transactions!
+        if should_flush
+            && (g.has_staged()
+                || !g.flushing_pages.is_empty()
+                || g.pending_ambiguous_flush.is_some())
+        {
+            drop(g);
+            if let Err(e) = drain_all_staged_unlocked(inner, false) {
+                let mut g = inner.lock();
+                g.dirty_pages.clear();
+                g.pending_truncate_pages = None;
+                g.failed_sync_in_txn = true;
+                g.sync_fast_read();
+                return Err(e);
+            }
+            g = inner.lock();
+            if g.fenced {
+                g.dirty_pages.clear();
+                g.pending_truncate_pages = None;
+                g.failed_sync_in_txn = true;
+                g.sync_fast_read();
+                return Err(VfsError::Fenced);
+            }
+            if g.shared_readers.iter().any(|&id| Some(id) != g.writer_owner) {
+                g.publishing_commit = true;
+                g.sync_fast_read();
+                let cvar = Arc::clone(&g.readers_drained);
+                let writer = g.writer_owner;
+                while g.shared_readers.iter().any(|&id| Some(id) != writer) {
+                    cvar.wait_for(&mut g, Duration::from_millis(50));
+                }
+                g.publishing_commit = false;
+            }
+        }
+        let new_commit_pages = g.effective_pages_for(true);
         let dirty = g
             .dirty_pages
             .take_all_to_map()
             .map_err(|e| VfsError::S3(S3Error::Config(format!("dirty spill read error: {e}"))))?;
-        let projected_staged = g.staged_pages.len().saturating_add(dirty.len());
-        let should_flush_pre = schema_changed
-            || new_commit_pages < g.commit_pages
-            || is_draining()
-            || (g.flush_max_pages > 0 && projected_staged >= g.flush_max_pages);
-        // If this commit will flush synchronously (`should_flush`), snapshot the pre-merge staged
-        // state so a transient S3 503 rolls back ONLY this failed transaction instead of leaving
-        // its dirty pages stranded in `staged_pages` to be silently committed on a later flush!
-        let pre_merge_snapshot = if should_flush_pre {
+        let pre_merge_snapshot = if should_flush {
             Some((
                 g.staged_pages.clone(),
                 g.staged_commit_pages,
                 g.staged_commits,
                 g.staged_since,
                 g.commits,
+                g.last_committed_change_counter,
             ))
         } else {
             None
@@ -6489,10 +6810,6 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         g.last_write_at = Some(Instant::now());
         g.last_activity_at = Instant::now();
         g.sync_fast_read();
-        let should_flush = schema_changed
-            || new_commit_pages < g.commit_pages
-            || is_draining()
-            || (g.flush_max_pages > 0 && g.staged_pages.len() >= g.flush_max_pages);
         let bg_flush_enabled = g.flush_interval_ms > 0;
         drop(g);
         if should_flush {
@@ -6500,15 +6817,31 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                 // Roll back this failed transaction's pages from `staged_pages` (unless already
                 // fenced and cleared) AND suppress SQLite's rollback `pager_playback` writes so
                 // rollback pages can never overwrite `staged_pages` or commit rolled-back state!
-                let mut g = inner.lock();
+                let mut g = wait_for_commit_publish_slot(inner);
                 if !g.mutant_hooks.skip_batched_should_flush_rollback_suppression {
-                    if !g.fenced
+                    if g.pending_ambiguous_flush.is_some() {
+                        // PUT may have landed in S3 before the transient error: NEVER leave
+                        // `pending_ambiguous_flush` or restore `prev_staged` while SQLite rolls
+                        // back this transaction — fence so the next op catches up cleanly from S3!
+                        g.staged_pages.clear();
+                        g.staged_commit_pages = None;
+                        g.staged_commits = 0;
+                        g.staged_since = None;
+                        g.pending_ambiguous_flush = None;
+                        g.fenced = true;
+                        g.fenced_events += 1;
+                        g.pager_reset_gen = g.pager_reset_gen.wrapping_add(1);
+                        g.last_committed_change_counter = None;
+                        g.lease_held_until = None;
+                        g.lease_etag = None;
+                    } else if !g.fenced
                         && let Some((
                             prev_staged,
                             prev_staged_commit_pages,
                             prev_staged_commits,
                             prev_staged_since,
                             prev_commits,
+                            prev_cc,
                         )) = pre_merge_snapshot
                     {
                         g.staged_pages = prev_staged;
@@ -6517,13 +6850,14 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                         g.staged_since = prev_staged_since;
                         g.commits = prev_commits;
                         g.writer_base_commits = Some(prev_commits);
-                        g.last_committed_change_counter = None;
+                        g.last_committed_change_counter = prev_cc;
                         g.pager_reset_gen = g.pager_reset_gen.wrapping_add(1);
                     }
                     g.dirty_pages.clear();
                     g.pending_truncate_pages = None;
                     g.failed_sync_in_txn = true;
                 }
+                g.publishing_commit = false;
                 g.sync_fast_read();
                 return Err(e);
             }
@@ -6561,7 +6895,6 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         let s3 = Arc::clone(&g.s3);
         let prefix = g.prefix.clone();
         let prev_manifest_etag = g.last_manifest_etag.clone();
-        let prev_compacted_txid = g.last_compacted_txid;
         let lease_deadline = if g.write_lease_enabled {
             g.lease_held_until
         } else {
@@ -6588,8 +6921,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                         &mkey,
                         &key,
                         next_txid,
-                        prev_manifest_etag.as_deref(),
-                        prev_compacted_txid,
+                        prev_manifest_etag.as_ref().map(|(e, t)| (e.as_str(), *t)),
                     )
                 }
             }
@@ -6752,7 +7084,7 @@ fn flush_staged_unlocked_impl(
                     .map(|rec| !rec.owner.is_empty() && rec.owner != my_node_id)
                     .unwrap_or(false);
                 if stolen {
-                    let mut g = inner.lock();
+                    let mut g = wait_for_commit_publish_slot(inner);
                     if !g.mutant_hooks.skip_staged_clear_on_batched_fence {
                         g.staged_pages.clear();
                         g.staged_commit_pages = None;
@@ -6765,6 +7097,7 @@ fn flush_staged_unlocked_impl(
                     g.lease_held_until = None;
                     g.lease_etag = None;
                     g.pending_ambiguous_flush = None;
+                    g.publishing_commit = false;
                     g.sync_fast_read();
                     return Err(VfsError::Fenced);
                 }
@@ -6802,7 +7135,7 @@ fn flush_staged_unlocked_impl(
                         txid_p,
                     ) {
                         if matches!(e, VfsError::Fenced) {
-                            let mut g = inner.lock();
+                            let mut g = wait_for_commit_publish_slot(inner);
                             g.pending_ambiguous_flush = None;
                             if !g.mutant_hooks.skip_staged_clear_on_batched_fence {
                                 g.staged_pages.clear();
@@ -6815,13 +7148,14 @@ fn flush_staged_unlocked_impl(
                             g.last_committed_change_counter = None;
                             g.lease_held_until = None;
                             g.lease_etag = None;
+                            g.publishing_commit = false;
                             g.sync_fast_read();
                         }
                         return Err(e);
                     }
                     // Our own ambiguous PUT succeeded! Advance current_txid, update page_locations
                     // AND invalidate/promote L1 cache so `g.cache` never serves stale pre-PUT pages!
-                    let mut g = inner.lock();
+                    let mut g = wait_for_commit_publish_slot(inner);
                     g.pending_ambiguous_flush = None;
                     for (slot, &pgno) in pgnos_p.iter().enumerate() {
                         let (start, _end) = hdr_p.page_byte_range(slot);
@@ -6852,15 +7186,17 @@ fn flush_staged_unlocked_impl(
                             }
                         }
                         g.staged_commit_pages = None;
+                        g.publishing_commit = false;
                         g.sync_fast_read();
                         g.maybe_auto_compact();
                         return Ok(true);
                     }
+                    g.publishing_commit = false;
                     g.sync_fast_read();
                     // Newer commits arrived after the ambiguous PUT: fall through and flush them as txid+1!
                 } else {
                     // Different CRC64 at `txid_p`: a competing writer truly beat us -> fence!
-                    let mut g = inner.lock();
+                    let mut g = wait_for_commit_publish_slot(inner);
                     g.pending_ambiguous_flush = None;
                     if !g.mutant_hooks.skip_staged_clear_on_batched_fence {
                         g.staged_pages.clear();
@@ -6874,6 +7210,7 @@ fn flush_staged_unlocked_impl(
                     g.last_committed_change_counter = None;
                     g.lease_held_until = None;
                     g.lease_etag = None;
+                    g.publishing_commit = false;
                     g.sync_fast_read();
                     return Err(VfsError::Fenced);
                 }
@@ -6957,9 +7294,9 @@ fn flush_staged_unlocked_impl(
         Err(e) => Err(VfsError::S3(e)),
     };
 
-    let mut g = inner.lock();
     match verified_res {
         Ok(()) => {
+            let mut g = inner.lock();
             let flushed = std::mem::take(&mut g.flushing_pages);
             g.flushing_commit_pages = None;
             let tag = hdr.payload_crc64 ^ (hdr.timestamp_ms as u64);
@@ -7016,6 +7353,7 @@ fn flush_staged_unlocked_impl(
                 attempted_txid = next_txid,
                 "BATCHED FLUSH FENCED BY S3 412 If-None-Match: *! Clearing staged write-back buffer"
             );
+            let mut g = wait_for_commit_publish_slot(inner);
             if !g.mutant_hooks.skip_staged_clear_on_batched_fence {
                 g.flushing_pages.clear();
                 g.flushing_commit_pages = None;
@@ -7038,10 +7376,12 @@ fn flush_staged_unlocked_impl(
             g.lease_held_until = None;
             g.lease_etag = None;
             g.pending_ambiguous_flush = None;
+            g.publishing_commit = false;
             g.sync_fast_read();
             Err(VfsError::Fenced)
         }
         Err(e) => {
+            let mut g = inner.lock();
             // Merge flushing_pages back UNDER any newer staged_pages so next flush retries safely,
             // and trim to `staged_commit_pages` so truncated pages from the earlier flush cannot resurrect!
             let prev_flushing = std::mem::take(&mut g.flushing_pages);
@@ -7936,15 +8276,21 @@ fn ensure_write_lease_unlocked(
             g.writer_base_reset_gen = Some(g.pager_reset_gen);
             return Ok(());
         }
-        if g.lease_held_until
-            .map(|t| t > Instant::now())
-            .unwrap_or(false)
+        if !g.fenced
+            && g.lease_held_until
+                .map(|t| t > Instant::now())
+                .unwrap_or(false)
         {
             g.writer_owner = Some(file_id);
             g.writer_lock_level = g.writer_lock_level.max(ffi::SQLITE_LOCK_RESERVED);
             g.writer_base_commits = Some(g.commits);
             g.writer_base_reset_gen = Some(g.pager_reset_gen);
             return Ok(());
+        }
+        if g.fenced && prev_lock >= ffi::SQLITE_LOCK_SHARED {
+            // Must drop SHARED so `main_lock(SHARED)` catches up cleanly before writing.
+            release_tentative_writer(&mut g);
+            return Err(ffi::SQLITE_BUSY);
         }
         // If this connection ALREADY held `RESERVED` and the lease expired while yielding,
         // return `SQLITE_BUSY` without clearing `writer_owner` so SQLite unlocks cleanly.
@@ -7977,12 +8323,15 @@ fn ensure_write_lease_unlocked(
     let req_started = Instant::now();
     match try_claim_or_request_yield(&s3, &lock_key, &node_id, advertise_addr.as_deref(), ttl_ms) {
         LeaseClaim::Claimed { etag, epoch } => {
-            if held_reserved_before {
-                // This connection ALREADY holds `RESERVED` and has likely already read B-tree data
-                // pages (`self_read_data == true`), so we MUST NOT mutate `page_index`/`cache`
-                // underneath it. Probe S3 read-only off-lock: if ZERO newer commits exist, we can
-                // safely renew `lease_held_until` and proceed immediately; if S3 advanced, abort
-                // immediately with `SQLITE_BUSY_SNAPSHOT` so SQLite unlocks and retries fresh!
+            if prev_lock >= ffi::SQLITE_LOCK_SHARED {
+                // This connection ALREADY holds `SHARED` (or `RESERVED`) — e.g., an autocommit
+                // write, `BEGIN IMMEDIATE`, or `BEGIN DEFERRED` whose SELECT hit SQLite's `PCache`!
+                // NEVER mutate `page_index`/`cache` in-place while `file_id` holds `SHARED`
+                // (a `BEGIN DEFERRED` keeps `SHARED` after `SQLITE_BUSY`!). Instead probe S3
+                // read-only off-lock: if ZERO newer commits exist, adopt the lease immediately;
+                // if S3 advanced, save our claimed lease, mark `fenced = true` so the next
+                // `NONE -> SHARED` lock catches up cleanly after `SHARED` unlocks, and return
+                // `SQLITE_BUSY`!
                 let remote_unchanged = match s3.list_prefix_after(&ltx_prefix, start_after.as_deref())
                 {
                     Ok(objs) => {
@@ -7992,17 +8341,26 @@ fn ensure_write_lease_unlocked(
                         if any_newer_ltx {
                             false
                         } else if pin_txid.is_none() {
-                            let m_res = if let Some(ref et) = last_manifest_etag {
-                                s3.get_object_if_none_match(&manifest_key, et)
+                            if last_manifest_etag
+                                .as_ref()
+                                .is_some_and(|(_, stx)| *stx > base_txid)
+                            {
+                                false
                             } else {
-                                s3.get_object(&manifest_key).map(Some)
-                            };
-                            match m_res {
-                                Ok(None) | Err(S3Error::NotFound(_)) => true,
-                                Ok(Some(obj)) => serde_json::from_slice::<SnapshotManifest>(&obj.body)
-                                    .map(|m| m.snapshot_txid <= base_txid)
-                                    .unwrap_or(false),
-                                Err(_) => false,
+                                let m_res = if let Some((ref et, _)) = last_manifest_etag {
+                                    s3.get_object_if_none_match(&manifest_key, et)
+                                } else {
+                                    s3.get_object(&manifest_key).map(Some)
+                                };
+                                match m_res {
+                                    Ok(None) | Err(S3Error::NotFound(_)) => true,
+                                    Ok(Some(obj)) => {
+                                        serde_json::from_slice::<SnapshotManifest>(&obj.body)
+                                            .map(|m| m.snapshot_txid <= base_txid)
+                                            .unwrap_or(false)
+                                    }
+                                    Err(_) => false,
+                                }
                             }
                         } else {
                             true
@@ -8011,27 +8369,41 @@ fn ensure_write_lease_unlocked(
                     Err(_) => false,
                 };
                 let mut g = inner.lock();
-                if g.yielding
-                    || !remote_unchanged
-                    || g.pending_refresh.is_some()
-                    || g.commits != shared_commits
-                    || g.pager_reset_gen != shared_reset_gen
-                    || last_seen_reset_gen != g.pager_reset_gen
-                {
-                    return Err(ffi::SQLITE_BUSY);
-                }
                 let safety_ms = ((ttl_ms * 3) / 4).min(ttl_ms - 800).max(400) as u64;
                 let candidate = req_started + Duration::from_millis(safety_ms);
-                if candidate <= Instant::now() {
-                    g.lease_held_until = None;
-                    g.lease_etag = None;
+                if g.yielding || candidate <= Instant::now() {
+                    if !held_reserved_before {
+                        release_tentative_writer(&mut g);
+                    }
+                    if candidate <= Instant::now() {
+                        g.lease_held_until = None;
+                        g.lease_etag = None;
+                    }
                     return Err(ffi::SQLITE_BUSY);
                 }
+                // Record the newly claimed lease so the immediate retry after `SHARED` unlocks
+                // catches up via `force_fence_catchup` and re-enters `RESERVED` in ~50 ns!
                 g.lease_held_until = Some(candidate);
                 g.lease_etag = Some(etag);
                 g.lease_epoch = epoch;
                 g.known_owner_id = Some(g.node_id.clone());
                 g.known_owner_addr = g.advertise_addr.clone();
+                if !remote_unchanged
+                    || g.pending_refresh.is_some()
+                    || g.commits != shared_commits
+                    || g.pager_reset_gen != shared_reset_gen
+                    || last_seen_reset_gen != g.pager_reset_gen
+                {
+                    if !remote_unchanged {
+                        g.fenced = true;
+                        g.pager_reset_gen = g.pager_reset_gen.wrapping_add(1);
+                        g.sync_fast_read();
+                    }
+                    if !held_reserved_before {
+                        release_tentative_writer(&mut g);
+                    }
+                    return Err(ffi::SQLITE_BUSY);
+                }
                 g.fenced = false;
                 g.last_write_at = Some(Instant::now());
                 g.writer_base_commits = Some(g.commits);
@@ -8701,6 +9073,49 @@ pub fn effective_txid_for_prefix(prefix: Option<&str>) -> Option<u64> {
 /// Ensure open read-replica DB(s) matching `prefix` (or all open DBs when `None`) are caught up
 /// to at least `target_txid` before serving a read request.
 ///
+/// Compute a deterministic 32-bit hash of a normalized database prefix for causal session bookmarks.
+pub fn bookmark_prefix_hash(prefix: &str) -> u32 {
+    let clean = prefix.trim_matches('/');
+    (page_checksum(0, clean.as_bytes()) & 0xFFFF_FFFF) as u32
+}
+
+/// Encode a compact, URL-safe causal session bookmark (`lb1_<8-hex-prefix-hash>_<txid>`).
+/// Pass between microservices, browser cookies, or HTTP headers for zero-proxy read-your-writes
+/// causal consistency on raw S3/R2!
+pub fn encode_bookmark(prefix: &str, txid: u64) -> String {
+    format!("lb1_{:08x}_{txid}", bookmark_prefix_hash(prefix))
+}
+
+/// Decode a causal session bookmark into `(prefix_hash, txid)`. Returns `None` on malformed tokens.
+pub fn decode_bookmark(token: &str) -> Option<(u32, u64)> {
+    let rest = token.trim().strip_prefix("lb1_")?;
+    let (hex_hash, tx_str) = rest.split_once('_')?;
+    if hex_hash.len() != 8 || !hex_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let hash = u32::from_str_radix(hex_hash, 16).ok()?;
+    let txid = tx_str.parse::<u64>().ok()?;
+    Some((hash, txid))
+}
+
+/// Catch up any open pooled handle matching `prefix` to at least the transaction recorded in
+/// `token` (`0` RTTs when already caught up; rejects cross-prefix or malformed bookmarks fail-closed).
+pub fn catch_up_to_bookmark(
+    prefix: &str,
+    token: &str,
+    max_wait_ms: u64,
+) -> Result<u64, VfsError> {
+    let (expected_hash, target_txid) = decode_bookmark(token).ok_or_else(|| {
+        VfsError::S3(S3Error::Config(format!("invalid litebucket bookmark {token:?}")))
+    })?;
+    if expected_hash != bookmark_prefix_hash(prefix) {
+        return Err(VfsError::S3(S3Error::Config(format!(
+            "bookmark {token:?} does not match prefix {prefix:?}"
+        ))));
+    }
+    catch_up_to_txid(Some(prefix), target_txid, max_wait_ms)
+}
+
 /// Fast path (~50 ns, zero S3 calls): if `effective_txid_for_prefix(prefix) >= target_txid`,
 /// returns immediately. Otherwise polls `catch_up_inner()` in a bounded loop up to `max_wait_ms`
 /// (capped at 2000 ms, sleeping 25 ms between polls) so a Standby replica seamlessly waits for
@@ -9292,6 +9707,7 @@ impl S3SqliteDb {
                 None => DbPageCache::local(opts.cache_pages),
             },
             disk_cache: None,
+            warmup_mode: opts.warmup_mode,
             hotlist_enabled: opts.hotlist,
             manifest_hot_ranges: Vec::new(),
             structural_pages: BTreeSet::new(),
@@ -9305,6 +9721,7 @@ impl S3SqliteDb {
             cold_scatter_warnings: 0,
             range_latency: RangeLatencyStats::default(),
             last_manifest_etag: None,
+            last_manifest_db_checksum: None,
             dirty_pages: {
                 let mut dbuf = DirtyPageBuffer::new_with_key(
                     DEFAULT_PAGE_SIZE,
@@ -9707,23 +10124,29 @@ impl S3SqliteDb {
                 chunks: Vec::new(),
                 inline_chunk_b64: None,
                 hot_page_ranges: Vec::new(),
+                db_checksum: Some(0),
+                boot_pack_key: None,
             });
         }
         let total_chunks = cp.div_ceil(chunk_pages);
         let mut chunks = Vec::with_capacity(total_chunks as usize);
         let mut discovered_structural = Vec::new();
+        let mut total_checksum = 0u64;
         for cidx in 0..total_chunks {
             let start_pg = cidx * chunk_pages + 1;
             let end_pg = ((cidx + 1) * chunk_pages).min(cp);
             let count = (end_pg - start_pg + 1) as usize;
             let mut entries = Vec::with_capacity(count);
+            let mut chunk_checksum = 0u64;
             for pg in start_pg..=end_pg {
                 let plain = g.read_page(pg)?;
+                chunk_checksum ^= page_checksum(pg, &plain);
                 if g.hotlist_enabled && is_sqlite_btree_structural_page(pg, &plain, cp) {
                     discovered_structural.push(pg);
                 }
                 entries.push((pg, plain));
             }
+            total_checksum ^= chunk_checksum;
             let snap_bytes = encode_ltx_entries_with_key(
                 LTX_FLAG_SNAPSHOT,
                 ps as u32,
@@ -9745,6 +10168,7 @@ impl S3SqliteDb {
                 page_count: count as u32,
                 data_offset: snap_hdr.data_start_offset(),
                 encrypted: true,
+                checksum: Some(chunk_checksum),
             });
         }
         let snapshot_key = chunks.first().map(|c| c.key.clone()).unwrap_or_default();
@@ -9776,6 +10200,8 @@ impl S3SqliteDb {
             chunks,
             inline_chunk_b64: None,
             hot_page_ranges,
+            db_checksum: Some(total_checksum),
+            boot_pack_key: None,
         })
     }
 
@@ -9798,6 +10224,51 @@ impl S3SqliteDb {
     pub fn stats(&self) -> VfsStats {
         let g = self.state.inner.lock();
         stats_from_inner(&g)
+    }
+
+    /// Return a compact causal session bookmark (`lb1_<prefix_hash>_<txid>`) representing this
+    /// handle's current durable S3/R2 state (Cloudflare D1 Sessions API parity on raw S3/R2!).
+    pub fn bookmark(&self) -> String {
+        let g = self.state.inner.lock();
+        encode_bookmark(&g.prefix, g.current_txid)
+    }
+
+    /// Flush any staged `SyncMode::Batched` commits to S3/R2 and return a durable causal session
+    /// bookmark guaranteed to include every write committed on this handle.
+    pub fn flush_and_bookmark(&self) -> Result<String, VfsError> {
+        self.flush()?;
+        Ok(self.bookmark())
+    }
+
+    /// Ensure this handle has observed at least the transaction recorded in `bookmark`
+    /// (`0` RTTs when `current_txid >= target_txid`; targeted catch-up otherwise). Rejects
+    /// malformed or cross-prefix bookmarks fail-closed.
+    pub fn at_least_bookmark(&mut self, token: &str) -> Result<u64, VfsError> {
+        let (expected_hash, target_txid) = decode_bookmark(token).ok_or_else(|| {
+            VfsError::S3(S3Error::Config(format!("invalid litebucket bookmark {token:?}")))
+        })?;
+        let my_hash = {
+            let g = self.state.inner.lock();
+            bookmark_prefix_hash(&g.prefix)
+        };
+        if expected_hash != my_hash {
+            return Err(VfsError::S3(S3Error::Config(format!(
+                "bookmark {token:?} does not match this database prefix"
+            ))));
+        }
+        let cur = self.state.inner.lock().current_txid;
+        if cur >= target_txid {
+            return Ok(cur);
+        }
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            self.catch_up()?;
+            let now_txid = self.state.inner.lock().current_txid;
+            if now_txid >= target_txid || Instant::now() >= deadline {
+                return Ok(now_txid);
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
     }
 
     /// Force an immediate S3 durability barrier for any staged or in-flight `SyncMode::Batched` commits.
@@ -9948,11 +10419,20 @@ impl S3SqliteDb {
     /// Pull any newer LTX headers/indices from S3 (invalidating modified pages in our LRU cache)
     /// and reset SQLite's lightweight pager/schema cache whenever remote txid advanced.
     pub fn catch_up(&mut self) -> Result<u64, VfsError> {
-        let applied = self.state.inner.lock().catch_up_inner()?;
+        let mut g = wait_for_commit_publish_slot(&self.state.inner);
+        let res = g.catch_up_inner();
+        g.publishing_commit = false;
+        g.sync_fast_read();
+        drop(g);
+        let applied = res?;
         if applied > 0 {
             self.reopen_conn()?;
         }
         Ok(applied)
+    }
+
+    pub(crate) fn recover_conn(&mut self) -> Result<(), VfsError> {
+        self.reopen_conn()
     }
 
     /// Reopen the lightweight rusqlite Connection on the same registered `S3DbState`
@@ -10166,7 +10646,15 @@ unsafe extern "C" fn main_close(file: *mut ffi::sqlite3_file) -> c_int {
                 }
                 let _ = g.apply_pending_refresh_if_idle();
             }
-            if let Err(e) = drain_all_staged_unlocked(&state.inner, false) {
+            // On final handle close (`strong_count <= 2`), unconditionally drain ALL staged &
+            // in-flight writes; when other pooled handles remain open, perform a single flush pass
+            // so closing one idle pooled connection cannot spin indefinitely under active writes.
+            let flush_res = if Arc::strong_count(&state.inner) <= 2 {
+                drain_all_staged_unlocked(&state.inner, false)
+            } else {
+                flush_staged_unlocked(&state.inner)
+            };
+            if let Err(e) = flush_res {
                 let prefix = state.inner.lock().prefix.clone();
                 warn!(%prefix, error = %e, "s3ltx flush on close failed");
             }
@@ -10246,6 +10734,9 @@ unsafe extern "C" fn main_read(
         let req_len = i_amt as usize;
 
         if req_start >= total_bytes {
+            if is_header_version_probe {
+                f.last_seen_reset_gen = g.pager_reset_gen;
+            }
             out.fill(0);
             return ffi::SQLITE_IOERR_SHORT_READ;
         }
@@ -10269,6 +10760,10 @@ unsafe extern "C" fn main_read(
                     continue;
                 }
                 CopyPageResult::Fetch(plan) => plan,
+                CopyPageResult::Err(e) => {
+                    set_last_vfs_error(format!("read failed for pgno {pgno}: {e}"));
+                    return ffi::SQLITE_IOERR_READ;
+                }
             };
             // Register singleflight entries for EVERY page in `plan.batch` so concurrent readers
             // hitting this page (or any neighbor in our coalesced batch) wait on this single HTTP
@@ -10291,6 +10786,8 @@ unsafe extern "C" fn main_read(
             };
             // Drop `state.inner.lock()` across the S3 HTTP Range GET + AES-GCM decryption so
             // cold page faults on large DBs NEVER block concurrent warm readers or writers!
+            // Keep `g` moved/uninitialized while `flight_guard` is live so any panic unwind drops
+            // `g_inner` BEFORE `flight_guard` and can never self-deadlock on `state.inner.lock()`.
             drop(g);
             let started = Instant::now();
             let page = match plan.s3.get_range(&plan.loc.key, plan.batch_start, plan.batch_end) {
@@ -10303,12 +10800,12 @@ unsafe extern "C" fn main_read(
                             return ffi::SQLITE_IOERR_READ;
                         }
                     };
-                    g = state.inner.lock();
-                    g.range_latency.record(elapsed);
-                    let commit_pages = g.commit_pages;
+                    let mut g_inner = state.inner.lock();
+                    g_inner.range_latency.record(elapsed);
+                    let commit_pages = g_inner.commit_pages;
                     let mut target_page = None;
                     for (idx, (b_pgno, b_start, page)) in decoded.into_iter().enumerate() {
-                        let still_current = g
+                        let still_current = g_inner
                             .page_index
                             .get(b_pgno)
                             .map(|cur_loc| cur_loc.key == plan.loc.key && cur_loc.start == b_start)
@@ -10317,24 +10814,24 @@ unsafe extern "C" fn main_read(
                             target_page = Some((still_current, page));
                         } else if still_current {
                             if is_sqlite_btree_structural_page(b_pgno, &page, commit_pages) {
-                                g.cache.insert_main(b_pgno, page);
+                                g_inner.cache.insert_main(b_pgno, page);
                             } else {
-                                g.cache.insert(b_pgno, page);
+                                g_inner.cache.insert(b_pgno, page);
                             }
                         }
                     }
                     let result = if let Some((still_current, page)) = target_page {
-                        let overridden = (is_writer && g.dirty_pages.contains_key(pgno))
-                            || g.staged_pages.contains_key(&pgno)
-                            || g.flushing_pages.contains_key(&pgno);
+                        let overridden = (is_writer && g_inner.dirty_pages.contains_key(pgno))
+                            || g_inner.staged_pages.contains_key(&pgno)
+                            || g_inner.flushing_pages.contains_key(&pgno);
                         if still_current && !overridden {
                             // Insert requested page LAST so read-ahead never evicts it from tiny L1.
                             // Page 1 & B-tree interior pages enter S3-FIFO Main directly so sequential
                             // table scans can never evict B-tree roots.
                             if is_sqlite_btree_structural_page(pgno, &page, commit_pages) {
-                                g.cache.insert_main(pgno, page.clone());
+                                g_inner.cache.insert_main(pgno, page.clone());
                             } else {
-                                g.cache.insert(pgno, page.clone());
+                                g_inner.cache.insert(pgno, page.clone());
                             }
                             Some(page)
                         } else {
@@ -10345,7 +10842,8 @@ unsafe extern "C" fn main_read(
                         None
                     };
                     // Wake all coalesced readers AFTER pages are inserted into L1!
-                    flight_guard.finish_with_guard(&mut g);
+                    flight_guard.finish_with_guard(&mut g_inner);
+                    g = g_inner;
                     match result {
                         Some(page) => page,
                         None => continue,
@@ -10353,8 +10851,9 @@ unsafe extern "C" fn main_read(
                 }
                 Err(S3Error::NotFound(_)) => {
                     // Rare concurrent compaction GC 404: re-acquire lock and recover via manifest.
-                    g = state.inner.lock();
-                    flight_guard.finish_with_guard(&mut g);
+                    let mut g_inner = state.inner.lock();
+                    flight_guard.finish_with_guard(&mut g_inner);
+                    g = g_inner;
                     match g.read_page_for(pgno, is_writer) {
                         Ok(page) => page,
                         Err(e) => {
@@ -10461,12 +10960,15 @@ unsafe extern "C" fn main_write(
             let page = if in_page == 0 && take == page_size {
                 src[written..written + take].to_vec()
             } else {
-                let mut base = if let Some(existing) = g.dirty_pages.get(pgno) {
-                    existing
-                } else {
-                    match g.read_page(pgno) {
+                let mut base = match g.dirty_pages.get(pgno) {
+                    Ok(Some(existing)) => existing,
+                    Ok(None) => match g.read_page(pgno) {
                         Ok(p) => p,
                         Err(_) => return ffi::SQLITE_IOERR_WRITE,
+                    },
+                    Err(e) => {
+                        set_last_vfs_error(format!("dirty spill read failed for pgno {pgno}: {e}"));
+                        return ffi::SQLITE_IOERR_WRITE;
                     }
                 };
                 base[in_page..in_page + take].copy_from_slice(&src[written..written + take]);
@@ -10641,7 +11143,7 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
         }
 
         if prev == ffi::SQLITE_LOCK_NONE && e_lock >= ffi::SQLITE_LOCK_SHARED {
-            let (bg_refresh_arc, snap_commits, snap_reset_gen) = {
+            let (bg_refresh_arc, snap_commits, snap_reset_gen, is_empty_db) = {
                 let mut g = state.inner.lock();
                 // Reject new SHARED locks while another connection holds PENDING (draining
                 // existing readers before EXCLUSIVE) or is in its brief commit-publish window;
@@ -10665,7 +11167,11 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                     }
                     if needs_reload_sync && g.pin_txid.is_none() {
                         g.pending_refresh = None;
-                        let _ = g.load_initial_index();
+                        if g.load_initial_index().is_err() {
+                            g.pending_refresh = Some(PendingRemoteRefresh::NeedsReload);
+                            g.sync_fast_read();
+                            return ffi::SQLITE_BUSY;
+                        }
                     }
                 }
                 let force_fence_catchup = g.fenced
@@ -10700,12 +11206,19 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                 } else {
                     None
                 };
+                let is_empty_db = g.effective_pages_for(false) == 0;
                 g.shared_readers.insert(file_id);
-                (bg, g.commits, g.pager_reset_gen)
+                (bg, g.commits, g.pager_reset_gen, is_empty_db)
             };
             f.lock_level = e_lock;
             f.shared_commits = snap_commits;
             f.shared_reset_gen = snap_reset_gen;
+            if is_empty_db {
+                // Empty 0-byte DBs never execute SQLite's 16-byte `dbFileVers` probe at offset 24;
+                // sync `last_seen_reset_gen` here so a subsequent `SHARED -> RESERVED` write never
+                // livelocks on `last_seen_reset_gen != g.pager_reset_gen`!
+                f.last_seen_reset_gen = snap_reset_gen;
+            }
             if let Some(arc) = bg_refresh_arc {
                 spawn_background_catch_up(arc);
             }
@@ -11692,6 +12205,7 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
             None => DbPageCache::shared_global(),
         },
         disk_cache: None,
+        warmup_mode,
         hotlist_enabled,
         manifest_hot_ranges: Vec::new(),
         structural_pages: BTreeSet::new(),
@@ -11705,6 +12219,7 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         cold_scatter_warnings: 0,
         range_latency: RangeLatencyStats::default(),
         last_manifest_etag: None,
+        last_manifest_db_checksum: None,
         dirty_pages: DirtyPageBuffer::new_with_key(
             DEFAULT_PAGE_SIZE,
             dirty_spill_pages,
@@ -13986,6 +14501,8 @@ mod tests {
             chunks: Vec::new(),
             inline_chunk_b64: None,
             hot_page_ranges: Vec::new(),
+            db_checksum: None,
+            boot_pack_key: None,
         };
         let gc_res = gc_and_rollup_ltx_history_with_config(
             &store4,
@@ -14275,6 +14792,7 @@ mod tests {
             page_count: 10,
             data_offset: 68,
             encrypted: false,
+            checksum: None,
         }];
         idx.set_base_chunks_at(4096, newer_chunks, 51);
         assert_eq!(idx.base_snapshot_txid(), 51);
@@ -15242,6 +15760,8 @@ mod tests {
             chunks: Vec::new(),
             inline_chunk_b64: None,
             hot_page_ranges: Vec::new(),
+            db_checksum: None,
+            boot_pack_key: None,
         };
         assert!(validate_snapshot_manifest(&base, "app/", false).is_ok());
 
@@ -15558,6 +16078,8 @@ mod tests {
             chunks: Vec::new(),
             inline_chunk_b64: None,
             hot_page_ranges: ranges,
+            db_checksum: None,
+            boot_pack_key: None,
         };
         validate_snapshot_manifest(&manifest, "big/", false).unwrap();
     }
@@ -16277,6 +16799,7 @@ mod tests {
                 page_count: chunk_pages,
                 data_offset: 16_456,
                 encrypted: false,
+                checksum: None,
             })
             .collect();
         let manifest = SnapshotManifest {
@@ -16289,6 +16812,8 @@ mod tests {
             chunks,
             inline_chunk_b64: None,
             hot_page_ranges: vec![[1, 1]],
+            db_checksum: None,
+            boot_pack_key: None,
         };
         store
             .put_object("ten-gb/manifest.json", serde_json::to_vec(&manifest).unwrap())
@@ -17601,5 +18126,233 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
             .unwrap();
         assert_eq!(cnt, 1);
+    }
+
+    #[test]
+    fn push_without_force_refuses_to_overwrite_compacted_gcd_prefix() {
+        let store = Arc::new(MemStore::default());
+        let prefix = "push-gcd-guard";
+        let mut opts = S3VfsOptions::new(prefix);
+        opts.retain_txids = 1;
+        opts.retain_duration_secs = 0;
+        let db = S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
+        db.conn()
+            .execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a');")
+            .unwrap();
+        db.conn().execute("INSERT INTO t VALUES (2, 'b')", []).unwrap();
+        db.conn().execute("INSERT INTO t VALUES (3, 'c')", []).unwrap();
+        db.compact_and_gc().unwrap();
+        // `ltx/0000...0001.ltx` was GC'd, leaving `manifest.json` + snapshots!
+        assert!(store.get_object(&format!("{prefix}/ltx/{:016x}.ltx", 1u64)).is_err());
+
+        let tmp = std::env::temp_dir().join(format!("lb-push-guard-{}.sqlite3", uuid::Uuid::new_v4()));
+        {
+            let c = open_local_sqlite(&tmp).unwrap();
+            c.execute_batch("CREATE TABLE x (id INT); INSERT INTO x VALUES (99);").unwrap();
+        }
+        let err = push_sqlite_file_with_store_opts(store.clone(), prefix, &tmp, false, None)
+            .unwrap_err();
+        assert!(
+            matches!(err, VfsError::Fenced),
+            "push without --force must reject compacted/GC'd prefix, got {err}"
+        );
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn batched_should_flush_drains_prior_commit_so_503_on_t2_never_loses_t1() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct FailNthPutStore {
+            inner: Arc<MemStore>,
+            puts: AtomicUsize,
+            fail_on_put: AtomicUsize,
+            enabled: AtomicBool,
+        }
+        impl BlockingObjectStore for FailNthPutStore {
+            fn ensure_bucket(&self) -> Result<(), S3Error> {
+                self.inner.ensure_bucket()
+            }
+            fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
+                self.inner.get_object(key)
+            }
+            fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<bytes::Bytes, S3Error> {
+                self.inner.get_range(key, start, end_inclusive)
+            }
+            fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+                self.inner.put_object(key, body)
+            }
+            fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+                if self.enabled.load(Ordering::SeqCst) {
+                    let n = self.puts.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == self.fail_on_put.load(Ordering::SeqCst) {
+                        return Err(S3Error::Status {
+                            status: 503,
+                            key: key.to_string(),
+                            body: "simulated pre-write 503".into(),
+                        });
+                    }
+                }
+                self.inner.put_if_none_match(key, body)
+            }
+            fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error> {
+                self.inner.put_if_match(key, body, etag)
+            }
+            fn delete_object(&self, key: &str) -> Result<(), S3Error> {
+                self.inner.delete_object(key)
+            }
+            fn list_prefix(&self, prefix: &str) -> Result<Vec<ListedObject>, S3Error> {
+                self.inner.list_prefix(prefix)
+            }
+            fn metrics_snapshot(&self) -> litebucket_cas::S3MetricsSnapshot {
+                self.inner.metrics_snapshot()
+            }
+            fn reset_metrics(&self) {
+                self.inner.reset_metrics()
+            }
+        }
+
+        let inner = Arc::new(MemStore::default());
+        let faulty = Arc::new(FailNthPutStore {
+            inner: Arc::clone(&inner),
+            puts: AtomicUsize::new(0),
+            fail_on_put: AtomicUsize::new(2), // 1st put = T1 drain succeeds, 2nd put = T2 fails!
+            enabled: AtomicBool::new(false),
+        });
+        let prefix = "batched-drain-t1-before-t2";
+        let mut opts = S3VfsOptions::new(prefix);
+        opts.sync_mode = SyncMode::Batched;
+        opts.flush_interval_ms = 0;
+        opts.flush_max_pages = 64;
+        opts.write_lease = true;
+        let db = S3SqliteDb::open_with_store(faulty.clone(), opts).unwrap();
+        db.conn()
+            .execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);")
+            .unwrap();
+        db.flush().unwrap();
+
+        // T1 stays staged locally (no schema change, below flush_max_pages)
+        db.conn().execute("INSERT INTO t VALUES (1, 't1-committed')", []).unwrap();
+        assert!(db.state.inner.lock().has_staged());
+
+        // Enable fault injection: PUT #1 (T1 drain) succeeds, PUT #2 (T2 DDL) hits 503!
+        faulty.enabled.store(true, Ordering::SeqCst);
+        let t2_res = db
+            .conn()
+            .execute_batch("CREATE TABLE t2 (id INTEGER PRIMARY KEY);");
+        assert!(t2_res.is_err(), "T2 DDL must fail on 503");
+
+        // T1 MUST be durably persisted in S3 (never lost by T2's rollback!), and T2 must NOT exist!
+        let verifier = S3SqliteDb::open_with_store(inner, S3VfsOptions::new(prefix)).unwrap();
+        let cnt: i64 = verifier
+            .conn()
+            .query_row("SELECT COUNT(*) FROM t WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cnt, 1, "already-committed T1 must survive T2 synchronous flush failure");
+        let t2_exists: i64 = verifier
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='t2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(t2_exists, 0, "failed T2 DDL must not leak into S3");
+    }
+
+    #[test]
+    fn phase_b_db_checksum_boot_pack_and_causal_bookmarks_end_to_end() {
+        let store = Arc::new(MemStore::default());
+        let prefix = "phase-b-e2e";
+        let key = EncryptionKey::from_bytes([0x42; 32]);
+        let mut opts = S3VfsOptions::new(prefix);
+        opts.encryption_key = Some(key.clone());
+        opts.sync_mode = SyncMode::Batched;
+        opts.flush_interval_ms = 0;
+
+        let writer = S3SqliteDb::open_with_store(store.clone(), opts.clone()).unwrap();
+        writer
+            .conn()
+            .execute_batch(
+                "CREATE TABLE docs (id INTEGER PRIMARY KEY, slug TEXT UNIQUE, body TEXT);
+                 CREATE INDEX idx_docs_slug ON docs(slug);",
+            )
+            .unwrap();
+        let big = "Z".repeat(2048);
+        writer.conn().execute_batch("BEGIN IMMEDIATE;").unwrap();
+        for i in 1..=300 {
+            writer
+                .conn()
+                .execute(
+                    "INSERT INTO docs VALUES (?1, ?2, ?3)",
+                    rusqlite::params![i, format!("slug-{i:04}"), big],
+                )
+                .unwrap();
+        }
+        writer.conn().execute_batch("COMMIT;").unwrap();
+        let bm = writer.flush_and_bookmark().unwrap();
+        assert!(bm.starts_with("lb1_"));
+        let rep = writer.compact_and_gc().unwrap();
+
+        // 1. Cumulative whole-DB XOR `db_checksum` must be populated on manifest + every chunk!
+        let manifest_cs = rep.manifest.db_checksum.expect("manifest must carry db_checksum");
+        assert!(rep.manifest.chunks.iter().all(|c| c.checksum.is_some()));
+
+        // 2. Multi-page encrypted DB (> 256 KiB, no inline_chunk_b64) must emit a 1-RTT `.lbp` boot pack!
+        assert!(
+            rep.manifest.inline_chunk_b64.is_none(),
+            "300×2KB DB should exceed inline_chunk_b64 threshold"
+        );
+        let bp_key = rep
+            .manifest
+            .boot_pack_key
+            .as_deref()
+            .expect("compacted >256KB DB must emit 1-RTT boot_pack_key");
+        assert!(bp_key.ends_with(".lbp"));
+
+        // 3. Pull verifies `db_checksum` end-to-end and returns matching `PullReport::db_checksum`!
+        let tmp = std::env::temp_dir().join(format!("lb-phase-b-{}.sqlite3", uuid::Uuid::new_v4()));
+        let pulled =
+            pull_sqlite_file_with_store_opts(store.clone(), prefix, &tmp, None, Some(key.clone()))
+                .unwrap();
+        assert_eq!(pulled.integrity_check, "ok");
+        assert_eq!(pulled.db_checksum, Some(manifest_cs));
+        let _ = std::fs::remove_file(&tmp);
+
+        // 4. Cold boot on brand-new reader hydrates Page 1 + B-tree interior pages directly from
+        //    the 1-RTT `.lbp` boot pack with ZERO extra Page 1 Range GET!
+        store.reset_metrics();
+        let mut r_opts = opts.clone();
+        r_opts.warmup_mode = WarmupMode::Auto;
+        let mut reader = S3SqliteDb::open_with_store(store.clone(), r_opts).unwrap();
+        assert!(
+            reader.stats().hotlist_pages_warmed >= 1,
+            "cold boot must hydrate B-tree spine from 1-RTT boot_pack"
+        );
+        // Causal bookmark 0-RTT fast path when already at >= bookmark txid
+        store.reset_metrics();
+        let got_tx = reader.at_least_bookmark(&bm).unwrap();
+        assert!(got_tx >= rep.manifest.snapshot_txid);
+        assert_eq!(store.metrics_snapshot().get_requests, 0);
+
+        // Reject cross-prefix bookmark fail-closed!
+        let foreign_bm = encode_bookmark("other/tenant", 1);
+        assert!(reader.at_least_bookmark(&foreign_bm).is_err());
+
+        // Write a new row on writer, emit bookmark2, and prove reader catches up via `at_least_bookmark`!
+        writer
+            .conn()
+            .execute(
+                "INSERT INTO docs VALUES (999, 'slug-0999', 'fresh-causal-row')",
+                [],
+            )
+            .unwrap();
+        let bm2 = writer.flush_and_bookmark().unwrap();
+        reader.at_least_bookmark(&bm2).unwrap();
+        let body: String = reader
+            .conn()
+            .query_row("SELECT body FROM docs WHERE id = 999", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(body, "fresh-causal-row");
     }
 }

@@ -247,12 +247,19 @@ pub fn run_chunked_large_world(
                 Ok(rep) => {
                     compactions += 1;
                     vacuumed_since_compact = false;
+                    if rep.manifest.commit_pages > 0 && rep.manifest.db_checksum.is_none() {
+                        violations.push(format!(
+                            "step={step}: COMPACT_MISSING_DB_CHECKSUM at tx={}",
+                            rep.manifest.snapshot_txid
+                        ));
+                    }
                     trace.record(format!(
-                        "step={step} compact_gc tx={} chunks={} del_ltx={} del_snap={}",
+                        "step={step} compact_gc tx={} chunks={} del_ltx={} del_snap={} cs={:?}",
                         rep.manifest.snapshot_txid,
                         rep.manifest.chunks.len(),
                         rep.deleted_ltx_files,
-                        rep.deleted_snapshot_files
+                        rep.deleted_snapshot_files,
+                        rep.manifest.db_checksum
                     ));
                     // Verify cold oracle immediately after GC (catches `gc_deletes_live_unchanged_chunk`!)
                     verify_oracle(
@@ -262,6 +269,37 @@ pub fn run_chunked_large_world(
                         &format!("step={step}_post_gc"),
                         &mut violations,
                     );
+                    // Also verify the whole-database cumulative XOR `db_checksum` via streaming pull!
+                    if rep.manifest.db_checksum.is_some() {
+                        let tmp_pull = std::env::temp_dir().join(format!(
+                            "lb-sim-pull-{}-{seed}-{step}.sqlite3",
+                            std::process::id()
+                        ));
+                        match litebucket_vfs::pull_sqlite_file_with_store_opts(
+                            s3.oracle_view(),
+                            PREFIX,
+                            &tmp_pull,
+                            None,
+                            active_key.clone(),
+                        ) {
+                            Ok(pr) => {
+                                if pr.txid == rep.manifest.snapshot_txid
+                                    && pr.db_checksum != rep.manifest.db_checksum
+                                {
+                                    violations.push(format!(
+                                        "step={step}: DB_CHECKSUM_MISMATCH manifest={:?} pulled={:?}",
+                                        rep.manifest.db_checksum, pr.db_checksum
+                                    ));
+                                }
+                            }
+                            Err(e) => {
+                                violations.push(format!(
+                                    "step={step}: PULL_CHECKSUM_VERIFY_FAILED ({e})"
+                                ));
+                            }
+                        }
+                        let _ = std::fs::remove_file(&tmp_pull);
+                    }
                 }
                 Err(e) => {
                     violations.push(format!("step={step}: COMPACT_GC_FAILED ({e})"));

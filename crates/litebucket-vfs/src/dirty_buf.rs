@@ -159,34 +159,45 @@ impl DirtyPageBuffer {
         }
     }
 
-    pub fn get(&mut self, pgno: u32) -> Option<Vec<u8>> {
+    /// Read a buffered dirty page (from RAM or encrypted `/tmp` spill).
+    /// Fails closed with `Err(io::Error)` if a spilled page fails disk read or AEAD authentication
+    /// instead of silently returning `None` and falling back to stale committed pages!
+    pub fn get(&mut self, pgno: u32) -> std::io::Result<Option<Vec<u8>>> {
         let stored_len = self.stored_page_len();
         if let Some(ref mut s) = self.spill {
-            let off = *s.offsets.get(&pgno)?;
+            let Some(&off) = s.offsets.get(&pgno) else {
+                return Ok(None);
+            };
             let mut buf = vec![0u8; stored_len];
-            if s.file.seek(SeekFrom::Start(off)).is_err() || s.file.read_exact(&mut buf).is_err() {
-                return None;
-            }
-            return decode_spill_bytes(self.encryption_key.as_ref(), pgno, off, buf).ok();
+            s.file.seek(SeekFrom::Start(off))?;
+            s.file.read_exact(&mut buf)?;
+            let plain = decode_spill_bytes(self.encryption_key.as_ref(), pgno, off, buf)?;
+            return Ok(Some(plain));
         }
-        self.ram.get(&pgno).cloned()
+        Ok(self.ram.get(&pgno).cloned())
     }
 
     /// Zero-allocation slice copy when dirty page is in RAM; falls back to spill read otherwise.
-    pub fn copy_slice_into(&mut self, pgno: u32, in_page: usize, dst: &mut [u8]) -> bool {
+    /// Fails closed on spill I/O or AEAD tampering errors.
+    pub fn copy_slice_into(
+        &mut self,
+        pgno: u32,
+        in_page: usize,
+        dst: &mut [u8],
+    ) -> std::io::Result<bool> {
         let end = in_page + dst.len();
         if self.spill.is_none() {
             if let Some(page) = self.ram.get(&pgno) {
                 dst.copy_from_slice(&page[in_page..end]);
-                return true;
+                return Ok(true);
             }
-            return false;
+            return Ok(false);
         }
-        if let Some(page) = self.get(pgno) {
+        if let Some(page) = self.get(pgno)? {
             dst.copy_from_slice(&page[in_page..end]);
-            true
+            Ok(true)
         } else {
-            false
+            Ok(false)
         }
     }
 
@@ -403,8 +414,8 @@ mod tests {
         // Overwrite page 5 in-place on spill file and read back both page 5 and page 33
         buf.insert(5, vec![0xEE; 4096]).unwrap();
         assert_eq!(buf.len(), 33);
-        assert_eq!(buf.get(5).unwrap()[0], 0xEE);
-        assert_eq!(buf.get(33).unwrap()[0], 0x33);
+        assert_eq!(buf.get(5).unwrap().unwrap()[0], 0xEE);
+        assert_eq!(buf.get(33).unwrap().unwrap()[0], 0x33);
 
         // Read bounded range [10..=20]
         let slice = buf.read_range(10, 20).unwrap();
@@ -439,10 +450,10 @@ mod tests {
             "encrypted dirty spill file must NEVER contain plaintext SQLite page bytes on disk"
         );
         // Roundtrip read & overwrite still work cleanly
-        assert_eq!(&buf.get(1).unwrap()[..secret.len()], secret);
-        assert_eq!(&buf.get(20).unwrap()[..secret.len()], secret);
+        assert_eq!(&buf.get(1).unwrap().unwrap()[..secret.len()], secret);
+        assert_eq!(&buf.get(20).unwrap().unwrap()[..secret.len()], secret);
 
-        // Tampering with ciphertext on disk MUST fail AEAD authentication (return None / Err)!
+        // Tampering with ciphertext on disk MUST fail AEAD authentication closed (`Err`)!
         {
             let mut f = OpenOptions::new().read(true).write(true).open(&spill_path).unwrap();
             let mut b = [0u8; 1];
@@ -452,8 +463,13 @@ mod tests {
             f.write_all(&[b[0] ^ 0xFF]).unwrap();
         }
         assert!(
-            buf.get(1).is_none(),
-            "tampered encrypted spill slot must fail AEAD authentication"
+            buf.get(1).is_err(),
+            "tampered encrypted spill slot must fail AEAD authentication closed with Err"
+        );
+        let mut slice = [0u8; 16];
+        assert!(
+            buf.copy_slice_into(1, 0, &mut slice).is_err(),
+            "copy_slice_into must also fail closed on AEAD tampering"
         );
         assert!(buf.take_all_to_map().is_err());
     }
@@ -476,7 +492,7 @@ mod tests {
         assert!(!buf.contains_key(18), "failed spill write must not record offset for page 18");
         assert_eq!(buf.spill.as_ref().unwrap().next_offset, prev_next_off);
         assert_eq!(buf.len(), 17);
-        assert_eq!(buf.get(1).unwrap()[0], 1);
+        assert_eq!(buf.get(1).unwrap().unwrap()[0], 1);
     }
 
     #[test]

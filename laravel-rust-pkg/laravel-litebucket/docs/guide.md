@@ -60,15 +60,17 @@ LiteBucket uses zero custom mode flags and never guesses between persistent disk
 | `write_forwarding_prefix(prefix)` | `LITEBUCKET_PREFIX` | Scope write forwarding to one prefix. |
 | `without_shutdown_flush()` | flush on | Disable `SIGTERM` drain / `flush_all_open_dbs` listener. |
 
-### Caching, Warmup, Readahead & Sizing Tiers (`0.4.x`)
+### Caching, Warmup, Boot Packs, Readahead & Sizing Tiers (`0.4.9`)
 
 LiteBucket uses one unified RAM-first model (`ram_cache_mb`, `disk_cache_mb`, `warmup`, `hotlist`), paired with automatic cold-path optimizations (zero extra config):
 
-- **Scan-resistant S3-FIFO shared L1 (`RwLock` + 2-bit atomic hit counters):** large scans churn only the 10% probationary queue so 90% of hot B-tree roots, indexes, and other tenants' working sets survive intact, concurrent warm readers scale lock-free across cores, and `manifest.json`'s `hot_page_ranges` never gets polluted by a pre-shutdown scan.
+- **Scan-resistant S3-FIFO shared L1 (`RwLock` + 2-bit atomic hit counters):** large scans churn only the 10% probationary queue so 90% of hot B-tree roots, indexes, and other tenants' working sets survive intact, concurrent warm readers scale lock-free across cores (`1.12M–1.25M QPS` across 16 threads), and `manifest.json`'s `hot_page_ranges` never gets polluted by a pre-shutdown scan.
+- **1-RTT B-tree spine & hot-set `.lbp` `boot_pack`:** compaction writes a single LZ4-compressed (and AES-256-GCM encrypted when enabled) `snapshots/boot-{txid}-{uniq}.lbp` pack of page 1 + B-tree interior spine + top S3-FIFO working-set pages. On multi-chunk cold boot, Wave 2 hydrates the entire spine in 1 single GET (respecting `WarmupMode::Auto` free L1 headroom), cutting 10 MB cold boot + first indexed query to **`81.2 ms`** at 40 ms WAN RTT with 0 Range GETs.
+- **Whole-DB cumulative XOR rolling `db_checksum`:** every snapshot chunk and `manifest.json` carries a SplitMix64-mixed cumulative XOR page checksum verified end-to-end on `pull`, `litebucket verify`, and `sqlite:verify`.
 - **Two-phase priority warmup + instant `push` hotlists + O(delta) multi-GB opens:** `litebucket push` populates B-tree interior `hot_page_ranges` immediately, full-DB warmups fetch `hot_page_ranges` first into S3-FIFO `Main` before bulk streaming (zero duplicate Range GETs), and 10+ GB DBs with uncompacted delta LTX frames open in O(delta) time.
 - **Cold-open & cold-page-fault singleflight deduplication:** concurrent requests faulting on the same uncached page coalesce onto a single S3/R2 Range GET (`litebucket_singleflight_coalesced_total`).
-- **4-stream bidirectional readahead + pipelined HTTP/2 lookahead:** coalesces both forward scans and `ORDER BY ... DESC` backward scans across up to 4 concurrent cursors (`JOIN`s), with async HTTP/2 lookahead for confirmed active scans.
-- **LZ4-compressed 1-RTT inline manifests (`<= 256 KB` logical):** small compacted databases (plaintext or AES-256-GCM encrypted) boot straight from `manifest.json` in 1 RTT with zero Range GETs.
+- **4-stream bidirectional readahead + pipelined HTTP/2 lookahead:** coalesces both forward scans and `ORDER BY ... DESC` backward scans across up to 4 concurrent cursors (`JOIN`s), with async HTTP/2 lookahead for confirmed active scans (`205.6 ms` 4 MB cold full scan at 40 ms WAN RTT).
+- **LZ4-compressed 1-RTT inline manifests (`<= 256 KB` logical):** small compacted databases (plaintext or AES-256-GCM encrypted) boot straight from `manifest.json` in 1 RTT (`42.0 ms` at 40 ms WAN RTT) with zero Range GETs.
 - **Conditional `If-None-Match` (`304 Not Modified`) polling:** unchanged manifest/lease polls return 0 bytes.
 
 | Workload tier | Recommended config | Cold-pod behavior |
@@ -174,6 +176,7 @@ For standard AWS S3, only **3 variables** are required (`LITEBUCKET_BUCKET`, `AW
 - `laravel_litebucket::flush_prefix("tenants/acme/main")` / `flush_staged_dbs()` — request-boundary flush of staged Batched commits **without** releasing active write leases (keeps steady-state writes at 1 RTT / sub-ms).
 - `laravel_litebucket::flush_all_open_dbs()` — graceful shutdown / `SIGTERM` handoff: flushes all staged commits **and** releases distributed `write_lock.json` leases immediately. (Avoid calling this inside HTTP request handlers!)
 - `laravel_litebucket::with_retry(3, || async { ... }).await?` — retry transient `SQLITE_BUSY` / HTTP `412` contention in Strict mode.
+- `laravel_litebucket::encode_bookmark(prefix, txid)` / `decode_bookmark(token)` / `catch_up_to_bookmark(prefix, token, timeout)` — opaque prefix-bound causal session bookmarks (`lb1:<prefix_hash>:<txid>`) for explicit read-your-writes consistency across API clients, workers, and read replicas.
 - `LITEBUCKET_ADVERTISE_ADDR=http://10.0.1.42:8080` — enables automatic `WriteForwardingMiddleware` with HTTP/2 multiplexing, HMAC-SHA256 loop protection, canonical SSRF peer validation (blocking metadata IPs, IPv4-mapped IPv6, userinfo, and path injection), and **deterministic read-your-writes** via HMAC-SHA256 `_lb_txid` cookies.
 - `LITEBUCKET_STANDBY_IDLE_SECS=30` — pauses background standby polling for tenants idle longer than N seconds (`0` disables), cutting idle read-replica R2 `LIST` traffic by 95–99%.
 - **Wall-clock PITR rollups:** Disk replication retains 7 days (`LITEBUCKET_RETAIN_HOURS=168`) by default, rolling up L0 frames into immutable 5-minute L1 and 1-hour L2 frames via `PUT If-None-Match: *` with O(log N) retention GC.
@@ -186,12 +189,14 @@ For standard AWS S3, only **3 variables** are required (`LITEBUCKET_BUCKET`, `AW
 - `sqlite:doctor` — verify bucket access, 412 conditional PUT fencing, Range 206 GETs, RTT
 - `sqlite:status [--prefix p] [--tenant-key-id t]` — live write-lease & LTX chain status
 - `sqlite:inspect [--prefix p]` — chunks, logical size, PITR window, encryption
-- `sqlite:verify [--prefix p]` — Full multi-row `PRAGMA integrity_check` + CRC64 LTX chain verification
+- `sqlite:verify [--prefix p]` — Full multi-row `PRAGMA integrity_check` + CRC64 LTX chain + cumulative whole-DB rolling `db_checksum` verification
 - `sqlite:repair [--prefix p]` — Self-healing index/freelist repair (`REINDEX;` + optional `VACUUM; REINDEX;`) under cooperative write lease
 - `sqlite:compact [--prefix p] [--retain 32]` — compact history into snapshot chunks & GC old frames
 - `sqlite:history [--prefix p] [--limit 20]` — list restorable PITR transactions & timestamps
 - `sqlite:pitr --at=-10m --sql "SELECT ..."` (or `--txid N`) — read-only time-travel query (always use `--at=-10m` with `=`)
 - `sqlite:restore --at=-10m` (or `--txid N`) — non-destructive PITR restore committed at `head + 1`
+- `sqlite:pull [--prefix p] [--at=-1h] -o out.sqlite3` — download a consistent local `.sqlite3` copy
 - `sqlite:rekey [--prefix p] [--tenant-key-id t]` — zero-downtime AES-256-GCM key rotation
 - `sqlite:clone --from a --to b [--redact scrub.sql] [--force]` — zero-download S3 `CopyObject` or redacted clone
+- `sqlite:branch --from a --to b [--at=-10m | --txid N] [--force]` — instant zero-download CoW or PITR database branch
 - `sqlite:shred --prefix p --yes` — permanently delete every object under a prefix

@@ -29,6 +29,10 @@ pub struct SnapshotChunk {
     pub data_offset: u64,
     #[serde(default)]
     pub encrypted: bool,
+    /// Cumulative XOR of `page_checksum(pgno, plain_bytes)` across all pages in this chunk
+    /// (enables O(1) whole-database `db_checksum` calculation across untouched CoW chunks!).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum: Option<u64>,
 }
 
 /// Resolved byte-range location of a single SQLite page in S3/R2.
@@ -249,12 +253,32 @@ impl PageIndex {
         }
     }
 
-    /// Drop overlay entries already folded into compacted chunks (`txid <= max_txid`).
+    /// Drop overlay entries already folded into compacted chunks (`txid <= max_txid`) and compact
+    /// `interned_keys` when bloated so steady writes with `async_compact = true` never leak RAM.
     pub fn prune_overlay_up_to_txid(&mut self, max_txid: u64) {
         self.overlay.retain(|_, loc| loc.txid > max_txid);
         if self.overlay.is_empty() {
             self.interned_keys.clear();
             self.key_to_id.clear();
+        } else if self.interned_keys.len() > self.overlay.len().max(64).saturating_mul(2) {
+            let mut new_keys: Vec<Arc<str>> = Vec::with_capacity(self.overlay.len().min(256));
+            let mut new_map: HashMap<Arc<str>, u32> = HashMap::with_capacity(new_keys.capacity());
+            for loc in self.overlay.values_mut() {
+                if let Some(old_key) = self.interned_keys.get(loc.key_id as usize) {
+                    let new_id = if let Some(&id) = new_map.get(old_key.as_ref()) {
+                        id
+                    } else {
+                        let id = new_keys.len() as u32;
+                        let cloned = Arc::clone(old_key);
+                        new_keys.push(Arc::clone(&cloned));
+                        new_map.insert(cloned, id);
+                        id
+                    };
+                    loc.key_id = new_id;
+                }
+            }
+            self.interned_keys = new_keys;
+            self.key_to_id = new_map;
         }
     }
 
@@ -326,6 +350,7 @@ mod tests {
                 page_count: chunk_pages,
                 data_offset: 64 + (chunk_pages as u64) * 4,
                 encrypted: false,
+                checksum: None,
             })
             .collect();
 

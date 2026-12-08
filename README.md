@@ -131,21 +131,33 @@ litebucket replicate /data -- ./your-app
 # Run an app in Cloud VFS mode with fenced lease handoff (sets DATABASE_URL=litebucket://<prefix>)
 litebucket run -- ./your-app
 
-# Operations: verify bucket CAS, inspect, time-travel SQL, restore, zero-copy clone
+# Operations: verify bucket CAS, inspect, time-travel SQL, restore, instant CoW branch/clone
 litebucket doctor
 litebucket inspect --prefix litebucket/production
 litebucket sql --prefix litebucket/production --at=-10m "SELECT COUNT(*) FROM users"
+litebucket branch --from litebucket/production --to litebucket/pr-42
 litebucket pull --prefix litebucket/production --at=-1h -o restored.sqlite3
 ```
 
-## Caching, Warmup & Sizing Tiers (`v0.4.0`)
+## Caching, Warmup, Boot Packs & Verified WAN Performance (`v0.4.9`)
 
 LiteBucket uses one unified **RAM-first** cache & warmup model:
 
 - **`ram_cache_mb` / `LITEBUCKET_RAM_CACHE_MB`** (default `64`): process-wide scan-resistant **S3-FIFO** shared L1 RAM cache (`RwLock` + 2-bit atomic hit counters for lock-free concurrent warm reads; sequential scans churn only the 10% probationary queue so 90% of hot B-tree roots and other tenants' working sets survive intact).
 - **`disk_cache_mb` / `LITEBUCKET_DISK_CACHE_MB`** (default `0` on ephemeral cloud pods, `64` on persistent hosts): process-wide shared L2 NVMe ring, auto-clamped by `statvfs` free-space headroom.
-- **`warmup=auto|full|hotlist|off` / `LITEBUCKET_WARMUP`** (default `auto`): only uses *free* L1 RAM headroom (never evicts live hot pages from other open DBs/tenants) — runs two-phase priority warmup (warms `hot_page_ranges` into S3-FIFO `Main` first, then streams remaining pages with zero duplicate downloads) when the DB fits in free headroom, otherwise selectively warms `manifest.json`'s `hot_page_ranges` working set into free headroom.
-- **`hotlist=1|0` / `LITEBUCKET_HOTLIST`** (default `1`): persists page 1 + hottest S3-FIFO `Main` working-set pages (priority, immune to scan pollution) + B-tree interior pages into `manifest.json` (`hot_page_ranges`) on `litebucket push`, compaction, and graceful shutdown.
+- **`warmup=auto|full|hotlist|off` / `LITEBUCKET_WARMUP`** (default `auto`): only uses *free* L1 RAM headroom (never evicts live hot pages from other open DBs/tenants) — hydrates a compacted **1-RTT B-tree spine & hot-set `.lbp` `boot_pack`** (LZ4 + optional AES-256-GCM) in a single Wave 2 GET on multi-chunk cold opens, runs two-phase priority warmup when the DB fits in free headroom, and falls back to selective `hot_page_ranges` warmup for multi-GB DBs.
+- **`hotlist=1|0` / `LITEBUCKET_HOTLIST`** (default `1`): persists page 1 + hottest S3-FIFO `Main` working-set pages (priority, immune to scan pollution) + B-tree interior pages into `manifest.json` (`hot_page_ranges` + `boot_pack_key`) on `litebucket push`, compaction, and graceful shutdown.
+
+### Measured 40 ms WAN Benchmark (`examples/wan_bench.rs`, release)
+
+| Workload | Measured (`v0.4.9`) | Network I/O |
+| --- | --- | --- |
+| **Small DB cold boot (144 KB LZ4 inline)** | **`42.0 ms`** (1.05 RTTs) | 1 GET, 0 Ranges, 10.4 KB |
+| **10 MB DB cold boot + first indexed query (`boot_pack`)** | **`81.2 ms`** (2.03 RTTs) | 2 GETs, 0 Ranges, 28.3 KB |
+| **4 MB cold full table scan (pipelined HTTP/2 readahead)** | **`205.6 ms`** | 7 Ranges, 4,012 KB, 0 dup bytes |
+| **Strict 1-thread leased commits (10 txns, RPO = 0)** | **`402.5 ms`** (`24.8 TPS`) | Exact 1.0 RTT/commit (2× faster than unleased) |
+| **Batched 8-thread commits + flush (200 txns)** | **`1,217.6 TPS`** (`164.3 ms`) | 2 S3 PUTs |
+| **Multi-core warm L1 reads (16 threads)** | **`1.12M–1.25M QPS`** | 0 S3 misses (`833K QPS` 4-thread autocommit) |
 
 | Workload tier | Recommended mode & config | Cold-pod / scaling behavior |
 | --- | --- | --- |
@@ -160,8 +172,8 @@ LiteBucket uses one unified **RAM-first** cache & warmup model:
   - Per-page AES-256-GCM with CSPRNG 96-bit nonces and **LTX2 AAD** binding `(min_txid, max_txid, pgno, page_size, is_snapshot)`.
   - Per-tenant RFC 5869 HKDF-SHA256 key derivation (`tenant_key_id`), `pass:` stretched with **600,000 PBKDF2-HMAC-SHA256** iterations, encrypted `/tmp` dirty-page spill files (`0600` + `O_NOFOLLOW`), encryption-downgrade rejection, and zeroized secret buffers.
   - HMAC-SHA256 write-forwarding loop tokens & `_lb_txid` read-your-writes cookies, strict SSRF peer validation (`LITEBUCKET_ALLOWED_PEERS`, blocking metadata IPs / IPv4-mapped IPv6 / userinfo / path injection), and symlink-safe tenant discovery & `VolumeLock` (`0600` + `O_NOFOLLOW`).
-- **Multi-Replica Write Forwarding & Read-Your-Writes:** set `LITEBUCKET_ADVERTISE_ADDR` and `WriteForwardingMiddleware` serves reads locally at L1 RAM speed (~1 µs), forwards writes to the active lease holder over HTTP/2 keep-alive, stamps HMAC-signed `_lb_txid` cookies so follow-up reads on *any* replica see fresh writes without sticky sessions, and fails over with zero 502s on leader `SIGKILL`. Completely inert when `LITEBUCKET_ADVERTISE_ADDR` is unset.
-- **Deterministic Simulation, Mutation & Multi-Process OS Chaos Testing:** verified in CI across **350+** 7-world DST seeds (including `pooled_chaos` multi-process × multi-connection `Batched` + `VACUUM` + 412 fence overlap), **16/16** fault-injection mutants, real multi-process OS `SIGKILL` + concurrent `VACUUM` TCP chaos tests, live 2-process RustFS multi-replica E2E tests, and live RustFS WAL-replication & RPO=0 `SIGTERM` drain proofs.
+- **Multi-Replica Write Forwarding, Causal Session Bookmarks & Instant CoW Branching:** set `LITEBUCKET_ADVERTISE_ADDR` and `WriteForwardingMiddleware` serves reads locally at L1 RAM speed (~1 µs), forwards writes to the active lease holder over HTTP/2 keep-alive, stamps HMAC-signed `_lb_txid` cookies so follow-up reads on *any* replica see fresh writes without sticky sessions, and fails over with zero 502s on leader `SIGKILL`. For explicit cross-node/API causal consistency, use `encode_bookmark` / `catch_up_to_bookmark` (`S3SqliteDb::bookmark()` / `at_least_bookmark()`). Create instant preview/staging branches with `litebucket branch` / `sqlite:branch` via server-side `CopyObject`.
+- **Whole-DB Rolling Checksum, DST & Multi-Process Chaos Proof:** every snapshot chunk and `manifest.json` carries a non-linear SplitMix64-mixed cumulative XOR rolling `db_checksum` verified on `pull` and `litebucket verify` / `sqlite:verify`. Verified in CI across **700** 7-world DST seeds (including `pooled_chaos` multi-process × multi-connection `Batched` + `VACUUM` + 412 fence overlap and chunked `db_checksum` verification), **16/16** fault-injection mutants, real multi-process OS `SIGKILL` + concurrent `VACUUM` TCP chaos tests, live 2-process RustFS multi-replica E2E tests, and live RustFS WAL-replication & RPO=0 `SIGTERM` drain proofs.
 
 ## Agent Skill & LLM Docs
 
@@ -187,11 +199,11 @@ npx skills@latest add cole-robertson/litebucket --skill laravel-litebucket
 
 | Package | Version | Description |
 | --- | --- | --- |
-| [`laravel-litebucket`](https://crates.io/crates/laravel-litebucket) | `0.4.7` | 1-line `.with_litebucket()` (`DATABASE_URL=litebucket://<prefix>`) & `t.litebucket()`, Laravel Cloud R2 auto-discovery, unified `ram_cache_mb`/`disk_cache_mb`/`warmup`/`hotlist` API, `WriteForwardingMiddleware` with HMAC `_lb_txid` RYW, Prometheus `/metrics` (Range GET latency histograms + fence/handoff/pcache counters), 12 `sqlite:*` Artisan commands (including `sqlite:repair`), and bundled agent docs |
+| [`laravel-litebucket`](https://crates.io/crates/laravel-litebucket) | `0.4.9` | 1-line `.with_litebucket()` (`DATABASE_URL=litebucket://<prefix>`) & `t.litebucket()`, Laravel Cloud R2 auto-discovery, unified `ram_cache_mb`/`disk_cache_mb`/`warmup`/`hotlist` API, `WriteForwardingMiddleware` with HMAC `_lb_txid` RYW + causal session bookmarks (`encode_bookmark`/`catch_up_to_bookmark`), Prometheus `/metrics` (Range GET latency histograms + fence/handoff/pcache counters), 14 `sqlite:*` Artisan commands (including `sqlite:branch` & `sqlite:repair`), and bundled agent docs |
 | [`litebucket` (RubyGem)](https://rubygems.org/gems/litebucket) | `0.2.16` | Prebuilt native `.so`/`.dylib` across 4 platforms, built-in `bundle exec litebucket-replicate` for VPS/Kamal, `DATABASE_URL=litebucket://...` Rails 8+ Railtie, Puma plugin, `WriteForwardingMiddleware`, `DurableCommits`, `MetricsEndpoint`, and Rake tasks |
-| [`litebucket` (CLI)](https://crates.io/crates/litebucket) | `0.2.7` | Standalone ops & replication CLI (`replicate`, `run`, `init`, `doctor`, `verify`, `repair`, `push`, `pull`, `inspect`, `history`, `sql --at=-10m`, `restore`, `rekey`, `clone`, `shred`) |
-| [`litebucket-vfs`](https://crates.io/crates/litebucket-vfs) | `0.2.7` | Pure-Rust SQLite VFS + Disk `WalReplicatorPool` with `litebucket://` URL support, zero-mutex `RwLock` warm-read fast path over scan-resistant S3-FIFO L1 cache, O(delta) 10+ GB cold opens, singleflight-coalesced two-phase priority warmup + 4-stream bidirectional readahead (`readahead_pages=256`) + HTTP/2 scan lookahead, 1-RTT leased `Strict` commits + `304 Not Modified` manifest checks, LZ4 1-RTT inline boot (up to 256 KB logical), cold-scatter warnings & Range GET latency histograms, LTX2 AES-256-GCM encryption, S3 CAS fencing + Page-1 change-counter commit barrier, self-healing `repair_prefix_with_store`, wall-clock 5m/1h PITR rollups, `statvfs`-guarded L2 cache, and zero-RPO `SIGTERM` drain |
-| [`litebucket-cas`](https://crates.io/crates/litebucket-cas) | `0.1.12` | Pure-Rust HTTP/2 AWS SigV4 S3/R2 client with conditional `If-None-Match` (`304 Not Modified`) polling, isolated `LITEBUCKET_*`/`S3_*`/`LITESTREAM_*`/`FILESYSTEM_*` credential groups, `LARAVEL_CLOUD_DISK_CONFIG` auto-discovery, 3-env AWS defaults, `If-None-Match` / `If-Match` CAS, fenced leases, SSRF protection, and secret zeroization |
+| [`litebucket` (CLI)](https://crates.io/crates/litebucket) | `0.2.8` | Standalone ops & replication CLI (`replicate`, `run`, `init`, `doctor`, `verify`, `repair`, `push`, `pull`, `inspect`, `history`, `sql --at=-10m`, `restore`, `rekey`, `clone`, `branch`, `shred`) |
+| [`litebucket-vfs`](https://crates.io/crates/litebucket-vfs) | `0.2.8` | Pure-Rust SQLite VFS + Disk `WalReplicatorPool` with `litebucket://` URL support, zero-mutex `RwLock` warm-read fast path over scan-resistant S3-FIFO L1 cache (1.1M+ QPS), 1-RTT LZ4 inline boot (`<=256 KB`) + 1-RTT B-tree spine `.lbp` `boot_pack` (`81 ms` 10 MB cold boot), cumulative XOR whole-DB rolling `db_checksum`, causal session bookmarks, O(delta) 10+ GB cold opens, singleflight-coalesced two-phase priority warmup + 4-stream bidirectional readahead + HTTP/2 scan lookahead, 1-RTT leased `Strict` commits + `304 Not Modified` manifest checks, LTX2 AES-256-GCM encryption, S3 CAS fencing + Page-1 change-counter commit barrier, self-healing `repair_prefix_with_store`, wall-clock 5m/1h PITR rollups, `statvfs`-guarded L2 cache, and zero-RPO `SIGTERM` drain |
+| [`litebucket-cas`](https://crates.io/crates/litebucket-cas) | `0.1.13` | Pure-Rust HTTP/2 AWS SigV4 S3/R2 client with conditional `If-None-Match` (`304 Not Modified`) polling, ETag normalization & body-draining HTTP/2 keep-alive reuse, isolated `LITEBUCKET_*`/`S3_*`/`LITESTREAM_*`/`FILESYSTEM_*` credential groups, `LARAVEL_CLOUD_DISK_CONFIG` auto-discovery, 3-env AWS defaults, `If-None-Match` / `If-Match` CAS, fenced leases, SSRF protection, and secret zeroization |
 | [`litebucket-handoff`](https://crates.io/crates/litebucket-handoff) | `0.1.2` | Primary/standby handoff controller for rolling container deploys |
 
 ## License

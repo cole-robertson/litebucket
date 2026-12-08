@@ -5,8 +5,8 @@
 // Usage:  npm install && npm run build      Deploy:  wrangler pages deploy docs-site
 //
 // Every API, flag, default and env var below was checked against:
-//   laravel-rust-pkg/laravel-litebucket/src/lib.rs        (== laravel-litebucket 0.4.7 on crates.io)
-//   crates/litebucket/src/bin/litebucket.rs               (litebucket CLI 0.2.7)
+//   laravel-rust-pkg/laravel-litebucket/src/lib.rs        (== laravel-litebucket 0.4.9 on crates.io)
+//   crates/litebucket/src/bin/litebucket.rs               (litebucket CLI 0.2.8)
 //   crates/litebucket-cas/src/client.rs, crates/litebucket-vfs/src/{vfs,crypto,ops,disk_cache}.rs
 
 import { cpSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -17,8 +17,8 @@ import { createHighlighter } from 'shiki';
 const here = dirname(fileURLToPath(import.meta.url));
 
 const SITE = 'https://litebucket.dev';
-const VERSION = '0.4.7'; // laravel-litebucket
-const CLI_VERSION = '0.2.7'; // litebucket
+const VERSION = '0.4.9'; // laravel-litebucket
+const CLI_VERSION = '0.2.8'; // litebucket
 const GEM_VERSION = '0.2.16'; // litebucket RubyGem
 const LINKS = {
   demo: 'https://demo.litebucket.dev',
@@ -80,7 +80,7 @@ const table = (head, rows) => `<div class="table-wrap"><table><thead><tr>${head.
 const callout = (title, html, kind = '') => `<aside class="callout ${kind}"><div class="callout-title">${title}</div>${html}</aside>`;
 const ext = (href, label) => `<a href="${href}" rel="noopener">${label}</a>`;
 
-// ---------- code samples (all symbols exist in laravel-litebucket 0.4.7) ----------
+// ---------- code samples (all symbols exist in laravel-litebucket 0.4.9) ----------
 const SNIP_MAIN = `
 use std::process::ExitCode;
 use laravel_litebucket::prelude::*;
@@ -190,7 +190,7 @@ ${code(SNIP_MAIN, 'rust', 'src/main.rs')}
 <ul>
   <li>Always registers <code>litebucket</code> as a named SQLite VFS, so explicit <code>?vfs=litebucket</code> URLs work next to a central Postgres or local database.</li>
   <li>Uses standard <strong><code>DATABASE_URL=litebucket://&lt;prefix&gt;</code></strong> (or <code>DB_CONNECTION=litebucket</code>) — zero custom mode flags, zero heuristics. Local <code>sqlite://...</code> URLs stay plain local SQLite with production WAL pragmas (safe for dev, tests, and apps with an <code>AWS_BUCKET</code> for file uploads). When <code>DATABASE_URL=litebucket://prod/main</code> is set, it translates the URL automatically, enables the in-process <strong>Cloud VFS</strong>, sets the default prefix for Artisan commands, and <strong>fails fast at boot</strong> if bucket credentials are missing. For persistent VPS disks, keep local SQLite and run <code>litebucket replicate</code>.</li>
-  <li>Registers the <a href="#artisan">11 <code>sqlite:*</code> Artisan commands</a>.</li>
+  <li>Registers the <a href="#artisan">14 <code>sqlite:*</code> Artisan commands</a> (including <code>sqlite:branch</code>, <code>sqlite:repair</code>, and <code>sqlite:verify</code>).</li>
   <li>Installs a <code>SIGTERM</code> hook that drains staged commits / final WAL frames (RPO = 0) and releases write leases before the container exits.</li>
   <li>Prepends <a href="#write-forwarding"><code>WriteForwardingMiddleware</code></a> when <code>LITEBUCKET_ADVERTISE_ADDR</code> is set.</li>
 </ul>
@@ -272,6 +272,7 @@ ${table(['Helper', 'What it returns / does'], [
   ['<code>flush_all_open_dbs()</code> / <code>begin_shutdown_drain()</code>', 'Graceful shutdown / <code>SIGTERM</code> handoff: drains up to 16 open DBs in parallel over HTTP/2 and releases every <code>write_lock.json</code> lease. <code>begin_shutdown_drain()</code> also engages the <code>is_draining()</code> write barrier so late in-flight writes flush synchronously.'],
   ['<code>is_draining()</code>', 'Returns <code>true</code> once <code>SIGTERM</code> / <code>begin_shutdown_drain()</code> has fired — wire into <code>/up</code> or <code>/ready</code> readiness probes to return <code>503</code> immediately during rolling deploys.'],
   ['<code>with_retry(3, || async { … })</code>', 'Retries transient <code>SQLITE_BUSY</code> / 412 contention errors in Strict multi-writer mode.'],
+  ['<code>encode_bookmark(prefix, txid)</code> / <code>decode_bookmark(token)</code> / <code>catch_up_to_bookmark(…)</code>', 'Opaque prefix-bound causal session bookmarks (<code>lb1:&lt;hash&gt;:&lt;txid&gt;</code>) for explicit cross-replica / API read-your-writes consistency.'],
   ['<code>write_owner_addr()</code> / <code>write_owner_addr_for(prefix)</code>', 'Returns the private URL of the replica holding the write lease (~50 ns in RAM), or <code>None</code> when local. Cold multi-tenant DBs automatically probe <code>write_lock.json</code> via a 3 s RAM cache.'],
 ])}
 ${callout('Tip', '<p>Set <code>LITEBUCKET_PREFIX</code> explicitly for single-DB apps. The CLI and Artisan commands default to <code>app/db</code>, so an explicit prefix keeps your app and your tooling pointed at the same database.</p>')}
@@ -375,11 +376,12 @@ section('how-it-works', 'How it works', 'How it works', 'SQLite, with the bucket
   `
 ${DIAGRAM}
 
-${h3('reads', 'Reads: RAM-first L1, 1-RTT boots &amp; manifest hotlist warmup')}
-<p>Opening a database doesn't block on downloading it. LiteBucket multiplexes Wave 1 over a shared <strong>HTTP/2</strong> connection (with cold-open &amp; cold-page-fault singleflight deduplication so concurrent requests never thundering-herd S3/R2), fetches only the 4 KB pages SQLite actually touches, and uses a 4-stream bidirectional (forward &amp; <code>ORDER BY ... DESC</code>) coalesced readahead engine with pipelined HTTP/2 lookahead for large scans and <code>JOIN</code>s. Small compacted databases (&le; 256 KB logical) carry an LZ4-compressed (and AES-256-GCM encrypted when enabled) inline chunk inside <code>manifest.json</code> so cold opens warm L1 in <strong>1 single RTT (~70–90 ms WAN)</strong> with zero Range GETs; multi-GB databases stay queryable after two round trips.</p>
+${h3('reads', 'Reads: RAM-first L1, 1-RTT boot packs &amp; manifest hotlist warmup')}
+<p>Opening a database doesn't block on downloading it. LiteBucket multiplexes Wave 1 over a shared <strong>HTTP/2</strong> connection (with cold-open &amp; cold-page-fault singleflight deduplication so concurrent requests never thundering-herd S3/R2), fetches only the 4 KB pages SQLite actually touches, and uses a 4-stream bidirectional (forward &amp; <code>ORDER BY ... DESC</code>) coalesced readahead engine with pipelined HTTP/2 lookahead for large scans and <code>JOIN</code>s (<strong>205.6 ms</strong> for a 4 MB cold full scan at 40 ms WAN RTT). Small compacted databases (&le; 256 KB logical) carry an LZ4-compressed (and AES-256-GCM encrypted when enabled) inline chunk inside <code>manifest.json</code> so cold opens warm L1 in <strong>1 single RTT (42.0 ms at 40 ms WAN)</strong> with zero Range GETs; multi-chunk databases hydrate their compacted <strong>B-tree spine &amp; hot-set <code>.lbp</code> <code>boot_pack</code></strong> in 1 Wave 2 GET (<strong>81.2 ms</strong> for a 10 MB DB + first indexed query, 0 Range GETs), and multi-GB databases stay queryable after two round trips.</p>
 <ul>
-  <li><strong>L1 (scan-resistant S3-FIFO shared RAM, default 64 MB):</strong> a process-wide <code>RwLock</code> + 2-bit atomic-counter S3-FIFO cache (<code>LITEBUCKET_RAM_CACHE_MB</code>) shared across all open databases and tenants with parallel zero-allocation warm reads (~1 &mu;s p50). Sequential table scans churn only the 10% probationary queue, preserving 90% of hot B-tree roots, indexes, and other tenants' working sets.</li>
-  <li><strong><code>WarmupMode::Auto</code> + two-phase manifest <code>hot_page_ranges</code>:</strong> uses only <em>free</em> L1 headroom so opening a new tenant or DB never evicts live hot pages belonging to other active DBs. When a DB fits inside free L1, LiteBucket warms <code>hot_page_ranges</code> into S3-FIFO <code>Main</code> first (~50–100 ms) and then streams remaining pages over up to 8 parallel HTTP/2 Range GETs with zero duplicates (~0.5 s for ~100 MB on Laravel Cloud). When a large DB (1 GB – 50 GB+) exceeds free L1, LiteBucket opens in O(delta) time and selectively warms <em>only</em> its priority-ordered working set + B-tree interior pages (populated automatically on <code>litebucket push</code>, compaction, and shutdown).</li>
+  <li><strong>L1 (scan-resistant S3-FIFO shared RAM, default 64 MB):</strong> a process-wide <code>RwLock</code> + 2-bit atomic-counter S3-FIFO cache (<code>LITEBUCKET_RAM_CACHE_MB</code>) shared across all open databases and tenants with parallel zero-allocation warm reads (<strong>1.12M–1.25M QPS</strong> across 16 threads, ~1 &mu;s p50). Sequential table scans churn only the 10% probationary queue, preserving 90% of hot B-tree roots, indexes, and other tenants' working sets.</li>
+  <li><strong><code>WarmupMode::Auto</code> + 1-RTT <code>boot_pack</code> &amp; two-phase manifest <code>hot_page_ranges</code>:</strong> uses only <em>free</em> L1 headroom so opening a new tenant or DB never evicts live hot pages belonging to other active DBs. On multi-chunk DBs, Wave 2 hydrates the compacted <code>snapshots/boot-*.lbp</code> spine pack in 1 GET; when the full DB fits inside free L1, remaining pages stream over up to 8 parallel HTTP/2 Range GETs with zero duplicates (~0.5 s for ~100 MB on Laravel Cloud). When a large DB (1 GB – 50 GB+) exceeds free L1, LiteBucket opens in O(delta) time and selectively warms <em>only</em> its priority-ordered working set + B-tree interior pages.</li>
+  <li><strong>Whole-DB cumulative XOR rolling <code>db_checksum</code>:</strong> every snapshot chunk and <code>manifest.json</code> carries a SplitMix64-mixed cumulative XOR page checksum verified end-to-end on <code>pull</code>, <code>litebucket verify</code>, and <code>sqlite:verify</code>.</li>
   <li><strong>L2 (optional NVMe ring):</strong> disabled by default (<code>0 MB</code>) on ephemeral cloud containers so <code>/tmp</code> never fills up, and <code>64 MB</code> on persistent hosts (auto-clamped by <code>statvfs</code> headroom). Every slot carries <code>key_hash · offset · CRC32C</code> so torn slots after <code>SIGKILL</code> are never served.</li>
   <li><strong>Non-blocking cold page faults:</strong> S3/R2 Range GETs and AES-GCM decryption run completely off-lock, so a cold page fault never stalls warm readers or writers on the same database.</li>
 </ul>
@@ -511,14 +513,15 @@ litebucket pull --prefix prod/main --at=-1h -o before-incident.sqlite3`, 'bash')
 <p>Restore never rewrites history. It reads the database as it was and commits that state as the next transaction, <code>head + 1</code>. Everything after it is still in the bucket, so a restore can itself be undone. <code>sqlite:restore</code> is the Artisan equivalent.</p>
 <p>In <strong>Disk WAL replication</strong>, 7 days of wall-clock PITR history are retained by default (<code>LITEBUCKET_RETAIN_HOURS=168</code>): L0 frames roll up into immutable <strong>5-minute L1</strong> and <strong>1-hour L2</strong> frames via <code>If-None-Match: *</code> with O(log N) retention GC. In <strong>Cloud VFS</strong> mode, 32 transactions are kept by default (set <code>LITEBUCKET_RETAIN_HOURS</code> for a time-based window).</p>
 
-${h3('cloning', 'Zero-copy clones')}
+${h3('cloning', 'Zero-copy clones &amp; instant CoW branches')}
 ${code(`
-# Server-side CopyObject: 0 bytes downloaded
-litebucket clone --from prod/main --to staging/main
+# Instant CoW branch (server-side CopyObject: 0 bytes downloaded)
+litebucket branch --from prod/main --to staging/pr-42
 
-# Scrub PII on the way: runs your SQL against the copy before it is written
+# Or branch from a point in time, or clone with PII redaction
+litebucket branch --from prod/main --to debug/incident --at=-10m
 litebucket clone --from prod/main --to dev/main --redact scrub.sql`, 'bash')}
-<p>Cloning the live head without redaction copies immutable chunks inside the bucket with <code>CopyObject</code>. Redacted clones, clones at an earlier <code>--at</code>/<code>--txid</code>, or clones between different encryption keys fall back to a full copy. Pass <code>--force</code> to overwrite an existing destination.</p>
+<p>Branching or cloning the live head without redaction copies immutable chunks and the compacted <code>.lbp</code> <code>boot_pack</code> inside the bucket with server-side <code>CopyObject</code> (0 bytes downloaded). Redacted clones, branches at an earlier <code>--at</code>/<code>--txid</code>, or clones between different encryption keys fall back to a full copy. Pass <code>--force</code> to overwrite an existing destination. <code>sqlite:branch</code> and <code>sqlite:clone</code> are the Artisan equivalents.</p>
 `);
 
 section('scaling', 'Scaling & metrics', 'Horizontal scaling', 'Many replicas, <em>one writer</em>.',
@@ -559,6 +562,7 @@ ${table(['Command', 'What it does'], [
   ['<code>litebucket sql [--prefix p] [--txid N | --at ts] "SQL"</code>', 'Queries live or historical state.'],
   ['<code>litebucket restore (--txid N | --at ts) [--prefix p]</code>', 'Non-destructive restore at <code>head + 1</code>.'],
   ['<code>litebucket clone --from a --to b [--redact f.sql] [--force]</code>', 'Zero-copy or redacted clone.'],
+  ['<code>litebucket branch --from a --to b [--at ts | --txid N] [--force]</code>', 'Instant zero-download CoW or PITR database branch.'],
   ['<code>litebucket rekey [--prefix p] [--tenant-key-id t]</code>', 'Re-encrypts under the new key.'],
   ['<code>litebucket shred --prefix p --yes</code>', 'Permanently deletes every object under a prefix.'],
 ])}
@@ -570,14 +574,16 @@ ${table(['Command', 'What it does'], [
   ['<code>sqlite:doctor</code>', 'Verifies bucket access, 412 fencing, <code>If-Match</code> CAS, Range reads and RTT.'],
   ['<code>sqlite:status [--prefix] [--lease-key]</code>', 'Live write-lease and LTX chain status.'],
   ['<code>sqlite:inspect [--prefix]</code>', 'Health, size, chunks, PITR window and encryption.'],
-  ['<code>sqlite:verify [--prefix]</code>', 'Full multi-row <code>PRAGMA integrity_check</code> plus the complete CRC64 LTX chain.'],
+  ['<code>sqlite:verify [--prefix]</code>', 'Full multi-row <code>PRAGMA integrity_check</code> + CRC64 LTX chain + cumulative whole-DB rolling <code>db_checksum</code>.'],
   ['<code>sqlite:repair [--prefix]</code>', 'Auto-repairs corrupt secondary indexes/freelists via <code>REINDEX</code> (+ fallback <code>VACUUM; REINDEX</code>) under write lease.'],
-  ['<code>sqlite:compact [--prefix] [--retain 32]</code>', 'Compacts history into snapshot chunks and garbage-collects old frames.'],
+  ['<code>sqlite:compact [--prefix] [--retain 32]</code>', 'Compacts history into snapshot chunks &amp; <code>boot_pack</code> and garbage-collects old frames.'],
   ['<code>sqlite:history [--prefix]</code>', 'Restorable transactions and timestamps.'],
   ['<code>sqlite:pitr (--txid N | --at ts) [--sql "…"]</code>', 'Read-only time-travel query.'],
   ['<code>sqlite:restore (--txid N | --at ts)</code>', 'Non-destructive restore at <code>head + 1</code>.'],
+  ['<code>sqlite:pull [--prefix] [--at ts] -o out.sqlite3</code>', 'Downloads a consistent local copy with <code>db_checksum</code> verification.'],
   ['<code>sqlite:rekey [--prefix]</code>', 'Zero-downtime key rotation.'],
   ['<code>sqlite:clone --from a --to b [--redact f.sql] [--force]</code>', 'Zero-copy or redacted clone.'],
+  ['<code>sqlite:branch --from a --to b [--at ts | --txid N] [--force]</code>', 'Instant zero-download CoW or PITR branch.'],
   ['<code>sqlite:shred --prefix p --yes</code>', 'Permanently deletes a prefix.'],
 ])}
 <p>Commands that open an encrypted database (<code>status</code>, <code>verify</code>, <code>compact</code>, <code>pitr</code>, <code>restore</code>, <code>rekey</code>, <code>clone</code>) also accept <code>--tenant-key-id &lt;tenant&gt;</code>, defaulting to <code>LITEBUCKET_TENANT_KEY_ID</code>. Relative times start with a dash, so write them as <code>--at=-10m</code>.</p>

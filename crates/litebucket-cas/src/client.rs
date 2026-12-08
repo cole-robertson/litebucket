@@ -1025,6 +1025,22 @@ fn retry_backoff(attempt: u32) -> Duration {
     Duration::from_millis((base_ms + jitter_ms).min(2_000))
 }
 
+/// Validate and RFC 9110-normalize an `If-Match` entity-tag so empty ETags fail closed and
+/// unquoted ETags are properly quoted for strict S3/R2/Ceph servers.
+fn normalize_if_match_etag(etag: &str) -> Result<String, S3Error> {
+    let trimmed = etag.trim();
+    if trimmed.is_empty() {
+        return Err(S3Error::Config(
+            "put_if_match requires a non-empty ETag".into(),
+        ));
+    }
+    if trimmed == "*" || trimmed.starts_with('"') || trimmed.starts_with("W/\"") {
+        Ok(trimmed.to_string())
+    } else {
+        Ok(format!("\"{trimmed}\""))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ObjectData {
     pub body: Bytes,
@@ -1357,9 +1373,11 @@ impl S3Client {
         let resp = req.send().await?;
         let status = resp.status().as_u16();
         if status == 304 && if_none_match.is_some() {
+            let _ = resp.bytes().await;
             return Ok(None);
         }
         if status == 404 {
+            let _ = resp.bytes().await;
             return Err(S3Error::NotFound(key.to_string()));
         }
         if status != 200 {
@@ -1428,6 +1446,7 @@ impl S3Client {
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
         if status == 404 {
+            let _ = resp.bytes().await;
             return Err(S3Error::NotFound(key.to_string()));
         }
         if status != 200 && status != 206 {
@@ -1521,7 +1540,9 @@ impl S3Client {
         }
         let resp = req.send().await?;
         let status = resp.status().as_u16();
-        if status == 412 || status == 409 {
+        let is_conditional = if_none_match.is_some() || if_match.is_some();
+        if status == 412 || (status == 409 && is_conditional) {
+            let _ = resp.bytes().await;
             self.metrics
                 .precondition_failures
                 .fetch_add(1, Ordering::Relaxed);
@@ -1541,6 +1562,7 @@ impl S3Client {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_string();
+        let _ = resp.bytes().await;
         Ok(etag)
     }
 
@@ -1560,7 +1582,8 @@ impl S3Client {
         body: Vec<u8>,
         etag: &str,
     ) -> Result<String, S3Error> {
-        self.put_internal(key, body, None, Some(etag)).await
+        let normalized = normalize_if_match_etag(etag)?;
+        self.put_internal(key, body, None, Some(&normalized)).await
     }
 
     pub async fn delete_object(&self, key: &str) -> Result<(), S3Error> {
@@ -2167,9 +2190,11 @@ impl BlockingS3Client {
         let resp = req.send()?;
         let status = resp.status().as_u16();
         if status == 304 && if_none_match.is_some() {
+            let _ = resp.bytes();
             return Ok(None);
         }
         if status == 404 {
+            let _ = resp.bytes();
             return Err(S3Error::NotFound(key.to_string()));
         }
         if status != 200 {
@@ -2238,6 +2263,7 @@ impl BlockingS3Client {
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
         if status == 404 {
+            let _ = resp.bytes();
             return Err(S3Error::NotFound(key.to_string()));
         }
         if status != 200 && status != 206 {
@@ -2328,7 +2354,9 @@ impl BlockingS3Client {
         }
         let resp = req.send()?;
         let status = resp.status().as_u16();
-        if status == 412 || status == 409 {
+        let is_conditional = if_none_match.is_some() || if_match.is_some();
+        if status == 412 || (status == 409 && is_conditional) {
+            let _ = resp.bytes();
             self.metrics
                 .precondition_failures
                 .fetch_add(1, Ordering::Relaxed);
@@ -2348,6 +2376,7 @@ impl BlockingS3Client {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_string();
+        let _ = resp.bytes();
         Ok(etag)
     }
 
@@ -2360,7 +2389,8 @@ impl BlockingS3Client {
     }
 
     pub fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error> {
-        self.put_internal(key, body, None, Some(etag))
+        let normalized = normalize_if_match_etag(etag)?;
+        self.put_internal(key, body, None, Some(&normalized))
     }
 
     /// Native server-side S3/R2 `CopyObject` (`PUT` + `x-amz-copy-source`) — copies objects
@@ -3809,5 +3839,15 @@ mod tests {
         assert_eq!(r2.etag, "\"etag-v2\"");
         assert_eq!(r2.body.as_ref(), b"{\"snapshot_txid\":2}");
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn normalize_if_match_etag_rejects_empty_and_quotes_bare_tags() {
+        assert!(normalize_if_match_etag("").is_err());
+        assert!(normalize_if_match_etag("   ").is_err());
+        assert_eq!(normalize_if_match_etag("*").unwrap(), "*");
+        assert_eq!(normalize_if_match_etag("\"abc\"").unwrap(), "\"abc\"");
+        assert_eq!(normalize_if_match_etag("W/\"abc\"").unwrap(), "W/\"abc\"");
+        assert_eq!(normalize_if_match_etag("abc123").unwrap(), "\"abc123\"");
     }
 }

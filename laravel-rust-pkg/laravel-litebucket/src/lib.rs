@@ -63,8 +63,9 @@ pub use litebucket_vfs::{
     CdcCommitEvent, CloneReport, CompactGcReport, EncryptionKey, InspectReport, LtxFrameInfo,
     PullReport, RepairReport, SharedRamCache, ShredReport, SyncMode, VfsError, VfsStats,
     WarmupMode, all_open_dbs_prometheus_metrics, all_open_dbs_stats, begin_shutdown_drain,
-    catch_up_to_txid, current_write_owner_addr, current_write_owner_addr_or_probe,
-    default_disk_cache_dir, effective_txid_for_prefix, flush_all_open_dbs, flush_prefix,
+    bookmark_prefix_hash, catch_up_to_bookmark, catch_up_to_txid, current_write_owner_addr,
+    current_write_owner_addr_or_probe, decode_bookmark, default_disk_cache_dir,
+    effective_txid_for_prefix, encode_bookmark, flush_all_open_dbs, flush_prefix,
     flush_staged_dbs, invalidate_cached_write_owner, is_draining, parse_litebucket_url,
     pull_sqlite_file, repair_prefix_with_store, repair_prefix_with_store_opts, sanitize_tenant_id,
     set_global_ram_cache_mb, sweep_orphaned_caches, try_flush_all_open_dbs,
@@ -991,7 +992,11 @@ fn base_cluster_secret() -> Option<String> {
             return Some(trimmed);
         }
     }
-    None
+    // Fall back to resolved S3 config secret (e.g. `LARAVEL_CLOUD_DISK_CONFIG` JSON credentials).
+    S3Config::from_env()
+        .ok()
+        .map(|c| c.secret_key.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 fn forward_loop_token() -> Option<String> {
@@ -1163,30 +1168,36 @@ fn parse_txid_cookie_at(
             Some((h, p)) => {
                 let clean = p.trim_matches('/');
                 if !is_safe_cookie_prefix(clean) {
-                    return None;
+                    continue;
                 }
                 (h, Some(clean.to_string()))
             }
             None => (raw, None),
         };
         let mut fields = head.split('.');
-        let txid: u64 = fields.next()?.parse().ok()?;
-        let exp: u64 = fields.next()?.parse().ok()?;
+        let Some(txid) = fields.next().and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        let Some(exp) = fields.next().and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
         let sig_opt = fields.next();
         if fields.next().is_some() {
-            return None;
+            continue;
         }
         if txid == 0 || exp == 0 || now_secs > exp {
-            return None;
+            continue;
         }
         if let Some(k) = key {
-            let sig = sig_opt?;
+            let Some(sig) = sig_opt else {
+                continue;
+            };
             let expected = txid_cookie_sig(k, txid, exp, prefix_opt.as_deref());
             if !ct_eq_str(sig, &expected) {
-                return None;
+                continue;
             }
         } else if exp > now_secs.saturating_add(TXID_COOKIE_TTL_SECS + 5) {
-            return None;
+            continue;
         }
         return Some((txid, prefix_opt));
     }
@@ -1353,27 +1364,30 @@ fn prefixes_match_exact(active_prefix: Option<&str>, cookie_prefix: Option<&str>
     norm_active == norm_cookie
 }
 
-async fn maybe_catch_up_from_txid_cookie(
-    cookie_header: Option<&str>,
+async fn maybe_catch_up_from_txid_cookies<'a>(
+    cookie_headers: impl Iterator<Item = &'a str>,
     active_prefix: Option<&str>,
 ) {
     if !horizontal_mode_enabled() {
         return;
     }
-    let Some(raw_cookie) = cookie_header else {
-        return;
-    };
     let key = txid_cookie_key();
     if key.is_none() && !allow_unsigned_cluster_tokens() {
         // Fail closed unless an explicit dev/test opt-in is configured.
         return;
     }
-    let Some((target_txid, cookie_prefix)) = parse_txid_cookie(raw_cookie, key.as_deref()) else {
+    let mut parsed: Option<(u64, Option<String>)> = None;
+    for raw_cookie in cookie_headers {
+        if let Some(hit) = parse_txid_cookie(raw_cookie, key.as_deref())
+            && prefixes_match_exact(active_prefix, hit.1.as_deref())
+        {
+            parsed = Some(hit);
+            break;
+        }
+    }
+    let Some((target_txid, cookie_prefix)) = parsed else {
         return;
     };
-    if !prefixes_match_exact(active_prefix, cookie_prefix.as_deref()) {
-        return;
-    }
     let lookup_prefix: Option<String> = active_prefix.map(|s| s.to_string()).or(cookie_prefix);
     // ~50 ns RAM fast path: skip spawn_blocking & S3 entirely when already caught up!
     match effective_txid_for_prefix(lookup_prefix.as_deref()) {
@@ -1505,6 +1519,11 @@ async fn try_forward_to_write_owner(
     let validated_addrs =
         match resolve_and_validate_peer_addrs(peer_host, peer_port, allow_loopback).await {
             Ok(addrs) => addrs,
+            Err("peer DNS resolution failed" | "peer DNS returned no addresses") => {
+                // Scaled-down / recycled pod DNS NXDOMAIN: fall back to local execution and let
+                // `WriteForwardingMiddleware` invalidate the cached write owner!
+                return Err(Box::new(req));
+            }
             Err(_) => {
                 return Ok((
                     (
@@ -1610,14 +1629,23 @@ async fn try_forward_to_write_owner(
     {
         out = out.header("host", authority.as_str());
     }
-    let fwd_val = forward_loop_token().unwrap_or_else(|| "1".to_string());
+    let Some(fwd_val) = forward_loop_token()
+        .or_else(|| allow_unsigned_cluster_tokens().then(|| "1".to_string()))
+    else {
+        // Never send unsigned `"1"` in non-dev mode (the peer would reject it and loop);
+        // fall back cleanly to local execution instead.
+        return Err(Box::new(laravel::axum::extract::Request::from_parts(
+            parts,
+            Body::from(body_bytes),
+        )));
+    };
     out = out.header("x-litebucket-forwarded", fwd_val);
     if !body_bytes.is_empty() {
         out = out.body(body_bytes.clone());
     }
 
     match out.send().await {
-        Ok(resp) => {
+        Ok(mut resp) => {
             let status = StatusCode::from_u16(resp.status().as_u16())
                 .unwrap_or(StatusCode::BAD_GATEWAY);
             let upstream_txid = resp
@@ -1640,19 +1668,50 @@ async fn try_forward_to_write_owner(
             }
             // Signal forwarding occurred without leaking internal peer pod IP/URL to public clients.
             builder = builder.header("x-litebucket-forwarded", HeaderValue::from_static("1"));
-            let bytes = match resp.bytes().await {
-                Ok(b) => b,
-                Err(_) => {
-                    return Ok((
-                        (
-                            StatusCode::BAD_GATEWAY,
-                            "litebucket upstream write-owner body read failed",
-                        )
-                            .into_response(),
-                        None,
-                    ));
+            const MAX_FORWARD_RESP_BYTES: usize = 64 * 1024 * 1024;
+            if resp
+                .content_length()
+                .is_some_and(|cl| cl as usize > MAX_FORWARD_RESP_BYTES)
+            {
+                return Ok((
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        "litebucket upstream write-owner response too large",
+                    )
+                        .into_response(),
+                    None,
+                ));
+            }
+            let mut resp_buf: Vec<u8> = Vec::new();
+            loop {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        if resp_buf.len().saturating_add(chunk.len()) > MAX_FORWARD_RESP_BYTES {
+                            return Ok((
+                                (
+                                    StatusCode::BAD_GATEWAY,
+                                    "litebucket upstream write-owner response too large",
+                                )
+                                    .into_response(),
+                                None,
+                            ));
+                        }
+                        resp_buf.extend_from_slice(&chunk);
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        return Ok((
+                            (
+                                StatusCode::BAD_GATEWAY,
+                                "litebucket upstream write-owner body read failed",
+                            )
+                                .into_response(),
+                            None,
+                        ));
+                    }
                 }
-            };
+            }
+            let bytes = resp_buf;
             Ok((
                 builder
                     .body(Body::from(bytes))
@@ -1807,12 +1866,14 @@ impl laravel::http::Middleware for WriteForwardingMiddleware {
 
         // Cross-replica read-your-writes for GET/HEAD carrying signed `_lb_txid` watermark cookie
         // (100% inert when LITEBUCKET_ADVERTISE_ADDR is unset; ~50 ns RAM fast path when warm!).
+        // Scan ALL `Cookie` headers (HTTP/2 RFC 9113 allows split `cookie:` header frames!).
         if is_read {
-            maybe_catch_up_from_txid_cookie(
-                request.header("cookie"),
-                active_prefix_owned.as_deref(),
-            )
-            .await;
+            let cookie_iter = request
+                .headers()
+                .get_all(laravel::http::header::COOKIE)
+                .iter()
+                .filter_map(|v| v.to_str().ok());
+            maybe_catch_up_from_txid_cookies(cookie_iter, active_prefix_owned.as_deref()).await;
         }
 
         let owner_opt = if is_mut && !is_forwarded_in {
@@ -1957,11 +2018,12 @@ where
     let is_secure_req =
         should_set_secure_cookie_from_headers(req.headers(), req.uri().scheme_str());
     if is_read {
-        let cookie_hdr = req
+        let cookie_iter = req
             .headers()
-            .get(laravel::http::header::COOKIE)
-            .and_then(|v| v.to_str().ok());
-        maybe_catch_up_from_txid_cookie(cookie_hdr, None).await;
+            .get_all(laravel::http::header::COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok());
+        maybe_catch_up_from_txid_cookies(cookie_iter, None).await;
     }
     let fwd_hdr = req
         .headers()
@@ -2788,30 +2850,36 @@ fn apply_litebucket_config(
     }
 
     let role = env_non_empty(env, "SQLITE_ROLE").unwrap_or_else(|| "primary".to_string());
-    if vfs_mode {
-        if let Some(conn) = config.database.connections.get_mut(&default_name)
-            && is_sqlite_source(&conn.source)
-        {
-            let conn_url = match &conn.source {
-                laravel::config::database::Source::Url(u) => Some(u.as_str()),
-                _ => None,
-            };
+    for (conn_name, conn) in config.database.connections.iter_mut() {
+        if !is_sqlite_source(&conn.source) {
+            continue;
+        }
+        let conn_url = match &conn.source {
+            laravel::config::database::Source::Url(u) => Some(u.as_str()),
+            _ => None,
+        };
+        let is_lb_conn = conn_url
+            .map(|u| {
+                u.contains("vfs=litebucket")
+                    || u.starts_with("litebucket://")
+                    || u.starts_with("s3ltx://")
+            })
+            .unwrap_or(false)
+            || (vfs_mode && *conn_name == default_name);
+        if is_lb_conn {
             let busy_pragma = compute_litebucket_busy_pragma(conn_url, env, resolved_defaults);
             push_pragma_idempotent(&mut conn.init_sql, busy_pragma, Some("PRAGMA busy_timeout"));
             push_pragma_idempotent(&mut conn.init_sql, "PRAGMA foreign_keys = ON", None);
-        }
-    } else if !role.eq_ignore_ascii_case("standby")
-        && let Some(conn) = config.database.connections.get_mut(&default_name)
-        && is_sqlite_source(&conn.source)
-    {
-        // Guard Tier-1 PRAGMAs strictly on SQLite URLs so Postgres/MySQL connections never fail!
-        for pragma in [
-            "PRAGMA journal_mode = WAL",
-            "PRAGMA synchronous = NORMAL",
-            "PRAGMA busy_timeout = 5000",
-            "PRAGMA foreign_keys = ON",
-        ] {
-            push_pragma_idempotent(&mut conn.init_sql, pragma, None);
+        } else if !role.eq_ignore_ascii_case("standby") && *conn_name == default_name {
+            // Guard Tier-1 PRAGMAs strictly on local SQLite URLs so Postgres/MySQL connections never fail!
+            for pragma in [
+                "PRAGMA journal_mode = WAL",
+                "PRAGMA synchronous = NORMAL",
+                "PRAGMA busy_timeout = 5000",
+                "PRAGMA foreign_keys = ON",
+            ] {
+                push_pragma_idempotent(&mut conn.init_sql, pragma, None);
+            }
         }
     }
 }
@@ -2871,6 +2939,7 @@ impl ServiceProvider for LiteBucketServiceProvider {
             .add::<SqlitePull>()
             .add::<SqliteRekey>()
             .add::<SqliteClone>()
+            .add::<SqliteBranch>()
             .add::<SqliteShred>();
     }
 
@@ -3156,12 +3225,20 @@ impl SqliteVerify {
                 rows.join("; ")
             };
             let max_txid = db.verify_ltx_chain().map_err(|e| e.to_string())?;
+            let commit_pages = db.stats().commit_pages;
+            let non_empty = max_txid > 0 && commit_pages > 0;
+            let final_ok = ok && non_empty;
+            let final_check = if !non_empty {
+                "empty prefix (no database found)".to_string()
+            } else {
+                check
+            };
             Ok(serde_json::json!({
-                "ok": ok,
+                "ok": final_ok,
                 "prefix": prefix,
-                "integrity_check": check,
+                "integrity_check": final_check,
                 "verified_ltx_max_txid": max_txid,
-                "commit_pages": db.stats().commit_pages,
+                "commit_pages": commit_pages,
             }))
         })
         .await
@@ -3654,6 +3731,80 @@ impl SqliteClone {
                 src_key,
                 dst_key,
                 same_key,
+            )
+            .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| laravel::Error::msg(e.to_string()))?
+        .map_err(laravel::Error::msg)?;
+        console.line(serde_json::to_string_pretty(&rep).unwrap_or_default());
+        Ok(0)
+    }
+}
+
+/// `sqlite:branch` — instant zero-download S3/R2 database branch (CoW `CopyObject` from live head
+/// or historical `--txid` / `--at` PITR timestamp).
+#[derive(clap::Parser)]
+#[command(name = "sqlite:branch", about = "Create an instant S3/R2 database branch (zero-download CoW or PITR)")]
+pub struct SqliteBranch {
+    #[arg(long)]
+    pub from: String,
+    #[arg(long)]
+    pub to: String,
+    #[arg(long)]
+    pub txid: Option<u64>,
+    #[arg(long, allow_hyphen_values = true)]
+    pub at: Option<String>,
+    #[arg(long)]
+    pub tenant_key_id: Option<String>,
+    #[arg(long)]
+    pub force: bool,
+}
+
+#[laravel::console::command]
+impl SqliteBranch {
+    async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
+        let s3_cfg = S3Config::from_env().map_err(|e| laravel::Error::msg(e.to_string()))?;
+        let from = self.from;
+        let to = self.to;
+        let txid_opt = self.txid;
+        let at_opt = self.at;
+        let tid = resolve_tenant_key_id(self.tenant_key_id);
+        let force = self.force;
+        let rep = tokio::task::spawn_blocking(move || -> Result<_, String> {
+            let store: Arc<dyn BlockingObjectStore> =
+                Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
+            let pin_txid = match (txid_opt, at_opt) {
+                (Some(t), _) => Some(t),
+                (None, Some(at)) => {
+                    let ts_ms = litebucket_vfs::parse_pitr_timestamp(&at, FencedLease::now_ms())?;
+                    let frame = litebucket_vfs::resolve_txid_at_timestamp_with_store(
+                        Arc::clone(&store),
+                        &from,
+                        ts_ms,
+                    )
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("no transaction found at or before {at:?}"))?;
+                    Some(frame.txid)
+                }
+                (None, None) => None,
+            };
+            let base_key = EncryptionKey::from_env()?;
+            let key = match (base_key, tid) {
+                (Some(k), Some(t)) => Some(k.derive_for_tenant(&t)?),
+                (Some(k), None) => Some(k),
+                (None, _) => None,
+            };
+            litebucket_vfs::clone_sqlite_prefix_with_store_keys(
+                store,
+                &from,
+                &to,
+                pin_txid,
+                None,
+                force,
+                key.clone(),
+                key,
+                true,
             )
             .map_err(|e| e.to_string())
         })
@@ -4638,8 +4789,20 @@ mod tests {
 
     #[tokio::test]
     async fn forward_to_write_owner_preserves_http2_authority_host_and_trims_owner_url() {
-        use laravel::axum::{Router, routing::post};
         let _env_lock = env_test_mutex().lock().await;
+        let prev_secret = std::env::var("LITEBUCKET_FORWARD_SECRET").ok();
+        unsafe { std::env::set_var("LITEBUCKET_FORWARD_SECRET", "test-cluster-secret") };
+        struct Restore(Option<String>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => unsafe { std::env::set_var("LITEBUCKET_FORWARD_SECRET", v) },
+                    None => unsafe { std::env::remove_var("LITEBUCKET_FORWARD_SECRET") },
+                }
+            }
+        }
+        let _restore = Restore(prev_secret);
+        use laravel::axum::{Router, routing::post};
 
         let primary_app = Router::new().route(
             "/items",
@@ -5090,5 +5253,20 @@ mod tests {
             LiteBucketBuilder::from_env().resolve_defaults_with_env(&override_env);
         assert_eq!(resolved_override.disk_cache_mb, 96);
         assert!(resolved_override.disk_cache_persistent);
+    }
+
+    #[test]
+    fn parse_txid_cookie_skips_expired_entry_and_accepts_subsequent_valid_cookie() {
+        let key = "test-cookie-secret";
+        let now = 1_800_000_000u64;
+        let expired = build_txid_set_cookie_at(10, Some("app/db"), Some(key), false, now - 100);
+        let fresh = build_txid_set_cookie_at(42, Some("app/db"), Some(key), false, now);
+        let expired_kv = expired.split(';').next().unwrap();
+        let fresh_kv = fresh.split(';').next().unwrap();
+        let combined = format!("{expired_kv}; other=1; {fresh_kv}");
+        assert_eq!(
+            parse_txid_cookie_at(&combined, Some(key), now),
+            Some((42, Some("app/db".to_string())))
+        );
     }
 }

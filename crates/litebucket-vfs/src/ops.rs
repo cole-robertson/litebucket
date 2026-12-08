@@ -189,14 +189,22 @@ fn fence_write_lock_epoch(store: &Arc<dyn BlockingObjectStore>, ps: &str) {
     for _ in 0..4 {
         match store.get_object(&lock_key) {
             Ok(obj) => {
-                let cur_epoch = serde_json::from_slice::<serde_json::Value>(&obj.body)
-                    .ok()
+                let parsed = serde_json::from_slice::<serde_json::Value>(&obj.body).ok();
+                let cur_epoch = parsed
+                    .as_ref()
                     .and_then(|v| v.get("epoch").and_then(|e| e.as_u64()))
+                    .unwrap_or(0);
+                // Preserve the previous owner's `expires_at_ms` so NO new peer can claim the lease
+                // and compact/GC out from under the old holder's local `lease_still_fresh` window
+                // before its original lease TTL has actually expired!
+                let cur_expires_at_ms = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("expires_at_ms").and_then(|e| e.as_i64()))
                     .unwrap_or(0);
                 let fenced = serde_json::json!({
                     "owner": "__ops_fence__",
                     "epoch": cur_epoch.saturating_add(1),
-                    "expires_at_ms": 0i64,
+                    "expires_at_ms": cur_expires_at_ms,
                     "yield_to": serde_json::Value::Null,
                     "owner_addr": serde_json::Value::Null,
                 });
@@ -538,6 +546,19 @@ pub fn clone_sqlite_prefix_with_store_keys(
                 .map(|c| c.key.clone())
                 .unwrap_or_default();
             dst_manifest.chunks = new_chunks;
+            // Copy 1-RTT `.lbp` boot pack server-side as well if present (keeping destination
+            // strictly self-contained under `{dst_ps}snapshots/`!).
+            dst_manifest.boot_pack_key = if let Some(ref src_bp) = src_manifest.boot_pack_key {
+                let fname = src_bp.rsplit('/').next().unwrap_or("boot.lbp");
+                let dst_bp = format!("{dst_ps}snapshots/{fname}");
+                if store.copy_object(src_bp, &dst_bp).is_ok() {
+                    Some(dst_bp)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let manifest_bytes = serde_json::to_vec(&dst_manifest).unwrap();
             let uploaded = manifest_bytes.len();
             store.put_object(&format!("{dst_ps}manifest.json"), manifest_bytes)?;
@@ -797,6 +818,20 @@ pub fn repair_prefix_with_store_opts(
     opts.encryption_key = encryption_key;
     opts.tenant_key_id = tenant_key_id;
     let db = S3SqliteDb::open_with_store(store, opts)?;
+    let st_init = db.stats();
+    if st_init.current_txid == 0 && st_init.commit_pages == 0 {
+        db.release_write_lease();
+        return Ok(RepairReport {
+            ok: false,
+            repaired: false,
+            prefix: prefix.to_string(),
+            action: "empty_prefix".to_string(),
+            before_errors: vec!["prefix does not exist or has no committed data".to_string()],
+            after_errors: vec!["prefix does not exist or has no committed data".to_string()],
+            txid: 0,
+            commit_pages: 0,
+        });
+    }
     let before_errors = collect_integrity_errors(db.conn())?;
     if before_errors.is_empty() {
         let st = db.stats();
@@ -1413,11 +1448,14 @@ mod tests {
                 .is_err()
         );
 
-        // MED-2: rekey advances write_lock.json epoch with `__ops_fence__` (expired) instead of deleting it!
+        // MED-2: rekey advances write_lock.json epoch with `__ops_fence__` preserving the old
+        // holder's `expires_at_ms` (never zeroing it early!) so no peer can claim the lease while
+        // the old holder's local `lease_still_fresh` window is still active.
+        let old_expires = Utc::now().timestamp_millis() + 60_000;
         let lock_body = serde_json::json!({
             "owner": "stale-pod",
             "epoch": 7u64,
-            "expires_at_ms": Utc::now().timestamp_millis() + 60_000,
+            "expires_at_ms": old_expires,
             "yield_to": null,
             "owner_addr": null
         });
@@ -1430,7 +1468,14 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&post_lock.body).unwrap();
         assert_eq!(v["owner"].as_str(), Some("__ops_fence__"));
         assert_eq!(v["epoch"].as_u64(), Some(8));
-        assert_eq!(v["expires_at_ms"].as_i64(), Some(0));
+        assert_eq!(v["expires_at_ms"].as_i64(), Some(old_expires));
+
+        // Empty prefix repair must fail closed (`ok == false`, `action == "empty_prefix"`).
+        let empty_rep =
+            repair_prefix_with_store_opts(Arc::clone(&store), "does-not-exist", None, None)
+                .unwrap();
+        assert!(!empty_rep.ok);
+        assert_eq!(empty_rep.action, "empty_prefix");
 
         // HIGH-5: `prod/src` now has an `LTX_FLAG_CHUNK_COMMIT` frame at head (written by rekey)!
         // Cloning it MUST fall back from zero-copy to streaming clone so dst manifest paths belong to `prod/dst`!

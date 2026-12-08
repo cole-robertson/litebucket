@@ -49,6 +49,7 @@ USAGE:
   litebucket pitr      (--txid <N> | --at <ISO8601|-5m>) [--prefix <prefix>] [--sql "<query>"]
   litebucket restore   (--txid <N> | --at <ISO8601|-5m>) [--prefix <prefix>]
   litebucket clone     --from <src_prefix> --to <dst_prefix> [--txid <N> | --at <ts>] [--redact <file.sql>] [--force]
+  litebucket branch    --from <src_prefix> --to <dst_prefix> [--txid <N> | --at <ts>] [--force]
   litebucket compact   [--prefix <prefix>] [--retain <txids>] [--retain-hours <H>]
   litebucket sql       [--prefix <prefix>] [--txid <N> | --at <ts>] [--rw] "<SQL>"
   litebucket rekey     [--prefix <prefix>]
@@ -108,7 +109,7 @@ async fn main() -> ExitCode {
         "history" => cmd_history(&args[1..]).await,
         "pitr" => cmd_pitr(&args[1..]).await,
         "restore" => cmd_restore(&args[1..]).await,
-        "clone" => cmd_clone(&args[1..]).await,
+        "clone" | "branch" => cmd_clone(&args[1..]).await,
         "tail" => cmd_tail(&args[1..]).await,
         "forward" => cmd_forward(&args[1..]).await,
         "push" => cmd_push(&args[1..]).await,
@@ -423,17 +424,25 @@ async fn cmd_verify(args: &[String]) -> Result<u8, Box<dyn std::error::Error + S
             &prefix,
             &tmp_path,
             None,
-            eff_key,
+            eff_key.clone(),
         )
         .map_err(|e| e.to_string())?;
+        // Also verify every retained historical LTX frame's CRC64 & chain integrity!
+        let mut opts = S3VfsOptions::new(&prefix);
+        opts.encryption_key = eff_key;
+        opts.warmup_mode = litebucket_vfs::WarmupMode::Off;
+        let db = S3SqliteDb::open_with_store(store, opts).map_err(|e| e.to_string())?;
+        let ltx_chain_max_txid = db.verify_ltx_chain().map_err(|e| e.to_string())?;
+        let non_empty = rep.txid > 0 && rep.commit_pages > 0;
         Ok(serde_json::json!({
-            "ok": rep.integrity_check == "ok",
+            "ok": non_empty && rep.integrity_check == "ok",
             "prefix": rep.prefix,
-            "integrity_check": rep.integrity_check,
-            "verified_ltx_max_txid": rep.txid,
+            "integrity_check": if non_empty { rep.integrity_check } else { "empty prefix (no database found)".to_string() },
+            "verified_ltx_max_txid": ltx_chain_max_txid.max(rep.txid),
             "commit_pages": rep.commit_pages,
             "page_size": rep.page_size,
             "bytes_verified": rep.bytes_written,
+            "db_checksum": rep.db_checksum.map(|c| format!("{c:016x}")),
             "elapsed_ms": started.elapsed().as_millis() as u64,
         }))
     })
@@ -900,11 +909,17 @@ async fn cmd_forward(args: &[String]) -> Result<u8, Box<dyn std::error::Error + 
             return Err(());
         }
         let mut out = bytes::BytesMut::new();
-        while let Ok(Some(chunk)) = resp.chunk().await {
-            if out.len().saturating_add(chunk.len()) > max_bytes {
-                return Err(());
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    if out.len().saturating_add(chunk.len()) > max_bytes {
+                        return Err(());
+                    }
+                    out.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(_) => return Err(()),
             }
-            out.extend_from_slice(&chunk);
         }
         Ok(out.freeze())
     }
@@ -1249,8 +1264,11 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
                             epoch = snap.record.epoch,
                             "requesting graceful yield from current primary"
                         );
-                        let _ = lease.request_yield(&snap, &node_id).await;
-                        requested_yield = true;
+                        if lease.request_yield(&snap, &node_id).await.is_ok()
+                            || snap.record.yield_requested_by.as_deref() == Some(node_id.as_str())
+                        {
+                            requested_yield = true;
+                        }
                     }
                 }
             }
@@ -1307,8 +1325,8 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
         .await?;
         if !status.success() {
             if let Some(snap) = active_lease.take() {
-                let cur = lease.read().await.ok().flatten().unwrap_or(snap);
-                if cur.record.holder_id == node_id {
+                let cur = lease.read().await.ok().flatten().unwrap_or(snap.clone());
+                if cur.record.holder_id == node_id && cur.record.epoch == snap.record.epoch {
                     let _ = lease.release(&cur, None).await;
                 }
             }
@@ -1410,10 +1428,15 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
                                 && latest.record.epoch == snap.record.epoch =>
                         {
                             let yield_req = latest.record.yield_requested_by.clone();
-                            active_lease = Some(latest);
+                            active_lease = Some(latest.clone());
                             if let Some(requester) = yield_req {
                                 info!(node = %node_id, %requester, "yield requested (detected on CAS); draining cleanly");
                                 break;
+                            }
+                            let r2 = Instant::now();
+                            if let Ok(renewed) = lease.renew(&latest).await {
+                                lease_deadline = r2 + Duration::from_millis(lease_ttl_ms as u64);
+                                active_lease = Some(renewed);
                             }
                         }
                         _ => {
@@ -1512,8 +1535,8 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
     }
 
     if let Some(snap) = active_lease.take() {
-        let cur = lease.read().await.ok().flatten().unwrap_or(snap);
-        if cur.record.holder_id == node_id {
+        let cur = lease.read().await.ok().flatten().unwrap_or(snap.clone());
+        if cur.record.holder_id == node_id && cur.record.epoch == snap.record.epoch {
             let _ = lease.release(&cur, None).await;
             info!(node = %node_id, "released S3/R2 fenced lease cleanly");
         }
@@ -1760,7 +1783,7 @@ async fn cmd_sync_local(args: &[String]) -> Result<u8, Box<dyn std::error::Error
         let out = out_path.clone();
         let key_c = eff_key.clone();
         let prev = last_txid;
-        let synced = tokio::task::spawn_blocking(move || -> Result<Option<(u64, u64)>, String> {
+        let synced = match tokio::task::spawn_blocking(move || -> Result<Option<(u64, u64)>, String> {
             let client: Arc<dyn litebucket_cas::BlockingObjectStore> =
                 Arc::new(BlockingS3Client::new(cfg).map_err(|e| e.to_string())?);
             let info = inspect_prefix_with_store(Arc::clone(&client), &p).map_err(|e| e.to_string())?;
@@ -1771,7 +1794,15 @@ async fn cmd_sync_local(args: &[String]) -> Result<u8, Box<dyn std::error::Error
                 .map_err(|e| e.to_string())?;
             Ok(Some((rep.txid, rep.bytes_written)))
         })
-        .await??;
+        .await?
+        {
+            Ok(v) => v,
+            Err(e) if once => return Err(e.into()),
+            Err(e) => {
+                warn!(prefix = %prefix, error = %e, "sync-local tick failed; will retry");
+                None
+            }
+        };
 
         if let Some((txid, bytes)) = synced {
             last_txid = txid;
@@ -1789,7 +1820,10 @@ async fn cmd_sync_local(args: &[String]) -> Result<u8, Box<dyn std::error::Error
         if once {
             return Ok(0);
         }
-        tokio::time::sleep(Duration::from_millis(interval_ms)).await;
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(interval_ms)) => {}
+            _ = wait_for_termination_signal() => return Ok(0),
+        }
     }
 }
 
@@ -2106,6 +2140,7 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
             let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
             let outcomes = guard.sync_pass();
             let mut single_fenced = false;
+            let mut had_error = false;
             for out in outcomes {
                 match out {
                     Ok(r) if r.mode != "noop" || r.checkpointed || r.compacted || emit_noop => {
@@ -2115,6 +2150,7 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
                     }
                     Ok(_) => {}
                     Err((pfx, VfsError::Fenced)) => {
+                        had_error = true;
                         error!(
                             prefix = %pfx,
                             "SPLIT-BRAIN FENCED (412 Precondition Failed): another host advanced this prefix's LTX txid; halting replication for this prefix"
@@ -2124,6 +2160,7 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
                         }
                     }
                     Err((pfx, e)) => {
+                        had_error = true;
                         warn!(prefix = %pfx, error = %e, "WAL replication pass failed; will retry");
                     }
                 }
@@ -2136,15 +2173,15 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
             {
                 return Err(VfsError::Fenced);
             }
-            Ok(true)
+            Ok(!had_error)
         }
     };
 
     // Initial pass before spawning child app (or exit immediately in --once mode).
     if once {
         let pass = run_pool_pass.clone();
-        tokio::task::spawn_blocking(move || pass(single_explicit_mode)).await??;
-        return Ok(0);
+        let all_ok = tokio::task::spawn_blocking(move || pass(single_explicit_mode)).await??;
+        return Ok(if all_ok { 0 } else { 1 });
     }
     {
         let pass = run_pool_pass.clone();
@@ -2167,11 +2204,26 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
                 } else {
                     0
                 };
-                let final_pass = run_pool_pass.clone();
-                match tokio::task::spawn_blocking(move || final_pass(false)).await {
-                    Ok(Ok(_)) => info!("final WAL drain to S3/R2 completed cleanly"),
-                    Ok(Err(e)) => error!(error = %e, "final WAL drain error"),
-                    Err(e) => error!(error = %e, "final WAL drain task panicked"),
+                for attempt in 0..3 {
+                    let final_pass = run_pool_pass.clone();
+                    match tokio::task::spawn_blocking(move || final_pass(false)).await {
+                        Ok(Ok(true)) => {
+                            info!("final WAL drain to S3/R2 completed cleanly");
+                            break;
+                        }
+                        Ok(Ok(false)) if attempt < 2 => {
+                            tokio::time::sleep(Duration::from_millis(250 * (attempt + 1))).await;
+                        }
+                        Ok(Ok(false)) => error!("final WAL drain had transient errors after retries"),
+                        Ok(Err(e)) => {
+                            error!(error = %e, "final WAL drain error");
+                            break;
+                        }
+                        Err(e) => {
+                            error!(error = %e, "final WAL drain task panicked");
+                            break;
+                        }
+                    }
                 }
                 break code;
             }
@@ -2184,9 +2236,23 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
             } => {
                 let code = status_res.map(exit_status_to_code).unwrap_or(1);
                 info!(exit_code = code, "supervised process exited; running final WAL drain");
-                let final_pass = run_pool_pass.clone();
-                if let Ok(Err(e)) = tokio::task::spawn_blocking(move || final_pass(false)).await {
-                    error!(error = %e, "final WAL drain error");
+                for attempt in 0..3 {
+                    let final_pass = run_pool_pass.clone();
+                    match tokio::task::spawn_blocking(move || final_pass(false)).await {
+                        Ok(Ok(true)) => break,
+                        Ok(Ok(false)) if attempt < 2 => {
+                            tokio::time::sleep(Duration::from_millis(250 * (attempt + 1))).await;
+                        }
+                        Ok(Ok(false)) => error!("final WAL drain had transient errors after retries"),
+                        Ok(Err(e)) => {
+                            error!(error = %e, "final WAL drain error");
+                            break;
+                        }
+                        Err(e) => {
+                            error!(error = %e, "final WAL drain task panicked");
+                            break;
+                        }
+                    }
                 }
                 break code;
             }
@@ -2410,7 +2476,7 @@ async fn cmd_watch_compact(args: &[String]) -> Result<u8, Box<dyn std::error::Er
         let cfg = s3_cfg.clone();
         let p = prefix.clone();
         let key_c = eff_key.clone();
-        let res = tokio::task::spawn_blocking(move || -> Result<Option<serde_json::Value>, String> {
+        let res = match tokio::task::spawn_blocking(move || -> Result<Option<serde_json::Value>, String> {
             let store: Arc<dyn litebucket_cas::BlockingObjectStore> =
                 Arc::new(BlockingS3Client::new(cfg).map_err(|e| e.to_string())?);
             let info = inspect_prefix_with_store(Arc::clone(&store), &p)
@@ -2426,7 +2492,15 @@ async fn cmd_watch_compact(args: &[String]) -> Result<u8, Box<dyn std::error::Er
             let rep = db.compact_and_gc().map_err(|e| e.to_string())?;
             Ok(Some(serde_json::to_value(rep).unwrap()))
         })
-        .await??;
+        .await?
+        {
+            Ok(v) => v,
+            Err(e) if once => return Err(e.into()),
+            Err(e) => {
+                warn!(prefix = %prefix, error = %e, "watch-compact tick failed; will retry");
+                None
+            }
+        };
 
         if let Some(val) = res {
             println!("{}", serde_json::to_string(&val)?);
@@ -2434,7 +2508,10 @@ async fn cmd_watch_compact(args: &[String]) -> Result<u8, Box<dyn std::error::Er
         if once {
             return Ok(0);
         }
-        tokio::time::sleep(Duration::from_secs(interval_s)).await;
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(interval_s)) => {}
+            _ = wait_for_termination_signal() => return Ok(0),
+        }
     }
 }
 

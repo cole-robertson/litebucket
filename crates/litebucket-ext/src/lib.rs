@@ -1,5 +1,5 @@
 use std::ffi::{CStr, c_char, c_int, c_void};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 const SQLITE_OK_LOAD_PERMANENTLY: c_int = 256;
 
@@ -7,7 +7,7 @@ unsafe extern "C" {
     fn litebucket_c_register_vfs(p_api: *const c_void, vfs_ptr: *mut c_void) -> c_int;
 }
 
-static REGISTERED: AtomicBool = AtomicBool::new(false);
+static REGISTERED: Mutex<bool> = Mutex::new(false);
 
 fn ffi_catch<T>(default: T, f: impl FnOnce() -> T) -> T {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(default)
@@ -29,13 +29,14 @@ pub unsafe extern "C" fn sqlite3_litebucket_init(
         return 1; // SQLITE_ERROR
     }
     ffi_catch(1, || {
-        if REGISTERED.swap(true, Ordering::SeqCst) {
+        let mut reg = REGISTERED.lock().unwrap_or_else(|e| e.into_inner());
+        if *reg {
             return SQLITE_OK_LOAD_PERMANENTLY;
         }
         let vfs_ptr = litebucket_vfs::alloc_raw_vfs() as *mut c_void;
         let rc = unsafe { litebucket_c_register_vfs(p_api, vfs_ptr) };
-        if rc != SQLITE_OK_LOAD_PERMANENTLY {
-            REGISTERED.store(false, Ordering::SeqCst);
+        if rc == SQLITE_OK_LOAD_PERMANENTLY {
+            *reg = true;
         }
         rc
     })
@@ -607,6 +608,19 @@ unsafe fn litebucket_replicate_start_inner(
 
     let store: std::sync::Arc<dyn litebucket_cas::BlockingObjectStore> =
         std::sync::Arc::new(client);
+    // Validate `WalReplicatorPool` config BEFORE spawning the background thread so invalid
+    // prefixes/tenant keys return `-1` immediately with a clear error instead of panicking!
+    let mut pool = match litebucket_vfs::WalReplicatorPool::try_new(
+        std::sync::Arc::clone(&store),
+        base_key.clone(),
+        pool_cfg.clone(),
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            write_err(&format!("invalid replicate pool config: {e}"));
+            return -1;
+        }
+    };
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let status = std::sync::Arc::new(std::sync::Mutex::new(ReplicateFfiStatus {
         running: true,
@@ -628,6 +642,17 @@ unsafe fn litebucket_replicate_start_inner(
         .name("litebucket-replicate".into())
         .spawn(move || {
             use std::sync::atomic::Ordering;
+
+            struct FinishGuard(std::sync::Arc<std::sync::Mutex<ReplicateFfiStatus>>);
+            impl Drop for FinishGuard {
+                fn drop(&mut self) {
+                    let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                    st.running = false;
+                    st.waiting_for_lock = false;
+                    st.finished = true;
+                }
+            }
+            let _finish_guard = FinishGuard(std::sync::Arc::clone(&status_bg));
 
             let mut _volume_lock: Option<litebucket_vfs::VolumeLock> = None;
             if let Some(ref lock_path) = lock_file {
@@ -794,8 +819,6 @@ unsafe fn litebucket_replicate_start_inner(
                 }
             }
 
-            let mut pool = litebucket_vfs::WalReplicatorPool::new(store, base_key, pool_cfg);
-
             let update_status = |pool: &litebucket_vfs::WalReplicatorPool,
                                  outcomes: &[Result<
                 litebucket_vfs::WalSyncReport,
@@ -938,6 +961,18 @@ pub unsafe extern "C" fn litebucket_replicate_stop(
         }
         let snap = h.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let json = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".into());
-        write_c_string_to_buf(&json, out_buf, out_cap)
+        let written = write_c_string_to_buf(&json, out_buf, out_cap);
+        if written < 0 {
+            // Caller probed needed buffer size (`out_cap == 0` or buffer too small): keep the
+            // stopped handle in the map so the follow-up call with a properly sized buffer reads
+            // the exact final status JSON instead of returning `-1`!
+            if let Some(h_back) = handle {
+                let mut map = replicate_handles()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                map.insert(handle_id, h_back);
+            }
+        }
+        written
     })
 }

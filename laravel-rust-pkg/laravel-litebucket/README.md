@@ -21,9 +21,9 @@ Choose your database the standard way — **zero mode flags**:
 - **Ephemeral cloud (Laravel Cloud, Fly, Cloud Run, K8s):** set **`DATABASE_URL=litebucket://prod/main`** (optional `?sync=strict`). Fails fast at boot if bucket credentials are missing. On Laravel Cloud, attach an Object Storage bucket (`LARAVEL_CLOUD_DISK_CONFIG` / `FILESYSTEM_*` auto-discovered; use `LITEBUCKET_DISK` to select a non-default bucket) for **0** manual S3 vars; elsewhere set `LITEBUCKET_BUCKET`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` (or `LITEBUCKET_ACCESS_KEY_ID` / `LITEBUCKET_SECRET_ACCESS_KEY` if `AWS_*` is used for other AWS services).
 - **Persistent VPS / Kamal / Fly Volume:** keep `DATABASE_URL=sqlite:///data/production.sqlite3` and run `litebucket replicate /data -- ./your-app` (Litestream precedent).
 
-## RAM-First Performance & Observability (`0.4.x`)
+## RAM-First Performance, Boot Packs & Observability (`0.4.9`)
 
-Tune caching and cold-pod warmup with one 4-knob API (`.ram_cache_mb(128)`, `.disk_cache_mb(0)`, `.warmup(WarmupMode::Auto)`, `.hotlist(true)` — or `LITEBUCKET_RAM_CACHE_MB`, `LITEBUCKET_DISK_CACHE_MB`, `LITEBUCKET_WARMUP`, `LITEBUCKET_HOTLIST`). Out of the box you get 1-RTT LZ4 inline boots (`<= 256 KB` logical, plaintext or encrypted), cold-page-fault singleflight deduplication, non-evicting free-L1 headroom warmup, 4-stream bidirectional readahead (`ORDER BY ... DESC` + `JOIN`s) with pipelined HTTP/2 lookahead, conditional `304 Not Modified` manifest polling, and Prometheus Range GET latency histograms (`metrics_prometheus()`).
+Tune caching and cold-pod warmup with one 4-knob API (`.ram_cache_mb(128)`, `.disk_cache_mb(0)`, `.warmup(WarmupMode::Auto)`, `.hotlist(true)` — or `LITEBUCKET_RAM_CACHE_MB`, `LITEBUCKET_DISK_CACHE_MB`, `LITEBUCKET_WARMUP`, `LITEBUCKET_HOTLIST`). Out of the box you get 1-RTT LZ4 inline boots (`<= 256 KB` logical, plaintext or encrypted), 1-RTT B-tree spine & hot-set `.lbp` `boot_pack` hydration on multi-chunk DBs (`81 ms` cold boot + first indexed query on a 10 MB DB at 40 ms WAN RTT), whole-DB cumulative XOR rolling `db_checksum` integrity verification, causal session bookmarks (`encode_bookmark` / `decode_bookmark` / `catch_up_to_bookmark`), cold-page-fault singleflight deduplication, non-evicting free-L1 headroom warmup, 4-stream bidirectional readahead (`ORDER BY ... DESC` + `JOIN`s) with pipelined HTTP/2 lookahead, conditional `304 Not Modified` manifest polling, and Prometheus Range GET latency histograms (`metrics_prometheus()`).
 
 ## Pair with `laravel-tenanted` (1 Line)
 
@@ -50,14 +50,16 @@ Need local SQLite in dev/tests and R2 in production? Use `t.litebucket_from_env(
 - `sqlite:doctor` — verify bucket access, 412 CAS fencing, Range GETs, and RTT
 - `sqlite:status` — live lease & LTX chain status (supports `--tenant-key-id`)
 - `sqlite:inspect` — bucket health, chunks, size, PITR window, encryption
-- `sqlite:verify` — Full multi-row `PRAGMA integrity_check` + CRC64 LTX chain verification
+- `sqlite:verify` — Full multi-row `PRAGMA integrity_check` + CRC64 LTX chain + cumulative whole-DB rolling `db_checksum` verification
 - `sqlite:repair` — Self-healing index/freelist repair (`REINDEX;` + optional `VACUUM; REINDEX;`) under write lease
 - `sqlite:compact` — compact LTX history into snapshot chunks & GC old frames
 - `sqlite:history` — list restorable PITR transactions & timestamps
 - `sqlite:pitr` — read-only time-travel query at `--txid` or `--at=-10m`
 - `sqlite:restore` — non-destructive in-place PITR rollback (`head + 1`)
+- `sqlite:pull` — download a consistent local `.sqlite3` copy (live or PITR `--at` / `--txid`)
 - `sqlite:rekey` — zero-downtime AES-256-GCM key rotation (including `--tenant-key-id`)
 - `sqlite:clone` — zero-download S3 `CopyObject` or redacted SQL clone
+- `sqlite:branch` — create an instant zero-download CoW or PITR database branch (`--from` / `--to`)
 - `sqlite:shred` — permanently delete a prefix (GDPR offboarding)
 
 ## Agent Skill & LLM Docs
