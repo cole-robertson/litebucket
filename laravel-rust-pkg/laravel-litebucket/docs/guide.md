@@ -60,7 +60,7 @@ LiteBucket uses zero custom mode flags and never guesses between persistent disk
 | `write_forwarding_prefix(prefix)` | `LITEBUCKET_PREFIX` | Scope write forwarding to one prefix. |
 | `without_shutdown_flush()` | flush on | Disable `SIGTERM` drain / `flush_all_open_dbs` listener. |
 
-### Caching, Warmup, Boot Packs, Readahead & Sizing Tiers (`0.5.1`)
+### Caching, Warmup, Boot Packs, Readahead & Sizing Tiers (`0.5.3`)
 
 LiteBucket uses one unified RAM-first model (`ram_cache_mb`, `disk_cache_mb`, `warmup`, `hotlist`), paired with automatic cold-path optimizations (zero extra config):
 

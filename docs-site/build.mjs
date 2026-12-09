@@ -5,7 +5,7 @@
 // Usage:  npm install && npm run build      Deploy:  wrangler pages deploy docs-site
 //
 // Every API, flag, default and env var below was checked against:
-//   laravel-rust-pkg/laravel-litebucket/src/lib.rs        (== laravel-litebucket 0.5.2 on crates.io)
+//   laravel-rust-pkg/laravel-litebucket/src/lib.rs        (== laravel-litebucket 0.5.3 on crates.io)
 //   crates/litebucket/src/bin/litebucket.rs               (litebucket CLI 0.3.2)
 //   crates/litebucket-cas/src/client.rs, crates/litebucket-vfs/src/{vfs,crypto,ops,disk_cache}.rs
 
@@ -17,7 +17,7 @@ import { createHighlighter } from 'shiki';
 const here = dirname(fileURLToPath(import.meta.url));
 
 const SITE = 'https://litebucket.dev';
-const VERSION = '0.5.2'; // laravel-litebucket
+const VERSION = '0.5.3'; // laravel-litebucket
 const CLI_VERSION = '0.3.2'; // litebucket
 const GEM_VERSION = '0.3.1'; // litebucket RubyGem
 const LINKS = {

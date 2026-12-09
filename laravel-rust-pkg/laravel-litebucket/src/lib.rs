@@ -269,6 +269,135 @@ pub fn try_translate_litebucket_url(url: &str) -> Result<Option<String>, String>
     )))
 }
 
+/// Normalize legacy `0.4.x` `sqlite://...?vfs=litebucket` URLs (which relied on `sqlx`'s
+/// `SQLITE_OPEN_URI` query parsing) into canonical matrix `;prefix=...` URLs so `laravel-rust 0.3`
+/// (`rusqlite`) + `"litebucket-router"` never silently drops `?vfs=litebucket` or query-string
+/// LiteBucket knobs onto the local OS filesystem!
+fn normalize_legacy_sqlite_vfs_url(url: &str) -> Result<Option<String>, String> {
+    let trimmed = url.trim();
+    if !trimmed.to_ascii_lowercase().contains("vfs=litebucket") {
+        return Ok(None);
+    }
+    let after_scheme = if let Some(rest) = trimmed.strip_prefix("sqlite://") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("sqlite:") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("file://") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("file:") {
+        rest
+    } else {
+        return Ok(None);
+    };
+    let after_file = after_scheme
+        .strip_prefix("file://")
+        .or_else(|| after_scheme.strip_prefix("file:"))
+        .unwrap_or(after_scheme);
+    let (path_and_matrix, raw_query) = match after_file.split_once('?') {
+        Some((p, q)) => (p, Some(q.split('#').next().unwrap_or(q))),
+        None => (after_file, None),
+    };
+    let (raw_path, raw_matrix) = match path_and_matrix.split_once(';') {
+        Some((p, m)) => (p, Some(m)),
+        None => (path_and_matrix, None),
+    };
+
+    let mut lb_params: Vec<(String, String)> = Vec::new();
+    let mut sqlite_query_params: Vec<(String, String)> = Vec::new();
+    let mut explicit_prefix: Option<String> = None;
+
+    let mut push_param = |raw_k: &str, raw_v: &str, from_query: bool| {
+        let k = raw_k.trim();
+        let v = raw_v.trim();
+        if k.is_empty() {
+            return;
+        }
+        let lower = k.to_ascii_lowercase();
+        if lower == "prefix" {
+            if !v.is_empty() {
+                explicit_prefix = Some(v.to_string());
+            }
+            return;
+        }
+        if matches!(
+            lower.as_str(),
+            "mode" | "cache" | "vfs" | "journal_mode" | "synchronous" | "busy_timeout" | "foreign_keys"
+        ) {
+            if from_query {
+                if let Some(pos) = sqlite_query_params
+                    .iter()
+                    .position(|(ek, _)| ek.eq_ignore_ascii_case(k))
+                {
+                    sqlite_query_params.remove(pos);
+                }
+                sqlite_query_params.push((lower, v.to_string()));
+            }
+            return;
+        }
+        let canonical = match lower.as_str() {
+            "sync_mode" => "sync".to_string(),
+            other => other.to_string(),
+        };
+        if let Some(pos) = lb_params.iter().position(|(ek, _)| ek == &canonical) {
+            lb_params.remove(pos);
+        }
+        lb_params.push((canonical, v.to_string()));
+    };
+
+    if let Some(m) = raw_matrix {
+        for seg in m.split(';') {
+            if seg.is_empty() {
+                continue;
+            }
+            let (k, v) = seg.split_once('=').unwrap_or((seg, "1"));
+            push_param(k, v, false);
+        }
+    }
+    if let Some(q) = raw_query {
+        for pair in q.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (k, v) = pair.split_once('=').unwrap_or((pair, "1"));
+            push_param(k, v, true);
+        }
+    }
+
+    if !sqlite_query_params
+        .iter()
+        .any(|(k, v)| k == "vfs" && v.eq_ignore_ascii_case("litebucket"))
+    {
+        return Ok(None);
+    }
+
+    let raw_prefix = explicit_prefix.unwrap_or_else(|| raw_path.to_string());
+    let clean_prefix = validate_prefix_template(raw_prefix.trim_matches('/'))?;
+    let mut matrix = vec![format!("prefix={}", percent_encode_query_value(&clean_prefix))];
+    for (k, v) in lb_params {
+        matrix.push(format!("{k}={}", percent_encode_query_value(&v)));
+    }
+    if !sqlite_query_params.iter().any(|(k, _)| k == "mode") {
+        sqlite_query_params.insert(0, ("mode".to_string(), "rwc".to_string()));
+    }
+    if !sqlite_query_params.iter().any(|(k, _)| k == "vfs") {
+        sqlite_query_params.push(("vfs".to_string(), "litebucket".to_string()));
+    }
+    let query_str: Vec<String> = sqlite_query_params
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    let normalized = format!(
+        "sqlite://{clean_prefix};{}?{}",
+        matrix.join(";"),
+        query_str.join("&")
+    );
+    if normalized == trimmed {
+        Ok(None)
+    } else {
+        Ok(Some(normalized))
+    }
+}
+
 /// Translate a `litebucket://<prefix>[?sync=strict&...]` URL into a `sqlx-sqlite`-compatible
 /// LiteBucket RFC 3986 matrix URL (`sqlite://<prefix>;prefix=...;...?mode=rwc&vfs=litebucket`).
 ///
@@ -3016,7 +3145,11 @@ fn apply_litebucket_config(
     let mut translated_any_connection = false;
     for conn in config.database.connections.values_mut() {
         if let laravel::config::database::Source::Url(url) = &conn.source {
-            match try_translate_litebucket_url(url) {
+            match try_translate_litebucket_url(url)
+                .and_then(|opt| match opt {
+                    Some(t) => Ok(Some(t)),
+                    None => normalize_legacy_sqlite_vfs_url(url),
+                }) {
                 Ok(Some(translated)) => {
                     conn.source = laravel::config::database::Source::Url(translated);
                     translated_any_connection = true;
@@ -3032,7 +3165,11 @@ fn apply_litebucket_config(
     }
 
     let env_url_translated = match env_non_empty(env, "DATABASE_URL") {
-        Some(raw) => match try_translate_litebucket_url(&raw) {
+        Some(raw) => match try_translate_litebucket_url(&raw)
+            .and_then(|opt| match opt {
+                Some(t) => Ok(Some(t)),
+                None => normalize_legacy_sqlite_vfs_url(&raw),
+            }) {
             Ok(opt) => opt,
             Err(e) => {
                 if config_error.is_none() {
@@ -5556,5 +5693,49 @@ mod tests {
         assert!(!verify_commit_notify_at(key, &sig, "tenants/acme/main", 99, now + 120));
         assert!(!verify_commit_notify_at(key, &sig, "../escape", 99, now));
         assert!(!verify_commit_notify_at("wrong-key", &sig, "tenants/acme/main", 99, now));
+    }
+
+    #[test]
+    fn legacy_sqlite_vfs_urls_normalize_to_matrix_prefix_for_router_vfs() {
+        // 0.4.x legacy `sqlite://prod/main?vfs=litebucket` (no `;prefix=`) MUST be promoted
+        // so `laravel-rust 0.3` / `rusqlite` never strips `?vfs=litebucket` and falls back to local disk!
+        assert_eq!(
+            normalize_legacy_sqlite_vfs_url("sqlite://prod/main?vfs=litebucket").unwrap(),
+            Some("sqlite://prod/main;prefix=prod/main?mode=rwc&vfs=litebucket".to_string())
+        );
+        assert_eq!(
+            normalize_legacy_sqlite_vfs_url(
+                "sqlite://file:prod/main?vfs=litebucket&sync=strict&write_lease=0"
+            )
+            .unwrap(),
+            Some(
+                "sqlite://prod/main;prefix=prod/main;sync=strict;write_lease=0?mode=rwc&vfs=litebucket"
+                    .to_string()
+            )
+        );
+        // Mixed matrix + query knobs also promote cleanly without losing query params.
+        assert_eq!(
+            normalize_legacy_sqlite_vfs_url(
+                "sqlite://prod/main;prefix=prod/main?mode=rwc&vfs=litebucket&sync=strict"
+            )
+            .unwrap(),
+            Some(
+                "sqlite://prod/main;prefix=prod/main;sync=strict?mode=rwc&vfs=litebucket"
+                    .to_string()
+            )
+        );
+        // Already canonical URL returns None (no-op).
+        assert_eq!(
+            normalize_legacy_sqlite_vfs_url(
+                "sqlite://prod/main;prefix=prod/main;sync=strict?mode=rwc&vfs=litebucket"
+            )
+            .unwrap(),
+            None
+        );
+        // Plain local SQLite URL is untouched.
+        assert_eq!(
+            normalize_legacy_sqlite_vfs_url("sqlite://database/database.sqlite").unwrap(),
+            None
+        );
     }
 }

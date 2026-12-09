@@ -44,7 +44,7 @@ If the crate is not yet in `Cargo.toml`, fetch `https://litebucket.dev/llms.txt`
    - Call `laravel_litebucket::with_durable_commit("prefix", || async { ... }).await?;` (or `flush_prefix("prefix")`) after high-value writes (e.g., payments/signups) to flush to S3/R2 while keeping the active write lease hot in RAM. Never call `flush_all_open_dbs()` inside HTTP handlers (it releases leases for `SIGTERM` shutdown).
 7. **Strict multi-writer retries:**
    - Wrap contended writes in `laravel_litebucket::with_retry(3, || async { ... }).await?` to retry transient `SQLITE_BUSY` / HTTP `412` lease/CAS conflicts (non-transient errors like `UNIQUE constraint failed` are never retried).
-8. **Metrics, cold-path diagnostics & cache sizing (`0.4.x`):**
+8. **Metrics, cold-path diagnostics & cache sizing (`0.5.x`):**
    - Return `Cache-Control: no-store` on `/api/litebucket-stats` and `/metrics` so CDNs (like Cloudflare) never cache live telemetry.
    - `metrics_prometheus()` exposes L1/L2 cache hits & misses, `litebucket_hotlist_pages_warmed`, `litebucket_singleflight_coalesced_total`, `litebucket_cold_scatter_warnings_total`, and `litebucket_s3_range_get_duration_ms_{bucket,sum,count}` latency histograms (paired with a rate-limited `tracing::warn!` if `>= 50` uncoalesced 1-page cold misses hit S3 in 1 s).
    - Size shared L1 RAM via `ram_cache_mb` / `LITEBUCKET_RAM_CACHE_MB` (default `64`; set `>= DB size` for single DBs `<= 500 MB`, keep `disk_cache_mb=0` and `warmup=auto` on ephemeral pods). Never use removed pre-`0.4` `prefetch*` params.
@@ -92,7 +92,7 @@ laravel::Application::configure()
     .run();
 ```
 
-### Custom builder tuning (`0.4.0` unified RAM-first API)
+### Custom builder tuning (unified RAM-first API)
 ```rust
 use laravel_litebucket::prelude::*;
 
