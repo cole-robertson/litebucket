@@ -50,6 +50,21 @@ namespace :litebucket do
     puts "Shredded #{deleted} object(s) under #{prefix.inspect}."
   end
 
+  desc "Create an instant 1-PUT virtual CoW branch (or COPY=1 materialized clone) from FROM to TO"
+  task :branch, [:from, :to] => :environment do |_t, args|
+    from = args[:from].to_s.strip
+    to = args[:to].to_s.strip
+    abort("Usage: bin/rails 'litebucket:branch[prod/primary,staging/pr-42]' [COPY=1] [FORCE=1]") if from.empty? || to.empty?
+
+    report = LiteBucket.branch(
+      from: from,
+      to: to,
+      copy: LiteBucket.truthy_env?("COPY"),
+      force: LiteBucket.truthy_env?("FORCE")
+    )
+    puts JSON.pretty_generate(report)
+  end
+
   desc "Stream local WAL SQLite DB(s) & tenants directory to S3/R2 (no Rails boot)"
   task :replicate do
     require "json"

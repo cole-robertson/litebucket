@@ -28,6 +28,11 @@ module LiteBucket
     DEFAULT_MAX_BODY_BYTES = 10 * 1024 * 1024 # 10 MiB
     TXID_COOKIE_TTL_SECS = 15
     POOL_IDLE_TTL_SECS = 5.0
+    COMMIT_NOTIFY_PATH = "/_litebucket/notify".freeze
+    COMMIT_NOTIFY_REPLAY_WINDOW_SECS = 60
+    COMMIT_PUSH_DEBOUNCE_SECS = 0.025
+    STANDBY_PEER_TTL_SECS = 300
+    MAX_KNOWN_STANDBY_PEERS = 32
     METADATA_HOSTS = %w[
       metadata.google.internal
       metadata.goog
@@ -74,13 +79,28 @@ module LiteBucket
       @ryw_max_wait_ms = ryw_max_wait_ms.to_i
       @pool_mutex = Mutex.new
       @http_pools = {}
+      @peers_mutex = Mutex.new
+      @known_standby_peers = {}
+      @last_push_by_prefix = {}
     end
 
     def call(env)
       method = env["REQUEST_METHOD"].to_s.upcase
+      path_info = env["PATH_INFO"].to_s
+
+      # Intercept signed Primary -> Standby commit push invalidations for sub-RTT freshness.
+      # Completely inert when `LITEBUCKET_ADVERTISE_ADDR` is unset.
+      if horizontal_mode_enabled? && method == "POST" && path_info == COMMIT_NOTIFY_PATH
+        return handle_commit_notify(env)
+      end
+
       is_mut = MUTATING_METHODS.include?(method)
       is_read = (method == "GET" || method == "HEAD")
       is_forwarded_in = valid_forwarded_header?(env["HTTP_X_LITEBUCKET_FORWARDED"])
+      if is_forwarded_in
+        peer = verify_and_extract_standby_peer(env["HTTP_X_LITEBUCKET_PEER"])
+        record_standby_peer(peer) if peer
+      end
       target_prefix = (is_mut || is_read) ? resolve_target_prefix(env) : nil
 
       # Cross-replica read-your-writes: when a browser writes directly to Primary A and its
@@ -125,14 +145,17 @@ module LiteBucket
           if txid && txid > 0
             headers = headers.dup
             headers["x-litebucket-txid"] = txid.to_s
+            notify_standby_peers_async(target_prefix, txid)
           end
         elsif ryw_cookie_enabled?
           # Direct Primary write in multi-replica mode: stamp effective txid (~50 ns RAM, zero R2
-          # blocking!) so a follow-up GET hitting ANY Standby replica catches up automatically!
+          # blocking!) so a follow-up GET hitting ANY Standby replica catches up automatically,
+          # and push an async invalidation to known standby peers for sub-RTT freshness.
           eff = LiteBucket.effective_txid(target_prefix)
           if eff && eff > 0
             headers = headers.dup
             append_txid_cookie(headers, eff, target_prefix, secure: https_request?(env))
+            notify_standby_peers_async(target_prefix, eff)
           end
         end
       end
@@ -627,6 +650,10 @@ module LiteBucket
       end
       req["Content-Type"] = env["CONTENT_TYPE"] if env["CONTENT_TYPE"] && !env["CONTENT_TYPE"].empty?
       req["X-LiteBucket-Forwarded"] = forward_loop_token || "1"
+      if (my_addr = LiteBucket.env_present("LITEBUCKET_ADVERTISE_ADDR")) &&
+         (peer_hdr = sign_standby_peer_header(my_addr))
+        req["X-LiteBucket-Peer"] = peer_hdr
+      end
       req.body = body unless body.nil? || body.empty?
 
       pool_key, http = begin
@@ -688,6 +715,183 @@ module LiteBucket
     rescue StandardError
       http.finish rescue nil
       [502, { "content-type" => "text/plain" }, ["LiteBucket write-forwarding to primary failed"]]
+    end
+
+    def notify_hmac_key
+      secret = forward_secret_value
+      return nil if secret.nil? || secret.empty?
+
+      OpenSSL::HMAC.hexdigest("SHA256", secret, "litebucket-notify-v1")
+    end
+
+    def sign_standby_peer_header(peer_url)
+      key = notify_hmac_key
+      return nil unless key
+
+      trimmed = peer_url.to_s.strip.sub(%r{/+\z}, "")
+      return nil if trimmed.empty?
+
+      mac = OpenSSL::HMAC.hexdigest("SHA256", key, "peer:#{trimmed}")[0, 32]
+      "#{trimmed}|#{mac}"
+    end
+
+    def verify_and_extract_standby_peer(raw_header)
+      raw = raw_header.to_s.strip
+      return nil if raw.empty?
+
+      idx = raw.rindex("|")
+      return nil unless idx
+
+      url = raw[0...idx]
+      sig = raw[(idx + 1)..]
+      key = notify_hmac_key
+      return nil unless key && sig && sig.bytesize == 32
+
+      expected = OpenSSL::HMAC.hexdigest("SHA256", key, "peer:#{url}")[0, 32]
+      return nil unless OpenSSL.fixed_length_secure_compare(sig, expected)
+
+      uri, _allow_loopback = validate_peer_base_url_with_policy(url)
+      uri.to_s.sub(%r{/+\z}, "")
+    rescue ArgumentError
+      nil
+    end
+
+    def record_standby_peer(peer_url)
+      my_addr = LiteBucket.env_present("LITEBUCKET_ADVERTISE_ADDR")&.sub(%r{/+\z}, "")
+      return if my_addr && my_addr.casecmp?(peer_url)
+
+      now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      @peers_mutex.synchronize do
+        @known_standby_peers.delete_if { |_k, seen| (now - seen) >= STANDBY_PEER_TTL_SECS }
+        if @known_standby_peers.length >= MAX_KNOWN_STANDBY_PEERS && !@known_standby_peers.key?(peer_url)
+          oldest = @known_standby_peers.min_by { |_k, seen| seen }&.first
+          @known_standby_peers.delete(oldest) if oldest
+        end
+        @known_standby_peers[peer_url] = now
+      end
+    end
+
+    def collect_standby_peers
+      my_addr = LiteBucket.env_present("LITEBUCKET_ADVERTISE_ADDR")&.sub(%r{/+\z}, "")
+      out = []
+      if (raw = LiteBucket.env_present("LITEBUCKET_STANDBY_PEERS"))
+        raw.split(",").each do |part|
+          trimmed = part.strip.sub(%r{/+\z}, "")
+          next if trimmed.empty?
+          next if my_addr && my_addr.casecmp?(trimmed)
+
+          begin
+            validate_peer_base_url_with_policy(trimmed)
+            out << trimmed unless out.any? { |x| x.casecmp?(trimmed) }
+          rescue ArgumentError
+            next
+          end
+        end
+      end
+      now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      @peers_mutex.synchronize do
+        @known_standby_peers.delete_if { |_k, seen| (now - seen) >= STANDBY_PEER_TTL_SECS }
+        @known_standby_peers.each_key do |k|
+          out << k unless out.any? { |x| x.casecmp?(k) }
+        end
+      end
+      out
+    end
+
+    def sign_commit_notify(prefix, txid, now: Time.now.to_i)
+      key = notify_hmac_key
+      return nil unless key
+
+      ts = now.to_i
+      mac = OpenSSL::HMAC.hexdigest("SHA256", key, "notify:#{ts}:#{txid.to_i}:#{prefix}")[0, 32]
+      "#{ts}.#{mac}"
+    end
+
+    def verify_commit_notify?(sig_header, prefix, txid, now: Time.now.to_i)
+      return false unless safe_cookie_prefix?(prefix) && txid.to_i > 0
+
+      key = notify_hmac_key
+      return false unless key
+
+      ts_str, mac = sig_header.to_s.strip.split(".", 2)
+      return false unless ts_str&.match?(/\A[0-9]+\z/) && mac && mac.bytesize == 32
+
+      ts = ts_str.to_i
+      return false if (now.to_i - ts).abs > COMMIT_NOTIFY_REPLAY_WINDOW_SECS
+
+      expected = OpenSSL::HMAC.hexdigest("SHA256", key, "notify:#{ts}:#{txid.to_i}:#{prefix}")[0, 32]
+      OpenSSL.fixed_length_secure_compare(mac, expected)
+    end
+
+    def handle_commit_notify(env)
+      sig = env["HTTP_X_LITEBUCKET_NOTIFY_SIG"].to_s
+      raw_body = read_bounded_body(env["rack.input"])
+      return [413, { "content-type" => "text/plain" }, ["Notify body too large"]] if raw_body == :too_large
+
+      parsed = begin
+        JSON.parse(raw_body.to_s)
+      rescue JSON::ParserError
+        nil
+      end
+      unless parsed.is_a?(Hash)
+        return [400, { "content-type" => "text/plain" }, ["Invalid notify payload"]]
+      end
+
+      prefix = parsed["prefix"].to_s.gsub(%r{\A/+|/+\z}, "")
+      txid = parsed["txid"].to_i
+      unless verify_commit_notify?(sig, prefix, txid)
+        return [403, { "content-type" => "text/plain" }, ["Forbidden"]]
+      end
+
+      LiteBucket.notify_remote_commit!(prefix, txid)
+      [204, {}, []]
+    end
+
+    def notify_standby_peers_async(prefix, txid)
+      return unless horizontal_mode_enabled?
+
+      clean_prefix = (prefix || LiteBucket.default_prefix_from_env("app/primary")).to_s.gsub(%r{\A/+|/+\z}, "")
+      return unless safe_cookie_prefix?(clean_prefix) && txid.to_i > 0
+
+      peers = collect_standby_peers
+      return if peers.empty?
+
+      sig = sign_commit_notify(clean_prefix, txid)
+      return unless sig
+
+      now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      should_send = @peers_mutex.synchronize do
+        last = @last_push_by_prefix[clean_prefix]
+        if last && (now - last) < COMMIT_PUSH_DEBOUNCE_SECS
+          false
+        else
+          @last_push_by_prefix[clean_prefix] = now
+          true
+        end
+      end
+      return unless should_send
+
+      payload = JSON.generate({ "prefix" => clean_prefix, "txid" => txid.to_i })
+      Thread.new do
+        peers.each do |peer|
+          begin
+            base_uri, allow_loopback = validate_peer_base_url_with_policy(peer)
+            pinned_ip = resolve_and_validate_peer_ip(base_uri, allow_loopback: allow_loopback)
+            http = Net::HTTP.new(base_uri.host, base_uri.port)
+            http.ipaddr = pinned_ip
+            http.use_ssl = (base_uri.scheme == "https")
+            http.open_timeout = 0.5
+            http.read_timeout = 0.5
+            req = Net::HTTP::Post.new(COMMIT_NOTIFY_PATH)
+            req["Content-Type"] = "application/json"
+            req["X-LiteBucket-Notify-Sig"] = sig
+            req.body = payload
+            http.request(req)
+          rescue StandardError
+            next
+          end
+        end
+      end
     end
   end
 end

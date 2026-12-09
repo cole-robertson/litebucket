@@ -976,3 +976,111 @@ pub unsafe extern "C" fn litebucket_replicate_stop(
         written
     })
 }
+
+/// C-ABI export notifying any open standby LiteBucket database matching `prefix` that a remote
+/// primary committed at least `min_txid`, resetting adaptive polling backoff and triggering an
+/// immediate background catch-up. Returns `1` if a standby was woken, `0` if none matched, or
+/// `-1` on invalid input.
+///
+/// # Safety
+/// `prefix` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn litebucket_notify_remote_commit(
+    prefix: *const c_char,
+    min_txid: u64,
+) -> c_int {
+    ffi_catch(-1, || {
+        if prefix.is_null() {
+            return -1;
+        }
+        let Ok(prefix_str) = unsafe { CStr::from_ptr(prefix) }.to_str() else {
+            return -1;
+        };
+        c_int::from(litebucket_vfs::notify_remote_commit(prefix_str, min_txid))
+    })
+}
+
+/// C-ABI export creating an instant 1-PUT virtual Copy-on-Write branch (`copy == 0`) or a
+/// materialized server-side `CopyObject` clone (`copy != 0`) from `from_prefix` to `to_prefix`
+/// using the environment's S3/R2 credentials and optional encryption key (`LITEBUCKET_ENCRYPTION_KEY`
+/// / `LITEBUCKET_TENANT_KEY_ID`). Writes JSON (`{"ok":true,...report}` or `{"ok":false,"error":...}`)
+/// into `out_buf`. Returns byte length written, or `-(needed_bytes)` if `out_cap` is too small.
+///
+/// # Safety
+/// `from_prefix` and `to_prefix` must be valid NUL-terminated UTF-8 C strings; `out_buf` must be
+/// writable for `out_cap` bytes if non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn litebucket_branch(
+    from_prefix: *const c_char,
+    to_prefix: *const c_char,
+    copy: c_int,
+    force: c_int,
+    out_buf: *mut c_char,
+    out_cap: usize,
+) -> isize {
+    ffi_catch(-1, || {
+        if from_prefix.is_null() || to_prefix.is_null() {
+            let err = serde_json::json!({ "ok": false, "error": "from_prefix and to_prefix are required" }).to_string();
+            return write_c_string_to_buf(&err, out_buf, out_cap);
+        }
+        let (Ok(from_str), Ok(to_str)) = (
+            unsafe { CStr::from_ptr(from_prefix) }.to_str(),
+            unsafe { CStr::from_ptr(to_prefix) }.to_str(),
+        ) else {
+            let err = serde_json::json!({ "ok": false, "error": "invalid UTF-8 prefix" }).to_string();
+            return write_c_string_to_buf(&err, out_buf, out_cap);
+        };
+        let res: Result<litebucket_vfs::CloneReport, String> = (|| {
+            let cfg = litebucket_cas::S3Config::from_env().map_err(|e| e.to_string())?;
+            let client = litebucket_cas::BlockingS3Client::new(cfg).map_err(|e| e.to_string())?;
+            let store: std::sync::Arc<dyn litebucket_cas::BlockingObjectStore> =
+                std::sync::Arc::new(client);
+            let mut key = litebucket_vfs::EncryptionKey::from_env()?;
+            if let Ok(tid) = std::env::var("LITEBUCKET_TENANT_KEY_ID") {
+                let tid = tid.trim();
+                if !tid.is_empty()
+                    && let Some(master) = key.take()
+                {
+                    key = Some(master.derive_for_tenant(tid)?);
+                }
+            }
+            if copy != 0 {
+                litebucket_vfs::clone_sqlite_prefix_with_store_keys(
+                    store,
+                    from_str,
+                    to_str,
+                    None,
+                    None,
+                    force != 0,
+                    key.clone(),
+                    key,
+                    true,
+                )
+                .map_err(|e| e.to_string())
+            } else {
+                litebucket_vfs::branch_sqlite_prefix_with_store_keys(
+                    store,
+                    from_str,
+                    to_str,
+                    None,
+                    force != 0,
+                    key.clone(),
+                    key,
+                    true,
+                )
+                .map_err(|e| e.to_string())
+            }
+        })();
+        let json = match res {
+            Ok(report) => {
+                let mut val = serde_json::to_value(&report).unwrap_or_else(|_| serde_json::json!({}));
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("ok".to_string(), serde_json::Value::Bool(true));
+                }
+                val.to_string()
+            }
+            Err(e) => serde_json::json!({ "ok": false, "error": e }).to_string(),
+        };
+        write_c_string_to_buf(&json, out_buf, out_cap)
+    })
+}

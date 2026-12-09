@@ -1295,4 +1295,88 @@ class LiteBucketTest < Minitest::Test
       Object.send(:remove_const, :ActiveRecord) if Object.const_get(:ActiveRecord) == fake_ar
     end
   end
+
+  def test_commit_notify_endpoint_hmac_verification_and_peer_discovery
+    app = ->(_env) { [200, { "content-type" => "text/plain" }, ["app-ok"]] }
+    mw = LiteBucket::WriteForwardingMiddleware.new(app, forward_secret: "cluster-secret-v1")
+    with_env = lambda do |overrides, &blk|
+      saved = {}
+      overrides.each do |k, v|
+        saved[k] = ENV[k]
+        v.nil? ? ENV.delete(k) : ENV[k] = v
+      end
+      begin
+        blk.call
+      ensure
+        saved.each { |k, v| v.nil? ? ENV.delete(k) : ENV[k] = v }
+      end
+    end
+
+    with_env.call("LITEBUCKET_ADVERTISE_ADDR" => "http://10.0.1.10:3000", "LITEBUCKET_STANDBY_PEERS" => nil) do
+      sig = mw.send(:sign_commit_notify, "prod/primary", 42)
+      assert sig, "expected signed notify token"
+      assert mw.send(:verify_commit_notify?, sig, "prod/primary", 42)
+      refute mw.send(:verify_commit_notify?, sig, "prod/primary", 43), "tampered txid must fail"
+      refute mw.send(:verify_commit_notify?, sig, "prod/other", 42), "tampered prefix must fail"
+      refute mw.send(:verify_commit_notify?, sig, "../evil", 42), "traversal prefix must fail"
+
+      stale = mw.send(:sign_commit_notify, "prod/primary", 42, now: Time.now.to_i - 120)
+      refute mw.send(:verify_commit_notify?, stale, "prod/primary", 42), "replayed notify >60s must fail"
+
+      # Live Rack dispatch to POST /_litebucket/notify with valid signature returns 204 and calls notify_remote_commit!
+      woken = []
+      orig_notify = LiteBucket.method(:notify_remote_commit!)
+      LiteBucket.define_singleton_method(:notify_remote_commit!) do |pfx, tx|
+        woken << [pfx, tx]
+        true
+      end
+      begin
+        status, _hdrs, _body = mw.call({
+          "REQUEST_METHOD" => "POST",
+          "PATH_INFO" => "/_litebucket/notify",
+          "HTTP_X_LITEBUCKET_NOTIFY_SIG" => sig,
+          "rack.input" => StringIO.new('{"prefix":"prod/primary","txid":42}')
+        })
+        assert_equal 204, status
+        assert_equal [["prod/primary", 42]], woken
+
+        # Invalid signature returns 403 and does NOT wake standbys.
+        bad_status, = mw.call({
+          "REQUEST_METHOD" => "POST",
+          "PATH_INFO" => "/_litebucket/notify",
+          "HTTP_X_LITEBUCKET_NOTIFY_SIG" => "0.00000000000000000000000000000000",
+          "rack.input" => StringIO.new('{"prefix":"prod/primary","txid":42}')
+        })
+        assert_equal 403, bad_status
+        assert_equal 1, woken.length
+      ensure
+        LiteBucket.define_singleton_method(:notify_remote_commit!, orig_notify)
+      end
+
+      # Signed X-LiteBucket-Peer header validates private LAN URLs and rejects SSRF metadata IPs.
+      peer_hdr = mw.send(:sign_standby_peer_header, "http://10.0.1.11:3000/")
+      assert_equal "http://10.0.1.11:3000", mw.send(:verify_and_extract_standby_peer, peer_hdr)
+      mw.send(:record_standby_peer, "http://10.0.1.11:3000")
+      assert_includes mw.send(:collect_standby_peers), "http://10.0.1.11:3000"
+
+      ssrf_hdr = mw.send(:sign_standby_peer_header, "http://169.254.169.254")
+      assert_nil mw.send(:verify_and_extract_standby_peer, ssrf_hdr), "metadata IP peer must be rejected"
+    end
+
+    # When LITEBUCKET_ADVERTISE_ADDR is unset, /_litebucket/notify passes through untouched.
+    with_env.call("LITEBUCKET_ADVERTISE_ADDR" => nil) do
+      status, _hdrs, body = mw.call({
+        "REQUEST_METHOD" => "POST",
+        "PATH_INFO" => "/_litebucket/notify",
+        "rack.input" => StringIO.new("{}")
+      })
+      assert_equal 200, status
+      assert_equal ["app-ok"], body
+    end
+  end
+
+  def test_branch_validates_required_prefixes
+    assert_raises(ArgumentError) { LiteBucket.branch(from: "", to: "staging/pr-1") }
+    assert_raises(ArgumentError) { LiteBucket.branch(from: "prod/main", to: "   ") }
+  end
 end

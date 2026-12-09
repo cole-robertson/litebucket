@@ -512,7 +512,8 @@ pub fn clone_sqlite_prefix_with_store_keys(
                         "destination prefix '{to_prefix}' already exists (pass --force to overwrite)"
                     ))));
                 }
-                release_branch_pins(&store, &dst_ps);
+                ensure_no_active_child_branch_pins(&store, &dst_ps, to_prefix)?;
+                release_branch_pins(&store, &dst_ps)?;
                 for sub in ["ltx/", "snapshots/"] {
                     if let Ok(objs) = store.list_prefix(&format!("{dst_ps}{sub}")) {
                         for o in objs {
@@ -1281,19 +1282,73 @@ fn escape_prom_label(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
 }
 
+/// Fail closed if any live child virtual CoW branch still holds a `{ps}branches/*.json` pin
+/// marker referencing snapshot chunks under `ps`.
+fn ensure_no_active_child_branch_pins(
+    store: &Arc<dyn BlockingObjectStore>,
+    ps: &str,
+    display_prefix: &str,
+) -> Result<(), VfsError> {
+    let pins: Vec<_> = store
+        .list_prefix(&format!("{ps}branches/"))?
+        .into_iter()
+        .filter(|o| o.key.ends_with(".json"))
+        .collect();
+    if !pins.is_empty() {
+        let mut names = Vec::new();
+        for p in pins.iter().take(4) {
+            if let Ok(obj) = store.get_object(&p.key)
+                && let Ok(rec) = serde_json::from_slice::<BranchPinRecord>(&obj.body)
+            {
+                names.push(rec.branch_prefix);
+            }
+        }
+        let detail = if names.is_empty() {
+            format!("{} active child branch pin(s)", pins.len())
+        } else {
+            format!("{} active child branch(es): {}", pins.len(), names.join(", "))
+        };
+        return Err(VfsError::S3(S3Error::Config(format!(
+            "cannot shred or overwrite prefix '{display_prefix}': {detail} still pin its snapshot chunks (shred or compact child branches first)"
+        ))));
+    }
+    Ok(())
+}
+
 /// Release any parent `branches/{hash}.json` pin markers held by `branch_ps` before overwriting
-/// or shredding `branch_ps`.
-fn release_branch_pins(store: &Arc<dyn BlockingObjectStore>, branch_ps: &str) {
-    if let Ok(m_obj) = store.get_object(&format!("{branch_ps}manifest.json"))
-        && let Ok(manifest) = serde_json::from_slice::<SnapshotManifest>(&m_obj.body)
-    {
+/// or shredding `branch_ps`. Retries transient S3 errors and returns `Err` instead of silently
+/// leaking parent pins if `manifest.json` or a pin delete fails with a non-NotFound error.
+fn release_branch_pins(
+    store: &Arc<dyn BlockingObjectStore>,
+    branch_ps: &str,
+) -> Result<(), VfsError> {
+    let manifest_key = format!("{branch_ps}manifest.json");
+    let m_obj = match store.get_object(&manifest_key) {
+        Ok(obj) => obj,
+        Err(S3Error::NotFound(_)) => return Ok(()),
+        Err(e) => return Err(VfsError::S3(e)),
+    };
+    if let Ok(manifest) = serde_json::from_slice::<SnapshotManifest>(&m_obj.body) {
         for parent in &manifest.parent_prefixes {
             if let Ok(parent_ps) = canonical_prefix_slash(parent, false) {
                 let pin_key = branch_pin_object_key(&parent_ps, branch_ps);
-                let _ = store.delete_object(&pin_key);
+                let mut last_err = None;
+                for _ in 0..5 {
+                    match store.delete_object(&pin_key) {
+                        Ok(()) | Err(S3Error::NotFound(_)) => {
+                            last_err = None;
+                            break;
+                        }
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                if let Some(e) = last_err {
+                    return Err(VfsError::S3(e));
+                }
             }
         }
     }
+    Ok(())
 }
 
 /// Instant 1-PUT virtual Copy-on-Write database branch (Neon-style branching on S3/R2).
@@ -1398,7 +1453,8 @@ pub fn branch_sqlite_prefix_with_store_keys(
                         "destination prefix '{to_prefix}' already exists (pass --force to overwrite)"
                     ))));
                 }
-                release_branch_pins(&store, &dst_ps);
+                ensure_no_active_child_branch_pins(&store, &dst_ps, to_prefix)?;
+                release_branch_pins(&store, &dst_ps)?;
                 for sub in ["ltx/", "snapshots/"] {
                     if let Ok(objs) = store.list_prefix(&format!("{dst_ps}{sub}")) {
                         for o in objs {
@@ -1431,6 +1487,7 @@ pub fn branch_sqlite_prefix_with_store_keys(
                     .push(bp.clone());
             }
             let now_ms = Utc::now().timestamp_millis();
+            let mut written_pin_keys: Vec<String> = Vec::new();
             for (owner_ps, pinned_keys) in pins_by_owner {
                 let pin_key = branch_pin_object_key(&owner_ps, &dst_ps);
                 let pin_rec = BranchPinRecord {
@@ -1440,15 +1497,37 @@ pub fn branch_sqlite_prefix_with_store_keys(
                     created_at_ms: now_ms,
                 };
                 let pin_bytes = serde_json::to_vec(&pin_rec).unwrap();
-                store.put_object(&pin_key, pin_bytes)?;
+                // Track BEFORE PUT so even an ambiguous 503 (object landed, response lost) is rolled back!
+                written_pin_keys.push(pin_key.clone());
+                if let Err(e) = store.put_object(&pin_key, pin_bytes) {
+                    for k in &written_pin_keys {
+                        for _ in 0..5 {
+                            if matches!(store.delete_object(k), Ok(()) | Err(S3Error::NotFound(_))) {
+                                break;
+                            }
+                        }
+                    }
+                    return Err(VfsError::S3(e));
+                }
             }
 
             // 2. Copy only uncompacted tail LTX frames (0 snapshot chunk copies!).
             let mut head_txid = src_manifest.snapshot_txid;
+            let mut written_ltx_keys: Vec<String> = Vec::new();
             for (t, key) in tail_objs {
                 let fname = key.rsplit('/').next().unwrap_or("frame.ltx");
                 let dst_ltx_key = format!("{dst_ps}ltx/{fname}");
-                store.copy_object(&key, &dst_ltx_key)?;
+                written_ltx_keys.push(dst_ltx_key.clone());
+                if let Err(e) = store.copy_object(&key, &dst_ltx_key) {
+                    for k in written_ltx_keys.iter().chain(written_pin_keys.iter()) {
+                        for _ in 0..5 {
+                            if matches!(store.delete_object(k), Ok(()) | Err(S3Error::NotFound(_))) {
+                                break;
+                            }
+                        }
+                    }
+                    return Err(VfsError::S3(e));
+                }
                 if t > head_txid {
                     head_txid = t;
                 }
@@ -1459,7 +1538,22 @@ pub fn branch_sqlite_prefix_with_store_keys(
             dst_manifest.parent_prefixes = parent_prefixes;
             let manifest_bytes = serde_json::to_vec(&dst_manifest).unwrap();
             let uploaded = manifest_bytes.len();
-            store.put_object(&format!("{dst_ps}manifest.json"), manifest_bytes)?;
+            let dst_manifest_key = format!("{dst_ps}manifest.json");
+            if let Err(e) = store.put_object(&dst_manifest_key, manifest_bytes) {
+                // Fail-closed rollback order: delete manifest first (in case of ambiguous 503 PUT),
+                // then copied tail LTX frames, and only finally release parent pin markers.
+                for k in std::iter::once(&dst_manifest_key)
+                    .chain(written_ltx_keys.iter())
+                    .chain(written_pin_keys.iter())
+                {
+                    for _ in 0..5 {
+                        if matches!(store.delete_object(k), Ok(()) | Err(S3Error::NotFound(_))) {
+                            break;
+                        }
+                    }
+                }
+                return Err(VfsError::S3(e));
+            }
 
             return Ok(CloneReport {
                 source_prefix: from_prefix.to_string(),
@@ -1497,9 +1591,11 @@ pub fn shred_prefix_with_store(
     prefix: &str,
 ) -> Result<ShredReport, VfsError> {
     let ps = canonical_prefix_slash(prefix, false)?;
+    // Fail closed if live child virtual CoW branches still pin snapshot chunks under this prefix!
+    ensure_no_active_child_branch_pins(&store, &ps, prefix)?;
     crate::vfs::invalidate_prefetched_prefix(prefix);
     // Release any parent virtual-branch GC pin markers BEFORE deleting our manifest.json.
-    release_branch_pins(&store, &ps);
+    release_branch_pins(&store, &ps)?;
     let objs = store.list_prefix(&ps)?;
     let mut deleted_objects = 0usize;
     let mut deleted_bytes = 0u64;
@@ -1862,7 +1958,38 @@ mod tests {
         drop(b1);
         drop(b2);
 
-        // 6. Shred both branches -> parent pin markers are removed cleanly!
+        // 6. Multi-level branch protection: once an intermediate branch owns a compacted snapshot
+        //    chunk, shredding it while a 2nd-level child branch pins that chunk MUST fail closed!
+        let b2_mut_check = S3SqliteDb::open_with_store(
+            Arc::clone(&store),
+            S3VfsOptions::new("preview/pr-2"),
+        )
+        .unwrap();
+        b2_mut_check
+            .conn()
+            .execute("UPDATE docs SET body = 'b2-owned' WHERE id = 1", [])
+            .unwrap();
+        b2_mut_check.compact_and_gc().unwrap();
+        drop(b2_mut_check);
+        let child_rep = branch_sqlite_prefix_with_store_keys(
+            Arc::clone(&store),
+            "preview/pr-2",
+            "preview/pr-2-child",
+            None,
+            false,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(child_rep.virtual_branch);
+        assert!(
+            shred_prefix_with_store(Arc::clone(&store), "preview/pr-2").is_err(),
+            "must refuse to shred intermediate branch while child virtual branch pins it"
+        );
+
+        // 7. Shred child first, then intermediate & sibling branches -> parent pin markers are removed cleanly!
+        shred_prefix_with_store(Arc::clone(&store), "preview/pr-2-child").unwrap();
         shred_prefix_with_store(Arc::clone(&store), "preview/pr-1").unwrap();
         shred_prefix_with_store(Arc::clone(&store), "preview/pr-2").unwrap();
         assert!(

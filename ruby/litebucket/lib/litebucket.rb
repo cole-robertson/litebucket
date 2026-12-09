@@ -872,6 +872,51 @@ module LiteBucket
       nil
     end
 
+    # Wake any open standby LiteBucket database matching `prefix` immediately (resetting
+    # adaptive polling backoff) when notified that a remote primary committed `min_txid`.
+    # Returns `true` if a standby was woken, `false` otherwise.
+    def notify_remote_commit!(prefix, min_txid = 0)
+      return false unless @loaded
+      return false if prefix.nil? || prefix.to_s.strip.empty?
+
+      fn = fiddle_notify_remote_commit_fn
+      return false unless fn
+
+      fn.call(prefix.to_s, min_txid.to_i) == 1
+    rescue StandardError
+      false
+    end
+
+    # Create an instant 1-PUT virtual Copy-on-Write database branch (`copy: false`, 0 chunk
+    # copies, fail-closed parent GC pins) or a materialized server-side `CopyObject` clone
+    # (`copy: true`) from `from` to `to`. Returns the parsed JSON report Hash.
+    def branch(from:, to:, copy: false, force: false)
+      from_s = from.to_s.strip
+      to_s = to.to_s.strip
+      raise ArgumentError, "LiteBucket.branch requires non-empty from: and to: prefixes" if from_s.empty? || to_s.empty?
+
+      register!(required: true)
+      fn = fiddle_branch_fn
+      raise "liblitebucket does not export litebucket_branch (upgrade liblitebucket)" unless fn
+
+      copy_i = copy ? 1 : 0
+      force_i = force ? 1 : 0
+      buf = NativeABI::OutBuf.new(2048)
+      len = fn.call(from_s, to_s, copy_i, force_i, buf, buf.size)
+      if len < 0
+        buf = NativeABI::OutBuf.new(-len + 1)
+        len = fn.call(from_s, to_s, copy_i, force_i, buf, buf.size)
+      end
+      raise "LiteBucket.branch failed (empty response)" if len <= 0
+
+      parsed = JSON.parse(buf.read_bytes(len))
+      unless parsed["ok"]
+        raise "LiteBucket.branch(#{from_s.inspect} -> #{to_s.inspect}) failed: #{parsed['error'] || 'unknown error'}"
+      end
+
+      parsed
+    end
+
     # Return the highest effective `txid` (including staged/in-flight batched commits) for open
     # DB(s) matching `prefix` (or all open DBs when `nil`), or `nil` if no matching DB is open.
     def effective_txid(prefix = nil)
@@ -1170,6 +1215,14 @@ module LiteBucket
 
     def fiddle_replicate_stop_fn
       bind_native(:@fiddle_replicate_stop_fn, "litebucket_replicate_stop", %i[int64 out_buf size_t], :ssize_t, blocking: true)
+    end
+
+    def fiddle_notify_remote_commit_fn
+      bind_native(:@fiddle_notify_remote_commit_fn, "litebucket_notify_remote_commit", %i[string int64], :int)
+    end
+
+    def fiddle_branch_fn
+      bind_native(:@fiddle_branch_fn, "litebucket_branch", %i[string string int int out_buf size_t], :ssize_t, blocking: true)
     end
 
     def read_c_string_from_handle_fn(fn, handle_id, initial_cap: 1024)

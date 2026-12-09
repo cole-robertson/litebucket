@@ -7,6 +7,7 @@ use crate::world_chunked_large::run_chunked_large_world;
 use crate::world_lease::run_lease_world;
 use crate::world_pooled_chaos::run_pooled_chaos_world;
 use crate::world_vfs::run_vfs_world;
+use crate::world_virtual_branch::run_virtual_branch_world;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MutantResult {
@@ -264,6 +265,22 @@ pub fn run_mutation_suite(seed_start: u64, seed_count: usize) -> Vec<MutantResul
                 ..Default::default()
             };
             run_chunked_large_world(seed, 60, base_faults, m, false)
+        },
+    ));
+
+    // 17. Disable Phase 3 GC branch-pin protection -> parent compaction deletes snapshot chunks
+    //     still referenced by live 1-PUT virtual CoW branches, breaking cold branch reads!
+    results.push(eval_mutant(
+        "disable_branch_pin_protection",
+        "virtual_branch",
+        seed_start,
+        seed_count,
+        |seed| {
+            let m = VfsMutantHooks {
+                disable_branch_pin_protection: true,
+                ..Default::default()
+            };
+            run_virtual_branch_world(seed, 60, base_faults, m, false)
         },
     ));
 

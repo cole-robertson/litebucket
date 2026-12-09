@@ -206,7 +206,11 @@ pub(crate) fn release_retired_branch_pins(
             && let Ok(parent_ps) = crate::ops::canonical_prefix_slash(parent, false)
         {
             let pin_key = branch_pin_object_key(&parent_ps, branch_prefix_slash);
-            let _ = s3.delete_object(&pin_key);
+            for _ in 0..5 {
+                if matches!(s3.delete_object(&pin_key), Ok(()) | Err(S3Error::NotFound(_))) {
+                    break;
+                }
+            }
         }
     }
 }
@@ -1018,6 +1022,7 @@ pub struct VfsMutantHooks {
     pub skip_cache_update_when_staged: bool,
     pub skip_batched_should_flush_rollback_suppression: bool,
     pub skip_rekey_hotlist_clamp: bool,
+    pub disable_branch_pin_protection: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -3295,7 +3300,9 @@ impl DbInner {
             snap_txid.saturating_sub(self.retain_txids.max(1))
         };
 
-        let gc = gc_and_rollup_ltx_history(
+        let mut rollup_cfg = rollup_settings();
+        rollup_cfg.skip_branch_pin_protection = self.mutant_hooks.disable_branch_pin_protection;
+        let gc = gc_and_rollup_ltx_history_with_config(
             &self.s3,
             &self.ltx_prefix(),
             &self.snapshots_prefix(),
@@ -3305,6 +3312,7 @@ impl DbInner {
             self.encryption_key.as_ref(),
             true,
             self.mutant_hooks.gc_deletes_live_unchanged_chunk,
+            rollup_cfg,
         )?;
 
         if (gc.deleted_ltx_files > 0 || gc.rolled_up_ltx_files > 0)
@@ -3511,6 +3519,7 @@ struct RollupConfig {
     l2_window: usize,
     l2_bucket_secs: i64,
     l2_min_age_secs: i64,
+    skip_branch_pin_protection: bool,
 }
 
 fn rollup_settings() -> RollupConfig {
@@ -3551,6 +3560,7 @@ fn rollup_settings() -> RollupConfig {
         l2_window,
         l2_bucket_secs,
         l2_min_age_secs,
+        skip_branch_pin_protection: false,
     }
 }
 
@@ -4073,6 +4083,7 @@ fn gc_and_rollup_ltx_history_with_config(
         l2_window,
         l2_bucket_secs,
         l2_min_age_secs,
+        skip_branch_pin_protection,
     } = rollup;
     let l1_bucket_ms = l1_bucket_secs.saturating_mul(1_000);
     let l1_min_age_ms = l1_min_age_secs.saturating_mul(1_000);
@@ -4366,7 +4377,7 @@ fn gc_and_rollup_ltx_history_with_config(
 
     // Fast path: 0 S3 GETs whenever no orphan snapshot chunks exist!
     let mut safe_to_delete_orphans = true;
-    if !orphan_candidates.is_empty() && !skip_live_snap_protection {
+    if !orphan_candidates.is_empty() && !skip_live_snap_protection && !skip_branch_pin_protection {
         // Protect any snapshot chunks pinned by live virtual CoW branches (`{prefix}/branches/*.json`).
         // Fail closed on any list/read/parse error so a parent compaction can NEVER break a branch.
         if let Some(prefix_root) = snapshots_prefix.strip_suffix("snapshots/") {
@@ -4383,6 +4394,34 @@ fn gc_and_rollup_ltx_history_with_config(
                             .and_then(|o| serde_json::from_slice::<BranchPinRecord>(&o.body).ok())
                         {
                             Some(rec) => {
+                                // Self-heal retired pins whose child branch manifest still exists
+                                // cleanly and no longer references this owner's snapshots or prefix.
+                                let owner_clean = prefix_root.trim_end_matches('/');
+                                let branch_manifest_key = format!(
+                                    "{}/manifest.json",
+                                    rec.branch_prefix.trim_matches('/')
+                                );
+                                let retired = !rec.branch_prefix.trim_matches('/').is_empty()
+                                    && s3
+                                        .get_object(&branch_manifest_key)
+                                        .ok()
+                                        .and_then(|m| {
+                                            serde_json::from_slice::<SnapshotManifest>(&m.body).ok()
+                                        })
+                                        .is_some_and(|bm| {
+                                            !bm.parent_prefixes.iter().any(|p| p == owner_clean)
+                                                && !bm.chunks.iter().any(|c| {
+                                                    c.key.starts_with(snapshots_prefix)
+                                                })
+                                                && !bm
+                                                    .boot_pack_key
+                                                    .as_deref()
+                                                    .is_some_and(|k| k.starts_with(snapshots_prefix))
+                                        });
+                                if retired {
+                                    let _ = s3.delete_object(&pin_obj.key);
+                                    continue;
+                                }
                                 for k in rec.pinned_keys {
                                     live_snap_keys.insert(k);
                                 }
@@ -14336,6 +14375,7 @@ mod tests {
             l2_window: 4,
             l2_bucket_secs: 0,
             l2_min_age_secs: 0,
+            skip_branch_pin_protection: false,
         };
         let st1 = gc_and_rollup_ltx_history_with_config(
             &store2,
@@ -14492,6 +14532,7 @@ mod tests {
             l2_window: 16,
             l2_bucket_secs: 0,
             l2_min_age_secs: 3_600,
+            skip_branch_pin_protection: false,
         };
         let st = gc_and_rollup_ltx_history_with_config(
             &store,
@@ -14945,6 +14986,7 @@ mod tests {
                 l2_window: 0,
                 l2_bucket_secs: 0,
                 l2_min_age_secs: 0,
+                skip_branch_pin_protection: false,
             },
         )
         .unwrap();

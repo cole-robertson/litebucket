@@ -5,8 +5,8 @@
 // Usage:  npm install && npm run build      Deploy:  wrangler pages deploy docs-site
 //
 // Every API, flag, default and env var below was checked against:
-//   laravel-rust-pkg/laravel-litebucket/src/lib.rs        (== laravel-litebucket 0.5.1 on crates.io)
-//   crates/litebucket/src/bin/litebucket.rs               (litebucket CLI 0.3.1)
+//   laravel-rust-pkg/laravel-litebucket/src/lib.rs        (== laravel-litebucket 0.5.2 on crates.io)
+//   crates/litebucket/src/bin/litebucket.rs               (litebucket CLI 0.3.2)
 //   crates/litebucket-cas/src/client.rs, crates/litebucket-vfs/src/{vfs,crypto,ops,disk_cache}.rs
 
 import { cpSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -17,9 +17,9 @@ import { createHighlighter } from 'shiki';
 const here = dirname(fileURLToPath(import.meta.url));
 
 const SITE = 'https://litebucket.dev';
-const VERSION = '0.5.1'; // laravel-litebucket
-const CLI_VERSION = '0.3.1'; // litebucket
-const GEM_VERSION = '0.3.0'; // litebucket RubyGem
+const VERSION = '0.5.2'; // laravel-litebucket
+const CLI_VERSION = '0.3.2'; // litebucket
+const GEM_VERSION = '0.3.1'; // litebucket RubyGem
 const LINKS = {
   demo: 'https://demo.litebucket.dev',
   github: 'https://github.com/cole-robertson/litebucket',
@@ -660,7 +660,13 @@ get "/ready" => ->(_env) { LiteBucket.draining? ? [503, {}, ["draining"]] : [200
 # Critical models: automatic RPO = 0 flush on commit (skips rollback)
 class Order < ApplicationRecord
   include LiteBucket::DurableCommits
-end`, 'ruby', 'Rails 8+ Cloud VFS setup')}
+end
+
+# Instant 1-PUT virtual CoW database branches (zero chunk copies!)
+LiteBucket.branch(from: "prod/main", to: "preview/pr-42")
+# or from CLI: bin/rails "litebucket:branch[prod/main,preview/pr-42]"
+# Multi-replica Primary->Standby push invalidations (POST /_litebucket/notify)
+# auto-register standbys via signed X-LiteBucket-Peer (or LITEBUCKET_STANDBY_PEERS).`, 'ruby', 'Rails 8+ Cloud VFS setup')}
 
 ${h3('kamal', 'Kamal or any VPS (CLI or Cloud VFS)')}
 <p>For non-Ruby apps on a VPS, supervise your process with one command (auto-discovers <code>production.sqlite3</code> + <code>tenants/</code> + <code>litebucket.lock</code>):</p>
