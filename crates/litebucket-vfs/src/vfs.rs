@@ -6779,7 +6779,12 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
             ltx_bytes[last] ^= 0x01;
         }
 
-        let verified_res: Result<(), VfsError> = match s3.put_if_none_match(&ltx_key, ltx_bytes) {
+        let verified_res: Result<(), VfsError> = match put_commit_ltx_resolving_ambiguity(
+            s3.as_ref(),
+            &prefix,
+            &ltx_key,
+            ltx_bytes,
+        ) {
             Ok(_) => DbInner::check_not_behind_compacted_snapshot(
                 s3.as_ref(),
                 &mkey,
@@ -7100,7 +7105,12 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         // compact/GC ahead of us — saving a full WAN RTT (1-RTT Strict commits!). Otherwise, verify
         // `manifest.snapshot_txid < next_txid` via conditional `304 Not Modified` GET so a paused
         // zombie can never hide a ghost LTX behind a compacted snapshot.
-        let verified_res: Result<(), VfsError> = match s3.put_if_none_match(&key, ltx_bytes) {
+        let verified_res: Result<(), VfsError> = match put_commit_ltx_resolving_ambiguity(
+            s3.as_ref(),
+            &prefix,
+            &key,
+            ltx_bytes,
+        ) {
             Ok(_) => {
                 let lease_still_fresh = lease_deadline
                     .map(|deadline| Instant::now() + lease_margin < deadline)
@@ -7198,6 +7208,67 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
             fire_commit_push_hook(&prefix, next_txid);
         }
         res
+    }
+}
+
+/// Bounded attempts for a synchronous commit `PUT If-None-Match: *` that fails with a
+/// transient (transport / 5xx / 429) S3 error.
+const COMMIT_PUT_MAX_ATTEMPTS: u32 = 4;
+
+/// Publish a synchronous commit LTX with `PUT If-None-Match: *`, resolving transient S3 errors
+/// instead of failing the SQLite commit with `SQLITE_IOERR_FSYNC`.
+///
+/// Conditional PUTs are deliberately never blind-retried by the S3 client: a lost response to a
+/// PUT that actually landed would turn the retry into a false `412` fence. Instead, after a
+/// retryable error this probes `key`:
+/// - object holds byte-identical LTX → our PUT landed, the commit succeeded;
+/// - object holds different bytes → a competing writer owns this txid (`412` fence);
+/// - `404` (or a transient probe error) → back off and PUT again.
+///
+/// A `412` on a re-PUT is resolved the same way, because it may be our own earlier PUT landing late.
+fn put_commit_ltx_resolving_ambiguity(
+    s3: &dyn BlockingObjectStore,
+    prefix: &str,
+    key: &str,
+    ltx_bytes: Vec<u8>,
+) -> Result<(), S3Error> {
+    let mut may_have_landed = false;
+    let mut attempt: u32 = 0;
+    loop {
+        attempt += 1;
+        let err = match s3.put_if_none_match(key, ltx_bytes.clone()) {
+            Ok(_) => {
+                if attempt > 1 {
+                    info!(%prefix, %key, attempt, "commit PUT succeeded after transient S3 error");
+                }
+                return Ok(());
+            }
+            Err(S3Error::PreconditionFailed(msg)) if !may_have_landed => {
+                return Err(S3Error::PreconditionFailed(msg));
+            }
+            Err(e) => e,
+        };
+        if matches!(err, S3Error::PreconditionFailed(_)) || err.is_retryable() {
+            may_have_landed = true;
+            match s3.get_object(key) {
+                Ok(obj) if obj.body.as_ref() == ltx_bytes.as_slice() => {
+                    info!(%prefix, %key, attempt, error = %err, "commit PUT reported an error but landed (byte-identical LTX)");
+                    return Ok(());
+                }
+                Ok(_) => return Err(S3Error::PreconditionFailed(key.to_string())),
+                Err(S3Error::NotFound(_)) => {}
+                Err(probe) if probe.is_retryable() => {}
+                Err(probe) => return Err(probe),
+            }
+        } else {
+            return Err(err);
+        }
+        if attempt >= COMMIT_PUT_MAX_ATTEMPTS {
+            warn!(%prefix, %key, attempt, error = %err, "commit PUT failed after transient S3 errors; failing SQLite commit");
+            return Err(err);
+        }
+        warn!(%prefix, %key, attempt, error = %err, "transient S3 error on commit PUT; retrying");
+        std::thread::sleep(Duration::from_millis(50u64 << (attempt - 1)));
     }
 }
 
@@ -18626,6 +18697,158 @@ mod tests {
             "push without --force must reject compacted/GC'd prefix, got {err}"
         );
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    /// Fault-injecting store for synchronous commit PUTs (`ltx/` keys only).
+    /// `mode`: 0 = off, 1 = 503 BEFORE the write lands, 2 = 503 AFTER the write lands
+    /// (lost response), 3 = a competing writer lands different bytes first, then 503.
+    struct CommitPutFaultStore {
+        inner: Arc<MemStore>,
+        mode: std::sync::atomic::AtomicUsize,
+        faults_left: std::sync::atomic::AtomicUsize,
+        ltx_puts: std::sync::atomic::AtomicUsize,
+    }
+    impl CommitPutFaultStore {
+        fn new(inner: Arc<MemStore>) -> Self {
+            Self {
+                inner,
+                mode: std::sync::atomic::AtomicUsize::new(0),
+                faults_left: std::sync::atomic::AtomicUsize::new(0),
+                ltx_puts: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+        fn arm(&self, mode: usize, faults: usize) {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.faults_left.store(faults, SeqCst);
+            self.mode.store(mode, SeqCst);
+            self.ltx_puts.store(0, SeqCst);
+        }
+    }
+    impl BlockingObjectStore for CommitPutFaultStore {
+        fn ensure_bucket(&self) -> Result<(), S3Error> {
+            self.inner.ensure_bucket()
+        }
+        fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
+            self.inner.get_object(key)
+        }
+        fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<bytes::Bytes, S3Error> {
+            self.inner.get_range(key, start, end_inclusive)
+        }
+        fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+            self.inner.put_object(key, body)
+        }
+        fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+            use std::sync::atomic::Ordering::SeqCst;
+            let mode = self.mode.load(SeqCst);
+            if mode == 0 || !key.contains("/ltx/") {
+                return self.inner.put_if_none_match(key, body);
+            }
+            self.ltx_puts.fetch_add(1, SeqCst);
+            if self.faults_left.load(SeqCst) == 0 {
+                return self.inner.put_if_none_match(key, body);
+            }
+            self.faults_left.fetch_sub(1, SeqCst);
+            let unavailable = S3Error::Status { status: 503, key: key.to_string(), body: "simulated".into() };
+            match mode {
+                1 => Err(unavailable),
+                2 => {
+                    self.inner.put_if_none_match(key, body)?;
+                    Err(unavailable)
+                }
+                _ => {
+                    let mut rival = body;
+                    let last = rival.len() - 1;
+                    rival[last] ^= 0xFF;
+                    let _ = self.inner.put_if_none_match(key, rival);
+                    Err(unavailable)
+                }
+            }
+        }
+        fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error> {
+            self.inner.put_if_match(key, body, etag)
+        }
+        fn delete_object(&self, key: &str) -> Result<(), S3Error> {
+            self.inner.delete_object(key)
+        }
+        fn list_prefix(&self, prefix: &str) -> Result<Vec<ListedObject>, S3Error> {
+            self.inner.list_prefix(prefix)
+        }
+        fn metrics_snapshot(&self) -> litebucket_cas::S3MetricsSnapshot {
+            self.inner.metrics_snapshot()
+        }
+        fn reset_metrics(&self) {
+            self.inner.reset_metrics()
+        }
+    }
+
+    fn strict_commit_fault_db(prefix: &str) -> (Arc<MemStore>, Arc<CommitPutFaultStore>, S3SqliteDb) {
+        let inner = Arc::new(MemStore::default());
+        let faulty = Arc::new(CommitPutFaultStore::new(Arc::clone(&inner)));
+        let mut opts = S3VfsOptions::new(prefix);
+        opts.sync_mode = SyncMode::Strict;
+        let db = S3SqliteDb::open_with_store(faulty.clone(), opts).unwrap();
+        db.conn()
+            .execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);")
+            .unwrap();
+        (inner, faulty, db)
+    }
+
+    fn durable_count(inner: Arc<MemStore>, prefix: &str) -> i64 {
+        let verifier = S3SqliteDb::open_with_store(inner, S3VfsOptions::new(prefix)).unwrap();
+        verifier
+            .conn()
+            .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn strict_commit_survives_transient_503_before_put_lands() {
+        let prefix = "strict-503-pre-write";
+        let (inner, faulty, db) = strict_commit_fault_db(prefix);
+        faulty.arm(1, 2);
+        db.conn()
+            .execute("INSERT INTO t VALUES (1, 'a')", [])
+            .expect("two transient 503s must not fail the SQLite commit");
+        assert_eq!(faulty.ltx_puts.load(Ordering::SeqCst), 3);
+        db.conn().execute("INSERT INTO t VALUES (2, 'b')", []).unwrap();
+        assert_eq!(durable_count(inner, prefix), 2);
+    }
+
+    #[test]
+    fn strict_commit_503_after_put_landed_is_success_not_fence() {
+        let prefix = "strict-503-post-write";
+        let (inner, faulty, db) = strict_commit_fault_db(prefix);
+        faulty.arm(2, 1);
+        db.conn()
+            .execute("INSERT INTO t VALUES (1, 'a')", [])
+            .expect("a lost response to a landed PUT must commit");
+        // No duplicate PUT: the probe found our byte-identical LTX.
+        assert_eq!(faulty.ltx_puts.load(Ordering::SeqCst), 1);
+        assert!(!db.state.inner.lock().fenced, "own landed PUT must never fence the writer");
+        db.conn().execute("INSERT INTO t VALUES (2, 'b')", []).unwrap();
+        assert_eq!(durable_count(inner, prefix), 2);
+    }
+
+    #[test]
+    fn strict_commit_503_when_rival_owns_txid_still_fences() {
+        let prefix = "strict-503-rival";
+        let (_inner, faulty, db) = strict_commit_fault_db(prefix);
+        faulty.arm(3, 1);
+        let res = db.conn().execute("INSERT INTO t VALUES (1, 'a')", []);
+        assert!(res.is_err(), "a rival's LTX at our txid must never be adopted as our commit");
+        assert!(db.state.inner.lock().fenced, "rival-owned txid must fence, not retry");
+    }
+
+    #[test]
+    fn strict_commit_persistent_503_fails_after_bounded_attempts() {
+        let prefix = "strict-503-persistent";
+        let (inner, faulty, db) = strict_commit_fault_db(prefix);
+        faulty.arm(1, usize::MAX);
+        let res = db.conn().execute("INSERT INTO t VALUES (1, 'a')", []);
+        assert!(res.is_err(), "a persistent outage must still surface as a failed commit");
+        assert_eq!(faulty.ltx_puts.load(Ordering::SeqCst), COMMIT_PUT_MAX_ATTEMPTS as usize);
+        faulty.arm(0, 0);
+        assert_eq!(durable_count(inner, prefix), 0);
     }
 
     #[test]
