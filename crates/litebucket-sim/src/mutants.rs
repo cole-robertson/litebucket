@@ -136,6 +136,10 @@ pub fn run_mutation_suite(seed_start: u64, seed_count: usize) -> Vec<MutantResul
         |seed| {
             let mut f = base_faults;
             f.ambiguous_put_per_mille = 80; // Stress ambiguous-outcome PUTs
+            // Commit PUTs now resolve transient 503s (probe + bounded re-PUT), so a commit only
+            // fails xSync once every attempt is exhausted: run a heavy 503 storm so failed syncs
+            // (and SQLite's rollback re-sync this mutant breaks) still happen in every seed.
+            f.error_503_per_mille = 400;
             let m = VfsMutantHooks {
                 disable_rollback_sync_suppression: true,
                 ..Default::default()
