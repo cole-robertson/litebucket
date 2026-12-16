@@ -19,11 +19,11 @@ use std::time::{Duration, Instant};
 
 use litebucket_cas::{BlockingS3Client, FencedLease, LeaseSnapshot, LeaseState, S3Client, S3Config, S3Error};
 use litebucket_vfs::{
-    EncryptionKey, ReplicateDbTarget, ReplicatePoolConfig, S3SqliteDb, S3VfsOptions, SyncMode,
-    VfsError, VolumeLock, WalReplicatorConfig, WalReplicatorPool,
-    clone_sqlite_prefix_with_store_keys, inspect_prefix_with_store, list_ltx_history,
-    parse_litebucket_url, parse_pitr_timestamp, poll_cdc_events_with_store,
-    pull_sqlite_file_with_store_opts, push_sqlite_file_with_store_opts, read_redact_sql,
+    EncryptionKey, PushIntegrityCheck, PushOptions, ReplicateDbTarget, ReplicatePoolConfig,
+    S3SqliteDb, S3VfsOptions, SyncMode, VfsError, VolumeLock, WalReplicatorConfig,
+    WalReplicatorPool, clone_sqlite_prefix_with_store_keys, inspect_prefix_with_store,
+    list_ltx_history, parse_litebucket_url, parse_pitr_timestamp, poll_cdc_events_with_store,
+    pull_sqlite_file_with_store_opts, push_sqlite_file_with_options, read_redact_sql,
     rekey_prefix_with_store, repair_prefix_with_store_opts, resolve_txid_at_timestamp,
     restore_in_place_with_store, shred_prefix_with_store,
 };
@@ -45,7 +45,7 @@ USAGE:
   litebucket repair    [--prefix <prefix>]
   litebucket history   [--prefix <prefix>] [--limit <N>]
   litebucket pull      [--prefix <prefix>] [--txid <N> | --at <ISO8601|-5m>] -o <out.sqlite3>
-  litebucket push      [--prefix <prefix>] [--force] <local.sqlite3>
+  litebucket push      [--prefix <prefix>] [--quick-check] [--force] <local.sqlite3>
   litebucket pitr      (--txid <N> | --at <ISO8601|-5m>) [--prefix <prefix>] [--sql "<query>"]
   litebucket restore   (--txid <N> | --at <ISO8601|-5m>) [--prefix <prefix>]
   litebucket clone     --from <src_prefix> --to <dst_prefix> [--txid <N> | --at <ts>] [--redact <file.sql>] [--force]
@@ -1132,15 +1132,53 @@ async fn cmd_forward(args: &[String]) -> Result<u8, Box<dyn std::error::Error + 
 async fn cmd_push(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     let s3_cfg = S3Config::from_env()?;
     let prefix = default_prefix(args);
-    let force = args.iter().any(|a| a == "--force");
+    let (local_path, force, quick_check) = parse_push_args(args)?;
     let eff_key = resolve_encryption_key(args)?;
+    let integrity_check = if quick_check {
+        PushIntegrityCheck::Quick
+    } else {
+        PushIntegrityCheck::Full
+    };
+    let report = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let client = Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
+        client.ensure_bucket().map_err(|e| e.to_string())?;
+        push_sqlite_file_with_options(
+            client,
+            &prefix,
+            &local_path,
+            PushOptions {
+                force,
+                encryption_key: eff_key,
+                integrity_check,
+                hotlist: None,
+            },
+        )
+        .map_err(|e| match e {
+            VfsError::Fenced => format!(
+                "prefix '{prefix}' already exists in S3 (412 Precondition Failed; pass --force to overwrite)"
+            ),
+            other => other.to_string(),
+        })
+    })
+    .await??;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(0)
+}
+
+fn parse_push_args(args: &[String]) -> Result<(PathBuf, bool, bool), &'static str> {
+    let force = args.iter().any(|a| a == "--force");
+    let quick_check = args.iter().any(|a| a == "--quick-check")
+        || matches!(
+            std::env::var("LITEBUCKET_PUSH_QUICK_CHECK").ok().as_deref(),
+            Some("1" | "true" | "TRUE" | "yes" | "on")
+        );
     // Find positional file path argument (skipping flags and their values)
     let mut file_arg: Option<PathBuf> = flag_val(args, "--from").map(PathBuf::from);
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--prefix" | "--from" | "--tenant-key-id" => i += 2,
-            "--force" => i += 1,
+            "--force" | "--quick-check" => i += 1,
             other
                 if other.starts_with("--prefix=")
                     || other.starts_with("--from=")
@@ -1156,22 +1194,9 @@ async fn cmd_push(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Sen
             }
         }
     }
-    let local_path = file_arg.ok_or("usage: litebucket push [--prefix <p>] [--force] <local.sqlite3>")?;
-    let report = tokio::task::spawn_blocking(move || -> Result<_, String> {
-        let client = Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
-        client.ensure_bucket().map_err(|e| e.to_string())?;
-        push_sqlite_file_with_store_opts(client, &prefix, &local_path, force, eff_key).map_err(
-            |e| match e {
-                VfsError::Fenced => format!(
-                    "prefix '{prefix}' already exists in S3 (412 Precondition Failed; pass --force to overwrite)"
-                ),
-                other => other.to_string(),
-            },
-        )
-    })
-    .await??;
-    println!("{}", serde_json::to_string_pretty(&report)?);
-    Ok(0)
+    let local_path = file_arg
+        .ok_or("usage: litebucket push [--prefix <p>] [--quick-check] [--force] <local.sqlite3>")?;
+    Ok((local_path, force, quick_check))
 }
 
 async fn cmd_pull(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
@@ -2749,5 +2774,24 @@ mod tests {
         assert!(ct_eq(t1.as_bytes(), t2.as_bytes()));
         assert!(!ct_eq(t1.as_bytes(), t3.as_bytes()));
         assert!(!ct_eq(t1.as_bytes(), b"1"));
+    }
+
+    #[test]
+    fn parse_push_args_supports_quick_check_and_force_flags() {
+        let s = |xs: &[&str]| xs.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        let (p, force, quick) =
+            parse_push_args(&s(&["--prefix", "archie/statev2", "--quick-check", "--force", "/tmp/a.db"]))
+                .unwrap();
+        assert_eq!(p, PathBuf::from("/tmp/a.db"));
+        assert!(force);
+        assert!(quick);
+
+        let (p2, force2, quick2) =
+            parse_push_args(&s(&["--prefix=prod/main", "--from=/tmp/b.db"])).unwrap();
+        assert_eq!(p2, PathBuf::from("/tmp/b.db"));
+        assert!(!force2);
+        assert!(!quick2);
+
+        assert!(parse_push_args(&s(&["--quick-check", "--force"])).is_err());
     }
 }

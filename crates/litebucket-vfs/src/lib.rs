@@ -32,7 +32,8 @@ pub use ltx::{
 pub use page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, SnapshotChunk};
 pub use vfs::{
     CompactGcReport, DEFAULT_HOTLIST_MAX_PAGES, DefaultVfsDefaults, MAX_HOT_PAGE_RANGES,
-    MAX_HOT_PAGES_TOTAL, PullReport, PushReport, RANGE_LATENCY_BUCKET_BOUNDS_MS, RangeLatencyStats,
+    MAX_HOT_PAGES_TOTAL, PullReport, PushIntegrityCheck, PushOptions, PushReport,
+    RANGE_LATENCY_BUCKET_BOUNDS_MS, RangeLatencyStats,
     S3SqliteDb, S3VfsOptions, SnapshotManifest,
     SyncMode, VFS_NAME, VfsError, VfsMutantHooks, VfsStats, WarmupMode,
     all_open_dbs_prometheus_metrics, all_open_dbs_stats, alloc_raw_vfs, begin_shutdown_drain,
@@ -43,7 +44,8 @@ pub use vfs::{
     flush_staged_dbs, flush_staged_prefix_or_all, invalidate_cached_write_owner,
     invalidate_prefetched_prefix, is_draining, last_vfs_error, notify_remote_commit,
     pull_sqlite_file, pull_sqlite_file_with_store, pull_sqlite_file_with_store_opts,
-    push_sqlite_file, push_sqlite_file_with_store, push_sqlite_file_with_store_opts,
+    push_sqlite_file, push_sqlite_file_with_options, push_sqlite_file_with_store,
+    push_sqlite_file_with_store_opts,
     register_default_vfs, register_default_vfs_with_defaults, register_router_default_vfs,
     register_router_default_vfs_with_defaults, register_uri_vfs, register_uri_vfs_with_defaults,
     resolve_and_validate_peer_url, s3_prefix_exists_and_prefetch, set_commit_push_hook,

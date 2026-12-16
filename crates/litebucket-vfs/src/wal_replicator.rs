@@ -24,21 +24,26 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
 
 use chrono::Utc;
 use litebucket_cas::{BlockingObjectStore, S3Config, S3Error};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::{EncryptionKey, sanitize_tenant_id};
 use crate::ltx::{
-    LTX_FLAG_INCREMENTAL, LTX_FLAG_SNAPSHOT, LTX_HEADER_SIZE, LtxHeader, encode_chunk_commit_ltx,
-    encode_ltx_entries_with_key, page_checksum,
+    BOOT_PACK_MAX_PAGES, LTX_FLAG_INCREMENTAL, LTX_FLAG_SNAPSHOT, LTX_HEADER_SIZE, LtxHeader,
+    encode_chunk_commit_ltx, encode_ltx_entries_with_key, page_checksum,
 };
 use crate::ops::discover_remote_head_with_store;
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, SnapshotChunk};
 use crate::vfs::{
-    S3SqliteDb, S3VfsOptions, SnapshotManifest, VfsError, open_local_sqlite, open_local_sqlite_ro,
-    pull_sqlite_file_with_store_opts, push_sqlite_file_with_store_opts,
+    DEFAULT_HOTLIST_MAX_PAGES, S3SqliteDb, S3VfsOptions, SnapshotManifest, VfsError,
+    build_and_upload_boot_pack, collect_schema_root_pages, encode_hot_page_ranges,
+    hotlist_enabled_from_env, is_sqlite_btree_structural_page, open_local_sqlite,
+    open_local_sqlite_ro, pull_sqlite_file_with_store_opts, push_sqlite_file_with_store_opts,
 };
 
 const WAL_MAGIC_LE: u32 = 0x377f_0682;
@@ -1024,14 +1029,12 @@ impl WalReplicator {
         // Hold a confirmed local read snapshot (explicitly bypassing default VFS!) while streaming
         // main DB + WAL overlay so concurrent checkpoints cannot overwrite pages mid-upload!
         // Propagate errors on acquiring the snapshot and NEVER fall back to a stale pre-snapshot WAL.
-        let _read_guard = {
+        let (_read_guard, schema_root_pages) = {
             let conn = open_local_sqlite_ro(&self.db_path)?;
             let _ = conn.busy_timeout(std::time::Duration::from_millis(250));
             conn.execute_batch("BEGIN DEFERRED;")?;
-            conn.query_row("SELECT count(*) FROM sqlite_master;", [], |r| {
-                r.get::<_, i64>(0)
-            })?;
-            conn
+            let roots = collect_schema_root_pages(&conn);
+            (conn, roots)
         };
         let fresh_wal_bytes = std::fs::read(wal_path_for(&self.db_path)).ok();
         let fresh_parsed_wal = fresh_wal_bytes.as_deref().and_then(parse_committed_wal);
@@ -1162,19 +1165,52 @@ impl WalReplicator {
             }
             len
         } else {
-            // Stream 16 MB chunks one at a time (~25 MB peak RAM even on multi-GB live DBs!),
-            // then atomically commit `LTX_FLAG_CHUNK_COMMIT` via `If-None-Match: *` (412 fenced!).
+            // Stream 16 MB chunks (up to 4 parallel HTTP/2 workers when supported, bounded RAM
+            // even on multi-GB live DBs!), emit 1-RTT `.lbp` boot_pack + `hot_page_ranges`, then
+            // atomically commit `LTX_FLAG_CHUNK_COMMIT` via `If-None-Match: *` (412 fenced!).
+            let hotlist_enabled = hotlist_enabled_from_env();
             let total_chunks = commit_pages.div_ceil(chunk_pages);
             let mut chunks = Vec::with_capacity(total_chunks as usize);
             let mut total_uploaded = 0usize;
-            for cidx in 0..total_chunks {
+            let t_upload = Instant::now();
+            let completed_chunks = AtomicUsize::new(0);
+            let completed_bytes = AtomicUsize::new(0);
+            let progress_step = ((total_chunks as usize) / 10).clamp(1, 32);
+
+            type ReplChunkOutput = (
+                SnapshotChunk,
+                usize,
+                Vec<u32>,
+                Vec<(u32, Vec<u8>)>,
+                Vec<(u32, Vec<u8>)>,
+            );
+
+            let upload_repl_chunk = |cidx: u32| -> Result<ReplChunkOutput, VfsError> {
+                let mut wf = File::open(&self.db_path)
+                    .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
                 let start_pg = cidx * chunk_pages + 1;
                 let end_pg = ((cidx + 1) * chunk_pages).min(commit_pages);
                 let count = (end_pg - start_pg + 1) as u32;
-                let entries = read_page_range(&mut f, start_pg, end_pg)?;
-                let chunk_cs = entries
-                    .iter()
-                    .fold(0u64, |acc, (pg, data)| acc ^ page_checksum(*pg, data));
+                let entries = read_page_range(&mut wf, start_pg, end_pg)?;
+                let mut structural = Vec::new();
+                let mut priority_bp: Vec<(u32, Vec<u8>)> = Vec::new();
+                let mut struct_bp: Vec<(u32, Vec<u8>)> = Vec::new();
+                let mut chunk_cs = 0u64;
+                for (pg, data) in &entries {
+                    chunk_cs ^= page_checksum(*pg, data);
+                    if hotlist_enabled {
+                        let is_struct = is_sqlite_btree_structural_page(*pg, data, commit_pages);
+                        let is_root = *pg == 1 || schema_root_pages.contains(pg);
+                        if is_struct || is_root {
+                            structural.push(*pg);
+                        }
+                        if is_root && priority_bp.len() < BOOT_PACK_MAX_PAGES {
+                            priority_bp.push((*pg, data.clone()));
+                        } else if is_struct && struct_bp.len() < BOOT_PACK_MAX_PAGES {
+                            struct_bp.push((*pg, data.clone()));
+                        }
+                    }
+                }
                 let snap_bytes = encode_ltx_entries_with_key(
                     LTX_FLAG_SNAPSHOT,
                     page_size as u32,
@@ -1192,20 +1228,124 @@ impl WalReplicator {
                 self.store
                     .put_if_none_match(&snap_key, snap_bytes)
                     .map_err(map_put_err)?;
-                total_uploaded += sz;
-                chunks.push(SnapshotChunk {
-                    chunk_idx: cidx,
-                    key: snap_key,
-                    txid: target_txid,
-                    page_count: count,
-                    data_offset: snap_hdr.data_start_offset(),
-                    encrypted: snap_hdr.is_encrypted(),
-                    checksum: Some(chunk_cs),
+                let done = completed_chunks.fetch_add(1, Ordering::Relaxed) + 1;
+                let bytes_done = completed_bytes.fetch_add(sz, Ordering::Relaxed) + sz;
+                if total_chunks >= 4
+                    && (done.is_multiple_of(progress_step) || done == total_chunks as usize)
+                {
+                    let elapsed = t_upload.elapsed().as_secs_f64().max(0.001);
+                    let mb_done = bytes_done as f64 / (1024.0 * 1024.0);
+                    let total_mb = file_len as f64 / (1024.0 * 1024.0);
+                    tracing::info!(
+                        prefix = %self.prefix,
+                        chunks = format_args!("{done}/{total_chunks}"),
+                        uploaded_mb = format_args!("{mb_done:.1}/{total_mb:.1}"),
+                        mib_per_s = format_args!("{:.1}", mb_done / elapsed),
+                        "litebucket replicate: chunk upload progress"
+                    );
+                }
+                Ok((
+                    SnapshotChunk {
+                        chunk_idx: cidx,
+                        key: snap_key,
+                        txid: target_txid,
+                        page_count: count,
+                        data_offset: snap_hdr.data_start_offset(),
+                        encrypted: snap_hdr.is_encrypted(),
+                        checksum: Some(chunk_cs),
+                    },
+                    sz,
+                    structural,
+                    priority_bp,
+                    struct_bp,
+                ))
+            };
+
+            let mut structural_pages: Vec<u32> = Vec::new();
+            let mut priority_bp_map: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+            let mut struct_bp_map: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+            let mut record_bp = |pri: Vec<(u32, Vec<u8>)>, st: Vec<(u32, Vec<u8>)>| {
+                for (pg, bytes) in pri {
+                    if priority_bp_map.len() < BOOT_PACK_MAX_PAGES || pg == 1 {
+                        priority_bp_map.insert(pg, bytes);
+                    }
+                }
+                for (pg, bytes) in st {
+                    if struct_bp_map.len() < BOOT_PACK_MAX_PAGES {
+                        struct_bp_map.insert(pg, bytes);
+                    }
+                }
+            };
+            if self.store.supports_parallel_io() && total_chunks > 1 {
+                let workers = (total_chunks as usize).min(4);
+                let next_c = AtomicUsize::new(0);
+                type ChunkSlot = Mutex<Option<Result<ReplChunkOutput, VfsError>>>;
+                let results: Vec<ChunkSlot> =
+                    (0..total_chunks).map(|_| Mutex::new(None)).collect();
+                std::thread::scope(|scope| {
+                    for _ in 0..workers {
+                        let next_c = &next_c;
+                        let results = &results;
+                        let upload_repl_chunk = &upload_repl_chunk;
+                        scope.spawn(move || loop {
+                            let c = next_c.fetch_add(1, Ordering::Relaxed) as u32;
+                            if c >= total_chunks {
+                                break;
+                            }
+                            *results[c as usize].lock() = Some(upload_repl_chunk(c));
+                        });
+                    }
                 });
+                for slot in results {
+                    let (ch, sz, st, pri_bp, st_bp) =
+                        slot.into_inner().expect("replicate chunk worker result")?;
+                    chunks.push(ch);
+                    total_uploaded += sz;
+                    structural_pages.extend(st);
+                    record_bp(pri_bp, st_bp);
+                }
+            } else {
+                for cidx in 0..total_chunks {
+                    let (ch, sz, st, pri_bp, st_bp) = upload_repl_chunk(cidx)?;
+                    chunks.push(ch);
+                    total_uploaded += sz;
+                    structural_pages.extend(st);
+                    record_bp(pri_bp, st_bp);
+                }
             }
             drop(_read_guard);
 
             let snapshot_key = chunks.first().map(|c| c.key.clone()).unwrap_or_default();
+            let hot_page_ranges = if hotlist_enabled {
+                encode_hot_page_ranges(
+                    &structural_pages,
+                    &[],
+                    commit_pages,
+                    DEFAULT_HOTLIST_MAX_PAGES,
+                )
+            } else {
+                Vec::new()
+            };
+            let boot_pack_key = if hotlist_enabled {
+                if let Some((bp_key, _bp_pages, bp_bytes)) = build_and_upload_boot_pack(
+                    self.store.as_ref(),
+                    &pfx,
+                    target_txid,
+                    page_size as u32,
+                    commit_pages,
+                    priority_bp_map,
+                    struct_bp_map,
+                    self.encryption_key.as_ref(),
+                    false,
+                ) {
+                    total_uploaded += bp_bytes;
+                    Some(bp_key)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let db_checksum = Some(
                 chunks
                     .iter()
@@ -1220,9 +1360,9 @@ impl WalReplicator {
                 chunk_pages,
                 chunks,
                 inline_chunk_b64: None,
-                hot_page_ranges: Vec::new(),
+                hot_page_ranges,
                 db_checksum,
-                boot_pack_key: None,
+                boot_pack_key,
                 parent_prefixes: Vec::new(),
             };
             let manifest_json = serde_json::to_vec(&manifest).unwrap();
@@ -3054,6 +3194,71 @@ mod tests {
         let check = open_local_sqlite(&restored).unwrap();
         let cnt: i64 = check.query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0)).unwrap();
         assert_eq!(cnt, 3);
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chunked_wal_bootstrap_emits_boot_pack_and_hot_page_ranges() {
+        let dir = std::env::temp_dir().join(format!("lb-repl-bp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("live.sqlite3");
+
+        let conn = open_local_sqlite(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE events (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
+             CREATE INDEX idx_events_body ON events(body);",
+        )
+        .unwrap();
+        let payload = "E".repeat(1500);
+        conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        for i in 1..=60 {
+            conn.execute(
+                "INSERT INTO events VALUES (?1, ?2)",
+                rusqlite::params![i, format!("{i:04}-{payload}")],
+            )
+            .unwrap();
+        }
+        conn.execute_batch("COMMIT;").unwrap();
+        // Keep active WAL frames uncheckpointed so WalReplicator takes the live WAL-overlay chunked path.
+        assert!(std::fs::metadata(wal_path_for(&db_path)).unwrap().len() > 32);
+
+        let store: Arc<dyn BlockingObjectStore> = Arc::new(MemStore::default());
+        let cfg = WalReplicatorConfig {
+            snapshot_chunk_pages: 8,
+            ..Default::default()
+        };
+        let mut rep = WalReplicator::with_config(
+            Arc::clone(&store),
+            &db_path,
+            "repl-bp",
+            None,
+            cfg,
+        );
+        let report = rep.sync_once().unwrap();
+        assert_eq!(report.txid, 1);
+
+        let manifest_raw = store.get_object("repl-bp/manifest.json").unwrap().body;
+        let manifest: SnapshotManifest = serde_json::from_slice(&manifest_raw).unwrap();
+        assert!(manifest.chunks.len() >= 4, "expected chunked bootstrap");
+        assert!(
+            manifest.boot_pack_key.is_some(),
+            "chunked WAL bootstrap must emit 1-RTT boot_pack_key"
+        );
+        assert!(
+            !manifest.hot_page_ranges.is_empty(),
+            "chunked WAL bootstrap must emit hot_page_ranges"
+        );
+
+        let reader = S3SqliteDb::open_with_store(store, S3VfsOptions::new("repl-bp")).unwrap();
+        let cnt: i64 = reader
+            .conn()
+            .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cnt, 60);
 
         drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
