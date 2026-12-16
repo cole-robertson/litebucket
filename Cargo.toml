@@ -7,6 +7,7 @@ members = [
     "crates/litebucket-multitenant",
     "crates/litebucket-sim",
     "crates/litebucket-ext",
+    "crates/litebucket-node",
     "crates/litebucket",
 ]
 

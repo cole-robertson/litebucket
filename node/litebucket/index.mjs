@@ -1,0 +1,314 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+
+const require = createRequire(import.meta.url);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+export const VFS_NAME = 'litebucket';
+
+let cachedAddon = null;
+let cachedPath = null;
+let extensionRegistered = false;
+
+function detectPlatformTag() {
+  const { platform, arch } = process;
+  if (platform === 'darwin') {
+    return arch === 'arm64' ? 'darwin-arm64' : 'darwin-x64';
+  }
+  if (platform === 'linux') {
+    const isMusl =
+      typeof process.report?.getReport === 'function' &&
+      !process.report.getReport()?.header?.glibcVersionRuntime;
+    const libc = isMusl ? 'musl' : 'gnu';
+    const cpu = arch === 'arm64' ? 'arm64' : 'x64';
+    return `linux-${cpu}-${libc}`;
+  }
+  return `${platform}-${arch}`;
+}
+
+function nativeLibFilename() {
+  return process.platform === 'darwin' ? 'liblitebucket_node.dylib' : 'liblitebucket_node.so';
+}
+
+/**
+ * Resolve the path to the LiteBucket dual-load native library (`.node` / `.so` / `.dylib`).
+ * @param {string} [explicitPath]
+ * @returns {string}
+ */
+export function libraryPath(explicitPath) {
+  const candidates = [];
+  if (explicitPath) candidates.push(explicitPath);
+  if (process.env.LITEBUCKET_NODE_PATH) candidates.push(process.env.LITEBUCKET_NODE_PATH);
+  if (process.env.LITEBUCKET_EXT_PATH) candidates.push(process.env.LITEBUCKET_EXT_PATH);
+
+  const tag = detectPlatformTag();
+  try {
+    candidates.push(require.resolve(`@litebucket/node-${tag}/litebucket.${tag}.node`));
+  } catch {
+    // Optional platform package not installed.
+  }
+
+  candidates.push(path.join(__dirname, 'native', tag, `litebucket.${tag}.node`));
+  candidates.push(path.join(__dirname, 'native', `litebucket.${tag}.node`));
+
+  // Repo workspace build outputs (CARGO_TARGET_DIR or target/: release, dist, debug).
+  const libName = nativeLibFilename();
+  const repoRoot = path.resolve(__dirname, '..', '..');
+  if (process.env.CARGO_TARGET_DIR) {
+    candidates.push(path.join(process.env.CARGO_TARGET_DIR, 'release', libName));
+    candidates.push(path.join(process.env.CARGO_TARGET_DIR, 'dist', libName));
+    candidates.push(path.join(process.env.CARGO_TARGET_DIR, 'debug', libName));
+  }
+  candidates.push(path.join(repoRoot, 'target', 'release', libName));
+  candidates.push(path.join(repoRoot, 'target', 'dist', libName));
+  candidates.push(path.join(repoRoot, 'target', 'debug', libName));
+
+  for (const candidate of candidates) {
+    if (candidate && fs.existsSync(candidate)) {
+      return fs.realpathSync(candidate);
+    }
+  }
+
+  throw new Error(
+    `Could not locate LiteBucket native Node addon for ${tag}. ` +
+      `Build with \`cargo build --release -p litebucket-node\` or set LITEBUCKET_NODE_PATH.`
+  );
+}
+
+function loadNativeAddon(resolvedPath) {
+  if (cachedAddon && cachedPath === resolvedPath) {
+    return cachedAddon;
+  }
+  const mod = { exports: {} };
+  process.dlopen(mod, resolvedPath);
+  cachedAddon = mod.exports;
+  cachedPath = resolvedPath;
+  return cachedAddon;
+}
+
+/**
+ * Load the LiteBucket native library into both Node.js (N-API) and `node:sqlite`
+ * (`DatabaseSync#loadExtension`), registering the `"litebucket"` VFS permanently for the
+ * entire Node.js process (including worker threads). Idempotent.
+ *
+ * @param {string} [explicitPath]
+ * @returns {string} Canonical path of the loaded native library.
+ */
+export function load(explicitPath) {
+  const resolved = libraryPath(explicitPath);
+  loadNativeAddon(resolved);
+
+  if (!extensionRegistered) {
+    const db = new DatabaseSync(':memory:', { allowExtension: true });
+    try {
+      db.loadExtension(resolved, 'sqlite3_extension_init');
+      extensionRegistered = true;
+    } finally {
+      db.close();
+    }
+  }
+  return resolved;
+}
+
+function addon() {
+  if (!cachedAddon) {
+    load();
+  }
+  return cachedAddon;
+}
+
+function sanitizePrefix(prefix) {
+  const cleaned = String(prefix ?? '').trim().replace(/^\/+|\/+$/g, '');
+  if (!cleaned) {
+    throw new Error('LiteBucket prefix must be non-empty');
+  }
+  for (const ch of ['\0', '\\', '#', ';', '?', '&', '%']) {
+    if (cleaned.includes(ch)) {
+      throw new Error(`Invalid character ${JSON.stringify(ch)} in LiteBucket prefix`);
+    }
+  }
+  const segs = cleaned.split('/');
+  if (segs.some((s) => !s || s === '.' || s === '..')) {
+    throw new Error(`Invalid path traversal segment in LiteBucket prefix: ${prefix}`);
+  }
+  return cleaned;
+}
+
+/**
+ * Build a `node:sqlite` URI that opens `prefix` with the LiteBucket Cloud VFS.
+ *
+ * @param {string} prefix
+ * @param {Record<string, string | number | boolean | undefined>} [options]
+ * @returns {string}
+ */
+export function databaseUri(prefix, options = {}) {
+  const cleanPrefix = sanitizePrefix(prefix);
+  const params = new URLSearchParams();
+  params.set('vfs', VFS_NAME);
+
+  const keyMap = {
+    sync: 'sync',
+    ramCacheMb: 'ram_cache_mb',
+    diskCacheMb: 'disk_cache_mb',
+    warmup: 'warmup',
+    hotlist: 'hotlist',
+    readOnly: 'mode',
+    pinTxid: 'pin_txid',
+    tenantKeyId: 'tenant_key_id',
+    bucket: 'bucket',
+    writeLease: 'write_lease',
+    pollIntervalMs: 'poll_interval_ms',
+    batchIntervalMs: 'batch_interval_ms',
+    batchMaxDirtyPages: 'batch_max_dirty_pages',
+  };
+
+  for (const [k, raw] of Object.entries(options)) {
+    if (raw === undefined || raw === null) continue;
+    const mapped = keyMap[k] ?? k;
+    if (k === 'readOnly') {
+      if (raw) params.set('mode', 'ro');
+      continue;
+    }
+    if (typeof raw === 'boolean') {
+      params.set(mapped, raw ? '1' : '0');
+    } else {
+      params.set(mapped, String(raw));
+    }
+  }
+
+  return `file:${cleanPrefix}?${params.toString()}`;
+}
+
+/**
+ * Parse a `litebucket://<prefix>[?key=val]` URL into a `node:sqlite` URI (`file:<prefix>?vfs=litebucket&...`).
+ * Returns `null` if `url` is not a `litebucket://` URL.
+ *
+ * @param {string | undefined | null} url
+ * @returns {string | null}
+ */
+export function parseDatabaseUrl(url) {
+  if (!url) return null;
+  const trimmed = String(url).trim();
+  if (!trimmed.startsWith('litebucket://')) return null;
+
+  const rest = trimmed.slice('litebucket://'.length);
+  const qIdx = rest.indexOf('?');
+  const rawPrefix = qIdx === -1 ? rest : rest.slice(0, qIdx);
+  const rawQuery = qIdx === -1 ? '' : rest.slice(qIdx + 1).split('#')[0];
+
+  const cleanPrefix = sanitizePrefix(rawPrefix);
+  const params = new URLSearchParams();
+  params.set('vfs', VFS_NAME);
+  if (rawQuery) {
+    for (const [k, v] of new URLSearchParams(rawQuery)) {
+      if (k !== 'vfs') params.set(k, v);
+    }
+  }
+  return `file:${cleanPrefix}?${params.toString()}`;
+}
+
+/**
+ * Open a LiteBucket Cloud VFS database directly with Node 24's built-in `node:sqlite`.
+ * Automatically loads & registers the LiteBucket VFS if not yet loaded.
+ *
+ * @param {string} prefixOrUrl Either a prefix (`"myapp/primary"`) or a `litebucket://...` URL.
+ * @param {Record<string, any>} [options]
+ * @returns {DatabaseSync}
+ */
+export function openDatabase(prefixOrUrl, options = {}) {
+  load();
+  const uri =
+    String(prefixOrUrl).trim().startsWith('litebucket://')
+      ? parseDatabaseUrl(prefixOrUrl)
+      : databaseUri(prefixOrUrl, options);
+  return new DatabaseSync(uri);
+}
+
+export function effectiveTxid(prefix = null) {
+  return addon().effectiveTxid(prefix);
+}
+
+export function catchUpToTxid(prefix, minTxid, maxWaitMs = 1000) {
+  return addon().catchUpToTxid(prefix, minTxid, maxWaitMs);
+}
+
+export function catchUpPrefix(prefix = null) {
+  return addon().catchUpPrefix(prefix);
+}
+
+export function flushStaged(prefix = null) {
+  return addon().flushStaged(prefix);
+}
+
+export function writeOwnerAddr(prefix = null) {
+  return addon().writeOwnerAddr(prefix);
+}
+
+export function writeOwnerAddrOrProbe(prefix) {
+  return addon().writeOwnerAddrOrProbe(prefix);
+}
+
+export function invalidateCachedOwner(prefix) {
+  addon().invalidateCachedOwner(prefix);
+}
+
+export function notifyRemoteCommit(prefix, minTxid) {
+  return addon().notifyRemoteCommit(prefix, minTxid);
+}
+
+export function prefixExists(prefix) {
+  return addon().prefixExists(prefix);
+}
+
+export function shredPrefix(prefix) {
+  return JSON.parse(addon().shredPrefix(prefix));
+}
+
+export function branch(fromPrefix, toPrefix, { copy = false, force = false } = {}) {
+  const res = JSON.parse(addon().branch(fromPrefix, toPrefix, copy, force));
+  if (res && res.ok === false) {
+    throw new Error(res.error || 'LiteBucket branch failed');
+  }
+  return res;
+}
+
+export function prometheusMetrics() {
+  return addon().prometheusMetrics();
+}
+
+export function doctor() {
+  return JSON.parse(addon().doctor());
+}
+
+export function lastError() {
+  return addon().lastError();
+}
+
+export function pullToFile(prefix, outputPath, { pinTxid = null, seedWal = true } = {}) {
+  return JSON.parse(addon().pullToFile(prefix, outputPath, pinTxid, seedWal));
+}
+
+/**
+ * Start an in-process Gear 1 WAL replicator (no sidecar process) for one or more local SQLite
+ * databases + optional dynamic `tenants_dir` discovery.
+ *
+ * @param {object} config
+ * @returns {{ handleId: number, status(): any, stop(): any }}
+ */
+export function startReplicator(config) {
+  const handleId = addon().replicateStart(JSON.stringify(config));
+  return {
+    handleId,
+    status() {
+      const raw = addon().replicateStatus(handleId);
+      return raw ? JSON.parse(raw) : null;
+    },
+    stop() {
+      const raw = addon().replicateStop(handleId);
+      return raw ? JSON.parse(raw) : null;
+    },
+  };
+}

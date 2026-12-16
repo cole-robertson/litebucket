@@ -1,0 +1,36 @@
+{
+  "name": "litebucket",
+  "version": "0.1.0",
+  "description": "Durable SQLite directly on S3 & Cloudflare R2 for Node.js 24+ (dual-load node:sqlite Cloud VFS + Gear 1 WAL replicator)",
+  "license": "MIT",
+  "type": "module",
+  "main": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs"
+    }
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "keywords": [
+    "sqlite",
+    "node:sqlite",
+    "s3",
+    "r2",
+    "vfs",
+    "litestream",
+    "litebucket",
+    "replication"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/cole-robertson/litebucket.git",
+    "directory": "node/litebucket"
+  }
+}

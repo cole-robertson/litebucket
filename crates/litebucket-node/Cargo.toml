@@ -1,0 +1,22 @@
+[package]
+name = "litebucket-node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Dual-load Node.js N-API + SQLite loadable extension for LiteBucket (node:sqlite)"
+publish = false
+
+[lib]
+name = "litebucket_node"
+crate-type = ["cdylib"]
+
+[build-dependencies]
+napi-build = "2"
+
+[dependencies]
+litebucket-cas = { path = "../litebucket-cas" }
+litebucket-ext = { path = "../litebucket-ext" }
+litebucket-vfs = { path = "../litebucket-vfs" }
+napi = { version = "3", default-features = false, features = ["napi4"] }
+napi-derive = "3"
+serde_json.workspace = true

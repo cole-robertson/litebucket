@@ -23,7 +23,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Clippy (-D warnings)
-        run: cargo clippy -p litebucket-cas -p litebucket-vfs -p litebucket-ext -p litebucket --all-targets -- -D warnings
+        run: cargo clippy -p litebucket-cas -p litebucket-vfs -p litebucket-ext -p litebucket-node -p litebucket --all-targets -- -D warnings
       - name: Unit & write-forwarding tests
         run: cargo test -p litebucket-cas -p litebucket-vfs --lib -p litebucket-handoff -p litebucket
       - name: Integration, torture, roadmap, local-ops, shutdown drain & OS chaos tests
@@ -32,7 +32,7 @@ jobs:
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
   test-dst-mutants:
-    name: 7-World DST (350 seeds) & 16 Mutants
+    name: 9-World DST (450 seeds) & 19 Mutants
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -40,10 +40,26 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build litebucket-sim (release)
         run: cargo build --release -p litebucket-sim
-      - name: Run 7-world deterministic simulation (350 seeds)
+      - name: Run 9-world deterministic simulation (450 seeds)
         run: ./target/release/litebucket-sim run --world all
-      - name: Verify 16/16 fault-injection mutants killed
+      - name: Verify 19/19 fault-injection mutants killed
         run: ./target/release/litebucket-sim mutate --seeds 10
+
+  test-node-sqlite:
+    name: Node.js 24 (node:sqlite) Dual-Load VFS & WAL Replicator
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Build release litebucket-node native addon
+        run: cargo build --release -p litebucket-node
+      - name: Run Node.js 24 node:sqlite VFS, worker_threads, multi-process & WAL tests
+        working-directory: node/litebucket
+        run: npm test
 
   test-laravel-rust:
     name: laravel-litebucket Tests, Clippy & Docs

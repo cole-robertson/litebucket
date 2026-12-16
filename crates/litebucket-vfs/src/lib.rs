@@ -53,7 +53,8 @@ pub use vfs::{
 };
 pub use wal_replicator::{
     ReplicateDbTarget, ReplicatePoolConfig, ReplicatePoolSnapshot, VolumeLock, WalReplicator,
-    WalReplicatorConfig, WalReplicatorPool, WalSyncReport, discover_tenant_dbs,
+    WalReplicatorConfig, WalReplicatorMutantHooks, WalReplicatorPool, WalSyncReport,
+    discover_tenant_dbs, prepare_restored_db_for_incremental_sync, wal_pos_path_for,
 };
 
 /// Parse a standard `litebucket://<prefix>[?key=val&...]` connection URL into its cleaned S3

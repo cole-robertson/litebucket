@@ -50,8 +50,9 @@ const WAL_MAGIC_LE: u32 = 0x377f_0682;
 const WAL_MAGIC_BE: u32 = 0x377f_0683;
 const WAL_HEADER_SIZE: usize = 32;
 const WAL_FRAME_HEADER_SIZE: usize = 24;
+const WAL_POS_VERSION: u32 = 1;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct WalHeader {
     big_endian: bool,
     page_size: usize,
@@ -60,6 +61,34 @@ struct WalHeader {
     salt2: u32,
     cksum1: u32,
     cksum2: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct PersistedWalPosition {
+    version: u32,
+    prefix: String,
+    txid: u64,
+    commit_pages: u32,
+    main_mtime_nanos: Option<u64>,
+    main_len: Option<u64>,
+    change_counter: Option<u32>,
+    wal_header: Option<WalHeader>,
+    synced_wal_frames: usize,
+    running_wal_cksum: (u32, u32),
+    cleanly_truncated: bool,
+    restarted_wal: Option<(u32, u32, u32)>,
+}
+
+/// Optional mutation-testing hooks for [`WalReplicator`] (always all-false in production).
+/// Used by `litebucket-sim mutate` to prove our WAL-replicator DST world catches real bugs.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WalReplicatorMutantHooks {
+    /// Skip main-DB stamp, change-counter, and WAL-frame checksum validation when hydrating
+    /// from `<db>-litebucket-pos.json`.
+    pub ignore_pos_validation: bool,
+    /// Skip acquiring `BEGIN IMMEDIATE` on the write-lock connection before releasing the
+    /// read-mark during controlled checkpoints (re-introduces the concurrent-writer race).
+    pub skip_checkpoint_write_lock: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -89,6 +118,10 @@ pub struct WalReplicatorConfig {
     /// Allow overwriting a populated remote DB (`txid > 1`, `>= 64` pages) with a tiny/empty local
     /// DB (`<= 16` pages) on replicator cold start (default `false` to prevent accidental wipes).
     pub allow_destructive_shrink: bool,
+    /// Persist incremental WAL replication position in `<db>-litebucket-pos.json` (mode `0600`,
+    /// atomic rename) so rolling deploys and process restarts resume incrementally instead of
+    /// re-uploading a full database snapshot (default `true`).
+    pub persist_position: bool,
 }
 
 impl Default for WalReplicatorConfig {
@@ -100,6 +133,7 @@ impl Default for WalReplicatorConfig {
             retain_duration_secs: 0,
             snapshot_chunk_pages: 0,
             allow_destructive_shrink: false,
+            persist_position: true,
         }
     }
 }
@@ -116,6 +150,7 @@ impl WalReplicatorConfig {
             retain_duration_secs: 168 * 3_600,
             snapshot_chunk_pages: 0,
             allow_destructive_shrink: false,
+            persist_position: true,
         }
     }
 }
@@ -301,6 +336,172 @@ fn wal_path_for(db_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+fn shm_path_for(db_path: &Path) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push("-shm");
+    PathBuf::from(os)
+}
+
+/// Path of the persisted WAL replication position bookmark (`<db_path>-litebucket-pos.json`).
+pub fn wal_pos_path_for(db_path: &Path) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push("-litebucket-pos.json");
+    PathBuf::from(os)
+}
+
+/// Verify in O(1) (a single 24-byte seek) that the WAL file at `wal_path` still has `hdr` and
+/// that the last synced commit frame (`synced_wal_frames`, 1-based) carries the exact expected
+/// salt and cumulative checksum.
+fn verify_wal_synced_boundary(
+    wal_path: &Path,
+    hdr: &WalHeader,
+    synced_wal_frames: usize,
+    expected_cksum: (u32, u32),
+) -> bool {
+    let Ok(mut f) = File::open(wal_path) else {
+        return false;
+    };
+    let Ok(len) = f.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    if len < WAL_HEADER_SIZE as u64 {
+        return false;
+    }
+    let mut hdr_buf = [0u8; WAL_HEADER_SIZE];
+    if f.read_exact(&mut hdr_buf).is_err() {
+        return false;
+    }
+    let Some(cur_hdr) = parse_wal_header(&hdr_buf) else {
+        return false;
+    };
+    if cur_hdr != *hdr {
+        return false;
+    }
+    if synced_wal_frames == 0 {
+        return expected_cksum == (hdr.cksum1, hdr.cksum2);
+    }
+    let frame_size = (WAL_FRAME_HEADER_SIZE + hdr.page_size) as u64;
+    let Some(end_offset) =
+        (WAL_HEADER_SIZE as u64).checked_add((synced_wal_frames as u64).saturating_mul(frame_size))
+    else {
+        return false;
+    };
+    if len < end_offset {
+        return false;
+    }
+    let last_frame_off = end_offset - frame_size;
+    if f.seek(SeekFrom::Start(last_frame_off)).is_err() {
+        return false;
+    }
+    let mut fh = [0u8; WAL_FRAME_HEADER_SIZE];
+    if f.read_exact(&mut fh).is_err() {
+        return false;
+    }
+    let pgno = u32::from_be_bytes([fh[0], fh[1], fh[2], fh[3]]);
+    let db_size = u32::from_be_bytes([fh[4], fh[5], fh[6], fh[7]]);
+    let f_salt1 = u32::from_be_bytes([fh[8], fh[9], fh[10], fh[11]]);
+    let f_salt2 = u32::from_be_bytes([fh[12], fh[13], fh[14], fh[15]]);
+    let f_cksum1 = u32::from_be_bytes([fh[16], fh[17], fh[18], fh[19]]);
+    let f_cksum2 = u32::from_be_bytes([fh[20], fh[21], fh[22], fh[23]]);
+    pgno != 0
+        && db_size > 0
+        && f_salt1 == hdr.salt1
+        && f_salt2 == hdr.salt2
+        && (f_cksum1, f_cksum2) == expected_cksum
+}
+
+fn write_persisted_position_atomic(pos_path: &Path, pos: &PersistedWalPosition) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(pos)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let mut tmp_os = pos_path.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp.{}.{}", std::process::id(), uuid::Uuid::new_v4().simple()));
+    let tmp_path = PathBuf::from(tmp_os);
+
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut f = opts.open(&tmp_path)?;
+    if let Err(e) = f.write_all(&bytes).and_then(|()| f.sync_all()) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    drop(f);
+    if let Err(e) = std::fs::rename(&tmp_path, pos_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn read_persisted_position(pos_path: &Path) -> Option<PersistedWalPosition> {
+    let meta = std::fs::symlink_metadata(pos_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut f = opts.open(pos_path).ok()?;
+    let mut raw = Vec::new();
+    f.read_to_end(&mut raw).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+/// Prepare a freshly restored local SQLite file for zero-snapshot incremental WAL replication:
+/// switches the DB to `PRAGMA journal_mode=WAL` (so opening the app later won't mutate Page 1's
+/// journal-mode bytes or file mtime) and records a clean `PersistedWalPosition` bookmark at
+/// `(txid, commit_pages)`. Subsequent writes by the app will stream only their WAL delta.
+pub fn prepare_restored_db_for_incremental_sync(
+    db_path: &Path,
+    prefix: &str,
+    txid: u64,
+    commit_pages: u32,
+) -> Result<(), VfsError> {
+    if txid == 0 || !db_path.exists() {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(wal_path_for(db_path));
+    let _ = std::fs::remove_file(shm_path_for(db_path));
+    {
+        let conn = open_local_sqlite(db_path)?;
+        let _ = conn.busy_timeout(std::time::Duration::from_millis(250));
+        let _: String = conn.query_row("PRAGMA journal_mode=WAL;", [], |r| r.get(0))?;
+    }
+    let stamp = file_stamp(db_path);
+    let cc = read_main_db_change_counter(db_path);
+    let pos = PersistedWalPosition {
+        version: WAL_POS_VERSION,
+        prefix: prefix.trim_matches('/').to_string(),
+        txid,
+        commit_pages,
+        main_mtime_nanos: stamp.map(|s| s.0),
+        main_len: stamp.map(|s| s.1),
+        change_counter: cc,
+        wal_header: None,
+        synced_wal_frames: 0,
+        running_wal_cksum: (0, 0),
+        cleanly_truncated: true,
+        restarted_wal: None,
+    };
+    if let Err(e) = write_persisted_position_atomic(&wal_pos_path_for(db_path), &pos) {
+        tracing::warn!(
+            prefix = %prefix,
+            path = %db_path.display(),
+            error = %e,
+            "failed to write post-restore WAL position bookmark (will fall back safely on next sync)"
+        );
+    }
+    Ok(())
+}
+
 fn prefix_slash(prefix: &str) -> String {
     let p = prefix.trim_matches('/');
     if p.is_empty() {
@@ -327,6 +528,7 @@ struct PendingAmbiguousPut {
     next_running_wal_cksum: (u32, u32),
     next_main_stamp: Option<(u64, u64)>,
     next_cc: Option<u32>,
+    next_cleanly_truncated: bool,
     is_full_sync: bool,
 }
 
@@ -366,7 +568,20 @@ pub struct WalReplicator {
     full_sync_count: u64,
     checkpoint_count: u64,
     compaction_count: u64,
+    resumed_from_position_count: u64,
+    checkpoint_tail_flushes: u64,
     warned_non_wal: bool,
+    mutants: WalReplicatorMutantHooks,
+}
+
+struct WriteLockGuard(Option<rusqlite::Connection>);
+
+impl Drop for WriteLockGuard {
+    fn drop(&mut self) {
+        if let Some(ref conn) = self.0 {
+            let _ = conn.execute_batch("ROLLBACK;");
+        }
+    }
 }
 
 impl Drop for WalReplicator {
@@ -420,8 +635,17 @@ impl WalReplicator {
             full_sync_count: 0,
             checkpoint_count: 0,
             compaction_count: 0,
+            resumed_from_position_count: 0,
+            checkpoint_tail_flushes: 0,
             warned_non_wal: false,
+            mutants: WalReplicatorMutantHooks::default(),
         }
+    }
+
+    /// Attach optional mutation-testing hooks (for `litebucket-sim mutate` only).
+    pub fn with_mutants(mut self, mutants: WalReplicatorMutantHooks) -> Self {
+        self.mutants = mutants;
+        self
     }
 
     fn warn_if_not_wal_mode(&mut self) {
@@ -466,6 +690,131 @@ impl WalReplicator {
         self.compaction_count
     }
 
+    /// Number of cold starts hydrated incrementally from `<db>-litebucket-pos.json` (0 full snapshot).
+    pub fn resumed_from_position_count(&self) -> u64 {
+        self.resumed_from_position_count
+    }
+
+    /// Number of times `maybe_controlled_checkpoint` flushed concurrent tail frames while holding
+    /// `BEGIN IMMEDIATE` prior to `PRAGMA wal_checkpoint(PASSIVE)`.
+    pub fn checkpoint_tail_flushes(&self) -> u64 {
+        self.checkpoint_tail_flushes
+    }
+
+    fn save_position(&self) {
+        if !self.config.persist_position || self.current_txid == 0 {
+            return;
+        }
+        let main_cc = read_main_db_change_counter(&self.db_path);
+        let pos = PersistedWalPosition {
+            version: WAL_POS_VERSION,
+            prefix: self.prefix.trim_matches('/').to_string(),
+            txid: self.current_txid,
+            commit_pages: self.last_commit_pages,
+            main_mtime_nanos: self.last_main_mtime_and_len.map(|s| s.0),
+            main_len: self.last_main_mtime_and_len.map(|s| s.1),
+            change_counter: main_cc,
+            wal_header: self.last_wal_header.clone(),
+            synced_wal_frames: self.synced_wal_frames,
+            running_wal_cksum: self.running_wal_cksum,
+            cleanly_truncated: self.cleanly_truncated,
+            restarted_wal: self.restarted_wal,
+        };
+        if let Err(e) = write_persisted_position_atomic(&wal_pos_path_for(&self.db_path), &pos) {
+            tracing::warn!(
+                prefix = %self.prefix,
+                path = %self.db_path.display(),
+                error = %e,
+                "failed to persist WAL position bookmark"
+            );
+        }
+    }
+
+    fn try_hydrate_from_persisted_position(
+        &mut self,
+        remote_txid: u64,
+        remote_commit_pages: u32,
+        wal_path: &Path,
+    ) -> bool {
+        if !self.config.persist_position {
+            return false;
+        }
+        let Some(pos) = read_persisted_position(&wal_pos_path_for(&self.db_path)) else {
+            return false;
+        };
+        if !self.mutants.ignore_pos_validation {
+            if pos.version != WAL_POS_VERSION
+                || pos.prefix != self.prefix.trim_matches('/')
+                || pos.txid != remote_txid
+                || pos.commit_pages != remote_commit_pages
+            {
+                return false;
+            }
+            let Some(cur_stamp) = file_stamp(&self.db_path) else {
+                return false;
+            };
+            let Some((saved_mtime, saved_len)) = pos.main_mtime_nanos.zip(pos.main_len) else {
+                return false;
+            };
+            if cur_stamp != (saved_mtime, saved_len) {
+                return false;
+            }
+            if pos.change_counter.is_some()
+                && read_main_db_change_counter(&self.db_path) != pos.change_counter
+            {
+                return false;
+            }
+            if pos.cleanly_truncated {
+                if let Some((prev_s1, prev_s2, prev_seq)) = pos.restarted_wal
+                    && let Some((cur_hdr, _)) = read_wal_header_and_len(wal_path)
+                {
+                    let same_restarted = cur_hdr.salt1 == prev_s1
+                        && cur_hdr.salt2 == prev_s2
+                        && cur_hdr.checkpoint_seq == prev_seq;
+                    // In SQLite's `walRestartLog`, `salt1` is shared via `-shm` and bumps
+                    // by exactly +1 across all connections, whereas `checkpoint_seq` is
+                    // connection-local when multiple writer connections take turns restarting.
+                    let next_generation = cur_hdr.salt1 == prev_s1.wrapping_add(1);
+                    if !same_restarted && !next_generation {
+                        return false;
+                    }
+                }
+                // When `restarted_wal` is `None` (post-restore, empty-WAL bootstrap, or empty-WAL
+                // reset), the main DB `(mtime, len, change_counter)` was already verified untouched
+                // above, so any newly created WAL sits strictly on top of that exact main DB
+                // regardless of the writer connection's local `checkpoint_seq`.
+            } else if let Some(ref wh) = pos.wal_header {
+                if !verify_wal_synced_boundary(
+                    wal_path,
+                    wh,
+                    pos.synced_wal_frames,
+                    pos.running_wal_cksum,
+                ) {
+                    return false;
+                }
+            } else if read_wal_header_and_len(wal_path).is_some() {
+                return false;
+            }
+        }
+
+        self.last_wal_header = pos.wal_header;
+        self.synced_wal_frames = pos.synced_wal_frames;
+        self.running_wal_cksum = pos.running_wal_cksum;
+        self.cleanly_truncated = pos.cleanly_truncated;
+        self.restarted_wal = pos.restarted_wal;
+        self.last_main_mtime_and_len = if self.mutants.ignore_pos_validation {
+            file_stamp(&self.db_path)
+        } else {
+            pos.main_mtime_nanos.zip(pos.main_len)
+        };
+        self.last_synced_change_counter = pos.change_counter;
+        self.resumed_from_position_count += 1;
+        if self.last_wal_header.is_some() && !self.cleanly_truncated {
+            self.pin_or_advance_read_mark();
+        }
+        true
+    }
+
     /// Pin (or advance) a SQLite WAL read-mark on our read-only local connection so SQLite's
     /// auto-checkpoint can never wrap/overwrite unsynced WAL frames while allowing concurrent
     /// writers full speed.
@@ -499,115 +848,162 @@ impl WalReplicator {
     /// Perform controlled lossless WAL checkpointing when `synced_wal_frames` reaches
     /// `config.checkpoint_threshold_pages`.
     ///
-    /// Releases our read-mark and invokes `PRAGMA wal_checkpoint(TRUNCATE)`. If SQLite reports
-    /// `busy == 0 && log == self.synced_wal_frames`, every frame in the truncated WAL was already
-    /// durably uploaded to S3 — sets `cleanly_truncated = true` so the next WAL salt streams
-    /// incrementally from frame 0 with ZERO full-DB re-uploads!
-    fn maybe_controlled_checkpoint(&mut self) -> bool {
+    /// Uses two-connection write-locked `PRAGMA wal_checkpoint(PASSIVE)` choreography:
+    /// 1. Acquire `BEGIN IMMEDIATE` on a dedicated write-lock connection *while still holding*
+    ///    our WAL read-mark (blocks concurrent writers without blocking readers).
+    /// 2. Flush any newly committed WAL tail frames that landed before `BEGIN IMMEDIATE` took hold.
+    /// 3. Release our read-mark and run `PRAGMA wal_checkpoint(PASSIVE)` on a second RW connection
+    ///    (`PASSIVE` takes only `WAL_CKPT_LOCK`, not `WAL_WRITE_LOCK`, so it succeeds atomically
+    ///    while `BEGIN IMMEDIATE` holds off all writers!).
+    /// 4. Snapshot the post-checkpoint main DB `(mtime, len)` before releasing `BEGIN IMMEDIATE`.
+    ///
+    /// Returns `Ok((checkpointed, tail_pages_shipped, tail_bytes_uploaded))`.
+    fn maybe_controlled_checkpoint(&mut self) -> Result<(bool, usize, usize), VfsError> {
         let thresh = self.config.checkpoint_threshold_pages;
         if thresh == 0 || self.synced_wal_frames < thresh {
-            return false;
+            return Ok((false, 0, 0));
         }
-        let Some(ref last_hdr) = self.last_wal_header else {
-            return false;
+        let Some(last_hdr) = self.last_wal_header.clone() else {
+            return Ok((false, 0, 0));
         };
         let expected_salt = (last_hdr.salt1, last_hdr.salt2);
         let expected_ckpt_seq = last_hdr.checkpoint_seq;
         // Already cleanly restarted this exact WAL salt — don't loop checkpoints while idle.
         if self.restarted_wal == Some((expected_salt.0, expected_salt.1, expected_ckpt_seq)) {
-            return false;
+            return Ok((false, 0, 0));
         }
-        // If new unsynced frames in the CURRENT salt already arrived in `-wal` during our HTTP PUT,
-        // defer checkpointing until the next tick uploads them so RESTART stays 100% lossless!
-        // Note: after a previous `RESTART`, `-wal` retains its pre-allocated length with old-salt
-        // tail frames, so inspect the 24-byte frame header at `synced_bytes` rather than `wal_len`!
         let wal_path = wal_path_for(&self.db_path);
-        if let Some((cur_hdr, wal_len)) = read_wal_header_and_len(&wal_path) {
-            if cur_hdr.salt1 != expected_salt.0 || cur_hdr.salt2 != expected_salt.1 {
-                return false;
+
+        // Step 1: Acquire `BEGIN IMMEDIATE` on a dedicated connection *before* releasing our
+        // read-mark so no concurrent writer can slip unsynced frames into the checkpoint window!
+        let write_guard = if !self.mutants.skip_checkpoint_write_lock {
+            let Ok(wc) = open_local_sqlite(&self.db_path) else {
+                return Ok((false, 0, 0));
+            };
+            let _ = wc.busy_timeout(std::time::Duration::from_millis(50));
+            if wc.execute_batch("BEGIN IMMEDIATE;").is_err() {
+                // Active writer is holding the write lock right now; defer checkpoint cleanly.
+                return Ok((false, 0, 0));
             }
-            let frame_size = (WAL_FRAME_HEADER_SIZE + cur_hdr.page_size) as u64;
-            let synced_bytes = (WAL_HEADER_SIZE as u64)
-                + (self.synced_wal_frames as u64).saturating_mul(frame_size);
-            if wal_len >= synced_bytes + frame_size
-                && let Ok(mut f) = File::open(&wal_path)
-                && f.seek(SeekFrom::Start(synced_bytes)).is_ok()
+            WriteLockGuard(Some(wc))
+        } else {
+            WriteLockGuard(None)
+        };
+
+        // Step 2: While writers are locked out, check WAL header & ship any committed tail frames
+        // that arrived before `BEGIN IMMEDIATE` acquired the lock!
+        let mut tail_pages_shipped = 0usize;
+        let mut tail_bytes_uploaded = 0usize;
+        if let Some((cur_hdr, _)) = read_wal_header_and_len(&wal_path) {
+            if cur_hdr.salt1 != expected_salt.0 || cur_hdr.salt2 != expected_salt.1 {
+                drop(write_guard);
+                return Ok((false, 0, 0));
+            }
+            if !self.mutants.skip_checkpoint_write_lock
+                && let Some((tail_frames, tail_cksum)) = read_wal_tail_frames(
+                    &wal_path,
+                    &last_hdr,
+                    self.synced_wal_frames,
+                    self.running_wal_cksum,
+                )
+                && !tail_frames.is_empty()
             {
-                let mut fh = [0u8; WAL_FRAME_HEADER_SIZE];
-                if f.read_exact(&mut fh).is_ok() {
-                    let f_salt1 = u32::from_be_bytes([fh[8], fh[9], fh[10], fh[11]]);
-                    let f_salt2 = u32::from_be_bytes([fh[12], fh[13], fh[14], fh[15]]);
-                    if f_salt1 == expected_salt.0 && f_salt2 == expected_salt.1 {
-                        return false;
-                    }
-                }
+                let (tp, tb) =
+                    self.upload_incremental_batch(&last_hdr, &tail_frames, tail_cksum)?;
+                tail_pages_shipped = tp;
+                tail_bytes_uploaded = tb;
+                self.checkpoint_tail_flushes += 1;
             }
         }
+
         let synced_before = self.synced_wal_frames as i64;
+        // Step 3: Release our read-mark while `write_guard` still blocks all writers.
         self.release_read_mark();
 
-        // Check immediately before checkpoint whether an external autocheckpoint rotated or
-        // emptied the WAL during the release_read_mark() window.
         let pre_ckpt_salt_ok = match read_wal_header_and_len(&wal_path) {
             Some((h, _)) => h.salt1 == expected_salt.0 && h.salt2 == expected_salt.1,
             None => false,
         };
 
-        // Run a SINGLE atomic `PRAGMA wal_checkpoint(RESTART)` (never a second `TRUNCATE`!) so
-        // no concurrent writer can slip a frame that doesn't touch Page 1 between two pragmas.
-        // `RESTART` returns the exact `mxFrame` (`restart.1`) and `checkpointed` (`restart.2`):
-        // when `restart == (0, synced_before, synced_before)` and salt is unchanged, SQLite
-        // guarantees ZERO unsynced frames were checkpointed and the next write will start at
-        // frame 1 with an incremented `salt1` and `checkpoint_seq`!
-        let ckpt_outcome: Option<(bool, bool)> = open_local_sqlite(&self.db_path).ok().and_then(|conn| {
-            let _ = conn.busy_timeout(std::time::Duration::from_millis(50));
-            let restart: (i64, i64, i64) = conn
-                .query_row("PRAGMA wal_checkpoint(RESTART);", [], |r| {
+        // Step 4: Run `PRAGMA wal_checkpoint(PASSIVE)` on a separate RW connection.
+        // Because `PASSIVE` needs only `WAL_CKPT_LOCK` (not `WAL_WRITE_LOCK`), it backfills
+        // every synced frame atomically while `write_guard` holds `BEGIN IMMEDIATE`.
+        enum CkptResult {
+            Lossless,
+            DeferredBusy,
+            NeedsResetSync,
+        }
+        let ckpt_res = match open_local_sqlite(&self.db_path) {
+            Ok(ckpt_conn) => {
+                let _ = ckpt_conn.busy_timeout(std::time::Duration::from_millis(50));
+                match ckpt_conn.query_row("PRAGMA wal_checkpoint(PASSIVE);", [], |r| {
                     Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
-                })
-                .ok()?;
-            if restart.0 != 0 || restart.1 != restart.2 {
-                return None;
-            }
-            let salt_after_restart_ok = match read_wal_header_and_len(&wal_path) {
-                Some((h, _)) => {
-                    h.salt1 == expected_salt.0
-                        && h.salt2 == expected_salt.1
-                        && h.checkpoint_seq == expected_ckpt_seq
+                }) {
+                    Ok((busy, log, done)) => {
+                        let salt_after_ok = match read_wal_header_and_len(&wal_path) {
+                            Some((h, _)) => {
+                                h.salt1 == expected_salt.0
+                                    && h.salt2 == expected_salt.1
+                                    && h.checkpoint_seq == expected_ckpt_seq
+                            }
+                            None => false,
+                        };
+                        if pre_ckpt_salt_ok
+                            && salt_after_ok
+                            && busy == 0
+                            && synced_before > 0
+                            && log == synced_before
+                            && done == synced_before
+                        {
+                            CkptResult::Lossless
+                        } else if pre_ckpt_salt_ok
+                            && salt_after_ok
+                            && log == synced_before
+                            && (busy != 0 || done < log)
+                        {
+                            // Another reader pinned an older snapshot; WAL is intact on the same
+                            // salt with zero unsynced frames -> defer checkpoint, no full sync!
+                            CkptResult::DeferredBusy
+                        } else {
+                            // Unexpected WAL rotation or unsynced frames checkpointed (e.g. external
+                            // checkpoint or mutant_skip_checkpoint_write_lock) -> safe full sync!
+                            CkptResult::NeedsResetSync
+                        }
+                    }
+                    Err(_) => CkptResult::DeferredBusy,
                 }
-                None => false,
-            };
-            let restart_exact = synced_before > 0
-                && restart.1 == synced_before
-                && restart.2 == synced_before;
-            let lossless = pre_ckpt_salt_ok && salt_after_restart_ok && restart_exact;
-            Some((true, lossless))
-        });
+            }
+            Err(_) => CkptResult::DeferredBusy,
+        };
 
-        match ckpt_outcome {
-            Some((true, lossless)) => {
+        match ckpt_res {
+            CkptResult::Lossless => {
                 self.checkpoint_count += 1;
-                if lossless {
-                    // Keep `last_wal_header` / `synced_wal_frames` for the restarted salt so
-                    // idle ticks see `same_salt` + `noop` instead of re-shipping old frames;
-                    // the next write will increment `salt1` and hit Fast Path B cleanly!
-                    self.cleanly_truncated = true;
-                    self.restarted_wal = Some((expected_salt.0, expected_salt.1, expected_ckpt_seq));
-                    self.last_main_mtime_and_len = file_stamp(&self.db_path);
-                } else {
-                    self.last_wal_header = None;
-                    self.synced_wal_frames = 0;
-                    self.running_wal_cksum = (0, 0);
-                    self.cleanly_truncated = false;
-                    self.restarted_wal = None;
-                    self.last_main_mtime_and_len = None;
-                }
-                true
+                // Record post-checkpoint main DB stamp *before* dropping `write_guard` so no
+                // concurrent writer can mutate the DB or restart the WAL in between!
+                self.cleanly_truncated = true;
+                self.restarted_wal = Some((expected_salt.0, expected_salt.1, expected_ckpt_seq));
+                self.last_main_mtime_and_len = file_stamp(&self.db_path);
+                self.last_synced_change_counter = read_main_db_change_counter(&self.db_path);
+                self.save_position();
+                drop(write_guard);
+                Ok((true, tail_pages_shipped, tail_bytes_uploaded))
             }
-            _ => {
-                // Another writer/reader was active; re-pin read-mark and keep streaming incrementally!
+            CkptResult::NeedsResetSync => {
+                self.checkpoint_count += 1;
+                self.last_wal_header = None;
+                self.synced_wal_frames = 0;
+                self.running_wal_cksum = (0, 0);
+                self.cleanly_truncated = false;
+                self.restarted_wal = None;
+                self.last_main_mtime_and_len = None;
+                drop(write_guard);
+                Ok((true, tail_pages_shipped, tail_bytes_uploaded))
+            }
+            CkptResult::DeferredBusy => {
+                drop(write_guard);
                 self.pin_or_advance_read_mark();
-                false
+                Ok((false, tail_pages_shipped, tail_bytes_uploaded))
             }
         }
     }
@@ -672,6 +1068,13 @@ impl WalReplicator {
                         self.running_wal_cksum = ambig.next_running_wal_cksum;
                         self.last_main_mtime_and_len = ambig.next_main_stamp;
                         self.last_synced_change_counter = ambig.next_cc;
+                        let wal_empty_now = std::fs::metadata(&wal_path)
+                            .map(|m| m.len() == 0)
+                            .unwrap_or(true);
+                        self.cleanly_truncated = ambig.next_cleanly_truncated
+                            && wal_empty_now
+                            && file_stamp(&self.db_path) == ambig.next_main_stamp;
+                        self.restarted_wal = None;
                         self.txids_since_compact += 1;
                         if ambig.is_full_sync {
                             self.full_sync_count += 1;
@@ -679,6 +1082,7 @@ impl WalReplicator {
                         if self.last_wal_header.is_some() {
                             self.pin_or_advance_read_mark();
                         }
+                        self.save_position();
                     } else {
                         return Err(VfsError::Fenced);
                     }
@@ -716,6 +1120,7 @@ impl WalReplicator {
                     }
                     self.current_txid = txid;
                     self.last_commit_pages = commit_pages;
+                    self.try_hydrate_from_persisted_position(txid, commit_pages, &wal_path);
                 }
                 Ok(None) | Err(VfsError::S3(S3Error::NotFound(_))) => {}
                 Err(VfsError::S3(S3Error::Status {
@@ -740,7 +1145,7 @@ impl WalReplicator {
         }
 
         // Fast 32-byte header + file length probe (O(1) — zero full-WAL allocation!).
-        if let Some((hdr, wal_len)) = read_wal_header_and_len(&wal_path) {
+        if let Some((mut hdr, wal_len)) = read_wal_header_and_len(&wal_path) {
             let same_salt = self
                 .last_wal_header
                 .as_ref()
@@ -753,7 +1158,7 @@ impl WalReplicator {
                 let synced_bytes = (WAL_HEADER_SIZE as u64)
                     + (self.synced_wal_frames as u64).saturating_mul(frame_size);
                 if wal_len < synced_bytes + frame_size {
-                    let checkpointed = self.maybe_controlled_checkpoint();
+                    let (checkpointed, tail_pages, tail_bytes) = self.maybe_controlled_checkpoint()?;
                     if checkpointed && !self.cleanly_truncated {
                         return self.upload_full_frame_inner(
                             self.current_txid + 1,
@@ -764,11 +1169,11 @@ impl WalReplicator {
                     }
                     return Ok(WalSyncReport {
                         prefix: self.prefix.clone(),
-                        mode: "noop".into(),
+                        mode: if tail_pages > 0 { "incremental_wal" } else { "noop" }.into(),
                         txid: self.current_txid,
-                        pages_shipped: 0,
+                        pages_shipped: tail_pages,
                         commit_pages: self.last_commit_pages,
-                        bytes_uploaded: 0,
+                        bytes_uploaded: tail_bytes,
                         wal_frames_synced: self.synced_wal_frames,
                         checkpointed,
                         compacted: false,
@@ -780,7 +1185,7 @@ impl WalReplicator {
                     read_wal_tail_frames(&wal_path, &hdr, self.synced_wal_frames, self.running_wal_cksum)
                 {
                     if new_frames.is_empty() {
-                        let checkpointed = self.maybe_controlled_checkpoint();
+                        let (checkpointed, tail_pages, tail_bytes) = self.maybe_controlled_checkpoint()?;
                         if checkpointed && !self.cleanly_truncated {
                             return self.upload_full_frame_inner(
                                 self.current_txid + 1,
@@ -791,11 +1196,11 @@ impl WalReplicator {
                         }
                         return Ok(WalSyncReport {
                             prefix: self.prefix.clone(),
-                            mode: "noop".into(),
+                            mode: if tail_pages > 0 { "incremental_wal" } else { "noop" }.into(),
                             txid: self.current_txid,
-                            pages_shipped: 0,
+                            pages_shipped: tail_pages,
                             commit_pages: self.last_commit_pages,
-                            bytes_uploaded: 0,
+                            bytes_uploaded: tail_bytes,
                             wal_frames_synced: self.synced_wal_frames,
                             checkpointed,
                             compacted: false,
@@ -803,13 +1208,23 @@ impl WalReplicator {
                     }
                     return self.ship_incremental_frames(&hdr, &new_frames, new_cksum);
                 }
+
+                // `read_wal_tail_frames` returned `None`: a concurrent writer rotated the WAL
+                // header between our initial 32-byte probe and tail read. Refresh `hdr` so a
+                // clean post-checkpoint `salt1 -> salt1 + 1` restart still hits Fast Path B!
+                if let Some((fresh_hdr, _)) = read_wal_header_and_len(&wal_path) {
+                    hdr = fresh_hdr;
+                }
             }
 
             // Fast path B: First write into a brand-new WAL right after a mathematically
-            // verified clean bootstrap or `PRAGMA wal_checkpoint(RESTART)` where the main DB
-            // file has NOT changed -> stream incrementally from frame 0 with ZERO full-DB re-upload!
+            // verified clean bootstrap, post-restore seed, or write-locked `PASSIVE` checkpoint
+            // where the main DB file has NOT changed -> stream incrementally from frame 0 with
+            // ZERO full-DB re-upload!
+            // Note: SQLite's `walRestartLog` bumps `salt1` by exactly +1 in shared `-shm` across
+            // all connections, whereas `checkpoint_seq` is connection-local across multi-writer pools.
             let ckpt_seq_ok = match self.restarted_wal {
-                Some((_, _, prev_seq)) => hdr.checkpoint_seq == prev_seq.wrapping_add(1),
+                Some((prev_salt1, _, _)) => hdr.salt1 == prev_salt1.wrapping_add(1),
                 None => true,
             };
             if self.cleanly_truncated
@@ -878,12 +1293,12 @@ impl WalReplicator {
         self.upload_full_frame(next_txid, None, "wal_reset_sync")
     }
 
-    fn ship_incremental_frames(
+    fn upload_incremental_batch(
         &mut self,
         hdr: &WalHeader,
         new_frames: &[WalFrame],
         new_cksum: (u32, u32),
-    ) -> Result<WalSyncReport, VfsError> {
+    ) -> Result<(usize, usize), VfsError> {
         let mut dirty: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
         let mut commit_pages = self.last_commit_pages;
         let mut latest_cc = self.last_synced_change_counter;
@@ -926,6 +1341,7 @@ impl WalReplicator {
                     next_running_wal_cksum: new_cksum,
                     next_main_stamp: pre_upload_stamp,
                     next_cc: latest_cc,
+                    next_cleanly_truncated: false,
                     is_full_sync: false,
                 });
             }
@@ -939,11 +1355,23 @@ impl WalReplicator {
         self.last_main_mtime_and_len = pre_upload_stamp;
         self.last_synced_change_counter = latest_cc;
         self.txids_since_compact += 1;
+        self.save_position();
+        Ok((entries.len(), bytes_uploaded))
+    }
+
+    fn ship_incremental_frames(
+        &mut self,
+        hdr: &WalHeader,
+        new_frames: &[WalFrame],
+        new_cksum: (u32, u32),
+    ) -> Result<WalSyncReport, VfsError> {
+        let (pages_shipped, bytes_uploaded) =
+            self.upload_incremental_batch(hdr, new_frames, new_cksum)?;
 
         // Advance read-mark to newly synced position, then run controlled checkpoint & compaction.
-        let checkpointed = self.maybe_controlled_checkpoint();
+        let (checkpointed, tail_pages, tail_bytes) = self.maybe_controlled_checkpoint()?;
         if checkpointed && !self.cleanly_truncated {
-            // Concurrent writes slipped into the TRUNCATE checkpoint after our incremental upload;
+            // Concurrent writes slipped into the checkpoint (e.g. external bypass or mutant);
             // immediately upload the checkpointed state so even a single final-drain `sync_once()`
             // call can never exit with unsynced committed frames.
             return self.upload_full_frame(self.current_txid + 1, None, "wal_reset_sync");
@@ -956,10 +1384,10 @@ impl WalReplicator {
         Ok(WalSyncReport {
             prefix: self.prefix.clone(),
             mode: "incremental_wal".into(),
-            txid: next_txid,
-            pages_shipped: entries.len(),
-            commit_pages,
-            bytes_uploaded,
+            txid: self.current_txid,
+            pages_shipped: pages_shipped + tail_pages,
+            commit_pages: self.last_commit_pages,
+            bytes_uploaded: bytes_uploaded + tail_bytes,
             wal_frames_synced: self.synced_wal_frames,
             checkpointed,
             compacted,
@@ -1013,6 +1441,7 @@ impl WalReplicator {
             if self.last_wal_header.is_some() {
                 self.pin_or_advance_read_mark();
             }
+            self.save_position();
             return Ok(WalSyncReport {
                 prefix: self.prefix.clone(),
                 mode: mode.into(),
@@ -1158,6 +1587,7 @@ impl WalReplicator {
                         next_running_wal_cksum: active_wal.map(|(_, _, c)| *c).unwrap_or((0, 0)),
                         next_main_stamp: pre_upload_stamp,
                         next_cc: latest_cc,
+                        next_cleanly_truncated: active_wal.is_none(),
                         is_full_sync: true,
                     });
                 }
@@ -1387,6 +1817,7 @@ impl WalReplicator {
                         next_running_wal_cksum: active_wal.map(|(_, _, c)| *c).unwrap_or((0, 0)),
                         next_main_stamp: pre_upload_stamp,
                         next_cc: latest_cc,
+                        next_cleanly_truncated: active_wal.is_none(),
                         is_full_sync: true,
                     });
                 }
@@ -1421,13 +1852,21 @@ impl WalReplicator {
         self.running_wal_cksum = active_wal.map(|(_, _, c)| *c).unwrap_or((0, 0));
         self.last_main_mtime_and_len = pre_upload_stamp;
         self.last_synced_change_counter = latest_cc;
+        let wal_empty_after_upload = std::fs::metadata(wal_path_for(&self.db_path))
+            .map(|m| m.len() == 0)
+            .unwrap_or(true);
+        self.cleanly_truncated = self.last_wal_header.is_none()
+            && wal_empty_after_upload
+            && file_stamp(&self.db_path) == pre_upload_stamp;
+        self.restarted_wal = None;
         self.full_sync_count += 1;
         self.txids_since_compact += 1;
+        self.save_position();
 
-        let checkpointed = if allow_post_checkpoint {
-            self.maybe_controlled_checkpoint()
+        let (checkpointed, tail_pages, tail_bytes) = if allow_post_checkpoint {
+            self.maybe_controlled_checkpoint()?
         } else {
-            false
+            (false, 0, 0)
         };
         if checkpointed && !self.cleanly_truncated {
             return self.upload_full_frame_inner(
@@ -1445,10 +1884,10 @@ impl WalReplicator {
         Ok(WalSyncReport {
             prefix: self.prefix.clone(),
             mode: mode.into(),
-            txid: target_txid,
-            pages_shipped,
-            commit_pages,
-            bytes_uploaded,
+            txid: self.current_txid,
+            pages_shipped: pages_shipped + tail_pages,
+            commit_pages: self.last_commit_pages,
+            bytes_uploaded: bytes_uploaded + tail_bytes,
             wal_frames_synced: self.synced_wal_frames,
             checkpointed,
             compacted,
@@ -1821,6 +2260,14 @@ impl WalReplicatorPool {
                     );
                 }
                 Ok(rep) => {
+                    if self.config.replicator.persist_position {
+                        let _ = prepare_restored_db_for_incremental_sync(
+                            &target.path,
+                            &prefix,
+                            rep.txid,
+                            rep.commit_pages,
+                        );
+                    }
                     restored.push((prefix, rep.txid, rep.bytes_written));
                 }
                 Err(VfsError::S3(S3Error::Status {
@@ -3261,6 +3708,458 @@ mod tests {
         assert_eq!(cnt, 60);
 
         drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persisted_position_resumes_incrementally_across_restart_with_zero_full_sync() {
+        let dir = std::env::temp_dir().join(format!("lb-pos-resume-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("app.sqlite3");
+        let restored = dir.join("restored.sqlite3");
+
+        let conn = open_local_sqlite(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT NOT NULL);",
+        )
+        .unwrap();
+        let pad = "P".repeat(1500);
+        conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        for i in 1..=120 {
+            conn.execute(
+                "INSERT INTO items VALUES (?1, ?2)",
+                rusqlite::params![i, format!("row-{i}-{pad}")],
+            )
+            .unwrap();
+        }
+        conn.execute_batch("COMMIT;").unwrap();
+
+        let store: Arc<dyn BlockingObjectStore> = Arc::new(MemStore::default());
+        let cfg = WalReplicatorConfig {
+            checkpoint_threshold_pages: 500,
+            ..Default::default()
+        };
+        let mut rep1 = WalReplicator::with_config(
+            Arc::clone(&store),
+            &db_path,
+            "pos-resume",
+            None,
+            cfg.clone(),
+        );
+        let r1 = rep1.sync_once().unwrap();
+        assert_eq!(r1.mode, "bootstrap");
+        assert_eq!(r1.txid, 1);
+        assert!(wal_pos_path_for(&db_path).exists());
+
+        conn.execute("INSERT INTO items VALUES (121, 'before-restart')", [])
+            .unwrap();
+        let r2 = rep1.sync_once().unwrap();
+        assert_eq!(r2.mode, "incremental_wal");
+        assert_eq!(r2.txid, 2);
+
+        // Simulate Kamal rolling deploy / replicator restart while app keeps writing!
+        drop(rep1);
+        conn.execute("INSERT INTO items VALUES (122, 'during-restart-1')", [])
+            .unwrap();
+        conn.execute("INSERT INTO items VALUES (123, 'during-restart-2')", [])
+            .unwrap();
+
+        let mut rep2 =
+            WalReplicator::with_config(Arc::clone(&store), &db_path, "pos-resume", None, cfg);
+        let r3 = rep2.sync_once().unwrap();
+        assert_eq!(r3.mode, "incremental_wal");
+        assert_eq!(r3.txid, 3);
+        assert_eq!(rep2.resumed_from_position_count(), 1);
+        assert_eq!(
+            rep2.full_sync_count(),
+            0,
+            "restart must resume incrementally with zero full-DB re-upload"
+        );
+        assert!(
+            r3.bytes_uploaded < r1.bytes_uploaded / 10,
+            "expected small delta upload ({}), got close to full bootstrap ({})",
+            r3.bytes_uploaded,
+            r1.bytes_uploaded
+        );
+
+        // Idle tick after restart should be noop.
+        let r4 = rep2.sync_once().unwrap();
+        assert_eq!(r4.mode, "noop");
+        assert_eq!(r4.bytes_uploaded, 0);
+
+        pull_sqlite_file_with_store_opts(Arc::clone(&store), "pos-resume", &restored, None, None)
+            .unwrap();
+        let verify = open_local_sqlite(&restored).unwrap();
+        let cnt: i64 = verify
+            .query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cnt, 123);
+        let v123: String = verify
+            .query_row("SELECT body FROM items WHERE id = 123", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v123, "during-restart-2");
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persisted_position_rejects_stale_tampered_or_symlink_state_losslessly() {
+        let dir = std::env::temp_dir().join(format!("lb-pos-stale-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("app.sqlite3");
+        let restored = dir.join("restored.sqlite3");
+
+        let conn = open_local_sqlite(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT NOT NULL);",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO t VALUES (1, 'one')", []).unwrap();
+
+        let store: Arc<dyn BlockingObjectStore> = Arc::new(MemStore::default());
+        let mut rep1 = WalReplicator::new(Arc::clone(&store), &db_path, "pos-stale", None);
+        assert_eq!(rep1.sync_once().unwrap().txid, 1);
+        drop(rep1);
+
+        // Case A: Write while replicator is down AND run an external TRUNCATE checkpoint!
+        // Main DB mtime/change_counter + WAL state both change -> pos MUST be rejected so row 2
+        // is NOT lost!
+        conn.execute("INSERT INTO t VALUES (2, 'checkpointed-offline')", [])
+            .unwrap();
+        let _: (i64, i64, i64) = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+
+        let mut rep2 = WalReplicator::new(Arc::clone(&store), &db_path, "pos-stale", None);
+        let r2 = rep2.sync_once().unwrap();
+        assert_eq!(r2.mode, "wal_reset_sync");
+        assert_eq!(rep2.resumed_from_position_count(), 0);
+        assert_eq!(rep2.full_sync_count(), 1);
+        drop(rep2);
+
+        // Case B: Corrupt/truncated pos JSON -> safely ignored, falls back losslessly.
+        std::fs::write(wal_pos_path_for(&db_path), b"{not valid json").unwrap();
+        conn.execute("INSERT INTO t VALUES (3, 'after-corrupt-pos')", [])
+            .unwrap();
+        let mut rep3 = WalReplicator::new(Arc::clone(&store), &db_path, "pos-stale", None);
+        let r3 = rep3.sync_once().unwrap();
+        assert_eq!(r3.mode, "wal_reset_sync");
+        assert_eq!(rep3.resumed_from_position_count(), 0);
+        drop(rep3);
+
+        // Case C: Symlink pos file -> ignored on Unix for symlink safety.
+        #[cfg(unix)]
+        {
+            let pos_path = wal_pos_path_for(&db_path);
+            let target = dir.join("fake-pos.json");
+            std::fs::copy(&pos_path, &target).unwrap();
+            std::fs::remove_file(&pos_path).unwrap();
+            std::os::unix::fs::symlink(&target, &pos_path).unwrap();
+            conn.execute("INSERT INTO t VALUES (4, 'after-symlink-pos')", [])
+                .unwrap();
+            let mut rep4 = WalReplicator::new(Arc::clone(&store), &db_path, "pos-stale", None);
+            let r4 = rep4.sync_once().unwrap();
+            assert_eq!(r4.mode, "wal_reset_sync");
+            assert_eq!(rep4.resumed_from_position_count(), 0);
+            drop(rep4);
+        }
+
+        pull_sqlite_file_with_store_opts(Arc::clone(&store), "pos-stale", &restored, None, None)
+            .unwrap();
+        let verify = open_local_sqlite(&restored).unwrap();
+        let rows: Vec<(i64, String)> = verify
+            .prepare("SELECT id, v FROM t ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(
+            rows.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            if cfg!(unix) { vec![1, 2, 3, 4] } else { vec![1, 2, 3] }
+        );
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn post_restore_seeded_db_streams_only_delta_on_first_writes() {
+        let dir = std::env::temp_dir().join(format!("lb-restore-seed-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_db = dir.join("src.sqlite3");
+        let restored_db = dir.join("restored_app.sqlite3");
+        let verify_db = dir.join("verify.sqlite3");
+
+        let conn = open_local_sqlite(&src_db).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL);",
+        )
+        .unwrap();
+        let pad = "N".repeat(1200);
+        for i in 1..=80 {
+            conn.execute(
+                "INSERT INTO notes VALUES (?1, ?2)",
+                rusqlite::params![i, format!("n-{i}-{pad}")],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let store: Arc<dyn BlockingObjectStore> = Arc::new(MemStore::default());
+        let mut src_rep = WalReplicator::new(Arc::clone(&store), &src_db, "dr-app", None);
+        assert_eq!(src_rep.sync_once().unwrap().txid, 1);
+        drop(src_rep);
+
+        // Simulate DR host boot via WalReplicatorPool::restore_missing_explicit_dbs()
+        let pool_cfg = ReplicatePoolConfig {
+            dbs: vec![ReplicateDbTarget {
+                path: restored_db.clone(),
+                prefix: "dr-app".into(),
+                tenant_key_id: None,
+            }],
+            auto_restore: true,
+            replicator: WalReplicatorConfig::default(),
+            ..Default::default()
+        };
+        let mut pool = WalReplicatorPool::new(Arc::clone(&store), None, pool_cfg);
+        let restored = pool.restore_missing_explicit_dbs().unwrap();
+        assert_eq!(restored.len(), 1);
+        assert!(wal_pos_path_for(&restored_db).exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(wal_pos_path_for(&restored_db))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "WAL position bookmark must be mode 0600");
+        }
+
+        // App opens restored DB (already in WAL mode!), executes PRAGMA journal_mode=WAL, and writes 2 rows.
+        let app_conn = open_local_sqlite(&restored_db).unwrap();
+        let _: String = app_conn
+            .query_row("PRAGMA journal_mode = WAL;", [], |r| r.get(0))
+            .unwrap();
+        app_conn
+            .execute("INSERT INTO notes VALUES (81, 'post-dr-1')", [])
+            .unwrap();
+        app_conn
+            .execute("INSERT INTO notes VALUES (82, 'post-dr-2')", [])
+            .unwrap();
+
+        let mut dr_rep = WalReplicator::new(Arc::clone(&store), &restored_db, "dr-app", None);
+        let rep = dr_rep.sync_once().unwrap();
+        assert_eq!(rep.mode, "incremental_wal");
+        assert_eq!(rep.txid, 2);
+        assert_eq!(dr_rep.resumed_from_position_count(), 1);
+        assert_eq!(
+            dr_rep.full_sync_count(),
+            0,
+            "first writes after restore must ship only WAL delta (0 full-DB re-upload)"
+        );
+
+        pull_sqlite_file_with_store_opts(Arc::clone(&store), "dr-app", &verify_db, None, None)
+            .unwrap();
+        let vconn = open_local_sqlite(&verify_db).unwrap();
+        let cnt: i64 = vconn
+            .query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cnt, 82);
+
+        drop(app_conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn begin_immediate_checkpoint_is_lossless_under_continuous_concurrent_writers() {
+        use std::sync::atomic::AtomicBool;
+
+        let dir = std::env::temp_dir().join(format!("lb-ckpt-conc-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("concurrent.sqlite3");
+        let restored = dir.join("restored.sqlite3");
+
+        {
+            let init = open_local_sqlite(&db_path).unwrap();
+            init.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA wal_autocheckpoint = 0;
+                 CREATE TABLE log (id INTEGER PRIMARY KEY AUTOINCREMENT, worker INTEGER NOT NULL, seq INTEGER NOT NULL, body TEXT NOT NULL);",
+            )
+            .unwrap();
+        }
+
+        let store: Arc<dyn BlockingObjectStore> = Arc::new(MemStore::default());
+        let cfg = WalReplicatorConfig {
+            checkpoint_threshold_pages: 8,
+            compact_every_txids: 0,
+            ..Default::default()
+        };
+        let mut rep =
+            WalReplicator::with_config(Arc::clone(&store), &db_path, "conc-ckpt", None, cfg);
+        assert_eq!(rep.sync_once().unwrap().mode, "bootstrap");
+        assert_eq!(rep.full_sync_count(), 1);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let committed_total = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for w in 0..4usize {
+            let p = db_path.clone();
+            let stop = Arc::clone(&stop);
+            let committed = Arc::clone(&committed_total);
+            handles.push(std::thread::spawn(move || {
+                let conn = open_local_sqlite(&p).unwrap();
+                let _ = conn.busy_timeout(std::time::Duration::from_millis(250));
+                let _ = conn.execute_batch("PRAGMA wal_autocheckpoint = 0;");
+                let pad = "C".repeat(1200);
+                let mut seq = 0i64;
+                while !stop.load(Ordering::Relaxed) {
+                    seq += 1;
+                    if conn
+                        .execute(
+                            "INSERT INTO log (worker, seq, body) VALUES (?1, ?2, ?3)",
+                            rusqlite::params![w as i64, seq, format!("w{w}-s{seq}-{pad}")],
+                        )
+                        .is_ok()
+                    {
+                        committed.fetch_add(1, Ordering::Relaxed);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }));
+        }
+
+        // Drive continuous replicator sync + checkpoints while 4 threads hammer writes.
+        for _ in 0..45 {
+            let _ = rep.sync_once().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        for h in handles {
+            h.join().unwrap();
+        }
+        // Final drain pass (RPO = 0).
+        let _ = rep.sync_once().unwrap();
+        let _ = rep.sync_once().unwrap();
+
+        assert!(
+            rep.checkpoint_count() >= 2,
+            "expected multiple controlled checkpoints under write load, got {}",
+            rep.checkpoint_count()
+        );
+        assert_eq!(
+            rep.full_sync_count(),
+            1,
+            "BEGIN IMMEDIATE + PASSIVE checkpointing must keep full_sync_count == 1 (bootstrap only) even under 4 concurrent writers!"
+        );
+
+        let expected = committed_total.load(Ordering::Relaxed) as i64;
+        assert!(expected >= 40, "expected >= 40 concurrent commits, got {expected}");
+
+        pull_sqlite_file_with_store_opts(Arc::clone(&store), "conc-ckpt", &restored, None, None)
+            .unwrap();
+        let vconn = open_local_sqlite(&restored).unwrap();
+        let actual: i64 = vconn
+            .query_row("SELECT COUNT(*) FROM log", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(actual, expected, "every committed row must survive S3 replication & checkpoints");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn passive_checkpoint_defers_cleanly_while_external_reader_pins_snapshot() {
+        let dir = std::env::temp_dir().join(format!("lb-ckpt-reader-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("reader.sqlite3");
+        let restored = dir.join("restored.sqlite3");
+
+        let writer = open_local_sqlite(&db_path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA wal_autocheckpoint = 0;
+                 CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT NOT NULL);",
+            )
+            .unwrap();
+        let pad = "R".repeat(1500);
+        for i in 1..=10 {
+            writer
+                .execute(
+                    "INSERT INTO docs VALUES (?1, ?2)",
+                    rusqlite::params![i, format!("init-{i}-{pad}")],
+                )
+                .unwrap();
+        }
+
+        let store: Arc<dyn BlockingObjectStore> = Arc::new(MemStore::default());
+        let cfg = WalReplicatorConfig {
+            checkpoint_threshold_pages: 4,
+            ..Default::default()
+        };
+        let mut rep =
+            WalReplicator::with_config(Arc::clone(&store), &db_path, "reader-pin", None, cfg);
+        assert_eq!(rep.sync_once().unwrap().mode, "bootstrap");
+
+        // External reader pins an older snapshot BEFORE more frames are written!
+        let ext_reader = open_local_sqlite_ro(&db_path).unwrap();
+        ext_reader.execute_batch("BEGIN DEFERRED;").unwrap();
+        let old_cnt: i64 = ext_reader
+            .query_row("SELECT COUNT(*) FROM docs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(old_cnt, 10);
+
+        for i in 11..=30 {
+            writer
+                .execute(
+                    "INSERT INTO docs VALUES (?1, ?2)",
+                    rusqlite::params![i, format!("more-{i}-{pad}")],
+                )
+                .unwrap();
+        }
+
+        // PASSIVE checkpoint cannot backfill past `ext_reader`, so it MUST defer cleanly
+        // (checkpointed == false, full_sync_count still == 1) without triggering a full-DB reset!
+        let r2 = rep.sync_once().unwrap();
+        assert_eq!(r2.mode, "incremental_wal");
+        assert!(!r2.checkpointed);
+        assert_eq!(rep.full_sync_count(), 1);
+
+        // Release external reader -> next tick completes lossless checkpoint!
+        ext_reader.execute_batch("ROLLBACK;").unwrap();
+        drop(ext_reader);
+
+        let r3 = rep.sync_once().unwrap();
+        assert!(r3.checkpointed);
+        assert_eq!(rep.full_sync_count(), 1);
+
+        // Write after lossless checkpoint -> Fast Path B incremental!
+        writer
+            .execute("INSERT INTO docs VALUES (31, 'after-deferred-ckpt')", [])
+            .unwrap();
+        let r4 = rep.sync_once().unwrap();
+        assert_eq!(r4.mode, "incremental_wal");
+        assert_eq!(rep.full_sync_count(), 1);
+
+        pull_sqlite_file_with_store_opts(Arc::clone(&store), "reader-pin", &restored, None, None)
+            .unwrap();
+        let vconn = open_local_sqlite(&restored).unwrap();
+        let cnt: i64 = vconn
+            .query_row("SELECT COUNT(*) FROM docs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cnt, 31);
+
+        drop(writer);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
