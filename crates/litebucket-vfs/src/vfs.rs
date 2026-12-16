@@ -5864,6 +5864,25 @@ fn compact_and_gc_detached(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PushIntegrityCheck {
+    /// Run full `PRAGMA integrity_check;` before uploading (default).
+    #[default]
+    Full,
+    /// Run `PRAGMA quick_check;` before uploading (verifies B-tree structure and pages without
+    /// cross-checking every secondary index — substantially faster on multi-GB databases).
+    Quick,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PushOptions {
+    pub force: bool,
+    pub encryption_key: Option<EncryptionKey>,
+    pub integrity_check: PushIntegrityCheck,
+    /// Override `LITEBUCKET_HOTLIST` (`None` = read `LITEBUCKET_HOTLIST`, defaulting to `true`).
+    pub hotlist: Option<bool>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PushReport {
     pub prefix: String,
@@ -5872,6 +5891,9 @@ pub struct PushReport {
     pub commit_pages: u32,
     pub bytes_uploaded: usize,
     pub txid: u64,
+    /// 1-RTT `.lbp` B-tree spine & root-page boot pack emitted for multi-chunk pushes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_pack_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -5951,6 +5973,98 @@ pub(crate) fn open_local_sqlite_ro(path: &Path) -> Result<Connection, rusqlite::
     }
 }
 
+pub(crate) fn hotlist_enabled_from_env() -> bool {
+    env_non_empty("LITEBUCKET_HOTLIST")
+        .map(|v| is_truthy_flag(&v))
+        .unwrap_or(true)
+}
+
+pub(crate) fn collect_schema_root_pages(conn: &Connection) -> HashSet<u32> {
+    let mut roots = HashSet::new();
+    roots.insert(1);
+    if let Ok(mut stmt) = conn.prepare("SELECT DISTINCT rootpage FROM sqlite_master WHERE rootpage > 0")
+        && let Ok(rows) = stmt.query_map([], |r| r.get::<_, i64>(0))
+    {
+        for pg in rows.flatten() {
+            if pg >= 1 && pg <= u32::MAX as i64 {
+                roots.insert(pg as u32);
+            }
+        }
+    }
+    roots
+}
+
+/// Encode and upload a 1-RTT `.lbp` B-tree spine & schema root-page boot pack, prioritizing
+/// Page 1, `sqlite_master` root pages, and lowest-numbered B-tree interior structural pages.
+/// If incompressible pages push the bundle past [`BOOT_PACK_MAX_COMPRESSED_BYTES`], trims the
+/// candidate list gracefully while retaining Page 1 + highest-priority roots.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_and_upload_boot_pack(
+    store: &dyn BlockingObjectStore,
+    prefix_slash: &str,
+    txid: u64,
+    page_size: u32,
+    commit_pages: u32,
+    priority_pages: BTreeMap<u32, Vec<u8>>,
+    structural_pages: BTreeMap<u32, Vec<u8>>,
+    encryption_key: Option<&EncryptionKey>,
+    force: bool,
+) -> Option<(String, usize, usize)> {
+    if commit_pages <= 1 {
+        return None;
+    }
+    let page1 = priority_pages
+        .get(&1)
+        .or_else(|| structural_pages.get(&1))?
+        .clone();
+    let mut bp_vec: Vec<(u32, Vec<u8>)> = Vec::with_capacity(BOOT_PACK_MAX_PAGES);
+    let mut seen: HashSet<u32> = HashSet::with_capacity(BOOT_PACK_MAX_PAGES);
+    bp_vec.push((1, page1));
+    seen.insert(1);
+    for (pg, bytes) in priority_pages {
+        if bp_vec.len() >= BOOT_PACK_MAX_PAGES {
+            break;
+        }
+        if pg >= 1 && pg <= commit_pages && seen.insert(pg) {
+            bp_vec.push((pg, bytes));
+        }
+    }
+    for (pg, bytes) in structural_pages {
+        if bp_vec.len() >= BOOT_PACK_MAX_PAGES {
+            break;
+        }
+        if pg >= 1 && pg <= commit_pages && seen.insert(pg) {
+            bp_vec.push((pg, bytes));
+        }
+    }
+
+    let mut limit = bp_vec.len();
+    let encoded = loop {
+        match encode_boot_pack(page_size, txid, &bp_vec[..limit], encryption_key) {
+            Ok(Some(bytes)) => break Some((bytes, limit)),
+            Ok(None) if limit > 1 => {
+                limit = (limit / 2).max(1);
+            }
+            _ => break None,
+        }
+    }?;
+
+    let (bp_bytes, page_count) = encoded;
+    let compressed_len = bp_bytes.len();
+    let uniq = &uuid::Uuid::new_v4().simple().to_string()[..12];
+    let bp_key = format!("{prefix_slash}snapshots/boot-{txid:016x}-{uniq}.lbp");
+    let put_res = if force {
+        store.put_object(&bp_key, bp_bytes)
+    } else {
+        store.put_if_none_match(&bp_key, bp_bytes)
+    };
+    if put_res.is_ok() {
+        Some((bp_key, page_count, compressed_len))
+    } else {
+        None
+    }
+}
+
 pub fn push_sqlite_file_with_store_opts(
     client: Arc<dyn BlockingObjectStore>,
     prefix: &str,
@@ -5958,19 +6072,34 @@ pub fn push_sqlite_file_with_store_opts(
     force: bool,
     encryption_key: Option<EncryptionKey>,
 ) -> Result<PushReport, VfsError> {
-    let chunk_pages = env_parse::<u32>("LITEBUCKET_SNAPSHOT_CHUNK_PAGES")
-        .filter(|&n| n >= 4)
-        .unwrap_or(DEFAULT_SNAPSHOT_CHUNK_PAGES);
-    push_sqlite_file_with_store_chunk_pages(
+    push_sqlite_file_with_options(
         client,
         prefix,
         local_path,
-        force,
-        encryption_key,
-        chunk_pages,
+        PushOptions {
+            force,
+            encryption_key,
+            integrity_check: PushIntegrityCheck::Full,
+            hotlist: None,
+        },
     )
 }
 
+/// Import an existing local SQLite database file into S3/R2 as `txid=1` with explicit
+/// [`PushOptions`] (integrity check mode, encryption key, hotlist/boot-pack toggle, and force).
+pub fn push_sqlite_file_with_options(
+    client: Arc<dyn BlockingObjectStore>,
+    prefix: &str,
+    local_path: &Path,
+    opts: PushOptions,
+) -> Result<PushReport, VfsError> {
+    let chunk_pages = env_parse::<u32>("LITEBUCKET_SNAPSHOT_CHUNK_PAGES")
+        .filter(|&n| n >= 4)
+        .unwrap_or(DEFAULT_SNAPSHOT_CHUNK_PAGES);
+    push_sqlite_file_with_store_chunk_pages_opts(client, prefix, local_path, opts, chunk_pages)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn push_sqlite_file_with_store_chunk_pages(
     client: Arc<dyn BlockingObjectStore>,
     prefix: &str,
@@ -5979,6 +6108,30 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages(
     encryption_key: Option<EncryptionKey>,
     chunk_pages: u32,
 ) -> Result<PushReport, VfsError> {
+    push_sqlite_file_with_store_chunk_pages_opts(
+        client,
+        prefix,
+        local_path,
+        PushOptions {
+            force,
+            encryption_key,
+            integrity_check: PushIntegrityCheck::Full,
+            hotlist: None,
+        },
+        chunk_pages,
+    )
+}
+
+pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
+    client: Arc<dyn BlockingObjectStore>,
+    prefix: &str,
+    local_path: &Path,
+    opts: PushOptions,
+    chunk_pages: u32,
+) -> Result<PushReport, VfsError> {
+    let force = opts.force;
+    let encryption_key = opts.encryption_key;
+    let hotlist_enabled = opts.hotlist.unwrap_or_else(hotlist_enabled_from_env);
     let prefix_slash = crate::ops::canonical_prefix_slash(prefix, false)?;
     if !local_path.exists() {
         return Err(VfsError::S3(S3Error::Config(format!(
@@ -5986,11 +6139,14 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages(
             local_path.display()
         ))));
     }
-    // Checkpoint any WAL frames into the main DB file, verify integrity, and HOLD a read
-    // transaction across streaming so concurrent writers/checkpoints cannot mutate pages mid-push!
-    let _read_conn = {
+    // Checkpoint any WAL frames into the main DB file, verify integrity, collect schema root pages
+    // for the 1-RTT boot_pack, and HOLD a read transaction across streaming so concurrent
+    // writers/checkpoints cannot mutate pages mid-push!
+    let (_read_conn, schema_root_pages) = {
         let conn = open_local_sqlite(local_path)?;
         let _ = conn.busy_timeout(Duration::from_millis(250));
+        // Avoid thrashing SQLite's default 2 MB page cache when checking multi-GB databases.
+        let _ = conn.execute_batch("PRAGMA cache_size = -65536; PRAGMA temp_store = MEMORY;");
         let (busy, log_frames, ckpt_frames): (i64, i64, i64) = conn.query_row(
             "PRAGMA wal_checkpoint(TRUNCATE);",
             [],
@@ -6001,17 +6157,39 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages(
                 "refusing to push live SQLite database while WAL checkpoint is busy (busy={busy}, log={log_frames}, checkpointed={ckpt_frames}); stop active writers or pass --force"
             ))));
         }
-        let check: String = conn.query_row("PRAGMA integrity_check;", [], |r| r.get(0))?;
+        let check_pragma = match opts.integrity_check {
+            PushIntegrityCheck::Full => "PRAGMA integrity_check;",
+            PushIntegrityCheck::Quick => "PRAGMA quick_check;",
+        };
+        let t_check = Instant::now();
+        let file_mb = std::fs::metadata(local_path)
+            .map(|m| m.len() as f64 / (1024.0 * 1024.0))
+            .unwrap_or(0.0);
+        if file_mb >= 64.0 {
+            info!(
+                prefix = %prefix,
+                check = check_pragma,
+                size_mb = format_args!("{file_mb:.1}"),
+                "litebucket push: running pre-upload SQLite check"
+            );
+        }
+        let check: String = conn.query_row(check_pragma, [], |r| r.get(0))?;
         if check != "ok" {
             return Err(VfsError::S3(S3Error::Config(format!(
                 "refusing to push corrupt sqlite file ({check})"
             ))));
         }
+        if file_mb >= 64.0 {
+            info!(
+                prefix = %prefix,
+                check = check_pragma,
+                elapsed_s = format_args!("{:.1}", t_check.elapsed().as_secs_f64()),
+                "litebucket push: SQLite check passed"
+            );
+        }
         conn.execute_batch("BEGIN DEFERRED;")?;
-        conn.query_row("SELECT count(*) FROM sqlite_master;", [], |r| {
-            r.get::<_, i64>(0)
-        })?;
-        conn
+        let roots = collect_schema_root_pages(&conn);
+        (conn, roots)
     };
 
     let mut file = std::fs::File::open(local_path)
@@ -6061,10 +6239,11 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages(
     let chunk_pages = chunk_pages.max(4);
 
     // Small DBs (<= 16 MB / 4,096 pages): upload directly as a single `ltx/0000...0001.ltx`.
-    // Large DBs (> 16 MB, e.g. 9 GB!): stream one 16 MB chunk at a time into immutable
-    // `snapshots/c{idx:08x}-0000...0001.ltx` chunks + atomic `LTX_FLAG_CHUNK_COMMIT` txid=1
-    // + `manifest.json` so peak RAM never exceeds ~32 MB and never hits S3's 5 GB PUT cap!
-    let uploaded_len = if commit_pages <= chunk_pages {
+    // Large DBs (> 16 MB, e.g. 16 GB!): stream one 16 MB chunk at a time into immutable
+    // `snapshots/c{idx:08x}-0000...0001.ltx` chunks + 1-RTT `.lbp` boot_pack + atomic
+    // `LTX_FLAG_CHUNK_COMMIT` txid=1 + `manifest.json` so peak RAM stays bounded and never hits
+    // S3's 5 GB PUT cap!
+    let (uploaded_len, boot_pack_key) = if commit_pages <= chunk_pages {
         let mut entries = Vec::with_capacity(commit_pages as usize);
         for pg in 1..=commit_pages {
             let mut page = vec![0u8; page_size];
@@ -6112,7 +6291,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages(
                 Err(e) => return Err(VfsError::S3(e)),
             }
         }
-        len
+        (len, None)
     } else {
         // Check prefix isn't already populated unless `--force` (including compacted DBs whose
         // `ltx/0000...0001.ltx` was already GC'd!).
@@ -6130,8 +6309,20 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages(
         let total_chunks = commit_pages.div_ceil(chunk_pages);
         let mut chunks = Vec::with_capacity(total_chunks as usize);
         let mut total_uploaded = 0usize;
+        let t_upload = Instant::now();
+        let completed_chunks = AtomicUsize::new(0);
+        let completed_bytes = AtomicUsize::new(0);
+        let progress_step = ((total_chunks as usize) / 10).clamp(1, 32);
 
-        let upload_push_chunk = |cidx: u32| -> Result<(SnapshotChunk, usize, Vec<u32>), VfsError> {
+        type PushChunkOutput = (
+            SnapshotChunk,
+            usize,
+            Vec<u32>,
+            Vec<(u32, Vec<u8>)>,
+            Vec<(u32, Vec<u8>)>,
+        );
+
+        let upload_push_chunk = |cidx: u32| -> Result<PushChunkOutput, VfsError> {
             let mut f = std::fs::File::open(local_path)
                 .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
             let start_pg = cidx * chunk_pages + 1;
@@ -6142,6 +6333,8 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages(
                 .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
             let mut entries = Vec::with_capacity(count);
             let mut structural = Vec::new();
+            let mut priority_bp: Vec<(u32, Vec<u8>)> = Vec::new();
+            let mut struct_bp: Vec<(u32, Vec<u8>)> = Vec::new();
             let mut chunk_checksum = 0u64;
             for pg in start_pg..=end_pg {
                 let mut page = vec![0u8; page_size];
@@ -6156,8 +6349,17 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages(
                     }
                 }
                 chunk_checksum ^= page_checksum(pg, &page);
-                if is_sqlite_btree_structural_page(pg, &page, commit_pages) {
-                    structural.push(pg);
+                if hotlist_enabled {
+                    let is_struct = is_sqlite_btree_structural_page(pg, &page, commit_pages);
+                    let is_root = pg == 1 || schema_root_pages.contains(&pg);
+                    if is_struct || is_root {
+                        structural.push(pg);
+                    }
+                    if is_root && priority_bp.len() < BOOT_PACK_MAX_PAGES {
+                        priority_bp.push((pg, page.clone()));
+                    } else if is_struct && struct_bp.len() < BOOT_PACK_MAX_PAGES {
+                        struct_bp.push((pg, page.clone()));
+                    }
                 }
                 entries.push((pg, page));
             }
@@ -6179,6 +6381,20 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages(
                 S3Error::PreconditionFailed(_) => VfsError::Fenced,
                 other => VfsError::S3(other),
             })?;
+            let done = completed_chunks.fetch_add(1, Ordering::Relaxed) + 1;
+            let bytes_done = completed_bytes.fetch_add(sz, Ordering::Relaxed) + sz;
+            if total_chunks >= 4 && (done.is_multiple_of(progress_step) || done == total_chunks as usize) {
+                let elapsed = t_upload.elapsed().as_secs_f64().max(0.001);
+                let mb_done = bytes_done as f64 / (1024.0 * 1024.0);
+                let total_mb = file_len as f64 / (1024.0 * 1024.0);
+                info!(
+                    prefix = %prefix,
+                    chunks = format_args!("{done}/{total_chunks}"),
+                    uploaded_mb = format_args!("{mb_done:.1}/{total_mb:.1}"),
+                    mib_per_s = format_args!("{:.1}", mb_done / elapsed),
+                    "litebucket push: chunk upload progress"
+                );
+            }
             Ok((
                 SnapshotChunk {
                     chunk_idx: cidx,
@@ -6191,14 +6407,30 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages(
                 },
                 sz,
                 structural,
+                priority_bp,
+                struct_bp,
             ))
         };
 
         let mut push_structural_pages: Vec<u32> = Vec::new();
+        let mut priority_bp_map: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+        let mut struct_bp_map: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+        let mut record_bp = |pri: Vec<(u32, Vec<u8>)>, st: Vec<(u32, Vec<u8>)>| {
+            for (pg, bytes) in pri {
+                if priority_bp_map.len() < BOOT_PACK_MAX_PAGES || pg == 1 {
+                    priority_bp_map.insert(pg, bytes);
+                }
+            }
+            for (pg, bytes) in st {
+                if struct_bp_map.len() < BOOT_PACK_MAX_PAGES {
+                    struct_bp_map.insert(pg, bytes);
+                }
+            }
+        };
         if client.supports_parallel_io() && total_chunks > 1 {
             let workers = (total_chunks as usize).min(4);
             let next_c = AtomicUsize::new(0);
-            type ChunkUploadSlot = Mutex<Option<Result<(SnapshotChunk, usize, Vec<u32>), VfsError>>>;
+            type ChunkUploadSlot = Mutex<Option<Result<PushChunkOutput, VfsError>>>;
             let results: Vec<ChunkUploadSlot> =
                 (0..total_chunks).map(|_| Mutex::new(None)).collect();
             std::thread::scope(|scope| {
@@ -6216,26 +6448,59 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages(
                 }
             });
             for slot in results {
-                let (ch, sz, st) = slot.into_inner().expect("push worker result")?;
+                let (ch, sz, st, pri_bp, st_bp) = slot.into_inner().expect("push worker result")?;
                 chunks.push(ch);
                 total_uploaded += sz;
                 push_structural_pages.extend(st);
+                record_bp(pri_bp, st_bp);
             }
         } else {
             for cidx in 0..total_chunks {
-                let (ch, sz, st) = upload_push_chunk(cidx)?;
+                let (ch, sz, st, pri_bp, st_bp) = upload_push_chunk(cidx)?;
                 chunks.push(ch);
                 total_uploaded += sz;
                 push_structural_pages.extend(st);
+                record_bp(pri_bp, st_bp);
             }
         }
         let snapshot_key = chunks.first().map(|c| c.key.clone()).unwrap_or_default();
-        let hot_page_ranges = encode_hot_page_ranges(
-            &push_structural_pages,
-            &[],
-            commit_pages,
-            DEFAULT_HOTLIST_MAX_PAGES,
-        );
+        let hot_page_ranges = if hotlist_enabled {
+            encode_hot_page_ranges(
+                &push_structural_pages,
+                &[],
+                commit_pages,
+                DEFAULT_HOTLIST_MAX_PAGES,
+            )
+        } else {
+            Vec::new()
+        };
+        let boot_pack_key = if hotlist_enabled {
+            if let Some((bp_key, bp_pages, bp_bytes)) = build_and_upload_boot_pack(
+                client.as_ref(),
+                &prefix_slash,
+                1,
+                page_size as u32,
+                commit_pages,
+                priority_bp_map,
+                struct_bp_map,
+                encryption_key.as_ref(),
+                force,
+            ) {
+                total_uploaded += bp_bytes;
+                info!(
+                    prefix = %prefix,
+                    boot_pack_key = %bp_key,
+                    pages = bp_pages,
+                    compressed_bytes = bp_bytes,
+                    "litebucket push: uploaded 1-RTT boot_pack"
+                );
+                Some(bp_key)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let db_checksum = if chunks.iter().all(|c| c.checksum.is_some()) {
             Some(chunks.iter().fold(0u64, |acc, c| acc ^ c.checksum.unwrap_or(0)))
         } else {
@@ -6252,7 +6517,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages(
             inline_chunk_b64: None,
             hot_page_ranges,
             db_checksum,
-            boot_pack_key: None,
+            boot_pack_key: boot_pack_key.clone(),
             parent_prefixes: Vec::new(),
         };
         let manifest_json = serde_json::to_vec(&manifest).unwrap();
@@ -6280,7 +6545,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages(
                 Err(e) => return Err(VfsError::S3(e)),
             }
         }
-        total_uploaded
+        (total_uploaded, boot_pack_key)
     };
 
     Ok(PushReport {
@@ -6290,6 +6555,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages(
         commit_pages,
         bytes_uploaded: uploaded_len,
         txid: 1,
+        boot_pack_key,
     })
 }
 
@@ -19046,5 +19312,174 @@ mod tests {
             .query_row("SELECT body FROM docs WHERE id = 999", [], |r| r.get(0))
             .unwrap();
         assert_eq!(body, "fresh-causal-row");
+    }
+
+    #[test]
+    fn push_chunked_emits_boot_pack_with_schema_roots_and_supports_quick_check_and_hotlist_off() {
+        let dir = std::env::temp_dir().join(format!("lb-push-bp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("multi.sqlite3");
+
+        let expected_roots: Vec<u32> = {
+            let c = open_local_sqlite(&db_path).unwrap();
+            c.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE threads (id INTEGER PRIMARY KEY, title TEXT NOT NULL, updated_at TEXT NOT NULL);
+                 CREATE INDEX idx_threads_updated ON threads(updated_at);
+                 CREATE TABLE messages (id INTEGER PRIMARY KEY, thread_id INTEGER NOT NULL, body TEXT NOT NULL);
+                 CREATE INDEX idx_messages_thread ON messages(thread_id);",
+            )
+            .unwrap();
+            let body = "M".repeat(1500);
+            c.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            for i in 1..=80 {
+                c.execute(
+                    "INSERT INTO threads VALUES (?1, ?2, ?3)",
+                    rusqlite::params![i, format!("thread-{i:03}"), format!("2026-12-15T00:{:02}:00Z", i % 60)],
+                )
+                .unwrap();
+                c.execute(
+                    "INSERT INTO messages VALUES (?1, ?2, ?3)",
+                    rusqlite::params![i, i, body],
+                )
+                .unwrap();
+            }
+            c.execute_batch("COMMIT;").unwrap();
+            let mut roots: Vec<u32> = collect_schema_root_pages(&c).into_iter().collect();
+            roots.sort_unstable();
+            roots
+        };
+        assert!(expected_roots.len() >= 4, "expected page 1 + tables + indexes");
+
+        // 1. Multi-chunk encrypted push with Quick integrity check must emit a valid 1-RTT boot_pack
+        //    containing Page 1 + all sqlite_master root pages!
+        let store = Arc::new(MemStore::default());
+        let key = EncryptionKey::from_bytes([0x5a; 32]);
+        let rep = push_sqlite_file_with_store_chunk_pages_opts(
+            store.clone(),
+            "push-bp",
+            &db_path,
+            PushOptions {
+                force: false,
+                encryption_key: Some(key.clone()),
+                integrity_check: PushIntegrityCheck::Quick,
+                hotlist: Some(true),
+            },
+            8,
+        )
+        .unwrap();
+        let bp_key = rep
+            .boot_pack_key
+            .as_deref()
+            .expect("chunked push must emit 1-RTT boot_pack_key");
+        assert!(bp_key.starts_with("push-bp/snapshots/boot-"));
+        assert!(bp_key.ends_with(".lbp"));
+
+        let manifest_raw = store.get_object("push-bp/manifest.json").unwrap().body;
+        let manifest: SnapshotManifest = serde_json::from_slice(&manifest_raw).unwrap();
+        assert_eq!(manifest.boot_pack_key.as_deref(), Some(bp_key));
+        assert!(!manifest.hot_page_ranges.is_empty());
+        assert!(manifest.chunks.len() >= 4);
+
+        let bp_raw = store.get_object(bp_key).unwrap().body;
+        let bp_pages = decode_boot_pack(&bp_raw, manifest.page_size, 1, Some(&key), true).unwrap();
+        let bp_pgnos: HashSet<u32> = bp_pages.iter().map(|(pg, _)| *pg).collect();
+        for root in &expected_roots {
+            assert!(
+                bp_pgnos.contains(root),
+                "boot_pack must include schema rootpage {root}, got {bp_pgnos:?}"
+            );
+        }
+
+        // Cold boot brand-new reader -> hydrates Page 1 + roots directly from Wave 2 boot_pack!
+        let mut r_opts = S3VfsOptions::new("push-bp");
+        r_opts.encryption_key = Some(key.clone());
+        r_opts.warmup_mode = WarmupMode::Auto;
+        let reader = S3SqliteDb::open_with_store(store.clone(), r_opts).unwrap();
+        assert!(
+            reader.stats().hotlist_pages_warmed >= expected_roots.len() as u64,
+            "cold boot must warm boot_pack pages, got {}",
+            reader.stats().hotlist_pages_warmed
+        );
+        let cnt: i64 = reader
+            .conn()
+            .query_row("SELECT COUNT(*) FROM threads", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cnt, 80);
+
+        // 2. hotlist = Some(false) must suppress both boot_pack_key and hot_page_ranges.
+        let rep_no_hl = push_sqlite_file_with_store_chunk_pages_opts(
+            store.clone(),
+            "push-no-hl",
+            &db_path,
+            PushOptions {
+                force: false,
+                encryption_key: None,
+                integrity_check: PushIntegrityCheck::Quick,
+                hotlist: Some(false),
+            },
+            8,
+        )
+        .unwrap();
+        assert!(rep_no_hl.boot_pack_key.is_none());
+        let m2_raw = store.get_object("push-no-hl/manifest.json").unwrap().body;
+        let m2: SnapshotManifest = serde_json::from_slice(&m2_raw).unwrap();
+        assert!(m2.boot_pack_key.is_none());
+        assert!(m2.hot_page_ranges.is_empty());
+
+        // 3. Corrupt file must still be rejected even with PushIntegrityCheck::Quick.
+        let bad_path = dir.join("corrupt.sqlite3");
+        std::fs::write(&bad_path, b"not a valid sqlite database file").unwrap();
+        assert!(
+            push_sqlite_file_with_store_chunk_pages_opts(
+                store.clone(),
+                "push-bad",
+                &bad_path,
+                PushOptions {
+                    force: false,
+                    encryption_key: None,
+                    integrity_check: PushIntegrityCheck::Quick,
+                    hotlist: Some(true),
+                },
+                8,
+            )
+            .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_and_upload_boot_pack_trims_incompressible_pages_instead_of_dropping() {
+        let store = Arc::new(MemStore::default());
+        // Generate 128 pseudo-random incompressible 4 KiB pages (~512 KiB > 256 KiB compressed cap).
+        let mut priority = BTreeMap::new();
+        for pg in 1..=(BOOT_PACK_MAX_PAGES as u32) {
+            let mut buf = vec![0u8; 4096];
+            let mut state: u64 = (pg as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xdead_beef;
+            for chunk in buf.as_chunks_mut::<8>().0 {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                chunk.copy_from_slice(&state.to_le_bytes());
+            }
+            priority.insert(pg, buf);
+        }
+        let (bp_key, count, compressed_bytes) = build_and_upload_boot_pack(
+            store.as_ref(),
+            "trim-bp/",
+            1,
+            4096,
+            200,
+            priority,
+            BTreeMap::new(),
+            None,
+            false,
+        )
+        .expect("incompressible pages must trim down instead of dropping boot_pack");
+        assert!((1..BOOT_PACK_MAX_PAGES).contains(&count));
+        assert!(compressed_bytes <= crate::ltx::BOOT_PACK_MAX_COMPRESSED_BYTES + 12);
+        let raw = store.get_object(&bp_key).unwrap().body;
+        let decoded = decode_boot_pack(&raw, 4096, 1, None, false).unwrap();
+        assert_eq!(decoded.len(), count);
+        assert_eq!(decoded[0].0, 1, "Page 1 must always remain first after trimming");
     }
 }
