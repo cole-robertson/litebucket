@@ -41,3 +41,34 @@ const rep = startReplicator({
 // Graceful SIGTERM drain (RPO = 0)
 rep.stop();
 ```
+
+## Multi-Replica Write-Forwarding Middleware (Express / Node `http` & Hono / Fetch)
+
+Serve reads locally from the in-process S3-FIFO L1 cache (~1 µs) on every replica, automatically forward `POST`/`PUT`/`PATCH`/`DELETE` requests to the active lease holder, stamp HMAC-signed `_lb_txid` read-your-writes cookies, and fail over with zero 502s if the primary crashes:
+
+```js
+import http from 'node:http';
+import { openDatabase } from 'litebucket';
+import { createWriteForwardingMiddleware } from 'litebucket/middleware';
+
+const db = openDatabase('myapp/primary');
+const forward = createWriteForwardingMiddleware({
+  prefix: 'myapp/primary',
+  advertiseAddr: process.env.LITEBUCKET_ADVERTISE_ADDR,
+  secret: process.env.LITEBUCKET_FORWARD_SECRET,
+});
+
+http.createServer((req, res) => {
+  forward(req, res, () => {
+    // Runs on the primary for writes, and locally on any replica for reads
+    if (req.method === 'POST') {
+      db.prepare('INSERT INTO items (name) VALUES (?)').run('hello');
+      res.end('ok');
+    } else {
+      res.end(JSON.stringify(db.prepare('SELECT * FROM items').all()));
+    }
+  });
+}).listen(3000);
+```
+
+For Hono, Cloudflare Workers-style Fetch handlers, or Fastify Web Fetch routers, use `createFetchWriteForwarding({ prefix, ... })`.

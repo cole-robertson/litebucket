@@ -6691,6 +6691,146 @@ pub fn pull_sqlite_file_with_store_opts(
     })
 }
 
+/// Result of a zero-disk streaming deep verification (`litebucket verify --deep` / `--sample-pages`).
+#[derive(Debug, Clone, Serialize)]
+pub struct DeepVerifyReport {
+    pub ok: bool,
+    pub prefix: String,
+    pub mode: String, // "deep_full" or "deep_sampled"
+    pub txid: u64,
+    pub verified_ltx_max_txid: u64,
+    pub page_size: u32,
+    pub commit_pages: u32,
+    pub pages_verified: u32,
+    pub bytes_verified: u64,
+    pub db_checksum: Option<String>,
+    pub manifest_checksum_matched: Option<bool>,
+    pub sqlite_header_ok: bool,
+    pub elapsed_ms: u64,
+}
+
+/// Zero-disk streaming verification of a LiteBucket prefix directly against S3/R2:
+/// - Verifies manifest + every chunk & LTX CRC-64 chain (`verify_ltx_chain()`).
+/// - Streams and decrypts either every page (`sample_pages == None` / `Some(0)`) or evenly spaced
+///   sampled pages (`Some(n)`, always including page 1 and the last page) with zero local disk I/O.
+/// - Verifies SQLite Page 1 header magic (`SQLite format 3\0`) and rolling `db_checksum` against
+///   `manifest.json` on full scans.
+pub fn verify_prefix_streaming_with_store(
+    store: Arc<dyn BlockingObjectStore>,
+    prefix: &str,
+    sample_pages: Option<u32>,
+    encryption_key: Option<EncryptionKey>,
+) -> Result<DeepVerifyReport, VfsError> {
+    let started = Instant::now();
+    let mut opts = S3VfsOptions::new(prefix);
+    opts.encryption_key = encryption_key;
+    opts.warmup_mode = WarmupMode::Off;
+    opts.disk_cache_bytes = 0;
+    opts.readahead_pages = 64;
+    let db = S3SqliteDb::open_with_store(store, opts)?;
+
+    let verified_ltx_max_txid = db.verify_ltx_chain()?;
+
+    let mut g = db.state.inner.lock();
+    let txid = g.current_txid;
+    let commit_pages = g.commit_pages;
+    let page_size = g.page_size as u32;
+    let expected_manifest_cs = g.last_manifest_db_checksum;
+
+    if txid == 0 || commit_pages == 0 {
+        return Ok(DeepVerifyReport {
+            ok: false,
+            prefix: prefix.trim_matches('/').to_string(),
+            mode: "deep_full".to_string(),
+            txid,
+            verified_ltx_max_txid,
+            page_size,
+            commit_pages,
+            pages_verified: 0,
+            bytes_verified: 0,
+            db_checksum: None,
+            manifest_checksum_matched: None,
+            sqlite_header_ok: false,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        });
+    }
+
+    let sample_n = sample_pages.unwrap_or(0);
+    let is_sampled = sample_n > 0 && sample_n < commit_pages;
+    let mut targets: Vec<u32> = if !is_sampled {
+        (1..=commit_pages).collect()
+    } else {
+        let mut set = std::collections::BTreeSet::new();
+        set.insert(1);
+        set.insert(commit_pages);
+        let step = (commit_pages as f64 / sample_n as f64).max(1.0);
+        for i in 0..sample_n {
+            let pg = ((i as f64 * step).floor() as u32 + 1).clamp(1, commit_pages);
+            set.insert(pg);
+        }
+        set.into_iter().collect()
+    };
+    targets.sort_unstable();
+
+    let mut bytes_verified = 0u64;
+    let mut acc_checksum = 0u64;
+    let mut sqlite_header_ok = false;
+
+    for &pgno in &targets {
+        let page = g.read_page(pgno)?;
+        if page.len() != page_size as usize {
+            return Err(VfsError::Ltx(LtxError::BadPageSize {
+                pgno,
+                len: page.len(),
+                page_size,
+            }));
+        }
+        if pgno == 1 {
+            sqlite_header_ok = page.len() >= 16 && &page[0..16] == b"SQLite format 3\0";
+        }
+        acc_checksum ^= page_checksum(pgno, &page);
+        bytes_verified += page.len() as u64;
+    }
+
+    let manifest_checksum_matched = if !is_sampled {
+        if let Some((snap_txid, expected_cs)) = expected_manifest_cs
+            && snap_txid == txid
+        {
+            if acc_checksum != expected_cs {
+                return Err(VfsError::Ltx(LtxError::PayloadChecksum {
+                    expected: expected_cs,
+                    actual: acc_checksum,
+                }));
+            }
+            Some(true)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok(DeepVerifyReport {
+        ok: sqlite_header_ok && txid > 0 && commit_pages > 0,
+        prefix: prefix.trim_matches('/').to_string(),
+        mode: if is_sampled { "deep_sampled" } else { "deep_full" }.to_string(),
+        txid,
+        verified_ltx_max_txid: verified_ltx_max_txid.max(txid),
+        page_size,
+        commit_pages,
+        pages_verified: targets.len() as u32,
+        bytes_verified,
+        db_checksum: if !is_sampled {
+            Some(format!("{acc_checksum:016x}"))
+        } else {
+            None
+        },
+        manifest_checksum_matched,
+        sqlite_header_ok,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
 /// Shared handle registered with our custom SQLite VFS.
 #[derive(Clone)]
 struct S3DbState {
@@ -12276,7 +12416,7 @@ unsafe fn find_os_parent_vfs() -> *mut ffi::sqlite3_vfs {
     let candidates: &[&[u8]] = &[];
 
     for name in candidates {
-        let found = unsafe { ffi::sqlite3_vfs_find(name.as_ptr() as *const c_char) };
+        let found = unsafe { ffi::sqlite3_vfs_find(name.as_ptr().cast::<c_char>()) };
         if !found.is_null() {
             return found;
         }
@@ -13340,7 +13480,7 @@ unsafe extern "C" fn vfs_full_pathname(
         return ffi::SQLITE_CANTOPEN;
     }
     unsafe {
-        ptr::copy_nonoverlapping(name.as_ptr() as *const c_char, z_out, name.len());
+        ptr::copy_nonoverlapping(name.as_ptr().cast::<c_char>(), z_out, name.len());
     }
     ffi::SQLITE_OK
 }
@@ -13354,7 +13494,7 @@ unsafe extern "C" fn vfs_randomness(
         return 0;
     }
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let slice = unsafe { std::slice::from_raw_parts_mut(z_out as *mut u8, n_byte as usize) };
+        let slice = unsafe { std::slice::from_raw_parts_mut(z_out.cast::<u8>(), n_byte as usize) };
         use aes_gcm::aead::rand_core::RngCore;
         aes_gcm::aead::OsRng.fill_bytes(slice);
         n_byte

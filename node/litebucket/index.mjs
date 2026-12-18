@@ -46,6 +46,11 @@ export function libraryPath(explicitPath) {
 
   const tag = detectPlatformTag();
   try {
+    candidates.push(require.resolve(`@litebucket/node-${tag}`));
+  } catch {
+    // Optional platform package not installed.
+  }
+  try {
     candidates.push(require.resolve(`@litebucket/node-${tag}/litebucket.${tag}.node`));
   } catch {
     // Optional platform package not installed.

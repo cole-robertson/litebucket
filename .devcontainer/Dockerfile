@@ -11,6 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     jq \
     libsqlite3-dev \
     pkg-config \
+    python3 \
     ruby-full \
     sqlite3 \
     xz-utils \

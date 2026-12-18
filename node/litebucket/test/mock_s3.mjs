@@ -162,5 +162,7 @@ server.listen(0, '127.0.0.1', () => {
 });
 
 process.on('SIGTERM', () => {
+  server.closeAllConnections?.();
   server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 200).unref();
 });

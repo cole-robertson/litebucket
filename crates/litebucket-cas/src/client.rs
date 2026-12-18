@@ -8,6 +8,10 @@ use reqwest::header::{AUTHORIZATION, ETAG, IF_MATCH, IF_NONE_MATCH, RANGE};
 use serde::Serialize;
 use thiserror::Error;
 
+use crate::credentials::{
+    CredentialProvider, DYNAMIC_IAM_ACCESS_KEY_SENTINEL, DynamicCredentialSource,
+    detect_dynamic_source_from_lookup, is_expired_token_error,
+};
 use crate::sigv4::{sign_request, uri_encode};
 
 #[derive(Clone)]
@@ -340,6 +344,24 @@ impl S3Config {
             laravel_cloud_disk = Some(disk);
         }
 
+        // Dynamic AWS IAM credentials (ECS Task Roles, EKS IRSA Web Identity, EC2 IMDSv2).
+        if resolved_creds.is_none() {
+            let region_hint = Self::first_non_empty_from(
+                &get,
+                &["LITEBUCKET_REGION", "AWS_REGION", "AWS_DEFAULT_REGION"],
+            )
+            .map(|(_, v)| v)
+            .unwrap_or_else(|| "us-east-1".to_string());
+            if let Some(dyn_src) = detect_dynamic_source_from_lookup(&get, &region_hint)? {
+                let encoded = serde_json::to_string(&dyn_src)?;
+                resolved_creds = Some((
+                    CredNamespace::Aws,
+                    DYNAMIC_IAM_ACCESS_KEY_SENTINEL.to_string(),
+                    encoded,
+                ));
+            }
+        }
+
         let (cred_ns, access_key, secret_key) = resolved_creds
             .or_else(|| {
                 allow_dev_defaults.then(|| {
@@ -638,6 +660,11 @@ impl S3Config {
                 )));
             }
         }
+        if self.access_key == DYNAMIC_IAM_ACCESS_KEY_SENTINEL {
+            let dyn_src: DynamicCredentialSource = serde_json::from_str(&self.secret_key)
+                .map_err(|e| S3Error::Config(format!("invalid dynamic IAM descriptor: {e}")))?;
+            dyn_src.validate()?;
+        }
         if let Some(ref tok) = self.session_token
             && tok.chars().any(|c| matches!(c, '\r' | '\n' | '\0'))
         {
@@ -909,12 +936,6 @@ impl S3Config {
         self.full_url(&path, &[])
     }
 
-    fn append_session_header(&self, extra: &mut Vec<(String, String)>) {
-        if let Some(ref tok) = self.session_token {
-            extra.push(("x-amz-security-token".to_string(), tok.clone()));
-        }
-    }
-
     fn status_error(
         &self,
         status: u16,
@@ -1130,10 +1151,21 @@ pub struct S3Client {
     config: S3Config,
     http: reqwest::Client,
     metrics: Arc<S3Metrics>,
+    creds: CredentialProvider,
 }
 
 impl S3Client {
     pub fn new(config: S3Config) -> Result<Self, S3Error> {
+        config.validate()?;
+        let creds = CredentialProvider::from_s3_config(&config)?;
+        Self::with_credential_provider(config, creds)
+    }
+
+    /// Construct an async [`S3Client`] backed by an explicit [`CredentialProvider`].
+    pub fn with_credential_provider(
+        config: S3Config,
+        creds: CredentialProvider,
+    ) -> Result<Self, S3Error> {
         config.validate()?;
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -1150,6 +1182,7 @@ impl S3Client {
             config,
             http,
             metrics: Arc::new(S3Metrics::default()),
+            creds,
         })
     }
 
@@ -1161,25 +1194,37 @@ impl S3Client {
         &self.metrics
     }
 
+    pub fn credential_provider(&self) -> &CredentialProvider {
+        &self.creds
+    }
+
     pub async fn ensure_bucket(&self) -> Result<(), S3Error> {
-        for attempt in 0..=self.config.max_retries {
+        let mut attempt = 0;
+        let mut token_refreshed = false;
+        loop {
             match self.ensure_bucket_once().await {
                 Ok(()) => return Ok(()),
+                Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) && !token_refreshed => {
+                    token_refreshed = true;
+                    let _ = self.creds.force_refresh_async().await?;
+                    continue;
+                }
                 Err(e) if e.is_retryable() && attempt < self.config.max_retries => {
                     self.metrics.retries.fetch_add(1, Ordering::Relaxed);
                     tokio::time::sleep(retry_backoff(attempt)).await;
+                    attempt += 1;
                 }
                 Err(e) => return Err(e),
             }
         }
-        unreachable!()
     }
 
     async fn ensure_bucket_once(&self) -> Result<(), S3Error> {
+        let creds = self.creds.get_async().await?;
         let path = self.config.bucket_path();
         let host = self.config.host_header()?;
         let mut extra = Vec::new();
-        self.config.append_session_header(&mut extra);
+        creds.append_session_header(&mut extra);
         let url = self.config.full_url(&path, &[])?;
 
         // 1. Check HeadBucket first so non-us-east-1 AWS S3 buckets and least-privilege IAM /
@@ -1192,8 +1237,8 @@ impl S3Client {
             &[],
             &extra,
             &[],
-            &self.config.access_key,
-            &self.config.secret_key,
+            &creds.access_key,
+            &creds.secret_key,
             &self.config.region,
             Utc::now(),
         );
@@ -1203,7 +1248,7 @@ impl S3Client {
             .header("x-amz-date", head_signed.amz_date)
             .header("x-amz-content-sha256", head_signed.content_sha256)
             .header(AUTHORIZATION, head_signed.authorization);
-        if let Some(ref tok) = self.config.session_token {
+        if let Some(ref tok) = creds.session_token {
             head_req = head_req.header("x-amz-security-token", tok);
         }
         let head_resp = head_req.send().await?;
@@ -1264,8 +1309,8 @@ impl S3Client {
             &[],
             &put_extra,
             &create_body,
-            &self.config.access_key,
-            &self.config.secret_key,
+            &creds.access_key,
+            &creds.secret_key,
             &self.config.region,
             Utc::now(),
         );
@@ -1275,7 +1320,7 @@ impl S3Client {
             .header("x-amz-date", signed.amz_date)
             .header("x-amz-content-sha256", signed.content_sha256)
             .header(AUTHORIZATION, signed.authorization);
-        if let Some(ref tok) = self.config.session_token {
+        if let Some(ref tok) = creds.session_token {
             req = req.header("x-amz-security-token", tok);
         }
         if !create_body.is_empty() {
@@ -1297,18 +1342,25 @@ impl S3Client {
     }
 
     pub async fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
-        for attempt in 0..=self.config.max_retries {
+        let mut attempt = 0;
+        let mut token_refreshed = false;
+        loop {
             match self.get_object_once(key, None).await {
                 Ok(Some(d)) => return Ok(d),
                 Ok(None) => return Err(S3Error::NotFound(key.to_string())),
+                Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) && !token_refreshed => {
+                    token_refreshed = true;
+                    let _ = self.creds.force_refresh_async().await?;
+                    continue;
+                }
                 Err(e) if e.is_retryable() && attempt < self.config.max_retries => {
                     self.metrics.retries.fetch_add(1, Ordering::Relaxed);
                     tokio::time::sleep(retry_backoff(attempt)).await;
+                    attempt += 1;
                 }
                 Err(e) => return Err(e),
             }
         }
-        unreachable!()
     }
 
     /// Conditional GET with `If-None-Match: <etag>`. Returns `Ok(None)` on HTTP `304 Not Modified`
@@ -1319,17 +1371,24 @@ impl S3Client {
         etag: &str,
     ) -> Result<Option<ObjectData>, S3Error> {
         let cond = if etag.trim().is_empty() { None } else { Some(etag.trim()) };
-        for attempt in 0..=self.config.max_retries {
+        let mut attempt = 0;
+        let mut token_refreshed = false;
+        loop {
             match self.get_object_once(key, cond).await {
                 Ok(d) => return Ok(d),
+                Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) && !token_refreshed => {
+                    token_refreshed = true;
+                    let _ = self.creds.force_refresh_async().await?;
+                    continue;
+                }
                 Err(e) if e.is_retryable() && attempt < self.config.max_retries => {
                     self.metrics.retries.fetch_add(1, Ordering::Relaxed);
                     tokio::time::sleep(retry_backoff(attempt)).await;
+                    attempt += 1;
                 }
                 Err(e) => return Err(e),
             }
         }
-        unreachable!()
     }
 
     async fn get_object_once(
@@ -1337,13 +1396,14 @@ impl S3Client {
         key: &str,
         if_none_match: Option<&str>,
     ) -> Result<Option<ObjectData>, S3Error> {
+        let creds = self.creds.get_async().await?;
         let path = self.config.object_path(key)?;
         let host = self.config.host_header()?;
         let mut extra = Vec::new();
         if let Some(etag) = if_none_match {
             extra.push(("if-none-match".to_string(), etag.to_string()));
         }
-        self.config.append_session_header(&mut extra);
+        creds.append_session_header(&mut extra);
         let signed = sign_request(
             "GET",
             &host,
@@ -1351,8 +1411,8 @@ impl S3Client {
             &[],
             &extra,
             &[],
-            &self.config.access_key,
-            &self.config.secret_key,
+            &creds.access_key,
+            &creds.secret_key,
             &self.config.region,
             Utc::now(),
         );
@@ -1367,7 +1427,7 @@ impl S3Client {
         if let Some(etag) = if_none_match {
             req = req.header(IF_NONE_MATCH, etag);
         }
-        if let Some(ref tok) = self.config.session_token {
+        if let Some(ref tok) = creds.session_token {
             req = req.header("x-amz-security-token", tok);
         }
         let resp = req.send().await?;
@@ -1399,25 +1459,33 @@ impl S3Client {
     }
 
     pub async fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Bytes, S3Error> {
-        for attempt in 0..=self.config.max_retries {
+        let mut attempt = 0;
+        let mut token_refreshed = false;
+        loop {
             match self.get_range_once(key, start, end_inclusive).await {
                 Ok(b) => return Ok(b),
+                Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) && !token_refreshed => {
+                    token_refreshed = true;
+                    let _ = self.creds.force_refresh_async().await?;
+                    continue;
+                }
                 Err(e) if e.is_retryable() && attempt < self.config.max_retries => {
                     self.metrics.retries.fetch_add(1, Ordering::Relaxed);
                     tokio::time::sleep(retry_backoff(attempt)).await;
+                    attempt += 1;
                 }
                 Err(e) => return Err(e),
             }
         }
-        unreachable!()
     }
 
     async fn get_range_once(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Bytes, S3Error> {
+        let creds = self.creds.get_async().await?;
         let path = self.config.object_path(key)?;
         let host = self.config.host_header()?;
         let range_val = format!("bytes={start}-{end_inclusive}");
         let mut extra = vec![("range".to_string(), range_val.clone())];
-        self.config.append_session_header(&mut extra);
+        creds.append_session_header(&mut extra);
         let signed = sign_request(
             "GET",
             &host,
@@ -1425,8 +1493,8 @@ impl S3Client {
             &[],
             &extra,
             &[],
-            &self.config.access_key,
-            &self.config.secret_key,
+            &creds.access_key,
+            &creds.secret_key,
             &self.config.region,
             Utc::now(),
         );
@@ -1439,7 +1507,7 @@ impl S3Client {
             .header("x-amz-date", signed.amz_date)
             .header("x-amz-content-sha256", signed.content_sha256)
             .header(AUTHORIZATION, signed.authorization);
-        if let Some(ref tok) = self.config.session_token {
+        if let Some(ref tok) = creds.session_token {
             req = req.header("x-amz-security-token", tok);
         }
         let resp = req.send().await?;
@@ -1472,22 +1540,35 @@ impl S3Client {
         // transport/5xx errors: retrying a winning write turns it into a false 412 fence!
         // Surface the error immediately so callers can run CRC/lease recovery safely.
         if if_none_match.is_some() || if_match.is_some() {
-            return self.put_once(key, &body, if_none_match, if_match).await;
+            match self.put_once(key, &body, if_none_match, if_match).await {
+                Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) => {
+                    let _ = self.creds.force_refresh_async().await?;
+                    return self.put_once(key, &body, if_none_match, if_match).await;
+                }
+                other => return other,
+            }
         }
-        for attempt in 0..=self.config.max_retries {
+        let mut attempt = 0;
+        let mut token_refreshed = false;
+        loop {
             match self
                 .put_once(key, &body, if_none_match, if_match)
                 .await
             {
                 Ok(etag) => return Ok(etag),
+                Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) && !token_refreshed => {
+                    token_refreshed = true;
+                    let _ = self.creds.force_refresh_async().await?;
+                    continue;
+                }
                 Err(e) if e.is_retryable() && attempt < self.config.max_retries => {
                     self.metrics.retries.fetch_add(1, Ordering::Relaxed);
                     tokio::time::sleep(retry_backoff(attempt)).await;
+                    attempt += 1;
                 }
                 Err(e) => return Err(e),
             }
         }
-        unreachable!()
     }
 
     async fn put_once(
@@ -1497,6 +1578,7 @@ impl S3Client {
         if_none_match: Option<&str>,
         if_match: Option<&str>,
     ) -> Result<String, S3Error> {
+        let creds = self.creds.get_async().await?;
         let path = self.config.object_path(key)?;
         let host = self.config.host_header()?;
         let mut extra = Vec::new();
@@ -1506,7 +1588,7 @@ impl S3Client {
         if let Some(v) = if_match {
             extra.push(("if-match".to_string(), v.to_string()));
         }
-        self.config.append_session_header(&mut extra);
+        creds.append_session_header(&mut extra);
         let signed = sign_request(
             "PUT",
             &host,
@@ -1514,8 +1596,8 @@ impl S3Client {
             &[],
             &extra,
             body,
-            &self.config.access_key,
-            &self.config.secret_key,
+            &creds.access_key,
+            &creds.secret_key,
             &self.config.region,
             Utc::now(),
         );
@@ -1529,7 +1611,7 @@ impl S3Client {
             .header("x-amz-content-sha256", signed.content_sha256)
             .header(AUTHORIZATION, signed.authorization)
             .body(body.to_vec());
-        if let Some(ref tok) = self.config.session_token {
+        if let Some(ref tok) = creds.session_token {
             req = req.header("x-amz-security-token", tok);
         }
         if let Some(v) = if_none_match {
@@ -1587,24 +1669,32 @@ impl S3Client {
     }
 
     pub async fn delete_object(&self, key: &str) -> Result<(), S3Error> {
-        for attempt in 0..=self.config.max_retries {
+        let mut attempt = 0;
+        let mut token_refreshed = false;
+        loop {
             match self.delete_object_once(key).await {
                 Ok(()) => return Ok(()),
+                Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) && !token_refreshed => {
+                    token_refreshed = true;
+                    let _ = self.creds.force_refresh_async().await?;
+                    continue;
+                }
                 Err(e) if e.is_retryable() && attempt < self.config.max_retries => {
                     self.metrics.retries.fetch_add(1, Ordering::Relaxed);
                     tokio::time::sleep(retry_backoff(attempt)).await;
+                    attempt += 1;
                 }
                 Err(e) => return Err(e),
             }
         }
-        unreachable!()
     }
 
     async fn delete_object_once(&self, key: &str) -> Result<(), S3Error> {
+        let creds = self.creds.get_async().await?;
         let path = self.config.object_path(key)?;
         let host = self.config.host_header()?;
         let mut extra = Vec::new();
-        self.config.append_session_header(&mut extra);
+        creds.append_session_header(&mut extra);
         let signed = sign_request(
             "DELETE",
             &host,
@@ -1612,8 +1702,8 @@ impl S3Client {
             &[],
             &extra,
             &[],
-            &self.config.access_key,
-            &self.config.secret_key,
+            &creds.access_key,
+            &creds.secret_key,
             &self.config.region,
             Utc::now(),
         );
@@ -1625,7 +1715,7 @@ impl S3Client {
             .header("x-amz-date", signed.amz_date)
             .header("x-amz-content-sha256", signed.content_sha256)
             .header(AUTHORIZATION, signed.authorization);
-        if let Some(ref tok) = self.config.session_token {
+        if let Some(ref tok) = creds.session_token {
             req = req.header("x-amz-security-token", tok);
         }
         let resp = req.send().await?;
@@ -1668,29 +1758,32 @@ impl S3Client {
                 )));
             }
             let (page, next_token) = {
-                let mut res = None;
                 let sa = if continuation.is_none() {
                     norm_start_after.as_deref()
                 } else {
                     None
                 };
-                for attempt in 0..=self.config.max_retries {
+                let mut attempt = 0;
+                let mut token_refreshed = false;
+                loop {
                     match self
                         .list_prefix_page(&norm_prefix, sa, continuation.as_deref())
                         .await
                     {
-                        Ok(pair) => {
-                            res = Some(pair);
-                            break;
+                        Ok(pair) => break pair,
+                        Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) && !token_refreshed => {
+                            token_refreshed = true;
+                            let _ = self.creds.force_refresh_async().await?;
+                            continue;
                         }
                         Err(e) if e.is_retryable() && attempt < self.config.max_retries => {
                             self.metrics.retries.fetch_add(1, Ordering::Relaxed);
                             tokio::time::sleep(retry_backoff(attempt)).await;
+                            attempt += 1;
                         }
                         Err(e) => return Err(e),
                     }
                 }
-                res.unwrap()
             };
             for obj in page {
                 if !obj.key.starts_with(&norm_prefix) {
@@ -1734,8 +1827,9 @@ impl S3Client {
         if let Some(token) = continuation {
             query.push(("continuation-token".to_string(), token.to_string()));
         }
+        let creds = self.creds.get_async().await?;
         let mut extra = Vec::new();
-        self.config.append_session_header(&mut extra);
+        creds.append_session_header(&mut extra);
         let signed = sign_request(
             "GET",
             &host,
@@ -1743,8 +1837,8 @@ impl S3Client {
             &query,
             &extra,
             &[],
-            &self.config.access_key,
-            &self.config.secret_key,
+            &creds.access_key,
+            &creds.secret_key,
             &self.config.region,
             Utc::now(),
         );
@@ -1755,7 +1849,7 @@ impl S3Client {
             .header("x-amz-date", signed.amz_date)
             .header("x-amz-content-sha256", signed.content_sha256)
             .header(AUTHORIZATION, signed.authorization);
-        if let Some(ref tok) = self.config.session_token {
+        if let Some(ref tok) = creds.session_token {
             req = req.header("x-amz-security-token", tok);
         }
         let resp = req.send().await?;
@@ -1926,18 +2020,27 @@ fn shared_blocking_http_client(
     // Note: `reqwest 0.12`'s `blocking::ClientBuilder` does not expose `http2_keep_alive_*`
     // (added in `reqwest 0.13`), so we configure aggressive TCP keepalive probes alongside
     // `pool_idle_timeout` to detect dead NAT/CDN connections quickly.
-    let client = reqwest::blocking::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .pool_max_idle_per_host(64)
-        .pool_idle_timeout(Duration::from_secs(90))
-        .tcp_nodelay(true)
-        .tcp_keepalive(Some(Duration::from_secs(30)))
-        .tcp_keepalive_interval(Some(Duration::from_secs(10)))
-        .tcp_keepalive_retries(3)
-        .http2_adaptive_window(true)
-        .connect_timeout(Duration::from_millis(connect_timeout_ms))
-        .timeout(Duration::from_millis(request_timeout_ms))
-        .build()?;
+    let build = move || {
+        reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .pool_max_idle_per_host(64)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_nodelay(true)
+            .tcp_keepalive(Some(Duration::from_secs(30)))
+            .tcp_keepalive_interval(Some(Duration::from_secs(10)))
+            .tcp_keepalive_retries(3)
+            .http2_adaptive_window(true)
+            .connect_timeout(Duration::from_millis(connect_timeout_ms))
+            .timeout(Duration::from_millis(request_timeout_ms))
+            .build()
+    };
+    let client = if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::spawn(build)
+            .join()
+            .map_err(|_| S3Error::Config("blocking HTTP client builder thread panicked".into()))??
+    } else {
+        build()?
+    };
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = guard.get(&key) {
         return Ok(existing.clone());
@@ -1954,16 +2057,28 @@ pub struct BlockingS3Client {
     config: S3Config,
     http: reqwest::blocking::Client,
     metrics: Arc<S3Metrics>,
+    creds: CredentialProvider,
 }
 
 impl BlockingS3Client {
     pub fn new(config: S3Config) -> Result<Self, S3Error> {
+        config.validate()?;
+        let creds = CredentialProvider::from_s3_config(&config)?;
+        Self::with_credential_provider(config, creds)
+    }
+
+    /// Construct a blocking [`BlockingS3Client`] backed by an explicit [`CredentialProvider`].
+    pub fn with_credential_provider(
+        config: S3Config,
+        creds: CredentialProvider,
+    ) -> Result<Self, S3Error> {
         config.validate()?;
         let http = shared_blocking_http_client(config.connect_timeout_ms, config.request_timeout_ms)?;
         Ok(Self {
             config,
             http,
             metrics: Arc::new(S3Metrics::default()),
+            creds,
         })
     }
 
@@ -1979,25 +2094,37 @@ impl BlockingS3Client {
         &self.metrics
     }
 
+    pub fn credential_provider(&self) -> &CredentialProvider {
+        &self.creds
+    }
+
     pub fn ensure_bucket(&self) -> Result<(), S3Error> {
-        for attempt in 0..=self.config.max_retries {
+        let mut attempt = 0;
+        let mut token_refreshed = false;
+        loop {
             match self.ensure_bucket_once() {
                 Ok(()) => return Ok(()),
+                Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) && !token_refreshed => {
+                    token_refreshed = true;
+                    let _ = self.creds.force_refresh_blocking()?;
+                    continue;
+                }
                 Err(e) if e.is_retryable() && attempt < self.config.max_retries => {
                     self.metrics.retries.fetch_add(1, Ordering::Relaxed);
                     std::thread::sleep(retry_backoff(attempt));
+                    attempt += 1;
                 }
                 Err(e) => return Err(e),
             }
         }
-        unreachable!()
     }
 
     fn ensure_bucket_once(&self) -> Result<(), S3Error> {
+        let creds = self.creds.get_blocking()?;
         let path = self.config.bucket_path();
         let host = self.config.host_header()?;
         let mut extra = Vec::new();
-        self.config.append_session_header(&mut extra);
+        creds.append_session_header(&mut extra);
         let url = self.config.full_url(&path, &[])?;
 
         // 1. Check HeadBucket first so non-us-east-1 AWS S3 buckets and least-privilege IAM /
@@ -2010,8 +2137,8 @@ impl BlockingS3Client {
             &[],
             &extra,
             &[],
-            &self.config.access_key,
-            &self.config.secret_key,
+            &creds.access_key,
+            &creds.secret_key,
             &self.config.region,
             Utc::now(),
         );
@@ -2021,7 +2148,7 @@ impl BlockingS3Client {
             .header("x-amz-date", head_signed.amz_date)
             .header("x-amz-content-sha256", head_signed.content_sha256)
             .header(AUTHORIZATION, head_signed.authorization);
-        if let Some(ref tok) = self.config.session_token {
+        if let Some(ref tok) = creds.session_token {
             head_req = head_req.header("x-amz-security-token", tok);
         }
         let head_resp = head_req.send()?;
@@ -2081,8 +2208,8 @@ impl BlockingS3Client {
             &[],
             &put_extra,
             &create_body,
-            &self.config.access_key,
-            &self.config.secret_key,
+            &creds.access_key,
+            &creds.secret_key,
             &self.config.region,
             Utc::now(),
         );
@@ -2092,7 +2219,7 @@ impl BlockingS3Client {
             .header("x-amz-date", signed.amz_date)
             .header("x-amz-content-sha256", signed.content_sha256)
             .header(AUTHORIZATION, signed.authorization);
-        if let Some(ref tok) = self.config.session_token {
+        if let Some(ref tok) = creds.session_token {
             req = req.header("x-amz-security-token", tok);
         }
         if !create_body.is_empty() {
@@ -2114,18 +2241,25 @@ impl BlockingS3Client {
     }
 
     pub fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
-        for attempt in 0..=self.config.max_retries {
+        let mut attempt = 0;
+        let mut token_refreshed = false;
+        loop {
             match self.get_object_once(key, None) {
                 Ok(Some(d)) => return Ok(d),
                 Ok(None) => return Err(S3Error::NotFound(key.to_string())),
+                Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) && !token_refreshed => {
+                    token_refreshed = true;
+                    let _ = self.creds.force_refresh_blocking()?;
+                    continue;
+                }
                 Err(e) if e.is_retryable() && attempt < self.config.max_retries => {
                     self.metrics.retries.fetch_add(1, Ordering::Relaxed);
                     std::thread::sleep(retry_backoff(attempt));
+                    attempt += 1;
                 }
                 Err(e) => return Err(e),
             }
         }
-        unreachable!()
     }
 
     /// Conditional GET with `If-None-Match: <etag>`. Returns `Ok(None)` on HTTP `304 Not Modified`
@@ -2136,17 +2270,24 @@ impl BlockingS3Client {
         etag: &str,
     ) -> Result<Option<ObjectData>, S3Error> {
         let cond = if etag.trim().is_empty() { None } else { Some(etag.trim()) };
-        for attempt in 0..=self.config.max_retries {
+        let mut attempt = 0;
+        let mut token_refreshed = false;
+        loop {
             match self.get_object_once(key, cond) {
                 Ok(d) => return Ok(d),
+                Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) && !token_refreshed => {
+                    token_refreshed = true;
+                    let _ = self.creds.force_refresh_blocking()?;
+                    continue;
+                }
                 Err(e) if e.is_retryable() && attempt < self.config.max_retries => {
                     self.metrics.retries.fetch_add(1, Ordering::Relaxed);
                     std::thread::sleep(retry_backoff(attempt));
+                    attempt += 1;
                 }
                 Err(e) => return Err(e),
             }
         }
-        unreachable!()
     }
 
     fn get_object_once(
@@ -2154,13 +2295,14 @@ impl BlockingS3Client {
         key: &str,
         if_none_match: Option<&str>,
     ) -> Result<Option<ObjectData>, S3Error> {
+        let creds = self.creds.get_blocking()?;
         let path = self.config.object_path(key)?;
         let host = self.config.host_header()?;
         let mut extra = Vec::new();
         if let Some(etag) = if_none_match {
             extra.push(("if-none-match".to_string(), etag.to_string()));
         }
-        self.config.append_session_header(&mut extra);
+        creds.append_session_header(&mut extra);
         let signed = sign_request(
             "GET",
             &host,
@@ -2168,8 +2310,8 @@ impl BlockingS3Client {
             &[],
             &extra,
             &[],
-            &self.config.access_key,
-            &self.config.secret_key,
+            &creds.access_key,
+            &creds.secret_key,
             &self.config.region,
             Utc::now(),
         );
@@ -2184,7 +2326,7 @@ impl BlockingS3Client {
         if let Some(etag) = if_none_match {
             req = req.header(IF_NONE_MATCH, etag);
         }
-        if let Some(ref tok) = self.config.session_token {
+        if let Some(ref tok) = creds.session_token {
             req = req.header("x-amz-security-token", tok);
         }
         let resp = req.send()?;
@@ -2216,25 +2358,33 @@ impl BlockingS3Client {
     }
 
     pub fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Bytes, S3Error> {
-        for attempt in 0..=self.config.max_retries {
+        let mut attempt = 0;
+        let mut token_refreshed = false;
+        loop {
             match self.get_range_once(key, start, end_inclusive) {
                 Ok(b) => return Ok(b),
+                Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) && !token_refreshed => {
+                    token_refreshed = true;
+                    let _ = self.creds.force_refresh_blocking()?;
+                    continue;
+                }
                 Err(e) if e.is_retryable() && attempt < self.config.max_retries => {
                     self.metrics.retries.fetch_add(1, Ordering::Relaxed);
                     std::thread::sleep(retry_backoff(attempt));
+                    attempt += 1;
                 }
                 Err(e) => return Err(e),
             }
         }
-        unreachable!()
     }
 
     fn get_range_once(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Bytes, S3Error> {
+        let creds = self.creds.get_blocking()?;
         let path = self.config.object_path(key)?;
         let host = self.config.host_header()?;
         let range_val = format!("bytes={start}-{end_inclusive}");
         let mut extra = vec![("range".to_string(), range_val.clone())];
-        self.config.append_session_header(&mut extra);
+        creds.append_session_header(&mut extra);
         let signed = sign_request(
             "GET",
             &host,
@@ -2242,8 +2392,8 @@ impl BlockingS3Client {
             &[],
             &extra,
             &[],
-            &self.config.access_key,
-            &self.config.secret_key,
+            &creds.access_key,
+            &creds.secret_key,
             &self.config.region,
             Utc::now(),
         );
@@ -2256,7 +2406,7 @@ impl BlockingS3Client {
             .header("x-amz-date", signed.amz_date)
             .header("x-amz-content-sha256", signed.content_sha256)
             .header(AUTHORIZATION, signed.authorization);
-        if let Some(ref tok) = self.config.session_token {
+        if let Some(ref tok) = creds.session_token {
             req = req.header("x-amz-security-token", tok);
         }
         let resp = req.send()?;
@@ -2289,19 +2439,32 @@ impl BlockingS3Client {
         // transport/5xx errors: retrying a winning write turns it into a false 412 fence!
         // Surface the error immediately so callers can run CRC/lease recovery safely.
         if if_none_match.is_some() || if_match.is_some() {
-            return self.put_once(key, &body, if_none_match, if_match);
+            match self.put_once(key, &body, if_none_match, if_match) {
+                Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) => {
+                    let _ = self.creds.force_refresh_blocking()?;
+                    return self.put_once(key, &body, if_none_match, if_match);
+                }
+                other => return other,
+            }
         }
-        for attempt in 0..=self.config.max_retries {
+        let mut attempt = 0;
+        let mut token_refreshed = false;
+        loop {
             match self.put_once(key, &body, if_none_match, if_match) {
                 Ok(etag) => return Ok(etag),
+                Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) && !token_refreshed => {
+                    token_refreshed = true;
+                    let _ = self.creds.force_refresh_blocking()?;
+                    continue;
+                }
                 Err(e) if e.is_retryable() && attempt < self.config.max_retries => {
                     self.metrics.retries.fetch_add(1, Ordering::Relaxed);
                     std::thread::sleep(retry_backoff(attempt));
+                    attempt += 1;
                 }
                 Err(e) => return Err(e),
             }
         }
-        unreachable!()
     }
 
     fn put_once(
@@ -2311,6 +2474,7 @@ impl BlockingS3Client {
         if_none_match: Option<&str>,
         if_match: Option<&str>,
     ) -> Result<String, S3Error> {
+        let creds = self.creds.get_blocking()?;
         let path = self.config.object_path(key)?;
         let host = self.config.host_header()?;
         let mut extra = Vec::new();
@@ -2320,7 +2484,7 @@ impl BlockingS3Client {
         if let Some(v) = if_match {
             extra.push(("if-match".to_string(), v.to_string()));
         }
-        self.config.append_session_header(&mut extra);
+        creds.append_session_header(&mut extra);
         let signed = sign_request(
             "PUT",
             &host,
@@ -2328,8 +2492,8 @@ impl BlockingS3Client {
             &[],
             &extra,
             body,
-            &self.config.access_key,
-            &self.config.secret_key,
+            &creds.access_key,
+            &creds.secret_key,
             &self.config.region,
             Utc::now(),
         );
@@ -2343,7 +2507,7 @@ impl BlockingS3Client {
             .header("x-amz-content-sha256", signed.content_sha256)
             .header(AUTHORIZATION, signed.authorization)
             .body(body.to_vec());
-        if let Some(ref tok) = self.config.session_token {
+        if let Some(ref tok) = creds.session_token {
             req = req.header("x-amz-security-token", tok);
         }
         if let Some(v) = if_none_match {
@@ -2396,20 +2560,28 @@ impl BlockingS3Client {
     /// Native server-side S3/R2 `CopyObject` (`PUT` + `x-amz-copy-source`) — copies objects
     /// inside the bucket with zero client download/upload bandwidth!
     pub fn copy_object(&self, src_key: &str, dst_key: &str) -> Result<String, S3Error> {
-        for attempt in 0..=self.config.max_retries {
+        let mut attempt = 0;
+        let mut token_refreshed = false;
+        loop {
             match self.copy_object_once(src_key, dst_key) {
                 Ok(etag) => return Ok(etag),
+                Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) && !token_refreshed => {
+                    token_refreshed = true;
+                    let _ = self.creds.force_refresh_blocking()?;
+                    continue;
+                }
                 Err(e) if e.is_retryable() && attempt < self.config.max_retries => {
                     self.metrics.retries.fetch_add(1, Ordering::Relaxed);
                     std::thread::sleep(retry_backoff(attempt));
+                    attempt += 1;
                 }
                 Err(e) => return Err(e),
             }
         }
-        unreachable!()
     }
 
     fn copy_object_once(&self, src_key: &str, dst_key: &str) -> Result<String, S3Error> {
+        let creds = self.creds.get_blocking()?;
         let path = self.config.object_path(dst_key)?;
         let clean_src = S3Config::validate_and_normalize_key(src_key)?;
         if clean_src.is_empty() {
@@ -2426,7 +2598,7 @@ impl BlockingS3Client {
         );
         let mut extra: Vec<(String, String)> =
             vec![("x-amz-copy-source".to_string(), encoded_src.clone())];
-        self.config.append_session_header(&mut extra);
+        creds.append_session_header(&mut extra);
         let signed = sign_request(
             "PUT",
             &host,
@@ -2434,8 +2606,8 @@ impl BlockingS3Client {
             &[],
             &extra,
             &[],
-            &self.config.access_key,
-            &self.config.secret_key,
+            &creds.access_key,
+            &creds.secret_key,
             &self.config.region,
             Utc::now(),
         );
@@ -2448,7 +2620,7 @@ impl BlockingS3Client {
             .header("x-amz-content-sha256", signed.content_sha256)
             .header("x-amz-copy-source", &encoded_src)
             .header(AUTHORIZATION, signed.authorization);
-        if let Some(ref tok) = self.config.session_token {
+        if let Some(ref tok) = creds.session_token {
             req = req.header("x-amz-security-token", tok);
         }
         let resp = req.body(Vec::new()).send()?;
@@ -2466,24 +2638,32 @@ impl BlockingS3Client {
     }
 
     pub fn delete_object(&self, key: &str) -> Result<(), S3Error> {
-        for attempt in 0..=self.config.max_retries {
+        let mut attempt = 0;
+        let mut token_refreshed = false;
+        loop {
             match self.delete_object_once(key) {
                 Ok(()) => return Ok(()),
+                Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) && !token_refreshed => {
+                    token_refreshed = true;
+                    let _ = self.creds.force_refresh_blocking()?;
+                    continue;
+                }
                 Err(e) if e.is_retryable() && attempt < self.config.max_retries => {
                     self.metrics.retries.fetch_add(1, Ordering::Relaxed);
                     std::thread::sleep(retry_backoff(attempt));
+                    attempt += 1;
                 }
                 Err(e) => return Err(e),
             }
         }
-        unreachable!()
     }
 
     fn delete_object_once(&self, key: &str) -> Result<(), S3Error> {
+        let creds = self.creds.get_blocking()?;
         let path = self.config.object_path(key)?;
         let host = self.config.host_header()?;
         let mut extra = Vec::new();
-        self.config.append_session_header(&mut extra);
+        creds.append_session_header(&mut extra);
         let signed = sign_request(
             "DELETE",
             &host,
@@ -2491,8 +2671,8 @@ impl BlockingS3Client {
             &[],
             &extra,
             &[],
-            &self.config.access_key,
-            &self.config.secret_key,
+            &creds.access_key,
+            &creds.secret_key,
             &self.config.region,
             Utc::now(),
         );
@@ -2504,7 +2684,7 @@ impl BlockingS3Client {
             .header("x-amz-date", signed.amz_date)
             .header("x-amz-content-sha256", signed.content_sha256)
             .header(AUTHORIZATION, signed.authorization);
-        if let Some(ref tok) = self.config.session_token {
+        if let Some(ref tok) = creds.session_token {
             req = req.header("x-amz-security-token", tok);
         }
         let resp = req.send()?;
@@ -2545,26 +2725,29 @@ impl BlockingS3Client {
                 )));
             }
             let (page, next_token) = {
-                let mut res = None;
                 let sa = if continuation.is_none() {
                     norm_start_after.as_deref()
                 } else {
                     None
                 };
-                for attempt in 0..=self.config.max_retries {
+                let mut attempt = 0;
+                let mut token_refreshed = false;
+                loop {
                     match self.list_prefix_page(&norm_prefix, sa, continuation.as_deref()) {
-                        Ok(pair) => {
-                            res = Some(pair);
-                            break;
+                        Ok(pair) => break pair,
+                        Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) && !token_refreshed => {
+                            token_refreshed = true;
+                            let _ = self.creds.force_refresh_blocking()?;
+                            continue;
                         }
                         Err(e) if e.is_retryable() && attempt < self.config.max_retries => {
                             self.metrics.retries.fetch_add(1, Ordering::Relaxed);
                             std::thread::sleep(retry_backoff(attempt));
+                            attempt += 1;
                         }
                         Err(e) => return Err(e),
                     }
                 }
-                res.unwrap()
             };
             for obj in page {
                 if !obj.key.starts_with(&norm_prefix) {
@@ -2608,8 +2791,9 @@ impl BlockingS3Client {
         if let Some(token) = continuation {
             query.push(("continuation-token".to_string(), token.to_string()));
         }
+        let creds = self.creds.get_blocking()?;
         let mut extra = Vec::new();
-        self.config.append_session_header(&mut extra);
+        creds.append_session_header(&mut extra);
         let signed = sign_request(
             "GET",
             &host,
@@ -2617,8 +2801,8 @@ impl BlockingS3Client {
             &query,
             &extra,
             &[],
-            &self.config.access_key,
-            &self.config.secret_key,
+            &creds.access_key,
+            &creds.secret_key,
             &self.config.region,
             Utc::now(),
         );
@@ -2629,7 +2813,7 @@ impl BlockingS3Client {
             .header("x-amz-date", signed.amz_date)
             .header("x-amz-content-sha256", signed.content_sha256)
             .header(AUTHORIZATION, signed.authorization);
-        if let Some(ref tok) = self.config.session_token {
+        if let Some(ref tok) = creds.session_token {
             req = req.header("x-amz-security-token", tok);
         }
         let resp = req.send()?;
@@ -3849,5 +4033,131 @@ mod tests {
         assert_eq!(normalize_if_match_etag("\"abc\"").unwrap(), "\"abc\"");
         assert_eq!(normalize_if_match_etag("W/\"abc\"").unwrap(), "W/\"abc\"");
         assert_eq!(normalize_if_match_etag("abc123").unwrap(), "\"abc123\"");
+    }
+
+    #[test]
+    fn dynamic_ecs_iam_credentials_recover_from_403_expired_token_on_get_and_cas_put() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicU64;
+
+        // 1. Mock ECS credentials endpoint issuing gen-1 (expired on S3) then gen-2 (valid).
+        let cred_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cred_addr = cred_listener.local_addr().unwrap();
+        let cred_gen = Arc::new(AtomicU64::new(0));
+        let cred_gen_bg = Arc::clone(&cred_gen);
+        std::thread::spawn(move || {
+            for stream in cred_listener.incoming().flatten() {
+                let g = cred_gen_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                std::thread::spawn(move || {
+                    let mut s = stream;
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf);
+                    let exp = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+                    let body = serde_json::json!({
+                        "AccessKeyId": format!("ASIA_ROT_{g}"),
+                        "SecretAccessKey": format!("SECRET_ROT_{g}"),
+                        "Token": format!("TOK_ROT_{g}"),
+                        "Expiration": exp
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                });
+            }
+        });
+
+        // 2. Mock S3 server that rejects TOK_ROT_1 with 403 ExpiredToken and accepts TOK_ROT_2+.
+        let s3_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let s3_addr = s3_listener.local_addr().unwrap();
+        let objects: Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>> =
+            Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let objects_bg = Arc::clone(&objects);
+        std::thread::spawn(move || {
+            for stream in s3_listener.incoming().flatten() {
+                let objs = Arc::clone(&objects_bg);
+                std::thread::spawn(move || {
+                    let mut s = stream;
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = vec![0u8; 16384];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let first = req.lines().next().unwrap_or("");
+                    let parts: Vec<&str> = first.split_whitespace().collect();
+                    let method = parts.first().copied().unwrap_or("");
+                    let path = parts.get(1).copied().unwrap_or("/");
+                    if req.contains("x-amz-security-token: TOK_ROT_1") {
+                        let xml = "<Error><Code>ExpiredToken</Code><Message>The provided token has expired.</Message></Error>";
+                        let resp = format!(
+                            "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}",
+                            xml.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                        return;
+                    }
+                    if method == "PUT" {
+                        let body_start = req.find("\r\n\r\n").map(|i| i + 4).unwrap_or(n);
+                        let payload = buf[body_start..n].to_vec();
+                        objs.lock().unwrap().insert(path.to_string(), payload);
+                        let _ = s.write_all(
+                            b"HTTP/1.1 200 OK\r\nETag: \"e-rot\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    } else if method == "GET" {
+                        if let Some(data) = objs.lock().unwrap().get(path).cloned() {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nETag: \"e-rot\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                data.len()
+                            );
+                            let _ = s.write_all(hdr.as_bytes());
+                            let _ = s.write_all(&data);
+                        } else {
+                            let _ = s.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                    }
+                });
+            }
+        });
+
+        let env = std::collections::HashMap::from([
+            ("LITEBUCKET_BUCKET", "rot-bucket".to_string()),
+            ("AWS_ENDPOINT_URL", format!("http://{s3_addr}")),
+            ("AWS_REGION", "us-east-1".to_string()),
+            ("AWS_USE_PATH_STYLE_ENDPOINT", "true".to_string()),
+            (
+                "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+                format!("http://{cred_addr}/creds"),
+            ),
+        ]);
+        let cfg = S3Config::from_lookup(|k| env.get(k).cloned()).unwrap();
+        let client = BlockingS3Client::new(cfg).unwrap();
+        assert!(client.credential_provider().is_dynamic());
+
+        // First conditional PUT gets TOK_ROT_1 -> S3 returns 403 ExpiredToken ->
+        // client force-refreshes to TOK_ROT_2 and succeeds transparently!
+        let etag = client
+            .put_if_none_match("prod/ltx/0000000000000001.ltx", b"hello-iam".to_vec())
+            .unwrap();
+        assert_eq!(etag, "\"e-rot\"");
+        assert_eq!(client.credential_provider().refresh_count(), 2);
+
+        // Concurrent GETs from 8 threads reuse cached TOK_ROT_2 with 0 extra refreshes!
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let c = client.clone();
+                scope.spawn(move || {
+                    let obj = c.get_object("prod/ltx/0000000000000001.ltx").unwrap();
+                    assert_eq!(obj.body.as_ref(), b"hello-iam");
+                });
+            }
+        });
+        assert_eq!(client.credential_provider().refresh_count(), 2);
     }
 }

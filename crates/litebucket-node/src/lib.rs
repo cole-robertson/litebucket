@@ -36,7 +36,7 @@ where
     let mut cap = 4096usize;
     loop {
         let mut buf = vec![0u8; cap];
-        let n = f(buf.as_mut_ptr() as *mut c_char, cap);
+        let n = f(buf.as_mut_ptr().cast::<c_char>(), cap);
         if n >= 0 {
             let len = (n as usize).min(cap);
             return String::from_utf8(buf[..len].to_vec())
@@ -212,7 +212,7 @@ pub fn replicate_start(config_json: String) -> Result<i64> {
     let handle = unsafe {
         litebucket_ext::litebucket_replicate_start(
             c_cfg.as_ptr(),
-            err_buf.as_mut_ptr() as *mut c_char,
+            err_buf.as_mut_ptr().cast::<c_char>(),
             err_buf.len(),
         )
     };
@@ -238,7 +238,7 @@ pub fn replicate_status(handle_id: i64) -> Result<Option<String>> {
     let rc = unsafe {
         litebucket_ext::litebucket_replicate_status(
             handle_id,
-            probe.as_mut_ptr() as *mut c_char,
+            probe.as_mut_ptr().cast::<c_char>(),
             0,
         )
     };
@@ -258,7 +258,7 @@ pub fn replicate_stop(handle_id: i64) -> Result<Option<String>> {
     let n = unsafe {
         litebucket_ext::litebucket_replicate_stop(
             handle_id,
-            buf.as_mut_ptr() as *mut c_char,
+            buf.as_mut_ptr().cast::<c_char>(),
             buf.len(),
         )
     };
@@ -276,7 +276,7 @@ pub fn replicate_stop(handle_id: i64) -> Result<Option<String>> {
     let n2 = unsafe {
         litebucket_ext::litebucket_replicate_stop(
             handle_id,
-            big.as_mut_ptr() as *mut c_char,
+            big.as_mut_ptr().cast::<c_char>(),
             big.len(),
         )
     };

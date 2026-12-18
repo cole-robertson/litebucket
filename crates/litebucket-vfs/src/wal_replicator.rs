@@ -2163,6 +2163,8 @@ pub struct WalReplicatorPool {
     total_checkpoints: u64,
     total_compactions: u64,
     total_errors: u64,
+    total_bytes_uploaded: u64,
+    last_success_unix_secs: u64,
 }
 
 impl WalReplicatorPool {
@@ -2200,6 +2202,8 @@ impl WalReplicatorPool {
             total_checkpoints: 0,
             total_compactions: 0,
             total_errors: 0,
+            total_bytes_uploaded: 0,
+            last_success_unix_secs: 0,
         })
     }
 
@@ -2434,6 +2438,9 @@ impl WalReplicatorPool {
                     if r.compacted {
                         self.total_compactions += 1;
                     }
+                    self.total_bytes_uploaded =
+                        self.total_bytes_uploaded.saturating_add(r.bytes_uploaded as u64);
+                    self.last_success_unix_secs = Utc::now().timestamp().max(0) as u64;
                 }
                 Err((pfx, VfsError::Fenced)) => {
                     self.fenced_prefixes.insert(pfx.clone());
@@ -2462,6 +2469,112 @@ impl WalReplicatorPool {
             total_compactions: self.total_compactions,
             total_errors: self.total_errors,
         }
+    }
+
+    /// Seconds since the last successful replication pass (`0` if no pass has run yet).
+    pub fn lag_seconds(&self) -> u64 {
+        if self.last_success_unix_secs == 0 {
+            return 0;
+        }
+        let now = Utc::now().timestamp().max(0) as u64;
+        now.saturating_sub(self.last_success_unix_secs)
+    }
+
+    /// True when zero databases are fenced and lag is within `max_lag_secs`.
+    pub fn is_healthy(&self, max_lag_secs: u64) -> bool {
+        self.fenced_prefixes.is_empty() && (max_lag_secs == 0 || self.lag_seconds() <= max_lag_secs)
+    }
+
+    /// Render Prometheus metrics (`text/plain; version=0.0.4`) for Gear 1 WAL replication.
+    pub fn prometheus_metrics(&self) -> String {
+        let mut out = String::with_capacity(2048);
+        let total_full_syncs: u64 = self.replicators.values().map(|r| r.full_sync_count()).sum();
+        let total_resumed: u64 = self
+            .replicators
+            .values()
+            .map(|r| r.resumed_from_position_count())
+            .sum();
+        let total_tail_flushes: u64 = self
+            .replicators
+            .values()
+            .map(|r| r.checkpoint_tail_flushes())
+            .sum();
+        let lag = self.lag_seconds();
+
+        out.push_str("# HELP litebucket_wal_active_databases Number of active SQLite databases tracked by Gear 1 replicator\n");
+        out.push_str("# TYPE litebucket_wal_active_databases gauge\n");
+        out.push_str(&format!(
+            "litebucket_wal_active_databases {}\n",
+            self.replicators.len()
+        ));
+        out.push_str("# HELP litebucket_wal_fenced_databases Number of split-brain fenced (412) databases\n");
+        out.push_str("# TYPE litebucket_wal_fenced_databases gauge\n");
+        out.push_str(&format!(
+            "litebucket_wal_fenced_databases {}\n",
+            self.fenced_prefixes.len()
+        ));
+        out.push_str("# HELP litebucket_wal_syncs_total Total non-noop WAL sync uploads\n");
+        out.push_str("# TYPE litebucket_wal_syncs_total counter\n");
+        out.push_str(&format!("litebucket_wal_syncs_total {}\n", self.total_syncs));
+        out.push_str("# HELP litebucket_wal_checkpoints_total Total controlled WAL checkpoints\n");
+        out.push_str("# TYPE litebucket_wal_checkpoints_total counter\n");
+        out.push_str(&format!(
+            "litebucket_wal_checkpoints_total {}\n",
+            self.total_checkpoints
+        ));
+        out.push_str("# HELP litebucket_wal_compactions_total Total periodic snapshot compactions\n");
+        out.push_str("# TYPE litebucket_wal_compactions_total counter\n");
+        out.push_str(&format!(
+            "litebucket_wal_compactions_total {}\n",
+            self.total_compactions
+        ));
+        out.push_str("# HELP litebucket_wal_errors_total Total replication errors\n");
+        out.push_str("# TYPE litebucket_wal_errors_total counter\n");
+        out.push_str(&format!(
+            "litebucket_wal_errors_total {}\n",
+            self.total_errors
+        ));
+        out.push_str("# HELP litebucket_wal_bytes_uploaded_total Total bytes uploaded to S3/R2\n");
+        out.push_str("# TYPE litebucket_wal_bytes_uploaded_total counter\n");
+        out.push_str(&format!(
+            "litebucket_wal_bytes_uploaded_total {}\n",
+            self.total_bytes_uploaded
+        ));
+        out.push_str("# HELP litebucket_wal_full_syncs_total Total full-DB snapshot syncs across active replicators\n");
+        out.push_str("# TYPE litebucket_wal_full_syncs_total counter\n");
+        out.push_str(&format!(
+            "litebucket_wal_full_syncs_total {total_full_syncs}\n"
+        ));
+        out.push_str("# HELP litebucket_wal_resumed_positions_total Total incremental cold restarts hydrated from persisted WAL position\n");
+        out.push_str("# TYPE litebucket_wal_resumed_positions_total counter\n");
+        out.push_str(&format!(
+            "litebucket_wal_resumed_positions_total {total_resumed}\n"
+        ));
+        out.push_str("# HELP litebucket_wal_checkpoint_tail_flushes_total Total concurrent tail-frame flushes performed under BEGIN IMMEDIATE\n");
+        out.push_str("# TYPE litebucket_wal_checkpoint_tail_flushes_total counter\n");
+        out.push_str(&format!(
+            "litebucket_wal_checkpoint_tail_flushes_total {total_tail_flushes}\n"
+        ));
+        out.push_str("# HELP litebucket_wal_lag_seconds Seconds since last successful sync pass\n");
+        out.push_str("# TYPE litebucket_wal_lag_seconds gauge\n");
+        out.push_str(&format!("litebucket_wal_lag_seconds {lag}\n"));
+        out.push_str("# HELP litebucket_wal_last_sync_unix_seconds Unix timestamp of last successful sync\n");
+        out.push_str("# TYPE litebucket_wal_last_sync_unix_seconds gauge\n");
+        out.push_str(&format!(
+            "litebucket_wal_last_sync_unix_seconds {}\n",
+            self.last_success_unix_secs
+        ));
+
+        out.push_str("# HELP litebucket_wal_prefix_txid Current replicated TXID per prefix\n");
+        out.push_str("# TYPE litebucket_wal_prefix_txid gauge\n");
+        for (pfx, rep) in &self.replicators {
+            let esc = pfx.replace('\\', "\\\\").replace('"', "\\\"");
+            out.push_str(&format!(
+                "litebucket_wal_prefix_txid{{prefix=\"{esc}\"}} {}\n",
+                rep.current_txid()
+            ));
+        }
+        out
     }
 }
 

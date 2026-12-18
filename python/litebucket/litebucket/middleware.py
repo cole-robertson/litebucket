@@ -1,0 +1,372 @@
+"""ASGI Write-Forwarding Middleware for FastAPI, Starlette, Litestar, and any ASGI 3 app."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import json
+import os
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any, Callable
+
+from . import (
+    catch_up_to_txid,
+    effective_txid,
+    invalidate_cached_owner,
+    notify_remote_commit,
+    write_owner_addr,
+    write_owner_addr_or_probe,
+)
+
+MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+HOP_BY_HOP = {
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "trailers",
+    "transfer-encoding",
+    "upgrade",
+    "content-length",
+    "host",
+}
+METADATA_HOSTS = {
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata",
+    "169.254.169.254",
+    "169.254.170.2",
+    "fd00:ec2::254",
+}
+FORWARD_SECRET_ENV_KEYS = (
+    "LITEBUCKET_FORWARD_SECRET",
+    "LITEBUCKET_ENCRYPTION_KEY",
+    "LITEBUCKET_SECRET_ACCESS_KEY",
+    "S3_SECRET_ACCESS_KEY",
+    "LITESTREAM_SECRET_ACCESS_KEY",
+    "FILESYSTEM_SECRET_ACCESS_KEY",
+    "AWS_SECRET_ACCESS_KEY",
+    "SECRET_KEY_BASE",
+)
+COMMIT_NOTIFY_PATH = "/_litebucket/notify"
+
+
+def _resolve_secret(explicit: str | None) -> str:
+    if explicit and explicit.strip():
+        return explicit.strip()
+    for k in FORWARD_SECRET_ENV_KEYS:
+        v = os.environ.get(k, "").strip()
+        if v:
+            return v
+    return ""
+
+
+def _hmac_hex(secret: str, msg: str) -> str:
+    return hmac.new(secret.encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def validate_peer_origin(raw_url: str) -> str | None:
+    try:
+        parsed = urllib.parse.urlparse(raw_url)
+    except Exception:
+        return None
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    if parsed.username or parsed.password:
+        return None
+    host = parsed.hostname.lower()
+    if host in METADATA_HOSTS or host.startswith("::ffff:169.254."):
+        return None
+    port = f":{parsed.port}" if parsed.port else ""
+    origin = f"{parsed.scheme}://{parsed.hostname}{port}"
+    allowed = os.environ.get("LITEBUCKET_ALLOWED_PEERS", "").strip()
+    if allowed:
+        entries = [e.strip().lower() for e in allowed.split(",") if e.strip()]
+        if not any(e == host or e == origin.lower() or host.endswith(f".{e}") for e in entries):
+            return None
+    return origin
+
+
+def _sign_loop_token(secret: str, ts: int) -> str:
+    return f"{ts}.{_hmac_hex(secret, f'lb-fwd:{ts}')}"
+
+
+def _verify_loop_token(secret: str, token: str | None) -> bool:
+    if not secret or not token or "." not in token:
+        return False
+    ts_s, sig = token.split(".", 1)
+    try:
+        ts = int(ts_s)
+    except ValueError:
+        return False
+    if abs(int(time.time()) - ts) > 60:
+        return False
+    return hmac.compare_digest(sig, _hmac_hex(secret, f"lb-fwd:{ts}"))
+
+
+def _verify_notify_sig(secret: str, header: str | None, prefix: str, txid: int) -> bool:
+    if not secret or not header or "." not in header:
+        return False
+    ts_s, sig = header.split(".", 1)
+    try:
+        ts = int(ts_s)
+    except ValueError:
+        return False
+    if abs(int(time.time()) - ts) > 60:
+        return False
+    return hmac.compare_digest(sig, _hmac_hex(secret, f"lb-notify:{prefix}:{txid}:{ts}"))
+
+
+def _sign_ryw_cookie(secret: str, prefix: str, txid: int) -> str:
+    payload = f"{prefix}:{txid}"
+    sig = _hmac_hex(secret, f"lb-ryw:{payload}")[:32]
+    return f"{urllib.parse.quote(payload, safe='')}.{sig}"
+
+
+def _parse_ryw_cookie(secret: str, cookie_header: str | None, expected_prefix: str | None) -> tuple[str, int] | None:
+    if not secret or not cookie_header:
+        return None
+    for part in cookie_header.split(";"):
+        if "=" not in part:
+            continue
+        k, v = part.strip().split("=", 1)
+        if k != "_lb_txid" or "." not in v:
+            continue
+        enc_payload, sig = v.rsplit(".", 1)
+        payload = urllib.parse.unquote(enc_payload)
+        expected_sig = _hmac_hex(secret, f"lb-ryw:{payload}")[:32]
+        if not hmac.compare_digest(sig, expected_sig) or ":" not in payload:
+            continue
+        pfx, txid_s = payload.rsplit(":", 1)
+        if expected_prefix and pfx != expected_prefix:
+            continue
+        try:
+            txid = int(txid_s)
+        except ValueError:
+            continue
+        if txid > 0:
+            return pfx, txid
+    return None
+
+
+def _forward_http_sync(
+    url: str,
+    method: str,
+    headers: dict[str, str],
+    body: bytes,
+    timeout: float,
+) -> tuple[int, list[tuple[bytes, bytes]], bytes]:
+    req = urllib.request.Request(url, data=body if body else None, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = resp.status
+            resp_headers = [
+                (k.lower().encode("latin-1"), v.encode("latin-1"))
+                for k, v in resp.getheaders()
+                if k.lower() not in HOP_BY_HOP
+            ]
+            return status, resp_headers, resp.read()
+    except urllib.error.HTTPError as err:
+        resp_headers = [
+            (k.lower().encode("latin-1"), v.encode("latin-1"))
+            for k, v in err.headers.items()
+            if k.lower() not in HOP_BY_HOP
+        ]
+        return err.code, resp_headers, err.read()
+
+
+class WriteForwardingMiddleware:
+    """ASGI 3 middleware for horizontal multi-replica scaling on FastAPI / Starlette."""
+
+    def __init__(
+        self,
+        app: Any,
+        *,
+        prefix: str | Callable[[dict[str, Any]], str | None] | None = None,
+        forward_secret: str | None = None,
+        ryw_max_wait_ms: int = 500,
+        timeout_secs: float = 15.0,
+        owner_resolver: Callable[[str | None], str | None] | None = None,
+    ) -> None:
+        self.app = app
+        self.prefix = prefix
+        self.secret = _resolve_secret(forward_secret)
+        self.ryw_max_wait_ms = ryw_max_wait_ms
+        self.timeout_secs = timeout_secs
+        self.owner_resolver = owner_resolver
+
+    def _get_prefix(self, scope: dict[str, Any]) -> str | None:
+        if callable(self.prefix):
+            return self.prefix(scope)
+        return self.prefix
+
+    def _resolve_owner(self, prefix: str | None) -> str | None:
+        if self.owner_resolver is not None:
+            return self.owner_resolver(prefix)
+        cached = write_owner_addr(prefix)
+        if cached:
+            return cached
+        if prefix:
+            return write_owner_addr_or_probe(prefix)
+        return None
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        method = str(scope.get("method", "GET")).upper()
+        path = str(scope.get("path", "/"))
+        headers_map = {
+            k.decode("latin-1").lower(): v.decode("latin-1")
+            for k, v in scope.get("headers", [])
+        }
+
+        # 1. Primary -> Standby push invalidation endpoint
+        if method == "POST" and path == COMMIT_NOTIFY_PATH:
+            body = await _read_asgi_body(receive)
+            try:
+                data = json.loads(body.decode("utf-8"))
+                pfx = str(data.get("prefix", ""))
+                txid = int(data.get("txid", 0))
+            except Exception:
+                await _send_plain(send, 400, b"bad request")
+                return
+            if not _verify_notify_sig(self.secret, headers_map.get("x-litebucket-notify-sig"), pfx, txid):
+                await _send_plain(send, 403, b"forbidden")
+                return
+            woken = notify_remote_commit(pfx, txid)
+            await _send_json(send, 200, {"ok": True, "woken": woken})
+            return
+
+        prefix = self._get_prefix(scope)
+
+        # 2. Read-your-writes cookie catch-up on read requests
+        if method not in MUTATING_METHODS:
+            ryw = _parse_ryw_cookie(self.secret, headers_map.get("cookie"), prefix)
+            if ryw is not None:
+                try:
+                    await asyncio.to_thread(catch_up_to_txid, ryw[0], ryw[1], self.ryw_max_wait_ms)
+                except Exception:
+                    pass
+            await self.app(scope, receive, send)
+            return
+
+        # 3. Mutating request: forward to active write-lease owner if not self
+        already_forwarded = _verify_loop_token(self.secret, headers_map.get("x-litebucket-forwarded"))
+        raw_owner = None if already_forwarded else self._resolve_owner(prefix)
+        owner_origin = validate_peer_origin(raw_owner) if raw_owner else None
+        self_origin = (
+            validate_peer_origin(os.environ["LITEBUCKET_ADVERTISE_ADDR"])
+            if os.environ.get("LITEBUCKET_ADVERTISE_ADDR")
+            else None
+        )
+
+        replay_body: bytes | None = None
+        if owner_origin and owner_origin != self_origin:
+            replay_body = await _read_asgi_body(receive)
+            qs = scope.get("query_string", b"").decode("latin-1")
+            target_url = f"{owner_origin}{path}" + (f"?{qs}" if qs else "")
+            fwd_headers = {k: v for k, v in headers_map.items() if k not in HOP_BY_HOP}
+            if self.secret:
+                fwd_headers["x-litebucket-forwarded"] = _sign_loop_token(self.secret, int(time.time()))
+            if self_origin:
+                fwd_headers["x-litebucket-peer"] = self_origin
+
+            try:
+                status, resp_headers, resp_body = await asyncio.to_thread(
+                    _forward_http_sync,
+                    target_url,
+                    method,
+                    fwd_headers,
+                    replay_body,
+                    self.timeout_secs,
+                )
+                if status not in (502, 503):
+                    tx_hdr = next((v.decode("latin-1") for k, v in resp_headers if k == b"x-litebucket-txid"), None)
+                    if tx_hdr and prefix:
+                        try:
+                            committed_tx = int(tx_hdr)
+                            if committed_tx > 0:
+                                await asyncio.to_thread(
+                                    catch_up_to_txid, prefix, committed_tx, self.ryw_max_wait_ms
+                                )
+                                if self.secret:
+                                    cookie = f"_lb_txid={_sign_ryw_cookie(self.secret, prefix, committed_tx)}; Path=/; Max-Age=15; HttpOnly; SameSite=Lax"
+                                    resp_headers.append((b"set-cookie", cookie.encode("latin-1")))
+                        except Exception:
+                            pass
+                    await send({"type": "http.response.start", "status": status, "headers": resp_headers})
+                    await send({"type": "http.response.body", "body": resp_body})
+                    return
+            except Exception:
+                # Primary unreachable -> invalidate cached owner & fail over locally with zero 502!
+                pass
+            if prefix:
+                invalidate_cached_owner(prefix)
+
+        # 4. Execute locally (Primary or failover), stamping `X-LiteBucket-Txid` + `_lb_txid` cookie
+        tx_before = effective_txid(prefix) if prefix else 0
+        body_sent = False
+
+        async def replay_receive() -> dict[str, Any]:
+            nonlocal body_sent
+            if replay_body is None:
+                return await receive()
+            if not body_sent:
+                body_sent = True
+                return {"type": "http.request", "body": replay_body, "more_body": False}
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def wrapped_send(message: dict[str, Any]) -> None:
+            if message.get("type") == "http.response.start" and prefix:
+                tx_after = effective_txid(prefix)
+                if tx_after > tx_before:
+                    hdrs = list(message.get("headers", []))
+                    hdrs.append((b"x-litebucket-txid", str(tx_after).encode("latin-1")))
+                    if self.secret:
+                        cookie = f"_lb_txid={_sign_ryw_cookie(self.secret, prefix, tx_after)}; Path=/; Max-Age=15; HttpOnly; SameSite=Lax"
+                        hdrs.append((b"set-cookie", cookie.encode("latin-1")))
+                    message = {**message, "headers": hdrs}
+            await send(message)
+
+        await self.app(scope, replay_receive, wrapped_send)
+
+
+async def _read_asgi_body(receive: Any) -> bytes:
+    chunks = []
+    while True:
+        msg = await receive()
+        chunks.append(msg.get("body", b""))
+        if not msg.get("more_body", False):
+            break
+    return b"".join(chunks)
+
+
+async def _send_plain(send: Any, status: int, body: bytes) -> None:
+    await send(
+        {
+            "type": "http.response.start",
+            "status": status,
+            "headers": [(b"content-type", b"text/plain")],
+        }
+    )
+    await send({"type": "http.response.body", "body": body})
+
+
+async def _send_json(send: Any, status: int, payload: Any) -> None:
+    body = json.dumps(payload).encode("utf-8")
+    await send(
+        {
+            "type": "http.response.start",
+            "status": status,
+            "headers": [(b"content-type", b"application/json")],
+        }
+    )
+    await send({"type": "http.response.body", "body": body})

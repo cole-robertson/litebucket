@@ -57,9 +57,24 @@ jobs:
           node-version: "24"
       - name: Build release litebucket-node native addon
         run: cargo build --release -p litebucket-node
-      - name: Run Node.js 24 node:sqlite VFS, worker_threads, multi-process & WAL tests
+      - name: Run Node.js 24 node:sqlite VFS, middleware, worker_threads, multi-process & WAL tests
         working-directory: node/litebucket
         run: npm test
+
+  test-python-sqlite:
+    name: Python 3 (stdlib sqlite3) Cloud VFS, CoW Branching, WAL & ASGI Middleware
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build release liblitebucket.so
+        run: cargo build --release -p litebucket-ext
+      - name: Run Python 3 VFS, multi-process, WAL replicator & ASGI middleware tests
+        run: python3 -m unittest discover -s python/litebucket/tests -v
 
   test-laravel-rust:
     name: laravel-litebucket Tests, Clippy & Docs

@@ -21,11 +21,12 @@ use litebucket_cas::{BlockingS3Client, FencedLease, LeaseSnapshot, LeaseState, S
 use litebucket_vfs::{
     EncryptionKey, PushIntegrityCheck, PushOptions, ReplicateDbTarget, ReplicatePoolConfig,
     S3SqliteDb, S3VfsOptions, SyncMode, VfsError, VolumeLock, WalReplicatorConfig,
-    WalReplicatorPool, clone_sqlite_prefix_with_store_keys, inspect_prefix_with_store,
-    list_ltx_history, parse_litebucket_url, parse_pitr_timestamp, poll_cdc_events_with_store,
+    WalReplicatorPool, clone_sqlite_prefix_with_store_keys, import_litestream_dir_with_store,
+    import_litestream_s3_with_store, inspect_prefix_with_store, list_ltx_history,
+    parse_litebucket_url, parse_pitr_timestamp, poll_cdc_events_with_store,
     pull_sqlite_file_with_store_opts, push_sqlite_file_with_options, read_redact_sql,
     rekey_prefix_with_store, repair_prefix_with_store_opts, resolve_txid_at_timestamp,
-    restore_in_place_with_store, shred_prefix_with_store,
+    restore_in_place_with_store, shred_prefix_with_store, verify_prefix_streaming_with_store,
 };
 use std::sync::Arc;
 use tokio::process::{Child, Command};
@@ -41,7 +42,8 @@ USAGE:
   litebucket init      [--write]
   litebucket doctor
   litebucket inspect   [--prefix <prefix>]
-  litebucket verify    [--prefix <prefix>]
+  litebucket verify    [--prefix <prefix>] [--deep] [--sample-pages <N>]
+  litebucket import-litestream --from <dir|s3-prefix> --to <prefix> [--txid <N>] [--force]
   litebucket repair    [--prefix <prefix>]
   litebucket history   [--prefix <prefix>] [--limit <N>]
   litebucket pull      [--prefix <prefix>] [--txid <N> | --at <ISO8601|-5m>] -o <out.sqlite3>
@@ -123,6 +125,7 @@ async fn main() -> ExitCode {
         "shred" => cmd_shred(&args[1..]).await,
         "serve-metrics" => cmd_serve_metrics(&args[1..]).await,
         "watch-compact" => cmd_watch_compact(&args[1..]).await,
+        "import-litestream" => cmd_import_litestream(&args[1..]).await,
         other => {
             eprintln!("unknown subcommand: {other}");
             print_usage();
@@ -396,6 +399,23 @@ async fn cmd_verify(args: &[String]) -> Result<u8, Box<dyn std::error::Error + S
     let s3_cfg = S3Config::from_env()?;
     let prefix = default_prefix(args);
     let eff_key = resolve_encryption_key(args)?;
+    let sample_pages = flag_val(args, "--sample-pages").and_then(|s| s.trim().parse::<u32>().ok());
+    let deep = args.iter().any(|a| a == "--deep") || sample_pages.is_some();
+
+    if deep {
+        // Zero-disk streaming deep verify: checks manifest + every chunk/LTX CRC64 + decrypts
+        // and hashes every page (or sampled pages) directly from S3/R2 without touching local disk.
+        let report = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
+            let store: Arc<dyn litebucket_cas::BlockingObjectStore> =
+                Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
+            let rep = verify_prefix_streaming_with_store(store, &prefix, sample_pages, eff_key)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(rep).map_err(|e| e.to_string())
+        })
+        .await??;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(if report["ok"].as_bool().unwrap_or(false) { 0 } else { 1 });
+    }
 
     // Stream-pull snapshot chunks + every LTX delta in parallel (verifying every LTX1 header,
     // CRC64 checksum, and AES-GCM tag) to a temporary file, then run `PRAGMA integrity_check`
@@ -750,7 +770,9 @@ async fn cmd_tail(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Sen
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(15))
         .build()?;
-    let store = Arc::new(BlockingS3Client::new(s3_cfg)?);
+    let store = tokio::task::spawn_blocking(move || BlockingS3Client::new(s3_cfg))
+        .await??;
+    let store = Arc::new(store);
 
     loop {
         let store_c = Arc::clone(&store);
@@ -1996,6 +2018,8 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
              \x20 --compact-every <N>         Periodic S3 LTX compaction cadence in txids (default: 64; 0 disables)\n\
              \x20 --retain <N>                Minimum recent LTX txids retained for PITR during GC (default: 32 / LITEBUCKET_RETAIN_TXIDS)\n\
              \x20 --retain-hours <H>          Time-based PITR retention window in hours (default: 168 / LITEBUCKET_RETAIN_HOURS)\n\
+             \x20 --metrics-addr <host:port>  Expose Gear 1 Prometheus /metrics, /healthz, and /ready HTTP endpoints\n\
+             \x20 --max-lag-secs <N>          Unhealthy threshold for /ready lag check in seconds (default: 60)\n\
              \x20 --once                      Run one replication pass (and auto-restore if absent) then exit\n\
              \x20 --exec \"<shell cmd>\"        Supervise app process, forward SIGTERM/SIGINT, and drain final WAL before exit\n\
              \x20 -- <cmd...>                 Supervise app argv directly (alternative to --exec)"
@@ -2012,6 +2036,11 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
     let per_tenant_key = flag_args.iter().any(|a| a == "--per-tenant-key");
     let tenant_key_id = resolve_tenant_key_id(flag_args);
     let exec_cmd = flag_val(flag_args, "--exec");
+    let metrics_addr = flag_val(flag_args, "--metrics-addr")
+        .or_else(|| env_non_empty("LITEBUCKET_METRICS_ADDR"));
+    let max_lag_secs: u64 = flag_val(flag_args, "--max-lag-secs")
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(60);
     let mut lock_file = flag_val(flag_args, "--lock-file").map(PathBuf::from);
     let mut tenants_dir = flag_val(flag_args, "--tenants-dir").map(PathBuf::from);
     let mut prefix_root = flag_val(flag_args, "--prefix-root")
@@ -2106,8 +2135,10 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
         }
     }
 
-    let store: Arc<dyn litebucket_cas::BlockingObjectStore> =
-        Arc::new(BlockingS3Client::new(s3_cfg.clone())?);
+    let s3_cfg_bg = s3_cfg.clone();
+    let store: Arc<dyn litebucket_cas::BlockingObjectStore> = Arc::new(
+        tokio::task::spawn_blocking(move || BlockingS3Client::new(s3_cfg_bg)).await??,
+    );
     let base_key = EncryptionKey::from_env()?;
 
     let shutdown = wait_for_termination_signal();
@@ -2236,12 +2267,86 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
     }
 
     let mut child = spawn_replicate_child(exec_cmd.as_deref(), trailing_cmd)?;
+    let draining_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let metrics_task = if let Some(addr_str) = metrics_addr {
+        let pool_m = Arc::clone(&pool);
+        let draining_m = Arc::clone(&draining_flag);
+        let listener = tokio::net::TcpListener::bind(&addr_str).await?;
+        let bound = listener.local_addr()?;
+        info!(metrics_addr = %bound, "litebucket replicate serving /metrics, /healthz, /ready");
+        let router = axum::Router::new()
+            .route(
+                "/metrics",
+                axum::routing::get({
+                    let pool_m = Arc::clone(&pool_m);
+                    move || async move {
+                        let body = pool_m
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .prometheus_metrics();
+                        (
+                            [(
+                                axum::http::header::CONTENT_TYPE,
+                                "text/plain; version=0.0.4; charset=utf-8",
+                            )],
+                            body,
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/healthz",
+                axum::routing::get({
+                    let pool_m = Arc::clone(&pool_m);
+                    move || async move {
+                        let fenced = !pool_m
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .fenced_prefixes()
+                            .is_empty();
+                        if fenced {
+                            (axum::http::StatusCode::SERVICE_UNAVAILABLE, "fenced\n")
+                        } else {
+                            (axum::http::StatusCode::OK, "ok\n")
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/ready",
+                axum::routing::get({
+                    let pool_m = Arc::clone(&pool_m);
+                    let draining_m = Arc::clone(&draining_m);
+                    move || async move {
+                        if draining_m.load(std::sync::atomic::Ordering::Acquire) {
+                            return (axum::http::StatusCode::SERVICE_UNAVAILABLE, "draining\n");
+                        }
+                        let healthy = pool_m
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .is_healthy(max_lag_secs);
+                        if healthy {
+                            (axum::http::StatusCode::OK, "ready\n")
+                        } else {
+                            (axum::http::StatusCode::SERVICE_UNAVAILABLE, "unhealthy\n")
+                        }
+                    }
+                }),
+            );
+        Some(tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        }))
+    } else {
+        None
+    };
+
     let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms.max(10)));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let exit_code: u8 = loop {
         tokio::select! {
             _ = &mut shutdown => {
+                draining_flag.store(true, std::sync::atomic::Ordering::Release);
                 info!("litebucket replicate received termination signal; stopping child & running final WAL drain");
                 let code = if let Some(ref mut c) = child {
                     terminate_pgroup_gracefully(c, Duration::from_secs(25)).await;
@@ -2319,8 +2424,68 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
             }
         }
     };
+    if let Some(task) = metrics_task {
+        task.abort();
+    }
     drop(_volume_lock);
     Ok(exit_code)
+}
+
+async fn cmd_import_litestream(
+    args: &[String],
+) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        eprintln!(
+            "usage: litebucket import-litestream --from <dir|s3://prefix> --to <prefix> [--txid <N>] [--force] [--tenant-key-id <slug>]"
+        );
+        return Ok(0);
+    }
+    let from = flag_val(args, "--from")
+        .ok_or("import-litestream requires --from <local-dir|s3://prefix>")?;
+    let to = flag_val(args, "--to").unwrap_or_else(|| default_prefix(args));
+    let target_txid = flag_val(args, "--txid").and_then(|s| s.trim().parse::<u64>().ok());
+    let force = args.iter().any(|a| a == "--force");
+    let s3_cfg = S3Config::from_env()?;
+    let eff_key = resolve_encryption_key(args)?;
+
+    let report = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
+        let store: Arc<dyn litebucket_cas::BlockingObjectStore> =
+            Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
+        let rep = if let Some(s3_pfx) = from.strip_prefix("s3://") {
+            import_litestream_s3_with_store(
+                Arc::clone(&store),
+                s3_pfx,
+                store,
+                &to,
+                target_txid,
+                force,
+                eff_key,
+            )
+            .map_err(|e| e.to_string())?
+        } else {
+            let p = PathBuf::from(&from);
+            if p.is_dir() {
+                import_litestream_dir_with_store(&p, store, &to, target_txid, force, eff_key)
+                    .map_err(|e| e.to_string())?
+            } else {
+                import_litestream_s3_with_store(
+                    Arc::clone(&store),
+                    &from,
+                    store,
+                    &to,
+                    target_txid,
+                    force,
+                    eff_key,
+                )
+                .map_err(|e| e.to_string())?
+            }
+        };
+        serde_json::to_value(rep).map_err(|e| e.to_string())
+    })
+    .await??;
+
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(0)
 }
 
 /// Permanently delete every S3/R2 object under `--prefix` (snapshots, LTX history, manifest, lease)
@@ -2350,7 +2515,7 @@ async fn cmd_serve_metrics(args: &[String]) -> Result<u8, Box<dyn std::error::Er
 
     let s3_cfg = S3Config::from_env()?;
     let client: Arc<dyn litebucket_cas::BlockingObjectStore> =
-        Arc::new(BlockingS3Client::new(s3_cfg)?);
+        Arc::new(tokio::task::spawn_blocking(move || BlockingS3Client::new(s3_cfg)).await??);
     let prefix = Arc::new(default_prefix(args));
     let listen = flag_val(args, "--listen").unwrap_or_else(|| "127.0.0.1:9090".into());
     let expected_token: Arc<Option<String>> = Arc::new(env_non_empty("LITEBUCKET_METRICS_TOKEN"));
@@ -2478,6 +2643,8 @@ fn find_replicate_positional_dir(flag_args: &[String]) -> Option<PathBuf> {
         "--retain",
         "--retain-hours",
         "--exec",
+        "--metrics-addr",
+        "--max-lag-secs",
     ];
     let mut i = 0;
     while i < flag_args.len() {

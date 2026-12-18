@@ -65,7 +65,7 @@ fn write_c_string_to_buf(s: &str, out_buf: *mut c_char, out_cap: usize) -> isize
         return -(bytes.len() as isize + 1);
     }
     unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf as *mut u8, bytes.len());
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf.cast::<u8>(), bytes.len());
         *out_buf.add(bytes.len()) = 0;
     }
     bytes.len() as isize
