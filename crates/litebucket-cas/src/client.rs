@@ -2439,10 +2439,10 @@ impl BlockingS3Client {
         // transport/5xx errors: retrying a winning write turns it into a false 412 fence!
         // Surface the error immediately so callers can run CRC/lease recovery safely.
         if if_none_match.is_some() || if_match.is_some() {
-            match self.put_once(key, &body, if_none_match, if_match) {
+            match self.put_once(key, &body, if_none_match, if_match, None) {
                 Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) => {
                     let _ = self.creds.force_refresh_blocking()?;
-                    return self.put_once(key, &body, if_none_match, if_match);
+                    return self.put_once(key, &body, if_none_match, if_match, None);
                 }
                 other => return other,
             }
@@ -2450,7 +2450,7 @@ impl BlockingS3Client {
         let mut attempt = 0;
         let mut token_refreshed = false;
         loop {
-            match self.put_once(key, &body, if_none_match, if_match) {
+            match self.put_once(key, &body, if_none_match, if_match, None) {
                 Ok(etag) => return Ok(etag),
                 Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) && !token_refreshed => {
                     token_refreshed = true;
@@ -2473,6 +2473,7 @@ impl BlockingS3Client {
         body: &[u8],
         if_none_match: Option<&str>,
         if_match: Option<&str>,
+        timeout: Option<Duration>,
     ) -> Result<String, S3Error> {
         let creds = self.creds.get_blocking()?;
         let path = self.config.object_path(key)?;
@@ -2516,6 +2517,9 @@ impl BlockingS3Client {
         if let Some(v) = if_match {
             req = req.header(IF_MATCH, v);
         }
+        if let Some(t) = timeout {
+            req = req.timeout(t);
+        }
         let resp = req.send()?;
         let status = resp.status().as_u16();
         let is_conditional = if_none_match.is_some() || if_match.is_some();
@@ -2550,6 +2554,25 @@ impl BlockingS3Client {
 
     pub fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
         self.put_internal(key, body, Some("*"), None)
+    }
+
+    /// `put_if_none_match` with a per-request timeout that overrides the client-wide
+    /// `request_timeout_ms` for this one request (e.g. a small commit LTX that must not hold a
+    /// SQLite write lock for the full default timeout when a pooled connection hangs).
+    /// Not retried, like every conditional PUT.
+    pub fn put_if_none_match_with_timeout(
+        &self,
+        key: &str,
+        body: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<String, S3Error> {
+        match self.put_once(key, &body, Some("*"), None, Some(timeout)) {
+            Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) => {
+                let _ = self.creds.force_refresh_blocking()?;
+                self.put_once(key, &body, Some("*"), None, Some(timeout))
+            }
+            other => other,
+        }
     }
 
     pub fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error> {
@@ -4022,6 +4045,49 @@ mod tests {
             .expect("stale ETag must return new object");
         assert_eq!(r2.etag, "\"etag-v2\"");
         assert_eq!(r2.body.as_ref(), b"{\"snapshot_txid\":2}");
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn put_if_none_match_with_timeout_overrides_client_request_timeout() {
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        // A server that reads the request but never answers: the hung pooled connection that
+        // held cloud.rebulk.com's central write lock for the full 30 s request timeout.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let srv = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf);
+            let _ = done_rx.recv_timeout(Duration::from_secs(30));
+        });
+
+        let cfg = S3Config {
+            endpoint: format!("http://{addr}"),
+            bucket: "test-bucket".into(),
+            region: "us-east-1".into(),
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            session_token: None,
+            force_path_style: true,
+            connect_timeout_ms: 2_000,
+            request_timeout_ms: 30_000,
+            max_retries: 3,
+        };
+        let client = BlockingS3Client::new(cfg).unwrap();
+        let started = Instant::now();
+        let err = client
+            .put_if_none_match_with_timeout("db/ltx/1.ltx", vec![1, 2, 3], Duration::from_millis(300))
+            .expect_err("hung PUT must time out");
+        let elapsed = started.elapsed();
+        assert!(err.is_retryable(), "timeout must be retryable: {err:?}");
+        assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
+        // Conditional PUTs are never blind-retried by the client.
+        assert_eq!(client.metrics().snapshot().put_requests, 1);
+        done_tx.send(()).unwrap();
         srv.join().unwrap();
     }
 

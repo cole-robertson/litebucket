@@ -2246,11 +2246,13 @@ impl laravel::http::Middleware for WriteForwardingMiddleware {
             return Ok(StatusCode::NO_CONTENT.into_response());
         }
 
-        let is_mut = is_mutating_method(request.method());
-        let is_read = matches!(
-            *request.method(),
-            laravel::http::Method::GET | laravel::http::Method::HEAD
-        );
+        let is_precognitive = request.is_precognitive();
+        let is_mut = is_mutating_method(request.method()) && !is_precognitive;
+        let is_read = is_precognitive
+            || matches!(
+                *request.method(),
+                laravel::http::Method::GET | laravel::http::Method::HEAD
+            );
         let is_secure_req =
             should_set_secure_cookie_from_headers(request.headers(), request.uri().scheme_str());
         let is_forwarded_in = is_valid_forwarded_header(request.header("x-litebucket-forwarded"));

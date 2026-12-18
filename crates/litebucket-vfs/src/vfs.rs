@@ -7621,6 +7621,30 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
 /// transient (transport / 5xx / 429) S3 error.
 const COMMIT_PUT_MAX_ATTEMPTS: u32 = 4;
 
+/// Default base per-attempt timeout for a synchronous commit PUT
+/// (override with `LITEBUCKET_COMMIT_PUT_TIMEOUT_MS`).
+const COMMIT_PUT_TIMEOUT_BASE_MS_DEFAULT: u64 = 5_000;
+
+/// Per-attempt timeout for a synchronous commit PUT of `ltx_len` bytes: a base (default 5 s)
+/// plus 1 s per whole MiB, so large chunk commits still get room to upload.
+///
+/// The commit PUT runs while SQLite holds the write lock. Without this bound a pooled connection
+/// that silently hangs blocks every other writer for the client-wide `request_timeout_ms`
+/// (30 s by default) before [`put_commit_ltx_resolving_ambiguity`] can retry; a timed-out
+/// attempt is a retryable transport error that the ambiguity probe resolves safely.
+fn commit_put_timeout(ltx_len: usize) -> Duration {
+    static BASE_MS: OnceLock<u64> = OnceLock::new();
+    let base_ms = *BASE_MS.get_or_init(|| {
+        std::env::var("LITEBUCKET_COMMIT_PUT_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&ms| ms > 0)
+            .unwrap_or(COMMIT_PUT_TIMEOUT_BASE_MS_DEFAULT)
+    });
+    let per_mib_ms = (ltx_len as u64 / (1024 * 1024)).saturating_mul(1_000);
+    Duration::from_millis(base_ms.saturating_add(per_mib_ms))
+}
+
 /// Publish a synchronous commit LTX with `PUT If-None-Match: *`, resolving transient S3 errors
 /// instead of failing the SQLite commit with `SQLITE_IOERR_FSYNC`.
 ///
@@ -7640,9 +7664,10 @@ fn put_commit_ltx_resolving_ambiguity(
 ) -> Result<(), S3Error> {
     let mut may_have_landed = false;
     let mut attempt: u32 = 0;
+    let timeout = commit_put_timeout(ltx_bytes.len());
     loop {
         attempt += 1;
-        let err = match s3.put_if_none_match(key, ltx_bytes.clone()) {
+        let err = match s3.put_if_none_match_with_timeout(key, ltx_bytes.clone(), timeout) {
             Ok(_) => {
                 if attempt > 1 {
                     info!(%prefix, %key, attempt, "commit PUT succeeded after transient S3 error");
@@ -19255,6 +19280,68 @@ mod tests {
         assert_eq!(faulty.ltx_puts.load(Ordering::SeqCst), COMMIT_PUT_MAX_ATTEMPTS as usize);
         faulty.arm(0, 0);
         assert_eq!(durable_count(inner, prefix), 0);
+    }
+
+    #[test]
+    fn commit_put_timeout_is_short_and_scales_with_ltx_size() {
+        // Small commits must not inherit the 30 s client-wide request timeout.
+        assert_eq!(commit_put_timeout(4 * 1024), Duration::from_secs(5));
+        assert_eq!(commit_put_timeout(3 * 1024 * 1024 + 7), Duration::from_secs(8));
+    }
+
+    #[test]
+    fn commit_put_uses_bounded_per_request_timeout() {
+        struct TimeoutRecordingStore {
+            inner: MemStore,
+            seen: Mutex<Vec<Duration>>,
+        }
+        impl BlockingObjectStore for TimeoutRecordingStore {
+            fn ensure_bucket(&self) -> Result<(), S3Error> {
+                self.inner.ensure_bucket()
+            }
+            fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
+                self.inner.get_object(key)
+            }
+            fn get_range(&self, key: &str, start: u64, end: u64) -> Result<Bytes, S3Error> {
+                self.inner.get_range(key, start, end)
+            }
+            fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+                self.inner.put_object(key, body)
+            }
+            fn put_if_none_match(&self, _: &str, _: Vec<u8>) -> Result<String, S3Error> {
+                panic!("commit PUT must go through put_if_none_match_with_timeout");
+            }
+            fn put_if_none_match_with_timeout(
+                &self,
+                key: &str,
+                body: Vec<u8>,
+                timeout: Duration,
+            ) -> Result<String, S3Error> {
+                self.seen.lock().push(timeout);
+                self.inner.put_if_none_match(key, body)
+            }
+            fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error> {
+                self.inner.put_if_match(key, body, etag)
+            }
+            fn delete_object(&self, key: &str) -> Result<(), S3Error> {
+                self.inner.delete_object(key)
+            }
+            fn list_prefix(&self, prefix: &str) -> Result<Vec<ListedObject>, S3Error> {
+                self.inner.list_prefix(prefix)
+            }
+            fn metrics_snapshot(&self) -> S3MetricsSnapshot {
+                self.inner.metrics_snapshot()
+            }
+            fn reset_metrics(&self) {
+                self.inner.reset_metrics()
+            }
+        }
+        let store = TimeoutRecordingStore {
+            inner: MemStore::default(),
+            seen: Mutex::new(Vec::new()),
+        };
+        put_commit_ltx_resolving_ambiguity(&store, "p", "p/ltx/1.ltx", vec![7u8; 4096]).unwrap();
+        assert_eq!(*store.seen.lock(), vec![Duration::from_secs(5)]);
     }
 
     #[test]

@@ -26,6 +26,16 @@ pub trait BlockingObjectStore: Send + Sync {
     fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Bytes, S3Error>;
     fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error>;
     fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error>;
+    /// `put_if_none_match` bounded by a per-request `timeout` that overrides the client-wide
+    /// request timeout. Defaults to plain `put_if_none_match` for in-memory/test backends.
+    fn put_if_none_match_with_timeout(
+        &self,
+        key: &str,
+        body: Vec<u8>,
+        _timeout: std::time::Duration,
+    ) -> Result<String, S3Error> {
+        self.put_if_none_match(key, body)
+    }
     fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error>;
     fn delete_object(&self, key: &str) -> Result<(), S3Error>;
     /// Server-side S3 `CopyObject` (`PUT` + `x-amz-copy-source`) for zero-download cloning.
@@ -84,6 +94,14 @@ impl BlockingObjectStore for BlockingS3Client {
     }
     fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
         BlockingS3Client::put_if_none_match(self, key, body)
+    }
+    fn put_if_none_match_with_timeout(
+        &self,
+        key: &str,
+        body: Vec<u8>,
+        timeout: std::time::Duration,
+    ) -> Result<String, S3Error> {
+        BlockingS3Client::put_if_none_match_with_timeout(self, key, body, timeout)
     }
     fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error> {
         BlockingS3Client::put_if_match(self, key, body, etag)
