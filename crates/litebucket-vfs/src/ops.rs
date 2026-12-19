@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 use litebucket_cas::{BlockingObjectStore, BlockingS3Client, S3Config, S3Error};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::crypto::EncryptionKey;
 use crate::ltx::{
@@ -100,6 +100,61 @@ pub struct CdcCommitEvent {
     pub modified_pages: Vec<u32>,
     pub encrypted: bool,
     pub key: String,
+}
+
+/// Report returned by [`set_branch_ttl_with_store`] (`litebucket ttl`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BranchTtlReport {
+    pub prefix: String,
+    pub expires_at_ms: Option<i64>,
+    pub expires_at_iso: Option<String>,
+    pub persistent: bool,
+    pub updated_parent_pins: usize,
+}
+
+/// Per-table schema & row-count delta returned by [`diff_prefixes_with_store`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TableDiffEntry {
+    pub table: String,
+    /// `"added"`, `"removed"`, `"modified"`, or `"schema_changed"`.
+    pub status: String,
+    pub base_rows: Option<i64>,
+    pub branch_rows: Option<i64>,
+    pub row_delta: i64,
+    pub schema_changed: bool,
+}
+
+/// Report returned by [`diff_prefixes_with_store`] (`litebucket diff`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiffReport {
+    pub base_prefix: String,
+    pub branch_prefix: String,
+    pub base_txid: u64,
+    pub branch_txid: u64,
+    pub base_commit_pages: u32,
+    pub branch_commit_pages: u32,
+    pub page_size: u32,
+    pub is_virtual_descendant: bool,
+    pub shared_chunks: usize,
+    pub divergent_chunks: usize,
+    pub base_tail_ltx_frames: usize,
+    pub branch_tail_ltx_frames: usize,
+    pub estimated_changed_bytes: u64,
+    pub total_tables_compared: usize,
+    pub changed_tables: Vec<TableDiffEntry>,
+}
+
+/// Report returned by [`promote_branch_with_store`] (`litebucket promote`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromoteReport {
+    pub branch_prefix: String,
+    pub target_prefix: String,
+    pub previous_target_txid: u64,
+    pub new_target_txid: u64,
+    pub commit_pages: u32,
+    pub chunks_reused: usize,
+    pub chunks_copied: usize,
+    pub zero_download: bool,
 }
 
 pub fn format_ts_iso(ms: i64) -> String {
@@ -1294,19 +1349,69 @@ fn ensure_no_active_child_branch_pins(
         .into_iter()
         .filter(|o| o.key.ends_with(".json"))
         .collect();
-    if !pins.is_empty() {
-        let mut names = Vec::new();
-        for p in pins.iter().take(4) {
-            if let Ok(obj) = store.get_object(&p.key)
-                && let Ok(rec) = serde_json::from_slice::<BranchPinRecord>(&obj.body)
-            {
-                names.push(rec.branch_prefix);
+    if pins.is_empty() {
+        return Ok(());
+    }
+    let owner_clean = ps.trim_end_matches('/');
+    let snaps_prefix = format!("{ps}snapshots/");
+    let mut active_count = 0usize;
+    let mut names = Vec::new();
+    for p in &pins {
+        let mut retired = false;
+        let mut child_name: Option<String> = None;
+        if let Ok(obj) = store.get_object(&p.key)
+            && let Ok(rec) = serde_json::from_slice::<BranchPinRecord>(&obj.body)
+        {
+            let child_clean = rec.branch_prefix.trim_matches('/').to_string();
+            if !child_clean.is_empty() {
+                child_name = Some(child_clean.clone());
+                let child_ps = format!("{child_clean}/");
+                match store.get_object(&format!("{child_ps}manifest.json")) {
+                    Ok(m_obj) => {
+                        if let Ok(bm) = serde_json::from_slice::<SnapshotManifest>(&m_obj.body) {
+                            let still_refs = bm
+                                .parent_prefixes
+                                .iter()
+                                .any(|par| par.trim_matches('/') == owner_clean)
+                                || bm.chunks.iter().any(|c| c.key.starts_with(&snaps_prefix))
+                                || bm
+                                    .boot_pack_key
+                                    .as_deref()
+                                    .is_some_and(|k| k.starts_with(&snaps_prefix));
+                            if !still_refs {
+                                retired = true;
+                            }
+                        }
+                    }
+                    Err(S3Error::NotFound(_)) => {
+                        // Child manifest is gone: only treat as orphaned if child prefix is empty
+                        // (fail closed on any transient list error).
+                        if matches!(store.list_prefix(&child_ps), Ok(objs) if objs.is_empty()) {
+                            retired = true;
+                        }
+                    }
+                    Err(_) => {
+                        // Transient S3 error: fail closed (keep pin active).
+                    }
+                }
             }
         }
+        if retired {
+            let _ = store.delete_object(&p.key);
+            continue;
+        }
+        active_count += 1;
+        if names.len() < 4
+            && let Some(n) = child_name
+        {
+            names.push(n);
+        }
+    }
+    if active_count > 0 {
         let detail = if names.is_empty() {
-            format!("{} active child branch pin(s)", pins.len())
+            format!("{active_count} active child branch pin(s)")
         } else {
-            format!("{} active child branch(es): {}", pins.len(), names.join(", "))
+            format!("{active_count} active child branch(es): {}", names.join(", "))
         };
         return Err(VfsError::S3(S3Error::Config(format!(
             "cannot shred or overwrite prefix '{display_prefix}': {detail} still pin its snapshot chunks (shred or compact child branches first)"
@@ -1579,7 +1684,7 @@ pub fn branch_sqlite_prefix_with_store_ttl(
                 written_pin_keys.push(pin_key.clone());
                 if let Err(e) = store.put_object(&pin_key, pin_bytes) {
                     for k in &written_pin_keys {
-                        for _ in 0..5 {
+                        for _ in 0..16 {
                             if matches!(store.delete_object(k), Ok(()) | Err(S3Error::NotFound(_))) {
                                 break;
                             }
@@ -1598,7 +1703,7 @@ pub fn branch_sqlite_prefix_with_store_ttl(
                 written_ltx_keys.push(dst_ltx_key.clone());
                 if let Err(e) = store.copy_object(&key, &dst_ltx_key) {
                     for k in written_ltx_keys.iter().chain(written_pin_keys.iter()) {
-                        for _ in 0..5 {
+                        for _ in 0..16 {
                             if matches!(store.delete_object(k), Ok(()) | Err(S3Error::NotFound(_))) {
                                 break;
                             }
@@ -1644,7 +1749,7 @@ pub fn branch_sqlite_prefix_with_store_ttl(
                     .chain(written_ltx_keys.iter())
                     .chain(written_pin_keys.iter())
                 {
-                    for _ in 0..5 {
+                    for _ in 0..16 {
                         if matches!(store.delete_object(k), Ok(()) | Err(S3Error::NotFound(_))) {
                             break;
                         }
@@ -2025,6 +2130,539 @@ pub fn rekey_envelope_with_store(
         }
     }
     Err(VfsError::Fenced)
+}
+
+/// Update or clear (`ttl_secs = None`) the wall-clock TTL on a branch's `manifest.json` via
+/// 1-PUT `If-Match` CAS, and mirror the updated expiration onto any ancestor GC pin records so
+/// `litebucket gc-branches` immediately respects extended or persisted branches.
+pub fn set_branch_ttl_with_store(
+    store: Arc<dyn BlockingObjectStore>,
+    prefix: &str,
+    ttl_secs: Option<u64>,
+) -> Result<BranchTtlReport, VfsError> {
+    if ttl_secs == Some(0) {
+        return Err(VfsError::S3(S3Error::Config(
+            "TTL must be greater than zero (pass None / --clear to persist permanently)".into(),
+        )));
+    }
+    let ps = canonical_prefix_slash(prefix, false)?;
+    let mkey = format!("{ps}manifest.json");
+    let now_ms = Utc::now().timestamp_millis();
+    let expires_at_ms = ttl_secs.map(|s| now_ms.saturating_add((s as i64).saturating_mul(1_000)));
+
+    let mut parent_prefixes = Vec::new();
+    let mut committed = false;
+    for _ in 0..4 {
+        let existing = store.get_object(&mkey)?;
+        let mut manifest: SnapshotManifest =
+            serde_json::from_slice(&existing.body).map_err(|e| {
+                VfsError::S3(S3Error::Config(format!("invalid snapshot manifest: {e}")))
+            })?;
+        manifest.expires_at_ms = expires_at_ms;
+        manifest.updated_at_ms = now_ms;
+        parent_prefixes = manifest.parent_prefixes.clone();
+        let body = serde_json::to_vec(&manifest).unwrap();
+        match store.put_if_match(&mkey, body, &existing.etag) {
+            Ok(_) => {
+                committed = true;
+                break;
+            }
+            Err(S3Error::PreconditionFailed(_)) => continue,
+            Err(e) => return Err(VfsError::S3(e)),
+        }
+    }
+    if !committed {
+        return Err(VfsError::Fenced);
+    }
+
+    let mut updated_parent_pins = 0usize;
+    for parent in &parent_prefixes {
+        if let Ok(parent_ps) = canonical_prefix_slash(parent, false) {
+            let pin_key = branch_pin_object_key(&parent_ps, &ps);
+            if let Ok(pin_obj) = store.get_object(&pin_key)
+                && let Ok(mut rec) = serde_json::from_slice::<BranchPinRecord>(&pin_obj.body)
+            {
+                rec.expires_at_ms = expires_at_ms;
+                let pin_bytes = serde_json::to_vec(&rec).unwrap();
+                if store.put_object(&pin_key, pin_bytes).is_ok() {
+                    updated_parent_pins += 1;
+                }
+            }
+        }
+    }
+    crate::vfs::invalidate_prefetched_prefix(prefix);
+
+    Ok(BranchTtlReport {
+        prefix: prefix.to_string(),
+        expires_at_ms,
+        expires_at_iso: expires_at_ms.map(format_ts_iso),
+        persistent: expires_at_ms.is_none(),
+        updated_parent_pins,
+    })
+}
+
+type PrefixHeadMeta = (Option<SnapshotManifest>, u64, Vec<(u64, u64)>);
+
+fn read_prefix_head_meta(
+    store: &Arc<dyn BlockingObjectStore>,
+    ps: &str,
+) -> Result<PrefixHeadMeta, VfsError> {
+    let manifest = match store.get_object(&format!("{ps}manifest.json")) {
+        Ok(obj) => Some(serde_json::from_slice::<SnapshotManifest>(&obj.body).map_err(|e| {
+            VfsError::S3(S3Error::Config(format!("invalid snapshot manifest: {e}")))
+        })?),
+        Err(S3Error::NotFound(_)) => None,
+        Err(e) => return Err(VfsError::S3(e)),
+    };
+    let snap_txid = manifest.as_ref().map(|m| m.snapshot_txid).unwrap_or(0);
+    let mut head_txid = snap_txid;
+    let mut tail_ltx = Vec::new();
+    for obj in store.list_prefix(&format!("{ps}ltx/"))? {
+        if let Some(t) = parse_txid_from_key_pub(&obj.key) {
+            if t > head_txid {
+                head_txid = t;
+            }
+            if t > snap_txid {
+                tail_ltx.push((t, obj.size));
+            }
+        }
+    }
+    Ok((manifest, head_txid, tail_ltx))
+}
+
+fn read_user_table_summary(
+    store: Arc<dyn BlockingObjectStore>,
+    prefix: &str,
+    head_txid: u64,
+    key: Option<EncryptionKey>,
+) -> Result<BTreeMap<String, (String, i64)>, VfsError> {
+    let mut opts = S3VfsOptions::new(prefix);
+    opts.encryption_key = key;
+    opts.pin_txid = Some(head_txid);
+    opts.disk_cache_bytes = 0;
+    let db = S3SqliteDb::open_with_store(store, opts)?;
+    let mut stmt = db.conn().prepare(
+        "SELECT name, COALESCE(sql, '') FROM sqlite_master \
+         WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+    )?;
+    let tables: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    let mut out = BTreeMap::new();
+    for (name, ddl) in tables {
+        let escaped = name.replace('"', "\"\"");
+        let count: i64 = db
+            .conn()
+            .query_row(&format!("SELECT COUNT(*) FROM \"{escaped}\""), [], |r| r.get(0))?;
+        out.insert(name, (ddl, count));
+    }
+    Ok(out)
+}
+
+/// Compare a base database prefix and a branch prefix directly in S3/R2 without downloading full
+/// database files. Reports chunk sharing/divergence, tail LTX delta, estimated changed bytes, and
+/// (when `include_tables` is `true`) per-table schema & row-count deltas.
+pub fn diff_prefixes_with_store(
+    store: Arc<dyn BlockingObjectStore>,
+    base_prefix: &str,
+    branch_prefix: &str,
+    base_key: Option<EncryptionKey>,
+    branch_key: Option<EncryptionKey>,
+    include_tables: bool,
+) -> Result<DiffReport, VfsError> {
+    let base_ps = canonical_prefix_slash(base_prefix, false)?;
+    let branch_ps = canonical_prefix_slash(branch_prefix, false)?;
+    let base_clean = base_ps.trim_end_matches('/');
+
+    let (base_manifest, base_txid, base_tail) = read_prefix_head_meta(&store, &base_ps)?;
+    let (branch_manifest, branch_txid, branch_tail) = read_prefix_head_meta(&store, &branch_ps)?;
+
+    let base_chunk_keys: std::collections::HashSet<&str> = base_manifest
+        .as_ref()
+        .map(|m| m.chunks.iter().map(|c| c.key.as_str()).collect())
+        .unwrap_or_default();
+
+    let mut shared_chunks = 0usize;
+    let mut divergent_chunks = 0usize;
+    let mut estimated_changed_bytes = 0u64;
+    if let Some(ref bm) = branch_manifest {
+        for c in &bm.chunks {
+            if base_chunk_keys.contains(c.key.as_str()) {
+                shared_chunks += 1;
+            } else {
+                divergent_chunks += 1;
+                estimated_changed_bytes = estimated_changed_bytes
+                    .saturating_add((c.page_count as u64).saturating_mul(bm.page_size as u64));
+            }
+        }
+    }
+    for &(_, sz) in &branch_tail {
+        estimated_changed_bytes = estimated_changed_bytes.saturating_add(sz);
+    }
+
+    let is_virtual_descendant = branch_manifest
+        .as_ref()
+        .map(|m| m.parent_prefixes.iter().any(|p| p.trim_matches('/') == base_clean))
+        .unwrap_or(false);
+
+    let page_size = branch_manifest
+        .as_ref()
+        .or(base_manifest.as_ref())
+        .map(|m| m.page_size)
+        .unwrap_or(4096);
+    let base_commit_pages = base_manifest.as_ref().map(|m| m.commit_pages).unwrap_or(0);
+    let branch_commit_pages = branch_manifest.as_ref().map(|m| m.commit_pages).unwrap_or(0);
+
+    let mut total_tables_compared = 0usize;
+    let mut changed_tables = Vec::new();
+    if include_tables {
+        let base_tables = if base_txid > 0 {
+            read_user_table_summary(Arc::clone(&store), base_prefix, base_txid, base_key)?
+        } else {
+            BTreeMap::new()
+        };
+        let branch_tables = if branch_txid > 0 {
+            read_user_table_summary(Arc::clone(&store), branch_prefix, branch_txid, branch_key)?
+        } else {
+            BTreeMap::new()
+        };
+        let mut all_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        all_names.extend(base_tables.keys().cloned());
+        all_names.extend(branch_tables.keys().cloned());
+        total_tables_compared = all_names.len();
+
+        for name in all_names {
+            match (base_tables.get(&name), branch_tables.get(&name)) {
+                (None, Some((_, br_rows))) => {
+                    changed_tables.push(TableDiffEntry {
+                        table: name,
+                        status: "added".into(),
+                        base_rows: None,
+                        branch_rows: Some(*br_rows),
+                        row_delta: *br_rows,
+                        schema_changed: true,
+                    });
+                }
+                (Some((_, b_rows)), None) => {
+                    changed_tables.push(TableDiffEntry {
+                        table: name,
+                        status: "removed".into(),
+                        base_rows: Some(*b_rows),
+                        branch_rows: None,
+                        row_delta: -*b_rows,
+                        schema_changed: true,
+                    });
+                }
+                (Some((b_ddl, b_rows)), Some((br_ddl, br_rows))) => {
+                    let schema_changed = b_ddl != br_ddl;
+                    let row_delta = br_rows - b_rows;
+                    if schema_changed || row_delta != 0 {
+                        changed_tables.push(TableDiffEntry {
+                            table: name,
+                            status: if schema_changed && row_delta == 0 {
+                                "schema_changed".into()
+                            } else {
+                                "modified".into()
+                            },
+                            base_rows: Some(*b_rows),
+                            branch_rows: Some(*br_rows),
+                            row_delta,
+                            schema_changed,
+                        });
+                    }
+                }
+                (None, None) => {}
+            }
+        }
+    }
+
+    Ok(DiffReport {
+        base_prefix: base_prefix.to_string(),
+        branch_prefix: branch_prefix.to_string(),
+        base_txid,
+        branch_txid,
+        base_commit_pages,
+        branch_commit_pages,
+        page_size,
+        is_virtual_descendant,
+        shared_chunks,
+        divergent_chunks,
+        base_tail_ltx_frames: base_tail.len(),
+        branch_tail_ltx_frames: branch_tail.len(),
+        estimated_changed_bytes,
+        total_tables_compared,
+        changed_tables,
+    })
+}
+
+/// **Atomic CAS Fast-Forward Branch Promote** (`litebucket promote`):
+///
+/// Promotes `branch_prefix` onto `target_prefix` atomically:
+/// 1. Verifies `target_prefix`'s head txid matches `expect_target_txid` when provided (unless
+///    `force = true`), preventing silent clobbering of concurrent production writes.
+/// 2. Verifies `PRAGMA integrity_check == ok` on `branch_prefix` and compacts any uncompacted
+///    tail LTX on `branch_prefix` so untouched parent chunks remain zero-copy shared.
+/// 3. Reuses chunks already owned by `{target_prefix}/snapshots/` in-place (0 copies!) and
+///    server-side `CopyObject`s only dirty chunks into `{target_prefix}/snapshots/`.
+/// 4. Commits an atomic `LTX_FLAG_CHUNK_COMMIT` frame at `target_txid + 1` via
+///    `PUT If-None-Match: *` (rolling back newly copied chunks if a live writer raced us!),
+///    updates `{target_prefix}/manifest.json` via `If-Match` CAS (preserving `target`'s live
+///    `wrapped_dek` & `expires_at_ms`), and advances `write_lock.json` epoch so live replicas
+///    catch up immediately.
+#[allow(clippy::too_many_arguments)]
+pub fn promote_branch_with_store(
+    store: Arc<dyn BlockingObjectStore>,
+    branch_prefix: &str,
+    target_prefix: &str,
+    expect_target_txid: Option<u64>,
+    force: bool,
+    branch_key: Option<EncryptionKey>,
+    target_key: Option<EncryptionKey>,
+) -> Result<PromoteReport, VfsError> {
+    let branch_ps = canonical_prefix_slash(branch_prefix, false)?;
+    let target_ps = canonical_prefix_slash(target_prefix, false)?;
+    if branch_ps == target_ps {
+        return Err(VfsError::S3(S3Error::Config(format!(
+            "refusing to promote prefix '{branch_prefix}' onto itself"
+        ))));
+    }
+
+    let (target_manifest_opt, target_head_txid, _) = read_prefix_head_meta(&store, &target_ps)?;
+    if let Some(exp) = expect_target_txid
+        && !force
+        && target_head_txid != exp
+    {
+        return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+            "target '{target_prefix}' diverged: expected txid {exp}, live head is {target_head_txid} (re-branch or pass --force)"
+        ))));
+    }
+
+    let (branch_manifest_pre, branch_head_txid, branch_tail) =
+        read_prefix_head_meta(&store, &branch_ps)?;
+    if branch_head_txid == 0 {
+        return Err(VfsError::S3(S3Error::NotFound(format!(
+            "branch prefix '{branch_prefix}' has no committed data"
+        ))));
+    }
+
+    // Verify integrity on `branch_prefix` and materialize any uncompacted tail LTX into dirty
+    // branch chunks (preserving untouched `{target_ps}snapshots/` chunks for zero-copy reuse!).
+    let needs_branch_compact = branch_manifest_pre
+        .as_ref()
+        .map(|m| m.chunks.is_empty() || !branch_tail.is_empty())
+        .unwrap_or(true);
+    {
+        let mut b_opts = S3VfsOptions::new(branch_prefix);
+        b_opts.sync_mode = crate::vfs::SyncMode::Strict;
+        b_opts.encryption_key = branch_key.clone();
+        b_opts.disk_cache_bytes = 0;
+        if let Some(ref m) = branch_manifest_pre
+            && m.chunk_pages > 0
+        {
+            b_opts.snapshot_chunk_pages = m.chunk_pages;
+        }
+        let b_db = S3SqliteDb::open_with_store(Arc::clone(&store), b_opts)?;
+        let check: String = b_db
+            .conn()
+            .query_row("PRAGMA integrity_check;", [], |r| r.get(0))?;
+        if check != "ok" {
+            return Err(VfsError::S3(S3Error::Config(format!(
+                "refusing to promote corrupt branch '{branch_prefix}' ({check})"
+            ))));
+        }
+        if needs_branch_compact {
+            b_db.compact_and_gc()?;
+        }
+    }
+
+    let branch_manifest_obj = store.get_object(&format!("{branch_ps}manifest.json"))?;
+    let branch_manifest: SnapshotManifest =
+        serde_json::from_slice(&branch_manifest_obj.body).map_err(|e| {
+            VfsError::S3(S3Error::Config(format!("invalid branch manifest: {e}")))
+        })?;
+    if branch_manifest.chunks.is_empty() {
+        return Err(VfsError::S3(S3Error::Config(format!(
+            "branch '{branch_prefix}' has no snapshot chunks to promote"
+        ))));
+    }
+
+    // Verify encryption compatibility before copying chunks into `target`.
+    let target_eff_key = match (&target_manifest_opt, &target_key) {
+        (Some(tm), Some(tk)) => {
+            if let Some(ref wd) = tm.wrapped_dek {
+                Some(
+                    tk.unwrap_dek(wd, target_prefix)
+                        .map_err(|e| VfsError::Ltx(crate::ltx::LtxError::Crypto(e)))?,
+                )
+            } else {
+                Some(tk.clone())
+            }
+        }
+        (Some(tm), None) if tm.wrapped_dek.is_some() => {
+            return Err(VfsError::Ltx(crate::ltx::LtxError::Crypto(
+                "target encryption key required to promote into envelope-encrypted target".into(),
+            )));
+        }
+        (_, tk) => tk.clone(),
+    };
+    let branch_eff_key = match (&branch_manifest.wrapped_dek, &branch_key) {
+        (Some(wd), Some(bk)) => Some(
+            bk.unwrap_dek(wd, branch_prefix)
+                .map_err(|e| VfsError::Ltx(crate::ltx::LtxError::Crypto(e)))?,
+        ),
+        (Some(_), None) => {
+            return Err(VfsError::Ltx(crate::ltx::LtxError::Crypto(
+                "branch encryption key required to promote envelope-encrypted branch".into(),
+            )));
+        }
+        (None, bk) => bk.clone(),
+    };
+    let keys_compatible = match (&branch_eff_key, &target_eff_key) {
+        (None, None) => !branch_manifest.chunks.iter().any(|c| c.encrypted),
+        (Some(bk), Some(tk)) => {
+            bk.primary_key_eq(tk) && branch_manifest.chunks.iter().all(|c| c.encrypted)
+        }
+        _ => false,
+    };
+    if !keys_compatible {
+        return Err(VfsError::S3(S3Error::Config(format!(
+            "cannot zero-copy promote '{branch_prefix}' onto '{target_prefix}': encryption keys do not match"
+        ))));
+    }
+
+    let next_txid = target_head_txid + 1;
+    let now_ms = Utc::now().timestamp_millis();
+    let target_snaps_prefix = format!("{target_ps}snapshots/");
+    let uniq_full = uuid::Uuid::new_v4().simple().to_string();
+    let uniq = &uniq_full[..8];
+
+    let mut promoted_chunks = Vec::with_capacity(branch_manifest.chunks.len());
+    let mut copied_keys = Vec::new();
+    let mut chunks_reused = 0usize;
+    let mut chunks_copied = 0usize;
+
+    for (idx, chunk) in branch_manifest.chunks.iter().enumerate() {
+        if chunk.key.starts_with(&target_snaps_prefix) {
+            promoted_chunks.push(chunk.clone());
+            chunks_reused += 1;
+        } else {
+            let dst_key = format!(
+                "{target_snaps_prefix}chunk-{idx:06}-tx{next_txid:016x}-{uniq}.ltx"
+            );
+            copied_keys.push(dst_key.clone());
+            if let Err(e) = store.copy_object(&chunk.key, &dst_key) {
+                for k in &copied_keys {
+                    let _ = store.delete_object(k);
+                }
+                return Err(VfsError::S3(e));
+            }
+            let mut next_chunk = chunk.clone();
+            next_chunk.key = dst_key;
+            promoted_chunks.push(next_chunk);
+            chunks_copied += 1;
+        }
+    }
+
+    let target_wrapped_dek = target_manifest_opt
+        .as_ref()
+        .and_then(|m| m.wrapped_dek.clone());
+    let target_expires_at_ms = target_manifest_opt
+        .as_ref()
+        .and_then(|m| m.expires_at_ms);
+
+    let promoted_manifest = SnapshotManifest {
+        snapshot_txid: next_txid,
+        snapshot_key: promoted_chunks
+            .first()
+            .map(|c| c.key.clone())
+            .unwrap_or_default(),
+        page_size: branch_manifest.page_size,
+        commit_pages: branch_manifest.commit_pages,
+        updated_at_ms: now_ms,
+        chunk_pages: branch_manifest.chunk_pages,
+        chunks: promoted_chunks,
+        inline_chunk_b64: None,
+        hot_page_ranges: branch_manifest.hot_page_ranges.clone(),
+        db_checksum: branch_manifest.db_checksum,
+        boot_pack_key: None,
+        parent_prefixes: Vec::new(),
+        expires_at_ms: target_expires_at_ms,
+        wrapped_dek: target_wrapped_dek,
+    };
+
+    let manifest_json = serde_json::to_vec(&promoted_manifest).unwrap();
+    let ltx_bytes = encode_chunk_commit_ltx(
+        promoted_manifest.page_size,
+        promoted_manifest.commit_pages,
+        next_txid,
+        now_ms,
+        &manifest_json,
+    );
+    let ltx_key = format!("{target_ps}ltx/{next_txid:016x}.ltx");
+    if let Err(e) = store.put_if_none_match(&ltx_key, ltx_bytes) {
+        // Atomic CAS failed (concurrent writer committed `next_txid` first): roll back copied chunks!
+        for k in &copied_keys {
+            let _ = store.delete_object(k);
+        }
+        return Err(VfsError::S3(e));
+    }
+
+    // Advance `{target_ps}manifest.json` via `If-Match` CAS (preserving live `wrapped_dek` / TTL).
+    let mkey = format!("{target_ps}manifest.json");
+    for _ in 0..4 {
+        match store.get_object(&mkey) {
+            Err(S3Error::NotFound(_)) => {
+                if store.put_if_none_match(&mkey, manifest_json.clone()).is_ok() {
+                    break;
+                }
+            }
+            Ok(existing) => {
+                if let Ok(cur) = serde_json::from_slice::<SnapshotManifest>(&existing.body)
+                    && cur.snapshot_txid >= next_txid
+                {
+                    break;
+                }
+                let mut cas_manifest = promoted_manifest.clone();
+                if let Ok(prev) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
+                    if prev.wrapped_dek.is_some() {
+                        cas_manifest.wrapped_dek = prev.wrapped_dek.clone();
+                    }
+                    if prev.expires_at_ms.is_some() {
+                        cas_manifest.expires_at_ms = prev.expires_at_ms;
+                    }
+                }
+                let cas_bytes = serde_json::to_vec(&cas_manifest).unwrap();
+                if store.put_if_match(&mkey, cas_bytes, &existing.etag).is_ok() {
+                    if let Ok(prev) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
+                        release_retired_branch_pins(
+                            store.as_ref(),
+                            &target_ps,
+                            &prev.parent_prefixes,
+                            &cas_manifest.parent_prefixes,
+                        );
+                    }
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    fence_write_lock_epoch(&store, &target_ps);
+    crate::vfs::invalidate_prefetched_prefix(target_prefix);
+
+    Ok(PromoteReport {
+        branch_prefix: branch_prefix.to_string(),
+        target_prefix: target_prefix.to_string(),
+        previous_target_txid: target_head_txid,
+        new_target_txid: next_txid,
+        commit_pages: promoted_manifest.commit_pages,
+        chunks_reused,
+        chunks_copied,
+        zero_download: true,
+    })
 }
 
 /// Helper for executing a SQL redaction file path (used by CLI `litebucket clone --redact`).
@@ -2818,5 +3456,153 @@ mod tests {
             elapsed
         );
         let _db = h.join().unwrap();
+    }
+
+    #[test]
+    fn git_for_sqlite_diff_set_ttl_and_atomic_cas_promote() {
+        let store: Arc<dyn BlockingObjectStore> = Arc::new(OpsMemStore::default());
+        let kek = EncryptionKey::from_bytes([0x55; 32]);
+
+        // 1. Seed a multi-chunk envelope-encrypted main DB (`chunk_pages = 4`)
+        let mut main_opts = S3VfsOptions::new("git/main");
+        main_opts.sync_mode = crate::vfs::SyncMode::Strict;
+        main_opts.snapshot_chunk_pages = 4;
+        main_opts.encryption_key = Some(kek.clone());
+        main_opts.envelope_encryption = true;
+        let main_db = S3SqliteDb::open_with_store(Arc::clone(&store), main_opts).unwrap();
+        main_db
+            .conn()
+            .execute_batch(
+                "CREATE TABLE accounts (id INTEGER PRIMARY KEY, owner TEXT, balance INT); \
+                 CREATE TABLE pad (id INTEGER PRIMARY KEY, blob BLOB); \
+                 INSERT INTO accounts VALUES (1, 'alice', 100), (2, 'bob', 200);",
+            )
+            .unwrap();
+        let big = vec![0xCDu8; 3200];
+        for i in 1..=12i64 {
+            main_db
+                .conn()
+                .execute("INSERT INTO pad VALUES (?1, ?2)", rusqlite::params![i, &big])
+                .unwrap();
+        }
+        main_db.compact_and_gc().unwrap();
+        let main_base_txid = main_db.current_txid();
+        drop(main_db);
+
+        // 2. Fork a 1-PUT CoW sandbox branch with 60s TTL
+        branch_sqlite_prefix_with_store_ttl(
+            Arc::clone(&store),
+            "git/main",
+            "git/agent-1",
+            None,
+            false,
+            Some(kek.clone()),
+            Some(kek.clone()),
+            true,
+            Some(60),
+        )
+        .unwrap();
+
+        // 3. Extend TTL (1-PUT CAS) -> prevents premature reaping; then clear TTL -> persistent!
+        let now_ms = Utc::now().timestamp_millis();
+        let ext = set_branch_ttl_with_store(Arc::clone(&store), "git/agent-1", Some(7200)).unwrap();
+        assert!(!ext.persistent);
+        assert!(ext.updated_parent_pins >= 1);
+        let gc_after_ext = gc_expired_branches_with_store(
+            Arc::clone(&store),
+            Some("git/main"),
+            Some(now_ms + 120_000),
+            false,
+        )
+        .unwrap();
+        assert!(gc_after_ext.reaped_prefixes.is_empty());
+
+        let persisted = set_branch_ttl_with_store(Arc::clone(&store), "git/agent-1", None).unwrap();
+        assert!(persisted.persistent);
+        assert!(persisted.expires_at_ms.is_none());
+
+        // 4. Speculative agent writes on branch (leave tail LTX uncompacted to prove auto-compact)
+        {
+            let mut br_opts = S3VfsOptions::new("git/agent-1");
+            br_opts.sync_mode = crate::vfs::SyncMode::Strict;
+            br_opts.snapshot_chunk_pages = 4;
+            br_opts.encryption_key = Some(kek.clone());
+            let br_db = S3SqliteDb::open_with_store(Arc::clone(&store), br_opts).unwrap();
+            br_db
+                .conn()
+                .execute_batch(
+                    "INSERT INTO accounts VALUES (3, 'charlie', 500); \
+                     CREATE TABLE audit_log (id INTEGER PRIMARY KEY, msg TEXT); \
+                     INSERT INTO audit_log VALUES (1, 'agent promoted');",
+                )
+                .unwrap();
+        }
+
+        // 5. Diff main vs agent-1 (including table-level schema & row counts!)
+        let diff = diff_prefixes_with_store(
+            Arc::clone(&store),
+            "git/main",
+            "git/agent-1",
+            Some(kek.clone()),
+            Some(kek.clone()),
+            true,
+        )
+        .unwrap();
+        assert!(diff.is_virtual_descendant);
+        assert!(diff.shared_chunks >= 1);
+        assert!(diff.branch_tail_ltx_frames >= 1);
+        assert_eq!(diff.total_tables_compared, 3);
+        assert!(diff.changed_tables.iter().any(|t| t.table == "accounts" && t.row_delta == 1));
+        assert!(diff.changed_tables.iter().any(|t| t.table == "audit_log" && t.status == "added" && t.branch_rows == Some(1)));
+
+        // 6. Optimistic concurrency check: wrong `expect_target_txid` MUST fail closed!
+        let bad = promote_branch_with_store(
+            Arc::clone(&store),
+            "git/agent-1",
+            "git/main",
+            Some(main_base_txid.saturating_sub(1)),
+            false,
+            Some(kek.clone()),
+            Some(kek.clone()),
+        );
+        assert!(bad.is_err(), "stale expect_target_txid must fail closed");
+
+        // 7. Atomic CAS promote onto `git/main` reuses untouched parent chunks and copies only dirty ones!
+        let promo = promote_branch_with_store(
+            Arc::clone(&store),
+            "git/agent-1",
+            "git/main",
+            Some(main_base_txid),
+            false,
+            Some(kek.clone()),
+            Some(kek.clone()),
+        )
+        .unwrap();
+        assert_eq!(promo.previous_target_txid, main_base_txid);
+        assert_eq!(promo.new_target_txid, main_base_txid + 1);
+        assert!(promo.chunks_reused >= 1, "expected zero-copy reuse of untouched parent chunks");
+        assert!(promo.chunks_copied >= 1, "expected dirty chunks copied into target");
+        assert!(promo.zero_download);
+
+        // 8. Shred branch afterwards -> promoted `git/main` MUST remain 100% self-contained & readable!
+        shred_prefix_with_store(Arc::clone(&store), "git/agent-1").unwrap();
+        let mut verify_opts = S3VfsOptions::new("git/main");
+        verify_opts.encryption_key = Some(kek);
+        let verify_db = S3SqliteDb::open_with_store(Arc::clone(&store), verify_opts).unwrap();
+        let chk: String = verify_db
+            .conn()
+            .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(chk, "ok");
+        let cnt: i64 = verify_db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cnt, 3);
+        let msg: String = verify_db
+            .conn()
+            .query_row("SELECT msg FROM audit_log WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(msg, "agent promoted");
     }
 }

@@ -28,9 +28,12 @@ const LINKS = {
   crates: 'https://crates.io/crates/laravel-litebucket',
   cratesCli: 'https://crates.io/crates/litebucket',
   rubygems: 'https://rubygems.org/gems/litebucket',
+  npm: 'https://www.npmjs.com/package/litebucket',
+  pypi: 'https://pypi.org/project/litebucket/',
   docsrs: 'https://docs.rs/laravel-litebucket',
   tenanted: 'https://tenanted.dev',
   laravelRust: 'https://github.com/laravel/rust-framework',
+  blog: '/blog/why-litebucket/',
 };
 
 // ---------- helpers ----------
@@ -99,6 +102,62 @@ fn main() -> ExitCode {
         })
         .run()
 }`;
+
+const SNIP_NODE_HERO = `
+import { openDatabase } from 'litebucket';
+import { createDrizzleProxy, AgentStateBrancher } from 'litebucket/adapters';
+
+// Zero local disk — Node.js 24 built-in node:sqlite + 1-PUT envelope encryption
+const sqlite = openDatabase('myapp/primary', { sync: 'strict', envelope: true });
+const drizzleProxy = createDrizzleProxy(sqlite);
+
+// Git-for-SQLite: 1-PUT CoW fork -> speculative writes -> diff -> atomic CAS promote
+const agent = new AgentStateBrancher('myapp/primary', { defaultTtlSeconds: 3600 });
+const { prefix, report } = agent.fork('tool-step-7');
+const diff = agent.diff(prefix, { includeTables: true });
+agent.promote(prefix, { expectParentTxid: report.source_txid });`;
+
+const SNIP_PYTHON_HERO = `
+import litebucket
+from litebucket.adapters import sqlalchemy_creator, AgentCheckpointStore
+
+# Zero local disk — stdlib sqlite3 Cloud VFS + SQLAlchemy / Django / FastAPI ASGI
+conn = litebucket.connect("myapp/primary", sync="strict", envelope=True)
+
+# AI Agent 1-PUT CoW sandbox -> diff -> atomic CAS promote (auto-shreds on error)
+store = AgentCheckpointStore("myapp/primary", default_ttl_seconds=3600)
+cp = store.save_checkpoint("before-tool")
+with store.branch_sandbox("run-42", keep_on_success=True) as (sconn, branch):
+    sconn.execute("UPDATE orders SET status = 'approved' WHERE id = ?", (99,))
+    sconn.commit()
+store.promote(branch, expect_parent_txid=cp["report"]["source_txid"])`;
+
+const SNIP_RAILS_HERO = `
+# Gemfile: gem "litebucket", "~> 0.4.0"
+# Gear 1 (VPS/Kamal NVMe): keep stock SQLite + cmd: bundle exec litebucket-replicate
+# Gear 2 (Ephemeral Cloud): zero local SQLite files via DATABASE_URL=litebucket://...
+production:
+  primary:
+    <<: *default
+    database: <%= LiteBucket.database_uri_from_env("myapp/primary") %>
+  queue:
+    <<: *default
+    database: <%= LiteBucket.queue_database_uri_from_env %>`;
+
+const SNIP_GIT_SQLITE_CLI = `
+# 1. Fork a multi-GB DB in 1 S3 PUT (~50 ms, 0 bytes copied) with 24h TTL
+litebucket branch --from prod/main --to previews/pr-42 --ttl 24h
+
+# 2. Inspect chunk sharing & per-table schema/row deltas (0 full downloads)
+litebucket diff --from prod/main --to previews/pr-42 --tables
+
+# 3. Extend or clear TTL (1-PUT If-Match CAS) & atomically promote back to prod/main
+litebucket ttl --prefix previews/pr-42 --ttl 48h
+litebucket promote --from previews/pr-42 --to prod/main --expect-txid 1204
+
+# 4. Rotate master KEK across 100 GB in 1 S3 PUT + auto-reap expired branches
+litebucket rekey --prefix prod/main --envelope --kek-id kms-v2
+litebucket gc-branches --prefix prod/main`;
 
 const SNIP_USING = `
 use laravel_litebucket::prelude::*;
@@ -688,15 +747,12 @@ const sqlite = openDatabase('myapp/primary', { sync: 'strict', envelope: true })
 const proxy = createDrizzleProxy(sqlite);
 const compat = wrapBetterSqlite3(sqlite);
 
-// 1-PUT CoW branch with automatic 24h TTL + expired-branch reaper
-branch('myapp/primary', 'myapp/pr-42', { ttlSeconds: 86400 });
-gcBranches('myapp/primary');
-
-// AI agent speculative sandbox: auto-shreds on error, leaves base DB untouched
+// 1-PUT CoW branch -> diff -> atomic CAS promote -> expired-branch reaper
 const agent = new AgentStateBrancher('myapp/primary', { defaultTtlSeconds: 3600 });
-await agent.withSandbox('tool-step-1', async (sandboxDb) => {
-  sandboxDb.prepare('INSERT INTO notes (body) VALUES (?)').run('speculative');
-});`,
+const { prefix, report } = agent.fork('pr-42');
+const diff = agent.diff(prefix, { includeTables: true });
+agent.promote(prefix, { expectParentTxid: report.source_txid });
+gcBranches('myapp/primary');`,
   },
   {
     label: 'Python 3 + SQLAlchemy & AI Agents',
@@ -718,9 +774,11 @@ conn = litebucket.connect("myapp/primary", sync="strict", envelope=True)
 # AI Agent 1-PUT CoW Checkpointer (LangGraph / OpenAI Agents / CrewAI)
 store = AgentCheckpointStore("myapp/primary", default_ttl_seconds=3600)
 cp = store.save_checkpoint("step-1", ttl_seconds=3600)
-with store.branch_sandbox("speculative-tool") as (sconn, branch_prefix):
+with store.branch_sandbox("speculative-tool", keep_on_success=True) as (sconn, branch_prefix):
     sconn.execute("UPDATE state SET value = ?", ("candidate",))
     sconn.commit()
+diff = store.diff(branch_prefix, include_tables=True)
+store.promote(branch_prefix, expect_parent_txid=cp["report"]["source_txid"])
 store.reap_expired()`,
   },
   {
@@ -740,8 +798,11 @@ litebucket verify --prefix prod/main --deep --sample-pages 64
 # Zero-bloat migration from Litestream v0.5+ (local dir or s3://prefix)
 litebucket import-litestream --from /var/backups/litestream --to prod/main
 
-# Ephemeral 1-PUT CoW branches with TTL + auto-reaper
+# Git-for-SQLite: 1-PUT CoW branch, diff, TTL refresh, atomic CAS promote & reaper
 litebucket branch --from prod/main --to preview/pr-42 --ttl 24h
+litebucket diff --from prod/main --to preview/pr-42 --tables
+litebucket ttl --prefix preview/pr-42 --ttl 48h
+litebucket promote --from preview/pr-42 --to prod/main --expect-txid 42
 litebucket gc-branches --prefix prod/main
 
 # 1-PUT O(1) Envelope KEK rotation (0 chunks rewritten even on 100 GB DBs!)
@@ -768,6 +829,38 @@ env:
 volumes:
   - /var/lib/my-app/storage:/storage`, 'yaml', 'config/deploy.yml')}
 <p>Whatever the platform, run <code>litebucket doctor</code> against the bucket once before the first deploy.</p>
+`);
+
+section('use-cases-and-physics', 'Use cases & physics', 'Architecture', 'Benchmarks, <em>honest physics</em>, and comparisons.',
+  'Where LiteBucket wins decisively, measured 40 ms WAN performance, and where another database is the better tool.',
+  `
+${h3('git-for-sqlite', 'Git-for-SQLite on raw S3 &amp; R2')}
+<p>Because LiteBucket stores compacted state in immutable 16 MB chunks behind a CAS-fenced <code>manifest.json</code>, every branch, schema/row diff, TTL extension, and atomic fast-forward promotion runs directly against object storage with zero database server:</p>
+${code(SNIP_GIT_SQLITE_CLI, 'bash', 'Shell')}
+
+${h3('wan-benchmarks', 'Measured 40 ms WAN performance &amp; tradeoffs')}
+${table(['Workload', 'Measured (release, 40 ms WAN)', 'Network I/O'], [
+  ['<strong>Small DB cold boot (144 KB LZ4 inline)</strong>', '<code>42.0 ms</code> (1.05 RTTs)', '1 GET, 0 Ranges, 10.4 KB'],
+  ['<strong>10 MB DB cold boot + indexed query (<code>boot_pack</code>)</strong>', '<code>81.2 ms</code> (2.03 RTTs)', '2 GETs, 0 Ranges, 28.3 KB'],
+  ['<strong>4 MB cold full table scan (pipelined HTTP/2)</strong>', '<code>205.6 ms</code>', '7 Ranges, 4,012 KB, 0 dup bytes'],
+  ['<strong>Strict 1-thread leased commits (RPO = 0)</strong>', '<code>24.8 TPS</code> (exact 1.0 RTT/commit)', '1 PUT/txn (2× faster than unleased)'],
+  ['<strong>Batched 8-thread commits + flush (200 txns)</strong>', '<code>1,217.6 TPS</code> (<code>164.3 ms</code>)', '2 S3 PUTs'],
+  ['<strong>Multi-core warm L1 reads (16 threads)</strong>', '<code>1.12M–1.25M QPS</code>', '0 S3 misses (lock-free S3-FIFO RAM)'],
+  ['<strong>Instant CoW branch / Envelope KEK rotation</strong>', '<code>~50 ms</code> (1 S3 PUT)', '0 chunk copies / 0 chunks rewritten'],
+])}
+${callout('Honest physics: where NOT to use LiteBucket', '<p>SQLite is single-writer per database, and strict durable writes obey the speed of light (~40–180 ms S3 PUT RTT). LiteBucket is unbeatable for <strong>database-per-tenant SaaS</strong> (100–100,000+ DBs at $0 idle compute), <strong>AI agent sandboxes &amp; evals</strong>, <strong>PR previews</strong>, and <strong>read-heavy ephemeral apps</strong>. For high-contention single-database OLTP (&gt;500 strict writes/sec into one shared DB) or active-active multi-region writes to the same file, use Postgres or CockroachDB.</p>')}
+
+${h3('compare-alternatives', 'LiteBucket vs Litestream, Turso, and Neon')}
+${table(['Capability', 'LiteBucket', 'Litestream / sqlite-js-stream', 'Turso / libSQL', 'Neon / Postgres'], [
+  ['<strong>Zero sidecar &amp; zero DB server</strong>', 'Yes (in-process VFS &amp; WAL)', 'Sidecar / local disk only', 'Managed vendor server', 'Managed compute proxy'],
+  ['<strong>Persistent VPS + ephemeral Cloud VFS</strong>', 'Both gears, one format', 'Local disk + full restore', 'Cloud / embedded sync', 'Client-server TCP'],
+  ['<strong>Cold boot on multi-GB DB</strong>', '1–2 RTTs + lazy 4 KB Ranges', 'Downloads full DB first', 'Remote RTT / sync', 'Compute wake'],
+  ['<strong>Split-brain fencing</strong>', 'S3 <code>If-None-Match: *</code> CAS', 'None', 'Server primary', 'Primary server'],
+  ['<strong>1-PUT CoW branch + diff + CAS promote</strong>', 'Built-in + <code>--ttl</code> reaper', 'No', 'Vendor API', 'Platform feature'],
+  ['<strong>1-PUT Envelope KEK rotation</strong>', 'Built-in (<code>rekey --envelope</code>)', 'No', 'Vendor-managed', 'Vendor-managed'],
+  ['<strong>Storage &amp; idle cost (1,000 DBs)</strong>', '$0 compute · $0.015/GB R2', 'Your bucket + VPS disk', 'Per-row read/write billing', 'Compute + storage'],
+])}
+<p>Read the full architecture &amp; Deterministic Simulation Testing deep dive on the <a class="textlink" href="${LINKS.blog}">LiteBucket Engineering Blog ${ICON.arrow}</a>.</p>
 `);
 
 section('configuration', 'Configuration', 'Reference', 'Environment <em>variables</em>.',
@@ -831,7 +924,7 @@ const searchIndex = SECTIONS.flatMap((s) => {
 
 const sideToc = SECTIONS.map((s) => `<li><a href="#${s.id}"><span class="num">${s.n}</span>${esc(s.nav)}</a>${s.subs.length ? `<ul>${s.subs.map((h) => `<li><a href="#${h.id}">${h.html}</a></li>`).join('')}</ul>` : ''}</li>`).join('');
 
-const desc = 'Durable SQLite directly on S3, Cloudflare R2, and Laravel Cloud Object Storage for Laravel for Rust. No sidecar. No proxy. No Postgres.';
+const desc = 'Durable SQLite directly on S3, Cloudflare R2, and Laravel Cloud Object Storage for Rust, Ruby/Rails, Node.js 24, and Python 3. Git-for-SQLite branching, 1-PUT envelope KEK rotation, zero sidecar, zero proxy, zero Postgres.';
 const css = readFileSync(join(here, 'src', 'site.css'), 'utf8');
 const js = readFileSync(join(here, 'src', 'site.js'), 'utf8');
 const json = JSON.stringify(searchIndex).replace(/</g, '\\u003c');
@@ -874,13 +967,14 @@ ${css}
   <div class="topbar-inner">
     <button class="icon-btn menu-btn" type="button" aria-label="Open navigation" data-open-nav>${ICON.menu}</button>
     <a class="wordmark" href="/" aria-label="litebucket.dev home">${LOGO}<span>litebucket<span class="tld">.dev</span></span></a>
-    <span class="ver">v${VERSION}</span>
+    <span class="ver">v0.6</span>
     <nav class="toplinks" aria-label="Primary">
       <a href="#quick-start">Docs</a>
+      <a href="${LINKS.blog}">Blog</a>
+      <a href="#use-cases-and-physics">Benchmarks</a>
       <a href="${LINKS.demo}" rel="noopener">Live Demo</a>
       <a href="${LINKS.tenanted}" rel="noopener">tenanted.dev${ICON.ext}</a>
-      <a href="${LINKS.crates}" rel="noopener">crates.io</a>
-      <a href="${LINKS.docsrs}" rel="noopener">docs.rs</a>
+      <a href="${LINKS.github}" rel="noopener">GitHub</a>
     </nav>
     <div class="topbar-actions">
       <button class="search-trigger" type="button" data-open-search aria-label="Search documentation">${ICON.search}<span>Search</span><kbd>⌘K</kbd></button>
@@ -893,46 +987,48 @@ ${css}
 <main id="content">
   <section class="hero">
     <div class="wrap">
-      <a class="eyebrow" href="${LINKS.crates}" rel="noopener"><span class="dot"></span>laravel-litebucket ${VERSION} on crates.io</a>
-      <h1>Durable SQLite directly on S3, R2, and <em>Laravel&nbsp;Cloud</em> Object Storage.</h1>
+      <a class="eyebrow" href="${LINKS.blog}"><span class="dot"></span>v0.6 · Rust · Rails 8 · Node.js 24 · Python 3 · CLI — Read the deep dive →</a>
+      <h1>Durable SQLite directly on S3, R2, and <em>object&nbsp;storage</em>.</h1>
       <ul class="nots" aria-label="What you don't need"><li>No sidecar.</li><li>No proxy.</li><li>No Postgres.</li></ul>
-      <p class="sub">An in-process SQLite VFS for Laravel for Rust. Your app keeps its sub-millisecond local reads; every commit lands in your bucket as an immutable, fenced, optionally encrypted object.</p>
+      <p class="sub">Two gears over one CAS-fenced format: in-process WAL replication for persistent VPS disks, or zero-disk Cloud VFS with lazy 4 KB Range GETs, 1-PUT CoW branching, atomic branch promotion, and 1-PUT envelope KEK rotation.</p>
       <div class="cta">
-        <a class="btn primary" href="${LINKS.demo}" rel="noopener">Live Durable Demo ${ICON.arrow}</a>
-        <a class="btn" href="#quick-start">Get Started</a>
+        <a class="btn primary" href="${LINKS.blog}">Engineering Deep Dive ${ICON.arrow}</a>
+        <a class="btn" href="${LINKS.demo}" rel="noopener">Live Durable Demo</a>
+        <a class="btn ghost" href="#quick-start">Get Started</a>
         <a class="btn ghost" href="${LINKS.github}" rel="noopener">${ICON.github}GitHub</a>
-        <a class="btn ghost" href="${LINKS.crates}" rel="noopener">${ICON.crate}crates.io</a>
       </div>
-      <button class="install" type="button" data-copy="cargo add laravel-litebucket" aria-label="Copy install command"><span class="prompt">$</span><code>cargo add laravel-litebucket</code><span class="copy-label">Copy</span></button>
+      <button class="install" type="button" data-copy="curl -fsSL https://raw.githubusercontent.com/cole-robertson/litebucket/main/scripts/install.sh | sh" aria-label="Copy install command"><span class="prompt">$</span><code>curl -fsSL https://raw.githubusercontent.com/cole-robertson/litebucket/main/scripts/install.sh | sh</code><span class="copy-label">Copy</span></button>
     </div>
   </section>
 
   <section class="showcase" aria-label="Code examples">
     <div class="wrap showcase-grid">
       <div class="showcase-copy">
-        <h2>One line in <code>main.rs</code>.<br>Zero changes to your queries.</h2>
-        <p><code>.with_litebucket()</code> plugs a SQLite VFS into <code>laravel-rust</code>. Migrations, <code>db::query!</code>, transactions and Route Model Binding work unchanged; the database simply lives in your bucket.</p>
+        <h2>Stock SQLite in your stack.<br><em>Git-for-SQLite</em> on S3 &amp; R2.</h2>
+        <p>Use upstream SQLite in Rust (<code>laravel-litebucket</code> / <code>rusqlite</code>), Rails 8+, Node.js 24 (<code>node:sqlite</code> + Drizzle), or Python 3 (<code>sqlite3</code> + SQLAlchemy / AI agents) with zero sidecar and zero vendor per-row pricing.</p>
         <ul class="checks">
-          <li>Configured from <code>FILESYSTEM_*</code>, <code>AWS_*</code> or <code>LITEBUCKET_*</code></li>
-          <li>Survives redeploys, hibernation and container stops</li>
-          <li>Pairs with <a href="${LINKS.tenanted}" rel="noopener">tenanted.dev</a> for a database per tenant</li>
+          <li>Zero-secret AWS IAM (ECS / EKS / EC2), Cloudflare R2, or Laravel Cloud</li>
+          <li>Instant 1-PUT CoW branches with <code>--ttl</code>, <code>diff</code>, CAS <code>promote</code> &amp; reaper</li>
+          <li>Pairs with <a href="${LINKS.tenanted}" rel="noopener">tenanted.dev</a> for isolated database-per-tenant SaaS</li>
         </ul>
         <a class="textlink" href="#quick-start">Quick start ${ICON.arrow}</a>
       </div>
       ${tabs([
-        { label: '.with_litebucket()', lang: 'rust', file: 'src/main.rs', code: SNIP_MAIN },
-        { label: '.with_litebucket_using(…)', lang: 'rust', file: 'src/main.rs', code: SNIP_USING },
-        { label: '.env', lang: 'dotenv', file: '.env', code: SNIP_ENV_QUICK },
+        { label: 'Rust', lang: 'rust', file: 'src/main.rs', code: SNIP_MAIN },
+        { label: 'Node 24 + Drizzle', lang: 'javascript', file: 'app.mjs', code: SNIP_NODE_HERO },
+        { label: 'Python + AI Agents', lang: 'python', file: 'agent.py', code: SNIP_PYTHON_HERO },
+        { label: 'Rails 8', lang: 'yaml', file: 'config/database.yml', code: SNIP_RAILS_HERO },
+        { label: 'Git-for-SQLite CLI', lang: 'bash', file: 'Shell', code: SNIP_GIT_SQLITE_CLI },
       ])}
     </div>
   </section>
 
   <section class="pillars" aria-label="Highlights">
     <div class="wrap pillars-grid">
-      <div class="pillar"><span class="k">Cold boot</span><strong>1-RTT LZ4 &amp; Lazy Range GETs</strong><p>1-RTT inline boot for &le; 256 KB DBs, parallel L1 warmup, and singleflight 4 KB Range GETs at multi-GB scale.</p></div>
-      <div class="pillar"><span class="k">Fencing</span><strong><code>If-None-Match: *</code></strong><p>Each commit is a create-only write. Two writers can't both win a transaction.</p></div>
-      <div class="pillar"><span class="k">Security</span><strong>AES-256-GCM per page</strong><p>Encrypted before upload, with a derived key per tenant.</p></div>
-      <div class="pillar"><span class="k">Recovery</span><strong>PITR &amp; zero-copy clones</strong><p>Query any recent commit. Fork production inside the bucket.</p></div>
+      <div class="pillar"><span class="k">Cold boot &amp; reads</span><strong>1-RTT Boot &amp; 1.1M QPS</strong><p>42 ms 1-RTT inline boot, 81 ms 10 MB <code>boot_pack</code>, lazy 4 KB Range GETs, and lock-free S3-FIFO L1 RAM cache.</p></div>
+      <div class="pillar"><span class="k">Git for SQLite</span><strong>1-PUT Branch, Diff &amp; Promote</strong><p>Fork 50 GB in 1 PUT with <code>--ttl</code>, inspect table deltas, atomically CAS-promote, and auto-reap expired sandboxes.</p></div>
+      <div class="pillar"><span class="k">Zero-trust crypto</span><strong>1-PUT Envelope KEK Rotation</strong><p>Per-page AES-256-GCM + per-tenant HKDF + <code>rekey --envelope</code> rotating master keys in 1 PUT (0 chunks rewritten).</p></div>
+      <div class="pillar"><span class="k">Verified correctness</span><strong>9-World DST &amp; 19 Mutants</strong><p><code>If-None-Match: *</code> CAS fencing, ambiguous-503 CRC64 recovery, and OS <code>SIGKILL</code>/<code>SIGSTOP</code> chaos proofs.</p></div>
     </div>
   </section>
 
@@ -944,10 +1040,14 @@ ${css}
       <ol class="side-toc">${sideToc}</ol>
       <div class="side-label">Resources</div>
       <ul class="side-links">
+        <li><a href="${LINKS.blog}">Engineering blog</a></li>
         <li><a href="${LINKS.demo}" rel="noopener">Live demo</a></li>
         <li><a href="${LINKS.tenanted}" rel="noopener">tenanted.dev</a></li>
         <li><a href="${LINKS.docsrs}" rel="noopener">API reference (docs.rs)</a></li>
         <li><a href="${LINKS.crates}" rel="noopener">crates.io</a></li>
+        <li><a href="${LINKS.rubygems}" rel="noopener">RubyGems</a></li>
+        <li><a href="${LINKS.npm}" rel="noopener">npm (Node 24)</a></li>
+        <li><a href="${LINKS.pypi}" rel="noopener">PyPI (Python 3)</a></li>
         <li><a href="${LINKS.github}" rel="noopener">GitHub</a></li>
         <li><a href="/llms.txt">llms.txt</a></li>
       </ul>
@@ -963,19 +1063,21 @@ ${sectionHtml}
   <div class="footer-inner">
     <div class="footer-brand">
       <a class="wordmark" href="/">${LOGO}<span>litebucket<span class="tld">.dev</span></span></a>
-      <p>Durable SQLite on object storage for <a class="textlink" href="${LINKS.laravelRust}" rel="noopener">Laravel for Rust</a>. MIT licensed.</p>
+      <p>Durable SQLite on S3, R2 &amp; Laravel Cloud for Rust, Rails 8, Node.js 24 &amp; Python 3. MIT licensed.</p>
     </div>
-    <div class="footer-col"><h4>Docs</h4><ul>${SECTIONS.slice(0, 5).map((s) => `<li><a href="#${s.id}">${esc(s.nav)}</a></li>`).join('')}</ul></div>
+    <div class="footer-col"><h4>Docs</h4><ul>${SECTIONS.slice(0, 6).map((s) => `<li><a href="#${s.id}">${esc(s.nav)}</a></li>`).join('')}</ul></div>
     <div class="footer-col"><h4>Packages</h4><ul>
-      <li><a href="${LINKS.crates}" rel="noopener">laravel-litebucket</a></li>
-      <li><a href="${LINKS.cratesCli}" rel="noopener">litebucket CLI</a></li>
-      <li><a href="${LINKS.docsrs}" rel="noopener">docs.rs</a></li>
+      <li><a href="${LINKS.crates}" rel="noopener">laravel-litebucket (crates.io)</a></li>
+      <li><a href="${LINKS.cratesCli}" rel="noopener">litebucket CLI (crates.io)</a></li>
+      <li><a href="${LINKS.rubygems}" rel="noopener">litebucket (RubyGems)</a></li>
+      <li><a href="${LINKS.npm}" rel="noopener">litebucket (npm)</a></li>
+      <li><a href="${LINKS.pypi}" rel="noopener">litebucket (PyPI)</a></li>
       <li><a href="${LINKS.github}" rel="noopener">GitHub</a></li>
     </ul></div>
-    <div class="footer-col"><h4>Family</h4><ul>
+    <div class="footer-col"><h4>Resources</h4><ul>
+      <li><a href="${LINKS.blog}">Engineering Blog</a></li>
       <li><a href="${LINKS.tenanted}" rel="noopener">tenanted.dev</a></li>
       <li><a href="${LINKS.demo}" rel="noopener">Live demo</a></li>
-      <li><a href="${LINKS.laravelRust}" rel="noopener">Laravel for Rust</a></li>
       <li><a href="/llms.txt">llms.txt</a></li>
       <li><a href="/llms-full.txt">llms-full.txt</a></li>
     </ul></div>
@@ -1036,6 +1138,144 @@ const HEADERS = `/*
   Cache-Control: public, max-age=86400
 `;
 
+// ---------- blog page rendered from docs/blog/why-litebucket.md ----------
+function renderMarkdownToHtml(md) {
+  const inline = (txt) => esc(txt)
+    .replace(/`([^`]+)`/g, '<code>$1</code>')
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/\*([^*]+)\*/g, '<em>$1</em>')
+    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_, label, href) => `<a href="${href}" rel="noopener">${label}</a>`);
+
+  const lines = md.replace(/\r\n/g, '\n').split('\n');
+  const outParts = [];
+  let i = 0;
+  let title = 'Why We Built LiteBucket';
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) { i++; continue; }
+    if (line.startsWith('# ')) { title = line.slice(2).trim(); i++; continue; }
+    if (line.trim() === '---') { outParts.push('<hr>'); i++; continue; }
+    if (line.startsWith('```')) {
+      const lang = line.slice(3).trim() || 'text';
+      const buf = [];
+      i++;
+      while (i < lines.length && !lines[i].startsWith('```')) { buf.push(lines[i]); i++; }
+      i++;
+      const mapped = lang === 'js' ? 'javascript' : lang === 'sh' ? 'bash' : lang;
+      outParts.push(code(buf.join('\n'), mapped));
+      continue;
+    }
+    if (line.startsWith('## ')) {
+      const text = line.slice(3).trim();
+      const id = text.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+      outParts.push(`<h2 id="${id}"><a class="anchor" href="#${id}" aria-hidden="true" tabindex="-1">#</a>${inline(text)}</h2>`);
+      i++; continue;
+    }
+    if (line.startsWith('### ')) {
+      const text = line.slice(4).trim();
+      const id = text.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+      outParts.push(`<h3 id="${id}"><a class="anchor" href="#${id}" aria-hidden="true" tabindex="-1">#</a>${inline(text)}</h3>`);
+      i++; continue;
+    }
+    if (line.trim().startsWith('|') && i + 1 < lines.length && lines[i + 1].trim().startsWith('|---')) {
+      const parseRow = (r) => r.trim().replace(/^\||\|$/g, '').split('|').map((c) => inline(c.trim()));
+      const head = parseRow(line);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].trim().startsWith('|')) { rows.push(parseRow(lines[i])); i++; }
+      outParts.push(table(head, rows));
+      continue;
+    }
+    if (/^\s*[-*]\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
+        items.push(`<li>${inline(lines[i].replace(/^\s*[-*]\s+/, ''))}</li>`);
+        i++;
+      }
+      outParts.push(`<ul>${items.join('')}</ul>`);
+      continue;
+    }
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        items.push(`<li>${inline(lines[i].replace(/^\s*\d+\.\s+/, ''))}</li>`);
+        i++;
+      }
+      outParts.push(`<ol>${items.join('')}</ol>`);
+      continue;
+    }
+    const para = [];
+    while (i < lines.length && lines[i].trim() && !lines[i].startsWith('#') && !lines[i].startsWith('```') && lines[i].trim() !== '---' && !/^\s*([-*]|\d+\.)\s+/.test(lines[i]) && !lines[i].trim().startsWith('|')) {
+      para.push(lines[i].trim());
+      i++;
+    }
+    outParts.push(`<p>${inline(para.join(' '))}</p>`);
+  }
+  return { title, bodyHtml: outParts.join('\n') };
+}
+
+const blogMd = readFileSync(join(here, '..', 'docs', 'blog', 'why-litebucket.md'), 'utf8');
+const { title: blogTitle, bodyHtml: blogBody } = renderMarkdownToHtml(blogMd);
+const blogHtml = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+${THEME_BOOT}
+<title>${esc(blogTitle)} — litebucket.dev</title>
+<meta name="description" content="Why we built LiteBucket: Git-for-SQLite, zero-disk Cloud VFS, 1-PUT envelope KEK rotation, and 9-world Deterministic Simulation Testing on raw S3 and Cloudflare R2.">
+<link rel="canonical" href="${SITE}/blog/why-litebucket/">
+<meta property="og:type" content="article">
+<meta property="og:title" content="${esc(blogTitle)}">
+<meta property="og:image" content="${SITE}/og-image.png">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Instrument+Serif:ital@1&family=JetBrains+Mono:wght@400;500;600&display=swap">
+<style>
+${css}
+.wordmark .logo { stroke: none; }
+.blog-shell { max-width: 780px; margin: 0 auto; padding: 3.5rem 1.5rem 6rem; }
+.blog-kicker { font-family: var(--mono); font-size: .8rem; color: var(--accent); letter-spacing: .04em; text-transform: uppercase; margin-bottom: .75rem; }
+.blog-shell h1 { font-size: clamp(2rem, 4vw, 2.75rem); line-height: 1.12; letter-spacing: -.03em; margin: 0 0 1.5rem; }
+.blog-shell .prose h2 { margin-top: 2.75rem; padding-top: 1.5rem; border-top: 1px solid var(--border); }
+.blog-shell .prose hr { border: 0; border-top: 1px solid var(--border); margin: 2rem 0; }
+.blog-back { display: inline-flex; align-items: center; gap: .4rem; font-size: .9rem; color: var(--muted); text-decoration: none; margin-bottom: 2rem; }
+.blog-back:hover { color: var(--fg); }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="wordmark" href="/" aria-label="litebucket.dev home">${LOGO}<span>litebucket<span class="tld">.dev</span></span></a>
+    <span class="ver">Blog</span>
+    <nav class="toplinks" aria-label="Primary">
+      <a href="/#quick-start">Docs</a>
+      <a href="/#use-cases-and-physics">Benchmarks</a>
+      <a href="${LINKS.demo}" rel="noopener">Live Demo</a>
+      <a href="${LINKS.github}" rel="noopener">GitHub</a>
+    </nav>
+    <div class="topbar-actions">
+      <a class="icon-btn" href="${LINKS.github}" rel="noopener" aria-label="GitHub repository">${ICON.github}</a>
+      <button class="icon-btn" type="button" data-theme-toggle aria-label="Toggle dark mode"><span class="i-sun">${ICON.sun}</span><span class="i-moon">${ICON.moon}</span></button>
+    </div>
+  </div>
+</header>
+<main id="content" class="blog-shell">
+  <a class="blog-back" href="/">← Back to litebucket.dev docs</a>
+  <div class="blog-kicker">Engineering Deep Dive · LiteBucket v0.6</div>
+  <h1>${esc(blogTitle)}</h1>
+  <article class="prose">
+${blogBody}
+  </article>
+</main>
+<script>
+${js}
+</script>
+</body>
+</html>
+`;
+
 const out = (p, s) => writeFileSync(join(here, p), s);
 const pkgDocs = join(here, '..', 'laravel-rust-pkg', 'laravel-litebucket', 'docs');
 out('index.html', html);
@@ -1045,10 +1285,15 @@ out('_headers', HEADERS);
 out('llms.txt', readFileSync(join(pkgDocs, 'llms.txt'), 'utf8'));
 out('llms-full.txt', `${readFileSync(join(pkgDocs, 'llms.txt'), 'utf8').trim()}\n\n---\n\n${readFileSync(join(pkgDocs, 'guide.md'), 'utf8').trim()}\n`);
 
+mkdirSync(join(here, 'blog', 'why-litebucket'), { recursive: true });
+out('blog/why-litebucket/index.html', blogHtml);
+out('blog/index.html', '<!doctype html><meta http-equiv="refresh" content="0;url=/blog/why-litebucket/"><link rel="canonical" href="/blog/why-litebucket/">');
+
 const dist = join(here, 'dist');
 mkdirSync(dist, { recursive: true });
 for (const file of ['index.html', 'favicon.svg', 'og-image.png', 'og-image.svg', '_headers', 'llms.txt', 'llms-full.txt']) {
   cpSync(join(here, file), join(dist, file));
 }
+cpSync(join(here, 'blog'), join(dist, 'blog'), { recursive: true });
 
-console.log(`Built index.html (${(Buffer.byteLength(html) / 1024).toFixed(1)} KiB, ${SECTIONS.length} sections, ${searchIndex.length} search entries) + favicon.svg, og-image.png, llms.txt, llms-full.txt, _headers -> dist/`);
+console.log(`Built index.html (${(Buffer.byteLength(html) / 1024).toFixed(1)} KiB, ${SECTIONS.length} sections, ${searchIndex.length} search entries) + blog/why-litebucket/index.html (${(Buffer.byteLength(blogHtml) / 1024).toFixed(1)} KiB) + assets -> dist/`);

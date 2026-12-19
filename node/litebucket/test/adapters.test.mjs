@@ -111,6 +111,31 @@ test('Drizzle sqlite-proxy, better-sqlite3 compat, AgentStateBrancher CoW sandbo
     assert.equal(gc.expired_branches, 1);
     assert.deepEqual(gc.reaped_prefixes, [ephemPrefix]);
     assert.equal(prefixExists(ephemPrefix), false);
+
+    // 5. Git-for-SQLite workflow: fork -> speculative write -> diff(tables) -> setTtl(null) -> atomic promote!
+    const { prefix: goodBranch, report: forkRep } = agent.fork('good-tool-call', { ttlSeconds: 60 });
+    const goodDb = agent.openBranch(goodBranch);
+    goodDb.exec("INSERT INTO tasks (title) VALUES ('promoted-from-agent')");
+    goodDb.close();
+
+    const persisted = agent.setTtl(goodBranch, null);
+    assert.equal(persisted.persistent, true);
+
+    const diffRep = agent.diff(goodBranch, { includeTables: true });
+    assert.equal(diffRep.is_virtual_descendant, true);
+    assert.equal(diffRep.changed_tables[0].table, 'tasks');
+    assert.equal(diffRep.changed_tables[0].row_delta, 1);
+
+    const promoRep = agent.promote(goodBranch, {
+      expectParentTxid: forkRep.source_txid,
+      shredAfter: true,
+    });
+    assert.equal(promoRep.new_target_txid, forkRep.source_txid + 1);
+    assert.equal(prefixExists(goodBranch), false);
+
+    const verifyPromoted = openDatabase(basePrefix, { sync: 'strict', diskCacheMb: 0 });
+    assert.equal(verifyPromoted.prepare('SELECT COUNT(*) AS c FROM tasks').get().c, 4);
+    verifyPromoted.close();
   } finally {
     for (const k of Object.keys(process.env)) {
       if (!(k in prevEnv)) delete process.env[k];

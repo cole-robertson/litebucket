@@ -17,16 +17,18 @@ pub use dirty_buf::DEFAULT_DIRTY_SPILL_PAGES;
 pub use disk_cache::{DiskPageCache, default_disk_cache_dir, sweep_orphaned_caches};
 pub use group_commit::{GroupCommitConfig, GroupCommitMetrics, GroupCommitPool};
 pub use ops::{
-    BranchGcReport, CdcCommitEvent, CloneReport, EnvelopeRekeyReport, InspectReport, LtxFrameInfo,
-    RekeyReport, RepairReport, ShredReport, branch_sqlite_prefix_with_store_keys,
-    branch_sqlite_prefix_with_store_ttl, clone_sqlite_prefix, clone_sqlite_prefix_with_store,
-    clone_sqlite_prefix_with_store_keys, format_prometheus_metrics, format_ts_iso,
+    BranchGcReport, BranchTtlReport, CdcCommitEvent, CloneReport, DiffReport, EnvelopeRekeyReport,
+    InspectReport, LtxFrameInfo, PromoteReport, RekeyReport, RepairReport, ShredReport,
+    TableDiffEntry, branch_sqlite_prefix_with_store_keys, branch_sqlite_prefix_with_store_ttl,
+    clone_sqlite_prefix, clone_sqlite_prefix_with_store, clone_sqlite_prefix_with_store_keys,
+    diff_prefixes_with_store, format_prometheus_metrics, format_ts_iso,
     gc_expired_branches_with_store, inspect_prefix_with_store, list_ltx_history,
     list_ltx_history_with_store, parse_pitr_timestamp, parse_ttl_duration_secs,
-    poll_cdc_events_with_store, read_redact_sql, rekey_envelope_with_store,
-    rekey_prefix_with_store, rekey_prefix_with_store_hooks, repair_prefix_with_store,
-    repair_prefix_with_store_opts, resolve_txid_at_timestamp,
-    resolve_txid_at_timestamp_with_store, restore_in_place_with_store, shred_prefix_with_store,
+    poll_cdc_events_with_store, promote_branch_with_store, read_redact_sql,
+    rekey_envelope_with_store, rekey_prefix_with_store, rekey_prefix_with_store_hooks,
+    repair_prefix_with_store, repair_prefix_with_store_opts, resolve_txid_at_timestamp,
+    resolve_txid_at_timestamp_with_store, restore_in_place_with_store, set_branch_ttl_with_store,
+    shred_prefix_with_store,
 };
 pub use litestream::{
     DecodedSuperflyLtx, LitestreamFileRef, LitestreamImportReport, SuperflyHeader,

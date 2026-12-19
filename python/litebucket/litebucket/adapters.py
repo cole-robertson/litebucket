@@ -12,7 +12,17 @@ import sqlite3
 import uuid
 from typing import Any, Callable, Iterator
 
-from . import branch, connect, database_uri, gc_branches, load, shred_prefix
+from . import (
+    branch,
+    connect,
+    database_uri,
+    diff_prefixes,
+    gc_branches,
+    load,
+    promote_branch,
+    set_branch_ttl,
+    shred_prefix,
+)
 
 
 def sqlalchemy_creator(
@@ -154,3 +164,33 @@ class AgentCheckpointStore:
     def reap_expired(self, *, dry_run: bool = False) -> dict[str, Any]:
         """Reap expired checkpoints & sandboxes under ``base_prefix``."""
         return gc_branches(self.base_prefix, dry_run=dry_run)
+
+    def diff(self, branch_prefix: str, *, include_tables: bool = True) -> dict[str, Any]:
+        """Compare ``base_prefix`` against ``branch_prefix`` directly in S3/R2."""
+        return diff_prefixes(self.base_prefix, branch_prefix, include_tables=include_tables)
+
+    def promote(
+        self,
+        branch_prefix: str,
+        *,
+        expect_parent_txid: int | None = None,
+        force: bool = False,
+        shred_after: bool = True,
+    ) -> dict[str, Any]:
+        """Atomically CAS-promote a sandbox/checkpoint branch back onto ``base_prefix``."""
+        rep = promote_branch(
+            branch_prefix,
+            self.base_prefix,
+            expect_target_txid=expect_parent_txid,
+            force=force,
+        )
+        if shred_after:
+            try:
+                shred_prefix(branch_prefix)
+            except Exception:
+                pass
+        return rep
+
+    def set_ttl(self, branch_prefix: str, ttl_seconds: int | None = None) -> dict[str, Any]:
+        """Extend or clear (`ttl_seconds=None`) a branch's TTL via 1-PUT CAS."""
+        return set_branch_ttl(branch_prefix, ttl_seconds)

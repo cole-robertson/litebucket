@@ -59,6 +59,9 @@ USAGE:
   litebucket sync-local [--prefix <prefix>] -o <replica.sqlite3> [--interval-ms <ms>] [--once]
   litebucket clone     --from <src> --to <dst> [--txid <N> | --at <ts>] [--redact <file.sql>] [--force]
   litebucket branch    --from <src> --to <dst> [--ttl <30m|24h|7d>] [--copy] [--force]
+  litebucket diff      --from <base> --to <branch> [--tables]
+  litebucket promote   --from <branch> --to <target> [--expect-txid <N>] [--force]
+  litebucket ttl       --prefix <branch> (--ttl <30m|24h|7d> | --clear)
   litebucket gc-branches [--prefix <parent>] [--dry-run]
   litebucket rekey     [--prefix <prefix>] [--envelope] [--kek-id <id>]
   litebucket tail      [--prefix <prefix>] [--since-txid <N>] [--poll-ms <ms>] [--once] [--webhook <url>]
@@ -117,6 +120,9 @@ async fn main() -> ExitCode {
         "restore" => cmd_restore(&args[1..]).await,
         "clone" => cmd_clone(&args[1..], false).await,
         "branch" => cmd_clone(&args[1..], true).await,
+        "diff" => cmd_diff(&args[1..]).await,
+        "promote" => cmd_promote(&args[1..]).await,
+        "ttl" => cmd_ttl(&args[1..]).await,
         "gc-branches" => cmd_gc_branches(&args[1..]).await,
         "tail" => cmd_tail(&args[1..]).await,
         "forward" => cmd_forward(&args[1..]).await,
@@ -1726,6 +1732,85 @@ async fn cmd_gc_branches(args: &[String]) -> Result<u8, Box<dyn std::error::Erro
             dry_run,
         )
         .map_err(|e| e.to_string())
+    })
+    .await??;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(0)
+}
+
+async fn cmd_diff(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
+    let s3_cfg = S3Config::from_env()?;
+    let from = flag_val(args, "--from")
+        .ok_or("usage: litebucket diff --from <base> --to <branch> [--tables]")?;
+    let to = flag_val(args, "--to")
+        .ok_or("usage: litebucket diff --from <base> --to <branch> [--tables]")?;
+    let include_tables = args.iter().any(|a| a == "--tables");
+    let key = EncryptionKey::from_env()?;
+    let report = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let client: Arc<dyn litebucket_cas::BlockingObjectStore> =
+            Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
+        litebucket_vfs::diff_prefixes_with_store(
+            client,
+            &from,
+            &to,
+            key.clone(),
+            key,
+            include_tables,
+        )
+        .map_err(|e| e.to_string())
+    })
+    .await??;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(0)
+}
+
+async fn cmd_promote(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
+    let s3_cfg = S3Config::from_env()?;
+    let from = flag_val(args, "--from")
+        .ok_or("usage: litebucket promote --from <branch> --to <target> [--expect-txid <N>] [--force]")?;
+    let to = flag_val(args, "--to")
+        .ok_or("usage: litebucket promote --from <branch> --to <target> [--expect-txid <N>] [--force]")?;
+    let expect_txid = match flag_val(args, "--expect-txid") {
+        Some(v) => Some(v.parse::<u64>().map_err(|_| format!("invalid --expect-txid '{v}'"))?),
+        None => None,
+    };
+    let force = args.iter().any(|a| a == "--force");
+    let key = EncryptionKey::from_env()?;
+    let report = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let client: Arc<dyn litebucket_cas::BlockingObjectStore> =
+            Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
+        litebucket_vfs::promote_branch_with_store(
+            client,
+            &from,
+            &to,
+            expect_txid,
+            force,
+            key.clone(),
+            key,
+        )
+        .map_err(|e| e.to_string())
+    })
+    .await??;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(0)
+}
+
+async fn cmd_ttl(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
+    let s3_cfg = S3Config::from_env()?;
+    let prefix = default_prefix(args);
+    let clear = args.iter().any(|a| a == "--clear" || a == "--persist");
+    let ttl_secs = if clear {
+        None
+    } else {
+        let spec = flag_val(args, "--ttl")
+            .ok_or("usage: litebucket ttl --prefix <branch> (--ttl <30m|24h|7d> | --clear)")?;
+        Some(litebucket_vfs::parse_ttl_duration_secs(&spec)?)
+    };
+    let report = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let client: Arc<dyn litebucket_cas::BlockingObjectStore> =
+            Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
+        litebucket_vfs::set_branch_ttl_with_store(client, &prefix, ttl_secs)
+            .map_err(|e| e.to_string())
     })
     .await??;
     println!("{}", serde_json::to_string_pretty(&report)?);

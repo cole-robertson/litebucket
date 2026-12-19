@@ -293,6 +293,36 @@ export function gcBranches(parentPrefix = null, { dryRun = false } = {}) {
   return res;
 }
 
+export function diffPrefixes(basePrefix, branchPrefix, { includeTables = false } = {}) {
+  const res = JSON.parse(addon().diffPrefixes(basePrefix, branchPrefix, includeTables));
+  if (res && res.ok === false) {
+    throw new Error(res.error || 'LiteBucket diffPrefixes failed');
+  }
+  return res;
+}
+
+export function promoteBranch(
+  branchPrefix,
+  targetPrefix,
+  { expectTargetTxid = null, force = false } = {}
+) {
+  const res = JSON.parse(
+    addon().promoteBranch(branchPrefix, targetPrefix, expectTargetTxid, force)
+  );
+  if (res && res.ok === false) {
+    throw new Error(res.error || 'LiteBucket promoteBranch failed');
+  }
+  return res;
+}
+
+export function setBranchTtl(prefix, ttlSeconds = null) {
+  const res = JSON.parse(addon().setBranchTtl(prefix, ttlSeconds));
+  if (res && res.ok === false) {
+    throw new Error(res.error || 'LiteBucket setBranchTtl failed');
+  }
+  return res;
+}
+
 export function prometheusMetrics() {
   return addon().prometheusMetrics();
 }

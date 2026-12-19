@@ -1,5 +1,13 @@
 import crypto from 'node:crypto';
-import { openDatabase, branch, gcBranches, shredPrefix } from './index.mjs';
+import {
+  openDatabase,
+  branch,
+  gcBranches,
+  shredPrefix,
+  diffPrefixes,
+  promoteBranch,
+  setBranchTtl,
+} from './index.mjs';
 
 /**
  * Create an async remote callback compatible with `drizzle-orm/sqlite-proxy`:
@@ -161,5 +169,28 @@ export class AgentStateBrancher {
 
   reapExpired({ dryRun = false } = {}) {
     return gcBranches(this.basePrefix, { dryRun });
+  }
+
+  diff(branchPrefix, { includeTables = true } = {}) {
+    return diffPrefixes(this.basePrefix, branchPrefix, { includeTables });
+  }
+
+  promote(branchPrefix, { expectParentTxid = null, force = false, shredAfter = true } = {}) {
+    const rep = promoteBranch(branchPrefix, this.basePrefix, {
+      expectTargetTxid: expectParentTxid,
+      force,
+    });
+    if (shredAfter) {
+      try {
+        shredPrefix(branchPrefix);
+      } catch {
+        // best-effort cleanup after atomic promote
+      }
+    }
+    return rep;
+  }
+
+  setTtl(branchPrefix, ttlSeconds = null) {
+    return setBranchTtl(branchPrefix, ttlSeconds);
   }
 }

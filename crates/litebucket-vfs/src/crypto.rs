@@ -191,6 +191,15 @@ impl EncryptionKey {
         key
     }
 
+    /// Constant-time comparison of the primary 256-bit key material.
+    pub(crate) fn primary_key_eq(&self, other: &Self) -> bool {
+        let mut diff = 0u8;
+        for (a, b) in self.raw_bytes.iter().zip(other.raw_bytes.iter()) {
+            diff |= a ^ b;
+        }
+        diff == 0
+    }
+
     fn dek_aad(prefix: &str) -> Vec<u8> {
         let clean = prefix.trim().trim_matches('/');
         format!("litebucket-dek-v1:{clean}").into_bytes()

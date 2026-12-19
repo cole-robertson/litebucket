@@ -90,6 +90,20 @@ export function gcBranches(
   parentPrefix?: string | null,
   options?: GcBranchesOptions
 ): Record<string, unknown>;
+export function diffPrefixes(
+  basePrefix: string,
+  branchPrefix: string,
+  options?: { includeTables?: boolean }
+): Record<string, unknown>;
+export function promoteBranch(
+  branchPrefix: string,
+  targetPrefix: string,
+  options?: { expectTargetTxid?: number | null; force?: boolean }
+): Record<string, unknown>;
+export function setBranchTtl(
+  prefix: string,
+  ttlSeconds?: number | null
+): Record<string, unknown>;
 export function prometheusMetrics(): string;
 export function doctor(): Record<string, unknown>;
 export function lastError(): string | null;
