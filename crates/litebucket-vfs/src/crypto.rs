@@ -12,10 +12,29 @@
 
 use std::sync::Arc;
 
+use aes_gcm::aead::rand_core::RngCore;
 use aes_gcm::aead::{Aead, AeadCore, AeadInPlace, KeyInit, OsRng, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+/// AES-256-GCM envelope-wrapped Data Encryption Key (DEK) stored in `manifest.json`.
+///
+/// Enables **1-PUT O(1) master KEK rotation** (`litebucket rekey --envelope`) without rewriting
+/// any snapshot chunks or LTX frames, regardless of database size (1 MB or 100 GB).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WrappedDek {
+    /// Envelope schema version (currently `1`).
+    pub version: u8,
+    /// Optional operator-defined KEK identifier or KMS key version label (e.g. `"v2"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kek_id: Option<String>,
+    /// Base64-encoded 96-bit CSPRNG AES-GCM nonce.
+    pub nonce_b64: String,
+    /// Base64-encoded AES-256-GCM ciphertext + 16-byte authentication tag wrapping the 32-byte DEK.
+    pub ciphertext_b64: String,
+}
 
 pub const AES_GCM_NONCE_LEN: usize = 12;
 pub const AES_GCM_TAG_LEN: usize = 16;
@@ -161,6 +180,103 @@ impl EncryptionKey {
             cipher: Arc::new(cipher),
             fallback_keys: Vec::new(),
         }
+    }
+
+    /// Generate a cryptographically random 256-bit Data Encryption Key (DEK) from the OS CSPRNG.
+    pub fn generate_random() -> Self {
+        let mut raw = [0u8; 32];
+        OsRng.fill_bytes(&mut raw);
+        let key = Self::from_bytes(raw);
+        zeroize_bytes(&mut raw);
+        key
+    }
+
+    fn dek_aad(prefix: &str) -> Vec<u8> {
+        let clean = prefix.trim().trim_matches('/');
+        format!("litebucket-dek-v1:{clean}").into_bytes()
+    }
+
+    /// Wrap a per-database Data Encryption Key (DEK) with this Key Encryption Key (KEK) using
+    /// AES-256-GCM and AAD bound to `prefix` (preventing cross-tenant DEK replay).
+    pub fn wrap_dek(
+        &self,
+        dek: &EncryptionKey,
+        prefix: &str,
+        kek_id: Option<String>,
+    ) -> Result<WrappedDek, String> {
+        let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+        let aad = Self::dek_aad(prefix);
+        let ct = self
+            .cipher
+            .encrypt(
+                &nonce,
+                Payload {
+                    msg: &dek.raw_bytes,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| "AES-256-GCM DEK wrap failed".to_string())?;
+        Ok(WrappedDek {
+            version: 1,
+            kek_id: kek_id.filter(|s| !s.trim().is_empty()),
+            nonce_b64: base64::engine::general_purpose::STANDARD.encode(nonce.as_slice()),
+            ciphertext_b64: base64::engine::general_purpose::STANDARD.encode(ct),
+        })
+    }
+
+    /// Unwrap a [`WrappedDek`] using this KEK (or any attached `with_previous` rotation fallback),
+    /// verifying AAD bound to `prefix`. Fails closed on wrong KEK, wrong prefix, or tampering.
+    pub fn unwrap_dek(&self, wrapped: &WrappedDek, prefix: &str) -> Result<EncryptionKey, String> {
+        if wrapped.version != 1 {
+            return Err(format!(
+                "unsupported wrapped DEK envelope version {} (expected 1)",
+                wrapped.version
+            ));
+        }
+        let nonce_bytes = base64::engine::general_purpose::STANDARD
+            .decode(wrapped.nonce_b64.trim())
+            .map_err(|e| format!("invalid wrapped DEK nonce base64: {e}"))?;
+        if nonce_bytes.len() != AES_GCM_NONCE_LEN {
+            return Err(format!(
+                "invalid wrapped DEK nonce length {} (expected {AES_GCM_NONCE_LEN})",
+                nonce_bytes.len()
+            ));
+        }
+        let ct = base64::engine::general_purpose::STANDARD
+            .decode(wrapped.ciphertext_b64.trim())
+            .map_err(|e| format!("invalid wrapped DEK ciphertext base64: {e}"))?;
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let aad = Self::dek_aad(prefix);
+        let try_cipher = |cipher: &Aes256Gcm| -> Option<EncryptionKey> {
+            let mut plain = cipher
+                .decrypt(
+                    nonce,
+                    Payload {
+                        msg: &ct,
+                        aad: &aad,
+                    },
+                )
+                .ok()?;
+            if plain.len() != 32 {
+                zeroize_bytes(&mut plain);
+                return None;
+            }
+            let mut raw = [0u8; 32];
+            raw.copy_from_slice(&plain);
+            zeroize_bytes(&mut plain);
+            let k = EncryptionKey::from_bytes(raw);
+            zeroize_bytes(&mut raw);
+            Some(k)
+        };
+        if let Some(k) = try_cipher(&self.cipher) {
+            return Ok(k);
+        }
+        for (_, fb_cipher) in &self.fallback_keys {
+            if let Some(k) = try_cipher(fb_cipher) {
+                return Ok(k);
+            }
+        }
+        Err("DEK unwrap failed: wrong KEK, wrong prefix, or tampered manifest envelope".into())
     }
 
     /// Attach a previous key (and any legacy fallback keys it carries) for zero-downtime key
@@ -599,5 +715,45 @@ mod tests {
                 .unwrap(),
             plain_legacy
         );
+    }
+
+    #[test]
+    fn envelope_wrap_unwrap_binds_prefix_and_supports_kek_rotation() {
+        let kek_v1 = EncryptionKey::from_bytes([0x11; 32]);
+        let kek_v2 = EncryptionKey::from_bytes([0x22; 32]);
+        let wrong_kek = EncryptionKey::from_bytes([0x33; 32]);
+        let dek = EncryptionKey::generate_random();
+
+        let wrapped = kek_v1
+            .wrap_dek(&dek, "tenants/acme/main", Some("kek-v1".into()))
+            .unwrap();
+        assert_eq!(wrapped.version, 1);
+        assert_eq!(wrapped.kek_id.as_deref(), Some("kek-v1"));
+
+        // Unwrap succeeds with exact KEK + prefix and yields identical page encryption key
+        let unwrapped = kek_v1.unwrap_dek(&wrapped, "tenants/acme/main/").unwrap();
+        let page = vec![0xABu8; 4096];
+        let ct = dek.encrypt_page(1, 1, 1, false, &page).unwrap();
+        assert_eq!(unwrapped.decrypt_page(1, 1, 1, 4096, false, &ct).unwrap(), page);
+
+        // Cross-tenant prefix replay MUST fail closed!
+        assert!(kek_v1.unwrap_dek(&wrapped, "tenants/evil/main").is_err());
+        // Wrong KEK MUST fail closed!
+        assert!(wrong_kek.unwrap_dek(&wrapped, "tenants/acme/main").is_err());
+
+        // Fallback KEK works for zero-downtime rollout
+        let kek_v2_with_fallback = kek_v2.clone().with_previous(kek_v1.clone());
+        let unwrapped_fb = kek_v2_with_fallback
+            .unwrap_dek(&wrapped, "tenants/acme/main")
+            .unwrap();
+        assert_eq!(unwrapped_fb.decrypt_page(1, 1, 1, 4096, false, &ct).unwrap(), page);
+
+        // Re-wrap under KEK v2 -> old KEK v1 fails, new KEK v2 succeeds!
+        let wrapped_v2 = kek_v2
+            .wrap_dek(&unwrapped_fb, "tenants/acme/main", Some("kek-v2".into()))
+            .unwrap();
+        assert!(kek_v1.unwrap_dek(&wrapped_v2, "tenants/acme/main").is_err());
+        let unwrapped_v2 = kek_v2.unwrap_dek(&wrapped_v2, "tenants/acme/main").unwrap();
+        assert_eq!(unwrapped_v2.decrypt_page(1, 1, 1, 4096, false, &ct).unwrap(), page);
     }
 }

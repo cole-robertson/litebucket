@@ -18,6 +18,7 @@ on:
 
 permissions:
   contents: write
+  id-token: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -270,19 +271,30 @@ jobs:
           for tgz in dist-all/litebucket-node-*.tgz dist-all/litebucket-*.tgz; do
             [ -e "$tgz" ] || continue
             echo "Publishing $tgz..."
-            npm publish "$tgz" --access public || echo "Already published or skipped: $tgz"
+            npm publish "$tgz" --access public --provenance || echo "Already published or skipped: $tgz"
           done
-      - name: Idempotently publish Python wheels to PyPI
+      - name: Idempotently publish Python wheels to PyPI (OIDC Trusted Publishing or PYPI_API_TOKEN)
         env:
           TWINE_USERNAME: __token__
           TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
+          PYPI_OIDC_ENABLED: ${{ vars.PYPI_OIDC_ENABLED }}
         run: |
-          if [ -z "$TWINE_PASSWORD" ]; then
-            echo "PYPI_API_TOKEN secret not set — skipping PyPI publish."
-            exit 0
+          if [ -n "$TWINE_PASSWORD" ]; then
+            python3 -m pip install --quiet twine
+            python3 -m twine upload --skip-existing dist-all/*.whl
+          elif [ "$PYPI_OIDC_ENABLED" = "true" ]; then
+            echo "PYPI_API_TOKEN not set; delegating to OIDC Trusted Publishing step."
+          else
+            echo "Neither PYPI_API_TOKEN secret nor PYPI_OIDC_ENABLED var is set — skipping PyPI publish."
           fi
-          python3 -m pip install --quiet twine
-          python3 -m twine upload --skip-existing dist-all/*.whl
+      - name: Publish Python wheels via PyPI OIDC Trusted Publishing
+        if: env.PYPI_API_TOKEN == '' && vars.PYPI_OIDC_ENABLED == 'true'
+        uses: pypa/gh-action-pypi-publish@release/v1
+        env:
+          PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
+        with:
+          packages-dir: dist-all/
+          skip-existing: true
       - name: Create or update GitHub Release with prebuilt CLI tarballs, gems, npm & Python wheels
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

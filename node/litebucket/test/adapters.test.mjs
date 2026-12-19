@@ -1,0 +1,121 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+import { openDatabase, branch, gcBranches, prefixExists } from '../index.mjs';
+import {
+  createDrizzleProxy,
+  wrapBetterSqlite3,
+  AgentStateBrancher,
+} from '../adapters.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+function startMockS3() {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [path.join(__dirname, 'mock_s3.mjs')], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let buf = '';
+    child.stdout.on('data', (chunk) => {
+      buf += chunk.toString();
+      const line = buf.split('\n')[0];
+      if (line.startsWith('READY ')) {
+        resolve({
+          endpoint: line.slice('READY '.length).trim(),
+          close: () =>
+            new Promise((r) => {
+              child.once('exit', () => r());
+              child.kill('SIGTERM');
+            }),
+        });
+      }
+    });
+    child.stderr.on('data', (d) => process.stderr.write(d));
+    child.once('error', reject);
+  });
+}
+
+test('Drizzle sqlite-proxy, better-sqlite3 compat, AgentStateBrancher CoW sandboxes & TTL gcBranches', async () => {
+  const mockS3 = await startMockS3();
+  const prevEnv = { ...process.env };
+  process.env.LITEBUCKET_BUCKET = 'node-adapters-bucket';
+  process.env.AWS_ACCESS_KEY_ID = 'testkey';
+  process.env.AWS_SECRET_ACCESS_KEY = 'testsecret';
+  process.env.AWS_REGION = 'us-east-1';
+  process.env.AWS_ENDPOINT_URL = mockS3.endpoint;
+  process.env.AWS_USE_PATH_STYLE_ENDPOINT = 'true';
+
+  const basePrefix = `adapters/${crypto.randomUUID()}`;
+  try {
+    const rawDb = openDatabase(basePrefix, { sync: 'strict', diskCacheMb: 0 });
+
+    // 1. better-sqlite3 compatibility shim (exec, pragma, nested transactions & rollback)
+    const bdb = wrapBetterSqlite3(rawDb);
+    bdb.exec('CREATE TABLE tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL)');
+    const insertMany = bdb.transaction((titles) => {
+      const ins = bdb.prepare('INSERT INTO tasks (title) VALUES (?)');
+      for (const t of titles) ins.run(t);
+    });
+    insertMany(['plan', 'build']);
+    assert.equal(bdb.prepare('SELECT COUNT(*) AS c FROM tasks').get().c, 2);
+
+    const failTx = bdb.transaction(() => {
+      bdb.prepare('INSERT INTO tasks (title) VALUES (?)').run('rolled-back');
+      throw new Error('boom');
+    });
+    assert.throws(() => failTx(), /boom/);
+    assert.equal(bdb.prepare('SELECT COUNT(*) AS c FROM tasks').get().c, 2);
+    assert.ok(bdb.pragma('page_size', { simple: true }) >= 4096);
+
+    // 2. Drizzle sqlite-proxy callback (`run`, `get`, `all`, `values`)
+    const drizzleCb = createDrizzleProxy(rawDb);
+    await drizzleCb('INSERT INTO tasks (title) VALUES (?)', ['ship'], 'run');
+    const one = await drizzleCb('SELECT title FROM tasks WHERE title = ?', ['ship'], 'get');
+    assert.deepEqual(one.rows, ['ship']);
+    const all = await drizzleCb('SELECT title FROM tasks ORDER BY id', [], 'all');
+    assert.deepEqual(all.rows, [['plan'], ['build'], ['ship']]);
+
+    // Trigger compaction so virtual CoW branching creates parent pins
+    rawDb.exec('PRAGMA litebucket_compact');
+    rawDb.close();
+
+    // 3. AgentStateBrancher: speculative sandbox auto-shreds on error & leaves base untouched!
+    const agent = new AgentStateBrancher(basePrefix, { defaultTtlSeconds: 60 });
+    await assert.rejects(
+      agent.withSandbox('bad-tool-call', async (sdb) => {
+        sdb.exec('DELETE FROM tasks');
+        throw new Error('tool validation failed');
+      }),
+      /tool validation failed/
+    );
+    assert.equal(prefixExists(`${basePrefix}/sandboxes/bad-tool-call`), false);
+
+    // Verify base DB is 100% intact!
+    const verifyBase = openDatabase(basePrefix, { sync: 'strict', diskCacheMb: 0 });
+    assert.equal(verifyBase.prepare('SELECT COUNT(*) AS c FROM tasks').get().c, 3);
+    verifyBase.close();
+
+    // 4. Branch with 1s TTL -> wait 1.15s -> gcBranches reaps it automatically!
+    const ephemPrefix = `${basePrefix}/sandboxes/ephemeral-ttl`;
+    const br = branch(basePrefix, ephemPrefix, { ttlSeconds: 1, force: true });
+    assert.equal(br.ok, true);
+    assert.equal(prefixExists(ephemPrefix), true);
+
+    await new Promise((r) => setTimeout(r, 1150));
+    const gc = gcBranches(basePrefix);
+    assert.equal(gc.ok, true);
+    assert.equal(gc.expired_branches, 1);
+    assert.deepEqual(gc.reaped_prefixes, [ephemPrefix]);
+    assert.equal(prefixExists(ephemPrefix), false);
+  } finally {
+    for (const k of Object.keys(process.env)) {
+      if (!(k in prevEnv)) delete process.env[k];
+    }
+    Object.assign(process.env, prevEnv);
+    await mockS3.close();
+  }
+});

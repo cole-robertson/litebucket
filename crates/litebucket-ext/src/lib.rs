@@ -1032,6 +1032,25 @@ pub unsafe extern "C" fn litebucket_branch(
     out_buf: *mut c_char,
     out_cap: usize,
 ) -> isize {
+    unsafe { litebucket_branch_with_ttl(from_prefix, to_prefix, copy, force, 0, out_buf, out_cap) }
+}
+
+/// C-ABI export creating an instant 1-PUT virtual CoW branch (`copy == 0`) with optional wall-clock
+/// expiration `ttl_secs` (`0` = no TTL) or a materialized clone (`copy != 0`).
+///
+/// # Safety
+/// `from_prefix` and `to_prefix` must be valid NUL-terminated UTF-8 C strings; `out_buf` must be
+/// writable for `out_cap` bytes if non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn litebucket_branch_with_ttl(
+    from_prefix: *const c_char,
+    to_prefix: *const c_char,
+    copy: c_int,
+    force: c_int,
+    ttl_secs: u64,
+    out_buf: *mut c_char,
+    out_cap: usize,
+) -> isize {
     ffi_catch(-1, || {
         if from_prefix.is_null() || to_prefix.is_null() {
             let err = serde_json::json!({ "ok": false, "error": "from_prefix and to_prefix are required" }).to_string();
@@ -1072,7 +1091,7 @@ pub unsafe extern "C" fn litebucket_branch(
                 )
                 .map_err(|e| e.to_string())
             } else {
-                litebucket_vfs::branch_sqlite_prefix_with_store_keys(
+                litebucket_vfs::branch_sqlite_prefix_with_store_ttl(
                     store,
                     from_str,
                     to_str,
@@ -1081,6 +1100,7 @@ pub unsafe extern "C" fn litebucket_branch(
                     key.clone(),
                     key,
                     true,
+                    (ttl_secs > 0).then_some(ttl_secs),
                 )
                 .map_err(|e| e.to_string())
             }
@@ -1092,6 +1112,59 @@ pub unsafe extern "C" fn litebucket_branch(
                     obj.insert("ok".to_string(), serde_json::Value::Bool(true));
                 }
                 val.to_string()
+            }
+            Err(e) => serde_json::json!({ "ok": false, "error": e }).to_string(),
+        };
+        write_c_string_to_buf(&json, out_buf, out_cap)
+    })
+}
+
+/// C-ABI export reaping expired ephemeral CoW branches (`litebucket branch --ttl`).
+/// Pass NULL or empty string for `parent_prefix` to scan all prefixes in the bucket.
+///
+/// # Safety
+/// `parent_prefix`, if non-null, must be a valid NUL-terminated UTF-8 C string; `out_buf` must be
+/// writable for `out_cap` bytes if non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn litebucket_gc_branches(
+    parent_prefix: *const c_char,
+    dry_run: c_int,
+    out_buf: *mut c_char,
+    out_cap: usize,
+) -> isize {
+    ffi_catch(-1, || {
+        let parent_opt = if parent_prefix.is_null() {
+            None
+        } else {
+            match unsafe { CStr::from_ptr(parent_prefix) }.to_str() {
+                Ok(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                Ok(_) => None,
+                Err(_) => {
+                    let err = serde_json::json!({ "ok": false, "error": "invalid UTF-8 parent_prefix" }).to_string();
+                    return write_c_string_to_buf(&err, out_buf, out_cap);
+                }
+            }
+        };
+        let res: Result<litebucket_vfs::BranchGcReport, String> = (|| {
+            let cfg = litebucket_cas::S3Config::from_env().map_err(|e| e.to_string())?;
+            let client = litebucket_cas::BlockingS3Client::new(cfg).map_err(|e| e.to_string())?;
+            let store: std::sync::Arc<dyn litebucket_cas::BlockingObjectStore> =
+                std::sync::Arc::new(client);
+            litebucket_vfs::gc_expired_branches_with_store(
+                store,
+                parent_opt.as_deref(),
+                None,
+                dry_run != 0,
+            )
+            .map_err(|e| e.to_string())
+        })();
+        let json = match res {
+            Ok(rep) => {
+                let mut v = serde_json::to_value(rep).unwrap_or_else(|_| serde_json::json!({}));
+                if let Some(map) = v.as_object_mut() {
+                    map.insert("ok".into(), serde_json::Value::Bool(true));
+                }
+                v.to_string()
             }
             Err(e) => serde_json::json!({ "ok": false, "error": e }).to_string(),
         };

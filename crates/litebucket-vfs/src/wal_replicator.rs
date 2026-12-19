@@ -1794,6 +1794,8 @@ impl WalReplicator {
                 db_checksum,
                 boot_pack_key,
                 parent_prefixes: Vec::new(),
+                expires_at_ms: None,
+                wrapped_dek: None,
             };
             let manifest_json = serde_json::to_vec(&manifest).unwrap();
             let ltx_bytes = encode_chunk_commit_ltx(

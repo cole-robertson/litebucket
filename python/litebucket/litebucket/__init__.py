@@ -134,6 +134,20 @@ def _configure_abi(lib: ctypes.CDLL) -> None:
     lib.litebucket_branch.argtypes = [c_char_p, c_char_p, c_int, c_int, ctypes.c_void_p, c_size_t]
     lib.litebucket_branch.restype = c_ssize_t
 
+    lib.litebucket_branch_with_ttl.argtypes = [
+        c_char_p,
+        c_char_p,
+        c_int,
+        c_int,
+        c_uint64,
+        ctypes.c_void_p,
+        c_size_t,
+    ]
+    lib.litebucket_branch_with_ttl.restype = c_ssize_t
+
+    lib.litebucket_gc_branches.argtypes = [c_char_p, c_int, ctypes.c_void_p, c_size_t]
+    lib.litebucket_gc_branches.restype = c_ssize_t
+
     lib.litebucket_prometheus_metrics.argtypes = [ctypes.c_void_p, c_size_t]
     lib.litebucket_prometheus_metrics.restype = c_ssize_t
 
@@ -275,6 +289,10 @@ def open_database(
     return sqlite3.connect(uri, uri=True, check_same_thread=check_same_thread)
 
 
+# Python DB-API ergonomic alias (`litebucket.connect(...)` == `litebucket.open_database(...)`)
+connect = open_database
+
+
 def effective_txid(prefix: str | None = None) -> int:
     val = int(_lib().litebucket_effective_txid(_c_opt_str(prefix)))
     return max(val, 0)
@@ -353,13 +371,16 @@ def branch(
     *,
     copy: bool = False,
     force: bool = False,
+    ttl_seconds: int | None = None,
 ) -> dict[str, Any]:
+    ttl_u64 = max(0, int(ttl_seconds)) if ttl_seconds is not None else 0
     raw = _read_c_buf(
-        lambda ptr, cap: _lib().litebucket_branch(
+        lambda ptr, cap: _lib().litebucket_branch_with_ttl(
             from_prefix.encode("utf-8"),
             to_prefix.encode("utf-8"),
             1 if copy else 0,
             1 if force else 0,
+            ttl_u64,
             ptr,
             cap,
         )
@@ -367,6 +388,26 @@ def branch(
     data = json.loads(raw)
     if data.get("ok") is False:
         raise RuntimeError(data.get("error") or "LiteBucket branch failed")
+    return data
+
+
+def gc_branches(
+    parent_prefix: str | None = None,
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Reap expired ephemeral CoW branches (`branch(..., ttl_seconds=...)`)."""
+    raw = _read_c_buf(
+        lambda ptr, cap: _lib().litebucket_gc_branches(
+            _c_opt_str(parent_prefix),
+            1 if dry_run else 0,
+            ptr,
+            cap,
+        )
+    )
+    data = json.loads(raw)
+    if data.get("ok") is False:
+        raise RuntimeError(data.get("error") or "LiteBucket gc_branches failed")
     return data
 
 

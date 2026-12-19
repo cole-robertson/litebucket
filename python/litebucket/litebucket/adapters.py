@@ -1,0 +1,156 @@
+"""Framework adapters & AI Agent 1-PUT CoW Checkpointer for LiteBucket Python.
+
+Zero extra third-party dependencies — works cleanly with SQLAlchemy, Django, FastAPI,
+LangGraph, OpenAI Agents, CrewAI, or plain stdlib `sqlite3`.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import re
+import sqlite3
+import uuid
+from typing import Any, Callable, Iterator
+
+from . import branch, connect, database_uri, gc_branches, load, shred_prefix
+
+
+def sqlalchemy_creator(
+    prefix_or_url: str,
+    *,
+    check_same_thread: bool = False,
+    **options: Any,
+) -> Callable[[], sqlite3.Connection]:
+    """Return a zero-dependency ``creator`` callable for SQLAlchemy::
+
+        from sqlalchemy import create_engine
+        from litebucket.adapters import sqlalchemy_creator
+
+        engine = create_engine("sqlite://", creator=sqlalchemy_creator("myapp/primary", sync="strict"))
+    """
+    load()
+
+    def _create() -> sqlite3.Connection:
+        return connect(prefix_or_url, check_same_thread=check_same_thread, **options)
+
+    return _create
+
+
+def django_database_config(
+    prefix: str,
+    *,
+    read_only: bool = False,
+    **options: Any,
+) -> dict[str, Any]:
+    """Return a ready-to-drop Django ``DATABASES['default']`` dict backed by LiteBucket Cloud VFS."""
+    load()
+    return {
+        "ENGINE": "django.db.backends.sqlite3",
+        "NAME": database_uri(prefix, read_only=read_only, **options),
+        "OPTIONS": {"uri": True},
+    }
+
+
+def _clean_slug(raw: str) -> str:
+    slug = re.sub(r"[^a-zA-Z0-9_-]", "-", raw.strip()).strip("-")
+    return (slug or uuid.uuid4().hex[:8])[:48]
+
+
+class AgentCheckpointStore:
+    """1-PUT virtual Copy-on-Write SQLite checkpointer & sandbox manager for AI agent runs.
+
+    Designed for LangGraph, OpenAI Agents, CrewAI, and custom tool-calling agents:
+    - Each checkpoint or speculative tool sandbox forks the full SQLite state in **1 S3 PUT**
+      (zero chunk copies, even on multi-GB databases).
+    - Failed speculative tool calls are automatically shredded on exception while leaving the
+      parent database untouched.
+    - Abandoned sandboxes carry an explicit wall-clock TTL (`ttl_seconds`) and are cleaned up via
+      :meth:`reap_expired` (`gc_branches`).
+    """
+
+    def __init__(
+        self,
+        base_prefix: str,
+        *,
+        default_ttl_seconds: int = 3600,
+        open_options: dict[str, Any] | None = None,
+    ) -> None:
+        self.base_prefix = str(base_prefix).strip().strip("/")
+        self.default_ttl_seconds = int(default_ttl_seconds)
+        self.open_options: dict[str, Any] = {
+            "sync": "strict",
+            "disk_cache_mb": 0,
+            **(open_options or {}),
+        }
+
+    def checkpoint_prefix(self, step_id: str) -> str:
+        return f"{self.base_prefix}/checkpoints/{_clean_slug(step_id)}"
+
+    def sandbox_prefix(self, run_id: str | None = None) -> str:
+        slug = _clean_slug(run_id or uuid.uuid4().hex[:8])
+        return f"{self.base_prefix}/sandboxes/{slug}"
+
+    def save_checkpoint(
+        self,
+        step_id: str,
+        *,
+        from_prefix: str | None = None,
+        ttl_seconds: int | None = None,
+        force: bool = True,
+    ) -> dict[str, Any]:
+        """Snapshot the current database state as a 1-PUT CoW branch checkpoint."""
+        src = from_prefix or self.base_prefix
+        dst = self.checkpoint_prefix(step_id)
+        ttl = self.default_ttl_seconds if ttl_seconds is None else ttl_seconds
+        rep = branch(src, dst, copy=False, force=force, ttl_seconds=ttl)
+        return {"prefix": dst, "report": rep}
+
+    def open_branch(
+        self,
+        branch_prefix: str,
+        *,
+        read_only: bool = False,
+        **extra_options: Any,
+    ) -> sqlite3.Connection:
+        opts = {**self.open_options, **extra_options}
+        return connect(branch_prefix, read_only=read_only, **opts)
+
+    @contextlib.contextmanager
+    def branch_sandbox(
+        self,
+        run_id: str | None = None,
+        *,
+        from_prefix: str | None = None,
+        ttl_seconds: int | None = None,
+        keep_on_success: bool = False,
+    ) -> Iterator[tuple[sqlite3.Connection, str]]:
+        """Context manager executing speculative agent tool calls on a 1-PUT CoW branch.
+
+        Yields ``(sqlite3.Connection, branch_prefix)``. Automatically shreds the branch on
+        any raised exception (or on exit when ``keep_on_success=False``).
+        """
+        src = from_prefix or self.base_prefix
+        dst = self.sandbox_prefix(run_id)
+        ttl = self.default_ttl_seconds if ttl_seconds is None else ttl_seconds
+        branch(src, dst, copy=False, force=True, ttl_seconds=ttl)
+        conn = self.open_branch(dst)
+        failed = False
+        try:
+            yield conn, dst
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            if failed or not keep_on_success:
+                try:
+                    shred_prefix(dst)
+                except Exception:
+                    pass
+
+    def reap_expired(self, *, dry_run: bool = False) -> dict[str, Any]:
+        """Reap expired checkpoints & sandboxes under ``base_prefix``."""
+        return gc_branches(self.base_prefix, dry_run=dry_run)

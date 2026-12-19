@@ -167,21 +167,53 @@ pub fn shred_prefix(prefix: String) -> Result<String> {
     Ok(serde_json::json!({ "deleted_objects": n }).to_string())
 }
 
-/// Create an instant 1-PUT virtual CoW branch (`copy = false`) or materialized server-side
-/// `CopyObject` clone (`copy = true`) from `from_prefix` to `to_prefix`. Returns JSON.
+/// Create an instant 1-PUT virtual CoW branch (`copy = false`) with optional expiration TTL
+/// (`ttl_seconds`) or a materialized server-side `CopyObject` clone (`copy = true`). Returns JSON.
 #[napi]
 pub fn branch(
     from_prefix: String,
     to_prefix: String,
     copy: Option<bool>,
     force: Option<bool>,
+    ttl_seconds: Option<i64>,
 ) -> Result<String> {
     let c_from = to_cstring(&from_prefix, "from_prefix")?;
     let c_to = to_cstring(&to_prefix, "to_prefix")?;
     let copy_i = c_int::from(copy.unwrap_or(false));
     let force_i = c_int::from(force.unwrap_or(false));
+    let ttl_u64 = ttl_seconds.unwrap_or(0).max(0) as u64;
     call_c_string_buf(|ptr, cap| unsafe {
-        litebucket_ext::litebucket_branch(c_from.as_ptr(), c_to.as_ptr(), copy_i, force_i, ptr, cap)
+        litebucket_ext::litebucket_branch_with_ttl(
+            c_from.as_ptr(),
+            c_to.as_ptr(),
+            copy_i,
+            force_i,
+            ttl_u64,
+            ptr,
+            cap,
+        )
+    })
+}
+
+/// Reap expired ephemeral CoW branches (`branch --ttl`). Pass `null`/`undefined` for `parent_prefix`
+/// to scan all prefixes in the bucket. Returns JSON report.
+#[napi]
+pub fn gc_branches(parent_prefix: Option<String>, dry_run: Option<bool>) -> Result<String> {
+    let c_parent = match parent_prefix.as_deref() {
+        Some(s) if !s.trim().is_empty() => Some(to_cstring(s, "parent_prefix")?),
+        _ => None,
+    };
+    let dry_i = c_int::from(dry_run.unwrap_or(false));
+    call_c_string_buf(|ptr, cap| unsafe {
+        litebucket_ext::litebucket_gc_branches(
+            c_parent
+                .as_ref()
+                .map(|c| c.as_ptr())
+                .unwrap_or(std::ptr::null()),
+            dry_i,
+            ptr,
+            cap,
+        )
     })
 }
 

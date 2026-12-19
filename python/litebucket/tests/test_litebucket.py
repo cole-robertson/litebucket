@@ -282,6 +282,53 @@ print(json.dumps({{"before": before, "after": after}}))
         self.assertEqual(db.execute("SELECT COUNT(*) FROM notes").fetchone()[0], 2)
         db.close()
 
+    def test_adapters_sqlalchemy_creator_agent_checkpoint_store_and_ttl_gc(self) -> None:
+        from litebucket.adapters import (
+            AgentCheckpointStore,
+            django_database_config,
+            sqlalchemy_creator,
+        )
+
+        base_prefix = f"py-adapters/{uuid.uuid4().hex[:8]}"
+
+        # 1. SQLAlchemy creator & Django config helper
+        creator = sqlalchemy_creator(base_prefix, sync="strict", disk_cache_mb=0)
+        conn = creator()
+        conn.execute("CREATE TABLE memory (id INTEGER PRIMARY KEY, fact TEXT NOT NULL)")
+        conn.execute("INSERT INTO memory VALUES (1, 'sky is blue')")
+        conn.commit()
+        conn.execute("PRAGMA litebucket_compact")
+        conn.close()
+
+        dj = django_database_config(base_prefix, sync="strict")
+        self.assertEqual(dj["ENGINE"], "django.db.backends.sqlite3")
+        self.assertIn("vfs=litebucket", dj["NAME"])
+
+        # 2. AgentCheckpointStore: speculative sandbox auto-shreds on exception & leaves base clean!
+        store = AgentCheckpointStore(base_prefix, default_ttl_seconds=60)
+        with self.assertRaises(RuntimeError):
+            with store.branch_sandbox("bad-step") as (sconn, spfx):
+                sconn.execute("DELETE FROM memory")
+                sconn.commit()
+                self.assertTrue(litebucket.prefix_exists(spfx))
+                raise RuntimeError("hallucinated tool call")
+
+        self.assertFalse(litebucket.prefix_exists(store.sandbox_prefix("bad-step")))
+
+        # Verify base memory intact
+        verify = litebucket.connect(base_prefix, sync="strict", disk_cache_mb=0)
+        self.assertEqual(verify.execute("SELECT COUNT(*) FROM memory").fetchone()[0], 1)
+        verify.close()
+
+        # 3. 1-second TTL checkpoint -> wait 1.15s -> reap_expired() shreds it cleanly!
+        cp = store.save_checkpoint("step-1", ttl_seconds=1)
+        self.assertTrue(litebucket.prefix_exists(cp["prefix"]))
+        time.sleep(1.15)
+        gc = store.reap_expired()
+        self.assertEqual(gc["expired_branches"], 1)
+        self.assertEqual(gc["reaped_prefixes"], [cp["prefix"]])
+        self.assertFalse(litebucket.prefix_exists(cp["prefix"]))
+
 
 if __name__ == "__main__":
     unittest.main()

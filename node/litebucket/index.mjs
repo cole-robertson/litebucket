@@ -163,6 +163,7 @@ export function databaseUri(prefix, options = {}) {
     readOnly: 'mode',
     pinTxid: 'pin_txid',
     tenantKeyId: 'tenant_key_id',
+    envelope: 'envelope',
     bucket: 'bucket',
     writeLease: 'write_lease',
     pollIntervalMs: 'poll_interval_ms',
@@ -272,10 +273,22 @@ export function shredPrefix(prefix) {
   return JSON.parse(addon().shredPrefix(prefix));
 }
 
-export function branch(fromPrefix, toPrefix, { copy = false, force = false } = {}) {
-  const res = JSON.parse(addon().branch(fromPrefix, toPrefix, copy, force));
+export function branch(
+  fromPrefix,
+  toPrefix,
+  { copy = false, force = false, ttlSeconds = null } = {}
+) {
+  const res = JSON.parse(addon().branch(fromPrefix, toPrefix, copy, force, ttlSeconds));
   if (res && res.ok === false) {
     throw new Error(res.error || 'LiteBucket branch failed');
+  }
+  return res;
+}
+
+export function gcBranches(parentPrefix = null, { dryRun = false } = {}) {
+  const res = JSON.parse(addon().gcBranches(parentPrefix, dryRun));
+  if (res && res.ok === false) {
+    throw new Error(res.error || 'LiteBucket gcBranches failed');
   }
   return res;
 }
