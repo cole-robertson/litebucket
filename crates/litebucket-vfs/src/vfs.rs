@@ -8677,6 +8677,19 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
             if g.has_staged() || !g.flushing_pages.is_empty() {
                 return;
             }
+            // Drop any frames already superseded by a local commit that landed while this
+            // background refresh was in flight, so we never stash a no-op pending refresh.
+            let frames: Vec<FetchedRemoteFrame> = frames
+                .into_iter()
+                .filter(|f| match f {
+                    FetchedRemoteFrame::Standard { hdr, .. } => hdr.max_txid > g.current_txid,
+                    FetchedRemoteFrame::ChunkCommit { max_txid, .. } => *max_txid > g.current_txid,
+                })
+                .collect();
+            if frames.is_empty() {
+                g.last_refresh = Some(Instant::now());
+                return;
+            }
             // CRITICAL SNAPSHOT ISOLATION: never swap `page_index` / evict `cache` while any
             // connection holds `SQLITE_LOCK_SHARED`! Defer until `shared_readers` becomes empty.
             g.standby_unchanged_polls = 0;
@@ -9128,7 +9141,13 @@ fn ensure_write_lease_unlocked(
         let snapshot_stale = (prev_lock >= ffi::SQLITE_LOCK_SHARED
             && (g.commits != shared_commits
                 || g.pager_reset_gen != shared_reset_gen
-                || g.pending_refresh.is_some()))
+                // Only block NEW writers (`!held_reserved_before`) on `pending_refresh`:
+                // once a writer already holds `RESERVED`, SQLite retains `RESERVED` across
+                // `SQLITE_BUSY` retries (so `apply_pending_refresh_if_idle()` could never run
+                // while `writer_owner.is_some()`, causing a self-deadlock!). Letting the
+                // already-RESERVED writer proceed to `xSync` is 100% safe because S3 CAS
+                // (`If-None-Match: *`) fences any genuinely stale remote txid cleanly.
+                || (!held_reserved_before && g.pending_refresh.is_some())))
             || last_seen_reset_gen != g.pager_reset_gen;
         if snapshot_stale {
             release_tentative_writer(&mut g);
@@ -9259,7 +9278,7 @@ fn ensure_write_lease_unlocked(
                 g.known_owner_id = Some(g.node_id.clone());
                 g.known_owner_addr = g.advertise_addr.clone();
                 if !remote_unchanged
-                    || g.pending_refresh.is_some()
+                    || (!held_reserved_before && g.pending_refresh.is_some())
                     || g.commits != shared_commits
                     || g.pager_reset_gen != shared_reset_gen
                     || last_seen_reset_gen != g.pager_reset_gen
@@ -11743,6 +11762,9 @@ unsafe extern "C" fn main_read(
                     let avail = (total_bytes - req_start).min(req_len as u64) as usize;
                     if pool.copy_range_fast(db_id, page_size, req_start, avail, out) {
                         state.fast_read_hits.fetch_add(1, Ordering::Relaxed);
+                        if i_ofst == 0 && avail >= 100 && f.last_seen_reset_gen != f.shared_reset_gen {
+                            f.last_seen_reset_gen = f.shared_reset_gen;
+                        }
                         if avail < req_len {
                             out[avail..].fill(0);
                             return ffi::SQLITE_IOERR_SHORT_READ;
@@ -11939,6 +11961,15 @@ unsafe extern "C" fn main_read(
             let token = 0x8000_0000_0000_0000u64 | (reset_gen & 0x7FFF_FFFF_FFFF_FFFF);
             out[0..8].copy_from_slice(&token.to_be_bytes());
             f.last_seen_reset_gen = reset_gen;
+        } else if i_ofst == 0
+            && avail >= 100
+            && f.lock_level >= ffi::SQLITE_LOCK_SHARED
+            && f.last_seen_reset_gen != f.shared_reset_gen
+        {
+            // Fresh connections with an empty SQLite PCache skip the 16-byte `dbFileVers` probe
+            // at offset 24 and read Page 1 directly at offset 0; sync `last_seen_reset_gen` to
+            // the generation observed when `SHARED` was acquired so `RESERVED` never livelocks.
+            f.last_seen_reset_gen = f.shared_reset_gen;
         }
 
         if avail < req_len {
