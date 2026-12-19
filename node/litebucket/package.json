@@ -1,6 +1,6 @@
 {
   "name": "litebucket",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Durable SQLite directly on S3 & Cloudflare R2 for Node.js 24+ (dual-load node:sqlite Cloud VFS + Gear 1 WAL replicator)",
   "license": "MIT",
   "type": "module",
@@ -21,10 +21,10 @@
     }
   },
   "optionalDependencies": {
-    "@litebucket/node-linux-x64-gnu": "0.4.0",
-    "@litebucket/node-linux-arm64-gnu": "0.4.0",
-    "@litebucket/node-darwin-arm64": "0.4.0",
-    "@litebucket/node-darwin-x64": "0.4.0"
+    "@litebucket/node-linux-x64-gnu": "0.5.0",
+    "@litebucket/node-linux-arm64-gnu": "0.5.0",
+    "@litebucket/node-darwin-arm64": "0.5.0",
+    "@litebucket/node-darwin-x64": "0.5.0"
   },
   "engines": {
     "node": ">=24.0.0"

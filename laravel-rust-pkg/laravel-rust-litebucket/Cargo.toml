@@ -17,4 +17,4 @@ default = ["tenanted"]
 tenanted = ["laravel-litebucket/tenanted"]
 
 [dependencies]
-laravel-litebucket = { version = "0.6.1", path = "../laravel-litebucket", default-features = false }
+laravel-litebucket = { version = "0.7.0", path = "../laravel-litebucket", default-features = false }
