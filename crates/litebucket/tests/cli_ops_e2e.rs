@@ -675,3 +675,94 @@ async fn cli_replicate_metrics_healthz_ready_and_sigterm_rpo_zero() {
     assert_eq!(sql_json["rows"][1]["msg"], "live-wal-event");
     assert_eq!(sql_json["rows"][2]["msg"], "final-rpo-zero-event");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_branch_ttl_gc_and_envelope_1put_rekey() {
+    let s3 = MockS3::default();
+    let (addr, _srv) = s3.clone().start().await;
+    let endpoint = format!("http://{addr}");
+    let tmp = TempDirGuard::new("branch-ttl-env");
+
+    let db_path = tmp.path().join("src.sqlite3");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
+             INSERT INTO docs VALUES (1, 'hello-envelope');",
+        )
+        .unwrap();
+    }
+
+    let kek_v1 = "1111111111111111111111111111111111111111111111111111111111111111";
+    let kek_v2 = "2222222222222222222222222222222222222222222222222222222222222222";
+    let kek_v3 = "3333333333333333333333333333333333333333333333333333333333333333";
+
+    // 1. Push encrypted DB, migrate to envelope encryption, then perform a 1-PUT KEK rotation!
+    let push_out = cli_cmd(&endpoint)
+        .env("LITEBUCKET_ENCRYPTION_KEY", kek_v1)
+        .args(["push", "--prefix", "ops/main", db_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(push_out.status.success(), "{}", String::from_utf8_lossy(&push_out.stderr));
+
+    let mig_out = cli_cmd(&endpoint)
+        .env("LITEBUCKET_PREVIOUS_ENCRYPTION_KEY", kek_v1)
+        .env("LITEBUCKET_ENCRYPTION_KEY", kek_v2)
+        .args(["rekey", "--prefix", "ops/main", "--envelope", "--kek-id", "kms-v2"])
+        .output()
+        .unwrap();
+    assert!(mig_out.status.success(), "{}", String::from_utf8_lossy(&mig_out.stderr));
+    let mig_json: serde_json::Value = serde_json::from_slice(&mig_out.stdout).unwrap();
+    assert_eq!(mig_json["mode"], "migrated_to_envelope");
+
+    // Second rotation MUST be pure 1-PUT O(1) with 0 chunks rewritten!
+    let rot_out = cli_cmd(&endpoint)
+        .env("LITEBUCKET_PREVIOUS_ENCRYPTION_KEY", kek_v2)
+        .env("LITEBUCKET_ENCRYPTION_KEY", kek_v3)
+        .args(["rekey", "--prefix", "ops/main", "--envelope", "--kek-id", "kms-v3"])
+        .output()
+        .unwrap();
+    assert!(rot_out.status.success(), "{}", String::from_utf8_lossy(&rot_out.stderr));
+    let rot_json: serde_json::Value = serde_json::from_slice(&rot_out.stdout).unwrap();
+    assert_eq!(rot_json["mode"], "envelope_1put");
+    assert_eq!(rot_json["chunks_rewritten"], 0);
+    assert_eq!(rot_json["s3_puts"], 1);
+
+    // 2. Branch with 1-second TTL, verify SQL read under KEK v3, wait 1.1s, then `gc-branches` reaps it!
+    let br_out = cli_cmd(&endpoint)
+        .env("LITEBUCKET_ENCRYPTION_KEY", kek_v3)
+        .args([
+            "branch",
+            "--from",
+            "ops/main",
+            "--to",
+            "ops/pr-99",
+            "--ttl",
+            "1s",
+        ])
+        .output()
+        .unwrap();
+    assert!(br_out.status.success(), "{}", String::from_utf8_lossy(&br_out.stderr));
+    let br_json: serde_json::Value = serde_json::from_slice(&br_out.stdout).unwrap();
+    assert_eq!(br_json["virtual_branch"], true);
+
+    let sql_out = cli_cmd(&endpoint)
+        .env("LITEBUCKET_ENCRYPTION_KEY", kek_v3)
+        .args(["sql", "--prefix", "ops/pr-99", "SELECT body FROM docs"])
+        .output()
+        .unwrap();
+    assert!(sql_out.status.success(), "{}", String::from_utf8_lossy(&sql_out.stderr));
+    let sql_json: serde_json::Value = serde_json::from_slice(&sql_out.stdout).unwrap();
+    assert_eq!(sql_json["rows"][0]["body"], "hello-envelope");
+
+    tokio::time::sleep(Duration::from_millis(1150)).await;
+
+    let gc_out = cli_cmd(&endpoint)
+        .args(["gc-branches", "--prefix", "ops/main"])
+        .output()
+        .unwrap();
+    assert!(gc_out.status.success(), "{}", String::from_utf8_lossy(&gc_out.stderr));
+    let gc_json: serde_json::Value = serde_json::from_slice(&gc_out.stdout).unwrap();
+    assert_eq!(gc_json["expired_branches"], 1);
+    assert_eq!(gc_json["reaped_prefixes"][0], "ops/pr-99");
+}

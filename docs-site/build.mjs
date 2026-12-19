@@ -17,9 +17,11 @@ import { createHighlighter } from 'shiki';
 const here = dirname(fileURLToPath(import.meta.url));
 
 const SITE = 'https://litebucket.dev';
-const VERSION = '0.5.3'; // laravel-litebucket
-const CLI_VERSION = '0.3.2'; // litebucket
-const GEM_VERSION = '0.3.1'; // litebucket RubyGem
+const VERSION = '0.6.1'; // laravel-litebucket
+const CLI_VERSION = '0.4.0'; // litebucket
+const GEM_VERSION = '0.4.0'; // litebucket RubyGem
+const NODE_VERSION = '0.4.0'; // litebucket npm
+const PYTHON_VERSION = '0.4.0'; // litebucket PyPI
 const LINKS = {
   demo: 'https://demo.litebucket.dev',
   github: 'https://github.com/cole-robertson/litebucket',
@@ -37,9 +39,9 @@ const strip = (s) => s.replace(/<[^>]+>/g, ' ').replace(/&lt;/g, '<').replace(/&
 
 const highlighter = await createHighlighter({
   themes: ['vitesse-dark'],
-  langs: ['rust', 'bash', 'dotenv', 'yaml', 'toml'],
+  langs: ['rust', 'bash', 'dotenv', 'yaml', 'toml', 'javascript', 'python', 'ruby'],
 });
-const LANG_LABEL = { rust: 'Rust', bash: 'Shell', dotenv: '.env', yaml: 'YAML', toml: 'TOML', text: 'Text' };
+const LANG_LABEL = { rust: 'Rust', bash: 'Shell', dotenv: '.env', yaml: 'YAML', toml: 'TOML', javascript: 'JavaScript', python: 'Python', ruby: 'Ruby', text: 'Text' };
 
 const ICON = {
   sun: '<svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="3.5"/><path d="M10 1.5v2M10 16.5v2M1.5 10h2M16.5 10h2M4 4l1.4 1.4M14.6 14.6 16 16M4 16l1.4-1.4M14.6 5.4 16 4"/></svg>',
@@ -668,6 +670,86 @@ LiteBucket.branch(from: "prod/main", to: "preview/pr-42")
 # Multi-replica Primary->Standby push invalidations (POST /_litebucket/notify)
 # auto-register standbys via signed X-LiteBucket-Peer (or LITEBUCKET_STANDBY_PEERS).`, 'ruby', 'Rails 8+ Cloud VFS setup')}
 
+${h3('node-python', 'Node.js 24+ (node:sqlite) & Python 3 (sqlite3)')}
+<p>First-class prebuilt native packages ship for <strong>Node.js 24+</strong> (single dual-load N-API + <code>node:sqlite</code> VFS) and <strong>Python 3.9+</strong> (zero-dependency <code>ctypes</code> + stdlib <code>sqlite3</code>) — including Cloud VFS, in-process Gear 1 WAL replication, multi-replica write-forwarding middleware, Drizzle / SQLAlchemy adapters, and 1-PUT CoW branching for AI agent sandboxes:</p>
+${tabs([
+  {
+    label: 'Node.js 24 + Drizzle & AI Agents',
+    lang: 'javascript',
+    file: 'app.mjs',
+    code: `import { openDatabase, branch, gcBranches } from 'litebucket';
+import { createWriteForwardingMiddleware } from 'litebucket/middleware';
+import { createDrizzleProxy, wrapBetterSqlite3, AgentStateBrancher } from 'litebucket/adapters';
+
+// Cloud VFS (zero local disk, 1-PUT envelope encryption enabled)
+const sqlite = openDatabase('myapp/primary', { sync: 'strict', envelope: true });
+
+// Works directly with Drizzle ORM (drizzle-orm/sqlite-proxy) or better-sqlite3 ergonomics
+const proxy = createDrizzleProxy(sqlite);
+const compat = wrapBetterSqlite3(sqlite);
+
+// 1-PUT CoW branch with automatic 24h TTL + expired-branch reaper
+branch('myapp/primary', 'myapp/pr-42', { ttlSeconds: 86400 });
+gcBranches('myapp/primary');
+
+// AI agent speculative sandbox: auto-shreds on error, leaves base DB untouched
+const agent = new AgentStateBrancher('myapp/primary', { defaultTtlSeconds: 3600 });
+await agent.withSandbox('tool-step-1', async (sandboxDb) => {
+  sandboxDb.prepare('INSERT INTO notes (body) VALUES (?)').run('speculative');
+});`,
+  },
+  {
+    label: 'Python 3 + SQLAlchemy & AI Agents',
+    lang: 'python',
+    file: 'app.py',
+    code: `import litebucket
+from litebucket.middleware import WriteForwardingMiddleware
+from litebucket.adapters import sqlalchemy_creator, AgentCheckpointStore
+
+# Cloud VFS (zero local disk, stdlib sqlite3)
+conn = litebucket.connect("myapp/primary", sync="strict", envelope=True)
+
+# Drop-in SQLAlchemy creator (zero extra deps)
+# engine = create_engine("sqlite://", creator=sqlalchemy_creator("myapp/primary"))
+
+# FastAPI / Starlette ASGI write-forwarding middleware
+# app = WriteForwardingMiddleware(app, prefix="myapp/primary")
+
+# AI Agent 1-PUT CoW Checkpointer (LangGraph / OpenAI Agents / CrewAI)
+store = AgentCheckpointStore("myapp/primary", default_ttl_seconds=3600)
+cp = store.save_checkpoint("step-1", ttl_seconds=3600)
+with store.branch_sandbox("speculative-tool") as (sconn, branch_prefix):
+    sconn.execute("UPDATE state SET value = ?", ("candidate",))
+    sconn.commit()
+store.reap_expired()`,
+  },
+  {
+    label: 'Ops: AWS IAM, verify --deep, Litestream & 1-PUT Rekey',
+    lang: 'bash',
+    file: 'Shell',
+    code: `# Zero-secret AWS ECS/EKS/EC2 IAM (only LITEBUCKET_BUCKET needed!)
+export LITEBUCKET_BUCKET=my-prod-sqlite
+
+# Gear 1 WAL replicator with persisted WAL resume, lossless checkpoints & Prometheus /metrics
+litebucket replicate /data --metrics-addr 127.0.0.1:9100 --max-lag-secs 30 -- ./your-app
+
+# Zero-disk streaming deep verification (full or sampled)
+litebucket verify --prefix prod/main --deep
+litebucket verify --prefix prod/main --deep --sample-pages 64
+
+# Zero-bloat migration from Litestream v0.5+ (local dir or s3://prefix)
+litebucket import-litestream --from /var/backups/litestream --to prod/main
+
+# Ephemeral 1-PUT CoW branches with TTL + auto-reaper
+litebucket branch --from prod/main --to preview/pr-42 --ttl 24h
+litebucket gc-branches --prefix prod/main
+
+# 1-PUT O(1) Envelope KEK rotation (0 chunks rewritten even on 100 GB DBs!)
+LITEBUCKET_PREVIOUS_ENCRYPTION_KEY=$OLD_KEK LITEBUCKET_ENCRYPTION_KEY=$NEW_KEK \\
+  litebucket rekey --prefix prod/main --envelope --kek-id kms-v2`,
+  },
+])}
+
 ${h3('kamal', 'Kamal or any VPS (CLI or Cloud VFS)')}
 <p>For non-Ruby apps on a VPS, supervise your process with one command (auto-discovers <code>production.sqlite3</code> + <code>tenants/</code> + <code>litebucket.lock</code>):</p>
 ${code(`litebucket replicate /data -- ./your-app`, 'bash')}
@@ -712,6 +794,9 @@ ${table(['Variable', 'Default', 'Purpose'], [
   ['<code>LITEBUCKET_RETAIN_TXIDS</code>', '<code>32</code>', 'Transactions kept for PITR during GC.'],
   ['<code>LITEBUCKET_RETAIN_HOURS</code>', '<code>168</code> (Disk) / off (VFS)', 'Wall-clock PITR retention window in hours (<code>168</code> = 7 days with 5m L1 / 1h L2 rollups).'],
   ['<code>LITEBUCKET_ENCRYPTION_KEY</code>', 'off', 'AES-256-GCM key: 64-char hex, base64, or <code>pass:</code> (600k PBKDF2).'],
+  ['<code>LITEBUCKET_ENCRYPTION_ENVELOPE</code>', 'off', 'Wrap a random per-DB DEK in <code>manifest.json</code> so future KEK rotations take 1 S3 PUT (<code>rekey --envelope</code>).'],
+  ['<code>LITEBUCKET_AWS_IMDS</code>', 'off', 'Enable EC2 IMDSv2 dynamic IAM credentials (ECS Task Roles &amp; EKS IRSA auto-detect automatically).'],
+  ['<code>LITEBUCKET_METRICS_ADDR</code>', 'off', 'Expose Gear 1 Prometheus <code>/metrics</code>, <code>/healthz</code>, and <code>/ready</code> HTTP endpoints in <code>litebucket replicate</code>.'],
   ['<code>LITEBUCKET_PREVIOUS_ENCRYPTION_KEY</code>', '—', 'Old key, read-only fallback during rotation.'],
   ['<code>LITEBUCKET_TENANT_KEY_ID</code>', '—', 'Default tenant for CLI and Artisan key derivation.'],
   ['<code>LITEBUCKET_ADVERTISE_ADDR</code>', '—', 'This replica\'s private URL; enables HMAC write forwarding, push invalidations &amp; RYW cookies.'],
@@ -895,7 +980,7 @@ ${sectionHtml}
       <li><a href="/llms-full.txt">llms-full.txt</a></li>
     </ul></div>
   </div>
-  <div class="footer-base"><span>laravel-litebucket v${VERSION} · litebucket CLI v${CLI_VERSION} · RubyGem v${GEM_VERSION}</span><span>Not an official Laravel project.</span></div>
+  <div class="footer-base"><span>laravel-litebucket v${VERSION} · litebucket CLI v${CLI_VERSION} · RubyGem v${GEM_VERSION} · npm v${NODE_VERSION} · PyPI v${PYTHON_VERSION}</span><span>Not an official Laravel project.</span></div>
 </footer>
 
 <div class="search-overlay" id="search" hidden>

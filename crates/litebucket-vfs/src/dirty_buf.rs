@@ -123,6 +123,10 @@ impl DirtyPageBuffer {
         self.page_size = page_size;
     }
 
+    pub fn set_encryption_key(&mut self, key: Option<EncryptionKey>) {
+        self.encryption_key = key;
+    }
+
     pub fn is_empty(&self) -> bool {
         self.ram.is_empty() && self.spill.as_ref().map(|s| s.offsets.is_empty()).unwrap_or(true)
     }

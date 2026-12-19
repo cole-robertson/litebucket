@@ -17,7 +17,7 @@ use thiserror::Error;
 use tracing::{debug, info, warn};
 
 use crate::cache::{DbPageCache, SharedRamCache};
-use crate::crypto::{AES_GCM_OVERHEAD, EncryptionKey};
+use crate::crypto::{AES_GCM_OVERHEAD, EncryptionKey, WrappedDek};
 use crate::dirty_buf::{DEFAULT_DIRTY_SPILL_PAGES, DirtyPageBuffer};
 use crate::disk_cache::DiskPageCache;
 use crate::ltx::{
@@ -166,6 +166,14 @@ pub struct SnapshotManifest {
     /// `{parent}/branches/*.json`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parent_prefixes: Vec<String>,
+    /// Optional wall-clock expiration timestamp (Unix epoch ms) for ephemeral PR preview or
+    /// AI agent sandbox branches (`litebucket branch --ttl 24h` + `litebucket gc-branches`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+    /// Optional AES-256-GCM envelope-wrapped Data Encryption Key (DEK) enabling **1-PUT O(1)
+    /// master KEK rotation** (`litebucket rekey --envelope`) without rewriting snapshot chunks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrapped_dek: Option<WrappedDek>,
 }
 
 /// Pin marker stored under `{parent_prefix}/branches/{hash}.json` so parent compaction GC never
@@ -176,6 +184,9 @@ pub(crate) struct BranchPinRecord {
     pub manifest_txid: u64,
     pub pinned_keys: Vec<String>,
     pub created_at_ms: i64,
+    /// Optional wall-clock expiration timestamp (Unix epoch ms) mirrored from the branch manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
 }
 
 pub(crate) const MAX_VIRTUAL_BRANCH_ANCESTORS: usize = 16;
@@ -1104,6 +1115,10 @@ pub struct S3VfsOptions {
     /// Optional shared L1 RAM cache pool (when `Some`, overrides per-DB `cache_pages` so multiple
     /// databases share one bounded RAM ceiling).
     pub shared_ram_cache: Option<crate::cache::SharedRamCache>,
+    /// Enable AES-256-GCM envelope encryption (random per-DB DEK wrapped by `encryption_key` KEK
+    /// in `manifest.json`) for brand-new databases so future KEK rotations take 1 S3 PUT.
+    /// Existing envelope-encrypted databases are always detected & unwrapped automatically.
+    pub envelope_encryption: bool,
     pub mutant_hooks: VfsMutantHooks,
 }
 
@@ -1138,6 +1153,7 @@ impl S3VfsOptions {
             snapshot_chunk_pages: DEFAULT_SNAPSHOT_CHUNK_PAGES,
             dirty_spill_pages: DEFAULT_DIRTY_SPILL_PAGES,
             shared_ram_cache: None,
+            envelope_encryption: false,
             mutant_hooks: VfsMutantHooks::default(),
         }
     }
@@ -1436,6 +1452,11 @@ struct DbInner {
     retain_duration_secs: u64,
     snapshot_chunk_pages: u32,
     encryption_key: Option<EncryptionKey>,
+    kek_encryption_key: Option<EncryptionKey>,
+    envelope_encryption: bool,
+    manifest_wrapped_dek: Option<WrappedDek>,
+    manifest_dek_persisted: bool,
+    manifest_expires_at_ms: Option<i64>,
     allow_plaintext_read: bool,
     advertise_addr: Option<String>,
     known_owner_id: Option<String>,
@@ -1905,6 +1926,27 @@ impl DbInner {
                     VfsError::S3(S3Error::Config(format!("invalid snapshot manifest: {e}")))
                 })?;
                 validate_snapshot_manifest(&parsed, &prefix_slash, require_encrypted)?;
+                if parsed.expires_at_ms.is_some() {
+                    self.manifest_expires_at_ms = parsed.expires_at_ms;
+                }
+                if let Some(ref wd) = parsed.wrapped_dek {
+                    let kek = self
+                        .kek_encryption_key
+                        .as_ref()
+                        .or(self.encryption_key.as_ref())
+                        .ok_or_else(|| {
+                            VfsError::Ltx(LtxError::Crypto(
+                                "encryption key required to unwrap manifest DEK".into(),
+                            ))
+                        })?;
+                    let dek = kek
+                        .unwrap_dek(wd, &self.prefix)
+                        .map_err(|e| VfsError::Ltx(LtxError::Crypto(e)))?;
+                    self.encryption_key = Some(dek.clone());
+                    self.dirty_pages.set_encryption_key(Some(dek));
+                    self.manifest_wrapped_dek = Some(wd.clone());
+                    self.manifest_dek_persisted = true;
+                }
                 if !obj.etag.is_empty() {
                     self.last_manifest_etag = Some((obj.etag.clone(), parsed.snapshot_txid));
                 }
@@ -1917,6 +1959,24 @@ impl DbInner {
 
         let mut objects = list_res?;
         objects.sort_by(|a, b| a.key.cmp(&b.key));
+
+        // Brand-new envelope-encrypted DB (no manifest.json and no LTX frames yet):
+        // generate a random 256-bit DEK wrapped by the user's KEK so all future KEK rotations take 1 PUT!
+        if usable_manifest.is_none()
+            && objects.is_empty()
+            && self.envelope_encryption
+            && self.manifest_wrapped_dek.is_none()
+            && let Some(ref kek) = self.kek_encryption_key
+        {
+            let dek = EncryptionKey::generate_random();
+            let wd = kek
+                .wrap_dek(&dek, &self.prefix, None)
+                .map_err(|e| VfsError::Ltx(LtxError::Crypto(e)))?;
+            self.encryption_key = Some(dek.clone());
+            self.dirty_pages.set_encryption_key(Some(dek));
+            self.manifest_wrapped_dek = Some(wd);
+            self.manifest_dek_persisted = false;
+        }
 
         let base_txid = usable_manifest.as_ref().map(|m| m.snapshot_txid).unwrap_or(0);
         let mut items_to_fetch: Vec<(String, Option<u64>)> = Vec::new();
@@ -3148,7 +3208,7 @@ impl DbInner {
         } else {
             Vec::new()
         };
-        let (manifest, discovered_structural) = build_chunked_manifest_and_upload(
+        let (mut manifest, discovered_structural) = build_chunked_manifest_and_upload(
             self.s3.as_ref(),
             &self.s3_bucket,
             &prefix_slash,
@@ -3166,6 +3226,8 @@ impl DbInner {
             &self.structural_pages,
             &live_hot,
         )?;
+        manifest.expires_at_ms = self.manifest_expires_at_ms;
+        manifest.wrapped_dek = self.manifest_wrapped_dek.clone();
         if self.hotlist_enabled {
             self.structural_pages = discovered_structural;
             self.manifest_hot_ranges = manifest.hot_page_ranges.clone();
@@ -3244,24 +3306,38 @@ impl DbInner {
                         self.last_compacted_txid = self.last_compacted_txid.max(cur.snapshot_txid);
                         return Ok(cur);
                     }
-                    match self.s3.put_if_match(&mkey, manifest_bytes.clone(), &existing.etag) {
+                    // Preserve live manifest envelope DEK & branch TTL across concurrent KEK rotations!
+                    let mut cas_manifest = manifest.clone();
+                    if let Ok(prev) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
+                        if prev.wrapped_dek.is_some() {
+                            cas_manifest.wrapped_dek = prev.wrapped_dek.clone();
+                        }
+                        if prev.expires_at_ms.is_some() {
+                            cas_manifest.expires_at_ms = prev.expires_at_ms;
+                        }
+                    }
+                    let cas_bytes = serde_json::to_vec(&cas_manifest).unwrap();
+                    match self.s3.put_if_match(&mkey, cas_bytes, &existing.etag) {
                         Ok(_) => {
                             if let Ok(prev) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
                                 release_retired_branch_pins(
                                     self.s3.as_ref(),
                                     &prefix_slash,
                                     &prev.parent_prefixes,
-                                    &manifest.parent_prefixes,
+                                    &cas_manifest.parent_prefixes,
                                 );
                             }
+                            self.manifest_wrapped_dek = cas_manifest.wrapped_dek.clone();
+                            self.manifest_expires_at_ms = cas_manifest.expires_at_ms;
+                            self.manifest_dek_persisted = cas_manifest.wrapped_dek.is_some();
                             self.last_compacted_txid = self.last_compacted_txid.max(txid);
                             self.compactions += 1;
-                            if !manifest.chunks.is_empty()
+                            if !cas_manifest.chunks.is_empty()
                                 && txid > self.page_index.base_snapshot_txid()
                             {
                                 self.page_index.set_base_chunks_at(
-                                    manifest.chunk_pages,
-                                    manifest.chunks.clone(),
+                                    cas_manifest.chunk_pages,
+                                    cas_manifest.chunks.clone(),
                                     txid,
                                 );
                                 self.page_index.prune_overlay_up_to_txid(txid);
@@ -3270,11 +3346,11 @@ impl DbInner {
                             info!(
                                 prefix = %self.prefix,
                                 snapshot_txid = txid,
-                                chunks = manifest.chunks.len(),
+                                chunks = cas_manifest.chunks.len(),
                                 pages = self.commit_pages,
                                 "compacted LTX history into chunked snapshot (CAS)"
                             );
-                            return Ok(manifest);
+                            return Ok(cas_manifest);
                         }
                         Err(S3Error::PreconditionFailed(_)) => continue,
                         Err(e) => return Err(VfsError::S3(e)),
@@ -4831,6 +4907,8 @@ fn build_chunked_manifest_and_upload(
                 db_checksum: Some(0),
                 boot_pack_key: None,
                 parent_prefixes: Vec::new(),
+                expires_at_ms: None,
+                wrapped_dek: None,
             },
             BTreeSet::new(),
         ));
@@ -5241,6 +5319,8 @@ fn build_chunked_manifest_and_upload(
             db_checksum,
             boot_pack_key,
             parent_prefixes,
+            expires_at_ms: None,
+            wrapped_dek: None,
         },
         structural_set,
     ))
@@ -5744,7 +5824,7 @@ fn compact_and_gc_detached(
     prev_structural_pages: &BTreeSet<u32>,
     live_hot_pages: &[u32],
 ) -> Result<CompactGcReport, VfsError> {
-    let (manifest, discovered_structural) = build_chunked_manifest_and_upload(
+    let (mut manifest, discovered_structural) = build_chunked_manifest_and_upload(
         s3.as_ref(),
         s3_bucket,
         prefix_slash,
@@ -5762,6 +5842,13 @@ fn compact_and_gc_detached(
         prev_structural_pages,
         live_hot_pages,
     )?;
+    if let Some(weak) = db_weak
+        && let Some(arc) = weak.upgrade()
+    {
+        let g = arc.lock();
+        manifest.expires_at_ms = g.manifest_expires_at_ms;
+        manifest.wrapped_dek = g.manifest_wrapped_dek.clone();
+    }
     let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
     let mkey = format!("{prefix_slash}manifest.json");
 
@@ -5784,16 +5871,27 @@ fn compact_and_gc_detached(
                         cas_committed = true;
                         break;
                     }
-                match s3.put_if_match(&mkey, manifest_bytes.clone(), &existing.etag) {
+                let mut cas_manifest = manifest.clone();
+                if let Ok(prev) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
+                    if prev.wrapped_dek.is_some() {
+                        cas_manifest.wrapped_dek = prev.wrapped_dek.clone();
+                    }
+                    if prev.expires_at_ms.is_some() {
+                        cas_manifest.expires_at_ms = prev.expires_at_ms;
+                    }
+                }
+                let cas_bytes = serde_json::to_vec(&cas_manifest).unwrap();
+                match s3.put_if_match(&mkey, cas_bytes, &existing.etag) {
                     Ok(_) => {
                         if let Ok(prev) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
                             release_retired_branch_pins(
                                 s3.as_ref(),
                                 prefix_slash,
                                 &prev.parent_prefixes,
-                                &manifest.parent_prefixes,
+                                &cas_manifest.parent_prefixes,
                             );
                         }
+                        applied_manifest = cas_manifest;
                         cas_committed = true;
                         break;
                     }
@@ -6519,6 +6617,8 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
             db_checksum,
             boot_pack_key: boot_pack_key.clone(),
             parent_prefixes: Vec::new(),
+            expires_at_ms: None,
+            wrapped_dek: None,
         };
         let manifest_json = serde_json::to_vec(&manifest).unwrap();
         let ltx_bytes = encode_chunk_commit_ltx(
@@ -7215,13 +7315,23 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                             && cur.snapshot_txid >= next_txid {
                                 break;
                             }
-                        if s3.put_if_match(&mkey, manifest_json.clone(), &existing.etag).is_ok() {
+                        let mut cas_manifest = manifest.clone();
+                        if let Ok(prev) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
+                            if prev.wrapped_dek.is_some() {
+                                cas_manifest.wrapped_dek = prev.wrapped_dek.clone();
+                            }
+                            if prev.expires_at_ms.is_some() {
+                                cas_manifest.expires_at_ms = prev.expires_at_ms;
+                            }
+                        }
+                        let cas_json = serde_json::to_vec(&cas_manifest).unwrap();
+                        if s3.put_if_match(&mkey, cas_json, &existing.etag).is_ok() {
                             if let Ok(prev) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
                                 release_retired_branch_pins(
                                     s3.as_ref(),
                                     &prefix_slash,
                                     &prev.parent_prefixes,
-                                    &manifest.parent_prefixes,
+                                    &cas_manifest.parent_prefixes,
                                 );
                             }
                             break;
@@ -7504,40 +7614,86 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
             None
         };
         let lease_margin = Duration::from_millis(((g.write_lease_ttl_ms as u64) / 2).max(1_500));
+        let seed_envelope_manifest_bytes = if next_txid == 1
+            && !g.manifest_dek_persisted
+            && let Some(ref wd) = g.manifest_wrapped_dek
+        {
+            let seed = SnapshotManifest {
+                snapshot_txid: 0,
+                snapshot_key: String::new(),
+                page_size: g.page_size as u32,
+                commit_pages: 0,
+                updated_at_ms: now_ms,
+                chunk_pages: g.snapshot_chunk_pages.max(1),
+                chunks: Vec::new(),
+                inline_chunk_b64: None,
+                hot_page_ranges: Vec::new(),
+                db_checksum: None,
+                boot_pack_key: None,
+                parent_prefixes: Vec::new(),
+                expires_at_ms: g.manifest_expires_at_ms,
+                wrapped_dek: Some(wd.clone()),
+            };
+            Some(serde_json::to_vec(&seed).unwrap())
+        } else {
+            None
+        };
         drop(g);
+
+        // Fail-closed ordering for brand-new envelope-encrypted DBs: atomically fence and persist
+        // `wrapped_dek` in `manifest.json` (`If-None-Match: *`) BEFORE uploading txid=1!
+        let mut envelope_seeded = false;
+        let seed_res: Result<(), VfsError> = if let Some(seed_bytes) = seed_envelope_manifest_bytes {
+            match s3.put_if_none_match(&mkey, seed_bytes) {
+                Ok(_) => {
+                    envelope_seeded = true;
+                    Ok(())
+                }
+                Err(S3Error::PreconditionFailed(_)) => Err(VfsError::Fenced),
+                Err(e) => Err(VfsError::S3(e)),
+            }
+        } else {
+            Ok(())
+        };
 
         // Blocking network PUT runs WITHOUT holding DbInner's Mutex!
         // When we hold a fresh distributed write lease (well within safety margin), no peer can
         // compact/GC ahead of us — saving a full WAN RTT (1-RTT Strict commits!). Otherwise, verify
         // `manifest.snapshot_txid < next_txid` via conditional `304 Not Modified` GET so a paused
         // zombie can never hide a ghost LTX behind a compacted snapshot.
-        let verified_res: Result<(), VfsError> = match put_commit_ltx_resolving_ambiguity(
-            s3.as_ref(),
-            &prefix,
-            &key,
-            ltx_bytes,
-        ) {
-            Ok(_) => {
-                let lease_still_fresh = lease_deadline
-                    .map(|deadline| Instant::now() + lease_margin < deadline)
-                    .unwrap_or(false);
-                if lease_still_fresh {
-                    Ok(())
-                } else {
-                    DbInner::check_not_behind_compacted_snapshot_conditional(
-                        s3.as_ref(),
-                        &mkey,
-                        &key,
-                        next_txid,
-                        prev_manifest_etag.as_ref().map(|(e, t)| (e.as_str(), *t)),
-                    )
+        let verified_res: Result<(), VfsError> = match seed_res {
+            Err(e) => Err(e),
+            Ok(()) => match put_commit_ltx_resolving_ambiguity(
+                s3.as_ref(),
+                &prefix,
+                &key,
+                ltx_bytes,
+            ) {
+                Ok(_) => {
+                    let lease_still_fresh = lease_deadline
+                        .map(|deadline| Instant::now() + lease_margin < deadline)
+                        .unwrap_or(false);
+                    if lease_still_fresh {
+                        Ok(())
+                    } else {
+                        DbInner::check_not_behind_compacted_snapshot_conditional(
+                            s3.as_ref(),
+                            &mkey,
+                            &key,
+                            next_txid,
+                            prev_manifest_etag.as_ref().map(|(e, t)| (e.as_str(), *t)),
+                        )
+                    }
                 }
-            }
-            Err(S3Error::PreconditionFailed(_)) => Err(VfsError::Fenced),
-            Err(e) => Err(VfsError::S3(e)),
+                Err(S3Error::PreconditionFailed(_)) => Err(VfsError::Fenced),
+                Err(e) => Err(VfsError::S3(e)),
+            },
         };
 
         let mut g = wait_for_commit_publish_slot(inner);
+        if envelope_seeded {
+            g.manifest_dek_persisted = true;
+        }
         let res = match verified_res {
             Ok(()) => {
                 let tag = hdr.payload_crc64 ^ (hdr.timestamp_ms as u64);
@@ -8521,6 +8677,19 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
             if g.has_staged() || !g.flushing_pages.is_empty() {
                 return;
             }
+            // Drop any frames already superseded by a local commit that landed while this
+            // background refresh was in flight, so we never stash a no-op pending refresh.
+            let frames: Vec<FetchedRemoteFrame> = frames
+                .into_iter()
+                .filter(|f| match f {
+                    FetchedRemoteFrame::Standard { hdr, .. } => hdr.max_txid > g.current_txid,
+                    FetchedRemoteFrame::ChunkCommit { max_txid, .. } => *max_txid > g.current_txid,
+                })
+                .collect();
+            if frames.is_empty() {
+                g.last_refresh = Some(Instant::now());
+                return;
+            }
             // CRITICAL SNAPSHOT ISOLATION: never swap `page_index` / evict `cache` while any
             // connection holds `SQLITE_LOCK_SHARED`! Defer until `shared_readers` becomes empty.
             g.standby_unchanged_polls = 0;
@@ -8972,7 +9141,13 @@ fn ensure_write_lease_unlocked(
         let snapshot_stale = (prev_lock >= ffi::SQLITE_LOCK_SHARED
             && (g.commits != shared_commits
                 || g.pager_reset_gen != shared_reset_gen
-                || g.pending_refresh.is_some()))
+                // Only block NEW writers (`!held_reserved_before`) on `pending_refresh`:
+                // once a writer already holds `RESERVED`, SQLite retains `RESERVED` across
+                // `SQLITE_BUSY` retries (so `apply_pending_refresh_if_idle()` could never run
+                // while `writer_owner.is_some()`, causing a self-deadlock!). Letting the
+                // already-RESERVED writer proceed to `xSync` is 100% safe because S3 CAS
+                // (`If-None-Match: *`) fences any genuinely stale remote txid cleanly.
+                || (!held_reserved_before && g.pending_refresh.is_some())))
             || last_seen_reset_gen != g.pager_reset_gen;
         if snapshot_stale {
             release_tentative_writer(&mut g);
@@ -9103,7 +9278,7 @@ fn ensure_write_lease_unlocked(
                 g.known_owner_id = Some(g.node_id.clone());
                 g.known_owner_addr = g.advertise_addr.clone();
                 if !remote_unchanged
-                    || g.pending_refresh.is_some()
+                    || (!held_reserved_before && g.pending_refresh.is_some())
                     || g.commits != shared_commits
                     || g.pager_reset_gen != shared_reset_gen
                     || last_seen_reset_gen != g.pager_reset_gen
@@ -10465,6 +10640,15 @@ impl S3SqliteDb {
             retain_duration_secs: opts.retain_duration_secs,
             snapshot_chunk_pages: opts.snapshot_chunk_pages.max(1),
             encryption_key: effective_key.clone(),
+            kek_encryption_key: effective_key.clone(),
+            envelope_encryption: opts.envelope_encryption
+                || std::env::var("LITEBUCKET_ENCRYPTION_ENVELOPE")
+                    .ok()
+                    .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+                    .unwrap_or(false),
+            manifest_wrapped_dek: None,
+            manifest_dek_persisted: false,
+            manifest_expires_at_ms: None,
             allow_plaintext_read: opts.allow_plaintext_read,
             advertise_addr: opts.advertise_addr.clone(),
             known_owner_id: None,
@@ -10910,6 +11094,8 @@ impl S3SqliteDb {
                 db_checksum: Some(0),
                 boot_pack_key: None,
                 parent_prefixes: Vec::new(),
+                expires_at_ms: g.manifest_expires_at_ms,
+                wrapped_dek: None,
             });
         }
         let total_chunks = cp.div_ceil(chunk_pages);
@@ -10987,6 +11173,8 @@ impl S3SqliteDb {
             db_checksum: Some(total_checksum),
             boot_pack_key: None,
             parent_prefixes: Vec::new(),
+            expires_at_ms: g.manifest_expires_at_ms,
+            wrapped_dek: None,
         })
     }
 
@@ -11311,9 +11499,91 @@ impl S3SqliteDb {
     }
 
     /// Compact LTX history into a snapshot AND delete superseded LTX/snapshot files outside `retain_txids`.
+    ///
+    /// Runs chunk building, S3 uploads, manifest CAS, and LTX GC **outside `DbInner`'s Mutex**
+    /// (holding the lock only for microsecond metadata snapshot & PageIndex pointer swap) so
+    /// concurrent SQLite readers and writers NEVER stall during compaction!
     pub fn compact_and_gc(&self) -> Result<CompactGcReport, VfsError> {
         let _ = drain_all_staged_unlocked(&self.state.inner, false)?;
-        self.state.inner.lock().compact_and_gc()
+        let snap = {
+            let g = self.state.inner.lock();
+            let has_gc_mutant = g.mutant_hooks.gc_deletes_uncompacted_ltx
+                || g.mutant_hooks.gc_deletes_live_unchanged_chunk
+                || g.mutant_hooks.disable_branch_pin_protection
+                || g.mutant_hooks.disable_manifest_cas;
+            if has_gc_mutant || g.current_txid == 0 || g.commit_pages == 0 {
+                None
+            } else {
+                Some((
+                    Arc::clone(&g.s3),
+                    g.s3_bucket.clone(),
+                    g.prefix_slash(),
+                    g.page_size,
+                    g.commit_pages,
+                    g.current_txid,
+                    g.retain_txids,
+                    g.retain_duration_secs,
+                    g.snapshot_chunk_pages,
+                    g.encryption_key.clone(),
+                    g.page_index.clone(),
+                    g.object_tags.clone(),
+                    g.disk_cache.clone(),
+                    Arc::downgrade(&self.state.inner),
+                    g.hotlist_enabled,
+                    g.manifest_hot_ranges.clone(),
+                    g.structural_pages.clone(),
+                    if g.hotlist_enabled {
+                        g.cache.hottest_pages(DEFAULT_HOTLIST_MAX_PAGES)
+                    } else {
+                        Vec::new()
+                    },
+                ))
+            }
+        };
+        if let Some((
+            s3,
+            s3_bucket,
+            prefix_slash,
+            page_size,
+            commit_pages,
+            txid,
+            retain_txids,
+            retain_duration_secs,
+            chunk_pages,
+            encryption_key,
+            index_snap,
+            object_tags_snap,
+            disk_cache,
+            db_weak,
+            hotlist_enabled,
+            prev_hot_ranges,
+            prev_structural_pages,
+            live_hot_pages,
+        )) = snap
+        {
+            compact_and_gc_detached(
+                s3,
+                &s3_bucket,
+                &prefix_slash,
+                page_size,
+                commit_pages,
+                txid,
+                retain_txids,
+                retain_duration_secs,
+                chunk_pages,
+                encryption_key.as_ref(),
+                &index_snap,
+                &object_tags_snap,
+                disk_cache.as_ref(),
+                Some(&db_weak),
+                hotlist_enabled,
+                &prev_hot_ranges,
+                &prev_structural_pages,
+                &live_hot_pages,
+            )
+        } else {
+            self.state.inner.lock().compact_and_gc()
+        }
     }
 
     /// Enable or disable persisting `hot_page_ranges` metadata into `manifest.json` (default `true`,
@@ -11492,6 +11762,9 @@ unsafe extern "C" fn main_read(
                     let avail = (total_bytes - req_start).min(req_len as u64) as usize;
                     if pool.copy_range_fast(db_id, page_size, req_start, avail, out) {
                         state.fast_read_hits.fetch_add(1, Ordering::Relaxed);
+                        if i_ofst == 0 && avail >= 100 && f.last_seen_reset_gen != f.shared_reset_gen {
+                            f.last_seen_reset_gen = f.shared_reset_gen;
+                        }
                         if avail < req_len {
                             out[avail..].fill(0);
                             return ffi::SQLITE_IOERR_SHORT_READ;
@@ -11688,6 +11961,15 @@ unsafe extern "C" fn main_read(
             let token = 0x8000_0000_0000_0000u64 | (reset_gen & 0x7FFF_FFFF_FFFF_FFFF);
             out[0..8].copy_from_slice(&token.to_be_bytes());
             f.last_seen_reset_gen = reset_gen;
+        } else if i_ofst == 0
+            && avail >= 100
+            && f.lock_level >= ffi::SQLITE_LOCK_SHARED
+            && f.last_seen_reset_gen != f.shared_reset_gen
+        {
+            // Fresh connections with an empty SQLite PCache skip the 16-byte `dbFileVers` probe
+            // at offset 24 and read Page 1 directly at offset 0; sync `last_seen_reset_gen` to
+            // the generation observed when `SHARED` was acquired so `RESERVED` never livelocks.
+            f.last_seen_reset_gen = f.shared_reset_gen;
         }
 
         if avail < req_len {
@@ -13144,6 +13426,19 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         retain_duration_secs,
         snapshot_chunk_pages,
         encryption_key: encryption_key.clone(),
+        kek_encryption_key: encryption_key.clone(),
+        envelope_encryption: params
+            .get("envelope")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or_else(|| {
+                std::env::var("LITEBUCKET_ENCRYPTION_ENVELOPE")
+                    .ok()
+                    .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+                    .unwrap_or(false)
+            }),
+        manifest_wrapped_dek: None,
+        manifest_dek_persisted: false,
+        manifest_expires_at_ms: None,
         allow_plaintext_read: false,
         advertise_addr,
         known_owner_id: None,
@@ -15470,6 +15765,8 @@ mod tests {
             db_checksum: None,
             boot_pack_key: None,
             parent_prefixes: Vec::new(),
+            expires_at_ms: None,
+            wrapped_dek: None,
         };
         let gc_res = gc_and_rollup_ltx_history_with_config(
             &store4,
@@ -16731,6 +17028,8 @@ mod tests {
             db_checksum: None,
             boot_pack_key: None,
             parent_prefixes: Vec::new(),
+            expires_at_ms: None,
+            wrapped_dek: None,
         };
         assert!(validate_snapshot_manifest(&base, "app/", false).is_ok());
 
@@ -17050,6 +17349,8 @@ mod tests {
             db_checksum: None,
             boot_pack_key: None,
             parent_prefixes: Vec::new(),
+            expires_at_ms: None,
+            wrapped_dek: None,
         };
         validate_snapshot_manifest(&manifest, "big/", false).unwrap();
     }
@@ -17785,6 +18086,8 @@ mod tests {
             db_checksum: None,
             boot_pack_key: None,
             parent_prefixes: Vec::new(),
+            expires_at_ms: None,
+            wrapped_dek: None,
         };
         store
             .put_object("ten-gb/manifest.json", serde_json::to_vec(&manifest).unwrap())

@@ -1351,18 +1351,62 @@ fn release_branch_pins(
     Ok(())
 }
 
+/// Parse a human-friendly TTL duration string (`30s`, `15m`, `24h`, `7d`, or plain seconds `"3600"`)
+/// into positive seconds.
+pub fn parse_ttl_duration_secs(raw: &str) -> Result<u64, VfsError> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err(VfsError::S3(S3Error::Config("TTL duration must not be empty".into())));
+    }
+    let (num_str, mult) = if let Some(v) = s.strip_suffix('s') {
+        (v, 1u64)
+    } else if let Some(v) = s.strip_suffix('m') {
+        (v, 60u64)
+    } else if let Some(v) = s.strip_suffix('h') {
+        (v, 3_600u64)
+    } else if let Some(v) = s.strip_suffix('d') {
+        (v, 86_400u64)
+    } else {
+        (s, 1u64)
+    };
+    let n: u64 = num_str.trim().parse().map_err(|_| {
+        VfsError::S3(S3Error::Config(format!(
+            "invalid TTL duration {raw:?} (expected e.g. 30m, 24h, 7d, or seconds)"
+        )))
+    })?;
+    let secs = n.checked_mul(mult).filter(|&v| v > 0).ok_or_else(|| {
+        VfsError::S3(S3Error::Config(format!(
+            "TTL duration {raw:?} must be > 0 and within u64 range"
+        )))
+    })?;
+    Ok(secs)
+}
+
+/// Summary returned by [`gc_expired_branches_with_store`].
+#[derive(Debug, Clone, Serialize)]
+pub struct BranchGcReport {
+    pub scanned_pins: usize,
+    pub expired_branches: usize,
+    pub reaped_prefixes: Vec<String>,
+    pub skipped_live_children: Vec<String>,
+    pub deleted_objects: usize,
+    pub dry_run: bool,
+}
+
+/// Summary returned by [`rekey_envelope_with_store`].
+#[derive(Debug, Clone, Serialize)]
+pub struct EnvelopeRekeyReport {
+    pub prefix: String,
+    pub mode: String, // "envelope_1put" or "migrated_to_envelope"
+    pub txid: u64,
+    pub chunks_rewritten: usize,
+    pub s3_puts: usize,
+    pub kek_id: Option<String>,
+}
+
 /// Instant 1-PUT virtual Copy-on-Write database branch (Neon-style branching on S3/R2).
 ///
-/// When branching live head with the same encryption key and a valid chunked `manifest.json`:
-/// - Writes a fail-closed pin marker (`{parent}/branches/{hash}.json`) BEFORE publishing the
-///   branch `manifest.json` so parent compaction GC never deletes chunks still needed by this branch.
-/// - Copies **0 snapshot chunks** and **0 boot packs** (only copying any uncompacted tail LTX frames
-///   if present), publishing the branch in ~1 metadata PUT regardless of database size (even 50 GB+).
-/// - Subsequent branch writes land under `to_prefix/ltx/` and branch compactions only rewrite dirty
-///   chunks under `to_prefix/snapshots/`, while `shred_prefix_with_store` cleans up parent pins.
-///
-/// Falls back transparently to [`clone_sqlite_prefix_with_store_keys`] for PITR (`pin_txid`),
-/// cross-key re-encryption, or uncompacted databases without a chunked manifest.
+/// See [`branch_sqlite_prefix_with_store_ttl`] for optional branch expiration TTL (`--ttl`).
 #[allow(clippy::too_many_arguments)]
 pub fn branch_sqlite_prefix_with_store_keys(
     store: Arc<dyn BlockingObjectStore>,
@@ -1374,6 +1418,36 @@ pub fn branch_sqlite_prefix_with_store_keys(
     dst_encryption_key: Option<EncryptionKey>,
     same_key: bool,
 ) -> Result<CloneReport, VfsError> {
+    branch_sqlite_prefix_with_store_ttl(
+        store,
+        from_prefix,
+        to_prefix,
+        pin_txid,
+        force,
+        src_encryption_key,
+        dst_encryption_key,
+        same_key,
+        None,
+    )
+}
+
+/// Instant 1-PUT virtual Copy-on-Write database branch with optional wall-clock expiration TTL
+/// (`ttl_secs`) for ephemeral PR preview environments and AI agent sandboxes.
+///
+/// Reaped automatically when [`gc_expired_branches_with_store`] (`litebucket gc-branches`) runs
+/// after expiration, releasing parent GC pins so superseded parent chunks can be reclaimed.
+#[allow(clippy::too_many_arguments)]
+pub fn branch_sqlite_prefix_with_store_ttl(
+    store: Arc<dyn BlockingObjectStore>,
+    from_prefix: &str,
+    to_prefix: &str,
+    pin_txid: Option<u64>,
+    force: bool,
+    src_encryption_key: Option<EncryptionKey>,
+    dst_encryption_key: Option<EncryptionKey>,
+    same_key: bool,
+    ttl_secs: Option<u64>,
+) -> Result<CloneReport, VfsError> {
     let src_ps = canonical_prefix_slash(from_prefix, false)?;
     let dst_ps = canonical_prefix_slash(to_prefix, false)?;
     if src_ps == dst_ps {
@@ -1381,6 +1455,10 @@ pub fn branch_sqlite_prefix_with_store_keys(
             "refusing to branch prefix '{from_prefix}' onto itself ('{to_prefix}')"
         ))));
     }
+    let now_ms = Utc::now().timestamp_millis();
+    let expires_at_ms = ttl_secs
+        .filter(|&s| s > 0)
+        .map(|s| now_ms.saturating_add((s as i64).saturating_mul(1_000)));
 
     if pin_txid.is_none()
         && same_key
@@ -1486,7 +1564,6 @@ pub fn branch_sqlite_prefix_with_store_keys(
                     .or_default()
                     .push(bp.clone());
             }
-            let now_ms = Utc::now().timestamp_millis();
             let mut written_pin_keys: Vec<String> = Vec::new();
             for (owner_ps, pinned_keys) in pins_by_owner {
                 let pin_key = branch_pin_object_key(&owner_ps, &dst_ps);
@@ -1495,6 +1572,7 @@ pub fn branch_sqlite_prefix_with_store_keys(
                     manifest_txid: src_manifest.snapshot_txid,
                     pinned_keys,
                     created_at_ms: now_ms,
+                    expires_at_ms,
                 };
                 let pin_bytes = serde_json::to_vec(&pin_rec).unwrap();
                 // Track BEFORE PUT so even an ambiguous 503 (object landed, response lost) is rolled back!
@@ -1536,6 +1614,26 @@ pub fn branch_sqlite_prefix_with_store_keys(
             // 3. Publish virtual CoW manifest pointing directly at immutable parent chunks!
             let mut dst_manifest = src_manifest.clone();
             dst_manifest.parent_prefixes = parent_prefixes;
+            dst_manifest.expires_at_ms = expires_at_ms;
+            // Re-wrap envelope DEK with destination branch prefix AAD so the branch shares
+            // immutable parent chunks (same DEK) while preventing cross-prefix AAD replay!
+            if let Some(ref src_wd) = src_manifest.wrapped_dek {
+                let src_kek = src_encryption_key
+                    .as_ref()
+                    .ok_or_else(|| {
+                        VfsError::Ltx(crate::ltx::LtxError::Crypto(
+                            "encryption key required to re-wrap envelope DEK for branch".into(),
+                        ))
+                    })?;
+                let dst_kek = dst_encryption_key.as_ref().unwrap_or(src_kek);
+                let dek = src_kek
+                    .unwrap_dek(src_wd, from_prefix)
+                    .map_err(|e| VfsError::Ltx(crate::ltx::LtxError::Crypto(e)))?;
+                let rewrapped = dst_kek
+                    .wrap_dek(&dek, to_prefix, src_wd.kek_id.clone())
+                    .map_err(|e| VfsError::Ltx(crate::ltx::LtxError::Crypto(e)))?;
+                dst_manifest.wrapped_dek = Some(rewrapped);
+            }
             let manifest_bytes = serde_json::to_vec(&dst_manifest).unwrap();
             let uploaded = manifest_bytes.len();
             let dst_manifest_key = format!("{dst_ps}manifest.json");
@@ -1571,8 +1669,8 @@ pub fn branch_sqlite_prefix_with_store_keys(
         }
     }
 
-    clone_sqlite_prefix_with_store_keys(
-        store,
+    let rep = clone_sqlite_prefix_with_store_keys(
+        Arc::clone(&store),
         from_prefix,
         to_prefix,
         pin_txid,
@@ -1581,7 +1679,19 @@ pub fn branch_sqlite_prefix_with_store_keys(
         src_encryption_key,
         dst_encryption_key,
         same_key,
-    )
+    )?;
+    if let Some(exp) = expires_at_ms {
+        let dst_ps = canonical_prefix_slash(to_prefix, false)?;
+        let dst_manifest_key = format!("{dst_ps}manifest.json");
+        if let Ok(m_obj) = store.get_object(&dst_manifest_key)
+            && let Ok(mut m) = serde_json::from_slice::<SnapshotManifest>(&m_obj.body)
+        {
+            m.expires_at_ms = Some(exp);
+            let body = serde_json::to_vec(&m).unwrap();
+            store.put_object(&dst_manifest_key, body)?;
+        }
+    }
+    Ok(rep)
 }
 
 /// Permanently delete every object under `{prefix}/` (snapshots, LTX history, manifest, write lease)
@@ -1611,6 +1721,310 @@ pub fn shred_prefix_with_store(
         deleted_bytes,
         remaining_objects,
     })
+}
+
+/// Reap expired ephemeral CoW branches (`litebucket branch --ttl ...` -> `litebucket gc-branches`).
+///
+/// Scans `{parent_prefix}/branches/*.json` (fast O(branches) path when `parent_prefix` is a DB
+/// prefix with `manifest.json`), or scans both `*/branches/*.json` AND `*/manifest.json` when
+/// `parent_prefix` is a namespace prefix (e.g. `previews`) or `None` (entire bucket) so even
+/// ephemeral branches that compacted and detached from their parent are always reaped.
+///
+/// Checks `expires_at_ms <= now_ms` (double-checking live `manifest.json` so refreshed TTLs are
+/// never prematurely reaped), skips any expired branch that still has live child branch pins,
+/// shreds expired branches, and deletes stale parent pin markers so parent compaction GC can
+/// reclaim superseded chunks.
+pub fn gc_expired_branches_with_store(
+    store: Arc<dyn BlockingObjectStore>,
+    parent_prefix: Option<&str>,
+    now_ms_override: Option<i64>,
+    dry_run: bool,
+) -> Result<BranchGcReport, VfsError> {
+    let now_ms = now_ms_override.unwrap_or_else(|| Utc::now().timestamp_millis());
+    let (pin_keys, manifest_keys): (Vec<String>, Vec<String>) =
+        match parent_prefix.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => {
+                let ps = canonical_prefix_slash(p, false)?;
+                let is_db_prefix = match store.get_object(&format!("{ps}manifest.json")) {
+                    Ok(_) => true,
+                    Err(S3Error::NotFound(_)) => false,
+                    Err(e) => return Err(VfsError::S3(e)),
+                };
+                if is_db_prefix {
+                    // Fast O(branches) path for a parent database prefix: avoid listing `ltx/`.
+                    let pins = store
+                        .list_prefix(&format!("{ps}branches/"))?
+                        .into_iter()
+                        .filter(|o| o.key.contains("/branches/") && o.key.ends_with(".json"))
+                        .map(|o| o.key)
+                        .collect();
+                    (pins, Vec::new())
+                } else {
+                    // Namespace prefix (e.g. `previews` or `agent-sandboxes`): discover both
+                    // virtual branch pins AND detached/compacted ephemeral manifests.
+                    let listed = store.list_prefix(&ps)?;
+                    let mut pins = Vec::new();
+                    let mut manifests = Vec::new();
+                    for o in listed {
+                        if o.key.contains("/branches/") && o.key.ends_with(".json") {
+                            pins.push(o.key);
+                        } else if o.key.ends_with("/manifest.json") {
+                            manifests.push(o.key);
+                        }
+                    }
+                    (pins, manifests)
+                }
+            }
+            None => {
+                let listed = store.list_prefix("")?;
+                let mut pins = Vec::new();
+                let mut manifests = Vec::new();
+                for o in listed {
+                    if o.key.contains("/branches/") && o.key.ends_with(".json") {
+                        pins.push(o.key);
+                    } else if o.key.ends_with("/manifest.json") {
+                        manifests.push(o.key);
+                    }
+                }
+                (pins, manifests)
+            }
+        };
+
+    let mut scanned_pins = 0usize;
+    let mut expired_branches = 0usize;
+    let mut reaped_prefixes = Vec::new();
+    let mut skipped_live_children = Vec::new();
+    let mut deleted_objects = 0usize;
+    let mut seen_branches = std::collections::HashSet::new();
+    let mut reaped_set = std::collections::HashSet::new();
+
+    for pin_key in pin_keys {
+        scanned_pins += 1;
+        let obj = match store.get_object(&pin_key) {
+            Ok(o) => o,
+            Err(S3Error::NotFound(_)) => continue,
+            Err(e) => return Err(VfsError::S3(e)),
+        };
+        let Ok(pin_rec) = serde_json::from_slice::<BranchPinRecord>(&obj.body) else {
+            continue;
+        };
+        let Some(pin_exp) = pin_rec.expires_at_ms else {
+            continue;
+        };
+        if pin_exp > now_ms {
+            continue;
+        }
+        let branch_pfx = pin_rec.branch_prefix.trim_matches('/').to_string();
+        if branch_pfx.is_empty() {
+            continue;
+        }
+        let branch_ps = canonical_prefix_slash(&branch_pfx, false)?;
+
+        // Double-check live branch manifest: if the branch's TTL was extended (or cleared), skip it!
+        match store.get_object(&format!("{branch_ps}manifest.json")) {
+            Ok(m_obj) => {
+                if let Ok(m) = serde_json::from_slice::<SnapshotManifest>(&m_obj.body) {
+                    match m.expires_at_ms {
+                        Some(m_exp) if m_exp > now_ms => continue,
+                        None => continue,
+                        Some(_) => {}
+                    }
+                }
+            }
+            Err(S3Error::NotFound(_)) => {
+                // Orphaned pin for an already-deleted branch — safe to remove pin!
+            }
+            Err(e) => return Err(VfsError::S3(e)),
+        }
+
+        if !seen_branches.insert(branch_pfx.clone()) {
+            // Only remove a secondary ancestor pin if this branch was actually reaped
+            // (never unpin a branch that was skipped due to live child pins!).
+            if !dry_run
+                && reaped_set.contains(&branch_pfx)
+                && matches!(store.delete_object(&pin_key), Ok(()))
+            {
+                deleted_objects += 1;
+            }
+            continue;
+        }
+
+        expired_branches += 1;
+        if ensure_no_active_child_branch_pins(&store, &branch_ps, &branch_pfx).is_err() {
+            skipped_live_children.push(branch_pfx);
+            continue;
+        }
+
+        if dry_run {
+            reaped_prefixes.push(branch_pfx);
+            continue;
+        }
+
+        let shred_rep = shred_prefix_with_store(Arc::clone(&store), &branch_pfx)?;
+        deleted_objects += shred_rep.deleted_objects;
+        // Also ensure this pin key is deleted even if the branch manifest had already vanished
+        match store.delete_object(&pin_key) {
+            Ok(()) => deleted_objects += 1,
+            Err(S3Error::NotFound(_)) => {}
+            Err(e) => return Err(VfsError::S3(e)),
+        }
+        reaped_set.insert(branch_pfx.clone());
+        reaped_prefixes.push(branch_pfx);
+    }
+
+    // Also reap expired branches discovered via `{prefix}/manifest.json` (covers compacted/detached
+    // ephemeral branches whose parent pin was retired, plus `--full --ttl` branches).
+    for manifest_key in manifest_keys {
+        let Some(branch_pfx) = manifest_key.strip_suffix("/manifest.json") else {
+            continue;
+        };
+        let branch_pfx = branch_pfx.trim_matches('/').to_string();
+        if branch_pfx.is_empty() || seen_branches.contains(&branch_pfx) {
+            continue;
+        }
+        let m_obj = match store.get_object(&manifest_key) {
+            Ok(o) => o,
+            Err(S3Error::NotFound(_)) => continue,
+            Err(e) => return Err(VfsError::S3(e)),
+        };
+        let Ok(m) = serde_json::from_slice::<SnapshotManifest>(&m_obj.body) else {
+            continue;
+        };
+        let Some(m_exp) = m.expires_at_ms else {
+            continue;
+        };
+        if m_exp > now_ms {
+            continue;
+        }
+        seen_branches.insert(branch_pfx.clone());
+        expired_branches += 1;
+        let branch_ps = canonical_prefix_slash(&branch_pfx, false)?;
+        if ensure_no_active_child_branch_pins(&store, &branch_ps, &branch_pfx).is_err() {
+            skipped_live_children.push(branch_pfx);
+            continue;
+        }
+        if dry_run {
+            reaped_prefixes.push(branch_pfx);
+            continue;
+        }
+        let shred_rep = shred_prefix_with_store(Arc::clone(&store), &branch_pfx)?;
+        deleted_objects += shred_rep.deleted_objects;
+        reaped_set.insert(branch_pfx.clone());
+        reaped_prefixes.push(branch_pfx);
+    }
+
+    reaped_prefixes.sort();
+    skipped_live_children.sort();
+    Ok(BranchGcReport {
+        scanned_pins,
+        expired_branches,
+        reaped_prefixes,
+        skipped_live_children,
+        deleted_objects,
+        dry_run,
+    })
+}
+
+/// **1-PUT O(1) Master KEK Rotation** (or seamless one-time migration from direct key to envelope
+/// encryption) via AES-256-GCM DEK wrapping in `manifest.json`.
+///
+/// - When `manifest.json` already carries `wrapped_dek`: unwraps the per-DB DEK with `current_kek`,
+///   re-wraps it under `new_kek` (bound to `prefix` AAD), and updates `manifest.json` with a single
+///   conditional `If-Match` PUT (`chunks_rewritten == 0`, `s3_puts == 1` even on a 100 GB database!).
+/// - When `manifest.json` does not yet carry `wrapped_dek` (legacy direct-key DB): generates a fresh
+///   random 256-bit DEK, runs [`rekey_prefix_with_store`] once to encrypt chunks under the DEK, and
+///   stores `wrapped_dek` (wrapped by `new_kek`) in `manifest.json` so all *future* KEK rotations
+///   take exactly 1 PUT!
+pub fn rekey_envelope_with_store(
+    store: Arc<dyn BlockingObjectStore>,
+    prefix: &str,
+    current_kek: EncryptionKey,
+    new_kek: EncryptionKey,
+    new_kek_id: Option<String>,
+) -> Result<EnvelopeRekeyReport, VfsError> {
+    let ps = canonical_prefix_slash(prefix, false)?;
+    let mkey = format!("{ps}manifest.json");
+
+    // Fast path: 1-PUT atomic `If-Match` CAS re-wrap of existing `wrapped_dek`!
+    for _ in 0..4 {
+        match store.get_object(&mkey) {
+            Ok(existing) => {
+                let mut manifest: SnapshotManifest =
+                    serde_json::from_slice(&existing.body).map_err(|e| {
+                        VfsError::S3(S3Error::Config(format!("invalid snapshot manifest: {e}")))
+                    })?;
+                if let Some(ref cur_wd) = manifest.wrapped_dek {
+                    let dek = current_kek
+                        .unwrap_dek(cur_wd, prefix)
+                        .map_err(|e| VfsError::Ltx(crate::ltx::LtxError::Crypto(e)))?;
+                    let next_wd = new_kek
+                        .wrap_dek(&dek, prefix, new_kek_id.clone())
+                        .map_err(|e| VfsError::Ltx(crate::ltx::LtxError::Crypto(e)))?;
+                    manifest.wrapped_dek = Some(next_wd);
+                    manifest.updated_at_ms = Utc::now().timestamp_millis();
+                    let body = serde_json::to_vec(&manifest).unwrap();
+                    match store.put_if_match(&mkey, body, &existing.etag) {
+                        Ok(_) => {
+                            crate::vfs::invalidate_prefetched_prefix(prefix);
+                            return Ok(EnvelopeRekeyReport {
+                                prefix: prefix.to_string(),
+                                mode: "envelope_1put".to_string(),
+                                txid: manifest.snapshot_txid,
+                                chunks_rewritten: 0,
+                                s3_puts: 1,
+                                kek_id: new_kek_id,
+                            });
+                        }
+                        Err(S3Error::PreconditionFailed(_)) => continue,
+                        Err(e) => return Err(VfsError::S3(e)),
+                    }
+                }
+                // Not yet envelope-encrypted -> fall through to one-time migration below.
+                break;
+            }
+            Err(S3Error::NotFound(_)) => break,
+            Err(e) => return Err(VfsError::S3(e)),
+        }
+    }
+
+    // One-time migration: direct-key (or plaintext) DB -> envelope-encrypted DB with random DEK.
+    let dek = EncryptionKey::generate_random();
+    let rekey_rep = rekey_prefix_with_store(
+        Arc::clone(&store),
+        prefix,
+        dek.clone(),
+        Some(current_kek),
+    )?;
+    let wrapped = new_kek
+        .wrap_dek(&dek, prefix, new_kek_id.clone())
+        .map_err(|e| VfsError::Ltx(crate::ltx::LtxError::Crypto(e)))?;
+
+    for _ in 0..4 {
+        let existing = store.get_object(&mkey)?;
+        let mut manifest: SnapshotManifest =
+            serde_json::from_slice(&existing.body).map_err(|e| {
+                VfsError::S3(S3Error::Config(format!("invalid snapshot manifest: {e}")))
+            })?;
+        manifest.wrapped_dek = Some(wrapped.clone());
+        manifest.updated_at_ms = Utc::now().timestamp_millis();
+        let body = serde_json::to_vec(&manifest).unwrap();
+        match store.put_if_match(&mkey, body, &existing.etag) {
+            Ok(_) => {
+                crate::vfs::invalidate_prefetched_prefix(prefix);
+                return Ok(EnvelopeRekeyReport {
+                    prefix: prefix.to_string(),
+                    mode: "migrated_to_envelope".to_string(),
+                    txid: rekey_rep.new_txid,
+                    chunks_rewritten: rekey_rep.chunks_reencrypted,
+                    s3_puts: rekey_rep.chunks_reencrypted + 3,
+                    kek_id: new_kek_id,
+                });
+            }
+            Err(S3Error::PreconditionFailed(_)) => continue,
+            Err(e) => return Err(VfsError::S3(e)),
+        }
+    }
+    Err(VfsError::Fenced)
 }
 
 /// Helper for executing a SQL redaction file path (used by CLI `litebucket clone --redact`).
@@ -2051,5 +2465,358 @@ mod tests {
         assert_eq!(updated, 2);
 
         crate::vfs::set_commit_push_hook(None);
+    }
+
+    #[test]
+    fn branch_ttl_lifecycle_protects_live_and_reaps_expired_while_respecting_grandchild() {
+        assert_eq!(parse_ttl_duration_secs("30s").unwrap(), 30);
+        assert_eq!(parse_ttl_duration_secs("15m").unwrap(), 900);
+        assert_eq!(parse_ttl_duration_secs("24h").unwrap(), 86_400);
+        assert_eq!(parse_ttl_duration_secs("7d").unwrap(), 604_800);
+        assert_eq!(parse_ttl_duration_secs("120").unwrap(), 120);
+        assert!(parse_ttl_duration_secs("0s").is_err());
+
+        let store: Arc<dyn BlockingObjectStore> = Arc::new(OpsMemStore::default());
+        let mut opts = S3VfsOptions::new("ttl/main");
+        opts.sync_mode = crate::vfs::SyncMode::Strict;
+        opts.snapshot_chunk_pages = 4; // Multi-chunk DB so partial CoW compaction keeps parent pin!
+        let main_db = S3SqliteDb::open_with_store(Arc::clone(&store), opts).unwrap();
+        main_db
+            .conn()
+            .execute_batch(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); \
+                 CREATE TABLE pad (id INTEGER PRIMARY KEY, blob BLOB);",
+            )
+            .unwrap();
+        let big = vec![0xABu8; 3200];
+        for i in 1..=12i64 {
+            main_db
+                .conn()
+                .execute("INSERT INTO pad VALUES (?1, ?2)", rusqlite::params![i, &big])
+                .unwrap();
+        }
+        main_db
+            .conn()
+            .execute("INSERT INTO t VALUES (1, 'v1')", [])
+            .unwrap();
+        main_db.compact_and_gc().unwrap();
+
+        // Branch 1: short TTL (60s)
+        let b1 = branch_sqlite_prefix_with_store_ttl(
+            Arc::clone(&store),
+            "ttl/main",
+            "ttl/pr-1",
+            None,
+            false,
+            None,
+            None,
+            true,
+            Some(60),
+        )
+        .unwrap();
+        assert!(b1.virtual_branch);
+
+        // Branch 2: short TTL (60s), writes a small row & compacts ONE chunk (still pinning
+        // untouched parent chunks AND preserving expires_at_ms!), and has a LIVE grandchild
+        // (1 hour TTL) pinning Branch 2's new chunk!
+        branch_sqlite_prefix_with_store_ttl(
+            Arc::clone(&store),
+            "ttl/main",
+            "ttl/pr-2",
+            None,
+            false,
+            None,
+            None,
+            true,
+            Some(60),
+        )
+        .unwrap();
+        {
+            let mut pr2_opts = S3VfsOptions::new("ttl/pr-2");
+            pr2_opts.sync_mode = crate::vfs::SyncMode::Strict;
+            pr2_opts.snapshot_chunk_pages = 4;
+            let pr2_db = S3SqliteDb::open_with_store(Arc::clone(&store), pr2_opts).unwrap();
+            pr2_db
+                .conn()
+                .execute("INSERT INTO t VALUES (2, 'from-pr2')", [])
+                .unwrap();
+            pr2_db.compact_and_gc().unwrap();
+        }
+        branch_sqlite_prefix_with_store_ttl(
+            Arc::clone(&store),
+            "ttl/pr-2",
+            "ttl/pr-2-child",
+            None,
+            false,
+            None,
+            None,
+            true,
+            Some(3600),
+        )
+        .unwrap();
+
+        // Branch 3: virtual branch with short TTL (60s) that writes & compacts ALL chunks
+        // (default 4096-page chunk -> completely detaches from `ttl/main`, retiring its parent pin!).
+        // Namespace/bucket `manifest.json` scan must still discover and reap it!
+        let b3 = branch_sqlite_prefix_with_store_ttl(
+            Arc::clone(&store),
+            "ttl/main",
+            "ttl/pr-detached",
+            None,
+            false,
+            None,
+            None,
+            true,
+            Some(60),
+        )
+        .unwrap();
+        assert!(b3.virtual_branch);
+        {
+            let mut det_opts = S3VfsOptions::new("ttl/pr-detached");
+            det_opts.sync_mode = crate::vfs::SyncMode::Strict;
+            let det_db = S3SqliteDb::open_with_store(Arc::clone(&store), det_opts).unwrap();
+            det_db
+                .conn()
+                .execute("UPDATE pad SET blob = zeroblob(3200)", [])
+                .unwrap();
+            det_db.compact_and_gc().unwrap();
+        }
+
+        // Before expiry: nothing should be reaped!
+        let now_ms = Utc::now().timestamp_millis();
+        let before = gc_expired_branches_with_store(
+            Arc::clone(&store),
+            Some("ttl/main"),
+            Some(now_ms + 10_000),
+            false,
+        )
+        .unwrap();
+        assert_eq!(before.expired_branches, 0);
+        assert!(before.reaped_prefixes.is_empty());
+
+        // After 120s on parent DB `ttl/main`: dry-run reports pr-1 as reapable and pr-2 skipped due to live child!
+        let dry = gc_expired_branches_with_store(
+            Arc::clone(&store),
+            Some("ttl/main"),
+            Some(now_ms + 120_000),
+            true,
+        )
+        .unwrap();
+        assert_eq!(dry.expired_branches, 2);
+        assert_eq!(dry.reaped_prefixes, vec!["ttl/pr-1".to_string()]);
+        assert_eq!(dry.skipped_live_children, vec!["ttl/pr-2".to_string()]);
+        assert_eq!(dry.deleted_objects, 0);
+
+        // Live reap after 120s on namespace `ttl`: reaps BOTH `ttl/pr-1` (virtual) AND
+        // `ttl/pr-detached` (detached via manifest.json), while skipping `ttl/pr-2` for its live grandchild!
+        let reaped = gc_expired_branches_with_store(
+            Arc::clone(&store),
+            Some("ttl"),
+            Some(now_ms + 120_000),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            reaped.reaped_prefixes,
+            vec!["ttl/pr-1".to_string(), "ttl/pr-detached".to_string()]
+        );
+        assert_eq!(reaped.skipped_live_children, vec!["ttl/pr-2".to_string()]);
+        assert!(reaped.deleted_objects > 0);
+        assert!(store.list_prefix("ttl/pr-1/").unwrap().is_empty());
+        assert!(store.list_prefix("ttl/pr-detached/").unwrap().is_empty());
+        assert!(!store.list_prefix("ttl/pr-2-child/").unwrap().is_empty());
+
+        // After 2 hours: scan entire bucket (parent_prefix = None) -> grandchild expires first, then pr-2!
+        let r2 = gc_expired_branches_with_store(
+            Arc::clone(&store),
+            None,
+            Some(now_ms + 7_200_000),
+            false,
+        )
+        .unwrap();
+        assert!(r2.reaped_prefixes.contains(&"ttl/pr-2-child".to_string()));
+        let r3 = gc_expired_branches_with_store(
+            Arc::clone(&store),
+            Some("ttl/main"),
+            Some(now_ms + 7_200_000),
+            false,
+        )
+        .unwrap();
+        assert_eq!(r3.reaped_prefixes, vec!["ttl/pr-2".to_string()]);
+        assert!(store.list_prefix("ttl/main/branches/").unwrap().is_empty());
+    }
+
+    #[test]
+    fn envelope_encryption_1put_kek_rotation_and_cow_branch_rewrap() {
+        let store: Arc<dyn BlockingObjectStore> = Arc::new(OpsMemStore::default());
+        let kek_v1 = EncryptionKey::from_bytes([0x11; 32]);
+        let kek_v2 = EncryptionKey::from_bytes([0x22; 32]);
+
+        let mut opts = S3VfsOptions::new("env/prod");
+        opts.sync_mode = crate::vfs::SyncMode::Strict;
+        opts.encryption_key = Some(kek_v1.clone());
+        opts.envelope_encryption = true;
+        let db = S3SqliteDb::open_with_store(Arc::clone(&store), opts).unwrap();
+        db.conn()
+            .execute_batch(
+                "CREATE TABLE secrets (id INTEGER PRIMARY KEY, val TEXT NOT NULL);
+                 INSERT INTO secrets VALUES (1, 'alpha'), (2, 'beta');",
+            )
+            .unwrap();
+        db.compact_and_gc().unwrap();
+        drop(db);
+
+        // Verify manifest carries wrapped_dek and chunks are encrypted
+        let m_obj = store.get_object("env/prod/manifest.json").unwrap();
+        let m_before: SnapshotManifest = serde_json::from_slice(&m_obj.body).unwrap();
+        assert!(m_before.wrapped_dek.is_some());
+        assert!(!m_before.chunks.is_empty());
+
+        // 1-PUT O(1) KEK rotation: zero chunks rewritten, exact 1 S3 PUT!
+        let rot = rekey_envelope_with_store(
+            Arc::clone(&store),
+            "env/prod",
+            kek_v1.clone(),
+            kek_v2.clone(),
+            Some("kms-v2".into()),
+        )
+        .unwrap();
+        assert_eq!(rot.mode, "envelope_1put");
+        assert_eq!(rot.chunks_rewritten, 0);
+        assert_eq!(rot.s3_puts, 1);
+        assert_eq!(rot.kek_id.as_deref(), Some("kms-v2"));
+
+        // Old KEK v1 MUST now fail closed!
+        let mut bad_opts = S3VfsOptions::new("env/prod");
+        bad_opts.encryption_key = Some(kek_v1.clone());
+        assert!(S3SqliteDb::open_with_store(Arc::clone(&store), bad_opts).is_err());
+
+        // New KEK v2 opens cleanly, reads existing rows, writes new rows, and preserves wrapped_dek across compaction!
+        let mut good_opts = S3VfsOptions::new("env/prod");
+        good_opts.sync_mode = crate::vfs::SyncMode::Strict;
+        good_opts.encryption_key = Some(kek_v2.clone());
+        let db2 = S3SqliteDb::open_with_store(Arc::clone(&store), good_opts).unwrap();
+        let rows: Vec<String> = {
+            let mut stmt = db2.conn().prepare("SELECT val FROM secrets ORDER BY id").unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        assert_eq!(rows, vec!["alpha", "beta"]);
+        db2.conn()
+            .execute("INSERT INTO secrets VALUES (3, 'gamma')", [])
+            .unwrap();
+        db2.compact_and_gc().unwrap();
+        drop(db2);
+
+        let m_after: SnapshotManifest =
+            serde_json::from_slice(&store.get_object("env/prod/manifest.json").unwrap().body)
+                .unwrap();
+        assert_eq!(
+            m_after.wrapped_dek.as_ref().and_then(|w| w.kek_id.as_deref()),
+            Some("kms-v2")
+        );
+
+        // 1-PUT CoW branch of envelope-encrypted DB re-wraps DEK with branch AAD & shares parent chunks!
+        let br = branch_sqlite_prefix_with_store_ttl(
+            Arc::clone(&store),
+            "env/prod",
+            "env/preview-1",
+            None,
+            false,
+            Some(kek_v2.clone()),
+            Some(kek_v2.clone()),
+            true,
+            Some(600),
+        )
+        .unwrap();
+        assert!(br.virtual_branch);
+        let mut br_opts = S3VfsOptions::new("env/preview-1");
+        br_opts.encryption_key = Some(kek_v2.clone());
+        let br_db = S3SqliteDb::open_with_store(Arc::clone(&store), br_opts).unwrap();
+        let cnt: i64 = br_db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cnt, 3);
+    }
+
+    #[test]
+    fn explicit_compact_and_gc_does_not_stall_concurrent_reads() {
+        struct SlowSnapPutStore {
+            inner: OpsMemStore,
+            snap_put_delay: std::time::Duration,
+        }
+        impl BlockingObjectStore for SlowSnapPutStore {
+            fn ensure_bucket(&self) -> Result<(), S3Error> {
+                self.inner.ensure_bucket()
+            }
+            fn get_object(&self, key: &str) -> Result<litebucket_cas::ObjectData, S3Error> {
+                self.inner.get_object(key)
+            }
+            fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<bytes::Bytes, S3Error> {
+                self.inner.get_range(key, start, end_inclusive)
+            }
+            fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+                if key.contains("/snapshots/") {
+                    std::thread::sleep(self.snap_put_delay);
+                }
+                self.inner.put_object(key, body)
+            }
+            fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+                if key.contains("/snapshots/") {
+                    std::thread::sleep(self.snap_put_delay);
+                }
+                self.inner.put_if_none_match(key, body)
+            }
+            fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error> {
+                self.inner.put_if_match(key, body, etag)
+            }
+            fn delete_object(&self, key: &str) -> Result<(), S3Error> {
+                self.inner.delete_object(key)
+            }
+            fn list_prefix(&self, prefix: &str) -> Result<Vec<litebucket_cas::ListedObject>, S3Error> {
+                self.inner.list_prefix(prefix)
+            }
+            fn metrics_snapshot(&self) -> litebucket_cas::S3MetricsSnapshot {
+                self.inner.metrics_snapshot()
+            }
+            fn reset_metrics(&self) {
+                self.inner.reset_metrics()
+            }
+        }
+
+        let store: Arc<dyn BlockingObjectStore> = Arc::new(SlowSnapPutStore {
+            inner: OpsMemStore::default(),
+            snap_put_delay: std::time::Duration::from_millis(120),
+        });
+        let mut opts = S3VfsOptions::new("nonblock/compact");
+        opts.sync_mode = crate::vfs::SyncMode::Strict;
+        let db = S3SqliteDb::open_with_store(store, opts).unwrap();
+        db.conn()
+            .execute_batch("CREATE TABLE k (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO k VALUES (1, 'ok');")
+            .unwrap();
+        // Warm L1 cache
+        let _: i64 = db.conn().query_row("SELECT COUNT(*) FROM k", [], |r| r.get(0)).unwrap();
+
+        let h = std::thread::spawn(move || {
+            db.compact_and_gc().unwrap();
+            db
+        });
+        std::thread::sleep(std::time::Duration::from_millis(25));
+
+        // While compact_and_gc is sleeping 120ms inside snapshot PUT, `effective_txid_for_prefix`
+        // (which locks `DbInner` via the VFS registry) MUST NOT stall!
+        let t0 = std::time::Instant::now();
+        let tx = crate::vfs::effective_txid_for_prefix(Some("nonblock/compact")).unwrap_or(0);
+        let elapsed = t0.elapsed();
+        assert!(tx >= 1);
+        assert!(
+            elapsed < std::time::Duration::from_millis(60),
+            "explicit compact_and_gc stalled concurrent DbInner lock acquisition for {:?}",
+            elapsed
+        );
+        let _db = h.join().unwrap();
     }
 }

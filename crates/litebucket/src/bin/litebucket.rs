@@ -57,6 +57,10 @@ USAGE:
   litebucket rekey     [--prefix <prefix>]
   litebucket shred     --prefix <prefix> --yes
   litebucket sync-local [--prefix <prefix>] -o <replica.sqlite3> [--interval-ms <ms>] [--once]
+  litebucket clone     --from <src> --to <dst> [--txid <N> | --at <ts>] [--redact <file.sql>] [--force]
+  litebucket branch    --from <src> --to <dst> [--ttl <30m|24h|7d>] [--copy] [--force]
+  litebucket gc-branches [--prefix <parent>] [--dry-run]
+  litebucket rekey     [--prefix <prefix>] [--envelope] [--kek-id <id>]
   litebucket tail      [--prefix <prefix>] [--since-txid <N>] [--poll-ms <ms>] [--once] [--webhook <url>]
   litebucket forward   --listen <addr> --upstream <local_url> [--prefix <prefix>] [--advertise <peer_url>]
   litebucket bench     [--prefix <prefix>]
@@ -113,6 +117,7 @@ async fn main() -> ExitCode {
         "restore" => cmd_restore(&args[1..]).await,
         "clone" => cmd_clone(&args[1..], false).await,
         "branch" => cmd_clone(&args[1..], true).await,
+        "gc-branches" => cmd_gc_branches(&args[1..]).await,
         "tail" => cmd_tail(&args[1..]).await,
         "forward" => cmd_forward(&args[1..]).await,
         "push" => cmd_push(&args[1..]).await,
@@ -667,6 +672,10 @@ async fn cmd_clone(
     let redact_path = flag_val(args, "--redact").map(PathBuf::from);
     let force = args.iter().any(|a| a == "--force");
     let materialize_copy = args.iter().any(|a| a == "--copy" || a == "--materialize");
+    let ttl_secs = match flag_val(args, "--ttl") {
+        Some(raw) => Some(litebucket_vfs::parse_ttl_duration_secs(&raw)?),
+        None => None,
+    };
     let use_virtual_branch = default_virtual_branch && !materialize_copy && redact_path.is_none();
 
     let base_key = EncryptionKey::from_env()?;
@@ -701,7 +710,7 @@ async fn cmd_clone(
         let client = Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
         client.ensure_bucket().map_err(|e| e.to_string())?;
         let rep = if use_virtual_branch {
-            litebucket_vfs::branch_sqlite_prefix_with_store_keys(
+            litebucket_vfs::branch_sqlite_prefix_with_store_ttl(
                 client,
                 &from_prefix,
                 &to_prefix,
@@ -710,6 +719,7 @@ async fn cmd_clone(
                 src_key,
                 dst_key,
                 same_key,
+                ttl_secs,
             )
             .map_err(|e| e.to_string())?
         } else {
@@ -1700,9 +1710,35 @@ async fn cmd_inspect(args: &[String]) -> Result<u8, Box<dyn std::error::Error + 
     Ok(0)
 }
 
+async fn cmd_gc_branches(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
+    let s3_cfg = S3Config::from_env()?;
+    let parent_prefix = flag_val(args, "--prefix")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let dry_run = args.iter().any(|a| a == "--dry-run");
+    let report = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let client: Arc<dyn litebucket_cas::BlockingObjectStore> =
+            Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
+        litebucket_vfs::gc_expired_branches_with_store(
+            client,
+            parent_prefix.as_deref(),
+            None,
+            dry_run,
+        )
+        .map_err(|e| e.to_string())
+    })
+    .await??;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(0)
+}
+
 async fn cmd_rekey(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     let s3_cfg = S3Config::from_env()?;
     let prefix = default_prefix(args);
+    let envelope = args.iter().any(|a| a == "--envelope");
+    let kek_id = flag_val(args, "--kek-id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let new_raw = std::env::var("LITEBUCKET_ENCRYPTION_KEY")
         .map_err(|_| "LITEBUCKET_ENCRYPTION_KEY must be set to the NEW target encryption key")?;
     let tenant_key_id = flag_val(args, "--tenant-key-id")
@@ -1726,6 +1762,20 @@ async fn cmd_rekey(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Se
         }
         None => None,
     };
+    if envelope {
+        let current_kek = prev_key.ok_or(
+            "rekey --envelope requires LITEBUCKET_PREVIOUS_ENCRYPTION_KEY set to the CURRENT KEK",
+        )?;
+        let report = tokio::task::spawn_blocking(move || -> Result<_, String> {
+            let client: Arc<dyn litebucket_cas::BlockingObjectStore> =
+                Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
+            litebucket_vfs::rekey_envelope_with_store(client, &prefix, current_kek, new_key, kek_id)
+                .map_err(|e| e.to_string())
+        })
+        .await??;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(0);
+    }
     let report = tokio::task::spawn_blocking(move || -> Result<_, String> {
         let client = Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
         rekey_prefix_with_store(client, &prefix, new_key, prev_key).map_err(|e| e.to_string())

@@ -22,6 +22,11 @@ export interface DatabaseUriOptions {
 export interface BranchOptions {
   copy?: boolean;
   force?: boolean;
+  ttlSeconds?: number;
+}
+
+export interface GcBranchesOptions {
+  dryRun?: boolean;
 }
 
 export interface PullOptions {
@@ -80,6 +85,10 @@ export function branch(
   fromPrefix: string,
   toPrefix: string,
   options?: BranchOptions
+): Record<string, unknown>;
+export function gcBranches(
+  parentPrefix?: string | null,
+  options?: GcBranchesOptions
 ): Record<string, unknown>;
 export function prometheusMetrics(): string;
 export function doctor(): Record<string, unknown>;
