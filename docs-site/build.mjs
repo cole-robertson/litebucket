@@ -17,11 +17,11 @@ import { createHighlighter } from 'shiki';
 const here = dirname(fileURLToPath(import.meta.url));
 
 const SITE = 'https://litebucket.dev';
-const VERSION = '0.6.1'; // laravel-litebucket
-const CLI_VERSION = '0.4.0'; // litebucket
-const GEM_VERSION = '0.4.0'; // litebucket RubyGem
-const NODE_VERSION = '0.4.0'; // litebucket npm
-const PYTHON_VERSION = '0.4.0'; // litebucket PyPI
+const VERSION = '0.7.0'; // laravel-litebucket
+const CLI_VERSION = '0.5.0'; // litebucket
+const GEM_VERSION = '0.5.0'; // litebucket RubyGem
+const NODE_VERSION = '0.5.0'; // litebucket npm
+const PYTHON_VERSION = '0.5.0'; // litebucket PyPI
 const LINKS = {
   demo: 'https://demo.litebucket.dev',
   github: 'https://github.com/cole-robertson/litebucket',
@@ -135,7 +135,7 @@ diff = store.diff(branch, include_rows=True)
 store.merge(branch, on_conflict="fail", shred_after=True)  # ACID 3-way merge`;
 
 const SNIP_RAILS_HERO = `
-# Gemfile: gem "litebucket", "~> 0.4.0"
+# Gemfile: gem "litebucket", "~> 0.5.0"
 # Gear 1 (VPS/Kamal NVMe): keep stock SQLite + cmd: bundle exec litebucket-replicate
 # Gear 2 (Ephemeral Cloud): zero local SQLite files via DATABASE_URL=litebucket://...
 production:
@@ -968,7 +968,7 @@ ${css}
   <div class="topbar-inner">
     <button class="icon-btn menu-btn" type="button" aria-label="Open navigation" data-open-nav>${ICON.menu}</button>
     <a class="wordmark" href="/" aria-label="litebucket.dev home">${LOGO}<span>litebucket<span class="tld">.dev</span></span></a>
-    <span class="ver">v0.6</span>
+    <span class="ver">v0.7</span>
     <nav class="toplinks" aria-label="Primary">
       <a href="#quick-start">Docs</a>
       <a href="${LINKS.playground}">Playground</a>
@@ -1269,7 +1269,7 @@ ${css}
 </header>
 <main id="content" class="blog-shell">
   <a class="blog-back" href="/">← Back to litebucket.dev docs</a>
-  <div class="blog-kicker">Engineering Deep Dive · LiteBucket v0.6</div>
+  <div class="blog-kicker">Engineering Deep Dive · LiteBucket v0.7</div>
   <h1>${esc(blogTitle)}</h1>
   <article class="prose">
 ${blogBody}

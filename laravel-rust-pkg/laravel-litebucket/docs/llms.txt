@@ -2,11 +2,11 @@
 
 > Durable SQLite directly on S3, Cloudflare R2, and Laravel Cloud Object Storage for Rust (`laravel-rust 0.4` + `laravel-tenanted 0.7`), Ruby on Rails 8+, Node.js 24 (`node:sqlite` + Drizzle + Express/Hono), and Python 3 (`sqlite3` + SQLAlchemy + FastAPI ASGI + AI Agent CoW Checkpointer) — standard `DATABASE_URL=litebucket://<prefix>` for ephemeral Cloud VFS, `litebucket replicate --metrics-addr` for persistent VPS WAL replication with persisted WAL resume & lossless checkpoints, zero-secret AWS IAM (ECS/EKS/EC2 IMDSv2), conditional-PUT fencing, LTX2 AES-256-GCM + 1-PUT Envelope KEK rotation (`rekey --envelope`), zero-disk `verify --deep`, `import-litestream`, and Git-for-SQLite (`branch --ttl`, `diff --rows`, CAS `promote`, logical SQL 3-way `merge`, `ttl`, `gc-branches`, `playground --memory`).
 
-- Crate: https://crates.io/crates/laravel-litebucket (`0.6.1`)
-- CLI Crate: https://crates.io/crates/litebucket (`0.4.0`)
-- RubyGem: https://rubygems.org/gems/litebucket (`0.4.0`)
-- npm (Node.js 24+): https://www.npmjs.com/package/litebucket (`0.4.0`, prebuilt native addons + `./middleware` + `./adapters`)
-- PyPI (Python 3.9+): https://pypi.org/project/litebucket/ (`0.4.0`, prebuilt wheels + `litebucket.middleware` + `litebucket.adapters`)
+- Crate: https://crates.io/crates/laravel-litebucket (`0.7.0`)
+- CLI Crate: https://crates.io/crates/litebucket (`0.5.0`)
+- RubyGem: https://rubygems.org/gems/litebucket (`0.5.0`)
+- npm (Node.js 24+): https://www.npmjs.com/package/litebucket (`0.5.0`, prebuilt native addons + `./middleware` + `./adapters`)
+- PyPI (Python 3.9+): https://pypi.org/project/litebucket/ (`0.5.0`, prebuilt wheels + `litebucket.middleware` + `litebucket.adapters`)
 - Docs: https://litebucket.dev
 - Interactive Playground: https://litebucket.dev/playground/
 - AI Agents: https://litebucket.dev/agents/
