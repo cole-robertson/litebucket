@@ -6,6 +6,7 @@ import {
   shredPrefix,
   diffPrefixes,
   promoteBranch,
+  mergeBranch,
   setBranchTtl,
 } from './index.mjs';
 
@@ -171,8 +172,12 @@ export class AgentStateBrancher {
     return gcBranches(this.basePrefix, { dryRun });
   }
 
-  diff(branchPrefix, { includeTables = true } = {}) {
-    return diffPrefixes(this.basePrefix, branchPrefix, { includeTables });
+  diff(branchPrefix, { includeTables = true, includeRows = false, maxRowsPerTable = 200 } = {}) {
+    return diffPrefixes(this.basePrefix, branchPrefix, {
+      includeTables,
+      includeRows,
+      maxRowsPerTable,
+    });
   }
 
   promote(branchPrefix, { expectParentTxid = null, force = false, shredAfter = true } = {}) {
@@ -185,6 +190,25 @@ export class AgentStateBrancher {
         shredPrefix(branchPrefix);
       } catch {
         // best-effort cleanup after atomic promote
+      }
+    }
+    return rep;
+  }
+
+  merge(
+    branchPrefix,
+    { baseTxid = null, onConflict = 'fail', dryRun = false, shredAfter = false } = {}
+  ) {
+    const rep = mergeBranch(branchPrefix, this.basePrefix, {
+      baseTxid,
+      onConflict,
+      dryRun,
+    });
+    if (shredAfter && rep.applied && !dryRun) {
+      try {
+        shredPrefix(branchPrefix);
+      } catch {
+        // best-effort cleanup after clean 3-way merge
       }
     }
     return rep;

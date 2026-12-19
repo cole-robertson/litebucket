@@ -93,7 +93,16 @@ export function gcBranches(
 export function diffPrefixes(
   basePrefix: string,
   branchPrefix: string,
-  options?: { includeTables?: boolean }
+  options?: { includeTables?: boolean; includeRows?: boolean; maxRowsPerTable?: number }
+): Record<string, unknown>;
+export function mergeBranch(
+  branchPrefix: string,
+  targetPrefix: string,
+  options?: {
+    baseTxid?: number | null;
+    onConflict?: 'fail' | 'branch-wins' | 'target-wins';
+    dryRun?: boolean;
+  }
 ): Record<string, unknown>;
 export function promoteBranch(
   branchPrefix: string,

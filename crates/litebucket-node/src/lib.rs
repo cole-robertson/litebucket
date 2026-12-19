@@ -217,18 +217,64 @@ pub fn gc_branches(parent_prefix: Option<String>, dry_run: Option<bool>) -> Resu
     })
 }
 
-/// Compare a base prefix and branch prefix directly in S3/R2 (chunk delta + optional table row/schema diff).
+/// Compare a base prefix and branch prefix directly in S3/R2 (chunk delta + optional table/row diff).
 #[napi]
 pub fn diff_prefixes(
     base_prefix: String,
     branch_prefix: String,
     include_tables: Option<bool>,
+    include_rows: Option<bool>,
+    max_rows_per_table: Option<u32>,
 ) -> Result<String> {
     let c_base = to_cstring(&base_prefix, "base_prefix")?;
     let c_branch = to_cstring(&branch_prefix, "branch_prefix")?;
-    let inc = c_int::from(include_tables.unwrap_or(false));
+    let inc_tables = c_int::from(include_tables.unwrap_or(false));
+    let inc_rows = c_int::from(include_rows.unwrap_or(false));
+    let max_rows = max_rows_per_table.unwrap_or(200) as usize;
     call_c_string_buf(|ptr, cap| unsafe {
-        litebucket_ext::litebucket_diff_prefixes(c_base.as_ptr(), c_branch.as_ptr(), inc, ptr, cap)
+        litebucket_ext::litebucket_diff_prefixes_rows(
+            c_base.as_ptr(),
+            c_branch.as_ptr(),
+            inc_tables,
+            inc_rows,
+            max_rows,
+            ptr,
+            cap,
+        )
+    })
+}
+
+/// Logical SQL 3-way branch merge (`litebucket merge`): merges a diverged branch back into
+/// `target_prefix` using the common ancestor `target@fork_txid` (or explicit `base_txid`).
+#[napi]
+pub fn merge_branch(
+    branch_prefix: String,
+    target_prefix: String,
+    base_txid: Option<i64>,
+    conflict_policy: Option<String>,
+    dry_run: Option<bool>,
+) -> Result<String> {
+    let c_branch = to_cstring(&branch_prefix, "branch_prefix")?;
+    let c_target = to_cstring(&target_prefix, "target_prefix")?;
+    let base = base_txid.unwrap_or(-1);
+    let c_policy = match conflict_policy.as_deref() {
+        Some(s) if !s.trim().is_empty() => Some(to_cstring(s, "conflict_policy")?),
+        _ => None,
+    };
+    let dry_i = c_int::from(dry_run.unwrap_or(false));
+    call_c_string_buf(|ptr, cap| unsafe {
+        litebucket_ext::litebucket_merge_branch(
+            c_branch.as_ptr(),
+            c_target.as_ptr(),
+            base,
+            c_policy
+                .as_ref()
+                .map(|c| c.as_ptr())
+                .unwrap_or(std::ptr::null()),
+            dry_i,
+            ptr,
+            cap,
+        )
     })
 }
 

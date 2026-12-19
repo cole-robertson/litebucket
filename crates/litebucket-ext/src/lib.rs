@@ -1350,3 +1350,153 @@ pub unsafe extern "C" fn litebucket_set_branch_ttl(
         write_c_string_to_buf(&json, out_buf, out_cap)
     })
 }
+
+/// C-ABI export for extended `litebucket diff` supporting row-level diffs (`include_rows != 0`,
+/// capped at `max_rows_per_table` changed rows per table).
+///
+/// # Safety
+/// `base_prefix` and `branch_prefix` must be valid NUL-terminated UTF-8 C strings; `out_buf`
+/// must be writable for `out_cap` bytes if non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn litebucket_diff_prefixes_rows(
+    base_prefix: *const c_char,
+    branch_prefix: *const c_char,
+    include_tables: c_int,
+    include_rows: c_int,
+    max_rows_per_table: usize,
+    out_buf: *mut c_char,
+    out_cap: usize,
+) -> isize {
+    ffi_catch(-1, || {
+        if base_prefix.is_null() || branch_prefix.is_null() {
+            let err = serde_json::json!({ "ok": false, "error": "base_prefix and branch_prefix are required" }).to_string();
+            return write_c_string_to_buf(&err, out_buf, out_cap);
+        }
+        let base_str = match unsafe { CStr::from_ptr(base_prefix) }.to_str() {
+            Ok(s) => s,
+            Err(_) => {
+                let err = serde_json::json!({ "ok": false, "error": "invalid UTF-8 base_prefix" }).to_string();
+                return write_c_string_to_buf(&err, out_buf, out_cap);
+            }
+        };
+        let branch_str = match unsafe { CStr::from_ptr(branch_prefix) }.to_str() {
+            Ok(s) => s,
+            Err(_) => {
+                let err = serde_json::json!({ "ok": false, "error": "invalid UTF-8 branch_prefix" }).to_string();
+                return write_c_string_to_buf(&err, out_buf, out_cap);
+            }
+        };
+        let res: Result<litebucket_vfs::DiffReport, String> = (|| {
+            let cfg = litebucket_cas::S3Config::from_env().map_err(|e| e.to_string())?;
+            let client = litebucket_cas::BlockingS3Client::new(cfg).map_err(|e| e.to_string())?;
+            let store: std::sync::Arc<dyn litebucket_cas::BlockingObjectStore> =
+                std::sync::Arc::new(client);
+            let key = litebucket_vfs::EncryptionKey::from_env().map_err(|e| e.to_string())?;
+            litebucket_vfs::diff_prefixes_with_store_opts(
+                store,
+                base_str,
+                branch_str,
+                key.clone(),
+                key,
+                include_tables != 0,
+                include_rows != 0,
+                if max_rows_per_table == 0 { 200 } else { max_rows_per_table },
+            )
+            .map_err(|e| e.to_string())
+        })();
+        let json = match res {
+            Ok(rep) => {
+                let mut v = serde_json::to_value(rep).unwrap_or_else(|_| serde_json::json!({}));
+                if let Some(map) = v.as_object_mut() {
+                    map.insert("ok".into(), serde_json::Value::Bool(true));
+                }
+                v.to_string()
+            }
+            Err(e) => serde_json::json!({ "ok": false, "error": e }).to_string(),
+        };
+        write_c_string_to_buf(&json, out_buf, out_cap)
+    })
+}
+
+/// C-ABI export for logical SQL 3-way branch merge (`litebucket merge`).
+/// Pass `base_txid < 0` to auto-resolve common ancestor from the branch manifest's `fork_txid`.
+/// `conflict_policy` may be NULL (`"fail"`), `"fail"`, `"branch-wins"`, or `"target-wins"`.
+///
+/// # Safety
+/// Non-null string pointers must be valid NUL-terminated UTF-8 C strings; `out_buf` must be
+/// writable for `out_cap` bytes if non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn litebucket_merge_branch(
+    branch_prefix: *const c_char,
+    target_prefix: *const c_char,
+    base_txid: i64,
+    conflict_policy: *const c_char,
+    dry_run: c_int,
+    out_buf: *mut c_char,
+    out_cap: usize,
+) -> isize {
+    ffi_catch(-1, || {
+        if branch_prefix.is_null() || target_prefix.is_null() {
+            let err = serde_json::json!({ "ok": false, "error": "branch_prefix and target_prefix are required" }).to_string();
+            return write_c_string_to_buf(&err, out_buf, out_cap);
+        }
+        let branch_str = match unsafe { CStr::from_ptr(branch_prefix) }.to_str() {
+            Ok(s) => s,
+            Err(_) => {
+                let err = serde_json::json!({ "ok": false, "error": "invalid UTF-8 branch_prefix" }).to_string();
+                return write_c_string_to_buf(&err, out_buf, out_cap);
+            }
+        };
+        let target_str = match unsafe { CStr::from_ptr(target_prefix) }.to_str() {
+            Ok(s) => s,
+            Err(_) => {
+                let err = serde_json::json!({ "ok": false, "error": "invalid UTF-8 target_prefix" }).to_string();
+                return write_c_string_to_buf(&err, out_buf, out_cap);
+            }
+        };
+        let policy_str = if conflict_policy.is_null() {
+            "fail"
+        } else {
+            match unsafe { CStr::from_ptr(conflict_policy) }.to_str() {
+                Ok(s) if !s.trim().is_empty() => s,
+                Ok(_) => "fail",
+                Err(_) => {
+                    let err = serde_json::json!({ "ok": false, "error": "invalid UTF-8 conflict_policy" }).to_string();
+                    return write_c_string_to_buf(&err, out_buf, out_cap);
+                }
+            }
+        };
+        let res: Result<litebucket_vfs::MergeReport, String> = (|| {
+            let policy = litebucket_vfs::MergeConflictPolicy::parse(policy_str)
+                .map_err(|e| e.to_string())?;
+            let cfg = litebucket_cas::S3Config::from_env().map_err(|e| e.to_string())?;
+            let client = litebucket_cas::BlockingS3Client::new(cfg).map_err(|e| e.to_string())?;
+            let store: std::sync::Arc<dyn litebucket_cas::BlockingObjectStore> =
+                std::sync::Arc::new(client);
+            let key = litebucket_vfs::EncryptionKey::from_env().map_err(|e| e.to_string())?;
+            let base = (base_txid > 0).then_some(base_txid as u64);
+            litebucket_vfs::merge_branch_with_store(
+                store,
+                branch_str,
+                target_str,
+                base,
+                policy,
+                dry_run != 0,
+                key.clone(),
+                key,
+            )
+            .map_err(|e| e.to_string())
+        })();
+        let json = match res {
+            Ok(rep) => {
+                let mut v = serde_json::to_value(rep).unwrap_or_else(|_| serde_json::json!({}));
+                if let Some(map) = v.as_object_mut() {
+                    map.insert("ok".into(), serde_json::Value::Bool(true));
+                }
+                v.to_string()
+            }
+            Err(e) => serde_json::json!({ "ok": false, "error": e }).to_string(),
+        };
+        write_c_string_to_buf(&json, out_buf, out_cap)
+    })
+}

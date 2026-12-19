@@ -13,6 +13,9 @@
 //! web requests: your app binds directly to `$PORT` after this supervisor acquires the R2/S3
 //! fenced lease, restores/prepares storage, and runs migrations.
 
+#[path = "../playground.rs"]
+mod playground;
+
 use std::path::PathBuf;
 use std::process::{ExitCode, Stdio};
 use std::time::{Duration, Instant};
@@ -59,10 +62,12 @@ USAGE:
   litebucket sync-local [--prefix <prefix>] -o <replica.sqlite3> [--interval-ms <ms>] [--once]
   litebucket clone     --from <src> --to <dst> [--txid <N> | --at <ts>] [--redact <file.sql>] [--force]
   litebucket branch    --from <src> --to <dst> [--ttl <30m|24h|7d>] [--copy] [--force]
-  litebucket diff      --from <base> --to <branch> [--tables]
+  litebucket diff      --from <base> --to <branch> [--tables] [--rows] [--limit <N>]
   litebucket promote   --from <branch> --to <target> [--expect-txid <N>] [--force]
+  litebucket merge     --from <branch> --to <target> [--base-txid <N>] [--on-conflict fail|branch-wins|target-wins] [--dry-run]
   litebucket ttl       --prefix <branch> (--ttl <30m|24h|7d> | --clear)
   litebucket gc-branches [--prefix <parent>] [--dry-run]
+  litebucket playground [--listen <127.0.0.1:8080>] [--prefix <playground/main>] [--memory]
   litebucket rekey     [--prefix <prefix>] [--envelope] [--kek-id <id>]
   litebucket tail      [--prefix <prefix>] [--since-txid <N>] [--poll-ms <ms>] [--once] [--webhook <url>]
   litebucket forward   --listen <addr> --upstream <local_url> [--prefix <prefix>] [--advertise <peer_url>]
@@ -122,8 +127,10 @@ async fn main() -> ExitCode {
         "branch" => cmd_clone(&args[1..], true).await,
         "diff" => cmd_diff(&args[1..]).await,
         "promote" => cmd_promote(&args[1..]).await,
+        "merge" => cmd_merge(&args[1..]).await,
         "ttl" => cmd_ttl(&args[1..]).await,
         "gc-branches" => cmd_gc_branches(&args[1..]).await,
+        "playground" => playground::cmd_playground(&args[1..]).await,
         "tail" => cmd_tail(&args[1..]).await,
         "forward" => cmd_forward(&args[1..]).await,
         "push" => cmd_push(&args[1..]).await,
@@ -1741,27 +1748,74 @@ async fn cmd_gc_branches(args: &[String]) -> Result<u8, Box<dyn std::error::Erro
 async fn cmd_diff(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     let s3_cfg = S3Config::from_env()?;
     let from = flag_val(args, "--from")
-        .ok_or("usage: litebucket diff --from <base> --to <branch> [--tables]")?;
+        .ok_or("usage: litebucket diff --from <base> --to <branch> [--tables] [--rows] [--limit <N>]")?;
     let to = flag_val(args, "--to")
-        .ok_or("usage: litebucket diff --from <base> --to <branch> [--tables]")?;
+        .ok_or("usage: litebucket diff --from <base> --to <branch> [--tables] [--rows] [--limit <N>]")?;
     let include_tables = args.iter().any(|a| a == "--tables");
+    let include_rows = args.iter().any(|a| a == "--rows");
+    let limit = match flag_val(args, "--limit") {
+        Some(v) => v.parse::<usize>().map_err(|_| format!("invalid --limit '{v}'"))?,
+        None => 200,
+    };
     let key = EncryptionKey::from_env()?;
     let report = tokio::task::spawn_blocking(move || -> Result<_, String> {
         let client: Arc<dyn litebucket_cas::BlockingObjectStore> =
             Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
-        litebucket_vfs::diff_prefixes_with_store(
+        litebucket_vfs::diff_prefixes_with_store_opts(
             client,
             &from,
             &to,
             key.clone(),
             key,
             include_tables,
+            include_rows,
+            limit,
         )
         .map_err(|e| e.to_string())
     })
     .await??;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(0)
+}
+
+async fn cmd_merge(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
+    let s3_cfg = S3Config::from_env()?;
+    let from = flag_val(args, "--from").ok_or(
+        "usage: litebucket merge --from <branch> --to <target> [--base-txid <N>] [--on-conflict fail|branch-wins|target-wins] [--dry-run]",
+    )?;
+    let to = flag_val(args, "--to").ok_or(
+        "usage: litebucket merge --from <branch> --to <target> [--base-txid <N>] [--on-conflict fail|branch-wins|target-wins] [--dry-run]",
+    )?;
+    let base_txid = match flag_val(args, "--base-txid") {
+        Some(v) => Some(v.parse::<u64>().map_err(|_| format!("invalid --base-txid '{v}'"))?),
+        None => None,
+    };
+    let policy_raw = flag_val(args, "--on-conflict").unwrap_or_else(|| "fail".into());
+    let policy = litebucket_vfs::MergeConflictPolicy::parse(&policy_raw)?;
+    let dry_run = args.iter().any(|a| a == "--dry-run");
+    let key = EncryptionKey::from_env()?;
+    let report = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let client: Arc<dyn litebucket_cas::BlockingObjectStore> =
+            Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
+        litebucket_vfs::merge_branch_with_store(
+            client,
+            &from,
+            &to,
+            base_txid,
+            policy,
+            dry_run,
+            key.clone(),
+            key,
+        )
+        .map_err(|e| e.to_string())
+    })
+    .await??;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    if report.mode == "conflict" {
+        Ok(2)
+    } else {
+        Ok(0)
+    }
 }
 
 async fn cmd_promote(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {

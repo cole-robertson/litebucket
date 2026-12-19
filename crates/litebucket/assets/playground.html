@@ -1,0 +1,3297 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<script>(function(){try{var t=localStorage.getItem('theme');if(t!=='light'&&t!=='dark'){t=matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'}document.documentElement.dataset.theme=t}catch(e){document.documentElement.dataset.theme='light'}})()</script>
+<title>Interactive Database Time Machine &amp; Branching Playground — litebucket.dev</title>
+<meta name="description" content="Try LiteBucket right in your browser: run real SQLite queries, fork 1-PUT CoW branches, scrub historical txids, inspect row-level diffs, resolve 3-way SQL merges, and watch S3/R2 wire telemetry live.">
+<link rel="canonical" href="https://litebucket.dev/playground/">
+<meta property="og:type" content="website">
+<meta property="og:title" content="LiteBucket Interactive Time Machine &amp; Branching Playground">
+<meta property="og:image" content="https://litebucket.dev/og-image.png">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Instrument+Serif:ital@1&family=JetBrains+Mono:wght@400;500;600&display=swap">
+<style>
+/* litebucket.dev — sibling of tenanted.dev */
+:root {
+  --bg: #fafaf9;
+  --surface: #ffffff;
+  --surface-2: #f4f4f2;
+  --ink: #141417;
+  --ink-2: #3f3f46;
+  --muted: #71717a;
+  --line: #e7e5e4;
+  --line-2: #d6d3d1;
+  --accent: #0f766e;
+  --accent-ink: #0f766e;
+  --accent-hover: #115e59;
+  --accent-soft: #f0fdfa;
+  --accent-line: #99f6e4;
+  --on-accent: #ffffff;
+  --code-bg: #141417;
+  --code-line: #26262b;
+  --code-head: #a1a1aa;
+  --inline-code-bg: #f4f4f2;
+  --inline-code-ink: #27272a;
+  --shadow: 0 1px 2px rgb(20 20 23 / 0.04), 0 4px 16px -4px rgb(20 20 23 / 0.06);
+  --font: 'Inter', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  --serif: 'Instrument Serif', 'Iowan Old Style', Georgia, serif;
+  --mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --top: 60px;
+  color-scheme: light;
+}
+:root[data-theme='dark'] {
+  --bg: #08090a;
+  --surface: #101113;
+  --surface-2: #17181b;
+  --ink: #f4f4f5;
+  --ink-2: #d4d4d8;
+  --muted: #a1a1aa;
+  --line: #222327;
+  --line-2: #2e2f34;
+  --accent: #2dd4bf;
+  --accent-ink: #5eead4;
+  --accent-hover: #5eead4;
+  --accent-soft: rgb(45 212 191 / 0.09);
+  --accent-line: rgb(45 212 191 / 0.35);
+  --on-accent: #042f2e;
+  --code-bg: #0c0d0f;
+  --code-line: #222327;
+  --code-head: #8b8b94;
+  --inline-code-bg: #1a1b1e;
+  --inline-code-ink: #e4e4e7;
+  --shadow: 0 1px 2px rgb(0 0 0 / 0.4);
+  color-scheme: dark;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; scroll-padding-top: calc(var(--top) + 24px); }
+body {
+  margin: 0; background: var(--bg); color: var(--ink);
+  font: 400 16px/1.65 var(--font); font-feature-settings: 'cv11', 'ss01';
+  -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility;
+  overflow-x: hidden;
+}
+a { color: inherit; }
+code, kbd, pre { font-family: var(--mono); }
+svg { width: 1em; height: 1em; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
+svg.fill { fill: currentColor; stroke: none; }
+button { font: inherit; color: inherit; }
+::selection { background: rgb(45 212 191 / 0.25); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+.skip { position: absolute; left: -9999px; }
+.skip:focus { left: 16px; top: 12px; z-index: 100; background: var(--surface); padding: 8px 12px; border-radius: 8px; }
+.wrap { max-width: 1200px; margin: 0 auto; padding: 0 24px; }
+
+/* ---------- top bar ---------- */
+.topbar {
+  position: sticky; top: 0; z-index: 40; height: var(--top);
+  background: color-mix(in srgb, var(--bg) 84%, transparent);
+  backdrop-filter: saturate(1.4) blur(12px); -webkit-backdrop-filter: saturate(1.4) blur(12px);
+  border-bottom: 1px solid var(--line);
+}
+.topbar-inner { height: 100%; max-width: 1200px; margin: 0 auto; padding: 0 24px; display: flex; align-items: center; gap: 14px; }
+.wordmark { display: inline-flex; align-items: center; gap: 9px; font-weight: 650; font-size: 16px; letter-spacing: -0.02em; text-decoration: none; color: var(--ink); }
+.wordmark .logo { width: 22px; height: 22px; }
+.wordmark .tld { color: var(--muted); font-weight: 500; }
+.ver { font: 500 11.5px/1 var(--mono); color: var(--muted); border: 1px solid var(--line); border-radius: 999px; padding: 4px 8px; }
+.toplinks { display: flex; gap: 2px; margin-left: 18px; }
+.toplinks a { display: inline-flex; align-items: center; gap: 4px; text-decoration: none; color: var(--ink-2); font-size: 14px; font-weight: 500; padding: 6px 10px; border-radius: 7px; transition: color .15s, background .15s; }
+.toplinks a:hover { color: var(--ink); background: var(--surface-2); }
+.toplinks .ext { width: 11px; height: 11px; color: var(--muted); }
+.topbar-actions { margin-left: auto; display: flex; align-items: center; gap: 4px; }
+.icon-btn { display: inline-grid; place-items: center; width: 36px; height: 36px; border-radius: 8px; border: 0; background: transparent; color: var(--ink-2); cursor: pointer; text-decoration: none; transition: background .15s, color .15s; }
+.icon-btn:hover { background: var(--surface-2); color: var(--ink); }
+.icon-btn svg { width: 18px; height: 18px; }
+[data-theme='dark'] .i-sun, :root:not([data-theme='dark']) .i-moon { display: none; }
+.i-sun, .i-moon { display: inline-grid; }
+.search-trigger { display: inline-flex; align-items: center; gap: 8px; height: 34px; padding: 0 8px 0 10px; margin-right: 6px; min-width: 200px; border: 1px solid var(--line); background: var(--surface); border-radius: 9px; color: var(--muted); font-size: 13.5px; cursor: pointer; transition: border-color .15s; }
+.search-trigger:hover { border-color: var(--line-2); }
+.search-trigger kbd { margin-left: auto; }
+kbd { font: 500 11px/1 var(--mono); color: var(--muted); border: 1px solid var(--line); background: var(--surface-2); border-radius: 5px; padding: 3px 5px; }
+.menu-btn { display: none; margin-left: -8px; }
+
+/* ---------- buttons ---------- */
+.btn { display: inline-flex; align-items: center; gap: 8px; height: 44px; padding: 0 18px; border-radius: 10px; font-weight: 600; font-size: 15px; text-decoration: none; border: 1px solid var(--line-2); background: var(--surface); color: var(--ink); transition: transform .12s, background .15s, border-color .15s; box-shadow: var(--shadow); white-space: nowrap; }
+.btn:hover { border-color: var(--muted); }
+.btn:active { transform: translateY(1px); }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); box-shadow: 0 1px 0 rgb(255 255 255 / .15) inset, 0 6px 18px -8px rgb(15 118 110 / .7); }
+.btn.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+.btn.ghost { background: transparent; box-shadow: none; border-color: transparent; color: var(--ink-2); padding: 0 12px; }
+.btn.ghost:hover { background: var(--surface-2); color: var(--ink); }
+.btn svg { width: 16px; height: 16px; }
+.btn .arrow { width: 15px; height: 15px; transition: transform .15s; }
+.btn:hover .arrow, .textlink:hover .arrow { transform: translateX(2px); }
+.textlink { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; font-size: 14.5px; color: var(--accent-ink); text-decoration: none; }
+.textlink .arrow { width: 14px; height: 14px; transition: transform .15s; }
+
+/* ---------- hero ---------- */
+.hero { padding: 92px 0 48px; position: relative; isolation: isolate; }
+.hero::before {
+  content: ''; position: absolute; inset: 0; z-index: -1;
+  background-image: linear-gradient(var(--line) 1px, transparent 1px), linear-gradient(90deg, var(--line) 1px, transparent 1px);
+  background-size: 24px 24px;
+  mask-image: radial-gradient(ellipse 60% 70% at 82% 10%, #000 10%, transparent 70%);
+  -webkit-mask-image: radial-gradient(ellipse 60% 70% at 82% 10%, #000 10%, transparent 70%);
+  opacity: .6;
+}
+.hero::after {
+  content: ''; position: absolute; z-index: -1; right: 6%; top: 40px; width: 360px; height: 360px; border-radius: 50%;
+  background: radial-gradient(circle, rgb(45 212 191 / .16), transparent 65%); filter: blur(10px); pointer-events: none;
+}
+.eyebrow { display: inline-flex; align-items: center; gap: 8px; font: 500 12.5px/1 var(--mono); color: var(--ink-2); text-decoration: none; border: 1px solid var(--line); background: var(--surface); border-radius: 999px; padding: 7px 12px 7px 10px; }
+.eyebrow:hover { border-color: var(--line-2); }
+.eyebrow .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.hero h1 { font-size: clamp(38px, 5.6vw, 70px); line-height: 1.03; letter-spacing: -0.045em; font-weight: 700; margin: 26px 0 0; max-width: 17ch; text-wrap: balance; }
+.hero h1 em { font-family: var(--serif); font-style: italic; font-weight: 400; letter-spacing: -0.02em; color: var(--accent-ink); }
+.hero .nots { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 22px 0 0; padding: 0; list-style: none; font: 500 clamp(15px, 1.5vw, 17px)/1.3 var(--mono); color: var(--ink-2); }
+.hero .nots li { display: inline-flex; align-items: center; gap: 8px; }
+.hero .nots li::before { content: ''; width: 14px; height: 2px; background: var(--accent); border-radius: 2px; }
+.hero .sub { font-size: clamp(17px, 1.6vw, 19px); color: var(--ink-2); max-width: 62ch; margin: 22px 0 0; line-height: 1.6; text-wrap: pretty; }
+.inline-code, .hero .sub code, .showcase-copy code, .card code, .lede code { font-size: .86em; background: var(--inline-code-bg); color: var(--inline-code-ink); border: 1px solid var(--line); padding: .08em .36em; border-radius: 5px; }
+.cta { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 34px; align-items: center; }
+.install { display: inline-flex; align-items: center; gap: 10px; height: 44px; padding: 0 8px 0 14px; border-radius: 10px; border: 1px dashed var(--line-2); background: transparent; cursor: pointer; font-size: 14px; color: var(--ink); transition: border-color .15s; margin-top: 14px; }
+.install:hover { border-color: var(--muted); }
+.install .prompt { font-family: var(--mono); color: var(--muted); }
+.install code { font-size: 13.5px; }
+.install .copy-label { font-size: 12px; font-weight: 600; color: var(--muted); background: var(--surface-2); border-radius: 6px; padding: 4px 8px; }
+.install.copied .copy-label { color: var(--accent-ink); }
+
+/* ---------- code blocks ---------- */
+.code { margin: 22px 0; background: var(--code-bg); border: 1px solid var(--code-line); border-radius: 12px; overflow: hidden; color-scheme: dark; }
+.code figcaption { display: flex; align-items: center; justify-content: space-between; height: 40px; padding: 0 8px 0 16px; border-bottom: 1px solid var(--code-line); font: 500 12px/1 var(--mono); color: var(--code-head); }
+.code figcaption .dots { display: inline-flex; gap: 6px; margin-right: 12px; }
+.code figcaption .dots i { width: 9px; height: 9px; border-radius: 50%; background: #2a2b30; }
+.code figcaption .name { display: inline-flex; align-items: center; }
+.copy { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 9px; border: 0; border-radius: 6px; background: transparent; color: var(--code-head); font: 500 12px/1 var(--font); cursor: pointer; transition: background .15s, color .15s; }
+.copy:hover { background: rgb(255 255 255 / .07); color: #f4f4f5; }
+.copy svg { width: 13px; height: 13px; }
+.copy.copied { color: #5eead4; }
+.code pre { margin: 0; padding: 16px 18px 18px; overflow-x: auto; font-size: 13.5px; line-height: 1.7; tab-size: 4; background: transparent !important; }
+.code pre code { font-family: inherit; }
+.code pre::-webkit-scrollbar { height: 8px; }
+.code pre::-webkit-scrollbar-thumb { background: #3f3f46; border-radius: 4px; }
+
+/* ---------- showcase ---------- */
+.showcase { padding: 16px 0 88px; }
+.showcase-grid { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 56px; align-items: start; }
+.showcase-copy { padding-top: 8px; }
+.showcase-copy h2 { font-size: clamp(26px, 3vw, 34px); line-height: 1.12; letter-spacing: -0.03em; font-weight: 700; margin: 0; text-wrap: balance; }
+.showcase-copy p { color: var(--ink-2); margin: 18px 0 0; }
+.checks { list-style: none; padding: 0; margin: 22px 0 26px; display: grid; gap: 10px; }
+.checks li { position: relative; padding-left: 26px; color: var(--ink-2); font-size: 15px; }
+.checks li::before { content: ''; position: absolute; left: 2px; top: .55em; width: 12px; height: 7px; border-left: 2px solid var(--accent); border-bottom: 2px solid var(--accent); transform: rotate(-45deg); }
+.tabs .code { margin: 0; border-top-left-radius: 0; border-top-right-radius: 0; }
+.tablist { display: flex; gap: 2px; background: var(--code-bg); border: 1px solid var(--code-line); border-bottom: 0; border-radius: 12px 12px 0 0; padding: 6px 6px 0; overflow-x: auto; scrollbar-width: none; }
+.tablist::-webkit-scrollbar { display: none; }
+.tablist button { font: 500 12.5px/1 var(--mono); color: #a1a1aa; background: transparent; border: 0; padding: 11px 12px; border-radius: 8px 8px 0 0; cursor: pointer; white-space: nowrap; position: relative; }
+.tablist button:hover { color: #f4f4f5; }
+.tablist button[aria-selected='true'] { color: #fafafa; background: rgb(255 255 255 / .05); }
+.tablist button[aria-selected='true']::after { content: ''; position: absolute; left: 10px; right: 10px; bottom: 0; height: 2px; background: #2dd4bf; border-radius: 2px; }
+.prose .tabs { margin: 22px 0; }
+
+/* ---------- pillars ---------- */
+.pillars { border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); background: var(--surface); }
+.pillars-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.pillar { padding: 32px 24px 32px 0; display: flex; flex-direction: column; gap: 8px; }
+.pillar + .pillar { padding-left: 24px; border-left: 1px solid var(--line); }
+.pillar .k { font: 600 11.5px/1 var(--mono); text-transform: uppercase; letter-spacing: .08em; color: var(--accent-ink); }
+.pillar strong { font-size: 17px; font-weight: 650; letter-spacing: -0.015em; }
+.pillar p { margin: 0; color: var(--ink-2); font-size: 14.5px; line-height: 1.55; }
+.pillar code { font-size: .88em; }
+
+/* ---------- docs layout ---------- */
+.docs-shell { max-width: 1200px; margin: 0 auto; display: grid; grid-template-columns: 248px minmax(0, 1fr); gap: 0; }
+.sidebar { position: sticky; top: var(--top); height: calc(100dvh - var(--top)); overflow-y: auto; padding: 40px 20px 40px 24px; border-right: 1px solid var(--line); scrollbar-width: thin; }
+.sidebar-head, .sidebar-search { display: none; }
+.side-label { font: 600 11.5px/1 var(--mono); text-transform: uppercase; letter-spacing: .08em; color: var(--muted); margin: 8px 0 12px; }
+.side-toc { list-style: none; padding: 0; margin: 0 0 28px; }
+.side-toc > li { margin: 1px 0; }
+.side-toc a { display: flex; align-items: baseline; gap: 10px; padding: 6px 10px; border-radius: 8px; text-decoration: none; color: var(--ink-2); font-size: 14px; font-weight: 500; transition: background .15s, color .15s; }
+.side-toc a:hover { background: var(--surface-2); color: var(--ink); }
+.side-toc .num { font: 500 11px/1 var(--mono); color: var(--muted); min-width: 16px; }
+.side-toc ul { list-style: none; margin: 2px 0 8px 27px; padding: 0 0 0 0; border-left: 1px solid var(--line); display: none; }
+.side-toc li.open > ul { display: block; }
+.side-toc ul a { font-size: 13px; font-weight: 400; color: var(--muted); padding: 4px 10px 4px 12px; border-radius: 0 6px 6px 0; margin-left: -1px; border-left: 1px solid transparent; }
+.side-toc a.active { color: var(--accent-ink); }
+.side-toc > li > a.active { background: var(--accent-soft); }
+.side-toc > li > a.active .num { color: var(--accent-ink); }
+.side-toc ul a.active { border-left-color: var(--accent); background: transparent; }
+.side-links { list-style: none; padding: 0; margin: 0; display: grid; gap: 2px; }
+.side-links a { display: block; padding: 6px 10px; text-decoration: none; color: var(--muted); font-size: 14px; border-radius: 8px; }
+.side-links a:hover { color: var(--ink); background: var(--surface-2); }
+
+.doc { padding: 56px 56px 96px; min-width: 0; max-width: 880px; width: 100%; }
+.doc-section + .doc-section { margin-top: 88px; padding-top: 56px; border-top: 1px solid var(--line); }
+.kicker { font: 600 12px/1 var(--mono); text-transform: uppercase; letter-spacing: .08em; color: var(--accent-ink); margin-bottom: 14px; display: flex; align-items: center; gap: 10px; }
+.kicker .n { color: var(--muted); }
+.doc-section > h2 { font-size: clamp(28px, 3.2vw, 38px); line-height: 1.1; letter-spacing: -0.035em; font-weight: 700; margin: 0; text-wrap: balance; scroll-margin-top: calc(var(--top) + 64px); }
+.doc-section > h2 em { font-family: var(--serif); font-style: italic; font-weight: 400; letter-spacing: -0.015em; }
+.lede { font-size: 18px; color: var(--ink-2); margin: 16px 0 8px; line-height: 1.6; text-wrap: pretty; }
+.prose { font-size: 16px; color: var(--ink-2); }
+.prose h3, .prose h4 { color: var(--ink); letter-spacing: -0.02em; position: relative; }
+.prose h3 { font-size: 20px; line-height: 1.35; font-weight: 650; margin: 44px 0 12px; }
+.prose h4 { font-size: 16px; font-weight: 650; margin: 28px 0 8px; }
+.prose h3 code, .prose h4 code { font-size: .85em; }
+.anchor { position: absolute; left: -1.1em; padding-right: .3em; color: var(--muted); text-decoration: none; opacity: 0; font-weight: 500; transition: opacity .15s; }
+.prose h3:hover .anchor, .doc-section > h2:hover .anchor { opacity: 1; }
+.doc-section > h2 { position: relative; }
+.prose p, .prose ul, .prose ol { margin: 14px 0; }
+.prose ul, .prose ol { padding-left: 1.4em; }
+.prose li { margin: 6px 0; }
+.prose li::marker { color: var(--muted); }
+.prose strong { color: var(--ink); font-weight: 600; }
+.prose a { color: var(--ink); text-decoration: underline; text-decoration-color: var(--accent); text-decoration-thickness: 1px; text-underline-offset: 3px; }
+.prose a:hover { color: var(--accent-ink); }
+.prose :not(pre) > code { font-size: .86em; background: var(--inline-code-bg); color: var(--inline-code-ink); border: 1px solid var(--line); padding: .1em .36em; border-radius: 5px; overflow-wrap: anywhere; }
+.table-wrap { overflow-x: auto; margin: 22px 0; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+.prose table { width: 100%; border-collapse: collapse; font-size: 14px; }
+.prose th { text-align: left; font-weight: 600; color: var(--ink); background: var(--surface-2); padding: 10px 14px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.prose td { padding: 10px 14px; border-bottom: 1px solid var(--line); vertical-align: top; }
+.prose tr:last-child td { border-bottom: 0; }
+.prose td code { white-space: nowrap; overflow-wrap: normal; }
+.prose td:last-child code { white-space: normal; overflow-wrap: anywhere; }
+.prose tr:target td { background: var(--accent-soft); }
+.callout { margin: 24px 0; padding: 14px 18px; border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: 0 10px 10px 0; background: var(--accent-soft); font-size: 15px; }
+.callout.warn { border-left-color: #d97706; background: rgb(217 119 6 / .07); }
+.callout-title { font: 600 11.5px/1 var(--mono); text-transform: uppercase; letter-spacing: .08em; color: var(--accent-ink); margin-bottom: 8px; }
+.callout.warn .callout-title { color: #b45309; }
+[data-theme='dark'] .callout.warn .callout-title { color: #fbbf24; }
+.callout p { margin: 0; }
+.callout p + p { margin-top: 8px; }
+
+/* two-up comparison cards */
+.duo { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; background: var(--line); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; margin: 24px 0; }
+.duo > div { background: var(--surface); padding: 22px 22px 20px; }
+.duo h4 { margin: 0 0 4px; font-size: 16px; color: var(--ink); display: flex; align-items: center; gap: 8px; }
+.duo .tag { font: 600 10.5px/1 var(--mono); text-transform: uppercase; letter-spacing: .08em; padding: 4px 6px; border-radius: 5px; background: var(--accent-soft); color: var(--accent-ink); border: 1px solid var(--accent-line); }
+.duo .big { font-size: 26px; font-weight: 650; letter-spacing: -0.03em; color: var(--ink); margin: 10px 0 2px; font-variant-numeric: tabular-nums; }
+.duo .big small { font-size: 14px; color: var(--muted); font-weight: 500; letter-spacing: 0; }
+.duo p { font-size: 14.5px; margin: 8px 0 0; }
+
+/* ---------- diagram ---------- */
+.diagram { margin: 28px 0 12px; border: 1px solid var(--line); border-radius: 16px; background: var(--surface); padding: 20px; }
+.diagram svg { width: 100%; height: auto; display: block; stroke: none; fill: none; }
+.diagram .narrow { display: none; }
+.diagram figcaption { font-size: 13px; color: var(--muted); margin-top: 12px; text-align: center; }
+.d-frame { stroke: var(--line-2); stroke-width: 1.2; stroke-dasharray: 5 5; fill: none; }
+.d-bucket { stroke: var(--line-2); stroke-width: 1.2; fill: var(--surface-2); }
+.d-box { stroke: var(--line-2); stroke-width: 1.2; fill: var(--surface); }
+.d-box.hot { stroke: var(--accent); fill: var(--accent-soft); }
+.d-pill { stroke: var(--line-2); stroke-width: 1; fill: var(--surface); }
+.d-label { fill: var(--muted); font: 600 10.5px var(--mono); letter-spacing: .08em; }
+.d-title { fill: var(--ink); font: 650 15px var(--font); letter-spacing: -0.01em; }
+.d-sub { fill: var(--muted); font: 400 12px var(--font); }
+.d-mono { fill: var(--ink-2); font: 500 11.5px var(--mono); }
+.d-key { fill: var(--ink); font: 500 12px var(--mono); }
+.d-accent { fill: var(--accent-ink); font: 600 12px var(--mono); }
+.d-line { stroke: var(--muted); stroke-width: 1.4; fill: none; }
+.d-line.hot { stroke: var(--accent); stroke-width: 1.6; }
+.d-head { fill: var(--muted); }
+.d-head.hot { fill: var(--accent); }
+
+/* bucket tree */
+.tree { font: 400 13.5px/1.75 var(--mono); background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; color: var(--ink-2); overflow-x: auto; white-space: pre; margin: 22px 0; }
+.tree .c { color: var(--muted); }
+.tree .k { color: var(--ink); }
+
+/* envelope */
+.envelope { margin: 24px 0; }
+.env-row { display: flex; border: 1px solid var(--line-2); border-radius: 10px; overflow: hidden; font: 500 12.5px/1.3 var(--mono); }
+.env-row > div { padding: 12px 12px; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.env-row > div + div { border-left: 1px solid var(--line-2); }
+.env-row small { color: var(--muted); font-size: 11px; }
+.env-nonce { flex: 0 0 22%; background: var(--surface-2); }
+.env-ct { flex: 1; background: var(--accent-soft); color: var(--accent-ink); }
+.env-tag { flex: 0 0 22%; background: var(--surface-2); }
+.env-aad { margin-top: 10px; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; font: 500 12px/1 var(--mono); color: var(--muted); }
+.env-aad span { border: 1px dashed var(--line-2); border-radius: 6px; padding: 6px 8px; color: var(--ink-2); }
+
+/* steps */
+.steps { list-style: none; counter-reset: s; padding: 0 !important; margin: 22px 0; display: grid; gap: 14px; }
+.steps > li { counter-increment: s; position: relative; padding-left: 44px; margin: 0; }
+.steps > li::before { content: counter(s); position: absolute; left: 0; top: 0; width: 28px; height: 28px; border-radius: 8px; display: grid; place-items: center; font: 600 13px/1 var(--mono); background: var(--surface-2); border: 1px solid var(--line); color: var(--ink); }
+.steps > li > strong { display: block; color: var(--ink); }
+.steps .code { margin: 12px 0 0; }
+
+/* family card */
+.family { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 18px; align-items: center; padding: 18px 20px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); text-decoration: none !important; margin: 24px 0; transition: border-color .15s; }
+.family:hover { border-color: var(--accent); }
+.family .fam-logo { width: 40px; height: 40px; border-radius: 10px; display: grid; place-items: center; background: var(--surface-2); border: 1px solid var(--line); }
+.family .fam-logo svg { width: 22px; height: 22px; stroke: none; }
+.family strong { display: block; color: var(--ink); font-size: 15.5px; }
+.family span { font-size: 14px; color: var(--muted); }
+.family .arrow { width: 16px; height: 16px; color: var(--muted); }
+
+/* ---------- footer ---------- */
+.footer { border-top: 1px solid var(--line); background: var(--bg); }
+.footer-inner { max-width: 1200px; margin: 0 auto; padding: 56px 24px 32px; display: grid; grid-template-columns: 2fr 1fr 1fr 1fr; gap: 40px; }
+.footer-brand p { color: var(--muted); font-size: 14px; max-width: 36ch; margin: 14px 0 0; }
+.footer h4 { margin: 0 0 14px; font-size: 13px; font-weight: 600; color: var(--ink); }
+.footer ul { list-style: none; padding: 0; margin: 0; display: grid; gap: 9px; }
+.footer-col a { color: var(--muted); text-decoration: none; font-size: 14px; }
+.footer-col a:hover { color: var(--ink); }
+.footer-base { max-width: 1200px; margin: 0 auto; padding: 20px 24px 40px; display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; font: 400 12.5px/1.4 var(--mono); color: var(--muted); border-top: 1px solid var(--line); }
+
+/* ---------- search ---------- */
+.search-overlay { position: fixed; inset: 0; z-index: 80; background: rgb(8 9 10 / .45); backdrop-filter: blur(3px); -webkit-backdrop-filter: blur(3px); display: flex; justify-content: center; align-items: flex-start; padding: 12vh 16px 16px; }
+.search-overlay[hidden] { display: none; }
+.search-box { width: 100%; max-width: 620px; background: var(--surface); border: 1px solid var(--line-2); border-radius: 14px; box-shadow: 0 24px 60px -12px rgb(0 0 0 / .35); overflow: hidden; animation: pop .14s ease-out; }
+@keyframes pop { from { opacity: 0; transform: translateY(-4px) scale(.99); } }
+.search-input { display: flex; align-items: center; gap: 10px; padding: 0 14px; border-bottom: 1px solid var(--line); color: var(--muted); }
+.search-input svg { width: 18px; height: 18px; }
+.search-input input { flex: 1; height: 54px; border: 0; outline: 0; background: transparent; font: 400 16px var(--font); color: var(--ink); min-width: 0; }
+.search-input input::-webkit-search-cancel-button { display: none; }
+.search-results { list-style: none; margin: 0; padding: 8px; max-height: min(440px, 55vh); overflow-y: auto; }
+.search-results a { display: flex; flex-direction: column; gap: 2px; padding: 10px 12px; border-radius: 9px; text-decoration: none; }
+.search-results a .t { color: var(--ink); font-size: 14.5px; font-weight: 500; }
+.search-results a .g { color: var(--muted); font-size: 12.5px; }
+.search-results a .t mark { background: none; color: var(--accent-ink); font-weight: 650; }
+.search-results li[aria-selected='true'] a { background: var(--accent-soft); }
+.search-results .empty { padding: 24px 12px; text-align: center; color: var(--muted); font-size: 14px; }
+.search-foot { display: flex; gap: 16px; padding: 10px 14px; border-top: 1px solid var(--line); font-size: 12px; color: var(--muted); }
+.search-foot kbd { margin-right: 3px; }
+
+.nav-scrim { display: none; }
+.notfound { padding-top: 120px; padding-bottom: 160px; }
+.notfound h1 { font-size: clamp(36px, 5vw, 56px); letter-spacing: -0.04em; margin: 0; }
+.notfound p { color: var(--ink-2); }
+
+/* ---------- responsive ---------- */
+@media (max-width: 1080px) {
+  .toplinks a:nth-child(n+4) { display: none; }
+  .pillars-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .pillar:nth-child(3) { border-left: 0; padding-left: 0; }
+  .pillar:nth-child(n+3) { border-top: 1px solid var(--line); }
+  .doc { padding: 48px 40px 88px; }
+}
+@media (max-width: 900px) {
+  :root { --top: 56px; }
+  .topbar-inner { padding: 0 16px; gap: 10px; }
+  .menu-btn { display: inline-grid; }
+  .toplinks, .ver { display: none; }
+  .search-trigger { min-width: 0; width: 36px; height: 36px; padding: 0; justify-content: center; border: 0; background: transparent; margin: 0; color: var(--ink-2); }
+  .search-trigger span, .search-trigger kbd { display: none; }
+  .search-trigger svg { width: 18px; height: 18px; }
+  .wrap { padding: 0 16px; }
+
+  .docs-shell { grid-template-columns: minmax(0, 1fr); }
+  .sidebar { position: fixed; z-index: 70; top: 0; left: 0; bottom: 0; width: min(320px, 86vw); height: 100dvh; background: var(--surface); border-right: 1px solid var(--line); padding: 14px 16px 32px; overflow-y: auto; transform: translateX(-100%); transition: transform .22s cubic-bezier(.3,.7,.2,1); visibility: hidden; }
+  .nav-open .sidebar { transform: none; visibility: visible; }
+  .sidebar-head { display: flex; align-items: center; justify-content: space-between; margin: 0 -6px 18px 0; }
+  .sidebar-search { display: flex; align-items: center; gap: 8px; width: 100%; height: 40px; padding: 0 10px; border: 1px solid var(--line); border-radius: 9px; background: var(--bg); color: var(--muted); font-size: 14px; margin-bottom: 22px; cursor: pointer; }
+  .sidebar-search kbd { margin-left: auto; }
+  .side-toc ul { display: block; }
+  .nav-scrim { position: fixed; inset: 0; z-index: 60; background: rgb(8 9 10 / .4); display: block; opacity: 0; pointer-events: none; transition: opacity .2s; }
+  .nav-open .nav-scrim { opacity: 1; pointer-events: auto; }
+  .doc { padding: 40px 16px 72px; }
+  .doc-section + .doc-section { margin-top: 64px; padding-top: 44px; }
+  .anchor { display: none; }
+  .code { border-radius: 10px; }
+  .code pre { font-size: 12.5px; padding: 14px 14px 16px; }
+
+  .hero { padding: 52px 0 36px; }
+  .hero::after { display: none; }
+  .hero h1 { margin-top: 22px; }
+  .cta { margin-top: 26px; }
+  .cta .btn.primary { flex: 1 1 100%; justify-content: center; }
+  .cta .btn:not(.primary) { flex: 1 1 auto; justify-content: center; }
+  .install { width: 100%; }
+  .install code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .install .copy-label { margin-left: auto; }
+  .showcase { padding: 8px 0 56px; }
+  .showcase-grid { grid-template-columns: minmax(0, 1fr); gap: 28px; }
+  .pillars-grid { grid-template-columns: minmax(0, 1fr); }
+  .pillar, .pillar + .pillar { padding: 22px 0; border-left: 0; }
+  .pillar + .pillar { border-top: 1px solid var(--line); }
+  .duo { grid-template-columns: minmax(0, 1fr); }
+  .diagram { padding: 14px; }
+  .diagram .wide { display: none; }
+  .diagram .narrow { display: block; max-width: 400px; margin: 0 auto; }
+  .env-row { flex-direction: column; }
+  .env-row > div + div { border-left: 0; border-top: 1px solid var(--line-2); }
+  /* stack reference tables into cards so descriptions stay readable on phones */
+  .table-wrap { overflow: visible; }
+  .prose table, .prose tbody, .prose tr, .prose td { display: block; width: 100%; }
+  .prose thead { display: none; }
+  .prose tr { padding: 12px 14px; border-bottom: 1px solid var(--line); }
+  .prose tr:last-child { border-bottom: 0; }
+  .prose td { padding: 0; border: 0; }
+  .prose td + td { margin-top: 6px; }
+  .prose td:first-child { color: var(--ink); font-weight: 500; }
+  .prose td:not(:first-child):not(:last-child)::before { content: attr(data-label) ' · '; font: 600 11px/1 var(--mono); text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+  .prose td code, .prose td:last-child code { white-space: normal; overflow-wrap: anywhere; }
+  .family { grid-template-columns: auto minmax(0, 1fr); }
+  .family .arrow { display: none; }
+  .footer-inner { grid-template-columns: 1fr 1fr; padding: 48px 16px 24px; }
+  .footer-brand { grid-column: 1 / -1; }
+  .footer-base { padding: 20px 16px 32px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; animation: none !important; }
+  html { scroll-behavior: auto; }
+}
+
+/* litebucket.dev/playground — Interactive Database Time Machine & Branching Workbench */
+.pg-shell {
+  max-width: 1440px;
+  margin: 0 auto;
+  padding: 20px 20px 56px;
+}
+
+.pg-hero-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  margin-bottom: 16px;
+}
+
+.pg-title-group h1 {
+  margin: 0;
+  font-size: clamp(22px, 2.4vw, 30px);
+  line-height: 1.12;
+  letter-spacing: -0.03em;
+  font-weight: 700;
+}
+
+.pg-title-group h1 em {
+  font-family: var(--serif);
+  font-style: italic;
+  font-weight: 400;
+  color: var(--accent-ink);
+}
+
+.pg-title-group p {
+  margin: 4px 0 0;
+  font-size: 14px;
+  color: var(--muted);
+}
+
+.pg-presets {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.pg-preset-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink-2);
+  font-size: 13px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: border-color .15s, background .15s, color .15s;
+}
+
+.pg-preset-btn:hover {
+  border-color: var(--line-2);
+  color: var(--ink);
+}
+
+.pg-preset-btn[aria-pressed='true'] {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  color: var(--accent-ink);
+}
+
+.pg-mode-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  font: 500 11.5px/1 var(--mono);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  color: var(--ink-2);
+}
+
+.pg-mode-pill .pg-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.pg-mode-pill.live .pg-dot {
+  background: #22c55e;
+  box-shadow: 0 0 0 3px rgb(34 197 94 / 0.18);
+}
+
+/* Telemetry KPI bar */
+.pg-kpis {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 16px;
+}
+
+.pg-kpi {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 12px 14px;
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.pg-kpi-label {
+  font: 500 11px/1.2 var(--mono);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+
+.pg-kpi-val {
+  font: 700 20px/1.15 var(--mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+}
+
+.pg-kpi-sub {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.pg-kpi-val.accent {
+  color: var(--accent-ink);
+}
+
+/* Main 3-column workbench */
+.pg-grid {
+  display: grid;
+  grid-template-columns: 280px minmax(0, 1fr) 340px;
+  gap: 14px;
+  align-items: start;
+}
+
+.pg-panel {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  box-shadow: var(--shadow);
+  overflow: hidden;
+}
+
+.pg-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-2);
+}
+
+.pg-panel-title {
+  font: 600 12.5px/1 var(--mono);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ink-2);
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.pg-panel-body {
+  padding: 14px;
+}
+
+/* Left Rail: Branch DAG + Time Machine */
+.pg-branch-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pg-branch-card {
+  position: relative;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 10px 11px;
+  background: var(--bg);
+  cursor: pointer;
+  transition: border-color .15s, background .15s, transform .1s;
+  text-align: left;
+  width: 100%;
+}
+
+.pg-branch-card:hover {
+  border-color: var(--line-2);
+}
+
+.pg-branch-card.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.pg-branch-card.child {
+  margin-left: 16px;
+  width: calc(100% - 16px);
+}
+
+.pg-branch-card.child::before {
+  content: '';
+  position: absolute;
+  left: -11px;
+  top: -10px;
+  width: 10px;
+  height: 28px;
+  border-left: 2px solid var(--line-2);
+  border-bottom: 2px solid var(--line-2);
+  border-bottom-left-radius: 6px;
+}
+
+.pg-branch-card.active.child::before {
+  border-color: var(--accent);
+}
+
+.pg-branch-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.pg-branch-name {
+  font: 650 13.5px/1.2 var(--mono);
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pg-tx-badge {
+  font: 600 11px/1 var(--mono);
+  padding: 3px 6px;
+  border-radius: 6px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  color: var(--ink-2);
+  flex-shrink: 0;
+}
+
+.pg-branch-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 6px;
+  font: 500 11px/1 var(--mono);
+  color: var(--muted);
+}
+
+.pg-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  color: var(--ink-2);
+}
+
+.pg-tag.cow {
+  color: var(--accent-ink);
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+}
+
+.pg-tag.ttl {
+  color: #b45309;
+  border-color: rgb(245 158 11 / 0.35);
+  background: rgb(245 158 11 / 0.08);
+}
+:root[data-theme='dark'] .pg-tag.ttl {
+  color: #fbbf24;
+}
+
+.pg-tag.enc {
+  color: #7c3aed;
+  border-color: rgb(139 92 246 / 0.35);
+  background: rgb(139 92 246 / 0.08);
+}
+:root[data-theme='dark'] .pg-tag.enc {
+  color: #c4b5fd;
+}
+
+.pg-branch-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 10px;
+  flex-wrap: wrap;
+}
+
+.pg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 11px;
+  border-radius: 8px;
+  border: 1px solid var(--line-2);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background .12s, border-color .12s, transform .1s;
+  white-space: nowrap;
+}
+
+.pg-btn:hover:not(:disabled) {
+  border-color: var(--muted);
+  background: var(--surface-2);
+}
+
+.pg-btn:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.pg-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.pg-btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+
+.pg-btn.primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+
+.pg-btn.danger {
+  color: #dc2626;
+  border-color: rgb(220 38 38 / 0.35);
+}
+:root[data-theme='dark'] .pg-btn.danger {
+  color: #f87171;
+}
+
+.pg-btn.sm {
+  height: 27px;
+  padding: 0 8px;
+  font-size: 11.5px;
+}
+
+/* Time machine slider */
+.pg-timemachine {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
+.pg-tm-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+
+.pg-tm-range {
+  width: 100%;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.pg-tm-commit {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  font: 500 11.5px/1.4 var(--mono);
+  color: var(--ink-2);
+}
+
+.pg-tm-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  margin-bottom: 12px;
+  border-radius: 10px;
+  background: rgb(245 158 11 / 0.12);
+  border: 1px solid rgb(245 158 11 / 0.35);
+  color: var(--ink);
+  font-size: 13px;
+}
+
+/* Center Workbench Tabs */
+.pg-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 8px 12px 0;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-2);
+}
+
+.pg-tab {
+  padding: 8px 13px 10px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pg-tab:hover {
+  color: var(--ink);
+}
+
+.pg-tab[aria-selected='true'] {
+  color: var(--accent-ink);
+  border-bottom-color: var(--accent);
+}
+
+.pg-tab-badge {
+  font: 600 11px/1 var(--mono);
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  color: var(--ink-2);
+}
+
+/* Quick action chips */
+.pg-quick-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.pg-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 29px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--ink-2);
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: border-color .15s, color .15s, background .15s;
+}
+
+.pg-chip:hover {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+
+.pg-chip.warn:hover {
+  border-color: rgb(245 158 11 / 0.5);
+  background: rgb(245 158 11 / 0.12);
+  color: #b45309;
+}
+:root[data-theme='dark'] .pg-chip.warn:hover {
+  color: #fbbf24;
+}
+
+/* SQL Editor */
+.pg-sql-box {
+  border: 1px solid var(--line-2);
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--code-bg);
+  margin-bottom: 14px;
+}
+
+.pg-sql-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--code-line);
+  font: 500 11.5px/1 var(--mono);
+  color: var(--code-head);
+}
+
+.pg-sql-input {
+  width: 100%;
+  min-height: 76px;
+  padding: 10px 12px;
+  border: 0;
+  resize: vertical;
+  background: transparent;
+  color: #f4f4f5;
+  font: 400 13px/1.55 var(--mono);
+  outline: none;
+}
+
+.pg-sql-status {
+  padding: 6px 12px;
+  font: 500 12px/1.4 var(--mono);
+  border-top: 1px solid var(--code-line);
+  color: #a1a1aa;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pg-sql-status.ok { color: #5eead4; }
+.pg-sql-status.err { color: #fca5a5; }
+
+/* Table Explorer */
+.pg-table-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.pg-table-scroll {
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
+.pg-data-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.pg-data-table th {
+  text-align: left;
+  padding: 8px 10px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--line);
+  font: 600 11.5px/1.2 var(--mono);
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.pg-data-table td {
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--line);
+  font: 400 12.5px/1.4 var(--mono);
+  color: var(--ink);
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pg-data-table tr:last-child td {
+  border-bottom: 0;
+}
+
+.pg-null {
+  color: var(--muted);
+  font-style: italic;
+}
+
+/* Diff & Merge Studio */
+.pg-diff-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+}
+
+.pg-select {
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line-2);
+  background: var(--surface);
+  color: var(--ink);
+  font: 550 12.5px/1 var(--mono);
+}
+
+.pg-diff-summary {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.pg-diff-stat {
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+}
+
+.pg-diff-stat strong {
+  display: block;
+  font: 700 16px/1.2 var(--mono);
+}
+
+.pg-diff-stat span {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.pg-diff-row-ins td { background: rgb(16 185 129 / 0.11); }
+.pg-diff-row-mod td { background: rgb(245 158 11 / 0.11); }
+.pg-diff-row-del td { background: rgb(239 68 68 / 0.10); text-decoration: line-through; opacity: 0.85; }
+
+.pg-kind-pill {
+  display: inline-block;
+  padding: 2px 6px;
+  border-radius: 5px;
+  font: 700 11px/1 var(--mono);
+  text-transform: uppercase;
+}
+.pg-kind-pill.inserted { background: rgb(16 185 129 / 0.18); color: #047857; }
+.pg-kind-pill.modified { background: rgb(245 158 11 / 0.2); color: #b45309; }
+.pg-kind-pill.deleted  { background: rgb(239 68 68 / 0.18); color: #b91c1c; }
+:root[data-theme='dark'] .pg-kind-pill.inserted { color: #34d399; }
+:root[data-theme='dark'] .pg-kind-pill.modified { color: #fbbf24; }
+:root[data-theme='dark'] .pg-kind-pill.deleted  { color: #f87171; }
+
+.pg-val-change {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.pg-val-old { color: #dc2626; text-decoration: line-through; opacity: 0.8; }
+.pg-val-new { color: #059669; font-weight: 600; }
+:root[data-theme='dark'] .pg-val-old { color: #f87171; }
+:root[data-theme='dark'] .pg-val-new { color: #34d399; }
+
+/* Conflict resolver box */
+.pg-conflict-box {
+  margin-top: 12px;
+  border: 1px solid rgb(239 68 68 / 0.45);
+  border-radius: 12px;
+  background: rgb(239 68 68 / 0.06);
+  padding: 13px;
+}
+
+.pg-conflict-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.pg-conflict-head h4 {
+  margin: 0;
+  font-size: 14px;
+  color: #dc2626;
+}
+:root[data-theme='dark'] .pg-conflict-head h4 { color: #f87171; }
+
+.pg-conflict-cols {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.pg-conflict-col {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font: 400 11.5px/1.45 var(--mono);
+  overflow-x: auto;
+}
+
+.pg-conflict-col strong {
+  display: block;
+  margin-bottom: 5px;
+  font-size: 11px;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+/* Right Rail: S3 Wire Telemetry & Copyable SDK */
+.pg-wire-log {
+  max-height: 370px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 12px;
+}
+
+.pg-wire-item {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 8px 10px;
+  background: var(--bg);
+  font: 500 11.5px/1.35 var(--mono);
+  animation: pg-fade-in .18s ease-out;
+}
+
+@keyframes pg-fade-in {
+  from { opacity: 0; transform: translateY(-4px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+
+.pg-wire-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 3px;
+}
+
+.pg-http-method {
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10.5px;
+}
+.pg-http-method.PUT    { background: rgb(15 118 110 / 0.16); color: var(--accent-ink); }
+.pg-http-method.GET    { background: rgb(59 130 246 / 0.16); color: #2563eb; }
+.pg-http-method.DELETE { background: rgb(239 68 68 / 0.16); color: #dc2626; }
+.pg-http-method.COPY   { background: rgb(139 92 246 / 0.16); color: #7c3aed; }
+:root[data-theme='dark'] .pg-http-method.GET { color: #60a5fa; }
+:root[data-theme='dark'] .pg-http-method.DELETE { color: #f87171; }
+:root[data-theme='dark'] .pg-http-method.COPY { color: #c4b5fd; }
+
+.pg-wire-key {
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+
+.pg-wire-bytes {
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.pg-wire-note {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.pg-sdk-box {
+  border-top: 1px solid var(--line);
+  padding: 12px;
+  background: var(--surface-2);
+}
+
+.pg-sdk-tabs {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+
+.pg-sdk-pills {
+  display: flex;
+  gap: 4px;
+}
+
+.pg-sdk-pre {
+  margin: 0;
+  padding: 10px 11px;
+  border-radius: 9px;
+  background: var(--code-bg);
+  color: #e4e4e7;
+  font: 400 11.5px/1.5 var(--mono);
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.pg-empty {
+  padding: 24px 16px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 13.5px;
+}
+
+.pg-toast {
+  position: fixed;
+  bottom: 20px;
+  right: 20px;
+  z-index: 90;
+  background: var(--code-bg);
+  color: #f4f4f5;
+  border: 1px solid var(--accent-line);
+  border-radius: 10px;
+  padding: 10px 14px;
+  font-size: 13px;
+  font-weight: 500;
+  box-shadow: 0 10px 30px rgb(0 0 0 / 0.35);
+  transition: opacity .2s, transform .2s;
+}
+
+@media (max-width: 1160px) {
+  .pg-grid {
+    grid-template-columns: 260px minmax(0, 1fr);
+  }
+  .pg-wire-col {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (max-width: 820px) {
+  .pg-kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .pg-grid {
+    grid-template-columns: 1fr;
+  }
+  .pg-conflict-cols {
+    grid-template-columns: 1fr;
+  }
+}
+
+.wordmark .logo { stroke: none; }
+</style>
+<!-- LITEBUCKET_LIVE_BOOTSTRAP -->
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="wordmark" href="/" aria-label="litebucket.dev home"><svg class="logo" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2.5" width="20" height="5.5" rx="2" fill="var(--accent)"/><rect x="3.75" y="9.75" width="16.5" height="5.5" rx="2" fill="currentColor" opacity=".9"/><rect x="5.5" y="17" width="13" height="5" rx="2" fill="currentColor" opacity=".38"/></svg><span>litebucket<span class="tld">.dev</span></span></a>
+    <span class="ver">Playground</span>
+    <nav class="toplinks" aria-label="Primary">
+      <a href="/#quick-start">Docs</a>
+      <a href="/agents/">AI Agents</a>
+      <a href="/blog/why-litebucket/">Blog</a>
+      <a href="https://github.com/cole-robertson/litebucket" rel="noopener">GitHub</a>
+    </nav>
+    <div class="topbar-actions">
+      <a class="icon-btn" href="https://github.com/cole-robertson/litebucket" rel="noopener" aria-label="GitHub repository"><svg viewBox="0 0 16 16" aria-hidden="true" class="fill"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg></a>
+      <button class="icon-btn" type="button" data-theme-toggle aria-label="Toggle dark mode"><span class="i-sun"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="3.5"/><path d="M10 1.5v2M10 16.5v2M1.5 10h2M16.5 10h2M4 4l1.4 1.4M14.6 14.6 16 16M4 16l1.4-1.4M14.6 5.4 16 4"/></svg></span><span class="i-moon"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M16.5 12.3A7 7 0 0 1 7.7 3.5a7 7 0 1 0 8.8 8.8Z"/></svg></span></button>
+    </div>
+  </div>
+</header>
+<main id="content" class="pg-shell">
+  <div id="pg-app"><div class="pg-empty">Booting SQLite WASM &amp; LiteBucket Playground…</div></div>
+</main>
+<script src="./sql-wasm.js"></script>
+<script>
+(() => {
+  const root = document.documentElement;
+  const $ = (s, el = document) => el.querySelector(s);
+  const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+
+  // ---- theme ----
+  $$('[data-theme-toggle]').forEach((b) => b.addEventListener('click', () => {
+    const next = root.dataset.theme === 'dark' ? 'light' : 'dark';
+    root.dataset.theme = next;
+    try { localStorage.setItem('theme', next); } catch (e) {}
+  }));
+
+  // ---- copy ----
+  const copyText = async (text) => {
+    try { await navigator.clipboard.writeText(text); return true; } catch (e) {
+      const ta = document.createElement('textarea'); ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+      document.body.appendChild(ta); ta.select();
+      let ok = false; try { ok = document.execCommand('copy'); } catch (_) {}
+      ta.remove(); return ok;
+    }
+  };
+  const flash = (btn, labelEl, text) => {
+    btn.classList.add('copied'); const prev = labelEl.textContent; labelEl.textContent = text;
+    clearTimeout(btn._t); btn._t = setTimeout(() => { btn.classList.remove('copied'); labelEl.textContent = prev; }, 1600);
+  };
+  $$('.code .copy').forEach((btn) => btn.addEventListener('click', async () => {
+    const code = btn.closest('.code').querySelector('pre').innerText.replace(/\n$/, '');
+    const ok = await copyText(code);
+    flash(btn, btn.querySelector('span'), ok ? 'Copied' : 'Failed');
+  }));
+  $$('[data-copy]').forEach((btn) => btn.addEventListener('click', async () => {
+    const ok = await copyText(btn.dataset.copy);
+    flash(btn, btn.querySelector('.copy-label'), ok ? 'Copied' : 'Failed');
+  }));
+
+  // ---- tabs ----
+  $$('[data-tabs]').forEach((wrap) => {
+    const tabs = $$('[role=tab]', wrap);
+    const select = (t) => {
+      tabs.forEach((x) => { const on = x === t; x.setAttribute('aria-selected', on); x.tabIndex = on ? 0 : -1; $('#' + x.getAttribute('aria-controls')).hidden = !on; });
+    };
+    tabs.forEach((t, i) => {
+      t.addEventListener('click', () => select(t));
+      t.addEventListener('keydown', (e) => {
+        const d = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0;
+        if (!d) return; e.preventDefault();
+        const n = tabs[(i + d + tabs.length) % tabs.length]; select(n); n.focus();
+      });
+    });
+  });
+
+  // ---- mobile nav drawer ----
+  const openNav = () => { document.body.classList.add('nav-open'); const c = $('.sidebar [data-close-nav]'); c && c.focus(); };
+  const closeNav = () => document.body.classList.remove('nav-open');
+  $$('[data-open-nav]').forEach((b) => b.addEventListener('click', openNav));
+  $$('[data-close-nav]').forEach((b) => b.addEventListener('click', closeNav));
+  $$('.sidebar a').forEach((a) => a.addEventListener('click', closeNav));
+
+  // ---- sticky sidebar TOC: scroll-spy over sections (h2) and sub-sections (h3) ----
+  const tocLinks = $$('.side-toc a');
+  if (tocLinks.length) {
+    const map = new Map(tocLinks.map((a) => [decodeURIComponent(a.hash.slice(1)), a]));
+    const heads = [...map.keys()].map((id) => document.getElementById(id)).filter(Boolean);
+    const topOf = (el) => el.getBoundingClientRect().top + window.scrollY;
+    const update = () => {
+      const y = window.scrollY + 140;
+      let cur = null;
+      for (const h of heads) { if (topOf(h) <= y) cur = h; else break; }
+      if (window.innerHeight + window.scrollY >= document.body.scrollHeight - 4) cur = heads[heads.length - 1];
+      const curLink = cur && map.get(cur.id);
+      const section = curLink && (curLink.closest('.side-toc > li'));
+      tocLinks.forEach((a) => a.classList.toggle('active', a === curLink || (section && a.parentElement === section)));
+      $$('.side-toc > li').forEach((li) => li.classList.toggle('open', li === section));
+    };
+    let raf = 0;
+    window.addEventListener('scroll', () => { cancelAnimationFrame(raf); raf = requestAnimationFrame(update); }, { passive: true });
+    window.addEventListener('resize', update);
+    update();
+  }
+
+  // ---- search (index is inlined at build time) ----
+  const overlay = $('#search');
+  if (!overlay) return;
+  const indexEl = $('#search-index');
+  const index = indexEl ? JSON.parse(indexEl.textContent) : [];
+  const input = $('input', overlay);
+  const list = $('.search-results', overlay);
+  let results = [], sel = 0, lastFocus = null;
+  const escH = (s) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const highlight = (text, terms) => {
+    let h = escH(text);
+    terms.forEach((t) => { if (t) h = h.replace(new RegExp('(' + escH(t).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ')', 'ig'), '<mark>$1</mark>'); });
+    return h;
+  };
+  const render = () => {
+    const q = input.value.trim().toLowerCase();
+    const terms = q.split(/\s+/).filter(Boolean);
+    if (!terms.length) {
+      results = index.filter((r) => r.k === 'h2');
+    } else {
+      results = index.map((r) => {
+        const hay = (r.t + ' ' + r.g + ' ' + (r.x || '')).toLowerCase();
+        if (!terms.every((t) => hay.includes(t))) return null;
+        let s = 0; const tl = r.t.toLowerCase();
+        terms.forEach((t) => { if (tl.startsWith(t)) s += 5; else if (tl.includes(t)) s += 3; else if ((r.x || '').toLowerCase().includes(t)) s += 1; });
+        if (r.k === 'h2') s += 2;
+        return { r, s };
+      }).filter(Boolean).sort((a, b) => b.s - a.s).slice(0, 14).map((x) => x.r);
+    }
+    sel = 0;
+    list.innerHTML = results.length
+      ? results.map((r, i) => `<li role="option" aria-selected="${i === 0}"><a href="${r.u}"><span class="t">${highlight(r.t, terms)}</span><span class="g">${r.k === 'h2' ? 'Section' : escH(r.g)}</span></a></li>`).join('')
+      : `<li class="empty">No results for “${escH(input.value.trim())}”</li>`;
+  };
+  const move = (d) => {
+    const items = $$('li[role=option]', list); if (!items.length) return;
+    items[sel].setAttribute('aria-selected', 'false');
+    sel = (sel + d + items.length) % items.length;
+    items[sel].setAttribute('aria-selected', 'true');
+    items[sel].scrollIntoView({ block: 'nearest' });
+  };
+  const open = () => {
+    lastFocus = document.activeElement;
+    closeNav(); overlay.hidden = false; document.body.style.overflow = 'hidden';
+    input.value = ''; render(); input.focus();
+  };
+  const close = () => { overlay.hidden = true; document.body.style.overflow = ''; lastFocus && lastFocus.focus && lastFocus.focus(); };
+  const go = (u) => { close(); location.hash = u.slice(u.indexOf('#')); };
+  $$('[data-open-search]').forEach((b) => b.addEventListener('click', open));
+  overlay.addEventListener('click', (e) => { if (e.target === overlay) close(); });
+  list.addEventListener('click', (e) => { const a = e.target.closest('a'); if (a) { e.preventDefault(); go(a.getAttribute('href')); } });
+  input.addEventListener('input', render);
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown') { e.preventDefault(); move(1); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); move(-1); }
+    else if (e.key === 'Enter') { const r = results[sel]; if (r) { e.preventDefault(); go(r.u); } }
+  });
+  document.addEventListener('keydown', (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); overlay.hidden ? open() : close(); }
+    else if (e.key === '/' && overlay.hidden && !/input|textarea/i.test(document.activeElement.tagName)) { e.preventDefault(); open(); }
+    else if (e.key === 'Escape') { if (!overlay.hidden) close(); else closeNav(); }
+  });
+  if (!/Mac|iPhone|iPad/.test(navigator.platform)) $$('kbd').forEach((k) => { if (k.textContent === '⌘K') k.textContent = 'Ctrl K'; });
+})();
+
+</script>
+<script>
+/* LiteBucket Interactive Database Time Machine & Branching Playground
+ * Dual-mode engine:
+ *   1. Static WASM mode (litebucket.dev/playground/): real SQLite via sql.js + faithful LiteBucket
+ *      S3/R2 LTX/CAS/CoW/envelope telemetry.
+ *   2. Live Rust Engine mode (litebucket playground): routes every action to real `litebucket-vfs`
+ *      HTTP endpoints (/api/*) with live S3/R2 telemetry.
+ */
+(function (root) {
+  'use strict';
+
+  const PRESETS = {
+    agents: {
+      id: 'agents',
+      name: 'AI Agent Swarm',
+      subtitle: 'Parallel agents fork 1-PUT CoW sandboxes, edit rows, diff, and 3-way merge',
+      prefix: 'agents/main',
+      seedSql: `CREATE TABLE tasks (
+  id INTEGER PRIMARY KEY,
+  title TEXT NOT NULL,
+  owner TEXT,
+  status TEXT NOT NULL,
+  priority TEXT NOT NULL
+);
+CREATE TABLE agent_memory (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_by TEXT NOT NULL
+);
+INSERT INTO tasks VALUES
+  (1, 'Draft Q4 pricing memo', 'unassigned', 'open', 'high'),
+  (2, 'Audit R2 lifecycle rules', 'unassigned', 'open', 'medium'),
+  (3, 'Remove deprecated webhook', 'unassigned', 'open', 'low');
+INSERT INTO agent_memory VALUES
+  ('goal', 'Ship v0.7 zero-sidecar release', 'coordinator'),
+  ('budget_usd', '15.00', 'coordinator');`,
+      quickActions: [
+        {
+          id: 'fork-a',
+          label: '⚡ Fork Agent A (--ttl 1h)',
+          kind: 'fork',
+          branchName: 'agent-a',
+          ttlSeconds: 3600,
+        },
+        {
+          id: 'fork-b',
+          label: '⚡ Fork Agent B (--ttl 1h)',
+          kind: 'fork',
+          branchName: 'agent-b',
+          ttlSeconds: 3600,
+        },
+        {
+          id: 'agent-a-work',
+          label: '🤖 Agent A: Complete Task #1 & Add #4',
+          kind: 'sql',
+          targetBranch: 'agent-a',
+          sql: `UPDATE tasks SET owner = 'agent-a', status = 'done' WHERE id = 1;\nINSERT INTO tasks VALUES (4, 'Publish interactive playground', 'agent-a', 'in_progress', 'high');`,
+        },
+        {
+          id: 'agent-b-work',
+          label: '🤖 Agent B: Review Task #2 & Add Audit Table',
+          kind: 'sql',
+          targetBranch: 'agent-b',
+          sql: `UPDATE tasks SET owner = 'agent-b', status = 'review' WHERE id = 2;\nDELETE FROM tasks WHERE id = 3;\nCREATE TABLE tool_audit (id INTEGER PRIMARY KEY, agent TEXT, action TEXT);\nINSERT INTO tool_audit VALUES (1, 'agent-b', 'verified R2 rules');`,
+        },
+        {
+          id: 'conflict-b',
+          label: '💥 Trigger 3-Way Conflict on Task #1',
+          kind: 'sql',
+          targetBranch: 'agent-b',
+          warn: true,
+          sql: `UPDATE tasks SET owner = 'agent-b', status = 'blocked_needs_human' WHERE id = 1;`,
+        },
+      ],
+    },
+    ledger: {
+      id: 'ledger',
+      name: 'Multi-Tenant Ledger',
+      subtitle: 'Speculative ledger migrations, PITR time-travel scrub, and 1-PUT KEK rotation',
+      prefix: 'tenants/acme',
+      seedSql: `CREATE TABLE accounts (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  balance_cents INTEGER NOT NULL,
+  currency TEXT NOT NULL
+);
+CREATE TABLE ledger_entries (
+  id INTEGER PRIMARY KEY,
+  account_id INTEGER NOT NULL,
+  delta_cents INTEGER NOT NULL,
+  memo TEXT NOT NULL
+);
+INSERT INTO accounts VALUES
+  (1, 'Operating Treasury', 2500000, 'USD'),
+  (2, 'Escrow Reserve', 840000, 'USD'),
+  (3, 'Vendor Payouts', 125000, 'USD');
+INSERT INTO ledger_entries VALUES
+  (101, 1, 2500000, 'Opening deposit'),
+  (102, 2, 840000, 'Customer escrow hold');`,
+      quickActions: [
+        {
+          id: 'fork-mig',
+          label: '⚡ Fork Migration Sandbox (--ttl 24h)',
+          kind: 'fork',
+          branchName: 'dry-run-payout',
+          ttlSeconds: 86400,
+        },
+        {
+          id: 'run-payout',
+          label: '💸 Simulate Batch Payout',
+          kind: 'sql',
+          targetBranch: 'dry-run-payout',
+          sql: `UPDATE accounts SET balance_cents = balance_cents - 50000 WHERE id = 1;\nUPDATE accounts SET balance_cents = balance_cents + 50000 WHERE id = 3;\nINSERT INTO ledger_entries VALUES (103, 3, 50000, 'Invoice #4092 payout');`,
+        },
+        {
+          id: 'bad-drop',
+          label: '💥 Simulate Accidental Overdraft on Main',
+          kind: 'sql',
+          targetBranch: 'main',
+          warn: true,
+          sql: `UPDATE accounts SET balance_cents = 0 WHERE id = 2;`,
+        },
+      ],
+    },
+    commerce: {
+      id: 'commerce',
+      name: 'E-Commerce Catalog',
+      subtitle: 'Preview pricing experiments on a 0-copy branch and inspect row-level deltas',
+      prefix: 'store/prod',
+      seedSql: `CREATE TABLE products (
+  sku TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  price_cents INTEGER NOT NULL,
+  stock INTEGER NOT NULL
+);
+INSERT INTO products VALUES
+  ('LB-PRO', 'LiteBucket Edge Kit', 4900, 120),
+  ('LB-R2', 'R2 Storage Pack', 1900, 500),
+  ('LB-KEY', 'Hardware KEK Module', 9900, 32);`,
+      quickActions: [
+        {
+          id: 'fork-promo',
+          label: '⚡ Fork Black Friday Branch',
+          kind: 'fork',
+          branchName: 'bf-pricing',
+          ttlSeconds: 43200,
+        },
+        {
+          id: 'apply-discount',
+          label: '🏷️ Apply 20% Promo Pricing',
+          kind: 'sql',
+          targetBranch: 'bf-pricing',
+          sql: `UPDATE products SET price_cents = CAST(price_cents * 0.8 AS INTEGER);\nINSERT INTO products VALUES ('LB-BUNDLE', 'Launch Bundle', 11900, 75);`,
+        },
+        {
+          id: 'live-order',
+          label: '🛒 Live Main Order Decrement',
+          kind: 'sql',
+          targetBranch: 'main',
+          sql: `UPDATE products SET stock = stock - 5 WHERE sku = 'LB-KEY';`,
+        },
+      ],
+    },
+  };
+
+  function escHtml(s) {
+    return String(s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function formatBytes(n) {
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  function formatR2Cost(bytes) {
+    const gb = bytes / (1024 * 1024 * 1024);
+    const usd = gb * 0.015;
+    if (usd === 0) return '$0.00/mo';
+    if (usd < 0.0001) return `$${usd.toFixed(7)}/mo`;
+    return `$${usd.toFixed(4)}/mo`;
+  }
+
+  function quoteIdent(name) {
+    return `"${String(name).replace(/"/g, '""')}"`;
+  }
+
+  function valKey(v) {
+    if (v === null || v === undefined) return 'N:';
+    if (v instanceof Uint8Array) return 'B:' + Array.from(v).join(',');
+    if (typeof v === 'object' && v.$blob_b64) return 'B64:' + v.$blob_b64;
+    return `${typeof v}:${String(v)}`;
+  }
+
+  function normalizeSqlVal(v) {
+    if (v === null || v === undefined) return null;
+    if (v instanceof Uint8Array) {
+      let bin = '';
+      for (let i = 0; i < v.length; i++) bin += String.fromCharCode(v[i]);
+      return { $blob_b64: typeof btoa === 'function' ? btoa(bin) : Buffer.from(v).toString('base64') };
+    }
+    return v;
+  }
+
+  function toBindVal(v) {
+    if (v === null || v === undefined) return null;
+    if (typeof v === 'object' && typeof v.$blob_b64 === 'string') {
+      if (typeof atob === 'function') {
+        const bin = atob(v.$blob_b64);
+        const arr = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+        return arr;
+      }
+      return Uint8Array.from(Buffer.from(v.$blob_b64, 'base64'));
+    }
+    return v;
+  }
+
+  function displayVal(v) {
+    if (v === null || v === undefined) return '<span class="pg-null">NULL</span>';
+    if (typeof v === 'object' && v.$blob_b64) {
+      return `<code>BLOB(${v.$blob_b64.slice(0, 10)}…)</code>`;
+    }
+    return escHtml(String(v));
+  }
+
+  function rowsEqual(a, b, cols) {
+    if (!a || !b) return false;
+    for (const c of cols) {
+      if (valKey(a[c]) !== valKey(b[c])) return false;
+    }
+    return true;
+  }
+
+  // ---------- Pure In-Browser SQLite WASM + LiteBucket Engine ----------
+  class LiteBucketWasmEngine {
+    constructor(SQL) {
+      this.SQL = SQL;
+      this.resetPreset('agents');
+    }
+
+    resetPreset(presetId) {
+      const preset = PRESETS[presetId] || PRESETS.agents;
+      this.presetId = preset.id;
+      this.baseRoot = preset.prefix;
+      this.branches = new Map();
+      this.wireLog = [];
+      this.stats = {
+        s3Requests: 0,
+        s3Puts: 0,
+        s3Gets: 0,
+        s3Copies: 0,
+        s3Deletes: 0,
+        bytesTransferred: 0,
+        storedBytes: 0,
+        fullCopyBytesSaved: 0,
+      };
+      this.lastCommand = null;
+
+      // Seed main branch with initial schema + data + initial compacted snapshot chunk
+      const db = new this.SQL.Database();
+      db.run(preset.seedSql);
+      const bytes = db.export();
+      db.close();
+
+      const now = Date.now();
+      const baseChunkKey = `${this.baseRoot}/snapshots/c00000000-0000000000000001.ltx`;
+      const chunkBytes = Math.max(4096, Math.round(bytes.length * 0.42)); // realistic LZ4 chunk size
+
+      this.branches.set('main', {
+        name: 'main',
+        prefix: this.baseRoot,
+        parentName: null,
+        forkTxid: null,
+        virtualCow: false,
+        ttlSeconds: null,
+        expiresAtMs: null,
+        kekVersion: 1,
+        envelopeEncrypted: true,
+        sharedChunkKeys: [baseChunkKey],
+        ownChunkKeys: [baseChunkKey],
+        tailLtxCount: 0,
+        history: [
+          {
+            txid: 1,
+            timestampMs: now,
+            label: `Seed ${preset.name} schema & rows`,
+            sql: preset.seedSql.split('\n')[0] + ' …',
+            bytes,
+            ltxBytes: chunkBytes,
+          },
+        ],
+      });
+
+      this._logWire('PUT', baseChunkKey, chunkBytes, 'Initial LZ4+AES-GCM snapshot chunk (txid 1)');
+      this._logWire('PUT', `${this.baseRoot}/manifest.json`, 640, 'If-None-Match: * · envelope DEK wrapped (kek-v1)');
+      this.stats.storedBytes += chunkBytes + 640;
+      this._setCmd(
+        `litebucket sql --prefix ${this.baseRoot} --rw "<seed schema>"`,
+        `const db = openDatabase('${this.baseRoot}', { sync: 'strict', envelope: true });`,
+        `conn = litebucket.connect("${this.baseRoot}", sync="strict", envelope=True)`
+      );
+      return this.getState('main');
+    }
+
+    _logWire(method, key, bytes, note) {
+      this.stats.s3Requests += 1;
+      if (method === 'PUT') this.stats.s3Puts += 1;
+      else if (method === 'GET') this.stats.s3Gets += 1;
+      else if (method === 'COPY') this.stats.s3Copies += 1;
+      else if (method === 'DELETE') this.stats.s3Deletes += 1;
+      this.stats.bytesTransferred += bytes;
+      this.wireLog.unshift({
+        id: this.stats.s3Requests,
+        ts: new Date().toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+        method,
+        key,
+        bytes,
+        note,
+      });
+      if (this.wireLog.length > 60) this.wireLog.length = 60;
+    }
+
+    _setCmd(cli, node, python) {
+      this.lastCommand = { cli, node, python };
+    }
+
+    _branch(name) {
+      const b = this.branches.get(name);
+      if (!b) throw new Error(`Branch "${name}" does not exist`);
+      return b;
+    }
+
+    _openAt(branchName, txid = null) {
+      const b = this._branch(branchName);
+      const entry = txid
+        ? b.history.find((h) => h.txid === Number(txid)) || b.history[b.history.length - 1]
+        : b.history[b.history.length - 1];
+      return { db: new this.SQL.Database(entry.bytes), entry, branch: b };
+    }
+
+    _snapshotTables(db) {
+      const tables = {};
+      const tRes = db.exec(
+        "SELECT name, COALESCE(sql, '') FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+      );
+      const names = tRes.length ? tRes[0].values : [];
+      for (const [name, ddl] of names) {
+        const q = quoteIdent(name);
+        const info = db.exec(`PRAGMA table_info(${q})`);
+        const cols = [];
+        const pkPairs = [];
+        if (info.length) {
+          for (const r of info[0].values) {
+            cols.push(r[1]);
+            if (r[5] > 0) pkPairs.push([r[5], r[1]]);
+          }
+        }
+        pkPairs.sort((a, b) => a[0] - b[0]);
+        const usesRowid = pkPairs.length === 0;
+        const pkCols = usesRowid ? ['_rowid_'] : pkPairs.map((p) => p[1]);
+        const selectCols = cols.map(quoteIdent).join(', ');
+        const qSql = usesRowid ? `SELECT _rowid_, ${selectCols} FROM ${q}` : `SELECT ${selectCols} FROM ${q}`;
+        const rowRes = db.exec(qSql);
+        const rowsMap = new Map();
+        const rowsList = [];
+        if (rowRes.length) {
+          for (const rawRow of rowRes[0].values) {
+            const obj = {};
+            let pkObj = {};
+            if (usesRowid) {
+              const rid = normalizeSqlVal(rawRow[0]);
+              pkObj = { _rowid_: rid };
+              for (let i = 0; i < cols.length; i++) obj[cols[i]] = normalizeSqlVal(rawRow[i + 1]);
+            } else {
+              for (let i = 0; i < cols.length; i++) obj[cols[i]] = normalizeSqlVal(rawRow[i]);
+              for (const pc of pkCols) pkObj[pc] = obj[pc];
+            }
+            const k = pkCols.map((c) => valKey(pkObj[c])).join('|');
+            rowsMap.set(k, { pk: pkObj, row: obj });
+            rowsList.push(obj);
+          }
+        }
+        tables[name] = { name, ddl, columns: cols, pkColumns: pkCols, usesRowid, rowsMap, rowsList };
+      }
+      return tables;
+    }
+
+    getState(activeBranch = 'main', pinTxid = null) {
+      if (!this.branches.has(activeBranch)) activeBranch = 'main';
+      const { db, entry, branch } = this._openAt(activeBranch, pinTxid);
+      const snaps = this._snapshotTables(db);
+      db.close();
+
+      if (pinTxid && pinTxid !== branch.history[branch.history.length - 1].txid) {
+        this._logWire(
+          'GET',
+          `${branch.prefix}/ltx/${String(entry.txid).padStart(16, '0')}.ltx`,
+          Math.min(4096, entry.ltxBytes),
+          `Range: bytes=0-4095 · PITR read-only scrub (--txid ${entry.txid})`
+        );
+      }
+
+      const tables = Object.values(snaps).map((t) => ({
+        name: t.name,
+        ddl: t.ddl,
+        columns: t.columns,
+        pkColumns: t.pkColumns,
+        rows: t.rowsList,
+      }));
+
+      const branches = Array.from(this.branches.values()).map((b) => {
+        const head = b.history[b.history.length - 1];
+        return {
+          name: b.name,
+          prefix: b.prefix,
+          parentName: b.parentName,
+          forkTxid: b.forkTxid,
+          headTxid: head.txid,
+          virtualCow: b.virtualCow,
+          ttlSeconds: b.ttlSeconds,
+          expiresAtMs: b.expiresAtMs,
+          kekVersion: b.kekVersion,
+          tailLtxCount: b.tailLtxCount,
+          sharedChunks: b.sharedChunkKeys.length,
+          ownChunks: b.ownChunkKeys.length,
+          history: b.history.map((h) => ({
+            txid: h.txid,
+            timestampMs: h.timestampMs,
+            label: h.label,
+            sql: h.sql,
+          })),
+        };
+      });
+
+      return {
+        mode: 'wasm',
+        presetId: this.presetId,
+        activeBranch,
+        pinTxid: entry.txid,
+        isTimeTraveling: entry.txid !== branch.history[branch.history.length - 1].txid,
+        tables,
+        branches,
+        stats: { ...this.stats },
+        wireLog: this.wireLog.slice(0, 40),
+        lastCommand: this.lastCommand,
+      };
+    }
+
+    execSql(branchName, sql) {
+      const b = this._branch(branchName);
+      const head = b.history[b.history.length - 1];
+      const db = new this.SQL.Database(head.bytes);
+      let queryResult = null;
+      try {
+        const results = db.exec(sql);
+        if (results.length > 0) {
+          queryResult = {
+            columns: results[results.length - 1].columns,
+            rows: results[results.length - 1].values.map((r) => r.map(normalizeSqlVal)),
+          };
+        }
+        const afterBytes = db.export();
+        // Detect whether SQL mutated database bytes
+        let changed = afterBytes.length !== head.bytes.length;
+        if (!changed) {
+          for (let i = 0; i < afterBytes.length; i++) {
+            if (afterBytes[i] !== head.bytes[i]) {
+              changed = true;
+              break;
+            }
+          }
+        }
+        if (changed) {
+          const nextTxid = head.txid + 1;
+          // Count dirty 4 KB pages for realistic LTX delta size
+          let dirtyPages = 0;
+          const totalPages = Math.ceil(afterBytes.length / 4096);
+          for (let p = 0; p < totalPages; p++) {
+            const off = p * 4096;
+            let diff = false;
+            for (let i = 0; i < 4096; i++) {
+              if ((afterBytes[off + i] || 0) !== (head.bytes[off + i] || 0)) {
+                diff = true;
+                break;
+              }
+            }
+            if (diff) dirtyPages += 1;
+          }
+          const ltxBytes = Math.max(384, Math.round(dirtyPages * 4096 * 0.38) + 96);
+          const cleanLabel = sql.trim().split('\n')[0].slice(0, 68);
+          b.history.push({
+            txid: nextTxid,
+            timestampMs: Date.now(),
+            label: cleanLabel,
+            sql: sql.trim(),
+            bytes: afterBytes,
+            ltxBytes,
+          });
+          b.tailLtxCount += 1;
+          this.stats.storedBytes += ltxBytes;
+          this._logWire(
+            'PUT',
+            `${b.prefix}/ltx/${String(nextTxid).padStart(16, '0')}.ltx`,
+            ltxBytes,
+            `If-None-Match: * · ${dirtyPages} dirty 4 KB page(s) LZ4+GCM (txid ${nextTxid})`
+          );
+          this._setCmd(
+            `litebucket sql --prefix ${b.prefix} --rw "${cleanLabel.replace(/"/g, '\\"')}"`,
+            `const db = openDatabase('${b.prefix}', { sync: 'strict' });\ndb.exec(${JSON.stringify(sql.trim())});`,
+            `conn = litebucket.connect("${b.prefix}", sync="strict")\nconn.executescript(${JSON.stringify(sql.trim())})`
+          );
+        } else {
+          this._logWire(
+            'GET',
+            `${b.prefix}/ltx/`,
+            256,
+            `L1 RAM cache hit (0 page GETs · read-only SQL)`
+          );
+        }
+        return { ok: true, queryResult, state: this.getState(branchName) };
+      } finally {
+        db.close();
+      }
+    }
+
+    forkBranch(fromName, newName, { ttlSeconds = 3600, pinTxid = null } = {}) {
+      const cleanName = String(newName || '')
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, '-');
+      if (!cleanName || cleanName === 'main') throw new Error('Enter a unique branch name (e.g. agent-a)');
+      if (this.branches.has(cleanName)) throw new Error(`Branch "${cleanName}" already exists`);
+      const src = this._branch(fromName);
+      const entry = pinTxid
+        ? src.history.find((h) => h.txid === Number(pinTxid)) || src.history[src.history.length - 1]
+        : src.history[src.history.length - 1];
+
+      const dstPrefix = `${this.baseRoot.split('/')[0]}/branches/${cleanName}`;
+      const pinHash = Math.abs(
+        Array.from(dstPrefix).reduce((h, ch) => ((h << 5) - h + ch.charCodeAt(0)) | 0, 0)
+      )
+        .toString(16)
+        .padStart(8, '0');
+      const now = Date.now();
+      const ttl = ttlSeconds && ttlSeconds > 0 ? Number(ttlSeconds) : null;
+
+      this.branches.set(cleanName, {
+        name: cleanName,
+        prefix: dstPrefix,
+        parentName: src.name,
+        forkTxid: entry.txid,
+        virtualCow: true,
+        ttlSeconds: ttl,
+        expiresAtMs: ttl ? now + ttl * 1000 : null,
+        kekVersion: src.kekVersion,
+        envelopeEncrypted: src.envelopeEncrypted,
+        sharedChunkKeys: [...src.sharedChunkKeys],
+        ownChunkKeys: [],
+        tailLtxCount: 0,
+        history: [
+          {
+            txid: entry.txid,
+            timestampMs: now,
+            label: `Forked from ${src.name}@txid ${entry.txid} (1-PUT CoW)`,
+            sql: `-- 1-PUT virtual CoW fork from ${src.prefix}@${entry.txid}`,
+            bytes: new Uint8Array(entry.bytes),
+            ltxBytes: 0,
+          },
+        ],
+      });
+
+      this.stats.storedBytes += 920;
+      this.stats.fullCopyBytesSaved += entry.bytes.length;
+      this._logWire(
+        'PUT',
+        `${src.prefix}/branches/${pinHash}.json`,
+        280,
+        `Fail-closed GC pin marker (ttl=${ttl ? ttl + 's' : 'none'})`
+      );
+      this._logWire(
+        'PUT',
+        `${dstPrefix}/manifest.json`,
+        640,
+        `1-PUT CoW branch · 0 chunks copied (${formatBytes(entry.bytes.length)} shared)`
+      );
+      const ttlFlag = ttl ? ` --ttl ${ttl}s` : '';
+      const txFlag = pinTxid ? ` --txid ${entry.txid}` : '';
+      this._setCmd(
+        `litebucket branch --from ${src.prefix} --to ${dstPrefix}${txFlag}${ttlFlag}`,
+        `const { prefix } = agent.fork('${cleanName}', { ttlSeconds: ${ttl || 'null'} });`,
+        `cp = store.save_checkpoint("${cleanName}", ttl_seconds=${ttl || 'None'})`
+      );
+      return this.getState(cleanName);
+    }
+
+    setBranchTtl(branchName, ttlSeconds) {
+      const b = this._branch(branchName);
+      const ttl = ttlSeconds && ttlSeconds > 0 ? Number(ttlSeconds) : null;
+      b.ttlSeconds = ttl;
+      b.expiresAtMs = ttl ? Date.now() + ttl * 1000 : null;
+      this._logWire(
+        'PUT',
+        `${b.prefix}/manifest.json`,
+        640,
+        `If-Match CAS · ${ttl ? `TTL extended to ${ttl}s` : 'TTL cleared (persistent)'}`
+      );
+      this._setCmd(
+        `litebucket ttl --prefix ${b.prefix} ${ttl ? `--ttl ${ttl}s` : '--clear'}`,
+        `agent.setTtl('${b.prefix}', ${ttl || 'null'});`,
+        `store.set_ttl("${b.prefix}", ${ttl || 'None'})`
+      );
+      return this.getState(branchName);
+    }
+
+    compactBranch(branchName) {
+      const b = this._branch(branchName);
+      const head = b.history[b.history.length - 1];
+      const chunkBytes = Math.max(4096, Math.round(head.bytes.length * 0.42));
+      const newKey = `${b.prefix}/snapshots/c00000000-${String(head.txid).padStart(16, '0')}.ltx`;
+      b.ownChunkKeys = [newKey];
+      b.tailLtxCount = 0;
+      this.stats.storedBytes += chunkBytes;
+      this._logWire('PUT', newKey, chunkBytes, `Compact ${b.name} dirty chunk at txid ${head.txid}`);
+      this._logWire('PUT', `${b.prefix}/manifest.json`, 660, `If-Match CAS · preserves fork_txid & wrapped_dek`);
+      this._setCmd(
+        `litebucket compact --prefix ${b.prefix}`,
+        `// automatic background compaction (or S3SqliteDb::compact_and_gc())`,
+        `# automatic background compaction on tail LTX threshold`
+      );
+      return this.getState(branchName);
+    }
+
+    rekeyEnvelope(branchName) {
+      const b = this._branch(branchName);
+      b.kekVersion += 1;
+      this._logWire(
+        'PUT',
+        `${b.prefix}/manifest.json`,
+        672,
+        `If-Match CAS · 1-PUT KEK rotation -> kek-v${b.kekVersion} (0 chunks rewritten!)`
+      );
+      this._setCmd(
+        `litebucket rekey --prefix ${b.prefix} --envelope --kek-id kek-v${b.kekVersion}`,
+        `// CLI or Rust: rekey_envelope_with_store(..., "kek-v${b.kekVersion}")`,
+        `# 1-PUT O(1) KEK rotation across any DB size: 0 snapshot chunks rewritten`
+      );
+      return this.getState(branchName);
+    }
+
+    shredBranch(branchName) {
+      if (branchName === 'main') throw new Error('Cannot shred main in playground');
+      const b = this._branch(branchName);
+      this.branches.delete(branchName);
+      this._logWire('DELETE', `${b.prefix}/*`, 0, `Shredded branch & released parent GC pin`);
+      this._setCmd(
+        `litebucket shred --prefix ${b.prefix} --yes`,
+        `shredPrefix('${b.prefix}');`,
+        `litebucket.shred_prefix("${b.prefix}")`
+      );
+      return this.getState('main');
+    }
+
+    diffBranches(baseName, branchName) {
+      const base = this._openAt(baseName);
+      const br = this._openAt(branchName);
+      const baseSnaps = this._snapshotTables(base.db);
+      const brSnaps = this._snapshotTables(br.db);
+      base.db.close();
+      br.db.close();
+
+      const allNames = Array.from(new Set([...Object.keys(baseSnaps), ...Object.keys(brSnaps)])).sort();
+      const changedTables = [];
+      const rowDiffs = [];
+      for (const name of allNames) {
+        const bT = baseSnaps[name];
+        const brT = brSnaps[name];
+        const pkCols = (brT || bT).pkColumns;
+        const allPks = Array.from(
+          new Set([...(bT ? bT.rowsMap.keys() : []), ...(brT ? brT.rowsMap.keys() : [])])
+        );
+        let inserted = 0;
+        let modified = 0;
+        let deleted = 0;
+        const changes = [];
+        for (const k of allPks) {
+          const bEntry = bT ? bT.rowsMap.get(k) : null;
+          const brEntry = brT ? brT.rowsMap.get(k) : null;
+          if (!bEntry && brEntry) {
+            inserted++;
+            changes.push({ kind: 'inserted', pk: brEntry.pk, before: null, after: brEntry.row, changed_columns: [] });
+          } else if (bEntry && !brEntry) {
+            deleted++;
+            changes.push({ kind: 'deleted', pk: bEntry.pk, before: bEntry.row, after: null, changed_columns: [] });
+          } else if (bEntry && brEntry) {
+            const cols = Array.from(new Set([...bT.columns, ...brT.columns]));
+            const changedCols = cols.filter((c) => valKey(bEntry.row[c]) !== valKey(brEntry.row[c]));
+            if (changedCols.length > 0) {
+              modified++;
+              changes.push({
+                kind: 'modified',
+                pk: brEntry.pk,
+                before: bEntry.row,
+                after: brEntry.row,
+                changed_columns: changedCols,
+              });
+            }
+          }
+        }
+        if (inserted + modified + deleted > 0) {
+          rowDiffs.push({ table: name, pk_columns: pkCols, inserted, modified, deleted, truncated: false, changes });
+        }
+        if (!bT && brT) {
+          changedTables.push({ table: name, status: 'added', base_rows: null, branch_rows: brT.rowsList.length, row_delta: brT.rowsList.length, schema_changed: true });
+        } else if (bT && !brT) {
+          changedTables.push({ table: name, status: 'removed', base_rows: bT.rowsList.length, branch_rows: null, row_delta: -bT.rowsList.length, schema_changed: true });
+        } else if (bT && brT) {
+          const schemaChanged = bT.ddl !== brT.ddl;
+          const delta = brT.rowsList.length - bT.rowsList.length;
+          if (schemaChanged || delta !== 0 || inserted + modified + deleted > 0) {
+            changedTables.push({ table: name, status: schemaChanged && inserted + modified + deleted === 0 ? 'schema_changed' : 'modified', base_rows: bT.rowsList.length, branch_rows: brT.rowsList.length, row_delta: delta, schema_changed: schemaChanged });
+          }
+        }
+      }
+
+      const bHead = base.entry.txid;
+      const brObj = br.branch;
+      const canFastForward = brObj.parentName === baseName && brObj.forkTxid === bHead;
+      return {
+        base_prefix: base.branch.prefix,
+        branch_prefix: brObj.prefix,
+        base_txid: bHead,
+        branch_txid: br.entry.txid,
+        fork_txid: brObj.parentName === baseName ? brObj.forkTxid : null,
+        can_fast_forward: canFastForward,
+        is_virtual_descendant: brObj.virtualCow && brObj.parentName === baseName,
+        shared_chunks: brObj.sharedChunkKeys.length,
+        divergent_chunks: brObj.ownChunkKeys.length,
+        branch_tail_ltx_frames: brObj.tailLtxCount,
+        total_tables_compared: allNames.length,
+        changed_tables: changedTables,
+        row_diffs: rowDiffs,
+      };
+    }
+
+    promoteBranch(branchName, targetName = 'main') {
+      const br = this._branch(branchName);
+      const tgt = this._branch(targetName);
+      const tgtHead = tgt.history[tgt.history.length - 1];
+      if (br.forkTxid && br.parentName === targetName && tgtHead.txid !== br.forkTxid) {
+        throw new Error(
+          `Target "${targetName}" diverged (expected txid ${br.forkTxid}, live head is ${tgtHead.txid}). Use 3-Way SQL Merge instead!`
+        );
+      }
+      const brHead = br.history[br.history.length - 1];
+      const nextTxid = tgtHead.txid + 1;
+      tgt.history.push({
+        txid: nextTxid,
+        timestampMs: Date.now(),
+        label: `Fast-forward CAS promote from ${branchName}`,
+        sql: `-- litebucket promote --from ${br.prefix} --to ${tgt.prefix}`,
+        bytes: new Uint8Array(brHead.bytes),
+        ltxBytes: 512,
+      });
+      this._logWire(
+        'PUT',
+        `${tgt.prefix}/ltx/${String(nextTxid).padStart(16, '0')}.ltx`,
+        512,
+        `If-None-Match: * · CHUNK_COMMIT fast-forward promote (0 downloads!)`
+      );
+      this._logWire(
+        'PUT',
+        `${tgt.prefix}/manifest.json`,
+        660,
+        `If-Match CAS · atomic pointer swap onto ${tgt.prefix} (txid ${nextTxid})`
+      );
+      this._setCmd(
+        `litebucket promote --from ${br.prefix} --to ${tgt.prefix} --expect-txid ${tgtHead.txid}`,
+        `agent.promote('${br.prefix}', { expectParentTxid: ${tgtHead.txid} });`,
+        `store.promote("${br.prefix}", expect_parent_txid=${tgtHead.txid})`
+      );
+      return {
+        mode: 'fast_forward',
+        applied: true,
+        previous_target_txid: tgtHead.txid,
+        new_target_txid: nextTxid,
+        state: this.getState(targetName),
+      };
+    }
+
+    mergeBranch(branchName, targetName = 'main', { onConflict = 'fail', dryRun = false } = {}) {
+      const br = this._branch(branchName);
+      const tgt = this._branch(targetName);
+      const tgtHead = tgt.history[tgt.history.length - 1];
+      const brHead = br.history[br.history.length - 1];
+      const baseTxid = br.parentName === targetName && br.forkTxid ? br.forkTxid : 1;
+
+      const baseOpen = this._openAt(targetName, baseTxid);
+      const tgtOpen = this._openAt(targetName, tgtHead.txid);
+      const brOpen = this._openAt(branchName, brHead.txid);
+      const baseSnaps = this._snapshotTables(baseOpen.db);
+      const tgtSnaps = this._snapshotTables(tgtOpen.db);
+      const brSnaps = this._snapshotTables(brOpen.db);
+      baseOpen.db.close();
+      brOpen.db.close();
+
+      const allTables = Array.from(
+        new Set([...Object.keys(baseSnaps), ...Object.keys(tgtSnaps), ...Object.keys(brSnaps)])
+      ).sort();
+
+      const tablesCreated = [];
+      const tablesToCreate = [];
+      const tablesToDrop = [];
+      const ops = [];
+      const conflicts = [];
+      let hasSchemaConflict = false;
+      let rowsInserted = 0;
+      let rowsUpdated = 0;
+      let rowsDeleted = 0;
+
+      for (const name of allTables) {
+        const bT = baseSnaps[name];
+        const tT = tgtSnaps[name];
+        const brT = brSnaps[name];
+        if (!bT && !brT) continue;
+        if (!bT && !tT && brT) {
+          tablesCreated.push(name);
+          tablesToCreate.push(brT.ddl);
+          for (const [, e] of brT.rowsMap.entries()) {
+            rowsInserted++;
+            ops.push({ kind: 'insert', table: brT, entry: e });
+          }
+          continue;
+        }
+        if (!bT && tT && brT) {
+          if (tT.ddl !== brT.ddl) {
+            hasSchemaConflict = true;
+            conflicts.push({ table: name, kind: 'schema_conflict', detail: 'Both sides created table with different DDL', resolution: 'unresolved' });
+            continue;
+          }
+        }
+        if (bT && tT && !brT) {
+          tablesToDrop.push(name);
+          continue;
+        }
+        if (bT && tT && brT) {
+          if (brT.ddl !== bT.ddl && tT.ddl !== brT.ddl) {
+            hasSchemaConflict = true;
+            conflicts.push({ table: name, kind: 'schema_conflict', detail: 'Diverged DDL on table ' + name, resolution: 'unresolved' });
+            continue;
+          }
+          const allPks = Array.from(new Set([...bT.rowsMap.keys(), ...tT.rowsMap.keys(), ...brT.rowsMap.keys()]));
+          for (const k of allPks) {
+            const bE = bT.rowsMap.get(k);
+            const tE = tT.rowsMap.get(k);
+            const brE = brT.rowsMap.get(k);
+            const brSameBase = (!bE && !brE) || (bE && brE && rowsEqual(bE.row, brE.row, brT.columns));
+            if (brSameBase) continue;
+            const tSameBr = (!tE && !brE) || (tE && brE && rowsEqual(tE.row, brE.row, brT.columns));
+            if (tSameBr) continue;
+            const tSameBase = (!bE && !tE) || (bE && tE && rowsEqual(bE.row, tE.row, bT.columns));
+            if (tSameBase) {
+              if (!bE && brE) {
+                rowsInserted++;
+                ops.push({ kind: 'insert', table: brT, entry: brE });
+              } else if (brE) {
+                rowsUpdated++;
+                ops.push({ kind: 'update', table: brT, entry: brE });
+              } else {
+                rowsDeleted++;
+                ops.push({ kind: 'delete', table: brT, entry: bE });
+              }
+              continue;
+            }
+            // True 3-way conflict!
+            const kind = !bE ? 'row_insert_insert' : !brE ? 'row_update_delete' : !tE ? 'row_delete_update' : 'row_update_update';
+            let resolution = 'unresolved';
+            if (onConflict === 'target-wins') {
+              resolution = 'target_wins';
+            } else if (onConflict === 'branch-wins') {
+              resolution = 'branch_wins';
+              if (!tE && brE) {
+                rowsInserted++;
+                ops.push({ kind: 'insert', table: brT, entry: brE });
+              } else if (tE && brE) {
+                rowsUpdated++;
+                ops.push({ kind: 'update', table: brT, entry: brE });
+              } else if (tE && !brE) {
+                rowsDeleted++;
+                ops.push({ kind: 'delete', table: brT, entry: tE });
+              }
+            }
+            conflicts.push({
+              table: name,
+              kind,
+              pk: (brE || tE || bE).pk,
+              base_row: bE ? bE.row : null,
+              target_row: tE ? tE.row : null,
+              branch_row: brE ? brE.row : null,
+              resolution,
+            });
+          }
+        }
+      }
+
+      if (hasSchemaConflict || (onConflict === 'fail' && conflicts.length > 0)) {
+        tgtOpen.db.close();
+        this._setCmd(
+          `litebucket merge --from ${br.prefix} --to ${tgt.prefix} --on-conflict fail`,
+          `agent.merge('${br.prefix}', { onConflict: 'fail' });`,
+          `store.merge("${br.prefix}", on_conflict="fail")`
+        );
+        return {
+          mode: 'conflict',
+          applied: false,
+          dry_run: dryRun,
+          base_txid: baseTxid,
+          previous_target_txid: tgtHead.txid,
+          new_target_txid: tgtHead.txid,
+          tables_created: tablesCreated,
+          tables_dropped: tablesToDrop,
+          rows_inserted: rowsInserted,
+          rows_updated: rowsUpdated,
+          rows_deleted: rowsDeleted,
+          conflicts,
+          state: this.getState(targetName),
+        };
+      }
+
+      if (dryRun) {
+        tgtOpen.db.close();
+        return {
+          mode: 'dry_run',
+          applied: false,
+          dry_run: true,
+          base_txid: baseTxid,
+          previous_target_txid: tgtHead.txid,
+          new_target_txid: tgtHead.txid,
+          tables_created: tablesCreated,
+          tables_dropped: tablesToDrop,
+          rows_inserted: rowsInserted,
+          rows_updated: rowsUpdated,
+          rows_deleted: rowsDeleted,
+          conflicts,
+          state: this.getState(targetName),
+        };
+      }
+
+      if (tgtHead.txid === baseTxid) {
+        tgtOpen.db.close();
+        const promo = this.promoteBranch(branchName, targetName);
+        return {
+          ...promo,
+          base_txid: baseTxid,
+          tables_created: tablesCreated,
+          tables_dropped: tablesToDrop,
+          rows_inserted: rowsInserted,
+          rows_updated: rowsUpdated,
+          rows_deleted: rowsDeleted,
+          conflicts,
+        };
+      }
+
+      // Apply atomically inside BEGIN IMMEDIATE ... COMMIT on target
+      const db = tgtOpen.db;
+      try {
+        db.run('BEGIN IMMEDIATE;');
+        for (const ddl of tablesToCreate) db.run(ddl);
+        for (const op of ops) {
+          const t = op.table;
+          const qT = quoteIdent(t.name);
+          if (op.kind === 'insert') {
+            const cols = t.usesRowid ? ['_rowid_', ...t.columns] : t.columns;
+            const vals = t.usesRowid
+              ? [toBindVal(op.entry.pk._rowid_), ...t.columns.map((c) => toBindVal(op.entry.row[c]))]
+              : t.columns.map((c) => toBindVal(op.entry.row[c]));
+            const ph = cols.map(() => '?').join(', ');
+            db.run(`INSERT INTO ${qT} (${cols.map((c) => (c === '_rowid_' ? c : quoteIdent(c))).join(', ')}) VALUES (${ph})`, vals);
+          } else if (op.kind === 'update') {
+            const setCols = t.usesRowid ? t.columns : t.columns.filter((c) => !t.pkColumns.includes(c));
+            if (setCols.length > 0) {
+              const vals = setCols.map((c) => toBindVal(op.entry.row[c]));
+              const where = t.usesRowid
+                ? (vals.push(toBindVal(op.entry.pk._rowid_)), '_rowid_ = ?')
+                : (t.pkColumns.forEach((c) => vals.push(toBindVal(op.entry.pk[c]))),
+                  t.pkColumns.map((c) => `${quoteIdent(c)} = ?`).join(' AND '));
+              db.run(`UPDATE ${qT} SET ${setCols.map((c) => `${quoteIdent(c)} = ?`).join(', ')} WHERE ${where}`, vals);
+            }
+          } else if (op.kind === 'delete') {
+            const vals = [];
+            const where = t.usesRowid
+              ? (vals.push(toBindVal(op.entry.pk._rowid_)), '_rowid_ = ?')
+              : (t.pkColumns.forEach((c) => vals.push(toBindVal(op.entry.pk[c]))),
+                t.pkColumns.map((c) => `${quoteIdent(c)} = ?`).join(' AND '));
+            db.run(`DELETE FROM ${qT} WHERE ${where}`, vals);
+          }
+        }
+        for (const dropName of tablesToDrop) db.run(`DROP TABLE ${quoteIdent(dropName)};`);
+        db.run('COMMIT;');
+
+        const mergedBytes = db.export();
+        const nextTxid = tgtHead.txid + 1;
+        const ltxBytes = Math.max(512, (rowsInserted + rowsUpdated + rowsDeleted + 1) * 420);
+        tgt.history.push({
+          txid: nextTxid,
+          timestampMs: Date.now(),
+          label: `3-way SQL merge from ${branchName} (base@txid ${baseTxid})`,
+          sql: `-- litebucket merge --from ${br.prefix} --to ${tgt.prefix} --on-conflict ${onConflict}`,
+          bytes: mergedBytes,
+          ltxBytes,
+        });
+        tgt.tailLtxCount += 1;
+        this.stats.storedBytes += ltxBytes;
+        this._logWire(
+          'GET',
+          `${tgt.prefix}/ltx/${String(baseTxid).padStart(16, '0')}.ltx`,
+          1024,
+          `Read immutable common ancestor base@txid ${baseTxid} via PITR`
+        );
+        this._logWire(
+          'PUT',
+          `${tgt.prefix}/ltx/${String(nextTxid).padStart(16, '0')}.ltx`,
+          ltxBytes,
+          `If-None-Match: * · ACID 3-way merge (+${rowsInserted} ~${rowsUpdated} -${rowsDeleted})`
+        );
+        this._setCmd(
+          `litebucket merge --from ${br.prefix} --to ${tgt.prefix} --on-conflict ${onConflict}`,
+          `agent.merge('${br.prefix}', { onConflict: '${onConflict}' });`,
+          `store.merge("${br.prefix}", on_conflict="${onConflict}")`
+        );
+        return {
+          mode: 'three_way',
+          applied: true,
+          dry_run: false,
+          base_txid: baseTxid,
+          previous_target_txid: tgtHead.txid,
+          new_target_txid: nextTxid,
+          tables_created: tablesCreated,
+          tables_dropped: tablesToDrop,
+          rows_inserted: rowsInserted,
+          rows_updated: rowsUpdated,
+          rows_deleted: rowsDeleted,
+          conflicts,
+          state: this.getState(targetName),
+        };
+      } catch (e) {
+        try { db.run('ROLLBACK;'); } catch {}
+        throw e;
+      } finally {
+        db.close();
+      }
+    }
+  }
+
+  // ---------- Live Rust Backend Adapter (`litebucket playground`) ----------
+  class LiveRustBackend {
+    async _req(path, body = null) {
+      const opts = body
+        ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }
+        : { method: 'GET' };
+      const res = await fetch(path, opts);
+      const json = await res.json();
+      if (!res.ok || json.ok === false) {
+        throw new Error(json.error || `Request failed (${res.status})`);
+      }
+      return json;
+    }
+    resetPreset(presetId) { return this._req('/api/preset', { presetId }); }
+    getState(activeBranch, pinTxid) {
+      const q = new URLSearchParams({ branch: activeBranch || 'main' });
+      if (pinTxid) q.set('txid', String(pinTxid));
+      return this._req(`/api/state?${q}`);
+    }
+    execSql(branchName, sql) { return this._req('/api/sql', { branch: branchName, sql }); }
+    forkBranch(fromName, newName, opts) { return this._req('/api/branch', { from: fromName, name: newName, ...opts }); }
+    setBranchTtl(branchName, ttlSeconds) { return this._req('/api/ttl', { branch: branchName, ttlSeconds }); }
+    compactBranch(branchName) { return this._req('/api/compact', { branch: branchName }); }
+    rekeyEnvelope(branchName) { return this._req('/api/rekey', { branch: branchName }); }
+    shredBranch(branchName) { return this._req('/api/shred', { branch: branchName }); }
+    diffBranches(baseName, branchName) { return this._req('/api/diff', { base: baseName, branch: branchName }); }
+    promoteBranch(branchName, targetName) { return this._req('/api/promote', { branch: branchName, target: targetName }); }
+    mergeBranch(branchName, targetName, opts) { return this._req('/api/merge', { branch: branchName, target: targetName, ...opts }); }
+  }
+
+  root.__LiteBucketPlaygroundEngine = { LiteBucketWasmEngine, PRESETS };
+
+  // ---------- Browser UI Controller ----------
+  if (typeof document === 'undefined') return;
+
+  async function bootPlayground() {
+    const mount = document.getElementById('pg-app');
+    if (!mount) return;
+
+    const isLive = root.LITEBUCKET_PLAYGROUND_MODE === 'live';
+    let engine;
+    if (isLive) {
+      engine = new LiveRustBackend();
+    } else {
+      if (typeof root.initSqlJs !== 'function') {
+        mount.innerHTML = '<div class="pg-empty">Loading SQLite WASM runtime failed — check sql-wasm.js.</div>';
+        return;
+      }
+      const SQL = await root.initSqlJs({
+        locateFile: (file) => `./${file}`,
+      });
+      engine = new LiteBucketWasmEngine(SQL);
+    }
+
+    const ui = {
+      state: await engine.getState('main'),
+      activeTab: 'data',
+      activeTable: null,
+      sqlDraft: '',
+      sqlStatus: null,
+      sqlResult: null,
+      diffBase: 'main',
+      diffBranch: null,
+      diffReport: null,
+      mergeConflictReport: null,
+      sdkLang: 'cli',
+      toastTimer: null,
+    };
+
+    function showToast(msg) {
+      let el = document.getElementById('pg-toast');
+      if (!el) {
+        el = document.createElement('div');
+        el.id = 'pg-toast';
+        el.className = 'pg-toast';
+        document.body.appendChild(el);
+      }
+      el.textContent = msg;
+      el.style.opacity = '1';
+      clearTimeout(ui.toastTimer);
+      ui.toastTimer = setTimeout(() => {
+        el.style.opacity = '0';
+      }, 2800);
+    }
+
+    async function refreshDiff() {
+      const others = ui.state.branches.filter((b) => b.name !== ui.diffBase);
+      if (!ui.diffBranch || !ui.state.branches.some((b) => b.name === ui.diffBranch) || ui.diffBranch === ui.diffBase) {
+        ui.diffBranch = others.length ? others[others.length - 1].name : null;
+      }
+      if (ui.diffBranch) {
+        ui.diffReport = await engine.diffBranches(ui.diffBase, ui.diffBranch);
+      } else {
+        ui.diffReport = null;
+      }
+    }
+
+    function ensureActiveTable() {
+      const names = ui.state.tables.map((t) => t.name);
+      if (!ui.activeTable || !names.includes(ui.activeTable)) {
+        ui.activeTable = names[0] || null;
+      }
+    }
+
+    async function render() {
+      ensureActiveTable();
+      const s = ui.state;
+      const preset = PRESETS[s.presetId] || PRESETS.agents;
+      const activeBr = s.branches.find((b) => b.name === s.activeBranch) || s.branches[0];
+      const maxTxIdx = Math.max(0, activeBr.history.length - 1);
+      const curTxIdx = Math.max(
+        0,
+        activeBr.history.findIndex((h) => h.txid === s.pinTxid)
+      );
+      const curCommit = activeBr.history[curTxIdx] || activeBr.history[maxTxIdx];
+
+      const totalChanges = ui.diffReport
+        ? ui.diffReport.row_diffs.reduce((acc, t) => acc + t.inserted + t.modified + t.deleted, 0)
+        : 0;
+
+      const sdkCmd = s.lastCommand
+        ? s.lastCommand[ui.sdkLang] || s.lastCommand.cli
+        : `litebucket branch --from ${activeBr.prefix} --to ${activeBr.prefix}/agent-a --ttl 1h`;
+
+      mount.innerHTML = `
+        <div class="pg-hero-bar">
+          <div class="pg-title-group">
+            <h1>Database <em>Time Machine</em> &amp; Branching Playground</h1>
+            <p>${escHtml(preset.subtitle)}</p>
+          </div>
+          <div class="pg-presets">
+            <span class="pg-mode-pill ${isLive ? 'live' : ''}">
+              <span class="pg-dot"></span>
+              ${isLive ? 'Live Rust litebucket-vfs' : 'Real SQLite WASM · Zero Server'}
+            </span>
+            ${Object.values(PRESETS)
+              .map(
+                (p) =>
+                  `<button class="pg-preset-btn" type="button" data-preset="${p.id}" aria-pressed="${p.id === s.presetId}">${escHtml(p.name)}</button>`
+              )
+              .join('')}
+          </div>
+        </div>
+
+        <div class="pg-kpis">
+          <div class="pg-kpi">
+            <span class="pg-kpi-label">Object Storage Calls</span>
+            <span class="pg-kpi-val">${s.stats.s3Requests}</span>
+            <span class="pg-kpi-sub">${s.stats.s3Puts} PUT · ${s.stats.s3Gets} GET · ${s.stats.s3Deletes} DEL</span>
+          </div>
+          <div class="pg-kpi">
+            <span class="pg-kpi-label">Bytes Over Wire</span>
+            <span class="pg-kpi-val">${formatBytes(s.stats.bytesTransferred)}</span>
+            <span class="pg-kpi-sub">${formatBytes(s.stats.fullCopyBytesSaved)} saved via 0-copy CoW</span>
+          </div>
+          <div class="pg-kpi">
+            <span class="pg-kpi-label">Incremental R2 Cost</span>
+            <span class="pg-kpi-val accent">${formatR2Cost(s.stats.storedBytes)}</span>
+            <span class="pg-kpi-sub">${formatBytes(s.stats.storedBytes)} stored @ $0.015/GB</span>
+          </div>
+          <div class="pg-kpi">
+            <span class="pg-kpi-label">Active Branches &amp; Crypto</span>
+            <span class="pg-kpi-val">${s.branches.length} <span style="font-size:13px;font-weight:500;color:var(--muted)">branches</span></span>
+            <span class="pg-kpi-sub">Envelope AES-256-GCM · kek-v${activeBr.kekVersion}</span>
+          </div>
+        </div>
+
+        <div class="pg-grid">
+          <!-- LEFT RAIL: Branch DAG & Time Machine -->
+          <section class="pg-panel" aria-label="Branch Graph and Time Machine">
+            <div class="pg-panel-head">
+              <span class="pg-panel-title">Branches (CoW DAG)</span>
+              <button class="pg-btn primary sm" type="button" data-action="fork-prompt">+ Fork</button>
+            </div>
+            <div class="pg-panel-body">
+              <div class="pg-branch-list">
+                ${s.branches
+                  .map((b) => {
+                    const isActive = b.name === s.activeBranch;
+                    const isChild = b.name !== 'main';
+                    return `<button class="pg-branch-card ${isActive ? 'active' : ''} ${isChild ? 'child' : ''}" type="button" data-select-branch="${escHtml(b.name)}">
+                      <div class="pg-branch-top">
+                        <span class="pg-branch-name">${escHtml(b.name)}</span>
+                        <span class="pg-tx-badge">txid ${b.headTxid}</span>
+                      </div>
+                      <div class="pg-branch-meta">
+                        ${b.virtualCow ? `<span class="pg-tag cow">1-PUT CoW · @${b.forkTxid}</span>` : '<span class="pg-tag">primary</span>'}
+                        ${b.ttlSeconds ? `<span class="pg-tag ttl">TTL ${b.ttlSeconds >= 3600 ? Math.round(b.ttlSeconds / 3600) + 'h' : b.ttlSeconds + 's'}</span>` : ''}
+                        <span class="pg-tag enc">kek-v${b.kekVersion}</span>
+                      </div>
+                    </button>`;
+                  })
+                  .join('')}
+              </div>
+
+              <div class="pg-branch-actions">
+                <button class="pg-btn sm" type="button" data-action="compact" title="Compact tail LTX into chunked snapshot">📦 Compact</button>
+                <button class="pg-btn sm" type="button" data-action="rekey" title="Rotate master KEK in 1 S3 PUT">🔐 1-PUT Rekey</button>
+                ${
+                  activeBr.name !== 'main'
+                    ? `<button class="pg-btn sm" type="button" data-action="clear-ttl">${activeBr.ttlSeconds ? '∞ Persist' : '⏱ Set 1h TTL'}</button>
+                       <button class="pg-btn sm danger" type="button" data-action="shred">🗑 Shred</button>`
+                    : ''
+                }
+              </div>
+
+              <div class="pg-timemachine">
+                <div class="pg-tm-head">
+                  <span class="pg-panel-title">⏱ Time Machine (--txid)</span>
+                  <span class="pg-tx-badge">${s.pinTxid} / ${activeBr.headTxid}</span>
+                </div>
+                <input class="pg-tm-range" type="range" min="0" max="${maxTxIdx}" value="${curTxIdx}" data-tm-slider ${maxTxIdx === 0 ? 'disabled' : ''}>
+                <div class="pg-tm-commit">
+                  <div><strong>txid #${curCommit.txid}</strong> · ${new Date(curCommit.timestampMs).toLocaleTimeString()}</div>
+                  <div style="margin-top:3px;color:var(--ink)">${escHtml(curCommit.label)}</div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- CENTER: SQL Console, Data Explorer, Visual Row Diff & 3-Way Merge -->
+          <section class="pg-panel" aria-label="SQL and Diff Workbench">
+            <div class="pg-tabs" role="tablist">
+              <button class="pg-tab" type="button" role="tab" data-tab="data" aria-selected="${ui.activeTab === 'data'}">
+                SQL &amp; Live Tables <span class="pg-tab-badge">${s.tables.length}</span>
+              </button>
+              <button class="pg-tab" type="button" role="tab" data-tab="diff" aria-selected="${ui.activeTab === 'diff'}">
+                Row Diff &amp; 3-Way Merge ${totalChanges ? `<span class="pg-tab-badge">${totalChanges}</span>` : ''}
+              </button>
+            </div>
+
+            <div class="pg-panel-body">
+              ${
+                s.isTimeTraveling
+                  ? `<div class="pg-tm-banner">
+                      <span>⏱ <strong>Time-traveling read-only</strong> on <code>${escHtml(activeBr.name)}@txid ${s.pinTxid}</code> — 0 files restored.</span>
+                      <div style="display:flex;gap:6px">
+                        <button class="pg-btn primary sm" type="button" data-action="fork-at-txid">⚡ Fork from txid ${s.pinTxid}</button>
+                        <button class="pg-btn sm" type="button" data-action="jump-head">Return to Head</button>
+                      </div>
+                    </div>`
+                  : ''
+              }
+
+              ${ui.activeTab === 'data' ? renderDataTab(s, preset, activeBr) : renderDiffTab(s)}
+            </div>
+          </section>
+
+          <!-- RIGHT RAIL: Live S3/R2 Wire Telemetry & SDK Snippet -->
+          <aside class="pg-panel pg-wire-col" aria-label="S3 Wire Telemetry">
+            <div class="pg-panel-head">
+              <span class="pg-panel-title">S3 / R2 Wire Telemetry</span>
+              <span class="pg-tx-badge">${s.wireLog.length} ops</span>
+            </div>
+            <div class="pg-wire-log">
+              ${s.wireLog
+                .map(
+                  (w) => `<div class="pg-wire-item">
+                    <div class="pg-wire-top">
+                      <span class="pg-http-method ${w.method}">${w.method}</span>
+                      <span class="pg-wire-key" title="${escHtml(w.key)}">${escHtml(w.key)}</span>
+                      <span class="pg-wire-bytes">${w.bytes ? formatBytes(w.bytes) : '0 B'}</span>
+                    </div>
+                    <div class="pg-wire-note">${escHtml(w.note)}</div>
+                  </div>`
+                )
+                .join('')}
+            </div>
+            <div class="pg-sdk-box">
+              <div class="pg-sdk-tabs">
+                <div class="pg-sdk-pills">
+                  ${['cli', 'node', 'python']
+                    .map(
+                      (lang) =>
+                        `<button class="pg-btn sm ${ui.sdkLang === lang ? 'primary' : ''}" type="button" data-sdk-lang="${lang}">${lang === 'cli' ? 'CLI' : lang === 'node' ? 'Node 24' : 'Python'}</button>`
+                    )
+                    .join('')}
+                </div>
+                <button class="pg-btn sm" type="button" data-copy-sdk>Copy</button>
+              </div>
+              <pre class="pg-sdk-pre"><code>${escHtml(sdkCmd)}</code></pre>
+            </div>
+          </aside>
+        </div>
+      `;
+
+      wireHandlers();
+    }
+
+    function renderDataTab(s, preset, activeBr) {
+      const activeTbl = s.tables.find((t) => t.name === ui.activeTable) || s.tables[0];
+      const defaultSql = ui.sqlDraft || (activeTbl ? `SELECT * FROM ${activeTbl.name};` : 'SELECT 1;');
+
+      return `
+        <div class="pg-quick-actions">
+          ${preset.quickActions
+            .map(
+              (qa) =>
+                `<button class="pg-chip ${qa.warn ? 'warn' : ''}" type="button" data-quick="${qa.id}">${escHtml(qa.label)}</button>`
+            )
+            .join('')}
+          ${
+            s.branches.length > 1
+              ? `<button class="pg-chip" type="button" data-tab="diff" style="border-color:var(--accent-line);color:var(--accent-ink)">🔀 Open Diff &amp; 3-Way Merge →</button>`
+              : ''
+          }
+        </div>
+
+        <div class="pg-sql-box">
+          <div class="pg-sql-bar">
+            <span>SQLite on <strong>${escHtml(activeBr.prefix)}</strong> ${s.isTimeTraveling ? `(pinned @txid ${s.pinTxid})` : '(read-write · SyncMode::Strict)'}</span>
+            <button class="pg-btn primary sm" type="button" data-action="run-sql" ${s.isTimeTraveling ? 'disabled' : ''}>Run SQL (⌘↵)</button>
+          </div>
+          <textarea class="pg-sql-input" id="pg-sql-editor" spellcheck="false" placeholder="Write any SQLite query (CREATE TABLE, INSERT, UPDATE, DELETE, SELECT)...">${escHtml(defaultSql)}</textarea>
+          ${
+            ui.sqlStatus
+              ? `<div class="pg-sql-status ${ui.sqlStatus.ok ? 'ok' : 'err'}"><span>${escHtml(ui.sqlStatus.text)}</span></div>`
+              : `<div class="pg-sql-status"><span>Tip: click a quick action above to watch parallel agents fork, write, diff, and 3-way merge.</span></div>`
+          }
+        </div>
+
+        ${
+          ui.sqlResult && ui.sqlResult.columns.length
+            ? `<div style="margin-bottom:14px">
+                <div class="pg-panel-title" style="margin-bottom:6px">Query Output (${ui.sqlResult.rows.length} rows)</div>
+                <div class="pg-table-scroll">
+                  <table class="pg-data-table">
+                    <thead><tr>${ui.sqlResult.columns.map((c) => `<th>${escHtml(c)}</th>`).join('')}</tr></thead>
+                    <tbody>${ui.sqlResult.rows
+                      .slice(0, 50)
+                      .map((r) => `<tr>${r.map((cell) => `<td>${displayVal(cell)}</td>`).join('')}</tr>`)
+                      .join('')}</tbody>
+                  </table>
+                </div>
+              </div>`
+            : ''
+        }
+
+        <div class="pg-table-pills">
+          ${s.tables
+            .map(
+              (t) =>
+                `<button class="pg-btn sm ${t.name === (activeTbl && activeTbl.name) ? 'primary' : ''}" type="button" data-select-table="${escHtml(t.name)}">${escHtml(t.name)} (${t.rows.length})</button>`
+            )
+            .join('')}
+        </div>
+
+        ${
+          activeTbl
+            ? `<div class="pg-table-scroll">
+                <table class="pg-data-table">
+                  <thead><tr>${activeTbl.columns
+                    .map((c) => `<th>${escHtml(c)}${activeTbl.pkColumns.includes(c) ? ' 🔑' : ''}</th>`)
+                    .join('')}</tr></thead>
+                  <tbody>${
+                    activeTbl.rows.length
+                      ? activeTbl.rows
+                          .map(
+                            (r) =>
+                              `<tr>${activeTbl.columns.map((c) => `<td>${displayVal(r[c])}</td>`).join('')}</tr>`
+                          )
+                          .join('')
+                      : `<tr><td colspan="${activeTbl.columns.length}" class="pg-empty">0 rows</td></tr>`
+                  }</tbody>
+                </table>
+              </div>`
+            : '<div class="pg-empty">No user tables yet. Run a CREATE TABLE statement above.</div>'
+        }
+      `;
+    }
+
+    function renderDiffTab(s) {
+      if (s.branches.length < 2) {
+        return `<div class="pg-empty">
+          <p style="margin:0 0 12px">Fork a branch first (takes <strong>1 S3 PUT</strong>, 0 bytes copied) to inspect row-level diffs, fast-forward CAS promote, or 3-way SQL merge.</p>
+          <button class="pg-btn primary" type="button" data-action="quick-parallel-demo">⚡ Auto-Run Parallel Agent Demo (Fork A + B &amp; Edit)</button>
+        </div>`;
+      }
+
+      const d = ui.diffReport;
+      const otherBranches = s.branches.filter((b) => b.name !== ui.diffBase);
+      const canFF = d && d.can_fast_forward;
+
+      return `
+        <div class="pg-diff-controls">
+          <span style="font-size:12.5px;font-weight:600;color:var(--muted)">Target:</span>
+          <select class="pg-select" id="pg-diff-base">
+            ${s.branches.map((b) => `<option value="${escHtml(b.name)}" ${b.name === ui.diffBase ? 'selected' : ''}>${escHtml(b.name)} (txid ${b.headTxid})</option>`).join('')}
+          </select>
+          <span style="color:var(--muted)">←</span>
+          <span style="font-size:12.5px;font-weight:600;color:var(--muted)">Branch:</span>
+          <select class="pg-select" id="pg-diff-branch">
+            ${otherBranches.map((b) => `<option value="${escHtml(b.name)}" ${b.name === ui.diffBranch ? 'selected' : ''}>${escHtml(b.name)} (txid ${b.headTxid})</option>`).join('')}
+          </select>
+          <div style="margin-left:auto;display:flex;gap:6px;flex-wrap:wrap">
+            ${
+              canFF
+                ? `<button class="pg-btn primary" type="button" data-action="promote">⚡ Fast-Forward CAS Promote</button>`
+                : ''
+            }
+            <button class="pg-btn ${canFF ? '' : 'primary'}" type="button" data-action="merge-fail">🔀 3-Way SQL Merge</button>
+          </div>
+        </div>
+
+        ${
+          d
+            ? `<div class="pg-diff-summary">
+                <div class="pg-diff-stat">
+                  <strong>${d.fork_txid ? `base@txid ${d.fork_txid}` : 'manual'}</strong>
+                  <span>Common Ancestor ${canFF ? '(Fast-Forward Ready)' : '(Diverged · 3-Way Needed)'}</span>
+                </div>
+                <div class="pg-diff-stat">
+                  <strong>${d.shared_chunks} shared · ${d.branch_tail_ltx_frames} LTX</strong>
+                  <span>0 full DB downloads</span>
+                </div>
+                <div class="pg-diff-stat">
+                  <strong>${d.row_diffs.length} table(s) changed</strong>
+                  <span>${d.row_diffs.reduce((a, t) => a + t.inserted, 0)} ins · ${d.row_diffs.reduce((a, t) => a + t.modified, 0)} mod · ${d.row_diffs.reduce((a, t) => a + t.deleted, 0)} del</span>
+                </div>
+              </div>
+
+              ${
+                ui.mergeConflictReport
+                  ? renderConflictBox(ui.mergeConflictReport)
+                  : ''
+              }
+
+              ${
+                d.row_diffs.length === 0
+                  ? '<div class="pg-empty">No row differences between these branches. Edit rows on a branch to see live + / ~ / - diffs!</div>'
+                  : d.row_diffs
+                      .map(
+                        (td) => `<div style="margin-bottom:14px">
+                          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
+                            <span class="pg-panel-title">Table: ${escHtml(td.table)}</span>
+                            <span class="pg-tx-badge">+${td.inserted} ~${td.modified} -${td.deleted}</span>
+                          </div>
+                          <div class="pg-table-scroll">
+                            <table class="pg-data-table">
+                              <thead><tr><th>Op</th><th>PK</th><th>Changes (before → after)</th></tr></thead>
+                              <tbody>
+                                ${td.changes
+                                  .map((c) => {
+                                    const rowCls =
+                                      c.kind === 'inserted'
+                                        ? 'pg-diff-row-ins'
+                                        : c.kind === 'deleted'
+                                          ? 'pg-diff-row-del'
+                                          : 'pg-diff-row-mod';
+                                    const pkStr = Object.entries(c.pk)
+                                      .map(([k, v]) => `${k}=${v}`)
+                                      .join(', ');
+                                    let detail = '';
+                                    if (c.kind === 'inserted') {
+                                      detail = Object.entries(c.after || {})
+                                        .map(([k, v]) => `<span><strong>${escHtml(k)}</strong>: ${displayVal(v)}</span>`)
+                                        .join(' · ');
+                                    } else if (c.kind === 'deleted') {
+                                      detail = Object.entries(c.before || {})
+                                        .map(([k, v]) => `<span><strong>${escHtml(k)}</strong>: ${displayVal(v)}</span>`)
+                                        .join(' · ');
+                                    } else {
+                                      detail = (c.changed_columns || [])
+                                        .map(
+                                          (col) =>
+                                            `<span class="pg-val-change"><strong>${escHtml(col)}</strong>: <span class="pg-val-old">${displayVal(c.before[col])}</span> → <span class="pg-val-new">${displayVal(c.after[col])}</span></span>`
+                                        )
+                                        .join(' &nbsp;·&nbsp; ');
+                                    }
+                                    return `<tr class="${rowCls}">
+                                      <td><span class="pg-kind-pill ${c.kind}">${c.kind}</span></td>
+                                      <td><code>${escHtml(pkStr)}</code></td>
+                                      <td style="white-space:normal;max-width:none">${detail}</td>
+                                    </tr>`;
+                                  })
+                                  .join('')}
+                              </tbody>
+                            </table>
+                          </div>
+                        </div>`
+                      )
+                      .join('')
+              }`
+            : ''
+        }
+      `;
+    }
+
+    function renderConflictBox(rep) {
+      return `
+        <div class="pg-conflict-box">
+          <div class="pg-conflict-head">
+            <h4>⚠️ 3-Way Merge Failed Closed: ${rep.conflicts.length} Conflict(s) Detected (Target Untouched)</h4>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button class="pg-btn primary sm" type="button" data-action="merge-branch-wins">Resolve: Branch Wins</button>
+              <button class="pg-btn sm" type="button" data-action="merge-target-wins">Resolve: Target Wins</button>
+              <button class="pg-btn sm" type="button" data-action="dismiss-conflict">Cancel</button>
+            </div>
+          </div>
+          ${rep.conflicts
+            .map(
+              (c) => `<div style="margin-top:8px">
+                <div style="font:600 12px/1.3 var(--mono)">
+                  ${escHtml(c.table)} · <code>${escHtml(c.kind)}</code> ${c.pk ? '· PK ' + escHtml(JSON.stringify(c.pk)) : ''}
+                </div>
+                ${
+                  c.detail
+                    ? `<div style="font-size:12.5px;margin-top:4px">${escHtml(c.detail)}</div>`
+                    : `<div class="pg-conflict-cols">
+                        <div class="pg-conflict-col"><strong>Base (@txid ${rep.base_txid})</strong>${escHtml(JSON.stringify(c.base_row, null, 2))}</div>
+                        <div class="pg-conflict-col"><strong>Target (${escHtml(ui.diffBase)})</strong>${escHtml(JSON.stringify(c.target_row, null, 2))}</div>
+                        <div class="pg-conflict-col"><strong>Branch (${escHtml(ui.diffBranch)})</strong>${escHtml(JSON.stringify(c.branch_row, null, 2))}</div>
+                      </div>`
+                }
+              </div>`
+            )
+            .join('')}
+        </div>
+      `;
+    }
+
+    function wireHandlers() {
+      mount.querySelectorAll('[data-preset]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          ui.state = await engine.resetPreset(btn.dataset.preset);
+          ui.activeTable = null;
+          ui.sqlDraft = '';
+          ui.sqlStatus = null;
+          ui.sqlResult = null;
+          ui.diffBase = 'main';
+          ui.diffBranch = null;
+          ui.diffReport = null;
+          ui.mergeConflictReport = null;
+          ui.activeTab = 'data';
+          render();
+          showToast(`Loaded ${PRESETS[btn.dataset.preset].name} preset`);
+        });
+      });
+
+      mount.querySelectorAll('[data-select-branch]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          ui.state = await engine.getState(btn.dataset.selectBranch);
+          ui.sqlResult = null;
+          ui.sqlStatus = null;
+          ui.mergeConflictReport = null;
+          if (ui.activeTab === 'diff') await refreshDiff();
+          render();
+        });
+      });
+
+      mount.querySelectorAll('[data-tab]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          ui.activeTab = btn.dataset.tab;
+          ui.mergeConflictReport = null;
+          if (ui.activeTab === 'diff') await refreshDiff();
+          render();
+        });
+      });
+
+      mount.querySelectorAll('[data-select-table]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          ui.activeTable = btn.dataset.selectTable;
+          render();
+        });
+      });
+
+      mount.querySelectorAll('[data-sdk-lang]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          ui.sdkLang = btn.dataset.sdkLang;
+          render();
+        });
+      });
+
+      const copyBtn = mount.querySelector('[data-copy-sdk]');
+      if (copyBtn) {
+        copyBtn.addEventListener('click', async () => {
+          const codeEl = mount.querySelector('.pg-sdk-pre code');
+          if (codeEl && navigator.clipboard) {
+            await navigator.clipboard.writeText(codeEl.textContent);
+            showToast('Copied command to clipboard');
+          }
+        });
+      }
+
+      const slider = mount.querySelector('[data-tm-slider]');
+      if (slider) {
+        slider.addEventListener('input', async () => {
+          const activeBr = ui.state.branches.find((b) => b.name === ui.state.activeBranch);
+          const idx = Number(slider.value);
+          const targetCommit = activeBr.history[idx];
+          if (targetCommit) {
+            ui.state = await engine.getState(ui.state.activeBranch, targetCommit.txid);
+            render();
+          }
+        });
+      }
+
+      const editor = mount.querySelector('#pg-sql-editor');
+      if (editor) {
+        editor.addEventListener('input', () => {
+          ui.sqlDraft = editor.value;
+        });
+        editor.addEventListener('keydown', (e) => {
+          if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+            e.preventDefault();
+            runEditorSql();
+          }
+        });
+      }
+
+      async function runEditorSql() {
+        const el = mount.querySelector('#pg-sql-editor');
+        const sql = (el ? el.value : ui.sqlDraft).trim();
+        if (!sql) return;
+        ui.sqlDraft = sql;
+        try {
+          const res = await engine.execSql(ui.state.activeBranch, sql);
+          ui.state = res.state;
+          ui.sqlResult = res.queryResult;
+          ui.sqlStatus = { ok: true, text: `Executed on ${ui.state.activeBranch} (txid ${ui.state.pinTxid})` };
+          render();
+        } catch (err) {
+          ui.sqlStatus = { ok: false, text: err.message || String(err) };
+          render();
+        }
+      }
+
+      const diffBaseSel = mount.querySelector('#pg-diff-base');
+      const diffBrSel = mount.querySelector('#pg-diff-branch');
+      if (diffBaseSel) {
+        diffBaseSel.addEventListener('change', async () => {
+          ui.diffBase = diffBaseSel.value;
+          ui.mergeConflictReport = null;
+          await refreshDiff();
+          render();
+        });
+      }
+      if (diffBrSel) {
+        diffBrSel.addEventListener('change', async () => {
+          ui.diffBranch = diffBrSel.value;
+          ui.mergeConflictReport = null;
+          await refreshDiff();
+          render();
+        });
+      }
+
+      mount.querySelectorAll('[data-quick]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const preset = PRESETS[ui.state.presetId];
+          const qa = preset.quickActions.find((q) => q.id === btn.dataset.quick);
+          if (!qa) return;
+          try {
+            if (qa.kind === 'fork') {
+              if (ui.state.branches.some((b) => b.name === qa.branchName)) {
+                ui.state = await engine.getState(qa.branchName);
+                showToast(`Switched to existing branch "${qa.branchName}"`);
+              } else {
+                ui.state = await engine.forkBranch('main', qa.branchName, { ttlSeconds: qa.ttlSeconds });
+                showToast(`Forked "${qa.branchName}" in 1 S3 PUT (0 chunks copied)`);
+              }
+            } else if (qa.kind === 'sql') {
+              if (!ui.state.branches.some((b) => b.name === qa.targetBranch)) {
+                ui.state = await engine.forkBranch('main', qa.targetBranch, { ttlSeconds: 3600 });
+              }
+              ui.sqlDraft = qa.sql;
+              const res = await engine.execSql(qa.targetBranch, qa.sql);
+              ui.state = res.state;
+              ui.sqlResult = res.queryResult;
+              ui.sqlStatus = { ok: true, text: `Applied on ${qa.targetBranch} (txid ${ui.state.pinTxid})` };
+              showToast(`Executed on "${qa.targetBranch}"`);
+            }
+            render();
+          } catch (err) {
+            showToast(err.message || String(err));
+          }
+        });
+      });
+
+      mount.querySelectorAll('[data-action]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const act = btn.dataset.action;
+          try {
+            if (act === 'run-sql') {
+              await runEditorSql();
+            } else if (act === 'fork-prompt') {
+              const suggestion = `branch-${ui.state.branches.length}`;
+              const name = window.prompt('New branch name (1-PUT zero-copy CoW):', suggestion);
+              if (name) {
+                ui.state = await engine.forkBranch(ui.state.activeBranch, name, {
+                  ttlSeconds: 3600,
+                  pinTxid: ui.state.isTimeTraveling ? ui.state.pinTxid : null,
+                });
+                showToast(`Forked "${name}" in 1 S3 PUT`);
+                render();
+              }
+            } else if (act === 'fork-at-txid') {
+              const name = `from-tx${ui.state.pinTxid}`;
+              ui.state = await engine.forkBranch(ui.state.activeBranch, name, {
+                ttlSeconds: 3600,
+                pinTxid: ui.state.pinTxid,
+              });
+              showToast(`Forked "${name}" from historical txid ${ui.state.pinTxid}`);
+              render();
+            } else if (act === 'jump-head') {
+              ui.state = await engine.getState(ui.state.activeBranch);
+              render();
+            } else if (act === 'compact') {
+              ui.state = await engine.compactBranch(ui.state.activeBranch);
+              showToast(`Compacted ${ui.state.activeBranch} snapshot chunk`);
+              render();
+            } else if (act === 'rekey') {
+              ui.state = await engine.rekeyEnvelope(ui.state.activeBranch);
+              showToast(`Rotated master KEK in 1 S3 PUT (0 chunks rewritten)`);
+              render();
+            } else if (act === 'clear-ttl') {
+              const br = ui.state.branches.find((b) => b.name === ui.state.activeBranch);
+              ui.state = await engine.setBranchTtl(br.name, br.ttlSeconds ? null : 3600);
+              showToast(br.ttlSeconds ? 'TTL cleared (branch persisted)' : 'TTL set to 1h');
+              render();
+            } else if (act === 'shred') {
+              const name = ui.state.activeBranch;
+              ui.state = await engine.shredBranch(name);
+              ui.diffBranch = null;
+              showToast(`Shredded branch "${name}" & released GC pin`);
+              render();
+            } else if (act === 'promote') {
+              const rep = await engine.promoteBranch(ui.diffBranch, ui.diffBase);
+              ui.state = rep.state;
+              ui.mergeConflictReport = null;
+              await refreshDiff();
+              showToast(`Fast-forward promoted "${ui.diffBranch}" -> "${ui.diffBase}" (txid ${rep.new_target_txid})`);
+              render();
+            } else if (act === 'merge-fail' || act === 'merge-branch-wins' || act === 'merge-target-wins') {
+              const policy =
+                act === 'merge-branch-wins'
+                  ? 'branch-wins'
+                  : act === 'merge-target-wins'
+                    ? 'target-wins'
+                    : 'fail';
+              const rep = await engine.mergeBranch(ui.diffBranch, ui.diffBase, { onConflict: policy });
+              ui.state = rep.state;
+              if (rep.mode === 'conflict') {
+                ui.mergeConflictReport = rep;
+                showToast(`Merge paused: ${rep.conflicts.length} conflict(s) detected (target untouched)`);
+              } else {
+                ui.mergeConflictReport = null;
+                await refreshDiff();
+                showToast(`Merged "${ui.diffBranch}" -> "${ui.diffBase}" (${rep.mode}, txid ${rep.new_target_txid})`);
+              }
+              render();
+            } else if (act === 'dismiss-conflict') {
+              ui.mergeConflictReport = null;
+              render();
+            } else if (act === 'quick-parallel-demo') {
+              await engine.forkBranch('main', 'agent-a', { ttlSeconds: 3600 });
+              await engine.forkBranch('main', 'agent-b', { ttlSeconds: 3600 });
+              const preset = PRESETS[ui.state.presetId];
+              const aWork = preset.quickActions.find((q) => q.id === 'agent-a-work');
+              const bWork = preset.quickActions.find((q) => q.id === 'agent-b-work');
+              if (aWork) await engine.execSql('agent-a', aWork.sql);
+              if (bWork) await engine.execSql('agent-b', bWork.sql);
+              ui.state = await engine.getState('main');
+              ui.diffBase = 'main';
+              ui.diffBranch = 'agent-a';
+              await refreshDiff();
+              showToast('Forked Agent A & B and applied parallel changes — ready to Promote A then 3-Way Merge B!');
+              render();
+            }
+          } catch (err) {
+            showToast(err.message || String(err));
+          }
+        });
+      });
+    }
+
+    render();
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', bootPlayground);
+  } else {
+    bootPlayground();
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : window);
+
+</script>
+</body>
+</html>

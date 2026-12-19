@@ -293,10 +293,30 @@ export function gcBranches(parentPrefix = null, { dryRun = false } = {}) {
   return res;
 }
 
-export function diffPrefixes(basePrefix, branchPrefix, { includeTables = false } = {}) {
-  const res = JSON.parse(addon().diffPrefixes(basePrefix, branchPrefix, includeTables));
+export function diffPrefixes(
+  basePrefix,
+  branchPrefix,
+  { includeTables = false, includeRows = false, maxRowsPerTable = 200 } = {}
+) {
+  const res = JSON.parse(
+    addon().diffPrefixes(basePrefix, branchPrefix, includeTables, includeRows, maxRowsPerTable)
+  );
   if (res && res.ok === false) {
     throw new Error(res.error || 'LiteBucket diffPrefixes failed');
+  }
+  return res;
+}
+
+export function mergeBranch(
+  branchPrefix,
+  targetPrefix,
+  { baseTxid = null, onConflict = 'fail', dryRun = false } = {}
+) {
+  const res = JSON.parse(
+    addon().mergeBranch(branchPrefix, targetPrefix, baseTxid, onConflict, dryRun)
+  );
+  if (res && res.ok === false) {
+    throw new Error(res.error || 'LiteBucket mergeBranch failed');
   }
   return res;
 }

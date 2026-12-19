@@ -75,53 +75,59 @@ litebucket branch --from prod/main --to previews/pr-142 --ttl 2h
 # 2. Run migrations, tests, or speculative AI agent tool calls on the isolated branch
 litebucket sql --prefix previews/pr-142 --rw "INSERT INTO accounts VALUES (42, 'acme', 500)"
 
-# 3. Inspect chunk sharing & per-table schema/row-count deltas without downloading the DB
-litebucket diff --from prod/main --to previews/pr-142 --tables
+# 3. Inspect chunk sharing & exact row-level + / ~ / - deltas without downloading the DB
+litebucket diff --from prod/main --to previews/pr-142 --rows
 
 # 4. Extend TTL or clear it to promote a sandbox into a permanent DB (1-PUT CAS)
 litebucket ttl --prefix previews/pr-142 --ttl 24h
 
-# 5. Atomically fast-forward promote back onto prod/main (CAS-fenced on --expect-txid!)
-#    Reuses untouched parent chunks in-place and fails closed if prod/main diverged.
+# 5. Fast-forward CAS promote (0 downloads, --expect-txid fenced) OR ACID 3-way SQL merge
+#    when parallel branches diverged from their immutable common ancestor (`base@fork_txid`)!
 litebucket promote --from previews/pr-142 --to prod/main --expect-txid 1204
+litebucket merge   --from agents/worker-b --to prod/main --on-conflict fail
 
 # 6. Auto-reap abandoned expired branches & free parent GC pins (protects live grandchildren)
 litebucket gc-branches --prefix prod/main
+
+# 7. Launch the visual Time Machine & Branching Playground locally (zero bucket creds needed!)
+litebucket playground --memory
 ```
 
-And in **Python 3** or **Node.js 24**, AI agents can fork, run speculative tool calls, diff, and atomically promote (or discard on error) in a few lines of zero-dependency code:
+> **Try it right in your browser:** Explore 1-PUT CoW branching, PITR time-travel scrubbing, row-level diffs, 3-way SQL merges, conflict resolution, and live S3/R2 wire telemetry in the [Interactive Playground](https://litebucket.dev/playground/) or read our [AI Agents overview](https://litebucket.dev/agents/).
+
+And in **Python 3** or **Node.js 24**, parallel AI agents can fork, run speculative tool calls, diff row-by-row, and fast-forward promote or 3-way merge (or discard on error) in a few lines of zero-dependency code:
 
 ```python
 import litebucket
 from litebucket.adapters import AgentCheckpointStore
 
 store = AgentCheckpointStore("prod/main", default_ttl_seconds=3600)
-cp = store.save_checkpoint("before-tool-call")
-parent_txid = cp["report"]["source_txid"]
+cp_a = store.save_checkpoint("agent-a")
+cp_b = store.save_checkpoint("agent-b")
 
-with store.branch_sandbox("speculative-run", keep_on_success=True) as (conn, branch):
-    conn.execute("UPDATE orders SET status = 'approved' WHERE id = ?", (99,))
-    conn.commit()
+with store.open_branch(cp_a["prefix"]) as conn_a:
+    conn_a.execute("UPDATE orders SET status = 'approved' WHERE id = ?", (99,))
+    conn_a.commit()
 
-diff = store.diff(branch, include_tables=True)
-if len(diff["changed_tables"]) == 1:
-    # Atomic CAS promote — fails closed if prod/main advanced past parent_txid!
-    store.promote(branch, expect_parent_txid=parent_txid, shred_after=True)
+with store.open_branch(cp_b["prefix"]) as conn_b:
+    conn_b.execute("UPDATE orders SET status = 'shipped' WHERE id = ?", (100,))
+    conn_b.commit()
+
+diff = store.diff(cp_b["prefix"], include_rows=True)
+store.merge(cp_a["prefix"], shred_after=True)                           # fast-forward CAS!
+store.merge(cp_b["prefix"], on_conflict="fail", shred_after=True)       # ACID 3-way SQL merge!
 ```
 
 ```js
 import { AgentStateBrancher } from 'litebucket/adapters';
 
 const agent = new AgentStateBrancher('prod/main', { defaultTtlSeconds: 3600 });
-const { prefix, report } = agent.fork('tool-step-7');
-const db = agent.openBranch(prefix);
-db.exec("INSERT INTO tasks (title) VALUES ('verified-by-agent')");
-db.close();
-
-const diff = agent.diff(prefix, { includeTables: true });
-if (diff.changed_tables.length === 1) {
-  agent.promote(prefix, { expectParentTxid: report.source_txid, shredAfter: true });
-}
+const { prefix: brA } = agent.fork('worker-a');
+const { prefix: brB } = agent.fork('worker-b');
+// ... each worker runs SQL in its own isolated 1-PUT CoW branch ...
+const diff = agent.diff(brB, { includeRows: true });
+agent.merge(brA, { shredAfter: true });                         // zero-download CAS promote
+agent.merge(brB, { onConflict: 'fail', shredAfter: true });     // 3-way SQL merge via base@fork_txid
 ```
 
 ---

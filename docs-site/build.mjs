@@ -34,6 +34,8 @@ const LINKS = {
   tenanted: 'https://tenanted.dev',
   laravelRust: 'https://github.com/laravel/rust-framework',
   blog: '/blog/why-litebucket/',
+  playground: '/playground/',
+  agents: '/agents/',
 };
 
 // ---------- helpers ----------
@@ -111,11 +113,11 @@ import { createDrizzleProxy, AgentStateBrancher } from 'litebucket/adapters';
 const sqlite = openDatabase('myapp/primary', { sync: 'strict', envelope: true });
 const drizzleProxy = createDrizzleProxy(sqlite);
 
-// Git-for-SQLite: 1-PUT CoW fork -> speculative writes -> diff -> atomic CAS promote
+// Git-for-SQLite: 1-PUT CoW fork -> speculative writes -> row diff -> 3-way merge or CAS promote
 const agent = new AgentStateBrancher('myapp/primary', { defaultTtlSeconds: 3600 });
 const { prefix, report } = agent.fork('tool-step-7');
-const diff = agent.diff(prefix, { includeTables: true });
-agent.promote(prefix, { expectParentTxid: report.source_txid });`;
+const diff = agent.diff(prefix, { includeTables: true, includeRows: true });
+agent.merge(prefix, { onConflict: 'fail' }); // fast-forward CAS or 3-way SQL merge!`;
 
 const SNIP_PYTHON_HERO = `
 import litebucket
@@ -124,13 +126,13 @@ from litebucket.adapters import sqlalchemy_creator, AgentCheckpointStore
 # Zero local disk — stdlib sqlite3 Cloud VFS + SQLAlchemy / Django / FastAPI ASGI
 conn = litebucket.connect("myapp/primary", sync="strict", envelope=True)
 
-# AI Agent 1-PUT CoW sandbox -> diff -> atomic CAS promote (auto-shreds on error)
+# AI Agent 1-PUT CoW sandbox -> row-level diff -> 3-way merge or CAS promote
 store = AgentCheckpointStore("myapp/primary", default_ttl_seconds=3600)
-cp = store.save_checkpoint("before-tool")
 with store.branch_sandbox("run-42", keep_on_success=True) as (sconn, branch):
     sconn.execute("UPDATE orders SET status = 'approved' WHERE id = ?", (99,))
     sconn.commit()
-store.promote(branch, expect_parent_txid=cp["report"]["source_txid"])`;
+diff = store.diff(branch, include_rows=True)
+store.merge(branch, on_conflict="fail", shred_after=True)  # ACID 3-way merge`;
 
 const SNIP_RAILS_HERO = `
 # Gemfile: gem "litebucket", "~> 0.4.0"
@@ -148,16 +150,15 @@ const SNIP_GIT_SQLITE_CLI = `
 # 1. Fork a multi-GB DB in 1 S3 PUT (~50 ms, 0 bytes copied) with 24h TTL
 litebucket branch --from prod/main --to previews/pr-42 --ttl 24h
 
-# 2. Inspect chunk sharing & per-table schema/row deltas (0 full downloads)
-litebucket diff --from prod/main --to previews/pr-42 --tables
+# 2. Inspect chunk sharing & exact row-level + / ~ / - deltas (0 full downloads)
+litebucket diff --from prod/main --to previews/pr-42 --rows
 
-# 3. Extend or clear TTL (1-PUT If-Match CAS) & atomically promote back to prod/main
-litebucket ttl --prefix previews/pr-42 --ttl 48h
+# 3. Fast-forward CAS promote OR logical SQL 3-way merge for diverged parallel branches
 litebucket promote --from previews/pr-42 --to prod/main --expect-txid 1204
+litebucket merge   --from agents/worker-b --to prod/main --on-conflict fail
 
-# 4. Rotate master KEK across 100 GB in 1 S3 PUT + auto-reap expired branches
-litebucket rekey --prefix prod/main --envelope --kek-id kms-v2
-litebucket gc-branches --prefix prod/main`;
+# 4. Launch the live local Time Machine & Branching Playground UI
+litebucket playground --memory`;
 
 const SNIP_USING = `
 use laravel_litebucket::prelude::*;
@@ -970,10 +971,10 @@ ${css}
     <span class="ver">v0.6</span>
     <nav class="toplinks" aria-label="Primary">
       <a href="#quick-start">Docs</a>
+      <a href="${LINKS.playground}">Playground</a>
+      <a href="${LINKS.agents}">AI Agents</a>
       <a href="${LINKS.blog}">Blog</a>
       <a href="#use-cases-and-physics">Benchmarks</a>
-      <a href="${LINKS.demo}" rel="noopener">Live Demo</a>
-      <a href="${LINKS.tenanted}" rel="noopener">tenanted.dev${ICON.ext}</a>
       <a href="${LINKS.github}" rel="noopener">GitHub</a>
     </nav>
     <div class="topbar-actions">
@@ -987,14 +988,14 @@ ${css}
 <main id="content">
   <section class="hero">
     <div class="wrap">
-      <a class="eyebrow" href="${LINKS.blog}"><span class="dot"></span>v0.6 · Rust · Rails 8 · Node.js 24 · Python 3 · CLI — Read the deep dive →</a>
+      <a class="eyebrow" href="${LINKS.playground}"><span class="dot"></span>New: Interactive Time Machine Playground + Logical SQL 3-Way Merge — Try it live →</a>
       <h1>Durable SQLite directly on S3, R2, and <em>object&nbsp;storage</em>.</h1>
       <ul class="nots" aria-label="What you don't need"><li>No sidecar.</li><li>No proxy.</li><li>No Postgres.</li></ul>
-      <p class="sub">Two gears over one CAS-fenced format: in-process WAL replication for persistent VPS disks, or zero-disk Cloud VFS with lazy 4 KB Range GETs, 1-PUT CoW branching, atomic branch promotion, and 1-PUT envelope KEK rotation.</p>
+      <p class="sub">Two gears over one CAS-fenced format: in-process WAL replication for persistent VPS disks, or zero-disk Cloud VFS with lazy 4 KB Range GETs, 1-PUT CoW branching, row-level diff, 3-way SQL merge, and 1-PUT envelope KEK rotation.</p>
       <div class="cta">
-        <a class="btn primary" href="${LINKS.blog}">Engineering Deep Dive ${ICON.arrow}</a>
-        <a class="btn" href="${LINKS.demo}" rel="noopener">Live Durable Demo</a>
-        <a class="btn ghost" href="#quick-start">Get Started</a>
+        <a class="btn primary" href="${LINKS.playground}">Launch Playground ${ICON.arrow}</a>
+        <a class="btn" href="${LINKS.agents}">For AI Agents</a>
+        <a class="btn ghost" href="${LINKS.blog}">Engineering Deep Dive</a>
         <a class="btn ghost" href="${LINKS.github}" rel="noopener">${ICON.github}GitHub</a>
       </div>
       <button class="install" type="button" data-copy="curl -fsSL https://raw.githubusercontent.com/cole-robertson/litebucket/main/scripts/install.sh | sh" aria-label="Copy install command"><span class="prompt">$</span><code>curl -fsSL https://raw.githubusercontent.com/cole-robertson/litebucket/main/scripts/install.sh | sh</code><span class="copy-label">Copy</span></button>
@@ -1026,7 +1027,7 @@ ${css}
   <section class="pillars" aria-label="Highlights">
     <div class="wrap pillars-grid">
       <div class="pillar"><span class="k">Cold boot &amp; reads</span><strong>1-RTT Boot &amp; 1.1M QPS</strong><p>42 ms 1-RTT inline boot, 81 ms 10 MB <code>boot_pack</code>, lazy 4 KB Range GETs, and lock-free S3-FIFO L1 RAM cache.</p></div>
-      <div class="pillar"><span class="k">Git for SQLite</span><strong>1-PUT Branch, Diff &amp; Promote</strong><p>Fork 50 GB in 1 PUT with <code>--ttl</code>, inspect table deltas, atomically CAS-promote, and auto-reap expired sandboxes.</p></div>
+      <div class="pillar"><span class="k">Git for SQLite</span><strong>1-PUT Branch, Diff &amp; 3-Way Merge</strong><p>Fork 50 GB in 1 PUT with <code>--ttl</code>, inspect row-level <code>+ / ~ / -</code> deltas, CAS-promote, or 3-way SQL merge parallel branches.</p></div>
       <div class="pillar"><span class="k">Zero-trust crypto</span><strong>1-PUT Envelope KEK Rotation</strong><p>Per-page AES-256-GCM + per-tenant HKDF + <code>rekey --envelope</code> rotating master keys in 1 PUT (0 chunks rewritten).</p></div>
       <div class="pillar"><span class="k">Verified correctness</span><strong>9-World DST &amp; 19 Mutants</strong><p><code>If-None-Match: *</code> CAS fencing, ambiguous-503 CRC64 recovery, and OS <code>SIGKILL</code>/<code>SIGSTOP</code> chaos proofs.</p></div>
     </div>
@@ -1040,6 +1041,8 @@ ${css}
       <ol class="side-toc">${sideToc}</ol>
       <div class="side-label">Resources</div>
       <ul class="side-links">
+        <li><a href="${LINKS.playground}">Interactive Playground</a></li>
+        <li><a href="${LINKS.agents}">AI Agents Landing Page</a></li>
         <li><a href="${LINKS.blog}">Engineering blog</a></li>
         <li><a href="${LINKS.demo}" rel="noopener">Live demo</a></li>
         <li><a href="${LINKS.tenanted}" rel="noopener">tenanted.dev</a></li>
@@ -1075,6 +1078,8 @@ ${sectionHtml}
       <li><a href="${LINKS.github}" rel="noopener">GitHub</a></li>
     </ul></div>
     <div class="footer-col"><h4>Resources</h4><ul>
+      <li><a href="${LINKS.playground}">Interactive Playground</a></li>
+      <li><a href="${LINKS.agents}">For AI Agents</a></li>
       <li><a href="${LINKS.blog}">Engineering Blog</a></li>
       <li><a href="${LINKS.tenanted}" rel="noopener">tenanted.dev</a></li>
       <li><a href="${LINKS.demo}" rel="noopener">Live demo</a></li>
@@ -1251,8 +1256,9 @@ ${css}
     <span class="ver">Blog</span>
     <nav class="toplinks" aria-label="Primary">
       <a href="/#quick-start">Docs</a>
+      <a href="${LINKS.playground}">Playground</a>
+      <a href="${LINKS.agents}">AI Agents</a>
       <a href="/#use-cases-and-physics">Benchmarks</a>
-      <a href="${LINKS.demo}" rel="noopener">Live Demo</a>
       <a href="${LINKS.github}" rel="noopener">GitHub</a>
     </nav>
     <div class="topbar-actions">
@@ -1289,11 +1295,272 @@ mkdirSync(join(here, 'blog', 'why-litebucket'), { recursive: true });
 out('blog/why-litebucket/index.html', blogHtml);
 out('blog/index.html', '<!doctype html><meta http-equiv="refresh" content="0;url=/blog/why-litebucket/"><link rel="canonical" href="/blog/why-litebucket/">');
 
+// ---------- Dedicated AI Agents landing page (/agents/) ----------
+const agentsHtml = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+${THEME_BOOT}
+<title>LiteBucket for AI Agents — Give every agent its own fork of reality</title>
+<meta name="description" content="Branch entire SQLite databases in 1 S3 PUT (~50 ms, 0 bytes copied). Give every AI agent isolated speculative state, row-level diffs, 3-way SQL merges, PITR time travel, and auto-expiring TTL sandboxes.">
+<link rel="canonical" href="${SITE}/agents/">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Give every AI agent its own fork of reality — LiteBucket">
+<meta property="og:description" content="1-PUT Copy-on-Write SQLite branches, row-level diff, 3-way SQL merge, and TTL garbage collection directly on S3 and Cloudflare R2.">
+<meta property="og:image" content="${SITE}/og-image.png">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Instrument+Serif:ital@1&family=JetBrains+Mono:wght@400;500;600&display=swap">
+<style>
+${css}
+.wordmark .logo { stroke: none; }
+.ag-hero { padding: 84px 0 48px; }
+.ag-hero h1 { font-size: clamp(38px, 5.4vw, 66px); line-height: 1.04; letter-spacing: -0.045em; font-weight: 700; margin: 22px 0 0; max-width: 18ch; text-wrap: balance; }
+.ag-hero h1 em { font-family: var(--serif); font-style: italic; font-weight: 400; color: var(--accent-ink); }
+.ag-sub { font-size: clamp(17px, 1.6vw, 19.5px); color: var(--ink-2); max-width: 60ch; margin: 22px 0 0; line-height: 1.62; }
+.ag-steps { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin: 44px 0 56px; }
+.ag-step { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 20px; box-shadow: var(--shadow); }
+.ag-step-num { font: 600 11.5px/1 var(--mono); color: var(--accent-ink); text-transform: uppercase; letter-spacing: .05em; }
+.ag-step h3 { margin: 10px 0 8px; font-size: 17px; letter-spacing: -0.02em; }
+.ag-step p { margin: 0; font-size: 14px; color: var(--ink-2); line-height: 1.55; }
+.ag-section { padding: 36px 0 64px; border-top: 1px solid var(--line); }
+.ag-section h2 { font-size: clamp(26px, 3vw, 36px); letter-spacing: -0.03em; margin: 0 0 10px; }
+.ag-section h2 em { font-family: var(--serif); font-style: italic; font-weight: 400; color: var(--accent-ink); }
+.ag-lede { color: var(--ink-2); max-width: 64ch; margin: 0 0 28px; font-size: 16px; }
+.ag-cta-card { background: var(--surface); border: 1px solid var(--accent-line); border-radius: 16px; padding: 32px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 20px; margin-top: 40px; }
+.ag-cta-card h3 { margin: 0 0 6px; font-size: 22px; letter-spacing: -0.02em; }
+.ag-cta-card p { margin: 0; color: var(--ink-2); max-width: 52ch; font-size: 15px; }
+@media (max-width: 960px) { .ag-steps { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 620px) { .ag-steps { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="wordmark" href="/" aria-label="litebucket.dev home">${LOGO}<span>litebucket<span class="tld">.dev</span></span></a>
+    <span class="ver">AI Agents</span>
+    <nav class="toplinks" aria-label="Primary">
+      <a href="/#quick-start">Docs</a>
+      <a href="${LINKS.playground}">Playground</a>
+      <a href="${LINKS.blog}">Blog</a>
+      <a href="${LINKS.github}" rel="noopener">GitHub</a>
+    </nav>
+    <div class="topbar-actions">
+      <a class="icon-btn" href="${LINKS.github}" rel="noopener" aria-label="GitHub repository">${ICON.github}</a>
+      <button class="icon-btn" type="button" data-theme-toggle aria-label="Toggle dark mode"><span class="i-sun">${ICON.sun}</span><span class="i-moon">${ICON.moon}</span></button>
+    </div>
+  </div>
+</header>
+<main id="content" class="wrap">
+  <section class="ag-hero">
+    <a class="eyebrow" href="${LINKS.playground}"><span class="dot"></span>Branchable Application-State Infrastructure on Raw S3 &amp; R2</a>
+    <h1>Give every AI agent its own <em>fork of reality</em>.</h1>
+    <p class="ag-sub">Branch entire SQLite databases instantly in 1 S3 PUT (~50 ms, 0 bytes copied). Let parallel agents experiment, checkpoint, inspect row-level diffs, and 3-way merge back to production without copying data or running a database server.</p>
+    <div class="cta">
+      <a class="btn primary" href="${LINKS.playground}">Try the Interactive Playground ${ICON.arrow}</a>
+      <a class="btn" href="${LINKS.blog}">Read the Architecture Deep Dive</a>
+      <a class="btn ghost" href="/#quick-start">Full Docs</a>
+    </div>
+  </section>
+
+  <section class="ag-steps" aria-label="Agent workflow">
+    <div class="ag-step">
+      <div class="ag-step-num">01 · Instant 1-PUT Fork</div>
+      <h3>Zero-Copy Sandboxes</h3>
+      <p>Fork a 10 GB database per tool call or sub-agent in ~50 ms with <code>--ttl 1h</code>. Untouched chunks stay shared on S3/R2 — 0 bytes duplicated.</p>
+    </div>
+    <div class="ag-step">
+      <div class="ag-step-num">02 · Speculative Execution</div>
+      <h3>Safe Hallucination Rollback</h3>
+      <p>Run real SQL, migrations, or multi-step workflows inside the branch. If the agent hallucinates or fails tests, shred the branch — production never saw a byte.</p>
+    </div>
+    <div class="ag-step">
+      <div class="ag-step-num">03 · Row-Level Diff</div>
+      <h3>Human-in-the-Loop Review</h3>
+      <p>Call <code>diff --rows</code> to inspect exact <code>+ inserted</code>, <code>~ modified</code>, and <code>- deleted</code> rows before approving an agent’s changes — with 0 full DB downloads.</p>
+    </div>
+    <div class="ag-step">
+      <div class="ag-step-num">04 · Promote or 3-Way Merge</div>
+      <h3>Parallel Swarm Fan-In</h3>
+      <p>Use 0-download CAS <code>promote</code> for fast-forward state, or ACID logical SQL 3-way <code>merge</code> (using immutable <code>base@fork_txid</code>) when parallel agents edit concurrently.</p>
+    </div>
+  </section>
+
+  <section class="ag-section">
+    <h2>Drop straight into <em>Python, Node 24, or CLI</em>.</h2>
+    <p class="ag-lede">Zero external database server. Zero per-branch vendor tax. Works identically in LangGraph, OpenAI Agents SDK, CrewAI, Drizzle, or any worker container with an S3/R2 bucket.</p>
+    ${tabs([
+      {
+        label: 'Python 3 (AgentCheckpointStore)',
+        lang: 'python',
+        file: 'agent_swarm.py',
+        code: `import litebucket
+from litebucket.adapters import AgentCheckpointStore
+
+store = AgentCheckpointStore("agents/workspace", default_ttl_seconds=3600)
+
+# Fork two parallel agent realities in 1 S3 PUT each (0 bytes copied)
+cp_a = store.save_checkpoint("agent-a")
+cp_b = store.save_checkpoint("agent-b")
+
+with store.open_branch(cp_a["prefix"]) as conn_a:
+    conn_a.execute("UPDATE tasks SET status = 'done' WHERE id = 1")
+    conn_a.commit()
+
+with store.open_branch(cp_b["prefix"]) as conn_b:
+    conn_b.execute("UPDATE tasks SET status = 'review' WHERE id = 2")
+    conn_b.execute("INSERT INTO tasks VALUES (4, 'Audit R2', 'open')")
+    conn_b.commit()
+
+# Inspect exact row-level deltas before merging
+print(store.diff(cp_b["prefix"], include_rows=True)["row_diffs"])
+
+# Fast-forward promote Agent A, then ACID 3-way SQL merge Agent B!
+store.merge(cp_a["prefix"], shred_after=True)            # mode: "fast_forward"
+rep = store.merge(cp_b["prefix"], on_conflict="fail", shred_after=True)  # mode: "three_way"
+assert rep["applied"] and not rep["conflicts"]`,
+      },
+      {
+        label: 'Node.js 24 (AgentStateBrancher)',
+        lang: 'javascript',
+        file: 'swarm.mjs',
+        code: `import { AgentStateBrancher } from 'litebucket/adapters';
+
+const swarm = new AgentStateBrancher('agents/workspace', { defaultTtlSeconds: 3600 });
+
+// Instant 1-PUT CoW branches for parallel sub-agents
+const { prefix: branchA } = swarm.fork('agent-a');
+const { prefix: branchB } = swarm.fork('agent-b');
+
+const dbA = swarm.openBranch(branchA);
+dbA.exec("UPDATE tasks SET status = 'done' WHERE id = 1");
+dbA.close();
+
+const dbB = swarm.openBranch(branchB);
+dbB.exec("UPDATE tasks SET status = 'review' WHERE id = 2");
+dbB.close();
+
+// Row-level diff + fail-closed 3-way SQL merge
+const diff = swarm.diff(branchB, { includeRows: true });
+swarm.merge(branchA, { shredAfter: true }); // fast-forward CAS
+const merged = swarm.merge(branchB, { onConflict: 'fail', shredAfter: true });
+console.log(merged.mode, merged.rows_updated, diff.row_diffs);`,
+      },
+      {
+        label: 'CLI & Local Playground',
+        lang: 'bash',
+        file: 'Shell',
+        code: `# Fork two parallel agent sandboxes with automatic 1h TTL expiration
+litebucket branch --from agents/main --to agents/worker-a --ttl 1h
+litebucket branch --from agents/main --to agents/worker-b --ttl 1h
+
+# Inspect exact row-level changes without downloading the database
+litebucket diff --from agents/main --to agents/worker-b --rows
+
+# Merge both back into main (fast-forward CAS first, then 3-way SQL merge)
+litebucket merge --from agents/worker-a --to agents/main
+litebucket merge --from agents/worker-b --to agents/main --on-conflict fail
+
+# Reap any abandoned sandboxes whose TTL expired
+litebucket gc-branches --prefix agents/main
+
+# Or explore visually on your own machine with zero bucket creds:
+litebucket playground --memory`,
+      },
+    ])}
+
+    <div class="ag-cta-card">
+      <div>
+        <h3>See it happen live in your browser</h3>
+        <p>Fork parallel branches, run real SQLite queries, scrub historical <code>txid</code>s, trigger a 3-way merge conflict, and watch every S3 request in real time.</p>
+      </div>
+      <a class="btn primary" href="${LINKS.playground}">Open Interactive Playground ${ICON.arrow}</a>
+    </div>
+  </section>
+</main>
+<script>
+${js}
+</script>
+</body>
+</html>
+`;
+
+mkdirSync(join(here, 'agents'), { recursive: true });
+out('agents/index.html', agentsHtml);
+
+// ---------- Interactive Playground (/playground/) ----------
+const playgroundCss = readFileSync(join(here, 'src', 'playground.css'), 'utf8');
+const playgroundJs = readFileSync(join(here, 'src', 'playground.js'), 'utf8');
+const playgroundHtml = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+${THEME_BOOT}
+<title>Interactive Database Time Machine &amp; Branching Playground — litebucket.dev</title>
+<meta name="description" content="Try LiteBucket right in your browser: run real SQLite queries, fork 1-PUT CoW branches, scrub historical txids, inspect row-level diffs, resolve 3-way SQL merges, and watch S3/R2 wire telemetry live.">
+<link rel="canonical" href="${SITE}/playground/">
+<meta property="og:type" content="website">
+<meta property="og:title" content="LiteBucket Interactive Time Machine &amp; Branching Playground">
+<meta property="og:image" content="${SITE}/og-image.png">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Instrument+Serif:ital@1&family=JetBrains+Mono:wght@400;500;600&display=swap">
+<style>
+${css}
+${playgroundCss}
+.wordmark .logo { stroke: none; }
+</style>
+<!-- LITEBUCKET_LIVE_BOOTSTRAP -->
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="wordmark" href="/" aria-label="litebucket.dev home">${LOGO}<span>litebucket<span class="tld">.dev</span></span></a>
+    <span class="ver">Playground</span>
+    <nav class="toplinks" aria-label="Primary">
+      <a href="/#quick-start">Docs</a>
+      <a href="${LINKS.agents}">AI Agents</a>
+      <a href="${LINKS.blog}">Blog</a>
+      <a href="${LINKS.github}" rel="noopener">GitHub</a>
+    </nav>
+    <div class="topbar-actions">
+      <a class="icon-btn" href="${LINKS.github}" rel="noopener" aria-label="GitHub repository">${ICON.github}</a>
+      <button class="icon-btn" type="button" data-theme-toggle aria-label="Toggle dark mode"><span class="i-sun">${ICON.sun}</span><span class="i-moon">${ICON.moon}</span></button>
+    </div>
+  </div>
+</header>
+<main id="content" class="pg-shell">
+  <div id="pg-app"><div class="pg-empty">Booting SQLite WASM &amp; LiteBucket Playground…</div></div>
+</main>
+<script src="./sql-wasm.js"></script>
+<script>
+${js}
+</script>
+<script>
+${playgroundJs}
+</script>
+</body>
+</html>
+`;
+
+mkdirSync(join(here, 'playground'), { recursive: true });
+out('playground/index.html', playgroundHtml);
+mkdirSync(join(here, '..', 'crates', 'litebucket', 'assets'), { recursive: true });
+out('../crates/litebucket/assets/playground.html', playgroundHtml);
+cpSync(join(here, 'node_modules', 'sql.js', 'dist', 'sql-wasm.js'), join(here, 'playground', 'sql-wasm.js'));
+cpSync(join(here, 'node_modules', 'sql.js', 'dist', 'sql-wasm.wasm'), join(here, 'playground', 'sql-wasm.wasm'));
+
 const dist = join(here, 'dist');
 mkdirSync(dist, { recursive: true });
 for (const file of ['index.html', 'favicon.svg', 'og-image.png', 'og-image.svg', '_headers', 'llms.txt', 'llms-full.txt']) {
   cpSync(join(here, file), join(dist, file));
 }
 cpSync(join(here, 'blog'), join(dist, 'blog'), { recursive: true });
+cpSync(join(here, 'agents'), join(dist, 'agents'), { recursive: true });
+cpSync(join(here, 'playground'), join(dist, 'playground'), { recursive: true });
 
-console.log(`Built index.html (${(Buffer.byteLength(html) / 1024).toFixed(1)} KiB, ${SECTIONS.length} sections, ${searchIndex.length} search entries) + blog/why-litebucket/index.html (${(Buffer.byteLength(blogHtml) / 1024).toFixed(1)} KiB) + assets -> dist/`);
+console.log(`Built index.html (${(Buffer.byteLength(html) / 1024).toFixed(1)} KiB, ${SECTIONS.length} sections, ${searchIndex.length} search entries) + blog + agents + playground (${(Buffer.byteLength(playgroundHtml) / 1024).toFixed(1)} KiB) -> dist/`);

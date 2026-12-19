@@ -151,6 +151,28 @@ def _configure_abi(lib: ctypes.CDLL) -> None:
     lib.litebucket_diff_prefixes.argtypes = [c_char_p, c_char_p, c_int, ctypes.c_void_p, c_size_t]
     lib.litebucket_diff_prefixes.restype = c_ssize_t
 
+    lib.litebucket_diff_prefixes_rows.argtypes = [
+        c_char_p,
+        c_char_p,
+        c_int,
+        c_int,
+        c_size_t,
+        ctypes.c_void_p,
+        c_size_t,
+    ]
+    lib.litebucket_diff_prefixes_rows.restype = c_ssize_t
+
+    lib.litebucket_merge_branch.argtypes = [
+        c_char_p,
+        c_char_p,
+        c_int64,
+        c_char_p,
+        c_int,
+        ctypes.c_void_p,
+        c_size_t,
+    ]
+    lib.litebucket_merge_branch.restype = c_ssize_t
+
     lib.litebucket_promote_branch.argtypes = [
         c_char_p,
         c_char_p,
@@ -432,13 +454,17 @@ def diff_prefixes(
     branch_prefix: str,
     *,
     include_tables: bool = False,
+    include_rows: bool = False,
+    max_rows_per_table: int = 200,
 ) -> dict[str, Any]:
-    """Compare a base prefix and branch prefix directly in S3/R2 (chunk delta + optional table diff)."""
+    """Compare a base prefix and branch prefix directly in S3/R2 (chunk delta + optional table/row diff)."""
     raw = _read_c_buf(
-        lambda ptr, cap: _lib().litebucket_diff_prefixes(
+        lambda ptr, cap: _lib().litebucket_diff_prefixes_rows(
             base_prefix.encode("utf-8"),
             branch_prefix.encode("utf-8"),
             1 if include_tables else 0,
+            1 if include_rows else 0,
+            max(1, int(max_rows_per_table)),
             ptr,
             cap,
         )
@@ -446,6 +472,33 @@ def diff_prefixes(
     data = json.loads(raw)
     if data.get("ok") is False:
         raise RuntimeError(data.get("error") or "LiteBucket diff_prefixes failed")
+    return data
+
+
+def merge_branch(
+    branch_prefix: str,
+    target_prefix: str,
+    *,
+    base_txid: int | None = None,
+    on_conflict: str = "fail",
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Logical SQL 3-way merge of a diverged branch back onto a target prefix."""
+    base = -1 if base_txid is None else int(base_txid)
+    raw = _read_c_buf(
+        lambda ptr, cap: _lib().litebucket_merge_branch(
+            branch_prefix.encode("utf-8"),
+            target_prefix.encode("utf-8"),
+            base,
+            on_conflict.encode("utf-8"),
+            1 if dry_run else 0,
+            ptr,
+            cap,
+        )
+    )
+    data = json.loads(raw)
+    if data.get("ok") is False:
+        raise RuntimeError(data.get("error") or "LiteBucket merge_branch failed")
     return data
 
 
@@ -565,11 +618,16 @@ __all__ = [
     "catch_up_prefix",
     "catch_up_to_txid",
     "database_uri",
+    "diff_prefixes",
     "doctor",
     "effective_txid",
     "flush_staged",
+    "gc_branches",
     "invalidate_cached_owner",
     "last_error",
+    "merge_branch",
+    "promote_branch",
+    "set_branch_ttl",
     "library_path",
     "load",
     "notify_remote_commit",
