@@ -1,0 +1,460 @@
+"""LiteBucket for Python: Durable SQLite directly on S3 & Cloudflare R2.
+
+Zero runtime dependencies (uses Python's built-in ``sqlite3`` + ``ctypes`` over ``liblitebucket``).
+"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import platform
+import sqlite3
+import sys
+from pathlib import Path
+from typing import Any, Mapping
+from urllib.parse import parse_qsl, urlencode
+
+VFS_NAME = "litebucket"
+
+_LIB: ctypes.CDLL | None = None
+_LOADED_PATH: str | None = None
+_EXTENSION_REGISTERED = False
+
+_DEFAULT_SEARCH_PATHS = (
+    "/usr/local/lib/liblitebucket.so",
+    "/usr/local/lib/liblitebucket.dylib",
+    "/usr/lib/liblitebucket.so",
+)
+
+_KEY_MAP = {
+    "sync": "sync",
+    "ram_cache_mb": "ram_cache_mb",
+    "disk_cache_mb": "disk_cache_mb",
+    "warmup": "warmup",
+    "hotlist": "hotlist",
+    "pin_txid": "pin_txid",
+    "tenant_key_id": "tenant_key_id",
+    "bucket": "bucket",
+    "write_lease": "write_lease",
+    "poll_interval_ms": "poll_interval_ms",
+    "batch_interval_ms": "batch_interval_ms",
+    "batch_max_dirty_pages": "batch_max_dirty_pages",
+}
+
+
+def _native_lib_filename() -> str:
+    return "liblitebucket.dylib" if sys.platform == "darwin" else "liblitebucket.so"
+
+
+def _platform_tag() -> str:
+    machine = platform.machine().lower()
+    if machine in ("x86_64", "amd64"):
+        cpu = "x86_64"
+    elif machine in ("arm64", "aarch64"):
+        cpu = "arm64" if sys.platform == "darwin" else "aarch64"
+    else:
+        cpu = machine
+    os_name = "darwin" if sys.platform == "darwin" else "linux"
+    return f"{cpu}-{os_name}"
+
+
+def library_path(explicit_path: str | os.PathLike[str] | None = None) -> str:
+    """Locate ``liblitebucket.so`` / ``liblitebucket.dylib``."""
+    pkg_dir = Path(__file__).resolve().parent
+    repo_root = pkg_dir.parent.parent.parent
+    lib_name = _native_lib_filename()
+    tag = _platform_tag()
+
+    candidates: list[Path] = []
+    if explicit_path:
+        candidates.append(Path(explicit_path))
+    if env_p := os.environ.get("LITEBUCKET_EXT_PATH"):
+        candidates.append(Path(env_p))
+    candidates.append(pkg_dir / "native" / tag / lib_name)
+    candidates.append(pkg_dir / "native" / lib_name)
+    if cargo_target := os.environ.get("CARGO_TARGET_DIR"):
+        candidates.append(Path(cargo_target) / "release" / lib_name)
+        candidates.append(Path(cargo_target) / "dist" / lib_name)
+        candidates.append(Path(cargo_target) / "debug" / lib_name)
+    candidates.append(repo_root / "target" / "release" / lib_name)
+    candidates.append(repo_root / "target" / "dist" / lib_name)
+    candidates.append(repo_root / "target" / "debug" / lib_name)
+    for sys_p in _DEFAULT_SEARCH_PATHS:
+        candidates.append(Path(sys_p))
+
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand.resolve())
+
+    raise FileNotFoundError(
+        f"Could not locate {lib_name} for {tag}. Build with `cargo build --release -p litebucket-ext` "
+        "or set LITEBUCKET_EXT_PATH."
+    )
+
+
+def _configure_abi(lib: ctypes.CDLL) -> None:
+    c_char_p = ctypes.c_char_p
+    c_int = ctypes.c_int
+    c_int64 = ctypes.c_int64
+    c_uint64 = ctypes.c_uint64
+    c_size_t = ctypes.c_size_t
+    c_ssize_t = ctypes.c_ssize_t
+
+    lib.litebucket_effective_txid.argtypes = [c_char_p]
+    lib.litebucket_effective_txid.restype = c_int64
+
+    lib.litebucket_catch_up_to_txid.argtypes = [c_char_p, c_uint64, c_uint64]
+    lib.litebucket_catch_up_to_txid.restype = c_int64
+
+    lib.litebucket_catch_up_prefix.argtypes = [c_char_p]
+    lib.litebucket_catch_up_prefix.restype = c_int64
+
+    lib.litebucket_flush_staged.argtypes = [c_char_p]
+    lib.litebucket_flush_staged.restype = c_int64
+
+    lib.litebucket_write_owner_addr.argtypes = [c_char_p, ctypes.c_void_p, c_size_t]
+    lib.litebucket_write_owner_addr.restype = c_ssize_t
+
+    lib.litebucket_write_owner_addr_or_probe.argtypes = [c_char_p, ctypes.c_void_p, c_size_t]
+    lib.litebucket_write_owner_addr_or_probe.restype = c_ssize_t
+
+    lib.litebucket_invalidate_cached_owner.argtypes = [c_char_p]
+    lib.litebucket_invalidate_cached_owner.restype = None
+
+    lib.litebucket_notify_remote_commit.argtypes = [c_char_p, c_uint64]
+    lib.litebucket_notify_remote_commit.restype = c_int
+
+    lib.litebucket_prefix_exists.argtypes = [c_char_p]
+    lib.litebucket_prefix_exists.restype = c_int
+
+    lib.litebucket_shred_prefix.argtypes = [c_char_p]
+    lib.litebucket_shred_prefix.restype = c_ssize_t
+
+    lib.litebucket_branch.argtypes = [c_char_p, c_char_p, c_int, c_int, ctypes.c_void_p, c_size_t]
+    lib.litebucket_branch.restype = c_ssize_t
+
+    lib.litebucket_prometheus_metrics.argtypes = [ctypes.c_void_p, c_size_t]
+    lib.litebucket_prometheus_metrics.restype = c_ssize_t
+
+    lib.litebucket_doctor.argtypes = [ctypes.c_void_p, c_size_t]
+    lib.litebucket_doctor.restype = c_ssize_t
+
+    lib.litebucket_last_error.argtypes = [ctypes.c_void_p, c_size_t]
+    lib.litebucket_last_error.restype = c_ssize_t
+
+    lib.litebucket_replicate_start.argtypes = [c_char_p, ctypes.c_void_p, c_size_t]
+    lib.litebucket_replicate_start.restype = c_int64
+
+    lib.litebucket_replicate_status.argtypes = [c_int64, ctypes.c_void_p, c_size_t]
+    lib.litebucket_replicate_status.restype = c_ssize_t
+
+    lib.litebucket_replicate_stop.argtypes = [c_int64, ctypes.c_void_p, c_size_t]
+    lib.litebucket_replicate_stop.restype = c_ssize_t
+
+
+def load(explicit_path: str | os.PathLike[str] | None = None) -> str:
+    """Load ``liblitebucket`` into both ``ctypes`` and Python's ``sqlite3`` permanently."""
+    global _LIB, _LOADED_PATH, _EXTENSION_REGISTERED
+    resolved = library_path(explicit_path)
+
+    if _LIB is None or _LOADED_PATH != resolved:
+        lib = ctypes.CDLL(resolved)
+        _configure_abi(lib)
+        _LIB = lib
+        _LOADED_PATH = resolved
+
+    if not _EXTENSION_REGISTERED:
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.enable_load_extension(True)
+            conn.load_extension(resolved)
+            _EXTENSION_REGISTERED = True
+        finally:
+            conn.close()
+
+    return resolved
+
+
+def _lib() -> ctypes.CDLL:
+    if _LIB is None:
+        load()
+    assert _LIB is not None
+    return _LIB
+
+
+def _c_opt_str(val: str | None) -> bytes | None:
+    if val is None or val == "":
+        return None
+    return val.encode("utf-8")
+
+
+def _read_c_buf(call_fn: Any, initial_cap: int = 4096) -> str:
+    cap = initial_cap
+    while True:
+        buf = ctypes.create_string_buffer(cap)
+        n = int(call_fn(ctypes.byref(buf), cap))
+        if n >= 0:
+            return buf.raw[:n].decode("utf-8")
+        needed = -n
+        if needed <= cap or needed > 64 * 1024 * 1024:
+            raise RuntimeError(last_error() or "litebucket native call failed")
+        cap = needed
+
+
+def _sanitize_prefix(prefix: str) -> str:
+    cleaned = str(prefix or "").strip().strip("/")
+    if not cleaned:
+        raise ValueError("LiteBucket prefix must be non-empty")
+    for ch in ("\0", "\\", "#", ";", "?", "&", "%"):
+        if ch in cleaned:
+            raise ValueError(f"Invalid character {ch!r} in LiteBucket prefix")
+    if any(seg in ("", ".", "..") for seg in cleaned.split("/")):
+        raise ValueError(f"Invalid path traversal segment in LiteBucket prefix: {prefix!r}")
+    return cleaned
+
+
+def database_uri(
+    prefix: str,
+    *,
+    read_only: bool = False,
+    **options: Any,
+) -> str:
+    """Build a SQLite URI (`file:<prefix>?vfs=litebucket&...`) for ``sqlite3.connect(..., uri=True)``."""
+    clean = _sanitize_prefix(prefix)
+    params: list[tuple[str, str]] = [("vfs", VFS_NAME)]
+    if read_only:
+        params.append(("mode", "ro"))
+    for k, raw in options.items():
+        if raw is None:
+            continue
+        mapped = _KEY_MAP.get(k, k)
+        if isinstance(raw, bool):
+            params.append((mapped, "1" if raw else "0"))
+        else:
+            params.append((mapped, str(raw)))
+    return f"file:{clean}?{urlencode(params)}"
+
+
+def parse_database_url(url: str | None) -> str | None:
+    """Convert ``litebucket://<prefix>[?k=v]`` to a SQLite URI, or return ``None`` if not LiteBucket."""
+    if not url:
+        return None
+    trimmed = url.strip()
+    if not trimmed.startswith("litebucket://"):
+        return None
+    rest = trimmed[len("litebucket://") :]
+    if "?" in rest:
+        raw_prefix, raw_query = rest.split("?", 1)
+        raw_query = raw_query.split("#", 1)[0]
+    else:
+        raw_prefix, raw_query = rest, ""
+    clean = _sanitize_prefix(raw_prefix)
+    params: list[tuple[str, str]] = [("vfs", VFS_NAME)]
+    if raw_query:
+        for k, v in parse_qsl(raw_query, keep_blank_values=True):
+            if k != "vfs":
+                params.append((k, v))
+    return f"file:{clean}?{urlencode(params)}"
+
+
+def open_database(
+    prefix_or_url: str,
+    *,
+    read_only: bool = False,
+    check_same_thread: bool = False,
+    **options: Any,
+) -> sqlite3.Connection:
+    """Open a LiteBucket Cloud VFS database directly with Python's built-in ``sqlite3``."""
+    load()
+    if str(prefix_or_url).strip().startswith("litebucket://"):
+        uri = parse_database_url(prefix_or_url)
+        assert uri is not None
+    else:
+        uri = database_uri(prefix_or_url, read_only=read_only, **options)
+    return sqlite3.connect(uri, uri=True, check_same_thread=check_same_thread)
+
+
+def effective_txid(prefix: str | None = None) -> int:
+    val = int(_lib().litebucket_effective_txid(_c_opt_str(prefix)))
+    return max(val, 0)
+
+
+def catch_up_to_txid(prefix: str | None, min_txid: int, max_wait_ms: int = 1000) -> int:
+    if min_txid < 0:
+        raise ValueError("min_txid must be >= 0")
+    res = int(
+        _lib().litebucket_catch_up_to_txid(
+            _c_opt_str(prefix), int(min_txid), int(max(0, min(max_wait_ms, 2000)))
+        )
+    )
+    if res < 0:
+        raise RuntimeError(last_error() or "catch_up_to_txid failed")
+    return res
+
+
+def catch_up_prefix(prefix: str | None = None) -> int:
+    res = int(_lib().litebucket_catch_up_prefix(_c_opt_str(prefix)))
+    if res < 0:
+        raise RuntimeError(last_error() or "catch_up_prefix failed")
+    return res
+
+
+def flush_staged(prefix: str | None = None) -> int:
+    res = int(_lib().litebucket_flush_staged(_c_opt_str(prefix)))
+    if res < 0:
+        raise RuntimeError(last_error() or "flush_staged failed")
+    return res
+
+
+def write_owner_addr(prefix: str | None = None) -> str | None:
+    s = _read_c_buf(lambda ptr, cap: _lib().litebucket_write_owner_addr(_c_opt_str(prefix), ptr, cap))
+    return s or None
+
+
+def write_owner_addr_or_probe(prefix: str) -> str | None:
+    if not prefix:
+        return None
+    s = _read_c_buf(
+        lambda ptr, cap: _lib().litebucket_write_owner_addr_or_probe(prefix.encode("utf-8"), ptr, cap)
+    )
+    return s or None
+
+
+def invalidate_cached_owner(prefix: str) -> None:
+    if prefix:
+        _lib().litebucket_invalidate_cached_owner(prefix.encode("utf-8"))
+
+
+def notify_remote_commit(prefix: str, min_txid: int) -> bool:
+    rc = int(_lib().litebucket_notify_remote_commit(prefix.encode("utf-8"), int(min_txid)))
+    if rc < 0:
+        raise ValueError("invalid arguments to notify_remote_commit")
+    return rc == 1
+
+
+def prefix_exists(prefix: str) -> bool:
+    rc = int(_lib().litebucket_prefix_exists(prefix.encode("utf-8")))
+    if rc < 0:
+        raise RuntimeError(last_error() or "prefix_exists failed")
+    return rc == 1
+
+
+def shred_prefix(prefix: str) -> dict[str, int]:
+    n = int(_lib().litebucket_shred_prefix(prefix.encode("utf-8")))
+    if n < 0:
+        raise RuntimeError(last_error() or "shred_prefix failed")
+    return {"deleted_objects": n}
+
+
+def branch(
+    from_prefix: str,
+    to_prefix: str,
+    *,
+    copy: bool = False,
+    force: bool = False,
+) -> dict[str, Any]:
+    raw = _read_c_buf(
+        lambda ptr, cap: _lib().litebucket_branch(
+            from_prefix.encode("utf-8"),
+            to_prefix.encode("utf-8"),
+            1 if copy else 0,
+            1 if force else 0,
+            ptr,
+            cap,
+        )
+    )
+    data = json.loads(raw)
+    if data.get("ok") is False:
+        raise RuntimeError(data.get("error") or "LiteBucket branch failed")
+    return data
+
+
+def prometheus_metrics() -> str:
+    return _read_c_buf(lambda ptr, cap: _lib().litebucket_prometheus_metrics(ptr, cap))
+
+
+def doctor() -> dict[str, Any]:
+    raw = _read_c_buf(lambda ptr, cap: _lib().litebucket_doctor(ptr, cap))
+    return json.loads(raw)
+
+
+def last_error() -> str | None:
+    s = _read_c_buf(lambda ptr, cap: _lib().litebucket_last_error(ptr, cap))
+    return s or None
+
+
+class ReplicatorHandle:
+    """In-process Gear 1 WAL replicator handle (supports `with start_replicator(...) as rep:`)."""
+
+    def __init__(self, handle_id: int) -> None:
+        self.handle_id = handle_id
+        self._stopped = False
+
+    def status(self) -> dict[str, Any] | None:
+        probe = ctypes.create_string_buffer(1)
+        rc = int(_lib().litebucket_replicate_status(self.handle_id, ctypes.byref(probe), 0))
+        if rc == -1:
+            return None
+        raw = _read_c_buf(lambda ptr, cap: _lib().litebucket_replicate_status(self.handle_id, ptr, cap))
+        return json.loads(raw)
+
+    def stop(self) -> dict[str, Any] | None:
+        if self._stopped:
+            return None
+        self._stopped = True
+        buf = ctypes.create_string_buffer(4096)
+        n = int(_lib().litebucket_replicate_stop(self.handle_id, ctypes.byref(buf), 4096))
+        if n == -1:
+            return None
+        if n >= 0:
+            return json.loads(buf.raw[:n].decode("utf-8"))
+        needed = -n
+        big = ctypes.create_string_buffer(needed)
+        n2 = int(_lib().litebucket_replicate_stop(self.handle_id, ctypes.byref(big), needed))
+        if n2 < 0:
+            raise RuntimeError("replicate_stop failed")
+        return json.loads(big.raw[:n2].decode("utf-8"))
+
+    def __enter__(self) -> "ReplicatorHandle":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.stop()
+
+
+def start_replicator(config: Mapping[str, Any]) -> ReplicatorHandle:
+    """Start an in-process Gear 1 WAL replicator pool (zero sidecar process)."""
+    cfg_json = json.dumps(dict(config)).encode("utf-8")
+    err_buf = ctypes.create_string_buffer(4096)
+    hid = int(_lib().litebucket_replicate_start(cfg_json, ctypes.byref(err_buf), 4096))
+    if hid <= 0:
+        msg = err_buf.value.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(msg or "failed to start LiteBucket WAL replicator")
+    return ReplicatorHandle(hid)
+
+
+__all__ = [
+    "VFS_NAME",
+    "ReplicatorHandle",
+    "branch",
+    "catch_up_prefix",
+    "catch_up_to_txid",
+    "database_uri",
+    "doctor",
+    "effective_txid",
+    "flush_staged",
+    "invalidate_cached_owner",
+    "last_error",
+    "library_path",
+    "load",
+    "notify_remote_commit",
+    "open_database",
+    "parse_database_url",
+    "prefix_exists",
+    "prometheus_metrics",
+    "shred_prefix",
+    "start_replicator",
+    "write_owner_addr",
+    "write_owner_addr_or_probe",
+]

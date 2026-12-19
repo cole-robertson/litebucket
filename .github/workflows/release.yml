@@ -1,4 +1,4 @@
-name: Release (Crates, RubyGems & Prebuilt CLI)
+name: Release (Crates, RubyGems, npm, PyPI & Prebuilt CLI)
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Optional existing GitHub Release tag (e.g. v0.2.10) to attach prebuilt CLI tarballs & gems to"
+        description: "Optional existing GitHub Release tag (e.g. v0.2.10) to attach prebuilt CLI tarballs, gems, npm tarballs & Python wheels to"
         required: false
         default: ""
       publish_crates:
@@ -24,7 +24,7 @@ env:
 
 jobs:
   build-artifacts:
-    name: Build CLI & Native Gem (${{ matrix.platform }})
+    name: Build CLI, Native Gem, npm & Python Wheel (${{ matrix.platform }})
     strategy:
       fail-fast: false
       matrix:
@@ -33,18 +33,38 @@ jobs:
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             lib_name: liblitebucket.so
+            node_lib_name: liblitebucket_node.so
+            npm_pkg_suffix: linux-x64-gnu
+            npm_os: linux
+            npm_cpu: x64
+            wheel_tag: manylinux_2_17_x86_64
           - platform: aarch64-linux
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             lib_name: liblitebucket.so
+            node_lib_name: liblitebucket_node.so
+            npm_pkg_suffix: linux-arm64-gnu
+            npm_os: linux
+            npm_cpu: arm64
+            wheel_tag: manylinux_2_17_aarch64
           - platform: arm64-darwin
             os: macos-15
             target: aarch64-apple-darwin
             lib_name: liblitebucket.dylib
+            node_lib_name: liblitebucket_node.dylib
+            npm_pkg_suffix: darwin-arm64
+            npm_os: darwin
+            npm_cpu: arm64
+            wheel_tag: macosx_11_0_arm64
           - platform: x86_64-darwin
             os: macos-15-intel
             target: x86_64-apple-darwin
             lib_name: liblitebucket.dylib
+            node_lib_name: liblitebucket_node.dylib
+            npm_pkg_suffix: darwin-x64
+            npm_os: darwin
+            npm_cpu: x64
+            wheel_tag: macosx_11_0_x86_64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -52,35 +72,131 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - name: Build lean stripped LTO CLI & liblitebucket
-        run: cargo build --profile dist -p litebucket -p litebucket-ext --target ${{ matrix.target }}
+      - name: Build lean stripped LTO CLI, liblitebucket & litebucket-node
+        run: cargo build --profile dist -p litebucket -p litebucket-ext -p litebucket-node --target ${{ matrix.target }}
       - uses: ruby/setup-ruby@v1
         with:
           ruby-version: "3.4"
-      - name: Package CLI tarball, SHA-256 & platform Ruby gem (${{ matrix.platform }})
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Package CLI tarball, Ruby gem, npm platform pkg & Python wheel (${{ matrix.platform }})
+        env:
+          LB_PLATFORM: ${{ matrix.platform }}
+          LB_TARGET: ${{ matrix.target }}
+          LB_LIB_NAME: ${{ matrix.lib_name }}
+          LB_NODE_LIB_NAME: ${{ matrix.node_lib_name }}
+          LB_NPM_SUFFIX: ${{ matrix.npm_pkg_suffix }}
+          LB_NPM_OS: ${{ matrix.npm_os }}
+          LB_NPM_CPU: ${{ matrix.npm_cpu }}
+          LB_WHEEL_TAG: ${{ matrix.wheel_tag }}
         run: |
           mkdir -p dist-out/pkg
-          cp "target/${{ matrix.target }}/dist/litebucket" dist-out/pkg/litebucket
-          cp "target/${{ matrix.target }}/dist/${{ matrix.lib_name }}" "dist-out/pkg/${{ matrix.lib_name }}"
+          cp "target/${LB_TARGET}/dist/litebucket" dist-out/pkg/litebucket
+          cp "target/${LB_TARGET}/dist/${LB_LIB_NAME}" "dist-out/pkg/${LB_LIB_NAME}"
           chmod +x dist-out/pkg/litebucket
-          tar -czf "dist-out/litebucket-${{ matrix.platform }}.tar.gz" -C dist-out/pkg litebucket "${{ matrix.lib_name }}"
+          tar -czf "dist-out/litebucket-${LB_PLATFORM}.tar.gz" -C dist-out/pkg litebucket "${LB_LIB_NAME}"
           (
             cd dist-out
             if command -v sha256sum >/dev/null 2>&1; then
-              sha256sum "litebucket-${{ matrix.platform }}.tar.gz" > "litebucket-${{ matrix.platform }}.tar.gz.sha256"
+              sha256sum "litebucket-${LB_PLATFORM}.tar.gz" > "litebucket-${LB_PLATFORM}.tar.gz.sha256"
             else
-              shasum -a 256 "litebucket-${{ matrix.platform }}.tar.gz" > "litebucket-${{ matrix.platform }}.tar.gz.sha256"
+              shasum -a 256 "litebucket-${LB_PLATFORM}.tar.gz" > "litebucket-${LB_PLATFORM}.tar.gz.sha256"
             fi
           )
           rm -rf dist-out/pkg
 
-          mkdir -p "ruby/litebucket/lib/litebucket/native/${{ matrix.platform }}"
-          cp "target/${{ matrix.target }}/dist/${{ matrix.lib_name }}" "ruby/litebucket/lib/litebucket/native/${{ matrix.platform }}/"
+          # 1. Platform Ruby gem
+          mkdir -p "ruby/litebucket/lib/litebucket/native/${LB_PLATFORM}"
+          cp "target/${LB_TARGET}/dist/${LB_LIB_NAME}" "ruby/litebucket/lib/litebucket/native/${LB_PLATFORM}/"
           (
             cd ruby/litebucket
-            LITEBUCKET_PLATFORM="${{ matrix.platform }}" gem build litebucket.gemspec
+            LITEBUCKET_PLATFORM="${LB_PLATFORM}" gem build litebucket.gemspec
             mv ./*.gem ../../dist-out/
           )
+
+          # 2. Platform npm package (@litebucket/node-<suffix>)
+          NPM_VER=$(node -p "require('./node/litebucket/package.json').version")
+          NPM_DIR="dist-out/npm-platform"
+          mkdir -p "${NPM_DIR}"
+          cp "target/${LB_TARGET}/dist/${LB_NODE_LIB_NAME}" "${NPM_DIR}/litebucket.node"
+          NPM_VER="${NPM_VER}" NPM_DIR="${NPM_DIR}" node -e '
+            const fs = require("node:fs");
+            const pkg = {
+              name: `@litebucket/node-${process.env.LB_NPM_SUFFIX}`,
+              version: process.env.NPM_VER,
+              description: `Prebuilt native LiteBucket Node.js dual-load addon (${process.env.LB_NPM_SUFFIX})`,
+              license: "MIT",
+              os: [process.env.LB_NPM_OS],
+              cpu: [process.env.LB_NPM_CPU],
+              main: "litebucket.node",
+              files: ["litebucket.node"],
+              repository: { type: "git", url: "https://github.com/cole-robertson/litebucket.git" },
+            };
+            fs.writeFileSync(`${process.env.NPM_DIR}/package.json`, JSON.stringify(pkg, null, 2) + "\n");
+          '
+          (
+            cd "${NPM_DIR}"
+            npm pack --pack-destination ..
+          )
+          rm -rf "${NPM_DIR}"
+
+          # 3. Platform Python wheel (bundling liblitebucket.so / .dylib)
+          python3 - <<'PY'
+          import base64, hashlib, os, pathlib, re, zipfile
+
+          root = pathlib.Path("python/litebucket")
+          pyproject = (root / "pyproject.toml").read_text()
+          m = re.search(r'^version\s*=\s*"([^"]+)"', pyproject, re.M)
+          assert m, "version not found in python/litebucket/pyproject.toml"
+          version = m.group(1)
+          platform_name = os.environ["LB_PLATFORM"]
+          lib_name = os.environ["LB_LIB_NAME"]
+          wheel_tag = os.environ["LB_WHEEL_TAG"]
+          native_src = pathlib.Path("target") / os.environ["LB_TARGET"] / "dist" / lib_name
+          whl_path = pathlib.Path("dist-out") / f"litebucket-{version}-py3-none-{wheel_tag}.whl"
+          dist_info = f"litebucket-{version}.dist-info"
+
+          entries = []
+          for py_file in sorted((root / "litebucket").rglob("*.py")):
+              rel = py_file.relative_to(root).as_posix()
+              entries.append((rel, py_file.read_bytes()))
+          entries.append((f"litebucket/native/{platform_name}/{lib_name}", native_src.read_bytes()))
+
+          readme = (root / "README.md").read_text()
+          metadata = (
+              f"Metadata-Version: 2.1\n"
+              f"Name: litebucket\n"
+              f"Version: {version}\n"
+              f"Summary: Durable SQLite directly on S3 and Cloudflare R2 for Python\n"
+              f"License: MIT\n"
+              f"Requires-Python: >=3.9\n"
+              f"Description-Content-Type: text/markdown\n\n"
+              f"{readme}"
+          ).encode()
+          wheel_meta = (
+              f"Wheel-Version: 1.0\n"
+              f"Generator: litebucket-release\n"
+              f"Root-Is-Purelib: false\n"
+              f"Tag: py3-none-{wheel_tag}\n"
+          ).encode()
+          entries.append((f"{dist_info}/METADATA", metadata))
+          entries.append((f"{dist_info}/WHEEL", wheel_meta))
+
+          record_lines = []
+          with zipfile.ZipFile(whl_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for arcname, data in entries:
+                  zf.writestr(arcname, data)
+                  digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
+                  record_lines.append(f"{arcname},sha256={digest},{len(data)}")
+              record_path = f"{dist_info}/RECORD"
+              record_lines.append(f"{record_path},,")
+              zf.writestr(record_path, ("\n".join(record_lines) + "\n").encode())
+          print(f"Built {whl_path} ({whl_path.stat().st_size} bytes)")
+          PY
           ls -lh dist-out/
       - uses: actions/upload-artifact@v4
         with:
@@ -88,7 +204,7 @@ jobs:
           path: dist-out/*
 
   publish-release:
-    name: Publish RubyGems & GitHub Release
+    name: Publish RubyGems, npm, PyPI & GitHub Release
     needs: build-artifacts
     runs-on: ubuntu-latest
     steps:
@@ -100,12 +216,19 @@ jobs:
       - uses: ruby/setup-ruby@v1
         with:
           ruby-version: "3.4"
-      - name: Build pure-Ruby fallback gem
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Build pure-Ruby fallback gem & root npm tarball
         run: |
           (
             cd ruby/litebucket
             gem build litebucket.gemspec
             mv ./*.gem ../../dist-all/
+          )
+          (
+            cd node/litebucket
+            npm pack --pack-destination ../../dist-all
           )
           ls -lh dist-all/
       - name: Idempotently push unpublished RubyGems to RubyGems.org
@@ -135,7 +258,32 @@ jobs:
               system("gem", "push", path, exception: true)
             end
           '
-      - name: Create or update GitHub Release with prebuilt CLI tarballs & gems
+      - name: Idempotently publish npm platform & root packages
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "NPM_TOKEN secret not set — skipping npm publish."
+            exit 0
+          fi
+          echo "//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}" > ~/.npmrc
+          for tgz in dist-all/litebucket-node-*.tgz dist-all/litebucket-*.tgz; do
+            [ -e "$tgz" ] || continue
+            echo "Publishing $tgz..."
+            npm publish "$tgz" --access public || echo "Already published or skipped: $tgz"
+          done
+      - name: Idempotently publish Python wheels to PyPI
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
+        run: |
+          if [ -z "$TWINE_PASSWORD" ]; then
+            echo "PYPI_API_TOKEN secret not set — skipping PyPI publish."
+            exit 0
+          fi
+          python3 -m pip install --quiet twine
+          python3 -m twine upload --skip-existing dist-all/*.whl
+      - name: Create or update GitHub Release with prebuilt CLI tarballs, gems, npm & Python wheels
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_INPUT: ${{ inputs.release_tag }}

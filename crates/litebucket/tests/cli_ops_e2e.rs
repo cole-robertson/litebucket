@@ -1,0 +1,677 @@
+//! End-to-end tests for the `litebucket` CLI operational commands:
+//! - `litebucket verify --deep` and `--sample-pages` (clean + bit-flip tamper detection)
+//! - `litebucket import-litestream` (real `superfly/ltx` v0.5+ snapshot + incremental frame -> Cloud VFS SQL)
+//! - `litebucket replicate --metrics-addr` (`/metrics`, `/healthz`, `/ready`, live WAL sync + `SIGTERM` RPO=0 drain)
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::body::Bytes;
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::Router;
+use crc::{Crc, CRC_64_GO_ISO};
+
+const CRC64_ISO: Crc<u64> = Crc::<u64>::new(&CRC_64_GO_ISO);
+const LTX_CHECKSUM_FLAG: u64 = 1u64 << 63;
+
+struct TempDirGuard(PathBuf);
+impl TempDirGuard {
+    fn new(tag: &str) -> Self {
+        let p = std::env::temp_dir().join(format!("lb-cli-e2e-{tag}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+type ObjectMap = BTreeMap<String, (Vec<u8>, String)>;
+
+#[derive(Clone, Default)]
+struct MockS3 {
+    objects: Arc<Mutex<ObjectMap>>,
+    seq: Arc<Mutex<u64>>,
+}
+
+impl MockS3 {
+    async fn start(self) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let app = Router::new()
+            .route(
+                "/{bucket}",
+                get(s3_list_or_head_bucket)
+                    .head(s3_head_bucket)
+                    .put(s3_create_bucket),
+            )
+            .route(
+                "/{bucket}/{*key}",
+                get(s3_get_object)
+                    .head(s3_head_object)
+                    .put(s3_put_object)
+                    .delete(s3_delete_object),
+            )
+            .with_state(self);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (addr, handle)
+    }
+}
+
+async fn s3_head_bucket() -> StatusCode {
+    StatusCode::OK
+}
+
+async fn s3_create_bucket() -> StatusCode {
+    StatusCode::OK
+}
+
+async fn s3_list_or_head_bucket(
+    State(s3): State<MockS3>,
+    Query(params): Query<BTreeMap<String, String>>,
+) -> Response {
+    let prefix = params.get("prefix").cloned().unwrap_or_default();
+    let objs = s3.objects.lock().unwrap();
+    let mut xml = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult><IsTruncated>false</IsTruncated>",
+    );
+    for (k, (data, etag)) in objs.iter() {
+        if k.starts_with(&prefix) {
+            xml.push_str(&format!(
+                "<Contents><Key>{k}</Key><ETag>\"{etag}\"</ETag><Size>{}</Size></Contents>",
+                data.len()
+            ));
+        }
+    }
+    xml.push_str("</ListBucketResult>");
+    (
+        StatusCode::OK,
+        [("content-type", "application/xml")],
+        xml,
+    )
+        .into_response()
+}
+
+async fn s3_head_object(
+    State(s3): State<MockS3>,
+    AxumPath((_bucket, key)): AxumPath<(String, String)>,
+) -> Response {
+    let objs = s3.objects.lock().unwrap();
+    if let Some((data, etag)) = objs.get(&key) {
+        (
+            StatusCode::OK,
+            [
+                ("etag", format!("\"{etag}\"")),
+                ("content-length", data.len().to_string()),
+            ],
+        )
+            .into_response()
+    } else {
+        StatusCode::NOT_FOUND.into_response()
+    }
+}
+
+async fn s3_get_object(
+    State(s3): State<MockS3>,
+    AxumPath((_bucket, key)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let objs = s3.objects.lock().unwrap();
+    let Some((data, etag)) = objs.get(&key) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if let Some(inm) = headers.get("if-none-match").and_then(|v| v.to_str().ok())
+        && inm.trim_matches('"') == etag
+    {
+        return StatusCode::NOT_MODIFIED.into_response();
+    }
+    if let Some(range) = headers.get("range").and_then(|v| v.to_str().ok())
+        && let Some(spec) = range.strip_prefix("bytes=")
+        && let Some((s, e)) = spec.split_once('-')
+    {
+        let start: usize = s.parse().unwrap_or(0);
+        let end: usize = e.parse().unwrap_or(data.len().saturating_sub(1));
+        if start < data.len() {
+            let slice_end = (end + 1).min(data.len());
+            return (
+                StatusCode::PARTIAL_CONTENT,
+                [
+                    ("etag", format!("\"{etag}\"")),
+                    (
+                        "content-range",
+                        format!("bytes {start}-{}/{}", slice_end - 1, data.len()),
+                    ),
+                ],
+                data[start..slice_end].to_vec(),
+            )
+                .into_response();
+        }
+    }
+    (
+        StatusCode::OK,
+        [("etag", format!("\"{etag}\""))],
+        data.clone(),
+    )
+        .into_response()
+}
+
+async fn s3_put_object(
+    State(s3): State<MockS3>,
+    AxumPath((_bucket, key)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let mut objs = s3.objects.lock().unwrap();
+    if let Some(inm) = headers.get("if-none-match").and_then(|v| v.to_str().ok())
+        && inm == "*"
+        && objs.contains_key(&key)
+    {
+        return StatusCode::PRECONDITION_FAILED.into_response();
+    }
+    if let Some(im) = headers.get("if-match").and_then(|v| v.to_str().ok()) {
+        let expected = im.trim_matches('"');
+        match objs.get(&key) {
+            Some((_, cur)) if cur == expected => {}
+            _ => return StatusCode::PRECONDITION_FAILED.into_response(),
+        }
+    }
+    let mut seq = s3.seq.lock().unwrap();
+    *seq += 1;
+    let etag = format!("etag-{seq}");
+    objs.insert(key, (body.to_vec(), etag.clone()));
+    (StatusCode::OK, [("etag", format!("\"{etag}\""))]).into_response()
+}
+
+async fn s3_delete_object(
+    State(s3): State<MockS3>,
+    AxumPath((_bucket, key)): AxumPath<(String, String)>,
+) -> StatusCode {
+    s3.objects.lock().unwrap().remove(&key);
+    StatusCode::NO_CONTENT
+}
+
+fn cli_cmd(endpoint: &str) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_litebucket"));
+    cmd.env("AWS_ENDPOINT_URL", endpoint)
+        .env("AWS_REGION", "us-east-1")
+        .env("AWS_ACCESS_KEY_ID", "test-ak")
+        .env("AWS_SECRET_ACCESS_KEY", "test-sk")
+        .env("AWS_USE_PATH_STYLE_ENDPOINT", "true")
+        .env("LITEBUCKET_BUCKET", "test-bucket")
+        .env_remove("LITEBUCKET_ENCRYPTION_KEY")
+        .env_remove("DATABASE_URL");
+    cmd
+}
+
+fn put_uvarint(dst: &mut Vec<u8>, mut x: u64) {
+    while x >= 0x80 {
+        dst.push((x as u8) | 0x80);
+        x >>= 7;
+    }
+    dst.push(x as u8);
+}
+
+fn superfly_page_checksum(pgno: u32, page: &[u8]) -> u64 {
+    let mut digest = CRC64_ISO.digest();
+    digest.update(&pgno.to_be_bytes());
+    digest.update(page);
+    LTX_CHECKSUM_FLAG | digest.finalize()
+}
+
+/// Encode a standards-compliant `superfly/ltx` v0.5+ file (raw pages + varint page index + CRC trailer).
+fn build_superfly_ltx_file(
+    page_size: u32,
+    commit: u32,
+    min_txid: u64,
+    max_txid: u64,
+    pre_apply_checksum: u64,
+    post_apply_checksum: u64,
+    pages: &[(u32, &[u8])],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    // 100-byte header
+    out.extend_from_slice(b"LTX1");
+    out.extend_from_slice(&0u32.to_be_bytes()); // flags = 0 (uncompressed)
+    out.extend_from_slice(&page_size.to_be_bytes());
+    out.extend_from_slice(&commit.to_be_bytes());
+    out.extend_from_slice(&min_txid.to_be_bytes());
+    out.extend_from_slice(&max_txid.to_be_bytes());
+    out.extend_from_slice(&1_700_000_000_000i64.to_be_bytes()); // timestamp ms
+    out.extend_from_slice(&pre_apply_checksum.to_be_bytes());
+    out.extend_from_slice(&0u32.to_be_bytes()); // wal_offset
+    out.extend_from_slice(&0u32.to_be_bytes()); // wal_size
+    out.extend_from_slice(&0u32.to_be_bytes()); // wal_salt1
+    out.extend_from_slice(&0u32.to_be_bytes()); // wal_salt2
+    out.extend_from_slice(&0u64.to_be_bytes()); // node_id
+    out.resize(100, 0);
+
+    let mut index_entries: Vec<(u32, usize, usize)> = Vec::new();
+    for &(pgno, data) in pages {
+        let offset = out.len();
+        out.extend_from_slice(&pgno.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes()); // page flags = 0 (raw page)
+        out.extend_from_slice(data);
+        index_entries.push((pgno, offset, 6 + data.len()));
+    }
+    // End of page block marker (6-byte zero page header: pgno=0, flags=0)
+    out.extend_from_slice(&[0u8; 6]);
+
+    let idx_start = out.len();
+    for (pgno, off, sz) in index_entries {
+        put_uvarint(&mut out, pgno as u64);
+        put_uvarint(&mut out, off as u64);
+        put_uvarint(&mut out, sz as u64);
+    }
+    put_uvarint(&mut out, 0);
+    let idx_size = (out.len() - idx_start) as u64;
+    out.extend_from_slice(&idx_size.to_be_bytes());
+
+    // Trailer: post_apply_checksum (8B) + file CRC-64-GO-ISO (8B)
+    out.extend_from_slice(&post_apply_checksum.to_be_bytes());
+    let mut d = CRC64_ISO.digest();
+    d.update(&out);
+    let file_checksum = LTX_CHECKSUM_FLAG | d.finalize();
+    out.extend_from_slice(&file_checksum.to_be_bytes());
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_verify_deep_detects_clean_and_corrupted_chunks() {
+    let s3 = MockS3::default();
+    let (addr, _srv) = s3.clone().start().await;
+    let endpoint = format!("http://{addr}");
+    let tmp = TempDirGuard::new("verify-deep");
+
+    // Create a local SQLite DB with enough rows to span multiple pages
+    let db_path = tmp.path().join("source.sqlite3");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);",
+        )
+        .unwrap();
+        for i in 1..=800i64 {
+            conn.execute(
+                "INSERT INTO items VALUES (?1, ?2)",
+                (i, format!("row-{i}-{}", "x".repeat(400))),
+            )
+            .unwrap();
+        }
+    }
+
+    // Push to mock S3, then compact so manifest.json + snapshots/ + db_checksum are materialized
+    let push_out = cli_cmd(&endpoint)
+        .args(["push", "--prefix", "e2e/verify", db_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        push_out.status.success(),
+        "push failed: {}",
+        String::from_utf8_lossy(&push_out.stderr)
+    );
+
+    let compact_out = cli_cmd(&endpoint)
+        .args(["compact", "--prefix", "e2e/verify"])
+        .output()
+        .unwrap();
+    assert!(
+        compact_out.status.success(),
+        "compact failed: {}",
+        String::from_utf8_lossy(&compact_out.stderr)
+    );
+
+    // 1. Full zero-disk deep verify must succeed & match manifest rolling db_checksum
+    let deep_out = cli_cmd(&endpoint)
+        .args(["verify", "--prefix", "e2e/verify", "--deep"])
+        .output()
+        .unwrap();
+    assert!(
+        deep_out.status.success(),
+        "verify --deep failed: {}",
+        String::from_utf8_lossy(&deep_out.stderr)
+    );
+    let deep_json: serde_json::Value = serde_json::from_slice(&deep_out.stdout).unwrap();
+    assert_eq!(deep_json["ok"], true, "deep_json={deep_json}");
+    assert_eq!(deep_json["mode"], "deep_full");
+    assert_eq!(deep_json["manifest_checksum_matched"], true);
+    assert_eq!(deep_json["sqlite_header_ok"], true);
+    assert!(deep_json["pages_verified"].as_u64().unwrap() >= 5);
+
+    // 2. Sampled deep verify must also succeed
+    let sample_out = cli_cmd(&endpoint)
+        .args([
+            "verify",
+            "--prefix",
+            "e2e/verify",
+            "--deep",
+            "--sample-pages",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert!(sample_out.status.success());
+    let sample_json: serde_json::Value = serde_json::from_slice(&sample_out.stdout).unwrap();
+    assert_eq!(sample_json["ok"], true, "sample_json={sample_json}");
+    assert_eq!(sample_json["mode"], "deep_sampled");
+    let sampled_pages = sample_json["pages_verified"].as_u64().unwrap();
+    let total_pages = deep_json["commit_pages"].as_u64().unwrap();
+    assert!(
+        (2..total_pages).contains(&sampled_pages),
+        "expected sampled pages in 2..{total_pages}, got {sampled_pages}"
+    );
+
+    // 3. Bit-flip a byte inside the snapshot chunk (`.ltx`, not optional `.lbp` boot_pack) in S3 -> verify --deep MUST catch it!
+    {
+        let mut objs = s3.objects.lock().unwrap();
+        let target_key = objs
+            .keys()
+            .find(|k| k.starts_with("e2e/verify/snapshots/") && k.ends_with(".ltx"))
+            .or_else(|| objs.keys().find(|k| k.starts_with("e2e/verify/ltx/")))
+            .expect("snapshot or ltx object must exist")
+            .clone();
+        let (bytes, _) = objs.get_mut(&target_key).unwrap();
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0xFF;
+    }
+
+    let bad_out = cli_cmd(&endpoint)
+        .args(["verify", "--prefix", "e2e/verify", "--deep"])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_out.status.success(),
+        "corrupted snapshot must fail verify --deep, stdout={}",
+        String::from_utf8_lossy(&bad_out.stdout)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_import_litestream_from_dir_then_verify_and_query_sql() {
+    let s3 = MockS3::default();
+    let (addr, _srv) = s3.clone().start().await;
+    let endpoint = format!("http://{addr}");
+    let tmp = TempDirGuard::new("import-ls");
+
+    // Build two SQLite states (tx1 snapshot, tx2 incremental update)
+    let db_path = tmp.path().join("ls.sqlite3");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA page_size = 4096;
+             CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
+             INSERT INTO notes VALUES (1, 'from-litestream-tx1');",
+        )
+        .unwrap();
+    }
+    let img1 = std::fs::read(&db_path).unwrap();
+    assert_eq!(img1.len() % 4096, 0);
+    let n1 = (img1.len() / 4096) as u32;
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO notes VALUES (2, 'from-litestream-tx2-delta')",
+            [],
+        )
+        .unwrap();
+    }
+    let img2 = std::fs::read(&db_path).unwrap();
+    let n2 = (img2.len() / 4096) as u32;
+
+    // Encode superfly/ltx snapshot tx1 and incremental tx2 into a Litestream v0.5 directory
+    let ls_dir = tmp.path().join("litestream-replica").join("0000");
+    std::fs::create_dir_all(&ls_dir).unwrap();
+
+    let pages1: Vec<(u32, &[u8])> = (1..=n1)
+        .map(|pg| {
+            let off = ((pg - 1) as usize) * 4096;
+            (pg, &img1[off..off + 4096])
+        })
+        .collect();
+    let mut cksum1 = 0u64;
+    for &(pg, data) in &pages1 {
+        cksum1 ^= superfly_page_checksum(pg, data);
+    }
+    let ltx1 = build_superfly_ltx_file(4096, n1, 1, 1, 0, cksum1, &pages1);
+    std::fs::write(
+        ls_dir.join("0000000000000001-0000000000000001.ltx"),
+        &ltx1,
+    )
+    .unwrap();
+
+    let mut delta_pages: Vec<(u32, &[u8])> = Vec::new();
+    let mut cksum2 = 0u64;
+    for pg in 1..=n2 {
+        let off = ((pg - 1) as usize) * 4096;
+        let p2 = &img2[off..off + 4096];
+        cksum2 ^= superfly_page_checksum(pg, p2);
+        let changed = if pg <= n1 {
+            &img1[off..off + 4096] != p2
+        } else {
+            true
+        };
+        if changed {
+            delta_pages.push((pg, p2));
+        }
+    }
+    let ltx2 = build_superfly_ltx_file(4096, n2, 2, 2, cksum1, cksum2, &delta_pages);
+    std::fs::write(
+        ls_dir.join("0000000000000002-0000000000000002.ltx"),
+        &ltx2,
+    )
+    .unwrap();
+
+    // Run `litebucket import-litestream`
+    let imp_out = cli_cmd(&endpoint)
+        .args([
+            "import-litestream",
+            "--from",
+            tmp.path().join("litestream-replica").to_str().unwrap(),
+            "--to",
+            "migrated/app",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        imp_out.status.success(),
+        "import-litestream failed: {}",
+        String::from_utf8_lossy(&imp_out.stderr)
+    );
+    let imp_json: serde_json::Value = serde_json::from_slice(&imp_out.stdout).unwrap();
+    assert_eq!(imp_json["integrity_check"], "ok", "imp_json={imp_json}");
+    assert_eq!(imp_json["files_replayed"], 2);
+    assert_eq!(imp_json["source_max_txid"], 2);
+
+    // Run `litebucket verify --deep` on imported prefix
+    let ver_out = cli_cmd(&endpoint)
+        .args(["verify", "--prefix", "migrated/app", "--deep"])
+        .output()
+        .unwrap();
+    assert!(
+        ver_out.status.success(),
+        "verify --deep after import failed: {}",
+        String::from_utf8_lossy(&ver_out.stderr)
+    );
+
+    // Query directly via Cloud VFS (`litebucket sql`)
+    let sql_out = cli_cmd(&endpoint)
+        .args([
+            "sql",
+            "--prefix",
+            "migrated/app",
+            "SELECT id, body FROM notes ORDER BY id",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sql_out.status.success(),
+        "sql after import failed: {}",
+        String::from_utf8_lossy(&sql_out.stderr)
+    );
+    let sql_json: serde_json::Value = serde_json::from_slice(&sql_out.stdout).unwrap();
+    assert_eq!(sql_json["row_count"], 2);
+    assert_eq!(sql_json["rows"][0]["body"], "from-litestream-tx1");
+    assert_eq!(sql_json["rows"][1]["body"], "from-litestream-tx2-delta");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_replicate_metrics_healthz_ready_and_sigterm_rpo_zero() {
+    let s3 = MockS3::default();
+    let (addr, _srv) = s3.clone().start().await;
+    let endpoint = format!("http://{addr}");
+    let tmp = TempDirGuard::new("replicate-metrics");
+
+    let db_path = tmp.path().join("app.sqlite3");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         CREATE TABLE events (id INTEGER PRIMARY KEY, msg TEXT NOT NULL);
+         INSERT INTO events VALUES (1, 'boot-event');",
+    )
+    .unwrap();
+
+    // Reserve an unused ephemeral port for --metrics-addr
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let metrics_port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let metrics_addr = format!("127.0.0.1:{metrics_port}");
+
+    let mut child = cli_cmd(&endpoint)
+        .args([
+            "replicate",
+            "--db",
+            &format!("{}=e2e/rep", db_path.display()),
+            "--interval-ms",
+            "100",
+            "--metrics-addr",
+            &metrics_addr,
+            "--max-lag-secs",
+            "30",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let http = reqwest::Client::new();
+    let base = format!("http://{metrics_addr}");
+
+    // Wait for /healthz and /ready to come up (200 OK)
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut ready_ok = false;
+    let mut last_status = None;
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait().unwrap() {
+            let out = child.wait_with_output().unwrap();
+            panic!(
+                "litebucket replicate exited prematurely ({status}):\nstdout={}\nstderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+        }
+        if let Ok(resp) = http.get(format!("{base}/ready")).send().await {
+            last_status = Some(resp.status());
+            if resp.status() == StatusCode::OK {
+                ready_ok = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if !ready_ok {
+        let _ = child.kill();
+        let out = child.wait_with_output().unwrap();
+        panic!(
+            "litebucket replicate /ready never became 200 OK (last_status={last_status:?}):\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+    }
+
+    let healthz = http.get(format!("{base}/healthz")).send().await.unwrap();
+    assert_eq!(healthz.status(), StatusCode::OK);
+
+    // Insert a second row and wait for incremental WAL sync to appear in /metrics
+    conn.execute("INSERT INTO events VALUES (2, 'live-wal-event')", [])
+        .unwrap();
+    let mut metrics_body = String::new();
+    let sync_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < sync_deadline {
+        let resp = http.get(format!("{base}/metrics")).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        metrics_body = resp.text().await.unwrap();
+        if metrics_body.contains("litebucket_wal_prefix_txid{prefix=\"e2e/rep\"} 2")
+            || metrics_body.contains("litebucket_wal_prefix_txid{prefix=\"e2e/rep\"} 3")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert!(
+        metrics_body.contains("litebucket_wal_prefix_txid{prefix=\"e2e/rep\"}"),
+        "missing prefix_txid gauge in /metrics:\n{metrics_body}"
+    );
+    assert!(
+        metrics_body.contains("litebucket_wal_syncs_total "),
+        "missing syncs_total counter in /metrics:\n{metrics_body}"
+    );
+    assert!(
+        metrics_body.contains("litebucket_wal_bytes_uploaded_total "),
+        "missing bytes_uploaded_total in /metrics:\n{metrics_body}"
+    );
+    assert!(
+        metrics_body.contains("litebucket_wal_lag_seconds "),
+        "missing lag_seconds in /metrics:\n{metrics_body}"
+    );
+
+    // Write a final row right before SIGTERM to verify RPO=0 drain!
+    conn.execute("INSERT INTO events VALUES (3, 'final-rpo-zero-event')", [])
+        .unwrap();
+    drop(conn);
+
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "replicate did not exit cleanly on SIGTERM: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Verify all 3 rows exist in S3 via `litebucket sql`!
+    let sql_out = cli_cmd(&endpoint)
+        .args([
+            "sql",
+            "--prefix",
+            "e2e/rep",
+            "SELECT id, msg FROM events ORDER BY id",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sql_out.status.success(),
+        "sql after replicate drain failed: {}",
+        String::from_utf8_lossy(&sql_out.stderr)
+    );
+    let sql_json: serde_json::Value = serde_json::from_slice(&sql_out.stdout).unwrap();
+    assert_eq!(sql_json["row_count"], 3);
+    assert_eq!(sql_json["rows"][0]["msg"], "boot-event");
+    assert_eq!(sql_json["rows"][1]["msg"], "live-wal-event");
+    assert_eq!(sql_json["rows"][2]["msg"], "final-rpo-zero-event");
+}

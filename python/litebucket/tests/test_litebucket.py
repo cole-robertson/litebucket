@@ -1,0 +1,287 @@
+import asyncio
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+PKG_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PKG_ROOT))
+
+import litebucket
+from litebucket.middleware import WriteForwardingMiddleware, validate_peer_origin
+
+
+class MockS3Process:
+    """Spawn the existing Node mock_s3.mjs HTTP server in a child process (zero extra test code)."""
+
+    def __init__(self) -> None:
+        mock_script = PKG_ROOT.parent.parent / "node" / "litebucket" / "test" / "mock_s3.mjs"
+        self.proc = subprocess.Popen(
+            ["node", str(mock_script)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert self.proc.stdout is not None
+        line = self.proc.stdout.readline().strip()
+        if not line.startswith("READY "):
+            raise RuntimeError(f"mock_s3.mjs failed to start: {line}")
+        self.endpoint = line[len("READY ") :].strip()
+
+    def close(self) -> None:
+        self.proc.terminate()
+        try:
+            self.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+
+
+class TestLiteBucketPython(unittest.TestCase):
+    mock_s3: MockS3Process
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.mock_s3 = MockS3Process()
+        os.environ["LITEBUCKET_BUCKET"] = "py-test-bucket"
+        os.environ["AWS_ACCESS_KEY_ID"] = "testkey"
+        os.environ["AWS_SECRET_ACCESS_KEY"] = "testsecret"
+        os.environ["AWS_REGION"] = "us-east-1"
+        os.environ["AWS_ENDPOINT_URL"] = cls.mock_s3.endpoint
+        os.environ["AWS_USE_PATH_STYLE_ENDPOINT"] = "true"
+        litebucket.load()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.mock_s3.close()
+
+    def test_uri_builder_and_url_parser(self) -> None:
+        self.assertEqual(
+            litebucket.database_uri("app/main", sync="strict", ram_cache_mb=64),
+            "file:app/main?vfs=litebucket&sync=strict&ram_cache_mb=64",
+        )
+        self.assertEqual(
+            litebucket.parse_database_url("litebucket://prod/main?sync=strict#frag"),
+            "file:prod/main?vfs=litebucket&sync=strict",
+        )
+        self.assertIsNone(litebucket.parse_database_url("sqlite:///local.db"))
+        with self.assertRaises(ValueError):
+            litebucket.database_uri("../escape")
+
+    def test_cloud_vfs_strict_crud_cow_branch_metrics_doctor_shred(self) -> None:
+        prefix = f"py-vfs/{uuid.uuid4()}"
+        self.assertFalse(litebucket.prefix_exists(prefix))
+
+        conn = litebucket.open_database(prefix, sync="strict", disk_cache_mb=0)
+        conn.execute("CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
+        conn.executemany("INSERT INTO docs (body) VALUES (?)", [("a",), ("b",), ("c",)])
+        conn.commit()
+
+        tx1 = litebucket.effective_txid(prefix)
+        self.assertGreaterEqual(tx1, 2)
+        self.assertTrue(litebucket.prefix_exists(prefix))
+
+        # 1-PUT virtual CoW branch + strict isolation
+        branch_pfx = f"py-vfs/branch-{uuid.uuid4()}"
+        br = litebucket.branch(prefix, branch_pfx)
+        self.assertTrue(br.get("ok"))
+
+        br_conn = litebucket.open_database(branch_pfx, sync="strict", disk_cache_mb=0)
+        self.assertEqual(br_conn.execute("SELECT COUNT(*) FROM docs").fetchone()[0], 3)
+        br_conn.execute("INSERT INTO docs (body) VALUES ('branch-only')")
+        br_conn.commit()
+        self.assertEqual(br_conn.execute("SELECT COUNT(*) FROM docs").fetchone()[0], 4)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM docs").fetchone()[0], 3)
+
+        self.assertIn("litebucket_", litebucket.prometheus_metrics())
+        self.assertTrue(litebucket.doctor().get("ok"))
+
+        br_conn.close()
+        conn.close()
+        shred = litebucket.shred_prefix(branch_pfx)
+        self.assertGreaterEqual(shred["deleted_objects"], 1)
+
+    def test_multiprocess_python_distributed_load(self) -> None:
+        prefix = f"py-mp/{uuid.uuid4()}"
+        child_a = f"""
+import sys
+sys.path.insert(0, {str(PKG_ROOT)!r})
+import litebucket
+c = litebucket.open_database({prefix!r}, sync="strict", disk_cache_mb=0)
+c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+c.executemany("INSERT INTO t (v) VALUES (?)", [(f"a-{{i}}",) for i in range(40)])
+c.commit()
+c.close()
+"""
+        r_a = subprocess.run([sys.executable, "-c", child_a], capture_output=True, text=True, check=False)
+        self.assertEqual(r_a.returncode, 0, r_a.stderr)
+
+        child_b = f"""
+import sys, json
+sys.path.insert(0, {str(PKG_ROOT)!r})
+import litebucket
+c = litebucket.open_database({prefix!r}, sync="strict", disk_cache_mb=0)
+before = c.execute("SELECT COUNT(*) FROM t").fetchone()[0]
+c.executemany("INSERT INTO t (v) VALUES (?)", [(f"b-{{i}}",) for i in range(10)])
+c.commit()
+after = c.execute("SELECT COUNT(*) FROM t").fetchone()[0]
+c.close()
+print(json.dumps({{"before": before, "after": after}}))
+"""
+        r_b = subprocess.run([sys.executable, "-c", child_b], capture_output=True, text=True, check=False)
+        self.assertEqual(r_b.returncode, 0, r_b.stderr)
+        data = json.loads(r_b.stdout.strip())
+        self.assertEqual(data["before"], 40)
+        self.assertEqual(data["after"], 50)
+
+    def test_in_process_gear1_wal_replicator_and_restart_resume(self) -> None:
+        tmpdir = Path(tempfile.mkdtemp(prefix="lb-py-wal-"))
+        try:
+            db_path = tmpdir / "app.sqlite3"
+            prefix = f"py-wal/{uuid.uuid4()}"
+            local = sqlite3.connect(str(db_path))
+            local.execute("PRAGMA journal_mode = WAL")
+            local.execute("CREATE TABLE logs (id INTEGER PRIMARY KEY, msg TEXT)")
+            local.executemany("INSERT INTO logs (msg) VALUES (?)", [(f"m-{i}",) for i in range(20)])
+            local.commit()
+
+            with litebucket.start_replicator(
+                {"dbs": [{"path": str(db_path), "prefix": prefix}], "interval_ms": 50}
+            ) as rep:
+                time.sleep(0.25)
+                st = rep.status()
+                self.assertIsNotNone(st)
+                assert st is not None
+                self.assertGreaterEqual(st["total_syncs"], 1)
+                local.execute("INSERT INTO logs (msg) VALUES ('final-before-stop')")
+                local.commit()
+
+            # Persisted WAL position bookmark must exist!
+            self.assertTrue(Path(f"{db_path}-litebucket-pos.json").is_file())
+
+            # Write while replicator stopped -> restart resumes incrementally!
+            local.execute("INSERT INTO logs (msg) VALUES ('during-restart')")
+            local.commit()
+            with litebucket.start_replicator(
+                {"dbs": [{"path": str(db_path), "prefix": prefix}], "interval_ms": 50}
+            ):
+                time.sleep(0.2)
+            local.close()
+
+            # Seamless Gear 1 -> Gear 2 Cloud VFS read verifies all 22 rows!
+            cloud = litebucket.open_database(prefix, read_only=True, disk_cache_mb=0)
+            self.assertEqual(cloud.execute("SELECT COUNT(*) FROM logs").fetchone()[0], 22)
+            cloud.close()
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    def test_asgi_write_forwarding_middleware_and_failover(self) -> None:
+        self.assertIsNone(validate_peer_origin("http://169.254.169.254/latest"))
+        self.assertEqual(validate_peer_origin("http://127.0.0.1:8000"), "http://127.0.0.1:8000")
+
+        prefix = f"py-asgi/{uuid.uuid4()}"
+        db = litebucket.open_database(prefix, sync="strict", disk_cache_mb=0)
+        db.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, text TEXT)")
+        db.commit()
+
+        # Spin up a tiny HTTP Primary server that writes to the same S3 prefix
+        class PrimaryHandler(BaseHTTPRequestHandler):
+            def log_message(self, *_: object) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                pconn = litebucket.open_database(prefix, sync="strict", disk_cache_mb=0)
+                pconn.execute("INSERT INTO notes (text) VALUES (?)", (payload["text"],))
+                pconn.commit()
+                tx = litebucket.effective_txid(prefix)
+                pconn.close()
+                resp = json.dumps({"writtenBy": "primary"}).encode("utf-8")
+                self.send_response(201)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("X-LiteBucket-Txid", str(tx))
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+        primary_srv = ThreadingHTTPServer(("127.0.0.1", 0), PrimaryHandler)
+        primary_url = f"http://127.0.0.1:{primary_srv.server_address[1]}"
+        t = threading.Thread(target=primary_srv.serve_forever, daemon=True)
+        t.start()
+
+        async def local_app(scope: dict, receive: object, send: object) -> None:
+            if scope["method"] == "POST":
+                msg = await receive()  # type: ignore[operator]
+                payload = json.loads(msg["body"].decode("utf-8"))
+                db.execute("INSERT INTO notes (text) VALUES (?)", (payload["text"],))
+                db.commit()
+                body = json.dumps({"writtenBy": "standby-failover"}).encode("utf-8")
+                await send({"type": "http.response.start", "status": 201, "headers": []})  # type: ignore[operator]
+                await send({"type": "http.response.body", "body": body})  # type: ignore[operator]
+            else:
+                cnt = db.execute("SELECT COUNT(*) FROM notes").fetchone()[0]
+                body = json.dumps({"count": cnt}).encode("utf-8")
+                await send({"type": "http.response.start", "status": 200, "headers": []})  # type: ignore[operator]
+                await send({"type": "http.response.body", "body": body})  # type: ignore[operator]
+
+        owner_box = [primary_url]
+        mw = WriteForwardingMiddleware(
+            local_app,
+            prefix=prefix,
+            forward_secret="py-cluster-secret",
+            owner_resolver=lambda _: owner_box[0],
+        )
+
+        async def run_asgi(method: str, path: str, body: bytes = b"", headers: list | None = None):
+            sent = []
+            body_delivered = False
+
+            async def recv():
+                nonlocal body_delivered
+                if not body_delivered:
+                    body_delivered = True
+                    return {"type": "http.request", "body": body, "more_body": False}
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def send(msg):
+                sent.append(msg)
+
+            scope = {"type": "http", "method": method, "path": path, "query_string": b"", "headers": headers or []}
+            await mw(scope, recv, send)
+            status = sent[0]["status"]
+            hdrs = sent[0]["headers"]
+            resp_body = b"".join(m.get("body", b"") for m in sent[1:])
+            return status, hdrs, resp_body
+
+        # 1. POST to Standby forwards to Primary and stamps `_lb_txid` cookie
+        st1, hdrs1, b1 = asyncio.run(run_asgi("POST", "/notes", json.dumps({"text": "via-primary"}).encode()))
+        self.assertEqual(st1, 201)
+        self.assertEqual(json.loads(b1)["writtenBy"], "primary")
+        cookie_hdr = next(v for k, v in hdrs1 if k == b"set-cookie").decode("latin-1").split(";")[0]
+
+        # 2. GET with `_lb_txid` cookie sees row immediately on Standby!
+        st2, _, b2 = asyncio.run(run_asgi("GET", "/notes", headers=[(b"cookie", cookie_hdr.encode("latin-1"))]))
+        self.assertEqual(st2, 200)
+        self.assertEqual(json.loads(b2)["count"], 1)
+
+        # 3. Shut down Primary -> next POST fails over to Standby locally with zero 502!
+        primary_srv.shutdown()
+        primary_srv.server_close()
+        st3, _, b3 = asyncio.run(run_asgi("POST", "/notes", json.dumps({"text": "after-failover"}).encode()))
+        self.assertEqual(st3, 201)
+        self.assertEqual(json.loads(b3)["writtenBy"], "standby-failover")
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM notes").fetchone()[0], 2)
+        db.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -42,6 +42,20 @@ pub unsafe extern "C" fn sqlite3_litebucket_init(
     })
 }
 
+/// Generic SQLite loadable extension entrypoint alias (`sqlite3_extension_init`) so loading
+/// works regardless of filename (e.g. `litebucket.linux-x64-gnu.node` under Node.js `node:sqlite`).
+///
+/// # Safety
+/// Must be called by SQLite's extension loader with a valid `sqlite3_api_routines` pointer in `p_api`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_extension_init(
+    db: *mut c_void,
+    pz_err_msg: *mut *mut c_char,
+    p_api: *const c_void,
+) -> c_int {
+    unsafe { sqlite3_litebucket_init(db, pz_err_msg, p_api) }
+}
+
 fn write_c_string_to_buf(s: &str, out_buf: *mut c_char, out_cap: usize) -> isize {
     let bytes = s.as_bytes();
     if out_buf.is_null() || out_cap == 0 {
@@ -51,7 +65,7 @@ fn write_c_string_to_buf(s: &str, out_buf: *mut c_char, out_cap: usize) -> isize
         return -(bytes.len() as isize + 1);
     }
     unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf as *mut u8, bytes.len());
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf.cast::<u8>(), bytes.len());
         *out_buf.add(bytes.len()) = 0;
     }
     bytes.len() as isize

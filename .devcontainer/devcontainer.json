@@ -1,0 +1,6 @@
+{
+  "name": "LiteBucket Dev & Test",
+  "build": {
+    "dockerfile": "Dockerfile"
+  }
+}

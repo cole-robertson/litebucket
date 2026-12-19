@@ -3,6 +3,7 @@ pub mod crypto;
 pub mod dirty_buf;
 pub mod disk_cache;
 pub mod group_commit;
+pub mod litestream;
 pub mod ltx;
 pub mod ops;
 pub mod page_index;
@@ -25,17 +26,21 @@ pub use ops::{
     resolve_txid_at_timestamp, resolve_txid_at_timestamp_with_store, restore_in_place_with_store,
     shred_prefix_with_store,
 };
+pub use litestream::{
+    DecodedSuperflyLtx, LitestreamFileRef, LitestreamImportReport, SuperflyHeader,
+    calc_litestream_restore_plan, decode_superfly_ltx, import_litestream_dir_with_store,
+    import_litestream_s3_with_store,
+};
 pub use ltx::{
     BOOT_PACK_MAX_COMPRESSED_BYTES, BOOT_PACK_MAX_PAGES, compute_db_checksum, decode_boot_pack,
     encode_boot_pack, page_checksum,
 };
 pub use page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, SnapshotChunk};
 pub use vfs::{
-    CompactGcReport, DEFAULT_HOTLIST_MAX_PAGES, DefaultVfsDefaults, MAX_HOT_PAGE_RANGES,
-    MAX_HOT_PAGES_TOTAL, PullReport, PushIntegrityCheck, PushOptions, PushReport,
-    RANGE_LATENCY_BUCKET_BOUNDS_MS, RangeLatencyStats,
-    S3SqliteDb, S3VfsOptions, SnapshotManifest,
-    SyncMode, VFS_NAME, VfsError, VfsMutantHooks, VfsStats, WarmupMode,
+    CompactGcReport, DEFAULT_HOTLIST_MAX_PAGES, DeepVerifyReport, DefaultVfsDefaults,
+    MAX_HOT_PAGE_RANGES, MAX_HOT_PAGES_TOTAL, PullReport, PushIntegrityCheck, PushOptions,
+    PushReport, RANGE_LATENCY_BUCKET_BOUNDS_MS, RangeLatencyStats, S3SqliteDb, S3VfsOptions,
+    SnapshotManifest, SyncMode, VFS_NAME, VfsError, VfsMutantHooks, VfsStats, WarmupMode,
     all_open_dbs_prometheus_metrics, all_open_dbs_stats, alloc_raw_vfs, begin_shutdown_drain,
     bookmark_prefix_hash, catch_up_prefix, catch_up_to_bookmark, catch_up_to_txid,
     current_write_owner_addr, current_write_owner_addr_or_probe,
@@ -45,15 +50,16 @@ pub use vfs::{
     invalidate_prefetched_prefix, is_draining, last_vfs_error, notify_remote_commit,
     pull_sqlite_file, pull_sqlite_file_with_store, pull_sqlite_file_with_store_opts,
     push_sqlite_file, push_sqlite_file_with_options, push_sqlite_file_with_store,
-    push_sqlite_file_with_store_opts,
-    register_default_vfs, register_default_vfs_with_defaults, register_router_default_vfs,
-    register_router_default_vfs_with_defaults, register_uri_vfs, register_uri_vfs_with_defaults,
-    resolve_and_validate_peer_url, s3_prefix_exists_and_prefetch, set_commit_push_hook,
-    set_draining, try_flush_all_open_dbs, validate_http_origin_no_ssrf, validate_peer_url,
+    push_sqlite_file_with_store_opts, register_default_vfs, register_default_vfs_with_defaults,
+    register_router_default_vfs, register_router_default_vfs_with_defaults, register_uri_vfs,
+    register_uri_vfs_with_defaults, resolve_and_validate_peer_url, s3_prefix_exists_and_prefetch,
+    set_commit_push_hook, set_draining, try_flush_all_open_dbs, validate_http_origin_no_ssrf,
+    validate_peer_url, verify_prefix_streaming_with_store,
 };
 pub use wal_replicator::{
     ReplicateDbTarget, ReplicatePoolConfig, ReplicatePoolSnapshot, VolumeLock, WalReplicator,
-    WalReplicatorConfig, WalReplicatorPool, WalSyncReport, discover_tenant_dbs,
+    WalReplicatorConfig, WalReplicatorMutantHooks, WalReplicatorPool, WalSyncReport,
+    discover_tenant_dbs, prepare_restored_db_for_incremental_sync, wal_pos_path_for,
 };
 
 /// Parse a standard `litebucket://<prefix>[?key=val&...]` connection URL into its cleaned S3

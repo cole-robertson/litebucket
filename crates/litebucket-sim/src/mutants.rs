@@ -1,5 +1,5 @@
 use serde::Serialize;
-use litebucket_vfs::VfsMutantHooks;
+use litebucket_vfs::{VfsMutantHooks, WalReplicatorMutantHooks};
 
 use crate::sim_s3::SimFaultConfig;
 use crate::world_batched::run_batched_world;
@@ -8,6 +8,7 @@ use crate::world_lease::run_lease_world;
 use crate::world_pooled_chaos::run_pooled_chaos_world;
 use crate::world_vfs::run_vfs_world;
 use crate::world_virtual_branch::run_virtual_branch_world;
+use crate::world_wal_replicator::run_wal_replicator_world;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MutantResult {
@@ -285,6 +286,38 @@ pub fn run_mutation_suite(seed_start: u64, seed_count: usize) -> Vec<MutantResul
                 ..Default::default()
             };
             run_virtual_branch_world(seed, 60, base_faults, m, false)
+        },
+    ));
+
+    // 18. Ignore persisted WAL position validation (main DB stamp + change counter + WAL frame
+    //     checksum) -> offline external checkpoint silently drops rows!
+    results.push(eval_mutant(
+        "ignore_wal_pos_validation",
+        "wal_replicator",
+        seed_start,
+        seed_count,
+        |seed| {
+            let m = WalReplicatorMutantHooks {
+                ignore_pos_validation: true,
+                ..Default::default()
+            };
+            run_wal_replicator_world(seed, 35, base_faults, m, false)
+        },
+    ));
+
+    // 19. Skip BEGIN IMMEDIATE write lock during controlled checkpoint -> concurrent writers slip
+    //     frames into the checkpoint window, forcing spurious full-DB re-uploads!
+    results.push(eval_mutant(
+        "skip_checkpoint_write_lock",
+        "wal_replicator",
+        seed_start,
+        seed_count,
+        |seed| {
+            let m = WalReplicatorMutantHooks {
+                skip_checkpoint_write_lock: true,
+                ..Default::default()
+            };
+            run_wal_replicator_world(seed, 35, base_faults, m, false)
         },
     ));
 

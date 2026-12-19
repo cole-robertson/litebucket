@@ -18,9 +18,9 @@ LiteBucket follows the two conventions developers already know — **zero custom
 1. **Persistent VPS / Kamal / Fly Volume (Litestream precedent):** keep plain local SQLite (`DATABASE_URL=sqlite:///rails/storage/production.sqlite3`) and run `bundle exec litebucket-replicate` (Rails/Kamal) or `litebucket replicate /data -- ./your-app` (any app). Includes a cold-start anti-clobber guard that refuses to overwrite a populated remote DB with a tiny/empty local DB.
 2. **Ephemeral Cloud Containers (Postgres / Turso `DATABASE_URL` precedent):** set **`DATABASE_URL=litebucket://prod/main`** (supports query options like `?sync=strict`). Dev/tests stay on `DATABASE_URL=sqlite://storage/dev.sqlite3`; cloud prod activates the in-process Cloud VFS and **fails fast at boot** if bucket credentials are missing.
 
-### 3 Bucket Env Vars (Zero Conflict with Other AWS Services)
+### 3 Bucket Env Vars or Zero-Secret AWS IAM (Zero Conflict with Other AWS Services)
 
-For AWS S3, set 3 variables (add `AWS_ENDPOINT_URL` for Cloudflare R2 / MinIO; on Laravel Cloud, attach an Object Storage bucket and set **0** S3 variables):
+For AWS S3, set 3 variables — or **just `LITEBUCKET_BUCKET`** on AWS ECS/Fargate (Task Roles), EKS (IRSA Web Identity), or EC2 (IMDSv2) with automatic background credential rotation and `403 ExpiredToken` recovery. Add `AWS_ENDPOINT_URL` for Cloudflare R2 / MinIO; on Laravel Cloud, attach an Object Storage bucket and set **0** S3 variables:
 
 ```dotenv
 LITEBUCKET_BUCKET=my-app-sqlite
@@ -111,6 +111,28 @@ laravel::Application::configure()
 
 `t.litebucket()` wires the `sqlx-sqlite`-compatible LiteBucket URL (`tenants/{tenant}/main`), per-tenant HKDF AES-256-GCM encryption (`tenant_key_id`), `check_exists`, `discover_tenants`, and GDPR `on_delete` shred hooks.
 
+## Node.js 24+ (`node:sqlite`) & Python 3 (`sqlite3`)
+
+LiteBucket ships first-class native bindings for **Node.js 24+** (`node/litebucket`, dual-load N-API + SQLite VFS) and **Python 3** (`python/litebucket`, zero-dep `ctypes` + stdlib `sqlite3`) — both supporting Cloud VFS, instant 1-PUT CoW branching, in-process Gear 1 WAL replication, and multi-replica write-forwarding middleware:
+
+```js
+// Node.js 24+ (zero sidecar — Cloud VFS + CoW branching + Express/Hono write-forwarding middleware)
+import { openDatabase, branch, startReplicator } from "litebucket";
+import { createWriteForwardingMiddleware } from "litebucket/middleware";
+
+const db = openDatabase("myapp/primary", { sync: "strict" });
+branch("myapp/primary", "myapp/agent-sandbox-1"); // Instant 1-PUT virtual CoW branch
+```
+
+```python
+# Python 3 (zero sidecar — stdlib sqlite3 Cloud VFS + FastAPI/Starlette ASGI middleware)
+import litebucket
+from litebucket.middleware import WriteForwardingMiddleware
+
+conn = litebucket.connect("myapp/primary", sync="strict")
+litebucket.branch("myapp/primary", "myapp/agent-sandbox-1")
+```
+
 ## Standalone CLI (`litebucket`)
 
 Install prebuilt binaries (Linux `x86_64`/`aarch64` & macOS `arm64`/`x86_64`) in ~2 seconds:
@@ -123,13 +145,18 @@ Or build from source: `cargo install litebucket`.
 
 ```bash
 # Auto-discover storage/production.sqlite3 + storage/tenants/*.sqlite3 and replicate (1s, 7d PITR)
-litebucket replicate /rails/storage
+# Expose Prometheus /metrics, /healthz, and /ready on :9100
+litebucket replicate /rails/storage --metrics-addr 127.0.0.1:9100 --max-lag-secs 30
 
 # Supervise an app process with zero-RPO SIGTERM drain
 litebucket replicate /data -- ./your-app
 
 # Run an app in Cloud VFS mode with fenced lease handoff (sets DATABASE_URL=litebucket://<prefix>)
 litebucket run -- ./your-app
+
+# Zero-disk streaming integrity verification & Litestream v0.5+ migration
+litebucket verify --prefix litebucket/production --deep
+litebucket import-litestream --from /path/to/litestream-replica --to litebucket/production
 
 # Operations: verify bucket CAS, inspect, time-travel SQL, restore, instant CoW branch/clone
 litebucket doctor
@@ -173,7 +200,7 @@ LiteBucket uses one unified **RAM-first** cache & warmup model:
   - Per-tenant RFC 5869 HKDF-SHA256 key derivation (`tenant_key_id`), `pass:` stretched with **600,000 PBKDF2-HMAC-SHA256** iterations, encrypted `/tmp` dirty-page spill files (`0600` + `O_NOFOLLOW`), encryption-downgrade rejection, and zeroized secret buffers.
   - HMAC-SHA256 write-forwarding loop tokens & `_lb_txid` read-your-writes cookies, strict SSRF peer validation (`LITEBUCKET_ALLOWED_PEERS`, blocking metadata IPs / IPv4-mapped IPv6 / userinfo / path injection), and symlink-safe tenant discovery & `VolumeLock` (`0600` + `O_NOFOLLOW`).
 - **Multi-Replica Write Forwarding, Sub-RTT Standby Push & 1-PUT Virtual CoW Branching:** set `LITEBUCKET_ADVERTISE_ADDR` and `WriteForwardingMiddleware` serves reads locally at L1 RAM speed (~1 µs), forwards writes to the active lease holder over HTTP/2 keep-alive, pushes debounced HMAC-signed `POST /_litebucket/notify` commit invalidations to standbys (auto-discovered via `X-LiteBucket-Peer` or configured via `LITEBUCKET_STANDBY_PEERS`) with exponential backoff during quiet periods, stamps HMAC-signed `_lb_txid` cookies so follow-up reads on *any* replica see fresh writes without sticky sessions, and fails over with zero 502s on leader `SIGKILL`. For explicit cross-node/API causal consistency, use `encode_bookmark` / `catch_up_to_bookmark` (`S3SqliteDb::bookmark()` / `at_least_bookmark()`). Create instant O(1) preview/staging branches with `litebucket branch` / `sqlite:branch` (1-PUT virtual CoW with fail-closed parent GC pins and zero chunk copies; `--copy` to materialize via `CopyObject`).
-- **Whole-DB Rolling Checksum, DST & Multi-Process Chaos Proof:** every snapshot chunk and `manifest.json` carries a non-linear SplitMix64-mixed cumulative XOR rolling `db_checksum` verified on `pull` and `litebucket verify` / `sqlite:verify`. Verified in CI across **800** 8-world DST seeds (including `pooled_chaos` multi-process × multi-connection `Batched` + `VACUUM` + 412 fence overlap, `virtual_branch` multi-level 1-PUT CoW branching + parent GC pin protection under S3 503 / ambiguous-PUT chaos, and chunked `db_checksum` verification), **17/17** fault-injection mutants, real multi-process OS `SIGKILL` + concurrent `VACUUM` TCP chaos tests, live 2-process RustFS multi-replica E2E tests, and live RustFS WAL-replication & RPO=0 `SIGTERM` drain proofs.
+- **Whole-DB Rolling Checksum, DST & Multi-Process Chaos Proof:** every snapshot chunk and `manifest.json` carries a non-linear SplitMix64-mixed cumulative XOR rolling `db_checksum` verified on `pull` and zero-disk streaming `litebucket verify --deep` / `sqlite:verify`. Verified across **9-world DST** (including `wal_replicator` crash/restart/concurrent-checkpoint worlds, `pooled_chaos` multi-process × multi-connection `Batched` + `VACUUM` + 412 fence overlap, and `virtual_branch` multi-level 1-PUT CoW branching + parent GC pin protection under S3 503 / ambiguous-PUT chaos), **19/19** fault-injection mutants, real multi-process OS `SIGKILL` + concurrent `VACUUM` TCP chaos tests, live 2-process RustFS/Node/Python multi-replica E2E tests, and live RustFS WAL-replication & RPO=0 `SIGTERM` drain proofs.
 
 ## Agent Skill & LLM Docs
 
@@ -201,7 +228,9 @@ npx skills@latest add cole-robertson/litebucket --skill laravel-litebucket
 | --- | --- | --- |
 | [`laravel-litebucket`](https://crates.io/crates/laravel-litebucket) | `0.5.3` | 1-line `.with_litebucket()` (`DATABASE_URL=litebucket://<prefix>`) & `t.litebucket()` for `laravel-rust 0.3` & `laravel-tenanted 0.6`, selective `"litebucket-router"` VFS (works with `rusqlite 0.43` without hijacking local SQLite), Laravel Cloud R2 auto-discovery, unified `ram_cache_mb`/`disk_cache_mb`/`warmup`/`hotlist` API, `WriteForwardingMiddleware` with Primary→Standby HMAC push invalidations (`/_litebucket/notify` + `LITEBUCKET_STANDBY_PEERS`), `_lb_txid` RYW & causal session bookmarks, Prometheus `/metrics`, 14 `sqlite:*` Artisan commands (including 1-PUT virtual CoW `sqlite:branch` & `sqlite:repair`), and bundled agent docs |
 | [`litebucket` (RubyGem)](https://rubygems.org/gems/litebucket) | `0.3.1` | Prebuilt native `.so`/`.dylib` across 4 platforms (`litebucket-vfs 0.3.2` / `rusqlite 0.43`), instant 1-PUT virtual CoW branching (`LiteBucket.branch` & `rails litebucket:branch[from,to]`), Primary→Standby HMAC push invalidations (`POST /_litebucket/notify`, `X-LiteBucket-Peer` auto-discovery & `LITEBUCKET_STANDBY_PEERS`, wire-compatible with Rust), built-in `bundle exec litebucket-replicate` for VPS/Kamal, `DATABASE_URL=litebucket://...` Rails 8+ Railtie, Puma plugin, `WriteForwardingMiddleware`, `DurableCommits`, `MetricsEndpoint`, and Rake tasks |
-| [`litebucket` (CLI)](https://crates.io/crates/litebucket) | `0.3.2` | Standalone ops & replication CLI (`replicate`, `run`, `init`, `doctor`, `verify`, `repair`, `push`, `pull`, `inspect`, `history`, `sql --at=-10m`, `restore`, `rekey`, `clone`, `branch [--copy]`, `shred`) |
+| [`litebucket` (Node.js)](node/litebucket) | `0.3.2` | Dual-load N-API + `node:sqlite` VFS addon for Node.js 24+ (Cloud VFS, 1-PUT CoW branching, Gear 1 in-process WAL replicator, and Express/Node `http`/Hono `WriteForwardingMiddleware`) |
+| [`litebucket` (Python)](python/litebucket) | `0.3.2` | Zero-dependency `ctypes` + stdlib `sqlite3` package for Python 3.9+ (Cloud VFS, 1-PUT CoW branching, Gear 1 WAL replicator, and FastAPI/Starlette ASGI `WriteForwardingMiddleware`) |
+| [`litebucket` (CLI)](https://crates.io/crates/litebucket) | `0.3.2` | Standalone ops & replication CLI (`replicate --metrics-addr`, `run`, `init`, `doctor`, `verify --deep`, `import-litestream`, `repair`, `push`, `pull`, `inspect`, `history`, `sql --at=-10m`, `restore`, `rekey`, `clone`, `branch [--copy]`, `shred`) |
 | [`litebucket-vfs`](https://crates.io/crates/litebucket-vfs) | `0.3.2` | Pure-Rust SQLite VFS (`rusqlite 0.43` / SQLite 3.49+) + selective `"litebucket-router"` OS-passthrough VFS + Disk `WalReplicatorPool` with `litebucket://` URL support, 1-PUT virtual CoW branching (`branch_sqlite_prefix_with_store_keys` with fail-closed multi-level parent GC pins, ambiguous-PUT rollback & self-healing retired-pin cleanup), Primary→Standby push hooks (`set_commit_push_hook`/`notify_remote_commit`) + adaptive standby backoff, zero-mutex `RwLock` warm-read fast path over scan-resistant S3-FIFO L1 cache (1.1M+ QPS), 1-RTT LZ4 inline boot + 1-RTT B-tree spine `.lbp` `boot_pack`, cumulative XOR whole-DB rolling `db_checksum`, causal session bookmarks, O(delta) 10+ GB cold opens, singleflight-coalesced two-phase priority warmup + 4-stream bidirectional readahead + HTTP/2 scan lookahead, LTX2 AES-256-GCM encryption, S3 CAS fencing + Page-1 change-counter commit barrier, self-healing `repair_prefix_with_store`, wall-clock 5m/1h PITR rollups, `statvfs`-guarded L2 cache, and zero-RPO `SIGTERM` drain |
 | [`litebucket-cas`](https://crates.io/crates/litebucket-cas) | `0.1.13` | Pure-Rust HTTP/2 AWS SigV4 S3/R2 client with conditional `If-None-Match` (`304 Not Modified`) polling, ETag normalization & body-draining HTTP/2 keep-alive reuse, isolated `LITEBUCKET_*`/`S3_*`/`LITESTREAM_*`/`FILESYSTEM_*` credential groups, `LARAVEL_CLOUD_DISK_CONFIG` auto-discovery, 3-env AWS defaults, `If-None-Match` / `If-Match` CAS, fenced leases, SSRF protection, and secret zeroization |
 | [`litebucket-handoff`](https://crates.io/crates/litebucket-handoff) | `0.2.0` | Primary/standby handoff controller (`rusqlite 0.43`) for rolling container deploys |

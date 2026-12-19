@@ -1,0 +1,74 @@
+# LiteBucket for Node.js (`node:sqlite`)
+
+Durable SQLite directly on S3 & Cloudflare R2 for **Node.js 24+** — zero sidecar process, zero proxy, zero FUSE.
+
+Uses a single dual-load Rust native library (`litebucket-node`):
+- Registers the `"litebucket"` VFS inside Node's built-in `node:sqlite` (`DatabaseSync#loadExtension`).
+- Exposes N-API bindings sharing the exact same in-process VFS registry, S3-FIFO cache, write-forwarding state, CoW branching, Prometheus metrics, and Gear 1 WAL replicator.
+
+## Cloud VFS Mode (Zero Local Disk)
+
+```js
+import { openDatabase, effectiveTxid, branch, prometheusMetrics } from 'litebucket';
+
+// Uses LITEBUCKET_BUCKET + AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY (+ optional AWS_ENDPOINT_URL)
+const db = openDatabase('myapp/primary', { sync: 'strict' });
+db.exec('CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, name TEXT)');
+db.prepare('INSERT INTO items (name) VALUES (?)').run('hello');
+
+console.log('txid:', effectiveTxid('myapp/primary'));
+
+// Instant 1-PUT virtual Copy-on-Write branch
+branch('myapp/primary', 'myapp/pr-42');
+```
+
+## Persistent Disk Mode (In-Process WAL Replicator, Zero Sidecar)
+
+```js
+import { DatabaseSync } from 'node:sqlite';
+import { startReplicator } from 'litebucket';
+
+const db = new DatabaseSync('/data/app.sqlite3');
+db.exec('PRAGMA journal_mode = WAL');
+
+const rep = startReplicator({
+  dbs: [{ path: '/data/app.sqlite3', prefix: 'myapp/primary' }],
+  interval_ms: 1000,
+});
+
+// ... run your app ...
+
+// Graceful SIGTERM drain (RPO = 0)
+rep.stop();
+```
+
+## Multi-Replica Write-Forwarding Middleware (Express / Node `http` & Hono / Fetch)
+
+Serve reads locally from the in-process S3-FIFO L1 cache (~1 µs) on every replica, automatically forward `POST`/`PUT`/`PATCH`/`DELETE` requests to the active lease holder, stamp HMAC-signed `_lb_txid` read-your-writes cookies, and fail over with zero 502s if the primary crashes:
+
+```js
+import http from 'node:http';
+import { openDatabase } from 'litebucket';
+import { createWriteForwardingMiddleware } from 'litebucket/middleware';
+
+const db = openDatabase('myapp/primary');
+const forward = createWriteForwardingMiddleware({
+  prefix: 'myapp/primary',
+  advertiseAddr: process.env.LITEBUCKET_ADVERTISE_ADDR,
+  secret: process.env.LITEBUCKET_FORWARD_SECRET,
+});
+
+http.createServer((req, res) => {
+  forward(req, res, () => {
+    // Runs on the primary for writes, and locally on any replica for reads
+    if (req.method === 'POST') {
+      db.prepare('INSERT INTO items (name) VALUES (?)').run('hello');
+      res.end('ok');
+    } else {
+      res.end(JSON.stringify(db.prepare('SELECT * FROM items').all()));
+    }
+  });
+}).listen(3000);
+```
+
+For Hono, Cloudflare Workers-style Fetch handlers, or Fastify Web Fetch routers, use `createFetchWriteForwarding({ prefix, ... })`.
