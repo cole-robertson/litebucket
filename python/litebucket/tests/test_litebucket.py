@@ -353,6 +353,37 @@ print(json.dumps({{"before": before, "after": after}}))
         self.assertEqual(verify2.execute("SELECT COUNT(*) FROM memory").fetchone()[0], 2)
         verify2.close()
 
+        # 5. Parallel AI agent 3-way merge + row-level diff + conflict fail-closed & branch-wins!
+        cp_a = store.save_checkpoint("parallel-a", ttl_seconds=60)
+        cp_b = store.save_checkpoint("parallel-b", ttl_seconds=60)
+        ca = store.open_branch(cp_a["prefix"])
+        ca.execute("INSERT INTO memory VALUES (3, 'from-agent-a')")
+        ca.commit()
+        ca.close()
+        cb = store.open_branch(cp_b["prefix"])
+        cb.execute("INSERT INTO memory VALUES (4, 'from-agent-b')")
+        cb.execute("UPDATE memory SET fact = 'updated-by-b' WHERE id = 1")
+        cb.commit()
+        cb.close()
+
+        rdiff = store.diff(cp_b["prefix"], include_tables=True, include_rows=True)
+        self.assertEqual(rdiff["row_diffs"][0]["inserted"], 1)
+        self.assertEqual(rdiff["row_diffs"][0]["modified"], 1)
+
+        m_a = store.merge(cp_a["prefix"], shred_after=True)
+        self.assertEqual(m_a["mode"], "fast_forward")
+        self.assertTrue(m_a["applied"])
+
+        m_b = store.merge(cp_b["prefix"], shred_after=True)
+        self.assertEqual(m_b["mode"], "three_way")
+        self.assertTrue(m_b["applied"])
+        self.assertEqual(m_b["conflicts"], [])
+
+        verify3 = litebucket.connect(base_prefix, sync="strict", disk_cache_mb=0)
+        rows = dict(verify3.execute("SELECT id, fact FROM memory ORDER BY id").fetchall())
+        verify3.close()
+        self.assertEqual(rows, {1: "updated-by-b", 2: "promoted", 3: "from-agent-a", 4: "from-agent-b"})
+
 
 if __name__ == "__main__":
     unittest.main()

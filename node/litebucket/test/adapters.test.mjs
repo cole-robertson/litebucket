@@ -136,6 +136,35 @@ test('Drizzle sqlite-proxy, better-sqlite3 compat, AgentStateBrancher CoW sandbo
     const verifyPromoted = openDatabase(basePrefix, { sync: 'strict', diskCacheMb: 0 });
     assert.equal(verifyPromoted.prepare('SELECT COUNT(*) AS c FROM tasks').get().c, 4);
     verifyPromoted.close();
+
+    // 6. Parallel agent 3-way merge + row-level diff!
+    const { prefix: brA } = agent.fork('parallel-a', { ttlSeconds: 60 });
+    const { prefix: brB } = agent.fork('parallel-b', { ttlSeconds: 60 });
+    const dbA = agent.openBranch(brA);
+    dbA.exec("INSERT INTO tasks (id, title) VALUES (10, 'agent-a-row')");
+    dbA.close();
+    const dbB = agent.openBranch(brB);
+    dbB.exec("INSERT INTO tasks (id, title) VALUES (11, 'agent-b-row')");
+    dbB.exec("UPDATE tasks SET title = 'plan-updated-by-b' WHERE id = 1");
+    dbB.close();
+
+    const rowDiff = agent.diff(brB, { includeTables: true, includeRows: true });
+    assert.equal(rowDiff.row_diffs[0].inserted, 1);
+    assert.equal(rowDiff.row_diffs[0].modified, 1);
+
+    const mergeA = agent.merge(brA, { shredAfter: true });
+    assert.equal(mergeA.mode, 'fast_forward');
+    assert.equal(mergeA.applied, true);
+
+    const mergeB = agent.merge(brB, { shredAfter: true });
+    assert.equal(mergeB.mode, 'three_way');
+    assert.equal(mergeB.applied, true);
+    assert.deepEqual(mergeB.conflicts, []);
+
+    const verifyMerged = openDatabase(basePrefix, { sync: 'strict', diskCacheMb: 0 });
+    assert.equal(verifyMerged.prepare('SELECT COUNT(*) AS c FROM tasks').get().c, 6);
+    assert.equal(verifyMerged.prepare('SELECT title FROM tasks WHERE id = 1').get().title, 'plan-updated-by-b');
+    verifyMerged.close();
   } finally {
     for (const k of Object.keys(process.env)) {
       if (!(k in prevEnv)) delete process.env[k];

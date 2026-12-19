@@ -4,7 +4,7 @@
 
 One tool for both **persistent VPS/Kamal disks** (zero-overhead local SQLite + incremental WAL replication) and **ephemeral cloud containers** (in-process Rust SQLite VFS with lazy 4 KB Range GETs). Explicit, fail-fast configuration — never guesses your storage mode. No Postgres server. No Litestream sidecar. No FUSE. No proxy.
 
-- **Docs & Blog:** [litebucket.dev](https://litebucket.dev) · [Engineering Deep-Dive](https://litebucket.dev/blog/why-litebucket/) ([draft](docs/blog/why-litebucket.md)) · [`llms.txt`](https://litebucket.dev/llms.txt) · [`llms-full.txt`](https://litebucket.dev/llms-full.txt)
+- **Docs, Playground & Blog:** [litebucket.dev](https://litebucket.dev) · **[Interactive Time Machine Playground](https://litebucket.dev/playground/)** · **[AI Agents](https://litebucket.dev/agents/)** · [Engineering Deep-Dive](https://litebucket.dev/blog/why-litebucket/) ([draft](docs/blog/why-litebucket.md)) · [`llms.txt`](https://litebucket.dev/llms.txt) · [`llms-full.txt`](https://litebucket.dev/llms-full.txt)
 - **Live Demos (Laravel Cloud + Cloudflare R2):**
   - **Laravel for Rust + `laravel-tenanted`:** [demo.litebucket.dev](https://demo.litebucket.dev) ([source](https://github.com/cole-robertson/litebucket-laravel-demo))
   - **Ruby on Rails 8 + Inertia (0 local SQLite files):** [litebucket-rails-demo](https://litebucket-rails-demo-production-4vmbpk.laravel.cloud) ([source](https://github.com/cole-robertson/litebucket-rails-demo))

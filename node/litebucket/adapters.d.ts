@@ -47,10 +47,22 @@ export class AgentStateBrancher {
     options?: { ttlSeconds?: number; keepOnSuccess?: boolean }
   ): Promise<{ result: T; branchPrefix: string | null }>;
   reapExpired(options?: { dryRun?: boolean }): Record<string, unknown>;
-  diff(branchPrefix: string, options?: { includeTables?: boolean }): Record<string, unknown>;
+  diff(
+    branchPrefix: string,
+    options?: { includeTables?: boolean; includeRows?: boolean; maxRowsPerTable?: number }
+  ): Record<string, unknown>;
   promote(
     branchPrefix: string,
     options?: { expectParentTxid?: number | null; force?: boolean; shredAfter?: boolean }
+  ): Record<string, unknown>;
+  merge(
+    branchPrefix: string,
+    options?: {
+      baseTxid?: number | null;
+      onConflict?: 'fail' | 'branch-wins' | 'target-wins';
+      dryRun?: boolean;
+      shredAfter?: boolean;
+    }
   ): Record<string, unknown>;
   setTtl(branchPrefix: string, ttlSeconds?: number | null): Record<string, unknown>;
 }

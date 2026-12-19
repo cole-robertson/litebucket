@@ -29,11 +29,11 @@ import { createWriteForwardingMiddleware } from 'litebucket/middleware';
 import { createDrizzleProxy, wrapBetterSqlite3, AgentStateBrancher } from 'litebucket/adapters';
 
 const db = openDatabase('myapp/primary', { sync: 'strict', envelope: true });
-// Git-for-SQLite: 1-PUT CoW branch -> diff -> CAS promote -> reaper
+// Git-for-SQLite: 1-PUT CoW branch -> row-level diff -> CAS promote or 3-way SQL merge -> reaper
 const agent = new AgentStateBrancher('myapp/primary', { defaultTtlSeconds: 3600 });
-const { prefix, report } = agent.fork('pr-42');
-const diff = agent.diff(prefix, { includeTables: true });
-agent.promote(prefix, { expectParentTxid: report.source_txid });
+const { prefix } = agent.fork('pr-42');
+const diff = agent.diff(prefix, { includeRows: true });
+agent.merge(prefix, { onConflict: 'fail', shredAfter: true }); // fast-forward CAS or ACID 3-way SQL merge
 gcBranches('myapp/primary');
 ```
 
@@ -44,14 +44,13 @@ from litebucket.middleware import WriteForwardingMiddleware
 from litebucket.adapters import sqlalchemy_creator, AgentCheckpointStore
 
 conn = litebucket.connect("myapp/primary", sync="strict", envelope=True)
-# AI Agent Git-for-SQLite: 1-PUT CoW sandbox -> diff -> atomic CAS promote (auto-shreds on error)
+# AI Agent Git-for-SQLite: 1-PUT CoW sandbox -> row-level diff -> 3-way SQL merge (auto-shreds on error)
 agent = AgentCheckpointStore("myapp/primary", default_ttl_seconds=3600)
-cp = agent.save_checkpoint("before-tool")
 with agent.branch_sandbox("tool-call-1", keep_on_success=True) as (sandbox_conn, branch_prefix):
     sandbox_conn.execute("UPDATE ...")
     sandbox_conn.commit()
-diff = agent.diff(branch_prefix, include_tables=True)
-agent.promote(branch_prefix, expect_parent_txid=cp["report"]["source_txid"])
+diff = agent.diff(branch_prefix, include_rows=True)
+agent.merge(branch_prefix, on_conflict="fail", shred_after=True)
 ```
 
 ### Ruby on Rails 8+ (`bundle add litebucket`)
@@ -74,12 +73,16 @@ litebucket verify --prefix prod/main --deep --sample-pages 64
 # Migrate from Litestream v0.5+ (local dir or s3://prefix) into LiteBucket
 litebucket import-litestream --from /var/backups/litestream --to prod/main
 
-# Git-for-SQLite: 1-PUT CoW branch, diff, TTL refresh/clear, CAS promote & auto-reaper
+# Git-for-SQLite: 1-PUT CoW branch, row-level diff, TTL, CAS promote, 3-way SQL merge & reaper
 litebucket branch --from prod/main --to preview/pr-42 --ttl 24h
-litebucket diff --from prod/main --to preview/pr-42 --tables
+litebucket diff --from prod/main --to preview/pr-42 --rows
 litebucket ttl --prefix preview/pr-42 --ttl 48h
 litebucket promote --from preview/pr-42 --to prod/main --expect-txid 42
+litebucket merge --from agents/worker-b --to prod/main --on-conflict fail
 litebucket gc-branches --prefix prod/main
+
+# Interactive local Time Machine & Branching Playground UI (zero S3 creds with --memory)
+litebucket playground --memory
 
 # 1-PUT O(1) Envelope KEK rotation (0 chunks rewritten even at 100 GB!)
 LITEBUCKET_PREVIOUS_ENCRYPTION_KEY=<old-kek> LITEBUCKET_ENCRYPTION_KEY=<new-kek> \

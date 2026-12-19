@@ -19,6 +19,7 @@ from . import (
     diff_prefixes,
     gc_branches,
     load,
+    merge_branch,
     promote_branch,
     set_branch_ttl,
     shred_prefix,
@@ -165,9 +166,22 @@ class AgentCheckpointStore:
         """Reap expired checkpoints & sandboxes under ``base_prefix``."""
         return gc_branches(self.base_prefix, dry_run=dry_run)
 
-    def diff(self, branch_prefix: str, *, include_tables: bool = True) -> dict[str, Any]:
+    def diff(
+        self,
+        branch_prefix: str,
+        *,
+        include_tables: bool = True,
+        include_rows: bool = False,
+        max_rows_per_table: int = 200,
+    ) -> dict[str, Any]:
         """Compare ``base_prefix`` against ``branch_prefix`` directly in S3/R2."""
-        return diff_prefixes(self.base_prefix, branch_prefix, include_tables=include_tables)
+        return diff_prefixes(
+            self.base_prefix,
+            branch_prefix,
+            include_tables=include_tables,
+            include_rows=include_rows,
+            max_rows_per_table=max_rows_per_table,
+        )
 
     def promote(
         self,
@@ -185,6 +199,30 @@ class AgentCheckpointStore:
             force=force,
         )
         if shred_after:
+            try:
+                shred_prefix(branch_prefix)
+            except Exception:
+                pass
+        return rep
+
+    def merge(
+        self,
+        branch_prefix: str,
+        *,
+        base_txid: int | None = None,
+        on_conflict: str = "fail",
+        dry_run: bool = False,
+        shred_after: bool = False,
+    ) -> dict[str, Any]:
+        """Logical SQL 3-way merge of a diverged sandbox/checkpoint branch onto ``base_prefix``."""
+        rep = merge_branch(
+            branch_prefix,
+            self.base_prefix,
+            base_txid=base_txid,
+            on_conflict=on_conflict,
+            dry_run=dry_run,
+        )
+        if shred_after and rep.get("applied") and not dry_run:
             try:
                 shred_prefix(branch_prefix)
             except Exception:

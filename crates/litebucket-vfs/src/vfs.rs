@@ -174,6 +174,14 @@ pub struct SnapshotManifest {
     /// master KEK rotation** (`litebucket rekey --envelope`) without rewriting snapshot chunks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrapped_dek: Option<WrappedDek>,
+    /// Original parent prefix from which this branch was forked (preserved across compactions
+    /// and rekeys so 3-way SQL `merge` always knows its lineage even after chunk detachment).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_parent_prefix: Option<String>,
+    /// Exact parent `txid` at the moment this branch was forked (enables automatic common-ancestor
+    /// resolution `parent@fork_txid` during 3-way SQL `merge` via immutable PITR history).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_txid: Option<u64>,
 }
 
 /// Pin marker stored under `{parent_prefix}/branches/{hash}.json` so parent compaction GC never
@@ -1292,7 +1300,7 @@ enum FetchedRemoteFrame {
     },
     ChunkCommit {
         max_txid: u64,
-        manifest: SnapshotManifest,
+        manifest: Box<SnapshotManifest>,
     },
 }
 
@@ -1457,6 +1465,8 @@ struct DbInner {
     manifest_wrapped_dek: Option<WrappedDek>,
     manifest_dek_persisted: bool,
     manifest_expires_at_ms: Option<i64>,
+    manifest_fork_parent_prefix: Option<String>,
+    manifest_fork_txid: Option<u64>,
     allow_plaintext_read: bool,
     advertise_addr: Option<String>,
     known_owner_id: Option<String>,
@@ -1928,6 +1938,12 @@ impl DbInner {
                 validate_snapshot_manifest(&parsed, &prefix_slash, require_encrypted)?;
                 if parsed.expires_at_ms.is_some() {
                     self.manifest_expires_at_ms = parsed.expires_at_ms;
+                }
+                if parsed.fork_parent_prefix.is_some() {
+                    self.manifest_fork_parent_prefix = parsed.fork_parent_prefix.clone();
+                }
+                if parsed.fork_txid.is_some() {
+                    self.manifest_fork_txid = parsed.fork_txid;
                 }
                 if let Some(ref wd) = parsed.wrapped_dek {
                     let kek = self
@@ -3228,6 +3244,8 @@ impl DbInner {
         )?;
         manifest.expires_at_ms = self.manifest_expires_at_ms;
         manifest.wrapped_dek = self.manifest_wrapped_dek.clone();
+        manifest.fork_parent_prefix = self.manifest_fork_parent_prefix.clone();
+        manifest.fork_txid = self.manifest_fork_txid;
         if self.hotlist_enabled {
             self.structural_pages = discovered_structural;
             self.manifest_hot_ranges = manifest.hot_page_ranges.clone();
@@ -3306,7 +3324,7 @@ impl DbInner {
                         self.last_compacted_txid = self.last_compacted_txid.max(cur.snapshot_txid);
                         return Ok(cur);
                     }
-                    // Preserve live manifest envelope DEK & branch TTL across concurrent KEK rotations!
+                    // Preserve live manifest envelope DEK, branch TTL & fork lineage across CAS updates!
                     let mut cas_manifest = manifest.clone();
                     if let Ok(prev) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
                         if prev.wrapped_dek.is_some() {
@@ -3314,6 +3332,12 @@ impl DbInner {
                         }
                         if prev.expires_at_ms.is_some() {
                             cas_manifest.expires_at_ms = prev.expires_at_ms;
+                        }
+                        if prev.fork_parent_prefix.is_some() {
+                            cas_manifest.fork_parent_prefix = prev.fork_parent_prefix.clone();
+                        }
+                        if prev.fork_txid.is_some() {
+                            cas_manifest.fork_txid = prev.fork_txid;
                         }
                     }
                     let cas_bytes = serde_json::to_vec(&cas_manifest).unwrap();
@@ -4932,6 +4956,8 @@ fn build_chunked_manifest_and_upload(
                 parent_prefixes: Vec::new(),
                 expires_at_ms: None,
                 wrapped_dek: None,
+                fork_parent_prefix: None,
+                fork_txid: None,
             },
             BTreeSet::new(),
         ));
@@ -5344,6 +5370,8 @@ fn build_chunked_manifest_and_upload(
             parent_prefixes,
             expires_at_ms: None,
             wrapped_dek: None,
+            fork_parent_prefix: None,
+            fork_txid: None,
         },
         structural_set,
     ))
@@ -5871,6 +5899,8 @@ fn compact_and_gc_detached(
         let g = arc.lock();
         manifest.expires_at_ms = g.manifest_expires_at_ms;
         manifest.wrapped_dek = g.manifest_wrapped_dek.clone();
+        manifest.fork_parent_prefix = g.manifest_fork_parent_prefix.clone();
+        manifest.fork_txid = g.manifest_fork_txid;
     }
     let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
     let mkey = format!("{prefix_slash}manifest.json");
@@ -5901,6 +5931,12 @@ fn compact_and_gc_detached(
                     }
                     if prev.expires_at_ms.is_some() {
                         cas_manifest.expires_at_ms = prev.expires_at_ms;
+                    }
+                    if prev.fork_parent_prefix.is_some() {
+                        cas_manifest.fork_parent_prefix = prev.fork_parent_prefix.clone();
+                    }
+                    if prev.fork_txid.is_some() {
+                        cas_manifest.fork_txid = prev.fork_txid;
                     }
                 }
                 let cas_bytes = serde_json::to_vec(&cas_manifest).unwrap();
@@ -6665,6 +6701,8 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
             parent_prefixes: Vec::new(),
             expires_at_ms: None,
             wrapped_dek: None,
+            fork_parent_prefix: None,
+            fork_txid: None,
         };
         let manifest_json = serde_json::to_vec(&manifest).unwrap();
         let ltx_bytes = encode_chunk_commit_ltx(
@@ -7387,6 +7425,12 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                             if prev.expires_at_ms.is_some() {
                                 cas_manifest.expires_at_ms = prev.expires_at_ms;
                             }
+                            if prev.fork_parent_prefix.is_some() {
+                                cas_manifest.fork_parent_prefix = prev.fork_parent_prefix.clone();
+                            }
+                            if prev.fork_txid.is_some() {
+                                cas_manifest.fork_txid = prev.fork_txid;
+                            }
                         }
                         let cas_json = serde_json::to_vec(&cas_manifest).unwrap();
                         if s3.put_if_match(&mkey, cas_json, &existing.etag).is_ok() {
@@ -7713,6 +7757,8 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                 parent_prefixes: Vec::new(),
                 expires_at_ms: g.manifest_expires_at_ms,
                 wrapped_dek: Some(wd.clone()),
+                fork_parent_prefix: g.manifest_fork_parent_prefix.clone(),
+                fork_txid: g.manifest_fork_txid,
             };
             Some(serde_json::to_vec(&seed).unwrap())
         } else {
@@ -8747,7 +8793,7 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                     };
                     frames.push(FetchedRemoteFrame::ChunkCommit {
                         max_txid: hdr.max_txid,
-                        manifest,
+                        manifest: Box::new(manifest),
                     });
                 } else {
                     frames.push(FetchedRemoteFrame::Standard { key, hdr, pgnos });
@@ -10729,6 +10775,8 @@ impl S3SqliteDb {
             manifest_wrapped_dek: None,
             manifest_dek_persisted: false,
             manifest_expires_at_ms: None,
+            manifest_fork_parent_prefix: None,
+            manifest_fork_txid: None,
             allow_plaintext_read: opts.allow_plaintext_read,
             advertise_addr: opts.advertise_addr.clone(),
             known_owner_id: None,
@@ -11176,6 +11224,8 @@ impl S3SqliteDb {
                 parent_prefixes: Vec::new(),
                 expires_at_ms: g.manifest_expires_at_ms,
                 wrapped_dek: None,
+                fork_parent_prefix: g.manifest_fork_parent_prefix.clone(),
+                fork_txid: g.manifest_fork_txid,
             });
         }
         let total_chunks = cp.div_ceil(chunk_pages);
@@ -11255,6 +11305,8 @@ impl S3SqliteDb {
             parent_prefixes: Vec::new(),
             expires_at_ms: g.manifest_expires_at_ms,
             wrapped_dek: None,
+            fork_parent_prefix: g.manifest_fork_parent_prefix.clone(),
+            fork_txid: g.manifest_fork_txid,
         })
     }
 
@@ -13519,6 +13571,8 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         manifest_wrapped_dek: None,
         manifest_dek_persisted: false,
         manifest_expires_at_ms: None,
+        manifest_fork_parent_prefix: None,
+        manifest_fork_txid: None,
         allow_plaintext_read: false,
         advertise_addr,
         known_owner_id: None,
@@ -15847,6 +15901,8 @@ mod tests {
             parent_prefixes: Vec::new(),
             expires_at_ms: None,
             wrapped_dek: None,
+            fork_parent_prefix: None,
+            fork_txid: None,
         };
         let gc_res = gc_and_rollup_ltx_history_with_config(
             &store4,
@@ -17110,6 +17166,8 @@ mod tests {
             parent_prefixes: Vec::new(),
             expires_at_ms: None,
             wrapped_dek: None,
+            fork_parent_prefix: None,
+            fork_txid: None,
         };
         assert!(validate_snapshot_manifest(&base, "app/", false).is_ok());
 
@@ -17431,6 +17489,8 @@ mod tests {
             parent_prefixes: Vec::new(),
             expires_at_ms: None,
             wrapped_dek: None,
+            fork_parent_prefix: None,
+            fork_txid: None,
         };
         validate_snapshot_manifest(&manifest, "big/", false).unwrap();
     }
@@ -18168,6 +18228,8 @@ mod tests {
             parent_prefixes: Vec::new(),
             expires_at_ms: None,
             wrapped_dek: None,
+            fork_parent_prefix: None,
+            fork_txid: None,
         };
         store
             .put_object("ten-gb/manifest.json", serde_json::to_vec(&manifest).unwrap())

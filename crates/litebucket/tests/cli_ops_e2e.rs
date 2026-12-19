@@ -891,4 +891,216 @@ async fn cli_git_for_sqlite_diff_ttl_and_atomic_promote() {
     assert!(chk.status.success(), "{}", String::from_utf8_lossy(&chk.stderr));
     let chk_json: serde_json::Value = serde_json::from_slice(&chk.stdout).unwrap();
     assert_eq!(chk_json["rows"][0]["c"], 2);
+
+    // 6. Parallel 3-way merge + row-level diff (`diff --rows`) + conflict fail-closed (exit 2) & branch-wins!
+    for br_name in ["gitcli/a", "gitcli/b"] {
+        let out = cli_cmd(&endpoint)
+            .args(["branch", "--from", "gitcli/main", "--to", br_name, "--ttl", "1h"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    assert!(
+        cli_cmd(&endpoint)
+            .args(["sql", "--prefix", "gitcli/a", "--rw", "INSERT INTO items VALUES (10, 'agent-a')"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        cli_cmd(&endpoint)
+            .args(["sql", "--prefix", "gitcli/b", "--rw", "INSERT INTO items VALUES (11, 'agent-b')"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        cli_cmd(&endpoint)
+            .args(["sql", "--prefix", "gitcli/b", "--rw", "UPDATE items SET name = 'v1-b' WHERE id = 1"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let rdiff = cli_cmd(&endpoint)
+        .args(["diff", "--from", "gitcli/main", "--to", "gitcli/b", "--rows"])
+        .output()
+        .unwrap();
+    assert!(rdiff.status.success(), "{}", String::from_utf8_lossy(&rdiff.stderr));
+    let rdiff_json: serde_json::Value = serde_json::from_slice(&rdiff.stdout).unwrap();
+    assert_eq!(rdiff_json["row_diffs"][0]["inserted"], 1);
+    assert_eq!(rdiff_json["row_diffs"][0]["modified"], 1);
+
+    let merge_a = cli_cmd(&endpoint)
+        .args(["merge", "--from", "gitcli/a", "--to", "gitcli/main"])
+        .output()
+        .unwrap();
+    assert!(merge_a.status.success(), "{}", String::from_utf8_lossy(&merge_a.stderr));
+    let ma_json: serde_json::Value = serde_json::from_slice(&merge_a.stdout).unwrap();
+    assert_eq!(ma_json["mode"], "fast_forward");
+
+    let merge_b = cli_cmd(&endpoint)
+        .args(["merge", "--from", "gitcli/b", "--to", "gitcli/main", "--on-conflict", "fail"])
+        .output()
+        .unwrap();
+    assert!(merge_b.status.success(), "{}", String::from_utf8_lossy(&merge_b.stderr));
+    let mb_json: serde_json::Value = serde_json::from_slice(&merge_b.stdout).unwrap();
+    assert_eq!(mb_json["mode"], "three_way");
+    assert_eq!(mb_json["applied"], true);
+
+    // Trigger conflict on id=1 -> default `fail` MUST exit with code 2 and leave main untouched!
+    assert!(
+        cli_cmd(&endpoint)
+            .args(["branch", "--from", "gitcli/main", "--to", "gitcli/c"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        cli_cmd(&endpoint)
+            .args(["sql", "--prefix", "gitcli/main", "--rw", "UPDATE items SET name = 'main-win' WHERE id = 1"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        cli_cmd(&endpoint)
+            .args(["sql", "--prefix", "gitcli/c", "--rw", "UPDATE items SET name = 'c-win' WHERE id = 1"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let conflict_out = cli_cmd(&endpoint)
+        .args(["merge", "--from", "gitcli/c", "--to", "gitcli/main", "--on-conflict", "fail"])
+        .output()
+        .unwrap();
+    assert_eq!(conflict_out.status.code(), Some(2));
+    let c_json: serde_json::Value = serde_json::from_slice(&conflict_out.stdout).unwrap();
+    assert_eq!(c_json["mode"], "conflict");
+    assert_eq!(c_json["conflicts"].as_array().unwrap().len(), 1);
+
+    let resolved = cli_cmd(&endpoint)
+        .args(["merge", "--from", "gitcli/c", "--to", "gitcli/main", "--on-conflict", "branch-wins"])
+        .output()
+        .unwrap();
+    assert!(resolved.status.success(), "{}", String::from_utf8_lossy(&resolved.stderr));
+    let r_json: serde_json::Value = serde_json::from_slice(&resolved.stdout).unwrap();
+    assert_eq!(r_json["applied"], true);
+}
+
+#[tokio::test]
+async fn cli_playground_memory_http_e2e() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_litebucket"))
+        .args(["playground", "--memory", "--listen", &addr.to_string()])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+    let mut ready = false;
+    for _ in 0..40 {
+        if let Ok(resp) = client.get(format!("{base}/api/state?branch=main")).send().await
+            && resp.status().is_success()
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(ready, "litebucket playground server failed to start on {base}");
+
+    // 1. HTML serves live mode bootstrap
+    let html = client.get(format!("{base}/")).send().await.unwrap().text().await.unwrap();
+    assert!(html.contains("LITEBUCKET_PLAYGROUND_MODE = 'live'"));
+
+    // 2. Fork two parallel branches via live HTTP API
+    for br in ["agent-a", "agent-b"] {
+        let r = client
+            .post(format!("{base}/api/branch"))
+            .json(&serde_json::json!({ "from": "main", "name": br, "ttlSeconds": 3600 }))
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success());
+    }
+
+    // 3. Execute parallel SQL on agent-a and agent-b
+    let r_a = client
+        .post(format!("{base}/api/sql"))
+        .json(&serde_json::json!({ "branch": "agent-a", "sql": "UPDATE tasks SET status = 'done' WHERE id = 1;" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(r_a.status().is_success());
+
+    let r_b = client
+        .post(format!("{base}/api/sql"))
+        .json(&serde_json::json!({ "branch": "agent-b", "sql": "UPDATE tasks SET status = 'review' WHERE id = 2;" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(r_b.status().is_success());
+
+    // 4. Row-level diff via live API
+    let diff: serde_json::Value = client
+        .post(format!("{base}/api/diff"))
+        .json(&serde_json::json!({ "base": "main", "branch": "agent-b" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(diff["row_diffs"][0]["modified"], 1);
+
+    // 5. Fast-forward promote agent-a, then 3-way merge agent-b + 1-PUT KEK rotate!
+    let promo: serde_json::Value = client
+        .post(format!("{base}/api/promote"))
+        .json(&serde_json::json!({ "branch": "agent-a", "target": "main" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(promo["applied"], true);
+
+    let merged: serde_json::Value = client
+        .post(format!("{base}/api/merge"))
+        .json(&serde_json::json!({ "branch": "agent-b", "target": "main", "onConflict": "fail" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(merged["mode"], "three_way");
+    assert_eq!(merged["applied"], true);
+
+    let rekeyed: serde_json::Value = client
+        .post(format!("{base}/api/rekey"))
+        .json(&serde_json::json!({ "branch": "main" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rekeyed["branches"][0]["kekVersion"], 2);
+    assert!(rekeyed["stats"]["s3Requests"].as_u64().unwrap() > 0);
+
+    let _ = child.kill();
+    let _ = child.wait();
 }
