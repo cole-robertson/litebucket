@@ -329,6 +329,30 @@ print(json.dumps({{"before": before, "after": after}}))
         self.assertEqual(gc["reaped_prefixes"], [cp["prefix"]])
         self.assertFalse(litebucket.prefix_exists(cp["prefix"]))
 
+        # 4. Git-for-SQLite: save_checkpoint -> speculative write -> diff(tables) -> set_ttl(None) -> atomic promote!
+        cp2 = store.save_checkpoint("step-2", ttl_seconds=60)
+        parent_txid = cp2["report"]["source_txid"]
+        bconn = store.open_branch(cp2["prefix"])
+        bconn.execute("INSERT INTO memory VALUES (2, 'promoted')")
+        bconn.commit()
+        bconn.close()
+
+        ttl_rep = store.set_ttl(cp2["prefix"], None)
+        self.assertTrue(ttl_rep["persistent"])
+
+        diff_rep = store.diff(cp2["prefix"], include_tables=True)
+        self.assertTrue(diff_rep["is_virtual_descendant"])
+        self.assertEqual(diff_rep["changed_tables"][0]["table"], "memory")
+        self.assertEqual(diff_rep["changed_tables"][0]["row_delta"], 1)
+
+        promo = store.promote(cp2["prefix"], expect_parent_txid=parent_txid, shred_after=True)
+        self.assertEqual(promo["new_target_txid"], parent_txid + 1)
+        self.assertFalse(litebucket.prefix_exists(cp2["prefix"]))
+
+        verify2 = litebucket.connect(base_prefix, sync="strict", disk_cache_mb=0)
+        self.assertEqual(verify2.execute("SELECT COUNT(*) FROM memory").fetchone()[0], 2)
+        verify2.close()
+
 
 if __name__ == "__main__":
     unittest.main()

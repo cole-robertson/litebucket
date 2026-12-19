@@ -192,6 +192,29 @@ async fn s3_put_object(
     let mut seq = s3.seq.lock().unwrap();
     *seq += 1;
     let etag = format!("etag-{seq}");
+    if let Some(copy_src) = headers.get("x-amz-copy-source").and_then(|v| v.to_str().ok()) {
+        let trimmed = copy_src.trim_start_matches('/');
+        let src_key = trimmed
+            .split_once('/')
+            .map(|(_, k)| k)
+            .unwrap_or(trimmed);
+        let Some((src_bytes, _)) = objs.get(src_key).cloned() else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        objs.insert(key, (src_bytes, etag.clone()));
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CopyObjectResult><ETag>\"{etag}\"</ETag></CopyObjectResult>"
+        );
+        return (
+            StatusCode::OK,
+            [
+                ("content-type", "application/xml".to_string()),
+                ("etag", format!("\"{etag}\"")),
+            ],
+            xml,
+        )
+            .into_response();
+    }
     objs.insert(key, (body.to_vec(), etag.clone()));
     (StatusCode::OK, [("etag", format!("\"{etag}\""))]).into_response()
 }
@@ -765,4 +788,107 @@ async fn cli_branch_ttl_gc_and_envelope_1put_rekey() {
     let gc_json: serde_json::Value = serde_json::from_slice(&gc_out.stdout).unwrap();
     assert_eq!(gc_json["expired_branches"], 1);
     assert_eq!(gc_json["reaped_prefixes"][0], "ops/pr-99");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_git_for_sqlite_diff_ttl_and_atomic_promote() {
+    let s3 = MockS3::default();
+    let (addr, _srv) = s3.clone().start().await;
+    let endpoint = format!("http://{addr}");
+    let tmp = TempDirGuard::new("git-sqlite-cli");
+
+    let db_path = tmp.path().join("base.sqlite3");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA page_size = 4096;
+             CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+             INSERT INTO items VALUES (1, 'v1');",
+        )
+        .unwrap();
+    }
+
+    assert!(
+        cli_cmd(&endpoint)
+            .args(["push", "--prefix", "gitcli/main", db_path.to_str().unwrap()])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        cli_cmd(&endpoint)
+            .args(["compact", "--prefix", "gitcli/main"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    // 1. Branch with short TTL, then clear TTL with `litebucket ttl --clear`
+    let br = cli_cmd(&endpoint)
+        .args(["branch", "--from", "gitcli/main", "--to", "gitcli/feat", "--ttl", "30m"])
+        .output()
+        .unwrap();
+    assert!(br.status.success(), "{}", String::from_utf8_lossy(&br.stderr));
+    let br_json: serde_json::Value = serde_json::from_slice(&br.stdout).unwrap();
+    let parent_txid = br_json["source_txid"].as_u64().unwrap();
+
+    let ttl_out = cli_cmd(&endpoint)
+        .args(["ttl", "--prefix", "gitcli/feat", "--clear"])
+        .output()
+        .unwrap();
+    assert!(ttl_out.status.success(), "{}", String::from_utf8_lossy(&ttl_out.stderr));
+    let ttl_json: serde_json::Value = serde_json::from_slice(&ttl_out.stdout).unwrap();
+    assert_eq!(ttl_json["persistent"], true);
+
+    // 2. Write on the branch via `litebucket sql --rw`
+    let wr = cli_cmd(&endpoint)
+        .args([
+            "sql",
+            "--prefix",
+            "gitcli/feat",
+            "--rw",
+            "INSERT INTO items VALUES (2, 'from-branch')",
+        ])
+        .output()
+        .unwrap();
+    assert!(wr.status.success(), "{}", String::from_utf8_lossy(&wr.stderr));
+
+    // 3. `litebucket diff --tables` reports `items` modified with +1 row!
+    let diff_out = cli_cmd(&endpoint)
+        .args(["diff", "--from", "gitcli/main", "--to", "gitcli/feat", "--tables"])
+        .output()
+        .unwrap();
+    assert!(diff_out.status.success(), "{}", String::from_utf8_lossy(&diff_out.stderr));
+    let diff_json: serde_json::Value = serde_json::from_slice(&diff_out.stdout).unwrap();
+    assert_eq!(diff_json["is_virtual_descendant"], true);
+    assert_eq!(diff_json["changed_tables"][0]["table"], "items");
+    assert_eq!(diff_json["changed_tables"][0]["row_delta"], 1);
+
+    // 4. `litebucket promote --expect-txid <parent_txid>` atomically promotes branch onto main!
+    let promo_out = cli_cmd(&endpoint)
+        .args([
+            "promote",
+            "--from",
+            "gitcli/feat",
+            "--to",
+            "gitcli/main",
+            "--expect-txid",
+            &parent_txid.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(promo_out.status.success(), "{}", String::from_utf8_lossy(&promo_out.stderr));
+    let promo_json: serde_json::Value = serde_json::from_slice(&promo_out.stdout).unwrap();
+    assert_eq!(promo_json["new_target_txid"], parent_txid + 1);
+
+    // 5. Query `gitcli/main` -> sees promoted row!
+    let chk = cli_cmd(&endpoint)
+        .args(["sql", "--prefix", "gitcli/main", "SELECT COUNT(*) AS c FROM items"])
+        .output()
+        .unwrap();
+    assert!(chk.status.success(), "{}", String::from_utf8_lossy(&chk.stderr));
+    let chk_json: serde_json::Value = serde_json::from_slice(&chk.stdout).unwrap();
+    assert_eq!(chk_json["rows"][0]["c"], 2);
 }

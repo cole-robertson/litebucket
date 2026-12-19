@@ -47,4 +47,10 @@ export class AgentStateBrancher {
     options?: { ttlSeconds?: number; keepOnSuccess?: boolean }
   ): Promise<{ result: T; branchPrefix: string | null }>;
   reapExpired(options?: { dryRun?: boolean }): Record<string, unknown>;
+  diff(branchPrefix: string, options?: { includeTables?: boolean }): Record<string, unknown>;
+  promote(
+    branchPrefix: string,
+    options?: { expectParentTxid?: number | null; force?: boolean; shredAfter?: boolean }
+  ): Record<string, unknown>;
+  setTtl(branchPrefix: string, ttlSeconds?: number | null): Record<string, unknown>;
 }

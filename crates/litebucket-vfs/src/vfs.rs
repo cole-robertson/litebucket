@@ -217,7 +217,7 @@ pub(crate) fn release_retired_branch_pins(
             && let Ok(parent_ps) = crate::ops::canonical_prefix_slash(parent, false)
         {
             let pin_key = branch_pin_object_key(&parent_ps, branch_prefix_slash);
-            for _ in 0..5 {
+            for _ in 0..16 {
                 if matches!(s3.delete_object(&pin_key), Ok(()) | Err(S3Error::NotFound(_))) {
                     break;
                 }
@@ -3353,7 +3353,30 @@ impl DbInner {
                             return Ok(cas_manifest);
                         }
                         Err(S3Error::PreconditionFailed(_)) => continue,
-                        Err(e) => return Err(VfsError::S3(e)),
+                        Err(e) => {
+                            // Ambiguous 503 recovery: if our CAS PUT actually landed in S3 before
+                            // the 503 response, release any newly retired parent branch pins!
+                            if let Ok(prev) = serde_json::from_slice::<SnapshotManifest>(&existing.body)
+                                && !prev.parent_prefixes.is_empty()
+                            {
+                                for _ in 0..4 {
+                                    if let Ok(live) = self.s3.get_object(&mkey) {
+                                        if let Ok(cur) =
+                                            serde_json::from_slice::<SnapshotManifest>(&live.body)
+                                        {
+                                            release_retired_branch_pins(
+                                                self.s3.as_ref(),
+                                                &prefix_slash,
+                                                &prev.parent_prefixes,
+                                                &cur.parent_prefixes,
+                                            );
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                            return Err(VfsError::S3(e));
+                        }
                     }
                 }
                 Err(e) => return Err(VfsError::S3(e)),
@@ -5896,7 +5919,30 @@ fn compact_and_gc_detached(
                         break;
                     }
                     Err(S3Error::PreconditionFailed(_)) => continue,
-                    Err(e) => return Err(VfsError::S3(e)),
+                    Err(e) => {
+                        // Ambiguous 503 recovery: if our CAS PUT actually landed in S3 before
+                        // the 503 response, release any newly retired parent branch pins!
+                        if let Ok(prev) = serde_json::from_slice::<SnapshotManifest>(&existing.body)
+                            && !prev.parent_prefixes.is_empty()
+                        {
+                            for _ in 0..4 {
+                                if let Ok(live) = s3.get_object(&mkey) {
+                                    if let Ok(cur) =
+                                        serde_json::from_slice::<SnapshotManifest>(&live.body)
+                                    {
+                                        release_retired_branch_pins(
+                                            s3.as_ref(),
+                                            prefix_slash,
+                                            &prev.parent_prefixes,
+                                            &cur.parent_prefixes,
+                                        );
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        return Err(VfsError::S3(e));
+                    }
                 }
             }
             Err(e) => return Err(VfsError::S3(e)),
@@ -7303,6 +7349,8 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
 
         // Best-effort monotonic CAS on `manifest.json` so future cold boots see the new chunks in Wave 1!
         if verified_res.is_ok() {
+            let mut observed_prev_parents: Vec<String> = Vec::new();
+            let mut released_pins = false;
             for _ in 0..4 {
                 match s3.get_object(&mkey) {
                     Err(S3Error::NotFound(_)) => {
@@ -7311,10 +7359,26 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                         }
                     }
                     Ok(existing) => {
-                        if let Ok(cur) = serde_json::from_slice::<SnapshotManifest>(&existing.body)
-                            && cur.snapshot_txid >= next_txid {
+                        if let Ok(cur) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
+                            if cur.snapshot_txid >= next_txid {
+                                // Handles ambiguous 503 where our prior `put_if_match` landed in S3!
+                                if !observed_prev_parents.is_empty() && !released_pins {
+                                    release_retired_branch_pins(
+                                        s3.as_ref(),
+                                        &prefix_slash,
+                                        &observed_prev_parents,
+                                        &cur.parent_prefixes,
+                                    );
+                                    released_pins = true;
+                                }
                                 break;
                             }
+                            for p in &cur.parent_prefixes {
+                                if !observed_prev_parents.iter().any(|x| x == p) {
+                                    observed_prev_parents.push(p.clone());
+                                }
+                            }
+                        }
                         let mut cas_manifest = manifest.clone();
                         if let Ok(prev) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
                             if prev.wrapped_dek.is_some() {
@@ -7326,18 +7390,34 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                         }
                         let cas_json = serde_json::to_vec(&cas_manifest).unwrap();
                         if s3.put_if_match(&mkey, cas_json, &existing.etag).is_ok() {
-                            if let Ok(prev) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
+                            if !observed_prev_parents.is_empty() {
                                 release_retired_branch_pins(
                                     s3.as_ref(),
                                     &prefix_slash,
-                                    &prev.parent_prefixes,
+                                    &observed_prev_parents,
                                     &cas_manifest.parent_prefixes,
                                 );
+                                released_pins = true;
                             }
                             break;
                         }
                     }
-                    Err(_) => break,
+                    Err(_) => continue,
+                }
+            }
+            if !observed_prev_parents.is_empty() && !released_pins {
+                for _ in 0..4 {
+                    if let Ok(live) = s3.get_object(&mkey) {
+                        if let Ok(cur) = serde_json::from_slice::<SnapshotManifest>(&live.body) {
+                            release_retired_branch_pins(
+                                s3.as_ref(),
+                                &prefix_slash,
+                                &observed_prev_parents,
+                                &cur.parent_prefixes,
+                            );
+                        }
+                        break;
+                    }
                 }
             }
         }

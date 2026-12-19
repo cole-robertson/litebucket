@@ -148,6 +148,22 @@ def _configure_abi(lib: ctypes.CDLL) -> None:
     lib.litebucket_gc_branches.argtypes = [c_char_p, c_int, ctypes.c_void_p, c_size_t]
     lib.litebucket_gc_branches.restype = c_ssize_t
 
+    lib.litebucket_diff_prefixes.argtypes = [c_char_p, c_char_p, c_int, ctypes.c_void_p, c_size_t]
+    lib.litebucket_diff_prefixes.restype = c_ssize_t
+
+    lib.litebucket_promote_branch.argtypes = [
+        c_char_p,
+        c_char_p,
+        c_int64,
+        c_int,
+        ctypes.c_void_p,
+        c_size_t,
+    ]
+    lib.litebucket_promote_branch.restype = c_ssize_t
+
+    lib.litebucket_set_branch_ttl.argtypes = [c_char_p, c_uint64, ctypes.c_void_p, c_size_t]
+    lib.litebucket_set_branch_ttl.restype = c_ssize_t
+
     lib.litebucket_prometheus_metrics.argtypes = [ctypes.c_void_p, c_size_t]
     lib.litebucket_prometheus_metrics.restype = c_ssize_t
 
@@ -408,6 +424,73 @@ def gc_branches(
     data = json.loads(raw)
     if data.get("ok") is False:
         raise RuntimeError(data.get("error") or "LiteBucket gc_branches failed")
+    return data
+
+
+def diff_prefixes(
+    base_prefix: str,
+    branch_prefix: str,
+    *,
+    include_tables: bool = False,
+) -> dict[str, Any]:
+    """Compare a base prefix and branch prefix directly in S3/R2 (chunk delta + optional table diff)."""
+    raw = _read_c_buf(
+        lambda ptr, cap: _lib().litebucket_diff_prefixes(
+            base_prefix.encode("utf-8"),
+            branch_prefix.encode("utf-8"),
+            1 if include_tables else 0,
+            ptr,
+            cap,
+        )
+    )
+    data = json.loads(raw)
+    if data.get("ok") is False:
+        raise RuntimeError(data.get("error") or "LiteBucket diff_prefixes failed")
+    return data
+
+
+def promote_branch(
+    branch_prefix: str,
+    target_prefix: str,
+    *,
+    expect_target_txid: int | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Atomically CAS fast-forward promote a branch onto a target prefix."""
+    exp = -1 if expect_target_txid is None else int(expect_target_txid)
+    raw = _read_c_buf(
+        lambda ptr, cap: _lib().litebucket_promote_branch(
+            branch_prefix.encode("utf-8"),
+            target_prefix.encode("utf-8"),
+            exp,
+            1 if force else 0,
+            ptr,
+            cap,
+        )
+    )
+    data = json.loads(raw)
+    if data.get("ok") is False:
+        raise RuntimeError(data.get("error") or "LiteBucket promote_branch failed")
+    return data
+
+
+def set_branch_ttl(
+    prefix: str,
+    ttl_seconds: int | None = None,
+) -> dict[str, Any]:
+    """Update or clear (`ttl_seconds=None`) a branch's TTL via 1-PUT `If-Match` CAS."""
+    ttl_u64 = 0 if not ttl_seconds or ttl_seconds <= 0 else int(ttl_seconds)
+    raw = _read_c_buf(
+        lambda ptr, cap: _lib().litebucket_set_branch_ttl(
+            prefix.encode("utf-8"),
+            ttl_u64,
+            ptr,
+            cap,
+        )
+    )
+    data = json.loads(raw)
+    if data.get("ok") is False:
+        raise RuntimeError(data.get("error") or "LiteBucket set_branch_ttl failed")
     return data
 
 

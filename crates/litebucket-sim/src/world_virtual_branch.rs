@@ -309,11 +309,45 @@ pub fn run_virtual_branch_world(
                 ambiguous_put_per_mille: 0,
                 ..faults
             });
-            let has_child_pins = !s3
+            let pin_objs = s3
                 .node_view("shred-chk", false)
                 .list_prefix(&format!("{candidate_prefix}/branches/"))
-                .unwrap_or_default()
-                .is_empty();
+                .unwrap_or_default();
+            let snaps_pfx = format!("{candidate_prefix}/snapshots/");
+            let has_child_pins = pin_objs.iter().any(|p| {
+                if !p.key.ends_with(".json") {
+                    return false;
+                }
+                let view = s3.node_view("shred-chk", false);
+                let Ok(obj) = view.get_object(&p.key) else {
+                    return true;
+                };
+                let Ok(val) = serde_json::from_slice::<serde_json::Value>(&obj.body) else {
+                    return true;
+                };
+                let Some(child) = val.get("branch_prefix").and_then(|v| v.as_str()) else {
+                    return true;
+                };
+                let child_clean = child.trim_matches('/');
+                match view.get_object(&format!("{child_clean}/manifest.json")) {
+                    Ok(m_obj) => {
+                        let Ok(bm) =
+                            serde_json::from_slice::<litebucket_vfs::SnapshotManifest>(&m_obj.body)
+                        else {
+                            return true;
+                        };
+                        bm.parent_prefixes
+                            .iter()
+                            .any(|par| par.trim_matches('/') == candidate_prefix)
+                            || bm.chunks.iter().any(|c| c.key.starts_with(&snaps_pfx))
+                            || bm
+                                .boot_pack_key
+                                .as_deref()
+                                .is_some_and(|k| k.starts_with(&snaps_pfx))
+                    }
+                    Err(_) => false,
+                }
+            });
             match shred_prefix_with_store(s3.node_view("shred", true), &candidate_prefix) {
                 Ok(_) => {
                     if has_child_pins {
@@ -410,9 +444,23 @@ pub fn run_virtual_branch_world(
         .list_prefix(&format!("{parent_prefix}/branches/"))
         .unwrap_or_default();
     if !remaining_pins.is_empty() {
+        let pin_details: Vec<String> = remaining_pins
+            .iter()
+            .map(|o| {
+                let who = s3
+                    .node_view("final-pins", false)
+                    .get_object(&o.key)
+                    .ok()
+                    .and_then(|d| serde_json::from_slice::<serde_json::Value>(&d.body).ok())
+                    .and_then(|v| v.get("branch_prefix").and_then(|s| s.as_str()).map(str::to_string))
+                    .unwrap_or_else(|| o.key.clone());
+                format!("{}({})", o.key, who)
+            })
+            .collect();
         violations.push(format!(
-            "leaked {} branch pin marker(s) under {parent_prefix}/branches/ after shredding all branches",
-            remaining_pins.len()
+            "leaked {} branch pin marker(s) under {parent_prefix}/branches/ after shredding all branches: {}",
+            remaining_pins.len(),
+            pin_details.join(", ")
         ));
     }
 

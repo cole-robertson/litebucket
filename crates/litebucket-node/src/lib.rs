@@ -217,6 +217,58 @@ pub fn gc_branches(parent_prefix: Option<String>, dry_run: Option<bool>) -> Resu
     })
 }
 
+/// Compare a base prefix and branch prefix directly in S3/R2 (chunk delta + optional table row/schema diff).
+#[napi]
+pub fn diff_prefixes(
+    base_prefix: String,
+    branch_prefix: String,
+    include_tables: Option<bool>,
+) -> Result<String> {
+    let c_base = to_cstring(&base_prefix, "base_prefix")?;
+    let c_branch = to_cstring(&branch_prefix, "branch_prefix")?;
+    let inc = c_int::from(include_tables.unwrap_or(false));
+    call_c_string_buf(|ptr, cap| unsafe {
+        litebucket_ext::litebucket_diff_prefixes(c_base.as_ptr(), c_branch.as_ptr(), inc, ptr, cap)
+    })
+}
+
+/// Atomically CAS-promote a branch prefix onto a target prefix (reusing untouched target chunks).
+#[napi]
+pub fn promote_branch(
+    branch_prefix: String,
+    target_prefix: String,
+    expect_target_txid: Option<i64>,
+    force: Option<bool>,
+) -> Result<String> {
+    let c_branch = to_cstring(&branch_prefix, "branch_prefix")?;
+    let c_target = to_cstring(&target_prefix, "target_prefix")?;
+    let exp = expect_target_txid.unwrap_or(-1);
+    let force_i = c_int::from(force.unwrap_or(false));
+    call_c_string_buf(|ptr, cap| unsafe {
+        litebucket_ext::litebucket_promote_branch(
+            c_branch.as_ptr(),
+            c_target.as_ptr(),
+            exp,
+            force_i,
+            ptr,
+            cap,
+        )
+    })
+}
+
+/// Update or clear (`ttl_seconds = null / 0`) the wall-clock TTL on a branch manifest via 1-PUT CAS.
+#[napi]
+pub fn set_branch_ttl(prefix: String, ttl_seconds: Option<f64>) -> Result<String> {
+    let c_prefix = to_cstring(&prefix, "prefix")?;
+    let ttl_u64 = ttl_seconds
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| v as u64)
+        .unwrap_or(0);
+    call_c_string_buf(|ptr, cap| unsafe {
+        litebucket_ext::litebucket_set_branch_ttl(c_prefix.as_ptr(), ttl_u64, ptr, cap)
+    })
+}
+
 /// Render Prometheus metrics (`text/plain; version=0.0.4`) for all open LiteBucket databases.
 #[napi]
 pub fn prometheus_metrics() -> Result<String> {

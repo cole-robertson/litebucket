@@ -24,14 +24,16 @@ LiteBucket runs **SQLite directly on S3, Cloudflare R2, and Laravel Cloud Object
 
 ### Node.js 24+ (`npm install litebucket`)
 ```js
-import { openDatabase, branch, gcBranches } from 'litebucket';
+import { openDatabase, branch, diffPrefixes, promoteBranch, setBranchTtl, gcBranches } from 'litebucket';
 import { createWriteForwardingMiddleware } from 'litebucket/middleware';
 import { createDrizzleProxy, wrapBetterSqlite3, AgentStateBrancher } from 'litebucket/adapters';
 
 const db = openDatabase('myapp/primary', { sync: 'strict', envelope: true });
-// 1-PUT CoW branch with automatic 1h TTL
-branch('myapp/primary', 'myapp/pr-42', { ttlSeconds: 3600 });
-// Reap expired ephemeral branches
+// Git-for-SQLite: 1-PUT CoW branch -> diff -> CAS promote -> reaper
+const agent = new AgentStateBrancher('myapp/primary', { defaultTtlSeconds: 3600 });
+const { prefix, report } = agent.fork('pr-42');
+const diff = agent.diff(prefix, { includeTables: true });
+agent.promote(prefix, { expectParentTxid: report.source_txid });
 gcBranches('myapp/primary');
 ```
 
@@ -42,10 +44,14 @@ from litebucket.middleware import WriteForwardingMiddleware
 from litebucket.adapters import sqlalchemy_creator, AgentCheckpointStore
 
 conn = litebucket.connect("myapp/primary", sync="strict", envelope=True)
-# AI Agent 1-PUT CoW sandbox (auto-shreds on exception, TTL reaper for abandoned runs)
+# AI Agent Git-for-SQLite: 1-PUT CoW sandbox -> diff -> atomic CAS promote (auto-shreds on error)
 agent = AgentCheckpointStore("myapp/primary", default_ttl_seconds=3600)
-with agent.branch_sandbox("tool-call-1") as (sandbox_conn, branch_prefix):
+cp = agent.save_checkpoint("before-tool")
+with agent.branch_sandbox("tool-call-1", keep_on_success=True) as (sandbox_conn, branch_prefix):
     sandbox_conn.execute("UPDATE ...")
+    sandbox_conn.commit()
+diff = agent.diff(branch_prefix, include_tables=True)
+agent.promote(branch_prefix, expect_parent_txid=cp["report"]["source_txid"])
 ```
 
 ### Ruby on Rails 8+ (`bundle add litebucket`)
@@ -68,8 +74,11 @@ litebucket verify --prefix prod/main --deep --sample-pages 64
 # Migrate from Litestream v0.5+ (local dir or s3://prefix) into LiteBucket
 litebucket import-litestream --from /var/backups/litestream --to prod/main
 
-# Instant 1-PUT CoW branch with automatic expiration & reaper
+# Git-for-SQLite: 1-PUT CoW branch, diff, TTL refresh/clear, CAS promote & auto-reaper
 litebucket branch --from prod/main --to preview/pr-42 --ttl 24h
+litebucket diff --from prod/main --to preview/pr-42 --tables
+litebucket ttl --prefix preview/pr-42 --ttl 48h
+litebucket promote --from preview/pr-42 --to prod/main --expect-txid 42
 litebucket gc-branches --prefix prod/main
 
 # 1-PUT O(1) Envelope KEK rotation (0 chunks rewritten even at 100 GB!)
