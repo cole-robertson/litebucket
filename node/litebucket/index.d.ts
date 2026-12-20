@@ -146,7 +146,46 @@ export class LocalBranchRepo {
     prId: string,
     options?: LogicalMergeOptions & { shredAfter?: boolean }
   ): Record<string, unknown>;
+  createChangeset(
+    branchName: string,
+    options?: { to?: string; baseRevId?: string | null }
+  ): Record<string, unknown>;
+  listChangesets(options?: { status?: string | null }): Record<string, unknown>[];
+  getChangeset(changesetId: string): Record<string, unknown>;
+  validateChangeset(
+    changesetId: string,
+    options?: LogicalMergeOptions
+  ): Record<string, unknown>;
+  invertChangeset(changesetId: string): Record<string, unknown>;
+  applyChangeset(
+    changesetId: string,
+    options?: LogicalMergeOptions
+  ): Record<string, unknown>;
+  verify(target?: string): Record<string, unknown>;
+  queryReadonly(
+    sql: string,
+    options?: { target?: string; maxRows?: number; timeoutMs?: number }
+  ): Record<string, unknown>;
+  recoverSelective(options: {
+    fromRevId: string;
+    target?: string;
+    repairBranchName?: string | null;
+    tables?: string[];
+    includeModified?: boolean;
+    includeFkDependencies?: boolean;
+    validateSql?: string[];
+    ttlSecs?: number | null;
+    actor?: string;
+  }): Record<string, unknown>;
+  revertRevisions(
+    fromRevId: string,
+    toRevId: string,
+    options?: LogicalMergeOptions & { target?: string }
+  ): Record<string, unknown>;
+  restoreRevision(revId: string, options?: { target?: string }): Record<string, unknown>;
+  auditLog(options?: { limit?: number }): Record<string, unknown>[];
 }
+export const BranchRepository: typeof LocalBranchRepo;
 export function promoteBranch(
   branchPrefix: string,
   targetPrefix: string,

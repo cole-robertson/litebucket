@@ -494,7 +494,136 @@ export class LocalBranchRepo {
       dry_run: dryRun,
     });
   }
+
+  createChangeset(branchName, { to = 'main', baseRevId = null } = {}) {
+    return localOp({
+      op: 'changeset_create',
+      db_path: this.dbPath,
+      branch: branchName,
+      target: to,
+      base_rev_id: baseRevId,
+    });
+  }
+
+  listChangesets({ status = null } = {}) {
+    return localOp({ op: 'changeset_list', db_path: this.dbPath, status });
+  }
+
+  getChangeset(changesetId) {
+    return localOp({ op: 'changeset_get', db_path: this.dbPath, id: changesetId });
+  }
+
+  validateChangeset(
+    changesetId,
+    { granularity = 'column', onConflict = 'fail', conflictOverrides = null, validateSql = null } = {}
+  ) {
+    return localOp({
+      op: 'changeset_validate',
+      db_path: this.dbPath,
+      id: changesetId,
+      granularity,
+      on_conflict: onConflict,
+      conflict_overrides: conflictOverrides,
+      validate_sql: validateSql,
+    });
+  }
+
+  invertChangeset(changesetId) {
+    return localOp({ op: 'changeset_invert', db_path: this.dbPath, id: changesetId });
+  }
+
+  applyChangeset(
+    changesetId,
+    {
+      granularity = 'column',
+      onConflict = 'fail',
+      conflictOverrides = null,
+      validateSql = null,
+      dryRun = false,
+    } = {}
+  ) {
+    return localOp({
+      op: 'changeset_apply',
+      db_path: this.dbPath,
+      id: changesetId,
+      granularity,
+      on_conflict: onConflict,
+      conflict_overrides: conflictOverrides,
+      validate_sql: validateSql,
+      dry_run: dryRun,
+    });
+  }
+
+  verify(target = 'main') {
+    return localOp({ op: 'verify', db_path: this.dbPath, target });
+  }
+
+  queryReadonly(sql, { target = 'main', maxRows = 200, timeoutMs = 2000 } = {}) {
+    return localOp({
+      op: 'query_readonly',
+      db_path: this.dbPath,
+      target,
+      sql,
+      max_rows: maxRows,
+      timeout_ms: timeoutMs,
+    });
+  }
+
+  recoverSelective({
+    fromRevId,
+    target = 'main',
+    repairBranchName = null,
+    tables = [],
+    includeModified = false,
+    includeFkDependencies = true,
+    validateSql = [],
+    ttlSecs = null,
+    actor = 'node',
+  }) {
+    return localOp({
+      op: 'recover_selective',
+      db_path: this.dbPath,
+      from_rev_id: fromRevId,
+      target_branch: target,
+      repair_branch_name: repairBranchName,
+      tables,
+      include_modified: includeModified,
+      include_fk_dependencies: includeFkDependencies,
+      validate_sql: validateSql,
+      ttl_secs: ttlSecs,
+      actor,
+    });
+  }
+
+  revertRevisions(
+    fromRevId,
+    toRevId,
+    { target = 'main', granularity = 'column', onConflict = 'fail', validateSql = null, dryRun = false } = {}
+  ) {
+    return localOp({
+      op: 'revert_revisions',
+      db_path: this.dbPath,
+      from_rev_id: fromRevId,
+      to_rev_id: toRevId,
+      target,
+      granularity,
+      on_conflict: onConflict,
+      validate_sql: validateSql,
+      dry_run: dryRun,
+    });
+  }
+
+  restoreRevision(revId, { target = 'main' } = {}) {
+    return localOp({ op: 'restore_revision', db_path: this.dbPath, rev_id: revId, target });
+  }
+
+  auditLog({ limit = 50 } = {}) {
+    return localOp({ op: 'audit_log', db_path: this.dbPath, limit });
+  }
 }
+
+/** Universal domain-neutral alias for `LocalBranchRepo` (RFC §5). */
+export const BranchRepository = LocalBranchRepo;
 
 export function promoteBranch(
   branchPrefix,

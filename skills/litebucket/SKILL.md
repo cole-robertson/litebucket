@@ -99,8 +99,22 @@ litebucket diff ./app.sqlite3 --from main --to agent-pricing --rows
 litebucket pr create ./app.sqlite3 --from agent-pricing --to main --title "Close deal #1"
 litebucket pr merge ./app.sqlite3 --id pr-... --granularity column \
   --validate-sql "SELECT COUNT(*) FROM deals WHERE amount <= 0" --shred-after
+
+# IMMUTABLE CHANGESETS, SURGICAL HISTORICAL RECOVERY, REVERT & VERIFY
+litebucket changeset create ./app.sqlite3 --from agent-pricing --to main
+litebucket changeset validate ./app.sqlite3 --id cs-... --validate-sql "SELECT COUNT(*) FROM deals WHERE amount <= 0"
+litebucket changeset apply ./app.sqlite3 --id cs-...
+litebucket verify ./app.sqlite3 --target main
+litebucket recover ./app.sqlite3 --from-rev rev-... --table railcars   # surgical FK-aware recovery into repair branch + changeset
+litebucket revert ./app.sqlite3 --from-rev rev-old --to-rev rev-bad
+litebucket audit ./app.sqlite3 --limit 50
 litebucket log ./app.sqlite3 --branch main
 litebucket gc-branches ./app.sqlite3
+
+# SCOPED SQLITE MCP SERVER (least-privilege profiles, SQLite C authorizer, tenant allowlist)
+litebucket mcp --stdio --root ./storage --profile observer --allow-db acme
+litebucket mcp --stdio --root ./storage --profile sandbox  --allow-db acme --actor support-agent
+litebucket mcp --stdio --root ./storage --profile operator --allow-db acme --actor release-bot
 
 # OPTIONAL S3/R2 WAL REPLICATION (coexists with local branching, zero split-brain!)
 litebucket replicate /data --metrics-addr 127.0.0.1:9100 --max-lag-secs 30 -- ./your-app
@@ -118,8 +132,14 @@ litebucket gc-branches --prefix prod/main
 litebucket playground --memory
 ```
 
-## 5. Key Rules & Gotchas
-- **SQL invariant queries (`--validate-sql`):** Violation-detector semantics (like `PRAGMA foreign_key_check`) — returning 0 rows, `0`, or `NULL` **passes**; returning any non-zero integer or non-empty string rolls back the merge atomically inside `BEGIN IMMEDIATE` before `COMMIT`.
+## 5. Progressive References
+- [references/local-sqlite.md](references/local-sqlite.md) — Native local branching, fail-closed durable checkpoints, zero-TOCTOU dirty-table fencing, relational FK/generated-column/FTS5 semantics.
+- [references/changesets-and-recovery.md](references/changesets-and-recovery.md) — Immutable changesets, Data PR adapters, surgical historical recovery (`recover` / `revert`), and `_litebucket_outbox` side-effect isolation.
+- [references/mcp-and-security.md](references/mcp-and-security.md) — Scoped stdio MCP server, 4 capability profiles, SQLite C authorizer, and audit trail.
+
+## 6. Key Rules & Gotchas
+- **Build on primitives (`BranchRepository` / `LocalBranchRepo` + `changeset`):** Use immutable changesets when applications own custom approval models (billing adjustments, draft publications, remediation requests); `DataPullRequest` is an optional workflow adapter on top.
+- **SQL invariant queries (`--validate-sql`):** Violation-detector semantics (like `PRAGMA foreign_key_check`) — returning 0 rows, `0`, or `NULL` **passes**; returning any non-zero integer or non-empty string rolls back the merge atomically inside `BEGIN IMMEDIATE` before `COMMIT`. Foreign keys (`PRAGMA foreign_keys = ON` + `PRAGMA foreign_key_check`) are enforced automatically on every merge.
 - **PITR timestamps:** Use `-10m`, `-2h`, `-7d`, or RFC3339 with `--at=-10m` (`=` required so CLI parsers don't treat `-10m` as a flag).
 - **Never call `flush_all_open_dbs()` in HTTP handlers** — use `flush_prefix()` / `with_durable_commit()` so the write lease stays held.
 - **For `sqlx-sqlite` (Rust):** Never construct raw `?prefix=` query strings; use `laravel_litebucket::database_url(...)` / `t.litebucket()`.

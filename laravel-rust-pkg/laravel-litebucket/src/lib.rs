@@ -60,20 +60,25 @@ use litebucket_cas::{BlockingObjectStore, BlockingS3Client, FencedLease, S3Clien
 use litebucket_vfs::{DefaultVfsDefaults, S3SqliteDb, S3VfsOptions};
 
 pub use litebucket_vfs::{
-    CdcCommitEvent, CloneReport, CompactGcReport, DataPullRequest, EncryptionKey, InspectReport,
-    LocalBranchInfo, LocalBranchRepo, LocalDiffReport, LocalGcReport, LocalMergeReport,
-    LocalRepoInitReport, LocalRevisionInfo, LogicalMergeOptions, LtxFrameInfo, MergeConflict,
-    MergeConflictPolicy, MergeGranularity, MergeReport, PullReport, RepairReport, SharedRamCache,
-    ShredReport, SnapshotStrategy, SyncMode, VfsError, VfsStats, WarmupMode,
+    BranchRepository, CdcCommitEvent, ChangesetValidationReport, CloneReport, CompactGcReport,
+    DataPullRequest, EncryptionKey, InspectReport, LocalAuditEntry, LocalBranchInfo,
+    LocalBranchRepo, LocalChangesetRecord, LocalDiffReport, LocalGcReport, LocalMergeReport,
+    LocalRepoInitReport, LocalRevisionInfo, LocalVerifyReport, LogicalChangeset,
+    LogicalMergeOptions, LtxFrameInfo, MergeConflict, MergeConflictPolicy, MergeGranularity,
+    MergeReport, OutboxDispatchReport, OutboxEffect, PullReport, ReadOnlyQueryResult,
+    RecoverSelectiveReport, RecoverSelectiveRequest, RepairReport, SharedRamCache, ShredReport,
+    SnapshotStrategy, SqliteSandboxMode, SyncMode, VfsError, VfsStats, WarmupMode,
     all_open_dbs_prometheus_metrics, all_open_dbs_stats, begin_shutdown_drain,
     bookmark_prefix_hash, branch_sqlite_prefix_with_store_keys, catch_up_to_bookmark,
     catch_up_to_txid, current_write_owner_addr, current_write_owner_addr_or_probe, decode_bookmark,
     default_disk_cache_dir, effective_txid_for_prefix, encode_bookmark, flush_all_open_dbs,
-    flush_prefix, flush_staged_dbs, invalidate_cached_write_owner, is_draining,
-    merge_branch_with_store_opts, notify_remote_commit, parse_litebucket_url, pull_sqlite_file,
-    record_deferred_side_effect, repair_prefix_with_store, repair_prefix_with_store_opts,
-    sanitize_tenant_id, set_commit_push_hook, set_global_ram_cache_mb, sweep_orphaned_caches,
-    try_flush_all_open_dbs, validate_local_branch_name,
+    flush_prefix, flush_staged_dbs, install_query_budget, install_sqlite_authorizer,
+    invalidate_cached_write_owner, is_draining, merge_branch_with_store_opts, notify_remote_commit,
+    parse_litebucket_url, pull_sqlite_file, record_deferred_side_effect,
+    record_deferred_side_effect_with_key, repair_prefix_with_store,
+    repair_prefix_with_store_opts, sanitize_tenant_id, set_commit_push_hook,
+    set_global_ram_cache_mb, stream_sha256_file, sweep_orphaned_caches, try_flush_all_open_dbs,
+    validate_local_branch_name,
 };
 
 tokio::task_local! {
