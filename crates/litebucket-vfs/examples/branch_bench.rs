@@ -388,8 +388,44 @@ fn main() {
     let sparse_full_ms = t_sparse_full.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(sparse_full.row_diffs[0].modified, 1);
 
+    // P1-06: Compare full-file PageMerkle / SHA-256 vs O(modified pages) incremental PageMerkle
+    let t_mfull = Instant::now();
+    let (base_merkle, base_merkle_stats) =
+        litebucket_vfs::PageMerkleIndex::compute_full(&sparse_db).unwrap();
+    let merkle_full_ms = t_mfull.elapsed().as_secs_f64() * 1000.0;
+
+    let t_minc = Instant::now();
+    let (inc_merkle, inc_merkle_stats) = litebucket_vfs::PageMerkleIndex::compute_incremental(
+        &sparse_db,
+        std::path::Path::new(&sparse_br.path),
+        &base_merkle,
+    )
+    .unwrap();
+    let merkle_inc_ms = t_minc.elapsed().as_secs_f64() * 1000.0;
+    let (verify_full_merkle, _) =
+        litebucket_vfs::PageMerkleIndex::compute_full(std::path::Path::new(&sparse_br.path))
+            .unwrap();
+    assert_eq!(inc_merkle.root_sha256, verify_full_merkle.root_sha256);
+
+    let peak_rss_kb: i64 = {
+        #[cfg(target_os = "linux")]
+        {
+            let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+            if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } == 0 {
+                usage.ru_maxrss
+            } else {
+                0
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            0
+        }
+    };
+
     let report = serde_json::json!({
         "benchmark_labels_note": "Separates local filesystem execution (reflink + FIEMAP or backup fallback) from in-memory Cloud VFS engine overhead. Real S3/R2 latency adds network RTT (~15-60 ms per manifest/pin PUT).",
+        "process_peak_rss_mb": (peak_rss_kb as f64 / 1024.0 * 100.0).round() / 100.0,
         "local_native": {
             "storage_mode": format!("local_disk_{fork_strategy}"),
             "db_bytes": db_bytes,
@@ -423,6 +459,13 @@ fn main() {
             "diff_fiemap_rowid_narrowed_ms": (sparse_opt_ms * 100.0).round() / 100.0,
             "diff_full_table_scan_ms": (sparse_full_ms * 100.0).round() / 100.0,
             "speedup_x": ((sparse_full_ms / sparse_opt_ms.max(0.001)) * 100.0).round() / 100.0,
+            "page_merkle_full_ms": (merkle_full_ms * 100.0).round() / 100.0,
+            "page_merkle_full_bytes_read": base_merkle_stats.bytes_read,
+            "page_merkle_incremental_ms": (merkle_inc_ms * 100.0).round() / 100.0,
+            "page_merkle_incremental_pages_hashed": inc_merkle_stats.pages_hashed,
+            "page_merkle_incremental_pages_reused": inc_merkle_stats.pages_reused,
+            "page_merkle_incremental_bytes_read": inc_merkle_stats.bytes_read,
+            "page_merkle_incremental_bytes_skipped_fiemap": inc_merkle_stats.bytes_skipped_via_fiemap,
         },
         "cloud_vfs_in_memory_engine_overhead": {
             "note": "In-memory object store (engine CPU/manifest overhead only — excludes S3/R2 network RTT)",

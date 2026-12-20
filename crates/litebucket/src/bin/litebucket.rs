@@ -552,7 +552,7 @@ fn cmd_audit(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + S
 
 fn cmd_mcp(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     let root_raw = flag_val(args, "--root")
-        .ok_or("usage: litebucket mcp --stdio --root <dir> [--profile observer|sandbox|operator|admin] [--actor <name>] [--allow-db <name>]...")?;
+        .ok_or("usage: litebucket mcp --stdio --root <dir> [--profile observer|sandbox|operator|admin] [--actor <name>] [--allow-db <name>]... [--policy-file <path>] [--deny-table <tbl>]...")?;
     let profile_raw = flag_val(args, "--profile").unwrap_or_else(|| "observer".into());
     let profile = mcp::McpProfile::parse(&profile_raw)?;
     let mut cfg = mcp::McpServerConfig::new(PathBuf::from(root_raw), profile);
@@ -562,6 +562,32 @@ fn cmd_mcp(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Syn
     let allow_dbs = flag_vals(args, "--allow-db");
     if !allow_dbs.is_empty() {
         cfg.allowed_dbs = Some(allow_dbs.into_iter().collect());
+    }
+    if let Some(policy_path) = flag_val(args, "--policy-file") {
+        let raw = std::fs::read_to_string(&policy_path)?;
+        cfg.policy = serde_json::from_str(&raw)?;
+    }
+    for tbl in flag_vals(args, "--deny-table") {
+        cfg.policy.table_policy.denied_tables.insert(tbl);
+    }
+    let allow_tables = flag_vals(args, "--allow-table");
+    if !allow_tables.is_empty() {
+        cfg.policy.table_policy.allowed_tables = Some(allow_tables.into_iter().collect());
+    }
+    let allow_branches = flag_vals(args, "--allow-branch");
+    if !allow_branches.is_empty() {
+        cfg.policy.allowed_branches = Some(allow_branches.into_iter().collect());
+    }
+    if let Some(tok) = flag_val(args, "--require-apply-token") {
+        cfg.policy.require_approval_token_for_apply = Some(tok);
+    }
+    if let Some(tok) = flag_val(args, "--require-restore-token") {
+        cfg.policy.require_approval_token_for_restore = Some(tok);
+    }
+    if let Some(ms_raw) = flag_val(args, "--query-timeout-ms") {
+        cfg.query_timeout_ms = ms_raw
+            .parse::<u64>()
+            .map_err(|_| format!("invalid --query-timeout-ms '{ms_raw}'"))?;
     }
     let server = mcp::McpServer::new(cfg)?;
     server.run_stdio()?;

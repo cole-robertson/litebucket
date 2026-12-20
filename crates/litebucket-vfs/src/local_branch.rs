@@ -28,12 +28,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::logical::{
-    DirtyScopeHint, LogicalChangeset, LogicalMergeOptions, MergeConflict, SqliteSandboxMode,
-    TableDiffEntry, TableRowDiff, apply_merge_plan_body_and_validate, build_logical_changeset,
-    compute_dirty_scope_from_modified_pages, diff_connections_scoped, diff_sqlite_file_pages,
-    install_query_budget, install_sqlite_authorizer, invert_logical_changeset, merge_dirty_scopes,
-    plan_changeset_against_target, plan_three_way_merge, quote_sql_ident, read_sqlite_file_page,
-    verify_foreign_keys_in_tx,
+    ChangesetApplyMode, ChangesetApprovalBinding, DirtyScopeHint, LogicalChangeset,
+    LogicalMergeOptions, MergeConflict, PageMerkleIndex, PageMerkleStats, SqliteSandboxMode,
+    SqliteTableAccessPolicy, TableDiffEntry, TableRowDiff, apply_merge_plan_body_and_validate,
+    build_logical_changeset, compute_dirty_scope_from_modified_pages, diff_connections_scoped,
+    diff_sqlite_file_pages, install_query_budget, install_sqlite_authorizer,
+    install_sqlite_authorizer_with_policy, invert_logical_changeset, merge_dirty_scopes, plan_changeset_against_target,
+    plan_three_way_merge, quote_sql_ident, read_sqlite_file_page, verify_foreign_keys_in_tx,
 };
 use crate::ops::format_ts_iso;
 use crate::vfs::VfsError;
@@ -58,6 +59,70 @@ fn should_fail_durable_sync_for_test() -> bool {
 pub struct MergeBarrierHooks<'a> {
     pub on_before_target_snapshot: Option<&'a dyn Fn()>,
     pub on_after_target_snapshot_before_lock: Option<&'a dyn Fn()>,
+}
+
+/// Optional deterministic barrier hooks for testing production restore linearization (P0-04).
+#[derive(Default)]
+pub struct RestoreBarrierHooks<'a> {
+    pub on_after_exclusive_lock: Option<&'a dyn Fn()>,
+    pub on_after_pre_checkpoint: Option<&'a dyn Fn()>,
+    pub on_after_backup_before_release: Option<&'a dyn Fn()>,
+}
+
+/// Options controlling fenced point-in-time restoration (P0-04).
+#[derive(Debug, Clone, Default)]
+pub struct RestoreOptions {
+    /// Optional optimistic CAS fence: refuse restore if `target_branch`'s current catalog
+    /// `head_rev_id` does not match this revision ID.
+    pub expected_head_rev_id: Option<String>,
+}
+
+/// Detailed report returned by [`LocalBranchRepo::restore_revision_with_options`] including both
+/// the mandatory pre-restore safety checkpoint and the post-restore revision (P0-04).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalRestoreReport {
+    pub target_branch: String,
+    pub restored_from_rev_id: String,
+    pub pre_restore_rev: LocalRevisionInfo,
+    pub restored_rev: LocalRevisionInfo,
+}
+
+/// Options governing atomic outbox claiming, expiring leases, retries, dead-lettering, and
+/// authorized target branches (P0-01).
+///
+/// **Delivery contract:** Explicit **at-least-once** delivery. A crash after the handler succeeds
+/// externally but before the local commit marks `dispatched` causes redelivery once `lease_ms`
+/// expires; receivers MUST deduplicate irreversible effects using [`OutboxEffect::idempotency_key`].
+#[derive(Debug, Clone)]
+pub struct OutboxDispatchOptions {
+    pub worker_id: String,
+    pub lease_ms: i64,
+    pub max_attempts: u32,
+    pub base_backoff_ms: i64,
+    pub max_backoff_ms: i64,
+    pub batch_size: usize,
+    /// Branches authorized for side-effect dispatch (defaults to `{"main"}` so speculative
+    /// branches can NEVER accidentally fire external webhooks/emails/payments).
+    pub authorized_branches: BTreeSet<String>,
+    /// Optional clock override for deterministic lease-expiry & backoff tests.
+    pub now_ms_override: Option<i64>,
+}
+
+impl Default for OutboxDispatchOptions {
+    fn default() -> Self {
+        let mut authorized_branches = BTreeSet::new();
+        authorized_branches.insert("main".to_string());
+        Self {
+            worker_id: format!("worker-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
+            lease_ms: 30_000,
+            max_attempts: 5,
+            base_backoff_ms: 0,
+            max_backoff_ms: 60_000,
+            batch_size: 100,
+            authorized_branches,
+            now_ms_override: None,
+        }
+    }
 }
 
 /// Snapshot physical strategy actually executed by the local backend.
@@ -351,6 +416,10 @@ pub struct OutboxDispatchReport {
     pub target_branch: String,
     pub dispatched: usize,
     pub failed: usize,
+    #[serde(default)]
+    pub dead_lettered: usize,
+    #[serde(default)]
+    pub reclaimed_expired: usize,
     pub skipped_already_dispatched: usize,
 }
 
@@ -761,6 +830,185 @@ impl LocalBranchRepo {
             label,
         );
 
+        Ok(LocalRevisionInfo {
+            rev_id,
+            branch_name: branch_name.to_string(),
+            snapshot_path: snap_path.display().to_string(),
+            label: label.map(str::to_string),
+            parent_rev_id: Some(prev_head),
+            strategy: strategy.as_str().to_string(),
+            bytes_copied,
+            sha256,
+            created_at_ms: now_ms,
+            created_at_iso: format_ts_iso(now_ms),
+        })
+    }
+
+    /// P1-06: Capture a named immutable checkpoint revision using **incremental page-level
+    /// Merkle identity** (`O(modified pages)` when a parent Merkle index exists instead of
+    /// full-file SHA-256 scanning). Stores the page Merkle index in
+    /// `.litebucket/revisions/<rev_id>.merkle.json` and records the deterministic `root_sha256`.
+    pub fn checkpoint_with_merkle(
+        &self,
+        branch_name: &str,
+        label: Option<&str>,
+    ) -> Result<(LocalRevisionInfo, PageMerkleIndex, PageMerkleStats), VfsError> {
+        let cat = self.open_catalog()?;
+        let (br_path_str, prev_head): (String, String) = cat
+            .query_row(
+                "SELECT path, head_rev_id FROM branches WHERE name = ?1 AND status = 'active'",
+                params![branch_name],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                VfsError::S3(S3Error::NotFound(format!(
+                    "local branch '{branch_name}' not found"
+                )))
+            })?;
+        let parent_snap_path: Option<String> = cat
+            .query_row(
+                "SELECT snapshot_path FROM revisions WHERE rev_id = ?1",
+                params![prev_head],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        let rev_id = new_rev_id();
+        let snap_path = self.revisions_dir().join(format!("{rev_id}.sqlite3"));
+        let (strategy, bytes_copied) =
+            capture_consistent_snapshot(Path::new(&br_path_str), &snap_path)?;
+
+        let parent_merkle_path = self.revisions_dir().join(format!("{prev_head}.merkle.json"));
+        let (merkle, stats) = if let (Some(p_snap), Ok(raw)) =
+            (parent_snap_path.as_deref(), fs::read(&parent_merkle_path))
+            && let Ok(parent_idx) = serde_json::from_slice::<PageMerkleIndex>(&raw)
+            && Path::new(p_snap).exists()
+        {
+            PageMerkleIndex::compute_incremental(Path::new(p_snap), &snap_path, &parent_idx)?
+        } else {
+            PageMerkleIndex::compute_full(&snap_path)?
+        };
+        let merkle_path = self.revisions_dir().join(format!("{rev_id}.merkle.json"));
+        if let Ok(bytes) = serde_json::to_vec(&merkle) {
+            let _ = fs::write(&merkle_path, bytes);
+        }
+
+        let now_ms = Utc::now().timestamp_millis();
+        cat.execute("BEGIN IMMEDIATE", [])?;
+        let res: Result<(), VfsError> = (|| {
+            cat.execute(
+                "INSERT INTO revisions (rev_id, branch_name, snapshot_path, label, parent_rev_id, strategy, bytes_copied, sha256, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    rev_id,
+                    branch_name,
+                    snap_path.display().to_string(),
+                    label,
+                    prev_head,
+                    strategy.as_str(),
+                    bytes_copied as i64,
+                    merkle.root_sha256,
+                    now_ms
+                ],
+            )?;
+            cat.execute(
+                "UPDATE branches SET head_rev_id = ?1 WHERE name = ?2",
+                params![rev_id, branch_name],
+            )?;
+            Ok(())
+        })();
+        if let Err(e) = res {
+            let _ = cat.execute("ROLLBACK", []);
+            let _ = fs::remove_file(&snap_path);
+            let _ = fs::remove_file(&merkle_path);
+            return Err(e);
+        }
+        cat.execute("COMMIT", [])?;
+        drop(cat);
+        self.record_audit(
+            "local",
+            "branch",
+            "checkpoint",
+            branch_name,
+            Some(&rev_id),
+            None,
+            "allowed",
+            label,
+        );
+        let rev = LocalRevisionInfo {
+            rev_id,
+            branch_name: branch_name.to_string(),
+            snapshot_path: snap_path.display().to_string(),
+            label: label.map(str::to_string),
+            parent_rev_id: Some(prev_head),
+            strategy: strategy.as_str().to_string(),
+            bytes_copied,
+            sha256: merkle.root_sha256.clone(),
+            created_at_ms: now_ms,
+            created_at_iso: format_ts_iso(now_ms),
+        };
+        Ok((rev, merkle, stats))
+    }
+
+    /// Capture a durable revision directly from an ALREADY-OPEN, exclusively-locked connection
+    /// (`conn`) — used by P0-04 fenced restoration so zero concurrent writes can interleave!
+    fn checkpoint_with_locked_conn(
+        &self,
+        branch_name: &str,
+        br_path: &Path,
+        conn: &Connection,
+        label: Option<&str>,
+    ) -> Result<LocalRevisionInfo, VfsError> {
+        let cat = self.open_catalog()?;
+        let prev_head: String = cat
+            .query_row(
+                "SELECT head_rev_id FROM branches WHERE name = ?1 AND status = 'active'",
+                params![branch_name],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                VfsError::S3(S3Error::NotFound(format!(
+                    "local branch '{branch_name}' not found"
+                )))
+            })?;
+        let rev_id = new_rev_id();
+        let snap_path = self.revisions_dir().join(format!("{rev_id}.sqlite3"));
+        let (strategy, bytes_copied) =
+            capture_consistent_snapshot_with_conn(br_path, conn, &snap_path, true)?;
+        let sha256 = stream_sha256_file(&snap_path)?;
+        let now_ms = Utc::now().timestamp_millis();
+
+        cat.execute("BEGIN IMMEDIATE", [])?;
+        let res: Result<(), VfsError> = (|| {
+            cat.execute(
+                "INSERT INTO revisions (rev_id, branch_name, snapshot_path, label, parent_rev_id, strategy, bytes_copied, sha256, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    rev_id,
+                    branch_name,
+                    snap_path.display().to_string(),
+                    label,
+                    prev_head,
+                    strategy.as_str(),
+                    bytes_copied as i64,
+                    sha256,
+                    now_ms
+                ],
+            )?;
+            cat.execute(
+                "UPDATE branches SET head_rev_id = ?1 WHERE name = ?2",
+                params![rev_id, branch_name],
+            )?;
+            Ok(())
+        })();
+        if let Err(e) = res {
+            let _ = cat.execute("ROLLBACK", []);
+            let _ = fs::remove_file(&snap_path);
+            return Err(e);
+        }
+        cat.execute("COMMIT", [])?;
         Ok(LocalRevisionInfo {
             rev_id,
             branch_name: branch_name.to_string(),
@@ -1220,6 +1468,7 @@ impl LocalBranchRepo {
             &base_rev_id,
             opts,
             None,
+            None,
             hooks,
         )
     }
@@ -1246,6 +1495,7 @@ impl LocalBranchRepo {
         base_rev_id: &str,
         opts: &LogicalMergeOptions,
         idempotency_key: Option<&str>,
+        exact_target_sha256: Option<&str>,
         hooks: &MergeBarrierHooks<'_>,
     ) -> Result<LocalMergeReport, VfsError> {
         let cat = self.open_catalog()?;
@@ -1459,6 +1709,20 @@ impl LocalBranchRepo {
                 if prev_fk != 0 { "ON" } else { "OFF" }
             ));
         };
+
+        // P0-03 Exact-mode target drift fence inside BEGIN IMMEDIATE (zero TOCTOU!):
+        // When the approved changeset requires `ChangesetApplyMode::Exact`, verify that
+        // `target_branch` has NOT advanced by even a single byte/commit since review!
+        if let Some(expected_tgt_sha) = exact_target_sha256 {
+            let actual_tgt_sha = stream_sha256_file(&snap_target)?;
+            if !fence_intact || actual_tgt_sha != expected_tgt_sha {
+                let _ = target_conn.execute_batch("ROLLBACK;");
+                restore_fk(&target_conn);
+                return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+                    "target branch '{target_branch}' advanced since exact changeset review (expected target sha {expected_tgt_sha}, got {actual_tgt_sha}, fence_intact={fence_intact}); renewed approval required"
+                ))));
+            }
+        }
 
         let plan = match plan_three_way_merge(&c_base, &target_conn, &c_branch, &plan_opts) {
             Ok(p) => p,
@@ -1759,6 +2023,29 @@ impl LocalBranchRepo {
         target_branch: &str,
         base_rev_override: Option<&str>,
     ) -> Result<LocalChangesetRecord, VfsError> {
+        self.create_changeset_with_binding(
+            branch_name,
+            target_branch,
+            base_rev_override,
+            ChangesetApplyMode::Reconcile,
+            &LogicalMergeOptions::default(),
+            None,
+        )
+    }
+
+    /// Create an immutable, content-addressed [`LogicalChangeset`] whose SHA-256 digest
+    /// cryptographically binds `target_branch`, live target state hash (`target_head_sha256`),
+    /// `apply_mode` (`Exact` vs `Reconcile`), conflict `policy`, `granularity`, `allowed_tables`,
+    /// `validate_sql`, and permitted `conflict_overrides` (P0-03).
+    pub fn create_changeset_with_binding(
+        &self,
+        branch_name: &str,
+        target_branch: &str,
+        base_rev_override: Option<&str>,
+        apply_mode: ChangesetApplyMode,
+        bound_opts: &LogicalMergeOptions,
+        allowed_tables: Option<BTreeSet<String>>,
+    ) -> Result<LocalChangesetRecord, VfsError> {
         let cat = self.open_catalog()?;
         let (br_parent, br_fork_rev): (Option<String>, Option<String>) = cat
             .query_row(
@@ -1770,6 +2057,18 @@ impl LocalBranchRepo {
             .ok_or_else(|| {
                 VfsError::S3(S3Error::NotFound(format!(
                     "local branch '{branch_name}' not found"
+                )))
+            })?;
+        let target_head_rev_id: String = cat
+            .query_row(
+                "SELECT head_rev_id FROM branches WHERE name = ?1 AND status = 'active'",
+                params![target_branch],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                VfsError::S3(S3Error::NotFound(format!(
+                    "local target branch '{target_branch}' not found"
                 )))
             })?;
         drop(cat);
@@ -1794,6 +2093,9 @@ impl LocalBranchRepo {
         let base_path = PathBuf::from(&base_rev.snapshot_path);
         let source_path = PathBuf::from(&source_rev.snapshot_path);
 
+        // Capture target branch's exact live state hash at review time (used for Exact mode!).
+        let target_head_sha256 = self.branch_state_fingerprint(target_branch)?;
+
         let c_base = Connection::open_with_flags(&base_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let c_src = Connection::open_with_flags(&source_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let dirty_hint = diff_sqlite_file_pages(&base_path, &source_path).and_then(|pgs| {
@@ -1806,7 +2108,7 @@ impl LocalBranchRepo {
             )
             .map(|s| s.dirty_tables)
         });
-        let cs = build_logical_changeset(
+        let mut cs = build_logical_changeset(
             &c_base,
             &c_src,
             &base_rev.rev_id,
@@ -1814,6 +2116,22 @@ impl LocalBranchRepo {
             &source_rev.sha256,
             dirty_hint.as_ref(),
         )?;
+        // Enforce allowed_tables scope immediately at creation time as well as apply time!
+        if let Some(ref allowed) = allowed_tables {
+            verify_changeset_tables_within_scope(&cs, allowed)?;
+        }
+        cs.binding = Some(ChangesetApprovalBinding {
+            target_branch: target_branch.to_string(),
+            target_head_rev_id,
+            target_head_sha256,
+            apply_mode,
+            policy: bound_opts.policy,
+            granularity: bound_opts.granularity,
+            allowed_tables,
+            validator_sqls: bound_opts.validate_sql.clone(),
+            conflict_overrides: bound_opts.conflict_overrides.clone(),
+        });
+        cs.changeset_sha256 = cs.compute_digest();
         let payload_json = serde_json::to_string(&cs)
             .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
         let now_ms = Utc::now().timestamp_millis();
@@ -1954,6 +2272,21 @@ impl LocalBranchRepo {
 
         let target_path = self.branch_path(&rec.target_branch)?;
         let base_rev = self.get_revision(&rec.base_rev_id)?;
+
+        // P0-03: Enforce bound approval contract consistently during validation AND apply!
+        if let Err(e) = verify_opts_against_binding(&rec.changeset, &rec.target_branch, opts) {
+            return Ok(ChangesetValidationReport {
+                changeset_id: rec.id,
+                target_branch: rec.target_branch,
+                valid: false,
+                digest_verified: true,
+                foreign_keys_ok: false,
+                invariants_ok: false,
+                conflicts: Vec::new(),
+                error: Some(e.to_string()),
+            });
+        }
+
         let tmp_dir = self
             .catalog_dir
             .join(format!("tmp-val-{}", uuid::Uuid::new_v4().simple()));
@@ -1961,6 +2294,28 @@ impl LocalBranchRepo {
         let _cleanup = TempDirGuard(tmp_dir.clone());
         let sim_target = tmp_dir.join("sim-target.sqlite3");
         capture_consistent_snapshot_ephemeral(&target_path, &sim_target)?;
+
+        if let Some(ref binding) = rec.changeset.binding
+            && binding.apply_mode == ChangesetApplyMode::Exact
+        {
+            let actual_tgt_sha = stream_sha256_file(&sim_target)?;
+            if actual_tgt_sha != binding.target_head_sha256 {
+                let err_msg = format!(
+                    "target branch '{}' advanced since exact changeset review (expected target sha {}, got {}); renewed approval required",
+                    rec.target_branch, binding.target_head_sha256, actual_tgt_sha
+                );
+                return Ok(ChangesetValidationReport {
+                    changeset_id: rec.id,
+                    target_branch: rec.target_branch,
+                    valid: false,
+                    digest_verified: true,
+                    foreign_keys_ok: true,
+                    invariants_ok: true,
+                    conflicts: Vec::new(),
+                    error: Some(err_msg),
+                });
+            }
+        }
 
         let c_base =
             Connection::open_with_flags(&base_rev.snapshot_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -2036,6 +2391,32 @@ impl LocalBranchRepo {
         self.apply_changeset_with_hooks(changeset_id, opts, &MergeBarrierHooks::default())
     }
 
+    /// Apply a changeset directly using its own cryptographically bound [`ChangesetApprovalBinding`]
+    /// (`policy`, `granularity`, `validator_sqls`, `conflict_overrides`, and `apply_mode`).
+    pub fn apply_changeset_bound(
+        &self,
+        changeset_id: &str,
+        dry_run: bool,
+    ) -> Result<LocalMergeReport, VfsError> {
+        let rec = self.get_changeset(changeset_id)?;
+        let opts = match rec.changeset.binding {
+            Some(ref b) => LogicalMergeOptions {
+                policy: b.policy,
+                granularity: b.granularity,
+                dry_run,
+                conflict_overrides: b.conflict_overrides.clone(),
+                validate_sql: b.validator_sqls.clone(),
+                dirty_tables_hint: None,
+                dirty_row_scopes_hint: None,
+            },
+            None => LogicalMergeOptions {
+                dry_run,
+                ..Default::default()
+            },
+        };
+        self.apply_changeset_with_hooks(changeset_id, &opts, &MergeBarrierHooks::default())
+    }
+
     pub fn apply_changeset_with_hooks(
         &self,
         changeset_id: &str,
@@ -2050,6 +2431,18 @@ impl LocalBranchRepo {
                 "changeset '{changeset_id}' digest verification failed"
             ))));
         }
+        // P0-03: Enforce immutable approval binding (policy, granularity, validators, overrides,
+        // allowed_tables, and Exact vs Reconcile mode) BEFORE claiming or mutating target!
+        verify_opts_against_binding(&rec.changeset, &rec.target_branch, opts)?;
+
+        let exact_target_sha: Option<String> = rec.changeset.binding.as_ref().and_then(|b| {
+            if b.apply_mode == ChangesetApplyMode::Exact {
+                Some(b.target_head_sha256.clone())
+            } else {
+                None
+            }
+        });
+
         let source_rev = self.get_revision(&rec.source_rev_id)?;
         let source_path = PathBuf::from(&source_rev.snapshot_path);
         let actual_src_sha = stream_sha256_file(&source_path)?;
@@ -2099,6 +2492,7 @@ impl LocalBranchRepo {
             } else {
                 Some(changeset_id)
             },
+            exact_target_sha.as_deref(),
             hooks,
         );
 
@@ -2155,7 +2549,14 @@ impl LocalBranchRepo {
         author: &str,
         bound_opts: &LogicalMergeOptions,
     ) -> Result<DataPullRequest, VfsError> {
-        let cs_rec = self.create_changeset(branch_name, target_branch, None)?;
+        let cs_rec = self.create_changeset_with_binding(
+            branch_name,
+            target_branch,
+            None,
+            ChangesetApplyMode::Reconcile,
+            bound_opts,
+            None,
+        )?;
         let diff = self.diff(target_branch, branch_name, true, true, 50)?;
         let id = format!("pr-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
         let now_ms = Utc::now().timestamp_millis();
@@ -2364,6 +2765,7 @@ impl LocalBranchRepo {
             &pr.base_rev_id,
             &effective_opts,
             if opts.dry_run { None } else { Some(&idem_key) },
+            None,
             &MergeBarrierHooks::default(),
         );
 
@@ -2474,7 +2876,14 @@ impl LocalBranchRepo {
         };
 
         let size_bytes = fs::metadata(&inspect_path).map(|m| m.len()).unwrap_or(0);
-        let sha256 = stream_sha256_file(&inspect_path)?;
+        let merkle_sidecar = self
+            .revisions_dir()
+            .join(format!("{target_or_rev}.merkle.json"));
+        let sha256 = if merkle_sidecar.exists() {
+            PageMerkleIndex::compute_full(&inspect_path)?.0.root_sha256
+        } else {
+            stream_sha256_file(&inspect_path)?
+        };
         let digest_matches = expected_sha
             .as_deref()
             .map(|exp| exp == sha256)
@@ -2521,6 +2930,26 @@ impl LocalBranchRepo {
         max_rows: usize,
         timeout_ms: u64,
     ) -> Result<ReadOnlyQueryResult, VfsError> {
+        self.query_readonly_with_policy(
+            rev_or_branch,
+            sql,
+            max_rows,
+            timeout_ms,
+            &SqliteTableAccessPolicy::default(),
+        )
+    }
+
+    /// Same as [`Self::query_readonly`], additionally enforcing a fine-grained
+    /// [`SqliteTableAccessPolicy`] (`allowed_tables` / `denied_tables`) directly inside SQLite's
+    /// C authorizer (P1-05).
+    pub fn query_readonly_with_policy(
+        &self,
+        rev_or_branch: &str,
+        sql: &str,
+        max_rows: usize,
+        timeout_ms: u64,
+        policy: &SqliteTableAccessPolicy,
+    ) -> Result<ReadOnlyQueryResult, VfsError> {
         let t0 = Instant::now();
         let path = if let Ok(rev) = self.get_revision(rev_or_branch) {
             PathBuf::from(rev.snapshot_path)
@@ -2529,7 +2958,7 @@ impl LocalBranchRepo {
         };
         let mut conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         conn.busy_timeout(Duration::from_secs(5))?;
-        install_sqlite_authorizer(&mut conn, SqliteSandboxMode::ReadOnly)?;
+        install_sqlite_authorizer_with_policy(&mut conn, SqliteSandboxMode::ReadOnly, policy)?;
         let timed_out = install_query_budget(&mut conn, Duration::from_millis(timeout_ms.max(100)));
 
         let mut stmt = conn.prepare(sql).map_err(|e| {
@@ -3032,12 +3461,43 @@ impl LocalBranchRepo {
     }
 
     /// Explicit destructive point-in-time restoration of `target_branch` to an immutable
-    /// historical revision (`rev_id`), taking a safety pre-restore checkpoint first!
+    /// historical revision (`rev_id`), taking a fenced pre-restore safety checkpoint first (P0-04).
     pub fn restore_revision(
         &self,
         rev_id: &str,
         target_branch: &str,
     ) -> Result<LocalRevisionInfo, VfsError> {
+        let rep = self.restore_revision_with_options(
+            rev_id,
+            target_branch,
+            &RestoreOptions::default(),
+            &RestoreBarrierHooks::default(),
+        )?;
+        Ok(rep.restored_rev)
+    }
+
+    /// **P0-04 Fenced, Linearizable Production Restoration:**
+    /// 1. Verifies `rev_id` (`PRAGMA integrity_check`, `foreign_key_check`, SHA-256 digest).
+    /// 2. Acquires an exclusive OS restore lock (`.litebucket/restore.lock`) to serialize
+    ///    concurrent restores across threads & processes.
+    /// 3. Pins an unbroken SQLite `PRAGMA locking_mode = EXCLUSIVE` lock on `target_branch`
+    ///    BEFORE taking the pre-restore safety checkpoint — eliminating the TOCTOU window where a
+    ///    concurrent writer could commit between pre-restore checkpoint and backup!
+    /// 4. Optionally enforces `opts.expected_head_rev_id` CAS fence.
+    /// 5. Captures `pre-restore:<rev_id>` directly from the exclusively-locked `dst_conn`.
+    /// 6. Overwrites `dst_conn` atomically via single-step `Backup::step(-1)` + `wal_checkpoint(TRUNCATE)`.
+    /// 7. Captures `restore:<rev_id>` directly from `dst_conn` BEFORE releasing the exclusive lock!
+    ///
+    /// **Linearization guarantee:** Every concurrent writer's committed transaction either lands
+    /// strictly BEFORE the exclusive lock (and is 100% preserved inside `pre_restore_rev`) OR
+    /// blocks until after the restore finishes (applying cleanly on top of the restored state).
+    pub fn restore_revision_with_options(
+        &self,
+        rev_id: &str,
+        target_branch: &str,
+        opts: &RestoreOptions,
+        hooks: &RestoreBarrierHooks<'_>,
+    ) -> Result<LocalRestoreReport, VfsError> {
         let ver = self.verify(rev_id)?;
         if !ver.ok {
             return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
@@ -3045,47 +3505,146 @@ impl LocalBranchRepo {
                 ver.integrity_check, ver.foreign_key_violations, ver.digest_matches
             ))));
         }
-        // Always capture a pre-restore safety checkpoint so restore itself is reversible!
-        let _pre = self.checkpoint(target_branch, Some(&format!("pre-restore:{rev_id}")))?;
+
+        // 1. Serialize concurrent restore callers via OS-level advisory flock.
+        let _restore_lock = ExclusiveFileLock::acquire(&self.catalog_dir.join("restore.lock"))?;
+
         let src_rev = self.get_revision(rev_id)?;
         let dst_path = self.branch_path(target_branch)?;
         let src_conn =
             Connection::open_with_flags(&src_rev.snapshot_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+
+        // 2. Open `dst_conn` and pin an unbroken OS-level SQLite EXCLUSIVE lock!
         let mut dst_conn = Connection::open(&dst_path)?;
         dst_conn.busy_timeout(Duration::from_secs(10))?;
+        let cur_user_ver: i64 =
+            dst_conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+        dst_conn.execute_batch(&format!(
+            "PRAGMA locking_mode = EXCLUSIVE;
+             BEGIN EXCLUSIVE;
+             PRAGMA user_version = {cur_user_ver};
+             COMMIT;"
+        ))?;
+
+        // 3. Optional optimistic head CAS fence (verified while holding exclusive lock!).
+        if let Some(ref expected_head) = opts.expected_head_rev_id {
+            let cat = self.open_catalog()?;
+            let current_head: String = cat.query_row(
+                "SELECT head_rev_id FROM branches WHERE name = ?1 AND status = 'active'",
+                params![target_branch],
+                |r| r.get(0),
+            )?;
+            if &current_head != expected_head {
+                let _ = dst_conn.execute_batch("PRAGMA locking_mode = NORMAL;");
+                return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+                    "restore CAS fence failed on '{target_branch}': expected head '{expected_head}', current head is '{current_head}'"
+                ))));
+            }
+        }
+
+        if let Some(cb) = hooks.on_after_exclusive_lock {
+            cb();
+        }
+
+        // 4. Capture pre-restore safety checkpoint directly from exclusively-locked `dst_conn`!
+        let pre_restore_rev = self.checkpoint_with_locked_conn(
+            target_branch,
+            &dst_path,
+            &dst_conn,
+            Some(&format!("pre-restore:{rev_id}")),
+        )?;
+
+        if let Some(cb) = hooks.on_after_pre_checkpoint {
+            cb();
+        }
+
+        // 5. Overwrite target atomically inside the already-held exclusive lock + truncate WAL.
         {
             let backup = rusqlite::backup::Backup::new(&src_conn, &mut dst_conn)?;
-            backup.run_to_completion(256, Duration::from_millis(2), None)?;
+            backup.step(-1)?;
         }
+        let _ = dst_conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |_| Ok(()));
+
+        if let Some(cb) = hooks.on_after_backup_before_release {
+            cb();
+        }
+
+        // 6. Capture post-restore revision directly from `dst_conn` BEFORE releasing lock!
+        let restored_rev = self.checkpoint_with_locked_conn(
+            target_branch,
+            &dst_path,
+            &dst_conn,
+            Some(&format!("restore:{rev_id}")),
+        )?;
+
+        let _ = dst_conn.execute_batch("PRAGMA locking_mode = NORMAL;");
         drop(dst_conn);
-        let restored = self.checkpoint(target_branch, Some(&format!("restore:{rev_id}")))?;
+
         self.record_audit(
             "local",
             "recovery",
             "restore",
             target_branch,
-            Some(&restored.rev_id),
+            Some(&restored_rev.rev_id),
             None,
             "allowed",
-            Some(rev_id),
+            Some(&format!(
+                "restored_from={rev_id} pre_restore={}",
+                pre_restore_rev.rev_id
+            )),
         );
-        Ok(restored)
+        Ok(LocalRestoreReport {
+            target_branch: target_branch.to_string(),
+            restored_from_rev_id: rev_id.to_string(),
+            pre_restore_rev,
+            restored_rev,
+        })
     }
 
-    /// Dispatch pending `_litebucket_outbox` side effects ONLY from an approved `target_branch`
-    /// (typically `"main"`), enforcing idempotency keys and marking each row `dispatched` or
-    /// `failed` with retry counters (P1-08).
+    /// Dispatch pending `_litebucket_outbox` side effects ONLY from an authorized `target_branch`
+    /// (defaults to `"main"`), using atomic `BEGIN IMMEDIATE` claims, expiring leases, backoff,
+    /// and dead-lettering (P0-01).
     ///
-    /// Effects recorded on unmerged or rejected branches live only inside those branch files and
-    /// are NEVER dispatched!
+    /// **Delivery semantics:** Explicit **at-least-once** delivery. Receivers MUST deduplicate
+    /// irreversible external effects using [`OutboxEffect::idempotency_key`].
     pub fn dispatch_outbox<F>(
         &self,
         target_branch: &str,
+        handler: F,
+    ) -> Result<OutboxDispatchReport, VfsError>
+    where
+        F: FnMut(&OutboxEffect) -> Result<(), String>,
+    {
+        self.dispatch_outbox_with_options(target_branch, &OutboxDispatchOptions::default(), handler)
+    }
+
+    /// Configurable atomic-claim, lease-fenced outbox dispatcher (P0-01).
+    pub fn dispatch_outbox_with_options<F>(
+        &self,
+        target_branch: &str,
+        opts: &OutboxDispatchOptions,
         mut handler: F,
     ) -> Result<OutboxDispatchReport, VfsError>
     where
         F: FnMut(&OutboxEffect) -> Result<(), String>,
     {
+        if !opts.authorized_branches.contains(target_branch) {
+            let msg = format!(
+                "outbox dispatch denied: branch '{target_branch}' is not in authorized_branches"
+            );
+            self.record_audit(
+                &opts.worker_id,
+                "outbox",
+                "dispatch_outbox",
+                target_branch,
+                None,
+                None,
+                "denied",
+                Some(&msg),
+            );
+            return Err(VfsError::S3(S3Error::PreconditionFailed(msg)));
+        }
+
         let conn = self.open_branch_conn(target_branch)?;
         let has_outbox: bool = conn
             .query_row(
@@ -3100,73 +3659,178 @@ impl LocalBranchRepo {
                 target_branch: target_branch.to_string(),
                 dispatched: 0,
                 failed: 0,
+                dead_lettered: 0,
+                reclaimed_expired: 0,
                 skipped_already_dispatched: 0,
             });
         }
         ensure_outbox_columns(&conn)?;
 
-        let skipped: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM _litebucket_outbox WHERE status = 'dispatched'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
+        let now_ms = opts
+            .now_ms_override
+            .unwrap_or_else(|| Utc::now().timestamp_millis());
+        let lease_until = now_ms.saturating_add(opts.lease_ms.max(1));
+        let max_attempts = opts.max_attempts.max(1) as i64;
+        let batch_limit = opts.batch_size.max(1) as i64;
 
-        let mut stmt = conn.prepare(
-            "SELECT rowid, COALESCE(branch, ''), kind, payload_json, COALESCE(idempotency_key, id), status, COALESCE(attempts, 0), created_at_ms
-             FROM _litebucket_outbox WHERE status IN ('pending', 'failed') ORDER BY created_at_ms ASC, rowid ASC",
-        )?;
-        let pending: Vec<OutboxEffect> = stmt
-            .query_map([], |r| {
-                Ok(OutboxEffect {
-                    id: r.get(0)?,
-                    branch: r.get(1)?,
-                    kind: r.get(2)?,
-                    payload_json: r.get(3)?,
-                    idempotency_key: r.get(4)?,
-                    status: r.get(5)?,
-                    attempts: r.get(6)?,
-                    created_at_ms: r.get(7)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(stmt);
+        // 1. ATOMIC CLAIM PHASE inside `BEGIN IMMEDIATE ... COMMIT`:
+        //    Only ONE concurrent dispatcher can claim a given row; expired leases (`lease_until_ms
+        //    <= now_ms`) are safely reclaimed for at-least-once crash recovery!
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let claim_res: Result<(i64, Vec<OutboxEffect>, usize), VfsError> = (|| {
+            let skipped: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM _litebucket_outbox WHERE status = 'dispatched'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
 
+            let mut stmt = conn.prepare(
+                "SELECT rowid, COALESCE(branch, ''), kind, payload_json, COALESCE(idempotency_key, id), status, COALESCE(attempts, 0), created_at_ms
+                 FROM _litebucket_outbox
+                 WHERE COALESCE(attempts, 0) < ?1
+                   AND (
+                        (status IN ('pending', 'failed') AND COALESCE(next_retry_at_ms, 0) <= ?2)
+                     OR (status = 'claimed' AND COALESCE(lease_until_ms, 0) <= ?2)
+                   )
+                 ORDER BY created_at_ms ASC, rowid ASC
+                 LIMIT ?3",
+            )?;
+            let candidates: Vec<OutboxEffect> = stmt
+                .query_map(params![max_attempts, now_ms, batch_limit], |r| {
+                    Ok(OutboxEffect {
+                        id: r.get(0)?,
+                        branch: r.get(1)?,
+                        kind: r.get(2)?,
+                        payload_json: r.get(3)?,
+                        idempotency_key: r.get(4)?,
+                        status: r.get(5)?,
+                        attempts: r.get(6)?,
+                        created_at_ms: r.get(7)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+
+            let mut claimed = Vec::with_capacity(candidates.len());
+            let mut reclaimed_expired = 0usize;
+            for mut eff in candidates {
+                let was_expired_claim = eff.status == "claimed";
+                let updated = conn.execute(
+                    "UPDATE _litebucket_outbox
+                     SET status = 'claimed',
+                         claimed_by = ?1,
+                         lease_until_ms = ?2,
+                         attempts = COALESCE(attempts, 0) + 1
+                     WHERE rowid = ?3
+                       AND COALESCE(attempts, 0) < ?4
+                       AND (
+                            (status IN ('pending', 'failed') AND COALESCE(next_retry_at_ms, 0) <= ?5)
+                         OR (status = 'claimed' AND COALESCE(lease_until_ms, 0) <= ?5)
+                       )",
+                    params![opts.worker_id, lease_until, eff.id, max_attempts, now_ms],
+                )?;
+                if updated == 1 {
+                    if was_expired_claim {
+                        reclaimed_expired += 1;
+                    }
+                    eff.status = "claimed".into();
+                    eff.attempts += 1;
+                    claimed.push(eff);
+                }
+            }
+            Ok((skipped, claimed, reclaimed_expired))
+        })();
+
+        let (skipped, claimed, reclaimed_expired) = match claim_res {
+            Ok(v) => {
+                conn.execute_batch("COMMIT;")?;
+                v
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(e);
+            }
+        };
+
+        // 2. EXECUTE HANDLER OUTSIDE WRITE LOCK (concurrent dispatchers cannot touch claimed rows
+        //    while lease is active) + FENCED COMPLETION (`claimed_by = opts.worker_id`).
         let mut dispatched = 0usize;
         let mut failed = 0usize;
-        for eff in &pending {
+        let mut dead_lettered = 0usize;
+        for eff in &claimed {
             match handler(eff) {
                 Ok(()) => {
-                    conn.execute(
-                        "UPDATE _litebucket_outbox SET status = 'dispatched', attempts = COALESCE(attempts, 0) + 1, dispatched_at_ms = ?1 WHERE rowid = ?2 AND status != 'dispatched'",
-                        params![Utc::now().timestamp_millis(), eff.id],
+                    let done_ts = opts
+                        .now_ms_override
+                        .unwrap_or_else(|| Utc::now().timestamp_millis());
+                    let acked = conn.execute(
+                        "UPDATE _litebucket_outbox
+                         SET status = 'dispatched',
+                             dispatched_at_ms = ?1,
+                             lease_until_ms = NULL,
+                             last_error = NULL
+                         WHERE rowid = ?2 AND status = 'claimed' AND claimed_by = ?3",
+                        params![done_ts, eff.id, opts.worker_id],
                     )?;
-                    dispatched += 1;
+                    if acked == 1 {
+                        dispatched += 1;
+                    }
                 }
                 Err(err_msg) => {
-                    conn.execute(
-                        "UPDATE _litebucket_outbox SET status = 'failed', attempts = COALESCE(attempts, 0) + 1, last_error = ?1 WHERE rowid = ?2",
-                        params![err_msg, eff.id],
-                    )?;
+                    let fail_ts = opts
+                        .now_ms_override
+                        .unwrap_or_else(|| Utc::now().timestamp_millis());
+                    if eff.attempts >= max_attempts {
+                        conn.execute(
+                            "UPDATE _litebucket_outbox
+                             SET status = 'dead_letter',
+                                 lease_until_ms = NULL,
+                                 last_error = ?1
+                             WHERE rowid = ?2 AND status = 'claimed' AND claimed_by = ?3",
+                            params![err_msg, eff.id, opts.worker_id],
+                        )?;
+                        dead_lettered += 1;
+                    } else {
+                        let shift = (eff.attempts.saturating_sub(1)).min(20) as u32;
+                        let backoff = opts
+                            .base_backoff_ms
+                            .saturating_mul(1i64 << shift)
+                            .min(opts.max_backoff_ms.max(opts.base_backoff_ms));
+                        let next_retry = fail_ts.saturating_add(backoff.max(0));
+                        conn.execute(
+                            "UPDATE _litebucket_outbox
+                             SET status = 'failed',
+                                 lease_until_ms = NULL,
+                                 next_retry_at_ms = ?1,
+                                 last_error = ?2
+                             WHERE rowid = ?3 AND status = 'claimed' AND claimed_by = ?4",
+                            params![next_retry, err_msg, eff.id, opts.worker_id],
+                        )?;
+                    }
                     failed += 1;
                 }
             }
         }
         self.record_audit(
-            "local",
+            &opts.worker_id,
             "outbox",
             "dispatch_outbox",
             target_branch,
             None,
             None,
             "allowed",
-            Some(&format!("dispatched={dispatched} failed={failed}")),
+            Some(&format!(
+                "dispatched={dispatched} failed={failed} dead_lettered={dead_lettered} reclaimed={reclaimed_expired}"
+            )),
         );
         Ok(OutboxDispatchReport {
             target_branch: target_branch.to_string(),
             dispatched,
             failed,
+            dead_lettered,
+            reclaimed_expired,
             skipped_already_dispatched: skipped.max(0) as usize,
         })
     }
@@ -3725,6 +4389,9 @@ fn ensure_outbox_columns(conn: &Connection) -> Result<(), VfsError> {
             status TEXT NOT NULL DEFAULT 'pending',
             attempts INTEGER NOT NULL DEFAULT 0,
             last_error TEXT,
+            claimed_by TEXT,
+            lease_until_ms INTEGER,
+            next_retry_at_ms INTEGER NOT NULL DEFAULT 0,
             created_at_ms INTEGER NOT NULL,
             dispatched_at_ms INTEGER
          );",
@@ -3734,11 +4401,143 @@ fn ensure_outbox_columns(conn: &Connection) -> Result<(), VfsError> {
         "ALTER TABLE _litebucket_outbox ADD COLUMN idempotency_key TEXT",
         "ALTER TABLE _litebucket_outbox ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE _litebucket_outbox ADD COLUMN last_error TEXT",
+        "ALTER TABLE _litebucket_outbox ADD COLUMN claimed_by TEXT",
+        "ALTER TABLE _litebucket_outbox ADD COLUMN lease_until_ms INTEGER",
+        "ALTER TABLE _litebucket_outbox ADD COLUMN next_retry_at_ms INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE _litebucket_outbox ADD COLUMN dispatched_at_ms INTEGER",
     ] {
         let _ = conn.execute(alter, []);
     }
     Ok(())
+}
+
+/// P0-03 helper: verify every table touched by `cs` falls inside `allowed_tables`.
+fn verify_changeset_tables_within_scope(
+    cs: &LogicalChangeset,
+    allowed_tables: &BTreeSet<String>,
+) -> Result<(), VfsError> {
+    let mut touched: BTreeSet<&str> = BTreeSet::new();
+    for (tbl, _) in &cs.tables_to_create {
+        touched.insert(tbl.as_str());
+    }
+    for tbl in &cs.tables_to_drop {
+        touched.insert(tbl.as_str());
+    }
+    for tc in &cs.table_changes {
+        touched.insert(tc.table.as_str());
+    }
+    for tbl in touched {
+        if !allowed_tables.contains(tbl) {
+            return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+                "changeset touches table '{tbl}' outside approved allowed_tables scope"
+            ))));
+        }
+    }
+    Ok(())
+}
+
+/// P0-03 helper: verify that apply/validate `opts` do not weaken or diverge from the changeset's
+/// cryptographically signed [`ChangesetApprovalBinding`].
+fn verify_opts_against_binding(
+    cs: &LogicalChangeset,
+    target_branch: &str,
+    opts: &LogicalMergeOptions,
+) -> Result<(), VfsError> {
+    let Some(ref b) = cs.binding else {
+        return Ok(());
+    };
+    if b.target_branch != target_branch {
+        return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+            "changeset target '{target_branch}' does not match bound target '{}'",
+            b.target_branch
+        ))));
+    }
+    if let Some(ref allowed) = b.allowed_tables {
+        verify_changeset_tables_within_scope(cs, allowed)?;
+    }
+    if opts.policy != b.policy {
+        return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+            "apply policy '{}' diverges from approved changeset binding '{}'",
+            opts.policy.as_str(),
+            b.policy.as_str()
+        ))));
+    }
+    if opts.granularity != b.granularity {
+        return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+            "apply granularity '{}' diverges from approved changeset binding '{}'",
+            opts.granularity.as_str(),
+            b.granularity.as_str()
+        ))));
+    }
+    for required_sql in &b.validator_sqls {
+        if !opts.validate_sql.contains(required_sql) {
+            return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+                "apply options omitted bound validator SQL '{required_sql}'"
+            ))));
+        }
+    }
+    for (k, v) in &opts.conflict_overrides {
+        if b.conflict_overrides.get(k) != Some(v) {
+            return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+                "apply options supplied unapproved conflict override for '{k}'"
+            ))));
+        }
+    }
+    Ok(())
+}
+
+/// Cross-thread & cross-process exclusive advisory file lock (`flock(LOCK_EX)` on Unix) used by
+/// P0-04 fenced restoration.
+struct ExclusiveFileLock {
+    _file: File,
+}
+
+impl ExclusiveFileLock {
+    fn acquire(lock_path: &Path) -> Result<Self, VfsError> {
+        if let Some(parent) = lock_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+        }
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(lock_path)
+            .map_err(|e| {
+                VfsError::S3(S3Error::Config(format!(
+                    "open restore lock '{}' failed: {e}",
+                    lock_path.display()
+                )))
+            })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            // SAFETY: Valid open file descriptor passed to standard POSIX/BSD flock(LOCK_EX).
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if rc != 0 {
+                return Err(VfsError::S3(S3Error::Config(format!(
+                    "acquire exclusive restore lock '{}' failed: {}",
+                    lock_path.display(),
+                    std::io::Error::last_os_error()
+                ))));
+            }
+        }
+        Ok(Self { _file: file })
+    }
+}
+
+impl Drop for ExclusiveFileLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            // SAFETY: Valid open file descriptor still owned by `self._file`.
+            unsafe {
+                libc::flock(self._file.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+    }
 }
 
 /// Helper to create a branch-scoped transactional side-effect outbox table (`_litebucket_outbox`)
