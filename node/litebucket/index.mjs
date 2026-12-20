@@ -310,15 +310,190 @@ export function diffPrefixes(
 export function mergeBranch(
   branchPrefix,
   targetPrefix,
-  { baseTxid = null, onConflict = 'fail', dryRun = false } = {}
+  {
+    baseTxid = null,
+    expectBranchTxid = null,
+    onConflict = 'fail',
+    granularity = 'column',
+    conflictOverrides = null,
+    validateSql = null,
+    dryRun = false,
+  } = {}
 ) {
-  const res = JSON.parse(
-    addon().mergeBranch(branchPrefix, targetPrefix, baseTxid, onConflict, dryRun)
-  );
+  const payload = {
+    branch_prefix: branchPrefix,
+    target_prefix: targetPrefix,
+    on_conflict: onConflict,
+    granularity,
+    dry_run: dryRun,
+  };
+  if (baseTxid !== null && baseTxid !== undefined) payload.base_txid = baseTxid;
+  if (expectBranchTxid !== null && expectBranchTxid !== undefined) {
+    payload.expect_branch_txid = expectBranchTxid;
+  }
+  if (conflictOverrides) payload.conflict_overrides = conflictOverrides;
+  if (validateSql && validateSql.length) payload.validate_sql = validateSql;
+  const res = JSON.parse(addon().mergeBranchOpts(JSON.stringify(payload)));
   if (res && res.ok === false) {
     throw new Error(res.error || 'LiteBucket mergeBranch failed');
   }
   return res;
+}
+
+/**
+ * Execute a raw storage-independent local branching operation (zero S3 credentials required).
+ */
+export function localOp(request) {
+  const res = JSON.parse(addon().localOp(JSON.stringify(request)));
+  if (!res || res.ok === false) {
+    throw new Error((res && res.error) || 'LiteBucket localOp failed');
+  }
+  return res.data;
+}
+
+/**
+ * Native Local SQLite Branching Repository — zero S3 credentials, zero sidecars, zero custom VFS.
+ * Works directly on any stock `.sqlite3` file with CoW reflinks (or WAL-consistent online backup),
+ * column-level 3-way SQL merge, SQL invariant validation, Data Pull Requests, and TTL GC.
+ */
+export class LocalBranchRepo {
+  constructor(dbPath) {
+    this.dbPath = path.resolve(String(dbPath));
+  }
+
+  static init(dbPath) {
+    const repo = new LocalBranchRepo(dbPath);
+    const report = localOp({ op: 'init', db_path: repo.dbPath });
+    return { repo, report };
+  }
+
+  init() {
+    return localOp({ op: 'init', db_path: this.dbPath });
+  }
+
+  checkpoint(branchName = 'main', { label = null } = {}) {
+    return localOp({ op: 'checkpoint', db_path: this.dbPath, branch: branchName, label });
+  }
+
+  branch(newName, { from = 'main', fromRevId = null, ttlSeconds = null, force = false } = {}) {
+    return localOp({
+      op: 'branch',
+      db_path: this.dbPath,
+      from,
+      to: newName,
+      from_rev_id: fromRevId,
+      ttl_secs: ttlSeconds,
+      force,
+    });
+  }
+
+  branches() {
+    return localOp({ op: 'branches', db_path: this.dbPath });
+  }
+
+  branchPath(branchName = 'main') {
+    return localOp({ op: 'branch_path', db_path: this.dbPath, branch: branchName }).path;
+  }
+
+  open(branchName = 'main', sqliteOptions = {}) {
+    return new DatabaseSync(this.branchPath(branchName), sqliteOptions);
+  }
+
+  log({ branch = null, limit = 50 } = {}) {
+    return localOp({ op: 'log', db_path: this.dbPath, branch, limit });
+  }
+
+  diff(
+    branchName,
+    { from = 'main', includeTables = true, includeRows = false, maxRowsPerTable = 200 } = {}
+  ) {
+    return localOp({
+      op: 'diff',
+      db_path: this.dbPath,
+      from,
+      to: branchName,
+      include_tables: includeTables,
+      include_rows: includeRows,
+      max_rows_per_table: maxRowsPerTable,
+    });
+  }
+
+  merge(
+    branchName,
+    {
+      to = 'main',
+      baseRevId = null,
+      granularity = 'column',
+      onConflict = 'fail',
+      conflictOverrides = null,
+      validateSql = null,
+      dryRun = false,
+    } = {}
+  ) {
+    return localOp({
+      op: 'merge',
+      db_path: this.dbPath,
+      from: branchName,
+      to,
+      base_rev_id: baseRevId,
+      granularity,
+      on_conflict: onConflict,
+      conflict_overrides: conflictOverrides,
+      validate_sql: validateSql,
+      dry_run: dryRun,
+    });
+  }
+
+  setTtl(branchName, ttlSeconds = null) {
+    return localOp({ op: 'ttl', db_path: this.dbPath, branch: branchName, ttl_secs: ttlSeconds });
+  }
+
+  shred(branchName) {
+    return localOp({ op: 'shred', db_path: this.dbPath, branch: branchName });
+  }
+
+  gcBranches({ nowMs = null, dryRun = false } = {}) {
+    return localOp({ op: 'gc_branches', db_path: this.dbPath, now_ms: nowMs, dry_run: dryRun });
+  }
+
+  createPr(branchName, { to = 'main', title = `Merge ${branchName} into ${to}`, author = 'node' } = {}) {
+    return localOp({
+      op: 'pr_create',
+      db_path: this.dbPath,
+      from: branchName,
+      to,
+      title,
+      author,
+    });
+  }
+
+  listPrs({ status = null } = {}) {
+    return localOp({ op: 'pr_list', db_path: this.dbPath, status });
+  }
+
+  mergePr(
+    prId,
+    {
+      granularity = 'column',
+      onConflict = 'fail',
+      conflictOverrides = null,
+      validateSql = null,
+      shredAfter = false,
+      dryRun = false,
+    } = {}
+  ) {
+    return localOp({
+      op: 'pr_merge',
+      db_path: this.dbPath,
+      id: prId,
+      granularity,
+      on_conflict: onConflict,
+      conflict_overrides: conflictOverrides,
+      validate_sql: validateSql,
+      shred_after: shredAfter,
+      dry_run: dryRun,
+    });
+  }
 }
 
 export function promoteBranch(

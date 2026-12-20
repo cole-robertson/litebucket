@@ -22,9 +22,10 @@ use std::time::{Duration, Instant};
 
 use litebucket_cas::{BlockingS3Client, FencedLease, LeaseSnapshot, LeaseState, S3Client, S3Config, S3Error};
 use litebucket_vfs::{
-    EncryptionKey, PushIntegrityCheck, PushOptions, ReplicateDbTarget, ReplicatePoolConfig,
-    S3SqliteDb, S3VfsOptions, SyncMode, VfsError, VolumeLock, WalReplicatorConfig,
-    WalReplicatorPool, clone_sqlite_prefix_with_store_keys, import_litestream_dir_with_store,
+    EncryptionKey, LocalBranchRepo, LogicalMergeOptions, MergeConflictPolicy, MergeGranularity,
+    PushIntegrityCheck, PushOptions, ReplicateDbTarget, ReplicatePoolConfig, S3SqliteDb,
+    S3VfsOptions, SyncMode, VfsError, VolumeLock, WalReplicatorConfig, WalReplicatorPool,
+    clone_sqlite_prefix_with_store_keys, import_litestream_dir_with_store,
     import_litestream_s3_with_store, inspect_prefix_with_store, list_ltx_history,
     parse_litebucket_url, parse_pitr_timestamp, poll_cdc_events_with_store,
     pull_sqlite_file_with_store_opts, push_sqlite_file_with_options, read_redact_sql,
@@ -37,9 +38,27 @@ use tracing::{error, info, warn};
 
 fn print_usage() {
     eprintln!(
-        r#"litebucket {} — Durable SQLite on S3 & Cloudflare R2
+        r#"litebucket {} — Branchable, Durable SQLite (Local Native or S3/R2 Cloud)
 
-USAGE:
+LOCAL NATIVE BRANCHING (zero S3 credentials, zero sidecars — works on any .sqlite3 file):
+  litebucket init        <app.sqlite3>
+  litebucket checkpoint  <app.sqlite3> [--branch main] [--name <label>]
+  litebucket branch      <app.sqlite3> --to <name> [--from main] [--rev <id>] [--ttl <30m|24h|7d>] [--force]
+  litebucket branches    <app.sqlite3>
+  litebucket log         <app.sqlite3> [--branch <name>] [--limit <N>]
+  litebucket sql         <app.sqlite3> [--branch <name>] [--rw] "<SQL>"
+  litebucket diff        <app.sqlite3> --from <base> --to <branch> [--tables] [--rows] [--limit <N>]
+  litebucket merge       <app.sqlite3> --from <branch> [--to main] [--base-rev <id>] [--granularity column|row]
+                                       [--on-conflict fail|branch-wins|target-wins] [--resolve <table:pk>=<policy>]...
+                                       [--validate-sql "<SQL>"]... [--dry-run]
+  litebucket pr create   <app.sqlite3> --from <branch> [--to main] --title "<title>" [--validate-sql "<SQL>"]...
+  litebucket pr list     <app.sqlite3> [--status open|merged|closed]
+  litebucket pr merge    <app.sqlite3> --id <N> [--granularity column|row] [--on-conflict ...] [--resolve ...] [--dry-run]
+  litebucket ttl         <app.sqlite3> --branch <name> (--ttl <30m|24h|7d> | --clear)
+  litebucket gc-branches <app.sqlite3> [--dry-run]
+  litebucket shred       <app.sqlite3> --branch <name> --yes
+
+CLOUD OBJECT STORAGE & OPTIONAL S3/R2 DURABILITY:
   litebucket replicate [storage_dir] [--db <path>[=<prefix>]]... [--tenants-dir <dir>] [--lock-file <path>] [--force-overwrite] [-- <cmd...>]
   litebucket run       [--no-lease] -- <cmd...>
   litebucket init      [--write]
@@ -53,40 +72,33 @@ USAGE:
   litebucket push      [--prefix <prefix>] [--quick-check] [--force] <local.sqlite3>
   litebucket pitr      (--txid <N> | --at <ISO8601|-5m>) [--prefix <prefix>] [--sql "<query>"]
   litebucket restore   (--txid <N> | --at <ISO8601|-5m>) [--prefix <prefix>]
-  litebucket clone     --from <src_prefix> --to <dst_prefix> [--txid <N> | --at <ts>] [--redact <file.sql>] [--force]
-  litebucket branch    --from <src_prefix> --to <dst_prefix> [--txid <N> | --at <ts>] [--force]
-  litebucket compact   [--prefix <prefix>] [--retain <txids>] [--retain-hours <H>]
-  litebucket sql       [--prefix <prefix>] [--txid <N> | --at <ts>] [--rw] "<SQL>"
-  litebucket rekey     [--prefix <prefix>]
-  litebucket shred     --prefix <prefix> --yes
-  litebucket sync-local [--prefix <prefix>] -o <replica.sqlite3> [--interval-ms <ms>] [--once]
   litebucket clone     --from <src> --to <dst> [--txid <N> | --at <ts>] [--redact <file.sql>] [--force]
   litebucket branch    --from <src> --to <dst> [--ttl <30m|24h|7d>] [--copy] [--force]
   litebucket diff      --from <base> --to <branch> [--tables] [--rows] [--limit <N>]
   litebucket promote   --from <branch> --to <target> [--expect-txid <N>] [--force]
-  litebucket merge     --from <branch> --to <target> [--base-txid <N>] [--on-conflict fail|branch-wins|target-wins] [--dry-run]
+  litebucket merge     --from <branch> --to <target> [--base-txid <N>] [--expect-branch-txid <N>] [--granularity column|row]
+                       [--on-conflict fail|branch-wins|target-wins] [--resolve <table:pk>=<policy>]... [--validate-sql "<SQL>"]... [--dry-run]
   litebucket ttl       --prefix <branch> (--ttl <30m|24h|7d> | --clear)
   litebucket gc-branches [--prefix <parent>] [--dry-run]
   litebucket playground [--listen <127.0.0.1:8080>] [--prefix <playground/main>] [--memory]
+  litebucket compact   [--prefix <prefix>] [--retain <txids>] [--retain-hours <H>]
+  litebucket sql       [--prefix <prefix>] [--txid <N> | --at <ts>] [--rw] "<SQL>"
   litebucket rekey     [--prefix <prefix>] [--envelope] [--kek-id <id>]
+  litebucket shred     --prefix <prefix> --yes
+  litebucket sync-local [--prefix <prefix>] -o <replica.sqlite3> [--interval-ms <ms>] [--once]
   litebucket tail      [--prefix <prefix>] [--since-txid <N>] [--poll-ms <ms>] [--once] [--webhook <url>]
   litebucket forward   --listen <addr> --upstream <local_url> [--prefix <prefix>] [--advertise <peer_url>]
   litebucket bench     [--prefix <prefix>]
   litebucket serve-metrics [--listen <addr>] [--prefix <prefix>]
   litebucket watch-compact [--prefix <prefix>] [--interval-s <sec>] [--min-lag <N>] [--retain <N>] [--retain-hours <H>] [--once]
 
-ENVIRONMENT (3 required — LITEBUCKET_* always overrides AWS_* if the app uses AWS for other services):
+ENVIRONMENT (ONLY required for S3/R2 cloud commands — local branching needs ZERO env vars):
   LITEBUCKET_BUCKET          S3/R2 bucket name (also reads AWS_BUCKET, LITESTREAM_REPLICA_BUCKET)
   AWS_ACCESS_KEY_ID          S3/R2 access key (or LITEBUCKET_ACCESS_KEY_ID for isolated IAM creds)
   AWS_SECRET_ACCESS_KEY      S3/R2 secret key (or LITEBUCKET_SECRET_ACCESS_KEY)
-
-OPTIONAL:
-  AWS_ENDPOINT_URL           Custom S3 endpoint / LITEBUCKET_ENDPOINT (R2/MinIO; omitted for AWS S3)
-  AWS_REGION                 AWS region / LITEBUCKET_REGION (default: us-east-1; auto for R2)
-  DATABASE_URL               litebucket://<prefix> (sets Cloud VFS prefix automatically for apps & CLI)
-  LITEBUCKET_ENCRYPTION_KEY  32-byte AES-256-GCM key (64-char hex, base64, or pass:<secret>)
-  LITEBUCKET_RETAIN_HOURS    Wall-clock PITR retention window in hours (default: 168 = 7 days)
-  LITEBUCKET_PREFIX          Override S3 prefix (default: from DATABASE_URL or "app/db")
+  AWS_ENDPOINT_URL           Optional custom S3 endpoint / LITEBUCKET_ENDPOINT (R2/MinIO)
+  DATABASE_URL               litebucket://<prefix> (Cloud VFS prefix) or sqlite:///path/to/app.sqlite3
+  LITEBUCKET_ENCRYPTION_KEY  Optional 32-byte AES-256-GCM key (64-char hex, base64, or pass:<secret>)
 "#,
         env!("CARGO_PKG_VERSION")
     );
@@ -115,6 +127,10 @@ async fn main() -> ExitCode {
     let res = match args[0].as_str() {
         "run" => cmd_run(&args[1..]).await,
         "init" => cmd_init(&args[1..]),
+        "checkpoint" => cmd_checkpoint(&args[1..]),
+        "branches" => cmd_branches(&args[1..]),
+        "log" => cmd_log(&args[1..]),
+        "pr" => cmd_pr(&args[1..]),
         "doctor" => cmd_doctor().await,
         "bench" => cmd_bench(&args[1..]).await,
         "verify" => cmd_verify(&args[1..]).await,
@@ -169,7 +185,193 @@ async fn cmd_doctor() -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     Ok(if report.ok { 0 } else { 1 })
 }
 
+fn looks_like_local_db_path(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() || t.starts_with('-') || t.starts_with("litebucket://") {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    lower.ends_with(".sqlite3")
+        || lower.ends_with(".sqlite")
+        || lower.ends_with(".db")
+        || lower.ends_with(".db3")
+        || t.starts_with("./")
+        || t.starts_with("../")
+        || t.starts_with('/')
+        || std::path::Path::new(t).is_file()
+}
+
+fn extract_local_db_path(args: &[String], value_flags: &[&str]) -> Option<PathBuf> {
+    if let Some(p) = flag_val(args, "--db") {
+        let t = p.trim();
+        if !t.is_empty() {
+            return Some(PathBuf::from(t));
+        }
+    }
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if value_flags.contains(&a) {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        if looks_like_local_db_path(a) {
+            return Some(PathBuf::from(a));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn open_or_init_local_repo(db_path: &std::path::Path) -> Result<LocalBranchRepo, VfsError> {
+    match LocalBranchRepo::open(db_path) {
+        Ok(r) => Ok(r),
+        Err(VfsError::S3(S3Error::NotFound(_))) => {
+            let (repo, _) = LocalBranchRepo::init(db_path)?;
+            Ok(repo)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn parse_merge_options(
+    args: &[String],
+) -> Result<LogicalMergeOptions, Box<dyn std::error::Error + Send + Sync>> {
+    let policy_raw = flag_val(args, "--on-conflict").unwrap_or_else(|| "fail".into());
+    let policy = MergeConflictPolicy::parse(&policy_raw)?;
+    let gran_raw = flag_val(args, "--granularity").unwrap_or_else(|| "column".into());
+    let granularity = MergeGranularity::parse(&gran_raw)?;
+    let dry_run = args.iter().any(|a| a == "--dry-run");
+    let validate_sql = flag_vals(args, "--validate-sql");
+    let mut conflict_overrides = std::collections::BTreeMap::new();
+    for spec in flag_vals(args, "--resolve") {
+        let (key, pol) = spec.rsplit_once('=').ok_or_else(|| {
+            format!("invalid --resolve '{spec}': expected '<table:pk_json>=branch-wins|target-wins'")
+        })?;
+        let parsed = MergeConflictPolicy::parse(pol)?;
+        conflict_overrides.insert(key.trim().to_string(), parsed);
+    }
+    Ok(LogicalMergeOptions {
+        policy,
+        granularity,
+        dry_run,
+        conflict_overrides,
+        validate_sql,
+        dirty_tables_hint: None,
+    })
+}
+
+fn cmd_checkpoint(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
+    let db_path = extract_local_db_path(args, &["--db", "--branch", "--name"])
+        .ok_or("usage: litebucket checkpoint <app.sqlite3> [--branch main] [--name <label>]")?;
+    let branch = flag_val(args, "--branch").unwrap_or_else(|| "main".into());
+    let label = flag_val(args, "--name");
+    let repo = open_or_init_local_repo(&db_path)?;
+    let rev = repo.checkpoint(&branch, label.as_deref())?;
+    println!("{}", serde_json::to_string_pretty(&rev)?);
+    Ok(0)
+}
+
+fn cmd_branches(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
+    let db_path = extract_local_db_path(args, &["--db"])
+        .ok_or("usage: litebucket branches <app.sqlite3>")?;
+    let repo = LocalBranchRepo::open(&db_path)?;
+    let list = repo.list_branches()?;
+    println!("{}", serde_json::to_string_pretty(&list)?);
+    Ok(0)
+}
+
+fn cmd_log(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
+    let db_path = extract_local_db_path(args, &["--db", "--branch", "--limit"])
+        .ok_or("usage: litebucket log <app.sqlite3> [--branch <name>] [--limit <N>]")?;
+    let branch = flag_val(args, "--branch");
+    let limit = match flag_val(args, "--limit") {
+        Some(v) => v.parse::<usize>().map_err(|_| format!("invalid --limit '{v}'"))?,
+        None => 50,
+    };
+    let repo = LocalBranchRepo::open(&db_path)?;
+    let revs = repo.log(branch.as_deref(), limit)?;
+    println!("{}", serde_json::to_string_pretty(&revs)?);
+    Ok(0)
+}
+
+fn cmd_pr(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
+    if args.is_empty() {
+        return Err("usage: litebucket pr <create|list|merge> <app.sqlite3> ...".into());
+    }
+    let sub = args[0].as_str();
+    let rest = &args[1..];
+    match sub {
+        "create" => {
+            let db_path = extract_local_db_path(
+                rest,
+                &["--db", "--from", "--to", "--title", "--author"],
+            )
+            .ok_or("usage: litebucket pr create <app.sqlite3> --from <branch> [--to main] --title \"<title>\" [--author <name>]")?;
+            let from = flag_val(rest, "--from")
+                .ok_or("missing --from <branch> for `litebucket pr create`")?;
+            let to = flag_val(rest, "--to").unwrap_or_else(|| "main".into());
+            let title = flag_val(rest, "--title")
+                .unwrap_or_else(|| format!("Merge {from} into {to}"));
+            let author = flag_val(rest, "--author").unwrap_or_else(|| "cli".into());
+            let repo = LocalBranchRepo::open(&db_path)?;
+            let pr = repo.create_pr(&from, &to, &title, &author)?;
+            println!("{}", serde_json::to_string_pretty(&pr)?);
+            Ok(0)
+        }
+        "list" => {
+            let db_path = extract_local_db_path(rest, &["--db", "--status"])
+                .ok_or("usage: litebucket pr list <app.sqlite3> [--status open|merged|closed]")?;
+            let status = flag_val(rest, "--status");
+            let repo = LocalBranchRepo::open(&db_path)?;
+            let prs = repo.list_prs(status.as_deref())?;
+            println!("{}", serde_json::to_string_pretty(&prs)?);
+            Ok(0)
+        }
+        "merge" => {
+            let db_path = extract_local_db_path(
+                rest,
+                &[
+                    "--db",
+                    "--id",
+                    "--granularity",
+                    "--on-conflict",
+                    "--resolve",
+                    "--validate-sql",
+                ],
+            )
+            .ok_or("usage: litebucket pr merge <app.sqlite3> --id <pr-id> [--granularity column|row] [--on-conflict ...] [--resolve ...] [--validate-sql ...] [--shred-after] [--dry-run]")?;
+            let id = flag_val(rest, "--id")
+                .ok_or("missing --id <pr-id> for `litebucket pr merge`")?;
+            let shred_after = rest.iter().any(|a| a == "--shred-after");
+            let opts = parse_merge_options(rest)?;
+            let repo = LocalBranchRepo::open(&db_path)?;
+            let rep = repo.merge_pr(&id, &opts, shred_after)?;
+            println!("{}", serde_json::to_string_pretty(&rep)?);
+            Ok(if rep.mode == "conflict" { 2 } else { 0 })
+        }
+        other => Err(format!("unknown `litebucket pr` subcommand '{other}' (expected create, list, or merge)").into()),
+    }
+}
+
 fn cmd_init(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
+    if let Some(db_path) = extract_local_db_path(args, &["--db"]) {
+        let (repo, rev) = LocalBranchRepo::init(&db_path)?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "mode": "local",
+                "db_path": repo.main_path().display().to_string(),
+                "catalog_dir": repo.catalog_dir().display().to_string(),
+                "initial_revision": rev,
+            }))?
+        );
+        return Ok(0);
+    }
     let write = args.iter().any(|a| a == "--write");
     let cwd = std::env::current_dir()?;
     let is_rails = cwd.join("Gemfile").exists() && cwd.join("config/database.yml").exists();
@@ -670,6 +872,33 @@ async fn cmd_clone(
     args: &[String],
     default_virtual_branch: bool,
 ) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
+    if default_virtual_branch
+        && let Some(db_path) = extract_local_db_path(
+            args,
+            &["--db", "--from", "--to", "--rev", "--ttl"],
+        )
+    {
+        let from_branch = flag_val(args, "--from").unwrap_or_else(|| "main".into());
+        let to_branch = flag_val(args, "--to").ok_or(
+            "usage: litebucket branch <app.sqlite3> --to <name> [--from main] [--rev <id>] [--ttl <dur>] [--force]",
+        )?;
+        let from_rev = flag_val(args, "--rev");
+        let ttl_secs = match flag_val(args, "--ttl") {
+            Some(raw) => Some(litebucket_vfs::parse_ttl_duration_secs(&raw)?),
+            None => None,
+        };
+        let force = args.iter().any(|a| a == "--force");
+        let repo = open_or_init_local_repo(&db_path)?;
+        let rep = repo.branch(
+            &from_branch,
+            &to_branch,
+            from_rev.as_deref(),
+            ttl_secs,
+            force,
+        )?;
+        println!("{}", serde_json::to_string_pretty(&rep)?);
+        return Ok(0);
+    }
     let s3_cfg = S3Config::from_env()?;
     let from_prefix = flag_val(args, "--from")
         .map(|s| s.trim().to_string())
@@ -1724,11 +1953,17 @@ async fn cmd_inspect(args: &[String]) -> Result<u8, Box<dyn std::error::Error + 
 }
 
 async fn cmd_gc_branches(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
+    let dry_run = args.iter().any(|a| a == "--dry-run");
+    if let Some(db_path) = extract_local_db_path(args, &["--db"]) {
+        let repo = LocalBranchRepo::open(&db_path)?;
+        let report = repo.gc_branches(None, dry_run)?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(0);
+    }
     let s3_cfg = S3Config::from_env()?;
     let parent_prefix = flag_val(args, "--prefix")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let dry_run = args.iter().any(|a| a == "--dry-run");
     let report = tokio::task::spawn_blocking(move || -> Result<_, String> {
         let client: Arc<dyn litebucket_cas::BlockingObjectStore> =
             Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
@@ -1746,17 +1981,33 @@ async fn cmd_gc_branches(args: &[String]) -> Result<u8, Box<dyn std::error::Erro
 }
 
 async fn cmd_diff(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
-    let s3_cfg = S3Config::from_env()?;
-    let from = flag_val(args, "--from")
-        .ok_or("usage: litebucket diff --from <base> --to <branch> [--tables] [--rows] [--limit <N>]")?;
-    let to = flag_val(args, "--to")
-        .ok_or("usage: litebucket diff --from <base> --to <branch> [--tables] [--rows] [--limit <N>]")?;
     let include_tables = args.iter().any(|a| a == "--tables");
     let include_rows = args.iter().any(|a| a == "--rows");
     let limit = match flag_val(args, "--limit") {
         Some(v) => v.parse::<usize>().map_err(|_| format!("invalid --limit '{v}'"))?,
         None => 200,
     };
+    if let Some(db_path) = extract_local_db_path(args, &["--db", "--from", "--to", "--limit"]) {
+        let from = flag_val(args, "--from").unwrap_or_else(|| "main".into());
+        let to = flag_val(args, "--to").ok_or(
+            "usage: litebucket diff <app.sqlite3> --from <base> --to <branch> [--tables] [--rows] [--limit <N>]",
+        )?;
+        let repo = LocalBranchRepo::open(&db_path)?;
+        let report = repo.diff(
+            &from,
+            &to,
+            include_tables || !include_rows,
+            include_rows,
+            limit,
+        )?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(0);
+    }
+    let s3_cfg = S3Config::from_env()?;
+    let from = flag_val(args, "--from")
+        .ok_or("usage: litebucket diff --from <base> --to <branch> [--tables] [--rows] [--limit <N>]")?;
+    let to = flag_val(args, "--to")
+        .ok_or("usage: litebucket diff --from <base> --to <branch> [--tables] [--rows] [--limit <N>]")?;
     let key = EncryptionKey::from_env()?;
     let report = tokio::task::spawn_blocking(move || -> Result<_, String> {
         let client: Arc<dyn litebucket_cas::BlockingObjectStore> =
@@ -1779,31 +2030,56 @@ async fn cmd_diff(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Sen
 }
 
 async fn cmd_merge(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
+    let merge_opts = parse_merge_options(args)?;
+    if let Some(db_path) = extract_local_db_path(
+        args,
+        &[
+            "--db",
+            "--from",
+            "--to",
+            "--base-rev",
+            "--granularity",
+            "--on-conflict",
+            "--resolve",
+            "--validate-sql",
+        ],
+    ) {
+        let from = flag_val(args, "--from").ok_or(
+            "usage: litebucket merge <app.sqlite3> --from <branch> [--to main] [--base-rev <id>] [--granularity column|row] [--on-conflict fail|branch-wins|target-wins] [--resolve <k>=<p>]... [--validate-sql \"<SQL>\"]... [--dry-run]",
+        )?;
+        let to = flag_val(args, "--to").unwrap_or_else(|| "main".into());
+        let base_rev = flag_val(args, "--base-rev");
+        let repo = LocalBranchRepo::open(&db_path)?;
+        let report = repo.merge(&from, &to, base_rev.as_deref(), &merge_opts)?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(if report.mode == "conflict" { 2 } else { 0 });
+    }
     let s3_cfg = S3Config::from_env()?;
     let from = flag_val(args, "--from").ok_or(
-        "usage: litebucket merge --from <branch> --to <target> [--base-txid <N>] [--on-conflict fail|branch-wins|target-wins] [--dry-run]",
+        "usage: litebucket merge --from <branch> --to <target> [--base-txid <N>] [--expect-branch-txid <N>] [--granularity column|row] [--on-conflict fail|branch-wins|target-wins] [--resolve <k>=<p>]... [--validate-sql \"<SQL>\"]... [--dry-run]",
     )?;
     let to = flag_val(args, "--to").ok_or(
-        "usage: litebucket merge --from <branch> --to <target> [--base-txid <N>] [--on-conflict fail|branch-wins|target-wins] [--dry-run]",
+        "usage: litebucket merge --from <branch> --to <target> [--base-txid <N>] [--expect-branch-txid <N>] [--granularity column|row] [--on-conflict fail|branch-wins|target-wins] [--resolve <k>=<p>]... [--validate-sql \"<SQL>\"]... [--dry-run]",
     )?;
     let base_txid = match flag_val(args, "--base-txid") {
         Some(v) => Some(v.parse::<u64>().map_err(|_| format!("invalid --base-txid '{v}'"))?),
         None => None,
     };
-    let policy_raw = flag_val(args, "--on-conflict").unwrap_or_else(|| "fail".into());
-    let policy = litebucket_vfs::MergeConflictPolicy::parse(&policy_raw)?;
-    let dry_run = args.iter().any(|a| a == "--dry-run");
+    let expect_branch_txid = match flag_val(args, "--expect-branch-txid") {
+        Some(v) => Some(v.parse::<u64>().map_err(|_| format!("invalid --expect-branch-txid '{v}'"))?),
+        None => None,
+    };
     let key = EncryptionKey::from_env()?;
     let report = tokio::task::spawn_blocking(move || -> Result<_, String> {
         let client: Arc<dyn litebucket_cas::BlockingObjectStore> =
             Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
-        litebucket_vfs::merge_branch_with_store(
+        litebucket_vfs::merge_branch_with_store_opts(
             client,
             &from,
             &to,
             base_txid,
-            policy,
-            dry_run,
+            expect_branch_txid,
+            &merge_opts,
             key.clone(),
             key,
         )
@@ -1850,16 +2126,25 @@ async fn cmd_promote(args: &[String]) -> Result<u8, Box<dyn std::error::Error + 
 }
 
 async fn cmd_ttl(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
-    let s3_cfg = S3Config::from_env()?;
-    let prefix = default_prefix(args);
     let clear = args.iter().any(|a| a == "--clear" || a == "--persist");
     let ttl_secs = if clear {
         None
     } else {
-        let spec = flag_val(args, "--ttl")
-            .ok_or("usage: litebucket ttl --prefix <branch> (--ttl <30m|24h|7d> | --clear)")?;
+        let spec = flag_val(args, "--ttl").ok_or(
+            "usage: litebucket ttl [<app.sqlite3> --branch <name> | --prefix <branch>] (--ttl <30m|24h|7d> | --clear)",
+        )?;
         Some(litebucket_vfs::parse_ttl_duration_secs(&spec)?)
     };
+    if let Some(db_path) = extract_local_db_path(args, &["--db", "--branch", "--ttl"]) {
+        let branch = flag_val(args, "--branch")
+            .ok_or("usage: litebucket ttl <app.sqlite3> --branch <name> (--ttl <dur> | --clear)")?;
+        let repo = LocalBranchRepo::open(&db_path)?;
+        let info = repo.set_branch_ttl(&branch, ttl_secs)?;
+        println!("{}", serde_json::to_string_pretty(&info)?);
+        return Ok(0);
+    }
+    let s3_cfg = S3Config::from_env()?;
+    let prefix = default_prefix(args);
     let report = tokio::task::spawn_blocking(move || -> Result<_, String> {
         let client: Arc<dyn litebucket_cas::BlockingObjectStore> =
             Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
@@ -1925,11 +2210,102 @@ async fn cmd_rekey(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Se
 }
 
 async fn cmd_sql(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
+    let rw = args.iter().any(|a| a == "--rw");
+    if let Some(db_path) = extract_local_db_path(args, &["--db", "--branch", "--sql"]) {
+        let branch = flag_val(args, "--branch").unwrap_or_else(|| "main".into());
+        let mut sql_arg = flag_val(args, "--sql");
+        if sql_arg.is_none() {
+            let db_str = db_path.to_string_lossy();
+            let mut skipped_db = flag_val(args, "--db").is_some();
+            let mut i = 0;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--db" | "--branch" | "--sql" => i += 2,
+                    "--rw" => i += 1,
+                    other
+                        if other.starts_with("--db=")
+                            || other.starts_with("--branch=")
+                            || other.starts_with("--sql=") =>
+                    {
+                        i += 1;
+                    }
+                    other => {
+                        if !skipped_db && other == db_str.as_ref() {
+                            skipped_db = true;
+                        } else {
+                            sql_arg = Some(other.to_string());
+                        }
+                        i += 1;
+                    }
+                }
+            }
+        }
+        let sql = sql_arg
+            .ok_or("usage: litebucket sql <app.sqlite3> [--branch <name>] [--rw] \"<SQL>\"")?;
+        let target_path = if branch == "main" {
+            db_path.clone()
+        } else {
+            let repo = LocalBranchRepo::open(&db_path)?;
+            repo.branch_path(&branch)?
+        };
+        let conn = rusqlite::Connection::open(&target_path)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        if !rw {
+            let _ = conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_ATTACHED, 0);
+            let _ = conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true);
+            let _ = conn.execute_batch("PRAGMA query_only = ON;");
+        }
+        let mut stmt = conn.prepare(&sql)?;
+        let col_names: Vec<String> = stmt.column_names().map(|s| s.to_string()).collect();
+        if col_names.is_empty() {
+            let changed = conn.execute(&sql, [])?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "mode": "local",
+                    "branch": branch,
+                    "path": target_path.display().to_string(),
+                    "rows_affected": changed,
+                }))?
+            );
+            return Ok(0);
+        }
+        let mut rows_out = Vec::new();
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let mut obj = serde_json::Map::new();
+            for (idx, name) in col_names.iter().enumerate() {
+                let v = match row.get_ref(idx)? {
+                    rusqlite::types::ValueRef::Null => serde_json::Value::Null,
+                    rusqlite::types::ValueRef::Integer(n) => serde_json::json!(n),
+                    rusqlite::types::ValueRef::Real(f) => serde_json::json!(f),
+                    rusqlite::types::ValueRef::Text(t) => {
+                        serde_json::json!(String::from_utf8_lossy(t).to_string())
+                    }
+                    rusqlite::types::ValueRef::Blob(b) => {
+                        serde_json::json!(format!("<blob {}B>", b.len()))
+                    }
+                };
+                obj.insert(name.clone(), v);
+            }
+            rows_out.push(serde_json::Value::Object(obj));
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "mode": "local",
+                "branch": branch,
+                "path": target_path.display().to_string(),
+                "row_count": rows_out.len(),
+                "rows": rows_out,
+            }))?
+        );
+        return Ok(0);
+    }
     let s3_cfg = S3Config::from_env()?;
     let prefix = default_prefix(args);
     let txid_flag = flag_val(args, "--txid");
     let at_flag = flag_val(args, "--at");
-    let rw = args.iter().any(|a| a == "--rw");
     let mut sql_arg = flag_val(args, "--sql");
     if sql_arg.is_none() {
         let mut i = 0;
@@ -2681,7 +3057,22 @@ async fn cmd_import_litestream(
 /// for GDPR/SOC2 tenant offboarding and cryptographic shredding. Requires `--yes`.
 async fn cmd_shred(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     if !args.iter().any(|a| a == "--yes") {
-        return Err("refusing to shred without --yes (usage: litebucket shred --prefix <p> --yes)".into());
+        return Err("refusing to shred without --yes (usage: litebucket shred [<app.sqlite3> --branch <name> | --prefix <p>] --yes)".into());
+    }
+    if let Some(db_path) = extract_local_db_path(args, &["--db", "--branch"]) {
+        let branch = flag_val(args, "--branch")
+            .ok_or("usage: litebucket shred <app.sqlite3> --branch <name> --yes")?;
+        let repo = LocalBranchRepo::open(&db_path)?;
+        repo.shred_branch(&branch)?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "mode": "local",
+                "shredded_branch": branch,
+                "ok": true,
+            }))?
+        );
+        return Ok(0);
     }
     let s3_cfg = S3Config::from_env()?;
     let prefix = flag_val(args, "--prefix")

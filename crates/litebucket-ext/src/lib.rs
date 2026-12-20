@@ -1500,3 +1500,379 @@ pub unsafe extern "C" fn litebucket_merge_branch(
         write_c_string_to_buf(&json, out_buf, out_cap)
     })
 }
+
+fn parse_logical_merge_opts_json(
+    v: &serde_json::Value,
+) -> Result<litebucket_vfs::LogicalMergeOptions, String> {
+    let policy_raw = v
+        .get("on_conflict")
+        .or_else(|| v.get("onConflict"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("fail");
+    let policy = litebucket_vfs::MergeConflictPolicy::parse(policy_raw).map_err(|e| e.to_string())?;
+    let gran_raw = v
+        .get("granularity")
+        .and_then(|x| x.as_str())
+        .unwrap_or("column");
+    let granularity =
+        litebucket_vfs::MergeGranularity::parse(gran_raw).map_err(|e| e.to_string())?;
+    let dry_run = v
+        .get("dry_run")
+        .or_else(|| v.get("dryRun"))
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    let mut conflict_overrides = std::collections::BTreeMap::new();
+    if let Some(map) = v
+        .get("conflict_overrides")
+        .or_else(|| v.get("conflictOverrides"))
+        .and_then(|x| x.as_object())
+    {
+        for (k, val) in map {
+            let pol_str = val.as_str().ok_or_else(|| {
+                format!("conflict_overrides[{k}] must be a string policy")
+            })?;
+            conflict_overrides.insert(
+                k.clone(),
+                litebucket_vfs::MergeConflictPolicy::parse(pol_str).map_err(|e| e.to_string())?,
+            );
+        }
+    }
+    let mut validate_sql = Vec::new();
+    if let Some(arr) = v
+        .get("validate_sql")
+        .or_else(|| v.get("validateSql"))
+        .and_then(|x| x.as_array())
+    {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                validate_sql.push(s.to_string());
+            }
+        }
+    }
+    Ok(litebucket_vfs::LogicalMergeOptions {
+        policy,
+        granularity,
+        dry_run,
+        conflict_overrides,
+        validate_sql,
+        dirty_tables_hint: None,
+    })
+}
+
+/// C-ABI JSON entrypoint for **Native Local SQLite Branching** (zero S3/R2 credentials required).
+///
+/// Accepts a JSON object `{ "op": "...", "db_path": "/path/to/app.sqlite3", ... }` supporting:
+/// `init`, `checkpoint`, `branch`, `branches`, `branch_path`, `log`, `diff`, `merge`,
+/// `ttl`, `shred`, `gc_branches`, `pr_create`, `pr_list`, `pr_merge`.
+///
+/// # Safety
+/// `req_json` must be a valid NUL-terminated UTF-8 C string; `out_buf` must be writable for
+/// `out_cap` bytes if non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn litebucket_local_op(
+    req_json: *const c_char,
+    out_buf: *mut c_char,
+    out_cap: usize,
+) -> isize {
+    ffi_catch(-1, || {
+        if req_json.is_null() {
+            let err = serde_json::json!({ "ok": false, "error": "req_json is required" }).to_string();
+            return write_c_string_to_buf(&err, out_buf, out_cap);
+        }
+        let raw = match unsafe { CStr::from_ptr(req_json) }.to_str() {
+            Ok(s) => s,
+            Err(_) => {
+                let err = serde_json::json!({ "ok": false, "error": "invalid UTF-8 req_json" }).to_string();
+                return write_c_string_to_buf(&err, out_buf, out_cap);
+            }
+        };
+        let res: Result<serde_json::Value, String> = (|| {
+            let req: serde_json::Value =
+                serde_json::from_str(raw).map_err(|e| format!("invalid JSON: {e}"))?;
+            let op = req
+                .get("op")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing 'op' field".to_string())?;
+            let db_path = req
+                .get("db_path")
+                .or_else(|| req.get("dbPath"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing 'db_path' field".to_string())?;
+            let path = std::path::Path::new(db_path);
+            let open_or_init = || -> Result<litebucket_vfs::LocalBranchRepo, String> {
+                match litebucket_vfs::LocalBranchRepo::open(path) {
+                    Ok(r) => Ok(r),
+                    Err(litebucket_vfs::VfsError::S3(litebucket_cas::S3Error::NotFound(_))) => {
+                        litebucket_vfs::LocalBranchRepo::init(path)
+                            .map(|(r, _)| r)
+                            .map_err(|e| e.to_string())
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            };
+            match op {
+                "init" => {
+                    let (repo, rev) = litebucket_vfs::LocalBranchRepo::init(path)
+                        .map_err(|e| e.to_string())?;
+                    Ok(serde_json::json!({
+                        "db_path": repo.main_path().display().to_string(),
+                        "catalog_dir": repo.catalog_dir().display().to_string(),
+                        "initial_revision": rev,
+                    }))
+                }
+                "checkpoint" => {
+                    let repo = open_or_init()?;
+                    let branch = req.get("branch").and_then(|v| v.as_str()).unwrap_or("main");
+                    let label = req.get("label").or_else(|| req.get("name")).and_then(|v| v.as_str());
+                    let rev = repo.checkpoint(branch, label).map_err(|e| e.to_string())?;
+                    serde_json::to_value(rev).map_err(|e| e.to_string())
+                }
+                "branch" => {
+                    let repo = open_or_init()?;
+                    let from = req.get("from").and_then(|v| v.as_str()).unwrap_or("main");
+                    let to = req
+                        .get("to")
+                        .or_else(|| req.get("name"))
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "missing 'to' branch name".to_string())?;
+                    let from_rev = req
+                        .get("from_rev_id")
+                        .or_else(|| req.get("fromRevId"))
+                        .and_then(|v| v.as_str());
+                    let ttl_secs = req
+                        .get("ttl_secs")
+                        .or_else(|| req.get("ttlSeconds"))
+                        .and_then(|v| v.as_u64())
+                        .filter(|&n| n > 0);
+                    let force = req.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let info = repo
+                        .branch(from, to, from_rev, ttl_secs, force)
+                        .map_err(|e| e.to_string())?;
+                    serde_json::to_value(info).map_err(|e| e.to_string())
+                }
+                "branches" => {
+                    let repo = litebucket_vfs::LocalBranchRepo::open(path).map_err(|e| e.to_string())?;
+                    let list = repo.list_branches().map_err(|e| e.to_string())?;
+                    serde_json::to_value(list).map_err(|e| e.to_string())
+                }
+                "branch_path" => {
+                    let repo = litebucket_vfs::LocalBranchRepo::open(path).map_err(|e| e.to_string())?;
+                    let branch = req.get("branch").and_then(|v| v.as_str()).unwrap_or("main");
+                    let p = repo.branch_path(branch).map_err(|e| e.to_string())?;
+                    Ok(serde_json::json!({ "branch": branch, "path": p.display().to_string() }))
+                }
+                "log" => {
+                    let repo = litebucket_vfs::LocalBranchRepo::open(path).map_err(|e| e.to_string())?;
+                    let branch = req.get("branch").and_then(|v| v.as_str());
+                    let limit = req.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
+                    let revs = repo.log(branch, limit).map_err(|e| e.to_string())?;
+                    serde_json::to_value(revs).map_err(|e| e.to_string())
+                }
+                "diff" => {
+                    let repo = litebucket_vfs::LocalBranchRepo::open(path).map_err(|e| e.to_string())?;
+                    let from = req.get("from").and_then(|v| v.as_str()).unwrap_or("main");
+                    let to = req
+                        .get("to")
+                        .or_else(|| req.get("branch"))
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "missing 'to' branch name".to_string())?;
+                    let include_tables = req
+                        .get("include_tables")
+                        .or_else(|| req.get("includeTables"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    let include_rows = req
+                        .get("include_rows")
+                        .or_else(|| req.get("includeRows"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let limit = req
+                        .get("max_rows_per_table")
+                        .or_else(|| req.get("maxRowsPerTable"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(200) as usize;
+                    let rep = repo
+                        .diff(from, to, include_tables, include_rows, limit)
+                        .map_err(|e| e.to_string())?;
+                    serde_json::to_value(rep).map_err(|e| e.to_string())
+                }
+                "merge" => {
+                    let repo = litebucket_vfs::LocalBranchRepo::open(path).map_err(|e| e.to_string())?;
+                    let from = req
+                        .get("from")
+                        .or_else(|| req.get("branch"))
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "missing 'from' branch name".to_string())?;
+                    let to = req.get("to").or_else(|| req.get("target")).and_then(|v| v.as_str()).unwrap_or("main");
+                    let base_rev = req
+                        .get("base_rev_id")
+                        .or_else(|| req.get("baseRevId"))
+                        .and_then(|v| v.as_str());
+                    let opts = parse_logical_merge_opts_json(&req)?;
+                    let rep = repo.merge(from, to, base_rev, &opts).map_err(|e| e.to_string())?;
+                    serde_json::to_value(rep).map_err(|e| e.to_string())
+                }
+                "ttl" => {
+                    let repo = litebucket_vfs::LocalBranchRepo::open(path).map_err(|e| e.to_string())?;
+                    let branch = req
+                        .get("branch")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "missing 'branch' field".to_string())?;
+                    let ttl_secs = req
+                        .get("ttl_secs")
+                        .or_else(|| req.get("ttlSeconds"))
+                        .and_then(|v| v.as_u64())
+                        .filter(|&n| n > 0);
+                    let info = repo.set_branch_ttl(branch, ttl_secs).map_err(|e| e.to_string())?;
+                    serde_json::to_value(info).map_err(|e| e.to_string())
+                }
+                "shred" => {
+                    let repo = litebucket_vfs::LocalBranchRepo::open(path).map_err(|e| e.to_string())?;
+                    let branch = req
+                        .get("branch")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "missing 'branch' field".to_string())?;
+                    repo.shred_branch(branch).map_err(|e| e.to_string())?;
+                    Ok(serde_json::json!({ "shredded_branch": branch }))
+                }
+                "gc_branches" => {
+                    let repo = litebucket_vfs::LocalBranchRepo::open(path).map_err(|e| e.to_string())?;
+                    let now_ms = req.get("now_ms").or_else(|| req.get("nowMs")).and_then(|v| v.as_i64());
+                    let dry_run = req
+                        .get("dry_run")
+                        .or_else(|| req.get("dryRun"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let rep = repo.gc_branches(now_ms, dry_run).map_err(|e| e.to_string())?;
+                    serde_json::to_value(rep).map_err(|e| e.to_string())
+                }
+                "pr_create" => {
+                    let repo = litebucket_vfs::LocalBranchRepo::open(path).map_err(|e| e.to_string())?;
+                    let from = req
+                        .get("from")
+                        .or_else(|| req.get("branch"))
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "missing 'from' branch name".to_string())?;
+                    let to = req.get("to").or_else(|| req.get("target")).and_then(|v| v.as_str()).unwrap_or("main");
+                    let title = req
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Data Pull Request");
+                    let author = req.get("author").and_then(|v| v.as_str()).unwrap_or("sdk");
+                    let pr = repo.create_pr(from, to, title, author).map_err(|e| e.to_string())?;
+                    serde_json::to_value(pr).map_err(|e| e.to_string())
+                }
+                "pr_list" => {
+                    let repo = litebucket_vfs::LocalBranchRepo::open(path).map_err(|e| e.to_string())?;
+                    let status = req.get("status").and_then(|v| v.as_str());
+                    let prs = repo.list_prs(status).map_err(|e| e.to_string())?;
+                    serde_json::to_value(prs).map_err(|e| e.to_string())
+                }
+                "pr_merge" => {
+                    let repo = litebucket_vfs::LocalBranchRepo::open(path).map_err(|e| e.to_string())?;
+                    let pr_id = req
+                        .get("id")
+                        .or_else(|| req.get("pr_id"))
+                        .or_else(|| req.get("prId"))
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "missing 'id' (Data PR id)".to_string())?;
+                    let shred_after = req
+                        .get("shred_after")
+                        .or_else(|| req.get("shredAfter"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let opts = parse_logical_merge_opts_json(&req)?;
+                    let rep = repo
+                        .merge_pr(pr_id, &opts, shred_after)
+                        .map_err(|e| e.to_string())?;
+                    serde_json::to_value(rep).map_err(|e| e.to_string())
+                }
+                other => Err(format!("unknown local op '{other}'")),
+            }
+        })();
+        let json = match res {
+            Ok(data) => serde_json::json!({ "ok": true, "data": data }).to_string(),
+            Err(e) => serde_json::json!({ "ok": false, "error": e }).to_string(),
+        };
+        write_c_string_to_buf(&json, out_buf, out_cap)
+    })
+}
+
+/// Extended C-ABI export for Cloud VFS logical 3-way merge supporting column-level granularity,
+/// per-conflict resolution overrides, post-merge SQL invariant validators, and expected branch head.
+///
+/// # Safety
+/// `req_json` must be a valid NUL-terminated UTF-8 C string; `out_buf` must be writable for
+/// `out_cap` bytes if non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn litebucket_merge_branch_opts(
+    req_json: *const c_char,
+    out_buf: *mut c_char,
+    out_cap: usize,
+) -> isize {
+    ffi_catch(-1, || {
+        if req_json.is_null() {
+            let err = serde_json::json!({ "ok": false, "error": "req_json is required" }).to_string();
+            return write_c_string_to_buf(&err, out_buf, out_cap);
+        }
+        let raw = match unsafe { CStr::from_ptr(req_json) }.to_str() {
+            Ok(s) => s,
+            Err(_) => {
+                let err = serde_json::json!({ "ok": false, "error": "invalid UTF-8 req_json" }).to_string();
+                return write_c_string_to_buf(&err, out_buf, out_cap);
+            }
+        };
+        let res: Result<litebucket_vfs::MergeReport, String> = (|| {
+            let req: serde_json::Value =
+                serde_json::from_str(raw).map_err(|e| format!("invalid JSON: {e}"))?;
+            let branch_str = req
+                .get("branch_prefix")
+                .or_else(|| req.get("branchPrefix"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing branch_prefix".to_string())?;
+            let target_str = req
+                .get("target_prefix")
+                .or_else(|| req.get("targetPrefix"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing target_prefix".to_string())?;
+            let base = req
+                .get("base_txid")
+                .or_else(|| req.get("baseTxid"))
+                .and_then(|v| v.as_u64())
+                .filter(|&n| n > 0);
+            let expect_branch = req
+                .get("expect_branch_txid")
+                .or_else(|| req.get("expectBranchTxid"))
+                .and_then(|v| v.as_u64())
+                .filter(|&n| n > 0);
+            let opts = parse_logical_merge_opts_json(&req)?;
+            let cfg = litebucket_cas::S3Config::from_env().map_err(|e| e.to_string())?;
+            let client = litebucket_cas::BlockingS3Client::new(cfg).map_err(|e| e.to_string())?;
+            let store: std::sync::Arc<dyn litebucket_cas::BlockingObjectStore> =
+                std::sync::Arc::new(client);
+            let key = litebucket_vfs::EncryptionKey::from_env().map_err(|e| e.to_string())?;
+            litebucket_vfs::merge_branch_with_store_opts(
+                store,
+                branch_str,
+                target_str,
+                base,
+                expect_branch,
+                &opts,
+                key.clone(),
+                key,
+            )
+            .map_err(|e| e.to_string())
+        })();
+        let json = match res {
+            Ok(rep) => {
+                let mut v = serde_json::to_value(rep).unwrap_or_else(|_| serde_json::json!({}));
+                if let Some(map) = v.as_object_mut() {
+                    map.insert("ok".into(), serde_json::Value::Bool(true));
+                }
+                v.to_string()
+            }
+            Err(e) => serde_json::json!({ "ok": false, "error": e }).to_string(),
+        };
+        write_c_string_to_buf(&json, out_buf, out_cap)
+    })
+}

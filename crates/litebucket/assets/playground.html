@@ -1515,8 +1515,15 @@ INSERT INTO agent_memory VALUES
           sql: `UPDATE tasks SET owner = 'agent-b', status = 'review' WHERE id = 2;\nDELETE FROM tasks WHERE id = 3;\nCREATE TABLE tool_audit (id INTEGER PRIMARY KEY, agent TEXT, action TEXT);\nINSERT INTO tool_audit VALUES (1, 'agent-b', 'verified R2 rules');`,
         },
         {
+          id: 'column-merge-demo',
+          label: '✨ Disjoint Column Edit on Row #1 (Main priority + Agent B status)',
+          kind: 'sql',
+          targetBranch: 'main',
+          sql: `UPDATE tasks SET priority = 'urgent' WHERE id = 1;`,
+        },
+        {
           id: 'conflict-b',
-          label: '💥 Trigger 3-Way Conflict on Task #1',
+          label: '💥 Trigger Same-Column Conflict on Task #1',
           kind: 'sql',
           targetBranch: 'agent-b',
           warn: true,
@@ -2243,7 +2250,17 @@ INSERT INTO products VALUES
       };
     }
 
-    mergeBranch(branchName, targetName = 'main', { onConflict = 'fail', dryRun = false } = {}) {
+    mergeBranch(
+      branchName,
+      targetName = 'main',
+      {
+        onConflict = 'fail',
+        granularity = 'column',
+        conflictOverrides = null,
+        validateSql = null,
+        dryRun = false,
+      } = {}
+    ) {
       const br = this._branch(branchName);
       const tgt = this._branch(targetName);
       const tgtHead = tgt.history[tgt.history.length - 1];
@@ -2269,9 +2286,12 @@ INSERT INTO products VALUES
       const ops = [];
       const conflicts = [];
       let hasSchemaConflict = false;
+      let hasUnresolvedConflict = false;
       let rowsInserted = 0;
       let rowsUpdated = 0;
       let rowsDeleted = 0;
+      let columnsMerged = 0;
+      const overrides = conflictOverrides || {};
 
       for (const name of allTables) {
         const bT = baseSnaps[name];
@@ -2327,12 +2347,71 @@ INSERT INTO products VALUES
               }
               continue;
             }
-            // True 3-way conflict!
+            // Column-level 3-way merge when both sides updated the same PK!
+            const pkObj = (brE || tE || bE).pk;
+            const conflictKey = `${name}:${JSON.stringify(pkObj)}`;
+            const effPolicy = overrides[conflictKey] || onConflict;
+            if (granularity === 'column' && bE && tE && brE) {
+              const mergedRow = { ...tE.row };
+              const conflictingCols = [];
+              let appliedCols = 0;
+              for (const col of brT.columns) {
+                const bVal = bE.row[col];
+                const tVal = tE.row[col];
+                const brVal = brE.row[col];
+                const brChanged = valKey(brVal) !== valKey(bVal);
+                const tChanged = valKey(tVal) !== valKey(bVal);
+                if (!brChanged) continue;
+                if (!tChanged || valKey(tVal) === valKey(brVal)) {
+                  mergedRow[col] = brVal;
+                  appliedCols++;
+                } else {
+                  conflictingCols.push(col);
+                  if (effPolicy === 'branch-wins') mergedRow[col] = brVal;
+                }
+              }
+              if (conflictingCols.length === 0 && appliedCols > 0) {
+                rowsUpdated++;
+                columnsMerged++;
+                ops.push({ kind: 'update', table: brT, entry: { pk: pkObj, row: mergedRow } });
+                continue;
+              }
+              if (conflictingCols.length > 0) {
+                let resolution = 'unresolved';
+                if (effPolicy === 'target-wins') {
+                  resolution = 'target_wins';
+                  if (appliedCols > 0) {
+                    rowsUpdated++;
+                    columnsMerged++;
+                    ops.push({ kind: 'update', table: brT, entry: { pk: pkObj, row: mergedRow } });
+                  }
+                } else if (effPolicy === 'branch-wins') {
+                  resolution = 'branch_wins';
+                  rowsUpdated++;
+                  ops.push({ kind: 'update', table: brT, entry: { pk: pkObj, row: mergedRow } });
+                } else {
+                  hasUnresolvedConflict = true;
+                }
+                conflicts.push({
+                  table: name,
+                  kind: 'column_update_update',
+                  conflict_key: conflictKey,
+                  conflicting_columns: conflictingCols,
+                  pk: pkObj,
+                  base_row: bE.row,
+                  target_row: tE.row,
+                  branch_row: brE.row,
+                  resolution,
+                });
+                continue;
+              }
+            }
+            // True row-level 3-way conflict!
             const kind = !bE ? 'row_insert_insert' : !brE ? 'row_update_delete' : !tE ? 'row_delete_update' : 'row_update_update';
             let resolution = 'unresolved';
-            if (onConflict === 'target-wins') {
+            if (effPolicy === 'target-wins') {
               resolution = 'target_wins';
-            } else if (onConflict === 'branch-wins') {
+            } else if (effPolicy === 'branch-wins') {
               resolution = 'branch_wins';
               if (!tE && brE) {
                 rowsInserted++;
@@ -2344,11 +2423,15 @@ INSERT INTO products VALUES
                 rowsDeleted++;
                 ops.push({ kind: 'delete', table: brT, entry: tE });
               }
+            } else {
+              hasUnresolvedConflict = true;
             }
             conflicts.push({
               table: name,
               kind,
-              pk: (brE || tE || bE).pk,
+              conflict_key: conflictKey,
+              conflicting_columns: [],
+              pk: pkObj,
               base_row: bE ? bE.row : null,
               target_row: tE ? tE.row : null,
               branch_row: brE ? brE.row : null,
@@ -2358,17 +2441,19 @@ INSERT INTO products VALUES
         }
       }
 
-      if (hasSchemaConflict || (onConflict === 'fail' && conflicts.length > 0)) {
+      if (hasSchemaConflict || hasUnresolvedConflict) {
         tgtOpen.db.close();
         this._setCmd(
-          `litebucket merge --from ${br.prefix} --to ${tgt.prefix} --on-conflict fail`,
-          `agent.merge('${br.prefix}', { onConflict: 'fail' });`,
-          `store.merge("${br.prefix}", on_conflict="fail")`
+          `litebucket merge --from ${br.prefix} --to ${tgt.prefix} --granularity ${granularity} --on-conflict fail`,
+          `agent.merge('${br.prefix}', { granularity: '${granularity}', onConflict: 'fail' });`,
+          `store.merge("${br.prefix}", granularity="${granularity}", on_conflict="fail")`
         );
         return {
           mode: 'conflict',
           applied: false,
           dry_run: dryRun,
+          granularity,
+          columns_merged: columnsMerged,
           base_txid: baseTxid,
           previous_target_txid: tgtHead.txid,
           new_target_txid: tgtHead.txid,
@@ -2388,6 +2473,8 @@ INSERT INTO products VALUES
           mode: 'dry_run',
           applied: false,
           dry_run: true,
+          granularity,
+          columns_merged: columnsMerged,
           base_txid: baseTxid,
           previous_target_txid: tgtHead.txid,
           new_target_txid: tgtHead.txid,
@@ -2401,11 +2488,13 @@ INSERT INTO products VALUES
         };
       }
 
-      if (tgtHead.txid === baseTxid) {
+      if (tgtHead.txid === baseTxid && (!validateSql || validateSql.length === 0)) {
         tgtOpen.db.close();
         const promo = this.promoteBranch(branchName, targetName);
         return {
           ...promo,
+          granularity,
+          columns_merged: columnsMerged,
           base_txid: baseTxid,
           tables_created: tablesCreated,
           tables_dropped: tablesToDrop,
@@ -2416,7 +2505,7 @@ INSERT INTO products VALUES
         };
       }
 
-      // Apply atomically inside BEGIN IMMEDIATE ... COMMIT on target
+      // Apply atomically inside BEGIN IMMEDIATE ... COMMIT on target + run SQL invariants!
       const db = tgtOpen.db;
       try {
         db.run('BEGIN IMMEDIATE;');
@@ -2451,6 +2540,25 @@ INSERT INTO products VALUES
           }
         }
         for (const dropName of tablesToDrop) db.run(`DROP TABLE ${quoteIdent(dropName)};`);
+        if (validateSql && validateSql.length > 0) {
+          for (const vSql of validateSql) {
+            const cleaned = String(vSql || '').trim();
+            if (!cleaned) continue;
+            const res = db.exec(cleaned);
+            if (res && res.length > 0 && res[0].values && res[0].values.length > 0) {
+              const first = res[0].values[0][0];
+              const violated =
+                first !== null &&
+                first !== undefined &&
+                ((typeof first === 'number' && first !== 0) ||
+                  (typeof first === 'string' && first.trim().length > 0) ||
+                  (first instanceof Uint8Array && first.length > 0));
+              if (violated) {
+                throw new Error(`SQL invariant violated: ${String(first)} (query: ${cleaned})`);
+              }
+            }
+          }
+        }
         db.run('COMMIT;');
 
         const mergedBytes = db.export();
@@ -2459,8 +2567,8 @@ INSERT INTO products VALUES
         tgt.history.push({
           txid: nextTxid,
           timestampMs: Date.now(),
-          label: `3-way SQL merge from ${branchName} (base@txid ${baseTxid})`,
-          sql: `-- litebucket merge --from ${br.prefix} --to ${tgt.prefix} --on-conflict ${onConflict}`,
+          label: `3-way ${granularity} merge from ${branchName} (base@txid ${baseTxid})`,
+          sql: `-- litebucket merge --from ${br.prefix} --to ${tgt.prefix} --granularity ${granularity} --on-conflict ${onConflict}`,
           bytes: mergedBytes,
           ltxBytes,
         });
@@ -2476,17 +2584,19 @@ INSERT INTO products VALUES
           'PUT',
           `${tgt.prefix}/ltx/${String(nextTxid).padStart(16, '0')}.ltx`,
           ltxBytes,
-          `If-None-Match: * · ACID 3-way merge (+${rowsInserted} ~${rowsUpdated} -${rowsDeleted})`
+          `If-None-Match: * · ACID ${granularity} merge (+${rowsInserted} ~${rowsUpdated} -${rowsDeleted}${columnsMerged ? ` · ${columnsMerged} col-merged` : ''})`
         );
         this._setCmd(
-          `litebucket merge --from ${br.prefix} --to ${tgt.prefix} --on-conflict ${onConflict}`,
-          `agent.merge('${br.prefix}', { onConflict: '${onConflict}' });`,
-          `store.merge("${br.prefix}", on_conflict="${onConflict}")`
+          `litebucket merge --from ${br.prefix} --to ${tgt.prefix} --granularity ${granularity} --on-conflict ${onConflict}`,
+          `agent.merge('${br.prefix}', { granularity: '${granularity}', onConflict: '${onConflict}' });`,
+          `store.merge("${br.prefix}", granularity="${granularity}", on_conflict="${onConflict}")`
         );
         return {
           mode: 'three_way',
           applied: true,
           dry_run: false,
+          granularity,
+          columns_merged: columnsMerged,
           base_txid: baseTxid,
           previous_target_txid: tgtHead.txid,
           new_target_txid: nextTxid,
@@ -2572,6 +2682,9 @@ INSERT INTO products VALUES
       diffBranch: null,
       diffReport: null,
       mergeConflictReport: null,
+      mergeGranularity: 'column',
+      mergeValidateSql: '',
+      conflictOverrides: {},
       sdkLang: 'cli',
       toastTimer: null,
     };
@@ -2901,6 +3014,10 @@ INSERT INTO products VALUES
           <select class="pg-select" id="pg-diff-branch">
             ${otherBranches.map((b) => `<option value="${escHtml(b.name)}" ${b.name === ui.diffBranch ? 'selected' : ''}>${escHtml(b.name)} (txid ${b.headTxid})</option>`).join('')}
           </select>
+          <select class="pg-select" id="pg-merge-granularity" title="3-way merge granularity">
+            <option value="column" ${ui.mergeGranularity === 'column' ? 'selected' : ''}>Column-level merge</option>
+            <option value="row" ${ui.mergeGranularity === 'row' ? 'selected' : ''}>Row-level merge</option>
+          </select>
           <div style="margin-left:auto;display:flex;gap:6px;flex-wrap:wrap">
             ${
               canFF
@@ -2909,6 +3026,10 @@ INSERT INTO products VALUES
             }
             <button class="pg-btn ${canFF ? '' : 'primary'}" type="button" data-action="merge-fail">🔀 3-Way SQL Merge</button>
           </div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;margin:0 0 10px;flex-wrap:wrap">
+          <label for="pg-validate-sql" style="font-size:12px;font-weight:600;color:var(--muted)">Post-merge SQL Invariant (optional violation query):</label>
+          <input id="pg-validate-sql" type="text" class="pg-select" style="flex:1;min-width:240px;font-family:var(--mono);font-size:12px" placeholder="e.g. SELECT 'negative balance' FROM accounts WHERE balance_cents < 0 LIMIT 1" value="${escHtml(ui.mergeValidateSql || '')}">
         </div>
 
         ${
@@ -3001,16 +3122,36 @@ INSERT INTO products VALUES
           <div class="pg-conflict-head">
             <h4>⚠️ 3-Way Merge Failed Closed: ${rep.conflicts.length} Conflict(s) Detected (Target Untouched)</h4>
             <div style="display:flex;gap:6px;flex-wrap:wrap">
-              <button class="pg-btn primary sm" type="button" data-action="merge-branch-wins">Resolve: Branch Wins</button>
-              <button class="pg-btn sm" type="button" data-action="merge-target-wins">Resolve: Target Wins</button>
+              ${
+                Object.keys(ui.conflictOverrides || {}).length > 0
+                  ? `<button class="pg-btn primary sm" type="button" data-action="merge-apply-overrides">Apply Per-Row Picks (${Object.keys(ui.conflictOverrides).length})</button>`
+                  : ''
+              }
+              <button class="pg-btn primary sm" type="button" data-action="merge-branch-wins">All: Branch Wins</button>
+              <button class="pg-btn sm" type="button" data-action="merge-target-wins">All: Target Wins</button>
               <button class="pg-btn sm" type="button" data-action="dismiss-conflict">Cancel</button>
             </div>
           </div>
           ${rep.conflicts
             .map(
-              (c) => `<div style="margin-top:8px">
-                <div style="font:600 12px/1.3 var(--mono)">
-                  ${escHtml(c.table)} · <code>${escHtml(c.kind)}</code> ${c.pk ? '· PK ' + escHtml(JSON.stringify(c.pk)) : ''}
+              (c) => {
+                const cKey = c.conflict_key || `${c.table}:${JSON.stringify(c.pk || {})}`;
+                const picked = (ui.conflictOverrides || {})[cKey];
+                const colBadge =
+                  c.conflicting_columns && c.conflicting_columns.length
+                    ? ` · cols: <code>${escHtml(c.conflicting_columns.join(', '))}</code>`
+                    : '';
+                return `<div style="margin-top:8px">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font:600 12px/1.3 var(--mono)">
+                  <span>${escHtml(c.table)} · <code>${escHtml(c.kind)}</code> ${c.pk ? '· PK ' + escHtml(JSON.stringify(c.pk)) : ''}${colBadge}</span>
+                  ${
+                    c.kind !== 'schema_conflict'
+                      ? `<span style="display:flex;gap:4px">
+                          <button class="pg-btn sm ${picked === 'branch-wins' ? 'primary' : ''}" type="button" data-pick-key="${escHtml(cKey)}" data-pick-val="branch-wins">Pick Branch</button>
+                          <button class="pg-btn sm ${picked === 'target-wins' ? 'primary' : ''}" type="button" data-pick-key="${escHtml(cKey)}" data-pick-val="target-wins">Pick Target</button>
+                        </span>`
+                      : ''
+                  }
                 </div>
                 ${
                   c.detail
@@ -3021,7 +3162,8 @@ INSERT INTO products VALUES
                         <div class="pg-conflict-col"><strong>Branch (${escHtml(ui.diffBranch)})</strong>${escHtml(JSON.stringify(c.branch_row, null, 2))}</div>
                       </div>`
                 }
-              </div>`
+              </div>`;
+              }
             )
             .join('')}
         </div>
@@ -3148,10 +3290,35 @@ INSERT INTO products VALUES
         diffBrSel.addEventListener('change', async () => {
           ui.diffBranch = diffBrSel.value;
           ui.mergeConflictReport = null;
+          ui.conflictOverrides = {};
           await refreshDiff();
           render();
         });
       }
+      const granSel = mount.querySelector('#pg-merge-granularity');
+      if (granSel) {
+        granSel.addEventListener('change', () => {
+          ui.mergeGranularity = granSel.value;
+          ui.mergeConflictReport = null;
+          ui.conflictOverrides = {};
+          render();
+        });
+      }
+      const valInput = mount.querySelector('#pg-validate-sql');
+      if (valInput) {
+        valInput.addEventListener('input', () => {
+          ui.mergeValidateSql = valInput.value;
+        });
+      }
+      mount.querySelectorAll('[data-pick-key]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          ui.conflictOverrides = {
+            ...(ui.conflictOverrides || {}),
+            [btn.dataset.pickKey]: btn.dataset.pickVal,
+          };
+          render();
+        });
+      });
 
       mount.querySelectorAll('[data-quick]').forEach((btn) => {
         btn.addEventListener('click', async () => {
@@ -3239,22 +3406,37 @@ INSERT INTO products VALUES
               await refreshDiff();
               showToast(`Fast-forward promoted "${ui.diffBranch}" -> "${ui.diffBase}" (txid ${rep.new_target_txid})`);
               render();
-            } else if (act === 'merge-fail' || act === 'merge-branch-wins' || act === 'merge-target-wins') {
+            } else if (
+              act === 'merge-fail' ||
+              act === 'merge-branch-wins' ||
+              act === 'merge-target-wins' ||
+              act === 'merge-apply-overrides'
+            ) {
               const policy =
                 act === 'merge-branch-wins'
                   ? 'branch-wins'
                   : act === 'merge-target-wins'
                     ? 'target-wins'
                     : 'fail';
-              const rep = await engine.mergeBranch(ui.diffBranch, ui.diffBase, { onConflict: policy });
+              const validateSql = ui.mergeValidateSql && ui.mergeValidateSql.trim()
+                ? [ui.mergeValidateSql.trim()]
+                : [];
+              const rep = await engine.mergeBranch(ui.diffBranch, ui.diffBase, {
+                onConflict: policy,
+                granularity: ui.mergeGranularity || 'column',
+                conflictOverrides: act === 'merge-apply-overrides' ? ui.conflictOverrides : {},
+                validateSql,
+              });
               ui.state = rep.state;
               if (rep.mode === 'conflict') {
                 ui.mergeConflictReport = rep;
                 showToast(`Merge paused: ${rep.conflicts.length} conflict(s) detected (target untouched)`);
               } else {
                 ui.mergeConflictReport = null;
+                ui.conflictOverrides = {};
                 await refreshDiff();
-                showToast(`Merged "${ui.diffBranch}" -> "${ui.diffBase}" (${rep.mode}, txid ${rep.new_target_txid})`);
+                const colNote = rep.columns_merged ? ` · ${rep.columns_merged} row(s) column-merged` : '';
+                showToast(`Merged "${ui.diffBranch}" -> "${ui.diffBase}" (${rep.mode}${colNote}, txid ${rep.new_target_txid})`);
               }
               render();
             } else if (act === 'dismiss-conflict') {

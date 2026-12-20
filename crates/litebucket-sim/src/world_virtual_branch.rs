@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 
 use litebucket_cas::BlockingObjectStore;
 use litebucket_vfs::{
-    S3SqliteDb, S3VfsOptions, VfsMutantHooks, branch_sqlite_prefix_with_store_keys,
+    LogicalMergeOptions, MergeConflictPolicy, MergeGranularity, S3SqliteDb, S3VfsOptions,
+    VfsMutantHooks, branch_sqlite_prefix_with_store_keys, merge_branch_with_store_opts,
     shred_prefix_with_store,
 };
 
@@ -12,21 +13,27 @@ use crate::world_vfs::WorldOutcome;
 
 struct BranchModel {
     prefix: String,
-    expected: BTreeMap<i64, String>,
+    from_parent: bool,
+    expected: BTreeMap<i64, (String, String)>,
 }
 
-fn read_all_docs(db: &S3SqliteDb) -> Result<BTreeMap<i64, String>, String> {
+fn read_all_docs(db: &S3SqliteDb) -> Result<BTreeMap<i64, (String, String)>, String> {
     let mut stmt = db
         .conn()
-        .prepare("SELECT id, label FROM docs ORDER BY id")
+        .prepare("SELECT id, label, note FROM docs ORDER BY id")
         .map_err(|e| format!("prepare failed: {e}"))?;
     let rows = stmt
-        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                (r.get::<_, String>(1)?, r.get::<_, String>(2)?),
+            ))
+        })
         .map_err(|e| format!("query failed: {e}"))?;
     let mut out = BTreeMap::new();
     for r in rows {
-        let (id, label) = r.map_err(|e| format!("row read failed: {e}"))?;
-        out.insert(id, label);
+        let (id, pair) = r.map_err(|e| format!("row read failed: {e}"))?;
+        out.insert(id, pair);
     }
     Ok(out)
 }
@@ -65,12 +72,13 @@ pub fn run_virtual_branch_world(
     let s3 = SimulatedS3::new(seed, faults);
 
     let parent_prefix = "vb/prod/main";
-    let mut parent_expected: BTreeMap<i64, String> = BTreeMap::new();
+    let mut parent_expected: BTreeMap<i64, (String, String)> = BTreeMap::new();
     let mut branches: Vec<BranchModel> = Vec::new();
     let mut next_branch_id: u64 = 1;
     let mut virtual_branches_created: u64 = 0;
     let mut parent_compactions: u64 = 0;
     let mut cold_verifications: u64 = 0;
+    let mut three_way_ancestor_checks: u64 = 0;
     let mut shreds: u64 = 0;
 
     // 1. Clean bootstrap of multi-chunk parent DB.
@@ -97,16 +105,16 @@ pub fn run_virtual_branch_world(
         }
     };
     if let Err(e) = parent_db.conn().execute_batch(
-        "CREATE TABLE docs (id INTEGER PRIMARY KEY, label TEXT NOT NULL, pad BLOB NOT NULL);
-         INSERT INTO docs VALUES (1, 'init-1', zeroblob(10000));
-         INSERT INTO docs VALUES (2, 'init-2', zeroblob(10000));
-         INSERT INTO docs VALUES (3, 'init-3', zeroblob(10000));
-         INSERT INTO docs VALUES (4, 'init-4', zeroblob(10000));",
+        "CREATE TABLE docs (id INTEGER PRIMARY KEY, label TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', pad BLOB NOT NULL);
+         INSERT INTO docs VALUES (1, 'init-1', 'n1', zeroblob(10000));
+         INSERT INTO docs VALUES (2, 'init-2', 'n2', zeroblob(10000));
+         INSERT INTO docs VALUES (3, 'init-3', 'n3', zeroblob(10000));
+         INSERT INTO docs VALUES (4, 'init-4', 'n4', zeroblob(10000));",
     ) {
         violations.push(format!("bootstrap seed failed: {e}"));
     }
     for id in 1..=4i64 {
-        parent_expected.insert(id, format!("init-{id}"));
+        parent_expected.insert(id, (format!("init-{id}"), format!("n{id}")));
     }
     if let Err(e) = parent_db.compact_and_gc() {
         violations.push(format!("bootstrap compact_and_gc failed: {e}"));
@@ -132,6 +140,7 @@ pub fn run_virtual_branch_world(
             }
             branches.push(BranchModel {
                 prefix: first_branch_prefix,
+                from_parent: true,
                 expected: parent_expected.clone(),
             });
         }
@@ -152,7 +161,9 @@ pub fn run_virtual_branch_world(
             );
             match res {
                 Ok(_) => {
-                    parent_expected.insert(id, val);
+                    if let Some(entry) = parent_expected.get_mut(&id) {
+                        entry.0 = val;
+                    }
                     trace.record(format!("step {step}: parent update id={id}"));
                 }
                 Err(_) => {
@@ -232,6 +243,7 @@ pub fn run_virtual_branch_world(
                 trace.record(format!("step {step}: branched {src_pfx} -> {dst_pfx} (virtual={})", rep.virtual_branch));
                 branches.push(BranchModel {
                     prefix: dst_pfx,
+                    from_parent: !from_branch,
                     expected: src_expected,
                 });
             }
@@ -241,13 +253,21 @@ pub fn run_virtual_branch_world(
             let pfx = branches[idx].prefix.clone();
             if let Ok(bdb) = open_db(s3.node_view("branch-rw", true), &pfx, vfs_mutants) {
                 let id = (rng.next_u64() % 4 + 1) as i64;
+                let edit_note = rng.next_u64().is_multiple_of(2);
                 let val = format!("b{idx}-s{step}-r{id}");
-                if bdb
-                    .conn()
-                    .execute("UPDATE docs SET label = ?1 WHERE id = ?2", rusqlite::params![&val, id])
-                    .is_ok()
-                {
-                    branches[idx].expected.insert(id, val);
+                let sql = if edit_note {
+                    "UPDATE docs SET note = ?1 WHERE id = ?2"
+                } else {
+                    "UPDATE docs SET label = ?1 WHERE id = ?2"
+                };
+                if bdb.conn().execute(sql, rusqlite::params![&val, id]).is_ok() {
+                    if let Some(entry) = branches[idx].expected.get_mut(&id) {
+                        if edit_note {
+                            entry.1 = val;
+                        } else {
+                            entry.0 = val;
+                        }
+                    }
                     if rng.next_u64().is_multiple_of(2) {
                         let _ = bdb.compact_and_gc();
                     }
@@ -428,6 +448,111 @@ pub fn run_virtual_branch_world(
             }
             Err(e) => violations.push(format!("final branch {} open failed: {e}", br.prefix)),
         }
+        // Verify Phase 1 fork_txid + fork_manifest ancestor pin protection: every surviving direct
+        // child of parent_prefix that still holds a pin must reconstruct `parent@fork_txid` and
+        // plan a column-level 3-way merge even after aggressive parent compaction/GC (retain_txids=1)!
+        if br.from_parent {
+            let parent_pins = s3
+                .node_view("pin-chk", false)
+                .list_prefix(&format!("{parent_prefix}/branches/"))
+                .unwrap_or_default();
+            let pin_still_active = parent_pins.iter().any(|p| {
+                s3.node_view("pin-chk", false)
+                    .get_object(&p.key)
+                    .ok()
+                    .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.body).ok())
+                    .and_then(|v| v.get("branch_prefix").and_then(|s| s.as_str()).map(|s| s == br.prefix))
+                    .unwrap_or(false)
+            });
+            if pin_still_active {
+                let merge_opts = LogicalMergeOptions {
+                    granularity: MergeGranularity::Column,
+                    policy: MergeConflictPolicy::Fail,
+                    dry_run: true,
+                    ..Default::default()
+                };
+                match merge_branch_with_store_opts(
+                    s3.node_view("final-merge-dry", true),
+                    &br.prefix,
+                    parent_prefix,
+                    None,
+                    None,
+                    &merge_opts,
+                    None,
+                    None,
+                ) {
+                    Ok(_) => {
+                        three_way_ancestor_checks += 1;
+                    }
+                    Err(e) => violations.push(format!(
+                        "final branch {} 3-way ancestor merge dry-run failed (parent@fork_txid pruned by GC?): {e}",
+                        br.prefix
+                    )),
+                }
+            }
+        }
+    }
+
+    // Dedicated deterministic column-level 3-way merge proof after 3 aggressive parent compactions
+    // (`retain_txids = 1`) while a live branch edits a disjoint column (`note` vs `label`)!
+    if !vfs_mutants.disable_branch_pin_protection && !vfs_mutants.gc_deletes_uncompacted_ltx {
+        let merge_br_pfx = format!("vb/preview/merge-proof-{seed}");
+        if let Ok(rep) = branch_sqlite_prefix_with_store_keys(
+            s3.node_view("merge-proof-fork", true),
+            parent_prefix,
+            &merge_br_pfx,
+            None,
+            false,
+            None,
+            None,
+            true,
+        ) {
+            if !rep.virtual_branch {
+                violations.push("merge-proof branch did not use virtual CoW path".into());
+            }
+            if let Ok(pdb) = open_db(s3.node_view("merge-proof-parent", true), parent_prefix, vfs_mutants) {
+                for r in 0..3 {
+                    let _ = pdb.conn().execute(
+                        "UPDATE docs SET label = ?1, pad = zeroblob(10000) WHERE id = 1",
+                        rusqlite::params![format!("mp-parent-{r}")],
+                    );
+                    let _ = pdb.compact_and_gc();
+                }
+            }
+            if let Ok(bdb) = open_db(s3.node_view("merge-proof-br", true), &merge_br_pfx, vfs_mutants) {
+                let _ = bdb.conn().execute(
+                    "UPDATE docs SET note = 'mp-branch-note' WHERE id = 1",
+                    [],
+                );
+            }
+            match merge_branch_with_store_opts(
+                s3.node_view("merge-proof-apply", true),
+                &merge_br_pfx,
+                parent_prefix,
+                None,
+                None,
+                &LogicalMergeOptions {
+                    granularity: MergeGranularity::Column,
+                    policy: MergeConflictPolicy::Fail,
+                    dry_run: false,
+                    ..Default::default()
+                },
+                None,
+                None,
+            ) {
+                Ok(mrep) if mrep.mode == "three_way" && mrep.columns_merged >= 1 && mrep.conflicts.is_empty() => {
+                    three_way_ancestor_checks += 1;
+                }
+                Ok(mrep) => violations.push(format!(
+                    "merge-proof expected clean column merge, got mode={} columns_merged={} conflicts={}",
+                    mrep.mode,
+                    mrep.columns_merged,
+                    mrep.conflicts.len()
+                )),
+                Err(e) => violations.push(format!("merge-proof failed after 3 parent compactions: {e}")),
+            }
+            let _ = shred_prefix_with_store(s3.node_view("merge-proof-shred", true), &merge_br_pfx);
+        }
     }
 
     // Shred branches newest-first so child branches release pins on parent branches before parents shred.
@@ -476,6 +601,7 @@ pub fn run_virtual_branch_world(
             "virtual_branches_created": virtual_branches_created,
             "parent_compactions": parent_compactions,
             "cold_verifications": cold_verifications,
+            "three_way_ancestor_checks": three_way_ancestor_checks,
             "shreds": shreds,
             "s3_412s": s3_stats.precondition_failures,
             "injected_503s": s3_stats.injected_503s,

@@ -467,3 +467,23 @@ pub fn pull_to_file(
     }
     serde_json::to_string(&rep).map_err(|e| Error::from_reason(e.to_string()))
 }
+
+/// Execute a storage-independent **Native Local SQLite Branching** operation (zero S3 credentials
+/// required). Accepts a JSON request `{ op, db_path, ... }` and returns JSON `{ ok, data | error }`.
+#[napi]
+pub fn local_op(req_json: String) -> Result<String> {
+    let c_req = to_cstring(&req_json, "req_json")?;
+    call_c_string_buf(|ptr, cap| unsafe {
+        litebucket_ext::litebucket_local_op(c_req.as_ptr(), ptr, cap)
+    })
+}
+
+/// Extended Cloud VFS logical 3-way merge supporting column-level granularity, per-conflict
+/// overrides, SQL invariant validators, and expected branch head txid.
+#[napi]
+pub fn merge_branch_opts(req_json: String) -> Result<String> {
+    let c_req = to_cstring(&req_json, "req_json")?;
+    call_c_string_buf(|ptr, cap| unsafe {
+        litebucket_ext::litebucket_merge_branch_opts(c_req.as_ptr(), ptr, cap)
+    })
+}

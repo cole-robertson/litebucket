@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
-import type { DatabaseUriOptions } from './index.js';
+import type { DatabaseUriOptions, LocalBranchRepo, LogicalMergeOptions } from './index.js';
 
 export type DrizzleProxyMethod = 'run' | 'all' | 'values' | 'get';
 
@@ -57,12 +57,19 @@ export class AgentStateBrancher {
   ): Record<string, unknown>;
   merge(
     branchPrefix: string,
-    options?: {
-      baseTxid?: number | null;
-      onConflict?: 'fail' | 'branch-wins' | 'target-wins';
-      dryRun?: boolean;
-      shredAfter?: boolean;
-    }
+    options?: LogicalMergeOptions & { shredAfter?: boolean }
   ): Record<string, unknown>;
   setTtl(branchPrefix: string, ttlSeconds?: number | null): Record<string, unknown>;
 }
+
+export function withBranch<T>(branchName: string, fn: () => T): T;
+export function currentBranch(): string;
+export function openScopedDatabase(
+  repoOrDbPath: LocalBranchRepo | string,
+  sqliteOptions?: Record<string, unknown>
+): DatabaseSync;
+export function deferSideEffect(
+  db: DatabaseSync,
+  kind: string,
+  payload?: Record<string, unknown> | string
+): string;

@@ -1104,3 +1104,132 @@ async fn cli_playground_memory_http_e2e() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[test]
+fn cli_local_native_branching_column_merge_pr_and_invariants_zero_s3_creds() {
+    let tmp = std::env::temp_dir().join(format!(
+        "litebucket-cli-local-e2e-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let db_path = tmp.join("app.sqlite3");
+    let db_str = db_path.to_str().unwrap();
+
+    // Seed a stock native SQLite file.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE deals (id INTEGER PRIMARY KEY, stage TEXT NOT NULL, owner TEXT NOT NULL, amount INT NOT NULL);
+             INSERT INTO deals VALUES (1, 'lead', 'alice', 1000), (2, 'lead', 'bob', 2500);",
+        )
+        .unwrap();
+    }
+
+    // Helper running `litebucket` with ALL S3/AWS env vars explicitly scrubbed!
+    let run_offline = |args: &[&str]| -> std::process::Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_litebucket"));
+        cmd.args(args)
+            .env_remove("LITEBUCKET_BUCKET")
+            .env_remove("AWS_BUCKET")
+            .env_remove("AWS_ACCESS_KEY_ID")
+            .env_remove("AWS_SECRET_ACCESS_KEY")
+            .env_remove("AWS_ENDPOINT_URL")
+            .env_remove("DATABASE_URL");
+        cmd.output().expect("spawn litebucket offline")
+    };
+
+    // 1. init + branch + branches (0 S3 creds!)
+    let o_init = run_offline(&["init", db_str]);
+    assert!(o_init.status.success(), "init failed: {}", String::from_utf8_lossy(&o_init.stderr));
+    let j_init: serde_json::Value = serde_json::from_slice(&o_init.stdout).unwrap();
+    assert_eq!(j_init["mode"], "local");
+
+    let o_br = run_offline(&["branch", db_str, "--to", "agent-pricing", "--ttl", "1h"]);
+    assert!(o_br.status.success(), "branch failed: {}", String::from_utf8_lossy(&o_br.stderr));
+
+    // 2. Divergent edits on the SAME row id=1 (disjoint columns: main edits `owner`, branch edits `stage` + `amount`)
+    let o_main_sql = run_offline(&["sql", db_str, "--rw", "UPDATE deals SET owner = 'carol' WHERE id = 1"]);
+    assert!(o_main_sql.status.success(), "main sql failed: {}", String::from_utf8_lossy(&o_main_sql.stderr));
+
+    let o_br_sql = run_offline(&[
+        "sql",
+        db_str,
+        "--branch",
+        "agent-pricing",
+        "--rw",
+        "UPDATE deals SET stage = 'won', amount = 1500 WHERE id = 1",
+    ]);
+    assert!(o_br_sql.status.success(), "branch sql failed: {}", String::from_utf8_lossy(&o_br_sql.stderr));
+
+    // 3. Diff --rows
+    let o_diff = run_offline(&["diff", db_str, "--from", "main", "--to", "agent-pricing", "--rows"]);
+    assert!(o_diff.status.success(), "diff failed: {}", String::from_utf8_lossy(&o_diff.stderr));
+    let j_diff: serde_json::Value = serde_json::from_slice(&o_diff.stdout).unwrap();
+    assert_eq!(j_diff["row_diffs"][0]["modified"], 1);
+
+    // 4. Create Data PR -> reject failing SQL invariant -> approve with passing SQL invariant (column-level merge!)
+    let o_pr = run_offline(&[
+        "pr",
+        "create",
+        db_str,
+        "--from",
+        "agent-pricing",
+        "--to",
+        "main",
+        "--title",
+        "Close deal #1",
+        "--author",
+        "agent-sales",
+    ]);
+    assert!(o_pr.status.success(), "pr create failed: {}", String::from_utf8_lossy(&o_pr.stderr));
+    let j_pr: serde_json::Value = serde_json::from_slice(&o_pr.stdout).unwrap();
+    let pr_id = j_pr["id"].as_str().unwrap().to_string();
+
+    let o_pr_fail = run_offline(&[
+        "pr",
+        "merge",
+        db_str,
+        "--id",
+        &pr_id,
+        "--validate-sql",
+        "SELECT 'deal exceeds $1000 cap: ' || id FROM deals WHERE amount > 1000 LIMIT 1",
+    ]);
+    assert!(!o_pr_fail.status.success(), "failing invariant must roll back PR merge");
+
+    let o_pr_ok = run_offline(&[
+        "pr",
+        "merge",
+        db_str,
+        "--id",
+        &pr_id,
+        "--granularity",
+        "column",
+        "--validate-sql",
+        "SELECT COUNT(*) FROM deals WHERE amount <= 0",
+        "--shred-after",
+    ]);
+    assert!(o_pr_ok.status.success(), "pr merge failed: {}", String::from_utf8_lossy(&o_pr_ok.stderr));
+    let j_merge: serde_json::Value = serde_json::from_slice(&o_pr_ok.stdout).unwrap();
+    assert_eq!(j_merge["applied"], true);
+    assert_eq!(j_merge["columns_merged"], 1);
+
+    // 5. Verify both main's `owner='carol'` AND branch's `stage='won', amount=1500` survived on live native SQLite!
+    let o_chk = run_offline(&["sql", db_str, "SELECT stage, owner, amount FROM deals WHERE id = 1"]);
+    assert!(o_chk.status.success());
+    let j_chk: serde_json::Value = serde_json::from_slice(&o_chk.stdout).unwrap();
+    assert_eq!(j_chk["rows"][0]["stage"], "won");
+    assert_eq!(j_chk["rows"][0]["owner"], "carol");
+    assert_eq!(j_chk["rows"][0]["amount"], 1500);
+
+    // 6. Log + branches + gc-branches
+    let o_log = run_offline(&["log", db_str, "--branch", "main", "--limit", "5"]);
+    assert!(o_log.status.success());
+    let j_log: serde_json::Value = serde_json::from_slice(&o_log.stdout).unwrap();
+    assert!(j_log.as_array().unwrap().len() >= 2);
+
+    let o_gc = run_offline(&["gc-branches", db_str, "--dry-run"]);
+    assert!(o_gc.status.success());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

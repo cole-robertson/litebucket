@@ -1379,4 +1379,50 @@ class LiteBucketTest < Minitest::Test
     assert_raises(ArgumentError) { LiteBucket.branch(from: "", to: "staging/pr-1") }
     assert_raises(ArgumentError) { LiteBucket.branch(from: "prod/main", to: "   ") }
   end
+
+  def test_local_repo_branch_context_column_merge_and_data_prs_offline
+    skip "native liblitebucket not built" unless LiteBucket.resolve_extension_path
+
+    Dir.mktmpdir("litebucket-rb-local-") do |dir|
+      db_path = File.join(dir, "app.sqlite3")
+      SQLite3::Database.new(db_path) do |db|
+        db.execute("PRAGMA journal_mode = WAL")
+        db.execute("CREATE TABLE deals (id INTEGER PRIMARY KEY, stage TEXT NOT NULL, owner TEXT NOT NULL, amount INT NOT NULL)")
+        db.execute("INSERT INTO deals VALUES (1, 'lead', 'alice', 500)")
+      end
+
+      repo, _rep = LiteBucket::LocalRepo.init(db_path)
+      repo.branch("agent-rb", ttl_seconds: 3600)
+
+      LiteBucket.with_branch("agent-rb") do
+        assert_equal "agent-rb", LiteBucket.current_branch
+        repo.open do |bdb|
+          bdb.execute("UPDATE deals SET stage = 'won', amount = 950 WHERE id = 1")
+          LiteBucket.defer_side_effect(bdb, "send_invoice", deal_id: 1, amount: 950)
+        end
+      end
+      assert_equal "main", LiteBucket.current_branch
+
+      repo.open("main") do |mdb|
+        mdb.execute("UPDATE deals SET owner = 'carol' WHERE id = 1")
+      end
+
+      pr = repo.create_pr("agent-rb", title: "Close deal #1", author: "rails-agent")
+      assert_equal "open", pr["status"]
+
+      merged = repo.merge_pr(
+        pr["id"],
+        granularity: "column",
+        validate_sql: ["SELECT COUNT(*) FROM deals WHERE amount <= 0"],
+        shred_after: true
+      )
+      assert_equal true, merged["applied"]
+      assert_equal 1, merged["columns_merged"]
+
+      repo.open("main") do |chk|
+        assert_equal [["won", "carol", 950]], chk.execute("SELECT stage, owner, amount FROM deals WHERE id = 1")
+        assert_equal [["send_invoice"]], chk.execute("SELECT kind FROM _litebucket_outbox")
+      end
+    end
+  end
 end

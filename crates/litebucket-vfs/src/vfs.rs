@@ -195,6 +195,15 @@ pub(crate) struct BranchPinRecord {
     /// Optional wall-clock expiration timestamp (Unix epoch ms) mirrored from the branch manifest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_ms: Option<i64>,
+    /// Exact parent `txid` at branch fork time so parent LTX GC never prunes historical frames
+    /// required to reconstruct `parent@fork_txid` for 3-way SQL `merge`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_txid: Option<u64>,
+    /// Self-contained parent `SnapshotManifest` captured at fork time so `parent@fork_txid`
+    /// remains O(1) reconstructible for 3-way SQL `merge` even after arbitrary parent compactions
+    /// advance `{parent}/manifest.json` past `fork_txid`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_manifest: Option<SnapshotManifest>,
 }
 
 pub(crate) const MAX_VIRTUAL_BRANCH_ANCESTORS: usize = 16;
@@ -225,6 +234,17 @@ pub(crate) fn release_retired_branch_pins(
             && let Ok(parent_ps) = crate::ops::canonical_prefix_slash(parent, false)
         {
             let pin_key = branch_pin_object_key(&parent_ps, branch_prefix_slash);
+            // Preserve the direct fork parent's `fork_manifest` pin across child compactions so
+            // 3-way SQL `merge` can still reconstruct `parent@fork_txid` even after the child
+            // compacts its own chunks; `shred_prefix_with_store` releases it when the branch ends.
+            let keeps_fork_ancestor = s3
+                .get_object(&pin_key)
+                .ok()
+                .and_then(|o| serde_json::from_slice::<BranchPinRecord>(&o.body).ok())
+                .is_some_and(|rec| rec.fork_manifest.is_some());
+            if keeps_fork_ancestor {
+                continue;
+            }
             for _ in 0..16 {
                 if matches!(s3.delete_object(&pin_key), Ok(()) | Err(S3Error::NotFound(_))) {
                     break;
@@ -1050,6 +1070,9 @@ pub struct S3VfsOptions {
     pub cache_pages: usize,
     /// If `Some(txid)`, opens a read-only point-in-time (PITR) snapshot pinned at `txid`.
     pub pin_txid: Option<u64>,
+    /// Optional historical base `SnapshotManifest` override (e.g. a branch pin's `fork_manifest`)
+    /// used when opening a PITR `pin_txid` older than the live `{prefix}/manifest.json`.
+    pub base_manifest_override: Option<SnapshotManifest>,
     /// If `true`, refreshes LTX metadata from S3 automatically whenever SQLite takes a SHARED lock.
     pub auto_refresh_on_lock: bool,
     /// Minimum milliseconds between automatic `xLock(SHARED)` refreshes (0 = every lock).
@@ -1136,6 +1159,7 @@ impl S3VfsOptions {
             prefix: prefix.into(),
             cache_pages: 1024,
             pin_txid: None,
+            base_manifest_override: None,
             auto_refresh_on_lock: false,
             refresh_interval_ms: 0,
             sync_mode: SyncMode::Strict,
@@ -1448,6 +1472,7 @@ struct DbInner {
     prefix: String,
     page_size: usize,
     pin_txid: Option<u64>,
+    base_manifest_override: Option<SnapshotManifest>,
     auto_refresh_on_lock: bool,
     refresh_interval_ms: u64,
     last_refresh: Option<Instant>,
@@ -1930,7 +1955,7 @@ impl DbInner {
             };
 
         let require_encrypted = self.require_encrypted();
-        let usable_manifest: Option<SnapshotManifest> = match manifest_res {
+        let mut usable_manifest: Option<SnapshotManifest> = match manifest_res {
             Ok(obj) => {
                 let parsed: SnapshotManifest = serde_json::from_slice(&obj.body).map_err(|e| {
                     VfsError::S3(S3Error::Config(format!("invalid snapshot manifest: {e}")))
@@ -1972,6 +1997,32 @@ impl DbInner {
             Err(S3Error::NotFound(_)) => None,
             Err(e) => return Err(VfsError::S3(e)),
         };
+        if usable_manifest.is_none()
+            && let Some(ref ov) = self.base_manifest_override
+            && self.pin_txid.map(|pin| ov.snapshot_txid <= pin).unwrap_or(true)
+        {
+            validate_snapshot_manifest(ov, &prefix_slash, require_encrypted)?;
+            if self.manifest_wrapped_dek.is_none()
+                && let Some(ref wd) = ov.wrapped_dek
+            {
+                let kek = self
+                    .kek_encryption_key
+                    .as_ref()
+                    .or(self.encryption_key.as_ref())
+                    .ok_or_else(|| {
+                        VfsError::Ltx(LtxError::Crypto(
+                            "encryption key required to unwrap override manifest DEK".into(),
+                        ))
+                    })?;
+                let dek = kek
+                    .unwrap_dek(wd, &self.prefix)
+                    .map_err(|e| VfsError::Ltx(LtxError::Crypto(e)))?;
+                self.encryption_key = Some(dek.clone());
+                self.dirty_pages.set_encryption_key(Some(dek));
+                self.manifest_wrapped_dek = Some(wd.clone());
+            }
+            usable_manifest = Some(ov.clone());
+        }
 
         let mut objects = list_res?;
         objects.sort_by(|a, b| a.key.cmp(&b.key));
@@ -4010,6 +4061,110 @@ fn gc_and_rollup_ltx_history_with_config(
     let mut header_cache: HashMap<String, LtxHeader> = HashMap::new();
 
     // -------------------------------------------------------------------------
+    // Phase 0: Scan live virtual CoW branch pins ONCE (fail-closed!)
+    //   1. Protects shared snapshot chunks in Phase 3 (`pinned_branch_snap_keys`).
+    //   2. Clamps LTX GC `effective_cutoff` below every live child branch's `fork_txid` /
+    //      `manifest_txid` so common ancestors (`parent@fork_txid`) remain 100% reconstructible
+    //      for 3-way SQL `merge` even under aggressive parent compaction!
+    // -------------------------------------------------------------------------
+    let mut pinned_branch_snap_keys: HashSet<String> = HashSet::new();
+    let mut effective_cutoff = cutoff;
+    let mut safe_to_delete_orphans = true;
+    if !skip_live_snap_protection
+        && !rollup.skip_branch_pin_protection
+        && let Some(prefix_root) = snapshots_prefix.strip_suffix("snapshots/")
+    {
+        let branches_prefix = format!("{prefix_root}branches/");
+        match s3.list_prefix(&branches_prefix) {
+            Ok(pin_objs) => {
+                let owner_clean = prefix_root.trim_end_matches('/');
+                let mut min_pinned_txid: Option<u64> = None;
+                for pin_obj in pin_objs {
+                    if !pin_obj.key.ends_with(".json") {
+                        continue;
+                    }
+                    match s3
+                        .get_object(&pin_obj.key)
+                        .ok()
+                        .and_then(|o| serde_json::from_slice::<BranchPinRecord>(&o.body).ok())
+                    {
+                        Some(rec) => {
+                            // Self-heal retired pins whose child branch manifest still exists
+                            // cleanly and no longer references this owner's snapshots or prefix.
+                            let branch_manifest_key = format!(
+                                "{}/manifest.json",
+                                rec.branch_prefix.trim_matches('/')
+                            );
+                            let retired = !rec.branch_prefix.trim_matches('/').is_empty()
+                                && s3
+                                    .get_object(&branch_manifest_key)
+                                    .ok()
+                                    .and_then(|m| {
+                                        serde_json::from_slice::<SnapshotManifest>(&m.body).ok()
+                                    })
+                                    .is_some_and(|bm| {
+                                        let keeps_fork_ancestor = rec.fork_manifest.is_some()
+                                            && bm
+                                                .fork_parent_prefix
+                                                .as_deref()
+                                                .map(|p| p.trim_matches('/'))
+                                                == Some(owner_clean);
+                                        !keeps_fork_ancestor
+                                            && !bm.parent_prefixes.iter().any(|p| p == owner_clean)
+                                            && !bm.chunks.iter().any(|c| {
+                                                c.key.starts_with(snapshots_prefix)
+                                            })
+                                            && !bm
+                                                .boot_pack_key
+                                                .as_deref()
+                                                .is_some_and(|k| k.starts_with(snapshots_prefix))
+                                    });
+                            if retired {
+                                let _ = s3.delete_object(&pin_obj.key);
+                                continue;
+                            }
+                            if let Some(ref fm) = rec.fork_manifest {
+                                // Self-contained historical snapshot at `fm.snapshot_txid` is pinned:
+                                // preserve every chunk it references AND every LTX frame > `fm.snapshot_txid`!
+                                for c in &fm.chunks {
+                                    pinned_branch_snap_keys.insert(c.key.clone());
+                                }
+                                if let Some(ref bp) = fm.boot_pack_key {
+                                    pinned_branch_snap_keys.insert(bp.clone());
+                                }
+                                let pin_floor = fm.snapshot_txid;
+                                min_pinned_txid = Some(match min_pinned_txid {
+                                    Some(cur) => cur.min(pin_floor),
+                                    None => pin_floor,
+                                });
+                            } else if rec.fork_txid.is_some() {
+                                // Legacy pin without embedded fork_manifest: fail closed and keep all LTX frames.
+                                effective_cutoff = 0;
+                            }
+                            for k in rec.pinned_keys {
+                                pinned_branch_snap_keys.insert(k);
+                            }
+                        }
+                        None => {
+                            // Fail closed: unreadable pin -> skip LTX/chunk deletion this pass.
+                            safe_to_delete_orphans = false;
+                            effective_cutoff = 0;
+                            break;
+                        }
+                    }
+                }
+                if let Some(floor) = min_pinned_txid {
+                    effective_cutoff = effective_cutoff.min(floor);
+                }
+            }
+            Err(_) => {
+                safe_to_delete_orphans = false;
+                effective_cutoff = 0;
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Phase 1: O(log N) Time-Based PITR Expiration GC
     // -------------------------------------------------------------------------
     let mut ltx_objs = s3.list_prefix(ltx_prefix)?;
@@ -4022,7 +4177,7 @@ fn gc_and_rollup_ltx_history_with_config(
             continue;
         };
         let level = ltx_level_from_key(&obj.key);
-        if cutoff > 0 && t <= cutoff {
+        if effective_cutoff > 0 && t <= effective_cutoff {
             eligible.push((t, level, obj.key));
         } else {
             protected.push((t, level, obj.key));
@@ -4498,70 +4653,12 @@ fn gc_and_rollup_ltx_history_with_config(
         });
     }
 
-    // Fast path: 0 S3 GETs whenever no orphan snapshot chunks exist!
-    let mut safe_to_delete_orphans = true;
+    // Apply Phase 0 branch pin chunk protection with 0 extra S3 calls!
     if !orphan_candidates.is_empty() && !skip_live_snap_protection && !skip_branch_pin_protection {
-        // Protect any snapshot chunks pinned by live virtual CoW branches (`{prefix}/branches/*.json`).
-        // Fail closed on any list/read/parse error so a parent compaction can NEVER break a branch.
-        if let Some(prefix_root) = snapshots_prefix.strip_suffix("snapshots/") {
-            let branches_prefix = format!("{prefix_root}branches/");
-            match s3.list_prefix(&branches_prefix) {
-                Ok(pin_objs) => {
-                    for pin_obj in pin_objs {
-                        if !pin_obj.key.ends_with(".json") {
-                            continue;
-                        }
-                        match s3
-                            .get_object(&pin_obj.key)
-                            .ok()
-                            .and_then(|o| serde_json::from_slice::<BranchPinRecord>(&o.body).ok())
-                        {
-                            Some(rec) => {
-                                // Self-heal retired pins whose child branch manifest still exists
-                                // cleanly and no longer references this owner's snapshots or prefix.
-                                let owner_clean = prefix_root.trim_end_matches('/');
-                                let branch_manifest_key = format!(
-                                    "{}/manifest.json",
-                                    rec.branch_prefix.trim_matches('/')
-                                );
-                                let retired = !rec.branch_prefix.trim_matches('/').is_empty()
-                                    && s3
-                                        .get_object(&branch_manifest_key)
-                                        .ok()
-                                        .and_then(|m| {
-                                            serde_json::from_slice::<SnapshotManifest>(&m.body).ok()
-                                        })
-                                        .is_some_and(|bm| {
-                                            !bm.parent_prefixes.iter().any(|p| p == owner_clean)
-                                                && !bm.chunks.iter().any(|c| {
-                                                    c.key.starts_with(snapshots_prefix)
-                                                })
-                                                && !bm
-                                                    .boot_pack_key
-                                                    .as_deref()
-                                                    .is_some_and(|k| k.starts_with(snapshots_prefix))
-                                        });
-                                if retired {
-                                    let _ = s3.delete_object(&pin_obj.key);
-                                    continue;
-                                }
-                                for k in rec.pinned_keys {
-                                    live_snap_keys.insert(k);
-                                }
-                            }
-                            None => {
-                                safe_to_delete_orphans = false;
-                                break;
-                            }
-                        }
-                    }
-                    orphan_candidates.retain(|(_, k)| !live_snap_keys.contains(k.as_str()));
-                }
-                Err(_) => {
-                    safe_to_delete_orphans = false;
-                }
-            }
+        for k in pinned_branch_snap_keys {
+            live_snap_keys.insert(k);
         }
+        orphan_candidates.retain(|(_, k)| !live_snap_keys.contains(k.as_str()));
     }
     if safe_to_delete_orphans && !orphan_candidates.is_empty() && !skip_live_snap_protection {
         // Only L0 frames can ever be `LTX_FLAG_CHUNK_COMMIT` (L1/L2 rollups are strictly
@@ -10754,6 +10851,7 @@ impl S3SqliteDb {
             prefix: opts.prefix.clone(),
             page_size: DEFAULT_PAGE_SIZE,
             pin_txid: opts.pin_txid,
+            base_manifest_override: opts.base_manifest_override.clone(),
             auto_refresh_on_lock: opts.auto_refresh_on_lock,
             refresh_interval_ms: opts.refresh_interval_ms,
             last_refresh: None,
@@ -11312,6 +11410,12 @@ impl S3SqliteDb {
 
     pub(crate) fn commit_pages_count(&self) -> u32 {
         self.state.inner.lock().commit_pages
+    }
+
+    /// Read a raw 1-based SQLite page directly from the VFS cache / backing chunks (used by
+    /// O(changed tables) B-tree interior-spine dirty-table discovery in `logical`).
+    pub(crate) fn read_page_raw(&self, pgno: u32) -> Result<Vec<u8>, VfsError> {
+        self.state.inner.lock().read_page(pgno)
     }
 
     /// Export this database's metrics in standard Prometheus text format (`0.0.4`).
@@ -13546,6 +13650,7 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
         prefix,
         page_size: DEFAULT_PAGE_SIZE,
         pin_txid,
+        base_manifest_override: None,
         auto_refresh_on_lock: auto_refresh,
         refresh_interval_ms,
         last_refresh: None,

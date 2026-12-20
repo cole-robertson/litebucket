@@ -5,11 +5,18 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-import { openDatabase, branch, gcBranches, prefixExists } from '../index.mjs';
+import fs from 'node:fs';
+import os from 'node:os';
+import { DatabaseSync } from 'node:sqlite';
+import { openDatabase, branch, gcBranches, prefixExists, LocalBranchRepo } from '../index.mjs';
 import {
   createDrizzleProxy,
   wrapBetterSqlite3,
   AgentStateBrancher,
+  withBranch,
+  currentBranch,
+  openScopedDatabase,
+  deferSideEffect,
 } from '../adapters.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -171,5 +178,80 @@ test('Drizzle sqlite-proxy, better-sqlite3 compat, AgentStateBrancher CoW sandbo
     }
     Object.assign(process.env, prevEnv);
     await mockS3.close();
+  }
+});
+
+test('LocalBranchRepo + AsyncLocalStorage BranchContext + column merge + Data PRs (ZERO S3 creds)', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'litebucket-node-local-'));
+  const dbPath = path.join(dir, 'app.sqlite3');
+  try {
+    const seed = new DatabaseSync(dbPath);
+    seed.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE deals (id INTEGER PRIMARY KEY, stage TEXT NOT NULL, owner TEXT NOT NULL, amount INT NOT NULL);
+      INSERT INTO deals VALUES (1, 'lead', 'alice', 500), (2, 'lead', 'bob', 1200);
+    `);
+    seed.close();
+
+    const { repo } = LocalBranchRepo.init(dbPath);
+    repo.branch('agent-a', { ttlSeconds: 3600 });
+    repo.branch('agent-b', { ttlSeconds: 3600 });
+
+    const [seenA, seenB] = await Promise.all([
+      withBranch('agent-a', async () => {
+        await new Promise((r) => setTimeout(r, 15));
+        const db = openScopedDatabase(repo);
+        try {
+          db.exec("UPDATE deals SET stage = 'won', amount = 800 WHERE id = 1");
+          deferSideEffect(db, 'send_receipt', { dealId: 1, amount: 800 });
+          return currentBranch();
+        } finally {
+          db.close();
+        }
+      }),
+      withBranch('agent-b', async () => {
+        await new Promise((r) => setTimeout(r, 5));
+        const db = openScopedDatabase(repo);
+        try {
+          db.exec("INSERT INTO deals VALUES (3, 'qualified', 'diana', 3000)");
+          return currentBranch();
+        } finally {
+          db.close();
+        }
+      }),
+    ]);
+    assert.equal(seenA, 'agent-a');
+    assert.equal(seenB, 'agent-b');
+    assert.equal(currentBranch(), 'main');
+
+    const mainDb = repo.open('main');
+    mainDb.exec("UPDATE deals SET owner = 'carol' WHERE id = 1");
+    mainDb.close();
+
+    const pr = repo.createPr('agent-a', { title: 'Close deal #1', author: 'sales-bot' });
+    assert.equal(pr.status, 'open');
+
+    const mergeA = repo.mergePr(pr.id, {
+      granularity: 'column',
+      validateSql: ['SELECT COUNT(*) FROM deals WHERE amount <= 0'],
+      shredAfter: true,
+    });
+    assert.equal(mergeA.applied, true);
+    assert.equal(mergeA.columns_merged, 1);
+
+    const mergeB = repo.merge('agent-b', { granularity: 'column' });
+    assert.equal(mergeB.applied, true);
+
+    const verify = repo.open('main');
+    const row1 = verify.prepare('SELECT stage, owner, amount FROM deals WHERE id = 1').get();
+    assert.deepEqual({ ...row1 }, { stage: 'won', owner: 'carol', amount: 800 });
+    const count = verify.prepare('SELECT COUNT(*) AS c FROM deals').get().c;
+    assert.equal(count, 3);
+    const outbox = verify.prepare('SELECT kind, status FROM _litebucket_outbox').all();
+    assert.equal(outbox.length, 1);
+    assert.equal(outbox[0].kind, 'send_receipt');
+    verify.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -4,16 +4,23 @@
 //! - Passive Change-Data-Capture (`poll_cdc_events`)
 //! - Prometheus metrics exposition (`format_prometheus_metrics`)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use base64::Engine as _;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use litebucket_cas::{BlockingObjectStore, BlockingS3Client, S3Config, S3Error};
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::EncryptionKey;
+pub use crate::logical::{
+    LogicalDiffResult, LogicalMergeOptions, LogicalMergePlan, MergeConflict, MergeConflictPolicy,
+    MergeGranularity, RowChange, TableDiffEntry, TableRowDiff,
+};
+use crate::logical::{
+    apply_merge_plan_atomic, compute_dirty_tables_from_modified_pages, diff_connections,
+    plan_three_way_merge,
+};
 use crate::ltx::{
     LTX_FLAG_INCREMENTAL, LTX_HEADER_SIZE, LtxHeader, encode_chunk_commit_ltx, encode_ltx_with_key,
 };
@@ -113,49 +120,6 @@ pub struct BranchTtlReport {
     pub updated_parent_pins: usize,
 }
 
-/// Per-table schema & row-count delta returned by [`diff_prefixes_with_store`].
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct TableDiffEntry {
-    pub table: String,
-    /// `"added"`, `"removed"`, `"modified"`, or `"schema_changed"`.
-    pub status: String,
-    pub base_rows: Option<i64>,
-    pub branch_rows: Option<i64>,
-    pub row_delta: i64,
-    pub schema_changed: bool,
-}
-
-/// A single row-level change returned by [`diff_prefixes_with_store_opts`] when `include_rows` is
-/// enabled (`litebucket diff --rows`).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct RowChange {
-    /// `"inserted"`, `"modified"`, or `"deleted"`.
-    pub kind: String,
-    /// Primary-key (or `_rowid_`) values identifying the row.
-    pub pk: serde_json::Map<String, serde_json::Value>,
-    /// Previous row values (`None` for `"inserted"`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub before: Option<serde_json::Map<String, serde_json::Value>>,
-    /// New row values (`None` for `"deleted"`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub after: Option<serde_json::Map<String, serde_json::Value>>,
-    /// Column names whose values changed (populated for `"modified"`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub changed_columns: Vec<String>,
-}
-
-/// Per-table row-level diff summary returned when `include_rows` is `true`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct TableRowDiff {
-    pub table: String,
-    pub pk_columns: Vec<String>,
-    pub inserted: usize,
-    pub modified: usize,
-    pub deleted: usize,
-    pub truncated: bool,
-    pub changes: Vec<RowChange>,
-}
-
 /// Report returned by [`diff_prefixes_with_store`] (`litebucket diff`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiffReport {
@@ -173,65 +137,13 @@ pub struct DiffReport {
     pub branch_tail_ltx_frames: usize,
     pub estimated_changed_bytes: u64,
     pub total_tables_compared: usize,
+    #[serde(default)]
+    pub tables_skipped: usize,
     pub changed_tables: Vec<TableDiffEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_txid: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub row_diffs: Vec<TableRowDiff>,
-}
-
-/// Conflict resolution policy for logical SQL 3-way branch merges ([`merge_branch_with_store`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum MergeConflictPolicy {
-    /// Fail closed without mutating `target` when any row or schema conflict is detected.
-    Fail,
-    /// Resolve row conflicts in favor of the incoming branch (`--from`).
-    BranchWins,
-    /// Resolve row conflicts in favor of the target (`--to`).
-    TargetWins,
-}
-
-impl MergeConflictPolicy {
-    pub fn parse(raw: &str) -> Result<Self, VfsError> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "fail" | "abort" | "strict" => Ok(Self::Fail),
-            "branch-wins" | "branch_wins" | "branch" | "theirs" => Ok(Self::BranchWins),
-            "target-wins" | "target_wins" | "target" | "ours" => Ok(Self::TargetWins),
-            other => Err(VfsError::S3(S3Error::Config(format!(
-                "invalid merge conflict policy {other:?} (expected fail, branch-wins, or target-wins)"
-            )))),
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Fail => "fail",
-            Self::BranchWins => "branch-wins",
-            Self::TargetWins => "target-wins",
-        }
-    }
-}
-
-/// A single row or schema conflict detected during logical SQL 3-way merge.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct MergeConflict {
-    pub table: String,
-    /// `"row_update_update"`, `"row_update_delete"`, `"row_delete_update"`,
-    /// `"row_insert_insert"`, or `"schema_conflict"`.
-    pub kind: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pk: Option<serde_json::Map<String, serde_json::Value>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base_row: Option<serde_json::Map<String, serde_json::Value>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_row: Option<serde_json::Map<String, serde_json::Value>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub branch_row: Option<serde_json::Map<String, serde_json::Value>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
-    /// Resolution applied (`"unresolved"`, `"branch_wins"`, or `"target_wins"`).
-    pub resolution: String,
 }
 
 /// Report returned by [`merge_branch_with_store`] (`litebucket merge`).
@@ -248,12 +160,22 @@ pub struct MergeReport {
     pub applied: bool,
     pub dry_run: bool,
     pub policy: String,
+    #[serde(default = "default_granularity_str")]
+    pub granularity: String,
     pub tables_created: Vec<String>,
     pub tables_dropped: Vec<String>,
     pub rows_inserted: usize,
     pub rows_updated: usize,
     pub rows_deleted: usize,
+    #[serde(default)]
+    pub columns_merged: usize,
+    #[serde(default)]
+    pub tables_skipped: usize,
     pub conflicts: Vec<MergeConflict>,
+}
+
+fn default_granularity_str() -> String {
+    "column".into()
 }
 
 /// Report returned by [`promote_branch_with_store`] (`litebucket promote`).
@@ -1546,7 +1468,15 @@ fn release_branch_pins(
         Err(e) => return Err(VfsError::S3(e)),
     };
     if let Ok(manifest) = serde_json::from_slice::<SnapshotManifest>(&m_obj.body) {
-        for parent in &manifest.parent_prefixes {
+        let mut seen_parents = BTreeSet::new();
+        for parent in manifest
+            .parent_prefixes
+            .iter()
+            .chain(manifest.fork_parent_prefix.iter())
+        {
+            if !seen_parents.insert(parent.trim_matches('/').to_string()) {
+                continue;
+            }
             if let Ok(parent_ps) = canonical_prefix_slash(parent, false) {
                 let pin_key = branch_pin_object_key(&parent_ps, branch_ps);
                 let mut last_err = None;
@@ -1781,6 +1711,12 @@ pub fn branch_sqlite_prefix_with_store_ttl(
                     .or_default()
                     .push(bp.clone());
             }
+            let fork_head_txid = tail_objs
+                .iter()
+                .map(|(t, _)| *t)
+                .max()
+                .unwrap_or(src_manifest.snapshot_txid)
+                .max(src_manifest.snapshot_txid);
             let mut written_pin_keys: Vec<String> = Vec::new();
             for (owner_ps, pinned_keys) in pins_by_owner {
                 let pin_key = branch_pin_object_key(&owner_ps, &dst_ps);
@@ -1790,6 +1726,8 @@ pub fn branch_sqlite_prefix_with_store_ttl(
                     pinned_keys,
                     created_at_ms: now_ms,
                     expires_at_ms,
+                    fork_txid: Some(fork_head_txid),
+                    fork_manifest: (owner_ps == src_ps).then(|| src_manifest.clone()),
                 };
                 let pin_bytes = serde_json::to_vec(&pin_rec).unwrap();
                 // Track BEFORE PUT so even an ambiguous 503 (object landed, response lost) is rolled back!
@@ -2351,373 +2289,66 @@ fn read_prefix_head_meta(
     Ok((manifest, head_txid, tail_ltx))
 }
 
-fn read_user_table_summary(
-    store: Arc<dyn BlockingObjectStore>,
-    prefix: &str,
-    head_txid: u64,
-    key: Option<EncryptionKey>,
-) -> Result<BTreeMap<String, (String, i64)>, VfsError> {
-    let mut opts = S3VfsOptions::new(prefix);
-    opts.encryption_key = key;
-    opts.pin_txid = Some(head_txid);
-    opts.disk_cache_bytes = 0;
-    let db = S3SqliteDb::open_with_store(store, opts)?;
-    let mut stmt = db.conn().prepare(
-        "SELECT name, COALESCE(sql, '') FROM sqlite_master \
-         WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
-    )?;
-    let tables: Vec<(String, String)> = stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-        .collect::<Result<Vec<_>, _>>()?;
-    drop(stmt);
-
-    let mut out = BTreeMap::new();
-    for (name, ddl) in tables {
-        let escaped = name.replace('"', "\"\"");
-        let count: i64 = db
-            .conn()
-            .query_row(&format!("SELECT COUNT(*) FROM \"{escaped}\""), [], |r| r.get(0))?;
-        out.insert(name, (ddl, count));
-    }
-    Ok(out)
-}
-
-#[derive(Debug, Clone)]
-enum SqlVal {
-    Null,
-    Integer(i64),
-    Real(f64),
-    Text(String),
-    Blob(Vec<u8>),
-}
-
-impl PartialEq for SqlVal {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Null, Self::Null) => true,
-            (Self::Integer(a), Self::Integer(b)) => a == b,
-            (Self::Real(a), Self::Real(b)) => a.to_bits() == b.to_bits(),
-            (Self::Text(a), Self::Text(b)) => a == b,
-            (Self::Blob(a), Self::Blob(b)) => a == b,
-            _ => false,
-        }
-    }
-}
-
-impl Eq for SqlVal {}
-
-impl PartialOrd for SqlVal {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for SqlVal {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        fn tag(v: &SqlVal) -> u8 {
-            match v {
-                SqlVal::Null => 0,
-                SqlVal::Integer(_) => 1,
-                SqlVal::Real(_) => 2,
-                SqlVal::Text(_) => 3,
-                SqlVal::Blob(_) => 4,
-            }
-        }
-        tag(self).cmp(&tag(other)).then_with(|| match (self, other) {
-            (SqlVal::Null, SqlVal::Null) => std::cmp::Ordering::Equal,
-            (SqlVal::Integer(a), SqlVal::Integer(b)) => a.cmp(b),
-            (SqlVal::Real(a), SqlVal::Real(b)) => a.to_bits().cmp(&b.to_bits()),
-            (SqlVal::Text(a), SqlVal::Text(b)) => a.cmp(b),
-            (SqlVal::Blob(a), SqlVal::Blob(b)) => a.cmp(b),
-            _ => std::cmp::Ordering::Equal,
-        })
-    }
-}
-
-impl SqlVal {
-    fn from_rusqlite(v: rusqlite::types::Value) -> Self {
-        match v {
-            rusqlite::types::Value::Null => Self::Null,
-            rusqlite::types::Value::Integer(i) => Self::Integer(i),
-            rusqlite::types::Value::Real(f) => Self::Real(f),
-            rusqlite::types::Value::Text(s) => Self::Text(s),
-            rusqlite::types::Value::Blob(b) => Self::Blob(b),
-        }
-    }
-
-    fn to_rusqlite(&self) -> rusqlite::types::Value {
-        match self {
-            Self::Null => rusqlite::types::Value::Null,
-            Self::Integer(i) => rusqlite::types::Value::Integer(*i),
-            Self::Real(f) => rusqlite::types::Value::Real(*f),
-            Self::Text(s) => rusqlite::types::Value::Text(s.clone()),
-            Self::Blob(b) => rusqlite::types::Value::Blob(b.clone()),
-        }
-    }
-
-    fn to_json(&self) -> serde_json::Value {
-        match self {
-            Self::Null => serde_json::Value::Null,
-            Self::Integer(i) => serde_json::Value::from(*i),
-            Self::Real(f) => serde_json::Number::from_f64(*f)
-                .map(serde_json::Value::Number)
-                .unwrap_or_else(|| serde_json::Value::String(f.to_string())),
-            Self::Text(s) => serde_json::Value::String(s.clone()),
-            Self::Blob(b) => {
-                let mut m = serde_json::Map::new();
-                m.insert(
-                    "$blob_b64".into(),
-                    serde_json::Value::String(base64::engine::general_purpose::STANDARD.encode(b)),
-                );
-                serde_json::Value::Object(m)
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-struct TableSnapshot {
-    ddl: String,
-    columns: Vec<String>,
-    pk_columns: Vec<String>,
-    uses_rowid: bool,
-    rows: BTreeMap<Vec<SqlVal>, Vec<SqlVal>>,
-}
-
-fn quote_sql_ident(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
-}
-
-fn row_to_json_map(columns: &[String], vals: &[SqlVal]) -> serde_json::Map<String, serde_json::Value> {
-    let mut m = serde_json::Map::with_capacity(columns.len());
-    for (col, val) in columns.iter().zip(vals.iter()) {
-        m.insert(col.clone(), val.to_json());
-    }
-    m
-}
-
-fn pk_to_json_map(pk_cols: &[String], pk_vals: &[SqlVal]) -> serde_json::Map<String, serde_json::Value> {
-    let mut m = serde_json::Map::with_capacity(pk_cols.len());
-    for (col, val) in pk_cols.iter().zip(pk_vals.iter()) {
-        m.insert(col.clone(), val.to_json());
-    }
-    m
-}
-
-fn read_user_table_snapshots(
+fn open_pinned_readonly_db_with_manifest(
     store: Arc<dyn BlockingObjectStore>,
     prefix: &str,
     pin_txid: u64,
     key: Option<EncryptionKey>,
-) -> Result<BTreeMap<String, TableSnapshot>, VfsError> {
+    base_manifest_override: Option<SnapshotManifest>,
+) -> Result<Option<S3SqliteDb>, VfsError> {
     if pin_txid == 0 {
-        return Ok(BTreeMap::new());
+        return Ok(None);
     }
     let mut opts = S3VfsOptions::new(prefix);
     opts.encryption_key = key;
     opts.pin_txid = Some(pin_txid);
+    opts.base_manifest_override = base_manifest_override;
     opts.disk_cache_bytes = 0;
-    let db = S3SqliteDb::open_with_store(store, opts)?;
-
-    let mut stmt = db.conn().prepare(
-        "SELECT name, COALESCE(sql, '') FROM sqlite_master \
-         WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
-    )?;
-    let tables: Vec<(String, String)> = stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-        .collect::<Result<Vec<_>, _>>()?;
-    drop(stmt);
-
-    let mut out = BTreeMap::new();
-    for (name, ddl) in tables {
-        let qname = quote_sql_ident(&name);
-        let mut info_stmt = db.conn().prepare(&format!("PRAGMA table_info({qname})"))?;
-        let col_meta: Vec<(String, i64)> = info_stmt
-            .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(5)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(info_stmt);
-
-        let columns: Vec<String> = col_meta.iter().map(|(c, _)| c.clone()).collect();
-        let mut pk_pairs: Vec<(i64, String)> = col_meta
-            .iter()
-            .filter(|(_, pk)| *pk > 0)
-            .map(|(c, pk)| (*pk, c.clone()))
-            .collect();
-        pk_pairs.sort_by_key(|(pk, _)| *pk);
-        let uses_rowid = pk_pairs.is_empty();
-        let pk_columns: Vec<String> = if uses_rowid {
-            vec!["_rowid_".to_string()]
-        } else {
-            pk_pairs.into_iter().map(|(_, c)| c).collect()
-        };
-        let pk_col_indices: Vec<usize> = if uses_rowid {
-            Vec::new()
-        } else {
-            pk_columns
-                .iter()
-                .filter_map(|pkc| columns.iter().position(|c| c == pkc))
-                .collect()
-        };
-
-        let select_cols = columns
-            .iter()
-            .map(|c| quote_sql_ident(c))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let query = if uses_rowid {
-            format!("SELECT _rowid_, {select_cols} FROM {qname}")
-        } else {
-            format!("SELECT {select_cols} FROM {qname}")
-        };
-        let mut row_stmt = db.conn().prepare(&query)?;
-        let mut rows = BTreeMap::new();
-        let mut qrows = row_stmt.query([])?;
-        while let Some(r) = qrows.next()? {
-            if uses_rowid {
-                let rowid = SqlVal::from_rusqlite(r.get::<_, rusqlite::types::Value>(0)?);
-                let mut vals = Vec::with_capacity(columns.len());
-                for i in 0..columns.len() {
-                    vals.push(SqlVal::from_rusqlite(
-                        r.get::<_, rusqlite::types::Value>(i + 1)?,
-                    ));
-                }
-                rows.insert(vec![rowid], vals);
-            } else {
-                let mut vals = Vec::with_capacity(columns.len());
-                for i in 0..columns.len() {
-                    vals.push(SqlVal::from_rusqlite(
-                        r.get::<_, rusqlite::types::Value>(i)?,
-                    ));
-                }
-                let pk_vals: Vec<SqlVal> = pk_col_indices.iter().map(|&idx| vals[idx].clone()).collect();
-                rows.insert(pk_vals, vals);
-            }
-        }
-        drop(qrows);
-        drop(row_stmt);
-
-        out.insert(
-            name,
-            TableSnapshot {
-                ddl,
-                columns,
-                pk_columns,
-                uses_rowid,
-                rows,
-            },
-        );
-    }
-    Ok(out)
+    Ok(Some(S3SqliteDb::open_with_store(store, opts)?))
 }
 
-fn compute_table_row_diff(
-    table: &str,
-    base_tbl: Option<&TableSnapshot>,
-    branch_tbl: Option<&TableSnapshot>,
-    max_rows: usize,
-) -> Option<TableRowDiff> {
-    let pk_columns = branch_tbl
-        .or(base_tbl)
-        .map(|t| t.pk_columns.clone())
-        .unwrap_or_default();
-    let mut all_pks: std::collections::BTreeSet<&Vec<SqlVal>> = std::collections::BTreeSet::new();
-    if let Some(b) = base_tbl {
-        all_pks.extend(b.rows.keys());
-    }
-    if let Some(br) = branch_tbl {
-        all_pks.extend(br.rows.keys());
-    }
+fn open_pinned_readonly_db(
+    store: Arc<dyn BlockingObjectStore>,
+    prefix: &str,
+    pin_txid: u64,
+    key: Option<EncryptionKey>,
+) -> Result<Option<S3SqliteDb>, VfsError> {
+    open_pinned_readonly_db_with_manifest(store, prefix, pin_txid, key, None)
+}
 
-    let mut inserted = 0usize;
-    let mut modified = 0usize;
-    let mut deleted = 0usize;
-    let mut truncated = false;
-    let mut changes = Vec::new();
-
-    for pk in all_pks {
-        let b_row = base_tbl.and_then(|t| t.rows.get(pk));
-        let br_row = branch_tbl.and_then(|t| t.rows.get(pk));
-        match (b_row, br_row) {
-            (None, Some(after_vals)) => {
-                inserted += 1;
-                if changes.len() < max_rows {
-                    let cols = &branch_tbl.unwrap().columns;
-                    changes.push(RowChange {
-                        kind: "inserted".into(),
-                        pk: pk_to_json_map(&pk_columns, pk),
-                        before: None,
-                        after: Some(row_to_json_map(cols, after_vals)),
-                        changed_columns: Vec::new(),
-                    });
-                } else {
-                    truncated = true;
-                }
-            }
-            (Some(before_vals), None) => {
-                deleted += 1;
-                if changes.len() < max_rows {
-                    let cols = &base_tbl.unwrap().columns;
-                    changes.push(RowChange {
-                        kind: "deleted".into(),
-                        pk: pk_to_json_map(&pk_columns, pk),
-                        before: Some(row_to_json_map(cols, before_vals)),
-                        after: None,
-                        changed_columns: Vec::new(),
-                    });
-                } else {
-                    truncated = true;
-                }
-            }
-            (Some(before_vals), Some(after_vals)) => {
-                let b_cols = &base_tbl.unwrap().columns;
-                let br_cols = &branch_tbl.unwrap().columns;
-                let before_map = row_to_json_map(b_cols, before_vals);
-                let after_map = row_to_json_map(br_cols, after_vals);
-                let same = b_cols == br_cols && before_vals == after_vals;
-                if !same {
-                    modified += 1;
-                    if changes.len() < max_rows {
-                        let mut col_names: std::collections::BTreeSet<&str> =
-                            std::collections::BTreeSet::new();
-                        for c in b_cols {
-                            col_names.insert(c.as_str());
-                        }
-                        for c in br_cols {
-                            col_names.insert(c.as_str());
-                        }
-                        let changed_columns: Vec<String> = col_names
-                            .into_iter()
-                            .filter(|c| before_map.get(*c) != after_map.get(*c))
-                            .map(|c| c.to_string())
-                            .collect();
-                        changes.push(RowChange {
-                            kind: "modified".into(),
-                            pk: pk_to_json_map(&pk_columns, pk),
-                            before: Some(before_map),
-                            after: Some(after_map),
-                            changed_columns,
-                        });
-                    } else {
-                        truncated = true;
-                    }
-                }
-            }
-            (None, None) => {}
-        }
+/// Collect modified 1-based SQLite page numbers from incremental LTX frames in `(after_txid, up_to_txid]`.
+/// Returns `None` if any frame is a `CHUNK_COMMIT` or snapshot (requiring full scan fallback).
+fn collect_ltx_modified_pages_range(
+    store: &Arc<dyn BlockingObjectStore>,
+    ps: &str,
+    after_txid: u64,
+    up_to_txid: u64,
+) -> Option<BTreeSet<u32>> {
+    if up_to_txid <= after_txid {
+        return Some(BTreeSet::new());
     }
-
-    if inserted == 0 && modified == 0 && deleted == 0 {
+    let ltx_objs = store.list_prefix(&format!("{ps}ltx/")).ok()?;
+    let keys: Vec<String> = ltx_objs
+        .into_iter()
+        .filter(|o| {
+            parse_txid_from_key_pub(&o.key)
+                .map(|t| t > after_txid && t <= up_to_txid)
+                .unwrap_or(false)
+        })
+        .map(|o| o.key)
+        .collect();
+    if keys.is_empty() {
         return None;
     }
-    Some(TableRowDiff {
-        table: table.to_string(),
-        pk_columns,
-        inserted,
-        modified,
-        deleted,
-        truncated,
-        changes,
-    })
+    let mut pages = BTreeSet::new();
+    let decoded = fetch_ltx_headers_batch_pub(store, &keys).ok()?;
+    for (hdr, pgnos) in decoded {
+        if hdr.is_chunk_commit() || hdr.is_snapshot() {
+            return None;
+        }
+        pages.extend(pgnos);
+    }
+    Some(pages)
 }
 
 /// Compare a base database prefix and a branch prefix directly in S3/R2 without downloading full
@@ -2744,7 +2375,8 @@ pub fn diff_prefixes_with_store(
 }
 
 /// Extended version of [`diff_prefixes_with_store`] supporting exact **row-level diffs**
-/// (`include_rows = true`, capped at `max_rows_per_table` changed rows emitted per table).
+/// (`include_rows = true`, capped at `max_rows_per_table` changed rows emitted per table) and
+/// O(changed tables) B-tree interior-spine table skipping via the shared [`crate::logical`] engine.
 #[allow(clippy::too_many_arguments)]
 pub fn diff_prefixes_with_store_opts(
     store: Arc<dyn BlockingObjectStore>,
@@ -2810,134 +2442,54 @@ pub fn diff_prefixes_with_store_opts(
     let base_commit_pages = base_manifest.as_ref().map(|m| m.commit_pages).unwrap_or(0);
     let branch_commit_pages = branch_manifest.as_ref().map(|m| m.commit_pages).unwrap_or(0);
 
-    let mut total_tables_compared = 0usize;
-    let mut changed_tables = Vec::new();
-    let mut row_diffs = Vec::new();
-    if include_rows {
-        let cap = max_rows_per_table.max(1);
-        let base_snaps =
-            read_user_table_snapshots(Arc::clone(&store), base_prefix, base_txid, base_key)?;
-        let branch_snaps =
-            read_user_table_snapshots(Arc::clone(&store), branch_prefix, branch_txid, branch_key)?;
-        let mut all_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        all_names.extend(base_snaps.keys().cloned());
-        all_names.extend(branch_snaps.keys().cloned());
-        total_tables_compared = all_names.len();
+    let logical = if include_tables || include_rows {
+        let base_db = open_pinned_readonly_db(Arc::clone(&store), base_prefix, base_txid, base_key)?;
+        let branch_db =
+            open_pinned_readonly_db(Arc::clone(&store), branch_prefix, branch_txid, branch_key)?;
 
-        for name in all_names {
-            let b_opt = base_snaps.get(&name);
-            let br_opt = branch_snaps.get(&name);
-            let rdiff = compute_table_row_diff(&name, b_opt, br_opt, cap);
-            let has_row_changes = rdiff.is_some();
-            if let Some(rd) = rdiff {
-                row_diffs.push(rd);
+        // Sound O(changed tables) optimization: when branch shares all chunks with base (0 divergent
+        // chunks) and we have incremental LTX frames since `fork_txid`, compute the exact modified
+        // page set and skip untouched tables without scanning a single row!
+        let dirty_hint: Option<BTreeSet<String>> = if divergent_chunks == 0
+            && is_virtual_descendant
+            && let (Some(ftx), Some(bdb), Some(brdb)) = (fork_txid, &base_db, &branch_db)
+            && base_manifest.as_ref().map(|m| m.snapshot_txid)
+                == branch_manifest.as_ref().map(|m| m.snapshot_txid)
+        {
+            let p_base = collect_ltx_modified_pages_range(&store, &base_ps, ftx, base_txid);
+            let p_br = collect_ltx_modified_pages_range(&store, &branch_ps, ftx, branch_txid);
+            if let (Some(mut mod_pages), Some(br_pages)) = (p_base, p_br) {
+                mod_pages.extend(br_pages);
+                compute_dirty_tables_from_modified_pages(
+                    bdb.conn(),
+                    brdb.conn(),
+                    &mod_pages,
+                    |pg| bdb.read_page_raw(pg).ok(),
+                    |pg| brdb.read_page_raw(pg).ok(),
+                )
+            } else {
+                None
             }
-            match (b_opt, br_opt) {
-                (None, Some(br)) => {
-                    let br_rows = br.rows.len() as i64;
-                    changed_tables.push(TableDiffEntry {
-                        table: name,
-                        status: "added".into(),
-                        base_rows: None,
-                        branch_rows: Some(br_rows),
-                        row_delta: br_rows,
-                        schema_changed: true,
-                    });
-                }
-                (Some(b), None) => {
-                    let b_rows = b.rows.len() as i64;
-                    changed_tables.push(TableDiffEntry {
-                        table: name,
-                        status: "removed".into(),
-                        base_rows: Some(b_rows),
-                        branch_rows: None,
-                        row_delta: -b_rows,
-                        schema_changed: true,
-                    });
-                }
-                (Some(b), Some(br)) => {
-                    let b_rows = b.rows.len() as i64;
-                    let br_rows = br.rows.len() as i64;
-                    let schema_changed = b.ddl != br.ddl;
-                    let row_delta = br_rows - b_rows;
-                    if schema_changed || row_delta != 0 || has_row_changes {
-                        changed_tables.push(TableDiffEntry {
-                            table: name,
-                            status: if schema_changed && !has_row_changes {
-                                "schema_changed".into()
-                            } else {
-                                "modified".into()
-                            },
-                            base_rows: Some(b_rows),
-                            branch_rows: Some(br_rows),
-                            row_delta,
-                            schema_changed,
-                        });
-                    }
-                }
-                (None, None) => {}
-            }
-        }
-    } else if include_tables {
-        let base_tables = if base_txid > 0 {
-            read_user_table_summary(Arc::clone(&store), base_prefix, base_txid, base_key)?
         } else {
-            BTreeMap::new()
+            None
         };
-        let branch_tables = if branch_txid > 0 {
-            read_user_table_summary(Arc::clone(&store), branch_prefix, branch_txid, branch_key)?
-        } else {
-            BTreeMap::new()
-        };
-        let mut all_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        all_names.extend(base_tables.keys().cloned());
-        all_names.extend(branch_tables.keys().cloned());
-        total_tables_compared = all_names.len();
 
-        for name in all_names {
-            match (base_tables.get(&name), branch_tables.get(&name)) {
-                (None, Some((_, br_rows))) => {
-                    changed_tables.push(TableDiffEntry {
-                        table: name,
-                        status: "added".into(),
-                        base_rows: None,
-                        branch_rows: Some(*br_rows),
-                        row_delta: *br_rows,
-                        schema_changed: true,
-                    });
-                }
-                (Some((_, b_rows)), None) => {
-                    changed_tables.push(TableDiffEntry {
-                        table: name,
-                        status: "removed".into(),
-                        base_rows: Some(*b_rows),
-                        branch_rows: None,
-                        row_delta: -*b_rows,
-                        schema_changed: true,
-                    });
-                }
-                (Some((b_ddl, b_rows)), Some((br_ddl, br_rows))) => {
-                    let schema_changed = b_ddl != br_ddl;
-                    let row_delta = br_rows - b_rows;
-                    if schema_changed || row_delta != 0 {
-                        changed_tables.push(TableDiffEntry {
-                            table: name,
-                            status: if schema_changed && row_delta == 0 {
-                                "schema_changed".into()
-                            } else {
-                                "modified".into()
-                            },
-                            base_rows: Some(*b_rows),
-                            branch_rows: Some(*br_rows),
-                            row_delta,
-                            schema_changed,
-                        });
-                    }
-                }
-                (None, None) => {}
-            }
+        diff_connections(
+            base_db.as_ref().map(|d| d.conn()),
+            branch_db.as_ref().map(|d| d.conn()),
+            include_tables,
+            include_rows,
+            max_rows_per_table,
+            dirty_hint.as_ref(),
+        )?
+    } else {
+        LogicalDiffResult {
+            total_tables_compared: 0,
+            tables_skipped: 0,
+            changed_tables: Vec::new(),
+            row_diffs: Vec::new(),
         }
-    }
+    };
 
     Ok(DiffReport {
         base_prefix: base_prefix.to_string(),
@@ -2953,10 +2505,11 @@ pub fn diff_prefixes_with_store_opts(
         base_tail_ltx_frames: base_tail.len(),
         branch_tail_ltx_frames: branch_tail.len(),
         estimated_changed_bytes,
-        total_tables_compared,
-        changed_tables,
+        total_tables_compared: logical.total_tables_compared,
+        tables_skipped: logical.tables_skipped,
+        changed_tables: logical.changed_tables,
         fork_txid,
-        row_diffs,
+        row_diffs: logical.row_diffs,
     })
 }
 
@@ -3242,51 +2795,15 @@ pub fn promote_branch_with_store(
     })
 }
 
-enum MergeRowOp {
-    Insert {
-        table: String,
-        columns: Vec<String>,
-        uses_rowid: bool,
-        rowid: Option<SqlVal>,
-        values: Vec<SqlVal>,
-    },
-    Update {
-        table: String,
-        columns: Vec<String>,
-        pk_columns: Vec<String>,
-        uses_rowid: bool,
-        pk_values: Vec<SqlVal>,
-        values: Vec<SqlVal>,
-    },
-    Delete {
-        table: String,
-        pk_columns: Vec<String>,
-        uses_rowid: bool,
-        pk_values: Vec<SqlVal>,
-    },
-}
-
-fn table_snapshots_equal(a: &TableSnapshot, b: &TableSnapshot) -> bool {
-    a.ddl == b.ddl && a.columns == b.columns && a.rows == b.rows
-}
-
 /// **Logical SQL 3-Way Branch Merge** (`litebucket merge`):
 ///
-/// Reconciles a diverged branch (`branch_prefix`) back onto `target_prefix` using the common
-/// ancestor snapshot `target@base_txid` (automatically discovered from the branch manifest's
-/// `fork_txid`, or supplied via `base_txid_override`):
-/// - **Fast-forward path:** If `target` has not advanced since `base_txid` (and `dry_run == false`
-///   and encryption keys match), delegates cleanly to zero-copy CAS [`promote_branch_with_store`].
-/// - **Diverged 3-way path:** Reads logical table schemas and PK-keyed rows from `base`, `target`,
-///   and `branch`:
-///   - Non-conflicting inserts, updates, deletes, and additive `CREATE TABLE` statements from
-///     `branch` are applied atomically in a single `BEGIN IMMEDIATE ... COMMIT` SQLite transaction
-///     on `target` (preserving all concurrent changes committed to `target`).
-///   - Same-PK conflicts (`row_update_update`, `row_update_delete`, `row_delete_update`,
-///     `row_insert_insert`) are handled according to `conflict_policy` (`Fail`, `BranchWins`, or
-///     `TargetWins`).
-///   - Incompatible schema/DDL divergences always fail closed (`mode == "conflict"`, `applied == false`)
-///     without mutating `target`.
+/// Reconciles a diverged branch (`branch_prefix`) back onto `target_prefix` using the shared
+/// backend-agnostic [`crate::logical`] 3-way merge engine and the immutable common ancestor
+/// `target@base_txid` (automatically discovered from the branch manifest's `fork_txid`, or
+/// supplied via `base_txid_override`).
+///
+/// Supports column-level 3-way merging (default), per-conflict overrides, custom SQL invariant
+/// validators, zero-copy CAS fast-forward promotion, and `--dry-run`.
 #[allow(clippy::too_many_arguments)]
 pub fn merge_branch_with_store(
     store: Arc<dyn BlockingObjectStore>,
@@ -3295,6 +2812,38 @@ pub fn merge_branch_with_store(
     base_txid_override: Option<u64>,
     conflict_policy: MergeConflictPolicy,
     dry_run: bool,
+    branch_key: Option<EncryptionKey>,
+    target_key: Option<EncryptionKey>,
+) -> Result<MergeReport, VfsError> {
+    let opts = LogicalMergeOptions {
+        policy: conflict_policy,
+        granularity: MergeGranularity::Column,
+        dry_run,
+        ..Default::default()
+    };
+    merge_branch_with_store_opts(
+        store,
+        branch_prefix,
+        target_prefix,
+        base_txid_override,
+        None,
+        &opts,
+        branch_key,
+        target_key,
+    )
+}
+
+/// Full-featured logical SQL 3-way merge supporting [`MergeGranularity::Column`] /
+/// [`MergeGranularity::Row`], per-conflict overrides, post-merge SQL invariant validators,
+/// and `expect_branch_txid` approval binding (for Data Pull Requests).
+#[allow(clippy::too_many_arguments)]
+pub fn merge_branch_with_store_opts(
+    store: Arc<dyn BlockingObjectStore>,
+    branch_prefix: &str,
+    target_prefix: &str,
+    base_txid_override: Option<u64>,
+    expect_branch_txid: Option<u64>,
+    merge_opts: &LogicalMergeOptions,
     branch_key: Option<EncryptionKey>,
     target_key: Option<EncryptionKey>,
 ) -> Result<MergeReport, VfsError> {
@@ -3317,6 +2866,13 @@ pub fn merge_branch_with_store(
     if branch_head_txid == 0 {
         return Err(VfsError::S3(S3Error::NotFound(format!(
             "branch prefix '{branch_prefix}' has no committed data"
+        ))));
+    }
+    if let Some(exp_br) = expect_branch_txid
+        && branch_head_txid != exp_br
+    {
+        return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+            "branch '{branch_prefix}' changed since review (expected txid {exp_br}, live head is {branch_head_txid})"
         ))));
     }
 
@@ -3348,356 +2904,88 @@ pub fn merge_branch_with_store(
         ))));
     }
 
-    // Read base, target, and branch logical snapshots.
-    let base_snaps = read_user_table_snapshots(
+    // Look up pinned `fork_manifest` from `{target}/branches/{hash}.json` so reconstructing
+    // `target@base_txid` works in O(1) even if `target/manifest.json` has since compacted past
+    // `base_txid` and older LTX frames were GC'd!
+    let base_manifest_override = store
+        .get_object(&branch_pin_object_key(&target_ps, &branch_ps))
+        .ok()
+        .and_then(|o| serde_json::from_slice::<BranchPinRecord>(&o.body).ok())
+        .and_then(|rec| rec.fork_manifest)
+        .filter(|fm| fm.snapshot_txid <= base_txid);
+
+    let base_db = open_pinned_readonly_db_with_manifest(
         Arc::clone(&store),
         target_prefix,
         base_txid,
         target_key.clone(),
-    )?;
-    let target_snaps = if target_head_txid == base_txid {
-        base_snaps.clone()
+        base_manifest_override,
+    )?
+    .ok_or_else(|| VfsError::S3(S3Error::NotFound("base snapshot unavailable".into())))?;
+    let target_ro_db = if target_head_txid == base_txid {
+        None
     } else {
-        read_user_table_snapshots(
+        open_pinned_readonly_db(
             Arc::clone(&store),
             target_prefix,
             target_head_txid,
             target_key.clone(),
         )?
     };
-    let branch_snaps = read_user_table_snapshots(
+    let branch_db = open_pinned_readonly_db(
         Arc::clone(&store),
         branch_prefix,
         branch_head_txid,
         branch_key.clone(),
-    )?;
+    )?
+    .ok_or_else(|| VfsError::S3(S3Error::NotFound("branch snapshot unavailable".into())))?;
 
-    let mut all_tables: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    all_tables.extend(base_snaps.keys().cloned());
-    all_tables.extend(target_snaps.keys().cloned());
-    all_tables.extend(branch_snaps.keys().cloned());
-
-    let mut tables_to_create: Vec<(String, String)> = Vec::new();
-    let mut tables_to_drop: Vec<String> = Vec::new();
-    let mut ops: Vec<MergeRowOp> = Vec::new();
-    let mut conflicts: Vec<MergeConflict> = Vec::new();
-    let mut has_schema_conflict = false;
-    let mut rows_inserted = 0usize;
-    let mut rows_updated = 0usize;
-    let mut rows_deleted = 0usize;
-
-    for name in all_tables {
-        let b_opt = base_snaps.get(&name);
-        let t_opt = target_snaps.get(&name);
-        let br_opt = branch_snaps.get(&name);
-
-        match (b_opt, t_opt, br_opt) {
-            // Neither base nor branch has this table (only target created it) -> keep target as-is
-            (None, _, None) => {}
-
-            // Branch created a brand new table
-            (None, None, Some(br)) => {
-                tables_to_create.push((name.clone(), br.ddl.clone()));
-                for (pk, vals) in &br.rows {
-                    rows_inserted += 1;
-                    ops.push(MergeRowOp::Insert {
-                        table: name.clone(),
-                        columns: br.columns.clone(),
-                        uses_rowid: br.uses_rowid,
-                        rowid: if br.uses_rowid { pk.first().cloned() } else { None },
-                        values: vals.clone(),
-                    });
-                }
-            }
-
-            // Both target and branch created a table with the same name
-            (None, Some(t), Some(br)) => {
-                if t.ddl != br.ddl {
-                    has_schema_conflict = true;
-                    conflicts.push(MergeConflict {
-                        table: name.clone(),
-                        kind: "schema_conflict".into(),
-                        pk: None,
-                        base_row: None,
-                        target_row: None,
-                        branch_row: None,
-                        detail: Some(format!(
-                            "both target and branch created table '{name}' with different DDL"
-                        )),
-                        resolution: "unresolved".into(),
-                    });
-                } else {
-                    for (pk, br_vals) in &br.rows {
-                        match t.rows.get(pk) {
-                            None => {
-                                rows_inserted += 1;
-                                ops.push(MergeRowOp::Insert {
-                                    table: name.clone(),
-                                    columns: br.columns.clone(),
-                                    uses_rowid: br.uses_rowid,
-                                    rowid: if br.uses_rowid { pk.first().cloned() } else { None },
-                                    values: br_vals.clone(),
-                                });
-                            }
-                            Some(t_vals) if t_vals == br_vals => {}
-                            Some(t_vals) => {
-                                let resolution = match conflict_policy {
-                                    MergeConflictPolicy::Fail => "unresolved",
-                                    MergeConflictPolicy::BranchWins => {
-                                        rows_updated += 1;
-                                        ops.push(MergeRowOp::Update {
-                                            table: name.clone(),
-                                            columns: br.columns.clone(),
-                                            pk_columns: br.pk_columns.clone(),
-                                            uses_rowid: br.uses_rowid,
-                                            pk_values: pk.clone(),
-                                            values: br_vals.clone(),
-                                        });
-                                        "branch_wins"
-                                    }
-                                    MergeConflictPolicy::TargetWins => "target_wins",
-                                };
-                                conflicts.push(MergeConflict {
-                                    table: name.clone(),
-                                    kind: "row_insert_insert".into(),
-                                    pk: Some(pk_to_json_map(&br.pk_columns, pk)),
-                                    base_row: None,
-                                    target_row: Some(row_to_json_map(&t.columns, t_vals)),
-                                    branch_row: Some(row_to_json_map(&br.columns, br_vals)),
-                                    detail: None,
-                                    resolution: resolution.into(),
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Branch dropped an existing table
-            (Some(_), None, None) => {}
-            (Some(b), Some(t), None) => {
-                if table_snapshots_equal(b, t) {
-                    tables_to_drop.push(name.clone());
-                } else {
-                    has_schema_conflict = true;
-                    conflicts.push(MergeConflict {
-                        table: name.clone(),
-                        kind: "schema_conflict".into(),
-                        pk: None,
-                        base_row: None,
-                        target_row: None,
-                        branch_row: None,
-                        detail: Some(format!(
-                            "branch dropped table '{name}', which was modified on target since base txid {base_txid}"
-                        )),
-                        resolution: "unresolved".into(),
-                    });
-                }
-            }
-
-            // Target dropped an existing table while branch kept it
-            (Some(b), None, Some(br)) => {
-                if !table_snapshots_equal(b, br) {
-                    has_schema_conflict = true;
-                    conflicts.push(MergeConflict {
-                        table: name.clone(),
-                        kind: "schema_conflict".into(),
-                        pk: None,
-                        base_row: None,
-                        target_row: None,
-                        branch_row: None,
-                        detail: Some(format!(
-                            "target dropped table '{name}', which was modified on branch since base txid {base_txid}"
-                        )),
-                        resolution: "unresolved".into(),
-                    });
-                }
-            }
-
-            // Table exists in base, target, and branch -> 3-way row merge!
-            (Some(b), Some(t), Some(br)) => {
-                if br.ddl != b.ddl && t.ddl != br.ddl {
-                    has_schema_conflict = true;
-                    conflicts.push(MergeConflict {
-                        table: name.clone(),
-                        kind: "schema_conflict".into(),
-                        pk: None,
-                        base_row: None,
-                        target_row: None,
-                        branch_row: None,
-                        detail: Some(format!(
-                            "incompatible DDL change on table '{name}' between target and branch"
-                        )),
-                        resolution: "unresolved".into(),
-                    });
-                    continue;
-                }
-                if t.ddl != b.ddl && br.ddl == b.ddl {
-                    if table_snapshots_equal(b, br) {
-                        continue;
-                    }
-                    // Allow merging branch row changes onto target only if target kept all base columns & PK.
-                    let cols_compat = t.pk_columns == b.pk_columns
-                        && t.uses_rowid == b.uses_rowid
-                        && b.columns.iter().all(|c| t.columns.contains(c));
-                    if !cols_compat {
-                        has_schema_conflict = true;
-                        conflicts.push(MergeConflict {
-                            table: name.clone(),
-                            kind: "schema_conflict".into(),
-                            pk: None,
-                            base_row: None,
-                            target_row: None,
-                            branch_row: None,
-                            detail: Some(format!(
-                                "target altered table '{name}' incompatibly while branch modified its rows"
-                            )),
-                            resolution: "unresolved".into(),
-                        });
-                        continue;
-                    }
-                }
-
-                // Map target row columns onto branch's column order when target added extra columns.
-                let t_col_positions: Vec<usize> = br
-                    .columns
-                    .iter()
-                    .filter_map(|c| t.columns.iter().position(|tc| tc == c))
-                    .collect();
-                let project_target = |t_vals: &Vec<SqlVal>| -> Vec<SqlVal> {
-                    if t.columns == br.columns {
-                        t_vals.clone()
-                    } else {
-                        t_col_positions.iter().map(|&idx| t_vals[idx].clone()).collect()
-                    }
-                };
-
-                let mut all_pks: std::collections::BTreeSet<&Vec<SqlVal>> =
-                    std::collections::BTreeSet::new();
-                all_pks.extend(b.rows.keys());
-                all_pks.extend(t.rows.keys());
-                all_pks.extend(br.rows.keys());
-
-                for pk in all_pks {
-                    let b_row = b.rows.get(pk);
-                    let t_row = t.rows.get(pk);
-                    let br_row = br.rows.get(pk);
-
-                    // Branch did not change this row relative to base -> keep target as-is.
-                    if br_row == b_row {
-                        continue;
-                    }
-                    let t_proj = t_row.map(&project_target);
-                    // Both sides reached the exact same state -> convergent no-op.
-                    if t_proj.as_ref() == br_row {
-                        continue;
-                    }
-                    // Target did not change this row relative to base -> apply branch change cleanly!
-                    if t_proj.as_ref() == b_row {
-                        match br_row {
-                            Some(br_vals) if b_row.is_none() => {
-                                rows_inserted += 1;
-                                ops.push(MergeRowOp::Insert {
-                                    table: name.clone(),
-                                    columns: br.columns.clone(),
-                                    uses_rowid: br.uses_rowid,
-                                    rowid: if br.uses_rowid { pk.first().cloned() } else { None },
-                                    values: br_vals.clone(),
-                                });
-                            }
-                            Some(br_vals) => {
-                                rows_updated += 1;
-                                ops.push(MergeRowOp::Update {
-                                    table: name.clone(),
-                                    columns: br.columns.clone(),
-                                    pk_columns: br.pk_columns.clone(),
-                                    uses_rowid: br.uses_rowid,
-                                    pk_values: pk.clone(),
-                                    values: br_vals.clone(),
-                                });
-                            }
-                            None => {
-                                rows_deleted += 1;
-                                ops.push(MergeRowOp::Delete {
-                                    table: name.clone(),
-                                    pk_columns: br.pk_columns.clone(),
-                                    uses_rowid: br.uses_rowid,
-                                    pk_values: pk.clone(),
-                                });
-                            }
-                        }
-                        continue;
-                    }
-
-                    // True 3-way conflict: both target and branch diverged on this PK since base!
-                    let kind = match (b_row, t_row, br_row) {
-                        (None, Some(_), Some(_)) => "row_insert_insert",
-                        (Some(_), Some(_), Some(_)) => "row_update_update",
-                        (Some(_), Some(_), None) => "row_update_delete",
-                        (Some(_), None, Some(_)) => "row_delete_update",
-                        _ => "row_update_update",
-                    };
-                    let resolution = match conflict_policy {
-                        MergeConflictPolicy::Fail => "unresolved",
-                        MergeConflictPolicy::TargetWins => "target_wins",
-                        MergeConflictPolicy::BranchWins => {
-                            match (t_row, br_row) {
-                                (None, Some(br_vals)) => {
-                                    rows_inserted += 1;
-                                    ops.push(MergeRowOp::Insert {
-                                        table: name.clone(),
-                                        columns: br.columns.clone(),
-                                        uses_rowid: br.uses_rowid,
-                                        rowid: if br.uses_rowid { pk.first().cloned() } else { None },
-                                        values: br_vals.clone(),
-                                    });
-                                }
-                                (Some(_), Some(br_vals)) => {
-                                    rows_updated += 1;
-                                    ops.push(MergeRowOp::Update {
-                                        table: name.clone(),
-                                        columns: br.columns.clone(),
-                                        pk_columns: br.pk_columns.clone(),
-                                        uses_rowid: br.uses_rowid,
-                                        pk_values: pk.clone(),
-                                        values: br_vals.clone(),
-                                    });
-                                }
-                                (Some(_), None) => {
-                                    rows_deleted += 1;
-                                    ops.push(MergeRowOp::Delete {
-                                        table: name.clone(),
-                                        pk_columns: br.pk_columns.clone(),
-                                        uses_rowid: br.uses_rowid,
-                                        pk_values: pk.clone(),
-                                    });
-                                }
-                                (None, None) => {}
-                            }
-                            "branch_wins"
-                        }
-                    };
-                    conflicts.push(MergeConflict {
-                        table: name.clone(),
-                        kind: kind.into(),
-                        pk: Some(pk_to_json_map(&br.pk_columns, pk)),
-                        base_row: b_row.map(|v| row_to_json_map(&b.columns, v)),
-                        target_row: t_row.map(|v| row_to_json_map(&t.columns, v)),
-                        branch_row: br_row.map(|v| row_to_json_map(&br.columns, v)),
-                        detail: None,
-                        resolution: resolution.into(),
-                    });
-                }
+    // Compute sound O(changed tables) dirty hint when base & branch share snapshot chunks
+    let mut plan_opts = merge_opts.clone();
+    if plan_opts.dirty_tables_hint.is_none()
+        && target_manifest_opt.as_ref().map(|m| m.snapshot_txid)
+            == branch_manifest_opt.as_ref().map(|m| m.snapshot_txid)
+    {
+        let p_tgt = collect_ltx_modified_pages_range(&store, &target_ps, base_txid, target_head_txid);
+        let p_br = collect_ltx_modified_pages_range(&store, &branch_ps, base_txid, branch_head_txid);
+        if let (Some(t_pages), Some(br_pages)) = (p_tgt, p_br) {
+            let mut dirty = BTreeSet::new();
+            let ok_br = compute_dirty_tables_from_modified_pages(
+                base_db.conn(),
+                branch_db.conn(),
+                &br_pages,
+                |pg| base_db.read_page_raw(pg).ok(),
+                |pg| branch_db.read_page_raw(pg).ok(),
+            );
+            let ok_tgt = match &target_ro_db {
+                Some(tdb) => compute_dirty_tables_from_modified_pages(
+                    base_db.conn(),
+                    tdb.conn(),
+                    &t_pages,
+                    |pg| base_db.read_page_raw(pg).ok(),
+                    |pg| tdb.read_page_raw(pg).ok(),
+                ),
+                None => Some(BTreeSet::new()),
+            };
+            if let (Some(d1), Some(d2)) = (ok_br, ok_tgt) {
+                dirty.extend(d1);
+                dirty.extend(d2);
+                plan_opts.dirty_tables_hint = Some(dirty);
             }
         }
     }
 
-    let tables_created: Vec<String> = tables_to_create.iter().map(|(n, _)| n.clone()).collect();
-    let policy_str = conflict_policy.as_str().to_string();
+    let target_conn_ro = target_ro_db.as_ref().unwrap_or(&base_db).conn();
+    let plan = plan_three_way_merge(base_db.conn(), target_conn_ro, branch_db.conn(), &plan_opts)?;
+    let tables_created = plan.tables_created_names();
+    let policy_str = merge_opts.policy.as_str().to_string();
+    let gran_str = merge_opts.granularity.as_str().to_string();
 
-    // Fail closed on any schema conflict, or on any row conflict when policy == Fail.
-    if has_schema_conflict || (conflict_policy == MergeConflictPolicy::Fail && !conflicts.is_empty())
-    {
+    drop(base_db);
+    drop(target_ro_db);
+    drop(branch_db);
+
+    if plan.has_schema_conflict || plan.has_unresolved_conflict {
         return Ok(MergeReport {
             branch_prefix: branch_prefix.to_string(),
             target_prefix: target_prefix.to_string(),
@@ -3707,18 +2995,21 @@ pub fn merge_branch_with_store(
             new_target_txid: target_head_txid,
             mode: "conflict".into(),
             applied: false,
-            dry_run,
+            dry_run: merge_opts.dry_run,
             policy: policy_str,
+            granularity: gran_str,
             tables_created,
-            tables_dropped: tables_to_drop,
-            rows_inserted,
-            rows_updated,
-            rows_deleted,
-            conflicts,
+            tables_dropped: plan.tables_to_drop,
+            rows_inserted: plan.rows_inserted,
+            rows_updated: plan.rows_updated,
+            rows_deleted: plan.rows_deleted,
+            columns_merged: plan.columns_merged,
+            tables_skipped: plan.tables_skipped,
+            conflicts: plan.conflicts,
         });
     }
 
-    if dry_run {
+    if merge_opts.dry_run {
         return Ok(MergeReport {
             branch_prefix: branch_prefix.to_string(),
             target_prefix: target_prefix.to_string(),
@@ -3730,16 +3021,19 @@ pub fn merge_branch_with_store(
             applied: false,
             dry_run: true,
             policy: policy_str,
+            granularity: gran_str,
             tables_created,
-            tables_dropped: tables_to_drop,
-            rows_inserted,
-            rows_updated,
-            rows_deleted,
-            conflicts,
+            tables_dropped: plan.tables_to_drop,
+            rows_inserted: plan.rows_inserted,
+            rows_updated: plan.rows_updated,
+            rows_deleted: plan.rows_deleted,
+            columns_merged: plan.columns_merged,
+            tables_skipped: plan.tables_skipped,
+            conflicts: plan.conflicts,
         });
     }
 
-    if tables_to_create.is_empty() && tables_to_drop.is_empty() && ops.is_empty() {
+    if plan.is_noop() {
         return Ok(MergeReport {
             branch_prefix: branch_prefix.to_string(),
             target_prefix: target_prefix.to_string(),
@@ -3751,17 +3045,21 @@ pub fn merge_branch_with_store(
             applied: true,
             dry_run: false,
             policy: policy_str,
+            granularity: gran_str,
             tables_created,
-            tables_dropped: tables_to_drop,
+            tables_dropped: plan.tables_to_drop,
             rows_inserted: 0,
             rows_updated: 0,
             rows_deleted: 0,
-            conflicts,
+            columns_merged: 0,
+            tables_skipped: plan.tables_skipped,
+            conflicts: plan.conflicts,
         });
     }
 
-    // Fast-forward shortcut: when target hasn't moved since base_txid, try zero-copy CAS promote!
-    if target_head_txid == base_txid {
+    // Fast-forward shortcut: when target hasn't moved since base_txid and no custom SQL invariant
+    // validators need transactional evaluation on target, try zero-copy CAS promote!
+    if target_head_txid == base_txid && merge_opts.validate_sql.is_empty() {
         match promote_branch_with_store(
             Arc::clone(&store),
             branch_prefix,
@@ -3783,24 +3081,24 @@ pub fn merge_branch_with_store(
                     applied: true,
                     dry_run: false,
                     policy: policy_str,
+                    granularity: gran_str,
                     tables_created,
-                    tables_dropped: tables_to_drop,
-                    rows_inserted,
-                    rows_updated,
-                    rows_deleted,
-                    conflicts,
+                    tables_dropped: plan.tables_to_drop,
+                    rows_inserted: plan.rows_inserted,
+                    rows_updated: plan.rows_updated,
+                    rows_deleted: plan.rows_deleted,
+                    columns_merged: plan.columns_merged,
+                    tables_skipped: plan.tables_skipped,
+                    conflicts: plan.conflicts,
                 });
             }
             Err(VfsError::S3(S3Error::PreconditionFailed(msg))) => {
                 return Err(VfsError::S3(S3Error::PreconditionFailed(msg)));
             }
-            Err(_) => {
-                // Fall through to logical SQL apply (e.g. different encryption keys or uncompacted target).
-            }
+            Err(_) => {}
         }
     }
 
-    // Apply all merged DDL and row operations atomically inside ONE SQLite transaction on `target`!
     let mut t_opts = S3VfsOptions::new(target_prefix);
     t_opts.sync_mode = crate::vfs::SyncMode::Strict;
     t_opts.encryption_key = target_key;
@@ -3818,122 +3116,7 @@ pub fn merge_branch_with_store(
         ))));
     }
 
-    let conn = target_db.conn();
-    conn.execute_batch("BEGIN IMMEDIATE; PRAGMA defer_foreign_keys = ON;")?;
-    let apply_res: Result<(), VfsError> = (|| {
-        for (_, ddl) in &tables_to_create {
-            conn.execute_batch(ddl)?;
-        }
-        for op in &ops {
-            match op {
-                MergeRowOp::Insert {
-                    table,
-                    columns,
-                    uses_rowid,
-                    rowid,
-                    values,
-                } => {
-                    let qtable = quote_sql_ident(table);
-                    let mut col_list = Vec::with_capacity(columns.len() + usize::from(*uses_rowid));
-                    let mut params: Vec<rusqlite::types::Value> =
-                        Vec::with_capacity(values.len() + usize::from(*uses_rowid));
-                    if *uses_rowid
-                        && let Some(rid) = rowid
-                    {
-                        col_list.push("_rowid_".to_string());
-                        params.push(rid.to_rusqlite());
-                    }
-                    for c in columns {
-                        col_list.push(quote_sql_ident(c));
-                    }
-                    for v in values {
-                        params.push(v.to_rusqlite());
-                    }
-                    let placeholders = vec!["?"; params.len()].join(", ");
-                    let sql = format!(
-                        "INSERT INTO {qtable} ({}) VALUES ({placeholders})",
-                        col_list.join(", ")
-                    );
-                    conn.execute(&sql, rusqlite::params_from_iter(params))?;
-                }
-                MergeRowOp::Update {
-                    table,
-                    columns,
-                    pk_columns,
-                    uses_rowid,
-                    pk_values,
-                    values,
-                } => {
-                    let qtable = quote_sql_ident(table);
-                    let mut set_clauses = Vec::new();
-                    let mut params: Vec<rusqlite::types::Value> = Vec::new();
-                    for (col, val) in columns.iter().zip(values.iter()) {
-                        if !*uses_rowid && pk_columns.contains(col) {
-                            continue;
-                        }
-                        set_clauses.push(format!("{} = ?", quote_sql_ident(col)));
-                        params.push(val.to_rusqlite());
-                    }
-                    if set_clauses.is_empty() {
-                        continue;
-                    }
-                    let where_clause = if *uses_rowid {
-                        params.push(pk_values[0].to_rusqlite());
-                        "_rowid_ = ?".to_string()
-                    } else {
-                        for pv in pk_values {
-                            params.push(pv.to_rusqlite());
-                        }
-                        pk_columns
-                            .iter()
-                            .map(|c| format!("{} = ?", quote_sql_ident(c)))
-                            .collect::<Vec<_>>()
-                            .join(" AND ")
-                    };
-                    let sql = format!(
-                        "UPDATE {qtable} SET {} WHERE {where_clause}",
-                        set_clauses.join(", ")
-                    );
-                    conn.execute(&sql, rusqlite::params_from_iter(params))?;
-                }
-                MergeRowOp::Delete {
-                    table,
-                    pk_columns,
-                    uses_rowid,
-                    pk_values,
-                } => {
-                    let qtable = quote_sql_ident(table);
-                    let mut params: Vec<rusqlite::types::Value> = Vec::new();
-                    let where_clause = if *uses_rowid {
-                        params.push(pk_values[0].to_rusqlite());
-                        "_rowid_ = ?".to_string()
-                    } else {
-                        for pv in pk_values {
-                            params.push(pv.to_rusqlite());
-                        }
-                        pk_columns
-                            .iter()
-                            .map(|c| format!("{} = ?", quote_sql_ident(c)))
-                            .collect::<Vec<_>>()
-                            .join(" AND ")
-                    };
-                    let sql = format!("DELETE FROM {qtable} WHERE {where_clause}");
-                    conn.execute(&sql, rusqlite::params_from_iter(params))?;
-                }
-            }
-        }
-        for tbl in &tables_to_drop {
-            let qtable = quote_sql_ident(tbl);
-            conn.execute_batch(&format!("DROP TABLE {qtable};"))?;
-        }
-        Ok(())
-    })();
-
-    if let Err(e) = apply_res {
-        let _ = conn.execute_batch("ROLLBACK;");
-        return Err(e);
-    }
-    conn.execute_batch("COMMIT;")?;
+    apply_merge_plan_atomic(target_db.conn(), &plan, &merge_opts.validate_sql)?;
     let new_target_txid = target_db.stats().current_txid;
     crate::vfs::invalidate_prefetched_prefix(target_prefix);
 
@@ -3948,16 +3131,18 @@ pub fn merge_branch_with_store(
         applied: true,
         dry_run: false,
         policy: policy_str,
+        granularity: gran_str,
         tables_created,
-        tables_dropped: tables_to_drop,
-        rows_inserted,
-        rows_updated,
-        rows_deleted,
-        conflicts,
+        tables_dropped: plan.tables_to_drop,
+        rows_inserted: plan.rows_inserted,
+        rows_updated: plan.rows_updated,
+        rows_deleted: plan.rows_deleted,
+        columns_merged: plan.columns_merged,
+        tables_skipped: plan.tables_skipped,
+        conflicts: plan.conflicts,
     })
 }
 
-/// Helper for executing a SQL redaction file path (used by CLI `litebucket clone --redact`).
 pub fn read_redact_sql(path: &Path) -> Result<String, VfsError> {
     std::fs::read_to_string(path).map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))
 }
@@ -4524,7 +3709,9 @@ mod tests {
         assert_eq!(before.expired_branches, 0);
         assert!(before.reaped_prefixes.is_empty());
 
-        // After 120s on parent DB `ttl/main`: dry-run reports pr-1 as reapable and pr-2 skipped due to live child!
+        // After 120s on parent DB `ttl/main`: dry-run sees ALL 3 expired children (including
+        // `ttl/pr-detached` whose `fork_manifest` ancestor pin stayed alive across child compaction!)
+        // and skips `ttl/pr-2` due to its live grandchild!
         let dry = gc_expired_branches_with_store(
             Arc::clone(&store),
             Some("ttl/main"),
@@ -4532,8 +3719,11 @@ mod tests {
             true,
         )
         .unwrap();
-        assert_eq!(dry.expired_branches, 2);
-        assert_eq!(dry.reaped_prefixes, vec!["ttl/pr-1".to_string()]);
+        assert_eq!(dry.expired_branches, 3);
+        assert_eq!(
+            dry.reaped_prefixes,
+            vec!["ttl/pr-1".to_string(), "ttl/pr-detached".to_string()]
+        );
         assert_eq!(dry.skipped_live_children, vec!["ttl/pr-2".to_string()]);
         assert_eq!(dry.deleted_objects, 0);
 
@@ -5142,7 +4332,8 @@ mod tests {
         assert_eq!(conflict_rep.mode, "conflict");
         assert!(!conflict_rep.applied);
         assert_eq!(conflict_rep.conflicts.len(), 1);
-        assert_eq!(conflict_rep.conflicts[0].kind, "row_update_update");
+        assert_eq!(conflict_rep.conflicts[0].kind, "column_update_update");
+        assert_eq!(conflict_rep.conflicts[0].conflicting_columns, vec!["status"]);
         assert_eq!(conflict_rep.conflicts[0].resolution, "unresolved");
         assert_eq!(
             conflict_rep.conflicts[0]
@@ -5199,5 +4390,111 @@ mod tests {
             .query_row("SELECT status FROM tasks WHERE id = 1", [], |r| r.get(0))
             .unwrap();
         assert_eq!(final_status, "reopened-by-c");
+    }
+
+    #[test]
+    fn parent_ltx_gc_preserves_fork_txid_ancestor_and_column_merge_succeeds_after_parent_compactions()
+    {
+        let store: Arc<dyn BlockingObjectStore> = Arc::new(OpsMemStore::default());
+
+        // 1. Seed parent with aggressive GC settings (`retain_txids = 1`, `retain_duration_secs = 0`)!
+        {
+            let mut opts = S3VfsOptions::new("gc-anc/main");
+            opts.sync_mode = crate::vfs::SyncMode::Strict;
+            opts.snapshot_chunk_pages = 4;
+            opts.retain_txids = 1;
+            opts.retain_duration_secs = 0;
+            let db = S3SqliteDb::open_with_store(Arc::clone(&store), opts).unwrap();
+            db.conn()
+                .execute_batch(
+                    "CREATE TABLE items (id INTEGER PRIMARY KEY, title TEXT, status TEXT, untouched TEXT);
+                     CREATE TABLE big_untouched (id INTEGER PRIMARY KEY, body TEXT);
+                     INSERT INTO items VALUES (1, 'v0', 'open', 'keep');
+                     INSERT INTO big_untouched VALUES (1, 'never-changed'), (2, 'still-same');",
+                )
+                .unwrap();
+            db.compact_and_gc().unwrap();
+            // Add an uncompacted tail commit before forking so `fork_txid > snapshot_txid`!
+            db.conn()
+                .execute("UPDATE items SET title = 'v1-before-fork' WHERE id = 1", [])
+                .unwrap();
+        }
+
+        // 2. Fork a virtual CoW branch (pins both snapshot chunks AND `fork_txid` ancestor floor!)
+        branch_sqlite_prefix_with_store_ttl(
+            Arc::clone(&store),
+            "gc-anc/main",
+            "gc-anc/worker",
+            None,
+            false,
+            None,
+            None,
+            true,
+            None,
+        )
+        .unwrap();
+
+        // 3. Parent advances 6 commits AND compacts + GCs aggressively (`retain_txids = 1, retain_duration = 0`)!
+        //    Without Phase 0 `fork_txid` protection, `main@fork_txid` would be deleted by GC!
+        {
+            let mut opts = S3VfsOptions::new("gc-anc/main");
+            opts.sync_mode = crate::vfs::SyncMode::Strict;
+            opts.snapshot_chunk_pages = 4;
+            opts.retain_txids = 1;
+            opts.retain_duration_secs = 0;
+            let db = S3SqliteDb::open_with_store(Arc::clone(&store), opts).unwrap();
+            for i in 2..=7 {
+                db.conn()
+                    .execute(
+                        "UPDATE items SET title = ?1 WHERE id = 1",
+                        rusqlite::params![format!("v{i}-from-main")],
+                    )
+                    .unwrap();
+                if i == 4 || i == 7 {
+                    db.compact_and_gc().unwrap();
+                }
+            }
+        }
+
+        // 4. Worker updates a DISJOINT column (`status`) on the SAME row id=1!
+        {
+            let mut opts = S3VfsOptions::new("gc-anc/worker");
+            opts.sync_mode = crate::vfs::SyncMode::Strict;
+            let db = S3SqliteDb::open_with_store(Arc::clone(&store), opts).unwrap();
+            db.conn()
+                .execute("UPDATE items SET status = 'approved' WHERE id = 1", [])
+                .unwrap();
+        }
+
+        // 5. 3-way column-level merge MUST reconstruct `main@fork_txid` cleanly AND merge disjoint columns!
+        let rep = merge_branch_with_store(
+            Arc::clone(&store),
+            "gc-anc/worker",
+            "gc-anc/main",
+            None,
+            MergeConflictPolicy::Fail,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(rep.mode, "three_way");
+        assert!(rep.applied);
+        assert!(rep.conflicts.is_empty());
+        assert_eq!(rep.columns_merged, 1);
+
+        let verify = S3SqliteDb::open_with_store(
+            Arc::clone(&store),
+            S3VfsOptions::new("gc-anc/main"),
+        )
+        .unwrap();
+        let (title, status): (String, String) = verify
+            .conn()
+            .query_row("SELECT title, status FROM items WHERE id = 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(title, "v7-from-main");
+        assert_eq!(status, "approved");
     }
 }

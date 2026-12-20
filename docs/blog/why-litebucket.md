@@ -1,6 +1,6 @@
-# Why We Built LiteBucket: Git-for-SQLite, Zero-Disk Cloud VFS, and Deterministic Simulation on Raw S3 & R2
+# Why We Built LiteBucket: Branchable, Durable SQLite — Local or Cloud
 
-*TL;DR: We wanted Neon's best primitives — instant Copy-on-Write branching, TTL sandboxes, atomic promotion, time-travel SQL, 1-PUT key rotation, and scale-to-zero — directly on raw S3 and Cloudflare R2, using stock upstream SQLite in Rust, Ruby/Rails, Node.js 24, and Python 3, with zero database server and zero Litestream sidecar.*
+*TL;DR: We wanted Git-grade database branching — instant Copy-on-Write forks, row-level diffs, column-level 3-way SQL merges, post-merge SQL invariant checks, Data Pull Requests, time-travel SQL, and optional S3/R2 durability — directly on stock upstream SQLite in Rust, Ruby/Rails, Node.js 24, and Python 3, with zero database server, zero Litestream sidecar, and zero cloud lock-in.*
 
 ---
 
@@ -18,20 +18,27 @@ We built **LiteBucket** around that primitive.
 
 ---
 
-## One Format, Two Gears (No Magic Flags)
+## One Logical Versioning Engine, Three Storage Backends
 
-Most teams don't live exclusively on bare-metal VPSes *or* exclusively on ephemeral containers. You might run your primary Rails monolith on a Kamal VPS with NVMe today, spin up ephemeral worker containers on AWS ECS Fargate tomorrow, and run 50 parallel AI agent sandboxes on Cloudflare R2 on Friday.
+Early on, we noticed a split across SQLite deployments: teams running on laptops or persistent NVMe VPS disks didn't want to configure an S3 bucket just to branch a database, while teams running ephemeral cloud containers or distributed AI agent fleets needed zero-disk object storage.
 
-LiteBucket supports **two deployment gears over the exact same S3/R2 object format**:
+So we decoupled **Logical Versioning & Branching** from **Storage & Durability** completely. Object storage (S3/R2) is an **optional durability and distribution backend**, never a prerequisite for branching:
 
-### Gear 1: Local NVMe + In-Process Incremental WAL Replication
-Keep stock local SQLite on your VPS, Kamal host, or Fly volume (`DATABASE_URL=sqlite:///rails/storage/production.sqlite3`). Instead of running a separate Litestream sidecar process, LiteBucket runs **in-process** (via `bundle exec litebucket-replicate`, `litebucket replicate /data -- ./app`, Node `startReplicator()`, or Python `start_replicator()`):
+### 1. Local Native SQLite (Zero S3 Credentials, Zero Custom VFS)
+Point LiteBucket at any stock `.sqlite3` file on disk (`litebucket init ./app.sqlite3`, `LocalBranchRepo`, `LiteBucket::LocalRepo`):
+- **OS Copy-on-Write Reflinks with Verified Online Backup Fallback:** Captures WAL-consistent snapshots via Linux `FICLONE` (Btrfs/XFS) or macOS `clonefile` (APFS) with **0 bytes copied**, falling back seamlessly to SQLite's online `Backup` API on ext4 or under active concurrent readers.
+- **Sound B-Tree Interior-Spine Dirty-Table Skipping:** Compares raw 1 MiB page chunks and walks only B-tree interior spines (`0x05`/`0x02`) to skip untouched tables in O(changed tables) — verified against a randomized 20-seed brute-force fuzz oracle across composite PKs, `WITHOUT ROWID`, BLOBs, and DDL.
+- **Column-Level 3-Way SQL Merge + Post-Merge SQL Invariants:** Disjoint column edits on the exact same primary key merge cleanly without false conflicts; overlapping column edits fail closed with per-conflict resolution overrides (`--resolve`) and optional `--validate-sql` violation queries executed inside `BEGIN IMMEDIATE` before `COMMIT`.
+- **Data Pull Requests & Side-Effect Outbox:** Bind a PR to the reviewed branch fingerprint (`litebucket pr create/list/merge`) and record external actions (emails, webhooks, Stripe charges) in `_litebucket_outbox` so speculative branches never fire real-world side effects until merged to `main`.
+
+### 2. Local Native + Optional S3/R2 WAL Replication (Persistent VPS / Kamal / Fly Volume)
+Keep stock local SQLite on your VPS, Kamal host, or Fly volume (`DATABASE_URL=sqlite:///rails/storage/production.sqlite3`) and attach LiteBucket's in-process WAL replicator (`bundle exec litebucket-replicate`, `litebucket replicate /data -- ./app`, Node `startReplicator()`, or Python `start_replicator()`):
+- **Zero-Split-Brain Coexistence with Local Branching:** Because local 3-way merges commit via a normal SQLite `BEGIN IMMEDIATE ... COMMIT` directly onto the live native SQLite file (never swapping files under open connections), `WalReplicator` streams merged transactions straight to S3/R2 automatically!
 - **Persisted WAL position + controlled `PASSIVE` checkpointing:** Survives process restarts with zero full re-upload, tail-seeks cleanly across WAL frames, and defers checkpointing whenever an external reader pins a snapshot.
 - **Dynamic tenant discovery:** Drop a new `tenants/acme.sqlite3` file onto disk and replication starts automatically — zero config reload, zero reboot.
-- **Zero-overlap rolling deploys:** Exclusive `flock` + `O_NOFOLLOW` volume handoff with RPO = 0 drain on `SIGTERM`.
-- **CAS-fenced replication:** Every uploaded frame uses `PUT If-None-Match: *` on `ltx/{txid:016x}.ltx`. If two nodes ever accidentally overlap on the same prefix, the stale writer gets HTTP `412 PreconditionFailed` and fences cleanly instead of corrupting your backup timeline.
+- **Zero-overlap rolling deploys & CAS fencing:** Exclusive `flock` + `O_NOFOLLOW` volume handoff with RPO = 0 drain on `SIGTERM`, and `PUT If-None-Match: *` on every `ltx/{txid:016x}.ltx` frame so stale writers fence cleanly on HTTP `412`.
 
-### Gear 2: Zero-Disk In-Process Cloud VFS
+### 3. Direct Cloud VFS (Zero-Disk Ephemeral Containers & Distributed Agent Fleets)
 On ephemeral containers (Laravel Cloud, AWS ECS Fargate, Cloud Run, Railway, Render, Modal), set:
 
 ```dotenv
@@ -43,10 +50,11 @@ LITEBUCKET_BUCKET=my-app-sqlite
 
 There is **no local `.sqlite3` file** to persist, no sidecar, no FUSE mount, and no proxy. Stock upstream SQLite (`rusqlite`, `sqlx`, Rails `sqlite3`, Node 24's built-in `node:sqlite`, Python's stdlib `sqlite3`) talks directly to LiteBucket's Rust SQLite VFS:
 - **Sub-millisecond warm reads (`0.06–0.28 ms` p95):** Served from a lock-free `RwLock`-backed shared L1 S3-FIFO RAM cache (plus an optional AES-256-GCM encrypted L2 disk ring cache). Concurrent readers never stall behind 180 ms S3 write PUTs or background compactions.
-- **O(hot working set) cold boot on 10 MB – 10 GB DBs:** Small DBs (<= 256 KB) inline their LZ4 snapshot right inside `manifest.json` for a **1-RTT cold boot**. Large DBs include a **1-RTT B-tree spine boot pack** (Page 1 + interior B-tree pages + hot working set, up to 256 KiB compressed) and fetch any remaining cold pages lazily via **singleflight 4 KB HTTP Range GETs** — never downloading a 10 GB file to answer a single primary-key lookup.
-- **Multi-replica clustering without a database server:** Built-in HMAC-signed write-forwarding middleware (Rust/Laravel, Rails/Rack, Node HTTP/Express/Next, Python ASGI/FastAPI) routes writes to the current lease owner, attaches a `_lb_txid` read-your-writes cookie so standbys catch up before rendering the next page, and fails over cleanly with cooperative write-lease handoff.
+- **O(hot working set) cold boot on 10 MB – 10 GB DBs:** Small DBs (<= 256 KB) inline their LZ4 snapshot right inside `manifest.json` for a **1-RTT cold boot**. Large DBs include a **1-RTT B-tree spine boot pack** (Page 1 + interior B-tree pages + hot working set, up to 256 KiB compressed) and fetch any remaining cold pages lazily via **singleflight 4 KB HTTP Range GETs**.
+- **1-PUT Zero-Copy Snapshot Branching + Ancestor GC Pins:** Branching writes a single `manifest.json` + a `{parent}/branches/{hash}.json` GC pin marker carrying the parent's `fork_manifest` — **0 snapshot chunks copied**, and parent compaction GC preserves both pinned chunks and `parent@fork_txid` so column-level 3-way merges always succeed even after dozens of parent compactions.
+- **Multi-replica clustering without a database server:** Built-in HMAC-signed write-forwarding middleware (Rust/Laravel, Rails/Rack, Node HTTP/Express/Next, Python ASGI/FastAPI) routes writes to the current lease owner, attaches a `_lb_txid` read-your-writes cookie, and fails over cleanly with cooperative write-lease handoff.
 
-Because Gear 1 and Gear 2 share the **exact same chunked LTX + `manifest.json` format**, you can point `litebucket sql --at=-10m`, `litebucket branch --ttl 24h`, or an ephemeral Cloud VFS worker directly at a database replicated from a Kamal VPS with zero conversion.
+Because local WAL replication and Direct Cloud VFS share the **exact same chunked LTX + `manifest.json` format**, you can point `litebucket sql --at=-10m`, `litebucket branch --ttl 24h`, or an ephemeral Cloud VFS worker directly at a database replicated from a Kamal VPS with zero conversion.
 
 ---
 

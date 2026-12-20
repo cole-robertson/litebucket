@@ -1,0 +1,204 @@
+# frozen_string_literal: true
+
+require "json"
+require "securerandom"
+require "sqlite3"
+
+module LiteBucket
+  class << self
+    # Execute a storage-independent local branching operation (zero S3 credentials required).
+    def local_op(request)
+      path = loaded_path || resolve_extension_path
+      raise LoadError, "Could not locate liblitebucket shared library" unless path
+
+      fn = NativeABI.bind(path, "litebucket_local_op", %i[string out_buf size_t], :ssize_t, blocking: true)
+      raise LoadError, "litebucket_local_op symbol not found in #{path}" unless fn
+
+      payload = JSON.generate(request)
+      cap = 4096
+      loop do
+        buf = NativeABI::OutBuf.new(cap)
+        n = fn.call(payload, buf, cap)
+        if n >= 0
+          parsed = JSON.parse(buf.read_bytes(n))
+          raise RuntimeError, parsed["error"] || "LiteBucket local_op failed" if parsed["ok"] == false
+
+          return parsed["data"]
+        end
+        needed = -n
+        raise RuntimeError, "LiteBucket local_op failed" if needed <= cap || needed > 64 * 1024 * 1024
+
+        cap = needed
+      end
+    end
+
+    # Fiber-local branch execution context (safe under Puma/Falcon/Rails threads & fibers).
+    def with_branch(branch_name)
+      prev = Thread.current[:litebucket_current_branch]
+      clean = branch_name.to_s.strip
+      Thread.current[:litebucket_current_branch] = clean.empty? ? "main" : clean
+      yield Thread.current[:litebucket_current_branch]
+    ensure
+      Thread.current[:litebucket_current_branch] = prev
+    end
+
+    def current_branch
+      Thread.current[:litebucket_current_branch] || "main"
+    end
+
+    # Record a deferred external side effect inside the branch's transactional `_litebucket_outbox`
+    # table so speculative branches never fire webhooks/emails until merged to `main`.
+    def defer_side_effect(db, kind, payload = {})
+      db.execute(<<~SQL)
+        CREATE TABLE IF NOT EXISTS _litebucket_outbox (
+          id TEXT PRIMARY KEY,
+          kind TEXT NOT NULL,
+          payload_json TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'pending',
+          created_at_ms INTEGER NOT NULL
+        )
+      SQL
+      id = "fx-#{SecureRandom.hex(6)}"
+      payload_json = payload.is_a?(String) ? payload : JSON.generate(payload)
+      db.execute(
+        "INSERT INTO _litebucket_outbox (id, kind, payload_json, status, created_at_ms) VALUES (?, ?, ?, 'pending', ?)",
+        [id, kind.to_s, payload_json, (Time.now.to_f * 1000).to_i]
+      )
+      id
+    end
+  end
+
+  # Native Local SQLite Branching Repository — zero S3 credentials, zero sidecars, zero custom VFS.
+  class LocalRepo
+    attr_reader :db_path
+
+    def initialize(db_path)
+      @db_path = File.expand_path(db_path.to_s)
+    end
+
+    def self.init(db_path)
+      repo = new(db_path)
+      rep = LiteBucket.local_op(op: "init", db_path: repo.db_path)
+      [repo, rep]
+    end
+
+    def checkpoint(branch = "main", label: nil)
+      LiteBucket.local_op(op: "checkpoint", db_path: @db_path, branch: branch, label: label)
+    end
+
+    def branch(new_name, from: "main", from_rev_id: nil, ttl_seconds: nil, force: false)
+      LiteBucket.local_op(
+        op: "branch",
+        db_path: @db_path,
+        from: from,
+        to: new_name,
+        from_rev_id: from_rev_id,
+        ttl_secs: ttl_seconds,
+        force: force
+      )
+    end
+
+    def branches
+      LiteBucket.local_op(op: "branches", db_path: @db_path)
+    end
+
+    def branch_path(branch_name = LiteBucket.current_branch)
+      LiteBucket.local_op(op: "branch_path", db_path: @db_path, branch: branch_name)["path"]
+    end
+
+    def open(branch_name = LiteBucket.current_branch, &block)
+      SQLite3::Database.new(branch_path(branch_name), &block)
+    end
+
+    def log(branch: nil, limit: 50)
+      LiteBucket.local_op(op: "log", db_path: @db_path, branch: branch, limit: limit)
+    end
+
+    def diff(branch_name, from: "main", include_tables: true, include_rows: false, max_rows_per_table: 200)
+      LiteBucket.local_op(
+        op: "diff",
+        db_path: @db_path,
+        from: from,
+        to: branch_name,
+        include_tables: include_tables,
+        include_rows: include_rows,
+        max_rows_per_table: max_rows_per_table
+      )
+    end
+
+    def merge(
+      branch_name,
+      to: "main",
+      base_rev_id: nil,
+      granularity: "column",
+      on_conflict: "fail",
+      conflict_overrides: nil,
+      validate_sql: nil,
+      dry_run: false
+    )
+      req = {
+        op: "merge",
+        db_path: @db_path,
+        from: branch_name,
+        to: to,
+        base_rev_id: base_rev_id,
+        granularity: granularity,
+        on_conflict: on_conflict,
+        dry_run: dry_run
+      }
+      req[:conflict_overrides] = conflict_overrides if conflict_overrides
+      req[:validate_sql] = validate_sql if validate_sql
+      LiteBucket.local_op(req)
+    end
+
+    def set_ttl(branch_name, ttl_seconds = nil)
+      LiteBucket.local_op(op: "ttl", db_path: @db_path, branch: branch_name, ttl_secs: ttl_seconds)
+    end
+
+    def shred(branch_name)
+      LiteBucket.local_op(op: "shred", db_path: @db_path, branch: branch_name)
+    end
+
+    def gc_branches(now_ms: nil, dry_run: false)
+      LiteBucket.local_op(op: "gc_branches", db_path: @db_path, now_ms: now_ms, dry_run: dry_run)
+    end
+
+    def create_pr(branch_name, to: "main", title: nil, author: "ruby")
+      LiteBucket.local_op(
+        op: "pr_create",
+        db_path: @db_path,
+        from: branch_name,
+        to: to,
+        title: title || "Merge #{branch_name} into #{to}",
+        author: author
+      )
+    end
+
+    def list_prs(status: nil)
+      LiteBucket.local_op(op: "pr_list", db_path: @db_path, status: status)
+    end
+
+    def merge_pr(
+      pr_id,
+      granularity: "column",
+      on_conflict: "fail",
+      conflict_overrides: nil,
+      validate_sql: nil,
+      shred_after: false,
+      dry_run: false
+    )
+      req = {
+        op: "pr_merge",
+        db_path: @db_path,
+        id: pr_id,
+        granularity: granularity,
+        on_conflict: on_conflict,
+        shred_after: shred_after,
+        dry_run: dry_run
+      }
+      req[:conflict_overrides] = conflict_overrides if conflict_overrides
+      req[:validate_sql] = validate_sql if validate_sql
+      LiteBucket.local_op(req)
+    end
+  end
+end
