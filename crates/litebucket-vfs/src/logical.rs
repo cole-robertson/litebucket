@@ -3269,7 +3269,7 @@ impl PageMerkleIndex {
     /// Incrementally update `parent_index` (for `parent_path`) to produce the exact [`PageMerkleIndex`]
     /// for `new_path`, hashing ONLY pages modified between `parent_path` and `new_path` (using
     /// `FIEMAP` zero-read extent skipping where supported!). Guaranteed to produce the exact same
-    /// `root_sha256` as [`Self::compute_full(new_path)`].
+    /// `root_sha256` as [`Self::compute_full`].
     pub fn compute_incremental(
         parent_path: &std::path::Path,
         new_path: &std::path::Path,
