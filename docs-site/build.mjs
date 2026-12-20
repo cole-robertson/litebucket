@@ -106,38 +106,42 @@ fn main() -> ExitCode {
 }`;
 
 const SNIP_NODE_HERO = `
-import { openDatabase } from 'litebucket';
-import { createDrizzleProxy, AgentStateBrancher } from 'litebucket/adapters';
+import { LocalBranchRepo } from 'litebucket';
+import { withBranch, openScopedDatabase, deferSideEffect } from 'litebucket/adapters';
 
-// Zero local disk — Node.js 24 built-in node:sqlite + 1-PUT envelope encryption
-const sqlite = openDatabase('myapp/primary', { sync: 'strict', envelope: true });
-const drizzleProxy = createDrizzleProxy(sqlite);
-
-// Git-for-SQLite: 1-PUT CoW fork -> speculative writes -> row diff -> 3-way merge or CAS promote
-const agent = new AgentStateBrancher('myapp/primary', { defaultTtlSeconds: 3600 });
-const { prefix, report } = agent.fork('tool-step-7');
-const diff = agent.diff(prefix, { includeTables: true, includeRows: true });
-agent.merge(prefix, { onConflict: 'fail' }); // fast-forward CAS or 3-way SQL merge!`;
+// Local Native Branching — ZERO S3 credentials, CoW reflinks, column-level 3-way SQL merge!
+const { repo } = LocalBranchRepo.init('./app.sqlite3');
+repo.branch('agent-a', { ttlSeconds: 3600 });
+await withBranch('agent-a', async () => {
+  const db = openScopedDatabase(repo);
+  db.exec("UPDATE deals SET stage = 'won', amount = 1500 WHERE id = 1");
+  deferSideEffect(db, 'send_receipt', { dealId: 1 }); // deferred until merge!
+  db.close();
+});
+const pr = repo.createPr('agent-a', { title: 'Close deal #1', author: 'sales-bot' });
+repo.mergePr(pr.id, { granularity: 'column', validateSql: ['SELECT COUNT(*) FROM deals WHERE amount <= 0'], shredAfter: true });`;
 
 const SNIP_PYTHON_HERO = `
 import litebucket
-from litebucket.adapters import sqlalchemy_creator, AgentCheckpointStore
+from litebucket.adapters import branch_context, open_scoped_database, defer_side_effect
 
-# Zero local disk — stdlib sqlite3 Cloud VFS + SQLAlchemy / Django / FastAPI ASGI
-conn = litebucket.connect("myapp/primary", sync="strict", envelope=True)
-
-# AI Agent 1-PUT CoW sandbox -> row-level diff -> 3-way merge or CAS promote
-store = AgentCheckpointStore("myapp/primary", default_ttl_seconds=3600)
-with store.branch_sandbox("run-42", keep_on_success=True) as (sconn, branch):
-    sconn.execute("UPDATE orders SET status = 'approved' WHERE id = ?", (99,))
-    sconn.commit()
-diff = store.diff(branch, include_rows=True)
-store.merge(branch, on_conflict="fail", shred_after=True)  # ACID 3-way merge`;
+# Local Native Branching (ZERO S3 creds!) — swap to AgentCheckpointStore("prod/main") for Cloud VFS
+repo, _ = litebucket.LocalBranchRepo.init("./app.sqlite3")
+repo.branch("agent-sales", ttl_seconds=3600)
+with branch_context("agent-sales"):
+    conn = open_scoped_database(repo)
+    conn.execute("UPDATE deals SET stage = 'won', amount = 1500 WHERE id = 1")
+    defer_side_effect(conn, "notify_crm", {"deal_id": 1})
+    conn.commit()
+    conn.close()
+pr = repo.create_pr("agent-sales", title="Close deal #1", author="sales-agent")
+repo.merge_pr(pr["id"], granularity="column", validate_sql=["SELECT COUNT(*) FROM deals WHERE amount <= 0"], shred_after=True)`;
 
 const SNIP_RAILS_HERO = `
 # Gemfile: gem "litebucket", "~> 0.5.0"
-# Gear 1 (VPS/Kamal NVMe): keep stock SQLite + cmd: bundle exec litebucket-replicate
-# Gear 2 (Ephemeral Cloud): zero local SQLite files via DATABASE_URL=litebucket://...
+# 1. Local Native Branching (0 S3 creds): LiteBucket::LocalRepo.init("storage/app.sqlite3")
+# 2. Optional S3/R2 WAL Replication (VPS/Kamal): cmd: bundle exec litebucket-replicate
+# 3. Direct Cloud VFS (zero local SQLite files): DATABASE_URL=litebucket://...
 production:
   primary:
     <<: *default
@@ -147,17 +151,16 @@ production:
     database: <%= LiteBucket.queue_database_uri_from_env %>`;
 
 const SNIP_GIT_SQLITE_CLI = `
-# 1. Fork a multi-GB DB in 1 S3 PUT (~50 ms, 0 bytes copied) with 24h TTL
+# Local Native Branching (ZERO S3 credentials, CoW reflinks, Data PRs & SQL invariants!)
+litebucket init   ./app.sqlite3
+litebucket branch ./app.sqlite3 --to agent-a --ttl 1h
+litebucket diff   ./app.sqlite3 --from main --to agent-a --rows
+litebucket pr create ./app.sqlite3 --from agent-a --to main --title "Close deal #1"
+litebucket pr merge  ./app.sqlite3 --id pr-... --granularity column --validate-sql "SELECT COUNT(*) FROM deals WHERE amount <= 0"
+
+# Or the EXACT same workflow on S3/R2 Cloud VFS (1-PUT zero-copy snapshot branching)
 litebucket branch --from prod/main --to previews/pr-42 --ttl 24h
-
-# 2. Inspect chunk sharing & exact row-level + / ~ / - deltas (0 full downloads)
-litebucket diff --from prod/main --to previews/pr-42 --rows
-
-# 3. Fast-forward CAS promote OR logical SQL 3-way merge for diverged parallel branches
-litebucket promote --from previews/pr-42 --to prod/main --expect-txid 1204
-litebucket merge   --from agents/worker-b --to prod/main --on-conflict fail
-
-# 4. Launch the live local Time Machine & Branching Playground UI
+litebucket merge  --from agents/worker-b --to prod/main --granularity column --on-conflict fail
 litebucket playground --memory`;
 
 const SNIP_USING = `
@@ -988,10 +991,10 @@ ${css}
 <main id="content">
   <section class="hero">
     <div class="wrap">
-      <a class="eyebrow" href="${LINKS.playground}"><span class="dot"></span>New: Interactive Time Machine Playground + Logical SQL 3-Way Merge — Try it live →</a>
-      <h1>Durable SQLite directly on S3, R2, and <em>object&nbsp;storage</em>.</h1>
-      <ul class="nots" aria-label="What you don't need"><li>No sidecar.</li><li>No proxy.</li><li>No Postgres.</li></ul>
-      <p class="sub">Two gears over one CAS-fenced format: in-process WAL replication for persistent VPS disks, or zero-disk Cloud VFS with lazy 4 KB Range GETs, 1-PUT CoW branching, row-level diff, 3-way SQL merge, and 1-PUT envelope KEK rotation.</p>
+      <a class="eyebrow" href="${LINKS.playground}"><span class="dot"></span>Storage-Independent SQLite Branching + Column-Level 3-Way Merge + Data PRs — Try it live →</a>
+      <h1>Branchable, durable SQLite — <em>local or&nbsp;cloud</em>.</h1>
+      <ul class="nots" aria-label="What you don't need"><li>No sidecar.</li><li>No proxy.</li><li>No Postgres.</li><li>No bucket required.</li></ul>
+      <p class="sub">Git-for-SQLite on any local <code>.sqlite3</code> file (CoW reflinks, column-level 3-way SQL merge, SQL invariant checks, Data PRs) — with optional S3/R2 WAL replication for VPS disks or zero-disk Cloud VFS for ephemeral containers and AI agent fleets.</p>
       <div class="cta">
         <a class="btn primary" href="${LINKS.playground}">Launch Playground ${ICON.arrow}</a>
         <a class="btn" href="${LINKS.agents}">For AI Agents</a>
@@ -1005,11 +1008,11 @@ ${css}
   <section class="showcase" aria-label="Code examples">
     <div class="wrap showcase-grid">
       <div class="showcase-copy">
-        <h2>Stock SQLite in your stack.<br><em>Git-for-SQLite</em> on S3 &amp; R2.</h2>
+        <h2>Stock SQLite in your stack.<br><em>Branch locally or on&nbsp;S3</em>.</h2>
         <p>Use upstream SQLite in Rust (<code>laravel-litebucket</code> / <code>rusqlite</code>), Rails 8+, Node.js 24 (<code>node:sqlite</code> + Drizzle), or Python 3 (<code>sqlite3</code> + SQLAlchemy / AI agents) with zero sidecar and zero vendor per-row pricing.</p>
         <ul class="checks">
-          <li>Zero-secret AWS IAM (ECS / EKS / EC2), Cloudflare R2, or Laravel Cloud</li>
-          <li>Instant 1-PUT CoW branches with <code>--ttl</code>, <code>diff</code>, CAS <code>promote</code> &amp; reaper</li>
+          <li>Local Native Branching (0 S3 creds, CoW reflinks, column-level 3-way merge &amp; Data PRs)</li>
+          <li>Optional S3/R2 durability: in-process WAL replication OR zero-disk Cloud VFS (1-PUT CoW)</li>
           <li>Pairs with <a href="${LINKS.tenanted}" rel="noopener">tenanted.dev</a> for isolated database-per-tenant SaaS</li>
         </ul>
         <a class="textlink" href="#quick-start">Quick start ${ICON.arrow}</a>
@@ -1027,7 +1030,7 @@ ${css}
   <section class="pillars" aria-label="Highlights">
     <div class="wrap pillars-grid">
       <div class="pillar"><span class="k">Cold boot &amp; reads</span><strong>1-RTT Boot &amp; 1.1M QPS</strong><p>42 ms 1-RTT inline boot, 81 ms 10 MB <code>boot_pack</code>, lazy 4 KB Range GETs, and lock-free S3-FIFO L1 RAM cache.</p></div>
-      <div class="pillar"><span class="k">Git for SQLite</span><strong>1-PUT Branch, Diff &amp; 3-Way Merge</strong><p>Fork 50 GB in 1 PUT with <code>--ttl</code>, inspect row-level <code>+ / ~ / -</code> deltas, CAS-promote, or 3-way SQL merge parallel branches.</p></div>
+      <div class="pillar"><span class="k">Git for SQLite</span><strong>Local or 1-PUT Cloud Branching</strong><p>Branch any local <code>.sqlite3</code> (0 S3 creds, CoW reflinks) or multi-GB S3 DB (0 chunks copied), with column-level 3-way SQL merge, <code>--validate-sql</code> invariants &amp; Data PRs.</p></div>
       <div class="pillar"><span class="k">Zero-trust crypto</span><strong>1-PUT Envelope KEK Rotation</strong><p>Per-page AES-256-GCM + per-tenant HKDF + <code>rekey --envelope</code> rotating master keys in 1 PUT (0 chunks rewritten).</p></div>
       <div class="pillar"><span class="k">Verified correctness</span><strong>9-World DST &amp; 19 Mutants</strong><p><code>If-None-Match: *</code> CAS fencing, ambiguous-503 CRC64 recovery, and OS <code>SIGKILL</code>/<code>SIGSTOP</code> chaos proofs.</p></div>
     </div>
@@ -1355,9 +1358,9 @@ ${css}
 </header>
 <main id="content" class="wrap">
   <section class="ag-hero">
-    <a class="eyebrow" href="${LINKS.playground}"><span class="dot"></span>Branchable Application-State Infrastructure on Raw S3 &amp; R2</a>
+    <a class="eyebrow" href="${LINKS.playground}"><span class="dot"></span>Branchable Application-State Infrastructure — Local Disk or S3/R2</a>
     <h1>Give every AI agent its own <em>fork of reality</em>.</h1>
-    <p class="ag-sub">Branch entire SQLite databases instantly in 1 S3 PUT (~50 ms, 0 bytes copied). Let parallel agents experiment, checkpoint, inspect row-level diffs, and 3-way merge back to production without copying data or running a database server.</p>
+    <p class="ag-sub">Branch entire SQLite databases instantly — locally with OS CoW reflinks (0 S3 creds) or in 1 S3 PUT (0 snapshot chunks copied). Let parallel agents experiment, defer external side effects, inspect row-level diffs, enforce SQL invariants, and column-merge back to production without running a database server.</p>
     <div class="cta">
       <a class="btn primary" href="${LINKS.playground}">Try the Interactive Playground ${ICON.arrow}</a>
       <a class="btn" href="${LINKS.blog}">Read the Architecture Deep Dive</a>

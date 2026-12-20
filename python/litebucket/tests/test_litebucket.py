@@ -384,6 +384,69 @@ print(json.dumps({{"before": before, "after": after}}))
         verify3.close()
         self.assertEqual(rows, {1: "updated-by-b", 2: "promoted", 3: "from-agent-a", 4: "from-agent-b"})
 
+    def test_local_branch_repo_contextvars_column_merge_and_data_prs_offline(self) -> None:
+        from litebucket.adapters import (
+            branch_context,
+            current_branch,
+            defer_side_effect,
+            open_scoped_database,
+        )
+
+        tmpdir = tempfile.mkdtemp(prefix="litebucket-py-local-")
+        try:
+            db_path = Path(tmpdir) / "app.sqlite3"
+            seed = sqlite3.connect(str(db_path))
+            seed.execute("PRAGMA journal_mode = WAL")
+            seed.execute(
+                "CREATE TABLE deals (id INTEGER PRIMARY KEY, stage TEXT NOT NULL, owner TEXT NOT NULL, amount INT NOT NULL)"
+            )
+            seed.execute("INSERT INTO deals VALUES (1, 'lead', 'alice', 500)")
+            seed.commit()
+            seed.close()
+
+            repo, _ = litebucket.LocalBranchRepo.init(db_path)
+            repo.branch("agent-sales", ttl_seconds=3600)
+
+            with branch_context("agent-sales"):
+                self.assertEqual(current_branch(), "agent-sales")
+                bconn = open_scoped_database(repo)
+                bconn.execute("UPDATE deals SET stage = 'won', amount = 900 WHERE id = 1")
+                defer_side_effect(bconn, "notify_crm", {"deal_id": 1})
+                bconn.commit()
+                bconn.close()
+            self.assertEqual(current_branch(), "main")
+
+            # Disjoint column edit on main row id=1
+            mconn = repo.connect("main")
+            mconn.execute("UPDATE deals SET owner = 'carol' WHERE id = 1")
+            mconn.commit()
+            mconn.close()
+
+            pr = repo.create_pr("agent-sales", title="Close deal #1", author="sales-agent")
+            self.assertEqual(pr["status"], "open")
+
+            merged = repo.merge_pr(
+                pr["id"],
+                granularity="column",
+                validate_sql=["SELECT COUNT(*) FROM deals WHERE amount <= 0"],
+                shred_after=True,
+            )
+            self.assertTrue(merged["applied"])
+            self.assertEqual(merged["columns_merged"], 1)
+
+            chk = repo.connect("main")
+            self.assertEqual(
+                chk.execute("SELECT stage, owner, amount FROM deals WHERE id = 1").fetchone(),
+                ("won", "carol", 900),
+            )
+            self.assertEqual(
+                chk.execute("SELECT kind FROM _litebucket_outbox").fetchall(),
+                [("notify_crm",)],
+            )
+            chk.close()
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

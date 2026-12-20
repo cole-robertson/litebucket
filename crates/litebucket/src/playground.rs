@@ -21,10 +21,10 @@ use litebucket_cas::{
     S3MetricsSnapshot,
 };
 use litebucket_vfs::{
-    EncryptionKey, MergeConflictPolicy, S3SqliteDb, S3VfsOptions, SnapshotManifest, SyncMode,
-    branch_sqlite_prefix_with_store_ttl, diff_prefixes_with_store_opts, merge_branch_with_store,
-    promote_branch_with_store, rekey_envelope_with_store, set_branch_ttl_with_store,
-    shred_prefix_with_store,
+    EncryptionKey, LogicalMergeOptions, MergeConflictPolicy, MergeGranularity, S3SqliteDb,
+    S3VfsOptions, SnapshotManifest, SyncMode, branch_sqlite_prefix_with_store_ttl,
+    diff_prefixes_with_store_opts, merge_branch_with_store_opts, promote_branch_with_store,
+    rekey_envelope_with_store, set_branch_ttl_with_store, shred_prefix_with_store,
 };
 use serde::{Deserialize, Serialize};
 
@@ -897,23 +897,43 @@ impl PlaygroundCore {
         }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn merge(
         &mut self,
         branch_name: &str,
         target_name: &str,
         on_conflict: &str,
+        granularity_raw: &str,
+        conflict_overrides_raw: BTreeMap<String, String>,
+        validate_sql: Vec<String>,
         dry_run: bool,
     ) -> Result<serde_json::Value, String> {
         let br = self.branches.get(branch_name).ok_or("branch not found")?.clone();
         let tgt = self.branches.get(target_name).ok_or("target branch not found")?.clone();
         let policy = MergeConflictPolicy::parse(on_conflict).map_err(|e| e.to_string())?;
-        let rep = merge_branch_with_store(
+        let granularity = MergeGranularity::parse(granularity_raw).map_err(|e| e.to_string())?;
+        let mut conflict_overrides = BTreeMap::new();
+        for (k, v) in conflict_overrides_raw {
+            conflict_overrides.insert(
+                k,
+                MergeConflictPolicy::parse(&v).map_err(|e| e.to_string())?,
+            );
+        }
+        let opts = LogicalMergeOptions {
+            policy,
+            granularity,
+            dry_run,
+            conflict_overrides,
+            validate_sql: validate_sql.clone(),
+            dirty_tables_hint: None,
+        };
+        let rep = merge_branch_with_store_opts(
             Arc::clone(&self.store),
             &br.prefix,
             &tgt.prefix,
             None,
-            policy,
-            dry_run,
+            None,
+            &opts,
             br.key.clone(),
             tgt.key.clone(),
         )
@@ -924,20 +944,31 @@ impl PlaygroundCore {
             tm.commits.push(CommitNote {
                 txid: rep.new_target_txid,
                 timestamp_ms: Utc::now().timestamp_millis(),
-                label: format!("3-way SQL merge from {branch_name} ({})", rep.mode),
+                label: format!("3-way SQL merge ({granularity_raw}) from {branch_name} ({})", rep.mode),
                 sql: format!(
-                    "-- litebucket merge --from {} --to {} --on-conflict {on_conflict}",
+                    "-- litebucket merge --from {} --to {} --granularity {granularity_raw} --on-conflict {on_conflict}",
                     br.prefix, tgt.prefix
                 ),
             });
         }
+        let val_flag = if validate_sql.is_empty() {
+            String::new()
+        } else {
+            format!(" --validate-sql \"{}\"", validate_sql[0])
+        };
         self.last_command = Some(SdkCmd {
             cli: format!(
-                "litebucket merge --from {} --to {} --on-conflict {on_conflict}",
+                "litebucket merge --from {} --to {} --granularity {granularity_raw} --on-conflict {on_conflict}{val_flag}",
                 br.prefix, tgt.prefix
             ),
-            node: format!("agent.merge('{}', {{ onConflict: '{on_conflict}' }});", br.prefix),
-            python: format!("store.merge(\"{}\", on_conflict=\"{on_conflict}\")", br.prefix),
+            node: format!(
+                "agent.merge('{}', {{ granularity: '{granularity_raw}', onConflict: '{on_conflict}' }});",
+                br.prefix
+            ),
+            python: format!(
+                "store.merge(\"{}\", granularity=\"{granularity_raw}\", on_conflict=\"{on_conflict}\")",
+                br.prefix
+            ),
         });
         let state = self.build_state(target_name, None)?;
         let mut v = serde_json::to_value(&rep).map_err(|e| e.to_string())?;
@@ -1008,6 +1039,11 @@ struct MergeReq {
     target: Option<String>,
     #[serde(rename = "onConflict")]
     on_conflict: Option<String>,
+    granularity: Option<String>,
+    #[serde(rename = "conflictOverrides", default)]
+    conflict_overrides: BTreeMap<String, String>,
+    #[serde(rename = "validateSql", default)]
+    validate_sql: Vec<String>,
     #[serde(rename = "dryRun")]
     dry_run: Option<bool>,
 }
@@ -1130,8 +1166,20 @@ pub fn build_router(
             post(|State(core): State<SharedCore>, Json(req): Json<MergeReq>| async move {
                 let tgt = req.target.unwrap_or_else(|| "main".into());
                 let policy = req.on_conflict.unwrap_or_else(|| "fail".into());
+                let gran = req.granularity.unwrap_or_else(|| "column".into());
                 let dry = req.dry_run.unwrap_or(false);
-                run_core(core, move |c| c.merge(&req.branch, &tgt, &policy, dry)).await
+                run_core(core, move |c| {
+                    c.merge(
+                        &req.branch,
+                        &tgt,
+                        &policy,
+                        &gran,
+                        req.conflict_overrides,
+                        req.validate_sql,
+                        dry,
+                    )
+                })
+                .await
             }),
         )
         .with_state(core))

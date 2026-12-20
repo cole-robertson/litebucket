@@ -95,15 +95,58 @@ export function diffPrefixes(
   branchPrefix: string,
   options?: { includeTables?: boolean; includeRows?: boolean; maxRowsPerTable?: number }
 ): Record<string, unknown>;
+export interface LogicalMergeOptions {
+  baseTxid?: number | null;
+  expectBranchTxid?: number | null;
+  baseRevId?: string | null;
+  granularity?: 'column' | 'row';
+  onConflict?: 'fail' | 'branch-wins' | 'target-wins';
+  conflictOverrides?: Record<string, 'fail' | 'branch-wins' | 'target-wins'> | null;
+  validateSql?: string[] | null;
+  dryRun?: boolean;
+}
+
 export function mergeBranch(
   branchPrefix: string,
   targetPrefix: string,
-  options?: {
-    baseTxid?: number | null;
-    onConflict?: 'fail' | 'branch-wins' | 'target-wins';
-    dryRun?: boolean;
-  }
+  options?: LogicalMergeOptions
 ): Record<string, unknown>;
+export function localOp(request: Record<string, unknown>): any;
+export class LocalBranchRepo {
+  readonly dbPath: string;
+  constructor(dbPath: string);
+  static init(dbPath: string): { repo: LocalBranchRepo; report: Record<string, unknown> };
+  init(): Record<string, unknown>;
+  checkpoint(branchName?: string, options?: { label?: string | null }): Record<string, unknown>;
+  branch(
+    newName: string,
+    options?: { from?: string; fromRevId?: string | null; ttlSeconds?: number | null; force?: boolean }
+  ): Record<string, unknown>;
+  branches(): Record<string, unknown>[];
+  branchPath(branchName?: string): string;
+  open(branchName?: string, sqliteOptions?: Record<string, unknown>): DatabaseSync;
+  log(options?: { branch?: string | null; limit?: number }): Record<string, unknown>[];
+  diff(
+    branchName: string,
+    options?: { from?: string; includeTables?: boolean; includeRows?: boolean; maxRowsPerTable?: number }
+  ): Record<string, unknown>;
+  merge(
+    branchName: string,
+    options?: LogicalMergeOptions & { to?: string }
+  ): Record<string, unknown>;
+  setTtl(branchName: string, ttlSeconds?: number | null): Record<string, unknown>;
+  shred(branchName: string): Record<string, unknown>;
+  gcBranches(options?: { nowMs?: number | null; dryRun?: boolean }): Record<string, unknown>;
+  createPr(
+    branchName: string,
+    options?: { to?: string; title?: string; author?: string }
+  ): Record<string, unknown>;
+  listPrs(options?: { status?: string | null }): Record<string, unknown>[];
+  mergePr(
+    prId: string,
+    options?: LogicalMergeOptions & { shredAfter?: boolean }
+  ): Record<string, unknown>;
+}
 export function promoteBranch(
   branchPrefix: string,
   targetPrefix: string,

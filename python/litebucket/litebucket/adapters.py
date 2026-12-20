@@ -7,12 +7,16 @@ LangGraph, OpenAI Agents, CrewAI, or plain stdlib `sqlite3`.
 from __future__ import annotations
 
 import contextlib
+import contextvars
+import json
 import re
 import sqlite3
+import time
 import uuid
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, Mapping
 
 from . import (
+    LocalBranchRepo,
     branch,
     connect,
     database_uri,
@@ -210,7 +214,11 @@ class AgentCheckpointStore:
         branch_prefix: str,
         *,
         base_txid: int | None = None,
+        expect_branch_txid: int | None = None,
         on_conflict: str = "fail",
+        granularity: str = "column",
+        conflict_overrides: Mapping[str, str] | None = None,
+        validate_sql: list[str] | tuple[str, ...] | None = None,
         dry_run: bool = False,
         shred_after: bool = False,
     ) -> dict[str, Any]:
@@ -219,7 +227,11 @@ class AgentCheckpointStore:
             branch_prefix,
             self.base_prefix,
             base_txid=base_txid,
+            expect_branch_txid=expect_branch_txid,
             on_conflict=on_conflict,
+            granularity=granularity,
+            conflict_overrides=conflict_overrides,
+            validate_sql=validate_sql,
             dry_run=dry_run,
         )
         if shred_after and rep.get("applied") and not dry_run:
@@ -232,3 +244,62 @@ class AgentCheckpointStore:
     def set_ttl(self, branch_prefix: str, ttl_seconds: int | None = None) -> dict[str, Any]:
         """Extend or clear (`ttl_seconds=None`) a branch's TTL via 1-PUT CAS."""
         return set_branch_ttl(branch_prefix, ttl_seconds)
+
+
+_CURRENT_BRANCH: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "litebucket_current_branch", default="main"
+)
+
+
+def current_branch() -> str:
+    """Return the active branch name in the current thread/asyncio task (defaults to ``'main'``)."""
+    return _CURRENT_BRANCH.get()
+
+
+@contextlib.contextmanager
+def branch_context(branch_name: str) -> Iterator[str]:
+    """Context manager scoping all nested ``current_branch()`` / ``open_scoped_database()`` calls
+    to ``branch_name`` via Python ``contextvars`` (safe across async tasks and threads)."""
+    clean = (branch_name or "main").strip() or "main"
+    token = _CURRENT_BRANCH.set(clean)
+    try:
+        yield clean
+    finally:
+        _CURRENT_BRANCH.reset(token)
+
+
+def open_scoped_database(
+    repo_or_db_path: LocalBranchRepo | str, **sqlite_kwargs: Any
+) -> sqlite3.Connection:
+    """Open a native ``sqlite3.Connection`` for whichever branch is active in ``branch_context``."""
+    repo = (
+        repo_or_db_path
+        if isinstance(repo_or_db_path, LocalBranchRepo)
+        else LocalBranchRepo(repo_or_db_path)
+    )
+    return repo.connect(current_branch(), **sqlite_kwargs)
+
+
+def defer_side_effect(
+    conn: sqlite3.Connection, kind: str, payload: Mapping[str, Any] | str = ""
+) -> str:
+    """Record a deferred external side effect (email, webhook, payment) inside ``_litebucket_outbox``
+    so speculative branches never execute real-world actions until merged to ``main``."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS _litebucket_outbox (
+            id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            created_at_ms INTEGER NOT NULL
+        )
+        """
+    )
+    fx_id = f"fx-{uuid.uuid4().hex[:12]}"
+    payload_json = payload if isinstance(payload, str) else json.dumps(dict(payload))
+    conn.execute(
+        "INSERT INTO _litebucket_outbox (id, kind, payload_json, status, created_at_ms) VALUES (?, ?, ?, 'pending', ?)",
+        (fx_id, str(kind), payload_json, int(time.time() * 1000)),
+    )
+    return fx_id

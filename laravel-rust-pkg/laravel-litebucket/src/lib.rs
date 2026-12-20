@@ -60,17 +60,78 @@ use litebucket_cas::{BlockingObjectStore, BlockingS3Client, FencedLease, S3Clien
 use litebucket_vfs::{DefaultVfsDefaults, S3SqliteDb, S3VfsOptions};
 
 pub use litebucket_vfs::{
-    CdcCommitEvent, CloneReport, CompactGcReport, EncryptionKey, InspectReport, LtxFrameInfo,
-    PullReport, RepairReport, SharedRamCache, ShredReport, SyncMode, VfsError, VfsStats,
-    WarmupMode, all_open_dbs_prometheus_metrics, all_open_dbs_stats, begin_shutdown_drain,
+    CdcCommitEvent, CloneReport, CompactGcReport, DataPullRequest, EncryptionKey, InspectReport,
+    LocalBranchInfo, LocalBranchRepo, LocalDiffReport, LocalGcReport, LocalMergeReport,
+    LocalRepoInitReport, LocalRevisionInfo, LogicalMergeOptions, LtxFrameInfo, MergeConflict,
+    MergeConflictPolicy, MergeGranularity, MergeReport, PullReport, RepairReport, SharedRamCache,
+    ShredReport, SnapshotStrategy, SyncMode, VfsError, VfsStats, WarmupMode,
+    all_open_dbs_prometheus_metrics, all_open_dbs_stats, begin_shutdown_drain,
     bookmark_prefix_hash, branch_sqlite_prefix_with_store_keys, catch_up_to_bookmark,
     catch_up_to_txid, current_write_owner_addr, current_write_owner_addr_or_probe, decode_bookmark,
     default_disk_cache_dir, effective_txid_for_prefix, encode_bookmark, flush_all_open_dbs,
     flush_prefix, flush_staged_dbs, invalidate_cached_write_owner, is_draining,
-    notify_remote_commit, parse_litebucket_url, pull_sqlite_file, repair_prefix_with_store,
-    repair_prefix_with_store_opts, sanitize_tenant_id, set_commit_push_hook,
-    set_global_ram_cache_mb, sweep_orphaned_caches, try_flush_all_open_dbs,
+    merge_branch_with_store_opts, notify_remote_commit, parse_litebucket_url, pull_sqlite_file,
+    record_deferred_side_effect, repair_prefix_with_store, repair_prefix_with_store_opts,
+    sanitize_tenant_id, set_commit_push_hook, set_global_ram_cache_mb, sweep_orphaned_caches,
+    try_flush_all_open_dbs, validate_local_branch_name,
 };
+
+tokio::task_local! {
+    static CURRENT_BRANCH: String;
+}
+
+/// Async task-local branch execution scope for `laravel-rust` HTTP requests, jobs, and AI agents.
+///
+/// Any nested call to [`current_branch()`] inside `fut` resolves to `branch` without threading
+/// branch parameters through models or controllers.
+pub async fn with_branch<F, T>(branch: impl Into<String>, fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    let raw = branch.into();
+    let trimmed = raw.trim();
+    let clean = if trimmed.is_empty() {
+        "main".to_string()
+    } else {
+        trimmed.to_string()
+    };
+    CURRENT_BRANCH.scope(clean, fut).await
+}
+
+/// Return the active branch name in the current Tokio task (defaults to `"main"`).
+pub fn current_branch() -> String {
+    CURRENT_BRANCH
+        .try_with(|b| b.clone())
+        .unwrap_or_else(|_| "main".to_string())
+}
+
+/// Authorize a requested branch name (e.g. from an HTTP header or AI agent tool call) against
+/// an authenticated tenant namespace so a caller can never traverse across tenants or into
+/// unauthorized prefixes.
+///
+/// Returns the validated branch name (for `"main"` or `"{tenant}/<slug>"` / `"<slug>"` when
+/// `require_tenant_prefix` is false) or an explicit `Err` on traversal / cross-tenant mismatch.
+pub fn authorize_tenant_branch(
+    tenant_id: &str,
+    requested_branch: &str,
+    require_tenant_prefix: bool,
+) -> Result<String, String> {
+    let clean_tenant = sanitize_tenant_id(tenant_id).map_err(|e| e.to_string())?;
+    let trimmed = requested_branch.trim();
+    if trimmed.is_empty() || trimmed == "main" {
+        return Ok("main".to_string());
+    }
+    let validated = validate_local_branch_name(trimmed).map_err(|e| e.to_string())?;
+    if require_tenant_prefix {
+        let required_prefix = format!("{clean_tenant}-");
+        if !validated.starts_with(&required_prefix) {
+            return Err(format!(
+                "branch '{validated}' is not authorized for tenant '{clean_tenant}' (must start with '{required_prefix}')"
+            ));
+        }
+    }
+    Ok(validated)
+}
 
 /// Common imports for 1-line LiteBucket setup (`use laravel_litebucket::prelude::*;`).
 pub mod prelude {
@@ -5739,5 +5800,31 @@ mod tests {
             normalize_legacy_sqlite_vfs_url("sqlite://database/database.sqlite").unwrap(),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn branch_scope_and_tenant_branch_authorization_enforce_isolation() {
+        assert_eq!(current_branch(), "main");
+        let (a, b) = tokio::join!(
+            with_branch("acme-pr-42", async {
+                tokio::task::yield_now().await;
+                current_branch()
+            }),
+            with_branch("globex-exp-1", async {
+                tokio::task::yield_now().await;
+                current_branch()
+            })
+        );
+        assert_eq!(a, "acme-pr-42");
+        assert_eq!(b, "globex-exp-1");
+        assert_eq!(current_branch(), "main");
+
+        assert_eq!(authorize_tenant_branch("acme", "main", true).unwrap(), "main");
+        assert_eq!(
+            authorize_tenant_branch("acme", "acme-agent-1", true).unwrap(),
+            "acme-agent-1"
+        );
+        assert!(authorize_tenant_branch("acme", "globex-agent-1", true).is_err());
+        assert!(authorize_tenant_branch("acme", "../escape", false).is_err());
     }
 }

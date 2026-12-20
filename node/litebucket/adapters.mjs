@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   openDatabase,
   branch,
@@ -8,6 +9,7 @@ import {
   promoteBranch,
   mergeBranch,
   setBranchTtl,
+  LocalBranchRepo,
 } from './index.mjs';
 
 /**
@@ -197,11 +199,24 @@ export class AgentStateBrancher {
 
   merge(
     branchPrefix,
-    { baseTxid = null, onConflict = 'fail', dryRun = false, shredAfter = false } = {}
+    {
+      baseTxid = null,
+      expectBranchTxid = null,
+      onConflict = 'fail',
+      granularity = 'column',
+      conflictOverrides = null,
+      validateSql = null,
+      dryRun = false,
+      shredAfter = false,
+    } = {}
   ) {
     const rep = mergeBranch(branchPrefix, this.basePrefix, {
       baseTxid,
+      expectBranchTxid,
       onConflict,
+      granularity,
+      conflictOverrides,
+      validateSql,
       dryRun,
     });
     if (shredAfter && rep.applied && !dryRun) {
@@ -217,4 +232,57 @@ export class AgentStateBrancher {
   setTtl(branchPrefix, ttlSeconds = null) {
     return setBranchTtl(branchPrefix, ttlSeconds);
   }
+}
+
+const branchStorage = new AsyncLocalStorage();
+
+/**
+ * AsyncLocalStorage-backed branch execution scope for web servers & AI agent tools.
+ * Every nested `currentBranch()` or `openScopedDatabase(repo)` call resolves to the active branch
+ * without threading branch names through application code.
+ */
+export function withBranch(branchName, fn) {
+  const clean = String(branchName || 'main').trim() || 'main';
+  return branchStorage.run(clean, fn);
+}
+
+/**
+ * Return the active branch name in the current async execution context (defaults to `'main'`).
+ */
+export function currentBranch() {
+  return branchStorage.getStore() || 'main';
+}
+
+/**
+ * Open a `node:sqlite` connection to whichever branch is active in `withBranch(...)` on a
+ * `LocalBranchRepo` (defaulting to `'main'`).
+ */
+export function openScopedDatabase(repoOrDbPath, sqliteOptions = {}) {
+  const repo =
+    repoOrDbPath instanceof LocalBranchRepo ? repoOrDbPath : new LocalBranchRepo(repoOrDbPath);
+  return repo.open(currentBranch(), sqliteOptions);
+}
+
+/**
+ * Record an external side effect (email, webhook, Stripe charge, Slack post) inside the branch's
+ * transactional `_litebucket_outbox` table so speculative branches never fire real-world effects
+ * until promoted/merged to `main`!
+ */
+export function deferSideEffect(db, kind, payload = {}) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS _litebucket_outbox (
+      id TEXT PRIMARY KEY,
+      kind TEXT NOT NULL,
+      payload_json TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      created_at_ms INTEGER NOT NULL
+    )
+  `);
+  const id = `fx-${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+  const payloadJson = typeof payload === 'string' ? payload : JSON.stringify(payload);
+  db.prepare(
+    `INSERT INTO _litebucket_outbox (id, kind, payload_json, status, created_at_ms)
+     VALUES (?, ?, ?, 'pending', ?)`
+  ).run(id, String(kind), payloadJson, Date.now());
+  return id;
 }

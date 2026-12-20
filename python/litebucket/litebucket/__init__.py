@@ -173,6 +173,12 @@ def _configure_abi(lib: ctypes.CDLL) -> None:
     ]
     lib.litebucket_merge_branch.restype = c_ssize_t
 
+    lib.litebucket_merge_branch_opts.argtypes = [c_char_p, ctypes.c_void_p, c_size_t]
+    lib.litebucket_merge_branch_opts.restype = c_ssize_t
+
+    lib.litebucket_local_op.argtypes = [c_char_p, ctypes.c_void_p, c_size_t]
+    lib.litebucket_local_op.restype = c_ssize_t
+
     lib.litebucket_promote_branch.argtypes = [
         c_char_p,
         c_char_p,
@@ -480,26 +486,202 @@ def merge_branch(
     target_prefix: str,
     *,
     base_txid: int | None = None,
+    expect_branch_txid: int | None = None,
     on_conflict: str = "fail",
+    granularity: str = "column",
+    conflict_overrides: Mapping[str, str] | None = None,
+    validate_sql: list[str] | tuple[str, ...] | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Logical SQL 3-way merge of a diverged branch back onto a target prefix."""
-    base = -1 if base_txid is None else int(base_txid)
-    raw = _read_c_buf(
-        lambda ptr, cap: _lib().litebucket_merge_branch(
-            branch_prefix.encode("utf-8"),
-            target_prefix.encode("utf-8"),
-            base,
-            on_conflict.encode("utf-8"),
-            1 if dry_run else 0,
-            ptr,
-            cap,
-        )
-    )
+    """Logical SQL 3-way merge of a diverged branch back into ``target_prefix``."""
+    payload: dict[str, Any] = {
+        "branch_prefix": branch_prefix,
+        "target_prefix": target_prefix,
+        "on_conflict": on_conflict,
+        "granularity": granularity,
+        "dry_run": bool(dry_run),
+    }
+    if base_txid is not None:
+        payload["base_txid"] = int(base_txid)
+    if expect_branch_txid is not None:
+        payload["expect_branch_txid"] = int(expect_branch_txid)
+    if conflict_overrides:
+        payload["conflict_overrides"] = dict(conflict_overrides)
+    if validate_sql:
+        payload["validate_sql"] = list(validate_sql)
+    encoded = json.dumps(payload).encode("utf-8")
+    raw = _read_c_buf(lambda ptr, cap: _lib().litebucket_merge_branch_opts(encoded, ptr, cap))
     data = json.loads(raw)
     if data.get("ok") is False:
         raise RuntimeError(data.get("error") or "LiteBucket merge_branch failed")
     return data
+
+
+def local_op(request: Mapping[str, Any]) -> Any:
+    """Execute a storage-independent local branching operation (zero S3 credentials required)."""
+    encoded = json.dumps(dict(request)).encode("utf-8")
+    raw = _read_c_buf(lambda ptr, cap: _lib().litebucket_local_op(encoded, ptr, cap))
+    data = json.loads(raw)
+    if not data or data.get("ok") is False:
+        raise RuntimeError((data or {}).get("error") or "LiteBucket local_op failed")
+    return data.get("data")
+
+
+class LocalBranchRepo:
+    """Native Local SQLite Branching Repository (zero S3 credentials, zero custom VFS)."""
+
+    def __init__(self, db_path: str | os.PathLike[str]) -> None:
+        self.db_path = str(Path(db_path).resolve())
+
+    @classmethod
+    def init(cls, db_path: str | os.PathLike[str]) -> tuple["LocalBranchRepo", dict[str, Any]]:
+        repo = cls(db_path)
+        rep = local_op({"op": "init", "db_path": repo.db_path})
+        return repo, rep
+
+    def checkpoint(self, branch: str = "main", *, label: str | None = None) -> dict[str, Any]:
+        return local_op({"op": "checkpoint", "db_path": self.db_path, "branch": branch, "label": label})
+
+    def branch(
+        self,
+        new_name: str,
+        *,
+        from_branch: str = "main",
+        from_rev_id: str | None = None,
+        ttl_seconds: int | None = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        return local_op(
+            {
+                "op": "branch",
+                "db_path": self.db_path,
+                "from": from_branch,
+                "to": new_name,
+                "from_rev_id": from_rev_id,
+                "ttl_secs": ttl_seconds,
+                "force": bool(force),
+            }
+        )
+
+    def branches(self) -> list[dict[str, Any]]:
+        return local_op({"op": "branches", "db_path": self.db_path})
+
+    def branch_path(self, branch_name: str = "main") -> str:
+        return local_op({"op": "branch_path", "db_path": self.db_path, "branch": branch_name})["path"]
+
+    def connect(self, branch_name: str = "main", **sqlite_kwargs: Any) -> sqlite3.Connection:
+        return sqlite3.connect(self.branch_path(branch_name), **sqlite_kwargs)
+
+    def log(self, *, branch: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        return local_op({"op": "log", "db_path": self.db_path, "branch": branch, "limit": int(limit)})
+
+    def diff(
+        self,
+        branch_name: str,
+        *,
+        from_branch: str = "main",
+        include_tables: bool = True,
+        include_rows: bool = False,
+        max_rows_per_table: int = 200,
+    ) -> dict[str, Any]:
+        return local_op(
+            {
+                "op": "diff",
+                "db_path": self.db_path,
+                "from": from_branch,
+                "to": branch_name,
+                "include_tables": bool(include_tables),
+                "include_rows": bool(include_rows),
+                "max_rows_per_table": int(max_rows_per_table),
+            }
+        )
+
+    def merge(
+        self,
+        branch_name: str,
+        *,
+        to: str = "main",
+        base_rev_id: str | None = None,
+        granularity: str = "column",
+        on_conflict: str = "fail",
+        conflict_overrides: Mapping[str, str] | None = None,
+        validate_sql: list[str] | tuple[str, ...] | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "op": "merge",
+            "db_path": self.db_path,
+            "from": branch_name,
+            "to": to,
+            "base_rev_id": base_rev_id,
+            "granularity": granularity,
+            "on_conflict": on_conflict,
+            "dry_run": bool(dry_run),
+        }
+        if conflict_overrides:
+            payload["conflict_overrides"] = dict(conflict_overrides)
+        if validate_sql:
+            payload["validate_sql"] = list(validate_sql)
+        return local_op(payload)
+
+    def set_ttl(self, branch_name: str, ttl_seconds: int | None = None) -> dict[str, Any]:
+        return local_op({"op": "ttl", "db_path": self.db_path, "branch": branch_name, "ttl_secs": ttl_seconds})
+
+    def shred(self, branch_name: str) -> dict[str, Any]:
+        return local_op({"op": "shred", "db_path": self.db_path, "branch": branch_name})
+
+    def gc_branches(self, *, now_ms: int | None = None, dry_run: bool = False) -> dict[str, Any]:
+        return local_op(
+            {"op": "gc_branches", "db_path": self.db_path, "now_ms": now_ms, "dry_run": bool(dry_run)}
+        )
+
+    def create_pr(
+        self,
+        branch_name: str,
+        *,
+        to: str = "main",
+        title: str | None = None,
+        author: str = "python",
+    ) -> dict[str, Any]:
+        return local_op(
+            {
+                "op": "pr_create",
+                "db_path": self.db_path,
+                "from": branch_name,
+                "to": to,
+                "title": title or f"Merge {branch_name} into {to}",
+                "author": author,
+            }
+        )
+
+    def list_prs(self, *, status: str | None = None) -> list[dict[str, Any]]:
+        return local_op({"op": "pr_list", "db_path": self.db_path, "status": status})
+
+    def merge_pr(
+        self,
+        pr_id: str,
+        *,
+        granularity: str = "column",
+        on_conflict: str = "fail",
+        conflict_overrides: Mapping[str, str] | None = None,
+        validate_sql: list[str] | tuple[str, ...] | None = None,
+        shred_after: bool = False,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "op": "pr_merge",
+            "db_path": self.db_path,
+            "id": pr_id,
+            "granularity": granularity,
+            "on_conflict": on_conflict,
+            "shred_after": bool(shred_after),
+            "dry_run": bool(dry_run),
+        }
+        if conflict_overrides:
+            payload["conflict_overrides"] = dict(conflict_overrides)
+        if validate_sql:
+            payload["validate_sql"] = list(validate_sql)
+        return local_op(payload)
 
 
 def promote_branch(
@@ -613,6 +795,7 @@ def start_replicator(config: Mapping[str, Any]) -> ReplicatorHandle:
 
 __all__ = [
     "VFS_NAME",
+    "LocalBranchRepo",
     "ReplicatorHandle",
     "branch",
     "catch_up_prefix",
@@ -625,6 +808,7 @@ __all__ = [
     "gc_branches",
     "invalidate_cached_owner",
     "last_error",
+    "local_op",
     "merge_branch",
     "promote_branch",
     "set_branch_ttl",

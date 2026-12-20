@@ -1,98 +1,125 @@
 ---
 name: litebucket
-description: Integrates LiteBucket durable SQLite on S3, Cloudflare R2, and Laravel Cloud Object Storage across Rust (laravel-litebucket / litebucket-vfs), Ruby on Rails, Node.js 24 (node:sqlite + Drizzle + Express/Hono), Python 3 (sqlite3 + SQLAlchemy + FastAPI ASGI + AI Agent CoW Checkpointing), and the standalone CLI (Gear 1 WAL replication, AWS IAM ECS/EKS/EC2, verify --deep, import-litestream, Branch TTL, and 1-PUT Envelope KEK rotation).
+description: Integrates LiteBucket branchable, durable SQLite — local native branching (zero S3 credentials, CoW reflinks, column-level 3-way SQL merge, SQL invariants, Data Pull Requests, branch contexts) AND optional S3/R2 durability (in-process WAL replication or zero-disk Cloud VFS with 1-PUT CoW branching, AWS IAM ECS/EKS/EC2, verify --deep, import-litestream, and 1-PUT Envelope KEK rotation) across Rust, Ruby/Rails, Node.js 24, Python 3, and CLI.
 ---
 
 # LiteBucket — Universal Agent Skill
 
-LiteBucket runs **SQLite directly on S3, Cloudflare R2, and Laravel Cloud Object Storage** with **no Postgres server, no Litestream sidecar, no FUSE, and no proxy**.
+**Branchable, durable SQLite. Local or cloud.**
 
-## 1. Choose the Right Gear (Explicit, Zero Guesswork)
+LiteBucket turns stock upstream SQLite into a **branchable, versioned database** with **no Postgres server, no Litestream sidecar, no FUSE, and no proxy**. Object storage (S3/R2) is an **optional durability & distribution backend** — NOT a prerequisite for branching!
 
-- **Gear 1 — Persistent VPS / Kamal / Fly Volume:** Keep native local NVMe SQLite (`DATABASE_URL=sqlite:///data/production.sqlite3`) and run `litebucket replicate /data -- ./your-app` (or `bundle exec litebucket-replicate` in Rails, or in-process `startReplicator` in Node/Python). Persists WAL position across restarts (1,976× fewer bytes), seeds restored DBs for incremental sync, runs lossless `BEGIN IMMEDIATE` + `PASSIVE` checkpoints, and exposes `--metrics-addr 127.0.0.1:9100` (`/metrics`, `/healthz`, `/ready`).
-- **Gear 2 — Ephemeral Cloud Containers / Serverless / AI Agents:** Set `DATABASE_URL=litebucket://<prefix>` (or open via SDK). Uses the in-process Rust SQLite VFS with scan-resistant S3-FIFO L1 RAM cache, 1-RTT LZ4 inline / `boot_pack` cold boots, lazy 4 KB Range GETs, S3 `If-None-Match: *` split-brain fencing, and multi-replica write-forwarding middleware.
+## 1. Choose Your Storage Backend (One Logical Versioning Engine)
 
-## 2. Bucket Credentials (Zero-Secret AWS IAM or 3 Env Vars)
+- **Local Native SQLite (Zero S3 Credentials Required):** Branch any stock `.sqlite3` file locally with OS CoW reflinks (`FICLONE` / `clonefile`, verified fallback to SQLite online backup), B-tree dirty-table skipped `diff --rows`, **column-level 3-way SQL merge**, post-merge **SQL invariant checks**, **Data Pull Requests**, transactional `_litebucket_outbox` side-effect deferral, and TTL branch GC.
+- **Local Native + Optional S3/R2 WAL Replication (`litebucket replicate`):** Attach continuous incremental WAL replication to the exact same local `.sqlite3` file on a persistent VPS / Kamal / Fly volume (`bundle exec litebucket-replicate` or `litebucket replicate /data -- ./your-app`). Local 3-way merges commit via `BEGIN IMMEDIATE ... COMMIT` directly on the live file, so WAL replication streams merged transactions automatically with zero split-brain.
+- **Direct Cloud VFS (`DATABASE_URL=litebucket://<prefix>`):** Zero-disk ephemeral containers & distributed agent fleets reading/writing directly on S3/R2 via the in-process Rust SQLite VFS (scan-resistant S3-FIFO L1 RAM cache, 1-RTT LZ4 inline / `boot_pack` cold boots, lazy 4 KB Range GETs, `If-None-Match: *` CAS fencing, 1-PUT zero-copy snapshot branching, and multi-replica write-forwarding middleware).
 
-- **AWS ECS/Fargate (Task Roles), EKS (IRSA Web Identity), or EC2 (IMDSv2):** Set **only `LITEBUCKET_BUCKET`** (and `LITEBUCKET_AWS_IMDS=1` on EC2). `litebucket-cas` automatically refreshes STS credentials 5 min before expiry and recovers from `403 ExpiredToken`.
+## 2. Bucket Credentials (Only Needed for S3/R2 Replication or Cloud VFS)
+
+- **Local branching (`litebucket init ./app.sqlite3`, `LocalBranchRepo`, `LocalRepo`):** **0** env vars, **0** cloud credentials!
+- **AWS ECS/Fargate (Task Roles), EKS (IRSA Web Identity), or EC2 (IMDSv2):** Set **only `LITEBUCKET_BUCKET`** (and `LITEBUCKET_AWS_IMDS=1` on EC2).
 - **AWS S3 static keys:** `LITEBUCKET_BUCKET`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` (optional `AWS_REGION`, default `us-east-1`).
 - **Cloudflare R2 / MinIO / Tigris:** Add `AWS_ENDPOINT_URL=https://<account>.r2.cloudflarestorage.com`.
 - **Laravel Cloud:** Attach an Object Storage bucket (`FILESYSTEM_*` auto-discovered, **0** S3 env vars).
-- **Isolate from other AWS services (SES/Bedrock):** Set `LITEBUCKET_ACCESS_KEY_ID` + `LITEBUCKET_SECRET_ACCESS_KEY` (and optional `LITEBUCKET_ENDPOINT`) so `AWS_*` never bleeds across.
+- **Isolate from other AWS services (SES/Bedrock):** Set `LITEBUCKET_ACCESS_KEY_ID` + `LITEBUCKET_SECRET_ACCESS_KEY` (and optional `LITEBUCKET_ENDPOINT`).
 
-## 3. Language Quickstarts
+## 3. Language Quickstarts (Local Native & Cloud VFS)
 
 ### Node.js 24+ (`npm install litebucket`)
 ```js
-import { openDatabase, branch, diffPrefixes, promoteBranch, setBranchTtl, gcBranches } from 'litebucket';
-import { createWriteForwardingMiddleware } from 'litebucket/middleware';
-import { createDrizzleProxy, wrapBetterSqlite3, AgentStateBrancher } from 'litebucket/adapters';
+import { LocalBranchRepo, openDatabase } from 'litebucket';
+import { withBranch, openScopedDatabase, deferSideEffect, AgentStateBrancher } from 'litebucket/adapters';
 
-const db = openDatabase('myapp/primary', { sync: 'strict', envelope: true });
-// Git-for-SQLite: 1-PUT CoW branch -> row-level diff -> CAS promote or 3-way SQL merge -> reaper
+// 1. Local Native Branching (ZERO S3 credentials!)
+const { repo } = LocalBranchRepo.init('./app.sqlite3');
+repo.branch('agent-a', { ttlSeconds: 3600 });
+await withBranch('agent-a', async () => {
+  const db = openScopedDatabase(repo);
+  db.exec("UPDATE deals SET stage = 'won' WHERE id = 1");
+  deferSideEffect(db, 'send_receipt', { dealId: 1 }); // deferred until merge!
+  db.close();
+});
+const pr = repo.createPr('agent-a', { title: 'Close deal #1', author: 'sales-bot' });
+repo.mergePr(pr.id, {
+  granularity: 'column',
+  validateSql: ['SELECT COUNT(*) FROM deals WHERE amount <= 0'],
+  shredAfter: true,
+});
+
+// 2. Optional Cloud VFS (zero local disk on S3/R2)
+const cloudDb = openDatabase('myapp/primary', { sync: 'strict', envelope: true });
 const agent = new AgentStateBrancher('myapp/primary', { defaultTtlSeconds: 3600 });
 const { prefix } = agent.fork('pr-42');
-const diff = agent.diff(prefix, { includeRows: true });
-agent.merge(prefix, { onConflict: 'fail', shredAfter: true }); // fast-forward CAS or ACID 3-way SQL merge
-gcBranches('myapp/primary');
+agent.merge(prefix, { granularity: 'column', onConflict: 'fail', shredAfter: true });
 ```
 
 ### Python 3.9+ (`pip install litebucket`)
 ```python
 import litebucket
-from litebucket.middleware import WriteForwardingMiddleware
-from litebucket.adapters import sqlalchemy_creator, AgentCheckpointStore
+from litebucket.adapters import branch_context, open_scoped_database, defer_side_effect, AgentCheckpointStore
 
-conn = litebucket.connect("myapp/primary", sync="strict", envelope=True)
-# AI Agent Git-for-SQLite: 1-PUT CoW sandbox -> row-level diff -> 3-way SQL merge (auto-shreds on error)
+# 1. Local Native Branching (ZERO S3 credentials!)
+repo, _ = litebucket.LocalBranchRepo.init("./app.sqlite3")
+repo.branch("agent-sales", ttl_seconds=3600)
+with branch_context("agent-sales"):
+    conn = open_scoped_database(repo)
+    conn.execute("UPDATE deals SET stage = 'won' WHERE id = 1")
+    defer_side_effect(conn, "notify_crm", {"deal_id": 1})
+    conn.commit()
+    conn.close()
+pr = repo.create_pr("agent-sales", title="Close deal #1", author="sales-agent")
+repo.merge_pr(pr["id"], granularity="column", validate_sql=["SELECT COUNT(*) FROM deals WHERE amount <= 0"], shred_after=True)
+
+# 2. Optional Cloud VFS (zero local disk on S3/R2)
 agent = AgentCheckpointStore("myapp/primary", default_ttl_seconds=3600)
-with agent.branch_sandbox("tool-call-1", keep_on_success=True) as (sandbox_conn, branch_prefix):
-    sandbox_conn.execute("UPDATE ...")
-    sandbox_conn.commit()
-diff = agent.diff(branch_prefix, include_rows=True)
-agent.merge(branch_prefix, on_conflict="fail", shred_after=True)
+with agent.branch_sandbox("tool-call-1", keep_on_success=True) as (sconn, branch_prefix):
+    sconn.execute("UPDATE ...")
+    sconn.commit()
+agent.merge(branch_prefix, granularity="column", on_conflict="fail", shred_after=True)
 ```
 
 ### Ruby on Rails 8+ (`bundle add litebucket`)
-- Persistent VPS/Kamal: `gem "litebucket", require: false` + `cmd: bundle exec litebucket-replicate`
-- Ephemeral Cloud VFS: `database: <%= LiteBucket.database_uri_from_env("myapp/primary") %>` + `plugin :litebucket` in `config/puma.rb`
+- **Local Native Branching (0 S3 creds):** `repo, _ = LiteBucket::LocalRepo.init("storage/app.sqlite3")`, `LiteBucket.with_branch("agent-1") { repo.open { |db| ... } }`, `repo.create_pr(...)`, `repo.merge_pr(pr["id"], granularity: "column", validate_sql: [...])`
+- **Optional S3/R2 WAL Replication (VPS/Kamal):** `gem "litebucket", require: false` + `cmd: bundle exec litebucket-replicate`
+- **Direct Cloud VFS (Zero-disk):** `database: <%= LiteBucket.database_uri_from_env("myapp/primary") %>` + `plugin :litebucket` in `config/puma.rb`
 
 ### Rust (`laravel-litebucket` / `litebucket-vfs`)
-- `laravel::Application::configure().with_litebucket().run()` + `t.litebucket()` for `laravel-tenanted`.
+- **Local Native + BranchScope:** `LocalBranchRepo::init("./app.sqlite3")`, `laravel_litebucket::with_branch("acme-pr-1", async { ... })`, `authorize_tenant_branch(...)`.
+- **Cloud VFS + Multi-Tenancy:** `laravel::Application::configure().with_litebucket().run()` + `t.litebucket()` for `laravel-tenanted`.
 
-## 4. Production Operations CLI (`litebucket`)
+## 4. Unified CLI (`litebucket`) — Local or Cloud
 
 ```bash
-# Verify bucket CAS & Range support
+# LOCAL NATIVE BRANCHING (ZERO S3 credentials!)
+litebucket init ./app.sqlite3
+litebucket branch ./app.sqlite3 --to agent-pricing --ttl 1h
+litebucket sql ./app.sqlite3 --branch agent-pricing --rw "UPDATE deals SET stage = 'won' WHERE id = 1"
+litebucket diff ./app.sqlite3 --from main --to agent-pricing --rows
+litebucket pr create ./app.sqlite3 --from agent-pricing --to main --title "Close deal #1"
+litebucket pr merge ./app.sqlite3 --id pr-... --granularity column \
+  --validate-sql "SELECT COUNT(*) FROM deals WHERE amount <= 0" --shred-after
+litebucket log ./app.sqlite3 --branch main
+litebucket gc-branches ./app.sqlite3
+
+# OPTIONAL S3/R2 WAL REPLICATION (coexists with local branching, zero split-brain!)
+litebucket replicate /data --metrics-addr 127.0.0.1:9100 --max-lag-secs 30 -- ./your-app
+
+# CLOUD VFS BRANCHING, PITR, ENVELOPE REKEY & OPS
 litebucket doctor
-
-# Zero-disk streaming integrity verification (full or sampled)
 litebucket verify --prefix prod/main --deep
-litebucket verify --prefix prod/main --deep --sample-pages 64
-
-# Migrate from Litestream v0.5+ (local dir or s3://prefix) into LiteBucket
 litebucket import-litestream --from /var/backups/litestream --to prod/main
-
-# Git-for-SQLite: 1-PUT CoW branch, row-level diff, TTL, CAS promote, 3-way SQL merge & reaper
 litebucket branch --from prod/main --to preview/pr-42 --ttl 24h
 litebucket diff --from prod/main --to preview/pr-42 --rows
-litebucket ttl --prefix preview/pr-42 --ttl 48h
+litebucket merge --from agents/worker-b --to prod/main --granularity column \
+  --resolve 'tasks:{"id":1}=branch-wins' --validate-sql "SELECT COUNT(*) FROM accounts WHERE balance < 0"
 litebucket promote --from preview/pr-42 --to prod/main --expect-txid 42
-litebucket merge --from agents/worker-b --to prod/main --on-conflict fail
 litebucket gc-branches --prefix prod/main
-
-# Interactive local Time Machine & Branching Playground UI (zero S3 creds with --memory)
 litebucket playground --memory
-
-# 1-PUT O(1) Envelope KEK rotation (0 chunks rewritten even at 100 GB!)
-LITEBUCKET_PREVIOUS_ENCRYPTION_KEY=<old-kek> LITEBUCKET_ENCRYPTION_KEY=<new-kek> \
-  litebucket rekey --prefix prod/main --envelope --kek-id kms-v2
-
-# Gear 1 WAL replication with Prometheus /metrics, /healthz, /ready
-litebucket replicate /data --metrics-addr 127.0.0.1:9100 --max-lag-secs 30 -- ./your-app
 ```
 
 ## 5. Key Rules & Gotchas
+- **SQL invariant queries (`--validate-sql`):** Violation-detector semantics (like `PRAGMA foreign_key_check`) — returning 0 rows, `0`, or `NULL` **passes**; returning any non-zero integer or non-empty string rolls back the merge atomically inside `BEGIN IMMEDIATE` before `COMMIT`.
 - **PITR timestamps:** Use `-10m`, `-2h`, `-7d`, or RFC3339 with `--at=-10m` (`=` required so CLI parsers don't treat `-10m` as a flag).
 - **Never call `flush_all_open_dbs()` in HTTP handlers** — use `flush_prefix()` / `with_durable_commit()` so the write lease stays held.
 - **For `sqlx-sqlite` (Rust):** Never construct raw `?prefix=` query strings; use `laravel_litebucket::database_url(...)` / `t.litebucket()`.

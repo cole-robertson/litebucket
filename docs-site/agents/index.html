@@ -476,9 +476,9 @@ kbd { font: 500 11px/1 var(--mono); color: var(--muted); border: 1px solid var(-
 </header>
 <main id="content" class="wrap">
   <section class="ag-hero">
-    <a class="eyebrow" href="/playground/"><span class="dot"></span>Branchable Application-State Infrastructure on Raw S3 &amp; R2</a>
+    <a class="eyebrow" href="/playground/"><span class="dot"></span>Branchable Application-State Infrastructure — Local Disk or S3/R2</a>
     <h1>Give every AI agent its own <em>fork of reality</em>.</h1>
-    <p class="ag-sub">Branch entire SQLite databases instantly in 1 S3 PUT (~50 ms, 0 bytes copied). Let parallel agents experiment, checkpoint, inspect row-level diffs, and 3-way merge back to production without copying data or running a database server.</p>
+    <p class="ag-sub">Branch entire SQLite databases instantly — locally with OS CoW reflinks (0 S3 creds) or in 1 S3 PUT (0 snapshot chunks copied). Let parallel agents experiment, defer external side effects, inspect row-level diffs, enforce SQL invariants, and column-merge back to production without running a database server.</p>
     <div class="cta">
       <a class="btn primary" href="/playground/">Try the Interactive Playground <svg viewBox="0 0 16 16" aria-hidden="true" class="arrow"><path d="M3 8h10M9 4l4 4-4 4"/></svg></a>
       <a class="btn" href="/blog/why-litebucket/">Read the Architecture Deep Dive</a>

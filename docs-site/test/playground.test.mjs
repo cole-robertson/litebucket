@@ -85,23 +85,55 @@ test('Playground WASM engine runs parallel AI agent fork, row diff, fast-forward
   assert.equal(past.tables.find((t) => t.name === 'tasks').rows.length, 3);
   assert.equal(past.tables.find((t) => t.name === 'tasks').rows.find((r) => r.id === 1).status, 'open');
 
-  // 8. Conflict test: fork agent-c, both edit task #1 -> fail closed, then resolve branch-wins
+  // 8. Column-level 3-way merge: main edits `priority` while agent-c edits `status` on SAME PK id=1 -> 0 conflicts!
   engine.forkBranch('main', 'agent-c', { ttlSeconds: 600 });
-  engine.execSql('main', "UPDATE tasks SET status = 'main-shipped' WHERE id = 1;");
-  engine.execSql('agent-c', "UPDATE tasks SET status = 'agent-c-reopened' WHERE id = 1;");
+  engine.execSql('main', "UPDATE tasks SET priority = 'urgent' WHERE id = 1;");
+  engine.execSql('agent-c', "UPDATE tasks SET status = 'agent-c-shipped' WHERE id = 1;");
 
-  const failRep = engine.mergeBranch('agent-c', 'main', { onConflict: 'fail' });
+  const colMerge = engine.mergeBranch('agent-c', 'main', { granularity: 'column', onConflict: 'fail' });
+  assert.equal(colMerge.mode, 'three_way');
+  assert.equal(colMerge.applied, true);
+  assert.equal(colMerge.columns_merged, 1);
+  assert.equal(colMerge.conflicts.length, 0);
+  const row1AfterCol = colMerge.state.tables.find((t) => t.name === 'tasks').rows.find((r) => r.id === 1);
+  assert.equal(row1AfterCol.priority, 'urgent');
+  assert.equal(row1AfterCol.status, 'agent-c-shipped');
+
+  // 8b. Same-column conflict + SQL invariant rollback + per-conflict override!
+  engine.forkBranch('main', 'agent-d', { ttlSeconds: 600 });
+  engine.execSql('main', "UPDATE tasks SET status = 'main-shipped' WHERE id = 1;");
+  engine.execSql('agent-d', "UPDATE tasks SET status = 'agent-d-reopened' WHERE id = 1;");
+
+  const failRep = engine.mergeBranch('agent-d', 'main', { granularity: 'column', onConflict: 'fail' });
   assert.equal(failRep.mode, 'conflict');
   assert.equal(failRep.applied, false);
   assert.equal(failRep.conflicts.length, 1);
-  assert.equal(failRep.conflicts[0].kind, 'row_update_update');
+  assert.equal(failRep.conflicts[0].kind, 'column_update_update');
+  assert.deepEqual([...failRep.conflicts[0].conflicting_columns], ['status']);
 
-  const winRep = engine.mergeBranch('agent-c', 'main', { onConflict: 'branch-wins' });
+  // Failing SQL invariant rolls back cleanly
+  assert.throws(
+    () =>
+      engine.mergeBranch('agent-d', 'main', {
+        granularity: 'column',
+        onConflict: 'branch-wins',
+        validateSql: ["SELECT 'reopened task blocked' FROM tasks WHERE status = 'agent-d-reopened' LIMIT 1"],
+      }),
+    /SQL invariant violated/
+  );
+
+  // Per-conflict override succeeds with passing SQL invariant
+  const winRep = engine.mergeBranch('agent-d', 'main', {
+    granularity: 'column',
+    onConflict: 'fail',
+    conflictOverrides: { [failRep.conflicts[0].conflict_key]: 'branch-wins' },
+    validateSql: ["SELECT COUNT(*) FROM tasks WHERE title IS NULL"],
+  });
   assert.equal(winRep.mode, 'three_way');
   assert.equal(winRep.applied, true);
   assert.equal(
     winRep.state.tables.find((t) => t.name === 'tasks').rows.find((r) => r.id === 1).status,
-    'agent-c-reopened'
+    'agent-d-reopened'
   );
 
   // 9. 1-PUT KEK rotation & Ledger/Commerce presets load cleanly

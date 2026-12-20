@@ -4,6 +4,8 @@ pub mod dirty_buf;
 pub mod disk_cache;
 pub mod group_commit;
 pub mod litestream;
+pub mod local_branch;
+pub mod logical;
 pub mod ltx;
 pub mod ops;
 pub mod page_index;
@@ -16,17 +18,27 @@ pub use crypto::{EncryptionKey, WrappedDek, sanitize_tenant_id};
 pub use dirty_buf::DEFAULT_DIRTY_SPILL_PAGES;
 pub use disk_cache::{DiskPageCache, default_disk_cache_dir, sweep_orphaned_caches};
 pub use group_commit::{GroupCommitConfig, GroupCommitMetrics, GroupCommitPool};
+pub use local_branch::{
+    DataPullRequest, LocalBranchInfo, LocalBranchRepo, LocalDiffReport, LocalGcReport,
+    LocalMergeReport, LocalRepoInitReport, LocalRevisionInfo, SnapshotStrategy,
+    capture_consistent_snapshot, record_deferred_side_effect, validate_local_branch_name,
+};
+pub use logical::{
+    LogicalDiffResult, LogicalMergeOptions, LogicalMergePlan, MergeConflict, MergeConflictPolicy,
+    MergeGranularity, RowChange, TableDiffEntry, TableRowDiff, apply_merge_plan_atomic,
+    compute_dirty_tables_from_modified_pages, diff_connections, diff_sqlite_file_pages,
+    list_user_tables_meta, make_conflict_key, plan_three_way_merge, read_table_summary_from_conn,
+};
 pub use ops::{
     BranchGcReport, BranchTtlReport, CdcCommitEvent, CloneReport, DiffReport, EnvelopeRekeyReport,
-    InspectReport, LtxFrameInfo, MergeConflict, MergeConflictPolicy, MergeReport, PromoteReport,
-    RekeyReport, RepairReport, RowChange, ShredReport, TableDiffEntry, TableRowDiff,
-    branch_sqlite_prefix_with_store_keys, branch_sqlite_prefix_with_store_ttl,
+    InspectReport, LtxFrameInfo, MergeReport, PromoteReport, RekeyReport, RepairReport,
+    ShredReport, branch_sqlite_prefix_with_store_keys, branch_sqlite_prefix_with_store_ttl,
     clone_sqlite_prefix, clone_sqlite_prefix_with_store, clone_sqlite_prefix_with_store_keys,
     diff_prefixes_with_store, diff_prefixes_with_store_opts, format_prometheus_metrics,
     format_ts_iso, gc_expired_branches_with_store, inspect_prefix_with_store, list_ltx_history,
-    list_ltx_history_with_store, merge_branch_with_store, parse_pitr_timestamp,
-    parse_ttl_duration_secs, poll_cdc_events_with_store, promote_branch_with_store,
-    read_redact_sql, rekey_envelope_with_store, rekey_prefix_with_store,
+    list_ltx_history_with_store, merge_branch_with_store, merge_branch_with_store_opts,
+    parse_pitr_timestamp, parse_ttl_duration_secs, poll_cdc_events_with_store,
+    promote_branch_with_store, read_redact_sql, rekey_envelope_with_store, rekey_prefix_with_store,
     rekey_prefix_with_store_hooks, repair_prefix_with_store, repair_prefix_with_store_opts,
     resolve_txid_at_timestamp, resolve_txid_at_timestamp_with_store, restore_in_place_with_store,
     set_branch_ttl_with_store, shred_prefix_with_store,
