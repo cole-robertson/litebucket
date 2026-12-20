@@ -974,6 +974,7 @@ fn parse_merge_opts_from_json(args: &Value) -> Result<LogicalMergeOptions, Strin
         validate_sql,
         dry_run,
         dirty_tables_hint: None,
+        dirty_row_scopes_hint: None,
     })
 }
 

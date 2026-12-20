@@ -28,10 +28,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::logical::{
-    LogicalChangeset, LogicalMergeOptions, MergeConflict, SqliteSandboxMode, TableDiffEntry,
-    TableRowDiff, apply_merge_plan_body_and_validate, build_logical_changeset,
-    compute_dirty_tables_from_modified_pages, diff_connections, diff_sqlite_file_pages,
-    install_query_budget, install_sqlite_authorizer, invert_logical_changeset,
+    DirtyScopeHint, LogicalChangeset, LogicalMergeOptions, MergeConflict, SqliteSandboxMode,
+    TableDiffEntry, TableRowDiff, apply_merge_plan_body_and_validate, build_logical_changeset,
+    compute_dirty_scope_from_modified_pages, diff_connections_scoped, diff_sqlite_file_pages,
+    install_query_budget, install_sqlite_authorizer, invert_logical_changeset, merge_dirty_scopes,
     plan_changeset_against_target, plan_three_way_merge, quote_sql_ident, read_sqlite_file_page,
     verify_foreign_keys_in_tx,
 };
@@ -1077,9 +1077,9 @@ impl LocalBranchRepo {
         let c_base = Connection::open(&snap_base)?;
         let c_branch = Connection::open(&snap_branch)?;
 
-        let dirty_hint: Option<BTreeSet<String>> =
+        let dirty_scope: Option<DirtyScopeHint> =
             diff_sqlite_file_pages(&snap_base, &snap_branch).and_then(|mod_pages| {
-                compute_dirty_tables_from_modified_pages(
+                compute_dirty_scope_from_modified_pages(
                     &c_base,
                     &c_branch,
                     &mod_pages,
@@ -1088,13 +1088,14 @@ impl LocalBranchRepo {
                 )
             });
 
-        let logical = diff_connections(
+        let logical = diff_connections_scoped(
             Some(&c_base),
             Some(&c_branch),
             include_tables,
             include_rows,
             max_rows_per_table,
-            dirty_hint.as_ref(),
+            dirty_scope.as_ref().map(|s| &s.dirty_tables),
+            dirty_scope.as_ref().map(|s| &s.row_scopes),
         )?;
 
         Ok(LocalDiffReport {
@@ -1179,14 +1180,38 @@ impl LocalBranchRepo {
             }
         };
 
-        let tmp_dir = self
-            .catalog_dir
-            .join(format!("tmp-merge-{}", uuid::Uuid::new_v4().simple()));
-        fs::create_dir_all(&tmp_dir).map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
-        let _cleanup = TempDirGuard(tmp_dir.clone());
+        // Fast clean-WAL path: if `branch` has an empty/absent WAL (or truncates cleanly right
+        // now), diff & plan directly against `br_path` without copying the branch file!
+        let br_path = PathBuf::from(&br_path_str);
+        let br_wal_empty = {
+            let mut w = br_path.as_os_str().to_os_string();
+            w.push("-wal");
+            let wp = PathBuf::from(w);
+            if fs::metadata(&wp).map(|m| m.len() == 0).unwrap_or(true) {
+                true
+            } else {
+                if let Ok(c) = Connection::open(&br_path) {
+                    let _ = c.busy_timeout(Duration::from_millis(5));
+                    let _ = c.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |_| Ok(()));
+                }
+                fs::metadata(&wp).map(|m| m.len() == 0).unwrap_or(true)
+            }
+        };
 
-        let snap_branch = tmp_dir.join("branch.sqlite3");
-        capture_consistent_snapshot_ephemeral(Path::new(&br_path_str), &snap_branch)?;
+        let mut _cleanup: Option<TempDirGuard> = None;
+        let snap_branch = if br_wal_empty {
+            br_path
+        } else {
+            let tmp_dir = self
+                .catalog_dir
+                .join(format!("tmp-merge-{}", uuid::Uuid::new_v4().simple()));
+            fs::create_dir_all(&tmp_dir)
+                .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+            _cleanup = Some(TempDirGuard(tmp_dir.clone()));
+            let dst = tmp_dir.join("branch.sqlite3");
+            capture_consistent_snapshot_ephemeral(&br_path, &dst)?;
+            dst
+        };
 
         self.merge_from_snapshot_inner(
             branch_name,
@@ -1266,15 +1291,18 @@ impl LocalBranchRepo {
             capture_consistent_snapshot_ephemeral(Path::new(&target_path_str), &snap_target)?;
             let c_target = Connection::open(&snap_target)?;
             let mut plan_opts = opts.clone();
-            if plan_opts.dirty_tables_hint.is_none() {
-                plan_opts.dirty_tables_hint = compute_local_three_way_dirty_hint(
+            if plan_opts.dirty_tables_hint.is_none()
+                && let Some(scope) = compute_local_three_way_dirty_scope(
                     &base_snap_path,
                     &snap_target,
                     source_snap_path,
                     &c_base,
                     &c_target,
                     &c_branch,
-                );
+                )
+            {
+                plan_opts.dirty_tables_hint = Some(scope.dirty_tables);
+                plan_opts.dirty_row_scopes_hint = Some(scope.row_scopes);
             }
             let plan = plan_three_way_merge(&c_base, &c_target, &c_branch, &plan_opts)?;
             let mode = if plan.has_schema_conflict || plan.has_unresolved_conflict {
@@ -1336,14 +1364,17 @@ impl LocalBranchRepo {
         if plan_opts.dirty_tables_hint.is_none() {
             let c_tpre =
                 Connection::open_with_flags(&snap_target, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-            plan_opts.dirty_tables_hint = compute_local_three_way_dirty_hint(
+            if let Some(scope) = compute_local_three_way_dirty_scope(
                 &base_snap_path,
                 &snap_target,
                 source_snap_path,
                 &c_base,
                 &c_tpre,
                 &c_branch,
-            );
+            ) {
+                plan_opts.dirty_tables_hint = Some(scope.dirty_tables);
+                plan_opts.dirty_row_scopes_hint = Some(scope.row_scopes);
+            }
         }
 
         if let Some(cb) = hooks.on_after_target_snapshot_before_lock {
@@ -1419,6 +1450,7 @@ impl LocalBranchRepo {
         let fence_intact = live_data_ver == pre_data_ver && live_schema_ver == pre_schema_ver;
         if !fence_intact {
             plan_opts.dirty_tables_hint = None;
+            plan_opts.dirty_row_scopes_hint = None;
         }
 
         let restore_fk = |c: &Connection| {
@@ -1765,13 +1797,14 @@ impl LocalBranchRepo {
         let c_base = Connection::open_with_flags(&base_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let c_src = Connection::open_with_flags(&source_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let dirty_hint = diff_sqlite_file_pages(&base_path, &source_path).and_then(|pgs| {
-            compute_dirty_tables_from_modified_pages(
+            compute_dirty_scope_from_modified_pages(
                 &c_base,
                 &c_src,
                 &pgs,
                 |pg| read_sqlite_file_page(&base_path, pg),
                 |pg| read_sqlite_file_page(&source_path, pg),
             )
+            .map(|s| s.dirty_tables)
         });
         let cs = build_logical_changeset(
             &c_base,
@@ -3157,9 +3190,7 @@ impl LocalBranchRepo {
         let Ok(rev) = self.get_revision(&head_rev_id) else {
             return Ok(None);
         };
-        if rev.branch_name != branch_name
-            || !rev.label.as_deref().unwrap_or("").starts_with("fork:")
-        {
+        if rev.branch_name != branch_name {
             return Ok(None);
         }
         let br_path = Path::new(&br_path_str);
@@ -3219,34 +3250,31 @@ fn remove_sqlite_and_sidecars(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn compute_local_three_way_dirty_hint(
+fn compute_local_three_way_dirty_scope(
     base_path: &Path,
     target_path: &Path,
     branch_path: &Path,
     c_base: &Connection,
     c_target: &Connection,
     c_branch: &Connection,
-) -> Option<BTreeSet<String>> {
+) -> Option<DirtyScopeHint> {
     let p_tgt = diff_sqlite_file_pages(base_path, target_path)?;
     let p_br = diff_sqlite_file_pages(base_path, branch_path)?;
-    let d1 = compute_dirty_tables_from_modified_pages(
+    let s1 = compute_dirty_scope_from_modified_pages(
         c_base,
         c_target,
         &p_tgt,
         |pg| read_sqlite_file_page(base_path, pg),
         |pg| read_sqlite_file_page(target_path, pg),
     )?;
-    let d2 = compute_dirty_tables_from_modified_pages(
+    let s2 = compute_dirty_scope_from_modified_pages(
         c_base,
         c_branch,
         &p_br,
         |pg| read_sqlite_file_page(base_path, pg),
         |pg| read_sqlite_file_page(branch_path, pg),
     )?;
-    let mut combined = BTreeSet::new();
-    combined.extend(d1);
-    combined.extend(d2);
-    Some(combined)
+    Some(merge_dirty_scopes(s1, s2))
 }
 
 /// Stream-hash any file on disk using a fixed 64 KiB buffer (P1-05 — O(1) RAM regardless of
@@ -3591,14 +3619,19 @@ fn capture_consistent_snapshot_with_conn(
         w.push("-wal");
         PathBuf::from(w)
     };
-    let wal_ckpt_ok = src_conn
-        .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
-            let busy: i64 = r.get(0)?;
-            let log: i64 = r.get(1)?;
-            let ckpt: i64 = r.get(2)?;
-            Ok(busy == 0 && (log <= 0 || log == ckpt))
-        })
-        .unwrap_or(false);
+    let already_clean_wal = fs::metadata(&wal_path).map(|m| m.len() == 0).unwrap_or(true);
+    let wal_ckpt_ok = if already_clean_wal {
+        true
+    } else {
+        src_conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+                let busy: i64 = r.get(0)?;
+                let log: i64 = r.get(1)?;
+                let ckpt: i64 = r.get(2)?;
+                Ok(busy == 0 && (log <= 0 || log == ckpt))
+            })
+            .unwrap_or(false)
+    };
     if wal_ckpt_ok && src_conn.execute_batch("BEGIN IMMEDIATE;").is_ok() {
         let wal_empty = fs::metadata(&wal_path).map(|m| m.len() == 0).unwrap_or(true);
         if wal_empty && try_fs_reflink(src, &tmp).unwrap_or(false) {

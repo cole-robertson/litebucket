@@ -18,8 +18,8 @@ pub use crate::logical::{
     MergeGranularity, RowChange, TableDiffEntry, TableRowDiff,
 };
 use crate::logical::{
-    apply_merge_plan_atomic, compute_dirty_tables_from_modified_pages, diff_connections,
-    plan_three_way_merge,
+    DirtyScopeHint, apply_merge_plan_atomic, compute_dirty_scope_from_modified_pages,
+    diff_connections_scoped, merge_dirty_scopes, plan_three_way_merge,
 };
 use crate::ltx::{
     LTX_FLAG_INCREMENTAL, LTX_HEADER_SIZE, LtxHeader, encode_chunk_commit_ltx, encode_ltx_with_key,
@@ -1669,10 +1669,14 @@ pub fn branch_sqlite_prefix_with_store_ttl(
         }
 
         if can_virtual {
-            let dst_has_ltx = !store.list_prefix(&format!("{dst_ps}ltx/"))?.is_empty();
-            let dst_has_snaps = !store.list_prefix(&format!("{dst_ps}snapshots/"))?.is_empty();
-            let dst_has_manifest = store.get_object(&format!("{dst_ps}manifest.json")).is_ok();
-            if dst_has_ltx || dst_has_snaps || dst_has_manifest {
+            // Single S3 LIST instead of 3 serial LIST/GET calls to check if destination prefix exists!
+            let dst_existing = store.list_prefix(&dst_ps)?;
+            let dst_exists = dst_existing.iter().any(|o| {
+                o.key == format!("{dst_ps}manifest.json")
+                    || o.key.starts_with(&format!("{dst_ps}ltx/"))
+                    || o.key.starts_with(&format!("{dst_ps}snapshots/"))
+            });
+            if dst_exists {
                 if !force {
                     return Err(VfsError::S3(S3Error::Config(format!(
                         "destination prefix '{to_prefix}' already exists (pass --force to overwrite)"
@@ -2447,10 +2451,11 @@ pub fn diff_prefixes_with_store_opts(
         let branch_db =
             open_pinned_readonly_db(Arc::clone(&store), branch_prefix, branch_txid, branch_key)?;
 
-        // Sound O(changed tables) optimization: when branch shares all chunks with base (0 divergent
-        // chunks) and we have incremental LTX frames since `fork_txid`, compute the exact modified
-        // page set and skip untouched tables without scanning a single row!
-        let dirty_hint: Option<BTreeSet<String>> = if divergent_chunks == 0
+        // Sound O(changed tables + modified leaf rowid ranges) optimization: when branch shares
+        // all chunks with base (0 divergent chunks) and we have incremental LTX frames since
+        // `fork_txid`, compute the exact modified page set, skip untouched tables in O(1), AND
+        // narrow dirty rowid tables to ONLY their modified leaf-page `[lo, hi]` rowid intervals!
+        let dirty_scope: Option<DirtyScopeHint> = if divergent_chunks == 0
             && is_virtual_descendant
             && let (Some(ftx), Some(bdb), Some(brdb)) = (fork_txid, &base_db, &branch_db)
             && base_manifest.as_ref().map(|m| m.snapshot_txid)
@@ -2460,7 +2465,7 @@ pub fn diff_prefixes_with_store_opts(
             let p_br = collect_ltx_modified_pages_range(&store, &branch_ps, ftx, branch_txid);
             if let (Some(mut mod_pages), Some(br_pages)) = (p_base, p_br) {
                 mod_pages.extend(br_pages);
-                compute_dirty_tables_from_modified_pages(
+                compute_dirty_scope_from_modified_pages(
                     bdb.conn(),
                     brdb.conn(),
                     &mod_pages,
@@ -2474,13 +2479,14 @@ pub fn diff_prefixes_with_store_opts(
             None
         };
 
-        diff_connections(
+        diff_connections_scoped(
             base_db.as_ref().map(|d| d.conn()),
             branch_db.as_ref().map(|d| d.conn()),
             include_tables,
             include_rows,
             max_rows_per_table,
-            dirty_hint.as_ref(),
+            dirty_scope.as_ref().map(|s| &s.dirty_tables),
+            dirty_scope.as_ref().map(|s| &s.row_scopes),
         )?
     } else {
         LogicalDiffResult {
@@ -2949,8 +2955,7 @@ pub fn merge_branch_with_store_opts(
         let p_tgt = collect_ltx_modified_pages_range(&store, &target_ps, base_txid, target_head_txid);
         let p_br = collect_ltx_modified_pages_range(&store, &branch_ps, base_txid, branch_head_txid);
         if let (Some(t_pages), Some(br_pages)) = (p_tgt, p_br) {
-            let mut dirty = BTreeSet::new();
-            let ok_br = compute_dirty_tables_from_modified_pages(
+            let ok_br = compute_dirty_scope_from_modified_pages(
                 base_db.conn(),
                 branch_db.conn(),
                 &br_pages,
@@ -2958,19 +2963,19 @@ pub fn merge_branch_with_store_opts(
                 |pg| branch_db.read_page_raw(pg).ok(),
             );
             let ok_tgt = match &target_ro_db {
-                Some(tdb) => compute_dirty_tables_from_modified_pages(
+                Some(tdb) => compute_dirty_scope_from_modified_pages(
                     base_db.conn(),
                     tdb.conn(),
                     &t_pages,
                     |pg| base_db.read_page_raw(pg).ok(),
                     |pg| tdb.read_page_raw(pg).ok(),
                 ),
-                None => Some(BTreeSet::new()),
+                None => Some(DirtyScopeHint::default()),
             };
-            if let (Some(d1), Some(d2)) = (ok_br, ok_tgt) {
-                dirty.extend(d1);
-                dirty.extend(d2);
-                plan_opts.dirty_tables_hint = Some(dirty);
+            if let (Some(s1), Some(s2)) = (ok_br, ok_tgt) {
+                let merged = merge_dirty_scopes(s1, s2);
+                plan_opts.dirty_tables_hint = Some(merged.dirty_tables);
+                plan_opts.dirty_row_scopes_hint = Some(merged.row_scopes);
             }
         }
     }
