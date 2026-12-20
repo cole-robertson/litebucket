@@ -158,6 +158,32 @@ pub struct MergeConflict {
     pub resolution: String,
 }
 
+/// Narrowed row-level scan scope for a dirty table computed from SQLite B-tree interior spines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TableRowScope {
+    /// Scan the entire table (e.g. DDL changed, `WITHOUT ROWID`, single-page table, or bulk edit).
+    Full,
+    /// Scan ONLY rows whose `_rowid_` falls inside one of these sorted, merged inclusive
+    /// `(lo, hi)` intervals (derived soundly from modified/split/deleted `0x0D` leaf pages).
+    RowidRanges(Vec<(i64, i64)>),
+}
+
+/// Combined table-level + leaf-page `rowid`-range narrowing hint derived from modified pages.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DirtyScopeHint {
+    pub dirty_tables: BTreeSet<String>,
+    pub row_scopes: BTreeMap<String, TableRowScope>,
+}
+
+/// Telemetry returned by [`diff_sqlite_file_pages_with_stats`] showing `FIEMAP` zero-read savings.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PageDiffStats {
+    pub fiemap_used: bool,
+    pub bytes_skipped_via_fiemap: u64,
+    pub bytes_read: u64,
+    pub pages_modified: usize,
+}
+
 /// Options controlling logical 3-way merge planning and execution.
 #[derive(Debug, Clone, Default)]
 pub struct LogicalMergeOptions {
@@ -174,6 +200,9 @@ pub struct LogicalMergeOptions {
     /// Optional set of table names known to have been modified on either side (from B-tree page
     /// delta inspection). Tables outside this set are skipped in O(1) without scanning rows.
     pub dirty_tables_hint: Option<BTreeSet<String>>,
+    /// Optional per-table `_rowid_` range narrowing derived from modified B-tree leaf pages so
+    /// sparse edits inside a huge dirty table scan only the modified leaf ranges (`O(delta)`).
+    pub dirty_row_scopes_hint: Option<BTreeMap<String, TableRowScope>>,
 }
 
 /// Result of a backend-agnostic logical diff between two SQLite connections.
@@ -612,11 +641,285 @@ where
     Some(false)
 }
 
+/// Decode a SQLite big-endian Huffman varint (1..=9 bytes) per SQLite file format §2.1.
+fn decode_sqlite_varint(buf: &[u8]) -> Option<(i64, usize)> {
+    let mut val: u64 = 0;
+    for (i, &b) in buf.iter().take(9).enumerate() {
+        if i == 8 {
+            val = (val << 8) | (b as u64);
+            return Some((val as i64, 9));
+        }
+        val = (val << 7) | ((b & 0x7f) as u64);
+        if (b & 0x80) == 0 {
+            return Some((val as i64, i + 1));
+        }
+    }
+    None
+}
+
+/// Merge overlapping or adjacent inclusive `(lo, hi)` rowid intervals into a minimal sorted list.
+pub fn merge_rowid_ranges(mut ranges: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+    if ranges.len() <= 1 {
+        return ranges;
+    }
+    ranges.sort_unstable();
+    let mut out: Vec<(i64, i64)> = Vec::with_capacity(ranges.len());
+    for (lo, hi) in ranges {
+        if let Some(last) = out.last_mut()
+            && lo <= last.1.saturating_add(1)
+        {
+            if hi > last.1 {
+                last.1 = hi;
+            }
+            continue;
+        }
+        out.push((lo, hi));
+    }
+    out
+}
+
+/// Walk ONLY `0x05` interior pages of a rowid table B-tree and map every child `0x0D` leaf page
+/// number to its exact inclusive `(lo, hi)` rowid key interval.
+///
+/// Returns:
+/// - `Ok(Some(map))` when the table is a multi-page rowid B-tree (`0x05` root).
+/// - `Ok(None)` when the table is a single-page leaf (`0x0D`) or a `WITHOUT ROWID` (`0x02`/`0x0A`)
+///   table (caller handles those cleanly via `TableRowScope::Full` / `table_btree_intersects_modified`).
+/// - `Err(())` on unexpected/corrupt B-tree layout (caller falls back to full scan).
+type LeafRowidMap = BTreeMap<u32, (i64, i64)>;
+
+fn collect_rowid_btree_leaves<F>(
+    rootpage: u32,
+    read_page: &F,
+) -> Result<Option<LeafRowidMap>, ()>
+where
+    F: Fn(u32) -> Option<Vec<u8>>,
+{
+    let root = read_page(rootpage).ok_or(())?;
+    let root_hdr = if rootpage == 1 { 100usize } else { 0usize };
+    if root.len() < root_hdr + 8 {
+        return Err(());
+    }
+    match root[root_hdr] {
+        0x0D | 0x02 | 0x0A => return Ok(None),
+        0x05 => {}
+        _ => return Err(()),
+    }
+
+    let mut leaves: BTreeMap<u32, (i64, i64)> = BTreeMap::new();
+    let mut stack: Vec<(u32, i64, i64, Option<Vec<u8>>)> =
+        vec![(rootpage, i64::MIN, i64::MAX, Some(root))];
+    let mut visited = BTreeSet::new();
+
+    while let Some((pgno, lo, hi, preloaded)) = stack.pop() {
+        if !visited.insert(pgno) {
+            return Err(());
+        }
+        let page = match preloaded {
+            Some(p) => p,
+            None => read_page(pgno).ok_or(())?,
+        };
+        let hdr_off = if pgno == 1 { 100usize } else { 0usize };
+        if page.len() < hdr_off + 8 {
+            return Err(());
+        }
+        match page[hdr_off] {
+            0x0D => {
+                leaves.insert(pgno, (lo, hi));
+            }
+            0x05 => {
+                if page.len() < hdr_off + 12 {
+                    return Err(());
+                }
+                let cell_count =
+                    u16::from_be_bytes([page[hdr_off + 3], page[hdr_off + 4]]) as usize;
+                let right_child = u32::from_be_bytes([
+                    page[hdr_off + 8],
+                    page[hdr_off + 9],
+                    page[hdr_off + 10],
+                    page[hdr_off + 11],
+                ]);
+                let ptr_base = hdr_off + 12;
+                if ptr_base + cell_count * 2 > page.len() {
+                    return Err(());
+                }
+                let mut cur_lo = lo;
+                for i in 0..cell_count {
+                    let cell_off = u16::from_be_bytes([
+                        page[ptr_base + i * 2],
+                        page[ptr_base + i * 2 + 1],
+                    ]) as usize;
+                    if cell_off + 5 > page.len() {
+                        return Err(());
+                    }
+                    let left_child = u32::from_be_bytes([
+                        page[cell_off],
+                        page[cell_off + 1],
+                        page[cell_off + 2],
+                        page[cell_off + 3],
+                    ]);
+                    let (key, _) = decode_sqlite_varint(&page[cell_off + 4..]).ok_or(())?;
+                    if left_child > 0 {
+                        let child_hi = key.min(hi);
+                        stack.push((left_child, cur_lo, child_hi, None));
+                    }
+                    cur_lo = key.saturating_add(1).max(lo);
+                }
+                if right_child > 0 {
+                    stack.push((right_child, cur_lo, hi, None));
+                }
+            }
+            _ => return Err(()),
+        }
+    }
+    Ok(Some(leaves))
+}
+
+/// Sound B-tree interior-spine + **leaf-page `rowid` range narrowing** analyzer.
+///
+/// For every user table:
+/// - Skips completely untouched tables in O(1).
+/// - For multi-page rowid tables where only a sparse subset of `0x0D` leaf pages changed (or
+///   split/merged/deleted between `base` and `other`), computes the exact merged inclusive
+///   `[lo, hi]` `_rowid_` intervals covering EVERY modified, split, or deleted leaf page!
+/// - Falls back safely to [`TableRowScope::Full`] for DDL changes, `WITHOUT ROWID` tables,
+///   single-page tables, or bulk edits (>33% of leaves or >64 disjoint intervals).
+pub fn compute_dirty_scope_from_modified_pages<F1, F2>(
+    base_conn: &Connection,
+    other_conn: &Connection,
+    modified_pages: &BTreeSet<u32>,
+    read_base_page: F1,
+    read_other_page: F2,
+) -> Option<DirtyScopeHint>
+where
+    F1: Fn(u32) -> Option<Vec<u8>>,
+    F2: Fn(u32) -> Option<Vec<u8>>,
+{
+    let base_meta = list_user_tables_meta(base_conn).ok()?;
+    let other_meta = list_user_tables_meta(other_conn).ok()?;
+    let mut all_names: BTreeSet<String> = BTreeSet::new();
+    all_names.extend(base_meta.keys().cloned());
+    all_names.extend(other_meta.keys().cloned());
+
+    if modified_pages.is_empty() && base_meta == other_meta {
+        return Some(DirtyScopeHint::default());
+    }
+
+    let mut hint = DirtyScopeHint::default();
+    for name in all_names {
+        match (base_meta.get(&name), other_meta.get(&name)) {
+            (Some((b_ddl, b_rp)), Some((o_ddl, o_rp))) => {
+                if b_ddl != o_ddl || b_rp != o_rp || *b_rp == 0 {
+                    hint.dirty_tables.insert(name.clone());
+                    hint.row_scopes.insert(name, TableRowScope::Full);
+                    continue;
+                }
+                let base_leaves = collect_rowid_btree_leaves(*b_rp, &read_base_page).ok()?;
+                let other_leaves = collect_rowid_btree_leaves(*o_rp, &read_other_page).ok()?;
+                match (base_leaves, other_leaves) {
+                    (Some(b_map), Some(o_map)) => {
+                        let mut ranges: Vec<(i64, i64)> = Vec::new();
+                        let mut dirty_leaf_count = 0usize;
+                        for (&pg, &b_rng) in &b_map {
+                            if modified_pages.contains(&pg) || o_map.get(&pg) != Some(&b_rng) {
+                                ranges.push(b_rng);
+                                dirty_leaf_count += 1;
+                            }
+                        }
+                        for (&pg, &o_rng) in &o_map {
+                            if modified_pages.contains(&pg) || b_map.get(&pg) != Some(&o_rng) {
+                                ranges.push(o_rng);
+                                if !b_map.contains_key(&pg) {
+                                    dirty_leaf_count += 1;
+                                }
+                            }
+                        }
+                        if ranges.is_empty() {
+                            // Zero modified, split, or removed leaf pages -> 100% untouched table!
+                            continue;
+                        }
+                        let merged = merge_rowid_ranges(ranges);
+                        let total_leaves = b_map.len().max(o_map.len()).max(1);
+                        let scope = if merged.len() > 64 || dirty_leaf_count * 3 >= total_leaves {
+                            TableRowScope::Full
+                        } else {
+                            TableRowScope::RowidRanges(merged)
+                        };
+                        hint.dirty_tables.insert(name.clone());
+                        hint.row_scopes.insert(name, scope);
+                    }
+                    _ => {
+                        // Single-page table, root split from single->multi, or WITHOUT ROWID.
+                        let b_hit =
+                            table_btree_intersects_modified(*b_rp, modified_pages, &read_base_page)?;
+                        let o_hit = if b_hit {
+                            true
+                        } else {
+                            table_btree_intersects_modified(
+                                *o_rp,
+                                modified_pages,
+                                &read_other_page,
+                            )?
+                        };
+                        if b_hit || o_hit {
+                            hint.dirty_tables.insert(name.clone());
+                            hint.row_scopes.insert(name, TableRowScope::Full);
+                        }
+                    }
+                }
+            }
+            _ => {
+                hint.dirty_tables.insert(name.clone());
+                hint.row_scopes.insert(name, TableRowScope::Full);
+            }
+        }
+    }
+    Some(hint)
+}
+
+/// Union two [`DirtyScopeHint`]s (used for 3-way merge: `base↔target ∪ base↔branch`).
+pub fn merge_dirty_scopes(mut a: DirtyScopeHint, b: DirtyScopeHint) -> DirtyScopeHint {
+    for tbl in b.dirty_tables {
+        a.dirty_tables.insert(tbl);
+    }
+    for (tbl, b_scope) in b.row_scopes {
+        match (a.row_scopes.remove(&tbl), b_scope) {
+            (None, s) => {
+                a.row_scopes.insert(tbl, s);
+            }
+            (Some(TableRowScope::Full), _) | (_, TableRowScope::Full) => {
+                a.row_scopes.insert(tbl, TableRowScope::Full);
+            }
+            (Some(TableRowScope::RowidRanges(mut r1)), TableRowScope::RowidRanges(r2)) => {
+                r1.extend(r2);
+                let merged = merge_rowid_ranges(r1);
+                if merged.len() > 64 {
+                    a.row_scopes.insert(tbl, TableRowScope::Full);
+                } else {
+                    a.row_scopes.insert(tbl, TableRowScope::RowidRanges(merged));
+                }
+            }
+        }
+    }
+    a
+}
+
 /// Read logical table snapshots from `conn`. If `only_tables` is `Some(set)`, ONLY tables in `set`
 /// are scanned (enabling O(changed tables) diffs and merges!).
 pub(crate) fn read_table_snapshots_from_conn(
     conn: &Connection,
     only_tables: Option<&BTreeSet<String>>,
+) -> Result<BTreeMap<String, TableSnapshot>, VfsError> {
+    read_table_snapshots_from_conn_scoped(conn, only_tables, None)
+}
+
+/// Same as [`read_table_snapshots_from_conn`], additionally supporting B-tree leaf-page `_rowid_`
+/// range narrowing (`row_scopes`) so sparse edits inside huge tables scan ONLY the modified leaf
+/// ranges via `WHERE _rowid_ BETWEEN ?1 AND ?2` (`O(delta rows)` instead of full-table scan!).
+pub(crate) fn read_table_snapshots_from_conn_scoped(
+    conn: &Connection,
+    only_tables: Option<&BTreeSet<String>>,
+    row_scopes: Option<&BTreeMap<String, TableRowScope>>,
 ) -> Result<BTreeMap<String, TableSnapshot>, VfsError> {
     let meta = list_user_tables_meta(conn)?;
     let mut out = BTreeMap::new();
@@ -656,43 +959,90 @@ pub(crate) fn read_table_snapshots_from_conn(
                 .collect()
         };
 
+        let is_without_rowid = ddl.to_ascii_uppercase().contains("WITHOUT ROWID");
+        let has_literal_rowid_col = columns
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case("_rowid_"));
+        let narrowed_ranges: Option<&[(i64, i64)]> = if !is_without_rowid && !has_literal_rowid_col
+        {
+            match row_scopes.and_then(|m| m.get(&name)) {
+                Some(TableRowScope::RowidRanges(r)) if !r.is_empty() => Some(r.as_slice()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
         let select_cols = columns
             .iter()
             .map(|c| quote_sql_ident(c))
             .collect::<Vec<_>>()
             .join(", ");
-        let query = if uses_rowid {
-            format!("SELECT _rowid_, {select_cols} FROM {qname}")
-        } else {
-            format!("SELECT {select_cols} FROM {qname}")
-        };
-        let mut row_stmt = conn.prepare(&query)?;
         let mut rows = BTreeMap::new();
-        let mut qrows = row_stmt.query([])?;
-        while let Some(r) = qrows.next()? {
-            if uses_rowid {
-                let rowid = SqlVal::from_rusqlite(r.get::<_, rusqlite::types::Value>(0)?);
-                let mut vals = Vec::with_capacity(columns.len());
-                for i in 0..columns.len() {
-                    vals.push(SqlVal::from_rusqlite(
-                        r.get::<_, rusqlite::types::Value>(i + 1)?,
-                    ));
-                }
-                rows.insert(vec![rowid], vals);
+
+        if let Some(ranges) = narrowed_ranges {
+            let query = if uses_rowid {
+                format!("SELECT _rowid_, {select_cols} FROM {qname} WHERE _rowid_ BETWEEN ?1 AND ?2")
             } else {
-                let mut vals = Vec::with_capacity(columns.len());
-                for i in 0..columns.len() {
-                    vals.push(SqlVal::from_rusqlite(
-                        r.get::<_, rusqlite::types::Value>(i)?,
-                    ));
+                format!("SELECT {select_cols} FROM {qname} WHERE _rowid_ BETWEEN ?1 AND ?2")
+            };
+            let mut row_stmt = conn.prepare(&query)?;
+            for &(lo, hi) in ranges {
+                let mut qrows = row_stmt.query(rusqlite::params![lo, hi])?;
+                while let Some(r) = qrows.next()? {
+                    if uses_rowid {
+                        let rowid = SqlVal::from_rusqlite(r.get::<_, rusqlite::types::Value>(0)?);
+                        let mut vals = Vec::with_capacity(columns.len());
+                        for i in 0..columns.len() {
+                            vals.push(SqlVal::from_rusqlite(
+                                r.get::<_, rusqlite::types::Value>(i + 1)?,
+                            ));
+                        }
+                        rows.insert(vec![rowid], vals);
+                    } else {
+                        let mut vals = Vec::with_capacity(columns.len());
+                        for i in 0..columns.len() {
+                            vals.push(SqlVal::from_rusqlite(
+                                r.get::<_, rusqlite::types::Value>(i)?,
+                            ));
+                        }
+                        let pk_vals: Vec<SqlVal> =
+                            pk_col_indices.iter().map(|&idx| vals[idx].clone()).collect();
+                        rows.insert(pk_vals, vals);
+                    }
                 }
-                let pk_vals: Vec<SqlVal> =
-                    pk_col_indices.iter().map(|&idx| vals[idx].clone()).collect();
-                rows.insert(pk_vals, vals);
+            }
+        } else {
+            let query = if uses_rowid {
+                format!("SELECT _rowid_, {select_cols} FROM {qname}")
+            } else {
+                format!("SELECT {select_cols} FROM {qname}")
+            };
+            let mut row_stmt = conn.prepare(&query)?;
+            let mut qrows = row_stmt.query([])?;
+            while let Some(r) = qrows.next()? {
+                if uses_rowid {
+                    let rowid = SqlVal::from_rusqlite(r.get::<_, rusqlite::types::Value>(0)?);
+                    let mut vals = Vec::with_capacity(columns.len());
+                    for i in 0..columns.len() {
+                        vals.push(SqlVal::from_rusqlite(
+                            r.get::<_, rusqlite::types::Value>(i + 1)?,
+                        ));
+                    }
+                    rows.insert(vec![rowid], vals);
+                } else {
+                    let mut vals = Vec::with_capacity(columns.len());
+                    for i in 0..columns.len() {
+                        vals.push(SqlVal::from_rusqlite(
+                            r.get::<_, rusqlite::types::Value>(i)?,
+                        ));
+                    }
+                    let pk_vals: Vec<SqlVal> =
+                        pk_col_indices.iter().map(|&idx| vals[idx].clone()).collect();
+                    rows.insert(pk_vals, vals);
+                }
             }
         }
-        drop(qrows);
-        drop(row_stmt);
 
         out.insert(
             name,
@@ -827,6 +1177,28 @@ pub fn diff_connections(
     max_rows_per_table: usize,
     dirty_tables_hint: Option<&BTreeSet<String>>,
 ) -> Result<LogicalDiffResult, VfsError> {
+    diff_connections_scoped(
+        base_conn,
+        branch_conn,
+        include_tables,
+        include_rows,
+        max_rows_per_table,
+        dirty_tables_hint,
+        None,
+    )
+}
+
+/// Same as [`diff_connections`], also accepting B-tree leaf-page `_rowid_` narrowing scopes
+/// (`dirty_row_scopes_hint`) so sparse diffs on huge tables run in `O(delta rows)`!
+pub fn diff_connections_scoped(
+    base_conn: Option<&Connection>,
+    branch_conn: Option<&Connection>,
+    include_tables: bool,
+    include_rows: bool,
+    max_rows_per_table: usize,
+    dirty_tables_hint: Option<&BTreeSet<String>>,
+    dirty_row_scopes_hint: Option<&BTreeMap<String, TableRowScope>>,
+) -> Result<LogicalDiffResult, VfsError> {
     if !include_tables && !include_rows {
         return Ok(LogicalDiffResult {
             total_tables_compared: 0,
@@ -860,11 +1232,15 @@ pub fn diff_connections(
     if include_rows {
         let cap = max_rows_per_table.max(1);
         let base_snaps = match base_conn {
-            Some(c) => read_table_snapshots_from_conn(c, dirty_tables_hint)?,
+            Some(c) => {
+                read_table_snapshots_from_conn_scoped(c, dirty_tables_hint, dirty_row_scopes_hint)?
+            }
             None => BTreeMap::new(),
         };
         let branch_snaps = match branch_conn {
-            Some(c) => read_table_snapshots_from_conn(c, dirty_tables_hint)?,
+            Some(c) => {
+                read_table_snapshots_from_conn_scoped(c, dirty_tables_hint, dirty_row_scopes_hint)?
+            }
             None => BTreeMap::new(),
         };
         let mut scan_names: BTreeSet<String> = BTreeSet::new();
@@ -879,6 +1255,10 @@ pub fn diff_connections(
             if let Some(rd) = rdiff {
                 row_diffs.push(rd);
             }
+            let is_narrowed = matches!(
+                dirty_row_scopes_hint.and_then(|m| m.get(&name)),
+                Some(TableRowScope::RowidRanges(_))
+            );
             match (b_opt, br_opt) {
                 (None, Some(br)) => {
                     let br_rows = br.rows.len() as i64;
@@ -903,8 +1283,28 @@ pub fn diff_connections(
                     });
                 }
                 (Some(b), Some(br)) => {
-                    let b_rows = b.rows.len() as i64;
-                    let br_rows = br.rows.len() as i64;
+                    let (b_rows, br_rows) = if is_narrowed {
+                        let q = quote_sql_ident(&name);
+                        let bc = base_conn
+                            .and_then(|c| {
+                                c.query_row(&format!("SELECT COUNT(*) FROM {q}"), [], |r| {
+                                    r.get::<_, i64>(0)
+                                })
+                                .ok()
+                            })
+                            .unwrap_or(b.rows.len() as i64);
+                        let brc = branch_conn
+                            .and_then(|c| {
+                                c.query_row(&format!("SELECT COUNT(*) FROM {q}"), [], |r| {
+                                    r.get::<_, i64>(0)
+                                })
+                                .ok()
+                            })
+                            .unwrap_or(br.rows.len() as i64);
+                        (bc, brc)
+                    } else {
+                        (b.rows.len() as i64, br.rows.len() as i64)
+                    };
                     let schema_changed = b.ddl != br.ddl;
                     let row_delta = br_rows - b_rows;
                     if schema_changed || row_delta != 0 || has_row_changes {
@@ -1077,11 +1477,21 @@ pub fn plan_three_way_merge(
         0
     };
 
-    let base_snaps = read_table_snapshots_from_conn(base_conn, opts.dirty_tables_hint.as_ref())?;
-    let target_snaps =
-        read_table_snapshots_from_conn(target_conn, opts.dirty_tables_hint.as_ref())?;
-    let branch_snaps =
-        read_table_snapshots_from_conn(branch_conn, opts.dirty_tables_hint.as_ref())?;
+    let base_snaps = read_table_snapshots_from_conn_scoped(
+        base_conn,
+        opts.dirty_tables_hint.as_ref(),
+        opts.dirty_row_scopes_hint.as_ref(),
+    )?;
+    let target_snaps = read_table_snapshots_from_conn_scoped(
+        target_conn,
+        opts.dirty_tables_hint.as_ref(),
+        opts.dirty_row_scopes_hint.as_ref(),
+    )?;
+    let branch_snaps = read_table_snapshots_from_conn_scoped(
+        branch_conn,
+        opts.dirty_tables_hint.as_ref(),
+        opts.dirty_row_scopes_hint.as_ref(),
+    )?;
 
     let mut scan_tables: BTreeSet<String> = BTreeSet::new();
     scan_tables.extend(base_snaps.keys().cloned());
@@ -1859,11 +2269,24 @@ pub fn apply_merge_plan_atomic(
 
 /// Compare two raw SQLite database files page-by-page (in 4 KB / `page_size` pages) to find the
 /// exact set of 1-based page numbers that differ between `path_a` and `path_b`.
+///
+/// On Linux filesystems supporting `FS_IOC_FIEMAP` (Btrfs/XFS reflinked snapshots), shared physical
+/// extents are skipped with **zero disk I/O** (`O(changed extents)` instead of scanning both full
+/// files!). Falls back automatically to 1 MiB page-aligned SIMD chunk comparison on other filesystems.
 pub fn diff_sqlite_file_pages(
     path_a: &std::path::Path,
     path_b: &std::path::Path,
 ) -> Option<BTreeSet<u32>> {
-    use std::io::Read as _;
+    diff_sqlite_file_pages_with_stats(path_a, path_b).map(|(pages, _)| pages)
+}
+
+/// Same as [`diff_sqlite_file_pages`], returning [`PageDiffStats`] (`fiemap_used`,
+/// `bytes_skipped_via_fiemap`, `bytes_read`, `pages_modified`).
+pub fn diff_sqlite_file_pages_with_stats(
+    path_a: &std::path::Path,
+    path_b: &std::path::Path,
+) -> Option<(BTreeSet<u32>, PageDiffStats)> {
+    use std::io::{Read as _, Seek as _};
     let mut fa = std::fs::File::open(path_a).ok()?;
     let mut fb = std::fs::File::open(path_b).ok()?;
     let mut hdr_a = [0u8; 100];
@@ -1876,11 +2299,25 @@ pub fn diff_sqlite_file_pages(
     if ps_a != ps_b {
         return None;
     }
-    use std::io::Seek as _;
+
+    let len_a = fa.metadata().ok()?.len();
+    let len_b = fb.metadata().ok()?.len();
+
+    // Fast path on Linux Btrfs/XFS reflinks: query physical extents via FS_IOC_FIEMAP and skip
+    // every page range backed by identical physical disk extents without reading a single byte!
+    #[cfg(target_os = "linux")]
+    if let (Some(ext_a), Some(ext_b)) = (read_fiemap_extents(&fa), read_fiemap_extents(&fb))
+        && let Some(res) =
+            diff_files_using_fiemap(&mut fa, &mut fb, len_a, len_b, ps_a, &ext_a, &ext_b)
+    {
+        return Some(res);
+    }
+
     fa.seek(std::io::SeekFrom::Start(0)).ok()?;
     fb.seek(std::io::SeekFrom::Start(0)).ok()?;
 
     let mut modified = BTreeSet::new();
+    let mut bytes_read: u64 = 0;
     // Compare in 1 MiB page-aligned chunks so identical regions skip 256 pages per SIMD memcmp!
     let pages_per_chunk = (1024 * 1024 / ps_a).max(1);
     let chunk_bytes = pages_per_chunk * ps_a;
@@ -1890,6 +2327,7 @@ pub fn diff_sqlite_file_pages(
     loop {
         let ra = read_full_or_eof(&mut fa, &mut buf_a).ok()?;
         let rb = read_full_or_eof(&mut fb, &mut buf_b).ok()?;
+        bytes_read = bytes_read.saturating_add((ra + rb) as u64);
         if ra == 0 && rb == 0 {
             break;
         }
@@ -1912,7 +2350,239 @@ pub fn diff_sqlite_file_pages(
         }
         base_pgno = base_pgno.saturating_add(chunk_pages as u32);
     }
-    Some(modified)
+    let stats = PageDiffStats {
+        fiemap_used: false,
+        bytes_skipped_via_fiemap: 0,
+        bytes_read,
+        pages_modified: modified.len(),
+    };
+    Some((modified, stats))
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy)]
+struct SafePhysicalExtent {
+    logical: u64,
+    physical: u64,
+    length: u64,
+}
+
+#[cfg(target_os = "linux")]
+fn read_fiemap_extents(file: &std::fs::File) -> Option<Vec<SafePhysicalExtent>> {
+    use std::os::unix::io::AsRawFd;
+
+    // Exact Linux UAPI <linux/fiemap.h> layout (verified on x86_64 & aarch64).
+    const FS_IOC_FIEMAP: libc::c_ulong = 0xC020_660B;
+    const FIEMAP_FLAG_SYNC: u32 = 0x0000_0001;
+    const FIEMAP_EXTENT_LAST: u32 = 0x0000_0001;
+    const FIEMAP_EXTENT_UNKNOWN: u32 = 0x0000_0002;
+    const FIEMAP_EXTENT_DELALLOC: u32 = 0x0000_0004;
+    const FIEMAP_EXTENT_ENCODED: u32 = 0x0000_0008;
+    const FIEMAP_EXTENT_DATA_INLINE: u32 = 0x0000_0200;
+    const FIEMAP_EXTENT_UNWRITTEN: u32 = 0x0000_0800;
+    const UNSAFE_FLAGS: u32 = FIEMAP_EXTENT_UNKNOWN
+        | FIEMAP_EXTENT_DELALLOC
+        | FIEMAP_EXTENT_ENCODED
+        | FIEMAP_EXTENT_DATA_INLINE
+        | FIEMAP_EXTENT_UNWRITTEN;
+    const BATCH: usize = 128;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FiemapExtentRaw {
+        fe_logical: u64,
+        fe_physical: u64,
+        fe_length: u64,
+        fe_reserved64: [u64; 2],
+        fe_flags: u32,
+        fe_reserved: [u32; 3],
+    }
+
+    #[repr(C)]
+    struct FiemapReq {
+        fm_start: u64,
+        fm_length: u64,
+        fm_flags: u32,
+        fm_mapped_extents: u32,
+        fm_extent_count: u32,
+        fm_reserved: u32,
+        fm_extents: [FiemapExtentRaw; BATCH],
+    }
+
+    let mut out = Vec::new();
+    let mut start: u64 = 0;
+    let fd = file.as_raw_fd();
+    for _ in 0..4096 {
+        let mut req = FiemapReq {
+            fm_start: start,
+            fm_length: u64::MAX - start,
+            fm_flags: FIEMAP_FLAG_SYNC,
+            fm_mapped_extents: 0,
+            fm_extent_count: BATCH as u32,
+            fm_reserved: 0,
+            fm_extents: [FiemapExtentRaw::default(); BATCH],
+        };
+        // SAFETY: Valid file descriptor and properly aligned Linux UAPI `struct fiemap` buffer.
+        let rc = unsafe { libc::ioctl(fd, FS_IOC_FIEMAP as _, &mut req as *mut FiemapReq) };
+        if rc != 0 {
+            return None;
+        }
+        let mapped = (req.fm_mapped_extents as usize).min(BATCH);
+        if mapped == 0 {
+            break;
+        }
+        let mut saw_last = false;
+        let mut next_start = start;
+        for ext in &req.fm_extents[..mapped] {
+            if (ext.fe_flags & FIEMAP_EXTENT_LAST) != 0 {
+                saw_last = true;
+            }
+            if ext.fe_physical != 0 && ext.fe_length > 0 && (ext.fe_flags & UNSAFE_FLAGS) == 0 {
+                out.push(SafePhysicalExtent {
+                    logical: ext.fe_logical,
+                    physical: ext.fe_physical,
+                    length: ext.fe_length,
+                });
+            }
+            next_start = ext.fe_logical.saturating_add(ext.fe_length);
+        }
+        if saw_last || next_start <= start {
+            break;
+        }
+        start = next_start;
+    }
+    Some(out)
+}
+
+#[cfg(target_os = "linux")]
+fn diff_files_using_fiemap(
+    fa: &mut std::fs::File,
+    fb: &mut std::fs::File,
+    len_a: u64,
+    len_b: u64,
+    ps: usize,
+    ext_a: &[SafePhysicalExtent],
+    ext_b: &[SafePhysicalExtent],
+) -> Option<(BTreeSet<u32>, PageDiffStats)> {
+    use std::io::Seek as _;
+    let ps_u64 = ps as u64;
+    let max_len = len_a.max(len_b);
+    let min_len = len_a.min(len_b);
+    let mut modified = BTreeSet::new();
+    let mut bytes_skipped: u64 = 0;
+    let mut bytes_read: u64 = 0;
+    let mut ia = 0usize;
+    let mut ib = 0usize;
+
+    let pages_per_chunk = (1024 * 1024 / ps).max(1);
+    let max_chunk_bytes = (pages_per_chunk * ps) as u64;
+    let mut buf_a = vec![0u8; max_chunk_bytes as usize];
+    let mut buf_b = vec![0u8; max_chunk_bytes as usize];
+
+    let mut pos: u64 = 0;
+    while pos < max_len {
+        while ia < ext_a.len() && ext_a[ia].logical + ext_a[ia].length <= pos {
+            ia += 1;
+        }
+        while ib < ext_b.len() && ext_b[ib].logical + ext_b[ib].length <= pos {
+            ib += 1;
+        }
+
+        // Check if `pos` sits inside an identical shared physical extent in BOTH files!
+        if pos < min_len
+            && ia < ext_a.len()
+            && ib < ext_b.len()
+            && ext_a[ia].logical <= pos
+            && ext_b[ib].logical <= pos
+        {
+            let ea = ext_a[ia];
+            let eb = ext_b[ib];
+            let phys_a = ea.physical.checked_add(pos - ea.logical)?;
+            let phys_b = eb.physical.checked_add(pos - eb.logical)?;
+            if phys_a == phys_b {
+                let end_shared = (ea.logical + ea.length)
+                    .min(eb.logical + eb.length)
+                    .min(min_len);
+                let aligned_skip = ((end_shared - pos) / ps_u64) * ps_u64;
+                if aligned_skip >= ps_u64 {
+                    bytes_skipped = bytes_skipped.saturating_add(aligned_skip);
+                    pos = pos.saturating_add(aligned_skip);
+                    continue;
+                }
+            }
+        }
+
+        // Compute the next page-aligned offset where a shared extent might start, capped at 1 MiB.
+        let mut next_stop = (pos + max_chunk_bytes).min(max_len);
+        if ia < ext_a.len() {
+            let ea_end = if ext_a[ia].logical > pos {
+                ext_a[ia].logical
+            } else {
+                ext_a[ia].logical + ext_a[ia].length
+            };
+            if ea_end > pos {
+                next_stop = next_stop.min(ea_end);
+            }
+        }
+        if ib < ext_b.len() {
+            let eb_end = if ext_b[ib].logical > pos {
+                ext_b[ib].logical
+            } else {
+                ext_b[ib].logical + ext_b[ib].length
+            };
+            if eb_end > pos {
+                next_stop = next_stop.min(eb_end);
+            }
+        }
+        // Round span UP to whole page_size (clamped to max_len - pos and max_chunk_bytes).
+        let raw_span = next_stop.saturating_sub(pos).max(ps_u64);
+        let span = raw_span
+            .div_ceil(ps_u64)
+            .saturating_mul(ps_u64)
+            .min(max_chunk_bytes)
+            .min(max_len - pos) as usize;
+
+        let ra = if pos < len_a {
+            fa.seek(std::io::SeekFrom::Start(pos)).ok()?;
+            read_full_or_eof(fa, &mut buf_a[..span]).ok()?
+        } else {
+            0
+        };
+        let rb = if pos < len_b {
+            fb.seek(std::io::SeekFrom::Start(pos)).ok()?;
+            read_full_or_eof(fb, &mut buf_b[..span]).ok()?
+        } else {
+            0
+        };
+        bytes_read = bytes_read.saturating_add((ra + rb) as u64);
+
+        if ra != rb || buf_a[..ra] != buf_b[..rb] {
+            let max_r = ra.max(rb);
+            let chunk_pages = max_r.div_ceil(ps);
+            let base_pgno = (pos / ps_u64) as u32 + 1;
+            for p in 0..chunk_pages {
+                let s = p * ps;
+                let ea = (s + ps).min(ra);
+                let eb = (s + ps).min(rb);
+                let sa = if s < ra { &buf_a[s..ea] } else { &[] };
+                let sb = if s < rb { &buf_b[s..eb] } else { &[] };
+                if sa != sb {
+                    modified.insert(base_pgno + p as u32);
+                }
+            }
+        }
+        pos = pos.saturating_add(span as u64);
+    }
+
+    Some((
+        modified.clone(),
+        PageDiffStats {
+            fiemap_used: true,
+            bytes_skipped_via_fiemap: bytes_skipped,
+            bytes_read,
+            pages_modified: modified.len(),
+        },
+    ))
 }
 
 pub(crate) fn read_sqlite_file_page(path: &std::path::Path, pgno: u32) -> Option<Vec<u8>> {

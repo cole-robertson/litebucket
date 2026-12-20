@@ -331,8 +331,65 @@ fn main() {
     let _digest = litebucket_vfs::stream_sha256_file(&db_path).unwrap();
     let stream_sha256_ms = t_sha.elapsed().as_secs_f64() * 1000.0;
 
+    // 3. 100,000-row SINGLE-TABLE sparse update benchmark:
+    //    Proves FIEMAP zero-read extent diffing + B-tree leaf-page rowid range narrowing!
+    let sparse_db = tmp_dir.join("sparse_100k.sqlite3");
+    {
+        let c = Connection::open(&sparse_db).unwrap();
+        c.execute_batch(
+            "PRAGMA page_size = 4096; PRAGMA journal_mode = WAL;
+             CREATE TABLE events (id INTEGER PRIMARY KEY, status TEXT, payload TEXT);",
+        )
+        .unwrap();
+        let payload = "E".repeat(160);
+        c.execute_batch("BEGIN;").unwrap();
+        let mut stmt = c
+            .prepare("INSERT INTO events VALUES (?1, 'queued', ?2)")
+            .unwrap();
+        for i in 1..=100_000i64 {
+            stmt.execute((i, &payload)).unwrap();
+        }
+        drop(stmt);
+        c.execute_batch("COMMIT; PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+    }
+    let sparse_bytes = std::fs::metadata(&sparse_db).unwrap().len();
+    let (sparse_repo, _) = LocalBranchRepo::init(&sparse_db).unwrap();
+    let sparse_br = sparse_repo
+        .branch("main", "sparse-edit", None, Some(3600), false)
+        .unwrap();
+    {
+        let c = Connection::open(&sparse_br.path).unwrap();
+        c.execute(
+            "UPDATE events SET status = 'processed' WHERE id = 50000",
+            [],
+        )
+        .unwrap();
+        c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+    }
+    let (_, fiemap_stats) = litebucket_vfs::diff_sqlite_file_pages_with_stats(
+        &sparse_db,
+        std::path::Path::new(&sparse_br.path),
+    )
+    .unwrap();
+
+    let t_sparse_opt = Instant::now();
+    let sparse_opt = sparse_repo
+        .diff("main", "sparse-edit", true, true, 50)
+        .unwrap();
+    let sparse_opt_ms = t_sparse_opt.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(sparse_opt.row_diffs.len(), 1);
+    assert_eq!(sparse_opt.row_diffs[0].modified, 1);
+
+    let t_sparse_full = Instant::now();
+    let c_sm = Connection::open(&sparse_db).unwrap();
+    let c_sb = Connection::open(&sparse_br.path).unwrap();
+    let sparse_full = diff_connections(Some(&c_sm), Some(&c_sb), true, true, 50, None).unwrap();
+    let sparse_full_ms = t_sparse_full.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(sparse_full.row_diffs[0].modified, 1);
+
     let report = serde_json::json!({
-        "benchmark_labels_note": "Separates local filesystem execution (reflink or backup fallback) from in-memory Cloud VFS engine overhead. Real S3/R2 latency adds network RTT (~15-60 ms per manifest/pin PUT).",
+        "benchmark_labels_note": "Separates local filesystem execution (reflink + FIEMAP or backup fallback) from in-memory Cloud VFS engine overhead. Real S3/R2 latency adds network RTT (~15-60 ms per manifest/pin PUT).",
         "local_native": {
             "storage_mode": format!("local_disk_{fork_strategy}"),
             "db_bytes": db_bytes,
@@ -354,6 +411,18 @@ fn main() {
             "merge_column_level_ms": (merge_ms * 100.0).round() / 100.0,
             "merge_tables_skipped": merge_rep.tables_skipped,
             "merge_columns_merged": merge_rep.columns_merged,
+        },
+        "sparse_100k_single_table": {
+            "db_mb": (sparse_bytes as f64 / (1024.0 * 1024.0) * 100.0).round() / 100.0,
+            "rows_in_single_table": 100_000,
+            "rows_modified": 1,
+            "fiemap_used": fiemap_stats.fiemap_used,
+            "fiemap_bytes_skipped": fiemap_stats.bytes_skipped_via_fiemap,
+            "fiemap_bytes_read": fiemap_stats.bytes_read,
+            "fiemap_pages_modified": fiemap_stats.pages_modified,
+            "diff_fiemap_rowid_narrowed_ms": (sparse_opt_ms * 100.0).round() / 100.0,
+            "diff_full_table_scan_ms": (sparse_full_ms * 100.0).round() / 100.0,
+            "speedup_x": ((sparse_full_ms / sparse_opt_ms.max(0.001)) * 100.0).round() / 100.0,
         },
         "cloud_vfs_in_memory_engine_overhead": {
             "note": "In-memory object store (engine CPU/manifest overhead only — excludes S3/R2 network RTT)",

@@ -278,6 +278,7 @@ fn parse_merge_options(
         conflict_overrides,
         validate_sql,
         dirty_tables_hint: None,
+        dirty_row_scopes_hint: None,
     })
 }
 

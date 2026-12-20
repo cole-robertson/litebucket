@@ -28,13 +28,15 @@ pub use local_branch::{
     set_fail_durable_sync_for_test, stream_sha256_file, validate_local_branch_name,
 };
 pub use logical::{
-    ChangesetRowUpdate, ChangesetTableOps, LogicalChangeset, LogicalDiffResult,
+    ChangesetRowUpdate, ChangesetTableOps, DirtyScopeHint, LogicalChangeset, LogicalDiffResult,
     LogicalMergeOptions, LogicalMergePlan, MergeConflict, MergeConflictPolicy, MergeGranularity,
-    RowChange, SqliteSandboxMode, TableDiffEntry, TableRowDiff, apply_merge_plan_atomic,
-    apply_merge_plan_body_and_validate, build_logical_changeset,
-    compute_dirty_tables_from_modified_pages, diff_connections, diff_sqlite_file_pages,
-    install_query_budget, install_sqlite_authorizer, invert_logical_changeset,
-    list_user_tables_meta, make_conflict_key, plan_changeset_against_target, plan_three_way_merge,
+    PageDiffStats, RowChange, SqliteSandboxMode, TableDiffEntry, TableRowDiff, TableRowScope,
+    apply_merge_plan_atomic, apply_merge_plan_body_and_validate, build_logical_changeset,
+    compute_dirty_scope_from_modified_pages, compute_dirty_tables_from_modified_pages,
+    diff_connections, diff_connections_scoped, diff_sqlite_file_pages,
+    diff_sqlite_file_pages_with_stats, install_query_budget, install_sqlite_authorizer,
+    invert_logical_changeset, list_user_tables_meta, make_conflict_key, merge_dirty_scopes,
+    merge_rowid_ranges, plan_changeset_against_target, plan_three_way_merge,
     read_sqlite_file_header_stamp, read_table_summary_from_conn, verify_foreign_keys_in_tx,
 };
 pub use ops::{
