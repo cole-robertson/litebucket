@@ -23,9 +23,10 @@ use std::time::Duration;
 use litebucket_vfs::rusqlite::Connection;
 use litebucket_vfs::{
     LocalBranchRepo, LogicalMergeOptions, MergeConflictPolicy, MergeGranularity,
-    RecoverSelectiveRequest, SqliteSandboxMode, install_query_budget, install_sqlite_authorizer,
-    list_user_tables_meta,
+    RecoverSelectiveRequest, SqliteSandboxMode, SqliteTableAccessPolicy, install_query_budget,
+    install_sqlite_authorizer_with_policy, list_user_tables_meta,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// Least-privilege capability profile enforced server-side on every MCP tool & resource call.
@@ -60,6 +61,32 @@ impl McpProfile {
     }
 }
 
+/// Fine-grained server-side authorization policy enforced independently of tool descriptions (P1-05).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct McpPolicyConfig {
+    /// Optional explicit allowlist of MCP tool names (e.g. `["inspect", "query", "verify"]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_operations: Option<BTreeSet<String>>,
+    /// Explicit denylist of MCP tool names (takes precedence over `allowed_operations`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub denied_operations: BTreeSet<String>,
+    /// Optional explicit allowlist of branch names accessible via MCP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_branches: Option<BTreeSet<String>>,
+    /// Explicit denylist of branch names (takes precedence over `allowed_branches`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub denied_branches: BTreeSet<String>,
+    /// Kernel-level SQLite table allow/deny lists enforced inside `sqlite3_set_authorizer`.
+    #[serde(default)]
+    pub table_policy: SqliteTableAccessPolicy,
+    /// When set, `apply_changeset`, `merge`, and `revert` MUST supply a matching `approval_token`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_approval_token_for_apply: Option<String>,
+    /// When set, `restore` MUST supply a matching `approval_token`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_approval_token_for_restore: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct McpServerConfig {
     pub root_dir: PathBuf,
@@ -68,6 +95,7 @@ pub struct McpServerConfig {
     pub allowed_dbs: Option<BTreeSet<String>>,
     pub max_rows: usize,
     pub query_timeout_ms: u64,
+    pub policy: McpPolicyConfig,
 }
 
 impl McpServerConfig {
@@ -79,6 +107,7 @@ impl McpServerConfig {
             allowed_dbs: None,
             max_rows: 200,
             query_timeout_ms: 2_000,
+            policy: McpPolicyConfig::default(),
         }
     }
 }
@@ -269,6 +298,52 @@ impl McpServer {
                 self.cfg.profile.as_str()
             ));
         }
+        if self.cfg.policy.denied_operations.contains(tool) {
+            return Err(format!(
+                "permission denied by policy: operation '{tool}' is explicitly denied"
+            ));
+        }
+        if let Some(ref allow) = self.cfg.policy.allowed_operations
+            && !allow.contains(tool)
+        {
+            return Err(format!(
+                "permission denied by policy: operation '{tool}' is not in allowed_operations"
+            ));
+        }
+        Ok(())
+    }
+
+    fn require_branch_allowed(&self, branch: &str, tool: &str) -> Result<(), String> {
+        if self.cfg.policy.denied_branches.contains(branch) {
+            return Err(format!(
+                "permission denied by policy: branch '{branch}' is denied for '{tool}'"
+            ));
+        }
+        if let Some(ref allow) = self.cfg.policy.allowed_branches
+            && !allow.contains(branch)
+        {
+            return Err(format!(
+                "permission denied by policy: branch '{branch}' is not in allowed_branches for '{tool}'"
+            ));
+        }
+        Ok(())
+    }
+
+    fn require_approval_token(
+        &self,
+        expected: Option<&str>,
+        provided: Option<&str>,
+        tool: &str,
+    ) -> Result<(), String> {
+        let Some(exp) = expected else {
+            return Ok(());
+        };
+        let ok = provided.is_some_and(|p| constant_time_eq(p.as_bytes(), exp.as_bytes()));
+        if !ok {
+            return Err(format!(
+                "permission denied by policy: tool '{tool}' requires valid 'approval_token'"
+            ));
+        }
         Ok(())
     }
 
@@ -352,7 +427,11 @@ impl McpServer {
                 )
                 .map_err(|e| e.to_string())?;
                 let tables = list_user_tables_meta(&conn).map_err(|e| e.to_string())?;
-                let table_names: Vec<String> = tables.keys().cloned().collect();
+                let table_names: Vec<String> = tables
+                    .keys()
+                    .filter(|t| self.cfg.policy.table_policy.permits_table(t))
+                    .cloned()
+                    .collect();
                 let size_bytes = fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
                 let repo_info = if let Ok(repo) = LocalBranchRepo::open(&db_path) {
                     let branches = repo.list_branches().unwrap_or_default();
@@ -388,6 +467,9 @@ impl McpServer {
             "query" => {
                 let sql = req_str("sql")?;
                 let target = opt_str("target").unwrap_or_else(|| "main".into());
+                if !target.starts_with("rev-") {
+                    self.require_branch_allowed(&target, "query")?;
+                }
                 let max_rows = args
                     .get("max_rows")
                     .and_then(|v| v.as_u64())
@@ -395,8 +477,26 @@ impl McpServer {
                     .unwrap_or(self.cfg.max_rows);
                 if let Ok(repo) = LocalBranchRepo::open(&db_path) {
                     let res = repo
-                        .query_readonly(&target, &sql, max_rows, self.cfg.query_timeout_ms)
-                        .map_err(|e| e.to_string())?;
+                        .query_readonly_with_policy(
+                            &target,
+                            &sql,
+                            max_rows,
+                            self.cfg.query_timeout_ms,
+                            &self.cfg.policy.table_policy,
+                        )
+                        .map_err(|e| {
+                            repo.record_audit(
+                                &self.cfg.actor,
+                                self.cfg.profile.as_str(),
+                                "query",
+                                &format!("{resolved_id}:{target}"),
+                                None,
+                                None,
+                                "denied",
+                                Some(&e.to_string()),
+                            );
+                            e.to_string()
+                        })?;
                     repo.record_audit(
                         &self.cfg.actor,
                         self.cfg.profile.as_str(),
@@ -419,8 +519,12 @@ impl McpServer {
                         litebucket_vfs::rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
                     )
                     .map_err(|e| e.to_string())?;
-                    install_sqlite_authorizer(&mut conn, SqliteSandboxMode::ReadOnly)
-                        .map_err(|e| e.to_string())?;
+                    install_sqlite_authorizer_with_policy(
+                        &mut conn,
+                        SqliteSandboxMode::ReadOnly,
+                        &self.cfg.policy.table_policy,
+                    )
+                    .map_err(|e| e.to_string())?;
                     let timed_out = install_query_budget(
                         &mut conn,
                         Duration::from_millis(self.cfg.query_timeout_ms),
@@ -538,14 +642,19 @@ impl McpServer {
                             .into(),
                     );
                 }
+                self.require_branch_allowed(&branch, "execute")?;
                 let sql = req_str("sql")?;
                 let mut conn = repo
                     .open_branch_conn(&branch)
                     .map_err(|e| e.to_string())?;
                 conn.execute_batch("PRAGMA foreign_keys = ON;")
                     .map_err(|e| e.to_string())?;
-                install_sqlite_authorizer(&mut conn, SqliteSandboxMode::IsolatedBranchWrite)
-                    .map_err(|e| e.to_string())?;
+                install_sqlite_authorizer_with_policy(
+                    &mut conn,
+                    SqliteSandboxMode::IsolatedBranchWrite,
+                    &self.cfg.policy.table_policy,
+                )
+                .map_err(|e| e.to_string())?;
                 let timed_out = install_query_budget(
                     &mut conn,
                     Duration::from_millis(self.cfg.query_timeout_ms),
@@ -619,6 +728,23 @@ impl McpServer {
             "apply_changeset" => {
                 let repo = self.open_or_init_repo(&db_path, false)?;
                 let cs_id = req_str("changeset_id")?;
+                if let Err(denied) = self.require_approval_token(
+                    self.cfg.policy.require_approval_token_for_apply.as_deref(),
+                    opt_str("approval_token").as_deref(),
+                    "apply_changeset",
+                ) {
+                    repo.record_audit(
+                        &self.cfg.actor,
+                        self.cfg.profile.as_str(),
+                        "apply_changeset",
+                        &resolved_id,
+                        None,
+                        Some(&cs_id),
+                        "denied",
+                        Some(&denied),
+                    );
+                    return Err(denied);
+                }
                 let opts = parse_merge_opts_from_json(args)?;
                 let rep = repo
                     .apply_changeset(&cs_id, &opts)
@@ -630,6 +756,25 @@ impl McpServer {
                 let repo = self.open_or_init_repo(&db_path, false)?;
                 let branch = req_str("branch")?;
                 let target = opt_str("target").unwrap_or_else(|| "main".into());
+                self.require_branch_allowed(&branch, "merge")?;
+                self.require_branch_allowed(&target, "merge")?;
+                if let Err(denied) = self.require_approval_token(
+                    self.cfg.policy.require_approval_token_for_apply.as_deref(),
+                    opt_str("approval_token").as_deref(),
+                    "merge",
+                ) {
+                    repo.record_audit(
+                        &self.cfg.actor,
+                        self.cfg.profile.as_str(),
+                        "merge",
+                        &format!("{resolved_id}:{target}"),
+                        None,
+                        None,
+                        "denied",
+                        Some(&denied),
+                    );
+                    return Err(denied);
+                }
                 let base_rev = opt_str("base_rev_id");
                 let opts = parse_merge_opts_from_json(args)?;
                 let rep = repo
@@ -696,6 +841,24 @@ impl McpServer {
                 let from_rev_id = req_str("from_rev_id")?;
                 let to_rev_id = req_str("to_rev_id")?;
                 let target = opt_str("target").unwrap_or_else(|| "main".into());
+                self.require_branch_allowed(&target, "revert")?;
+                if let Err(denied) = self.require_approval_token(
+                    self.cfg.policy.require_approval_token_for_apply.as_deref(),
+                    opt_str("approval_token").as_deref(),
+                    "revert",
+                ) {
+                    repo.record_audit(
+                        &self.cfg.actor,
+                        self.cfg.profile.as_str(),
+                        "revert",
+                        &format!("{resolved_id}:{target}"),
+                        Some(&from_rev_id),
+                        None,
+                        "denied",
+                        Some(&denied),
+                    );
+                    return Err(denied);
+                }
                 let opts = parse_merge_opts_from_json(args)?;
                 let rep = repo
                     .revert_revisions(&from_rev_id, &to_rev_id, &target, &opts)
@@ -707,6 +870,24 @@ impl McpServer {
                 let repo = self.open_or_init_repo(&db_path, false)?;
                 let rev_id = req_str("rev_id")?;
                 let target = opt_str("target").unwrap_or_else(|| "main".into());
+                self.require_branch_allowed(&target, "restore")?;
+                if let Err(denied) = self.require_approval_token(
+                    self.cfg.policy.require_approval_token_for_restore.as_deref(),
+                    opt_str("approval_token").as_deref(),
+                    "restore",
+                ) {
+                    repo.record_audit(
+                        &self.cfg.actor,
+                        self.cfg.profile.as_str(),
+                        "restore",
+                        &format!("{resolved_id}:{target}"),
+                        Some(&rev_id),
+                        None,
+                        "denied",
+                        Some(&denied),
+                    );
+                    return Err(denied);
+                }
                 let rev = repo
                     .restore_revision(&rev_id, &target)
                     .map_err(|e| e.to_string())?;
@@ -798,8 +979,11 @@ impl McpServer {
                     )
                     .map_err(|e| (-32000, e.to_string()))?;
                     let meta = list_user_tables_meta(&conn).map_err(|e| (-32000, e.to_string()))?;
-                    let schema: BTreeMap<String, String> =
-                        meta.into_iter().map(|(k, (ddl, _))| (k, ddl)).collect();
+                    let schema: BTreeMap<String, String> = meta
+                        .into_iter()
+                        .filter(|(k, _)| self.cfg.policy.table_policy.permits_table(k))
+                        .map(|(k, (ddl, _))| (k, ddl))
+                        .collect();
                     json!({ "database": parts[0], "tables": schema })
                 }
                 "history" => {
@@ -906,10 +1090,22 @@ impl McpServer {
         }
         if self.cfg.profile >= McpProfile::Admin {
             tools.extend([
-                tool_def("restore", "Explicitly restore target branch to a verified historical revision after taking a pre-restore checkpoint (Admin).", json!({"type":"object","properties":{"database":{"type":"string"},"rev_id":{"type":"string"},"target":{"type":"string"}},"required":["database","rev_id"]})),
+                tool_def("restore", "Explicitly restore target branch to a verified historical revision after taking a pre-restore checkpoint (Admin).", json!({"type":"object","properties":{"database":{"type":"string"},"rev_id":{"type":"string"},"target":{"type":"string"},"approval_token":{"type":"string"}},"required":["database","rev_id"]})),
                 tool_def("delete_branch", "Delete an isolated non-main branch (Admin).", json!({"type":"object","properties":{"database":{"type":"string"},"branch":{"type":"string"}},"required":["database","branch"]})),
             ]);
         }
+        tools.retain(|t| {
+            let Some(name) = t.get("name").and_then(|v| v.as_str()) else {
+                return false;
+            };
+            if self.cfg.policy.denied_operations.contains(name) {
+                return false;
+            }
+            if let Some(ref allow) = self.cfg.policy.allowed_operations {
+                return allow.contains(name);
+            }
+            true
+        });
         tools
     }
 }
@@ -976,6 +1172,17 @@ fn parse_merge_opts_from_json(args: &Value) -> Result<LogicalMergeOptions, Strin
         dirty_tables_hint: None,
         dirty_row_scopes_hint: None,
     })
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 fn val_to_json(v: litebucket_vfs::rusqlite::types::Value) -> Value {

@@ -679,10 +679,11 @@ pub fn merge_rowid_ranges(mut ranges: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
 }
 
 /// Walk ONLY `0x05` interior pages of a rowid table B-tree and map every child `0x0D` leaf page
-/// number to its exact inclusive `(lo, hi)` rowid key interval.
+/// number to its exact inclusive `(lo, hi)` rowid key interval, while also recording every
+/// visited `0x05` interior page number (for P0-02 page-accounting soundness).
 ///
 /// Returns:
-/// - `Ok(Some(map))` when the table is a multi-page rowid B-tree (`0x05` root).
+/// - `Ok(Some((leaves, interiors)))` when the table is a multi-page rowid B-tree (`0x05` root).
 /// - `Ok(None)` when the table is a single-page leaf (`0x0D`) or a `WITHOUT ROWID` (`0x02`/`0x0A`)
 ///   table (caller handles those cleanly via `TableRowScope::Full` / `table_btree_intersects_modified`).
 /// - `Err(())` on unexpected/corrupt B-tree layout (caller falls back to full scan).
@@ -691,7 +692,7 @@ type LeafRowidMap = BTreeMap<u32, (i64, i64)>;
 fn collect_rowid_btree_leaves<F>(
     rootpage: u32,
     read_page: &F,
-) -> Result<Option<LeafRowidMap>, ()>
+) -> Result<Option<(LeafRowidMap, BTreeSet<u32>)>, ()>
 where
     F: Fn(u32) -> Option<Vec<u8>>,
 {
@@ -706,7 +707,8 @@ where
         _ => return Err(()),
     }
 
-    let mut leaves: BTreeMap<u32, (i64, i64)> = BTreeMap::new();
+    let mut leaves: LeafRowidMap = BTreeMap::new();
+    let mut interiors: BTreeSet<u32> = BTreeSet::new();
     let mut stack: Vec<(u32, i64, i64, Option<Vec<u8>>)> =
         vec![(rootpage, i64::MIN, i64::MAX, Some(root))];
     let mut visited = BTreeSet::new();
@@ -728,6 +730,7 @@ where
                 leaves.insert(pgno, (lo, hi));
             }
             0x05 => {
+                interiors.insert(pgno);
                 if page.len() < hdr_off + 12 {
                     return Err(());
                 }
@@ -772,18 +775,299 @@ where
             _ => return Err(()),
         }
     }
-    Ok(Some(leaves))
+    Ok(Some((leaves, interiors)))
 }
 
-/// Sound B-tree interior-spine + **leaf-page `rowid` range narrowing** analyzer.
+#[derive(Debug, Clone, Copy)]
+struct SqliteHeaderLayout {
+    usable_size: usize,
+    first_freelist_trunk: u32,
+    has_ptrmap: bool,
+}
+
+fn parse_sqlite_header_layout(page1: &[u8]) -> Option<SqliteHeaderLayout> {
+    if page1.len() < 100 || &page1[0..16] != b"SQLite format 3\0" {
+        return None;
+    }
+    let raw_ps = u16::from_be_bytes([page1[16], page1[17]]) as usize;
+    let page_size = if raw_ps == 1 { 65_536 } else { raw_ps };
+    let reserved = page1[20] as usize;
+    if page_size < 512 || !page_size.is_power_of_two() || reserved >= page_size {
+        return None;
+    }
+    let usable_size = page_size - reserved;
+    if usable_size < 480 {
+        return None;
+    }
+    let first_freelist_trunk = u32::from_be_bytes([page1[32], page1[33], page1[34], page1[35]]);
+    let largest_root_btree = u32::from_be_bytes([page1[52], page1[53], page1[54], page1[55]]);
+    Some(SqliteHeaderLayout {
+        usable_size,
+        first_freelist_trunk,
+        has_ptrmap: largest_root_btree > 0,
+    })
+}
+
+fn is_ptrmap_page(pgno: u32, layout: SqliteHeaderLayout) -> bool {
+    if !layout.has_ptrmap || pgno < 2 {
+        return false;
+    }
+    let ptrs_per_page = layout.usable_size / 5;
+    if ptrs_per_page == 0 {
+        return false;
+    }
+    let step = ptrs_per_page + 1;
+    ((pgno - 2) as usize).is_multiple_of(step)
+}
+
+fn collect_freelist_pages<F>(
+    first_trunk: u32,
+    read_page: &F,
+    out: &mut BTreeSet<u32>,
+) -> Result<(), ()>
+where
+    F: Fn(u32) -> Option<Vec<u8>>,
+{
+    let mut trunk = first_trunk;
+    let mut visited = BTreeSet::new();
+    while trunk > 0 {
+        if !visited.insert(trunk) {
+            return Err(());
+        }
+        out.insert(trunk);
+        let page = read_page(trunk).ok_or(())?;
+        if page.len() < 8 {
+            return Err(());
+        }
+        let next_trunk = u32::from_be_bytes([page[0], page[1], page[2], page[3]]);
+        let leaf_count = u32::from_be_bytes([page[4], page[5], page[6], page[7]]) as usize;
+        if 8usize
+            .checked_add(leaf_count.checked_mul(4).ok_or(())?)
+            .is_none_or(|end| end > page.len())
+        {
+            return Err(());
+        }
+        for i in 0..leaf_count {
+            let off = 8 + i * 4;
+            let leaf = u32::from_be_bytes([page[off], page[off + 1], page[off + 2], page[off + 3]]);
+            if leaf > 0 {
+                out.insert(leaf);
+            }
+        }
+        trunk = next_trunk;
+    }
+    Ok(())
+}
+
+/// Trace all overflow-page chains referenced by cells on a single B-tree page (`0x0D`, `0x02`, or
+/// `0x0A`) per SQLite file format §2.3.1, inserting every visited overflow page into `out`.
+fn collect_page_overflow_chains<F>(
+    pgno: u32,
+    usable_size: usize,
+    read_page: &F,
+    out: &mut BTreeSet<u32>,
+) -> Result<(), ()>
+where
+    F: Fn(u32) -> Option<Vec<u8>>,
+{
+    let page = read_page(pgno).ok_or(())?;
+    let hdr_off = if pgno == 1 { 100usize } else { 0usize };
+    if page.len() < hdr_off + 8 {
+        return Err(());
+    }
+    let ptype = page[hdr_off];
+    let (hdr_len, is_table_leaf, has_left_child) = match ptype {
+        0x0D => (8usize, true, false),
+        0x0A => (8usize, false, false),
+        0x02 => (12usize, false, true),
+        0x05 => return Ok(()), // Table interior cells have no payload / overflow pages.
+        _ => return Err(()),
+    };
+    if page.len() < hdr_off + hdr_len {
+        return Err(());
+    }
+    let cell_count = u16::from_be_bytes([page[hdr_off + 3], page[hdr_off + 4]]) as usize;
+    let ptr_base = hdr_off + hdr_len;
+    if ptr_base + cell_count * 2 > page.len() {
+        return Err(());
+    }
+
+    let u = usable_size as u64;
+    let x = if is_table_leaf {
+        u.checked_sub(35).ok_or(())?
+    } else {
+        ((u.checked_sub(12).ok_or(())?) * 64 / 255)
+            .checked_sub(23)
+            .ok_or(())?
+    };
+    let m = ((u.checked_sub(12).ok_or(())?) * 32 / 255)
+        .checked_sub(23)
+        .ok_or(())?;
+    let u_minus_4 = u.checked_sub(4).ok_or(())?;
+    if u_minus_4 == 0 {
+        return Err(());
+    }
+
+    let mut visited_ov = BTreeSet::new();
+    for i in 0..cell_count {
+        let cell_off =
+            u16::from_be_bytes([page[ptr_base + i * 2], page[ptr_base + i * 2 + 1]]) as usize;
+        if cell_off >= page.len() {
+            return Err(());
+        }
+        let mut cursor = cell_off;
+        if has_left_child {
+            cursor = cursor.checked_add(4).ok_or(())?;
+            if cursor >= page.len() {
+                return Err(());
+            }
+        }
+        let (p_raw, n1) = decode_sqlite_varint(&page[cursor..]).ok_or(())?;
+        let p = p_raw as u64;
+        cursor = cursor.checked_add(n1).ok_or(())?;
+        if is_table_leaf {
+            let (_, n2) = decode_sqlite_varint(page.get(cursor..).ok_or(())?).ok_or(())?;
+            cursor = cursor.checked_add(n2).ok_or(())?;
+        }
+        if p > x {
+            let k = m + ((p - m) % u_minus_4);
+            let local = if k <= x { k } else { m } as usize;
+            let ov_off = cursor.checked_add(local).ok_or(())?;
+            if ov_off + 4 > page.len() {
+                return Err(());
+            }
+            let mut ov = u32::from_be_bytes([
+                page[ov_off],
+                page[ov_off + 1],
+                page[ov_off + 2],
+                page[ov_off + 3],
+            ]);
+            while ov > 0 {
+                if !visited_ov.insert(ov) {
+                    return Err(());
+                }
+                out.insert(ov);
+                let ov_page = read_page(ov).ok_or(())?;
+                if ov_page.len() < 4 {
+                    return Err(());
+                }
+                ov = u32::from_be_bytes([ov_page[0], ov_page[1], ov_page[2], ov_page[3]]);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Walk all B-tree pages reachable from `rootpage`, adding every visited page to `out` and
+/// tracing overflow chains for any page that intersects `modified_pages` (or for all pages when
+/// `trace_all_overflows` is true).
+fn collect_all_btree_pages_and_dirty_overflows<F>(
+    rootpage: u32,
+    usable_size: usize,
+    modified_pages: &BTreeSet<u32>,
+    trace_all_overflows: bool,
+    read_page: &F,
+    out: &mut BTreeSet<u32>,
+) -> Result<(), ()>
+where
+    F: Fn(u32) -> Option<Vec<u8>>,
+{
+    if rootpage == 0 {
+        return Ok(());
+    }
+    let mut stack = vec![rootpage];
+    let mut visited = BTreeSet::new();
+    while let Some(pgno) = stack.pop() {
+        if !visited.insert(pgno) {
+            return Err(());
+        }
+        out.insert(pgno);
+        let page = read_page(pgno).ok_or(())?;
+        let hdr_off = if pgno == 1 { 100usize } else { 0usize };
+        if page.len() < hdr_off + 8 {
+            return Err(());
+        }
+        let ptype = page[hdr_off];
+        if (trace_all_overflows || modified_pages.contains(&pgno))
+            && matches!(ptype, 0x0D | 0x0A | 0x02)
+        {
+            collect_page_overflow_chains(pgno, usable_size, read_page, out)?;
+        }
+        match ptype {
+            0x0D | 0x0A => {}
+            0x05 | 0x02 => {
+                if page.len() < hdr_off + 12 {
+                    return Err(());
+                }
+                let cell_count =
+                    u16::from_be_bytes([page[hdr_off + 3], page[hdr_off + 4]]) as usize;
+                let right_child = u32::from_be_bytes([
+                    page[hdr_off + 8],
+                    page[hdr_off + 9],
+                    page[hdr_off + 10],
+                    page[hdr_off + 11],
+                ]);
+                if right_child > 0 {
+                    stack.push(right_child);
+                }
+                let ptr_base = hdr_off + 12;
+                if ptr_base + cell_count * 2 > page.len() {
+                    return Err(());
+                }
+                for i in 0..cell_count {
+                    let cell_off = u16::from_be_bytes([
+                        page[ptr_base + i * 2],
+                        page[ptr_base + i * 2 + 1],
+                    ]) as usize;
+                    if cell_off + 4 > page.len() {
+                        return Err(());
+                    }
+                    let left_child = u32::from_be_bytes([
+                        page[cell_off],
+                        page[cell_off + 1],
+                        page[cell_off + 2],
+                        page[cell_off + 3],
+                    ]);
+                    if left_child > 0 {
+                        stack.push(left_child);
+                    }
+                }
+            }
+            _ => return Err(()),
+        }
+    }
+    Ok(())
+}
+
+fn list_index_rootpages(conn: &Connection) -> Result<Vec<u32>, VfsError> {
+    let mut stmt = conn.prepare(
+        "SELECT rootpage FROM sqlite_master WHERE type = 'index' AND rootpage IS NOT NULL AND rootpage > 0",
+    )?;
+    let mut out = Vec::new();
+    let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+    for r in rows {
+        let rp = r?;
+        if rp > 0 {
+            out.push(rp as u32);
+        }
+    }
+    Ok(out)
+}
+
+/// Sound B-tree interior-spine + **leaf-page `rowid` range narrowing** analyzer with **P0-02
+/// strict overflow-page & page-accounting soundness**.
 ///
 /// For every user table:
 /// - Skips completely untouched tables in O(1).
 /// - For multi-page rowid tables where only a sparse subset of `0x0D` leaf pages changed (or
 ///   split/merged/deleted between `base` and `other`), computes the exact merged inclusive
 ///   `[lo, hi]` `_rowid_` intervals covering EVERY modified, split, or deleted leaf page!
-/// - Falls back safely to [`TableRowScope::Full`] for DDL changes, `WITHOUT ROWID` tables,
-///   single-page tables, or bulk edits (>33% of leaves or >64 disjoint intervals).
+/// - Enforces a strict **page-accounting soundness invariant**: every page in `modified_pages`
+///   must be proven to belong to page 1 / `sqlite_master`, a dirty table's B-tree or traced
+///   overflow chain, an index B-tree/overflow chain, a freelist page, or a pointer-map page.
+///   If ANY modified page remains unaccounted for (for instance, an in-place `sqlite3_blob_write`
+///   or freelist-reused overflow-page edit whose owning leaf page stayed byte-identical), returns
+///   `None` so callers fall back safely to full scans with zero false negatives!
 pub fn compute_dirty_scope_from_modified_pages<F1, F2>(
     base_conn: &Connection,
     other_conn: &Connection,
@@ -805,6 +1089,14 @@ where
         return Some(DirtyScopeHint::default());
     }
 
+    let base_layout = parse_sqlite_header_layout(&read_base_page(1)?)?;
+    let other_layout = parse_sqlite_header_layout(&read_other_page(1)?)?;
+
+    let mut accounted_pages: BTreeSet<u32> = BTreeSet::new();
+    accounted_pages.insert(1);
+    let mut full_scope_base_roots: Vec<u32> = Vec::new();
+    let mut full_scope_other_roots: Vec<u32> = Vec::new();
+
     let mut hint = DirtyScopeHint::default();
     for name in all_names {
         match (base_meta.get(&name), other_meta.get(&name)) {
@@ -812,31 +1104,65 @@ where
                 if b_ddl != o_ddl || b_rp != o_rp || *b_rp == 0 {
                     hint.dirty_tables.insert(name.clone());
                     hint.row_scopes.insert(name, TableRowScope::Full);
+                    if *b_rp > 0 {
+                        full_scope_base_roots.push(*b_rp);
+                    }
+                    if *o_rp > 0 {
+                        full_scope_other_roots.push(*o_rp);
+                    }
                     continue;
                 }
                 let base_leaves = collect_rowid_btree_leaves(*b_rp, &read_base_page).ok()?;
                 let other_leaves = collect_rowid_btree_leaves(*o_rp, &read_other_page).ok()?;
                 match (base_leaves, other_leaves) {
-                    (Some(b_map), Some(o_map)) => {
+                    (Some((b_map, b_interiors)), Some((o_map, o_interiors))) => {
+                        accounted_pages.extend(b_interiors);
+                        accounted_pages.extend(o_interiors);
                         let mut ranges: Vec<(i64, i64)> = Vec::new();
                         let mut dirty_leaf_count = 0usize;
+                        let mut dirty_base_leaves: Vec<u32> = Vec::new();
+                        let mut dirty_other_leaves: Vec<u32> = Vec::new();
                         for (&pg, &b_rng) in &b_map {
                             if modified_pages.contains(&pg) || o_map.get(&pg) != Some(&b_rng) {
                                 ranges.push(b_rng);
                                 dirty_leaf_count += 1;
+                                accounted_pages.insert(pg);
+                                dirty_base_leaves.push(pg);
                             }
                         }
                         for (&pg, &o_rng) in &o_map {
                             if modified_pages.contains(&pg) || b_map.get(&pg) != Some(&o_rng) {
                                 ranges.push(o_rng);
+                                accounted_pages.insert(pg);
+                                dirty_other_leaves.push(pg);
                                 if !b_map.contains_key(&pg) {
                                     dirty_leaf_count += 1;
                                 }
                             }
                         }
                         if ranges.is_empty() {
-                            // Zero modified, split, or removed leaf pages -> 100% untouched table!
+                            // Tentatively untouched; final page-accounting check below will catch
+                            // any in-place overflow-page edit whose owning leaf page didn't change!
                             continue;
+                        }
+                        // Trace overflow chains of the dirty leaf pages (fast: only dirty leaves!).
+                        for pg in dirty_base_leaves {
+                            collect_page_overflow_chains(
+                                pg,
+                                base_layout.usable_size,
+                                &read_base_page,
+                                &mut accounted_pages,
+                            )
+                            .ok()?;
+                        }
+                        for pg in dirty_other_leaves {
+                            collect_page_overflow_chains(
+                                pg,
+                                other_layout.usable_size,
+                                &read_other_page,
+                                &mut accounted_pages,
+                            )
+                            .ok()?;
                         }
                         let merged = merge_rowid_ranges(ranges);
                         let total_leaves = b_map.len().max(o_map.len()).max(1);
@@ -864,16 +1190,134 @@ where
                         if b_hit || o_hit {
                             hint.dirty_tables.insert(name.clone());
                             hint.row_scopes.insert(name, TableRowScope::Full);
+                            full_scope_base_roots.push(*b_rp);
+                            full_scope_other_roots.push(*o_rp);
                         }
                     }
                 }
             }
-            _ => {
+            (Some((_, b_rp)), None) => {
                 hint.dirty_tables.insert(name.clone());
                 hint.row_scopes.insert(name, TableRowScope::Full);
+                if *b_rp > 0 {
+                    full_scope_base_roots.push(*b_rp);
+                }
             }
+            (None, Some((_, o_rp))) => {
+                hint.dirty_tables.insert(name.clone());
+                hint.row_scopes.insert(name, TableRowScope::Full);
+                if *o_rp > 0 {
+                    full_scope_other_roots.push(*o_rp);
+                }
+            }
+            (None, None) => {}
         }
     }
+
+    // P0-02 Soundness Invariant: verify EVERY page in `modified_pages` is accounted for!
+    // Fast path: if all modified pages are already accounted for by dirty table B-trees/overflows,
+    // skip freelist/index/ptrmap walks completely (zero overhead on common sparse edits!).
+    let has_unaccounted = |acct: &BTreeSet<u32>| modified_pages.iter().any(|p| !acct.contains(p));
+    if has_unaccounted(&accounted_pages) {
+        // 1. Account for pointer-map pages (`auto_vacuum != 0`).
+        for &pg in modified_pages {
+            if is_ptrmap_page(pg, base_layout) || is_ptrmap_page(pg, other_layout) {
+                accounted_pages.insert(pg);
+            }
+        }
+        // 2. Account for `sqlite_master` (rootpage 1) and all Full-scope tables (incl. overflows).
+        if has_unaccounted(&accounted_pages) {
+            collect_all_btree_pages_and_dirty_overflows(
+                1,
+                base_layout.usable_size,
+                modified_pages,
+                true,
+                &read_base_page,
+                &mut accounted_pages,
+            )
+            .ok()?;
+            collect_all_btree_pages_and_dirty_overflows(
+                1,
+                other_layout.usable_size,
+                modified_pages,
+                true,
+                &read_other_page,
+                &mut accounted_pages,
+            )
+            .ok()?;
+            for rp in full_scope_base_roots {
+                collect_all_btree_pages_and_dirty_overflows(
+                    rp,
+                    base_layout.usable_size,
+                    modified_pages,
+                    true,
+                    &read_base_page,
+                    &mut accounted_pages,
+                )
+                .ok()?;
+            }
+            for rp in full_scope_other_roots {
+                collect_all_btree_pages_and_dirty_overflows(
+                    rp,
+                    other_layout.usable_size,
+                    modified_pages,
+                    true,
+                    &read_other_page,
+                    &mut accounted_pages,
+                )
+                .ok()?;
+            }
+        }
+        // 3. Account for freelist trunk & leaf pages in `base` and `other`.
+        if has_unaccounted(&accounted_pages) {
+            collect_freelist_pages(
+                base_layout.first_freelist_trunk,
+                &read_base_page,
+                &mut accounted_pages,
+            )
+            .ok()?;
+            collect_freelist_pages(
+                other_layout.first_freelist_trunk,
+                &read_other_page,
+                &mut accounted_pages,
+            )
+            .ok()?;
+        }
+        // 4. Account for all index B-trees (and overflow chains of modified index pages).
+        if has_unaccounted(&accounted_pages) {
+            let base_idxs = list_index_rootpages(base_conn).ok()?;
+            for rp in base_idxs {
+                collect_all_btree_pages_and_dirty_overflows(
+                    rp,
+                    base_layout.usable_size,
+                    modified_pages,
+                    false,
+                    &read_base_page,
+                    &mut accounted_pages,
+                )
+                .ok()?;
+            }
+            let other_idxs = list_index_rootpages(other_conn).ok()?;
+            for rp in other_idxs {
+                collect_all_btree_pages_and_dirty_overflows(
+                    rp,
+                    other_layout.usable_size,
+                    modified_pages,
+                    false,
+                    &read_other_page,
+                    &mut accounted_pages,
+                )
+                .ok()?;
+            }
+        }
+        // 5. Final fail-closed gate: if ANY modified page is still unaccounted (e.g. an in-place
+        //    `sqlite3_blob_write` overflow edit on an otherwise-unmodified leaf page!), fall back
+        //    conservatively to full scan (`None`) so zero changes can ever be missed!
+        if has_unaccounted(&accounted_pages) {
+            return None;
+        }
+    }
+
     Some(hint)
 }
 
@@ -2669,6 +3113,241 @@ pub struct ChangesetTableOps {
     pub deletes: Vec<serde_json::Map<String, serde_json::Value>>,
 }
 
+/// Controls whether an approved changeset requires an exact, unadvanced target head or allows
+/// three-way reconciliation under the bound policy (P0-03).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ChangesetApplyMode {
+    /// Fail closed if `target_branch` has advanced since the changeset was created/reviewed;
+    /// requires renewed approval / rebase whenever target moves.
+    Exact,
+    /// Allow three-way reconciliation against a newer target ONLY under the bound `policy`,
+    /// `granularity`, `allowed_tables`, `validator_sqls`, and `conflict_overrides`.
+    #[default]
+    Reconcile,
+}
+
+impl ChangesetApplyMode {
+    pub fn parse(raw: &str) -> Result<Self, VfsError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "exact" | "strict" | "fast-forward" | "ff" => Ok(Self::Exact),
+            "reconcile" | "merge" | "three-way" => Ok(Self::Reconcile),
+            other => Err(VfsError::S3(S3Error::Config(format!(
+                "invalid changeset apply mode {other:?} (expected exact or reconcile)"
+            )))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::Reconcile => "reconcile",
+        }
+    }
+}
+
+/// Cryptographically bound approval envelope embedded inside [`LogicalChangeset`] so
+/// `changeset_sha256` binds target scope, target head revision, conflict policy, granularity,
+/// allowed tables, validators, and permitted conflict overrides (P0-03).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChangesetApprovalBinding {
+    pub target_branch: String,
+    pub target_head_rev_id: String,
+    pub target_head_sha256: String,
+    pub apply_mode: ChangesetApplyMode,
+    pub policy: MergeConflictPolicy,
+    pub granularity: MergeGranularity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_tables: Option<BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub validator_sqls: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub conflict_overrides: BTreeMap<String, MergeConflictPolicy>,
+}
+
+/// P1-06: Per-page cryptographic Merkle fingerprint enabling O(modified pages) incremental
+/// content identity on large sparse-edit databases instead of re-reading the entire file.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PageMerkleIndex {
+    pub page_size: usize,
+    pub page_count: u32,
+    /// 32-byte SHA-256 digest per 1-based page (`page_hashes[pgno - 1]`).
+    pub page_hashes: Vec<[u8; 32]>,
+    /// Deterministic SHA-256 root over `(page_size, page_count, page_hashes)`.
+    pub root_sha256: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PageMerkleStats {
+    pub incremental: bool,
+    pub pages_hashed: usize,
+    pub pages_reused: usize,
+    pub bytes_read: u64,
+    pub bytes_skipped_via_fiemap: u64,
+}
+
+impl PageMerkleIndex {
+    fn compute_root(page_size: usize, page_hashes: &[[u8; 32]]) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(b"litebucket-page-merkle-v1\0");
+        hasher.update((page_size as u64).to_be_bytes());
+        hasher.update((page_hashes.len() as u64).to_be_bytes());
+        for (idx, h) in page_hashes.iter().enumerate() {
+            hasher.update(((idx + 1) as u32).to_be_bytes());
+            hasher.update(h);
+        }
+        hex::encode(hasher.finalize())
+    }
+
+    /// Compute a full page-level Merkle index for `path` (reads each page once in 1 MiB chunks).
+    pub fn compute_full(path: &std::path::Path) -> Result<(Self, PageMerkleStats), VfsError> {
+        let mut f = std::fs::File::open(path).map_err(|e| {
+            VfsError::S3(S3Error::Config(format!(
+                "open '{}' for page merkle failed: {e}",
+                path.display()
+            )))
+        })?;
+        let mut hdr = [0u8; 100];
+        let n_hdr = read_full_or_eof(&mut f, &mut hdr)
+            .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+        let page_size = if n_hdr >= 18 {
+            let raw = u16::from_be_bytes([hdr[16], hdr[17]]) as usize;
+            let ps = if raw == 1 { 65_536 } else { raw };
+            if ps >= 512 && ps.is_power_of_two() {
+                ps
+            } else {
+                4096
+            }
+        } else {
+            4096
+        };
+        let file_len = f
+            .metadata()
+            .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?
+            .len();
+        let total_pages = (file_len as usize).div_ceil(page_size);
+        let mut page_hashes = Vec::with_capacity(total_pages);
+        let mut f_all = std::fs::File::open(path)
+            .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+        let chunk_pages = (1024 * 1024 / page_size).max(1);
+        let mut buf = vec![0u8; chunk_pages * page_size];
+        let mut bytes_read = 0u64;
+        loop {
+            let n = read_full_or_eof(&mut f_all, &mut buf)
+                .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+            if n == 0 {
+                break;
+            }
+            bytes_read = bytes_read.saturating_add(n as u64);
+            let pages_in_chunk = n.div_ceil(page_size);
+            for p in 0..pages_in_chunk {
+                let start = p * page_size;
+                let end = (start + page_size).min(n);
+                let digest: [u8; 32] = Sha256::digest(&buf[start..end]).into();
+                page_hashes.push(digest);
+            }
+        }
+        let pages_hashed = page_hashes.len();
+        let root_sha256 = Self::compute_root(page_size, &page_hashes);
+        Ok((
+            Self {
+                page_size,
+                page_count: pages_hashed as u32,
+                page_hashes,
+                root_sha256,
+            },
+            PageMerkleStats {
+                incremental: false,
+                pages_hashed,
+                pages_reused: 0,
+                bytes_read,
+                bytes_skipped_via_fiemap: 0,
+            },
+        ))
+    }
+
+    /// Incrementally update `parent_index` (for `parent_path`) to produce the exact [`PageMerkleIndex`]
+    /// for `new_path`, hashing ONLY pages modified between `parent_path` and `new_path` (using
+    /// `FIEMAP` zero-read extent skipping where supported!). Guaranteed to produce the exact same
+    /// `root_sha256` as [`Self::compute_full(new_path)`].
+    pub fn compute_incremental(
+        parent_path: &std::path::Path,
+        new_path: &std::path::Path,
+        parent_index: &Self,
+    ) -> Result<(Self, PageMerkleStats), VfsError> {
+        use std::io::Seek as _;
+        let Some((modified_pages, diff_stats)) =
+            diff_sqlite_file_pages_with_stats(parent_path, new_path)
+        else {
+            return Self::compute_full(new_path);
+        };
+        let mut f_new = std::fs::File::open(new_path)
+            .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+        let new_len = f_new
+            .metadata()
+            .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?
+            .len();
+        let ps = parent_index.page_size;
+        let new_page_count = (new_len as usize).div_ceil(ps);
+        let mut page_hashes = parent_index.page_hashes.clone();
+        page_hashes.resize(new_page_count, [0u8; 32]);
+
+        let mut buf = vec![0u8; ps];
+        let mut pages_hashed = 0usize;
+        let mut hash_bytes_read = 0u64;
+        for &pgno in &modified_pages {
+            if pgno == 0 || (pgno as usize) > new_page_count {
+                continue;
+            }
+            let off = (pgno as u64 - 1) * (ps as u64);
+            f_new
+                .seek(std::io::SeekFrom::Start(off))
+                .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+            let n = read_full_or_eof(&mut f_new, &mut buf)
+                .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+            if n > 0 {
+                hash_bytes_read = hash_bytes_read.saturating_add(n as u64);
+                page_hashes[pgno as usize - 1] = Sha256::digest(&buf[..n]).into();
+                pages_hashed += 1;
+            }
+        }
+        if new_page_count > parent_index.page_hashes.len() {
+            for pgno in (parent_index.page_hashes.len() + 1)..=new_page_count {
+                if modified_pages.contains(&(pgno as u32)) {
+                    continue;
+                }
+                let off = (pgno as u64 - 1) * (ps as u64);
+                f_new
+                    .seek(std::io::SeekFrom::Start(off))
+                    .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+                let n = read_full_or_eof(&mut f_new, &mut buf)
+                    .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+                if n > 0 {
+                    hash_bytes_read = hash_bytes_read.saturating_add(n as u64);
+                    page_hashes[pgno - 1] = Sha256::digest(&buf[..n]).into();
+                    pages_hashed += 1;
+                }
+            }
+        }
+        let root_sha256 = Self::compute_root(ps, &page_hashes);
+        Ok((
+            Self {
+                page_size: ps,
+                page_count: new_page_count as u32,
+                page_hashes,
+                root_sha256,
+            },
+            PageMerkleStats {
+                incremental: true,
+                pages_hashed,
+                pages_reused: new_page_count.saturating_sub(pages_hashed),
+                bytes_read: diff_stats.bytes_read.saturating_add(hash_bytes_read),
+                bytes_skipped_via_fiemap: diff_stats.bytes_skipped_via_fiemap,
+            },
+        ))
+    }
+}
+
 /// Immutable, portable, content-addressed representation of intended logical SQLite modifications.
 ///
 /// Decouples *what* is changing from *how* an application approves it (Data PR, billing adjustment,
@@ -2679,6 +3358,8 @@ pub struct LogicalChangeset {
     pub base_rev_id: String,
     pub source_rev_id: String,
     pub source_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<ChangesetApprovalBinding>,
     pub tables_to_create: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub indexes_to_create: Vec<String>,
@@ -2855,6 +3536,7 @@ pub fn build_logical_changeset(
         base_rev_id: base_rev_id.into(),
         source_rev_id: source_rev_id.into(),
         source_sha256: source_sha256.into(),
+        binding: None,
         tables_to_create,
         indexes_to_create,
         tables_to_drop,
@@ -2929,6 +3611,7 @@ pub fn invert_logical_changeset(cs: &LogicalChangeset) -> Result<LogicalChangese
         base_rev_id: cs.source_rev_id.clone(),
         source_rev_id: cs.base_rev_id.clone(),
         source_sha256: cs.source_sha256.clone(),
+        binding: None,
         tables_to_create: Vec::new(),
         indexes_to_create: Vec::new(),
         tables_to_drop,
@@ -3353,6 +4036,42 @@ impl LogicalMergeOptions {
     }
 }
 
+/// Fine-grained table access policy enforced directly inside SQLite's C authorizer callback
+/// (`sqlite3_set_authorizer`) for P1-05 enterprise authorization.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SqliteTableAccessPolicy {
+    /// Optional explicit allowlist of user table names (case-insensitive). When `Some`, any read
+    /// or write targeting a user table NOT in this set is denied with `SQLITE_AUTH`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_tables: Option<BTreeSet<String>>,
+    /// Explicit denylist of sensitive table names (case-insensitive, e.g. `secrets`, `payroll`).
+    /// Denylist ALWAYS takes precedence over `allowed_tables`.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub denied_tables: BTreeSet<String>,
+}
+
+impl SqliteTableAccessPolicy {
+    pub fn permits_table(&self, table_name: &str) -> bool {
+        let lower = table_name.to_ascii_lowercase();
+        // Allow SQLite metadata catalog lookups (`sqlite_master` / `sqlite_schema`) unless
+        // explicitly denied, while blocking denied user tables!
+        if self
+            .denied_tables
+            .iter()
+            .any(|d| d.to_ascii_lowercase() == lower)
+        {
+            return false;
+        }
+        if lower == "sqlite_master" || lower == "sqlite_schema" || lower == "sqlite_temp_master" {
+            return true;
+        }
+        if let Some(ref allow) = self.allowed_tables {
+            return allow.iter().any(|a| a.to_ascii_lowercase() == lower);
+        }
+        true
+    }
+}
+
 /// Install a real SQLite C authorizer on `conn` enforcing `mode`.
 /// Never relies on SQL string parsing or prompt instructions — SQLite itself rejects disallowed
 /// statements at `sqlite3_prepare_v2` time with `SQLITE_AUTH`!
@@ -3360,19 +4079,40 @@ pub fn install_sqlite_authorizer(
     conn: &mut Connection,
     mode: SqliteSandboxMode,
 ) -> Result<(), VfsError> {
+    install_sqlite_authorizer_with_policy(conn, mode, &SqliteTableAccessPolicy::default())
+}
+
+/// Install a real SQLite C authorizer on `conn` enforcing both `mode` AND fine-grained
+/// [`SqliteTableAccessPolicy`] (`allowed_tables` / `denied_tables`) at `sqlite3_prepare_v2` time!
+pub fn install_sqlite_authorizer_with_policy(
+    conn: &mut Connection,
+    mode: SqliteSandboxMode,
+    policy: &SqliteTableAccessPolicy,
+) -> Result<(), VfsError> {
     if mode == SqliteSandboxMode::ReadOnly {
         let _ = conn.execute_batch("PRAGMA query_only = ON;");
     }
+    let policy = policy.clone();
     conn.authorizer(Some(move |ctx: AuthContext<'_>| -> Authorization {
         match ctx.action {
-            AuthAction::Select | AuthAction::Read { .. } | AuthAction::Function { .. } => {
-                Authorization::Allow
+            AuthAction::Select | AuthAction::Function { .. } => Authorization::Allow,
+            AuthAction::Read { table_name, .. } => {
+                if policy.permits_table(table_name) {
+                    Authorization::Allow
+                } else {
+                    Authorization::Deny
+                }
             }
             AuthAction::Pragma {
                 pragma_name,
                 pragma_value,
             } => {
                 if is_safe_readonly_pragma(pragma_name, pragma_value) {
+                    if let Some(tbl) = pragma_value
+                        && !policy.permits_table(tbl)
+                    {
+                        return Authorization::Deny;
+                    }
                     Authorization::Allow
                 } else {
                     Authorization::Deny
@@ -3400,6 +4140,7 @@ pub fn install_sqlite_authorizer(
                 if mode == SqliteSandboxMode::IsolatedBranchWrite
                     && !table_name.starts_with("sqlite_")
                     && table_name != "_litebucket_applied_changesets"
+                    && policy.permits_table(table_name)
                 {
                     Authorization::Allow
                 } else {
@@ -3416,6 +4157,7 @@ pub fn install_sqlite_authorizer(
                 if mode == SqliteSandboxMode::IsolatedBranchWrite
                     && !table_name.starts_with("sqlite_")
                     && table_name != "_litebucket_applied_changesets"
+                    && policy.permits_table(table_name)
                 {
                     Authorization::Allow
                 } else {
