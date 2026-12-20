@@ -22,12 +22,21 @@ Object storage (S3/R2) is an **optional durability and distribution backend**, n
 ```bash
 # Try Git-for-SQLite locally right now — ZERO cloud accounts or S3 env vars required!
 litebucket init ./app.sqlite3
-litebucket branch ./app.sqlite3 --to agent-pricing --ttl 1h
-litebucket sql ./app.sqlite3 --branch agent-pricing --rw "UPDATE deals SET stage = 'won', amount = 1500 WHERE id = 1"
-litebucket diff ./app.sqlite3 --from main --to agent-pricing --rows
-litebucket pr create ./app.sqlite3 --from agent-pricing --to main --title "Close deal #1"
-litebucket pr merge ./app.sqlite3 --id pr-... --granularity column \
-  --validate-sql "SELECT COUNT(*) FROM deals WHERE amount <= 0" --shred-after
+litebucket branch ./app.sqlite3 --to billing-preview --ttl 1h
+litebucket sql ./app.sqlite3 --branch billing-preview --rw "UPDATE deals SET stage = 'won', amount = 1500 WHERE id = 1"
+litebucket diff ./app.sqlite3 --from main --to billing-preview --rows
+
+# Freeze an immutable, content-addressed changeset (streaming SHA-256, zero post-review drift!)
+litebucket changeset create   ./app.sqlite3 --from billing-preview --to main
+litebucket changeset validate ./app.sqlite3 --id cs-... --validate-sql "SELECT COUNT(*) FROM deals WHERE amount <= 0"
+litebucket changeset apply    ./app.sqlite3 --id cs-...
+
+# Surgical historical recovery (restores deleted rows + FK parents while preserving later writes!)
+litebucket verify  ./app.sqlite3 --target rev-...
+litebucket recover ./app.sqlite3 --from-rev rev-... --table railcars
+
+# Scoped SQLite MCP server (least-privilege profiles, SQLite C authorizer, tenant allowlist)
+litebucket mcp --stdio --root ./storage --profile sandbox --allow-db acme
 ```
 
 ### 3 Bucket Env Vars or Zero-Secret AWS IAM (Zero Conflict with Other AWS Services)

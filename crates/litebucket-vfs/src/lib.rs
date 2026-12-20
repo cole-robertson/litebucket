@@ -19,15 +19,23 @@ pub use dirty_buf::DEFAULT_DIRTY_SPILL_PAGES;
 pub use disk_cache::{DiskPageCache, default_disk_cache_dir, sweep_orphaned_caches};
 pub use group_commit::{GroupCommitConfig, GroupCommitMetrics, GroupCommitPool};
 pub use local_branch::{
-    DataPullRequest, LocalBranchInfo, LocalBranchRepo, LocalDiffReport, LocalGcReport,
-    LocalMergeReport, LocalRepoInitReport, LocalRevisionInfo, SnapshotStrategy,
-    capture_consistent_snapshot, record_deferred_side_effect, validate_local_branch_name,
+    BranchRepository, ChangesetValidationReport, DataPullRequest, LocalAuditEntry, LocalBranchInfo,
+    LocalBranchRepo, LocalChangesetRecord, LocalDiffReport, LocalGcReport, LocalMergeReport,
+    LocalRepoInitReport, LocalRevisionInfo, LocalVerifyReport, MergeBarrierHooks,
+    OutboxDispatchReport, OutboxEffect, ReadOnlyQueryResult, RecoverSelectiveReport,
+    RecoverSelectiveRequest, SnapshotStrategy, capture_consistent_snapshot,
+    record_deferred_side_effect, record_deferred_side_effect_with_key,
+    set_fail_durable_sync_for_test, stream_sha256_file, validate_local_branch_name,
 };
 pub use logical::{
-    LogicalDiffResult, LogicalMergeOptions, LogicalMergePlan, MergeConflict, MergeConflictPolicy,
-    MergeGranularity, RowChange, TableDiffEntry, TableRowDiff, apply_merge_plan_atomic,
+    ChangesetRowUpdate, ChangesetTableOps, LogicalChangeset, LogicalDiffResult,
+    LogicalMergeOptions, LogicalMergePlan, MergeConflict, MergeConflictPolicy, MergeGranularity,
+    RowChange, SqliteSandboxMode, TableDiffEntry, TableRowDiff, apply_merge_plan_atomic,
+    apply_merge_plan_body_and_validate, build_logical_changeset,
     compute_dirty_tables_from_modified_pages, diff_connections, diff_sqlite_file_pages,
-    list_user_tables_meta, make_conflict_key, plan_three_way_merge, read_table_summary_from_conn,
+    install_query_budget, install_sqlite_authorizer, invert_logical_changeset,
+    list_user_tables_meta, make_conflict_key, plan_changeset_against_target, plan_three_way_merge,
+    read_sqlite_file_header_stamp, read_table_summary_from_conn, verify_foreign_keys_in_tx,
 };
 pub use ops::{
     BranchGcReport, BranchTtlReport, CdcCommitEvent, CloneReport, DiffReport, EnvelopeRekeyReport,

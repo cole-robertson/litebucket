@@ -13,6 +13,8 @@
 //! web requests: your app binds directly to `$PORT` after this supervisor acquires the R2/S3
 //! fenced lease, restores/prepares storage, and runs migrations.
 
+#[path = "../mcp.rs"]
+mod mcp;
 #[path = "../playground.rs"]
 mod playground;
 
@@ -54,9 +56,18 @@ LOCAL NATIVE BRANCHING (zero S3 credentials, zero sidecars — works on any .sql
   litebucket pr create   <app.sqlite3> --from <branch> [--to main] --title "<title>" [--validate-sql "<SQL>"]...
   litebucket pr list     <app.sqlite3> [--status open|merged|closed]
   litebucket pr merge    <app.sqlite3> --id <N> [--granularity column|row] [--on-conflict ...] [--resolve ...] [--dry-run]
+  litebucket changeset   <create|list|inspect|validate|invert|apply> <app.sqlite3> ...
+  litebucket recover     <app.sqlite3> --from-rev <rev_id> [--to main] [--table <name>]... [--include-modified] [--no-fk-deps] [--validate-sql "<SQL>"]...
+  litebucket revert      <app.sqlite3> --from-rev <rev_id> --to-rev <rev_id> [--to main] [--on-conflict ...] [--dry-run]
+  litebucket verify      <app.sqlite3> [--target main|<rev_id>]
+  litebucket restore     <app.sqlite3> --rev <rev_id> [--to main]
+  litebucket audit       <app.sqlite3> [--limit <N>]
   litebucket ttl         <app.sqlite3> --branch <name> (--ttl <30m|24h|7d> | --clear)
   litebucket gc-branches <app.sqlite3> [--dry-run]
   litebucket shred       <app.sqlite3> --branch <name> --yes
+
+SCOPED MCP SERVER (stdio JSON-RPC 2.0, least-privilege profiles, SQLite C authorizer):
+  litebucket mcp --stdio --root <dir> [--profile observer|sandbox|operator|admin] [--actor <name>] [--allow-db <name>]...
 
 CLOUD OBJECT STORAGE & OPTIONAL S3/R2 DURABILITY:
   litebucket replicate [storage_dir] [--db <path>[=<prefix>]]... [--tenants-dir <dir>] [--lock-file <path>] [--force-overwrite] [-- <cmd...>]
@@ -131,6 +142,11 @@ async fn main() -> ExitCode {
         "branches" => cmd_branches(&args[1..]),
         "log" => cmd_log(&args[1..]),
         "pr" => cmd_pr(&args[1..]),
+        "changeset" => cmd_changeset(&args[1..]),
+        "recover" => cmd_recover(&args[1..]),
+        "revert" => cmd_revert(&args[1..]),
+        "audit" => cmd_audit(&args[1..]),
+        "mcp" => cmd_mcp(&args[1..]),
         "doctor" => cmd_doctor().await,
         "bench" => cmd_bench(&args[1..]).await,
         "verify" => cmd_verify(&args[1..]).await,
@@ -319,7 +335,8 @@ fn cmd_pr(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync
                 .unwrap_or_else(|| format!("Merge {from} into {to}"));
             let author = flag_val(rest, "--author").unwrap_or_else(|| "cli".into());
             let repo = LocalBranchRepo::open(&db_path)?;
-            let pr = repo.create_pr(&from, &to, &title, &author)?;
+            let bound_opts = parse_merge_options(rest)?;
+            let pr = repo.create_pr_with_policy(&from, &to, &title, &author, &bound_opts)?;
             println!("{}", serde_json::to_string_pretty(&pr)?);
             Ok(0)
         }
@@ -356,6 +373,198 @@ fn cmd_pr(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync
         }
         other => Err(format!("unknown `litebucket pr` subcommand '{other}' (expected create, list, or merge)").into()),
     }
+}
+
+fn cmd_changeset(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
+    if args.is_empty() {
+        return Err(
+            "usage: litebucket changeset <create|list|inspect|validate|invert|apply> <app.sqlite3> ..."
+                .into(),
+        );
+    }
+    let sub = args[0].as_str();
+    let rest = &args[1..];
+    match sub {
+        "create" => {
+            let db_path = extract_local_db_path(rest, &["--db", "--from", "--to", "--base-rev"])
+                .ok_or("usage: litebucket changeset create <app.sqlite3> --from <branch> [--to main] [--base-rev <id>]")?;
+            let from = flag_val(rest, "--from")
+                .ok_or("missing --from <branch> for `litebucket changeset create`")?;
+            let to = flag_val(rest, "--to").unwrap_or_else(|| "main".into());
+            let base_rev = flag_val(rest, "--base-rev");
+            let repo = LocalBranchRepo::open(&db_path)?;
+            let cs = repo.create_changeset(&from, &to, base_rev.as_deref())?;
+            println!("{}", serde_json::to_string_pretty(&cs)?);
+            Ok(0)
+        }
+        "list" => {
+            let db_path = extract_local_db_path(rest, &["--db", "--status"])
+                .ok_or("usage: litebucket changeset list <app.sqlite3> [--status open|applied]")?;
+            let status = flag_val(rest, "--status");
+            let repo = LocalBranchRepo::open(&db_path)?;
+            let list = repo.list_changesets(status.as_deref())?;
+            println!("{}", serde_json::to_string_pretty(&list)?);
+            Ok(0)
+        }
+        "inspect" => {
+            let db_path = extract_local_db_path(rest, &["--db", "--id"])
+                .ok_or("usage: litebucket changeset inspect <app.sqlite3> --id <cs-id>")?;
+            let id = flag_val(rest, "--id").ok_or("missing --id <cs-id>")?;
+            let repo = LocalBranchRepo::open(&db_path)?;
+            let cs = repo.get_changeset(&id)?;
+            println!("{}", serde_json::to_string_pretty(&cs)?);
+            Ok(0)
+        }
+        "validate" => {
+            let db_path = extract_local_db_path(
+                rest,
+                &[
+                    "--db",
+                    "--id",
+                    "--granularity",
+                    "--on-conflict",
+                    "--resolve",
+                    "--validate-sql",
+                ],
+            )
+            .ok_or("usage: litebucket changeset validate <app.sqlite3> --id <cs-id> [--validate-sql ...]...")?;
+            let id = flag_val(rest, "--id").ok_or("missing --id <cs-id>")?;
+            let opts = parse_merge_options(rest)?;
+            let repo = LocalBranchRepo::open(&db_path)?;
+            let rep = repo.validate_changeset(&id, &opts)?;
+            println!("{}", serde_json::to_string_pretty(&rep)?);
+            Ok(if rep.valid { 0 } else { 2 })
+        }
+        "invert" => {
+            let db_path = extract_local_db_path(rest, &["--db", "--id"])
+                .ok_or("usage: litebucket changeset invert <app.sqlite3> --id <cs-id>")?;
+            let id = flag_val(rest, "--id").ok_or("missing --id <cs-id>")?;
+            let repo = LocalBranchRepo::open(&db_path)?;
+            let inv = repo.invert_changeset(&id)?;
+            println!("{}", serde_json::to_string_pretty(&inv)?);
+            Ok(0)
+        }
+        "apply" => {
+            let db_path = extract_local_db_path(
+                rest,
+                &[
+                    "--db",
+                    "--id",
+                    "--granularity",
+                    "--on-conflict",
+                    "--resolve",
+                    "--validate-sql",
+                ],
+            )
+            .ok_or("usage: litebucket changeset apply <app.sqlite3> --id <cs-id> [--validate-sql ...] [--dry-run]")?;
+            let id = flag_val(rest, "--id").ok_or("missing --id <cs-id>")?;
+            let opts = parse_merge_options(rest)?;
+            let repo = LocalBranchRepo::open(&db_path)?;
+            let rep = repo.apply_changeset(&id, &opts)?;
+            println!("{}", serde_json::to_string_pretty(&rep)?);
+            Ok(if rep.mode == "conflict" { 2 } else { 0 })
+        }
+        other => Err(format!("unknown `litebucket changeset` subcommand '{other}'").into()),
+    }
+}
+
+fn cmd_recover(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
+    let db_path = extract_local_db_path(
+        args,
+        &[
+            "--db",
+            "--from-rev",
+            "--to",
+            "--table",
+            "--repair-branch",
+            "--validate-sql",
+            "--ttl",
+            "--actor",
+        ],
+    )
+    .ok_or("usage: litebucket recover <app.sqlite3> --from-rev <rev_id> [--to main] [--table <name>]... [--include-modified] [--no-fk-deps] [--validate-sql ...]...")?;
+    let from_rev_id = flag_val(args, "--from-rev")
+        .ok_or("missing --from-rev <rev_id> for `litebucket recover`")?;
+    let target_branch = flag_val(args, "--to").unwrap_or_else(|| "main".into());
+    let tables = flag_vals(args, "--table");
+    let include_modified = args.iter().any(|a| a == "--include-modified");
+    let include_fk_dependencies = !args.iter().any(|a| a == "--no-fk-deps");
+    let validate_sql = flag_vals(args, "--validate-sql");
+    let ttl_secs = match flag_val(args, "--ttl") {
+        Some(v) => Some(litebucket_vfs::parse_ttl_duration_secs(&v)?),
+        None => None,
+    };
+    let repo = LocalBranchRepo::open(&db_path)?;
+    let rep = repo.recover_selective(&litebucket_vfs::RecoverSelectiveRequest {
+        from_rev_id,
+        target_branch,
+        repair_branch_name: flag_val(args, "--repair-branch"),
+        tables,
+        row_pks: std::collections::BTreeMap::new(),
+        include_modified,
+        include_fk_dependencies,
+        validate_sql,
+        ttl_secs,
+        actor: flag_val(args, "--actor"),
+    })?;
+    println!("{}", serde_json::to_string_pretty(&rep)?);
+    Ok(0)
+}
+
+fn cmd_revert(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
+    let db_path = extract_local_db_path(
+        args,
+        &[
+            "--db",
+            "--from-rev",
+            "--to-rev",
+            "--to",
+            "--granularity",
+            "--on-conflict",
+            "--resolve",
+            "--validate-sql",
+        ],
+    )
+    .ok_or("usage: litebucket revert <app.sqlite3> --from-rev <rev_id> --to-rev <rev_id> [--to main] [--on-conflict ...] [--dry-run]")?;
+    let from_rev_id = flag_val(args, "--from-rev").ok_or("missing --from-rev <rev_id>")?;
+    let to_rev_id = flag_val(args, "--to-rev").ok_or("missing --to-rev <rev_id>")?;
+    let target = flag_val(args, "--to").unwrap_or_else(|| "main".into());
+    let opts = parse_merge_options(args)?;
+    let repo = LocalBranchRepo::open(&db_path)?;
+    let rep = repo.revert_revisions(&from_rev_id, &to_rev_id, &target, &opts)?;
+    println!("{}", serde_json::to_string_pretty(&rep)?);
+    Ok(if rep.mode == "conflict" { 2 } else { 0 })
+}
+
+fn cmd_audit(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
+    let db_path = extract_local_db_path(args, &["--db", "--limit"])
+        .ok_or("usage: litebucket audit <app.sqlite3> [--limit <N>]")?;
+    let limit = match flag_val(args, "--limit") {
+        Some(v) => v.parse::<usize>().map_err(|_| format!("invalid --limit '{v}'"))?,
+        None => 50,
+    };
+    let repo = LocalBranchRepo::open(&db_path)?;
+    let entries = repo.list_audit_log(limit)?;
+    println!("{}", serde_json::to_string_pretty(&entries)?);
+    Ok(0)
+}
+
+fn cmd_mcp(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
+    let root_raw = flag_val(args, "--root")
+        .ok_or("usage: litebucket mcp --stdio --root <dir> [--profile observer|sandbox|operator|admin] [--actor <name>] [--allow-db <name>]...")?;
+    let profile_raw = flag_val(args, "--profile").unwrap_or_else(|| "observer".into());
+    let profile = mcp::McpProfile::parse(&profile_raw)?;
+    let mut cfg = mcp::McpServerConfig::new(PathBuf::from(root_raw), profile);
+    if let Some(actor) = flag_val(args, "--actor") {
+        cfg.actor = actor;
+    }
+    let allow_dbs = flag_vals(args, "--allow-db");
+    if !allow_dbs.is_empty() {
+        cfg.allowed_dbs = Some(allow_dbs.into_iter().collect());
+    }
+    let server = mcp::McpServer::new(cfg)?;
+    server.run_stdio()?;
+    Ok(0)
 }
 
 fn cmd_init(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
@@ -616,6 +825,13 @@ fn resolve_encryption_key(args: &[String]) -> Result<Option<EncryptionKey>, Stri
 }
 
 async fn cmd_verify(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
+    if let Some(db_path) = extract_local_db_path(args, &["--db", "--target"]) {
+        let target = flag_val(args, "--target").unwrap_or_else(|| "main".into());
+        let repo = LocalBranchRepo::open(&db_path)?;
+        let rep = repo.verify(&target)?;
+        println!("{}", serde_json::to_string_pretty(&rep)?);
+        return Ok(if rep.ok { 0 } else { 1 });
+    }
     let s3_cfg = S3Config::from_env()?;
     let prefix = default_prefix(args);
     let eff_key = resolve_encryption_key(args)?;
@@ -846,6 +1062,15 @@ async fn cmd_pitr(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Sen
 }
 
 async fn cmd_restore(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
+    if let Some(db_path) = extract_local_db_path(args, &["--db", "--rev", "--to"]) {
+        let rev_id = flag_val(args, "--rev")
+            .ok_or("usage: litebucket restore <app.sqlite3> --rev <rev_id> [--to main]")?;
+        let target = flag_val(args, "--to").unwrap_or_else(|| "main".into());
+        let repo = LocalBranchRepo::open(&db_path)?;
+        let rev = repo.restore_revision(&rev_id, &target)?;
+        println!("{}", serde_json::to_string_pretty(&rev)?);
+        return Ok(0);
+    }
     let s3_cfg = S3Config::from_env()?;
     let prefix = default_prefix(args);
     let txid_flag = flag_val(args, "--txid");

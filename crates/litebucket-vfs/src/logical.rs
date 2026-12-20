@@ -11,11 +11,16 @@
 //! stores, or Cloud VFS databases on S3 / Cloudflare R2.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use litebucket_cas::S3Error;
 use rusqlite::Connection;
+use rusqlite::hooks::{Action, AuthAction, AuthContext, Authorization};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 use crate::vfs::VfsError;
 
@@ -271,6 +276,38 @@ impl SqlVal {
             }
         }
     }
+
+    pub(crate) fn from_json(v: &serde_json::Value) -> Result<Self, VfsError> {
+        match v {
+            serde_json::Value::Null => Ok(Self::Null),
+            serde_json::Value::Bool(b) => Ok(Self::Integer(i64::from(*b))),
+            serde_json::Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    Ok(Self::Integer(i))
+                } else if let Some(f) = n.as_f64() {
+                    Ok(Self::Real(f))
+                } else {
+                    Err(VfsError::S3(S3Error::Config(format!(
+                        "unsupported JSON number in changeset: {n}"
+                    ))))
+                }
+            }
+            serde_json::Value::String(s) => Ok(Self::Text(s.clone())),
+            serde_json::Value::Object(m) => {
+                if let Some(b64) = m.get("$blob_b64").and_then(|x| x.as_str()) {
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(b64)
+                        .map_err(|e| {
+                            VfsError::S3(S3Error::Config(format!("invalid $blob_b64: {e}")))
+                        })?;
+                    Ok(Self::Blob(bytes))
+                } else {
+                    Ok(Self::Text(v.to_string()))
+                }
+            }
+            serde_json::Value::Array(_) => Ok(Self::Text(v.to_string())),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -318,8 +355,67 @@ pub fn make_conflict_key(
     )
 }
 
-/// Enumerate user table names, DDL, and `rootpage` from `sqlite_master`.
+/// Internal LiteBucket metadata tables that must never appear in user logical diffs/merges.
+/// Note: `_litebucket_outbox` IS intentionally included in merges so deferred side effects recorded
+/// on an approved branch commit atomically into the target database!
+pub(crate) fn is_internal_engine_table(name: &str) -> bool {
+    name == "_litebucket_applied_changesets"
+}
+
+fn is_virtual_table_ddl(ddl: &str) -> bool {
+    let up = ddl.trim_start().to_ascii_uppercase();
+    up.starts_with("CREATE VIRTUAL TABLE")
+}
+
+/// Detect virtual tables (e.g. FTS5, R-Tree) and their backing shadow tables (`<vtable>_*`)
+/// so the logical engine never corrupts virtual-table shadow structures and instead fails closed
+/// when a virtual table is added, removed, or mutated in a merge.
+pub(crate) fn list_virtual_tables_and_shadows(
+    conn: &Connection,
+) -> Result<(BTreeMap<String, String>, BTreeSet<String>), VfsError> {
+    let mut stmt = conn.prepare(
+        "SELECT name, COALESCE(sql, '') FROM sqlite_master \
+         WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+    )?;
+    let all: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut vtables: BTreeMap<String, String> = BTreeMap::new();
+    for (name, ddl) in &all {
+        if is_virtual_table_ddl(ddl) {
+            vtables.insert(name.clone(), ddl.clone());
+        }
+    }
+    let mut shadows = BTreeSet::new();
+    if !vtables.is_empty() {
+        let shadow_suffixes = [
+            "_data", "_idx", "_content", "_docsize", "_config", "_rowid", "_node", "_parent",
+            "_segdir", "_segments", "_stat",
+        ];
+        for (name, _) in &all {
+            if vtables.contains_key(name) {
+                continue;
+            }
+            for vt in vtables.keys() {
+                for suf in shadow_suffixes {
+                    if name.len() == vt.len() + suf.len()
+                        && name.starts_with(vt.as_str())
+                        && name.ends_with(suf)
+                    {
+                        shadows.insert(name.clone());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    Ok((vtables, shadows))
+}
+
+/// Enumerate user table names, DDL, and `rootpage` from `sqlite_master` (excluding SQLite internal
+/// tables, LiteBucket's idempotency marker table, and virtual/shadow tables).
 pub fn list_user_tables_meta(conn: &Connection) -> Result<BTreeMap<String, (String, u32)>, VfsError> {
+    let (vtables, shadows) = list_virtual_tables_and_shadows(conn)?;
     let mut stmt = conn.prepare(
         "SELECT name, COALESCE(sql, ''), COALESCE(rootpage, 0) FROM sqlite_master \
          WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
@@ -334,7 +430,28 @@ pub fn list_user_tables_meta(conn: &Connection) -> Result<BTreeMap<String, (Stri
     let mut out = BTreeMap::new();
     for r in rows {
         let (name, ddl, rp) = r?;
+        if is_internal_engine_table(&name)
+            || vtables.contains_key(&name)
+            || shadows.contains(&name)
+        {
+            continue;
+        }
         out.insert(name, (ddl, rp));
+    }
+    Ok(out)
+}
+
+/// Enumerate secondary non-auto indexes (`CREATE INDEX ...`) for a newly created table so
+/// branch-created tables preserve their indexes when merged.
+fn list_indexes_for_table(conn: &Connection, table: &str) -> Result<Vec<String>, VfsError> {
+    let mut stmt = conn.prepare(
+        "SELECT sql FROM sqlite_master \
+         WHERE type = 'index' AND tbl_name = ?1 AND sql IS NOT NULL ORDER BY name",
+    )?;
+    let rows = stmt.query_map([table], |r| r.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
     }
     Ok(out)
 }
@@ -902,6 +1019,7 @@ pub(crate) enum MergeRowOp {
 /// Pure, inspectable logical 3-way merge plan computed from `(base, target, branch)` connections.
 pub struct LogicalMergePlan {
     pub tables_to_create: Vec<(String, String)>,
+    pub indexes_to_create: Vec<String>,
     pub tables_to_drop: Vec<String>,
     pub(crate) ops: Vec<MergeRowOp>,
     pub conflicts: Vec<MergeConflict>,
@@ -971,6 +1089,7 @@ pub fn plan_three_way_merge(
     scan_tables.extend(branch_snaps.keys().cloned());
 
     let mut tables_to_create: Vec<(String, String)> = Vec::new();
+    let mut indexes_to_create: Vec<String> = Vec::new();
     let mut tables_to_drop: Vec<String> = Vec::new();
     let mut ops: Vec<MergeRowOp> = Vec::new();
     let mut conflicts: Vec<MergeConflict> = Vec::new();
@@ -980,6 +1099,66 @@ pub fn plan_three_way_merge(
     let mut rows_updated = 0usize;
     let mut rows_deleted = 0usize;
     let mut columns_merged = 0usize;
+
+    // Fail closed if any virtual table (e.g. FTS5 / R-Tree) was created, dropped, altered, or
+    // modified on the branch relative to base — logical row-level merging cannot safely rewrite
+    // virtual table shadow indexes without risking FTS5/R-Tree corruption.
+    let (base_vt, base_sh) = list_virtual_tables_and_shadows(base_conn)?;
+    let (branch_vt, branch_sh) = list_virtual_tables_and_shadows(branch_conn)?;
+    let mut all_vt: BTreeSet<String> = BTreeSet::new();
+    all_vt.extend(base_vt.keys().cloned());
+    all_vt.extend(branch_vt.keys().cloned());
+    for vt in all_vt {
+        let ddl_changed = base_vt.get(&vt) != branch_vt.get(&vt);
+        let shadow_changed = if !ddl_changed {
+            // Check whether any shadow table belonging to this virtual table changed row/blob content.
+            let mut changed = false;
+            for sh in base_sh.union(&branch_sh) {
+                if !sh.starts_with(&format!("{vt}_")) {
+                    continue;
+                }
+                let q = quote_sql_ident(sh);
+                let b_cnt: Option<i64> = base_conn
+                    .query_row(&format!("SELECT COUNT(*) FROM {q}"), [], |r| r.get(0))
+                    .ok();
+                let br_cnt: Option<i64> = branch_conn
+                    .query_row(&format!("SELECT COUNT(*) FROM {q}"), [], |r| r.get(0))
+                    .ok();
+                if b_cnt != br_cnt {
+                    changed = true;
+                    break;
+                }
+                // Also compare raw content checksum via SQLite group_concat/hex of first column or full row dump
+                let b_dump = dump_raw_table_hash(base_conn, sh).ok();
+                let br_dump = dump_raw_table_hash(branch_conn, sh).ok();
+                if b_dump != br_dump {
+                    changed = true;
+                    break;
+                }
+            }
+            changed
+        } else {
+            false
+        };
+        if ddl_changed || shadow_changed {
+            has_schema_conflict = true;
+            has_unresolved_conflict = true;
+            conflicts.push(MergeConflict {
+                table: vt.clone(),
+                kind: "virtual_table_unsupported".into(),
+                pk: None,
+                conflict_key: Some(format!("{vt}:__virtual_table__")),
+                conflicting_columns: Vec::new(),
+                base_row: None,
+                target_row: None,
+                branch_row: None,
+                detail: Some(format!(
+                    "virtual table '{vt}' was added, altered, or modified on branch; logical 3-way merge fails closed for virtual tables to prevent shadow-table corruption"
+                )),
+                resolution: "unresolved".into(),
+            });
+        }
+    }
 
     for name in scan_tables {
         let b_opt = base_snaps.get(&name);
@@ -993,6 +1172,9 @@ pub fn plan_three_way_merge(
             // Branch created a brand new table.
             (None, None, Some(br)) => {
                 tables_to_create.push((name.clone(), br.ddl.clone()));
+                if let Ok(idxs) = list_indexes_for_table(branch_conn, &name) {
+                    indexes_to_create.extend(idxs);
+                }
                 for (pk, vals) in &br.rows {
                     rows_inserted += 1;
                     ops.push(MergeRowOp::Insert {
@@ -1432,6 +1614,7 @@ pub fn plan_three_way_merge(
 
     Ok(LogicalMergePlan {
         tables_to_create,
+        indexes_to_create,
         tables_to_drop,
         ops,
         conflicts,
@@ -1445,156 +1628,233 @@ pub fn plan_three_way_merge(
     })
 }
 
+fn dump_raw_table_hash(conn: &Connection, table: &str) -> Result<[u8; 32], VfsError> {
+    let q = quote_sql_ident(table);
+    let mut stmt = conn.prepare(&format!("SELECT * FROM {q}"))?;
+    let col_count = stmt.column_count();
+    let mut rows = stmt.query([])?;
+    let mut hasher = Sha256::new();
+    while let Some(r) = rows.next()? {
+        for i in 0..col_count {
+            let v: rusqlite::types::Value = r.get(i)?;
+            match v {
+                rusqlite::types::Value::Null => hasher.update([0u8]),
+                rusqlite::types::Value::Integer(n) => {
+                    hasher.update([1u8]);
+                    hasher.update(n.to_le_bytes());
+                }
+                rusqlite::types::Value::Real(f) => {
+                    hasher.update([2u8]);
+                    hasher.update(f.to_bits().to_le_bytes());
+                }
+                rusqlite::types::Value::Text(s) => {
+                    hasher.update([3u8]);
+                    hasher.update((s.len() as u64).to_le_bytes());
+                    hasher.update(s.as_bytes());
+                }
+                rusqlite::types::Value::Blob(b) => {
+                    hasher.update([4u8]);
+                    hasher.update((b.len() as u64).to_le_bytes());
+                    hasher.update(&b);
+                }
+            }
+        }
+    }
+    Ok(hasher.finalize().into())
+}
+
+/// Verify all foreign-key constraints inside an active transaction (before `COMMIT`).
+/// Fails closed with the exact violating `(table, rowid, parent, fkid)` if any violation exists.
+pub fn verify_foreign_keys_in_tx(conn: &Connection) -> Result<(), VfsError> {
+    let mut stmt = conn.prepare("PRAGMA foreign_key_check;")?;
+    let mut rows = stmt.query([])?;
+    if let Some(row) = rows.next()? {
+        let table: String = row.get(0)?;
+        let rowid: Option<i64> = row.get(1)?;
+        let parent: String = row.get(2)?;
+        let fkid: i64 = row.get(3)?;
+        return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+            "merge rejected by foreign key violation: table={table} rowid={rowid:?} parent={parent} fkid={fkid}"
+        ))));
+    }
+    Ok(())
+}
+
+/// Execute the body of a [`LogicalMergePlan`] inside an ALREADY OPEN `BEGIN IMMEDIATE` transaction
+/// (which must have had `PRAGMA foreign_keys = ON` set *outside* the transaction and
+/// `PRAGMA defer_foreign_keys = ON` set inside), followed by `PRAGMA foreign_key_check` and
+/// post-merge `validate_sql` invariant checks.
+pub fn apply_merge_plan_body_and_validate(
+    conn: &Connection,
+    plan: &LogicalMergePlan,
+    validate_sql: &[String],
+) -> Result<(), VfsError> {
+    for (_, ddl) in &plan.tables_to_create {
+        conn.execute_batch(ddl)?;
+    }
+    for idx_ddl in &plan.indexes_to_create {
+        conn.execute_batch(idx_ddl)?;
+    }
+    for op in &plan.ops {
+        match op {
+            MergeRowOp::Insert {
+                table,
+                columns,
+                uses_rowid,
+                rowid,
+                values,
+            } => {
+                let qtable = quote_sql_ident(table);
+                let mut col_list = Vec::with_capacity(columns.len() + usize::from(*uses_rowid));
+                let mut params: Vec<rusqlite::types::Value> =
+                    Vec::with_capacity(values.len() + usize::from(*uses_rowid));
+                if *uses_rowid
+                    && let Some(rid) = rowid
+                {
+                    col_list.push("_rowid_".to_string());
+                    params.push(rid.to_rusqlite());
+                }
+                for c in columns {
+                    col_list.push(quote_sql_ident(c));
+                }
+                for v in values {
+                    params.push(v.to_rusqlite());
+                }
+                let placeholders = vec!["?"; params.len()].join(", ");
+                let sql = format!(
+                    "INSERT INTO {qtable} ({}) VALUES ({placeholders})",
+                    col_list.join(", ")
+                );
+                conn.execute(&sql, rusqlite::params_from_iter(params))?;
+            }
+            MergeRowOp::Update {
+                table,
+                columns,
+                pk_columns,
+                uses_rowid,
+                pk_values,
+                values,
+            } => {
+                let qtable = quote_sql_ident(table);
+                let mut set_clauses = Vec::new();
+                let mut params: Vec<rusqlite::types::Value> = Vec::new();
+                for (col, val) in columns.iter().zip(values.iter()) {
+                    if !*uses_rowid && pk_columns.contains(col) {
+                        continue;
+                    }
+                    set_clauses.push(format!("{} = ?", quote_sql_ident(col)));
+                    params.push(val.to_rusqlite());
+                }
+                if set_clauses.is_empty() {
+                    continue;
+                }
+                let where_clause = if *uses_rowid {
+                    params.push(pk_values[0].to_rusqlite());
+                    "_rowid_ = ?".to_string()
+                } else {
+                    for pv in pk_values {
+                        params.push(pv.to_rusqlite());
+                    }
+                    pk_columns
+                        .iter()
+                        .map(|c| format!("{} = ?", quote_sql_ident(c)))
+                        .collect::<Vec<_>>()
+                        .join(" AND ")
+                };
+                let sql = format!(
+                    "UPDATE {qtable} SET {} WHERE {where_clause}",
+                    set_clauses.join(", ")
+                );
+                conn.execute(&sql, rusqlite::params_from_iter(params))?;
+            }
+            MergeRowOp::Delete {
+                table,
+                pk_columns,
+                uses_rowid,
+                pk_values,
+            } => {
+                let qtable = quote_sql_ident(table);
+                let mut params: Vec<rusqlite::types::Value> = Vec::new();
+                let where_clause = if *uses_rowid {
+                    params.push(pk_values[0].to_rusqlite());
+                    "_rowid_ = ?".to_string()
+                } else {
+                    for pv in pk_values {
+                        params.push(pv.to_rusqlite());
+                    }
+                    pk_columns
+                        .iter()
+                        .map(|c| format!("{} = ?", quote_sql_ident(c)))
+                        .collect::<Vec<_>>()
+                        .join(" AND ")
+                };
+                let sql = format!("DELETE FROM {qtable} WHERE {where_clause}");
+                conn.execute(&sql, rusqlite::params_from_iter(params))?;
+            }
+        }
+    }
+    for tbl in &plan.tables_to_drop {
+        let qtable = quote_sql_ident(tbl);
+        conn.execute_batch(&format!("DROP TABLE {qtable};"))?;
+    }
+    // Always verify foreign key integrity inside the transaction BEFORE COMMIT!
+    verify_foreign_keys_in_tx(conn)?;
+    // Run post-merge SQL invariant validators BEFORE COMMIT!
+    for (idx, v_sql) in validate_sql.iter().enumerate() {
+        let mut stmt = conn.prepare(v_sql)?;
+        let mut rows = stmt.query([])?;
+        if let Some(row) = rows.next()? {
+            let first: rusqlite::types::Value = row.get(0)?;
+            let violated = match &first {
+                rusqlite::types::Value::Null => false,
+                rusqlite::types::Value::Integer(i) => *i != 0,
+                rusqlite::types::Value::Real(f) => *f != 0.0,
+                rusqlite::types::Value::Text(s) => !s.trim().is_empty(),
+                rusqlite::types::Value::Blob(b) => !b.is_empty(),
+            };
+            if violated {
+                let msg = match first {
+                    rusqlite::types::Value::Text(s) => s,
+                    rusqlite::types::Value::Integer(i) => format!("returned {i}"),
+                    rusqlite::types::Value::Real(f) => format!("returned {f}"),
+                    _ => "returned violation row".into(),
+                };
+                return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+                    "merge rejected by SQL invariant #{idx}: {msg}"
+                ))));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Execute a [`LogicalMergePlan`] atomically inside ONE `BEGIN IMMEDIATE ... COMMIT` transaction
-/// on `conn` (with `PRAGMA defer_foreign_keys = ON` and optional post-merge `validate_sql`
-/// invariant checks). Rolls back cleanly on any SQL error or invariant violation!
+/// on `conn` with `PRAGMA foreign_keys = ON` (enabled *outside* the transaction so SQLite enforces
+/// it!), `PRAGMA defer_foreign_keys = ON`, `PRAGMA foreign_key_check`, and optional post-merge
+/// `validate_sql` invariant checks. Rolls back cleanly on any SQL, FK, or invariant violation!
 pub fn apply_merge_plan_atomic(
     conn: &Connection,
     plan: &LogicalMergePlan,
     validate_sql: &[String],
 ) -> Result<(), VfsError> {
+    let prev_fk: i64 = conn
+        .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))
+        .unwrap_or(0);
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
     conn.execute_batch("BEGIN IMMEDIATE; PRAGMA defer_foreign_keys = ON;")?;
-    let apply_res: Result<(), VfsError> = (|| {
-        for (_, ddl) in &plan.tables_to_create {
-            conn.execute_batch(ddl)?;
+    let apply_res = apply_merge_plan_body_and_validate(conn, plan, validate_sql);
+    let final_res = match apply_res {
+        Ok(()) => conn.execute_batch("COMMIT;").map_err(VfsError::from),
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
         }
-        for op in &plan.ops {
-            match op {
-                MergeRowOp::Insert {
-                    table,
-                    columns,
-                    uses_rowid,
-                    rowid,
-                    values,
-                } => {
-                    let qtable = quote_sql_ident(table);
-                    let mut col_list = Vec::with_capacity(columns.len() + usize::from(*uses_rowid));
-                    let mut params: Vec<rusqlite::types::Value> =
-                        Vec::with_capacity(values.len() + usize::from(*uses_rowid));
-                    if *uses_rowid
-                        && let Some(rid) = rowid
-                    {
-                        col_list.push("_rowid_".to_string());
-                        params.push(rid.to_rusqlite());
-                    }
-                    for c in columns {
-                        col_list.push(quote_sql_ident(c));
-                    }
-                    for v in values {
-                        params.push(v.to_rusqlite());
-                    }
-                    let placeholders = vec!["?"; params.len()].join(", ");
-                    let sql = format!(
-                        "INSERT INTO {qtable} ({}) VALUES ({placeholders})",
-                        col_list.join(", ")
-                    );
-                    conn.execute(&sql, rusqlite::params_from_iter(params))?;
-                }
-                MergeRowOp::Update {
-                    table,
-                    columns,
-                    pk_columns,
-                    uses_rowid,
-                    pk_values,
-                    values,
-                } => {
-                    let qtable = quote_sql_ident(table);
-                    let mut set_clauses = Vec::new();
-                    let mut params: Vec<rusqlite::types::Value> = Vec::new();
-                    for (col, val) in columns.iter().zip(values.iter()) {
-                        if !*uses_rowid && pk_columns.contains(col) {
-                            continue;
-                        }
-                        set_clauses.push(format!("{} = ?", quote_sql_ident(col)));
-                        params.push(val.to_rusqlite());
-                    }
-                    if set_clauses.is_empty() {
-                        continue;
-                    }
-                    let where_clause = if *uses_rowid {
-                        params.push(pk_values[0].to_rusqlite());
-                        "_rowid_ = ?".to_string()
-                    } else {
-                        for pv in pk_values {
-                            params.push(pv.to_rusqlite());
-                        }
-                        pk_columns
-                            .iter()
-                            .map(|c| format!("{} = ?", quote_sql_ident(c)))
-                            .collect::<Vec<_>>()
-                            .join(" AND ")
-                    };
-                    let sql = format!(
-                        "UPDATE {qtable} SET {} WHERE {where_clause}",
-                        set_clauses.join(", ")
-                    );
-                    conn.execute(&sql, rusqlite::params_from_iter(params))?;
-                }
-                MergeRowOp::Delete {
-                    table,
-                    pk_columns,
-                    uses_rowid,
-                    pk_values,
-                } => {
-                    let qtable = quote_sql_ident(table);
-                    let mut params: Vec<rusqlite::types::Value> = Vec::new();
-                    let where_clause = if *uses_rowid {
-                        params.push(pk_values[0].to_rusqlite());
-                        "_rowid_ = ?".to_string()
-                    } else {
-                        for pv in pk_values {
-                            params.push(pv.to_rusqlite());
-                        }
-                        pk_columns
-                            .iter()
-                            .map(|c| format!("{} = ?", quote_sql_ident(c)))
-                            .collect::<Vec<_>>()
-                            .join(" AND ")
-                    };
-                    let sql = format!("DELETE FROM {qtable} WHERE {where_clause}");
-                    conn.execute(&sql, rusqlite::params_from_iter(params))?;
-                }
-            }
-        }
-        for tbl in &plan.tables_to_drop {
-            let qtable = quote_sql_ident(tbl);
-            conn.execute_batch(&format!("DROP TABLE {qtable};"))?;
-        }
-        // Run post-merge SQL invariant validators BEFORE COMMIT!
-        for (idx, v_sql) in validate_sql.iter().enumerate() {
-            let mut stmt = conn.prepare(v_sql)?;
-            let mut rows = stmt.query([])?;
-            if let Some(row) = rows.next()? {
-                let first: rusqlite::types::Value = row.get(0)?;
-                let violated = match &first {
-                    rusqlite::types::Value::Null => false,
-                    rusqlite::types::Value::Integer(i) => *i != 0,
-                    rusqlite::types::Value::Real(f) => *f != 0.0,
-                    rusqlite::types::Value::Text(s) => !s.trim().is_empty(),
-                    rusqlite::types::Value::Blob(b) => !b.is_empty(),
-                };
-                if violated {
-                    let msg = match first {
-                        rusqlite::types::Value::Text(s) => s,
-                        rusqlite::types::Value::Integer(i) => format!("returned {i}"),
-                        rusqlite::types::Value::Real(f) => format!("returned {f}"),
-                        _ => "returned violation row".into(),
-                    };
-                    return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
-                        "merge rejected by SQL invariant #{idx}: {msg}"
-                    ))));
-                }
-            }
-        }
-        Ok(())
-    })();
-
-    if let Err(e) = apply_res {
-        let _ = conn.execute_batch("ROLLBACK;");
-        return Err(e);
-    }
-    conn.execute_batch("COMMIT;")?;
-    Ok(())
+    };
+    let _ = conn.execute_batch(&format!(
+        "PRAGMA foreign_keys = {};",
+        if prev_fk != 0 { "ON" } else { "OFF" }
+    ));
+    final_res
 }
 
 /// Compare two raw SQLite database files page-by-page (in 4 KB / `page_size` pages) to find the
@@ -1693,6 +1953,852 @@ fn read_full_or_eof<R: std::io::Read>(r: &mut R, buf: &mut [u8]) -> std::io::Res
         }
     }
     Ok(total)
+}
+
+/// Read the 4-byte SQLite file change counter at header offset `24..28` (and header `schema_cookie`
+/// at `40..44`) from a raw SQLite file on disk. Used by P0-02 zero-TOCTOU snapshot fencing.
+pub fn read_sqlite_file_header_stamp(path: &std::path::Path) -> Option<(u32, u32)> {
+    use std::io::Read as _;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut hdr = [0u8; 100];
+    f.read_exact(&mut hdr).ok()?;
+    if &hdr[..16] != b"SQLite format 3\0" {
+        return None;
+    }
+    let change_counter = u32::from_be_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]);
+    let schema_cookie = u32::from_be_bytes([hdr[40], hdr[41], hdr[42], hdr[43]]);
+    Some((change_counter, schema_cookie))
+}
+
+// ---------------------------------------------------------------------------
+// Portable, Immutable Logical Changesets (RFC §2, §4)
+// ---------------------------------------------------------------------------
+
+/// A single typed row update inside a [`LogicalChangeset`], carrying both full before-image
+/// (for conflict checking & inversion) and after-image.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ChangesetRowUpdate {
+    pub pk: serde_json::Map<String, serde_json::Value>,
+    pub before: serde_json::Map<String, serde_json::Value>,
+    pub after: serde_json::Map<String, serde_json::Value>,
+    pub changed_columns: Vec<String>,
+}
+
+/// Per-table logical mutations inside an immutable [`LogicalChangeset`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ChangesetTableOps {
+    pub table: String,
+    pub columns: Vec<String>,
+    pub pk_columns: Vec<String>,
+    pub uses_rowid: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inserts: Vec<serde_json::Map<String, serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub updates: Vec<ChangesetRowUpdate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deletes: Vec<serde_json::Map<String, serde_json::Value>>,
+}
+
+/// Immutable, portable, content-addressed representation of intended logical SQLite modifications.
+///
+/// Decouples *what* is changing from *how* an application approves it (Data PR, billing adjustment,
+/// draft publication, selective surgical recovery, or revert).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LogicalChangeset {
+    pub format_version: u32,
+    pub base_rev_id: String,
+    pub source_rev_id: String,
+    pub source_sha256: String,
+    pub tables_to_create: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub indexes_to_create: Vec<String>,
+    pub tables_to_drop: Vec<String>,
+    pub table_changes: Vec<ChangesetTableOps>,
+    pub rows_inserted: usize,
+    pub rows_updated: usize,
+    pub rows_deleted: usize,
+    pub invertible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_invertible_reason: Option<String>,
+    /// Canonical SHA-256 hex digest over the changeset's content (excluding this field).
+    pub changeset_sha256: String,
+}
+
+impl LogicalChangeset {
+    /// Compute canonical content SHA-256 over all semantic fields of this changeset.
+    pub fn compute_digest(&self) -> String {
+        let mut clone = self.clone();
+        clone.changeset_sha256.clear();
+        let bytes = serde_json::to_vec(&clone).unwrap_or_default();
+        hex::encode(Sha256::digest(&bytes))
+    }
+
+    /// Verify that `self.changeset_sha256` matches the canonical content digest.
+    pub fn verify_digest(&self) -> bool {
+        !self.changeset_sha256.is_empty() && self.changeset_sha256 == self.compute_digest()
+    }
+}
+
+/// Build an immutable, content-addressed [`LogicalChangeset`] comparing `base_conn` -> `source_conn`.
+pub fn build_logical_changeset(
+    base_conn: &Connection,
+    source_conn: &Connection,
+    base_rev_id: impl Into<String>,
+    source_rev_id: impl Into<String>,
+    source_sha256: impl Into<String>,
+    dirty_tables_hint: Option<&BTreeSet<String>>,
+) -> Result<LogicalChangeset, VfsError> {
+    let base_snaps = read_table_snapshots_from_conn(base_conn, dirty_tables_hint)?;
+    let source_snaps = read_table_snapshots_from_conn(source_conn, dirty_tables_hint)?;
+
+    let mut all_names: BTreeSet<String> = BTreeSet::new();
+    all_names.extend(base_snaps.keys().cloned());
+    all_names.extend(source_snaps.keys().cloned());
+
+    let mut tables_to_create = Vec::new();
+    let mut indexes_to_create = Vec::new();
+    let mut tables_to_drop = Vec::new();
+    let mut table_changes = Vec::new();
+    let mut rows_inserted = 0usize;
+    let mut rows_updated = 0usize;
+    let mut rows_deleted = 0usize;
+    let mut invertible = true;
+    let mut non_invertible_reason = None;
+
+    for name in all_names {
+        match (base_snaps.get(&name), source_snaps.get(&name)) {
+            (None, Some(src)) => {
+                tables_to_create.push((name.clone(), src.ddl.clone()));
+                if let Ok(idxs) = list_indexes_for_table(source_conn, &name) {
+                    indexes_to_create.extend(idxs);
+                }
+                let mut inserts = Vec::with_capacity(src.rows.len());
+                for (pk, vals) in &src.rows {
+                    let mut m = row_to_json_map(&src.columns, vals);
+                    if src.uses_rowid && let Some(rid) = pk.first() {
+                        m.insert("_rowid_".into(), rid.to_json());
+                    }
+                    inserts.push(m);
+                }
+                rows_inserted += inserts.len();
+                if !inserts.is_empty() {
+                    table_changes.push(ChangesetTableOps {
+                        table: name,
+                        columns: src.columns.clone(),
+                        pk_columns: src.pk_columns.clone(),
+                        uses_rowid: src.uses_rowid,
+                        inserts,
+                        updates: Vec::new(),
+                        deletes: Vec::new(),
+                    });
+                }
+            }
+            (Some(base), None) => {
+                tables_to_drop.push(name.clone());
+                invertible = false;
+                if non_invertible_reason.is_none() {
+                    non_invertible_reason = Some(format!(
+                        "table '{name}' was dropped; DDL drop inversion requires full schema+row snapshot restore"
+                    ));
+                }
+                let _ = base;
+            }
+            (Some(base), Some(src)) => {
+                if base.ddl != src.ddl {
+                    invertible = false;
+                    if non_invertible_reason.is_none() {
+                        non_invertible_reason = Some(format!(
+                            "table '{name}' DDL changed; schema mutation cannot be losslessly inverted"
+                        ));
+                    }
+                    continue;
+                }
+                let mut all_pks: BTreeSet<&Vec<SqlVal>> = BTreeSet::new();
+                all_pks.extend(base.rows.keys());
+                all_pks.extend(src.rows.keys());
+
+                let mut inserts = Vec::new();
+                let mut updates = Vec::new();
+                let mut deletes = Vec::new();
+
+                for pk in all_pks {
+                    match (base.rows.get(pk), src.rows.get(pk)) {
+                        (None, Some(after_vals)) => {
+                            let mut m = row_to_json_map(&src.columns, after_vals);
+                            if src.uses_rowid && let Some(rid) = pk.first() {
+                                m.insert("_rowid_".into(), rid.to_json());
+                            }
+                            inserts.push(m);
+                            rows_inserted += 1;
+                        }
+                        (Some(before_vals), None) => {
+                            let mut m = row_to_json_map(&base.columns, before_vals);
+                            if base.uses_rowid && let Some(rid) = pk.first() {
+                                m.insert("_rowid_".into(), rid.to_json());
+                            }
+                            deletes.push(m);
+                            rows_deleted += 1;
+                        }
+                        (Some(before_vals), Some(after_vals)) if before_vals != after_vals => {
+                            let mut changed_columns = Vec::new();
+                            for (i, col) in src.columns.iter().enumerate() {
+                                if before_vals.get(i) != after_vals.get(i) {
+                                    changed_columns.push(col.clone());
+                                }
+                            }
+                            let mut before_map = row_to_json_map(&base.columns, before_vals);
+                            let mut after_map = row_to_json_map(&src.columns, after_vals);
+                            if src.uses_rowid && let Some(rid) = pk.first() {
+                                before_map.insert("_rowid_".into(), rid.to_json());
+                                after_map.insert("_rowid_".into(), rid.to_json());
+                            }
+                            updates.push(ChangesetRowUpdate {
+                                pk: pk_to_json_map(&src.pk_columns, pk),
+                                before: before_map,
+                                after: after_map,
+                                changed_columns,
+                            });
+                            rows_updated += 1;
+                        }
+                        _ => {}
+                    }
+                }
+
+                if !inserts.is_empty() || !updates.is_empty() || !deletes.is_empty() {
+                    table_changes.push(ChangesetTableOps {
+                        table: name,
+                        columns: src.columns.clone(),
+                        pk_columns: src.pk_columns.clone(),
+                        uses_rowid: src.uses_rowid,
+                        inserts,
+                        updates,
+                        deletes,
+                    });
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    let mut cs = LogicalChangeset {
+        format_version: 1,
+        base_rev_id: base_rev_id.into(),
+        source_rev_id: source_rev_id.into(),
+        source_sha256: source_sha256.into(),
+        tables_to_create,
+        indexes_to_create,
+        tables_to_drop,
+        table_changes,
+        rows_inserted,
+        rows_updated,
+        rows_deleted,
+        invertible,
+        non_invertible_reason,
+        changeset_sha256: String::new(),
+    };
+    cs.changeset_sha256 = cs.compute_digest();
+    Ok(cs)
+}
+
+/// Produce the exact logical inverse of a [`LogicalChangeset`] (`INSERT <-> DELETE`, `UPDATE`
+/// swaps `before <-> after`). Fails closed if the changeset is not losslessly invertible.
+pub fn invert_logical_changeset(cs: &LogicalChangeset) -> Result<LogicalChangeset, VfsError> {
+    if !cs.invertible {
+        return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+            "changeset cannot be inverted: {}",
+            cs.non_invertible_reason
+                .as_deref()
+                .unwrap_or("non-invertible schema change")
+        ))));
+    }
+    if !cs.verify_digest() {
+        return Err(VfsError::S3(S3Error::PreconditionFailed(
+            "changeset digest verification failed before inversion".into(),
+        )));
+    }
+    let mut inv_changes = Vec::with_capacity(cs.table_changes.len());
+    let mut rows_inserted = 0usize;
+    let mut rows_updated = 0usize;
+    let mut rows_deleted = 0usize;
+
+    for tc in &cs.table_changes {
+        let new_inserts = tc.deletes.clone();
+        let new_deletes = tc.inserts.clone();
+        let new_updates: Vec<ChangesetRowUpdate> = tc
+            .updates
+            .iter()
+            .map(|u| ChangesetRowUpdate {
+                pk: u.pk.clone(),
+                before: u.after.clone(),
+                after: u.before.clone(),
+                changed_columns: u.changed_columns.clone(),
+            })
+            .collect();
+        rows_inserted += new_inserts.len();
+        rows_updated += new_updates.len();
+        rows_deleted += new_deletes.len();
+        inv_changes.push(ChangesetTableOps {
+            table: tc.table.clone(),
+            columns: tc.columns.clone(),
+            pk_columns: tc.pk_columns.clone(),
+            uses_rowid: tc.uses_rowid,
+            inserts: new_inserts,
+            updates: new_updates,
+            deletes: new_deletes,
+        });
+    }
+
+    let tables_to_drop: Vec<String> = cs
+        .tables_to_create
+        .iter()
+        .map(|(name, _)| name.clone())
+        .collect();
+
+    let mut inv = LogicalChangeset {
+        format_version: cs.format_version,
+        base_rev_id: cs.source_rev_id.clone(),
+        source_rev_id: cs.base_rev_id.clone(),
+        source_sha256: cs.source_sha256.clone(),
+        tables_to_create: Vec::new(),
+        indexes_to_create: Vec::new(),
+        tables_to_drop,
+        table_changes: inv_changes,
+        rows_inserted,
+        rows_updated,
+        rows_deleted,
+        invertible: cs.tables_to_create.is_empty(),
+        non_invertible_reason: if cs.tables_to_create.is_empty() {
+            None
+        } else {
+            Some("inverted changeset drops newly created tables".into())
+        },
+        changeset_sha256: String::new(),
+    };
+    inv.changeset_sha256 = inv.compute_digest();
+    Ok(inv)
+}
+
+/// Plan applying an immutable [`LogicalChangeset`] (including an inverted changeset for `revert`!)
+/// directly against `target_conn`, detecting any concurrent divergence on `target_conn` cleanly!
+pub fn plan_changeset_against_target(
+    target_conn: &Connection,
+    cs: &LogicalChangeset,
+    opts: &LogicalMergeOptions,
+) -> Result<LogicalMergePlan, VfsError> {
+    if !cs.verify_digest() {
+        return Err(VfsError::S3(S3Error::PreconditionFailed(
+            "changeset digest verification failed".into(),
+        )));
+    }
+    let mut filter: BTreeSet<String> = BTreeSet::new();
+    for (t, _) in &cs.tables_to_create {
+        filter.insert(t.clone());
+    }
+    for t in &cs.tables_to_drop {
+        filter.insert(t.clone());
+    }
+    for tc in &cs.table_changes {
+        filter.insert(tc.table.clone());
+    }
+    let target_snaps = read_table_snapshots_from_conn(target_conn, Some(&filter))?;
+
+    let mut ops = Vec::new();
+    let mut conflicts = Vec::new();
+    let mut has_schema_conflict = false;
+    let mut has_unresolved_conflict = false;
+    let mut rows_inserted = 0usize;
+    let mut rows_updated = 0usize;
+    let mut rows_deleted = 0usize;
+    let mut columns_merged = 0usize;
+
+    let tables_to_create = cs.tables_to_create.clone();
+    let indexes_to_create = cs.indexes_to_create.clone();
+    let tables_to_drop = cs.tables_to_drop.clone();
+
+    for (tname, ddl) in &tables_to_create {
+        if let Some(existing) = target_snaps.get(tname)
+            && &existing.ddl != ddl
+        {
+            has_schema_conflict = true;
+            has_unresolved_conflict = true;
+            conflicts.push(MergeConflict {
+                table: tname.clone(),
+                kind: "schema_conflict".into(),
+                pk: None,
+                conflict_key: Some(format!("{tname}:__schema__")),
+                conflicting_columns: Vec::new(),
+                base_row: None,
+                target_row: None,
+                branch_row: None,
+                detail: Some("target already has table with different DDL".into()),
+                resolution: "unresolved".into(),
+            });
+        }
+    }
+
+    for tc in &cs.table_changes {
+        let t_snap = target_snaps.get(&tc.table);
+        let extract_row = |m: &serde_json::Map<String, serde_json::Value>| -> Result<(Vec<SqlVal>, Vec<SqlVal>), VfsError> {
+            let mut vals = Vec::with_capacity(tc.columns.len());
+            for c in &tc.columns {
+                let jv = m.get(c).unwrap_or(&serde_json::Value::Null);
+                vals.push(SqlVal::from_json(jv)?);
+            }
+            let pk_vals = if tc.uses_rowid {
+                let rid = m
+                    .get("_rowid_")
+                    .map(SqlVal::from_json)
+                    .transpose()?
+                    .unwrap_or(SqlVal::Null);
+                vec![rid]
+            } else {
+                let mut pv = Vec::with_capacity(tc.pk_columns.len());
+                for pkc in &tc.pk_columns {
+                    let jv = m.get(pkc).unwrap_or(&serde_json::Value::Null);
+                    pv.push(SqlVal::from_json(jv)?);
+                }
+                pv
+            };
+            Ok((pk_vals, vals))
+        };
+
+        // 1. Inserts
+        for ins in &tc.inserts {
+            let (pk_vals, vals) = extract_row(ins)?;
+            let existing = t_snap.and_then(|s| s.rows.get(&pk_vals));
+            match existing {
+                None => {
+                    rows_inserted += 1;
+                    ops.push(MergeRowOp::Insert {
+                        table: tc.table.clone(),
+                        columns: tc.columns.clone(),
+                        uses_rowid: tc.uses_rowid,
+                        rowid: if tc.uses_rowid { pk_vals.first().cloned() } else { None },
+                        values: vals,
+                    });
+                }
+                Some(t_vals) if t_vals == &vals => {
+                    // Already present with identical values -> convergent no-op.
+                }
+                Some(t_vals) => {
+                    let pk_map = pk_to_json_map(&tc.pk_columns, &pk_vals);
+                    let ckey = make_conflict_key(&tc.table, &pk_map);
+                    let pol = opts.effective_policy(&ckey);
+                    let resolution = match pol {
+                        MergeConflictPolicy::Fail => {
+                            has_unresolved_conflict = true;
+                            "unresolved"
+                        }
+                        MergeConflictPolicy::TargetWins => "target_wins",
+                        MergeConflictPolicy::BranchWins => {
+                            rows_updated += 1;
+                            ops.push(MergeRowOp::Update {
+                                table: tc.table.clone(),
+                                columns: tc.columns.clone(),
+                                pk_columns: tc.pk_columns.clone(),
+                                uses_rowid: tc.uses_rowid,
+                                pk_values: pk_vals.clone(),
+                                values: vals,
+                            });
+                            "branch_wins"
+                        }
+                    };
+                    conflicts.push(MergeConflict {
+                        table: tc.table.clone(),
+                        kind: "insert_insert".into(),
+                        pk: Some(pk_map),
+                        conflict_key: Some(ckey),
+                        conflicting_columns: Vec::new(),
+                        base_row: None,
+                        target_row: Some(row_to_json_map(&tc.columns, t_vals)),
+                        branch_row: Some(ins.clone()),
+                        detail: None,
+                        resolution: resolution.into(),
+                    });
+                }
+            }
+        }
+
+        // 2. Updates (with column-level 3-way reconciliation against target!)
+        for upd in &tc.updates {
+            let (pk_vals, before_vals) = extract_row(&upd.before)?;
+            let (_, after_vals) = extract_row(&upd.after)?;
+            let existing = t_snap.and_then(|s| s.rows.get(&pk_vals));
+            match existing {
+                Some(t_vals) if t_vals == &after_vals => {}
+                Some(t_vals) if t_vals == &before_vals => {
+                    rows_updated += 1;
+                    ops.push(MergeRowOp::Update {
+                        table: tc.table.clone(),
+                        columns: tc.columns.clone(),
+                        pk_columns: tc.pk_columns.clone(),
+                        uses_rowid: tc.uses_rowid,
+                        pk_values: pk_vals,
+                        values: after_vals,
+                    });
+                }
+                Some(t_vals) => {
+                    // Target modified this row too — try column-level 3-way merge!
+                    let mut merged = t_vals.clone();
+                    let mut conflicting_cols = Vec::new();
+                    for (i, col) in tc.columns.iter().enumerate() {
+                        let b = &before_vals[i];
+                        let t = &t_vals[i];
+                        let br = &after_vals[i];
+                        if br != b {
+                            if t == b {
+                                merged[i] = br.clone();
+                            } else if t != br {
+                                conflicting_cols.push(col.clone());
+                            }
+                        }
+                    }
+                    if opts.granularity == MergeGranularity::Column && conflicting_cols.is_empty() {
+                        columns_merged += 1;
+                        rows_updated += 1;
+                        ops.push(MergeRowOp::Update {
+                            table: tc.table.clone(),
+                            columns: tc.columns.clone(),
+                            pk_columns: tc.pk_columns.clone(),
+                            uses_rowid: tc.uses_rowid,
+                            pk_values: pk_vals,
+                            values: merged,
+                        });
+                    } else {
+                        let pk_map = pk_to_json_map(&tc.pk_columns, &pk_vals);
+                        let ckey = make_conflict_key(&tc.table, &pk_map);
+                        let pol = opts.effective_policy(&ckey);
+                        let resolution = match pol {
+                            MergeConflictPolicy::Fail => {
+                                has_unresolved_conflict = true;
+                                "unresolved"
+                            }
+                            MergeConflictPolicy::TargetWins => "target_wins",
+                            MergeConflictPolicy::BranchWins => {
+                                for (i, col) in tc.columns.iter().enumerate() {
+                                    if conflicting_cols.contains(col) {
+                                        merged[i] = after_vals[i].clone();
+                                    }
+                                }
+                                rows_updated += 1;
+                                ops.push(MergeRowOp::Update {
+                                    table: tc.table.clone(),
+                                    columns: tc.columns.clone(),
+                                    pk_columns: tc.pk_columns.clone(),
+                                    uses_rowid: tc.uses_rowid,
+                                    pk_values: pk_vals,
+                                    values: if opts.granularity == MergeGranularity::Column {
+                                        merged
+                                    } else {
+                                        after_vals
+                                    },
+                                });
+                                "branch_wins"
+                            }
+                        };
+                        conflicts.push(MergeConflict {
+                            table: tc.table.clone(),
+                            kind: if opts.granularity == MergeGranularity::Column {
+                                "column_update_update"
+                            } else {
+                                "update_update"
+                            }
+                            .into(),
+                            pk: Some(pk_map),
+                            conflict_key: Some(ckey),
+                            conflicting_columns: conflicting_cols,
+                            base_row: Some(upd.before.clone()),
+                            target_row: Some(row_to_json_map(&tc.columns, t_vals)),
+                            branch_row: Some(upd.after.clone()),
+                            detail: None,
+                            resolution: resolution.into(),
+                        });
+                    }
+                }
+                None => {
+                    // Target deleted a row that this changeset wants to update!
+                    let pk_map = pk_to_json_map(&tc.pk_columns, &pk_vals);
+                    let ckey = make_conflict_key(&tc.table, &pk_map);
+                    let pol = opts.effective_policy(&ckey);
+                    let resolution = match pol {
+                        MergeConflictPolicy::Fail => {
+                            has_unresolved_conflict = true;
+                            "unresolved"
+                        }
+                        MergeConflictPolicy::TargetWins => "target_wins",
+                        MergeConflictPolicy::BranchWins => {
+                            rows_inserted += 1;
+                            ops.push(MergeRowOp::Insert {
+                                table: tc.table.clone(),
+                                columns: tc.columns.clone(),
+                                uses_rowid: tc.uses_rowid,
+                                rowid: if tc.uses_rowid { pk_vals.first().cloned() } else { None },
+                                values: after_vals,
+                            });
+                            "branch_wins"
+                        }
+                    };
+                    conflicts.push(MergeConflict {
+                        table: tc.table.clone(),
+                        kind: "delete_update".into(),
+                        pk: Some(pk_map),
+                        conflict_key: Some(ckey),
+                        conflicting_columns: Vec::new(),
+                        base_row: Some(upd.before.clone()),
+                        target_row: None,
+                        branch_row: Some(upd.after.clone()),
+                        detail: None,
+                        resolution: resolution.into(),
+                    });
+                }
+            }
+        }
+
+        // 3. Deletes
+        for del in &tc.deletes {
+            let (pk_vals, before_vals) = extract_row(del)?;
+            let existing = t_snap.and_then(|s| s.rows.get(&pk_vals));
+            match existing {
+                None => {} // Already deleted -> convergent no-op.
+                Some(t_vals) if t_vals == &before_vals => {
+                    rows_deleted += 1;
+                    ops.push(MergeRowOp::Delete {
+                        table: tc.table.clone(),
+                        pk_columns: tc.pk_columns.clone(),
+                        uses_rowid: tc.uses_rowid,
+                        pk_values: pk_vals,
+                    });
+                }
+                Some(t_vals) => {
+                    // Target modified the row since base -> update_delete conflict!
+                    let pk_map = pk_to_json_map(&tc.pk_columns, &pk_vals);
+                    let ckey = make_conflict_key(&tc.table, &pk_map);
+                    let pol = opts.effective_policy(&ckey);
+                    let resolution = match pol {
+                        MergeConflictPolicy::Fail => {
+                            has_unresolved_conflict = true;
+                            "unresolved"
+                        }
+                        MergeConflictPolicy::TargetWins => "target_wins",
+                        MergeConflictPolicy::BranchWins => {
+                            rows_deleted += 1;
+                            ops.push(MergeRowOp::Delete {
+                                table: tc.table.clone(),
+                                pk_columns: tc.pk_columns.clone(),
+                                uses_rowid: tc.uses_rowid,
+                                pk_values: pk_vals,
+                            });
+                            "branch_wins"
+                        }
+                    };
+                    conflicts.push(MergeConflict {
+                        table: tc.table.clone(),
+                        kind: "update_delete".into(),
+                        pk: Some(pk_map),
+                        conflict_key: Some(ckey),
+                        conflicting_columns: Vec::new(),
+                        base_row: Some(del.clone()),
+                        target_row: Some(row_to_json_map(&tc.columns, t_vals)),
+                        branch_row: None,
+                        detail: None,
+                        resolution: resolution.into(),
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(LogicalMergePlan {
+        tables_to_create,
+        indexes_to_create,
+        tables_to_drop,
+        ops,
+        conflicts,
+        has_schema_conflict,
+        has_unresolved_conflict,
+        rows_inserted,
+        rows_updated,
+        rows_deleted,
+        columns_merged,
+        tables_skipped: 0,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Kernel-Level SQLite Authorizer & Query Budget Enforcement (RFC §8, §16)
+// ---------------------------------------------------------------------------
+
+/// Sandbox mode enforced directly by SQLite's C authorizer callback (`sqlite3_set_authorizer`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqliteSandboxMode {
+    /// Strictly read-only: allows ONLY `SELECT`, `READ`, `FUNCTION`, and safe read-only PRAGMAs
+    /// (`table_info`, `table_xinfo`, `index_list`, `index_info`, `foreign_key_list`,
+    /// `foreign_key_check`, `integrity_check`, `quick_check`, `page_size`, `page_count`).
+    /// Denies ALL writes, DDL, `ATTACH`, `DETACH`, `VACUUM`, `PRAGMA` mutations, and extensions.
+    ReadOnly,
+    /// Isolated branch execution: allows standard DML/DDL inside the single sandboxed branch file,
+    /// while STILL denying `ATTACH`, `DETACH`, unsafe `PRAGMA`s, extension loading, and writes to
+    /// internal `sqlite_*` tables.
+    IsolatedBranchWrite,
+}
+
+fn is_safe_readonly_pragma(name: &str, arg: Option<&str>) -> bool {
+    if arg.is_some() {
+        // Read-only pragmas that take a table name argument (never a mutating assignment).
+        matches!(
+            name.to_ascii_lowercase().as_str(),
+            "table_info"
+                | "table_xinfo"
+                | "index_list"
+                | "index_info"
+                | "index_xinfo"
+                | "foreign_key_list"
+                | "foreign_key_check"
+        )
+    } else {
+        matches!(
+            name.to_ascii_lowercase().as_str(),
+            "table_list"
+                | "database_list"
+                | "foreign_key_check"
+                | "integrity_check"
+                | "quick_check"
+                | "page_size"
+                | "page_count"
+                | "journal_mode"
+                | "foreign_keys"
+                | "user_version"
+                | "schema_version"
+                | "data_version"
+        )
+    }
+}
+
+impl LogicalMergeOptions {
+    pub fn effective_policy(&self, key: &str) -> MergeConflictPolicy {
+        self.conflict_overrides
+            .get(key)
+            .copied()
+            .unwrap_or(self.policy)
+    }
+}
+
+/// Install a real SQLite C authorizer on `conn` enforcing `mode`.
+/// Never relies on SQL string parsing or prompt instructions — SQLite itself rejects disallowed
+/// statements at `sqlite3_prepare_v2` time with `SQLITE_AUTH`!
+pub fn install_sqlite_authorizer(
+    conn: &mut Connection,
+    mode: SqliteSandboxMode,
+) -> Result<(), VfsError> {
+    if mode == SqliteSandboxMode::ReadOnly {
+        let _ = conn.execute_batch("PRAGMA query_only = ON;");
+    }
+    conn.authorizer(Some(move |ctx: AuthContext<'_>| -> Authorization {
+        match ctx.action {
+            AuthAction::Select | AuthAction::Read { .. } | AuthAction::Function { .. } => {
+                Authorization::Allow
+            }
+            AuthAction::Pragma {
+                pragma_name,
+                pragma_value,
+            } => {
+                if is_safe_readonly_pragma(pragma_name, pragma_value) {
+                    Authorization::Allow
+                } else {
+                    Authorization::Deny
+                }
+            }
+            AuthAction::Attach { .. } | AuthAction::Detach { .. } => Authorization::Deny,
+            AuthAction::Transaction { operation } => {
+                if mode == SqliteSandboxMode::IsolatedBranchWrite {
+                    let _ = operation;
+                    Authorization::Allow
+                } else {
+                    Authorization::Deny
+                }
+            }
+            AuthAction::Savepoint { .. } => {
+                if mode == SqliteSandboxMode::IsolatedBranchWrite {
+                    Authorization::Allow
+                } else {
+                    Authorization::Deny
+                }
+            }
+            AuthAction::Insert { table_name }
+            | AuthAction::Update { table_name, .. }
+            | AuthAction::Delete { table_name } => {
+                if mode == SqliteSandboxMode::IsolatedBranchWrite
+                    && !table_name.starts_with("sqlite_")
+                    && table_name != "_litebucket_applied_changesets"
+                {
+                    Authorization::Allow
+                } else {
+                    Authorization::Deny
+                }
+            }
+            AuthAction::CreateTable { table_name }
+            | AuthAction::DropTable { table_name }
+            | AuthAction::AlterTable { table_name, .. }
+            | AuthAction::CreateIndex { table_name, .. }
+            | AuthAction::DropIndex { table_name, .. }
+            | AuthAction::CreateTrigger { table_name, .. }
+            | AuthAction::DropTrigger { table_name, .. } => {
+                if mode == SqliteSandboxMode::IsolatedBranchWrite
+                    && !table_name.starts_with("sqlite_")
+                    && table_name != "_litebucket_applied_changesets"
+                {
+                    Authorization::Allow
+                } else {
+                    Authorization::Deny
+                }
+            }
+            AuthAction::CreateView { .. }
+            | AuthAction::DropView { .. }
+            | AuthAction::CreateTempTable { .. }
+            | AuthAction::DropTempTable { .. }
+            | AuthAction::CreateTempIndex { .. }
+            | AuthAction::DropTempIndex { .. }
+            | AuthAction::CreateTempView { .. }
+            | AuthAction::DropTempView { .. }
+            | AuthAction::CreateTempTrigger { .. }
+            | AuthAction::DropTempTrigger { .. }
+            | AuthAction::Analyze { .. }
+            | AuthAction::Reindex { .. } => {
+                if mode == SqliteSandboxMode::IsolatedBranchWrite {
+                    Authorization::Allow
+                } else {
+                    Authorization::Deny
+                }
+            }
+            AuthAction::Recursive => Authorization::Allow,
+            AuthAction::Unknown { .. } | AuthAction::CreateVtable { .. } | AuthAction::DropVtable { .. } => {
+                Authorization::Deny
+            }
+            _ => Authorization::Deny,
+        }
+    }))?;
+    let _ = Action::SQLITE_INSERT; // keep Action import clean if needed
+    Ok(())
+}
+
+/// Install a SQLite progress handler that aborts runaway queries once `timeout` elapses,
+/// returning a handle whose `AtomicBool` indicates whether the query hit the budget.
+pub fn install_query_budget(conn: &mut Connection, timeout: Duration) -> Arc<AtomicBool> {
+    let deadline = Instant::now() + timeout;
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let flag = timed_out.clone();
+    let _ = conn.progress_handler(
+        5_000,
+        Some(move || {
+            if Instant::now() >= deadline {
+                flag.store(true, Ordering::Relaxed);
+                true // interrupt query!
+            } else {
+                false
+            }
+        }),
+    );
+    timed_out
 }
 
 #[cfg(test)]

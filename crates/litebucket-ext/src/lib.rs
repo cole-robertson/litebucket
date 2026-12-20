@@ -1787,6 +1787,215 @@ pub unsafe extern "C" fn litebucket_local_op(
                         .map_err(|e| e.to_string())?;
                     serde_json::to_value(rep).map_err(|e| e.to_string())
                 }
+                "changeset_create" => {
+                    let repo = litebucket_vfs::LocalBranchRepo::open(path).map_err(|e| e.to_string())?;
+                    let branch = req
+                        .get("branch")
+                        .or_else(|| req.get("from"))
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "missing 'branch'".to_string())?;
+                    let target = req
+                        .get("target")
+                        .or_else(|| req.get("to"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("main");
+                    let base_rev = req
+                        .get("base_rev_id")
+                        .or_else(|| req.get("baseRevId"))
+                        .and_then(|v| v.as_str());
+                    let cs = repo
+                        .create_changeset(branch, target, base_rev)
+                        .map_err(|e| e.to_string())?;
+                    serde_json::to_value(cs).map_err(|e| e.to_string())
+                }
+                "changeset_list" => {
+                    let repo = litebucket_vfs::LocalBranchRepo::open(path).map_err(|e| e.to_string())?;
+                    let status = req.get("status").and_then(|v| v.as_str());
+                    let list = repo.list_changesets(status).map_err(|e| e.to_string())?;
+                    serde_json::to_value(list).map_err(|e| e.to_string())
+                }
+                "changeset_get" => {
+                    let repo = litebucket_vfs::LocalBranchRepo::open(path).map_err(|e| e.to_string())?;
+                    let id = req
+                        .get("id")
+                        .or_else(|| req.get("changeset_id"))
+                        .or_else(|| req.get("changesetId"))
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "missing 'id'".to_string())?;
+                    let cs = repo.get_changeset(id).map_err(|e| e.to_string())?;
+                    serde_json::to_value(cs).map_err(|e| e.to_string())
+                }
+                "changeset_validate" => {
+                    let repo = litebucket_vfs::LocalBranchRepo::open(path).map_err(|e| e.to_string())?;
+                    let id = req
+                        .get("id")
+                        .or_else(|| req.get("changeset_id"))
+                        .or_else(|| req.get("changesetId"))
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "missing 'id'".to_string())?;
+                    let opts = parse_logical_merge_opts_json(&req)?;
+                    let rep = repo
+                        .validate_changeset(id, &opts)
+                        .map_err(|e| e.to_string())?;
+                    serde_json::to_value(rep).map_err(|e| e.to_string())
+                }
+                "changeset_invert" => {
+                    let repo = litebucket_vfs::LocalBranchRepo::open(path).map_err(|e| e.to_string())?;
+                    let id = req
+                        .get("id")
+                        .or_else(|| req.get("changeset_id"))
+                        .or_else(|| req.get("changesetId"))
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "missing 'id'".to_string())?;
+                    let inv = repo.invert_changeset(id).map_err(|e| e.to_string())?;
+                    serde_json::to_value(inv).map_err(|e| e.to_string())
+                }
+                "changeset_apply" => {
+                    let repo = litebucket_vfs::LocalBranchRepo::open(path).map_err(|e| e.to_string())?;
+                    let id = req
+                        .get("id")
+                        .or_else(|| req.get("changeset_id"))
+                        .or_else(|| req.get("changesetId"))
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "missing 'id'".to_string())?;
+                    let opts = parse_logical_merge_opts_json(&req)?;
+                    let rep = repo
+                        .apply_changeset(id, &opts)
+                        .map_err(|e| e.to_string())?;
+                    serde_json::to_value(rep).map_err(|e| e.to_string())
+                }
+                "verify" => {
+                    let repo = litebucket_vfs::LocalBranchRepo::open(path).map_err(|e| e.to_string())?;
+                    let target = req.get("target").and_then(|v| v.as_str()).unwrap_or("main");
+                    let rep = repo.verify(target).map_err(|e| e.to_string())?;
+                    serde_json::to_value(rep).map_err(|e| e.to_string())
+                }
+                "query_readonly" => {
+                    let repo = litebucket_vfs::LocalBranchRepo::open(path).map_err(|e| e.to_string())?;
+                    let target = req.get("target").and_then(|v| v.as_str()).unwrap_or("main");
+                    let sql = req
+                        .get("sql")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "missing 'sql'".to_string())?;
+                    let max_rows = req
+                        .get("max_rows")
+                        .or_else(|| req.get("maxRows"))
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as usize)
+                        .unwrap_or(200);
+                    let timeout_ms = req
+                        .get("timeout_ms")
+                        .or_else(|| req.get("timeoutMs"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(2_000);
+                    let rep = repo
+                        .query_readonly(target, sql, max_rows, timeout_ms)
+                        .map_err(|e| e.to_string())?;
+                    serde_json::to_value(rep).map_err(|e| e.to_string())
+                }
+                "recover_selective" => {
+                    let repo = litebucket_vfs::LocalBranchRepo::open(path).map_err(|e| e.to_string())?;
+                    let from_rev_id = req
+                        .get("from_rev_id")
+                        .or_else(|| req.get("fromRevId"))
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "missing 'from_rev_id'".to_string())?
+                        .to_string();
+                    let target_branch = req
+                        .get("target_branch")
+                        .or_else(|| req.get("target"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("main")
+                        .to_string();
+                    let tables: Vec<String> = req
+                        .get("tables")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                        .unwrap_or_default();
+                    let include_modified = req
+                        .get("include_modified")
+                        .or_else(|| req.get("includeModified"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let include_fk_dependencies = req
+                        .get("include_fk_dependencies")
+                        .or_else(|| req.get("includeFkDependencies"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    let validate_sql: Vec<String> = req
+                        .get("validate_sql")
+                        .or_else(|| req.get("validateSql"))
+                        .and_then(|v| v.as_array())
+                        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                        .unwrap_or_default();
+                    let rep = repo
+                        .recover_selective(&litebucket_vfs::RecoverSelectiveRequest {
+                            from_rev_id,
+                            target_branch,
+                            repair_branch_name: req
+                                .get("repair_branch_name")
+                                .or_else(|| req.get("repairBranchName"))
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string),
+                            tables,
+                            row_pks: std::collections::BTreeMap::new(),
+                            include_modified,
+                            include_fk_dependencies,
+                            validate_sql,
+                            ttl_secs: req
+                                .get("ttl_secs")
+                                .or_else(|| req.get("ttlSecs"))
+                                .and_then(|v| v.as_u64()),
+                            actor: req
+                                .get("actor")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string),
+                        })
+                        .map_err(|e| e.to_string())?;
+                    serde_json::to_value(rep).map_err(|e| e.to_string())
+                }
+                "revert_revisions" => {
+                    let repo = litebucket_vfs::LocalBranchRepo::open(path).map_err(|e| e.to_string())?;
+                    let from_rev = req
+                        .get("from_rev_id")
+                        .or_else(|| req.get("fromRevId"))
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "missing 'from_rev_id'".to_string())?;
+                    let to_rev = req
+                        .get("to_rev_id")
+                        .or_else(|| req.get("toRevId"))
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "missing 'to_rev_id'".to_string())?;
+                    let target = req.get("target").and_then(|v| v.as_str()).unwrap_or("main");
+                    let opts = parse_logical_merge_opts_json(&req)?;
+                    let rep = repo
+                        .revert_revisions(from_rev, to_rev, target, &opts)
+                        .map_err(|e| e.to_string())?;
+                    serde_json::to_value(rep).map_err(|e| e.to_string())
+                }
+                "restore_revision" => {
+                    let repo = litebucket_vfs::LocalBranchRepo::open(path).map_err(|e| e.to_string())?;
+                    let rev_id = req
+                        .get("rev_id")
+                        .or_else(|| req.get("revId"))
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "missing 'rev_id'".to_string())?;
+                    let target = req.get("target").and_then(|v| v.as_str()).unwrap_or("main");
+                    let rev = repo
+                        .restore_revision(rev_id, target)
+                        .map_err(|e| e.to_string())?;
+                    serde_json::to_value(rev).map_err(|e| e.to_string())
+                }
+                "audit_log" => {
+                    let repo = litebucket_vfs::LocalBranchRepo::open(path).map_err(|e| e.to_string())?;
+                    let limit = req
+                        .get("limit")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as usize)
+                        .unwrap_or(50);
+                    let entries = repo.list_audit_log(limit).map_err(|e| e.to_string())?;
+                    serde_json::to_value(entries).map_err(|e| e.to_string())
+                }
                 other => Err(format!("unknown local op '{other}'")),
             }
         })();

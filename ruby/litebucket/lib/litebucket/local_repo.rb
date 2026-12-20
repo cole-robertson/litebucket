@@ -200,5 +200,111 @@ module LiteBucket
       req[:validate_sql] = validate_sql if validate_sql
       LiteBucket.local_op(req)
     end
+
+    def create_changeset(branch_name, to: "main", base_rev_id: nil)
+      LiteBucket.local_op(
+        op: "changeset_create",
+        db_path: @db_path,
+        branch: branch_name,
+        target: to,
+        base_rev_id: base_rev_id
+      )
+    end
+
+    def list_changesets(status: nil)
+      LiteBucket.local_op(op: "changeset_list", db_path: @db_path, status: status)
+    end
+
+    def get_changeset(changeset_id)
+      LiteBucket.local_op(op: "changeset_get", db_path: @db_path, id: changeset_id)
+    end
+
+    def validate_changeset(changeset_id, granularity: "column", on_conflict: "fail", conflict_overrides: nil, validate_sql: nil)
+      req = {
+        op: "changeset_validate",
+        db_path: @db_path,
+        id: changeset_id,
+        granularity: granularity,
+        on_conflict: on_conflict
+      }
+      req[:conflict_overrides] = conflict_overrides if conflict_overrides
+      req[:validate_sql] = validate_sql if validate_sql
+      LiteBucket.local_op(req)
+    end
+
+    def invert_changeset(changeset_id)
+      LiteBucket.local_op(op: "changeset_invert", db_path: @db_path, id: changeset_id)
+    end
+
+    def apply_changeset(changeset_id, granularity: "column", on_conflict: "fail", conflict_overrides: nil, validate_sql: nil, dry_run: false)
+      req = {
+        op: "changeset_apply",
+        db_path: @db_path,
+        id: changeset_id,
+        granularity: granularity,
+        on_conflict: on_conflict,
+        dry_run: dry_run
+      }
+      req[:conflict_overrides] = conflict_overrides if conflict_overrides
+      req[:validate_sql] = validate_sql if validate_sql
+      LiteBucket.local_op(req)
+    end
+
+    def verify(target = "main")
+      LiteBucket.local_op(op: "verify", db_path: @db_path, target: target)
+    end
+
+    def query_readonly(sql, target: "main", max_rows: 200, timeout_ms: 2000)
+      LiteBucket.local_op(
+        op: "query_readonly",
+        db_path: @db_path,
+        target: target,
+        sql: sql,
+        max_rows: max_rows,
+        timeout_ms: timeout_ms
+      )
+    end
+
+    def recover_selective(from_rev_id:, target: "main", repair_branch_name: nil, tables: [], include_modified: false, include_fk_dependencies: true, validate_sql: [], ttl_secs: nil, actor: "ruby")
+      LiteBucket.local_op(
+        op: "recover_selective",
+        db_path: @db_path,
+        from_rev_id: from_rev_id,
+        target_branch: target,
+        repair_branch_name: repair_branch_name,
+        tables: tables,
+        include_modified: include_modified,
+        include_fk_dependencies: include_fk_dependencies,
+        validate_sql: validate_sql,
+        ttl_secs: ttl_secs,
+        actor: actor
+      )
+    end
+
+    def revert_revisions(from_rev_id:, to_rev_id:, target: "main", granularity: "column", on_conflict: "fail", validate_sql: nil, dry_run: false)
+      req = {
+        op: "revert_revisions",
+        db_path: @db_path,
+        from_rev_id: from_rev_id,
+        to_rev_id: to_rev_id,
+        target: target,
+        granularity: granularity,
+        on_conflict: on_conflict,
+        dry_run: dry_run
+      }
+      req[:validate_sql] = validate_sql if validate_sql
+      LiteBucket.local_op(req)
+    end
+
+    def restore_revision(rev_id, target: "main")
+      LiteBucket.local_op(op: "restore_revision", db_path: @db_path, rev_id: rev_id, target: target)
+    end
+
+    def audit_log(limit: 50)
+      LiteBucket.local_op(op: "audit_log", db_path: @db_path, limit: limit)
+    end
   end
+
+  # Universal domain-neutral alias (RFC §5)
+  BranchRepository = LocalRepo
 end

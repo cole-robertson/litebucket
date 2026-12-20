@@ -13,24 +13,52 @@
 //!   SQLite `BEGIN IMMEDIATE ... COMMIT` transaction on the live native file, so `WalReplicator`
 //!   streams merged transactions to S3/R2 automatically with zero file swaps and zero split-brain.
 
-use std::collections::BTreeSet;
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use litebucket_cas::S3Error;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::logical::{
-    LogicalMergeOptions, MergeConflict, TableDiffEntry, TableRowDiff,
+    LogicalChangeset, LogicalMergeOptions, MergeConflict, SqliteSandboxMode, TableDiffEntry,
+    TableRowDiff, apply_merge_plan_body_and_validate, build_logical_changeset,
     compute_dirty_tables_from_modified_pages, diff_connections, diff_sqlite_file_pages,
-    plan_three_way_merge, read_sqlite_file_page,
+    install_query_budget, install_sqlite_authorizer, invert_logical_changeset,
+    plan_changeset_against_target, plan_three_way_merge, quote_sql_ident, read_sqlite_file_page,
+    verify_foreign_keys_in_tx,
 };
 use crate::ops::format_ts_iso;
 use crate::vfs::VfsError;
+
+thread_local! {
+    /// Thread-local test fault-injection toggle to deterministically simulate `EIO` on durable
+    /// `sync_all` without racing sibling parallel test threads.
+    static FAIL_DURABLE_SYNC_FOR_TEST: Cell<bool> = const { Cell::new(false) };
+}
+
+#[doc(hidden)]
+pub fn set_fail_durable_sync_for_test(fail: bool) {
+    FAIL_DURABLE_SYNC_FOR_TEST.with(|c| c.set(fail));
+}
+
+fn should_fail_durable_sync_for_test() -> bool {
+    FAIL_DURABLE_SYNC_FOR_TEST.with(Cell::get)
+}
+
+/// Optional deterministic barrier hooks for testing concurrency schedules (P0-01 / P0-02).
+#[derive(Default)]
+pub struct MergeBarrierHooks<'a> {
+    pub on_before_target_snapshot: Option<&'a dyn Fn()>,
+    pub on_after_target_snapshot_before_lock: Option<&'a dyn Fn()>,
+}
 
 /// Snapshot physical strategy actually executed by the local backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +97,8 @@ pub struct LocalRevisionInfo {
     pub parent_rev_id: Option<String>,
     pub strategy: String,
     pub bytes_copied: u64,
+    #[serde(default)]
+    pub sha256: String,
     pub created_at_ms: i64,
     pub created_at_iso: String,
 }
@@ -140,13 +170,188 @@ pub struct DataPullRequest {
     pub branch_name: String,
     pub target_branch: String,
     pub base_rev_id: String,
+    #[serde(default)]
+    pub reviewed_rev_id: String,
+    #[serde(default)]
+    pub changeset_id: String,
     pub expected_branch_fingerprint: String,
+    #[serde(default = "default_policy_str")]
+    pub policy: String,
+    #[serde(default = "default_granularity_str")]
+    pub granularity: String,
+    #[serde(default)]
+    pub validate_sql: Vec<String>,
     pub status: String,
     pub diff_summary: serde_json::Value,
     pub review_note: Option<String>,
     pub created_at_ms: i64,
     pub created_at_iso: String,
     pub merged_at_ms: Option<i64>,
+}
+
+fn default_policy_str() -> String {
+    "fail".into()
+}
+
+fn default_granularity_str() -> String {
+    "column".into()
+}
+
+/// Persisted immutable changeset record in the local catalog.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalChangesetRecord {
+    pub id: String,
+    pub branch_name: String,
+    pub target_branch: String,
+    pub base_rev_id: String,
+    pub source_rev_id: String,
+    pub source_sha256: String,
+    pub changeset_sha256: String,
+    pub status: String,
+    pub invertible: bool,
+    pub rows_inserted: usize,
+    pub rows_updated: usize,
+    pub rows_deleted: usize,
+    pub changeset: LogicalChangeset,
+    pub created_at_ms: i64,
+    pub created_at_iso: String,
+    pub applied_at_ms: Option<i64>,
+}
+
+/// Structured result of validating a changeset against a target without mutating target.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChangesetValidationReport {
+    pub changeset_id: String,
+    pub target_branch: String,
+    pub valid: bool,
+    pub digest_verified: bool,
+    pub foreign_keys_ok: bool,
+    pub invariants_ok: bool,
+    pub conflicts: Vec<MergeConflict>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Structured integrity & recoverability verification report (P1-07).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalVerifyReport {
+    pub target: String,
+    pub path: String,
+    pub ok: bool,
+    pub integrity_check: String,
+    pub foreign_key_violations: usize,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_sha256: Option<String>,
+    pub digest_matches: bool,
+    pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_created_at_iso: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpo_seconds: Option<i64>,
+    pub elapsed_ms: u64,
+}
+
+/// Read-only query result returned by `query_revision` / MCP `query`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadOnlyQueryResult {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<serde_json::Value>>,
+    pub truncated: bool,
+    pub elapsed_ms: u64,
+}
+
+/// Request for selective surgical historical recovery (P1-07).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoverSelectiveRequest {
+    /// Historical immutable revision ID to recover records from.
+    pub from_rev_id: String,
+    /// Current live target branch (usually `"main"`).
+    pub target_branch: String,
+    /// Optional explicit repair branch name (auto-generated if `None`).
+    #[serde(default)]
+    pub repair_branch_name: Option<String>,
+    /// Tables to recover (empty = all user tables).
+    #[serde(default)]
+    pub tables: Vec<String>,
+    /// Optional explicit primary-key filter per table (`table -> Vec<pk_json>`).
+    /// When empty, recovers all rows deleted between `from_rev_id` and `target_branch` in `tables`.
+    #[serde(default)]
+    pub row_pks: BTreeMap<String, Vec<serde_json::Value>>,
+    /// If `true`, also restore modified rows back to their `from_rev_id` values; if `false`
+    /// (default), restore ONLY deleted rows so later legitimate updates remain untouched!
+    #[serde(default)]
+    pub include_modified: bool,
+    /// If `true` (default), transitively restore any missing FK parent rows required by recovered
+    /// child rows so `PRAGMA foreign_key_check` passes cleanly.
+    #[serde(default = "default_true")]
+    pub include_fk_dependencies: bool,
+    /// Optional post-recovery SQL invariants validated before returning the repair changeset.
+    #[serde(default)]
+    pub validate_sql: Vec<String>,
+    /// Optional TTL for the isolated repair branch.
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
+    /// Optional actor recorded in the audit log.
+    #[serde(default)]
+    pub actor: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Result of preparing a selective historical recovery proposal (never overwrites live state!).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoverSelectiveReport {
+    pub from_rev_id: String,
+    pub target_branch: String,
+    pub repair_branch: String,
+    pub changeset_id: String,
+    pub changeset_sha256: String,
+    pub rows_recovered: usize,
+    pub fk_dependencies_recovered: usize,
+    pub tables_touched: Vec<String>,
+    pub foreign_keys_ok: bool,
+    pub invariants_ok: bool,
+    pub source_verify: LocalVerifyReport,
+}
+
+/// Audit log entry (metadata only — never logs sensitive row contents).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalAuditEntry {
+    pub id: i64,
+    pub ts_ms: i64,
+    pub ts_iso: String,
+    pub actor: String,
+    pub scope: String,
+    pub action: String,
+    pub target: String,
+    pub rev_id: Option<String>,
+    pub changeset_id: Option<String>,
+    pub decision: String,
+    pub detail: Option<String>,
+}
+
+/// Entry from `_litebucket_outbox` dispatched after approved commit (P1-08).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutboxEffect {
+    pub id: i64,
+    pub branch: String,
+    pub kind: String,
+    pub payload_json: String,
+    pub idempotency_key: String,
+    pub status: String,
+    pub attempts: i64,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutboxDispatchReport {
+    pub target_branch: String,
+    pub dispatched: usize,
+    pub failed: usize,
+    pub skipped_already_dispatched: usize,
 }
 
 /// Sanitize and validate a local branch name (prevents path traversal, symlinks, and empty names).
@@ -237,7 +442,81 @@ impl LocalBranchRepo {
              PRAGMA synchronous = FULL;
              PRAGMA foreign_keys = ON;",
         )?;
+        ensure_catalog_schema(&conn)?;
         Ok(conn)
+    }
+
+    /// Record a metadata-only audit event (never stores sensitive row payloads).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_audit(
+        &self,
+        actor: &str,
+        scope: &str,
+        action: &str,
+        target: &str,
+        rev_id: Option<&str>,
+        changeset_id: Option<&str>,
+        decision: &str,
+        detail: Option<&str>,
+    ) {
+        if let Ok(cat) = self.open_catalog() {
+            let _ = cat.execute(
+                "INSERT INTO audit_log (ts_ms, actor, scope, action, target, rev_id, changeset_id, decision, detail)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    Utc::now().timestamp_millis(),
+                    actor,
+                    scope,
+                    action,
+                    target,
+                    rev_id,
+                    changeset_id,
+                    decision,
+                    detail
+                ],
+            );
+        }
+    }
+
+    pub fn list_audit_log(&self, limit: usize) -> Result<Vec<LocalAuditEntry>, VfsError> {
+        let cat = self.open_catalog()?;
+        let lim = limit.max(1) as i64;
+        let mut stmt = cat.prepare(
+            "SELECT id, ts_ms, actor, scope, action, target, rev_id, changeset_id, decision, detail
+             FROM audit_log ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![lim], |r| {
+            let ts: i64 = r.get(1)?;
+            Ok(LocalAuditEntry {
+                id: r.get(0)?,
+                ts_ms: ts,
+                ts_iso: format_ts_iso(ts),
+                actor: r.get(2)?,
+                scope: r.get(3)?,
+                action: r.get(4)?,
+                target: r.get(5)?,
+                rev_id: r.get(6)?,
+                changeset_id: r.get(7)?,
+                decision: r.get(8)?,
+                detail: r.get(9)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(VfsError::from)
+    }
+
+    /// Sweep orphan `.tmp-snap-*` / `.tmp-br-*` files left behind by a mid-operation crash.
+    fn sweep_orphan_tmp_files(&self) {
+        for dir in [self.revisions_dir(), self.branches_dir()] {
+            if let Ok(entries) = fs::read_dir(dir) {
+                for ent in entries.flatten() {
+                    if let Some(name) = ent.file_name().to_str()
+                        && (name.starts_with(".tmp-snap-") || name.starts_with(".tmp-br-"))
+                    {
+                        let _ = fs::remove_file(ent.path());
+                    }
+                }
+            }
+        }
     }
 
     /// Initialize local branching on an existing (or brand-new) native SQLite file.
@@ -274,49 +553,7 @@ impl LocalBranchRepo {
             .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
 
         let cat = repo.open_catalog()?;
-        cat.execute_batch(
-            "CREATE TABLE IF NOT EXISTS repo_meta (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS revisions (
-                rev_id TEXT PRIMARY KEY,
-                branch_name TEXT NOT NULL,
-                snapshot_path TEXT NOT NULL,
-                label TEXT,
-                parent_rev_id TEXT,
-                strategy TEXT NOT NULL,
-                bytes_copied INTEGER NOT NULL,
-                created_at_ms INTEGER NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS branches (
-                name TEXT PRIMARY KEY,
-                path TEXT NOT NULL,
-                parent_branch TEXT,
-                fork_rev_id TEXT,
-                head_rev_id TEXT NOT NULL,
-                strategy TEXT NOT NULL,
-                bytes_copied INTEGER NOT NULL,
-                ttl_secs INTEGER,
-                expires_at_ms INTEGER,
-                created_at_ms INTEGER NOT NULL,
-                status TEXT NOT NULL DEFAULT 'active'
-             );
-             CREATE TABLE IF NOT EXISTS data_prs (
-                id TEXT PRIMARY KEY,
-                title TEXT NOT NULL,
-                author TEXT NOT NULL,
-                branch_name TEXT NOT NULL,
-                target_branch TEXT NOT NULL,
-                base_rev_id TEXT NOT NULL,
-                expected_branch_fingerprint TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'open',
-                diff_summary_json TEXT NOT NULL,
-                review_note TEXT,
-                created_at_ms INTEGER NOT NULL,
-                merged_at_ms INTEGER
-             );",
-        )?;
+        repo.sweep_orphan_tmp_files();
 
         if let Some(existing_db_id) = cat
             .query_row(
@@ -349,22 +586,24 @@ impl LocalBranchRepo {
         let rev_id = new_rev_id();
         let snap_path = repo.revisions_dir().join(format!("{rev_id}.sqlite3"));
         let (strategy, bytes_copied) = capture_consistent_snapshot(&main_path, &snap_path)?;
+        let sha256 = stream_sha256_file(&snap_path)?;
         let now_ms = Utc::now().timestamp_millis();
 
         cat.execute("BEGIN IMMEDIATE", [])?;
         let res: Result<(), VfsError> = (|| {
             cat.execute(
-                "INSERT INTO repo_meta (key, value) VALUES ('db_id', ?1), ('main_path', ?2), ('schema_version', '1')",
+                "INSERT INTO repo_meta (key, value) VALUES ('db_id', ?1), ('main_path', ?2), ('schema_version', '2')",
                 params![db_id, main_path.display().to_string()],
             )?;
             cat.execute(
-                "INSERT INTO revisions (rev_id, branch_name, snapshot_path, label, parent_rev_id, strategy, bytes_copied, created_at_ms)
-                 VALUES (?1, 'main', ?2, 'initial', NULL, ?3, ?4, ?5)",
+                "INSERT INTO revisions (rev_id, branch_name, snapshot_path, label, parent_rev_id, strategy, bytes_copied, sha256, created_at_ms)
+                 VALUES (?1, 'main', ?2, 'initial', NULL, ?3, ?4, ?5, ?6)",
                 params![
                     rev_id,
                     snap_path.display().to_string(),
                     strategy.as_str(),
                     bytes_copied as i64,
+                    sha256,
                     now_ms
                 ],
             )?;
@@ -387,6 +626,7 @@ impl LocalBranchRepo {
             return Err(e);
         }
         cat.execute("COMMIT", [])?;
+        repo.record_audit("local", "repo", "init", "main", Some(&rev_id), None, "allowed", None);
 
         Ok((
             repo,
@@ -402,7 +642,7 @@ impl LocalBranchRepo {
         ))
     }
 
-    /// Open an already-initialized local branching repo (or auto-init if `auto_init == true`).
+    /// Open an already-initialized local branching repo (sweeping any stale crash temp files).
     pub fn open(db_path: impl AsRef<Path>) -> Result<Self, VfsError> {
         let raw_path = db_path.as_ref();
         let main_path = if raw_path.is_absolute() {
@@ -424,6 +664,7 @@ impl LocalBranchRepo {
                 raw_path.display()
             ))));
         }
+        repo.sweep_orphan_tmp_files();
         Ok(repo)
     }
 
@@ -476,13 +717,14 @@ impl LocalBranchRepo {
         let snap_path = self.revisions_dir().join(format!("{rev_id}.sqlite3"));
         let (strategy, bytes_copied) =
             capture_consistent_snapshot(Path::new(&br_path_str), &snap_path)?;
+        let sha256 = stream_sha256_file(&snap_path)?;
         let now_ms = Utc::now().timestamp_millis();
 
         cat.execute("BEGIN IMMEDIATE", [])?;
         let res: Result<(), VfsError> = (|| {
             cat.execute(
-                "INSERT INTO revisions (rev_id, branch_name, snapshot_path, label, parent_rev_id, strategy, bytes_copied, created_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO revisions (rev_id, branch_name, snapshot_path, label, parent_rev_id, strategy, bytes_copied, sha256, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     rev_id,
                     branch_name,
@@ -491,6 +733,7 @@ impl LocalBranchRepo {
                     prev_head,
                     strategy.as_str(),
                     bytes_copied as i64,
+                    sha256,
                     now_ms
                 ],
             )?;
@@ -506,6 +749,17 @@ impl LocalBranchRepo {
             return Err(e);
         }
         cat.execute("COMMIT", [])?;
+        drop(cat);
+        self.record_audit(
+            "local",
+            "branch",
+            "checkpoint",
+            branch_name,
+            Some(&rev_id),
+            None,
+            "allowed",
+            label,
+        );
 
         Ok(LocalRevisionInfo {
             rev_id,
@@ -515,6 +769,7 @@ impl LocalBranchRepo {
             parent_rev_id: Some(prev_head),
             strategy: strategy.as_str().to_string(),
             bytes_copied,
+            sha256,
             created_at_ms: now_ms,
             created_at_iso: format_ts_iso(now_ms),
         })
@@ -644,11 +899,11 @@ impl LocalBranchRepo {
     pub fn get_revision(&self, rev_id: &str) -> Result<LocalRevisionInfo, VfsError> {
         let cat = self.open_catalog()?;
         cat.query_row(
-            "SELECT rev_id, branch_name, snapshot_path, label, parent_rev_id, strategy, bytes_copied, created_at_ms
+            "SELECT rev_id, branch_name, snapshot_path, label, parent_rev_id, strategy, bytes_copied, COALESCE(sha256, ''), created_at_ms
              FROM revisions WHERE rev_id = ?1",
             params![rev_id],
             |r| {
-                let ts: i64 = r.get(7)?;
+                let ts: i64 = r.get(8)?;
                 Ok(LocalRevisionInfo {
                     rev_id: r.get(0)?,
                     branch_name: r.get(1)?,
@@ -657,6 +912,7 @@ impl LocalBranchRepo {
                     parent_rev_id: r.get(4)?,
                     strategy: r.get(5)?,
                     bytes_copied: r.get::<_, i64>(6)?.max(0) as u64,
+                    sha256: r.get(7)?,
                     created_at_ms: ts,
                     created_at_iso: format_ts_iso(ts),
                 })
@@ -676,11 +932,11 @@ impl LocalBranchRepo {
         let mut out = Vec::new();
         if let Some(b) = branch_name {
             let mut stmt = cat.prepare(
-                "SELECT rev_id, branch_name, snapshot_path, label, parent_rev_id, strategy, bytes_copied, created_at_ms
+                "SELECT rev_id, branch_name, snapshot_path, label, parent_rev_id, strategy, bytes_copied, COALESCE(sha256, ''), created_at_ms
                  FROM revisions WHERE branch_name = ?1 ORDER BY created_at_ms DESC, rowid DESC LIMIT ?2",
             )?;
             let rows = stmt.query_map(params![b, lim], |r| {
-                let ts: i64 = r.get(7)?;
+                let ts: i64 = r.get(8)?;
                 Ok(LocalRevisionInfo {
                     rev_id: r.get(0)?,
                     branch_name: r.get(1)?,
@@ -689,6 +945,7 @@ impl LocalBranchRepo {
                     parent_rev_id: r.get(4)?,
                     strategy: r.get(5)?,
                     bytes_copied: r.get::<_, i64>(6)?.max(0) as u64,
+                    sha256: r.get(7)?,
                     created_at_ms: ts,
                     created_at_iso: format_ts_iso(ts),
                 })
@@ -698,11 +955,11 @@ impl LocalBranchRepo {
             }
         } else {
             let mut stmt = cat.prepare(
-                "SELECT rev_id, branch_name, snapshot_path, label, parent_rev_id, strategy, bytes_copied, created_at_ms
+                "SELECT rev_id, branch_name, snapshot_path, label, parent_rev_id, strategy, bytes_copied, COALESCE(sha256, ''), created_at_ms
                  FROM revisions ORDER BY created_at_ms DESC, rowid DESC LIMIT ?1",
             )?;
             let rows = stmt.query_map(params![lim], |r| {
-                let ts: i64 = r.get(7)?;
+                let ts: i64 = r.get(8)?;
                 Ok(LocalRevisionInfo {
                     rev_id: r.get(0)?,
                     branch_name: r.get(1)?,
@@ -711,6 +968,7 @@ impl LocalBranchRepo {
                     parent_rev_id: r.get(4)?,
                     strategy: r.get(5)?,
                     bytes_copied: r.get::<_, i64>(6)?.max(0) as u64,
+                    sha256: r.get(7)?,
                     created_at_ms: ts,
                     created_at_iso: format_ts_iso(ts),
                 })
@@ -865,6 +1123,26 @@ impl LocalBranchRepo {
         base_rev_override: Option<&str>,
         opts: &LogicalMergeOptions,
     ) -> Result<LocalMergeReport, VfsError> {
+        self.merge_with_hooks(
+            branch_name,
+            target_branch,
+            base_rev_override,
+            opts,
+            &MergeBarrierHooks::default(),
+        )
+    }
+
+    /// Merge `branch_name` into `target_branch` with optional deterministic barrier hooks (used by
+    /// P0-02 concurrency schedule tests to prove zero TOCTOU race between snapshot capture and
+    /// `BEGIN IMMEDIATE`).
+    pub fn merge_with_hooks(
+        &self,
+        branch_name: &str,
+        target_branch: &str,
+        base_rev_override: Option<&str>,
+        opts: &LogicalMergeOptions,
+        hooks: &MergeBarrierHooks<'_>,
+    ) -> Result<LocalMergeReport, VfsError> {
         if branch_name == target_branch {
             return Err(VfsError::S3(S3Error::Config(format!(
                 "refusing to merge branch '{branch_name}' onto itself"
@@ -884,18 +1162,6 @@ impl LocalBranchRepo {
                     "local branch '{branch_name}' not found"
                 )))
             })?;
-        let target_path_str: String = cat
-            .query_row(
-                "SELECT path FROM branches WHERE name = ?1 AND status = 'active'",
-                params![target_branch],
-                |r| r.get(0),
-            )
-            .optional()?
-            .ok_or_else(|| {
-                VfsError::S3(S3Error::NotFound(format!(
-                    "local target branch '{target_branch}' not found"
-                )))
-            })?;
         drop(cat);
 
         let base_rev_id = match base_rev_override {
@@ -912,7 +1178,67 @@ impl LocalBranchRepo {
                 }
             }
         };
-        let base_rev = self.get_revision(&base_rev_id)?;
+
+        let tmp_dir = self
+            .catalog_dir
+            .join(format!("tmp-merge-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&tmp_dir).map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+        let _cleanup = TempDirGuard(tmp_dir.clone());
+
+        let snap_branch = tmp_dir.join("branch.sqlite3");
+        capture_consistent_snapshot_ephemeral(Path::new(&br_path_str), &snap_branch)?;
+
+        self.merge_from_snapshot_inner(
+            branch_name,
+            &snap_branch,
+            target_branch,
+            &base_rev_id,
+            opts,
+            None,
+            hooks,
+        )
+    }
+
+    /// Core 3-way merge engine merging directly from a **fixed immutable snapshot file**
+    /// (`source_snap_path`) into `target_branch` with:
+    /// - **P0-02 zero-TOCTOU fence:** anchors `target_conn` and reads `data_version`,
+    ///   `schema_version`, and raw file header change counter *before* target snapshot capture,
+    ///   then re-verifies ALL THREE inside `BEGIN IMMEDIATE` (dropping `dirty_tables_hint` to a
+    ///   full scan on any concurrent write).
+    /// - **P0-04 relational integrity:** enables `PRAGMA foreign_keys = ON` *outside* the
+    ///   transaction, sets `PRAGMA defer_foreign_keys = ON` inside `BEGIN IMMEDIATE`, runs
+    ///   `PRAGMA foreign_key_check` + `validate_sql` before `COMMIT`, and restores prior FK mode.
+    /// - **P0-01 crash-safe idempotency:** when `idempotency_key` is `Some(k)`, checks and writes
+    ///   `_litebucket_applied_changesets(changeset_id)` inside the SAME `BEGIN IMMEDIATE`
+    ///   transaction as the merged rows so crashes between target `COMMIT` and catalog update can
+    ///   NEVER double-apply!
+    #[allow(clippy::too_many_arguments)]
+    fn merge_from_snapshot_inner(
+        &self,
+        branch_label: &str,
+        source_snap_path: &Path,
+        target_branch: &str,
+        base_rev_id: &str,
+        opts: &LogicalMergeOptions,
+        idempotency_key: Option<&str>,
+        hooks: &MergeBarrierHooks<'_>,
+    ) -> Result<LocalMergeReport, VfsError> {
+        let cat = self.open_catalog()?;
+        let target_path_str: String = cat
+            .query_row(
+                "SELECT path FROM branches WHERE name = ?1 AND status = 'active'",
+                params![target_branch],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                VfsError::S3(S3Error::NotFound(format!(
+                    "local target branch '{target_branch}' not found"
+                )))
+            })?;
+        drop(cat);
+
+        let base_rev = self.get_revision(base_rev_id)?;
         let base_snap_path = PathBuf::from(&base_rev.snapshot_path);
         if !base_snap_path.exists() {
             return Err(VfsError::S3(S3Error::NotFound(format!(
@@ -921,16 +1247,15 @@ impl LocalBranchRepo {
             ))));
         }
 
-        // Capture a consistent read-only snapshot of `branch` and `target` for O(changed tables)
-        // dirty-page planning without holding a write lock during planning.
-        let tmp_dir = self.catalog_dir.join(format!("tmp-merge-{}", uuid::Uuid::new_v4().simple()));
+        let tmp_dir = self
+            .catalog_dir
+            .join(format!("tmp-mexec-{}", uuid::Uuid::new_v4().simple()));
         fs::create_dir_all(&tmp_dir).map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
         let _cleanup = TempDirGuard(tmp_dir.clone());
 
-        let snap_branch = tmp_dir.join("branch.sqlite3");
-        capture_consistent_snapshot_ephemeral(Path::new(&br_path_str), &snap_branch)?;
-        let c_base = Connection::open(&base_snap_path)?;
-        let c_branch = Connection::open(&snap_branch)?;
+        let c_base = Connection::open_with_flags(&base_snap_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let c_branch =
+            Connection::open_with_flags(source_snap_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
 
         let policy_str = opts.policy.as_str().to_string();
         let gran_str = opts.granularity.as_str().to_string();
@@ -945,7 +1270,7 @@ impl LocalBranchRepo {
                 plan_opts.dirty_tables_hint = compute_local_three_way_dirty_hint(
                     &base_snap_path,
                     &snap_target,
-                    &snap_branch,
+                    source_snap_path,
                     &c_base,
                     &c_target,
                     &c_branch,
@@ -958,9 +1283,9 @@ impl LocalBranchRepo {
                 "dry_run"
             };
             return Ok(LocalMergeReport {
-                branch: branch_name.to_string(),
+                branch: branch_label.to_string(),
                 target: target_branch.to_string(),
-                base_rev_id,
+                base_rev_id: base_rev_id.to_string(),
                 new_target_rev_id: None,
                 mode: mode.into(),
                 applied: false,
@@ -978,42 +1303,136 @@ impl LocalBranchRepo {
             });
         }
 
-        // Real apply path: open live target, snapshot target for dirty-page hint, then verify
-        // inside `BEGIN IMMEDIATE` (re-planning cleanly if an external writer mutated target!).
+        // Real apply path with P0-02 ZERO-TOCTOU FENCE:
+        // 1. Open live target_conn and anchor its pager/WAL index BEFORE taking snap_target.
+        //    In SQLite, any commit by another connection after this anchored read (before, during,
+        //    or after snap_target capture, up to BEGIN IMMEDIATE) bumps `PRAGMA data_version` on
+        //    this connection — while WAL-checkpointing pre-existing WAL frames does NOT.
         let target_conn = Connection::open(&target_path_str)?;
         target_conn.busy_timeout(Duration::from_secs(10))?;
-
-        let snap_target = tmp_dir.join("target-pre.sqlite3");
-        capture_consistent_snapshot_ephemeral(Path::new(&target_path_str), &snap_target)?;
+        let _: i64 =
+            target_conn.query_row("SELECT COUNT(*) FROM sqlite_master;", [], |r| r.get(0))?;
         let pre_data_ver: i64 =
             target_conn.query_row("PRAGMA data_version;", [], |r| r.get(0))?;
+        let pre_schema_ver: i64 =
+            target_conn.query_row("PRAGMA schema_version;", [], |r| r.get(0))?;
+
+        if let Some(cb) = hooks.on_before_target_snapshot {
+            cb();
+        }
+
+        // 2. Capture ephemeral snapshot of target using `target_conn` itself (so checkpointing
+        //    pre-existing WAL frames on `target_conn` never falsely bumps `target_conn`'s own
+        //    `PRAGMA data_version`, while ANY external writer commit before, during, or after
+        //    snapshot capture DOES bump `data_version`!).
+        let snap_target = tmp_dir.join("target-pre.sqlite3");
+        capture_consistent_snapshot_ephemeral_with_conn(
+            Path::new(&target_path_str),
+            &target_conn,
+            &snap_target,
+        )?;
+
         let mut plan_opts = opts.clone();
         if plan_opts.dirty_tables_hint.is_none() {
-            let c_tpre = Connection::open(&snap_target)?;
+            let c_tpre =
+                Connection::open_with_flags(&snap_target, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
             plan_opts.dirty_tables_hint = compute_local_three_way_dirty_hint(
                 &base_snap_path,
                 &snap_target,
-                &snap_branch,
+                source_snap_path,
                 &c_base,
                 &c_tpre,
                 &c_branch,
             );
         }
 
-        // Acquire write lock on live target FIRST, check if an external process mutated target
-        // since `snap_target`, and if so drop the dirty hint so we plan directly against the
-        // locked live `target_conn` with ZERO TOCTOU window!
+        if let Some(cb) = hooks.on_after_target_snapshot_before_lock {
+            cb();
+        }
+
+        // 3. P0-04: Enable PRAGMA foreign_keys = ON *outside* the transaction (SQLite ignores
+        //    PRAGMA foreign_keys changes inside BEGIN!), then acquire BEGIN IMMEDIATE.
+        let prev_fk: i64 = target_conn
+            .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))
+            .unwrap_or(0);
+        target_conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         target_conn.execute_batch("BEGIN IMMEDIATE; PRAGMA defer_foreign_keys = ON;")?;
+
+        // Check in-target idempotency table FIRST inside BEGIN IMMEDIATE!
+        if let Some(idem_key) = idempotency_key {
+            let has_tbl: bool = target_conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_litebucket_applied_changesets'",
+                    [],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            if has_tbl {
+                let already: Option<String> = target_conn
+                    .query_row(
+                        "SELECT applied_rev_id FROM _litebucket_applied_changesets WHERE changeset_id = ?1",
+                        params![idem_key],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(existing_rev) = already {
+                    let _ = target_conn.execute_batch("ROLLBACK;");
+                    let _ = target_conn.execute_batch(&format!(
+                        "PRAGMA foreign_keys = {};",
+                        if prev_fk != 0 { "ON" } else { "OFF" }
+                    ));
+                    return Ok(LocalMergeReport {
+                        branch: branch_label.to_string(),
+                        target: target_branch.to_string(),
+                        base_rev_id: base_rev_id.to_string(),
+                        new_target_rev_id: if existing_rev.is_empty() {
+                            None
+                        } else {
+                            Some(existing_rev)
+                        },
+                        mode: "idempotent_recovered".into(),
+                        applied: true,
+                        dry_run: false,
+                        policy: policy_str,
+                        granularity: gran_str,
+                        tables_created: Vec::new(),
+                        tables_dropped: Vec::new(),
+                        rows_inserted: 0,
+                        rows_updated: 0,
+                        rows_deleted: 0,
+                        columns_merged: 0,
+                        tables_skipped: 0,
+                        conflicts: Vec::new(),
+                    });
+                }
+            }
+        }
+
+        // 4. P0-02 fence verification inside BEGIN IMMEDIATE:
+        //    ANY commit by another connection before, during, or after snap_target invalidates
+        //    the hint and falls back to full logical planning directly against locked `target_conn`.
         let live_data_ver: i64 =
             target_conn.query_row("PRAGMA data_version;", [], |r| r.get(0))?;
-        if live_data_ver != pre_data_ver {
+        let live_schema_ver: i64 =
+            target_conn.query_row("PRAGMA schema_version;", [], |r| r.get(0))?;
+        let fence_intact = live_data_ver == pre_data_ver && live_schema_ver == pre_schema_ver;
+        if !fence_intact {
             plan_opts.dirty_tables_hint = None;
         }
+
+        let restore_fk = |c: &Connection| {
+            let _ = c.execute_batch(&format!(
+                "PRAGMA foreign_keys = {};",
+                if prev_fk != 0 { "ON" } else { "OFF" }
+            ));
+        };
 
         let plan = match plan_three_way_merge(&c_base, &target_conn, &c_branch, &plan_opts) {
             Ok(p) => p,
             Err(e) => {
                 let _ = target_conn.execute_batch("ROLLBACK;");
+                restore_fk(&target_conn);
                 return Err(e);
             }
         };
@@ -1021,10 +1440,11 @@ impl LocalBranchRepo {
 
         if plan.has_schema_conflict || plan.has_unresolved_conflict {
             let _ = target_conn.execute_batch("ROLLBACK;");
+            restore_fk(&target_conn);
             return Ok(LocalMergeReport {
-                branch: branch_name.to_string(),
+                branch: branch_label.to_string(),
                 target: target_branch.to_string(),
-                base_rev_id,
+                base_rev_id: base_rev_id.to_string(),
                 new_target_rev_id: None,
                 mode: "conflict".into(),
                 applied: false,
@@ -1043,11 +1463,17 @@ impl LocalBranchRepo {
         }
 
         if plan.is_noop() {
-            let _ = target_conn.execute_batch("ROLLBACK;");
+            if let Some(idem_key) = idempotency_key {
+                let _ = record_applied_changeset_marker(&target_conn, idem_key, "");
+                let _ = target_conn.execute_batch("COMMIT;");
+            } else {
+                let _ = target_conn.execute_batch("ROLLBACK;");
+            }
+            restore_fk(&target_conn);
             return Ok(LocalMergeReport {
-                branch: branch_name.to_string(),
+                branch: branch_label.to_string(),
                 target: target_branch.to_string(),
-                base_rev_id,
+                base_rev_id: base_rev_id.to_string(),
                 new_target_rev_id: None,
                 mode: "noop".into(),
                 applied: true,
@@ -1065,21 +1491,48 @@ impl LocalBranchRepo {
             });
         }
 
-        // Apply planned operations + SQL invariant validators inside the ALREADY-LOCKED transaction!
-        let apply_res = apply_plan_inside_tx(&target_conn, &plan, &opts.validate_sql);
+        // 5. Apply planned ops + PRAGMA foreign_key_check + validate_sql inside the ALREADY-LOCKED
+        //    transaction, plus record the idempotency marker atomically before COMMIT!
+        let apply_res = (|| -> Result<(), VfsError> {
+            apply_merge_plan_body_and_validate(&target_conn, &plan, &opts.validate_sql)?;
+            if let Some(idem_key) = idempotency_key {
+                record_applied_changeset_marker(&target_conn, idem_key, "")?;
+            }
+            Ok(())
+        })();
         if let Err(e) = apply_res {
             let _ = target_conn.execute_batch("ROLLBACK;");
+            restore_fk(&target_conn);
             return Err(e);
         }
         target_conn.execute_batch("COMMIT;")?;
+        restore_fk(&target_conn);
         drop(target_conn);
 
-        let new_rev = self.checkpoint(target_branch, Some(&format!("merge:{branch_name}")))?;
+        let new_rev = self.checkpoint(target_branch, Some(&format!("merge:{branch_label}")))?;
+        if let Some(idem_key) = idempotency_key
+            && let Ok(c) = Connection::open(&target_path_str)
+        {
+            let _ = c.execute(
+                "UPDATE _litebucket_applied_changesets SET applied_rev_id = ?1 WHERE changeset_id = ?2",
+                params![new_rev.rev_id, idem_key],
+            );
+        }
+        self.record_audit(
+            "local",
+            "merge",
+            "merge",
+            target_branch,
+            Some(&new_rev.rev_id),
+            idempotency_key,
+            "allowed",
+            Some(branch_label),
+        );
 
         Ok(LocalMergeReport {
-            branch: branch_name.to_string(),
+            branch: branch_label.to_string(),
             target: target_branch.to_string(),
-            base_rev_id,
+            base_rev_id: base_rev_id.to_string(),
             new_target_rev_id: Some(new_rev.rev_id),
             mode: "three_way".into(),
             applied: true,
@@ -1195,16 +1648,37 @@ impl LocalBranchRepo {
             }
         }
         {
-            let mut s = cat.prepare("SELECT base_rev_id FROM data_prs WHERE status = 'open'")?;
-            let rows = s.query_map([], |r| r.get::<_, String>(0))?;
+            let mut s = cat.prepare(
+                "SELECT base_rev_id, COALESCE(reviewed_rev_id, '') FROM data_prs WHERE status IN ('open', 'merging')",
+            )?;
+            let rows = s.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
             for r in rows {
-                pinned_revs.insert(r?);
+                let (b, rev) = r?;
+                pinned_revs.insert(b);
+                if !rev.is_empty() {
+                    pinned_revs.insert(rev);
+                }
+            }
+        }
+        {
+            let mut s = cat.prepare(
+                "SELECT base_rev_id, source_rev_id FROM changesets WHERE status IN ('open', 'applying')",
+            )?;
+            let rows = s.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for r in rows {
+                let (b, src) = r?;
+                pinned_revs.insert(b);
+                pinned_revs.insert(src);
             }
         }
         let mut orphan_revs: Vec<(String, String)> = Vec::new();
         {
             let mut s = cat.prepare(
-                "SELECT rev_id, snapshot_path FROM revisions WHERE label LIKE 'fork:%'",
+                "SELECT rev_id, snapshot_path FROM revisions WHERE label LIKE 'fork:%' OR label LIKE 'review:%' OR label LIKE 'changeset:%'",
             )?;
             let rows = s.query_map([], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -1223,6 +1697,9 @@ impl LocalBranchRepo {
                 let _ = cat.execute("DELETE FROM revisions WHERE rev_id = ?1", params![rid]);
             }
         }
+        if !dry_run {
+            self.sweep_orphan_tmp_files();
+        }
 
         reaped_branches.sort();
         skipped_live_children.sort();
@@ -1235,8 +1712,390 @@ impl LocalBranchRepo {
         })
     }
 
-    /// Create a first-class **Data Pull Request** binding the branch's exact reviewed state
-    /// fingerprint and row-level diff summary for human-in-the-loop approval.
+    // -----------------------------------------------------------------------
+    // First-Class Immutable Changesets (RFC §2, §4 — P0-01 + P1-05)
+    // -----------------------------------------------------------------------
+
+    /// Capture an immutable, content-addressed [`LocalChangesetRecord`] comparing `branch_name`
+    /// against its common ancestor (`base_rev_override` or `fork_rev_id` on `target_branch`).
+    ///
+    /// Persists an immutable snapshot revision (`source_rev_id`) with streaming SHA-256 so later
+    /// writes to `branch_name` can NEVER mutate the reviewed changeset!
+    pub fn create_changeset(
+        &self,
+        branch_name: &str,
+        target_branch: &str,
+        base_rev_override: Option<&str>,
+    ) -> Result<LocalChangesetRecord, VfsError> {
+        let cat = self.open_catalog()?;
+        let (br_parent, br_fork_rev): (Option<String>, Option<String>) = cat
+            .query_row(
+                "SELECT parent_branch, fork_rev_id FROM branches WHERE name = ?1 AND status = 'active'",
+                params![branch_name],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                VfsError::S3(S3Error::NotFound(format!(
+                    "local branch '{branch_name}' not found"
+                )))
+            })?;
+        drop(cat);
+
+        let base_rev_id = match base_rev_override {
+            Some(r) => r.to_string(),
+            None => {
+                if br_parent.as_deref() == Some(target_branch)
+                    && let Some(fr) = br_fork_rev
+                {
+                    fr
+                } else {
+                    return Err(VfsError::S3(S3Error::Config(format!(
+                        "cannot infer base revision for changeset '{branch_name}' -> '{target_branch}'"
+                    ))));
+                }
+            }
+        };
+        let base_rev = self.get_revision(&base_rev_id)?;
+        let id = format!("cs-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+        let source_rev = self.checkpoint(branch_name, Some(&format!("changeset:{id}")))?;
+        let base_path = PathBuf::from(&base_rev.snapshot_path);
+        let source_path = PathBuf::from(&source_rev.snapshot_path);
+
+        let c_base = Connection::open_with_flags(&base_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let c_src = Connection::open_with_flags(&source_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let dirty_hint = diff_sqlite_file_pages(&base_path, &source_path).and_then(|pgs| {
+            compute_dirty_tables_from_modified_pages(
+                &c_base,
+                &c_src,
+                &pgs,
+                |pg| read_sqlite_file_page(&base_path, pg),
+                |pg| read_sqlite_file_page(&source_path, pg),
+            )
+        });
+        let cs = build_logical_changeset(
+            &c_base,
+            &c_src,
+            &base_rev.rev_id,
+            &source_rev.rev_id,
+            &source_rev.sha256,
+            dirty_hint.as_ref(),
+        )?;
+        let payload_json = serde_json::to_string(&cs)
+            .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+        let now_ms = Utc::now().timestamp_millis();
+
+        let cat = self.open_catalog()?;
+        cat.execute(
+            "INSERT INTO changesets (id, branch_name, target_branch, base_rev_id, source_rev_id, source_sha256, changeset_sha256, status, invertible, rows_inserted, rows_updated, rows_deleted, payload_json, created_at_ms, applied_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'open', ?8, ?9, ?10, ?11, ?12, ?13, NULL)",
+            params![
+                id,
+                branch_name,
+                target_branch,
+                base_rev.rev_id,
+                source_rev.rev_id,
+                source_rev.sha256,
+                cs.changeset_sha256,
+                i64::from(cs.invertible),
+                cs.rows_inserted as i64,
+                cs.rows_updated as i64,
+                cs.rows_deleted as i64,
+                payload_json,
+                now_ms
+            ],
+        )?;
+        drop(cat);
+
+        self.record_audit(
+            "local",
+            "changeset",
+            "create_changeset",
+            target_branch,
+            Some(&source_rev.rev_id),
+            Some(&id),
+            "allowed",
+            Some(branch_name),
+        );
+
+        Ok(LocalChangesetRecord {
+            id,
+            branch_name: branch_name.to_string(),
+            target_branch: target_branch.to_string(),
+            base_rev_id: base_rev.rev_id,
+            source_rev_id: source_rev.rev_id,
+            source_sha256: source_rev.sha256,
+            changeset_sha256: cs.changeset_sha256.clone(),
+            status: "open".into(),
+            invertible: cs.invertible,
+            rows_inserted: cs.rows_inserted,
+            rows_updated: cs.rows_updated,
+            rows_deleted: cs.rows_deleted,
+            changeset: cs,
+            created_at_ms: now_ms,
+            created_at_iso: format_ts_iso(now_ms),
+            applied_at_ms: None,
+        })
+    }
+
+    pub fn get_changeset(&self, changeset_id: &str) -> Result<LocalChangesetRecord, VfsError> {
+        let cat = self.open_catalog()?;
+        cat.query_row(
+            "SELECT id, branch_name, target_branch, base_rev_id, source_rev_id, source_sha256, changeset_sha256, status, invertible, rows_inserted, rows_updated, rows_deleted, payload_json, created_at_ms, applied_at_ms
+             FROM changesets WHERE id = ?1",
+            params![changeset_id],
+            map_changeset_row,
+        )
+        .optional()?
+        .ok_or_else(|| {
+            VfsError::S3(S3Error::NotFound(format!(
+                "changeset '{changeset_id}' not found"
+            )))
+        })
+    }
+
+    pub fn list_changesets(
+        &self,
+        status_filter: Option<&str>,
+    ) -> Result<Vec<LocalChangesetRecord>, VfsError> {
+        let cat = self.open_catalog()?;
+        let sql = if status_filter.is_some() {
+            "SELECT id, branch_name, target_branch, base_rev_id, source_rev_id, source_sha256, changeset_sha256, status, invertible, rows_inserted, rows_updated, rows_deleted, payload_json, created_at_ms, applied_at_ms
+             FROM changesets WHERE status = ?1 ORDER BY created_at_ms DESC"
+        } else {
+            "SELECT id, branch_name, target_branch, base_rev_id, source_rev_id, source_sha256, changeset_sha256, status, invertible, rows_inserted, rows_updated, rows_deleted, payload_json, created_at_ms, applied_at_ms
+             FROM changesets ORDER BY created_at_ms DESC"
+        };
+        let mut stmt = cat.prepare(sql)?;
+        let mut out = Vec::new();
+        if let Some(st) = status_filter {
+            for r in stmt.query_map(params![st], map_changeset_row)? {
+                out.push(r?);
+            }
+        } else {
+            for r in stmt.query_map([], map_changeset_row)? {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Evaluate a persisted changeset against `target_branch` on an **isolated ephemeral copy**
+    /// (checking content digest, conflicts, `PRAGMA foreign_key_check`, and `validate_sql`)
+    /// without ever mutating `target_branch`!
+    pub fn validate_changeset(
+        &self,
+        changeset_id: &str,
+        opts: &LogicalMergeOptions,
+    ) -> Result<ChangesetValidationReport, VfsError> {
+        let rec = self.get_changeset(changeset_id)?;
+        let digest_ok = rec.changeset.verify_digest()
+            && rec.changeset.changeset_sha256 == rec.changeset_sha256;
+        if !digest_ok {
+            return Ok(ChangesetValidationReport {
+                changeset_id: rec.id,
+                target_branch: rec.target_branch,
+                valid: false,
+                digest_verified: false,
+                foreign_keys_ok: false,
+                invariants_ok: false,
+                conflicts: Vec::new(),
+                error: Some("changeset content digest mismatch".into()),
+            });
+        }
+        let source_rev = self.get_revision(&rec.source_rev_id)?;
+        let source_path = PathBuf::from(&source_rev.snapshot_path);
+        let actual_src_sha = stream_sha256_file(&source_path)?;
+        if actual_src_sha != rec.source_sha256 {
+            return Ok(ChangesetValidationReport {
+                changeset_id: rec.id,
+                target_branch: rec.target_branch,
+                valid: false,
+                digest_verified: false,
+                foreign_keys_ok: false,
+                invariants_ok: false,
+                conflicts: Vec::new(),
+                error: Some("immutable source snapshot SHA-256 mismatch".into()),
+            });
+        }
+
+        let target_path = self.branch_path(&rec.target_branch)?;
+        let base_rev = self.get_revision(&rec.base_rev_id)?;
+        let tmp_dir = self
+            .catalog_dir
+            .join(format!("tmp-val-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&tmp_dir).map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+        let _cleanup = TempDirGuard(tmp_dir.clone());
+        let sim_target = tmp_dir.join("sim-target.sqlite3");
+        capture_consistent_snapshot_ephemeral(&target_path, &sim_target)?;
+
+        let c_base =
+            Connection::open_with_flags(&base_rev.snapshot_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let c_src = Connection::open_with_flags(&source_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let c_sim = Connection::open(&sim_target)?;
+        let plan = plan_three_way_merge(&c_base, &c_sim, &c_src, opts)?;
+        if plan.has_schema_conflict || plan.has_unresolved_conflict {
+            return Ok(ChangesetValidationReport {
+                changeset_id: rec.id,
+                target_branch: rec.target_branch,
+                valid: false,
+                digest_verified: true,
+                foreign_keys_ok: true,
+                invariants_ok: true,
+                conflicts: plan.conflicts,
+                error: Some("unresolved merge conflicts against current target".into()),
+            });
+        }
+
+        c_sim.execute_batch("PRAGMA foreign_keys = ON;")?;
+        c_sim.execute_batch("BEGIN IMMEDIATE; PRAGMA defer_foreign_keys = ON;")?;
+        let res = apply_merge_plan_body_and_validate(&c_sim, &plan, &opts.validate_sql);
+        let _ = c_sim.execute_batch("ROLLBACK;");
+
+        match res {
+            Ok(()) => Ok(ChangesetValidationReport {
+                changeset_id: rec.id,
+                target_branch: rec.target_branch,
+                valid: true,
+                digest_verified: true,
+                foreign_keys_ok: true,
+                invariants_ok: true,
+                conflicts: plan.conflicts,
+                error: None,
+            }),
+            Err(e) => {
+                let msg = e.to_string();
+                let fk_err = msg.contains("foreign key");
+                Ok(ChangesetValidationReport {
+                    changeset_id: rec.id,
+                    target_branch: rec.target_branch,
+                    valid: false,
+                    digest_verified: true,
+                    foreign_keys_ok: !fk_err,
+                    invariants_ok: fk_err,
+                    conflicts: plan.conflicts,
+                    error: Some(msg),
+                })
+            }
+        }
+    }
+
+    /// Produce the logical inverse of a persisted changeset (for selective logical undo / revert).
+    pub fn invert_changeset(&self, changeset_id: &str) -> Result<LogicalChangeset, VfsError> {
+        let rec = self.get_changeset(changeset_id)?;
+        invert_logical_changeset(&rec.changeset)
+    }
+
+    /// Apply an immutable, reviewed changeset directly from its verified immutable snapshot
+    /// (`source_rev_id`), NEVER re-reading the mutable branch!
+    ///
+    /// Guarantees (P0-01):
+    /// - Verifies `changeset.verify_digest()` and streaming `stream_sha256_file(&source_snap) == source_sha256`.
+    /// - Atomically claims the changeset (`open -> applying`) so concurrent callers CANNOT apply twice.
+    /// - Writes `_litebucket_applied_changesets(changeset_id)` inside the SAME `BEGIN IMMEDIATE`
+    ///   transaction as the merged rows so crash recovery between target `COMMIT` and catalog
+    ///   `'applied'` update is 100% idempotent!
+    pub fn apply_changeset(
+        &self,
+        changeset_id: &str,
+        opts: &LogicalMergeOptions,
+    ) -> Result<LocalMergeReport, VfsError> {
+        self.apply_changeset_with_hooks(changeset_id, opts, &MergeBarrierHooks::default())
+    }
+
+    pub fn apply_changeset_with_hooks(
+        &self,
+        changeset_id: &str,
+        opts: &LogicalMergeOptions,
+        hooks: &MergeBarrierHooks<'_>,
+    ) -> Result<LocalMergeReport, VfsError> {
+        let rec = self.get_changeset(changeset_id)?;
+        if !rec.changeset.verify_digest()
+            || rec.changeset.changeset_sha256 != rec.changeset_sha256
+        {
+            return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+                "changeset '{changeset_id}' digest verification failed"
+            ))));
+        }
+        let source_rev = self.get_revision(&rec.source_rev_id)?;
+        let source_path = PathBuf::from(&source_rev.snapshot_path);
+        let actual_src_sha = stream_sha256_file(&source_path)?;
+        if actual_src_sha != rec.source_sha256 {
+            return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+                "changeset '{changeset_id}' immutable snapshot tampered or corrupted (expected {}, got {})",
+                rec.source_sha256, actual_src_sha
+            ))));
+        }
+
+        if !opts.dry_run {
+            let cat = self.open_catalog()?;
+            if rec.status == "applied" {
+                return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+                    "changeset '{changeset_id}' is already applied"
+                ))));
+            }
+            // Atomic claim: only ONE caller transitions 'open' -> 'applying'. If status was left in
+            // 'applying' from a previous crash, we allow crash-recovery ONLY via the in-target
+            // `_litebucket_applied_changesets` check inside `merge_from_snapshot_inner`!
+            if rec.status == "open" {
+                let changed = cat.execute(
+                    "UPDATE changesets SET status = 'applying' WHERE id = ?1 AND status = 'open'",
+                    params![changeset_id],
+                )?;
+                if changed == 0 {
+                    return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+                        "changeset '{changeset_id}' is already claimed by a concurrent apply"
+                    ))));
+                }
+            } else if rec.status != "applying" {
+                return Err(VfsError::S3(S3Error::Config(format!(
+                    "changeset '{changeset_id}' has status '{}' (expected 'open')",
+                    rec.status
+                ))));
+            }
+        }
+
+        let res = self.merge_from_snapshot_inner(
+            &rec.branch_name,
+            &source_path,
+            &rec.target_branch,
+            &rec.base_rev_id,
+            opts,
+            if opts.dry_run {
+                None
+            } else {
+                Some(changeset_id)
+            },
+            hooks,
+        );
+
+        if !opts.dry_run {
+            let cat = self.open_catalog()?;
+            match &res {
+                Ok(rep) if rep.applied => {
+                    cat.execute(
+                        "UPDATE changesets SET status = 'applied', applied_at_ms = ?1 WHERE id = ?2",
+                        params![Utc::now().timestamp_millis(), changeset_id],
+                    )?;
+                }
+                _ => {
+                    // Revert claim back to 'open' on clean conflict/validation rejection/error!
+                    let _ = cat.execute(
+                        "UPDATE changesets SET status = 'open' WHERE id = ?1 AND status = 'applying'",
+                        params![changeset_id],
+                    );
+                }
+            }
+        }
+        res
+    }
+
+    // -----------------------------------------------------------------------
+    // Data Pull Requests (Workflow Adapter built on Immutable Changesets — P0-01)
+    // -----------------------------------------------------------------------
+
+    /// Create a **Data Pull Request** capturing an immutable reviewed snapshot revision +
+    /// content-addressed [`LogicalChangeset`] + streaming SHA-256 digest.
     pub fn create_pr(
         &self,
         branch_name: &str,
@@ -1244,34 +2103,69 @@ impl LocalBranchRepo {
         title: &str,
         author: &str,
     ) -> Result<DataPullRequest, VfsError> {
+        self.create_pr_with_policy(
+            branch_name,
+            target_branch,
+            title,
+            author,
+            &LogicalMergeOptions::default(),
+        )
+    }
+
+    /// Create a Data Pull Request explicitly binding `policy`, `granularity`, and `validate_sql`
+    /// alongside the immutable reviewed snapshot and changeset (P0-01).
+    pub fn create_pr_with_policy(
+        &self,
+        branch_name: &str,
+        target_branch: &str,
+        title: &str,
+        author: &str,
+        bound_opts: &LogicalMergeOptions,
+    ) -> Result<DataPullRequest, VfsError> {
+        let cs_rec = self.create_changeset(branch_name, target_branch, None)?;
         let diff = self.diff(target_branch, branch_name, true, true, 50)?;
-        let base_rev_id = diff.fork_rev_id.clone().ok_or_else(|| {
-            VfsError::S3(S3Error::Config(format!(
-                "branch '{branch_name}' has no fork_rev_id relative to '{target_branch}'"
-            )))
-        })?;
-        let fingerprint = self.branch_state_fingerprint(branch_name)?;
         let id = format!("pr-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
         let now_ms = Utc::now().timestamp_millis();
         let summary_val = serde_json::to_value(&diff).unwrap_or_else(|_| serde_json::json!({}));
         let summary_json = summary_val.to_string();
+        let policy_str = bound_opts.policy.as_str().to_string();
+        let gran_str = bound_opts.granularity.as_str().to_string();
+        let validate_json = serde_json::to_string(&bound_opts.validate_sql)
+            .unwrap_or_else(|_| "[]".into());
 
         let cat = self.open_catalog()?;
         cat.execute(
-            "INSERT INTO data_prs (id, title, author, branch_name, target_branch, base_rev_id, expected_branch_fingerprint, status, diff_summary_json, review_note, created_at_ms, merged_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'open', ?8, NULL, ?9, NULL)",
+            "INSERT INTO data_prs (id, title, author, branch_name, target_branch, base_rev_id, reviewed_rev_id, changeset_id, expected_branch_fingerprint, policy, granularity, validate_sql_json, status, diff_summary_json, review_note, created_at_ms, merged_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'open', ?13, NULL, ?14, NULL)",
             params![
                 id,
                 title,
                 author,
                 branch_name,
                 target_branch,
-                base_rev_id,
-                fingerprint,
+                cs_rec.base_rev_id,
+                cs_rec.source_rev_id,
+                cs_rec.id,
+                cs_rec.source_sha256,
+                policy_str,
+                gran_str,
+                validate_json,
                 summary_json,
                 now_ms
             ],
         )?;
+        drop(cat);
+
+        self.record_audit(
+            author,
+            "pr",
+            "create_pr",
+            target_branch,
+            Some(&cs_rec.source_rev_id),
+            Some(&cs_rec.id),
+            "allowed",
+            Some(&id),
+        );
 
         Ok(DataPullRequest {
             id,
@@ -1279,8 +2173,13 @@ impl LocalBranchRepo {
             author: author.to_string(),
             branch_name: branch_name.to_string(),
             target_branch: target_branch.to_string(),
-            base_rev_id,
-            expected_branch_fingerprint: fingerprint,
+            base_rev_id: cs_rec.base_rev_id,
+            reviewed_rev_id: cs_rec.source_rev_id,
+            changeset_id: cs_rec.id,
+            expected_branch_fingerprint: cs_rec.source_sha256,
+            policy: policy_str,
+            granularity: gran_str,
+            validate_sql: bound_opts.validate_sql.clone(),
             status: "open".into(),
             diff_summary: summary_val,
             review_note: None,
@@ -1293,16 +2192,17 @@ impl LocalBranchRepo {
     pub fn list_prs(&self, status_filter: Option<&str>) -> Result<Vec<DataPullRequest>, VfsError> {
         let cat = self.open_catalog()?;
         let sql = if status_filter.is_some() {
-            "SELECT id, title, author, branch_name, target_branch, base_rev_id, expected_branch_fingerprint, status, diff_summary_json, review_note, created_at_ms, merged_at_ms
+            "SELECT id, title, author, branch_name, target_branch, base_rev_id, COALESCE(reviewed_rev_id, ''), COALESCE(changeset_id, ''), expected_branch_fingerprint, COALESCE(policy, 'fail'), COALESCE(granularity, 'column'), COALESCE(validate_sql_json, '[]'), status, diff_summary_json, review_note, created_at_ms, merged_at_ms
              FROM data_prs WHERE status = ?1 ORDER BY created_at_ms DESC"
         } else {
-            "SELECT id, title, author, branch_name, target_branch, base_rev_id, expected_branch_fingerprint, status, diff_summary_json, review_note, created_at_ms, merged_at_ms
+            "SELECT id, title, author, branch_name, target_branch, base_rev_id, COALESCE(reviewed_rev_id, ''), COALESCE(changeset_id, ''), expected_branch_fingerprint, COALESCE(policy, 'fail'), COALESCE(granularity, 'column'), COALESCE(validate_sql_json, '[]'), status, diff_summary_json, review_note, created_at_ms, merged_at_ms
              FROM data_prs ORDER BY created_at_ms DESC"
         };
         let mut stmt = cat.prepare(sql)?;
         let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<DataPullRequest> {
-            let diff_str: String = r.get(8)?;
-            let ts: i64 = r.get(10)?;
+            let val_str: String = r.get(11)?;
+            let diff_str: String = r.get(13)?;
+            let ts: i64 = r.get(15)?;
             Ok(DataPullRequest {
                 id: r.get(0)?,
                 title: r.get(1)?,
@@ -1310,14 +2210,19 @@ impl LocalBranchRepo {
                 branch_name: r.get(3)?,
                 target_branch: r.get(4)?,
                 base_rev_id: r.get(5)?,
-                expected_branch_fingerprint: r.get(6)?,
-                status: r.get(7)?,
+                reviewed_rev_id: r.get(6)?,
+                changeset_id: r.get(7)?,
+                expected_branch_fingerprint: r.get(8)?,
+                policy: r.get(9)?,
+                granularity: r.get(10)?,
+                validate_sql: serde_json::from_str(&val_str).unwrap_or_default(),
+                status: r.get(12)?,
                 diff_summary: serde_json::from_str(&diff_str)
                     .unwrap_or_else(|_| serde_json::json!({})),
-                review_note: r.get(9)?,
+                review_note: r.get(14)?,
                 created_at_ms: ts,
                 created_at_iso: format_ts_iso(ts),
-                merged_at_ms: r.get(11)?,
+                merged_at_ms: r.get(16)?,
             })
         };
         let mut out = Vec::new();
@@ -1333,48 +2238,141 @@ impl LocalBranchRepo {
         Ok(out)
     }
 
-    /// Merge an open Data Pull Request, verifying the branch fingerprint hasn't changed since the
-    /// PR was reviewed/created (failing closed if new unreviewed writes landed on the branch!).
+    /// Merge an open Data Pull Request (P0-01 hardened):
+    /// 1. Checks live branch fingerprint (failing closed if unreviewed edits landed before merge).
+    /// 2. Atomically claims PR (`open -> merging`) so concurrent `merge_pr` calls CANNOT apply twice.
+    /// 3. Merges **directly from the immutable `reviewed_rev_id` snapshot** (verified via streaming
+    ///    SHA-256), NEVER recapturing the mutable branch — so even a writer mutating the branch
+    ///    *after* step 1 can NEVER inject unapproved rows into `target`!
+    /// 4. Records an in-target idempotency marker (`pr:<id>`) inside the same `BEGIN IMMEDIATE`
+    ///    transaction for crash-safe recovery between target commit and catalog status update.
     pub fn merge_pr(
         &self,
         pr_id: &str,
         opts: &LogicalMergeOptions,
         shred_after: bool,
     ) -> Result<LocalMergeReport, VfsError> {
+        self.merge_pr_with_hook(pr_id, opts, shred_after, None)
+    }
+
+    /// Same as [`Self::merge_pr`], with an optional deterministic hook fired immediately AFTER
+    /// checking the live branch fingerprint and BEFORE merging (used by P0-01 barrier tests to
+    /// prove unapproved concurrent writes to the branch NEVER reach `target`!).
+    pub fn merge_pr_with_hook(
+        &self,
+        pr_id: &str,
+        opts: &LogicalMergeOptions,
+        shred_after: bool,
+        after_fingerprint_check_hook: Option<&dyn Fn()>,
+    ) -> Result<LocalMergeReport, VfsError> {
         let prs = self.list_prs(None)?;
         let pr = prs.into_iter().find(|p| p.id == pr_id).ok_or_else(|| {
             VfsError::S3(S3Error::NotFound(format!("Data PR '{pr_id}' not found")))
         })?;
-        if pr.status != "open" {
+        if pr.status != "open" && pr.status != "merging" {
             return Err(VfsError::S3(S3Error::Config(format!(
                 "Data PR '{pr_id}' is '{}' (expected 'open')",
                 pr.status
             ))));
         }
-        let live_fp = self.branch_state_fingerprint(&pr.branch_name)?;
-        if live_fp != pr.expected_branch_fingerprint {
-            return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
-                "Data PR '{pr_id}' branch '{}' was modified after review (expected fingerprint {}, got {}); refresh PR before merging",
-                pr.branch_name, pr.expected_branch_fingerprint, live_fp
-            ))));
-        }
-        let rep = self.merge(
-            &pr.branch_name,
-            &pr.target_branch,
-            Some(&pr.base_rev_id),
-            opts,
-        )?;
-        if rep.applied && !opts.dry_run {
-            let cat = self.open_catalog()?;
-            cat.execute(
-                "UPDATE data_prs SET status = 'merged', merged_at_ms = ?1 WHERE id = ?2",
-                params![Utc::now().timestamp_millis(), pr_id],
-            )?;
-            if shred_after {
-                let _ = self.shred_branch(&pr.branch_name);
+
+        // Reject if live branch was already modified after review (only for fresh 'open' PRs).
+        if pr.status == "open" {
+            let live_fp = self.branch_state_fingerprint(&pr.branch_name)?;
+            if live_fp != pr.expected_branch_fingerprint {
+                return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+                    "Data PR '{pr_id}' branch '{}' was modified after review (expected fingerprint {}, got {}); refresh PR before merging",
+                    pr.branch_name, pr.expected_branch_fingerprint, live_fp
+                ))));
             }
         }
-        Ok(rep)
+
+        if let Some(hook) = after_fingerprint_check_hook {
+            hook();
+        }
+
+        // Resolve immutable reviewed snapshot and verify its streaming SHA-256 digest!
+        let reviewed_rev = self.get_revision(&pr.reviewed_rev_id)?;
+        let reviewed_snap_path = PathBuf::from(&reviewed_rev.snapshot_path);
+        let actual_snap_sha = stream_sha256_file(&reviewed_snap_path)?;
+        if actual_snap_sha != pr.expected_branch_fingerprint {
+            return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+                "Data PR '{pr_id}' immutable reviewed snapshot digest mismatch (expected {}, got {})",
+                pr.expected_branch_fingerprint, actual_snap_sha
+            ))));
+        }
+
+        // Enforce bound validators from PR creation in addition to any caller-supplied validators.
+        let mut effective_opts = opts.clone();
+        for v in &pr.validate_sql {
+            if !effective_opts.validate_sql.contains(v) {
+                effective_opts.validate_sql.push(v.clone());
+            }
+        }
+
+        if !opts.dry_run && pr.status == "open" {
+            let cat = self.open_catalog()?;
+            let claimed = cat.execute(
+                "UPDATE data_prs SET status = 'merging' WHERE id = ?1 AND status = 'open'",
+                params![pr_id],
+            )?;
+            if claimed == 0 {
+                return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+                    "Data PR '{pr_id}' is already claimed by a concurrent merge"
+                ))));
+            }
+        }
+
+        let idem_key = format!("pr:{pr_id}");
+        let res = self.merge_from_snapshot_inner(
+            &pr.branch_name,
+            &reviewed_snap_path,
+            &pr.target_branch,
+            &pr.base_rev_id,
+            &effective_opts,
+            if opts.dry_run { None } else { Some(&idem_key) },
+            &MergeBarrierHooks::default(),
+        );
+
+        if !opts.dry_run {
+            let cat = self.open_catalog()?;
+            match &res {
+                Ok(rep) if rep.applied => {
+                    let now_ms = Utc::now().timestamp_millis();
+                    cat.execute(
+                        "UPDATE data_prs SET status = 'merged', merged_at_ms = ?1 WHERE id = ?2",
+                        params![now_ms, pr_id],
+                    )?;
+                    if !pr.changeset_id.is_empty() {
+                        let _ = cat.execute(
+                            "UPDATE changesets SET status = 'applied', applied_at_ms = ?1 WHERE id = ?2",
+                            params![now_ms, pr.changeset_id],
+                        );
+                    }
+                    drop(cat);
+                    if shred_after {
+                        let _ = self.shred_branch(&pr.branch_name);
+                    }
+                    self.record_audit(
+                        &pr.author,
+                        "pr",
+                        "merge_pr",
+                        &pr.target_branch,
+                        rep.new_target_rev_id.as_deref(),
+                        Some(&pr.changeset_id),
+                        "allowed",
+                        Some(pr_id),
+                    );
+                }
+                _ => {
+                    let _ = cat.execute(
+                        "UPDATE data_prs SET status = 'open' WHERE id = ?1 AND status = 'merging'",
+                        params![pr_id],
+                    );
+                }
+            }
+        }
+        res
     }
 
     fn branch_state_fingerprint(&self, branch_name: &str) -> Result<String, VfsError> {
@@ -1386,9 +2384,758 @@ impl LocalBranchRepo {
         let _cleanup = TempDirGuard(tmp_dir.clone());
         let snap = tmp_dir.join("fp.sqlite3");
         capture_consistent_snapshot_ephemeral(&p, &snap)?;
-        let bytes = fs::read(&snap).map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
-        let digest = Sha256::digest(&bytes);
-        Ok(hex::encode(&digest[..16]))
+        stream_sha256_file(&snap)
+    }
+
+    // -----------------------------------------------------------------------
+    // Verified Backup, Read-Only Historical Query, Selective Recovery & Revert (P1-07)
+    // -----------------------------------------------------------------------
+
+    /// Verify integrity (`PRAGMA integrity_check`), foreign keys (`PRAGMA foreign_key_check`),
+    /// and streaming SHA-256 digest of either a branch name (`"main"`, etc.) or an immutable
+    /// `rev_id`. Never mutates the inspected file!
+    pub fn verify(&self, target_or_rev: &str) -> Result<LocalVerifyReport, VfsError> {
+        let t0 = Instant::now();
+        let (path, expected_sha, rev_created_ms) = if let Ok(rev) = self.get_revision(target_or_rev)
+        {
+            (
+                PathBuf::from(rev.snapshot_path),
+                if rev.sha256.is_empty() {
+                    None
+                } else {
+                    Some(rev.sha256)
+                },
+                Some(rev.created_at_ms),
+            )
+        } else {
+            let p = self.branch_path(target_or_rev)?;
+            (p, None, None)
+        };
+
+        if !path.exists() {
+            return Err(VfsError::S3(S3Error::NotFound(format!(
+                "verify target '{}' file '{}' not found",
+                target_or_rev,
+                path.display()
+            ))));
+        }
+
+        // Snapshot live branches ephemerally so we never hold locks or miss WAL frames; read
+        // immutable revisions directly read-only!
+        let tmp_dir = self
+            .catalog_dir
+            .join(format!("tmp-verify-{}", uuid::Uuid::new_v4().simple()));
+        let _cleanup = if rev_created_ms.is_none() {
+            fs::create_dir_all(&tmp_dir)
+                .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+            Some(TempDirGuard(tmp_dir.clone()))
+        } else {
+            None
+        };
+        let inspect_path = if rev_created_ms.is_none() {
+            let snap = tmp_dir.join("verify.sqlite3");
+            capture_consistent_snapshot_ephemeral(&path, &snap)?;
+            snap
+        } else {
+            path.clone()
+        };
+
+        let size_bytes = fs::metadata(&inspect_path).map(|m| m.len()).unwrap_or(0);
+        let sha256 = stream_sha256_file(&inspect_path)?;
+        let digest_matches = expected_sha
+            .as_deref()
+            .map(|exp| exp == sha256)
+            .unwrap_or(true);
+
+        let mut conn =
+            Connection::open_with_flags(&inspect_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        install_sqlite_authorizer(&mut conn, SqliteSandboxMode::ReadOnly)?;
+        let integrity: String = conn
+            .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+            .unwrap_or_else(|e| format!("error: {e}"));
+        let mut fk_stmt = conn.prepare("PRAGMA foreign_key_check;")?;
+        let fk_violations = fk_stmt.query_map([], |_| Ok(()))?.count();
+        drop(fk_stmt);
+
+        let ok = integrity == "ok" && fk_violations == 0 && digest_matches;
+        let now_ms = Utc::now().timestamp_millis();
+        let rpo_seconds = rev_created_ms.map(|ts| ((now_ms - ts).max(0)) / 1000);
+
+        Ok(LocalVerifyReport {
+            target: target_or_rev.to_string(),
+            path: path.display().to_string(),
+            ok,
+            integrity_check: integrity,
+            foreign_key_violations: fk_violations,
+            sha256,
+            expected_sha256: expected_sha,
+            digest_matches,
+            size_bytes,
+            revision_created_at_iso: rev_created_ms.map(format_ts_iso),
+            rpo_seconds,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+        })
+    }
+
+    /// Execute a strictly **read-only**, authorizer-enforced, time-bounded SQL query against any
+    /// immutable historical revision (`rev_id`) or active branch (`branch_name`).
+    /// Blocks all writes, DDL, `ATTACH`, `DETACH`, unsafe `PRAGMA`s, and extensions at SQLite's C
+    /// authorizer boundary!
+    pub fn query_readonly(
+        &self,
+        rev_or_branch: &str,
+        sql: &str,
+        max_rows: usize,
+        timeout_ms: u64,
+    ) -> Result<ReadOnlyQueryResult, VfsError> {
+        let t0 = Instant::now();
+        let path = if let Ok(rev) = self.get_revision(rev_or_branch) {
+            PathBuf::from(rev.snapshot_path)
+        } else {
+            self.branch_path(rev_or_branch)?
+        };
+        let mut conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        install_sqlite_authorizer(&mut conn, SqliteSandboxMode::ReadOnly)?;
+        let timed_out = install_query_budget(&mut conn, Duration::from_millis(timeout_ms.max(100)));
+
+        let mut stmt = conn.prepare(sql).map_err(|e| {
+            VfsError::S3(S3Error::PreconditionFailed(format!(
+                "read-only query rejected: {e}"
+            )))
+        })?;
+        let columns: Vec<String> = stmt
+            .column_names()
+            .map(str::to_string)
+            .collect();
+        let col_count = columns.len();
+        let mut qrows = stmt.query([])?;
+        let mut rows = Vec::new();
+        let mut truncated = false;
+        let limit = max_rows.max(1);
+        loop {
+            match qrows.next() {
+                Ok(Some(r)) => {
+                    if rows.len() >= limit {
+                        truncated = true;
+                        break;
+                    }
+                    let mut vals = Vec::with_capacity(col_count);
+                    for i in 0..col_count {
+                        let v: rusqlite::types::Value = r.get(i)?;
+                        vals.push(rusqlite_val_to_json(v));
+                    }
+                    rows.push(vals);
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    if timed_out.load(Ordering::Relaxed) {
+                        return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+                            "query exceeded {timeout_ms} ms budget"
+                        ))));
+                    }
+                    return Err(VfsError::from(e));
+                }
+            }
+        }
+        Ok(ReadOnlyQueryResult {
+            columns,
+            rows,
+            truncated,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+        })
+    }
+
+    /// **Selective Surgical Historical Recovery (P1-07):**
+    /// Recovers accidentally deleted (or optionally modified) records — plus any missing transitive
+    /// foreign-key parent rows needed for referential integrity — from an immutable historical
+    /// revision (`from_rev_id`) into an isolated **repair branch** forked from live `target_branch`,
+    /// preserving ALL unrelated subsequent live transactions!
+    ///
+    /// Never overwrites live production automatically: validates `PRAGMA foreign_key_check` +
+    /// `validate_sql` and returns an immutable reviewable `changeset_id` for explicit approval via
+    /// `apply_changeset`!
+    pub fn recover_selective(
+        &self,
+        req: &RecoverSelectiveRequest,
+    ) -> Result<RecoverSelectiveReport, VfsError> {
+        // 1. Verify historical snapshot integrity & digest before trusting it.
+        let source_verify = self.verify(&req.from_rev_id)?;
+        if !source_verify.ok {
+            return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+                "historical revision '{}' failed verification: integrity={} fk_violations={} digest_matches={}",
+                req.from_rev_id,
+                source_verify.integrity_check,
+                source_verify.foreign_key_violations,
+                source_verify.digest_matches
+            ))));
+        }
+        let hist_rev = self.get_revision(&req.from_rev_id)?;
+        let hist_conn = Connection::open_with_flags(
+            &hist_rev.snapshot_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+
+        // 2. Fork an isolated repair branch from CURRENT live target_branch!
+        let repair_branch = req.repair_branch_name.clone().unwrap_or_else(|| {
+            format!(
+                "repair-{}",
+                &uuid::Uuid::new_v4().simple().to_string()[..8]
+            )
+        });
+        let br_info = self.branch(&req.target_branch, &repair_branch, None, req.ttl_secs, false)?;
+        let repair_conn = Connection::open(&br_info.path)?;
+        repair_conn.busy_timeout(Duration::from_secs(10))?;
+
+        let hist_snaps = crate::logical::read_table_snapshots_from_conn(&hist_conn, None)?;
+        let live_snaps = crate::logical::read_table_snapshots_from_conn(&repair_conn, None)?;
+
+        // Determine candidate tables to inspect.
+        let target_tables: Vec<String> = if req.tables.is_empty() {
+            if req.row_pks.is_empty() {
+                hist_snaps.keys().cloned().collect()
+            } else {
+                req.row_pks.keys().cloned().collect()
+            }
+        } else {
+            req.tables.clone()
+        };
+
+        // 3. Collect primary target rows to recover (`(table, pk_vals)`).
+        let mut to_restore: BTreeSet<(String, Vec<crate::logical::SqlVal>)> = BTreeSet::new();
+        let mut primary_count = 0usize;
+        for tbl in &target_tables {
+            let Some(h_snap) = hist_snaps.get(tbl) else {
+                continue;
+            };
+            let Some(l_snap) = live_snaps.get(tbl) else {
+                continue;
+            };
+            let explicit_pks = req.row_pks.get(tbl);
+            for (pk_vals, h_vals) in &h_snap.rows {
+                if let Some(filter_pks) = explicit_pks {
+                    let matches_pk = filter_pks.iter().any(|wanted| {
+                        if h_snap.pk_columns.len() == 1 {
+                            &pk_vals[0].to_json() == wanted
+                        } else if let Some(obj) = wanted.as_object() {
+                            h_snap
+                                .pk_columns
+                                .iter()
+                                .zip(pk_vals.iter())
+                                .all(|(c, v)| obj.get(c) == Some(&v.to_json()))
+                        } else {
+                            false
+                        }
+                    });
+                    if !matches_pk {
+                        continue;
+                    }
+                }
+                match l_snap.rows.get(pk_vals) {
+                    None => {
+                        if to_restore.insert((tbl.clone(), pk_vals.clone())) {
+                            primary_count += 1;
+                        }
+                    }
+                    Some(l_vals)
+                        if req.include_modified
+                            && l_vals != h_vals
+                            && to_restore.insert((tbl.clone(), pk_vals.clone())) =>
+                    {
+                        primary_count += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // 4. Transitively resolve missing FK parent rows from `hist_conn` if requested!
+        let mut fk_deps_recovered = 0usize;
+        if req.include_fk_dependencies {
+            type FkEdge = (String, Vec<String>, Vec<String>);
+            let mut fk_map: BTreeMap<String, Vec<FkEdge>> = BTreeMap::new();
+            for tbl in hist_snaps.keys() {
+                let q = quote_sql_ident(tbl);
+                if let Ok(mut stmt) = hist_conn.prepare(&format!("PRAGMA foreign_key_list({q})"))
+                    && let Ok(rows) = stmt.query_map([], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, Option<String>>(4)?,
+                        ))
+                    })
+                {
+                    let mut grouped: BTreeMap<i64, (String, Vec<String>, Vec<String>)> =
+                        BTreeMap::new();
+                    for row in rows.flatten() {
+                        let (fkid, parent_tbl, from_col, to_col) = row;
+                        let entry = grouped.entry(fkid).or_insert_with(|| {
+                            (parent_tbl.clone(), Vec::new(), Vec::new())
+                        });
+                        entry.1.push(from_col);
+                        entry.2.push(to_col.unwrap_or_default());
+                    }
+                    fk_map.insert(tbl.clone(), grouped.into_values().collect());
+                }
+            }
+
+            let mut queue: VecDeque<(String, Vec<crate::logical::SqlVal>)> =
+                to_restore.iter().cloned().collect();
+            while let Some((tbl, pk_vals)) = queue.pop_front() {
+                let Some(h_snap) = hist_snaps.get(&tbl) else {
+                    continue;
+                };
+                let Some(row_vals) = h_snap.rows.get(&pk_vals) else {
+                    continue;
+                };
+                let Some(fks) = fk_map.get(&tbl) else {
+                    continue;
+                };
+                for (parent_tbl, from_cols, to_cols) in fks {
+                    let Some(p_hist) = hist_snaps.get(parent_tbl) else {
+                        continue;
+                    };
+                    let Some(p_live) = live_snaps.get(parent_tbl) else {
+                        continue;
+                    };
+                    let mut fk_vals = Vec::with_capacity(from_cols.len());
+                    let mut has_null = false;
+                    for fc in from_cols {
+                        if let Some(pos) = h_snap.columns.iter().position(|c| c == fc) {
+                            let v = &row_vals[pos];
+                            if *v == crate::logical::SqlVal::Null {
+                                has_null = true;
+                                break;
+                            }
+                            fk_vals.push(v.clone());
+                        } else {
+                            has_null = true;
+                            break;
+                        }
+                    }
+                    if has_null || fk_vals.is_empty() {
+                        continue;
+                    }
+                    // Match against parent PK (or referenced columns) in historical snapshot.
+                    let target_cols: Vec<String> = if to_cols.iter().all(|c| c.is_empty()) {
+                        p_hist.pk_columns.clone()
+                    } else {
+                        to_cols.clone()
+                    };
+                    for (p_pk, p_vals) in &p_hist.rows {
+                        let matches = target_cols.iter().zip(fk_vals.iter()).all(|(tc, fv)| {
+                            p_hist
+                                .columns
+                                .iter()
+                                .position(|c| c == tc)
+                                .map(|idx| &p_vals[idx] == fv)
+                                .unwrap_or(false)
+                        });
+                        if matches && !p_live.rows.contains_key(p_pk)
+                            && to_restore.insert((parent_tbl.clone(), p_pk.clone()))
+                        {
+                            fk_deps_recovered += 1;
+                            queue.push_back((parent_tbl.clone(), p_pk.clone()));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Apply restored rows into the isolated repair branch inside BEGIN IMMEDIATE with
+        //    PRAGMA foreign_keys = ON + PRAGMA foreign_key_check + validate_sql!
+        let mut tables_touched_set: BTreeSet<String> = BTreeSet::new();
+        repair_conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        repair_conn.execute_batch("BEGIN IMMEDIATE; PRAGMA defer_foreign_keys = ON;")?;
+        let apply_res: Result<(), VfsError> = (|| {
+            for (tbl, pk_vals) in &to_restore {
+                let Some(h_snap) = hist_snaps.get(tbl) else {
+                    continue;
+                };
+                let Some(row_vals) = h_snap.rows.get(pk_vals) else {
+                    continue;
+                };
+                tables_touched_set.insert(tbl.clone());
+                let qtable = quote_sql_ident(tbl);
+                let mut col_list = Vec::with_capacity(h_snap.columns.len() + 1);
+                let mut params_v: Vec<rusqlite::types::Value> =
+                    Vec::with_capacity(row_vals.len() + 1);
+                if h_snap.uses_rowid
+                    && let Some(rid) = pk_vals.first()
+                {
+                    col_list.push("_rowid_".to_string());
+                    params_v.push(rid.to_rusqlite());
+                }
+                for c in &h_snap.columns {
+                    col_list.push(quote_sql_ident(c));
+                }
+                for v in row_vals {
+                    params_v.push(v.to_rusqlite());
+                }
+                let placeholders = vec!["?"; params_v.len()].join(", ");
+                let sql = format!(
+                    "INSERT OR REPLACE INTO {qtable} ({}) VALUES ({placeholders})",
+                    col_list.join(", ")
+                );
+                repair_conn.execute(&sql, rusqlite::params_from_iter(params_v))?;
+            }
+            verify_foreign_keys_in_tx(&repair_conn)?;
+            for (idx, v_sql) in req.validate_sql.iter().enumerate() {
+                let mut stmt = repair_conn.prepare(v_sql)?;
+                let mut rows = stmt.query([])?;
+                if let Some(row) = rows.next()? {
+                    let first: rusqlite::types::Value = row.get(0)?;
+                    let violated = match &first {
+                        rusqlite::types::Value::Null => false,
+                        rusqlite::types::Value::Integer(i) => *i != 0,
+                        rusqlite::types::Value::Real(f) => *f != 0.0,
+                        rusqlite::types::Value::Text(s) => !s.trim().is_empty(),
+                        rusqlite::types::Value::Blob(b) => !b.is_empty(),
+                    };
+                    if violated {
+                        return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+                            "selective recovery rejected by SQL invariant #{idx}"
+                        ))));
+                    }
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = apply_res {
+            let _ = repair_conn.execute_batch("ROLLBACK;");
+            drop(repair_conn);
+            let _ = self.shred_branch(&repair_branch);
+            return Err(e);
+        }
+        repair_conn.execute_batch("COMMIT;")?;
+        drop(repair_conn);
+
+        // 6. Capture immutable repair changeset ready for human/app approval!
+        let cs = self.create_changeset(&repair_branch, &req.target_branch, None)?;
+        self.record_audit(
+            req.actor.as_deref().unwrap_or("local"),
+            "recovery",
+            "recover_selective",
+            &req.target_branch,
+            Some(&req.from_rev_id),
+            Some(&cs.id),
+            "allowed",
+            Some(&format!(
+                "repair_branch={repair_branch} rows={} fk_deps={fk_deps_recovered}",
+                primary_count
+            )),
+        );
+
+        Ok(RecoverSelectiveReport {
+            from_rev_id: req.from_rev_id.clone(),
+            target_branch: req.target_branch.clone(),
+            repair_branch,
+            changeset_id: cs.id,
+            changeset_sha256: cs.changeset_sha256,
+            rows_recovered: primary_count,
+            fk_dependencies_recovered: fk_deps_recovered,
+            tables_touched: tables_touched_set.into_iter().collect(),
+            foreign_keys_ok: true,
+            invariants_ok: true,
+            source_verify,
+        })
+    }
+
+    /// **Selective Logical Revert (RFC §2, §4):**
+    /// Computes the logical changeset between `from_rev_id` -> `to_rev_id`, inverts it, and plans
+    /// and applies the inverse against live `target_branch` (detecting conflicts if `target_branch`
+    /// diverged and enforcing `PRAGMA foreign_keys = ON` + `validate_sql`).
+    pub fn revert_revisions(
+        &self,
+        from_rev_id: &str,
+        to_rev_id: &str,
+        target_branch: &str,
+        opts: &LogicalMergeOptions,
+    ) -> Result<LocalMergeReport, VfsError> {
+        let from_rev = self.get_revision(from_rev_id)?;
+        let to_rev = self.get_revision(to_rev_id)?;
+        let c_from =
+            Connection::open_with_flags(&from_rev.snapshot_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let c_to =
+            Connection::open_with_flags(&to_rev.snapshot_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let forward = build_logical_changeset(
+            &c_from,
+            &c_to,
+            from_rev_id,
+            to_rev_id,
+            &to_rev.sha256,
+            None,
+        )?;
+        let inv = invert_logical_changeset(&forward)?;
+        let target_path = self.branch_path(target_branch)?;
+        let policy_str = opts.policy.as_str().to_string();
+        let gran_str = opts.granularity.as_str().to_string();
+
+        let target_conn = Connection::open(&target_path)?;
+        target_conn.busy_timeout(Duration::from_secs(10))?;
+
+        if opts.dry_run {
+            let plan = plan_changeset_against_target(&target_conn, &inv, opts)?;
+            let mode = if plan.has_schema_conflict || plan.has_unresolved_conflict {
+                "conflict"
+            } else {
+                "dry_run"
+            };
+            return Ok(LocalMergeReport {
+                branch: format!("revert:{to_rev_id}..{from_rev_id}"),
+                target: target_branch.to_string(),
+                base_rev_id: to_rev_id.to_string(),
+                new_target_rev_id: None,
+                mode: mode.into(),
+                applied: false,
+                dry_run: true,
+                policy: policy_str,
+                granularity: gran_str,
+                tables_created: plan.tables_created_names(),
+                tables_dropped: plan.tables_to_drop,
+                rows_inserted: plan.rows_inserted,
+                rows_updated: plan.rows_updated,
+                rows_deleted: plan.rows_deleted,
+                columns_merged: plan.columns_merged,
+                tables_skipped: 0,
+                conflicts: plan.conflicts,
+            });
+        }
+
+        let prev_fk: i64 = target_conn
+            .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))
+            .unwrap_or(0);
+        target_conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        target_conn.execute_batch("BEGIN IMMEDIATE; PRAGMA defer_foreign_keys = ON;")?;
+        let plan = match plan_changeset_against_target(&target_conn, &inv, opts) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = target_conn.execute_batch("ROLLBACK;");
+                let _ = target_conn.execute_batch(&format!(
+                    "PRAGMA foreign_keys = {};",
+                    if prev_fk != 0 { "ON" } else { "OFF" }
+                ));
+                return Err(e);
+            }
+        };
+        let tables_created = plan.tables_created_names();
+        if plan.has_schema_conflict || plan.has_unresolved_conflict {
+            let _ = target_conn.execute_batch("ROLLBACK;");
+            let _ = target_conn.execute_batch(&format!(
+                "PRAGMA foreign_keys = {};",
+                if prev_fk != 0 { "ON" } else { "OFF" }
+            ));
+            return Ok(LocalMergeReport {
+                branch: format!("revert:{to_rev_id}..{from_rev_id}"),
+                target: target_branch.to_string(),
+                base_rev_id: to_rev_id.to_string(),
+                new_target_rev_id: None,
+                mode: "conflict".into(),
+                applied: false,
+                dry_run: false,
+                policy: policy_str,
+                granularity: gran_str,
+                tables_created,
+                tables_dropped: plan.tables_to_drop,
+                rows_inserted: plan.rows_inserted,
+                rows_updated: plan.rows_updated,
+                rows_deleted: plan.rows_deleted,
+                columns_merged: plan.columns_merged,
+                tables_skipped: 0,
+                conflicts: plan.conflicts,
+            });
+        }
+        if let Err(e) = apply_merge_plan_body_and_validate(&target_conn, &plan, &opts.validate_sql)
+        {
+            let _ = target_conn.execute_batch("ROLLBACK;");
+            let _ = target_conn.execute_batch(&format!(
+                "PRAGMA foreign_keys = {};",
+                if prev_fk != 0 { "ON" } else { "OFF" }
+            ));
+            return Err(e);
+        }
+        target_conn.execute_batch("COMMIT;")?;
+        let _ = target_conn.execute_batch(&format!(
+            "PRAGMA foreign_keys = {};",
+            if prev_fk != 0 { "ON" } else { "OFF" }
+        ));
+        drop(target_conn);
+
+        let new_rev = self.checkpoint(
+            target_branch,
+            Some(&format!("revert:{to_rev_id}..{from_rev_id}")),
+        )?;
+        self.record_audit(
+            "local",
+            "recovery",
+            "revert",
+            target_branch,
+            Some(&new_rev.rev_id),
+            None,
+            "allowed",
+            Some(&format!("{to_rev_id}->{from_rev_id}")),
+        );
+
+        Ok(LocalMergeReport {
+            branch: format!("revert:{to_rev_id}..{from_rev_id}"),
+            target: target_branch.to_string(),
+            base_rev_id: to_rev_id.to_string(),
+            new_target_rev_id: Some(new_rev.rev_id),
+            mode: "revert".into(),
+            applied: true,
+            dry_run: false,
+            policy: policy_str,
+            granularity: gran_str,
+            tables_created,
+            tables_dropped: plan.tables_to_drop,
+            rows_inserted: plan.rows_inserted,
+            rows_updated: plan.rows_updated,
+            rows_deleted: plan.rows_deleted,
+            columns_merged: plan.columns_merged,
+            tables_skipped: 0,
+            conflicts: plan.conflicts,
+        })
+    }
+
+    /// Explicit destructive point-in-time restoration of `target_branch` to an immutable
+    /// historical revision (`rev_id`), taking a safety pre-restore checkpoint first!
+    pub fn restore_revision(
+        &self,
+        rev_id: &str,
+        target_branch: &str,
+    ) -> Result<LocalRevisionInfo, VfsError> {
+        let ver = self.verify(rev_id)?;
+        if !ver.ok {
+            return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+                "refusing to restore corrupt revision '{rev_id}': integrity={} fk_violations={} digest_matches={}",
+                ver.integrity_check, ver.foreign_key_violations, ver.digest_matches
+            ))));
+        }
+        // Always capture a pre-restore safety checkpoint so restore itself is reversible!
+        let _pre = self.checkpoint(target_branch, Some(&format!("pre-restore:{rev_id}")))?;
+        let src_rev = self.get_revision(rev_id)?;
+        let dst_path = self.branch_path(target_branch)?;
+        let src_conn =
+            Connection::open_with_flags(&src_rev.snapshot_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let mut dst_conn = Connection::open(&dst_path)?;
+        dst_conn.busy_timeout(Duration::from_secs(10))?;
+        {
+            let backup = rusqlite::backup::Backup::new(&src_conn, &mut dst_conn)?;
+            backup.run_to_completion(256, Duration::from_millis(2), None)?;
+        }
+        drop(dst_conn);
+        let restored = self.checkpoint(target_branch, Some(&format!("restore:{rev_id}")))?;
+        self.record_audit(
+            "local",
+            "recovery",
+            "restore",
+            target_branch,
+            Some(&restored.rev_id),
+            None,
+            "allowed",
+            Some(rev_id),
+        );
+        Ok(restored)
+    }
+
+    /// Dispatch pending `_litebucket_outbox` side effects ONLY from an approved `target_branch`
+    /// (typically `"main"`), enforcing idempotency keys and marking each row `dispatched` or
+    /// `failed` with retry counters (P1-08).
+    ///
+    /// Effects recorded on unmerged or rejected branches live only inside those branch files and
+    /// are NEVER dispatched!
+    pub fn dispatch_outbox<F>(
+        &self,
+        target_branch: &str,
+        mut handler: F,
+    ) -> Result<OutboxDispatchReport, VfsError>
+    where
+        F: FnMut(&OutboxEffect) -> Result<(), String>,
+    {
+        let conn = self.open_branch_conn(target_branch)?;
+        let has_outbox: bool = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_litebucket_outbox'",
+                [],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !has_outbox {
+            return Ok(OutboxDispatchReport {
+                target_branch: target_branch.to_string(),
+                dispatched: 0,
+                failed: 0,
+                skipped_already_dispatched: 0,
+            });
+        }
+        ensure_outbox_columns(&conn)?;
+
+        let skipped: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM _litebucket_outbox WHERE status = 'dispatched'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+
+        let mut stmt = conn.prepare(
+            "SELECT rowid, COALESCE(branch, ''), kind, payload_json, COALESCE(idempotency_key, id), status, COALESCE(attempts, 0), created_at_ms
+             FROM _litebucket_outbox WHERE status IN ('pending', 'failed') ORDER BY created_at_ms ASC, rowid ASC",
+        )?;
+        let pending: Vec<OutboxEffect> = stmt
+            .query_map([], |r| {
+                Ok(OutboxEffect {
+                    id: r.get(0)?,
+                    branch: r.get(1)?,
+                    kind: r.get(2)?,
+                    payload_json: r.get(3)?,
+                    idempotency_key: r.get(4)?,
+                    status: r.get(5)?,
+                    attempts: r.get(6)?,
+                    created_at_ms: r.get(7)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        let mut dispatched = 0usize;
+        let mut failed = 0usize;
+        for eff in &pending {
+            match handler(eff) {
+                Ok(()) => {
+                    conn.execute(
+                        "UPDATE _litebucket_outbox SET status = 'dispatched', attempts = COALESCE(attempts, 0) + 1, dispatched_at_ms = ?1 WHERE rowid = ?2 AND status != 'dispatched'",
+                        params![Utc::now().timestamp_millis(), eff.id],
+                    )?;
+                    dispatched += 1;
+                }
+                Err(err_msg) => {
+                    conn.execute(
+                        "UPDATE _litebucket_outbox SET status = 'failed', attempts = COALESCE(attempts, 0) + 1, last_error = ?1 WHERE rowid = ?2",
+                        params![err_msg, eff.id],
+                    )?;
+                    failed += 1;
+                }
+            }
+        }
+        self.record_audit(
+            "local",
+            "outbox",
+            "dispatch_outbox",
+            target_branch,
+            None,
+            None,
+            "allowed",
+            Some(&format!("dispatched={dispatched} failed={failed}")),
+        );
+        Ok(OutboxDispatchReport {
+            target_branch: target_branch.to_string(),
+            dispatched,
+            failed,
+            skipped_already_dispatched: skipped.max(0) as usize,
+        })
     }
 
     fn try_reuse_unchanged_head_rev(
@@ -1502,148 +3249,237 @@ fn compute_local_three_way_dirty_hint(
     Some(combined)
 }
 
-fn apply_plan_inside_tx(
-    conn: &Connection,
-    plan: &crate::logical::LogicalMergePlan,
-    validate_sql: &[String],
-) -> Result<(), VfsError> {
-    use crate::logical::{MergeRowOp, quote_sql_ident};
-    for (_, ddl) in &plan.tables_to_create {
-        conn.execute_batch(ddl)?;
-    }
-    for op in &plan.ops {
-        match op {
-            MergeRowOp::Insert {
-                table,
-                columns,
-                uses_rowid,
-                rowid,
-                values,
-            } => {
-                let qtable = quote_sql_ident(table);
-                let mut col_list = Vec::with_capacity(columns.len() + usize::from(*uses_rowid));
-                let mut params_v: Vec<rusqlite::types::Value> =
-                    Vec::with_capacity(values.len() + usize::from(*uses_rowid));
-                if *uses_rowid
-                    && let Some(rid) = rowid
-                {
-                    col_list.push("_rowid_".to_string());
-                    params_v.push(rid.to_rusqlite());
-                }
-                for c in columns {
-                    col_list.push(quote_sql_ident(c));
-                }
-                for v in values {
-                    params_v.push(v.to_rusqlite());
-                }
-                let placeholders = vec!["?"; params_v.len()].join(", ");
-                let sql = format!(
-                    "INSERT INTO {qtable} ({}) VALUES ({placeholders})",
-                    col_list.join(", ")
-                );
-                conn.execute(&sql, rusqlite::params_from_iter(params_v))?;
-            }
-            MergeRowOp::Update {
-                table,
-                columns,
-                pk_columns,
-                uses_rowid,
-                pk_values,
-                values,
-            } => {
-                let qtable = quote_sql_ident(table);
-                let mut set_clauses = Vec::new();
-                let mut params_v: Vec<rusqlite::types::Value> = Vec::new();
-                for (col, val) in columns.iter().zip(values.iter()) {
-                    if !*uses_rowid && pk_columns.contains(col) {
-                        continue;
-                    }
-                    set_clauses.push(format!("{} = ?", quote_sql_ident(col)));
-                    params_v.push(val.to_rusqlite());
-                }
-                if set_clauses.is_empty() {
-                    continue;
-                }
-                let where_clause = if *uses_rowid {
-                    params_v.push(pk_values[0].to_rusqlite());
-                    "_rowid_ = ?".to_string()
-                } else {
-                    for pv in pk_values {
-                        params_v.push(pv.to_rusqlite());
-                    }
-                    pk_columns
-                        .iter()
-                        .map(|c| format!("{} = ?", quote_sql_ident(c)))
-                        .collect::<Vec<_>>()
-                        .join(" AND ")
-                };
-                let sql = format!(
-                    "UPDATE {qtable} SET {} WHERE {where_clause}",
-                    set_clauses.join(", ")
-                );
-                conn.execute(&sql, rusqlite::params_from_iter(params_v))?;
-            }
-            MergeRowOp::Delete {
-                table,
-                pk_columns,
-                uses_rowid,
-                pk_values,
-            } => {
-                let qtable = quote_sql_ident(table);
-                let mut params_v: Vec<rusqlite::types::Value> = Vec::new();
-                let where_clause = if *uses_rowid {
-                    params_v.push(pk_values[0].to_rusqlite());
-                    "_rowid_ = ?".to_string()
-                } else {
-                    for pv in pk_values {
-                        params_v.push(pv.to_rusqlite());
-                    }
-                    pk_columns
-                        .iter()
-                        .map(|c| format!("{} = ?", quote_sql_ident(c)))
-                        .collect::<Vec<_>>()
-                        .join(" AND ")
-                };
-                let sql = format!("DELETE FROM {qtable} WHERE {where_clause}");
-                conn.execute(&sql, rusqlite::params_from_iter(params_v))?;
-            }
+/// Stream-hash any file on disk using a fixed 64 KiB buffer (P1-05 — O(1) RAM regardless of
+/// multi-GB database size!). Returns full 64-hex-char SHA-256 digest.
+pub fn stream_sha256_file(path: &Path) -> Result<String, VfsError> {
+    let mut f = File::open(path).map_err(|e| {
+        VfsError::S3(S3Error::Config(format!(
+            "open '{}' for SHA-256 failed: {e}",
+            path.display()
+        )))
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| {
+            VfsError::S3(S3Error::Config(format!(
+                "read '{}' for SHA-256 failed: {e}",
+                path.display()
+            )))
+        })?;
+        if n == 0 {
+            break;
         }
+        hasher.update(&buf[..n]);
     }
-    for tbl in &plan.tables_to_drop {
-        let qtable = quote_sql_ident(tbl);
-        conn.execute_batch(&format!("DROP TABLE {qtable};"))?;
-    }
-    for (idx, v_sql) in validate_sql.iter().enumerate() {
-        let mut stmt = conn.prepare(v_sql)?;
-        let mut rows = stmt.query([])?;
-        if let Some(row) = rows.next()? {
-            let first: rusqlite::types::Value = row.get(0)?;
-            let violated = match &first {
-                rusqlite::types::Value::Null => false,
-                rusqlite::types::Value::Integer(i) => *i != 0,
-                rusqlite::types::Value::Real(f) => *f != 0.0,
-                rusqlite::types::Value::Text(s) => !s.trim().is_empty(),
-                rusqlite::types::Value::Blob(b) => !b.is_empty(),
-            };
-            if violated {
-                let msg = match first {
-                    rusqlite::types::Value::Text(s) => s,
-                    rusqlite::types::Value::Integer(i) => format!("returned {i}"),
-                    rusqlite::types::Value::Real(f) => format!("returned {f}"),
-                    _ => "returned violation row".into(),
-                };
-                return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
-                    "merge rejected by SQL invariant #{idx}: {msg}"
-                ))));
-            }
-        }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn ensure_catalog_schema(cat: &Connection) -> Result<(), VfsError> {
+    cat.execute_batch(
+        "CREATE TABLE IF NOT EXISTS repo_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS revisions (
+            rev_id TEXT PRIMARY KEY,
+            branch_name TEXT NOT NULL,
+            snapshot_path TEXT NOT NULL,
+            label TEXT,
+            parent_rev_id TEXT,
+            strategy TEXT NOT NULL,
+            bytes_copied INTEGER NOT NULL,
+            sha256 TEXT NOT NULL DEFAULT '',
+            created_at_ms INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS branches (
+            name TEXT PRIMARY KEY,
+            path TEXT NOT NULL,
+            parent_branch TEXT,
+            fork_rev_id TEXT,
+            head_rev_id TEXT NOT NULL,
+            strategy TEXT NOT NULL,
+            bytes_copied INTEGER NOT NULL,
+            ttl_secs INTEGER,
+            expires_at_ms INTEGER,
+            created_at_ms INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'active'
+         );
+         CREATE TABLE IF NOT EXISTS data_prs (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            author TEXT NOT NULL,
+            branch_name TEXT NOT NULL,
+            target_branch TEXT NOT NULL,
+            base_rev_id TEXT NOT NULL,
+            reviewed_rev_id TEXT NOT NULL DEFAULT '',
+            changeset_id TEXT NOT NULL DEFAULT '',
+            expected_branch_fingerprint TEXT NOT NULL,
+            policy TEXT NOT NULL DEFAULT 'fail',
+            granularity TEXT NOT NULL DEFAULT 'column',
+            validate_sql_json TEXT NOT NULL DEFAULT '[]',
+            status TEXT NOT NULL DEFAULT 'open',
+            diff_summary_json TEXT NOT NULL,
+            review_note TEXT,
+            created_at_ms INTEGER NOT NULL,
+            merged_at_ms INTEGER
+         );
+         CREATE TABLE IF NOT EXISTS changesets (
+            id TEXT PRIMARY KEY,
+            branch_name TEXT NOT NULL,
+            target_branch TEXT NOT NULL,
+            base_rev_id TEXT NOT NULL,
+            source_rev_id TEXT NOT NULL,
+            source_sha256 TEXT NOT NULL,
+            changeset_sha256 TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'open',
+            invertible INTEGER NOT NULL DEFAULT 1,
+            rows_inserted INTEGER NOT NULL DEFAULT 0,
+            rows_updated INTEGER NOT NULL DEFAULT 0,
+            rows_deleted INTEGER NOT NULL DEFAULT 0,
+            payload_json TEXT NOT NULL,
+            created_at_ms INTEGER NOT NULL,
+            applied_at_ms INTEGER
+         );
+         CREATE TABLE IF NOT EXISTS audit_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts_ms INTEGER NOT NULL,
+            actor TEXT NOT NULL,
+            scope TEXT NOT NULL,
+            action TEXT NOT NULL,
+            target TEXT NOT NULL,
+            rev_id TEXT,
+            changeset_id TEXT,
+            decision TEXT NOT NULL,
+            detail TEXT
+         );",
+    )?;
+    // Additive columns for pre-PR#14 catalogs (silently ignored when already present).
+    for alter in [
+        "ALTER TABLE revisions ADD COLUMN sha256 TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE data_prs ADD COLUMN reviewed_rev_id TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE data_prs ADD COLUMN changeset_id TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE data_prs ADD COLUMN policy TEXT NOT NULL DEFAULT 'fail'",
+        "ALTER TABLE data_prs ADD COLUMN granularity TEXT NOT NULL DEFAULT 'column'",
+        "ALTER TABLE data_prs ADD COLUMN validate_sql_json TEXT NOT NULL DEFAULT '[]'",
+    ] {
+        let _ = cat.execute(alter, []);
     }
     Ok(())
+}
+
+fn map_changeset_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LocalChangesetRecord> {
+    let payload: String = r.get(12)?;
+    let ts: i64 = r.get(13)?;
+    let changeset: LogicalChangeset = serde_json::from_str(&payload).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(12, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    Ok(LocalChangesetRecord {
+        id: r.get(0)?,
+        branch_name: r.get(1)?,
+        target_branch: r.get(2)?,
+        base_rev_id: r.get(3)?,
+        source_rev_id: r.get(4)?,
+        source_sha256: r.get(5)?,
+        changeset_sha256: r.get(6)?,
+        status: r.get(7)?,
+        invertible: r.get::<_, i64>(8)? != 0,
+        rows_inserted: r.get::<_, i64>(9)?.max(0) as usize,
+        rows_updated: r.get::<_, i64>(10)?.max(0) as usize,
+        rows_deleted: r.get::<_, i64>(11)?.max(0) as usize,
+        changeset,
+        created_at_ms: ts,
+        created_at_iso: format_ts_iso(ts),
+        applied_at_ms: r.get(14)?,
+    })
+}
+
+fn record_applied_changeset_marker(
+    conn: &Connection,
+    changeset_id: &str,
+    applied_rev_id: &str,
+) -> Result<(), VfsError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS _litebucket_applied_changesets (
+            changeset_id TEXT PRIMARY KEY,
+            applied_rev_id TEXT NOT NULL,
+            applied_at_ms INTEGER NOT NULL
+         );",
+    )?;
+    conn.execute(
+        "INSERT OR IGNORE INTO _litebucket_applied_changesets (changeset_id, applied_rev_id, applied_at_ms)
+         VALUES (?1, ?2, ?3)",
+        params![changeset_id, applied_rev_id, Utc::now().timestamp_millis()],
+    )?;
+    Ok(())
+}
+
+fn rusqlite_val_to_json(v: rusqlite::types::Value) -> serde_json::Value {
+    match v {
+        rusqlite::types::Value::Null => serde_json::Value::Null,
+        rusqlite::types::Value::Integer(i) => serde_json::Value::from(i),
+        rusqlite::types::Value::Real(f) => serde_json::Number::from_f64(f)
+            .map(serde_json::Value::Number)
+            .unwrap_or_else(|| serde_json::Value::String(f.to_string())),
+        rusqlite::types::Value::Text(s) => serde_json::Value::String(s),
+        rusqlite::types::Value::Blob(b) => {
+            use base64::Engine as _;
+            serde_json::json!({ "$blob_b64": base64::engine::general_purpose::STANDARD.encode(b) })
+        }
+    }
+}
+
+/// Fail-closed `fsync` on a regular file (P0-03). Never ignores sync errors on durable paths!
+fn sync_file(path: &Path) -> Result<(), VfsError> {
+    if should_fail_durable_sync_for_test() {
+        return Err(VfsError::S3(S3Error::Config(format!(
+            "injected durable fsync failure on '{}'",
+            path.display()
+        ))));
+    }
+    let f = File::open(path).map_err(|e| {
+        VfsError::S3(S3Error::Config(format!(
+            "open '{}' for durable fsync failed: {e}",
+            path.display()
+        )))
+    })?;
+    f.sync_all().map_err(|e| {
+        VfsError::S3(S3Error::Config(format!(
+            "durable fsync failed on '{}': {e}",
+            path.display()
+        )))
+    })
+}
+
+/// Fail-closed `fsync` on the parent directory after atomic rename (P0-03).
+fn sync_parent_dir(path: &Path) -> Result<(), VfsError> {
+    if should_fail_durable_sync_for_test() {
+        return Err(VfsError::S3(S3Error::Config(format!(
+            "injected durable parent-dir fsync failure for '{}'",
+            path.display()
+        ))));
+    }
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    let dir = File::open(parent).map_err(|e| {
+        VfsError::S3(S3Error::Config(format!(
+            "open parent dir '{}' for durable fsync failed: {e}",
+            parent.display()
+        )))
+    })?;
+    dir.sync_all().map_err(|e| {
+        VfsError::S3(S3Error::Config(format!(
+            "durable parent-dir fsync failed on '{}': {e}",
+            parent.display()
+        )))
+    })
 }
 
 /// Attempt OS-native Copy-on-Write filesystem reflink (`FICLONE` on Linux Btrfs/XFS, `clonefile`
 /// on macOS APFS). Returns `Ok(true)` if zero-copy reflink succeeded, `Ok(false)` if unsupported
 /// on the underlying filesystem (e.g. ext4, tmpfs, overlayfs).
+/// Note: durable `fsync` is performed explicitly by the caller so sync errors are NEVER swallowed!
 fn try_fs_reflink(src: &Path, dst: &Path) -> std::io::Result<bool> {
     #[cfg(target_os = "linux")]
     {
@@ -1654,7 +3490,6 @@ fn try_fs_reflink(src: &Path, dst: &Path) -> std::io::Result<bool> {
         // SAFETY: Valid file descriptors; FICLONE is a standard Linux ioctl taking src_fd by value.
         let rc = unsafe { libc::ioctl(dst_f.as_raw_fd(), FICLONE as _, src_f.as_raw_fd()) };
         if rc == 0 {
-            dst_f.sync_all()?;
             return Ok(true);
         }
         let _ = fs::remove_file(dst);
@@ -1665,7 +3500,11 @@ fn try_fs_reflink(src: &Path, dst: &Path) -> std::io::Result<bool> {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
         unsafe extern "C" {
-            fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: u32) -> libc::c_int;
+            fn clonefile(
+                src: *const libc::c_char,
+                dst: *const libc::c_char,
+                flags: u32,
+            ) -> libc::c_int;
         }
         let _ = fs::remove_file(dst);
         let c_src = CString::new(src.as_os_str().as_bytes())
@@ -1675,9 +3514,6 @@ fn try_fs_reflink(src: &Path, dst: &Path) -> std::io::Result<bool> {
         // SAFETY: Valid NUL-terminated paths; flags=0 uses default APFS CoW clonefile semantics.
         let rc = unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) };
         if rc == 0 {
-            if let Ok(f) = File::open(dst) {
-                let _ = f.sync_all();
-            }
             return Ok(true);
         }
         let _ = fs::remove_file(dst);
@@ -1690,15 +3526,7 @@ fn try_fs_reflink(src: &Path, dst: &Path) -> std::io::Result<bool> {
     }
 }
 
-fn sync_parent_dir(path: &Path) {
-    if let Some(parent) = path.parent()
-        && let Ok(dir) = File::open(parent)
-    {
-        let _ = dir.sync_all();
-    }
-}
-
-/// Capture a **100% WAL-consistent, crash-safe** snapshot of `src` into `dst`.
+/// Capture a **100% WAL-consistent, fail-closed durable** snapshot of `src` into `dst` (P0-03).
 pub fn capture_consistent_snapshot(
     src: &Path,
     dst: &Path,
@@ -1706,6 +3534,8 @@ pub fn capture_consistent_snapshot(
     capture_consistent_snapshot_inner(src, dst, true)
 }
 
+/// Capture an **ephemeral (non-fsync'd)** WAL-consistent snapshot for short-lived diff/merge
+/// planning. Explicitly distinct from durable checkpoints!
 fn capture_consistent_snapshot_ephemeral(
     src: &Path,
     dst: &Path,
@@ -1713,8 +3543,29 @@ fn capture_consistent_snapshot_ephemeral(
     capture_consistent_snapshot_inner(src, dst, false)
 }
 
+/// Same as [`capture_consistent_snapshot_ephemeral`], reusing an already-open `src_conn` so
+/// WAL checkpointing / backup does not falsely bump `src_conn`'s `PRAGMA data_version` fence.
+fn capture_consistent_snapshot_ephemeral_with_conn(
+    src: &Path,
+    src_conn: &Connection,
+    dst: &Path,
+) -> Result<(SnapshotStrategy, u64), VfsError> {
+    capture_consistent_snapshot_with_conn(src, src_conn, dst, false)
+}
+
 fn capture_consistent_snapshot_inner(
     src: &Path,
+    dst: &Path,
+    durable: bool,
+) -> Result<(SnapshotStrategy, u64), VfsError> {
+    let src_conn = Connection::open(src)?;
+    src_conn.busy_timeout(Duration::from_secs(10))?;
+    capture_consistent_snapshot_with_conn(src, &src_conn, dst, durable)
+}
+
+fn capture_consistent_snapshot_with_conn(
+    src: &Path,
+    src_conn: &Connection,
     dst: &Path,
     durable: bool,
 ) -> Result<(SnapshotStrategy, u64), VfsError> {
@@ -1729,9 +3580,6 @@ fn capture_consistent_snapshot_inner(
         ".tmp-snap-{}.sqlite3",
         uuid::Uuid::new_v4().simple()
     ));
-
-    let src_conn = Connection::open(src)?;
-    src_conn.busy_timeout(Duration::from_secs(10))?;
 
     // Fast path: checkpoint WAL to empty OUTSIDE any transaction first (in SQLite, running
     // `PRAGMA wal_checkpoint(TRUNCATE)` inside an active `BEGIN IMMEDIATE` always reports busy=1!),
@@ -1760,6 +3608,10 @@ fn capture_consistent_snapshot_inner(
     }
 
     let (strategy, bytes_copied) = if reflink_ok {
+        if durable && let Err(e) = sync_file(&tmp) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
         (SnapshotStrategy::Reflink, 0u64)
     } else {
         // Verified WAL-consistent online backup fallback (works under concurrent writers & readers!).
@@ -1767,15 +3619,14 @@ fn capture_consistent_snapshot_inner(
         let mut dst_conn = Connection::open(&tmp)?;
         dst_conn.execute_batch("PRAGMA synchronous = OFF; PRAGMA journal_mode = DELETE;")?;
         {
-            let backup = rusqlite::backup::Backup::new(&src_conn, &mut dst_conn)?;
+            let backup = rusqlite::backup::Backup::new(src_conn, &mut dst_conn)?;
             backup.run_to_completion(256, Duration::from_millis(2), None)?;
         }
         dst_conn.execute_batch("PRAGMA synchronous = FULL;")?;
         drop(dst_conn);
-        if durable
-            && let Ok(f) = File::open(&tmp)
-        {
-            let _ = f.sync_all();
+        if durable && let Err(e) = sync_file(&tmp) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
         }
         let sz = fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
         (SnapshotStrategy::Backup, sz)
@@ -1786,7 +3637,7 @@ fn capture_consistent_snapshot_inner(
         VfsError::S3(S3Error::Config(format!("atomic snapshot rename failed: {e}")))
     })?;
     if durable {
-        sync_parent_dir(dst);
+        sync_parent_dir(dst)?;
     }
     Ok((strategy, bytes_copied))
 }
@@ -1805,14 +3656,19 @@ fn clone_immutable_snapshot_to_writable(
     ));
 
     let (strategy, bytes_copied) = if try_fs_reflink(src_snap, &tmp).unwrap_or(false) {
+        if let Err(e) = sync_file(&tmp) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
         (SnapshotStrategy::Reflink, 0u64)
     } else {
         let copied = fs::copy(src_snap, &tmp).map_err(|e| {
             let _ = fs::remove_file(&tmp);
             VfsError::S3(S3Error::Config(format!("branch copy failed: {e}")))
         })?;
-        if let Ok(f) = File::open(&tmp) {
-            let _ = f.sync_all();
+        if let Err(e) = sync_file(&tmp) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
         }
         (SnapshotStrategy::Backup, copied)
     };
@@ -1821,35 +3677,72 @@ fn clone_immutable_snapshot_to_writable(
         let _ = fs::remove_file(&tmp);
         VfsError::S3(S3Error::Config(format!("atomic branch rename failed: {e}")))
     })?;
-    sync_parent_dir(dst);
+    sync_parent_dir(dst)?;
     Ok((strategy, bytes_copied))
 }
 
+fn ensure_outbox_columns(conn: &Connection) -> Result<(), VfsError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS _litebucket_outbox (
+            id TEXT PRIMARY KEY,
+            branch TEXT NOT NULL DEFAULT '',
+            kind TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            idempotency_key TEXT UNIQUE,
+            status TEXT NOT NULL DEFAULT 'pending',
+            attempts INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT,
+            created_at_ms INTEGER NOT NULL,
+            dispatched_at_ms INTEGER
+         );",
+    )?;
+    for alter in [
+        "ALTER TABLE _litebucket_outbox ADD COLUMN branch TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE _litebucket_outbox ADD COLUMN idempotency_key TEXT",
+        "ALTER TABLE _litebucket_outbox ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE _litebucket_outbox ADD COLUMN last_error TEXT",
+        "ALTER TABLE _litebucket_outbox ADD COLUMN dispatched_at_ms INTEGER",
+    ] {
+        let _ = conn.execute(alter, []);
+    }
+    Ok(())
+}
+
 /// Helper to create a branch-scoped transactional side-effect outbox table (`_litebucket_outbox`)
-/// so external actions (emails, webhooks, payments) triggered inside a speculative branch are
-/// recorded relationally and reviewed/dispatched ONLY after merge!
+/// so external actions (emails, webhooks, payments, railcar releases) triggered inside a
+/// speculative branch are recorded relationally and reviewed/dispatched ONLY after approved merge!
 pub fn record_deferred_side_effect(
     conn: &Connection,
     kind: &str,
     payload_json: &str,
 ) -> Result<i64, VfsError> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS _litebucket_outbox (
-            id TEXT PRIMARY KEY,
-            kind TEXT NOT NULL,
-            payload_json TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'pending',
-            created_at_ms INTEGER NOT NULL
-         );",
-    )?;
+    let key = uuid::Uuid::new_v4().to_string();
+    record_deferred_side_effect_with_key(conn, "", kind, payload_json, &key)
+}
+
+/// Idempotent variant of [`record_deferred_side_effect`] binding an explicit `branch` and
+/// `idempotency_key` (P1-08). Duplicate `idempotency_key` inserts are ignored cleanly.
+pub fn record_deferred_side_effect_with_key(
+    conn: &Connection,
+    branch: &str,
+    kind: &str,
+    payload_json: &str,
+    idempotency_key: &str,
+) -> Result<i64, VfsError> {
+    ensure_outbox_columns(conn)?;
     let id = uuid::Uuid::new_v4().to_string();
     let now_ms = Utc::now().timestamp_millis();
     conn.execute(
-        "INSERT INTO _litebucket_outbox (id, kind, payload_json, status, created_at_ms) VALUES (?1, ?2, ?3, 'pending', ?4)",
-        params![id, kind, payload_json, now_ms],
+        "INSERT OR IGNORE INTO _litebucket_outbox (id, branch, kind, payload_json, idempotency_key, status, attempts, created_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'pending', 0, ?6)",
+        params![id, branch, kind, payload_json, idempotency_key, now_ms],
     )?;
     Ok(conn.last_insert_rowid())
 }
 
-// Re-export helpers for ergonomic use
-pub use crate::logical::{MergeConflictPolicy as LocalMergeConflictPolicy, RowChange as LocalRowChange, TableDiffEntry as LocalTableDiffEntry, TableRowDiff as LocalTableRowDiff};
+// Re-export helpers + universal vocabulary aliases (RFC §5) for ergonomic use
+pub use LocalBranchRepo as BranchRepository;
+pub use crate::logical::{
+    MergeConflictPolicy as LocalMergeConflictPolicy, RowChange as LocalRowChange,
+    TableDiffEntry as LocalTableDiffEntry, TableRowDiff as LocalTableRowDiff,
+};

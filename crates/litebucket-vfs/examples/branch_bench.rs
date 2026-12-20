@@ -326,13 +326,22 @@ fn main() {
     assert_eq!(cloud_merge.mode, "three_way");
     assert_eq!(cloud_merge.columns_merged, 1);
 
+    // Streaming SHA-256 cost on the ~20 MB DB (fixed 64 KiB buffer, O(1) RAM — P1-05)
+    let t_sha = Instant::now();
+    let _digest = litebucket_vfs::stream_sha256_file(&db_path).unwrap();
+    let stream_sha256_ms = t_sha.elapsed().as_secs_f64() * 1000.0;
+
     let report = serde_json::json!({
+        "benchmark_labels_note": "Separates local filesystem execution (reflink or backup fallback) from in-memory Cloud VFS engine overhead. Real S3/R2 latency adds network RTT (~15-60 ms per manifest/pin PUT).",
         "local_native": {
+            "storage_mode": format!("local_disk_{fork_strategy}"),
             "db_bytes": db_bytes,
             "db_mb": (db_bytes as f64 / (1024.0 * 1024.0) * 100.0).round() / 100.0,
             "tables": 10,
             "rows_total": 20_000,
             "seed_ms": (seed_ms * 100.0).round() / 100.0,
+            "stream_sha256_ms": (stream_sha256_ms * 100.0).round() / 100.0,
+            "stream_sha256_buffer_bytes": 65_536,
             "init_strategy": init_rev.strategy,
             "fork_strategy": fork_strategy,
             "fork_bytes_copied": fork_bytes_copied,
@@ -346,7 +355,8 @@ fn main() {
             "merge_tables_skipped": merge_rep.tables_skipped,
             "merge_columns_merged": merge_rep.columns_merged,
         },
-        "cloud_vfs_in_mem": {
+        "cloud_vfs_in_memory_engine_overhead": {
+            "note": "In-memory object store (engine CPU/manifest overhead only — excludes S3/R2 network RTT)",
             "tables": 10,
             "rows_total": 2_000,
             "fork_virtual_cow": cloud_virtual_branch,

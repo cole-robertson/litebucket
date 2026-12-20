@@ -151,17 +151,21 @@ production:
     database: <%= LiteBucket.queue_database_uri_from_env %>`;
 
 const SNIP_GIT_SQLITE_CLI = `
-# Local Native Branching (ZERO S3 credentials, CoW reflinks, Data PRs & SQL invariants!)
+# Local Native Branching (ZERO S3 creds, CoW reflinks, immutable changesets, surgical recovery & MCP!)
 litebucket init   ./app.sqlite3
-litebucket branch ./app.sqlite3 --to agent-a --ttl 1h
-litebucket diff   ./app.sqlite3 --from main --to agent-a --rows
-litebucket pr create ./app.sqlite3 --from agent-a --to main --title "Close deal #1"
-litebucket pr merge  ./app.sqlite3 --id pr-... --granularity column --validate-sql "SELECT COUNT(*) FROM deals WHERE amount <= 0"
+litebucket branch ./app.sqlite3 --to billing-preview --ttl 1h
+litebucket diff   ./app.sqlite3 --from main --to billing-preview --rows
+litebucket changeset create   ./app.sqlite3 --from billing-preview --to main
+litebucket changeset validate ./app.sqlite3 --id cs-... --validate-sql "SELECT COUNT(*) FROM deals WHERE amount <= 0"
+litebucket changeset apply    ./app.sqlite3 --id cs-...
+litebucket recover ./app.sqlite3 --from-rev rev-... --table railcars
 
-# Or the EXACT same workflow on S3/R2 Cloud VFS (1-PUT zero-copy snapshot branching)
+# Scoped SQLite MCP Server (least-privilege profiles + real SQLite C authorizer)
+litebucket mcp --stdio --root ./storage --profile sandbox --allow-db acme
+
+# Or the EXACT same merge engine on S3/R2 Cloud VFS (zero-copy snapshot branching)
 litebucket branch --from prod/main --to previews/pr-42 --ttl 24h
-litebucket merge  --from agents/worker-b --to prod/main --granularity column --on-conflict fail
-litebucket playground --memory`;
+litebucket merge  --from agents/worker-b --to prod/main --granularity column --on-conflict fail`;
 
 const SNIP_USING = `
 use laravel_litebucket::prelude::*;

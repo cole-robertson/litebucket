@@ -683,6 +683,166 @@ class LocalBranchRepo:
             payload["validate_sql"] = list(validate_sql)
         return local_op(payload)
 
+    def create_changeset(
+        self,
+        branch_name: str,
+        *,
+        to: str = "main",
+        base_rev_id: str | None = None,
+    ) -> dict[str, Any]:
+        return local_op(
+            {
+                "op": "changeset_create",
+                "db_path": self.db_path,
+                "branch": branch_name,
+                "target": to,
+                "base_rev_id": base_rev_id,
+            }
+        )
+
+    def list_changesets(self, *, status: str | None = None) -> list[dict[str, Any]]:
+        return local_op({"op": "changeset_list", "db_path": self.db_path, "status": status})
+
+    def get_changeset(self, changeset_id: str) -> dict[str, Any]:
+        return local_op({"op": "changeset_get", "db_path": self.db_path, "id": changeset_id})
+
+    def validate_changeset(
+        self,
+        changeset_id: str,
+        *,
+        granularity: str = "column",
+        on_conflict: str = "fail",
+        conflict_overrides: Mapping[str, str] | None = None,
+        validate_sql: list[str] | tuple[str, ...] | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "op": "changeset_validate",
+            "db_path": self.db_path,
+            "id": changeset_id,
+            "granularity": granularity,
+            "on_conflict": on_conflict,
+        }
+        if conflict_overrides:
+            payload["conflict_overrides"] = dict(conflict_overrides)
+        if validate_sql:
+            payload["validate_sql"] = list(validate_sql)
+        return local_op(payload)
+
+    def invert_changeset(self, changeset_id: str) -> dict[str, Any]:
+        return local_op({"op": "changeset_invert", "db_path": self.db_path, "id": changeset_id})
+
+    def apply_changeset(
+        self,
+        changeset_id: str,
+        *,
+        granularity: str = "column",
+        on_conflict: str = "fail",
+        conflict_overrides: Mapping[str, str] | None = None,
+        validate_sql: list[str] | tuple[str, ...] | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "op": "changeset_apply",
+            "db_path": self.db_path,
+            "id": changeset_id,
+            "granularity": granularity,
+            "on_conflict": on_conflict,
+            "dry_run": bool(dry_run),
+        }
+        if conflict_overrides:
+            payload["conflict_overrides"] = dict(conflict_overrides)
+        if validate_sql:
+            payload["validate_sql"] = list(validate_sql)
+        return local_op(payload)
+
+    def verify(self, target: str = "main") -> dict[str, Any]:
+        return local_op({"op": "verify", "db_path": self.db_path, "target": target})
+
+    def query_readonly(
+        self,
+        sql: str,
+        *,
+        target: str = "main",
+        max_rows: int = 200,
+        timeout_ms: int = 2000,
+    ) -> dict[str, Any]:
+        return local_op(
+            {
+                "op": "query_readonly",
+                "db_path": self.db_path,
+                "target": target,
+                "sql": sql,
+                "max_rows": max_rows,
+                "timeout_ms": timeout_ms,
+            }
+        )
+
+    def recover_selective(
+        self,
+        from_rev_id: str,
+        *,
+        target: str = "main",
+        repair_branch_name: str | None = None,
+        tables: list[str] | tuple[str, ...] | None = None,
+        include_modified: bool = False,
+        include_fk_dependencies: bool = True,
+        validate_sql: list[str] | tuple[str, ...] | None = None,
+        ttl_seconds: int | None = None,
+        actor: str = "python",
+    ) -> dict[str, Any]:
+        return local_op(
+            {
+                "op": "recover_selective",
+                "db_path": self.db_path,
+                "from_rev_id": from_rev_id,
+                "target_branch": target,
+                "repair_branch_name": repair_branch_name,
+                "tables": list(tables or []),
+                "include_modified": bool(include_modified),
+                "include_fk_dependencies": bool(include_fk_dependencies),
+                "validate_sql": list(validate_sql or []),
+                "ttl_secs": ttl_seconds,
+                "actor": actor,
+            }
+        )
+
+    def revert_revisions(
+        self,
+        from_rev_id: str,
+        to_rev_id: str,
+        *,
+        target: str = "main",
+        granularity: str = "column",
+        on_conflict: str = "fail",
+        validate_sql: list[str] | tuple[str, ...] | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "op": "revert_revisions",
+            "db_path": self.db_path,
+            "from_rev_id": from_rev_id,
+            "to_rev_id": to_rev_id,
+            "target": target,
+            "granularity": granularity,
+            "on_conflict": on_conflict,
+            "dry_run": bool(dry_run),
+        }
+        if validate_sql:
+            payload["validate_sql"] = list(validate_sql)
+        return local_op(payload)
+
+    def restore_revision(self, rev_id: str, *, target: str = "main") -> dict[str, Any]:
+        return local_op(
+            {"op": "restore_revision", "db_path": self.db_path, "rev_id": rev_id, "target": target}
+        )
+
+    def audit_log(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        return local_op({"op": "audit_log", "db_path": self.db_path, "limit": limit})
+
+
+# Universal domain-neutral alias (RFC §5)
+BranchRepository = LocalBranchRepo
+
 
 def promote_branch(
     branch_prefix: str,
@@ -795,6 +955,7 @@ def start_replicator(config: Mapping[str, Any]) -> ReplicatorHandle:
 
 __all__ = [
     "VFS_NAME",
+    "BranchRepository",
     "LocalBranchRepo",
     "ReplicatorHandle",
     "branch",
