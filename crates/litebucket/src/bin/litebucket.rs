@@ -48,7 +48,8 @@ LOCAL NATIVE BRANCHING (zero S3 credentials, zero sidecars — works on any .sql
   litebucket branch      <app.sqlite3> --to <name> [--from main] [--rev <id>] [--ttl <30m|24h|7d>] [--force]
   litebucket branches    <app.sqlite3>
   litebucket log         <app.sqlite3> [--branch <name>] [--limit <N>]
-  litebucket sql         <app.sqlite3> [--branch <name>] [--rw] "<SQL>"
+  litebucket sql         <app.sqlite3> [--branch <name> | --rev <rev_id>] [--rw [--sandbox [--allow-table <t>]...]] [--sql-file <path>] "<SQL>"
+  litebucket compare     <db_a.sqlite3> <db_b.sqlite3> [--rows] [--limit <N>]
   litebucket diff        <app.sqlite3> --from <base> --to <branch> [--tables] [--rows] [--limit <N>]
   litebucket merge       <app.sqlite3> --from <branch> [--to main] [--base-rev <id>] [--granularity column|row]
                                        [--on-conflict fail|branch-wins|target-wins] [--resolve <table:pk>=<policy>]...
@@ -170,6 +171,7 @@ async fn main() -> ExitCode {
         "inspect" => cmd_inspect(&args[1..]).await,
         "rekey" => cmd_rekey(&args[1..]).await,
         "sql" => cmd_sql(&args[1..]).await,
+        "compare" => cmd_compare(&args[1..]),
         "sync-local" => cmd_sync_local(&args[1..]).await,
         "replicate" => cmd_replicate(&args[1..]).await,
         "shred" => cmd_shred(&args[1..]).await,
@@ -2524,26 +2526,52 @@ async fn cmd_rekey(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Se
 
 async fn cmd_sql(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     let rw = args.iter().any(|a| a == "--rw");
-    if let Some(db_path) = extract_local_db_path(args, &["--db", "--branch", "--rev", "--sql"]) {
+    let sandbox = args.iter().any(|a| a == "--sandbox");
+    let allow_tables = flag_vals(args, "--allow-table");
+    if let Some(db_path) = extract_local_db_path(
+        args,
+        &["--db", "--branch", "--rev", "--sql", "--sql-file", "--allow-table"],
+    ) {
         let rev_flag = flag_val(args, "--rev");
         let target = rev_flag
             .clone()
             .or_else(|| flag_val(args, "--branch"))
             .unwrap_or_else(|| "main".into());
-        let mut sql_arg = flag_val(args, "--sql");
+        let mut sql_arg = if let Some(sql_file) = flag_val(args, "--sql-file") {
+            if sql_file == "-" {
+                use std::io::Read as _;
+                let mut buf = String::new();
+                std::io::stdin().read_to_string(&mut buf)?;
+                Some(buf)
+            } else {
+                Some(std::fs::read_to_string(&sql_file)?)
+            }
+        } else {
+            flag_val(args, "--sql")
+        };
+        if sql_arg.as_deref() == Some("-") {
+            use std::io::Read as _;
+            let mut buf = String::new();
+            std::io::stdin().read_to_string(&mut buf)?;
+            sql_arg = Some(buf);
+        }
         if sql_arg.is_none() {
             let db_str = db_path.to_string_lossy();
             let mut skipped_db = flag_val(args, "--db").is_some();
             let mut i = 0;
             while i < args.len() {
                 match args[i].as_str() {
-                    "--db" | "--branch" | "--rev" | "--sql" => i += 2,
-                    "--rw" => i += 1,
+                    "--db" | "--branch" | "--rev" | "--sql" | "--sql-file" | "--allow-table" => {
+                        i += 2
+                    }
+                    "--rw" | "--sandbox" => i += 1,
                     other
                         if other.starts_with("--db=")
                             || other.starts_with("--branch=")
                             || other.starts_with("--rev=")
-                            || other.starts_with("--sql=") =>
+                            || other.starts_with("--sql=")
+                            || other.starts_with("--sql-file=")
+                            || other.starts_with("--allow-table=") =>
                     {
                         i += 1;
                     }
@@ -2558,8 +2586,9 @@ async fn cmd_sql(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
                 }
             }
         }
-        let sql = sql_arg
-            .ok_or("usage: litebucket sql <app.sqlite3> [--branch <name> | --rev <rev_id>] [--rw] \"<SQL>\"")?;
+        let sql = sql_arg.ok_or(
+            "usage: litebucket sql <app.sqlite3> [--branch <name> | --rev <rev_id>] [--rw [--sandbox [--allow-table <t>]...]] [--sql-file <path>] \"<SQL>\"",
+        )?;
         let (target_path, is_rev) = if target == "main" {
             (db_path.clone(), false)
         } else {
@@ -2572,11 +2601,20 @@ async fn cmd_sql(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
                 (repo.branch_path(&target)?, false)
             }
         };
-        if is_rev && rw {
+        if is_rev && (rw || sandbox) {
             return Err(format!(
                 "refusing --rw on immutable historical revision '{target}' (fork a branch with `litebucket branch --rev {target}` instead)"
             )
             .into());
+        }
+        if sandbox && target == "main" {
+            return Err(
+                "refusing --sandbox on live 'main' database (specify an isolated --branch <name>)"
+                    .into(),
+            );
+        }
+        if sandbox && !rw {
+            return Err("--sandbox requires --rw on an isolated branch".into());
         }
         let mut conn = if rw {
             rusqlite::Connection::open(&target_path)?
@@ -2587,6 +2625,47 @@ async fn cmd_sql(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
             )?
         };
         conn.busy_timeout(Duration::from_secs(5))?;
+        if sandbox {
+            let _ = conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_ATTACHED, 0);
+            let _ = conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true);
+            conn.execute_batch("PRAGMA trusted_schema = OFF; PRAGMA foreign_keys = ON;")?;
+            let policy = litebucket_vfs::SqliteTableAccessPolicy {
+                allowed_tables: if allow_tables.is_empty() {
+                    None
+                } else {
+                    Some(allow_tables.into_iter().collect())
+                },
+                denied_tables: Default::default(),
+            };
+            litebucket_vfs::install_sqlite_authorizer_with_policy(
+                &mut conn,
+                litebucket_vfs::SqliteSandboxMode::IsolatedBranchWrite,
+                &policy,
+            )?;
+            let before_changes = conn.total_changes();
+            conn.execute_batch("BEGIN IMMEDIATE;")?;
+            let exec_res = conn.execute_batch(&sql);
+            match exec_res {
+                Ok(()) => {
+                    conn.execute_batch("COMMIT;")?;
+                    let changed = conn.total_changes().saturating_sub(before_changes);
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "mode": "local-sandbox",
+                            "branch": target,
+                            "path": target_path.display().to_string(),
+                            "rows_affected": changed,
+                        }))?
+                    );
+                    return Ok(0);
+                }
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK;");
+                    return Err(e.into());
+                }
+            }
+        }
         if !rw {
             let _ = conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_ATTACHED, 0);
             let _ = conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true);
@@ -2730,6 +2809,118 @@ async fn cmd_sql(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
     .await??;
     println!("{}", serde_json::to_string_pretty(&output)?);
     Ok(0)
+}
+
+/// Read-only, WAL-safe parity comparison between two SQLite databases (e.g., a Litestream restore
+/// vs a LiteBucket restore). Verifies `integrity_check` + `foreign_key_check` on both DBs and
+/// compares every user table's schema & rows while ignoring internal replication metadata tables
+/// (`_litestream_seq`, `_litestream_lock`, `_litebucket_applied_changesets`).
+fn cmd_compare(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
+    let include_rows = args.iter().any(|a| a == "--rows");
+    let max_rows_per_table: usize = flag_val(args, "--limit")
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(200);
+
+    let mut positionals: Vec<PathBuf> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--limit" => i += 2,
+            "--rows" => i += 1,
+            other if other.starts_with("--limit=") => i += 1,
+            other if other.starts_with('-') => {
+                return Err(format!("unknown flag for compare: {other}").into());
+            }
+            other => {
+                positionals.push(PathBuf::from(other));
+                i += 1;
+            }
+        }
+    }
+    if positionals.len() != 2 {
+        return Err("usage: litebucket compare <db_a.sqlite3> <db_b.sqlite3> [--rows] [--limit <N>]".into());
+    }
+    let db_a = &positionals[0];
+    let db_b = &positionals[1];
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "litebucket-compare-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp_dir)?;
+    struct CleanDir(PathBuf);
+    impl Drop for CleanDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = CleanDir(tmp_dir.clone());
+
+    let snap_a = tmp_dir.join("a.sqlite3");
+    let snap_b = tmp_dir.join("b.sqlite3");
+    litebucket_vfs::capture_consistent_snapshot(db_a, &snap_a)?;
+    litebucket_vfs::capture_consistent_snapshot(db_b, &snap_b)?;
+
+    let check_db = |path: &PathBuf| -> Result<(rusqlite::Connection, String, Vec<String>), Box<dyn std::error::Error + Send + Sync>> {
+        let conn = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let integrity: String = conn.query_row("PRAGMA integrity_check;", [], |r| r.get(0))?;
+        let fk_errors: Vec<String> = {
+            let mut fk_stmt = conn.prepare("PRAGMA foreign_key_check;")?;
+            let out: Vec<String> = fk_stmt
+                .query_map([], |r| {
+                    let table: String = r.get(0)?;
+                    let rowid: Option<i64> = r.get(1)?;
+                    let parent: String = r.get(2)?;
+                    Ok(format!("{table}({rowid:?})->{parent}"))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(fk_stmt);
+            out
+        };
+        Ok((conn, integrity, fk_errors))
+    };
+
+    let (conn_a, integrity_a, fk_a) = check_db(&snap_a)?;
+    let (conn_b, integrity_b, fk_b) = check_db(&snap_b)?;
+
+    let diff = litebucket_vfs::diff_connections(
+        Some(&conn_a),
+        Some(&conn_b),
+        true,
+        include_rows,
+        max_rows_per_table,
+        None,
+    )?;
+
+    let identical = integrity_a == "ok"
+        && integrity_b == "ok"
+        && fk_a.is_empty()
+        && fk_b.is_empty()
+        && diff.changed_tables.is_empty();
+
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "identical": identical,
+            "db_a": {
+                "path": db_a.display().to_string(),
+                "integrity": integrity_a,
+                "fk_errors": fk_a,
+            },
+            "db_b": {
+                "path": db_b.display().to_string(),
+                "integrity": integrity_b,
+                "fk_errors": fk_b,
+            },
+            "total_tables_compared": diff.total_tables_compared,
+            "changed_tables": diff.changed_tables,
+            "row_diffs": diff.row_diffs,
+        }))?
+    );
+    Ok(if identical { 0 } else { 2 })
 }
 
 /// Zero-FUSE continuous local `.sqlite3` read-replica mirror for BI tools (DuckDB, Metabase,

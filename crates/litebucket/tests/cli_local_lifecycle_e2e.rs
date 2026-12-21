@@ -162,3 +162,179 @@ fn cli_sql_rev_bound_changesets_fenced_restore_and_merkle_checkpoint() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_litestream_coexistence_sandbox_sql_and_compare_parity() {
+    let dir = std::env::temp_dir().join(format!(
+        "lb-litestream-sandbox-compare-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_a = dir.join("live.sqlite3");
+    let db_b = dir.join("replica.sqlite3");
+    let db_a_s = db_a.to_str().unwrap();
+    let db_b_s = db_b.to_str().unwrap();
+
+    // Seed two DBs with identical user data + different Litestream/LiteBucket internal tables.
+    for (idx, p) in [&db_a, &db_b].iter().enumerate() {
+        let conn = Connection::open(p).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL);
+             CREATE TABLE _litestream_seq (id INTEGER PRIMARY KEY, seq INTEGER);
+             CREATE TABLE _litestream_lock (id INTEGER);
+             CREATE TABLE _litestream_verification (id INTEGER PRIMARY KEY, uuid BLOB);
+             INSERT INTO customers VALUES (1, 'Acme', 'old@acme.test'), (2, 'Beta', 'b@beta.test');",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO _litestream_seq VALUES (1, ?1);",
+            [100 + idx as i64 * 77],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO _litestream_verification VALUES (1, ?1);",
+            [vec![idx as u8; 16]],
+        )
+        .unwrap();
+    }
+
+    // 1. `compare` ignores `_litestream_seq` / `_litestream_lock` and reports identical=true (exit 0).
+    let (ok, cmp_out, err) = run_cli(&["compare", db_a_s, db_b_s, "--rows"]);
+    assert!(ok, "compare should succeed on equal user tables: {err}\n{cmp_out}");
+    let cmp_json: Value = serde_json::from_str(&cmp_out).unwrap();
+    assert_eq!(cmp_json["identical"], true);
+    assert!(cmp_json["changed_tables"].as_array().unwrap().is_empty());
+
+    // 2. Init + branch + hold a persistent Litestream-like WAL read-mark on `live.sqlite3`.
+    let (ok, _, err) = run_cli(&["init", db_a_s]);
+    assert!(ok, "init failed: {err}");
+    let (ok, _, err) = run_cli(&["branch", db_a_s, "--to", "sql-fix"]);
+    assert!(ok, "branch failed: {err}");
+
+    let wal_reader = Connection::open(&db_a).unwrap();
+    wal_reader.execute_batch("BEGIN DEFERRED; SELECT COUNT(*) FROM customers;").unwrap();
+    {
+        let writer = Connection::open(&db_a).unwrap();
+        writer
+            .execute("UPDATE _litestream_seq SET seq = 999 WHERE id = 1;", [])
+            .unwrap();
+    }
+    let wal_path = dir.join("live.sqlite3-wal");
+    let wal_size_before = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    assert!(wal_size_before > 0, "expected non-empty live WAL before diff");
+
+    // 3. Sandboxed branch SQL: refuses `main`, refuses `ATTACH`, refuses `_litestream_seq`,
+    //    rolls back multi-statement failures atomically, and succeeds cleanly on allowed DML!
+    let (ok_main, _, _) = run_cli(&[
+        "sql",
+        db_a_s,
+        "--rw",
+        "--sandbox",
+        "UPDATE customers SET email = 'bad@acme.test' WHERE id = 1;",
+    ]);
+    assert!(!ok_main, "--sandbox MUST refuse running on live main");
+
+    let (ok_attach, _, _) = run_cli(&[
+        "sql",
+        db_a_s,
+        "--branch",
+        "sql-fix",
+        "--rw",
+        "--sandbox",
+        "ATTACH DATABASE ':memory:' AS leak;",
+    ]);
+    assert!(!ok_attach, "--sandbox MUST block ATTACH DATABASE");
+
+    let (ok_ls, _, _) = run_cli(&[
+        "sql",
+        db_a_s,
+        "--branch",
+        "sql-fix",
+        "--rw",
+        "--sandbox",
+        "UPDATE _litestream_seq SET seq = 1 WHERE id = 1;",
+    ]);
+    assert!(!ok_ls, "--sandbox MUST block writing _litestream_seq");
+
+    let (ok_atomic_fail, _, _) = run_cli(&[
+        "sql",
+        db_a_s,
+        "--branch",
+        "sql-fix",
+        "--rw",
+        "--sandbox",
+        "UPDATE customers SET email = 'partial@acme.test' WHERE id = 1; UPDATE missing_table SET x = 1;",
+    ]);
+    assert!(!ok_atomic_fail, "multi-statement error must fail and roll back");
+
+    let sql_file = dir.join("fix.sql");
+    std::fs::write(
+        &sql_file,
+        "UPDATE customers SET email = 'fixed@acme.test' WHERE id = 1;\nUPDATE customers SET name = 'Beta Co' WHERE id = 2;\n",
+    )
+    .unwrap();
+    let (ok, sql_out, err) = run_cli(&[
+        "sql",
+        db_a_s,
+        "--branch",
+        "sql-fix",
+        "--rw",
+        "--sandbox",
+        "--allow-table",
+        "customers",
+        "--sql-file",
+        sql_file.to_str().unwrap(),
+    ]);
+    assert!(ok, "sandboxed --sql-file failed: {err}");
+    let sql_json: Value = serde_json::from_str(&sql_out).unwrap();
+    assert_eq!(sql_json["mode"], "local-sandbox");
+    assert_eq!(sql_json["rows_affected"], 2);
+
+    // 4. `diff --from main --to sql-fix` MUST NOT truncate live WAL and MUST ignore `_litestream_seq`!
+    let (ok, diff_out, err) = run_cli(&["diff", db_a_s, "--from", "main", "--to", "sql-fix", "--rows"]);
+    assert!(ok, "diff failed: {err}");
+    let wal_size_after = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    assert_eq!(
+        wal_size_after, wal_size_before,
+        "diff MUST NOT truncate or modify live main WAL"
+    );
+    let diff_json: Value = serde_json::from_str(&diff_out).unwrap();
+    let changed_names: Vec<&str> = diff_json["changed_tables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["table"].as_str().unwrap())
+        .collect();
+    assert_eq!(changed_names, vec!["customers"]);
+    drop(wal_reader);
+
+    // 5. After applying changeset to `db_a`, `compare db_a db_b` detects divergence (exit non-zero).
+    let (ok, cs_out, err) = run_cli(&[
+        "changeset",
+        "create",
+        db_a_s,
+        "--from",
+        "sql-fix",
+        "--to",
+        "main",
+        "--mode",
+        "exact",
+    ]);
+    assert!(ok, "changeset create failed: {err}");
+    let cs_id = serde_json::from_str::<Value>(&cs_out).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (ok, _, err) = run_cli(&["changeset", "apply", db_a_s, "--id", &cs_id, "--bound"]);
+    assert!(ok, "changeset apply failed: {err}");
+
+    let (ok_div, cmp_div_out, _) = run_cli(&["compare", db_a_s, db_b_s, "--rows"]);
+    assert!(!ok_div, "compare MUST exit non-zero on diverged DBs");
+    let cmp_div: Value = serde_json::from_str(&cmp_div_out).unwrap();
+    assert_eq!(cmp_div["identical"], false);
+    assert_eq!(cmp_div["changed_tables"][0]["table"], "customers");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

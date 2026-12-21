@@ -1307,23 +1307,27 @@ impl LocalBranchRepo {
             Ok(())
         };
 
-        let is_wal_empty = |p: &Path| -> bool {
+        let is_wal_empty = |p: &Path, allow_truncate: bool| -> bool {
             let mut w = p.as_os_str().to_os_string();
             w.push("-wal");
             let wp = PathBuf::from(w);
             if fs::metadata(&wp).map(|m| m.len() == 0).unwrap_or(true) {
                 return true;
             }
-            // Fast best-effort non-blocking WAL truncate so recently-written local branches
-            // hit the zero-copy page-diff path without copying 20+ MB on non-reflink disks.
-            if let Ok(c) = Connection::open(p) {
-                let _ = c.busy_timeout(Duration::from_millis(5));
-                let _ = c.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |_| Ok(()));
+            if allow_truncate {
+                // Fast best-effort non-blocking WAL truncate ONLY on private branch files inside
+                // `.litebucket/` — NEVER on the live `main` DB, so external WAL replicators
+                // (e.g. Litestream) keep uninterrupted ownership of the live WAL.
+                if let Ok(c) = Connection::open(p) {
+                    let _ = c.busy_timeout(Duration::from_millis(5));
+                    let _ = c.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |_| Ok(()));
+                }
+                return fs::metadata(&wp).map(|m| m.len() == 0).unwrap_or(true);
             }
-            fs::metadata(&wp).map(|m| m.len() == 0).unwrap_or(true)
+            false
         };
 
-        let snap_base = if is_wal_empty(&base_path) {
+        let snap_base = if is_wal_empty(&base_path, base_path != self.main_path) {
             base_path.clone()
         } else {
             ensure_tmp()?;
@@ -1331,7 +1335,7 @@ impl LocalBranchRepo {
             capture_consistent_snapshot_ephemeral(&base_path, &dst)?;
             dst
         };
-        let snap_branch = if is_wal_empty(&branch_path) {
+        let snap_branch = if is_wal_empty(&branch_path, branch_path != self.main_path) {
             branch_path.clone()
         } else {
             ensure_tmp()?;
@@ -1455,12 +1459,14 @@ impl LocalBranchRepo {
             let wp = PathBuf::from(w);
             if fs::metadata(&wp).map(|m| m.len() == 0).unwrap_or(true) {
                 true
-            } else {
+            } else if br_path != self.main_path {
                 if let Ok(c) = Connection::open(&br_path) {
                     let _ = c.busy_timeout(Duration::from_millis(5));
                     let _ = c.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |_| Ok(()));
                 }
                 fs::metadata(&wp).map(|m| m.len() == 0).unwrap_or(true)
+            } else {
+                false
             }
         };
 
