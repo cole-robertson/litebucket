@@ -384,11 +384,12 @@ pub fn make_conflict_key(
     )
 }
 
-/// Internal LiteBucket metadata tables that must never appear in user logical diffs/merges.
+/// Internal engine & replication metadata tables that must never appear in user logical
+/// diffs, merges, reverts, recoveries, or parity comparisons.
 /// Note: `_litebucket_outbox` IS intentionally included in merges so deferred side effects recorded
 /// on an approved branch commit atomically into the target database!
 pub(crate) fn is_internal_engine_table(name: &str) -> bool {
-    name == "_litebucket_applied_changesets"
+    name == "_litebucket_applied_changesets" || name.starts_with("_litestream_")
 }
 
 fn is_virtual_table_ddl(ddl: &str) -> bool {
@@ -4139,7 +4140,7 @@ pub fn install_sqlite_authorizer_with_policy(
             | AuthAction::Delete { table_name } => {
                 if mode == SqliteSandboxMode::IsolatedBranchWrite
                     && !table_name.starts_with("sqlite_")
-                    && table_name != "_litebucket_applied_changesets"
+                    && !is_internal_engine_table(table_name)
                     && policy.permits_table(table_name)
                 {
                     Authorization::Allow
@@ -4156,7 +4157,7 @@ pub fn install_sqlite_authorizer_with_policy(
             | AuthAction::DropTrigger { table_name, .. } => {
                 if mode == SqliteSandboxMode::IsolatedBranchWrite
                     && !table_name.starts_with("sqlite_")
-                    && table_name != "_litebucket_applied_changesets"
+                    && !is_internal_engine_table(table_name)
                     && policy.permits_table(table_name)
                 {
                     Authorization::Allow
