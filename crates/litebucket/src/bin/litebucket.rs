@@ -284,12 +284,24 @@ fn parse_merge_options(
 
 fn cmd_checkpoint(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     let db_path = extract_local_db_path(args, &["--db", "--branch", "--name"])
-        .ok_or("usage: litebucket checkpoint <app.sqlite3> [--branch main] [--name <label>]")?;
+        .ok_or("usage: litebucket checkpoint <app.sqlite3> [--branch main] [--name <label>] [--merkle]")?;
     let branch = flag_val(args, "--branch").unwrap_or_else(|| "main".into());
     let label = flag_val(args, "--name");
+    let use_merkle = args.iter().any(|a| a == "--merkle");
     let repo = open_or_init_local_repo(&db_path)?;
-    let rev = repo.checkpoint(&branch, label.as_deref())?;
-    println!("{}", serde_json::to_string_pretty(&rev)?);
+    if use_merkle {
+        let (rev, _merkle, stats) = repo.checkpoint_with_merkle(&branch, label.as_deref())?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "revision": rev,
+                "merkle_stats": stats,
+            }))?
+        );
+    } else {
+        let rev = repo.checkpoint(&branch, label.as_deref())?;
+        println!("{}", serde_json::to_string_pretty(&rev)?);
+    }
     Ok(0)
 }
 
@@ -387,14 +399,47 @@ fn cmd_changeset(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
     let rest = &args[1..];
     match sub {
         "create" => {
-            let db_path = extract_local_db_path(rest, &["--db", "--from", "--to", "--base-rev"])
-                .ok_or("usage: litebucket changeset create <app.sqlite3> --from <branch> [--to main] [--base-rev <id>]")?;
+            let db_path = extract_local_db_path(
+                rest,
+                &[
+                    "--db",
+                    "--from",
+                    "--to",
+                    "--base-rev",
+                    "--mode",
+                    "--on-conflict",
+                    "--granularity",
+                    "--resolve",
+                    "--validate-sql",
+                    "--allow-table",
+                ],
+            )
+            .ok_or("usage: litebucket changeset create <app.sqlite3> --from <branch> [--to main] [--base-rev <id>] [--mode exact|reconcile] [--on-conflict ...] [--granularity ...] [--allow-table <tbl>]... [--validate-sql <sql>]...")?;
             let from = flag_val(rest, "--from")
                 .ok_or("missing --from <branch> for `litebucket changeset create`")?;
             let to = flag_val(rest, "--to").unwrap_or_else(|| "main".into());
             let base_rev = flag_val(rest, "--base-rev");
+            let apply_mode = match flag_val(rest, "--mode") {
+                Some(raw) => litebucket_vfs::ChangesetApplyMode::parse(&raw)?,
+                None => litebucket_vfs::ChangesetApplyMode::Reconcile,
+            };
+            let bound_opts = parse_merge_options(rest)?;
+            let allow_tables_raw = flag_vals(rest, "--allow-table");
+            let allowed_tables: Option<std::collections::BTreeSet<String>> =
+                if allow_tables_raw.is_empty() {
+                    None
+                } else {
+                    Some(allow_tables_raw.into_iter().collect())
+                };
             let repo = LocalBranchRepo::open(&db_path)?;
-            let cs = repo.create_changeset(&from, &to, base_rev.as_deref())?;
+            let cs = repo.create_changeset_with_binding(
+                &from,
+                &to,
+                base_rev.as_deref(),
+                apply_mode,
+                &bound_opts,
+                allowed_tables,
+            )?;
             println!("{}", serde_json::to_string_pretty(&cs)?);
             Ok(0)
         }
@@ -457,11 +502,17 @@ fn cmd_changeset(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
                     "--validate-sql",
                 ],
             )
-            .ok_or("usage: litebucket changeset apply <app.sqlite3> --id <cs-id> [--validate-sql ...] [--dry-run]")?;
+            .ok_or("usage: litebucket changeset apply <app.sqlite3> --id <cs-id> [--bound] [--validate-sql ...] [--dry-run]")?;
             let id = flag_val(rest, "--id").ok_or("missing --id <cs-id>")?;
-            let opts = parse_merge_options(rest)?;
+            let use_bound = rest.iter().any(|a| a == "--bound");
+            let dry_run = rest.iter().any(|a| a == "--dry-run");
             let repo = LocalBranchRepo::open(&db_path)?;
-            let rep = repo.apply_changeset(&id, &opts)?;
+            let rep = if use_bound {
+                repo.apply_changeset_bound(&id, dry_run)?
+            } else {
+                let opts = parse_merge_options(rest)?;
+                repo.apply_changeset(&id, &opts)?
+            };
             println!("{}", serde_json::to_string_pretty(&rep)?);
             Ok(if rep.mode == "conflict" { 2 } else { 0 })
         }
@@ -1089,13 +1140,23 @@ async fn cmd_pitr(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Sen
 }
 
 async fn cmd_restore(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
-    if let Some(db_path) = extract_local_db_path(args, &["--db", "--rev", "--to"]) {
+    if let Some(db_path) =
+        extract_local_db_path(args, &["--db", "--rev", "--to", "--expect-head"])
+    {
         let rev_id = flag_val(args, "--rev")
-            .ok_or("usage: litebucket restore <app.sqlite3> --rev <rev_id> [--to main]")?;
+            .ok_or("usage: litebucket restore <app.sqlite3> --rev <rev_id> [--to main] [--expect-head <rev_id>]")?;
         let target = flag_val(args, "--to").unwrap_or_else(|| "main".into());
+        let expected_head_rev_id = flag_val(args, "--expect-head");
         let repo = LocalBranchRepo::open(&db_path)?;
-        let rev = repo.restore_revision(&rev_id, &target)?;
-        println!("{}", serde_json::to_string_pretty(&rev)?);
+        let rep = repo.restore_revision_with_options(
+            &rev_id,
+            &target,
+            &litebucket_vfs::RestoreOptions {
+                expected_head_rev_id,
+            },
+            &litebucket_vfs::RestoreBarrierHooks::default(),
+        )?;
+        println!("{}", serde_json::to_string_pretty(&rep)?);
         return Ok(0);
     }
     let s3_cfg = S3Config::from_env()?;
@@ -2463,8 +2524,12 @@ async fn cmd_rekey(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Se
 
 async fn cmd_sql(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     let rw = args.iter().any(|a| a == "--rw");
-    if let Some(db_path) = extract_local_db_path(args, &["--db", "--branch", "--sql"]) {
-        let branch = flag_val(args, "--branch").unwrap_or_else(|| "main".into());
+    if let Some(db_path) = extract_local_db_path(args, &["--db", "--branch", "--rev", "--sql"]) {
+        let rev_flag = flag_val(args, "--rev");
+        let target = rev_flag
+            .clone()
+            .or_else(|| flag_val(args, "--branch"))
+            .unwrap_or_else(|| "main".into());
         let mut sql_arg = flag_val(args, "--sql");
         if sql_arg.is_none() {
             let db_str = db_path.to_string_lossy();
@@ -2472,11 +2537,12 @@ async fn cmd_sql(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
             let mut i = 0;
             while i < args.len() {
                 match args[i].as_str() {
-                    "--db" | "--branch" | "--sql" => i += 2,
+                    "--db" | "--branch" | "--rev" | "--sql" => i += 2,
                     "--rw" => i += 1,
                     other
                         if other.starts_with("--db=")
                             || other.starts_with("--branch=")
+                            || other.starts_with("--rev=")
                             || other.starts_with("--sql=") =>
                     {
                         i += 1;
@@ -2493,19 +2559,41 @@ async fn cmd_sql(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
             }
         }
         let sql = sql_arg
-            .ok_or("usage: litebucket sql <app.sqlite3> [--branch <name>] [--rw] \"<SQL>\"")?;
-        let target_path = if branch == "main" {
-            db_path.clone()
+            .ok_or("usage: litebucket sql <app.sqlite3> [--branch <name> | --rev <rev_id>] [--rw] \"<SQL>\"")?;
+        let (target_path, is_rev) = if target == "main" {
+            (db_path.clone(), false)
         } else {
             let repo = LocalBranchRepo::open(&db_path)?;
-            repo.branch_path(&branch)?
+            if let Ok(rev) = repo.get_revision(&target) {
+                (PathBuf::from(rev.snapshot_path), true)
+            } else if rev_flag.is_some() {
+                return Err(format!("historical revision '{target}' not found").into());
+            } else {
+                (repo.branch_path(&target)?, false)
+            }
         };
-        let conn = rusqlite::Connection::open(&target_path)?;
+        if is_rev && rw {
+            return Err(format!(
+                "refusing --rw on immutable historical revision '{target}' (fork a branch with `litebucket branch --rev {target}` instead)"
+            )
+            .into());
+        }
+        let mut conn = if rw {
+            rusqlite::Connection::open(&target_path)?
+        } else {
+            rusqlite::Connection::open_with_flags(
+                &target_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )?
+        };
         conn.busy_timeout(Duration::from_secs(5))?;
         if !rw {
             let _ = conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_ATTACHED, 0);
             let _ = conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true);
-            let _ = conn.execute_batch("PRAGMA query_only = ON;");
+            litebucket_vfs::install_sqlite_authorizer(
+                &mut conn,
+                litebucket_vfs::SqliteSandboxMode::ReadOnly,
+            )?;
         }
         let mut stmt = conn.prepare(&sql)?;
         let col_names: Vec<String> = stmt.column_names().map(|s| s.to_string()).collect();
@@ -2515,7 +2603,7 @@ async fn cmd_sql(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "mode": "local",
-                    "branch": branch,
+                    "branch": target,
                     "path": target_path.display().to_string(),
                     "rows_affected": changed,
                 }))?
@@ -2546,7 +2634,7 @@ async fn cmd_sql(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "mode": "local",
-                "branch": branch,
+                "branch": target,
                 "path": target_path.display().to_string(),
                 "row_count": rows_out.len(),
                 "rows": rows_out,

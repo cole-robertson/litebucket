@@ -31,23 +31,23 @@ jobs:
       matrix:
         include:
           - platform: x86_64-linux
-            os: ubuntu-latest
+            os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             lib_name: liblitebucket.so
             node_lib_name: liblitebucket_node.so
             npm_pkg_suffix: linux-x64-gnu
             npm_os: linux
             npm_cpu: x64
-            wheel_tag: manylinux_2_17_x86_64
+            wheel_tag: manylinux_2_35_x86_64
           - platform: aarch64-linux
-            os: ubuntu-24.04-arm
+            os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
             lib_name: liblitebucket.so
             node_lib_name: liblitebucket_node.so
             npm_pkg_suffix: linux-arm64-gnu
             npm_os: linux
             npm_cpu: arm64
-            wheel_tag: manylinux_2_17_aarch64
+            wheel_tag: manylinux_2_35_aarch64
           - platform: arm64-darwin
             os: macos-15
             target: aarch64-apple-darwin
@@ -99,6 +99,16 @@ jobs:
           cp "target/${LB_TARGET}/dist/litebucket" dist-out/pkg/litebucket
           cp "target/${LB_TARGET}/dist/${LB_LIB_NAME}" "dist-out/pkg/${LB_LIB_NAME}"
           chmod +x dist-out/pkg/litebucket
+          # Guard Linux binary portability (Debian 12 Bookworm = glibc 2.36; Ubuntu 22.04 = glibc 2.35).
+          if [[ "${LB_PLATFORM}" == *-linux ]]; then
+            for bin in dist-out/pkg/litebucket "dist-out/pkg/${LB_LIB_NAME}"; do
+              bad=$(objdump -T "$bin" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -uV | awk -F'[._]' '{ if ($2 > 2 || ($2 == 2 && $3 > 35)) print }')
+              if [ -n "$bad" ]; then
+                echo "ERROR: $bin requires glibc newer than 2.35: $bad" >&2
+                exit 1
+              fi
+            done
+          fi
           tar -czf "dist-out/litebucket-${LB_PLATFORM}.tar.gz" -C dist-out/pkg litebucket "${LB_LIB_NAME}"
           (
             cd dist-out

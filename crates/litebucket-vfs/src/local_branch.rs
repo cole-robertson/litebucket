@@ -1253,8 +1253,21 @@ impl LocalBranchRepo {
             .ok_or_else(|| VfsError::S3(S3Error::NotFound(branch_name.into())))
     }
 
-    /// Compare two local branches (e.g. `"main"` vs `"experiment"`) using the shared logical engine
-    /// AND O(changed tables) raw-page B-tree spine skipping!
+    /// Resolve a target reference that may be EITHER a local branch name (e.g. `"main"`,
+    /// `"sandbox-1"`) OR an immutable revision ID (e.g. `"rev-..."`).
+    fn resolve_ref_path(&self, target: &str) -> Result<PathBuf, VfsError> {
+        match self.branch_path(target) {
+            Ok(p) => Ok(p),
+            Err(branch_err) => self
+                .get_revision(target)
+                .map(|rev| PathBuf::from(rev.snapshot_path))
+                .map_err(|_| branch_err),
+        }
+    }
+
+    /// Compare two local branches or immutable revisions (e.g. `"main"` vs `"experiment"`,
+    /// or `"rev-..."` vs `"experiment"`) using the shared logical engine AND O(changed tables)
+    /// raw-page B-tree spine skipping!
     pub fn diff(
         &self,
         base_branch: &str,
@@ -1263,8 +1276,8 @@ impl LocalBranchRepo {
         include_rows: bool,
         max_rows_per_table: usize,
     ) -> Result<LocalDiffReport, VfsError> {
-        let base_path = self.branch_path(base_branch)?;
-        let branch_path = self.branch_path(branch_name)?;
+        let base_path = self.resolve_ref_path(base_branch)?;
+        let branch_path = self.resolve_ref_path(branch_name)?;
         let cat = self.open_catalog()?;
         let fork_rev_id: Option<String> = cat
             .query_row(
@@ -1273,7 +1286,12 @@ impl LocalBranchRepo {
                 |r| r.get(0),
             )
             .optional()?
-            .flatten();
+            .flatten()
+            .or_else(|| {
+                self.get_revision(base_branch)
+                    .ok()
+                    .map(|rev| rev.rev_id)
+            });
 
         // Fast zero-copy path: if WAL files are empty on disk (or checkpoint cleanly to 0 bytes),
         // diff directly on the SQLite files without copying 20+ MB on non-reflink filesystems!
