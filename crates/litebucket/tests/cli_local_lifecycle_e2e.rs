@@ -75,9 +75,11 @@ fn cli_sql_rev_bound_changesets_fenced_restore_and_merkle_checkpoint() {
     let (ok_rw, _, _) = run_cli(&["sql", db_s, "--rev", &rev_m1, "--rw", "DELETE FROM customers"]);
     assert!(!ok_rw, "--rw on immutable rev MUST be refused");
 
-    // 3. Branch + edit + `changeset create --mode exact --allow-table customers --validate-sql ...`
-    let (ok, _, err) = run_cli(&["branch", db_s, "--from", "main", "--to", "fix-email", "--ttl", "1h"]);
+    // 3. Branch + edit + `diff --from <fork_rev_id> --to <branch>` + `changeset create --mode exact ...`
+    let (ok, br_out, err) = run_cli(&["branch", db_s, "--from", "main", "--to", "fix-email", "--ttl", "1h"]);
     assert!(ok, "branch failed: {err}");
+    let br_json: Value = serde_json::from_str(&br_out).unwrap();
+    let fork_rev = br_json["fork_rev_id"].as_str().unwrap().to_string();
     let (ok, _, err) = run_cli(&[
         "sql",
         db_s,
@@ -87,6 +89,13 @@ fn cli_sql_rev_bound_changesets_fenced_restore_and_merkle_checkpoint() {
         "UPDATE customers SET email = 'a@new.com' WHERE id = 1",
     ]);
     assert!(ok, "branch sql failed: {err}");
+
+    // Diff directly against immutable `fork_rev_id` (immune to concurrent live `main` writes)!
+    let (ok, diff_out, err) = run_cli(&["diff", db_s, "--from", &fork_rev, "--to", "fix-email", "--rows"]);
+    assert!(ok, "diff --from <rev_id> failed: {err}");
+    let diff_json: Value = serde_json::from_str(&diff_out).unwrap();
+    assert_eq!(diff_json["changed_tables"][0]["table"], "customers");
+    assert_eq!(diff_json["fork_rev_id"], fork_rev);
 
     let (ok, cs_out, err) = run_cli(&[
         "changeset",
