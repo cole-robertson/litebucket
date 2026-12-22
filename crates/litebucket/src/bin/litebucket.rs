@@ -71,7 +71,7 @@ SCOPED MCP SERVER (stdio JSON-RPC 2.0, least-privilege profiles, SQLite C author
   litebucket mcp --stdio --root <dir> [--profile observer|sandbox|operator|admin] [--actor <name>] [--allow-db <name>]...
 
 CLOUD OBJECT STORAGE & OPTIONAL S3/R2 DURABILITY:
-  litebucket replicate [storage_dir] [--db <path>[=<prefix>]]... [--tenants-dir <dir>] [--lock-file <path>] [--force-overwrite] [-- <cmd...>]
+  litebucket replicate [storage_dir] [--db <path>[=<prefix>]]... [--tenants-dir <dir>] [--lock-file <path>] [--passive] [--state-dir <dir>] [--force-overwrite] [-- <cmd...>]
   litebucket run       [--no-lease] -- <cmd...>
   litebucket init      [--write]
   litebucket doctor
@@ -3111,6 +3111,8 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
              \x20 --lock-file <path>          Exclusive flock path on shared volume for Kamal zero-downtime deploy handoff\n\
              \x20 --interval-ms <ms>          WAL poll interval in ms (default: 1000)\n\
              \x20 --checkpoint-pages <N>      Controlled WAL TRUNCATE checkpoint threshold in pages (default: 1000; 0 disables)\n\
+             \x20 --passive                   Shadow mode alongside Litestream: read-only snapshots, no checkpointing, no read-mark pin, no auto-restore\n\
+             \x20 --state-dir <dir>           Store WAL position bookmarks in <dir> instead of beside live SQLite files\n\
              \x20 --compact-every <N>         Periodic S3 LTX compaction cadence in txids (default: 64; 0 disables)\n\
              \x20 --retain <N>                Minimum recent LTX txids retained for PITR during GC (default: 32 / LITEBUCKET_RETAIN_TXIDS)\n\
              \x20 --retain-hours <H>          Time-based PITR retention window in hours (default: 168 / LITEBUCKET_RETAIN_HOURS)\n\
@@ -3165,6 +3167,14 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
     }
     if flag_args.iter().any(|a| a == "--force-overwrite") {
         rep_cfg.allow_destructive_shrink = true;
+    }
+    let passive_shadow = flag_args.iter().any(|a| a == "--passive");
+    if passive_shadow {
+        rep_cfg.passive_shadow = true;
+        rep_cfg.checkpoint_threshold_pages = 0;
+    }
+    if let Some(state_dir) = flag_val(flag_args, "--state-dir") {
+        rep_cfg.position_dir = Some(PathBuf::from(state_dir));
     }
 
     // Parse repeatable `--db <path>[=<prefix>]` targets, or auto-discover a storage directory
@@ -3283,7 +3293,7 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
         tenants_dir,
         prefix_root,
         per_tenant_key,
-        auto_restore: true,
+        auto_restore: !passive_shadow,
         max_workers: 8,
         replicator: rep_cfg,
     };
@@ -3756,6 +3766,7 @@ fn find_replicate_positional_dir(flag_args: &[String]) -> Option<PathBuf> {
         "--exec",
         "--metrics-addr",
         "--max-lag-secs",
+        "--state-dir",
     ];
     let mut i = 0;
     while i < flag_args.len() {
@@ -3931,6 +3942,15 @@ mod tests {
         assert_eq!(
             find_replicate_positional_dir(&s(&["--interval-ms=500", "/data"])),
             Some(PathBuf::from("/data"))
+        );
+        assert_eq!(
+            find_replicate_positional_dir(&s(&[
+                "--passive",
+                "--state-dir",
+                "/rails/storage/.litebucket-shadow",
+                "/rails/storage"
+            ])),
+            Some(PathBuf::from("/rails/storage"))
         );
         assert_eq!(
             find_replicate_positional_dir(&s(&["--db", "/data/app.sqlite3", "--once"])),
