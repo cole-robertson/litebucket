@@ -435,6 +435,125 @@ fn verify_wal_synced_boundary(
         && (f_cksum1, f_cksum2) == expected_cksum
 }
 
+const PAGE_HASHES_MAGIC: &[u8; 8] = b"LBPH0001";
+
+#[derive(Debug, Clone)]
+struct SyncedPageHashes {
+    txid: u64,
+    page_size: u32,
+    hashes: Vec<[u8; 16]>,
+}
+
+fn page_content_hash16(data: &[u8]) -> [u8; 16] {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(data);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest[..16]);
+    out
+}
+
+fn write_page_hashes_atomic(
+    path: &Path,
+    prefix: &str,
+    sp: &SyncedPageHashes,
+) -> std::io::Result<()> {
+    use sha2::{Digest, Sha256};
+    let norm_prefix = prefix.trim_matches('/').as_bytes();
+    let mut buf = Vec::with_capacity(
+        8 + 4 + norm_prefix.len() + 8 + 4 + 4 + sp.hashes.len() * 16 + 32,
+    );
+    buf.extend_from_slice(PAGE_HASHES_MAGIC);
+    buf.extend_from_slice(&(norm_prefix.len() as u32).to_be_bytes());
+    buf.extend_from_slice(norm_prefix);
+    buf.extend_from_slice(&sp.txid.to_be_bytes());
+    buf.extend_from_slice(&sp.page_size.to_be_bytes());
+    buf.extend_from_slice(&(sp.hashes.len() as u32).to_be_bytes());
+    for h in &sp.hashes {
+        buf.extend_from_slice(h);
+    }
+    let footer = Sha256::digest(&buf);
+    buf.extend_from_slice(&footer);
+
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp.{}.{}", std::process::id(), uuid::Uuid::new_v4().simple()));
+    let tmp_path = PathBuf::from(tmp_os);
+
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut f = opts.open(&tmp_path)?;
+    if let Err(e) = f.write_all(&buf).and_then(|()| f.sync_all()) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    drop(f);
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn read_page_hashes(path: &Path, expected_prefix: &str) -> Option<SyncedPageHashes> {
+    use sha2::{Digest, Sha256};
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut f = opts.open(path).ok()?;
+    let mut raw = Vec::new();
+    f.read_to_end(&mut raw).ok()?;
+    if raw.len() < 8 + 4 + 8 + 4 + 4 + 32 {
+        return None;
+    }
+    let (body, footer) = raw.split_at(raw.len() - 32);
+    let computed = Sha256::digest(body);
+    if computed.as_slice() != footer {
+        return None;
+    }
+    if &body[0..8] != PAGE_HASHES_MAGIC {
+        return None;
+    }
+    let pfx_len = u32::from_be_bytes([body[8], body[9], body[10], body[11]]) as usize;
+    let header_end = 12usize.checked_add(pfx_len)?.checked_add(16)?;
+    if body.len() < header_end {
+        return None;
+    }
+    let stored_prefix = std::str::from_utf8(&body[12..12 + pfx_len]).ok()?;
+    if stored_prefix != expected_prefix.trim_matches('/') {
+        return None;
+    }
+    let off = 12 + pfx_len;
+    let txid = u64::from_be_bytes(body[off..off + 8].try_into().ok()?);
+    let page_size = u32::from_be_bytes(body[off + 8..off + 12].try_into().ok()?);
+    let commit_pages = u32::from_be_bytes(body[off + 12..off + 16].try_into().ok()?) as usize;
+    let hash_bytes = &body[header_end..];
+    if hash_bytes.len() != commit_pages.checked_mul(16)? {
+        return None;
+    }
+    let (chunks, remainder) = hash_bytes.as_chunks::<16>();
+    if !remainder.is_empty() || chunks.len() != commit_pages {
+        return None;
+    }
+    let hashes = chunks.to_vec();
+    Some(SyncedPageHashes {
+        txid,
+        page_size,
+        hashes,
+    })
+}
+
 fn write_persisted_position_atomic(pos_path: &Path, pos: &PersistedWalPosition) -> std::io::Result<()> {
     let bytes = serde_json::to_vec(pos)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -591,10 +710,16 @@ pub struct WalReplicator {
     read_mark_active: bool,
     /// Telemetry counters for testing & observability.
     full_sync_count: u64,
+    delta_reset_sync_count: u64,
     checkpoint_count: u64,
     compaction_count: u64,
     resumed_from_position_count: u64,
     checkpoint_tail_flushes: u64,
+    /// Per-page 128-bit content digests matching the exact normalized pages committed at
+    /// `current_txid`, used in `passive_shadow` mode to convert external WAL checkpoints
+    /// (e.g. Litestream's 1-minute checkpoint) into O(dirty pages) incremental LTX deltas
+    /// instead of re-uploading the entire database!
+    synced_page_hashes: Option<SyncedPageHashes>,
     warned_non_wal: bool,
     mutants: WalReplicatorMutantHooks,
 }
@@ -611,6 +736,9 @@ impl Drop for WriteLockGuard {
 
 impl Drop for WalReplicator {
     fn drop(&mut self) {
+        if self.config.passive_shadow && self.config.persist_position {
+            self.save_page_hashes();
+        }
         self.release_read_mark();
     }
 }
@@ -661,10 +789,12 @@ impl WalReplicator {
             read_mark_conn: None,
             read_mark_active: false,
             full_sync_count: 0,
+            delta_reset_sync_count: 0,
             checkpoint_count: 0,
             compaction_count: 0,
             resumed_from_position_count: 0,
             checkpoint_tail_flushes: 0,
+            synced_page_hashes: None,
             warned_non_wal: false,
             mutants: WalReplicatorMutantHooks::default(),
         }
@@ -708,6 +838,10 @@ impl WalReplicator {
 
     pub fn full_sync_count(&self) -> u64 {
         self.full_sync_count
+    }
+
+    pub fn delta_reset_sync_count(&self) -> u64 {
+        self.delta_reset_sync_count
     }
 
     pub fn checkpoint_count(&self) -> u64 {
@@ -756,6 +890,51 @@ impl WalReplicator {
             dir.join(format!("{stem}-{hash:016x}.litebucket-pos.json"))
         } else {
             wal_pos_path_for(&self.db_path)
+        }
+    }
+
+    fn page_hashes_file_path(&self) -> PathBuf {
+        self.position_file_path().with_extension("hashes")
+    }
+
+    fn save_page_hashes(&self) {
+        if !self.config.passive_shadow || !self.config.persist_position {
+            return;
+        }
+        let Some(ref sp) = self.synced_page_hashes else {
+            return;
+        };
+        if sp.txid == 0 || sp.txid != self.current_txid || sp.hashes.len() != self.last_commit_pages as usize {
+            return;
+        }
+        let path = self.page_hashes_file_path();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(e) = write_page_hashes_atomic(&path, &self.prefix, sp) {
+            tracing::warn!(
+                prefix = %self.prefix,
+                path = %self.db_path.display(),
+                error = %e,
+                "failed to persist passive shadow page hashes"
+            );
+        }
+    }
+
+    fn try_load_page_hashes(&mut self, remote_txid: u64, remote_commit_pages: u32) {
+        if !self.config.passive_shadow || !self.config.persist_position || remote_txid == 0 {
+            return;
+        }
+        let path = self.page_hashes_file_path();
+        if let Some(sp) = read_page_hashes(&path, &self.prefix)
+            && sp.txid == remote_txid
+            && sp.hashes.len() == remote_commit_pages as usize
+            && sp.page_size >= 512
+            && sp.page_size.is_power_of_two()
+        {
+            self.synced_page_hashes = Some(sp);
         }
     }
 
@@ -1131,6 +1310,7 @@ impl WalReplicator {
                     let hdr = LtxHeader::decode(&bytes)?;
                     self.pending_ambiguous_put = None;
                     if hdr.payload_crc64 == ambig.expected_crc {
+                        self.synced_page_hashes = None;
                         self.current_txid = ambig.txid;
                         self.last_commit_pages = ambig.commit_pages;
                         self.last_wal_header = ambig.next_wal_header;
@@ -1191,6 +1371,7 @@ impl WalReplicator {
                     self.current_txid = txid;
                     self.last_commit_pages = commit_pages;
                     self.try_hydrate_from_persisted_position(txid, commit_pages, &wal_path);
+                    self.try_load_page_hashes(txid, commit_pages);
                 }
                 Ok(None) | Err(VfsError::S3(S3Error::NotFound(_))) => {}
                 Err(VfsError::S3(S3Error::Status {
@@ -1402,6 +1583,7 @@ impl WalReplicator {
         let bytes_uploaded = ltx_bytes.len();
         if let Err(e) = self.store.put_if_none_match(&key, ltx_bytes) {
             if !matches!(e, S3Error::PreconditionFailed(_)) {
+                self.synced_page_hashes = None;
                 self.pending_ambiguous_put = Some(PendingAmbiguousPut {
                     txid: next_txid,
                     expected_crc,
@@ -1416,6 +1598,26 @@ impl WalReplicator {
                 });
             }
             return Err(map_put_err(e));
+        }
+
+        if let Some(ref mut sp) = self.synced_page_hashes {
+            if sp.txid + 1 == next_txid && sp.page_size == hdr.page_size as u32 {
+                let target_len = commit_pages as usize;
+                if target_len > sp.hashes.len() {
+                    let zero_hash = page_content_hash16(&vec![0u8; hdr.page_size]);
+                    sp.hashes.resize(target_len, zero_hash);
+                } else if target_len < sp.hashes.len() {
+                    sp.hashes.truncate(target_len);
+                }
+                for (pg, data) in &entries {
+                    if *pg >= 1 && (*pg as usize) <= sp.hashes.len() {
+                        sp.hashes[(*pg - 1) as usize] = page_content_hash16(data);
+                    }
+                }
+                sp.txid = next_txid;
+            } else {
+                self.synced_page_hashes = None;
+            }
         }
 
         self.current_txid = next_txid;
@@ -1635,8 +1837,182 @@ impl WalReplicator {
         };
 
         let pre_upload_stamp = file_stamp(&self.db_path);
+
+        // Passive shadow delta fast path: when an external checkpointer (e.g. Litestream)
+        // rotates the WAL salt, diff local pages against our exact per-page digests from
+        // `current_txid` so we upload ONLY changed pages (or 0 bytes if already synced!)
+        // instead of re-uploading the entire database every checkpoint cycle.
+        let mut precomputed_hashes: Option<Vec<[u8; 16]>> = None;
+        if self.config.passive_shadow
+            && mode == "wal_reset_sync"
+            && let Some(ref prev_sp) = self.synced_page_hashes
+            && prev_sp.txid == self.current_txid
+            && prev_sp.page_size == page_size as u32
+            && prev_sp.hashes.len() == self.last_commit_pages as usize
+        {
+            use std::io::BufReader;
+            f.seek(SeekFrom::Start(0))
+                .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+            let mut reader = BufReader::with_capacity(1024 * 1024, &mut f);
+            let mut new_hashes = Vec::with_capacity(commit_pages as usize);
+            let mut changed_entries: Vec<(u32, Vec<u8>)> = Vec::new();
+            let mut too_many_changes = false;
+            let delta_page_limit = if commit_pages <= 64 {
+                chunk_pages as usize
+            } else {
+                (chunk_pages as usize).min((commit_pages as usize) / 2)
+            };
+            let mut main_buf = vec![0u8; page_size];
+            for pg in 1..=commit_pages {
+                if pg <= main_pages {
+                    reader
+                        .read_exact(&mut main_buf)
+                        .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+                } else {
+                    main_buf.fill(0);
+                }
+                let page_slice: &[u8] = if let Some(overlay) = wal_overlay.get(&pg) {
+                    overlay.as_slice()
+                } else {
+                    if pg == 1 {
+                        normalize_page1_for_vfs(pg, &mut main_buf);
+                    }
+                    main_buf.as_slice()
+                };
+                let h = page_content_hash16(page_slice);
+                new_hashes.push(h);
+                let changed = (pg as usize) > prev_sp.hashes.len()
+                    || prev_sp.hashes[(pg - 1) as usize] != h;
+                if changed && !too_many_changes {
+                    if changed_entries.len() >= delta_page_limit {
+                        too_many_changes = true;
+                        changed_entries.clear();
+                    } else {
+                        changed_entries.push((pg, page_slice.to_vec()));
+                    }
+                }
+            }
+
+            if !too_many_changes {
+                let pre_upload_stamp = file_stamp(&self.db_path).or(pre_upload_stamp);
+                drop(_read_guard);
+
+                if changed_entries.is_empty() && commit_pages == self.last_commit_pages {
+                    self.last_wal_header = active_wal.map(|(h, _, _)| h.clone());
+                    self.synced_wal_frames = active_wal.map(|(_, f, _)| f.len()).unwrap_or(0);
+                    self.running_wal_cksum = active_wal.map(|(_, _, c)| *c).unwrap_or((0, 0));
+                    self.last_main_mtime_and_len = pre_upload_stamp;
+                    self.last_synced_change_counter = latest_cc;
+                    let wal_empty_after_upload = std::fs::metadata(wal_path_for(&self.db_path))
+                        .map(|m| m.len() == 0)
+                        .unwrap_or(true);
+                    self.cleanly_truncated = self.last_wal_header.is_none()
+                        && wal_empty_after_upload
+                        && file_stamp(&self.db_path) == pre_upload_stamp;
+                    self.restarted_wal = None;
+                    self.save_position();
+                    self.save_page_hashes();
+                    return Ok(WalSyncReport {
+                        prefix: self.prefix.clone(),
+                        mode: "noop".into(),
+                        txid: self.current_txid,
+                        pages_shipped: 0,
+                        commit_pages: self.last_commit_pages,
+                        bytes_uploaded: 0,
+                        wal_frames_synced: self.synced_wal_frames,
+                        checkpointed: false,
+                        compacted: false,
+                    });
+                }
+
+                let ltx_bytes = encode_ltx_entries_with_key(
+                    LTX_FLAG_INCREMENTAL,
+                    page_size as u32,
+                    commit_pages,
+                    target_txid,
+                    target_txid,
+                    now_ms,
+                    &changed_entries,
+                    self.encryption_key.as_ref(),
+                )?;
+                let expected_crc = LtxHeader::decode(&ltx_bytes)?.payload_crc64;
+                let key = format!("{pfx}ltx/{target_txid:016x}.ltx");
+                let len = ltx_bytes.len();
+                if let Err(e) = self.store.put_if_none_match(&key, ltx_bytes) {
+                    if !matches!(e, S3Error::PreconditionFailed(_)) {
+                        self.synced_page_hashes = None;
+                        self.pending_ambiguous_put = Some(PendingAmbiguousPut {
+                            txid: target_txid,
+                            expected_crc,
+                            commit_pages,
+                            next_wal_header: active_wal.map(|(h, _, _)| h.clone()),
+                            next_synced_wal_frames: active_wal.map(|(_, fr, _)| fr.len()).unwrap_or(0),
+                            next_running_wal_cksum: active_wal.map(|(_, _, c)| *c).unwrap_or((0, 0)),
+                            next_main_stamp: pre_upload_stamp,
+                            next_cc: latest_cc,
+                            next_cleanly_truncated: active_wal.is_none(),
+                            is_full_sync: false,
+                        });
+                    }
+                    return Err(map_put_err(e));
+                }
+
+                let pages_shipped = changed_entries.len();
+                self.current_txid = target_txid;
+                self.last_commit_pages = commit_pages;
+                self.last_wal_header = active_wal.map(|(h, _, _)| h.clone());
+                self.synced_wal_frames = active_wal.map(|(_, f, _)| f.len()).unwrap_or(0);
+                self.running_wal_cksum = active_wal.map(|(_, _, c)| *c).unwrap_or((0, 0));
+                self.last_main_mtime_and_len = pre_upload_stamp;
+                self.last_synced_change_counter = latest_cc;
+                let wal_empty_after_upload = std::fs::metadata(wal_path_for(&self.db_path))
+                    .map(|m| m.len() == 0)
+                    .unwrap_or(true);
+                self.cleanly_truncated = self.last_wal_header.is_none()
+                    && wal_empty_after_upload
+                    && file_stamp(&self.db_path) == pre_upload_stamp;
+                self.restarted_wal = None;
+                self.delta_reset_sync_count += 1;
+                self.txids_since_compact += 1;
+                self.synced_page_hashes = Some(SyncedPageHashes {
+                    txid: target_txid,
+                    page_size: page_size as u32,
+                    hashes: new_hashes,
+                });
+                self.save_position();
+                self.save_page_hashes();
+                let compacted = self.maybe_compact();
+
+                return Ok(WalSyncReport {
+                    prefix: self.prefix.clone(),
+                    mode: "wal_reset_delta".into(),
+                    txid: self.current_txid,
+                    pages_shipped,
+                    commit_pages: self.last_commit_pages,
+                    bytes_uploaded: len,
+                    wal_frames_synced: self.synced_wal_frames,
+                    checkpointed: false,
+                    compacted,
+                });
+            }
+
+            // Too many pages changed (e.g., VACUUM): reuse the hashes we already computed
+            // while falling through to the chunked full-snapshot upload.
+            precomputed_hashes = Some(new_hashes);
+        }
+
+        let compute_hashes_in_full_path = self.config.passive_shadow && precomputed_hashes.is_none();
+        let mut built_hashes: Option<Vec<[u8; 16]>> = precomputed_hashes;
         let bytes_uploaded = if commit_pages <= chunk_pages {
             let entries = read_page_range(&mut f, 1, commit_pages)?;
+            if compute_hashes_in_full_path {
+                built_hashes = Some(
+                    entries
+                        .iter()
+                        .map(|(_, data)| page_content_hash16(data))
+                        .collect(),
+                );
+            }
             let pre_upload_stamp = file_stamp(&self.db_path).or(pre_upload_stamp);
             drop(_read_guard);
             let ltx_bytes = encode_ltx_entries_with_key(
@@ -1654,6 +2030,7 @@ impl WalReplicator {
             let len = ltx_bytes.len();
             if let Err(e) = self.store.put_if_none_match(&key, ltx_bytes) {
                 if !matches!(e, S3Error::PreconditionFailed(_)) {
+                    self.synced_page_hashes = None;
                     self.pending_ambiguous_put = Some(PendingAmbiguousPut {
                         txid: target_txid,
                         expected_crc,
@@ -1689,6 +2066,7 @@ impl WalReplicator {
                 Vec<u32>,
                 Vec<(u32, Vec<u8>)>,
                 Vec<(u32, Vec<u8>)>,
+                Vec<[u8; 16]>,
             );
 
             let upload_repl_chunk = |cidx: u32| -> Result<ReplChunkOutput, VfsError> {
@@ -1701,9 +2079,17 @@ impl WalReplicator {
                 let mut structural = Vec::new();
                 let mut priority_bp: Vec<(u32, Vec<u8>)> = Vec::new();
                 let mut struct_bp: Vec<(u32, Vec<u8>)> = Vec::new();
+                let mut chunk_hashes: Vec<[u8; 16]> = if compute_hashes_in_full_path {
+                    Vec::with_capacity(entries.len())
+                } else {
+                    Vec::new()
+                };
                 let mut chunk_cs = 0u64;
                 for (pg, data) in &entries {
                     chunk_cs ^= page_checksum(*pg, data);
+                    if compute_hashes_in_full_path {
+                        chunk_hashes.push(page_content_hash16(data));
+                    }
                     if hotlist_enabled {
                         let is_struct = is_sqlite_btree_structural_page(*pg, data, commit_pages);
                         let is_root = *pg == 1 || schema_root_pages.contains(pg);
@@ -1764,12 +2150,18 @@ impl WalReplicator {
                     structural,
                     priority_bp,
                     struct_bp,
+                    chunk_hashes,
                 ))
             };
 
             let mut structural_pages: Vec<u32> = Vec::new();
             let mut priority_bp_map: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
             let mut struct_bp_map: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+            let mut all_chunk_hashes: Vec<[u8; 16]> = if compute_hashes_in_full_path {
+                Vec::with_capacity(commit_pages as usize)
+            } else {
+                Vec::new()
+            };
             let mut record_bp = |pri: Vec<(u32, Vec<u8>)>, st: Vec<(u32, Vec<u8>)>| {
                 for (pg, bytes) in pri {
                     if priority_bp_map.len() < BOOT_PACK_MAX_PAGES || pg == 1 {
@@ -1803,21 +2195,30 @@ impl WalReplicator {
                     }
                 });
                 for slot in results {
-                    let (ch, sz, st, pri_bp, st_bp) =
+                    let (ch, sz, st, pri_bp, st_bp, ch_hashes) =
                         slot.into_inner().expect("replicate chunk worker result")?;
                     chunks.push(ch);
                     total_uploaded += sz;
                     structural_pages.extend(st);
                     record_bp(pri_bp, st_bp);
+                    if compute_hashes_in_full_path {
+                        all_chunk_hashes.extend(ch_hashes);
+                    }
                 }
             } else {
                 for cidx in 0..total_chunks {
-                    let (ch, sz, st, pri_bp, st_bp) = upload_repl_chunk(cidx)?;
+                    let (ch, sz, st, pri_bp, st_bp, ch_hashes) = upload_repl_chunk(cidx)?;
                     chunks.push(ch);
                     total_uploaded += sz;
                     structural_pages.extend(st);
                     record_bp(pri_bp, st_bp);
+                    if compute_hashes_in_full_path {
+                        all_chunk_hashes.extend(ch_hashes);
+                    }
                 }
+            }
+            if compute_hashes_in_full_path {
+                built_hashes = Some(all_chunk_hashes);
             }
             drop(_read_guard);
 
@@ -1888,6 +2289,7 @@ impl WalReplicator {
             let ltx_key = format!("{pfx}ltx/{target_txid:016x}.ltx");
             if let Err(e) = self.store.put_if_none_match(&ltx_key, ltx_bytes) {
                 if !matches!(e, S3Error::PreconditionFailed(_)) {
+                    self.synced_page_hashes = None;
                     self.pending_ambiguous_put = Some(PendingAmbiguousPut {
                         txid: target_txid,
                         expected_crc,
@@ -1941,6 +2343,16 @@ impl WalReplicator {
         self.restarted_wal = None;
         self.full_sync_count += 1;
         self.txids_since_compact += 1;
+        if let Some(hashes) = built_hashes
+            && hashes.len() == commit_pages as usize
+        {
+            self.synced_page_hashes = Some(SyncedPageHashes {
+                txid: target_txid,
+                page_size: page_size as u32,
+                hashes,
+            });
+            self.save_page_hashes();
+        }
         self.save_position();
 
         let (checkpointed, tail_pages, tail_bytes) = if allow_post_checkpoint {
@@ -4488,6 +4900,185 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
             .unwrap();
         assert_eq!(cnt, 50);
+
+        drop(writer);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn passive_shadow_external_checkpoints_emit_delta_or_noop_and_survive_restart_and_corrupt_hashes() {
+        let dir = std::env::temp_dir().join(format!("lb-passive-delta-{}", uuid::Uuid::new_v4()));
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("big-tenant.sqlite3");
+        let restored = dir.join("restored.sqlite3");
+
+        let writer = open_local_sqlite(&db_path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA wal_autocheckpoint = 0;
+                 CREATE TABLE events (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);",
+            )
+            .unwrap();
+        // Seed > 100 pages (~500 KB) so delta vs full upload is dramatically distinct!
+        let big_pad = "Z".repeat(3000);
+        writer.execute_batch("BEGIN;").unwrap();
+        for i in 1..=150 {
+            writer
+                .execute(
+                    "INSERT INTO events VALUES (?1, ?2)",
+                    rusqlite::params![i, format!("seed-{i}-{big_pad}")],
+                )
+                .unwrap();
+        }
+        writer.execute_batch("COMMIT;").unwrap();
+
+        let store = Arc::new(MemStore::default());
+        let mut cfg = WalReplicatorConfig::passive_shadow_production();
+        cfg.compact_every_txids = 0;
+        cfg.snapshot_chunk_pages = 32; // multi-chunk bootstrap (> 32 pages)
+        cfg.position_dir = Some(state_dir.clone());
+        let prefix = "litebucket-shadow/v1/continuous/tenants/19-transport360";
+
+        let mut rep = WalReplicator::with_config(
+            Arc::clone(&store) as Arc<dyn BlockingObjectStore>,
+            &db_path,
+            prefix,
+            None,
+            cfg.clone(),
+        );
+
+        // 1. Multi-chunk bootstrap populates synced_page_hashes + persists `.hashes`.
+        let r1 = rep.sync_once().unwrap();
+        assert_eq!(r1.mode, "bootstrap");
+        assert_eq!(rep.full_sync_count(), 1);
+        assert!(r1.commit_pages > 80);
+        assert!(rep.page_hashes_file_path().exists());
+
+        // 2. Incremental write -> updates in-memory hashes cleanly.
+        writer
+            .execute("INSERT INTO events VALUES (151, 'inc-151')", [])
+            .unwrap();
+        let r2 = rep.sync_once().unwrap();
+        assert_eq!(r2.mode, "incremental_wal");
+
+        // 3. External Litestream TRUNCATE checkpoint with ZERO new writes -> MUST be 0-byte `noop`!
+        let (busy, _, _): (i64, i64, i64) = writer
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(busy, 0);
+        let r3 = rep.sync_once().unwrap();
+        assert_eq!(r3.mode, "noop", "clean external checkpoint must upload 0 bytes, got {:?}", r3);
+        assert_eq!(r3.bytes_uploaded, 0);
+        assert_eq!(rep.full_sync_count(), 1);
+
+        // 4. Write 2 rows AND run external Litestream TRUNCATE checkpoint + 1 post-checkpoint row ->
+        //    MUST upload ONLY changed pages (`wal_reset_delta`), NOT a full DB snapshot!
+        writer
+            .execute("INSERT INTO events VALUES (152, 'pre-ckpt-152')", [])
+            .unwrap();
+        let (busy, _, _): (i64, i64, i64) = writer
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(busy, 0);
+        writer
+            .execute("INSERT INTO events VALUES (153, 'post-ckpt-153')", [])
+            .unwrap();
+        let r4 = rep.sync_once().unwrap();
+        assert_eq!(r4.mode, "wal_reset_delta", "expected wal_reset_delta, got {:?}", r4);
+        assert!(
+            r4.pages_shipped < 16 && r4.bytes_uploaded < r1.bytes_uploaded / 5,
+            "delta should ship only dirty pages, got pages={} bytes={} (bootstrap bytes={})",
+            r4.pages_shipped,
+            r4.bytes_uploaded,
+            r1.bytes_uploaded
+        );
+        assert_eq!(rep.full_sync_count(), 1);
+        assert_eq!(rep.delta_reset_sync_count(), 1);
+
+        // 5. Graceful restart (Drop persists `.hashes`), external checkpoint + write while down ->
+        //    new replicator hydrates `.hashes` and STILL emits `wal_reset_delta` with 0 full syncs!
+        let hashes_path = rep.page_hashes_file_path();
+        drop(rep);
+        writer
+            .execute("INSERT INTO events VALUES (154, 'during-deploy-154')", [])
+            .unwrap();
+        let (busy, _, _): (i64, i64, i64) = writer
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(busy, 0);
+
+        let mut rep2 = WalReplicator::with_config(
+            Arc::clone(&store) as Arc<dyn BlockingObjectStore>,
+            &db_path,
+            prefix,
+            None,
+            cfg.clone(),
+        );
+        let r5 = rep2.sync_once().unwrap();
+        assert_eq!(r5.mode, "wal_reset_delta", "restart after deploy must use persisted hashes, got {:?}", r5);
+        assert_eq!(rep2.full_sync_count(), 0);
+        drop(rep2);
+
+        // 6. Corrupt `.hashes` file -> fails closed to full `wal_reset_sync` and rebuilds hashes!
+        std::fs::write(&hashes_path, b"corrupt-hashes").unwrap();
+        writer
+            .execute("INSERT INTO events VALUES (155, 'after-corrupt-hashes-155')", [])
+            .unwrap();
+        let (busy, _, _): (i64, i64, i64) = writer
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(busy, 0);
+
+        let mut rep3 = WalReplicator::with_config(
+            Arc::clone(&store) as Arc<dyn BlockingObjectStore>,
+            &db_path,
+            prefix,
+            None,
+            cfg,
+        );
+        let r6 = rep3.sync_once().unwrap();
+        assert_eq!(r6.mode, "wal_reset_sync");
+        assert_eq!(rep3.full_sync_count(), 1);
+
+        // 7. Subsequent DB shrink (DELETE + VACUUM) still restores 100% cleanly!
+        writer
+            .execute("DELETE FROM events WHERE id <= 120", [])
+            .unwrap();
+        writer.execute_batch("VACUUM;").unwrap();
+        let r7 = rep3.sync_once().unwrap();
+        assert!(r7.txid > r6.txid);
+
+        pull_sqlite_file_with_store_opts(
+            Arc::clone(&store) as Arc<dyn BlockingObjectStore>,
+            prefix,
+            &restored,
+            None,
+            None,
+        )
+        .unwrap();
+        let vconn = open_local_sqlite(&restored).unwrap();
+        let integrity: String = vconn
+            .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        let cnt: i64 = vconn
+            .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cnt, 35);
+        let last_payload: String = vconn
+            .query_row("SELECT payload FROM events WHERE id = 155", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(last_payload, "after-corrupt-hashes-155");
 
         drop(writer);
         let _ = std::fs::remove_dir_all(&dir);
