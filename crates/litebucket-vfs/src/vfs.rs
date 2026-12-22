@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -6863,6 +6863,92 @@ pub fn pull_sqlite_file_with_store(
     pull_sqlite_file_with_store_opts(store, prefix, out_path, pin_txid, None)
 }
 
+struct PullSpan {
+    key: Arc<str>,
+    fetch_start: u64,
+    fetch_end: u64,
+    /// `(pgno, loc)` sorted by `loc.start` ascending.
+    pages: Vec<(u32, PageLocation)>,
+}
+
+/// Group a set of target pages by backing S3 object key and coalesce nearby ranges into
+/// contiguous bulk Range GET spans (up to 32 MB per span, coalescing gaps <= 64 KB).
+/// Returns `(spans, missing_zero_pages)`.
+fn plan_parallel_pull_spans(
+    page_index: &PageIndex,
+    targets: impl IntoIterator<Item = u32>,
+) -> (Vec<PullSpan>, Vec<u32>) {
+    const MAX_COALESCE_GAP_BYTES: u64 = 64 * 1024;
+    const MAX_SPAN_BYTES: u64 = 32 * 1024 * 1024;
+
+    let mut by_key: BTreeMap<Arc<str>, Vec<(u32, PageLocation)>> = BTreeMap::new();
+    let mut missing_pages: Vec<u32> = Vec::new();
+    for pgno in targets {
+        if let Some(loc) = page_index.get(pgno) {
+            by_key.entry(Arc::clone(&loc.key)).or_default().push((pgno, loc));
+        } else {
+            missing_pages.push(pgno);
+        }
+    }
+
+    let mut spans = Vec::new();
+    for (key, mut entries) in by_key {
+        entries.sort_by_key(|(_, loc)| loc.start);
+        let mut iter = entries.into_iter();
+        let Some((first_pg, first_loc)) = iter.next() else {
+            continue;
+        };
+        let mut cur_start = first_loc.start;
+        let mut cur_end = first_loc.end;
+        let mut cur_pages = vec![(first_pg, first_loc)];
+
+        for (pgno, loc) in iter {
+            let next_end = cur_end.max(loc.end);
+            let gap = loc.start.saturating_sub(cur_end.saturating_add(1));
+            let merged_len = next_end.saturating_sub(cur_start).saturating_add(1);
+            if gap <= MAX_COALESCE_GAP_BYTES && merged_len <= MAX_SPAN_BYTES {
+                cur_end = next_end;
+                cur_pages.push((pgno, loc));
+            } else {
+                spans.push(PullSpan {
+                    key: Arc::clone(&key),
+                    fetch_start: cur_start,
+                    fetch_end: cur_end,
+                    pages: cur_pages,
+                });
+                cur_start = loc.start;
+                cur_end = loc.end;
+                cur_pages = vec![(pgno, loc)];
+            }
+        }
+        spans.push(PullSpan {
+            key,
+            fetch_start: cur_start,
+            fetch_end: cur_end,
+            pages: cur_pages,
+        });
+    }
+    (spans, missing_pages)
+}
+
+#[cfg(unix)]
+fn write_file_at(file: &std::fs::File, offset: u64, data: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.write_all_at(data, offset)
+}
+
+#[cfg(not(unix))]
+fn write_file_at(
+    file: &Mutex<std::fs::File>,
+    offset: u64,
+    data: &[u8],
+) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    let mut f = file.lock();
+    f.seek(SeekFrom::Start(offset))?;
+    f.write_all(data)
+}
+
 pub fn pull_sqlite_file_with_store_opts(
     store: Arc<dyn BlockingObjectStore>,
     prefix: &str,
@@ -6873,6 +6959,8 @@ pub fn pull_sqlite_file_with_store_opts(
     let mut opts = S3VfsOptions::new(prefix);
     opts.pin_txid = pin_txid;
     opts.readahead_pages = 64;
+    opts.warmup_mode = WarmupMode::Off;
+    opts.disk_cache_bytes = 0;
     opts.encryption_key = encryption_key;
     let db = S3SqliteDb::open_with_store(store, opts)?;
 
@@ -6895,10 +6983,11 @@ pub fn pull_sqlite_file_with_store_opts(
     }
 
     if let Some(parent) = out_path.parent()
-        && !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
-        }
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+    }
     let tmp_path = out_path.with_extension(format!("sqlite3.tmp.{}", uuid::Uuid::new_v4()));
     struct UnlinkOnDrop(PathBuf, bool);
     impl Drop for UnlinkOnDrop {
@@ -6909,49 +6998,200 @@ pub fn pull_sqlite_file_with_store_opts(
         }
     }
     let mut tmp_guard = UnlinkOnDrop(tmp_path.clone(), true);
-    let (txid, page_size, commit_pages, bytes_written, pulled_checksum) = {
-        let mut g = db.state.inner.lock();
+
+    // Snapshot page locations & metadata under the lock, then drop the lock completely so
+    // parallel S3 chunk downloads, AES-GCM decryption, and positional disk writes run lock-free.
+    let (
+        txid,
+        page_size,
+        commit_pages,
+        expected_manifest_cs,
+        s3,
+        enc_key,
+        allow_plaintext_read,
+        spans,
+        missing_pages,
+    ) = {
+        let g = db.state.inner.lock();
         let cp = g.commit_pages;
         let ps = g.page_size;
         let tx = g.current_txid;
         let expected_manifest_cs = g.last_manifest_db_checksum;
-        let out_file = {
-            let mut oo = std::fs::OpenOptions::new();
-            oo.create_new(true).write(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                oo.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-            }
-            oo.open(&tmp_path)
-                .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?
-        };
-        let mut writer = BufWriter::with_capacity(256 * 1024, out_file);
-        let mut written = 0u64;
-        let mut acc_checksum = 0u64;
-        for pgno in 1..=cp {
-            let page = g.read_page(pgno)?;
-            acc_checksum ^= page_checksum(pgno, &page);
-            writer
-                .write_all(&page)
-                .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
-            written += page.len() as u64;
-        }
-        writer
-            .flush()
-            .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
-        if pin_txid.is_none()
-            && let Some((snap_txid, expected_cs)) = expected_manifest_cs
-            && snap_txid == tx
-            && acc_checksum != expected_cs
-        {
-            return Err(VfsError::Ltx(LtxError::PayloadChecksum {
-                expected: expected_cs,
-                actual: acc_checksum,
-            }));
-        }
-        (tx, ps, cp, written, acc_checksum)
+        let s3 = Arc::clone(&g.s3);
+        let enc_key = g.encryption_key.clone();
+        let allow_plaintext_read = g.allow_plaintext_read;
+        let (spans, missing_pages) = plan_parallel_pull_spans(&g.page_index, 1..=cp);
+        (
+            tx,
+            ps,
+            cp,
+            expected_manifest_cs,
+            s3,
+            enc_key,
+            allow_plaintext_read,
+            spans,
+            missing_pages,
+        )
     };
+
+    let bytes_written = (commit_pages as u64).saturating_mul(page_size as u64);
+    let out_file = {
+        let mut oo = std::fs::OpenOptions::new();
+        oo.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            oo.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        oo.open(&tmp_path)
+            .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?
+    };
+    // Pre-size output file so any missing/sparse zero pages are already zero-filled on disk.
+    out_file
+        .set_len(bytes_written)
+        .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+
+    let mut acc_checksum = 0u64;
+    if !missing_pages.is_empty() {
+        let zero_page = vec![0u8; page_size];
+        for pgno in &missing_pages {
+            acc_checksum ^= page_checksum(*pgno, &zero_page);
+        }
+    }
+
+    #[cfg(not(unix))]
+    let out_file = Mutex::new(out_file);
+
+    let process_span = |span: &PullSpan| -> Result<u64, VfsError> {
+        let raw_bytes = s3.get_range(&span.key, span.fetch_start, span.fetch_end)?;
+        let mut span_cs = 0u64;
+        // Coalesce contiguous page writes into ~1 MB positional write buffers so a 16 MB chunk
+        // completes in ~16 pwrite syscalls instead of 4,096.
+        const WRITE_BUF_LIMIT: usize = 1024 * 1024;
+        let mut run_start_pgno: Option<u32> = None;
+        let mut run_buf: Vec<u8> = Vec::with_capacity(WRITE_BUF_LIMIT.min(span.pages.len() * page_size));
+
+        let flush_run = |start_pg: &mut Option<u32>, buf: &mut Vec<u8>| -> Result<(), VfsError> {
+            if let Some(pg) = start_pg.take()
+                && !buf.is_empty()
+            {
+                let offset = (pg as u64 - 1).saturating_mul(page_size as u64);
+                write_file_at(&out_file, offset, buf)
+                    .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+                buf.clear();
+            }
+            Ok(())
+        };
+
+        for (pgno, loc) in &span.pages {
+            let off = loc.start.saturating_sub(span.fetch_start) as usize;
+            let slot_len = loc.end.saturating_sub(loc.start).saturating_add(1) as usize;
+            let end_off = off.saturating_add(slot_len);
+            let raw_slice = if end_off <= raw_bytes.len() {
+                &raw_bytes[off..end_off]
+            } else if off < raw_bytes.len() {
+                &raw_bytes[off..]
+            } else {
+                &[]
+            };
+            let plain = decode_stored_page(
+                raw_slice,
+                page_size,
+                loc,
+                *pgno,
+                enc_key.as_ref(),
+                allow_plaintext_read,
+            )?;
+            span_cs ^= page_checksum(*pgno, &plain);
+
+            let contiguous = match run_start_pgno {
+                Some(start_pg) => {
+                    let expected_pg = start_pg.saturating_add((run_buf.len() / page_size) as u32);
+                    *pgno == expected_pg && run_buf.len() + page_size <= WRITE_BUF_LIMIT
+                }
+                None => false,
+            };
+            if !contiguous {
+                flush_run(&mut run_start_pgno, &mut run_buf)?;
+                run_start_pgno = Some(*pgno);
+            }
+            run_buf.extend_from_slice(&plain);
+        }
+        flush_run(&mut run_start_pgno, &mut run_buf)?;
+        Ok(span_cs)
+    };
+
+    if s3.supports_parallel_io() && spans.len() > 1 {
+        let workers = spans.len().min(8);
+        let next_idx = AtomicUsize::new(0);
+        let first_err: Mutex<Option<VfsError>> = Mutex::new(None);
+        let worker_checksums: Vec<Mutex<u64>> = (0..workers).map(|_| Mutex::new(0u64)).collect();
+
+        std::thread::scope(|scope| {
+            for (wid, cs_slot) in worker_checksums.iter().enumerate() {
+                let next_idx = &next_idx;
+                let first_err = &first_err;
+                let spans = &spans;
+                let process_span = &process_span;
+                let _ = wid;
+                scope.spawn(move || {
+                    let mut local_cs = 0u64;
+                    loop {
+                        if first_err.lock().is_some() {
+                            break;
+                        }
+                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if i >= spans.len() {
+                            break;
+                        }
+                        match process_span(&spans[i]) {
+                            Ok(cs) => local_cs ^= cs,
+                            Err(e) => {
+                                let mut g = first_err.lock();
+                                if g.is_none() {
+                                    *g = Some(e);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    *cs_slot.lock() = local_cs;
+                });
+            }
+        });
+        if let Some(err) = first_err.into_inner() {
+            return Err(err);
+        }
+        for slot in worker_checksums {
+            acc_checksum ^= slot.into_inner();
+        }
+    } else {
+        for span in &spans {
+            acc_checksum ^= process_span(span)?;
+        }
+    }
+
+    #[cfg(unix)]
+    out_file
+        .sync_data()
+        .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+    #[cfg(not(unix))]
+    out_file
+        .into_inner()
+        .sync_data()
+        .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+
+    if pin_txid.is_none()
+        && let Some((snap_txid, expected_cs)) = expected_manifest_cs
+        && snap_txid == txid
+        && acc_checksum != expected_cs
+    {
+        return Err(VfsError::Ltx(LtxError::PayloadChecksum {
+            expected: expected_cs,
+            actual: acc_checksum,
+        }));
+    }
+    let pulled_checksum = acc_checksum;
 
     std::fs::rename(&tmp_path, out_path)
         .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
@@ -20258,5 +20498,111 @@ mod tests {
         let decoded = decode_boot_pack(&raw, 4096, 1, None, false).unwrap();
         assert_eq!(decoded.len(), count);
         assert_eq!(decoded[0].0, 1, "Page 1 must always remain first after trimming");
+    }
+
+    #[test]
+    fn parallel_chunk_pull_matches_source_with_encryption_overlay_and_pitr_in_minimal_range_gets() {
+        let dir = std::env::temp_dir().join(format!("lb-par-pull-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_path = dir.join("src.sqlite3");
+        let out_head = dir.join("head.sqlite3");
+        let out_tx1 = dir.join("tx1.sqlite3");
+
+        // Build a ~2.5 MB SQLite DB (~640 pages) so chunking & coalescing exercise multiple spans!
+        {
+            let conn = open_local_sqlite(&src_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA page_size = 4096;
+                 CREATE TABLE records (id INTEGER PRIMARY KEY, body TEXT NOT NULL);",
+            )
+            .unwrap();
+            let tx = conn.unchecked_transaction().unwrap();
+            let blob = "A".repeat(3000);
+            for i in 1..=700 {
+                tx.execute(
+                    "INSERT INTO records (id, body) VALUES (?1, ?2)",
+                    rusqlite::params![i, format!("{i:04}-{blob}")],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        let store = Arc::new(MemStore::default());
+        let key = EncryptionKey::from_bytes([0x5au8; 32]);
+        let push_rep = push_sqlite_file_with_store_opts(
+            Arc::clone(&store) as Arc<dyn BlockingObjectStore>,
+            "par-pull-enc",
+            &src_path,
+            false,
+            Some(key.clone()),
+        )
+        .unwrap();
+        assert!(push_rep.commit_pages >= 500);
+
+        // Apply an incremental txid=2 mutation through S3SqliteDb so pull exercises BOTH
+        // base snapshot chunks AND incremental overlay LTX frames!
+        {
+            let mut opts = S3VfsOptions::new("par-pull-enc");
+            opts.encryption_key = Some(key.clone());
+            let db = S3SqliteDb::open_with_store(
+                Arc::clone(&store) as Arc<dyn BlockingObjectStore>,
+                opts,
+            )
+            .unwrap();
+            db.conn
+                .execute("INSERT INTO records (id, body) VALUES (701, 'overlay-tx2')", [])
+                .unwrap();
+            db.conn
+                .execute("UPDATE records SET body = 'updated-1' WHERE id = 1", [])
+                .unwrap();
+        }
+
+        // Reset Range GET counter and pull head -> must issue far fewer Range GETs than pages!
+        store.ranges.store(0, Ordering::Relaxed);
+        let rep_head = pull_sqlite_file_with_store_opts(
+            Arc::clone(&store) as Arc<dyn BlockingObjectStore>,
+            "par-pull-enc",
+            &out_head,
+            None,
+            Some(key.clone()),
+        )
+        .unwrap();
+        let ranges_used = store.ranges.load(Ordering::Relaxed);
+        assert_eq!(rep_head.integrity_check, "ok");
+        assert!(
+            ranges_used <= 16,
+            "expected bulk coalesced Range GETs (<=16) for {} pages, got {ranges_used}",
+            rep_head.commit_pages
+        );
+
+        let hconn = open_local_sqlite(&out_head).unwrap();
+        let cnt_head: i64 = hconn
+            .query_row("SELECT COUNT(*) FROM records", [], |r| r.get(0))
+            .unwrap();
+        let body_1: String = hconn
+            .query_row("SELECT body FROM records WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cnt_head, 701);
+        assert_eq!(body_1, "updated-1");
+
+        // Also pull pinned PITR txid=1 and confirm pre-overlay state!
+        let rep_tx1 = pull_sqlite_file_with_store_opts(
+            Arc::clone(&store) as Arc<dyn BlockingObjectStore>,
+            "par-pull-enc",
+            &out_tx1,
+            Some(1),
+            Some(key),
+        )
+        .unwrap();
+        assert_eq!(rep_tx1.txid, 1);
+        assert_eq!(rep_tx1.integrity_check, "ok");
+        let t1conn = open_local_sqlite(&out_tx1).unwrap();
+        let cnt_tx1: i64 = t1conn
+            .query_row("SELECT COUNT(*) FROM records", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cnt_tx1, 700);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

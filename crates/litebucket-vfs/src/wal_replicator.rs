@@ -122,6 +122,18 @@ pub struct WalReplicatorConfig {
     /// atomic rename) so rolling deploys and process restarts resume incrementally instead of
     /// re-uploading a full database snapshot (default `true`).
     pub persist_position: bool,
+    /// Passive shadow replication mode for running safely alongside another primary replicator
+    /// (such as Litestream):
+    /// - Never runs `PRAGMA wal_checkpoint(...)` or acquires `BEGIN IMMEDIATE` write locks.
+    /// - Never holds a persistent WAL read-mark between ticks (so external checkpointers can
+    ///   freely truncate/restart the WAL without growth or contention).
+    /// - Uses 100% read-only `BEGIN DEFERRED` snapshots even on initial `txid == 1` bootstrap.
+    /// - Disables boot-time auto-restore in [`WalReplicatorPool`].
+    pub passive_shadow: bool,
+    /// Optional directory for storing persisted WAL position bookmark files (e.g.
+    /// `/rails/storage/.litebucket-shadow`) instead of placing `<db>-litebucket-pos.json` next
+    /// to live SQLite database files.
+    pub position_dir: Option<PathBuf>,
 }
 
 impl Default for WalReplicatorConfig {
@@ -134,6 +146,8 @@ impl Default for WalReplicatorConfig {
             snapshot_chunk_pages: 0,
             allow_destructive_shrink: false,
             persist_position: true,
+            passive_shadow: false,
+            position_dir: None,
         }
     }
 }
@@ -151,6 +165,17 @@ impl WalReplicatorConfig {
             snapshot_chunk_pages: 0,
             allow_destructive_shrink: false,
             persist_position: true,
+            passive_shadow: false,
+            position_dir: None,
+        }
+    }
+
+    /// Production defaults for passive shadow replication alongside Litestream.
+    pub fn passive_shadow_production() -> Self {
+        Self {
+            checkpoint_threshold_pages: 0,
+            passive_shadow: true,
+            ..Self::production()
         }
     }
 }
@@ -611,8 +636,11 @@ impl WalReplicator {
         db_path: impl Into<PathBuf>,
         prefix: impl Into<String>,
         encryption_key: Option<EncryptionKey>,
-        config: WalReplicatorConfig,
+        mut config: WalReplicatorConfig,
     ) -> Self {
+        if config.passive_shadow {
+            config.checkpoint_threshold_pages = 0;
+        }
         Self {
             store,
             db_path: db_path.into(),
@@ -701,9 +729,45 @@ impl WalReplicator {
         self.checkpoint_tail_flushes
     }
 
+    fn position_file_path(&self) -> PathBuf {
+        if let Some(ref dir) = self.config.position_dir {
+            let norm = self.prefix.trim_matches('/');
+            let mut hash: u64 = 0xcbf29ce484222325;
+            for b in norm.as_bytes() {
+                hash ^= u64::from(*b);
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+            let safe_prefix: String = norm
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .take(48)
+                .collect();
+            let stem = if safe_prefix.is_empty() {
+                "default".to_string()
+            } else {
+                safe_prefix
+            };
+            dir.join(format!("{stem}-{hash:016x}.litebucket-pos.json"))
+        } else {
+            wal_pos_path_for(&self.db_path)
+        }
+    }
+
     fn save_position(&self) {
         if !self.config.persist_position || self.current_txid == 0 {
             return;
+        }
+        let pos_path = self.position_file_path();
+        if let Some(parent) = pos_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
         }
         let main_cc = read_main_db_change_counter(&self.db_path);
         let pos = PersistedWalPosition {
@@ -720,7 +784,7 @@ impl WalReplicator {
             cleanly_truncated: self.cleanly_truncated,
             restarted_wal: self.restarted_wal,
         };
-        if let Err(e) = write_persisted_position_atomic(&wal_pos_path_for(&self.db_path), &pos) {
+        if let Err(e) = write_persisted_position_atomic(&pos_path, &pos) {
             tracing::warn!(
                 prefix = %self.prefix,
                 path = %self.db_path.display(),
@@ -739,7 +803,7 @@ impl WalReplicator {
         if !self.config.persist_position {
             return false;
         }
-        let Some(pos) = read_persisted_position(&wal_pos_path_for(&self.db_path)) else {
+        let Some(pos) = read_persisted_position(&self.position_file_path()) else {
             return false;
         };
         if !self.mutants.ignore_pos_validation {
@@ -819,6 +883,12 @@ impl WalReplicator {
     /// auto-checkpoint can never wrap/overwrite unsynced WAL frames while allowing concurrent
     /// writers full speed.
     fn pin_or_advance_read_mark(&mut self) {
+        if self.config.passive_shadow {
+            // Passive shadow mode must NEVER hold a long-lived WAL read-mark between ticks so
+            // Litestream (or SQLite auto-checkpoint) can freely checkpoint and truncate the WAL.
+            self.release_read_mark();
+            return;
+        }
         self.release_read_mark();
         if self.read_mark_conn.is_none() {
             self.read_mark_conn = open_local_sqlite_ro(&self.db_path).ok();
@@ -1414,7 +1484,13 @@ impl WalReplicator {
 
         // For initial txid=1 without an active WAL overlay, reuse our streaming chunked pusher
         // (supports multi-GB files with 4-worker parallel upload!).
-        if target_txid == 1 && parsed_wal.map(|(_, f, _)| f.is_empty()).unwrap_or(true) {
+        // Never use this shortcut in `passive_shadow` mode because `push_sqlite_file_with_store_opts`
+        // issues `PRAGMA wal_checkpoint(TRUNCATE)`; fall through to the 100% read-only `BEGIN DEFERRED`
+        // streaming snapshot uploader instead.
+        if !self.config.passive_shadow
+            && target_txid == 1
+            && parsed_wal.map(|(_, f, _)| f.is_empty()).unwrap_or(true)
+        {
             let pre_upload_stamp = file_stamp(&self.db_path);
             let rep = push_sqlite_file_with_store_opts(
                 Arc::clone(&self.store),
@@ -2176,8 +2252,12 @@ impl WalReplicatorPool {
     pub fn try_new(
         store: Arc<dyn BlockingObjectStore>,
         base_key: Option<EncryptionKey>,
-        config: ReplicatePoolConfig,
+        mut config: ReplicatePoolConfig,
     ) -> Result<Self, VfsError> {
+        if config.replicator.passive_shadow {
+            config.replicator.checkpoint_threshold_pages = 0;
+            config.auto_restore = false;
+        }
         let mut explicit_prefixes = HashSet::new();
         for d in &config.dbs {
             let norm = S3Config::validate_and_normalize_prefix(&d.prefix).map_err(VfsError::S3)?;
@@ -4275,6 +4355,139 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM docs", [], |r| r.get(0))
             .unwrap();
         assert_eq!(cnt, 31);
+
+        drop(writer);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn passive_shadow_mode_never_pins_read_mark_never_checkpoints_and_survives_external_litestream_truncate() {
+        let dir = std::env::temp_dir().join(format!("lb-passive-shadow-{}", uuid::Uuid::new_v4()));
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("tenant.sqlite3");
+        let restored = dir.join("restored.sqlite3");
+
+        let writer = open_local_sqlite(&db_path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA wal_autocheckpoint = 0;
+                 CREATE TABLE events (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);",
+            )
+            .unwrap();
+        for i in 1..=20 {
+            writer
+                .execute(
+                    "INSERT INTO events VALUES (?1, ?2)",
+                    rusqlite::params![i, format!("seed-{i}-{}", "X".repeat(200))],
+                )
+                .unwrap();
+        }
+
+        let store = Arc::new(MemStore::default());
+        let mut cfg = WalReplicatorConfig::passive_shadow_production();
+        cfg.compact_every_txids = 0;
+        cfg.position_dir = Some(state_dir.clone());
+        let mut rep = WalReplicator::with_config(
+            Arc::clone(&store) as Arc<dyn BlockingObjectStore>,
+            &db_path,
+            "litebucket-shadow/v1/tenants/19-transport360",
+            None,
+            cfg.clone(),
+        );
+
+        // 1. Bootstrap in passive shadow mode -> must NOT hold a persistent WAL read-mark!
+        let r1 = rep.sync_once().unwrap();
+        assert_eq!(r1.mode, "bootstrap");
+        assert!(!rep.read_mark_active, "passive_shadow must never pin a persistent WAL read-mark");
+        assert!(!r1.checkpointed);
+        // Position file must live exclusively in state_dir, leaving live DB dir clean!
+        assert!(
+            !wal_pos_path_for(&db_path).exists(),
+            "position bookmark must not be written beside live DB when position_dir is configured"
+        );
+        assert!(rep.position_file_path().exists());
+
+        // 2. Append incremental WAL rows -> streams incrementally and STILL releases read-mark!
+        for i in 21..=35 {
+            writer
+                .execute(
+                    "INSERT INTO events VALUES (?1, ?2)",
+                    rusqlite::params![i, format!("inc-{i}-{}", "Y".repeat(200))],
+                )
+                .unwrap();
+        }
+        let r2 = rep.sync_once().unwrap();
+        assert_eq!(r2.mode, "incremental_wal");
+        assert!(!rep.read_mark_active);
+        assert_eq!(rep.checkpoint_count(), 0);
+
+        // 3. Simulate Litestream running `PRAGMA wal_checkpoint(TRUNCATE)` between ticks!
+        // Because passive_shadow holds ZERO read-mark, Litestream MUST get busy == 0!
+        let (busy, _log, _ckpt): (i64, i64, i64) = writer
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(
+            busy, 0,
+            "external Litestream wal_checkpoint(TRUNCATE) must NOT be blocked by passive_shadow replicator!"
+        );
+
+        // 4. Write new rows on the post-truncate WAL generation -> replicator detects rotation and stays exact!
+        for i in 36..=50 {
+            writer
+                .execute(
+                    "INSERT INTO events VALUES (?1, ?2)",
+                    rusqlite::params![i, format!("post-ls-{i}")],
+                )
+                .unwrap();
+        }
+        let r3 = rep.sync_once().unwrap();
+        assert!(r3.txid > r2.txid);
+        assert!(!rep.read_mark_active);
+        assert_eq!(rep.checkpoint_count(), 0);
+
+        // 5. Pool with passive_shadow MUST disable auto_restore (never overwrite/create missing local files).
+        let missing_path = dir.join("missing.sqlite3");
+        let pool_cfg = ReplicatePoolConfig {
+            dbs: vec![ReplicateDbTarget {
+                path: missing_path.clone(),
+                prefix: "litebucket-shadow/v1/tenants/19-transport360".into(),
+                tenant_key_id: None,
+            }],
+            tenants_dir: None,
+            prefix_root: "tenants".into(),
+            per_tenant_key: false,
+            auto_restore: true, // intentionally true; try_new must force false in passive_shadow!
+            max_workers: 2,
+            replicator: cfg,
+        };
+        let mut pool = WalReplicatorPool::try_new(
+            Arc::clone(&store) as Arc<dyn BlockingObjectStore>,
+            None,
+            pool_cfg,
+        )
+        .unwrap();
+        let restored_boot = pool.restore_missing_explicit_dbs().unwrap();
+        assert!(restored_boot.is_empty());
+        assert!(!missing_path.exists());
+
+        // 6. Verify pulled DB has 100% of rows across bootstrap + incremental + external truncate.
+        pull_sqlite_file_with_store_opts(
+            Arc::clone(&store) as Arc<dyn BlockingObjectStore>,
+            "litebucket-shadow/v1/tenants/19-transport360",
+            &restored,
+            None,
+            None,
+        )
+        .unwrap();
+        let vconn = open_local_sqlite(&restored).unwrap();
+        let cnt: i64 = vconn
+            .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cnt, 50);
 
         drop(writer);
         let _ = std::fs::remove_dir_all(&dir);
