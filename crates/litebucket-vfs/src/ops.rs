@@ -1088,7 +1088,7 @@ pub fn rekey_prefix_with_store_hooks(
     })
 }
 
-/// Rich Litestream-style diagnostic inspection of an S3/R2 database prefix (zero page downloads!).
+/// Rich Litestream-style diagnostic inspection of an S3/R2 database prefix (O(1) S3 GETs, zero page downloads!).
 pub fn inspect_prefix_with_store(
     store: Arc<dyn BlockingObjectStore>,
     prefix: &str,
@@ -1102,17 +1102,102 @@ pub fn inspect_prefix_with_store(
         .get_object(&format!("{ps}manifest.json"))
         .ok()
         .and_then(|o| serde_json::from_slice(&o.body).ok());
-    let history = list_ltx_history_with_store(Arc::clone(&store), prefix)?;
+    let valid_manifest = manifest
+        .as_ref()
+        .filter(|m| validate_snapshot_manifest(m, &ps, false).is_ok());
+
+    let ltx_prefix = format!("{ps}ltx/");
+    let mut ltx_by_txid: BTreeMap<u64, String> = BTreeMap::new();
+    for obj in &all_objs {
+        if obj.key.starts_with(&ltx_prefix)
+            && let Some(txid) = parse_txid_from_key_pub(&obj.key)
+        {
+            ltx_by_txid.insert(txid, obj.key.clone());
+        }
+    }
+
+    let mut distinct_txids: std::collections::BTreeSet<u64> =
+        ltx_by_txid.keys().copied().collect();
+    if let Some(m) = valid_manifest
+        && (!m.chunks.is_empty() || !m.snapshot_key.is_empty())
+    {
+        distinct_txids.insert(m.snapshot_txid);
+    }
+
+    let oldest_txid = distinct_txids.first().copied();
+    let newest_txid = distinct_txids.last().copied();
+
+    // Fetch at most 2 LTX headers (oldest + newest) instead of downloading headers for
+    // every historical LTX file in the prefix.
+    let mut header_keys: Vec<String> = Vec::new();
+    for txid in [oldest_txid, newest_txid].into_iter().flatten() {
+        let key_opt = if let Some(k) = ltx_by_txid.get(&txid) {
+            Some(k.clone())
+        } else if let Some(m) = valid_manifest
+            && m.snapshot_txid == txid
+            && m.chunks.is_empty()
+            && !m.snapshot_key.is_empty()
+        {
+            Some(m.snapshot_key.clone())
+        } else {
+            None
+        };
+        if let Some(k) = key_opt
+            && !header_keys.contains(&k)
+        {
+            header_keys.push(k);
+        }
+    }
+
+    let mut fetched_headers: BTreeMap<String, crate::ltx::LtxHeader> = BTreeMap::new();
+    if !header_keys.is_empty() {
+        let fetched = fetch_ltx_headers_batch_pub(&store, &header_keys)?;
+        for (k, (hdr, _)) in header_keys.into_iter().zip(fetched) {
+            fetched_headers.insert(k, hdr);
+        }
+    }
+
+    let resolve_point = |txid: u64| -> Option<(String, u32, bool)> {
+        if let Some(k) = ltx_by_txid.get(&txid)
+            && let Some(hdr) = fetched_headers.get(k)
+        {
+            return Some((
+                format_ts_iso(hdr.timestamp_ms),
+                hdr.commit_pages,
+                hdr.is_encrypted(),
+            ));
+        }
+        if let Some(m) = valid_manifest
+            && m.snapshot_txid == txid
+        {
+            if !m.chunks.is_empty() {
+                return Some((
+                    format_ts_iso(m.updated_at_ms),
+                    m.commit_pages,
+                    m.chunks.iter().any(|c| c.encrypted),
+                ));
+            }
+            if !m.snapshot_key.is_empty()
+                && let Some(hdr) = fetched_headers.get(&m.snapshot_key)
+            {
+                return Some((
+                    format_ts_iso(hdr.timestamp_ms),
+                    hdr.commit_pages,
+                    hdr.is_encrypted(),
+                ));
+            }
+        }
+        None
+    };
+
+    let oldest_point = oldest_txid.and_then(&resolve_point);
+    let newest_point = newest_txid.and_then(&resolve_point);
 
     let snapshot_txid = manifest.as_ref().map(|m| m.snapshot_txid).unwrap_or(0);
-    let head_txid = history
-        .last()
-        .map(|f| f.txid)
-        .unwrap_or(snapshot_txid)
-        .max(snapshot_txid);
-    let commit_pages = history
-        .last()
-        .map(|f| f.commit_pages)
+    let head_txid = newest_txid.unwrap_or(snapshot_txid).max(snapshot_txid);
+    let commit_pages = newest_point
+        .as_ref()
+        .map(|(_, cp, _)| *cp)
         .or_else(|| manifest.as_ref().map(|m| m.commit_pages))
         .unwrap_or(0);
     let page_size = manifest
@@ -1120,8 +1205,9 @@ pub fn inspect_prefix_with_store(
         .map(|m| m.page_size as u64)
         .unwrap_or(4096);
     let chunk_count = manifest.as_ref().map(|m| m.chunks.len()).unwrap_or(0);
-    let uncompacted_ltx_count = history.iter().filter(|f| f.txid > snapshot_txid).count();
-    let encrypted = history.iter().any(|f| f.encrypted)
+    let uncompacted_ltx_count = distinct_txids.iter().filter(|&&t| t > snapshot_txid).count();
+    let encrypted = oldest_point.as_ref().map(|(_, _, e)| *e).unwrap_or(false)
+        || newest_point.as_ref().map(|(_, _, e)| *e).unwrap_or(false)
         || manifest
             .as_ref()
             .map(|m| m.chunks.iter().any(|c| c.encrypted))
@@ -1154,9 +1240,9 @@ pub fn inspect_prefix_with_store(
         logical_bytes: (commit_pages as u64) * page_size,
         chunk_count,
         uncompacted_ltx_count,
-        total_history_points: history.len(),
-        oldest_pitr_iso: history.first().map(|f| f.timestamp_iso.clone()),
-        newest_pitr_iso: history.last().map(|f| f.timestamp_iso.clone()),
+        total_history_points: distinct_txids.len(),
+        oldest_pitr_iso: oldest_point.map(|(iso, _, _)| iso),
+        newest_pitr_iso: newest_point.map(|(iso, _, _)| iso),
         encrypted,
         active_lease_owner,
         active_lease_owner_addr,
@@ -4501,5 +4587,86 @@ mod tests {
             .unwrap();
         assert_eq!(title, "v7-from-main");
         assert_eq!(status, "approved");
+    }
+
+    #[test]
+    fn inspect_prefix_fetches_o1_ltx_headers_across_large_history() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingStore {
+            inner: Arc<OpsMemStore>,
+            range_gets: AtomicUsize,
+        }
+        impl BlockingObjectStore for CountingStore {
+            fn ensure_bucket(&self) -> Result<(), S3Error> {
+                self.inner.ensure_bucket()
+            }
+            fn get_object(&self, key: &str) -> Result<litebucket_cas::ObjectData, S3Error> {
+                self.inner.get_object(key)
+            }
+            fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<bytes::Bytes, S3Error> {
+                self.range_gets.fetch_add(1, Ordering::Relaxed);
+                self.inner.get_range(key, start, end_inclusive)
+            }
+            fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+                self.inner.put_object(key, body)
+            }
+            fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+                self.inner.put_if_none_match(key, body)
+            }
+            fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error> {
+                self.inner.put_if_match(key, body, etag)
+            }
+            fn delete_object(&self, key: &str) -> Result<(), S3Error> {
+                self.inner.delete_object(key)
+            }
+            fn list_prefix(&self, prefix: &str) -> Result<Vec<litebucket_cas::ListedObject>, S3Error> {
+                self.inner.list_prefix(prefix)
+            }
+            fn metrics_snapshot(&self) -> litebucket_cas::S3MetricsSnapshot {
+                self.inner.metrics_snapshot()
+            }
+            fn reset_metrics(&self) {
+                self.inner.reset_metrics()
+            }
+        }
+
+        let inner = Arc::new(OpsMemStore::default());
+        let counting = Arc::new(CountingStore {
+            inner: Arc::clone(&inner),
+            range_gets: AtomicUsize::new(0),
+        });
+        let store: Arc<dyn BlockingObjectStore> = counting.clone();
+
+        {
+            let mut opts = S3VfsOptions::new("fast-inspect");
+            opts.sync_mode = crate::vfs::SyncMode::Strict;
+            let db = S3SqliteDb::open_with_store(Arc::clone(&store), opts).unwrap();
+            db.conn()
+                .execute_batch("CREATE TABLE log (id INTEGER PRIMARY KEY, n INT);")
+                .unwrap();
+            for i in 1..=40 {
+                db.conn()
+                    .execute("INSERT INTO log VALUES (?1, ?1)", [i])
+                    .unwrap();
+            }
+        }
+
+        counting.range_gets.store(0, Ordering::Relaxed);
+        let report = inspect_prefix_with_store(Arc::clone(&store), "fast-inspect").unwrap();
+        let gets = counting.range_gets.load(Ordering::Relaxed);
+
+        assert!(
+            report.total_history_points >= 40,
+            "expected >= 40 history points, got {}",
+            report.total_history_points
+        );
+        assert_eq!(report.head_txid, report.total_history_points as u64);
+        assert!(report.oldest_pitr_iso.is_some());
+        assert!(report.newest_pitr_iso.is_some());
+        assert!(
+            gets <= 2,
+            "inspect_prefix_with_store must be O(1) Range GETs (<= 2), performed {gets}"
+        );
     }
 }
