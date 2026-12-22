@@ -31,10 +31,12 @@ use crate::logical::{
     ChangesetApplyMode, ChangesetApprovalBinding, DirtyScopeHint, LogicalChangeset,
     LogicalMergeOptions, MergeConflict, PageMerkleIndex, PageMerkleStats, SqliteSandboxMode,
     SqliteTableAccessPolicy, TableDiffEntry, TableRowDiff, apply_merge_plan_body_and_validate,
-    build_logical_changeset, compute_dirty_scope_from_modified_pages, diff_connections_scoped,
-    diff_sqlite_file_pages, install_query_budget, install_sqlite_authorizer,
-    install_sqlite_authorizer_with_policy, invert_logical_changeset, merge_dirty_scopes, plan_changeset_against_target,
-    plan_three_way_merge, quote_sql_ident, read_sqlite_file_page, verify_foreign_keys_in_tx,
+    build_logical_changeset, check_virtual_table_changes, compute_dirty_scope_from_modified_pages,
+    diff_connections_scoped, diff_sqlite_file_pages, install_query_budget,
+    install_sqlite_authorizer, install_sqlite_authorizer_with_policy, invert_logical_changeset,
+    merge_dirty_scopes, plan_changeset_against_target, plan_three_way_merge,
+    plan_three_way_merge_inner, quote_sql_ident, read_sqlite_file_page, verify_foreign_keys_in_tx,
+    widen_non_rowid_pk_scopes,
 };
 use crate::ops::format_ts_iso;
 use crate::vfs::VfsError;
@@ -1559,26 +1561,54 @@ impl LocalBranchRepo {
         let policy_str = opts.policy.as_str().to_string();
         let gran_str = opts.granularity.as_str().to_string();
 
-        // Dry-run path: plan against a consistent snapshot of target without touching target!
+        // Check virtual tables (FTS5 / R-Tree) between immutable `base` and `branch` BEFORE
+        // touching `target` or acquiring `BEGIN IMMEDIATE` so live write locks never scan FTS
+        // shadow tables.
+        let vt_conflicts = check_virtual_table_changes(&c_base, &c_branch)?;
+        if !vt_conflicts.is_empty() {
+            return Ok(LocalMergeReport {
+                branch: branch_label.to_string(),
+                target: target_branch.to_string(),
+                base_rev_id: base_rev_id.to_string(),
+                new_target_rev_id: None,
+                mode: "conflict".into(),
+                applied: false,
+                dry_run: opts.dry_run,
+                policy: policy_str,
+                granularity: gran_str,
+                tables_created: Vec::new(),
+                tables_dropped: Vec::new(),
+                rows_inserted: 0,
+                rows_updated: 0,
+                rows_deleted: 0,
+                columns_merged: 0,
+                tables_skipped: 0,
+                conflicts: vt_conflicts,
+            });
+        }
+
+        // Dry-run path: plan against a read-only WAL snapshot transaction on target without
+        // copying the entire database file!
         if opts.dry_run {
-            let snap_target = tmp_dir.join("target.sqlite3");
-            self.capture_branch_snapshot(Path::new(&target_path_str), &snap_target, false)?;
-            let c_target = Connection::open(&snap_target)?;
             let mut plan_opts = opts.clone();
             if plan_opts.dirty_tables_hint.is_none()
-                && let Some(scope) = compute_local_three_way_dirty_scope(
+                && let Some(scope) = compute_local_two_way_dirty_scope(
                     &base_snap_path,
-                    &snap_target,
                     source_snap_path,
                     &c_base,
-                    &c_target,
                     &c_branch,
                 )
             {
                 plan_opts.dirty_tables_hint = Some(scope.dirty_tables);
                 plan_opts.dirty_row_scopes_hint = Some(scope.row_scopes);
             }
-            let plan = plan_three_way_merge(&c_base, &c_target, &c_branch, &plan_opts)?;
+            let c_target = Connection::open(&target_path_str)?;
+            c_target.busy_timeout(Duration::from_secs(10))?;
+            c_target.execute_batch("BEGIN DEFERRED;")?;
+            let plan_res =
+                plan_three_way_merge_inner(&c_base, &c_target, &c_branch, &plan_opts, false);
+            let _ = c_target.execute_batch("ROLLBACK;");
+            let plan = plan_res?;
             let mode = if plan.has_schema_conflict || plan.has_unresolved_conflict {
                 "conflict"
             } else {
@@ -1606,10 +1636,9 @@ impl LocalBranchRepo {
         }
 
         // Real apply path with P0-02 ZERO-TOCTOU FENCE:
-        // 1. Open live target_conn and anchor its pager/WAL index BEFORE taking snap_target.
-        //    In SQLite, any commit by another connection after this anchored read (before, during,
-        //    or after snap_target capture, up to BEGIN IMMEDIATE) bumps `PRAGMA data_version` on
-        //    this connection — while WAL-checkpointing pre-existing WAL frames does NOT.
+        // 1. Open live target_conn and anchor its pager/WAL index BEFORE any pre-lock work.
+        //    In SQLite, any commit by another connection after this anchored read bumps
+        //    `PRAGMA data_version`, while DDL bumps `PRAGMA schema_version`.
         let target_conn = Connection::open(&target_path_str)?;
         target_conn.busy_timeout(Duration::from_secs(10))?;
         let _: i64 =
@@ -1623,52 +1652,61 @@ impl LocalBranchRepo {
             cb();
         }
 
-        // 2. Capture ephemeral snapshot of target using `target_conn` itself (so checkpointing
-        //    pre-existing WAL frames on `target_conn` never falsely bumps `target_conn`'s own
-        //    `PRAGMA data_version`, while ANY external writer commit before, during, or after
-        //    snapshot capture DOES bump `data_version`!).
-        let snap_target = tmp_dir.join("target-pre.sqlite3");
-        let target_path = Path::new(&target_path_str);
-        capture_consistent_snapshot_ephemeral_with_conn(
-            target_path,
-            &target_conn,
-            &snap_target,
-            self.is_private_branch_path(target_path),
-        )?;
-
-        // Compute Exact-mode target digest BEFORE acquiring `BEGIN IMMEDIATE` so we
-        // never hold the live SQLite writer lock while hashing a multi-hundred-MB
-        // snapshot file. Inside `BEGIN IMMEDIATE`, `fence_intact` still proves zero
-        // writes landed on live target after `snap_target` was captured.
-        let pre_lock_target_sha: Option<String> = match exact_target_sha256 {
-            Some(_) => Some(stream_sha256_file(&snap_target)?),
-            None => None,
-        };
-        if let (Some(expected_tgt_sha), Some(actual_tgt_sha)) =
-            (exact_target_sha256, pre_lock_target_sha.as_deref())
-            && actual_tgt_sha != expected_tgt_sha
-        {
-            return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
-                "target branch '{target_branch}' advanced since exact changeset review (expected target sha {expected_tgt_sha}, got {actual_tgt_sha}, fence_intact=false); renewed approval required"
-            ))));
-        }
-
+        // 2. Pre-lock scope & Exact-mode digest:
+        //    - Exact mode (`exact_target_sha256.is_some()`): capture `snap_target` and hash it
+        //      outside `BEGIN IMMEDIATE`, then enforce `fence_intact` inside `BEGIN IMMEDIATE`.
+        //    - Reconcile mode (`exact_target_sha256.is_none()`): skip copying the entire live
+        //      database file completely! In a 3-way merge `(base, target, branch)`, any table or
+        //      rowid-PK row untouched between `base` and `branch` is mathematically a no-op
+        //      (`merge(B, T, B) == T`) regardless of concurrent writes on `target`.
         let mut plan_opts = opts.clone();
-        if plan_opts.dirty_tables_hint.is_none() {
-            let c_tpre =
-                Connection::open_with_flags(&snap_target, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-            if let Some(scope) = compute_local_three_way_dirty_scope(
-                &base_snap_path,
+        let pre_lock_target_sha: Option<String> = if let Some(expected_tgt_sha) =
+            exact_target_sha256
+        {
+            let snap_target = tmp_dir.join("target-pre.sqlite3");
+            let target_path = Path::new(&target_path_str);
+            capture_consistent_snapshot_ephemeral_with_conn(
+                target_path,
+                &target_conn,
                 &snap_target,
-                source_snap_path,
-                &c_base,
-                &c_tpre,
-                &c_branch,
-            ) {
+                self.is_private_branch_path(target_path),
+            )?;
+            let actual_tgt_sha = stream_sha256_file(&snap_target)?;
+            if actual_tgt_sha != expected_tgt_sha {
+                return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+                    "target branch '{target_branch}' advanced since exact changeset review (expected target sha {expected_tgt_sha}, got {actual_tgt_sha}, fence_intact=false); renewed approval required"
+                ))));
+            }
+            if plan_opts.dirty_tables_hint.is_none() {
+                let c_tpre =
+                    Connection::open_with_flags(&snap_target, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                if let Some(scope) = compute_local_three_way_dirty_scope(
+                    &base_snap_path,
+                    &snap_target,
+                    source_snap_path,
+                    &c_base,
+                    &c_tpre,
+                    &c_branch,
+                ) {
+                    plan_opts.dirty_tables_hint = Some(scope.dirty_tables);
+                    plan_opts.dirty_row_scopes_hint = Some(scope.row_scopes);
+                }
+            }
+            Some(actual_tgt_sha)
+        } else {
+            if plan_opts.dirty_tables_hint.is_none()
+                && let Some(scope) = compute_local_two_way_dirty_scope(
+                    &base_snap_path,
+                    source_snap_path,
+                    &c_base,
+                    &c_branch,
+                )
+            {
                 plan_opts.dirty_tables_hint = Some(scope.dirty_tables);
                 plan_opts.dirty_row_scopes_hint = Some(scope.row_scopes);
             }
-        }
+            None
+        };
 
         if let Some(cb) = hooks.on_after_target_snapshot_before_lock {
             cb();
@@ -1734,17 +1772,17 @@ impl LocalBranchRepo {
         }
 
         // 4. P0-02 fence verification inside BEGIN IMMEDIATE:
-        //    ANY commit by another connection before, during, or after snap_target invalidates
-        //    the hint and falls back to full logical planning directly against locked `target_conn`.
+        //    - Exact mode: ANY commit (`data_version` or `schema_version`) fails closed.
+        //    - Reconcile mode: `dirty_tables_hint` + rowid-PK `dirty_row_scopes_hint` are derived
+        //      strictly from immutable `base -> branch`, so unrelated concurrent writes on `target`
+        //      NEVER force a full-DB scan inside `BEGIN IMMEDIATE`! Only a concurrent DDL change
+        //      (`schema_version` bump) widens `dirty_row_scopes_hint` to full scan of the dirty
+        //      tables (keeping `dirty_tables_hint` intact).
         let live_data_ver: i64 =
             target_conn.query_row("PRAGMA data_version;", [], |r| r.get(0))?;
         let live_schema_ver: i64 =
             target_conn.query_row("PRAGMA schema_version;", [], |r| r.get(0))?;
         let fence_intact = live_data_ver == pre_data_ver && live_schema_ver == pre_schema_ver;
-        if !fence_intact {
-            plan_opts.dirty_tables_hint = None;
-            plan_opts.dirty_row_scopes_hint = None;
-        }
 
         let restore_fk = |c: &Connection| {
             let _ = c.execute_batch(&format!(
@@ -1765,16 +1803,22 @@ impl LocalBranchRepo {
                     "target branch '{target_branch}' advanced since exact changeset review (expected target sha {expected_tgt_sha}, got {actual_tgt_sha}, fence_intact={fence_intact}); renewed approval required"
                 ))));
             }
+        } else if live_schema_ver != pre_schema_ver {
+            // Concurrent DDL landed on live target: drop row-range narrowing on dirty tables so
+            // any altered PK/table layout is scanned completely (while untouched tables remain
+            // skipped in O(1)).
+            plan_opts.dirty_row_scopes_hint = None;
         }
 
-        let plan = match plan_three_way_merge(&c_base, &target_conn, &c_branch, &plan_opts) {
-            Ok(p) => p,
-            Err(e) => {
-                let _ = target_conn.execute_batch("ROLLBACK;");
-                restore_fk(&target_conn);
-                return Err(e);
-            }
-        };
+        let plan =
+            match plan_three_way_merge_inner(&c_base, &target_conn, &c_branch, &plan_opts, false) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = target_conn.execute_batch("ROLLBACK;");
+                    restore_fk(&target_conn);
+                    return Err(e);
+                }
+            };
         let tables_created = plan.tables_created_names();
 
         if plan.has_schema_conflict || plan.has_unresolved_conflict {
@@ -1844,7 +1888,11 @@ impl LocalBranchRepo {
             restore_fk(&target_conn);
             return Err(e);
         }
-        target_conn.execute_batch("COMMIT;")?;
+        if let Err(e) = target_conn.execute_batch("COMMIT;") {
+            let _ = target_conn.execute_batch("ROLLBACK;");
+            restore_fk(&target_conn);
+            return Err(e.into());
+        }
         restore_fk(&target_conn);
         drop(target_conn);
 
@@ -2360,11 +2408,19 @@ impl LocalBranchRepo {
             }
         }
 
-        let c_base =
-            Connection::open_with_flags(&base_rev.snapshot_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let base_snap_path = PathBuf::from(&base_rev.snapshot_path);
+        let c_base = Connection::open_with_flags(&base_snap_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let c_src = Connection::open_with_flags(&source_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let c_sim = Connection::open(&sim_target)?;
-        let plan = plan_three_way_merge(&c_base, &c_sim, &c_src, opts)?;
+        let mut val_opts = opts.clone();
+        if val_opts.dirty_tables_hint.is_none()
+            && let Some(scope) =
+                compute_local_two_way_dirty_scope(&base_snap_path, &source_path, &c_base, &c_src)
+        {
+            val_opts.dirty_tables_hint = Some(scope.dirty_tables);
+            val_opts.dirty_row_scopes_hint = Some(scope.row_scopes);
+        }
+        let plan = plan_three_way_merge(&c_base, &c_sim, &c_src, &val_opts)?;
         if plan.has_schema_conflict || plan.has_unresolved_conflict {
             return Ok(ChangesetValidationReport {
                 changeset_id: rec.id,
@@ -3150,10 +3206,8 @@ impl LocalBranchRepo {
                     }
                 }
                 match l_snap.rows.get(pk_vals) {
-                    None => {
-                        if to_restore.insert((tbl.clone(), pk_vals.clone())) {
-                            primary_count += 1;
-                        }
+                    None if to_restore.insert((tbl.clone(), pk_vals.clone())) => {
+                        primary_count += 1;
                     }
                     Some(l_vals)
                         if req.include_modified
@@ -3943,7 +3997,19 @@ fn sqlite_files_identical_clean_wal(live: &Path, snap: &Path) -> bool {
     use std::io::Read as _;
     let mut hl = [0u8; 100];
     let mut hs = [0u8; 100];
-    fl.read_exact(&mut hl).is_ok() && fs_.read_exact(&mut hs).is_ok() && hl == hs
+    if !(fl.read_exact(&mut hl).is_ok() && fs_.read_exact(&mut hs).is_ok() && hl == hs) {
+        return false;
+    }
+    // P0 soundness: in SQLite WAL mode, `file_change_counter` (bytes 24..28 of the 100-byte
+    // header) is NOT incremented on writes! A checkpoint + WAL truncation can leave the file
+    // length and 100-byte header byte-for-byte identical while pages 2..N changed. Verify full
+    // page-level equality (O(extents) via FIEMAP on reflinked FS; stops early on first diff)
+    // and re-check that no WAL frames landed concurrently.
+    let pages_equal = diff_sqlite_file_pages(live, snap).is_some_and(|p| p.is_empty());
+    if !pages_equal {
+        return false;
+    }
+    !fs::metadata(&wal_path).map(|m| m.len() > 0).unwrap_or(false)
 }
 
 fn new_rev_id() -> String {
@@ -3968,6 +4034,25 @@ fn remove_sqlite_and_sidecars(path: &Path) -> std::io::Result<()> {
     shm.push("-shm");
     let _ = fs::remove_file(PathBuf::from(shm));
     Ok(())
+}
+
+fn compute_local_two_way_dirty_scope(
+    base_path: &Path,
+    branch_path: &Path,
+    c_base: &Connection,
+    c_branch: &Connection,
+) -> Option<DirtyScopeHint> {
+    let p_br = diff_sqlite_file_pages(base_path, branch_path)?;
+    let mut scope = compute_dirty_scope_from_modified_pages(
+        c_base,
+        c_branch,
+        &p_br,
+        |pg| read_sqlite_file_page(base_path, pg),
+        |pg| read_sqlite_file_page(branch_path, pg),
+    )?;
+    widen_non_rowid_pk_scopes(c_base, &mut scope).ok()?;
+    widen_non_rowid_pk_scopes(c_branch, &mut scope).ok()?;
+    Some(scope)
 }
 
 fn compute_local_three_way_dirty_scope(

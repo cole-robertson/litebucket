@@ -1893,6 +1893,143 @@ fn table_snapshots_equal(a: &TableSnapshot, b: &TableSnapshot) -> bool {
     a.ddl == b.ddl && a.columns == b.columns && a.rows == b.rows
 }
 
+/// Extract virtual-table DDL and shadow-table modification checks strictly between immutable
+/// `base_conn` and `branch_conn`. Callable outside `BEGIN IMMEDIATE` so live target write locks
+/// never scan FTS5 / R-Tree shadow tables.
+pub(crate) fn check_virtual_table_changes(
+    base_conn: &Connection,
+    branch_conn: &Connection,
+) -> Result<Vec<MergeConflict>, VfsError> {
+    let mut conflicts = Vec::new();
+    let (base_vt, base_sh) = list_virtual_tables_and_shadows(base_conn)?;
+    let (branch_vt, branch_sh) = list_virtual_tables_and_shadows(branch_conn)?;
+    let mut all_vt: BTreeSet<String> = BTreeSet::new();
+    all_vt.extend(base_vt.keys().cloned());
+    all_vt.extend(branch_vt.keys().cloned());
+    for vt in all_vt {
+        let ddl_changed = base_vt.get(&vt) != branch_vt.get(&vt);
+        let shadow_changed = if !ddl_changed {
+            let mut changed = false;
+            for sh in base_sh.union(&branch_sh) {
+                if !sh.starts_with(&format!("{vt}_")) {
+                    continue;
+                }
+                let q = quote_sql_ident(sh);
+                let b_cnt: Option<i64> = base_conn
+                    .query_row(&format!("SELECT COUNT(*) FROM {q}"), [], |r| r.get(0))
+                    .ok();
+                let br_cnt: Option<i64> = branch_conn
+                    .query_row(&format!("SELECT COUNT(*) FROM {q}"), [], |r| r.get(0))
+                    .ok();
+                if b_cnt != br_cnt {
+                    changed = true;
+                    break;
+                }
+                let b_dump = dump_raw_table_hash(base_conn, sh).ok();
+                let br_dump = dump_raw_table_hash(branch_conn, sh).ok();
+                if b_dump != br_dump {
+                    changed = true;
+                    break;
+                }
+            }
+            changed
+        } else {
+            false
+        };
+        if ddl_changed || shadow_changed {
+            conflicts.push(MergeConflict {
+                table: vt.clone(),
+                kind: "virtual_table_unsupported".into(),
+                pk: None,
+                conflict_key: Some(format!("{vt}:__virtual_table__")),
+                conflicting_columns: Vec::new(),
+                base_row: None,
+                target_row: None,
+                branch_row: None,
+                detail: Some(format!(
+                    "virtual table '{vt}' was added, altered, or modified on branch; logical 3-way merge fails closed for virtual tables to prevent shadow-table corruption"
+                )),
+                resolution: "unresolved".into(),
+            });
+        }
+    }
+    Ok(conflicts)
+}
+
+/// For any dirty table currently narrowed to [`TableRowScope::RowidRanges`], verify that its
+/// primary key is a pure SQLite `_rowid_` alias (`uses_rowid` or single `INTEGER PRIMARY KEY`
+/// without `DESC` or `WITHOUT ROWID`). If not (e.g. `TEXT PRIMARY KEY` or composite PK), widen
+/// ONLY that table's scope to [`TableRowScope::Full`] so concurrent target inserts with colliding
+/// non-integer primary keys at a different `_rowid_` can never be missed when planning strictly
+/// from a `base -> branch` dirty scope.
+pub(crate) fn widen_non_rowid_pk_scopes(
+    conn: &Connection,
+    scope: &mut DirtyScopeHint,
+) -> Result<(), VfsError> {
+    let narrowed_tables: Vec<String> = scope
+        .dirty_tables
+        .iter()
+        .filter(|t| matches!(scope.row_scopes.get(*t), Some(TableRowScope::RowidRanges(_))))
+        .cloned()
+        .collect();
+    if narrowed_tables.is_empty() {
+        return Ok(());
+    }
+    let meta = list_user_tables_meta(conn)?;
+    for name in narrowed_tables {
+        let Some((ddl, _)) = meta.get(&name) else {
+            scope.row_scopes.insert(name, TableRowScope::Full);
+            continue;
+        };
+        let norm_ddl = ddl
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_uppercase();
+        if norm_ddl.contains("WITHOUT ROWID") {
+            scope.row_scopes.insert(name, TableRowScope::Full);
+            continue;
+        }
+        let qname = quote_sql_ident(&name);
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({qname})"))?;
+        let col_meta: Vec<(String, String, i64)> = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2).unwrap_or_default(),
+                    r.get::<_, i64>(5)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        let has_literal_rowid_col = col_meta
+            .iter()
+            .any(|(c, _, _)| c.eq_ignore_ascii_case("_rowid_"));
+        let mut pk_cols: Vec<(i64, &str)> = col_meta
+            .iter()
+            .filter(|(_, _, pk)| *pk > 0)
+            .map(|(_, ty, pk)| (*pk, ty.as_str()))
+            .collect();
+        pk_cols.sort_by_key(|(pk, _)| *pk);
+
+        let is_pure_rowid_pk = if has_literal_rowid_col {
+            false
+        } else if pk_cols.is_empty() {
+            true
+        } else {
+            pk_cols.len() == 1
+                && pk_cols[0].1.trim().eq_ignore_ascii_case("INTEGER")
+                && !norm_ddl.contains("PRIMARY KEY DESC")
+        };
+
+        if !is_pure_rowid_pk {
+            scope.row_scopes.insert(name, TableRowScope::Full);
+        }
+    }
+    Ok(())
+}
+
 /// Compute a pure logical 3-way merge plan from `(base_conn, target_conn, branch_conn)`.
 ///
 /// Supports:
@@ -1907,6 +2044,16 @@ pub fn plan_three_way_merge(
     target_conn: &Connection,
     branch_conn: &Connection,
     opts: &LogicalMergeOptions,
+) -> Result<LogicalMergePlan, VfsError> {
+    plan_three_way_merge_inner(base_conn, target_conn, branch_conn, opts, true)
+}
+
+pub(crate) fn plan_three_way_merge_inner(
+    base_conn: &Connection,
+    target_conn: &Connection,
+    branch_conn: &Connection,
+    opts: &LogicalMergeOptions,
+    check_virtual_tables: bool,
 ) -> Result<LogicalMergePlan, VfsError> {
     let base_meta = list_user_tables_meta(base_conn)?;
     let target_meta = list_user_tables_meta(target_conn)?;
@@ -1958,60 +2105,12 @@ pub fn plan_three_way_merge(
     // Fail closed if any virtual table (e.g. FTS5 / R-Tree) was created, dropped, altered, or
     // modified on the branch relative to base — logical row-level merging cannot safely rewrite
     // virtual table shadow indexes without risking FTS5/R-Tree corruption.
-    let (base_vt, base_sh) = list_virtual_tables_and_shadows(base_conn)?;
-    let (branch_vt, branch_sh) = list_virtual_tables_and_shadows(branch_conn)?;
-    let mut all_vt: BTreeSet<String> = BTreeSet::new();
-    all_vt.extend(base_vt.keys().cloned());
-    all_vt.extend(branch_vt.keys().cloned());
-    for vt in all_vt {
-        let ddl_changed = base_vt.get(&vt) != branch_vt.get(&vt);
-        let shadow_changed = if !ddl_changed {
-            // Check whether any shadow table belonging to this virtual table changed row/blob content.
-            let mut changed = false;
-            for sh in base_sh.union(&branch_sh) {
-                if !sh.starts_with(&format!("{vt}_")) {
-                    continue;
-                }
-                let q = quote_sql_ident(sh);
-                let b_cnt: Option<i64> = base_conn
-                    .query_row(&format!("SELECT COUNT(*) FROM {q}"), [], |r| r.get(0))
-                    .ok();
-                let br_cnt: Option<i64> = branch_conn
-                    .query_row(&format!("SELECT COUNT(*) FROM {q}"), [], |r| r.get(0))
-                    .ok();
-                if b_cnt != br_cnt {
-                    changed = true;
-                    break;
-                }
-                // Also compare raw content checksum via SQLite group_concat/hex of first column or full row dump
-                let b_dump = dump_raw_table_hash(base_conn, sh).ok();
-                let br_dump = dump_raw_table_hash(branch_conn, sh).ok();
-                if b_dump != br_dump {
-                    changed = true;
-                    break;
-                }
-            }
-            changed
-        } else {
-            false
-        };
-        if ddl_changed || shadow_changed {
+    if check_virtual_tables {
+        let vt_conflicts = check_virtual_table_changes(base_conn, branch_conn)?;
+        if !vt_conflicts.is_empty() {
             has_schema_conflict = true;
             has_unresolved_conflict = true;
-            conflicts.push(MergeConflict {
-                table: vt.clone(),
-                kind: "virtual_table_unsupported".into(),
-                pk: None,
-                conflict_key: Some(format!("{vt}:__virtual_table__")),
-                conflicting_columns: Vec::new(),
-                base_row: None,
-                target_row: None,
-                branch_row: None,
-                detail: Some(format!(
-                    "virtual table '{vt}' was added, altered, or modified on branch; logical 3-way merge fails closed for virtual tables to prevent shadow-table corruption"
-                )),
-                resolution: "unresolved".into(),
-            });
+            conflicts.extend(vt_conflicts);
         }
     }
 
@@ -2518,6 +2617,125 @@ fn dump_raw_table_hash(conn: &Connection, table: &str) -> Result<[u8; 32], VfsEr
     Ok(hasher.finalize().into())
 }
 
+/// Verify foreign-key constraints inside an active transaction (before `COMMIT`), scoped strictly
+/// to tables written by `plan` plus any child tables whose `FOREIGN KEY` references a deleted,
+/// dropped, or non-PK-updated parent column.
+///
+/// Combined with `PRAGMA foreign_keys = ON; PRAGMA defer_foreign_keys = ON;` (which enforces all
+/// deferred FK constraints natively in SQLite at `COMMIT`), this provides exact diagnostics in
+/// `O(touched tables)` instead of scanning every FK table in a multi-hundred-MB database while
+/// holding `BEGIN IMMEDIATE`.
+pub fn verify_foreign_keys_in_tx_scoped(
+    conn: &Connection,
+    plan: &LogicalMergePlan,
+) -> Result<(), VfsError> {
+    let dropped_lower: BTreeSet<String> = plan
+        .tables_to_drop
+        .iter()
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+    let mut tables_to_check: BTreeSet<String> = BTreeSet::new();
+    let mut deleted_or_dropped_parents_lower: BTreeSet<String> = dropped_lower.clone();
+    let mut updated_parent_cols_lower: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    for (tbl, _) in &plan.tables_to_create {
+        if !dropped_lower.contains(&tbl.to_ascii_lowercase()) {
+            tables_to_check.insert(tbl.clone());
+        }
+    }
+    for op in &plan.ops {
+        match op {
+            MergeRowOp::Insert { table, .. } => {
+                if !dropped_lower.contains(&table.to_ascii_lowercase()) {
+                    tables_to_check.insert(table.clone());
+                }
+            }
+            MergeRowOp::Update {
+                table,
+                columns,
+                pk_columns,
+                uses_rowid,
+                ..
+            } => {
+                let lower = table.to_ascii_lowercase();
+                if !dropped_lower.contains(&lower) {
+                    tables_to_check.insert(table.clone());
+                }
+                let entry = updated_parent_cols_lower.entry(lower).or_default();
+                for col in columns {
+                    if !*uses_rowid && pk_columns.contains(col) {
+                        continue;
+                    }
+                    entry.insert(col.to_ascii_lowercase());
+                }
+            }
+            MergeRowOp::Delete { table, .. } => {
+                let lower = table.to_ascii_lowercase();
+                if !dropped_lower.contains(&lower) {
+                    tables_to_check.insert(table.clone());
+                }
+                deleted_or_dropped_parents_lower.insert(lower);
+            }
+        }
+    }
+
+    if !deleted_or_dropped_parents_lower.is_empty() || !updated_parent_cols_lower.is_empty() {
+        let mut tbl_stmt = conn.prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+        )?;
+        let all_tables: Vec<String> = tbl_stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(tbl_stmt);
+
+        for child in all_tables {
+            if tables_to_check.contains(&child) {
+                continue;
+            }
+            let qchild = quote_sql_ident(&child);
+            let mut fk_stmt = conn.prepare(&format!("PRAGMA foreign_key_list({qchild});"))?;
+            let mut fk_rows = fk_stmt.query([])?;
+            let mut needs_check = false;
+            while let Some(row) = fk_rows.next()? {
+                let ref_table: String = row.get(2)?;
+                let to_col: Option<String> = row.get(4)?;
+                let ref_lower = ref_table.to_ascii_lowercase();
+                if deleted_or_dropped_parents_lower.contains(&ref_lower) {
+                    needs_check = true;
+                    break;
+                }
+                if let Some(updated_cols) = updated_parent_cols_lower.get(&ref_lower)
+                    && let Some(tc) = to_col
+                    && !tc.is_empty()
+                    && updated_cols.contains(&tc.to_ascii_lowercase())
+                {
+                    needs_check = true;
+                    break;
+                }
+            }
+            if needs_check {
+                tables_to_check.insert(child);
+            }
+        }
+    }
+
+    for tbl in tables_to_check {
+        let qtbl = quote_sql_ident(&tbl);
+        let mut stmt = conn.prepare(&format!("PRAGMA foreign_key_check({qtbl});"))?;
+        let mut rows = stmt.query([])?;
+        if let Some(row) = rows.next()? {
+            let table: String = row.get(0)?;
+            let rowid: Option<i64> = row.get(1)?;
+            let parent: String = row.get(2)?;
+            let fkid: i64 = row.get(3)?;
+            return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+                "merge rejected by foreign key violation: table={table} rowid={rowid:?} parent={parent} fkid={fkid}"
+            ))));
+        }
+    }
+    Ok(())
+}
+
 /// Verify all foreign-key constraints inside an active transaction (before `COMMIT`).
 /// Fails closed with the exact violating `(table, rowid, parent, fkid)` if any violation exists.
 pub fn verify_foreign_keys_in_tx(conn: &Connection) -> Result<(), VfsError> {
@@ -2652,8 +2870,10 @@ pub fn apply_merge_plan_body_and_validate(
         let qtable = quote_sql_ident(tbl);
         conn.execute_batch(&format!("DROP TABLE {qtable};"))?;
     }
-    // Always verify foreign key integrity inside the transaction BEFORE COMMIT!
-    verify_foreign_keys_in_tx(conn)?;
+    // Always verify foreign key integrity inside the transaction BEFORE COMMIT, scoped to
+    // touched tables + referencing child tables (while PRAGMA foreign_keys = ON +
+    // PRAGMA defer_foreign_keys = ON enforce all FKs natively at COMMIT).
+    verify_foreign_keys_in_tx_scoped(conn, plan)?;
     // Run post-merge SQL invariant validators BEFORE COMMIT!
     for (idx, v_sql) in validate_sql.iter().enumerate() {
         let mut stmt = conn.prepare(v_sql)?;

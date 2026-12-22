@@ -671,3 +671,258 @@ fn p1_05_p1_07_p1_08_streaming_hash_authorizer_revert_outbox_and_audit() {
     // Verify unused imports aren't warned
     let _ = (MergeConflictPolicy::Fail, MergeGranularity::Column, BTreeMap::<String, String>::new());
 }
+
+#[test]
+fn v074_fast_reconcile_lock_hold_under_concurrent_writers_and_scoped_fk() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    let dir = make_temp_dir("v074-fast-reconcile");
+    let db = dir.join("tenant.sqlite3");
+
+    {
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA foreign_keys = ON;
+             CREATE TABLE syncs (id INTEGER PRIMARY KEY, reason TEXT NOT NULL);
+             CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+             CREATE TABLE parents (id INTEGER PRIMARY KEY, code TEXT NOT NULL UNIQUE);
+             CREATE TABLE children (id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL REFERENCES parents(id));
+             CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, payload TEXT NOT NULL);
+             CREATE VIRTUAL TABLE docs_fts USING fts5(title, body);",
+        )
+        .unwrap();
+        for t in 0..10 {
+            c.execute_batch(&format!(
+                "CREATE TABLE bulk_{t} (id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL REFERENCES parents(id), pad TEXT NOT NULL);"
+            ))
+            .unwrap();
+        }
+        c.execute("BEGIN", []).unwrap();
+        c.execute("INSERT INTO parents VALUES (1, 'P1'), (2, 'P2')", [])
+            .unwrap();
+        c.execute("INSERT INTO children VALUES (10, 1), (20, 2)", [])
+            .unwrap();
+        for i in 1..=200i64 {
+            c.execute(
+                "INSERT INTO syncs VALUES (?1, 'movement_refused')",
+                [i],
+            )
+            .unwrap();
+        }
+        for i in 1..=100i64 {
+            c.execute(
+                "INSERT INTO kv VALUES (?1, ?2)",
+                (format!("key-{i}"), format!("val-{i}")),
+            )
+            .unwrap();
+        }
+        for i in 1..=300i64 {
+            c.execute(
+                "INSERT INTO docs_fts (title, body) VALUES (?1, ?2)",
+                (format!("doc-{i}"), format!("railcar weight ticket body {i}")),
+            )
+            .unwrap();
+        }
+        let pad = "x".repeat(256);
+        for t in 0..10 {
+            let mut stmt = c
+                .prepare(&format!(
+                    "INSERT INTO bulk_{t} (id, parent_id, pad) VALUES (?1, 1, ?2)"
+                ))
+                .unwrap();
+            for i in 1..=1500i64 {
+                stmt.execute((i, &pad)).unwrap();
+            }
+        }
+        c.execute("COMMIT", []).unwrap();
+    }
+
+    let (repo, _) = LocalBranchRepo::init(&db).unwrap();
+
+    // 1. Concurrent unrelated writer hammering `events` (bumping PRAGMA data_version continuously!)
+    //    with a tight 250ms busy_timeout while applying a 1-row Reconcile changeset to `syncs`:
+    //    - Must keep `dirty_tables_hint` intact (`tables_skipped >= 12`),
+    //    - Must NOT cause SQLITE_BUSY on the concurrent writer,
+    //    - Must complete fast!
+    repo.branch("main", "fix-sync-37", None, None, false)
+        .unwrap();
+    {
+        let bc = repo.open_branch_conn("fix-sync-37").unwrap();
+        bc.execute(
+            "UPDATE syncs SET reason = 'direct_rail_order' WHERE id = 37",
+            [],
+        )
+        .unwrap();
+    }
+    let row_opts = LogicalMergeOptions {
+        granularity: MergeGranularity::Row,
+        ..Default::default()
+    };
+    let cs = repo
+        .create_changeset_with_binding(
+            "fix-sync-37",
+            "main",
+            None,
+            litebucket_vfs::ChangesetApplyMode::Reconcile,
+            &row_opts,
+            None,
+        )
+        .unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let busy_errors = Arc::new(AtomicUsize::new(0));
+    let writes_done = Arc::new(AtomicUsize::new(0));
+    let max_write_ms = Arc::new(AtomicUsize::new(0));
+
+    let db_w = db.clone();
+    let stop_w = stop.clone();
+    let busy_w = busy_errors.clone();
+    let writes_w = writes_done.clone();
+    let max_w = max_write_ms.clone();
+    let writer = std::thread::spawn(move || {
+        let wc = Connection::open(&db_w).unwrap();
+        wc.busy_timeout(Duration::from_millis(250)).unwrap();
+        while !stop_w.load(Ordering::Relaxed) {
+            let t0 = Instant::now();
+            match wc.execute("INSERT INTO events (payload) VALUES ('tick')", []) {
+                Ok(_) => {
+                    writes_w.fetch_add(1, Ordering::Relaxed);
+                    let ms = t0.elapsed().as_millis() as usize;
+                    max_w.fetch_max(ms, Ordering::Relaxed);
+                }
+                Err(_) => {
+                    busy_w.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    });
+
+    // Wait for writer to commit at least a few ticks so PRAGMA data_version is actively advancing
+    while writes_done.load(Ordering::Relaxed) < 3 {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    let rep = repo
+        .apply_changeset_with_hooks(
+            &cs.id,
+            &LogicalMergeOptions {
+                granularity: MergeGranularity::Row,
+                ..Default::default()
+            },
+            &MergeBarrierHooks {
+                on_after_target_snapshot_before_lock: Some(&|| {
+                    // Explicitly bump target PRAGMA data_version right before BEGIN IMMEDIATE!
+                    let c = Connection::open(&db).unwrap();
+                    c.busy_timeout(Duration::from_secs(5)).unwrap();
+                    c.execute("INSERT INTO events (payload) VALUES ('pre-lock-tick')", [])
+                        .unwrap();
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    stop.store(true, Ordering::Relaxed);
+    writer.join().unwrap();
+
+    assert!(rep.applied, "reconcile apply must succeed under concurrent unrelated writers");
+    assert_eq!(rep.rows_updated, 1);
+    assert!(
+        rep.tables_skipped >= 12,
+        "unrelated concurrent writes must NOT wipe dirty_tables_hint (got tables_skipped={})",
+        rep.tables_skipped
+    );
+    assert_eq!(
+        busy_errors.load(Ordering::Relaxed),
+        0,
+        "concurrent writer with 250ms busy_timeout saw SQLITE_BUSY during 1-row reconcile apply (max_write_ms={})",
+        max_write_ms.load(Ordering::Relaxed)
+    );
+    {
+        let mc = Connection::open(&db).unwrap();
+        let reason: String = mc
+            .query_row("SELECT reason FROM syncs WHERE id = 37", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(reason, "direct_rail_order");
+    }
+
+    // 2. Non-rowid TEXT PRIMARY KEY soundness: concurrent insert of the SAME TEXT PK on target
+    //    at a different `_rowid_` MUST still be detected as a conflict (widen_non_rowid_pk_scopes)!
+    repo.branch("main", "text-pk-branch", None, None, false)
+        .unwrap();
+    {
+        let bc = repo.open_branch_conn("text-pk-branch").unwrap();
+        bc.execute("INSERT INTO kv VALUES ('shared-key', 'from-branch')", [])
+            .unwrap();
+    }
+    {
+        let mc = Connection::open(&db).unwrap();
+        // Insert an extra filler row first so 'shared-key' gets a DIFFERENT _rowid_ on target!
+        mc.execute("INSERT INTO kv VALUES ('filler-key', 'filler')", [])
+            .unwrap();
+        mc.execute("INSERT INTO kv VALUES ('shared-key', 'from-target')", [])
+            .unwrap();
+    }
+    let kv_cs = repo
+        .create_changeset("text-pk-branch", "main", None)
+        .unwrap();
+    let kv_rep = repo
+        .apply_changeset(&kv_cs.id, &LogicalMergeOptions::default())
+        .unwrap();
+    assert!(
+        !kv_rep.applied && !kv_rep.conflicts.is_empty(),
+        "concurrent TEXT PRIMARY KEY collision at different _rowid_ MUST conflict!"
+    );
+
+    // 3. Scoped FK check soundness: deleting a parent row referenced by an UNMODIFIED child table
+    //    MUST still be rejected and rolled back!
+    repo.branch("main", "delete-parent-2", None, None, false)
+        .unwrap();
+    {
+        let bc = repo.open_branch_conn("delete-parent-2").unwrap();
+        bc.execute("PRAGMA foreign_keys = OFF;", []).unwrap();
+        bc.execute("DELETE FROM parents WHERE id = 2", []).unwrap();
+    }
+    let fk_cs = repo
+        .create_changeset("delete-parent-2", "main", None)
+        .unwrap();
+    let fk_err = repo
+        .apply_changeset(&fk_cs.id, &LogicalMergeOptions::default())
+        .unwrap_err();
+    assert!(
+        fk_err.to_string().contains("foreign key") || fk_err.to_string().contains("FOREIGN KEY"),
+        "scoped FK check MUST reject deleting parent referenced by unmodified child table, got: {fk_err}"
+    );
+
+    // 4. WAL-mode stale checkpoint reuse regression (`sqlite_files_identical_clean_wal`):
+    //    Checkpoint `main`, mutate in-place in WAL mode, run `wal_checkpoint(TRUNCATE)` so
+    //    file size & 100-byte header stay identical while pages changed, then branch `main`
+    //    and verify the new branch sees the updated row!
+    let _ckpt = repo.checkpoint("main", Some("before-wal-ckpt")).unwrap();
+    {
+        let mc = Connection::open(&db).unwrap();
+        mc.execute(
+            "UPDATE syncs SET reason = 'post_ckpt_updated' WHERE id = 38",
+            [],
+        )
+        .unwrap();
+        mc.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |_| Ok(()))
+            .unwrap();
+    }
+    repo.branch("main", "after-wal-ckpt", None, None, false)
+        .unwrap();
+    {
+        let bc = repo.open_branch_conn("after-wal-ckpt").unwrap();
+        let reason: String = bc
+            .query_row("SELECT reason FROM syncs WHERE id = 38", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            reason, "post_ckpt_updated",
+            "branch() must NEVER reuse a stale checkpoint after WAL-mode checkpoint left header identical!"
+        );
+    }
+}
