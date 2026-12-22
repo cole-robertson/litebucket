@@ -338,3 +338,188 @@ fn cli_litestream_coexistence_sandbox_sql_and_compare_parity() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn live_main_snapshots_never_block_writers_or_truncate_wal_under_litestream_reader() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    use std::time::{Duration, Instant};
+
+    let dir = std::env::temp_dir().join(format!(
+        "lb-live-wal-lockfree-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let live_db = dir.join("live.sqlite3");
+    let live_s = live_db.to_str().unwrap().to_string();
+
+    {
+        let c = Connection::open(&live_db).unwrap();
+        c.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, note TEXT NOT NULL);
+             CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+             INSERT INTO customers VALUES (1, 'Acme');
+             INSERT INTO events (note) VALUES ('seed');",
+        )
+        .unwrap();
+    }
+
+    // Hold a persistent WAL read-mark simulating Litestream's active replication reader.
+    let litestream_reader = Connection::open(&live_db).unwrap();
+    litestream_reader
+        .execute_batch("BEGIN DEFERRED; SELECT COUNT(*) FROM events;")
+        .unwrap();
+
+    // Write additional WAL frames so live.sqlite3-wal is guaranteed non-empty.
+    {
+        let c = Connection::open(&live_db).unwrap();
+        c.execute("INSERT INTO events (note) VALUES ('wal-frame-1');", [])
+            .unwrap();
+    }
+    let wal_path = dir.join("live.sqlite3-wal");
+    let initial_wal_len = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    assert!(initial_wal_len > 0, "expected non-empty WAL before lifecycle");
+
+    // Hammer live.sqlite3 with concurrent writers under a strict 500ms busy_timeout.
+    // Previously, `capture_consistent_snapshot` ran `PRAGMA wal_checkpoint(TRUNCATE)` with
+    // a 10s busy_timeout on live `main`, holding WAL_WRITE_LOCK for 10s while waiting on
+    // `litestream_reader` and causing every concurrent writer to fail with SQLITE_BUSY.
+    let stop = Arc::new(AtomicBool::new(false));
+    let busy_errors = Arc::new(AtomicUsize::new(0));
+    let commits = Arc::new(AtomicUsize::new(0));
+
+    let stop_w = Arc::clone(&stop);
+    let busy_w = Arc::clone(&busy_errors);
+    let commits_w = Arc::clone(&commits);
+    let live_db_w = live_db.clone();
+    let writer_thread = std::thread::spawn(move || {
+        let w = Connection::open(&live_db_w).unwrap();
+        w.busy_timeout(Duration::from_millis(500)).unwrap();
+        let mut i = 0usize;
+        while !stop_w.load(Ordering::Relaxed) {
+            i += 1;
+            let res = (|| -> rusqlite::Result<()> {
+                w.execute_batch("BEGIN IMMEDIATE;")?;
+                w.execute("INSERT INTO events (note) VALUES (?1);", [format!("w-{i}")])?;
+                w.execute_batch("COMMIT;")?;
+                Ok(())
+            })();
+            match res {
+                Ok(()) => {
+                    commits_w.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(_) => {
+                    let _ = w.execute_batch("ROLLBACK;");
+                    busy_w.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+
+    let started = Instant::now();
+
+    let (ok, _, err) = run_cli(&["init", &live_s]);
+    assert!(ok, "init failed: {err}");
+
+    let (ok, _, err) = run_cli(&["checkpoint", &live_s, "--name", "c1"]);
+    assert!(ok, "checkpoint failed: {err}");
+
+    let (ok, _, err) = run_cli(&["branch", &live_s, "--to", "fix-cust"]);
+    assert!(ok, "branch failed: {err}");
+
+    let (ok, _, err) = run_cli(&[
+        "sql",
+        &live_s,
+        "--branch",
+        "fix-cust",
+        "--rw",
+        "--sandbox",
+        "UPDATE customers SET name = 'Acme Updated' WHERE id = 1;",
+    ]);
+    assert!(ok, "sandbox sql failed: {err}");
+
+    let (ok, _, err) = run_cli(&["diff", &live_s, "--from", "main", "--to", "fix-cust", "--rows"]);
+    assert!(ok, "diff failed: {err}");
+
+    let (ok, cs_out, err) = run_cli(&[
+        "changeset",
+        "create",
+        &live_s,
+        "--from",
+        "fix-cust",
+        "--to",
+        "main",
+        "--mode",
+        "reconcile",
+    ]);
+    assert!(ok, "changeset create failed: {err}");
+    let cs_id = serde_json::from_str::<Value>(&cs_out).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (ok, val_out, err) = run_cli(&["changeset", "validate", &live_s, "--id", &cs_id]);
+    assert!(ok, "changeset validate failed: {err}\n{val_out}");
+
+    let (ok, _, err) = run_cli(&["verify", &live_s, "--target", "main"]);
+    assert!(ok, "verify failed: {err}");
+
+    let elapsed = started.elapsed();
+
+    stop.store(true, Ordering::Relaxed);
+    writer_thread.join().unwrap();
+
+    let wal_len_after_busy = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    assert!(
+        wal_len_after_busy >= initial_wal_len,
+        "live WAL must not be truncated while Litestream reader is active"
+    );
+    assert_eq!(
+        busy_errors.load(Ordering::Relaxed),
+        0,
+        "live snapshot lifecycle must NEVER starve concurrent writers with SQLITE_BUSY"
+    );
+    assert!(
+        commits.load(Ordering::Relaxed) > 0,
+        "concurrent writer should have committed rows during snapshot lifecycle"
+    );
+    assert!(
+        elapsed < Duration::from_secs(8),
+        "live snapshot lifecycle should complete quickly without 10s wal_checkpoint stalls (took {elapsed:?})"
+    );
+
+    // Even AFTER the Litestream reader releases its read-mark (keeping an idle,
+    // non-transactional connection open so SQLite does not auto-delete `-wal` on
+    // last-connection close), snapshot commands on live `main` must still NEVER
+    // run `PRAGMA wal_checkpoint(TRUNCATE)`.
+    let idle_keeper = Connection::open(&live_db).unwrap();
+    idle_keeper
+        .execute_batch("PRAGMA wal_autocheckpoint = 0;")
+        .unwrap();
+    drop(litestream_reader);
+    idle_keeper
+        .execute("INSERT INTO events (note) VALUES ('idle-wal-frame');", [])
+        .unwrap();
+    let wal_before_idle_ckpt = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    assert!(wal_before_idle_ckpt > 0);
+
+    let (ok, _, err) = run_cli(&["checkpoint", &live_s, "--name", "c2"]);
+    assert!(ok, "idle checkpoint failed: {err}");
+    let (ok, _, err) = run_cli(&["changeset", "validate", &live_s, "--id", &cs_id]);
+    assert!(ok, "idle validate failed: {err}");
+    let (ok, _, err) = run_cli(&["verify", &live_s, "--target", "main"]);
+    assert!(ok, "idle verify failed: {err}");
+
+    let wal_after_idle_ckpt = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    assert_eq!(
+        wal_after_idle_ckpt, wal_before_idle_ckpt,
+        "snapshots on live main must NEVER run PRAGMA wal_checkpoint(TRUNCATE)"
+    );
+    drop(idle_keeper);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
