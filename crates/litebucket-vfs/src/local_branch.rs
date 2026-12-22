@@ -785,7 +785,7 @@ impl LocalBranchRepo {
         let rev_id = new_rev_id();
         let snap_path = self.revisions_dir().join(format!("{rev_id}.sqlite3"));
         let (strategy, bytes_copied) =
-            capture_consistent_snapshot(Path::new(&br_path_str), &snap_path)?;
+            self.capture_branch_snapshot(Path::new(&br_path_str), &snap_path, true)?;
         let sha256 = stream_sha256_file(&snap_path)?;
         let now_ms = Utc::now().timestamp_millis();
 
@@ -877,7 +877,7 @@ impl LocalBranchRepo {
         let rev_id = new_rev_id();
         let snap_path = self.revisions_dir().join(format!("{rev_id}.sqlite3"));
         let (strategy, bytes_copied) =
-            capture_consistent_snapshot(Path::new(&br_path_str), &snap_path)?;
+            self.capture_branch_snapshot(Path::new(&br_path_str), &snap_path, true)?;
 
         let parent_merkle_path = self.revisions_dir().join(format!("{prev_head}.merkle.json"));
         let (merkle, stats) = if let (Some(p_snap), Ok(raw)) =
@@ -976,7 +976,7 @@ impl LocalBranchRepo {
         let rev_id = new_rev_id();
         let snap_path = self.revisions_dir().join(format!("{rev_id}.sqlite3"));
         let (strategy, bytes_copied) =
-            capture_consistent_snapshot_with_conn(br_path, conn, &snap_path, true)?;
+            capture_consistent_snapshot_with_conn(br_path, conn, &snap_path, true, false)?;
         let sha256 = stream_sha256_file(&snap_path)?;
         let now_ms = Utc::now().timestamp_millis();
 
@@ -1327,20 +1327,20 @@ impl LocalBranchRepo {
             false
         };
 
-        let snap_base = if is_wal_empty(&base_path, base_path != self.main_path) {
+        let snap_base = if is_wal_empty(&base_path, self.is_private_branch_path(&base_path)) {
             base_path.clone()
         } else {
             ensure_tmp()?;
             let dst = tmp_dir.join("base.sqlite3");
-            capture_consistent_snapshot_ephemeral(&base_path, &dst)?;
+            self.capture_branch_snapshot(&base_path, &dst, false)?;
             dst
         };
-        let snap_branch = if is_wal_empty(&branch_path, branch_path != self.main_path) {
+        let snap_branch = if is_wal_empty(&branch_path, self.is_private_branch_path(&branch_path)) {
             branch_path.clone()
         } else {
             ensure_tmp()?;
             let dst = tmp_dir.join("branch.sqlite3");
-            capture_consistent_snapshot_ephemeral(&branch_path, &dst)?;
+            self.capture_branch_snapshot(&branch_path, &dst, false)?;
             dst
         };
 
@@ -1459,7 +1459,7 @@ impl LocalBranchRepo {
             let wp = PathBuf::from(w);
             if fs::metadata(&wp).map(|m| m.len() == 0).unwrap_or(true) {
                 true
-            } else if br_path != self.main_path {
+            } else if self.is_private_branch_path(&br_path) {
                 if let Ok(c) = Connection::open(&br_path) {
                     let _ = c.busy_timeout(Duration::from_millis(5));
                     let _ = c.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |_| Ok(()));
@@ -1481,7 +1481,7 @@ impl LocalBranchRepo {
                 .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
             _cleanup = Some(TempDirGuard(tmp_dir.clone()));
             let dst = tmp_dir.join("branch.sqlite3");
-            capture_consistent_snapshot_ephemeral(&br_path, &dst)?;
+            self.capture_branch_snapshot(&br_path, &dst, false)?;
             dst
         };
 
@@ -1562,7 +1562,7 @@ impl LocalBranchRepo {
         // Dry-run path: plan against a consistent snapshot of target without touching target!
         if opts.dry_run {
             let snap_target = tmp_dir.join("target.sqlite3");
-            capture_consistent_snapshot_ephemeral(Path::new(&target_path_str), &snap_target)?;
+            self.capture_branch_snapshot(Path::new(&target_path_str), &snap_target, false)?;
             let c_target = Connection::open(&snap_target)?;
             let mut plan_opts = opts.clone();
             if plan_opts.dirty_tables_hint.is_none()
@@ -1628,11 +1628,30 @@ impl LocalBranchRepo {
         //    `PRAGMA data_version`, while ANY external writer commit before, during, or after
         //    snapshot capture DOES bump `data_version`!).
         let snap_target = tmp_dir.join("target-pre.sqlite3");
+        let target_path = Path::new(&target_path_str);
         capture_consistent_snapshot_ephemeral_with_conn(
-            Path::new(&target_path_str),
+            target_path,
             &target_conn,
             &snap_target,
+            self.is_private_branch_path(target_path),
         )?;
+
+        // Compute Exact-mode target digest BEFORE acquiring `BEGIN IMMEDIATE` so we
+        // never hold the live SQLite writer lock while hashing a multi-hundred-MB
+        // snapshot file. Inside `BEGIN IMMEDIATE`, `fence_intact` still proves zero
+        // writes landed on live target after `snap_target` was captured.
+        let pre_lock_target_sha: Option<String> = match exact_target_sha256 {
+            Some(_) => Some(stream_sha256_file(&snap_target)?),
+            None => None,
+        };
+        if let (Some(expected_tgt_sha), Some(actual_tgt_sha)) =
+            (exact_target_sha256, pre_lock_target_sha.as_deref())
+            && actual_tgt_sha != expected_tgt_sha
+        {
+            return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+                "target branch '{target_branch}' advanced since exact changeset review (expected target sha {expected_tgt_sha}, got {actual_tgt_sha}, fence_intact=false); renewed approval required"
+            ))));
+        }
 
         let mut plan_opts = opts.clone();
         if plan_opts.dirty_tables_hint.is_none() {
@@ -1738,7 +1757,7 @@ impl LocalBranchRepo {
         // When the approved changeset requires `ChangesetApplyMode::Exact`, verify that
         // `target_branch` has NOT advanced by even a single byte/commit since review!
         if let Some(expected_tgt_sha) = exact_target_sha256 {
-            let actual_tgt_sha = stream_sha256_file(&snap_target)?;
+            let actual_tgt_sha = pre_lock_target_sha.as_deref().unwrap_or_default();
             if !fence_intact || actual_tgt_sha != expected_tgt_sha {
                 let _ = target_conn.execute_batch("ROLLBACK;");
                 restore_fk(&target_conn);
@@ -2317,7 +2336,7 @@ impl LocalBranchRepo {
         fs::create_dir_all(&tmp_dir).map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
         let _cleanup = TempDirGuard(tmp_dir.clone());
         let sim_target = tmp_dir.join("sim-target.sqlite3");
-        capture_consistent_snapshot_ephemeral(&target_path, &sim_target)?;
+        self.capture_branch_snapshot(&target_path, &sim_target, false)?;
 
         if let Some(ref binding) = rec.changeset.binding
             && binding.apply_mode == ChangesetApplyMode::Exact
@@ -2834,6 +2853,19 @@ impl LocalBranchRepo {
         res
     }
 
+    fn is_private_branch_path(&self, path: &Path) -> bool {
+        path != self.main_path && path.starts_with(&self.catalog_dir)
+    }
+
+    fn capture_branch_snapshot(
+        &self,
+        src: &Path,
+        dst: &Path,
+        durable: bool,
+    ) -> Result<(SnapshotStrategy, u64), VfsError> {
+        capture_consistent_snapshot_inner(src, dst, durable, self.is_private_branch_path(src))
+    }
+
     fn branch_state_fingerprint(&self, branch_name: &str) -> Result<String, VfsError> {
         let p = self.branch_path(branch_name)?;
         let tmp_dir = self
@@ -2842,7 +2874,7 @@ impl LocalBranchRepo {
         fs::create_dir_all(&tmp_dir).map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
         let _cleanup = TempDirGuard(tmp_dir.clone());
         let snap = tmp_dir.join("fp.sqlite3");
-        capture_consistent_snapshot_ephemeral(&p, &snap)?;
+        self.capture_branch_snapshot(&p, &snap, false)?;
         stream_sha256_file(&snap)
     }
 
@@ -2893,7 +2925,7 @@ impl LocalBranchRepo {
         };
         let inspect_path = if rev_created_ms.is_none() {
             let snap = tmp_dir.join("verify.sqlite3");
-            capture_consistent_snapshot_ephemeral(&path, &snap)?;
+            self.capture_branch_snapshot(&path, &snap, false)?;
             snap
         } else {
             path.clone()
@@ -4243,40 +4275,35 @@ fn try_fs_reflink(src: &Path, dst: &Path) -> std::io::Result<bool> {
 }
 
 /// Capture a **100% WAL-consistent, fail-closed durable** snapshot of `src` into `dst` (P0-03).
+/// Never runs `PRAGMA wal_checkpoint(TRUNCATE)` on `src` so live DB writers and external WAL
+/// replicators (such as Litestream) are never blocked or interfered with.
 pub fn capture_consistent_snapshot(
     src: &Path,
     dst: &Path,
 ) -> Result<(SnapshotStrategy, u64), VfsError> {
-    capture_consistent_snapshot_inner(src, dst, true)
+    capture_consistent_snapshot_inner(src, dst, true, false)
 }
 
-/// Capture an **ephemeral (non-fsync'd)** WAL-consistent snapshot for short-lived diff/merge
-/// planning. Explicitly distinct from durable checkpoints!
-fn capture_consistent_snapshot_ephemeral(
-    src: &Path,
-    dst: &Path,
-) -> Result<(SnapshotStrategy, u64), VfsError> {
-    capture_consistent_snapshot_inner(src, dst, false)
-}
-
-/// Same as [`capture_consistent_snapshot_ephemeral`], reusing an already-open `src_conn` so
-/// WAL checkpointing / backup does not falsely bump `src_conn`'s `PRAGMA data_version` fence.
+/// Same as ephemeral snapshot capture, reusing an already-open `src_conn` so
+/// snapshot capture does not falsely bump `src_conn`'s `PRAGMA data_version` fence.
 fn capture_consistent_snapshot_ephemeral_with_conn(
     src: &Path,
     src_conn: &Connection,
     dst: &Path,
+    allow_wal_truncate: bool,
 ) -> Result<(SnapshotStrategy, u64), VfsError> {
-    capture_consistent_snapshot_with_conn(src, src_conn, dst, false)
+    capture_consistent_snapshot_with_conn(src, src_conn, dst, false, allow_wal_truncate)
 }
 
 fn capture_consistent_snapshot_inner(
     src: &Path,
     dst: &Path,
     durable: bool,
+    allow_wal_truncate: bool,
 ) -> Result<(SnapshotStrategy, u64), VfsError> {
     let src_conn = Connection::open(src)?;
     src_conn.busy_timeout(Duration::from_secs(10))?;
-    capture_consistent_snapshot_with_conn(src, &src_conn, dst, durable)
+    capture_consistent_snapshot_with_conn(src, &src_conn, dst, durable, allow_wal_truncate)
 }
 
 fn capture_consistent_snapshot_with_conn(
@@ -4284,6 +4311,7 @@ fn capture_consistent_snapshot_with_conn(
     src_conn: &Connection,
     dst: &Path,
     durable: bool,
+    allow_wal_truncate: bool,
 ) -> Result<(SnapshotStrategy, u64), VfsError> {
     let parent = dst.parent().ok_or_else(|| {
         VfsError::S3(S3Error::Config(format!(
@@ -4297,35 +4325,57 @@ fn capture_consistent_snapshot_with_conn(
         uuid::Uuid::new_v4().simple()
     ));
 
-    // Fast path: checkpoint WAL to empty OUTSIDE any transaction first (in SQLite, running
-    // `PRAGMA wal_checkpoint(TRUNCATE)` inside an active `BEGIN IMMEDIATE` always reports busy=1!),
-    // THEN acquire `BEGIN IMMEDIATE` to freeze concurrent writers while verifying WAL is still
-    // empty and executing zero-copy OS reflink (`FICLONE` / `clonefile`)!
+    // Fast zero-copy OS reflink (`FICLONE` / `clonefile`) path:
+    //
+    // NEVER run `PRAGMA wal_checkpoint(TRUNCATE)` on live `main` or external DBs
+    // (`allow_wal_truncate == false`): SQLite's `TRUNCATE` checkpoint acquires
+    // `WAL_WRITE_LOCK` FIRST and holds it for the entire `busy_timeout` while waiting
+    // for active WAL readers (such as Litestream) to release their read-marks, starving
+    // concurrent writers for seconds and interfering with external WAL replicators.
+    //
+    // Even for private branch files (`allow_wal_truncate == true`) or already-clean WALs,
+    // bound the fast-path lock wait to 5 ms and skip completely if `src_conn` already has
+    // an open transaction (e.g. fenced restore's `BEGIN EXCLUSIVE`).
     let mut reflink_ok = false;
     let wal_path = {
         let mut w = src.as_os_str().to_os_string();
         w.push("-wal");
         PathBuf::from(w)
     };
-    let already_clean_wal = fs::metadata(&wal_path).map(|m| m.len() == 0).unwrap_or(true);
-    let wal_ckpt_ok = if already_clean_wal {
-        true
-    } else {
-        src_conn
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
-                let busy: i64 = r.get(0)?;
-                let log: i64 = r.get(1)?;
-                let ckpt: i64 = r.get(2)?;
-                Ok(busy == 0 && (log <= 0 || log == ckpt))
-            })
-            .unwrap_or(false)
-    };
-    if wal_ckpt_ok && src_conn.execute_batch("BEGIN IMMEDIATE;").is_ok() {
-        let wal_empty = fs::metadata(&wal_path).map(|m| m.len() == 0).unwrap_or(true);
-        if wal_empty && try_fs_reflink(src, &tmp).unwrap_or(false) {
-            reflink_ok = true;
+    if src_conn.is_autocommit() {
+        let already_clean_wal = fs::metadata(&wal_path).map(|m| m.len() == 0).unwrap_or(true);
+        let prev_busy_ms: i64 = src_conn
+            .query_row("PRAGMA busy_timeout;", [], |r| r.get(0))
+            .unwrap_or(10_000);
+        let wal_ckpt_ok = if already_clean_wal {
+            true
+        } else if allow_wal_truncate {
+            let _ = src_conn.busy_timeout(Duration::from_millis(5));
+            let ok = src_conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+                    let busy: i64 = r.get(0)?;
+                    let log: i64 = r.get(1)?;
+                    let ckpt: i64 = r.get(2)?;
+                    Ok(busy == 0 && (log <= 0 || log == ckpt))
+                })
+                .unwrap_or(false);
+            let _ = src_conn.busy_timeout(Duration::from_millis(prev_busy_ms.max(0) as u64));
+            ok
+        } else {
+            false
+        };
+        if wal_ckpt_ok {
+            let _ = src_conn.busy_timeout(Duration::from_millis(5));
+            let locked = src_conn.execute_batch("BEGIN IMMEDIATE;").is_ok();
+            let _ = src_conn.busy_timeout(Duration::from_millis(prev_busy_ms.max(0) as u64));
+            if locked {
+                let wal_empty = fs::metadata(&wal_path).map(|m| m.len() == 0).unwrap_or(true);
+                if wal_empty && try_fs_reflink(src, &tmp).unwrap_or(false) {
+                    reflink_ok = true;
+                }
+                let _ = src_conn.execute_batch("ROLLBACK;");
+            }
         }
-        let _ = src_conn.execute_batch("ROLLBACK;");
     }
 
     let (strategy, bytes_copied) = if reflink_ok {
@@ -4337,11 +4387,39 @@ fn capture_consistent_snapshot_with_conn(
     } else {
         // Verified WAL-consistent online backup fallback (works under concurrent writers & readers!).
         let _ = fs::remove_file(&tmp);
+        let is_wal_mode = src_conn
+            .query_row("PRAGMA journal_mode;", [], |r| r.get::<_, String>(0))
+            .map(|m| m.eq_ignore_ascii_case("wal"))
+            .unwrap_or(false);
         let mut dst_conn = Connection::open(&tmp)?;
         dst_conn.execute_batch("PRAGMA synchronous = OFF; PRAGMA journal_mode = DELETE;")?;
         {
             let backup = rusqlite::backup::Backup::new(src_conn, &mut dst_conn)?;
-            backup.run_to_completion(256, Duration::from_millis(2), None)?;
+            if is_wal_mode {
+                // In WAL mode, `Backup::step(-1)` holds ONLY a WAL read snapshot (never
+                // blocks writers!), finishes in a single pass with zero restarts under
+                // concurrent writers, and avoids multi-second per-chunk sleep delays.
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    match backup.step(-1)? {
+                        rusqlite::backup::StepResult::Done => break,
+                        rusqlite::backup::StepResult::More => continue,
+                        rusqlite::backup::StepResult::Busy
+                        | rusqlite::backup::StepResult::Locked => {
+                            if Instant::now() >= deadline {
+                                return Err(VfsError::S3(S3Error::Config(format!(
+                                    "WAL backup snapshot timed out on '{}'",
+                                    src.display()
+                                ))));
+                            }
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        _ => break,
+                    }
+                }
+            } else {
+                backup.run_to_completion(256, Duration::from_millis(2), None)?;
+            }
         }
         dst_conn.execute_batch("PRAGMA synchronous = FULL;")?;
         drop(dst_conn);
