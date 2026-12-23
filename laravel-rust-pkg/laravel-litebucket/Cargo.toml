@@ -17,7 +17,7 @@ default = ["tenanted"]
 tenanted = ["dep:laravel-tenanted"]
 
 [dependencies]
-laravel-rust = { version = "0.4", features = ["database-sqlite"] }
+laravel-rust = { version = "0.5", features = ["database-sqlite"] }
 laravel-tenanted = { version = "0.7", optional = true }
 litebucket-cas = { version = "0.1.13", path = "../../crates/litebucket-cas" }
 litebucket-vfs = { version = "0.3.2", path = "../../crates/litebucket-vfs" }
