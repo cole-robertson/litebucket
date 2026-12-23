@@ -663,6 +663,17 @@ fn map_put_err(err: S3Error) -> VfsError {
 }
 
 #[derive(Debug, Clone)]
+enum AmbiguousPageHashUpdate {
+    Delta {
+        expected_prev_txid: u64,
+        page_size: u32,
+        commit_pages: u32,
+        dirty: Vec<(u32, [u8; 16])>,
+    },
+    Full(SyncedPageHashes),
+}
+
+#[derive(Debug, Clone)]
 struct PendingAmbiguousPut {
     txid: u64,
     expected_crc: u64,
@@ -674,6 +685,8 @@ struct PendingAmbiguousPut {
     next_cc: Option<u32>,
     next_cleanly_truncated: bool,
     is_full_sync: bool,
+    is_delta_reset: bool,
+    hash_update: Option<AmbiguousPageHashUpdate>,
 }
 
 /// Hardened incremental SQLite WAL-frame replicator shipping native LiteBucket `LTX1` frames to S3/R2.
@@ -1310,7 +1323,41 @@ impl WalReplicator {
                     let hdr = LtxHeader::decode(&bytes)?;
                     self.pending_ambiguous_put = None;
                     if hdr.payload_crc64 == ambig.expected_crc {
-                        self.synced_page_hashes = None;
+                        match ambig.hash_update {
+                            Some(AmbiguousPageHashUpdate::Full(sp)) => {
+                                self.synced_page_hashes = Some(sp);
+                            }
+                            Some(AmbiguousPageHashUpdate::Delta {
+                                expected_prev_txid,
+                                page_size,
+                                commit_pages,
+                                dirty,
+                            }) => {
+                                if let Some(ref mut sp) = self.synced_page_hashes {
+                                    if sp.txid == expected_prev_txid && sp.page_size == page_size {
+                                        let target_len = commit_pages as usize;
+                                        if target_len > sp.hashes.len() {
+                                            let zero_hash =
+                                                page_content_hash16(&vec![0u8; page_size as usize]);
+                                            sp.hashes.resize(target_len, zero_hash);
+                                        } else if target_len < sp.hashes.len() {
+                                            sp.hashes.truncate(target_len);
+                                        }
+                                        for (pg, h) in dirty {
+                                            if pg >= 1 && (pg as usize) <= sp.hashes.len() {
+                                                sp.hashes[(pg - 1) as usize] = h;
+                                            }
+                                        }
+                                        sp.txid = ambig.txid;
+                                    } else {
+                                        self.synced_page_hashes = None;
+                                    }
+                                }
+                            }
+                            None => {
+                                self.synced_page_hashes = None;
+                            }
+                        }
                         self.current_txid = ambig.txid;
                         self.last_commit_pages = ambig.commit_pages;
                         self.last_wal_header = ambig.next_wal_header;
@@ -1329,10 +1376,16 @@ impl WalReplicator {
                         if ambig.is_full_sync {
                             self.full_sync_count += 1;
                         }
+                        if ambig.is_delta_reset {
+                            self.delta_reset_sync_count += 1;
+                        }
                         if self.last_wal_header.is_some() {
                             self.pin_or_advance_read_mark();
                         }
                         self.save_position();
+                        if ambig.is_full_sync || ambig.is_delta_reset {
+                            self.save_page_hashes();
+                        }
                     } else {
                         return Err(VfsError::Fenced);
                     }
@@ -1583,7 +1636,17 @@ impl WalReplicator {
         let bytes_uploaded = ltx_bytes.len();
         if let Err(e) = self.store.put_if_none_match(&key, ltx_bytes) {
             if !matches!(e, S3Error::PreconditionFailed(_)) {
-                self.synced_page_hashes = None;
+                let hash_update = self.synced_page_hashes.as_ref().map(|_| {
+                    AmbiguousPageHashUpdate::Delta {
+                        expected_prev_txid: self.current_txid,
+                        page_size: hdr.page_size as u32,
+                        commit_pages,
+                        dirty: entries
+                            .iter()
+                            .map(|(pg, data)| (*pg, page_content_hash16(data)))
+                            .collect(),
+                    }
+                });
                 self.pending_ambiguous_put = Some(PendingAmbiguousPut {
                     txid: next_txid,
                     expected_crc,
@@ -1595,6 +1658,8 @@ impl WalReplicator {
                     next_cc: latest_cc,
                     next_cleanly_truncated: false,
                     is_full_sync: false,
+                    is_delta_reset: false,
+                    hash_update,
                 });
             }
             return Err(map_put_err(e));
@@ -1940,7 +2005,6 @@ impl WalReplicator {
                 let len = ltx_bytes.len();
                 if let Err(e) = self.store.put_if_none_match(&key, ltx_bytes) {
                     if !matches!(e, S3Error::PreconditionFailed(_)) {
-                        self.synced_page_hashes = None;
                         self.pending_ambiguous_put = Some(PendingAmbiguousPut {
                             txid: target_txid,
                             expected_crc,
@@ -1952,6 +2016,12 @@ impl WalReplicator {
                             next_cc: latest_cc,
                             next_cleanly_truncated: active_wal.is_none(),
                             is_full_sync: false,
+                            is_delta_reset: true,
+                            hash_update: Some(AmbiguousPageHashUpdate::Full(SyncedPageHashes {
+                                txid: target_txid,
+                                page_size: page_size as u32,
+                                hashes: new_hashes,
+                            })),
                         });
                     }
                     return Err(map_put_err(e));
@@ -2030,7 +2100,13 @@ impl WalReplicator {
             let len = ltx_bytes.len();
             if let Err(e) = self.store.put_if_none_match(&key, ltx_bytes) {
                 if !matches!(e, S3Error::PreconditionFailed(_)) {
-                    self.synced_page_hashes = None;
+                    let hash_update = built_hashes.map(|hashes| {
+                        AmbiguousPageHashUpdate::Full(SyncedPageHashes {
+                            txid: target_txid,
+                            page_size: page_size as u32,
+                            hashes,
+                        })
+                    });
                     self.pending_ambiguous_put = Some(PendingAmbiguousPut {
                         txid: target_txid,
                         expected_crc,
@@ -2042,6 +2118,8 @@ impl WalReplicator {
                         next_cc: latest_cc,
                         next_cleanly_truncated: active_wal.is_none(),
                         is_full_sync: true,
+                        is_delta_reset: false,
+                        hash_update,
                     });
                 }
                 return Err(map_put_err(e));
@@ -2289,7 +2367,13 @@ impl WalReplicator {
             let ltx_key = format!("{pfx}ltx/{target_txid:016x}.ltx");
             if let Err(e) = self.store.put_if_none_match(&ltx_key, ltx_bytes) {
                 if !matches!(e, S3Error::PreconditionFailed(_)) {
-                    self.synced_page_hashes = None;
+                    let hash_update = built_hashes.map(|hashes| {
+                        AmbiguousPageHashUpdate::Full(SyncedPageHashes {
+                            txid: target_txid,
+                            page_size: page_size as u32,
+                            hashes,
+                        })
+                    });
                     self.pending_ambiguous_put = Some(PendingAmbiguousPut {
                         txid: target_txid,
                         expected_crc,
@@ -2301,6 +2385,8 @@ impl WalReplicator {
                         next_cc: latest_cc,
                         next_cleanly_truncated: active_wal.is_none(),
                         is_full_sync: true,
+                        is_delta_reset: false,
+                        hash_update,
                     });
                 }
                 return Err(map_put_err(e));
@@ -5080,6 +5166,200 @@ mod tests {
             .unwrap();
         assert_eq!(last_payload, "after-corrupt-hashes-155");
 
+        drop(writer);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn passive_shadow_preserves_page_hashes_across_transient_put_errors_both_404_and_landed() {
+        use std::sync::atomic::AtomicU8;
+
+        struct FaultyPutStore {
+            inner: Arc<MemStore>,
+            /// 0 = normal, 1 = fail PUT without writing (404 on recovery),
+            /// 2 = write to inner THEN return transient error (landed on recovery).
+            next_put_fault: AtomicU8,
+        }
+        impl BlockingObjectStore for FaultyPutStore {
+            fn ensure_bucket(&self) -> Result<(), S3Error> {
+                self.inner.ensure_bucket()
+            }
+            fn get_object(&self, key: &str) -> Result<litebucket_cas::ObjectData, S3Error> {
+                self.inner.get_object(key)
+            }
+            fn get_range(
+                &self,
+                key: &str,
+                start: u64,
+                end_inclusive: u64,
+            ) -> Result<bytes::Bytes, S3Error> {
+                self.inner.get_range(key, start, end_inclusive)
+            }
+            fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+                self.inner.put_object(key, body)
+            }
+            fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+                match self.next_put_fault.swap(0, Ordering::SeqCst) {
+                    1 => Err(S3Error::Config("simulated stale keep-alive drop (404)".into())),
+                    2 => {
+                        let _ = self.inner.put_if_none_match(key, body)?;
+                        Err(S3Error::Config(
+                            "simulated response read timeout after S3 persisted PUT".into(),
+                        ))
+                    }
+                    _ => self.inner.put_if_none_match(key, body),
+                }
+            }
+            fn put_if_match(
+                &self,
+                key: &str,
+                body: Vec<u8>,
+                etag: &str,
+            ) -> Result<String, S3Error> {
+                self.inner.put_if_match(key, body, etag)
+            }
+            fn delete_object(&self, key: &str) -> Result<(), S3Error> {
+                self.inner.delete_object(key)
+            }
+            fn list_prefix(&self, prefix: &str) -> Result<Vec<litebucket_cas::ListedObject>, S3Error> {
+                self.inner.list_prefix(prefix)
+            }
+            fn metrics_snapshot(&self) -> litebucket_cas::S3MetricsSnapshot {
+                self.inner.metrics_snapshot()
+            }
+            fn reset_metrics(&self) {
+                self.inner.reset_metrics()
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "lb_passive_ambig_hashes_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let db_path = dir.join("active.sqlite3");
+        let restored = dir.join("restored.sqlite3");
+        let prefix = "shadow/ambig-hashes";
+
+        let writer = open_local_sqlite(&db_path).unwrap();
+        writer
+            .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE ticks (id INTEGER PRIMARY KEY, body TEXT);")
+            .unwrap();
+        for i in 1..=40 {
+            writer
+                .execute(
+                    "INSERT INTO ticks VALUES (?1, ?2)",
+                    rusqlite::params![i, format!("seed-{i:04}-{}", "x".repeat(400))],
+                )
+                .unwrap();
+        }
+
+        let inner = Arc::new(MemStore::default());
+        let faulty = Arc::new(FaultyPutStore {
+            inner: Arc::clone(&inner),
+            next_put_fault: AtomicU8::new(0),
+        });
+        let mut cfg = WalReplicatorConfig::passive_shadow_production();
+        cfg.compact_every_txids = 0;
+        cfg.position_dir = Some(state_dir);
+
+        let mut rep = WalReplicator::with_config(
+            Arc::clone(&faulty) as Arc<dyn BlockingObjectStore>,
+            &db_path,
+            prefix,
+            None,
+            cfg,
+        );
+
+        let r1 = rep.sync_once().unwrap();
+        assert_eq!(r1.mode, "bootstrap");
+        assert_eq!(rep.full_sync_count(), 1);
+
+        // Case A: transient PUT error where object NEVER reached S3 (404 on recovery).
+        writer
+            .execute("INSERT INTO ticks VALUES (41, 'after-404-drop')", [])
+            .unwrap();
+        faulty.next_put_fault.store(1, Ordering::SeqCst);
+        assert!(rep.sync_once().is_err());
+
+        // Recovery tick sees 404 and retries incremental WAL cleanly.
+        let r2 = rep.sync_once().unwrap();
+        assert_eq!(r2.mode, "incremental_wal");
+
+        // External Litestream checkpoint rotates WAL salt -> MUST still use wal_reset_delta/noop,
+        // NOT a full wal_reset_sync!
+        writer
+            .execute("INSERT INTO ticks VALUES (42, 'after-ckpt-1')", [])
+            .unwrap();
+        let (busy, _, _): (i64, i64, i64) = writer
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(busy, 0);
+        let r3 = rep.sync_once().unwrap();
+        assert_eq!(
+            r3.mode, "wal_reset_delta",
+            "transient 404 PUT must NOT wipe synced_page_hashes (got {:?})",
+            r3
+        );
+        assert_eq!(rep.full_sync_count(), 1);
+
+        // Case B: transient PUT error AFTER S3 persisted the LTX object (ambiguous landed PUT).
+        writer
+            .execute("INSERT INTO ticks VALUES (43, 'after-landed-ambig')", [])
+            .unwrap();
+        faulty.next_put_fault.store(2, Ordering::SeqCst);
+        assert!(rep.sync_once().is_err());
+
+        // Next tick resolves pending_ambiguous_put with matching CRC and updates synced_page_hashes!
+        let r4 = rep.sync_once().unwrap();
+        assert_eq!(r4.mode, "noop");
+
+        // External Litestream checkpoint rotates WAL salt -> MUST STILL use wal_reset_delta/noop!
+        writer
+            .execute("INSERT INTO ticks VALUES (44, 'after-ckpt-2')", [])
+            .unwrap();
+        let (busy2, _, _): (i64, i64, i64) = writer
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(busy2, 0);
+        let r5 = rep.sync_once().unwrap();
+        assert_eq!(
+            r5.mode, "wal_reset_delta",
+            "landed ambiguous PUT must advance synced_page_hashes instead of wiping them (got {:?})",
+            r5
+        );
+        assert_eq!(rep.full_sync_count(), 1, "zero extra full syncs allowed");
+
+        // Verify pulled SQLite DB matches all committed rows 100%!
+        pull_sqlite_file_with_store_opts(
+            Arc::clone(&inner) as Arc<dyn BlockingObjectStore>,
+            prefix,
+            &restored,
+            None,
+            None,
+        )
+        .unwrap();
+        let vconn = open_local_sqlite(&restored).unwrap();
+        let integrity: String = vconn
+            .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        let cnt: i64 = vconn
+            .query_row("SELECT COUNT(*) FROM ticks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cnt, 44);
+        let last: String = vconn
+            .query_row("SELECT body FROM ticks WHERE id = 44", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(last, "after-ckpt-2");
+
+        drop(rep);
         drop(writer);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -230,6 +230,18 @@ pub struct LocalGcReport {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalPruneReport {
+    pub branch: String,
+    pub keep: usize,
+    pub pruned_count: usize,
+    pub kept_count: usize,
+    pub reclaimed_bytes: u64,
+    pub pruned_rev_ids: Vec<String>,
+    pub unlink_errors: Vec<String>,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DataPullRequest {
     pub id: String,
     pub title: String,
@@ -2095,6 +2107,265 @@ impl LocalBranchRepo {
             reaped_branches,
             skipped_live_children,
             reclaimed_revisions,
+            dry_run,
+        })
+    }
+
+    /// Safely prune superseded checkpoint revisions on `branch` (optionally restricted to
+    /// `labels`) while keeping the newest `keep` matching revisions and NEVER pruning any
+    /// revision pinned by an active/non-deleted branch, changeset, data PR, or `protected_rev_ids`.
+    pub fn prune_revisions(
+        &self,
+        branch: &str,
+        labels: &[String],
+        keep: usize,
+        protected_rev_ids: &[String],
+        dry_run: bool,
+    ) -> Result<LocalPruneReport, VfsError> {
+        if keep < 1 {
+            return Err(VfsError::S3(S3Error::Config(format!(
+                "prune keep must be >= 1 (got {keep})"
+            ))));
+        }
+        let branch_name = validate_local_branch_name(branch)?;
+        let label_filter: BTreeSet<String> = labels
+            .iter()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+
+        let revisions_dir = self.catalog_dir.join("revisions");
+        if let Ok(meta) = fs::symlink_metadata(&revisions_dir)
+            && meta.file_type().is_symlink()
+        {
+            return Err(VfsError::S3(S3Error::Config(format!(
+                "refusing to prune symlinked revisions directory at {}",
+                revisions_dir.display()
+            ))));
+        }
+        let canonical_revisions_dir = if revisions_dir.is_dir() {
+            fs::canonicalize(&revisions_dir)
+                .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?
+        } else {
+            revisions_dir.clone()
+        };
+
+        let mut cat = self.open_catalog()?;
+        let tx = cat.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        let mut pinned_revs: BTreeSet<String> = protected_rev_ids
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        {
+            let mut s = tx.prepare(
+                "SELECT head_rev_id, fork_rev_id FROM branches WHERE status != 'deleted'",
+            )?;
+            let rows = s.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })?;
+            for r in rows {
+                let (h, f) = r?;
+                if !h.is_empty() {
+                    pinned_revs.insert(h);
+                }
+                if let Some(fv) = f
+                    && !fv.is_empty()
+                {
+                    pinned_revs.insert(fv);
+                }
+            }
+        }
+        {
+            let mut s = tx.prepare(
+                "SELECT base_rev_id, COALESCE(reviewed_rev_id, '') FROM data_prs",
+            )?;
+            let rows = s.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for r in rows {
+                let (b, rev) = r?;
+                if !b.is_empty() {
+                    pinned_revs.insert(b);
+                }
+                if !rev.is_empty() {
+                    pinned_revs.insert(rev);
+                }
+            }
+        }
+        {
+            let mut s = tx.prepare(
+                "SELECT base_rev_id, source_rev_id FROM changesets",
+            )?;
+            let rows = s.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for r in rows {
+                let (b, src) = r?;
+                if !b.is_empty() {
+                    pinned_revs.insert(b);
+                }
+                if !src.is_empty() {
+                    pinned_revs.insert(src);
+                }
+            }
+        }
+
+        let mut all_rows: Vec<(String, String, String, String, u64)> = Vec::new();
+        {
+            let mut s = tx.prepare(
+                "SELECT rev_id, branch_name, COALESCE(label, ''), snapshot_path, COALESCE(bytes_copied, 0)
+                 FROM revisions ORDER BY created_at_ms ASC, rowid ASC",
+            )?;
+            let rows = s.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?.max(0) as u64,
+                ))
+            })?;
+            for r in rows {
+                all_rows.push(r?);
+            }
+        }
+
+        // Protect the newest `keep` matching revisions on `branch_name`.
+        let matching_rev_ids: Vec<String> = all_rows
+            .iter()
+            .filter(|(_, b, l, _, _)| {
+                b == &branch_name && (label_filter.is_empty() || label_filter.contains(l))
+            })
+            .map(|(rid, _, _, _, _)| rid.clone())
+            .collect();
+        for rid in matching_rev_ids.iter().rev().take(keep) {
+            pinned_revs.insert(rid.clone());
+        }
+
+        let mut retained_paths: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut provisional: Vec<(String, PathBuf, u64)> = Vec::new();
+        let mut kept_count = 0usize;
+
+        let canonical_or_raw = |raw: &str| -> Option<PathBuf> {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let p = PathBuf::from(trimmed);
+            Some(fs::canonicalize(&p).unwrap_or(p))
+        };
+
+        let safe_snapshot_path = |raw: &str, rev_id: &str| -> Option<PathBuf> {
+            if raw.trim().is_empty() || rev_id.contains('/') || rev_id.contains('\\') || rev_id == "." || rev_id == ".." {
+                return None;
+            }
+            let expected_name = format!("{rev_id}.sqlite3");
+            let expected_path = canonical_revisions_dir.join(&expected_name);
+            let p = PathBuf::from(raw.trim());
+            if let Ok(meta) = fs::symlink_metadata(&p)
+                && meta.file_type().is_symlink()
+            {
+                return None;
+            }
+            let resolved = if p.exists() {
+                fs::canonicalize(&p).ok()?
+            } else {
+                p
+            };
+            if resolved != expected_path {
+                return None;
+            }
+            Some(resolved)
+        };
+
+        for (rid, b, l, sp, bytes_copied) in &all_rows {
+            let matches_target =
+                b == &branch_name && (label_filter.is_empty() || label_filter.contains(l));
+            if !matches_target || pinned_revs.contains(rid) {
+                if matches_target {
+                    kept_count += 1;
+                }
+                if let Some(rp) = canonical_or_raw(sp) {
+                    retained_paths.insert(rp);
+                }
+                continue;
+            }
+            match safe_snapshot_path(sp, rid) {
+                Some(safe_p) => provisional.push((rid.clone(), safe_p, *bytes_copied)),
+                None => {
+                    kept_count += 1;
+                    if let Some(rp) = canonical_or_raw(sp) {
+                        retained_paths.insert(rp);
+                    }
+                }
+            }
+        }
+
+        let mut candidates: Vec<(String, PathBuf, u64)> = Vec::new();
+        for (rid, safe_p, bytes_copied) in provisional {
+            if retained_paths.contains(&safe_p) {
+                kept_count += 1;
+            } else {
+                candidates.push((rid, safe_p, bytes_copied));
+            }
+        }
+
+        if !dry_run && !candidates.is_empty() {
+            for (rid, _, _) in &candidates {
+                tx.execute(
+                    "UPDATE revisions SET parent_rev_id = NULL WHERE parent_rev_id = ?1",
+                    params![rid],
+                )?;
+                tx.execute("DELETE FROM revisions WHERE rev_id = ?1", params![rid])?;
+            }
+            tx.commit()?;
+            let _ = cat.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        } else {
+            tx.rollback()?;
+        }
+
+        let mut reclaimed_bytes = 0u64;
+        let mut pruned_rev_ids = Vec::with_capacity(candidates.len());
+        let mut unlink_errors = Vec::new();
+
+        for (rid, safe_p, bytes_copied) in candidates {
+            pruned_rev_ids.push(rid.clone());
+            let disk_size = fs::metadata(&safe_p)
+                .map(|m| m.len())
+                .unwrap_or(bytes_copied);
+            if dry_run {
+                reclaimed_bytes = reclaimed_bytes.saturating_add(disk_size);
+                continue;
+            }
+            match fs::remove_file(&safe_p) {
+                Ok(()) => {
+                    reclaimed_bytes = reclaimed_bytes.saturating_add(disk_size);
+                    let _ = remove_sqlite_and_sidecars(&safe_p);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let _ = remove_sqlite_and_sidecars(&safe_p);
+                }
+                Err(e) => {
+                    unlink_errors.push(format!("{rid}: {e}"));
+                }
+            }
+        }
+
+        if !dry_run {
+            self.sweep_orphan_tmp_files();
+        }
+
+        Ok(LocalPruneReport {
+            branch: branch_name,
+            keep,
+            pruned_count: pruned_rev_ids.len(),
+            kept_count,
+            reclaimed_bytes,
+            pruned_rev_ids,
+            unlink_errors,
             dry_run,
         })
     }
