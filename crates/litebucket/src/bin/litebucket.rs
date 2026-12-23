@@ -65,6 +65,7 @@ LOCAL NATIVE BRANCHING (zero S3 credentials, zero sidecars — works on any .sql
   litebucket audit       <app.sqlite3> [--limit <N>]
   litebucket ttl         <app.sqlite3> --branch <name> (--ttl <30m|24h|7d> | --clear)
   litebucket gc-branches <app.sqlite3> [--dry-run]
+  litebucket prune       <app.sqlite3> [--branch main] [--label <l>]... [--keep <N>] [--protect-rev <rev_id>]... [--dry-run]
   litebucket shred       <app.sqlite3> --branch <name> --yes
 
 SCOPED MCP SERVER (stdio JSON-RPC 2.0, least-privilege profiles, SQLite C authorizer):
@@ -163,6 +164,7 @@ async fn main() -> ExitCode {
         "merge" => cmd_merge(&args[1..]).await,
         "ttl" => cmd_ttl(&args[1..]).await,
         "gc-branches" => cmd_gc_branches(&args[1..]).await,
+        "prune" => cmd_prune(&args[1..]),
         "playground" => playground::cmd_playground(&args[1..]).await,
         "tail" => cmd_tail(&args[1..]).await,
         "forward" => cmd_forward(&args[1..]).await,
@@ -2264,6 +2266,31 @@ async fn cmd_inspect(args: &[String]) -> Result<u8, Box<dyn std::error::Error + 
     })
     .await??;
     println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(0)
+}
+
+fn cmd_prune(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
+    let Some(db_path) = extract_local_db_path(args, &["--db"]) else {
+        eprintln!("usage: litebucket prune <app.sqlite3> [--branch main] [--label <l>]... [--keep <N>] [--protect-rev <rev_id>]... [--dry-run]");
+        return Ok(2);
+    };
+    let branch = flag_val(args, "--branch").unwrap_or_else(|| "main".to_string());
+    let labels = flag_vals(args, "--label");
+    let keep: usize = match flag_val(args, "--keep") {
+        Some(raw) => raw
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| format!("invalid --keep value: {raw:?}"))?,
+        None => 1,
+    };
+    let protected = flag_vals(args, "--protect-rev");
+    let dry_run = args.iter().any(|a| a == "--dry-run");
+    let repo = LocalBranchRepo::open(&db_path)?;
+    let report = repo.prune_revisions(&branch, &labels, keep, &protected, dry_run)?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    if !report.unlink_errors.is_empty() {
+        return Ok(1);
+    }
     Ok(0)
 }
 

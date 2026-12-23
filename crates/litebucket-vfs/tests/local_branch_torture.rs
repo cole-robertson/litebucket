@@ -711,3 +711,75 @@ fn scale_load_test_25_branches_and_untouched_table_skip_speedup() {
     let _ = (diff_sqlite_file_pages, compute_dirty_tables_from_modified_pages::<fn(u32) -> Option<Vec<u8>>, fn(u32) -> Option<Vec<u8>>>);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn prune_revisions_respects_keep_labels_protected_revs_branches_and_changesets() {
+    let dir = std::env::temp_dir().join(format!(
+        "lb_prune_revs_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("tenant.sqlite3");
+
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+         INSERT INTO items VALUES (1, 'seed');",
+    )
+    .unwrap();
+    drop(conn);
+
+    let (repo, _init) = LocalBranchRepo::init(&db_path).unwrap();
+    let r1 = repo.checkpoint("main", Some("scheduled-dr")).unwrap();
+    let r2 = repo.checkpoint("main", Some("scheduled-dr")).unwrap();
+    let r3 = repo.checkpoint("main", Some("manual-keep")).unwrap();
+    let r4 = repo.checkpoint("main", Some("scheduled-dr")).unwrap();
+
+    // Create a branch + changeset explicitly anchored on r4 so r4 is pinned by both.
+    let br = repo
+        .branch("main", "edit-1", Some(&r4.rev_id), None, false)
+        .unwrap();
+    let bconn = Connection::open(&br.path).unwrap();
+    bconn
+        .execute("INSERT INTO items VALUES (2, 'from-branch')", [])
+        .unwrap();
+    drop(bconn);
+    let _cs = repo
+        .create_changeset("edit-1", "main", Some(&r4.rev_id))
+        .unwrap();
+
+    // Add one more scheduled-dr checkpoint so r1, r2 are superseded, r4 is pinned by branch/changeset, r5 is newest.
+    let r5 = repo.checkpoint("main", Some("scheduled-dr")).unwrap();
+
+    let labels = vec!["initial".to_string(), "scheduled-dr".to_string()];
+    // Dry-run protects r1 explicitly -> only initial + r2 should be candidates.
+    let dry = repo
+        .prune_revisions("main", &labels, 1, std::slice::from_ref(&r1.rev_id), true)
+        .unwrap();
+    assert!(dry.dry_run);
+    assert!(dry.pruned_rev_ids.contains(&r2.rev_id));
+    assert!(!dry.pruned_rev_ids.contains(&r1.rev_id), "explicitly protected rev must be kept");
+    assert!(!dry.pruned_rev_ids.contains(&r3.rev_id), "non-matching label must be kept");
+    assert!(!dry.pruned_rev_ids.contains(&r4.rev_id), "branch/changeset-pinned rev must be kept");
+    assert!(!dry.pruned_rev_ids.contains(&r5.rev_id), "newest keep=1 rev must be kept");
+    assert!(std::path::Path::new(&r2.snapshot_path).exists(), "dry-run must not unlink");
+
+    let live = repo
+        .prune_revisions("main", &labels, 1, std::slice::from_ref(&r1.rev_id), false)
+        .unwrap();
+    assert!(!live.dry_run);
+    assert!(live.unlink_errors.is_empty());
+    assert!(live.reclaimed_bytes > 0);
+    assert!(live.pruned_rev_ids.contains(&r2.rev_id));
+    assert!(!std::path::Path::new(&r2.snapshot_path).exists(), "pruned snapshot must be removed");
+    assert!(std::path::Path::new(&r1.snapshot_path).exists());
+    assert!(std::path::Path::new(&r3.snapshot_path).exists());
+    assert!(std::path::Path::new(&r4.snapshot_path).exists());
+    assert!(std::path::Path::new(&r5.snapshot_path).exists());
+
+    // Reject keep == 0
+    assert!(repo.prune_revisions("main", &labels, 0, &[], false).is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

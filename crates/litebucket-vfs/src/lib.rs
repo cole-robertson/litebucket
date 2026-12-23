@@ -21,7 +21,7 @@ pub use group_commit::{GroupCommitConfig, GroupCommitMetrics, GroupCommitPool};
 pub use local_branch::{
     BranchRepository, ChangesetValidationReport, DataPullRequest, LocalAuditEntry, LocalBranchInfo,
     LocalBranchRepo, LocalChangesetRecord, LocalDiffReport, LocalGcReport, LocalMergeReport,
-    LocalRepoInitReport, LocalRestoreReport, LocalRevisionInfo, LocalVerifyReport,
+    LocalPruneReport, LocalRepoInitReport, LocalRestoreReport, LocalRevisionInfo, LocalVerifyReport,
     MergeBarrierHooks, OutboxDispatchOptions, OutboxDispatchReport, OutboxEffect,
     ReadOnlyQueryResult, RecoverSelectiveReport, RecoverSelectiveRequest, RestoreBarrierHooks,
     RestoreOptions, SnapshotStrategy, capture_consistent_snapshot, record_deferred_side_effect,
