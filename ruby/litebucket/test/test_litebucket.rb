@@ -105,6 +105,27 @@ class LiteBucketTest < Minitest::Test
     assert_equal ["PRAGMA litebucket_catch_up;", "PRAGMA litebucket_catch_up;"], pragmas
   end
 
+  def test_with_retry_goes_on_when_catching_up_is_held_back
+    attempts = 0
+    fake_conn = Object.new
+    fake_conn.define_singleton_method(:execute) { |_sql| raise SQLite3::BusyException, "database is locked" }
+
+    val = LiteBucket.with_retry(max_retries: 4, connection: fake_conn) do
+      attempts += 1
+      raise SQLite3::BusyException, "database is locked" if attempts < 3
+
+      :ok
+    end
+
+    assert_equal [:ok, 3], [val, attempts]
+
+    broken = Object.new
+    broken.define_singleton_method(:execute) { |_sql| raise SQLite3::IOException, "disk I/O error" }
+    assert_raises(SQLite3::IOException) do
+      LiteBucket.with_retry(connection: broken) { raise SQLite3::BusyException, "database is locked" }
+    end
+  end
+
   def test_with_retry_does_not_retry_non_retryable_errors
     attempts = 0
     assert_raises(ArgumentError) do

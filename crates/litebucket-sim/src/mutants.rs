@@ -3,6 +3,7 @@ use litebucket_vfs::{VfsMutantHooks, WalReplicatorMutantHooks};
 
 use crate::sim_s3::SimFaultConfig;
 use crate::world_batched::run_batched_world;
+use crate::world_catch_up::run_catch_up_world;
 use crate::world_chunked_large::run_chunked_large_world;
 use crate::world_lease::run_lease_world;
 use crate::world_pooled_chaos::run_pooled_chaos_world;
@@ -350,6 +351,22 @@ pub fn run_mutation_suite(seed_start: u64, seed_count: usize) -> Vec<MutantResul
                 ..Default::default()
             };
             run_wal_replicator_world(seed, 35, base_faults, m, false)
+        },
+    ));
+
+    // 22. Load another writer's commits under batched commits that are not uploaded yet -> the next
+    //     flush uploads pages of two histories: safe commits vanish and the database is corrupt!
+    results.push(eval_mutant(
+        "catch_up_under_staged",
+        "catch_up",
+        seed_start,
+        seed_count,
+        |seed| {
+            let m = VfsMutantHooks {
+                catch_up_under_staged: true,
+                ..Default::default()
+            };
+            run_catch_up_world(seed, 60, base_faults, m, false)
         },
     ));
 
