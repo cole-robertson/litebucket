@@ -106,8 +106,9 @@ module LiteBucket
       LiteBucket.local_op(op: "branch_path", db_path: @db_path, branch: branch_name)["path"]
     end
 
+    # Raises SQLite3::CantOpenException if the branch's file is gone (`readwrite` never creates it).
     def open(branch_name = LiteBucket.current_branch, &block)
-      SQLite3::Database.new(branch_path(branch_name), &block)
+      SQLite3::Database.new(branch_path(branch_name), readwrite: true, &block)
     end
 
     def log(branch: nil, limit: 50)

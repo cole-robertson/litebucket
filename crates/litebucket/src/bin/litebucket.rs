@@ -2722,7 +2722,13 @@ async fn cmd_sql(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
             session.conn_mut()
         } else {
             local = if rw {
-                rusqlite::Connection::open(&target_path)?
+                // Only a plain path may be a new database. A branch comes from the catalog: if its
+                // file is gone, an empty one must not take its place.
+                let mut flags = rusqlite::OpenFlags::default();
+                if target != "main" {
+                    flags.remove(rusqlite::OpenFlags::SQLITE_OPEN_CREATE);
+                }
+                rusqlite::Connection::open_with_flags(&target_path, flags)?
             } else {
                 rusqlite::Connection::open_with_flags(
                     &target_path,

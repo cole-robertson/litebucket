@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
 const require = createRequire(import.meta.url);
@@ -447,7 +447,10 @@ export class LocalBranchRepo {
   }
 
   open(branchName = 'main', sqliteOptions = {}) {
-    return new DatabaseSync(this.branchPath(branchName), sqliteOptions);
+    const file = this.branchPath(branchName);
+    // `mode=rw`: if the branch's file is gone, fail instead of creating an empty database.
+    const target = sqliteOptions.readOnly ? file : `${pathToFileURL(file).href}?mode=rw`;
+    return new DatabaseSync(target, sqliteOptions);
   }
 
   log({ branch = null, limit = 50 } = {}) {

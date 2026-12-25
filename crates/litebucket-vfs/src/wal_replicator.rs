@@ -42,7 +42,8 @@ use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, SnapshotChunk};
 use crate::vfs::{
     DEFAULT_HOTLIST_MAX_PAGES, S3SqliteDb, S3VfsOptions, SnapshotManifest, VfsError,
     build_and_upload_boot_pack, collect_schema_root_pages, encode_hot_page_ranges,
-    hotlist_enabled_from_env, is_sqlite_btree_structural_page, open_local_sqlite,
+    hotlist_enabled_from_env, is_sqlite_btree_structural_page, open_existing_local_sqlite,
+    open_local_sqlite,
     open_local_sqlite_ro, pull_sqlite_file_with_store_opts, push_sqlite_file_with_store_opts,
 };
 
@@ -1169,7 +1170,7 @@ impl WalReplicator {
         // Step 1: Acquire `BEGIN IMMEDIATE` on a dedicated connection *before* releasing our
         // read-mark so no concurrent writer can slip unsynced frames into the checkpoint window!
         let write_guard = if !self.mutants.skip_checkpoint_write_lock {
-            let Ok(wc) = open_local_sqlite(&self.db_path) else {
+            let Ok(wc) = open_existing_local_sqlite(&self.db_path) else {
                 return Ok((false, 0, 0));
             };
             let _ = wc.busy_timeout(std::time::Duration::from_millis(50));
@@ -1228,7 +1229,7 @@ impl WalReplicator {
             DeferredBusy,
             NeedsResetSync,
         }
-        let ckpt_res = match open_local_sqlite(&self.db_path) {
+        let ckpt_res = match open_existing_local_sqlite(&self.db_path) {
             Ok(ckpt_conn) => {
                 let _ = ckpt_conn.busy_timeout(std::time::Duration::from_millis(50));
                 match ckpt_conn.query_row("PRAGMA wal_checkpoint(PASSIVE);", [], |r| {
@@ -5689,5 +5690,47 @@ mod tests {
         drop(rep);
         drop(writer);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The database is moved away while a checkpoint is due. SQLite would create an empty one in its
+    /// place and delete the WAL, and the checkpoint would report success.
+    #[test]
+    fn checkpoint_never_creates_a_database_that_was_moved_away() {
+        for in_window in [false, true] {
+            let dir = std::env::temp_dir().join(format!("lb-ckpt-gone-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let db_path = dir.join("app.sqlite3");
+            let writer = open_local_sqlite(&db_path).unwrap();
+            writer
+                .execute_batch(
+                    "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+                     CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a');",
+                )
+                .unwrap();
+            let store: Arc<dyn BlockingObjectStore> = Arc::new(MemStore::default());
+            let cfg = WalReplicatorConfig { checkpoint_threshold_pages: 1000, ..Default::default() };
+            let mut rep = WalReplicator::with_config(store, &db_path, "moved-away", None, cfg);
+            rep.sync_once().unwrap();
+            writer.execute("INSERT INTO t VALUES (2, 'b')", []).unwrap();
+            rep.sync_once().unwrap();
+
+            fn move_away(db: &Path) {
+                std::fs::rename(db, db.with_extension("moved")).unwrap();
+            }
+            rep.config.checkpoint_threshold_pages = 1; // due now
+            if in_window {
+                rep.mutants.in_checkpoint_window = Some(move_away);
+            } else {
+                move_away(&db_path);
+            }
+            let wal = std::fs::read(wal_path_for(&db_path)).unwrap();
+            let (checkpointed, ..) = rep.maybe_controlled_checkpoint().unwrap();
+            assert!(!checkpointed, "in_window={in_window}");
+            assert!(!db_path.exists(), "in_window={in_window}: an empty database was created");
+            assert_eq!(std::fs::read(wal_path_for(&db_path)).unwrap(), wal, "the WAL must survive");
+            drop(rep);
+            drop(writer);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
