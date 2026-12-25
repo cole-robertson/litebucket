@@ -8205,6 +8205,8 @@ fn pull_file(
         ))));
     }
 
+    // An empty directory holds the name of a tenant that could not be restored. This never removes a file.
+    let _ = std::fs::remove_dir(out_path);
     settle_replaced_file(out_path)?;
     std::fs::rename(&tmp_path, out_path)
         .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;

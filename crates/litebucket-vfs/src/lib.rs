@@ -13,6 +13,7 @@ pub mod overlay_logic;
 pub mod overlay_store;
 pub mod page_index;
 pub mod runner;
+pub mod tenant_restore;
 pub mod vfs;
 pub mod wal_replicator;
 mod wip_copy;
@@ -73,6 +74,7 @@ pub use overlay_logic::*;
 pub use overlay_store::{OverlayHeader, OverlayPageStore, OverlayStore};
 pub use page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, SnapshotChunk};
 pub use runner::SpeculativeRunner;
+pub use tenant_restore::{TenantRestore, TenantRestorePlan, TenantRestoreReport};
 pub use rusqlite;
 pub use vfs::overlay::{CREATE_ELSEWHERE, OverlayOptions, OverlaySession};
 pub use vfs::{

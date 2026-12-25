@@ -131,7 +131,7 @@ Dir.mktmpdir("lb-gem-rep-") do |dir|
     sleep(0.05)
   end
   raise "Container A failed to acquire lock & sync 2 DBs: #{st_a.inspect}" unless st_a && st_a["active_databases"] == 2
-  puts "[1/4] PASS Container A acquired flock & synced primary + acme (syncs=#{st_a['total_syncs']})"
+  puts "[1/5] PASS Container A acquired flock & synced primary + acme (syncs=#{st_a['total_syncs']})"
 
   # 2. Dynamically create tenant `beta.sqlite3` while Container A is running (zero restart!)
   create_wal_db(beta_path, "beta-dynamic")
@@ -141,7 +141,7 @@ Dir.mktmpdir("lb-gem-rep-") do |dir|
     sleep(0.05)
   end
   raise "Container A did not dynamically discover beta.sqlite3: #{st_a.inspect}" unless st_a && st_a["active_databases"] == 3
-  puts "[2/4] PASS dynamic tenant discovery: beta.sqlite3 replicated with ZERO restart (active=#{st_a['active_databases']})"
+  puts "[2/5] PASS dynamic tenant discovery: beta.sqlite3 replicated with ZERO restart (active=#{st_a['active_databases']})"
 
   # 3. Boot Container B during Kamal deploy overlap -> must wait cleanly on flock!
   pid_b = Process.spawn(env_base.merge("STATUS_FILE" => status_b), RbConfig.ruby, "-I#{File.expand_path('../lib', __dir__)}", worker_rb)
@@ -183,7 +183,7 @@ Dir.mktmpdir("lb-gem-rep-") do |dir|
 
   final_b = JSON.parse(File.read(status_b))
   raise "Container B hit 412 split-brain after handoff: #{final_b.inspect}" unless final_b["fenced_prefixes"].empty?
-  puts "[3/4] PASS 2-process Kamal flock handoff + SIGTERM drain (0 fenced prefixes, B syncs=#{final_b['total_syncs']})"
+  puts "[3/5] PASS 2-process Kamal flock handoff + SIGTERM drain (0 fenced prefixes, B syncs=#{final_b['total_syncs']})"
 
   # 4. Gear 1 -> Gear 2 instant interoperability: read all 3 DBs directly from S3 via LiteBucket VFS!
   flags = SQLite3::Constants::Open::READONLY | SQLite3::Constants::Open::URI
@@ -198,8 +198,25 @@ Dir.mktmpdir("lb-gem-rep-") do |dir|
     db.close
     raise "Gear 2 VFS mismatch for #{pfx}: expected #{expected.inspect}, got #{rows.inspect}" unless rows == expected
   end
-  puts "[4/4] PASS Gear 1 -> Gear 2 VFS interop: primary + acme + beta 100% verified directly from S3!"
-  puts "ALL 4 RUBY GEM GEAR-1 REPLICATOR PROOFS PASSED!"
+  puts "[4/5] PASS Gear 1 -> Gear 2 VFS interop: primary + acme + beta 100% verified directly from S3!"
+
+  # 5. The server loses its disk: the tenants come back, and the next pass has nothing to upload.
+  new_disk = File.join(dir, "tenants-new-disk")
+  handle = LiteBucket.start_replicator(tenants_dir: new_disk, prefix_root: TENANTS_ROOT, once: true)
+  600.times { handle.finished? ? break : sleep(0.05) }
+  final = handle.stop!
+  raise "tenant restore failed: #{final.inspect}" unless final["finished"] && final["total_errors"].zero? && final["not_restored"].empty?
+  raise "restored tenants were uploaded again: #{final.inspect}" unless final["total_syncs"].zero?
+  { "acme" => 2, "beta" => 2 }.each do |tenant, count|
+    path = File.join(new_disk, "#{tenant}.sqlite3")
+    raise "#{tenant} was not restored" unless File.file?(path)
+    db = SQLite3::Database.new(path)
+    rows = db.execute("SELECT COUNT(*) FROM records").flatten.first
+    db.close
+    raise "#{tenant}: expected #{count} rows, got #{rows}" unless rows == count
+  end
+  puts "[5/5] PASS lost disk: acme + beta restored, nothing uploaded again"
+  puts "ALL 5 RUBY GEM GEAR-1 REPLICATOR PROOFS PASSED!"
 ensure
   [pid_a, pid_b].compact.each do |pid|
     Process.kill("KILL", pid) rescue nil

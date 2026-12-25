@@ -3043,6 +3043,28 @@ impl BlockingS3Client {
         prefix: &str,
         start_after: Option<&str>,
     ) -> Result<Vec<ListedObject>, S3Error> {
+        Ok(self.list_pages(prefix, start_after, false)?.0)
+    }
+
+    /// The "directories" directly below `prefix` (which ends in `/`), each with its trailing `/`.
+    /// S3 groups the keys (`delimiter=/`), so this takes one request per 1,000 directories, however
+    /// many objects they hold.
+    pub fn list_child_prefixes(&self, prefix: &str) -> Result<Vec<String>, S3Error> {
+        let (objects, mut children) = self.list_pages(prefix, None, true)?;
+        // A server that ignores `delimiter` answers with every object. Without this it would look as
+        // if there were no directories at all.
+        children.extend(crate::store::child_prefixes(prefix, &objects));
+        children.sort();
+        children.dedup();
+        Ok(children)
+    }
+
+    fn list_pages(
+        &self,
+        prefix: &str,
+        start_after: Option<&str>,
+        children: bool,
+    ) -> Result<(Vec<ListedObject>, Vec<String>), S3Error> {
         const MAX_LIST_PAGES: usize = 10_000;
         let norm_prefix = S3Config::validate_and_normalize_prefix(prefix)?;
         let norm_start_after = match start_after {
@@ -3050,6 +3072,7 @@ impl BlockingS3Client {
             None => None,
         };
         let mut results = Vec::new();
+        let mut child_prefixes = Vec::new();
         let mut continuation: Option<String> = None;
         let mut seen_tokens = std::collections::HashSet::new();
         let mut pages = 0usize;
@@ -3060,7 +3083,7 @@ impl BlockingS3Client {
                     "S3 ListObjectsV2 pagination exceeded {MAX_LIST_PAGES} pages for prefix {norm_prefix:?}"
                 )));
             }
-            let (page, next_token) = {
+            let ((page, next_token), page_children) = {
                 let sa = if continuation.is_none() {
                     norm_start_after.as_deref()
                 } else {
@@ -3069,7 +3092,7 @@ impl BlockingS3Client {
                 let mut attempt = 0;
                 let mut token_refreshed = false;
                 loop {
-                    match self.list_prefix_page(&norm_prefix, sa, continuation.as_deref()) {
+                    match self.list_prefix_page(&norm_prefix, sa, continuation.as_deref(), children) {
                         Ok(pair) => break pair,
                         Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) && !token_refreshed => {
                             token_refreshed = true;
@@ -3094,6 +3117,14 @@ impl BlockingS3Client {
                 }
                 results.push(obj);
             }
+            for child in page_children {
+                if !child.starts_with(&norm_prefix) {
+                    return Err(S3Error::Config(format!(
+                        "S3 ListObjectsV2 returned out-of-prefix common prefix {child:?} for requested prefix {norm_prefix:?}"
+                    )));
+                }
+                child_prefixes.push(child);
+            }
             match next_token {
                 Some(t) if !t.is_empty() => {
                     if !seen_tokens.insert(t.clone()) {
@@ -3106,15 +3137,17 @@ impl BlockingS3Client {
                 _ => break,
             }
         }
-        Ok(results)
+        Ok((results, child_prefixes))
     }
 
+    #[allow(clippy::type_complexity)]
     fn list_prefix_page(
         &self,
         prefix: &str,
         start_after: Option<&str>,
         continuation: Option<&str>,
-    ) -> Result<(Vec<ListedObject>, Option<String>), S3Error> {
+        children: bool,
+    ) -> Result<((Vec<ListedObject>, Option<String>), Vec<String>), S3Error> {
         let path = self.config.bucket_path();
         let host = self.config.host_header()?;
         let mut query = vec![
@@ -3126,6 +3159,9 @@ impl BlockingS3Client {
         }
         if let Some(token) = continuation {
             query.push(("continuation-token".to_string(), token.to_string()));
+        }
+        if children {
+            query.push(("delimiter".to_string(), "/".to_string()));
         }
         let creds = self.request_creds()?;
         let mut extra = Vec::new();
@@ -3160,7 +3196,8 @@ impl BlockingS3Client {
             return Err(self.config.status_error(status, prefix, &headers, xml));
         }
         let xml = resp.text()?;
-        parse_list_v2_xml(&xml, prefix)
+        let children = if children { parse_common_prefixes(&xml) } else { Vec::new() };
+        Ok((parse_list_v2_xml(&xml, prefix)?, children))
     }
 
     /// Synchronous bucket self-test verifying `ensure_bucket`, `If-None-Match: *` create + 412 fence,
@@ -3694,9 +3731,27 @@ fn parse_list_v2_xml(xml: &str, prefix: &str) -> Result<(Vec<ListedObject>, Opti
     Ok((items, next_token))
 }
 
+fn parse_common_prefixes(xml: &str) -> Vec<String> {
+    xml.split("<CommonPrefixes>")
+        .skip(1)
+        .filter_map(|block| extract_tag(block.split("</CommonPrefixes>").next()?, "Prefix"))
+        .map(unescape_xml)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn common_prefixes_are_not_mixed_up_with_the_requested_prefix() {
+        let xml = "<ListBucketResult><Prefix>app/tenants/</Prefix><Delimiter>/</Delimiter>\
+            <Contents><Key>app/tenants/x</Key><Size>1</Size></Contents>\
+            <CommonPrefixes><Prefix>app/tenants/acme/</Prefix></CommonPrefixes>\
+            <CommonPrefixes><Prefix>app/tenants/a&amp;b/</Prefix></CommonPrefixes></ListBucketResult>";
+        assert_eq!(parse_common_prefixes(xml), ["app/tenants/acme/", "app/tenants/a&b/"]);
+        assert!(parse_common_prefixes("<ListBucketResult><Prefix>a/</Prefix></ListBucketResult>").is_empty());
+    }
 
     fn cfg(endpoint: &str, force_path_style: bool) -> S3Config {
         S3Config {

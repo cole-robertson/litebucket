@@ -42,6 +42,9 @@ use crate::ltx::{
 };
 use crate::ops::discover_remote_head_with_store;
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, SnapshotChunk};
+use crate::tenant_restore::{
+    self, FileNames, TenantRestore, TenantRestorePlan, TenantRestoreReport,
+};
 use crate::vfs::{
     DEFAULT_HOTLIST_MAX_PAGES, S3SqliteDb, S3VfsOptions, SnapshotManifest, VfsError,
     build_and_upload_boot_pack, encode_hot_page_ranges, hotlist_enabled_from_env,
@@ -954,7 +957,7 @@ impl WalReplicator {
         self.checkpoint_tail_flushes
     }
 
-    fn position_file_path(&self) -> PathBuf {
+    pub(crate) fn position_file_path(&self) -> PathBuf {
         if let Some(ref dir) = self.config.position_dir {
             let norm = self.prefix.trim_matches('/');
             let mut hash: u64 = 0xcbf29ce484222325;
@@ -2883,6 +2886,14 @@ pub struct ReplicatePoolConfig {
     pub per_tenant_key: bool,
     #[serde(default = "default_auto_restore")]
     pub auto_restore: bool,
+    /// What to do about tenants that are in S3 but not in `tenants_dir`. `auto_restore: false` turns
+    /// this off as well.
+    #[serde(default)]
+    pub restore_tenants: TenantRestore,
+    /// File name of a tenant below `tenants_dir`, such as `{id}.sqlite3` or `{id}/main.sqlite3`, for
+    /// tenants whose name is not recorded in S3 because an older version uploaded them.
+    #[serde(default)]
+    pub tenant_layout: Option<String>,
     #[serde(default = "default_max_workers")]
     pub max_workers: usize,
     #[serde(default = "WalReplicatorConfig::production")]
@@ -2909,6 +2920,8 @@ impl Default for ReplicatePoolConfig {
             prefix_root: default_prefix_root(),
             per_tenant_key: false,
             auto_restore: default_auto_restore(),
+            restore_tenants: TenantRestore::default(),
+            tenant_layout: None,
             max_workers: default_max_workers(),
             replicator: WalReplicatorConfig::production(),
         }
@@ -2924,6 +2937,9 @@ pub struct ReplicatePoolSnapshot {
     pub total_checkpoints: u64,
     pub total_compactions: u64,
     pub total_errors: u64,
+    /// Tenants that should have been restored but are still missing, and are not replicated.
+    #[serde(default)]
+    pub not_restored: Vec<String>,
 }
 
 /// Discover per-tenant SQLite databases under `tenants_dir`.
@@ -2990,6 +3006,10 @@ pub struct WalReplicatorPool {
     replicators: BTreeMap<String, WalReplicator>,
     fenced_prefixes: HashSet<String>,
     restored_attempted: HashSet<String>,
+    /// Prefixes of tenants that could not be restored. Nothing may be uploaded there: whatever has
+    /// their file name by now, S3 has the real database.
+    not_restored: BTreeMap<String, String>,
+    file_names: FileNames,
     total_syncs: u64,
     total_checkpoints: u64,
     total_compactions: u64,
@@ -3008,6 +3028,9 @@ impl WalReplicatorPool {
         if config.replicator.passive_shadow {
             config.replicator.checkpoint_threshold_pages = 0;
             config.auto_restore = false;
+        }
+        if let Some(layout) = &config.tenant_layout {
+            tenant_restore::check_layout(layout)?;
         }
         let mut explicit_prefixes = HashSet::new();
         for d in &config.dbs {
@@ -3033,6 +3056,8 @@ impl WalReplicatorPool {
             replicators: BTreeMap::new(),
             fenced_prefixes: HashSet::new(),
             restored_attempted: HashSet::new(),
+            not_restored: BTreeMap::new(),
+            file_names: FileNames::default(),
             total_syncs: 0,
             total_checkpoints: 0,
             total_compactions: 0,
@@ -3049,6 +3074,36 @@ impl WalReplicatorPool {
     ) -> Self {
         Self::try_new(store, base_key, config)
             .expect("invalid WalReplicatorPool configuration (duplicate or invalid prefix)")
+    }
+
+    /// First half of bringing back tenants that are in S3 but not in `tenants_dir`: decide which to
+    /// restore ([`TenantRestore`]) and hold their file names, so that an app that opens one of them gets
+    /// an error instead of a new, empty database.
+    ///
+    /// Call it before [`Self::restore_missing_explicit_dbs`], which leaves traces that make the disk
+    /// look like one that had tenants, and [`Self::restore_tenants`] after. Fails if S3 does not answer
+    /// on a new disk: then nobody knows what is missing, and the app must not start.
+    pub fn plan_tenant_restore(&mut self) -> Result<TenantRestorePlan, VfsError> {
+        tenant_restore::plan(&self.store, &Arc::new(self.config.clone()))
+    }
+
+    /// Second half: restore the planned tenants, many at a time. Tenants that fail are not replicated,
+    /// make [`Self::is_healthy`] false, and are tried again by the next start.
+    pub fn restore_tenants(&mut self, plan: TenantRestorePlan) -> TenantRestoreReport {
+        let config = Arc::new(self.config.clone());
+        let report = tenant_restore::restore(&self.store, &config, self.base_key.as_ref(), plan);
+        self.total_errors += report.failed.len() as u64;
+        let root = self.config.prefix_root.trim_matches('/');
+        for (tenant, error) in &report.failed {
+            let prefix = if root.is_empty() { tenant.clone() } else { format!("{root}/{tenant}") };
+            self.not_restored.insert(prefix, error.clone());
+        }
+        report
+    }
+
+    /// Prefixes of tenants that could not be restored, with the reason.
+    pub fn not_restored(&self) -> &BTreeMap<String, String> {
+        &self.not_restored
     }
 
     /// Auto-restore any missing explicit `dbs` from S3/R2 on boot (once per target).
@@ -3174,6 +3229,9 @@ impl WalReplicatorPool {
                 } else {
                     format!("{root}/{tid}")
                 };
+                if self.not_restored.contains_key(&prefix) {
+                    continue;
+                }
                 if !self.replicators.contains_key(&prefix) {
                     let key = match (&self.base_key, self.config.per_tenant_key) {
                         (Some(k), true) => match k.derive_for_tenant(&tid) {
@@ -3280,6 +3338,12 @@ impl WalReplicatorPool {
                 }
             }
         }
+        let synced = results.iter().filter_map(|r| {
+            let r = r.as_ref().ok()?;
+            let rep = self.replicators.get(&r.prefix)?;
+            Some((r.prefix.as_str(), rep.db_path(), r.mode == "bootstrap"))
+        });
+        self.file_names.update(&self.store, &self.config, synced);
         results
     }
 
@@ -3297,6 +3361,7 @@ impl WalReplicatorPool {
             total_checkpoints: self.total_checkpoints,
             total_compactions: self.total_compactions,
             total_errors: self.total_errors,
+            not_restored: self.not_restored.keys().cloned().collect(),
         }
     }
 
@@ -3309,9 +3374,12 @@ impl WalReplicatorPool {
         now.saturating_sub(self.last_success_unix_secs)
     }
 
-    /// True when zero databases are fenced and lag is within `max_lag_secs`.
+    /// True when zero databases are fenced, no tenant failed to be restored, and lag is within
+    /// `max_lag_secs`.
     pub fn is_healthy(&self, max_lag_secs: u64) -> bool {
-        self.fenced_prefixes.is_empty() && (max_lag_secs == 0 || self.lag_seconds() <= max_lag_secs)
+        self.fenced_prefixes.is_empty()
+            && self.not_restored.is_empty()
+            && (max_lag_secs == 0 || self.lag_seconds() <= max_lag_secs)
     }
 
     /// Render Prometheus metrics (`text/plain; version=0.0.4`) for Gear 1 WAL replication.
@@ -3341,6 +3409,12 @@ impl WalReplicatorPool {
         out.push_str(&format!(
             "litebucket_wal_fenced_databases {}\n",
             self.fenced_prefixes.len()
+        ));
+        out.push_str("# HELP litebucket_wal_not_restored_tenants Tenants that could not be restored from S3 at start and are not replicated\n");
+        out.push_str("# TYPE litebucket_wal_not_restored_tenants gauge\n");
+        out.push_str(&format!(
+            "litebucket_wal_not_restored_tenants {}\n",
+            self.not_restored.len()
         ));
         out.push_str("# HELP litebucket_wal_syncs_total Total non-noop WAL sync uploads\n");
         out.push_str("# TYPE litebucket_wal_syncs_total counter\n");
@@ -4041,6 +4115,7 @@ mod tests {
             auto_restore: true,
             max_workers: 4,
             replicator: WalReplicatorConfig::default(),
+            ..Default::default()
         };
         let mut pool = WalReplicatorPool::new(
             Arc::clone(&store) as Arc<dyn BlockingObjectStore>,
@@ -5577,6 +5652,7 @@ mod tests {
             auto_restore: true, // intentionally true; try_new must force false in passive_shadow!
             max_workers: 2,
             replicator: cfg,
+            ..Default::default()
         };
         let mut pool = WalReplicatorPool::try_new(
             Arc::clone(&store) as Arc<dyn BlockingObjectStore>,

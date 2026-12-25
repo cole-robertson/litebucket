@@ -2,6 +2,14 @@ use bytes::Bytes;
 
 use crate::client::{BlockingS3Client, ListedObject, ObjectData, S3Error, S3MetricsSnapshot};
 
+/// The "directory" directly below `prefix` that each object is in, if it is in one.
+pub(crate) fn child_prefixes(prefix: &str, objects: &[ListedObject]) -> impl Iterator<Item = String> {
+    objects.iter().filter_map(move |o| {
+        let (dir, _) = o.key.strip_prefix(prefix)?.split_once('/')?;
+        Some(format!("{prefix}{dir}/"))
+    })
+}
+
 /// Storage-backend trait for S3/R2 conditional writes and Range reads.
 /// Production uses `BlockingS3Client` (real HTTP/SigV4); deterministic simulation uses
 /// an in-memory fault-injecting `SimulatedS3` so the exact same VFS, LTX codec, and lease
@@ -68,6 +76,14 @@ pub trait BlockingObjectStore: Send + Sync {
         }
         Ok(items)
     }
+    /// The "directories" directly below `prefix` (which ends in `/`), each with its trailing `/`.
+    /// Defaults to listing every object; `BlockingS3Client` lets S3 group them.
+    fn list_child_prefixes(&self, prefix: &str) -> Result<Vec<String>, S3Error> {
+        let mut children: Vec<String> = child_prefixes(prefix, &self.list_prefix(prefix)?).collect();
+        children.sort();
+        children.dedup();
+        Ok(children)
+    }
     fn metrics_snapshot(&self) -> S3MetricsSnapshot;
     fn reset_metrics(&self);
     /// Whether callers may fan out independent read requests concurrently across OS threads.
@@ -133,6 +149,9 @@ impl BlockingObjectStore for BlockingS3Client {
         start_after: Option<&str>,
     ) -> Result<Vec<ListedObject>, S3Error> {
         BlockingS3Client::list_prefix_after(self, prefix, start_after)
+    }
+    fn list_child_prefixes(&self, prefix: &str) -> Result<Vec<String>, S3Error> {
+        BlockingS3Client::list_child_prefixes(self, prefix)
     }
     fn metrics_snapshot(&self) -> S3MetricsSnapshot {
         self.metrics().snapshot()

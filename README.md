@@ -227,6 +227,20 @@ LITEBUCKET_PREVIOUS_ENCRYPTION_KEY=$OLD_KEK LITEBUCKET_ENCRYPTION_KEY=$NEW_KEK \
 litebucket pull --prefix litebucket/production --at=-1h -o restored.sqlite3
 ```
 
+**A server that lost its disk.** `replicate` brings back `production.sqlite3` and every tenant from S3 before it starts your app. Tenants go back to the file names they had. What it does about missing tenants is up to `--restore-tenants` (or `LITEBUCKET_RESTORE_TENANTS`):
+
+| Mode | On a new disk | On a disk that already has tenants |
+|---|---|---|
+| `auto` (default) | Restores all tenants | Names the missing ones in the log, because their files may have been deleted on purpose |
+| `always` | Restores all tenants | Restores the missing ones |
+| `never` | Restores none | Restores none |
+
+- To remove a tenant for good, run `litebucket shred` as well as deleting its file. Otherwise it comes back on a new disk.
+- A tenant that cannot be restored has an empty directory in place of its file, so your app gets an error and not an empty database. `/healthz` and `/ready` return 503, the exit code is not 0, and the next start tries again.
+- If a tenant's backup is damaged, the error names the `litebucket pull` command that gets an older version. Run it, start again, and the tenant is replicated as before. The damaged copy stays beside it as `<file>.damaged`.
+- Versions up to 0.8.0 did not record file names. For tenants that only they uploaded, and for clones below the same prefix that were never replicated, say what the files are called: `--tenant-layout '{id}.sqlite3'` or `'{id}/main.sqlite3'`. `--tenant-layout skip` leaves them out.
+- Another server with the same bucket and prefix restores the same tenants, and the first one that writes to a tenant stops the other from replicating it. Give staging its own bucket or prefix.
+
 > **Before you run `gc-branches`:** Clones that v0.8.0 or an older release made of a branch with a TTL still have that TTL, and `gc-branches` deletes them when it runs out. Read `litebucket gc-branches --dry-run` before every real run, and run `litebucket ttl --prefix <clone> --clear` on each clone you want to keep.
 
 ## Caching, Warmup, Boot Packs & Verified WAN Performance (`v0.4.9`)

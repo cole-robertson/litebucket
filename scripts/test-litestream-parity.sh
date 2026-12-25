@@ -11,6 +11,7 @@
 #      post-SIGTERM sentinel row, and `litebucket verify` validates the LTX CRC64 chain
 #   5. Multi-tenant `--tenants-dir` parallel replication (4 tenants) + deleted-tenant
 #      pruning + clean exit when supervised child finishes
+#   6. Lost disk: `--tenants-dir` restores every tenant that is still in S3
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -40,7 +41,7 @@ TENANTS_PREFIX="ci-litestream-${RUN_ID}/tenants"
 
 # 1. Verify S3 endpoint + ensure bucket exists
 "$BIN" doctor >/dev/null
-echo "[1/5] PASS litebucket doctor (endpoint=$AWS_ENDPOINT_URL bucket=$S3_BUCKET)"
+echo "[1/6] PASS litebucket doctor (endpoint=$AWS_ENDPOINT_URL bucket=$S3_BUCKET)"
 
 # 2. Supervised WAL writer with controlled checkpointing, compaction, and SIGTERM drain
 DB_PATH="$TMP_DIR/app.sqlite3"
@@ -163,7 +164,7 @@ assert len(inc) >= 3, f"expected >=3 incremental_wal uploads, got {len(inc)}"
 assert len(ckpts) >= 1, f"expected >=1 controlled checkpoints, got {len(ckpts)}"
 assert len(comps) >= 1, f"expected >=1 periodic compactions, got {len(comps)}"
 assert lossless_after_ckpt >= 1, f"expected lossless incremental_wal after controlled checkpoint, events={events}"
-print(f"[2/5] PASS supervised WAL stream: incremental={len(inc)} checkpoints={len(ckpts)} lossless_post_ckpt={lossless_after_ckpt} compactions={len(comps)} resets={len(resets)}")
+print(f"[2/6] PASS supervised WAL stream: incremental={len(inc)} checkpoints={len(ckpts)} lossless_post_ckpt={lossless_after_ckpt} compactions={len(comps)} resets={len(resets)}")
 PY
 
 # 3. Disaster recovery: wipe local DB+WAL+SHM and auto-restore on empty disk via `replicate --once`
@@ -185,12 +186,12 @@ conn.close()
 assert ic == "ok", f"integrity_check failed: {ic}"
 assert count == expected, f"RPO violation! expected {expected} rows, restored {count}"
 assert sentinel == 1, f"missing post-SIGTERM sentinel row! got {sentinel}"
-print(f"[3/5] PASS empty-disk auto-restore + SIGTERM zero-RPO drain: {count}/{expected} rows + sentinel verified (integrity=ok)")
+print(f"[3/6] PASS empty-disk auto-restore + SIGTERM zero-RPO drain: {count}/{expected} rows + sentinel verified (integrity=ok)")
 PY
 
 # 4. End-to-end LTX CRC64 + integrity verification via `litebucket verify`
 "$BIN" verify --prefix "$PREFIX" >/dev/null
-echo "[4/5] PASS litebucket verify (LTX CRC64 chain + snapshot integrity)"
+echo "[4/6] PASS litebucket verify (LTX CRC64 chain + snapshot integrity)"
 
 # 5. Multi-tenant `--tenants-dir` parallel replication (4 tenants) + deleted-tenant pruning
 TDIR="$TMP_DIR/tenants"
@@ -246,5 +247,26 @@ if [[ "$got" != "8" ]]; then
   echo "Expected alpha to have 8 rows after supervised tenant drain, got $got" >&2
   exit 1
 fi
-echo "[5/5] PASS multi-tenant --tenants-dir parallel replication (4/4 verified) + deleted-tenant pruning + child exit drain"
-echo "ALL 5 LIVE RUSTFS LITESTREAM-PARITY PROOFS PASSED!"
+echo "[5/6] PASS multi-tenant --tenants-dir parallel replication (4/4 verified) + deleted-tenant pruning + child exit drain"
+
+# 6. The server loses its disk: every tenant comes back under the file name it had. `delta` too, because
+#    only its file was deleted; `beta` was shredded and stays gone.
+"$BIN" shred --prefix "$TENANTS_PREFIX/beta" --yes >/dev/null
+NEW_TDIR="$TMP_DIR/tenants-new-disk"
+"$BIN" replicate --tenants-dir "$NEW_TDIR" --prefix-root "$TENANTS_PREFIX" --once >/dev/null 2>"$TMP_DIR/tenants3.stderr"
+python3 - "$NEW_TDIR" <<'PY2'
+import os, sqlite3, sys
+
+tdir = sys.argv[1]
+for rel, tenant, rows in [("alpha.sqlite3", "alpha", 8), ("gamma/main.sqlite3", "gamma", 13), ("delta/main.sqlite3", "delta", 17)]:
+    path = os.path.join(tdir, rel)
+    assert os.path.isfile(path), f"{rel} was not restored: {sorted(os.listdir(tdir))}"
+    conn = sqlite3.connect(path)
+    got = conn.execute("SELECT COUNT(*) FROM t WHERE tenant = ?", (tenant,)).fetchone()[0]
+    assert got == rows, f"{rel}: expected {rows} rows, got {got}"
+    assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    conn.close()
+assert not os.path.exists(os.path.join(tdir, "beta.sqlite3")), "a shredded tenant came back"
+PY2
+echo "[6/6] PASS lost disk: 3/3 tenants restored to their own file names, shredded tenant stays gone"
+echo "ALL 6 LIVE RUSTFS LITESTREAM-PARITY PROOFS PASSED!"
