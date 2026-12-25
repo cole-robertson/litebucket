@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -1684,6 +1684,8 @@ struct DbInner {
     readers_drained: Arc<Condvar>,
     /// Distributed cross-container write lease (`{prefix}/write_lock.json`).
     write_lease_enabled: bool,
+    /// Opened by a URI without the lease, and nothing written yet: see [`warn_if_others_use_the_lease`].
+    look_for_lease: bool,
     write_lease_ttl_ms: i64,
     node_id: String,
     lease_held_until: Option<Instant>,
@@ -8244,7 +8246,29 @@ fn report_inherited_handle() {
     static SAID: AtomicBool = AtomicBool::new(false);
     set_last_vfs_error(WHY);
     if !SAID.swap(true, Ordering::Relaxed) {
-        eprintln!("[litebucket] {WHY}");
+        let _ = writeln!(std::io::stderr(), "[litebucket] {WHY}");
+    }
+}
+
+/// Before the first commit without the write lease: says so if somebody else has one, once per database and
+/// process. Costs one small GET. To stderr, because nobody sees our log in Python and Node. Not with
+/// `eprintln!`: it panics if nobody reads stderr any more, and that would fail the commit.
+#[cold]
+fn warn_if_others_use_the_lease(s3: &dyn BlockingObjectStore, lock_key: &str) {
+    static LOOKED: PerProcess<Mutex<HashSet<String>>> = PerProcess::new();
+    let first = LOOKED.get_or_init(Mutex::default).lock().insert(lock_key.to_string());
+    if first
+        && let Ok(obj) = s3.get_object(lock_key)
+        && let Ok(rec) = serde_json::from_slice::<WriteLockRecord>(&obj.body)
+        && !rec.owner.is_empty()
+        && rec.expires_at_ms > Utc::now().timestamp_millis()
+    {
+        let db = lock_key.trim_end_matches("/write_lock.json");
+        let _ = writeln!(
+            std::io::stderr(),
+            "[litebucket] {db}: another process uses the write lease for this database: set \
+             LITEBUCKET_WRITE_LEASE=1 here too, or commits can be lost"
+        );
     }
 }
 
@@ -12336,6 +12360,7 @@ impl DbInner {
             publishing_commit: false,
             readers_drained: Arc::new(Condvar::new()),
             write_lease_enabled: opts.write_lease,
+            look_for_lease: false,
             write_lease_ttl_ms: opts.write_lease_ttl_ms.max(1_000),
             node_id: format!("lv-{}", &uuid::Uuid::new_v4().to_string()[..12]),
             lease_held_until: None,
@@ -13836,11 +13861,15 @@ unsafe extern "C" fn main_sync(file: *mut ffi::sqlite3_file, _flags: c_int) -> c
         if state.is_inherited() {
             return ffi::SQLITE_IOERR_FSYNC;
         }
-        let pages = {
-            let g = state.inner.lock();
+        let (pages, look) = {
+            let mut g = state.inner.lock();
             f.synced_after_failure = g.failed_sync_in_txn;
-            g.dirty_pages.dirty_pgnos()
+            let look = std::mem::take(&mut g.look_for_lease).then(|| (Arc::clone(&g.s3), g.write_lock_key()));
+            (g.dirty_pages.dirty_pgnos(), look)
         };
+        if let Some((s3, lock_key)) = look {
+            warn_if_others_use_the_lease(s3.as_ref(), &lock_key);
+        }
         let res = sync_commit_unlocked(&state.inner);
         if res.is_err() {
             let mut g = state.inner.lock();
@@ -15347,6 +15376,7 @@ fn open_dynamic_uri_state(
         publishing_commit: false,
         readers_drained: Arc::new(Condvar::new()),
         write_lease_enabled,
+        look_for_lease: !write_lease_enabled,
         write_lease_ttl_ms,
         node_id: format!("lv-{}", &uuid::Uuid::new_v4().to_string()[..12]),
         lease_held_until: None,
@@ -15579,7 +15609,7 @@ unsafe extern "C" fn vfs_open(
                     set_last_vfs_error(format!("open '{path}' failed: {e}"));
                     warn!(path = %path, error = %e, "s3ltx dynamic URI open failed");
                     if std::env::var_os("LITEBUCKET_DEBUG").is_some() {
-                        eprintln!("[s3ltx] dynamic URI open failed for '{path}': {e}");
+                        let _ = writeln!(std::io::stderr(), "[s3ltx] dynamic URI open failed for '{path}': {e}");
                     }
                     return ffi::SQLITE_CANTOPEN;
                 }
