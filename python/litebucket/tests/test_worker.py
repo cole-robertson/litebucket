@@ -22,6 +22,7 @@ import os, signal, sqlite3, sys, time
 sys.path.insert(0, sys.argv[1])
 import litebucket
 db, prefix = sys.argv[2:4]
+signal.alarm(45)  # An app that hangs ends, so that its test fails.
 app = sqlite3.connect(db, isolation_level=None)
 app.execute("PRAGMA journal_mode = WAL")
 app.execute("CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY)")
@@ -32,14 +33,6 @@ def wait_for(ready):
         assert time.time() < end, rep.status()
         time.sleep(0.02)
 """
-
-
-def workers() -> dict[int, str]:
-    """The running ones that were started from this library."""
-    listing = subprocess.run(["ps", "-A", "-ww", "-o", "pid=,stat=,args="], capture_output=True, text=True, check=True).stdout
-    rows = (line.split(None, 2) for line in listing.splitlines())
-    ours = "litebucket-worker " + str(Path(litebucket.library_path()).absolute())
-    return {int(r[0]): r[2] for r in rows if len(r) == 3 and r[2].endswith(ours) and "Z" not in r[1]}
 
 
 class TestWorker(unittest.TestCase):
@@ -60,18 +53,22 @@ class TestWorker(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="lb-worker-"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.db, self.prefix = self.tmp / "app.sqlite3", f"py-worker/{uuid.uuid4()}"
-        self.before = set(workers())
+        self.worker = self.tmp / "this-test"  # tells its workers from those of other tests
+        self.worker.symlink_to(Path(litebucket.library_path()).absolute().with_name("litebucket-worker"))
 
     def app(self, code: str, **options: Any) -> subprocess.Popen[str]:
         args = [sys.executable, "-c", HEAD + textwrap.dedent(code), str(PKG_ROOT), str(self.db), self.prefix]
-        return subprocess.Popen(args, stdout=subprocess.PIPE, text=True, **options)
+        env = os.environ | {"LITEBUCKET_WORKER_PATH": str(self.worker)}
+        return subprocess.Popen(args, stdout=subprocess.PIPE, text=True, env=env, **options)
 
-    def new_workers(self) -> dict[int, str]:
-        return {pid: args for pid, args in workers().items() if pid not in self.before}
+    def workers(self) -> dict[int, str]:
+        listing = subprocess.run(["ps", "-A", "-ww", "-o", "pid=,stat=,args="], capture_output=True, text=True, check=True).stdout
+        rows = (line.split(None, 2) for line in listing.splitlines())
+        return {int(r[0]): r[2] for r in rows if len(r) == 3 and r[2].startswith(str(self.worker)) and "Z" not in r[1]}
 
     def assert_no_worker_is_left(self, seconds: float = 20) -> None:
         end = time.time() + seconds
-        while left := self.new_workers():
+        while left := self.workers():
             self.assertLess(time.time(), end, f"still running: {left}")
             time.sleep(0.05)
 
@@ -99,7 +96,7 @@ class TestWorker(unittest.TestCase):
         """)
         assert app.stdout is not None
         self.assertEqual(app.stdout.readline(), "ready\n")
-        [args] = self.new_workers().values()
+        [args] = self.workers().values()
         self.assertNotIn("top-secret-value", args)
         self.assertEqual(app.wait(), -signal.SIGKILL)
         app.stdout.close()
@@ -207,9 +204,9 @@ class TestWorker(unittest.TestCase):
             self.assertEqual(app.stdout.readline(), "writing\n")
             for _ in range(3):
                 time.sleep(0.3)
-                [pid] = self.new_workers()
+                [pid] = self.workers()
                 os.kill(pid, signal.SIGKILL)
-                self.wait_until(lambda: self.new_workers().keys() - {pid}, "nobody started it again")
+                self.wait_until(lambda: self.workers().keys() - {pid}, "nobody started it again")
             app.stdin.write("stop writing\n")
             app.stdin.flush()
             written = int(app.stdout.readline())
@@ -237,7 +234,7 @@ class TestWorker(unittest.TestCase):
             """, stdin=subprocess.PIPE)
             assert app.stdout is not None and app.stdin is not None
             app.stdout.readline()
-            [pid] = self.new_workers()
+            [pid] = self.workers()
             os.kill(pid, signal.SIGKILL)
             app.stdin.write("go\n")
             app.stdin.flush()
@@ -245,14 +242,10 @@ class TestWorker(unittest.TestCase):
             local, cloud = self.rows()
             self.assertEqual((len(local), local), (n, cloud))
             self.assertEqual(app.stdout.readline(), "still here\n")
-            self.assertEqual(self.new_workers(), {}, "started again after the app has stopped it")
+            self.assertEqual(self.workers(), {}, "started again after the app has stopped it")
             app.communicate("end\n")
 
     def test_a_worker_that_cannot_be_started_again_is_an_error_on_stderr(self) -> None:
-        folder = self.tmp / "worker"
-        folder.mkdir()
-        worker = folder / "litebucket-worker"
-        shutil.copy(Path(litebucket.library_path()).with_name("litebucket-worker"), worker)
         log = self.tmp / "stderr"
         with log.open("w") as stderr:
             app = self.app("""
@@ -263,11 +256,11 @@ class TestWorker(unittest.TestCase):
                 print(s["running"], s["last_error"], flush=True)
                 sys.stdin.readline()
                 wait_for(lambda s: s["running"])
-            """, stderr=stderr, stdin=subprocess.PIPE, env=os.environ | {"LITEBUCKET_WORKER_PATH": str(worker)})
+            """, stderr=stderr, stdin=subprocess.PIPE)
             assert app.stdout is not None and app.stdin is not None
             app.stdout.readline()
-            worker.rename(folder / "away")
-            [pid] = self.new_workers()
+            self.worker.rename(self.tmp / "away")
+            [pid] = self.workers()
             os.kill(pid, signal.SIGKILL)
             time.sleep(4)
             # After 0.5, 1.5 and 3.5 seconds, not in a tight loop.
@@ -275,9 +268,56 @@ class TestWorker(unittest.TestCase):
             app.stdin.write("status\n")
             app.stdin.flush()
             self.assertEqual(app.stdout.readline(), "False litebucket-worker died and is being started again\n")
-            (folder / "away").rename(worker)
+            (self.tmp / "away").rename(self.worker)
             app.communicate("go\n", timeout=30)
         self.assertEqual(app.returncode, 0, log.read_text())
+
+    def test_a_worker_that_hangs_blocks_no_status(self) -> None:
+        app = self.app("""
+            import threading
+            wait_for(lambda s: s["total_syncs"] >= 1)
+            before = rep.status()
+            print("ready", flush=True)
+            sys.stdin.readline()
+            other_db = db + "-other"
+            sqlite3.connect(other_db).execute("PRAGMA journal_mode = WAL").connection.close()
+            other = litebucket.start_replicator({"dbs": [{"path": other_db, "prefix": prefix + "-other"}], "interval_ms": 50})
+            def timed(call):
+                start = time.time()
+                return call(), time.time() - start
+            first = []
+            asking = threading.Thread(target=lambda: first.append(timed(rep.status)))
+            asking.start()
+            time.sleep(0.5)
+            for call in (other.status, other.stop):
+                s, took = timed(call)
+                assert s["total_errors"] == 0 and took < 5, (s, took)
+            assert asking.is_alive(), "the worker is frozen, but it answered"
+            asking.join(20)
+            assert first, "status waits for a worker that hangs"
+            [(s, took)] = first
+            assert 9 < took < 15 and s["last_error"] == "litebucket-worker does not answer", (s, took)
+            assert s["total_syncs"] >= before["total_syncs"] and s["running"], (before, s)
+            s, took = timed(rep.status)
+            assert took < 5 and s["last_error"] == "litebucket-worker does not answer", (s, took)
+            app.execute("INSERT INTO t DEFAULT VALUES")
+            print("asked", flush=True)
+            s = rep.stop()  # The worker goes on, and first answers the status from before.
+            print(s["finished"], s["running"], s["last_error"], flush=True)
+        """, stdin=subprocess.PIPE)
+        assert app.stdout is not None and app.stdin is not None
+        app.stdout.readline()
+        [pid] = self.workers()
+        os.kill(pid, signal.SIGSTOP)
+        self.addCleanup(subprocess.run, ["kill", "-CONT", str(pid)], stderr=subprocess.DEVNULL)
+        app.stdin.write("go\n")
+        app.stdin.flush()
+        line = app.stdout.readline()
+        time.sleep(0.5)
+        os.kill(pid, signal.SIGCONT)
+        self.assertEqual((line, app.communicate(timeout=30)[0]), ("asked\n", "True False None\n"))
+        local, cloud = self.rows()
+        self.assertEqual((local, cloud), ([(1,)], [(1,)]))
 
     def test_a_child_forked_while_a_status_waits_does_not_wait(self) -> None:
         app = self.app("""
@@ -309,8 +349,9 @@ class TestWorker(unittest.TestCase):
         """, stdin=subprocess.PIPE)
         assert app.stdout is not None and app.stdin is not None
         app.stdout.readline()
-        [pid] = self.new_workers()
+        [pid] = self.workers()
         os.kill(pid, signal.SIGSTOP)
+        self.addCleanup(subprocess.run, ["kill", "-CONT", str(pid)], stderr=subprocess.DEVNULL)
         app.stdin.write("go\n")
         app.stdin.flush()
         line = app.stdout.readline()
