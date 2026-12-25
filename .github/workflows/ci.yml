@@ -31,6 +31,7 @@ jobs:
         run: >-
           cargo test -p litebucket-vfs
           --test branch_during_compaction
+          --test branch_markers
           --test catch_up_unflushed
           --test clone_ttl
           --test default_vfs_local_ops
