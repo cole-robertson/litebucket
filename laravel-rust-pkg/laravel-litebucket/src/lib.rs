@@ -5724,6 +5724,38 @@ mod tests {
         assert!(error.contains("durable flush failed"), "{error}");
     }
 
+    /// A commit that nobody flushed is lost. The next durable request is somebody else's, and its own
+    /// commit arrives. An error would make it write twice.
+    #[tokio::test]
+    async fn an_older_loss_does_not_fail_a_safe_request() {
+        use std::sync::atomic::Ordering::SeqCst;
+        const PREFIX: &str = "laravel/older-loss";
+        let store = Arc::new(TakenOverStore::default());
+        let mut opts = litebucket_vfs::S3VfsOptions::new(PREFIX);
+        opts.sync_mode = litebucket_vfs::SyncMode::Batched;
+        opts.flush_interval_ms = 10;
+        opts.write_lease = true;
+        let db = litebucket_vfs::S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
+        db.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY);").unwrap();
+        db.flush().unwrap();
+        let conn = db.open_pooled_conn().unwrap();
+        conn.execute_batch("PRAGMA busy_timeout = 5000;").unwrap();
+
+        store.0.store(true, SeqCst);
+        conn.execute_batch("INSERT INTO t VALUES (1);").unwrap();
+        while litebucket_vfs::lost_commits_for_prefix(PREFIX) == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        store.0.store(false, SeqCst);
+        with_durable_commit(PREFIX, || async move {
+            // The database pool has threads of its own. The flush never runs on one of them.
+            let commit = std::thread::spawn(move || conn.execute_batch("INSERT INTO t VALUES (2);"));
+            commit.join().unwrap().map_err(|e| laravel::Error::msg(e.to_string()))
+        })
+        .await
+        .expect("row 2 is safe");
+    }
+
     #[test]
     fn audit_high2_cold_standby_is_o1_and_bounded_polls() {
         use std::sync::atomic::{AtomicUsize, Ordering};
