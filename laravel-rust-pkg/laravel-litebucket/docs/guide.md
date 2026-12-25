@@ -69,14 +69,14 @@ LiteBucket uses one unified RAM-first model (`ram_cache_mb`, `disk_cache_mb`, `w
 - **Whole-DB cumulative XOR rolling `db_checksum`:** every snapshot chunk and `manifest.json` carries a SplitMix64-mixed cumulative XOR page checksum verified end-to-end on `pull`, `litebucket verify`, and `sqlite:verify`.
 - **Two-phase priority warmup + instant `push` hotlists + O(delta) multi-GB opens:** `litebucket push` populates B-tree interior `hot_page_ranges` immediately, full-DB warmups fetch `hot_page_ranges` first into S3-FIFO `Main` before bulk streaming (zero duplicate Range GETs), and 10+ GB DBs with uncompacted delta LTX frames open in O(delta) time.
 - **Cold-open & cold-page-fault singleflight deduplication:** concurrent requests faulting on the same uncached page coalesce onto a single S3/R2 Range GET (`litebucket_singleflight_coalesced_total`).
-- **4-stream bidirectional readahead + pipelined HTTP/2 lookahead:** coalesces both forward scans and `ORDER BY ... DESC` backward scans across up to 4 concurrent cursors (`JOIN`s), with async HTTP/2 lookahead for confirmed active scans (`205.6 ms` 4 MB cold full scan at 40 ms WAN RTT).
+- **4-stream bidirectional readahead + pipelined lookahead:** coalesces both forward scans and `ORDER BY ... DESC` backward scans across up to 4 concurrent cursors (`JOIN`s), with async lookahead for confirmed active scans (`205.6 ms` 4 MB cold full scan at 40 ms WAN RTT).
 - **LZ4-compressed 1-RTT inline manifests (`<= 256 KB` logical):** small compacted databases (plaintext or AES-256-GCM encrypted) boot straight from `manifest.json` in 1 RTT (`42.0 ms` at 40 ms WAN RTT) with zero Range GETs.
 - **Conditional `If-None-Match` (`304 Not Modified`) polling:** unchanged manifest/lease polls return 0 bytes.
 
 | Workload tier | Recommended config | Cold-pod behavior |
 |---|---|---|
 | **Multi-tenant SaaS** (100s–50,000+ tenant DBs, TB total in R2) | Cloud VFS defaults (`ram_cache_mb=64`, `disk_cache_mb=0`, `warmup=auto`) | 1-RTT LZ4 inline boot for `<=256 KB` DBs (~70–90 ms WAN), bounded shared L1 across tenants, zero cross-tenant warmup thrashing, 0 `/tmp` bloat. |
-| **Single / few DBs ≤ 500 MB** (e.g. `flex-1gb` pod) | Cloud VFS `ram_cache_mb` ≥ DB size (`128–512`), `disk_cache_mb=0`, `warmup=auto` | Parallel HTTP/2 full-DB stream straight into L1 RAM (<1 s cold start, >99% L1 hit rate). |
+| **Single / few DBs ≤ 500 MB** (e.g. `flex-1gb` pod) | Cloud VFS `ram_cache_mb` ≥ DB size (`128–512`), `disk_cache_mb=0`, `warmup=auto` | Parallel full-DB stream straight into L1 RAM (<1 s cold start, >99% L1 hit rate). |
 | **Large DBs (1 GB – 50 GB+ indexed OLTP)** on ephemeral pods | Cloud VFS `ram_cache_mb=256–1024`, `disk_cache_mb=0`, `warmup=auto` | 16 MB dense chunks (`<550 KB` PageIndex RAM even at 100 GB); `hot_page_ranges` warms active working set + B-tree into free L1; cold leaf miss = 1 × 4 KB Range GET (~20–40 ms). Avoid cold multi-GB full scans or `VACUUM` on diskless pods. |
 | **10 GB – 100 GB+ monolithic DBs (scans, `VACUUM`) or heavy multi-writer OLTP** | **VPS / Kamal NVMe (`litebucket replicate /data -- ./app`)** or **Postgres** | Native local NVMe speed + 1 s O(delta) WAL replication + O(dirty-chunk) compaction + 7d PITR; choose Postgres when concurrent multi-node write throughput exceeds single-primary SQLite. |
 
@@ -167,6 +167,7 @@ For standard AWS S3, only **3 variables** are required (`LITEBUCKET_BUCKET`, `AW
 | Region | `LITEBUCKET_REGION`, `S3_REGION`, `LITESTREAM_REGION`, `LITESTREAM_REPLICA_REGION`, `FILESYSTEM_REGION`, `AWS_REGION`, `AWS_DEFAULT_REGION`, `LARAVEL_CLOUD_DISK_CONFIG` | `auto` for R2 / Laravel Cloud, else `us-east-1` |
 | Cloud disk selector | `LITEBUCKET_DISK`, `LITEBUCKET_CLOUD_DISK` | optional (`is_default: true` → `FILESYSTEM_DISK` → `"s3"` → first entry) |
 | Path style | `LITEBUCKET_FORCE_PATH_STYLE`, `S3_FORCE_PATH_STYLE`, `FILESYSTEM_USE_PATH_STYLE_ENDPOINT`, `AWS_USE_PATH_STYLE_ENDPOINT` | on, except for non-dotted `*.amazonaws.com` |
+| HTTP/2 | `S3_HTTP2=1` | off: HTTP/1.1, with one connection per request under way |
 
 ---
 

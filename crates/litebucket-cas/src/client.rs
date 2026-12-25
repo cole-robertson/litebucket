@@ -13,7 +13,7 @@ use crate::credentials::{
     CredentialProvider, DYNAMIC_IAM_ACCESS_KEY_SENTINEL, DynamicCredentialSource,
     detect_dynamic_source_from_lookup, is_expired_token_error,
 };
-use crate::http::Http;
+use crate::http::{Http, choose_protocol};
 use crate::sigv4::{sign_request, uri_encode};
 
 #[derive(Clone)]
@@ -1175,17 +1175,14 @@ impl S3Client {
         creds: CredentialProvider,
     ) -> Result<Self, S3Error> {
         config.validate()?;
-        let http = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .pool_max_idle_per_host(64)
             .pool_idle_timeout(Duration::from_secs(20))
             .tcp_nodelay(true)
-            .http2_adaptive_window(true)
-            .http2_keep_alive_interval(Some(Duration::from_secs(15)))
-            .http2_keep_alive_while_idle(true)
             .connect_timeout(Duration::from_millis(config.connect_timeout_ms))
-            .timeout(Duration::from_millis(config.request_timeout_ms))
-            .build()?;
+            .timeout(Duration::from_millis(config.request_timeout_ms));
+        let http = choose_protocol(builder).build()?;
         Ok(Self {
             config,
             http,
