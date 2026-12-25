@@ -3,6 +3,7 @@ pub mod crypto;
 pub mod dirty_buf;
 pub mod disk_cache;
 pub mod group_commit;
+mod io_pool;
 pub mod litestream;
 pub mod local_branch;
 pub mod logical;

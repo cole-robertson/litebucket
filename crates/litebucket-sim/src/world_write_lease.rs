@@ -57,6 +57,13 @@ fn expire_write_lock_in_s3(s3: &Arc<SimulatedS3>) {
         }
 }
 
+/// The node that holds the write lease, unless it is frozen or was fenced.
+fn healthy_holder(nodes: &[Option<S3SqliteDb>], frozen: &[bool]) -> Option<usize> {
+    (0..nodes.len()).find(|&j| {
+        !frozen[j] && nodes[j].as_ref().is_some_and(|d| d.holds_write_lease() && !d.was_fenced())
+    })
+}
+
 /// Execute a single transfer on `nodes[actor]`, deterministically driving cooperative
 /// `yield_to` handoffs on any other live (non-frozen) node that holds the write lease!
 #[allow(clippy::too_many_arguments)]
@@ -70,7 +77,7 @@ fn try_transfer_with_handoff(
     tx_id: i64,
     use_pooled_conn: bool,
 ) -> Result<bool, String> {
-    for _attempt in 0..8 {
+    for attempt in 0..8 {
         let res = {
             let db = nodes[actor].as_ref().ok_or_else(|| "node dead".to_string())?;
             let pooled = if use_pooled_conn {
@@ -117,7 +124,12 @@ fn try_transfer_with_handoff(
                     for (j, peer) in nodes.iter().enumerate() {
                         if j != actor && !frozen[j]
                             && let Some(p) = peer {
-                                let _ = p.poll_write_lease_once();
+                                // A renewal must notice the yield request as well as a poll.
+                                if attempt % 2 == 0 {
+                                    p.renew_write_lease_for_sim();
+                                } else {
+                                    let _ = p.poll_write_lease_once();
+                                }
                             }
                     }
                     continue;
@@ -266,6 +278,7 @@ pub fn run_write_lease_world(
     let mut sigstop_fences = 0u64;
     let mut sigkills = 0u64;
     let mut vacuums = 0u64;
+    let mut late_renewals = 0u64;
 
     for step in 0..steps {
         let roll = rng.gen_range(100);
@@ -372,8 +385,46 @@ pub fn run_write_lease_world(
                     trace.record(format!("step={step} xfer_err c{actor}"));
                 }
             }
+        } else if roll < 49 {
+            // 2. The lease ended in S3 because its renewals were late, a peer took it over, and
+            // only then the renewal arrives. It must not bring the old lease back.
+            let holder = healthy_holder(&nodes, &frozen);
+            if let Some(actor) = holder
+                && let thief = (actor + 1) % 3
+                && !frozen[thief]
+                && nodes[thief].is_some()
+            {
+                s3.set_faults(clean_faults);
+                expire_write_lock_in_s3(&s3);
+                // From here on the holder's unsaved commits are not guaranteed any more.
+                staged_per_node[actor].clear();
+                let tx_id = next_tx_id;
+                next_tx_id += 1;
+                if let Ok(true) = try_transfer_with_handoff(
+                    &mut nodes, &frozen, thief, 3, 4, 1, tx_id, false,
+                ) {
+                    commits_ok += 1;
+                    staged_per_node[thief].insert(tx_id);
+                    if let (Some(old), Some(new)) = (&nodes[actor], &nodes[thief]) {
+                        old.renew_write_lease_for_sim();
+                        if old.holds_write_lease() && new.holds_write_lease() {
+                            violations.push(format!("step {step}: TWO_LEASE_HOLDERS c{actor} c{thief}"));
+                        }
+                        let _ = old.flush();
+                        if new.flush().is_ok() {
+                            durable_ids.extend(std::mem::take(&mut staged_per_node[thief]));
+                        }
+                    }
+                }
+                s3.set_faults(faults);
+                late_renewals += 1;
+                trace.record(format!("step={step} late_renewal c{actor}"));
+                if !violations.is_empty() {
+                    break;
+                }
+            }
         } else if roll < 58 {
-            // 2. Explicit ROLLBACK + SAVEPOINT rollback: must never leak rows or alter balances!
+            // 2b. Explicit ROLLBACK + SAVEPOINT rollback: must never leak rows or alter balances!
             let ghost_id = -(step as i64 + 1000);
             if let Some(ref db) = nodes[actor] {
                 let _ = db.conn().execute_batch(&format!(
@@ -602,6 +653,7 @@ pub fn run_write_lease_world(
             "mode": format!("{mode:?}"),
             "commits_ok": commits_ok,
             "handoffs": handoffs,
+            "late_renewals": late_renewals,
             "sigstop_fences": sigstop_fences,
             "sigkills": sigkills,
             "vacuums": vacuums,

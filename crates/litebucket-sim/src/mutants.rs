@@ -9,6 +9,7 @@ use crate::world_pooled_chaos::run_pooled_chaos_world;
 use crate::world_vfs::run_vfs_world;
 use crate::world_virtual_branch::run_virtual_branch_world;
 use crate::world_wal_replicator::run_wal_replicator_world;
+use crate::world_write_lease::run_write_lease_world;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MutantResult {
@@ -318,6 +319,22 @@ pub fn run_mutation_suite(seed_start: u64, seed_count: usize) -> Vec<MutantResul
                 ..Default::default()
             };
             run_wal_replicator_world(seed, 35, base_faults, m, false)
+        },
+    ));
+
+    // 20. Renew the write lease without `If-Match` -> a late renewal overwrites the peer that took
+    //     over in the meantime, and two nodes hold the lease!
+    results.push(eval_mutant(
+        "lease_renewal_ignores_etag",
+        "write_lease",
+        seed_start,
+        seed_count,
+        |seed| {
+            let m = VfsMutantHooks {
+                lease_renewal_ignores_etag: true,
+                ..Default::default()
+            };
+            run_write_lease_world(seed, 120, base_faults, m, false)
         },
     ));
 

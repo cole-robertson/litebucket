@@ -20,6 +20,7 @@ use crate::cache::{DbPageCache, SharedRamCache};
 use crate::crypto::{AES_GCM_OVERHEAD, EncryptionKey, WrappedDek};
 use crate::dirty_buf::{DEFAULT_DIRTY_SPILL_PAGES, DirtyPageBuffer};
 use crate::disk_cache::DiskPageCache;
+use crate::io_pool::{Background, IoPool, Urgency};
 use crate::ltx::{
     BOOT_PACK_MAX_PAGES, DecodedLtxFrame, LTX_FLAG_INCREMENTAL, LTX_FLAG_SNAPSHOT, LTX_HEADER_SIZE,
     LtxError, LtxHeader, decode_boot_pack, decode_chunk_commit_payload, decode_index,
@@ -1067,6 +1068,7 @@ pub struct VfsMutantHooks {
     pub skip_batched_should_flush_rollback_suppression: bool,
     pub skip_rekey_hotlist_clamp: bool,
     pub disable_branch_pin_protection: bool,
+    pub lease_renewal_ignores_etag: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1511,6 +1513,11 @@ struct DbInner {
     flush_gate: Arc<FlushGate>,
     bg_flush_queued: Arc<AtomicBool>,
     lease_poll_in_flight: Arc<AtomicBool>,
+    /// A renewal is queued or running. Separate from `lease_poll_in_flight`, so
+    /// that a poll waiting for its turn cannot hold a renewal back.
+    lease_renew_in_flight: Arc<AtomicBool>,
+    /// A worker is polling, renewing or handing over the lease: one at a time.
+    lease_op_running: Arc<AtomicBool>,
     refresh_in_flight: Arc<AtomicBool>,
     self_weak: Weak<Mutex<DbInner>>,
     mutant_hooks: VfsMutantHooks,
@@ -1546,6 +1553,8 @@ struct DbInner {
     staged_commit_pages: Option<u32>,
     staged_commits: u64,
     staged_since: Option<Instant>,
+    /// `staged_since` of the commits in `flushing_pages`.
+    flushing_since: Option<Instant>,
     max_unflushed_pages: usize,
     /// Pages currently being uploaded to S3 in a non-blocking `flush_staged_unlocked` call.
     flushing_pages: BTreeMap<u32, Vec<u8>>,
@@ -1605,6 +1614,7 @@ struct DbInner {
     last_write_at: Option<Instant>,
     last_activity_at: Instant,
     last_lease_poll: Option<Instant>,
+    last_lease_renew: Option<Instant>,
     /// Simulation/test hook: pauses background threads (`s3ltx-flusher`, `s3ltx-lease`) to
     /// model an OS `SIGSTOP` freeze cleanly inside multi-node in-process tests.
     paused_bg: Arc<AtomicBool>,
@@ -8393,7 +8403,8 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         let should_flush = schema_changed
             || new_commit_pages < g.commit_pages
             || is_draining()
-            || (g.flush_max_pages > 0 && projected_staged >= g.flush_max_pages);
+            || (g.flush_max_pages > 0 && projected_staged >= g.flush_max_pages)
+            || g.commit_could_outlive_lease();
         // If this commit will flush synchronously (`should_flush`) and prior batched commits are
         // still staged/in-flight/ambiguous, drain prior commits FIRST so rolling back this
         // transaction on a transient S3 503 can NEVER drop already-committed prior transactions!
@@ -8447,6 +8458,9 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         } else {
             None
         };
+        if !g.has_staged() {
+            g.staged_since = None; // left over from commits that were discarded or handed over
+        }
         for (pgno, bytes) in dirty {
             g.staged_pages.insert(pgno, bytes);
         }
@@ -9062,6 +9076,7 @@ fn flush_staged_unlocked_impl(
         let lease_margin = Duration::from_millis(((g.write_lease_ttl_ms as u64) / 2).max(1_500));
         g.flushing_pages = std::mem::take(&mut g.staged_pages);
         g.flushing_commit_pages = g.staged_commit_pages.take();
+        g.flushing_since = g.staged_since.take();
         g.staged_commits = 0;
         g.sync_fast_read();
         (
@@ -9139,6 +9154,7 @@ fn flush_staged_unlocked_impl(
             g.flushes += 1;
             g.fenced = false;
             g.pending_ambiguous_flush = None;
+            g.flushing_since = None;
             if g.staged_pages.is_empty() && g.flushing_pages.is_empty() {
                 g.staged_since = None;
             }
@@ -9163,6 +9179,7 @@ fn flush_staged_unlocked_impl(
                 g.staged_commit_pages = None;
                 g.staged_commits = 0;
                 g.staged_since = None;
+                g.flushing_since = None;
             } else {
                 // Mutant #9: simulate forgetting to clear staged pages on 412 fence.
                 let prev_flushing = std::mem::take(&mut g.flushing_pages);
@@ -9190,6 +9207,8 @@ fn flush_staged_unlocked_impl(
             for (pgno, bytes) in prev_flushing {
                 g.staged_pages.entry(pgno).or_insert(bytes);
             }
+            // Those commits are waiting again, since the time they were made.
+            g.staged_since = g.flushing_since.take().or(g.staged_since);
             if g.staged_commit_pages.is_none() {
                 g.staged_commit_pages = g.flushing_commit_pages.take();
             } else {
@@ -9758,12 +9777,14 @@ fn try_claim_or_request_yield(
 /// thread and deterministic simulation (`litebucket-sim`). Returns `true` if the lease was
 /// handed off to another waiting container.
 fn poll_write_lease_unlocked(arc: &Arc<Mutex<DbInner>>) -> bool {
-    let (held, prev_held_until, prev_etag, s3, lock_key, node_id, advertise_addr, ttl_ms) = {
+    let (held, needs_renewal, prev_held_until, prev_etag, epoch, s3, lock_key, node_id, advertise_addr, ttl_ms) = {
         let g = arc.lock();
         (
             g.lease_held_until.is_some(),
+            g.lease_renewal_due(),
             g.lease_held_until,
             g.lease_etag.clone(),
+            g.lease_epoch,
             Arc::clone(&g.s3),
             g.write_lock_key(),
             g.node_id.clone(),
@@ -9775,10 +9796,21 @@ fn poll_write_lease_unlocked(arc: &Arc<Mutex<DbInner>>) -> bool {
         return false;
     }
 
-    // Fast path: when our lease still has > half of its TTL left and we know the last ETag,
-    // send `If-None-Match: <etag>` so an unchanged lease returns HTTP `304 Not Modified` (0 bytes!).
-    let needs_renewal = prev_held_until
-        .is_none_or(|until| until.saturating_duration_since(Instant::now()) <= Duration::from_millis((ttl_ms.max(1_000) / 2) as u64));
+    // Renew with one `PUT If-Match` on the ETag we wrote last. If it succeeds, the object was still
+    // exactly our last write: ours, and nobody asked for it. A 412 means that somebody changed it
+    // (a yield request, a takeover, an ops fence, or a renewal of ours whose answer got lost), and
+    // the ordinary read below finds out which.
+    if needs_renewal
+        && let Some(etag) = prev_etag.as_deref().filter(|e| !e.is_empty())
+    {
+        match renew_write_lease(arc, &s3, &lock_key, &node_id, epoch, advertise_addr.clone(), ttl_ms, etag) {
+            Ok(()) => return false,
+            Err(S3Error::PreconditionFailed(_) | S3Error::NotFound(_)) => {}
+            Err(_) => return false,
+        }
+    }
+    // Otherwise only look: `If-None-Match: <etag>` returns HTTP `304 Not Modified` (0 bytes!) while
+    // the lease is unchanged.
     let obj = if !needs_renewal
         && let Some(ref etag) = prev_etag
     {
@@ -9820,13 +9852,16 @@ fn poll_write_lease_unlocked(arc: &Arc<Mutex<DbInner>>) -> bool {
     let Ok(rec) = serde_json::from_slice::<WriteLockRecord>(&obj.body) else {
         return false;
     };
-    if rec.owner != node_id {
+    // Ours, but not the lease we claimed: it ended while our renewals were late, a peer had it, and
+    // handed it back. The peer may have committed, so it has to be claimed (and caught up) again.
+    let handed_back = rec.owner == node_id && rec.epoch != epoch;
+    if rec.owner != node_id || handed_back {
         let is_ops_fence = rec.owner == "__ops_fence__" || rec.owner.is_empty();
         {
             let mut g = arc.lock();
             g.lease_held_until = None;
             g.lease_etag = None;
-            if is_ops_fence {
+            if is_ops_fence || handed_back {
                 g.known_owner_id = None;
                 g.known_owner_addr = None;
             } else {
@@ -9972,32 +10007,56 @@ fn poll_write_lease_unlocked(arc: &Arc<Mutex<DbInner>>) -> bool {
             return ok;
         }
 
-    // Renew lease if less than half of TTL remains.
-    let now = Utc::now().timestamp_millis();
-    if rec.expires_at_ms - now <= ttl_ms / 2 {
-        let req_started = Instant::now();
-        let renewed = WriteLockRecord {
-            owner: node_id.clone(),
-            epoch: rec.epoch,
-            expires_at_ms: now + ttl_ms,
-            yield_to: None,
-            owner_addr: advertise_addr,
-        };
-        if let Ok(new_etag) = s3.put_if_match(
-            &lock_key,
-            serde_json::to_vec(&renewed).unwrap(),
-            &obj.etag,
-        ) {
-            let mut g = arc.lock();
-            if !g.yielding && g.lease_held_until.is_some() {
-                let safety_ms = ((ttl_ms * 3) / 4).min(ttl_ms - 800).max(400) as u64;
-                let candidate = req_started + Duration::from_millis(safety_ms);
-                g.lease_held_until = (candidate > Instant::now()).then_some(candidate);
-                g.lease_etag = Some(new_etag);
-            }
-        }
+    // Still ours and nobody is waiting for it, but not the object we wrote last.
+    if needs_renewal || rec.expires_at_ms - Utc::now().timestamp_millis() <= ttl_ms / 2 {
+        let _ = renew_write_lease(
+            arc, &s3, &lock_key, &node_id, rec.epoch, advertise_addr, ttl_ms, &obj.etag,
+        );
     }
     false
+}
+
+/// How long after sending a claim or renewal this process trusts its lease. A peer waits for the
+/// full TTL, so the rest is the time a commit made at the last moment has to reach S3.
+fn lease_trusted_for(ttl_ms: i64) -> Duration {
+    Duration::from_millis(((ttl_ms * 3) / 4).min(ttl_ms - 800).max(400) as u64)
+}
+
+/// `PUT If-Match` our lease record with a new expiry, and trust the lease again from the moment the
+/// request was sent, unless the local lease was given up or replaced in the meantime.
+#[allow(clippy::too_many_arguments)]
+fn renew_write_lease(
+    arc: &Arc<Mutex<DbInner>>,
+    s3: &Arc<dyn BlockingObjectStore>,
+    lock_key: &str,
+    node_id: &str,
+    epoch: u64,
+    advertise_addr: Option<String>,
+    ttl_ms: i64,
+    etag: &str,
+) -> Result<(), S3Error> {
+    let prev_etag = arc.lock().lease_etag.clone();
+    let sent_at = Instant::now();
+    let renewed = WriteLockRecord {
+        owner: node_id.to_string(),
+        epoch,
+        expires_at_ms: Utc::now().timestamp_millis() + ttl_ms,
+        yield_to: None,
+        owner_addr: advertise_addr,
+    };
+    let body = serde_json::to_vec(&renewed).unwrap();
+    let new_etag = if arc.lock().mutant_hooks.lease_renewal_ignores_etag {
+        s3.put_object(lock_key, body)?
+    } else {
+        s3.put_if_match(lock_key, body, etag)?
+    };
+    let mut g = arc.lock();
+    if !g.yielding && g.lease_held_until.is_some() && g.lease_etag == prev_etag {
+        let candidate = sent_at + lease_trusted_for(ttl_ms);
+        g.lease_held_until = (candidate > Instant::now()).then_some(candidate);
+        g.lease_etag = Some(new_etag);
+    }
+    Ok(())
 }
 
 /// Immediately release `{prefix}/write_lock.json` if owned by this process (called on graceful
@@ -10202,8 +10261,7 @@ fn ensure_write_lease_unlocked(
                     Err(_) => false,
                 };
                 let mut g = inner.lock();
-                let safety_ms = ((ttl_ms * 3) / 4).min(ttl_ms - 800).max(400) as u64;
-                let candidate = req_started + Duration::from_millis(safety_ms);
+                let candidate = req_started + lease_trusted_for(ttl_ms);
                 if g.yielding || candidate <= Instant::now() {
                     if !held_reserved_before {
                         release_tentative_writer(&mut g);
@@ -10294,8 +10352,7 @@ fn ensure_write_lease_unlocked(
                 g.pending_ambiguous_flush = None;
                 g.sync_fast_read();
             }
-            let safety_ms = ((ttl_ms * 3) / 4).min(ttl_ms - 800).max(400) as u64;
-            let candidate = req_started + Duration::from_millis(safety_ms);
+            let candidate = req_started + lease_trusted_for(ttl_ms);
             if candidate <= Instant::now() {
                 // Claim + catch-up took longer than our lease safety margin; force a clean retry!
                 release_tentative_writer(&mut g);
@@ -10349,8 +10406,63 @@ fn ensure_write_lease_unlocked(
     }
 }
 
-const GLOBAL_FLUSH_WORKERS: usize = 4;
-const GLOBAL_BG_WORKERS: usize = 4;
+impl DbInner {
+    /// Whether renewing the lease in time matters: something is not saved yet, or the database was
+    /// written lately and probably will be again. A quiet database loses nothing when its lease
+    /// lapses. Its next write claims a new one.
+    fn write_lease_in_use(&self) -> bool {
+        self.has_staged()
+            || !self.flushing_pages.is_empty()
+            || self.last_write_at.is_some_and(|t| t.elapsed() < LEASE_IN_USE_AFTER_WRITE)
+    }
+
+    /// Time left until the lease should be renewed, zero once it should be. That is 750 ms before
+    /// we stop trusting it at the default TTL, or 500 ms for a quiet database, whose renewals are
+    /// the whole cost of keeping it open.
+    fn lease_renewal_in(&self) -> Duration {
+        let trusted = lease_trusted_for(self.write_lease_ttl_ms);
+        let lead = if self.write_lease_in_use() { trusted / 4 } else { trusted / 6 };
+        self.lease_held_until.map_or(Duration::ZERO, |until| {
+            until.saturating_duration_since(Instant::now()).saturating_sub(lead)
+        })
+    }
+
+    fn lease_renewal_due(&self) -> bool {
+        self.lease_renewal_in().is_zero()
+    }
+
+    /// Whether a `Batched` commit acknowledged now might still be in RAM when a peer may take the
+    /// lease over, because uploads are late. Such a commit uploads itself before it is
+    /// acknowledged, which also slows the writers down to what S3 takes.
+    ///
+    /// The commit is made under a lease this process still trusts, so a peer cannot have it for at
+    /// least `TTL - lease_trusted_for(TTL)` (1 s by default), even if no renewal ever gets
+    /// through. Half of that may be spent waiting in the queue.
+    fn commit_could_outlive_lease(&self) -> bool {
+        if !self.write_lease_enabled || self.flush_interval_ms == 0 {
+            return false;
+        }
+        let oldest = if self.flushing_pages.is_empty() {
+            self.staged_since.filter(|_| self.has_staged())
+        } else {
+            self.flushing_since
+        };
+        let ttl = Duration::from_millis(self.write_lease_ttl_ms as u64);
+        let spare = ttl.saturating_sub(lease_trusted_for(self.write_lease_ttl_ms));
+        self.lease_held_until.is_none_or(|until| until <= Instant::now())
+            || oldest.is_some_and(|t| t.elapsed() >= ttl / 2)
+            || flush_pool().is_behind(spare / 2)
+    }
+}
+
+/// Threads that always run in each of the two pools below, and the most there can be under load.
+const POOL_CORE_THREADS: usize = 4;
+const POOL_MAX_THREADS: usize = 64;
+const POOL_LINGER: Duration = Duration::from_secs(10);
+/// How long after a write renewing the lease may still start extra threads. Holding a lease costs a
+/// `PUT` every 2.5 s, so without a limit a process with thousands of quiet databases would pay for
+/// all of them. Theirs are renewed as far as two of the background threads get.
+const LEASE_IN_USE_AFTER_WRITE: Duration = Duration::from_secs(30);
 
 fn standby_idle_timeout() -> Option<Duration> {
     let secs = env_parse::<u64>("LITEBUCKET_STANDBY_IDLE_SECS").unwrap_or(30);
@@ -10361,195 +10473,195 @@ fn standby_idle_timeout() -> Option<Duration> {
     }
 }
 
-struct GlobalFlushQueue {
-    queue: Mutex<VecDeque<Weak<Mutex<DbInner>>>>,
-    cvar: Condvar,
-}
-
-fn global_flush_queue() -> &'static GlobalFlushQueue {
-    static Q: OnceLock<GlobalFlushQueue> = OnceLock::new();
-    Q.get_or_init(|| GlobalFlushQueue {
-        queue: Mutex::new(VecDeque::new()),
-        cvar: Condvar::new(),
+/// Uploads staged `Batched` commits.
+fn flush_pool() -> &'static IoPool<Weak<Mutex<DbInner>>> {
+    static POOL: OnceLock<IoPool<Weak<Mutex<DbInner>>>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        IoPool::new("litebucket-flush", POOL_CORE_THREADS, POOL_MAX_THREADS, POOL_LINGER, run_flush)
     })
 }
 
 fn ensure_global_flush_workers_started() {
     static INIT: Once = Once::new();
-    INIT.call_once(|| {
-        let _ = global_flush_queue();
-        for idx in 0..GLOBAL_FLUSH_WORKERS {
-            let _ = std::thread::Builder::new()
-                .name(format!("litebucket-flush-{idx}"))
-                .spawn(move || {
-                    let q = global_flush_queue();
-                    loop {
-                        let weak = {
-                            let mut guard = q.queue.lock();
-                            loop {
-                                if let Some(w) = guard.pop_front() {
-                                    break w;
-                                }
-                                q.cvar.wait(&mut guard);
-                            }
-                        };
-                        let Some(arc) = weak.upgrade() else {
-                            continue;
-                        };
-                        let (paused_bg, queued_flag) = {
-                            let g = arc.lock();
-                            (Arc::clone(&g.paused_bg), Arc::clone(&g.bg_flush_queued))
-                        };
-                        // Pipelined drain: immediately coalesce any commits that arrived during PUT #1
-                        // into PUT #2 with zero sleep lag!
-                        loop {
-                            if paused_bg.load(Ordering::SeqCst) {
-                                queued_flag.store(false, Ordering::SeqCst);
-                                break;
-                            }
-                            if !arc.lock().has_staged() {
-                                queued_flag.store(false, Ordering::SeqCst);
-                                // Re-check once after clearing flag to eliminate any lost wakeup.
-                                if arc.lock().has_staged()
-                                    && !paused_bg.load(Ordering::SeqCst)
-                                    && queued_flag
-                                        .compare_exchange(
-                                            false,
-                                            true,
-                                            Ordering::SeqCst,
-                                            Ordering::SeqCst,
-                                        )
-                                        .is_ok()
-                                {
-                                    continue;
-                                }
-                                break;
-                            }
-                            match flush_staged_unlocked(&arc) {
-                                Ok(true) => continue,
-                                Ok(false) => {
-                                    queued_flag.store(false, Ordering::SeqCst);
-                                    break;
-                                }
-                                Err(e) => {
-                                    queued_flag.store(false, Ordering::SeqCst);
-                                    let prefix = arc.lock().prefix.clone();
-                                    warn!(%prefix, error = %e, "background s3ltx flush error");
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                });
+    INIT.call_once(|| flush_pool().start());
+}
+
+fn run_flush(weak: Weak<Mutex<DbInner>>) {
+    let Some(arc) = weak.upgrade() else {
+        return;
+    };
+    let (paused_bg, queued_flag) = {
+        let g = arc.lock();
+        (Arc::clone(&g.paused_bg), Arc::clone(&g.bg_flush_queued))
+    };
+    // Pipelined drain: immediately coalesce any commits that arrived during PUT #1
+    // into PUT #2 with zero sleep lag!
+    loop {
+        if paused_bg.load(Ordering::SeqCst) {
+            queued_flag.store(false, Ordering::SeqCst);
+            break;
         }
-    });
+        if !arc.lock().has_staged() {
+            queued_flag.store(false, Ordering::SeqCst);
+            // Re-check once after clearing flag to eliminate any lost wakeup.
+            if arc.lock().has_staged()
+                && !paused_bg.load(Ordering::SeqCst)
+                && queued_flag
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            {
+                continue;
+            }
+            break;
+        }
+        let started = Instant::now();
+        match flush_staged_unlocked(&arc) {
+            Ok(true) => {
+                flush_pool().observe(started.elapsed());
+                // Back of the queue when others are waiting, so that a database that is written
+                // all the time cannot keep a thread to itself. `bg_flush_queued` stays set.
+                if flush_pool().has_urgent_waiting() {
+                    push_flush(&arc);
+                    break;
+                }
+            }
+            Ok(false) => {
+                queued_flag.store(false, Ordering::SeqCst);
+                break;
+            }
+            Err(e) => {
+                queued_flag.store(false, Ordering::SeqCst);
+                let prefix = arc.lock().prefix.clone();
+                warn!(%prefix, error = %e, "background s3ltx flush error");
+                break;
+            }
+        }
+    }
+}
+
+fn push_flush(inner: &Arc<Mutex<DbInner>>) {
+    flush_pool().push_urgent(Urgency::CommitAtRisk, Instant::now(), Arc::downgrade(inner));
 }
 
 fn enqueue_global_flush(inner: &Arc<Mutex<DbInner>>) {
     let flag = Arc::clone(&inner.lock().bg_flush_queued);
-    if flag
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return;
+    enqueue_global_flush_flagged(inner, &flag);
+}
+
+/// [`enqueue_global_flush`] without locking the database.
+fn enqueue_global_flush_flagged(inner: &Arc<Mutex<DbInner>>, queued: &AtomicBool) {
+    if queued.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+        ensure_global_flush_workers_started();
+        push_flush(inner);
     }
-    ensure_global_flush_workers_started();
-    let q = global_flush_queue();
-    q.queue.lock().push_back(Arc::downgrade(inner));
-    q.cvar.notify_one();
 }
 
 enum GlobalBgTask {
     Refresh(Arc<Mutex<DbInner>>, Arc<AtomicBool>),
+    /// Renew the write lease.
+    LeaseRenewal(Arc<Mutex<DbInner>>, Arc<AtomicBool>),
+    /// See whether a peer asked for the write lease, and hand it over.
     LeasePoll(Arc<Mutex<DbInner>>, Arc<AtomicBool>),
     StandbyPeerProbe(Arc<Mutex<DbInner>>, Arc<AtomicBool>),
 }
 
-struct GlobalBgQueue {
-    queue: Mutex<VecDeque<GlobalBgTask>>,
-    cvar: Condvar,
-}
-
-fn global_bg_queue() -> &'static GlobalBgQueue {
-    static Q: OnceLock<GlobalBgQueue> = OnceLock::new();
-    Q.get_or_init(|| GlobalBgQueue {
-        queue: Mutex::new(VecDeque::new()),
-        cvar: Condvar::new(),
+/// Lease work and standby refreshes. Only renewals of leases in use are urgent. Those of quiet
+/// databases, yield polls and standby refreshes stay on `POOL_CORE_THREADS` threads, which caps
+/// what they cost. A late poll does not matter much: a renewal finds a yield request too, by its
+/// 412.
+fn bg_pool() -> &'static IoPool<GlobalBgTask> {
+    static POOL: OnceLock<IoPool<GlobalBgTask>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        IoPool::new("litebucket-bg", POOL_CORE_THREADS, POOL_MAX_THREADS, POOL_LINGER, run_bg_task)
     })
 }
 
 fn ensure_global_bg_workers_started() {
     static INIT: Once = Once::new();
-    INIT.call_once(|| {
-        let _ = global_bg_queue();
-        for idx in 0..GLOBAL_BG_WORKERS {
-            let _ = std::thread::Builder::new()
-                .name(format!("litebucket-bg-{idx}"))
-                .spawn(move || {
-                    let q = global_bg_queue();
-                    loop {
-                        let task = {
-                            let mut guard = q.queue.lock();
-                            loop {
-                                if let Some(t) = guard.pop_front() {
-                                    break t;
-                                }
-                                q.cvar.wait(&mut guard);
-                            }
-                        };
-                        match task {
-                            GlobalBgTask::Refresh(arc, flag) => {
-                                run_background_catch_up(arc, flag);
-                            }
-                            GlobalBgTask::LeasePoll(arc, flag) => {
-                                let _guard = AtomicClearGuard(flag);
-                                let _ = poll_write_lease_unlocked(&arc);
-                            }
-                            GlobalBgTask::StandbyPeerProbe(arc, flag) => {
-                                let _guard = AtomicClearGuard(flag);
-                                let peer_probe = {
-                                    let g = arc.lock();
-                                    if g.advertise_addr.is_some() {
-                                        Some((
-                                            Arc::clone(&g.s3),
-                                            g.write_lock_key(),
-                                            g.node_id.clone(),
-                                        ))
-                                    } else {
-                                        None
-                                    }
-                                };
-                                if let Some((s3_p, lock_key, my_id)) = peer_probe
-                                    && let Ok(obj) = s3_p.get_object(&lock_key)
-                                    && let Ok(rec) =
-                                        serde_json::from_slice::<WriteLockRecord>(&obj.body)
-                                {
-                                    let now = Utc::now().timestamp_millis();
-                                    let mut g = arc.lock();
-                                    if !rec.owner.is_empty()
-                                        && rec.owner != my_id
-                                        && rec.expires_at_ms > now
-                                    {
-                                        g.known_owner_id = Some(rec.owner);
-                                        g.known_owner_addr = sanitize_owner_addr(rec.owner_addr);
-                                    } else if rec.owner.is_empty() || rec.expires_at_ms <= now {
-                                        g.known_owner_id = None;
-                                        g.known_owner_addr = None;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                });
+    INIT.call_once(|| bg_pool().start());
+}
+
+/// One lease operation per database at a time. `None` means that one is running; the scheduler comes
+/// back to it.
+fn begin_lease_op(arc: &Arc<Mutex<DbInner>>) -> Option<AtomicClearGuard> {
+    let running = Arc::clone(&arc.lock().lease_op_running);
+    (!running.swap(true, Ordering::SeqCst)).then(|| AtomicClearGuard(running))
+}
+
+fn run_bg_task(task: GlobalBgTask) {
+    match task {
+        GlobalBgTask::Refresh(arc, flag) => {
+            run_background_catch_up(arc, flag);
         }
-    });
+        GlobalBgTask::LeaseRenewal(arc, flag) => {
+            let _guard = AtomicClearGuard(flag);
+            if let Some(_running) = begin_lease_op(&arc) {
+                let _ = poll_write_lease_unlocked(&arc);
+            }
+        }
+        GlobalBgTask::LeasePoll(arc, flag) => {
+            let _guard = AtomicClearGuard(flag);
+            // If the renewal has come due while this waited, it does the looking.
+            if let Some(_running) = begin_lease_op(&arc)
+                && !arc.lock().lease_renewal_due()
+            {
+                let _ = poll_write_lease_unlocked(&arc);
+            }
+        }
+        GlobalBgTask::StandbyPeerProbe(arc, flag) => {
+            let _guard = AtomicClearGuard(flag);
+            let peer_probe = {
+                let g = arc.lock();
+                if g.advertise_addr.is_some() {
+                    Some((Arc::clone(&g.s3), g.write_lock_key(), g.node_id.clone()))
+                } else {
+                    None
+                }
+            };
+            if let Some((s3_p, lock_key, my_id)) = peer_probe
+                && let Ok(obj) = s3_p.get_object(&lock_key)
+                && let Ok(rec) = serde_json::from_slice::<WriteLockRecord>(&obj.body)
+            {
+                let now = Utc::now().timestamp_millis();
+                let mut g = arc.lock();
+                if !rec.owner.is_empty() && rec.owner != my_id && rec.expires_at_ms > now {
+                    g.known_owner_id = Some(rec.owner);
+                    g.known_owner_addr = sanitize_owner_addr(rec.owner_addr);
+                } else if rec.owner.is_empty() || rec.expires_at_ms <= now {
+                    g.known_owner_id = None;
+                    g.known_owner_addr = None;
+                }
+            }
+        }
+    }
 }
 
 fn enqueue_global_bg_task(task: GlobalBgTask) {
     ensure_global_bg_workers_started();
-    let q = global_bg_queue();
-    q.queue.lock().push_back(task);
-    q.cvar.notify_one();
+    bg_pool().push_background(Background::Other, task);
+}
+
+/// What the scheduler wants done for one database, decided under its lock.
+#[derive(Default)]
+struct DueWork {
+    flush: Option<Arc<AtomicBool>>,
+    refresh: Option<Arc<AtomicBool>>,
+    peer_probe: Option<Arc<AtomicBool>>,
+    lease_poll: Option<Arc<AtomicBool>>,
+    lease_renewal: Option<DueRenewal>,
+}
+
+struct DueRenewal {
+    /// Urgency and deadline, or `None` for the upkeep of a quiet database.
+    urgent: Option<(Urgency, Instant)>,
+    flag: Arc<AtomicBool>,
+}
+
+/// Set `flag` and return it, unless it is set already.
+fn claim_flag(flag: &Arc<AtomicBool>) -> Option<Arc<AtomicBool>> {
+    flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+        .then(|| Arc::clone(flag))
 }
 
 fn ensure_global_scheduler_started() {
@@ -10569,126 +10681,136 @@ fn ensure_global_scheduler_started() {
                 }
                 let idle_limit = standby_idle_timeout();
                 for arc in arcs {
-                    let (
-                        needs_retry_flush,
-                        standby_refresh,
-                        standby_peer_probe,
-                        lease_poll_flag,
-                    ) = {
-                        let mut g = arc.lock();
-                        if g.paused_bg.load(Ordering::SeqCst) {
-                            continue;
-                        }
-                        // Safety-net re-enqueue for Batched DBs after transient S3 errors or
-                        // un-pausing `paused_bg`.
-                        let retry_flush = g.sync_mode == SyncMode::Batched
-                            && g.flush_interval_ms > 0
-                            && g.has_staged()
-                            && g.staged_since
-                                .map(|t| t.elapsed() >= Duration::from_millis(g.flush_interval_ms))
-                                .unwrap_or(true);
-
-                        if !g.write_lease_enabled {
-                            (retry_flush, false, None, None)
-                        } else {
-                            let held = g.lease_held_until.is_some();
-                            if !held {
-                                // Activity-gated standby polling: active tenants stay fresh in
-                                // background, while dormant tenants idle > 30s stop burning R2
-                                // LIST/GET requests until the next query touches them!
-                                let recently_active = idle_limit
-                                    .map(|lim| g.last_activity_at.elapsed() < lim)
-                                    .unwrap_or(true);
-                                let eff_refresh_ms = g
-                                    .refresh_interval_ms
-                                    .saturating_mul(1u64 << g.standby_unchanged_polls.min(3))
-                                    .min(5_000)
-                                    .max(g.refresh_interval_ms);
-                                let do_refresh = recently_active
-                                    && g.auto_refresh_on_lock
-                                    && g.refresh_interval_ms > 0
-                                    && g.pin_txid.is_none()
-                                    && !g.has_staged()
-                                    && g.flushing_pages.is_empty()
-                                    && g.last_refresh
-                                        .map(|t| {
-                                            t.elapsed()
-                                                >= Duration::from_millis(eff_refresh_ms)
-                                        })
-                                        .unwrap_or(true);
-                                let peer_flag = if do_refresh {
-                                    g.last_refresh = Some(Instant::now());
-                                    if g.advertise_addr.is_some()
-                                        && g.lease_poll_in_flight
-                                            .compare_exchange(
-                                                false,
-                                                true,
-                                                Ordering::SeqCst,
-                                                Ordering::SeqCst,
-                                            )
-                                            .is_ok()
-                                    {
-                                        Some(Arc::clone(&g.lease_poll_in_flight))
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                };
-                                (retry_flush, do_refresh, peer_flag, None)
-                            } else {
-                                let active_recently = g
-                                    .last_write_at
-                                    .map(|t| t.elapsed() < Duration::from_secs(5))
-                                    .unwrap_or(false);
-                                let max_poll_ms =
-                                    ((g.write_lease_ttl_ms.max(400) as u64) / 4).clamp(100, 800);
-                                let poll_interval = if active_recently {
-                                    Duration::from_millis(max_poll_ms.min(200))
-                                } else {
-                                    Duration::from_millis(max_poll_ms)
-                                };
-                                let due = g
-                                    .last_lease_poll
-                                    .map(|t| t.elapsed() >= poll_interval)
-                                    .unwrap_or(true);
-                                let poll_flag = if due
-                                    && g.lease_poll_in_flight
-                                        .compare_exchange(
-                                            false,
-                                            true,
-                                            Ordering::SeqCst,
-                                            Ordering::SeqCst,
-                                        )
-                                        .is_ok()
-                                {
-                                    g.last_lease_poll = Some(Instant::now());
-                                    Some(Arc::clone(&g.lease_poll_in_flight))
-                                } else {
-                                    None
-                                };
-                                (retry_flush, false, None, poll_flag)
-                            }
-                        }
+                    // Never wait for one database: a read may hold this lock across a slow S3
+                    // request, and every other lease in the process depends on this loop. For the
+                    // same reason nothing below may lock it again.
+                    let due = match arc.try_lock() {
+                        Some(mut g) => g.due_work(idle_limit),
+                        None => continue,
                     };
-                    if needs_retry_flush {
-                        enqueue_global_flush(&arc);
+                    if let Some(flag) = due.flush {
+                        enqueue_global_flush_flagged(&arc, &flag);
                     }
-                    if standby_refresh {
-                        spawn_background_catch_up(Arc::clone(&arc));
+                    if let Some(flag) = due.refresh {
+                        enqueue_global_bg_task(GlobalBgTask::Refresh(Arc::clone(&arc), flag));
                     }
-                    if let Some(flag) = standby_peer_probe {
+                    if let Some(flag) = due.peer_probe {
                         enqueue_global_bg_task(GlobalBgTask::StandbyPeerProbe(
                             Arc::clone(&arc),
                             flag,
                         ));
                     }
-                    if let Some(flag) = lease_poll_flag {
+                    if let Some(DueRenewal { urgent, flag }) = due.lease_renewal {
+                        ensure_global_bg_workers_started();
+                        let task = GlobalBgTask::LeaseRenewal(arc, flag);
+                        match urgent {
+                            Some((urgency, due)) => bg_pool().push_urgent(urgency, due, task),
+                            None => bg_pool().push_background(Background::Upkeep, task),
+                        }
+                    } else if let Some(flag) = due.lease_poll {
                         enqueue_global_bg_task(GlobalBgTask::LeasePoll(arc, flag));
                     }
                 }
             });
     });
+}
+
+impl DbInner {
+    fn due_work(&mut self, idle_limit: Option<Duration>) -> DueWork {
+        let mut due = DueWork::default();
+        if self.paused_bg.load(Ordering::SeqCst) {
+            return due;
+        }
+        // Safety-net re-enqueue for Batched DBs after transient S3 errors or
+        // un-pausing `paused_bg`.
+        let retry_flush = self.sync_mode == SyncMode::Batched
+            && self.flush_interval_ms > 0
+            && self.has_staged()
+            && self
+                .staged_since
+                .map(|t| t.elapsed() >= Duration::from_millis(self.flush_interval_ms))
+                .unwrap_or(true);
+        if retry_flush {
+            due.flush = Some(Arc::clone(&self.bg_flush_queued));
+        }
+        if !self.write_lease_enabled {
+            return due;
+        }
+        let Some(held_until) = self.lease_held_until else {
+            // Activity-gated standby polling: active tenants stay fresh in
+            // background, while dormant tenants idle > 30s stop burning R2
+            // LIST/GET requests until the next query touches them!
+            let recently_active = idle_limit
+                .map(|lim| self.last_activity_at.elapsed() < lim)
+                .unwrap_or(true);
+            let eff_refresh_ms = self
+                .refresh_interval_ms
+                .saturating_mul(1u64 << self.standby_unchanged_polls.min(3))
+                .min(5_000)
+                .max(self.refresh_interval_ms);
+            let do_refresh = recently_active
+                && self.auto_refresh_on_lock
+                && self.refresh_interval_ms > 0
+                && self.pin_txid.is_none()
+                && !self.has_staged()
+                && self.flushing_pages.is_empty()
+                && self
+                    .last_refresh
+                    .map(|t| t.elapsed() >= Duration::from_millis(eff_refresh_ms))
+                    .unwrap_or(true);
+            if do_refresh {
+                self.last_refresh = Some(Instant::now());
+                due.refresh = claim_flag(&self.refresh_in_flight);
+                if self.advertise_addr.is_some() {
+                    due.peer_probe = claim_flag(&self.lease_poll_in_flight);
+                }
+            }
+            return due;
+        };
+
+        let renewal_in = self.lease_renewal_in();
+        if renewal_in.is_zero() {
+            let retry_after = Duration::from_millis(200);
+            if self.last_lease_renew.is_none_or(|t| t.elapsed() >= retry_after)
+                && let Some(flag) = claim_flag(&self.lease_renew_in_flight)
+            {
+                self.last_lease_renew = Some(Instant::now());
+                // A renewal is a poll as well.
+                self.last_lease_poll = self.last_lease_renew;
+                let urgent = if self.has_staged() || !self.flushing_pages.is_empty() {
+                    Some((Urgency::CommitAtRisk, held_until))
+                } else if self.write_lease_in_use() {
+                    Some((Urgency::Deadline, held_until))
+                } else {
+                    None
+                };
+                due.lease_renewal = Some(DueRenewal { urgent, flag });
+            }
+            return due;
+        }
+        let active_recently = self
+            .last_write_at
+            .map(|t| t.elapsed() < Duration::from_secs(5))
+            .unwrap_or(false);
+        let max_poll_ms = ((self.write_lease_ttl_ms.max(400) as u64) / 4).clamp(100, 800);
+        let poll_interval = if active_recently {
+            Duration::from_millis(max_poll_ms.min(200))
+        } else {
+            Duration::from_millis(max_poll_ms)
+        };
+        // A poll right before a renewal would tell us nothing that the renewal does not.
+        if renewal_in > poll_interval / 2
+            && self
+                .last_lease_poll
+                .map(|t| t.elapsed() >= poll_interval)
+                .unwrap_or(true)
+            && let Some(flag) = claim_flag(&self.lease_poll_in_flight)
+        {
+            self.last_lease_poll = Some(Instant::now());
+            due.lease_poll = Some(flag);
+        }
+        due
+    }
 }
 
 fn track_open_db(
@@ -11505,7 +11627,8 @@ fn stats_from_inner(g: &DbInner) -> VfsStats {
         staged_pages: g.staged_pages.len(),
         staged_commits: g.staged_commits,
         unflushed_age_ms: g
-            .staged_since
+            .flushing_since
+            .or(g.staged_since)
             .map(|t| t.elapsed().as_millis() as u64)
             .unwrap_or(0),
         compactions: g.compactions,
@@ -11587,6 +11710,8 @@ impl DbInner {
             flush_gate: Arc::new(FlushGate::new()),
             bg_flush_queued: Arc::new(AtomicBool::new(false)),
             lease_poll_in_flight: Arc::new(AtomicBool::new(false)),
+            lease_renew_in_flight: Arc::new(AtomicBool::new(false)),
+            lease_op_running: Arc::new(AtomicBool::new(false)),
             refresh_in_flight: Arc::new(AtomicBool::new(false)),
             self_weak: Weak::new(),
             mutant_hooks: opts.mutant_hooks,
@@ -11628,6 +11753,7 @@ impl DbInner {
             staged_commit_pages: None,
             staged_commits: 0,
             staged_since: None,
+            flushing_since: None,
             max_unflushed_pages: opts.max_unflushed_pages,
             flushing_pages: BTreeMap::new(),
             flushing_commit_pages: None,
@@ -11661,6 +11787,7 @@ impl DbInner {
             last_write_at: None,
             last_activity_at: Instant::now(),
             last_lease_poll: None,
+            last_lease_renew: None,
             paused_bg: Arc::new(AtomicBool::new(false)),
             pager_reset_gen: 0,
             pending_ambiguous_flush: None,
@@ -11911,6 +12038,17 @@ impl S3SqliteDb {
     /// by deterministic simulation to drive lease handoffs without wall-clock sleeps).
     pub fn poll_write_lease_once(&self) -> bool {
         poll_write_lease_unlocked(&self.state.inner)
+    }
+
+    /// Simulation/test hook: run the background renewal as if this handle's lease, if it has one,
+    /// were about to end.
+    pub fn renew_write_lease_for_sim(&self) {
+        {
+            let mut g = self.state.inner.lock();
+            let soon = Instant::now() + Duration::from_millis(1);
+            g.lease_held_until = g.lease_held_until.map(|until| until.min(soon));
+        }
+        let _ = poll_write_lease_unlocked(&self.state.inner);
     }
 
     /// Explicitly release `{prefix}/write_lock.json` if held by this handle (graceful shutdown).
@@ -14456,6 +14594,8 @@ fn open_dynamic_uri_state(
         flush_gate: Arc::new(FlushGate::new()),
         bg_flush_queued: Arc::new(AtomicBool::new(false)),
         lease_poll_in_flight: Arc::new(AtomicBool::new(false)),
+        lease_renew_in_flight: Arc::new(AtomicBool::new(false)),
+        lease_op_running: Arc::new(AtomicBool::new(false)),
         refresh_in_flight: Arc::new(AtomicBool::new(false)),
         self_weak: Weak::new(),
         mutant_hooks: VfsMutantHooks::default(),
@@ -14493,6 +14633,7 @@ fn open_dynamic_uri_state(
         staged_commit_pages: None,
         staged_commits: 0,
         staged_since: None,
+        flushing_since: None,
         max_unflushed_pages,
         flushing_pages: BTreeMap::new(),
         flushing_commit_pages: None,
@@ -14526,6 +14667,7 @@ fn open_dynamic_uri_state(
         last_write_at: None,
         last_activity_at: Instant::now(),
         last_lease_poll: None,
+        last_lease_renew: None,
         paused_bg: Arc::new(AtomicBool::new(false)),
         pager_reset_gen: 0,
         pending_ambiguous_flush: None,
@@ -20448,6 +20590,289 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
             .unwrap();
         assert_eq!(cnt, 1);
+    }
+
+    type LockPutHook = Box<dyn FnOnce(&MemStore) -> Result<(), S3Error> + Send>;
+
+    /// `MemStore` that runs queued one-shot hooks right before each `If-Match` PUT of
+    /// `write_lock.json`, to put another node's request (or a crash, by returning an error) between
+    /// two steps of a lease operation.
+    #[derive(Default)]
+    struct LockHookStore {
+        mem: MemStore,
+        hooks: Mutex<VecDeque<LockPutHook>>,
+    }
+
+    impl LockHookStore {
+        fn before_lock_put(
+            &self,
+            hook: impl FnOnce(&MemStore) -> Result<(), S3Error> + Send + 'static,
+        ) {
+            self.hooks.lock().push_back(Box::new(hook));
+        }
+    }
+
+    impl BlockingObjectStore for LockHookStore {
+        fn ensure_bucket(&self) -> Result<(), S3Error> {
+            Ok(())
+        }
+        fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
+            self.mem.get_object(key)
+        }
+        fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Bytes, S3Error> {
+            self.mem.get_range(key, start, end_inclusive)
+        }
+        fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+            self.mem.put_object(key, body)
+        }
+        fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+            self.mem.put_if_none_match(key, body)
+        }
+        fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error> {
+            if key.ends_with("write_lock.json") {
+                let hook = self.hooks.lock().pop_front();
+                if let Some(hook) = hook {
+                    hook(&self.mem)?;
+                }
+            }
+            self.mem.put_if_match(key, body, etag)
+        }
+        fn delete_object(&self, key: &str) -> Result<(), S3Error> {
+            self.mem.delete_object(key)
+        }
+        fn list_prefix(&self, prefix: &str) -> Result<Vec<ListedObject>, S3Error> {
+            self.mem.list_prefix(prefix)
+        }
+        fn metrics_snapshot(&self) -> S3MetricsSnapshot {
+            self.mem.metrics_snapshot()
+        }
+        fn reset_metrics(&self) {
+            self.mem.reset_metrics()
+        }
+    }
+
+    fn read_lock(store: &dyn BlockingObjectStore, prefix: &str) -> WriteLockRecord {
+        let obj = store.get_object(&format!("{prefix}/write_lock.json")).unwrap();
+        serde_json::from_slice(&obj.body).unwrap()
+    }
+
+    fn write_lock(store: &dyn BlockingObjectStore, prefix: &str, rec: &WriteLockRecord) {
+        let body = serde_json::to_vec(rec).unwrap();
+        store.put_object(&format!("{prefix}/write_lock.json"), body).unwrap();
+    }
+
+    /// Other tests in this process flush and release every open database: keep them away from one
+    /// whose unsaved commits or lease a test looks at.
+    fn hide_from_other_tests(db: &S3SqliteDb) {
+        let own = Arc::downgrade(&db.state.inner);
+        open_dbs().lock().retain(|w| !w.ptr_eq(&own));
+    }
+
+    /// A leased database whose background threads are paused, with one committed and flushed row.
+    fn leased_db(
+        store: &Arc<LockHookStore>,
+        prefix: &str,
+        mode: SyncMode,
+        ttl_ms: i64,
+    ) -> S3SqliteDb {
+        let mut opts = S3VfsOptions::new(prefix);
+        opts.sync_mode = mode;
+        opts.flush_interval_ms = 0;
+        opts.write_lease = true;
+        opts.write_lease_ttl_ms = ttl_ms;
+        let db = S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
+        db.set_simulated_sigstop(true);
+        hide_from_other_tests(&db);
+        db.conn()
+            .execute_batch(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a');",
+            )
+            .unwrap();
+        db.flush().unwrap();
+        db
+    }
+
+    fn row_count(store: &Arc<LockHookStore>, prefix: &str) -> i64 {
+        S3SqliteDb::open_with_store(store.clone(), S3VfsOptions::new(prefix))
+            .unwrap()
+            .conn()
+            .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_renewal_is_one_put_and_never_overwrites_what_a_peer_wrote() {
+        let prefix = "renew-one-put";
+        let store = Arc::new(LockHookStore::default());
+        let db = leased_db(&store, prefix, SyncMode::Batched, 4_000);
+        let before = read_lock(store.as_ref(), prefix);
+        store.reset_metrics();
+        db.renew_write_lease_for_sim();
+        let m = store.metrics_snapshot();
+        assert_eq!((m.put_requests, m.get_requests), (1, 0));
+        let after = read_lock(store.as_ref(), prefix);
+        assert_eq!((&after.owner, after.epoch), (&before.owner, before.epoch));
+        assert!(after.expires_at_ms >= before.expires_at_ms);
+        assert!(db.holds_write_lease());
+        assert!(!db.state.inner.lock().lease_renewal_due());
+
+        // The answer to a renewal gets lost after it landed: the next one finds its own record.
+        let hook_prefix = prefix.to_string();
+        store.before_lock_put(move |mem| {
+            let mut rec = read_lock(mem, &hook_prefix);
+            rec.expires_at_ms += 500;
+            write_lock(mem, &hook_prefix, &rec);
+            Err(S3Error::Status { status: 503, key: String::new(), body: String::new() })
+        });
+        db.renew_write_lease_for_sim();
+        db.renew_write_lease_for_sim();
+        assert!(db.holds_write_lease());
+
+        // A peer asks for the lease right before the renewal: the request survives and is granted.
+        db.conn().execute("INSERT INTO t VALUES (2, 'staged')", []).unwrap();
+        let hook_prefix = prefix.to_string();
+        store.before_lock_put(move |mem| {
+            let mut rec = read_lock(mem, &hook_prefix);
+            rec.yield_to = Some("peer".into());
+            write_lock(mem, &hook_prefix, &rec);
+            Ok(())
+        });
+        db.renew_write_lease_for_sim();
+        let rec = read_lock(store.as_ref(), prefix);
+        assert_eq!((rec.owner.as_str(), rec.epoch), ("peer", before.epoch + 1));
+        assert!(!db.holds_write_lease());
+        assert_eq!(row_count(&store, prefix), 2, "handed over before the staged commit was saved");
+    }
+
+    #[test]
+    fn a_renewal_that_comes_too_late_accepts_the_takeover_the_release_or_the_deletion() {
+        for new_owner in [Some("peer"), Some(""), Some("__ops_fence__"), None] {
+            let prefix = "renew-too-late";
+            let store = Arc::new(LockHookStore::default());
+            let db = leased_db(&store, prefix, SyncMode::Batched, 4_000);
+            store.before_lock_put(move |mem| {
+                match new_owner {
+                    Some(owner) => {
+                        let mut rec = read_lock(mem, prefix);
+                        rec.owner = owner.into();
+                        rec.epoch += 1;
+                        write_lock(mem, prefix, &rec);
+                    }
+                    None => mem.delete_object(&format!("{prefix}/write_lock.json")).unwrap(),
+                }
+                Ok(())
+            });
+            db.renew_write_lease_for_sim();
+            assert!(!db.holds_write_lease(), "{new_owner:?}");
+            if let Some(owner) = new_owner {
+                assert_eq!(read_lock(store.as_ref(), prefix).owner, owner);
+            }
+        }
+    }
+
+    #[test]
+    fn only_leases_in_use_are_renewed_urgently_and_quiet_ones_later() {
+        let store = Arc::new(LockHookStore::default());
+        let db = leased_db(&store, "renewal-lanes", SyncMode::Batched, 4_000);
+        let decide = |left_ms: u64, last_write_secs: u64| {
+            let mut g = db.state.inner.lock();
+            g.paused_bg.store(false, Ordering::SeqCst); // only for the decision
+            g.lease_renew_in_flight.store(false, Ordering::SeqCst);
+            g.lease_poll_in_flight.store(false, Ordering::SeqCst);
+            (g.last_lease_renew, g.last_lease_poll) = (None, None);
+            g.last_write_at = Some(Instant::now() - Duration::from_secs(last_write_secs));
+            g.lease_held_until = Some(Instant::now() + Duration::from_millis(left_ms));
+            let due = g.due_work(None);
+            g.paused_bg.store(true, Ordering::SeqCst);
+            (due.lease_renewal.map(|r| r.urgent.map(|(u, _)| u)), due.lease_poll.is_some())
+        };
+        assert_eq!(decide(2_500, 1), (None, true), "fresh: only look for a yield request");
+        assert_eq!(decide(700, 1), (Some(Some(Urgency::Deadline)), false), "in use");
+        assert_eq!(decide(2_500, 31), (None, true));
+        assert_eq!(decide(700, 31), (None, false), "quiet: later, and no poll right before");
+        assert_eq!(decide(450, 31), (Some(None), false), "quiet: within the fixed budget");
+        db.conn().execute("INSERT INTO t VALUES (2, 'staged')", []).unwrap();
+        assert_eq!(decide(700, 31), (Some(Some(Urgency::CommitAtRisk)), false), "unsaved commit");
+    }
+
+    /// Late renewals: our lease ended, a peer took it, committed, and handed it back on request. The
+    /// background must not carry on with the old lease, or the next commit is made without the
+    /// peer's and fenced away after it was acknowledged.
+    #[test]
+    fn a_lease_that_was_handed_back_is_claimed_again_before_the_next_commit() {
+        let store = Arc::new(LockHookStore::default());
+        let prefix = "handed-back";
+        let a = leased_db(&store, prefix, SyncMode::Batched, 4_000);
+        a.conn().busy_timeout(Duration::ZERO).unwrap();
+        a.state.inner.lock().lease_held_until = Some(Instant::now());
+        let mut rec = read_lock(store.as_ref(), prefix);
+        rec.expires_at_ms = 1;
+        write_lock(store.as_ref(), prefix, &rec);
+
+        let mut opts = S3VfsOptions::new(prefix);
+        opts.sync_mode = SyncMode::Batched;
+        opts.flush_interval_ms = 0;
+        opts.write_lease = true;
+        let b = S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
+        b.set_simulated_sigstop(true);
+        hide_from_other_tests(&b);
+        b.conn().execute("INSERT INTO t VALUES (2, 'peer')", []).unwrap();
+        a.conn().execute("INSERT INTO t VALUES (3, 'a')", []).expect_err("the peer has the lease");
+        assert!(poll_write_lease_unlocked(&b.state.inner), "the peer hands the lease back");
+        // Our writer had given up by then, and most of the TTL passes.
+        let mut rec = read_lock(store.as_ref(), prefix);
+        rec.expires_at_ms = Utc::now().timestamp_millis() + 1_000;
+        write_lock(store.as_ref(), prefix, &rec);
+
+        poll_write_lease_unlocked(&a.state.inner);
+        a.conn().busy_timeout(Duration::from_secs(5)).unwrap();
+        a.conn().execute("INSERT INTO t VALUES (3, 'acknowledged')", []).unwrap();
+        a.flush().unwrap();
+        assert_eq!(a.stats().fenced_events, 0);
+        assert_eq!(row_count(&store, prefix), 3);
+    }
+
+    /// A commit is acknowledged from RAM only while it can still reach S3 before a peer may take
+    /// the lease over.
+    #[test]
+    fn a_batched_commit_uploads_itself_when_it_could_outlive_the_lease() {
+        let store = Arc::new(MemStore::default());
+        let mut opts = S3VfsOptions::new("outlive");
+        opts.sync_mode = SyncMode::Batched;
+        opts.flush_interval_ms = 100;
+        opts.write_lease = true;
+        let db = S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
+        db.set_simulated_sigstop(true); // the background never uploads: only the commit itself can
+        hide_from_other_tests(&db);
+        db.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY);").unwrap();
+        db.flush().unwrap();
+        let insert = |id: i64| {
+            db.conn().execute("INSERT INTO t VALUES (?1)", [id]).unwrap();
+            db.stats().staged_commits
+        };
+        assert_eq!(insert(1), 1, "the lease is fresh and nothing waits: acknowledged from RAM");
+
+        let two_secs_ago = Instant::now() - Duration::from_secs(2);
+        db.state.inner.lock().staged_since = Some(two_secs_ago);
+        assert_eq!(insert(2), 0, "an older commit has waited for half a TTL");
+        assert_eq!(insert(3), 1, "and once it is saved, commits are fast again");
+
+        // The lease ends between the write lock and the commit.
+        db.conn().execute_batch("BEGIN IMMEDIATE; INSERT INTO t VALUES (4);").unwrap();
+        assert!(!db.state.inner.lock().commit_could_outlive_lease());
+        db.state.inner.lock().lease_held_until = Some(two_secs_ago);
+        assert!(db.state.inner.lock().commit_could_outlive_lease());
+        db.conn().execute_batch("COMMIT;").unwrap();
+
+        // Without a lease nobody can take over, and with manual flushing the caller decides.
+        for edit in [|g: &mut DbInner| g.write_lease_enabled = false, |g: &mut DbInner| g.flush_interval_ms = 0] {
+            let mut g = db.state.inner.lock();
+            let (enabled, interval) = (g.write_lease_enabled, g.flush_interval_ms);
+            g.lease_held_until = None;
+            edit(&mut g);
+            assert!(!g.commit_could_outlive_lease());
+            (g.write_lease_enabled, g.flush_interval_ms) = (enabled, interval);
+        }
     }
 
     #[test]
