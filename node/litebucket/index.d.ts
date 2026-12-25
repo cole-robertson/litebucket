@@ -18,8 +18,17 @@ export interface DatabaseUriOptions {
   tenantKeyId?: string;
   bucket?: string;
   writeLease?: boolean;
+  /** How old the data a read sees may be, in ms. Default 0: every read asks S3 for new commits. */
+  refreshMs?: number;
+  /** Batched mode: how long a commit may wait in memory before it is uploaded, in ms. Default 100. */
+  flushMs?: number;
+  /** Batched mode: upload at once when this many changed 4 KB pages wait. Default 64. */
+  flushMaxPages?: number;
+  /** @deprecated use refreshMs */
   pollIntervalMs?: number;
+  /** @deprecated use flushMs */
   batchIntervalMs?: number;
+  /** @deprecated use flushMaxPages */
   batchMaxDirtyPages?: number;
   [key: string]: string | number | boolean | undefined;
 }

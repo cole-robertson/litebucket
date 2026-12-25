@@ -155,6 +155,13 @@ test('Cloud VFS strict CRUD, cold reopen, CoW branching, metrics, doctor, and sh
   assert.ok(shred.deleted_objects >= 1);
 });
 
+test('refresh and flush options reach the library, also under their old names', () => {
+  const params = (options) => Object.fromEntries(new URLSearchParams(databaseUri('a', options).split('?')[1]));
+  const wanted = { vfs: 'litebucket', refresh_ms: '1', flush_ms: '2', flush_max_pages: '3' };
+  assert.deepEqual(params({ refreshMs: 1, flushMs: 2, flushMaxPages: 3 }), wanted);
+  assert.deepEqual(params({ pollIntervalMs: 1, batchIntervalMs: 2, batchMaxDirtyPages: 3 }), wanted);
+});
+
 test('Cloud VFS batched mode + flushStaged() durability barrier', () => {
   const prefix = `node-batched/${crypto.randomUUID()}`;
   const db = openDatabase(prefix, { sync: 'batched', batchIntervalMs: 60000, diskCacheMb: 0 });

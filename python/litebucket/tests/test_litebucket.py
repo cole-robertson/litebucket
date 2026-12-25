@@ -100,6 +100,13 @@ class TestLiteBucketPython(unittest.TestCase):
         with self.assertRaises(ValueError):
             litebucket.database_uri("../escape")
 
+    def test_refresh_and_flush_options_reach_the_library(self) -> None:
+        wanted = "file:a?vfs=litebucket&refresh_ms=1&flush_ms=2&flush_max_pages=3"
+        self.assertEqual(litebucket.database_uri("a", refresh_ms=1, flush_ms=2, flush_max_pages=3), wanted)
+        # The names they had before, which did nothing.
+        old = litebucket.database_uri("a", poll_interval_ms=1, batch_interval_ms=2, batch_max_dirty_pages=3)
+        self.assertEqual(old, wanted)
+
     def test_overlay_session_and_speculative_runner(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

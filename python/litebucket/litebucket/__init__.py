@@ -47,9 +47,10 @@ _KEY_MAP = {
     "tenant_key_id": "tenant_key_id",
     "bucket": "bucket",
     "write_lease": "write_lease",
-    "poll_interval_ms": "poll_interval_ms",
-    "batch_interval_ms": "batch_interval_ms",
-    "batch_max_dirty_pages": "batch_max_dirty_pages",
+    # Older names. The library never knew them, so they had no effect until now.
+    "poll_interval_ms": "refresh_ms",
+    "batch_interval_ms": "flush_ms",
+    "batch_max_dirty_pages": "flush_max_pages",
 }
 
 
