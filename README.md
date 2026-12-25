@@ -247,6 +247,8 @@ litebucket pull --prefix litebucket/production --at=-10m -o restored.sqlite3
 
 > **Before you run `gc-branches`:** Clones that v0.8.0 or an older release made of a branch with a TTL still have that TTL, and `gc-branches` deletes them when it runs out. Read `litebucket gc-branches --dry-run` before every real run, and run `litebucket ttl --prefix <clone> --clear` on each clone you want to keep.
 
+> **Deleting for good:** An interrupted `shred` leaves objects behind, and nothing else removes them. For a legal deletion, repeat `shred` until it reports success.
+
 ## Caching, Warmup, Boot Packs & Verified WAN Performance (`v0.4.9`)
 
 LiteBucket uses one unified **RAM-first** cache & warmup model:

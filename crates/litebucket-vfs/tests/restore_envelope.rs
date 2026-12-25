@@ -8,7 +8,10 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3MetricsSnapshot};
-use litebucket_vfs::{EncryptionKey, S3SqliteDb, S3VfsOptions, restore_in_place_with_store};
+use litebucket_vfs::{
+    EncryptionKey, S3SqliteDb, S3VfsOptions, SnapshotManifest, branch_sqlite_prefix_with_store_ttl,
+    rekey_envelope_with_store, restore_in_place_with_store, set_branch_ttl_with_store,
+};
 
 #[derive(Default)]
 struct Bucket {
@@ -164,4 +167,68 @@ fn with_an_envelope() {
 #[test]
 fn with_an_envelope_large() {
     restore_and_go_on(Encryption::Envelope, Size::Large);
+}
+
+/// The manifest is the only place for the wrapped key, and for the `life` by which a reader notices that
+/// a database was replaced. Whatever writes a new manifest for the same database has to keep both.
+#[test]
+fn a_new_manifest_keeps_the_key_and_the_life() {
+    let bucket = Arc::new(Bucket::default());
+    let store = || Arc::clone(&bucket) as Arc<dyn BlockingObjectStore>;
+    let envelope = || key(Encryption::Envelope);
+    let db = open(&bucket, Encryption::Envelope);
+    let sql = "CREATE TABLE t(v TEXT); CREATE TABLE big(b BLOB); INSERT INTO big VALUES(zeroblob(17000000));";
+    db.conn().execute_batch(sql).unwrap();
+    db.compact_and_gc().unwrap();
+    drop(db);
+    branch_sqlite_prefix_with_store_ttl(store(), "app", "copy", None, false, envelope(), envelope(), true, None).unwrap();
+
+    let open_copy = |key: Option<EncryptionKey>| {
+        let mut opts = S3VfsOptions::new("copy");
+        opts.encryption_key = key;
+        opts.envelope_encryption = true;
+        S3SqliteDb::open_with_store(store(), opts).unwrap()
+    };
+    let manifest = || -> SnapshotManifest {
+        serde_json::from_slice(&bucket.get_object("copy/manifest.json").unwrap().body).unwrap()
+    };
+    let first = manifest();
+    assert!(first.life.is_some() && first.wrapped_dek.is_some());
+    let kept = |what: &str, same_key: bool| {
+        let now = manifest();
+        assert_eq!(now.life, first.life, "{what}");
+        assert!(now.wrapped_dek.is_some(), "{what}");
+        assert_eq!(now.wrapped_dek == first.wrapped_dek, same_key, "{what}");
+        now.snapshot_txid
+    };
+    let rows = |key: Option<EncryptionKey>| -> Vec<String> {
+        let db = open_copy(key);
+        let ok: String = db.conn().query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+        assert_eq!(ok, "ok");
+        let mut q = db.conn().prepare("SELECT v FROM t ORDER BY v").unwrap();
+        q.query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+    };
+
+    let db = open_copy(envelope());
+    db.conn().execute("INSERT INTO t VALUES('a')", []).unwrap();
+    let a = db.current_txid();
+    db.compact_and_gc().unwrap();
+    let compacted = kept("compaction", true);
+    db.conn().execute("INSERT INTO t VALUES('b')", []).unwrap();
+    drop(db);
+    assert_eq!(rows(envelope()), ["a", "b"]);
+
+    let pages = restore_in_place_with_store(store(), "copy", a, envelope()).unwrap().commit_pages;
+    assert!(pages > 4_096, "{pages} pages take the path without a new manifest");
+    assert!(kept("restore", true) > compacted, "restore wrote no manifest");
+    assert_eq!(rows(envelope()), ["a"]);
+    open_copy(envelope()).conn().execute("INSERT INTO t VALUES('c')", []).unwrap();
+    assert_eq!(rows(envelope()), ["a", "c"]);
+
+    set_branch_ttl_with_store(store(), "copy", Some(3_600)).unwrap();
+    kept("ttl", true);
+    let new_key = EncryptionKey::parse(&"5b".repeat(32)).unwrap();
+    rekey_envelope_with_store(store(), "copy", envelope().unwrap(), new_key.clone(), None).unwrap();
+    kept("rekey --envelope", false);
+    assert_eq!(rows(Some(new_key)), ["a", "c"]);
 }

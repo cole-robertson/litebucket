@@ -40,7 +40,7 @@ thread_local! {
     static LAST_VFS_ERROR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
-fn set_last_vfs_error(msg: impl Into<String>) {
+pub(crate) fn set_last_vfs_error(msg: impl Into<String>) {
     LAST_VFS_ERROR.with(|slot| {
         *slot.borrow_mut() = Some(msg.into());
     });
@@ -198,6 +198,15 @@ pub struct SnapshotManifest {
     /// txid whether its commit is in it, or somebody else's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_ltx: Option<u64>,
+    /// A random number for one life of the database: from the `branch`, `clone` or `push` that created it
+    /// to the next one with `--force`, or to `shred`. Compactions keep it. Whoever reads for a while finds
+    /// out by it that the database was replaced. Databases without it have none on both sides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub life: Option<u64>,
+}
+
+pub(crate) fn new_life() -> Option<u64> {
+    Some(uuid::Uuid::new_v4().as_u64_pair().0)
 }
 
 /// Pin marker stored under `{parent_prefix}/branches/{hash}.json` so parent compaction GC never
@@ -3787,6 +3796,7 @@ impl DbInner {
                         if prev.fork_txid.is_some() {
                             cas_manifest.fork_txid = prev.fork_txid;
                         }
+                        cas_manifest.life = prev.life;
                     }
                     let cas_bytes = serde_json::to_vec(&cas_manifest).unwrap();
                     match self.s3.put_if_match(&mkey, cas_bytes, &existing.etag) {
@@ -5893,6 +5903,7 @@ fn build_chunked_manifest_and_upload(
                 fork_parent_prefix: None,
                 fork_txid: None,
                 last_ltx: None,
+                life: None,
             },
             BTreeSet::new(),
         ));
@@ -6356,6 +6367,7 @@ fn build_chunked_manifest_and_upload(
             fork_parent_prefix: None,
             fork_txid: None,
             last_ltx: object_tags.get(format!("{prefix_slash}ltx/{txid:016x}.ltx").as_str()).copied(),
+            life: None,
         },
         structural_set,
     ))
@@ -6918,6 +6930,7 @@ fn compact_and_gc_detached(
                     if prev.fork_txid.is_some() {
                         cas_manifest.fork_txid = prev.fork_txid;
                     }
+                    cas_manifest.life = prev.life;
                 }
                 let cas_bytes = serde_json::to_vec(&cas_manifest).unwrap();
                 match s3.put_if_match(&mkey, cas_bytes, &existing.etag) {
@@ -7631,6 +7644,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
             fork_parent_prefix: None,
             fork_txid: None,
             last_ltx: None,
+            life: new_life(),
         };
         let manifest_json = serde_json::to_vec(&manifest).unwrap();
         let ltx_bytes = encode_chunk_commit_ltx(
@@ -8022,6 +8036,8 @@ fn pull_file(
     opts.warmup_mode = WarmupMode::Off;
     opts.disk_cache_bytes = 0;
     opts.encryption_key = encryption_key;
+    let source_ps = crate::ops::canonical_prefix_slash(prefix, true)?;
+    let source = crate::ops::read_manifest(store.as_ref(), &source_ps)?;
     let db = S3SqliteDb::open_with_store(store, opts)?;
 
     // Remote prefix is genuinely empty (`txid == 0 && commit_pages == 0`): return cleanly without
@@ -8253,6 +8269,8 @@ fn pull_file(
         }));
     }
     let pulled_checksum = acc_checksum;
+
+    crate::ops::ensure_same_life(s3.as_ref(), &source_ps, source.as_ref())?;
 
     // All of this before the copy gets its name. From then on, the app may open it and write.
     let found = open_local_sqlite(&tmp_path)
@@ -9121,6 +9139,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                             if prev.fork_txid.is_some() {
                                 cas_manifest.fork_txid = prev.fork_txid;
                             }
+                            cas_manifest.life = prev.life;
                         }
                         let cas_json = serde_json::to_vec(&cas_manifest).unwrap();
                         if s3.put_if_match(&mkey, cas_json, &existing.etag).is_ok() {
@@ -9633,6 +9652,9 @@ fn save_envelope_key(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
             fork_parent_prefix: g.manifest_fork_parent_prefix.clone(),
             fork_txid: g.manifest_fork_txid,
             last_ltx: None,
+            // As in every database that an app creates by opening it. Only `branch`, `clone` and `push`
+            // set one: they can put a database in the place of another.
+            life: None,
         };
         (Arc::clone(&g.s3), g.manifest_key(), seed)
     };
@@ -13086,6 +13108,7 @@ impl S3SqliteDb {
                 fork_parent_prefix: g.manifest_fork_parent_prefix.clone(),
                 fork_txid: g.manifest_fork_txid,
                 last_ltx: None,
+                life: None,
             });
         }
         let total_chunks = cp.div_ceil(chunk_pages);
@@ -13168,6 +13191,7 @@ impl S3SqliteDb {
             fork_parent_prefix: g.manifest_fork_parent_prefix.clone(),
             fork_txid: g.manifest_fork_txid,
             last_ltx: None,
+            life: None,
         })
     }
 
@@ -18170,6 +18194,7 @@ mod tests {
             fork_parent_prefix: None,
             fork_txid: None,
             last_ltx: None,
+            life: None,
         };
         let gc_res = gc_and_rollup_ltx_history_with_config(
             &store4,
@@ -19436,6 +19461,7 @@ mod tests {
             fork_parent_prefix: None,
             fork_txid: None,
             last_ltx: None,
+            life: None,
         };
         assert!(validate_snapshot_manifest(&base, "app/", false).is_ok());
 
@@ -19760,6 +19786,7 @@ mod tests {
             fork_parent_prefix: None,
             fork_txid: None,
             last_ltx: None,
+            life: None,
         };
         validate_snapshot_manifest(&manifest, "big/", false).unwrap();
     }
@@ -20500,6 +20527,7 @@ mod tests {
             fork_parent_prefix: None,
             fork_txid: None,
             last_ltx: None,
+            life: None,
         };
         store
             .put_object("ten-gb/manifest.json", serde_json::to_vec(&manifest).unwrap())
