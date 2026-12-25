@@ -39,6 +39,28 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// HTTP/1.1, which gives every request under way a connection of its own. AWS S3 and R2 speak nothing
+/// else. Endpoints that also offer HTTP/2 would get all requests on one connection, which small reads
+/// leave at 64 KB per round trip for the next big one.
+///
+/// `S3_HTTP2=1` offers HTTP/2, for an endpoint or proxy that needs it. The windows are fixed because the
+/// adaptive one is what gets stuck.
+pub(crate) fn choose_protocol(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    let http2 = std::env::var("S3_HTTP2").is_ok_and(|v| matches!(v.trim(), "1" | "true"));
+    protocol(builder, http2)
+}
+
+fn protocol(builder: reqwest::ClientBuilder, http2: bool) -> reqwest::ClientBuilder {
+    if !http2 {
+        return builder.http1_only();
+    }
+    builder
+        .http2_initial_stream_window_size(16 * 1024 * 1024)
+        .http2_initial_connection_window_size(64 * 1024 * 1024)
+        .http2_keep_alive_interval(Duration::from_secs(15))
+        .http2_keep_alive_while_idle(true)
+}
+
 /// The connections shared by every client with the same timeouts.
 struct Pool {
     connect_timeout: Duration,
@@ -48,7 +70,7 @@ struct Pool {
 
 impl Pool {
     fn build(connect_timeout: Duration) -> Result<reqwest::Client, S3Error> {
-        Ok(reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .pool_max_idle_per_host(MAX_IDLE)
             .pool_idle_timeout(Duration::from_secs(20))
@@ -56,9 +78,8 @@ impl Pool {
             .tcp_keepalive(Some(Duration::from_secs(15)))
             .tcp_keepalive_interval(Some(Duration::from_secs(5)))
             .tcp_keepalive_retries(3)
-            .http2_adaptive_window(true)
-            .connect_timeout(connect_timeout)
-            .build()?)
+            .connect_timeout(connect_timeout);
+        Ok(choose_protocol(builder).build()?)
     }
 
     /// Requests from now on use new connections. Those under way keep theirs. Any number of requests
@@ -663,6 +684,35 @@ mod tests {
             }
         });
         BlockingS3Client::new(config).unwrap().put_object("k", Vec::new()).unwrap();
+    }
+
+    /// What a client offers in its TLS hello, which is sent in the clear.
+    fn offers_http2(request: impl FnOnce(S3Config) + Send + 'static) -> bool {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = S3Config::local_dev();
+        config.endpoint = format!("https://{}", listener.local_addr().unwrap());
+        config.max_retries = 0;
+        std::thread::spawn(move || request(config));
+        let mut hello = [0; 4096];
+        let len = listener.accept().unwrap().0.read(&mut hello).unwrap();
+        let has = |name: &[u8]| hello[..len].windows(name.len()).any(|w| w == name);
+        assert!(has(b"\x08http/1.1"), "no protocol list in the hello");
+        has(b"\x02h2")
+    }
+
+    #[test]
+    fn both_clients_ask_for_http1_only() {
+        assert!(!offers_http2(|config| drop(BlockingS3Client::new(config).unwrap().get_object("k"))));
+        assert!(!offers_http2(|config| {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            drop(runtime.block_on(crate::S3Client::new(config).unwrap().get_object("k")));
+        }));
+        // What `S3_HTTP2=1` gets.
+        assert!(offers_http2(|config| {
+            let client = protocol(reqwest::Client::builder(), true).build().unwrap();
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            drop(runtime.block_on(client.get(&config.endpoint).send()));
+        }));
     }
 
     #[test]

@@ -144,4 +144,4 @@ Run `LITEBUCKET_SCALE_GB=2 scripts/bench-overlay-scale-rustfs.sh` to benchmark a
 | 4 concurrent worktrees × 400 cold reads under 16 MiB L2 eviction | 2.73 s (0 PUT/DELETE to source) |
 | Live moving-prod 3-way column merge (incl. 330 MiB invariant scan) | 2.63 s |
 
-Remote overlay mounts use LiteBucket's adaptive sequential readahead (`1 → 8 → 32 → 128 → 256` pages with async HTTP/2 pipelining): random point lookups and O(dirty) diffs fetch single 4 KiB pages, while full-table invariant scans or `materialize` ramp into pipelined chunk Range GETs (~22× faster than single-page fetching).
+Remote overlay mounts use LiteBucket's adaptive sequential readahead (`1 → 8 → 32 → 128 → 256` pages with the next ranges fetched ahead in parallel): random point lookups and O(dirty) diffs fetch single 4 KiB pages, while full-table invariant scans or `materialize` ramp into pipelined chunk Range GETs (~22× faster than single-page fetching).
