@@ -321,6 +321,22 @@ pub fn run_mutation_suite(seed_start: u64, seed_count: usize) -> Vec<MutantResul
         },
     ));
 
+    // 20. Trust the time of a file that was written in the current tick of the file clock -> a
+    //     commit and checkpoint in the same tick leaves the same time, and is never uploaded!
+    results.push(eval_mutant(
+        "trust_fresh_stamps",
+        "wal_replicator",
+        seed_start,
+        seed_count,
+        |seed| {
+            let m = WalReplicatorMutantHooks {
+                trust_fresh_stamps: true,
+                ..Default::default()
+            };
+            run_wal_replicator_world(seed, 35, base_faults, m, false)
+        },
+    ));
+
     results
 }
 

@@ -32,7 +32,7 @@ jobs:
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
   test-dst-mutants:
-    name: 9-World DST (450 seeds) & 19 Mutants
+    name: 9-World DST (450 seeds) & 20 Mutants
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -42,7 +42,7 @@ jobs:
         run: cargo build --release -p litebucket-sim
       - name: Run 9-world deterministic simulation (450 seeds)
         run: ./target/release/litebucket-sim run --world all
-      - name: Verify 19/19 fault-injection mutants killed
+      - name: Verify 20/20 fault-injection mutants killed
         run: ./target/release/litebucket-sim mutate --seeds 10
 
   test-node-sqlite:
