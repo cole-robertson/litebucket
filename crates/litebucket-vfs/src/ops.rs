@@ -1492,6 +1492,7 @@ fn ensure_no_active_child_branch_pins(
     let snaps_prefix = format!("{ps}snapshots/");
     let mut active_count = 0usize;
     let mut names = Vec::new();
+    let mut retired_keys = Vec::new();
     for p in &pins {
         let mut retired = false;
         let mut child_name: Option<String> = None;
@@ -1533,7 +1534,7 @@ fn ensure_no_active_child_branch_pins(
             }
         }
         if retired {
-            let _ = store.delete_object(&p.key);
+            retired_keys.push(&p.key);
             continue;
         }
         active_count += 1;
@@ -1552,6 +1553,11 @@ fn ensure_no_active_child_branch_pins(
         return Err(VfsError::S3(S3Error::Config(format!(
             "cannot shred or overwrite prefix '{display_prefix}': {detail} still pin its snapshot chunks (shred or compact child branches first)"
         ))));
+    }
+    // Not before it is clear that the caller goes ahead: until then `merge`, or a branch that is just
+    // being created, still needs them.
+    for key in retired_keys {
+        let _ = store.delete_object(key);
     }
     Ok(())
 }
