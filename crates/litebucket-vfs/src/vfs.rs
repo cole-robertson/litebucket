@@ -13451,7 +13451,9 @@ unsafe extern "C" fn main_unlock(file: *mut ffi::sqlite3_file, e_lock: c_int) ->
             let trigger_bg = {
                 let mut g = state.inner.lock();
                 if g.writer_owner == Some(file_id) {
-                    if !matches!(plan, UnlockPlan::KeepSlot) {
+                    if matches!(plan, UnlockPlan::KeepSlot) {
+                        g.writer_lock_level = e_lock; // no longer `PENDING`: let readers in
+                    } else {
                         g.writer_owner = None;
                         g.writer_lock_level = ffi::SQLITE_LOCK_NONE;
                         g.writer_base_commits = None;
