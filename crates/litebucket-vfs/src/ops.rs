@@ -1026,6 +1026,19 @@ pub fn rekey_prefix_with_store_hooks(
     previous_key: Option<EncryptionKey>,
     mutant_hooks: crate::vfs::VfsMutantHooks,
 ) -> Result<RekeyReport, VfsError> {
+    rekey_prefix_wrapped(store, prefix, new_key, previous_key, mutant_hooks, None)
+}
+
+/// `wrapped_dek` is `new_key` in wrapped form, for a database that keeps its key in the manifest. It is
+/// published in the same PUT as the chunks it encrypts: nobody else knows the key yet.
+fn rekey_prefix_wrapped(
+    store: Arc<dyn BlockingObjectStore>,
+    prefix: &str,
+    new_key: EncryptionKey,
+    previous_key: Option<EncryptionKey>,
+    mutant_hooks: crate::vfs::VfsMutantHooks,
+    wrapped_dek: Option<crate::crypto::WrappedDek>,
+) -> Result<RekeyReport, VfsError> {
     let migrating_from_plaintext = previous_key.is_none();
     let reader_key = match previous_key {
         Some(prev) => new_key.clone().with_previous(prev),
@@ -1058,6 +1071,7 @@ pub fn rekey_prefix_with_store_hooks(
     still_at(prev_txid, db.current_txid(), &what)?;
     drop(db);
 
+    let manifest = SnapshotManifest { wrapped_dek, ..manifest };
     let manifest_json = serde_json::to_vec(&manifest).unwrap();
     let ltx_bytes = encode_chunk_commit_ltx(
         manifest.page_size,
@@ -2306,6 +2320,9 @@ pub fn rekey_envelope_with_store(
 ) -> Result<EnvelopeRekeyReport, VfsError> {
     let ps = canonical_prefix_slash(prefix, false)?;
     let mkey = format!("{ps}manifest.json");
+    // A run that was killed may have left the database under `new_kek` already. Running it again then
+    // has to work.
+    let current_kek = current_kek.with_previous(new_kek.clone());
 
     // Fast path: 1-PUT atomic `If-Match` CAS re-wrap of existing `wrapped_dek`!
     for _ in 0..4 {
@@ -2351,26 +2368,35 @@ pub fn rekey_envelope_with_store(
 
     // One-time migration: direct-key (or plaintext) DB -> envelope-encrypted DB with random DEK.
     let dek = EncryptionKey::generate_random();
-    let rekey_rep = rekey_prefix_with_store(
-        Arc::clone(&store),
-        prefix,
-        dek.clone(),
-        Some(current_kek),
-    )?;
     let wrapped = new_kek
         .wrap_dek(&dek, prefix, new_kek_id.clone())
         .map_err(|e| VfsError::Ltx(crate::ltx::LtxError::Crypto(e)))?;
+    let rekey_rep = rekey_prefix_wrapped(
+        Arc::clone(&store),
+        prefix,
+        dek,
+        Some(current_kek),
+        crate::vfs::VfsMutantHooks::default(),
+        Some(wrapped.clone()),
+    )?;
 
+    // The commit above carries the key. `branch` and `promote` read it from `manifest.json`, so make
+    // sure that it is there too.
     for _ in 0..4 {
         let existing = store.get_object(&mkey)?;
         let mut manifest: SnapshotManifest =
             serde_json::from_slice(&existing.body).map_err(|e| {
                 VfsError::S3(S3Error::Config(format!("invalid snapshot manifest: {e}")))
             })?;
-        manifest.wrapped_dek = Some(wrapped.clone());
-        manifest.updated_at_ms = Utc::now().timestamp_millis();
-        let body = serde_json::to_vec(&manifest).unwrap();
-        match store.put_if_match(&mkey, body, &existing.etag) {
+        let written = if manifest.wrapped_dek.is_some() {
+            Ok(String::new())
+        } else {
+            manifest.wrapped_dek = Some(wrapped.clone());
+            manifest.updated_at_ms = Utc::now().timestamp_millis();
+            let body = serde_json::to_vec(&manifest).unwrap();
+            store.put_if_match(&mkey, body, &existing.etag)
+        };
+        match written {
             Ok(_) => {
                 crate::vfs::invalidate_prefetched_prefix(prefix);
                 return Ok(EnvelopeRekeyReport {
@@ -2378,7 +2404,7 @@ pub fn rekey_envelope_with_store(
                     mode: "migrated_to_envelope".to_string(),
                     txid: rekey_rep.new_txid,
                     chunks_rewritten: rekey_rep.chunks_reencrypted,
-                    s3_puts: rekey_rep.chunks_reencrypted + 3,
+                    s3_puts: rekey_rep.chunks_reencrypted + 2,
                     kek_id: new_kek_id,
                 });
             }

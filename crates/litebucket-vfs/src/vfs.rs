@@ -1832,6 +1832,34 @@ impl DbInner {
         self.sync_fast_read();
     }
 
+    /// `rekey --envelope` publishes a database's first wrapped key in the commit it encrypts. Until
+    /// `manifest.json` has it as well, this is the only place to find it.
+    fn adopt_wrapped_dek(&mut self, manifest: &SnapshotManifest) -> Result<(), VfsError> {
+        let (None, Some(wd)) = (&self.manifest_wrapped_dek, &manifest.wrapped_dek) else {
+            return Ok(());
+        };
+        let Some(kek) = self.kek_encryption_key.as_ref().or(self.encryption_key.as_ref()) else {
+            return Err(VfsError::Ltx(LtxError::Crypto("encryption key required to unwrap manifest DEK".into())));
+        };
+        let mut dek =
+            kek.unwrap_dek(wd, &self.prefix).map_err(|e| VfsError::Ltx(LtxError::Crypto(e)))?;
+        if let Some(old) = self.encryption_key.take() {
+            dek = dek.with_previous(old); // for the commits before this one
+        }
+        self.dirty_pages.set_encryption_key(Some(dek.clone()));
+        self.encryption_key = Some(dek);
+        self.manifest_wrapped_dek = Some(wd.clone());
+        Ok(())
+    }
+
+    /// For a process that was running when the database got its new key. Without it, its next read of a page
+    /// fails to decrypt, which is what should happen until it is restarted with the new key.
+    fn adopt_wrapped_dek_or_warn(&mut self, manifest: &SnapshotManifest) {
+        if let Err(e) = self.adopt_wrapped_dek(manifest) {
+            warn!(prefix = %self.prefix, error = %e, "this database has a new encryption key; restart with it");
+        }
+    }
+
     fn apply_chunk_manifest(&mut self, manifest: &SnapshotManifest, is_initial: bool) {
         if self.pin_txid.is_some() {
             self.base_manifest_override = Some(manifest.clone());
@@ -1876,6 +1904,7 @@ impl DbInner {
                         && validate_snapshot_manifest(&manifest, &ps, self.require_encrypted())
                             .is_ok()
                     {
+                        self.adopt_wrapped_dek_or_warn(&manifest);
                         self.apply_chunk_manifest(&manifest, false);
                         applied += 1;
                     }
@@ -2415,6 +2444,7 @@ impl DbInner {
                         VfsError::S3(S3Error::Config(format!("invalid chunk commit manifest: {e}")))
                     })?;
                     validate_snapshot_manifest(&m, &prefix_slash, require_encrypted)?;
+                    self.adopt_wrapped_dek(&m)?;
                     self.apply_chunk_manifest(&m, false);
                     saw_full_base = true;
                     damaged = None; // a whole version: nothing before it matters
@@ -2676,6 +2706,7 @@ impl DbInner {
                     })?;
                     let ps = self.prefix_slash();
                     validate_snapshot_manifest(&m, &ps, self.require_encrypted())?;
+                    self.adopt_wrapped_dek_or_warn(&m);
                     self.apply_chunk_manifest(&m, false);
                 } else {
                     if inline_body.is_some() {
