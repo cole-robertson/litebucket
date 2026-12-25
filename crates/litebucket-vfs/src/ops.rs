@@ -804,6 +804,7 @@ pub fn restore_in_place_with_store(
     let key = format!("{ps}ltx/{next_txid:016x}.ltx");
     let (old_commit_pages, uploaded) = if old_db.commit_pages_count() <= DEFAULT_SNAPSHOT_CHUNK_PAGES {
         let (page_size, cp, pages) = old_db.snapshot_all_pages()?;
+        let data_key = old_db.data_key();
         drop(old_db);
         let now_ms = Utc::now().timestamp_millis();
         let ltx_bytes = encode_ltx_with_key(
@@ -814,7 +815,7 @@ pub fn restore_in_place_with_store(
             next_txid,
             now_ms,
             &pages,
-            encryption_key.as_ref(),
+            data_key.as_ref(),
         )?;
         let len = ltx_bytes.len();
         store.put_if_none_match(&key, ltx_bytes)?;
@@ -844,11 +845,16 @@ pub fn restore_in_place_with_store(
                     }
                 }
                 Ok(existing) => {
-                    if let Ok(cur) = serde_json::from_slice::<SnapshotManifest>(&existing.body)
-                        && cur.snapshot_txid >= next_txid {
+                    let mut manifest = manifest.clone();
+                    if let Ok(cur) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
+                        if cur.snapshot_txid >= next_txid {
                             break;
                         }
-                    if store.put_if_match(&mkey, manifest_json.clone(), &existing.etag).is_ok() {
+                        // This is the only place that has the key of an envelope-encrypted database.
+                        manifest.wrapped_dek = cur.wrapped_dek;
+                    }
+                    let manifest_json = serde_json::to_vec(&manifest).unwrap();
+                    if store.put_if_match(&mkey, manifest_json, &existing.etag).is_ok() {
                         break;
                     }
                 }
