@@ -1087,6 +1087,13 @@ impl LocalBranchRepo {
         // Fork the writable branch file directly from the immutable base snapshot (instant reflink
         // on APFS/Btrfs/XFS with 0 bytes copied, or fast clean copy on ext4!).
         let dst_path = self.branches_dir().join(format!("{clean}.sqlite3"));
+        let cat = self.open_catalog()?;
+        // `gc` may still have to remove the file of an earlier branch with this name. Take the path
+        // off its list first, or it would remove the file we are about to create.
+        cat.execute(
+            "DELETE FROM gc_unlinks WHERE path = ?1",
+            params![dst_path.display().to_string()],
+        )?;
         let _ = remove_sqlite_and_sidecars(&dst_path);
         let (strategy, bytes_copied) =
             clone_immutable_snapshot_to_writable(Path::new(&base_rev.snapshot_path), &dst_path)?;
@@ -1095,10 +1102,12 @@ impl LocalBranchRepo {
         let ttl = ttl_secs.filter(|&s| s > 0);
         let expires_at_ms = ttl.map(|s| now_ms.saturating_add((s as i64).saturating_mul(1_000)));
 
-        let cat = self.open_catalog()?;
-        cat.execute(
+        // Nothing pins the base revision until this row exists, so `gc` or `prune` may have removed
+        // it while we copied. A branch without its base can never be merged: fail instead.
+        let created = cat.execute(
             "INSERT OR REPLACE INTO branches (name, path, parent_branch, fork_rev_id, head_rev_id, strategy, bytes_copied, ttl_secs, expires_at_ms, created_at_ms, status)
-             VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8, ?9, 'active')",
+             SELECT ?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8, ?9, 'active'
+             WHERE EXISTS (SELECT 1 FROM revisions WHERE rev_id = ?4)",
             params![
                 clean,
                 dst_path.display().to_string(),
@@ -1111,6 +1120,13 @@ impl LocalBranchRepo {
                 now_ms
             ],
         )?;
+        if created == 0 {
+            let _ = remove_sqlite_and_sidecars(&dst_path);
+            return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+                "base revision '{}' was garbage-collected while branch '{clean}' was being created; try again",
+                base_rev.rev_id
+            ))));
+        }
 
         Ok(LocalBranchInfo {
             name: clean,
@@ -2000,46 +2016,61 @@ impl LocalBranchRepo {
 
     /// Reap expired TTL branches AND safely garbage-collect unreferenced `fork:*` revision snapshots
     /// while NEVER deleting any ancestor pinned by an active branch or named user checkpoint!
+    ///
+    /// Everything is decided and recorded in ONE catalog transaction, and files are removed after it
+    /// commits. A crash can leave files (listed in `gc_unlinks`, and removed by the next `gc`), but
+    /// never a catalog row that points at a missing file.
     pub fn gc_branches(
         &self,
         now_ms_override: Option<i64>,
         dry_run: bool,
     ) -> Result<LocalGcReport, VfsError> {
         let now_ms = now_ms_override.unwrap_or_else(|| Utc::now().timestamp_millis());
-        let branches = self.list_branches()?;
         let mut expired_branches = 0usize;
         let mut reaped_branches = Vec::new();
         let mut skipped_live_children = Vec::new();
 
-        for b in &branches {
-            if b.name == "main" {
-                continue;
-            }
-            let Some(exp) = b.expires_at_ms else {
-                continue;
-            };
-            if exp > now_ms {
+        // Take the write lock BEFORE reading, so that a TTL extended or a child created while we
+        // waited for it counts. A dry run only needs one consistent read.
+        let mut conn = self.open_catalog()?;
+        let cat = conn.transaction_with_behavior(if dry_run {
+            rusqlite::TransactionBehavior::Deferred
+        } else {
+            rusqlite::TransactionBehavior::Immediate
+        })?;
+        let branches = {
+            let mut s = cat.prepare(
+                "SELECT name, path, parent_branch, expires_at_ms FROM branches WHERE status = 'active'",
+            )?;
+            s.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        let parents: BTreeSet<&str> = branches.iter().filter_map(|b| b.2.as_deref()).collect();
+        for (name, path, _, expires_at_ms) in &branches {
+            if name == "main" || expires_at_ms.is_none_or(|exp| exp > now_ms) {
                 continue;
             }
             expired_branches += 1;
-            let has_child = branches
-                .iter()
-                .any(|other| other.parent_branch.as_deref() == Some(b.name.as_str()));
-            if has_child {
-                skipped_live_children.push(b.name.clone());
+            if parents.contains(name.as_str()) {
+                skipped_live_children.push(name.clone());
                 continue;
             }
-            if dry_run {
-                reaped_branches.push(b.name.clone());
-                continue;
+            if !dry_run {
+                cat.prepare_cached("UPDATE branches SET status = 'deleted' WHERE name = ?1")?
+                    .execute(params![name])?;
+                list_for_unlink(&cat, path, "branch")?;
             }
-            self.shred_branch(&b.name)?;
-            reaped_branches.push(b.name.clone());
+            reaped_branches.push(name.clone());
         }
 
         // Reclaim auto-created `fork:*` ancestor snapshots no longer pinned by any active branch or open PR!
-        let mut reclaimed_revisions = 0usize;
-        let cat = self.open_catalog()?;
         let mut pinned_revs: BTreeSet<String> = BTreeSet::new();
         {
             let mut s = cat.prepare(
@@ -2099,14 +2130,20 @@ impl LocalBranchRepo {
                 }
             }
         }
-        for (rid, sp) in orphan_revs {
-            reclaimed_revisions += 1;
-            if !dry_run {
-                let _ = fs::remove_file(&sp);
-                let _ = cat.execute("DELETE FROM revisions WHERE rev_id = ?1", params![rid]);
+        let reclaimed_revisions = orphan_revs.len();
+        if dry_run {
+            cat.rollback()?;
+        } else {
+            for (rid, sp) in &orphan_revs {
+                cat.prepare_cached("DELETE FROM revisions WHERE rev_id = ?1")?
+                    .execute(params![rid])?;
+                list_for_unlink(&cat, sp, "revision")?;
             }
-        }
-        if !dry_run {
+            cat.commit()?;
+            // The branches are gone. A failure from here on only leaves files for the next `gc`.
+            if let Err(e) = self.finish_unlinks(&mut conn) {
+                tracing::warn!(error = %e, "gc could not remove all files; the next gc will retry");
+            }
             self.sweep_orphan_tmp_files();
         }
 
@@ -2119,6 +2156,66 @@ impl LocalBranchRepo {
             reclaimed_revisions,
             dry_run,
         })
+    }
+
+    /// Remove the files listed in `gc_unlinks`: those of the `gc` that calls this, and any that a
+    /// killed `gc` or `prune` left behind. A file that can't be removed stays on the list.
+    fn finish_unlinks(&self, conn: &mut Connection) -> Result<(), VfsError> {
+        let listed = |c: &Connection, kind: &str| -> rusqlite::Result<Vec<String>> {
+            c.prepare("SELECT path FROM gc_unlinks WHERE kind = ?1")?
+                .query_map(params![kind], |r| r.get(0))?
+                .collect()
+        };
+        // Revision file names are never used twice, so nobody can need these again: no lock.
+        let revisions = listed(conn, "revision")?;
+        let mut done = revisions.clone();
+        done.retain(|path| match remove_revision_files(Path::new(path)) {
+            Ok(_) => true,
+            Err(e) => {
+                tracing::warn!(path, error = %e, "gc could not remove a file; the next gc will retry");
+                false
+            }
+        });
+
+        if !revisions.is_empty() || !listed(conn, "branch")?.is_empty() {
+            // Losing this commit to a power cut only repeats the work, so it needs no fsync.
+            conn.execute_batch("PRAGMA synchronous = NORMAL;")?;
+            // A branch name CAN be used again. `branch` takes its path off the list before it
+            // creates the file, so whatever is listed while we hold the write lock is garbage.
+            // Only rename under the lock: unlinking a large file is slow and blocks other writers.
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            // Releases without `gc_unlinks` don't take their path off the list. Never touch theirs.
+            tx.execute(
+                "DELETE FROM gc_unlinks WHERE path IN (SELECT path FROM branches WHERE status = 'active')",
+                [],
+            )?;
+            for path in listed(&tx, "branch")? {
+                let moved = ["", "-wal", "-shm"].iter().all(|suffix| {
+                    let from = with_suffix(Path::new(&path), suffix);
+                    match fs::rename(&from, with_suffix(&from, REAPED_SUFFIX)) {
+                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                            tracing::warn!(path, error = %e, "gc could not remove a file; the next gc will retry");
+                            false
+                        }
+                        _ => true,
+                    }
+                });
+                if moved {
+                    done.push(path);
+                }
+            }
+            unlist(&tx, &done)?;
+            tx.commit()?;
+        }
+
+        // Only the rename above creates this suffix, always on a file whose branch is deleted and
+        // committed as such. So all of these are garbage, whichever process moved them.
+        for ent in fs::read_dir(self.branches_dir()).into_iter().flatten().flatten() {
+            if ent.file_name().to_string_lossy().ends_with(REAPED_SUFFIX) {
+                let _ = fs::remove_file(ent.path());
+            }
+        }
+        Ok(())
     }
 
     /// Safely prune superseded checkpoint revisions on `branch` (optionally restricted to
@@ -2324,15 +2421,17 @@ impl LocalBranchRepo {
         }
 
         if !dry_run && !candidates.is_empty() {
-            for (rid, _, _) in &candidates {
-                tx.execute(
+            // Newest first: a pruned child is gone before its parent, so only survivors are updated.
+            for (rid, path, _) in candidates.iter().rev() {
+                tx.prepare_cached(
                     "UPDATE revisions SET parent_rev_id = NULL WHERE parent_rev_id = ?1",
-                    params![rid],
-                )?;
-                tx.execute("DELETE FROM revisions WHERE rev_id = ?1", params![rid])?;
+                )?
+                .execute(params![rid])?;
+                tx.prepare_cached("DELETE FROM revisions WHERE rev_id = ?1")?
+                    .execute(params![rid])?;
+                list_for_unlink(&tx, &path.display().to_string(), "revision")?;
             }
             tx.commit()?;
-            let _ = cat.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
         } else {
             tx.rollback()?;
         }
@@ -2340,6 +2439,7 @@ impl LocalBranchRepo {
         let mut reclaimed_bytes = 0u64;
         let mut pruned_rev_ids = Vec::with_capacity(candidates.len());
         let mut unlink_errors = Vec::new();
+        let mut done = Vec::new();
 
         for (rid, safe_p, bytes_copied) in candidates {
             pruned_rev_ids.push(rid.clone());
@@ -2350,13 +2450,12 @@ impl LocalBranchRepo {
                 reclaimed_bytes = reclaimed_bytes.saturating_add(disk_size);
                 continue;
             }
-            match fs::remove_file(&safe_p) {
-                Ok(()) => {
-                    reclaimed_bytes = reclaimed_bytes.saturating_add(disk_size);
-                    let _ = remove_sqlite_and_sidecars(&safe_p);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    let _ = remove_sqlite_and_sidecars(&safe_p);
+            match remove_revision_files(&safe_p) {
+                Ok(existed) => {
+                    if existed {
+                        reclaimed_bytes = reclaimed_bytes.saturating_add(disk_size);
+                    }
+                    done.push(safe_p.display().to_string());
                 }
                 Err(e) => {
                     unlink_errors.push(format!("{rid}: {e}"));
@@ -2365,6 +2464,18 @@ impl LocalBranchRepo {
         }
 
         if !dry_run {
+            if !done.is_empty() {
+                // As in `finish_unlinks`: losing this commit only repeats the work. Whatever is
+                // still listed (we were killed, or this or an unlink failed) goes with the next `gc`.
+                let unlisted = cat
+                    .execute_batch("PRAGMA synchronous = NORMAL; BEGIN IMMEDIATE;")
+                    .and_then(|()| unlist(&cat, &done))
+                    .and_then(|()| cat.execute_batch("COMMIT;"));
+                if let Err(e) = unlisted {
+                    tracing::warn!(error = %e, "prune could not update gc_unlinks; the next gc will");
+                }
+                let _ = cat.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+            }
             self.sweep_orphan_tmp_files();
         }
 
@@ -4404,6 +4515,30 @@ fn check_same_branch(
     })
 }
 
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut p = path.as_os_str().to_os_string();
+    p.push(suffix);
+    PathBuf::from(p)
+}
+
+/// Remove a revision's snapshot, its SQLite sidecars and its Merkle index. Returns whether the
+/// snapshot was still there.
+fn remove_revision_files(snapshot: &Path) -> std::io::Result<bool> {
+    let existed = match fs::remove_file(snapshot) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
+    for sidecar in [
+        with_suffix(snapshot, "-wal"),
+        with_suffix(snapshot, "-shm"),
+        snapshot.with_extension("merkle.json"),
+    ] {
+        let _ = fs::remove_file(sidecar);
+    }
+    Ok(existed)
+}
+
 fn remove_sqlite_and_sidecars(path: &Path) -> std::io::Result<()> {
     let _ = fs::remove_file(path);
     let mut wal = path.as_os_str().to_os_string();
@@ -4566,7 +4701,8 @@ fn ensure_catalog_schema(cat: &Connection) -> Result<(), VfsError> {
             detail TEXT
          );",
     )?;
-    // Additive columns for pre-PR#14 catalogs (silently ignored when already present).
+    // Additive changes for older catalogs (silently ignored when already present, or when the
+    // catalog is read-only: reading needs none of them).
     for alter in [
         "ALTER TABLE revisions ADD COLUMN sha256 TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE data_prs ADD COLUMN reviewed_rev_id TEXT NOT NULL DEFAULT ''",
@@ -4576,6 +4712,39 @@ fn ensure_catalog_schema(cat: &Connection) -> Result<(), VfsError> {
         "ALTER TABLE data_prs ADD COLUMN validate_sql_json TEXT NOT NULL DEFAULT '[]'",
     ] {
         let _ = cat.execute(alter, []);
+    }
+    // - `prune` looks up the children of every revision it removes.
+    // - `gc_unlinks` holds the files of deleted branches and revisions that are yet to be removed.
+    // One transaction, so that an older catalog pays for one commit, once.
+    if let Ok(tx) = cat.unchecked_transaction() {
+        let _ = tx
+            .execute_batch(
+                "CREATE INDEX IF NOT EXISTS revisions_parent ON revisions(parent_rev_id);
+                 CREATE TABLE IF NOT EXISTS gc_unlinks (
+                    path TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL
+                 ) WITHOUT ROWID;",
+            )
+            .and_then(|()| tx.commit());
+    }
+    Ok(())
+}
+
+/// Added to the name of a deleted branch's files between the commit and the unlink. Branch files
+/// end in `.sqlite3`, `-wal` or `-shm`, so no live file can have it.
+const REAPED_SUFFIX: &str = ".reaped";
+
+/// List a file for removal, in the transaction that deletes its catalog row.
+fn list_for_unlink(tx: &Connection, path: &str, kind: &str) -> rusqlite::Result<()> {
+    tx.prepare_cached("INSERT OR REPLACE INTO gc_unlinks (path, kind) VALUES (?1, ?2)")?
+        .execute(params![path, kind])?;
+    Ok(())
+}
+
+fn unlist(tx: &Connection, paths: &[String]) -> rusqlite::Result<()> {
+    let mut s = tx.prepare("DELETE FROM gc_unlinks WHERE path = ?1")?;
+    for p in paths {
+        s.execute(params![p])?;
     }
     Ok(())
 }
