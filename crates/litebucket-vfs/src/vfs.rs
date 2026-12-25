@@ -3609,6 +3609,10 @@ impl DbInner {
             }
             keep
         });
+        if self.unsettled_commits.len() < before {
+            // Tables that they made or moved: others can have the same schema version for something else.
+            self.shift_schema();
+        }
         if self.unsettled_commits.len() < before && !forget {
             self.loss_unreported = true;
             *losses_by_prefix().lock().entry(self.prefix.trim_matches('/').to_string()).or_default() += 1;
