@@ -1738,9 +1738,10 @@ struct DbInner {
     compactions: u64,
     gc_deleted_files: u64,
     fenced: bool,
-    /// The last look at the bucket failed, so other nodes may be ahead of this one, whatever the
-    /// write lease says. A commit then checks the manifest even with a fresh lease.
+    /// The last look at the bucket failed, and that has been logged.
     may_be_behind: bool,
+    /// The manifest of the last [`Self::check_not_behind_compacted_snapshot`]: ETag and snapshot txid.
+    checked_manifest: Option<(String, u64)>,
     fenced_events: u64,
     stale_pcache_blocks: u64,
     lease_handoffs: u64,
@@ -3682,57 +3683,42 @@ impl DbInner {
         }
     }
 
+    /// After an upload to `key` (`next_txid`): is it part of the history? Others may have used that txid,
+    /// compacted and cleaned up without us, even while we hold the write lease. Then S3 took our upload
+    /// under a txid that is in the past, and nobody would ever read it: remove it and fence.
+    ///
+    /// `seen`: the manifest of the last check, so that an unchanged one costs no download.
     fn check_not_behind_compacted_snapshot(
         s3: &dyn BlockingObjectStore,
         manifest_key: &str,
         key: &str,
         next_txid: u64,
         tag: u64,
+        seen: &mut Option<(String, u64)>,
     ) -> Result<(), VfsError> {
-        Self::check_not_behind_compacted_snapshot_conditional(
-            s3,
-            manifest_key,
-            key,
-            next_txid,
-            tag,
-            None,
-        )
-    }
-
-    fn check_not_behind_compacted_snapshot_conditional(
-        s3: &dyn BlockingObjectStore,
-        manifest_key: &str,
-        key: &str,
-        next_txid: u64,
-        tag: u64,
-        prev_manifest_etag: Option<(&str, u64)>,
-    ) -> Result<(), VfsError> {
-        let obj_opt = if let Some((etag, etag_snapshot_txid)) = prev_manifest_etag
-            && etag_snapshot_txid < next_txid
-        {
-            s3.get_object_if_none_match(manifest_key, etag)
-        } else {
-            s3.get_object(manifest_key).map(Some)
-        };
-        match obj_opt {
-            Ok(None) => Ok(()), // 304 Not Modified: manifest unchanged & snapshot_txid < next_txid!
-            Ok(Some(obj)) => {
-                if let Ok(m) = serde_json::from_slice::<SnapshotManifest>(&obj.body)
-                    && m.snapshot_txid >= next_txid
-                {
-                    if m.snapshot_txid == next_txid && m.last_ltx == Some(tag) {
-                        return Ok(()); // Somebody compacted right after our upload, and it is in there.
-                    }
-                    // A long-paused zombie wrote a txid whose original LTX file was already
-                    // compacted into `manifest.json` and GC'd! Remove the ghost LTX and fence!
-                    let _ = s3.delete_object(key);
-                    return Err(VfsError::Fenced);
-                }
-                Ok(())
+        let found = match seen {
+            Some((etag, snapshot_txid)) if *snapshot_txid < next_txid => {
+                s3.get_object_if_none_match(manifest_key, etag)
             }
-            Err(S3Error::NotFound(_)) => Ok(()),
-            Err(e) => Err(VfsError::S3(e)),
+            _ => s3.get_object(manifest_key).map(Some),
+        };
+        let obj = match found {
+            Ok(Some(obj)) => obj,
+            Ok(None) | Err(S3Error::NotFound(_)) => return Ok(()),
+            Err(e) => return Err(VfsError::S3(e)),
+        };
+        let Ok(m) = serde_json::from_slice::<SnapshotManifest>(&obj.body) else {
+            return Ok(());
+        };
+        *seen = Some((obj.etag, m.snapshot_txid));
+        if m.snapshot_txid < next_txid {
+            return Ok(());
         }
+        if m.snapshot_txid == next_txid && m.last_ltx == Some(tag) {
+            return Ok(()); // Somebody compacted right after our upload, and it is in there.
+        }
+        let _ = s3.delete_object(key);
+        Err(VfsError::Fenced)
     }
 
     fn maybe_auto_compact(&mut self) {
@@ -9374,6 +9360,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                     &ltx_key,
                     next_txid,
                     tag,
+                    &mut None,
                 ),
                 Err(S3Error::PreconditionFailed(_)) => Err(VfsError::Fenced),
                 Err(e) => Err(VfsError::S3(e)),
@@ -9748,21 +9735,11 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         let mkey = g.manifest_key();
         let s3 = Arc::clone(&g.s3);
         let prefix = g.prefix.clone();
-        let prev_manifest_etag = g.last_manifest_etag.clone();
-        let lease_deadline = if g.write_lease_enabled && !g.may_be_behind {
-            g.lease_held_until
-        } else {
-            None
-        };
-        let lease_margin = Duration::from_millis(((g.write_lease_ttl_ms as u64) / 2).max(1_500));
+        let mut seen = g.checked_manifest.clone();
         drop(g);
 
         // Blocking network PUT runs WITHOUT holding DbInner's Mutex!
-        // When we hold a fresh distributed write lease (well within safety margin), no peer can
-        // compact/GC ahead of us — saving a full WAN RTT (1-RTT Strict commits!). Otherwise, verify
-        // `manifest.snapshot_txid < next_txid` via conditional `304 Not Modified` GET so a paused
-        // zombie can never hide a ghost LTX behind a compacted snapshot. A handle that couldn't
-        // catch up verifies too: a peer may have moved on without the lease.
+        // Then the upload has to turn out to be part of the history, whatever the write lease says.
         let verified_res: Result<(), VfsError> = match save_envelope_key(inner) {
             Err(e) => Err(e),
             Ok(()) => match put_commit_ltx_resolving_ambiguity(
@@ -9771,23 +9748,14 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                 &key,
                 ltx_bytes,
             ) {
-                Ok(_) => {
-                    let lease_still_fresh = lease_deadline
-                        .map(|deadline| Instant::now() + lease_margin < deadline)
-                        .unwrap_or(false);
-                    if lease_still_fresh {
-                        Ok(())
-                    } else {
-                        DbInner::check_not_behind_compacted_snapshot_conditional(
-                            s3.as_ref(),
-                            &mkey,
-                            &key,
-                            next_txid,
-                            hdr.tag(),
-                            prev_manifest_etag.as_ref().map(|(e, t)| (e.as_str(), *t)),
-                        )
-                    }
-                }
+                Ok(_) => DbInner::check_not_behind_compacted_snapshot(
+                    s3.as_ref(),
+                    &mkey,
+                    &key,
+                    next_txid,
+                    hdr.tag(),
+                    &mut seen,
+                ),
                 Err(S3Error::PreconditionFailed(_)) => Err(VfsError::Fenced),
                 Err(e) => Err(VfsError::S3(e)),
             },
@@ -9832,9 +9800,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                 g.writer_base_commits = Some(g.commits);
                 g.flushes += 1;
                 g.fenced = false;
-                if lease_deadline.is_none() {
-                    g.may_be_behind = false; // the manifest was checked
-                }
+                g.checked_manifest = seen;
                 g.last_write_at = Some(Instant::now());
                 g.standby_unchanged_polls = 0;
                 g.maybe_auto_compact();
@@ -10181,6 +10147,7 @@ fn flush_staged_unlocked_impl(
                         &key_p,
                         txid_p,
                         hdr_p.tag(),
+                        &mut None,
                     ) {
                         if matches!(e, VfsError::Fenced) {
                             let mut g = wait_for_commit_publish_slot(inner);
@@ -10280,7 +10247,7 @@ fn flush_staged_unlocked_impl(
         }
     }
 
-    let (s3, key, mkey, ltx_bytes, hdr, next_txid, new_commit_pages, prefix, lease_deadline, lease_margin) = {
+    let (s3, key, mkey, ltx_bytes, hdr, next_txid, new_commit_pages, prefix, mut seen) = {
         let mut g = inner.lock();
         if !g.has_staged() {
             return Ok(false);
@@ -10312,12 +10279,6 @@ fn flush_staged_unlocked_impl(
         }
         let key = g.ltx_key(next_txid);
         let mkey = g.manifest_key();
-        let lease_deadline = if g.write_lease_enabled && !g.may_be_behind && !g.fenced {
-            g.lease_held_until
-        } else {
-            None
-        };
-        let lease_margin = Duration::from_millis(((g.write_lease_ttl_ms as u64) / 2).max(1_500));
         g.flushing_pages = std::mem::take(&mut g.staged_pages);
         g.flushing_commit_pages = g.staged_commit_pages.take();
         g.staged_commits = 0;
@@ -10331,23 +10292,20 @@ fn flush_staged_unlocked_impl(
             next_txid,
             new_commit_pages,
             g.prefix.clone(),
-            lease_deadline,
-            lease_margin,
+            g.checked_manifest.clone(),
         )
     };
 
     let ltx = Arc::new(ltx_bytes);
     let verified_res: Result<(), VfsError> = key_saved.and_then(|()| match s3.put_if_none_match(&key, ltx.to_vec()) {
-        Ok(_) => {
-            let lease_still_fresh = lease_deadline
-                .map(|deadline| Instant::now() + lease_margin < deadline)
-                .unwrap_or(false);
-            if lease_still_fresh {
-                Ok(())
-            } else {
-                DbInner::check_not_behind_compacted_snapshot(s3.as_ref(), &mkey, &key, next_txid, hdr.tag())
-            }
-        }
+        Ok(_) => DbInner::check_not_behind_compacted_snapshot(
+            s3.as_ref(),
+            &mkey,
+            &key,
+            next_txid,
+            hdr.tag(),
+            &mut seen,
+        ),
         Err(S3Error::PreconditionFailed(_)) => Err(VfsError::Fenced),
         Err(e) => Err(VfsError::S3(e)),
     });
@@ -10398,9 +10356,7 @@ fn flush_staged_unlocked_impl(
             g.settle_uploaded_commits();
             g.flushes += 1;
             g.fenced = false;
-            if lease_deadline.is_none() {
-                g.may_be_behind = false; // the manifest was checked
-            }
+            g.checked_manifest = seen;
             g.pending_ambiguous_flush = None;
             g.unclean_takeover = false;
             if g.staged_pages.is_empty() && g.flushing_pages.is_empty() {
@@ -12975,6 +12931,7 @@ impl DbInner {
             gc_deleted_files: 0,
             fenced: false,
             may_be_behind: false,
+            checked_manifest: None,
             fenced_events: 0,
             stale_pcache_blocks: 0,
             lease_handoffs: 0,
@@ -16069,6 +16026,7 @@ fn open_dynamic_uri_state(
         gc_deleted_files: 0,
         fenced: false,
         may_be_behind: false,
+        checked_manifest: None,
         fenced_events: 0,
         stale_pcache_blocks: 0,
         lease_handoffs: 0,
@@ -17216,15 +17174,14 @@ mod tests {
         db.state.inner.lock().paused_bg.store(true, Ordering::Relaxed);
         std::thread::sleep(Duration::from_millis(20));
 
-        // Next write + flush_staged_dbs must perform ONLY 1 LTX PUT and 0 GETs
-        // (active write lease with >1s margin skips both write_lock.json AND redundant manifest GET!).
+        // Next write + flush_staged_dbs: 1 PUT of the LTX and 1 GET of the manifest, nothing for the lease.
         store.reset_metrics();
         db.conn().execute("INSERT INTO t VALUES (2)", []).unwrap();
         assert!(flush_staged_dbs() >= 1);
         let m = store.metrics_snapshot();
         assert_eq!(
-            m.get_requests, 0,
-            "active fresh write lease must perform 0 GETs (no write_lock.json and no redundant manifest GET)"
+            m.get_requests, 1,
+            "with an active write lease only the manifest is looked at, not write_lock.json"
         );
         assert_eq!(m.put_requests, 1, "expected only 1 LTX frame PUT, no lease thrashing");
         assert!(db.state.inner.lock().lease_held_until.is_some());
