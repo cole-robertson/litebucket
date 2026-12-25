@@ -21,6 +21,8 @@ struct Bucket {
     failing: Mutex<&'static str>,
     /// What the follower asks for.
     asked: Mutex<Vec<String>>,
+    /// Runs its cleanup before the follower's n-th request.
+    cleaner: Mutex<Option<(usize, S3SqliteDb)>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -40,6 +42,12 @@ impl Node {
         if self.who == Who::Follower {
             let name = key.rsplit('/').next().unwrap();
             self.bucket.asked.lock().unwrap().push(format!("{what} {name}"));
+            let mut cleaner = self.bucket.cleaner.lock().unwrap();
+            match &mut *cleaner {
+                Some((0, _)) => cleaner.take().unwrap().1.compact_and_gc().map(drop).unwrap(),
+                Some((n, _)) => *n -= 1,
+                None => {}
+            }
         }
         let failing = *self.bucket.failing.lock().unwrap();
         let fails = failing == what || (failing == "manifest" && what == "get" && key.ends_with("manifest.json"));
@@ -650,6 +658,49 @@ fn a_stray_that_was_merged_already() {
     }
     let now = stray.versions.values().last().unwrap();
     assert!(pull(&stray.bucket, &stray.bucket.prefix, None).unwrap().1 == now.1, "the current version");
+}
+
+/// Another process's cleanup finishes while somebody restores, before each request in turn. They get exactly
+/// the commit they asked for, or an error, never an older one.
+#[test]
+fn a_cleanup_during_a_restore() {
+    let first = bucket();
+    let days = |b: &Arc<Bucket>, who| open(b, who, Mode { retain_days: 7, ..STRICT }, |o| o.retain_txids = 2);
+    let writer = days(&first, Who::Other);
+    writer.conn().execute_batch(TABLE).unwrap();
+    let mut versions = Versions::new();
+    for i in 1..=24 {
+        insert(writer.conn(), "w", i, 1 + i % 5).unwrap();
+        versions.insert(writer.current_txid(), (now_ms(), dump(writer.conn())));
+        if i == 14 {
+            writer.compact_and_gc().unwrap(); // so that some are merged already
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    drop(writer);
+    let (mut exact, mut refused) = (0, 0);
+    for (&txid, (_, rows)) in &versions {
+        for n in 0.. {
+            let objects = Mutex::new(first.objects.lock().unwrap().clone());
+            let bucket = Arc::new(Bucket { prefix: first.prefix.clone(), objects, ..Default::default() });
+            *bucket.cleaner.lock().unwrap() = Some((n, days(&bucket, Who::Other)));
+            let follower = Arc::new(Node { bucket: bucket.clone(), who: Who::Follower });
+            let opts = S3VfsOptions { pin_txid: Some(txid), disk_cache_bytes: 0, ..S3VfsOptions::new(&bucket.prefix) };
+            let then = S3SqliteDb::open_with_store(follower, opts).map(|db| (db.current_txid(), dump(db.conn())));
+            match then {
+                Ok((got, is)) => {
+                    assert_eq!(got, txid, "cleanup before request {n}");
+                    assert!(is == *rows, "txid {txid}, cleanup before request {n}: not its rows");
+                    exact += 1;
+                }
+                Err(_) => refused += 1,
+            }
+            if bucket.cleaner.lock().unwrap().is_some() {
+                break; // it was done before
+            }
+        }
+    }
+    assert!(exact > 20 && refused > 20, "{exact} exact, {refused} refused");
 }
 
 /// No stray at all: a writer that inserts, deletes, shrinks the database, commits a lot at once,
