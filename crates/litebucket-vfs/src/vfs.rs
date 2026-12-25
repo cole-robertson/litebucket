@@ -8137,6 +8137,39 @@ fn is_lost(fate: &CommitFate) -> bool {
     fate.load(Ordering::Acquire) == COMMIT_LOST
 }
 
+/// What a flush says about a lost commit, in every language. Neither the text nor the result code
+/// (`SQLITE_ABORT_ROLLBACK`) may look like a conflict ("busy", "locked", "412"): code that repeats on
+/// those would write its last row twice when the lost commit is an earlier one.
+const LOST_COMMIT: &CStr = c"LITEBUCKET_LOST_COMMIT: another writer took over, and a commit made since the last flush is gone. It can be an earlier one than the last, so check what is there before you write again.";
+
+/// The text for an error that a flush returned. Bindings show it instead of [`VfsError::Fenced`]'s own.
+pub fn flush_error_message(error: &VfsError) -> String {
+    match error {
+        VfsError::Fenced => LOST_COMMIT.to_string_lossy().into_owned(),
+        error => error.to_string(),
+    }
+}
+
+/// Copies a text into memory that SQLite can free.
+pub type SqliteText = unsafe extern "C" fn(*const c_char) -> *mut c_char;
+
+/// The SQLite that loaded this library as an extension: the VFS it was given, and its allocator.
+static HOST: RwLock<Option<(usize, SqliteText)>> = RwLock::new(None);
+
+/// Call this before `vfs` is registered in another SQLite than the one linked in here. Memory that SQLite
+/// frees has to come from the same SQLite.
+pub fn set_host_sqlite(vfs: *mut ffi::sqlite3_vfs, text: SqliteText) {
+    *HOST.write() = Some((vfs as usize, text));
+}
+
+unsafe extern "C" fn own_sqlite_text(text: *const c_char) -> *mut c_char {
+    unsafe { ffi::sqlite3_mprintf(c"%s".as_ptr(), text) }
+}
+
+fn sqlite_text_for(vfs: *mut ffi::sqlite3_vfs) -> SqliteText {
+    HOST.read().filter(|(host, _)| *host == vfs as usize).map_or(own_sqlite_text, |(_, text)| text)
+}
+
 /// How often this process lost commits of a database, by prefix. Outlives the open database.
 fn losses_by_prefix() -> &'static Mutex<HashMap<String, u64>> {
     static LOSSES: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
@@ -11194,6 +11227,7 @@ pub fn flush_staged_prefix_or_all(prefix: Option<&str>) -> Result<u64, VfsError>
     let mut failure = None;
     for arc in arcs {
         if let Err(e) = flush_db_and_confirm(&arc) {
+            set_last_vfs_error(flush_error_message(&e));
             failure = failure.or(Some(e));
         }
         max_txid = max_txid.max(arc.lock().current_txid);
@@ -12987,6 +13021,16 @@ struct S3MainFile {
     shared_reset_gen: u64,
     last_seen_reset_gen: u64,
     recorded_data_read: bool,
+    sqlite_text: SqliteText,
+}
+
+impl S3MainFile {
+    /// Fail a `PRAGMA` with [`LOST_COMMIT`]. `az` is the argument of `SQLITE_FCNTL_PRAGMA`: SQLite shows
+    /// the text in its first element, and frees it.
+    unsafe fn lost_commit(&self, az: *mut *mut c_char) -> c_int {
+        unsafe { *az = (self.sqlite_text)(LOST_COMMIT.as_ptr()) };
+        ffi::SQLITE_ABORT_ROLLBACK
+    }
 }
 
 /// [`flush_and_confirm`] for the connection whose `S3MainFile` is at `file_id`.
@@ -13808,14 +13852,14 @@ unsafe extern "C" fn main_file_control(
                     // without allocating via sqlite3_mprintf (cross-allocator safe in liblitebucket.so
                     // and avoids CPython sqlite3 MemoryError on NULL column names).
                     Ok(_) => ffi::SQLITE_NOTFOUND,
-                    Err(VfsError::Fenced) => ffi::SQLITE_BUSY,
+                    Err(VfsError::Fenced) => unsafe { f.lost_commit(az) },
                     Err(_) => ffi::SQLITE_IOERR_FSYNC,
                 };
             }
             if name.eq_ignore_ascii_case("litebucket_compact") || name.eq_ignore_ascii_case("s3ltx_compact") {
                 if let Err(e) = flush_connection(file as usize, &state.inner) {
                     return match e {
-                        VfsError::Fenced => ffi::SQLITE_BUSY,
+                        VfsError::Fenced => unsafe { f.lost_commit(az) },
                         _ => ffi::SQLITE_IOERR,
                     };
                 }
@@ -15110,7 +15154,7 @@ fn open_dynamic_uri_state(
 }
 
 unsafe extern "C" fn vfs_open(
-    _vfs: *mut ffi::sqlite3_vfs,
+    vfs: *mut ffi::sqlite3_vfs,
     z_name: *const c_char,
     file: *mut ffi::sqlite3_file,
     flags: c_int,
@@ -15136,6 +15180,7 @@ unsafe extern "C" fn vfs_open(
                 f.shared_reset_gen = init_gen;
                 f.last_seen_reset_gen = init_gen;
                 f.recorded_data_read = false;
+                f.sqlite_text = sqlite_text_for(vfs);
                 return ffi::SQLITE_OK;
             }
             // Dynamic URI open (used by sqlx / Laravel Rust / Rails / Python / Ruby / sqlite3 CLI!)
@@ -15173,6 +15218,7 @@ unsafe extern "C" fn vfs_open(
                     f.shared_reset_gen = init_gen;
                     f.last_seen_reset_gen = init_gen;
                     f.recorded_data_read = false;
+                    f.sqlite_text = sqlite_text_for(vfs);
                     return ffi::SQLITE_OK;
                 }
                 Err(e) => {

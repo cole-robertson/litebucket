@@ -84,7 +84,7 @@ pub use vfs::{
     bookmark_prefix_hash, catch_up_prefix, catch_up_to_bookmark, catch_up_to_txid,
     current_write_owner_addr, current_write_owner_addr_or_probe,
     current_write_owner_addr_or_probe_with_store, decode_bookmark, default_vfs_defaults,
-    effective_txid_for_prefix, encode_bookmark, flush_all_open_dbs, flush_prefix,
+    effective_txid_for_prefix, encode_bookmark, flush_all_open_dbs, flush_error_message, flush_prefix,
     flush_prefix_since, flush_staged_dbs, flush_staged_prefix_or_all, invalidate_cached_write_owner,
     invalidate_prefetched_prefix, is_draining, last_vfs_error, lost_commits_for_prefix,
     notify_remote_commit,
@@ -93,7 +93,7 @@ pub use vfs::{
     push_sqlite_file_with_store_opts, register_default_vfs, register_default_vfs_with_defaults,
     register_router_default_vfs, register_router_default_vfs_with_defaults, register_uri_vfs,
     register_uri_vfs_with_defaults, resolve_and_validate_peer_url, s3_prefix_exists_and_prefetch,
-    set_commit_push_hook, set_draining, try_flush_all_open_dbs, validate_http_origin_no_ssrf,
+    set_commit_push_hook, set_draining, set_host_sqlite, try_flush_all_open_dbs, validate_http_origin_no_ssrf,
     validate_peer_url, verify_prefix_streaming_with_store,
 };
 pub use wal_replicator::{

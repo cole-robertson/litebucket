@@ -102,7 +102,7 @@ pub fn flush_staged(prefix: Option<String>) -> Result<i64> {
     let p = prefix.as_deref().filter(|s| !s.is_empty());
     litebucket_vfs::flush_staged_prefix_or_all(p)
         .map(|txid| txid as i64)
-        .map_err(|e| Error::from_reason(e.to_string()))
+        .map_err(|e| Error::from_reason(litebucket_vfs::flush_error_message(&e)))
 }
 
 /// Fast (~50 ns) in-process lookup of the peer URL holding `write_lock.json` (`null` when local
