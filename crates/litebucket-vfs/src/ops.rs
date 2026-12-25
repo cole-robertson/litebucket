@@ -406,7 +406,7 @@ pub fn list_ltx_history_with_store(
     // Deduplicate by txid (prefer incremental LTX metadata if both snapshot & watermark LTX share a txid)
     for (((txid, is_snap, key), (hdr, _)), state) in keys.into_iter().zip(fetched).zip(states) {
         if state != FrameState::Real {
-            continue; // no version that ever existed
+            continue; // no point in time of its own
         }
         let info = LtxFrameInfo {
             txid,
@@ -787,6 +787,8 @@ pub fn restore_in_place_with_store(
             "refusing to restore empty or garbage-collected historical txid {pin_txid}"
         ))));
     }
+    // `pin_txid` may have been merged since: then this is the point before it.
+    let pin_txid = old_db.current_txid();
     let check: String = old_db
         .conn()
         .query_row("PRAGMA integrity_check;", [], |r| r.get(0))?;

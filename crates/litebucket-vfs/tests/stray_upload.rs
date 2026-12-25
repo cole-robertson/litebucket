@@ -504,11 +504,17 @@ fn every_point_is_right(bucket: &Arc<Bucket>, versions: &Versions, case: &str) {
     assert!(listed.len() > 5 && listed.last() == versions.keys().last(), "{case}: {listed:?}");
     let (&first, last) = (listed.first().unwrap(), *listed.last().unwrap());
     for (&txid, (at, _)) in versions.range(first..) {
-        // Inside a merged upload there are no points any more: it is the one before.
+        // Inside a merged upload there are no points any more.
         let point = *listed.iter().rfind(|&&t| t <= txid).unwrap();
-        let (got, rows) = pull(bucket, &bucket.prefix, Some(txid)).unwrap_or_else(|e| panic!("{case}, txid {txid}: {e}"));
-        assert_eq!(got, point, "{case}, txid {txid}");
-        assert!(rows == versions[&point].1, "{case}, txid {txid}: {} rows, not those of {point}", rows.len());
+        match pull(bucket, &bucket.prefix, Some(txid)) {
+            Ok((got, rows)) => {
+                assert_eq!((got, point), (txid, txid), "{case}, txid {txid}");
+                assert!(rows == versions[&txid].1, "{case}, txid {txid}: {} rows, not its own", rows.len());
+            }
+            Err(e) => {
+                assert!(point < txid && e.contains(&format!("The last one before it is txid {point}.")), "{case}, txid {txid}: {e}");
+            }
+        }
         let found = litebucket_vfs::resolve_txid_at_timestamp_with_store(store(bucket), &bucket.prefix, *at).unwrap();
         let expected = listed.iter().rfind(|t| versions[t].0 <= *at).unwrap();
         assert_eq!(found.map(|f| f.txid), Some(*expected), "{case}, at the time of {txid}");
