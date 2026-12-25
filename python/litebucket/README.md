@@ -49,6 +49,48 @@ SpeculativeRunner(run).run(sys.executable, "job.py")
 
 In the child, use `litebucket.open_database(os.environ["DATABASE_URL"])`. When `LITEBUCKET_SPECULATIVE=1`, queue effects in the transaction with `litebucket.adapters.defer_side_effect`. The runner does not intercept network calls.
 
+## FastAPI: upload the last commits at shutdown
+
+With `sync="batched"`, a commit says OK from memory and is uploaded a moment later. On `SIGTERM`, uvicorn ends with the signal itself, so nothing runs that Python or LiteBucket has registered for the end of the process. Flush in the app's lifespan, otherwise every deploy can lose the last commits:
+
+```python
+# main.py
+from contextlib import asynccontextmanager
+
+import litebucket
+from fastapi import FastAPI
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    app.state.db = litebucket.open_database("myapp/primary", sync="batched", write_lease=True)
+    with app.state.db as db:
+        db.execute("CREATE TABLE IF NOT EXISTS notes (text TEXT)")
+    yield
+    litebucket.flush_staged()  # after the last request, before uvicorn ends the process
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+@app.post("/notes", status_code=201)
+async def add_note(text: str):
+    with app.state.db as db:
+        db.execute("INSERT INTO notes VALUES (?)", (text,))
+```
+
+```sh
+uvicorn main:app
+```
+
+The same file works under gunicorn, with uvicorn's worker (`pip install gunicorn uvicorn-worker`):
+
+```sh
+gunicorn main:app -k uvicorn_worker.UvicornWorker
+```
+
+gunicorn's own workers (`sync`, `gthread`) end normally and don't need the line. `sync="strict"`, the default, doesn't either: there a commit says OK only once it is in the bucket.
+
 ## FastAPI / Starlette Horizontal Write-Forwarding Middleware
 
 ```python
@@ -73,5 +115,7 @@ conn.execute("PRAGMA journal_mode = WAL")
 with litebucket.start_replicator({"dbs": [{"path": "/data/app.sqlite3", "prefix": "myapp/primary"}]}):
     conn.execute("INSERT INTO events (body) VALUES ('durable')")
     conn.commit()
-# Exiting the context manager runs a zero-RPO final WAL drain automatically!
+# Leaving the `with` block uploads the last changes.
 ```
+
+A `SIGTERM` doesn't leave the `with` block. In a container, stop the replicator yourself when it comes, otherwise it ends together with your app: keep what `start_replicator` returns and call its `stop()`.

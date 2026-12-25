@@ -71,8 +71,11 @@ const rep = startReplicator({
 
 // ... run your app ...
 
-// Graceful SIGTERM drain (RPO = 0)
-rep.stop();
+// Uploads the last changes. Without a handler, Node ends at once, and in a container the replicator ends with it.
+process.on('SIGTERM', () => {
+  rep.stop();
+  process.exit(0);
+});
 ```
 
 ## Multi-Replica Write-Forwarding Middleware (Express / Node `http` & Hono / Fetch)

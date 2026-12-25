@@ -260,7 +260,7 @@ ${code(SNIP_MAIN, 'rust', 'src/main.rs')}
   <li>Always registers <code>litebucket</code> as a named SQLite VFS, so explicit <code>?vfs=litebucket</code> URLs work next to a central Postgres or local database.</li>
   <li>Uses standard <strong><code>DATABASE_URL=litebucket://&lt;prefix&gt;</code></strong> (or <code>DB_CONNECTION=litebucket</code>) — zero custom mode flags, zero heuristics. Local <code>sqlite://...</code> URLs stay plain local SQLite with production WAL pragmas (safe for dev, tests, and apps with an <code>AWS_BUCKET</code> for file uploads). When <code>DATABASE_URL=litebucket://prod/main</code> is set, it translates the URL automatically, enables the in-process <strong>Cloud VFS</strong>, sets the default prefix for Artisan commands, and <strong>fails fast at boot</strong> if bucket credentials are missing. For persistent VPS disks, keep local SQLite and run <code>litebucket replicate</code>.</li>
   <li>Registers the <a href="#artisan">14 <code>sqlite:*</code> Artisan commands</a> (including <code>sqlite:branch</code>, <code>sqlite:repair</code>, and <code>sqlite:verify</code>).</li>
-  <li>Installs a <code>SIGTERM</code> hook that drains staged commits / final WAL frames (RPO = 0) and releases write leases before the container exits.</li>
+  <li>Uploads the staged commits and releases the write leases when the web server gets <code>SIGTERM</code>. Give the container enough time for that.</li>
   <li>Prepends <a href="#write-forwarding"><code>WriteForwardingMiddleware</code></a> when <code>LITEBUCKET_ADVERTISE_ADDR</code> is set.</li>
 </ul>
 <p>Postgres and MySQL connections are never touched.</p>
@@ -339,7 +339,7 @@ ${table(['Helper', 'What it returns / does'], [
   ['<code>with_durable_commit(prefix, || async { … })</code>', 'Runs an async write and immediately flushes staged frames for <code>prefix</code> to the bucket (RPO = 0) while keeping the active write lease hot in RAM.'],
   ['<code>flush_prefix(prefix)</code> / <code>flush_staged_dbs()</code>', 'Request-boundary flush of staged Batched commits without releasing distributed write leases.'],
   ['<code>flush_all_open_dbs()</code> / <code>begin_shutdown_drain()</code>', 'Graceful shutdown / <code>SIGTERM</code> handoff: drains up to 16 open DBs in parallel over HTTP/2 and releases every <code>write_lock.json</code> lease. <code>begin_shutdown_drain()</code> also engages the <code>is_draining()</code> write barrier so late in-flight writes flush synchronously.'],
-  ['<code>is_draining()</code>', 'Returns <code>true</code> once <code>SIGTERM</code> / <code>begin_shutdown_drain()</code> has fired — wire into <code>/up</code> or <code>/ready</code> readiness probes to return <code>503</code> immediately during rolling deploys.'],
+  ['<code>is_draining()</code>', 'Returns <code>true</code> once <code>begin_shutdown_drain()</code> has been called. Laravel, Rails and the Puma plugin call it when they stop — wire into <code>/up</code> or <code>/ready</code> readiness probes to return <code>503</code> immediately during rolling deploys.'],
   ['<code>with_retry(3, || async { … })</code>', 'Retries transient <code>SQLITE_BUSY</code> / 412 contention errors in Strict multi-writer mode.'],
   ['<code>encode_bookmark(prefix, txid)</code> / <code>decode_bookmark(token)</code> / <code>catch_up_to_bookmark(…)</code>', 'Opaque prefix-bound causal session bookmarks (<code>lb1:&lt;hash&gt;:&lt;txid&gt;</code>) for explicit cross-replica / API read-your-writes consistency.'],
   ['<code>write_owner_addr()</code> / <code>write_owner_addr_for(prefix)</code>', 'Returns the private URL of the replica holding the write lease (~50 ns in RAM), or <code>None</code> when local. Cold multi-tenant DBs automatically probe <code>write_lock.json</code> via a 3 s RAM cache.'],
@@ -466,7 +466,7 @@ ${h3('writes', 'Writes: Batched or Strict')}
   <div>
     <h4><code>SyncMode::Batched</code> <span class="tag">default</span></h4>
     <div class="big">~50–200<small> µs per commit</small></div>
-    <p><code>COMMIT</code> lands in an in-memory staging buffer and wakes the background flusher immediately via a <code>Condvar</code>. Staged pages ship as one LTX frame. Flushes also happen at 64 staged pages, on <code>flush_db()</code>, on connection close, and on <code>SIGTERM</code>.</p>
+    <p><code>COMMIT</code> lands in an in-memory staging buffer and wakes the background flusher immediately via a <code>Condvar</code>. Staged pages ship as one LTX frame. Flushes also happen at 64 staged pages, on <code>flush_db()</code>, on connection close, and when the process ends normally.</p>
   </div>
   <div>
     <h4><code>SyncMode::Strict</code></h4>
@@ -474,8 +474,24 @@ ${h3('writes', 'Writes: Batched or Strict')}
     <p>Every <code>COMMIT</code> uploads its LTX frame with <code>If-None-Match: *</code> before returning. Nothing acknowledged is lost, even on <code>SIGKILL</code>. Set <code>LITEBUCKET_SYNC_MODE=strict</code>.</p>
   </div>
 </div>
-<p>Batched mode survives deploys, stops and hibernation because <code>SIGTERM</code> drains the buffer. A hard <code>SIGKILL</code> or power loss can drop commits that were still staged. When a single write must be durable before you respond, flush just that one:</p>
+<p>Batched mode survives deploys, stops and hibernation if the process ends normally: then it uploads what is still in the buffer. <a href="#shutdown">Most servers do that on <code>SIGTERM</code>, some don't.</a> A hard <code>SIGKILL</code>, a power loss, or an end while the bucket can't be reached drops commits that were still staged. When a single write must be durable before you respond, flush just that one:</p>
 ${code(SNIP_FLUSH, 'rust', 'src/http/checkout.rs')}
+
+${h3('shutdown', 'Which servers upload the last commits on <code>SIGTERM</code>')}
+<p>In Batched mode, a deploy only keeps the last commits if the process ends normally. Not every server does that on <code>SIGTERM</code>. We tested these with a slow bucket (250 ms per upload), in a release build:</p>
+${table(['Server', 'By itself', 'What you add'], [
+  [`Laravel for Rust, web server`, `yes`, `&ndash;`],
+  [`Puma, single and cluster`, `yes`, `&ndash;`],
+  [`Falcon, with and without Rails`, `yes`, `&ndash;`],
+  [`Solid Queue`, `yes`, `Its processes get 5 seconds to stop. If your jobs run longer, raise <code>SolidQueue.shutdown_timeout</code>, and give your container at least as much time.`],
+  [`gunicorn with <code>sync</code> or <code>gthread</code> workers`, `yes`, `&ndash;`],
+  [`uvicorn, and gunicorn with uvicorn workers`, `<strong>no</strong>`, `Call <code>litebucket.flush_staged()</code> at the end of the app's lifespan (<a href="https://github.com/cole-robertson/litebucket/blob/main/python/litebucket/README.md#fastapi-upload-the-last-commits-at-shutdown">example</a>).`],
+  [`Node.js`, `<strong>no</strong>`, `Handle <code>SIGTERM</code>: <code>server.close()</code> or <code>process.exit(0)</code>. Without a handler, Node ends at once.`],
+  [`Your own Rust program`, `<strong>no</strong>`, `Handle <code>SIGTERM</code> and return from <code>main</code> or call <code>process::exit</code>.`],
+  [`<code>litebucket replicate</code>, <code>litebucket-replicate</code>`, `yes`, `&ndash;`],
+  [`Replicator started by your app`, `<strong>no</strong>`, `Handle <code>SIGTERM</code> and call <code>stop()</code>, in Ruby <code>stop!</code>. In a container, the replicator ends together with the app.`],
+])}
+<p><strong>Give the container enough time to stop,</strong> longer than your slowest upload takes. And don't deploy while the bucket has an outage: the commits that are still waiting are only in the old process's memory. Strict mode needs none of this.</p>
 
 ${h3('fencing', 'Fencing: no split-brain')}
 <p>Each commit is written to <code>ltx/{txid}.ltx</code> with <code>If-None-Match: *</code>. S3 lets exactly one writer create a given key, so two containers can never both commit transaction 42. The loser gets <code>412 Precondition Failed</code> and catches up. The write lease in <code>write_lock.json</code> moves with <code>If-Match</code> ETag compare-and-swap, so during a rolling deploy the old container drains, releases the lease, and the new one takes over.</p>
@@ -613,7 +629,7 @@ LITEBUCKET_ADVERTISE_ADDR=http://10.0.1.42:8080`, 'dotenv', '.env')}
   <li><strong>Complete cross-replica read-your-writes (zero sticky sessions):</strong> forwarded writes flush on the primary and catch up the forwarding replica immediately, AND every <code>2xx</code>/<code>3xx</code> mutating response (including direct Primary writes at ~1–2 ms) stamps a short-lived HMAC-signed <code>_lb_txid</code> cookie (<code>Max-Age=10; HttpOnly; SameSite=Lax</code>). If the browser's next <code>GET</code> lands on any other standby replica, it checks its local txid in ~50 ns and catches up automatically if behind. Completely inert (zero cookies, zero probes) on single-replica setups where <code>LITEBUCKET_ADVERTISE_ADDR</code> is unset.</li>
   <li>Forwarded requests carry an HMAC-SHA256 loop-prevention token in <code>X-LiteBucket-Forwarded</code>, validate peer URLs against SSRF/metadata IPs, preserve <code>Host</code>, strip hop-by-hop headers, and never leak internal peer addresses to clients.</li>
   <li><strong>Zero-502 leader-kill failover:</strong> if the primary pod refuses connection before receiving a forwarded write (e.g. <code>SIGKILL</code> or restart), the replica evicts the stale peer entry, falls back to local execution, and claims the expired lease.</li>
-  <li><strong>Parallel <code>SIGTERM</code> drain + readiness barrier:</strong> on <code>SIGTERM</code>, <code>begin_shutdown_drain()</code> flips <code>is_draining()</code> / <code>LiteBucket.draining?</code> to <code>true</code> (promoting any late in-flight batched commits to synchronous flushes) and drains up to 16 open tenant databases + leases in parallel over HTTP/2.</li>
+  <li><strong>Parallel drain + readiness barrier:</strong> <code>begin_shutdown_drain()</code>, which Laravel, Rails and the Puma plugin call when they stop, flips <code>is_draining()</code> / <code>LiteBucket.draining?</code> to <code>true</code> (promoting any late in-flight batched commits to synchronous flushes) and drains up to 16 open tenant databases + leases in parallel over HTTP/2.</li>
 </ul>
 <p>With several LiteBucket databases in one process, scope forwarding with <code>b.write_forwarding_prefix("prod/main")</code>. <code>write_owner_addr()</code> returns the current lease holder, or <code>None</code> when it's this replica.</p>
 
