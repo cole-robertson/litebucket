@@ -171,11 +171,19 @@ pub fn run_batched_world(
                     } else {
                         staged_ids.insert(id);
                     }
-                    match primary.conn().query_row(
-                        "SELECT count(*) FROM items WHERE id = ?1",
-                        [id],
-                        |r| r.get::<_, i64>(0),
-                    ) {
+                    let read = || {
+                        let count = "SELECT count(*) FROM items WHERE id = ?1";
+                        primary.conn().query_row(count, [id], |r| r.get::<_, i64>(0))
+                    };
+                    let outages = s3.stats().injected_503s;
+                    let mut got = read();
+                    if got.is_err() && s3.stats().injected_503s > outages {
+                        // A download failed. That is an error, and no missing row: without faults it is there.
+                        s3.set_faults(clean_faults);
+                        got = read();
+                        s3.set_faults(faults);
+                    }
+                    match got {
                         Ok(1) => {}
                         other => violations.push(format!(
                             "step {step}: BATCHED_READ_YOUR_WRITES_MISSING id={id} got={other:?}"
