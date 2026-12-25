@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use litebucket_cas::{BlockingS3Client, S3Config};
 use litebucket_vfs::{
-    S3SqliteDb, S3VfsOptions, VFS_NAME, flush_all_open_dbs, register_uri_vfs,
+    LocalBranchRepo, S3SqliteDb, S3VfsOptions, VFS_NAME, flush_all_open_dbs, register_uri_vfs,
 };
 use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags};
@@ -604,4 +604,186 @@ fn real_multiprocess_os_chaos_sigkill_and_vacuum() {
 
     state.stop.store(true, Ordering::Relaxed);
     let _ = server_handle.join();
+}
+
+// ---------------------------------------------------------------------------
+// Local branching: unfinished snapshot copies of live and of killed processes
+// ---------------------------------------------------------------------------
+
+/// Child process of the tests below: takes one checkpoint. Does nothing when run by `cargo test`.
+#[cfg(unix)]
+#[test]
+fn checkpoint_worker_entrypoint() {
+    if let Ok(db) = std::env::var("LITEBUCKET_CHECKPOINT_DB") {
+        let repo = LocalBranchRepo::open(db).unwrap();
+        repo.checkpoint("main", Some("worker")).unwrap();
+    }
+}
+
+#[cfg(unix)]
+struct CheckpointFixture {
+    dir: std::path::PathBuf,
+    db: std::path::PathBuf,
+    repo: LocalBranchRepo,
+    /// Keeps the WAL from being emptied, so that a checkpoint copies the database (tens of
+    /// milliseconds) even where the filesystem could clone it at once.
+    _conn: Connection,
+}
+
+#[cfg(unix)]
+impl CheckpointFixture {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("lb-live-tmp-{tag}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("app.sqlite3");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = OFF; PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE t (id INTEGER PRIMARY KEY, body BLOB);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 8000)
+             INSERT INTO t SELECT i, zeroblob(4000) FROM n;",
+        )
+        .unwrap();
+        let (repo, _) = LocalBranchRepo::init(&db).unwrap();
+        Self { dir, db, repo, _conn: conn }
+    }
+
+    fn spawn_checkpoint(&self) -> std::process::Child {
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "checkpoint_worker_entrypoint", "--nocapture"])
+            .env("LITEBUCKET_CHECKPOINT_DB", &self.db)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    /// Hidden files in `revisions/`: copies that are not finished, and whatever goes with them.
+    fn unfinished(&self) -> BTreeSet<std::path::PathBuf> {
+        std::fs::read_dir(self.repo.catalog_dir().join("revisions"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.file_name().unwrap().to_str().unwrap().starts_with('.'))
+            .collect()
+    }
+
+    /// Start a checkpoint in another process and stop it (`SIGSTOP`) while its copy is unfinished.
+    fn checkpoint_stopped_midway(&self) -> (std::process::Child, std::path::PathBuf) {
+        let before = self.unfinished();
+        for _ in 0..50 {
+            let mut child = self.spawn_checkpoint();
+            let copy = loop {
+                let new = self.unfinished().into_iter().find(|p| {
+                    !before.contains(p) && p.extension().is_some_and(|e| e == "sqlite3")
+                });
+                if new.is_some() || child.try_wait().unwrap().is_some() {
+                    break new;
+                }
+            };
+            let Some(copy) = copy else { continue };
+            let pid = child.id() as libc::pid_t;
+            let mut status = 0;
+            // SAFETY: `pid` is our own child and has not been waited for; `status` is a valid int.
+            unsafe {
+                libc::kill(pid, libc::SIGSTOP);
+                libc::waitpid(pid, &mut status, libc::WUNTRACED);
+            }
+            if libc::WIFSTOPPED(status) {
+                if copy.exists() {
+                    return (child, copy);
+                }
+                resume(&child);
+                assert!(child.wait().unwrap().success());
+            }
+        }
+        panic!("never caught a checkpoint in the middle of its copy");
+    }
+}
+
+#[cfg(unix)]
+impl Drop for CheckpointFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[cfg(unix)]
+fn resume(child: &std::process::Child) {
+    // SAFETY: plain signal to our own child, which has not been waited for.
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGCONT) };
+}
+
+#[cfg(unix)]
+fn assert_succeeded(child: std::process::Child, what: &str) {
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{what} failed: {}\n{stderr}", out.status);
+}
+
+#[cfg(unix)]
+#[test]
+fn other_processes_never_remove_the_unfinished_copy_of_a_live_one() {
+    let f = CheckpointFixture::new("live");
+    let (slow, copy) = f.checkpoint_stopped_midway();
+
+    // Everything that sweeps, while `slow` is in the middle of its copy.
+    assert_succeeded(f.spawn_checkpoint(), "a checkpoint next to the slow one");
+    let other = LocalBranchRepo::open(&f.db).unwrap();
+    LocalBranchRepo::init(&f.db).unwrap();
+    other.gc_branches(None, false).unwrap();
+    other.prune_revisions("main", &["none".into()], 1, &[], false).unwrap();
+    let survived = copy.exists();
+
+    resume(&slow);
+    assert_succeeded(slow, "the slow checkpoint");
+    assert!(survived, "{} was removed under a live process", copy.display());
+    let revs = f.repo.log(Some("main"), 50).unwrap();
+    let made: Vec<_> = revs.iter().filter(|r| r.label.as_deref() == Some("worker")).collect();
+    assert!(made.len() >= 2, "{revs:?}");
+    for rev in made {
+        assert!(f.repo.verify(&rev.rev_id).unwrap().ok);
+    }
+    assert_eq!(f.unfinished(), BTreeSet::new());
+}
+
+#[cfg(unix)]
+#[test]
+fn the_unfinished_copy_of_a_killed_process_is_removed_by_the_next_command() {
+    let f = CheckpointFixture::new("killed");
+    let (slow, live_copy) = f.checkpoint_stopped_midway();
+    let (mut killed, dead_copy) = f.checkpoint_stopped_midway();
+    killed.kill().unwrap();
+    killed.wait().unwrap();
+    assert!(dead_copy.exists());
+
+    LocalBranchRepo::open(&f.db).unwrap();
+    assert!(!dead_copy.exists(), "{} was left behind", dead_copy.display());
+    assert!(live_copy.exists(), "{} was removed under a live process", live_copy.display());
+
+    resume(&slow);
+    assert_succeeded(slow, "the slow checkpoint");
+    LocalBranchRepo::open(&f.db).unwrap();
+    assert_eq!(f.unfinished(), BTreeSet::new());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_repo_in_a_read_only_directory_still_opens() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = CheckpointFixture::new("readonly");
+    let (mut killed, dead_copy) = f.checkpoint_stopped_midway();
+    killed.kill().unwrap();
+    killed.wait().unwrap();
+    let revisions = f.repo.catalog_dir().join("revisions");
+    let chmod = |mode| {
+        std::fs::set_permissions(&revisions, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+
+    chmod(0o555);
+    let opened = LocalBranchRepo::open(&f.db).and_then(|r| r.log(Some("main"), 10));
+    chmod(0o755);
+    assert_eq!(opened.unwrap().len(), 1);
+    // Root ignores the mode, and may already have removed it.
+    LocalBranchRepo::open(&f.db).unwrap();
+    assert!(!dead_copy.exists());
 }

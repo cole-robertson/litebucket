@@ -14,6 +14,7 @@ pub mod page_index;
 pub mod runner;
 pub mod vfs;
 pub mod wal_replicator;
+mod wip_copy;
 
 pub use cache::{DEFAULT_SHARED_RAM_CACHE_BYTES, SharedRamCache, set_global_ram_cache_mb};
 pub use crypto::{EncryptionKey, WrappedDek, sanitize_tenant_id};
