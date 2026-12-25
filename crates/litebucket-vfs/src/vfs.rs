@@ -9776,7 +9776,9 @@ fn flush_staged_unlocked_impl(
                     }
                     // Our own ambiguous PUT succeeded! Advance current_txid, update page_locations
                     // AND invalidate/promote L1 cache so `g.cache` never serves stale pre-PUT pages!
-                    let mut g = wait_for_commit_publish_slot(inner);
+                    // As after any upload that worked, open queries can go on: every page they can
+                    // read keeps its bytes, and only the place it is read from changes.
+                    let mut g = inner.lock();
                     g.pending_ambiguous_flush = None;
                     let tag = hdr_p.payload_crc64 ^ (hdr_p.timestamp_ms as u64);
                     g.object_tags.insert(Arc::from(key_p.as_str()), tag);
@@ -9812,7 +9814,6 @@ fn flush_staged_unlocked_impl(
                         }
                         g.staged_commit_pages = None;
                         g.staged_since = None;
-                        g.publishing_commit = false;
                         g.sync_fast_read();
                         g.maybe_auto_compact();
                         let prefix = g.prefix.clone();
@@ -9820,7 +9821,6 @@ fn flush_staged_unlocked_impl(
                         fire_commit_push_hook(&prefix, txid_p);
                         return Ok(true);
                     }
-                    g.publishing_commit = false;
                     g.sync_fast_read();
                     // Newer commits arrived after the ambiguous PUT: fall through and flush them as txid+1!
                 } else {
