@@ -17,6 +17,16 @@ conn.commit()
 litebucket.branch("myapp/primary", "myapp/agent-run-42")
 ```
 
+### Django
+
+```python
+from litebucket.adapters import django_database_config
+
+DATABASES = {"default": django_database_config("myapp/primary", sync="strict")}
+```
+
+A strict database keeps one connection open per server thread (`CONN_MAX_AGE: None`). Reopening it for every request takes several S3 round trips. `runserver` and ASGI servers use a new thread for each request and gain nothing from this, so set `CONN_MAX_AGE` to 0 there. A batched database always closes after each request: that is what flushes its writes and shows it the writes of other worker processes.
+
 ## Local overlays
 
 Use an existing SQLite file or a `litebucket://prod/main` source with read-only credentials. Close the connection before changing save states or running another process.

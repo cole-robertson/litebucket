@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import json
+import os
 import re
 import sqlite3
 import time
@@ -57,13 +58,28 @@ def django_database_config(
     read_only: bool = False,
     **options: Any,
 ) -> dict[str, Any]:
-    """Return a ready-to-drop Django ``DATABASES['default']`` dict backed by LiteBucket Cloud VFS."""
+    """Return a ready-to-drop Django ``DATABASES['default']`` dict backed by LiteBucket Cloud VFS.
+
+    A strict database sets ``CONN_MAX_AGE`` to ``None``, so each server thread keeps its connection.
+    With Django's default of 0 every request reopens the database, which takes several S3 round
+    trips. A batched database keeps Django's default: closing after each request is what flushes its
+    writes and shows it the writes of other worker processes.
+
+    ``runserver`` and ASGI servers handle each request on a new thread, so they reopen either way and
+    leave the old connections to the garbage collector. Set ``CONN_MAX_AGE`` back to 0 there::
+
+        DATABASES = {"default": {**django_database_config("myapp/primary"), "CONN_MAX_AGE": 0}}
+    """
     load()
-    return {
+    config: dict[str, Any] = {
         "ENGINE": "django.db.backends.sqlite3",
         "NAME": database_uri(prefix, read_only=read_only, **options),
         "OPTIONS": {"uri": True},
     }
+    sync = options.get("sync") or options.get("sync_mode") or os.environ.get("LITEBUCKET_SYNC_MODE")
+    if str(sync or "strict").strip().lower() == "strict":
+        config["CONN_MAX_AGE"] = None
+    return config
 
 
 def _clean_slug(raw: str) -> str:

@@ -12,6 +12,7 @@ import unittest
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 PKG_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PKG_ROOT))
@@ -346,6 +347,14 @@ print(json.dumps({{"before": before, "after": after}}))
         dj = django_database_config(base_prefix, sync="strict")
         self.assertEqual(dj["ENGINE"], "django.db.backends.sqlite3")
         self.assertIn("vfs=litebucket", dj["NAME"])
+        # Strict keeps its connection. Batched must not: closing after each request flushes its
+        # writes, and another worker process only sees them when it reopens.
+        self.assertIsNone(dj["CONN_MAX_AGE"])
+        self.assertIsNone(django_database_config(base_prefix)["CONN_MAX_AGE"])
+        self.assertNotIn("CONN_MAX_AGE", django_database_config(base_prefix, sync="batched"))
+        with mock.patch.dict(os.environ, LITEBUCKET_SYNC_MODE="batched"):
+            self.assertNotIn("CONN_MAX_AGE", django_database_config(base_prefix))
+            self.assertIsNone(django_database_config(base_prefix, sync="strict")["CONN_MAX_AGE"])
 
         # 2. AgentCheckpointStore: speculative sandbox auto-shreds on exception & leaves base clean!
         store = AgentCheckpointStore(base_prefix, default_ttl_seconds=60)
