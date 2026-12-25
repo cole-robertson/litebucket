@@ -165,6 +165,24 @@ pub fn run_mutation_suite(seed_start: u64, seed_count: usize) -> Vec<MutantResul
         },
     ));
 
+    // 9b. Forget a flush that got no answer once a look finds nothing -> it lands after the look, and
+    //     our own frame fences us!
+    results.push(eval_mutant(
+        "forget_ambiguous_flush",
+        "batched",
+        seed_start,
+        seed_count,
+        |seed| {
+            // A flush only fails once each of its attempts has.
+            let f = SimFaultConfig { late_put_per_mille: 900, ..base_faults };
+            let m = VfsMutantHooks {
+                forget_ambiguous_flush: true,
+                ..Default::default()
+            };
+            run_batched_world(seed, 200, f, m, false)
+        },
+    ));
+
     // 10. Buggy LTX GC deletes frames newer than compacted snapshot -> breaks chain & cold boot!
     results.push(eval_mutant(
         "gc_deletes_uncompacted_ltx",

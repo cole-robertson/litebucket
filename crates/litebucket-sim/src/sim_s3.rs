@@ -15,6 +15,9 @@ pub struct SimFaultConfig {
     /// Probability (out of 1000) of an ambiguous-outcome PUT: S3 commits the object,
     /// then drops the response so the caller gets HTTP 503!
     pub ambiguous_put_per_mille: u64,
+    /// Probability (out of 1000) of a conditional PUT that the client gives up on while it is still
+    /// on its way. It lands, or is refused, during one of the next requests from any node.
+    pub late_put_per_mille: u64,
     /// Mutant: disable `If-None-Match: *` enforcement (blindly overwrite).
     pub mutant_disable_if_none_match: bool,
     /// Mutant: disable `If-Match` enforcement (blindly overwrite).
@@ -32,11 +35,22 @@ pub struct SimS3Stats {
     pub bytes_uploaded: u64,
     pub injected_503s: u64,
     pub injected_ambiguous_puts: u64,
+    pub injected_late_puts: u64,
+    /// Late PUTs whose condition still held when they arrived.
+    pub late_puts_landed: u64,
     pub injected_partition_blocks: u64,
+}
+
+/// A PUT whose client stopped waiting. `if_match: None` stands for `If-None-Match: *`.
+struct LatePut {
+    key: String,
+    body: Vec<u8>,
+    if_match: Option<String>,
 }
 
 struct Inner {
     objects: BTreeMap<String, (Vec<u8>, String)>,
+    late: Vec<LatePut>,
     partitioned_nodes: HashSet<String>,
     faults: SimFaultConfig,
     rng: SimRng,
@@ -69,6 +83,7 @@ impl SimulatedS3 {
             scope: uuid::Uuid::new_v4(),
             inner: Mutex::new(Inner {
                 objects: BTreeMap::new(),
+                late: Vec::new(),
                 partitioned_nodes: HashSet::new(),
                 faults,
                 rng: SimRng::new(seed ^ 0x5333_F00D_CAFE_BEEF),
@@ -162,8 +177,13 @@ impl SimulatedS3 {
         self.inner.lock().partitioned_nodes.clear();
     }
 
+    /// Without late PUTs, what is still on its way arrives now: a quiet network holds nothing back.
     pub fn set_faults(&self, faults: SimFaultConfig) {
-        self.inner.lock().faults = faults;
+        let mut g = self.inner.lock();
+        g.faults = faults;
+        while faults.late_put_per_mille == 0 && !g.late.is_empty() {
+            g.deliver_late_puts();
+        }
     }
 
     pub fn stats(&self) -> SimS3Stats {
@@ -187,8 +207,52 @@ pub struct NodeS3View {
     fault_enabled: bool,
 }
 
+impl Inner {
+    /// Each PUT still on its way arrives now with a chance of one in eight.
+    fn deliver_late_puts(&mut self) {
+        let mut i = 0;
+        while i < self.late.len() {
+            if !self.rng.chance(1, 8) {
+                i += 1;
+                continue;
+            }
+            let put = self.late.remove(i);
+            let there = self.objects.get(&put.key).map(|(_, etag)| etag);
+            if there == put.if_match.as_ref() {
+                let etag = SimulatedS3::compute_etag(&put.body);
+                self.objects.insert(put.key, (put.body, etag));
+                self.stats.late_puts_landed += 1;
+            } else {
+                self.stats.precondition_failures += 1;
+            }
+        }
+    }
+}
+
 impl NodeS3View {
+    /// Whether the client gives up on this conditional PUT before it has arrived.
+    fn maybe_late_put(
+        &self,
+        g: &mut Inner,
+        key: &str,
+        body: &[u8],
+        if_match: Option<&str>,
+    ) -> Result<(), S3Error> {
+        let rate = g.faults.late_put_per_mille;
+        if rate == 0 || !self.fault_enabled || !g.rng.chance(rate, 1000) {
+            return Ok(());
+        }
+        g.stats.injected_late_puts += 1;
+        g.late.push(LatePut {
+            key: key.to_string(),
+            body: body.to_vec(),
+            if_match: if_match.map(str::to_string),
+        });
+        Err(S3Error::TimedOut { what: format!("PUT {key}"), after_ms: 0 })
+    }
+
     fn check_pre_fault(&self, g: &mut Inner, key: &str) -> Result<(), S3Error> {
+        g.deliver_late_puts();
         if !self.fault_enabled {
             return Ok(());
         }
@@ -285,6 +349,7 @@ impl BlockingObjectStore for NodeS3View {
         let mut g = self.s3.inner.lock();
         self.check_pre_fault(&mut g, key)?;
         g.stats.put_requests += 1;
+        self.maybe_late_put(&mut g, key, &body, None)?;
         if !g.faults.mutant_disable_if_none_match && g.objects.contains_key(key) {
             g.stats.precondition_failures += 1;
             return Err(S3Error::PreconditionFailed(key.to_string()));
@@ -301,6 +366,7 @@ impl BlockingObjectStore for NodeS3View {
         let mut g = self.s3.inner.lock();
         self.check_pre_fault(&mut g, key)?;
         g.stats.put_requests += 1;
+        self.maybe_late_put(&mut g, key, &body, Some(expected_etag))?;
         if !g.faults.mutant_disable_if_match {
             match g.objects.get(key) {
                 Some((_, cur_etag)) if cur_etag == expected_etag => {}

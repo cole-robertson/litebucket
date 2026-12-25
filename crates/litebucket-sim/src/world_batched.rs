@@ -185,15 +185,32 @@ pub fn run_batched_world(
         } else if roll < 68 {
             // 3. Explicit durability barrier via `PRAGMA litebucket_flush;` or `flush()`
             let use_pragma = rng.chance(500, 1000);
-            let res: Result<bool, String> = if use_pragma {
-                primary
-                    .conn()
-                    .execute_batch("PRAGMA litebucket_flush;")
-                    .map(|_| true)
-                    .map_err(|e| e.to_string())
-            } else {
-                primary.flush().map_err(|e| e.to_string())
+            let fenced_before = primary.was_fenced();
+            let flush = || -> Result<bool, String> {
+                if use_pragma {
+                    primary
+                        .conn()
+                        .execute_batch("PRAGMA litebucket_flush;")
+                        .map(|_| true)
+                        .map_err(|e| e.to_string())
+                } else {
+                    primary.flush().map_err(|e| e.to_string())
+                }
             };
+            let mut res = flush();
+            // The background flusher tries again soon, and the application commits in the meantime.
+            for _ in 0..3 {
+                if res.is_ok() || primary.was_fenced() {
+                    break;
+                }
+                let id = next_id;
+                next_id += 1;
+                let insert = "INSERT INTO items (id, val) VALUES (?1, 'between flushes')";
+                if primary.conn().execute(insert, [id]).is_ok() {
+                    staged_ids.insert(id);
+                }
+                res = flush();
+            }
             match res {
                 Ok(_) => {
                     if !staged_ids.is_empty() {
@@ -208,6 +225,10 @@ pub fn run_batched_world(
                 }
                 Err(e) => {
                     if primary.was_fenced() {
+                        if !fenced_before {
+                            // Rivals only write in steps of their own, so nobody else has the txid.
+                            violations.push(format!("step {step}: FLUSH_FENCED_WITHOUT_A_RIVAL {e}"));
+                        }
                         ambiguous_ids.extend(std::mem::take(&mut staged_ids));
                         s3.set_faults(clean_faults);
                         let _ = primary.catch_up();
@@ -478,6 +499,8 @@ pub fn run_batched_world(
             "s3_412s": s3_stats.precondition_failures,
             "injected_503s": s3_stats.injected_503s,
             "injected_ambiguous_puts": s3_stats.injected_ambiguous_puts,
+            "injected_late_puts": s3_stats.injected_late_puts,
+            "late_puts_landed": s3_stats.late_puts_landed,
         }),
     }
 }
