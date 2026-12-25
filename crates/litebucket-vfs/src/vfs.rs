@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -11724,6 +11725,43 @@ fn ensure_global_scheduler_started() {
     });
 }
 
+/// The C runtime calls this when the process ends. The app may have closed nothing.
+extern "C" fn drain_at_exit() {
+    // `docker stop` kills after 10 seconds, and so does Kamal behind its proxy (30 without one). The
+    // app's own handlers have used some of that, and the message below must still get out.
+    const LIMIT: Duration = Duration::from_secs(8);
+    let started = Instant::now();
+    // Empty in a forked child that opened none: its parent's are not in its list. Never dropped here:
+    // the last owner of a database also shuts down its S3 client.
+    let open = ManuallyDrop::new(open_dbs().lock().iter().filter_map(Weak::upgrade).collect::<Vec<_>>());
+    if open.is_empty() {
+        return;
+    }
+    // In a thread of its own: this one has already lost its thread-locals, and Tokio and std panic
+    // without them.
+    if let Ok(drain) = std::thread::Builder::new().spawn(begin_shutdown_drain) {
+        while !drain.is_finished() && (open.len() > 1 || started.elapsed() < LIMIT) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    let unsaved: Vec<_> = open
+        .iter()
+        .filter_map(|db| match db.try_lock_for(Duration::from_millis(100)) {
+            Some(g) => (!g.unsettled_commits.is_empty() || g.loss_unreported).then(|| g.prefix.clone()),
+            None => Some("one that is still busy".into()),
+        })
+        .collect();
+    if !unsaved.is_empty() {
+        // Not `eprintln!`: it panics if nobody reads stderr any more.
+        let _ = writeln!(
+            std::io::stderr(),
+            "[litebucket] commits that said OK may be missing from the bucket, because the process \
+             ended before their upload worked. Databases: {}",
+            unsaved.join(", ")
+        );
+    }
+}
+
 fn track_open_db(
     inner: &Arc<Mutex<DbInner>>,
     sync_mode: SyncMode,
@@ -11731,9 +11769,6 @@ fn track_open_db(
     write_lease_enabled: bool,
 ) {
     static ATEXIT_INIT: Once = Once::new();
-    extern "C" fn atexit_flush_cb() {
-        let _ = begin_shutdown_drain();
-    }
     unsafe extern "C" {
         fn atexit(cb: extern "C" fn()) -> c_int;
     }
@@ -11745,7 +11780,7 @@ fn track_open_db(
     }
     if (sync_mode == SyncMode::Batched && flush_interval_ms > 0) || write_lease_enabled {
         ATEXIT_INIT.call_once(|| unsafe {
-            let _ = atexit(atexit_flush_cb);
+            let _ = atexit(drain_at_exit);
         });
         ensure_global_scheduler_started();
     }
