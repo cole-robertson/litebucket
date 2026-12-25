@@ -1733,13 +1733,25 @@ impl WalReplicator {
                     });
                 }
 
+                // An app that starts the WAL over resets the count just before it writes the new header.
+                // Wait for that. If it doesn't come, whoever did that is gone, and our place is lost.
+                let give_up = Instant::now() + std::time::Duration::from_secs(1);
+                let mut counted = committed_wal_frames(&self.db_path)?;
+                while counted < self.synced_wal_frames
+                    && Instant::now() < give_up
+                    && read_wal_header_and_len(&wal_path).is_some_and(|(now, _)| now == hdr)
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    counted = committed_wal_frames(&self.db_path)?;
+                }
+
                 // Seek directly to `synced_wal_frames` and verify ONLY newly appended tail frames!
                 if let Some((new_frames, new_cksum)) = read_wal_tail_frames(
                     &wal_path,
                     &hdr,
                     self.synced_wal_frames,
                     self.running_wal_cksum,
-                    committed_wal_frames(&self.db_path)?,
+                    counted,
                 ) {
                     if new_frames.is_empty() {
                         let (checkpointed, tail_pages, tail_bytes) = self.maybe_controlled_checkpoint()?;
@@ -5260,6 +5272,72 @@ mod tests {
         assert!(expected >= 40, "expected >= 40 concurrent commits, got {expected}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An app that starts the WAL over resets the count in `-shm`, and writes the new header into the
+    /// file a moment later. In between, fewer frames count than we have uploaded.
+    #[test]
+    fn a_wal_that_is_being_started_over_is_not_a_lost_place() {
+        for app_died in [false, true] {
+            let dir = std::env::temp_dir().join(format!("lb-short-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let db = dir.join("app.sqlite3");
+            let app = open_local_sqlite(&db).unwrap();
+            app.execute_batch(
+                "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;
+                 CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT);",
+            )
+            .unwrap();
+            let store: Arc<dyn BlockingObjectStore> = Arc::new(MemStore::default());
+            let cfg = WalReplicatorConfig { checkpoint_threshold_pages: 6, ..Default::default() };
+            let mut rep = WalReplicator::with_config(Arc::clone(&store), &db, "short", None, cfg);
+            rep.sync_once().unwrap();
+            let commit = |app: &rusqlite::Connection| {
+                app.execute("INSERT INTO t (body) VALUES (hex(zeroblob(700)))", []).unwrap();
+            };
+            (0..8).for_each(|_| commit(&app));
+            assert!(rep.sync_once().unwrap().checkpointed);
+
+            // The file as it is before the header is written, with old frames behind ours.
+            let mut before = std::fs::read(wal_path_for(&db)).unwrap();
+            before.extend(vec![0; 5000]);
+            if app_died {
+                commit(&app); // Only in the main file from here on.
+            }
+            app.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+            std::fs::write(wal_path_for(&db), before).unwrap();
+            assert_eq!(committed_wal_frames(&db).unwrap(), 0);
+
+            let app = if app_died {
+                // This can be the last pass before we stop, so it must not leave the commit out.
+                assert_eq!(rep.sync_once().unwrap().mode, "wal_reset_sync");
+                assert_eq!(rep.sync_once().unwrap().mode, "noop", "once is enough");
+                app
+            } else {
+                // The connection that reset the count writes the header, together with its commit.
+                std::thread::scope(|s| {
+                    let app = s.spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        commit(&app);
+                        app
+                    });
+                    rep.sync_once().unwrap();
+                    let app = app.join().unwrap();
+                    rep.sync_once().unwrap();
+                    app
+                })
+            };
+            assert_eq!(rep.full_sync_count(), 1 + u64::from(app_died), "app_died={app_died}");
+
+            let copy = dir.join("copy.sqlite3");
+            pull_sqlite_file_with_store_opts(Arc::clone(&store), "short", &copy, None, None).unwrap();
+            let rows = |path: &Path| -> i64 {
+                open_local_sqlite(path).unwrap().query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap()
+            };
+            assert_eq!((rows(&copy), rows(&db)), (9, 9), "app_died={app_died}");
+            drop(app);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
