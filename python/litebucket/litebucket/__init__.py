@@ -18,6 +18,15 @@ from urllib.parse import parse_qsl, urlencode
 
 VFS_NAME = "litebucket"
 
+
+class LostCommitError(RuntimeError):
+    """A commit made since the last flush is gone, because another writer took over.
+
+    It can be an earlier one than the last, so check what is there before you write again. ``PRAGMA
+    litebucket_flush`` raises ``sqlite3.OperationalError`` with the same text.
+    """
+
+
 _LIB: ctypes.CDLL | None = None
 _LOADED_PATH: str | None = None
 _EXTENSION_REGISTERED = False
@@ -369,7 +378,8 @@ def catch_up_prefix(prefix: str | None = None) -> int:
 def flush_staged(prefix: str | None = None) -> int:
     res = int(_lib().litebucket_flush_staged(_c_opt_str(prefix)))
     if res < 0:
-        raise RuntimeError(last_error() or "flush_staged failed")
+        message = last_error() or "flush_staged failed"
+        raise (LostCommitError if message.startswith("LITEBUCKET_LOST_COMMIT") else RuntimeError)(message)
     return res
 
 
@@ -1019,6 +1029,7 @@ __all__ = [
     "VFS_NAME",
     "BranchRepository",
     "LocalBranchRepo",
+    "LostCommitError",
     "OverlaySession",
     "SpeculativeRunner",
     "ReplicatorHandle",

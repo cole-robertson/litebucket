@@ -2606,6 +2606,10 @@ pub async fn flush_db() -> laravel::Result<()> {
 /// Gives `RPO = 0` durability on critical operations (checkout, billing, org creation) while
 /// keeping sub-millisecond `SyncMode::Batched` speed everywhere else. If `f` returns `Err`, no
 /// flush is performed.
+///
+/// Returns `Err` with a text that starts with `LITEBUCKET_LOST_COMMIT` if a commit to `prefix` was lost to
+/// another writer in the meantime. It may have been another request's commit: check before you repeat a
+/// write that must not happen twice. [`with_retry`] doesn't repeat it.
 pub async fn with_durable_commit<T, F, Fut>(
     prefix: impl Into<String>,
     f: F,
@@ -2614,12 +2618,17 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = laravel::Result<T>>,
 {
-    let result = f().await?;
     let target = prefix.into();
-    tokio::task::spawn_blocking(move || flush_prefix(&target))
+    // `f` commits on a pool thread and other requests flush too, so the flush can't tell which commits
+    // were ours. It can tell whether any was lost since now.
+    let losses = litebucket_vfs::lost_commits_for_prefix(&target);
+    let result = f().await?;
+    tokio::task::spawn_blocking(move || litebucket_vfs::flush_prefix_since(&target, losses))
         .await
         .map_err(|e| laravel::Error::msg(format!("litebucket flush task failed: {e}")))?
-        .map_err(|e| laravel::Error::msg(format!("litebucket durable flush failed: {e}")))?;
+        // Not `{e}`: it says "412" for a lost commit, so `with_retry` would run `f` again, whose own
+        // commits may be safe.
+        .map_err(|e| laravel::Error::msg(litebucket_vfs::flush_error_message(&e)))?;
     Ok(result)
 }
 
@@ -5599,6 +5608,151 @@ mod tests {
             assert!(!is_safe_cookie_prefix(bad_pfx), "prefix should be rejected: {bad_pfx:?}");
         }
         assert!(is_safe_cookie_prefix("tenants/acme_1/main"));
+    }
+
+    /// An empty bucket that accepts every upload until another writer has taken over.
+    #[derive(Default)]
+    struct TakenOverStore(std::sync::atomic::AtomicBool);
+
+    impl BlockingObjectStore for TakenOverStore {
+        fn ensure_bucket(&self) -> Result<(), litebucket_cas::S3Error> {
+            Ok(())
+        }
+        fn get_object(&self, key: &str) -> Result<litebucket_cas::ObjectData, litebucket_cas::S3Error> {
+            Err(litebucket_cas::S3Error::NotFound(key.to_string()))
+        }
+        fn get_range(&self, key: &str, _: u64, _: u64) -> Result<laravel::storage::Bytes, litebucket_cas::S3Error> {
+            Err(litebucket_cas::S3Error::NotFound(key.to_string()))
+        }
+        fn list_prefix(&self, _: &str) -> Result<Vec<litebucket_cas::ListedObject>, litebucket_cas::S3Error> {
+            Ok(Vec::new())
+        }
+        fn put_object(&self, _: &str, _: Vec<u8>) -> Result<String, litebucket_cas::S3Error> {
+            Ok("\"e\"".into())
+        }
+        fn put_if_none_match(&self, key: &str, _: Vec<u8>) -> Result<String, litebucket_cas::S3Error> {
+            if self.0.load(std::sync::atomic::Ordering::SeqCst) && key.contains("/ltx/") {
+                // Long enough for the second request to commit while the first one's upload runs.
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                return Err(litebucket_cas::S3Error::PreconditionFailed(key.to_string()));
+            }
+            Ok("\"e\"".into())
+        }
+        fn put_if_match(&self, _: &str, _: Vec<u8>, _: &str) -> Result<String, litebucket_cas::S3Error> {
+            Ok("\"e\"".into())
+        }
+        fn delete_object(&self, _: &str) -> Result<(), litebucket_cas::S3Error> {
+            Ok(())
+        }
+        fn metrics_snapshot(&self) -> litebucket_cas::S3MetricsSnapshot {
+            litebucket_cas::S3Metrics::default().snapshot()
+        }
+        fn reset_metrics(&self) {}
+    }
+
+    /// Two requests commit, and the background uploader finds out that another writer took over. It
+    /// drops both commits, so both flushes find nothing left to upload. Neither may call that durable,
+    /// also not the second, which asks after the first has been told.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn requests_that_lost_a_shared_upload_both_fail() {
+        const PREFIX: &str = "laravel/lost";
+        let store = Arc::new(TakenOverStore::default());
+        let mut opts = litebucket_vfs::S3VfsOptions::new(PREFIX);
+        opts.sync_mode = litebucket_vfs::SyncMode::Batched;
+        opts.flush_interval_ms = 10;
+        let db = litebucket_vfs::S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
+        db.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY);").unwrap();
+        db.flush().unwrap();
+        let conns = [db.open_pooled_conn().unwrap(), db.open_pooled_conn().unwrap()];
+
+        with_durable_commit(PREFIX, || async { Ok(()) }).await.expect("nobody has taken over yet");
+        store.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        let requests = conns.map(|conn| {
+            tokio::spawn(with_durable_commit(PREFIX, move || async move {
+                let committed = tokio::task::spawn_blocking(move || {
+                    let committed = conn.execute_batch("INSERT INTO t VALUES (abs(random()));");
+                    let fenced = || {
+                        let stats = litebucket_vfs::all_open_dbs_stats();
+                        stats.iter().any(|s| s.prefix == PREFIX && s.batched_fences > 0)
+                    };
+                    while !fenced() {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    committed
+                });
+                committed.await.unwrap().map_err(|e| laravel::Error::msg(e.to_string()))
+            }))
+        });
+        for request in requests {
+            assert!(request.await.unwrap().is_err(), "a lost commit was reported as durable");
+        }
+    }
+
+    /// One request with two transactions: the first is lost, the second arrives.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_later_transaction_does_not_hide_a_lost_one() {
+        use std::sync::atomic::Ordering::SeqCst;
+        const PREFIX: &str = "laravel/hidden";
+        let store = Arc::new(TakenOverStore::default());
+        let mut opts = litebucket_vfs::S3VfsOptions::new(PREFIX);
+        opts.sync_mode = litebucket_vfs::SyncMode::Batched;
+        opts.flush_interval_ms = 10;
+        opts.write_lease = true;
+        let db = litebucket_vfs::S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
+        db.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY);").unwrap();
+        db.flush().unwrap();
+        let conn = db.open_pooled_conn().unwrap();
+        conn.execute_batch("PRAGMA busy_timeout = 5000;").unwrap();
+        let stats = || litebucket_vfs::all_open_dbs_stats().into_iter().find(|s| s.prefix == PREFIX).unwrap();
+
+        store.0.store(true, SeqCst);
+        let result = with_durable_commit(PREFIX, || async move {
+            let both = tokio::task::spawn_blocking(move || {
+                conn.execute_batch("INSERT INTO t VALUES (1);").unwrap();
+                while stats().batched_fences == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                store.0.store(false, SeqCst);
+                conn.execute_batch("INSERT INTO t VALUES (2);")
+            });
+            both.await.unwrap().map_err(|e| laravel::Error::msg(format!("second transaction: {e}")))
+        })
+        .await;
+        let error = result.expect_err("the first transaction is gone").to_string();
+        assert!(error.starts_with("LITEBUCKET_LOST_COMMIT: "), "{error}");
+        assert!(!["busy", "locked", "412"].iter().any(|text| error.contains(text)), "with_retry repeats on {error}");
+    }
+
+    /// A commit that nobody flushed is lost. The next durable request is somebody else's, and its own
+    /// commit arrives. An error would make it write twice.
+    #[tokio::test]
+    async fn an_older_loss_does_not_fail_a_safe_request() {
+        use std::sync::atomic::Ordering::SeqCst;
+        const PREFIX: &str = "laravel/older-loss";
+        let store = Arc::new(TakenOverStore::default());
+        let mut opts = litebucket_vfs::S3VfsOptions::new(PREFIX);
+        opts.sync_mode = litebucket_vfs::SyncMode::Batched;
+        opts.flush_interval_ms = 10;
+        opts.write_lease = true;
+        let db = litebucket_vfs::S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
+        db.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY);").unwrap();
+        db.flush().unwrap();
+        let conn = db.open_pooled_conn().unwrap();
+        conn.execute_batch("PRAGMA busy_timeout = 5000;").unwrap();
+
+        store.0.store(true, SeqCst);
+        conn.execute_batch("INSERT INTO t VALUES (1);").unwrap();
+        while litebucket_vfs::lost_commits_for_prefix(PREFIX) == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        store.0.store(false, SeqCst);
+        with_durable_commit(PREFIX, || async move {
+            // The database pool has threads of its own. The flush never runs on one of them.
+            let commit = std::thread::spawn(move || conn.execute_batch("INSERT INTO t VALUES (2);"));
+            commit.join().unwrap().map_err(|e| laravel::Error::msg(e.to_string()))
+        })
+        .await
+        .expect("row 2 is safe");
     }
 
     #[test]

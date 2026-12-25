@@ -63,6 +63,30 @@ class TestLiteBucketPython(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls.mock_s3.close()
 
+    def test_a_flush_reports_a_lost_commit_as_its_own_error(self) -> None:
+        prefix = f"py-lost/{uuid.uuid4()}"
+        options = {"sync": "batched", "batch_interval_ms": 60000, "disk_cache_mb": 0}
+        conn = sqlite3.connect(litebucket.database_uri(prefix, **options), uri=True)
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+        conn.commit()
+        litebucket.flush_staged(prefix)
+        # Another process writes first, so this one's next commit can't be uploaded.
+        rival = (
+            "import litebucket, sqlite3, sys; litebucket.load(); "
+            "c = sqlite3.connect(litebucket.database_uri(sys.argv[1], sync='strict', disk_cache_mb=0), uri=True); "
+            "c.execute('INSERT INTO t VALUES (1000)'); c.commit()"
+        )
+        subprocess.run([sys.executable, "-c", rival, prefix], check=True, cwd=PKG_ROOT)
+        conn.execute("INSERT INTO t VALUES (1)")
+        conn.commit()
+
+        with self.assertRaisesRegex(litebucket.LostCommitError, "^LITEBUCKET_LOST_COMMIT: "):
+            litebucket.flush_staged(prefix)
+        with self.assertRaisesRegex(sqlite3.OperationalError, "^LITEBUCKET_LOST_COMMIT: ") as raised:
+            conn.execute("PRAGMA litebucket_flush")
+        self.assertNotRegex(str(raised.exception), "(?i)busy|locked|412")
+        conn.close()
+
     def test_uri_builder_and_url_parser(self) -> None:
         self.assertEqual(
             litebucket.database_uri("app/main", sync="strict", ram_cache_mb=64),

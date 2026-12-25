@@ -3,7 +3,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Once, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,7 @@ use crate::ltx::{
     decode_ltx_pages_with_key, encode_boot_pack, encode_chunk_commit_ltx,
     encode_ltx_entries_with_key, encode_ltx_with_key, page_checksum, verify_full_ltx,
 };
+use crate::local_snapshot::main_file;
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, PageIndex, PageLocation, SnapshotChunk};
 
 #[path = "overlay.rs"]
@@ -1069,6 +1070,8 @@ pub struct VfsMutantHooks {
     pub skip_spill_overwrite_update: bool,
     pub skip_cache_update_when_staged: bool,
     pub skip_batched_should_flush_rollback_suppression: bool,
+    pub forget_lost_commits: bool,
+    pub later_commit_hides_lost_one: bool,
     pub catch_up_under_staged: bool,
     pub forget_ambiguous_flush: bool,
     pub acknowledge_over_failed_commit: bool,
@@ -1609,6 +1612,13 @@ struct DbInner {
     staged_commit_pages: Option<u32>,
     staged_commits: u64,
     staged_since: Option<Instant>,
+    /// Fates of the commits in `staged_pages` and `flushing_pages`, oldest first, each with the
+    /// `commits` count of its newest commit. Empty exactly when both buffers are.
+    unsettled_commits: Vec<(u64, CommitFate)>,
+    /// The batched commits that each open connection answers for, by `S3MainFile` address.
+    connection_commits: HashMap<usize, OwnCommits>,
+    /// Commits were lost, and no flush has said so yet.
+    loss_unreported: bool,
     max_unflushed_pages: usize,
     /// Pages currently being uploaded to S3 in a non-blocking `flush_staged_unlocked` call.
     flushing_pages: BTreeMap<u32, Vec<u8>>,
@@ -1685,6 +1695,10 @@ struct DbInner {
     /// the txid before would be lost then, so while it is the next txid, `Batched` commits are
     /// uploaded before they are acknowledged. The first upload that succeeds settles it.
     failed_commit_in_doubt: Option<u64>,
+    /// The process that had the write lease before us did not say that all its uploads were settled.
+    /// The last one can still land, take the next txid, and cost us what we built on the txid before.
+    /// So `Batched` commits are uploaded before they are acknowledged, until one of ours has the txid.
+    unclean_takeover: bool,
     /// Shared `RwLock` fast-read state updated via `sync_fast_read()` whenever commit/staged/reset
     /// metadata changes so concurrent pooled readers hit `SharedRamCache` with zero mutex contention.
     fast_read: Arc<RwLock<FastReadState>>,
@@ -3318,11 +3332,63 @@ impl DbInner {
         base.max(max_staged).max(max_dirty)
     }
 
+    /// Record the batched commit just counted in `commits` and `staged_commits`.
+    fn track_staged_commit(&mut self) -> CommitFate {
+        // `staged_commits` restarts at every upload, so 1 means this commit opens a new batch.
+        if self.staged_commits > 1
+            && let Some((last, fate)) = self.unsettled_commits.last_mut()
+        {
+            *last = self.commits;
+            return Arc::clone(fate);
+        }
+        let fate = Arc::new(AtomicU8::new(COMMIT_PENDING));
+        self.unsettled_commits.push((self.commits, Arc::clone(&fate)));
+        fate
+    }
+
+    /// An upload succeeded: every commit is in the bucket except those staged since it started.
+    fn settle_uploaded_commits(&mut self) {
+        let uploaded = self.commits.saturating_sub(self.staged_commits);
+        self.unsettled_commits.retain(|(last, fate)| {
+            let waiting = *last > uploaded;
+            if !waiting {
+                fate.store(COMMIT_DURABLE, Ordering::Release);
+            }
+            waiting
+        });
+    }
+
+    /// Another writer took over, and every staged commit counted after `kept` was dropped from RAM.
+    fn settle_lost_commits(&mut self, kept: u64) {
+        let forget = self.mutant_hooks.forget_lost_commits;
+        let before = self.unsettled_commits.len();
+        self.unsettled_commits.retain(|(last, fate)| {
+            let keep = *last <= kept;
+            if !keep {
+                fate.store(if forget { COMMIT_DURABLE } else { COMMIT_LOST }, Ordering::Release);
+            }
+            keep
+        });
+        if self.unsettled_commits.len() < before && !forget {
+            self.loss_unreported = true;
+            *losses_by_prefix().lock().entry(self.prefix.trim_matches('/').to_string()).or_default() += 1;
+        }
+    }
+
     /// Drop the pages of an in-doubt flush for good. It can still land, but is no longer ours to adopt.
     fn disown_ambiguous_flush(&mut self) {
         if let Some(flush) = self.pending_ambiguous_flush.take() {
             self.failed_commit_in_doubt = Some(flush.txid);
         }
+    }
+
+    /// Whether an upload of this process, or of the one before it, can still land.
+    fn upload_in_doubt(&self) -> bool {
+        self.unclean_takeover
+            || self.has_staged()
+            || !self.flushing_pages.is_empty()
+            || self.pending_ambiguous_flush.is_some()
+            || self.failed_commit_in_doubt.is_some_and(|txid| txid > self.current_txid)
     }
 
     fn has_staged(&self) -> bool {
@@ -8083,6 +8149,174 @@ impl Drop for FlushGateGuard {
     }
 }
 
+/// What became of batched commits that SQLite has already reported as committed. Commits uploaded in
+/// the same LTX object share one fate, which is settled once and never changes again.
+type CommitFate = Arc<AtomicU8>;
+const COMMIT_PENDING: u8 = 0;
+const COMMIT_DURABLE: u8 = 1;
+/// Dropped from RAM before it reached the bucket, because another writer took over.
+const COMMIT_LOST: u8 = 2;
+
+fn is_lost(fate: &CommitFate) -> bool {
+    fate.load(Ordering::Acquire) == COMMIT_LOST
+}
+
+/// What a flush says about a lost commit, in every language. Neither the text nor the result code
+/// (`SQLITE_ABORT_ROLLBACK`) may look like a conflict ("busy", "locked", "412"): code that repeats on
+/// those would write its last row twice when the lost commit is an earlier one.
+const LOST_COMMIT: &CStr = c"LITEBUCKET_LOST_COMMIT: another writer took over, and a commit made since the last flush is gone. It can be an earlier one than the last, so check what is there before you write again.";
+
+/// The text for an error that a flush returned. Bindings show it instead of [`VfsError::Fenced`]'s own.
+pub fn flush_error_message(error: &VfsError) -> String {
+    match error {
+        VfsError::Fenced => LOST_COMMIT.to_string_lossy().into_owned(),
+        error => error.to_string(),
+    }
+}
+
+/// Copies a text into memory that SQLite can free.
+pub type SqliteText = unsafe extern "C" fn(*const c_char) -> *mut c_char;
+
+/// The SQLite that loaded this library as an extension: the VFS it was given, and its allocator.
+static HOST: RwLock<Option<(usize, SqliteText)>> = RwLock::new(None);
+
+/// Call this before `vfs` is registered in another SQLite than the one linked in here. Memory that SQLite
+/// frees has to come from the same SQLite.
+pub fn set_host_sqlite(vfs: *mut ffi::sqlite3_vfs, text: SqliteText) {
+    *HOST.write() = Some((vfs as usize, text));
+}
+
+unsafe extern "C" fn own_sqlite_text(text: *const c_char) -> *mut c_char {
+    unsafe { ffi::sqlite3_mprintf(c"%s".as_ptr(), text) }
+}
+
+fn sqlite_text_for(vfs: *mut ffi::sqlite3_vfs) -> SqliteText {
+    HOST.read().filter(|(host, _)| *host == vfs as usize).map_or(own_sqlite_text, |(_, text)| text)
+}
+
+/// How often this process lost commits of a database, by prefix. Outlives the open database.
+fn losses_by_prefix() -> &'static Mutex<HashMap<String, u64>> {
+    static LOSSES: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    LOSSES.get_or_init(Mutex::default)
+}
+
+/// How often this process has lost batched commits of the database at `prefix` to another writer.
+///
+/// For callers that commit on one thread and flush on another: read it before the first write, and pass
+/// it to [`flush_prefix_since`].
+pub fn lost_commits_for_prefix(prefix: &str) -> u64 {
+    losses_by_prefix().lock().get(prefix.trim_matches('/')).copied().unwrap_or(0)
+}
+
+/// What a connection or a thread knows about its batched commits since a flush last reported on them.
+struct OwnCommits {
+    /// Fate of its last commit, or of the first one that was lost.
+    fate: CommitFate,
+    /// A flush has returned the loss. Holds until the next transaction.
+    reported: bool,
+}
+
+impl OwnCommits {
+    /// The last commit usually speaks for those before it, because a fence drops all that wait. It says
+    /// nothing about one that was lost before it was made: that loss stays until a flush reports it.
+    fn add(own: Option<Self>, fate: &CommitFate) -> Self {
+        own.filter(|own| is_lost(&own.fate) && !own.reported)
+            .unwrap_or_else(|| Self { fate: Arc::clone(fate), reported: false })
+    }
+}
+
+thread_local! {
+    /// The calling thread's batched commits, by database.
+    static THREAD_COMMITS: std::cell::RefCell<Vec<(Weak<Mutex<DbInner>>, OwnCommits)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn add_thread_commit(inner: &Arc<Mutex<DbInner>>, fate: &CommitFate) {
+    let _ = THREAD_COMMITS.try_with(|commits| {
+        let mut commits = commits.borrow_mut();
+        let own = commits.iter().position(|(db, _)| std::ptr::eq(db.as_ptr(), Arc::as_ptr(inner)));
+        let own = own.map(|i| commits.swap_remove(i).1);
+        commits.retain(|(db, own)| db.strong_count() > 0 && own.fate.load(Ordering::Acquire) != COMMIT_DURABLE);
+        commits.push((Arc::downgrade(inner), OwnCommits::add(own, fate)));
+    });
+}
+
+/// The calling thread has just been told that `fate` is a loss.
+fn mark_thread_loss_reported(fate: &CommitFate) {
+    let _ = THREAD_COMMITS.try_with(|commits| {
+        for (_, own) in commits.borrow_mut().iter_mut() {
+            own.reported |= Arc::ptr_eq(&own.fate, fate);
+        }
+    });
+}
+
+/// A transaction on `inner` starts on this thread: a loss that the thread was told about is behind it.
+fn take_reported_thread_loss(inner: &Arc<Mutex<DbInner>>) -> Option<CommitFate> {
+    THREAD_COMMITS
+        .try_with(|commits| {
+            let mut commits = commits.borrow_mut();
+            let told = commits
+                .iter()
+                .position(|(db, own)| own.reported && std::ptr::eq(db.as_ptr(), Arc::as_ptr(inner)))?;
+            Some(commits.swap_remove(told).1.fate)
+        })
+        .unwrap_or(None)
+}
+
+/// Upload everything staged on `inner`, and fail if a commit that this flush speaks for was lost:
+/// `own` (see [`OwnCommits`]), or any commit that was still waiting when the flush began.
+///
+/// An empty buffer alone proves nothing. The background uploader is usually the first to find out
+/// that another writer took over. It drops the commits, and the flush after it has nothing to do.
+fn flush_and_confirm(
+    inner: &Arc<Mutex<DbInner>>,
+    own: Option<&CommitFate>,
+) -> Result<bool, VfsError> {
+    let (newest, idle) = {
+        let g = inner.lock();
+        let newest = g.unsettled_commits.last().map(|(_, fate)| Arc::clone(fate));
+        (newest, !g.has_staged() && g.flushing_pages.is_empty())
+    };
+    let uploaded = !idle && drain_all_staged_unlocked(inner, false)?;
+    for fate in own.into_iter().chain(&newest) {
+        match fate.load(Ordering::Acquire) {
+            COMMIT_DURABLE => {}
+            COMMIT_LOST => return Err(VfsError::Fenced),
+            _ => return Err(VfsError::S3(S3Error::Config("commit is not known to be durable".into()))),
+        }
+    }
+    Ok(uploaded)
+}
+
+type FlushDb = fn(&Arc<Mutex<DbInner>>) -> Result<bool, VfsError>;
+
+/// [`flush_and_confirm`] for a caller that names the database and not its connection.
+///
+/// Speaks for the calling thread's commits. A thread without any gets the loss of anybody's commits,
+/// once: it may be flushing on behalf of the thread that made them.
+fn flush_db_and_confirm(inner: &Arc<Mutex<DbInner>>) -> Result<bool, VfsError> {
+    let own = THREAD_COMMITS
+        .try_with(|commits| {
+            let commits = commits.borrow();
+            let own = commits.iter().find(|(db, _)| std::ptr::eq(db.as_ptr(), Arc::as_ptr(inner)));
+            own.map(|(_, own)| Arc::clone(&own.fate))
+        })
+        .unwrap_or(None);
+    let mut result = flush_and_confirm(inner, own.as_ref());
+    let mut g = inner.lock();
+    if own.is_none() && g.loss_unreported && result.is_ok() {
+        result = Err(VfsError::Fenced);
+    }
+    if matches!(result, Err(VfsError::Fenced)) {
+        g.loss_unreported = false;
+        drop(g);
+        if let Some(own) = own.filter(is_lost) {
+            mark_thread_loss_reported(&own);
+        }
+    }
+    result
+}
+
 #[inline]
 fn page1_change_counter(page1: &[u8]) -> Option<u32> {
     if page1.len() >= 28 {
@@ -8522,6 +8756,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
             || is_draining()
             || (g.failed_commit_in_doubt == Some(g.current_txid + 1)
                 && !g.mutant_hooks.acknowledge_over_failed_commit)
+            || g.unclean_takeover
             || (g.flush_max_pages > 0 && projected_staged >= g.flush_max_pages);
         // If this commit will flush synchronously (`should_flush`) and prior batched commits are
         // still staged/in-flight/ambiguous, drain prior commits FIRST so rolling back this
@@ -8591,13 +8826,24 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         if g.staged_since.is_none() {
             g.staged_since = Some(Instant::now());
         }
+        let fate = g.track_staged_commit();
+        let loss_unreported = g.loss_unreported;
+        // What becomes of a commit that flushes itself is SQLite's answer to `COMMIT`.
+        if !should_flush && let Some(file_id) = g.writer_owner {
+            let hide = g.mutant_hooks.later_commit_hides_lost_one;
+            let own = g.connection_commits.remove(&file_id).filter(|_| !hide);
+            g.connection_commits.insert(file_id, OwnCommits::add(own, &fate));
+        }
         g.last_write_at = Some(Instant::now());
         g.last_activity_at = Instant::now();
         g.sync_fast_read();
         let bg_flush_enabled = g.flush_interval_ms > 0;
         drop(g);
         if should_flush {
-            if let Err(e) = flush_staged_unlocked(inner) {
+            // The background uploader may have picked this commit up first, and lost it.
+            let flushed = flush_staged_unlocked(inner)
+                .and_then(|_| if is_lost(&fate) { Err(VfsError::Fenced) } else { Ok(()) });
+            if let Err(e) = flushed {
                 // Roll back this failed transaction's pages from `staged_pages` (unless already
                 // fenced and cleared) AND suppress SQLite's rollback `pager_playback` writes so
                 // rollback pages can never overwrite `staged_pages` or commit rolled-back state!
@@ -8607,6 +8853,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                         // PUT may have landed in S3 before the transient error: NEVER leave
                         // `pending_ambiguous_flush` or restore `prev_staged` while SQLite rolls
                         // back this transaction — fence so the next op catches up cleanly from S3!
+                        g.settle_lost_commits(0);
                         g.staged_pages.clear();
                         g.staged_commit_pages = None;
                         g.staged_commits = 0;
@@ -8628,6 +8875,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                             prev_cc,
                         )) = pre_merge_snapshot
                     {
+                        g.settle_lost_commits(prev_commits);
                         g.staged_pages = prev_staged;
                         g.staged_commit_pages = prev_staged_commit_pages;
                         g.staged_commits = prev_staged_commits;
@@ -8641,6 +8889,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                     g.pending_truncate_pages = None;
                     g.failed_sync_in_txn = true;
                 }
+                g.loss_unreported = loss_unreported;
                 g.publishing_commit = false;
                 g.sync_fast_read();
                 return Err(e);
@@ -8649,6 +8898,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
             // Wake shared global background flusher immediately at t=0ms (zero per-DB OS threads!).
             enqueue_global_flush(inner);
         }
+        add_thread_commit(inner, &fate);
         Ok(())
     } else {
         // Strict mode (normal transaction <= 16 MB): prepare immutable LTX frame under lock, upload LOCK-FREE!
@@ -8797,6 +9047,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                 g.cache.invalidate_above(new_commit_pages);
                 g.commit_pages = new_commit_pages;
                 g.current_txid = next_txid;
+                g.unclean_takeover = false;
                 if let Some(cc) = new_page1_cc {
                     g.last_committed_change_counter = Some(cc);
                 }
@@ -9021,6 +9272,7 @@ fn flush_staged_unlocked_impl(
                     warn!(next_txid, "others wrote while the write lease was away: dropping the commits that wait here");
                     let mut g = wait_for_commit_publish_slot(inner);
                     if !g.mutant_hooks.skip_staged_clear_on_batched_fence {
+                        g.settle_lost_commits(0);
                         g.staged_pages.clear();
                         g.staged_commit_pages = None;
                         g.staged_commits = 0;
@@ -9086,6 +9338,7 @@ fn flush_staged_unlocked_impl(
                             let mut g = wait_for_commit_publish_slot(inner);
                             g.pending_ambiguous_flush = None;
                             if !g.mutant_hooks.skip_staged_clear_on_batched_fence {
+                                g.settle_lost_commits(0);
                                 g.staged_pages.clear();
                                 g.staged_commit_pages = None;
                                 g.staged_commits = 0;
@@ -9107,6 +9360,7 @@ fn flush_staged_unlocked_impl(
                     g.pending_ambiguous_flush = None;
                     let tag = hdr_p.payload_crc64 ^ (hdr_p.timestamp_ms as u64);
                     g.object_tags.insert(Arc::from(key_p.as_str()), tag);
+                    g.unclean_takeover = false;
                     for (slot, &pgno) in pgnos_p.iter().enumerate() {
                         let (start, _end) = hdr_p.page_byte_range(slot);
                         g.page_index.insert_overlay(
@@ -9124,6 +9378,7 @@ fn flush_staged_unlocked_impl(
                     g.cache.invalidate_above(hdr_p.commit_pages);
                     g.commit_pages = hdr_p.commit_pages;
                     g.current_txid = txid_p;
+                    g.settle_uploaded_commits();
                     g.flushes += 1;
                     g.fenced = false;
                     if g.staged_commits == 0 {
@@ -9153,6 +9408,7 @@ fn flush_staged_unlocked_impl(
                     let mut g = wait_for_commit_publish_slot(inner);
                     g.pending_ambiguous_flush = None;
                     if !g.mutant_hooks.skip_staged_clear_on_batched_fence {
+                        g.settle_lost_commits(0);
                         g.staged_pages.clear();
                         g.staged_commit_pages = None;
                         g.staged_commits = 0;
@@ -9291,12 +9547,14 @@ fn flush_staged_unlocked_impl(
             g.cache.invalidate_above(new_commit_pages);
             g.commit_pages = new_commit_pages;
             g.current_txid = next_txid;
+            g.settle_uploaded_commits();
             g.flushes += 1;
             g.fenced = false;
             if lease_deadline.is_none() {
                 g.may_be_behind = false; // the manifest was checked
             }
             g.pending_ambiguous_flush = None;
+            g.unclean_takeover = false;
             if g.staged_pages.is_empty() && g.flushing_pages.is_empty() {
                 g.staged_since = None;
             }
@@ -9315,6 +9573,7 @@ fn flush_staged_unlocked_impl(
             );
             let mut g = wait_for_commit_publish_slot(inner);
             if !g.mutant_hooks.skip_staged_clear_on_batched_fence {
+                g.settle_lost_commits(0);
                 g.flushing_pages.clear();
                 g.flushing_commit_pages = None;
                 g.staged_pages.clear();
@@ -9816,7 +10075,8 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
 }
 
 enum LeaseClaim {
-    Claimed { etag: String, epoch: u64 },
+    /// `clean`: nobody had the lease, or its last owner gave it up with everything uploaded.
+    Claimed { etag: String, epoch: u64, clean: bool },
     Busy {
         owner_id: Option<String>,
         owner_addr: Option<String>,
@@ -9844,7 +10104,7 @@ fn try_claim_or_request_yield(
             };
             let body = serde_json::to_vec(&rec).unwrap();
             match s3.put_if_none_match(lock_key, body) {
-                Ok(etag) => LeaseClaim::Claimed { etag, epoch: 1 },
+                Ok(etag) => LeaseClaim::Claimed { etag, epoch: 1, clean: true },
                 Err(S3Error::PreconditionFailed(_)) => LeaseClaim::Busy {
                     owner_id: None,
                     owner_addr: None,
@@ -9863,7 +10123,7 @@ fn try_claim_or_request_yield(
                     owner_addr: addr_opt,
                 };
                 return match s3.put_if_match(lock_key, serde_json::to_vec(&fresh).unwrap(), &obj.etag) {
-                    Ok(etag) => LeaseClaim::Claimed { etag, epoch: 1 },
+                    Ok(etag) => LeaseClaim::Claimed { etag, epoch: 1, clean: false },
                     Err(S3Error::PreconditionFailed(_)) => LeaseClaim::Busy {
                         owner_id: None,
                         owner_addr: None,
@@ -9893,6 +10153,7 @@ fn try_claim_or_request_yield(
                     Ok(etag) => LeaseClaim::Claimed {
                         etag,
                         epoch: next_epoch,
+                        clean: own_without_pending_yield || rec.owner.is_empty(),
                     },
                     Err(S3Error::PreconditionFailed(_)) => LeaseClaim::Busy {
                         owner_id: None,
@@ -10082,12 +10343,13 @@ fn poll_write_lease_unlocked(arc: &Arc<Mutex<DbInner>>) -> bool {
             let mut cur_target = target.clone();
             let mut ok = false;
             for attempt in 0..4 {
-                {
+                let in_doubt = {
                     let g = arc.lock();
                     if g.writer_owner.is_some() || g.has_staged() || !g.flushing_pages.is_empty() {
                         return false;
                     }
-                }
+                    g.upload_in_doubt()
+                };
                 if attempt > 0 {
                     match s3.get_object(&lock_key) {
                         Ok(fresh) => {
@@ -10116,9 +10378,10 @@ fn poll_write_lease_unlocked(arc: &Arc<Mutex<DbInner>>) -> bool {
                 }
                 let now = Utc::now().timestamp_millis();
                 let handoff = WriteLockRecord {
-                    owner: cur_target.clone(),
+                    // In doubt: let it expire under our name, as in `release_write_lease_unlocked`.
+                    owner: if in_doubt { node_id.clone() } else { cur_target.clone() },
                     epoch: cur_epoch.saturating_add(1),
-                    expires_at_ms: now + ttl_ms,
+                    expires_at_ms: if in_doubt { 0 } else { now + ttl_ms },
                     yield_to: None,
                     owner_addr: None,
                 };
@@ -10174,7 +10437,7 @@ fn poll_write_lease_unlocked(arc: &Arc<Mutex<DbInner>>) -> bool {
 /// Immediately release `{prefix}/write_lock.json` if owned by this process (called on graceful
 /// shutdown / `flush_all_open_dbs`) so an overlapping container takes over without waiting for TTL.
 fn release_write_lease_unlocked(inner: &Arc<Mutex<DbInner>>) {
-    let (s3, lock_key, node_id, held) = {
+    let (s3, lock_key, node_id, held, in_doubt) = {
         let mut g = inner.lock();
         let was_held = g.lease_held_until.take().is_some();
         g.lease_etag = None;
@@ -10186,6 +10449,7 @@ fn release_write_lease_unlocked(inner: &Arc<Mutex<DbInner>>) {
             g.write_lock_key(),
             g.node_id.clone(),
             was_held,
+            g.upload_in_doubt(),
         )
     };
     if !held {
@@ -10194,8 +10458,9 @@ fn release_write_lease_unlocked(inner: &Arc<Mutex<DbInner>>) {
     if let Ok(obj) = s3.get_object(&lock_key)
         && let Ok(rec) = serde_json::from_slice::<WriteLockRecord>(&obj.body)
             && rec.owner == node_id {
-                let has_yield = rec.yield_to.is_some();
-                let next_owner = rec.yield_to.unwrap_or_default();
+                // In doubt: let it expire under our name, so the next owner sees an unclean takeover.
+                let has_yield = rec.yield_to.is_some() && !in_doubt;
+                let next_owner = if in_doubt { node_id } else { rec.yield_to.unwrap_or_default() };
                 let now = Utc::now().timestamp_millis();
                 let released = WriteLockRecord {
                     owner: next_owner,
@@ -10326,7 +10591,10 @@ fn ensure_write_lease_unlocked(
 
     let req_started = Instant::now();
     match try_claim_or_request_yield(&s3, &lock_key, &node_id, advertise_addr.as_deref(), ttl_ms) {
-        LeaseClaim::Claimed { etag, epoch } => {
+        LeaseClaim::Claimed { etag, epoch, clean } => {
+            if !clean {
+                inner.lock().unclean_takeover = true;
+            }
             if prev_lock >= ffi::SQLITE_LOCK_SHARED {
                 // This connection ALREADY holds `SHARED` (or `RESERVED`) — e.g., an autocommit
                 // write, `BEGIN IMMEDIATE`, or `BEGIN DEFERRED` whose SELECT hit SQLite's `PCache`!
@@ -10458,6 +10726,10 @@ fn ensure_write_lease_unlocked(
                 // Another container advanced S3 while we didn't hold the write lease: any
                 // leftover local `staged_pages` belonged to a superseded pre-freeze timeline
                 // and MUST be discarded so they can never overwrite the newer S3 commits!
+                // An upload still in flight settles its own commits.
+                let in_flight =
+                    if g.flushing_pages.is_empty() { 0 } else { g.commits.saturating_sub(g.staged_commits) };
+                g.settle_lost_commits(in_flight);
                 g.staged_pages.clear();
                 g.staged_commit_pages = None;
                 g.staged_commits = 0;
@@ -10910,14 +11182,8 @@ pub fn flush_staged_dbs() -> usize {
     };
     let mut flushed = 0usize;
     for arc in arcs {
-        let needs_flush = {
-            let g = arc.lock();
-            g.has_staged() || !g.flushing_pages.is_empty()
-        };
-        if !needs_flush {
-            continue;
-        }
-        match drain_all_staged_unlocked(&arc, false) {
+        // The caller doesn't see errors, so an older loss stays for a flush that can report it.
+        match flush_and_confirm(&arc, None) {
             Ok(true) => flushed += 1,
             Ok(false) => {}
             Err(e) => {
@@ -10934,7 +11200,28 @@ pub fn flush_staged_dbs() -> usize {
 ///
 /// Returns `Ok(true)` if staged writes were flushed to S3/R2, or `Ok(false)` if no open DB
 /// matched or it had nothing staged.
+///
+/// Fails with [`VfsError::Fenced`] if a commit that this thread made to the database since its last
+/// flush was lost to another writer. If you flush on another thread than you commit on, use
+/// [`flush_prefix_since`]: this call then reports a loss only to the first caller.
 pub fn flush_prefix(prefix: &str) -> Result<bool, VfsError> {
+    flush_prefix_with(prefix, flush_db_and_confirm)
+}
+
+/// [`flush_prefix`] for callers that commit and flush on different threads. `losses` is what
+/// [`lost_commits_for_prefix`] returned before the first commit.
+///
+/// Fails with [`VfsError::Fenced`] if any commit to the database was lost since then. It may have been
+/// somebody else's. Older losses are not this caller's, and stay for a flush that has to report them.
+pub fn flush_prefix_since(prefix: &str, losses: u64) -> Result<bool, VfsError> {
+    let flushed = flush_prefix_with(prefix, |db| flush_and_confirm(db, None))?;
+    if lost_commits_for_prefix(prefix) != losses {
+        return Err(VfsError::Fenced);
+    }
+    Ok(flushed)
+}
+
+fn flush_prefix_with(prefix: &str, flush: FlushDb) -> Result<bool, VfsError> {
     let clean = prefix.trim_matches('/');
     let arcs: Vec<Arc<Mutex<DbInner>>> = {
         let mut list = open_dbs().lock();
@@ -10945,19 +11232,14 @@ pub fn flush_prefix(prefix: &str) -> Result<bool, VfsError> {
             .collect()
     };
     let mut flushed_any = false;
+    let mut failure = None;
     for arc in arcs {
-        let needs_flush = {
-            let g = arc.lock();
-            g.has_staged() || !g.flushing_pages.is_empty()
-        };
-        if !needs_flush {
-            continue;
-        }
-        if drain_all_staged_unlocked(&arc, false)? {
-            flushed_any = true;
+        match flush(&arc) {
+            Ok(flushed) => flushed_any |= flushed,
+            Err(e) => failure = failure.or(Some(e)),
         }
     }
-    Ok(flushed_any)
+    failure.map_or(Ok(flushed_any), Err)
 }
 
 /// Flush staged write-back buffers for `prefix` (or all open DBs when `prefix` is `None`)
@@ -10965,6 +11247,9 @@ pub fn flush_prefix(prefix: &str) -> Result<bool, VfsError> {
 ///
 /// Used on primary replicas when serving forwarded writes so the new LTX frame is already durable
 /// in S3/R2 before the forwarding replica triggers read-your-writes catch-up.
+///
+/// Reports a lost commit like [`flush_prefix`]. One failing database doesn't keep the others from
+/// being flushed.
 pub fn flush_staged_prefix_or_all(prefix: Option<&str>) -> Result<u64, VfsError> {
     let clean = prefix.map(|p| p.trim_matches('/'));
     let arcs: Vec<Arc<Mutex<DbInner>>> = {
@@ -10979,20 +11264,15 @@ pub fn flush_staged_prefix_or_all(prefix: Option<&str>) -> Result<u64, VfsError>
             .collect()
     };
     let mut max_txid = 0u64;
+    let mut failure = None;
     for arc in arcs {
-        let needs_flush = {
-            let g = arc.lock();
-            g.has_staged() || !g.flushing_pages.is_empty()
-        };
-        if needs_flush {
-            let _ = drain_all_staged_unlocked(&arc, false)?;
+        if let Err(e) = flush_db_and_confirm(&arc) {
+            set_last_vfs_error(flush_error_message(&e));
+            failure = failure.or(Some(e));
         }
-        let txid = arc.lock().current_txid;
-        if txid > max_txid {
-            max_txid = txid;
-        }
+        max_txid = max_txid.max(arc.lock().current_txid);
     }
-    Ok(max_txid)
+    failure.map_or(Ok(max_txid), Err)
 }
 
 type CommitPushHook = Arc<dyn Fn(&str, u64) + Send + Sync>;
@@ -11372,7 +11652,7 @@ pub fn begin_shutdown_drain() -> usize {
     flushed
 }
 
-fn flush_all_open_dbs_inner() -> (usize, Vec<(String, VfsError)>) {
+fn flush_all_open_dbs_inner(flush: FlushDb) -> (usize, Vec<(String, VfsError)>) {
     let arcs: Vec<Arc<Mutex<DbInner>>> = {
         let mut list = open_dbs().lock();
         list.retain(|w| w.strong_count() > 0);
@@ -11384,7 +11664,7 @@ fn flush_all_open_dbs_inner() -> (usize, Vec<(String, VfsError)>) {
     if arcs.len() == 1 {
         let arc = &arcs[0];
         let mut errors = Vec::new();
-        let flushed = match drain_all_staged_unlocked(arc, false) {
+        let flushed = match flush(arc) {
             Ok(true) => 1,
             Ok(false) => 0,
             Err(e) => {
@@ -11410,7 +11690,7 @@ fn flush_all_open_dbs_inner() -> (usize, Vec<(String, VfsError)>) {
                     break;
                 }
                 let arc = &arcs[i];
-                match drain_all_staged_unlocked(arc, false) {
+                match flush(arc) {
                     Ok(true) => {
                         flushed.fetch_add(1, Ordering::Relaxed);
                     }
@@ -11436,7 +11716,8 @@ fn flush_all_open_dbs_inner() -> (usize, Vec<(String, VfsError)>) {
 /// grace windows. For full graceful shutdown (also engaging the [`is_draining`] write barrier),
 /// call [`begin_shutdown_drain`]. For error reporting, call [`try_flush_all_open_dbs`].
 pub fn flush_all_open_dbs() -> usize {
-    flush_all_open_dbs_inner().0
+    // The caller doesn't see errors, so an older loss stays for a flush that can report it.
+    flush_all_open_dbs_inner(|db| flush_and_confirm(db, None)).0
 }
 
 /// Fallible variant of [`flush_all_open_dbs`]: synchronously flushes all staged AND in-flight
@@ -11448,7 +11729,7 @@ pub fn flush_all_open_dbs() -> usize {
 /// leases on every remaining open database so one failing DB never blocks shutdown of healthy
 /// tenants).
 pub fn try_flush_all_open_dbs() -> Result<usize, Vec<(String, VfsError)>> {
-    let (flushed, errors) = flush_all_open_dbs_inner();
+    let (flushed, errors) = flush_all_open_dbs_inner(flush_db_and_confirm);
     if errors.is_empty() {
         Ok(flushed)
     } else {
@@ -11799,6 +12080,9 @@ impl DbInner {
             staged_commit_pages: None,
             staged_commits: 0,
             staged_since: None,
+            unsettled_commits: Vec::new(),
+            connection_commits: HashMap::new(),
+            loss_unreported: false,
             max_unflushed_pages: opts.max_unflushed_pages,
             flushing_pages: BTreeMap::new(),
             flushing_commit_pages: None,
@@ -11837,6 +12121,7 @@ impl DbInner {
             pager_reset_gen: 0,
             pending_ambiguous_flush: None,
             failed_commit_in_doubt: None,
+            unclean_takeover: false,
             fast_read: Arc::new(RwLock::new(FastReadState::default())),
             fast_read_hits: Arc::new(AtomicU64::new(0)),
         })
@@ -12382,9 +12667,11 @@ impl S3SqliteDb {
     }
 
     /// Force an immediate S3 durability barrier for any staged or in-flight `SyncMode::Batched` commits.
-    /// Returns `Ok(true)` if staged pages were uploaded, `Ok(false)` if already clean.
+    /// Returns `Ok(true)` if staged pages were uploaded, `Ok(false)` if already clean. Fails with
+    /// [`VfsError::Fenced`] if a commit that this thread made since its last flush was lost, even if
+    /// there is nothing to upload.
     pub fn flush(&self) -> Result<bool, VfsError> {
-        drain_all_staged_unlocked(&self.state.inner, false)
+        flush_db_and_confirm(&self.state.inner)
     }
 
     pub fn reset_s3_metrics(&self) {
@@ -12538,7 +12825,8 @@ impl S3SqliteDb {
         }
         // From here no new transaction begins, so nothing new is staged while the upload runs.
         drop(wait_for_commit_publish_slot(&self.state.inner));
-        let flushed = self.flush();
+        // Not `flush()`: that also reports older losses, and catching up is how to go on after one.
+        let flushed = drain_all_staged_unlocked(&self.state.inner, false);
         let mut g = wait_for_commit_publish_slot(&self.state.inner);
         let res = flushed.and_then(|_| g.catch_up_inner());
         g.publishing_commit = false;
@@ -12581,6 +12869,13 @@ impl S3SqliteDb {
                 conn.execute_batch(&format!(
                     "PRAGMA busy_timeout = {prev_busy_ms}; PRAGMA synchronous = FULL; PRAGMA cache_size = 1000;"
                 ))?;
+            }
+        }
+        // To the caller it is still the same connection.
+        if let (Ok((old, _)), Ok((new, _))) = (main_file(&self.conn), main_file(&conn)) {
+            let mut g = self.state.inner.lock();
+            if let Some(own) = g.connection_commits.remove(&(old as usize)) {
+                g.connection_commits.insert(new as usize, own);
             }
         }
         self.conn = conn;
@@ -12641,7 +12936,7 @@ impl S3SqliteDb {
 
     /// Compact LTX history into a single snapshot file + manifest.json in S3.
     pub fn compact(&self) -> Result<SnapshotManifest, VfsError> {
-        let _ = drain_all_staged_unlocked(&self.state.inner, false)?;
+        let _ = flush_db_and_confirm(&self.state.inner)?;
         self.state.inner.lock().compact()
     }
 
@@ -12651,7 +12946,7 @@ impl S3SqliteDb {
     /// (holding the lock only for microsecond metadata snapshot & PageIndex pointer swap) so
     /// concurrent SQLite readers and writers NEVER stall during compaction!
     pub fn compact_and_gc(&self) -> Result<CompactGcReport, VfsError> {
-        let _ = drain_all_staged_unlocked(&self.state.inner, false)?;
+        let _ = flush_db_and_confirm(&self.state.inner)?;
         let snap = {
             let g = self.state.inner.lock();
             let has_gc_mutant = g.mutant_hooks.gc_deletes_uncompacted_ltx
@@ -12767,6 +13062,31 @@ struct S3MainFile {
     shared_reset_gen: u64,
     last_seen_reset_gen: u64,
     recorded_data_read: bool,
+    sqlite_text: SqliteText,
+}
+
+impl S3MainFile {
+    /// Fail a `PRAGMA` with [`LOST_COMMIT`]. `az` is the argument of `SQLITE_FCNTL_PRAGMA`: SQLite shows
+    /// the text in its first element, and frees it.
+    unsafe fn lost_commit(&self, az: *mut *mut c_char) -> c_int {
+        unsafe { *az = (self.sqlite_text)(LOST_COMMIT.as_ptr()) };
+        ffi::SQLITE_ABORT_ROLLBACK
+    }
+}
+
+/// [`flush_and_confirm`] for the connection whose `S3MainFile` is at `file_id`.
+fn flush_connection(file_id: usize, inner: &Arc<Mutex<DbInner>>) -> Result<bool, VfsError> {
+    let own = inner.lock().connection_commits.get(&file_id).map(|own| Arc::clone(&own.fate));
+    let result = flush_and_confirm(inner, own.as_ref());
+    if matches!(result, Err(VfsError::Fenced)) {
+        let mut g = inner.lock();
+        g.loss_unreported = false;
+        if let Some(own) = g.connection_commits.get_mut(&file_id).filter(|own| is_lost(&own.fate)) {
+            own.reported = true;
+            mark_thread_loss_reported(&own.fate);
+        }
+    }
+    result
 }
 
 #[repr(C)]
@@ -12835,6 +13155,7 @@ unsafe extern "C" fn main_close(file: *mut ffi::sqlite3_file) -> c_int {
                 g.shared_readers.remove(&file_id);
                 g.readers_with_data_reads.remove(&file_id);
                 g.readers_drained.notify_all();
+                g.connection_commits.remove(&file_id);
                 if g.writer_owner == Some(file_id) {
                     g.writer_owner = None;
                     g.writer_lock_level = ffi::SQLITE_LOCK_NONE;
@@ -13426,6 +13747,12 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                     None
                 };
                 let is_empty_db = g.effective_pages_for(false) == 0;
+                let told = take_reported_thread_loss(&state.inner);
+                if g.connection_commits.get(&file_id).is_some_and(|own| {
+                    own.reported || told.is_some_and(|told| Arc::ptr_eq(&told, &own.fate))
+                }) {
+                    g.connection_commits.remove(&file_id);
+                }
                 g.shared_readers.insert(file_id);
                 (bg, g.commits, g.pager_reset_gen, is_empty_db)
             };
@@ -13536,7 +13863,7 @@ unsafe extern "C" fn main_file_control(
                 return ffi::SQLITE_NOTFOUND;
             }
             let name = unsafe { CStr::from_ptr(name_ptr) }.to_string_lossy();
-            let f = unsafe { &*(file as *const S3MainFile) };
+            let f = unsafe { &mut *(file as *mut S3MainFile) };
             if f.state.is_null() {
                 return ffi::SQLITE_IOERR;
             }
@@ -13561,19 +13888,19 @@ unsafe extern "C" fn main_file_control(
                 return ffi::SQLITE_NOTFOUND;
             }
             if name.eq_ignore_ascii_case("litebucket_flush") || name.eq_ignore_ascii_case("s3ltx_flush") {
-                return match drain_all_staged_unlocked(&state.inner, false) {
+                return match flush_connection(file as usize, &state.inner) {
                     // Return SQLITE_NOTFOUND on success so SQLite emits a clean 0-column no-op
                     // without allocating via sqlite3_mprintf (cross-allocator safe in liblitebucket.so
                     // and avoids CPython sqlite3 MemoryError on NULL column names).
                     Ok(_) => ffi::SQLITE_NOTFOUND,
-                    Err(VfsError::Fenced) => ffi::SQLITE_BUSY,
+                    Err(VfsError::Fenced) => unsafe { f.lost_commit(az) },
                     Err(_) => ffi::SQLITE_IOERR_FSYNC,
                 };
             }
             if name.eq_ignore_ascii_case("litebucket_compact") || name.eq_ignore_ascii_case("s3ltx_compact") {
-                if let Err(e) = drain_all_staged_unlocked(&state.inner, false) {
+                if let Err(e) = flush_connection(file as usize, &state.inner) {
                     return match e {
-                        VfsError::Fenced => ffi::SQLITE_BUSY,
+                        VfsError::Fenced => unsafe { f.lost_commit(az) },
                         _ => ffi::SQLITE_IOERR,
                     };
                 }
@@ -14682,6 +15009,9 @@ fn open_dynamic_uri_state(
         staged_commit_pages: None,
         staged_commits: 0,
         staged_since: None,
+        unsettled_commits: Vec::new(),
+        connection_commits: HashMap::new(),
+        loss_unreported: false,
         max_unflushed_pages,
         flushing_pages: BTreeMap::new(),
         flushing_commit_pages: None,
@@ -14720,6 +15050,7 @@ fn open_dynamic_uri_state(
         pager_reset_gen: 0,
         pending_ambiguous_flush: None,
         failed_commit_in_doubt: None,
+        unclean_takeover: false,
         fast_read: Arc::new(RwLock::new(FastReadState::default())),
         fast_read_hits: Arc::new(AtomicU64::new(0)),
     };
@@ -14865,7 +15196,7 @@ fn open_dynamic_uri_state(
 }
 
 unsafe extern "C" fn vfs_open(
-    _vfs: *mut ffi::sqlite3_vfs,
+    vfs: *mut ffi::sqlite3_vfs,
     z_name: *const c_char,
     file: *mut ffi::sqlite3_file,
     flags: c_int,
@@ -14891,6 +15222,7 @@ unsafe extern "C" fn vfs_open(
                 f.shared_reset_gen = init_gen;
                 f.last_seen_reset_gen = init_gen;
                 f.recorded_data_read = false;
+                f.sqlite_text = sqlite_text_for(vfs);
                 return ffi::SQLITE_OK;
             }
             // Dynamic URI open (used by sqlx / Laravel Rust / Rails / Python / Ruby / sqlite3 CLI!)
@@ -14928,6 +15260,7 @@ unsafe extern "C" fn vfs_open(
                     f.shared_reset_gen = init_gen;
                     f.last_seen_reset_gen = init_gen;
                     f.recorded_data_read = false;
+                    f.sqlite_text = sqlite_text_for(vfs);
                     return ffi::SQLITE_OK;
                 }
                 Err(e) => {
@@ -19882,6 +20215,119 @@ mod tests {
     /// `commit_pages` via `xSync` + `xTruncate`) overlapping with a multi-connection `serve`
     /// process executing `INSERT OR REPLACE / UPDATE` on `sessions` with a secondary index
     /// (`sessions_last_activity_index`).
+    /// `(user_id, ip_address, user_agent, payload, last_activity)` of a row in `sessions`.
+    type SessionRow = (i64, String, String, String, i64);
+
+    /// The row that write number `i` to session `id` leaves behind. Number 0 is the seed.
+    fn session_row(id: &str, i: i64) -> SessionRow {
+        match id.strip_prefix("seed-") {
+            Some(n) => {
+                let n = n.parse().unwrap();
+                let (payload, last_activity) = if i == 0 {
+                    ("p".repeat(400), 1000 + n)
+                } else {
+                    (format!("upd-{i}"), 5000 + i)
+                };
+                (n, "127.0.0.1".into(), "ua".into(), payload, last_activity)
+            }
+            None => (i % 7, "10.0.0.1".into(), "chrome".into(), format!("sess-payload-{i}"), 2000 + i),
+        }
+    }
+
+    fn read_session(conn: &Connection, id: &str) -> rusqlite::Result<Option<SessionRow>> {
+        use rusqlite::OptionalExtension;
+        conn.query_row(
+            "SELECT user_id, ip_address, user_agent, payload, last_activity FROM sessions WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()
+    }
+
+    /// What one connection was told about its writes. Each session id has one writer.
+    #[derive(Default)]
+    struct WriterLog {
+        /// Per session id: the last acknowledged write, and the later ones that returned an error.
+        ///
+        /// A write that returned an error may still have landed: the upload can succeed and the
+        /// answer get lost. So until the next acknowledged write to that id, both values are right.
+        /// Never right: a value older than the last acknowledged one, no row after an
+        /// acknowledgement, and a value nobody wrote.
+        sessions: BTreeMap<String, (Option<i64>, Vec<i64>)>,
+        wrong: Vec<String>,
+        /// How often SQLite refused a write, by error.
+        refused: BTreeMap<String, usize>,
+        slowest: Duration,
+    }
+
+    impl WriterLog {
+        fn retry(&mut self, conn: &Connection, mut f: impl FnMut(&Connection) -> rusqlite::Result<()>) -> bool {
+            let started = Instant::now();
+            let mut done = false;
+            for _ in 0..80 {
+                match f(conn) {
+                    Ok(()) => {
+                        done = true;
+                        break;
+                    }
+                    Err(rusqlite::Error::SqliteFailure(err, _))
+                        if err.code == rusqlite::ErrorCode::DatabaseBusy
+                            || err.code == rusqlite::ErrorCode::DatabaseLocked
+                            || err.code == rusqlite::ErrorCode::SchemaChanged =>
+                    {
+                        *self.refused.entry(format!("{:?} ({})", err.code, err.extended_code)).or_default() += 1;
+                        std::thread::sleep(Duration::from_millis(4));
+                    }
+                    Err(e) => panic!("unexpected SQLite error: {e} (last_vfs_error={:?})", last_vfs_error()),
+                }
+            }
+            self.slowest = self.slowest.max(started.elapsed());
+            done
+        }
+
+        /// Look at `id` before write number `i` replaces it, so that a lost write can't hide behind
+        /// a later one, then write and remember the answer.
+        fn write_session(
+            &mut self,
+            conn: &Connection,
+            id: &str,
+            i: i64,
+            write: impl FnMut(&Connection) -> rusqlite::Result<()>,
+        ) -> bool {
+            let mut found = None;
+            if self.sessions.contains_key(id)
+                && WriterLog::default().retry(conn, |c| {
+                    found = read_session(c, id)?;
+                    Ok(())
+                })
+            {
+                self.check(id, found.as_ref(), "the server, before its next write");
+            }
+            let acknowledged = self.retry(conn, write);
+            let (last, unsure) = self.sessions.entry(id.to_string()).or_default();
+            if acknowledged {
+                *last = Some(i);
+                unsure.clear();
+            } else {
+                unsure.push(i);
+            }
+            acknowledged
+        }
+
+        fn check(&mut self, id: &str, found: Option<&SessionRow>, seen_by: &str) {
+            let (last, unsure) = &self.sessions[id];
+            let right = match found {
+                Some(row) => last.iter().chain(unsure).any(|&i| session_row(id, i) == *row),
+                None => last.is_none(),
+            };
+            if !right {
+                self.wrong.push(format!(
+                    "{id}: last acknowledged write {last:?}, later ones that failed {unsure:?}, {seen_by} found {found:?}"
+                ));
+            }
+        }
+    }
+
     #[test]
     fn concurrent_vacuum_and_sessions_index_writes_never_corrupt() {
         let store = Arc::new(MemStore::default());
@@ -19953,26 +20399,6 @@ mod tests {
             .execute_batch("PRAGMA busy_timeout = 15000; PRAGMA synchronous = FULL;")
             .unwrap();
 
-        fn exec_retry(
-            conn: &Connection,
-            mut f: impl FnMut(&Connection) -> rusqlite::Result<()>,
-        ) -> bool {
-            for _ in 0..80 {
-                match f(conn) {
-                    Ok(()) => return true,
-                    Err(rusqlite::Error::SqliteFailure(err, _))
-                        if err.code == rusqlite::ErrorCode::DatabaseBusy
-                            || err.code == rusqlite::ErrorCode::DatabaseLocked
-                            || err.code == rusqlite::ErrorCode::SchemaChanged =>
-                    {
-                        std::thread::sleep(Duration::from_millis(4));
-                    }
-                    Err(e) => panic!("unexpected SQLite error: {e} (last_vfs_error={:?})", last_vfs_error()),
-                }
-            }
-            false
-        }
-
         let stop = Arc::new(AtomicBool::new(false));
         let stop_b1 = Arc::clone(&stop);
         let stop_b2 = Arc::clone(&stop);
@@ -19980,15 +20406,64 @@ mod tests {
         let logins_1 = Arc::clone(&logins_ok);
         let logins_2 = Arc::clone(&logins_ok);
 
-        std::thread::scope(|s| {
+        /// Lets the server's threads end when the loop below panics; the scope waits for them.
+        struct StopOnDrop(Arc<AtomicBool>);
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let serve_node = serve_db.state.inner.lock().node_id.clone();
+        let started = Instant::now();
+        let mut vacuum = WriterLog::default();
+        let mut rounds = 0usize;
+        let mut writes_after_six = 0usize;
+        let mut refill_refused = 0usize;
+
+        let (login, update, (lease_ms, longest_pause)) = std::thread::scope(|s| {
+            let stopping = StopOnDrop(Arc::clone(&stop));
+            // Whom the lease record in the bucket names, looked up every 5 ms. "Asked back" means that
+            // the other side wants it already. The longest time between two looks shows how long the
+            // machine kept a thread that only sleeps from running.
+            let (lease_store, stop_lease) = (Arc::clone(&store), Arc::clone(&stop));
+            let lease = s.spawn(move || {
+                let mut held = BTreeMap::<&str, u128>::new();
+                let mut longest = Duration::ZERO;
+                let mut last = Instant::now();
+                while !stop_lease.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(5));
+                    let rec = lease_store
+                        .objects
+                        .read()
+                        .get("vacuum-sessions-stress/write_lock.json")
+                        .and_then(|(body, _)| serde_json::from_slice::<WriteLockRecord>(body).ok());
+                    let holder = match rec {
+                        Some(r) if r.owner.is_empty() => "nobody",
+                        Some(r) if r.expires_at_ms <= Utc::now().timestamp_millis() => "nobody (expired)",
+                        Some(r) if r.owner == serve_node && r.yield_to.is_some() => "server, asked back",
+                        Some(r) if r.owner == serve_node => "server",
+                        Some(r) if r.yield_to.is_some() => "vacuum, asked back",
+                        Some(_) => "vacuum",
+                        None => "nobody",
+                    };
+                    let gap = last.elapsed();
+                    last = Instant::now();
+                    longest = longest.max(gap);
+                    *held.entry(holder).or_default() += gap.as_micros();
+                }
+                held.values_mut().for_each(|us| *us /= 1000);
+                (held, longest)
+            });
+
             // Serve connection 1: POST /login (INSERT OR REPLACE + UPDATE sessions)
             let serve_state = serve_db.state.clone();
-            s.spawn(move || {
+            let login = s.spawn(move || {
+                let mut log = WriterLog::default();
                 let mut i = 0i64;
                 while !stop_b1.load(Ordering::Relaxed) {
                     i += 1;
                     let sid = format!("login-{}", i % 25);
-                    let ok = exec_retry(serve_db.conn(), |c| {
+                    let ok = log.write_session(serve_db.conn(), &sid, i, |c| {
                         c.execute(
                             "INSERT OR REPLACE INTO sessions (id, user_id, ip_address, user_agent, payload, last_activity)
                              VALUES (?1, ?2, '10.0.0.1', 'chrome', ?3, ?4)",
@@ -20002,10 +20477,15 @@ mod tests {
                     let _ = poll_write_lease_unlocked(&serve_state.inner);
                 }
                 release_write_lease_unlocked(&serve_state.inner);
+                log
             });
 
             // Serve connection 2 (same process pool!): concurrent reads + session updates
-            s.spawn(move || {
+            let update = s.spawn(move || {
+                let mut log = WriterLog {
+                    sessions: (1..=15).map(|n| (format!("seed-{n}"), (Some(0), Vec::new()))).collect(),
+                    ..Default::default()
+                };
                 let mut i = 0i64;
                 while !stop_b2.load(Ordering::Relaxed) {
                     i += 1;
@@ -20014,10 +20494,11 @@ mod tests {
                         [],
                         |r| r.get::<_, i64>(0),
                     );
-                    let ok = exec_retry(&serve_conn2, |c| {
+                    let sid = format!("seed-{}", (i % 15) + 1);
+                    let ok = log.write_session(&serve_conn2, &sid, i, |c| {
                         c.execute(
                             "UPDATE sessions SET last_activity = ?1, payload = ?2 WHERE id = ?3",
-                            rusqlite::params![5000 + i, format!("upd-{i}"), format!("seed-{}", (i % 15) + 1)],
+                            rusqlite::params![5000 + i, format!("upd-{i}"), &sid],
                         )?;
                         Ok(())
                     });
@@ -20025,10 +20506,24 @@ mod tests {
                         logins_2.fetch_add(1, Ordering::Relaxed);
                     }
                 }
+                log
             });
 
             // Process A (ephemeral command containers): repeatedly DROP TABLE bloat; VACUUM; CREATE TABLE bloat + re-seed!
-            for round in 0..6usize {
+            // Six rounds, then more until the server has got 5 writes through: how fast the machine is
+            // must not decide the result. After two more minutes the server counts as locked out.
+            let mut give_up_at = None;
+            for round in 0usize.. {
+                if round >= 6 {
+                    let writes = logins_ok.load(Ordering::Relaxed);
+                    if round == 6 {
+                        writes_after_six = writes;
+                    }
+                    if writes >= 5 || Instant::now() > *give_up_at.get_or_insert_with(|| Instant::now() + Duration::from_secs(120)) {
+                        break;
+                    }
+                }
+                rounds = round + 1;
                 let mut cmd_opts = S3VfsOptions::new(prefix);
                 cmd_opts.sync_mode = SyncMode::Strict;
                 cmd_opts.write_lease = true;
@@ -20039,25 +20534,26 @@ mod tests {
                 let cmd_db = S3SqliteDb::open_with_store(store.clone(), cmd_opts).unwrap();
 
                 assert!(
-                    exec_retry(cmd_db.conn(), |c| {
+                    vacuum.retry(cmd_db.conn(), |c| {
                         c.execute_batch("DROP TABLE IF EXISTS bloat;")
                     }),
                     "round {round}: DROP TABLE must succeed"
                 );
                 assert!(
-                    exec_retry(cmd_db.conn(), |c| c.execute_batch("VACUUM;")),
+                    vacuum.retry(cmd_db.conn(), |c| c.execute_batch("VACUUM;")),
                     "round {round}: VACUUM must succeed"
                 );
                 assert!(
-                    exec_retry(cmd_db.conn(), |c| {
+                    vacuum.retry(cmd_db.conn(), |c| {
                         c.execute_batch(
                             "CREATE TABLE bloat (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL);",
                         )
                     }),
                     "round {round}: CREATE TABLE must succeed"
                 );
+                let refused_before: usize = vacuum.refused.values().sum();
                 assert!(
-                    exec_retry(cmd_db.conn(), |c| {
+                    vacuum.retry(cmd_db.conn(), |c| {
                         let tx = c.unchecked_transaction()?;
                         let pad = "B".repeat(3200);
                         for j in 1..=40i64 {
@@ -20070,20 +20566,35 @@ mod tests {
                     }),
                     "round {round}: re-seed bloat must succeed"
                 );
+                refill_refused = vacuum.refused.values().sum::<usize>() - refused_before;
                 let _ = poll_write_lease_unlocked(&cmd_db.state.inner);
                 drop(cmd_db); // Releases lease cleanly like ephemeral container exit!
             }
-            stop.store(true, Ordering::Relaxed);
+            drop(stopping);
+            (login.join().unwrap(), update.join().unwrap(), lease.join().unwrap())
         });
 
         registry().write().remove(&serve_reg);
-        assert!(
-            logins_ok.load(Ordering::Relaxed) >= 5,
-            "serve process must have completed session writes during VACUUM rounds"
+        let writes = logins_ok.load(Ordering::Relaxed);
+        let story = format!(
+            "{writes} server writes ({writes_after_six} after six rounds) in {rounds} rounds and {:.1} s; \
+             the lease record named, ms: {lease_ms:?}; longest pause of a sleeping thread: {longest_pause:?}; \
+             logins refused {:?}, slowest {:?}; updates refused {:?}, slowest {:?}; \
+             vacuum refused {:?}, slowest {:?}",
+            started.elapsed().as_secs_f64(),
+            login.refused,
+            login.slowest,
+            update.refused,
+            update.slowest,
+            vacuum.refused,
+            vacuum.slowest,
         );
+        eprintln!("{story}");
 
+        // The data first, also when the server was locked out. Open the bucket cold.
         let mut v_opts = S3VfsOptions::new(prefix);
         v_opts.warmup_mode = WarmupMode::Off;
+        v_opts.disk_cache_bytes = 0;
         let verifier = S3SqliteDb::open_with_store(store.clone(), v_opts).unwrap();
         let checks: Vec<String> = verifier
             .conn()
@@ -20096,7 +20607,61 @@ mod tests {
         assert_eq!(
             checks,
             vec!["ok".to_string()],
-            "DB corrupted during concurrent VACUUM + sessions index writes: {checks:?}"
+            "DB corrupted during concurrent VACUUM + sessions index writes: {checks:?}\n{story}"
+        );
+
+        // Every acknowledged value is there, seen from the bucket and by the server along the way.
+        let mut wrong = Vec::new();
+        let mut known = HashSet::new();
+        for mut log in [login, update] {
+            for id in log.sessions.keys().cloned().collect::<Vec<_>>() {
+                let found = read_session(verifier.conn(), &id).unwrap();
+                log.check(&id, found.as_ref(), "a cold reader");
+                known.insert(id);
+            }
+            wrong.append(&mut log.wrong);
+        }
+        assert!(wrong.is_empty(), "acknowledged writes are gone or wrong:\n{}\n{story}", wrong.join("\n"));
+
+        // The counts: no row nobody wrote, and both indexes list every row.
+        let ids: Vec<String> = verifier
+            .conn()
+            .prepare("SELECT id FROM sessions NOT INDEXED")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        let strangers: Vec<_> = ids.iter().filter(|id| !known.contains(*id)).collect();
+        assert!(strangers.is_empty(), "rows nobody wrote: {strangers:?}\n{story}");
+        for index in ["sessions_user_id_index", "sessions_last_activity_index"] {
+            let n: i64 = verifier
+                .conn()
+                .query_row(&format!("SELECT COUNT(*) FROM sessions INDEXED BY {index}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, ids.len() as i64, "{index} and the table disagree\n{story}");
+        }
+        // The other process's last refill: 40 rows, each once. A refused try may have landed too.
+        let mut copies = BTreeMap::<String, usize>::new();
+        let mut refill = verifier.conn().prepare("SELECT body FROM bloat").unwrap();
+        for body in refill.query_map([], |r| r.get::<_, String>(0)).unwrap() {
+            *copies.entry(body.unwrap()).or_default() += 1;
+        }
+        let pad = "B".repeat(3200);
+        let last_refill: Vec<String> = (1..=40).map(|j| format!("{pad}-{}-{j}", rounds - 1)).collect();
+        assert!(
+            copies.len() == 40 && last_refill.iter().all(|b| copies.contains_key(b)),
+            "the last refill of bloat is incomplete: {} different rows\n{story}",
+            copies.len()
+        );
+        assert!(
+            copies.values().all(|&n| n <= 1 + refill_refused),
+            "rows of the last refill are there more than once, {refill_refused} tries were refused\n{story}"
+        );
+
+        assert!(
+            writes >= 5,
+            "serve process must have completed session writes during VACUUM rounds: {story}"
         );
     }
 

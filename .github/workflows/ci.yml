@@ -37,6 +37,7 @@ jobs:
           --test failed_reload
           --test late_flush
           --test live_upload_consistency
+          --test lost_commits
           --test merge_history
           --test missing_branch_file
           --test multiprocess_os_chaos
@@ -45,11 +46,12 @@ jobs:
           --test replicator_late_put
           --test roadmap_features
           --test shutdown_drain
+          --test takeover
       - name: Rustdoc (-D warnings)
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
   test-dst-mutants:
-    name: 10-World DST (500 seeds) & 22 Mutants
+    name: 10-World DST (500 seeds) & 26 Mutants
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -61,7 +63,7 @@ jobs:
         run: ./target/release/litebucket-sim run --world all
       - name: Replay the seeds that once found a bug
         run: ./target/release/litebucket-sim regressions
-      - name: Verify 22/22 fault-injection mutants killed
+      - name: Verify 26/26 fault-injection mutants killed
         run: ./target/release/litebucket-sim mutate --seeds 10
 
   test-node-sqlite:
@@ -137,6 +139,7 @@ jobs:
           LITEBUCKET_EXT_PATH: ${{ github.workspace }}/target/release/liblitebucket.so
         run: |
           ruby -Ilib test/test_litebucket.rb
+          ruby -Ilib test/test_lost_commits.rb
           gem build litebucket.gemspec -o /tmp/litebucket-ci.gem
       - name: Start RustFS S3 container
         run: |
