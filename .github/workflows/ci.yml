@@ -113,6 +113,9 @@ jobs:
         run: cargo build --release -p litebucket-ext -p litebucket
       - name: Run Ruby gem unit tests & gemspec check
         working-directory: ruby/litebucket
+        env:
+          # Without it, every test that needs the native library is skipped.
+          LITEBUCKET_EXT_PATH: ${{ github.workspace }}/target/release/liblitebucket.so
         run: |
           ruby -Ilib test/test_litebucket.rb
           gem build litebucket.gemspec -o /tmp/litebucket-ci.gem
