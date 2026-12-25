@@ -223,6 +223,18 @@ impl PageIndex {
         })
     }
 
+    /// This index from before its last chunk was cut off, and the last page it has then.
+    pub fn uncut(&self) -> Option<(Self, u32)> {
+        let last = self.chunks.last()?;
+        let stored = u32::try_from((last.data_offset - LTX_HEADER_SIZE as u64) / 4).ok()?;
+        if stored <= last.page_count || stored > self.chunk_pages {
+            return None;
+        }
+        let mut whole = self.clone();
+        whole.chunks.last_mut()?.page_count = stored;
+        Some((whole, last.chunk_idx * self.chunk_pages + stored))
+    }
+
     /// Truncate all pages `> max_pages` (used on `VACUUM` / `xTruncate` shrink).
     pub fn retain_up_to(&mut self, max_pages: u32) {
         self.overlay.retain(|&pg, _| pg <= max_pages);
