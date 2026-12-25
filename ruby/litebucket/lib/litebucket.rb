@@ -999,7 +999,7 @@ module LiteBucket
 
     # Engage the process-wide `DRAINING` write barrier (promoting any late in-flight batched
     # commits to synchronous S3/R2 flushes) and drain all open DBs + release write leases in
-    # parallel (up to 16 concurrent HTTP/2 workers). Falls back to `flush_all!` on older `.so`.
+    # parallel (up to 64 at a time, every flush first). Falls back to `flush_all!` on older `.so`.
     def begin_shutdown_drain!
       return 0 unless @loaded
 

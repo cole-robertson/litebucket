@@ -5,6 +5,7 @@ Zero runtime dependencies (uses Python's built-in ``sqlite3`` + ``ctypes`` over 
 
 from __future__ import annotations
 
+import atexit
 import ctypes
 import json
 import os
@@ -114,6 +115,9 @@ def _configure_abi(lib: ctypes.CDLL) -> None:
     lib.litebucket_flush_staged.argtypes = [c_char_p]
     lib.litebucket_flush_staged.restype = c_int64
 
+    lib.litebucket_begin_shutdown_drain.argtypes = []
+    lib.litebucket_begin_shutdown_drain.restype = c_size_t
+
     lib.litebucket_write_owner_addr.argtypes = [c_char_p, ctypes.c_void_p, c_size_t]
     lib.litebucket_write_owner_addr.restype = c_ssize_t
 
@@ -220,6 +224,8 @@ def load(explicit_path: str | os.PathLike[str] | None = None) -> str:
     if _LIB is None or _LOADED_PATH != resolved:
         lib = ctypes.CDLL(resolved)
         _configure_abi(lib)
+        # Drain every database in parallel before the interpreter closes connections one at a time.
+        atexit.register(lib.litebucket_begin_shutdown_drain)
         _LIB = lib
         _LOADED_PATH = resolved
 

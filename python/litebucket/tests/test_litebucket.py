@@ -173,6 +173,28 @@ print(json.dumps({{"before": before, "after": after}}))
         self.assertEqual(data["before"], 40)
         self.assertEqual(data["after"], 50)
 
+    def test_interpreter_exit_drains_before_connections_close(self) -> None:
+        script = f"""
+import atexit, sys
+sys.path.insert(0, {str(PKG_ROOT)!r})
+dbs = []
+# Registered before litebucket loads, so it runs after litebucket's own exit handler.
+atexit.register(lambda: print(litebucket._lib().litebucket_is_draining(), len(dbs)))
+import litebucket
+for i in range(3):
+    db = litebucket.open_database(f"py/exit/t{{i}}", sync="batched", write_lease=True, flush_ms=0)
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+    db.execute("INSERT INTO t VALUES (1)")
+    db.commit()
+    dbs.append(db)
+"""
+        out = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.stdout.split(), ["1", "3"], out.stderr)
+        for i in range(3):
+            conn = litebucket.open_database(f"py/exit/t{i}", read_only=True)
+            self.assertEqual(conn.execute("SELECT count(*) FROM t").fetchone()[0], 1)
+            conn.close()
+
     def test_in_process_gear1_wal_replicator_and_restart_resume(self) -> None:
         tmpdir = Path(tempfile.mkdtemp(prefix="lb-py-wal-"))
         try:
