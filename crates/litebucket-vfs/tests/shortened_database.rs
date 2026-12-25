@@ -335,32 +335,46 @@ fn a_new_server_restores_a_replicated_database_that_got_shorter() {
 }
 
 /// What v0.4.9 to v0.8.0 leave behind: the cut chunk with fewer pages and its old checksum.
+fn from_an_older_version(key: &Key) -> (Arc<Bucket>, Connection) {
+    let case = rollback_to();
+    let b = Bucket::new();
+    let plain = Connection::open_in_memory().unwrap();
+    let db = open(&b, key);
+    for conn in [db.conn(), &plain] {
+        conn.execute_batch(&case.seed).unwrap();
+    }
+    db.compact_and_gc().unwrap();
+    for conn in [db.conn(), &plain] {
+        conn.execute_batch(&case.shorten).unwrap();
+    }
+    let mut m = b.manifest();
+    let (txid, pages) = (db.current_txid(), db.stats().commit_pages);
+    assert!(m.snapshot_txid < txid && m.commit_pages > pages, "nothing was cut off");
+    (m.snapshot_txid, m.commit_pages) = (txid, pages);
+    m.chunks.truncate(pages.div_ceil(CHUNK_PAGES) as usize);
+    let last = m.chunks.last_mut().unwrap();
+    last.page_count = pages - last.chunk_idx * CHUNK_PAGES;
+    m.db_checksum = Some(m.chunks.iter().fold(0, |sum, c| sum ^ c.checksum.unwrap()));
+    m.boot_pack_key = None;
+    b.put_manifest(&m);
+    (b, plain)
+}
+
 #[test]
-fn the_next_compaction_repairs_a_bucket_from_an_older_version() {
+fn a_bucket_from_an_older_version_can_be_read_and_is_repaired() {
     for key in keys() {
-        let case = rollback_to();
-        let b = Bucket::new();
-        let db = open(&b, &key);
-        db.conn().execute_batch(&case.seed).unwrap();
-        db.compact_and_gc().unwrap();
-        db.conn().execute_batch(&case.shorten).unwrap();
-        let mut m = b.manifest();
-        let (txid, pages) = (db.current_txid(), db.stats().commit_pages);
-        assert!(m.snapshot_txid < txid && m.commit_pages > pages, "nothing was cut off");
-        (m.snapshot_txid, m.commit_pages) = (txid, pages);
-        m.chunks.truncate(pages.div_ceil(CHUNK_PAGES) as usize);
-        let last = m.chunks.last_mut().unwrap();
-        last.page_count = pages - last.chunk_idx * CHUNK_PAGES;
-        m.db_checksum = Some(m.chunks.iter().fold(0, |sum, c| sum ^ c.checksum.unwrap()));
-        m.boot_pack_key = None;
-        b.put_manifest(&m);
-        drop(db);
-        assert!(pull(&b, &key).unwrap_err().contains("payload checksum mismatch"));
+        let (b, plain) = from_an_older_version(&key);
+        let want = rows(&plain);
+        assert!(pull(&b, &key).unwrap().0 == want);
+        assert!(new_server(&b, &key).unwrap() == want);
+        assert_eq!(verify(&b, &key), Ok(Some(true)));
 
         let db = open(&b, &key);
-        db.conn().execute_batch(SMALL_COMMIT).unwrap();
+        for conn in [db.conn(), &plain] {
+            conn.execute_batch(SMALL_COMMIT).unwrap();
+        }
         db.compact_and_gc().unwrap();
-        check(&b, &key, &rows(db.conn())).unwrap();
+        check(&b, &key, &rows(&plain)).unwrap();
     }
 }
 
@@ -375,14 +389,18 @@ fn damage_in_a_shortened_database_is_still_found() {
     let mut accepted = Vec::new();
     let mut tried = 0;
     for key in keys() {
-        for case in [&auto_vacuum, &rollback_to()] {
-            let (good, _, _) = shortened(case, &key);
+        for (name, good) in [
+            ("auto_vacuum", shortened(&auto_vacuum, &key).0),
+            ("ROLLBACK TO", shortened(&rollback_to(), &key).0),
+            ("an older version", from_an_older_version(&key).0),
+        ] {
+            assert!(pull_only(&good, &key), "{name}");
             let m = good.manifest();
             let mut damage = |what: String, b: Arc<Bucket>| {
                 tried += 1;
                 for (reader, ok) in [("pull", pull_only(&b, &key)), ("verify", verify(&b, &key).is_ok())] {
                     if ok {
-                        accepted.push(format!("{}, encrypted: {}: {reader} accepts {what}", case.name, key.is_some()));
+                        accepted.push(format!("{name}, encrypted: {}: {reader} accepts {what}", key.is_some()));
                     }
                 }
             };
@@ -405,6 +423,16 @@ fn damage_in_a_shortened_database_is_still_found() {
             short.chunks.last_mut().unwrap().page_count -= 1;
             b.put_manifest(&short);
             damage("a manifest with too few pages".into(), b);
+            let b = good.copy();
+            let mut wrong = m.clone();
+            wrong.db_checksum = wrong.db_checksum.map(|sum| sum ^ 1);
+            b.put_manifest(&wrong);
+            damage("a wrong checksum".into(), b);
+            let b = good.copy();
+            let mut no_offset = m.clone();
+            no_offset.chunks.last_mut().unwrap().data_offset = 0;
+            b.put_manifest(&no_offset);
+            damage("a last chunk with data_offset 0".into(), b);
         }
     }
     println!("accepted: {} of {}", accepted.len(), 2 * tried);

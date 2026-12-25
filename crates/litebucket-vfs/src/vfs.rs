@@ -2701,6 +2701,28 @@ impl DbInner {
         Ok(applied)
     }
 
+    /// What to add to the checksum of the database's own pages to get the one in its manifest, if a
+    /// version up to v0.8.0 compacted it: that one still covers the pages that were cut off the last
+    /// chunk. They are still stored, so damage to any page still shows. 0 if nothing was cut off.
+    /// (A manifest with too few pages looks the same, but SQLite does not even open that.)
+    fn cut_off_checksum(&self) -> Result<u64, VfsError> {
+        let Some((whole, end)) = self.page_index.uncut() else {
+            return Ok(0);
+        };
+        let mut sum = 0;
+        for span in plan_parallel_pull_spans(&whole, self.commit_pages + 1..=end).0 {
+            let raw = self.s3.get_range(&span.key, span.fetch_start, span.fetch_end)?;
+            for (pgno, loc) in &span.pages {
+                let at = (loc.start - span.fetch_start) as usize;
+                let slot = raw.get(at..at + (loc.end - loc.start + 1) as usize).unwrap_or(&[]);
+                let key = self.encryption_key.as_ref();
+                let page = decode_stored_page(slot, self.page_size, loc, *pgno, key, self.allow_plaintext_read)?;
+                sum ^= page_checksum(*pgno, &page);
+            }
+        }
+        Ok(sum)
+    }
+
     /// Re-point any `page_index` entries whose old LTX file was GC'd by another container to the
     /// live compacted snapshot in `manifest.json` (MVCC-safe).
     /// Always fetches `manifest.json` unconditionally (never short-circuiting on `last_manifest_etag`
@@ -7995,6 +8017,7 @@ pub fn pull_sqlite_file_with_store_opts(
         && let Some((snap_txid, expected_cs)) = expected_manifest_cs
         && snap_txid == txid
         && acc_checksum != expected_cs
+        && acc_checksum ^ db.state.inner.lock().cut_off_checksum()? != expected_cs
     {
         return Err(VfsError::Ltx(LtxError::PayloadChecksum {
             expected: expected_cs,
@@ -8127,7 +8150,9 @@ pub fn verify_prefix_streaming_with_store(
         if let Some((snap_txid, expected_cs)) = expected_manifest_cs
             && snap_txid == txid
         {
-            if acc_checksum != expected_cs {
+            if acc_checksum != expected_cs
+                && acc_checksum ^ g.cut_off_checksum()? != expected_cs
+            {
                 return Err(VfsError::Ltx(LtxError::PayloadChecksum {
                     expected: expected_cs,
                     actual: acc_checksum,
