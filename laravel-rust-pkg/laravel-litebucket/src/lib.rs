@@ -4254,7 +4254,7 @@ pub struct SqliteClone {
     #[arg(long)]
     pub to_tenant_key_id: Option<String>,
     /// Replace a database that is there already. Stop every app that has it open first, and start it again
-    /// afterwards: a running app can write its old database back or into the wrong table, without an error.
+    /// afterwards: a running app can write its old database back over the new one, without an error.
     #[arg(long)]
     pub force: bool,
 }
@@ -4335,7 +4335,7 @@ pub struct SqliteBranch {
     #[arg(long)]
     pub copy: bool,
     /// Replace a database that is there already. Stop every app that has it open first, and start it again
-    /// afterwards: a running app can write its old database back or into the wrong table, without an error.
+    /// afterwards: a running app can write its old database back over the new one, without an error.
     #[arg(long)]
     pub force: bool,
 }
