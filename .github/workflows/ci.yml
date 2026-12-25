@@ -55,6 +55,7 @@ jobs:
           --test fork
           --test gc_spares_new_database
           --test killed_mid_commit
+          --test killed_shred
           --test late_flush
           --test lease_keeps_commits
           --test live_upload_consistency
@@ -65,6 +66,7 @@ jobs:
           --test open_race
           --test paused_writer
           --test publish_checked
+          --test read_while_deleted
           --test refused_shred
           --test replicator_late_put
           --test restore_live
