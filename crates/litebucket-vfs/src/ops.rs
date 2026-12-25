@@ -27,9 +27,9 @@ use crate::ltx::{
 use crate::page_index::DEFAULT_SNAPSHOT_CHUNK_PAGES;
 use crate::vfs::{FrameState, frame_states};
 use crate::vfs::{
-    BranchPinRecord, MAX_VIRTUAL_BRANCH_ANCESTORS, S3SqliteDb, S3VfsOptions, SnapshotManifest,
+    BranchPinRecord, MAX_VIRTUAL_BRANCH_ANCESTORS, PushOptions, S3SqliteDb, S3VfsOptions, SnapshotManifest,
     VfsError, VfsStats, branch_pin_object_key, fetch_ltx_headers_batch_pub, new_life, open_local_sqlite,
-    parse_txid_from_key_pub, pull_sqlite_file_with_store_opts, push_sqlite_file_with_store_opts,
+    parse_txid_from_key_pub, pull_sqlite_file_with_store_opts, push_sqlite_file_with_fork,
     release_retired_branch_pins, validate_snapshot_manifest,
 };
 
@@ -539,6 +539,8 @@ pub fn clone_sqlite_prefix_with_store_keys(
     }
     let has_redact = redact_sql.map(|s| !s.trim().is_empty()).unwrap_or(false);
 
+    // The source's manifest, if the clone gets all that is in there now.
+    let mut whole = None;
     // Zero-download server-side S3 `CopyObject` fast path:
     // When cloning live head without SQL redaction, with identical source & destination keys,
     // and the source has a chunked `manifest.json`, copy immutable chunks + any tail LTX objects
@@ -676,6 +678,7 @@ pub fn clone_sqlite_prefix_with_store_keys(
                 integrity_check: "ok".into(),
             });
         }
+        whole = Some(src_manifest);
     }
 
     if force {
@@ -703,6 +706,14 @@ pub fn clone_sqlite_prefix_with_store_keys(
         src_encryption_key,
     )?;
 
+    // As above, a clone keeps the fork fields, unless the source was replaced before it was read.
+    let fork = match whole {
+        Some(m) if same_life(Some(&m), read_manifest(store.as_ref(), &src_ps)?.as_ref()) => {
+            (m.fork_parent_prefix, m.fork_txid)
+        }
+        _ => (None, None),
+    };
+
     let mut redacted = false;
     if let Some(sql) = redact_sql
         && !sql.trim().is_empty() {
@@ -723,13 +734,8 @@ pub fn clone_sqlite_prefix_with_store_keys(
             redacted = true;
         }
 
-    let push = push_sqlite_file_with_store_opts(
-        Arc::clone(&store),
-        to_prefix,
-        &tmp_path,
-        force,
-        dst_encryption_key,
-    )?;
+    let opts = PushOptions { force, encryption_key: dst_encryption_key, ..Default::default() };
+    let push = push_sqlite_file_with_fork(Arc::clone(&store), to_prefix, &tmp_path, opts, fork)?;
     // Cleanup keeps what it is not sure about. Here that may be the unredacted copy.
     if force {
         for sub in ["ltx/", "snapshots/"] {
