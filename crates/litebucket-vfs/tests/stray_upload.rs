@@ -654,6 +654,11 @@ fn a_stray_that_was_merged_already() {
 
     let history = litebucket_vfs::list_ltx_history_with_store(store(&stray.bucket), &stray.bucket.prefix).unwrap();
     assert!(history.iter().all(|f| f.txid != stray.base + 1), "lists the merged stray");
+    for listed in history.iter().map(|f| f.txid) {
+        let (got, rows) = pull(&stray.bucket, &stray.bucket.prefix, Some(listed)).unwrap_or_else(|e| panic!("txid {listed} is listed, but: {e}"));
+        assert_eq!(got, listed);
+        assert!(stray.versions.get(&got).is_none_or(|(_, own)| rows == *own), "txid {listed}: not its rows");
+    }
     for txid in [stray.base + 1, stray.base + 2, stray.base + 9, stray.base + 20] {
         let error = pull(&stray.bucket, &stray.bucket.prefix, Some(txid)).unwrap_err();
         assert!(error.contains("can't be restored"), "txid {txid}: {error}");
