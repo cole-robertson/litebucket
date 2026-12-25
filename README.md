@@ -188,6 +188,21 @@ pr = repo.create_pr("agent-sales", title="Close deal #1", author="sales-agent")
 repo.merge_pr(pr["id"], granularity="column", validate_sql=["SELECT COUNT(*) FROM deals WHERE amount <= 0"], shred_after=True)
 ```
 
+### Merging into a database with triggers
+
+`merge`, `changeset apply`, `revert` and `recover` write exactly the rows that the branch changed. **Triggers on the target can refuse a row, but they write nothing**, and `ON DELETE CASCADE` deletes nothing: what they did on the branch is already in its rows.
+
+| You see | Why | What to do |
+|---|---|---|
+| `merge rejected by a trigger on entries: the period is closed` | A trigger with `RAISE` checks the target as it is now, not as it was when the branch was made | Nothing was changed. Fix what the trigger asks for, or drop the change |
+| `no such function: app_user` | A trigger on that table calls a function that only your app defines. LiteBucket can't ask it, so it refuses | Let the trigger read a table instead |
+| `merge rejected by foreign key violation` | The target has rows that need one the branch deleted | Remove or move those rows first |
+
+Two limits:
+
+- **Tables are written in alphabetical order.** If a branch adds lines to a journal and then posts it, a trigger "lines only for a draft journal" refuses the merge, because `journals` is written before `lines`. Merge the lines first, and post afterwards.
+- **A trigger can't see what another trigger wrote a moment before,** because those writes are left out.
+
 ## Standalone CLI (`litebucket`)
 
 Install prebuilt binaries (Linux `x86_64`/`aarch64` & macOS `arm64`/`x86_64`) in ~2 seconds:

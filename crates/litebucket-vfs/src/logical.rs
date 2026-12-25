@@ -2913,7 +2913,8 @@ pub(crate) fn only_write_the_plan(conn: &Connection) -> Result<(), VfsError> {
 }
 
 /// SQLite leaves out what a trigger inserts or updates. Otherwise that could collide with a row of the
-/// plan, and the triggers after it would not be asked.
+/// plan, and the triggers after it would not be asked. A `DELETE` can't be left out: SQLite runs it all the
+/// same, a later trigger of this row sees the rows gone, and `ROLLBACK TO` brings them back.
 unsafe extern "C" fn triggers_only_look(
     _: *mut std::ffi::c_void,
     action: std::ffi::c_int,
