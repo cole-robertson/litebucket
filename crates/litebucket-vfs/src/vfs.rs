@@ -30,6 +30,8 @@ use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, PageIndex, PageLocation, S
 
 #[path = "overlay.rs"]
 pub mod overlay;
+#[path = "page_diff.rs"]
+pub(crate) mod page_diff;
 
 thread_local! {
     static LAST_VFS_ERROR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
