@@ -1828,10 +1828,20 @@ impl DbInner {
             }
         }
         if applied > 0 {
-            self.fenced = false;
+            self.refreshed();
         }
         self.last_refresh = Some(Instant::now());
         applied
+    }
+
+    /// A background refresh brought newer commits. That lifts the fence, unless we hold the write lease:
+    /// the refresh may have listed the bucket before the last holder's final upload, and we would write
+    /// on an old state. The next query that starts while no other is running lists it again (`main_lock`).
+    /// Without the lease nothing is written before a claim, which lists it too.
+    fn refreshed(&mut self) {
+        if self.lease_held_until.is_none() {
+            self.fenced = false;
+        }
     }
 
     fn apply_preloaded_snapshot(&mut self, snap: PreloadedRemoteSnapshot) -> bool {
@@ -1856,7 +1866,7 @@ impl DbInner {
                 self.cache.insert_main(pgno, plain);
             }
         }
-        self.fenced = false;
+        self.refreshed();
         self.last_refresh = Some(Instant::now());
         self.pager_reset_gen = self.pager_reset_gen.wrapping_add(1);
         self.sync_fast_read();
