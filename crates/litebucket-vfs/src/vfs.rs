@@ -13929,6 +13929,13 @@ unsafe extern "C" fn main_file_control(
     }
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let f = unsafe { &mut *(file as *mut S3MainFile) };
+        // Before anything that takes a lock: in a forked child, a thread of the parent may hold it.
+        if matches!(op, ffi::SQLITE_FCNTL_SYNC | ffi::SQLITE_FCNTL_COMMIT_PHASETWO | ffi::SQLITE_FCNTL_PRAGMA)
+            && !f.state.is_null()
+            && unsafe { &*f.state }.is_inherited()
+        {
+            return ffi::SQLITE_MISUSE;
+        }
         if op == ffi::SQLITE_FCNTL_SYNC && !p_arg.is_null() && !f.state.is_null() {
             // With a super-journal it is a commit, and SQLite ignores what phase two says.
             let failed = unsafe { &*f.state }.inner.lock().failed_sync_in_txn;
@@ -13958,9 +13965,6 @@ unsafe extern "C" fn main_file_control(
                 return ffi::SQLITE_IOERR;
             }
             let state = unsafe { &*f.state };
-            if state.is_inherited() {
-                return ffi::SQLITE_MISUSE;
-            }
             if state.inner.lock().local.is_some() {
                 // The local journal is published by xSync. Never accept a setting that
                 // suppresses it, or route maintenance pragmas to the cloud backend.
@@ -22406,5 +22410,54 @@ mod tests {
         c.flush().unwrap();
         c.release_write_lease();
         writes_and_loses_nothing(&bucket, &b, "a1 a2 c b");
+    }
+
+    /// A forked child gets the parent's lock as it was, and nobody there gives it back. SQLite has such
+    /// locks too, so this forks in a process of its own, where no other test runs.
+    #[cfg(unix)]
+    #[test]
+    fn an_inherited_connection_never_waits_for_a_lock_of_the_parent() {
+        const ALONE: &str = "LITEBUCKET_TEST_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let name = "vfs::tests::an_inherited_connection_never_waits_for_a_lock_of_the_parent";
+            let mut alone = std::process::Command::new(std::env::current_exe().unwrap());
+            let out = alone.args(["--exact", name, "--nocapture"]).env(ALONE, "1").output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let mem = Arc::new(MemStore::default());
+        let open = || {
+            let mut opts = S3VfsOptions::new("inherited");
+            opts.sync_mode = SyncMode::Strict;
+            S3SqliteDb::open_with_store(Arc::clone(&mem) as Arc<dyn BlockingObjectStore>, opts).unwrap()
+        };
+        let db = open();
+        db.conn().execute_batch("CREATE TABLE t (who TEXT); BEGIN; INSERT INTO t VALUES ('db')").unwrap();
+        open().conn().execute_batch("INSERT INTO t VALUES ('rival')").unwrap();
+        // The transaction stays open, and COMMIT goes straight to the sync when it is run again.
+        db.conn().execute_batch("COMMIT").unwrap_err();
+        assert!(!db.conn().is_autocommit());
+
+        let held = db.state.inner.lock();
+        // SAFETY: the child only uses `db`, and exits without unwinding or running exit handlers.
+        let status = unsafe {
+            let pid = libc::fork();
+            if pid == 0 {
+                libc::alarm(10); // ends the child if it hangs
+                let refused = ["COMMIT", "PRAGMA litebucket_flush"].map(|sql| db.conn().execute_batch(sql).is_err());
+                let file = main_file(db.conn()).unwrap().0 as *mut S3MainFile;
+                (*file).synced_after_failure = true;
+                let mut arg = 0u8;
+                let controls = [ffi::SQLITE_FCNTL_SYNC, ffi::SQLITE_FCNTL_COMMIT_PHASETWO]
+                    .map(|op| main_file_control(file.cast(), op, (&raw mut arg).cast()) != ffi::SQLITE_OK);
+                libc::_exit(if refused == [true; 2] && controls == [true; 2] { 0 } else { 1 });
+            }
+            let mut status = 0;
+            assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+            status
+        };
+        drop(held);
+        assert!(!libc::WIFSIGNALED(status), "the child waited for the parent's lock");
+        assert_eq!(libc::WEXITSTATUS(status), 0, "the child was not refused");
     }
 }
