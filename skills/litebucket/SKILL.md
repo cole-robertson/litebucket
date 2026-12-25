@@ -147,6 +147,7 @@ litebucket playground --memory
 
 ## 6. Key Rules & Gotchas
 - **Cloud `clone` and `gc-branches`:** Clones that v0.8.0 or an older release made of a branch with a TTL still have that TTL, and `gc-branches` deletes them when it runs out. Read `litebucket gc-branches --dry-run` before every real run, and run `litebucket ttl --prefix <clone> --clear` on each clone you want to keep.
+- **Cloud `shred`:** An interrupted `shred` leaves objects behind, and nothing else removes them. For a legal deletion, repeat `shred` until it reports success.
 - **Build on primitives (`BranchRepository` / `LocalBranchRepo` + `changeset`):** Use immutable changesets when applications own custom approval models (billing adjustments, draft publications, remediation requests); `DataPullRequest` is an optional workflow adapter on top.
 - **SQL invariant queries (`--validate-sql`):** Violation-detector semantics (like `PRAGMA foreign_key_check`) — returning 0 rows, `0`, or `NULL` **passes**; returning any non-zero integer or non-empty string rolls back the merge atomically inside `BEGIN IMMEDIATE` before `COMMIT`. Foreign keys (`PRAGMA foreign_keys = ON` + `PRAGMA foreign_key_check`) are enforced automatically on every merge.
 - **PITR timestamps:** Use `-10m`, `-2h`, `-7d`, or RFC3339 with `--at=-10m` (`=` required so CLI parsers don't treat `-10m` as a flag).

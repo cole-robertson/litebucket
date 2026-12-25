@@ -40,7 +40,7 @@ thread_local! {
     static LAST_VFS_ERROR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
-fn set_last_vfs_error(msg: impl Into<String>) {
+pub(crate) fn set_last_vfs_error(msg: impl Into<String>) {
     LAST_VFS_ERROR.with(|slot| {
         *slot.borrow_mut() = Some(msg.into());
     });
@@ -8026,6 +8026,11 @@ pub fn pull_sqlite_file_with_store_opts(
     }
     let pulled_checksum = acc_checksum;
 
+    let (prefix_slash, snapshot) = {
+        let g = db.state.inner.lock();
+        (g.prefix_slash(), g.last_manifest_etag.as_ref().map(|(_, txid)| *txid))
+    };
+    crate::ops::ensure_not_deleted(s3.as_ref(), &prefix_slash, snapshot)?;
     std::fs::rename(&tmp_path, out_path)
         .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
     tmp_guard.1 = false;

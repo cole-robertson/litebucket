@@ -3769,7 +3769,10 @@ async fn cmd_shred(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Se
     })
     .await??;
     println!("{}", serde_json::to_string_pretty(&report)?);
-    Ok(if report.remaining_objects == 0 { 0 } else { 1 })
+    if report.remaining_objects > 0 {
+        return Err("NOT fully deleted: something is still writing there. Stop it and run shred again until it reports success".into());
+    }
+    Ok(0)
 }
 
 /// Standalone Prometheus `/metrics` & `/healthz` HTTP sidecar exporting bucket-level LiteBucket health.

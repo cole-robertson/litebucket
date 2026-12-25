@@ -603,13 +603,14 @@ pub fn clone_sqlite_prefix_with_store_keys(
                 }
                 ensure_no_active_child_branch_pins(&store, &dst_ps, to_prefix)?;
                 release_branch_pins(&store, &dst_ps)?;
-                // What is replaced may be an unredacted copy, so leaving some of it is an error.
+                // What is replaced may be an unredacted copy, so leaving some of it is an error. The
+                // manifest goes first, as in `shred`: somebody may be reading this database.
+                store.delete_object(&format!("{dst_ps}manifest.json"))?;
                 for sub in ["ltx/", "snapshots/"] {
                     for o in store.list_prefix(&format!("{dst_ps}{sub}"))? {
                         store.delete_object(&o.key)?;
                     }
                 }
-                store.delete_object(&format!("{dst_ps}manifest.json"))?;
                 fence_write_lock_epoch(&store, &dst_ps);
             }
 
@@ -633,6 +634,7 @@ pub fn clone_sqlite_prefix_with_store_keys(
                     head_txid = t;
                 }
             }
+            ensure_not_deleted(store.as_ref(), &src_ps, Some(src_manifest.snapshot_txid))?;
             let mut dst_manifest = src_manifest.clone();
             dst_manifest.parent_prefixes.clear();
             // A clone lives on when the branch it was made from expires. It keeps the fork fields:
@@ -1845,6 +1847,8 @@ fn try_branch(
                 }
                 ensure_no_active_child_branch_pins(store, &dst_ps, to_prefix)?;
                 release_branch_pins(store, &dst_ps)?;
+                // First, as in `shred`: somebody may be reading this branch.
+                let _ = store.delete_object(&format!("{dst_ps}manifest.json"));
                 for sub in ["ltx/", "snapshots/"] {
                     if let Ok(objs) = store.list_prefix(&format!("{dst_ps}{sub}")) {
                         for o in objs {
@@ -1852,7 +1856,6 @@ fn try_branch(
                         }
                     }
                 }
-                let _ = store.delete_object(&format!("{dst_ps}manifest.json"));
                 fence_write_lock_epoch(store, &dst_ps);
             }
 
@@ -2055,11 +2058,21 @@ pub fn shred_prefix_with_store(
     crate::vfs::invalidate_prefetched_prefix(prefix);
     // Release any parent virtual-branch GC pin markers BEFORE deleting our manifest.json.
     release_branch_pins(&store, &ps)?;
-    let objs = store.list_prefix(&ps)?;
+    let mut objs = store.list_prefix(&ps)?;
+    // The manifest goes first: whoever still finds it after their last read has read all of it. Then
+    // the commits, oldest first: without its first commit nothing opens as a database.
+    objs.sort_by_key(|o| !o.key.ends_with("/manifest.json"));
+    let total = objs.len();
     let mut deleted_objects = 0usize;
     let mut deleted_bytes = 0u64;
     for obj in objs {
-        store.delete_object(&obj.key)?;
+        if let Err(e) = store.delete_object(&obj.key) {
+            let e = VfsError::S3(S3Error::Config(format!(
+                "'{prefix}' is NOT fully deleted, only {deleted_objects} of {total} objects ({e}). Run shred again until it reports success"
+            )));
+            crate::vfs::set_last_vfs_error(e.to_string());
+            return Err(e);
+        }
         deleted_objects += 1;
         deleted_bytes += obj.size;
     }
@@ -2453,6 +2466,31 @@ pub fn set_branch_ttl_with_store(
     })
 }
 
+pub(crate) fn deleted_meanwhile(ps: &str) -> VfsError {
+    VfsError::S3(S3Error::PreconditionFailed(format!(
+        "'{}' was being deleted while it was read; nothing was changed",
+        ps.trim_end_matches('/')
+    )))
+}
+
+/// Call this after the last read from `ps` and before using what was read. `shred` deletes the manifest
+/// first, so if it is still there, nothing was missing. A compaction meanwhile is fine.
+pub(crate) fn ensure_not_deleted(
+    store: &dyn BlockingObjectStore,
+    ps: &str,
+    seen: Option<u64>,
+) -> Result<(), VfsError> {
+    let Some(snapshot) = seen else {
+        // Without a manifest there is a gap at the start, which no reader accepts.
+        return Ok(());
+    };
+    match store.get_object(&format!("{ps}manifest.json")) {
+        Ok(m) if serde_json::from_slice::<SnapshotManifest>(&m.body).is_ok_and(|m| m.snapshot_txid >= snapshot) => Ok(()),
+        Ok(_) | Err(S3Error::NotFound(_)) => Err(deleted_meanwhile(ps)),
+        Err(e) => Err(VfsError::S3(e)),
+    }
+}
+
 type PrefixHeadMeta = (Option<SnapshotManifest>, u64, Vec<(u64, u64)>);
 
 fn read_prefix_head_meta(
@@ -2479,6 +2517,14 @@ fn read_prefix_head_meta(
             }
         }
     }
+    // A branch that shares chunks has every commit up to its fork. If some are missing, what the parent
+    // did in them would look deleted.
+    if let Some(m) = &manifest
+        && !m.parent_prefixes.is_empty()
+        && m.fork_txid.is_some_and(|fork| head_txid < fork)
+    {
+        return Err(deleted_meanwhile(ps));
+    }
     Ok((manifest, head_txid, tail_ltx))
 }
 
@@ -2497,7 +2543,14 @@ fn open_pinned_readonly_db_with_manifest(
     opts.pin_txid = Some(pin_txid);
     opts.base_manifest_override = base_manifest_override;
     opts.disk_cache_bytes = 0;
-    Ok(Some(S3SqliteDb::open_with_store(store, opts)?))
+    let db = S3SqliteDb::open_with_store(store, opts)?;
+    let reached = db.current_txid();
+    if reached != pin_txid {
+        return Err(VfsError::S3(S3Error::Config(format!(
+            "txid {pin_txid} of '{prefix}' can't be read, only {reached} before it (is it being deleted?)"
+        ))));
+    }
+    Ok(Some(db))
 }
 
 fn open_pinned_readonly_db(
@@ -2614,6 +2667,11 @@ pub fn diff_prefixes_with_store_opts(
 
     let (base_manifest, base_txid, base_tail) = read_prefix_head_meta(&store, &base_ps)?;
     let (branch_manifest, branch_txid, branch_tail) = read_prefix_head_meta(&store, &branch_ps)?;
+    if branch_txid == 0 {
+        return Err(VfsError::S3(S3Error::NotFound(format!(
+            "branch prefix '{branch_prefix}' has no committed data"
+        ))));
+    }
 
     let base_chunk_keys: std::collections::HashSet<&str> = base_manifest
         .as_ref()
@@ -2711,6 +2769,8 @@ pub fn diff_prefixes_with_store_opts(
         }
     };
 
+    ensure_not_deleted(store.as_ref(), &base_ps, base_manifest.as_ref().map(|m| m.snapshot_txid))?;
+    ensure_not_deleted(store.as_ref(), &branch_ps, branch_manifest.as_ref().map(|m| m.snapshot_txid))?;
     Ok(DiffReport {
         base_prefix: base_prefix.to_string(),
         branch_prefix: branch_prefix.to_string(),
@@ -2813,6 +2873,9 @@ fn promote_branch_at(
             b_opts.snapshot_chunk_pages = m.chunk_pages;
         }
         let b_db = S3SqliteDb::open_with_store(Arc::clone(&store), b_opts)?;
+        if b_db.current_txid() < branch_head_txid {
+            return Err(deleted_meanwhile(&branch_ps));
+        }
         if let Some(planned) = expect_branch_txid {
             still_at(planned, b_db.current_txid(), &what)?;
         }
@@ -3223,6 +3286,7 @@ pub fn merge_branch_with_store_opts(
 
     let target_conn_ro = target_ro_db.as_ref().unwrap_or(&base_db).conn();
     let plan = plan_three_way_merge(base_db.conn(), target_conn_ro, branch_db.conn(), &plan_opts)?;
+    ensure_not_deleted(store.as_ref(), &branch_ps, branch_manifest_opt.as_ref().map(|m| m.snapshot_txid))?;
     let tables_created = plan.tables_created_names();
     let policy_str = merge_opts.policy.as_str().to_string();
     let gran_str = merge_opts.granularity.as_str().to_string();
