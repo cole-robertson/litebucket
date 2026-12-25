@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::time::Duration;
@@ -15,7 +16,7 @@ use litebucket_vfs::{
     LogicalMergeOptions, S3SqliteDb, S3VfsOptions, branch_sqlite_prefix_with_store_ttl,
     clone_sqlite_prefix_with_store, diff_prefixes_with_store_opts, gc_expired_branches_with_store,
     merge_branch_with_store_opts, promote_branch_with_store, pull_sqlite_file_with_store,
-    shred_prefix_with_store,
+    push_sqlite_file_with_store, shred_prefix_with_store,
 };
 use parking_lot::{Condvar, Mutex};
 use rusqlite::{Connection, types::ValueRef};
@@ -23,23 +24,26 @@ use rusqlite::{Connection, types::ValueRef};
 const MAIN: &str = "app/main";
 const BR: &str = "app/br";
 const COPY: &str = "elsewhere/copy";
+const SIBLING: &str = "elsewhere/sibling";
 
 type Objects = BTreeMap<String, (Bytes, String)>;
 type Hook = Box<dyn Fn(usize, bool) + Send + Sync>;
 
 struct Bucket {
     objects: Mutex<Objects>,
-    seq: AtomicUsize,
     scope: String,
 }
 
 impl Bucket {
     fn new(objects: Objects) -> Arc<Self> {
         let scope = uuid::Uuid::new_v4().to_string();
-        Arc::new(Self { objects: Mutex::new(objects), seq: AtomicUsize::new(1 << 30), scope })
+        Arc::new(Self { objects: Mutex::new(objects), scope })
     }
+    /// As in S3, the same content has the same ETag.
     fn put(&self, key: &str, body: Bytes) -> String {
-        let etag = format!("\"{}\"", self.seq.fetch_add(1, SeqCst));
+        let mut hash = DefaultHasher::new();
+        body.hash(&mut hash);
+        let etag = format!("\"{:x}\"", hash.finish());
         self.objects.lock().insert(key.into(), (body, etag.clone()));
         etag
     }
@@ -257,7 +261,8 @@ fn run(op: Op, b: &Arc<Bucket>, via: Arc<View>, fork: u64) -> Result<String, Str
             let o = LogicalMergeOptions::default();
             let r = merge_branch_with_store_opts(via, BR, MAIN, Some(fork), None, &o, None, None).map_err(e)?;
             assert!(r.applied, "{r:?}");
-            read(b, MAIN)
+            // What it reports has to be about the branch that it merged.
+            Ok(format!("{}#{} {} {}", read(b, MAIN)?, r.rows_inserted, r.rows_updated, r.rows_deleted))
         }
         Op::Promote => {
             promote_branch_with_store(via, BR, MAIN, None, false, None, None).map_err(e)?;
@@ -293,8 +298,17 @@ enum Killer {
     Gc,
     /// What `shred` did up to 0.8.0: the commits before the manifest.
     OldShred,
-    /// `branch --force` of main onto the branch.
-    Replace,
+    /// `branch --force` of main onto the branch, with main as it was at the fork, or newer and compacted.
+    Branch,
+    BranchNewer,
+    /// Main's snapshot happens to have the txid of the old branch's last commit, and goes on after it.
+    BranchSameTxid,
+    /// `clone --force` of another branch from the same fork, with more commits and a later snapshot.
+    Clone,
+    /// It ends at the txid of the old branch's last commit.
+    CloneSameTxid,
+    /// `push --force` of a small file.
+    Push,
 }
 
 fn kill(killer: Killer, store: Arc<View>) {
@@ -307,7 +321,15 @@ fn kill(killer: Killer, store: Arc<View>) {
                 }
             }
         }
-        Killer::Replace => {
+        Killer::Clone | Killer::CloneSameTxid => drop(clone_sqlite_prefix_with_store(store, SIBLING, BR, None, None, true, None)),
+        Killer::Push => {
+            let path = std::env::temp_dir().join(format!("push-over-{}", uuid::Uuid::new_v4()));
+            let sql = "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'pushed');";
+            Connection::open(&path).unwrap().execute_batch(sql).unwrap();
+            drop(push_sqlite_file_with_store(store, BR, &path, true));
+            std::fs::remove_file(&path).unwrap();
+        }
+        Killer::Branch | Killer::BranchNewer | Killer::BranchSameTxid => {
             drop(branch_sqlite_prefix_with_store_ttl(store, MAIN, BR, None, true, None, None, true, None));
         }
         Killer::Gc => drop(gc_expired_branches_with_store(store, Some("app"), Some(4_000_000_000_000), false)),
@@ -357,10 +379,10 @@ struct Tally {
     lost: usize,
 }
 
-/// Stop the killer after its first `n` writes, at request `at` of the operation. Returns `None`
-/// when the operation has fewer requests than that.
+/// The killer makes its first `n` writes before request `at` of the operation, and the others before
+/// request `rest`, or only after it. Returns `None` when the operation has fewer requests than that.
 #[allow(clippy::too_many_arguments)]
-fn place(op: Op, shape: Shape, base: &(Objects, u64), want: &[String], before: &str, killer: Killer, n: usize, at: usize, t: &mut Tally) -> Option<()> {
+fn place(op: Op, shape: Shape, base: &(Objects, u64), want: &[String], before: &str, killer: Killer, n: usize, at: usize, rest: Option<usize>, t: &mut Tally) -> Option<()> {
     let b = Bucket::new(base.0.clone());
     let gate = Arc::new(Gate::default());
     let reached = std::thread::scope(|s| {
@@ -372,10 +394,17 @@ fn place(op: Op, shape: Shape, base: &(Objects, u64), want: &[String], before: &
         });
         gate.let_through(0);
         let g3 = Arc::clone(&gate);
-        let via = b.view(false, Some(Box::new(move |i, write| if !write && i == at { g3.let_through(n) })));
+        let via = b.view(false, Some(Box::new(move |i, write| {
+            if !write && i == at {
+                g3.let_through(n);
+            }
+            if !write && Some(i) == rest {
+                g3.let_through(usize::MAX);
+            }
+        })));
         let got = run(op, &b, Arc::clone(&via), base.1);
-        judge(op, &b, got, want, before, &format!("{op:?} {shape:?} {killer:?}: {n} writes before request {at}"), t);
-        let reached = via.requests.load(SeqCst) > at;
+        judge(op, &b, got, want, before, &format!("{op:?} {shape:?} {killer:?}: {n} writes before request {at}, the rest before {rest:?}"), t);
+        let reached = via.requests.load(SeqCst) > rest.unwrap_or(at);
         gate.let_through(usize::MAX);
         reached
     });
@@ -385,8 +414,10 @@ fn place(op: Op, shape: Shape, base: &(Objects, u64), want: &[String], before: &
 fn judge(op: Op, b: &Arc<Bucket>, got: Result<String, String>, want: &[String], before: &str, what: &str, t: &mut Tally) {
     let main = read(b, MAIN).unwrap_or_else(|e| format!("main is unreadable: {e}"));
     let writes_main = matches!(op, Op::Merge | Op::MergeFastForward | Op::Promote);
+    let right = want.iter().any(|w| w.split('#').next() == Some(&main));
     let kept = |line: &&str| before.lines().any(|b| b == *line);
-    if writes_main && want[0].lines().filter(kept).any(|line| !main.lines().any(|m| m == line)) {
+    let lost = |line: &str| !main.lines().any(|m| m == line);
+    if writes_main && !right && want[0].split('#').next().unwrap().lines().filter(kept).any(lost) {
         t.lost += 1;
     }
     match got {
@@ -395,7 +426,7 @@ fn judge(op: Op, b: &Arc<Bucket>, got: Result<String, String>, want: &[String], 
         Err(e) if e.starts_with("LATER") => t.broken_later += 1,
         Err(_) if main == before => t.refused += 1,
         // The operation was done, and then something else failed.
-        Err(_) if want.contains(&main) => t.whole += 1,
+        Err(_) if right => t.whole += 1,
         Err(e) => t.wrong.push(format!("{what}: failed ({e}) and left main with\n{main}")),
     }
     if !writes_main && main != before {
@@ -441,13 +472,7 @@ fn placements(ops: &[Op], killer: Killer) -> Vec<(String, Tally)> {
     for &op in ops {
         for &shape in shapes(op) {
             let (base, want, before) = setup(op, shape);
-            let mut want = vec![want];
-            if matches!(killer, Killer::Replace) {
-                // The branch that takes the place is a right answer as well.
-                let b = Bucket::new(base.0.clone());
-                kill(killer, b.store());
-                want.extend(run(op, &b, b.view(false, None), base.1));
-            }
+            let want = vec![want];
             let writes = {
                 let v = Bucket::new(base.0.clone()).view(false, Some(Box::new(|_, _| {})));
                 kill(killer, v.clone());
@@ -456,7 +481,7 @@ fn placements(ops: &[Op], killer: Killer) -> Vec<(String, Tally)> {
             let mut t = Tally::default();
             for n in 1..=writes {
                 let mut at = n % stride;
-                while place(op, shape, &base, &want, &before, killer, n, at, &mut t).is_some() {
+                while place(op, shape, &base, &want, &before, killer, n, at, None, &mut t).is_some() {
                     at += stride;
                 }
             }
@@ -487,16 +512,187 @@ fn branch_and_clone_in_every_gap_of_a_shred() {
     sweep(&[Op::Branch, Op::Clone], Killer::Shred);
 }
 #[test]
-fn merge_and_promote_in_every_gap_of_a_replacement() {
-    sweep(&[Op::Merge, Op::MergeFastForward, Op::Promote], Killer::Replace);
-}
-#[test]
-fn diff_pull_and_clone_in_every_gap_of_a_replacement() {
-    sweep(&[Op::Diff, Op::Pull, Op::Clone], Killer::Replace);
-}
-#[test]
 fn merge_in_every_gap_of_a_gc() {
     sweep(&[Op::Merge, Op::Promote], Killer::Gc);
+}
+
+/// The bucket and what the operation gives, once main has moved on and another branch is there.
+fn before_replacement(op: Op, shape: Shape, killer: Killer) -> ((Objects, u64), Vec<String>, String) {
+    let ((objects, fork), _, _) = setup(op, shape);
+    let b = Bucket::new(objects);
+    let branch_head = open(&b, BR).unwrap().current_txid();
+    // Commits up to this txid, a snapshot, and one more commit or none.
+    let grow = |prefix: &str, to: u64, one_more: bool| {
+        let db = open(&b, prefix).unwrap();
+        let insert = |v: &str| {
+            let id = 100 + db.current_txid() as i64;
+            db.conn().execute("INSERT INTO t VALUES (?1, ?2)", (id, format!("{prefix} {v}"))).unwrap();
+        };
+        while db.current_txid() < to {
+            insert("more");
+        }
+        db.compact_and_gc().unwrap();
+        if one_more {
+            insert("last");
+        }
+    };
+    if matches!(killer, Killer::Clone | Killer::CloneSameTxid) {
+        branch_sqlite_prefix_with_store_ttl(b.store(), MAIN, SIBLING, None, false, None, None, true, None).unwrap();
+    }
+    match killer {
+        Killer::BranchNewer => grow(MAIN, branch_head + 9, true),
+        Killer::BranchSameTxid => grow(MAIN, branch_head, true),
+        Killer::Clone => grow(SIBLING, branch_head + 9, true),
+        Killer::CloneSameTxid => grow(SIBLING, branch_head, false),
+        _ => {}
+    }
+    let objects = b.objects.lock().clone();
+    let run_on = |b: &Arc<Bucket>| run(op, b, b.view(false, None), fork);
+    let mut want = vec![run_on(&b).unwrap()];
+    // What takes the place is a right answer as well, if there is one.
+    let b = Bucket::new(objects.clone());
+    let before = read(&b, MAIN).unwrap();
+    kill(killer, b.store());
+    want.extend(run_on(&b));
+    ((objects, fork), want, before)
+}
+
+/// The branch is replaced while it is read: a part of it before one request, the rest before another, so
+/// that the last look at the manifest finds a new one. With `RACE_FULL=1` in every possible way, otherwise
+/// in every eleventh in each direction.
+fn replace(op: Op) {
+    let stride = if std::env::var("RACE_FULL").is_ok() { 1 } else { 11 };
+    let mut out = Vec::new();
+    for killer in [
+        Killer::Branch, Killer::BranchNewer, Killer::BranchSameTxid, Killer::Clone, Killer::CloneSameTxid, Killer::Push,
+    ] {
+        for &shape in shapes(op) {
+            let (base, want, before) = before_replacement(op, shape, killer);
+            let writes = {
+                let v = Bucket::new(base.0.clone()).view(false, Some(Box::new(|_, _| {})));
+                kill(killer, v.clone());
+                v.writes.load(SeqCst)
+            };
+            let mut t = Tally::default();
+            for n in 0..=writes {
+                for at in (n % stride..).step_by(stride) {
+                    let mut rest = at + 1;
+                    while place(op, shape, &base, &want, &before, killer, n, at, Some(rest), &mut t).is_some() {
+                        rest += stride;
+                    }
+                    if rest == at + 1 {
+                        break;
+                    }
+                }
+            }
+            out.push((format!("{op:?} {shape:?} replaced by {killer:?} ({writes} writes)"), t));
+        }
+    }
+    report(&out);
+}
+
+#[test]
+fn merge_during_a_replacement() {
+    replace(Op::Merge);
+}
+#[test]
+fn fast_forward_merge_during_a_replacement() {
+    replace(Op::MergeFastForward);
+}
+#[test]
+fn promote_during_a_replacement() {
+    replace(Op::Promote);
+}
+#[test]
+fn diff_during_a_replacement() {
+    replace(Op::Diff);
+}
+#[test]
+fn pull_during_a_replacement() {
+    replace(Op::Pull);
+}
+#[test]
+fn clone_during_a_replacement() {
+    replace(Op::Clone);
+}
+
+/// By the time a clone notices, its old destination is gone. It has to say so, and how to go on.
+#[test]
+fn a_clone_that_is_refused_says_what_is_left() {
+    for old_copy in [false, true] {
+        let (base, _, _) = setup(Op::Clone, Shape::Tail);
+        let clone = |via: Arc<View>| {
+            clone_sqlite_prefix_with_store(via, BR, COPY, None, None, old_copy, None).map_err(|e| e.to_string())
+        };
+        let mut refused = 0;
+        for at in 0.. {
+            let b = Bucket::new(base.0.clone());
+            if old_copy {
+                clone_sqlite_prefix_with_store(b.store(), MAIN, COPY, None, None, false, None).unwrap();
+            }
+            let replacing = Arc::clone(&b);
+            let hook: Hook = Box::new(move |i, write| {
+                if !write && i == at {
+                    kill(Killer::Branch, replacing.store());
+                }
+            });
+            let via = b.view(false, Some(hook));
+            if let Err(e) = clone(Arc::clone(&via))
+                && e.contains("unfinished copy")
+            {
+                refused += 1;
+                assert_eq!(e.contains("what was there before is deleted"), old_copy, "{e}");
+                assert!(!e.contains("nothing was changed") && e.contains("run the clone again with --force"), "{e}");
+                assert!(read(&b, COPY).is_err(), "an unfinished copy must not pass for a database");
+                clone_sqlite_prefix_with_store(b.store(), BR, COPY, None, None, true, None).unwrap();
+                assert_eq!(read(&b, COPY), read(&b, BR));
+            }
+            if via.requests.load(SeqCst) <= at {
+                break;
+            }
+        }
+        assert!(refused > 0);
+    }
+}
+
+/// Compactions keep the life, so they are not taken for a replacement. Neither is the first one of a
+/// small database, which has no manifest before it, nor one of a branch that v0.8.0 made, without a life.
+#[test]
+fn a_compaction_during_a_read_is_fine() {
+    a_compaction_during_a_read(|_| {});
+    a_compaction_during_a_read(|objects| {
+        let (manifest, _) = objects.get_mut("app/br/manifest.json").unwrap();
+        let mut old: serde_json::Value = serde_json::from_slice(manifest).unwrap();
+        assert!(old.as_object_mut().unwrap().remove("life").is_some());
+        *manifest = serde_json::to_vec(&old).unwrap().into();
+    });
+}
+
+fn a_compaction_during_a_read(change: impl Fn(&mut Objects)) {
+    for op in [Op::Merge, Op::Promote, Op::Diff, Op::Pull, Op::Clone] {
+        for &shape in shapes(op) {
+            let (mut base, want, _) = setup(op, shape);
+            change(&mut base.0);
+            for at in 0.. {
+                let b = Bucket::new(base.0.clone());
+                let compacting = Arc::clone(&b);
+                let hook: Hook = Box::new(move |i, write| {
+                    if !write && i == at {
+                        open(&compacting, BR).unwrap().compact_and_gc().unwrap();
+                    }
+                });
+                let via = b.view(false, Some(hook));
+                let got = run(op, &b, Arc::clone(&via), base.1);
+                assert!(!matches!(&got, Err(e) if e.contains("deleted or replaced")), "{op:?} {shape:?} {at}: {got:?}");
+                if let Ok(got) = got {
+                    assert_eq!(got, want, "{op:?} {shape:?}, compacted before request {at}");
+                }
+                if via.requests.load(SeqCst) <= at {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 /// A process that still runs 0.8.0 deletes the manifest last, so what is gone can go unnoticed. The

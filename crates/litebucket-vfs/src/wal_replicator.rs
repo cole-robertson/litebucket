@@ -2516,7 +2516,7 @@ impl WalReplicator {
                     .iter()
                     .fold(0u64, |acc, c| acc ^ c.checksum.unwrap_or(0)),
             );
-            let manifest = SnapshotManifest {
+            let mut manifest = SnapshotManifest {
                 snapshot_txid: target_txid,
                 snapshot_key,
                 page_size: page_size as u32,
@@ -2534,6 +2534,7 @@ impl WalReplicator {
                 fork_parent_prefix: None,
                 fork_txid: None,
                 last_ltx: None,
+                life: None,
             };
             let manifest_json = serde_json::to_vec(&manifest).unwrap();
             let ltx_bytes = encode_chunk_commit_ltx(
@@ -2577,11 +2578,11 @@ impl WalReplicator {
             let mkey = format!("{pfx}manifest.json");
             match self.store.get_object(&mkey) {
                 Ok(existing) => {
-                    let cur_txid = serde_json::from_slice::<SnapshotManifest>(&existing.body)
-                        .map(|m| m.snapshot_txid)
-                        .unwrap_or(0);
-                    if target_txid > cur_txid {
-                        let _ = self.store.put_if_match(&mkey, manifest_json, &existing.etag);
+                    let cur = serde_json::from_slice::<SnapshotManifest>(&existing.body).ok();
+                    if target_txid > cur.as_ref().map_or(0, |m| m.snapshot_txid) {
+                        manifest.life = cur.and_then(|m| m.life);
+                        let body = serde_json::to_vec(&manifest).unwrap();
+                        let _ = self.store.put_if_match(&mkey, body, &existing.etag);
                     }
                 }
                 Err(S3Error::NotFound(_)) => {
