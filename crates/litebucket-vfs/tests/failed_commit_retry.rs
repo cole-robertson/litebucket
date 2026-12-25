@@ -1,0 +1,554 @@
+//! A COMMIT that fails with `SQLITE_BUSY` leaves the transaction open, and SQLite says it may be
+//! tried again. LiteBucket has given the transaction up by then, so every retry has to fail until
+//! the application rolls back. Uses only the public API, so it also runs against older versions.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bytes::Bytes;
+use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3MetricsSnapshot};
+use litebucket_vfs::{S3SqliteDb, S3VfsOptions, SyncMode};
+use rusqlite::{Connection, ErrorCode};
+
+#[derive(Default)]
+struct Bucket {
+    objects: Mutex<BTreeMap<String, (Bytes, u64)>>,
+    tag: AtomicU64,
+    /// Commit PUTs get a 503.
+    down: AtomicBool,
+}
+
+impl Bucket {
+    fn put(&self, key: &str, body: Vec<u8>, ok: impl Fn(Option<u64>) -> bool) -> Result<String, S3Error> {
+        let mut objects = self.objects.lock().unwrap();
+        if !ok(objects.get(key).map(|o| o.1)) {
+            return Err(S3Error::PreconditionFailed(key.into()));
+        }
+        let tag = self.tag.fetch_add(1, SeqCst) + 1;
+        objects.insert(key.into(), (body.into(), tag));
+        Ok(tag.to_string())
+    }
+}
+
+impl BlockingObjectStore for Bucket {
+    fn ensure_bucket(&self) -> Result<(), S3Error> {
+        Ok(())
+    }
+    fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
+        let objects = self.objects.lock().unwrap();
+        let (body, tag) = objects.get(key).ok_or_else(|| S3Error::NotFound(key.into()))?;
+        Ok(ObjectData { body: body.clone(), etag: tag.to_string() })
+    }
+    fn get_range(&self, key: &str, start: u64, end: u64) -> Result<Bytes, S3Error> {
+        let body = self.get_object(key)?.body;
+        Ok(body.slice(start as usize..(end as usize + 1).min(body.len())))
+    }
+    fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+        self.put(key, body, |_| true)
+    }
+    fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+        if self.down.load(SeqCst) && key.contains("/ltx/") {
+            return Err(S3Error::Status { status: 503, key: key.into(), body: "test".into() });
+        }
+        self.put(key, body, |tag| tag.is_none())
+    }
+    fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error> {
+        self.put(key, body, |tag| tag.is_some_and(|t| t.to_string() == etag))
+    }
+    fn delete_object(&self, key: &str) -> Result<(), S3Error> {
+        self.objects.lock().unwrap().remove(key);
+        Ok(())
+    }
+    fn list_prefix(&self, prefix: &str) -> Result<Vec<ListedObject>, S3Error> {
+        let objects = self.objects.lock().unwrap();
+        Ok(objects
+            .iter()
+            .filter(|(key, _)| key.starts_with(prefix))
+            .map(|(key, (body, tag))| ListedObject {
+                key: key.clone(),
+                size: body.len() as u64,
+                etag: tag.to_string(),
+            })
+            .collect())
+    }
+    fn metrics_snapshot(&self) -> S3MetricsSnapshot {
+        S3MetricsSnapshot {
+            bytes_downloaded: 0,
+            bytes_uploaded: 0,
+            get_requests: 0,
+            range_requests: 0,
+            put_requests: 0,
+            delete_requests: 0,
+            retries: 0,
+            precondition_failures: 0,
+        }
+    }
+    fn reset_metrics(&self) {}
+}
+
+const PREFIX: &str = "retry/db";
+
+/// How the first COMMIT comes to fail.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Cause {
+    /// Strict: another process has taken the txid.
+    Rival,
+    /// Batched: `max_unflushed_pages` is reached, for example because the bucket is down.
+    Backpressure,
+    /// Strict: every attempt of the PUT fails. SQLite gets an I/O error, and rolls back by itself.
+    Outage,
+}
+
+struct Case {
+    cause: Cause,
+    bucket: Arc<Bucket>,
+    db: S3SqliteDb,
+}
+
+impl Case {
+    /// Row 1 is in the bucket, and the next commit will fail.
+    fn new(cause: Cause) -> Self {
+        Self::with(cause, |_| ())
+    }
+    fn with(cause: Cause, options: impl Fn(&mut S3VfsOptions)) -> Self {
+        let bucket = Arc::new(Bucket::default());
+        let mut o = S3VfsOptions::new(PREFIX);
+        o.auto_refresh_on_lock = true;
+        if cause == Cause::Backpressure {
+            o.sync_mode = SyncMode::Batched;
+            o.flush_interval_ms = 0;
+            o.flush_max_pages = 0;
+            o.max_unflushed_pages = 1;
+        }
+        options(&mut o);
+        let db = S3SqliteDb::open_with_store(bucket.clone(), o).unwrap();
+        db.conn().busy_timeout(Duration::from_secs(5)).unwrap();
+        db.conn()
+            .execute_batch(
+                "BEGIN; CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); CREATE TABLE u (id INTEGER PRIMARY KEY); COMMIT",
+            )
+            .unwrap();
+        db.flush().unwrap();
+        db.conn().execute_batch("INSERT INTO t VALUES (1, 'first')").unwrap();
+        db.flush().unwrap();
+        Self { cause, bucket, db }
+    }
+    /// Called with the transaction open, right before its COMMIT.
+    fn spoil(&self) {
+        match self.cause {
+            Cause::Rival => rival_commit(&self.bucket),
+            Cause::Outage => self.bucket.down.store(true, SeqCst),
+            // The transaction in front of this one is still in RAM: see `begin`.
+            Cause::Backpressure => {}
+        }
+    }
+    fn begin(&self, c: &Connection, sql: &str) {
+        if self.cause == Cause::Backpressure {
+            c.execute_batch("UPDATE t SET v = 'waiting'").unwrap(); // staged, and not flushed
+        }
+        c.execute_batch(sql).unwrap();
+    }
+    /// What the application does next: let the buffer drain. A rival's commits load by themselves.
+    fn recover(&self) {
+        self.bucket.down.store(false, SeqCst);
+        self.db.flush().unwrap();
+    }
+    fn in_bucket(&self) -> Vec<i64> {
+        let cold = S3SqliteDb::open_with_store(self.bucket.clone(), S3VfsOptions::new(PREFIX)).unwrap();
+        cold.verify_ltx_chain().unwrap();
+        let check: String = cold.conn().query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+        assert_eq!(check, "ok");
+        ids(cold.conn())
+    }
+}
+
+/// A process that does not use the write lease, so it does not wait for ours either.
+fn rival_commit(bucket: &Arc<Bucket>) {
+    rival_commit_with(bucket, S3VfsOptions::new(PREFIX));
+}
+
+fn rival_commit_with(bucket: &Arc<Bucket>, o: S3VfsOptions) {
+    let rival = S3SqliteDb::open_with_store(bucket.clone(), o).unwrap();
+    rival.conn().busy_timeout(Duration::from_secs(5)).unwrap();
+    rival.conn().execute_batch("CREATE TABLE rival (x)").unwrap();
+}
+
+fn ids(c: &Connection) -> Vec<i64> {
+    c.prepare("SELECT id FROM t ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn pragma(c: &Connection, name: &str, value: &str) {
+    let got: String = c.query_row(&format!("PRAGMA {name}={value}"), [], |r| r.get(0)).unwrap();
+    assert_eq!(got.to_uppercase(), value);
+}
+
+const CAUSES: [Cause; 2] = [Cause::Rival, Cause::Backpressure];
+
+/// Ways to end a transaction, and what the application may do in it between two attempts.
+const ENDINGS: [(&str, &str, &str); 7] = [
+    ("BEGIN; INSERT INTO t VALUES (2, 'lost')", "COMMIT", ""),
+    ("BEGIN IMMEDIATE; INSERT INTO t VALUES (2, 'lost')", "END", ""),
+    ("SAVEPOINT s; INSERT INTO t VALUES (2, 'lost')", "RELEASE s", ""),
+    ("BEGIN; SAVEPOINT s; INSERT INTO t VALUES (2, 'lost'); RELEASE s", "COMMIT", ""),
+    // More work in the transaction that has already failed.
+    ("BEGIN; INSERT INTO t VALUES (2, 'lost')", "COMMIT", "INSERT INTO t VALUES (NULL, 'lost too')"),
+    ("BEGIN; INSERT INTO t VALUES (2, 'lost')", "COMMIT", "INSERT INTO t VALUES (NULL, zeroblob(50000))"),
+    (
+        "BEGIN; INSERT INTO t VALUES (2, 'lost')",
+        "COMMIT",
+        "SAVEPOINT s; INSERT INTO t VALUES (NULL, zeroblob(9000)); ROLLBACK TO s; RELEASE s",
+    ),
+];
+
+#[test]
+fn a_retried_commit_fails_until_it_is_rolled_back() {
+    let mut wrong = Vec::new();
+    for (cause, lease) in CAUSES.into_iter().flat_map(|c| [(c, false), (c, true)]) {
+        for journal in ["DELETE", "TRUNCATE", "PERSIST", "MEMORY", "OFF"] {
+            // Closing a database with a lease is slow, so not all of them again.
+            for (sql, end, between) in ENDINGS.into_iter().take(if lease { 1 } else { usize::MAX }) {
+                if journal == "OFF" && between.contains("ROLLBACK TO") {
+                    continue; // SQLite does not support that
+                }
+                let case = Case::with(cause, |o| o.write_lease = lease);
+                let c = case.db.conn();
+                pragma(c, "journal_mode", journal);
+                let what = format!("{cause:?} lease={lease} {journal} `{sql}` {end} [{between:.30}]");
+                case.begin(c, sql);
+                case.spoil();
+                let first = c.execute_batch(end).unwrap_err();
+                assert_eq!(first.sqlite_error_code(), Some(ErrorCode::DatabaseBusy), "{what}");
+                c.execute_batch(between).unwrap();
+                if let Some(retry) = (1..=4).find(|_| c.execute_batch(end).is_ok()) {
+                    case.recover();
+                    wrong.push(format!("{what}: retry {retry} said OK, in the bucket: {:?}", case.in_bucket()));
+                    continue;
+                }
+                // With more work in it, SQLite has rolled back by itself. Otherwise that is still to do.
+                assert_eq!(c.is_autocommit(), !between.is_empty(), "{what}");
+                if !c.is_autocommit() {
+                    c.execute_batch("ROLLBACK").unwrap_or_else(|e| panic!("{what}: ROLLBACK {e}"));
+                }
+                assert!(c.is_autocommit(), "{what}");
+
+                // The connection has forgotten all of it, and works.
+                case.recover();
+                assert_eq!(ids(c), [1], "{what}");
+                c.execute_batch("BEGIN; INSERT INTO t VALUES (3, 'next'); COMMIT")
+                    .unwrap_or_else(|e| panic!("{what}: afterwards {e}"));
+                case.recover();
+                assert_eq!(ids(c), [1, 3], "{what}");
+                assert_eq!(case.in_bucket(), [1, 3], "{what}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} lost commits reported as OK:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// How a savepoint without a BEGIN is rolled back, for example by rusqlite when a `Savepoint` could
+/// not commit. The transaction is empty then, and has to end, or the connection is stuck in it.
+#[test]
+fn rolling_back_to_the_first_savepoint() {
+    for cause in CAUSES {
+        for journal in ["DELETE", "TRUNCATE", "PERSIST", "MEMORY"] {
+            // In place, with new pages, with a new table, and with pages that are freed.
+            for sql in [
+                "UPDATE t SET v = 'lost' WHERE id = 1",
+                "INSERT INTO t VALUES (2, zeroblob(50000))",
+                "CREATE TABLE lost (x); INSERT INTO lost VALUES (1)",
+                "DROP TABLE u",
+            ] {
+                let what = format!("{cause:?} {journal} {sql}");
+                let case = Case::new(cause);
+                let c = case.db.conn();
+                pragma(c, "journal_mode", journal);
+                case.begin(c, &format!("SAVEPOINT s; {sql}"));
+                case.spoil();
+                c.execute_batch("RELEASE s").unwrap_err();
+                c.execute_batch("ROLLBACK TO s; RELEASE s").unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert!(c.is_autocommit(), "{what}");
+                case.recover();
+                c.execute_batch("INSERT INTO t VALUES (3, 'next')").unwrap_or_else(|e| panic!("{what}: {e}"));
+                case.recover();
+                assert_eq!(case.in_bucket(), [1, 3], "{what}");
+            }
+        }
+    }
+}
+
+/// `ROLLBACK TO` only puts back a part of these, so the rest is still lost.
+#[test]
+fn rolling_back_to_a_later_savepoint_is_not_enough() {
+    for cause in CAUSES {
+        for journal in ["DELETE", "TRUNCATE", "PERSIST", "MEMORY"] {
+            for (sql, end, again) in [
+                ("BEGIN; UPDATE t SET v = 'lost'; SAVEPOINT s; INSERT INTO u VALUES (9)", "COMMIT", "ROLLBACK TO s"),
+                ("SAVEPOINT s; INSERT INTO u VALUES (9)", "RELEASE s", "ROLLBACK TO s; UPDATE t SET v = 'lost'"),
+            ] {
+                let what = format!("{cause:?} {journal} {sql} {again}");
+                let case = Case::new(cause);
+                let c = case.db.conn();
+                pragma(c, "journal_mode", journal);
+                case.begin(c, sql);
+                case.spoil();
+                c.execute_batch(end).unwrap_err();
+                c.execute_batch(again).unwrap();
+                assert!(c.execute_batch(end).is_err(), "{what}: said OK");
+                if !c.is_autocommit() {
+                    c.execute_batch("ROLLBACK").unwrap();
+                }
+                case.recover();
+                assert_eq!(case.in_bucket(), [1], "{what}");
+            }
+        }
+    }
+}
+
+/// Everyone uses the lease, but ours ran out while the transaction was open. COMMIT does not get as
+/// far as the upload then: it cannot have the lock.
+#[test]
+fn a_lease_that_ran_out() {
+    let lease = |o: &mut S3VfsOptions| {
+        o.write_lease = true;
+        o.write_lease_ttl_ms = 300;
+    };
+    let case = Case::with(Cause::Rival, lease);
+    let c = case.db.conn();
+    c.execute_batch("BEGIN IMMEDIATE; INSERT INTO t VALUES (2, 'lost')").unwrap();
+    case.db.set_simulated_sigstop(true); // the process hangs, and renews nothing
+    let mut o = S3VfsOptions::new(PREFIX);
+    lease(&mut o);
+    rival_commit_with(&case.bucket, o); // waits for the lease
+    case.db.set_simulated_sigstop(false);
+    c.busy_timeout(Duration::from_millis(50)).unwrap();
+    c.execute_batch("COMMIT").unwrap_err();
+    let retries = [(); 3].map(|_| c.execute_batch("COMMIT").is_ok());
+    assert_eq!((retries, case.in_bucket()), ([false; 3], vec![1]), "(said OK, in the bucket)");
+    c.execute_batch("ROLLBACK").unwrap();
+    c.busy_timeout(Duration::from_secs(5)).unwrap();
+    c.execute_batch("INSERT INTO t VALUES (3, 'next')").unwrap();
+    assert_eq!(case.in_bucket(), [1, 3]);
+}
+
+/// Batched, and the COMMIT itself has to upload (`flush_max_pages`), and finds a rival's commit. That
+/// fences the database, and catching up lifts it again.
+#[test]
+fn a_batched_commit_that_a_rival_beat() {
+    for journal in ["DELETE", "TRUNCATE", "PERSIST", "MEMORY", "OFF"] {
+        for lease in [false, true] {
+            // LiteBucket's own retry helpers run this before they try again.
+            for between in ["", "PRAGMA litebucket_catch_up"] {
+                let what = format!("{journal} lease={lease} [{between}]");
+                let case = Case::with(Cause::Rival, |o| {
+                    o.write_lease = lease;
+                    o.sync_mode = SyncMode::Batched;
+                    o.flush_interval_ms = 0;
+                    o.flush_max_pages = 1;
+                });
+                let c = case.db.conn();
+                pragma(c, "journal_mode", journal);
+                c.execute_batch("BEGIN; INSERT INTO t VALUES (2, 'lost')").unwrap();
+                case.spoil();
+                c.execute_batch("COMMIT").unwrap_err();
+                for retry in 1..=3 {
+                    let _ = c.execute_batch(between);
+                    assert!(c.execute_batch("COMMIT").is_err(), "{what}: retry {retry} said OK");
+                }
+                c.execute_batch("ROLLBACK").unwrap_or_else(|e| panic!("{what}: ROLLBACK {e}"));
+                assert!(c.is_autocommit(), "{what}");
+                c.execute_batch("PRAGMA litebucket_catch_up").unwrap();
+                c.execute_batch("INSERT INTO t VALUES (3, 'next')").unwrap_or_else(|e| panic!("{what}: {e}"));
+                case.recover();
+                assert_eq!(case.in_bucket(), [1, 3], "{what}");
+            }
+        }
+    }
+}
+
+/// The first half was dropped when the buffer was full. The second half is on another page, and must
+/// not get in alone once there is room again.
+#[test]
+fn a_buffer_that_drains_does_not_let_half_a_transaction_in() {
+    for journal in ["DELETE", "TRUNCATE", "PERSIST", "MEMORY", "OFF"] {
+        let case = Case::new(Cause::Backpressure);
+        let c = case.db.conn();
+        pragma(c, "journal_mode", journal);
+        case.begin(c, "BEGIN; INSERT INTO u VALUES (2)");
+        c.execute_batch("COMMIT").unwrap_err();
+        case.recover();
+        c.execute_batch("UPDATE t SET v = 'second half' WHERE id = 1").unwrap();
+        let said_ok = c.execute_batch("COMMIT").is_ok();
+        if !c.is_autocommit() {
+            c.execute_batch("ROLLBACK").unwrap();
+        }
+        case.recover();
+        let cold = S3SqliteDb::open_with_store(case.bucket.clone(), S3VfsOptions::new(PREFIX)).unwrap();
+        let halves: (i64, i64) = cold
+            .conn()
+            .query_row("SELECT (SELECT count(*) FROM u), (SELECT count(*) FROM t WHERE v = 'second half')", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((said_ok, halves), (false, (0, 0)), "{journal}: (said OK, halves in the bucket)");
+    }
+}
+
+/// In this mode SQLite never unlocks the file, so nothing but the rollback itself ends the failed
+/// transaction. Whatever says OK afterwards has to be true.
+#[test]
+fn exclusive_locking_mode_never_says_ok_for_a_lost_commit() {
+    let mut wrong = Vec::new();
+    for cause in [Cause::Rival, Cause::Backpressure, Cause::Outage] {
+        for journal in ["DELETE", "TRUNCATE", "PERSIST", "MEMORY"] {
+            let case = Case::new(cause);
+            let c = case.db.conn();
+            pragma(c, "locking_mode", "EXCLUSIVE");
+            pragma(c, "journal_mode", journal);
+            case.begin(c, "BEGIN; INSERT INTO t VALUES (2, 'lost')");
+            case.spoil();
+            c.execute_batch("COMMIT").unwrap_err();
+            for _ in 0..3 {
+                if c.execute_batch("COMMIT").is_ok() {
+                    wrong.push(format!("{cause:?} {journal}: a retry said OK"));
+                }
+            }
+            if !c.is_autocommit() {
+                c.execute_batch("ROLLBACK").unwrap();
+            }
+            case.recover();
+            for id in 10..13 {
+                let said_ok = c.execute("INSERT INTO t VALUES (?1, 'later')", [id]).is_ok();
+                case.recover();
+                if said_ok && !case.in_bucket().contains(&id) {
+                    wrong.push(format!("{cause:?} {journal}: a later transaction said OK and is lost"));
+                }
+                // After a rival's commit, the connection has to give up its lock first.
+                if cause != Cause::Rival && !said_ok {
+                    wrong.push(format!("{cause:?} {journal}: a later transaction failed for no reason"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A statement on its own is a whole transaction: SQLite rolls it back by itself, and running it
+/// again is right.
+#[test]
+fn an_autocommit_statement_can_simply_run_again() {
+    for cause in CAUSES {
+        for journal in ["DELETE", "TRUNCATE", "PERSIST", "MEMORY", "OFF"] {
+            let what = format!("{cause:?} {journal}");
+            let mut case = Case::new(cause);
+            if cause == Cause::Rival {
+                // The rival commits after our lock and before our PUT.
+                let mut bucket = Some(case.bucket.clone());
+                let hook = move || {
+                    bucket.take().iter().for_each(rival_commit);
+                    false
+                };
+                case.db.conn_mut().commit_hook(Some(hook)).unwrap();
+            }
+            let c = case.db.conn();
+            pragma(c, "journal_mode", journal);
+            if cause == Cause::Backpressure {
+                case.begin(c, "SELECT 1");
+            }
+            let insert = || c.execute("INSERT INTO t VALUES (2, 'again')", []);
+            let e = insert().unwrap_err();
+            assert_eq!(e.sqlite_error_code(), Some(ErrorCode::DatabaseBusy), "{what}");
+            assert!(c.is_autocommit(), "{what}");
+            case.recover();
+            assert_eq!(ids(c), [1], "{what}");
+            insert().unwrap_or_else(|e| panic!("{what}: {e}"));
+            case.recover();
+            assert_eq!(case.in_bucket(), [1, 2], "{what}");
+        }
+    }
+}
+
+/// SQLite uses a super-journal here, and its rollback takes another path through the pager.
+#[test]
+fn a_retried_commit_across_databases_fails_too() {
+    let mut wrong = Vec::new();
+    for journal in ["DELETE", "TRUNCATE", "PERSIST", "MEMORY"] {
+        let (main, other) = (Case::new(Cause::Rival), Case::new(Cause::Rival));
+        let c = main.db.conn();
+        c.execute("ATTACH ?1 AS other", [other.db.conn().path().unwrap()]).unwrap();
+        pragma(c, "main.journal_mode", journal);
+        pragma(c, "other.journal_mode", journal);
+        c.execute_batch(
+            "BEGIN IMMEDIATE; INSERT INTO main.t VALUES (2, 'x'); INSERT INTO other.t VALUES (2, 'x')",
+        )
+        .unwrap();
+        other.spoil();
+        c.execute_batch("COMMIT").unwrap_err();
+        for retry in 1..=3 {
+            if c.execute_batch("COMMIT").is_ok() {
+                wrong.push(format!("{journal}: retry {retry} said OK, other has {:?}", other.in_bucket()));
+                break;
+            }
+        }
+        if !c.is_autocommit() {
+            c.execute_batch("ROLLBACK").unwrap_or_else(|e| panic!("{journal}: ROLLBACK {e}"));
+        }
+        assert!(c.is_autocommit(), "{journal}");
+        assert_eq!(other.in_bucket(), [1], "{journal}");
+        c.execute_batch("INSERT INTO other.t VALUES (3, 'next')").unwrap();
+        assert_eq!(other.in_bucket(), [1, 3], "{journal}");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The transaction reaches a second database only after its first COMMIT has failed.
+#[test]
+fn a_failed_transaction_that_spreads_to_another_database() {
+    for journal in ["DELETE", "TRUNCATE", "PERSIST", "MEMORY"] {
+        let (main, other) = (Case::new(Cause::Rival), Case::new(Cause::Rival));
+        let c = main.db.conn();
+        c.execute("ATTACH ?1 AS other", [other.db.conn().path().unwrap()]).unwrap();
+        pragma(c, "main.journal_mode", journal);
+        pragma(c, "other.journal_mode", journal);
+        c.execute_batch("BEGIN; INSERT INTO main.t VALUES (2, 'lost')").unwrap();
+        main.spoil();
+        c.execute_batch("COMMIT").unwrap_err();
+        c.execute_batch("INSERT INTO other.t VALUES (2, 'lost')").unwrap();
+        for _ in 0..3 {
+            assert!(c.execute_batch("COMMIT").is_err(), "{journal}: told ok");
+        }
+        if !c.is_autocommit() {
+            c.execute_batch("ROLLBACK").unwrap_or_else(|e| panic!("{journal}: ROLLBACK {e}"));
+        }
+        assert!(c.is_autocommit(), "{journal}");
+        c.execute_batch("INSERT INTO main.t VALUES (3, 'next')").unwrap_or_else(|e| panic!("{journal}: {e}"));
+        assert_eq!(main.in_bucket(), [1, 3], "{journal}");
+    }
+}
+
+/// The pages of the failed transaction are nobody else's problem.
+#[test]
+fn others_can_write_while_nobody_rolls_back() {
+    for cause in CAUSES {
+        let case = Case::new(cause);
+        let other = case.db.open_pooled_conn().unwrap();
+        other.busy_timeout(Duration::from_secs(5)).unwrap();
+        let failed = case.db.open_pooled_conn().unwrap();
+        case.begin(&failed, "BEGIN IMMEDIATE; INSERT INTO t VALUES (2, 'lost')");
+        case.spoil();
+        failed.execute_batch("COMMIT").unwrap_err();
+        failed.execute_batch("COMMIT").unwrap_err();
+        drop(failed); // SQLite rolls back on close
+        case.recover();
+        other.execute("INSERT INTO t VALUES (3, 'next')", []).unwrap();
+        case.recover();
+        assert_eq!(ids(&other), [1, 3], "{cause:?}");
+        assert_eq!(case.in_bucket(), [1, 3], "{cause:?}");
+    }
+}

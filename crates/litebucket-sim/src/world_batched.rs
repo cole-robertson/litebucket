@@ -48,6 +48,34 @@ fn read_all_ids(db: &S3SqliteDb) -> Result<BTreeSet<i64>, String> {
     Ok(set)
 }
 
+/// `max_unflushed_pages` refuses a commit with `SQLITE_BUSY`. Running COMMIT again must not turn
+/// that into an OK for a transaction that is gone.
+fn retry_commit_into_full_buffer(s3: &Arc<SimulatedS3>, hooks: VfsMutantHooks) -> Result<(), String> {
+    let mut o = batched_opts(hooks, 0, 3);
+    o.prefix = format!("{PREFIX}-full");
+    o.flush_max_pages = 0;
+    o.max_unflushed_pages = 1;
+    let prefix = o.prefix.clone();
+    let db = S3SqliteDb::open_with_store(s3.node_view("full", true), o).map_err(|e| e.to_string())?;
+    let sql = |sql: &str| db.conn().execute_batch(sql).map_err(|e| format!("`{sql}`: {e}"));
+    sql("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT NOT NULL)")?;
+    sql("BEGIN; INSERT INTO items VALUES (1, 'refused')")?;
+    if sql("COMMIT").is_ok() {
+        return Err("COMMIT_NOT_REFUSED".into());
+    }
+    let said_ok = sql("COMMIT").is_ok();
+    if !said_ok {
+        sql("ROLLBACK")?;
+    }
+    db.flush().map_err(|e| e.to_string())?;
+    let cold = S3SqliteDb::open_with_store(s3.oracle_view(), S3VfsOptions::new(prefix)).map_err(|e| e.to_string())?;
+    let durable = !read_all_ids(&cold)?.is_empty();
+    if said_ok != durable {
+        return Err(format!("COMMIT_RETRIED said_ok={said_ok} durable={durable}"));
+    }
+    sql("INSERT INTO items VALUES (2, 'next')")
+}
+
 /// Deterministic simulation world for `SyncMode::Batched` write-back durability,
 /// rollback isolation, `PRAGMA litebucket_flush`, zombie 412 flush fencing, and automatic
 /// snapshot compaction + LTX garbage collection with PITR retention verification.
@@ -457,6 +485,10 @@ pub fn run_batched_world(
         }
     } else {
         violations.push("FINAL_COLD_OPEN_FAILED".to_string());
+    }
+
+    if let Err(e) = retry_commit_into_full_buffer(&s3, hooks) {
+        violations.push(format!("FULL_BUFFER: {e}"));
     }
 
     let s3_stats = s3.stats();
