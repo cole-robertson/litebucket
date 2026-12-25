@@ -75,7 +75,8 @@ pub use runner::SpeculativeRunner;
 pub use rusqlite;
 pub use vfs::overlay::{OverlayOptions, OverlaySession};
 pub use vfs::{
-    CompactGcReport, DEFAULT_HOTLIST_MAX_PAGES, DeepVerifyReport, DefaultVfsDefaults,
+    CompactGcReport, DEFAULT_HOTLIST_MAX_PAGES, DeepVerifyReport, DefaultVfsDefaults, DeltaLimits,
+    DeltaRun,
     MAX_HOT_PAGE_RANGES, MAX_HOT_PAGES_TOTAL, PullReport, PushIntegrityCheck, PushOptions,
     PushReport, RANGE_LATENCY_BUCKET_BOUNDS_MS, RangeLatencyStats, S3SqliteDb, S3VfsOptions,
     SnapshotManifest, SyncMode, VFS_NAME, VfsError, VfsMutantHooks, VfsStats, WarmupMode,

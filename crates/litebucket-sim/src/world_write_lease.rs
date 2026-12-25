@@ -22,6 +22,7 @@ fn lease_vfs_opts(mode: SyncMode, hooks: VfsMutantHooks) -> S3VfsOptions {
     o.auto_refresh_on_lock = true;
     o.refresh_interval_ms = 0;
     o.compact_every_txids = 8;
+    o.delta = crate::world_delta::world_limits();
     o.retain_txids = 3;
     o.async_compact = false; // deterministic synchronous compaction inside DST
     o.cache_pages = 24;
@@ -208,6 +209,7 @@ pub fn run_write_lease_world(
     hooks: VfsMutantHooks,
     record_trace: bool,
 ) -> WorldOutcome {
+    crate::world_delta::layer_on_half_of(seed);
     let mut rng = SimRng::new(seed ^ 0x1EA5_E001_5EED_0005);
     let mut trace = TraceLog::new(record_trace);
     let mut violations = Vec::new();

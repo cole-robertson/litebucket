@@ -739,6 +739,7 @@ fn profile_nine_gigabyte_576_chunk_scale_proof() {
         wrapped_dek: None,
         fork_parent_prefix: None,
         fork_txid: None,
+        delta_runs: Vec::new(),
     };
     let manifest_json = serde_json::to_vec(&manifest).unwrap();
     let manifest_kb = manifest_json.len() as f64 / 1024.0;

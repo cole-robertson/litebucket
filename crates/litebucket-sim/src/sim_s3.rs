@@ -141,6 +141,18 @@ impl SimulatedS3 {
             s3: Arc::clone(self),
             node_id: node_id.into(),
             fault_enabled,
+            old_release: false,
+        })
+    }
+
+    /// The bucket as a release without delta runs sees it: `delta_runs` is an unknown field, gone
+    /// when it parses `manifest.json` and so from anything it writes back.
+    pub fn old_release_view(self: &Arc<Self>, node_id: &str, fault_enabled: bool) -> Arc<NodeS3View> {
+        Arc::new(NodeS3View {
+            s3: Arc::clone(self),
+            node_id: node_id.into(),
+            fault_enabled,
+            old_release: true,
         })
     }
 
@@ -185,6 +197,7 @@ pub struct NodeS3View {
     s3: Arc<SimulatedS3>,
     node_id: String,
     fault_enabled: bool,
+    old_release: bool,
 }
 
 impl NodeS3View {
@@ -240,7 +253,15 @@ impl BlockingObjectStore for NodeS3View {
         g.stats.get_requests += 1;
         match g.objects.get(key) {
             Some((body, etag)) => {
-                let b = Bytes::copy_from_slice(body);
+                let mut b = Bytes::copy_from_slice(body);
+                if self.old_release
+                    && key.ends_with("manifest.json")
+                    && let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&b)
+                    && let Some(m) = v.as_object_mut()
+                {
+                    m.remove("delta_runs");
+                    b = Bytes::from(serde_json::to_vec(&v).unwrap());
+                }
                 let e = etag.clone();
                 g.stats.bytes_downloaded += b.len() as u64;
                 Ok(ObjectData { body: b, etag: e })

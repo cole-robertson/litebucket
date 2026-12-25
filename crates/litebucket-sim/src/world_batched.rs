@@ -15,6 +15,7 @@ fn batched_opts(hooks: VfsMutantHooks, compact_every: u64, retain_txids: u64) ->
     o.flush_interval_ms = 0; // DST drives flushes deterministically
     o.flush_max_pages = 32;
     o.compact_every_txids = compact_every;
+    o.delta = crate::world_delta::world_limits();
     o.retain_txids = retain_txids;
     o.cache_pages = 16;
     o.mutant_hooks = hooks;
@@ -58,6 +59,7 @@ pub fn run_batched_world(
     hooks: VfsMutantHooks,
     record_trace: bool,
 ) -> WorldOutcome {
+    crate::world_delta::layer_on_half_of(seed);
     let mut rng = SimRng::new(seed ^ 0xB47C_4ED1_0000_0001);
     let mut trace = TraceLog::new(record_trace);
     let mut violations = Vec::new();

@@ -64,6 +64,9 @@ pub fn run_wal_replicator_world(
     wal_mutants: WalReplicatorMutantHooks,
     keep_trace: bool,
 ) -> WorldOutcome {
+    // Compaction only runs when no mutant does: those test shipping, on the schedule they always had.
+    let mutated = wal_mutants.ignore_pos_validation || wal_mutants.skip_checkpoint_write_lock;
+    let layered = crate::world_delta::layer_on_half_of(seed) && !mutated;
     let mut rng = SimRng::new(seed);
     let mut trace = TraceLog::new(keep_trace);
     let mut violations = Vec::new();
@@ -149,7 +152,8 @@ pub fn run_wal_replicator_world(
 
     let make_cfg = || WalReplicatorConfig {
         checkpoint_threshold_pages: 6,
-        compact_every_txids: 0,
+        compact_every_txids: if layered { 4 } else { 0 },
+        delta: crate::world_delta::world_limits(),
         persist_position: true,
         ..Default::default()
     };

@@ -3027,6 +3027,23 @@ impl BlockingS3Client {
         prefix: &str,
         start_after: Option<&str>,
     ) -> Result<Vec<ListedObject>, S3Error> {
+        Ok(self.list_prefix_pages(prefix, start_after, false)?.0)
+    }
+
+    /// First page of a listing (up to 1,000 keys) and whether more keys follow.
+    pub fn list_prefix_first_page(
+        &self,
+        prefix: &str,
+    ) -> Result<(Vec<ListedObject>, bool), S3Error> {
+        self.list_prefix_pages(prefix, None, true)
+    }
+
+    fn list_prefix_pages(
+        &self,
+        prefix: &str,
+        start_after: Option<&str>,
+        first_page_only: bool,
+    ) -> Result<(Vec<ListedObject>, bool), S3Error> {
         const MAX_LIST_PAGES: usize = 10_000;
         let norm_prefix = S3Config::validate_and_normalize_prefix(prefix)?;
         let norm_start_after = match start_after {
@@ -3080,6 +3097,9 @@ impl BlockingS3Client {
             }
             match next_token {
                 Some(t) if !t.is_empty() => {
+                    if first_page_only {
+                        return Ok((results, true));
+                    }
                     if !seen_tokens.insert(t.clone()) {
                         return Err(S3Error::Config(format!(
                             "S3 ListObjectsV2 repeated continuation token for prefix {norm_prefix:?}"
@@ -3090,7 +3110,7 @@ impl BlockingS3Client {
                 _ => break,
             }
         }
-        Ok(results)
+        Ok((results, false))
     }
 
     fn list_prefix_page(

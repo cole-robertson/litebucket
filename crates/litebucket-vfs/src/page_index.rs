@@ -119,6 +119,12 @@ impl PageIndex {
         self.overlay.len()
     }
 
+    /// Whether any page newer than the base lives in an object whose key matches.
+    pub(crate) fn overlay_has(&self, matches: impl Fn(&str) -> bool) -> bool {
+        let hit: Vec<bool> = self.interned_keys.iter().map(|k| matches(k)).collect();
+        self.overlay.values().any(|loc| hit[loc.key_id as usize])
+    }
+
     /// Replace the O(1) dense base snapshot chunks (e.g. on cold boot, compaction, or chunk-commit).
     /// Any existing overlay entries for `txid <= max_base_txid` can be pruned via `prune_overlay_up_to_txid`.
     #[cfg(test)]

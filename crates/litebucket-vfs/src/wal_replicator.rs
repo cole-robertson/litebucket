@@ -40,7 +40,7 @@ use crate::ltx::{
 use crate::ops::discover_remote_head_with_store;
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, SnapshotChunk};
 use crate::vfs::{
-    DEFAULT_HOTLIST_MAX_PAGES, S3SqliteDb, S3VfsOptions, SnapshotManifest, VfsError,
+    DEFAULT_HOTLIST_MAX_PAGES, DeltaLimits, S3SqliteDb, S3VfsOptions, SnapshotManifest, VfsError,
     build_and_upload_boot_pack, collect_schema_root_pages, encode_hot_page_ranges,
     hotlist_enabled_from_env, is_sqlite_btree_structural_page, open_local_sqlite,
     open_local_sqlite_ro, pull_sqlite_file_with_store_opts, push_sqlite_file_with_store_opts,
@@ -112,6 +112,10 @@ pub struct WalReplicatorConfig {
     /// Automatically compact LTX frames into snapshot chunks & run GC every N synced transactions
     /// (default `0` in `Default::default()` for unit tests; `64` in [`Self::production`]).
     pub compact_every_txids: u64,
+    /// When a compaction folds changed pages into the base chunks, and when it only adds a small
+    /// delta run.
+    #[serde(skip)]
+    pub delta: DeltaLimits,
     /// Minimum historical LTX transactions retained across compaction GC (default `32`).
     pub retain_txids: u64,
     /// Minimum time-based PITR retention window in seconds (`0` = txid-count only).
@@ -150,6 +154,7 @@ impl Default for WalReplicatorConfig {
         Self {
             checkpoint_threshold_pages: 1000,
             compact_every_txids: 0,
+            delta: DeltaLimits::default(),
             retain_txids: 32,
             retain_duration_secs: 0,
             snapshot_chunk_pages: 0,
@@ -170,6 +175,7 @@ impl WalReplicatorConfig {
         Self {
             checkpoint_threshold_pages: 1000,
             compact_every_txids: 64,
+            delta: DeltaLimits::default(),
             retain_txids: 32,
             retain_duration_secs: 168 * 3_600,
             snapshot_chunk_pages: 0,
@@ -1345,6 +1351,7 @@ impl WalReplicator {
             let store = Arc::clone(&self.store);
             let prefix = self.prefix.clone();
             let encryption_key = self.encryption_key.clone();
+            let delta = self.config.delta;
             let retain_txids = self.config.retain_txids;
             let retain_duration_secs = self.config.retain_duration_secs;
             let in_flight = Arc::clone(&self.compacting_in_flight);
@@ -1365,18 +1372,21 @@ impl WalReplicator {
                     let started = Instant::now();
                     let mut opts = S3VfsOptions::new(&prefix);
                     opts.encryption_key = encryption_key;
+                    opts.delta = delta;
                     opts.retain_txids = retain_txids;
                     opts.retain_duration_secs = retain_duration_secs;
-                    match S3SqliteDb::open_with_store(store, opts).and_then(|db| db.compact_and_gc())
+                    match S3SqliteDb::open_with_store(store, opts).and_then(|db| db.compact_auto())
                     {
                         Ok(report) => {
                             bg_err_secs.store(0, Ordering::Release);
-                            bg_txid.fetch_max(report.manifest.snapshot_txid, Ordering::AcqRel);
+                            bg_txid.fetch_max(report.manifest.compacted_txid(), Ordering::AcqRel);
                             bg_count.fetch_add(1, Ordering::AcqRel);
                             tracing::info!(
                                 prefix = %prefix,
                                 snapshot_txid = report.manifest.snapshot_txid,
+                                compacted_txid = report.manifest.compacted_txid(),
                                 chunks = report.manifest.chunks.len(),
+                                delta_runs = report.manifest.delta_runs.len(),
                                 deleted_ltx = report.deleted_ltx_files,
                                 rolled_up_ltx = report.rolled_up_ltx_files,
                                 deleted_snapshots = report.deleted_snapshot_files,
@@ -1409,10 +1419,11 @@ impl WalReplicator {
 
         let mut opts = S3VfsOptions::new(&self.prefix);
         opts.encryption_key = self.encryption_key.clone();
+        opts.delta = self.config.delta;
         opts.retain_txids = self.config.retain_txids;
         opts.retain_duration_secs = self.config.retain_duration_secs;
         match S3SqliteDb::open_with_store(Arc::clone(&self.store), opts)
-            .and_then(|db| db.compact_and_gc())
+            .and_then(|db| db.compact_auto())
         {
             Ok(_) => {
                 self.txids_since_compact = 0;
@@ -2488,6 +2499,7 @@ impl WalReplicator {
                 wrapped_dek: None,
                 fork_parent_prefix: None,
                 fork_txid: None,
+                delta_runs: Vec::new(),
             };
             let manifest_json = serde_json::to_vec(&manifest).unwrap();
             let ltx_bytes = encode_chunk_commit_ltx(

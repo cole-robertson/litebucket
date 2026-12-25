@@ -189,7 +189,13 @@ impl OverlaySession {
         };
         // Never duplicate an inline copy of immutable base pages in either metadata object.
         original.inline_chunk_b64 = None;
+        // Delta runs may have been replaced and collected since this overlay opened its base. The
+        // frames they cover say the same.
+        if original.delta_runs.iter().any(|r| s.get_range(&r.key, 0, 63).is_err()) {
+            original.delta_runs.clear();
+        }
         let mut preview = original.clone();
+        preview.delta_runs.clear();
         let name = dst.trim_end_matches('/');
         preview.parent_prefixes.insert(0, src.into());
         preview.fork_parent_prefix = Some(src.into());
@@ -217,6 +223,7 @@ impl OverlaySession {
             .iter()
             .map(|c| &c.key)
             .chain(original.boot_pack_key.iter())
+            .chain(original.delta_runs.iter().map(|r| &r.key))
         {
             let (owner, _) = key
                 .rsplit_once("snapshots/")
@@ -260,23 +267,13 @@ impl OverlaySession {
         }
         // Preserve the original encryption/txid associated data via server-side copy.
         let mut last = original.snapshot_txid;
-        let mut tail = Vec::new();
         if last < h.base_txid {
-            for obj in s.list_prefix(&format!("{src_ps}ltx/"))? {
-                if let Some(t) = parse_txid_from_key(&obj.key)
-                    && t > last
-                    && t <= h.base_txid
-                {
-                    tail.push((t, obj.key))
-                }
-            }
-            tail.sort();
-            for (t, key) in tail {
-                let hdr = LtxHeader::decode(&s.get_range(&key, 0, 63)?)?;
+            for o in delta::tail_copy_plan(&s, &src_ps, &original, Some(h.base_txid))? {
+                let (hdr, t) = (o.header, o.max_txid);
                 if hdr.is_chunk_commit() || hdr.min_txid > last + 1 || hdr.max_txid != t {
                     return Err(invalid("base history changed during push"));
                 }
-                s.copy_object(&key, &format!("{dst}ltx/{t:016x}.ltx"))?;
+                s.copy_object(&o.src_key, &format!("{dst}ltx/{}", o.file_name))?;
                 last = t;
             }
             if last != h.base_txid {

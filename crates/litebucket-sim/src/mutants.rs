@@ -4,6 +4,7 @@ use litebucket_vfs::{VfsMutantHooks, WalReplicatorMutantHooks};
 use crate::sim_s3::SimFaultConfig;
 use crate::world_batched::run_batched_world;
 use crate::world_chunked_large::run_chunked_large_world;
+use crate::world_delta::run_delta_world;
 use crate::world_lease::run_lease_world;
 use crate::world_pooled_chaos::run_pooled_chaos_world;
 use crate::world_vfs::run_vfs_world;
@@ -318,6 +319,37 @@ pub fn run_mutation_suite(seed_start: u64, seed_count: usize) -> Vec<MutantResul
                 ..Default::default()
             };
             run_wal_replicator_world(seed, 35, base_faults, m, false)
+        },
+    ));
+
+    // 20. A delta run built without its newest frame -> readers of the new release miss a commit!
+    results.push(eval_mutant(
+        "delta_run_misses_newest_frame",
+        "delta",
+        seed_start,
+        seed_count,
+        |seed| {
+            let m = VfsMutantHooks {
+                delta_run_misses_newest_frame: true,
+                ..Default::default()
+            };
+            run_delta_world(seed, 240, base_faults, m, false)
+        },
+    ));
+
+    // 21. GC treats frames under a delta run as compacted and deletes them -> older releases, pins
+    //     and the 412 fence all lose the tail!
+    results.push(eval_mutant(
+        "delta_gc_deletes_tail",
+        "delta",
+        seed_start,
+        seed_count,
+        |seed| {
+            let m = VfsMutantHooks {
+                delta_gc_deletes_tail: true,
+                ..Default::default()
+            };
+            run_delta_world(seed, 240, base_faults, m, false)
         },
     ));
 

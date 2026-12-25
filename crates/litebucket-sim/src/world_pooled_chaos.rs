@@ -37,6 +37,7 @@ fn pooled_opts(hooks: VfsMutantHooks) -> S3VfsOptions {
     o.flush_interval_ms = 0; // Deterministic flushes driven by DST
     o.flush_max_pages = 8; // Low threshold so multi-page txns hit `should_flush` in xSync!
     o.compact_every_txids = 6;
+    o.delta = crate::world_delta::world_limits();
     o.retain_txids = 3;
     o.cache_pages = 32;
     o.write_lease = true;
@@ -203,6 +204,7 @@ pub fn run_pooled_chaos_world(
     hooks: VfsMutantHooks,
     record_trace: bool,
 ) -> WorldOutcome {
+    crate::world_delta::layer_on_half_of(seed);
     let mut rng = SimRng::new(seed ^ 0x7001_EDCA_0500_0007);
     let mut trace = TraceLog::new(record_trace);
     let mut violations = Vec::new();

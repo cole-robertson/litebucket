@@ -1508,9 +1508,9 @@ fn discover_remote_head_txid_with_store(
     match store.get_object(&format!("{ps}manifest.json")) {
         Ok(obj) => {
             if let Ok(m) = serde_json::from_slice::<litebucket_vfs::SnapshotManifest>(&obj.body) {
-                head_txid = m.snapshot_txid;
-                if m.snapshot_txid > 0 {
-                    start_after = Some(format!("{ps}ltx/{:016x}.ltx", m.snapshot_txid));
+                head_txid = m.compacted_txid();
+                if head_txid > 0 {
+                    start_after = Some(format!("{ps}ltx/{head_txid:016x}.ltx"));
                 }
             }
         }

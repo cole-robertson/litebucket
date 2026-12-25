@@ -25,6 +25,7 @@ use crate::ltx::{
     LTX_FLAG_INCREMENTAL, LTX_HEADER_SIZE, LtxHeader, encode_chunk_commit_ltx, encode_ltx_with_key,
 };
 use crate::page_index::DEFAULT_SNAPSHOT_CHUNK_PAGES;
+use crate::vfs::delta::tail_copy_plan;
 use crate::vfs::{
     BranchPinRecord, MAX_VIRTUAL_BRANCH_ANCESTORS, S3SqliteDb, S3VfsOptions, SnapshotManifest,
     VfsError, VfsStats, branch_pin_object_key, fetch_ltx_headers_batch_pub, open_local_sqlite,
@@ -326,8 +327,14 @@ pub(crate) fn discover_remote_head_with_store(
         Ok(obj) => {
             if let Ok(m) = serde_json::from_slice::<SnapshotManifest>(&obj.body) {
                 head = Some((m.snapshot_txid, m.commit_pages));
-                if m.snapshot_txid > 0 {
-                    start_after = Some(format!("{ps}ltx/{:016x}.ltx", m.snapshot_txid));
+                // Skip the tail the delta runs cover, but list its newest frame: it has the head's
+                // page count when nothing was committed since.
+                let listed_from = match m.compacted_txid() {
+                    t if t > m.snapshot_txid => t - 1,
+                    t => t,
+                };
+                if listed_from > 0 {
+                    start_after = Some(format!("{ps}ltx/{listed_from:016x}.ltx"));
                 }
             }
         }
@@ -554,38 +561,39 @@ pub fn clone_sqlite_prefix_with_store_keys(
         // Inspect all tail LTX frames BEFORE touching the destination: if ANY tail frame is
         // `LTX_FLAG_CHUNK_COMMIT` (which embeds `{src_ps}snapshots/...` paths inside its payload)
         // or has mismatched encryption flags, fall back cleanly to the streaming clone path!
-        let mut tail_objs: Vec<(u64, String)> = Vec::new();
+        let mut tail_objs: Vec<(u64, String, String)> = Vec::new();
+        let mut chunk_commit_watermark: Option<LtxHeader> = None;
         let mut tail_compatible = !src_manifest.chunks.is_empty() && uniform_encryption;
         if tail_compatible {
-            let src_ltx = store.list_prefix(&format!("{src_ps}ltx/"))?;
-            for obj in src_ltx {
-                if let Some(t) = parse_txid_from_key_pub(&obj.key)
-                    && t >= src_manifest.snapshot_txid
-                {
-                    tail_objs.push((t, obj.key));
+            // The snapshot's own frame, which GC keeps as the watermark of the chain.
+            let name = format!("{:016x}.ltx", src_manifest.snapshot_txid);
+            let watermark = format!("{src_ps}ltx/{name}");
+            let watermark_hdr = store
+                .get_range(&watermark, 0, (LTX_HEADER_SIZE - 1) as u64)
+                .ok()
+                .and_then(|b| LtxHeader::decode(&b).ok());
+            let mut headers: Vec<LtxHeader> = Vec::new();
+            match watermark_hdr {
+                // After a push or a huge commit it names the source's chunks, so it is written anew
+                // below. Folds are rare enough that it can stay the watermark for a day.
+                Some(hdr) if hdr.is_chunk_commit() => chunk_commit_watermark = Some(hdr),
+                Some(hdr) => {
+                    headers.push(hdr);
+                    tail_objs.push((src_manifest.snapshot_txid, watermark, name));
                 }
+                None => {}
             }
-            if !tail_objs.is_empty() {
-                for (_, key) in &tail_objs {
-                    match store
-                        .get_range(key, 0, (LTX_HEADER_SIZE - 1) as u64)
-                        .ok()
-                        .and_then(|b| LtxHeader::decode(&b).ok())
-                    {
-                        Some(hdr) => {
-                            if hdr.is_chunk_commit()
-                                || hdr.is_encrypted() != src_encryption_key.is_some()
-                            {
-                                tail_compatible = false;
-                                break;
-                            }
-                        }
-                        None => {
-                            tail_compatible = false;
-                            break;
-                        }
+            match tail_copy_plan(&store, &src_ps, &src_manifest, None) {
+                Ok(tail) => {
+                    for o in tail {
+                        headers.push(o.header);
+                        tail_objs.push((o.max_txid, o.src_key, o.file_name));
                     }
+                    tail_compatible = headers.iter().all(|h| {
+                        !h.is_chunk_commit() && h.is_encrypted() == src_encryption_key.is_some()
+                    });
                 }
+                Err(_) => tail_compatible = false,
             }
         }
         // Only use server-side CopyObject when source and destination use the same
@@ -626,8 +634,7 @@ pub fn clone_sqlite_prefix_with_store_keys(
             }
             // Copy the snapshot watermark LTX + any uncompacted tail LTX frames server-side!
             let mut head_txid = src_manifest.snapshot_txid;
-            for (t, key) in tail_objs {
-                let fname = key.rsplit('/').next().unwrap_or("frame.ltx");
+            for (t, key, fname) in tail_objs {
                 let dst_ltx_key = format!("{dst_ps}ltx/{fname}");
                 store.copy_object(&key, &dst_ltx_key)?;
                 if t > head_txid {
@@ -636,6 +643,7 @@ pub fn clone_sqlite_prefix_with_store_keys(
             }
             let mut dst_manifest = src_manifest.clone();
             dst_manifest.parent_prefixes.clear();
+            dst_manifest.delta_runs.clear();
             dst_manifest.snapshot_key = new_chunks
                 .first()
                 .map(|c| c.key.clone())
@@ -656,6 +664,16 @@ pub fn clone_sqlite_prefix_with_store_keys(
             };
             let manifest_bytes = serde_json::to_vec(&dst_manifest).unwrap();
             let uploaded = manifest_bytes.len();
+            if let Some(hdr) = chunk_commit_watermark {
+                let frame = encode_chunk_commit_ltx(
+                    hdr.page_size,
+                    hdr.commit_pages,
+                    hdr.max_txid,
+                    hdr.timestamp_ms,
+                    &manifest_bytes,
+                );
+                store.put_object(&format!("{dst_ps}ltx/{:016x}.ltx", hdr.max_txid), frame)?;
+            }
             store.put_object(&format!("{dst_ps}manifest.json"), manifest_bytes)?;
 
             return Ok(CloneReport {
@@ -1205,7 +1223,9 @@ pub fn inspect_prefix_with_store(
         .map(|m| m.page_size as u64)
         .unwrap_or(4096);
     let chunk_count = manifest.as_ref().map(|m| m.chunks.len()).unwrap_or(0);
-    let uncompacted_ltx_count = distinct_txids.iter().filter(|&&t| t > snapshot_txid).count();
+    // Frames a delta run covers are compacted, though they stay until the next fold.
+    let compacted_txid = manifest.as_ref().map(|m| m.compacted_txid()).unwrap_or(0);
+    let uncompacted_ltx_count = distinct_txids.iter().filter(|&&t| t > compacted_txid).count();
     let encrypted = oldest_point.as_ref().map(|(_, _, e)| *e).unwrap_or(false)
         || newest_point.as_ref().map(|(_, _, e)| *e).unwrap_or(false)
         || manifest
@@ -1719,38 +1739,20 @@ pub fn branch_sqlite_prefix_with_store_ttl(
             }
         }
 
-        let mut tail_objs: Vec<(u64, String)> = Vec::new();
+        let mut tail_objs = Vec::new();
         let mut can_virtual = !src_manifest.chunks.is_empty()
             && uniform_encryption
             && parent_prefixes.len() <= MAX_VIRTUAL_BRANCH_ANCESTORS;
         if can_virtual {
-            let src_ltx = store.list_prefix(&format!("{src_ps}ltx/"))?;
-            for obj in src_ltx {
-                if let Some(t) = parse_txid_from_key_pub(&obj.key)
-                    && t > src_manifest.snapshot_txid
-                {
-                    tail_objs.push((t, obj.key));
+            match tail_copy_plan(&store, &src_ps, &src_manifest, None) {
+                Ok(tail) => {
+                    can_virtual = tail.iter().all(|o| {
+                        !o.header.is_chunk_commit()
+                            && o.header.is_encrypted() == src_encryption_key.is_some()
+                    });
+                    tail_objs = tail;
                 }
-            }
-            for (_, key) in &tail_objs {
-                match store
-                    .get_range(key, 0, (LTX_HEADER_SIZE - 1) as u64)
-                    .ok()
-                    .and_then(|b| LtxHeader::decode(&b).ok())
-                {
-                    Some(hdr) => {
-                        if hdr.is_chunk_commit()
-                            || hdr.is_encrypted() != src_encryption_key.is_some()
-                        {
-                            can_virtual = false;
-                            break;
-                        }
-                    }
-                    None => {
-                        can_virtual = false;
-                        break;
-                    }
-                }
+                Err(_) => can_virtual = false,
             }
         }
 
@@ -1785,12 +1787,14 @@ pub fn branch_sqlite_prefix_with_store_ttl(
             //    BEFORE publishing the branch manifest so parent compaction GC can never reclaim
             //    any referenced snapshot chunk or boot pack.
             let mut pins_by_owner: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            for c in &src_manifest.chunks {
-                if let Some((owner_ps, _)) = c.key.split_once("snapshots/") {
+            // Pinned delta runs keep reopening `parent@fork_txid` cheap for a later merge.
+            let runs = src_manifest.delta_runs.iter().map(|r| &r.key);
+            for key in src_manifest.chunks.iter().map(|c| &c.key).chain(runs) {
+                if let Some((owner_ps, _)) = key.split_once("snapshots/") {
                     pins_by_owner
                         .entry(owner_ps.to_string())
                         .or_default()
-                        .push(c.key.clone());
+                        .push(key.clone());
                 }
             }
             if let Some(ref bp) = src_manifest.boot_pack_key
@@ -1803,7 +1807,7 @@ pub fn branch_sqlite_prefix_with_store_ttl(
             }
             let fork_head_txid = tail_objs
                 .iter()
-                .map(|(t, _)| *t)
+                .map(|o| o.max_txid)
                 .max()
                 .unwrap_or(src_manifest.snapshot_txid)
                 .max(src_manifest.snapshot_txid);
@@ -1834,14 +1838,14 @@ pub fn branch_sqlite_prefix_with_store_ttl(
                 }
             }
 
-            // 2. Copy only uncompacted tail LTX frames (0 snapshot chunk copies!).
+            // 2. Copy only the tail above the shared chunks: a few merged runs, then frames.
             let mut head_txid = src_manifest.snapshot_txid;
             let mut written_ltx_keys: Vec<String> = Vec::new();
-            for (t, key) in tail_objs {
-                let fname = key.rsplit('/').next().unwrap_or("frame.ltx");
-                let dst_ltx_key = format!("{dst_ps}ltx/{fname}");
+            for o in tail_objs {
+                let t = o.max_txid;
+                let dst_ltx_key = format!("{dst_ps}ltx/{}", o.file_name);
                 written_ltx_keys.push(dst_ltx_key.clone());
-                if let Err(e) = store.copy_object(&key, &dst_ltx_key) {
+                if let Err(e) = store.copy_object(&o.src_key, &dst_ltx_key) {
                     for k in written_ltx_keys.iter().chain(written_pin_keys.iter()) {
                         for _ in 0..16 {
                             if matches!(store.delete_object(k), Ok(()) | Err(S3Error::NotFound(_))) {
@@ -1860,6 +1864,7 @@ pub fn branch_sqlite_prefix_with_store_ttl(
             let mut dst_manifest = src_manifest.clone();
             let fork_parent_clean = src_ps.trim_end_matches('/').to_string();
             dst_manifest.parent_prefixes = parent_prefixes;
+            dst_manifest.delta_runs.clear();
             dst_manifest.expires_at_ms = expires_at_ms;
             dst_manifest.fork_parent_prefix = Some(fork_parent_clean);
             dst_manifest.fork_txid = Some(head_txid);
@@ -2805,6 +2810,7 @@ pub fn promote_branch_with_store(
         wrapped_dek: target_wrapped_dek,
         fork_parent_prefix: target_fork_parent_prefix,
         fork_txid: target_fork_txid,
+        delta_runs: Vec::new(),
     };
 
     let manifest_json = serde_json::to_vec(&promoted_manifest).unwrap();
@@ -3423,8 +3429,9 @@ mod tests {
         assert!(!empty_rep.ok);
         assert_eq!(empty_rep.action, "empty_prefix");
 
-        // HIGH-5: `prod/src` now has an `LTX_FLAG_CHUNK_COMMIT` frame at head (written by rekey)!
-        // Cloning it MUST fall back from zero-copy to streaming clone so dst manifest paths belong to `prod/dst`!
+        // HIGH-5: `prod/src` now has an `LTX_FLAG_CHUNK_COMMIT` frame at its snapshot (written by
+        // rekey), and that frame names the source's chunks. The clone must write its own, so that
+        // nothing under `prod/dst` depends on `prod/src`!
         let cloned = clone_sqlite_prefix_with_store(
             Arc::clone(&store),
             "prod/src",
@@ -3435,12 +3442,18 @@ mod tests {
             Some(new_key.clone()),
         )
         .unwrap();
-        assert!(!cloned.zero_copy, "CHUNK_COMMIT tail must fall back from zero-copy");
+        assert!(cloned.zero_copy);
+        for obj in store.list_prefix("prod/dst/").unwrap() {
+            let body = store.get_object(&obj.key).unwrap().body;
+            assert!(!body.windows(8).any(|w| w == b"prod/src"), "{} names the source", obj.key);
+        }
+        shred_prefix_with_store(Arc::clone(&store), "prod/src").unwrap();
         let mut dst_opts = S3VfsOptions::new("prod/dst");
         dst_opts.encryption_key = Some(new_key);
         let dst_db = S3SqliteDb::open_with_store(Arc::clone(&store), dst_opts).unwrap();
         let val: String = dst_db.conn().query_row("SELECT v FROM t WHERE id=1", [], |r| r.get(0)).unwrap();
         assert_eq!(val, "hello");
+        dst_db.verify_ltx_chain().unwrap();
     }
 
     #[test]

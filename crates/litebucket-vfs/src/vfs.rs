@@ -11,7 +11,7 @@ use chrono::Utc;
 use parking_lot::{Condvar, Mutex, RwLock};
 use rusqlite::ffi;
 use rusqlite::{Connection, OpenFlags};
-use litebucket_cas::{BlockingObjectStore, BlockingS3Client, S3Config, S3Error, S3MetricsSnapshot};
+use litebucket_cas::{BlockingObjectStore, BlockingS3Client, ListedObject, S3Config, S3Error, S3MetricsSnapshot};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{debug, info, warn};
@@ -28,8 +28,13 @@ use crate::ltx::{
 };
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, PageIndex, PageLocation, SnapshotChunk};
 
+#[path = "delta.rs"]
+pub(crate) mod delta;
 #[path = "overlay.rs"]
 pub mod overlay;
+
+pub use delta::{DeltaLimits, DeltaRun};
+use delta::DeltaStep;
 
 thread_local! {
     static LAST_VFS_ERROR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -185,6 +190,11 @@ pub struct SnapshotManifest {
     /// resolution `parent@fork_txid` during 3-way SQL `merge` via immutable PITR history).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_txid: Option<u64>,
+    /// Merged runs of the pages changed after `snapshot_txid`, oldest first (see [`DeltaRun`]).
+    /// Only a shortcut over the `ltx/` frames they cover, so releases that ignore or drop this
+    /// field still read the same database.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delta_runs: Vec<DeltaRun>,
 }
 
 /// Pin marker stored under `{parent_prefix}/branches/{hash}.json` so parent compaction GC never
@@ -510,6 +520,7 @@ pub(crate) fn validate_snapshot_manifest(
             ))));
         }
     }
+    delta::validate_runs(manifest, &snapshots_prefix)?;
     if manifest.hot_page_ranges.len() > MAX_HOT_PAGE_RANGES {
         return Err(VfsError::S3(S3Error::Config(format!(
             "manifest hot_page_ranges length {} exceeds max {}",
@@ -1067,6 +1078,8 @@ pub struct VfsMutantHooks {
     pub skip_batched_should_flush_rollback_suppression: bool,
     pub skip_rekey_hotlist_clamp: bool,
     pub disable_branch_pin_protection: bool,
+    pub delta_run_misses_newest_frame: bool,
+    pub delta_gc_deletes_tail: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1091,6 +1104,9 @@ pub struct S3VfsOptions {
     pub flush_max_pages: usize,
     /// Automatically compact + GC every N S3 txids (0 = manual compaction only).
     pub compact_every_txids: u64,
+    /// When automatic compaction folds changed pages into the base chunks, and when it only adds a
+    /// small delta run. `LITEBUCKET_DELTA_COMPACTION=0` makes every compaction fold.
+    pub delta: DeltaLimits,
     /// Number of historical LTX frames to keep before the compacted snapshot for PITR (default 32).
     pub retain_txids: u64,
     /// Minimum age in seconds before an old LTX frame may be garbage-collected (0 = txid-count only).
@@ -1171,6 +1187,7 @@ impl S3VfsOptions {
             flush_interval_ms: 100,
             flush_max_pages: 64,
             compact_every_txids: 0,
+            delta: DeltaLimits::default(),
             retain_txids: 32,
             retain_duration_secs: 0,
             encryption_key: None,
@@ -1210,7 +1227,8 @@ struct WriteLockRecord {
 struct PrefetchedPrefixList {
     fetched_at: Instant,
     manifest_obj: Option<litebucket_cas::ObjectData>,
-    ltx_objects: Vec<litebucket_cas::ListedObject>,
+    ltx_objects: Vec<ListedObject>,
+    ltx_truncated: bool,
 }
 
 fn prefetched_lists() -> &'static parking_lot::Mutex<HashMap<(String, String), PrefetchedPrefixList>> {
@@ -1242,7 +1260,7 @@ pub fn s3_prefix_exists_and_prefetch(
     let (manifest_res, list_res) = if store.supports_parallel_io() {
         std::thread::scope(|s| {
             let h_manifest = s.spawn(|| store.get_object(&manifest_key));
-            let h_list = s.spawn(|| store.list_prefix(&ltx_prefix));
+            let h_list = s.spawn(|| store.list_prefix_first_page(&ltx_prefix));
             (
                 h_manifest.join().expect("prefetch manifest thread panicked"),
                 h_list.join().expect("prefetch list thread panicked"),
@@ -1251,8 +1269,8 @@ pub fn s3_prefix_exists_and_prefetch(
     } else {
         let m = store.get_object(&manifest_key);
         let l = match &m {
-            Ok(_) | Err(S3Error::NotFound(_)) => store.list_prefix(&ltx_prefix),
-            Err(_) => Ok(Vec::new()),
+            Ok(_) | Err(S3Error::NotFound(_)) => store.list_prefix_first_page(&ltx_prefix),
+            Err(_) => Ok((Vec::new(), false)),
         };
         (m, l)
     };
@@ -1262,7 +1280,7 @@ pub fn s3_prefix_exists_and_prefetch(
         Err(S3Error::NotFound(_)) => None,
         Err(e) => return Err(VfsError::S3(e)),
     };
-    let ltx_objects = list_res?;
+    let (ltx_objects, ltx_truncated) = list_res?;
     if manifest_obj.is_none() && ltx_objects.is_empty() {
         return Ok(false);
     }
@@ -1282,6 +1300,7 @@ pub fn s3_prefix_exists_and_prefetch(
                 fetched_at: now,
                 manifest_obj,
                 ltx_objects,
+                ltx_truncated,
             },
         );
     }
@@ -1301,7 +1320,7 @@ pub fn invalidate_prefetched_prefix(prefix: &str) {
 
 type PrefetchedWave1 = (
     Option<litebucket_cas::ObjectData>,
-    Vec<litebucket_cas::ListedObject>,
+    (Vec<ListedObject>, bool),
 );
 
 fn take_prefetched_list(bucket: &str, prefix_slash: &str) -> Option<PrefetchedWave1> {
@@ -1312,7 +1331,7 @@ fn take_prefetched_list(bucket: &str, prefix_slash: &str) -> Option<PrefetchedWa
         .lock()
         .remove(&(bucket.to_string(), prefix_slash.to_string()))?;
     if entry.fetched_at.elapsed() < PREFETCH_LIST_TTL {
-        Some((entry.manifest_obj, entry.ltx_objects))
+        Some((entry.manifest_obj, (entry.ltx_objects, entry.ltx_truncated)))
     } else {
         None
     }
@@ -1487,6 +1506,7 @@ struct DbInner {
     flush_interval_ms: u64,
     flush_max_pages: usize,
     compact_every_txids: u64,
+    delta: DeltaLimits,
     retain_txids: u64,
     retain_duration_secs: u64,
     snapshot_chunk_pages: u32,
@@ -1506,6 +1526,8 @@ struct DbInner {
     async_compact: bool,
     readahead_pages: usize,
     ra_streams: [RaStream; 4],
+    /// Streams through delta runs, one per run, with positions counted in slots of the run.
+    run_streams: [RaStream; delta::MAX_RUNS],
     ra_seq: u64,
     compacting_in_flight: Arc<AtomicBool>,
     flush_gate: Arc<FlushGate>,
@@ -1887,6 +1909,19 @@ impl DbInner {
     /// For chunked snapshots (`manifest.chunks` non-empty), ZERO snapshot chunk headers need to be
     /// fetched on cold boot — O(1) RAM page table & 2 WAN RTTs even on a 9 GB–100 GB database!
     fn load_initial_index(&mut self) -> Result<(), VfsError> {
+        match self.load_index(true) {
+            // Either a delta run is missing or damaged, and it is only a shortcut over the frames.
+            // Or a peer folded and collected frames between our reads: start over from its manifest.
+            Err(e @ (VfsError::S3(S3Error::NotFound(_)) | VfsError::Ltx(_))) => {
+                warn!(prefix = %self.prefix, error = %e, "reopening without delta runs");
+                self.load_index(false)
+            }
+            res => res,
+        }
+    }
+
+    /// `first_try`: use the manifest's delta runs, and refuse a gap in the frames after them.
+    fn load_index(&mut self, first_try: bool) -> Result<(), VfsError> {
         let had_prior_state = self.current_txid > 0 || self.commit_pages > 0;
         self.page_index.clear();
         self.cache.clear();
@@ -1931,7 +1966,7 @@ impl DbInner {
                     let lk = lock_key.clone();
                     let (m, l, w) = std::thread::scope(|s| {
                         let h_manifest = s.spawn(move || s3_a.get_object(&mk));
-                        let h_list = s.spawn(move || s3_b.list_prefix(&lp));
+                        let h_list = s.spawn(move || s3_b.list_prefix_first_page(&lp));
                         let h_lock = s.spawn(move || s3_c.get_object(&lk));
                         (
                             h_manifest.join().expect("manifest thread panicked"),
@@ -1947,7 +1982,7 @@ impl DbInner {
                 } else {
                     std::thread::scope(|s| {
                         let h_manifest = s.spawn(move || s3_a.get_object(&mk));
-                        let h_list = s.spawn(move || s3_b.list_prefix(&lp));
+                        let h_list = s.spawn(move || s3_b.list_prefix_first_page(&lp));
                         (
                             h_manifest.join().expect("manifest thread panicked"),
                             h_list.join().expect("list thread panicked"),
@@ -1957,8 +1992,8 @@ impl DbInner {
             } else {
                 let m = self.s3.get_object(&manifest_key);
                 let l = match &m {
-                    Err(S3Error::NotFound(_)) | Ok(_) => self.s3.list_prefix(&ltx_prefix),
-                    Err(_) => Ok(Vec::new()),
+                    Err(S3Error::NotFound(_)) | Ok(_) => self.s3.list_prefix_first_page(&ltx_prefix),
+                    Err(_) => Ok((Vec::new(), false)),
                 };
                 (m, l)
             };
@@ -2033,7 +2068,7 @@ impl DbInner {
             usable_manifest = Some(ov.clone());
         }
 
-        let mut objects = list_res?;
+        let (mut objects, truncated) = list_res?;
         objects.sort_by(|a, b| a.key.cmp(&b.key));
 
         // Brand-new envelope-encrypted DB (no manifest.json and no LTX frames yet):
@@ -2138,11 +2173,28 @@ impl DbInner {
                 has_legacy_snapshot = true;
             }
         }
+        // Delta runs stand in for the frames they cover.
+        let runs: Vec<DeltaRun> = match usable_manifest {
+            Some(ref m) if first_try => m.usable_delta_runs(self.pin_txid).to_vec(),
+            _ => Vec::new(),
+        };
+        let covered_txid = runs.last().map_or(base_txid, |r| r.max_txid);
+        let first_run = items_to_fetch.len();
+        let slot_bytes = usable_manifest.as_ref().map_or(0, |m| {
+            u64::from(m.page_size) + if require_encrypted { AES_GCM_OVERHEAD as u64 } else { 0 }
+        });
+        items_to_fetch
+            .extend(runs.iter().map(|r| (r.key.clone(), Some(delta::open_bytes(r, slot_bytes)))));
+        // The first listing page ended early: carry on after what it or the runs already cover.
+        let resume = truncated.then(|| {
+            let covered = format!("{ltx_prefix}{covered_txid:016x}.ltx");
+            objects.last().map_or(covered.clone(), |o| o.key.clone().max(covered))
+        });
         for obj in objects {
             let Some(txid) = parse_txid_from_key(&obj.key) else {
                 continue;
             };
-            if txid <= base_txid {
+            if txid <= covered_txid {
                 continue;
             }
             if let Some(pin) = self.pin_txid
@@ -2166,11 +2218,12 @@ impl DbInner {
         // write-forwarding is active).
         let mut saw_full_base = usable_manifest.is_some();
         let mut boot_pack_raw: Option<(bytes::Bytes, u32, u64)> = None;
-        if !items_to_fetch.is_empty() || boot_pack_to_fetch.is_some() {
+        if !items_to_fetch.is_empty() || boot_pack_to_fetch.is_some() || resume.is_some() {
             let need_lock_w2 = want_write_lock && !fetched_write_lock;
             let fetched = if self.s3.supports_parallel_io()
                 && (!items_to_fetch.is_empty() as usize
                     + boot_pack_to_fetch.is_some() as usize
+                    + resume.is_some() as usize
                     + need_lock_w2 as usize)
                     > 1
             {
@@ -2180,15 +2233,20 @@ impl DbInner {
                 let items_ref = &items_to_fetch;
                 let lk = lock_key.clone();
                 let bp_key_opt = boot_pack_to_fetch.as_ref().map(|(k, _, _)| k.clone());
-                let (f_res, bp_res, w_res) = std::thread::scope(|s| {
+                let (s3_d, pin) = (&self.s3, self.pin_txid);
+                let (f_res, bp_res, w_res, late_res) = std::thread::scope(|s| {
                     let h_items = (!items_ref.is_empty())
                         .then(|| s.spawn(move || fetch_ltx_entries_batch(&s3_a, items_ref)));
                     let h_bp = bp_key_opt.map(|bk| s.spawn(move || s3_c.get_object(&bk)));
                     let h_lock = need_lock_w2.then(|| s.spawn(move || s3_b.get_object(&lk)));
+                    let h_late = resume.as_ref().map(|r| {
+                        s.spawn(|| delta::fetch_late_frames(s3_d, &ltx_prefix, r, pin))
+                    });
                     (
                         h_items.map(|h| h.join().expect("wave2 items thread panicked")),
                         h_bp.map(|h| h.join().expect("wave2 boot_pack thread panicked")),
                         h_lock.map(|h| h.join().expect("wave2 write lock thread panicked")),
+                        h_late.map(|h| h.join().expect("wave2 listing thread panicked")),
                     )
                 });
                 if let Some(w) = w_res {
@@ -2200,21 +2258,30 @@ impl DbInner {
                 if let (Some(Ok(bp_obj)), Some((_, bp_ps, bp_txid))) = (bp_res, boot_pack_to_fetch.as_ref()) {
                     boot_pack_raw = Some((bp_obj.body, *bp_ps, *bp_txid));
                 }
-                match f_res {
+                let mut fetched = match f_res {
                     Some(res) => res?,
                     None => Vec::new(),
+                };
+                if let Some(late) = late_res {
+                    let (items, frames) = late?;
+                    items_to_fetch.extend(items);
+                    fetched.extend(frames);
                 }
+                fetched
             } else {
                 if let Some((ref bp_key, bp_ps, bp_txid)) = boot_pack_to_fetch
                     && let Ok(bp_obj) = self.s3.get_object(bp_key)
                 {
                     boot_pack_raw = Some((bp_obj.body, bp_ps, bp_txid));
                 }
-                if !items_to_fetch.is_empty() {
-                    fetch_ltx_entries_batch(&self.s3, &items_to_fetch)?
-                } else {
-                    Vec::new()
+                let mut fetched = fetch_ltx_entries_batch(&self.s3, &items_to_fetch)?;
+                if let Some(ref r) = resume {
+                    let (items, frames) =
+                        delta::fetch_late_frames(&self.s3, &ltx_prefix, r, self.pin_txid)?;
+                    items_to_fetch.extend(items);
+                    fetched.extend(frames);
                 }
+                fetched
             };
             for (idx, (hdr, pgnos, inline_body)) in fetched.into_iter().enumerate() {
                 let key = &items_to_fetch[idx].0;
@@ -2229,11 +2296,18 @@ impl DbInner {
                     }
                     continue;
                 }
-                if self.pin_txid.is_some()
-                    && hdr.min_txid > self.current_txid.saturating_add(1)
+                let run = idx.checked_sub(first_run).and_then(|i| runs.get(i));
+                if let Some(run) = run {
+                    delta::check_run(run, &hdr)?;
+                    self.last_compacted_txid = self.last_compacted_txid.max(run.max_txid);
+                }
+                let gap = hdr.min_txid > self.current_txid.saturating_add(1)
                     && !hdr.is_chunk_commit()
-                    && !hdr.is_snapshot()
-                {
+                    && !hdr.is_snapshot();
+                if gap && first_try && self.pin_txid.is_none() && hdr.min_txid > base_txid + 1 {
+                    return Err(VfsError::S3(S3Error::NotFound(format!("frames before {key}"))));
+                }
+                if gap && self.pin_txid.is_some() {
                     return Err(VfsError::S3(S3Error::Config(
                         "gap in pinned LTX history".into(),
                     )));
@@ -2467,6 +2541,32 @@ impl DbInner {
             }
         }
 
+        // Far behind with nothing missing: a reload is a shortcut here, so unlike the one after a gap
+        // it must not cost the state we have when a read fails. Then replay the frames as usual.
+        if !has_gap
+            && self.pin_txid.is_none()
+            && reload_beats_replay(
+                self.s3.as_ref(),
+                &self.manifest_key(),
+                self.current_txid,
+                items.len(),
+            )
+            && let Ok(snap) = fetch_full_index_off_lock(
+                &self.s3,
+                &self.prefix_slash(),
+                &self.manifest_key(),
+                &ltx_prefix,
+                None,
+                self.snapshot_chunk_pages,
+                self.encryption_key.as_ref(),
+                self.allow_plaintext_read,
+                None,
+                true,
+            )
+            && self.apply_preloaded_snapshot(snap)
+        {
+            return Ok(self.current_txid.saturating_sub(old_txid).max(1));
+        }
         if has_gap {
             // Intermediate LTX files were compacted & GC'd by another container: reload from the
             // latest snapshot manifest + tail LTX frames so zero history is ever skipped!
@@ -2548,8 +2648,12 @@ impl DbInner {
     /// `304 Not Modified`, because `catch_up_inner_opts` may have already cached the new ETag when
     /// `manifest.snapshot_txid == self.current_txid` without yet pruning `page_index`!).
     fn reindex_from_manifest_on_gc_404(&mut self) -> Result<bool, VfsError> {
-        if self.pin_txid.is_some() || self.local.is_some() {
+        if self.local.is_some() {
             return Ok(false);
+        }
+        if self.pin_txid.is_some() {
+            // What a pin sees never changes, but the delta runs it was opened with can go away.
+            return self.reindex_off_retired_runs(&[]);
         }
         let obj = match self.s3.get_object(&self.manifest_key()) {
             Ok(o) => o,
@@ -2606,6 +2710,7 @@ impl DbInner {
             if manifest.snapshot_txid > self.last_compacted_txid {
                 self.last_compacted_txid = manifest.snapshot_txid;
             }
+            self.reindex_off_retired_runs(&manifest.delta_runs)?;
             return Ok(true);
         }
         let (hdr, pgnos) = self.fetch_ltx_header_and_index(&manifest.snapshot_key)?;
@@ -2630,6 +2735,42 @@ impl DbInner {
             self.last_compacted_txid = manifest.snapshot_txid;
         }
         Ok(updated)
+    }
+
+    /// Stop pointing at delta runs that are no longer `live`: they were replaced, and may have been
+    /// collected. A later run can hold newer pages than this handle may see, so rebuild the index at
+    /// exactly the txid it is at, from the frames if need be: those above the base never go away.
+    fn reindex_off_retired_runs(&mut self, live: &[DeltaRun]) -> Result<bool, VfsError> {
+        let retired = self.page_index.overlay_has(|key| {
+            delta::parse_run_key(key).is_some() && !live.iter().any(|r| r.key == key)
+        });
+        if !retired {
+            return Ok(false);
+        }
+        let Some(snap) = self.load_index_at_current(true)? else {
+            return Ok(false);
+        };
+        self.page_index = snap.page_index;
+        self.object_tags = snap.object_tags;
+        Ok(true)
+    }
+
+    /// The page index as of `current_txid`, rebuilt from the bucket: base chunks, delta runs, then
+    /// the few frames after them. `None` when a peer already folded past `current_txid`.
+    fn load_index_at_current(
+        &self,
+        use_runs: bool,
+    ) -> Result<Option<PreloadedRemoteSnapshot>, VfsError> {
+        load_index_at(
+            &self.s3,
+            &self.prefix_slash(),
+            self.current_txid,
+            self.commit_pages,
+            self.snapshot_chunk_pages,
+            self.encryption_key.as_ref(),
+            self.base_manifest_override.as_ref(),
+            use_runs,
+        )
     }
 
     /// Read a single 4 KB page (dirty txn -> batched staged -> L1 RAM LRU -> L2 ephemeral SSD -> L3 S3 Range GET).
@@ -2764,9 +2905,27 @@ impl DbInner {
                 .min((self.cache.capacity() / 2).max(1))
         };
 
+        let slot_len = if loc.encrypted {
+            self.page_size + AES_GCM_OVERHEAD
+        } else {
+            self.page_size
+        };
+        let slot_u64 = slot_len as u64;
+
+        // A delta run (or a merged frame a branch got from its parent's) holds changed pages from all
+        // over the database side by side, and a scan of the base meets one of them every now and then.
+        // It goes through a run slot by slot, in a stream of its own, so that the stream of the base
+        // carries on as if the run weren't there.
+        let in_run = !loc.is_snapshot && loc.min_txid < loc.txid;
+        let slot_at = |start: u64| (start / slot_u64) as u32 + 1;
+        let (streams, at) = if in_run {
+            (&self.run_streams[..], slot_at(loc.start))
+        } else {
+            (&self.ra_streams[..], pgno)
+        };
         let mut matched: Option<(usize, RaDir)> = None;
         let mut best_seq: u64 = 0;
-        for (idx, s) in self.ra_streams.iter().enumerate() {
+        for (idx, s) in streams.iter().enumerate() {
             if s.last_end_pgno == 0 {
                 continue;
             }
@@ -2774,6 +2933,9 @@ impl DbInner {
                 .last_key
                 .as_ref()
                 .is_some_and(|k| k.as_ref() == loc.key.as_ref());
+            if in_run && !same_obj {
+                continue;
+            }
             // Require tight locality (`<= 48` pages) before promoting an unconfirmed `window <= 1`
             // cursor into sequential read-ahead so B-tree root-to-leaf point lookups on 90 MB–10 GB
             // DBs never falsely ramp to 256-page scans, while interleaved table scans promote to
@@ -2786,15 +2948,15 @@ impl DbInner {
             } else {
                 256
             };
-            let dir_opt = if pgno > s.last_end_pgno
-                && pgno <= s.last_end_pgno.saturating_add(max_jump)
+            let dir_opt = if at > s.last_end_pgno
+                && at <= s.last_end_pgno.saturating_add(max_jump)
             {
                 Some(RaDir::Forward)
-            } else if pgno < s.last_start_pgno
-                && s.last_start_pgno.saturating_sub(pgno) <= max_jump
+            } else if at < s.last_start_pgno
+                && s.last_start_pgno.saturating_sub(at) <= max_jump
             {
                 Some(RaDir::Backward)
-            } else if same_obj && pgno >= s.last_start_pgno && pgno <= s.last_end_pgno {
+            } else if same_obj && at >= s.last_start_pgno && at <= s.last_end_pgno {
                 Some(s.dir.unwrap_or(RaDir::Forward))
             } else {
                 None
@@ -2811,7 +2973,7 @@ impl DbInner {
             let next_win = if max_ra <= 1 {
                 1
             } else {
-                match self.ra_streams[idx].window {
+                match streams[idx].window {
                     0 | 1 => 8,
                     w => w.saturating_mul(4),
                 }
@@ -2820,27 +2982,35 @@ impl DbInner {
             (idx, dir, next_win)
         } else {
             // Pick first empty slot, or evict least-recently-used stream slot.
-            let idx = self
-                .ra_streams
+            let idx = streams
                 .iter()
                 .enumerate()
                 .min_by_key(|(_, s)| if s.last_end_pgno == 0 { 0 } else { s.last_used_seq.max(1) })
                 .map(|(i, _)| i)
                 .unwrap_or(0);
-            self.ra_streams[idx] = RaStream::default();
-            (idx, RaDir::Forward, 1)
+            // The first read from a run goes at the pace of the scan it interrupts.
+            let scan = self
+                .ra_streams
+                .iter()
+                .filter(|s| {
+                    in_run
+                        && s.window >= 8
+                        && pgno >= s.last_start_pgno.saturating_sub(1024)
+                        && pgno <= s.last_end_pgno.saturating_add(1024)
+                })
+                .max_by_key(|s| s.last_used_seq);
+            let (dir, window) = scan.map_or((RaDir::Forward, 1), |s| {
+                (s.dir.unwrap_or(RaDir::Forward), s.window.saturating_mul(4).min(max_ra))
+            });
+            let streams = if in_run { &mut self.run_streams[..] } else { &mut self.ra_streams[..] };
+            streams[idx] = RaStream::default();
+            (idx, dir, window)
         };
 
         let mut batch: Vec<(u32, u64)> = Vec::with_capacity(target_ra.min(512));
         batch.push((pgno, loc.start));
         let mut batch_start = loc.start;
         let mut batch_end = loc.end;
-        let slot_len = if loc.encrypted {
-            self.page_size + AES_GCM_OVERHEAD
-        } else {
-            self.page_size
-        };
-        let slot_u64 = slot_len as u64;
 
         if target_ra > 1 {
             // Coalesce contiguous AND gapped/interleaved pages within the same S3 object (forward
@@ -2850,7 +3020,12 @@ impl DbInner {
             // 4 KB serial GETs!
             let max_span_bytes = (target_ra as u64).saturating_mul(slot_u64);
             let max_gap_bytes = 64u64.saturating_mul(slot_u64);
-            let max_scan_steps = target_ra.saturating_mul(2).min(2048);
+            // Look far enough ahead to fill the batch from a run, not a few pages at a time.
+            let max_scan_steps = if in_run {
+                8_192
+            } else {
+                target_ra.saturating_mul(2).min(2048)
+            };
             let l2_peek = self.disk_cache.as_ref().map(|d| d.lock());
             for step in 1..=max_scan_steps {
                 if batch.len() >= target_ra {
@@ -2955,9 +3130,16 @@ impl DbInner {
         self.ra_seq = self.ra_seq.saturating_add(1);
         let seq = self.ra_seq;
         {
-            let stream = &mut self.ra_streams[slot_idx];
-            stream.last_start_pgno = min_pg;
-            stream.last_end_pgno = max_pg;
+            let stream = if in_run {
+                &mut self.run_streams[slot_idx]
+            } else {
+                &mut self.ra_streams[slot_idx]
+            };
+            (stream.last_start_pgno, stream.last_end_pgno) = if in_run {
+                (slot_at(batch_start), slot_at(batch_end + 1 - slot_u64))
+            } else {
+                (min_pg, max_pg)
+            };
             stream.last_key = Some(Arc::clone(&loc.key));
             stream.dir = Some(scan_dir);
             stream.window = target_ra;
@@ -2968,7 +3150,11 @@ impl DbInner {
         // Prefetches the next contiguous window (including across 16 MB chunk boundaries) into L1
         // while SQLite processes the current batch, capped at <= 25% of L1 and <= 2 in-flight jobs
         // per DB so large cold scans saturate R2 bandwidth instead of stalling on serial WAN RTTs.
+        // The pages after a batch from a run are next only if it is dense, like appended rows. The
+        // stream of the base looks ahead for the others.
+        let sparse = in_run && (max_pg - min_pg) as usize > batch.len() * 2;
         if target_ra >= 64
+            && !sparse
             && self.s3.supports_parallel_io()
             && self.commit_pages > 0
             && self.bg_warmup_inflight.load(Ordering::Acquire) < 2
@@ -2997,7 +3183,11 @@ impl DbInner {
                     }
                 };
                 if let Some((la_start, la_end)) = la_range {
-                    let stream = &mut self.ra_streams[slot_idx];
+                    let stream = if in_run {
+                        &mut self.run_streams[slot_idx]
+                    } else {
+                        &mut self.ra_streams[slot_idx]
+                    };
                     let already_queued = stream.last_lookahead_end > 0
                         && la_start >= stream.last_lookahead_start
                         && la_end <= stream.last_lookahead_end;
@@ -3236,58 +3426,17 @@ impl DbInner {
             {
                 return;
             }
-            let s3 = Arc::clone(&self.s3);
-            let s3_bucket = self.s3_bucket.clone();
-            let prefix_slash = self.prefix_slash();
-            let prefix = self.prefix.clone();
-            let page_size = self.page_size;
-            let commit_pages = self.commit_pages;
-            let txid = self.current_txid;
-            let retain_txids = self.retain_txids;
-            let retain_duration_secs = self.retain_duration_secs;
-            let chunk_pages = self.snapshot_chunk_pages;
-            let encryption_key = self.encryption_key.clone();
-            let index_snap = self.page_index.clone();
-            let object_tags_snap = self.object_tags.clone();
-            let disk_cache = self.disk_cache.clone();
-            let db_weak = self.self_weak.clone();
-            let flag = Arc::clone(&self.compacting_in_flight);
-            self.last_compacted_txid = txid;
-
-            enqueue_global_compaction(CompactionJob {
-                s3,
-                s3_bucket,
-                prefix_slash,
-                prefix,
-                page_size,
-                commit_pages,
-                txid,
-                retain_txids,
-                retain_duration_secs,
-                chunk_pages,
-                encryption_key,
-                index_snap,
-                object_tags_snap,
-                disk_cache,
-                db_weak,
-                flag,
-                hotlist_enabled: self.hotlist_enabled,
-                prev_hot_ranges: self.manifest_hot_ranges.clone(),
-                prev_structural_pages: self.structural_pages.clone(),
-                live_hot_pages: if self.hotlist_enabled {
-                    self.cache.hottest_pages(DEFAULT_HOTLIST_MAX_PAGES)
-                } else {
-                    Vec::new()
-                },
-            });
+            let job = self.compaction_job();
+            self.last_compacted_txid = job.txid;
+            enqueue_global_compaction(job);
             return;
         }
 
-        match self.compact_and_gc() {
+        match self.auto_compact() {
             Ok(rep) => {
                 debug!(
                     prefix = %self.prefix,
-                    txid = rep.manifest.snapshot_txid,
+                    txid = rep.manifest.compacted_txid(),
                     chunks = rep.manifest.chunks.len(),
                     deleted_ltx = rep.deleted_ltx_files,
                     "auto-compaction & LTX GC succeeded"
@@ -3297,6 +3446,96 @@ impl DbInner {
                 warn!(prefix = %self.prefix, error = %e, "auto-compaction warning (non-fatal)");
             }
         }
+    }
+
+    /// Everything a compaction needs, so it can run without holding this lock.
+    fn compaction_job(&self) -> CompactionJob {
+        CompactionJob {
+            s3: Arc::clone(&self.s3),
+            s3_bucket: self.s3_bucket.clone(),
+            prefix_slash: self.prefix_slash(),
+            prefix: self.prefix.clone(),
+            page_size: self.page_size,
+            commit_pages: self.commit_pages,
+            txid: self.current_txid,
+            delta: self.delta,
+            retain_txids: self.retain_txids,
+            retain_duration_secs: self.retain_duration_secs,
+            chunk_pages: self.snapshot_chunk_pages,
+            encryption_key: self.encryption_key.clone(),
+            index_snap: self.page_index.clone(),
+            object_tags_snap: self.object_tags.clone(),
+            disk_cache: self.disk_cache.clone(),
+            db_weak: self.self_weak.clone(),
+            flag: Arc::clone(&self.compacting_in_flight),
+            hotlist_enabled: self.hotlist_enabled,
+            prev_hot_ranges: self.manifest_hot_ranges.clone(),
+            prev_structural_pages: self.structural_pages.clone(),
+            live_hot_pages: if self.hotlist_enabled {
+                self.cache.hottest_pages(DEFAULT_HOTLIST_MAX_PAGES)
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    /// [`auto_compact_detached`] for `async_compact = false`: same steps, under the caller's lock.
+    fn auto_compact(&mut self) -> Result<CompactGcReport, VfsError> {
+        let txid = self.current_txid;
+        let mut runs_ok = true;
+        let layered = delta::plan(
+            &self.page_index,
+            self.page_size,
+            self.commit_pages,
+            self.snapshot_chunk_pages,
+            &self.delta,
+        );
+        if let Ok(tail_limit) = layered {
+            let step = delta::publish(
+                &self.s3,
+                &self.prefix_slash(),
+                txid,
+                self.encryption_key.as_ref(),
+                &self.delta,
+                tail_limit,
+                self.mutant_hooks,
+            )?;
+            let (manifest, collect) = match step {
+                DeltaStep::Fold { runs_ok: ok, .. } => {
+                    runs_ok = ok;
+                    (None, false)
+                }
+                DeltaStep::Covered(m) => (Some(m), false),
+                DeltaStep::Published { manifest, collect } => {
+                    self.compactions += 1;
+                    (Some(manifest), collect)
+                }
+            };
+            if let Some(manifest) = manifest {
+                self.last_compacted_txid = self.last_compacted_txid.max(txid);
+                let gc = if collect {
+                    self.collect_garbage(&manifest)?
+                } else {
+                    GcRollupStats::default()
+                };
+                return Ok(gc.report(manifest));
+            }
+        }
+        let tail = txid.saturating_sub(self.page_index.base_snapshot_txid());
+        if (tail > delta::MAX_REPLAY_FRAMES as u64 || !runs_ok)
+            && let Some(snap) = self.load_index_at_current(runs_ok)?
+        {
+            self.page_index = snap.page_index;
+            self.object_tags = snap.object_tags;
+        }
+        if tail <= self.retain_txids.max(1) {
+            return self.compact_and_gc();
+        }
+        let gc = match read_live_manifest(self.s3.as_ref(), &self.manifest_key())? {
+            Some(live) => self.collect_garbage(&live)?,
+            None => GcRollupStats::default(),
+        };
+        Ok(gc.report(self.compact()?))
     }
 
     /// Incrementally compact ONLY modified 16 MB chunks into immutable snapshot chunk objects
@@ -3501,30 +3740,8 @@ impl DbInner {
     /// while rolling up older retained LTX history into immutable L1/L2 frames.
     fn compact_and_gc(&mut self) -> Result<CompactGcReport, VfsError> {
         let manifest = self.compact()?;
+        let gc = self.collect_garbage(&manifest)?;
         let snap_txid = manifest.snapshot_txid;
-        let cutoff = if self.mutant_hooks.gc_deletes_uncompacted_ltx {
-            snap_txid.saturating_add(10)
-        } else {
-            // Always retain at least the snapshot's own txid watermark in `ltx/` so remote
-            // `ListObjectsV2(start_after)` catch-up calls can never see an empty tail after GC.
-            snap_txid.saturating_sub(self.retain_txids.max(1))
-        };
-
-        let mut rollup_cfg = rollup_settings();
-        rollup_cfg.skip_branch_pin_protection = self.mutant_hooks.disable_branch_pin_protection;
-        let gc = gc_and_rollup_ltx_history_with_config(
-            &self.s3,
-            &self.ltx_prefix(),
-            &self.snapshots_prefix(),
-            &manifest,
-            cutoff,
-            self.retain_duration_secs,
-            self.encryption_key.as_ref(),
-            true,
-            self.mutant_hooks.gc_deletes_live_unchanged_chunk,
-            rollup_cfg,
-        )?;
-
         if (gc.deleted_ltx_files > 0 || gc.rolled_up_ltx_files > 0)
             && !manifest.chunks.is_empty()
             && snap_txid > self.page_index.base_snapshot_txid()
@@ -3539,15 +3756,49 @@ impl DbInner {
             self.page_index.prune_overlay_up_to_txid(snap_txid);
             self.page_index.retain_up_to(self.commit_pages);
         }
+        Ok(gc.report(manifest))
+    }
 
+    /// Delete and roll up what `manifest`, the live one, has made obsolete.
+    fn collect_garbage(&mut self, manifest: &SnapshotManifest) -> Result<GcRollupStats, VfsError> {
+        let cutoff = if self.mutant_hooks.gc_deletes_uncompacted_ltx {
+            manifest.snapshot_txid.saturating_add(10)
+        } else if self.mutant_hooks.delta_gc_deletes_tail {
+            manifest.compacted_txid().saturating_sub(self.retain_txids.max(1))
+        } else {
+            manifest.gc_cutoff(self.retain_txids)
+        };
+
+        let mut rollup_cfg = rollup_settings();
+        rollup_cfg.skip_branch_pin_protection = self.mutant_hooks.disable_branch_pin_protection;
+        let gc = gc_and_rollup_ltx_history_with_config(
+            &self.s3,
+            &self.ltx_prefix(),
+            &self.snapshots_prefix(),
+            manifest,
+            cutoff,
+            self.retain_duration_secs,
+            self.encryption_key.as_ref(),
+            true,
+            self.mutant_hooks.gc_deletes_live_unchanged_chunk,
+            rollup_cfg,
+        )?;
         self.gc_deleted_files +=
             gc.deleted_ltx_files + gc.deleted_snapshot_files + gc.rolled_up_ltx_files;
-        Ok(CompactGcReport {
-            manifest,
-            deleted_ltx_files: gc.deleted_ltx_files,
-            deleted_snapshot_files: gc.deleted_snapshot_files,
-            rolled_up_ltx_files: gc.rolled_up_ltx_files,
-        })
+        Ok(gc)
+    }
+}
+
+fn read_live_manifest(
+    s3: &dyn BlockingObjectStore,
+    manifest_key: &str,
+) -> Result<Option<SnapshotManifest>, VfsError> {
+    match s3.get_object(manifest_key) {
+        Ok(obj) => serde_json::from_slice(&obj.body)
+            .map(Some)
+            .map_err(|e| VfsError::S3(S3Error::Config(format!("invalid snapshot manifest: {e}")))),
+        Err(S3Error::NotFound(_)) => Ok(None),
+        Err(e) => Err(VfsError::S3(e)),
     }
 }
 
@@ -3781,6 +4032,17 @@ struct GcRollupStats {
     deleted_ltx_files: u64,
     deleted_snapshot_files: u64,
     rolled_up_ltx_files: u64,
+}
+
+impl GcRollupStats {
+    fn report(self, manifest: SnapshotManifest) -> CompactGcReport {
+        CompactGcReport {
+            manifest,
+            deleted_ltx_files: self.deleted_ltx_files,
+            deleted_snapshot_files: self.deleted_snapshot_files,
+            rolled_up_ltx_files: self.rolled_up_ltx_files,
+        }
+    }
 }
 
 fn fetch_full_objects_batch(
@@ -4913,8 +5175,13 @@ fn gc_and_rollup_ltx_history_with_config(
     // superseded boot packs from triggering Pass 3A/3B L0 header scans on every compaction!
     let mut orphan_candidates: Vec<(u64, String)> = Vec::new();
     let mut orphan_lbp_keys: Vec<String> = Vec::new();
+    let mut seen_runs: Vec<(delta::RunName, String)> = Vec::new();
     for obj in snap_objs {
         if live_snap_keys.contains(obj.key.as_str()) {
+            continue;
+        }
+        if let Some(name) = delta::parse_run_key(&obj.key) {
+            seen_runs.push((name, obj.key));
             continue;
         }
         if let Some(t) = parse_txid_from_key(&obj.key)
@@ -4935,8 +5202,14 @@ fn gc_and_rollup_ltx_history_with_config(
         }
     }
 
+    let mut orphan_runs = if skip_live_snap_protection {
+        Vec::new()
+    } else {
+        delta::retired_runs(seen_runs, manifest, now_ms, delta::RUN_GRACE_SECS * 1_000)
+    };
+
     // Apply Phase 0 branch pin chunk protection with 0 extra S3 calls (covers both chunks & `.lbp`)!
-    if (!orphan_candidates.is_empty() || !orphan_lbp_keys.is_empty())
+    if (!orphan_candidates.is_empty() || !orphan_lbp_keys.is_empty() || !orphan_runs.is_empty())
         && !skip_live_snap_protection
         && !skip_branch_pin_protection
     {
@@ -4945,6 +5218,7 @@ fn gc_and_rollup_ltx_history_with_config(
         }
         orphan_candidates.retain(|(_, k)| !live_snap_keys.contains(k.as_str()));
         orphan_lbp_keys.retain(|k| !live_snap_keys.contains(k.as_str()));
+        orphan_runs.retain(|k| !live_snap_keys.contains(k.as_str()));
     }
 
     // Respect `retain_duration_secs` for superseded snapshot chunks in O(log N) GETs (grouped by
@@ -5076,7 +5350,10 @@ fn gc_and_rollup_ltx_history_with_config(
         let retained_l0: Vec<(u64, String)> = eligible
             .iter()
             .chain(protected.iter())
-            .filter(|(_, lvl, _)| *lvl == LtxLevel::L0)
+            // A delta run only ever covers page frames, so nothing under one is a chunk commit.
+            .filter(|(t, lvl, _)| {
+                *lvl == LtxLevel::L0 && !(*t > snap_txid && *t <= manifest.compacted_txid())
+            })
             .map(|(t, _, k)| (*t, k.clone()))
             .collect();
 
@@ -5137,6 +5414,7 @@ fn gc_and_rollup_ltx_history_with_config(
             .into_iter()
             .map(|(_, key)| key)
             .chain(orphan_lbp_keys)
+            .chain(orphan_runs)
             .filter(|key| !live_snap_keys.contains(key))
             .collect();
         let _retirement = if !snap_delete_keys.is_empty()
@@ -5225,7 +5503,8 @@ fn fetch_ltx_entries_batch(
         return Ok(out);
     }
 
-    let workers = items.len().min(12);
+    // Delta runs come on top of the frames an open always read, and must not cost it a round trip.
+    let workers = items.len().min(12 + delta::MAX_RUNS);
     let next_idx = AtomicUsize::new(0);
     let slots: Vec<Mutex<Option<Result<FetchedLtxEntry, VfsError>>>> =
         (0..items.len()).map(|_| Mutex::new(None)).collect();
@@ -5307,61 +5586,6 @@ fn fetch_ltx_headers_batch(
 }
 
 type CoalescedPageRun = (Arc<str>, u64, u64, PageLocation, usize, Vec<(u32, u64)>);
-
-/// Group contiguous page locations in `[start_pg..=end_pg]` stored in the same S3 object into
-/// 256 KB coalesced Range GET runs.
-fn coalesce_page_runs_range(
-    index: &PageIndex,
-    start_pg: u32,
-    end_pg: u32,
-    skip_pages: &HashSet<u32>,
-    page_size: usize,
-    max_run_pages: usize,
-) -> Vec<CoalescedPageRun> {
-    let mut runs = Vec::new();
-    let mut pg = start_pg.max(1);
-    while pg <= end_pg {
-        if skip_pages.contains(&pg) {
-            pg += 1;
-            continue;
-        }
-        let Some(first) = index.get(pg) else {
-            pg += 1;
-            continue;
-        };
-        let slot_len = if first.encrypted {
-            page_size + AES_GCM_OVERHEAD
-        } else {
-            page_size
-        };
-        let slot_u64 = slot_len as u64;
-        let key = Arc::clone(&first.key);
-        let start = first.start;
-        let mut end = first.end;
-        let mut entries = vec![(pg, first.start)];
-        pg += 1;
-        while pg <= end_pg && entries.len() < max_run_pages {
-            if skip_pages.contains(&pg) {
-                break;
-            }
-            let Some(next) = index.get(pg) else {
-                break;
-            };
-            if next.key != key
-                || next.encrypted != first.encrypted
-                || next.start != end + 1
-                || next.end.saturating_sub(next.start) + 1 != slot_u64
-            {
-                break;
-            }
-            end = next.end;
-            entries.push((pg, next.start));
-            pg += 1;
-        }
-        runs.push((key, start, end, first, slot_len, entries));
-    }
-    runs
-}
 
 /// Coalesce a sorted list of selected page numbers (such as manifest `hot_page_ranges`) into
 /// gap-tolerant HTTP Range GET runs within the same S3 object (up to `max_span_pages` = 4 MiB
@@ -5484,6 +5708,7 @@ fn build_chunked_manifest_and_upload(
                 wrapped_dek: None,
                 fork_parent_prefix: None,
                 fork_txid: None,
+                delta_runs: Vec::new(),
             },
             BTreeSet::new(),
         ));
@@ -5946,6 +6171,7 @@ fn build_chunked_manifest_and_upload(
             wrapped_dek: None,
             fork_parent_prefix: None,
             fork_txid: None,
+            delta_runs: Vec::new(),
         },
         structural_set,
     ))
@@ -5966,6 +6192,7 @@ struct CompactionJob {
     page_size: usize,
     commit_pages: u32,
     txid: u64,
+    delta: DeltaLimits,
     retain_txids: u64,
     retain_duration_secs: u64,
     chunk_pages: u32,
@@ -6013,37 +6240,20 @@ fn ensure_global_compaction_workers_started() {
                                 q.cvar.wait(&mut guard);
                             }
                         };
-                        let _g = AtomicClearGuard(job.flag);
+                        let _g = AtomicClearGuard(Arc::clone(&job.flag));
                         // Skip compaction cleanly if the DB has already been closed/dropped.
                         if job.db_weak.strong_count() == 0 {
                             continue;
                         }
-                        match compact_and_gc_detached(
-                            job.s3,
-                            &job.s3_bucket,
-                            &job.prefix_slash,
-                            job.page_size,
-                            job.commit_pages,
-                            job.txid,
-                            job.retain_txids,
-                            job.retain_duration_secs,
-                            job.chunk_pages,
-                            job.encryption_key.as_ref(),
-                            &job.index_snap,
-                            &job.object_tags_snap,
-                            job.disk_cache.as_ref(),
-                            Some(&job.db_weak),
-                            job.hotlist_enabled,
-                            &job.prev_hot_ranges,
-                            &job.prev_structural_pages,
-                            &job.live_hot_pages,
-                        ) {
+                        match auto_compact_detached(&job) {
                             Ok(rep) => info!(
                                 prefix = %job.prefix,
                                 snapshot_txid = rep.manifest.snapshot_txid,
+                                compacted_txid = rep.manifest.compacted_txid(),
                                 chunks = rep.manifest.chunks.len(),
+                                delta_runs = rep.manifest.delta_runs.len(),
                                 deleted_ltx = rep.deleted_ltx_files,
-                                "async background chunked compaction & LTX GC succeeded"
+                                "async background compaction & LTX GC succeeded"
                             ),
                             Err(e) => warn!(
                                 prefix = %job.prefix,
@@ -6382,8 +6592,15 @@ fn run_bg_warmup_job(job: BgWarmupJob) {
                     }
                 }
             }
-            let bulk_runs =
-                coalesce_page_runs_range(&index, 1, commit_pages, &skip_pages, page_size, 1024);
+            // Gap-tolerant too: a changed page, which lives in a delta run or a frame, must not split
+            // the read of the chunk around it. One 16 MB window at a time.
+            let bulk_runs: Vec<CoalescedPageRun> = (1..=commit_pages)
+                .step_by(4_096)
+                .flat_map(|from| {
+                    let window: Vec<u32> = (from..=commit_pages).take(4_096).collect();
+                    coalesce_selected_page_runs(&index, &window, &skip_pages, page_size, 1024, 64)
+                })
+                .collect();
             let _ = execute_runs(&bulk_runs, false, false);
         }
     }
@@ -6428,27 +6645,140 @@ fn enqueue_bg_warmup(job: BgWarmupJob) {
     q.cvar.notify_one();
 }
 
-#[allow(clippy::too_many_arguments)]
+/// One automatic compaction. Adds a small delta run while the changed pages are few, and folds them
+/// into the base chunks once [`DeltaLimits`] says so.
+fn auto_compact_detached(job: &CompactionJob) -> Result<CompactGcReport, VfsError> {
+    let mut runs_ok = true;
+    let layered = delta::plan(
+        &job.index_snap,
+        job.page_size,
+        job.commit_pages,
+        job.chunk_pages,
+        &job.delta,
+    );
+    let why = match layered {
+        Err(why) => why,
+        Ok(tail_limit) => {
+            let step = delta::publish(
+                &job.s3,
+                &job.prefix_slash,
+                job.txid,
+                job.encryption_key.as_ref(),
+                &job.delta,
+                tail_limit,
+                VfsMutantHooks::default(),
+            )?;
+            match step {
+                DeltaStep::Fold { why, runs_ok: ok } => {
+                    runs_ok = ok;
+                    why
+                }
+                DeltaStep::Covered(manifest) => {
+                    return Ok(GcRollupStats::default().report(manifest));
+                }
+                DeltaStep::Published { manifest, collect } => {
+                    if let Some(arc) = job.db_weak.upgrade() {
+                        let mut g = arc.lock();
+                        g.last_compacted_txid = g.last_compacted_txid.max(job.txid);
+                        g.compactions += 1;
+                    }
+                    let gc = if collect {
+                        job.collect_garbage(&manifest)?
+                    } else {
+                        GcRollupStats::default()
+                    };
+                    return Ok(gc.report(manifest));
+                }
+            }
+        }
+    };
+    debug!(prefix = %job.prefix, txid = job.txid, why, "folding the tail into base chunks");
+    let tail = job.txid.saturating_sub(job.index_snap.base_snapshot_txid());
+    // The pages of a long tail sit in a few runs, not in thousands of frames.
+    let loaded = if tail > delta::MAX_REPLAY_FRAMES as u64 || !runs_ok {
+        load_index_at(
+            &job.s3,
+            &job.prefix_slash,
+            job.txid,
+            job.commit_pages,
+            job.chunk_pages,
+            job.encryption_key.as_ref(),
+            None,
+            runs_ok,
+        )?
+    } else {
+        None
+    };
+    let (index, tags) = match loaded {
+        Some(ref snap) => (&snap.page_index, &snap.object_tags),
+        None => (&job.index_snap, &job.object_tags_snap),
+    };
+    // Folding a long tail replaces everything readers opened with in the last hours, all at once.
+    // Collect what the live manifest already made obsolete now, and leave what this fold replaces
+    // to the next pass, so those readers get time to finish.
+    let collect_first = tail > job.retain_txids.max(1);
+    if collect_first
+        && let Some(live) =
+            read_live_manifest(job.s3.as_ref(), &format!("{}manifest.json", job.prefix_slash))?
+        && let Err(e) = job.collect_garbage(&live)
+    {
+        warn!(prefix = %job.prefix, error = %e, "LTX GC before a fold failed (non-fatal)");
+    }
+    compact_and_gc_detached(job, index, tags, !collect_first)
+}
+
+impl CompactionJob {
+    /// Delete and roll up what `manifest`, the live one, has made obsolete.
+    fn collect_garbage(&self, manifest: &SnapshotManifest) -> Result<GcRollupStats, VfsError> {
+        let gc = gc_and_rollup_ltx_history(
+            &self.s3,
+            &format!("{}ltx/", self.prefix_slash),
+            &format!("{}snapshots/", self.prefix_slash),
+            manifest,
+            manifest.gc_cutoff(self.retain_txids),
+            self.retain_duration_secs,
+            self.encryption_key.as_ref(),
+            false,
+            false,
+        )?;
+        let total = gc.deleted_ltx_files + gc.deleted_snapshot_files + gc.rolled_up_ltx_files;
+        if total > 0
+            && let Some(arc) = self.db_weak.upgrade()
+        {
+            arc.lock().gc_deleted_files += total;
+        }
+        Ok(gc)
+    }
+}
+
+/// Fold every changed page into rewritten base chunks. `index` is the database as of `job.txid`.
 fn compact_and_gc_detached(
-    s3: Arc<dyn BlockingObjectStore>,
-    s3_bucket: &str,
-    prefix_slash: &str,
-    page_size: usize,
-    commit_pages: u32,
-    txid: u64,
-    retain_txids: u64,
-    retain_duration_secs: u64,
-    chunk_pages: u32,
-    encryption_key: Option<&EncryptionKey>,
+    job: &CompactionJob,
     index: &PageIndex,
     object_tags: &HashMap<Arc<str>, u64>,
-    disk_cache: Option<&Arc<Mutex<DiskPageCache>>>,
-    db_weak: Option<&Weak<Mutex<DbInner>>>,
-    hotlist_enabled: bool,
-    prev_hot_ranges: &[[u32; 2]],
-    prev_structural_pages: &BTreeSet<u32>,
-    live_hot_pages: &[u32],
+    collect: bool,
 ) -> Result<CompactGcReport, VfsError> {
+    let CompactionJob {
+        s3,
+        s3_bucket,
+        prefix_slash,
+        page_size,
+        commit_pages,
+        txid,
+        chunk_pages,
+        encryption_key,
+        disk_cache,
+        db_weak,
+        hotlist_enabled,
+        prev_hot_ranges,
+        prev_structural_pages,
+        live_hot_pages,
+        ..
+    } = job;
+    let (page_size, commit_pages, txid) = (*page_size, *commit_pages, *txid);
+    let (chunk_pages, hotlist_enabled) = (*chunk_pages, *hotlist_enabled);
+    let encryption_key = encryption_key.as_ref();
+    let disk_cache = disk_cache.as_ref();
     let (mut manifest, discovered_structural) = build_chunked_manifest_and_upload(
         s3.as_ref(),
         s3_bucket,
@@ -6467,9 +6797,7 @@ fn compact_and_gc_detached(
         prev_structural_pages,
         live_hot_pages,
     )?;
-    if let Some(weak) = db_weak
-        && let Some(arc) = weak.upgrade()
-    {
+    if let Some(arc) = db_weak.upgrade() {
         let g = arc.lock();
         manifest.expires_at_ms = g.manifest_expires_at_ms;
         manifest.wrapped_dek = g.manifest_wrapped_dek.clone();
@@ -6562,15 +6890,11 @@ fn compact_and_gc_detached(
         return Err(VfsError::Fenced);
     }
 
-    let snap_txid = applied_manifest.snapshot_txid;
-    let cutoff = snap_txid.saturating_sub(retain_txids.max(1));
-
     // BEFORE deleting any superseded LTX files, re-point live PageIndex base chunks so in-flight
     // readers in this process never hit a 404 on a deleted LTX frame!
     // Never regress newer base chunks (e.g. from a newer CHUNK_COMMIT or compaction) and always
     // trim to `g.commit_pages` so VACUUM-truncated pages are never resurrected!
-    if let Some(weak) = db_weak
-        && let Some(arc) = weak.upgrade()
+    if let Some(arc) = db_weak.upgrade()
         && !applied_manifest.chunks.is_empty()
         && applied_manifest.snapshot_txid == txid
     {
@@ -6593,29 +6917,12 @@ fn compact_and_gc_detached(
         }
     }
 
-    let gc = gc_and_rollup_ltx_history(
-        &s3,
-        &format!("{prefix_slash}ltx/"),
-        &format!("{prefix_slash}snapshots/"),
-        &applied_manifest,
-        cutoff,
-        retain_duration_secs,
-        encryption_key,
-        false,
-        false,
-    )?;
-    let total_reduced = gc.deleted_ltx_files + gc.deleted_snapshot_files + gc.rolled_up_ltx_files;
-    if total_reduced > 0
-        && let Some(weak) = db_weak
-            && let Some(arc) = weak.upgrade() {
-                arc.lock().gc_deleted_files += total_reduced;
-            }
-    Ok(CompactGcReport {
-        manifest: applied_manifest,
-        deleted_ltx_files: gc.deleted_ltx_files,
-        deleted_snapshot_files: gc.deleted_snapshot_files,
-        rolled_up_ltx_files: gc.rolled_up_ltx_files,
-    })
+    let gc = if collect {
+        job.collect_garbage(&applied_manifest)?
+    } else {
+        GcRollupStats::default()
+    };
+    Ok(gc.report(applied_manifest))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -7277,6 +7584,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
             wrapped_dek: None,
             fork_parent_prefix: None,
             fork_txid: None,
+            delta_runs: Vec::new(),
         };
         let manifest_json = serde_json::to_vec(&manifest).unwrap();
         let ltx_bytes = encode_chunk_commit_ltx(
@@ -7497,7 +7805,9 @@ pub fn pull_sqlite_file_with_store_opts(
         let s3 = Arc::clone(&g.s3);
         let enc_key = g.encryption_key.clone();
         let allow_plaintext_read = g.allow_plaintext_read;
-        let (spans, missing_pages) = plan_parallel_pull_spans(&g.page_index, 1..=cp);
+        let (mut spans, missing_pages) = plan_parallel_pull_spans(&g.page_index, 1..=cp);
+        // Frames and delta runs are replaced sooner than base chunks: read them first.
+        spans.sort_by_key(|sp| sp.pages[0].1.is_snapshot);
         (
             tx,
             ps,
@@ -8577,6 +8887,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                 wrapped_dek: Some(wd.clone()),
                 fork_parent_prefix: g.manifest_fork_parent_prefix.clone(),
                 fork_txid: g.manifest_fork_txid,
+                delta_runs: Vec::new(),
             };
             Some(serde_json::to_vec(&seed).unwrap())
         } else {
@@ -9222,7 +9533,7 @@ fn spawn_background_catch_up(inner: Arc<Mutex<DbInner>>) {
 
 /// Build a complete `PreloadedRemoteSnapshot` entirely OFF-LOCK (never holding `DbInner`'s mutex!)
 /// so background gap reloads (after peer compaction + GC) NEVER stall warm readers and NEVER tear
-/// an active reader's B-tree scan!
+/// an active reader's B-tree scan! `first_try` is as in [`DbInner::load_index`].
 #[allow(clippy::too_many_arguments)]
 fn fetch_full_index_off_lock(
     s3: &Arc<dyn BlockingObjectStore>,
@@ -9233,6 +9544,8 @@ fn fetch_full_index_off_lock(
     snapshot_chunk_pages: u32,
     encryption_key: Option<&EncryptionKey>,
     allow_plaintext_read: bool,
+    older_base: Option<&SnapshotManifest>,
+    first_try: bool,
 ) -> Result<PreloadedRemoteSnapshot, VfsError> {
     let require_encrypted = encryption_key.is_some() && !allow_plaintext_read;
     let (manifest_res, list_res) = if s3.supports_parallel_io() {
@@ -9242,7 +9555,7 @@ fn fetch_full_index_off_lock(
         let lp = ltx_prefix.to_string();
         std::thread::scope(|s| {
             let h_manifest = s.spawn(move || s3_a.get_object(&mk));
-            let h_list = s.spawn(move || s3_b.list_prefix(&lp));
+            let h_list = s.spawn(move || s3_b.list_prefix_first_page(&lp));
             (
                 h_manifest.join().expect("bg reload manifest thread panicked"),
                 h_list.join().expect("bg reload list thread panicked"),
@@ -9251,8 +9564,8 @@ fn fetch_full_index_off_lock(
     } else {
         let m = s3.get_object(manifest_key);
         let l = match &m {
-            Err(S3Error::NotFound(_)) | Ok(_) => s3.list_prefix(ltx_prefix),
-            Err(_) => Ok(Vec::new()),
+            Err(S3Error::NotFound(_)) | Ok(_) => s3.list_prefix_first_page(ltx_prefix),
+            Err(_) => Ok((Vec::new(), false)),
         };
         (m, l)
     };
@@ -9268,8 +9581,24 @@ fn fetch_full_index_off_lock(
         Err(S3Error::NotFound(_)) => None,
         Err(e) => return Err(VfsError::S3(e)),
     };
+    let usable_manifest = usable_manifest.or_else(|| {
+        older_base
+            .filter(|m| pin_txid.is_some_and(|pin| m.snapshot_txid <= pin))
+            .cloned()
+    });
 
-    let mut objects = list_res?;
+    let runs: Vec<DeltaRun> = match usable_manifest {
+        Some(ref m) if first_try => m.usable_delta_runs(pin_txid).to_vec(),
+        _ => Vec::new(),
+    };
+    let base_txid = usable_manifest.as_ref().map(|m| m.snapshot_txid).unwrap_or(0);
+    let covered_txid = runs.last().map_or(base_txid, |r| r.max_txid);
+    let (mut objects, truncated) = list_res?;
+    if truncated {
+        let covered = format!("{ltx_prefix}{covered_txid:016x}.ltx");
+        let resume = objects.last().map_or(covered.clone(), |o| o.key.clone().max(covered));
+        objects.extend(s3.list_prefix_after(ltx_prefix, Some(&resume))?);
+    }
     objects.sort_by(|a, b| a.key.cmp(&b.key));
 
     let mut page_size = DEFAULT_PAGE_SIZE;
@@ -9281,7 +9610,6 @@ fn fetch_full_index_off_lock(
     let mut inline_bodies: HashMap<String, bytes::Bytes> = HashMap::new();
     let mut inline_candidate_pgnos: Vec<u32> = Vec::new();
 
-    let base_txid = usable_manifest.as_ref().map(|m| m.snapshot_txid).unwrap_or(0);
     let mut items_to_fetch: Vec<(String, Option<u64>)> = Vec::new();
     let mut has_legacy_snapshot = false;
     let mut has_inline_chunk = false;
@@ -9338,11 +9666,17 @@ fn fetch_full_index_off_lock(
         }
     }
 
+    let first_run = items_to_fetch.len();
+    let slot_bytes = usable_manifest.as_ref().map_or(0, |m| {
+        u64::from(m.page_size) + if require_encrypted { AES_GCM_OVERHEAD as u64 } else { 0 }
+    });
+    items_to_fetch
+        .extend(runs.iter().map(|r| (r.key.clone(), Some(delta::open_bytes(r, slot_bytes)))));
     for obj in objects {
         let Some(txid) = parse_txid_from_key(&obj.key) else {
             continue;
         };
-        if txid <= base_txid {
+        if txid <= covered_txid {
             continue;
         }
         if let Some(pin) = pin_txid
@@ -9374,6 +9708,17 @@ fn fetch_full_index_off_lock(
                     inline_bodies.insert(key.clone(), body);
                 }
                 continue;
+            }
+            if let Some(run) = idx.checked_sub(first_run).and_then(|i| runs.get(i)) {
+                delta::check_run(run, &hdr)?;
+                last_compacted_txid = last_compacted_txid.max(run.max_txid);
+            }
+            if first_try
+                && hdr.min_txid > current_txid.max(base_txid).saturating_add(1)
+                && !hdr.is_chunk_commit()
+                && !hdr.is_snapshot()
+            {
+                return Err(VfsError::S3(S3Error::NotFound(format!("frames before {key}"))));
             }
             if hdr.is_chunk_commit() {
                 let body = match inline_body {
@@ -9483,6 +9828,58 @@ fn fetch_full_index_off_lock(
     })
 }
 
+/// The page index of the database as of `txid`, from the bucket alone. `None` when the bucket no
+/// longer describes `txid`.
+#[allow(clippy::too_many_arguments)]
+fn load_index_at(
+    s3: &Arc<dyn BlockingObjectStore>,
+    prefix_slash: &str,
+    txid: u64,
+    commit_pages: u32,
+    chunk_pages: u32,
+    encryption_key: Option<&EncryptionKey>,
+    older_base: Option<&SnapshotManifest>,
+    use_runs: bool,
+) -> Result<Option<PreloadedRemoteSnapshot>, VfsError> {
+    let load = |first_try| {
+        fetch_full_index_off_lock(
+            s3,
+            prefix_slash,
+            &format!("{prefix_slash}manifest.json"),
+            &format!("{prefix_slash}ltx/"),
+            Some(txid),
+            chunk_pages,
+            encryption_key,
+            false,
+            older_base,
+            first_try,
+        )
+    };
+    let snap = match load(use_runs) {
+        Err(VfsError::S3(S3Error::NotFound(_)) | VfsError::Ltx(_)) if use_runs => load(false)?,
+        res => res?,
+    };
+    Ok(Some(snap).filter(|s| {
+        s.current_txid == txid && s.commit_pages == commit_pages && !s.page_index.chunks().is_empty()
+    }))
+}
+
+/// Whether a handle `frames` behind should reload from the manifest: with a long tail kept, nothing
+/// between is missing, but its delta runs answer in a few reads what the frames answer in many.
+fn reload_beats_replay(
+    s3: &dyn BlockingObjectStore,
+    manifest_key: &str,
+    current_txid: u64,
+    frames: usize,
+) -> bool {
+    frames > delta::MAX_REPLAY_FRAMES
+        && s3
+            .get_object(manifest_key)
+            .ok()
+            .and_then(|o| serde_json::from_slice::<SnapshotManifest>(&o.body).ok())
+            .is_some_and(|m| m.compacted_txid() > current_txid)
+}
+
 fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
             let _guard = AtomicClearGuard(flag);
             let (
@@ -9549,21 +9946,29 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                     expected_next = txid + 1;
                     keys.push(obj.key);
                 }
+                has_gap = has_gap
+                    || pin_txid.is_none()
+                        && reload_beats_replay(s3.as_ref(), &manifest_key, base_txid, keys.len());
             }
             if has_gap {
                 // Fetch the full compacted snapshot + tail LTX OFF-LOCK, then apply immediately
                 // ONLY if no SQLite connection currently holds `SHARED`; otherwise defer until
                 // `shared_readers` drops to 0 so active B-tree scans NEVER see torn pages!
-                let Ok(snap) = fetch_full_index_off_lock(
-                    &s3,
-                    &prefix_slash,
-                    &manifest_key,
-                    &ltx_prefix,
-                    pin_txid,
-                    snapshot_chunk_pages,
-                    encryption_key.as_ref(),
-                    allow_plaintext_read,
-                ) else {
+                let load = |first_try| {
+                    fetch_full_index_off_lock(
+                        &s3,
+                        &prefix_slash,
+                        &manifest_key,
+                        &ltx_prefix,
+                        pin_txid,
+                        snapshot_chunk_pages,
+                        encryption_key.as_ref(),
+                        allow_plaintext_read,
+                        None,
+                        first_try,
+                    )
+                };
+                let Ok(snap) = load(true).or_else(|_| load(false)) else {
                     return;
                 };
                 let mut g = inner.lock();
@@ -11559,6 +11964,7 @@ impl DbInner {
             flush_interval_ms: opts.flush_interval_ms,
             flush_max_pages: opts.flush_max_pages,
             compact_every_txids: opts.compact_every_txids,
+            delta: opts.delta,
             retain_txids: opts.retain_txids,
             retain_duration_secs: opts.retain_duration_secs,
             snapshot_chunk_pages: opts.snapshot_chunk_pages.max(1),
@@ -11582,6 +11988,7 @@ impl DbInner {
             async_compact: opts.async_compact,
             readahead_pages: opts.readahead_pages.max(1),
             ra_streams: std::array::from_fn(|_| RaStream::default()),
+            run_streams: std::array::from_fn(|_| RaStream::default()),
             ra_seq: 0,
             compacting_in_flight: Arc::new(AtomicBool::new(false)),
             flush_gate: Arc::new(FlushGate::new()),
@@ -12052,6 +12459,7 @@ impl S3SqliteDb {
                 wrapped_dek: None,
                 fork_parent_prefix: g.manifest_fork_parent_prefix.clone(),
                 fork_txid: g.manifest_fork_txid,
+                delta_runs: Vec::new(),
             });
         }
         let total_chunks = cp.div_ceil(chunk_pages);
@@ -12133,6 +12541,7 @@ impl S3SqliteDb {
             wrapped_dek: None,
             fork_parent_prefix: g.manifest_fork_parent_prefix.clone(),
             fork_txid: g.manifest_fork_txid,
+            delta_runs: Vec::new(),
         })
     }
 
@@ -12223,6 +12632,7 @@ impl S3SqliteDb {
     pub fn verify_ltx_chain(&self) -> Result<u64, VfsError> {
         let g = self.state.inner.lock();
         let mut snap_txid = 0u64;
+        let mut runs: Vec<DeltaRun> = Vec::new();
         match g.s3.get_object(&g.manifest_key()) {
             Ok(obj) => {
                 let manifest: SnapshotManifest = serde_json::from_slice(&obj.body).map_err(|e| {
@@ -12251,6 +12661,12 @@ impl S3SqliteDb {
                     }
                 }
                 snap_txid = manifest.snapshot_txid;
+                runs = manifest.usable_delta_runs(None).to_vec();
+                if runs.len() != manifest.delta_runs.len() {
+                    return Err(VfsError::S3(S3Error::Config(
+                        "manifest delta runs don't extend the snapshot without a gap".into(),
+                    )));
+                }
             }
             Err(S3Error::NotFound(_)) => {}
             Err(e) => return Err(VfsError::S3(e)),
@@ -12277,7 +12693,13 @@ impl S3SqliteDb {
                 continue;
             }
             let exp = expected_txid.unwrap_or(snap_txid + 1);
-            if txid != exp {
+            // A branch starts with its parent's tail as merged frames, before any commit of its own.
+            let merged_from_parent = ltx_level_from_key(&obj.key) != LtxLevel::L0
+                && to_verify
+                    .iter()
+                    .all(|(t, k)| *t <= snap_txid || ltx_level_from_key(k) != LtxLevel::L0)
+                && fetch_ltx_header_and_index_store(g.s3.as_ref(), &obj.key)?.0.min_txid == exp;
+            if txid != exp && !merged_from_parent {
                 return Err(VfsError::S3(S3Error::Config(format!(
                     "gap in LTX chain: expected txid {exp}, found {txid}"
                 ))));
@@ -12298,7 +12720,8 @@ impl S3SqliteDb {
         let verify_one = |s3: &dyn BlockingObjectStore, txid: u64, key: &str| -> Result<(), VfsError> {
             let raw = s3.get_object(key)?;
             let (hdr, _pgnos) = verify_full_ltx(&raw.body)?;
-            let is_rolled_up = txid <= snap_txid && ltx_level_from_key(key) != LtxLevel::L0;
+            // The chain check above allows merged frames only where they belong.
+            let is_rolled_up = ltx_level_from_key(key) != LtxLevel::L0;
             let valid_txid = if is_rolled_up {
                 hdr.max_txid == txid && hdr.min_txid >= 1 && hdr.min_txid <= txid
             } else {
@@ -12350,6 +12773,7 @@ impl S3SqliteDb {
                 return Err(e);
             }
         }
+        delta::verify_runs(&g.s3, &runs, &to_verify, g.encryption_key.as_ref())?;
         Ok(max_verified)
     }
 
@@ -12478,76 +12902,21 @@ impl S3SqliteDb {
             if has_gc_mutant || g.current_txid == 0 || g.commit_pages == 0 {
                 None
             } else {
-                Some((
-                    Arc::clone(&g.s3),
-                    g.s3_bucket.clone(),
-                    g.prefix_slash(),
-                    g.page_size,
-                    g.commit_pages,
-                    g.current_txid,
-                    g.retain_txids,
-                    g.retain_duration_secs,
-                    g.snapshot_chunk_pages,
-                    g.encryption_key.clone(),
-                    g.page_index.clone(),
-                    g.object_tags.clone(),
-                    g.disk_cache.clone(),
-                    Arc::downgrade(&self.state.inner),
-                    g.hotlist_enabled,
-                    g.manifest_hot_ranges.clone(),
-                    g.structural_pages.clone(),
-                    if g.hotlist_enabled {
-                        g.cache.hottest_pages(DEFAULT_HOTLIST_MAX_PAGES)
-                    } else {
-                        Vec::new()
-                    },
-                ))
+                Some(g.compaction_job())
             }
         };
-        if let Some((
-            s3,
-            s3_bucket,
-            prefix_slash,
-            page_size,
-            commit_pages,
-            txid,
-            retain_txids,
-            retain_duration_secs,
-            chunk_pages,
-            encryption_key,
-            index_snap,
-            object_tags_snap,
-            disk_cache,
-            db_weak,
-            hotlist_enabled,
-            prev_hot_ranges,
-            prev_structural_pages,
-            live_hot_pages,
-        )) = snap
-        {
-            compact_and_gc_detached(
-                s3,
-                &s3_bucket,
-                &prefix_slash,
-                page_size,
-                commit_pages,
-                txid,
-                retain_txids,
-                retain_duration_secs,
-                chunk_pages,
-                encryption_key.as_ref(),
-                &index_snap,
-                &object_tags_snap,
-                disk_cache.as_ref(),
-                Some(&db_weak),
-                hotlist_enabled,
-                &prev_hot_ranges,
-                &prev_structural_pages,
-                &live_hot_pages,
-            )
+        if let Some(job) = snap {
+            compact_and_gc_detached(&job, &job.index_snap, &job.object_tags_snap, true)
         } else {
             self.state.inner.lock().compact_and_gc()
         }
+    }
+
+    /// One automatic compaction step on this thread: a small delta run, or a fold (see
+    /// [`DeltaLimits`]).
+    pub(crate) fn compact_auto(&self) -> Result<CompactGcReport, VfsError> {
+        let job = self.state.inner.lock().compaction_job();
+        auto_compact_detached(&job)
     }
 
     /// Enable or disable persisting `hot_page_ranges` metadata into `manifest.json` (default `true`,
@@ -14424,6 +14793,7 @@ fn open_dynamic_uri_state(
         flush_interval_ms,
         flush_max_pages,
         compact_every_txids,
+        delta: DeltaLimits::default(),
         retain_txids,
         retain_duration_secs,
         snapshot_chunk_pages,
@@ -14451,6 +14821,7 @@ fn open_dynamic_uri_state(
         async_compact: params.get("async_compact").map(|v| v != "0").unwrap_or(true),
         readahead_pages,
         ra_streams: std::array::from_fn(|_| RaStream::default()),
+        run_streams: std::array::from_fn(|_| RaStream::default()),
         ra_seq: 0,
         compacting_in_flight: Arc::new(AtomicBool::new(false)),
         flush_gate: Arc::new(FlushGate::new()),
@@ -15508,7 +15879,7 @@ mod tests {
         // Simulate `laravel-tenanted` `check_exists` calling `s3_prefix_exists_and_prefetch`
         // right before opening the tenant DB (non-empty bucket isolates prefetch entries).
         assert!(s3_prefix_exists_and_prefetch(store.as_ref(), "test-bucket", "inline-warm").unwrap());
-        let (manifest_obj, prefetched_ltx) =
+        let (manifest_obj, (prefetched_ltx, _)) =
             take_prefetched_list("test-bucket", "inline-warm/").expect("prefetched list must be stashed");
         assert!(manifest_obj.is_none());
         assert_eq!(prefetched_ltx.len(), 3);
@@ -15707,7 +16078,7 @@ mod tests {
             s3_prefix_exists_and_prefetch(store.as_ref(), "test-bucket", "compacted-inline")
                 .unwrap()
         );
-        let (prefetched_manifest, prefetched_ltx) =
+        let (prefetched_manifest, (prefetched_ltx, _)) =
             take_prefetched_list("test-bucket", "compacted-inline/")
                 .expect("compacted prefetch must be stashed");
         assert!(
@@ -16809,6 +17180,7 @@ mod tests {
             wrapped_dek: None,
             fork_parent_prefix: None,
             fork_txid: None,
+            delta_runs: Vec::new(),
         };
         let gc_res = gc_and_rollup_ltx_history_with_config(
             &store4,
@@ -18074,6 +18446,7 @@ mod tests {
             wrapped_dek: None,
             fork_parent_prefix: None,
             fork_txid: None,
+            delta_runs: Vec::new(),
         };
         assert!(validate_snapshot_manifest(&base, "app/", false).is_ok());
 
@@ -18397,6 +18770,7 @@ mod tests {
             wrapped_dek: None,
             fork_parent_prefix: None,
             fork_txid: None,
+            delta_runs: Vec::new(),
         };
         validate_snapshot_manifest(&manifest, "big/", false).unwrap();
     }
@@ -19136,6 +19510,7 @@ mod tests {
             wrapped_dek: None,
             fork_parent_prefix: None,
             fork_txid: None,
+            delta_runs: Vec::new(),
         };
         store
             .put_object("ten-gb/manifest.json", serde_json::to_vec(&manifest).unwrap())
