@@ -30,7 +30,7 @@ pub(crate) fn finish_listing(
     Ok(objects)
 }
 
-/// Fail unless `frames` follow on from `base_txid` with no txid missing.
+/// Fail unless `frames`, sorted by their last txid, cover every txid after `base_txid`.
 ///
 /// The manifest and the listing are read at different moments. When a compaction lands in between, the
 /// manifest is the old one and the frames right after it may be deleted already. A compaction publishes
@@ -38,23 +38,34 @@ pub(crate) fn finish_listing(
 pub(crate) fn check_no_gap<'a>(
     ltx_prefix: &str,
     base_txid: u64,
-    frames: impl IntoIterator<Item = &'a LtxHeader>,
+    frames: impl DoubleEndedIterator<Item = &'a LtxHeader>,
 ) -> Result<(), VfsError> {
-    let (mut txid, mut missing) = (base_txid, None);
-    for hdr in frames {
+    let missing = |after: u64, before: u64| {
+        VfsError::S3(S3Error::NotFound(format!(
+            "{ltx_prefix} has no frames for txid {}..={}",
+            after + 1,
+            before - 1
+        )))
+    };
+    // From the newest back: an interrupted rollup leaves some of the frames it merged, with holes
+    // between them, and the merged frame that covers them all comes later.
+    let mut covered_from = None;
+    for hdr in frames.rev() {
+        let reached = hdr.max_txid.max(base_txid);
+        if let Some(from) = covered_from
+            && reached.saturating_add(1) < from
+        {
+            return Err(missing(reached, from));
+        }
         if hdr.is_snapshot() || hdr.is_chunk_commit() {
             // Carries the whole database: nothing before it matters.
-            missing = None;
-        } else if missing.is_none() && hdr.min_txid > txid.saturating_add(1) {
-            missing = Some((txid + 1, hdr.min_txid - 1));
+            return Ok(());
         }
-        txid = txid.max(hdr.max_txid);
+        covered_from = Some(covered_from.map_or(hdr.min_txid, |from: u64| from.min(hdr.min_txid)));
     }
-    match missing {
-        None => Ok(()),
-        Some((from, to)) => Err(VfsError::S3(S3Error::NotFound(format!(
-            "{ltx_prefix} has no frames for txid {from}..={to}"
-        )))),
+    match covered_from {
+        Some(from) if base_txid.saturating_add(1) < from => Err(missing(base_txid, from)),
+        _ => Ok(()),
     }
 }
 
@@ -357,7 +368,7 @@ mod tests {
             page_count: 1,
             payload_crc64: 0,
         };
-        let ok = |base, frames: &[LtxHeader]| check_no_gap("p/ltx/", base, frames).is_ok();
+        let ok = |base, frames: &[LtxHeader]| check_no_gap("p/ltx/", base, frames.iter()).is_ok();
         let inc = crate::ltx::LTX_FLAG_INCREMENTAL;
         let snap = crate::ltx::LTX_FLAG_SNAPSHOT;
         assert!(ok(0, &[]) && ok(7, &[]));
@@ -368,6 +379,12 @@ mod tests {
         assert!(ok(5, &[frame(3, 9, inc), frame(10, 10, inc)]));
         assert!(ok(5, &[frame(6, 9, inc), frame(9, 9, inc), frame(10, 10, inc)]));
         assert!(!ok(5, &[frame(7, 9, inc)]));
+        // An interrupted rollup: holes between the frames it left, all covered by the merged one.
+        assert!(ok(5, &[frame(8, 8, inc), frame(11, 11, inc), frame(6, 12, inc), frame(13, 13, inc)]));
+        assert!(!ok(5, &[frame(8, 8, inc), frame(11, 11, inc), frame(7, 12, inc)]));
+        assert!(!ok(5, &[frame(8, 8, inc), frame(11, 11, inc)]));
+        // A frame at or below the base is no hole.
+        assert!(ok(5, &[frame(3, 4, inc), frame(6, 6, inc)]));
         // A whole database needs nothing before it.
         assert!(ok(5, &[frame(20, 20, snap), frame(21, 21, inc)]));
         assert!(ok(5, &[frame(9, 9, inc), frame(20, 20, snap), frame(21, 21, inc)]));
