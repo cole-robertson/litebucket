@@ -19,7 +19,7 @@
 //! - **Strict split-brain fencing**: maps S3 `412 Precondition Failed` directly to
 //!   [`VfsError::Fenced`] so a duplicate writer halts cleanly instead of retrying blindly.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -2936,6 +2936,22 @@ pub struct ReplicatePoolSnapshot {
     pub total_errors: u64,
 }
 
+/// A server that has lost its disk starts without its tenants. Restoring them takes a person, so say so.
+fn name_tenants_left_in_bucket(store: &dyn BlockingObjectStore, config: &ReplicatePoolConfig, log: &mut dyn Write) {
+    let Some(dir) = config.tenants_dir.as_deref().filter(|d| discover_tenant_dbs(d).is_empty()) else { return };
+    let root = format!("{}/", config.prefix_root.trim_matches('/')).trim_start_matches('/').to_string();
+    let explicit = |tenant: &str| config.dbs.iter().any(|d| d.prefix.trim_matches('/') == format!("{root}{tenant}"));
+    let found = store.list_prefix(&root).unwrap_or_default();
+    let tenants = found.iter().filter_map(|o| o.key.strip_prefix(&root)?.split_once('/'));
+    let names: BTreeSet<&str> = tenants.filter(|(t, file)| file.starts_with("ltx/") && !explicit(t)).map(|(t, _)| t).collect();
+    if !names.is_empty() {
+        let (n, dir) = (names.len(), dir.display());
+        let some = names.into_iter().take(100).collect::<Vec<_>>().join(", ");
+        let _ = writeln!(log, "[litebucket] {n} TENANTS ARE IN THE BUCKET, BUT NOT RESTORED TO {dir}: {some}. Before the app \
+            opens one, run: litebucket pull --prefix {root}<tenant> -o <its file>");
+    }
+}
+
 /// Discover per-tenant SQLite databases under `tenants_dir`.
 /// Supports both flat files (`tenants/<slug>.sqlite3`, e.g. Rails `activerecord-tenanted`)
 /// and nested dirs (`tenants/<slug>/main.sqlite3`, e.g. `laravel-tenanted`).
@@ -3034,6 +3050,10 @@ impl WalReplicatorPool {
                     "duplicate replication prefix '{clean}' in WalReplicatorPool config"
                 ))));
             }
+        }
+        if store.supports_parallel_io() && config.auto_restore {
+            let (store, config) = (Arc::clone(&store), config.clone());
+            std::thread::spawn(move || name_tenants_left_in_bucket(store.as_ref(), &config, &mut std::io::stderr()));
         }
         Ok(Self {
             store,
@@ -4480,6 +4500,29 @@ mod tests {
         assert_eq!(count_rows(&path), 2);
         assert!(!wal_pos_path_for(&path).exists(), "the backup does not have these rows");
         drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_server_without_tenants_names_those_in_the_bucket() {
+        let dir = std::env::temp_dir().join(format!("lb-left-in-bucket-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = MemStore::default();
+        for key in ["app/t/acme/ltx/1.ltx", "app/t/acme/ltx/2.ltx", "app/t/beta/ltx/1.ltx", "app/t/main/ltx/1.ltx", "app/t/x", "app/other/ltx/1.ltx"] {
+            store.put_object(key, vec![1]).unwrap();
+        }
+        let main = ReplicateDbTarget { path: dir.join("main"), prefix: "app/t/main".into(), tenant_key_id: None };
+        let config = ReplicatePoolConfig { dbs: vec![main], tenants_dir: Some(dir.clone()), prefix_root: "/app/t/".into(), ..Default::default() };
+        let said = || {
+            let mut log = Vec::new();
+            name_tenants_left_in_bucket(&store, &config, &mut log);
+            String::from_utf8(log).unwrap()
+        };
+        let line = said();
+        assert!(line.contains(" 2 TENANTS") && line.contains(": acme, beta. ") && line.contains("--prefix app/t/<tenant> -o"), "{line}");
+        // They may have been deleted here on purpose.
+        std::fs::write(dir.join("gamma.sqlite3"), "").unwrap();
+        assert_eq!(said(), "");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
