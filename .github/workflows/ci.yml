@@ -149,6 +149,39 @@ jobs:
       - name: Run Python 3 VFS, multi-process, WAL replicator & ASGI middleware tests
         run: python3 -m unittest discover -s python/litebucket/tests -v
 
+  test-macos:
+    name: macOS Opens a Cloud Database (Ruby, Node.js & Python)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+      - name: Build liblitebucket.dylib & the Node.js addon
+        run: cargo build -p litebucket-ext -p litebucket-node
+      - name: Ruby
+        working-directory: ruby/litebucket
+        env:
+          LITEBUCKET_EXT_PATH: ${{ github.workspace }}/target/debug/liblitebucket.dylib
+        run: |
+          gem install sqlite3 minitest --no-document
+          ruby -Ilib test/test_lost_commits.rb
+      - name: Node.js
+        if: ${{ !cancelled() }}
+        working-directory: node/litebucket
+        run: node --test --test-name-pattern "Cloud VFS" test/litebucket.test.mjs
+      - name: Python
+        if: ${{ !cancelled() }}
+        # Homebrew's: the one from setup-python can't load SQLite extensions on macOS.
+        run: >-
+          "$(brew --prefix)/bin/python3" python/litebucket/tests/test_litebucket.py
+          TestLiteBucketPython.test_cloud_vfs_strict_crud_cow_branch_metrics_doctor_shred
+
   test-laravel-rust:
     name: laravel-litebucket Tests, Clippy & Docs
     runs-on: ubuntu-latest
