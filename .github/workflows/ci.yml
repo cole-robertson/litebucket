@@ -39,6 +39,7 @@ jobs:
           --test merge_history
           --test missing_branch_file
           --test multiprocess_os_chaos
+          --test open_race
           --test replicator_late_put
           --test roadmap_features
           --test shutdown_drain
