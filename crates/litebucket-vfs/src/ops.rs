@@ -593,31 +593,21 @@ pub fn clone_sqlite_prefix_with_store_keys(
                 }
             }
         }
+        let dst_exists = tail_compatible
+            && (!store.list_prefix(&format!("{dst_ps}ltx/"))?.is_empty()
+                || !store.list_prefix(&format!("{dst_ps}snapshots/"))?.is_empty()
+                || store.get_object(&format!("{dst_ps}manifest.json")).is_ok());
+        if dst_exists && !force {
+            return Err(VfsError::S3(S3Error::Config(format!(
+                "destination prefix '{to_prefix}' already exists (pass --force to overwrite)"
+            ))));
+        }
         // Only use server-side CopyObject when source and destination use the same
         // uniform encryption state (same key), no tail frame is a CHUNK_COMMIT, and every
-        // chunk is strictly validated inside `{src_ps}snapshots/`.
-        if tail_compatible {
-            let dst_has_ltx = !store.list_prefix(&format!("{dst_ps}ltx/"))?.is_empty();
-            let dst_has_snaps = !store.list_prefix(&format!("{dst_ps}snapshots/"))?.is_empty();
-            let dst_has_manifest = store.get_object(&format!("{dst_ps}manifest.json")).is_ok();
-            if dst_has_ltx || dst_has_snaps || dst_has_manifest {
-                if !force {
-                    return Err(VfsError::S3(S3Error::Config(format!(
-                        "destination prefix '{to_prefix}' already exists (pass --force to overwrite)"
-                    ))));
-                }
-                ensure_no_active_child_branch_pins(&store, &dst_ps, to_prefix)?;
-                release_branch_pins(&store, &dst_ps)?;
-                // What is replaced may be an unredacted copy, so leaving some of it is an error.
-                for sub in ["ltx/", "snapshots/"] {
-                    for o in store.list_prefix(&format!("{dst_ps}{sub}"))? {
-                        store.delete_object(&o.key)?;
-                    }
-                }
-                store.delete_object(&format!("{dst_ps}manifest.json"))?;
-                fence_write_lock_epoch(&store, &dst_ps);
-            }
-
+        // chunk is strictly validated inside `{src_ps}snapshots/`. A database that is there is
+        // replaced below, as `push --force` does it: it stays until the new one is complete.
+        if tail_compatible && !dst_exists {
+            let wrapped_dek = rewrap_dek(&src_manifest, from_prefix, to_prefix, &src_encryption_key, &dst_encryption_key)?;
             // Copy all immutable snapshot chunks server-side inside S3/R2!
             let mut new_chunks = Vec::with_capacity(src_manifest.chunks.len());
             for c in &src_manifest.chunks {
@@ -639,6 +629,7 @@ pub fn clone_sqlite_prefix_with_store_keys(
                 }
             }
             let mut dst_manifest = src_manifest.clone();
+            dst_manifest.wrapped_dek = wrapped_dek;
             dst_manifest.parent_prefixes.clear();
             // A clone lives on when the branch it was made from expires. It keeps the fork fields:
             // without them it could not be merged into the branch's parent.
@@ -1835,6 +1826,8 @@ fn try_branch(
         }
 
         if can_virtual {
+            // First what can fail without the destination being touched, such as a wrong key.
+            let wrapped_dek = rewrap_dek(&src_manifest, from_prefix, to_prefix, &src_encryption_key, &dst_encryption_key)?;
             // Single S3 LIST instead of 3 serial LIST/GET calls to check if destination prefix exists!
             let dst_existing = store.list_prefix(&dst_ps)?;
             let dst_exists = dst_existing.iter().any(|o| {
@@ -1850,14 +1843,13 @@ fn try_branch(
                 }
                 ensure_no_active_child_branch_pins(store, &dst_ps, to_prefix)?;
                 release_branch_pins(store, &dst_ps)?;
+                // A commit of the old branch that stays would be applied on top of the new one.
+                store.delete_object(&format!("{dst_ps}manifest.json"))?;
                 for sub in ["ltx/", "snapshots/"] {
-                    if let Ok(objs) = store.list_prefix(&format!("{dst_ps}{sub}")) {
-                        for o in objs {
-                            let _ = store.delete_object(&o.key);
-                        }
+                    for o in store.list_prefix(&format!("{dst_ps}{sub}"))? {
+                        store.delete_object(&o.key)?;
                     }
                 }
-                let _ = store.delete_object(&format!("{dst_ps}manifest.json"));
                 fence_write_lock_epoch(store, &dst_ps);
             }
 
@@ -1955,25 +1947,7 @@ fn try_branch(
             dst_manifest.expires_at_ms = expires_at_ms;
             dst_manifest.fork_parent_prefix = Some(fork_parent_clean);
             dst_manifest.fork_txid = Some(head_txid);
-            // Re-wrap envelope DEK with destination branch prefix AAD so the branch shares
-            // immutable parent chunks (same DEK) while preventing cross-prefix AAD replay!
-            if let Some(ref src_wd) = src_manifest.wrapped_dek {
-                let src_kek = src_encryption_key
-                    .as_ref()
-                    .ok_or_else(|| {
-                        VfsError::Ltx(crate::ltx::LtxError::Crypto(
-                            "encryption key required to re-wrap envelope DEK for branch".into(),
-                        ))
-                    })?;
-                let dst_kek = dst_encryption_key.as_ref().unwrap_or(src_kek);
-                let dek = src_kek
-                    .unwrap_dek(src_wd, from_prefix)
-                    .map_err(|e| VfsError::Ltx(crate::ltx::LtxError::Crypto(e)))?;
-                let rewrapped = dst_kek
-                    .wrap_dek(&dek, to_prefix, src_wd.kek_id.clone())
-                    .map_err(|e| VfsError::Ltx(crate::ltx::LtxError::Crypto(e)))?;
-                dst_manifest.wrapped_dek = Some(rewrapped);
-            }
+            dst_manifest.wrapped_dek = wrapped_dek;
             let manifest_bytes = serde_json::to_vec(&dst_manifest).unwrap();
             let uploaded = manifest_bytes.len();
             let dst_manifest_key = format!("{dst_ps}manifest.json");
@@ -2046,6 +2020,23 @@ fn try_branch(
         return Err(e);
     }
     Ok(Some(rep))
+}
+
+/// The data key of `src`, wrapped for `to_prefix`. The prefix is part of what is signed, so the copy in the
+/// source's manifest only opens the source.
+fn rewrap_dek(
+    src: &SnapshotManifest,
+    from_prefix: &str,
+    to_prefix: &str,
+    src_key: &Option<EncryptionKey>,
+    dst_key: &Option<EncryptionKey>,
+) -> Result<Option<crate::crypto::WrappedDek>, VfsError> {
+    let Some(wrapped) = &src.wrapped_dek else { return Ok(None) };
+    let crypto = |e: String| VfsError::Ltx(crate::ltx::LtxError::Crypto(e));
+    let src_kek = src_key.as_ref().ok_or_else(|| crypto("encryption key required to re-wrap envelope DEK".into()))?;
+    let dek = src_kek.unwrap_dek(wrapped, from_prefix).map_err(crypto)?;
+    let dst_kek = dst_key.as_ref().unwrap_or(src_kek);
+    dst_kek.wrap_dek(&dek, to_prefix, wrapped.kek_id.clone()).map(Some).map_err(crypto)
 }
 
 /// Permanently delete every object under `{prefix}/` (snapshots, LTX history, manifest, write lease)
