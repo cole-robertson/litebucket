@@ -124,7 +124,8 @@ CLOUD OBJECT STORAGE & OPTIONAL S3/R2 DURABILITY:
 
   Before shred, gc-branches, or branch, clone and push with --force: stop every app that has that database open,
   and start it again afterwards. A running app can write its old database back over the new one, or show rows of
-  both databases, and integrity_check doesn't find all of that.
+  both databases, and integrity_check doesn't find all of that. If the app runs v0.8.0 or older, stop it before a
+  restore, too: it could write rows into the wrong table afterwards.
 
 ENVIRONMENT (ONLY required for S3/R2 cloud commands — local branching needs ZERO env vars):
   LITEBUCKET_BUCKET          S3/R2 bucket name (also reads AWS_BUCKET, LITESTREAM_REPLICA_BUCKET)
