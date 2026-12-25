@@ -820,6 +820,7 @@ fn local_command_entrypoint() {
             });
             drop(repo.recover_selective(&serde_json::from_value(req).unwrap()).unwrap());
         }
+        "gc" => drop(repo.gc_branches(None, false).unwrap()),
         other => panic!("unknown command {other}"),
     }
 }
@@ -882,26 +883,34 @@ impl CheckpointFixture {
     fn stop_when(&self, command: &str, rev: &str, mut reached: impl FnMut() -> bool) -> (std::process::Child, String) {
         for attempt in 0..50 {
             let id = format!("x{attempt}");
-            let mut child = self.spawn_command(command, &id, rev);
-            while !reached() && child.try_wait().unwrap().is_none() {}
-            if child.try_wait().unwrap().is_none() {
-                // SAFETY: a signal to our own child, which has not been waited for, and a zeroed
-                // `siginfo_t` for the kernel to fill in. `WNOWAIT` leaves an exit for `Child`.
-                let stopped = unsafe {
-                    let mut info: libc::siginfo_t = std::mem::zeroed();
-                    libc::kill(child.id() as libc::pid_t, libc::SIGSTOP);
-                    let options = libc::WSTOPPED | libc::WEXITED | libc::WNOWAIT;
-                    assert_eq!(libc::waitid(libc::P_PID, child.id(), &mut info, options), 0);
-                    info.si_code == libc::CLD_STOPPED
-                };
-                if stopped && reached() {
-                    return (child, id);
-                }
-                resume(&child);
+            if let Some(child) = self.stop_once(command, &id, rev, &mut reached) {
+                return (child, id);
             }
-            assert_succeeded(child, command);
         }
         panic!("never caught `{command}` at the right moment");
+    }
+
+    /// One attempt of [`Self::stop_when`]. `None` if the command was too fast, and is done.
+    fn stop_once(&self, command: &str, id: &str, rev: &str, mut reached: impl FnMut() -> bool) -> Option<std::process::Child> {
+        let mut child = self.spawn_command(command, id, rev);
+        while !reached() && child.try_wait().unwrap().is_none() {}
+        if child.try_wait().unwrap().is_none() {
+            // SAFETY: a signal to our own child, which has not been waited for, and a zeroed
+            // `siginfo_t` for the kernel to fill in. `WNOWAIT` leaves an exit for `Child`.
+            let stopped = unsafe {
+                let mut info: libc::siginfo_t = std::mem::zeroed();
+                libc::kill(child.id() as libc::pid_t, libc::SIGSTOP);
+                let options = libc::WSTOPPED | libc::WEXITED | libc::WNOWAIT;
+                assert_eq!(libc::waitid(libc::P_PID, child.id(), &mut info, options), 0);
+                info.si_code == libc::CLD_STOPPED
+            };
+            if stopped && reached() {
+                return Some(child);
+            }
+            resume(&child);
+        }
+        assert_succeeded(child, command);
+        None
     }
 
     fn hold(&self, command: &str, rev: &str, at: Hold) -> (std::process::Child, String) {
@@ -1082,6 +1091,41 @@ fn collect_during_changeset(at: Hold) {
             assert!(f.repo.apply_changeset(&cs.id, &opts).unwrap().applied, "{command}");
         }
     }
+}
+
+/// Killed between the first and the last file: the catalog must not list a file that is gone.
+#[cfg(unix)]
+#[test]
+fn a_gc_killed_while_it_deletes_leaves_no_revision_without_its_file() {
+    const OLD: usize = 2_000;
+    let (f, _) = CheckpointFixture::with_branch("gc-dies");
+    let old = |i: usize| f.repo.catalog_dir().join(format!("revisions/rev-old-{i}.sqlite3"));
+    let caught = (0..20).find_map(|_| {
+        let mut cat = f.catalog();
+        let tx = cat.transaction().unwrap();
+        for i in 0..OLD {
+            std::fs::write(old(i), "").unwrap();
+            tx.execute(
+                "INSERT INTO revisions (rev_id, branch_name, snapshot_path, label, strategy, bytes_copied, sha256, created_at_ms)
+                 VALUES ('rev-old-' || ?1, 'main', ?2, 'fork:old', 'copy', 0, '', 0)",
+                rusqlite::params![i as i64, old(i).to_str().unwrap()],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        f.stop_once("gc", "", "", || !old(0).exists() && old(OLD - 1).exists())
+    });
+    let mut child = caught.expect("never caught `gc` while it was deleting");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let without_file = || {
+        let all = f.repo.log(None, 2 * OLD).unwrap();
+        all.iter().filter(|r| !std::path::Path::new(&r.snapshot_path).exists()).count()
+    };
+    assert_eq!(without_file(), 0, "revisions in the catalog have lost their file");
+    f.repo.gc_branches(None, false).unwrap();
+    assert_eq!(f.count("SELECT COUNT(*) FROM revisions WHERE label = 'fork:old'"), 0);
+    assert_eq!(without_file(), 0);
 }
 
 /// `prune` removes the row first and the file afterwards. In between, comparing works as if nothing
