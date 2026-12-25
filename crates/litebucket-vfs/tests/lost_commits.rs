@@ -250,11 +250,58 @@ fn the_next_transaction_is_only_about_itself() {
     }
 }
 
+/// Lose row 1 without anybody asking about it, then commit row 2 on the same connection and thread,
+/// and wait until row 2 is in the bucket.
+fn lose_one_then_commit_another(db: &mut S3SqliteDb, bucket: &Arc<Bucket>, prefix: &str) {
+    take_over(bucket, prefix);
+    commit_and_lose(db, 1);
+    db.catch_up().unwrap();
+    db.conn().execute("INSERT INTO t VALUES (2)", []).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while rows_in_bucket(bucket, prefix) != [2, 1000] {
+        assert!(Instant::now() < deadline, "row 2 never arrived");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// A flush that succeeds means: everything committed here since the last flush is in the bucket. A
+/// commit that arrived must not hide an earlier one that didn't.
 #[test]
-fn an_old_loss_does_not_fail_a_later_commit() {
+fn a_later_commit_does_not_hide_a_lost_one() {
+    type Flush = fn(&S3SqliteDb, &str) -> bool;
+    let ways: [(&str, Flush); 8] = [
+        ("pragma", |db, _| db.conn().execute_batch("PRAGMA litebucket_flush;").is_ok()),
+        ("compact pragma", |db, _| db.conn().execute_batch("PRAGMA litebucket_compact;").is_ok()),
+        ("handle", |db, _| db.flush().is_ok()),
+        ("bookmark", |db, _| db.flush_and_bookmark().is_ok()),
+        ("prefix", |_, prefix| flush_prefix(prefix).is_ok()),
+        ("staged", |_, prefix| flush_staged_prefix_or_all(Some(prefix)).is_ok()),
+        ("prefix, another thread", |_, prefix| {
+            std::thread::scope(|s| s.spawn(|| flush_prefix(prefix).is_ok()).join().unwrap())
+        }),
+        ("shutdown", |_, prefix| match try_flush_all_open_dbs() {
+            Ok(_) => true,
+            Err(failed) => !failed.iter().any(|(p, _)| p == prefix),
+        }),
+    ];
+    let _alone = ALL_DATABASES.lock();
+    let mut silent = Vec::new();
+    for (i, (name, flush)) in ways.into_iter().enumerate() {
+        let (bucket, prefix, mut db) = open(&format!("hidden-{i}"));
+        lose_one_then_commit_another(&mut db, &bucket, &prefix);
+        if flush(&db, &prefix) {
+            silent.push(name);
+        }
+    }
+    assert!(silent.is_empty(), "row 1 is gone, and these said that everything is safe: {silent:?}");
+}
+
+#[test]
+fn a_reported_loss_does_not_fail_a_later_commit() {
     let (bucket, prefix, mut db) = open("old-loss");
     take_over(&bucket, &prefix);
-    commit_and_lose(&db, 1); // nobody asks about this one
+    commit_and_lose(&db, 1);
+    db.conn().execute_batch("PRAGMA litebucket_flush;").expect_err("row 1 is lost");
     db.catch_up().unwrap();
     db.conn().execute("INSERT INTO t VALUES (2)", []).unwrap();
     db.conn().execute_batch("PRAGMA litebucket_flush;").expect("row 2 is safe");

@@ -5633,7 +5633,7 @@ mod tests {
             Ok("\"e\"".into())
         }
         fn put_if_none_match(&self, key: &str, _: Vec<u8>) -> Result<String, litebucket_cas::S3Error> {
-            if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+            if self.0.load(std::sync::atomic::Ordering::SeqCst) && key.contains("/ltx/") {
                 // Long enough for the second request to commit while the first one's upload runs.
                 std::thread::sleep(std::time::Duration::from_millis(200));
                 return Err(litebucket_cas::S3Error::PreconditionFailed(key.to_string()));
@@ -5688,6 +5688,40 @@ mod tests {
         for request in requests {
             assert!(request.await.unwrap().is_err(), "a lost commit was reported as durable");
         }
+    }
+
+    /// One request with two transactions: the first is lost, the second arrives.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_later_transaction_does_not_hide_a_lost_one() {
+        use std::sync::atomic::Ordering::SeqCst;
+        const PREFIX: &str = "laravel/hidden";
+        let store = Arc::new(TakenOverStore::default());
+        let mut opts = litebucket_vfs::S3VfsOptions::new(PREFIX);
+        opts.sync_mode = litebucket_vfs::SyncMode::Batched;
+        opts.flush_interval_ms = 10;
+        opts.write_lease = true;
+        let db = litebucket_vfs::S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
+        db.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY);").unwrap();
+        db.flush().unwrap();
+        let conn = db.open_pooled_conn().unwrap();
+        conn.execute_batch("PRAGMA busy_timeout = 5000;").unwrap();
+        let stats = || litebucket_vfs::all_open_dbs_stats().into_iter().find(|s| s.prefix == PREFIX).unwrap();
+
+        store.0.store(true, SeqCst);
+        let result = with_durable_commit(PREFIX, || async move {
+            let both = tokio::task::spawn_blocking(move || {
+                conn.execute_batch("INSERT INTO t VALUES (1);").unwrap();
+                while stats().batched_fences == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                store.0.store(false, SeqCst);
+                conn.execute_batch("INSERT INTO t VALUES (2);")
+            });
+            both.await.unwrap().map_err(|e| laravel::Error::msg(format!("second transaction: {e}")))
+        })
+        .await;
+        let error = result.expect_err("the first transaction is gone").to_string();
+        assert!(error.contains("durable flush failed"), "{error}");
     }
 
     #[test]
