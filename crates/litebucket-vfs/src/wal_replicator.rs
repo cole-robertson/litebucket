@@ -42,7 +42,8 @@ use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, SnapshotChunk};
 use crate::vfs::{
     DEFAULT_HOTLIST_MAX_PAGES, S3SqliteDb, S3VfsOptions, SnapshotManifest, VfsError,
     build_and_upload_boot_pack, collect_schema_root_pages, encode_hot_page_ranges,
-    hotlist_enabled_from_env, is_sqlite_btree_structural_page, open_local_sqlite,
+    hotlist_enabled_from_env, is_sqlite_btree_structural_page, open_existing_local_sqlite,
+    open_local_sqlite,
     open_local_sqlite_ro, pull_sqlite_file_with_store_opts, push_sqlite_file_with_store_opts,
 };
 
@@ -1169,7 +1170,7 @@ impl WalReplicator {
         // Step 1: Acquire `BEGIN IMMEDIATE` on a dedicated connection *before* releasing our
         // read-mark so no concurrent writer can slip unsynced frames into the checkpoint window!
         let write_guard = if !self.mutants.skip_checkpoint_write_lock {
-            let Ok(wc) = open_local_sqlite(&self.db_path) else {
+            let Ok(wc) = open_existing_local_sqlite(&self.db_path) else {
                 return Ok((false, 0, 0));
             };
             let _ = wc.busy_timeout(std::time::Duration::from_millis(50));
@@ -1228,7 +1229,7 @@ impl WalReplicator {
             DeferredBusy,
             NeedsResetSync,
         }
-        let ckpt_res = match open_local_sqlite(&self.db_path) {
+        let ckpt_res = match open_existing_local_sqlite(&self.db_path) {
             Ok(ckpt_conn) => {
                 let _ = ckpt_conn.busy_timeout(std::time::Duration::from_millis(50));
                 match ckpt_conn.query_row("PRAGMA wal_checkpoint(PASSIVE);", [], |r| {
