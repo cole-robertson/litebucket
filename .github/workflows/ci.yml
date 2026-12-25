@@ -45,6 +45,7 @@ jobs:
           --test multiprocess_os_chaos
           --test open_race
           --test paused_writer
+          --test refused_shred
           --test replicator_late_put
           --test roadmap_features
           --test shutdown_drain
