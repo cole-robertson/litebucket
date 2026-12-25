@@ -788,11 +788,10 @@ unsafe fn replicate_start_here(
                             continue;
                         }
                         Ok(_) => {
-                            match litebucket_vfs::pull_sqlite_file_with_store_opts(
+                            match litebucket_vfs::restore_sqlite_file(
                                 std::sync::Arc::clone(&store),
                                 &prefix,
                                 &target.path,
-                                None,
                                 key,
                             ) {
                                 Ok(_) => {}

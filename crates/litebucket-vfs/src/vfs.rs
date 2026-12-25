@@ -7847,12 +7847,36 @@ fn settle_replaced_file(path: &Path) -> Result<(), VfsError> {
     }
 }
 
+/// A damaged copy is put in place as well. `integrity_check` in the report says so.
 pub fn pull_sqlite_file_with_store_opts(
     store: Arc<dyn BlockingObjectStore>,
     prefix: &str,
     out_path: &Path,
     pin_txid: Option<u64>,
     encryption_key: Option<EncryptionKey>,
+) -> Result<PullReport, VfsError> {
+    pull_file(store, prefix, out_path, pin_txid, encryption_key, false)
+}
+
+/// Brings back a missing database at the start, when nobody is there to read a report. A damaged copy
+/// is an error, and never gets the name of the database, as the app may be waiting for it. It is kept as
+/// `<out_path>.damaged`.
+pub fn restore_sqlite_file(
+    store: Arc<dyn BlockingObjectStore>,
+    prefix: &str,
+    out_path: &Path,
+    encryption_key: Option<EncryptionKey>,
+) -> Result<PullReport, VfsError> {
+    pull_file(store, prefix, out_path, None, encryption_key, true)
+}
+
+fn pull_file(
+    store: Arc<dyn BlockingObjectStore>,
+    prefix: &str,
+    out_path: &Path,
+    pin_txid: Option<u64>,
+    encryption_key: Option<EncryptionKey>,
+    refuse_damaged: bool,
 ) -> Result<PullReport, VfsError> {
     let mut opts = S3VfsOptions::new(prefix);
     opts.pin_txid = pin_txid;
@@ -8092,13 +8116,32 @@ pub fn pull_sqlite_file_with_store_opts(
     }
     let pulled_checksum = acc_checksum;
 
+    let integrity = |path: &Path| {
+        open_local_sqlite(path)?.query_row("PRAGMA integrity_check;", [], |r| r.get::<_, String>(0))
+    };
+    let checked = refuse_damaged.then(|| integrity(&tmp_path).unwrap_or_else(|e| e.to_string()));
+    if let Some(found) = checked.as_ref().filter(|found| *found != "ok") {
+        let (path, before) = (out_path.display(), txid.saturating_sub(1));
+        // It may be the only copy left. Always the same name, as we may be started again and again.
+        let kept = match std::fs::rename(&tmp_path, format!("{path}.damaged")) {
+            Ok(()) => format!("The damaged copy is {path}.damaged"),
+            Err(e) => format!("The damaged copy could not be kept: {e}"),
+        };
+        return Err(VfsError::S3(S3Error::Config(format!(
+            "the newest state of the backup '{prefix}' is damaged, so {path} was not restored. Get the \
+             one before it: litebucket pull --prefix {prefix} --txid {before} -o {path} (if that one is \
+             damaged too, take a smaller number). Then look at its newest rows: versions up to v0.8.0 \
+             could also mix rows of different moments, and no check finds that. {kept}. Found: {}",
+            found.lines().take(2).collect::<Vec<_>>().join(" ")
+        ))));
+    }
+
     settle_replaced_file(out_path)?;
     std::fs::rename(&tmp_path, out_path)
         .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
     tmp_guard.1 = false;
 
-    let verify_conn = open_local_sqlite(out_path)?;
-    let check: String = verify_conn.query_row("PRAGMA integrity_check;", [], |r| r.get(0))?;
+    let check = checked.map_or_else(|| integrity(out_path), Ok)?;
 
     Ok(PullReport {
         prefix: prefix.to_string(),

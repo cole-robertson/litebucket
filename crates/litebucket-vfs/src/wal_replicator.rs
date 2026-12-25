@@ -46,7 +46,7 @@ use crate::vfs::{
     DEFAULT_HOTLIST_MAX_PAGES, S3SqliteDb, S3VfsOptions, SnapshotManifest, VfsError,
     build_and_upload_boot_pack, encode_hot_page_ranges, hotlist_enabled_from_env,
     is_sqlite_btree_structural_page, open_existing_local_sqlite, open_local_sqlite,
-    open_local_sqlite_ro, pull_sqlite_file_with_store_opts, push_sqlite_file_with_store_opts,
+    open_local_sqlite_ro, push_sqlite_file_with_store_opts, restore_sqlite_file,
 };
 
 const WAL_MAGIC_LE: u32 = 0x377f_0682;
@@ -3085,13 +3085,7 @@ impl WalReplicatorPool {
                 (Some(k), None) => Some(k.clone()),
                 (None, _) => None,
             };
-            match pull_sqlite_file_with_store_opts(
-                Arc::clone(&self.store),
-                &prefix,
-                &target.path,
-                None,
-                key,
-            ) {
+            match restore_sqlite_file(Arc::clone(&self.store), &prefix, &target.path, key) {
                 Ok(rep) if rep.txid == 0 && rep.commit_pages == 0 => {
                     tracing::info!(
                         prefix = %prefix,
@@ -3416,6 +3410,7 @@ impl WalReplicatorPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vfs::pull_sqlite_file_with_store_opts;
     use bytes::Bytes;
     use litebucket_cas::{ListedObject, ObjectData, S3MetricsSnapshot};
     use parking_lot::RwLock;
