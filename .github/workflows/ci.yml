@@ -197,6 +197,7 @@ jobs:
           ruby -Ilib test/test_litebucket.rb
           ruby -Ilib test/test_lost_commits.rb
           ruby -Ilib test/test_app_locks.rb
+          ruby -Ilib test/test_process_end.rb
           ruby -Ilib test/test_solid_queue.rb
           gem build litebucket.gemspec -o /tmp/litebucket-ci.gem
       - name: Start RustFS S3 container
