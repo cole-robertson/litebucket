@@ -260,7 +260,7 @@ ${code(SNIP_MAIN, 'rust', 'src/main.rs')}
   <li>Always registers <code>litebucket</code> as a named SQLite VFS, so explicit <code>?vfs=litebucket</code> URLs work next to a central Postgres or local database.</li>
   <li>Uses standard <strong><code>DATABASE_URL=litebucket://&lt;prefix&gt;</code></strong> (or <code>DB_CONNECTION=litebucket</code>) — zero custom mode flags, zero heuristics. Local <code>sqlite://...</code> URLs stay plain local SQLite with production WAL pragmas (safe for dev, tests, and apps with an <code>AWS_BUCKET</code> for file uploads). When <code>DATABASE_URL=litebucket://prod/main</code> is set, it translates the URL automatically, enables the in-process <strong>Cloud VFS</strong>, sets the default prefix for Artisan commands, and <strong>fails fast at boot</strong> if bucket credentials are missing. For persistent VPS disks, keep local SQLite and run <code>litebucket replicate</code>.</li>
   <li>Registers the <a href="#artisan">14 <code>sqlite:*</code> Artisan commands</a> (including <code>sqlite:branch</code>, <code>sqlite:repair</code>, and <code>sqlite:verify</code>).</li>
-  <li>Uploads the staged commits and releases the write leases when the web server gets <code>SIGTERM</code>. Give the container enough time for that.</li>
+  <li>Uploads the staged commits and releases the write leases when the web server gets <code>SIGTERM</code> (up to v0.8.0, the last commits could still be lost). Give the container enough time for that.</li>
   <li>Prepends <a href="#write-forwarding"><code>WriteForwardingMiddleware</code></a> when <code>LITEBUCKET_ADVERTISE_ADDR</code> is set.</li>
 </ul>
 <p>Postgres and MySQL connections are never touched.</p>
@@ -478,7 +478,8 @@ ${h3('writes', 'Writes: Batched or Strict')}
 ${code(SNIP_FLUSH, 'rust', 'src/http/checkout.rs')}
 
 ${h3('shutdown', 'Which servers upload the last commits on <code>SIGTERM</code>')}
-<p>In Batched mode, a deploy only keeps the last commits if the process ends normally. Not every server does that on <code>SIGTERM</code>. We tested these with a slow bucket (250 ms per upload), in a release build:</p>
+<p>In Batched mode, a deploy only keeps the last commits if the process ends normally. Not every server does that on <code>SIGTERM</code>. We tested these with a slow bucket (250 ms per upload), in a release build.</p>
+<p><strong>This is how v0.8.1 behaves.</strong> Up to v0.8.0, Laravel's web server, Solid Queue and Falcon without Rails can lose the last commits, too.</p>
 ${table(['Server', 'By itself', 'What you add'], [
   [`Laravel for Rust, web server`, `yes`, `&ndash;`],
   [`Puma, single and cluster`, `yes`, `&ndash;`],
