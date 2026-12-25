@@ -278,6 +278,7 @@ pub fn run_write_lease_world(
     let mut sigstop_fences = 0u64;
     let mut sigkills = 0u64;
     let mut vacuums = 0u64;
+    let mut idle_releases = 0u64;
     let mut late_renewals = 0u64;
 
     for step in 0..steps {
@@ -386,7 +387,7 @@ pub fn run_write_lease_world(
                 }
             }
         } else if roll < 49 {
-            // 2. The lease ended in S3 because its renewals were late, a peer took it over, and
+            // 2a. The lease ended in S3 because its renewals were late, a peer took it over, and
             // only then the renewal arrives. It must not bring the old lease back.
             let holder = healthy_holder(&nodes, &frozen);
             if let Some(actor) = holder
@@ -419,6 +420,50 @@ pub fn run_write_lease_world(
                 s3.set_faults(faults);
                 late_renewals += 1;
                 trace.record(format!("step={step} late_renewal c{actor}"));
+                if !violations.is_empty() {
+                    break;
+                }
+            }
+        } else if roll < 52 {
+            // 2. The lease holder goes idle and a peer writes at once. Whether the idle release
+            // happened or was refused (staged commits), every commit a healthy holder acknowledged
+            // must be in S3 once the peer has the lease.
+            let holder = healthy_holder(&nodes, &frozen);
+            if let Some(actor) = holder
+                && let thief = (actor + 1) % 3
+                && !frozen[thief]
+                && nodes[thief].is_some()
+            {
+                s3.set_faults(clean_faults);
+                let released = nodes[actor]
+                    .as_ref()
+                    .is_some_and(|d| d.release_idle_write_lease_for_sim());
+                idle_releases += u64::from(released);
+                let tx_id = next_tx_id;
+                next_tx_id += 1;
+                let transfer = try_transfer_with_handoff(
+                    &mut nodes, &frozen, thief, 2, 3, 1, tx_id, false,
+                );
+                if let (Some(old), Some(new)) = (&nodes[actor], &nodes[thief]) {
+                    let new_saved = new.flush().is_ok();
+                    let _ = old.flush();
+                    if transfer == Ok(true) && new_saved {
+                        commits_ok += 1;
+                        durable_ids.insert(tx_id);
+                        durable_ids.extend(std::mem::take(&mut staged_per_node[thief]));
+                    }
+                    if released || new.holds_write_lease() {
+                        durable_ids.extend(std::mem::take(&mut staged_per_node[actor]));
+                    }
+                }
+                let label = format!("step={step} idle_release_c{actor}");
+                if let Some(actual) = verify_cold_invariants(
+                    &s3, &durable_ids, &rolled_back_ids, migrated, &label, &mut violations,
+                ) {
+                    durable_ids = actual;
+                }
+                s3.set_faults(faults);
+                trace.record(format!("step={step} idle_release c{actor} released={released}"));
                 if !violations.is_empty() {
                     break;
                 }
@@ -653,6 +698,7 @@ pub fn run_write_lease_world(
             "mode": format!("{mode:?}"),
             "commits_ok": commits_ok,
             "handoffs": handoffs,
+            "idle_releases": idle_releases,
             "late_renewals": late_renewals,
             "sigstop_fences": sigstop_fences,
             "sigkills": sigkills,

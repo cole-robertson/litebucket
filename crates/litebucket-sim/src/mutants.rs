@@ -322,7 +322,7 @@ pub fn run_mutation_suite(seed_start: u64, seed_count: usize) -> Vec<MutantResul
         },
     ));
 
-    // 20. Renew the write lease without `If-Match` -> a late renewal overwrites the peer that took
+    // 21. Renew the write lease without `If-Match` -> a late renewal overwrites the peer that took
     //     over in the meantime, and two nodes hold the lease!
     results.push(eval_mutant(
         "lease_renewal_ignores_etag",
@@ -332,6 +332,22 @@ pub fn run_mutation_suite(seed_start: u64, seed_count: usize) -> Vec<MutantResul
         |seed| {
             let m = VfsMutantHooks {
                 lease_renewal_ignores_etag: true,
+                ..Default::default()
+            };
+            run_write_lease_world(seed, 120, base_faults, m, false)
+        },
+    ));
+
+    // 20. Give an idle write lease back while commits are still staged in RAM -> the next writer
+    //     takes the free lease without a handoff and the acknowledged commits are fenced away!
+    results.push(eval_mutant(
+        "idle_release_ignores_staged",
+        "write_lease",
+        seed_start,
+        seed_count,
+        |seed| {
+            let m = VfsMutantHooks {
+                idle_release_ignores_staged: true,
                 ..Default::default()
             };
             run_write_lease_world(seed, 120, base_faults, m, false)

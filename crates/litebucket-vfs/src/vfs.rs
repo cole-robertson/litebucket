@@ -1068,6 +1068,7 @@ pub struct VfsMutantHooks {
     pub skip_batched_should_flush_rollback_suppression: bool,
     pub skip_rekey_hotlist_clamp: bool,
     pub disable_branch_pin_protection: bool,
+    pub idle_release_ignores_staged: bool,
     pub lease_renewal_ignores_etag: bool,
 }
 
@@ -1513,10 +1514,10 @@ struct DbInner {
     flush_gate: Arc<FlushGate>,
     bg_flush_queued: Arc<AtomicBool>,
     lease_poll_in_flight: Arc<AtomicBool>,
-    /// A renewal is queued or running. Separate from `lease_poll_in_flight`, so
+    /// A renewal (or idle release) is queued or running. Separate from `lease_poll_in_flight`, so
     /// that a poll waiting for its turn cannot hold a renewal back.
     lease_renew_in_flight: Arc<AtomicBool>,
-    /// A worker is polling, renewing or handing over the lease: one at a time.
+    /// A worker is polling, renewing, handing over or releasing the lease: one at a time.
     lease_op_running: Arc<AtomicBool>,
     refresh_in_flight: Arc<AtomicBool>,
     self_weak: Weak<Mutex<DbInner>>,
@@ -1611,6 +1612,11 @@ struct DbInner {
     /// to another peer. Local writers immediately return `SQLITE_BUSY` so they cannot re-claim
     /// the lease or commit new `staged_pages` mid-handoff.
     yielding: bool,
+    /// Give the write lease back after this long without a write (`None` = keep it until exit).
+    lease_idle_release: Option<Duration>,
+    /// True while `release_idle_write_lease_unlocked` is giving `write_lock.json` back. A local
+    /// writer waits for that one request (see `ensure_write_lease_unlocked`) instead of racing it.
+    lease_releasing: bool,
     last_write_at: Option<Instant>,
     last_activity_at: Instant,
     last_lease_poll: Option<Instant>,
@@ -10122,6 +10128,15 @@ fn ensure_write_lease_unlocked(
     };
     let (s3, lock_key, node_id, advertise_addr, ttl_ms, ltx_prefix, start_after, base_txid, manifest_key, last_manifest_etag, pin_txid) = {
         let mut g = inner.lock();
+        if g.lease_releasing {
+            // Our idle lease is on its way back to S3. Claiming now would race that request, and
+            // the loser gets a 412, which surfaces as SQLITE_BUSY where SQLite does not retry (a
+            // read transaction upgrading to a write). Wait for the one request instead. After a
+            // TTL claim anyway: `If-Match` keeps a release that lands late from undoing the claim.
+            let give_up = Instant::now() + Duration::from_millis(g.write_lease_ttl_ms.max(0) as u64);
+            let cvar = Arc::clone(&g.readers_drained);
+            while g.lease_releasing && !cvar.wait_until(&mut g, give_up).timed_out() {}
+        }
         if let Some(owner) = g.writer_owner
             && owner != file_id {
                 return Err(ffi::SQLITE_BUSY);
@@ -10406,10 +10421,46 @@ fn ensure_write_lease_unlocked(
     }
 }
 
+/// How long a write lease outlives the last write: `LITEBUCKET_LEASE_IDLE_SECS`. Unset or `0` keeps
+/// it until the process exits.
+///
+/// Releasing saves the requests that renew and poll the lease of a quiet database. The next write
+/// has to claim it again (4 round trips), and until then write forwarding has no holder to send
+/// writes to, so that write runs on whichever replica receives it.
+fn lease_idle_release_after() -> Option<Duration> {
+    env_parse::<u64>("LITEBUCKET_LEASE_IDLE_SECS")
+        .filter(|secs| *secs > 0)
+        .map(Duration::from_secs)
+}
+
 impl DbInner {
+    /// Whether the write lease can be given back right now: held, no write for
+    /// `lease_idle_release`, and nothing in this process that still depends on holding it.
+    fn write_lease_is_idle(&self) -> bool {
+        let Some(limit) = self.lease_idle_release else {
+            return false;
+        };
+        let has_unsaved_commits = self.has_staged()
+            || !self.flushing_pages.is_empty()
+            || self.flushing_commit_pages.is_some()
+            || self.pending_ambiguous_flush.is_some();
+        self.lease_held_until.is_some()
+            && self.last_write_at.is_none_or(|t| t.elapsed() >= limit)
+            && (!has_unsaved_commits || self.mutant_hooks.idle_release_ignores_staged)
+            && self.writer_owner.is_none()
+            // An open read transaction may still upgrade to a write on its current snapshot.
+            && self.shared_readers.is_empty()
+            && self.dirty_pages.is_empty()
+            && self.pending_truncate_pages.is_none()
+            && !self.publishing_commit
+            && !self.yielding
+            && !self.lease_releasing
+            && !self.compacting_in_flight.load(Ordering::SeqCst)
+    }
+
     /// Whether renewing the lease in time matters: something is not saved yet, or the database was
     /// written lately and probably will be again. A quiet database loses nothing when its lease
-    /// lapses. Its next write claims a new one.
+    /// lapses. Its next write claims a new one, like the first write after a release.
     fn write_lease_in_use(&self) -> bool {
         self.has_staged()
             || !self.flushing_pages.is_empty()
@@ -10453,6 +10504,98 @@ impl DbInner {
             || oldest.is_some_and(|t| t.elapsed() >= ttl / 2)
             || flush_pool().is_behind(spare / 2)
     }
+}
+
+/// Give an idle write lease back to S3 so that a quiet database stops renewing and polling it.
+/// Returns `false`, having done nothing, unless [`DbInner::write_lease_is_idle`].
+///
+/// The decision and the local revocation happen under one mutex hold, so no commit can be
+/// acknowledged under a lease that is being given back: every later write has to claim a new one.
+/// The object is then released with one `PUT If-Match` on the ETag we last wrote. A crash before
+/// that request leaves a lease that nobody renews, which a peer takes over after its TTL, and there
+/// is nothing unsaved for it to miss.
+fn release_idle_write_lease_unlocked(inner: &Arc<Mutex<DbInner>>) -> bool {
+    struct ReleasingGuard<'a>(&'a Arc<Mutex<DbInner>>);
+    impl Drop for ReleasingGuard<'_> {
+        fn drop(&mut self) {
+            let mut g = self.0.lock();
+            g.lease_releasing = false;
+            g.readers_drained.notify_all();
+        }
+    }
+
+    let (s3, lock_key, node_id, epoch, ttl_ms, etag) = {
+        let mut g = inner.lock();
+        if !g.write_lease_is_idle() {
+            return false;
+        }
+        g.lease_held_until = None;
+        g.lease_releasing = true;
+        g.known_owner_id = None;
+        g.known_owner_addr = None;
+        (
+            Arc::clone(&g.s3),
+            g.write_lock_key(),
+            g.node_id.clone(),
+            g.lease_epoch,
+            g.write_lease_ttl_ms,
+            g.lease_etag.take(),
+        )
+    };
+    let _releasing = ReleasingGuard(inner);
+
+    let mut yield_to: Option<String> = None;
+    let mut etag = etag.filter(|e| !e.is_empty());
+    for _ in 0..4 {
+        if let Some(ref known) = etag {
+            // A peer that asked for the lease gets it directly, as in a cooperative handoff.
+            let record = WriteLockRecord {
+                expires_at_ms: match yield_to {
+                    Some(_) => Utc::now().timestamp_millis() + ttl_ms,
+                    None => 0,
+                },
+                owner: yield_to.take().unwrap_or_default(),
+                epoch: epoch.saturating_add(1),
+                yield_to: None,
+                owner_addr: None,
+            };
+            let handed_over = !record.owner.is_empty();
+            match s3.put_if_match(&lock_key, serde_json::to_vec(&record).unwrap(), known) {
+                Ok(_) => {
+                    if handed_over {
+                        inner.lock().lease_handoffs += 1;
+                    }
+                    return true;
+                }
+                Err(S3Error::PreconditionFailed(_)) => {}
+                // We no longer renew it, so the lease ends by itself after its TTL.
+                Err(_) => return true,
+            }
+        }
+        // The object is not what we last wrote: a peer asked for a yield, one of our own renewals
+        // landed without us seeing the answer, or the lease is no longer ours. Only touch it while
+        // it is still the lease we gave up (same owner and epoch).
+        let Ok(obj) = s3.get_object(&lock_key) else {
+            return true;
+        };
+        match serde_json::from_slice::<WriteLockRecord>(&obj.body) {
+            Ok(rec) if rec.owner == node_id && rec.epoch == epoch => {
+                yield_to = rec.yield_to.filter(|peer| *peer != node_id);
+                etag = Some(obj.etag);
+            }
+            Ok(rec) => {
+                // Taken over while our renewals were late: remember the holder for write forwarding.
+                let mut g = inner.lock();
+                if g.lease_held_until.is_none() && !rec.owner.is_empty() && rec.owner != node_id {
+                    g.known_owner_id = Some(rec.owner);
+                    g.known_owner_addr = sanitize_owner_addr(rec.owner_addr);
+                }
+                return true;
+            }
+            Err(_) => return true,
+        }
+    }
+    true
 }
 
 /// Threads that always run in each of the two pools below, and the most there can be under load.
@@ -10558,7 +10701,7 @@ fn enqueue_global_flush_flagged(inner: &Arc<Mutex<DbInner>>, queued: &AtomicBool
 
 enum GlobalBgTask {
     Refresh(Arc<Mutex<DbInner>>, Arc<AtomicBool>),
-    /// Renew the write lease.
+    /// Renew the write lease, or give it back when it is idle.
     LeaseRenewal(Arc<Mutex<DbInner>>, Arc<AtomicBool>),
     /// See whether a peer asked for the write lease, and hand it over.
     LeasePoll(Arc<Mutex<DbInner>>, Arc<AtomicBool>),
@@ -10595,7 +10738,9 @@ fn run_bg_task(task: GlobalBgTask) {
         }
         GlobalBgTask::LeaseRenewal(arc, flag) => {
             let _guard = AtomicClearGuard(flag);
-            if let Some(_running) = begin_lease_op(&arc) {
+            if let Some(_running) = begin_lease_op(&arc)
+                && !release_idle_write_lease_unlocked(&arc)
+            {
                 let _ = poll_write_lease_unlocked(&arc);
             }
         }
@@ -10768,8 +10913,10 @@ impl DbInner {
             return due;
         };
 
+        // Giving the lease back is one request that ends all others, so it does not wait either.
+        let release = self.write_lease_is_idle();
         let renewal_in = self.lease_renewal_in();
-        if renewal_in.is_zero() {
+        if release || renewal_in.is_zero() {
             let retry_after = Duration::from_millis(200);
             if self.last_lease_renew.is_none_or(|t| t.elapsed() >= retry_after)
                 && let Some(flag) = claim_flag(&self.lease_renew_in_flight)
@@ -10779,7 +10926,7 @@ impl DbInner {
                 self.last_lease_poll = self.last_lease_renew;
                 let urgent = if self.has_staged() || !self.flushing_pages.is_empty() {
                     Some((Urgency::CommitAtRisk, held_until))
-                } else if self.write_lease_in_use() {
+                } else if release || self.write_lease_in_use() {
                     Some((Urgency::Deadline, held_until))
                 } else {
                     None
@@ -11784,6 +11931,8 @@ impl DbInner {
             lease_etag: None,
             lease_epoch: 0,
             yielding: false,
+            lease_idle_release: lease_idle_release_after(),
+            lease_releasing: false,
             last_write_at: None,
             last_activity_at: Instant::now(),
             last_lease_poll: None,
@@ -12049,6 +12198,15 @@ impl S3SqliteDb {
             g.lease_held_until = g.lease_held_until.map(|until| until.min(soon));
         }
         let _ = poll_write_lease_unlocked(&self.state.inner);
+    }
+
+    /// Simulation/test hook: give the write lease back as if the database had been idle for
+    /// `LITEBUCKET_LEASE_IDLE_SECS`. Returns `false` if something still depends on the lease.
+    pub fn release_idle_write_lease_for_sim(&self) -> bool {
+        self.state.inner.lock().lease_idle_release = Some(Duration::ZERO);
+        let released = release_idle_write_lease_unlocked(&self.state.inner);
+        self.state.inner.lock().lease_idle_release = None;
+        released
     }
 
     /// Explicitly release `{prefix}/write_lock.json` if held by this handle (graceful shutdown).
@@ -14664,6 +14822,8 @@ fn open_dynamic_uri_state(
         lease_etag: None,
         lease_epoch: 0,
         yielding: false,
+        lease_idle_release: lease_idle_release_after(),
+        lease_releasing: false,
         last_write_at: None,
         last_activity_at: Instant::now(),
         last_lease_poll: None,
@@ -20668,7 +20828,8 @@ mod tests {
         open_dbs().lock().retain(|w| !w.ptr_eq(&own));
     }
 
-    /// A leased database whose background threads are paused, with one committed and flushed row.
+    /// A leased database whose background threads are paused, with one committed and flushed row,
+    /// that counts as idle as soon as nothing depends on the lease.
     fn leased_db(
         store: &Arc<LockHookStore>,
         prefix: &str,
@@ -20683,6 +20844,7 @@ mod tests {
         let db = S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
         db.set_simulated_sigstop(true);
         hide_from_other_tests(&db);
+        db.state.inner.lock().lease_idle_release = Some(Duration::ZERO);
         db.conn()
             .execute_batch(
                 "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a');",
@@ -20698,6 +20860,228 @@ mod tests {
             .conn()
             .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
             .unwrap()
+    }
+
+    #[test]
+    fn idle_lease_goes_back_with_one_put_and_the_next_write_claims_it_again() {
+        for mode in [SyncMode::Strict, SyncMode::Batched] {
+            let store = Arc::new(LockHookStore::default());
+            let db = leased_db(&store, "idle-one-put", mode, 4_000);
+            let held = read_lock(store.as_ref(), "idle-one-put");
+            assert!(db.holds_write_lease());
+
+            store.reset_metrics();
+            assert!(release_idle_write_lease_unlocked(&db.state.inner));
+            let m = store.metrics_snapshot();
+            assert_eq!((m.put_requests, m.get_requests), (1, 0), "{mode:?}");
+            assert!(!db.holds_write_lease());
+            let free = read_lock(store.as_ref(), "idle-one-put");
+            assert_eq!((free.owner.as_str(), free.expires_at_ms), ("", 0));
+            assert_eq!(free.epoch, held.epoch + 1);
+
+            // Nothing left to give back, renew or poll.
+            store.reset_metrics();
+            assert!(!release_idle_write_lease_unlocked(&db.state.inner));
+            assert!(!poll_write_lease_unlocked(&db.state.inner));
+            let m = store.metrics_snapshot();
+            assert_eq!((m.put_requests, m.get_requests), (0, 0), "{mode:?}");
+
+            db.conn().execute("INSERT INTO t VALUES (2, 'b')", []).unwrap();
+            assert!(db.holds_write_lease());
+            db.flush().unwrap();
+            assert_eq!(row_count(&store, "idle-one-put"), 2);
+        }
+    }
+
+    #[test]
+    fn idle_release_refuses_while_anything_depends_on_the_lease() {
+        let store = Arc::new(LockHookStore::default());
+        let db = leased_db(&store, "idle-refuse", SyncMode::Batched, 4_000);
+        let refuses = |why: &str| {
+            store.reset_metrics();
+            assert!(!release_idle_write_lease_unlocked(&db.state.inner), "released with {why}");
+            assert!(db.holds_write_lease(), "dropped the lease with {why}");
+            assert_eq!(store.metrics_snapshot().put_requests, 0, "sent a PUT with {why}");
+        };
+
+        db.state.inner.lock().lease_idle_release = Some(Duration::from_secs(30));
+        refuses("a recent write");
+        db.state.inner.lock().lease_idle_release = None;
+        refuses("the release switched off");
+        db.state.inner.lock().lease_idle_release = Some(Duration::ZERO);
+
+        db.conn().execute_batch("BEGIN IMMEDIATE;").unwrap();
+        refuses("a write transaction open");
+        db.conn().execute("INSERT INTO t VALUES (2, 'b')", []).unwrap();
+        refuses("uncommitted rows");
+        db.conn().execute_batch("COMMIT;").unwrap();
+        assert!(db.stats().staged_commits > 0);
+        refuses("a staged commit");
+
+        // The same commit, now on its way to S3.
+        store.mem.put_delay_ms.store(300, Ordering::Relaxed);
+        let inner = Arc::clone(&db.state.inner);
+        let flush = std::thread::spawn(move || flush_staged_unlocked(&inner).unwrap());
+        while db.state.inner.lock().flushing_pages.is_empty() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        refuses("a commit in flight");
+        assert!(flush.join().unwrap());
+        store.mem.put_delay_ms.store(0, Ordering::Relaxed);
+
+        db.state.inner.lock().pending_ambiguous_flush = Some((99, 1));
+        refuses("an upload whose outcome is unknown");
+        db.state.inner.lock().pending_ambiguous_flush = None;
+
+        db.conn().execute_batch("BEGIN; SELECT * FROM t;").unwrap();
+        refuses("an open read transaction");
+        db.conn().execute_batch("COMMIT;").unwrap();
+
+        let compacting = Arc::clone(&db.state.inner.lock().compacting_in_flight);
+        compacting.store(true, Ordering::SeqCst);
+        refuses("a compaction running");
+        compacting.store(false, Ordering::SeqCst);
+
+        assert!(release_idle_write_lease_unlocked(&db.state.inner));
+        assert_eq!(row_count(&store, "idle-refuse"), 2);
+    }
+
+    #[test]
+    fn idle_release_hands_over_to_a_waiting_peer_but_never_touches_another_lease() {
+        let peer_request = |mem: &MemStore, edit: &dyn Fn(&mut WriteLockRecord)| {
+            let mut rec = read_lock(mem, "idle-412");
+            edit(&mut rec);
+            write_lock(mem, "idle-412", &rec);
+        };
+
+        // A peer asked for the lease in the meantime: it gets it, without waiting for the TTL.
+        let store = Arc::new(LockHookStore::default());
+        let db = leased_db(&store, "idle-412", SyncMode::Batched, 4_000);
+        let epoch = read_lock(store.as_ref(), "idle-412").epoch;
+        store.before_lock_put(move |mem| {
+            peer_request(mem, &|rec| rec.yield_to = Some("peer".into()));
+            Ok(())
+        });
+        assert!(release_idle_write_lease_unlocked(&db.state.inner));
+        let rec = read_lock(store.as_ref(), "idle-412");
+        assert_eq!((rec.owner.as_str(), rec.epoch, rec.yield_to), ("peer", epoch + 1, None));
+        assert!(rec.expires_at_ms > Utc::now().timestamp_millis());
+        assert_eq!(db.stats().lease_handoffs, 1);
+
+        // Our own late renewal changed the ETag: still our lease, so it is released.
+        let store = Arc::new(LockHookStore::default());
+        let db = leased_db(&store, "idle-412", SyncMode::Batched, 4_000);
+        store.before_lock_put(move |mem| {
+            peer_request(mem, &|rec| rec.expires_at_ms += 1_000);
+            Ok(())
+        });
+        assert!(release_idle_write_lease_unlocked(&db.state.inner));
+        assert_eq!(read_lock(store.as_ref(), "idle-412").owner, "");
+
+        // Same owner but a newer epoch (claimed again), or another owner: left exactly as it is.
+        for newer_owner in [None, Some("peer")] {
+            let store = Arc::new(LockHookStore::default());
+            let db = leased_db(&store, "idle-412", SyncMode::Batched, 4_000);
+            store.before_lock_put(move |mem| {
+                peer_request(mem, &|rec| {
+                    rec.epoch += 1;
+                    rec.yield_to = Some("third".into());
+                    if let Some(owner) = newer_owner {
+                        rec.owner = owner.into();
+                    }
+                });
+                Ok(())
+            });
+            let owner = read_lock(store.as_ref(), "idle-412").owner;
+            assert!(release_idle_write_lease_unlocked(&db.state.inner));
+            let rec = read_lock(store.as_ref(), "idle-412");
+            assert_eq!(rec.owner, newer_owner.map(String::from).unwrap_or(owner));
+            assert_eq!(rec.yield_to.as_deref(), Some("third"));
+            assert!(!db.holds_write_lease());
+        }
+    }
+
+    /// The write that arrives while the release is in flight: SQLite does not retry `SQLITE_BUSY`
+    /// for a read transaction that becomes a write, so losing the race would fail the statement.
+    #[test]
+    fn a_write_arriving_during_an_idle_release_waits_for_it_and_succeeds() {
+        let store = Arc::new(LockHookStore::default());
+        let db = leased_db(&store, "idle-race", SyncMode::Batched, 4_000);
+        db.conn().busy_timeout(Duration::ZERO).unwrap();
+        store.reset_metrics();
+        // Hold the release until the writer has read the lock (if it does not wait, it reads our
+        // own unreleased lease) or 300 ms have passed, and hold the writer's claim until after it.
+        store.before_lock_put(|mem| {
+            let give_up = Instant::now() + Duration::from_millis(300);
+            while mem.gets.load(Ordering::Relaxed) == 0 && Instant::now() < give_up {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        });
+        store.before_lock_put(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            Ok(())
+        });
+        let inner = Arc::clone(&db.state.inner);
+        let release = std::thread::spawn(move || release_idle_write_lease_unlocked(&inner));
+        while !db.state.inner.lock().lease_releasing {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        db.conn()
+            .execute_batch("BEGIN; SELECT * FROM t; INSERT INTO t VALUES (2, 'b'); COMMIT;")
+            .expect("a write during an idle release must not fail");
+        assert!(release.join().unwrap());
+        assert!(db.holds_write_lease());
+        db.flush().unwrap();
+        assert_eq!(row_count(&store, "idle-race"), 2);
+    }
+
+    #[test]
+    fn a_crash_right_before_or_after_the_idle_release_loses_nothing() {
+        for crash_before_put in [true, false] {
+            let store = Arc::new(LockHookStore::default());
+            let db = leased_db(&store, "idle-crash", SyncMode::Batched, 1_000);
+            for i in 2..=10i64 {
+                db.conn().execute("INSERT INTO t VALUES (?1, 'acknowledged')", [i]).unwrap();
+            }
+            assert!(!release_idle_write_lease_unlocked(&db.state.inner));
+            db.flush().unwrap();
+            if crash_before_put {
+                store.before_lock_put(|_| {
+                    Err(S3Error::Status { status: 503, key: String::new(), body: String::new() })
+                });
+            }
+            assert!(release_idle_write_lease_unlocked(&db.state.inner));
+            assert_eq!(read_lock(store.as_ref(), "idle-crash").owner.is_empty(), !crash_before_put);
+            std::mem::forget(db); // no close, no drain, no lease release
+
+            let mut opts = S3VfsOptions::new("idle-crash");
+            opts.write_lease = true;
+            opts.write_lease_ttl_ms = 1_000;
+            let peer = S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
+            let t = Instant::now();
+            peer.conn().execute("INSERT INTO t VALUES (100, 'peer')", []).unwrap();
+            // Unreleased: a peer waits for the TTL, as after any crash. Released: it does not wait.
+            assert!(crash_before_put || t.elapsed() < Duration::from_millis(500));
+            assert!(t.elapsed() < Duration::from_secs(5));
+            drop(peer);
+            assert_eq!(row_count(&store, "idle-crash"), 11);
+        }
+    }
+
+    /// `LITEBUCKET_LEASE_IDLE_SECS` is not set in this test binary (`tests/idle_lease.rs` sets it).
+    #[test]
+    fn a_write_lease_is_kept_however_long_the_database_is_idle_unless_configured() {
+        let store = Arc::new(LockHookStore::default());
+        let mut opts = S3VfsOptions::new("idle-default");
+        opts.write_lease = true;
+        let db = S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
+        db.set_simulated_sigstop(true);
+        hide_from_other_tests(&db);
+        db.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY);").unwrap();
+        db.state.inner.lock().last_write_at = None; // idle since forever
+        assert!(!release_idle_write_lease_unlocked(&db.state.inner));
+        assert!(db.holds_write_lease());
     }
 
     #[test]
@@ -20777,6 +21161,7 @@ mod tests {
         let decide = |left_ms: u64, last_write_secs: u64| {
             let mut g = db.state.inner.lock();
             g.paused_bg.store(false, Ordering::SeqCst); // only for the decision
+            g.lease_idle_release = None;
             g.lease_renew_in_flight.store(false, Ordering::SeqCst);
             g.lease_poll_in_flight.store(false, Ordering::SeqCst);
             (g.last_lease_renew, g.last_lease_poll) = (None, None);
