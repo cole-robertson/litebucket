@@ -1190,8 +1190,8 @@ pub fn inspect_prefix_with_store(
         None
     };
 
-    let oldest_point = oldest_txid.and_then(&resolve_point);
-    let newest_point = newest_txid.and_then(&resolve_point);
+    let oldest_point = oldest_txid.and_then(resolve_point);
+    let newest_point = newest_txid.and_then(resolve_point);
 
     let snapshot_txid = manifest.as_ref().map(|m| m.snapshot_txid).unwrap_or(0);
     let head_txid = newest_txid.unwrap_or(snapshot_txid).max(snapshot_txid);
