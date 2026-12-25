@@ -2607,8 +2607,9 @@ pub async fn flush_db() -> laravel::Result<()> {
 /// keeping sub-millisecond `SyncMode::Batched` speed everywhere else. If `f` returns `Err`, no
 /// flush is performed.
 ///
-/// Returns `Err` if a commit to `prefix` was lost to another writer in the meantime. It may have been
-/// another request's commit: check before you repeat a write that must not happen twice.
+/// Returns `Err` with a text that starts with `LITEBUCKET_LOST_COMMIT` if a commit to `prefix` was lost to
+/// another writer in the meantime. It may have been another request's commit: check before you repeat a
+/// write that must not happen twice. [`with_retry`] doesn't repeat it.
 pub async fn with_durable_commit<T, F, Fut>(
     prefix: impl Into<String>,
     f: F,
@@ -2625,13 +2626,9 @@ where
     tokio::task::spawn_blocking(move || litebucket_vfs::flush_prefix_since(&target, losses))
         .await
         .map_err(|e| laravel::Error::msg(format!("litebucket flush task failed: {e}")))?
-        .map_err(|e| match e {
-            // Not `{e}`: it says "412", so `with_retry` would run `f` again, whose own commits may be safe.
-            litebucket_vfs::VfsError::Fenced => {
-                laravel::Error::msg("litebucket durable flush failed: a commit was lost to another writer")
-            }
-            e => laravel::Error::msg(format!("litebucket durable flush failed: {e}")),
-        })?;
+        // Not `{e}`: it says "412" for a lost commit, so `with_retry` would run `f` again, whose own
+        // commits may be safe.
+        .map_err(|e| laravel::Error::msg(litebucket_vfs::flush_error_message(&e)))?;
     Ok(result)
 }
 
