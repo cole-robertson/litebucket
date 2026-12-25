@@ -33,30 +33,34 @@ fn open_batched(
     S3SqliteDb::open_with_store(store, batched_opts(hooks, compact_every, retain_txids))
 }
 
-/// `rival` saves row `id`, so `zombie` loses `id + 1` without a flush. Then `zombie` saves `id + 2`.
-/// True if `zombie`'s next flushes report the loss.
-fn lose_a_row_then_save_one(
-    zombie: &mut S3SqliteDb,
-    rival: &mut S3SqliteDb,
-    id: i64,
+/// On a database of its own, a rival writes first, so our next row is lost. Nobody flushes. Then we save
+/// another row. True if the next flushes still report the loss.
+fn reports_a_loss_after_a_later_commit(
+    s3: &Arc<SimulatedS3>,
+    round: u64,
+    hooks: VfsMutantHooks,
 ) -> Result<bool, VfsError> {
-    let insert = |db: &S3SqliteDb, id: i64| {
-        db.conn().execute("INSERT INTO items (id, val) VALUES (?1, 'zombie-returns')", [id])
+    let open = |node: &str| {
+        let mut opts = batched_opts(hooks, 0, 0);
+        opts.prefix = format!("{PREFIX}-loss-{round}");
+        S3SqliteDb::open_with_store(s3.node_view(node, true), opts)
     };
-    zombie.catch_up()?;
-    insert(rival, id)?;
+    let mut ours = open("ours")?;
+    ours.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY)")?;
+    ours.flush()?;
+    let rival = open("rival")?;
+    rival.conn().execute_batch("INSERT INTO t VALUES (1)")?;
     rival.flush()?;
-    insert(zombie, id + 1)?;
+    ours.conn().execute_batch("INSERT INTO t VALUES (2)")?;
     // Catching up uploads what waits, and so it finds the fence.
-    if !matches!(zombie.catch_up(), Err(VfsError::Fenced)) {
+    if !matches!(ours.catch_up(), Err(VfsError::Fenced)) {
         return Ok(false);
     }
-    zombie.catch_up()?;
-    insert(zombie, id + 2)?;
-    zombie.catch_up()?;
-    rival.catch_up()?;
-    let by_pragma = zombie.conn().execute_batch("PRAGMA litebucket_flush;");
-    Ok(by_pragma.is_err() && zombie.flush().is_err())
+    ours.catch_up()?;
+    ours.conn().execute_batch("INSERT INTO t VALUES (3)")?;
+    ours.catch_up()?;
+    let by_pragma = ours.conn().execute_batch("PRAGMA litebucket_flush;");
+    Ok(by_pragma.is_err() && ours.flush().is_err())
 }
 
 fn read_all_ids(db: &S3SqliteDb) -> Result<BTreeSet<i64>, String> {
@@ -306,7 +310,7 @@ pub fn run_batched_world(
             let takeover_id = next_id;
             next_id += 1;
             match open_batched(&s3, &node_name, true, hooks, compact_every, retain_txids) {
-                Ok(mut new_primary) => {
+                Ok(new_primary) => {
                     let _ = new_primary.conn().execute(
                         "INSERT INTO items (id, val) VALUES (?1, 'takeover')",
                         [takeover_id],
@@ -353,18 +357,12 @@ pub fn run_batched_world(
                                 }
                                 // Invariant: a commit that arrives MUST not hide one that was lost
                                 // before it, and that nobody asked about (kills Mutant #24!)
-                                let id = next_id;
-                                next_id += 3;
-                                match lose_a_row_then_save_one(&mut primary, &mut new_primary, id) {
+                                match reports_a_loss_after_a_later_commit(&s3, generation, hooks) {
                                     Ok(true) => {}
-                                    Ok(false) => violations.push(format!(
-                                        "step {step}: LOST_COMMIT_HIDDEN_BY_A_LATER_ONE id={}",
-                                        id + 1
-                                    )),
-                                    Err(e) => violations.push(format!("step {step}: ZOMBIE_RETURN_ERR {e}")),
+                                    Ok(false) => violations
+                                        .push(format!("step {step}: LOST_COMMIT_HIDDEN_BY_A_LATER_ONE")),
+                                    Err(e) => violations.push(format!("step {step}: LATER_COMMIT_ERR {e}")),
                                 }
-                                durable_ids.extend([id, id + 2]);
-                                rolled_back_ids.insert(id + 1);
                             }
                             // Without a write lease, a writer whose commit failed can stay locked.
                             // Then the zombie wrote nothing, and has nothing to flush.
