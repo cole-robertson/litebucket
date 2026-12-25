@@ -13813,6 +13813,8 @@ struct S3MainFile {
     shared_reset_gen: u64,
     last_seen_reset_gen: u64,
     recorded_data_read: bool,
+    /// By how much the schema version is shifted in the page 1 that SQLite has.
+    schema_shift: u32,
     sqlite_text: SqliteText,
     /// SQLite synced again after a failed commit: to roll back, or because COMMIT was run again.
     /// Only a commit goes on to `SQLITE_FCNTL_COMMIT_PHASETWO`, which refuses it.
@@ -14205,7 +14207,8 @@ unsafe extern "C" fn main_read(
             f.last_seen_reset_gen = f.shared_reset_gen;
         }
         if i_ofst == 0 {
-            shift_schema_version(&mut out[..avail], g.schema_shift);
+            f.schema_shift = g.schema_shift;
+            shift_schema_version(&mut out[..avail], f.schema_shift);
         }
 
         if avail < req_len {
@@ -14240,10 +14243,10 @@ unsafe extern "C" fn main_write(
             return ffi::SQLITE_IOERR_WRITE;
         }
         let mut src = Cow::Borrowed(unsafe { std::slice::from_raw_parts(buf as *const u8, i_amt as usize) });
-        let mut g = state.inner.lock();
-        if i_ofst == 0 && g.schema_shift != 0 {
-            shift_schema_version(src.to_mut(), g.schema_shift.wrapping_neg());
+        if i_ofst == 0 && f.schema_shift != 0 {
+            shift_schema_version(src.to_mut(), f.schema_shift.wrapping_neg());
         }
+        let mut g = state.inner.lock();
         if g.pin_txid.is_some() {
             return ffi::SQLITE_READONLY;
         }
@@ -16084,6 +16087,7 @@ unsafe extern "C" fn vfs_open(
                 f.shared_reset_gen = init_gen;
                 f.last_seen_reset_gen = init_gen;
                 f.recorded_data_read = false;
+                f.schema_shift = 0;
                 f.sqlite_text = sqlite_text_for(vfs);
                 f.synced_after_failure = false;
                 return ffi::SQLITE_OK;
@@ -16123,6 +16127,7 @@ unsafe extern "C" fn vfs_open(
                     f.shared_reset_gen = init_gen;
                     f.last_seen_reset_gen = init_gen;
                     f.recorded_data_read = false;
+                    f.schema_shift = 0;
                     f.sqlite_text = sqlite_text_for(vfs);
                     f.synced_after_failure = false;
                     return ffi::SQLITE_OK;
