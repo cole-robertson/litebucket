@@ -191,6 +191,46 @@ test('A flush reports a lost commit as its own error, not as a conflict', () => 
   db.close();
 });
 
+test('A process that ends without closing its databases keeps its last commits and its exit code', async () => {
+  // Until its end, only this process has the commits.
+  const app = `
+    import { DatabaseSync } from 'node:sqlite';
+    import { load } from ${JSON.stringify(new URL('../index.mjs', import.meta.url).href)};
+    load();
+    const [prefix, open] = process.argv.slice(-2);
+    globalThis.all = Array.from({ length: +open }, (_, n) => {
+      const db = new DatabaseSync(\`file:\${prefix}/\${n}?vfs=litebucket&sync=batched&write_lease=1&flush_ms=60000\`);
+      db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1)');
+      db.exec('INSERT INTO t VALUES (2)');
+      return db;
+    });
+  `;
+  const ends = [
+    ['', 0],
+    ['process.exit(7)', 7],
+    ["throw new Error('stop')", 1],
+    ["process.on('SIGTERM', () => process.exit(7)); setInterval(() => {}, 1000); process.kill(process.pid, 'SIGTERM')", 7],
+  ];
+  for (const [end, code] of ends) {
+    for (const open of [1, 3]) {
+      const what = `${end || 'nothing left to do'}, ${open} open`;
+      const prefix = `node-exit/${crypto.randomUUID()}`;
+      const args = ['--no-warnings', '--input-type=module', '-e', app + end, '--', prefix, String(open)];
+      const { status, stderr } = spawnSync(process.execPath, args, { encoding: 'utf8', timeout: 60_000 });
+      assert.equal(status, code, `${what}: ${stderr}`);
+      assert.ok(!stderr.includes('[litebucket]'), stderr);
+      for (let n = 0; n < open; n++) {
+        const db = openDatabase(`${prefix}/${n}`, { readOnly: true, diskCacheMb: 0 });
+        assert.equal(db.prepare('SELECT count(*) AS n FROM t').get().n, 2, `${what}: a commit that said OK is missing`);
+        db.close();
+        if (!end) continue; // Node has closed them itself
+        const lease = await fetch(`${mockS3.endpoint}/node-test-bucket/${prefix}/${n}/write_lock.json`);
+        assert.equal((await lease.json()).expires_at_ms, 0, `${what}: the next process has to wait`);
+      }
+    }
+  }
+});
+
 test('Single VFS registration works seamlessly across Node worker_threads', async () => {
   const prefix = `node-worker/${crypto.randomUUID()}`;
   const db = openDatabase(prefix, { sync: 'strict', diskCacheMb: 0 });

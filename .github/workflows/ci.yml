@@ -192,6 +192,7 @@ jobs:
           # Without it, every test that needs the native library is skipped.
           LITEBUCKET_EXT_PATH: ${{ github.workspace }}/target/release/liblitebucket.so
         run: |
+          ruby -Ilib test/test_exit.rb
           ruby -Ilib test/test_json_once.rb
           ruby -Ilib test/test_litebucket.rb
           ruby -Ilib test/test_lost_commits.rb
