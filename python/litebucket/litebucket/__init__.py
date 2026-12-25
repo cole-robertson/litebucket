@@ -12,8 +12,9 @@ import platform
 import sqlite3
 import subprocess
 import sys
+import warnings
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 from urllib.parse import parse_qsl, urlencode
 
 VFS_NAME = "litebucket"
@@ -28,20 +29,27 @@ _DEFAULT_SEARCH_PATHS = (
     "/usr/lib/liblitebucket.so",
 )
 
-_KEY_MAP = {
-    "sync": "sync",
-    "ram_cache_mb": "ram_cache_mb",
-    "disk_cache_mb": "disk_cache_mb",
-    "warmup": "warmup",
-    "hotlist": "hotlist",
-    "pin_txid": "pin_txid",
-    "tenant_key_id": "tenant_key_id",
-    "bucket": "bucket",
-    "write_lease": "write_lease",
-    "poll_interval_ms": "poll_interval_ms",
-    "batch_interval_ms": "batch_interval_ms",
-    "batch_max_dirty_pages": "batch_max_dirty_pages",
+# Names this package used to document. The VFS never read them.
+_RENAMED_OPTIONS = {
+    "poll_interval_ms": "refresh_ms",
+    "batch_interval_ms": "flush_ms",
+    "batch_max_dirty_pages": "flush_max_pages",
 }
+
+# Every URI key the VFS reads, plus SQLite's own. Anything else has no effect, so it gets a warning.
+_URI_KEYS = frozenset(
+    """
+    advertise_addr async_compact at auto_refresh base bucket cache_pages chunk_pages compact_every
+    disk_cache_dir disk_cache_mb disk_cache_persistent endpoint envelope flush_max_pages flush_ms
+    hotlist isolated max_unflushed_mb overlay overlay_create pin_txid prefix ram_cache_mb readahead
+    refresh_ms retain_hours retain_txids shared spill_pages sync sync_mode tenant_key_id txid warmup
+    write_lease write_lease_ttl_ms
+    cache immutable mode modeof nolock psow vfs
+    """.split()
+)
+
+# As in the Ruby and Laravel packages. Without it a strict read asks S3 for new commits every time.
+_DEFAULT_REFRESH_MS = "500"
 
 
 def _native_lib_filename() -> str:
@@ -273,6 +281,25 @@ def _sanitize_prefix(prefix: str) -> str:
     return cleaned
 
 
+def _build_uri(clean_prefix: str, options: Iterable[tuple[str, str]]) -> str:
+    given = list(options)
+    names = {k for k, _ in given}
+    params: list[tuple[str, str]] = [("vfs", VFS_NAME)]
+    for k, v in given:
+        name = _RENAMED_OPTIONS.get(k, k)
+        if name != k and name in names:
+            continue  # the real name wins
+        if name not in _URI_KEYS:
+            warnings.warn(f"LiteBucket has no option {k!r}; it is ignored", stacklevel=3)
+        params.append((name, v))
+    sent = {k for k, _ in params}
+    # A pinned or overlay database never changes under the reader, so it has nothing to refresh.
+    fixed = sent & {"pin_txid", "overlay", "overlay_create", "base", "at", "txid"}
+    if not fixed and "refresh_ms" not in sent and not os.environ.get("LITEBUCKET_REFRESH_MS"):
+        params.append(("refresh_ms", _DEFAULT_REFRESH_MS))
+    return f"file:{clean_prefix}?{urlencode(params)}"
+
+
 def database_uri(
     prefix: str,
     *,
@@ -281,18 +308,15 @@ def database_uri(
 ) -> str:
     """Build a SQLite URI (`file:<prefix>?vfs=litebucket&...`) for ``sqlite3.connect(..., uri=True)``."""
     clean = _sanitize_prefix(prefix)
-    params: list[tuple[str, str]] = [("vfs", VFS_NAME)]
-    if read_only:
-        params.append(("mode", "ro"))
+    params: list[tuple[str, str]] = [("mode", "ro")] if read_only else []
     for k, raw in options.items():
         if raw is None:
             continue
-        mapped = _KEY_MAP.get(k, k)
         if isinstance(raw, bool):
-            params.append((mapped, "1" if raw else "0"))
+            params.append((k, "1" if raw else "0"))
         else:
-            params.append((mapped, str(raw)))
-    return f"file:{clean}?{urlencode(params)}"
+            params.append((k, str(raw)))
+    return _build_uri(clean, params)
 
 
 def parse_database_url(url: str | None) -> str | None:
@@ -309,7 +333,7 @@ def parse_database_url(url: str | None) -> str | None:
     else:
         raw_prefix, raw_query = rest, ""
     clean = _sanitize_prefix(raw_prefix)
-    params: list[tuple[str, str]] = [("vfs", VFS_NAME)]
+    params: list[tuple[str, str]] = []
     if raw_query:
         # A native overlay URL contains a literal absolute path, not form data.
         if "overlay=" in raw_query:
@@ -317,7 +341,7 @@ def parse_database_url(url: str | None) -> str | None:
         for k, v in parse_qsl(raw_query, keep_blank_values=True):
             if k != "vfs":
                 params.append((k, v))
-    return f"file:{clean}?{urlencode(params)}"
+    return _build_uri(clean, params)
 
 
 def open_database(
@@ -332,6 +356,10 @@ def open_database(
     if str(prefix_or_url).strip().startswith("litebucket://"):
         uri = parse_database_url(prefix_or_url)
         assert uri is not None
+        if read_only or options:
+            warnings.warn(
+                "options are ignored for a litebucket:// URL; put them in the URL", stacklevel=2
+            )
     else:
         uri = database_uri(prefix_or_url, read_only=read_only, **options)
     return sqlite3.connect(uri, uri=True, check_same_thread=check_same_thread)

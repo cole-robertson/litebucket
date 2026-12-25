@@ -22,6 +22,16 @@ console.log('txid:', effectiveTxid('myapp/primary'));
 branch('myapp/primary', 'myapp/pr-42');
 ```
 
+### How current is a read?
+
+A read can be up to about 500 ms behind a commit made by **another process**: another replica, or another worker process of the same app. Commits made in your own process, worker threads included, show up at once on every connection. A write always looks for newer commits before it starts.
+
+- `refreshMs: 0` checks S3 before every read. Reads are then always current, but each `SELECT` outside a transaction blocks the event loop for one S3 request (about 40 ms from a nearby region) and is billed as one LIST.
+- A larger `refreshMs`, or `LITEBUCKET_REFRESH_MS`, asks less often.
+- If you read and then write in one transaction while other processes also write, start it with `BEGIN IMMEDIATE`. After a plain `BEGIN`, the write can fail with `database is locked` because the read was behind, and you have to run the transaction again. That connection then checks S3 before every read until the other process has been quiet for 5 s.
+- With `writeLease: true`, a process that doesn't hold the lease refreshes in the background. It slows down to once every 4 s while nothing changes and stops after 30 s without a query, so the first read after that can be older.
+- `openDatabase` waits up to 5 s for a busy database. If you pass `databaseUri(...)` to `new DatabaseSync()` yourself, set its `timeout` option too.
+
 ## Local overlays
 
 Use an existing SQLite file or a `litebucket://prod/main` source with read-only credentials. Close the connection before changing save states or running another process.

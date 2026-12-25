@@ -1081,6 +1081,8 @@ pub struct S3VfsOptions {
     /// If `true`, refreshes LTX metadata from S3 automatically whenever SQLite takes a SHARED lock.
     pub auto_refresh_on_lock: bool,
     /// Minimum milliseconds between automatic `xLock(SHARED)` refreshes (0 = every lock).
+    /// In `Strict` mode without a write lease this is also the longest a read can lag: once it has
+    /// passed, the next read waits for the refresh. Otherwise the refresh runs in the background.
     pub refresh_interval_ms: u64,
     /// `Strict` (synchronous S3 PUT per COMMIT) vs `Batched` (sub-ms local commits flushed asynchronously).
     pub sync_mode: SyncMode,
@@ -1290,6 +1292,7 @@ pub fn s3_prefix_exists_and_prefetch(
 
 /// Remove any stashed existence/list prefetch entries for `prefix` (called on tenant shred/delete).
 pub fn invalidate_prefetched_prefix(prefix: &str) {
+    note_process_write(prefix);
     let trimmed = prefix.trim_matches('/');
     if trimmed.is_empty() {
         return;
@@ -1482,6 +1485,11 @@ struct DbInner {
     auto_refresh_on_lock: bool,
     refresh_interval_ms: u64,
     last_refresh: Option<Instant>,
+    /// This process's write counter for `prefix` and the count this view has caught up to.
+    /// Only set for databases opened by URI, where each pooled connection can have its own view.
+    process_writes: Option<(Arc<AtomicU64>, u64)>,
+    /// Until then every read checks for newer commits, as with `refresh_interval_ms = 0`.
+    check_reads_until: Option<Instant>,
     standby_unchanged_polls: u32,
     sync_mode: SyncMode,
     flush_interval_ms: u64,
@@ -2383,6 +2391,30 @@ impl DbInner {
         self.last_refresh = Some(Instant::now());
         self.sync_fast_read();
         Ok(())
+    }
+
+    /// Strict without a lease: nothing refreshes this view in the background and no lease keeps
+    /// other writers out, so `refresh_interval_ms` is enforced by the locks themselves.
+    fn locks_enforce_refresh(&self) -> bool {
+        self.sync_mode == SyncMode::Strict
+            && !self.write_lease_enabled
+            && self.auto_refresh_on_lock
+            && self.refresh_interval_ms > 0
+    }
+
+    fn refresh_due(&self) -> bool {
+        self.check_reads_until.is_some_and(|t| Instant::now() < t)
+            || self
+                .last_refresh
+                .map(|t| t.elapsed() >= Duration::from_millis(self.refresh_interval_ms))
+                .unwrap_or(true)
+    }
+
+    /// Another view in this process has written to this prefix since this one last caught up.
+    fn behind_this_process(&self) -> bool {
+        self.process_writes
+            .as_ref()
+            .is_some_and(|(counter, seen)| counter.load(Ordering::SeqCst) != *seen)
     }
 
     /// Incrementally discover and index all LTX files with `txid > current_txid` (up to `pin_txid`).
@@ -8338,7 +8370,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         g.sync_fast_read();
         drop(g);
         if res.is_ok() {
-            fire_commit_push_hook(&prefix, next_txid);
+            publish_local_commit(inner, &prefix, next_txid);
         }
         res
     } else if g.sync_mode == SyncMode::Batched {
@@ -8711,7 +8743,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         g.sync_fast_read();
         drop(g);
         if res.is_ok() {
-            fire_commit_push_hook(&prefix, next_txid);
+            publish_local_commit(inner, &prefix, next_txid);
         }
         res
     }
@@ -9146,7 +9178,7 @@ fn flush_staged_unlocked_impl(
             g.standby_unchanged_polls = 0;
             g.maybe_auto_compact();
             drop(g);
-            fire_commit_push_hook(&prefix, next_txid);
+            publish_local_commit(inner, &prefix, next_txid);
             Ok(true)
         }
         Err(VfsError::Fenced) => {
@@ -10049,6 +10081,7 @@ fn ensure_write_lease_unlocked(
     shared_commits: u64,
     shared_reset_gen: u64,
     last_seen_reset_gen: u64,
+    head_checked: bool,
 ) -> Result<(), c_int> {
     let held_reserved_before = prev_lock >= ffi::SQLITE_LOCK_RESERVED;
     let release_tentative_writer = |g: &mut DbInner| {
@@ -10105,6 +10138,40 @@ fn ensure_write_lease_unlocked(
             }
             g.writer_owner = Some(file_id);
             g.writer_lock_level = g.writer_lock_level.max(ffi::SQLITE_LOCK_RESERVED);
+            if !held_reserved_before
+                && !head_checked
+                && g.pin_txid.is_none()
+                && g.locks_enforce_refresh()
+            {
+                // The read lock used a view up to `refresh_interval_ms` old. A write on an old view
+                // would only fail its CAS at commit, so look for newer commits now, while SQLite
+                // can still retry. An S3 error is left for the commit itself to report.
+                let s3 = Arc::clone(&g.s3);
+                let ltx_prefix = g.ltx_prefix();
+                let base_txid = g.current_txid;
+                let start_after = (base_txid > 0).then(|| g.ltx_key(base_txid));
+                drop(g);
+                let listed = s3.list_prefix_after(&ltx_prefix, start_after.as_deref());
+                g = inner.lock();
+                let newer = listed.as_ref().is_ok_and(|objs| {
+                    objs.iter()
+                        .any(|o| parse_txid_from_key(&o.key).is_some_and(|t| t > base_txid))
+                });
+                if newer
+                    || g.pending_refresh.is_some()
+                    || last_seen_reset_gen != g.pager_reset_gen
+                    || (prev_lock >= ffi::SQLITE_LOCK_SHARED && g.commits != shared_commits)
+                {
+                    if newer {
+                        g.last_refresh = None;
+                    }
+                    release_tentative_writer(&mut g);
+                    return Err(ffi::SQLITE_BUSY);
+                }
+                if listed.is_ok() {
+                    g.last_refresh = Some(Instant::now());
+                }
+            }
             g.writer_base_commits = Some(g.commits);
             g.writer_base_reset_gen = Some(g.pager_reset_gen);
             return Ok(());
@@ -10837,6 +10904,53 @@ pub fn set_commit_push_hook(hook: Option<CommitPushHook>) {
         .write() = hook;
 }
 
+type ProcessWriteCounters = Mutex<HashMap<String, Weak<AtomicU64>>>;
+
+fn process_write_counters() -> &'static ProcessWriteCounters {
+    static COUNTERS: OnceLock<ProcessWriteCounters> = OnceLock::new();
+    COUNTERS.get_or_init(Default::default)
+}
+
+/// The counter of writes this process has made to `prefix`, with its current value. Views of the
+/// same prefix share it, so a connection knows to catch up when another one here has committed.
+fn process_write_counter(prefix: &str) -> (Arc<AtomicU64>, u64) {
+    let key = prefix.trim_matches('/');
+    let mut map = process_write_counters().lock();
+    let counter = match map.get(key).and_then(Weak::upgrade) {
+        Some(counter) => counter,
+        None => {
+            map.retain(|_, w| w.strong_count() > 0);
+            let counter = Arc::new(AtomicU64::new(0));
+            map.insert(key.to_string(), Arc::downgrade(&counter));
+            counter
+        }
+    };
+    let seen = counter.load(Ordering::SeqCst);
+    (counter, seen)
+}
+
+/// Record that this process changed `prefix`. Returns the count before this write, or `None` when
+/// no view opened by URI is watching the prefix.
+fn note_process_write(prefix: &str) -> Option<u64> {
+    let counter = process_write_counters()
+        .lock()
+        .get(prefix.trim_matches('/'))
+        .and_then(Weak::upgrade)?;
+    Some(counter.fetch_add(1, Ordering::SeqCst))
+}
+
+/// Tell this process and its peers about a commit that is durable in S3/R2.
+fn publish_local_commit(inner: &Arc<Mutex<DbInner>>, prefix: &str, txid: u64) {
+    if let Some(before) = note_process_write(prefix)
+        && let Some((_, seen)) = inner.lock().process_writes.as_mut()
+        && *seen == before
+    {
+        // The committing view already holds its own commit.
+        *seen = before + 1;
+    }
+    fire_commit_push_hook(prefix, txid);
+}
+
 pub(crate) fn fire_commit_push_hook(prefix: &str, txid: u64) {
     let hook = COMMIT_PUSH_HOOK
         .get()
@@ -11554,6 +11668,8 @@ impl DbInner {
             auto_refresh_on_lock: opts.auto_refresh_on_lock,
             refresh_interval_ms: opts.refresh_interval_ms,
             last_refresh: None,
+            process_writes: None,
+            check_reads_until: None,
             standby_unchanged_polls: 0,
             sync_mode: opts.sync_mode,
             flush_interval_ms: opts.flush_interval_ms,
@@ -12584,6 +12700,19 @@ struct S3MainFile {
     shared_reset_gen: u64,
     last_seen_reset_gen: u64,
     recorded_data_read: bool,
+    /// This SHARED lock waited for a refresh, so a write that follows need not check again.
+    head_checked: bool,
+    /// Set when a write was refused because its view was old: the thread, and how often SQLite had
+    /// slept on it by then.
+    refused_write: Option<(std::thread::ThreadId, u64)>,
+}
+
+/// After a transaction failed because its read was old, check on every read for this long.
+const CHECK_READS_AFTER_REFUSED_WRITE: Duration = Duration::from_secs(5);
+
+thread_local! {
+    /// How often SQLite's busy handler has slept on this thread.
+    static BUSY_SLEEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[repr(C)]
@@ -13142,7 +13271,12 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                 f.shared_commits,
                 f.shared_reset_gen,
                 f.last_seen_reset_gen,
+                f.head_checked,
             ) {
+                if state.inner.lock().last_refresh.is_none() {
+                    f.refused_write =
+                        Some((std::thread::current().id(), BUSY_SLEEPS.with(|n| n.get())));
+                }
                 return rc;
             }
             let (final_level, snap_commits, snap_reset_gen, busy_for_readers) = {
@@ -13174,7 +13308,7 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
         }
 
         if prev == ffi::SQLITE_LOCK_NONE && e_lock >= ffi::SQLITE_LOCK_SHARED {
-            let (bg_refresh_arc, snap_commits, snap_reset_gen, is_empty_db) = {
+            let (bg_refresh_arc, snap_commits, snap_reset_gen, is_empty_db, head_checked) = {
                 let mut g = state.inner.lock();
                 // Reject new SHARED locks while another connection holds PENDING (draining
                 // existing readers before EXCLUSIVE) or is in its brief commit-publish window;
@@ -13187,6 +13321,15 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                     return ffi::SQLITE_BUSY;
                 }
                 g.last_activity_at = Instant::now();
+                // SQLite retries a refused write by itself when nothing was read before it, and
+                // sleeps first. If it did not sleep, a transaction that read and then wrote has
+                // failed in the app. Another process is writing, so stop reading old views for now.
+                if let Some((thread, sleeps)) = f.refused_write.take()
+                    && (thread != std::thread::current().id()
+                        || sleeps == BUSY_SLEEPS.with(|n| n.get()))
+                {
+                    g.check_reads_until = Some(Instant::now() + CHECK_READS_AFTER_REFUSED_WRITE);
+                }
                 let idle_for_swap = g.shared_readers.is_empty()
                     && g.writer_owner.is_none()
                     && !g.has_staged()
@@ -13208,26 +13351,46 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                 let force_fence_catchup = g.fenced
                     && ((g.sync_mode == SyncMode::Strict && g.auto_refresh_on_lock)
                         || g.write_lease_enabled);
+                let mut head_checked = false;
                 let bg = if (g.auto_refresh_on_lock || force_fence_catchup)
                     && g.pin_txid.is_none()
                     && !g.has_staged()
                     && g.flushing_pages.is_empty()
                 {
-                    if (force_fence_catchup || g.refresh_interval_ms == 0) && idle_for_swap {
+                    let must_refresh = force_fence_catchup
+                        || g.refresh_interval_ms == 0
+                        || g.behind_this_process();
+                    if (must_refresh || g.locks_enforce_refresh() && g.refresh_due())
+                        && idle_for_swap
+                    {
                         if !needs_reload_sync {
-                            let _ = g.catch_up_inner_opts(force_fence_catchup);
+                            // Read the count first: a commit during the refresh must stay unseen.
+                            let count = g
+                                .process_writes
+                                .as_ref()
+                                .map(|(counter, _)| counter.load(Ordering::SeqCst));
+                            let caught_up = g.catch_up_inner_opts(force_fence_catchup);
+                            head_checked = caught_up.is_ok();
+                            if caught_up.is_ok_and(|commits| commits > 0)
+                                && g.check_reads_until.is_some_and(|t| Instant::now() < t)
+                            {
+                                // The other process is still at it.
+                                g.check_reads_until =
+                                    Some(Instant::now() + CHECK_READS_AFTER_REFUSED_WRITE);
+                            }
+                            if head_checked
+                                && let Some((_, seen)) = g.process_writes.as_mut()
+                            {
+                                *seen = count.unwrap_or(*seen);
+                            }
                         }
                         None
-                    } else if force_fence_catchup || g.refresh_interval_ms == 0 {
+                    } else if must_refresh {
                         // Another reader currently holds SHARED: fetch off-lock and defer swap
                         // until all readers unlock!
                         Some(Arc::clone(&state.inner))
                     } else {
-                        let due = g
-                            .last_refresh
-                            .map(|t| t.elapsed() >= Duration::from_millis(g.refresh_interval_ms))
-                            .unwrap_or(true);
-                        if due {
+                        if g.refresh_due() {
                             g.last_refresh = Some(Instant::now());
                             Some(Arc::clone(&state.inner))
                         } else {
@@ -13239,9 +13402,10 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                 };
                 let is_empty_db = g.effective_pages_for(false) == 0;
                 g.shared_readers.insert(file_id);
-                (bg, g.commits, g.pager_reset_gen, is_empty_db)
+                (bg, g.commits, g.pager_reset_gen, is_empty_db, head_checked)
             };
             f.lock_level = e_lock;
+            f.head_checked = head_checked;
             f.shared_commits = snap_commits;
             f.shared_reset_gen = snap_reset_gen;
             if is_empty_db {
@@ -14408,6 +14572,8 @@ fn open_dynamic_uri_state(
         .max(16);
 
     let s3_store: Arc<dyn BlockingObjectStore> = client;
+    // Read before the index loads, so a commit that lands during the load still counts as newer.
+    let process_writes = Some(process_write_counter(&prefix));
     let mut inner = DbInner {
         local: None,
         s3: Arc::clone(&s3_store),
@@ -14419,6 +14585,8 @@ fn open_dynamic_uri_state(
         auto_refresh_on_lock: auto_refresh,
         refresh_interval_ms,
         last_refresh: None,
+        process_writes,
+        check_reads_until: None,
         standby_unchanged_polls: 0,
         sync_mode,
         flush_interval_ms,
@@ -14700,6 +14868,8 @@ unsafe extern "C" fn vfs_open(
                 f.shared_reset_gen = init_gen;
                 f.last_seen_reset_gen = init_gen;
                 f.recorded_data_read = false;
+                f.head_checked = false;
+                f.refused_write = None;
                 return ffi::SQLITE_OK;
             }
             // Dynamic URI open (used by sqlx / Laravel Rust / Rails / Python / Ruby / sqlite3 CLI!)
@@ -14737,6 +14907,8 @@ unsafe extern "C" fn vfs_open(
                     f.shared_reset_gen = init_gen;
                     f.last_seen_reset_gen = init_gen;
                     f.recorded_data_read = false;
+                    f.head_checked = false;
+                    f.refused_write = None;
                     return ffi::SQLITE_OK;
                 }
                 Err(e) => {
@@ -14827,6 +14999,7 @@ unsafe extern "C" fn vfs_randomness(
 }
 
 unsafe extern "C" fn vfs_sleep(_vfs: *mut ffi::sqlite3_vfs, microseconds: c_int) -> c_int {
+    BUSY_SLEEPS.with(|n| n.set(n.get() + 1));
     if microseconds > 0 {
         std::thread::sleep(std::time::Duration::from_micros(microseconds as u64));
     }
@@ -15212,14 +15385,118 @@ mod tests {
         // A advances head while B's 60s refresh window is still active
         a.conn().execute("INSERT INTO items VALUES (2, 'b')", []).unwrap();
 
-        // B attempts write -> hits 412 fence (SQLITE_BUSY)
-        let err = b.conn().execute("INSERT INTO items VALUES (3, 'c')", []);
-        assert!(err.is_err(), "stale writer B must be fenced by 412");
+        // B starts a write at the head, then A commits first -> B hits 412 fence (SQLITE_BUSY)
+        b.conn().busy_timeout(Duration::from_secs(5)).unwrap();
+        b.conn().execute_batch("BEGIN IMMEDIATE; INSERT INTO items VALUES (3, 'c');").unwrap();
+        a.conn().execute("INSERT INTO items VALUES (4, 'd')", []).unwrap();
+        assert!(b.conn().execute_batch("COMMIT").is_err(), "stale writer B must be fenced by 412");
+        b.conn().execute_batch("ROLLBACK").unwrap();
 
         // Immediately retrying on B MUST bypass the 60s refresh_ms window via force_fence_catchup and succeed!
         b.conn().execute("INSERT INTO items VALUES (3, 'c')", []).unwrap();
         let n_final: i64 = b.conn().query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0)).unwrap();
-        assert_eq!(n_final, 3);
+        assert_eq!(n_final, 4);
+    }
+
+    /// Two strict views of one prefix without a lease, like two app processes that pass `refresh_ms`.
+    fn two_strict_views(prefix: &str, refresh_ms: u64) -> (Arc<MemStore>, S3SqliteDb, S3SqliteDb) {
+        let store = Arc::new(MemStore::default());
+        let open = || {
+            let mut opts = S3VfsOptions::new(prefix);
+            opts.auto_refresh_on_lock = true;
+            opts.refresh_interval_ms = refresh_ms;
+            let db = S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
+            // As in Python's sqlite3. The Rust API's own default here is 0, which never retries.
+            db.conn().busy_timeout(Duration::from_secs(5)).unwrap();
+            db
+        };
+        let a = open();
+        a.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);").unwrap();
+        let b = open();
+        assert_eq!(count_t(&b), 1);
+        (store, a, b)
+    }
+
+    fn count_t(db: &S3SqliteDb) -> i64 {
+        db.conn().query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn strict_read_past_refresh_ms_is_current_and_reads_inside_it_are_free() {
+        let (store, a, b) = two_strict_views("refresh-bound", 300);
+        a.conn().execute("INSERT INTO t VALUES (2)", []).unwrap();
+        std::thread::sleep(Duration::from_millis(320));
+        // The first read after the window must itself be current, not just start a refresh.
+        assert_eq!(count_t(&b), 2);
+        b.state.inner.lock().refresh_interval_ms = 60_000; // however slow this machine is
+        let lists = store.list_after_used.load(Ordering::Relaxed);
+        for _ in 0..20 {
+            assert_eq!(count_t(&b), 2);
+        }
+        assert_eq!(store.list_after_used.load(Ordering::Relaxed), lists);
+    }
+
+    #[test]
+    fn strict_writer_on_an_old_view_catches_up_instead_of_failing() {
+        let (store, a, b) = two_strict_views("refresh-write", 60_000);
+        for i in 1..=5 {
+            a.conn().execute("INSERT INTO t VALUES (?1)", [i * 10]).unwrap();
+            b.conn().execute("INSERT INTO t VALUES (?1)", [i * 10 + 1]).unwrap();
+        }
+        assert_eq!(count_t(&b), 11);
+        assert_eq!(b.stats().fenced_events + a.stats().fenced_events, 0);
+        // A write with nobody else writing still costs exactly one LIST.
+        let lists = store.list_after_used.load(Ordering::Relaxed);
+        b.conn().execute("INSERT INTO t VALUES (100)", []).unwrap();
+        assert_eq!(store.list_after_used.load(Ordering::Relaxed), lists + 1);
+    }
+
+    #[test]
+    fn after_a_failed_read_then_write_transaction_reads_are_current_for_a_while() {
+        let (store, a, b) = two_strict_views("refresh-refused", 60_000);
+        let read_then_write = |id: i64| {
+            let res = b.conn().execute_batch(&format!(
+                "BEGIN; SELECT count(*) FROM t; INSERT INTO t VALUES ({id}); COMMIT"
+            ));
+            if res.is_err() {
+                b.conn().execute_batch("ROLLBACK").unwrap();
+            }
+            res.is_ok()
+        };
+        a.conn().execute("INSERT INTO t VALUES (10)", []).unwrap();
+        assert!(!read_then_write(11), "the read was behind, and SQLite cannot retry it alone");
+        for i in 2..=6 {
+            a.conn().execute("INSERT INTO t VALUES (?1)", [i * 10]).unwrap();
+            assert!(read_then_write(i * 10 + 1), "only the first one may fail");
+        }
+        b.state.inner.lock().check_reads_until = None;
+
+        // A write SQLite retries by itself did not fail for anyone, so reads stay cheap.
+        a.conn().execute("INSERT INTO t VALUES (100)", []).unwrap();
+        b.conn().execute("INSERT INTO t VALUES (101)", []).unwrap();
+        let lists = store.list_after_used.load(Ordering::Relaxed);
+        count_t(&b);
+        assert_eq!(store.list_after_used.load(Ordering::Relaxed), lists);
+    }
+
+    #[test]
+    fn views_in_one_process_see_each_others_commits_inside_refresh_ms() {
+        let (store, a, b) = two_strict_views("refresh-own", 60_000);
+        for db in [&a, &b] {
+            db.state.inner.lock().process_writes = Some(process_write_counter("refresh-own"));
+        }
+        for i in 2..=6 {
+            a.conn().execute("INSERT INTO t VALUES (?1)", [i]).unwrap();
+            assert_eq!(count_t(&b), i);
+        }
+        // Neither the committer nor a view that has caught up asks again.
+        let lists = store.list_after_used.load(Ordering::Relaxed);
+        assert_eq!((count_t(&a), count_t(&b)), (6, 6));
+        assert_eq!(store.list_after_used.load(Ordering::Relaxed), lists);
+        // Promote and merge write to a prefix without going through its open views.
+        invalidate_prefetched_prefix("refresh-own/");
+        count_t(&b);
+        assert_eq!(store.list_after_used.load(Ordering::Relaxed), lists + 1);
     }
 
     #[test]
@@ -17085,7 +17362,7 @@ mod tests {
         opts.write_lease = true;
         let db = S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
         db.state.inner.lock().yielding = true;
-        let rc = ensure_write_lease_unlocked(&db.state.inner, 1, ffi::SQLITE_LOCK_NONE, 0, 0, 0);
+        let rc = ensure_write_lease_unlocked(&db.state.inner, 1, ffi::SQLITE_LOCK_NONE, 0, 0, 0, false);
         assert_eq!(rc, Err(ffi::SQLITE_BUSY));
         db.state.inner.lock().yielding = false;
 

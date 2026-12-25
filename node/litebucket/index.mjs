@@ -143,6 +143,48 @@ function sanitizePrefix(prefix) {
   return cleaned;
 }
 
+// Every URI key the VFS reads, plus SQLite's own. Anything else has no effect, so it gets a warning.
+const URI_KEYS = new Set(
+  `advertise_addr async_compact at auto_refresh base bucket cache_pages chunk_pages compact_every
+  disk_cache_dir disk_cache_mb disk_cache_persistent endpoint envelope flush_max_pages flush_ms
+  hotlist isolated max_unflushed_mb overlay overlay_create pin_txid prefix ram_cache_mb readahead
+  refresh_ms retain_hours retain_txids shared spill_pages sync sync_mode tenant_key_id txid warmup
+  write_lease write_lease_ttl_ms
+  cache immutable mode modeof nolock psow vfs`.split(/\s+/)
+);
+
+// Names this package used to document. The VFS never read them.
+const RENAMED_KEYS = {
+  poll_interval_ms: 'refresh_ms',
+  batch_interval_ms: 'flush_ms',
+  batch_max_dirty_pages: 'flush_max_pages',
+};
+
+// A pinned or overlay database never changes under the reader, so it has nothing to refresh.
+const FIXED_VIEW_KEYS = ['pin_txid', 'overlay', 'overlay_create', 'base', 'at', 'txid'];
+
+// As in the Ruby and Laravel packages. Without it a strict read asks S3 for new commits every time.
+const DEFAULT_REFRESH_MS = '500';
+
+function finishUri(cleanPrefix, params) {
+  for (const [old, name] of Object.entries(RENAMED_KEYS)) {
+    if (!params.has(old)) continue;
+    if (!params.has(name)) params.set(name, params.get(old)); // else the real name wins
+    params.delete(old);
+  }
+  for (const k of new Set(params.keys())) {
+    if (!URI_KEYS.has(k)) process.emitWarning(`LiteBucket has no option "${k}"; it is ignored`);
+  }
+  if (
+    !params.has('refresh_ms') &&
+    !process.env.LITEBUCKET_REFRESH_MS &&
+    !FIXED_VIEW_KEYS.some((k) => params.has(k))
+  ) {
+    params.set('refresh_ms', DEFAULT_REFRESH_MS);
+  }
+  return `file:${cleanPrefix}?${params.toString()}`;
+}
+
 /**
  * Build a `node:sqlite` URI that opens `prefix` with the LiteBucket Cloud VFS.
  *
@@ -168,6 +210,9 @@ export function databaseUri(prefix, options = {}) {
     envelope: 'envelope',
     bucket: 'bucket',
     writeLease: 'write_lease',
+    refreshMs: 'refresh_ms',
+    flushMs: 'flush_ms',
+    flushMaxPages: 'flush_max_pages',
     pollIntervalMs: 'poll_interval_ms',
     batchIntervalMs: 'batch_interval_ms',
     batchMaxDirtyPages: 'batch_max_dirty_pages',
@@ -187,7 +232,7 @@ export function databaseUri(prefix, options = {}) {
     }
   }
 
-  return `file:${cleanPrefix}?${params.toString()}`;
+  return finishUri(cleanPrefix, params);
 }
 
 /**
@@ -217,7 +262,7 @@ export function parseDatabaseUrl(url) {
       if (k !== 'vfs') params.append(k, v);
     }
   }
-  return `file:${cleanPrefix}?${params.toString()}`;
+  return finishUri(cleanPrefix, params);
 }
 
 /**
@@ -230,11 +275,14 @@ export function parseDatabaseUrl(url) {
  */
 export function openDatabase(prefixOrUrl, options = {}) {
   load();
-  const uri =
-    String(prefixOrUrl).trim().startsWith('litebucket://')
-      ? parseDatabaseUrl(prefixOrUrl)
-      : databaseUri(prefixOrUrl, options);
-  return new DatabaseSync(uri);
+  const isUrl = String(prefixOrUrl).trim().startsWith('litebucket://');
+  if (isUrl && Object.keys(options).length > 0) {
+    process.emitWarning('options are ignored for a litebucket:// URL; put them in the URL');
+  }
+  const uri = isUrl ? parseDatabaseUrl(prefixOrUrl) : databaseUri(prefixOrUrl, options);
+  // A write that finds a newer commit is retried by SQLite, but only if it may wait. Node's own
+  // default is 0; this is the default of Python's sqlite3.
+  return new DatabaseSync(uri, { timeout: 5000 });
 }
 
 export function effectiveTxid(prefix = null) {

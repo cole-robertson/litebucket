@@ -24,7 +24,7 @@ use crate::world_chunked_large::run_chunked_large_world;
 use crate::world_lease::run_lease_world;
 use crate::world_multitenant::run_multitenant_world;
 use crate::world_pooled_chaos::run_pooled_chaos_world;
-use crate::world_vfs::{WorldOutcome, run_vfs_world};
+use crate::world_vfs::{WorldOutcome, run_vfs_refresh_world, run_vfs_world};
 use crate::world_virtual_branch::run_virtual_branch_world;
 use crate::world_wal_replicator::run_wal_replicator_world;
 use crate::world_write_lease::run_write_lease_world;
@@ -34,8 +34,8 @@ fn usage() -> ! {
         "litebucket-sim — Deterministic Simulation Testing (DST) & Mutation Suite for LiteBucket
 
 Usage:
-  litebucket-sim run --world <vfs|lease|multitenant|batched|write_lease|chunked_large|pooled_chaos|virtual_branch|wal_replicator|all> [--seeds START..END] [--steps N] [--fault-503 PM] [--ambiguous-put PM]
-  litebucket-sim replay --world <vfs|lease|multitenant|batched|write_lease|chunked_large|pooled_chaos|virtual_branch|wal_replicator> --seed N [--steps N] [--trace]
+  litebucket-sim run --world <vfs|vfs_refresh|lease|multitenant|batched|write_lease|chunked_large|pooled_chaos|virtual_branch|wal_replicator|all> [--seeds START..END] [--steps N] [--fault-503 PM] [--ambiguous-put PM]
+  litebucket-sim replay --world <vfs|vfs_refresh|lease|multitenant|batched|write_lease|chunked_large|pooled_chaos|virtual_branch|wal_replicator> --seed N [--steps N] [--trace]
   litebucket-sim mutate [--seeds N]"
     );
     std::process::exit(2);
@@ -55,6 +55,7 @@ fn parse_seed_range(s: &str) -> (u64, u64) {
 fn run_one(world: &str, seed: u64, steps: usize, faults: SimFaultConfig, trace: bool) -> WorldOutcome {
     match world {
         "vfs" => run_vfs_world(seed, steps, faults, VfsMutantHooks::default(), trace),
+        "vfs_refresh" => run_vfs_refresh_world(seed, steps, faults, VfsMutantHooks::default(), trace),
         "lease" => run_lease_world(seed, steps, faults, false, trace),
         "multitenant" => run_multitenant_world(seed, steps, faults, VfsMutantHooks::default(), trace),
         "batched" => run_batched_world(seed, steps, faults, VfsMutantHooks::default(), trace),
@@ -128,6 +129,7 @@ fn main() {
             let worlds: Vec<&str> = if world == "all" {
                 vec![
                     "vfs",
+                    "vfs_refresh",
                     "lease",
                     "multitenant",
                     "batched",
