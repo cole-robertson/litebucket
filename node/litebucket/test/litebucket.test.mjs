@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { DatabaseSync } from 'node:sqlite';
@@ -88,14 +88,50 @@ test('URL parsing, URI builder, and dual-load extension idempotency', () => {
   assert.equal(p1, p2);
   assert.equal(p1, libraryPath());
 
-  assert.equal(databaseUri('myapp/primary', { sync: 'strict', ramCacheMb: 64 }), 'file:myapp/primary?vfs=litebucket&sync=strict&ram_cache_mb=64');
+  assert.equal(databaseUri('myapp/primary', { sync: 'strict', ramCacheMb: 64 }), 'file:myapp/primary?vfs=litebucket&sync=strict&ram_cache_mb=64&refresh_ms=500');
   assert.equal(
     parseDatabaseUrl('litebucket://prod/main?sync=strict&hotlist=1#frag'),
-    'file:prod/main?vfs=litebucket&sync=strict&hotlist=1'
+    'file:prod/main?vfs=litebucket&sync=strict&hotlist=1&refresh_ms=500'
   );
   assert.equal(parseDatabaseUrl('sqlite://local.db'), null);
   assert.throws(() => databaseUri('../escape'), /traversal/i);
   assert.throws(() => parseDatabaseUrl('litebucket://a/../b'), /traversal/i);
+});
+
+test('refresh default, renamed options and unknown options', async () => {
+  const query = (uri) => Object.fromEntries(new URLSearchParams(uri.split('?')[1]));
+  assert.equal(query(databaseUri('a', { refreshMs: 0 })).refresh_ms, '0');
+  assert.equal(query(databaseUri('a', { pinTxid: 7 })).refresh_ms, undefined);
+  assert.equal(query(parseDatabaseUrl('litebucket://a?overlay=/tmp/a.lbo')).refresh_ms, undefined);
+  const old = query(databaseUri('a', { pollIntervalMs: 50, batchIntervalMs: 60, batchMaxDirtyPages: 70 }));
+  assert.deepEqual(old, { vfs: 'litebucket', refresh_ms: '50', flush_ms: '60', flush_max_pages: '70' });
+  assert.equal(query(databaseUri('a', { pollIntervalMs: 50, refreshMs: 9 })).refresh_ms, '9');
+  process.env.LITEBUCKET_REFRESH_MS = '2000';
+  assert.equal(query(databaseUri('a')).refresh_ms, undefined);
+  delete process.env.LITEBUCKET_REFRESH_MS;
+
+  const warned = new Promise((resolve) => process.once('warning', resolve));
+  databaseUri('a', { refreshMsec: 5 });
+  assert.match((await warned).message, /no option "refreshMsec"/);
+});
+
+test('strict connections in one process see each other at once, and a stale writer catches up', () => {
+  const prefix = `node-refresh/${crypto.randomUUID()}`;
+  const [a, b] = [0, 1].map(() => openDatabase(prefix, { sync: 'strict', refreshMs: 60000 }));
+  const count = (db) => db.prepare('SELECT COUNT(*) AS c FROM t').get().c;
+  a.exec('CREATE TABLE t (id INTEGER PRIMARY KEY)');
+  for (let want = 1; want <= 5; want++) {
+    a.exec('INSERT INTO t DEFAULT VALUES');
+    assert.equal(count(b), want);
+  }
+  const child = `import { openDatabase } from ${JSON.stringify(new URL('../index.mjs', import.meta.url).href)};
+    const db = openDatabase(${JSON.stringify(prefix)}, { sync: 'strict' }); db.exec('INSERT INTO t DEFAULT VALUES'); db.close();`;
+  execFileSync(process.execPath, ['--no-warnings', '--input-type=module', '-e', child]);
+  assert.equal(count(b), 5, 'inside refreshMs a read does not ask S3');
+  b.exec('INSERT INTO t DEFAULT VALUES');
+  assert.deepEqual([count(a), count(b)], [7, 7]);
+  a.close();
+  b.close();
 });
 
 test('Cloud VFS strict CRUD, cold reopen, CoW branching, metrics, doctor, and shred in node:sqlite', () => {

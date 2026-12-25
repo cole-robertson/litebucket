@@ -58,6 +58,34 @@ pub fn run_vfs_world(
     vfs_mutants: VfsMutantHooks,
     keep_trace: bool,
 ) -> WorldOutcome {
+    run_ledger("vfs", |_| {}, seed, steps, faults, vfs_mutants, keep_trace)
+}
+
+/// The same ledger on nodes that read a cached view (`refresh_interval_ms`, no lease), as the
+/// Python and Node packages open strict databases. A write must notice that its view is old.
+pub fn run_vfs_refresh_world(
+    seed: u64,
+    steps: usize,
+    faults: SimFaultConfig,
+    vfs_mutants: VfsMutantHooks,
+    keep_trace: bool,
+) -> WorldOutcome {
+    let cached = |opts: &mut S3VfsOptions| {
+        opts.auto_refresh_on_lock = true;
+        opts.refresh_interval_ms = 3_600_000; // never due by the clock, so a seed always replays
+    };
+    run_ledger("vfs_refresh", cached, seed, steps, faults, vfs_mutants, keep_trace)
+}
+
+fn run_ledger(
+    world: &str,
+    node_opts: impl Fn(&mut S3VfsOptions),
+    seed: u64,
+    steps: usize,
+    faults: SimFaultConfig,
+    vfs_mutants: VfsMutantHooks,
+    keep_trace: bool,
+) -> WorldOutcome {
     let mut rng = SimRng::new(seed);
     let mut trace = TraceLog::new(keep_trace);
     let mut violations = Vec::new();
@@ -122,6 +150,7 @@ pub fn run_vfs_world(
             let mut opts = S3VfsOptions::new(prefix);
             opts.cache_pages = 16; // Tiny LRU cache -> constant eviction & Range faulting!
             opts.mutant_hooks = vfs_mutants;
+            node_opts(&mut opts);
             let db = S3SqliteDb::open_with_store(s3.node_view(&id, true), opts).ok();
             SimNode {
                 id,
@@ -160,6 +189,7 @@ pub fn run_vfs_world(
                 let mut opts = S3VfsOptions::new(prefix);
                 opts.cache_pages = 16;
                 opts.mutant_hooks = vfs_mutants;
+                node_opts(&mut opts);
                 match S3SqliteDb::open_with_store(s3.node_view(&nodes[idx].id, true), opts) {
                     Ok(db) => {
                         trace.record(format!("step={step} respawn {} txid={}", nodes[idx].id, db.current_txid()));
@@ -244,7 +274,8 @@ pub fn run_vfs_world(
                 })();
                 match res {
                     Ok(()) => {
-                        if stale_txid < oracle_head {
+                        // A node may catch up by itself first. Its commit must then land past the head.
+                        if db.current_txid() <= oracle_head {
                             violations.push(format!(
                                 "SIGCONT_ZOMBIE_COMMITTED_STALE step={step} node={node_id} stale={stale_txid} head={oracle_head}"
                             ));
@@ -532,7 +563,9 @@ pub fn run_vfs_world(
                         )?;
                         db.conn().execute_batch("COMMIT")
                     })();
-                    if zres.is_ok() {
+                    if zres.is_ok() && db.current_txid() > oracle_head {
+                        acked_transfers.insert(ztag.clone());
+                    } else if zres.is_ok() {
                         violations.push(format!(
                             "ZOMBIE_COMMIT_SUCCEEDED step={step} node={node_id} stale_txid={my_txid} oracle_head={oracle_head}"
                         ));
@@ -797,7 +830,7 @@ pub fn run_vfs_world(
 
     let s3_stats = s3.stats();
     WorldOutcome {
-        world: "vfs".into(),
+        world: world.into(),
         seed,
         steps,
         trace_digest: trace.digest_hex(),

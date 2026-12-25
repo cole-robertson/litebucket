@@ -18,8 +18,15 @@ export interface DatabaseUriOptions {
   tenantKeyId?: string;
   bucket?: string;
   writeLease?: boolean;
+  /** How far a strict read may lag another process, in ms. Default 500; 0 asks S3 on every read. */
+  refreshMs?: number;
+  flushMs?: number;
+  flushMaxPages?: number;
+  /** @deprecated use refreshMs */
   pollIntervalMs?: number;
+  /** @deprecated use flushMs */
   batchIntervalMs?: number;
+  /** @deprecated use flushMaxPages */
   batchMaxDirtyPages?: number;
   [key: string]: string | number | boolean | undefined;
 }

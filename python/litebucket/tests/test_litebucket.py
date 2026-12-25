@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -12,6 +13,8 @@ import unittest
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
+from urllib.parse import parse_qsl
 
 PKG_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PKG_ROOT))
@@ -66,15 +69,83 @@ class TestLiteBucketPython(unittest.TestCase):
     def test_uri_builder_and_url_parser(self) -> None:
         self.assertEqual(
             litebucket.database_uri("app/main", sync="strict", ram_cache_mb=64),
-            "file:app/main?vfs=litebucket&sync=strict&ram_cache_mb=64",
+            "file:app/main?vfs=litebucket&sync=strict&ram_cache_mb=64&refresh_ms=500",
         )
         self.assertEqual(
             litebucket.parse_database_url("litebucket://prod/main?sync=strict#frag"),
-            "file:prod/main?vfs=litebucket&sync=strict",
+            "file:prod/main?vfs=litebucket&sync=strict&refresh_ms=500",
         )
         self.assertIsNone(litebucket.parse_database_url("sqlite:///local.db"))
         with self.assertRaises(ValueError):
             litebucket.database_uri("../escape")
+
+    def test_refresh_default_renamed_and_unknown_options(self) -> None:
+        def query(uri: str) -> dict:
+            pairs = parse_qsl(uri.split("?", 1)[1])
+            self.assertEqual(len(pairs), len(dict(pairs)), "the VFS rejects a repeated key")
+            return dict(pairs)
+
+        uri = litebucket.database_uri
+        self.assertEqual(query(uri("a"))["refresh_ms"], "500")
+        self.assertEqual(query(uri("a", refresh_ms=0))["refresh_ms"], "0")
+        self.assertNotIn("refresh_ms", query(uri("a", pin_txid=7)))
+        for fixed in ("overlay=/tmp/one+two.lbo", "pin_txid=7"):
+            self.assertNotIn("refresh_ms", query(litebucket.parse_database_url(f"litebucket://a?{fixed}")))
+        with mock.patch.dict(os.environ, LITEBUCKET_REFRESH_MS="2000"):
+            self.assertNotIn("refresh_ms", query(uri("a")))
+        old = query(uri("a", poll_interval_ms=50, batch_interval_ms=60, batch_max_dirty_pages=70))
+        self.assertEqual((old["refresh_ms"], old["flush_ms"], old["flush_max_pages"]), ("50", "60", "70"))
+        self.assertFalse(old.keys() & {"poll_interval_ms", "batch_interval_ms", "batch_max_dirty_pages"})
+        self.assertEqual(query(uri("a", poll_interval_ms=50, refresh_ms=9))["refresh_ms"], "9")
+        with self.assertWarnsRegex(UserWarning, "no option 'refresh_msec'"):
+            uri("a", refresh_msec=5)
+
+    def test_known_uri_keys_match_the_vfs(self) -> None:
+        source = PKG_ROOT.parent.parent / "crates" / "litebucket-vfs" / "src" / "vfs.rs"
+        text = source.read_text()
+        start = text.index("fn resolve_dynamic_knobs(")
+        opening = text[start : text.index("unsafe extern \"C\" fn vfs_open(")]
+        read = set(re.findall(r'params\s*\.(?:get|contains_key)\("(\w+)"\)', opening))
+        self.assertGreater(len(read), 25)
+        self.assertLessEqual(read, litebucket._URI_KEYS)
+        node = (PKG_ROOT.parent.parent / "node" / "litebucket" / "index.mjs").read_text()
+        node_keys = node.split("const URI_KEYS = new Set(\n  `", 1)[1].split("`", 1)[0].split()
+        self.assertEqual(set(node_keys), litebucket._URI_KEYS)
+
+    def test_reads_see_own_process_at_once_and_other_processes_within_refresh_ms(self) -> None:
+        prefix = f"py-refresh/{uuid.uuid4()}"
+        a = litebucket.open_database(prefix, sync="strict", refresh_ms=60_000)
+        b = litebucket.open_database(prefix, sync="strict", refresh_ms=60_000)
+        c = litebucket.open_database(prefix, sync="strict", refresh_ms=300)
+        count = lambda conn: conn.execute("SELECT COUNT(*) FROM t").fetchone()[0]
+        a.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+        for want in range(1, 6):
+            a.execute("INSERT INTO t DEFAULT VALUES")
+            a.commit()
+            self.assertEqual((count(b), count(c)), (want, want))
+        child = (
+            "import sys; sys.path.insert(0, sys.argv[1]); import litebucket; "
+            "c = litebucket.open_database(sys.argv[2], sync='strict'); "
+            "c.execute('INSERT INTO t DEFAULT VALUES'); c.commit()"
+        )
+        subprocess.run([sys.executable, "-c", child, str(PKG_ROOT), prefix], check=True)
+        self.assertEqual(count(b), 5, "inside refresh_ms a read does not ask S3")
+        time.sleep(0.35)
+        self.assertEqual(count(c), 6, "the first read past refresh_ms is current")
+        # b's view is a commit behind. Its write must catch up and succeed, not fail.
+        b.execute("INSERT INTO t DEFAULT VALUES")
+        b.commit()
+        self.assertEqual((count(a), count(b), count(c)), (7, 7, 7))
+        # Promoting a branch writes to the prefix without going through any of these connections.
+        litebucket.branch(prefix, f"{prefix}-br")
+        br = litebucket.open_database(f"{prefix}-br", sync="strict")
+        br.execute("INSERT INTO t DEFAULT VALUES")
+        br.commit()
+        br.close()
+        litebucket.promote_branch(f"{prefix}-br", prefix)
+        self.assertEqual(count(b), 8)
+        for conn in (a, b, c):
+            conn.close()
 
     def test_overlay_session_and_speculative_runner(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
