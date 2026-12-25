@@ -1,0 +1,30 @@
+# Tests of this version next to an old release. Not part of the workspace, so that nothing else has to
+# fetch the old one: cargo test --manifest-path crates/litebucket-compat/Cargo.toml
+[workspace]
+
+[package]
+name = "litebucket-compat"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[dev-dependencies]
+bytes = "1"
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+litebucket-cas = { path = "../litebucket-cas" }
+litebucket-vfs = { path = "../litebucket-vfs" }
+
+# The last release that did not keep the snapshots it replaced.
+[dev-dependencies.litebucket-cas-old]
+package = "litebucket-cas"
+git = "https://github.com/cole-robertson/litebucket"
+rev = "4bba9ff5ffd254b62212a5661e70deb2c0b785a0"
+
+[dev-dependencies.litebucket-vfs-old]
+package = "litebucket-vfs"
+git = "https://github.com/cole-robertson/litebucket"
+rev = "4bba9ff5ffd254b62212a5661e70deb2c0b785a0"

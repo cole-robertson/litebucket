@@ -27,6 +27,7 @@ use crate::ltx::{
     encode_ltx_entries_with_key, encode_ltx_with_key, page_checksum, verify_full_ltx,
 };
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, PageIndex, PageLocation, SnapshotChunk};
+use crate::restore_base::{self, Bases, Frame, replace_manifest};
 
 thread_local! {
     static LAST_VFS_ERROR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -1899,7 +1900,8 @@ impl DbInner {
             };
 
         let require_encrypted = self.require_encrypted();
-        let usable_manifest: Option<SnapshotManifest> = match manifest_res {
+        let mut live_txid = 0;
+        let mut usable_manifest: Option<SnapshotManifest> = match manifest_res {
             Ok(obj) => {
                 let parsed: SnapshotManifest = serde_json::from_slice(&obj.body).map_err(|e| {
                     VfsError::S3(S3Error::Config(format!("invalid snapshot manifest: {e}")))
@@ -1908,12 +1910,23 @@ impl DbInner {
                 if !obj.etag.is_empty() {
                     self.last_manifest_etag = Some((obj.etag.clone(), parsed.snapshot_txid));
                 }
+                live_txid = parsed.snapshot_txid;
                 Some(parsed)
                     .filter(|m| self.pin_txid.map(|pin| m.snapshot_txid <= pin).unwrap_or(true))
             }
             Err(S3Error::NotFound(_)) => None,
             Err(e) => return Err(VfsError::S3(e)),
         };
+        let s3 = Arc::clone(&self.s3);
+        let mut bases: Option<Bases> = None;
+        if let Some(pin) = self.pin_txid
+            && pin < live_txid
+        {
+            // The live snapshot is newer than the point: start from the one that was live back then.
+            let b = Bases::list(&s3, &prefix_slash)?;
+            usable_manifest = b.newest_complete(pin, require_encrypted)?;
+            bases = Some(b);
+        }
 
         let mut objects = list_res?;
         objects.sort_by(|a, b| a.key.cmp(&b.key));
@@ -2028,7 +2041,6 @@ impl DbInner {
         // Wave 2: fetch legacy snapshot header (if any) + uncompacted LTX entries + optional
         // 1-RTT `boot_pack` concurrently (plus `write_lock.json` if Wave 1 came from prefetch and
         // write-forwarding is active).
-        let mut saw_full_base = usable_manifest.is_some();
         let mut boot_pack_raw: Option<(bytes::Bytes, u32, u64)> = None;
         if !items_to_fetch.is_empty() || boot_pack_to_fetch.is_some() {
             let need_lock_w2 = want_write_lock && !fetched_write_lock;
@@ -2080,7 +2092,33 @@ impl DbInner {
                     Vec::new()
                 }
             };
+            // The first item can be the snapshot itself. All others are commits after it.
+            let commits_from = usize::from(has_inline_chunk || has_legacy_snapshot);
+            let on_the_way: Option<HashSet<usize>> = match self.pin_txid {
+                Some(pin) => {
+                    let frames: Vec<Frame> = fetched
+                        .iter()
+                        .zip(&items_to_fetch)
+                        .skip(commits_from)
+                        .map(|((hdr, _, _), (key, _))| Frame {
+                            min: hdr.min_txid,
+                            // One that isn't what its name says leads nowhere.
+                            max: Some(hdr.max_txid)
+                                .filter(|t| parse_txid_from_key(key) == Some(*t))
+                                .unwrap_or(0),
+                            full: hdr.is_chunk_commit() || hdr.is_snapshot(),
+                        })
+                        .collect();
+                    let used = restore_base::chain(base_txid, pin, &frames)
+                        .map_err(|reached| unrestorable(pin, reached, bases.as_ref(), live_txid))?;
+                    Some(used.into_iter().map(|i| i + commits_from).collect())
+                }
+                None => None,
+            };
             for (idx, (hdr, pgnos, inline_body)) in fetched.into_iter().enumerate() {
+                if idx >= commits_from && on_the_way.as_ref().is_some_and(|used| !used.contains(&idx)) {
+                    continue;
+                }
                 let key = &items_to_fetch[idx].0;
                 if has_inline_chunk && idx == 0 {
                     // Chunk is already indexed in O(1) RAM via `apply_chunk_manifest`; only stash
@@ -2103,19 +2141,17 @@ impl DbInner {
                         VfsError::S3(S3Error::Config(format!("invalid chunk commit manifest: {e}")))
                     })?;
                     validate_snapshot_manifest(&m, &prefix_slash, require_encrypted)?;
-                    self.apply_chunk_manifest(&m, false);
-                    saw_full_base = true;
-                } else {
-                    if !saw_full_base {
-                        if hdr.min_txid == 1 || hdr.is_snapshot() {
-                            saw_full_base = true;
-                        } else if let Some(pin) = self.pin_txid {
-                            return Err(VfsError::S3(S3Error::Config(format!(
-                                "requested PITR txid {pin} cannot be reconstructed: base snapshot before txid {} was already garbage-collected",
-                                hdr.min_txid
-                            ))));
+                    if let Some(pin) = self.pin_txid {
+                        let b = match bases {
+                            Some(ref b) => b,
+                            None => bases.insert(Bases::list(&s3, &prefix_slash)?),
+                        };
+                        if !b.is_complete(&m)? {
+                            return Err(unrestorable(pin, 0, Some(b), live_txid));
                         }
                     }
+                    self.apply_chunk_manifest(&m, false);
+                } else {
                     self.apply_index_to_map(key, &hdr, &pgnos);
                     if let Some(body) = inline_body {
                         inline_candidate_pgnos.extend(pgnos.iter().copied());
@@ -2214,11 +2250,10 @@ impl DbInner {
             }
         }
         if let Some(pin) = self.pin_txid
-            && pin > 0 && self.current_txid == 0 {
-                return Err(VfsError::S3(S3Error::Config(format!(
-                    "requested PITR txid {pin} is unavailable or has already been garbage-collected"
-                ))));
-            }
+            && self.current_txid != pin
+        {
+            return Err(unrestorable(pin, self.current_txid, bases.as_ref(), live_txid));
+        }
         if want_write_lock
             && !fetched_write_lock
             && let Ok(obj) = self.s3.get_object(&lock_key)
@@ -2422,7 +2457,19 @@ impl DbInner {
                 && self.flushing_pages.is_empty()
                 && self.readers_with_data_reads.is_empty()
             {
-                self.load_initial_index()?;
+                let before = self
+                    .pin_txid
+                    .map(|_| (self.page_index.clone(), self.commit_pages, self.current_txid));
+                if let Err(e) = self.load_initial_index() {
+                    // The point was cleaned up while it was open. Keep failing, never look empty.
+                    if let Some((index, commit_pages, txid)) = before {
+                        self.page_index = index;
+                        self.commit_pages = commit_pages;
+                        self.current_txid = txid;
+                        self.sync_fast_read();
+                    }
+                    return Err(e);
+                }
                 return Ok(true);
             }
             // Active reader that already read B-tree pages (or uncommitted/staged writer) hit a
@@ -3244,16 +3291,8 @@ impl DbInner {
                         self.last_compacted_txid = self.last_compacted_txid.max(cur.snapshot_txid);
                         return Ok(cur);
                     }
-                    match self.s3.put_if_match(&mkey, manifest_bytes.clone(), &existing.etag) {
+                    match replace_manifest(&self.s3, &prefix_slash, &existing, &manifest) {
                         Ok(_) => {
-                            if let Ok(prev) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
-                                release_retired_branch_pins(
-                                    self.s3.as_ref(),
-                                    &prefix_slash,
-                                    &prev.parent_prefixes,
-                                    &manifest.parent_prefixes,
-                                );
-                            }
                             self.last_compacted_txid = self.last_compacted_txid.max(txid);
                             self.compactions += 1;
                             if !manifest.chunks.is_empty()
@@ -3339,6 +3378,23 @@ impl DbInner {
             rolled_up_ltx_files: gc.rolled_up_ltx_files,
         })
     }
+}
+
+/// Why `pin` can't be restored. `reached` is the last point before it that can, 0 if there is none.
+fn unrestorable(pin: u64, reached: u64, bases: Option<&Bases>, live_txid: u64) -> VfsError {
+    let why = if reached > 0 {
+        format!(
+            "the commits after txid {reached} are missing or were merged into a later restore point \
+             (txid {reached} can be restored)"
+        )
+    } else {
+        let oldest = bases.and_then(Bases::oldest).unwrap_or(live_txid);
+        format!(
+            "the snapshot or the first commits it builds on were already garbage-collected \
+             (the oldest snapshot still kept is txid {oldest})"
+        )
+    };
+    VfsError::S3(S3Error::Config(format!("requested PITR txid {pin} cannot be restored: {why}")))
 }
 
 fn l2_scoped_key(bucket: &str, key: &str, tags: &HashMap<Arc<str>, u64>) -> String {
@@ -3571,7 +3627,7 @@ struct GcRollupStats {
     rolled_up_ltx_files: u64,
 }
 
-fn fetch_full_objects_batch(
+pub(crate) fn fetch_full_objects_batch(
     s3: &Arc<dyn BlockingObjectStore>,
     keys: &[String],
 ) -> Result<Vec<litebucket_cas::ObjectData>, VfsError> {
@@ -3757,11 +3813,13 @@ fn merge_and_write_rollup_window(
     header_cache.insert(rollup_key.clone(), merged_hdr);
 
     // Delete all `consumed` superseded source frames ONLY AFTER the immutable rollup frame is durable.
-    for (_, _, src_key) in &entries[..consumed] {
-        if fail_on_delete_err {
-            s3.delete_object(src_key)?;
-        } else {
-            let _ = s3.delete_object(src_key);
+    // Newest first, and none after one that fails: those that stay still follow on from the commits
+    // before them, so each is a point that can be restored.
+    for (_, _, src_key) in entries[..consumed].iter().rev() {
+        match s3.delete_object(src_key) {
+            Err(e) if fail_on_delete_err => return Err(e.into()),
+            Err(_) => break,
+            Ok(()) => {}
         }
     }
 
@@ -3980,7 +4038,35 @@ fn gc_and_rollup_ltx_history_with_config(
         }
     };
 
-    for (_, _, key) in eligible.drain(..keep_from) {
+    // The oldest point to keep is, by count, the first commit in the window. By time it is the last one
+    // from before the window: that is what the database looked like when the window began.
+    let prefix_slash = snapshots_prefix.strip_suffix("snapshots/").unwrap_or_default();
+    let snap_objs = s3.list_prefix(snapshots_prefix)?;
+    let bases = Bases::new(s3, prefix_slash, &snap_objs);
+    let floor = match keep_from.checked_sub(1).map(|i| eligible[i].0) {
+        None => None,
+        Some(_) if retain_duration_secs == 0 => bases.floor(manifest, cutoff + 1)?,
+        Some(expired) => bases.floor(manifest, expired)?,
+    };
+    let expired = if cutoff > snap_txid {
+        keep_from // Only in a mutant of the simulator.
+    } else {
+        let floor_txid = floor.as_ref().map_or(0, |f| f.snapshot_txid);
+        eligible.iter().take_while(|(t, _, _)| *t < floor_txid).count()
+    };
+
+    // Bases first: once the commits after it start to go, a base is no use.
+    if let Some(ref f) = floor {
+        for key in bases.keys_before(f.snapshot_txid) {
+            if fail_on_delete_err {
+                s3.delete_object(&key)?;
+            } else {
+                let _ = s3.delete_object(&key);
+            }
+            stats.deleted_snapshot_files += 1;
+        }
+    }
+    for (_, _, key) in eligible.drain(..expired) {
         if fail_on_delete_err {
             s3.delete_object(&key)?;
         } else {
@@ -4052,24 +4138,35 @@ fn gc_and_rollup_ltx_history_with_config(
             }
         }
         let mut cleaned = Vec::with_capacity(eligible.len());
-        for entry in eligible {
+        let mut delete_failed = false;
+        for entry in eligible.into_iter().rev() {
             let (t, lvl, ref key) = entry;
             let superseded = match lvl {
                 LtxLevel::L0 => covered_l0_ranges.iter().any(|&(lo, hi)| t >= lo && t <= hi),
-                LtxLevel::L1 => covered_l1_ranges.iter().any(|&(lo, hi)| t >= lo && t <= hi),
+                // Two cleanups at once can merge overlapping ranges. Then the end of this one is in the
+                // other, but its first commits are nowhere else.
+                LtxLevel::L1 => covered_l1_ranges.iter().any(|&(lo, hi)| {
+                    t >= lo
+                        && t <= hi
+                        && fetch_headers_for_keys(s3, std::slice::from_ref(key), &mut header_cache)
+                            .is_ok_and(|()| header_cache[key].min_txid >= lo)
+                }),
                 LtxLevel::L2 => false,
             };
             if superseded {
-                if fail_on_delete_err {
-                    s3.delete_object(key)?;
-                } else {
-                    let _ = s3.delete_object(key);
+                if delete_failed {
+                    continue;
+                }
+                match s3.delete_object(key) {
+                    Err(e) if fail_on_delete_err => return Err(e.into()),
+                    res => delete_failed = res.is_err(),
                 }
                 stats.deleted_ltx_files += 1;
             } else {
                 cleaned.push(entry);
             }
         }
+        cleaned.reverse();
         eligible = cleaned;
     }
 
@@ -4333,7 +4430,12 @@ fn gc_and_rollup_ltx_history_with_config(
         }
     }
 
-    let snap_objs = s3.list_prefix(snapshots_prefix)?;
+    // A chunk can go if it was replaced before the oldest snapshot we keep. Its age says nothing: one that
+    // did not change for weeks and was replaced today is what yesterday is restored from.
+    if let Some(ref f) = floor {
+        live_snap_keys.extend(f.chunks.iter().map(|c| c.key.clone()));
+        live_snap_keys.insert(f.snapshot_key.clone());
+    }
     let mut orphan_candidates: Vec<(u64, String)> = Vec::new();
     for obj in snap_objs {
         if live_snap_keys.contains(obj.key.as_str()) {
@@ -4342,37 +4444,24 @@ fn gc_and_rollup_ltx_history_with_config(
         if let Some(t) = parse_txid_from_key(&obj.key)
             && if skip_live_snap_protection {
                 t < snap_txid
-            } else {
-                // Respect the `retain_txids` window (`t <= cutoff`) for superseded snapshot chunks
-                // too so active readers on other pods scanning the previous snapshot don't get
-                // their chunks deleted mid-query the instant a compaction completes!
+            } else if obj.key.ends_with(".lbp") {
+                // Superseded boot packs are only cold-start hints, never needed for a restore.
                 cutoff > 0 && t <= cutoff
+            } else {
+                floor.as_ref().is_some_and(|f| t <= cutoff.min(f.snapshot_txid))
             }
         {
             orphan_candidates.push((t, obj.key));
         }
     }
-
-    // Respect `retain_duration_secs` for superseded snapshot chunks too (fail-closed on unreadable
-    // header) so long-running PITR or readers within the time retention window never lose chunks.
-    // Superseded `.lbp` boot packs are purely cold-start hints (never needed for PITR) and can
-    // be deleted as soon as their txid <= cutoff and no live manifest references them.
-    if retain_duration_secs > 0 && !orphan_candidates.is_empty() && !skip_live_snap_protection {
-        let retain_ms = i64::try_from(retain_duration_secs)
-            .ok()
-            .and_then(|s| s.checked_mul(1_000))
-            .unwrap_or(i64::MAX);
-        let min_ts = Utc::now().timestamp_millis().saturating_sub(retain_ms);
-        orphan_candidates.retain(|(_, key)| {
-            if key.ends_with(".lbp") {
-                return true;
-            }
-            s3.get_range(key, 0, (LTX_HEADER_SIZE - 1) as u64)
-                .ok()
-                .and_then(|b| LtxHeader::decode(&b).ok())
-                .map(|hdr| hdr.timestamp_ms < min_ts)
-                .unwrap_or(false)
-        });
+    if let Some(ref f) = floor
+        && !skip_live_snap_protection
+        && orphan_candidates.iter().any(|(_, k)| !k.ends_with(".lbp"))
+    {
+        // A later base normally only has chunks that are new or that `floor` has too. But processes with
+        // different `snapshot_chunk_pages` can take turns.
+        live_snap_keys.extend(bases.objects_since(f.snapshot_txid)?);
+        orphan_candidates.retain(|(_, k)| !live_snap_keys.contains(k.as_str()));
     }
 
     // Fast path: 0 S3 GETs whenever no orphan snapshot chunks exist!
@@ -5784,16 +5873,8 @@ fn compact_and_gc_detached(
                         cas_committed = true;
                         break;
                     }
-                match s3.put_if_match(&mkey, manifest_bytes.clone(), &existing.etag) {
+                match replace_manifest(&s3, prefix_slash, &existing, &manifest) {
                     Ok(_) => {
-                        if let Ok(prev) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
-                            release_retired_branch_pins(
-                                s3.as_ref(),
-                                prefix_slash,
-                                &prev.parent_prefixes,
-                                &manifest.parent_prefixes,
-                            );
-                        }
                         cas_committed = true;
                         break;
                     }
@@ -7075,15 +7156,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                             && cur.snapshot_txid >= next_txid {
                                 break;
                             }
-                        if s3.put_if_match(&mkey, manifest_json.clone(), &existing.etag).is_ok() {
-                            if let Ok(prev) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
-                                release_retired_branch_pins(
-                                    s3.as_ref(),
-                                    &prefix_slash,
-                                    &prev.parent_prefixes,
-                                    &manifest.parent_prefixes,
-                                );
-                            }
+                        if replace_manifest(&s3, &prefix_slash, &existing, &manifest).is_ok() {
                             break;
                         }
                     }
@@ -8259,7 +8332,8 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                 force_full_reload,
             ) = {
                 let g = inner.lock();
-                if g.has_staged() || !g.flushing_pages.is_empty() {
+                // A past point never changes.
+                if g.pin_txid.is_some() || g.has_staged() || !g.flushing_pages.is_empty() {
                     return;
                 }
                 let sa = if g.current_txid > 0 {
@@ -14590,8 +14664,11 @@ mod tests {
         for i in 1..=49 {
             conn.execute("INSERT INTO t VALUES (?1, ?2)", rusqlite::params![i, format!("v{i}")])
                 .unwrap();
+            if i == 24 {
+                assert_eq!(db.compact().unwrap().snapshot_txid, 25);
+            }
         }
-        // First compact creates snapshot at txid=50 (all 50 LTX frames are fresh -> 0 deleted).
+        // This compaction creates a snapshot at txid=50 (all 50 LTX frames are fresh -> 0 deleted).
         let before_reads =
             mem.gets.load(Ordering::Relaxed) + mem.ranges.load(Ordering::Relaxed);
         let rep = db.compact_and_gc().unwrap();
@@ -14606,7 +14683,8 @@ mod tests {
             "expected O(1) GETs when oldest frame is inside retention window, got {gc_reads}"
         );
 
-        // Now backdate txids 1..=25 by 2 hours (> 3600s) so binary search must delete ONLY 1..=25!
+        // Now backdate txids 1..=25 by 2 hours (> 3600s). An hour ago the database was at txid 25, and
+        // that is restored from the snapshot at 25: only 1..=24 can go.
         let old_ts = Utc::now().timestamp_millis() - 7_200_000;
         for tx in 1..=25u64 {
             let key = format!("gc-bsearch/ltx/{tx:016x}.ltx");
@@ -14635,17 +14713,17 @@ mod tests {
         let rep2 = db.compact_and_gc().unwrap();
         let after_reads2 =
             mem.gets.load(Ordering::Relaxed) + mem.ranges.load(Ordering::Relaxed);
-        assert_eq!(rep2.deleted_ltx_files, 25);
+        assert_eq!(rep2.deleted_ltx_files, 24);
         let bsearch_reads = after_reads2 - before_reads2;
         // Binary search over 48 frames takes <= 8 Range GETs (NOT 48)!
         assert!(
             bsearch_reads <= 14,
             "expected O(log N) binary-search GETs, got {bsearch_reads}"
         );
-        // Verify remaining keys start at txid=26 and full chain + integrity check pass!
+        // Verify remaining keys start at txid=25 and full chain + integrity check pass!
         let remaining = store.list_prefix("gc-bsearch/ltx/").unwrap();
-        assert_eq!(remaining.len(), 25);
-        assert_eq!(parse_txid_from_key(&remaining[0].key), Some(26));
+        assert_eq!(remaining.len(), 26);
+        assert_eq!(parse_txid_from_key(&remaining[0].key), Some(25));
         assert_eq!(db.verify_ltx_chain().unwrap(), 50);
     }
 
@@ -15311,15 +15389,15 @@ mod tests {
         let now_ms = Utc::now().timestamp_millis();
         let old_ms = now_ms - 7_200_000;
         let fresh_ms = now_ms - 60_000;
-        let timestamps = [old_ms, fresh_ms, fresh_ms, fresh_ms, old_ms]; // frame 5 skewed old!
+        let timestamps = [old_ms, old_ms, fresh_ms, fresh_ms, fresh_ms, old_ms]; // frame 6 skewed old!
         for (i, &t_ms) in timestamps.iter().enumerate() {
             let tx = (i + 1) as u64;
             let raw = encode_ltx(LTX_FLAG_INCREMENTAL, 4096, 1, tx, tx, t_ms, &pages).unwrap();
             store4.put_object(&format!("skew/ltx/{tx:016x}.ltx"), raw).unwrap();
         }
-        let dummy_manifest = SnapshotManifest {
-            snapshot_txid: 5,
-            snapshot_key: String::new(),
+        let mut dummy_manifest = SnapshotManifest {
+            snapshot_txid: 6,
+            snapshot_key: "skew/snapshots/0000000000000001.ltx".into(),
             page_size: 4096,
             commit_pages: 1,
             updated_at_ms: now_ms,
@@ -15331,12 +15409,21 @@ mod tests {
             boot_pack_key: None,
             parent_prefixes: Vec::new(),
         };
+        // With 2 as the last expired frame, 2 is where the window starts. If it were 6, that would be 5.
+        store4.put_object(&dummy_manifest.snapshot_key, vec![0]).unwrap();
+        for tx in [2u64, 5] {
+            let mut base = dummy_manifest.clone();
+            base.snapshot_txid = tx;
+            let key = format!("skew/snapshots/base-{tx:016x}.manifest");
+            store4.put_object(&key, serde_json::to_vec(&base).unwrap()).unwrap();
+        }
+        dummy_manifest.snapshot_txid = 7;
         let gc_res = gc_and_rollup_ltx_history_with_config(
             &store4,
             "skew/ltx/",
             "skew/snapshots/",
             &dummy_manifest,
-            5,
+            6,
             3_600,
             None,
             true,
@@ -15356,6 +15443,7 @@ mod tests {
         assert!(store4.get_object("skew/ltx/0000000000000002.ltx").is_ok());
         assert!(store4.get_object("skew/ltx/0000000000000003.ltx").is_ok());
         assert!(store4.get_object("skew/ltx/0000000000000004.ltx").is_ok());
+        assert!(store4.get_object("skew/snapshots/base-0000000000000002.manifest").is_ok());
     }
 
     #[test]
@@ -15833,6 +15921,10 @@ mod tests {
                     rusqlite::params![10_000 + k],
                 )
                 .unwrap();
+            if k == 4 {
+                // The commits before this snapshot go once it is older than `retain_txids`.
+                writer.compact_and_gc().unwrap();
+            }
         }
         writer.compact_and_gc().unwrap();
         let txid_gap = writer.stats().current_txid;

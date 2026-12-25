@@ -139,6 +139,10 @@ litebucket branch --from litebucket/production --to litebucket/pr-42
 litebucket pull --prefix litebucket/production --at=-1h -o restored.sqlite3
 ```
 
+**What can be restored:** every commit inside the retention window (`LITEBUCKET_RETAIN_HOURS`, and at least the last `LITEBUCKET_RETAIN_TXIDS` commits), however old the database is. Commits of the same 5 minutes, and later of the same hour, are merged into one restore point. Any other txid is an error, never a different state.
+
+**Upgrading from `litebucket-vfs` 0.3.2 or older:** those releases deleted snapshots that older points still needed. From the last compaction before the upgrade on, every point can be restored; no extra step is needed. Older ones stay out of reach. While a server with the old release is still cleaning up the same database, points can still be lost. They are then refused with an error.
+
 ## Caching, Warmup, Boot Packs & Verified WAN Performance (`v0.4.9`)
 
 LiteBucket uses one unified **RAM-first** cache & warmup model:

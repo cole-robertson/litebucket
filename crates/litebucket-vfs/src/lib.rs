@@ -6,6 +6,7 @@ pub mod group_commit;
 pub mod ltx;
 pub mod ops;
 pub mod page_index;
+mod restore_base;
 pub mod vfs;
 pub mod wal_replicator;
 

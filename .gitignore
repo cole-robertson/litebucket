@@ -1,5 +1,7 @@
 /target
 /laravel-rust-pkg/target
+/crates/litebucket-compat/target
+/crates/litebucket-compat/Cargo.lock
 **/*.rs.bk
 *.sqlite
 *.sqlite3

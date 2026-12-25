@@ -4,7 +4,7 @@
 //! - Passive Change-Data-Capture (`poll_cdc_events`)
 //! - Prometheus metrics exposition (`format_prometheus_metrics`)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -21,8 +21,9 @@ use crate::vfs::{
     BranchPinRecord, MAX_VIRTUAL_BRANCH_ANCESTORS, S3SqliteDb, S3VfsOptions, SnapshotManifest,
     VfsError, VfsStats, branch_pin_object_key, fetch_ltx_headers_batch_pub, open_local_sqlite,
     parse_txid_from_key_pub, pull_sqlite_file_with_store_opts, push_sqlite_file_with_store_opts,
-    release_retired_branch_pins, validate_snapshot_manifest,
+    validate_snapshot_manifest,
 };
+use crate::restore_base::{Bases, replace_manifest};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LtxFrameInfo {
@@ -737,7 +738,7 @@ pub fn restore_in_place_with_store(
                         && cur.snapshot_txid >= next_txid {
                             break;
                         }
-                    if store.put_if_match(&mkey, manifest_json.clone(), &existing.etag).is_ok() {
+                    if replace_manifest(&store, &ps, &existing, &manifest).is_ok() {
                         break;
                     }
                 }
@@ -970,15 +971,7 @@ pub fn rekey_prefix_with_store_hooks(
                     && cur.snapshot_txid >= next_txid {
                         break;
                     }
-                if store.put_if_match(&mkey, manifest_json.clone(), &existing.etag).is_ok() {
-                    if let Ok(prev) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
-                        release_retired_branch_pins(
-                            store.as_ref(),
-                            &ps,
-                            &prev.parent_prefixes,
-                            &manifest.parent_prefixes,
-                        );
-                    }
+                if replace_manifest(&store, &ps, &existing, &manifest).is_ok() {
                     break;
                 }
             }
@@ -1329,7 +1322,12 @@ fn release_branch_pins(
         Err(e) => return Err(VfsError::S3(e)),
     };
     if let Ok(manifest) = serde_json::from_slice::<SnapshotManifest>(&m_obj.body) {
-        for parent in &manifest.parent_prefixes {
+        // The manifest should name every parent. If the answer to its last swap was lost, only a base does.
+        let mut parents: BTreeSet<String> = manifest.parent_prefixes.into_iter().collect();
+        for base in Bases::list(store, branch_ps)?.read_since(0)? {
+            parents.extend(base.parent_prefixes);
+        }
+        for parent in &parents {
             if let Ok(parent_ps) = canonical_prefix_slash(parent, false) {
                 let pin_key = branch_pin_object_key(&parent_ps, branch_ps);
                 let mut last_err = None;
