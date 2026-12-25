@@ -36,6 +36,7 @@ jobs:
           --test edge_case_torture
           --test failed_commit
           --test failed_reload
+          --test gc_spares_new_database
           --test killed_mid_commit
           --test late_flush
           --test live_upload_consistency
