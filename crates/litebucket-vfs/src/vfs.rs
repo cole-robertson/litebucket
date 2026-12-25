@@ -21424,4 +21424,205 @@ mod tests {
             .unwrap();
         assert_eq!(cnt, 168);
     }
+
+    /// Holds the first read of an uploaded transaction until the test lets it go on, and can be down.
+    struct SlowRefreshStore {
+        mem: Arc<MemStore>,
+        gate: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+        down: AtomicBool,
+    }
+
+    impl SlowRefreshStore {
+        fn up(&self, key: &str) -> Result<&MemStore, S3Error> {
+            if self.down.load(Ordering::SeqCst) {
+                return Err(S3Error::Status { status: 503, key: key.into(), body: "down".into() });
+            }
+            if key.contains("/ltx/0")
+                && let Some((listed, go_on)) = self.gate.lock().take()
+            {
+                listed.send(()).unwrap();
+                go_on.recv().unwrap();
+            }
+            Ok(&self.mem)
+        }
+    }
+
+    impl BlockingObjectStore for SlowRefreshStore {
+        fn ensure_bucket(&self) -> Result<(), S3Error> {
+            Ok(())
+        }
+        fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
+            self.up(key)?.get_object(key)
+        }
+        fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Bytes, S3Error> {
+            self.up(key)?.get_range(key, start, end_inclusive)
+        }
+        fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+            self.up("")?.put_object(key, body)
+        }
+        fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+            self.up("")?.put_if_none_match(key, body)
+        }
+        fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error> {
+            self.up("")?.put_if_match(key, body, etag)
+        }
+        fn delete_object(&self, key: &str) -> Result<(), S3Error> {
+            self.up("")?.delete_object(key)
+        }
+        fn list_prefix(&self, prefix: &str) -> Result<Vec<ListedObject>, S3Error> {
+            self.up("")?.list_prefix(prefix)
+        }
+        fn list_prefix_after(
+            &self,
+            prefix: &str,
+            start_after: Option<&str>,
+        ) -> Result<Vec<ListedObject>, S3Error> {
+            self.up("")?.list_prefix_after(prefix, start_after)
+        }
+        fn metrics_snapshot(&self) -> S3MetricsSnapshot {
+            self.mem.metrics_snapshot()
+        }
+        fn reset_metrics(&self) {}
+    }
+
+    fn open_with_lease(store: Arc<dyn BlockingObjectStore>) -> S3SqliteDb {
+        let mut opts = S3VfsOptions::new("old-refresh");
+        opts.sync_mode = SyncMode::Batched;
+        opts.flush_interval_ms = 0;
+        opts.write_lease = true;
+        opts.write_lease_ttl_ms = 60_000; // must not end during the test
+        let db = S3SqliteDb::open_with_store(store, opts).unwrap();
+        db.conn().busy_timeout(Duration::ZERO).unwrap();
+        db
+    }
+
+    fn insert(db: &S3SqliteDb, who: &str) -> bool {
+        db.conn().execute("INSERT INTO t VALUES (?1)", [who]).is_ok()
+    }
+
+    fn rows(db: &S3SqliteDb) -> rusqlite::Result<String> {
+        let sql = "SELECT group_concat(who, ' ') FROM (SELECT who FROM t ORDER BY rowid)";
+        db.conn().query_row(sql, [], |r| r.get(0))
+    }
+
+    /// B's background refresh lists the bucket and sees `a1`. Then A uploads `a2` and gives the write
+    /// lease back, B takes it and sees that it has to catch up. Only then does the refresh end, without `a2`.
+    /// Returns B, its view of the bucket, and a second connection of the same process, which has been
+    /// reading all along if `reading`.
+    fn refresh_from_before_the_claim(reading: bool) -> (Arc<SlowRefreshStore>, S3SqliteDb, Connection) {
+        let mem = Arc::new(MemStore::default());
+        let (listed, has_listed) = std::sync::mpsc::channel();
+        let (go_on, may_go_on) = std::sync::mpsc::channel();
+        let slow = Arc::new(SlowRefreshStore {
+            mem: Arc::clone(&mem),
+            gate: Mutex::new(None),
+            down: AtomicBool::new(false),
+        });
+        let a = open_with_lease(mem);
+        a.conn().execute_batch("CREATE TABLE t (who TEXT)").unwrap();
+        a.flush().unwrap();
+        let b = open_with_lease(Arc::clone(&slow) as Arc<dyn BlockingObjectStore>);
+        assert_eq!(b.conn().query_row("SELECT count(*) FROM t", [], |r| r.get(0)), Ok(0));
+        let reader = b.open_pooled_conn().unwrap();
+        if reading {
+            reader.execute_batch("BEGIN; SELECT * FROM t").unwrap();
+        }
+
+        assert!(insert(&a, "a1"));
+        a.flush().unwrap();
+        *slow.gate.lock() = Some((listed, may_go_on));
+        let inner = Arc::clone(&b.state.inner);
+        let refresh = std::thread::spawn(move || {
+            run_background_catch_up(inner, Arc::new(AtomicBool::new(true)))
+        });
+        has_listed.recv().unwrap();
+        assert!(insert(&a, "a2"));
+        a.flush().unwrap();
+        a.release_write_lease();
+        assert!(!insert(&b, "b") && b.holds_write_lease(), "B takes the lease and sees that it has to catch up");
+        go_on.send(()).unwrap();
+        refresh.join().unwrap();
+        (slow, b, reader)
+    }
+
+    /// B writes and uploads, and every commit is there for somebody who opens the database afterwards.
+    fn writes_and_loses_nothing(bucket: &SlowRefreshStore, b: &S3SqliteDb, all: &str) {
+        // SQLite may be told to reread its cache first, so this can take a few tries.
+        assert!((0..5).any(|_| insert(b, "b")), "B may write");
+        b.flush().expect("B's acknowledged commit was thrown away");
+        assert_eq!(rows(&open_with_lease(Arc::clone(&bucket.mem) as Arc<dyn BlockingObjectStore>)).unwrap(), all);
+    }
+
+    /// If B took the old refresh for catching up, it would write on an old state, and its own
+    /// acknowledged commit would be refused by S3 and thrown away.
+    #[test]
+    fn a_refresh_that_began_before_the_lease_was_claimed_is_not_a_catch_up() {
+        let (bucket, b, _) = refresh_from_before_the_claim(false);
+        writes_and_loses_nothing(&bucket, &b, "a1 a2 b");
+    }
+
+    #[test]
+    fn after_an_old_refresh_a_process_that_only_reads_needs_one_query_to_catch_up() {
+        let (_bucket, b, _) = refresh_from_before_the_claim(false);
+        assert_eq!(rows(&b).unwrap(), "a1 a2");
+        assert!(!b.was_fenced());
+    }
+
+    /// While queries overlap, nothing may change what they read, so B can't catch up and can't write.
+    /// They go on reading, and the first moment without a query is enough.
+    #[test]
+    fn after_an_old_refresh_overlapping_queries_do_not_keep_writers_out_for_good() {
+        let (bucket, b, mut reader) = refresh_from_before_the_claim(true);
+        let mut next = b.open_pooled_conn().unwrap();
+        for _ in 0..20 {
+            next.execute_batch("BEGIN; SELECT * FROM t").unwrap();
+            reader.execute_batch("COMMIT").unwrap();
+            assert!(!insert(&b, "b"), "a query is still reading the old state");
+            std::mem::swap(&mut reader, &mut next);
+        }
+        reader.execute_batch("COMMIT").unwrap();
+        writes_and_loses_nothing(&bucket, &b, "a1 a2 b");
+    }
+
+    /// The same handle goes on when the bucket is back, and it acknowledges nothing until then.
+    #[test]
+    fn after_an_old_refresh_a_bucket_that_was_down_is_enough_to_go_on() {
+        let (bucket, b, _) = refresh_from_before_the_claim(false);
+        bucket.down.store(true, Ordering::SeqCst);
+        for _ in 0..3 {
+            assert!(rows(&b).map_or(true, |r| r == "a1"), "the last good version or an error");
+            assert!(!insert(&b, "b"));
+        }
+        bucket.down.store(false, Ordering::SeqCst);
+        assert_eq!(rows(&b).unwrap(), "a1 a2");
+        writes_and_loses_nothing(&bucket, &b, "a1 a2 b");
+    }
+
+    #[test]
+    fn after_an_old_refresh_a_lost_lease_can_be_had_again() {
+        let (bucket, b, _) = refresh_from_before_the_claim(false);
+        bucket.mem.delete_object("old-refresh/write_lock.json").unwrap();
+        let c = open_with_lease(Arc::clone(&bucket.mem) as Arc<dyn BlockingObjectStore>);
+        assert!(insert(&c, "c"));
+        c.flush().unwrap();
+        b.poll_write_lease_once();
+        assert!(!b.holds_write_lease());
+        assert!(!insert(&b, "b"), "C has the lease, B asks for it");
+        assert_eq!(rows(&b).unwrap(), "a1 a2 c");
+        c.release_write_lease();
+        writes_and_loses_nothing(&bucket, &b, "a1 a2 c b");
+    }
+
+    /// What a shutdown does for each database.
+    #[test]
+    fn after_an_old_refresh_a_shutdown_still_gives_the_lease_back() {
+        let (bucket, b, _) = refresh_from_before_the_claim(false);
+        assert!(!drain_all_staged_unlocked(&b.state.inner, false).unwrap(), "nothing is waiting");
+        release_write_lease_unlocked(&b.state.inner);
+        let c = open_with_lease(Arc::clone(&bucket.mem) as Arc<dyn BlockingObjectStore>);
+        assert!(insert(&c, "c"), "C needn't wait for the lease to end");
+        c.flush().unwrap();
+        c.release_write_lease();
+        writes_and_loses_nothing(&bucket, &b, "a1 a2 c b");
+    }
 }
