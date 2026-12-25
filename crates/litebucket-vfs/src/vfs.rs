@@ -185,6 +185,25 @@ pub struct SnapshotManifest {
     /// resolution `parent@fork_txid` during 3-way SQL `merge` via immutable PITR history).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_txid: Option<u64>,
+    /// `{random}:{prefix/}`: names one unbroken run of txids under one prefix. Compaction carries
+    /// it forward; every operation that starts a prefix over (`--force`, shred, branch, clone)
+    /// ends up with another one. A replica may apply a rollup frame over txids it never saw only
+    /// while this still equals the id it loaded. Absent in manifests from older versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_id: Option<String>,
+}
+
+impl SnapshotManifest {
+    pub(crate) fn new_history_id(prefix_slash: &str) -> Option<String> {
+        Some(format!("{}:{prefix_slash}", uuid::Uuid::new_v4().simple()))
+    }
+
+    /// `history_id`, unless this manifest was copied here from another prefix.
+    fn own_history_id(&self, prefix_slash: &str) -> Option<String> {
+        self.history_id
+            .clone()
+            .filter(|h| h.split_once(':').is_some_and(|(_, p)| p == prefix_slash))
+    }
 }
 
 /// Pin marker stored under `{parent_prefix}/branches/{hash}.json` so parent compaction GC never
@@ -1067,6 +1086,8 @@ pub struct VfsMutantHooks {
     pub skip_batched_should_flush_rollback_suppression: bool,
     pub skip_rekey_hotlist_clamp: bool,
     pub disable_branch_pin_protection: bool,
+    pub keep_one_stale_page: bool,
+    pub trust_any_rollup: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1341,6 +1362,7 @@ struct PreloadedRemoteSnapshot {
     page_index: PageIndex,
     object_tags: HashMap<Arc<str>, u64>,
     warm_pages: Vec<(u32, Vec<u8>)>,
+    history_id: Option<String>,
 }
 
 enum PendingRemoteRefresh {
@@ -1498,6 +1520,11 @@ struct DbInner {
     manifest_expires_at_ms: Option<i64>,
     manifest_fork_parent_prefix: Option<String>,
     manifest_fork_txid: Option<u64>,
+    /// [`SnapshotManifest::history_id`] of the manifest this index was loaded from.
+    history_id: Option<String>,
+    /// The base was re-pointed at chunks another node wrote without proof that they hold what L1
+    /// holds. The next reload clears L1 instead of trusting page locations.
+    l1_unproven: bool,
     allow_plaintext_read: bool,
     advertise_addr: Option<String>,
     known_owner_id: Option<String>,
@@ -1718,7 +1745,38 @@ impl DbInner {
         self.sync_fast_read();
     }
 
+    /// After `page_index` replaced `old`: drop, in place, every cached page whose bytes may differ.
+    fn drop_moved_pages(&mut self, old: &PageIndex) {
+        self.last_committed_change_counter = None;
+        if self.mutant_hooks.skip_cache_invalidation {
+            return;
+        }
+        let unmoved = self
+            .page_index
+            .unmoved_since(old)
+            .filter(|_| !self.l1_unproven);
+        let spared = self.mutant_hooks.keep_one_stale_page.then(|| {
+            let moved = |pg: &u32| *pg > 1 && !unmoved.as_ref().is_some_and(|same| same(*pg));
+            self.cache.cached_pgnos().into_iter().filter(moved).min()
+        });
+        match (unmoved, spared.flatten()) {
+            (None, None) => self.cache.clear(),
+            (Some(same), None) => self.cache.retain(same),
+            (same, Some(spared)) => self
+                .cache
+                .retain(|pg| pg == spared || same.as_ref().is_some_and(|same| same(pg))),
+        }
+        self.l1_unproven = false;
+    }
+
+    /// `manifest` belongs to the history this index was loaded from.
+    fn same_history(&self, manifest: &SnapshotManifest) -> bool {
+        self.history_id.is_some()
+            && manifest.own_history_id(&self.prefix_slash()) == self.history_id
+    }
+
     fn apply_chunk_manifest(&mut self, manifest: &SnapshotManifest, is_initial: bool) {
+        let old = (!is_initial).then(|| self.page_index.clone());
         if self.pin_txid.is_some() {
             self.base_manifest_override = Some(manifest.clone());
         }
@@ -1736,10 +1794,9 @@ impl DbInner {
             .set_base_chunks_at(cp, manifest.chunks.clone(), manifest.snapshot_txid);
         self.page_index.prune_overlay_up_to_txid(manifest.snapshot_txid);
         self.page_index.retain_up_to(self.commit_pages);
-        if !is_initial && !self.mutant_hooks.skip_cache_invalidation {
-            // Chunk commit replaced one or more 16 MB chunks: clear L1 so no stale page survives.
-            self.cache.clear();
-            self.last_committed_change_counter = None;
+        if let Some(old) = old {
+            // Chunk commit replaced one or more 16 MB chunks: pages in the others stay in L1.
+            self.drop_moved_pages(&old);
         }
         self.last_compacted_txid = self.last_compacted_txid.max(manifest.snapshot_txid);
         self.pager_reset_gen = self.pager_reset_gen.wrapping_add(1);
@@ -1781,15 +1838,15 @@ impl DbInner {
             return false;
         }
         self.page_size = snap.page_size;
-        self.page_index = snap.page_index;
+        let old = std::mem::replace(&mut self.page_index, snap.page_index);
         self.dirty_pages.set_page_size(self.page_size);
         self.commit_pages = snap.commit_pages;
         self.current_txid = snap.current_txid;
         self.last_compacted_txid = self.last_compacted_txid.max(snap.last_compacted_txid);
         self.object_tags = snap.object_tags;
+        self.history_id = snap.history_id;
+        self.drop_moved_pages(&old);
         if !self.mutant_hooks.skip_cache_invalidation {
-            self.cache.clear();
-            self.last_committed_change_counter = None;
             for (pgno, plain) in snap.warm_pages {
                 if pgno == 1 {
                     self.last_committed_change_counter = page1_change_counter(&plain);
@@ -1886,11 +1943,35 @@ impl DbInner {
     /// Cold-boot index load: reads manifest (if present and compatible with pin_txid) + any newer LTX headers.
     /// For chunked snapshots (`manifest.chunks` non-empty), ZERO snapshot chunk headers need to be
     /// fetched on cold boot — O(1) RAM page table & 2 WAN RTTs even on a 9 GB–100 GB database!
+    ///
+    /// On a reload, L1 keeps the pages whose bytes did not move. Until the new index is complete
+    /// nothing may read them, so any failure on the way (a panic included) empties L1.
     fn load_initial_index(&mut self) -> Result<(), VfsError> {
+        let old = std::mem::replace(&mut self.page_index, PageIndex::new(self.page_size));
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.load_initial_index_over(&old)
+        }));
+        match res {
+            Ok(Ok(())) => {
+                // Anything fetched before this reload is older than it.
+                self.pending_refresh = None;
+                Ok(())
+            }
+            Ok(Err(e)) => {
+                self.cache.clear();
+                Err(e)
+            }
+            Err(panic) => {
+                self.cache.clear();
+                std::panic::resume_unwind(panic)
+            }
+        }
+    }
+
+    fn load_initial_index_over(&mut self, old: &PageIndex) -> Result<(), VfsError> {
         let had_prior_state = self.current_txid > 0 || self.commit_pages > 0;
-        self.page_index.clear();
-        self.cache.clear();
         self.last_committed_change_counter = None;
+        self.history_id = None;
         self.current_txid = 0;
         self.commit_pages = 0;
         if had_prior_state {
@@ -1970,6 +2051,7 @@ impl DbInner {
                     VfsError::S3(S3Error::Config(format!("invalid snapshot manifest: {e}")))
                 })?;
                 validate_snapshot_manifest(&parsed, &prefix_slash, require_encrypted)?;
+                self.history_id = parsed.own_history_id(&prefix_slash);
                 if parsed.expires_at_ms.is_some() {
                     self.manifest_expires_at_ms = parsed.expires_at_ms;
                 }
@@ -2094,6 +2176,7 @@ impl DbInner {
                 // Under `WarmupMode::Auto`, respect shared L1 headroom so a cold tenant never
                 // thrashes live tenants on a saturated multi-tenant RAM pool.
                 let boot_pack_has_headroom = self.warmup_mode != WarmupMode::Auto
+                    || !self.cache.is_empty() // a reload: our own pages may be about to go
                     || self.cache.available_bytes(m.page_size as usize) >= (m.page_size as usize);
                 if !warmed_from_manifest
                     && self.warmup_mode != WarmupMode::Off
@@ -2182,7 +2265,7 @@ impl DbInner {
                 let bp_key_opt = boot_pack_to_fetch.as_ref().map(|(k, _, _)| k.clone());
                 let (f_res, bp_res, w_res) = std::thread::scope(|s| {
                     let h_items = (!items_ref.is_empty())
-                        .then(|| s.spawn(move || fetch_ltx_entries_batch(&s3_a, items_ref)));
+                        .then(|| s.spawn(move || fetch_ltx_entries_batch(&s3_a, items_ref, 12)));
                     let h_bp = bp_key_opt.map(|bk| s.spawn(move || s3_c.get_object(&bk)));
                     let h_lock = need_lock_w2.then(|| s.spawn(move || s3_b.get_object(&lk)));
                     (
@@ -2211,7 +2294,7 @@ impl DbInner {
                     boot_pack_raw = Some((bp_obj.body, bp_ps, bp_txid));
                 }
                 if !items_to_fetch.is_empty() {
-                    fetch_ltx_entries_batch(&self.s3, &items_to_fetch)?
+                    fetch_ltx_entries_batch(&self.s3, &items_to_fetch, 12)?
                 } else {
                     Vec::new()
                 }
@@ -2278,6 +2361,9 @@ impl DbInner {
                 }
             }
         }
+
+        // The index is complete: drop what moved before any page it warms goes in.
+        self.drop_moved_pages(old);
 
         // Hydrate L1 (and L2) directly from the 1-RTT B-tree spine `boot_pack` (if fetched in Wave 2)
         // for any page whose current `page_index` entry still belongs to `txid <= bp_txid`!
@@ -2409,6 +2495,7 @@ impl DbInner {
         let mut items: Vec<(String, Option<u64>)> = Vec::new();
         let mut expected_next = self.current_txid + 1;
         let mut has_gap = false;
+        let mut skips_txids = false;
         let mut inline_budget_used: u64 = 0;
         for obj in objects {
             let Some(txid) = parse_txid_from_key(&obj.key) else {
@@ -2421,9 +2508,15 @@ impl DbInner {
                 && txid > pin {
                     break;
                 }
+            if txid < expected_next {
+                continue; // covered by the rollup just listed
+            }
             if txid != expected_next {
-                has_gap = true;
-                break;
+                if self.pin_txid.is_some() || ltx_level_from_key(&obj.key) == LtxLevel::L0 {
+                    has_gap = true;
+                    break;
+                }
+                skips_txids = true;
             }
             expected_next = txid + 1;
             let inline_sz = if obj.size > 0
@@ -2467,19 +2560,34 @@ impl DbInner {
             }
         }
 
-        if has_gap {
+        let fetched = if has_gap
+            || (skips_txids && items.len() > self.cache.len().min(MAX_BRIDGE_FRAMES))
+        {
+            None
+        } else {
+            fetch_connected_frames(
+                &self.s3,
+                &self.manifest_key(),
+                self.current_txid,
+                self.history_id.as_deref(),
+                items,
+                skips_txids,
+                self.mutant_hooks,
+            )?
+        };
+        let Some(fetched) = fetched else {
             // Intermediate LTX files were compacted & GC'd by another container: reload from the
             // latest snapshot manifest + tail LTX frames so zero history is ever skipped!
             self.load_initial_index()?;
             return Ok(self.current_txid.saturating_sub(old_txid).max(1));
-        }
+        };
 
-        let applied = items.len() as u64;
-        if !items.is_empty() {
-            let fetched = fetch_ltx_entries_batch(&self.s3, &items)?;
+        let applied = fetched.len() as u64;
+        if !fetched.is_empty() {
             let mut inline_bodies: HashMap<String, bytes::Bytes> = HashMap::new();
             let mut touched_pages: HashSet<u32> = HashSet::new();
-            for ((key, _), (hdr, pgnos, inline_body)) in items.iter().zip(fetched) {
+            for (key, (hdr, pgnos, inline_body)) in fetched {
+                let key = &key;
                 if hdr.is_chunk_commit() {
                     let body = match inline_body {
                         Some(b) => b,
@@ -2595,6 +2703,7 @@ impl DbInner {
                 self.snapshot_chunk_pages
             };
             if manifest.snapshot_txid > self.page_index.base_snapshot_txid() {
+                self.l1_unproven |= !self.same_history(&manifest);
                 self.page_index.set_base_chunks_at(
                     cp,
                     manifest.chunks.clone(),
@@ -3426,6 +3535,9 @@ impl DbInner {
                         if prev.fork_txid.is_some() {
                             cas_manifest.fork_txid = prev.fork_txid;
                         }
+                        if let Some(id) = prev.own_history_id(&prefix_slash) {
+                            cas_manifest.history_id = Some(id);
+                        }
                     }
                     let cas_bytes = serde_json::to_vec(&cas_manifest).unwrap();
                     match self.s3.put_if_match(&mkey, cas_bytes, &existing.etag) {
@@ -3534,6 +3646,8 @@ impl DbInner {
             } else {
                 self.snapshot_chunk_pages
             };
+            // `compact` returned a peer's manifest: L1 holds what we had, not what it points at.
+            self.l1_unproven |= snap_txid != self.current_txid || !self.same_history(&manifest);
             self.page_index
                 .set_base_chunks_at(cp, manifest.chunks.clone(), snap_txid);
             self.page_index.prune_overlay_up_to_txid(snap_txid);
@@ -5213,6 +5327,7 @@ type FetchedLtxEntry = (LtxHeader, Vec<u32>, Option<bytes::Bytes>);
 fn fetch_ltx_entries_batch(
     s3: &Arc<dyn BlockingObjectStore>,
     items: &[(String, Option<u64>)],
+    max_workers: usize,
 ) -> Result<Vec<FetchedLtxEntry>, VfsError> {
     if items.is_empty() {
         return Ok(Vec::new());
@@ -5225,7 +5340,7 @@ fn fetch_ltx_entries_batch(
         return Ok(out);
     }
 
-    let workers = items.len().min(12);
+    let workers = items.len().min(max_workers);
     let next_idx = AtomicUsize::new(0);
     let slots: Vec<Mutex<Option<Result<FetchedLtxEntry, VfsError>>>> =
         (0..items.len()).map(|_| Mutex::new(None)).collect();
@@ -5253,6 +5368,91 @@ fn fetch_ltx_entries_batch(
         out.push(res);
     }
     Ok(out)
+}
+
+/// Longest run of frames worth fetching to keep a warm L1 across a txid gap. Past this, or past
+/// the number of cached pages there are to save, a reload is cheaper.
+const MAX_BRIDGE_FRAMES: usize = 128;
+
+/// Fetch `items`, the `ltx/` frames listed after `current`, and return the ones to apply, in order.
+/// `None` means they can't be shown to continue what the caller has loaded, so it must reload.
+///
+/// L0 frames with consecutive txids are returned as they are. A rollup frame stands in for every
+/// txid from its `min_txid` on:
+/// - It must reach back to a txid we have.
+/// - Frames listed before it that it covers are dropped, not applied under it. They are leftovers
+///   of an interrupted rollup, or a commit a paused writer put at a txid that was already rolled up,
+///   whose pages the rollup would not overwrite.
+/// - If the listing skipped txids (`skips_txids`), the manifest must still name the history we
+///   loaded: after `push --force` the same txid range describes a different database.
+#[allow(clippy::too_many_arguments)]
+fn fetch_connected_frames(
+    s3: &Arc<dyn BlockingObjectStore>,
+    manifest_key: &str,
+    current: u64,
+    history_id: Option<&str>,
+    items: Vec<(String, Option<u64>)>,
+    skips_txids: bool,
+    mutant_hooks: VfsMutantHooks,
+) -> Result<Option<Vec<(String, FetchedLtxEntry)>>, VfsError> {
+    let check_history = skips_txids && !mutant_hooks.trust_any_rollup;
+    if check_history && history_id.is_none() {
+        return Ok(None);
+    }
+    // Sent after the LIST that showed the rollups: whatever starts a prefix over deletes its
+    // manifest before it writes any new frame, so a frame of another history can't pair with ours.
+    let history_unchanged = || match s3.get_object(manifest_key) {
+        Ok(obj) => Ok(serde_json::from_slice::<SnapshotManifest>(&obj.body)
+            .is_ok_and(|m| m.history_id.as_deref() == history_id)),
+        Err(S3Error::NotFound(_)) => Ok(false),
+        Err(e) => Err(VfsError::S3(e)),
+    };
+    // Across a gap, two waves at most: with the LIST that is as many round trips as a reload, and
+    // the caller may be holding the database's lock.
+    let workers = if skips_txids { MAX_BRIDGE_FRAMES / 2 } else { 12 };
+    let (fetched, same_history) = if !check_history {
+        (fetch_ltx_entries_batch(s3, &items, workers), Ok(true))
+    } else if s3.supports_parallel_io() {
+        std::thread::scope(|scope| {
+            let check = scope.spawn(history_unchanged);
+            let fetched = fetch_ltx_entries_batch(s3, &items, workers);
+            (fetched, check.join().expect("history check thread panicked"))
+        })
+    } else {
+        (fetch_ltx_entries_batch(s3, &items, workers), history_unchanged())
+    };
+    let fetched = match fetched {
+        // Rolled up once more between the LIST and this read.
+        Err(VfsError::S3(S3Error::NotFound(_))) if skips_txids => return Ok(None),
+        res => res?,
+    };
+    if !same_history? {
+        return Ok(None);
+    }
+    let mut frames: Vec<(String, FetchedLtxEntry)> = Vec::with_capacity(items.len());
+    for ((key, _), entry) in items.into_iter().zip(fetched) {
+        if ltx_level_from_key(&key) != LtxLevel::L0 {
+            let hdr = &entry.0;
+            // The listing was walked by name, so a header that says otherwise would hide a hole.
+            if hdr.is_snapshot()
+                || hdr.is_chunk_commit()
+                || parse_txid_from_key(&key) != Some(hdr.max_txid)
+            {
+                return Ok(None);
+            }
+            while !mutant_hooks.trust_any_rollup
+                && frames.last().is_some_and(|(_, prev)| prev.0.max_txid >= hdr.min_txid)
+            {
+                frames.pop();
+            }
+            let reached = frames.last().map_or(current, |(_, prev)| prev.0.max_txid);
+            if hdr.min_txid > reached.saturating_add(1) {
+                return Ok(None);
+            }
+        }
+        frames.push((key, entry));
+    }
+    Ok(Some(frames))
 }
 
 pub(crate) fn fetch_ltx_headers_batch_pub(
@@ -5484,6 +5684,7 @@ fn build_chunked_manifest_and_upload(
                 wrapped_dek: None,
                 fork_parent_prefix: None,
                 fork_txid: None,
+                history_id: SnapshotManifest::new_history_id(prefix_slash),
             },
             BTreeSet::new(),
         ));
@@ -5946,6 +6147,7 @@ fn build_chunked_manifest_and_upload(
             wrapped_dek: None,
             fork_parent_prefix: None,
             fork_txid: None,
+            history_id: SnapshotManifest::new_history_id(prefix_slash),
         },
         structural_set,
     ))
@@ -6512,6 +6714,9 @@ fn compact_and_gc_detached(
                     if prev.fork_txid.is_some() {
                         cas_manifest.fork_txid = prev.fork_txid;
                     }
+                    if let Some(id) = prev.own_history_id(prefix_slash) {
+                        cas_manifest.history_id = Some(id);
+                    }
                 }
                 let cas_bytes = serde_json::to_vec(&cas_manifest).unwrap();
                 match s3.put_if_match(&mkey, cas_bytes, &existing.etag) {
@@ -6576,6 +6781,8 @@ fn compact_and_gc_detached(
     {
         let mut g = arc.lock();
         if txid > g.page_index.base_snapshot_txid() && g.last_compacted_txid <= txid {
+            g.l1_unproven |=
+                applied_manifest.chunks != manifest.chunks && !g.same_history(&applied_manifest);
             g.page_index.set_base_chunks_at(
                 applied_manifest.chunk_pages,
                 applied_manifest.chunks.clone(),
@@ -7277,6 +7484,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
             wrapped_dek: None,
             fork_parent_prefix: None,
             fork_txid: None,
+            history_id: SnapshotManifest::new_history_id(&prefix_slash),
         };
         let manifest_json = serde_json::to_vec(&manifest).unwrap();
         let ltx_bytes = encode_chunk_commit_ltx(
@@ -8249,6 +8457,9 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                             if prev.fork_txid.is_some() {
                                 cas_manifest.fork_txid = prev.fork_txid;
                             }
+                            if let Some(id) = prev.own_history_id(&prefix_slash) {
+                                cas_manifest.history_id = Some(id);
+                            }
                         }
                         let cas_json = serde_json::to_vec(&cas_manifest).unwrap();
                         if s3.put_if_match(&mkey, cas_json, &existing.etag).is_ok() {
@@ -8577,6 +8788,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                 wrapped_dek: Some(wd.clone()),
                 fork_parent_prefix: g.manifest_fork_parent_prefix.clone(),
                 fork_txid: g.manifest_fork_txid,
+                history_id: None,
             };
             Some(serde_json::to_vec(&seed).unwrap())
         } else {
@@ -9257,12 +9469,14 @@ fn fetch_full_index_off_lock(
         (m, l)
     };
 
+    let mut history_id = None;
     let usable_manifest: Option<SnapshotManifest> = match manifest_res {
         Ok(obj) => {
             let parsed: SnapshotManifest = serde_json::from_slice(&obj.body).map_err(|e| {
                 VfsError::S3(S3Error::Config(format!("invalid snapshot manifest: {e}")))
             })?;
             validate_snapshot_manifest(&parsed, prefix_slash, require_encrypted)?;
+            history_id = parsed.own_history_id(prefix_slash);
             Some(parsed).filter(|m| pin_txid.map(|pin| m.snapshot_txid <= pin).unwrap_or(true))
         }
         Err(S3Error::NotFound(_)) => None,
@@ -9363,7 +9577,7 @@ fn fetch_full_index_off_lock(
     }
 
     if !items_to_fetch.is_empty() {
-        let fetched = fetch_ltx_entries_batch(s3, &items_to_fetch)?;
+        let fetched = fetch_ltx_entries_batch(s3, &items_to_fetch, 12)?;
         for (idx, (hdr, pgnos, inline_body)) in fetched.into_iter().enumerate() {
             let key = &items_to_fetch[idx].0;
             if has_inline_chunk && idx == 0 {
@@ -9480,6 +9694,7 @@ fn fetch_full_index_off_lock(
         page_index,
         object_tags,
         warm_pages,
+        history_id,
     })
 }
 
@@ -9497,6 +9712,9 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                 encryption_key,
                 allow_plaintext_read,
                 force_full_reload,
+                history_id,
+                cached_pages,
+                mutant_hooks,
             ) = {
                 let g = inner.lock();
                 if g.has_staged() || !g.flushing_pages.is_empty() {
@@ -9520,9 +9738,13 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                     g.encryption_key.clone(),
                     g.allow_plaintext_read,
                     force_reload,
+                    g.history_id.clone(),
+                    g.cache.len(),
+                    g.mutant_hooks,
                 )
             };
             let mut has_gap = force_full_reload;
+            let mut skips_txids = false;
             let mut keys = Vec::new();
             if !has_gap {
                 let Ok(mut objects) = s3.list_prefix_after(&ltx_prefix, start_after.as_deref()) else {
@@ -9542,15 +9764,39 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                     {
                         break;
                     }
+                    if txid < expected_next {
+                        continue; // covered by the rollup just listed
+                    }
                     if txid != expected_next {
-                        has_gap = true;
-                        break;
+                        if pin_txid.is_some() || ltx_level_from_key(&obj.key) == LtxLevel::L0 {
+                            has_gap = true;
+                            break;
+                        }
+                        skips_txids = true;
                     }
                     expected_next = txid + 1;
-                    keys.push(obj.key);
+                    keys.push((obj.key, None));
                 }
             }
-            if has_gap {
+            let fetched = if has_gap
+                || (skips_txids && keys.len() > cached_pages.min(MAX_BRIDGE_FRAMES))
+            {
+                None
+            } else {
+                let Ok(fetched) = fetch_connected_frames(
+                    &s3,
+                    &manifest_key,
+                    base_txid,
+                    history_id.as_deref(),
+                    keys,
+                    skips_txids,
+                    mutant_hooks,
+                ) else {
+                    return;
+                };
+                fetched
+            };
+            let Some(fetched) = fetched else {
                 // Fetch the full compacted snapshot + tail LTX OFF-LOCK, then apply immediately
                 // ONLY if no SQLite connection currently holds `SHARED`; otherwise defer until
                 // `shared_readers` drops to 0 so active B-tree scans NEVER see torn pages!
@@ -9586,19 +9832,16 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                     g.standby_unchanged_polls = g.standby_unchanged_polls.saturating_add(1).min(3);
                 }
                 return;
-            }
-            if keys.is_empty() {
+            };
+            if fetched.is_empty() {
                 let mut g = inner.lock();
                 g.standby_unchanged_polls = g.standby_unchanged_polls.saturating_add(1).min(3);
                 return;
             }
-            let Ok(fetched) = fetch_ltx_headers_batch(&s3, &keys) else {
-                return;
-            };
             // Pre-fetch any `LTX_FLAG_CHUNK_COMMIT` manifests OFF-LOCK so we never block readers
             // and never skip applying chunked manifests (>16 MB txns, restores, or rekeys)!
-            let mut frames = Vec::with_capacity(keys.len());
-            for (key, (hdr, pgnos)) in keys.into_iter().zip(fetched) {
+            let mut frames = Vec::with_capacity(fetched.len());
+            for (key, (hdr, pgnos, _)) in fetched {
                 if hdr.is_chunk_commit() {
                     let Ok(obj) = s3.get_object(&key) else {
                         return;
@@ -9618,7 +9861,7 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                 }
             }
             let mut g = inner.lock();
-            if g.has_staged() || !g.flushing_pages.is_empty() {
+            if g.has_staged() || !g.flushing_pages.is_empty() || g.history_id != history_id {
                 return;
             }
             // Drop any frames already superseded by a local commit that landed while this
@@ -11574,6 +11817,8 @@ impl DbInner {
             manifest_expires_at_ms: None,
             manifest_fork_parent_prefix: None,
             manifest_fork_txid: None,
+            history_id: None,
+            l1_unproven: false,
             allow_plaintext_read: opts.allow_plaintext_read,
             advertise_addr: opts.advertise_addr.clone(),
             known_owner_id: None,
@@ -12052,6 +12297,7 @@ impl S3SqliteDb {
                 wrapped_dek: None,
                 fork_parent_prefix: g.manifest_fork_parent_prefix.clone(),
                 fork_txid: g.manifest_fork_txid,
+                history_id: SnapshotManifest::new_history_id(&prefix_slash),
             });
         }
         let total_chunks = cp.div_ceil(chunk_pages);
@@ -12133,6 +12379,7 @@ impl S3SqliteDb {
             wrapped_dek: None,
             fork_parent_prefix: g.manifest_fork_parent_prefix.clone(),
             fork_txid: g.manifest_fork_txid,
+            history_id: SnapshotManifest::new_history_id(&prefix_slash),
         })
     }
 
@@ -14443,6 +14690,8 @@ fn open_dynamic_uri_state(
         manifest_expires_at_ms: None,
         manifest_fork_parent_prefix: None,
         manifest_fork_txid: None,
+        history_id: None,
+        l1_unproven: false,
         allow_plaintext_read: false,
         advertise_addr,
         known_owner_id: None,
@@ -14860,6 +15109,10 @@ unsafe fn register_s3ltx_vfs() {
     let rc = unsafe { ffi::sqlite3_vfs_register(raw, 0) };
     assert_eq!(rc, ffi::SQLITE_OK, "failed to register s3ltx SQLite VFS");
 }
+
+#[cfg(test)]
+#[path = "warm_catch_up_tests.rs"]
+mod warm_catch_up_tests;
 
 #[cfg(test)]
 mod tests {
@@ -16809,6 +17062,7 @@ mod tests {
             wrapped_dek: None,
             fork_parent_prefix: None,
             fork_txid: None,
+            history_id: None,
         };
         let gc_res = gc_and_rollup_ltx_history_with_config(
             &store4,
@@ -18074,6 +18328,7 @@ mod tests {
             wrapped_dek: None,
             fork_parent_prefix: None,
             fork_txid: None,
+            history_id: None,
         };
         assert!(validate_snapshot_manifest(&base, "app/", false).is_ok());
 
@@ -18397,6 +18652,7 @@ mod tests {
             wrapped_dek: None,
             fork_parent_prefix: None,
             fork_txid: None,
+            history_id: None,
         };
         validate_snapshot_manifest(&manifest, "big/", false).unwrap();
     }
@@ -19136,6 +19392,7 @@ mod tests {
             wrapped_dek: None,
             fork_parent_prefix: None,
             fork_txid: None,
+            history_id: None,
         };
         store
             .put_object("ten-gb/manifest.json", serde_json::to_vec(&manifest).unwrap())

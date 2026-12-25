@@ -2488,6 +2488,7 @@ impl WalReplicator {
                 wrapped_dek: None,
                 fork_parent_prefix: None,
                 fork_txid: None,
+                history_id: SnapshotManifest::new_history_id(&pfx),
             };
             let manifest_json = serde_json::to_vec(&manifest).unwrap();
             let ltx_bytes = encode_chunk_commit_ltx(

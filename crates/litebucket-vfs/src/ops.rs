@@ -2805,6 +2805,7 @@ pub fn promote_branch_with_store(
         wrapped_dek: target_wrapped_dek,
         fork_parent_prefix: target_fork_parent_prefix,
         fork_txid: target_fork_txid,
+        history_id: SnapshotManifest::new_history_id(&target_ps),
     };
 
     let manifest_json = serde_json::to_vec(&promoted_manifest).unwrap();

@@ -4,6 +4,7 @@ use litebucket_vfs::{VfsMutantHooks, WalReplicatorMutantHooks};
 use crate::sim_s3::SimFaultConfig;
 use crate::world_batched::run_batched_world;
 use crate::world_chunked_large::run_chunked_large_world;
+use crate::world_follower::run_follower_world;
 use crate::world_lease::run_lease_world;
 use crate::world_pooled_chaos::run_pooled_chaos_world;
 use crate::world_vfs::run_vfs_world;
@@ -318,6 +319,38 @@ pub fn run_mutation_suite(seed_start: u64, seed_count: usize) -> Vec<MutantResul
                 ..Default::default()
             };
             run_wal_replicator_world(seed, 35, base_faults, m, false)
+        },
+    ));
+
+    // 20. Keep one page whose location changed when a reload or chunk commit filters L1 -> a warm
+    //     follower serves a stale row!
+    results.push(eval_mutant(
+        "keep_one_stale_page",
+        "follower",
+        seed_start,
+        seed_count,
+        |seed| {
+            let m = VfsMutantHooks {
+                keep_one_stale_page: true,
+                ..Default::default()
+            };
+            run_follower_world(seed, 60, base_faults, m, false)
+        },
+    ));
+
+    // 21. Apply a rollup without dropping the frames it covers -> a paused writer's late commit
+    //     stays visible under it!
+    results.push(eval_mutant(
+        "trust_any_rollup",
+        "follower",
+        seed_start,
+        seed_count,
+        |seed| {
+            let m = VfsMutantHooks {
+                trust_any_rollup: true,
+                ..Default::default()
+            };
+            run_follower_world(seed, 60, base_faults, m, false)
         },
     ));
 

@@ -5,6 +5,7 @@ mod rng;
 mod sim_s3;
 mod world_batched;
 mod world_chunked_large;
+mod world_follower;
 mod world_lease;
 mod world_multitenant;
 mod world_pooled_chaos;
@@ -21,6 +22,7 @@ use crate::mutants::run_mutation_suite;
 use crate::sim_s3::SimFaultConfig;
 use crate::world_batched::run_batched_world;
 use crate::world_chunked_large::run_chunked_large_world;
+use crate::world_follower::run_follower_world;
 use crate::world_lease::run_lease_world;
 use crate::world_multitenant::run_multitenant_world;
 use crate::world_pooled_chaos::run_pooled_chaos_world;
@@ -34,8 +36,8 @@ fn usage() -> ! {
         "litebucket-sim — Deterministic Simulation Testing (DST) & Mutation Suite for LiteBucket
 
 Usage:
-  litebucket-sim run --world <vfs|lease|multitenant|batched|write_lease|chunked_large|pooled_chaos|virtual_branch|wal_replicator|all> [--seeds START..END] [--steps N] [--fault-503 PM] [--ambiguous-put PM]
-  litebucket-sim replay --world <vfs|lease|multitenant|batched|write_lease|chunked_large|pooled_chaos|virtual_branch|wal_replicator> --seed N [--steps N] [--trace]
+  litebucket-sim run --world <vfs|lease|multitenant|batched|write_lease|chunked_large|pooled_chaos|virtual_branch|wal_replicator|follower|all> [--seeds START..END] [--steps N] [--fault-503 PM] [--ambiguous-put PM]
+  litebucket-sim replay --world <vfs|lease|multitenant|batched|write_lease|chunked_large|pooled_chaos|virtual_branch|wal_replicator|follower> --seed N [--steps N] [--trace]
   litebucket-sim mutate [--seeds N]"
     );
     std::process::exit(2);
@@ -63,6 +65,7 @@ fn run_one(world: &str, seed: u64, steps: usize, faults: SimFaultConfig, trace: 
         "pooled_chaos" => run_pooled_chaos_world(seed, steps, faults, VfsMutantHooks::default(), trace),
         "virtual_branch" => run_virtual_branch_world(seed, steps, faults, VfsMutantHooks::default(), trace),
         "wal_replicator" => run_wal_replicator_world(seed, steps, faults, WalReplicatorMutantHooks::default(), trace),
+        "follower" => run_follower_world(seed, steps, faults, VfsMutantHooks::default(), trace),
         other => {
             eprintln!("unknown world: {other}");
             std::process::exit(2);
@@ -136,6 +139,7 @@ fn main() {
                     "pooled_chaos",
                     "virtual_branch",
                     "wal_replicator",
+                    "follower",
                 ]
             } else {
                 vec![world.as_str()]

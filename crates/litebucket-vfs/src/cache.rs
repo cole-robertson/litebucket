@@ -350,10 +350,15 @@ impl LruPageCache {
     }
 
     pub fn invalidate_above(&mut self, max_pgno: u32) {
+        self.retain(|pg| pg <= max_pgno);
+    }
+
+    /// Drop, in place, every page `keep` rejects.
+    pub fn retain(&mut self, keep: impl Fn(u32) -> bool) {
         let mut s_dec = 0usize;
         let mut m_dec = 0usize;
         self.pages.retain(|&pg, entry| {
-            if pg > max_pgno {
+            if !keep(pg) {
                 match entry.queue {
                     QueueKind::Small => s_dec += 1,
                     QueueKind::Main => m_dec += 1,
@@ -901,15 +906,24 @@ impl SharedRamCacheHandle {
     }
 
     pub fn invalidate_above(&mut self, max_pgno: u32) {
-        let mut g = self.pool.inner.write();
-        let to_remove: Vec<u32> = g
+        self.retain(|pg| pg <= max_pgno);
+    }
+
+    /// Drop, in place, every page of this database that `keep` rejects. The scan takes only the
+    /// pool's read lock, so other databases keep reading; no one else adds pages under our id.
+    pub fn retain(&mut self, keep: impl Fn(u32) -> bool) {
+        let to_remove: Vec<u32> = self
+            .pool
+            .inner
+            .read()
             .by_db
             .get(&self.db_id)
-            .map(|set| set.iter().copied().filter(|&pg| pg > max_pgno).collect())
+            .map(|set| set.iter().copied().filter(|&pg| !keep(pg)).collect())
             .unwrap_or_default();
         if to_remove.is_empty() {
             return;
         }
+        let mut g = self.pool.inner.write();
         for pg in to_remove {
             g.remove_live((self.db_id, pg));
         }
@@ -1100,6 +1114,13 @@ impl DbPageCache {
         match self {
             Self::Local(c) => c.invalidate_above(max_pgno),
             Self::Shared(c) => c.invalidate_above(max_pgno),
+        }
+    }
+
+    pub fn retain(&mut self, keep: impl Fn(u32) -> bool) {
+        match self {
+            Self::Local(c) => c.retain(keep),
+            Self::Shared(c) => c.retain(keep),
         }
     }
 

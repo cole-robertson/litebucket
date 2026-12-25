@@ -35,6 +35,26 @@ pub struct SnapshotChunk {
     pub checksum: Option<u64>,
 }
 
+impl SnapshotChunk {
+    /// True when both entries read their pages from the same bytes. Only names with a random
+    /// suffix (`…-{txid:016x}-{12 hex}.ltx`, 8 hex after a promote) count: nothing writes those
+    /// twice, while `ltx/{txid}.ltx` comes back with other bytes after `push --force` or a shred.
+    fn same_bytes(&self, other: &Self) -> bool {
+        self.key == other.key
+            && self.txid == other.txid
+            && self.data_offset == other.data_offset
+            && self.encrypted == other.encrypted
+            && self.checksum == other.checksum
+            && self
+                .key
+                .strip_suffix(".ltx")
+                .and_then(|k| k.rsplit_once('-'))
+                .is_some_and(|(_, id)| {
+                    matches!(id.len(), 8 | 12) && id.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+    }
+}
+
 /// Resolved byte-range location of a single SQLite page in S3/R2.
 #[derive(Debug, Clone)]
 pub(crate) struct PageLocation {
@@ -87,16 +107,6 @@ impl PageIndex {
 
     pub fn set_page_size(&mut self, page_size: usize) {
         self.page_size = page_size;
-    }
-
-    pub fn clear(&mut self) {
-        self.chunk_pages = 0;
-        self.base_snapshot_txid = 0;
-        self.chunks.clear();
-        self.chunk_keys.clear();
-        self.interned_keys.clear();
-        self.key_to_id.clear();
-        self.overlay.clear();
     }
 
     pub fn base_snapshot_txid(&self) -> u64 {
@@ -232,6 +242,34 @@ impl PageIndex {
         })
     }
 
+    /// A test for pages whose bytes are the same under `old` and `self`, or `None` when no page
+    /// qualifies. A page qualifies only if both indexes read it from the same write-once snapshot
+    /// chunk; pages in any `ltx/` frame, before or after, never do.
+    pub fn unmoved_since<'a>(&'a self, old: &'a Self) -> Option<impl Fn(u32) -> bool + 'a> {
+        if self.chunk_pages == 0
+            || self.chunk_pages != old.chunk_pages
+            || self.page_size != old.page_size
+        {
+            return None;
+        }
+        // Leading slots of each chunk that are valid in both. A shrink can cut `page_count` while
+        // the object stays, and the pages past it must go.
+        let slots: Vec<u32> = self
+            .chunks
+            .iter()
+            .zip(&old.chunks)
+            .map(|(new, old)| if new.same_bytes(old) { new.page_count.min(old.page_count) } else { 0 })
+            .collect();
+        slots.iter().any(|&n| n > 0).then_some(move |pgno: u32| {
+            pgno.checked_sub(1).is_some_and(|slot| {
+                slots
+                    .get((slot / self.chunk_pages) as usize)
+                    .is_some_and(|&n| slot % self.chunk_pages < n)
+            }) && !self.overlay.contains_key(&pgno)
+                && !old.overlay.contains_key(&pgno)
+        })
+    }
+
     /// Truncate all pages `> max_pages` (used on `VACUUM` / `xTruncate` shrink).
     pub fn retain_up_to(&mut self, max_pages: u32) {
         self.overlay.retain(|&pg, _| pg <= max_pages);
@@ -337,6 +375,80 @@ impl PageIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Three chunks of ten pages, the last one half full.
+    fn three_chunks() -> PageIndex {
+        let chunk = |i: u32, pages| SnapshotChunk {
+            chunk_idx: i,
+            key: format!("db/snapshots/c{i:08x}-0000000000000005-0123456789a{i}.ltx"),
+            txid: 5,
+            page_count: pages,
+            data_offset: 104,
+            encrypted: false,
+            checksum: Some(i as u64),
+        };
+        let mut idx = PageIndex::new(4096);
+        idx.set_base_chunks(10, vec![chunk(0, 10), chunk(1, 10), chunk(2, 5)]);
+        idx
+    }
+
+    fn unmoved(old: &PageIndex, new: &PageIndex) -> Vec<u32> {
+        match new.unmoved_since(old) {
+            Some(same) => (0..=40).filter(|&pg| same(pg)).collect(),
+            None => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn only_pages_read_from_the_same_write_once_bytes_are_unmoved() {
+        let old = three_chunks();
+        let all: Vec<u32> = (1..=25).collect();
+        assert_eq!(unmoved(&old, &old.clone()), all);
+
+        // In a frame before or after: moved, whichever side it is on.
+        let mut framed = old.clone();
+        framed.insert_overlay(7, "db/ltx/0000000000000006.ltx", 68, 6, 6, false, false);
+        let without_7: Vec<u32> = all.iter().copied().filter(|&pg| pg != 7).collect();
+        assert_eq!(unmoved(&old, &framed), without_7);
+        assert_eq!(unmoved(&framed, &old), without_7);
+        assert_eq!(unmoved(&framed, &framed.clone()), without_7);
+
+        // The object stays, but fewer of its pages belong to the database.
+        let mut shrunk = old.clone();
+        shrunk.retain_up_to(13);
+        let first_13: Vec<u32> = (1..=13).collect();
+        assert_eq!(unmoved(&old, &shrunk), first_13);
+        assert_eq!(unmoved(&shrunk, &old), first_13);
+
+        // Any difference in what chunk 1 is read from moves all of it.
+        let outside: Vec<u32> = all.iter().copied().filter(|pg| !(11..=20).contains(pg)).collect();
+        let edits: [fn(&mut SnapshotChunk); 5] = [
+            |c| c.key = c.key.replace("0123456789a1", "0123456789ff"),
+            |c| c.txid = 6,
+            |c| c.data_offset += 4,
+            |c| c.encrypted = true,
+            |c| c.checksum = Some(99),
+        ];
+        for edit in edits {
+            let mut new = old.clone();
+            edit(&mut new.chunks[1]);
+            assert_eq!(unmoved(&old, &new), outside);
+        }
+
+        // A name without a random suffix may be written again, so equal names prove nothing.
+        let mut plain = old.clone();
+        plain.chunks[1].key = "db/snapshots/c00000001-0000000000000005.ltx".into();
+        assert_eq!(unmoved(&plain, &plain.clone()), outside);
+
+        // Another layout: nothing qualifies.
+        let mut other = old.clone();
+        other.set_page_size(8192);
+        assert!(unmoved(&old, &other).is_empty());
+        let mut other = old.clone();
+        other.chunk_pages = 20;
+        assert!(unmoved(&old, &other).is_empty());
+        assert!(unmoved(&PageIndex::new(4096), &old).is_empty());
+    }
 
     #[test]
     fn nine_gigabyte_page_index_uses_under_200kb_ram_and_o1_lookup() {
