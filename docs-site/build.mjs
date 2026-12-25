@@ -542,7 +542,7 @@ cargo run -- tenant:delete acme --force
 # Or any prefix directly
 cargo run -- sqlite:shred --prefix tenants/acme/main --yes`, 'bash')}
 ${callout('Repeat it until it succeeds', '<p>An interrupted <code>shred</code> leaves objects behind, and nothing else removes them. For a legal deletion, repeat it until it reports success.</p>', 'warn')}
-${callout('Before you delete a database', `<p>Stop every app that has the database open before you <code>shred</code> it or let <code>gc-branches</code> delete it. A running app doesn't notice, and can write its old database back over a new one with the same name.</p>`, 'warn')}
+${callout('Before you delete or replace a database', `<p>Stop every app that has the database open before you <code>shred</code> it or let <code>gc-branches</code> delete it. A running app doesn't notice, and can write its old database back over a new one with the same name. After you replace one with <code>--force</code>, restart those apps. Until then, a process that only reads can show rows of the old and the new database in one answer, and <code>integrity_check</code> doesn't find that.</p>`, 'warn')}
 ${callout('Versioned buckets', '<p>Shredding deletes every current object under the prefix and verifies none remain. If your bucket has object versioning enabled, the provider keeps noncurrent versions. Add a lifecycle rule that expires them so erasure is complete.</p>', 'warn')}
 <a class="family" href="${LINKS.tenanted}" rel="noopener"><span class="fam-logo">${TENANTED_LOGO}</span><span><strong>tenanted.dev</strong><span>Database-per-tenant multi-tenancy for Laravel for Rust: resolution, fail-closed guards, tenant-scoped cache, queues and files.</span></span>${ICON.arrow}</a>
 `);

@@ -4253,6 +4253,8 @@ pub struct SqliteClone {
     /// Destination tenant key ID for cross-tenant HKDF cloning (re-encrypts clone with this tenant key).
     #[arg(long)]
     pub to_tenant_key_id: Option<String>,
+    /// Replace a database that is there already. Restart every app that has it open afterwards: until then it can
+    /// show rows of the old and the new one, and `integrity_check` doesn't find that.
     #[arg(long)]
     pub force: bool,
 }
@@ -4332,6 +4334,8 @@ pub struct SqliteBranch {
     /// Materialize independent server-side `CopyObject` chunks instead of a 1-PUT virtual CoW branch.
     #[arg(long)]
     pub copy: bool,
+    /// Replace a database that is there already. Restart every app that has it open afterwards: until then it can
+    /// show rows of the old and the new one, and `integrity_check` doesn't find that.
     #[arg(long)]
     pub force: bool,
 }
@@ -4414,6 +4418,7 @@ pub struct SqliteShred {
     /// Tenant slug shortcut: auto-wires `--prefix tenants/<slug>/main`.
     #[arg(long)]
     pub tenant: Option<String>,
+    /// Really delete it. Stop every app that has the database open first, or it can write its old database back.
     #[arg(long)]
     pub yes: bool,
 }

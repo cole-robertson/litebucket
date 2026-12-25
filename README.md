@@ -251,7 +251,7 @@ litebucket pull --prefix litebucket/production --at=-10m -o restored.sqlite3
 
 > **Deleting for good:** An interrupted `shred` leaves objects behind, and nothing else removes them. For a legal deletion, repeat `shred` until it reports success.
 
-> **Before you delete a database:** Stop every app that has the database open before you `shred` it or let `gc-branches` delete it. A running app doesn't notice, and can write its old database back over a new one with the same name.
+> **Before you delete or replace a database:** Stop every app that has the database open before you `shred` it or let `gc-branches` delete it. A running app doesn't notice, and can write its old database back over a new one with the same name. After you replace one with `--force`, restart those apps. Until then, a process that only reads can show rows of the old and the new database in one answer, and `integrity_check` doesn't find that.
 
 ## Caching, Warmup, Boot Packs & Verified WAN Performance (`v0.4.9`)
 
