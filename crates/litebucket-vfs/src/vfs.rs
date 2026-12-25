@@ -7476,6 +7476,106 @@ pub fn pull_sqlite_file_with_store_opts(
     }
     let mut tmp_guard = UnlinkOnDrop(tmp_path.clone(), true);
 
+    let out_file = {
+        let mut oo = std::fs::OpenOptions::new();
+        oo.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            oo.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        oo.open(&tmp_path)
+            .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?
+    };
+    let DownloadedPages {
+        txid,
+        page_size,
+        commit_pages,
+        checksum: acc_checksum,
+        expected_manifest_cs,
+    } = download_pages(&db, &out_file)?;
+    let bytes_written = (commit_pages as u64).saturating_mul(page_size as u64);
+    out_file
+        .sync_data()
+        .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+
+    if pin_txid.is_none()
+        && let Some((snap_txid, expected_cs)) = expected_manifest_cs
+        && snap_txid == txid
+        && acc_checksum != expected_cs
+    {
+        return Err(VfsError::Ltx(LtxError::PayloadChecksum {
+            expected: expected_cs,
+            actual: acc_checksum,
+        }));
+    }
+    let pulled_checksum = acc_checksum;
+
+    std::fs::rename(&tmp_path, out_path)
+        .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+    tmp_guard.1 = false;
+
+    let verify_conn = open_local_sqlite(out_path)?;
+    let check: String = verify_conn.query_row("PRAGMA integrity_check;", [], |r| r.get(0))?;
+
+    Ok(PullReport {
+        prefix: prefix.to_string(),
+        output_path: out_path.display().to_string(),
+        txid,
+        page_size: page_size as u32,
+        commit_pages,
+        bytes_written,
+        integrity_check: check,
+        db_checksum: Some(pulled_checksum),
+    })
+}
+
+/// What [`download_pages`] wrote.
+pub(crate) struct DownloadedPages {
+    pub txid: u64,
+    page_size: usize,
+    commit_pages: u32,
+    /// XOR of `page_checksum(pgno, plain_bytes)` over all pages.
+    checksum: u64,
+    /// `(snapshot_txid, db_checksum)` of the newest manifest the handle has seen.
+    expected_manifest_cs: Option<(u64, u64)>,
+}
+
+/// Why [`download_pages`] stopped: the local file could not be written, or anything else.
+pub(crate) enum DownloadError {
+    Disk(std::io::Error),
+    Db(VfsError),
+}
+
+impl From<VfsError> for DownloadError {
+    fn from(e: VfsError) -> Self {
+        Self::Db(e)
+    }
+}
+
+impl From<S3Error> for DownloadError {
+    fn from(e: S3Error) -> Self {
+        Self::Db(VfsError::S3(e))
+    }
+}
+
+impl From<DownloadError> for VfsError {
+    fn from(e: DownloadError) -> Self {
+        match e {
+            DownloadError::Disk(e) => VfsError::S3(S3Error::Config(e.to_string())),
+            DownloadError::Db(e) => e,
+        }
+    }
+}
+
+/// Download every page of the version that `db` has open into `out_file`, in parallel spans.
+///
+/// The page locations are copied once, under the lock, so the file holds exactly the version named
+/// by the returned `txid`, whatever this handle or another writer does meanwhile.
+pub(crate) fn download_pages(
+    db: &S3SqliteDb,
+    out_file: &std::fs::File,
+) -> Result<DownloadedPages, DownloadError> {
     // Snapshot page locations & metadata under the lock, then drop the lock completely so
     // parallel S3 chunk downloads, AES-GCM decryption, and positional disk writes run lock-free.
     let (
@@ -7511,22 +7611,10 @@ pub fn pull_sqlite_file_with_store_opts(
         )
     };
 
-    let bytes_written = (commit_pages as u64).saturating_mul(page_size as u64);
-    let out_file = {
-        let mut oo = std::fs::OpenOptions::new();
-        oo.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            oo.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
-        oo.open(&tmp_path)
-            .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?
-    };
     // Pre-size output file so any missing/sparse zero pages are already zero-filled on disk.
     out_file
-        .set_len(bytes_written)
-        .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+        .set_len((commit_pages as u64).saturating_mul(page_size as u64))
+        .map_err(DownloadError::Disk)?;
 
     let mut acc_checksum = 0u64;
     if !missing_pages.is_empty() {
@@ -7537,9 +7625,9 @@ pub fn pull_sqlite_file_with_store_opts(
     }
 
     #[cfg(not(unix))]
-    let out_file = Mutex::new(out_file);
+    let out_file = &Mutex::new(out_file.try_clone().map_err(DownloadError::Disk)?);
 
-    let process_span = |span: &PullSpan| -> Result<u64, VfsError> {
+    let process_span = |span: &PullSpan| -> Result<u64, DownloadError> {
         let raw_bytes = s3.get_range(&span.key, span.fetch_start, span.fetch_end)?;
         let mut span_cs = 0u64;
         // Coalesce contiguous page writes into ~1 MB positional write buffers so a 16 MB chunk
@@ -7548,13 +7636,12 @@ pub fn pull_sqlite_file_with_store_opts(
         let mut run_start_pgno: Option<u32> = None;
         let mut run_buf: Vec<u8> = Vec::with_capacity(WRITE_BUF_LIMIT.min(span.pages.len() * page_size));
 
-        let flush_run = |start_pg: &mut Option<u32>, buf: &mut Vec<u8>| -> Result<(), VfsError> {
+        let flush_run = |start_pg: &mut Option<u32>, buf: &mut Vec<u8>| -> Result<(), DownloadError> {
             if let Some(pg) = start_pg.take()
                 && !buf.is_empty()
             {
                 let offset = (pg as u64 - 1).saturating_mul(page_size as u64);
-                write_file_at(&out_file, offset, buf)
-                    .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+                write_file_at(out_file, offset, buf).map_err(DownloadError::Disk)?;
                 buf.clear();
             }
             Ok(())
@@ -7601,7 +7688,7 @@ pub fn pull_sqlite_file_with_store_opts(
     if s3.supports_parallel_io() && spans.len() > 1 {
         let workers = spans.len().min(8);
         let next_idx = AtomicUsize::new(0);
-        let first_err: Mutex<Option<VfsError>> = Mutex::new(None);
+        let first_err: Mutex<Option<DownloadError>> = Mutex::new(None);
         let worker_checksums: Vec<Mutex<u64>> = (0..workers).map(|_| Mutex::new(0u64)).collect();
 
         std::thread::scope(|scope| {
@@ -7648,44 +7735,12 @@ pub fn pull_sqlite_file_with_store_opts(
         }
     }
 
-    #[cfg(unix)]
-    out_file
-        .sync_data()
-        .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
-    #[cfg(not(unix))]
-    out_file
-        .into_inner()
-        .sync_data()
-        .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
-
-    if pin_txid.is_none()
-        && let Some((snap_txid, expected_cs)) = expected_manifest_cs
-        && snap_txid == txid
-        && acc_checksum != expected_cs
-    {
-        return Err(VfsError::Ltx(LtxError::PayloadChecksum {
-            expected: expected_cs,
-            actual: acc_checksum,
-        }));
-    }
-    let pulled_checksum = acc_checksum;
-
-    std::fs::rename(&tmp_path, out_path)
-        .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
-    tmp_guard.1 = false;
-
-    let verify_conn = open_local_sqlite(out_path)?;
-    let check: String = verify_conn.query_row("PRAGMA integrity_check;", [], |r| r.get(0))?;
-
-    Ok(PullReport {
-        prefix: prefix.to_string(),
-        output_path: out_path.display().to_string(),
+    Ok(DownloadedPages {
         txid,
-        page_size: page_size as u32,
+        page_size,
         commit_pages,
-        bytes_written,
-        integrity_check: check,
-        db_checksum: Some(pulled_checksum),
+        checksum: acc_checksum,
+        expected_manifest_cs,
     })
 }
 
@@ -12138,6 +12193,19 @@ impl S3SqliteDb {
 
     pub(crate) fn commit_pages_count(&self) -> u32 {
         self.state.inner.lock().commit_pages
+    }
+
+    /// `(prefix, size in bytes, whether all of it fits in the page cache)`, for `local_check`.
+    pub(crate) fn size_for_check(&self) -> (String, u64, bool) {
+        let g = self.state.inner.lock();
+        let bytes = (g.commit_pages as u64).saturating_mul(g.page_size as u64);
+        (g.prefix.clone(), bytes, g.commit_pages as usize <= g.cache.capacity())
+    }
+
+    /// After a 404: point this handle at the newest snapshot, which may be a newer version. `false`
+    /// if there is none to go to, as for a handle pinned to one txid.
+    pub(crate) fn reindex_after_gc(&self) -> Result<bool, VfsError> {
+        self.state.inner.lock().reindex_from_manifest_on_gc_404()
     }
 
     /// Read a raw 1-based SQLite page directly from the VFS cache / backing chunks (used by
