@@ -495,6 +495,23 @@ fn a_newer_commit_that_is_gone_is_still_reported() {
     }
 }
 
+/// The first upload never arrives. The second one does, and S3 says so. After that, no failing read may turn
+/// it into an upload in doubt again.
+#[test]
+fn second_upload_that_was_confirmed_is_not_in_doubt() {
+    let (bucket, db) = writer(true, 0);
+    bucket.silent.store(true, SeqCst);
+    commit(&db, "a");
+    db.flush().unwrap_err();
+    bucket.silent.store(false, SeqCst);
+    *bucket.before_put.lock().unwrap() = Some(Box::new(|b| {
+        *b.before_look.lock().unwrap() = Some(Box::new(|b| b.outage.store(true, SeqCst)));
+    }));
+    db.flush().expect("S3 has confirmed the upload");
+    assert!(!bucket.outage.load(SeqCst), "read its own upload back");
+    assert_eq!(durable(&bucket), ["a"]);
+}
+
 type Row = (i64, String);
 
 fn read(rows: &mut rusqlite::Rows, at_most: usize) -> Vec<Row> {
