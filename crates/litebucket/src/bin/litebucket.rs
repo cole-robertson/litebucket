@@ -122,9 +122,9 @@ CLOUD OBJECT STORAGE & OPTIONAL S3/R2 DURABILITY:
   litebucket serve-metrics [--listen <addr>] [--prefix <prefix>]
   litebucket watch-compact [--prefix <prefix>] [--interval-s <sec>] [--min-lag <N>] [--retain <N>] [--retain-hours <H>] [--once]
 
-  Stop every app that has a database open before you shred it or let gc-branches delete it. After branch, clone
-  or push with --force, restart those apps: until then they can show rows of the old and the new database, and
-  integrity_check doesn't find that.
+  Before shred, gc-branches, or branch, clone and push with --force: stop every app that has that database open,
+  and start it again afterwards. A running app can write its old database back, write into the wrong table, or
+  show rows of both databases, and integrity_check doesn't find all of that.
 
 ENVIRONMENT (ONLY required for S3/R2 cloud commands — local branching needs ZERO env vars):
   LITEBUCKET_BUCKET          S3/R2 bucket name (also reads AWS_BUCKET, LITESTREAM_REPLICA_BUCKET)
