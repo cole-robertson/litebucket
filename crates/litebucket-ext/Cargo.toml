@@ -7,11 +7,16 @@ edition.workspace = true
 name = "litebucket"
 crate-type = ["cdylib", "rlib"]
 
+[[bin]]
+name = "litebucket-worker"
+test = false
+
 [build-dependencies]
 cc = "1"
 
 [dependencies]
 litebucket-cas = { path = "../litebucket-cas" }
 litebucket-vfs = { path = "../litebucket-vfs" }
+libc = "0.2"
 serde.workspace = true
 serde_json.workspace = true

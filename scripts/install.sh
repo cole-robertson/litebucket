@@ -67,6 +67,10 @@ tar -xzf "${TMPDIR}/${TARBALL}" -C "$TMPDIR"
 mkdir -p "$BIN_DIR" "$LIB_DIR"
 install -m 755 "${TMPDIR}/litebucket" "${BIN_DIR}/litebucket"
 install -m 755 "${TMPDIR}/${LIB_NAME}" "${LIB_DIR}/${LIB_NAME}"
+# The library starts it from its own folder. Releases up to v0.8.0 have none.
+if [ -f "${TMPDIR}/litebucket-worker" ]; then
+  install -m 755 "${TMPDIR}/litebucket-worker" "${LIB_DIR}/litebucket-worker"
+fi
 
 echo ""
 echo "Installed:"

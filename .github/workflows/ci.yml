@@ -117,7 +117,7 @@ jobs:
         with:
           node-version: "24"
       - name: Build release litebucket-node native addon
-        run: cargo build --release -p litebucket-node
+        run: cargo build --release -p litebucket-node -p litebucket-ext
       - name: Run Node.js 24 node:sqlite VFS, middleware, worker_threads, multi-process & WAL tests
         working-directory: node/litebucket
         run: npm test
@@ -180,6 +180,7 @@ jobs:
         run: |
           ruby -Ilib test/test_litebucket.rb
           ruby -Ilib test/test_lost_commits.rb
+          ruby -Ilib test/test_app_locks.rb
           gem build litebucket.gemspec -o /tmp/litebucket-ci.gem
       - name: Start RustFS S3 container
         run: |

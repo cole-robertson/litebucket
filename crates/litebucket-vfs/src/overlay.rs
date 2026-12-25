@@ -485,6 +485,12 @@ impl OverlaySession {
         from_params(&prefix, &params, key()?)?.connect()
     }
 }
+type CreateOverlay = fn(&Path, &OverlayOptions) -> Result<(), String>;
+
+/// Set by a library that is loaded into an app: creates an overlay on a local file in another
+/// process. Opening and closing the app's database in the app's own would drop the app's locks.
+pub static CREATE_ELSEWHERE: OnceLock<CreateOverlay> = OnceLock::new();
+
 fn from_params(
     prefix: &str,
     p: &HashMap<String, String>,
@@ -522,6 +528,7 @@ fn from_params(
     if p.contains_key("txid") && p.contains_key("pin_txid") || txid.is_some() && at.is_some() {
         return Err(invalid("ambiguous base pin"));
     }
+    let mut base = p.get("base").cloned();
     if p.get("overlay_create").is_some_and(|v| is_truthy_flag(v))
         && !path.try_exists().map_err(invalid)?
     {
@@ -530,17 +537,18 @@ fn from_params(
             Some(_) => return Err(invalid("expected local?base=/absolute/path")),
             None => format!("litebucket://{prefix}"),
         };
-        return Mounted::new(
-            path,
-            Request::Create(OverlayOptions {
-                source,
-                txid,
-                at,
-                ..Default::default()
-            }),
-            None,
-            key,
-        );
+        let options = OverlayOptions {
+            source,
+            txid,
+            at: at.clone(),
+            ..Default::default()
+        };
+        let (Some(file), Some(create)) = (&mut base, CREATE_ELSEWHERE.get()) else {
+            return Mounted::new(path, Request::Create(options), None, key);
+        };
+        create(path, &options).map_err(invalid)?;
+        // As the overlay names it.
+        *file = fs::canonicalize(&*file).map_err(invalid)?.display().to_string();
     }
     let store = OverlayStore::open(path, key.clone()).map_err(invalid)?;
     let h = store.header();
@@ -549,7 +557,7 @@ fn from_params(
         || at
             .as_ref()
             .is_some_and(|a| h.metadata.get("repro_at") != Some(a))
-        || p.get("base").is_some_and(|v| v != &h.source)
+        || base.is_some_and(|v| v != h.source)
     {
         return Err(invalid("URI does not match pinned base"));
     }

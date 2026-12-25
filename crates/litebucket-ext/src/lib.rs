@@ -2,6 +2,11 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use litebucket_cas::fork::PerProcess;
+
+mod worker;
+pub use worker::litebucket_worker_main;
+
 const SQLITE_OK_LOAD_PERMANENTLY: c_int = 256;
 
 unsafe extern "C" {
@@ -42,6 +47,7 @@ pub unsafe extern "C" fn sqlite3_litebucket_init(
         }
         let vfs_ptr = litebucket_vfs::alloc_raw_vfs();
         litebucket_vfs::set_host_sqlite(vfs_ptr, litebucket_c_host_text);
+        let _ = litebucket_vfs::CREATE_ELSEWHERE.set(worker::create_overlay);
         let rc = unsafe { litebucket_c_register_vfs(p_api, vfs_ptr as *mut c_void) };
         if rc == SQLITE_OK_LOAD_PERMANENTLY {
             REGISTERED.store(true, Ordering::Release);
@@ -496,9 +502,9 @@ struct ReplicateHandle {
 }
 
 /// Empty in a forked child: the replicator threads, and the drain on stop, belong to the parent.
-static REPLICATE_HANDLES: litebucket_cas::fork::PerProcess<
+static REPLICATE_HANDLES: PerProcess<
     std::sync::Mutex<std::collections::BTreeMap<i64, ReplicateHandle>>,
-> = litebucket_cas::fork::PerProcess::new();
+> = PerProcess::new();
 static NEXT_REPLICATE_HANDLE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
 
 fn replicate_handles()
@@ -506,8 +512,8 @@ fn replicate_handles()
     REPLICATE_HANDLES.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
 }
 
-/// C-ABI export starting a background Gear 1 incremental WAL replicator thread (local SQLite ->
-/// S3/R2 LTX) without blocking the host VM (e.g. Ruby GVL / Falcon / Puma signal handling).
+/// C-ABI export starting a background Gear 1 incremental WAL replicator (local SQLite -> S3/R2 LTX)
+/// in a process of its own, `litebucket-worker`.
 ///
 /// Accepts JSON config (`dbs`, `tenants_dir`, `prefix_root`, `per_tenant_key`, `lock_file`,
 /// `interval_ms`, `auto_restore`, `max_workers`, `checkpoint_pages`, `compact_every`,
@@ -523,12 +529,25 @@ pub unsafe extern "C" fn litebucket_replicate_start(
     out_err_buf: *mut c_char,
     out_err_cap: usize,
 ) -> i64 {
-    ffi_catch(-1, || unsafe {
-        litebucket_replicate_start_inner(config_json, out_err_buf, out_err_cap)
+    ffi_catch(-1, || {
+        unsafe { json_arg(config_json, "config_json") }.and_then(worker::start_replicator).unwrap_or_else(|e| {
+            write_c_string_to_buf(&e, out_err_buf, out_err_cap);
+            -1
+        })
     })
 }
 
-unsafe fn litebucket_replicate_start_inner(
+/// # Safety
+/// `json` must be null or a NUL-terminated C string that outlives the result.
+unsafe fn json_arg<'a>(json: *const c_char, name: &str) -> Result<&'a str, String> {
+    if json.is_null() {
+        return Err(format!("{name} is required"));
+    }
+    unsafe { CStr::from_ptr(json) }.to_str().map_err(|_| format!("{name} is not valid UTF-8"))
+}
+
+/// Replicates in this process, which must be a worker.
+unsafe fn replicate_start_here(
     config_json: *const c_char,
     out_err_buf: *mut c_char,
     out_err_cap: usize,
@@ -625,7 +644,18 @@ unsafe fn litebucket_replicate_start_inner(
         max_workers: cfg.max_workers,
         replicator: rep_cfg,
     };
-    let lock_file = cfg.lock_file;
+    // Never two workers for one database, also without a `lock_file`: an app that is killed and started
+    // again has a new one while the old one still does its last upload. Sorted, so that two workers
+    // never wait for each other.
+    let beside = |path: &std::path::Path| {
+        let mut name = std::fs::canonicalize(path).unwrap_or(path.to_owned()).into_os_string();
+        name.push("-litebucket.lock");
+        std::path::PathBuf::from(name)
+    };
+    let lock_files: std::collections::BTreeSet<_> = (cfg.lock_file.into_iter())
+        .chain(pool_cfg.dbs.iter().map(|db| beside(&db.path)))
+        .chain(pool_cfg.tenants_dir.iter().map(|dir| beside(dir)))
+        .collect();
     let interval = std::time::Duration::from_millis(cfg.interval_ms.max(10));
     let once = cfg.once;
 
@@ -647,7 +677,7 @@ unsafe fn litebucket_replicate_start_inner(
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let status = std::sync::Arc::new(std::sync::Mutex::new(ReplicateFfiStatus {
         running: true,
-        waiting_for_lock: lock_file.is_some(),
+        waiting_for_lock: true,
         finished: false,
         active_databases: 0,
         fenced_prefixes: Vec::new(),
@@ -677,24 +707,22 @@ unsafe fn litebucket_replicate_start_inner(
             }
             let _finish_guard = FinishGuard(std::sync::Arc::clone(&status_bg));
 
-            let mut _volume_lock: Option<litebucket_vfs::VolumeLock> = None;
-            if let Some(ref lock_path) = lock_file {
+            let mut _volume_lock = Vec::new();
+            for lock_path in &lock_files {
                 loop {
-                    if stop_bg.load(Ordering::Acquire) {
-                        let mut st = status_bg.lock().unwrap_or_else(|e| e.into_inner());
-                        st.running = false;
-                        st.waiting_for_lock = false;
-                        st.finished = true;
-                        return;
-                    }
                     match litebucket_vfs::VolumeLock::try_acquire(lock_path) {
                         Ok(Some(lock)) => {
-                            _volume_lock = Some(lock);
-                            let mut st = status_bg.lock().unwrap_or_else(|e| e.into_inner());
-                            st.waiting_for_lock = false;
+                            _volume_lock.push(lock);
                             break;
                         }
                         Ok(None) => {
+                            if stop_bg.load(Ordering::Acquire) {
+                                let mut st = status_bg.lock().unwrap_or_else(|e| e.into_inner());
+                                st.running = false;
+                                st.waiting_for_lock = false;
+                                st.finished = true;
+                                return;
+                            }
                             if once {
                                 let mut st = status_bg.lock().unwrap_or_else(|e| e.into_inner());
                                 st.running = false;
@@ -721,6 +749,8 @@ unsafe fn litebucket_replicate_start_inner(
                     }
                 }
             }
+
+            status_bg.lock().unwrap_or_else(|e| e.into_inner()).waiting_for_lock = false;
 
             if pool_cfg.auto_restore {
                 let mut restored_attempted = std::collections::BTreeSet::new();
@@ -933,6 +963,13 @@ pub unsafe extern "C" fn litebucket_replicate_status(
     out_cap: usize,
 ) -> isize {
     ffi_catch(-1, || {
+        worker::replicator_status(handle_id)
+            .map_or(-1, |status| write_c_string_to_buf(&status, out_buf, out_cap))
+    })
+}
+
+unsafe fn replicate_status_here(handle_id: i64, out_buf: *mut c_char, out_cap: usize) -> isize {
+    ffi_catch(-1, || {
         let status_arc = {
             let map = replicate_handles()
                 .lock()
@@ -949,9 +986,9 @@ pub unsafe extern "C" fn litebucket_replicate_status(
 }
 
 /// C-ABI export stopping a Gear 1 replicator handle, running its final WAL drain, releasing any
-/// held `lock_file` (`flock`), joining its background thread, and writing final JSON status to
-/// `out_buf`. Returns byte length written (`>= 0`), `-(needed_bytes)` if `out_cap` is too small,
-/// or `-1` if `handle_id` is unknown.
+/// held `lock_file` (`flock`), ending its worker, and writing final JSON status to `out_buf`.
+/// Returns byte length written (`>= 0`), `-(needed_bytes)` if `out_cap` is too small, or `-1` if
+/// `handle_id` is unknown.
 ///
 /// # Safety
 /// If `out_buf` is non-null, it must point to a writable buffer of at least `out_cap` bytes.
@@ -961,6 +998,21 @@ pub unsafe extern "C" fn litebucket_replicate_stop(
     out_buf: *mut c_char,
     out_cap: usize,
 ) -> isize {
+    /// A caller whose buffer was too small calls again.
+    static LAST: PerProcess<Mutex<Option<(i64, String)>>> = PerProcess::new();
+    ffi_catch(-1, || {
+        let last = || LAST.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner());
+        let known = last().take_if(|(id, _)| *id == handle_id).map(|(_, status)| status);
+        let Some(status) = known.or_else(|| worker::stop_replicator(handle_id)) else { return -1 };
+        let written = write_c_string_to_buf(&status, out_buf, out_cap);
+        if written < 0 {
+            *last() = Some((handle_id, status));
+        }
+        written
+    })
+}
+
+unsafe fn replicate_stop_here(handle_id: i64, out_buf: *mut c_char, out_cap: usize) -> isize {
     ffi_catch(-1, || {
         let mut handle = {
             let mut map = replicate_handles()
@@ -1642,6 +1694,14 @@ pub unsafe extern "C" fn litebucket_local_op(
     out_buf: *mut c_char,
     out_cap: usize,
 ) -> isize {
+    ffi_catch(-1, || {
+        let answer = unsafe { json_arg(req_json, "req_json") }.and_then(worker::local_op);
+        let json = answer.unwrap_or_else(|e| serde_json::json!({ "ok": false, "error": e }).to_string());
+        write_c_string_to_buf(&json, out_buf, out_cap)
+    })
+}
+
+unsafe fn local_op_here(req_json: *const c_char, out_buf: *mut c_char, out_cap: usize) -> isize {
     ffi_catch(-1, || {
         if req_json.is_null() {
             let err = serde_json::json!({ "ok": false, "error": "req_json is required" }).to_string();

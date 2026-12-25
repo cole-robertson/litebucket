@@ -32,7 +32,7 @@ Point LiteBucket at any stock `.sqlite3` file on disk (`litebucket init ./app.sq
 - **Data Pull Requests & Side-Effect Outbox:** Bind a PR to the reviewed branch fingerprint (`litebucket pr create/list/merge`) and record external actions (emails, webhooks, Stripe charges) in `_litebucket_outbox` so speculative branches never fire real-world side effects until merged to `main`.
 
 ### 2. Local Native + Optional S3/R2 WAL Replication (Persistent VPS / Kamal / Fly Volume)
-Keep stock local SQLite on your VPS, Kamal host, or Fly volume (`DATABASE_URL=sqlite:///rails/storage/production.sqlite3`) and attach LiteBucket's in-process WAL replicator (`bundle exec litebucket-replicate`, `litebucket replicate /data -- ./app`, Node `startReplicator()`, or Python `start_replicator()`):
+Keep stock local SQLite on your VPS, Kamal host, or Fly volume (`DATABASE_URL=sqlite:///rails/storage/production.sqlite3`) and attach LiteBucket's WAL replicator (`bundle exec litebucket-replicate`, `litebucket replicate /data -- ./app`, Node `startReplicator()`, or Python `start_replicator()`):
 - **Zero-Split-Brain Coexistence with Local Branching:** Because local 3-way merges commit via a normal SQLite `BEGIN IMMEDIATE ... COMMIT` directly onto the live native SQLite file (never swapping files under open connections), `WalReplicator` streams merged transactions straight to S3/R2 automatically!
 - **Persisted WAL position + controlled `PASSIVE` checkpointing:** Survives process restarts with zero full re-upload, tail-seeks cleanly across WAL frames, and defers checkpointing whenever an external reader pins a snapshot.
 - **Dynamic tenant discovery:** Drop a new `tenants/acme.sqlite3` file onto disk and replication starts automatically — zero config reload, zero reboot.
