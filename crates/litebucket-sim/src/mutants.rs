@@ -467,6 +467,22 @@ pub fn run_mutation_suite(seed_start: u64, seed_count: usize) -> Vec<MutantResul
         },
     ));
 
+    // 29. Take the xSync at the end of a big rollback for a stale commit -> the handle is fenced and
+    //     refuses the next write!
+    results.push(eval_mutant(
+        "take_rollback_for_commit",
+        "chunked_large",
+        seed_start,
+        seed_count,
+        |seed| {
+            let m = VfsMutantHooks {
+                take_rollback_for_commit: true,
+                ..Default::default()
+            };
+            run_chunked_large_world(seed, 30, base_faults, m, false)
+        },
+    ));
+
     results
 }
 

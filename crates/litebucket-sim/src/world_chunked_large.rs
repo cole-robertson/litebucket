@@ -160,6 +160,22 @@ pub fn run_chunked_large_world(
         let roll = rng.gen_range(100);
         if roll < 30 {
             // 1. Small single-row OLTP insert/update (touches 1-2 chunks only!)
+            if step % 2 == 0 && !expected.is_empty() {
+                // A big transaction that is rolled back must not get in the way of the next write.
+                s3.set_faults(clean_faults);
+                let undone = primary.conn().execute_batch(
+                    "BEGIN;
+                     UPDATE items SET tag = tag || '-undone', payload = zeroblob(8000);
+                     ROLLBACK;",
+                );
+                let next = primary.conn().execute_batch(
+                    "UPDATE items SET tag = tag WHERE id = (SELECT min(id) FROM items);",
+                );
+                if let Err(e) = undone.and(next) {
+                    violations.push(format!("step={step}: WRITE_REFUSED_AFTER_BIG_ROLLBACK ({e})"));
+                }
+                s3.set_faults(faults);
+            }
             let id = next_id;
             next_id += 1;
             let tag = format!("oltp-{step}-{id}");
