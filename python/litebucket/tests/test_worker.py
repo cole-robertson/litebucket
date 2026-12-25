@@ -104,6 +104,56 @@ class TestWorker(unittest.TestCase):
         local, cloud = self.rows()
         self.assertEqual((local, cloud), ([(1,)], [(1,)]))
 
+    def test_it_uploads_the_last_commit_of_an_app_that_died_before_it_read_an_answer(self) -> None:
+        for n in range(1, 6):
+            app = self.app("""
+                import threading
+                wait_for(lambda s: s["total_syncs"] >= 1)
+                print("ready", flush=True)
+                sys.stdin.readline()
+                app.execute("INSERT INTO t DEFAULT VALUES")
+                threading.Thread(target=rep.status).start()
+                time.sleep(0.3)
+                os.kill(os.getpid(), signal.SIGKILL)
+            """, stdin=subprocess.PIPE)
+            assert app.stdout is not None
+            app.stdout.readline()
+            [pid] = self.workers()
+            os.kill(pid, signal.SIGSTOP)
+            self.addCleanup(subprocess.run, ["kill", "-CONT", str(pid)], stderr=subprocess.DEVNULL)
+            app.communicate("go\n", timeout=30)
+            os.kill(pid, signal.SIGCONT)  # Now it answers, and nobody is there.
+            self.assert_no_worker_is_left()
+            local, cloud = self.rows()
+            self.assertEqual((len(local), local), (n, cloud))
+
+    def test_it_says_on_stderr_that_another_replicator_has_shut_it_out(self) -> None:
+        log = self.tmp / "stderr"
+        with log.open("w") as stderr:
+            app = self.app("""
+                wait_for(lambda s: s["total_syncs"] >= 1)
+                print("ready", flush=True)
+                sys.stdin.readline()
+                app.execute("INSERT INTO t DEFAULT VALUES")
+                sys.stdin.readline()
+            """, stderr=stderr, stdin=subprocess.PIPE)
+            assert app.stdout is not None and app.stdin is not None
+            app.stdout.readline()
+            # The same database elsewhere, so the lock beside it does not help.
+            copy = self.tmp / "copy.sqlite3"
+            with sqlite3.connect(self.db) as source, sqlite3.connect(copy) as target:
+                source.backup(target)
+            other = litebucket.start_replicator({"dbs": [{"path": str(copy), "prefix": self.prefix}], "interval_ms": 50})
+            self.wait_until(lambda: (other.status() or {})["total_syncs"] >= 1, "the other one did not start")
+            app.stdin.write("write\n")
+            app.stdin.flush()
+            said = f"NOTHING IS BACKED UP ANY MORE for {self.prefix}: "  # without asking for the status
+            self.wait_until(lambda: said in log.read_text(), "the app was not told")
+            time.sleep(1)
+            self.assertEqual(log.read_text().count(said), 1, "said again before a minute was over")
+            other.stop()
+            app.communicate("end\n", timeout=30)
+
     def test_it_ends_with_the_app_although_a_forked_child_lives_on(self) -> None:
         app = self.app("""
             wait_for(lambda s: s["total_syncs"] >= 1)
