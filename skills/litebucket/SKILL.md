@@ -151,5 +151,6 @@ litebucket playground --memory
 - **SQL invariant queries (`--validate-sql`):** Violation-detector semantics (like `PRAGMA foreign_key_check`) — returning 0 rows, `0`, or `NULL` **passes**; returning any non-zero integer or non-empty string rolls back the merge atomically inside `BEGIN IMMEDIATE` before `COMMIT`. Foreign keys (`PRAGMA foreign_keys = ON` + `PRAGMA foreign_key_check`) are enforced automatically on every merge.
 - **PITR timestamps:** Use `-10m`, `-2h`, `-7d`, or RFC3339 with `--at=-10m` (`=` required so CLI parsers don't treat `-10m` as a flag).
 - **Never call `flush_all_open_dbs()` in HTTP handlers** — use `flush_prefix()` / `with_durable_commit()` so the write lease stays held.
+- **All writers of a database must use the write lease** (Cloud VFS). Ruby and Laravel do by default; for Python, Node and Rust turn it on (`write_lease=True`, `writeLease: true`, or `LITEBUCKET_WRITE_LEASE=1`). Otherwise commits can be lost without an error. See `docs/CORRECTNESS.md`, section 3.
 - **For `sqlx-sqlite` (Rust):** Never construct raw `?prefix=` query strings; use `laravel_litebucket::database_url(...)` / `t.litebucket()`.
 - **Full reference:** `https://litebucket.dev/llms.txt` and `https://litebucket.dev/llms-full.txt`.

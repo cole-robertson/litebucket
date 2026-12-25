@@ -787,3 +787,382 @@ fn a_repo_in_a_read_only_directory_still_opens() {
     LocalBranchRepo::open(&f.db).unwrap();
     assert!(!dead_copy.exists());
 }
+
+// ---------------------------------------------------------------------------
+// Local branching: `gc` and `prune` while another process makes a revision and has yet to record
+// what it needs it for
+// ---------------------------------------------------------------------------
+
+/// Child process of the tests below: runs one command. Does nothing when run by `cargo test`.
+#[cfg(unix)]
+#[test]
+fn local_command_entrypoint() {
+    let Ok(db) = std::env::var("LITEBUCKET_LOCAL_DB") else { return };
+    let arg = |name: &str| std::env::var(name).unwrap();
+    let (command, id) = (arg("LITEBUCKET_LOCAL_COMMAND"), arg("LITEBUCKET_LOCAL_ID"));
+    let repo = LocalBranchRepo::open(db).unwrap();
+    match command.as_str() {
+        "branch" => drop(repo.branch("main", &id, None, None, false).unwrap()),
+        "branch --rev" => {
+            drop(repo.branch("main", &id, Some(&arg("LITEBUCKET_LOCAL_REV")), None, false).unwrap())
+        }
+        "changeset" => drop(repo.create_changeset("b", "main", None).unwrap()),
+        "pr" => {
+            let opts = litebucket_vfs::LogicalMergeOptions::default();
+            drop(repo.create_pr_with_policy("b", "main", &id, "test", &opts).unwrap());
+        }
+        "recover" => {
+            let req = serde_json::json!({
+                "from_rev_id": arg("LITEBUCKET_LOCAL_REV"),
+                "target_branch": "main",
+                "tables": ["lost"],
+                "repair_branch_name": id,
+            });
+            drop(repo.recover_selective(&serde_json::from_value(req).unwrap()).unwrap());
+        }
+        "gc" => drop(repo.gc_branches(None, false).unwrap()),
+        other => panic!("unknown command {other}"),
+    }
+}
+
+/// Points at which a command has its revision, and the row that needs it does not exist yet.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Hold {
+    /// `branch` is copying its base revision.
+    CopyingBranch,
+    /// `changeset create` is hashing the target.
+    HashingTarget,
+    /// `changeset create` is comparing the two revisions.
+    Comparing,
+}
+
+#[cfg(unix)]
+impl CheckpointFixture {
+    /// A `main` whose rows in `lost` are gone since the first revision, and a branch `b` with one
+    /// more row in `t`. Returns that first revision.
+    fn with_branch(tag: &str) -> (Self, String) {
+        let f = Self::new(tag);
+        f._conn.execute_batch("CREATE TABLE lost (id INTEGER PRIMARY KEY); INSERT INTO lost VALUES (1), (2);").unwrap();
+        let first = f.repo.checkpoint("main", Some("first")).unwrap().rev_id;
+        f._conn.execute_batch("DELETE FROM lost;").unwrap();
+        f.repo.branch("main", "b", None, None, false).unwrap();
+        f.repo.open_branch_conn("b").unwrap().execute("INSERT INTO t VALUES (100000, 'b')", []).unwrap();
+        (f, first)
+    }
+
+    fn catalog(&self) -> Connection {
+        Connection::open(self.repo.catalog_dir().join("catalog.sqlite3")).unwrap()
+    }
+
+    fn count(&self, sql: &str) -> i64 {
+        self.catalog().query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    fn has_file(&self, dir: &str, matches: impl Fn(&str) -> bool) -> bool {
+        std::fs::read_dir(self.repo.catalog_dir().join(dir))
+            .unwrap()
+            .any(|e| matches(e.unwrap().file_name().to_str().unwrap()))
+    }
+
+    fn spawn_command(&self, command: &str, id: &str, rev: &str) -> std::process::Child {
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "local_command_entrypoint", "--nocapture"])
+            .env("LITEBUCKET_LOCAL_DB", &self.db)
+            .env("LITEBUCKET_LOCAL_COMMAND", command)
+            .env("LITEBUCKET_LOCAL_ID", id)
+            .env("LITEBUCKET_LOCAL_REV", rev)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    /// Run `command` in another process and stop it (`SIGSTOP`) once `reached` holds. Checked again
+    /// after it has stopped, so it really is held there. Returns it with the id it was given.
+    fn stop_when(&self, command: &str, rev: &str, mut reached: impl FnMut() -> bool) -> (std::process::Child, String) {
+        for attempt in 0..50 {
+            let id = format!("x{attempt}");
+            if let Some(child) = self.stop_once(command, &id, rev, &mut reached) {
+                return (child, id);
+            }
+        }
+        panic!("never caught `{command}` at the right moment");
+    }
+
+    /// One attempt of [`Self::stop_when`]. `None` if the command was too fast, and is done.
+    fn stop_once(&self, command: &str, id: &str, rev: &str, mut reached: impl FnMut() -> bool) -> Option<std::process::Child> {
+        let mut child = self.spawn_command(command, id, rev);
+        while !reached() && child.try_wait().unwrap().is_none() {}
+        if child.try_wait().unwrap().is_none() {
+            // SAFETY: a signal to our own child, which has not been waited for, and a zeroed
+            // `siginfo_t` for the kernel to fill in. `WNOWAIT` leaves an exit for `Child`.
+            let stopped = unsafe {
+                let mut info: libc::siginfo_t = std::mem::zeroed();
+                libc::kill(child.id() as libc::pid_t, libc::SIGSTOP);
+                let options = libc::WSTOPPED | libc::WEXITED | libc::WNOWAIT;
+                assert_eq!(libc::waitid(libc::P_PID, child.id(), &mut info, options), 0);
+                info.si_code == libc::CLD_STOPPED
+            };
+            if stopped && reached() {
+                return Some(child);
+            }
+            resume(&child);
+        }
+        assert_succeeded(child, command);
+        None
+    }
+
+    fn hold(&self, command: &str, rev: &str, at: Hold) -> (std::process::Child, String) {
+        let changesets = "SELECT COUNT(*) FROM changesets";
+        let mut before = self.count(changesets);
+        let mut hashed = false;
+        self.stop_when(command, rev, || {
+            let hashing = self.has_file("", |n| n.starts_with("tmp-fp-"));
+            match at {
+                Hold::CopyingBranch => {
+                    self.has_file("branches", |n| n.starts_with('.') && n.ends_with(".sqlite3"))
+                }
+                Hold::HashingTarget => hashing,
+                Hold::Comparing => {
+                    let now = self.count(changesets);
+                    if now != before {
+                        (before, hashed) = (now, false); // missed it, this is the next attempt
+                    }
+                    hashed |= hashing;
+                    hashed && !hashing
+                }
+            }
+        })
+    }
+
+    /// Attempts of [`Self::stop_when`] that were not caught in time have made branches, and those
+    /// need the same revision as the one that was.
+    fn shred_finished_attempts(&self) {
+        for b in self.repo.list_branches().unwrap() {
+            if b.name.starts_with('x') {
+                self.repo.shred_branch(&b.name).unwrap();
+            }
+        }
+    }
+
+    /// What other processes may do meanwhile: new checkpoints of both branches, so that nothing else
+    /// keeps the older revisions, then `gc` and `prune`. The latter spares `protect`.
+    fn collect(&self, protect: &str) {
+        self._conn.execute("INSERT INTO t (body) VALUES ('later')", []).unwrap();
+        self.repo.checkpoint("main", Some("auto")).unwrap();
+        if self.repo.branch_path("b").is_ok() {
+            self.repo.open_branch_conn("b").unwrap().execute("INSERT INTO t (body) VALUES ('later')", []).unwrap();
+            self.repo.checkpoint("b", Some("auto")).unwrap();
+            self.repo.prune_revisions("b", &[], 1, &[protect.into()], false).unwrap();
+        }
+        self.repo.gc_branches(None, false).unwrap();
+        self.repo.prune_revisions("main", &[], 1, &[protect.into()], false).unwrap();
+    }
+
+    /// Everything in the catalog must have what it needs, and every file must be in the catalog.
+    fn assert_whole(&self) {
+        let cat = self.catalog();
+        let missing: Vec<String> = cat
+            .prepare(
+                "WITH needs(who, rev) AS (
+                    SELECT 'branch ' || name, head_rev_id FROM branches WHERE status = 'active'
+                    UNION ALL SELECT 'branch ' || name, fork_rev_id FROM branches WHERE status = 'active' AND fork_rev_id IS NOT NULL
+                    UNION ALL SELECT 'changeset ' || id, base_rev_id FROM changesets WHERE status = 'open'
+                    UNION ALL SELECT 'changeset ' || id, source_rev_id FROM changesets WHERE status = 'open'
+                    UNION ALL SELECT 'pr ' || id, base_rev_id FROM data_prs WHERE status = 'open'
+                    UNION ALL SELECT 'pr ' || id, reviewed_rev_id FROM data_prs WHERE status = 'open')
+                 SELECT who || ' needs ' || rev FROM needs WHERE rev NOT IN (SELECT rev_id FROM revisions)",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(missing.is_empty(), "revisions are gone: {missing:?}");
+        let rows: BTreeSet<String> = cat
+            .prepare("SELECT rev_id || '.sqlite3' FROM revisions")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let files: BTreeSet<String> = std::fs::read_dir(self.repo.catalog_dir().join("revisions"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| !n.ends_with("-wal") && !n.ends_with("-shm"))
+            .collect();
+        assert_eq!(files, rows, "files in revisions/, and rows in the catalog");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn gc_and_prune_never_take_the_base_of_a_branch_being_created() {
+    for command in ["branch", "recover"] {
+        let (f, first) = CheckpointFixture::with_branch("gc-branch");
+        let (child, name) = f.hold(command, &first, Hold::CopyingBranch);
+        f.collect(&first);
+        resume(&child);
+        assert_succeeded(child, command);
+        f.assert_whole();
+        // `collect` made a checkpoint of `main` meanwhile.
+        let newer = "SELECT COUNT(*) FROM branches b JOIN revisions r ON r.rev_id = b.head_rev_id
+                     JOIN revisions n ON n.branch_name = 'main' AND n.created_at_ms > r.created_at_ms
+                     WHERE b.name = 'main'";
+        assert_eq!(f.count(newer), 0, "{command}: the head of main went back");
+        if command == "branch" {
+            f.repo.open_branch_conn(&name).unwrap().execute("INSERT INTO t VALUES (200000, 'x')", []).unwrap();
+            assert!(f.repo.merge(&name, "main", None, &Default::default()).unwrap().applied);
+        }
+    }
+}
+
+/// Where the filesystem can clone, `branch` uses the newest revision again if `main` is unchanged.
+/// Nothing but `main` needs that one, so it may be gone before the branch is recorded.
+#[cfg(unix)]
+#[test]
+fn gc_and_prune_never_leave_a_branch_without_the_revision_it_reuses() {
+    let (f, _) = CheckpointFixture::with_branch("gc-reuse");
+    f._conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
+    let head = f.repo.checkpoint("main", Some("auto")).unwrap();
+    std::fs::copy(&f.db, &head.snapshot_path).unwrap(); // byte for byte, as a clone is
+    let (child, name) = f.hold("branch", "", Hold::CopyingBranch);
+    assert_eq!(f.repo.log(Some("main"), 1).unwrap()[0].rev_id, head.rev_id, "it did not reuse it");
+    f.shred_finished_attempts();
+    f.collect("");
+    assert!(f.repo.get_revision(&head.rev_id).is_err());
+    resume(&child);
+    assert_succeeded(child, "branch");
+    f.assert_whole();
+    f.repo.open_branch_conn(&name).unwrap().execute("INSERT INTO t VALUES (200000, 'x')", []).unwrap();
+    assert!(f.repo.merge(&name, "main", None, &Default::default()).unwrap().applied);
+}
+
+/// A revision asked for by name may be pruned meanwhile, but then there must be no branch.
+#[cfg(unix)]
+#[test]
+fn a_branch_from_a_revision_that_is_pruned_meanwhile_fails() {
+    let (f, first) = CheckpointFixture::with_branch("gc-rev");
+    let (child, name) = f.hold("branch --rev", &first, Hold::CopyingBranch);
+    f.shred_finished_attempts();
+    f.collect("");
+    assert!(f.repo.get_revision(&first).is_err());
+    resume(&child);
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success(), "it made a branch that can never be merged");
+    assert!(String::from_utf8_lossy(&out.stderr).contains(&first), "{out:?}");
+    assert!(f.repo.branch_path(&name).is_err());
+    f.assert_whole();
+}
+
+#[cfg(unix)]
+#[test]
+fn gc_and_prune_never_take_the_revisions_of_a_changeset_that_is_hashing_its_target() {
+    collect_during_changeset(Hold::HashingTarget);
+}
+
+/// By now it may have read all it needs from both revisions, and not notice that they are gone.
+#[cfg(unix)]
+#[test]
+fn gc_and_prune_never_take_the_revisions_of_a_changeset_that_is_being_computed() {
+    collect_during_changeset(Hold::Comparing);
+}
+
+#[cfg(unix)]
+fn collect_during_changeset(at: Hold) {
+    for command in ["changeset", "pr", "recover"] {
+        let (f, first) = CheckpointFixture::with_branch("gc-changeset");
+        let (child, name) = f.hold(command, &first, at);
+        f.collect(&first);
+        if command == "recover" {
+            // Its own branch gets a new revision too.
+            f.repo.open_branch_conn(&name).unwrap().execute_batch("CREATE TABLE later (id)").unwrap();
+            f.repo.checkpoint(&name, Some("auto")).unwrap();
+            f.repo.gc_branches(None, false).unwrap();
+        }
+        resume(&child);
+        assert_succeeded(child, command);
+        f.assert_whole();
+        for cs in f.repo.list_changesets(Some("open")).unwrap() {
+            let opts = Default::default();
+            let valid = f.repo.validate_changeset(&cs.id, &opts).unwrap();
+            assert!(valid.valid, "{command}: {valid:?}");
+            assert!(f.repo.apply_changeset(&cs.id, &opts).unwrap().applied, "{command}");
+        }
+    }
+}
+
+/// Killed between the first and the last file: the catalog must not list a file that is gone.
+#[cfg(unix)]
+#[test]
+fn a_gc_killed_while_it_deletes_leaves_no_revision_without_its_file() {
+    const OLD: usize = 2_000;
+    let (f, _) = CheckpointFixture::with_branch("gc-dies");
+    let old = |i: usize| f.repo.catalog_dir().join(format!("revisions/rev-old-{i}.sqlite3"));
+    let caught = (0..20).find_map(|_| {
+        let mut cat = f.catalog();
+        let tx = cat.transaction().unwrap();
+        for i in 0..OLD {
+            std::fs::write(old(i), "").unwrap();
+            tx.execute(
+                "INSERT INTO revisions (rev_id, branch_name, snapshot_path, label, strategy, bytes_copied, sha256, created_at_ms)
+                 VALUES ('rev-old-' || ?1, 'main', ?2, 'fork:old', 'copy', 0, '', 0)",
+                rusqlite::params![i as i64, old(i).to_str().unwrap()],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        f.stop_once("gc", "", "", || !old(0).exists() && old(OLD - 1).exists())
+    });
+    let mut child = caught.expect("never caught `gc` while it was deleting");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let without_file = || {
+        let all = f.repo.log(None, 2 * OLD).unwrap();
+        all.iter().filter(|r| !std::path::Path::new(&r.snapshot_path).exists()).count()
+    };
+    assert_eq!(without_file(), 0, "revisions in the catalog have lost their file");
+    f.repo.gc_branches(None, false).unwrap();
+    assert_eq!(f.count("SELECT COUNT(*) FROM revisions WHERE label = 'fork:old'"), 0);
+    assert_eq!(without_file(), 0);
+}
+
+/// `prune` removes the row first and the file afterwards. In between, comparing works as if nothing
+/// had happened.
+#[cfg(unix)]
+#[test]
+fn a_changeset_whose_revision_has_left_the_catalog_but_not_the_disk_makes_another() {
+    let (f, _) = CheckpointFixture::with_branch("gc-row");
+    let (child, _) = f.hold("changeset", "", Hold::Comparing);
+    let made = f.repo.log(Some("b"), 1).unwrap().remove(0);
+    assert!(made.label.unwrap().starts_with("changeset:"));
+    f.catalog().execute("DELETE FROM revisions WHERE rev_id = ?1", [&made.rev_id]).unwrap();
+    resume(&child);
+    assert_succeeded(child, "changeset");
+    std::fs::remove_file(&made.snapshot_path).unwrap();
+    f.assert_whole();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_command_killed_before_it_records_its_revision_leaves_nothing_behind() {
+    for (command, at) in [
+        ("branch", Hold::CopyingBranch),
+        ("changeset", Hold::HashingTarget),
+        ("changeset", Hold::Comparing),
+    ] {
+        let (f, first) = CheckpointFixture::with_branch("gc-killed");
+        let (mut child, _) = f.hold(command, &first, at);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        f.collect("");
+        f.assert_whole();
+        // Attempts that were not caught in time have finished, and keep what they made.
+        let left = "SELECT COUNT(*) FROM revisions WHERE (label GLOB 'fork:x*' OR label GLOB 'changeset:*')
+                    AND rev_id NOT IN (SELECT fork_rev_id FROM branches WHERE fork_rev_id IS NOT NULL)
+                    AND rev_id NOT IN (SELECT source_rev_id FROM changesets)";
+        assert_eq!(f.count(left), 0, "{command}, {at:?}");
+        assert!(!f.has_file("branches", |n| n.starts_with('.')), "{command}, {at:?}");
+    }
+}

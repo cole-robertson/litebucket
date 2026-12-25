@@ -1078,18 +1078,48 @@ impl LocalBranchRepo {
             drop(cat);
         }
 
-        // Capture (or reuse identical clean) immutable base revision snapshot!
-        let base_rev = match from_rev_id {
-            Some(rid) => self.get_revision(rid)?,
-            None => {
-                let reusable = self.try_reuse_unchanged_head_rev(from_branch)?;
-                match reusable {
-                    Some(rev) => rev,
-                    None => self.checkpoint(from_branch, Some(&format!("fork:{clean}")))?,
+        self.retry_if_removed(|made| {
+            // Capture (or reuse identical clean) immutable base revision snapshot!
+            let base_rev = match from_rev_id {
+                Some(rid) => self.get_revision(rid)?,
+                None => {
+                    let rev = match self.try_reuse_unchanged_head_rev(from_branch)? {
+                        Some(rev) => rev,
+                        None => self.checkpoint(from_branch, Some(&format!("fork:{clean}")))?,
+                    };
+                    *made = rev.rev_id.clone();
+                    rev
                 }
-            }
-        };
+            };
+            self.fork_from(from_branch, &clean, base_rev, ttl_secs)
+        })
+    }
 
+    /// Run `attempt`, which stores the id of the revision it made. `gc` and `prune` may remove that
+    /// one before anything in the catalog needs it. Then start over with a new one.
+    fn retry_if_removed<T>(
+        &self,
+        mut attempt: impl FnMut(&mut String) -> Result<T, VfsError>,
+    ) -> Result<T, VfsError> {
+        let mut tries = 0;
+        loop {
+            let mut made = String::new();
+            let res = attempt(&mut made);
+            tries += 1;
+            if res.is_ok() || made.is_empty() || tries == 5 || self.get_revision(&made).is_ok() {
+                return res;
+            }
+        }
+    }
+
+    /// Create the branch `clean` from the revision `base_rev`.
+    fn fork_from(
+        &self,
+        from_branch: &str,
+        clean: &str,
+        base_rev: LocalRevisionInfo,
+        ttl_secs: Option<u64>,
+    ) -> Result<LocalBranchInfo, VfsError> {
         // Fork the writable branch file directly from the immutable base snapshot (instant reflink
         // on APFS/Btrfs/XFS with 0 bytes copied, or fast clean copy on ext4!).
         let dst_path = self.branches_dir().join(format!("{clean}.sqlite3"));
@@ -1102,9 +1132,10 @@ impl LocalBranchRepo {
         let expires_at_ms = ttl.map(|s| now_ms.saturating_add((s as i64).saturating_mul(1_000)));
 
         let cat = self.open_catalog()?;
-        cat.execute(
+        // One statement, so `gc` and `prune` see the branch or the branch sees them.
+        let recorded = cat.execute(
             "INSERT OR REPLACE INTO branches (name, path, parent_branch, fork_rev_id, head_rev_id, strategy, bytes_copied, ttl_secs, expires_at_ms, created_at_ms, status)
-             VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8, ?9, 'active')",
+             SELECT ?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8, ?9, 'active' WHERE EXISTS (SELECT 1 FROM revisions WHERE rev_id = ?4)",
             params![
                 clean,
                 dst_path.display().to_string(),
@@ -1117,9 +1148,13 @@ impl LocalBranchRepo {
                 now_ms
             ],
         )?;
+        if recorded == 0 {
+            let _ = remove_sqlite_and_sidecars(&dst_path);
+            return Err(revision_removed(&[&base_rev.rev_id]));
+        }
 
         Ok(LocalBranchInfo {
-            name: clean,
+            name: clean.to_string(),
             path: dst_path.display().to_string(),
             parent_branch: Some(from_branch.to_string()),
             fork_rev_id: Some(base_rev.rev_id.clone()),
@@ -2033,8 +2068,9 @@ impl LocalBranchRepo {
         }
 
         // Reclaim auto-created `fork:*` ancestor snapshots no longer pinned by any active branch or open PR!
-        let mut reclaimed_revisions = 0usize;
-        let cat = self.open_catalog()?;
+        // In one transaction, or a branch recorded after we read the branches would lose its revision.
+        let mut cat = self.open_catalog()?;
+        let cat = cat.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut pinned_revs: BTreeSet<String> = BTreeSet::new();
         {
             let mut s = cat.prepare(
@@ -2094,14 +2130,16 @@ impl LocalBranchRepo {
                 }
             }
         }
-        for (rid, sp) in orphan_revs {
-            reclaimed_revisions += 1;
-            if !dry_run {
-                let _ = fs::remove_file(&sp);
-                let _ = cat.execute("DELETE FROM revisions WHERE rev_id = ?1", params![rid]);
-            }
-        }
+        let reclaimed_revisions = orphan_revs.len();
         if !dry_run {
+            for (rid, _) in &orphan_revs {
+                cat.execute("DELETE FROM revisions WHERE rev_id = ?1", params![rid])?;
+            }
+            cat.commit()?;
+            // Only now. A `gc` that dies before the commit must not have taken any files.
+            for (_, sp) in &orphan_revs {
+                let _ = fs::remove_file(sp);
+            }
             self.sweep_orphan_tmp_files();
         }
 
@@ -2413,6 +2451,30 @@ impl LocalBranchRepo {
         bound_opts: &LogicalMergeOptions,
         allowed_tables: Option<BTreeSet<String>>,
     ) -> Result<LocalChangesetRecord, VfsError> {
+        self.retry_if_removed(|made| {
+            self.try_create_changeset(
+                branch_name,
+                target_branch,
+                base_rev_override,
+                apply_mode,
+                bound_opts,
+                allowed_tables.clone(),
+                made,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_create_changeset(
+        &self,
+        branch_name: &str,
+        target_branch: &str,
+        base_rev_override: Option<&str>,
+        apply_mode: ChangesetApplyMode,
+        bound_opts: &LogicalMergeOptions,
+        allowed_tables: Option<BTreeSet<String>>,
+        made: &mut String,
+    ) -> Result<LocalChangesetRecord, VfsError> {
         let cat = self.open_catalog()?;
         let (br_parent, br_fork_rev, br_created_at_ms): (Option<String>, Option<String>, i64) = cat
             .query_row(
@@ -2457,6 +2519,7 @@ impl LocalBranchRepo {
         let base_rev = self.get_revision(&base_rev_id)?;
         let id = format!("cs-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
         let source_rev = self.checkpoint(branch_name, Some(&format!("changeset:{id}")))?;
+        *made = source_rev.rev_id.clone();
         let base_path = PathBuf::from(&base_rev.snapshot_path);
         let source_path = PathBuf::from(&source_rev.snapshot_path);
 
@@ -2498,9 +2561,10 @@ impl LocalBranchRepo {
         let tx = cat.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Its base, its content and its name must all have come from one and the same branch.
         check_same_branch(&tx, branch_name, br_created_at_ms)?;
-        tx.execute(
+        let recorded = tx.execute(
             "INSERT INTO changesets (id, branch_name, target_branch, base_rev_id, source_rev_id, source_sha256, changeset_sha256, status, invertible, rows_inserted, rows_updated, rows_deleted, payload_json, created_at_ms, applied_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'open', ?8, ?9, ?10, ?11, ?12, ?13, NULL)",
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, 'open', ?8, ?9, ?10, ?11, ?12, ?13, NULL
+             WHERE EXISTS (SELECT 1 FROM revisions WHERE rev_id = ?4) AND EXISTS (SELECT 1 FROM revisions WHERE rev_id = ?5)",
             params![
                 id,
                 branch_name,
@@ -2519,6 +2583,9 @@ impl LocalBranchRepo {
         )?;
         tx.commit()?;
         drop(cat);
+        if recorded == 0 {
+            return Err(revision_removed(&[&base_rev.rev_id, &source_rev.rev_id]));
+        }
 
         self.record_audit(
             "local",
@@ -4379,6 +4446,13 @@ fn file_identity(path: &Path) -> Option<(u64, u64)> {
 
 fn file_is_missing(path: &Path) -> bool {
     path.try_exists().is_ok_and(|exists| !exists)
+}
+
+fn revision_removed(rev_ids: &[&str]) -> VfsError {
+    VfsError::S3(S3Error::NotFound(format!(
+        "gc or prune has just removed a revision this command needs ({}); try again",
+        rev_ids.join(" or ")
+    )))
 }
 
 fn missing_file_error(path: &Path) -> VfsError {

@@ -1,4 +1,5 @@
 use std::ffi::{CStr, c_char, c_int, c_void};
+use std::io::Write;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -766,7 +767,7 @@ unsafe fn replicate_start_here(
                                 let msg = format!(
                                     "auto-restore {prefix}: invalid tenant_key_id {tid:?}: {e}"
                                 );
-                                eprintln!("[litebucket-replicate] {msg}");
+                                let _ = writeln!(std::io::stderr(), "[litebucket-replicate] {msg}");
                                 drop(_volume_lock);
                                 let mut st = status_bg.lock().unwrap_or_else(|e| e.into_inner());
                                 st.total_errors += 1;
@@ -807,7 +808,7 @@ unsafe fn replicate_start_here(
                                         let msg = format!(
                                             "auto-restore {prefix} ensure_bucket failed: {be}"
                                         );
-                                        eprintln!("[litebucket-replicate] {msg}");
+                                        let _ = writeln!(std::io::stderr(), "[litebucket-replicate] {msg}");
                                         drop(_volume_lock);
                                         let mut st =
                                             status_bg.lock().unwrap_or_else(|e| e.into_inner());
@@ -822,7 +823,7 @@ unsafe fn replicate_start_here(
                                 }
                                 Err(e) => {
                                     let msg = format!("auto-restore {prefix} failed: {e}");
-                                    eprintln!("[litebucket-replicate] {msg}");
+                                    let _ = writeln!(std::io::stderr(), "[litebucket-replicate] {msg}");
                                     drop(_volume_lock);
                                     let mut st =
                                         status_bg.lock().unwrap_or_else(|e| e.into_inner());
@@ -843,7 +844,7 @@ unsafe fn replicate_start_here(
                             if let Err(be) = store.ensure_bucket() {
                                 let msg =
                                     format!("auto-restore {prefix} ensure_bucket failed: {be}");
-                                eprintln!("[litebucket-replicate] {msg}");
+                                let _ = writeln!(std::io::stderr(), "[litebucket-replicate] {msg}");
                                 drop(_volume_lock);
                                 let mut st = status_bg.lock().unwrap_or_else(|e| e.into_inner());
                                 st.total_errors += 1;
@@ -858,7 +859,7 @@ unsafe fn replicate_start_here(
                         }
                         Err(e) => {
                             let msg = format!("auto-restore {prefix} S3 list failed: {e}");
-                            eprintln!("[litebucket-replicate] {msg}");
+                            let _ = writeln!(std::io::stderr(), "[litebucket-replicate] {msg}");
                             drop(_volume_lock);
                             let mut st = status_bg.lock().unwrap_or_else(|e| e.into_inner());
                             st.total_errors += 1;

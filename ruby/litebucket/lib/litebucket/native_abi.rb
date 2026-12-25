@@ -30,8 +30,17 @@ module LiteBucket
         end
       end
 
+      # For {LiteBucket.run_json_op}: large, and not filled with zeros, so unused memory costs nothing.
+      def self.uninitialized(size)
+        allocate.tap do |out|
+          out.instance_variable_set(:@size, size)
+          buf = BACKEND == :ffi ? FFI::MemoryPointer.new(:char, size, false) : Fiddle::Pointer.malloc(size, Fiddle::RUBY_FREE)
+          out.instance_variable_set(:@buf, buf)
+        end
+      end
+
       def arg
-        BACKEND == :ffi ? @buf : Fiddle::Pointer[@buf]
+        @buf.is_a?(String) ? Fiddle::Pointer[@buf] : @buf
       end
 
       def read_bytes(len)
@@ -40,7 +49,7 @@ module LiteBucket
         if BACKEND == :ffi
           @buf.get_bytes(0, len).force_encoding(Encoding::UTF_8)
         else
-          @buf.byteslice(0, len).force_encoding(Encoding::UTF_8)
+          (@buf.is_a?(String) ? @buf.byteslice(0, len) : @buf[0, len]).force_encoding(Encoding::UTF_8)
         end
       end
 

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -1688,6 +1688,8 @@ struct DbInner {
     readers_drained: Arc<Condvar>,
     /// Distributed cross-container write lease (`{prefix}/write_lock.json`).
     write_lease_enabled: bool,
+    /// Opened by a URI without the lease, and nothing written yet: see [`warn_if_others_use_the_lease`].
+    look_for_lease: bool,
     write_lease_ttl_ms: i64,
     node_id: String,
     lease_held_until: Option<Instant>,
@@ -2307,6 +2309,10 @@ impl DbInner {
             }
             if let Some(pin) = self.pin_txid
                 && txid > pin {
+                    // Only to see whether the one before is a stray.
+                    if ltx_level_from_key(&obj.key) != LtxLevel::L0 {
+                        items_to_fetch.push((obj.key, None));
+                    }
                     break;
                 }
             let inline_sz = if obj.size > 0
@@ -2376,6 +2382,9 @@ impl DbInner {
                     Vec::new()
                 }
             };
+            let keys = items_to_fetch.iter().map(|(key, _)| key.as_str());
+            let states = frame_states(&keys.zip(fetched.iter().map(|f| f.0)).collect::<Vec<_>>());
+            let mut damaged = None;
             for (idx, (hdr, pgnos, inline_body)) in fetched.into_iter().enumerate() {
                 let key = &items_to_fetch[idx].0;
                 if has_inline_chunk && idx == 0 {
@@ -2388,6 +2397,12 @@ impl DbInner {
                         inline_bodies.insert(key.clone(), body);
                     }
                     continue;
+                }
+                if states[idx] == FrameState::Stray || self.pin_txid.is_some_and(|pin| hdr.max_txid > pin) {
+                    continue;
+                }
+                if states[idx] == FrameState::Damaged {
+                    damaged = Some((hdr.min_txid, hdr.max_txid));
                 }
                 check_follows(key, &hdr, self.current_txid)?;
                 if hdr.is_chunk_commit() {
@@ -2402,6 +2417,7 @@ impl DbInner {
                     validate_snapshot_manifest(&m, &prefix_slash, require_encrypted)?;
                     self.apply_chunk_manifest(&m, false);
                     saw_full_base = true;
+                    damaged = None; // a whole version: nothing before it matters
                 } else {
                     if !saw_full_base {
                         if hdr.min_txid == 1 || hdr.is_snapshot() {
@@ -2428,6 +2444,12 @@ impl DbInner {
                         "loaded legacy snapshot index lazily"
                     );
                 }
+            }
+            if let Some((from, to)) = damaged {
+                return Err(VfsError::S3(S3Error::Config(format!(
+                    "this point in time can't be restored: the history of txid {from}..={to} contains an upload \
+                     of a commit that failed. Points before txid {from} and the current version are not affected"
+                ))));
             }
         }
 
@@ -4005,6 +4027,47 @@ fn ltx_rollup_key(ltx_prefix: &str, level: LtxLevel, max_txid: u64) -> String {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum FrameState {
+    Real,
+    /// An upload that a failed commit left at a txid that merging had freed.
+    Stray,
+    /// A merged frame that an older release has merged a stray into.
+    Damaged,
+}
+
+/// Tells what doesn't belong in a history. `frames`: keys and headers.
+///
+/// A stray stands alone inside a merged frame, because merging deletes its neighbours. A cleanup that was
+/// killed leaves all of them. Merged frames of two cleanups can overlap, and that does no harm. Only the
+/// hourly merge ever took a stray, as its last one, so it ends where the frame that has the real one begins.
+pub(crate) fn frame_states(frames: &[(&str, LtxHeader)]) -> Vec<FrameState> {
+    let mut order: Vec<usize> = (0..frames.len()).filter(|&i| !frames[i].1.is_snapshot()).collect();
+    order.sort_by_key(|&i| (frames[i].1.max_txid, std::cmp::Reverse(frames[i].1.min_txid)));
+    let mut states = vec![FrameState::Real; frames.len()];
+    let mut inside: BTreeMap<u64, usize> = BTreeMap::new();
+    let mut merged_from = u64::MAX;
+    for i in order.into_iter().rev() {
+        let (key, hdr) = frames[i];
+        if hdr.min_txid == hdr.max_txid {
+            if hdr.min_txid >= merged_from {
+                inside.insert(hdr.min_txid, i);
+            }
+            continue;
+        }
+        if hdr.max_txid == merged_from && ltx_level_from_key(key) == LtxLevel::L2 {
+            states[i] = FrameState::Damaged;
+        }
+        merged_from = merged_from.min(hdr.min_txid);
+    }
+    for (txid, &i) in &inside {
+        if !inside.contains_key(&(txid - 1)) && !inside.contains_key(&(txid + 1)) {
+            states[i] = FrameState::Stray;
+        }
+    }
+    states
+}
+
 #[derive(Debug, Clone, Copy)]
 struct RollupConfig {
     l1_window: usize,
@@ -4817,7 +4880,13 @@ fn gc_and_rollup_ltx_history_with_config(
     }
     let has_dup_l0 = eligible
         .iter()
-        .any(|(t, lvl, _)| *lvl == LtxLevel::L0 && (l1_txids.contains(t) || l2_txids.contains(t)));
+        .any(|(t, lvl, _)| *lvl == LtxLevel::L0 && (l1_txids.contains(t) || l2_txids.contains(t)))
+        // A stray upload: the merged frame after it covers its txid.
+        || eligible.windows(2).any(|w| {
+            w[0].1 == LtxLevel::L0
+                && w[1].1 != LtxLevel::L0
+                && fetch_ltx_header_and_index_store(s3.as_ref(), &w[1].2).is_ok_and(|(hdr, _)| hdr.min_txid <= w[0].0)
+        });
     let has_dup_l1 = eligible
         .iter()
         .any(|(t, lvl, _)| *lvl == LtxLevel::L1 && l2_txids.contains(t));
@@ -4830,7 +4899,7 @@ fn gc_and_rollup_ltx_history_with_config(
                 // range sanity, and AES-GCM decryption (when encryption is active) before using
                 // it to delete superseded L0/L1 frames!
                 let Ok(obj) = s3.get_object(key) else {
-                    continue;
+                    return Ok(stats); // merge nothing before leftovers and strays are told apart
                 };
                 let verified_hdr = if encryption_key.is_some() {
                     decode_ltx_pages_with_key(&obj.body, encryption_key)
@@ -8368,7 +8437,29 @@ fn report_inherited_handle() {
     static SAID: AtomicBool = AtomicBool::new(false);
     set_last_vfs_error(WHY);
     if !SAID.swap(true, Ordering::Relaxed) {
-        eprintln!("[litebucket] {WHY}");
+        let _ = writeln!(std::io::stderr(), "[litebucket] {WHY}");
+    }
+}
+
+/// Before the first commit without the write lease: says so if somebody else has one, once per database and
+/// process. Costs one small GET. To stderr, because nobody sees our log in Python and Node. Not with
+/// `eprintln!`: it panics if nobody reads stderr any more, and that would fail the commit.
+#[cold]
+fn warn_if_others_use_the_lease(s3: &dyn BlockingObjectStore, lock_key: &str) {
+    static LOOKED: PerProcess<Mutex<HashSet<String>>> = PerProcess::new();
+    let first = LOOKED.get_or_init(Mutex::default).lock().insert(lock_key.to_string());
+    if first
+        && let Ok(obj) = s3.get_object(lock_key)
+        && let Ok(rec) = serde_json::from_slice::<WriteLockRecord>(&obj.body)
+        && !rec.owner.is_empty()
+        && rec.expires_at_ms > Utc::now().timestamp_millis()
+    {
+        let db = lock_key.trim_end_matches("/write_lock.json");
+        let _ = writeln!(
+            std::io::stderr(),
+            "[litebucket] {db}: another process uses the write lease for this database: set \
+             LITEBUCKET_WRITE_LEASE=1 here too, or commits can be lost"
+        );
     }
 }
 
@@ -12465,6 +12556,7 @@ impl DbInner {
             publishing_commit: false,
             readers_drained: Arc::new(Condvar::new()),
             write_lease_enabled: opts.write_lease,
+            look_for_lease: false,
             write_lease_ttl_ms: opts.write_lease_ttl_ms.max(1_000),
             node_id: format!("lv-{}", &uuid::Uuid::new_v4().to_string()[..12]),
             lease_held_until: None,
@@ -13967,11 +14059,15 @@ unsafe extern "C" fn main_sync(file: *mut ffi::sqlite3_file, _flags: c_int) -> c
         if state.is_inherited() {
             return ffi::SQLITE_IOERR_FSYNC;
         }
-        let pages = {
-            let g = state.inner.lock();
+        let (pages, look) = {
+            let mut g = state.inner.lock();
             f.synced_after_failure = g.failed_sync_in_txn;
-            g.dirty_pages.dirty_pgnos()
+            let look = std::mem::take(&mut g.look_for_lease).then(|| (Arc::clone(&g.s3), g.write_lock_key()));
+            (g.dirty_pages.dirty_pgnos(), look)
         };
+        if let Some((s3, lock_key)) = look {
+            warn_if_others_use_the_lease(s3.as_ref(), &lock_key);
+        }
         let res = sync_commit_unlocked(&state.inner);
         if res.is_err() {
             let mut g = state.inner.lock();
@@ -15478,6 +15574,7 @@ fn open_dynamic_uri_state(
         publishing_commit: false,
         readers_drained: Arc::new(Condvar::new()),
         write_lease_enabled,
+        look_for_lease: !write_lease_enabled,
         write_lease_ttl_ms,
         node_id: format!("lv-{}", &uuid::Uuid::new_v4().to_string()[..12]),
         lease_held_until: None,
@@ -15710,7 +15807,7 @@ unsafe extern "C" fn vfs_open(
                     set_last_vfs_error(format!("open '{path}' failed: {e}"));
                     warn!(path = %path, error = %e, "s3ltx dynamic URI open failed");
                     if std::env::var_os("LITEBUCKET_DEBUG").is_some() {
-                        eprintln!("[s3ltx] dynamic URI open failed for '{path}': {e}");
+                        let _ = writeln!(std::io::stderr(), "[s3ltx] dynamic URI open failed for '{path}': {e}");
                     }
                     return ffi::SQLITE_CANTOPEN;
                 }
@@ -17017,6 +17114,150 @@ mod tests {
         assert_eq!(from_uri.warmup_mode, WarmupMode::Hotlist);
         assert!(from_uri.hotlist);
         assert!(from_uri.write_lease_enabled);
+    }
+
+    /// Uploads as `(level, first txid, last txid)`, in the order of their keys.
+    #[test]
+    fn what_belongs_in_a_history() {
+        use FrameState::{Damaged, Real, Stray};
+        for (frames, not_real) in [
+            (vec![(0, 1, 1), (1, 2, 5), (0, 6, 6), (1, 7, 9), (2, 10, 40)], vec![]),
+            // A stray at the beginning of what was merged, in the middle, and at its end.
+            (vec![(1, 2, 3), (0, 4, 4), (1, 4, 6), (0, 7, 7)], vec![(1, Stray)]),
+            (vec![(1, 2, 3), (0, 5, 5), (1, 4, 6), (0, 7, 7)], vec![(1, Stray)]),
+            (vec![(1, 2, 3), (1, 4, 6), (0, 6, 6), (0, 7, 7)], vec![(2, Stray)]),
+            // An older release merged the stray at 4 with what was before it.
+            (vec![(0, 1, 1), (2, 2, 4), (1, 4, 6), (0, 7, 7)], vec![(1, Damaged)]),
+            // Killed before it deleted the originals.
+            (vec![(0, 1, 1), (0, 2, 2), (0, 3, 3), (0, 4, 4), (1, 2, 5), (0, 5, 5), (0, 6, 6)], vec![]),
+            (vec![(0, 1, 1), (0, 2, 2), (0, 3, 3), (1, 2, 4)], vec![]),
+            // Two cleanups at once.
+            (vec![(0, 1, 1), (1, 2, 5), (1, 2, 7), (1, 6, 9), (0, 10, 10)], vec![]),
+            (vec![(0, 1, 1), (1, 2, 5), (1, 5, 7), (0, 8, 8)], vec![]),
+        ] {
+            let framed = frames.iter().map(|&(level, min_txid, max_txid)| {
+                let level = [LtxLevel::L0, LtxLevel::L1, LtxLevel::L2][level];
+                let hdr = LtxHeader {
+                    flags: LTX_FLAG_INCREMENTAL,
+                    page_size: 4096,
+                    commit_pages: 1,
+                    min_txid,
+                    max_txid,
+                    timestamp_ms: 0,
+                    page_count: 1,
+                    payload_crc64: 0,
+                };
+                (ltx_rollup_key("ltx/", level, max_txid), hdr)
+            });
+            let framed: Vec<_> = framed.collect();
+            let states = frame_states(&framed.iter().map(|(key, hdr)| (key.as_str(), *hdr)).collect::<Vec<_>>());
+            let mut expected = vec![Real; frames.len()];
+            not_real.into_iter().for_each(|(i, state)| expected[i] = state);
+            assert!(states == expected, "{frames:?}");
+        }
+    }
+
+    /// Cleanups that overlap: at the same time, one of them slow, or killed halfway. None of them fails a
+    /// commit, so every point in time stays what it was, and none is refused.
+    #[test]
+    fn overlapping_cleanups_change_no_point_in_time() {
+        type Rows = Vec<(i64, String)>;
+        let rows = |conn: &rusqlite::Connection| -> Rows {
+            let ok: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+            assert_eq!(ok, "ok");
+            let mut stmt = conn.prepare("SELECT id, v FROM t ORDER BY id").unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+        };
+        let mem = Arc::new(MemStore::default());
+        let db = S3SqliteDb::open_with_store(mem.clone(), S3VfsOptions::new("two")).unwrap();
+        db.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)").unwrap();
+        let mut versions: BTreeMap<u64, Rows> = BTreeMap::from([(db.current_txid(), Vec::new())]);
+        for i in 1..=70i64 {
+            // Scattered over many pages, and now and then fewer of them.
+            let sql = match i % 9 {
+                8 => format!("DELETE FROM t WHERE id % 7 = {}", i % 7),
+                _ => format!(
+                    "WITH RECURSIVE s(k) AS (SELECT 0 UNION ALL SELECT k + 1 FROM s WHERE k < 25)
+                     INSERT OR REPLACE INTO t SELECT k * 40 + {i} % 40, {i} || hex(randomblob(90)) FROM s"
+                ),
+            };
+            db.conn().execute_batch(&sql).unwrap();
+            versions.insert(db.current_txid(), rows(db.conn()));
+        }
+        let manifest = db.compact().unwrap();
+        let all = mem.objects.read().clone();
+        let bucket = |objects: &BTreeMap<String, (Vec<u8>, String)>| {
+            Arc::new(MemStore { objects: RwLock::new(objects.clone()), ..Default::default() })
+        };
+        let clean = |store: &Arc<MemStore>, (cutoff, window, hourly): (u64, usize, bool)| {
+            let config = RollupConfig {
+                l1_window: window,
+                l1_bucket_secs: 3_600,
+                l1_min_age_secs: -7_200, // every bucket is old enough
+                l2_window: if hourly { 16 } else { 0 },
+                l2_bucket_secs: 3_600,
+                l2_min_age_secs: -7_200,
+                skip_branch_pin_protection: false,
+            };
+            let store: Arc<dyn BlockingObjectStore> = store.clone();
+            gc_and_rollup_ltx_history_with_config(
+                &store, "two/ltx/", "two/snapshots/", &manifest, cutoff, 7 * 86_400, None, false, false, config,
+            )
+            .unwrap();
+        };
+        let mut refused = Vec::new();
+        let mut check = |store: &Arc<MemStore>, case: &str| {
+            let history = crate::ops::list_ltx_history_with_store(store.clone(), "two").unwrap();
+            let points: Vec<u64> = history.iter().map(|f| f.txid).collect();
+            for &txid in versions.keys() {
+                let opts = S3VfsOptions { pin_txid: Some(txid), ..S3VfsOptions::new("two") };
+                match S3SqliteDb::open_with_store(store.clone(), opts) {
+                    Ok(then) => {
+                        let got = then.current_txid();
+                        assert_eq!(Some(&got), points.iter().rfind(|&&p| p <= txid), "{case}, txid {txid}: {points:?}");
+                        assert!(rows(then.conn()) == versions[&got], "{case}, txid {txid}: not what {got} was");
+                    }
+                    Err(e) => refused.push(format!("{case}, txid {txid}: {e}")),
+                }
+            }
+        };
+        for (slow, others) in [
+            // The same settings: one commit apart, many, or none, with a later cleanup or without.
+            ((33, 64, false), vec![(32, 64, false), (48, 64, false)]),
+            ((40, 64, false), vec![(30, 64, false), (60, 64, false)]),
+            ((40, 64, false), vec![(40, 64, false)]),
+            ((33, 64, true), vec![(32, 64, true), (60, 64, true)]),
+            // Different ones.
+            ((40, 5, false), vec![(44, 7, false)]),
+            ((44, 7, false), vec![(40, 5, false), (60, 5, false)]),
+            ((40, 4, true), vec![(44, 9, true), (60, 9, true)]),
+        ] {
+            let case = format!("slow {slow:?}, others {others:?}");
+            // It has read everything already, but uploads only once the others are done.
+            let (store, slow_view) = (bucket(&all), bucket(&all));
+            clean(&slow_view, slow);
+            others.iter().for_each(|&other| clean(&store, other));
+            check(&store, &format!("{case}: before the slow one uploads"));
+            let done = slow_view.objects.read().clone();
+            let merged = done.iter().filter(|(k, _)| !all.contains_key(*k));
+            store.objects.write().extend(merged.map(|(k, v)| (k.clone(), v.clone())));
+            check(&store, &format!("{case}: before the slow one deletes"));
+            store.objects.write().retain(|k, _| !all.contains_key(k) || done.contains_key(k));
+            check(&store, &format!("{case}: after it deleted"));
+            clean(&store, (66, 64, false));
+            check(&store, &format!("{case}: after one more cleanup"));
+
+            // Killed after the uploads: the originals are still there. Then the next one goes on.
+            let store = bucket(&all);
+            clean(&store, slow);
+            for (key, object) in &all {
+                store.objects.write().entry(key.clone()).or_insert_with(|| object.clone());
+            }
+            check(&store, &format!("{case}: killed"));
+            others.iter().for_each(|&other| clean(&store, other));
+            check(&store, &format!("{case}: killed, then the others"));
+        }
+        assert!(refused.is_empty(), "{} refused:\n{}", refused.len(), refused.join("\n"));
     }
 
     #[test]

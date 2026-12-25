@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -131,6 +131,13 @@ impl BlockingObjectStore for Node {
 
 const TTL_MS: i64 = 3_000;
 
+/// For every database with a background uploader. While more than four of a process wait for their upload,
+/// `COMMIT` uploads by itself, and fails when S3 doesn't answer. These tests are about the other case.
+fn alone() -> MutexGuard<'static, ()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// `flush_every_ms`: 0 leaves flushing to the test, anything else starts the background uploader.
 fn open(bucket: &Arc<Bucket>, faulty: bool, sync_mode: SyncMode, write_lease: bool, flush_every_ms: u64) -> S3SqliteDb {
     let mut opts = S3VfsOptions::new("app");
@@ -223,6 +230,7 @@ fn flush_that_lands_after_a_later_one_failed_too() {
 /// An application that only commits, with the background uploader doing the rest. Returns what each
 /// call told it about the last commit, and what is in the bucket at the end.
 fn application_that_only_commits(write_lease: bool) -> (Result<usize, String>, Vec<String>) {
+    let _alone = alone();
     let (bucket, db) = writer(write_lease, 50);
     bucket.silent.store(true, SeqCst);
     commit(&db, "a");
@@ -254,6 +262,7 @@ fn application_without_the_write_lease_keeps_every_commit() {
 /// The flush landed, but its answer was lost, and the lease ran out before the next write.
 #[test]
 fn flush_without_an_answer_and_then_the_lease_runs_out() {
+    let _alone = alone();
     let (bucket, db) = writer(true, 50);
     let frames = || bucket.objects.lock().unwrap().keys().filter(|key| key.contains("/ltx/")).count();
     let before = frames();
@@ -316,6 +325,7 @@ fn rival_that_takes_the_txid_after_a_flush_without_an_answer_still_fences() {
 /// `S3SqliteDb::catch_up` does it itself.
 fn catch_up_while_a_flush_has_no_answer(pragma: bool, write_lease: bool, end: End) {
     let what = format!("pragma={pragma} write_lease={write_lease} end={end:?}");
+    let _alone = pragma.then(alone);
     let (bucket, mut db) = writer(write_lease, if pragma { 50 } else { 0 });
     let catch_up = |db: &mut S3SqliteDb| match pragma {
         true => db.conn().execute_batch("PRAGMA litebucket_catch_up").map_err(|e| e.to_string()),

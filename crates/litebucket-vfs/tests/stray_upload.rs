@@ -106,10 +106,13 @@ impl BlockingObjectStore for Node {
 fn bucket() -> Arc<Bucket> {
     static MERGE_SOON: Once = Once::new();
     // With days of retention, cleanup merges the commits of five minutes into one upload once they are
-    // five minutes old. Here: of one second, at once. SAFETY: before any other thread of ours starts.
+    // five minutes old, and those of an hour after an hour. Here: of one second and of eight, at once.
+    // SAFETY: before any other thread of ours starts.
     MERGE_SOON.call_once(|| unsafe {
         std::env::set_var("LITEBUCKET_L1_BUCKET_SECS", "1");
         std::env::set_var("LITEBUCKET_L1_MIN_AGE_SECS", "0");
+        std::env::set_var("LITEBUCKET_L2_BUCKET_SECS", "8");
+        std::env::set_var("LITEBUCKET_L2_MIN_AGE_SECS", "0");
     });
     static BUCKETS: AtomicUsize = AtomicUsize::new(0);
     Arc::new(Bucket { prefix: format!("stray{}", BUCKETS.fetch_add(1, SeqCst)), ..Default::default() })
@@ -452,6 +455,224 @@ fn nothing_real_is_skipped() {
                     }
                     std::thread::sleep(Duration::from_millis(pause));
                 }
+            });
+        }
+    });
+}
+
+/// A strict partition with Laravel's days of history. Batched ones look before they upload since #95,
+/// but may still have strays from older releases. The history is the same.
+const LARAVEL: Mode = Mode { batched: false, lease: false, retain_days: 7 };
+
+type Row = (i64, String, String);
+
+/// Every row, not only how many.
+fn dump(conn: &Connection) -> Vec<Row> {
+    let ok: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+    assert_eq!(ok, "ok");
+    let mut stmt = conn.prepare("SELECT id, who, v FROM t ORDER BY id").unwrap();
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect()
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64
+}
+
+/// txid -> (when it was committed, every row it had)
+type Versions = BTreeMap<u64, (i64, Vec<Row>)>;
+
+fn store(bucket: &Arc<Bucket>) -> Arc<Node> {
+    Arc::new(Node { bucket: Arc::clone(bucket), who: Who::Other })
+}
+
+/// What `pull` gives back for a point in time, or for now: the txid it says, and every row.
+fn pull(bucket: &Arc<Bucket>, prefix: &str, txid: Option<u64>) -> Result<(u64, Vec<Row>), String> {
+    static FILES: AtomicUsize = AtomicUsize::new(0);
+    let name = format!("litebucket-stray-{}-{}.sqlite3", std::process::id(), FILES.fetch_add(1, SeqCst));
+    let path = std::env::temp_dir().join(name);
+    let report = litebucket_vfs::pull_sqlite_file_with_store(store(bucket), prefix, &path, txid);
+    let got = report.map(|r| (r.txid, dump(&Connection::open(&path).unwrap()))).map_err(|e| e.to_string());
+    let _ = std::fs::remove_file(path);
+    got
+}
+
+/// Every point in time, in every way: exactly what was there then. `versions` begins with the first
+/// commit that made the table complete.
+fn every_point_is_right(bucket: &Arc<Bucket>, versions: &Versions, case: &str) {
+    let history = litebucket_vfs::list_ltx_history_with_store(store(bucket), &bucket.prefix).unwrap();
+    let listed: Vec<u64> = history.iter().map(|f| f.txid).filter(|t| versions.contains_key(t)).collect();
+    assert!(listed.len() > 5 && listed.last() == versions.keys().last(), "{case}: {listed:?}");
+    let (&first, last) = (listed.first().unwrap(), *listed.last().unwrap());
+    for (&txid, (at, _)) in versions.range(first..) {
+        // Inside a merged upload there are no points any more: it is the one before.
+        let point = *listed.iter().rfind(|&&t| t <= txid).unwrap();
+        let (got, rows) = pull(bucket, &bucket.prefix, Some(txid)).unwrap_or_else(|e| panic!("{case}, txid {txid}: {e}"));
+        assert_eq!(got, point, "{case}, txid {txid}");
+        assert!(rows == versions[&point].1, "{case}, txid {txid}: {} rows, not those of {point}", rows.len());
+        let found = litebucket_vfs::resolve_txid_at_timestamp_with_store(store(bucket), &bucket.prefix, *at).unwrap();
+        let expected = listed.iter().rfind(|t| versions[t].0 <= *at).unwrap();
+        assert_eq!(found.map(|f| f.txid), Some(*expected), "{case}, at the time of {txid}");
+    }
+    for (n, &txid) in listed.iter().enumerate().filter(|(n, t)| n % 7 == 1 || **t == last) {
+        let (clone, branch) = (format!("{}-c{n}", bucket.prefix), format!("{}-b{n}", bucket.prefix));
+        litebucket_vfs::clone_sqlite_prefix_with_store(store(bucket), &bucket.prefix, &clone, Some(txid), None, true, None).unwrap();
+        litebucket_vfs::branch_sqlite_prefix_with_store_keys(store(bucket), &bucket.prefix, &branch, Some(txid), true, None, None, true).unwrap();
+        for copy in [&clone, &branch] {
+            assert!(pull(bucket, copy, None).unwrap().1 == versions[&txid].1, "{case}: {copy} of txid {txid}");
+        }
+    }
+}
+
+/// A history with a stray at the number after `base`.
+struct Stray {
+    bucket: Arc<Bucket>,
+    versions: Versions,
+    base: u64,
+    other: S3SqliteDb,
+}
+
+impl Stray {
+    fn uploads(&self) -> Vec<String> {
+        let objects = self.bucket.objects.lock().unwrap();
+        let ltx = format!("{}/ltx/", self.bucket.prefix);
+        objects.keys().filter_map(|k| k.strip_prefix(&ltx)).map(|k| k.trim_start_matches('0').to_string()).collect()
+    }
+    fn commit(&mut self, n: i64) {
+        for _ in 0..n {
+            let i = self.versions.len() as i64;
+            insert(self.other.conn(), "other", 2 + i * 1_000_000, 20).unwrap();
+            self.other.flush().unwrap();
+            self.versions.insert(self.other.current_txid(), (now_ms(), dump(self.other.conn())));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+/// `before`: how many commits of another process are merged into the upload that covers the number.
+/// `lost`: how many rows the commit has that fails. Starts over if a slow machine missed a second.
+fn stray(before: i64, lost: i64) -> Stray {
+    (0..9).find_map(|_| try_stray(before, lost)).expect("too slow for the timing of this test")
+}
+
+fn try_stray(before: i64, lost: i64) -> Option<Stray> {
+    let bucket = bucket();
+    let next_second = || std::thread::sleep(Duration::from_millis(1_010 - (now_ms() % 1_000) as u64));
+    // The first of eight seconds, so that both kinds of merging can be told apart.
+    std::thread::sleep(Duration::from_millis(8_010 - (now_ms() % 8_000) as u64));
+    let started = now_ms();
+    let behind = open(&bucket, Who::Behind, LARAVEL, |o| {
+        o.auto_refresh_on_lock = false;
+        o.snapshot_chunk_pages = 64; // a commit of more than that is uploaded as a whole new version
+    });
+    behind.conn().execute_batch(TABLE).unwrap();
+    insert(behind.conn(), "seed", 0, 300).unwrap();
+    let base = behind.current_txid();
+    let versions = Versions::from([(base, (now_ms(), dump(behind.conn())))]);
+    behind.conn().execute_batch("BEGIN IMMEDIATE").unwrap();
+    insert(behind.conn(), "lost", 1, lost).unwrap();
+    let other = open(&bucket, Who::Other, LARAVEL, |_| ());
+    let mut stray = Stray { bucket, versions, base, other };
+    next_second();
+    stray.commit(before);
+    next_second();
+    stray.commit(40);
+    stray.other.compact_and_gc().unwrap();
+    let name = format!("{:x}.ltx", base + 1);
+    if stray.uploads().contains(&name) {
+        return None; // not merged, so not free
+    }
+    *stray.bucket.failing.lock().unwrap() = "delete";
+    behind.conn().execute_batch("COMMIT").unwrap_err();
+    *stray.bucket.failing.lock().unwrap() = "";
+    assert!(stray.uploads().contains(&name), "no stray: {:?}", stray.uploads());
+    (now_ms() / 8_000 == started / 8_000).then_some(stray)
+}
+
+/// A stray must not change any version of the past, and the next cleanup removes it.
+#[test]
+fn a_stray_changes_no_point_in_time() {
+    std::thread::scope(|s| {
+        for (before, lost) in [(2, 40), (3, 40), (6, 40), (3, 2_000)] {
+            s.spawn(move || {
+                let mut stray = stray(before, lost);
+                let case = format!("{before} merged, {lost} rows lost");
+                every_point_is_right(&stray.bucket, &stray.versions, &case);
+                std::thread::sleep(Duration::from_millis(1_100));
+                stray.commit(17);
+                stray.other.compact_and_gc().unwrap();
+                let name = format!("{:x}.ltx", stray.base + 1);
+                assert!(!stray.uploads().contains(&name), "{case}: still there: {:?}", stray.uploads());
+                every_point_is_right(&stray.bucket, &stray.versions, &format!("{case}, after a cleanup"));
+            });
+        }
+    });
+}
+
+/// Going back to a version after the stray, onto the same name.
+#[test]
+fn a_restore_across_a_stray() {
+    let stray = stray(3, 40);
+    let good = stray.base + 9;
+    drop(stray.other);
+    litebucket_vfs::restore_in_place_with_store(store(&stray.bucket), &stray.bucket.prefix, good, None).unwrap();
+    assert!(pull(&stray.bucket, &stray.bucket.prefix, None).unwrap().1 == stray.versions[&good].1);
+}
+
+/// An older release has merged a stray into a bigger upload, and the original is gone. Nobody can tell
+/// the versions after it, so they are an error. The others, and the current one, are still right.
+#[test]
+fn a_stray_that_was_merged_already() {
+    let stray = stray(2, 40);
+    // Older releases don't look at the merged upload that covers the stray. Out of sight, this one can't.
+    let covers = format!("{}/ltx/{:016x}-l1-{:016x}.ltx", stray.bucket.prefix, stray.base + 2, stray.base + 2);
+    let hidden = stray.bucket.objects.lock().unwrap().remove(&covers).expect("a merged upload");
+    std::thread::sleep(Duration::from_millis(8_010 - (now_ms() % 8_000) as u64));
+    stray.other.compact_and_gc().unwrap();
+    stray.bucket.objects.lock().unwrap().insert(covers, hidden);
+    let poisoned = format!("{0:x}-l2-{0:016x}.ltx", stray.base + 1);
+    assert!(stray.uploads().contains(&poisoned), "not merged: {:?}", stray.uploads());
+
+    let history = litebucket_vfs::list_ltx_history_with_store(store(&stray.bucket), &stray.bucket.prefix).unwrap();
+    assert!(history.iter().all(|f| f.txid != stray.base + 1), "lists the merged stray");
+    for txid in [stray.base + 1, stray.base + 2, stray.base + 9, stray.base + 20] {
+        let error = pull(&stray.bucket, &stray.bucket.prefix, Some(txid)).unwrap_err();
+        assert!(error.contains("can't be restored"), "txid {txid}: {error}");
+        let restore = litebucket_vfs::restore_in_place_with_store(store(&stray.bucket), &stray.bucket.prefix, txid, None);
+        assert!(restore.is_err(), "txid {txid}");
+    }
+    let now = stray.versions.values().last().unwrap();
+    assert!(pull(&stray.bucket, &stray.bucket.prefix, None).unwrap().1 == now.1, "the current version");
+}
+
+/// No stray at all: a writer that inserts, deletes, shrinks the database, commits a lot at once,
+/// compacts, merges and cleans up. Every point in time is exactly what was there then.
+#[test]
+fn every_point_in_time_of_a_busy_history() {
+    std::thread::scope(|s| {
+        for (keep, compact_every) in [(1, 8), (3, 16), (32, 16)] {
+            s.spawn(move || {
+                let bucket = bucket();
+                let writer = open(&bucket, Who::Other, Mode { retain_days: 7, ..STRICT }, |o| {
+                    o.retain_txids = keep;
+                    o.snapshot_chunk_pages = 64; // more than that at once is a whole new version
+                });
+                writer.conn().execute_batch(TABLE).unwrap();
+                let mut versions = Versions::new();
+                for i in 1..=150 {
+                    let done = match i % 25 {
+                        24 => writer.conn().execute("DELETE FROM t WHERE id % 3 = 0", []),
+                        0 => writer.conn().execute("VACUUM", []),
+                        _ => insert(writer.conn(), "w", i % 100 + i / 100 * 1_000_000, if i == 90 { 900 } else { 1 + i % 40 }),
+                    };
+                    done.unwrap();
+                    versions.insert(writer.current_txid(), (now_ms(), dump(writer.conn())));
+                    if i % compact_every == 0 {
+                        writer.compact_and_gc().unwrap();
+                    }
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+                writer.compact_and_gc().unwrap();
+                every_point_is_right(&bucket, &versions, &format!("{keep} kept, compacts every {compact_every}"));
             });
         }
     });
