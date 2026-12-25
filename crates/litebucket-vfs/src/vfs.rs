@@ -22413,18 +22413,12 @@ mod tests {
     }
 
     /// A forked child gets the parent's lock as it was, and nobody there gives it back. SQLite has such
-    /// locks too, so this forks in a process of its own, where no other test runs.
+    /// locks too. And a child keeps the file locks of other tests for a moment, even if it only starts a
+    /// program. So nothing may run beside this test: CI runs it by its name.
     #[cfg(unix)]
     #[test]
+    #[ignore = "forks, so it must run alone"]
     fn an_inherited_connection_never_waits_for_a_lock_of_the_parent() {
-        const ALONE: &str = "LITEBUCKET_TEST_ALONE";
-        if std::env::var_os(ALONE).is_none() {
-            let name = "vfs::tests::an_inherited_connection_never_waits_for_a_lock_of_the_parent";
-            let mut alone = std::process::Command::new(std::env::current_exe().unwrap());
-            let out = alone.args(["--exact", name, "--nocapture"]).env(ALONE, "1").output().unwrap();
-            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-            return;
-        }
         let mem = Arc::new(MemStore::default());
         let open = || {
             let mut opts = S3VfsOptions::new("inherited");

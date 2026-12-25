@@ -436,7 +436,7 @@ pub fn run_mutation_suite(seed_start: u64, seed_count: usize) -> Vec<MutantResul
         },
     ));
 
-    // 27. A COMMIT that lost its txid to a rival is run again and says OK -> the caller believes in
+    // 25. A COMMIT that lost its txid to a rival is run again and says OK -> the caller believes in
     //     a transaction that is nowhere!
     results.push(eval_mutant(
         "accept_repeated_commit_after_fence",
@@ -452,7 +452,7 @@ pub fn run_mutation_suite(seed_start: u64, seed_count: usize) -> Vec<MutantResul
         },
     ));
 
-    // 28. The same after `max_unflushed_pages` refused the commit.
+    // 26. The same after `max_unflushed_pages` refused the commit.
     results.push(eval_mutant(
         "accept_repeated_commit_into_full_buffer",
         "batched",

@@ -36,6 +36,10 @@ jobs:
         run: cargo clippy -p litebucket-cas -p litebucket-vfs -p litebucket-ext -p litebucket-node -p litebucket --all-targets -- -D warnings
       - name: Unit & write-forwarding tests
         run: cargo test -p litebucket-cas -p litebucket-vfs --lib -p litebucket-handoff -p litebucket
+      - name: Run the unit test that forks, alone
+        run: |
+          cargo test -p litebucket-vfs --lib -- --ignored --exact \
+            vfs::tests::an_inherited_connection_never_waits_for_a_lock_of_the_parent | tee /dev/stderr | grep -q "1 passed"
       - name: Integration, torture, roadmap, local-ops, shutdown drain & OS chaos tests
         # One test per line, sorted: two pull requests that each add a test then rarely conflict.
         run: >-
