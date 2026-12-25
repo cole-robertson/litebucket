@@ -118,11 +118,15 @@ pub fn run_wal_replicator_world(
     let mut checkpoints_total: u64 = 0;
     let mut concurrent_bursts: u64 = 0;
 
+    // One upload in ten gets no answer and arrives during one of the next requests, or later.
+    let faults = SimFaultConfig { late_put_per_mille: 100, ..faults };
+
     // 1. Clean bootstrap (0 faults during initial schema creation).
     let saved_faults = faults;
     s3.set_faults(SimFaultConfig {
         error_503_per_mille: 0,
         ambiguous_put_per_mille: 0,
+        late_put_per_mille: 0,
         ..faults
     });
     let mut conn = match open_wal_conn(&db_path) {
@@ -207,6 +211,7 @@ pub fn run_wal_replicator_world(
         s3.set_faults(SimFaultConfig {
             error_503_per_mille: 0,
             ambiguous_put_per_mille: 0,
+            late_put_per_mille: 0,
             ..prev
         });
         let res = rep.sync_once().map_err(|e| format!("drain sync failed: {e}"));
@@ -431,6 +436,7 @@ pub fn run_wal_replicator_world(
             s3.set_faults(SimFaultConfig {
                 error_503_per_mille: 0,
                 ambiguous_put_per_mille: 0,
+                late_put_per_mille: 0,
                 ..saved_faults
             });
             let pull_store: Arc<dyn BlockingObjectStore> = s3.node_view("dr-pull", true);
@@ -494,6 +500,7 @@ pub fn run_wal_replicator_world(
     s3.set_faults(SimFaultConfig {
         error_503_per_mille: 0,
         ambiguous_put_per_mille: 0,
+        late_put_per_mille: 0,
         ..saved_faults
     });
     if violations.is_empty() {
@@ -556,6 +563,8 @@ pub fn run_wal_replicator_world(
             "s3_412s": s3_stats.precondition_failures,
             "injected_503s": s3_stats.injected_503s,
             "injected_ambiguous_puts": s3_stats.injected_ambiguous_puts,
+            "injected_late_puts": s3_stats.injected_late_puts,
+            "late_puts_landed": s3_stats.late_puts_landed,
         }),
         trace: trace.lines,
     }
