@@ -197,6 +197,48 @@ print(json.dumps({{"before": before, "after": after}}))
         self.assertEqual(data["before"], 40)
         self.assertEqual(data["after"], 50)
 
+    def test_a_failed_commit_never_becomes_ok_later(self) -> None:
+        """Default options, two processes, and a program that does not roll back."""
+        run = """
+import sys, litebucket
+conn = litebucket.open_database(sys.argv[1])
+if sys.argv[2:]:
+    conn.execute("INSERT INTO t VALUES (?)", (sys.argv[2],))
+    conn.commit()
+print(",".join(row[0] for row in conn.execute("SELECT v FROM t ORDER BY v")))
+"""
+
+        def other_process(*args: str) -> str:
+            env = {**os.environ, "PYTHONPATH": str(PKG_ROOT)}
+            res = subprocess.run([sys.executable, "-c", run, *args], capture_output=True, text=True, env=env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            return res.stdout.strip()
+
+        for repeat_commit in (True, False):
+            with self.subTest(repeat_commit=repeat_commit):
+                prefix = f"failed-commit-{uuid.uuid4().hex}"
+                conn = litebucket.open_database(prefix)
+                conn.execute("CREATE TABLE t (v TEXT)")
+                conn.commit()
+                conn.execute("INSERT INTO t VALUES ('first')")
+                other_process(prefix, "other")
+                with self.assertRaisesRegex(sqlite3.OperationalError, "database is locked"):
+                    conn.commit()
+                if repeat_commit:
+                    with self.assertRaises(sqlite3.OperationalError):
+                        conn.commit()
+                said_ok = ["other"]
+                for value in ("second", "third"):
+                    try:
+                        conn.execute("INSERT INTO t VALUES (?)", (value,))
+                        conn.commit()
+                        said_ok.append(value)
+                    except sqlite3.OperationalError:
+                        pass
+                self.assertEqual(other_process(prefix), ",".join(said_ok))
+                self.assertIn("third", said_ok)
+                conn.close()
+
     def test_in_process_gear1_wal_replicator_and_restart_resume(self) -> None:
         tmpdir = Path(tempfile.mkdtemp(prefix="lb-py-wal-"))
         try:

@@ -8,9 +8,9 @@ use std::sync::{Arc, Once, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use parking_lot::{Condvar, Mutex, RwLock};
 use rusqlite::ffi;
 use rusqlite::{Connection, OpenFlags};
+use litebucket_cas::fork::{MadeIn, PerProcess};
 use litebucket_cas::{BlockingObjectStore, BlockingS3Client, S3Config, S3Error, S3MetricsSnapshot};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -28,9 +28,13 @@ use crate::ltx::{
 };
 use crate::local_snapshot::main_file;
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, PageIndex, PageLocation, SnapshotChunk};
+use parking_lot::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
 #[path = "overlay.rs"]
 pub mod overlay;
+#[cfg(test)]
+#[path = "push_tests.rs"]
+mod push_tests;
 
 thread_local! {
     static LAST_VFS_ERROR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -241,17 +245,24 @@ pub(crate) fn release_retired_branch_pins(
         if !new_parents.iter().any(|p| p == parent)
             && let Ok(parent_ps) = crate::ops::canonical_prefix_slash(parent, false)
         {
-            let Ok(pin_key) = overlay::publish::pin_key(s3, &parent_ps, branch_prefix_slash) else {
+            // One failed read must not decide this. A pin that stays here for no reason stops the
+            // parent's cleanup for good, and without the pin of the fork ancestor `merge` fails.
+            let found = (0..16).find_map(|_| {
+                let key = overlay::publish::pin_key(s3, &parent_ps, branch_prefix_slash).ok()?;
+                match s3.get_object(&key) {
+                    Ok(pin) => Some(Some((key, pin))),
+                    Err(S3Error::NotFound(_)) => Some(None),
+                    Err(_) => None,
+                }
+            });
+            let Some(Some((pin_key, pin))) = found else {
                 continue;
             };
             // Preserve the direct fork parent's `fork_manifest` pin across child compactions so
             // 3-way SQL `merge` can still reconstruct `parent@fork_txid` even after the child
             // compacts its own chunks; `shred_prefix_with_store` releases it when the branch ends.
-            let keeps_fork_ancestor = s3
-                .get_object(&pin_key)
-                .ok()
-                .and_then(|o| serde_json::from_slice::<BranchPinRecord>(&o.body).ok())
-                .is_some_and(|rec| rec.fork_manifest.is_some());
+            let keeps_fork_ancestor = serde_json::from_slice::<BranchPinRecord>(&pin.body)
+                .is_ok_and(|rec| rec.fork_manifest.is_some());
             if keeps_fork_ancestor {
                 continue;
             }
@@ -1075,6 +1086,8 @@ pub struct VfsMutantHooks {
     pub catch_up_under_staged: bool,
     pub forget_ambiguous_flush: bool,
     pub acknowledge_over_failed_commit: bool,
+    /// Say OK to a COMMIT that is run again after it failed.
+    pub accept_repeated_commit: bool,
     pub skip_rekey_hotlist_clamp: bool,
     pub disable_branch_pin_protection: bool,
 }
@@ -1223,10 +1236,10 @@ struct PrefetchedPrefixList {
     ltx_objects: Vec<litebucket_cas::ListedObject>,
 }
 
-fn prefetched_lists() -> &'static parking_lot::Mutex<HashMap<(String, String), PrefetchedPrefixList>> {
-    static CACHE: OnceLock<parking_lot::Mutex<HashMap<(String, String), PrefetchedPrefixList>>> =
-        OnceLock::new();
-    CACHE.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+fn prefetched_lists() -> &'static Mutex<HashMap<(String, String), PrefetchedPrefixList>> {
+    static CACHE: PerProcess<Mutex<HashMap<(String, String), PrefetchedPrefixList>>> =
+        PerProcess::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 const PREFETCH_LIST_TTL: Duration = Duration::from_secs(3);
@@ -1638,6 +1651,8 @@ struct DbInner {
     /// Set when `xSync` fails inside a transaction (412 fence or S3 503) so that SQLite's
     /// subsequent ROLLBACK writes/syncs stay strictly local and never upload a rollback LTX to S3.
     failed_sync_in_txn: bool,
+    /// Pages of that transaction that `ROLLBACK TO` has not put back. None left: nothing is lost.
+    lost_pages: HashSet<u32>,
     /// Pointer identity of the `S3MainFile` currently holding `>= SQLITE_LOCK_RESERVED`
     /// (serializes concurrent connections in an in-process pool like `sqlx` sharing state).
     writer_owner: Option<usize>,
@@ -3277,6 +3292,22 @@ impl DbInner {
             }
         }
         skip_pages
+    }
+
+    /// Whether the database has exactly this page, apart from the header fields that every commit
+    /// changes. `false` when that would take a download.
+    fn has_page(&self, pgno: u32, page: &[u8]) -> bool {
+        let same = |old: &[u8]| {
+            if pgno == 1 && page.len() > 100 && old.len() == page.len() {
+                old[..24] == page[..24] && old[28..92] == page[28..92] && old[100..] == page[100..]
+            } else {
+                old == page
+            }
+        };
+        match self.staged_pages.get(&pgno).or_else(|| self.flushing_pages.get(&pgno)) {
+            Some(old) => same(old),
+            None => self.cache.peek_with(pgno, same).unwrap_or(false),
+        }
     }
 
     fn effective_pages_for(&self, is_writer: bool) -> u32 {
@@ -6200,22 +6231,46 @@ struct CompactionJob {
     live_hot_pages: Vec<u32>,
 }
 
-struct GlobalCompactionQueue {
-    queue: Mutex<VecDeque<CompactionJob>>,
-    cvar: Condvar,
+/// Jobs for a pool of worker threads.
+///
+/// With `std` locks, because `parking_lot` lists every waiting thread of the process in one table. In a
+/// forked child that table points to the stacks of our idle workers, which don't exist there, and
+/// starting enough threads walks it and crashes.
+struct JobQueue<T> {
+    jobs: std::sync::Mutex<VecDeque<T>>,
+    added: std::sync::Condvar,
 }
 
-fn global_compaction_queue() -> &'static GlobalCompactionQueue {
-    static Q: OnceLock<GlobalCompactionQueue> = OnceLock::new();
-    Q.get_or_init(|| GlobalCompactionQueue {
-        queue: Mutex::new(VecDeque::new()),
-        cvar: Condvar::new(),
-    })
+impl<T> JobQueue<T> {
+    fn new() -> Self {
+        Self { jobs: Default::default(), added: Default::default() }
+    }
+
+    fn push(&self, job: T) {
+        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).push_back(job);
+        self.added.notify_one();
+    }
+
+    /// Waits for a job.
+    fn pop(&self) -> T {
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(job) = jobs.pop_front() {
+                return job;
+            }
+            jobs = self.added.wait(jobs).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+fn global_compaction_queue() -> &'static JobQueue<CompactionJob> {
+    static Q: PerProcess<JobQueue<CompactionJob>> = PerProcess::new();
+    Q.get_or_init(JobQueue::new)
 }
 
 fn ensure_global_compaction_workers_started() {
-    static INIT: Once = Once::new();
-    INIT.call_once(|| {
+    static INIT: PerProcess<Once> = PerProcess::new();
+    INIT.get_or_init(Once::new).call_once(|| {
         let _ = global_compaction_queue();
         for idx in 0..GLOBAL_COMPACT_WORKERS {
             let _ = std::thread::Builder::new()
@@ -6223,15 +6278,7 @@ fn ensure_global_compaction_workers_started() {
                 .spawn(move || {
                     let q = global_compaction_queue();
                     loop {
-                        let job = {
-                            let mut guard = q.queue.lock();
-                            loop {
-                                if let Some(j) = guard.pop_front() {
-                                    break j;
-                                }
-                                q.cvar.wait(&mut guard);
-                            }
-                        };
+                        let job = q.pop();
                         let _g = AtomicClearGuard(job.flag);
                         // Skip compaction cleanly if the DB has already been closed/dropped.
                         if job.db_weak.strong_count() == 0 {
@@ -6278,9 +6325,7 @@ fn ensure_global_compaction_workers_started() {
 
 fn enqueue_global_compaction(job: CompactionJob) {
     ensure_global_compaction_workers_started();
-    let q = global_compaction_queue();
-    q.queue.lock().push_back(job);
-    q.cvar.notify_one();
+    global_compaction_queue().push(job);
 }
 
 struct PrefetchPermitPool {
@@ -6289,7 +6334,7 @@ struct PrefetchPermitPool {
 }
 
 fn prefetch_permit_pool() -> &'static PrefetchPermitPool {
-    static POOL: OnceLock<PrefetchPermitPool> = OnceLock::new();
+    static POOL: PerProcess<PrefetchPermitPool> = PerProcess::new();
     POOL.get_or_init(|| PrefetchPermitPool {
         avail: Mutex::new(MAX_CONCURRENT_PREFETCH_STREAMS),
         cvar: Condvar::new(),
@@ -6355,17 +6400,9 @@ struct BgWarmupJob {
     _inflight_guard: BgWarmupDoneGuard,
 }
 
-struct GlobalPrefetchQueue {
-    queue: Mutex<VecDeque<BgWarmupJob>>,
-    cvar: Condvar,
-}
-
-fn global_prefetch_queue() -> &'static GlobalPrefetchQueue {
-    static Q: OnceLock<GlobalPrefetchQueue> = OnceLock::new();
-    Q.get_or_init(|| GlobalPrefetchQueue {
-        queue: Mutex::new(VecDeque::new()),
-        cvar: Condvar::new(),
-    })
+fn global_prefetch_queue() -> &'static JobQueue<BgWarmupJob> {
+    static Q: PerProcess<JobQueue<BgWarmupJob>> = PerProcess::new();
+    Q.get_or_init(JobQueue::new)
 }
 
 fn run_bg_warmup_job(job: BgWarmupJob) {
@@ -6609,8 +6646,8 @@ fn run_bg_warmup_job(job: BgWarmupJob) {
 }
 
 fn ensure_global_prefetch_workers_started() {
-    static INIT: Once = Once::new();
-    INIT.call_once(|| {
+    static INIT: PerProcess<Once> = PerProcess::new();
+    INIT.get_or_init(Once::new).call_once(|| {
         let _ = global_prefetch_queue();
         for idx in 0..GLOBAL_PREFETCH_COORDINATORS {
             let _ = std::thread::Builder::new()
@@ -6618,15 +6655,7 @@ fn ensure_global_prefetch_workers_started() {
                 .spawn(move || {
                     let q = global_prefetch_queue();
                     loop {
-                        let job = {
-                            let mut guard = q.queue.lock();
-                            loop {
-                                if let Some(j) = guard.pop_front() {
-                                    break j;
-                                }
-                                q.cvar.wait(&mut guard);
-                            }
-                        };
+                        let job = q.pop();
                         run_bg_warmup_job(job);
                     }
                 });
@@ -6642,9 +6671,7 @@ fn enqueue_bg_warmup(job: BgWarmupJob) {
         return;
     }
     ensure_global_prefetch_workers_started();
-    let q = global_prefetch_queue();
-    q.queue.lock().push_back(job);
-    q.cvar.notify_one();
+    global_prefetch_queue().push(job);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6885,7 +6912,8 @@ pub struct PullReport {
 
 /// Import an existing local SQLite database file into S3/R2 as `txid=1` (checkpointing any
 /// pending WAL frames first and verifying `PRAGMA integrity_check == ok`).
-/// Refuses to overwrite an existing S3 prefix unless `force == true`.
+/// Refuses to overwrite an existing S3 prefix unless `force == true`. Then the file replaces the
+/// database as its next version, and the old versions are removed once that is in place.
 pub fn push_sqlite_file(
     s3_cfg: S3Config,
     prefix: &str,
@@ -7178,17 +7206,13 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
     let file_len = snapshot.file_len;
     let commit_pages = snapshot.commit_pages;
 
-    if force {
-        for sub in ["ltx/", "snapshots/"] {
-            if let Ok(objs) = client.list_prefix(&format!("{prefix_slash}{sub}")) {
-                for o in objs {
-                    let _ = client.delete_object(&o.key);
-                }
-            }
-        }
-        let _ = client.delete_object(&format!("{prefix_slash}manifest.json"));
-        let _ = client.delete_object(&format!("{prefix_slash}write_lock.json"));
-    }
+    // `--force` commits on top of what is there and removes that last, so that a push which fails
+    // or dies leaves the old database or the new one.
+    let replaced = force
+        .then(|| ReplacedDb::read(&client, &prefix_slash, encryption_key.clone()))
+        .transpose()?;
+    let txid = replaced.as_ref().map_or(1, |old| old.head_txid.saturating_add(1));
+    let encryption_key = replaced.as_ref().map_or(encryption_key, |old| old.data_key.clone());
 
     let now_ms = Utc::now().timestamp_millis();
     let chunk_pages = chunk_pages.max(4);
@@ -7197,8 +7221,9 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
     // Large DBs (> 16 MB, e.g. 16 GB!): stream one 16 MB chunk at a time into immutable
     // `snapshots/c{idx:08x}-0000...0001.ltx` chunks + 1-RTT `.lbp` boot_pack + atomic
     // `LTX_FLAG_CHUNK_COMMIT` txid=1 + `manifest.json` so peak RAM stays bounded and never hits
-    // S3's 5 GB PUT cap!
-    let (uploaded_len, boot_pack_key) = if commit_pages <= chunk_pages {
+    // S3's 5 GB PUT cap! A forced push always goes that way: only a manifest replaces a database that
+    // may have another page size or key.
+    let (uploaded_len, boot_pack_key) = if commit_pages <= chunk_pages && !force {
         let entries = snapshot.read_pages(1, commit_pages)?;
         snapshot.finish()?;
         let ltx_bytes = encode_ltx_entries_with_key(
@@ -7213,25 +7238,21 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
         )?;
         let len = ltx_bytes.len();
         let key = format!("{prefix_slash}ltx/{:016x}.ltx", 1u64);
-        if force {
-            client.put_object(&key, ltx_bytes)?;
-        } else {
-            // Refuse to overwrite an existing compacted/GC'd database where `ltx/0000...0001.ltx`
-            // was already GC'd but `manifest.json` or newer `ltx/` objects exist!
-            let manifest_key = format!("{prefix_slash}manifest.json");
-            match client.get_object(&manifest_key) {
-                Ok(_) => return Err(VfsError::Fenced),
-                Err(S3Error::NotFound(_)) => {}
-                Err(e) => return Err(VfsError::S3(e)),
-            }
-            if !client.list_prefix(&format!("{prefix_slash}ltx/"))?.is_empty() {
-                return Err(VfsError::Fenced);
-            }
-            match client.put_if_none_match(&key, ltx_bytes) {
-                Ok(_) => {}
-                Err(S3Error::PreconditionFailed(_)) => return Err(VfsError::Fenced),
-                Err(e) => return Err(VfsError::S3(e)),
-            }
+        // Refuse to overwrite an existing compacted/GC'd database where `ltx/0000...0001.ltx`
+        // was already GC'd but `manifest.json` or newer `ltx/` objects exist!
+        let manifest_key = format!("{prefix_slash}manifest.json");
+        match client.get_object(&manifest_key) {
+            Ok(_) => return Err(VfsError::Fenced),
+            Err(S3Error::NotFound(_)) => {}
+            Err(e) => return Err(VfsError::S3(e)),
+        }
+        if !client.list_prefix(&format!("{prefix_slash}ltx/"))?.is_empty() {
+            return Err(VfsError::Fenced);
+        }
+        match client.put_if_none_match(&key, ltx_bytes) {
+            Ok(_) => {}
+            Err(S3Error::PreconditionFailed(_)) => return Err(VfsError::Fenced),
+            Err(e) => return Err(VfsError::S3(e)),
         }
         (len, None)
     } else {
@@ -7293,14 +7314,14 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
                 page_size as u32,
                 commit_pages,
                 1,
-                1,
+                txid,
                 now_ms,
                 &entries,
                 encryption_key.as_ref(),
             )?;
             let snap_hdr = LtxHeader::decode(&snap_bytes)?;
             let uniq = &uuid::Uuid::new_v4().simple().to_string()[..12];
-            let snap_key = format!("{prefix_slash}snapshots/c{cidx:08x}-{:016x}-{uniq}.ltx", 1u64);
+            let snap_key = format!("{prefix_slash}snapshots/c{cidx:08x}-{txid:016x}-{uniq}.ltx");
             let sz = snap_bytes.len();
             client.put_if_none_match(&snap_key, snap_bytes).map_err(|e| match e {
                 S3Error::PreconditionFailed(_) => VfsError::Fenced,
@@ -7324,7 +7345,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
                 SnapshotChunk {
                     chunk_idx: cidx,
                     key: snap_key,
-                    txid: 1,
+                    txid,
                     page_count: count as u32,
                     data_offset: snap_hdr.data_start_offset(),
                     encrypted: snap_hdr.is_encrypted(),
@@ -7404,7 +7425,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
             if let Some((bp_key, bp_pages, bp_bytes)) = build_and_upload_boot_pack(
                 client.as_ref(),
                 &prefix_slash,
-                1,
+                txid,
                 page_size as u32,
                 commit_pages,
                 priority_bp_map,
@@ -7433,7 +7454,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
             None
         };
         let manifest = SnapshotManifest {
-            snapshot_txid: 1,
+            snapshot_txid: txid,
             snapshot_key,
             page_size: page_size as u32,
             commit_pages,
@@ -7454,15 +7475,14 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
         let ltx_bytes = encode_chunk_commit_ltx(
             page_size as u32,
             commit_pages,
-            1,
+            txid,
             now_ms,
             &manifest_json,
         );
         total_uploaded += ltx_bytes.len();
-        let ltx_key = format!("{prefix_slash}ltx/{:016x}.ltx", 1u64);
-        if force {
-            client.put_object(&ltx_key, ltx_bytes)?;
-            client.put_object(&format!("{prefix_slash}manifest.json"), manifest_json)?;
+        let ltx_key = format!("{prefix_slash}ltx/{txid:016x}.ltx");
+        if let Some(old) = replaced {
+            old.replace_with(&client, &prefix_slash, &ltx_key, ltx_bytes, manifest)?;
         } else {
             match client.put_if_none_match(&ltx_key, ltx_bytes) {
                 Ok(_) => {}
@@ -7484,9 +7504,150 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
         page_size: page_size as u32,
         commit_pages,
         bytes_uploaded: uploaded_len,
-        txid: 1,
+        txid,
         boot_pack_key,
     })
+}
+
+/// The database a `push --force` replaces.
+struct ReplacedDb {
+    head_txid: u64,
+    key: Option<EncryptionKey>,
+    /// `key`, or the data key it unwraps. The new version keeps an envelope: the old manifest has to
+    /// open it too, until that is replaced.
+    data_key: Option<EncryptionKey>,
+    /// Chunks newer than the head: pushes that failed before their version was published.
+    unpublished: Vec<String>,
+}
+
+impl ReplacedDb {
+    fn read(
+        s3: &Arc<dyn BlockingObjectStore>,
+        ps: &str,
+        key: Option<EncryptionKey>,
+    ) -> Result<Self, VfsError> {
+        let mut head_txid = 0;
+        let mut data_key = key.clone();
+        match s3.get_object(&format!("{ps}manifest.json")) {
+            Ok(obj) => {
+                // Behind a manifest that this key does not open, the new version would not open
+                // either until the manifest is replaced.
+                let cannot_open = |why: String| {
+                    push_refused(ps, &format!(
+                        "this encryption key does not open the database that is there, or its manifest.json is damaged ({why}). To replace it all the same, delete it first with `litebucket shred`"
+                    ))
+                };
+                let m: SnapshotManifest =
+                    serde_json::from_slice(&obj.body).map_err(|e| cannot_open(e.to_string()))?;
+                validate_snapshot_manifest(&m, ps, key.is_some())
+                    .map_err(|e| cannot_open(e.to_string()))?;
+                if let Some(dek) = &m.wrapped_dek {
+                    let kek = key.as_ref().ok_or_else(|| cannot_open("it is encrypted".into()))?;
+                    data_key = Some(kek.unwrap_dek(dek, ps).map_err(cannot_open)?);
+                }
+                head_txid = m.snapshot_txid;
+            }
+            Err(S3Error::NotFound(_)) => {}
+            Err(e) => return Err(VfsError::S3(e)),
+        }
+        for o in s3.list_prefix(&format!("{ps}ltx/"))? {
+            head_txid = head_txid.max(parse_txid_from_key(&o.key).unwrap_or(0));
+        }
+        let mut unpublished = s3.list_prefix(&format!("{ps}snapshots/"))?;
+        unpublished.retain(|o| parse_txid_from_key(&o.key).is_some_and(|t| t > head_txid));
+        let unpublished = unpublished.into_iter().map(|o| o.key).collect();
+        Ok(Self { head_txid, key, data_key, unpublished })
+    }
+
+    /// Publishes the uploaded version as `head_txid + 1`, then removes the old one.
+    fn replace_with(
+        self,
+        s3: &Arc<dyn BlockingObjectStore>,
+        ps: &str,
+        ltx_key: &str,
+        ltx_bytes: Vec<u8>,
+        mut manifest: SnapshotManifest,
+    ) -> Result<(), VfsError> {
+        let txid = manifest.snapshot_txid;
+        let overtaken = || {
+            push_refused(ps, "another process wrote to this database during the push. Stop it, or push again")
+        };
+        // The upload may have taken minutes.
+        if Self::read(s3, ps, self.key)?.head_txid != self.head_txid {
+            return Err(overtaken());
+        }
+        // This is the commit: only one writer can create the frame of a txid.
+        match put_commit_ltx_resolving_ambiguity(s3.as_ref(), ps, ltx_key, ltx_bytes) {
+            Ok(()) => {}
+            Err(S3Error::PreconditionFailed(_)) => return Err(overtaken()),
+            Err(e) => return Err(VfsError::S3(e)),
+        }
+        let not_removed = |e: VfsError| {
+            VfsError::S3(S3Error::Config(format!(
+                "'{}' now has the pushed database, but the old one could not be removed ({e}). Push again to remove it",
+                ps.trim_end_matches('/')
+            )))
+        };
+        let manifest_key = format!("{ps}manifest.json");
+        let mut attempt = 0;
+        loop {
+            let put = match s3.get_object(&manifest_key) {
+                Err(S3Error::NotFound(_)) => {
+                    s3.put_if_none_match(&manifest_key, serde_json::to_vec(&manifest).unwrap())
+                }
+                Ok(cur) => {
+                    let live = serde_json::from_slice::<SnapshotManifest>(&cur.body)
+                        .map_err(|e| not_removed(VfsError::S3(S3Error::Config(e.to_string()))))?;
+                    if live.snapshot_txid == txid {
+                        break; // ours, or compacted from ours
+                    }
+                    if live.snapshot_txid > txid {
+                        // Others wrote, compacted and cleaned up since we looked. If their snapshot
+                        // was there before our frame, it hides the frame.
+                        let _ = s3.delete_object(ltx_key);
+                        return Err(VfsError::S3(S3Error::Config(format!(
+                            "another process wrote to '{}' during the push, which may have had no effect. Stop it and push again",
+                            ps.trim_end_matches('/')
+                        ))));
+                    }
+                    manifest.wrapped_dek = live.wrapped_dek;
+                    s3.put_if_match(&manifest_key, serde_json::to_vec(&manifest).unwrap(), &cur.etag)
+                }
+                Err(e) => Err(e),
+            };
+            attempt += 1;
+            match put {
+                Ok(_) => break,
+                Err(e) if attempt < 6 && (e.is_retryable() || matches!(e, S3Error::PreconditionFailed(_))) => {
+                    std::thread::sleep(Duration::from_millis(25 << attempt));
+                }
+                Err(e) => return Err(not_removed(VfsError::S3(e))),
+            }
+        }
+        // A writer that still holds the lease notices sooner than by its next commit.
+        crate::ops::fence_write_lock_epoch(s3, ps);
+        invalidate_prefetched_prefix(ps);
+        // The usual cleanup, with nothing to retain. It keeps what live branches need.
+        gc_and_rollup_ltx_history(
+            s3,
+            &format!("{ps}ltx/"),
+            &format!("{ps}snapshots/"),
+            &manifest,
+            self.head_txid,
+            0,
+            None,
+            true,
+            false,
+        )
+        .and_then(|_| delete_keys_batch(s3.as_ref(), &self.unpublished, true))
+        .map_err(not_removed)?;
+        Ok(())
+    }
+}
+
+fn push_refused(ps: &str, why: &str) -> VfsError {
+    let prefix = ps.trim_end_matches('/');
+    VfsError::S3(S3Error::Config(format!("'{prefix}' was not changed: {why}")))
 }
 
 /// Materialize an S3/R2 `s3ltx` database (either live head or a historical `pin_txid` PITR
@@ -8007,6 +8168,9 @@ struct S3DbState {
     inner: Arc<Mutex<DbInner>>,
     fast_read: Arc<RwLock<FastReadState>>,
     fast_read_hits: Arc<AtomicU64>,
+    /// A handle must not be used in a forked child: it holds the parent's lease, staged commits,
+    /// locks and file offsets.
+    made_in: MadeIn,
 }
 
 impl S3DbState {
@@ -8020,16 +8184,53 @@ impl S3DbState {
             inner,
             fast_read,
             fast_read_hits,
+            made_in: MadeIn::this_process(),
+        }
+    }
+
+    /// Whether a forked child inherited this handle. If so, says why the call fails.
+    fn is_inherited(&self) -> bool {
+        if self.made_in.is_this_process() {
+            return false;
+        }
+        report_inherited_handle();
+        true
+    }
+
+    /// Lock-free reads don't check for a fork: SQLite takes a lock before it reads, and `main_lock`
+    /// checks. That leaves a read that was under way during the fork. It may find a lock that is
+    /// held by a thread of the parent, and gets `None` instead of waiting forever.
+    #[inline]
+    fn lock_fast_read(&self) -> Option<RwLockReadGuard<'_, FastReadState>> {
+        match self.fast_read.try_read() {
+            Some(guard) => Some(guard),
+            None if self.made_in.is_this_process() => Some(self.fast_read.read()),
+            None => None,
         }
     }
 }
 
-static REGISTRY: OnceLock<RwLock<HashMap<String, S3DbState>>> = OnceLock::new();
-static SHARED_BATCHED: OnceLock<RwLock<HashMap<String, Weak<Mutex<DbInner>>>>> = OnceLock::new();
-static OPEN_DBS: OnceLock<Mutex<Vec<Weak<Mutex<DbInner>>>>> = OnceLock::new();
+/// SQLite has a fixed text for each error code, so the reason goes to [`last_vfs_error`] and, once
+/// per process, to stderr.
+#[cold]
+fn report_inherited_handle() {
+    const WHY: &str = "this connection was opened before fork() and can't be used in the child \
+                       process: open a new one there";
+    static SAID: AtomicBool = AtomicBool::new(false);
+    set_last_vfs_error(WHY);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        eprintln!("[litebucket] {WHY}");
+    }
+}
+
+// Every global with state is `PerProcess`: a forked child that found its parent's databases here
+// would commit, flush and hold the lease under the parent's node id.
+static REGISTRY: PerProcess<RwLock<HashMap<String, S3DbState>>> = PerProcess::new();
+static SHARED_BATCHED: PerProcess<RwLock<HashMap<String, Weak<Mutex<DbInner>>>>> = PerProcess::new();
+static OPEN_DBS: PerProcess<Mutex<Vec<Weak<Mutex<DbInner>>>>> = PerProcess::new();
 static VFS_INIT: Once = Once::new();
 
-static OPEN_IN_FLIGHT: OnceLock<Mutex<HashMap<String, Arc<OpenFlight>>>> = OnceLock::new();
+static OPEN_IN_FLIGHT: PerProcess<Mutex<HashMap<String, Arc<OpenFlight>>>> = PerProcess::new();
 
 struct OpenFlight {
     done: Mutex<bool>,
@@ -8176,7 +8377,7 @@ fn sqlite_text_for(vfs: *mut ffi::sqlite3_vfs) -> SqliteText {
 
 /// How often this process lost commits of a database, by prefix. Outlives the open database.
 fn losses_by_prefix() -> &'static Mutex<HashMap<String, u64>> {
-    static LOSSES: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    static LOSSES: PerProcess<Mutex<HashMap<String, u64>>> = PerProcess::new();
     LOSSES.get_or_init(Mutex::default)
 }
 
@@ -8339,6 +8540,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
             g.dirty_pages.clear();
             g.pending_truncate_pages = None;
         }
+        g.failed_sync_in_txn = false; // `locking_mode=EXCLUSIVE` never unlocks to say so
         return Ok(());
     }
     if g.dirty_pages.is_empty() && g.pending_truncate_pages.is_none() {
@@ -8728,6 +8930,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         {
             g.dirty_pages.clear();
             g.pending_truncate_pages = None;
+            g.failed_sync_in_txn = true;
             return Err(VfsError::Backpressure);
         }
         let projected_staged = g.staged_pages.len().saturating_add(g.dirty_pages.len());
@@ -9178,7 +9381,7 @@ fn put_commit_ltx_resolving_ambiguity(
 /// so publishing new pages can NEVER tear an active reader's B-tree scan.
 fn wait_for_commit_publish_slot(
     inner: &Arc<Mutex<DbInner>>,
-) -> parking_lot::MutexGuard<'_, DbInner> {
+) -> MutexGuard<'_, DbInner> {
     let mut g = inner.lock();
     g.publishing_commit = true;
     g.sync_fast_read();
@@ -10820,22 +11023,14 @@ fn standby_idle_timeout() -> Option<Duration> {
 /// Databases whose background upload is queued or running.
 static BG_FLUSHES: AtomicUsize = AtomicUsize::new(0);
 
-struct GlobalFlushQueue {
-    queue: Mutex<VecDeque<Weak<Mutex<DbInner>>>>,
-    cvar: Condvar,
-}
-
-fn global_flush_queue() -> &'static GlobalFlushQueue {
-    static Q: OnceLock<GlobalFlushQueue> = OnceLock::new();
-    Q.get_or_init(|| GlobalFlushQueue {
-        queue: Mutex::new(VecDeque::new()),
-        cvar: Condvar::new(),
-    })
+fn global_flush_queue() -> &'static JobQueue<Weak<Mutex<DbInner>>> {
+    static Q: PerProcess<JobQueue<Weak<Mutex<DbInner>>>> = PerProcess::new();
+    Q.get_or_init(JobQueue::new)
 }
 
 fn ensure_global_flush_workers_started() {
-    static INIT: Once = Once::new();
-    INIT.call_once(|| {
+    static INIT: PerProcess<Once> = PerProcess::new();
+    INIT.get_or_init(Once::new).call_once(|| {
         let _ = global_flush_queue();
         for idx in 0..GLOBAL_FLUSH_WORKERS {
             let _ = std::thread::Builder::new()
@@ -10843,15 +11038,7 @@ fn ensure_global_flush_workers_started() {
                 .spawn(move || {
                     let q = global_flush_queue();
                     loop {
-                        let weak = {
-                            let mut guard = q.queue.lock();
-                            loop {
-                                if let Some(w) = guard.pop_front() {
-                                    break w;
-                                }
-                                q.cvar.wait(&mut guard);
-                            }
-                        };
+                        let weak = q.pop();
                         let Some(arc) = weak.upgrade() else {
                             BG_FLUSHES.fetch_sub(1, Ordering::SeqCst);
                             continue;
@@ -10922,9 +11109,7 @@ fn enqueue_global_flush(inner: &Arc<Mutex<DbInner>>, queued: &AtomicBool, most: 
         return false;
     }
     ensure_global_flush_workers_started();
-    let q = global_flush_queue();
-    q.queue.lock().push_back(Arc::downgrade(inner));
-    q.cvar.notify_one();
+    global_flush_queue().push(Arc::downgrade(inner));
     true
 }
 
@@ -10934,22 +11119,14 @@ enum GlobalBgTask {
     StandbyPeerProbe(Arc<Mutex<DbInner>>, Arc<AtomicBool>),
 }
 
-struct GlobalBgQueue {
-    queue: Mutex<VecDeque<GlobalBgTask>>,
-    cvar: Condvar,
-}
-
-fn global_bg_queue() -> &'static GlobalBgQueue {
-    static Q: OnceLock<GlobalBgQueue> = OnceLock::new();
-    Q.get_or_init(|| GlobalBgQueue {
-        queue: Mutex::new(VecDeque::new()),
-        cvar: Condvar::new(),
-    })
+fn global_bg_queue() -> &'static JobQueue<GlobalBgTask> {
+    static Q: PerProcess<JobQueue<GlobalBgTask>> = PerProcess::new();
+    Q.get_or_init(JobQueue::new)
 }
 
 fn ensure_global_bg_workers_started() {
-    static INIT: Once = Once::new();
-    INIT.call_once(|| {
+    static INIT: PerProcess<Once> = PerProcess::new();
+    INIT.get_or_init(Once::new).call_once(|| {
         let _ = global_bg_queue();
         for idx in 0..GLOBAL_BG_WORKERS {
             let _ = std::thread::Builder::new()
@@ -10957,15 +11134,7 @@ fn ensure_global_bg_workers_started() {
                 .spawn(move || {
                     let q = global_bg_queue();
                     loop {
-                        let task = {
-                            let mut guard = q.queue.lock();
-                            loop {
-                                if let Some(t) = guard.pop_front() {
-                                    break t;
-                                }
-                                q.cvar.wait(&mut guard);
-                            }
-                        };
+                        let task = q.pop();
                         match task {
                             GlobalBgTask::Refresh(arc, flag) => {
                                 run_background_catch_up(arc, flag);
@@ -11016,14 +11185,12 @@ fn ensure_global_bg_workers_started() {
 
 fn enqueue_global_bg_task(task: GlobalBgTask) {
     ensure_global_bg_workers_started();
-    let q = global_bg_queue();
-    q.queue.lock().push_back(task);
-    q.cvar.notify_one();
+    global_bg_queue().push(task);
 }
 
 fn ensure_global_scheduler_started() {
-    static INIT: Once = Once::new();
-    INIT.call_once(|| {
+    static INIT: PerProcess<Once> = PerProcess::new();
+    INIT.get_or_init(Once::new).call_once(|| {
         let _ = std::thread::Builder::new()
             .name("litebucket-sched".into())
             .spawn(move || loop {
@@ -11826,7 +11993,7 @@ const COLD_OWNER_CACHE_TTL: Duration = Duration::from_secs(3);
 type ColdOwnerCacheMap = HashMap<String, (Instant, Option<String>)>;
 
 fn cold_owner_cache() -> &'static Mutex<ColdOwnerCacheMap> {
-    static CACHE: OnceLock<Mutex<ColdOwnerCacheMap>> = OnceLock::new();
+    static CACHE: PerProcess<Mutex<ColdOwnerCacheMap>> = PerProcess::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -12129,6 +12296,7 @@ impl DbInner {
             lease_handoffs: 0,
             batched_fences: 0,
             failed_sync_in_txn: false,
+            lost_pages: HashSet::new(),
             writer_owner: None,
             writer_lock_level: ffi::SQLITE_LOCK_NONE,
             writer_base_commits: None,
@@ -13075,6 +13243,9 @@ impl S3SqliteDb {
 
 impl Drop for S3SqliteDb {
     fn drop(&mut self) {
+        if !self.state.made_in.is_this_process() {
+            return;
+        }
         let _ = drain_all_staged_unlocked(&self.state.inner, false);
         release_write_lease_unlocked(&self.state.inner);
         registry().write().remove(&self.reg_key);
@@ -13095,6 +13266,9 @@ struct S3MainFile {
     last_seen_reset_gen: u64,
     recorded_data_read: bool,
     sqlite_text: SqliteText,
+    /// SQLite synced again after a failed commit: to roll back, or because COMMIT was run again.
+    /// Only a commit goes on to `SQLITE_FCNTL_COMMIT_PHASETWO`, which refuses it.
+    synced_after_failure: bool,
 }
 
 impl S3MainFile {
@@ -13181,6 +13355,11 @@ unsafe extern "C" fn main_close(file: *mut ffi::sqlite3_file) -> c_int {
         if !f.state.is_null() {
             let state = unsafe { Box::from_raw(f.state) };
             f.state = ptr::null_mut();
+            if !state.made_in.is_this_process() {
+                // Leak it. The parent still owns the staged commits, the lease and the files.
+                std::mem::forget(state);
+                return ffi::SQLITE_OK;
+            }
             // Release writer lock & unconditionally drain any buffered/in-flight Batched writes on close!
             {
                 let mut g = state.inner.lock();
@@ -13194,6 +13373,7 @@ unsafe extern "C" fn main_close(file: *mut ffi::sqlite3_file) -> c_int {
                     g.writer_base_commits = None;
                     g.writer_base_reset_gen = None;
                     g.failed_sync_in_txn = false;
+                    g.lost_pages.clear();
                     if !g.mutant_hooks.skip_dirty_clear_on_fence {
                         g.dirty_pages.clear();
                         g.pending_truncate_pages = None;
@@ -13249,8 +13429,9 @@ unsafe extern "C" fn main_read(
         // Zero-mutex concurrent warm L1 read fast path (shared `RwLock::read` into SharedRamCache):
         // Multiple pooled reader threads execute in parallel across cores without acquiring `Mutex<DbInner>`!
         if f.lock_level == ffi::SQLITE_LOCK_SHARED && (f.recorded_data_read || is_header_version_probe) {
-            let fr = state.fast_read.read();
-            if fr.enabled
+            let fr = state.lock_fast_read();
+            if let Some(fr) = fr
+                && fr.enabled
                 && (!is_header_version_probe || f.last_seen_reset_gen == fr.pager_reset_gen)
                 && let Some((db_id, ref pool)) = fr.shared_cache
             {
@@ -13275,6 +13456,9 @@ unsafe extern "C" fn main_read(
             }
         }
 
+        if state.is_inherited() {
+            return ffi::SQLITE_IOERR_READ;
+        }
         let mut g = state.inner.lock();
         g.last_activity_at = Instant::now();
         let is_writer = g.writer_owner == Some(file_id);
@@ -13500,6 +13684,9 @@ unsafe extern "C" fn main_write(
             return ffi::SQLITE_IOERR_WRITE;
         }
         let state = unsafe { &*f.state };
+        if state.is_inherited() {
+            return ffi::SQLITE_IOERR_WRITE;
+        }
         let src = unsafe { std::slice::from_raw_parts(buf as *const u8, i_amt as usize) };
         let mut g = state.inner.lock();
         if g.pin_txid.is_some() {
@@ -13510,6 +13697,12 @@ unsafe extern "C" fn main_write(
         }
         if g.failed_sync_in_txn && !g.mutant_hooks.disable_rollback_sync_suppression {
             // Ignore rollback page restorations after a failed xSync so local state stays pristine.
+            let pgno = (i_ofst as u64 / g.page_size.max(1) as u64) as u32 + 1;
+            if g.has_page(pgno, src) {
+                g.lost_pages.remove(&pgno);
+            } else {
+                g.lost_pages.insert(pgno);
+            }
             return ffi::SQLITE_OK;
         }
 
@@ -13564,6 +13757,9 @@ unsafe extern "C" fn main_truncate(
             return ffi::SQLITE_IOERR_TRUNCATE;
         }
         let state = unsafe { &*f.state };
+        if state.is_inherited() {
+            return ffi::SQLITE_IOERR_TRUNCATE;
+        }
         let should_sync = {
             let mut g = state.inner.lock();
             if g.pin_txid.is_some() {
@@ -13604,12 +13800,26 @@ unsafe extern "C" fn main_sync(file: *mut ffi::sqlite3_file, _flags: c_int) -> c
         return ffi::SQLITE_IOERR_FSYNC;
     }
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let f = unsafe { &*(file as *const S3MainFile) };
+        let f = unsafe { &mut *(file as *mut S3MainFile) };
         if f.state.is_null() {
             return ffi::SQLITE_IOERR_FSYNC;
         }
         let state = unsafe { &*f.state };
-        match sync_commit_unlocked(&state.inner) {
+        if state.is_inherited() {
+            return ffi::SQLITE_IOERR_FSYNC;
+        }
+        let pages = {
+            let g = state.inner.lock();
+            f.synced_after_failure = g.failed_sync_in_txn;
+            g.dirty_pages.dirty_pgnos()
+        };
+        let res = sync_commit_unlocked(&state.inner);
+        if res.is_err() {
+            let mut g = state.inner.lock();
+            let old_size = g.effective_pages_for(false); // page 1 has the size, so new pages need no entry
+            g.lost_pages = pages.into_iter().filter(|p| *p <= old_size).collect();
+        }
+        match res {
             Ok(()) => ffi::SQLITE_OK,
             Err(VfsError::Fenced | VfsError::Backpressure) => ffi::SQLITE_BUSY,
             Err(_) => ffi::SQLITE_IOERR_FSYNC,
@@ -13633,14 +13843,20 @@ unsafe extern "C" fn main_file_size(
         }
         let state = unsafe { &*f.state };
         if f.lock_level == ffi::SQLITE_LOCK_SHARED {
-            let fr = state.fast_read.read();
-            if fr.enabled && fr.shared_cache.is_some() {
+            let fr = state.lock_fast_read();
+            if let Some(fr) = fr
+                && fr.enabled
+                && fr.shared_cache.is_some()
+            {
                 let bytes = (fr.commit_pages as i64).saturating_mul(fr.page_size as i64);
                 unsafe {
                     *p_size = bytes;
                 }
                 return ffi::SQLITE_OK;
             }
+        }
+        if state.is_inherited() {
+            return ffi::SQLITE_IOERR_FSTAT;
         }
         let g = state.inner.lock();
         let is_writer = g.writer_owner == Some(file_id);
@@ -13665,6 +13881,9 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
         }
         let prev = f.lock_level;
         let state = unsafe { &*f.state };
+        if state.is_inherited() {
+            return ffi::SQLITE_MISUSE;
+        }
 
         if e_lock >= ffi::SQLITE_LOCK_RESERVED {
             if prev == ffi::SQLITE_LOCK_NONE {
@@ -13821,7 +14040,11 @@ unsafe extern "C" fn main_unlock(file: *mut ffi::sqlite3_file, e_lock: c_int) ->
             f.recorded_data_read = false;
         }
         if e_lock <= ffi::SQLITE_LOCK_SHARED && !f.state.is_null() {
+            f.synced_after_failure = false;
             let state = unsafe { &*f.state };
+            if !state.made_in.is_this_process() {
+                return ffi::SQLITE_OK;
+            }
             let trigger_bg = {
                 let mut g = state.inner.lock();
                 if g.writer_owner == Some(file_id) {
@@ -13830,6 +14053,7 @@ unsafe extern "C" fn main_unlock(file: *mut ffi::sqlite3_file, e_lock: c_int) ->
                     g.writer_base_commits = None;
                     g.writer_base_reset_gen = None;
                     g.failed_sync_in_txn = false;
+                    g.lost_pages.clear();
                     // Any dirty pages still lingering when the ACTIVE WRITER unlocks belonged to a
                     // rolled-back transaction. NEVER clear dirty_pages when a concurrent pooled reader
                     // unlocks SHARED -> NONE while a writer holds RESERVED/EXCLUSIVE!
@@ -13869,6 +14093,9 @@ unsafe extern "C" fn main_check_reserved_lock(
             return ffi::SQLITE_IOERR_CHECKRESERVEDLOCK;
         }
         let state = unsafe { &*f.state };
+        if state.is_inherited() {
+            return ffi::SQLITE_IOERR_CHECKRESERVEDLOCK;
+        }
         let held = state.inner.lock().writer_owner.is_some();
         unsafe { *p_res_out = i32::from(held) };
         ffi::SQLITE_OK
@@ -13885,6 +14112,28 @@ unsafe extern "C" fn main_file_control(
         return ffi::SQLITE_NOTFOUND;
     }
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let f = unsafe { &mut *(file as *mut S3MainFile) };
+        // Before anything that takes a lock: in a forked child, a thread of the parent may hold it.
+        if matches!(op, ffi::SQLITE_FCNTL_SYNC | ffi::SQLITE_FCNTL_COMMIT_PHASETWO | ffi::SQLITE_FCNTL_PRAGMA)
+            && !f.state.is_null()
+            && unsafe { &*f.state }.is_inherited()
+        {
+            return ffi::SQLITE_MISUSE;
+        }
+        if op == ffi::SQLITE_FCNTL_SYNC && !p_arg.is_null() && !f.state.is_null() {
+            // With a super-journal it is a commit, and SQLite ignores what phase two says.
+            let failed = unsafe { &*f.state }.inner.lock().failed_sync_in_txn;
+            return if failed { ffi::SQLITE_IOERR_FSYNC } else { ffi::SQLITE_OK };
+        }
+        if op == ffi::SQLITE_FCNTL_COMMIT_PHASETWO && std::mem::take(&mut f.synced_after_failure) {
+            let mut g = unsafe { &*f.state }.inner.lock();
+            if !g.lost_pages.is_empty() && !g.mutant_hooks.accept_repeated_commit {
+                // After SQLITE_BUSY the transaction would stay open, and the next COMMIT would say OK.
+                return ffi::SQLITE_IOERR_FSYNC;
+            }
+            // `ROLLBACK TO` the first savepoint, and then its RELEASE. SQLite's page 1 has a new counter.
+            g.pager_reset_gen = g.pager_reset_gen.wrapping_add(1);
+        }
         if op == ffi::SQLITE_FCNTL_SIZE_HINT || op == ffi::SQLITE_FCNTL_SYNC {
             return ffi::SQLITE_OK;
         }
@@ -15058,6 +15307,7 @@ fn open_dynamic_uri_state(
         lease_handoffs: 0,
         batched_fences: 0,
         failed_sync_in_txn: false,
+        lost_pages: HashSet::new(),
         writer_owner: None,
         writer_lock_level: ffi::SQLITE_LOCK_NONE,
         writer_base_commits: None,
@@ -15255,6 +15505,7 @@ unsafe extern "C" fn vfs_open(
                 f.last_seen_reset_gen = init_gen;
                 f.recorded_data_read = false;
                 f.sqlite_text = sqlite_text_for(vfs);
+                f.synced_after_failure = false;
                 return ffi::SQLITE_OK;
             }
             // Dynamic URI open (used by sqlx / Laravel Rust / Rails / Python / Ruby / sqlite3 CLI!)
@@ -15293,6 +15544,7 @@ unsafe extern "C" fn vfs_open(
                     f.last_seen_reset_gen = init_gen;
                     f.recorded_data_read = false;
                     f.sqlite_text = sqlite_text_for(vfs);
+                    f.synced_after_failure = false;
                     return ffi::SQLITE_OK;
                 }
                 Err(e) => {
@@ -15651,14 +15903,15 @@ mod tests {
 
         // Second push without --force MUST fail; with --force MUST succeed!
         assert!(push_sqlite_file_with_store(store.clone(), "mig8k", &wal_path, false).is_err());
-        assert!(push_sqlite_file_with_store(store.clone(), "mig8k", &wal_path, true).is_ok());
+        let forced = push_sqlite_file_with_store(store.clone(), "mig8k", &wal_path, true).unwrap();
+        assert_eq!(forced.txid, 2);
 
         // Corrupt / non-SQLite file MUST be rejected
         let bad = dir.join("corrupt.sqlite3");
         std::fs::write(&bad, b"not a sqlite database at all").unwrap();
         assert!(push_sqlite_file_with_store(store.clone(), "bad", &bad, false).is_err());
 
-        // Open pushed 8K DB in S3SqliteDb, write txid=2, then pull head AND pull --txid 1!
+        // Open pushed 8K DB in S3SqliteDb, write txid=3, then pull head AND pull --txid 2!
         let db = S3SqliteDb::open_with_store(store.clone(), S3VfsOptions::new("mig8k")).unwrap();
         db.conn().execute("INSERT INTO items (name) VALUES ('three')", []).unwrap();
         drop(db);
@@ -15671,12 +15924,13 @@ mod tests {
         let n_head: i64 = c_head.query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0)).unwrap();
         assert_eq!(n_head, 3);
 
-        let out_tx1 = dir.join("tx1.sqlite3");
-        let r_tx1 = pull_sqlite_file_with_store(store.clone(), "mig8k", &out_tx1, Some(1)).unwrap();
-        assert_eq!(r_tx1.integrity_check, "ok");
-        let c_tx1 = Connection::open(&out_tx1).unwrap();
-        let n_tx1: i64 = c_tx1.query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0)).unwrap();
-        assert_eq!(n_tx1, 2);
+        let out_tx2 = dir.join("tx2.sqlite3");
+        let r_tx2 =
+            pull_sqlite_file_with_store(store.clone(), "mig8k", &out_tx2, Some(forced.txid)).unwrap();
+        assert_eq!(r_tx2.integrity_check, "ok");
+        let c_tx2 = Connection::open(&out_tx2).unwrap();
+        let n_tx2: i64 = c_tx2.query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0)).unwrap();
+        assert_eq!(n_tx2, 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -22342,5 +22596,48 @@ mod tests {
         c.flush().unwrap();
         c.release_write_lease();
         writes_and_loses_nothing(&bucket, &b, "a1 a2 c b");
+    }
+
+    /// A forked child gets the parent's lock as it was, and nobody there gives it back. SQLite has such
+    /// locks too. And a child keeps the file locks of other tests for a moment, even if it only starts a
+    /// program. So nothing may run beside this test: CI runs it by its name.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "forks, so it must run alone"]
+    fn an_inherited_connection_never_waits_for_a_lock_of_the_parent() {
+        let mem = Arc::new(MemStore::default());
+        let open = || {
+            let mut opts = S3VfsOptions::new("inherited");
+            opts.sync_mode = SyncMode::Strict;
+            S3SqliteDb::open_with_store(Arc::clone(&mem) as Arc<dyn BlockingObjectStore>, opts).unwrap()
+        };
+        let db = open();
+        db.conn().execute_batch("CREATE TABLE t (who TEXT); BEGIN; INSERT INTO t VALUES ('db')").unwrap();
+        open().conn().execute_batch("INSERT INTO t VALUES ('rival')").unwrap();
+        // The transaction stays open, and COMMIT goes straight to the sync when it is run again.
+        db.conn().execute_batch("COMMIT").unwrap_err();
+        assert!(!db.conn().is_autocommit());
+
+        let held = db.state.inner.lock();
+        // SAFETY: the child only uses `db`, and exits without unwinding or running exit handlers.
+        let status = unsafe {
+            let pid = libc::fork();
+            if pid == 0 {
+                libc::alarm(10); // ends the child if it hangs
+                let refused = ["COMMIT", "PRAGMA litebucket_flush"].map(|sql| db.conn().execute_batch(sql).is_err());
+                let file = main_file(db.conn()).unwrap().0 as *mut S3MainFile;
+                (*file).synced_after_failure = true;
+                let mut arg = 0u8;
+                let controls = [ffi::SQLITE_FCNTL_SYNC, ffi::SQLITE_FCNTL_COMMIT_PHASETWO]
+                    .map(|op| main_file_control(file.cast(), op, (&raw mut arg).cast()) != ffi::SQLITE_OK);
+                libc::_exit(if refused == [true; 2] && controls == [true; 2] { 0 } else { 1 });
+            }
+            let mut status = 0;
+            assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+            status
+        };
+        drop(held);
+        assert!(!libc::WIFSIGNALED(status), "the child waited for the parent's lock");
+        assert_eq!(libc::WEXITSTATUS(status), 0, "the child was not refused");
     }
 }

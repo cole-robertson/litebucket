@@ -22,19 +22,38 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      - name: No new global with a lock that a forked child could inherit held
+        # Use `PerProcess` from litebucket-cas instead. The allowed ones are only written while the
+        # library loads or the program starts, or belong to a test.
+        run: |
+          git ls-files crates/litebucket-{vfs,cas,ext}/src | xargs perl -0777 -ne '
+            while (/\bstatic\s+(\w+):\s*(?:\w+::)*(?:(?:Once|Lazy)Lock<\s*)?(?:\w+::)*(?:Mutex<|RwLock<|Once\b)/g) {
+              next if $1 =~ /^(ATEXIT_INIT|COMMIT_PUSH_HOOK|DEFAULT_INIT|DEFAULT_VFS_DEFAULTS|ENV_TEST_LOCK|HOST|REGISTERING|ROUTER_INIT|VFS_INIT)$/;
+              print "$ARGV: $1\n"; $bad = 1;
+            }
+            END { exit $bad }'
       - name: Clippy (-D warnings)
         run: cargo clippy -p litebucket-cas -p litebucket-vfs -p litebucket-ext -p litebucket-node -p litebucket --all-targets -- -D warnings
       - name: Unit & write-forwarding tests
         run: cargo test -p litebucket-cas -p litebucket-vfs --lib -p litebucket-handoff -p litebucket
+      - name: Run the unit test that forks, alone
+        run: |
+          cargo test -p litebucket-vfs --lib -- --ignored --exact \
+            vfs::tests::an_inherited_connection_never_waits_for_a_lock_of_the_parent | tee /dev/stderr | grep -q "1 passed"
       - name: Integration, torture, roadmap, local-ops, shutdown drain & OS chaos tests
         # One test per line, sorted: two pull requests that each add a test then rarely conflict.
         run: >-
           cargo test -p litebucket-vfs
+          --test branch_during_compaction
+          --test branch_markers
           --test catch_up_unflushed
           --test clone_ttl
           --test default_vfs_local_ops
           --test edge_case_torture
+          --test failed_commit
           --test failed_reload
+          --test fork
+          --test gc_spares_new_database
           --test killed_mid_commit
           --test late_flush
           --test lease_keeps_commits
@@ -45,8 +64,10 @@ jobs:
           --test multiprocess_os_chaos
           --test open_race
           --test paused_writer
+          --test refused_shred
           --test replicator_late_put
           --test roadmap_features
+          --test shortened_database
           --test shutdown_drain
           --test stray_upload
           --test takeover
@@ -54,7 +75,7 @@ jobs:
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
   test-dst-mutants:
-    name: 10-World DST (500 seeds) & 26 Mutants
+    name: 11-World DST (550 seeds) & 28 Mutants
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -62,11 +83,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build litebucket-sim (release)
         run: cargo build --release -p litebucket-sim
-      - name: Run 10-world deterministic simulation (500 seeds)
+      - name: Run 11-world deterministic simulation (550 seeds)
         run: ./target/release/litebucket-sim run --world all
       - name: Replay the seeds that once found a bug
         run: ./target/release/litebucket-sim regressions
-      - name: Verify 26/26 fault-injection mutants killed
+      - name: Verify 28/28 fault-injection mutants killed
         run: ./target/release/litebucket-sim mutate --seeds 10
 
   test-node-sqlite:

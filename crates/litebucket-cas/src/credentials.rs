@@ -20,6 +20,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::client::S3Error;
+use crate::fork::PerProcess;
 
 /// Sentinel `access_key` stored in [`crate::S3Config`] when credentials are resolved dynamically
 /// from AWS IAM (ECS / EKS IRSA / EC2 IMDSv2) instead of static env vars.
@@ -318,8 +319,10 @@ where
 }
 
 fn shared_imds_blocking_client() -> Result<&'static reqwest::blocking::Client, S3Error> {
-    static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
-    if let Some(c) = CLIENT.get() {
+    // The client runs on a thread of its own, which a forked child does not have.
+    static CLIENT: PerProcess<std::sync::OnceLock<reqwest::blocking::Client>> = PerProcess::new();
+    let client = CLIENT.get_or_init(Default::default);
+    if let Some(c) = client.get() {
         return Ok(c);
     }
     let build = || {
@@ -336,7 +339,7 @@ fn shared_imds_blocking_client() -> Result<&'static reqwest::blocking::Client, S
     } else {
         build()?
     };
-    Ok(CLIENT.get_or_init(|| built))
+    Ok(client.get_or_init(|| built))
 }
 
 enum ProviderMode {

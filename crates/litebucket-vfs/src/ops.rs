@@ -276,7 +276,7 @@ pub(crate) fn canonical_prefix_slash(prefix: &str, allow_empty: bool) -> Result<
 /// CAS-advance `{ps}write_lock.json` epoch with an expired fence sentinel (`"__ops_fence__"`)
 /// instead of deleting `write_lock.json` out-of-band so stale lease holders observe the epoch
 /// change immediately while allowing new legitimate writers to claim at `epoch + 2`.
-fn fence_write_lock_epoch(store: &Arc<dyn BlockingObjectStore>, ps: &str) {
+pub(crate) fn fence_write_lock_epoch(store: &Arc<dyn BlockingObjectStore>, ps: &str) {
     let lock_key = format!("{ps}write_lock.json");
     for _ in 0..4 {
         match store.get_object(&lock_key) {
@@ -603,14 +603,13 @@ pub fn clone_sqlite_prefix_with_store_keys(
                 }
                 ensure_no_active_child_branch_pins(&store, &dst_ps, to_prefix)?;
                 release_branch_pins(&store, &dst_ps)?;
+                // What is replaced may be an unredacted copy, so leaving some of it is an error.
                 for sub in ["ltx/", "snapshots/"] {
-                    if let Ok(objs) = store.list_prefix(&format!("{dst_ps}{sub}")) {
-                        for o in objs {
-                            let _ = store.delete_object(&o.key);
-                        }
+                    for o in store.list_prefix(&format!("{dst_ps}{sub}"))? {
+                        store.delete_object(&o.key)?;
                     }
                 }
-                let _ = store.delete_object(&format!("{dst_ps}manifest.json"));
+                store.delete_object(&format!("{dst_ps}manifest.json"))?;
                 fence_write_lock_epoch(&store, &dst_ps);
             }
 
@@ -677,6 +676,10 @@ pub fn clone_sqlite_prefix_with_store_keys(
         }
     }
 
+    if force {
+        // Branches of the destination would keep what is to be erased.
+        ensure_no_active_child_branch_pins(&store, &dst_ps, to_prefix)?;
+    }
     let tmp_path = std::env::temp_dir().join(format!("litebucket-clone-{}.sqlite3", uuid::Uuid::new_v4()));
     struct CloneTmpGuard(std::path::PathBuf);
     impl Drop for CloneTmpGuard {
@@ -725,6 +728,17 @@ pub fn clone_sqlite_prefix_with_store_keys(
         force,
         dst_encryption_key,
     )?;
+    // Cleanup keeps what it is not sure about. Here that may be the unredacted copy.
+    if force {
+        for sub in ["ltx/", "snapshots/"] {
+            let objs = store.list_prefix(&format!("{dst_ps}{sub}"))?;
+            if objs.iter().any(|o| parse_txid_from_key_pub(&o.key).is_some_and(|t| t < push.txid)) {
+                return Err(VfsError::S3(S3Error::Config(format!(
+                    "'{to_prefix}' now has the clone, but parts of the database it replaced are still in the bucket. Run the clone again"
+                ))));
+            }
+        }
+    }
 
     let source_ts = list_ltx_history_with_store(store, from_prefix)
         .ok()
@@ -1478,6 +1492,7 @@ fn ensure_no_active_child_branch_pins(
     let snaps_prefix = format!("{ps}snapshots/");
     let mut active_count = 0usize;
     let mut names = Vec::new();
+    let mut retired_keys = Vec::new();
     for p in &pins {
         let mut retired = false;
         let mut child_name: Option<String> = None;
@@ -1519,7 +1534,7 @@ fn ensure_no_active_child_branch_pins(
             }
         }
         if retired {
-            let _ = store.delete_object(&p.key);
+            retired_keys.push(&p.key);
             continue;
         }
         active_count += 1;
@@ -1538,6 +1553,11 @@ fn ensure_no_active_child_branch_pins(
         return Err(VfsError::S3(S3Error::Config(format!(
             "cannot shred or overwrite prefix '{display_prefix}': {detail} still pin its snapshot chunks (shred or compact child branches first)"
         ))));
+    }
+    // Not before it is clear that the caller goes ahead: until then `merge`, or a branch that is just
+    // being created, still needs them.
+    for key in retired_keys {
+        let _ = store.delete_object(key);
     }
     Ok(())
 }
@@ -1684,6 +1704,40 @@ pub fn branch_sqlite_prefix_with_store_ttl(
     same_key: bool,
     ttl_secs: Option<u64>,
 ) -> Result<CloneReport, VfsError> {
+    for _ in 0..8 {
+        if let Some(report) = try_branch(
+            &store,
+            from_prefix,
+            to_prefix,
+            pin_txid,
+            force,
+            src_encryption_key.clone(),
+            dst_encryption_key.clone(),
+            same_key,
+            ttl_secs,
+        )? {
+            return Ok(report);
+        }
+    }
+    Err(VfsError::S3(S3Error::Config(format!(
+        "'{from_prefix}' was compacted each time while it was being branched, try again"
+    ))))
+}
+
+/// `None`: the source's manifest changed before our pins were there. Its cleanup may not have seen
+/// them, and may have deleted chunks that they name.
+#[allow(clippy::too_many_arguments)]
+fn try_branch(
+    store: &Arc<dyn BlockingObjectStore>,
+    from_prefix: &str,
+    to_prefix: &str,
+    pin_txid: Option<u64>,
+    force: bool,
+    src_encryption_key: Option<EncryptionKey>,
+    dst_encryption_key: Option<EncryptionKey>,
+    same_key: bool,
+    ttl_secs: Option<u64>,
+) -> Result<Option<CloneReport>, VfsError> {
     let src_ps = canonical_prefix_slash(from_prefix, false)?;
     let dst_ps = canonical_prefix_slash(to_prefix, false)?;
     if src_ps == dst_ps {
@@ -1771,8 +1825,8 @@ pub fn branch_sqlite_prefix_with_store_ttl(
                         "destination prefix '{to_prefix}' already exists (pass --force to overwrite)"
                     ))));
                 }
-                ensure_no_active_child_branch_pins(&store, &dst_ps, to_prefix)?;
-                release_branch_pins(&store, &dst_ps)?;
+                ensure_no_active_child_branch_pins(store, &dst_ps, to_prefix)?;
+                release_branch_pins(store, &dst_ps)?;
                 for sub in ["ltx/", "snapshots/"] {
                     if let Ok(objs) = store.list_prefix(&format!("{dst_ps}{sub}")) {
                         for o in objs {
@@ -1781,7 +1835,7 @@ pub fn branch_sqlite_prefix_with_store_ttl(
                     }
                 }
                 let _ = store.delete_object(&format!("{dst_ps}manifest.json"));
-                fence_write_lock_epoch(&store, &dst_ps);
+                fence_write_lock_epoch(store, &dst_ps);
             }
 
             // 1. Fail-closed ordering: write branch pin markers under each owning ancestor prefix
@@ -1835,6 +1889,18 @@ pub fn branch_sqlite_prefix_with_store_ttl(
                     }
                     return Err(VfsError::S3(e));
                 }
+            }
+            // From here on every cleanup sees our pins. One that didn't had replaced the manifest first.
+            let now = store.get_object(&format!("{src_ps}manifest.json"));
+            if !now.as_ref().is_ok_and(|m| m.etag == m_obj.etag) {
+                for k in &written_pin_keys {
+                    for _ in 0..16 {
+                        if matches!(store.delete_object(k), Ok(()) | Err(S3Error::NotFound(_))) {
+                            break;
+                        }
+                    }
+                }
+                return now.map(|_| None).map_err(VfsError::S3);
             }
 
             // 2. Copy only uncompacted tail LTX frames (0 snapshot chunk copies!).
@@ -1904,7 +1970,7 @@ pub fn branch_sqlite_prefix_with_store_ttl(
                 return Err(VfsError::S3(e));
             }
 
-            return Ok(CloneReport {
+            return Ok(Some(CloneReport {
                 source_prefix: from_prefix.to_string(),
                 dest_prefix: to_prefix.to_string(),
                 source_txid: head_txid,
@@ -1916,12 +1982,12 @@ pub fn branch_sqlite_prefix_with_store_ttl(
                 bytes_uploaded: uploaded,
                 dest_txid: head_txid,
                 integrity_check: "ok".into(),
-            });
+            }));
         }
     }
 
     let rep = clone_sqlite_prefix_with_store_keys(
-        Arc::clone(&store),
+        Arc::clone(store),
         from_prefix,
         to_prefix,
         pin_txid,
@@ -1948,7 +2014,7 @@ pub fn branch_sqlite_prefix_with_store_ttl(
             store.put_object(&dst_manifest_key, body)?;
         }
     }
-    Ok(rep)
+    Ok(Some(rep))
 }
 
 /// Permanently delete every object under `{prefix}/` (snapshots, LTX history, manifest, write lease)
@@ -2088,7 +2154,16 @@ pub fn gc_expired_branches_with_store(
                 }
             }
             Err(S3Error::NotFound(_)) => {
-                // Orphaned pin for an already-deleted branch — safe to remove pin!
+                // The branch is gone, only its pin is left. Objects under its name belong to a small
+                // database that was put there since: it has no manifest before its first compaction.
+                if !dry_run {
+                    match store.delete_object(&pin_key) {
+                        Ok(()) => deleted_objects += 1,
+                        Err(S3Error::NotFound(_)) => {}
+                        Err(e) => return Err(VfsError::S3(e)),
+                    }
+                }
+                continue;
             }
             Err(e) => return Err(VfsError::S3(e)),
         }

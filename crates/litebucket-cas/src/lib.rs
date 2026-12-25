@@ -1,5 +1,6 @@
 pub mod client;
 pub mod credentials;
+pub mod fork;
 pub mod lease;
 pub mod sigv4;
 pub mod store;

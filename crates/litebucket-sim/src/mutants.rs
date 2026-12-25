@@ -436,6 +436,37 @@ pub fn run_mutation_suite(seed_start: u64, seed_count: usize) -> Vec<MutantResul
         },
     ));
 
+    // 27. A COMMIT that lost its txid to a rival is run again and says OK -> the caller believes in
+    //     a transaction that is nowhere!
+    results.push(eval_mutant(
+        "accept_repeated_commit_after_fence",
+        "vfs",
+        seed_start,
+        seed_count,
+        |seed| {
+            let m = VfsMutantHooks {
+                accept_repeated_commit: true,
+                ..Default::default()
+            };
+            run_vfs_world(seed, 70, base_faults, m, false)
+        },
+    ));
+
+    // 28. The same after `max_unflushed_pages` refused the commit.
+    results.push(eval_mutant(
+        "accept_repeated_commit_into_full_buffer",
+        "batched",
+        seed_start,
+        seed_count,
+        |seed| {
+            let m = VfsMutantHooks {
+                accept_repeated_commit: true,
+                ..Default::default()
+            };
+            run_batched_world(seed, 5, base_faults, m, false)
+        },
+    ));
+
     results
 }
 
