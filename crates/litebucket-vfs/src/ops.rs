@@ -25,6 +25,7 @@ use crate::ltx::{
     LTX_FLAG_INCREMENTAL, LTX_HEADER_SIZE, LtxHeader, encode_chunk_commit_ltx, encode_ltx_with_key,
 };
 use crate::page_index::DEFAULT_SNAPSHOT_CHUNK_PAGES;
+use crate::vfs::page_diff::{Changed, Pages, differing_pages, preload};
 use crate::vfs::{
     BranchPinRecord, MAX_VIRTUAL_BRANCH_ANCESTORS, S3SqliteDb, S3VfsOptions, SnapshotManifest,
     VfsError, VfsStats, branch_pin_object_key, fetch_ltx_headers_batch_pub, open_local_sqlite,
@@ -2405,66 +2406,62 @@ fn open_pinned_readonly_db(
     open_pinned_readonly_db_with_manifest(store, prefix, pin_txid, key, None)
 }
 
-/// Whether the frames after `base_txid` on both sides are everything that changed since `base_txid`
-/// of `parent`. Equal txids can't show that: a full copy counts from 1 again, and two compactions
-/// can happen at the same number. Both sides must be built on the same snapshot objects (a chunk key
-/// is never used twice), and `branch` must have been forked from `parent` at or after `base_txid`.
-fn shares_history(
-    parent_prefix: &str,
-    parent: Option<&SnapshotManifest>,
-    branch: Option<&SnapshotManifest>,
-    base_txid: u64,
-) -> bool {
-    let (Some(p), Some(b)) = (parent, branch) else {
-        return false;
-    };
-    let forked_from = b.fork_parent_prefix.as_deref().map(|p| p.trim_matches('/'));
-    !p.chunks.is_empty()
-        && p.snapshot_txid == b.snapshot_txid
-        && p.chunks.iter().map(|c| &c.key).eq(b.chunks.iter().map(|c| &c.key))
-        && forked_from == Some(parent_prefix.trim_matches('/'))
-        && b.fork_txid
-            .is_some_and(|fork| (p.snapshot_txid..=fork).contains(&base_txid))
-}
-
-/// Collect modified 1-based SQLite page numbers from incremental LTX frames in `(after_txid, up_to_txid]`.
-/// Returns `None`, which callers must answer with a full scan, if the range is impossible, if the
-/// frames do not cover all of it, or if one is a `CHUNK_COMMIT` or snapshot. Only meaningful between
-/// prefixes that [`shares_history`].
-fn collect_ltx_modified_pages_range(
+/// Page numbers named by the frame headers in `(after_txid, up_to_txid]`. Frames may be missing,
+/// rolled up or without a page list, so this only suggests where to look: see [`differing_pages`].
+fn pages_named_by_frames(
     store: &Arc<dyn BlockingObjectStore>,
     ps: &str,
     after_txid: u64,
     up_to_txid: u64,
-) -> Option<BTreeSet<u32>> {
-    if up_to_txid < after_txid {
-        return None;
-    }
-    if up_to_txid == after_txid {
-        return Some(BTreeSet::new());
-    }
-    let ltx_objs = store.list_prefix(&format!("{ps}ltx/")).ok()?;
-    let keys: Vec<String> = ltx_objs
+) -> BTreeSet<u32> {
+    // One request a frame. Beyond this, comparing the rewritten chunks themselves is faster.
+    const MAX_FRAMES: usize = 1024;
+    let ltx = format!("{ps}ltx/");
+    let keys: Vec<String> = store
+        .list_prefix_after(&ltx, Some(&format!("{ltx}{after_txid:016x}.ltx")))
+        .unwrap_or_default()
         .into_iter()
         .filter(|o| {
-            parse_txid_from_key_pub(&o.key)
-                .map(|t| t > after_txid && t <= up_to_txid)
-                .unwrap_or(false)
+            parse_txid_from_key_pub(&o.key).is_some_and(|t| t > after_txid && t <= up_to_txid)
         })
         .map(|o| o.key)
         .collect();
-    let mut pages = BTreeSet::new();
-    let mut decoded = fetch_ltx_headers_batch_pub(store, &keys).ok()?;
-    decoded.sort_by_key(|(hdr, _)| hdr.min_txid);
-    let mut covered = after_txid;
-    for (hdr, pgnos) in decoded {
-        if hdr.is_chunk_commit() || hdr.is_snapshot() || hdr.min_txid > covered + 1 {
+    if keys.len() > MAX_FRAMES {
+        return BTreeSet::new();
+    }
+    let frames = fetch_ltx_headers_batch_pub(store, &keys).unwrap_or_default();
+    frames.into_iter().flat_map(|(_, pgnos)| pgnos).collect()
+}
+
+/// The tables and row ranges in which two open databases can differ, or `None` to compare them in
+/// full. `suggest` names the pages that probably changed.
+fn dirty_scope_between(
+    base: &S3SqliteDb,
+    other: &S3SqliteDb,
+    suggest: impl FnOnce() -> BTreeSet<u32>,
+) -> Option<DirtyScopeHint> {
+    let found = differing_pages(base, other, suggest).and_then(|changed| match changed {
+        Some(changed) => preload(base, other, changed),
+        None => Ok(None),
+    });
+    let Changed { pages, loaded: [in_base, in_other] } = match found {
+        Ok(found) => found?,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not find the changed pages, comparing in full");
             return None;
         }
-        covered = covered.max(hdr.max_txid);
-        pages.extend(pgnos);
-    }
-    (covered >= up_to_txid).then_some(pages)
+    };
+    let read = |db: &S3SqliteDb, loaded: &Pages, pg: u32| match loaded.get(&pg) {
+        Some(page) => Some(page.clone()),
+        None => db.read_page_raw(pg).ok(),
+    };
+    compute_dirty_scope_from_modified_pages(
+        base.conn(),
+        other.conn(),
+        &pages,
+        |pg| read(base, &in_base, pg),
+        |pg| read(other, &in_other, pg),
+    )
 }
 
 /// Compare a base database prefix and a branch prefix directly in S3/R2 without downloading full
@@ -2563,30 +2560,17 @@ pub fn diff_prefixes_with_store_opts(
         let branch_db =
             open_pinned_readonly_db(Arc::clone(&store), branch_prefix, branch_txid, branch_key)?;
 
-        // Sound O(changed tables + modified leaf rowid ranges) optimization: when branch shares
-        // all chunks with base (0 divergent chunks) and we have incremental LTX frames since
-        // `fork_txid`, compute the exact modified page set, skip untouched tables in O(1), AND
-        // narrow dirty rowid tables to ONLY their modified leaf-page `[lo, hi]` rowid intervals!
-        let dirty_scope: Option<DirtyScopeHint> = if let (Some(ftx), Some(bdb), Some(brdb)) =
-            (fork_txid, &base_db, &branch_db)
-            && shares_history(&base_ps, base_manifest.as_ref(), branch_manifest.as_ref(), ftx)
-        {
-            let p_base = collect_ltx_modified_pages_range(&store, &base_ps, ftx, base_txid);
-            let p_br = collect_ltx_modified_pages_range(&store, &branch_ps, ftx, branch_txid);
-            if let (Some(mut mod_pages), Some(br_pages)) = (p_base, p_br) {
-                mod_pages.extend(br_pages);
-                compute_dirty_scope_from_modified_pages(
-                    bdb.conn(),
-                    brdb.conn(),
-                    &mod_pages,
-                    |pg| bdb.read_page_raw(pg).ok(),
-                    |pg| brdb.read_page_raw(pg).ok(),
-                )
-            } else {
-                None
-            }
-        } else {
-            None
+        // Skip untouched tables, and in the others look only at the rows on changed pages.
+        let dirty_scope: Option<DirtyScopeHint> = match (&base_db, &branch_db) {
+            (Some(bdb), Some(brdb)) => dirty_scope_between(bdb, brdb, || {
+                let Some(fork) = fork_txid else {
+                    return BTreeSet::new();
+                };
+                let mut pages = pages_named_by_frames(&store, &base_ps, fork, base_txid);
+                pages.extend(pages_named_by_frames(&store, &branch_ps, fork, branch_txid));
+                pages
+            }),
+            _ => None,
         };
 
         diff_connections_scoped(
@@ -3058,41 +3042,22 @@ pub fn merge_branch_with_store_opts(
     )?
     .ok_or_else(|| VfsError::S3(S3Error::NotFound("branch snapshot unavailable".into())))?;
 
-    // Compute sound O(changed tables) dirty hint when target & branch share their history
+    // Look only at the tables and rows that changed on either side since the common ancestor.
     let mut plan_opts = merge_opts.clone();
-    if plan_opts.dirty_tables_hint.is_none()
-        && shares_history(
-            &target_ps,
-            target_manifest_opt.as_ref(),
-            branch_manifest_opt.as_ref(),
-            base_txid,
-        )
-    {
-        let p_tgt = collect_ltx_modified_pages_range(&store, &target_ps, base_txid, target_head_txid);
-        let p_br = collect_ltx_modified_pages_range(&store, &branch_ps, base_txid, branch_head_txid);
-        if let (Some(t_pages), Some(br_pages)) = (p_tgt, p_br) {
-            let ok_br = compute_dirty_scope_from_modified_pages(
-                base_db.conn(),
-                branch_db.conn(),
-                &br_pages,
-                |pg| base_db.read_page_raw(pg).ok(),
-                |pg| branch_db.read_page_raw(pg).ok(),
-            );
-            let ok_tgt = match &target_ro_db {
-                Some(tdb) => compute_dirty_scope_from_modified_pages(
-                    base_db.conn(),
-                    tdb.conn(),
-                    &t_pages,
-                    |pg| base_db.read_page_raw(pg).ok(),
-                    |pg| tdb.read_page_raw(pg).ok(),
-                ),
-                None => Some(DirtyScopeHint::default()),
-            };
-            if let (Some(s1), Some(s2)) = (ok_br, ok_tgt) {
-                let merged = merge_dirty_scopes(s1, s2);
-                plan_opts.dirty_tables_hint = Some(merged.dirty_tables);
-                plan_opts.dirty_row_scopes_hint = Some(merged.row_scopes);
-            }
+    if plan_opts.dirty_tables_hint.is_none() {
+        let on_branch = dirty_scope_between(&base_db, &branch_db, || {
+            pages_named_by_frames(&store, &branch_ps, base_txid, branch_head_txid)
+        });
+        let on_target = on_branch.is_some().then(|| match &target_ro_db {
+            Some(tdb) => dirty_scope_between(&base_db, tdb, || {
+                pages_named_by_frames(&store, &target_ps, base_txid, target_head_txid)
+            }),
+            None => Some(DirtyScopeHint::default()),
+        });
+        if let (Some(s1), Some(Some(s2))) = (on_branch, on_target) {
+            let merged = merge_dirty_scopes(s1, s2);
+            plan_opts.dirty_tables_hint = Some(merged.dirty_tables);
+            plan_opts.dirty_row_scopes_hint = Some(merged.row_scopes);
         }
     }
 
