@@ -13195,8 +13195,13 @@ impl S3SqliteDb {
     /// concurrent SQLite readers and writers NEVER stall during compaction!
     pub fn compact_and_gc(&self) -> Result<CompactGcReport, VfsError> {
         let _ = flush_db_and_confirm(&self.state.inner)?;
+        Self::compact_without_lock(&self.state.inner)
+    }
+
+    /// What [`Self::compact_and_gc`] does once everything staged is uploaded.
+    fn compact_without_lock(inner: &Arc<Mutex<DbInner>>) -> Result<CompactGcReport, VfsError> {
         let snap = {
-            let g = self.state.inner.lock();
+            let g = inner.lock();
             let has_gc_mutant = g.mutant_hooks.gc_deletes_uncompacted_ltx
                 || g.mutant_hooks.gc_deletes_live_unchanged_chunk
                 || g.mutant_hooks.disable_branch_pin_protection
@@ -13218,7 +13223,7 @@ impl S3SqliteDb {
                     g.page_index.clone(),
                     g.object_tags.clone(),
                     g.disk_cache.clone(),
-                    Arc::downgrade(&self.state.inner),
+                    Arc::downgrade(inner),
                     g.hotlist_enabled,
                     g.manifest_hot_ranges.clone(),
                     g.structural_pages.clone(),
@@ -13272,7 +13277,7 @@ impl S3SqliteDb {
                 &live_hot_pages,
             )
         } else {
-            self.state.inner.lock().compact_and_gc()
+            inner.lock().compact_and_gc()
         }
     }
 
@@ -14233,8 +14238,7 @@ unsafe extern "C" fn main_file_control(
                         _ => ffi::SQLITE_IOERR,
                     };
                 }
-                let mut g = state.inner.lock();
-                return match g.compact_and_gc() {
+                return match S3SqliteDb::compact_without_lock(&state.inner) {
                     Ok(_) => ffi::SQLITE_NOTFOUND,
                     Err(VfsError::Fenced) => ffi::SQLITE_BUSY,
                     Err(_) => ffi::SQLITE_IOERR,
