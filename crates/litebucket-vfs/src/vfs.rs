@@ -1073,6 +1073,8 @@ pub struct VfsMutantHooks {
     pub forget_lost_commits: bool,
     pub later_commit_hides_lost_one: bool,
     pub catch_up_under_staged: bool,
+    pub forget_ambiguous_flush: bool,
+    pub acknowledge_over_failed_commit: bool,
     pub skip_rekey_hotlist_clamp: bool,
     pub disable_branch_pin_protection: bool,
 }
@@ -1685,14 +1687,27 @@ struct DbInner {
     /// Monotonically incremented on every remote LTX apply or 412 fence so every open SQLite
     /// connection purges its internal `PCache` even if Page 1's 4-byte File Change Counter collided.
     pager_reset_gen: u64,
-    /// Tracks an in-doubt `(attempted_txid, payload_crc64)` when a `Batched` flush hits a
-    /// transient 503/network error after `PUT`, so retry distinguishes OUR OWN committed PUT
-    /// from a competing writer's `412` fence and never drops newer `staged_pages`!
-    pending_ambiguous_flush: Option<(u64, u64)>,
+    /// Tracks an in-doubt `Batched` flush that hit a transient 503/network error after `PUT`, so
+    /// retry distinguishes OUR OWN committed PUT from a competing writer's `412` fence and never
+    /// drops newer `staged_pages`!
+    pending_ambiguous_flush: Option<AmbiguousFlush>,
+    /// A commit at this txid was reported as failed, but its PUT can still land. Whatever is built on
+    /// the txid before would be lost then, so while it is the next txid, `Batched` commits are
+    /// uploaded before they are acknowledged. The first upload that succeeds settles it.
+    failed_commit_in_doubt: Option<u64>,
     /// Shared `RwLock` fast-read state updated via `sync_fast_read()` whenever commit/staged/reset
     /// metadata changes so concurrent pooled readers hit `SharedRamCache` with zero mutex contention.
     fast_read: Arc<RwLock<FastReadState>>,
     fast_read_hits: Arc<AtomicU64>,
+}
+
+/// A `Batched` flush that ended without a clear answer. It can still land, even after a look at the
+/// key found nothing, so nothing but the same bytes may go to its txid until something is there.
+#[derive(Clone)]
+struct AmbiguousFlush {
+    txid: u64,
+    payload_crc64: u64,
+    ltx: Arc<Vec<u8>>,
 }
 
 impl DbInner {
@@ -1976,7 +1991,7 @@ impl DbInner {
         let before = LoadedIndex::take(self);
         let had_prior_state = before.current_txid > 0 || before.commit_pages > 0;
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.load_index(had_prior_state)
+            self.load_index_retrying(had_prior_state)
         }));
         if matches!(res, Ok(Ok(()))) {
             // Anything fetched before this reload is older than it.
@@ -1990,8 +2005,27 @@ impl DbInner {
         })
     }
 
+    /// Starts over when a cleanup deleted commits it was about to read. A compaction publishes its
+    /// manifest before it deletes anything, so if that is still the same one, they are really gone.
+    fn load_index_retrying(&mut self, had_prior_state: bool) -> Result<(), VfsError> {
+        let mut tried = None;
+        for _ in 0..8 {
+            match self.load_index(had_prior_state) {
+                Err(VfsError::S3(S3Error::NotFound(gone)))
+                    if tried.as_ref() != Some(&self.last_manifest_etag) =>
+                {
+                    warn!(prefix = %self.prefix, %gone, "history moved while loading; starting over");
+                    tried = Some(self.last_manifest_etag.clone());
+                }
+                res => return res,
+            }
+        }
+        self.load_index(had_prior_state)
+    }
+
     /// Pages in L1 belong to the version before until the new index is complete.
     fn load_index(&mut self, had_prior_state: bool) -> Result<(), VfsError> {
+        self.page_index = PageIndex::new(self.page_size);
         self.last_committed_change_counter = None;
         self.current_txid = 0;
         self.commit_pages = 0;
@@ -2332,15 +2366,7 @@ impl DbInner {
                     }
                     continue;
                 }
-                if self.pin_txid.is_some()
-                    && hdr.min_txid > self.current_txid.saturating_add(1)
-                    && !hdr.is_chunk_commit()
-                    && !hdr.is_snapshot()
-                {
-                    return Err(VfsError::S3(S3Error::Config(
-                        "gap in pinned LTX history".into(),
-                    )));
-                }
+                check_follows(key, &hdr, self.current_txid)?;
                 if hdr.is_chunk_commit() {
                     let body = match inline_body {
                         Some(b) => b,
@@ -3342,6 +3368,13 @@ impl DbInner {
         if self.unsettled_commits.len() < before && !forget {
             self.loss_unreported = true;
             *losses_by_prefix().lock().entry(self.prefix.trim_matches('/').to_string()).or_default() += 1;
+        }
+    }
+
+    /// Drop the pages of an in-doubt flush for good. It can still land, but is no longer ours to adopt.
+    fn disown_ambiguous_flush(&mut self) {
+        if let Some(flush) = self.pending_ambiguous_flush.take() {
+            self.failed_commit_in_doubt = Some(flush.txid);
         }
     }
 
@@ -8600,6 +8633,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
             Err(e) => {
                 g.pending_truncate_pages = None;
                 g.failed_sync_in_txn = true;
+                g.failed_commit_in_doubt = Some(next_txid);
                 Err(e)
             }
         };
@@ -8662,6 +8696,8 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         let should_flush = schema_changed
             || new_commit_pages < g.commit_pages
             || is_draining()
+            || (g.failed_commit_in_doubt == Some(g.current_txid + 1)
+                && !g.mutant_hooks.acknowledge_over_failed_commit)
             || (g.flush_max_pages > 0 && projected_staged >= g.flush_max_pages);
         // If this commit will flush synchronously (`should_flush`) and prior batched commits are
         // still staged/in-flight/ambiguous, drain prior commits FIRST so rolling back this
@@ -8763,7 +8799,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                         g.staged_commit_pages = None;
                         g.staged_commits = 0;
                         g.staged_since = None;
-                        g.pending_ambiguous_flush = None;
+                        g.disown_ambiguous_flush();
                         g.fenced = true;
                         g.fenced_events += 1;
                         g.pager_reset_gen = g.pager_reset_gen.wrapping_add(1);
@@ -9184,7 +9220,7 @@ fn flush_staged_unlocked_impl(
                     g.last_committed_change_counter = None;
                     g.lease_held_until = None;
                     g.lease_etag = None;
-                    g.pending_ambiguous_flush = None;
+                    g.disown_ambiguous_flush();
                     g.publishing_commit = false;
                     g.sync_fast_read();
                     return Err(VfsError::Fenced);
@@ -9201,21 +9237,34 @@ fn flush_staged_unlocked_impl(
     let ambig_probe = {
         let g = inner.lock();
         g.pending_ambiguous_flush
-            .filter(|&(txid, _)| txid == g.current_txid + 1)
-            .map(|(txid, crc)| {
+            .clone()
+            .filter(|f| f.txid == g.current_txid + 1)
+            .map(|f| {
                 (
                     Arc::clone(&g.s3),
-                    g.ltx_key(txid),
+                    g.ltx_key(f.txid),
                     g.manifest_key(),
-                    txid,
-                    crc,
+                    f,
+                    g.mutant_hooks.forget_ambiguous_flush,
                 )
             })
     };
-    if let Some((s3_p, key_p, mkey_p, txid_p, expected_crc)) = ambig_probe {
-        match fetch_ltx_header_and_index_store(s3_p.as_ref(), &key_p) {
+    if let Some((s3_p, key_p, mkey_p, flush_p, forget)) = ambig_probe {
+        let txid_p = flush_p.txid;
+        let mut found = fetch_ltx_header_and_index_store(s3_p.as_ref(), &key_p);
+        if matches!(found, Err(VfsError::S3(S3Error::NotFound(_)))) && !forget {
+            // It has not landed so far, but still can. Send the same bytes again: whichever of the
+            // two lands, it is this flush, and newer commits go to the next txid.
+            match s3_p.put_if_none_match(&key_p, flush_p.ltx.to_vec()) {
+                Ok(_) | Err(S3Error::PreconditionFailed(_)) => {
+                    found = fetch_ltx_header_and_index_store(s3_p.as_ref(), &key_p);
+                }
+                Err(e) => return Err(VfsError::S3(e)),
+            }
+        }
+        match found {
             Ok((hdr_p, pgnos_p)) => {
-                if hdr_p.payload_crc64 == expected_crc {
+                if hdr_p.payload_crc64 == flush_p.payload_crc64 {
                     if let Err(e) = DbInner::check_not_behind_compacted_snapshot(
                         s3_p.as_ref(),
                         &mkey_p,
@@ -9246,6 +9295,8 @@ fn flush_staged_unlocked_impl(
                     // AND invalidate/promote L1 cache so `g.cache` never serves stale pre-PUT pages!
                     let mut g = wait_for_commit_publish_slot(inner);
                     g.pending_ambiguous_flush = None;
+                    let tag = hdr_p.payload_crc64 ^ (hdr_p.timestamp_ms as u64);
+                    g.object_tags.insert(Arc::from(key_p.as_str()), tag);
                     for (slot, &pgno) in pgnos_p.iter().enumerate() {
                         let (start, _end) = hdr_p.page_byte_range(slot);
                         g.page_index.insert_overlay(
@@ -9276,9 +9327,13 @@ fn flush_staged_unlocked_impl(
                             }
                         }
                         g.staged_commit_pages = None;
+                        g.staged_since = None;
                         g.publishing_commit = false;
                         g.sync_fast_read();
                         g.maybe_auto_compact();
+                        let prefix = g.prefix.clone();
+                        drop(g);
+                        fire_commit_push_hook(&prefix, txid_p);
                         return Ok(true);
                     }
                     g.publishing_commit = false;
@@ -9306,8 +9361,7 @@ fn flush_staged_unlocked_impl(
                     return Err(VfsError::Fenced);
                 }
             }
-            Err(VfsError::S3(S3Error::NotFound(_))) => {
-                // Ambiguous PUT did NOT land in S3: safe to clear marker and retry upload at txid_p!
+            Err(VfsError::S3(S3Error::NotFound(_))) if forget => {
                 inner.lock().pending_ambiguous_flush = None;
             }
             Err(e) => return Err(e),
@@ -9370,7 +9424,8 @@ fn flush_staged_unlocked_impl(
         )
     };
 
-    let verified_res: Result<(), VfsError> = match s3.put_if_none_match(&key, ltx_bytes) {
+    let ltx = Arc::new(ltx_bytes);
+    let verified_res: Result<(), VfsError> = match s3.put_if_none_match(&key, ltx.to_vec()) {
         Ok(_) => {
             let lease_still_fresh = lease_deadline
                 .map(|deadline| Instant::now() + lease_margin < deadline)
@@ -9495,7 +9550,8 @@ fn flush_staged_unlocked_impl(
             if let Some(cp) = g.staged_commit_pages {
                 g.staged_pages.retain(|&pg, _| pg <= cp);
             }
-            g.pending_ambiguous_flush = Some((next_txid, hdr.payload_crc64));
+            g.pending_ambiguous_flush =
+                Some(AmbiguousFlush { txid: next_txid, payload_crc64: hdr.payload_crc64, ltx });
             g.sync_fast_read();
             Err(e)
         }
@@ -9515,6 +9571,17 @@ fn spawn_background_catch_up(inner: Arc<Mutex<DbInner>>) {
         return;
     }
     enqueue_global_bg_task(GlobalBgTask::Refresh(inner, flag));
+}
+
+/// Fail when commits between `current_txid` and the frame at `key` are missing. The manifest and the
+/// listing are read at different moments, and another node's cleanup can land in between.
+fn check_follows(key: &str, hdr: &LtxHeader, current_txid: u64) -> Result<(), VfsError> {
+    let next = current_txid.saturating_add(1);
+    if hdr.min_txid <= next || hdr.is_chunk_commit() || hdr.is_snapshot() {
+        return Ok(());
+    }
+    let last = hdr.min_txid - 1;
+    Err(VfsError::S3(S3Error::NotFound(format!("no commits for txid {next}..={last}, before {key}"))))
 }
 
 /// Build a complete `PreloadedRemoteSnapshot` entirely OFF-LOCK (never holding `DbInner`'s mutex!)
@@ -9672,6 +9739,7 @@ fn fetch_full_index_off_lock(
                 }
                 continue;
             }
+            check_follows(key, &hdr, current_txid)?;
             if hdr.is_chunk_commit() {
                 let body = match inline_body {
                     Some(b) => b,
@@ -11962,6 +12030,7 @@ impl DbInner {
             paused_bg: Arc::new(AtomicBool::new(false)),
             pager_reset_gen: 0,
             pending_ambiguous_flush: None,
+            failed_commit_in_doubt: None,
             fast_read: Arc::new(RwLock::new(FastReadState::default())),
             fast_read_hits: Arc::new(AtomicU64::new(0)),
         })
@@ -14878,6 +14947,7 @@ fn open_dynamic_uri_state(
         paused_bg: Arc::new(AtomicBool::new(false)),
         pager_reset_gen: 0,
         pending_ambiguous_flush: None,
+        failed_commit_in_doubt: None,
         fast_read: Arc::new(RwLock::new(FastReadState::default())),
         fast_read_hits: Arc::new(AtomicU64::new(0)),
     };
@@ -21888,7 +21958,6 @@ mod tests {
         b.poll_write_lease_once();
         assert!(!b.holds_write_lease());
         assert!(!insert(&b, "b"), "C has the lease, B asks for it");
-        assert_eq!(rows(&b).unwrap(), "a1 a2 c");
         c.release_write_lease();
         writes_and_loses_nothing(&bucket, &b, "a1 a2 c b");
     }

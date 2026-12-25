@@ -398,16 +398,25 @@ pub fn run_pooled_chaos_world(
             let payload_b = format!("overlap-b-{step}");
 
             // Stage Tx1 (`sid_a`) on conn0
-            if procs[active_idx]
+            let tx1_ok = procs[active_idx]
                 .0
                 .conn()
                 .execute(
                     "INSERT INTO sessions (id, user_id, payload, last_activity) VALUES (?1, ?2, ?3, ?4)",
                     rusqlite::params![&sid_a, 42i64, &payload_a, ts_a],
                 )
-                .is_ok()
-                && procs[active_idx].0.stats().staged_pages > 0
-            {
+                .is_ok();
+            if tx1_ok && procs[active_idx].0.stats().staged_pages == 0 {
+                // Uploaded at once, because the commit before it failed and may still land.
+                expected.insert(
+                    sid_a,
+                    SessionRow {
+                        user_id: 42,
+                        payload: payload_a,
+                        last_activity: ts_a,
+                    },
+                );
+            } else if tx1_ok {
                 s3.arm_ltx_put_pause();
                 let (fl_res, tx2_res, peer_fenced) = {
                     let (db_ref, pooled_ref) = &mut procs[active_idx];
@@ -574,8 +583,11 @@ pub fn run_pooled_chaos_world(
             }
 
             // Inject 100% 503 on S3 so `should_flush` (> 8 pages) fails during xSync!
+            // Or let its PUT get no answer and land once the commit was reported as failed.
+            let lands_late = faults.late_put_per_mille > 0 && rng.chance(1, 2);
             s3.set_faults(SimFaultConfig {
-                error_503_per_mille: 1000,
+                error_503_per_mille: if lands_late { 0 } else { 1000 },
+                late_put_per_mille: if lands_late { 1000 } else { 0 },
                 ..Default::default()
             });
             let bad_sid = format!("rb-shouldflush-{step}");
@@ -601,19 +613,77 @@ pub fn run_pooled_chaos_world(
                         procs[active_idx].0.stats().staged_pages
                     ));
                 }
-                s3.set_faults(clean_faults);
+                if !lands_late {
+                    s3.set_faults(clean_faults);
+                }
                 let _ = procs[active_idx].0.flush();
-                if let Some(after) = read_sessions_and_check_indexes(
+                // In one transaction, because the late PUT can land between two statements.
+                let _ = procs[active_idx].0.conn().execute_batch("BEGIN;");
+                let after = read_sessions_and_check_indexes(
                     procs[active_idx].0.conn(),
                     &format!("step={step}_post_should_flush_rb"),
                     &mut violations,
-                ) && after != expected
-                {
-                    violations.push(format!(
-                        "step={step}: STATE_CHANGED_AFTER_SHOULD_FLUSH_ROLLBACK expected={} actual={}",
-                        expected.len(),
-                        after.len()
-                    ));
+                );
+                let _ = procs[active_idx].0.conn().execute_batch("COMMIT;");
+                if let Some(mut after) = after {
+                    if lands_late {
+                        after.remove(&bad_sid);
+                    }
+                    if after != expected {
+                        violations.push(format!(
+                            "step={step}: STATE_CHANGED_AFTER_SHOULD_FLUSH_ROLLBACK expected={} actual={}",
+                            expected.len(),
+                            after.len()
+                        ));
+                    }
+                }
+                if lands_late {
+                    // Invariant: a commit acknowledged now is not lost when the upload of the failed one
+                    // lands after it (kills `acknowledge_over_failed_commit`!)
+                    s3.set_faults(SimFaultConfig {
+                        late_put_per_mille: 500,
+                        ..Default::default()
+                    });
+                    let sid = format!("after-failed-{step}");
+                    let acknowledged = procs[active_idx]
+                        .0
+                        .conn()
+                        .execute(
+                            "INSERT INTO sessions (id, user_id, payload, last_activity) VALUES (?1, 45, 'kept', 99999)",
+                            [&sid],
+                        )
+                        .is_ok();
+                    s3.set_faults(clean_faults);
+                    let flushed = procs[active_idx].0.flush();
+                    if procs[active_idx].0.was_fenced() {
+                        let _ = procs[active_idx].0.catch_up();
+                    }
+                    if let Some(cur) = read_sessions_and_check_indexes(
+                        procs[active_idx].0.conn(),
+                        &format!("step={step}_after_failed_commit"),
+                        &mut violations,
+                    ) {
+                        if acknowledged && !cur.contains_key(&sid) {
+                            violations.push(format!(
+                                "step={step}: ACKNOWLEDGED_COMMIT_LOST_TO_A_FAILED_ONE flush={flushed:?}"
+                            ));
+                        }
+                        expected = cur;
+                    }
+                }
+            }
+            if lands_late {
+                // The big row is there by now. Take it out: the table has to fit in the cache, because
+                // the checks after a commit read it while S3 is failing.
+                s3.set_faults(clean_faults);
+                let _ = procs[active_idx].0.conn().execute("DELETE FROM sessions WHERE id = ?1", [&bad_sid]);
+                let _ = procs[active_idx].0.flush();
+                if let Some(cur) = read_sessions_and_check_indexes(
+                    procs[active_idx].0.conn(),
+                    &format!("step={step}_after_late_landing"),
+                    &mut violations,
+                ) {
+                    expected = cur;
                 }
             }
             s3.set_faults(faults);
@@ -723,6 +793,8 @@ pub fn run_pooled_chaos_world(
             "s3_412s": s3_stats.precondition_failures,
             "injected_503s": s3_stats.injected_503s,
             "injected_ambiguous_puts": s3_stats.injected_ambiguous_puts,
+            "injected_late_puts": s3_stats.injected_late_puts,
+            "late_puts_landed": s3_stats.late_puts_landed,
         }),
     }
 }

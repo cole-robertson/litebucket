@@ -36,7 +36,7 @@ fn usage() -> ! {
         "litebucket-sim — Deterministic Simulation Testing (DST) & Mutation Suite for LiteBucket
 
 Usage:
-  litebucket-sim run --world <vfs|lease|multitenant|batched|write_lease|chunked_large|pooled_chaos|virtual_branch|wal_replicator|catch_up|all> [--seeds START..END] [--steps N] [--fault-503 PM] [--ambiguous-put PM]
+  litebucket-sim run --world <vfs|lease|multitenant|batched|write_lease|chunked_large|pooled_chaos|virtual_branch|wal_replicator|catch_up|all> [--seeds START..END] [--steps N] [--fault-503 PM] [--ambiguous-put PM] [--late-put PM]
   litebucket-sim replay --world <vfs|lease|multitenant|batched|write_lease|chunked_large|pooled_chaos|virtual_branch|wal_replicator|catch_up> --seed N [--steps N] [--trace]
   litebucket-sim mutate [--seeds N]"
     );
@@ -93,6 +93,7 @@ fn main() {
             let mut steps = 80usize;
             let mut fault_503 = 30u64;
             let mut ambiguous_put = 15u64;
+            let mut late_put = 10u64;
 
             let mut i = 2;
             while i < args.len() {
@@ -117,6 +118,10 @@ fn main() {
                         i += 1;
                         ambiguous_put = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(15);
                     }
+                    "--late-put" => {
+                        i += 1;
+                        late_put = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(10);
+                    }
                     _ => usage(),
                 }
                 i += 1;
@@ -125,6 +130,7 @@ fn main() {
             let faults = SimFaultConfig {
                 error_503_per_mille: fault_503,
                 ambiguous_put_per_mille: ambiguous_put,
+                late_put_per_mille: late_put,
                 ..Default::default()
             };
 
@@ -153,6 +159,8 @@ fn main() {
                 let mut total_412 = 0u64;
                 let mut total_503 = 0u64;
                 let mut total_ambig = 0u64;
+                let mut total_late = 0u64;
+                let mut total_landed = 0u64;
                 let mut first_fail: Option<WorldOutcome> = None;
 
                 for seed in seed_range.0..=seed_range.1 {
@@ -164,6 +172,9 @@ fn main() {
                         .get("injected_ambiguous_puts")
                         .and_then(|v| v.as_u64())
                         .unwrap_or(0);
+                    let count = |name: &str| out.stats.get(name).and_then(|v| v.as_u64()).unwrap_or(0);
+                    total_late += count("injected_late_puts");
+                    total_landed += count("late_puts_landed");
                     if out.violations.is_empty() {
                         passed += 1;
                     } else {
@@ -187,6 +198,8 @@ fn main() {
                         "total_s3_412_fences": total_412,
                         "total_injected_503s": total_503,
                         "total_injected_ambiguous_puts": total_ambig,
+                        "total_injected_late_puts": total_late,
+                        "total_late_puts_landed": total_landed,
                     })
                 );
                 if let Some(fail) = first_fail {
@@ -233,6 +246,7 @@ fn main() {
             let faults = SimFaultConfig {
                 error_503_per_mille: 30,
                 ambiguous_put_per_mille: 15,
+                late_put_per_mille: 10,
                 ..Default::default()
             };
             let run1 = run_one(&world, seed, steps, faults, show_trace);

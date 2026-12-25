@@ -170,6 +170,8 @@ pub fn run_catch_up_world(
             "caught_up": caught_up, "caught_up_with_commits_waiting": over_staged,
             "s3_412s": stats.precondition_failures, "injected_503s": stats.injected_503s,
             "injected_ambiguous_puts": stats.injected_ambiguous_puts,
+            "injected_late_puts": stats.injected_late_puts,
+            "late_puts_landed": stats.late_puts_landed,
         }),
     }
 }

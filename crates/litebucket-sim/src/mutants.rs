@@ -166,6 +166,40 @@ pub fn run_mutation_suite(seed_start: u64, seed_count: usize) -> Vec<MutantResul
         },
     ));
 
+    // 9b. Forget a flush that got no answer once a look finds nothing -> it lands after the look, and
+    //     our own frame fences us!
+    results.push(eval_mutant(
+        "forget_ambiguous_flush",
+        "batched",
+        seed_start,
+        seed_count,
+        |seed| {
+            let f = SimFaultConfig { late_put_per_mille: 900, ..base_faults };
+            let m = VfsMutantHooks {
+                forget_ambiguous_flush: true,
+                ..Default::default()
+            };
+            run_batched_world(seed, 200, f, m, false)
+        },
+    ));
+
+    // 9c. Acknowledge commits from RAM although a failed one can still land -> it lands, takes their
+    //     txid, and they are lost!
+    results.push(eval_mutant(
+        "acknowledge_over_failed_commit",
+        "pooled_chaos",
+        seed_start,
+        seed_count,
+        |seed| {
+            let f = SimFaultConfig { late_put_per_mille: 10, ..base_faults };
+            let m = VfsMutantHooks {
+                acknowledge_over_failed_commit: true,
+                ..Default::default()
+            };
+            run_pooled_chaos_world(seed, 80, f, m, false)
+        },
+    ));
+
     // 10. Buggy LTX GC deletes frames newer than compacted snapshot -> breaks chain & cold boot!
     results.push(eval_mutant(
         "gc_deletes_uncompacted_ltx",
