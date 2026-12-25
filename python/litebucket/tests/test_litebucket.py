@@ -280,6 +280,57 @@ print(",".join(row[0] for row in conn.execute("SELECT v FROM t ORDER BY v")))
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
 
+    def test_the_app_keeps_its_locks_beside_the_replicator_and_branch_calls(self) -> None:
+        """SQLite's locks belong to the process. If LiteBucket opened the app's database in the app's
+        process, closing it there would drop them, and other processes would overwrite its commits."""
+
+        def other_process(db: Path, code: str) -> str:
+            head = "import sqlite3, sys\nc = sqlite3.connect(sys.argv[1], timeout=0, isolation_level=None)\n"
+            run = subprocess.run([sys.executable, "-c", head + code, str(db)], capture_output=True, text=True, check=True)
+            return run.stdout.strip()
+
+        read = "print(c.execute('SELECT count(*) FROM t').fetchone()[0]); c.close()"
+        write = "try: c.execute('BEGIN IMMEDIATE'); print('wrote')\nexcept sqlite3.OperationalError: print('refused')"
+
+        def replicate(db: Path) -> litebucket.ReplicatorHandle:
+            rep = litebucket.start_replicator({"dbs": [{"path": str(db), "prefix": f"py-locks/{uuid.uuid4()}"}], "interval_ms": 50})
+            time.sleep(0.4)
+            return rep
+
+        with tempfile.TemporaryDirectory(prefix="lb-py-locks-") as tmp:
+            os.environ["LITEBUCKET_DISK_CACHE_DIR"] = str(Path(tmp) / "cache")
+            self.addCleanup(os.environ.pop, "LITEBUCKET_DISK_CACHE_DIR")
+            for beside in ("nothing", "a replicator", "a branch call", "an overlay on it"):
+                with self.subTest(beside=beside):
+                    db = Path(tmp) / f"{beside.replace(' ', '-')}.sqlite3"
+                    app = sqlite3.connect(db, isolation_level=None)
+                    app.execute("PRAGMA journal_mode = WAL")
+                    app.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+                    if beside == "a replicator":
+                        replicate(db).stop()
+                    if beside == "a branch call":
+                        litebucket.LocalBranchRepo.init(db)
+                    if beside == "an overlay on it":
+                        overlay = f"file:local?vfs=litebucket&overlay={tmp}/o.lbo&overlay_create=1&base={db}"
+                        mounted = sqlite3.connect(overlay, uri=True)
+                        self.assertEqual(mounted.execute("SELECT count(*) FROM t").fetchone()[0], 0)
+                        mounted.close()
+                    # Another process comes and goes. It must not take itself for the last one.
+                    self.assertEqual(other_process(db, read), "0")
+                    for _ in range(5):
+                        app.execute("INSERT INTO t DEFAULT VALUES")
+                    self.assertEqual(other_process(db, read), "5", "the app's commits are lost")
+
+                    rep = replicate(db) if beside == "a replicator" else None
+                    app.execute("BEGIN IMMEDIATE")
+                    app.execute("INSERT INTO t DEFAULT VALUES")
+                    if rep:
+                        rep.stop()
+                    self.assertEqual(other_process(db, write), "refused", "two writers at the same time")
+                    app.execute("COMMIT")
+                    self.assertEqual(other_process(db, read), "6")
+                    app.close()
+
     def test_overlay_requests_stay_local(self) -> None:
         from unittest.mock import patch
         calls = []

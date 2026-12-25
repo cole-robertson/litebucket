@@ -30,6 +30,7 @@ import {
   doctor,
   pullToFile,
   startReplicator,
+  LocalBranchRepo,
 } from '../index.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -387,3 +388,45 @@ test('overlay session, checkpoints, fork and speculative runner', () => {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// SQLite's locks belong to the process. If LiteBucket opened the app's database in the app's process,
+// closing it there would drop them, and other processes would overwrite the app's commits.
+for (const beside of ['nothing', 'a replicator', 'a branch call']) {
+  test(`The app keeps its locks beside ${beside}`, async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lb-node-locks-'));
+    const db = path.join(dir, 'app.sqlite3');
+    const otherProcess = (code) => {
+      const head = "const { DatabaseSync } = require('node:sqlite'); const c = new DatabaseSync(process.argv[1]);";
+      const run = spawnSync(process.execPath, ['--no-warnings', '-e', head + code, db], { encoding: 'utf8' });
+      assert.equal(run.status, 0, run.stderr);
+      return run.stdout.trim();
+    };
+    const read = () => otherProcess("console.log(c.prepare('SELECT count(*) n FROM t').get().n); c.close();");
+    const write = () => otherProcess("try { c.exec('BEGIN IMMEDIATE'); console.log('wrote'); } catch { console.log('refused'); }");
+    const replicate = async () => {
+      const rep = startReplicator({ dbs: [{ path: db, prefix: `node-locks/${crypto.randomUUID()}` }], interval_ms: 50 });
+      await new Promise((r) => setTimeout(r, 400));
+      return rep;
+    };
+    try {
+      const app = new DatabaseSync(db);
+      app.exec('PRAGMA journal_mode = WAL; CREATE TABLE t (id INTEGER PRIMARY KEY)');
+      if (beside === 'a replicator') (await replicate()).stop();
+      if (beside === 'a branch call') LocalBranchRepo.init(db);
+      // Another process comes and goes. It must not take itself for the last one.
+      assert.equal(read(), '0');
+      for (let i = 0; i < 5; i++) app.exec('INSERT INTO t DEFAULT VALUES');
+      assert.equal(read(), '5', "the app's commits are lost");
+
+      const rep = beside === 'a replicator' ? await replicate() : null;
+      app.exec('BEGIN IMMEDIATE; INSERT INTO t DEFAULT VALUES');
+      rep?.stop();
+      assert.equal(write(), 'refused', 'two writers at the same time');
+      app.exec('COMMIT');
+      assert.equal(read(), '6');
+      app.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
