@@ -2526,7 +2526,8 @@ impl DbInner {
             if let Some((from, to)) = damaged {
                 return Err(VfsError::S3(S3Error::Config(format!(
                     "this point in time can't be restored: the history of txid {from}..={to} contains an upload \
-                     of a commit that failed. Points before txid {from} and the current version are not affected"
+                     of a commit that failed, or it is healthy and two cleanups ran at the same time. Nothing tells \
+                     the two apart. Points before txid {from} and the current version are not affected"
                 ))));
             }
         }
