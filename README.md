@@ -62,7 +62,7 @@ LITEBUCKET_BUCKET=my-app-sqlite
 AWS_ACCESS_KEY_ID=...
 AWS_SECRET_ACCESS_KEY=...
 # Optional: AWS_ENDPOINT_URL (R2/MinIO), AWS_REGION (default us-east-1),
-#           LITEBUCKET_ENCRYPTION_KEY, LITEBUCKET_RETAIN_HOURS (default 168 = 7d, see "Known problem" below)
+#           LITEBUCKET_ENCRYPTION_KEY, LITEBUCKET_RETAIN_HOURS (default 168 = 7d, see "How far back a restore reaches" below)
 ```
 
 > **How S3 vs. R2 works & isolating from other AWS services:** No provider flag is needed — omit the endpoint for AWS S3 (defaults to `https://s3.<region>.amazonaws.com`, virtual-hosted style, `us-east-1`), or set an endpoint for Cloudflare R2 (`https://<account>.r2.cloudflarestorage.com`, path-style, `auto` region) / MinIO / Tigris / B2. Public CDN vars (`AWS_URL`, `FILESYSTEM_URL`) are ignored. If your app already uses `AWS_*` for SES, Bedrock, or user file uploads, setting `LITEBUCKET_BUCKET` separates the bucket, and setting `LITEBUCKET_ACCESS_KEY_ID` + `LITEBUCKET_SECRET_ACCESS_KEY` (or `LITEBUCKET_ENDPOINT`) isolates LiteBucket into its own credential group so `AWS_SESSION_TOKEN`, `AWS_ENDPOINT_URL`, `AWS_REGION`, and `AWS_USE_PATH_STYLE_ENDPOINT` never bleed across.
@@ -245,11 +245,11 @@ LITEBUCKET_PREVIOUS_ENCRYPTION_KEY=$OLD_KEK LITEBUCKET_ENCRYPTION_KEY=$NEW_KEK \
 litebucket pull --prefix litebucket/production --at=-10m -o restored.sqlite3
 ```
 
-> **Known problem: a restore usually reaches back only to the last compaction.** `replicate` compacts after 64 uploads, the Cloud VFS after 16 commits. In a test of 12 days with the default 7 days of retention, a database with a write every two minutes could go back 1.5 hours at most, and one with a write every hour 32 hours at most. Older points are still listed, but restoring them stops with an error; none gave wrong data. A listed point can go away a moment later, when a cleanup merges it with its neighbours. Then the restore stops with an error that names the last point before it. The newest state is not affected. If you need older states, keep regular copies made with `litebucket pull`, and check them.
+> **How far back a restore reaches:** through the whole retention period: `LITEBUCKET_RETAIN_HOURS` (7 days by default) with `replicate`, and the last 32 commits in the Cloud VFS unless you set more. Older commits are merged into one point per 5 minutes, and later into one per hour. `litebucket history` lists what is left. A listed point can go away a moment later, when a cleanup merges it with its neighbours. Then the restore stops with an error that names the last point before it. After an upgrade from v0.8.1 or older, the period fills up from then on: what the older version has deleted doesn't come back. If an older version writes to the bucket again, it shortens the period again. For states older than that, keep copies made with `litebucket pull`.
 
 > **Before you run `gc-branches`:** Clones that v0.8.0 or an older release made of a branch with a TTL still have that TTL, and `gc-branches` deletes them when it runs out. Read `litebucket gc-branches --dry-run` before every real run, and run `litebucket ttl --prefix <clone> --clear` on each clone you want to keep. Stop the apps that have it open first, and start them again afterwards: up to v0.8.0, an app that is running writes the old TTL back.
 
-> **Deleting for good:** An interrupted `shred` leaves objects behind, and nothing else removes them. For a legal deletion, repeat `shred` until it reports success.
+> **Deleting for good:** An interrupted `shred` leaves objects behind, and nothing else removes them. For a legal deletion, repeat `shred` until it reports success. Restore points of its branches that build on it disappear, too.
 
 > **Before you delete or replace a database:** Stop every app that has the database open before you `shred` it, let `gc-branches` delete it, or replace it with `--force`, also with a nightly `push --force`. Start them again afterwards. A running app doesn't notice in time. It can write its old database back over the new one, or show rows of both databases in one answer, and `integrity_check` doesn't find all of that. **As long as an app runs v0.8.0 or older, stop it before a `restore` too:** it could write rows into the wrong table afterwards.
 

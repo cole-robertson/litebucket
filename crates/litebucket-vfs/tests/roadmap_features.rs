@@ -1142,8 +1142,11 @@ fn pitr_fails_closed_for_gced_txid() {
     db.conn()
         .execute("CREATE TABLE t (id INTEGER PRIMARY KEY);", [])
         .unwrap();
-    for _ in 0..8 {
+    for i in 0..8 {
         db.conn().execute("INSERT INTO t DEFAULT VALUES;", []).unwrap();
+        if i == 4 {
+            db.compact().unwrap(); // Cleanup deletes up to an older snapshot.
+        }
     }
     db.compact_and_gc().expect("compact + gc");
     drop(db);

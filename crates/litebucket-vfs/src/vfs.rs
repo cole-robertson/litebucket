@@ -29,6 +29,7 @@ use crate::ltx::{
     encode_ltx_entries_with_key, encode_ltx_with_key, page_checksum, verify_full_ltx,
 };
 use crate::local_snapshot::main_file;
+use crate::restore_base::{self, Runs};
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, PageIndex, PageLocation, SnapshotChunk};
 use parking_lot::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
@@ -2224,14 +2225,19 @@ impl DbInner {
         self.load_index(had_prior_state).map_err(|e| self.no_such_point(e))
     }
 
-    /// What a point in time builds on is gone. A compaction replaces the only snapshot, so that usually
-    /// happens to every point before it.
+    /// What a point in time builds on is gone. That happens to every point before the retention window.
     fn no_such_point(&self, e: VfsError) -> VfsError {
         match (self.pin_txid, e, &self.last_manifest_etag) {
-            (Some(pin), VfsError::S3(S3Error::NotFound(why)), Some((_, oldest))) if pin < *oldest => {
+            (Some(pin), VfsError::S3(S3Error::NotFound(why)), Some((_, live))) if pin < *live => {
+                let history = crate::ops::list_ltx_history_with_store(Arc::clone(&self.s3), &self.prefix);
+                let points = match history.ok().and_then(|h| h.first().map(|f| f.txid)) {
+                    Some(oldest) if oldest > pin => {
+                        format!("The oldest point that can be restored is txid {oldest}")
+                    }
+                    _ => "`litebucket history` lists the points that can be restored".into(),
+                };
                 VfsError::S3(S3Error::Config(format!(
-                    "txid {pin} can't be restored: the snapshot it builds on is gone ({why}). The oldest point \
-                     that can be restored is txid {oldest}"
+                    "txid {pin} can't be restored: the snapshot it builds on is gone ({why}). {points}"
                 )))
             }
             (_, e, _) => e,
@@ -2315,7 +2321,7 @@ impl DbInner {
             };
 
         let require_encrypted = self.require_encrypted();
-        let mut live_txid = 0;
+        let (mut live_txid, mut next_snapshot) = (0, None);
         let mut usable_manifest: Option<SnapshotManifest> = match manifest_res {
             Ok(obj) => {
                 let parsed: SnapshotManifest = serde_json::from_slice(&obj.body).map_err(|e| {
@@ -2332,9 +2338,13 @@ impl DbInner {
                                 "encryption key required to unwrap manifest DEK".into(),
                             ))
                         })?;
-                    let dek = kek
+                    let mut dek = kek
                         .unwrap_dek(wd, &self.prefix)
                         .map_err(|e| VfsError::Ltx(LtxError::Crypto(e)))?;
+                    if self.pin_txid.is_some() {
+                        // Commits from before `rekey --envelope` are under the key itself.
+                        dek = dek.with_previous(kek.clone());
+                    }
                     self.encryption_key = Some(dek.clone());
                     self.dirty_pages.set_encryption_key(Some(dek));
                     self.manifest_wrapped_dek = Some(wd.clone());
@@ -2350,6 +2360,11 @@ impl DbInner {
             Err(S3Error::NotFound(_)) => None,
             Err(e) => return Err(VfsError::S3(e)),
         };
+        if let Some(pin) = self.pin_txid.filter(|pin| *pin < live_txid) {
+            let after;
+            (usable_manifest, after) = restore_base::find(self.s3.as_ref(), &prefix_slash, pin, require_encrypted)?;
+            next_snapshot = Some(after.unwrap_or(live_txid));
+        }
         if usable_manifest.is_none()
             && let Some(ref ov) = self.base_manifest_override
             && self.pin_txid.map(|pin| ov.snapshot_txid <= pin).unwrap_or(true)
@@ -2485,6 +2500,7 @@ impl DbInner {
             }
         }
         let mut merged_later: Vec<String> = Vec::new();
+        let mut spans: Vec<(u64, u64)> = Vec::new();
         for obj in objects {
             let Some(txid) = parse_txid_from_key(&obj.key) else {
                 continue;
@@ -2497,6 +2513,8 @@ impl DbInner {
                     // Only to see whether they cover something that comes before.
                     if ltx_level_from_key(&obj.key) != LtxLevel::L0 {
                         merged_later.push(obj.key);
+                    } else {
+                        spans.push((txid, txid));
                     }
                     continue;
                 }
@@ -2515,7 +2533,6 @@ impl DbInner {
         // Wave 2: fetch legacy snapshot header (if any) + uncompacted LTX entries + optional
         // 1-RTT `boot_pack` concurrently (plus `write_lock.json` if Wave 1 came from prefetch and
         // write-forwarding is active).
-        let mut saw_full_base = usable_manifest.is_some();
         let mut boot_pack_raw: Option<(bytes::Bytes, u32, u64)> = None;
         if !items_to_fetch.is_empty() || boot_pack_to_fetch.is_some() {
             let need_lock_w2 = want_write_lock && !fetched_write_lock;
@@ -2569,6 +2586,14 @@ impl DbInner {
             };
             let keys = items_to_fetch.iter().map(|(key, _)| key.as_str());
             let later = fetch_ltx_headers_batch(&self.s3, &merged_later)?;
+            if let (Some(pin), Some(next), true) = (self.pin_txid, next_snapshot, usable_manifest.is_none()) {
+                let frames = fetched.iter().map(|f| &f.0).chain(later.iter().map(|f| &f.0));
+                spans.extend(frames.map(|hdr| (hdr.min_txid, hdr.max_txid)));
+                if !Runs::new(spans).joins(pin, next) {
+                    let gap = format!("commits between txid {pin} and the snapshot at txid {next}");
+                    return Err(S3Error::NotFound(gap).into());
+                }
+            }
             let later = merged_later.iter().map(String::as_str).zip(later.iter().map(|f| f.0));
             let states = frame_states(&keys.zip(fetched.iter().map(|f| f.0)).chain(later).collect::<Vec<_>>());
             let mut damaged = None;
@@ -2604,19 +2629,8 @@ impl DbInner {
                     validate_snapshot_manifest(&m, &prefix_slash, require_encrypted)?;
                     self.adopt_wrapped_dek(&m)?;
                     self.apply_chunk_manifest(&m, false);
-                    saw_full_base = true;
                     damaged = None; // a whole version: nothing before it matters
                 } else {
-                    if !saw_full_base {
-                        if hdr.min_txid == 1 || hdr.is_snapshot() {
-                            saw_full_base = true;
-                        } else if let Some(pin) = self.pin_txid {
-                            return Err(VfsError::S3(S3Error::Config(format!(
-                                "requested PITR txid {pin} cannot be reconstructed: base snapshot before txid {} was already garbage-collected",
-                                hdr.min_txid
-                            ))));
-                        }
-                    }
                     self.apply_index_to_map(key, &hdr, &pgnos);
                     if let Some(body) = inline_body {
                         inline_candidate_pgnos.extend(pgnos.iter().copied());
@@ -2733,12 +2747,18 @@ impl DbInner {
         // `u64::MAX` asks for the newest one.
         if let Some(pin) = self.pin_txid.filter(|pin| self.current_txid < *pin && *pin != u64::MAX) {
             let reached = self.current_txid;
+            // A compaction since then may have deleted commits, and has kept the snapshot to use instead.
+            if let Some((etag, _)) = &self.last_manifest_etag
+                && self.s3.get_object(&manifest_key)?.etag != *etag
+            {
+                return Err(S3Error::NotFound(format!("commits after txid {reached}")).into());
+            }
             return Err(VfsError::S3(S3Error::Config(if pin > newest_txid {
                 format!("txid {pin} doesn't exist yet, the newest one is txid {reached}")
             } else {
                 format!(
                     "txid {pin} can't be restored: it is no restore point, or was merged with its neighbours. The \
-                     last one before it is txid {reached}. `litebucket history` lists them all"
+                     last one before it is txid {reached}. For others, see `litebucket history`"
                 )
             })));
         }
@@ -3943,6 +3963,7 @@ impl DbInner {
                     }
                     cas_manifest.keep_from(&prev);
                     let cas_bytes = serde_json::to_vec(&cas_manifest).unwrap();
+                    restore_base::keep(self.s3.as_ref(), &mkey, &existing)?;
                     match self.s3.put_if_match(&mkey, cas_bytes, &existing.etag) {
                         Ok(_) => {
                             release_retired_branch_pins(
@@ -4281,6 +4302,8 @@ struct RollupConfig {
     l2_bucket_secs: i64,
     l2_min_age_secs: i64,
     skip_branch_pin_protection: bool,
+    /// The new snapshot is another database. Nothing from before it may stay.
+    another_database: bool,
 }
 
 fn rollup_settings() -> RollupConfig {
@@ -4322,6 +4345,7 @@ fn rollup_settings() -> RollupConfig {
         l2_bucket_secs,
         l2_min_age_secs,
         skip_branch_pin_protection: false,
+        another_database: false,
     }
 }
 
@@ -4518,8 +4542,10 @@ fn merge_and_write_rollup_window(
     header_cache.insert(rollup_key.clone(), merged_hdr);
 
     // Delete all `consumed` superseded source frames ONLY AFTER the immutable rollup frame is durable.
+    // Newest first: whatever stays if we are interrupted still follows on from the commits before it.
     let consumed_keys: Vec<String> = entries[..consumed]
         .iter()
+        .rev()
         .map(|(_, _, k)| k.clone())
         .collect();
     delete_keys_batch(s3.as_ref(), &consumed_keys, fail_on_delete_err)?;
@@ -4724,6 +4750,7 @@ fn rollup_l0_batch_into_l1(
                 header_cache.insert(rollup_key.clone(), merged_hdr);
                 let src_keys: Vec<String> = entries[pos..pos + consumed]
                     .iter()
+                    .rev()
                     .map(|(_, _, k)| k.clone())
                     .collect();
                 delete_keys_batch(s3.as_ref(), &src_keys, fail_on_delete_err)?;
@@ -4981,12 +5008,15 @@ fn gc_and_rollup_ltx_history_with_config(
 
     let mut eligible: Vec<(u64, LtxLevel, String)> = Vec::new();
     let mut protected: Vec<(u64, LtxLevel, String)> = Vec::new();
+    // Branches hold commits back below. What a restore needs follows from the window alone, or a branch
+    // that lives for long would keep every old snapshot.
+    let window_cutoff = if safe_to_delete_orphans { cutoff } else { 0 };
     for obj in ltx_objs {
         let Some(t) = parse_txid_from_key(&obj.key) else {
             continue;
         };
         let level = ltx_level_from_key(&obj.key);
-        if effective_cutoff > 0 && t <= effective_cutoff {
+        if window_cutoff > 0 && t <= window_cutoff {
             eligible.push((t, level, obj.key));
         } else {
             protected.push((t, level, obj.key));
@@ -5067,7 +5097,31 @@ fn gc_and_rollup_ltx_history_with_config(
         }
     };
 
-    let expired_keys: Vec<String> = eligible.drain(..keep_from).map(|(_, _, k)| k).collect();
+    let snap_objs = s3.list_prefix(snapshots_prefix)?;
+    let prefix_slash = snapshots_prefix.strip_suffix("snapshots/").unwrap_or_default();
+    let whole = || match eligible.first().or(protected.first()) {
+        Some((_, _, key)) => Ok(fetch_ltx_header_and_index_store(s3.as_ref(), key)?.0.min_txid <= 1),
+        None => Ok(false),
+    };
+    let floor = if rollup.another_database {
+        restore_base::Floor::all_before(prefix_slash, &snap_objs, snap_txid)
+    } else {
+        restore_base::Floor::new(
+            s3.as_ref(),
+            prefix_slash,
+            &snap_objs,
+            manifest,
+            keep_from.checked_sub(1).map(|i| eligible[i].0),
+            whole,
+        )?
+    };
+    // Before the commits, so that no base is left without the commits after it.
+    delete_keys_batch(s3.as_ref(), &floor.stale, fail_on_delete_err)?;
+    let (expired, kept): (Vec<_>, Vec<_>) =
+        eligible.into_iter().partition(|f| f.0 <= floor.txid && f.0 <= effective_cutoff);
+    let expired_keys: Vec<String> = expired.into_iter().map(|(_, _, k)| k).collect();
+    let (mut eligible, held): (Vec<_>, Vec<_>) = kept.into_iter().partition(|f| f.0 <= effective_cutoff);
+    protected.extend(held);
     stats.deleted_ltx_files += delete_keys_batch(s3.as_ref(), &expired_keys, fail_on_delete_err)?;
 
     // -------------------------------------------------------------------------
@@ -5157,6 +5211,7 @@ fn gc_and_rollup_ltx_history_with_config(
                 cleaned.push(entry);
             }
         }
+        superseded_keys.reverse();
         stats.deleted_ltx_files +=
             delete_keys_batch(s3.as_ref(), &superseded_keys, fail_on_delete_err)?;
         eligible = cleaned;
@@ -5173,6 +5228,7 @@ fn gc_and_rollup_ltx_history_with_config(
         l2_bucket_secs,
         l2_min_age_secs,
         skip_branch_pin_protection,
+        ..
     } = rollup;
     let l1_bucket_ms = l1_bucket_secs.saturating_mul(1_000);
     let l1_min_age_ms = l1_min_age_secs.saturating_mul(1_000);
@@ -5479,7 +5535,6 @@ fn gc_and_rollup_ltx_history_with_config(
     if !skip_live_snap_protection {
         live_snap_keys.extend(replaced.iter().map(|c| c.key.clone()));
     }
-    let snap_objs = s3.list_prefix(snapshots_prefix)?;
     // Separate `.lbp` boot-pack hints from `.ltx` snapshot chunks: `.lbp` files are never
     // referenced by `LTX_FLAG_CHUNK_COMMIT` L0 frames, so keeping them separate prevents
     // superseded boot packs from triggering Pass 3A/3B L0 header scans on every compaction!
@@ -5501,7 +5556,7 @@ fn gc_and_rollup_ltx_history_with_config(
         {
             if obj.key.ends_with(".lbp") {
                 orphan_lbp_keys.push(obj.key);
-            } else {
+            } else if skip_live_snap_protection || !floor.needs_chunk(t, &obj.key) {
                 orphan_candidates.push((t, obj.key));
             }
         }
@@ -7113,6 +7168,7 @@ fn compact_and_gc_detached(
                 }
                 cas_manifest.keep_from(&prev);
                 let cas_bytes = serde_json::to_vec(&cas_manifest).unwrap();
+                restore_base::keep(s3.as_ref(), &mkey, &existing)?;
                 match s3.put_if_match(&mkey, cas_bytes, &existing.etag) {
                     Ok(_) => {
                         release_retired_branch_pins(
@@ -7997,7 +8053,7 @@ impl ReplacedDb {
         crate::ops::fence_write_lock_epoch(s3, ps);
         invalidate_prefetched_prefix(ps);
         // The usual cleanup, with nothing to retain. It keeps what live branches need.
-        gc_and_rollup_ltx_history(
+        gc_and_rollup_ltx_history_with_config(
             s3,
             &format!("{ps}ltx/"),
             &format!("{ps}snapshots/"),
@@ -8008,6 +8064,7 @@ impl ReplacedDb {
             None,
             true,
             false,
+            RollupConfig { another_database: true, ..rollup_settings() },
         )
         .and_then(|_| delete_keys_batch(s3.as_ref(), &self.unpublished, true))
         .map_err(not_removed)?;
@@ -9423,7 +9480,9 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                         }
                         cas_manifest.keep_from(&prev);
                         let cas_json = serde_json::to_vec(&cas_manifest).unwrap();
-                        if s3.put_if_match(&mkey, cas_json, &existing.etag).is_ok() {
+                        if restore_base::keep(s3.as_ref(), &mkey, &existing).is_ok()
+                            && s3.put_if_match(&mkey, cas_json, &existing.etag).is_ok()
+                        {
                             if !observed_prev_parents.is_empty() {
                                 release_retired_branch_pins(
                                     s3.as_ref(),
@@ -18027,6 +18086,7 @@ mod tests {
                 l2_bucket_secs: 3_600,
                 l2_min_age_secs: -7_200,
                 skip_branch_pin_protection: false,
+                another_database: false,
             };
             let store: Arc<dyn BlockingObjectStore> = store.clone();
             gc_and_rollup_ltx_history_with_config(
@@ -18129,8 +18189,11 @@ mod tests {
         for i in 1..=49 {
             conn.execute("INSERT INTO t VALUES (?1, ?2)", rusqlite::params![i, format!("v{i}")])
                 .unwrap();
+            if i == 24 {
+                db.compact().unwrap(); // Cleanup deletes up to an older snapshot: this one, at txid 25.
+            }
         }
-        // First compact creates snapshot at txid=50 (all 50 LTX frames are fresh -> 0 deleted).
+        // Compact creates snapshot at txid=50 (all 50 LTX frames are fresh -> 0 deleted).
         let before_reads =
             mem.gets.load(Ordering::Relaxed) + mem.ranges.load(Ordering::Relaxed);
         let rep = db.compact_and_gc().unwrap();
@@ -18277,6 +18340,7 @@ mod tests {
             l2_bucket_secs: 0,
             l2_min_age_secs: 0,
             skip_branch_pin_protection: false,
+            another_database: false,
         };
         let st1 = gc_and_rollup_ltx_history_with_config(
             &store2,
@@ -18436,6 +18500,7 @@ mod tests {
             l2_bucket_secs: 0,
             l2_min_age_secs: 3_600,
             skip_branch_pin_protection: false,
+            another_database: false,
         };
         let st = gc_and_rollup_ltx_history_with_config(
             &store,
@@ -18850,18 +18915,19 @@ mod tests {
         );
 
         // 5. Phase 1 clock skew: a single backdated newest frame must NOT delete fresh middle frames!
+        // (Not from txid 1: a history that is still whole is kept until there is an older snapshot.)
         let store4: Arc<dyn BlockingObjectStore> = Arc::new(MemStore::default());
         let now_ms = Utc::now().timestamp_millis();
         let old_ms = now_ms - 7_200_000;
         let fresh_ms = now_ms - 60_000;
         let timestamps = [old_ms, fresh_ms, fresh_ms, fresh_ms, old_ms]; // frame 5 skewed old!
         for (i, &t_ms) in timestamps.iter().enumerate() {
-            let tx = (i + 1) as u64;
+            let tx = (i + 11) as u64;
             let raw = encode_ltx(LTX_FLAG_INCREMENTAL, 4096, 1, tx, tx, t_ms, &pages).unwrap();
             store4.put_object(&format!("skew/ltx/{tx:016x}.ltx"), raw).unwrap();
         }
         let dummy_manifest = SnapshotManifest {
-            snapshot_txid: 5,
+            snapshot_txid: 15,
             snapshot_key: String::new(),
             page_size: 4096,
             commit_pages: 1,
@@ -18886,7 +18952,7 @@ mod tests {
             "skew/snapshots/",
             &dummy_manifest,
             Some(&[]),
-            5,
+            15,
             3_600,
             None,
             true,
@@ -18899,13 +18965,14 @@ mod tests {
                 l2_bucket_secs: 0,
                 l2_min_age_secs: 0,
                 skip_branch_pin_protection: false,
+                another_database: false,
             },
         )
         .unwrap();
-        assert_eq!(gc_res.deleted_ltx_files, 1, "only truly expired frame 1 may be deleted");
-        assert!(store4.get_object("skew/ltx/0000000000000002.ltx").is_ok());
-        assert!(store4.get_object("skew/ltx/0000000000000003.ltx").is_ok());
-        assert!(store4.get_object("skew/ltx/0000000000000004.ltx").is_ok());
+        assert_eq!(gc_res.deleted_ltx_files, 1, "only truly expired frame 11 may be deleted");
+        assert!(store4.get_object("skew/ltx/000000000000000c.ltx").is_ok());
+        assert!(store4.get_object("skew/ltx/000000000000000d.ltx").is_ok());
+        assert!(store4.get_object("skew/ltx/000000000000000e.ltx").is_ok());
     }
 
     #[test]
@@ -22828,6 +22895,7 @@ mod tests {
             .execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a');")
             .unwrap();
         db.conn().execute("INSERT INTO t VALUES (2, 'b')", []).unwrap();
+        db.compact().unwrap(); // Cleanup deletes up to an older snapshot.
         db.conn().execute("INSERT INTO t VALUES (3, 'c')", []).unwrap();
         db.compact_and_gc().unwrap();
         // `ltx/0000...0001.ltx` was GC'd, leaving `manifest.json` + snapshots!
@@ -23687,6 +23755,7 @@ mod tests {
                 l2_bucket_secs: 3_600,
                 l2_min_age_secs: 3_600,
                 skip_branch_pin_protection: false,
+                another_database: false,
             },
         )
         .unwrap();

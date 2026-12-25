@@ -148,6 +148,8 @@ fn whole(db: &S3SqliteDb) -> Result<i64, String> {
 fn compact_and_commit(bucket: &Arc<Bucket>, retain: u64) -> impl FnOnce() + Send + 'static {
     let peer = open(bucket, |o| o.retain_txids = retain).unwrap();
     move || {
+        peer.compact().unwrap(); // Cleanup deletes up to an older snapshot.
+        commit(&peer, retain);
         peer.compact_and_gc().unwrap();
         commit(&peer, 1);
     }
@@ -172,7 +174,7 @@ fn a_compaction_between_the_manifest_and_the_listing_leaves_no_hole() {
                 bucket.on_list(1, compact_and_commit(&bucket, kept));
                 let cold = open(&bucket, |_| {}).map_err(|e| e.to_string()).and_then(|db| whole(&db));
                 assert!(bucket.hooks_ran());
-                if cold != Ok(tail as i64 + 10) {
+                if cold != Ok((tail + 10 + kept) as i64) {
                     wrong.push(format!("kept={kept} serial={serial} compacted_before={compacted_before}: {cold:?}"));
                 }
             }
@@ -192,7 +194,7 @@ fn a_compaction_between_the_listing_and_the_commits_does_not_fail_the_open() {
         bucket.on_frame(compact_and_commit(&bucket, kept));
         let cold = open(&bucket, |_| {}).unwrap();
         assert!(bucket.hooks_ran());
-        assert_eq!(whole(&cold), Ok(tail as i64 + 10), "kept={kept}");
+        assert_eq!(whole(&cold), Ok((tail + 10 + kept) as i64), "kept={kept}");
     }
 }
 
@@ -222,7 +224,9 @@ fn a_compaction_during_a_reload_leaves_no_hole() {
             o.refresh_interval_ms = 20;
         })
         .unwrap();
-        commit(&db, 9);
+        commit(&db, 8);
+        db.compact().unwrap(); // Cleanup deletes up to an older snapshot.
+        commit(&db, 1);
         open(&bucket, |o| o.retain_txids = 1).unwrap().compact_and_gc().unwrap();
         commit(&db, 9);
         bucket.on_list(2, compact_and_commit(&bucket, 1));
@@ -230,7 +234,7 @@ fn a_compaction_during_a_reload_leaves_no_hole() {
             let deadline = Instant::now() + Duration::from_secs(20);
             loop {
                 match whole(&behind) {
-                    Ok(28) => break,
+                    Ok(29) => break,
                     Ok(9) => {}
                     // The commits its old version was made of are gone.
                     Err(e) if e.contains("disk I/O error") || e.contains("locked") => {}
@@ -241,7 +245,7 @@ fn a_compaction_during_a_reload_leaves_no_hole() {
             }
         } else {
             behind.catch_up().unwrap();
-            assert_eq!(whole(&behind), Ok(28));
+            assert_eq!(whole(&behind), Ok(29));
         }
         assert!(bucket.hooks_ran());
     }

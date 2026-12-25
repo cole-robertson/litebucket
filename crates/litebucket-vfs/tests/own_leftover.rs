@@ -194,6 +194,19 @@ fn lose(c: &Connection, work: Work) {
     };
 }
 
+/// Cleanup deletes up to an old snapshot that was kept. This makes one of now, and nobody notices.
+fn keep_a_snapshot(bucket: &Bucket, db: &S3SqliteDb) {
+    let live = "app/manifest.json";
+    let before = bucket.objects.lock().unwrap().get(live).cloned();
+    let txid = db.compact().unwrap().snapshot_txid;
+    let mut objects = bucket.objects.lock().unwrap();
+    let kept = match before {
+        Some(before) => objects.insert(live.into(), before),
+        None => objects.remove(live),
+    };
+    objects.insert(format!("app/snapshots/base-{txid:016x}.manifest"), kept.unwrap());
+}
+
 fn theirs(db: &S3SqliteDb, i: usize) {
     match i {
         0 => db.conn().execute("UPDATE t SET v = printf('%-200s', 'theirs') WHERE id = 1", []).unwrap(),
@@ -238,6 +251,9 @@ fn scene(batched: bool, work: Work, refresh: Refresh, fails: &'static str) -> Sc
             other.compact_and_gc().unwrap();
         }
         theirs(&other, i);
+        if i == 0 {
+            keep_a_snapshot(&bucket, &other);
+        }
     }
     let last = format!("get app/ltx/{:016x}.ltx", txid + before as u64);
     let held = (refresh != Refresh::PutAside).then(|| behind_node.hold(last.clone()));
@@ -388,6 +404,9 @@ fn an_upload_that_outlives_the_lease() {
     let other = open(&Node::new(&bucket), lease);
     for i in 0..3 {
         theirs(&other, i);
+        if i == 0 {
+            keep_a_snapshot(&bucket, &other);
+        }
     }
     let (is_there, finish) = node.hold(format!("get app/ltx/{:016x}.ltx", txid + 3));
     start.send(()).unwrap();
@@ -431,6 +450,7 @@ fn a_reload_that_ends_after_the_next_failed_commit() {
         let freed = format!("app/ltx/{:016x}.ltx", txid + 1);
         // So big that a reload doesn't fetch the pages with it.
         other.conn().execute_batch(&format!("BEGIN; UPDATE t SET v = printf('%-200s', 'theirs again') WHERE id = 1; DELETE FROM z; {FILL} COMMIT")).unwrap();
+        keep_a_snapshot(&bucket, &other);
         theirs(&other, 100);
         theirs(&other, 101);
         let (is_there, finish) = node.hold(format!("get app/ltx/{:016x}.ltx", txid + 3));
