@@ -1951,7 +1951,7 @@ impl DbInner {
         let before = LoadedIndex::take(self);
         let had_prior_state = before.current_txid > 0 || before.commit_pages > 0;
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.load_index(had_prior_state)
+            self.load_index_retrying(had_prior_state)
         }));
         if matches!(res, Ok(Ok(()))) {
             // Anything fetched before this reload is older than it.
@@ -1965,8 +1965,27 @@ impl DbInner {
         })
     }
 
+    /// Starts over when a cleanup deleted commits it was about to read. A compaction publishes its
+    /// manifest before it deletes anything, so if that is still the same one, they are really gone.
+    fn load_index_retrying(&mut self, had_prior_state: bool) -> Result<(), VfsError> {
+        let mut tried = None;
+        for _ in 0..8 {
+            match self.load_index(had_prior_state) {
+                Err(VfsError::S3(S3Error::NotFound(gone)))
+                    if tried.as_ref() != Some(&self.last_manifest_etag) =>
+                {
+                    warn!(prefix = %self.prefix, %gone, "history moved while loading; starting over");
+                    tried = Some(self.last_manifest_etag.clone());
+                }
+                res => return res,
+            }
+        }
+        self.load_index(had_prior_state)
+    }
+
     /// Pages in L1 belong to the version before until the new index is complete.
     fn load_index(&mut self, had_prior_state: bool) -> Result<(), VfsError> {
+        self.page_index = PageIndex::new(self.page_size);
         self.last_committed_change_counter = None;
         self.current_txid = 0;
         self.commit_pages = 0;
@@ -2307,15 +2326,7 @@ impl DbInner {
                     }
                     continue;
                 }
-                if self.pin_txid.is_some()
-                    && hdr.min_txid > self.current_txid.saturating_add(1)
-                    && !hdr.is_chunk_commit()
-                    && !hdr.is_snapshot()
-                {
-                    return Err(VfsError::S3(S3Error::Config(
-                        "gap in pinned LTX history".into(),
-                    )));
-                }
+                check_follows(key, &hdr, self.current_txid)?;
                 if hdr.is_chunk_commit() {
                     let body = match inline_body {
                         Some(b) => b,
@@ -9337,6 +9348,17 @@ fn spawn_background_catch_up(inner: Arc<Mutex<DbInner>>) {
     enqueue_global_bg_task(GlobalBgTask::Refresh(inner, flag));
 }
 
+/// Fail when commits between `current_txid` and the frame at `key` are missing. The manifest and the
+/// listing are read at different moments, and another node's cleanup can land in between.
+fn check_follows(key: &str, hdr: &LtxHeader, current_txid: u64) -> Result<(), VfsError> {
+    let next = current_txid.saturating_add(1);
+    if hdr.min_txid <= next || hdr.is_chunk_commit() || hdr.is_snapshot() {
+        return Ok(());
+    }
+    let last = hdr.min_txid - 1;
+    Err(VfsError::S3(S3Error::NotFound(format!("no commits for txid {next}..={last}, before {key}"))))
+}
+
 /// Build a complete `PreloadedRemoteSnapshot` entirely OFF-LOCK (never holding `DbInner`'s mutex!)
 /// so background gap reloads (after peer compaction + GC) NEVER stall warm readers and NEVER tear
 /// an active reader's B-tree scan!
@@ -9492,6 +9514,7 @@ fn fetch_full_index_off_lock(
                 }
                 continue;
             }
+            check_follows(key, &hdr, current_txid)?;
             if hdr.is_chunk_commit() {
                 let body = match inline_body {
                     Some(b) => b,
