@@ -87,6 +87,43 @@ class TestLiteBucketPython(unittest.TestCase):
         self.assertNotRegex(str(raised.exception), "(?i)busy|locked|412")
         conn.close()
 
+    def test_a_writer_without_the_lease_is_told_when_somebody_has_one(self) -> None:
+        prefix = f"py-lease/{uuid.uuid4()}"
+        first = litebucket.open_database(prefix)
+        first.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+        first.close()
+        # Every connection reads, or commits twice. There is one warning per process at most.
+        script = (
+            "import litebucket, sys\n"
+            "for _ in range(2):\n"
+            "    c = litebucket.open_database(sys.argv[1], **eval(sys.argv[2]))\n"
+            "    c.execute('SELECT count(*) FROM t').fetchone()\n"
+            "    for _ in range(int(sys.argv[3])):\n"
+            "        c.execute('INSERT INTO t DEFAULT VALUES'); c.commit()\n"
+            "    c.close()\n"
+        )
+
+        args = [sys.executable, "-c", script, prefix]
+
+        def warnings(commits: int, **options: object) -> int:
+            command = [*args, repr(options), str(commits)]
+            done = subprocess.run(command, check=True, cwd=PKG_ROOT, capture_output=True, text=True)
+            return done.stderr.count("set LITEBUCKET_WRITE_LEASE=1 here too, or commits can be lost")
+
+        self.assertEqual(warnings(2), 0, "nobody has the lease")
+        app = litebucket.open_database(prefix, sync="batched", write_lease=True)
+        app.execute("INSERT INTO t DEFAULT VALUES")
+        app.commit()
+        self.assertEqual(warnings(0), 0, "it only reads")
+        self.assertEqual(warnings(2), 1)
+        # Nobody reads its stderr any more. That must not fail the commit.
+        read_end, write_end = os.pipe()
+        os.close(read_end)
+        subprocess.run([*args, "{}", "2"], check=True, cwd=PKG_ROOT, stderr=write_end)
+        os.close(write_end)
+        self.assertEqual(warnings(2, write_lease=True), 0)
+        app.close()
+
     def test_uri_builder_and_url_parser(self) -> None:
         self.assertEqual(
             litebucket.database_uri("app/main", sync="strict", ram_cache_mb=64),
