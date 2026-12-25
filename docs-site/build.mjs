@@ -20,16 +20,16 @@ const SITE = 'https://litebucket.dev';
 const VERSION = '0.8.0'; // laravel-litebucket
 const CLI_VERSION = '0.6.0'; // litebucket
 const GEM_VERSION = '0.6.0'; // litebucket RubyGem
-const NODE_VERSION = '0.6.0'; // litebucket npm
-const PYTHON_VERSION = '0.6.0'; // litebucket PyPI
+const NODE_VERSION = '0.6.0'; // litebucket for Node.js
+const PYTHON_VERSION = '0.6.0'; // litebucket for Python
 const LINKS = {
   demo: 'https://demo.litebucket.dev',
   github: 'https://github.com/cole-robertson/litebucket',
   crates: 'https://crates.io/crates/laravel-litebucket',
   cratesCli: 'https://crates.io/crates/litebucket',
   rubygems: 'https://rubygems.org/gems/litebucket',
-  npm: 'https://www.npmjs.com/package/litebucket',
-  pypi: 'https://pypi.org/project/litebucket/',
+  // Not on npm or PyPI yet: the files are attached to each release.
+  releases: 'https://github.com/cole-robertson/litebucket/releases/latest',
   docsrs: 'https://docs.rs/laravel-litebucket',
   tenanted: 'https://tenanted.dev',
   laravelRust: 'https://github.com/laravel/rust-framework',
@@ -1067,8 +1067,7 @@ ${css}
         <li><a href="${LINKS.docsrs}" rel="noopener">API reference (docs.rs)</a></li>
         <li><a href="${LINKS.crates}" rel="noopener">crates.io</a></li>
         <li><a href="${LINKS.rubygems}" rel="noopener">RubyGems</a></li>
-        <li><a href="${LINKS.npm}" rel="noopener">npm (Node 24)</a></li>
-        <li><a href="${LINKS.pypi}" rel="noopener">PyPI (Python 3)</a></li>
+        <li><a href="${LINKS.releases}" rel="noopener">Node 24 &amp; Python 3 (release files)</a></li>
         <li><a href="${LINKS.github}" rel="noopener">GitHub</a></li>
         <li><a href="/llms.txt">llms.txt</a></li>
       </ul>
@@ -1091,8 +1090,7 @@ ${sectionHtml}
       <li><a href="${LINKS.crates}" rel="noopener">laravel-litebucket (crates.io)</a></li>
       <li><a href="${LINKS.cratesCli}" rel="noopener">litebucket CLI (crates.io)</a></li>
       <li><a href="${LINKS.rubygems}" rel="noopener">litebucket (RubyGems)</a></li>
-      <li><a href="${LINKS.npm}" rel="noopener">litebucket (npm)</a></li>
-      <li><a href="${LINKS.pypi}" rel="noopener">litebucket (PyPI)</a></li>
+      <li><a href="${LINKS.releases}" rel="noopener">Node.js &amp; Python (release files)</a></li>
       <li><a href="${LINKS.github}" rel="noopener">GitHub</a></li>
     </ul></div>
     <div class="footer-col"><h4>Resources</h4><ul>
@@ -1105,7 +1103,7 @@ ${sectionHtml}
       <li><a href="/llms-full.txt">llms-full.txt</a></li>
     </ul></div>
   </div>
-  <div class="footer-base"><span>laravel-litebucket v${VERSION} · litebucket CLI v${CLI_VERSION} · RubyGem v${GEM_VERSION} · npm v${NODE_VERSION} · PyPI v${PYTHON_VERSION}</span><span>Not an official Laravel project.</span></div>
+  <div class="footer-base"><span>laravel-litebucket v${VERSION} · litebucket CLI v${CLI_VERSION} · RubyGem v${GEM_VERSION} · Node.js v${NODE_VERSION} · Python v${PYTHON_VERSION}</span><span>Not an official Laravel project.</span></div>
 </footer>
 
 <div class="search-overlay" id="search" hidden>

@@ -8,7 +8,7 @@ Stock upstream SQLite with **Git-like branching, row-level diffs, column-level 3
 - **Live Demos (Laravel Cloud + Cloudflare R2):**
   - **Laravel for Rust + `laravel-tenanted`:** [demo.litebucket.dev](https://demo.litebucket.dev) ([source](https://github.com/cole-robertson/litebucket-laravel-demo))
   - **Ruby on Rails 8 + Inertia (0 local SQLite files):** [litebucket-rails-demo](https://litebucket-rails-demo-production-4vmbpk.laravel.cloud) ([source](https://github.com/cole-robertson/litebucket-rails-demo))
-- **Packages (`v0.8.0`):** [crates.io](https://crates.io/crates/litebucket) (`0.6.0`) · [RubyGems](https://rubygems.org/gems/litebucket) (`0.6.0`) · [npm](https://www.npmjs.com/package/litebucket) (`0.6.0`) · [PyPI](https://pypi.org/project/litebucket/) (`0.6.0`) · [`laravel-litebucket`](https://crates.io/crates/laravel-litebucket) (`0.8.0`)
+- **Packages (`v0.8.0`):** [crates.io](https://crates.io/crates/litebucket) (`0.6.0`) · [RubyGems](https://rubygems.org/gems/litebucket) (`0.6.0`) · [`laravel-litebucket`](https://crates.io/crates/laravel-litebucket) (`0.8.0`) · Node.js and Python (`0.6.0`): [files on the GitHub release](https://github.com/cole-robertson/litebucket/releases/latest), **not on npm or PyPI yet**
 - **Multi-Tenant Partner:** [laravel-tenanted](https://tenanted.dev)
 
 ## Run a job against a writable production snapshot

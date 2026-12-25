@@ -5,8 +5,8 @@
 - Crate: https://crates.io/crates/laravel-litebucket (`0.8.0`)
 - CLI Crate: https://crates.io/crates/litebucket (`0.6.0`)
 - RubyGem: https://rubygems.org/gems/litebucket (`0.6.0`)
-- npm (Node.js 24+): https://www.npmjs.com/package/litebucket (`0.6.0`, prebuilt native addons + `./middleware` + `./adapters`)
-- PyPI (Python 3.9+): https://pypi.org/project/litebucket/ (`0.6.0`, prebuilt wheels + `litebucket.middleware` + `litebucket.adapters`)
+- Node.js 24+ (`0.6.0`, prebuilt native addons + `./middleware` + `./adapters`): not on npm yet. Files: https://github.com/cole-robertson/litebucket/releases/latest
+- Python 3.9+ (`0.6.0`, prebuilt wheels + `litebucket.middleware` + `litebucket.adapters`): not on PyPI yet. Files: https://github.com/cole-robertson/litebucket/releases/latest
 - Docs: https://litebucket.dev
 - Interactive Playground: https://litebucket.dev/playground/
 - AI Agents: https://litebucket.dev/agents/
