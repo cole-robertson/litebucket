@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -1519,6 +1520,27 @@ struct FastReadState {
     shared_cache: Option<(u64, SharedRamCache)>,
 }
 
+/// A connection reads the list of tables again only if the version of the schema, in page 1, is another one
+/// than before. But a database that replaces another one can have the same version, and its tables in other
+/// places. So SQLite sees the version plus this, once more after each replacement and each reload. The bucket
+/// always has the real one.
+///
+/// It is odd, so no shift comes back before there were 2^32 of them: a connection can wait in the pool for as
+/// long as it likes. And it is 2^32 divided by the golden ratio: none of the first million shifts is closer than
+/// 1637 to where they started.
+const SCHEMA_SHIFT: u32 = 0x9E37_79B1;
+
+/// `start` is what SQLite reads or writes at the start of the file.
+fn schema_version_of(start: &[u8]) -> Option<u32> {
+    start.get(40..)?.first_chunk().map(|version| u32::from_be_bytes(*version))
+}
+
+fn shift_schema_version(start: &mut [u8], shift: u32) {
+    if let Some(version) = schema_version_of(start) {
+        start[40..44].copy_from_slice(&version.wrapping_add(shift).to_be_bytes());
+    }
+}
+
 /// What a reload replaces, to put back when it fails.
 struct LoadedIndex {
     page_index: PageIndex,
@@ -1635,6 +1657,8 @@ struct DbInner {
     cold_scatter_warnings: u64,
     range_latency: RangeLatencyStats,
     last_manifest_etag: Option<(String, u64)>,
+    /// See [`SCHEMA_SHIFT`].
+    schema_shift: u32,
     /// `(snapshot_txid, db_checksum)` recorded from the latest loaded `SnapshotManifest` for
     /// end-to-end whole-database verification during `pull` / `verify`.
     last_manifest_db_checksum: Option<(u64, u64)>,
@@ -1869,6 +1893,11 @@ impl DbInner {
         self.sync_fast_read();
     }
 
+    /// The pages that come next don't follow from the ones before, commit by commit. See [`SCHEMA_SHIFT`].
+    fn shift_schema(&mut self) {
+        self.schema_shift = self.schema_shift.wrapping_add(SCHEMA_SHIFT);
+    }
+
     /// `rekey --envelope` publishes a database's first wrapped key in the commit it encrypts. Until
     /// `manifest.json` has it as well, this is the only place to find it.
     fn adopt_wrapped_dek(&mut self, manifest: &SnapshotManifest) -> Result<(), VfsError> {
@@ -1919,6 +1948,9 @@ impl DbInner {
             // Chunk commit replaced one or more 16 MB chunks: clear L1 so no stale page survives.
             self.cache.clear();
             self.last_committed_change_counter = None;
+        }
+        if !is_initial {
+            self.shift_schema();
         }
         self.last_compacted_txid = self.last_compacted_txid.max(manifest.snapshot_txid);
         self.pager_reset_gen = self.pager_reset_gen.wrapping_add(1);
@@ -1977,6 +2009,7 @@ impl DbInner {
         self.current_txid = snap.current_txid;
         self.last_compacted_txid = self.last_compacted_txid.max(snap.last_compacted_txid);
         self.object_tags = snap.object_tags;
+        self.shift_schema();
         if !self.mutant_hooks.skip_cache_invalidation {
             self.cache.clear();
             self.last_committed_change_counter = None;
@@ -2087,6 +2120,9 @@ impl DbInner {
         if matches!(res, Ok(Ok(()))) {
             // Anything fetched before this reload is older than it.
             self.pending_refresh = None;
+            if had_prior_state {
+                self.shift_schema();
+            }
         } else {
             before.put_back(self);
         }
@@ -12760,6 +12796,7 @@ impl DbInner {
             cold_scatter_warnings: 0,
             range_latency: RangeLatencyStats::default(),
             last_manifest_etag: None,
+            schema_shift: 0,
             last_manifest_db_checksum: None,
             dirty_pages: {
                 let mut dbuf = DirtyPageBuffer::new_with_key(
@@ -13942,7 +13979,8 @@ unsafe extern "C" fn main_read(
 
         // Zero-mutex concurrent warm L1 read fast path (shared `RwLock::read` into SharedRamCache):
         // Multiple pooled reader threads execute in parallel across cores without acquiring `Mutex<DbInner>`!
-        if f.lock_level == ffi::SQLITE_LOCK_SHARED && (f.recorded_data_read || is_header_version_probe) {
+        // Not page 1: its schema version may have to be shifted.
+        if i_ofst != 0 && f.lock_level == ffi::SQLITE_LOCK_SHARED && (f.recorded_data_read || is_header_version_probe) {
             let fr = state.lock_fast_read();
             if let Some(fr) = fr
                 && fr.enabled
@@ -13957,9 +13995,6 @@ unsafe extern "C" fn main_read(
                     let avail = (total_bytes - req_start).min(req_len as u64) as usize;
                     if pool.copy_range_fast(db_id, page_size, req_start, avail, out) {
                         state.fast_read_hits.fetch_add(1, Ordering::Relaxed);
-                        if i_ofst == 0 && avail >= 100 && f.last_seen_reset_gen != f.shared_reset_gen {
-                            f.last_seen_reset_gen = f.shared_reset_gen;
-                        }
                         if avail < req_len {
                             out[avail..].fill(0);
                             return ffi::SQLITE_IOERR_SHORT_READ;
@@ -14169,6 +14204,9 @@ unsafe extern "C" fn main_read(
             // the generation observed when `SHARED` was acquired so `RESERVED` never livelocks.
             f.last_seen_reset_gen = f.shared_reset_gen;
         }
+        if i_ofst == 0 {
+            shift_schema_version(&mut out[..avail], g.schema_shift);
+        }
 
         if avail < req_len {
             out[avail..].fill(0);
@@ -14201,8 +14239,11 @@ unsafe extern "C" fn main_write(
         if state.is_inherited() {
             return ffi::SQLITE_IOERR_WRITE;
         }
-        let src = unsafe { std::slice::from_raw_parts(buf as *const u8, i_amt as usize) };
+        let mut src = Cow::Borrowed(unsafe { std::slice::from_raw_parts(buf as *const u8, i_amt as usize) });
         let mut g = state.inner.lock();
+        if i_ofst == 0 && g.schema_shift != 0 {
+            shift_schema_version(src.to_mut(), g.schema_shift.wrapping_neg());
+        }
         if g.pin_txid.is_some() {
             return ffi::SQLITE_READONLY;
         }
@@ -14212,7 +14253,7 @@ unsafe extern "C" fn main_write(
         if g.failed_sync_in_txn && !g.mutant_hooks.disable_rollback_sync_suppression {
             // Ignore rollback page restorations after a failed xSync so local state stays pristine.
             let pgno = (i_ofst as u64 / g.page_size.max(1) as u64) as u32 + 1;
-            if g.has_page(pgno, src) {
+            if g.has_page(pgno, &src) {
                 g.lost_pages.remove(&pgno);
             } else {
                 g.lost_pages.insert(pgno);
@@ -15816,6 +15857,7 @@ fn open_dynamic_uri_state(
         cold_scatter_warnings: 0,
         range_latency: RangeLatencyStats::default(),
         last_manifest_etag: None,
+        schema_shift: 0,
         last_manifest_db_checksum: None,
         dirty_pages: DirtyPageBuffer::new_with_key(
             DEFAULT_PAGE_SIZE,
@@ -18962,6 +19004,17 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0))
             .unwrap();
         assert_eq!(total, 401);
+    }
+
+    /// In a small database every commit of others can be a shift. A connection that waits in the pool must not
+    /// get a version again that it had before, or one that changes to the tables lead to.
+    #[test]
+    fn the_shift_does_not_come_back() {
+        let mut shift = 0u32;
+        for n in 1..1_000_000 {
+            shift = shift.wrapping_add(SCHEMA_SHIFT);
+            assert!(shift.min(shift.wrapping_neg()) > 1_000, "{n} shifts: {shift}");
+        }
     }
 
     #[test]
