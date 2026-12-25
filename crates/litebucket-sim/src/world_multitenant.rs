@@ -103,6 +103,7 @@ pub fn run_multitenant_world(
     s3.set_faults(SimFaultConfig {
         error_503_per_mille: 0,
         ambiguous_put_per_mille: 0,
+        late_put_per_mille: 0,
         ..faults
     });
     for &t in &TENANTS {
@@ -330,6 +331,7 @@ pub fn run_multitenant_world(
     s3.set_faults(SimFaultConfig {
         error_503_per_mille: 0,
         ambiguous_put_per_mille: 0,
+        late_put_per_mille: 0,
         ..faults
     });
     while let Some((qt, juid)) = pending_queue.pop_front() {
@@ -441,6 +443,8 @@ pub fn run_multitenant_world(
             "s3_412s": s3_stats.precondition_failures,
             "injected_503s": s3_stats.injected_503s,
             "injected_ambiguous_puts": s3_stats.injected_ambiguous_puts,
+            "injected_late_puts": s3_stats.injected_late_puts,
+            "late_puts_landed": s3_stats.late_puts_landed,
         }),
         trace: trace.lines,
     }

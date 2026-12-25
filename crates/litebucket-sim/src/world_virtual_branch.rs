@@ -86,6 +86,7 @@ pub fn run_virtual_branch_world(
     s3.set_faults(SimFaultConfig {
         error_503_per_mille: 0,
         ambiguous_put_per_mille: 0,
+        late_put_per_mille: 0,
         ..faults
     });
     let boot_store = s3.node_view("boot", true);
@@ -171,6 +172,7 @@ pub fn run_virtual_branch_world(
                     s3.set_faults(SimFaultConfig {
                         error_503_per_mille: 0,
                         ambiguous_put_per_mille: 0,
+                        late_put_per_mille: 0,
                         ..faults
                     });
                     if let Ok(fresh) = open_db(s3.node_view("parent-recover", true), parent_prefix, vfs_mutants) {
@@ -194,6 +196,7 @@ pub fn run_virtual_branch_world(
                     s3.set_faults(SimFaultConfig {
                         error_503_per_mille: 0,
                         ambiguous_put_per_mille: 0,
+                        late_put_per_mille: 0,
                         ..faults
                     });
                     if let Ok(fresh) = open_db(s3.node_view("parent-gc-rec", true), parent_prefix, vfs_mutants) {
@@ -276,6 +279,7 @@ pub fn run_virtual_branch_world(
                     s3.set_faults(SimFaultConfig {
                         error_503_per_mille: 0,
                         ambiguous_put_per_mille: 0,
+                        late_put_per_mille: 0,
                         ..faults
                     });
                     if let Ok(fresh) = open_db(s3.node_view("branch-rec", true), &pfx, vfs_mutants)
@@ -295,6 +299,7 @@ pub fn run_virtual_branch_world(
             s3.set_faults(SimFaultConfig {
                 error_503_per_mille: 0,
                 ambiguous_put_per_mille: 0,
+                late_put_per_mille: 0,
                 ..faults
             });
             match open_db(s3.node_view("cold-verify", true), &pfx, vfs_mutants) {
@@ -327,6 +332,7 @@ pub fn run_virtual_branch_world(
             s3.set_faults(SimFaultConfig {
                 error_503_per_mille: 0,
                 ambiguous_put_per_mille: 0,
+                late_put_per_mille: 0,
                 ..faults
             });
             let pin_objs = s3
@@ -397,6 +403,7 @@ pub fn run_virtual_branch_world(
     s3.set_faults(SimFaultConfig {
         error_503_per_mille: 0,
         ambiguous_put_per_mille: 0,
+        late_put_per_mille: 0,
         ..faults
     });
     drop(parent_db);
@@ -606,6 +613,8 @@ pub fn run_virtual_branch_world(
             "s3_412s": s3_stats.precondition_failures,
             "injected_503s": s3_stats.injected_503s,
             "injected_ambiguous_puts": s3_stats.injected_ambiguous_puts,
+            "injected_late_puts": s3_stats.injected_late_puts,
+            "late_puts_landed": s3_stats.late_puts_landed,
         }),
     }
 }
