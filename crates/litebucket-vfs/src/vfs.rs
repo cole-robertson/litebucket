@@ -10144,7 +10144,13 @@ fn flush_staged_unlocked_impl(
             // It has not landed so far, but still can. Send the same bytes again: whichever of the
             // two lands, it is this flush, and newer commits go to the next txid.
             match s3_p.put_if_none_match(&key_p, flush_p.ltx.to_vec()) {
-                Ok(_) | Err(S3Error::PreconditionFailed(_)) => {
+                // S3 has it, so there is nothing to read back: a read that fails would leave it in doubt.
+                Ok(_) => {
+                    let hdr = LtxHeader::decode(&flush_p.ltx)?;
+                    let index = &flush_p.ltx[LTX_HEADER_SIZE..LTX_HEADER_SIZE + hdr.index_byte_len()];
+                    found = Ok((hdr, decode_index(&hdr, index)?));
+                }
+                Err(S3Error::PreconditionFailed(_)) => {
                     found = fetch_ltx_header_and_index_store(s3_p.as_ref(), &key_p);
                 }
                 Err(e) => return Err(VfsError::S3(e)),
