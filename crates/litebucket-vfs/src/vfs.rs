@@ -2182,6 +2182,7 @@ impl DbInner {
             };
 
         let require_encrypted = self.require_encrypted();
+        let mut live_txid = 0;
         let mut usable_manifest: Option<SnapshotManifest> = match manifest_res {
             Ok(obj) => {
                 let parsed: SnapshotManifest = serde_json::from_slice(&obj.body).map_err(|e| {
@@ -2218,6 +2219,7 @@ impl DbInner {
                 if !obj.etag.is_empty() {
                     self.last_manifest_etag = Some((obj.etag.clone(), parsed.snapshot_txid));
                 }
+                live_txid = parsed.snapshot_txid;
                 Some(parsed)
                     .filter(|m| self.pin_txid.map(|pin| m.snapshot_txid <= pin).unwrap_or(true))
             }
@@ -2253,6 +2255,7 @@ impl DbInner {
 
         let mut objects = list_res?;
         objects.sort_by(|a, b| a.key.cmp(&b.key));
+        let newest_txid = objects.last().and_then(|o| parse_txid_from_key(&o.key)).unwrap_or(0).max(live_txid);
 
         // Brand-new envelope-encrypted DB (no manifest.json and no LTX frames yet):
         // generate a random 256-bit DEK wrapped by the user's KEK so all future KEK rotations take 1 PUT!
@@ -2357,6 +2360,7 @@ impl DbInner {
                 has_legacy_snapshot = true;
             }
         }
+        let mut merged_later: Vec<String> = Vec::new();
         for obj in objects {
             let Some(txid) = parse_txid_from_key(&obj.key) else {
                 continue;
@@ -2366,11 +2370,11 @@ impl DbInner {
             }
             if let Some(pin) = self.pin_txid
                 && txid > pin {
-                    // Only to see whether the one before is a stray.
+                    // Only to see whether they cover something that comes before.
                     if ltx_level_from_key(&obj.key) != LtxLevel::L0 {
-                        items_to_fetch.push((obj.key, None));
+                        merged_later.push(obj.key);
                     }
-                    break;
+                    continue;
                 }
             let inline_sz = if obj.size > 0
                 && obj.size <= INLINE_LTX_MAX_BYTES
@@ -2440,7 +2444,9 @@ impl DbInner {
                 }
             };
             let keys = items_to_fetch.iter().map(|(key, _)| key.as_str());
-            let states = frame_states(&keys.zip(fetched.iter().map(|f| f.0)).collect::<Vec<_>>());
+            let later = fetch_ltx_headers_batch(&self.s3, &merged_later)?;
+            let later = merged_later.iter().map(String::as_str).zip(later.iter().map(|f| f.0));
+            let states = frame_states(&keys.zip(fetched.iter().map(|f| f.0)).chain(later).collect::<Vec<_>>());
             let mut damaged = None;
             for (idx, (hdr, pgnos, inline_body)) in fetched.into_iter().enumerate() {
                 let key = &items_to_fetch[idx].0;
@@ -2455,7 +2461,7 @@ impl DbInner {
                     }
                     continue;
                 }
-                if states[idx] == FrameState::Stray || self.pin_txid.is_some_and(|pin| hdr.max_txid > pin) {
+                if states[idx] == FrameState::Covered {
                     continue;
                 }
                 if states[idx] == FrameState::Damaged {
@@ -2599,6 +2605,19 @@ impl DbInner {
                     "requested PITR txid {pin} is unavailable or has already been garbage-collected"
                 ))));
             }
+        // Never an older version without a word. Merging takes points away, also while we are loading.
+        // `u64::MAX` asks for the newest one.
+        if let Some(pin) = self.pin_txid.filter(|pin| self.current_txid < *pin && *pin != u64::MAX) {
+            let reached = self.current_txid;
+            return Err(VfsError::S3(S3Error::Config(if pin > newest_txid {
+                format!("txid {pin} doesn't exist yet, the newest one is txid {reached}")
+            } else {
+                format!(
+                    "txid {pin} can't be restored: it is no restore point, or was merged with its neighbours. The \
+                     last one before it is txid {reached}. `litebucket history` lists them all"
+                )
+            })));
+        }
         if want_write_lock
             && !fetched_write_lock
             && let Ok(obj) = self.s3.get_object(&lock_key)
@@ -4097,39 +4116,32 @@ fn ltx_rollup_key(ltx_prefix: &str, level: LtxLevel, max_txid: u64) -> String {
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum FrameState {
     Real,
-    /// An upload that a failed commit left at a txid that merging had freed.
-    Stray,
-    /// A merged frame that an older release has merged a stray into.
+    /// Inside a merged frame, so no point in time of its own any more. Merging deletes such uploads. One that
+    /// is still there is a commit that a cleanup has not deleted, or the upload of a commit that failed.
+    /// Nothing tells those apart for sure, so neither is ever used.
+    Covered,
+    /// A merged frame that an older release has merged the upload of a failed commit into.
     Damaged,
 }
 
 /// Tells what doesn't belong in a history. `frames`: keys and headers.
 ///
-/// A stray stands alone inside a merged frame, because merging deletes its neighbours. A cleanup that was
-/// killed leaves all of them. Merged frames of two cleanups can overlap, and that does no harm. Only the
-/// hourly merge ever took a stray, as its last one, so it ends where the frame that has the real one begins.
+/// Merged frames of two cleanups can overlap, and that does no harm. Only the hourly merge ever took the
+/// upload of a failed commit, as its last one, so it ends where the frame that has the real one begins.
 pub(crate) fn frame_states(frames: &[(&str, LtxHeader)]) -> Vec<FrameState> {
     let mut order: Vec<usize> = (0..frames.len()).filter(|&i| !frames[i].1.is_snapshot()).collect();
     order.sort_by_key(|&i| (frames[i].1.max_txid, std::cmp::Reverse(frames[i].1.min_txid)));
     let mut states = vec![FrameState::Real; frames.len()];
-    let mut inside: BTreeMap<u64, usize> = BTreeMap::new();
     let mut merged_from = u64::MAX;
     for i in order.into_iter().rev() {
         let (key, hdr) = frames[i];
-        if hdr.min_txid == hdr.max_txid {
-            if hdr.min_txid >= merged_from {
-                inside.insert(hdr.min_txid, i);
+        if hdr.min_txid >= merged_from {
+            states[i] = FrameState::Covered;
+        } else if hdr.min_txid < hdr.max_txid {
+            if hdr.max_txid == merged_from && ltx_level_from_key(key) == LtxLevel::L2 {
+                states[i] = FrameState::Damaged;
             }
-            continue;
-        }
-        if hdr.max_txid == merged_from && ltx_level_from_key(key) == LtxLevel::L2 {
-            states[i] = FrameState::Damaged;
-        }
-        merged_from = merged_from.min(hdr.min_txid);
-    }
-    for (txid, &i) in &inside {
-        if !inside.contains_key(&(txid - 1)) && !inside.contains_key(&(txid + 1)) {
-            states[i] = FrameState::Stray;
+            merged_from = hdr.min_txid;
         }
     }
     states
@@ -15554,9 +15566,12 @@ fn open_dynamic_uri_state(
     }
 
     let prefix = resolve_dynamic_prefix_from(path, params, |k| std::env::var(k).ok())?;
-    let pin_txid = params
-        .get("pin_txid")
-        .and_then(|s| s.trim().parse::<u64>().ok());
+    let pin_txid = match params.get("pin_txid") {
+        Some(txid) => Some(txid.trim().parse::<u64>().map_err(|e| {
+            VfsError::S3(S3Error::Config(format!("invalid pin_txid {txid:?}: {e}")))
+        })?),
+        None => None,
+    };
     let explicit_cache_pages = params
         .get("cache_pages")
         .and_then(|s| s.trim().parse::<usize>().ok())
@@ -17406,20 +17421,21 @@ mod tests {
     /// Uploads as `(level, first txid, last txid)`, in the order of their keys.
     #[test]
     fn what_belongs_in_a_history() {
-        use FrameState::{Damaged, Real, Stray};
+        use FrameState::{Covered, Damaged, Real};
         for (frames, not_real) in [
             (vec![(0, 1, 1), (1, 2, 5), (0, 6, 6), (1, 7, 9), (2, 10, 40)], vec![]),
-            // A stray at the beginning of what was merged, in the middle, and at its end.
-            (vec![(1, 2, 3), (0, 4, 4), (1, 4, 6), (0, 7, 7)], vec![(1, Stray)]),
-            (vec![(1, 2, 3), (0, 5, 5), (1, 4, 6), (0, 7, 7)], vec![(1, Stray)]),
-            (vec![(1, 2, 3), (1, 4, 6), (0, 6, 6), (0, 7, 7)], vec![(2, Stray)]),
+            // An upload at the beginning of what was merged, in the middle, at its end, and two of them.
+            (vec![(1, 2, 3), (0, 4, 4), (1, 4, 6), (0, 7, 7)], vec![(1, Covered)]),
+            (vec![(1, 2, 3), (0, 5, 5), (1, 4, 6), (0, 7, 7)], vec![(1, Covered)]),
+            (vec![(1, 2, 3), (1, 4, 6), (0, 6, 6), (0, 7, 7)], vec![(2, Covered)]),
+            (vec![(0, 1, 1), (0, 4, 4), (0, 7, 7), (1, 2, 9), (0, 10, 10)], vec![(1, Covered), (2, Covered)]),
             // An older release merged the stray at 4 with what was before it.
             (vec![(0, 1, 1), (2, 2, 4), (1, 4, 6), (0, 7, 7)], vec![(1, Damaged)]),
-            // Killed before it deleted the originals.
-            (vec![(0, 1, 1), (0, 2, 2), (0, 3, 3), (0, 4, 4), (1, 2, 5), (0, 5, 5), (0, 6, 6)], vec![]),
-            (vec![(0, 1, 1), (0, 2, 2), (0, 3, 3), (1, 2, 4)], vec![]),
+            // Killed before it deleted the originals: of two, and of an hour with merged ones in it.
+            (vec![(0, 1, 1), (0, 2, 2), (1, 2, 3), (0, 3, 3), (0, 4, 4)], vec![(1, Covered), (3, Covered)]),
+            (vec![(0, 1, 1), (1, 2, 5), (0, 6, 6), (1, 7, 9), (2, 2, 9), (0, 10, 10)], vec![(1, Covered), (2, Covered), (3, Covered)]),
             // Two cleanups at once.
-            (vec![(0, 1, 1), (1, 2, 5), (1, 2, 7), (1, 6, 9), (0, 10, 10)], vec![]),
+            (vec![(0, 1, 1), (1, 2, 5), (1, 2, 7), (1, 6, 9), (0, 10, 10)], vec![(1, Covered)]),
             (vec![(0, 1, 1), (1, 2, 5), (1, 5, 7), (0, 8, 8)], vec![]),
         ] {
             let framed = frames.iter().map(|&(level, min_txid, max_txid)| {
@@ -17445,7 +17461,7 @@ mod tests {
     }
 
     /// Cleanups that overlap: at the same time, one of them slow, or killed halfway. None of them fails a
-    /// commit, so every point in time stays what it was, and none is refused.
+    /// commit, so every point in time stays what it was, and none that is listed is refused.
     #[test]
     fn overlapping_cleanups_change_no_point_in_time() {
         type Rows = Vec<(i64, String)>;
@@ -17500,9 +17516,13 @@ mod tests {
                 let opts = S3VfsOptions { pin_txid: Some(txid), ..S3VfsOptions::new("two") };
                 match S3SqliteDb::open_with_store(store.clone(), opts) {
                     Ok(then) => {
-                        let got = then.current_txid();
-                        assert_eq!(Some(&got), points.iter().rfind(|&&p| p <= txid), "{case}, txid {txid}: {points:?}");
-                        assert!(rows(then.conn()) == versions[&got], "{case}, txid {txid}: not what {got} was");
+                        assert_eq!(then.current_txid(), txid, "{case}: {points:?}");
+                        assert!(points.contains(&txid), "{case}, txid {txid}: {points:?}");
+                        assert!(rows(then.conn()) == versions[&txid], "{case}, txid {txid}");
+                    }
+                    Err(e) if !points.contains(&txid) => {
+                        let before = points.iter().rfind(|&&p| p < txid).unwrap();
+                        assert!(e.to_string().contains(&format!("The last one before it is txid {before}.")), "{case}, txid {txid}: {e}");
                     }
                     Err(e) => refused.push(format!("{case}, txid {txid}: {e}")),
                 }
@@ -17518,6 +17538,7 @@ mod tests {
             ((40, 5, false), vec![(44, 7, false)]),
             ((44, 7, false), vec![(40, 5, false), (60, 5, false)]),
             ((40, 4, true), vec![(44, 9, true), (60, 9, true)]),
+            ((40, 2, false), vec![(60, 2, false)]),
         ] {
             let case = format!("slow {slow:?}, others {others:?}");
             // It has read everything already, but uploads only once the others are done.

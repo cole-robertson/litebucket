@@ -406,7 +406,7 @@ pub fn list_ltx_history_with_store(
     // Deduplicate by txid (prefer incremental LTX metadata if both snapshot & watermark LTX share a txid)
     for (((txid, is_snap, key), (hdr, _)), state) in keys.into_iter().zip(fetched).zip(states) {
         if state != FrameState::Real {
-            continue; // no version that ever existed
+            continue; // no point in time of its own
         }
         let info = LtxFrameInfo {
             txid,

@@ -145,6 +145,28 @@ class TestLiteBucketPython(unittest.TestCase):
         with self.assertRaises(ValueError):
             litebucket.database_uri("../escape")
 
+    def test_a_uri_opens_exactly_the_txid_it_names(self) -> None:
+        prefix = f"py-pin/{uuid.uuid4()}"
+        db = litebucket.open_database(prefix, sync="strict")
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+        for _ in range(3):
+            db.execute("INSERT INTO t DEFAULT VALUES")
+            db.commit()
+        db.close()
+
+        def rows(pin_txid: object) -> int:
+            conn = litebucket.open_database(prefix, pin_txid=pin_txid)
+            try:
+                return conn.execute("SELECT count(*) FROM t").fetchone()[0]
+            finally:
+                conn.close()
+
+        self.assertEqual([rows(txid) for txid in (2, 3, 4)], [1, 2, 3])
+        # Not the newest version without a word: neither for a number that is too high nor for a typo.
+        for wrong in (5, 999, "3x"):
+            with self.assertRaises(Exception, msg=wrong):
+                rows(wrong)
+
     def test_overlay_session_and_speculative_runner(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
