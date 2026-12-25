@@ -31,12 +31,12 @@ use crate::logical::{
     ChangesetApplyMode, ChangesetApprovalBinding, DirtyScopeHint, LogicalChangeset,
     LogicalMergeOptions, MergeConflict, PageMerkleIndex, PageMerkleStats, SqliteSandboxMode,
     SqliteTableAccessPolicy, TableDiffEntry, TableRowDiff, apply_merge_plan_body_and_validate,
-    build_logical_changeset, check_virtual_table_changes, compute_dirty_scope_from_modified_pages,
-    diff_connections_scoped, diff_sqlite_file_pages, install_query_budget,
-    install_sqlite_authorizer, install_sqlite_authorizer_with_policy, invert_logical_changeset,
-    merge_dirty_scopes, plan_changeset_against_target, plan_three_way_merge,
-    plan_three_way_merge_inner, quote_sql_ident, read_sqlite_file_page, verify_foreign_keys_in_tx,
-    widen_non_rowid_pk_scopes,
+    build_logical_changeset_scoped, check_virtual_table_changes,
+    compute_dirty_scope_from_modified_pages, diff_connections_scoped, diff_sqlite_file_pages,
+    install_query_budget, install_sqlite_authorizer, install_sqlite_authorizer_with_policy,
+    invert_logical_changeset, merge_dirty_scopes, plan_changeset_against_target,
+    plan_three_way_merge, plan_three_way_merge_inner, quote_sql_ident, read_sqlite_file_page,
+    read_table_snapshots_from_conn_scoped, verify_foreign_keys_in_tx, widen_non_rowid_pk_scopes,
 };
 use crate::ops::format_ts_iso;
 use crate::vfs::VfsError;
@@ -2470,23 +2470,14 @@ impl LocalBranchRepo {
 
         let c_base = Connection::open_with_flags(&base_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let c_src = Connection::open_with_flags(&source_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let dirty_hint = diff_sqlite_file_pages(&base_path, &source_path).and_then(|pgs| {
-            compute_dirty_scope_from_modified_pages(
-                &c_base,
-                &c_src,
-                &pgs,
-                |pg| read_sqlite_file_page(&base_path, pg),
-                |pg| read_sqlite_file_page(&source_path, pg),
-            )
-            .map(|s| s.dirty_tables)
-        });
-        let mut cs = build_logical_changeset(
+        let scope = compute_local_dirty_scope(&base_path, &source_path, &c_base, &c_src);
+        let mut cs = build_logical_changeset_scoped(
             &c_base,
             &c_src,
             &base_rev.rev_id,
             &source_rev.rev_id,
             &source_rev.sha256,
-            dirty_hint.as_ref(),
+            scope.as_ref(),
         )?;
         // Enforce allowed_tables scope immediately at creation time as well as apply time!
         if let Some(ref allowed) = allowed_tables {
@@ -3494,8 +3485,21 @@ impl LocalBranchRepo {
         let repair_conn = open_existing(Path::new(&br_info.path))?;
         repair_conn.busy_timeout(Duration::from_secs(10))?;
 
-        let hist_snaps = crate::logical::read_table_snapshots_from_conn(&hist_conn, None)?;
-        let live_snaps = crate::logical::read_table_snapshots_from_conn(&repair_conn, None)?;
+        // The repair branch was created just above and nothing has written to it, so its file has no
+        // WAL and can be compared page by page. A row outside the changed ranges is the same in
+        // both files: it is neither missing nor modified, and never a parent that must be restored.
+        let scope = compute_local_dirty_scope(
+            Path::new(&hist_rev.snapshot_path),
+            Path::new(&br_info.path),
+            &hist_conn,
+            &repair_conn,
+        );
+        // That read the branch by path. Make sure the path still belonged to it.
+        check_same_branch(&self.open_catalog()?, &repair_branch, br_info.created_at_ms)?;
+        let tables = scope.as_ref().map(|s| &s.dirty_tables);
+        let rows = scope.as_ref().map(|s| &s.row_scopes);
+        let hist_snaps = read_table_snapshots_from_conn_scoped(&hist_conn, tables, rows)?;
+        let live_snaps = read_table_snapshots_from_conn_scoped(&repair_conn, tables, rows)?;
 
         // Determine candidate tables to inspect.
         let target_tables: Vec<String> = if req.tables.is_empty() {
@@ -3764,13 +3768,19 @@ impl LocalBranchRepo {
             Connection::open_with_flags(&from_rev.snapshot_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let c_to =
             Connection::open_with_flags(&to_rev.snapshot_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let forward = build_logical_changeset(
+        let scope = compute_local_dirty_scope(
+            Path::new(&from_rev.snapshot_path),
+            Path::new(&to_rev.snapshot_path),
+            &c_from,
+            &c_to,
+        );
+        let forward = build_logical_changeset_scoped(
             &c_from,
             &c_to,
             from_rev_id,
             to_rev_id,
             &to_rev.sha256,
-            None,
+            scope.as_ref(),
         )?;
         let inv = invert_logical_changeset(&forward)?;
         let target_path = self.branch_path(target_branch)?;
@@ -4415,20 +4425,32 @@ fn remove_sqlite_and_sidecars(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Which tables and rowid ranges differ between two SQLite files that nobody is writing to.
+/// `None` means "can't tell": the caller must read every table in full.
+#[doc(hidden)]
+pub fn compute_local_dirty_scope(
+    base_path: &Path,
+    other_path: &Path,
+    c_base: &Connection,
+    c_other: &Connection,
+) -> Option<DirtyScopeHint> {
+    let pages = diff_sqlite_file_pages(base_path, other_path)?;
+    compute_dirty_scope_from_modified_pages(
+        c_base,
+        c_other,
+        &pages,
+        |pg| read_sqlite_file_page(base_path, pg),
+        |pg| read_sqlite_file_page(other_path, pg),
+    )
+}
+
 fn compute_local_two_way_dirty_scope(
     base_path: &Path,
     branch_path: &Path,
     c_base: &Connection,
     c_branch: &Connection,
 ) -> Option<DirtyScopeHint> {
-    let p_br = diff_sqlite_file_pages(base_path, branch_path)?;
-    let mut scope = compute_dirty_scope_from_modified_pages(
-        c_base,
-        c_branch,
-        &p_br,
-        |pg| read_sqlite_file_page(base_path, pg),
-        |pg| read_sqlite_file_page(branch_path, pg),
-    )?;
+    let mut scope = compute_local_dirty_scope(base_path, branch_path, c_base, c_branch)?;
     widen_non_rowid_pk_scopes(c_base, &mut scope).ok()?;
     widen_non_rowid_pk_scopes(c_branch, &mut scope).ok()?;
     Some(scope)
@@ -4442,22 +4464,8 @@ fn compute_local_three_way_dirty_scope(
     c_target: &Connection,
     c_branch: &Connection,
 ) -> Option<DirtyScopeHint> {
-    let p_tgt = diff_sqlite_file_pages(base_path, target_path)?;
-    let p_br = diff_sqlite_file_pages(base_path, branch_path)?;
-    let s1 = compute_dirty_scope_from_modified_pages(
-        c_base,
-        c_target,
-        &p_tgt,
-        |pg| read_sqlite_file_page(base_path, pg),
-        |pg| read_sqlite_file_page(target_path, pg),
-    )?;
-    let s2 = compute_dirty_scope_from_modified_pages(
-        c_base,
-        c_branch,
-        &p_br,
-        |pg| read_sqlite_file_page(base_path, pg),
-        |pg| read_sqlite_file_page(branch_path, pg),
-    )?;
+    let s1 = compute_local_dirty_scope(base_path, target_path, c_base, c_target)?;
+    let s2 = compute_local_dirty_scope(base_path, branch_path, c_base, c_branch)?;
     Some(merge_dirty_scopes(s1, s2))
 }
 
