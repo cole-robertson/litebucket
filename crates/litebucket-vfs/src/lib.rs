@@ -70,14 +70,14 @@ pub use ltx::{
 };
 pub use overlay_logic::*;
 pub use overlay_store::{OverlayHeader, OverlayPageStore, OverlayStore};
-pub use page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, SnapshotChunk};
+pub use page_index::{ChunkIdentity, DEFAULT_SNAPSHOT_CHUNK_PAGES, SnapshotChunk};
 pub use runner::SpeculativeRunner;
 pub use rusqlite;
 pub use vfs::overlay::{OverlayOptions, OverlaySession};
 pub use vfs::{
     CompactGcReport, DEFAULT_HOTLIST_MAX_PAGES, DeepVerifyReport, DefaultVfsDefaults,
-    MAX_HOT_PAGE_RANGES, MAX_HOT_PAGES_TOTAL, PullReport, PushIntegrityCheck, PushOptions,
-    PushReport, RANGE_LATENCY_BUCKET_BOUNDS_MS, RangeLatencyStats, S3SqliteDb, S3VfsOptions,
+    MAX_HOT_PAGE_RANGES, MAX_HOT_PAGES_TOTAL, PullReport, PushHistory, PushIntegrityCheck,
+    PushOptions, PushReport, RANGE_LATENCY_BUCKET_BOUNDS_MS, RangeLatencyStats, S3SqliteDb, S3VfsOptions,
     SnapshotManifest, SyncMode, VFS_NAME, VfsError, VfsMutantHooks, VfsStats, WarmupMode,
     all_open_dbs_prometheus_metrics, all_open_dbs_stats, alloc_raw_vfs, begin_shutdown_drain,
     bookmark_prefix_hash, catch_up_prefix, catch_up_to_bookmark, catch_up_to_txid,

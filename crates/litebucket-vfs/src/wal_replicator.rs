@@ -2358,6 +2358,7 @@ impl WalReplicator {
                         data_offset: snap_hdr.data_start_offset(),
                         encrypted: snap_hdr.is_encrypted(),
                         checksum: Some(chunk_cs),
+                        identity: None,
                     },
                     sz,
                     structural,

@@ -196,6 +196,13 @@ impl EncryptionKey {
         hmac_sha256(&self.raw_bytes, b"litebucket/overlay/local-cache/v1")
     }
 
+    /// Keyed identity of a snapshot chunk, from the digest of its plaintext.
+    pub(crate) fn chunk_identity(&self, digest: &[u8; 32]) -> [u8; 32] {
+        let mut msg = b"litebucket/chunk-identity/v1".to_vec();
+        msg.extend_from_slice(digest);
+        hmac_sha256(&self.raw_bytes, &msg)
+    }
+
     /// Constant-time comparison of the primary 256-bit key material.
     pub(crate) fn primary_key_eq(&self, other: &Self) -> bool {
         let mut diff = 0u8;

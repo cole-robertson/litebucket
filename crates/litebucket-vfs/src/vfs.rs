@@ -22,14 +22,21 @@ use crate::dirty_buf::{DEFAULT_DIRTY_SPILL_PAGES, DirtyPageBuffer};
 use crate::disk_cache::DiskPageCache;
 use crate::ltx::{
     BOOT_PACK_MAX_PAGES, DecodedLtxFrame, LTX_FLAG_INCREMENTAL, LTX_FLAG_SNAPSHOT, LTX_HEADER_SIZE,
-    LtxError, LtxHeader, decode_boot_pack, decode_chunk_commit_payload, decode_index,
-    decode_ltx_pages_with_key, encode_boot_pack, encode_chunk_commit_ltx,
+    LtxError, LtxHeader, compute_db_checksum, decode_boot_pack, decode_chunk_commit_payload,
+    decode_index, decode_ltx_pages_with_key, encode_boot_pack, encode_chunk_commit_ltx,
     encode_ltx_entries_with_key, encode_ltx_with_key, page_checksum, verify_full_ltx,
 };
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, PageIndex, PageLocation, SnapshotChunk};
 
 #[path = "overlay.rs"]
 pub mod overlay;
+
+#[path = "push.rs"]
+pub(crate) mod push;
+pub use push::PushHistory;
+#[cfg(test)]
+#[path = "push_tests.rs"]
+mod push_tests;
 
 thread_local! {
     static LAST_VFS_ERROR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -1067,6 +1074,8 @@ pub struct VfsMutantHooks {
     pub skip_batched_should_flush_rollback_suppression: bool,
     pub skip_rekey_hotlist_clamp: bool,
     pub disable_branch_pin_protection: bool,
+    pub push_deletes_first: bool,
+    pub push_skips_pin: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -4373,7 +4382,7 @@ fn gc_and_rollup_ltx_history_with_config(
                                                 .as_deref()
                                                 .is_some_and(|k| k.starts_with(snapshots_prefix))
                                     });
-                            if retired {
+                            if retired || push::pin_expired(&rec, Utc::now().timestamp_millis()) {
                                 let _ = s3.delete_object(&pin_obj.key);
                                 continue;
                             }
@@ -5725,6 +5734,7 @@ fn build_chunked_manifest_and_upload(
                 data_offset: snap_hdr.data_start_offset(),
                 encrypted: snap_hdr.is_encrypted(),
                 checksum: Some(chunk_checksum),
+                identity: None,
             },
             inline_b64,
             chunk_structural,
@@ -6635,6 +6645,12 @@ pub struct PushOptions {
     pub integrity_check: PushIntegrityCheck,
     /// Override `LITEBUCKET_HOTLIST` (`None` = read `LITEBUCKET_HOTLIST`, defaulting to `true`).
     pub hotlist: Option<bool>,
+    /// What `force` does with the versions it replaces.
+    pub history: PushHistory,
+    /// Override `LITEBUCKET_SNAPSHOT_CHUNK_PAGES` (`None` = read it, defaulting to 4,096).
+    pub chunk_pages: Option<u32>,
+    #[doc(hidden)]
+    pub mutant_hooks: VfsMutantHooks,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -6648,6 +6664,8 @@ pub struct PushReport {
     /// 1-RTT `.lbp` B-tree spine & root-page boot pack emitted for multi-chunk pushes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot_pack_key: Option<String>,
+    /// Snapshot chunks the bucket already held, so that they were not uploaded again.
+    pub chunks_reused: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -6664,9 +6682,14 @@ pub struct PullReport {
     pub db_checksum: Option<u64>,
 }
 
+/// Chunks a push reads, hashes and uploads at the same time. Each takes about 48 MB with the HTTP
+/// client. Eight were 1.1x to 1.4x faster on a 600 MB/s link, for twice the memory.
+const PUSH_WORKERS: usize = 4;
+
 /// Import an existing local SQLite database file into S3/R2 as `txid=1` (checkpointing any
 /// pending WAL frames first and verifying `PRAGMA integrity_check == ok`).
-/// Refuses to overwrite an existing S3 prefix unless `force == true`.
+/// Refuses to overwrite an existing S3 prefix unless `force == true`, which commits the file as the
+/// next version of that database (see [`PushHistory`] for what happens to the older ones).
 pub fn push_sqlite_file(
     s3_cfg: S3Config,
     prefix: &str,
@@ -6833,8 +6856,7 @@ pub fn push_sqlite_file_with_store_opts(
         PushOptions {
             force,
             encryption_key,
-            integrity_check: PushIntegrityCheck::Full,
-            hotlist: None,
+            ..Default::default()
         },
     )
 }
@@ -6847,7 +6869,9 @@ pub fn push_sqlite_file_with_options(
     local_path: &Path,
     opts: PushOptions,
 ) -> Result<PushReport, VfsError> {
-    let chunk_pages = env_parse::<u32>("LITEBUCKET_SNAPSHOT_CHUNK_PAGES")
+    let chunk_pages = opts
+        .chunk_pages
+        .or_else(|| env_parse::<u32>("LITEBUCKET_SNAPSHOT_CHUNK_PAGES"))
         .filter(|&n| n >= 4)
         .unwrap_or(DEFAULT_SNAPSHOT_CHUNK_PAGES);
     push_sqlite_file_with_store_chunk_pages_opts(client, prefix, local_path, opts, chunk_pages)
@@ -6869,8 +6893,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages(
         PushOptions {
             force,
             encryption_key,
-            integrity_check: PushIntegrityCheck::Full,
-            hotlist: None,
+            ..Default::default()
         },
         chunk_pages,
     )
@@ -6884,7 +6907,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
     chunk_pages: u32,
 ) -> Result<PushReport, VfsError> {
     let force = opts.force;
-    let encryption_key = opts.encryption_key;
+    let push_key = opts.encryption_key;
     let hotlist_enabled = opts.hotlist.unwrap_or_else(hotlist_enabled_from_env);
     let prefix_slash = crate::ops::canonical_prefix_slash(prefix, false)?;
     if !local_path.exists() {
@@ -6977,17 +7000,15 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
     file.seek(SeekFrom::Start(0))
         .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
 
-    if force {
-        for sub in ["ltx/", "snapshots/"] {
-            if let Ok(objs) = client.list_prefix(&format!("{prefix_slash}{sub}")) {
-                for o in objs {
-                    let _ = client.delete_object(&o.key);
-                }
-            }
-        }
-        let _ = client.delete_object(&format!("{prefix_slash}manifest.json"));
-        let _ = client.delete_object(&format!("{prefix_slash}write_lock.json"));
-    }
+    let mut forced = if force {
+        let key = push_key.as_ref();
+        Some(push::ForcedPush::begin(&client, &prefix_slash, key, opts.mutant_hooks)?)
+    } else {
+        None
+    };
+    // An envelope-encrypted database keeps its data key, which `push_key` unwraps.
+    let encryption_key = forced.as_ref().map_or_else(|| push_key.clone(), |f| f.data_key());
+    let first_txid = forced.as_ref().map_or(Ok(1), |f| f.next_txid())?;
 
     let now_ms = Utc::now().timestamp_millis();
     let chunk_pages = chunk_pages.max(4);
@@ -6997,7 +7018,9 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
     // `snapshots/c{idx:08x}-0000...0001.ltx` chunks + 1-RTT `.lbp` boot_pack + atomic
     // `LTX_FLAG_CHUNK_COMMIT` txid=1 + `manifest.json` so peak RAM stays bounded and never hits
     // S3's 5 GB PUT cap!
-    let (uploaded_len, boot_pack_key) = if commit_pages <= chunk_pages {
+    // A forced push always takes the second route: it needs a manifest to make older frames moot.
+    let mut chunks_reused = 0usize;
+    let (uploaded_len, boot_pack_key, txid) = if commit_pages <= chunk_pages && forced.is_none() {
         let mut entries = Vec::with_capacity(commit_pages as usize);
         for pg in 1..=commit_pages {
             let mut page = vec![0u8; page_size];
@@ -7025,27 +7048,23 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
         )?;
         let len = ltx_bytes.len();
         let key = format!("{prefix_slash}ltx/{:016x}.ltx", 1u64);
-        if force {
-            client.put_object(&key, ltx_bytes)?;
-        } else {
-            // Refuse to overwrite an existing compacted/GC'd database where `ltx/0000...0001.ltx`
-            // was already GC'd but `manifest.json` or newer `ltx/` objects exist!
-            let manifest_key = format!("{prefix_slash}manifest.json");
-            match client.get_object(&manifest_key) {
-                Ok(_) => return Err(VfsError::Fenced),
-                Err(S3Error::NotFound(_)) => {}
-                Err(e) => return Err(VfsError::S3(e)),
-            }
-            if !client.list_prefix(&format!("{prefix_slash}ltx/"))?.is_empty() {
-                return Err(VfsError::Fenced);
-            }
-            match client.put_if_none_match(&key, ltx_bytes) {
-                Ok(_) => {}
-                Err(S3Error::PreconditionFailed(_)) => return Err(VfsError::Fenced),
-                Err(e) => return Err(VfsError::S3(e)),
-            }
+        // Refuse to overwrite an existing compacted/GC'd database where `ltx/0000...0001.ltx`
+        // was already GC'd but `manifest.json` or newer `ltx/` objects exist!
+        let manifest_key = format!("{prefix_slash}manifest.json");
+        match client.get_object(&manifest_key) {
+            Ok(_) => return Err(VfsError::Fenced),
+            Err(S3Error::NotFound(_)) => {}
+            Err(e) => return Err(VfsError::S3(e)),
         }
-        (len, None)
+        if !client.list_prefix(&format!("{prefix_slash}ltx/"))?.is_empty() {
+            return Err(VfsError::Fenced);
+        }
+        match client.put_if_none_match(&key, ltx_bytes) {
+            Ok(_) => {}
+            Err(S3Error::PreconditionFailed(_)) => return Err(VfsError::Fenced),
+            Err(e) => return Err(VfsError::S3(e)),
+        }
+        (len, None, 1)
     } else {
         // Check prefix isn't already populated unless `--force` (including compacted DBs whose
         // `ltx/0000...0001.ltx` was already GC'd!).
@@ -7061,6 +7080,18 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
             }
         }
         let total_chunks = commit_pages.div_ceil(chunk_pages);
+        // Names no other push uses, so uploading one twice after a lost response is harmless.
+        let push_id = &uuid::Uuid::new_v4().simple().to_string()[..12];
+        let chunk_keys: Vec<String> = (0..total_chunks)
+            .map(|c| format!("{prefix_slash}snapshots/c{c:08x}-{first_txid:016x}-{push_id}.ltx"))
+            .collect();
+        let reusable = match forced.as_mut() {
+            // A single chunk holds page 1, which every commit changes.
+            Some(f) if total_chunks > 1 => {
+                f.reusable_chunks(page_size as u32, chunk_pages, &chunk_keys)?
+            }
+            _ => HashMap::new(),
+        };
         let mut chunks = Vec::with_capacity(total_chunks as usize);
         let mut total_uploaded = 0usize;
         let t_upload = Instant::now();
@@ -7089,7 +7120,6 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
             let mut structural = Vec::new();
             let mut priority_bp: Vec<(u32, Vec<u8>)> = Vec::new();
             let mut struct_bp: Vec<(u32, Vec<u8>)> = Vec::new();
-            let mut chunk_checksum = 0u64;
             for pg in start_pg..=end_pg {
                 let mut page = vec![0u8; page_size];
                 f.read_exact(&mut page)
@@ -7102,7 +7132,6 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
                         page[19] = 1;
                     }
                 }
-                chunk_checksum ^= page_checksum(pg, &page);
                 if hotlist_enabled {
                     let is_struct = is_sqlite_btree_structural_page(pg, &page, commit_pages);
                     let is_root = pg == 1 || schema_root_pages.contains(&pg);
@@ -7117,24 +7146,33 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
                 }
                 entries.push((pg, page));
             }
+            let sha256 = || {
+                let pages = entries.iter().map(|(_, page)| page.as_slice());
+                push::chunk_sha256(encryption_key.as_ref(), page_size as u32, start_pg, pages)
+            };
+            let chunk_checksum = compute_db_checksum(entries.iter().map(|(pg, p)| (*pg, &p[..])));
+            // Different checksums prove that a chunk changed. Equal ones prove nothing.
+            if let Some(stored) = reusable.get(&cidx)
+                && stored.checksum == Some(chunk_checksum)
+                && stored.identity.as_ref().is_some_and(|id| id.sha256 == sha256())
+            {
+                return Ok((stored.clone(), 0, structural, priority_bp, struct_bp));
+            }
             let snap_bytes = encode_ltx_entries_with_key(
                 LTX_FLAG_SNAPSHOT,
                 page_size as u32,
                 commit_pages,
                 1,
-                1,
+                first_txid,
                 now_ms,
                 &entries,
                 encryption_key.as_ref(),
             )?;
             let snap_hdr = LtxHeader::decode(&snap_bytes)?;
-            let uniq = &uuid::Uuid::new_v4().simple().to_string()[..12];
-            let snap_key = format!("{prefix_slash}snapshots/c{cidx:08x}-{:016x}-{uniq}.ltx", 1u64);
+            let snap_key = chunk_keys[cidx as usize].clone();
             let sz = snap_bytes.len();
-            client.put_if_none_match(&snap_key, snap_bytes).map_err(|e| match e {
-                S3Error::PreconditionFailed(_) => VfsError::Fenced,
-                other => VfsError::S3(other),
-            })?;
+            let identity =
+                push::upload_and_identify(sha256, || client.put_object(&snap_key, snap_bytes))?;
             let done = completed_chunks.fetch_add(1, Ordering::Relaxed) + 1;
             let bytes_done = completed_bytes.fetch_add(sz, Ordering::Relaxed) + sz;
             if total_chunks >= 4 && (done.is_multiple_of(progress_step) || done == total_chunks as usize) {
@@ -7153,11 +7191,12 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
                 SnapshotChunk {
                     chunk_idx: cidx,
                     key: snap_key,
-                    txid: 1,
+                    txid: first_txid,
                     page_count: count as u32,
                     data_offset: snap_hdr.data_start_offset(),
                     encrypted: snap_hdr.is_encrypted(),
                     checksum: Some(chunk_checksum),
+                    identity,
                 },
                 sz,
                 structural,
@@ -7181,41 +7220,51 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
                 }
             }
         };
-        if client.supports_parallel_io() && total_chunks > 1 {
-            let workers = (total_chunks as usize).min(4);
-            let next_c = AtomicUsize::new(0);
-            type ChunkUploadSlot = Mutex<Option<Result<PushChunkOutput, VfsError>>>;
-            let results: Vec<ChunkUploadSlot> =
-                (0..total_chunks).map(|_| Mutex::new(None)).collect();
-            std::thread::scope(|scope| {
-                for _ in 0..workers {
-                    let next_c = &next_c;
-                    let results = &results;
-                    let upload_push_chunk = &upload_push_chunk;
-                    scope.spawn(move || loop {
-                        let c = next_c.fetch_add(1, Ordering::Relaxed) as u32;
-                        if c >= total_chunks {
-                            break;
-                        }
-                        *results[c as usize].lock() = Some(upload_push_chunk(c));
-                    });
-                }
-            });
-            for slot in results {
-                let (ch, sz, st, pri_bp, st_bp) = slot.into_inner().expect("push worker result")?;
-                chunks.push(ch);
-                total_uploaded += sz;
-                push_structural_pages.extend(st);
-                record_bp(pri_bp, st_bp);
+        let outputs: Result<Vec<PushChunkOutput>, VfsError> =
+            if client.supports_parallel_io() && total_chunks > 1 {
+                let workers = (total_chunks as usize).min(PUSH_WORKERS);
+                let next_c = AtomicUsize::new(0);
+                type ChunkUploadSlot = Mutex<Option<Result<PushChunkOutput, VfsError>>>;
+                let results: Vec<ChunkUploadSlot> =
+                    (0..total_chunks).map(|_| Mutex::new(None)).collect();
+                std::thread::scope(|scope| {
+                    for _ in 0..workers {
+                        let next_c = &next_c;
+                        let results = &results;
+                        let upload_push_chunk = &upload_push_chunk;
+                        scope.spawn(move || loop {
+                            let c = next_c.fetch_add(1, Ordering::Relaxed);
+                            if c >= total_chunks as usize {
+                                break;
+                            }
+                            let res = upload_push_chunk(c as u32);
+                            if res.is_err() {
+                                // The push has failed: start no more chunks.
+                                next_c.store(total_chunks as usize, Ordering::Relaxed);
+                            }
+                            *results[c].lock() = Some(res);
+                        });
+                    }
+                });
+                // Chunks that were never started come after the one that failed.
+                results.into_iter().filter_map(|slot| slot.into_inner()).collect()
+            } else {
+                (0..total_chunks).map(upload_push_chunk).collect()
+            };
+        let outputs = match outputs {
+            Ok(outputs) => outputs,
+            Err(e) => {
+                // Nothing refers to this push's chunks, whether or not each upload arrived.
+                let _ = client.delete_objects(&chunk_keys);
+                return Err(e);
             }
-        } else {
-            for cidx in 0..total_chunks {
-                let (ch, sz, st, pri_bp, st_bp) = upload_push_chunk(cidx)?;
-                chunks.push(ch);
-                total_uploaded += sz;
-                push_structural_pages.extend(st);
-                record_bp(pri_bp, st_bp);
-            }
+        };
+        for (ch, sz, st, pri_bp, st_bp) in outputs {
+            chunks_reused += (sz == 0) as usize;
+            chunks.push(ch);
+            total_uploaded += sz;
+            push_structural_pages.extend(st);
+            record_bp(pri_bp, st_bp);
         }
         let snapshot_key = chunks.first().map(|c| c.key.clone()).unwrap_or_default();
         let hot_page_ranges = if hotlist_enabled {
@@ -7228,40 +7277,39 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
         } else {
             Vec::new()
         };
-        let boot_pack_key = if hotlist_enabled {
-            if let Some((bp_key, bp_pages, bp_bytes)) = build_and_upload_boot_pack(
+        let boot_pack_bytes = AtomicUsize::new(0);
+        let upload_boot_pack = |txid: u64| -> Option<String> {
+            if !hotlist_enabled {
+                return None;
+            }
+            let (bp_key, bp_pages, bp_bytes) = build_and_upload_boot_pack(
                 client.as_ref(),
                 &prefix_slash,
-                1,
+                txid,
                 page_size as u32,
                 commit_pages,
-                priority_bp_map,
-                struct_bp_map,
+                priority_bp_map.clone(),
+                struct_bp_map.clone(),
                 encryption_key.as_ref(),
                 force,
-            ) {
-                total_uploaded += bp_bytes;
-                info!(
-                    prefix = %prefix,
-                    boot_pack_key = %bp_key,
-                    pages = bp_pages,
-                    compressed_bytes = bp_bytes,
-                    "litebucket push: uploaded 1-RTT boot_pack"
-                );
-                Some(bp_key)
-            } else {
-                None
-            }
-        } else {
-            None
+            )?;
+            boot_pack_bytes.fetch_add(bp_bytes, Ordering::Relaxed);
+            info!(
+                prefix = %prefix,
+                boot_pack_key = %bp_key,
+                pages = bp_pages,
+                compressed_bytes = bp_bytes,
+                "litebucket push: uploaded 1-RTT boot_pack"
+            );
+            Some(bp_key)
         };
         let db_checksum = if chunks.iter().all(|c| c.checksum.is_some()) {
             Some(chunks.iter().fold(0u64, |acc, c| acc ^ c.checksum.unwrap_or(0)))
         } else {
             None
         };
-        let manifest = SnapshotManifest {
-            snapshot_txid: 1,
+        let mut manifest = SnapshotManifest {
+            snapshot_txid: first_txid,
             snapshot_key,
             page_size: page_size as u32,
             commit_pages,
@@ -7271,27 +7319,40 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
             inline_chunk_b64: None,
             hot_page_ranges,
             db_checksum,
-            boot_pack_key: boot_pack_key.clone(),
+            boot_pack_key: None,
             parent_prefixes: Vec::new(),
             expires_at_ms: None,
             wrapped_dek: None,
             fork_parent_prefix: None,
             fork_txid: None,
         };
-        let manifest_json = serde_json::to_vec(&manifest).unwrap();
-        let ltx_bytes = encode_chunk_commit_ltx(
-            page_size as u32,
-            commit_pages,
-            1,
-            now_ms,
-            &manifest_json,
-        );
-        total_uploaded += ltx_bytes.len();
-        let ltx_key = format!("{prefix_slash}ltx/{:016x}.ltx", 1u64);
-        if force {
-            client.put_object(&ltx_key, ltx_bytes)?;
-            client.put_object(&format!("{prefix_slash}manifest.json"), manifest_json)?;
+        if let Some(mut forced) = forced {
+            let (txid, boot_pack_key) = forced.publish(manifest.clone(), &upload_boot_pack)?;
+            manifest.snapshot_txid = txid;
+            manifest.boot_pack_key = boot_pack_key.clone();
+            total_uploaded += LTX_HEADER_SIZE + serde_json::to_vec(&manifest).unwrap().len();
+            if let Err(e) = forced.clean_up(txid, &manifest, opts.history) {
+                if opts.history == PushHistory::Erase {
+                    return Err(VfsError::S3(S3Error::Config(format!(
+                        "'{prefix}' was overwritten as txid {txid}, but its older versions could not be erased ({e}); run it again"
+                    ))));
+                }
+                warn!(prefix = %prefix, error = %e, "litebucket push: cleanup of old versions failed; the next one retries");
+            }
+            total_uploaded += boot_pack_bytes.load(Ordering::Relaxed);
+            (total_uploaded, boot_pack_key, txid)
         } else {
+            manifest.boot_pack_key = upload_boot_pack(1);
+            let manifest_json = serde_json::to_vec(&manifest).unwrap();
+            let ltx_bytes = encode_chunk_commit_ltx(
+                page_size as u32,
+                commit_pages,
+                1,
+                now_ms,
+                &manifest_json,
+            );
+            total_uploaded += ltx_bytes.len() + boot_pack_bytes.load(Ordering::Relaxed);
+            let ltx_key = format!("{prefix_slash}ltx/{:016x}.ltx", 1u64);
             match client.put_if_none_match(&ltx_key, ltx_bytes) {
                 Ok(_) => {}
                 Err(S3Error::PreconditionFailed(_)) => return Err(VfsError::Fenced),
@@ -7302,8 +7363,8 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
                 Err(S3Error::PreconditionFailed(_)) => return Err(VfsError::Fenced),
                 Err(e) => return Err(VfsError::S3(e)),
             }
+            (total_uploaded, manifest.boot_pack_key, 1)
         }
-        (total_uploaded, boot_pack_key)
     };
 
     Ok(PushReport {
@@ -7312,8 +7373,9 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
         page_size: page_size as u32,
         commit_pages,
         bytes_uploaded: uploaded_len,
-        txid: 1,
+        txid,
         boot_pack_key,
+        chunks_reused,
     })
 }
 
@@ -10020,7 +10082,12 @@ fn release_write_lease_unlocked(inner: &Arc<Mutex<DbInner>>) {
     if !held {
         return;
     }
-    if let Ok(obj) = s3.get_object(&lock_key)
+    release_lease_record(s3.as_ref(), &lock_key, &node_id);
+}
+
+/// Give up `write_lock.json` if `node_id` still owns it, passing it on to whoever asked for it.
+fn release_lease_record(s3: &dyn BlockingObjectStore, lock_key: &str, node_id: &str) {
+    if let Ok(obj) = s3.get_object(lock_key)
         && let Ok(rec) = serde_json::from_slice::<WriteLockRecord>(&obj.body)
             && rec.owner == node_id {
                 let has_yield = rec.yield_to.is_some();
@@ -10033,7 +10100,7 @@ fn release_write_lease_unlocked(inner: &Arc<Mutex<DbInner>>) {
                     yield_to: None,
                     owner_addr: None,
                 };
-                let _ = s3.put_if_match(&lock_key, serde_json::to_vec(&released).unwrap(), &obj.etag);
+                let _ = s3.put_if_match(lock_key, serde_json::to_vec(&released).unwrap(), &obj.etag);
             }
 }
 
@@ -12095,6 +12162,7 @@ impl S3SqliteDb {
                 data_offset: snap_hdr.data_start_offset(),
                 encrypted: true,
                 checksum: Some(chunk_checksum),
+                identity: None,
             });
         }
         let snapshot_key = chunks.first().map(|c| c.key.clone()).unwrap_or_default();
@@ -17100,6 +17168,7 @@ mod tests {
             data_offset: 68,
             encrypted: false,
             checksum: None,
+            identity: None,
         }];
         idx.set_base_chunks_at(4096, newer_chunks, 51);
         assert_eq!(idx.base_snapshot_txid(), 51);
@@ -19117,6 +19186,7 @@ mod tests {
                 data_offset: 16_456,
                 encrypted: false,
                 checksum: None,
+                identity: None,
             })
             .collect();
         let manifest = SnapshotManifest {
@@ -20942,6 +21012,7 @@ mod tests {
                 encryption_key: Some(key.clone()),
                 integrity_check: PushIntegrityCheck::Quick,
                 hotlist: Some(true),
+                ..Default::default()
             },
             8,
         )
@@ -20995,6 +21066,7 @@ mod tests {
                 encryption_key: None,
                 integrity_check: PushIntegrityCheck::Quick,
                 hotlist: Some(false),
+                ..Default::default()
             },
             8,
         )
@@ -21018,6 +21090,7 @@ mod tests {
                     encryption_key: None,
                     integrity_check: PushIntegrityCheck::Quick,
                     hotlist: Some(true),
+                    ..Default::default()
                 },
                 8,
             )

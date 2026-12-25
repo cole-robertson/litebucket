@@ -26,9 +26,10 @@ use crate::ltx::{
 };
 use crate::page_index::DEFAULT_SNAPSHOT_CHUNK_PAGES;
 use crate::vfs::{
-    BranchPinRecord, MAX_VIRTUAL_BRANCH_ANCESTORS, S3SqliteDb, S3VfsOptions, SnapshotManifest,
-    VfsError, VfsStats, branch_pin_object_key, fetch_ltx_headers_batch_pub, open_local_sqlite,
-    parse_txid_from_key_pub, pull_sqlite_file_with_store_opts, push_sqlite_file_with_store_opts,
+    BranchPinRecord, MAX_VIRTUAL_BRANCH_ANCESTORS, PushHistory, PushOptions, S3SqliteDb,
+    S3VfsOptions, SnapshotManifest, VfsError, VfsStats, branch_pin_object_key,
+    fetch_ltx_headers_batch_pub, open_local_sqlite, parse_txid_from_key_pub,
+    pull_sqlite_file_with_store_opts, push_sqlite_file_with_options,
     release_retired_branch_pins, validate_snapshot_manifest,
 };
 
@@ -276,7 +277,7 @@ pub(crate) fn canonical_prefix_slash(prefix: &str, allow_empty: bool) -> Result<
 /// CAS-advance `{ps}write_lock.json` epoch with an expired fence sentinel (`"__ops_fence__"`)
 /// instead of deleting `write_lock.json` out-of-band so stale lease holders observe the epoch
 /// change immediately while allowing new legitimate writers to claim at `epoch + 2`.
-fn fence_write_lock_epoch(store: &Arc<dyn BlockingObjectStore>, ps: &str) {
+pub(crate) fn fence_write_lock_epoch(store: &Arc<dyn BlockingObjectStore>, ps: &str) {
     let lock_key = format!("{ps}write_lock.json");
     for _ in 0..4 {
         match store.get_object(&lock_key) {
@@ -715,12 +716,17 @@ pub fn clone_sqlite_prefix_with_store_keys(
             redacted = true;
         }
 
-    let push = push_sqlite_file_with_store_opts(
+    // A forced clone replaces its destination for good: what was there may be the unredacted copy.
+    let push = push_sqlite_file_with_options(
         Arc::clone(&store),
         to_prefix,
         &tmp_path,
-        force,
-        dst_encryption_key,
+        PushOptions {
+            force,
+            encryption_key: dst_encryption_key,
+            history: PushHistory::Erase,
+            ..Default::default()
+        },
     )?;
 
     let source_ts = list_ltx_history_with_store(store, from_prefix)

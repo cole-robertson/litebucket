@@ -1775,7 +1775,7 @@ async fn cmd_push(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Sen
                 force,
                 encryption_key: eff_key,
                 integrity_check,
-                hotlist: None,
+                ..Default::default()
             },
         )
         .map_err(|e| match e {

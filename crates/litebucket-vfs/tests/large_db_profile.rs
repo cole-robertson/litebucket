@@ -720,6 +720,7 @@ fn profile_nine_gigabyte_576_chunk_scale_proof() {
             data_offset: c0_hdr.data_start_offset(),
             encrypted: false,
             checksum: None,
+            identity: None,
         })
         .collect();
     let manifest = SnapshotManifest {
