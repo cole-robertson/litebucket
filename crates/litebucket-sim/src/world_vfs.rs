@@ -795,6 +795,8 @@ pub fn run_vfs_world(
         }
     }
 
+    reader_during_catch_up(seed, vfs_mutants.skip_catch_up_gate, &mut violations);
+
     let s3_stats = s3.stats();
     WorldOutcome {
         world: "vfs".into(),
@@ -821,5 +823,65 @@ pub fn run_vfs_world(
             "injected_partitions": s3_stats.injected_partition_blocks,
         }),
         trace: trace.lines,
+    }
+}
+
+/// A pooled connection starts a read transaction while `catch_up` waits for its LIST, and a peer has
+/// committed in between. The catch-up holds no lock during the LIST, so only its gate keeps the
+/// reader from starting on the old version and finishing on the new one.
+fn reader_during_catch_up(seed: u64, skip_catch_up_gate: bool, violations: &mut Vec<String>) {
+    let s3 = SimulatedS3::new(seed, SimFaultConfig::default());
+    let open = |node: &str| {
+        let mut opts = S3VfsOptions::new("sim/gate");
+        opts.auto_refresh_on_lock = false;
+        opts.mutant_hooks.skip_catch_up_gate = skip_catch_up_gate;
+        S3SqliteDb::open_with_store(s3.node_view(node, node == "reader"), opts).expect("gate open")
+    };
+    let peer = open("peer");
+    peer.conn()
+        .execute_batch(
+            "CREATE TABLE a (v INTEGER); CREATE TABLE b (v INTEGER);
+             INSERT INTO a VALUES (0); INSERT INTO b VALUES (0);",
+        )
+        .expect("gate schema");
+    let mut db = open("reader");
+    let pooled = db.open_pooled_conn().expect("gate pooled conn");
+    let commits = 1 + (seed % 3) as i64;
+    for v in 1..=commits {
+        peer.conn()
+            .execute_batch(&format!("BEGIN; UPDATE a SET v = {v}; UPDATE b SET v = {v}; COMMIT;"))
+            .expect("gate peer commit");
+    }
+
+    s3.arm_list_pause();
+    let (read_a, a_was_read) = std::sync::mpsc::channel();
+    let (go_on, may_go_on) = std::sync::mpsc::channel();
+    let (caught_up, seen) = std::thread::scope(|scope| {
+        let catch_up = scope.spawn(|| db.catch_up());
+        s3.wait_ltx_put_entered();
+        let reader = scope.spawn(move || -> Result<(i64, i64), rusqlite::Error> {
+            pooled.execute_batch("BEGIN")?;
+            let a = pooled.query_row("SELECT v FROM a", [], |r| r.get(0));
+            let _ = read_a.send(());
+            let _ = may_go_on.recv();
+            let b = pooled.query_row("SELECT v FROM b", [], |r| r.get(0));
+            pooled.execute_batch("COMMIT")?;
+            Ok((a?, b?))
+        });
+        // Times out unless the reader got in, which it must not.
+        let _ = a_was_read.recv_timeout(std::time::Duration::from_millis(20));
+        s3.release_ltx_put_pause();
+        let caught_up = catch_up.join().expect("catch-up thread panicked");
+        let _ = go_on.send(());
+        (caught_up, reader.join().expect("reader thread panicked"))
+    });
+    if let Err(e) = caught_up {
+        violations.push(format!("GATE_CATCH_UP_FAILED: {e}"));
+    }
+    match seen {
+        Ok((a, b)) if a == b && a == commits => {}
+        other => violations.push(format!(
+            "READER_SAW_INDEX_SWAP: expected ({commits}, {commits}), got {other:?}"
+        )),
     }
 }

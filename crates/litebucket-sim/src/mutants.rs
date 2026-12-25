@@ -321,6 +321,21 @@ pub fn run_mutation_suite(seed_start: u64, seed_count: usize) -> Vec<MutantResul
         },
     ));
 
+    // 20. Let readers in while a catch-up waits for S3 -> the index is swapped under them!
+    results.push(eval_mutant(
+        "skip_catch_up_gate",
+        "vfs",
+        seed_start,
+        seed_count,
+        |seed| {
+            let m = VfsMutantHooks {
+                skip_catch_up_gate: true,
+                ..Default::default()
+            };
+            run_vfs_world(seed, 30, base_faults, m, false)
+        },
+    ));
+
     results
 }
 
