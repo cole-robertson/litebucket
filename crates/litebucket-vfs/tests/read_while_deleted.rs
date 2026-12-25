@@ -616,20 +616,19 @@ fn clone_during_a_replacement() {
     replace(Op::Clone);
 }
 
-/// By the time a clone notices, its old destination is gone. It has to say so, and how to go on.
+/// A refused clone leaves the database that was at its destination as it was. Without one, it leaves an
+/// unfinished copy, and has to say so and how to go on.
 #[test]
 fn a_clone_that_is_refused_says_what_is_left() {
     for old_copy in [false, true] {
         let (base, _, _) = setup(Op::Clone, Shape::Tail);
-        let clone = |via: Arc<View>| {
-            clone_sqlite_prefix_with_store(via, BR, COPY, None, None, old_copy, None).map_err(|e| e.to_string())
-        };
         let mut refused = 0;
         for at in 0.. {
             let b = Bucket::new(base.0.clone());
             if old_copy {
                 clone_sqlite_prefix_with_store(b.store(), MAIN, COPY, None, None, false, None).unwrap();
             }
+            let before = read(&b, COPY);
             let replacing = Arc::clone(&b);
             let hook: Hook = Box::new(move |i, write| {
                 if !write && i == at {
@@ -637,13 +636,18 @@ fn a_clone_that_is_refused_says_what_is_left() {
                 }
             });
             let via = b.view(false, Some(hook));
-            if let Err(e) = clone(Arc::clone(&via))
-                && e.contains("unfinished copy")
+            let cloned = clone_sqlite_prefix_with_store(Arc::clone(&via) as _, BR, COPY, None, None, old_copy, None);
+            if let Err(e) = cloned.map_err(|e| e.to_string())
+                && e.contains("deleted or replaced")
             {
                 refused += 1;
-                assert_eq!(e.contains("what was there before is deleted"), old_copy, "{e}");
-                assert!(!e.contains("nothing was changed") && e.contains("run the clone again with --force"), "{e}");
-                assert!(read(&b, COPY).is_err(), "an unfinished copy must not pass for a database");
+                if old_copy {
+                    assert!(e.contains("nothing was changed"), "{e}");
+                    assert_eq!(read(&b, COPY), before);
+                } else {
+                    assert!(e.contains("unfinished copy") && e.contains("run the clone again with --force"), "{e}");
+                    assert!(read(&b, COPY).is_err(), "an unfinished copy must not pass for a database");
+                }
                 clone_sqlite_prefix_with_store(b.store(), BR, COPY, None, None, true, None).unwrap();
                 assert_eq!(read(&b, COPY), read(&b, BR));
             }
