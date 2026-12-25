@@ -119,6 +119,10 @@ pub enum VfsError {
     Backpressure,
 }
 
+fn busy(why: &str) -> VfsError {
+    VfsError::Sqlite(rusqlite::Error::SqliteFailure(ffi::Error::new(ffi::SQLITE_BUSY), Some(why.into())))
+}
+
 /// Maximum number of coalesced `[start_pgno, count]` runs allowed in `SnapshotManifest::hot_page_ranges`.
 pub const MAX_HOT_PAGE_RANGES: usize = 4_096;
 /// Maximum total pages allowed in `SnapshotManifest::hot_page_ranges` (32,768 × 4 KB = 128 MiB).
@@ -1065,6 +1069,7 @@ pub struct VfsMutantHooks {
     pub skip_spill_overwrite_update: bool,
     pub skip_cache_update_when_staged: bool,
     pub skip_batched_should_flush_rollback_suppression: bool,
+    pub catch_up_under_staged: bool,
     pub skip_rekey_hotlist_clamp: bool,
     pub disable_branch_pin_protection: bool,
 }
@@ -2470,7 +2475,14 @@ impl DbInner {
     /// Uses server-side `start-after` on S3/R2 so retained PITR history is never re-listed.
     /// If another container compacted & GC'd intermediate LTX files since our last sync (creating a
     /// txid gap), transparently reloads the latest compacted snapshot via `load_initial_index()`.
+    ///
+    /// Refuses while batched commits wait for their upload. They were built on the state that this
+    /// replaces: moved onto another writer's commit, their upload would take the txid after it without a
+    /// 412, and leave trees made of two histories.
     fn catch_up_inner(&mut self) -> Result<u64, VfsError> {
+        if self.has_unflushed() {
+            return Err(busy("cannot catch up while commits wait for their upload: flush them first"));
+        }
         self.catch_up_inner_opts(false)
     }
 
@@ -3272,6 +3284,11 @@ impl DbInner {
 
     fn has_staged(&self) -> bool {
         !self.staged_pages.is_empty() || self.staged_commit_pages.is_some()
+    }
+
+    /// Some commit is acknowledged and not in the bucket yet.
+    fn has_unflushed(&self) -> bool {
+        (self.has_staged() || !self.flushing_pages.is_empty()) && !self.mutant_hooks.catch_up_under_staged
     }
 
     fn check_not_behind_compacted_snapshot(
@@ -12418,9 +12435,19 @@ impl S3SqliteDb {
 
     /// Pull any newer LTX headers/indices from S3 (invalidating modified pages in our LRU cache)
     /// and reset SQLite's lightweight pager/schema cache whenever remote txid advanced.
+    ///
+    /// Batched commits that wait for their upload are uploaded first. [`VfsError::Fenced`] means that
+    /// another writer was faster and they are lost. With a transaction open on this handle the answer is
+    /// `SQLITE_BUSY`: the upload can wait for open reads, and would wait for this very handle.
     pub fn catch_up(&mut self) -> Result<u64, VfsError> {
+        if !self.conn.is_autocommit() {
+            return Err(busy("cannot catch up while this handle has a transaction open: end it first"));
+        }
+        // From here no new transaction begins, so nothing new is staged while the upload runs.
+        drop(wait_for_commit_publish_slot(&self.state.inner));
+        let flushed = self.flush();
         let mut g = wait_for_commit_publish_slot(&self.state.inner);
-        let res = g.catch_up_inner();
+        let res = flushed.and_then(|_| g.catch_up_inner());
         g.publishing_commit = false;
         g.sync_fast_read();
         drop(g);
@@ -13465,13 +13492,14 @@ unsafe extern "C" fn main_file_control(
                 };
             }
             if name.eq_ignore_ascii_case("litebucket_catch_up") || name.eq_ignore_ascii_case("s3ltx_catch_up") {
-                let file_id = file as usize;
                 let mut g = state.inner.lock();
-                let other_readers = g.shared_readers.iter().any(|&id| id != file_id);
-                if other_readers || !g.readers_with_data_reads.is_empty() {
+                // Never "caught up" when it hasn't. The upload runs in the background already, and so
+                // does the refresh once nobody reads.
+                if !g.shared_readers.is_empty() || g.has_unflushed() {
                     drop(g);
+                    set_last_vfs_error("not caught up: a transaction is open, or commits wait for their upload");
                     spawn_background_catch_up(Arc::clone(&state.inner));
-                    return ffi::SQLITE_NOTFOUND;
+                    return ffi::SQLITE_BUSY;
                 }
                 let _ = g.apply_pending_refresh_if_idle();
                 return match g.catch_up_inner() {

@@ -30,6 +30,7 @@ jobs:
         # One test per line, sorted: two pull requests that each add a test then rarely conflict.
         run: >-
           cargo test -p litebucket-vfs
+          --test catch_up_unflushed
           --test clone_ttl
           --test default_vfs_local_ops
           --test edge_case_torture
@@ -45,7 +46,7 @@ jobs:
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
   test-dst-mutants:
-    name: 9-World DST (450 seeds) & 21 Mutants
+    name: 10-World DST (500 seeds) & 22 Mutants
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -53,9 +54,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build litebucket-sim (release)
         run: cargo build --release -p litebucket-sim
-      - name: Run 9-world deterministic simulation (450 seeds)
+      - name: Run 10-world deterministic simulation (500 seeds)
         run: ./target/release/litebucket-sim run --world all
-      - name: Verify 21/21 fault-injection mutants killed
+      - name: Verify 22/22 fault-injection mutants killed
         run: ./target/release/litebucket-sim mutate --seeds 10
 
   test-node-sqlite:

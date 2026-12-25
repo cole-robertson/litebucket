@@ -893,6 +893,8 @@ module LiteBucket
     # Synchronously catch up open read-replica DB(s) matching `prefix` (or all open DBs when `nil`)
     # from S3/R2 so immediately-following reads see remote commits (read-your-writes after
     # horizontal write forwarding!). Pass `connection:` to execute via GVL-releasing SQLite PRAGMA.
+    # Returns `nil` when it has not caught up. With `connection:` that includes an open transaction, and
+    # batched commits that wait for their upload: `flush!` first.
     def catch_up_prefix!(prefix = nil, connection: nil)
       return nil unless @loaded
 
@@ -1156,19 +1158,27 @@ module LiteBucket
     # runs `PRAGMA litebucket_catch_up;`, and retries cleanly with brief backoff.
     def with_retry(max_retries: 6, connection: nil)
       attempt = 0
+      retryable = lambda do |error|
+        msg = error.message.to_s.downcase
+        error.is_a?(SQLite3::BusyException) ||
+          msg.include?("database is locked") ||
+          msg.include?("busy") ||
+          msg.include?("412")
+      end
       begin
         yield
       rescue StandardError => e
-        msg = e.message.to_s.downcase
-        retryable = e.is_a?(SQLite3::BusyException) ||
-                    msg.include?("database is locked") ||
-                    msg.include?("busy") ||
-                    msg.include?("412")
-        raise unless retryable && attempt < max_retries
+        raise unless retryable.call(e) && attempt < max_retries
 
         attempt += 1
         conn = connection || (defined?(ActiveRecord::Base) ? ActiveRecord::Base.connection : nil)
-        exec_pragma(conn, "PRAGMA litebucket_catch_up;") if conn
+        begin
+          exec_pragma(conn, "PRAGMA litebucket_catch_up;") if conn
+        rescue StandardError => e
+          # "Busy" means that it has not caught up yet. The next attempt then fails the same way, and
+          # is retried the same way.
+          raise unless retryable.call(e)
+        end
         sleep(0.015 * attempt)
         retry
       end
