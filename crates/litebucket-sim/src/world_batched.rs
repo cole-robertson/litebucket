@@ -48,6 +48,30 @@ fn read_all_ids(db: &S3SqliteDb) -> Result<BTreeSet<i64>, String> {
     Ok(set)
 }
 
+/// Upload what is staged while nobody else writes. A fence then means that the writer took its own
+/// upload for a rival's, and threw away commits it had acknowledged.
+fn flush_alone(
+    primary: &S3SqliteDb,
+    step: usize,
+    use_pragma: bool,
+    violations: &mut Vec<String>,
+) -> Result<bool, String> {
+    let fenced_before = primary.was_fenced();
+    let res = if use_pragma {
+        let flushed = primary.conn().execute_batch("PRAGMA litebucket_flush;");
+        flushed.map(|_| true).map_err(|e| e.to_string())
+    } else {
+        primary.flush().map_err(|e| e.to_string())
+    };
+    if let Err(e) = &res
+        && !fenced_before
+        && primary.was_fenced()
+    {
+        violations.push(format!("step {step}: FLUSH_FENCED_WITHOUT_A_RIVAL {e}"));
+    }
+    res
+}
+
 /// Deterministic simulation world for `SyncMode::Batched` write-back durability,
 /// rollback isolation, `PRAGMA litebucket_flush`, zombie 412 flush fencing, and automatic
 /// snapshot compaction + LTX garbage collection with PITR retention verification.
@@ -116,7 +140,10 @@ pub fn run_batched_world(
             // 1. Sub-ms local batched commit (must NOT require an S3 PUT when below flush_max_pages)
             let id = next_id;
             next_id += 1;
-            let payload = format!("step-{step}-id-{id}-{}", "x".repeat(rng.gen_range(64)));
+            // Now and then a commit that is too big to wait in RAM and is uploaded at once.
+            let big = faults.late_put_per_mille > 0 && rng.chance(1, 5);
+            let len = if big { 40 * 4096 } else { rng.gen_range(64) };
+            let payload = format!("step-{step}-id-{id}-{}", "x".repeat(len));
             let puts_before = primary.stats().s3.put_requests;
             let staged_before = primary.stats().staged_pages;
             let res = primary.conn().execute(
@@ -157,6 +184,11 @@ pub fn run_batched_world(
                     trace.record(format!("step={step} batched_insert id={id}"));
                 }
                 Err(e) => {
+                    // Reported as failed, but its upload may still land.
+                    ambiguous_ids.insert(id);
+                    if primary.was_fenced() {
+                        let _ = primary.catch_up();
+                    }
                     trace.record(format!("step={step} batched_insert_err id={id} err={e}"));
                 }
             }
@@ -185,15 +217,20 @@ pub fn run_batched_world(
         } else if roll < 68 {
             // 3. Explicit durability barrier via `PRAGMA litebucket_flush;` or `flush()`
             let use_pragma = rng.chance(500, 1000);
-            let res: Result<bool, String> = if use_pragma {
-                primary
-                    .conn()
-                    .execute_batch("PRAGMA litebucket_flush;")
-                    .map(|_| true)
-                    .map_err(|e| e.to_string())
-            } else {
-                primary.flush().map_err(|e| e.to_string())
-            };
+            let mut res = flush_alone(&primary, step, use_pragma, &mut violations);
+            // The background flusher tries again soon, and the application commits in the meantime.
+            for _ in 0..3 {
+                if res.is_ok() || primary.was_fenced() {
+                    break;
+                }
+                let id = next_id;
+                next_id += 1;
+                let insert = "INSERT INTO items (id, val) VALUES (?1, 'between flushes')";
+                if primary.conn().execute(insert, [id]).is_ok() {
+                    staged_ids.insert(id);
+                }
+                res = flush_alone(&primary, step, use_pragma, &mut violations);
+            }
             match res {
                 Ok(_) => {
                     if !staged_ids.is_empty() {
@@ -228,7 +265,7 @@ pub fn run_batched_world(
         } else if roll < 80 {
             // 4. Zombie SIGSTOP takeover + zombie flush MUST hit 412 fence & clear staged_pages!
             s3.set_faults(clean_faults);
-            let _ = primary.flush();
+            let _ = flush_alone(&primary, step, false, &mut violations);
             if primary.was_fenced() {
                 let _ = primary.catch_up();
             }
@@ -256,7 +293,7 @@ pub fn run_batched_world(
                         // Paused old primary wakes up as ZOMBIE, writes locally, and flushes!
                         let zombie_id = next_id;
                         next_id += 1;
-                        let _ = primary.conn().execute(
+                        let zombie_wrote = primary.conn().execute(
                             "INSERT INTO items (id, val) VALUES (?1, 'zombie-row')",
                             [zombie_id],
                         );
@@ -281,6 +318,9 @@ pub fn run_batched_world(
                                     ));
                                 }
                             }
+                            // Without a write lease, a writer whose commit failed can stay locked.
+                            // Then the zombie wrote nothing, and has nothing to flush.
+                            Ok(_) if zombie_wrote.is_err() => {}
                             Ok(_) => {
                                 violations.push(format!(
                                     "step {step}: ZOMBIE_FLUSH_SUCCEEDED_OVER_NEW_PRIMARY"
@@ -352,7 +392,7 @@ pub fn run_batched_world(
         } else {
             // 6. Explicit compact_and_gc + chain & PITR verification (kills Mutant #10!)
             s3.set_faults(clean_faults);
-            let _ = primary.flush();
+            let _ = flush_alone(&primary, step, false, &mut violations);
             if primary.was_fenced() {
                 let _ = primary.catch_up();
             }
@@ -367,11 +407,11 @@ pub fn run_batched_world(
                     gc_runs += 1;
                     let post_gc_id = next_id;
                     next_id += 1;
-                    let _ = primary.conn().execute(
+                    let wrote = primary.conn().execute(
                         "INSERT INTO items (id, val) VALUES (?1, 'post-gc')",
                         [post_gc_id],
                     );
-                    if primary.flush().is_ok() {
+                    if primary.flush().is_ok() && wrote.is_ok() {
                         durable_ids.insert(post_gc_id);
                         s3_flushes += 1;
                         pitr_history.push((primary.current_txid(), durable_ids.len()));
@@ -478,6 +518,8 @@ pub fn run_batched_world(
             "s3_412s": s3_stats.precondition_failures,
             "injected_503s": s3_stats.injected_503s,
             "injected_ambiguous_puts": s3_stats.injected_ambiguous_puts,
+            "injected_late_puts": s3_stats.injected_late_puts,
+            "late_puts_landed": s3_stats.late_puts_landed,
         }),
     }
 }
