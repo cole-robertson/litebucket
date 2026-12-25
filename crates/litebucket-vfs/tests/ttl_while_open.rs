@@ -149,6 +149,11 @@ fn seed(key: Option<EncryptionKey>, ttl: Option<u64>) -> Arc<Bucket> {
     b
 }
 
+/// 0 without a manifest.
+fn snapshot(b: &Bucket) -> u64 {
+    b.get_object("app/preview/manifest.json").map_or(0, |_| manifest(b).snapshot_txid)
+}
+
 fn manifest(b: &Bucket) -> SnapshotManifest {
     serde_json::from_slice(&b.get_object("app/preview/manifest.json").unwrap().body).unwrap()
 }
@@ -164,9 +169,9 @@ fn marker(b: &Bucket) -> Option<i64> {
 /// Reads and commits until there is a new snapshot, and tries again when it is refused. When the time is up it
 /// says why it can't write.
 fn goes_on(b: &Bucket, app: App, db: &S3SqliteDb, seconds: u64) -> Result<(), String> {
-    let before = manifest(b).snapshot_txid;
+    let before = snapshot(b);
     let (start, mut last) = (Instant::now(), "no compaction".to_string());
-    while manifest(b).snapshot_txid <= before {
+    while snapshot(b) <= before {
         if start.elapsed() > Duration::from_secs(seconds) {
             return Err(last);
         }
@@ -302,6 +307,53 @@ fn what_is_changed_from_outside_never_comes_back() {
     });
     let wrong = wrong.into_inner().unwrap();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The branch is deleted, and a small database gets its name. It has no manifest before its first compaction, so
+/// there is nothing that says it has no TTL.
+#[test]
+fn a_new_database_without_a_manifest_gets_nothing_of_the_old_one() {
+    std::thread::scope(|s| {
+        for app in [LikeRails, Strict, BigCommits] {
+            for gone_by in ["shred", "gc-branches"] {
+                for others in [0, 5] {
+                    s.spawn(move || new_database_under_an_old_name(app, gone_by, others));
+                }
+            }
+        }
+    });
+}
+
+fn new_database_under_an_old_name(app: App, gone_by: &str, others: i64) {
+    let case = format!("{app:?}, {gone_by}, {others} commits of another process");
+    let b = seed(None, HOUR);
+    let db = start(&b, app, None);
+    if gone_by == "shred" {
+        shred_prefix_with_store(b.clone(), BR).unwrap();
+    } else {
+        assert_eq!(gc(&b, Some(2 * 3_600)), [BR], "{case}");
+    }
+    let file = std::env::temp_dir().join(format!("lb-ttl-{}.sqlite3", uuid::Uuid::new_v4()));
+    let new = "CREATE TABLE t (id INTEGER PRIMARY KEY, v BLOB); INSERT INTO t (v) VALUES ('new'), ('new'), ('new')";
+    rusqlite::Connection::open(&file).unwrap().execute_batch(new).unwrap();
+    push_sqlite_file_with_store(b.clone(), BR, &file, false).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    for _ in 0..others {
+        sql(&b, BR, None, "INSERT INTO t (v) VALUES ('other')");
+    }
+    assert_eq!(snapshot(&b), 0, "{case}: there is a manifest");
+    goes_on(&b, app, &db, 30).unwrap_or_else(|e| panic!("{case}: {e}"));
+    db.flush().unwrap();
+    drop(db);
+    let m = manifest(&b);
+    assert_eq!((m.expires_at_ms, m.fork_parent_prefix, m.fork_txid), (None, None, None), "{case}");
+    assert!(gc(&b, Some(24 * 3_600)).is_empty(), "{case}");
+    // Without the other process the app doesn't notice and puts its old database back.
+    if others > 0 {
+        let q = "SELECT count(*) FROM t WHERE v IN ('new', 'other')";
+        let found: i64 = open(&b, BR, None).conn().query_row(q, [], |r| r.get(0)).unwrap();
+        assert_eq!(found, 3 + others, "{case}");
+    }
 }
 
 /// The same for commands that take a while: the TTL changes after they have read the manifest and before
