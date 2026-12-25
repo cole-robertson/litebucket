@@ -71,6 +71,7 @@ jobs:
           --test pull_over_old_file
           --test refused_shred
           --test replicator_late_put
+          --test restore_envelope
           --test restore_live
           --test roadmap_features
           --test shortened_database
