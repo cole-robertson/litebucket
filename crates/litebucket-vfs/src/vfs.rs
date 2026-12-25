@@ -7855,19 +7855,30 @@ pub fn pull_sqlite_file_with_store_opts(
     pin_txid: Option<u64>,
     encryption_key: Option<EncryptionKey>,
 ) -> Result<PullReport, VfsError> {
-    pull_file(store, prefix, out_path, pin_txid, encryption_key, false)
+    pull_file(store, prefix, out_path, pin_txid, encryption_key, false, false)
 }
 
-/// Brings back a missing database at the start, when nobody is there to read a report. A damaged copy
-/// is an error, and never gets the name of the database, as the app may be waiting for it. It is kept as
-/// `<out_path>.damaged`.
-pub fn restore_sqlite_file(
+/// The newest state, prepared so that a replicator goes on from there without a full upload.
+pub fn pull_sqlite_file_for_replication(
     store: Arc<dyn BlockingObjectStore>,
     prefix: &str,
     out_path: &Path,
     encryption_key: Option<EncryptionKey>,
 ) -> Result<PullReport, VfsError> {
-    pull_file(store, prefix, out_path, None, encryption_key, true)
+    pull_file(store, prefix, out_path, None, encryption_key, false, true)
+}
+
+/// Brings back a missing database at the start, when nobody is there to read a report. A damaged copy
+/// is an error, and never gets the name of the database, as the app may be waiting for it. It is kept as
+/// `<out_path>.damaged`. With `for_replication`, a replicator goes on from there without a full upload.
+pub fn restore_sqlite_file(
+    store: Arc<dyn BlockingObjectStore>,
+    prefix: &str,
+    out_path: &Path,
+    encryption_key: Option<EncryptionKey>,
+    for_replication: bool,
+) -> Result<PullReport, VfsError> {
+    pull_file(store, prefix, out_path, None, encryption_key, true, for_replication)
 }
 
 fn pull_file(
@@ -7877,6 +7888,7 @@ fn pull_file(
     pin_txid: Option<u64>,
     encryption_key: Option<EncryptionKey>,
     refuse_damaged: bool,
+    for_replication: bool,
 ) -> Result<PullReport, VfsError> {
     let mut opts = S3VfsOptions::new(prefix);
     opts.pin_txid = pin_txid;
@@ -8116,11 +8128,11 @@ fn pull_file(
     }
     let pulled_checksum = acc_checksum;
 
-    let integrity = |path: &Path| {
-        open_local_sqlite(path)?.query_row("PRAGMA integrity_check;", [], |r| r.get::<_, String>(0))
-    };
-    let checked = refuse_damaged.then(|| integrity(&tmp_path).unwrap_or_else(|e| e.to_string()));
-    if let Some(found) = checked.as_ref().filter(|found| *found != "ok") {
+    // All of this before the copy gets its name. From then on, the app may open it and write.
+    let found = open_local_sqlite(&tmp_path)
+        .and_then(|c| c.query_row("PRAGMA integrity_check;", [], |r| r.get::<_, String>(0)))
+        .unwrap_or_else(|e| e.to_string());
+    if refuse_damaged && found != "ok" {
         let (path, before) = (out_path.display(), txid.saturating_sub(1));
         // It may be the only copy left. Always the same name, as we may be started again and again.
         let kept = match std::fs::rename(&tmp_path, format!("{path}.damaged")) {
@@ -8136,12 +8148,14 @@ fn pull_file(
         ))));
     }
 
+    if for_replication && found == "ok" {
+        crate::wal_replicator::prepare_unnamed_db(&tmp_path, out_path, prefix, txid, commit_pages)?;
+    }
+
     settle_replaced_file(out_path)?;
     std::fs::rename(&tmp_path, out_path)
         .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
     tmp_guard.1 = false;
-
-    let check = checked.map_or_else(|| integrity(out_path), Ok)?;
 
     Ok(PullReport {
         prefix: prefix.to_string(),
@@ -8150,7 +8164,7 @@ fn pull_file(
         page_size: page_size as u32,
         commit_pages,
         bytes_written,
-        integrity_check: check,
+        integrity_check: found,
         db_checksum: Some(pulled_checksum),
     })
 }

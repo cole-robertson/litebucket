@@ -397,12 +397,6 @@ pub(crate) fn wal_path_for(db_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn shm_path_for(db_path: &Path) -> PathBuf {
-    let mut os = db_path.as_os_str().to_os_string();
-    os.push("-shm");
-    PathBuf::from(os)
-}
-
 /// Path of the persisted WAL replication position bookmark (`<db_path>-litebucket-pos.json`).
 pub fn wal_pos_path_for(db_path: &Path) -> PathBuf {
     let mut os = db_path.as_os_str().to_os_string();
@@ -643,6 +637,9 @@ fn read_persisted_position(pos_path: &Path) -> Option<PersistedWalPosition> {
 /// switches the DB to `PRAGMA journal_mode=WAL` (so opening the app later won't mutate Page 1's
 /// journal-mode bytes or file mtime) and records a clean `PersistedWalPosition` bookmark at
 /// `(txid, commit_pages)`. Subsequent writes by the app will stream only their WAL delta.
+///
+/// Only safe while nobody else can open the file. [`crate::restore_sqlite_file`] and
+/// [`crate::pull_sqlite_file_for_replication`] do it before the file gets its name.
 pub fn prepare_restored_db_for_incremental_sync(
     db_path: &Path,
     prefix: &str,
@@ -652,15 +649,28 @@ pub fn prepare_restored_db_for_incremental_sync(
     if txid == 0 || !db_path.exists() {
         return Ok(());
     }
-    let _ = std::fs::remove_file(wal_path_for(db_path));
-    let _ = std::fs::remove_file(shm_path_for(db_path));
+    // Somebody has it open. Without a position, the first sync uploads everything.
+    if wal_path_for(db_path).exists() {
+        return Ok(());
+    }
+    prepare_unnamed_db(db_path, db_path, prefix, txid, commit_pages)
+}
+
+/// The same for a file that will be renamed to `db_path`.
+pub(crate) fn prepare_unnamed_db(
+    file: &Path,
+    db_path: &Path,
+    prefix: &str,
+    txid: u64,
+    commit_pages: u32,
+) -> Result<(), VfsError> {
     {
-        let conn = open_local_sqlite(db_path)?;
+        let conn = open_local_sqlite(file)?;
         let _ = conn.busy_timeout(std::time::Duration::from_millis(250));
         let _: String = conn.query_row("PRAGMA journal_mode=WAL;", [], |r| r.get(0))?;
     }
-    let stamp = settled_file_stamp(db_path);
-    let cc = read_change_counter(db_path);
+    let stamp = settled_file_stamp(file);
+    let cc = read_change_counter(file);
     let pos = PersistedWalPosition {
         version: WAL_POS_VERSION,
         prefix: prefix.trim_matches('/').to_string(),
@@ -3085,24 +3095,15 @@ impl WalReplicatorPool {
                 (Some(k), None) => Some(k.clone()),
                 (None, _) => None,
             };
-            match restore_sqlite_file(Arc::clone(&self.store), &prefix, &target.path, key) {
+            let remember = self.config.replicator.persist_position;
+            match restore_sqlite_file(Arc::clone(&self.store), &prefix, &target.path, key, remember) {
                 Ok(rep) if rep.txid == 0 && rep.commit_pages == 0 => {
                     tracing::info!(
                         prefix = %prefix,
                         "remote prefix is empty; skipping boot auto-restore"
                     );
                 }
-                Ok(rep) => {
-                    if self.config.replicator.persist_position {
-                        let _ = prepare_restored_db_for_incremental_sync(
-                            &target.path,
-                            &prefix,
-                            rep.txid,
-                            rep.commit_pages,
-                        );
-                    }
-                    restored.push((prefix, rep.txid, rep.bytes_written));
-                }
+                Ok(rep) => restored.push((prefix, rep.txid, rep.bytes_written)),
                 Err(VfsError::S3(S3Error::Status {
                     status: 404,
                     ref body,
