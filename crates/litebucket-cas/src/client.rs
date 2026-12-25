@@ -10,9 +10,10 @@ use serde::Serialize;
 use thiserror::Error;
 
 use crate::credentials::{
-    CredentialProvider, DYNAMIC_IAM_ACCESS_KEY_SENTINEL, DynamicCredentialSource,
+    AwsCredentials, CredentialProvider, DYNAMIC_IAM_ACCESS_KEY_SENTINEL, DynamicCredentialSource,
     detect_dynamic_source_from_lookup, is_expired_token_error,
 };
+use crate::fork::{MadeIn, PerProcess};
 use crate::sigv4::{sign_request, uri_encode};
 
 #[derive(Clone)]
@@ -2143,9 +2144,11 @@ fn shared_blocking_http_client(
     request_timeout_ms: u64,
 ) -> Result<reqwest::blocking::Client, S3Error> {
     use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::Mutex;
 
-    static POOL: OnceLock<Mutex<HashMap<(u64, u64), reqwest::blocking::Client>>> = OnceLock::new();
+    // A client runs on a thread of its own, which a forked child does not have.
+    static POOL: PerProcess<Mutex<HashMap<(u64, u64), reqwest::blocking::Client>>> =
+        PerProcess::new();
     let map = POOL.get_or_init(|| Mutex::new(HashMap::new()));
     let key = (connect_timeout_ms, request_timeout_ms);
     if let Some(existing) = map.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
@@ -2192,6 +2195,7 @@ pub struct BlockingS3Client {
     http: reqwest::blocking::Client,
     metrics: Arc<S3Metrics>,
     creds: CredentialProvider,
+    made_in: MadeIn,
 }
 
 impl BlockingS3Client {
@@ -2213,7 +2217,19 @@ impl BlockingS3Client {
             http,
             metrics: Arc::new(S3Metrics::default()),
             creds,
+            made_in: MadeIn::this_process(),
         })
+    }
+
+    /// Every request starts here. A forked child must not send any through its parent's client:
+    /// they could upload the parent's commits or give away its lease.
+    fn request_creds(&self) -> Result<AwsCredentials, S3Error> {
+        if !self.made_in.is_this_process() {
+            return Err(S3Error::Config(
+                "this S3 client was made before fork(); make a new one in the child process".into(),
+            ));
+        }
+        self.creds.get_blocking()
     }
 
     pub fn config(&self) -> &S3Config {
@@ -2254,7 +2270,7 @@ impl BlockingS3Client {
     }
 
     fn ensure_bucket_once(&self) -> Result<(), S3Error> {
-        let creds = self.creds.get_blocking()?;
+        let creds = self.request_creds()?;
         let path = self.config.bucket_path();
         let host = self.config.host_header()?;
         let mut extra = Vec::new();
@@ -2429,7 +2445,7 @@ impl BlockingS3Client {
         key: &str,
         if_none_match: Option<&str>,
     ) -> Result<Option<ObjectData>, S3Error> {
-        let creds = self.creds.get_blocking()?;
+        let creds = self.request_creds()?;
         let path = self.config.object_path(key)?;
         let host = self.config.host_header()?;
         let mut extra = Vec::new();
@@ -2513,7 +2529,7 @@ impl BlockingS3Client {
     }
 
     fn get_range_once(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Bytes, S3Error> {
-        let creds = self.creds.get_blocking()?;
+        let creds = self.request_creds()?;
         let path = self.config.object_path(key)?;
         let host = self.config.host_header()?;
         let range_val = format!("bytes={start}-{end_inclusive}");
@@ -2609,7 +2625,7 @@ impl BlockingS3Client {
         if_match: Option<&str>,
         timeout: Option<Duration>,
     ) -> Result<String, S3Error> {
-        let creds = self.creds.get_blocking()?;
+        let creds = self.request_creds()?;
         let path = self.config.object_path(key)?;
         let host = self.config.host_header()?;
         let mut extra = Vec::new();
@@ -2738,7 +2754,7 @@ impl BlockingS3Client {
     }
 
     fn copy_object_once(&self, src_key: &str, dst_key: &str) -> Result<String, S3Error> {
-        let creds = self.creds.get_blocking()?;
+        let creds = self.request_creds()?;
         let path = self.config.object_path(dst_key)?;
         let clean_src = S3Config::validate_and_normalize_key(src_key)?;
         if clean_src.is_empty() {
@@ -2816,7 +2832,7 @@ impl BlockingS3Client {
     }
 
     fn delete_object_once(&self, key: &str) -> Result<(), S3Error> {
-        let creds = self.creds.get_blocking()?;
+        let creds = self.request_creds()?;
         let path = self.config.object_path(key)?;
         let host = self.config.host_header()?;
         let mut extra = Vec::new();
@@ -2970,7 +2986,7 @@ impl BlockingS3Client {
         &self,
         keys: &[String],
     ) -> Result<BatchDeleteOutcome, S3Error> {
-        let creds = self.creds.get_blocking()?;
+        let creds = self.request_creds()?;
         let path = self.config.bucket_path();
         let host = self.config.host_header()?;
         let xml_body = build_delete_objects_xml(keys);
@@ -3111,7 +3127,7 @@ impl BlockingS3Client {
         if let Some(token) = continuation {
             query.push(("continuation-token".to_string(), token.to_string()));
         }
-        let creds = self.creds.get_blocking()?;
+        let creds = self.request_creds()?;
         let mut extra = Vec::new();
         creds.append_session_header(&mut extra);
         let signed = sign_request(

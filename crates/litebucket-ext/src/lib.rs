@@ -1,5 +1,6 @@
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const SQLITE_OK_LOAD_PERMANENTLY: c_int = 256;
 
@@ -8,7 +9,9 @@ unsafe extern "C" {
     fn litebucket_c_host_text(text: *const c_char) -> *mut c_char;
 }
 
-static REGISTERED: Mutex<bool> = Mutex::new(false);
+static REGISTERED: AtomicBool = AtomicBool::new(false);
+/// Held only while registering for the first time, so that a later fork can't catch it locked.
+static REGISTERING: Mutex<()> = Mutex::new(());
 
 fn ffi_catch<T>(default: T, f: impl FnOnce() -> T) -> T {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(default)
@@ -30,15 +33,18 @@ pub unsafe extern "C" fn sqlite3_litebucket_init(
         return 1; // SQLITE_ERROR
     }
     ffi_catch(1, || {
-        let mut reg = REGISTERED.lock().unwrap_or_else(|e| e.into_inner());
-        if *reg {
+        if REGISTERED.load(Ordering::Acquire) {
+            return SQLITE_OK_LOAD_PERMANENTLY;
+        }
+        let _one_at_a_time = REGISTERING.lock().unwrap_or_else(|e| e.into_inner());
+        if REGISTERED.load(Ordering::Acquire) {
             return SQLITE_OK_LOAD_PERMANENTLY;
         }
         let vfs_ptr = litebucket_vfs::alloc_raw_vfs();
         litebucket_vfs::set_host_sqlite(vfs_ptr, litebucket_c_host_text);
         let rc = unsafe { litebucket_c_register_vfs(p_api, vfs_ptr as *mut c_void) };
         if rc == SQLITE_OK_LOAD_PERMANENTLY {
-            *reg = true;
+            REGISTERED.store(true, Ordering::Release);
         }
         rc
     })
@@ -489,9 +495,10 @@ struct ReplicateHandle {
     join: Option<std::thread::JoinHandle<()>>,
 }
 
-static REPLICATE_HANDLES: std::sync::OnceLock<
+/// Empty in a forked child: the replicator threads, and the drain on stop, belong to the parent.
+static REPLICATE_HANDLES: litebucket_cas::fork::PerProcess<
     std::sync::Mutex<std::collections::BTreeMap<i64, ReplicateHandle>>,
-> = std::sync::OnceLock::new();
+> = litebucket_cas::fork::PerProcess::new();
 static NEXT_REPLICATE_HANDLE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
 
 fn replicate_handles()

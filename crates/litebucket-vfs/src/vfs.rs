@@ -8,9 +8,9 @@ use std::sync::{Arc, Once, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use parking_lot::{Condvar, Mutex, RwLock};
 use rusqlite::ffi;
 use rusqlite::{Connection, OpenFlags};
+use litebucket_cas::fork::{MadeIn, PerProcess};
 use litebucket_cas::{BlockingObjectStore, BlockingS3Client, S3Config, S3Error, S3MetricsSnapshot};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -28,6 +28,7 @@ use crate::ltx::{
 };
 use crate::local_snapshot::main_file;
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, PageIndex, PageLocation, SnapshotChunk};
+use parking_lot::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
 #[path = "overlay.rs"]
 pub mod overlay;
@@ -1235,10 +1236,10 @@ struct PrefetchedPrefixList {
     ltx_objects: Vec<litebucket_cas::ListedObject>,
 }
 
-fn prefetched_lists() -> &'static parking_lot::Mutex<HashMap<(String, String), PrefetchedPrefixList>> {
-    static CACHE: OnceLock<parking_lot::Mutex<HashMap<(String, String), PrefetchedPrefixList>>> =
-        OnceLock::new();
-    CACHE.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+fn prefetched_lists() -> &'static Mutex<HashMap<(String, String), PrefetchedPrefixList>> {
+    static CACHE: PerProcess<Mutex<HashMap<(String, String), PrefetchedPrefixList>>> =
+        PerProcess::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 const PREFETCH_LIST_TTL: Duration = Duration::from_secs(3);
@@ -6230,22 +6231,46 @@ struct CompactionJob {
     live_hot_pages: Vec<u32>,
 }
 
-struct GlobalCompactionQueue {
-    queue: Mutex<VecDeque<CompactionJob>>,
-    cvar: Condvar,
+/// Jobs for a pool of worker threads.
+///
+/// With `std` locks, because `parking_lot` lists every waiting thread of the process in one table. In a
+/// forked child that table points to the stacks of our idle workers, which don't exist there, and
+/// starting enough threads walks it and crashes.
+struct JobQueue<T> {
+    jobs: std::sync::Mutex<VecDeque<T>>,
+    added: std::sync::Condvar,
 }
 
-fn global_compaction_queue() -> &'static GlobalCompactionQueue {
-    static Q: OnceLock<GlobalCompactionQueue> = OnceLock::new();
-    Q.get_or_init(|| GlobalCompactionQueue {
-        queue: Mutex::new(VecDeque::new()),
-        cvar: Condvar::new(),
-    })
+impl<T> JobQueue<T> {
+    fn new() -> Self {
+        Self { jobs: Default::default(), added: Default::default() }
+    }
+
+    fn push(&self, job: T) {
+        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).push_back(job);
+        self.added.notify_one();
+    }
+
+    /// Waits for a job.
+    fn pop(&self) -> T {
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(job) = jobs.pop_front() {
+                return job;
+            }
+            jobs = self.added.wait(jobs).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+fn global_compaction_queue() -> &'static JobQueue<CompactionJob> {
+    static Q: PerProcess<JobQueue<CompactionJob>> = PerProcess::new();
+    Q.get_or_init(JobQueue::new)
 }
 
 fn ensure_global_compaction_workers_started() {
-    static INIT: Once = Once::new();
-    INIT.call_once(|| {
+    static INIT: PerProcess<Once> = PerProcess::new();
+    INIT.get_or_init(Once::new).call_once(|| {
         let _ = global_compaction_queue();
         for idx in 0..GLOBAL_COMPACT_WORKERS {
             let _ = std::thread::Builder::new()
@@ -6253,15 +6278,7 @@ fn ensure_global_compaction_workers_started() {
                 .spawn(move || {
                     let q = global_compaction_queue();
                     loop {
-                        let job = {
-                            let mut guard = q.queue.lock();
-                            loop {
-                                if let Some(j) = guard.pop_front() {
-                                    break j;
-                                }
-                                q.cvar.wait(&mut guard);
-                            }
-                        };
+                        let job = q.pop();
                         let _g = AtomicClearGuard(job.flag);
                         // Skip compaction cleanly if the DB has already been closed/dropped.
                         if job.db_weak.strong_count() == 0 {
@@ -6308,9 +6325,7 @@ fn ensure_global_compaction_workers_started() {
 
 fn enqueue_global_compaction(job: CompactionJob) {
     ensure_global_compaction_workers_started();
-    let q = global_compaction_queue();
-    q.queue.lock().push_back(job);
-    q.cvar.notify_one();
+    global_compaction_queue().push(job);
 }
 
 struct PrefetchPermitPool {
@@ -6319,7 +6334,7 @@ struct PrefetchPermitPool {
 }
 
 fn prefetch_permit_pool() -> &'static PrefetchPermitPool {
-    static POOL: OnceLock<PrefetchPermitPool> = OnceLock::new();
+    static POOL: PerProcess<PrefetchPermitPool> = PerProcess::new();
     POOL.get_or_init(|| PrefetchPermitPool {
         avail: Mutex::new(MAX_CONCURRENT_PREFETCH_STREAMS),
         cvar: Condvar::new(),
@@ -6385,17 +6400,9 @@ struct BgWarmupJob {
     _inflight_guard: BgWarmupDoneGuard,
 }
 
-struct GlobalPrefetchQueue {
-    queue: Mutex<VecDeque<BgWarmupJob>>,
-    cvar: Condvar,
-}
-
-fn global_prefetch_queue() -> &'static GlobalPrefetchQueue {
-    static Q: OnceLock<GlobalPrefetchQueue> = OnceLock::new();
-    Q.get_or_init(|| GlobalPrefetchQueue {
-        queue: Mutex::new(VecDeque::new()),
-        cvar: Condvar::new(),
-    })
+fn global_prefetch_queue() -> &'static JobQueue<BgWarmupJob> {
+    static Q: PerProcess<JobQueue<BgWarmupJob>> = PerProcess::new();
+    Q.get_or_init(JobQueue::new)
 }
 
 fn run_bg_warmup_job(job: BgWarmupJob) {
@@ -6639,8 +6646,8 @@ fn run_bg_warmup_job(job: BgWarmupJob) {
 }
 
 fn ensure_global_prefetch_workers_started() {
-    static INIT: Once = Once::new();
-    INIT.call_once(|| {
+    static INIT: PerProcess<Once> = PerProcess::new();
+    INIT.get_or_init(Once::new).call_once(|| {
         let _ = global_prefetch_queue();
         for idx in 0..GLOBAL_PREFETCH_COORDINATORS {
             let _ = std::thread::Builder::new()
@@ -6648,15 +6655,7 @@ fn ensure_global_prefetch_workers_started() {
                 .spawn(move || {
                     let q = global_prefetch_queue();
                     loop {
-                        let job = {
-                            let mut guard = q.queue.lock();
-                            loop {
-                                if let Some(j) = guard.pop_front() {
-                                    break j;
-                                }
-                                q.cvar.wait(&mut guard);
-                            }
-                        };
+                        let job = q.pop();
                         run_bg_warmup_job(job);
                     }
                 });
@@ -6672,9 +6671,7 @@ fn enqueue_bg_warmup(job: BgWarmupJob) {
         return;
     }
     ensure_global_prefetch_workers_started();
-    let q = global_prefetch_queue();
-    q.queue.lock().push_back(job);
-    q.cvar.notify_one();
+    global_prefetch_queue().push(job);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8171,6 +8168,9 @@ struct S3DbState {
     inner: Arc<Mutex<DbInner>>,
     fast_read: Arc<RwLock<FastReadState>>,
     fast_read_hits: Arc<AtomicU64>,
+    /// A handle must not be used in a forked child: it holds the parent's lease, staged commits,
+    /// locks and file offsets.
+    made_in: MadeIn,
 }
 
 impl S3DbState {
@@ -8184,16 +8184,53 @@ impl S3DbState {
             inner,
             fast_read,
             fast_read_hits,
+            made_in: MadeIn::this_process(),
+        }
+    }
+
+    /// Whether a forked child inherited this handle. If so, says why the call fails.
+    fn is_inherited(&self) -> bool {
+        if self.made_in.is_this_process() {
+            return false;
+        }
+        report_inherited_handle();
+        true
+    }
+
+    /// Lock-free reads don't check for a fork: SQLite takes a lock before it reads, and `main_lock`
+    /// checks. That leaves a read that was under way during the fork. It may find a lock that is
+    /// held by a thread of the parent, and gets `None` instead of waiting forever.
+    #[inline]
+    fn lock_fast_read(&self) -> Option<RwLockReadGuard<'_, FastReadState>> {
+        match self.fast_read.try_read() {
+            Some(guard) => Some(guard),
+            None if self.made_in.is_this_process() => Some(self.fast_read.read()),
+            None => None,
         }
     }
 }
 
-static REGISTRY: OnceLock<RwLock<HashMap<String, S3DbState>>> = OnceLock::new();
-static SHARED_BATCHED: OnceLock<RwLock<HashMap<String, Weak<Mutex<DbInner>>>>> = OnceLock::new();
-static OPEN_DBS: OnceLock<Mutex<Vec<Weak<Mutex<DbInner>>>>> = OnceLock::new();
+/// SQLite has a fixed text for each error code, so the reason goes to [`last_vfs_error`] and, once
+/// per process, to stderr.
+#[cold]
+fn report_inherited_handle() {
+    const WHY: &str = "this connection was opened before fork() and can't be used in the child \
+                       process: open a new one there";
+    static SAID: AtomicBool = AtomicBool::new(false);
+    set_last_vfs_error(WHY);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        eprintln!("[litebucket] {WHY}");
+    }
+}
+
+// Every global with state is `PerProcess`: a forked child that found its parent's databases here
+// would commit, flush and hold the lease under the parent's node id.
+static REGISTRY: PerProcess<RwLock<HashMap<String, S3DbState>>> = PerProcess::new();
+static SHARED_BATCHED: PerProcess<RwLock<HashMap<String, Weak<Mutex<DbInner>>>>> = PerProcess::new();
+static OPEN_DBS: PerProcess<Mutex<Vec<Weak<Mutex<DbInner>>>>> = PerProcess::new();
 static VFS_INIT: Once = Once::new();
 
-static OPEN_IN_FLIGHT: OnceLock<Mutex<HashMap<String, Arc<OpenFlight>>>> = OnceLock::new();
+static OPEN_IN_FLIGHT: PerProcess<Mutex<HashMap<String, Arc<OpenFlight>>>> = PerProcess::new();
 
 struct OpenFlight {
     done: Mutex<bool>,
@@ -8340,7 +8377,7 @@ fn sqlite_text_for(vfs: *mut ffi::sqlite3_vfs) -> SqliteText {
 
 /// How often this process lost commits of a database, by prefix. Outlives the open database.
 fn losses_by_prefix() -> &'static Mutex<HashMap<String, u64>> {
-    static LOSSES: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    static LOSSES: PerProcess<Mutex<HashMap<String, u64>>> = PerProcess::new();
     LOSSES.get_or_init(Mutex::default)
 }
 
@@ -9338,7 +9375,7 @@ fn put_commit_ltx_resolving_ambiguity(
 /// so publishing new pages can NEVER tear an active reader's B-tree scan.
 fn wait_for_commit_publish_slot(
     inner: &Arc<Mutex<DbInner>>,
-) -> parking_lot::MutexGuard<'_, DbInner> {
+) -> MutexGuard<'_, DbInner> {
     let mut g = inner.lock();
     g.publishing_commit = true;
     g.sync_fast_read();
@@ -10962,22 +10999,14 @@ fn standby_idle_timeout() -> Option<Duration> {
     }
 }
 
-struct GlobalFlushQueue {
-    queue: Mutex<VecDeque<Weak<Mutex<DbInner>>>>,
-    cvar: Condvar,
-}
-
-fn global_flush_queue() -> &'static GlobalFlushQueue {
-    static Q: OnceLock<GlobalFlushQueue> = OnceLock::new();
-    Q.get_or_init(|| GlobalFlushQueue {
-        queue: Mutex::new(VecDeque::new()),
-        cvar: Condvar::new(),
-    })
+fn global_flush_queue() -> &'static JobQueue<Weak<Mutex<DbInner>>> {
+    static Q: PerProcess<JobQueue<Weak<Mutex<DbInner>>>> = PerProcess::new();
+    Q.get_or_init(JobQueue::new)
 }
 
 fn ensure_global_flush_workers_started() {
-    static INIT: Once = Once::new();
-    INIT.call_once(|| {
+    static INIT: PerProcess<Once> = PerProcess::new();
+    INIT.get_or_init(Once::new).call_once(|| {
         let _ = global_flush_queue();
         for idx in 0..GLOBAL_FLUSH_WORKERS {
             let _ = std::thread::Builder::new()
@@ -10985,15 +11014,7 @@ fn ensure_global_flush_workers_started() {
                 .spawn(move || {
                     let q = global_flush_queue();
                     loop {
-                        let weak = {
-                            let mut guard = q.queue.lock();
-                            loop {
-                                if let Some(w) = guard.pop_front() {
-                                    break w;
-                                }
-                                q.cvar.wait(&mut guard);
-                            }
-                        };
+                        let weak = q.pop();
                         let Some(arc) = weak.upgrade() else {
                             continue;
                         };
@@ -11055,9 +11076,7 @@ fn enqueue_global_flush(inner: &Arc<Mutex<DbInner>>) {
         return;
     }
     ensure_global_flush_workers_started();
-    let q = global_flush_queue();
-    q.queue.lock().push_back(Arc::downgrade(inner));
-    q.cvar.notify_one();
+    global_flush_queue().push(Arc::downgrade(inner));
 }
 
 enum GlobalBgTask {
@@ -11066,22 +11085,14 @@ enum GlobalBgTask {
     StandbyPeerProbe(Arc<Mutex<DbInner>>, Arc<AtomicBool>),
 }
 
-struct GlobalBgQueue {
-    queue: Mutex<VecDeque<GlobalBgTask>>,
-    cvar: Condvar,
-}
-
-fn global_bg_queue() -> &'static GlobalBgQueue {
-    static Q: OnceLock<GlobalBgQueue> = OnceLock::new();
-    Q.get_or_init(|| GlobalBgQueue {
-        queue: Mutex::new(VecDeque::new()),
-        cvar: Condvar::new(),
-    })
+fn global_bg_queue() -> &'static JobQueue<GlobalBgTask> {
+    static Q: PerProcess<JobQueue<GlobalBgTask>> = PerProcess::new();
+    Q.get_or_init(JobQueue::new)
 }
 
 fn ensure_global_bg_workers_started() {
-    static INIT: Once = Once::new();
-    INIT.call_once(|| {
+    static INIT: PerProcess<Once> = PerProcess::new();
+    INIT.get_or_init(Once::new).call_once(|| {
         let _ = global_bg_queue();
         for idx in 0..GLOBAL_BG_WORKERS {
             let _ = std::thread::Builder::new()
@@ -11089,15 +11100,7 @@ fn ensure_global_bg_workers_started() {
                 .spawn(move || {
                     let q = global_bg_queue();
                     loop {
-                        let task = {
-                            let mut guard = q.queue.lock();
-                            loop {
-                                if let Some(t) = guard.pop_front() {
-                                    break t;
-                                }
-                                q.cvar.wait(&mut guard);
-                            }
-                        };
+                        let task = q.pop();
                         match task {
                             GlobalBgTask::Refresh(arc, flag) => {
                                 run_background_catch_up(arc, flag);
@@ -11148,14 +11151,12 @@ fn ensure_global_bg_workers_started() {
 
 fn enqueue_global_bg_task(task: GlobalBgTask) {
     ensure_global_bg_workers_started();
-    let q = global_bg_queue();
-    q.queue.lock().push_back(task);
-    q.cvar.notify_one();
+    global_bg_queue().push(task);
 }
 
 fn ensure_global_scheduler_started() {
-    static INIT: Once = Once::new();
-    INIT.call_once(|| {
+    static INIT: PerProcess<Once> = PerProcess::new();
+    INIT.get_or_init(Once::new).call_once(|| {
         let _ = std::thread::Builder::new()
             .name("litebucket-sched".into())
             .spawn(move || loop {
@@ -11952,7 +11953,7 @@ const COLD_OWNER_CACHE_TTL: Duration = Duration::from_secs(3);
 type ColdOwnerCacheMap = HashMap<String, (Instant, Option<String>)>;
 
 fn cold_owner_cache() -> &'static Mutex<ColdOwnerCacheMap> {
-    static CACHE: OnceLock<Mutex<ColdOwnerCacheMap>> = OnceLock::new();
+    static CACHE: PerProcess<Mutex<ColdOwnerCacheMap>> = PerProcess::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -13202,6 +13203,9 @@ impl S3SqliteDb {
 
 impl Drop for S3SqliteDb {
     fn drop(&mut self) {
+        if !self.state.made_in.is_this_process() {
+            return;
+        }
         let _ = drain_all_staged_unlocked(&self.state.inner, false);
         release_write_lease_unlocked(&self.state.inner);
         registry().write().remove(&self.reg_key);
@@ -13311,6 +13315,11 @@ unsafe extern "C" fn main_close(file: *mut ffi::sqlite3_file) -> c_int {
         if !f.state.is_null() {
             let state = unsafe { Box::from_raw(f.state) };
             f.state = ptr::null_mut();
+            if !state.made_in.is_this_process() {
+                // Leak it. The parent still owns the staged commits, the lease and the files.
+                std::mem::forget(state);
+                return ffi::SQLITE_OK;
+            }
             // Release writer lock & unconditionally drain any buffered/in-flight Batched writes on close!
             {
                 let mut g = state.inner.lock();
@@ -13380,8 +13389,9 @@ unsafe extern "C" fn main_read(
         // Zero-mutex concurrent warm L1 read fast path (shared `RwLock::read` into SharedRamCache):
         // Multiple pooled reader threads execute in parallel across cores without acquiring `Mutex<DbInner>`!
         if f.lock_level == ffi::SQLITE_LOCK_SHARED && (f.recorded_data_read || is_header_version_probe) {
-            let fr = state.fast_read.read();
-            if fr.enabled
+            let fr = state.lock_fast_read();
+            if let Some(fr) = fr
+                && fr.enabled
                 && (!is_header_version_probe || f.last_seen_reset_gen == fr.pager_reset_gen)
                 && let Some((db_id, ref pool)) = fr.shared_cache
             {
@@ -13406,6 +13416,9 @@ unsafe extern "C" fn main_read(
             }
         }
 
+        if state.is_inherited() {
+            return ffi::SQLITE_IOERR_READ;
+        }
         let mut g = state.inner.lock();
         g.last_activity_at = Instant::now();
         let is_writer = g.writer_owner == Some(file_id);
@@ -13631,6 +13644,9 @@ unsafe extern "C" fn main_write(
             return ffi::SQLITE_IOERR_WRITE;
         }
         let state = unsafe { &*f.state };
+        if state.is_inherited() {
+            return ffi::SQLITE_IOERR_WRITE;
+        }
         let src = unsafe { std::slice::from_raw_parts(buf as *const u8, i_amt as usize) };
         let mut g = state.inner.lock();
         if g.pin_txid.is_some() {
@@ -13701,6 +13717,9 @@ unsafe extern "C" fn main_truncate(
             return ffi::SQLITE_IOERR_TRUNCATE;
         }
         let state = unsafe { &*f.state };
+        if state.is_inherited() {
+            return ffi::SQLITE_IOERR_TRUNCATE;
+        }
         let should_sync = {
             let mut g = state.inner.lock();
             if g.pin_txid.is_some() {
@@ -13746,6 +13765,9 @@ unsafe extern "C" fn main_sync(file: *mut ffi::sqlite3_file, _flags: c_int) -> c
             return ffi::SQLITE_IOERR_FSYNC;
         }
         let state = unsafe { &*f.state };
+        if state.is_inherited() {
+            return ffi::SQLITE_IOERR_FSYNC;
+        }
         let pages = {
             let g = state.inner.lock();
             f.synced_after_failure = g.failed_sync_in_txn;
@@ -13781,14 +13803,20 @@ unsafe extern "C" fn main_file_size(
         }
         let state = unsafe { &*f.state };
         if f.lock_level == ffi::SQLITE_LOCK_SHARED {
-            let fr = state.fast_read.read();
-            if fr.enabled && fr.shared_cache.is_some() {
+            let fr = state.lock_fast_read();
+            if let Some(fr) = fr
+                && fr.enabled
+                && fr.shared_cache.is_some()
+            {
                 let bytes = (fr.commit_pages as i64).saturating_mul(fr.page_size as i64);
                 unsafe {
                     *p_size = bytes;
                 }
                 return ffi::SQLITE_OK;
             }
+        }
+        if state.is_inherited() {
+            return ffi::SQLITE_IOERR_FSTAT;
         }
         let g = state.inner.lock();
         let is_writer = g.writer_owner == Some(file_id);
@@ -13813,6 +13841,9 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
         }
         let prev = f.lock_level;
         let state = unsafe { &*f.state };
+        if state.is_inherited() {
+            return ffi::SQLITE_MISUSE;
+        }
 
         if e_lock >= ffi::SQLITE_LOCK_RESERVED {
             if prev == ffi::SQLITE_LOCK_NONE {
@@ -13971,6 +14002,9 @@ unsafe extern "C" fn main_unlock(file: *mut ffi::sqlite3_file, e_lock: c_int) ->
         if e_lock <= ffi::SQLITE_LOCK_SHARED && !f.state.is_null() {
             f.synced_after_failure = false;
             let state = unsafe { &*f.state };
+            if !state.made_in.is_this_process() {
+                return ffi::SQLITE_OK;
+            }
             let trigger_bg = {
                 let mut g = state.inner.lock();
                 if g.writer_owner == Some(file_id) {
@@ -14019,6 +14053,9 @@ unsafe extern "C" fn main_check_reserved_lock(
             return ffi::SQLITE_IOERR_CHECKRESERVEDLOCK;
         }
         let state = unsafe { &*f.state };
+        if state.is_inherited() {
+            return ffi::SQLITE_IOERR_CHECKRESERVEDLOCK;
+        }
         let held = state.inner.lock().writer_owner.is_some();
         unsafe { *p_res_out = i32::from(held) };
         ffi::SQLITE_OK
@@ -14036,6 +14073,13 @@ unsafe extern "C" fn main_file_control(
     }
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let f = unsafe { &mut *(file as *mut S3MainFile) };
+        // Before anything that takes a lock: in a forked child, a thread of the parent may hold it.
+        if matches!(op, ffi::SQLITE_FCNTL_SYNC | ffi::SQLITE_FCNTL_COMMIT_PHASETWO | ffi::SQLITE_FCNTL_PRAGMA)
+            && !f.state.is_null()
+            && unsafe { &*f.state }.is_inherited()
+        {
+            return ffi::SQLITE_MISUSE;
+        }
         if op == ffi::SQLITE_FCNTL_SYNC && !p_arg.is_null() && !f.state.is_null() {
             // With a super-journal it is a commit, and SQLite ignores what phase two says.
             let failed = unsafe { &*f.state }.inner.lock().failed_sync_in_txn;
@@ -22512,5 +22556,48 @@ mod tests {
         c.flush().unwrap();
         c.release_write_lease();
         writes_and_loses_nothing(&bucket, &b, "a1 a2 c b");
+    }
+
+    /// A forked child gets the parent's lock as it was, and nobody there gives it back. SQLite has such
+    /// locks too. And a child keeps the file locks of other tests for a moment, even if it only starts a
+    /// program. So nothing may run beside this test: CI runs it by its name.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "forks, so it must run alone"]
+    fn an_inherited_connection_never_waits_for_a_lock_of_the_parent() {
+        let mem = Arc::new(MemStore::default());
+        let open = || {
+            let mut opts = S3VfsOptions::new("inherited");
+            opts.sync_mode = SyncMode::Strict;
+            S3SqliteDb::open_with_store(Arc::clone(&mem) as Arc<dyn BlockingObjectStore>, opts).unwrap()
+        };
+        let db = open();
+        db.conn().execute_batch("CREATE TABLE t (who TEXT); BEGIN; INSERT INTO t VALUES ('db')").unwrap();
+        open().conn().execute_batch("INSERT INTO t VALUES ('rival')").unwrap();
+        // The transaction stays open, and COMMIT goes straight to the sync when it is run again.
+        db.conn().execute_batch("COMMIT").unwrap_err();
+        assert!(!db.conn().is_autocommit());
+
+        let held = db.state.inner.lock();
+        // SAFETY: the child only uses `db`, and exits without unwinding or running exit handlers.
+        let status = unsafe {
+            let pid = libc::fork();
+            if pid == 0 {
+                libc::alarm(10); // ends the child if it hangs
+                let refused = ["COMMIT", "PRAGMA litebucket_flush"].map(|sql| db.conn().execute_batch(sql).is_err());
+                let file = main_file(db.conn()).unwrap().0 as *mut S3MainFile;
+                (*file).synced_after_failure = true;
+                let mut arg = 0u8;
+                let controls = [ffi::SQLITE_FCNTL_SYNC, ffi::SQLITE_FCNTL_COMMIT_PHASETWO]
+                    .map(|op| main_file_control(file.cast(), op, (&raw mut arg).cast()) != ffi::SQLITE_OK);
+                libc::_exit(if refused == [true; 2] && controls == [true; 2] { 0 } else { 1 });
+            }
+            let mut status = 0;
+            assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+            status
+        };
+        drop(held);
+        assert!(!libc::WIFSIGNALED(status), "the child waited for the parent's lock");
+        assert_eq!(libc::WEXITSTATUS(status), 0, "the child was not refused");
     }
 }

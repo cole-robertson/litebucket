@@ -563,7 +563,7 @@ pub(super) fn uri_state(path: &str, p: &HashMap<String, String>) -> Result<S3DbS
         .get("overlay")
         .ok_or_else(|| invalid("missing overlay path"))?;
     type Handles = HashMap<String, Weak<Mutex<DbInner>>>;
-    static POOL: OnceLock<Mutex<Handles>> = OnceLock::new();
+    static POOL: PerProcess<Mutex<Handles>> = PerProcess::new();
     let key = key()?;
     let scope = key.as_ref().map(EncryptionKey::overlay_cache_scope);
     let mut pool = POOL.get_or_init(Default::default).lock();
