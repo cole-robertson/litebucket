@@ -50,3 +50,35 @@ It is deliberately conservative: guarantees listed here are backed by determinis
 3. **Outbox Side Effects:** LiteBucket does **not** claim exactly-once external delivery. External sinks (Stripe, QuickBooks, webhooks, email, EDI) MUST enforce receiver-side idempotency keyed by `OutboxEffect::idempotency_key` (or use a two-phase protocol).
 4. **Replication & Cloud VFS Benchmarks:** In-memory `MemoryS3Store` benchmarks measure engine CPU, manifest, and LTX planning overhead only — real S3/R2 adds network RTT (~15–60 ms per manifest/pin PUT).
 5. **Compliance:** `verify()` proves SQLite structural integrity, FK consistency, and cryptographic digest fidelity of retained snapshots. It is technical evidence for disaster-recovery drills, not by itself SOC 2 / HIPAA / ISO 27001 certification.
+6. **One write lease for all writers (Cloud VFS):** see the next section.
+
+## 3. All Writers of a Database Must Use the Write Lease
+
+With the write lease, only one process writes at a time, and it hands the lease over when another one asks. **If one process uses the lease, every process that writes to the same database has to.** Ruby and Laravel use it by default. Python, Node, Rust and plain `file:…?vfs=litebucket` URIs don't.
+
+**What happens otherwise:** the process with the lease trusts it, and doesn't always look whether somebody else has written. If another process writes more than 32 commits (`retain_txids`) without the lease, and old commits are then cleaned up, the next commits of the process with the lease can say OK and be lost, a flush included. There is no error. With fewer commits, S3 refuses the next upload. In batched mode the commits that were still waiting in memory are lost then, and the next flush says so.
+
+In a test with a Rails-like process and one that wrote with Python's or Node's default settings, this happened in 8 of 12 rounds each. With the lease on both sides it never did.
+
+If no process uses the lease, every commit looks whether somebody else has written. In strict mode, a conflict then shows up as `database is locked`.
+
+| | How to turn it on |
+|---|---|
+| Ruby, Laravel | On by default. Don't set `write_lease` or `LITEBUCKET_WRITE_LEASE` to `0` |
+| Python | `litebucket.open_database("myapp/primary", write_lease=True)` |
+| Node | `openDatabase('myapp/primary', { writeLease: true })`, then `db.exec('PRAGMA busy_timeout = 5000')`, because Node doesn't wait for a busy database by itself |
+| Rust | `opts.write_lease = true` on `S3VfsOptions` |
+| Any URI | `&write_lease=1` |
+| Everything but Rust's `S3VfsOptions` | `LITEBUCKET_WRITE_LEASE=1` in the environment |
+
+**Our own commands:**
+
+| Command | Write lease | Next to a running app |
+|---|---|---|
+| `litebucket sql --rw`, `litebucket repair` | Takes it | Fine |
+| `litebucket compact`, `litebucket watch-compact`, `LiteBucket.compact!` | Doesn't need it: no new commits | Fine, if all writers use the lease |
+| `litebucket merge`, `litebucket changeset apply` | **Writes without it** | One commit. The app's next upload can be refused, so stop its writes first |
+| `litebucket restore`, `rekey`, `promote`, `push --force`, `branch --force`, `clone --force` | **Writes without it**, and tells the holder to read everything again | They replace the database. Stop the app's writes first |
+| `litebucket replicate` | Doesn't use it | It has to be the only writer of its prefix |
+
+**Known limit: a suspended machine.** The lease is timed with a clock that stands still while a machine is suspended (a laptop that sleeps, a VM that is paused). Right after waking up, a process can still trust a lease that ran out long ago and that somebody else has taken over. Its next commits can then be lost in the same way, for about a second. Don't suspend a machine with a process that writes. A process that is only stopped (`SIGSTOP`, a long pause) notices.
