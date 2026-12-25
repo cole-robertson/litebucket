@@ -47,7 +47,7 @@ jobs:
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
   test-dst-mutants:
-    name: 10-World DST (500 seeds) & 23 Mutants
+    name: 10-World DST (500 seeds) & 24 Mutants
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -57,7 +57,7 @@ jobs:
         run: cargo build --release -p litebucket-sim
       - name: Run 10-world deterministic simulation (500 seeds)
         run: ./target/release/litebucket-sim run --world all
-      - name: Verify 23/23 fault-injection mutants killed
+      - name: Verify 24/24 fault-injection mutants killed
         run: ./target/release/litebucket-sim mutate --seeds 10
 
   test-node-sqlite:
@@ -133,6 +133,7 @@ jobs:
           LITEBUCKET_EXT_PATH: ${{ github.workspace }}/target/release/liblitebucket.so
         run: |
           ruby -Ilib test/test_litebucket.rb
+          ruby -Ilib test/test_lost_commits.rb
           gem build litebucket.gemspec -o /tmp/litebucket-ci.gem
       - name: Start RustFS S3 container
         run: |

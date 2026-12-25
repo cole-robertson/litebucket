@@ -386,6 +386,22 @@ pub fn run_mutation_suite(seed_start: u64, seed_count: usize) -> Vec<MutantResul
         },
     ));
 
+    // 24. Let a connection's next commit replace what it knows about a lost one -> a flush says OK
+    //     because the later commit arrived!
+    results.push(eval_mutant(
+        "later_commit_hides_lost_one",
+        "batched",
+        seed_start,
+        seed_count,
+        |seed| {
+            let m = VfsMutantHooks {
+                later_commit_hides_lost_one: true,
+                ..Default::default()
+            };
+            run_batched_world(seed, 80, base_faults, m, false)
+        },
+    ));
+
     results
 }
 

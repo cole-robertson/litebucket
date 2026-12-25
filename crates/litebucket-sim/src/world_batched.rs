@@ -33,6 +33,32 @@ fn open_batched(
     S3SqliteDb::open_with_store(store, batched_opts(hooks, compact_every, retain_txids))
 }
 
+/// `rival` saves row `id`, so `zombie` loses `id + 1` without a flush. Then `zombie` saves `id + 2`.
+/// True if `zombie`'s next flushes report the loss.
+fn lose_a_row_then_save_one(
+    zombie: &mut S3SqliteDb,
+    rival: &mut S3SqliteDb,
+    id: i64,
+) -> Result<bool, VfsError> {
+    let insert = |db: &S3SqliteDb, id: i64| {
+        db.conn().execute("INSERT INTO items (id, val) VALUES (?1, 'zombie-returns')", [id])
+    };
+    zombie.catch_up()?;
+    insert(rival, id)?;
+    rival.flush()?;
+    insert(zombie, id + 1)?;
+    // Catching up uploads what waits, and so it finds the fence.
+    if !matches!(zombie.catch_up(), Err(VfsError::Fenced)) {
+        return Ok(false);
+    }
+    zombie.catch_up()?;
+    insert(zombie, id + 2)?;
+    zombie.catch_up()?;
+    rival.catch_up()?;
+    let by_pragma = zombie.conn().execute_batch("PRAGMA litebucket_flush;");
+    Ok(by_pragma.is_err() && zombie.flush().is_err())
+}
+
 fn read_all_ids(db: &S3SqliteDb) -> Result<BTreeSet<i64>, String> {
     let mut stmt = db
         .conn()
@@ -243,7 +269,7 @@ pub fn run_batched_world(
             let takeover_id = next_id;
             next_id += 1;
             match open_batched(&s3, &node_name, true, hooks, compact_every, retain_txids) {
-                Ok(new_primary) => {
+                Ok(mut new_primary) => {
                     let _ = new_primary.conn().execute(
                         "INSERT INTO items (id, val) VALUES (?1, 'takeover')",
                         [takeover_id],
@@ -271,7 +297,7 @@ pub fn run_batched_world(
                                     ));
                                 }
                                 // Invariant: the flush after the one that lost the row has nothing to
-                                // upload, and MUST still not report the row as durable (kills Mutant #20!)
+                                // upload, and MUST still not report the row as durable (kills Mutant #23!)
                                 let by_pragma = primary.conn().execute_batch("PRAGMA litebucket_flush;");
                                 if by_pragma.is_ok() || primary.flush().is_ok() {
                                     violations.push(format!(
@@ -288,6 +314,20 @@ pub fn run_batched_world(
                                         "step {step}: FENCED_ZOMBIE_ACCEPTED_WRITE_AFTER_412"
                                     ));
                                 }
+                                // Invariant: a commit that arrives MUST not hide one that was lost
+                                // before it, and that nobody asked about (kills Mutant #24!)
+                                let id = next_id;
+                                next_id += 3;
+                                match lose_a_row_then_save_one(&mut primary, &mut new_primary, id) {
+                                    Ok(true) => {}
+                                    Ok(false) => violations.push(format!(
+                                        "step {step}: LOST_COMMIT_HIDDEN_BY_A_LATER_ONE id={}",
+                                        id + 1
+                                    )),
+                                    Err(e) => violations.push(format!("step {step}: ZOMBIE_RETURN_ERR {e}")),
+                                }
+                                durable_ids.extend([id, id + 2]);
+                                rolled_back_ids.insert(id + 1);
                             }
                             Ok(_) => {
                                 violations.push(format!(
