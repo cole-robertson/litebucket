@@ -42,6 +42,7 @@ jobs:
           --test missing_branch_file
           --test multiprocess_os_chaos
           --test open_race
+          --test paused_writer
           --test replicator_late_put
           --test roadmap_features
           --test shutdown_drain
@@ -60,6 +61,8 @@ jobs:
         run: cargo build --release -p litebucket-sim
       - name: Run 10-world deterministic simulation (500 seeds)
         run: ./target/release/litebucket-sim run --world all
+      - name: Replay the seeds that once found a bug
+        run: ./target/release/litebucket-sim regressions
       - name: Verify 26/26 fault-injection mutants killed
         run: ./target/release/litebucket-sim mutate --seeds 10
 
