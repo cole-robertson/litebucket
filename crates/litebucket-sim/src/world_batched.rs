@@ -5,6 +5,7 @@ use litebucket_vfs::{S3SqliteDb, S3VfsOptions, SyncMode, VfsError, VfsMutantHook
 
 use crate::rng::{SimRng, TraceLog};
 use crate::sim_s3::{SimFaultConfig, SimulatedS3};
+use crate::strict_group::StrictGroupPhase;
 use crate::world_vfs::WorldOutcome;
 
 const PREFIX: &str = "sim-batched";
@@ -490,6 +491,14 @@ pub fn run_batched_world(
     if let Err(e) = retry_commit_into_full_buffer(&s3, hooks) {
         violations.push(format!("FULL_BUFFER: {e}"));
     }
+    let strict_group = StrictGroupPhase {
+        world: "batched",
+        seed,
+        rounds: 3,
+        hooks,
+        lease: false,
+    }
+    .run(&s3, &mut trace, &mut violations);
 
     let s3_stats = s3.stats();
     WorldOutcome {
@@ -507,6 +516,7 @@ pub fn run_batched_world(
             "sigkills": sigkills,
             "rollbacks": rollbacks,
             "durable_rows": durable_ids.len(),
+            "strict_group": strict_group,
             "s3_412s": s3_stats.precondition_failures,
             "injected_503s": s3_stats.injected_503s,
             "injected_ambiguous_puts": s3_stats.injected_ambiguous_puts,

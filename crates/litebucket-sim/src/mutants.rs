@@ -9,6 +9,7 @@ use crate::world_pooled_chaos::run_pooled_chaos_world;
 use crate::world_vfs::run_vfs_world;
 use crate::world_virtual_branch::run_virtual_branch_world;
 use crate::world_wal_replicator::run_wal_replicator_world;
+use crate::world_write_lease::run_write_lease_world;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MutantResult {
@@ -349,6 +350,53 @@ pub fn run_mutation_suite(seed_start: u64, seed_count: usize) -> Vec<MutantResul
                 ..Default::default()
             };
             run_batched_world(seed, 5, base_faults, m, false)
+        },
+    ));
+
+    // 22. Strict group commit answers COMMIT before the PUT -> a crash loses an answered commit!
+    results.push(eval_mutant(
+        "ack_group_before_put",
+        "batched",
+        seed_start,
+        seed_count,
+        |seed| {
+            let m = VfsMutantHooks {
+                ack_group_before_put: true,
+                ..Default::default()
+            };
+            run_batched_world(seed, 5, base_faults, m, false)
+        },
+    ));
+
+    // 23. Strict group commit lets readers see staged transactions -> somebody acts on a commit
+    //     that can still fail!
+    results.push(eval_mutant(
+        "group_readers_see_staged",
+        "pooled_chaos",
+        seed_start,
+        seed_count,
+        |seed| {
+            let m = VfsMutantHooks {
+                group_readers_see_staged: true,
+                ..Default::default()
+            };
+            run_pooled_chaos_world(seed, 5, base_faults, m, false)
+        },
+    ));
+
+    // 24. A failed PUT does not fail the transactions staged on top of it -> they commit pages
+    //     that were built on a transaction nobody has!
+    results.push(eval_mutant(
+        "keep_group_staged_on_lost_base",
+        "write_lease",
+        seed_start,
+        seed_count,
+        |seed| {
+            let m = VfsMutantHooks {
+                keep_group_staged_on_lost_base: true,
+                ..Default::default()
+            };
+            run_write_lease_world(seed, 5, base_faults, m, false)
         },
     ));
 

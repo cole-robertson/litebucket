@@ -5,6 +5,7 @@ const SQLITE_OK_LOAD_PERMANENTLY: c_int = 256;
 
 unsafe extern "C" {
     fn litebucket_c_register_vfs(p_api: *const c_void, vfs_ptr: *mut c_void) -> c_int;
+    fn litebucket_c_host_functions(p_api: *const c_void, out: *mut *const c_void);
 }
 
 static REGISTERED: Mutex<bool> = Mutex::new(false);
@@ -33,7 +34,12 @@ pub unsafe extern "C" fn sqlite3_litebucket_init(
         if *reg {
             return SQLITE_OK_LOAD_PERMANENTLY;
         }
-        let vfs_ptr = litebucket_vfs::alloc_raw_vfs() as *mut c_void;
+        let mut host = [std::ptr::null(); 5];
+        let host = unsafe {
+            litebucket_c_host_functions(p_api, host.as_mut_ptr());
+            litebucket_vfs::SqliteApi::from_host(host)
+        };
+        let vfs_ptr = litebucket_vfs::alloc_raw_vfs_for(host) as *mut c_void;
         let rc = unsafe { litebucket_c_register_vfs(p_api, vfs_ptr) };
         if rc == SQLITE_OK_LOAD_PERMANENTLY {
             *reg = true;

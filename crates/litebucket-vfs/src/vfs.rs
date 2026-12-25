@@ -31,6 +31,10 @@ use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, PageIndex, PageLocation, S
 
 #[path = "overlay.rs"]
 pub mod overlay;
+#[path = "strict_group.rs"]
+mod strict_group;
+pub use strict_group::SqliteApi;
+use strict_group::{FileGroup, GroupBatch, StrictFrame, StrictGroup, UnlockPlan};
 
 thread_local! {
     static LAST_VFS_ERROR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -1070,6 +1074,12 @@ pub struct VfsMutantHooks {
     pub disable_branch_pin_protection: bool,
     /// Answer a COMMIT that is run again after it failed like SQLite's rollback of it: with OK.
     pub accept_retried_commit: bool,
+    /// Strict group commit: answer COMMIT before the PUT that holds it.
+    pub ack_group_before_put: bool,
+    /// Strict group commit: let readers see transactions that are not durable yet.
+    pub group_readers_see_staged: bool,
+    /// Strict group commit: keep the transactions that were staged on top of a failed PUT.
+    pub keep_group_staged_on_lost_base: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1087,6 +1097,10 @@ pub struct S3VfsOptions {
     pub refresh_interval_ms: u64,
     /// `Strict` (synchronous S3 PUT per COMMIT) vs `Batched` (sub-ms local commits flushed asynchronously).
     pub sync_mode: SyncMode,
+    /// `SyncMode::Strict` only: let connections that share this state share one PUT per round trip
+    /// (default on; `group_commit=0` or `LITEBUCKET_GROUP_COMMIT=0` turns it off). COMMIT still
+    /// returns only once the transaction is in the bucket. With one open connection it does nothing.
+    pub strict_group_commit: bool,
     /// Background flush interval in milliseconds when `sync_mode == SyncMode::Batched`.
     /// Set to `0` to disable background thread (manual `flush()` / `PRAGMA litebucket_flush` / `xClose` only, ideal for DST).
     pub flush_interval_ms: u64,
@@ -1171,6 +1185,7 @@ impl S3VfsOptions {
             auto_refresh_on_lock: false,
             refresh_interval_ms: 0,
             sync_mode: SyncMode::Strict,
+            strict_group_commit: true,
             flush_interval_ms: 100,
             flush_max_pages: 64,
             compact_every_txids: 0,
@@ -1624,6 +1639,9 @@ struct DbInner {
     /// metadata changes so concurrent pooled readers hit `SharedRamCache` with zero mutex contention.
     fast_read: Arc<RwLock<FastReadState>>,
     fast_read_hits: Arc<AtomicU64>,
+    /// Strict group commit. Its transactions wait in `staged_pages` and `flushing_pages` too, but
+    /// only the connection that holds the writer slot reads them there.
+    group: StrictGroup,
 }
 
 impl DbInner {
@@ -1633,9 +1651,10 @@ impl DbInner {
             fr.shared_cache = self.cache.shared_fast_handle();
         }
         fr.enabled = self.page_size > 0
-            && !self.has_staged()
-            && self.flushing_pages.is_empty()
-            && self.flushing_commit_pages.is_none()
+            && (!self.readers_see_staged()
+                || (!self.has_staged()
+                    && self.flushing_pages.is_empty()
+                    && self.flushing_commit_pages.is_none()))
             && !self.publishing_commit
             && self.last_committed_change_counter.is_some();
         fr.page_size = self.page_size;
@@ -2399,6 +2418,11 @@ impl DbInner {
     }
 
     fn catch_up_inner_opts(&mut self, check_manifest: bool) -> Result<u64, VfsError> {
+        if self.group.unsettled() {
+            // Never move the state that staged transactions were built on. They find out by
+            // themselves: if a rival is ahead, their PUT gets a 412.
+            return Ok(0);
+        }
         let old_txid = self.current_txid;
         let ltx_prefix = self.ltx_prefix();
         let start_after = if self.current_txid > 0 {
@@ -2672,12 +2696,8 @@ impl DbInner {
                 Err(e) => CopyPageResult::Err(e),
             };
         }
-        if let Some(staged) = self.staged_pages.get(&pgno) {
-            dst.copy_from_slice(&staged[in_page..end]);
-            return CopyPageResult::Copied;
-        }
-        if let Some(flushing) = self.flushing_pages.get(&pgno) {
-            dst.copy_from_slice(&flushing[in_page..end]);
+        if let Some(unflushed) = self.unflushed_page(pgno, is_writer) {
+            dst.copy_from_slice(&unflushed[in_page..end]);
             return CopyPageResult::Copied;
         }
         if self.cache.get_into(pgno, in_page, end, dst) {
@@ -2733,11 +2753,8 @@ impl DbInner {
                 Err(e) => PageLookup::Err(e),
             };
         }
-        if let Some(staged) = self.staged_pages.get(&pgno) {
-            return PageLookup::Hit(staged.clone());
-        }
-        if let Some(flushing) = self.flushing_pages.get(&pgno) {
-            return PageLookup::Hit(flushing.clone());
+        if let Some(unflushed) = self.unflushed_page(pgno, is_writer) {
+            return PageLookup::Hit(unflushed.clone());
         }
         if let Some(cached) = self.cache.get_vec(pgno) {
             return PageLookup::Hit(cached);
@@ -3166,7 +3183,35 @@ impl DbInner {
         self.failed_pages.contains_key(&1) && self.failed_pages.values().all(|p| p.restored)
     }
 
+    /// `SyncMode::Batched` answers COMMIT before the upload, so everybody reads what is staged. In
+    /// strict mode staged pages are not committed yet, and only the next writer may see them.
+    fn readers_see_staged(&self) -> bool {
+        self.sync_mode == SyncMode::Batched || self.mutant_hooks.group_readers_see_staged
+    }
+
+    /// `pgno` as committed locally but not published from the bucket yet, if this reader may see it.
+    fn unflushed_page(&self, pgno: u32, is_writer: bool) -> Option<&Vec<u8>> {
+        if !is_writer && !self.readers_see_staged() {
+            return None;
+        }
+        self.staged_pages
+            .get(&pgno)
+            .or_else(|| self.flushing_pages.get(&pgno))
+    }
+
+    /// Transactions that are committed for local readers and will take the next txids.
+    fn pending_txids(&self) -> u64 {
+        if self.readers_see_staged() {
+            u64::from(!self.flushing_pages.is_empty()) + u64::from(self.has_staged())
+        } else {
+            0
+        }
+    }
+
     fn effective_pages_for(&self, is_writer: bool) -> u32 {
+        if !is_writer && !self.readers_see_staged() {
+            return self.commit_pages;
+        }
         let base = if is_writer
             && let Some(trunc) = self.pending_truncate_pages
         {
@@ -8030,10 +8075,16 @@ fn page1_validated_db_size(page1: &[u8]) -> Option<u32> {
     (db_size > 0).then_some(db_size)
 }
 
+/// `group`: the transaction may share its PUT with others. Then nothing is uploaded here, and
+/// `group` receives the batch to wait for before COMMIT is answered.
+///
 /// Lock-free `xSync` commit: holds `inner.lock()` only for sub-millisecond in-memory encoding
 /// and index updates, releasing the mutex across the blocking S3 `PUT If-None-Match: *` so
 /// concurrent readers in the same process continue reading L1/L2 pages at sub-millisecond speed!
-fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
+fn sync_commit_unlocked(
+    inner: &Arc<Mutex<DbInner>>,
+    group: Option<&mut Option<Arc<GroupBatch>>>,
+) -> Result<(), VfsError> {
     let mut g = inner.lock();
     if g.pin_txid.is_some() {
         return Err(VfsError::Fenced);
@@ -8157,6 +8208,26 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
     // stays bounded to ~32 MB even for a multi-GB single transaction!
     let huge_chunk_commit = g.dirty_pages.is_spilled()
         || g.dirty_pages.len() > (g.snapshot_chunk_pages as usize);
+    if let Some(commit) = group
+        && !huge_chunk_commit
+    {
+        *commit = g.stage_in_group(new_page1_db_size)?;
+        if commit.is_some() {
+            return Ok(());
+        }
+    }
+    if g.group.unsettled() {
+        // This transaction gets a txid of its own. What it was built on has to land first.
+        drop(g);
+        strict_group::drain(inner, None);
+        g = inner.lock();
+        if g.writer_base_reset_gen != Some(g.pager_reset_gen) {
+            g.dirty_pages.clear();
+            g.pending_truncate_pages = None;
+            g.failed_sync_in_txn = true;
+            return Err(VfsError::Fenced);
+        }
+    }
     if huge_chunk_commit {
         if g.has_staged() || !g.flushing_pages.is_empty() {
             // Drain prior small staged/in-flight batched commits first so txid ordering is strictly monotonic.
@@ -8575,159 +8646,26 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
     } else {
         // Strict mode (normal transaction <= 16 MB): prepare immutable LTX frame under lock, upload LOCK-FREE!
         let new_commit_pages = g.effective_pages_for(true);
-        let next_txid = g.current_txid + 1;
-        let now_ms = Utc::now().timestamp_millis();
         let dirty = g
             .dirty_pages
             .take_all_to_map()
             .map_err(|e| VfsError::S3(S3Error::Config(format!("dirty spill read error: {e}"))))?;
-        let mut ltx_bytes = encode_ltx_with_key(
-            LTX_FLAG_INCREMENTAL,
-            g.page_size as u32,
-            new_commit_pages,
-            next_txid,
-            next_txid,
-            now_ms,
-            &dirty,
-            g.encryption_key.as_ref(),
-        )?;
-        let hdr = LtxHeader::decode(&ltx_bytes)?;
-        if g.mutant_hooks.corrupt_uploaded_ltx_bit && ltx_bytes.len() > LTX_HEADER_SIZE + 8 {
-            let idx = ltx_bytes.len() - 1;
-            ltx_bytes[idx] ^= 0x01;
-        }
-        let key = g.ltx_key(next_txid);
-        let mkey = g.manifest_key();
-        let s3 = Arc::clone(&g.s3);
-        let prefix = g.prefix.clone();
-        let prev_manifest_etag = g.last_manifest_etag.clone();
-        let lease_deadline = if g.write_lease_enabled {
-            g.lease_held_until
-        } else {
-            None
-        };
-        let lease_margin = Duration::from_millis(((g.write_lease_ttl_ms as u64) / 2).max(1_500));
-        let seed_envelope_manifest_bytes = if next_txid == 1
-            && !g.manifest_dek_persisted
-            && let Some(ref wd) = g.manifest_wrapped_dek
-        {
-            let seed = SnapshotManifest {
-                snapshot_txid: 0,
-                snapshot_key: String::new(),
-                page_size: g.page_size as u32,
-                commit_pages: 0,
-                updated_at_ms: now_ms,
-                chunk_pages: g.snapshot_chunk_pages.max(1),
-                chunks: Vec::new(),
-                inline_chunk_b64: None,
-                hot_page_ranges: Vec::new(),
-                db_checksum: None,
-                boot_pack_key: None,
-                parent_prefixes: Vec::new(),
-                expires_at_ms: g.manifest_expires_at_ms,
-                wrapped_dek: Some(wd.clone()),
-                fork_parent_prefix: g.manifest_fork_parent_prefix.clone(),
-                fork_txid: g.manifest_fork_txid,
-            };
-            Some(serde_json::to_vec(&seed).unwrap())
-        } else {
-            None
-        };
+        let mut frame = StrictFrame::encode(&g, &dirty, new_commit_pages)?;
+        let next_txid = frame.txid;
+        let prefix = frame.prefix.clone();
         drop(g);
-
-        // Fail-closed ordering for brand-new envelope-encrypted DBs: atomically fence and persist
-        // `wrapped_dek` in `manifest.json` (`If-None-Match: *`) BEFORE uploading txid=1!
-        let mut envelope_seeded = false;
-        let seed_res: Result<(), VfsError> = if let Some(seed_bytes) = seed_envelope_manifest_bytes {
-            match s3.put_if_none_match(&mkey, seed_bytes) {
-                Ok(_) => {
-                    envelope_seeded = true;
-                    Ok(())
-                }
-                Err(S3Error::PreconditionFailed(_)) => Err(VfsError::Fenced),
-                Err(e) => Err(VfsError::S3(e)),
-            }
-        } else {
-            Ok(())
-        };
-
-        // Blocking network PUT runs WITHOUT holding DbInner's Mutex!
-        // When we hold a fresh distributed write lease (well within safety margin), no peer can
-        // compact/GC ahead of us — saving a full WAN RTT (1-RTT Strict commits!). Otherwise, verify
-        // `manifest.snapshot_txid < next_txid` via conditional `304 Not Modified` GET so a paused
-        // zombie can never hide a ghost LTX behind a compacted snapshot.
-        let verified_res: Result<(), VfsError> = match seed_res {
-            Err(e) => Err(e),
-            Ok(()) => match put_commit_ltx_resolving_ambiguity(
-                s3.as_ref(),
-                &prefix,
-                &key,
-                ltx_bytes,
-            ) {
-                Ok(_) => {
-                    let lease_still_fresh = lease_deadline
-                        .map(|deadline| Instant::now() + lease_margin < deadline)
-                        .unwrap_or(false);
-                    if lease_still_fresh {
-                        Ok(())
-                    } else {
-                        DbInner::check_not_behind_compacted_snapshot_conditional(
-                            s3.as_ref(),
-                            &mkey,
-                            &key,
-                            next_txid,
-                            prev_manifest_etag.as_ref().map(|(e, t)| (e.as_str(), *t)),
-                        )
-                    }
-                }
-                Err(S3Error::PreconditionFailed(_)) => Err(VfsError::Fenced),
-                Err(e) => Err(VfsError::S3(e)),
-            },
-        };
+        let verified_res = frame.upload();
 
         let mut g = wait_for_commit_publish_slot(inner);
-        if envelope_seeded {
+        if frame.envelope_seeded {
             g.manifest_dek_persisted = true;
         }
         let res = match verified_res {
             Ok(()) => {
-                let tag = hdr.payload_crc64 ^ (hdr.timestamp_ms as u64);
-                g.object_tags.insert(Arc::from(key.as_str()), tag);
-                let l2_k = l2_scoped_key(&g.s3_bucket, &key, &g.object_tags);
-                let enc_key = g.encryption_key.clone();
-                let l2_arc = g.disk_cache.clone();
-                let mut l2_guard = l2_arc.as_ref().map(|d| d.lock());
-                for (slot, (pgno, page_bytes)) in dirty.into_iter().enumerate() {
-                    let (start, _end) = hdr.page_byte_range(slot);
-                    if let Some(ref mut l2) = l2_guard {
-                        l2.insert_with_key(&l2_k, start, &page_bytes, enc_key.as_ref());
-                    }
-                    g.page_index.insert_overlay(
-                        pgno,
-                        &key,
-                        start,
-                        hdr.min_txid,
-                        hdr.max_txid,
-                        hdr.is_encrypted(),
-                        hdr.is_snapshot(),
-                    );
-                    g.cache.insert_main(pgno, page_bytes);
-                }
-                drop(l2_guard);
-                g.page_index.retain_up_to(new_commit_pages);
-                g.cache.invalidate_above(new_commit_pages);
-                g.commit_pages = new_commit_pages;
-                g.current_txid = next_txid;
-                if let Some(cc) = new_page1_cc {
-                    g.last_committed_change_counter = Some(cc);
-                }
+                frame.publish(&mut g, dirty);
                 g.pending_truncate_pages = None;
                 g.commits += 1;
                 g.writer_base_commits = Some(g.commits);
-                g.flushes += 1;
-                g.fenced = false;
-                g.last_write_at = Some(Instant::now());
-                g.standby_unchanged_polls = 0;
                 g.maybe_auto_compact();
                 Ok(())
             }
@@ -8865,10 +8803,18 @@ fn wait_for_commit_publish_slot(
     g.sync_fast_read();
     let cvar = Arc::clone(&g.readers_drained);
     let writer = g.writer_owner;
-    while g.shared_readers.iter().any(|&id| Some(id) != writer) {
+    loop {
+        // While a group uploads, the writer slot changes hands, and whoever holds it reads the
+        // staged state, which publishing does not change.
+        let may_stay = g
+            .writer_owner
+            .filter(|_| g.group.unsettled() || g.writer_owner == writer);
+        if g.shared_readers.iter().all(|&id| Some(id) == may_stay) {
+            return g;
+        }
         cvar.wait_for(&mut g, Duration::from_millis(50));
+        g.publishing_commit = true;
     }
-    g
 }
 
 /// Lock-free `SyncMode::Batched` flush: moves `staged_pages` into `flushing_pages`, drops
@@ -8882,6 +8828,10 @@ fn drain_all_staged_unlocked(
     lease_already_verified: bool,
 ) -> Result<bool, VfsError> {
     let mut flushed_any = false;
+    if inner.lock().sync_mode == SyncMode::Strict {
+        // Every COMMIT that was answered is in the bucket already.
+        return Ok(false);
+    }
     loop {
         let did_flush = flush_staged_unlocked_impl(inner, lease_already_verified)?;
         if did_flush {
@@ -8912,7 +8862,7 @@ fn flush_staged_unlocked_impl(
     // can NEVER race ahead of a new live Batched lease holder and steal `ltx/{next_txid}`!
     let verify_lease = {
         let g = inner.lock();
-        if !g.has_staged() {
+        if !g.has_staged() || g.sync_mode == SyncMode::Strict {
             return Ok(false);
         }
         if g.write_lease_enabled
@@ -9934,7 +9884,12 @@ fn poll_write_lease_unlocked(arc: &Arc<Mutex<DbInner>>) -> bool {
             }
             // 3. Unconditionally drain ALL staged AND in-flight `flushing_pages` commits so
             //    the target container gets 100% of our writes before handoff!
-            match drain_all_staged_unlocked(arc, true) {
+            let drained = if strict_group::drain(arc, Some(commit_put_timeout(0))) {
+                drain_all_staged_unlocked(arc, true)
+            } else {
+                Err(VfsError::Backpressure)
+            };
+            match drained {
                 Ok(_) => {}
                 Err(VfsError::Fenced) => {
                     let mut g = arc.lock();
@@ -10170,6 +10125,12 @@ fn ensure_write_lease_unlocked(
             g.writer_base_commits = Some(g.commits);
             g.writer_base_reset_gen = Some(g.pager_reset_gen);
             return Ok(());
+        }
+        if g.group.unsettled() {
+            // The lease lapsed on the way from SHARED. Claiming it again compares the bucket with
+            // our txid, which is about to change under a group that is still uploading.
+            release_tentative_writer(&mut g);
+            return Err(ffi::SQLITE_BUSY);
         }
         if g.fenced && prev_lock >= ffi::SQLITE_LOCK_SHARED {
             // Must drop SHARED so `main_lock(SHARED)` catches up cleanly before writing.
@@ -11013,8 +10974,7 @@ pub fn effective_txid_for_prefix(prefix: Option<&str>) -> Option<u64> {
     let mut max_txid = 0u64;
     for arc in arcs {
         let g = arc.lock();
-        let pending = u64::from(!g.flushing_pages.is_empty()) + u64::from(g.has_staged());
-        let eff = g.current_txid.saturating_add(pending);
+        let eff = g.current_txid.saturating_add(g.pending_txids());
         if eff > max_txid {
             max_txid = eff;
         }
@@ -11102,8 +11062,7 @@ pub fn catch_up_to_txid(
     let mut max_eff = 0u64;
     for arc in &arcs {
         let g = arc.lock();
-        let pending = u64::from(!g.flushing_pages.is_empty()) + u64::from(g.has_staged());
-        let eff = g.current_txid.saturating_add(pending);
+        let eff = g.current_txid.saturating_add(g.pending_txids());
         if eff < target_txid {
             all_caught_up = false;
         }
@@ -11122,20 +11081,18 @@ pub fn catch_up_to_txid(
         for arc in &arcs {
             let mut g = arc.lock();
             g.last_activity_at = Instant::now();
-            let pending = u64::from(!g.flushing_pages.is_empty()) + u64::from(g.has_staged());
-            let eff = g.current_txid.saturating_add(pending);
+            let eff = g.current_txid.saturating_add(g.pending_txids());
             if eff < target_txid
                 && g.pin_txid.is_none()
-                && pending == 0
+                && !g.has_staged()
+                && g.flushing_pages.is_empty()
                 && g.shared_readers.is_empty()
                 && g.writer_owner.is_none()
             {
                 let _ = g.apply_pending_refresh_if_idle();
                 let _ = g.catch_up_inner()?;
             }
-            let now_eff = g.current_txid.saturating_add(
-                u64::from(!g.flushing_pages.is_empty()) + u64::from(g.has_staged()),
-            );
+            let now_eff = g.current_txid.saturating_add(g.pending_txids());
             if now_eff < target_txid {
                 all_reached = false;
             }
@@ -11264,6 +11221,7 @@ fn flush_all_open_dbs_inner() -> (usize, Vec<(String, VfsError)>) {
     if arcs.len() == 1 {
         let arc = &arcs[0];
         let mut errors = Vec::new();
+        strict_group::drain(arc, Some(commit_put_timeout(0)));
         let flushed = match drain_all_staged_unlocked(arc, false) {
             Ok(true) => 1,
             Ok(false) => 0,
@@ -11290,6 +11248,7 @@ fn flush_all_open_dbs_inner() -> (usize, Vec<(String, VfsError)>) {
                     break;
                 }
                 let arc = &arcs[i];
+                strict_group::drain(arc, Some(commit_put_timeout(0)));
                 match drain_all_staged_unlocked(arc, false) {
                     Ok(true) => {
                         flushed.fetch_add(1, Ordering::Relaxed);
@@ -11718,6 +11677,9 @@ impl DbInner {
             pending_ambiguous_flush: None,
             fast_read: Arc::new(RwLock::new(FastReadState::default())),
             fast_read_hits: Arc::new(AtomicU64::new(0)),
+            group: StrictGroup::new(
+                opts.strict_group_commit && opts.sync_mode == SyncMode::Strict,
+            ),
         })
     }
 }
@@ -12475,12 +12437,14 @@ impl S3SqliteDb {
                 }
                 return Err(VfsError::Sqlite(e));
             }
+            strict_group::take_lost_to_fence();
             match f(&self.conn) {
                 Ok(val) => match self.conn.execute_batch("COMMIT") {
                     Ok(()) => return Ok(val),
                     Err(e) => {
                         let _ = self.conn.execute_batch("ROLLBACK");
-                        let fenced = self.was_fenced();
+                        // A group that was fenced has caught up again by now.
+                        let fenced = self.was_fenced() || strict_group::take_lost_to_fence();
                         if fenced && attempt < max_retries {
                             self.state.inner.lock().catch_up_inner()?;
                             self.reopen_conn()?;
@@ -12496,7 +12460,8 @@ impl S3SqliteDb {
                 },
                 Err(e) => {
                     let _ = self.conn.execute_batch("ROLLBACK");
-                    if self.was_fenced() && attempt < max_retries {
+                    let fenced = self.was_fenced() || strict_group::take_lost_to_fence();
+                    if fenced && attempt < max_retries {
                         self.state.inner.lock().catch_up_inner()?;
                         self.reopen_conn()?;
                         continue;
@@ -12639,6 +12604,7 @@ struct S3MainFile {
     failed_commit: FailedCommit,
     /// `xSync` belongs to a commit across databases (from `SQLITE_FCNTL_SYNC`).
     sync_has_super_journal: bool,
+    group: *mut FileGroup,
 }
 
 /// What SQLite has done about a transaction since its `xSync` failed (`failed_sync_in_txn`).
@@ -12735,9 +12701,12 @@ unsafe extern "C" fn main_close(file: *mut ffi::sqlite3_file) -> c_int {
         if !f.state.is_null() {
             let state = unsafe { Box::from_raw(f.state) };
             f.state = ptr::null_mut();
+            unsafe { Box::from_raw(f.group) }.close(&state.inner);
+            f.group = ptr::null_mut();
             // Release writer lock & unconditionally drain any buffered/in-flight Batched writes on close!
             {
                 let mut g = state.inner.lock();
+                strict_group::file_closed(&mut g);
                 g.shared_readers.remove(&file_id);
                 g.readers_with_data_reads.remove(&file_id);
                 g.readers_drained.notify_all();
@@ -12796,12 +12765,16 @@ unsafe extern "C" fn main_read(
             return ffi::SQLITE_IOERR_READ;
         }
         let state = unsafe { &*f.state };
+        let group = unsafe { &*f.group };
         let out = unsafe { std::slice::from_raw_parts_mut(buf as *mut u8, i_amt as usize) };
         let is_header_version_probe = i_ofst == 24 && i_amt == 16;
 
         // Zero-mutex concurrent warm L1 read fast path (shared `RwLock::read` into SharedRamCache):
         // Multiple pooled reader threads execute in parallel across cores without acquiring `Mutex<DbInner>`!
-        if f.lock_level == ffi::SQLITE_LOCK_SHARED && (f.recorded_data_read || is_header_version_probe) {
+        if f.lock_level == ffi::SQLITE_LOCK_SHARED
+            && (f.recorded_data_read || is_header_version_probe)
+            && !group.has_own_view()
+        {
             let fr = state.fast_read.read();
             if fr.enabled
                 && (!is_header_version_probe || f.last_seen_reset_gen == fr.pager_reset_gen)
@@ -12859,6 +12832,15 @@ unsafe extern "C" fn main_read(
         let avail = (total_bytes - req_start).min(req_len as u64) as usize;
         let mut copied = 0usize;
         while copied < avail {
+            // Also after every wait below: the group this transaction builds on may have failed.
+            if group.check_view().is_err() {
+                return if f.lock_level < ffi::SQLITE_LOCK_RESERVED && group.has_joined() {
+                    // Nothing has reached the application yet: SQLite can simply begin again.
+                    ffi::SQLITE_BUSY
+                } else {
+                    ffi::SQLITE_IOERR_READ
+                };
+            }
             let cur = req_start + copied as u64;
             let pgno = (cur / page_size as u64) as u32 + 1;
             let in_page = (cur % page_size as u64) as usize;
@@ -12937,8 +12919,7 @@ unsafe extern "C" fn main_read(
                     }
                     let result = if let Some((still_current, page)) = target_page {
                         let overridden = (is_writer && g_inner.dirty_pages.contains_key(pgno))
-                            || g_inner.staged_pages.contains_key(&pgno)
-                            || g_inner.flushing_pages.contains_key(&pgno);
+                            || g_inner.unflushed_page(pgno, is_writer).is_some();
                         if still_current && !overridden {
                             // Insert requested page LAST so read-ahead never evicts it from tiny L1.
                             // Page 1 & B-tree interior pages enter S3-FIFO Main directly so sequential
@@ -13149,7 +13130,7 @@ unsafe extern "C" fn main_truncate(
             g.dirty_pages.is_empty() && new_pages < g.effective_pages_for(false)
         };
         if should_sync {
-            return match sync_commit_unlocked(&state.inner) {
+            return match sync_commit_unlocked(&state.inner, None) {
                 Ok(()) => ffi::SQLITE_OK,
                 Err(VfsError::Fenced | VfsError::Backpressure) => ffi::SQLITE_BUSY,
                 Err(_) => ffi::SQLITE_IOERR_TRUNCATE,
@@ -13204,21 +13185,18 @@ unsafe extern "C" fn main_sync(file: *mut ffi::sqlite3_file, _flags: c_int) -> c
             }
             f.failed_commit = FailedCommit::RolledBack;
         }
-        let Err(e) = sync_commit_unlocked(&state.inner) else {
-            return ffi::SQLITE_OK;
-        };
-        f.failed_commit = FailedCommit::Open {
-            super_journal: f.sync_has_super_journal,
-            more_work: false,
-        };
-        let mut g = state.inner.lock();
-        let old_size = g.effective_pages_for(false);
-        g.failed_pages =
-            pages.into_iter().filter(|p| *p <= old_size).map(|p| (p, g.failed_page(p))).collect();
-        match e {
-            VfsError::Fenced | VfsError::Backpressure => ffi::SQLITE_BUSY,
-            _ => ffi::SQLITE_IOERR_FSYNC,
+        let rc = unsafe { &mut *f.group }.sync(&state.inner);
+        if rc != ffi::SQLITE_OK {
+            f.failed_commit = FailedCommit::Open {
+                super_journal: f.sync_has_super_journal,
+                more_work: false,
+            };
+            let mut g = state.inner.lock();
+            let old_size = g.effective_pages_for(false);
+            g.failed_pages =
+                pages.into_iter().filter(|p| *p <= old_size).map(|p| (p, g.failed_page(p))).collect();
         }
+        rc
     }))
     .unwrap_or(ffi::SQLITE_IOERR_FSYNC)
 }
@@ -13237,7 +13215,7 @@ unsafe extern "C" fn main_file_size(
             return ffi::SQLITE_IOERR_FSTAT;
         }
         let state = unsafe { &*f.state };
-        if f.lock_level == ffi::SQLITE_LOCK_SHARED {
+        if f.lock_level == ffi::SQLITE_LOCK_SHARED && !unsafe { &*f.group }.has_own_view() {
             let fr = state.fast_read.read();
             if fr.enabled && fr.shared_cache.is_some() {
                 let bytes = (fr.commit_pages as i64).saturating_mul(fr.page_size as i64);
@@ -13279,6 +13257,21 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                 let mut g = state.inner.lock();
                 let _ = g.apply_pending_refresh_if_idle();
             }
+            if prev >= ffi::SQLITE_LOCK_RESERVED && unsafe { &*f.group }.check_view().is_err() {
+                // This transaction can never commit. After `SQLITE_BUSY`, COMMIT would try again
+                // until its busy timeout has run out.
+                return ffi::SQLITE_IOERR_LOCK;
+            }
+            if prev == ffi::SQLITE_LOCK_SHARED {
+                let g = state.inner.lock();
+                // A transaction that has read already would fail for good, so it may go first.
+                if g.group.reserved_for_another(file_id)
+                    && g.writer_owner != Some(file_id)
+                    && !g.readers_with_data_reads.contains(&file_id)
+                {
+                    return ffi::SQLITE_BUSY;
+                }
+            }
             if let Err(rc) = ensure_write_lease_unlocked(
                 &state.inner,
                 file_id,
@@ -13287,11 +13280,21 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                 f.shared_reset_gen,
                 f.last_seen_reset_gen,
             ) {
+                let mut g = state.inner.lock();
+                if prev == ffi::SQLITE_LOCK_SHARED
+                    && g.group.unsettled()
+                    && !g.readers_with_data_reads.contains(&file_id)
+                    && !unsafe { &*f.group }.about_to_write()
+                {
+                    // It cannot join the running group, and would starve behind it.
+                    g.group.turn_away(file_id);
+                }
                 return rc;
             }
             let (final_level, snap_commits, snap_reset_gen, busy_for_readers) = {
                 let mut g = state.inner.lock();
                 g.last_activity_at = Instant::now();
+                g.group.slot_taken_by(file_id);
                 g.shared_readers.insert(file_id);
                 if e_lock == ffi::SQLITE_LOCK_EXCLUSIVE
                     && g.shared_readers.iter().any(|&id| id != file_id)
@@ -13320,6 +13323,22 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
         if prev == ffi::SQLITE_LOCK_NONE && e_lock >= ffi::SQLITE_LOCK_SHARED {
             let (bg_refresh_arc, snap_commits, snap_reset_gen, is_empty_db) = {
                 let mut g = state.inner.lock();
+                if g.group.unsettled() {
+                    let group = unsafe { &mut *f.group };
+                    // Asks SQLite about every prepared statement: not while others wait for `g`.
+                    drop(g);
+                    let writes = group.about_to_write();
+                    g = state.inner.lock();
+                    if writes && g.group.unsettled() {
+                        let rc = group.join(&mut g, file_id);
+                        if rc == ffi::SQLITE_OK {
+                            f.lock_level = e_lock;
+                            f.shared_commits = g.commits;
+                            f.shared_reset_gen = g.pager_reset_gen;
+                        }
+                        return rc;
+                    }
+                }
                 // Reject new SHARED locks while another connection holds PENDING (draining
                 // existing readers before EXCLUSIVE) or is in its brief commit-publish window;
                 // allow non-blocking MVCC reads while a writer is inside a slow off-lock S3 PUT!
@@ -13383,7 +13402,10 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                 };
                 let is_empty_db = g.effective_pages_for(false) == 0;
                 g.shared_readers.insert(file_id);
-                (bg, g.commits, g.pager_reset_gen, is_empty_db)
+                // This reader's state is older than the one the next writer has to build on, so it
+                // can never go on to `RESERVED`.
+                let commits = if g.group.unsettled() { u64::MAX } else { g.commits };
+                (bg, commits, g.pager_reset_gen, is_empty_db)
             };
             f.lock_level = e_lock;
             f.shared_commits = snap_commits;
@@ -13419,13 +13441,16 @@ unsafe extern "C" fn main_unlock(file: *mut ffi::sqlite3_file, e_lock: c_int) ->
         }
         if e_lock <= ffi::SQLITE_LOCK_SHARED && !f.state.is_null() {
             let state = unsafe { &*f.state };
+            let plan = unsafe { &mut *f.group }.before_unlock(&state.inner, e_lock);
             let trigger_bg = {
                 let mut g = state.inner.lock();
                 if g.writer_owner == Some(file_id) {
-                    g.writer_owner = None;
-                    g.writer_lock_level = ffi::SQLITE_LOCK_NONE;
-                    g.writer_base_commits = None;
-                    g.writer_base_reset_gen = None;
+                    if !matches!(plan, UnlockPlan::KeepSlot) {
+                        g.writer_owner = None;
+                        g.writer_lock_level = ffi::SQLITE_LOCK_NONE;
+                        g.writer_base_commits = None;
+                        g.writer_base_reset_gen = None;
+                    }
                     g.failed_sync_in_txn = false;
                     g.failed_pages = HashMap::new();
                     f.failed_commit = FailedCommit::None;
@@ -13439,7 +13464,7 @@ unsafe extern "C" fn main_unlock(file: *mut ffi::sqlite3_file, e_lock: c_int) ->
                         g.pending_truncate_pages = None;
                     }
                 }
-                if e_lock == ffi::SQLITE_LOCK_NONE {
+                if e_lock == ffi::SQLITE_LOCK_NONE || matches!(plan, UnlockPlan::ReleaseThenWait(_)) {
                     g.shared_readers.remove(&file_id);
                     g.readers_with_data_reads.remove(&file_id);
                     g.readers_drained.notify_all();
@@ -13448,6 +13473,12 @@ unsafe extern "C" fn main_unlock(file: *mut ffi::sqlite3_file, e_lock: c_int) ->
             };
             if trigger_bg {
                 spawn_background_catch_up(Arc::clone(&state.inner));
+            }
+            match plan {
+                UnlockPlan::Release | UnlockPlan::KeepSlot => {}
+                UnlockPlan::ReleaseThenWait(commit) => {
+                    return FileGroup::answer(&state.inner, &commit);
+                }
             }
         }
         ffi::SQLITE_OK
@@ -13499,7 +13530,8 @@ unsafe extern "C" fn main_file_control(
             if f.state.is_null() {
                 return ffi::SQLITE_NOTFOUND;
             }
-            let mut g = unsafe { &*f.state }.inner.lock();
+            let state = unsafe { &*f.state };
+            let mut g = state.inner.lock();
             if g.failed_sync_in_txn
                 && g.writer_owner == Some(file as usize)
                 && !g.mutant_hooks.accept_retried_commit
@@ -13508,6 +13540,14 @@ unsafe extern "C" fn main_file_control(
                 f.failed_commit = FailedCommit::None;
                 set_last_vfs_error(FAILED_COMMIT_RETRIED);
                 return ffi::SQLITE_IOERR_FSYNC;
+            }
+            drop(g);
+            return unsafe { &mut *f.group }.phase_two(&state.inner);
+        }
+        if op == ffi::SQLITE_FCNTL_PDB {
+            let f = unsafe { &*(file as *const S3MainFile) };
+            if !f.state.is_null() {
+                unsafe { &mut *f.group }.set_db(p_arg);
             }
             return ffi::SQLITE_NOTFOUND;
         }
@@ -13849,7 +13889,7 @@ pub fn register_default_vfs() {
     static DEFAULT_INIT: Once = Once::new();
     DEFAULT_VFS_EXPLICIT.store(true, Ordering::Release);
     DEFAULT_INIT.call_once(|| unsafe {
-        let raw = alloc_raw_vfs();
+        let raw = alloc_raw_vfs_for(Some(SqliteApi::LINKED));
         let rc = ffi::sqlite3_vfs_register(raw, 1);
         assert_eq!(rc, ffi::SQLITE_OK, "failed to register default s3ltx SQLite VFS");
     });
@@ -13913,7 +13953,7 @@ unsafe extern "C" fn router_open(
     p_out_flags: *mut c_int,
 ) -> c_int {
     if unsafe { is_litebucket_routed_path(z_name) } {
-        return unsafe { vfs_open(vfs, z_name, file, flags, p_out_flags) };
+        return unsafe { open_file(Some(SqliteApi::LINKED), z_name, file, flags, p_out_flags) };
     }
     let parent = unsafe { (*vfs).pAppData as *mut ffi::sqlite3_vfs };
     if !parent.is_null()
@@ -13921,7 +13961,7 @@ unsafe extern "C" fn router_open(
     {
         return unsafe { x_open(parent, z_name, file, flags, p_out_flags) };
     }
-    unsafe { vfs_open(vfs, z_name, file, flags, p_out_flags) }
+    unsafe { open_file(Some(SqliteApi::LINKED), z_name, file, flags, p_out_flags) }
 }
 
 unsafe extern "C" fn router_delete(
@@ -14043,6 +14083,12 @@ pub fn register_router_default_vfs_with_defaults(defaults: DefaultVfsDefaults) {
 /// Allocate a leaked `sqlite3_vfs` struct pointer suitable for registering into an external
 /// host SQLite instance (e.g. from `sqlite3_litebucket_init` in `liblitebucket.so` via `pApi->vfs_register`).
 pub fn alloc_raw_vfs() -> *mut ffi::sqlite3_vfs {
+    alloc_raw_vfs_for(None)
+}
+
+/// [`alloc_raw_vfs`] for a SQLite whose functions are known. Without them, strict commits through
+/// this VFS are not grouped.
+pub fn alloc_raw_vfs_for(host: Option<SqliteApi>) -> *mut ffi::sqlite3_vfs {
     let name = CString::new(VFS_NAME).expect("valid vfs name");
     let sz_os_file = std::mem::size_of::<S3MainFile>().max(std::mem::size_of::<MemFile>()) as c_int;
     let vfs = Box::new(ffi::sqlite3_vfs {
@@ -14051,7 +14097,7 @@ pub fn alloc_raw_vfs() -> *mut ffi::sqlite3_vfs {
         mxPathname: 1024,
         pNext: ptr::null_mut(),
         zName: name.into_raw(),
-        pAppData: ptr::null_mut(),
+        pAppData: host.map_or(ptr::null_mut(), |api| Box::into_raw(Box::new(api)).cast()),
         xOpen: Some(vfs_open),
         xDelete: Some(vfs_delete),
         xAccess: Some(vfs_access),
@@ -14429,6 +14475,13 @@ fn open_dynamic_uri_state(
         None => None,
     };
 
+    let group_commit = params
+        .get("group_commit")
+        .filter(|v| !v.trim().is_empty())
+        .cloned()
+        .or_else(|| env_non_empty("LITEBUCKET_GROUP_COMMIT"))
+        .is_none_or(|v| is_truthy_flag(&v));
+
     let shared_key = serde_json::to_string(&(
         &s3_cfg.endpoint,
         &s3_cfg.bucket,
@@ -14702,6 +14755,7 @@ fn open_dynamic_uri_state(
         pending_ambiguous_flush: None,
         fast_read: Arc::new(RwLock::new(FastReadState::default())),
         fast_read_hits: Arc::new(AtomicU64::new(0)),
+        group: StrictGroup::new(group_commit && sync_mode == SyncMode::Strict),
     };
     match inner.load_initial_index() {
         Ok(()) => {}
@@ -14845,7 +14899,19 @@ fn open_dynamic_uri_state(
 }
 
 unsafe extern "C" fn vfs_open(
-    _vfs: *mut ffi::sqlite3_vfs,
+    vfs: *mut ffi::sqlite3_vfs,
+    z_name: *const c_char,
+    file: *mut ffi::sqlite3_file,
+    flags: c_int,
+    p_out_flags: *mut c_int,
+) -> c_int {
+    // SAFETY: `alloc_raw_vfs_for` is the only one to set `pAppData` of a VFS with this `xOpen`.
+    let api = unsafe { vfs.as_ref().and_then(|v| v.pAppData.cast::<SqliteApi>().as_ref()) };
+    unsafe { open_file(api.copied(), z_name, file, flags, p_out_flags) }
+}
+
+unsafe fn open_file(
+    api: Option<SqliteApi>,
     z_name: *const c_char,
     file: *mut ffi::sqlite3_file,
     flags: c_int,
@@ -14860,9 +14926,14 @@ unsafe extern "C" fn vfs_open(
         }
         let is_main = (flags & ffi::SQLITE_OPEN_MAIN_DB) != 0;
         if is_main && !z_name.is_null() {
-            let name = unsafe { CStr::from_ptr(z_name) }.to_string_lossy();
+            let db_name = unsafe { CStr::from_ptr(z_name) };
+            let name = db_name.to_string_lossy();
             if let Some(state) = registry().read().get(name.as_ref()).cloned() {
-                let init_gen = state.inner.lock().pager_reset_gen;
+                let init_gen = {
+                    let mut g = state.inner.lock();
+                    strict_group::file_opened(&mut g);
+                    g.pager_reset_gen
+                };
                 let f = unsafe { &mut *(file as *mut S3MainFile) };
                 f.base.pMethods = &MAIN_IO_METHODS;
                 f.state = Box::into_raw(Box::new(state));
@@ -14873,6 +14944,7 @@ unsafe extern "C" fn vfs_open(
                 f.recorded_data_read = false;
                 f.failed_commit = FailedCommit::None;
                 f.sync_has_super_journal = false;
+                f.group = Box::into_raw(Box::new(FileGroup::new(api, db_name)));
                 return ffi::SQLITE_OK;
             }
             // Dynamic URI open (used by sqlx / Laravel Rust / Rails / Python / Ruby / sqlite3 CLI!)
@@ -14901,7 +14973,11 @@ unsafe extern "C" fn vfs_open(
                                 (flags & !ffi::SQLITE_OPEN_READWRITE) | ffi::SQLITE_OPEN_READONLY;
                         }
                     }
-                    let init_gen = state.inner.lock().pager_reset_gen;
+                    let init_gen = {
+                        let mut g = state.inner.lock();
+                        strict_group::file_opened(&mut g);
+                        g.pager_reset_gen
+                    };
                     let f = unsafe { &mut *(file as *mut S3MainFile) };
                     f.base.pMethods = &MAIN_IO_METHODS;
                     f.state = Box::into_raw(Box::new(state));
@@ -14912,6 +14988,9 @@ unsafe extern "C" fn vfs_open(
                     f.recorded_data_read = false;
                     f.failed_commit = FailedCommit::None;
                     f.sync_has_super_journal = false;
+                    // SQLite's shared cache runs several connections over one file.
+                    let api = api.filter(|_| params.get("cache").is_none_or(|c| c != "shared"));
+                    f.group = Box::into_raw(Box::new(FileGroup::new(api, db_name)));
                     return ffi::SQLITE_OK;
                 }
                 Err(e) => {
@@ -14936,9 +15015,12 @@ unsafe extern "C" fn vfs_open(
 
 unsafe extern "C" fn vfs_delete(
     _vfs: *mut ffi::sqlite3_vfs,
-    _z_name: *const c_char,
+    z_name: *const c_char,
     _sync_dir: c_int,
 ) -> c_int {
+    if !z_name.is_null() {
+        strict_group::journal_deleted(unsafe { CStr::from_ptr(z_name) });
+    }
     ffi::SQLITE_OK
 }
 
@@ -15031,7 +15113,7 @@ unsafe extern "C" fn vfs_current_time_i64(
 }
 
 unsafe fn register_s3ltx_vfs() {
-    let raw = alloc_raw_vfs();
+    let raw = alloc_raw_vfs_for(Some(SqliteApi::LINKED));
     let rc = unsafe { ffi::sqlite3_vfs_register(raw, 0) };
     assert_eq!(rc, ffi::SQLITE_OK, "failed to register s3ltx SQLite VFS");
 }
@@ -19652,7 +19734,7 @@ mod tests {
             g.dirty_pages.insert(1, p1.clone()).unwrap();
         }
         store.reset_metrics();
-        let res = sync_commit_unlocked(&db.state.inner);
+        let res = sync_commit_unlocked(&db.state.inner, None);
         assert!(
             matches!(res, Err(VfsError::Fenced)),
             "stale Page 1 change_counter must be hard-fenced before S3 PUT, got {res:?}"

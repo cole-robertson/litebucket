@@ -77,9 +77,10 @@ pub use vfs::overlay::{OverlayOptions, OverlaySession};
 pub use vfs::{
     CompactGcReport, DEFAULT_HOTLIST_MAX_PAGES, DeepVerifyReport, DefaultVfsDefaults,
     MAX_HOT_PAGE_RANGES, MAX_HOT_PAGES_TOTAL, PullReport, PushIntegrityCheck, PushOptions,
-    PushReport, RANGE_LATENCY_BUCKET_BOUNDS_MS, RangeLatencyStats, S3SqliteDb, S3VfsOptions,
+    PushReport, RANGE_LATENCY_BUCKET_BOUNDS_MS, RangeLatencyStats, S3SqliteDb, S3VfsOptions, SqliteApi,
     SnapshotManifest, SyncMode, VFS_NAME, VfsError, VfsMutantHooks, VfsStats, WarmupMode,
-    all_open_dbs_prometheus_metrics, all_open_dbs_stats, alloc_raw_vfs, begin_shutdown_drain,
+    all_open_dbs_prometheus_metrics, all_open_dbs_stats, alloc_raw_vfs, alloc_raw_vfs_for,
+    begin_shutdown_drain,
     bookmark_prefix_hash, catch_up_prefix, catch_up_to_bookmark, catch_up_to_txid,
     current_write_owner_addr, current_write_owner_addr_or_probe,
     current_write_owner_addr_or_probe_with_store, decode_bookmark, default_vfs_defaults,

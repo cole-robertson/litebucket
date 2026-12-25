@@ -20,6 +20,7 @@ use rusqlite::Connection;
 
 use crate::rng::{SimRng, TraceLog};
 use crate::sim_s3::{SimFaultConfig, SimulatedS3};
+use crate::strict_group::StrictGroupPhase;
 use crate::world_vfs::WorldOutcome;
 
 const PREFIX: &str = "sim-pooled-chaos";
@@ -706,6 +707,15 @@ pub fn run_pooled_chaos_world(
     }
     verify_cold_oracle(&s3, &expected, "final_cold_oracle", &mut violations);
 
+    let strict_group = StrictGroupPhase {
+        world: "pooled_chaos",
+        seed,
+        rounds: 3,
+        hooks,
+        lease: false,
+    }
+    .run(&s3, &mut trace, &mut violations);
+
     let s3_stats = s3.stats();
     WorldOutcome {
         world: "pooled_chaos".to_string(),
@@ -720,6 +730,7 @@ pub fn run_pooled_chaos_world(
             "vacuum_shrinks": vacuum_shrinks,
             "lease_handoffs": lease_handoffs,
             "compactions": compactions,
+            "strict_group": strict_group,
             "s3_412s": s3_stats.precondition_failures,
             "injected_503s": s3_stats.injected_503s,
             "injected_ambiguous_puts": s3_stats.injected_ambiguous_puts,

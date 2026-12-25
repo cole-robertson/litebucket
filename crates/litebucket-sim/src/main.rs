@@ -3,6 +3,7 @@ mod mutants;
 mod overlay_merge;
 mod rng;
 mod sim_s3;
+mod strict_group;
 mod world_batched;
 mod world_chunked_large;
 mod world_lease;

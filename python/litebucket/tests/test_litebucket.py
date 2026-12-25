@@ -140,6 +140,37 @@ class TestLiteBucketPython(unittest.TestCase):
         shred = litebucket.shred_prefix(branch_pfx)
         self.assertGreaterEqual(shred["deleted_objects"], 1)
 
+    def test_strict_commits_of_a_shared_pool_share_a_put(self) -> None:
+        prefix = f"py-vfs/{uuid.uuid4()}"
+        connect = lambda: litebucket.open_database(prefix, sync="strict", shared=1, disk_cache_mb=0)
+        main = connect()
+        main.execute("CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
+        main.commit()
+        before = litebucket.effective_txid(prefix)
+        errors: list[Exception] = []
+
+        def write(worker: int) -> None:
+            try:
+                conn = connect()
+                conn.execute("PRAGMA busy_timeout = 20000")
+                for i in range(10):
+                    conn.execute("INSERT INTO docs VALUES (?, 'x')", (worker * 100 + i,))
+                    conn.commit()
+                conn.close()
+            except Exception as e:  # noqa: BLE001
+                errors.append(e)
+
+        threads = [threading.Thread(target=write, args=(w,)) for w in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(main.execute("SELECT count(*) FROM docs").fetchone()[0], 80)
+        # One txid is one PUT.
+        self.assertLess(litebucket.effective_txid(prefix) - before, 80)
+        main.close()
+
     def test_multiprocess_python_distributed_load(self) -> None:
         prefix = f"py-mp/{uuid.uuid4()}"
         child_a = f"""
