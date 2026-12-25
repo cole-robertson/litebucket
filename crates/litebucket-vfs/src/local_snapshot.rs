@@ -22,6 +22,8 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::Read;
+use std::marker::PhantomData;
+use std::mem::ManuallyDrop;
 use std::os::raw::{c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -277,6 +279,7 @@ pub(crate) fn committed_wal_frames(db_path: &Path) -> Result<usize, VfsError> {
 /// The first `limit` bytes of a file, or nothing if there is no such file.
 fn read_up_to(path: &Path, limit: u64) -> Result<Vec<u8>, VfsError> {
     let mut raw = Vec::new();
+    // raw open: a WAL, and nobody locks those.
     match File::open(path).and_then(|f| f.take(limit).read_to_end(&mut raw)) {
         Ok(_) => Ok(raw),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
@@ -318,6 +321,52 @@ pub(crate) fn main_file(conn: &Connection) -> Result<(*mut ffi::sqlite3_file, &f
             .map(|methods| (file, methods))
             .ok_or_else(|| fail("SQLite has no open database file"))
     }
+}
+
+/// SQLite's own descriptor of the main file of `conn`, on loan: for what SQLite's methods cannot do
+/// (reflinks, extent maps), without opening the file ourselves. It is never closed here, and its
+/// position does not matter to SQLite.
+///
+/// SQLite has no call for this. The descriptor is read from the start of its `unixFile`, and used only
+/// if the pointer before it is the VFS that made it and it is the file at the path of `conn`. `None`
+/// otherwise, and the caller has to do without.
+pub(crate) struct MainFile<'c>(ManuallyDrop<File>, PhantomData<&'c Connection>);
+
+impl std::ops::Deref for MainFile<'_> {
+    type Target = File;
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn borrow_main_file(conn: &Connection) -> Option<MainFile<'_>> {
+    use std::os::unix::{fs::MetadataExt as _, io::FromRawFd as _};
+    #[repr(C)]
+    struct UnixFile {
+        methods: *const ffi::sqlite3_io_methods,
+        vfs: *const ffi::sqlite3_vfs,
+        inode: *const c_void,
+        fd: c_int,
+    }
+    let (file, _) = main_file(conn).ok()?;
+    // SAFETY: SQLite's file objects are all larger than this, and aligned for pointers. The file
+    // object lives as long as the connection, and so does the descriptor in it.
+    let fd = unsafe {
+        let file = &*file.cast::<UnixFile>();
+        let unix = ffi::sqlite3_vfs_find(c"unix".as_ptr());
+        (!unix.is_null() && std::ptr::eq(file.vfs, unix) && file.fd >= 0).then_some(file.fd)?
+    };
+    // SAFETY: as above, and `ManuallyDrop` keeps it from being closed.
+    let file = MainFile(ManuallyDrop::new(unsafe { File::from_raw_fd(fd) }), PhantomData);
+    let (ours, there) = (file.metadata().ok()?, std::fs::metadata(conn.path()?).ok()?);
+    ((ours.dev(), ours.ino()) == (there.dev(), there.ino())).then_some(file)
+}
+
+/// Closing a file drops no locks here, but there is nothing to borrow either.
+#[cfg(not(unix))]
+pub(crate) fn borrow_main_file(_: &Connection) -> Option<MainFile<'_>> {
+    None
 }
 
 fn file_control(conn: &Connection, op: c_int, arg: *mut c_void) -> Result<(), VfsError> {
