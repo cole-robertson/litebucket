@@ -16,7 +16,7 @@
 # `production_queue.sqlite3`, `production_cache.sqlite3`, `production_cable.sqlite3`) and dynamic
 # `<storage_dir>/tenants/*.sqlite3`, acquires `<storage_dir>/litebucket.lock`
 # (`flock`) for zero-overlap Kamal deploys, replicates every 1s with wall-clock
-# 5m L1 / 1h L2 PITR rollup and 7-day retention, and drains cleanly on SIGTERM.
+# 5m L1 / 1h L2 rollup, and drains cleanly on SIGTERM.
 
 require "json"
 require "optparse"
@@ -42,7 +42,7 @@ parser = OptionParser.new do |o|
       AWS_ENDPOINT_URL           Custom S3 endpoint (Cloudflare R2 / MinIO; omitted for AWS S3)
       AWS_REGION                 AWS region (default: us-east-1; auto for R2)
       LITEBUCKET_ENCRYPTION_KEY  32-byte AES-256-GCM key (64-char hex, base64, or pass:<secret>)
-      LITEBUCKET_RETAIN_HOURS    Wall-clock PITR retention in hours (default: 168 = 7 days)
+      LITEBUCKET_RETAIN_HOURS    Hours that commits stay in the bucket (default: 168)
       LITEBUCKET_PREFIX_ROOT     S3 prefix namespace (default: litebucket)
       LITEBUCKET_REPLICATE_DBS   Comma-separated `path=prefix` overrides (overrides auto-discovery)
       LITEBUCKET_DB              Explicit single SQLite DB path override

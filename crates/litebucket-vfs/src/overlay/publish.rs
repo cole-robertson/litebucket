@@ -195,6 +195,7 @@ impl OverlaySession {
         preview.fork_parent_prefix = Some(src.into());
         preview.fork_txid = Some(h.base_txid);
         preview.expires_at_ms = expires_at_ms;
+        preview.life = crate::vfs::new_life();
         if let Some(wrapped) = &original.wrapped_dek {
             preview.wrapped_dek = Some(
                 kek.ok_or_else(|| invalid("missing KEK"))?

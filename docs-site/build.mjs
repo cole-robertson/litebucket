@@ -260,7 +260,7 @@ ${code(SNIP_MAIN, 'rust', 'src/main.rs')}
   <li>Always registers <code>litebucket</code> as a named SQLite VFS, so explicit <code>?vfs=litebucket</code> URLs work next to a central Postgres or local database.</li>
   <li>Uses standard <strong><code>DATABASE_URL=litebucket://&lt;prefix&gt;</code></strong> (or <code>DB_CONNECTION=litebucket</code>) — zero custom mode flags, zero heuristics. Local <code>sqlite://...</code> URLs stay plain local SQLite with production WAL pragmas (safe for dev, tests, and apps with an <code>AWS_BUCKET</code> for file uploads). When <code>DATABASE_URL=litebucket://prod/main</code> is set, it translates the URL automatically, enables the in-process <strong>Cloud VFS</strong>, sets the default prefix for Artisan commands, and <strong>fails fast at boot</strong> if bucket credentials are missing. For persistent VPS disks, keep local SQLite and run <code>litebucket replicate</code>.</li>
   <li>Registers the <a href="#artisan">14 <code>sqlite:*</code> Artisan commands</a> (including <code>sqlite:branch</code>, <code>sqlite:repair</code>, and <code>sqlite:verify</code>).</li>
-  <li>Installs a <code>SIGTERM</code> hook that drains staged commits / final WAL frames (RPO = 0) and releases write leases before the container exits.</li>
+  <li>Uploads the staged commits and releases the write leases when the web server gets <code>SIGTERM</code> (up to v0.8.0, the last commits could still be lost). Give the container enough time for that.</li>
   <li>Prepends <a href="#write-forwarding"><code>WriteForwardingMiddleware</code></a> when <code>LITEBUCKET_ADVERTISE_ADDR</code> is set.</li>
 </ul>
 <p>Postgres and MySQL connections are never touched.</p>
@@ -278,7 +278,7 @@ ${table(['Builder method', 'Default', 'What it controls'], [
   ['<code>hotlist(bool)</code>', '<code>true</code>', 'Persist page 1 + hottest L1 working-set pages (priority) + B-tree interior <code>hot_page_ranges</code> in <code>manifest.json</code> on compaction &amp; shutdown. Env: <code>LITEBUCKET_HOTLIST</code>.'],
   ['<code>refresh_interval_ms(u64)</code>', '<code>500</code>', 'Background catch-up interval for readers. Env: <code>LITEBUCKET_REFRESH_MS</code>.'],
   ['<code>compact_every(u64)</code>', '<code>16</code>', 'Auto-compact into snapshot chunks every N transactions; <code>0</code> disables. Env: <code>LITEBUCKET_COMPACT_EVERY</code>.'],
-  ['<code>retain_hours(u64)</code> / <code>retain_txids(u64)</code>', '<code>32</code> txids (VFS)', 'PITR history retention window by hours or transaction count. Env: <code>LITEBUCKET_RETAIN_HOURS</code> / <code>LITEBUCKET_RETAIN_TXIDS</code>.'],
+  ['<code>retain_hours(u64)</code> / <code>retain_txids(u64)</code>', '<code>32</code> txids (VFS)', 'How long commits stay in the bucket, by hours or transaction count. Env: <code>LITEBUCKET_RETAIN_HOURS</code> / <code>LITEBUCKET_RETAIN_TXIDS</code>.'],
   ['<code>shared_pool(bool)</code>', '<code>true</code>', 'Share L1/L2 caches across pooled connections in one process.'],
   ['<code>default_vfs(bool)</code>', '<code>litebucket://</code> URL', 'Force the process-default VFS on or off explicitly.'],
   ['<code>write_forwarding(bool)</code>', 'env', 'Force write forwarding on or off. On by default when <code>LITEBUCKET_ADVERTISE_ADDR</code> is set.'],
@@ -339,7 +339,7 @@ ${table(['Helper', 'What it returns / does'], [
   ['<code>with_durable_commit(prefix, || async { … })</code>', 'Runs an async write and immediately flushes staged frames for <code>prefix</code> to the bucket (RPO = 0) while keeping the active write lease hot in RAM.'],
   ['<code>flush_prefix(prefix)</code> / <code>flush_staged_dbs()</code>', 'Request-boundary flush of staged Batched commits without releasing distributed write leases.'],
   ['<code>flush_all_open_dbs()</code> / <code>begin_shutdown_drain()</code>', 'Graceful shutdown / <code>SIGTERM</code> handoff: drains up to 16 open DBs in parallel over HTTP/2 and releases every <code>write_lock.json</code> lease. <code>begin_shutdown_drain()</code> also engages the <code>is_draining()</code> write barrier so late in-flight writes flush synchronously.'],
-  ['<code>is_draining()</code>', 'Returns <code>true</code> once <code>SIGTERM</code> / <code>begin_shutdown_drain()</code> has fired — wire into <code>/up</code> or <code>/ready</code> readiness probes to return <code>503</code> immediately during rolling deploys.'],
+  ['<code>is_draining()</code>', 'Returns <code>true</code> once <code>begin_shutdown_drain()</code> has been called. Laravel, Rails and the Puma plugin call it when they stop — wire into <code>/up</code> or <code>/ready</code> readiness probes to return <code>503</code> immediately during rolling deploys.'],
   ['<code>with_retry(3, || async { … })</code>', 'Retries transient <code>SQLITE_BUSY</code> / 412 contention errors in Strict multi-writer mode.'],
   ['<code>encode_bookmark(prefix, txid)</code> / <code>decode_bookmark(token)</code> / <code>catch_up_to_bookmark(…)</code>', 'Opaque prefix-bound causal session bookmarks (<code>lb1:&lt;hash&gt;:&lt;txid&gt;</code>) for explicit cross-replica / API read-your-writes consistency.'],
   ['<code>write_owner_addr()</code> / <code>write_owner_addr_for(prefix)</code>', 'Returns the private URL of the replica holding the write lease (~50 ns in RAM), or <code>None</code> when local. Cold multi-tenant DBs automatically probe <code>write_lock.json</code> via a 3 s RAM cache.'],
@@ -458,7 +458,7 @@ ${table(['Workload tier', 'Recommended config', 'Behavior'], [
   ['<strong>Multi-tenant SaaS</strong> (100s–50,000+ tenant DBs, TB total in R2)', 'Cloud VFS defaults (<code>ram_cache_mb=64</code>, <code>disk_cache_mb=0</code>, <code>warmup=auto</code>)', '1-RTT LZ4 inline boot for <code>&le;256 KB</code> DBs (~70–90 ms WAN), bounded shared L1 across tenants, zero cross-tenant warmup thrashing, 0 <code>/tmp</code> bloat.'],
   ['<strong>Single / few DBs &le; 500 MB</strong> (e.g. <code>flex-1gb</code> pod)', 'Cloud VFS <code>ram_cache_mb</code> &ge; DB size (<code>128–512</code>), <code>disk_cache_mb=0</code>, <code>warmup=auto</code>', 'Parallel HTTP/2 full-DB stream into L1 RAM (&lt;1 s cold start, &gt;99% L1 hit rate).'],
   ['<strong>Large DBs (1 GB – 50 GB+ indexed OLTP)</strong> on ephemeral pods', 'Cloud VFS <code>ram_cache_mb=256–1024</code>, <code>disk_cache_mb=0</code>, <code>warmup=auto</code>', '16 MB chunks (&lt;550 KB index RAM at 100 GB); warms active working set + B-tree into free L1; cold leaf miss = 1 &times; 4 KB Range GET (~20–40 ms). Avoid cold multi-GB scans or <code>VACUUM</code> on diskless pods.'],
-  ['<strong>10 GB – 100 GB+ monolithic DBs (scans, <code>VACUUM</code>) or heavy multi-writer OLTP</strong>', '<strong>VPS / Kamal NVMe (<code>litebucket replicate</code>)</strong> or <strong>Postgres</strong>', 'Native local NVMe speed + 1 s O(delta) WAL replication + O(dirty-chunk) compaction + 7d PITR; choose Postgres when concurrent multi-node write throughput exceeds single-primary SQLite.'],
+  ['<strong>10 GB – 100 GB+ monolithic DBs (scans, <code>VACUUM</code>) or heavy multi-writer OLTP</strong>', '<strong>VPS / Kamal NVMe (<code>litebucket replicate</code>)</strong> or <strong>Postgres</strong>', 'Native local NVMe speed + 1 s O(delta) WAL replication + O(dirty-chunk) compaction; choose Postgres when concurrent multi-node write throughput exceeds single-primary SQLite.'],
 ])}
 
 ${h3('writes', 'Writes: Batched or Strict')}
@@ -466,7 +466,7 @@ ${h3('writes', 'Writes: Batched or Strict')}
   <div>
     <h4><code>SyncMode::Batched</code> <span class="tag">default</span></h4>
     <div class="big">~50–200<small> µs per commit</small></div>
-    <p><code>COMMIT</code> lands in an in-memory staging buffer and wakes the background flusher immediately via a <code>Condvar</code>. Staged pages ship as one LTX frame. Flushes also happen at 64 staged pages, on <code>flush_db()</code>, on connection close, and on <code>SIGTERM</code>.</p>
+    <p><code>COMMIT</code> lands in an in-memory staging buffer and wakes the background flusher immediately via a <code>Condvar</code>. Staged pages ship as one LTX frame. Flushes also happen at 64 staged pages, on <code>flush_db()</code>, on connection close, and when the process ends normally.</p>
   </div>
   <div>
     <h4><code>SyncMode::Strict</code></h4>
@@ -474,8 +474,25 @@ ${h3('writes', 'Writes: Batched or Strict')}
     <p>Every <code>COMMIT</code> uploads its LTX frame with <code>If-None-Match: *</code> before returning. Nothing acknowledged is lost, even on <code>SIGKILL</code>. Set <code>LITEBUCKET_SYNC_MODE=strict</code>.</p>
   </div>
 </div>
-<p>Batched mode survives deploys, stops and hibernation because <code>SIGTERM</code> drains the buffer. A hard <code>SIGKILL</code> or power loss can drop commits that were still staged. When a single write must be durable before you respond, flush just that one:</p>
+<p>Batched mode survives deploys, stops and hibernation if the process ends normally: then it uploads what is still in the buffer. <a href="#shutdown">Most servers do that on <code>SIGTERM</code>, some don't.</a> A hard <code>SIGKILL</code>, a power loss, or an end while the bucket can't be reached drops commits that were still staged. When a single write must be durable before you respond, flush just that one:</p>
 ${code(SNIP_FLUSH, 'rust', 'src/http/checkout.rs')}
+
+${h3('shutdown', 'Which servers upload the last commits on <code>SIGTERM</code>')}
+<p>In Batched mode, a deploy only keeps the last commits if the process ends normally. Not every server does that on <code>SIGTERM</code>. We tested these with a slow bucket (250 ms per upload), in a release build.</p>
+<p><strong>This is how v0.8.1 behaves.</strong> Up to v0.8.0, Laravel's web server, Solid Queue and Falcon without Rails can lose the last commits, too.</p>
+${table(['Server', 'By itself', 'What you add'], [
+  [`Laravel for Rust, web server`, `yes`, `&ndash;`],
+  [`Puma, single and cluster`, `yes`, `&ndash;`],
+  [`Falcon, with and without Rails`, `yes`, `&ndash;`],
+  [`Solid Queue`, `yes`, `Its processes get 5 seconds to stop. If your jobs run longer, raise <code>SolidQueue.shutdown_timeout</code>, and give your container at least as much time.`],
+  [`gunicorn with <code>sync</code> or <code>gthread</code> workers`, `yes`, `&ndash;`],
+  [`uvicorn, and gunicorn with uvicorn workers`, `<strong>no</strong>`, `Call <code>litebucket.flush_staged()</code> at the end of the app's lifespan (<a href="https://github.com/cole-robertson/litebucket/blob/main/python/litebucket/README.md#fastapi-upload-the-last-commits-at-shutdown">example</a>).`],
+  [`Node.js`, `<strong>no</strong>`, `Handle <code>SIGTERM</code>: <code>server.close()</code> or <code>process.exit(0)</code>. Without a handler, Node ends at once.`],
+  [`Your own Rust program`, `<strong>no</strong>`, `Handle <code>SIGTERM</code> and return from <code>main</code> or call <code>process::exit</code>.`],
+  [`<code>litebucket replicate</code>, <code>litebucket-replicate</code>`, `yes`, `&ndash;`],
+  [`Replicator started by your app`, `<strong>no</strong>`, `Handle <code>SIGTERM</code> and call <code>stop()</code>, in Ruby <code>stop!</code>. In a container, the replicator ends together with the app.`],
+])}
+<p><strong>Give the container enough time to stop,</strong> longer than your slowest upload takes. And don't deploy while the bucket has an outage: the commits that are still waiting are only in the old process's memory. Strict mode needs none of this.</p>
 
 ${h3('fencing', 'Fencing: no split-brain')}
 <p>Each commit is written to <code>ltx/{txid}.ltx</code> with <code>If-None-Match: *</code>. S3 lets exactly one writer create a given key, so two containers can never both commit transaction 42. The loser gets <code>412 Precondition Failed</code> and catches up. The write lease in <code>write_lock.json</code> moves with <code>If-Match</code> ETag compare-and-swap, so during a rolling deploy the old container drains, releases the lease, and the new one takes over.</p>
@@ -525,6 +542,8 @@ cargo run -- tenant:delete acme --force
 
 # Or any prefix directly
 cargo run -- sqlite:shred --prefix tenants/acme/main --yes`, 'bash')}
+${callout('Repeat it until it succeeds', '<p>An interrupted <code>shred</code> leaves objects behind, and nothing else removes them. For a legal deletion, repeat it until it reports success.</p>', 'warn')}
+${callout('Before you delete or replace a database', `<p>Stop every app that has the database open before you <code>shred</code> it, let <code>gc-branches</code> delete it, or replace it with <code>--force</code>, also with a nightly <code>push --force</code>. Start them again afterwards. A running app doesn't notice in time. It can write its old database back over the new one, or show rows of both databases in one answer, and <code>integrity_check</code> doesn't find all of that. <strong>As long as an app runs v0.8.0 or older, stop it before a <code>restore</code> too:</strong> it could write rows into the wrong table afterwards. With v0.8.1, a running app reads its tables again instead, and <code>PRAGMA schema_version</code> can then show it another number than the file has, also a negative one.</p>`, 'warn')}
 ${callout('Versioned buckets', '<p>Shredding deletes every current object under the prefix and verifies none remain. If your bucket has object versioning enabled, the provider keeps noncurrent versions. Add a lifecycle rule that expires them so erasure is complete.</p>', 'warn')}
 <a class="family" href="${LINKS.tenanted}" rel="noopener"><span class="fam-logo">${TENANTED_LOGO}</span><span><strong>tenanted.dev</strong><span>Database-per-tenant multi-tenancy for Laravel for Rust: resolution, fail-closed guards, tenant-scoped cache, queues and files.</span></span>${ICON.arrow}</a>
 `);
@@ -562,7 +581,7 @@ ${h3('key-rotation', 'Zero-downtime key rotation')}
 </ol>
 `);
 
-section('pitr', 'PITR & cloning', 'Point-in-time recovery', 'Every commit is a <em>restore point</em>.',
+section('pitr', 'PITR & cloning', 'Point-in-time recovery', 'Go back to an <em>earlier commit</em>.',
   'History lives in the bucket as immutable frames. Query it, roll back to it, or fork it without downloading the database.',
   `
 ${h3('time-travel', 'Time-travel queries')}
@@ -578,9 +597,10 @@ ${code(`
 litebucket restore --prefix prod/main --at 2026-12-04T09:30:00Z
 
 # Or take a copy to inspect locally
-litebucket pull --prefix prod/main --at=-1h -o before-incident.sqlite3`, 'bash')}
+litebucket pull --prefix prod/main --at=-10m -o before-incident.sqlite3`, 'bash')}
 <p>Restore never rewrites history. It reads the database as it was and commits that state as the next transaction, <code>head + 1</code>. Everything after it is still in the bucket, so a restore can itself be undone. <code>sqlite:restore</code> is the Artisan equivalent.</p>
-<p>In <strong>Disk WAL replication</strong>, 7 days of wall-clock PITR history are retained by default (<code>LITEBUCKET_RETAIN_HOURS=168</code>): L0 frames roll up into immutable <strong>5-minute L1</strong> and <strong>1-hour L2</strong> frames via <code>If-None-Match: *</code> with O(log N) retention GC. In <strong>Cloud VFS</strong> mode, 32 transactions are kept by default (set <code>LITEBUCKET_RETAIN_HOURS</code> for a time-based window).</p>
+<p><strong>Known problem: a restore usually reaches back only to the last compaction.</strong> <code>replicate</code> compacts after 64 uploads, the Cloud VFS after 16 commits. In a test of 12 days with the default 7 days of retention, a database with a write every two minutes could go back 1.5 hours at most, and one with a write every hour 32 hours at most. Older points are still listed, but restoring them stops with an error; none gave wrong data. A listed point can go away a moment later, when a cleanup merges it with its neighbours. Then the restore stops with an error that names the last point before it. The newest state is not affected. If you need older states, keep regular copies made with <code>litebucket pull</code>, and check them.</p>
+<p><code>LITEBUCKET_RETAIN_HOURS</code> (<code>168</code> in Disk WAL replication, off in Cloud VFS mode) and <code>LITEBUCKET_RETAIN_TXIDS</code> (<code>32</code>) say how long commits stay in the bucket. In Disk WAL replication, L0 frames roll up into immutable <strong>5-minute L1</strong> and <strong>1-hour L2</strong> frames via <code>If-None-Match: *</code>.</p>
 
 ${h3('cloning', 'Zero-copy clones &amp; 1-PUT virtual CoW branches')}
 ${code(`
@@ -592,7 +612,7 @@ litebucket branch --from prod/main --to staging/isolated --copy
 litebucket branch --from prod/main --to debug/incident --at=-10m
 litebucket clone --from prod/main --to dev/main --redact scrub.sql`, 'bash')}
 <p><code>litebucket branch</code> (and <code>sqlite:branch</code>) creates an instant <strong>1-PUT virtual Copy-on-Write branch</strong> that references the parent's immutable snapshot chunks directly (0 bytes downloaded, 0 chunks copied — O(1) even for 50 GB+ databases). A fail-closed pin marker (<code>{parent}/branches/{hash}.json</code>) is written before publishing the branch manifest so parent compaction GC never reclaims chunks still needed by live branches; pins are released automatically when the branch is shredded or rewrites all inherited chunks. Pass <code>--copy</code> to materialize independent chunks via server-side <code>CopyObject</code>. Redacted clones, PITR branches (<code>--at</code>/<code>--txid</code>), or cross-key clones fall back automatically.</p>
-<p><strong>Before you run <code>gc-branches</code>:</strong> Clones that v0.8.0 or an older release made of a branch with a TTL still have that TTL, and <code>gc-branches</code> deletes them when it runs out. Read <code>litebucket gc-branches --dry-run</code> before every real run, and run <code>litebucket ttl --prefix &lt;clone&gt; --clear</code> on each clone you want to keep.</p>
+<p><strong>Before you run <code>gc-branches</code>:</strong> Clones that v0.8.0 or an older release made of a branch with a TTL still have that TTL, and <code>gc-branches</code> deletes them when it runs out. Read <code>litebucket gc-branches --dry-run</code> before every real run, and run <code>litebucket ttl --prefix &lt;clone&gt; --clear</code> on each clone you want to keep. Stop the apps that have it open first, and start them again afterwards: up to v0.8.0, an app that is running writes the old TTL back.</p>
 `);
 
 section('scaling', 'Scaling & metrics', 'Horizontal scaling', 'Many replicas, <em>one writer</em>.',
@@ -610,7 +630,7 @@ LITEBUCKET_ADVERTISE_ADDR=http://10.0.1.42:8080`, 'dotenv', '.env')}
   <li><strong>Complete cross-replica read-your-writes (zero sticky sessions):</strong> forwarded writes flush on the primary and catch up the forwarding replica immediately, AND every <code>2xx</code>/<code>3xx</code> mutating response (including direct Primary writes at ~1–2 ms) stamps a short-lived HMAC-signed <code>_lb_txid</code> cookie (<code>Max-Age=10; HttpOnly; SameSite=Lax</code>). If the browser's next <code>GET</code> lands on any other standby replica, it checks its local txid in ~50 ns and catches up automatically if behind. Completely inert (zero cookies, zero probes) on single-replica setups where <code>LITEBUCKET_ADVERTISE_ADDR</code> is unset.</li>
   <li>Forwarded requests carry an HMAC-SHA256 loop-prevention token in <code>X-LiteBucket-Forwarded</code>, validate peer URLs against SSRF/metadata IPs, preserve <code>Host</code>, strip hop-by-hop headers, and never leak internal peer addresses to clients.</li>
   <li><strong>Zero-502 leader-kill failover:</strong> if the primary pod refuses connection before receiving a forwarded write (e.g. <code>SIGKILL</code> or restart), the replica evicts the stale peer entry, falls back to local execution, and claims the expired lease.</li>
-  <li><strong>Parallel <code>SIGTERM</code> drain + readiness barrier:</strong> on <code>SIGTERM</code>, <code>begin_shutdown_drain()</code> flips <code>is_draining()</code> / <code>LiteBucket.draining?</code> to <code>true</code> (promoting any late in-flight batched commits to synchronous flushes) and drains up to 16 open tenant databases + leases in parallel over HTTP/2.</li>
+  <li><strong>Parallel drain + readiness barrier:</strong> <code>begin_shutdown_drain()</code>, which Laravel, Rails and the Puma plugin call when they stop, flips <code>is_draining()</code> / <code>LiteBucket.draining?</code> to <code>true</code> (promoting any late in-flight batched commits to synchronous flushes) and drains up to 16 open tenant databases + leases in parallel over HTTP/2.</li>
 </ul>
 <p>With several LiteBucket databases in one process, scope forwarding with <code>b.write_forwarding_prefix("prod/main")</code>. <code>write_owner_addr()</code> returns the current lease holder, or <code>None</code> when it's this replica.</p>
 
@@ -635,7 +655,7 @@ section('cli', 'CLI & Artisan', 'Operations', 'Operate it from <em>anywhere</em>
 ${h3('cli-commands', 'The <code>litebucket</code> CLI')}
 ${code(`cargo install litebucket`, 'bash')}
 ${table(['Command', 'What it does'], [
-  ['<code>litebucket replicate [storage_dir]</code>', 'Zero-config WAL replicator &amp; supervisor (auto-discovers <code>production.sqlite3</code>, <code>tenants/</code>, and <code>litebucket.lock</code> with 1s sync + 7-day PITR retention + immutable L1/L2 rollups + <code>SIGTERM</code> zero-RPO final WAL drain). Ships directly in the Ruby gem as <code>bundle exec litebucket-replicate</code>.'],
+  ['<code>litebucket replicate [storage_dir]</code>', 'Zero-config WAL replicator &amp; supervisor (auto-discovers <code>production.sqlite3</code>, <code>tenants/</code>, and <code>litebucket.lock</code> with 1s sync + immutable L1/L2 rollups + <code>SIGTERM</code> zero-RPO final WAL drain). Ships directly in the Ruby gem as <code>bundle exec litebucket-replicate</code>.'],
   ['<code>litebucket doctor</code>', 'Proves the bucket enforces <code>If-None-Match: *</code> and <code>If-Match</code>, serves Range reads, and reports round-trip times.'],
   ['<code>litebucket push [--prefix p] [--force] app.sqlite3</code>', 'Uploads an existing SQLite file as a LiteBucket database.'],
   ['<code>litebucket pull [--prefix p] [--txid N | --at ts] -o out.sqlite3</code>', 'Downloads a consistent copy, optionally from the past.'],
@@ -700,6 +720,7 @@ AWS_SECRET_ACCESS_KEY=<R2_SECRET_ACCESS_KEY>
 
 ${h3('rails-ruby', 'Ruby on Rails (<code>litebucket</code> gem v' + GEM_VERSION + ')')}
 <p>LiteBucket is published on <a href="${LINKS.rubygems}" rel="noopener">RubyGems.org</a> with prebuilt native binaries (<code>liblitebucket.so</code> / <code>.dylib</code>, ~1.7 MB) for <code>aarch64-linux</code>, <code>x86_64-linux</code>, <code>arm64-darwin</code> and <code>x86_64-darwin</code> — no Rust toolchain, no Dockerfile edits, and no external Litestream binary.</p>
+<p><strong>Known problem on a Mac: the Ruby, Node.js and Python packages can't open a cloud database there</strong> (<code>no such vfs: litebucket</code>), and Ruby can't open overlays either. Develop with a local SQLite file. Local branches, replication and the <code>litebucket</code> command work.</p>
 <p><strong>Persistent VPS / Kamal (recommended):</strong> keep local NVMe SQLite in <code>web</code> and <code>job</code> (<code>require: false</code>) and run the built-in <code>bundle exec litebucket-replicate</code> role — auto-discovers <code>production.sqlite3</code> + dynamic <code>tenants/*.sqlite3</code>, coordinates rolling deploys via <code>flock</code>, and drains with RPO = 0 on <code>SIGTERM</code>:</p>
 ${code(`# Gemfile
 gem "litebucket", "~> ${GEM_VERSION}", require: false
@@ -749,7 +770,7 @@ LiteBucket.branch(from: "prod/main", to: "preview/pr-42")
 # auto-register standbys via signed X-LiteBucket-Peer (or LITEBUCKET_STANDBY_PEERS).`, 'ruby', 'Rails 8+ Cloud VFS setup')}
 
 ${h3('node-python', 'Node.js 24+ (node:sqlite) & Python 3 (sqlite3)')}
-<p>First-class prebuilt native packages ship for <strong>Node.js 24+</strong> (single dual-load N-API + <code>node:sqlite</code> VFS) and <strong>Python 3.9+</strong> (zero-dependency <code>ctypes</code> + stdlib <code>sqlite3</code>) — including Cloud VFS, in-process Gear 1 WAL replication, multi-replica write-forwarding middleware, Drizzle / SQLAlchemy adapters, and 1-PUT CoW branching for AI agent sandboxes:</p>
+<p>First-class prebuilt native packages ship for <strong>Node.js 24+</strong> (single dual-load N-API + <code>node:sqlite</code> VFS) and <strong>Python 3.9+</strong> (zero-dependency <code>ctypes</code> + stdlib <code>sqlite3</code>) — including Cloud VFS, in-process Gear 1 WAL replication, multi-replica write-forwarding middleware, Drizzle / SQLAlchemy adapters, and 1-PUT CoW branching for AI agent sandboxes. <a href="#rails-ruby">On a Mac, cloud databases don't open yet.</a></p>
 ${tabs([
   {
     label: 'Node.js 24 + Drizzle & AI Agents',
@@ -903,8 +924,8 @@ ${table(['Variable', 'Default', 'Purpose'], [
   ['<code>LITEBUCKET_REFRESH_MS</code>', '<code>500</code>', 'Background catch-up interval on active standbys.'],
   ['<code>LITEBUCKET_STANDBY_IDLE_SECS</code>', '<code>30</code>', 'Pause background standby polling after N idle seconds (<code>0</code> disables).'],
   ['<code>LITEBUCKET_COMPACT_EVERY</code>', '<code>16</code>', 'Auto-compact every N transactions.'],
-  ['<code>LITEBUCKET_RETAIN_TXIDS</code>', '<code>32</code>', 'Transactions kept for PITR during GC.'],
-  ['<code>LITEBUCKET_RETAIN_HOURS</code>', '<code>168</code> (Disk) / off (VFS)', 'Wall-clock PITR retention window in hours (<code>168</code> = 7 days with 5m L1 / 1h L2 rollups).'],
+  ['<code>LITEBUCKET_RETAIN_TXIDS</code>', '<code>32</code>', 'Transactions that cleanup always keeps.'],
+  ['<code>LITEBUCKET_RETAIN_HOURS</code>', '<code>168</code> (Disk) / off (VFS)', 'Hours that commits stay in the bucket (<code>168</code> = 7 days). Restores usually reach back only to the last compaction, see <a href="#restore">Known problem</a>.'],
   ['<code>LITEBUCKET_ENCRYPTION_KEY</code>', 'off', 'AES-256-GCM key: 64-char hex, base64, or <code>pass:</code> (600k PBKDF2).'],
   ['<code>LITEBUCKET_ENCRYPTION_ENVELOPE</code>', 'off', 'Wrap a random per-DB DEK in <code>manifest.json</code> so future KEK rotations take 1 S3 PUT (<code>rekey --envelope</code>).'],
   ['<code>LITEBUCKET_AWS_IMDS</code>', 'off', 'Enable EC2 IMDSv2 dynamic IAM credentials (ECS Task Roles &amp; EKS IRSA auto-detect automatically).'],

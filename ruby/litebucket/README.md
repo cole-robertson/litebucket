@@ -2,6 +2,8 @@
 
 Durable SQLite on S3 & Cloudflare R2 — **3 env vars**, zero Dockerfile compilation, zero external sidecar images, with `If-None-Match: *` split-brain fencing, wall-clock 5-minute / 1-hour PITR rollup, dynamic multi-tenant discovery, and optional client-side AES-256-GCM encryption.
 
+**Known problem on a Mac: the gem can't open a cloud database or an overlay there** (`no such vfs: litebucket`). Develop with a local SQLite file. Local branches and the replicator work.
+
 ## Local overlays
 
 An existing SQLite file works offline. For a remote source, pass `"litebucket://prod/main"` with read-only credentials. Use the block form to close the database before changing save states.
@@ -27,7 +29,7 @@ AWS_ACCESS_KEY_ID=...                     # also reads LITESTREAM_ACCESS_KEY_ID
 AWS_SECRET_ACCESS_KEY=...                 # also reads LITESTREAM_SECRET_ACCESS_KEY
 ```
 
-*(Using Cloudflare R2 or MinIO? Add `AWS_ENDPOINT_URL=https://<account>.r2.cloudflarestorage.com`. Already using `AWS_*` for SES/uploads/another account? Use `LITEBUCKET_ACCESS_KEY_ID`, `LITEBUCKET_SECRET_ACCESS_KEY`, `LITEBUCKET_ENDPOINT`, `LITEBUCKET_REGION` — `LITEBUCKET_*` always takes precedence over `AWS_*`. Want client-side encryption? Add `LITEBUCKET_ENCRYPTION_KEY`. Retention defaults to 7 days — override with `LITEBUCKET_RETAIN_HOURS`.)*
+*(Using Cloudflare R2 or MinIO? Add `AWS_ENDPOINT_URL=https://<account>.r2.cloudflarestorage.com`. Already using `AWS_*` for SES/uploads/another account? Use `LITEBUCKET_ACCESS_KEY_ID`, `LITEBUCKET_SECRET_ACCESS_KEY`, `LITEBUCKET_ENDPOINT`, `LITEBUCKET_REGION` — `LITEBUCKET_*` always takes precedence over `AWS_*`. Want client-side encryption? Add `LITEBUCKET_ENCRYPTION_KEY`. Commits stay in the bucket for 7 days — override with `LITEBUCKET_RETAIN_HOURS`. How far back a restore reaches: see "Known problem" below.)*
 
 ---
 
@@ -56,7 +58,7 @@ servers:
     cmd: bundle exec litebucket-replicate
 ```
 
-That's it — `bundle exec litebucket-replicate` boots with zero Rails overhead (~32 MiB RAM), replicates `/rails/storage/production.sqlite3` + `/rails/storage/tenants/*.sqlite3` every 1s with 5m L1 / 1h L2 wall-clock PITR and 7-day retention, and drains cleanly on `SIGTERM`.
+That's it — `bundle exec litebucket-replicate` boots with zero Rails overhead (~32 MiB RAM), replicates `/rails/storage/production.sqlite3` + `/rails/storage/tenants/*.sqlite3` every 1s with 5m L1 / 1h L2 rollups, and drains cleanly on `SIGTERM`.
 
 ---
 
@@ -86,6 +88,8 @@ Both modes read and write the **exact same S3 LTX1 bucket format**, so you can r
 ```bash
 litebucket inspect --prefix litebucket/production
 litebucket pull    --prefix litebucket/production -o restored.sqlite3
-litebucket pull    --prefix litebucket/production --at=-30m -o before-mistake.sqlite3
+litebucket pull    --prefix litebucket/production --at=-10m -o before-mistake.sqlite3
 litebucket verify  --prefix litebucket/production
 ```
+
+> **Known problem: a restore usually reaches back only to the last compaction.** `replicate` compacts after 64 uploads, the Cloud VFS after 16 commits. In a test of 12 days with the default 7 days of retention, a database with a write every two minutes could go back 1.5 hours at most, and one with a write every hour 32 hours at most. Older points are still listed, but restoring them stops with an error; none gave wrong data. A listed point can go away a moment later, when a cleanup merges it with its neighbours. Then the restore stops with an error that names the last point before it. The newest state is not affected. If you need older states, keep regular copies made with `litebucket pull`, and check them.

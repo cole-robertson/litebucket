@@ -3526,9 +3526,16 @@ impl ServiceProvider for LiteBucketServiceProvider {
                     std::sync::atomic::Ordering::SeqCst,
                 )
                 .is_ok()
+                && let Ok(held) = laravel_console::console::signals::Listener::new(
+                    laravel::console::Signal::Terminate,
+                )
                 && let Ok(mut sigterm) =
                     tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
             {
+                // Laravel lets `SIGTERM` end the process at once when its last listener is gone, and
+                // its server drops its own while the signal is still being handled. With one held for
+                // good, the process always gets to upload its last commits.
+                std::mem::forget(held);
                 tokio::spawn(async move {
                     if sigterm.recv().await.is_some() {
                         let _ = tokio::task::spawn_blocking(begin_shutdown_drain).await;
@@ -4246,6 +4253,8 @@ pub struct SqliteClone {
     /// Destination tenant key ID for cross-tenant HKDF cloning (re-encrypts clone with this tenant key).
     #[arg(long)]
     pub to_tenant_key_id: Option<String>,
+    /// Replace a database that is there already. Stop every app that has it open first, and start it again
+    /// afterwards: a running app can write its old database back over the new one, without an error.
     #[arg(long)]
     pub force: bool,
 }
@@ -4325,6 +4334,8 @@ pub struct SqliteBranch {
     /// Materialize independent server-side `CopyObject` chunks instead of a 1-PUT virtual CoW branch.
     #[arg(long)]
     pub copy: bool,
+    /// Replace a database that is there already. Stop every app that has it open first, and start it again
+    /// afterwards: a running app can write its old database back over the new one, without an error.
     #[arg(long)]
     pub force: bool,
 }
@@ -4407,6 +4418,7 @@ pub struct SqliteShred {
     /// Tenant slug shortcut: auto-wires `--prefix tenants/<slug>/main`.
     #[arg(long)]
     pub tenant: Option<String>,
+    /// Really delete it. Stop every app that has the database open first, or it can write its old database back.
     #[arg(long)]
     pub yes: bool,
 }

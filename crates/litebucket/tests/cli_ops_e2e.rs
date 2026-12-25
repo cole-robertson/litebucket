@@ -45,6 +45,8 @@ struct MockS3 {
     objects: Arc<Mutex<ObjectMap>>,
     seq: Arc<Mutex<u64>>,
     mutations: Arc<Mutex<Vec<(String, usize)>>>,
+    /// Refuse to delete keys that contain this.
+    undeletable: Arc<Mutex<Option<&'static str>>>,
 }
 
 impl MockS3 {
@@ -226,6 +228,9 @@ async fn s3_delete_object(
     State(s3): State<MockS3>,
     AxumPath((_bucket, key)): AxumPath<(String, String)>,
 ) -> StatusCode {
+    if s3.undeletable.lock().unwrap().is_some_and(|part| key.contains(part)) {
+        return StatusCode::FORBIDDEN;
+    }
     s3.mutations.lock().unwrap().push((key.clone(), 0));
     s3.objects.lock().unwrap().remove(&key);
     StatusCode::NO_CONTENT
@@ -701,6 +706,39 @@ async fn cli_replicate_metrics_healthz_ready_and_sigterm_rpo_zero() {
     assert_eq!(sql_json["rows"][0]["msg"], "boot-event");
     assert_eq!(sql_json["rows"][1]["msg"], "live-wal-event");
     assert_eq!(sql_json["rows"][2]["msg"], "final-rpo-zero-event");
+}
+
+/// A `shred` that could not delete everything must not look finished, and the next one finishes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_shred_says_when_it_is_not_finished() {
+    let s3 = MockS3::default();
+    let (addr, _srv) = s3.clone().start().await;
+    let endpoint = format!("http://{addr}");
+    let tmp = TempDirGuard::new("shred");
+    let db_path = tmp.path().join("src.sqlite3");
+    let sql = "CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);";
+    rusqlite::Connection::open(&db_path).unwrap().execute_batch(sql).unwrap();
+    for args in [
+        vec!["push", "--prefix", "ops/gone", db_path.to_str().unwrap()],
+        vec!["compact", "--prefix", "ops/gone"],
+    ] {
+        let out = cli_cmd(&endpoint).args(&args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    let left = || s3.objects.lock().unwrap().keys().filter(|k| k.starts_with("ops/gone/")).cloned().collect::<Vec<_>>();
+    let shred = || cli_cmd(&endpoint).args(["shred", "--prefix", "ops/gone", "--yes"]).output().unwrap();
+
+    *s3.undeletable.lock().unwrap() = Some("/snapshots/");
+    let out = shred();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert!(said.contains("NOT fully deleted") && said.contains("Run shred again"), "{said}");
+    assert!(!left().is_empty() && !left().contains(&"ops/gone/manifest.json".to_string()), "{:?}", left());
+
+    *s3.undeletable.lock().unwrap() = None;
+    let out = shred();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(left(), Vec::<String>::new());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

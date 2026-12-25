@@ -45,6 +45,14 @@ class MockS3Process:
             self.proc.kill()
 
 
+def first_sync(rep: litebucket.ReplicatorHandle) -> None:
+    """A cold start can take a while."""
+    end = time.time() + 20
+    while (rep.status() or {})["total_syncs"] < 1:
+        assert time.time() < end, rep.status()
+        time.sleep(0.02)
+
+
 class TestLiteBucketPython(unittest.TestCase):
     mock_s3: MockS3Process
 
@@ -136,6 +144,28 @@ class TestLiteBucketPython(unittest.TestCase):
         self.assertIsNone(litebucket.parse_database_url("sqlite:///local.db"))
         with self.assertRaises(ValueError):
             litebucket.database_uri("../escape")
+
+    def test_a_uri_opens_exactly_the_txid_it_names(self) -> None:
+        prefix = f"py-pin/{uuid.uuid4()}"
+        db = litebucket.open_database(prefix, sync="strict")
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+        for _ in range(3):
+            db.execute("INSERT INTO t DEFAULT VALUES")
+            db.commit()
+        db.close()
+
+        def rows(pin_txid: object) -> int:
+            conn = litebucket.open_database(prefix, pin_txid=pin_txid)
+            try:
+                return conn.execute("SELECT count(*) FROM t").fetchone()[0]
+            finally:
+                conn.close()
+
+        self.assertEqual([rows(txid) for txid in (2, 3, 4)], [1, 2, 3])
+        # Not the newest version without a word: neither for a number that is too high nor for a typo.
+        for wrong in (5, 999, "3x"):
+            with self.assertRaises(Exception, msg=wrong):
+                rows(wrong)
 
     def test_overlay_session_and_speculative_runner(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -290,7 +320,7 @@ print(",".join(row[0] for row in conn.execute("SELECT v FROM t ORDER BY v")))
             with litebucket.start_replicator(
                 {"dbs": [{"path": str(db_path), "prefix": prefix}], "interval_ms": 50}
             ) as rep:
-                time.sleep(0.25)
+                first_sync(rep)
                 st = rep.status()
                 self.assertIsNotNone(st)
                 assert st is not None
@@ -306,8 +336,8 @@ print(",".join(row[0] for row in conn.execute("SELECT v FROM t ORDER BY v")))
             local.commit()
             with litebucket.start_replicator(
                 {"dbs": [{"path": str(db_path), "prefix": prefix}], "interval_ms": 50}
-            ):
-                time.sleep(0.2)
+            ) as rep:
+                first_sync(rep)
             local.close()
 
             # Seamless Gear 1 -> Gear 2 Cloud VFS read verifies all 22 rows!
@@ -331,7 +361,7 @@ print(",".join(row[0] for row in conn.execute("SELECT v FROM t ORDER BY v")))
 
         def replicate(db: Path) -> litebucket.ReplicatorHandle:
             rep = litebucket.start_replicator({"dbs": [{"path": str(db), "prefix": f"py-locks/{uuid.uuid4()}"}], "interval_ms": 50})
-            time.sleep(0.4)
+            first_sync(rep)
             return rep
 
         with tempfile.TemporaryDirectory(prefix="lb-py-locks-") as tmp:

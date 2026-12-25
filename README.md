@@ -62,7 +62,7 @@ LITEBUCKET_BUCKET=my-app-sqlite
 AWS_ACCESS_KEY_ID=...
 AWS_SECRET_ACCESS_KEY=...
 # Optional: AWS_ENDPOINT_URL (R2/MinIO), AWS_REGION (default us-east-1),
-#           LITEBUCKET_ENCRYPTION_KEY, LITEBUCKET_RETAIN_HOURS (default 168 = 7d)
+#           LITEBUCKET_ENCRYPTION_KEY, LITEBUCKET_RETAIN_HOURS (default 168 = 7d, see "Known problem" below)
 ```
 
 > **How S3 vs. R2 works & isolating from other AWS services:** No provider flag is needed — omit the endpoint for AWS S3 (defaults to `https://s3.<region>.amazonaws.com`, virtual-hosted style, `us-east-1`), or set an endpoint for Cloudflare R2 (`https://<account>.r2.cloudflarestorage.com`, path-style, `auto` region) / MinIO / Tigris / B2. Public CDN vars (`AWS_URL`, `FILESYSTEM_URL`) are ignored. If your app already uses `AWS_*` for SES, Bedrock, or user file uploads, setting `LITEBUCKET_BUCKET` separates the bucket, and setting `LITEBUCKET_ACCESS_KEY_ID` + `LITEBUCKET_SECRET_ACCESS_KEY` (or `LITEBUCKET_ENDPOINT`) isolates LiteBucket into its own credential group so `AWS_SESSION_TOKEN`, `AWS_ENDPOINT_URL`, `AWS_REGION`, and `AWS_USE_PATH_STYLE_ENDPOINT` never bleed across.
@@ -70,6 +70,8 @@ AWS_SECRET_ACCESS_KEY=...
 ## Ruby on Rails 8+ (`bundle add litebucket`)
 
 Prebuilt native `liblitebucket.so` / `.dylib` binaries (~1.7 MB, thin LTO) ship inside platform gems on RubyGems.org — no Rust toolchain, no custom Dockerfile, no Litestream binary.
+
+**Known problem on a Mac: the Ruby, Node.js and Python packages can't open a cloud database there** (`no such vfs: litebucket`), and Ruby can't open overlays either. Develop with a local SQLite file. Local branches, replication and the `litebucket` command work.
 
 ### Persistent VPS / Kamal (Zero-Script WAL Replication)
 
@@ -91,7 +93,7 @@ servers:
     cmd: bundle exec litebucket-replicate
 ```
 
-`bundle exec litebucket-replicate` automatically discovers `/rails/storage/production.sqlite3` + dynamic `/rails/storage/tenants/*.sqlite3` (zero reboot on new tenants), coordinates zero-overlap Kamal rolling deploys via `/rails/storage/litebucket.lock` (`flock` + `O_NOFOLLOW`), streams O(delta) WAL frames every 1 s with `If-None-Match: *` split-brain fencing, rolls up immutable 5-minute L1 and 1-hour L2 PITR frames (7-day retention), and guarantees RPO = 0 on `SIGTERM`.
+`bundle exec litebucket-replicate` automatically discovers `/rails/storage/production.sqlite3` + dynamic `/rails/storage/tenants/*.sqlite3` (zero reboot on new tenants), coordinates zero-overlap Kamal rolling deploys via `/rails/storage/litebucket.lock` (`flock` + `O_NOFOLLOW`), streams O(delta) WAL frames every 1 s with `If-None-Match: *` split-brain fencing, rolls up immutable 5-minute L1 and 1-hour L2 frames, and guarantees RPO = 0 on `SIGTERM`.
 
 ### Ephemeral Cloud Containers (Zero-Disk VFS Mode)
 
@@ -188,6 +190,21 @@ pr = repo.create_pr("agent-sales", title="Close deal #1", author="sales-agent")
 repo.merge_pr(pr["id"], granularity="column", validate_sql=["SELECT COUNT(*) FROM deals WHERE amount <= 0"], shred_after=True)
 ```
 
+### Merging into a database with triggers
+
+`merge`, `changeset apply`, `revert` and `recover` write exactly the rows that the branch changed. **Triggers on the target can refuse a row, but they write nothing**, and `ON DELETE CASCADE` deletes nothing: what they did on the branch is already in its rows.
+
+| You see | Why | What to do |
+|---|---|---|
+| `merge rejected by a trigger on entries: the period is closed` | A trigger with `RAISE` checks the target as it is now, not as it was when the branch was made | Nothing was changed. Fix what the trigger asks for, or drop the change |
+| `no such function: app_user` | A trigger on that table calls a function that only your app defines. LiteBucket can't ask it, so it refuses | Let the trigger read a table instead |
+| `merge rejected by foreign key violation` | The target has rows that need one the branch deleted | Remove or move those rows first |
+
+Two limits:
+
+- **Tables are written in alphabetical order.** If a branch adds lines to a journal and then posts it, a trigger "lines only for a draft journal" refuses the merge, because `journals` is written before `lines`. Merge the lines first, and post afterwards.
+- **A trigger can't see what another trigger wrote a moment before,** because those writes are left out.
+
 ## Standalone CLI (`litebucket`)
 
 Install prebuilt binaries (Linux `x86_64`/`aarch64` & macOS `arm64`/`x86_64`) in ~2 seconds:
@@ -199,7 +216,7 @@ curl -fsSL https://raw.githubusercontent.com/cole-robertson/litebucket/main/scri
 Or build from source: `cargo install litebucket`.
 
 ```bash
-# Auto-discover storage/production.sqlite3 + storage/tenants/*.sqlite3 and replicate (1s, 7d PITR)
+# Auto-discover storage/production.sqlite3 + storage/tenants/*.sqlite3 and replicate (every 1s)
 # Expose Prometheus /metrics, /healthz, and /ready on :9100
 litebucket replicate /rails/storage --metrics-addr 127.0.0.1:9100 --max-lag-secs 30
 
@@ -225,10 +242,16 @@ litebucket promote --from litebucket/pr-42 --to litebucket/production --expect-t
 litebucket gc-branches --prefix litebucket/production
 LITEBUCKET_PREVIOUS_ENCRYPTION_KEY=$OLD_KEK LITEBUCKET_ENCRYPTION_KEY=$NEW_KEK \
   litebucket rekey --prefix litebucket/production --envelope --kek-id kms-v2
-litebucket pull --prefix litebucket/production --at=-1h -o restored.sqlite3
+litebucket pull --prefix litebucket/production --at=-10m -o restored.sqlite3
 ```
 
-> **Before you run `gc-branches`:** Clones that v0.8.0 or an older release made of a branch with a TTL still have that TTL, and `gc-branches` deletes them when it runs out. Read `litebucket gc-branches --dry-run` before every real run, and run `litebucket ttl --prefix <clone> --clear` on each clone you want to keep.
+> **Known problem: a restore usually reaches back only to the last compaction.** `replicate` compacts after 64 uploads, the Cloud VFS after 16 commits. In a test of 12 days with the default 7 days of retention, a database with a write every two minutes could go back 1.5 hours at most, and one with a write every hour 32 hours at most. Older points are still listed, but restoring them stops with an error; none gave wrong data. A listed point can go away a moment later, when a cleanup merges it with its neighbours. Then the restore stops with an error that names the last point before it. The newest state is not affected. If you need older states, keep regular copies made with `litebucket pull`, and check them.
+
+> **Before you run `gc-branches`:** Clones that v0.8.0 or an older release made of a branch with a TTL still have that TTL, and `gc-branches` deletes them when it runs out. Read `litebucket gc-branches --dry-run` before every real run, and run `litebucket ttl --prefix <clone> --clear` on each clone you want to keep. Stop the apps that have it open first, and start them again afterwards: up to v0.8.0, an app that is running writes the old TTL back.
+
+> **Deleting for good:** An interrupted `shred` leaves objects behind, and nothing else removes them. For a legal deletion, repeat `shred` until it reports success.
+
+> **Before you delete or replace a database:** Stop every app that has the database open before you `shred` it, let `gc-branches` delete it, or replace it with `--force`, also with a nightly `push --force`. Start them again afterwards. A running app doesn't notice in time. It can write its old database back over the new one, or show rows of both databases in one answer, and `integrity_check` doesn't find all of that. **As long as an app runs v0.8.0 or older, stop it before a `restore` too:** it could write rows into the wrong table afterwards.
 
 ## Caching, Warmup, Boot Packs & Verified WAN Performance (`v0.4.9`)
 
@@ -255,7 +278,7 @@ LiteBucket uses one unified **RAM-first** cache & warmup model:
 | **Multi-tenant SaaS (100s–50,000+ tenant DBs, TB total in R2)** | Cloud VFS defaults (`ram_cache_mb=64`, `disk_cache_mb=0`, `warmup=auto`) | 1-RTT LZ4 inline boot for `<=256 KB` DBs (~70–90 ms WAN), bounded shared L1 across tenants, zero cross-tenant warmup thrashing, 0 `/tmp` bloat. |
 | **Single / few DBs up to ~500 MB (e.g. `flex-1gb` pod)** | Cloud VFS with `ram_cache_mb` ≥ DB size (`128–512`), `disk_cache_mb=0`, `warmup=auto` | Parallel HTTP/2 full-DB stream straight into L1 RAM (<1 s cold start, >99% L1 hit rate). |
 | **Large DBs (1 GB – 50 GB+ indexed OLTP) on ephemeral pods** | Cloud VFS with `ram_cache_mb=256–1024`, `disk_cache_mb=0`, `warmup=auto` | 16 MB dense chunks (`<550 KB` PageIndex RAM even at 100 GB); `hot_page_ranges` warms active working set + B-tree into L1; cold leaf miss = 1 × 4 KB Range GET (~20–40 ms). Avoid cold multi-GB table scans or `VACUUM` on diskless pods. |
-| **10 GB – 100 GB+ monolithic DBs (scans, `VACUUM`) or heavy multi-writer OLTP** | **VPS / Kamal NVMe (`litebucket replicate /data -- ./app`)** or **Postgres** | Native local NVMe queries + 1 s O(delta) WAL streaming + O(dirty-chunk) compaction + 7d PITR; choose Postgres when concurrent multi-node write throughput exceeds single-primary SQLite. |
+| **10 GB – 100 GB+ monolithic DBs (scans, `VACUUM`) or heavy multi-writer OLTP** | **VPS / Kamal NVMe (`litebucket replicate /data -- ./app`)** or **Postgres** | Native local NVMe queries + 1 s O(delta) WAL streaming + O(dirty-chunk) compaction; choose Postgres when concurrent multi-node write throughput exceeds single-primary SQLite. |
 
 ## Security, Horizontal Scaling & Correctness
 
@@ -292,7 +315,7 @@ npx skills@latest add cole-robertson/litebucket --skill laravel-litebucket
 | Package | Version | Description |
 | --- | --- | --- |
 | [`laravel-litebucket`](https://crates.io/crates/laravel-litebucket) | `0.8.1` | 1-line `.with_litebucket()` (`DATABASE_URL=litebucket://<prefix>`) & `t.litebucket()` for `laravel-rust 0.4` & `laravel-tenanted 0.7`, writable `.lbo` overlays & worktree URLs, selective `"litebucket-router"` VFS (works with `rusqlite 0.43` without hijacking local SQLite), Laravel Cloud R2 auto-discovery, unified `ram_cache_mb`/`disk_cache_mb`/`warmup`/`hotlist` API, `WriteForwardingMiddleware` with Primary→Standby HMAC push invalidations (`/_litebucket/notify` + `LITEBUCKET_STANDBY_PEERS`), `_lb_txid` RYW & causal session bookmarks, Prometheus `/metrics`, 14 `sqlite:*` Artisan commands (including 1-PUT virtual CoW `sqlite:branch` & `sqlite:repair`), and bundled agent docs |
-| [`litebucket` (RubyGem)](https://rubygems.org/gems/litebucket) | `0.6.1` | Prebuilt native `.so`/`.dylib` across 4 platforms (`litebucket-vfs 0.6.1` / `rusqlite 0.43`), `OverlaySession` & `SpeculativeRunner`, instant 1-PUT virtual CoW branching (`LiteBucket.branch` & `rails litebucket:branch[from,to]`), Primary→Standby HMAC push invalidations (`POST /_litebucket/notify`, `X-LiteBucket-Peer` auto-discovery & `LITEBUCKET_STANDBY_PEERS`, wire-compatible with Rust), built-in `bundle exec litebucket-replicate` for VPS/Kamal, `DATABASE_URL=litebucket://...` Rails 8+ Railtie, Puma plugin, `WriteForwardingMiddleware`, `DurableCommits`, `MetricsEndpoint`, and Rake tasks |
+| [`litebucket` (RubyGem)](https://rubygems.org/gems/litebucket) | `0.6.1` | Prebuilt native `.so`/`.dylib` across 4 platforms ([on a Mac without cloud databases](#ruby-on-rails-8-bundle-add-litebucket)) (`litebucket-vfs 0.6.1` / `rusqlite 0.43`), `OverlaySession` & `SpeculativeRunner`, instant 1-PUT virtual CoW branching (`LiteBucket.branch` & `rails litebucket:branch[from,to]`), Primary→Standby HMAC push invalidations (`POST /_litebucket/notify`, `X-LiteBucket-Peer` auto-discovery & `LITEBUCKET_STANDBY_PEERS`, wire-compatible with Rust), built-in `bundle exec litebucket-replicate` for VPS/Kamal, `DATABASE_URL=litebucket://...` Rails 8+ Railtie, Puma plugin, `WriteForwardingMiddleware`, `DurableCommits`, `MetricsEndpoint`, and Rake tasks |
 | [`litebucket` (Node.js)](node/litebucket) | `0.6.1` | Dual-load N-API + `node:sqlite` VFS addon for Node.js 24+ (Cloud VFS, writable `.lbo` `OverlaySession` & `SpeculativeRunner`, 1-PUT CoW branching with `--ttl`, `diff --rows`, CAS `promote`, logical SQL 3-way `merge` & `gcBranches`, Gear 1 in-process WAL replicator, Express/Node `http`/Hono `WriteForwardingMiddleware`, Drizzle `sqlite-proxy`, `better-sqlite3` compat shim, and `AgentStateBrancher`) |
 | [`litebucket` (Python)](python/litebucket) | `0.6.1` | Zero-dependency `ctypes` + stdlib `sqlite3` package for Python 3.9+ (Cloud VFS, writable `.lbo` `OverlaySession` & `SpeculativeRunner`, 1-PUT CoW branching with `ttl_seconds`, `diff(include_rows=True)`, CAS `promote`, logical SQL 3-way `merge` & `gc_branches`, Gear 1 WAL replicator, FastAPI/Starlette ASGI `WriteForwardingMiddleware`, SQLAlchemy/Django adapters, and `AgentCheckpointStore`) |
 | [`litebucket` (CLI)](https://crates.io/crates/litebucket) | `0.6.1` | Standalone ops, overlay, speculative execution, replication & playground CLI (`overlay`, `worktree`, `repro`, `speculate`, `impact`, `mcp`, `replicate --metrics-addr`, `run`, `init`, `doctor`, `verify --deep`, `import-litestream`, `repair`, `push`, `pull`, `inspect`, `history`, `sql --at=-10m`, `restore`, `rekey --envelope`, `clone`, `branch --ttl [--copy]`, `diff --rows`, `promote --expect-txid`, `merge --on-conflict`, `ttl`, `gc-branches`, `playground --memory`, `shred`) |

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3MetricsSnapshot};
-use litebucket_vfs::{S3SqliteDb, S3VfsOptions, SyncMode};
+use litebucket_vfs::{S3SqliteDb, S3VfsOptions, SyncMode, VfsError};
 use rusqlite::{Connection, ErrorCode};
 
 type Hook = Box<dyn FnOnce(&Bucket) + Send>;
@@ -421,6 +421,78 @@ fn older_flush_that_lands_does_not_vouch_for_a_newer_commit() {
     db.flush().unwrap_err();
     db.conn().execute_batch("PRAGMA litebucket_flush").expect_err("b is lost, and the flush must say so");
     assert_eq!(durable(&bucket), ["a", "rival"]);
+}
+
+/// As Rails and Laravel open it. `flush_every_ms`: 0 leaves the flush to the test.
+fn server(bucket: &Arc<Bucket>, faulty: bool, flush_every_ms: u64) -> S3SqliteDb {
+    let mut opts = S3VfsOptions::new("app");
+    opts.sync_mode = SyncMode::Batched;
+    opts.write_lease = true;
+    opts.write_lease_ttl_ms = TTL_MS;
+    opts.flush_interval_ms = flush_every_ms;
+    opts.auto_refresh_on_lock = true;
+    opts.refresh_interval_ms = 500;
+    let db = S3SqliteDb::open_with_store(Arc::new(Node { bucket: Arc::clone(bucket), faulty }), opts).unwrap();
+    db.conn().busy_timeout(Duration::from_secs(10)).unwrap();
+    db
+}
+
+/// S3 answers nothing, but the upload of `a` arrives. Then the lease runs out, another server takes over and
+/// writes on top of it, and S3 is back. `gone` is never uploaded.
+fn taken_over_during_an_outage(flush_every_ms: u64, gone: bool) -> (Arc<Bucket>, S3SqliteDb, S3SqliteDb) {
+    let bucket = Arc::new(Bucket::default());
+    let db = server(&bucket, true, flush_every_ms);
+    db.conn().execute_batch("CREATE TABLE t(v TEXT)").unwrap();
+    db.flush().unwrap();
+    let frames = || bucket.objects.lock().unwrap().keys().filter(|key| key.contains("/ltx/")).count();
+    let before = frames();
+    bucket.outage.store(true, SeqCst);
+    commit(&db, "a");
+    if flush_every_ms == 0 {
+        db.flush().unwrap_err();
+    }
+    wait_until("a landed", || frames() > before);
+    if gone {
+        commit(&db, "gone");
+    }
+    std::thread::sleep(Duration::from_millis(TTL_MS as u64 + 500));
+    let other = server(&bucket, false, flush_every_ms);
+    commit(&other, "b");
+    other.flush().unwrap();
+    bucket.outage.store(false, SeqCst);
+    (bucket, db, other)
+}
+
+/// An application that hears of a loss writes again. So nobody may hear of one when nothing is lost.
+#[test]
+fn no_loss_is_reported_when_the_upload_had_landed() {
+    let (bucket, db, _other) = taken_over_during_an_outage(0, false);
+    db.flush().expect("nothing is lost");
+    commit(&db, "c");
+    db.flush().unwrap();
+    assert_eq!(durable(&bucket), ["a", "b", "c"]);
+}
+
+/// The background uploader finds out first, and the application hears of it from its next flush.
+#[test]
+fn no_loss_is_reported_when_the_uploader_finds_out_that_it_had_landed() {
+    let _alone = alone();
+    let (bucket, db, _other) = taken_over_during_an_outage(50, false);
+    commit(&db, "c");
+    db.flush().expect("nothing is lost");
+    assert_eq!(durable(&bucket), ["a", "b", "c"]);
+}
+
+#[test]
+fn a_newer_commit_that_is_gone_is_still_reported() {
+    let _alone = alone();
+    for flush_every_ms in [0, 50] {
+        let (bucket, db, _other) = taken_over_during_an_outage(flush_every_ms, true);
+        assert!(matches!(db.flush(), Err(VfsError::Fenced)), "flush_every_ms={flush_every_ms}");
+        commit(&db, "c");
+        db.flush().unwrap();
+        assert_eq!(durable(&bucket), ["a", "b", "c"]);
+    }
 }
 
 type Row = (i64, String);

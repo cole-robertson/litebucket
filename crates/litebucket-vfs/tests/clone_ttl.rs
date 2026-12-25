@@ -1,4 +1,5 @@
-//! A clone of a branch must not take over the branch's TTL: `gc-branches` would delete it.
+//! A clone of a branch must not take over the branch's TTL: `gc-branches` would delete it. It has to keep the
+//! note of what the branch was forked from: `merge` needs it.
 //!
 //! All of this uses default settings.
 
@@ -129,10 +130,12 @@ fn seed() -> Arc<Bucket> {
     b
 }
 
+fn manifest(b: &Arc<Bucket>, prefix: &str) -> SnapshotManifest {
+    serde_json::from_slice(&b.objects.lock()[&format!("{prefix}/manifest.json")].0).unwrap()
+}
+
 fn expires(b: &Arc<Bucket>, prefix: &str) -> bool {
-    let g = b.objects.lock();
-    let m: SnapshotManifest = serde_json::from_slice(&g[&format!("{prefix}/manifest.json")].0).unwrap();
-    m.expires_at_ms.is_some()
+    manifest(b, prefix).expires_at_ms.is_some()
 }
 
 fn gc(b: &Arc<Bucket>, dry_run: bool) -> BranchGcReport {
@@ -175,5 +178,103 @@ fn a_clone_of_a_branch_can_be_merged_into_the_branchs_parent() {
         assert!(r.applied);
         let want = if main_moved { "1=a 2=b 3=branch 4=clone 9=main" } else { "1=a 2=b 3=branch 4=clone" };
         assert_eq!(rows(&b, MAIN), want, "main moved: {main_moved}, mode {}", r.mode);
+    }
+}
+
+fn branch(b: &Arc<Bucket>, from: &str, to: &str) -> bool {
+    let r = branch_sqlite_prefix_with_store_ttl(b.clone(), from, to, None, false, None, None, true, Some(3_600));
+    r.unwrap().virtual_branch
+}
+
+fn clone_over(b: &Arc<Bucket>, from: &str, to: &str) {
+    clone_sqlite_prefix_with_store(b.clone(), from, to, None, None, true, None).unwrap();
+}
+
+const T: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);";
+
+/// The same with `clone --force` over a database that is there. `merge` has to bring over what the branch
+/// changed before it was cloned too, and nothing that only the parent changed may go back.
+#[test]
+fn a_clone_over_a_database_can_be_merged_into_the_branchs_parent() {
+    for (full_copy, of_a_clone, over_a_branch, main_moved) in
+        (0..16).map(|i| (i & 1 > 0, i & 2 > 0, i & 4 > 0, i & 8 > 0))
+    {
+        let case = format!("full copy {full_copy}, of a clone {of_a_clone}, over a branch {over_a_branch}, main moved {main_moved}");
+        let b = Bucket::new();
+        sql(&b, MAIN, &format!("{T} INSERT INTO t VALUES (1, 'old'), (2, 'b')"));
+        if !full_copy {
+            open(&b, MAIN).compact_and_gc().unwrap();
+        }
+        if over_a_branch {
+            // An older branch of the same parent, whose note names an older commit.
+            branch(&b, MAIN, CLONE);
+        } else {
+            sql(&b, CLONE, T);
+        }
+        for i in 10..15 {
+            sql(&b, CLONE, &format!("INSERT INTO t VALUES ({i}, 'replaced')"));
+        }
+        sql(&b, MAIN, "UPDATE t SET v = 'a' WHERE id = 1");
+        assert_eq!(branch(&b, MAIN, BR), !full_copy, "{case}");
+        sql(&b, BR, "INSERT INTO t VALUES (3, 'branch')");
+        let from = if of_a_clone { "app/first" } else { BR };
+        if of_a_clone {
+            sql(&b, from, T);
+            clone_over(&b, BR, from);
+        }
+        clone_over(&b, from, CLONE);
+        assert_eq!(rows(&b, CLONE), "1=a 2=b 3=branch", "{case}");
+        assert!(!expires(&b, CLONE), "{case}");
+        let note = |p| (manifest(&b, p).fork_parent_prefix, manifest(&b, p).fork_txid);
+        assert_eq!(note(CLONE), note(BR), "{case}");
+
+        sql(&b, CLONE, "INSERT INTO t VALUES (4, 'clone')");
+        if main_moved {
+            sql(&b, MAIN, "INSERT INTO t VALUES (9, 'main'); UPDATE t SET v = 'new' WHERE id = 1");
+            open(&b, MAIN).compact_and_gc().unwrap();
+        }
+        let o = LogicalMergeOptions::default();
+        let r = merge_branch_with_store_opts(b.clone(), CLONE, MAIN, None, None, &o, None, None);
+        assert!(r.unwrap_or_else(|e| panic!("{case}: {e}")).applied, "{case}");
+        let want = if main_moved { "1=new 2=b 3=branch 4=clone 9=main" } else { "1=a 2=b 3=branch 4=clone" };
+        assert_eq!(rows(&b, MAIN), want, "{case}");
+    }
+}
+
+/// With the note of the branch that was replaced, `merge` would use the wrong ancestor.
+#[test]
+fn a_clone_over_a_branch_keeps_nothing_of_that_branchs_note() {
+    for compacted in [false, true] {
+        let b = seed();
+        sql(&b, "app/other", &format!("{T} INSERT INTO t VALUES (1, 'other')"));
+        if compacted {
+            open(&b, "app/other").compact_and_gc().unwrap();
+        }
+        clone_over(&b, "app/other", BR);
+        for step in ["cloned", "written to", "compacted"] {
+            match step {
+                "written to" => sql(&b, BR, "INSERT INTO t VALUES (5, 'later')"),
+                "compacted" => drop(open(&b, BR).compact_and_gc().unwrap()),
+                _ => {}
+            }
+            let m = manifest(&b, BR);
+            assert_eq!((m.fork_parent_prefix, m.fork_txid, m.expires_at_ms), (None, None, None), "{step}");
+            let o = LogicalMergeOptions::default();
+            let r = merge_branch_with_store_opts(b.clone(), BR, MAIN, None, None, &o, None, None);
+            let e = r.map(|r| r.applied).expect_err(step).to_string();
+            assert!(e.contains("cannot determine common ancestor"), "{step}: {e}");
+        }
+        assert_eq!((rows(&b, BR).as_str(), rows(&b, MAIN).as_str()), ("1=other 5=later", "1=a 2=b"));
+    }
+}
+
+/// Redacted, or as it was at an older commit, it is not what the branch is now.
+#[test]
+fn only_a_whole_clone_keeps_the_note() {
+    for (at, redact) in [(None, Some("DELETE FROM t WHERE id = 3")), (Some(2), None)] {
+        let b = seed();
+        clone_sqlite_prefix_with_store(b.clone(), BR, CLONE, at, redact, true, None).unwrap();
+        let m = manifest(&b, CLONE);
+        assert_eq!((m.fork_parent_prefix, m.fork_txid), (None, None), "at {at:?}, redact {redact:?}");
     }
 }

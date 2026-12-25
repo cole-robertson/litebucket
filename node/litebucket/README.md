@@ -6,6 +6,8 @@ Uses a single dual-load Rust native library (`litebucket-node`):
 - Registers the `"litebucket"` VFS inside Node's built-in `node:sqlite` (`DatabaseSync#loadExtension`).
 - Exposes N-API bindings sharing the exact same in-process VFS registry, S3-FIFO cache, write-forwarding state, CoW branching, Prometheus metrics, and Gear 1 WAL replicator.
 
+**Known problem on a Mac: this package can't open a cloud database there** (`no such vfs: litebucket`). Develop with a local SQLite file. Local branches and the replicator work.
+
 ## Cloud VFS Mode (Zero Local Disk)
 
 ```js
@@ -69,8 +71,11 @@ const rep = startReplicator({
 
 // ... run your app ...
 
-// Graceful SIGTERM drain (RPO = 0)
-rep.stop();
+// Uploads the last changes. Without a handler, Node ends at once, and in a container the replicator ends with it.
+process.on('SIGTERM', () => {
+  rep.stop();
+  process.exit(0);
+});
 ```
 
 ## Multi-Replica Write-Forwarding Middleware (Express / Node `http` & Hono / Fetch)

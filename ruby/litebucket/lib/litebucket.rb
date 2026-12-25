@@ -340,6 +340,9 @@ module LiteBucket
       boot.close
       @loaded = true
       @loaded_path = ext
+      # The library's own hook runs after Ruby has closed its pipes, and Falcon kills a worker 0.1 s after that.
+      # Without `begin_shutdown_drain!`, because Minitest and Sinatra run a whole program in a later `at_exit`.
+      at_exit { flush_all! }
       true
     end
 
@@ -854,7 +857,7 @@ module LiteBucket
       raise "liblitebucket does not export litebucket_shred_prefix (upgrade liblitebucket.so)" unless fn
 
       deleted = fn.call(prefix.to_s)
-      raise "LiteBucket.shred_prefix!(#{prefix.inspect}) failed" if deleted < 0
+      raise "LiteBucket.shred_prefix!(#{prefix.inspect}) failed. #{last_error}" if deleted < 0
 
       deleted
     end

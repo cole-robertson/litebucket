@@ -57,16 +57,19 @@ jobs:
           --test branch_markers
           --test catch_up_unflushed
           --test clone_ttl
+          --test cloud_force
           --test compact_pragma
           --test compacted_right_after
           --test default_vfs_local_ops
           --test edge_case_torture
+          --test envelope_key
           --test envelope_killed
           --test failed_commit
           --test failed_reload
           --test fork
           --test gc_spares_new_database
           --test killed_mid_commit
+          --test killed_shred
           --test late_flush
           --test lease_keeps_commits
           --test live_upload_consistency
@@ -80,8 +83,11 @@ jobs:
           --test paused_writer
           --test publish_checked
           --test pull_over_old_file
+          --test read_while_deleted
           --test refused_shred
+          --test replay_only_the_branch
           --test replicator_late_put
+          --test restore_envelope
           --test restore_live
           --test roadmap_features
           --test shortened_database
@@ -90,6 +96,7 @@ jobs:
           --test stray_upload
           --test synchronous_off
           --test takeover
+          --test ttl_while_open
           --test verify_deep
       - name: Rustdoc (-D warnings)
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
@@ -187,7 +194,7 @@ jobs:
         with:
           ruby-version: "3.4"
       - name: Install Ruby test dependencies
-        run: gem install sqlite3 minitest webrick ffi --no-document
+        run: gem install sqlite3 minitest webrick ffi solid_queue --no-document
       - name: Build release liblitebucket.so & litebucket CLI
         run: cargo build --release -p litebucket-ext -p litebucket
       - name: Run Ruby gem unit tests & gemspec check
@@ -200,6 +207,8 @@ jobs:
           ruby -Ilib test/test_litebucket.rb
           ruby -Ilib test/test_lost_commits.rb
           ruby -Ilib test/test_app_locks.rb
+          ruby -Ilib test/test_process_end.rb
+          ruby -Ilib test/test_solid_queue.rb
           gem build litebucket.gemspec -o /tmp/litebucket-ci.gem
       - name: Start RustFS S3 container
         run: |

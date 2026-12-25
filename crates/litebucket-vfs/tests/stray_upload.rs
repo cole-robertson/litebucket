@@ -21,6 +21,8 @@ struct Bucket {
     failing: Mutex<&'static str>,
     /// What the follower asks for.
     asked: Mutex<Vec<String>>,
+    /// Runs its cleanup before the follower's n-th request.
+    cleaner: Mutex<Option<(usize, S3SqliteDb)>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -40,6 +42,12 @@ impl Node {
         if self.who == Who::Follower {
             let name = key.rsplit('/').next().unwrap();
             self.bucket.asked.lock().unwrap().push(format!("{what} {name}"));
+            let mut cleaner = self.bucket.cleaner.lock().unwrap();
+            match &mut *cleaner {
+                Some((0, _)) => cleaner.take().unwrap().1.compact_and_gc().map(drop).unwrap(),
+                Some((n, _)) => *n -= 1,
+                None => {}
+            }
         }
         let failing = *self.bucket.failing.lock().unwrap();
         let fails = failing == what || (failing == "manifest" && what == "get" && key.ends_with("manifest.json"));
@@ -96,6 +104,10 @@ impl BlockingObjectStore for Node {
         Ok(found
             .map(|(key, (body, etag))| ListedObject { key: key.clone(), size: body.len() as u64, etag: etag.clone() })
             .collect())
+    }
+    /// Overlays only start from a bucket that they would know again.
+    fn bucket_scope(&self) -> Option<String> {
+        Some(format!("{} {}", std::process::id(), self.bucket.prefix))
     }
     fn metrics_snapshot(&self) -> S3MetricsSnapshot {
         litebucket_cas::S3Metrics::default().snapshot()
@@ -504,11 +516,17 @@ fn every_point_is_right(bucket: &Arc<Bucket>, versions: &Versions, case: &str) {
     assert!(listed.len() > 5 && listed.last() == versions.keys().last(), "{case}: {listed:?}");
     let (&first, last) = (listed.first().unwrap(), *listed.last().unwrap());
     for (&txid, (at, _)) in versions.range(first..) {
-        // Inside a merged upload there are no points any more: it is the one before.
+        // Inside a merged upload there are no points any more.
         let point = *listed.iter().rfind(|&&t| t <= txid).unwrap();
-        let (got, rows) = pull(bucket, &bucket.prefix, Some(txid)).unwrap_or_else(|e| panic!("{case}, txid {txid}: {e}"));
-        assert_eq!(got, point, "{case}, txid {txid}");
-        assert!(rows == versions[&point].1, "{case}, txid {txid}: {} rows, not those of {point}", rows.len());
+        match pull(bucket, &bucket.prefix, Some(txid)) {
+            Ok((got, rows)) => {
+                assert_eq!((got, point), (txid, txid), "{case}, txid {txid}");
+                assert!(rows == versions[&txid].1, "{case}, txid {txid}: {} rows, not its own", rows.len());
+            }
+            Err(e) => {
+                assert!(point < txid && e.contains(&format!("The last one before it is txid {point}.")), "{case}, txid {txid}: {e}");
+            }
+        }
         let found = litebucket_vfs::resolve_txid_at_timestamp_with_store(store(bucket), &bucket.prefix, *at).unwrap();
         let expected = listed.iter().rfind(|t| versions[t].0 <= *at).unwrap();
         assert_eq!(found.map(|f| f.txid), Some(*expected), "{case}, at the time of {txid}");
@@ -612,7 +630,9 @@ fn a_stray_changes_no_point_in_time() {
 #[test]
 fn a_restore_across_a_stray() {
     let stray = stray(3, 40);
-    let good = stray.base + 9;
+    // On a slow machine, some of the versions after the stray are merged too, and have no point of their own.
+    let history = litebucket_vfs::list_ltx_history_with_store(store(&stray.bucket), &stray.bucket.prefix).unwrap();
+    let good = history.iter().map(|f| f.txid).find(|&t| t > stray.base + 4).unwrap();
     drop(stray.other);
     litebucket_vfs::restore_in_place_with_store(store(&stray.bucket), &stray.bucket.prefix, good, None).unwrap();
     assert!(pull(&stray.bucket, &stray.bucket.prefix, None).unwrap().1 == stray.versions[&good].1);
@@ -634,6 +654,11 @@ fn a_stray_that_was_merged_already() {
 
     let history = litebucket_vfs::list_ltx_history_with_store(store(&stray.bucket), &stray.bucket.prefix).unwrap();
     assert!(history.iter().all(|f| f.txid != stray.base + 1), "lists the merged stray");
+    for listed in history.iter().map(|f| f.txid) {
+        let (got, rows) = pull(&stray.bucket, &stray.bucket.prefix, Some(listed)).unwrap_or_else(|e| panic!("txid {listed} is listed, but: {e}"));
+        assert_eq!(got, listed);
+        assert!(stray.versions.get(&got).is_none_or(|(_, own)| rows == *own), "txid {listed}: not its rows");
+    }
     for txid in [stray.base + 1, stray.base + 2, stray.base + 9, stray.base + 20] {
         let error = pull(&stray.bucket, &stray.bucket.prefix, Some(txid)).unwrap_err();
         assert!(error.contains("can't be restored"), "txid {txid}: {error}");
@@ -642,6 +667,92 @@ fn a_stray_that_was_merged_already() {
     }
     let now = stray.versions.values().last().unwrap();
     assert!(pull(&stray.bucket, &stray.bucket.prefix, None).unwrap().1 == now.1, "the current version");
+}
+
+/// Another process's cleanup finishes while somebody restores, before each request in turn. They get exactly
+/// the commit they asked for, or an error, never an older one.
+#[test]
+fn a_cleanup_during_a_restore() {
+    // The smallest that can be set: then the newest commit is the only one that is never merged or deleted.
+    std::thread::scope(|s| {
+        for retain_days in [7, 0] {
+            s.spawn(move || cleanup_during_a_restore(retain_days));
+        }
+    });
+}
+
+fn cleanup_during_a_restore(retain_days: u64) {
+    let first = bucket();
+    let days = |b: &Arc<Bucket>, who| open(b, who, Mode { retain_days, ..STRICT }, |o| o.retain_txids = 0);
+    let writer = days(&first, Who::Other);
+    writer.conn().execute_batch(TABLE).unwrap();
+    let mut versions = Versions::new();
+    for i in 1..=24 {
+        insert(writer.conn(), "w", i, 1 + i % 5).unwrap();
+        versions.insert(writer.current_txid(), (now_ms(), dump(writer.conn())));
+        if i == 14 {
+            writer.compact_and_gc().unwrap(); // so that some are merged already
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    drop(writer);
+    let (mut exact, mut refused) = (0, 0);
+    for (&txid, (_, rows)) in &versions {
+        for n in 0.. {
+            let objects = Mutex::new(first.objects.lock().unwrap().clone());
+            let bucket = Arc::new(Bucket { prefix: first.prefix.clone(), objects, ..Default::default() });
+            *bucket.cleaner.lock().unwrap() = Some((n, days(&bucket, Who::Other)));
+            let follower = Arc::new(Node { bucket: bucket.clone(), who: Who::Follower });
+            let opts = S3VfsOptions { pin_txid: Some(txid), disk_cache_bytes: 0, ..S3VfsOptions::new(&bucket.prefix) };
+            let then = S3SqliteDb::open_with_store(follower, opts).map(|db| (db.current_txid(), dump(db.conn())));
+            match then {
+                Ok((got, is)) => {
+                    assert_eq!(got, txid, "cleanup before request {n}");
+                    assert!(is == *rows, "txid {txid}, cleanup before request {n}: not its rows");
+                    exact += 1;
+                }
+                Err(_) => refused += 1,
+            }
+            if bucket.cleaner.lock().unwrap().is_some() {
+                break; // it was done before
+            }
+        }
+    }
+    let newest = open(&first, Who::Other, STRICT, |o| o.pin_txid = versions.keys().last().copied());
+    assert_eq!(dump(newest.conn()), versions.values().last().unwrap().1);
+    assert!(exact > 20 && refused > 20, "{retain_days} days: {exact} exact, {refused} refused");
+}
+
+/// A number above the newest one is an error for every command, and says what the newest one is.
+#[test]
+fn a_txid_that_does_not_exist_yet() {
+    use litebucket_vfs::*;
+    let bucket = bucket();
+    let db = open(&bucket, Who::Other, STRICT, |_| {});
+    db.conn().execute_batch(TABLE).unwrap();
+    insert(db.conn(), "w", 1, 3).unwrap();
+    let head = db.current_txid();
+    let (s, p) = (|| store(&bucket) as Arc<dyn BlockingObjectStore>, bucket.prefix.as_str());
+    for compacted in [false, true] {
+        if compacted {
+            db.compact_and_gc().unwrap();
+        }
+        assert_eq!(pull(&bucket, p, Some(head)).unwrap().0, head);
+        let copy = |how: &str| format!("{p}-{how}-{compacted}");
+        let results = [
+            pull(&bucket, p, Some(999)).map(drop),
+            restore_in_place_with_store(s(), p, 999, None).map(drop).map_err(|e| e.to_string()),
+            clone_sqlite_prefix_with_store(s(), p, &copy("c"), Some(999), None, false, None).map(drop).map_err(|e| e.to_string()),
+            branch_sqlite_prefix_with_store_ttl(s(), p, &copy("b"), Some(999), false, None, None, true, None).map(drop).map_err(|e| e.to_string()),
+            S3SqliteDb::open_with_store(s(), S3VfsOptions { pin_txid: Some(head + 1), ..S3VfsOptions::new(p) }).map(drop).map_err(|e| e.to_string()),
+        ];
+        for (n, result) in results.into_iter().enumerate() {
+            let e = result.expect_err("it does not exist");
+            assert!(e.contains(&format!("doesn't exist yet, the newest one is txid {head}")), "{n}: {e}");
+        }
+        assert!(s().list_prefix(&copy("")[..p.len() + 1]).unwrap().is_empty(), "a refused copy left something");
+        assert_eq!(open(&bucket, Who::Other, STRICT, |_| {}).current_txid(), head, "a refused restore changed the database");
+    }
 }
 
 /// No stray at all: a writer that inserts, deletes, shrinks the database, commits a lot at once,
@@ -676,4 +787,34 @@ fn every_point_in_time_of_a_busy_history() {
             });
         }
     });
+}
+
+/// Without a number, an overlay takes the newest version. With one, exactly that, or none is created.
+#[test]
+fn an_overlay_starts_at_the_newest_or_at_exactly_its_txid() {
+    use litebucket_vfs::{OverlayOptions, OverlaySession};
+    let bucket = bucket();
+    let db = open(&bucket, Who::Other, STRICT, |_| {});
+    db.conn().execute_batch(TABLE).unwrap();
+    let mut versions = Versions::new();
+    for i in 1..=3 {
+        insert(db.conn(), "w", i, 1).unwrap();
+        versions.insert(db.current_txid(), (now_ms(), dump(db.conn())));
+    }
+    let head = db.current_txid();
+    let dir = std::env::temp_dir().join(format!("litebucket-overlay-pin-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut files = 0;
+    let mut overlay = |txid: Option<u64>| {
+        files += 1;
+        let path = dir.join(format!("{files}.lbo"));
+        let opts = OverlayOptions { source: format!("litebucket://{}", bucket.prefix), txid, ..Default::default() };
+        let made = OverlaySession::create_with_store(&path, opts, store(&bucket), None);
+        assert_eq!(made.is_ok(), path.exists(), "{txid:?}");
+        made.map(|session| dump(session.conn())).map_err(|e| e.to_string())
+    };
+    assert!(overlay(None).unwrap() == versions[&head].1);
+    assert!(overlay(Some(head - 1)).unwrap() == versions[&(head - 1)].1);
+    assert!(overlay(Some(head + 1)).unwrap_err().contains("doesn't exist yet"));
+    let _ = std::fs::remove_dir_all(&dir);
 }
