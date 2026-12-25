@@ -50,6 +50,25 @@ where
     }
 }
 
+/// Run an operation that answers in JSON, exactly once.
+///
+/// An answer that doesn't fit is dropped, and calling again would run the operation again. So the buffer
+/// has room for any answer from the start. Memory that is never touched costs nothing.
+fn call_json_op(op: impl FnOnce(*mut c_char, usize) -> isize) -> Result<String> {
+    const MAX_ANSWER: usize = 64 * 1024 * 1024;
+    let mut buf = vec![0u8; MAX_ANSWER];
+    let n = op(buf.as_mut_ptr().cast::<c_char>(), MAX_ANSWER);
+    if n < 0 {
+        return Err(Error::from_reason(if n.unsigned_abs() > MAX_ANSWER {
+            "litebucket operation finished, but its answer is larger than 64 MB"
+        } else {
+            "litebucket call failed"
+        }));
+    }
+    String::from_utf8(buf[..n as usize].to_vec())
+        .map_err(|e| Error::from_reason(format!("invalid UTF-8 from litebucket: {e}")))
+}
+
 fn to_cstring(s: &str, label: &str) -> Result<CString> {
     CString::new(s).map_err(|_| Error::from_reason(format!("{label} contains interior NUL byte")))
 }
@@ -182,7 +201,7 @@ pub fn branch(
     let copy_i = c_int::from(copy.unwrap_or(false));
     let force_i = c_int::from(force.unwrap_or(false));
     let ttl_u64 = ttl_seconds.unwrap_or(0).max(0) as u64;
-    call_c_string_buf(|ptr, cap| unsafe {
+    call_json_op(|ptr, cap| unsafe {
         litebucket_ext::litebucket_branch_with_ttl(
             c_from.as_ptr(),
             c_to.as_ptr(),
@@ -204,7 +223,7 @@ pub fn gc_branches(parent_prefix: Option<String>, dry_run: Option<bool>) -> Resu
         _ => None,
     };
     let dry_i = c_int::from(dry_run.unwrap_or(false));
-    call_c_string_buf(|ptr, cap| unsafe {
+    call_json_op(|ptr, cap| unsafe {
         litebucket_ext::litebucket_gc_branches(
             c_parent
                 .as_ref()
@@ -231,7 +250,7 @@ pub fn diff_prefixes(
     let inc_tables = c_int::from(include_tables.unwrap_or(false));
     let inc_rows = c_int::from(include_rows.unwrap_or(false));
     let max_rows = max_rows_per_table.unwrap_or(200) as usize;
-    call_c_string_buf(|ptr, cap| unsafe {
+    call_json_op(|ptr, cap| unsafe {
         litebucket_ext::litebucket_diff_prefixes_rows(
             c_base.as_ptr(),
             c_branch.as_ptr(),
@@ -262,7 +281,7 @@ pub fn merge_branch(
         _ => None,
     };
     let dry_i = c_int::from(dry_run.unwrap_or(false));
-    call_c_string_buf(|ptr, cap| unsafe {
+    call_json_op(|ptr, cap| unsafe {
         litebucket_ext::litebucket_merge_branch(
             c_branch.as_ptr(),
             c_target.as_ptr(),
@@ -290,7 +309,7 @@ pub fn promote_branch(
     let c_target = to_cstring(&target_prefix, "target_prefix")?;
     let exp = expect_target_txid.unwrap_or(-1);
     let force_i = c_int::from(force.unwrap_or(false));
-    call_c_string_buf(|ptr, cap| unsafe {
+    call_json_op(|ptr, cap| unsafe {
         litebucket_ext::litebucket_promote_branch(
             c_branch.as_ptr(),
             c_target.as_ptr(),
@@ -310,7 +329,7 @@ pub fn set_branch_ttl(prefix: String, ttl_seconds: Option<f64>) -> Result<String
         .filter(|v| v.is_finite() && *v > 0.0)
         .map(|v| v as u64)
         .unwrap_or(0);
-    call_c_string_buf(|ptr, cap| unsafe {
+    call_json_op(|ptr, cap| unsafe {
         litebucket_ext::litebucket_set_branch_ttl(c_prefix.as_ptr(), ttl_u64, ptr, cap)
     })
 }
@@ -324,7 +343,7 @@ pub fn prometheus_metrics() -> Result<String> {
 /// Run live S3/R2 connectivity and CAS diagnostics (`doctor`). Returns JSON.
 #[napi]
 pub fn doctor() -> Result<String> {
-    call_c_string_buf(|ptr, cap| unsafe { litebucket_ext::litebucket_doctor(ptr, cap) })
+    call_json_op(|ptr, cap| unsafe { litebucket_ext::litebucket_doctor(ptr, cap) })
 }
 
 /// Return the last VFS error recorded in this process, if any.
@@ -473,7 +492,7 @@ pub fn pull_to_file(
 #[napi]
 pub fn local_op(req_json: String) -> Result<String> {
     let c_req = to_cstring(&req_json, "req_json")?;
-    call_c_string_buf(|ptr, cap| unsafe {
+    call_json_op(|ptr, cap| unsafe {
         litebucket_ext::litebucket_local_op(c_req.as_ptr(), ptr, cap)
     })
 }
@@ -483,7 +502,7 @@ pub fn local_op(req_json: String) -> Result<String> {
 #[napi]
 pub fn merge_branch_opts(req_json: String) -> Result<String> {
     let c_req = to_cstring(&req_json, "req_json")?;
-    call_c_string_buf(|ptr, cap| unsafe {
+    call_json_op(|ptr, cap| unsafe {
         litebucket_ext::litebucket_merge_branch_opts(c_req.as_ptr(), ptr, cap)
     })
 }

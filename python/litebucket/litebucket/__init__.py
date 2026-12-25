@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import mmap
 import os
 import platform
 import sqlite3
@@ -270,6 +271,24 @@ def _read_c_buf(call_fn: Any, initial_cap: int = 4096) -> str:
         cap = needed
 
 
+_MAX_ANSWER = 64 * 1024 * 1024
+
+
+def _run_json_op(call_fn: Any) -> str:
+    """Run a native operation that answers in JSON, exactly once.
+
+    An answer that doesn't fit is dropped, and calling again would run the operation again. So the
+    buffer has room for any answer from the start. Memory that is never touched costs nothing.
+    """
+    buf = (ctypes.c_char * _MAX_ANSWER).from_buffer(mmap.mmap(-1, _MAX_ANSWER))
+    n = int(call_fn(ctypes.byref(buf), _MAX_ANSWER))
+    if n < -_MAX_ANSWER:
+        raise RuntimeError("litebucket operation finished, but its answer is larger than 64 MB")
+    if n < 0:
+        raise RuntimeError(last_error() or "litebucket native call failed")
+    return ctypes.string_at(buf, n).decode("utf-8")
+
+
 def _sanitize_prefix(prefix: str) -> str:
     cleaned = str(prefix or "").strip().strip("/")
     if not cleaned:
@@ -432,7 +451,7 @@ def branch(
     ttl_seconds: int | None = None,
 ) -> dict[str, Any]:
     ttl_u64 = max(0, int(ttl_seconds)) if ttl_seconds is not None else 0
-    raw = _read_c_buf(
+    raw = _run_json_op(
         lambda ptr, cap: _lib().litebucket_branch_with_ttl(
             from_prefix.encode("utf-8"),
             to_prefix.encode("utf-8"),
@@ -455,7 +474,7 @@ def gc_branches(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Reap expired ephemeral CoW branches (`branch(..., ttl_seconds=...)`)."""
-    raw = _read_c_buf(
+    raw = _run_json_op(
         lambda ptr, cap: _lib().litebucket_gc_branches(
             _c_opt_str(parent_prefix),
             1 if dry_run else 0,
@@ -478,7 +497,7 @@ def diff_prefixes(
     max_rows_per_table: int = 200,
 ) -> dict[str, Any]:
     """Compare a base prefix and branch prefix directly in S3/R2 (chunk delta + optional table/row diff)."""
-    raw = _read_c_buf(
+    raw = _run_json_op(
         lambda ptr, cap: _lib().litebucket_diff_prefixes_rows(
             base_prefix.encode("utf-8"),
             branch_prefix.encode("utf-8"),
@@ -524,7 +543,7 @@ def merge_branch(
     if validate_sql:
         payload["validate_sql"] = list(validate_sql)
     encoded = json.dumps(payload).encode("utf-8")
-    raw = _read_c_buf(lambda ptr, cap: _lib().litebucket_merge_branch_opts(encoded, ptr, cap))
+    raw = _run_json_op(lambda ptr, cap: _lib().litebucket_merge_branch_opts(encoded, ptr, cap))
     data = json.loads(raw)
     if data.get("ok") is False:
         raise RuntimeError(data.get("error") or "LiteBucket merge_branch failed")
@@ -534,7 +553,7 @@ def merge_branch(
 def local_op(request: Mapping[str, Any]) -> Any:
     """Execute a storage-independent local branching operation (zero S3 credentials required)."""
     encoded = json.dumps(dict(request)).encode("utf-8")
-    raw = _read_c_buf(lambda ptr, cap: _lib().litebucket_local_op(encoded, ptr, cap))
+    raw = _run_json_op(lambda ptr, cap: _lib().litebucket_local_op(encoded, ptr, cap))
     data = json.loads(raw)
     if not data or data.get("ok") is False:
         raise RuntimeError((data or {}).get("error") or "LiteBucket local_op failed")
@@ -925,7 +944,7 @@ def promote_branch(
 ) -> dict[str, Any]:
     """Atomically CAS fast-forward promote a branch onto a target prefix."""
     exp = -1 if expect_target_txid is None else int(expect_target_txid)
-    raw = _read_c_buf(
+    raw = _run_json_op(
         lambda ptr, cap: _lib().litebucket_promote_branch(
             branch_prefix.encode("utf-8"),
             target_prefix.encode("utf-8"),
@@ -947,7 +966,7 @@ def set_branch_ttl(
 ) -> dict[str, Any]:
     """Update or clear (`ttl_seconds=None`) a branch's TTL via 1-PUT `If-Match` CAS."""
     ttl_u64 = 0 if not ttl_seconds or ttl_seconds <= 0 else int(ttl_seconds)
-    raw = _read_c_buf(
+    raw = _run_json_op(
         lambda ptr, cap: _lib().litebucket_set_branch_ttl(
             prefix.encode("utf-8"),
             ttl_u64,
@@ -966,7 +985,7 @@ def prometheus_metrics() -> str:
 
 
 def doctor() -> dict[str, Any]:
-    raw = _read_c_buf(lambda ptr, cap: _lib().litebucket_doctor(ptr, cap))
+    raw = _run_json_op(lambda ptr, cap: _lib().litebucket_doctor(ptr, cap))
     return json.loads(raw)
 
 
