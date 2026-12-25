@@ -4840,6 +4840,13 @@ mod tests {
         assert_eq!(rep.sync_once().unwrap().mode, "bootstrap");
         assert_eq!(rep.full_sync_count(), 1);
 
+        // The app stays connected until the last pass, as a running server does. Otherwise the last
+        // writer to close can fold unsent commits into the main file and remove the WAL, and the
+        // drain below then rightly uploads everything. That case has its own test:
+        // `cleanly_truncated_catches_subsequent_write_and_close_auto_checkpoint`.
+        let app = open_local_sqlite(&db_path).unwrap();
+        app.execute_batch("PRAGMA wal_autocheckpoint = 0; SELECT COUNT(*) FROM log;").unwrap();
+
         let stop = Arc::new(AtomicBool::new(false));
         let committed_total = Arc::new(AtomicUsize::new(0));
         let mut handles = Vec::new();
@@ -4882,6 +4889,17 @@ mod tests {
         // Final drain pass (RPO = 0).
         let _ = rep.sync_once().unwrap();
         let _ = rep.sync_once().unwrap();
+        drop(app);
+
+        // The rows first: if a count below is off, we know whether a row was lost.
+        let expected = committed_total.load(Ordering::Relaxed) as i64;
+        pull_sqlite_file_with_store_opts(Arc::clone(&store), "conc-ckpt", &restored, None, None)
+            .unwrap();
+        let vconn = open_local_sqlite(&restored).unwrap();
+        let actual: i64 = vconn
+            .query_row("SELECT COUNT(*) FROM log", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(actual, expected, "every committed row must survive S3 replication & checkpoints");
 
         assert!(
             rep.checkpoint_count() >= 2,
@@ -4893,17 +4911,7 @@ mod tests {
             1,
             "BEGIN IMMEDIATE + PASSIVE checkpointing must keep full_sync_count == 1 (bootstrap only) even under 4 concurrent writers!"
         );
-
-        let expected = committed_total.load(Ordering::Relaxed) as i64;
         assert!(expected >= 40, "expected >= 40 concurrent commits, got {expected}");
-
-        pull_sqlite_file_with_store_opts(Arc::clone(&store), "conc-ckpt", &restored, None, None)
-            .unwrap();
-        let vconn = open_local_sqlite(&restored).unwrap();
-        let actual: i64 = vconn
-            .query_row("SELECT COUNT(*) FROM log", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(actual, expected, "every committed row must survive S3 replication & checkpoints");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
