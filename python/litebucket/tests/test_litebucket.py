@@ -207,7 +207,7 @@ print(json.dumps({{"before": before, "after": after}}))
                 time.sleep(0.2)
             local.close()
 
-            # Seamless Gear 1 -> Gear 2 Cloud VFS read verifies all 22 rows!
+            # Seamless WAL replication -> Cloud VFS read verifies all 22 rows!
             cloud = litebucket.open_database(prefix, read_only=True, disk_cache_mb=0)
             self.assertEqual(cloud.execute("SELECT COUNT(*) FROM logs").fetchone()[0], 22)
             cloud.close()

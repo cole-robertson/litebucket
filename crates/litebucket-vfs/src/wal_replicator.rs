@@ -1,10 +1,10 @@
-//! Gear 1 — Hardened Incremental SQLite WAL-Frame Replicator (Litestream-Parity Sidecar).
+//! Hardened Incremental SQLite WAL-Frame Replicator (Litestream-Parity).
 //!
 //! Lets persistent-disk deployments (Kamal / single VPS) run 100% stock WAL SQLite on local
 //! NVMe with zero VFS in the app's hot path while streaming **incremental 4 KB page diffs**
 //! directly into LiteBucket's native `LTX1` S3/R2 bucket format (with `If-None-Match: *`
 //! monotonic TXID fencing, AES-256-GCM / per-tenant HKDF encryption, timestamp PITR, and
-//! instant interoperability with Gear 2 VFS pods, read replicas, `clone`, and `pitr`).
+//! instant interoperability with Cloud VFS pods, read replicas, `clone`, and `pitr`).
 //!
 //! ## Production Hardening
 //! - **Persistent SQLite WAL read-mark (`BEGIN DEFERRED; SELECT 1`)**: pins SQLite's WAL read
@@ -2751,7 +2751,7 @@ pub struct ReplicateDbTarget {
     pub tenant_key_id: Option<String>,
 }
 
-/// Unified multi-target Gear 1 replication configuration supporting explicit DBs (e.g.
+/// Unified multi-target WAL replication configuration supporting explicit DBs (e.g.
 /// `storage/production.sqlite3`) AND a dynamic `tenants_dir` (`storage/tenants/*.sqlite3` or
 /// `storage/tenants/<slug>/main.sqlite3`) in one shared parallel pool.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2863,7 +2863,7 @@ pub fn discover_tenant_dbs(tenants_dir: &Path) -> Vec<(String, PathBuf)> {
     found
 }
 
-/// Multi-target parallel Gear 1 WAL replicator pool managing explicit DB targets (such as a shared
+/// Multi-target parallel WAL replicator pool managing explicit DB targets (such as a shared
 /// `primary` database) AND dynamically discovered per-tenant SQLite databases in one process.
 pub struct WalReplicatorPool {
     store: Arc<dyn BlockingObjectStore>,
@@ -3203,7 +3203,7 @@ impl WalReplicatorPool {
         self.fenced_prefixes.is_empty() && (max_lag_secs == 0 || self.lag_seconds() <= max_lag_secs)
     }
 
-    /// Render Prometheus metrics (`text/plain; version=0.0.4`) for Gear 1 WAL replication.
+    /// Render Prometheus metrics (`text/plain; version=0.0.4`) for WAL replication.
     pub fn prometheus_metrics(&self) -> String {
         let mut out = String::with_capacity(2048);
         let total_full_syncs: u64 = self.replicators.values().map(|r| r.full_sync_count()).sum();
@@ -3219,7 +3219,7 @@ impl WalReplicatorPool {
             .sum();
         let lag = self.lag_seconds();
 
-        out.push_str("# HELP litebucket_wal_active_databases Number of active SQLite databases tracked by Gear 1 replicator\n");
+        out.push_str("# HELP litebucket_wal_active_databases Number of active SQLite databases tracked by WAL replicator\n");
         out.push_str("# TYPE litebucket_wal_active_databases gauge\n");
         out.push_str(&format!(
             "litebucket_wal_active_databases {}\n",
@@ -3492,7 +3492,7 @@ mod tests {
 
     /// Proves persistent read-mark + tail-seek + lossless controlled checkpointing + built-in
     /// compaction: streams across multiple WAL checkpoints with ZERO full-DB re-uploads after
-    /// bootstrap and 100% row integrity in Gear 2 VFS!
+    /// bootstrap and 100% row integrity in Cloud VFS!
     #[test]
     fn controlled_checkpoint_tail_seek_and_periodic_compaction_zero_full_reupload() {
         let dir = std::env::temp_dir().join(format!("lv-wal-ckpt-{}", uuid::Uuid::new_v4()));
@@ -3567,7 +3567,7 @@ mod tests {
             rep.compaction_count()
         );
 
-        // Verify 100% row preservation & SQLite integrity_check from a fresh Gear 2 VFS open!
+        // Verify 100% row preservation & SQLite integrity_check from a fresh Cloud VFS open!
         let vfs = S3SqliteDb::open_with_store(
             Arc::clone(&store) as Arc<dyn BlockingObjectStore>,
             S3VfsOptions::new("app/litestream-hardened"),
@@ -3725,7 +3725,7 @@ mod tests {
             "primary + alpha + gamma active; beta pruned"
         );
 
-        // Verify Gear 2 VFS reads `v2/primary` and `v2/tenants/gamma` directly!
+        // Verify Cloud VFS reads `v2/primary` and `v2/tenants/gamma` directly!
         let vfs_gamma = S3SqliteDb::open_with_store(
             Arc::clone(&store) as Arc<dyn BlockingObjectStore>,
             S3VfsOptions::new("v2/tenants/gamma"),
@@ -3801,7 +3801,7 @@ mod tests {
         assert_eq!(r2.mode, "incremental_wal");
         assert_eq!(r2.txid, 2);
 
-        // Verify Gear 2 VFS reads all 41 rows directly!
+        // Verify Cloud VFS reads all 41 rows directly!
         let vfs = S3SqliteDb::open_with_store(
             Arc::clone(&store) as Arc<dyn BlockingObjectStore>,
             S3VfsOptions::new("app/chunked"),

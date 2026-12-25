@@ -1,7 +1,7 @@
 {
   "name": "litebucket",
   "version": "0.6.0",
-  "description": "Durable SQLite directly on S3 & Cloudflare R2 for Node.js 24+ (dual-load node:sqlite Cloud VFS + Gear 1 WAL replicator)",
+  "description": "Durable SQLite directly on S3 & Cloudflare R2 for Node.js 24+ (dual-load node:sqlite Cloud VFS + in-process WAL replicator)",
   "license": "MIT",
   "type": "module",
   "main": "./index.mjs",

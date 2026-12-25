@@ -419,7 +419,7 @@ pub unsafe extern "C" fn litebucket_doctor(out_buf: *mut c_char, out_cap: usize)
     })
 }
 
-// ---------- Gear 1 (Local WAL -> S3/R2) Non-Blocking Replicator FFI ----------
+// ---------- Local WAL -> S3/R2 Non-Blocking Replicator FFI ----------
 
 #[derive(serde::Deserialize)]
 struct ReplicateFfiConfig {
@@ -497,7 +497,7 @@ fn replicate_handles()
     REPLICATE_HANDLES.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
 }
 
-/// C-ABI export starting a background Gear 1 incremental WAL replicator thread (local SQLite ->
+/// C-ABI export starting a background incremental WAL replicator thread (local SQLite ->
 /// S3/R2 LTX) without blocking the host VM (e.g. Ruby GVL / Falcon / Puma signal handling).
 ///
 /// Accepts JSON config (`dbs`, `tenants_dir`, `prefix_root`, `per_tenant_key`, `lock_file`,
@@ -911,7 +911,7 @@ unsafe fn litebucket_replicate_start_inner(
     id
 }
 
-/// C-ABI export returning live JSON status for a running Gear 1 replicator handle.
+/// C-ABI export returning live JSON status for a running WAL replicator handle.
 /// Returns byte length written (`>= 0`), `-(needed_bytes)` if `out_cap` is too small, or `-1`
 /// if `handle_id` is unknown.
 ///
@@ -939,7 +939,7 @@ pub unsafe extern "C" fn litebucket_replicate_status(
     })
 }
 
-/// C-ABI export stopping a Gear 1 replicator handle, running its final WAL drain, releasing any
+/// C-ABI export stopping a WAL replicator handle, running its final WAL drain, releasing any
 /// held `lock_file` (`flock`), joining its background thread, and writing final JSON status to
 /// `out_buf`. Returns byte length written (`>= 0`), `-(needed_bytes)` if `out_cap` is too small,
 /// or `-1` if `handle_id` is unknown.

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Live RustFS / S3 Litestream-parity proof for `litebucket replicate` (Gear 1):
+# Live RustFS / S3 Litestream-parity proof for `litebucket replicate`:
 #   1. `litebucket doctor` verifies S3 CAS + Range + bucket readiness
 #   2. `litebucket replicate -- <cmd>` supervises a live WAL writer, streams O(delta)
 #      incremental LTX frames, runs lossless controlled TRUNCATE checkpoints (0 full

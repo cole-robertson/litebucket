@@ -718,7 +718,7 @@ export function pullToFile(prefix, outputPath, { pinTxid = null, seedWal = true 
 }
 
 /**
- * Start an in-process Gear 1 WAL replicator (no sidecar process) for one or more local SQLite
+ * Start an in-process WAL replicator (no sidecar process) for one or more local SQLite
  * databases + optional dynamic `tenants_dir` discovery.
  *
  * @param {object} config

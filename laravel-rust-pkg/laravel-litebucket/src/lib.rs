@@ -2705,7 +2705,9 @@ impl LiteBucketBuilder {
     /// or `DB_CONNECTION=litebucket`; for VPS persistent-disk replication run `litebucket replicate`):
     /// - `retain_hours = 168` (7-day wall-clock PITR with 5m L1 / 1h L2 rollup)
     /// - `SyncMode::Batched`, `shared_pool = true`, `write_lease = true`
-    /// - Process-wide shared L1 RAM cache `64 MB` (`LITEBUCKET_RAM_CACHE_MB`) across all DBs/tenants
+    /// - Process-wide elastic `mmap`-backed L1 RAM cache (auto-sized to `25%` of container/host
+    ///   RAM, clamped `[64 MiB, 1024 MiB]`, with 0 physical RSS until read and automatic Linux
+    ///   cgroup memory-pressure reclamation via `MADV_DONTNEED`; override with `LITEBUCKET_RAM_CACHE_MB`)
     /// - Process-wide shared L2 `disk_cache_mb = 64` on persistent hosts, or **`0` (RAM-first)** on
     ///   ephemeral cloud pods (such as Laravel Cloud when `LARAVEL_CLOUD_DISK_CONFIG` is set without
     ///   `LITEBUCKET_DISK_CACHE_DIR`) so `/tmp` is never exhausted across multi-process pods
@@ -2721,7 +2723,7 @@ impl LiteBucketBuilder {
             .unwrap_or(true);
         let ram_cache_mb = std_env_non_empty("LITEBUCKET_RAM_CACHE_MB")
             .and_then(|s| s.parse().ok())
-            .unwrap_or(64);
+            .unwrap_or_else(litebucket_vfs::auto_ram_cache_mb);
         let default_disk_cache_mb = if ephemeral_cloud { 0 } else { 64 };
         let disk_cache_mb = std_env_non_empty("LITEBUCKET_DISK_CACHE_MB")
             .and_then(|s| s.parse().ok())
@@ -3261,7 +3263,14 @@ fn apply_litebucket_config(
     // routes LiteBucket `;prefix=` URIs to S3/R2 while passing plain local SQLite files directly
     // to the native OS VFS without ever hijacking them into S3!
     let resolved_defaults = builder.resolve_defaults_with_env(env);
-    litebucket_vfs::set_global_ram_cache_mb(resolved_defaults.ram_cache_mb);
+    let explicit_ram_cache = builder.overrides.ram_cache_mb
+        || env_non_empty(env, "LITEBUCKET_RAM_CACHE_MB").is_some()
+        || std_env_non_empty("LITEBUCKET_RAM_CACHE_MB").is_some();
+    if explicit_ram_cache {
+        litebucket_vfs::set_global_ram_cache_mb(resolved_defaults.ram_cache_mb);
+    } else {
+        litebucket_vfs::enable_global_ram_cache_auto();
+    }
     litebucket_vfs::register_router_default_vfs_with_defaults(resolved_defaults);
 
     let mut config_error: Option<String> = None;

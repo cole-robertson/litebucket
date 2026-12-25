@@ -6,7 +6,7 @@
 //!    permanently inside Node's embedded SQLite.
 //! 2. Loaded by Node.js via `createRequire(import.meta.url)(addonPath)` -> exposes N-API
 //!    functions sharing the exact same in-process static VFS registry, cache, write-forwarding
-//!    state, Prometheus metrics, CoW branching, and Gear 1 WAL replicator pool.
+//!    state, Prometheus metrics, CoW branching, and in-process WAL replicator pool.
 
 use std::ffi::{CString, c_char, c_int};
 use std::path::Path;
@@ -333,7 +333,7 @@ pub fn last_error() -> Option<String> {
     litebucket_vfs::last_vfs_error()
 }
 
-/// Start an in-process Gear 1 WAL replicator pool from JSON configuration.
+/// Start an in-process WAL replicator pool from JSON configuration.
 /// Returns a positive handle ID.
 #[napi]
 pub fn replicate_start(config_json: String) -> Result<i64> {
@@ -361,7 +361,7 @@ pub fn replicate_start(config_json: String) -> Result<i64> {
     Ok(handle)
 }
 
-/// Return live JSON status for a running Gear 1 WAL replicator handle, or `null` if unknown.
+/// Return live JSON status for a running WAL replicator handle, or `null` if unknown.
 #[napi]
 pub fn replicate_status(handle_id: i64) -> Result<Option<String>> {
     let mut probe = [0u8; 1];
@@ -381,7 +381,7 @@ pub fn replicate_status(handle_id: i64) -> Result<Option<String>> {
     .map(Some)
 }
 
-/// Stop a Gear 1 WAL replicator handle, execute a final zero-RPO WAL drain, and return final JSON.
+/// Stop a WAL replicator handle, execute a final zero-RPO WAL drain, and return final JSON.
 #[napi]
 pub fn replicate_stop(handle_id: i64) -> Result<Option<String>> {
     let mut buf = vec![0u8; 4096];
@@ -421,7 +421,7 @@ pub fn replicate_stop(handle_id: i64) -> Result<Option<String>> {
 
 /// Pull an S3/R2 LiteBucket database to a local `.sqlite3` file (optionally at `pin_txid`) and,
 /// when `seed_wal` is true (default), switch it to WAL mode and seed `<path>-litebucket-pos.json`
-/// so subsequent Gear 1 WAL replication ships only deltas. Returns JSON report.
+/// so subsequent incremental WAL replication ships only deltas. Returns JSON report.
 #[napi]
 pub fn pull_to_file(
     prefix: String,

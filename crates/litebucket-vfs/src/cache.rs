@@ -1,13 +1,29 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
 
-/// Default process-wide shared L1 RAM cache budget across all open LiteBucket databases:
-/// **64 MiB** (16,384 × 4 KB pages). Override via `LITEBUCKET_RAM_CACHE_MB` or
-/// [`set_global_ram_cache_mb`].
+use crate::cache_slab::{
+    PRESSURE_CRITICAL_PCT, PRESSURE_FLOOR_CRITICAL_BYTES, PRESSURE_FLOOR_HIGH_BYTES,
+    PRESSURE_SHED_PCT, PRESSURE_WARMUP_PAUSE_PCT, PageSlab, SLAB_PAGE_SIZE, auto_ram_cache_bytes,
+    read_system_memory_usage,
+};
+
+/// Default baseline shared L1 RAM cache constant (**64 MiB**).
+///
+/// When `LITEBUCKET_RAM_CACHE_MB` is unset, [`SharedRamCache::global`] automatically runs in
+/// **elastic cgroup-aware mode** (`25%` of container/host RAM, clamped `[64 MiB, 1024 MiB]`),
+/// backed by an anonymous `mmap` slab that faults 0 RSS until read and hands pages back to the
+/// kernel (`MADV_DONTNEED` / `MADV_FREE`) whenever memory pressure rises or a database closes.
+/// Override explicitly via `LITEBUCKET_RAM_CACHE_MB` or [`set_global_ram_cache_mb`].
 pub const DEFAULT_SHARED_RAM_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+const PRESSURE_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+const PRESSURE_CHECK_INSERT_STRIDE: u64 = 256;
+
+type PressureProbe = Arc<dyn Fn() -> Option<(usize, usize)> + Send + Sync>;
 
 /// Maximum saturating frequency counter per cached page in S3-FIFO (`0..=3`, 2 bits).
 const MAX_FREQ: u8 = 3;
@@ -403,12 +419,76 @@ impl LruPageCache {
 }
 
 #[derive(Debug)]
+enum SharedPageData {
+    Slab4k(u32),
+    Heap(Vec<u8>),
+}
+
+impl SharedPageData {
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Slab4k(_) => SLAB_PAGE_SIZE,
+            Self::Heap(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    fn as_slice<'a>(&'a self, slab: &'a PageSlab) -> &'a [u8] {
+        match self {
+            Self::Slab4k(handle) => slab.slice(*handle),
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct SharedPageEntry {
+    data: SharedPageData,
+    queue: QueueKind,
+    seq: u64,
+    freq: AtomicU8,
+}
+
+impl SharedPageEntry {
+    fn new(data: SharedPageData, queue: QueueKind, seq: u64) -> Self {
+        Self {
+            data,
+            queue,
+            seq,
+            freq: AtomicU8::new(0),
+        }
+    }
+
+    #[inline]
+    fn touch(&self) {
+        let cur = self.freq.load(Ordering::Relaxed);
+        if cur < MAX_FREQ {
+            self.freq.store(cur + 1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn freq(&self) -> u8 {
+        self.freq.load(Ordering::Relaxed)
+    }
+}
+
 struct SharedRamInner {
     max_bytes: usize,
+    effective_max_bytes: usize,
+    auto_pressure: bool,
+    pressure_warmup_paused: bool,
+    pressure_evictions: u64,
+    reclaimed_bytes: u64,
+    inserts_since_check: u64,
+    last_pressure_check: Option<Instant>,
+    pressure_probe: Option<PressureProbe>,
+    slab: PageSlab,
     current_bytes: usize,
     small_bytes: usize,
     main_bytes: usize,
-    pages: HashMap<(u64, u32), PageEntry>,
+    pages: HashMap<(u64, u32), SharedPageEntry>,
     by_db: HashMap<u64, HashSet<u32>>,
     small: VecDeque<((u64, u32), u64)>,
     main: VecDeque<((u64, u32), u64)>,
@@ -417,10 +497,33 @@ struct SharedRamInner {
     next_seq: u64,
 }
 
+impl std::fmt::Debug for SharedRamInner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedRamInner")
+            .field("max_bytes", &self.max_bytes)
+            .field("effective_max_bytes", &self.effective_max_bytes)
+            .field("auto_pressure", &self.auto_pressure)
+            .field("pressure_warmup_paused", &self.pressure_warmup_paused)
+            .field("current_bytes", &self.current_bytes)
+            .field("pages", &self.pages.len())
+            .field("reclaimed_bytes", &self.reclaimed_bytes)
+            .finish()
+    }
+}
+
 impl SharedRamInner {
-    fn new(max_bytes: usize) -> Self {
+    fn new(max_bytes: usize, auto_pressure: bool) -> Self {
         Self {
             max_bytes,
+            effective_max_bytes: max_bytes,
+            auto_pressure,
+            pressure_warmup_paused: false,
+            pressure_evictions: 0,
+            reclaimed_bytes: 0,
+            inserts_since_check: 0,
+            last_pressure_check: None,
+            pressure_probe: None,
+            slab: PageSlab::new(),
             current_bytes: 0,
             small_bytes: 0,
             main_bytes: 0,
@@ -434,21 +537,103 @@ impl SharedRamInner {
         }
     }
 
+    fn alloc_data(&mut self, data: Vec<u8>) -> SharedPageData {
+        if data.len() == SLAB_PAGE_SIZE
+            && let Some(handle) = self.slab.alloc_4k(&data)
+        {
+            return SharedPageData::Slab4k(handle);
+        }
+        SharedPageData::Heap(data)
+    }
+
+    fn free_data(&mut self, data: SharedPageData) {
+        if let SharedPageData::Slab4k(handle) = data {
+            self.slab.free_4k(handle);
+        }
+    }
+
+    fn reclaim_slab_unused(&mut self) {
+        let bytes = self.slab.reclaim_unused();
+        self.reclaimed_bytes = self.reclaimed_bytes.saturating_add(bytes as u64);
+    }
+
     #[inline]
     fn small_budget(&self) -> usize {
-        (self.max_bytes / 10).max(4096).min(self.max_bytes)
+        (self.effective_max_bytes / 10)
+            .max(4096)
+            .min(self.effective_max_bytes)
     }
 
     #[inline]
     fn ghost_cap(&self) -> usize {
-        if self.max_bytes == 0 {
+        if self.effective_max_bytes == 0 {
             0
         } else {
-            (self.max_bytes / 4096).clamp(64, 65_536)
+            (self.effective_max_bytes / 4096).clamp(64, 65_536)
         }
     }
 
-    fn remove_live(&mut self, key: (u64, u32)) -> Option<PageEntry> {
+    fn maybe_check_pressure(&mut self, force: bool) {
+        if !self.auto_pressure {
+            return;
+        }
+        if !force {
+            self.inserts_since_check = self.inserts_since_check.wrapping_add(1);
+            if self.inserts_since_check < PRESSURE_CHECK_INSERT_STRIDE
+                && self
+                    .last_pressure_check
+                    .is_some_and(|t| t.elapsed() < PRESSURE_CHECK_INTERVAL)
+            {
+                return;
+            }
+            if self
+                .last_pressure_check
+                .is_some_and(|t| t.elapsed() < PRESSURE_CHECK_INTERVAL)
+            {
+                return;
+            }
+        }
+        self.inserts_since_check = 0;
+        self.last_pressure_check = Some(Instant::now());
+
+        let sample = match &self.pressure_probe {
+            Some(probe) => probe(),
+            None => read_system_memory_usage(),
+        };
+        let Some((used, limit)) = sample else {
+            return;
+        };
+        if limit == 0 {
+            return;
+        }
+        let pct = ((used as u128).saturating_mul(100) / (limit as u128)) as u64;
+        if pct >= PRESSURE_CRITICAL_PCT {
+            self.pressure_warmup_paused = true;
+            let floor = self.max_bytes.min(PRESSURE_FLOOR_CRITICAL_BYTES);
+            self.effective_max_bytes = floor;
+            let evicted = self.evict_to_budget();
+            self.pressure_evictions = self.pressure_evictions.saturating_add(evicted);
+            self.prune_stale_queues_if_bloated();
+            self.reclaim_slab_unused();
+        } else if pct >= PRESSURE_SHED_PCT {
+            self.pressure_warmup_paused = true;
+            let halved = (self.current_bytes / 2)
+                .max(PRESSURE_FLOOR_HIGH_BYTES)
+                .min(self.max_bytes);
+            self.effective_max_bytes = self.effective_max_bytes.min(halved);
+            let evicted = self.evict_to_budget();
+            self.pressure_evictions = self.pressure_evictions.saturating_add(evicted);
+            self.prune_stale_queues_if_bloated();
+            self.reclaim_slab_unused();
+        } else if pct >= PRESSURE_WARMUP_PAUSE_PCT {
+            self.pressure_warmup_paused = true;
+        } else {
+            self.pressure_warmup_paused = false;
+            self.effective_max_bytes = self.max_bytes;
+        }
+    }
+
+    fn remove_live(&mut self, key: (u64, u32)) -> Option<SharedPageEntry> {
         let old = self.pages.remove(&key)?;
         let len = old.data.len();
         self.current_bytes = self.current_bytes.saturating_sub(len);
@@ -461,6 +646,9 @@ impl SharedRamInner {
             if set.is_empty() {
                 self.by_db.remove(&key.0);
             }
+        }
+        if let SharedPageData::Slab4k(handle) = old.data {
+            self.slab.free_4k(handle);
         }
         Some(old)
     }
@@ -489,7 +677,7 @@ impl SharedRamInner {
                 continue;
             }
             let freq = self.pages[&cand].freq();
-            if freq > 0 && self.max_bytes > s_budget {
+            if freq > 0 && self.effective_max_bytes > s_budget {
                 let len = self.pages[&cand].data.len();
                 self.next_seq = self.next_seq.wrapping_add(1);
                 let new_seq = self.next_seq;
@@ -541,7 +729,7 @@ impl SharedRamInner {
     fn evict_to_budget(&mut self) -> u64 {
         let mut evicted = 0u64;
         let s_budget = self.small_budget();
-        while self.current_bytes > self.max_bytes {
+        while self.current_bytes > self.effective_max_bytes {
             if self.small_bytes >= s_budget || self.main_bytes == 0 {
                 if !self.evict_one_from_small(s_budget, &mut evicted)
                     && !self.evict_one_from_main(&mut evicted)
@@ -554,7 +742,7 @@ impl SharedRamInner {
                 break;
             }
         }
-        if self.max_bytes == 0 {
+        if self.effective_max_bytes == 0 {
             self.small.clear();
             self.main.clear();
             self.ghost.clear();
@@ -600,35 +788,81 @@ pub struct SharedRamCache {
 static NEXT_DB_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 
 impl SharedRamCache {
+    /// Create a fixed-budget shared L1 cache backed by the `mmap` page slab (no automatic
+    /// cgroup pressure resizing).
     pub fn new(max_bytes: usize) -> Self {
         Self {
-            inner: Arc::new(RwLock::new(SharedRamInner::new(max_bytes))),
+            inner: Arc::new(RwLock::new(SharedRamInner::new(max_bytes, false))),
         }
     }
 
-    /// Process-wide singleton shared L1 RAM cache (default `64 MiB`, overridable via
-    /// `LITEBUCKET_RAM_CACHE_MB` or [`set_global_ram_cache_mb`]).
+    /// Create an elastic shared L1 cache backed by the `mmap` page slab with active cgroup /
+    /// system memory-pressure shedding (`MADV_DONTNEED` / `MADV_FREE`).
+    pub fn new_elastic(max_bytes: usize) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(SharedRamInner::new(max_bytes, true))),
+        }
+    }
+
+    /// Process-wide singleton shared L1 RAM cache.
+    ///
+    /// When `LITEBUCKET_RAM_CACHE_MB` is set, uses that fixed ceiling; otherwise runs in
+    /// **zero-knob elastic mode** (`25%` of container/host RAM, clamped `[64 MiB, 1024 MiB]`,
+    /// shedding pages back to the kernel under memory pressure).
     pub fn global() -> &'static Self {
         static GLOBAL: OnceLock<SharedRamCache> = OnceLock::new();
         GLOBAL.get_or_init(|| {
-            let bytes = std::env::var("LITEBUCKET_RAM_CACHE_MB")
+            if let Some(bytes) = std::env::var("LITEBUCKET_RAM_CACHE_MB")
                 .ok()
                 .and_then(|s| s.trim().parse::<usize>().ok())
                 .map(|mb| mb.saturating_mul(1024 * 1024))
-                .unwrap_or(DEFAULT_SHARED_RAM_CACHE_BYTES);
-            Self::new(bytes)
+            {
+                Self::new(bytes)
+            } else {
+                Self::new_elastic(auto_ram_cache_bytes())
+            }
         })
     }
 
+    /// Pin an explicit maximum byte budget (disables automatic cgroup ceiling adjustment while
+    /// keeping `mmap` reclamation on shrink and close).
     pub fn set_max_bytes(&self, max_bytes: usize) {
         let mut g = self.inner.write();
+        g.auto_pressure = false;
+        g.pressure_warmup_paused = false;
         g.max_bytes = max_bytes;
+        g.effective_max_bytes = max_bytes;
         g.evict_to_budget();
         g.prune_stale_queues_if_bloated();
+        g.reclaim_slab_unused();
     }
 
+    /// Switch this shared cache into zero-knob elastic cgroup-aware auto mode.
+    pub fn enable_auto_budget(&self) {
+        let mut g = self.inner.write();
+        let auto = auto_ram_cache_bytes();
+        g.auto_pressure = true;
+        g.max_bytes = auto;
+        g.effective_max_bytes = auto;
+        g.pressure_warmup_paused = false;
+        g.evict_to_budget();
+        g.prune_stale_queues_if_bloated();
+        g.reclaim_slab_unused();
+    }
+
+    /// Immediately sample container/system memory pressure and shed cold pages if needed.
+    pub fn check_memory_pressure(&self) {
+        self.inner.write().maybe_check_pressure(true);
+    }
+
+    /// Configured ceiling in bytes.
     pub fn max_bytes(&self) -> usize {
         self.inner.read().max_bytes
+    }
+
+    /// Current effective ceiling in bytes (may be tightened temporarily under memory pressure).
+    pub fn effective_max_bytes(&self) -> usize {
+        self.inner.read().effective_max_bytes
     }
 
     pub fn current_bytes(&self) -> usize {
@@ -637,6 +871,18 @@ impl SharedRamCache {
 
     pub fn total_pages(&self) -> usize {
         self.inner.read().pages.len()
+    }
+
+    pub fn reclaimed_bytes(&self) -> u64 {
+        self.inner.read().reclaimed_bytes
+    }
+
+    pub fn pressure_evictions(&self) -> u64 {
+        self.inner.read().pressure_evictions
+    }
+
+    pub fn is_warmup_paused(&self) -> bool {
+        self.inner.read().pressure_warmup_paused
     }
 
     /// Lock-free (shared `RwLock::read`) fast-path copy of a contiguous byte range `[req_start, req_start + avail)`
@@ -663,11 +909,12 @@ impl SharedRamCache {
             let Some(entry) = g.pages.get(&(db_id, pgno)) else {
                 return false;
             };
-            if entry.data.len() < in_page + take {
+            let slice = entry.data.as_slice(&g.slab);
+            if slice.len() < in_page + take {
                 return false;
             }
             entry.touch();
-            out[copied..copied + take].copy_from_slice(&entry.data[in_page..in_page + take]);
+            out[copied..copied + take].copy_from_slice(&slice[in_page..in_page + take]);
             copied += take;
         }
         true
@@ -691,6 +938,12 @@ pub fn set_global_ram_cache_mb(mb: usize) {
     SharedRamCache::global().set_max_bytes(mb.saturating_mul(1024 * 1024));
 }
 
+/// Enable zero-knob elastic cgroup-aware auto sizing + memory-pressure reclamation on the
+/// process-wide shared L1 RAM cache.
+pub fn enable_global_ram_cache_auto() {
+    SharedRamCache::global().enable_auto_budget();
+}
+
 /// Per-DB view into a [`SharedRamCache`], isolating keys by `db_id` while sharing the global
 /// byte ceiling across every open database in the process.
 #[derive(Debug)]
@@ -710,7 +963,7 @@ impl Drop for SharedRamCacheHandle {
 
 impl SharedRamCacheHandle {
     pub fn capacity(&self) -> usize {
-        self.pool.max_bytes() / 4096
+        self.pool.effective_max_bytes() / 4096
     }
 
     pub fn len(&self) -> usize {
@@ -742,7 +995,9 @@ impl SharedRamCacheHandle {
 
     pub fn peek_with<R>(&self, pgno: u32, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
         let g = self.pool.inner.read();
-        g.pages.get(&(self.db_id, pgno)).map(|e| f(e.data.as_slice()))
+        g.pages
+            .get(&(self.db_id, pgno))
+            .map(|e| f(e.data.as_slice(&g.slab)))
     }
 
     /// Concurrent shared-lock zero-allocation read from L1 RAM.
@@ -752,7 +1007,7 @@ impl SharedRamCacheHandle {
         let key = (self.db_id, pgno);
         if let Some(entry) = g.pages.get(&key) {
             entry.touch();
-            dst.copy_from_slice(&entry.data[start..end]);
+            dst.copy_from_slice(&entry.data.as_slice(&g.slab)[start..end]);
             self.hits += 1;
             return true;
         }
@@ -766,7 +1021,7 @@ impl SharedRamCacheHandle {
         if let Some(entry) = g.pages.get(&key) {
             entry.touch();
             self.hits += 1;
-            return Some(entry.data.clone());
+            return Some(entry.data.as_slice(&g.slab).to_vec());
         }
         self.misses += 1;
         None
@@ -784,35 +1039,54 @@ impl SharedRamCacheHandle {
 
     fn insert_with_tier(&mut self, pgno: u32, data: Vec<u8>, prefer_main: bool) {
         let g = &mut *self.pool.inner.write();
+        g.maybe_check_pressure(false);
         let len = data.len();
-        if g.max_bytes == 0 || len > g.max_bytes {
+        if g.effective_max_bytes == 0 || len > g.effective_max_bytes {
             return;
         }
         let key = (self.db_id, pgno);
-        if let Some(entry) = g.pages.get_mut(&key) {
-            let old_len = entry.data.len();
-            let old_queue = entry.queue;
-            entry.data = data;
-            if prefer_main && old_queue == QueueKind::Small {
-                g.next_seq = g.next_seq.wrapping_add(1);
-                let seq = g.next_seq;
-                entry.queue = QueueKind::Main;
-                entry.seq = seq;
-                g.small_bytes = g.small_bytes.saturating_sub(old_len);
-                g.main_bytes = g.main_bytes.saturating_add(len);
-                g.current_bytes = g.current_bytes.saturating_sub(old_len).saturating_add(len);
-                g.main.push_back((key, seq));
+        if g.pages.contains_key(&key) {
+            let existing_slab = match g.pages.get(&key).map(|e| &e.data) {
+                Some(SharedPageData::Slab4k(handle)) if len == SLAB_PAGE_SIZE => Some(*handle),
+                _ => None,
+            };
+            let new_storage = if let Some(handle) = existing_slab {
+                g.slab.overwrite_4k(handle, &data);
+                None
             } else {
-                entry.touch();
-                match old_queue {
-                    QueueKind::Small => {
-                        g.small_bytes = g.small_bytes.saturating_sub(old_len).saturating_add(len);
+                Some(g.alloc_data(data))
+            };
+            let old_data = {
+                let entry = g.pages.get_mut(&key).unwrap();
+                let old_len = entry.data.len();
+                let old_queue = entry.queue;
+                let displaced = new_storage.map(|s| std::mem::replace(&mut entry.data, s));
+                if prefer_main && old_queue == QueueKind::Small {
+                    g.next_seq = g.next_seq.wrapping_add(1);
+                    let seq = g.next_seq;
+                    entry.queue = QueueKind::Main;
+                    entry.seq = seq;
+                    g.small_bytes = g.small_bytes.saturating_sub(old_len);
+                    g.main_bytes = g.main_bytes.saturating_add(len);
+                    g.current_bytes = g.current_bytes.saturating_sub(old_len).saturating_add(len);
+                    g.main.push_back((key, seq));
+                } else {
+                    entry.touch();
+                    match old_queue {
+                        QueueKind::Small => {
+                            g.small_bytes =
+                                g.small_bytes.saturating_sub(old_len).saturating_add(len);
+                        }
+                        QueueKind::Main => {
+                            g.main_bytes = g.main_bytes.saturating_sub(old_len).saturating_add(len);
+                        }
                     }
-                    QueueKind::Main => {
-                        g.main_bytes = g.main_bytes.saturating_sub(old_len).saturating_add(len);
-                    }
+                    g.current_bytes = g.current_bytes.saturating_sub(old_len).saturating_add(len);
                 }
-                g.current_bytes = g.current_bytes.saturating_sub(old_len).saturating_add(len);
+                displaced
+            };
+            if let Some(old) = old_data {
+                g.free_data(old);
             }
             let evicted = g.evict_to_budget();
             self.evictions += evicted;
@@ -827,7 +1101,8 @@ impl SharedRamCacheHandle {
         };
         g.next_seq = g.next_seq.wrapping_add(1);
         let seq = g.next_seq;
-        g.pages.insert(key, PageEntry::new(data, queue, seq));
+        let stored = g.alloc_data(data);
+        g.pages.insert(key, SharedPageEntry::new(stored, queue, seq));
         g.current_bytes = g.current_bytes.saturating_add(len);
         g.by_db.entry(self.db_id).or_default().insert(pgno);
         match queue {
@@ -846,7 +1121,10 @@ impl SharedRamCacheHandle {
 
     pub fn available_bytes(&self) -> usize {
         let g = self.pool.inner.read();
-        g.max_bytes.saturating_sub(g.current_bytes)
+        if g.pressure_warmup_paused {
+            return 0;
+        }
+        g.effective_max_bytes.saturating_sub(g.current_bytes)
     }
 
     /// Insert `pgno` ONLY if free headroom remains in the shared pool (never evicts live pages
@@ -862,11 +1140,13 @@ impl SharedRamCacheHandle {
 
     fn insert_if_room_with_tier(&mut self, pgno: u32, data: Vec<u8>, prefer_main: bool) -> bool {
         let mut g = self.pool.inner.write();
+        g.maybe_check_pressure(false);
         let len = data.len();
         let key = (self.db_id, pgno);
-        if g.max_bytes == 0
+        if g.pressure_warmup_paused
+            || g.effective_max_bytes == 0
             || g.pages.contains_key(&key)
-            || g.current_bytes.saturating_add(len) > g.max_bytes
+            || g.current_bytes.saturating_add(len) > g.effective_max_bytes
         {
             return false;
         }
@@ -877,7 +1157,8 @@ impl SharedRamCacheHandle {
         };
         g.next_seq = g.next_seq.wrapping_add(1);
         let seq = g.next_seq;
-        g.pages.insert(key, PageEntry::new(data, queue, seq));
+        let stored = g.alloc_data(data);
+        g.pages.insert(key, SharedPageEntry::new(stored, queue, seq));
         g.current_bytes = g.current_bytes.saturating_add(len);
         g.by_db.entry(self.db_id).or_default().insert(pgno);
         match queue {
@@ -927,9 +1208,11 @@ impl SharedRamCacheHandle {
                         QueueKind::Small => g.small_bytes = g.small_bytes.saturating_sub(len),
                         QueueKind::Main => g.main_bytes = g.main_bytes.saturating_sub(len),
                     }
+                    g.free_data(old.data);
                 }
             }
             g.prune_stale_queues_if_bloated();
+            g.reclaim_slab_unused();
         }
     }
 
@@ -1307,5 +1590,128 @@ mod tests {
             assert_eq!(h.hits, 32_000);
             assert_eq!(h.misses, 0);
         }
+    }
+
+    #[test]
+    fn mmap_slab_handles_multi_segment_overwrites_non4k_and_reclaim() {
+        // Exceed 1 segment (4096 pages = 16 MiB) to prove multi-segment allocation + munmap shrink.
+        let pool = SharedRamCache::new(24 * 1024 * 1024);
+        let mut db = pool.handle();
+        for pg in 1..=5_000u32 {
+            let mut page = vec![(pg & 0xFF) as u8; 4096];
+            page[0..4].copy_from_slice(&pg.to_le_bytes());
+            db.insert_main(pg, page);
+        }
+        // Overwrite in-place and store an 8 KiB non-slab page alongside 4 KiB slab pages.
+        db.insert_main(42, vec![0xAA; 4096]);
+        db.insert_main(99_999, vec![0xBB; 8192]);
+
+        let mut buf = [0u8; 4096];
+        assert!(db.get_into(42, 0, 4096, &mut buf));
+        assert!(buf.iter().all(|&b| b == 0xAA));
+        assert!(db.get_into(5_000, 0, 4096, &mut buf));
+        assert_eq!(u32::from_le_bytes(buf[0..4].try_into().unwrap()), 5_000);
+        assert_eq!(db.get_vec(99_999).unwrap().len(), 8192);
+
+        #[cfg(unix)]
+        assert!(pool.inner.read().slab.segment_count() >= 2);
+
+        drop(db);
+        assert_eq!(pool.current_bytes(), 0);
+        #[cfg(unix)]
+        {
+            assert!(
+                pool.reclaimed_bytes() >= 5_000 * 4096,
+                "dropping DB handle must reclaim mmap slab pages back to OS, got {}",
+                pool.reclaimed_bytes()
+            );
+            assert_eq!(pool.inner.read().slab.segment_count(), 1);
+        }
+    }
+
+    #[test]
+    fn elastic_cache_sheds_under_cgroup_pressure_and_restores_when_cool() {
+        use std::sync::atomic::AtomicUsize;
+
+        let pct_used = Arc::new(AtomicUsize::new(40));
+        let probe_pct = pct_used.clone();
+
+        let pool = SharedRamCache::new_elastic(64 * 1024 * 1024);
+        pool.inner.write().pressure_probe = Some(Arc::new(move || {
+            let p = probe_pct.load(Ordering::Relaxed);
+            Some((p * 10 * 1024 * 1024, 1000 * 1024 * 1024)) // p% of 1000 MiB
+        }));
+
+        let mut db = pool.handle();
+        // Fill 24 MiB (6,144 pages) while container memory is cool (40%).
+        for pg in 1..=6_144u32 {
+            db.insert_main(pg, vec![(pg & 0xFF) as u8; 4096]);
+        }
+        pool.check_memory_pressure();
+        assert!(!pool.is_warmup_paused());
+        assert_eq!(pool.effective_max_bytes(), 64 * 1024 * 1024);
+        assert_eq!(pool.current_bytes(), 24 * 1024 * 1024);
+
+        // 65% usage: pause background warmup (`available_bytes() == 0`) without evicting live data.
+        pct_used.store(65, Ordering::Relaxed);
+        pool.check_memory_pressure();
+        assert!(pool.is_warmup_paused());
+        assert_eq!(db.available_bytes(), 0);
+        assert!(!db.insert_if_room(90_000, vec![1; 4096]));
+        assert_eq!(pool.current_bytes(), 24 * 1024 * 1024);
+
+        // 76% usage: shed half of live pages (down to 12 MiB) & advise OS immediately.
+        pct_used.store(76, Ordering::Relaxed);
+        pool.check_memory_pressure();
+        assert!(pool.current_bytes() <= 12 * 1024 * 1024);
+        assert!(pool.pressure_evictions() >= 3_000);
+        #[cfg(unix)]
+        assert!(pool.reclaimed_bytes() >= 12 * 1024 * 1024);
+
+        // 88% critical usage: shed aggressively down to 4 MiB root-protection floor.
+        pct_used.store(88, Ordering::Relaxed);
+        pool.check_memory_pressure();
+        assert!(pool.current_bytes() <= PRESSURE_FLOOR_CRITICAL_BYTES);
+        assert_eq!(pool.effective_max_bytes(), PRESSURE_FLOOR_CRITICAL_BYTES);
+
+        // Pressure cools back to 45%: elastic ceiling & warmup headroom restore automatically.
+        pct_used.store(45, Ordering::Relaxed);
+        pool.check_memory_pressure();
+        assert!(!pool.is_warmup_paused());
+        assert_eq!(pool.effective_max_bytes(), 64 * 1024 * 1024);
+        assert!(db.available_bytes() >= 56 * 1024 * 1024);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mmap_madvise_actually_drops_linux_resident_rss() {
+        fn resident_bytes() -> usize {
+            let statm = std::fs::read_to_string("/proc/self/statm").unwrap();
+            let rss_pages: usize = statm.split_whitespace().nth(1).unwrap().parse().unwrap();
+            rss_pages * 4096
+        }
+
+        let pool = SharedRamCache::new(64 * 1024 * 1024);
+        let before = resident_bytes();
+        let mut db = pool.handle();
+        // Touch 32 MiB (8,192 distinct 4 KiB pages) in the mmap slab.
+        for pg in 1..=8_192u32 {
+            let mut p = vec![0x5A; 4096];
+            p[0..4].copy_from_slice(&pg.to_le_bytes());
+            db.insert_main(pg, p);
+        }
+        let peak = resident_bytes();
+        assert!(
+            peak >= before.saturating_add(20 * 1024 * 1024),
+            "expected resident RSS to rise by >=20 MiB after faulting 32 MiB slab (before={before}, peak={peak})"
+        );
+
+        // Dropping handle clears all pages and runs MADV_DONTNEED synchronously.
+        drop(db);
+        let after = resident_bytes();
+        assert!(
+            peak.saturating_sub(after) >= 20 * 1024 * 1024,
+            "expected MADV_DONTNEED to drop RSS by >=20 MiB immediately (peak={peak}, after={after})"
+        );
     }
 }

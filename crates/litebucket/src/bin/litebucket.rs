@@ -3257,7 +3257,7 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
              \x20 --compact-every <N>         Periodic S3 LTX compaction cadence in txids (default: 64; 0 disables)\n\
              \x20 --retain <N>                Minimum recent LTX txids retained for PITR during GC (default: 32 / LITEBUCKET_RETAIN_TXIDS)\n\
              \x20 --retain-hours <H>          Time-based PITR retention window in hours (default: 168 / LITEBUCKET_RETAIN_HOURS)\n\
-             \x20 --metrics-addr <host:port>  Expose Gear 1 Prometheus /metrics, /healthz, and /ready HTTP endpoints\n\
+             \x20 --metrics-addr <host:port>  Expose Prometheus /metrics, /healthz, and /ready HTTP endpoints\n\
              \x20 --max-lag-secs <N>          Unhealthy threshold for /ready lag check in seconds (default: 60)\n\
              \x20 --once                      Run one replication pass (and auto-restore if absent) then exit\n\
              \x20 --exec \"<shell cmd>\"        Supervise app process, forward SIGTERM/SIGINT, and drain final WAL before exit\n\

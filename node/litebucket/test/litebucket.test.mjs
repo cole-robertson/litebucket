@@ -273,7 +273,7 @@ test('Distributed multi-process Node.js load: Process A commits, Process B cold-
   check.close();
 });
 
-test('In-process Gear 1 WAL replicator from Node: zero-sidecar replication, restart resume, and post-restore pullToFile', async () => {
+test('In-process WAL replicator from Node: zero-sidecar replication, restart resume, and post-restore pullToFile', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lb-node-wal-'));
   const dbPath = path.join(dir, 'local.sqlite3');
   const drPath = path.join(dir, 'dr.sqlite3');
@@ -329,7 +329,7 @@ test('In-process Gear 1 WAL replicator from Node: zero-sidecar replication, rest
     rep3.stop();
     drDb.close();
 
-    // Verify S3 Cloud VFS sees all 33 rows (seamless Gear 1 -> Gear 2 interop!)
+    // Verify S3 Cloud VFS sees all 33 rows (seamless WAL replication -> Cloud VFS interop!)
     const cloudCheck = openDatabase(prefix, { readOnly: true, diskCacheMb: 0 });
     assert.equal(cloudCheck.prepare('SELECT COUNT(*) AS c FROM events').get().c, 33);
     cloudCheck.close();

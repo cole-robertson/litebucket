@@ -144,7 +144,7 @@ agent.merge(brB, { onConflict: 'fail', shredAfter: true });     // 3-way SQL mer
 
 We believe systems software earns trust by being upfront about physics, not hiding behind cherry-picked benchmarks.
 
-| Workload | Gear 1 (Local NVMe + WAL) | Gear 2 Cloud VFS (`sync=batched`) | Gear 2 Cloud VFS (`sync=strict`) |
+| Workload | Local NVMe + WAL Replication | Cloud VFS (`sync=batched`) | Cloud VFS (`sync=strict`) |
 |---|---|---|---|
 | **Warm reads** | ~10–50 µs (native SQLite) | **0.06–0.28 ms p95** (lock-free shared L1 RAM) | **0.06–0.28 ms p95** (lock-free shared L1 RAM) |
 | **Cold boot (10 MB – 10 GB)** | Instant (local disk) | **O(hot set)** via 1-RTT boot pack + 4 KB Range GETs | **O(hot set)** via 1-RTT boot pack + 4 KB Range GETs |
@@ -173,7 +173,7 @@ A storage engine on object storage lives or dies on failure modes that never hap
 - A process gets frozen by an OS `SIGSTOP` or GC pause, its write lease expires, a rival takes over, and the zombie wakes up holding stale pages in SQLite's `PCache` — even with the exact same 4-byte SQLite File Change Counter! LiteBucket injects a synthetic monotonic `pager_reset_gen` token on SQLite's 16-byte `dbFileVers` probe *and* enforces a commit-time monotonicity barrier before uploading a single byte.
 - A background refresh completes while a pooled connection already holds `SQLITE_LOCK_RESERVED` and is upgrading to `EXCLUSIVE` — our own stress suite caught this exact `RESERVED -> EXCLUSIVE` self-deadlock under 180 ms simulated R2 latency and eliminated it permanently.
 
-Inspired by FoundationDB and TigerBeetle, LiteBucket ships **`litebucket-sim`**: a **9-world Deterministic Simulation Testing (DST)** harness covering VFS fencing, lease handoff, multi-tenant isolation, batched crash recovery, chunked large-DB compaction, pooled chaos, virtual CoW branching, and Gear 1 WAL replication — paired with **19 active fault-injection mutants** (deliberately sabotaging CAS fencing, cache invalidation, branch pin protection, checksums, etc.) that CI must kill on every pull request.
+Inspired by FoundationDB and TigerBeetle, LiteBucket ships **`litebucket-sim`**: a **9-world Deterministic Simulation Testing (DST)** harness covering VFS fencing, lease handoff, multi-tenant isolation, batched crash recovery, chunked large-DB compaction, pooled chaos, virtual CoW branching, and continuous WAL replication — paired with **19 active fault-injection mutants** (deliberately sabotaging CAS fencing, cache invalidation, branch pin protection, checksums, etc.) that CI must kill on every pull request.
 
 Every PR runs **450+ deterministic simulation seeds + 19/19 mutant kills**, OS-level `SIGKILL`/`SIGSTOP` multiprocess chaos tests, and end-to-end tests across **Rust, Ruby/Rails, Node.js 24, and Python 3**.
 

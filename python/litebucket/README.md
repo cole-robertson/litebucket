@@ -47,7 +47,7 @@ app = FastAPI()
 app.add_middleware(WriteForwardingMiddleware, prefix="myapp/primary")
 ```
 
-## Persistent Disk Mode (In-Process Gear 1 WAL Replicator)
+## Persistent Disk Mode (In-Process WAL Replicator)
 
 ```python
 import sqlite3

@@ -54,7 +54,7 @@ fn write_in_checkpoint_window(path: &std::path::Path) {
     }
 }
 
-/// World 9: Deterministic Simulation of Gear 1 `WalReplicator` under S3 503 / Ambiguous-PUT chaos,
+/// World 9: Deterministic Simulation of `WalReplicator` under S3 503 / Ambiguous-PUT chaos,
 /// persisted WAL position rolling deploys, post-restore incremental seeding, offline external
 /// checkpoints, and concurrent-writer `BEGIN IMMEDIATE` + `PASSIVE` lossless checkpoints.
 pub fn run_wal_replicator_world(

@@ -271,7 +271,7 @@ ${code(SNIP_USING, 'rust', 'src/main.rs')}
 ${table(['Builder method', 'Default', 'What it controls'], [
   ['<code>sync_mode(SyncMode)</code>', '<code>Batched</code>', '<a href="#writes">Batched or Strict</a> commits. Env: <code>LITEBUCKET_SYNC_MODE</code>.'],
   ['<code>write_lease(bool)</code>', '<code>true</code>', 'Fenced single-writer lease in <code>write_lock.json</code>. Env: <code>LITEBUCKET_WRITE_LEASE</code>.'],
-  ['<code>ram_cache_mb(usize)</code>', '<code>64</code>', 'Process-wide shared L1 RAM page cache budget across all open DBs/tenants; <code>0</code> disables. Env: <code>LITEBUCKET_RAM_CACHE_MB</code>.'],
+  ['<code>ram_cache_mb(usize)</code>', '<code>auto</code> (25% RAM, 64–1024 MB)', 'Elastic <code>mmap</code>-backed shared L1 RAM ceiling across all open DBs/tenants (0 RSS until read, sheds via <code>MADV_DONTNEED</code> under cgroup pressure); override explicitly or set <code>0</code> to disable. Env: <code>LITEBUCKET_RAM_CACHE_MB</code>.'],
   ['<code>disk_cache_mb(usize)</code>', '<code>0</code> cloud / <code>64</code> VPS', 'Process-wide shared L2 NVMe page cache budget across all open DBs, auto-clamped by <code>statvfs</code> headroom; <code>0</code> disables. Env: <code>LITEBUCKET_DISK_CACHE_MB</code>.'],
   ['<code>disk_cache_persistent(bool)</code>', '<code>false</code>', 'Keep the L2 NVMe cache across restarts on persistent volumes. Env: <code>LITEBUCKET_DISK_CACHE_PERSISTENT</code>.'],
   ['<code>warmup(WarmupMode)</code>', '<code>Auto</code>', '<code>Auto</code> (uses only <em>free</em> L1 headroom — full DB when it fits, else manifest <code>hot_page_ranges</code>, never evicting live pages from other DBs/tenants), <code>Full</code>, <code>Hotlist</code>, or <code>Off</code>. Env: <code>LITEBUCKET_WARMUP</code>.'],
@@ -448,17 +448,16 @@ ${DIAGRAM}
 ${h3('reads', 'Reads: RAM-first L1, 1-RTT boot packs &amp; manifest hotlist warmup')}
 <p>Opening a database doesn't block on downloading it. LiteBucket multiplexes Wave 1 over a shared <strong>HTTP/2</strong> connection (with cold-open &amp; cold-page-fault singleflight deduplication so concurrent requests never thundering-herd S3/R2), fetches only the 4 KB pages SQLite actually touches, and uses a 4-stream bidirectional (forward &amp; <code>ORDER BY ... DESC</code>) coalesced readahead engine with pipelined HTTP/2 lookahead for large scans and <code>JOIN</code>s (<strong>205.6 ms</strong> for a 4 MB cold full scan at 40 ms WAN RTT). Small compacted databases (&le; 256 KB logical) carry an LZ4-compressed (and AES-256-GCM encrypted when enabled) inline chunk inside <code>manifest.json</code> so cold opens warm L1 in <strong>1 single RTT (42.0 ms at 40 ms WAN)</strong> with zero Range GETs; multi-chunk databases hydrate their compacted <strong>B-tree spine &amp; hot-set <code>.lbp</code> <code>boot_pack</code></strong> in 1 Wave 2 GET (<strong>81.2 ms</strong> for a 10 MB DB + first indexed query, 0 Range GETs), and multi-GB databases stay queryable after two round trips.</p>
 <ul>
-  <li><strong>L1 (scan-resistant S3-FIFO shared RAM, default 64 MB):</strong> a process-wide <code>RwLock</code> + 2-bit atomic-counter S3-FIFO cache (<code>LITEBUCKET_RAM_CACHE_MB</code>) shared across all open databases and tenants with parallel zero-allocation warm reads (<strong>1.12M–1.25M QPS</strong> across 16 threads, ~1 &mu;s p50). Sequential table scans churn only the 10% probationary queue, preserving 90% of hot B-tree roots, indexes, and other tenants' working sets.</li>
+  <li><strong>L1 (zero-knob elastic <code>mmap</code> S3-FIFO shared RAM, auto 25% container RAM up to 1 GiB):</strong> a process-wide <code>RwLock</code> + 2-bit atomic-counter S3-FIFO cache backed by chunked 16 MiB anonymous <code>mmap</code> segments (<strong>0 physical RSS until read</strong>, <strong>1.12M–1.25M QPS</strong> across 16 threads, ~1 &mu;s p50). Under Linux cgroup memory pressure (&ge;72%), cold pages are evicted and handed synchronously back to the kernel via <code>madvise(MADV_DONTNEED)</code> so containers never OOM. Sequential table scans churn only the 10% probationary queue, preserving 90% of hot B-tree roots, indexes, and other tenants' working sets. Override with <code>LITEBUCKET_RAM_CACHE_MB</code> if you ever want a fixed ceiling.</li>
   <li><strong><code>WarmupMode::Auto</code> + 1-RTT <code>boot_pack</code> &amp; two-phase manifest <code>hot_page_ranges</code>:</strong> uses only <em>free</em> L1 headroom so opening a new tenant or DB never evicts live hot pages belonging to other active DBs. On multi-chunk DBs, Wave 2 hydrates the compacted <code>snapshots/boot-*.lbp</code> spine pack in 1 GET; when the full DB fits inside free L1, remaining pages stream over up to 8 parallel HTTP/2 Range GETs with zero duplicates (~0.5 s for ~100 MB on Laravel Cloud). When a large DB (1 GB – 50 GB+) exceeds free L1, LiteBucket opens in O(delta) time and selectively warms <em>only</em> its priority-ordered working set + B-tree interior pages.</li>
   <li><strong>Whole-DB cumulative XOR rolling <code>db_checksum</code>:</strong> every snapshot chunk and <code>manifest.json</code> carries a SplitMix64-mixed cumulative XOR page checksum verified end-to-end on <code>pull</code>, <code>litebucket verify</code>, and <code>sqlite:verify</code>.</li>
   <li><strong>L2 (optional NVMe ring):</strong> disabled by default (<code>0 MB</code>) on ephemeral cloud containers so <code>/tmp</code> never fills up, and <code>64 MB</code> on persistent hosts (auto-clamped by <code>statvfs</code> headroom). Every slot carries <code>key_hash · offset · CRC32C</code> so torn slots after <code>SIGKILL</code> are never served.</li>
   <li><strong>Non-blocking cold page faults:</strong> S3/R2 Range GETs and AES-GCM decryption run completely off-lock, so a cold page fault never stalls warm readers or writers on the same database.</li>
 </ul>
-${table(['Workload tier', 'Recommended config', 'Behavior'], [
-  ['<strong>Multi-tenant SaaS</strong> (100s–50,000+ tenant DBs, TB total in R2)', 'Cloud VFS defaults (<code>ram_cache_mb=64</code>, <code>disk_cache_mb=0</code>, <code>warmup=auto</code>)', '1-RTT LZ4 inline boot for <code>&le;256 KB</code> DBs (~70–90 ms WAN), bounded shared L1 across tenants, zero cross-tenant warmup thrashing, 0 <code>/tmp</code> bloat.'],
-  ['<strong>Single / few DBs &le; 500 MB</strong> (e.g. <code>flex-1gb</code> pod)', 'Cloud VFS <code>ram_cache_mb</code> &ge; DB size (<code>128–512</code>), <code>disk_cache_mb=0</code>, <code>warmup=auto</code>', 'Parallel HTTP/2 full-DB stream into L1 RAM (&lt;1 s cold start, &gt;99% L1 hit rate).'],
-  ['<strong>Large DBs (1 GB – 50 GB+ indexed OLTP)</strong> on ephemeral pods', 'Cloud VFS <code>ram_cache_mb=256–1024</code>, <code>disk_cache_mb=0</code>, <code>warmup=auto</code>', '16 MB chunks (&lt;550 KB index RAM at 100 GB); warms active working set + B-tree into free L1; cold leaf miss = 1 &times; 4 KB Range GET (~20–40 ms). Avoid cold multi-GB scans or <code>VACUUM</code> on diskless pods.'],
-  ['<strong>10 GB – 100 GB+ monolithic DBs (scans, <code>VACUUM</code>) or heavy multi-writer OLTP</strong>', '<strong>VPS / Kamal NVMe (<code>litebucket replicate</code>)</strong> or <strong>Postgres</strong>', 'Native local NVMe speed + 1 s O(delta) WAL replication + O(dirty-chunk) compaction + 7d PITR; choose Postgres when concurrent multi-node write throughput exceeds single-primary SQLite.'],
+${table(['Deployment shape', 'Zero-knob setup', 'Behavior'], [
+  ['<strong>Ephemeral containers</strong> (Laravel Cloud, Fargate, Cloud Run — single DB or 50,000+ tenants)', '<code>DATABASE_URL=litebucket://prod/main</code>', '1–2 RTT cold boot (<code>inline</code> / <code>boot_pack</code>), elastic <code>mmap</code> L1 grows into free pod RAM and sheds via <code>MADV_DONTNEED</code> under app pressure, 0 <code>/tmp</code> writes, adaptive HTTP/2 scans.'],
+  ['<strong>Persistent NVMe volume</strong> (VPS, Kamal, Fly Volume — multi-GB scans, <code>VACUUM</code>)', '<code>sqlite:///data/app.sqlite3</code> + <code>litebucket replicate /data</code>', 'Native local NVMe SQLite + OS page cache + 1 s O(delta) WAL streaming + 7d PITR; interoperates identically with Cloud VFS readers &amp; <code>.lbo</code> overlays.'],
+  ['<strong>Git worktrees, PR previews &amp; AI agents</strong>', '<code>litebucket worktree attach</code> or <code>litebucket speculate</code>', 'Read-only pinned R2/S3 base + KB-scale <code>.lbo</code> local write overlay + reviewed 3-way apply.'],
 ])}
 
 ${h3('writes', 'Writes: Batched or Strict')}
@@ -738,7 +737,7 @@ LiteBucket.branch(from: "prod/main", to: "preview/pr-42")
 # auto-register standbys via signed X-LiteBucket-Peer (or LITEBUCKET_STANDBY_PEERS).`, 'ruby', 'Rails 8+ Cloud VFS setup')}
 
 ${h3('node-python', 'Node.js 24+ (node:sqlite) & Python 3 (sqlite3)')}
-<p>First-class prebuilt native packages ship for <strong>Node.js 24+</strong> (single dual-load N-API + <code>node:sqlite</code> VFS) and <strong>Python 3.9+</strong> (zero-dependency <code>ctypes</code> + stdlib <code>sqlite3</code>) — including Cloud VFS, in-process Gear 1 WAL replication, multi-replica write-forwarding middleware, Drizzle / SQLAlchemy adapters, and 1-PUT CoW branching for AI agent sandboxes:</p>
+<p>First-class prebuilt native packages ship for <strong>Node.js 24+</strong> (single dual-load N-API + <code>node:sqlite</code> VFS) and <strong>Python 3.9+</strong> (zero-dependency <code>ctypes</code> + stdlib <code>sqlite3</code>) — including Cloud VFS, in-process WAL replication, multi-replica write-forwarding middleware, Drizzle / SQLAlchemy adapters, and 1-PUT CoW branching for AI agent sandboxes:</p>
 ${tabs([
   {
     label: 'Node.js 24 + Drizzle & AI Agents',
@@ -796,7 +795,7 @@ store.reap_expired()`,
     code: `# Zero-secret AWS ECS/EKS/EC2 IAM (only LITEBUCKET_BUCKET needed!)
 export LITEBUCKET_BUCKET=my-prod-sqlite
 
-# Gear 1 WAL replicator with persisted WAL resume, lossless checkpoints & Prometheus /metrics
+# In-process WAL replicator with persisted WAL resume, lossless checkpoints & Prometheus /metrics
 litebucket replicate /data --metrics-addr 127.0.0.1:9100 --max-lag-secs 30 -- ./your-app
 
 # Zero-disk streaming deep verification (full or sampled)
@@ -882,7 +881,7 @@ ${table(['Variable', 'Default', 'Purpose'], [
   ['<code>LITEBUCKET_WRITE_LEASE</code>', '<code>1</code>', 'Fenced single-writer lease (Cloud VFS).'],
   ['<code>LITEBUCKET_FLUSH_INTERVAL_MS</code>', '<code>100</code>', 'Fallback flush timer in Batched mode.'],
   ['<code>LITEBUCKET_FLUSH_MAX_PAGES</code>', '<code>64</code>', 'Flush synchronously once this many pages are staged.'],
-  ['<code>LITEBUCKET_RAM_CACHE_MB</code>', '<code>64</code>', 'Process-wide shared L1 RAM page cache budget across all open DBs/tenants; <code>0</code> disables.'],
+  ['<code>LITEBUCKET_RAM_CACHE_MB</code>', '<code>auto</code>', 'Override elastic <code>mmap</code> L1 ceiling (default: 25% of container/host RAM, clamped 64–1024 MB, auto-sheds via <code>MADV_DONTNEED</code> under pressure); <code>0</code> disables.'],
   ['<code>LITEBUCKET_DISK_CACHE_MB</code>', '<code>0</code> cloud / <code>64</code> VPS', 'Process-wide shared L2 NVMe cache budget across all open DBs, auto-clamped by <code>statvfs</code> headroom; <code>0</code> disables.'],
   ['<code>LITEBUCKET_WARMUP</code>', '<code>auto</code>', 'Cold-open warmup strategy: <code>auto</code> (full DB when it fits in L1, else manifest <code>hot_page_ranges</code>), <code>full</code>, <code>hotlist</code>, or <code>off</code>.'],
   ['<code>LITEBUCKET_HOTLIST</code>', '<code>1</code>', 'Persist SQLite B-tree interior + hot L1 working-set <code>hot_page_ranges</code> in <code>manifest.json</code> on compaction and shutdown.'],
@@ -897,7 +896,7 @@ ${table(['Variable', 'Default', 'Purpose'], [
   ['<code>LITEBUCKET_ENCRYPTION_KEY</code>', 'off', 'AES-256-GCM key: 64-char hex, base64, or <code>pass:</code> (600k PBKDF2).'],
   ['<code>LITEBUCKET_ENCRYPTION_ENVELOPE</code>', 'off', 'Wrap a random per-DB DEK in <code>manifest.json</code> so future KEK rotations take 1 S3 PUT (<code>rekey --envelope</code>).'],
   ['<code>LITEBUCKET_AWS_IMDS</code>', 'off', 'Enable EC2 IMDSv2 dynamic IAM credentials (ECS Task Roles &amp; EKS IRSA auto-detect automatically).'],
-  ['<code>LITEBUCKET_METRICS_ADDR</code>', 'off', 'Expose Gear 1 Prometheus <code>/metrics</code>, <code>/healthz</code>, and <code>/ready</code> HTTP endpoints in <code>litebucket replicate</code>.'],
+  ['<code>LITEBUCKET_METRICS_ADDR</code>', 'off', 'Expose Prometheus <code>/metrics</code>, <code>/healthz</code>, and <code>/ready</code> HTTP endpoints in <code>litebucket replicate</code>.'],
   ['<code>LITEBUCKET_PREVIOUS_ENCRYPTION_KEY</code>', '—', 'Old key, read-only fallback during rotation.'],
   ['<code>LITEBUCKET_TENANT_KEY_ID</code>', '—', 'Default tenant for CLI and Artisan key derivation.'],
   ['<code>LITEBUCKET_ADVERTISE_ADDR</code>', '—', 'This replica\'s private URL; enables HMAC write forwarding, push invalidations &amp; RYW cookies.'],
