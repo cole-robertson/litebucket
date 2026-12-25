@@ -18,6 +18,9 @@ tenanted = ["dep:laravel-tenanted"]
 
 [dependencies]
 laravel-rust = { version = "0.4", features = ["database-sqlite"] }
+# For its signal listener, which `laravel-rust` doesn't export. Always the version of `laravel-rust` above: with
+# two different ones this doesn't compile.
+laravel_console = { package = "laravel-rust-console", version = "0.4" }
 laravel-tenanted = { version = "0.7", optional = true }
 litebucket-cas = { version = "0.1.16", path = "../../crates/litebucket-cas" }
 litebucket-vfs = { version = "0.6.0", path = "../../crates/litebucket-vfs" }
