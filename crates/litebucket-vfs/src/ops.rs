@@ -1974,25 +1974,33 @@ fn try_branch(
         None,
         force,
         src_encryption_key,
-        dst_encryption_key,
+        dst_encryption_key.clone(),
         same_key,
     )?;
     // Record fork lineage (and optional TTL) on the cloned branch manifest so 3-way SQL `merge`
     // can automatically resolve the common ancestor `parent@fork_txid` even on full/--at branches.
-    {
-        let dst_ps = canonical_prefix_slash(to_prefix, false)?;
-        let dst_manifest_key = format!("{dst_ps}manifest.json");
-        if let Ok(m_obj) = store.get_object(&dst_manifest_key)
-            && let Ok(mut m) = serde_json::from_slice::<SnapshotManifest>(&m_obj.body)
-        {
-            if let Some(exp) = expires_at_ms {
-                m.expires_at_ms = Some(exp);
-            }
-            m.fork_parent_prefix = Some(src_ps.trim_end_matches('/').to_string());
-            m.fork_txid = Some(rep.source_txid);
-            let body = serde_json::to_vec(&m).unwrap();
-            store.put_object(&dst_manifest_key, body)?;
+    let mark = || -> Result<(), VfsError> {
+        let dst_manifest_key = format!("{}manifest.json", canonical_prefix_slash(to_prefix, false)?);
+        if let Err(S3Error::NotFound(_)) = store.get_object(&dst_manifest_key) {
+            // A small copy has no manifest until its first compaction.
+            let mut opts = S3VfsOptions::new(to_prefix);
+            opts.disk_cache_bytes = 0;
+            opts.encryption_key = dst_encryption_key;
+            S3SqliteDb::open_with_store(Arc::clone(store), opts)?.compact()?;
         }
+        let m_obj = store.get_object(&dst_manifest_key)?;
+        let mut m: SnapshotManifest = serde_json::from_slice(&m_obj.body)
+            .map_err(|e| VfsError::S3(S3Error::Config(format!("invalid snapshot manifest: {e}"))))?;
+        m.expires_at_ms = expires_at_ms;
+        m.fork_parent_prefix = Some(src_ps.trim_end_matches('/').to_string());
+        m.fork_txid = Some(rep.source_txid);
+        store.put_object(&dst_manifest_key, serde_json::to_vec(&m).unwrap())?;
+        Ok(())
+    };
+    if let Err(e) = mark() {
+        // Without it this would pass for a database of its own, and never expire.
+        let _ = shred_prefix_with_store(Arc::clone(store), to_prefix);
+        return Err(e);
     }
     Ok(Some(rep))
 }
