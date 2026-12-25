@@ -3174,6 +3174,9 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
         .to_string();
 
     let mut rep_cfg = WalReplicatorConfig::production();
+    if once {
+        rep_cfg.async_compact = false;
+    }
     if let Some(n) = flag_val(flag_args, "--compact-every").and_then(|s| s.trim().parse::<u64>().ok()) {
         rep_cfg.compact_every_txids = n;
     }

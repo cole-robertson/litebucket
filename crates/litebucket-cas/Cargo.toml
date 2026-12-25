@@ -13,6 +13,7 @@ keywords = ["s3", "r2", "cas", "sqlite", "litebucket"]
 categories = ["database", "web-programming::http-client"]
 
 [dependencies]
+base64.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 hex.workspace = true

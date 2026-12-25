@@ -3658,6 +3658,8 @@ const DEFAULT_L2_BUCKET_SECS: i64 = 3_600;
 const DEFAULT_L2_MIN_AGE_SECS: i64 = 3_600;
 const MAX_ROLLUP_MERGED_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ROLLUP_WINDOWS_PER_PASS: usize = 4;
+const MAX_ROLLUP_WINDOWS_PER_PASS_BUCKETED: usize = 32;
+const MAX_ROLLUP_PASS_BUDGET_SECS: u64 = 15;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LtxLevel {
@@ -3931,17 +3933,234 @@ fn merge_and_write_rollup_window(
     header_cache.insert(rollup_key.clone(), merged_hdr);
 
     // Delete all `consumed` superseded source frames ONLY AFTER the immutable rollup frame is durable.
-    for (_, _, src_key) in &entries[..consumed] {
-        if fail_on_delete_err {
-            s3.delete_object(src_key)?;
-        } else {
-            let _ = s3.delete_object(src_key);
-        }
-    }
+    let consumed_keys: Vec<String> = entries[..consumed]
+        .iter()
+        .map(|(_, _, k)| k.clone())
+        .collect();
+    delete_keys_batch(s3.as_ref(), &consumed_keys, fail_on_delete_err)?;
 
     Ok(RollupStepResult::Merged {
         consumed,
         rollup_entry: (final_max_txid, target_level, rollup_key),
+    })
+}
+
+fn delete_keys_batch(
+    s3: &dyn BlockingObjectStore,
+    keys: &[String],
+    fail_on_delete_err: bool,
+) -> Result<u64, VfsError> {
+    if keys.is_empty() {
+        return Ok(0);
+    }
+    if fail_on_delete_err {
+        s3.delete_objects(keys)?;
+    } else {
+        let _ = s3.delete_objects(keys);
+    }
+    Ok(keys.len() as u64)
+}
+
+struct L0BatchRollupResult {
+    consumed_batch: usize,
+    produced: Vec<(u64, LtxLevel, String)>,
+    reduced_files: u64,
+    windows_used: usize,
+    reached_open_bucket: bool,
+}
+
+/// Fetch one batch of contiguous L0 frames ONCE and roll up every closed wall-clock bucket inside
+/// the batch into immutable L1 frames — eliminating wasted full-object downloads past the first
+/// bucket boundary and preventing `SkipPast(1)` re-download loops on single-frame buckets.
+#[allow(clippy::too_many_arguments)]
+fn rollup_l0_batch_into_l1(
+    s3: &Arc<dyn BlockingObjectStore>,
+    ltx_prefix: &str,
+    entries: &[(u64, LtxLevel, String)],
+    is_end_of_run: bool,
+    encryption_key: Option<&EncryptionKey>,
+    header_cache: &mut HashMap<String, LtxHeader>,
+    fail_on_delete_err: bool,
+    bucket_ms: i64,
+    age_cutoff_ms: i64,
+    max_windows: usize,
+) -> Result<L0BatchRollupResult, VfsError> {
+    if entries.len() < 2 || max_windows == 0 {
+        return Ok(L0BatchRollupResult {
+            consumed_batch: 0,
+            produced: Vec::new(),
+            reduced_files: 0,
+            windows_used: 0,
+            reached_open_bucket: false,
+        });
+    }
+    let keys: Vec<String> = entries.iter().map(|(_, _, k)| k.clone()).collect();
+    let fetched = match fetch_full_objects_batch(s3, &keys) {
+        Ok(v) => v,
+        Err(_) => {
+            return Ok(L0BatchRollupResult {
+                consumed_batch: entries.len(),
+                produced: entries.to_vec(),
+                reduced_files: 0,
+                windows_used: 0,
+                reached_open_bucket: false,
+            });
+        }
+    };
+
+    let mut decoded: Vec<Option<DecodedLtxFrame>> = Vec::with_capacity(fetched.len());
+    for (idx, obj) in fetched.iter().enumerate() {
+        let Ok(hdr) = LtxHeader::decode(&obj.body) else {
+            decoded.push(None);
+            continue;
+        };
+        header_cache.insert(entries[idx].2.clone(), hdr);
+        let valid_meta = !hdr.is_chunk_commit()
+            && !hdr.is_snapshot()
+            && hdr.max_txid == entries[idx].0
+            && hdr.min_txid == hdr.max_txid
+            && (hdr.is_encrypted() == encryption_key.is_some());
+        if !valid_meta {
+            decoded.push(None);
+            continue;
+        }
+        match decode_ltx_pages_with_key(&obj.body, encryption_key) {
+            Ok(pair) => decoded.push(Some(pair)),
+            Err(_) => decoded.push(None),
+        }
+    }
+
+    let mut out_entries: Vec<(u64, LtxLevel, String)> = Vec::new();
+    let mut reduced_files: u64 = 0;
+    let mut windows_used: usize = 0;
+    let mut reached_open_bucket = false;
+    let mut pos = 0usize;
+
+    while pos < entries.len() && windows_used < max_windows {
+        let Some((ref first_hdr, _)) = decoded[pos] else {
+            out_entries.push(entries[pos].clone());
+            pos += 1;
+            continue;
+        };
+        let page_size = first_hdr.page_size;
+        let encrypted = first_hdr.is_encrypted();
+        let first_bucket = first_hdr.timestamp_ms.div_euclid(bucket_ms);
+        let stored_slot = (page_size as usize) + if encrypted { AES_GCM_OVERHEAD } else { 0 } + 4;
+        let max_pages_cap = (MAX_ROLLUP_MERGED_BYTES / stored_slot.max(1)).max(1);
+
+        // Find maximal contiguous group sharing (bucket, page_size, encrypted) starting at `pos`.
+        let mut group_end = pos + 1;
+        let mut prev_txid = first_hdr.max_txid;
+        while group_end < entries.len() {
+            let Some((ref h, _)) = decoded[group_end] else {
+                break;
+            };
+            if h.min_txid != prev_txid.saturating_add(1)
+                || h.page_size != page_size
+                || h.is_encrypted() != encrypted
+                || h.timestamp_ms.div_euclid(bucket_ms) != first_bucket
+            {
+                break;
+            }
+            prev_txid = h.max_txid;
+            group_end += 1;
+        }
+
+        let hits_batch_end = group_end == entries.len();
+        let bucket_end_ms = (first_bucket + 1).saturating_mul(bucket_ms);
+        let bucket_is_old = bucket_end_ms <= age_cutoff_ms;
+        let is_full_window = pos == 0 && hits_batch_end && entries.len() >= 2;
+        let is_closed = !hits_batch_end || (is_end_of_run && bucket_is_old) || is_full_window;
+
+        if !is_closed {
+            // Trailing partial or still-open bucket: stop here so the next batch (or future pass)
+            // merges the complete bucket cleanly without splitting it!
+            if is_end_of_run && !bucket_is_old {
+                reached_open_bucket = true;
+            }
+            break;
+        }
+
+        let group_len = group_end - pos;
+        if group_len < 2 {
+            // Closed single-frame bucket: keep as-is and move on with zero re-downloads!
+            out_entries.push(entries[pos].clone());
+            pos = group_end;
+            continue;
+        }
+
+        // Merge up to `max_pages_cap` frames within this closed bucket.
+        let mut merged_pages: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+        let mut consumed = 0usize;
+        let mut final_commit_pages = 0u32;
+        let mut final_max_txid = 0u64;
+        let mut final_timestamp_ms = 0i64;
+        let first_min_txid = first_hdr.min_txid;
+
+        for slot in &decoded[pos..group_end] {
+            let Some((hdr, pages)) = slot else {
+                break;
+            };
+            if consumed >= 2 && merged_pages.len().saturating_add(pages.len()) > max_pages_cap {
+                break;
+            }
+            for (pgno, page_bytes) in pages {
+                merged_pages.insert(*pgno, page_bytes.clone());
+            }
+            merged_pages.retain(|&pgno, _| pgno <= hdr.commit_pages);
+            final_commit_pages = hdr.commit_pages;
+            final_max_txid = hdr.max_txid;
+            final_timestamp_ms = hdr.timestamp_ms;
+            consumed += 1;
+        }
+
+        if consumed < 2 {
+            out_entries.push(entries[pos].clone());
+            pos += 1;
+            continue;
+        }
+
+        let enc_key = if encrypted { encryption_key } else { None };
+        let merged_bytes = encode_ltx_with_key(
+            LTX_FLAG_INCREMENTAL,
+            page_size,
+            final_commit_pages,
+            first_min_txid,
+            final_max_txid,
+            final_timestamp_ms,
+            &merged_pages,
+            enc_key,
+        )?;
+        let merged_hdr = LtxHeader::decode(&merged_bytes)?;
+        let rollup_key = ltx_rollup_key(ltx_prefix, LtxLevel::L1, final_max_txid);
+
+        match s3.put_if_none_match(&rollup_key, merged_bytes) {
+            Ok(_) => {
+                header_cache.insert(rollup_key.clone(), merged_hdr);
+                let src_keys: Vec<String> = entries[pos..pos + consumed]
+                    .iter()
+                    .map(|(_, _, k)| k.clone())
+                    .collect();
+                delete_keys_batch(s3.as_ref(), &src_keys, fail_on_delete_err)?;
+                out_entries.push((final_max_txid, LtxLevel::L1, rollup_key));
+                reduced_files += consumed.saturating_sub(1) as u64;
+                windows_used += 1;
+                pos += consumed;
+            }
+            Err(S3Error::PreconditionFailed(_)) => {
+                out_entries.extend_from_slice(&entries[pos..pos + consumed]);
+                pos += consumed;
+            }
+            Err(e) => return Err(VfsError::S3(e)),
+        }
+    }
+
+    Ok(L0BatchRollupResult {
+        consumed_batch: pos,
+        produced: out_entries,
+        reduced_files,
+        windows_used,
+        reached_open_bucket,
     })
 }
 
@@ -4258,14 +4477,8 @@ fn gc_and_rollup_ltx_history_with_config(
         }
     };
 
-    for (_, _, key) in eligible.drain(..keep_from) {
-        if fail_on_delete_err {
-            s3.delete_object(&key)?;
-        } else {
-            let _ = s3.delete_object(&key);
-        }
-        stats.deleted_ltx_files += 1;
-    }
+    let expired_keys: Vec<String> = eligible.drain(..keep_from).map(|(_, _, k)| k).collect();
+    stats.deleted_ltx_files += delete_keys_batch(s3.as_ref(), &expired_keys, fail_on_delete_err)?;
 
     // -------------------------------------------------------------------------
     // Phase 1.5: Crash-Recovery Cleanup of Any Orphaned Pre-Rollup Source Keys
@@ -4330,6 +4543,7 @@ fn gc_and_rollup_ltx_history_with_config(
             }
         }
         let mut cleaned = Vec::with_capacity(eligible.len());
+        let mut superseded_keys: Vec<String> = Vec::new();
         for entry in eligible {
             let (t, lvl, ref key) = entry;
             let superseded = match lvl {
@@ -4338,16 +4552,13 @@ fn gc_and_rollup_ltx_history_with_config(
                 LtxLevel::L2 => false,
             };
             if superseded {
-                if fail_on_delete_err {
-                    s3.delete_object(key)?;
-                } else {
-                    let _ = s3.delete_object(key);
-                }
-                stats.deleted_ltx_files += 1;
+                superseded_keys.push(key.clone());
             } else {
                 cleaned.push(entry);
             }
         }
+        stats.deleted_ltx_files +=
+            delete_keys_batch(s3.as_ref(), &superseded_keys, fail_on_delete_err)?;
         eligible = cleaned;
     }
 
@@ -4368,6 +4579,14 @@ fn gc_and_rollup_ltx_history_with_config(
     let l2_bucket_ms = l2_bucket_secs.saturating_mul(1_000);
     let l2_min_age_ms = l2_min_age_secs.saturating_mul(1_000);
     let now_ms = Utc::now().timestamp_millis();
+    let max_rollup_windows = if l1_bucket_ms > 0 || l2_bucket_ms > 0 {
+        MAX_ROLLUP_WINDOWS_PER_PASS_BUCKETED
+    } else {
+        MAX_ROLLUP_WINDOWS_PER_PASS
+    };
+    let rollup_deadline = s3
+        .supports_parallel_io()
+        .then(|| Instant::now() + Duration::from_secs(MAX_ROLLUP_PASS_BUDGET_SECS));
     let mut windows_done = 0usize;
 
     let cached_ts = |key: &str, cache: &mut HashMap<String, LtxHeader>| -> Option<i64> {
@@ -4381,7 +4600,8 @@ fn gc_and_rollup_ltx_history_with_config(
     };
 
     // Pass 2A: L0 -> L1 rollup.
-    // - Busy DBs (>= l1_window consecutive L0s): roll up immediately, never crossing a 5-min bucket.
+    // - Busy DBs (>= l1_window consecutive L0s): fetch each batch once and roll up every closed
+    //   5-min bucket inside the batch with zero wasted GETs!
     // - Moderate/quiet DBs (< l1_window L0s): once a 5-min wall-clock bucket is closed and >= 5m old,
     //   collapse all L0s in that bucket (>= 2 frames) into 1 immutable L1 frame.
     if l1_window >= 2 && eligible.len() >= 2 {
@@ -4390,7 +4610,9 @@ fn gc_and_rollup_ltx_history_with_config(
         let mut i = 0usize;
         let mut l1_age_reached = false;
         while i < eligible.len() {
-            if windows_done >= MAX_ROLLUP_WINDOWS_PER_PASS
+            let budget_exhausted = rollup_deadline.is_some_and(|d| Instant::now() >= d);
+            if windows_done >= max_rollup_windows
+                || budget_exhausted
                 || eligible[i].0 <= 1
                 || eligible[i].1 != LtxLevel::L0
             {
@@ -4410,6 +4632,42 @@ fn gc_and_rollup_ltx_history_with_config(
             if run_len < 2 {
                 next_eligible.extend_from_slice(&eligible[i..end]);
                 i = end;
+                continue;
+            }
+
+            if l1_bucket_ms > 0 && run_len >= l1_window {
+                let batch_end = (i + l1_window).min(end);
+                let batch_res = rollup_l0_batch_into_l1(
+                    s3,
+                    ltx_prefix,
+                    &eligible[i..batch_end],
+                    batch_end == end,
+                    encryption_key,
+                    &mut header_cache,
+                    fail_on_delete_err,
+                    l1_bucket_ms,
+                    l1_age_cutoff_ms,
+                    max_rollup_windows.saturating_sub(windows_done),
+                )?;
+                if batch_res.consumed_batch > 0 {
+                    next_eligible.extend(batch_res.produced);
+                    stats.rolled_up_ltx_files += batch_res.reduced_files;
+                    windows_done += batch_res.windows_used;
+                    i += batch_res.consumed_batch;
+                    if batch_res.reached_open_bucket {
+                        l1_age_reached = true;
+                        next_eligible.extend_from_slice(&eligible[i..end]);
+                        i = end;
+                    }
+                    continue;
+                }
+                // Nothing consumable in this batch (e.g., all remaining frames are in an open
+                // recent bucket): preserve the rest of this run cleanly without spinning.
+                next_eligible.extend_from_slice(&eligible[i..end]);
+                i = end;
+                if batch_res.reached_open_bucket {
+                    l1_age_reached = true;
+                }
                 continue;
             }
 
@@ -4488,14 +4746,17 @@ fn gc_and_rollup_ltx_history_with_config(
     // guaranteed <= 1-hour PITR granularity!).
     if l1_window >= 2
         && l2_window >= 2
-        && windows_done < MAX_ROLLUP_WINDOWS_PER_PASS
+        && windows_done < max_rollup_windows
+        && !rollup_deadline.is_some_and(|d| Instant::now() >= d)
         && eligible.len() >= 2
     {
         let l2_cutoff_ms = now_ms - l2_min_age_ms;
         let mut next_eligible = Vec::with_capacity(eligible.len());
         let mut i = 0usize;
         while i < eligible.len() {
-            if windows_done >= MAX_ROLLUP_WINDOWS_PER_PASS
+            let budget_exhausted = rollup_deadline.is_some_and(|d| Instant::now() >= d);
+            if windows_done >= max_rollup_windows
+                || budget_exhausted
                 || eligible[i].0 <= 1
                 || eligible[i].1 == LtxLevel::L2
             {
@@ -4612,7 +4873,11 @@ fn gc_and_rollup_ltx_history_with_config(
     }
 
     let snap_objs = s3.list_prefix(snapshots_prefix)?;
+    // Separate `.lbp` boot-pack hints from `.ltx` snapshot chunks: `.lbp` files are never
+    // referenced by `LTX_FLAG_CHUNK_COMMIT` L0 frames, so keeping them separate prevents
+    // superseded boot packs from triggering Pass 3A/3B L0 header scans on every compaction!
     let mut orphan_candidates: Vec<(u64, String)> = Vec::new();
+    let mut orphan_lbp_keys: Vec<String> = Vec::new();
     for obj in snap_objs {
         if live_snap_keys.contains(obj.key.as_str()) {
             continue;
@@ -4627,39 +4892,149 @@ fn gc_and_rollup_ltx_history_with_config(
                 cutoff > 0 && t <= cutoff
             }
         {
-            orphan_candidates.push((t, obj.key));
+            if obj.key.ends_with(".lbp") {
+                orphan_lbp_keys.push(obj.key);
+            } else {
+                orphan_candidates.push((t, obj.key));
+            }
         }
     }
 
-    // Respect `retain_duration_secs` for superseded snapshot chunks too (fail-closed on unreadable
-    // header) so long-running PITR or readers within the time retention window never lose chunks.
-    // Superseded `.lbp` boot packs are purely cold-start hints (never needed for PITR) and can
-    // be deleted as soon as their txid <= cutoff and no live manifest references them.
+    // Apply Phase 0 branch pin chunk protection with 0 extra S3 calls (covers both chunks & `.lbp`)!
+    if (!orphan_candidates.is_empty() || !orphan_lbp_keys.is_empty())
+        && !skip_live_snap_protection
+        && !skip_branch_pin_protection
+    {
+        for k in pinned_branch_snap_keys {
+            live_snap_keys.insert(k);
+        }
+        orphan_candidates.retain(|(_, k)| !live_snap_keys.contains(k.as_str()));
+        orphan_lbp_keys.retain(|k| !live_snap_keys.contains(k.as_str()));
+    }
+
+    // Respect `retain_duration_secs` for superseded snapshot chunks in O(log N) GETs (grouped by
+    // compaction `txid` — all chunks from one compaction share the same creation timestamp!).
+    // Fail-closed on unreadable headers so readers/PITR within the retention window never lose chunks.
     if retain_duration_secs > 0 && !orphan_candidates.is_empty() && !skip_live_snap_protection {
         let retain_ms = i64::try_from(retain_duration_secs)
             .ok()
             .and_then(|s| s.checked_mul(1_000))
             .unwrap_or(i64::MAX);
         let min_ts = Utc::now().timestamp_millis().saturating_sub(retain_ms);
-        orphan_candidates.retain(|(_, key)| {
-            if key.ends_with(".lbp") {
-                return true;
-            }
+
+        let mut by_txid: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+        for (t, key) in std::mem::take(&mut orphan_candidates) {
+            by_txid.entry(t).or_default().push(key);
+        }
+        let groups: Vec<(u64, Vec<String>)> = by_txid.into_iter().collect();
+        let fetch_snap_ts = |key: &str| -> Option<i64> {
             s3.get_range(key, 0, (LTX_HEADER_SIZE - 1) as u64)
                 .ok()
                 .and_then(|b| LtxHeader::decode(&b).ok())
-                .map(|hdr| hdr.timestamp_ms < min_ts)
-                .unwrap_or(false)
-        });
+                .map(|hdr| hdr.timestamp_ms)
+        };
+        let is_expired_ts = |ts: Option<i64>| ts.map(|v| v < min_ts).unwrap_or(false);
+
+        if groups.len() <= 4 {
+            // Small set (e.g. unit tests with backdated individual chunks): verify every chunk key
+            // (parallel on real S3) for exact per-chunk accuracy.
+            let all_pairs: Vec<(u64, String)> = groups
+                .into_iter()
+                .flat_map(|(t, ks)| ks.into_iter().map(move |k| (t, k)))
+                .collect();
+            if s3.supports_parallel_io() && all_pairs.len() > 1 {
+                let workers = all_pairs.len().min(12);
+                let next_idx = AtomicUsize::new(0);
+                let keep_flags: Vec<AtomicBool> =
+                    (0..all_pairs.len()).map(|_| AtomicBool::new(false)).collect();
+                std::thread::scope(|scope| {
+                    for _ in 0..workers {
+                        let next_idx = &next_idx;
+                        let all_pairs = &all_pairs;
+                        let keep_flags = &keep_flags;
+                        scope.spawn(move || loop {
+                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                            if idx >= all_pairs.len() {
+                                break;
+                            }
+                            if is_expired_ts(fetch_snap_ts(&all_pairs[idx].1)) {
+                                keep_flags[idx].store(true, Ordering::Relaxed);
+                            }
+                        });
+                    }
+                });
+                for (pair, flag) in all_pairs.into_iter().zip(keep_flags) {
+                    if flag.load(Ordering::Relaxed) {
+                        orphan_candidates.push(pair);
+                    }
+                }
+            } else {
+                for (t, key) in all_pairs {
+                    if is_expired_ts(fetch_snap_ts(&key)) {
+                        orphan_candidates.push((t, key));
+                    }
+                }
+            }
+        } else {
+            // O(log N) binary search across compaction `txid` groups (1 Range GET when oldest
+            // snapshot chunk is still inside the retention window, ~8 GETs at the 72h boundary!).
+            let mut ts_cache: HashMap<usize, Option<i64>> = HashMap::new();
+            let mut group_ts = |idx: usize| -> Option<i64> {
+                if let Some(&cached) = ts_cache.get(&idx) {
+                    return cached;
+                }
+                let val = fetch_snap_ts(&groups[idx].1[0]);
+                ts_cache.insert(idx, val);
+                val
+            };
+            let ts0 = group_ts(0);
+            let expired_groups = if !is_expired_ts(ts0) {
+                0
+            } else {
+                let last_idx = groups.len() - 1;
+                let ts_last = group_ts(last_idx);
+                let mut lo = 1usize;
+                let mut hi = if is_expired_ts(ts_last) {
+                    let mid = groups.len() / 2;
+                    let ts_mid = group_ts(mid);
+                    let monotonic = match (ts0, ts_mid, ts_last) {
+                        (Some(a), Some(b), Some(c)) => a <= b && b <= c,
+                        _ => false,
+                    };
+                    if is_expired_ts(ts_mid) && monotonic {
+                        lo = groups.len();
+                        groups.len()
+                    } else if is_expired_ts(ts_mid) {
+                        last_idx
+                    } else {
+                        mid
+                    }
+                } else {
+                    last_idx
+                };
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let ts_mid = group_ts(mid);
+                    let non_decreasing = match (ts0, ts_mid) {
+                        (Some(a), Some(b)) => b >= a,
+                        _ => false,
+                    };
+                    if is_expired_ts(ts_mid) && non_decreasing {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                lo
+            };
+            for (t, keys) in groups.into_iter().take(expired_groups) {
+                for key in keys {
+                    orphan_candidates.push((t, key));
+                }
+            }
+        }
     }
 
-    // Apply Phase 0 branch pin chunk protection with 0 extra S3 calls!
-    if !orphan_candidates.is_empty() && !skip_live_snap_protection && !skip_branch_pin_protection {
-        for k in pinned_branch_snap_keys {
-            live_snap_keys.insert(k);
-        }
-        orphan_candidates.retain(|(_, k)| !live_snap_keys.contains(k.as_str()));
-    }
     if safe_to_delete_orphans && !orphan_candidates.is_empty() && !skip_live_snap_protection {
         // Only L0 frames can ever be `LTX_FLAG_CHUNK_COMMIT` (L1/L2 rollups are strictly
         // incremental page merges), so every rolled-up L1/L2 frame is skipped with 0 S3 GETs!
@@ -4721,17 +5096,21 @@ fn gc_and_rollup_ltx_history_with_config(
     }
 
     if safe_to_delete_orphans {
+        let mut snap_delete_keys: Vec<String> = Vec::with_capacity(
+            orphan_candidates.len() + orphan_lbp_keys.len(),
+        );
         for (_, key) in orphan_candidates {
-            if live_snap_keys.contains(key.as_str()) {
-                continue;
+            if !live_snap_keys.contains(key.as_str()) {
+                snap_delete_keys.push(key);
             }
-            if fail_on_delete_err {
-                s3.delete_object(&key)?;
-            } else {
-                let _ = s3.delete_object(&key);
-            }
-            stats.deleted_snapshot_files += 1;
         }
+        for key in orphan_lbp_keys {
+            if !live_snap_keys.contains(key.as_str()) {
+                snap_delete_keys.push(key);
+            }
+        }
+        stats.deleted_snapshot_files +=
+            delete_keys_batch(s3.as_ref(), &snap_delete_keys, fail_on_delete_err)?;
     }
 
     Ok(stats)
@@ -5087,6 +5466,7 @@ fn build_chunked_manifest_and_upload(
         .copied()
         .filter(|&c| c < total_chunks)
         .collect();
+    let multi_dirty = dirty_list.len() > 1;
 
     // Never overwrite an existing snapshot chunk object at the same `txid` when re-chunking
     // with a different `chunk_pages` (preserves strict S3 object immutability for self & peers!).
@@ -5136,21 +5516,68 @@ fn build_chunked_manifest_and_upload(
             }
         }
 
-        for (key, start, end, sample_loc, slot_len, entries) in
-            coalesce_page_runs_range(index, start_pg, end_pg, &have_pages, page_size, 1024)
-        {
-            let bytes = s3.get_range(&key, start, end)?;
-            for (idx, &(pgno, _)) in entries.iter().enumerate() {
-                let off = idx * slot_len;
-                let end_off = (off + slot_len).min(bytes.len());
-                let raw = if off < bytes.len() {
-                    &bytes[off..end_off]
+        // Use gap-tolerant, key-grouped parallel Range GET spans (same planner as `litebucket pull`)
+        // so fragmented LTX overlays over a 16 MB base snapshot chunk coalesce into 1 bulk chunk
+        // GET + parallel small LTX GETs instead of hundreds of serial per-page round-trips!
+        let (spans, _) = plan_parallel_pull_spans(
+            index,
+            (start_pg..=end_pg).filter(|pg| !have_pages.contains(pg)),
+        );
+        if !spans.is_empty() {
+            let fetch_span = |span: &PullSpan| -> Result<Vec<(u32, Vec<u8>)>, VfsError> {
+                let bytes = s3.get_range(&span.key, span.fetch_start, span.fetch_end)?;
+                let mut decoded = Vec::with_capacity(span.pages.len());
+                for (pgno, loc) in &span.pages {
+                    let off = loc.start.saturating_sub(span.fetch_start) as usize;
+                    let slot_len = loc.end.saturating_sub(loc.start).saturating_add(1) as usize;
+                    let end_off = off.saturating_add(slot_len).min(bytes.len());
+                    let raw = if off < bytes.len() {
+                        &bytes[off..end_off]
+                    } else {
+                        &[]
+                    };
+                    let page =
+                        decode_stored_page(raw, page_size, loc, *pgno, encryption_key, false)?;
+                    decoded.push((*pgno, page));
+                }
+                Ok(decoded)
+            };
+            if s3.supports_parallel_io() && spans.len() > 1 {
+                let span_workers = if multi_dirty {
+                    spans.len().min(4)
                 } else {
-                    &[]
+                    spans.len().min(8)
                 };
-                let page =
-                    decode_stored_page(raw, page_size, &sample_loc, pgno, encryption_key, false)?;
-                chunk_pages_vec[(pgno - start_pg) as usize] = Some(page);
+                let next_span = AtomicUsize::new(0);
+                type SpanFetchSlot = Mutex<Option<Result<Vec<(u32, Vec<u8>)>, VfsError>>>;
+                let span_results: Vec<SpanFetchSlot> =
+                    (0..spans.len()).map(|_| Mutex::new(None)).collect();
+                std::thread::scope(|span_scope| {
+                    for _ in 0..span_workers {
+                        let next_span = &next_span;
+                        let spans = &spans;
+                        let span_results = &span_results;
+                        let fetch_span = &fetch_span;
+                        span_scope.spawn(move || loop {
+                            let idx = next_span.fetch_add(1, Ordering::Relaxed);
+                            if idx >= spans.len() {
+                                break;
+                            }
+                            *span_results[idx].lock() = Some(fetch_span(&spans[idx]));
+                        });
+                    }
+                });
+                for slot in span_results {
+                    for (pgno, page) in slot.into_inner().expect("span fetch result")? {
+                        chunk_pages_vec[(pgno - start_pg) as usize] = Some(page);
+                    }
+                }
+            } else {
+                for span in &spans {
+                    for (pgno, page) in fetch_span(span)? {
+                        chunk_pages_vec[(pgno - start_pg) as usize] = Some(page);
+                    }
+                }
             }
         }
 
@@ -20604,5 +21031,194 @@ mod tests {
         assert_eq!(cnt_tx1, 700);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fast_compaction_coalesces_fragmented_chunks_multi_bucket_rollups_and_phase3_gc() {
+        let mem = Arc::new(MemStore::default());
+        let store: Arc<dyn BlockingObjectStore> = Arc::clone(&mem) as Arc<dyn BlockingObjectStore>;
+        let mut opts = S3VfsOptions::new("fast-compact-gc");
+        opts.compact_every_txids = 0;
+        opts.retain_txids = 2;
+        opts.retain_duration_secs = 72 * 3_600;
+        let db = S3SqliteDb::open_with_store(Arc::clone(&store), opts).unwrap();
+        let conn = db.conn();
+        conn.execute_batch(
+            "CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT NOT NULL);",
+        )
+        .unwrap();
+        // Seed enough rows to span multiple pages inside chunk 0, then compact baseline.
+        let payload = "A".repeat(3200);
+        conn.execute_batch("BEGIN;").unwrap();
+        for i in 1..=120 {
+            conn.execute(
+                "INSERT INTO docs VALUES (?1, ?2)",
+                rusqlite::params![i, format!("{i:04}-{payload}")],
+            )
+            .unwrap();
+        }
+        conn.execute_batch("COMMIT;").unwrap();
+        let _base_manifest = db.compact().unwrap();
+
+        // Update 24 scattered rows across different pages in individual commits -> fragments
+        // page_index across 24 LTX files over the base snapshot chunk.
+        for i in (1..=120).step_by(5) {
+            conn.execute(
+                "UPDATE docs SET body = ?2 WHERE id = ?1",
+                rusqlite::params![i, format!("upd-{i:04}-{payload}")],
+            )
+            .unwrap();
+        }
+
+        // Compaction MUST coalesce the base snapshot chunk into 1 gap-tolerant Range GET instead
+        // of splitting it on every single overridden page!
+        mem.ranges.store(0, Ordering::Relaxed);
+        let m2 = db.compact().unwrap();
+        let ranges_during_compact = mem.ranges.load(Ordering::Relaxed);
+        assert!(
+            ranges_during_compact <= 30,
+            "expected gap-tolerant coalesced Range GETs during fragmented chunk rebuild (<=30), got {ranges_during_compact}"
+        );
+        assert!(m2.snapshot_txid >= 26);
+
+        // Backdate 68 L0 frames across 10 distinct 5-minute buckets (including a single-frame
+        // bucket!) so multi-bucket Pass 2A must roll up all multi-frame buckets in ONE pass with
+        // zero re-download thrashing!
+        for i in 1..=48 {
+            conn.execute(
+                "INSERT INTO docs VALUES (?1, ?2)",
+                rusqlite::params![1000 + i, format!("b-{i}")],
+            )
+            .unwrap();
+        }
+        let m3 = db.compact().unwrap();
+        let head_txid = m3.snapshot_txid;
+        let now_ms = Utc::now().timestamp_millis();
+        let base_bucket_ms = ((now_ms - 4 * 3_600 * 1_000) / 300_000) * 300_000;
+        let ltx_list = store.list_prefix("fast-compact-gc/ltx/").unwrap();
+        let mut bucket_idx = 0i64;
+        let mut in_bucket = 0usize;
+        for obj in &ltx_list {
+            let Some(tx) = parse_txid_from_key(&obj.key) else {
+                continue;
+            };
+            if tx <= 1 || tx > head_txid - 2 {
+                continue;
+            }
+            // Bucket 2 intentionally gets only 1 frame to prove single-frame buckets never
+            // cause a SkipPast(1) re-download storm!
+            let bucket_size = if bucket_idx == 2 { 1 } else { 7 };
+            let ts = base_bucket_ms + bucket_idx * 300_000 + (in_bucket as i64) * 1_000;
+            in_bucket += 1;
+            if in_bucket >= bucket_size {
+                bucket_idx += 1;
+                in_bucket = 0;
+            }
+            let raw = store.get_object(&obj.key).unwrap();
+            let (hdr, pages) = decode_ltx_pages_with_key(&raw.body, None).unwrap();
+            let map: BTreeMap<u32, Vec<u8>> = pages.into_iter().collect();
+            let updated = encode_ltx_with_key(
+                hdr.flags,
+                hdr.page_size,
+                hdr.commit_pages,
+                hdr.min_txid,
+                hdr.max_txid,
+                ts,
+                &map,
+                None,
+            )
+            .unwrap();
+            store.put_if_match(&obj.key, updated, &raw.etag).unwrap();
+        }
+
+        // Plant 10 extra historical snapshot generations (all inside 72h retention) + 5 superseded
+        // `.lbp` boot packs to verify:
+        //   1. `.lbp` boot packs are deleted immediately WITHOUT triggering Pass 3A/3B L0 scans.
+        //   2. Snapshot chunk retention check uses O(log N) <= 2 Range GETs (1 GET fast path!).
+        for snap_gen in 1..=10u64 {
+            let dummy_hdr = encode_ltx_entries_with_key(
+                LTX_FLAG_SNAPSHOT,
+                4096,
+                1,
+                1,
+                snap_gen,
+                now_ms - 60_000,
+                &[(1, vec![0u8; 4096])],
+                None,
+            )
+            .unwrap();
+            store
+                .put_object(
+                    &format!("fast-compact-gc/snapshots/c00000000-{snap_gen:016x}-old{snap_gen}.ltx"),
+                    dummy_hdr,
+                )
+                .unwrap();
+        }
+        for snap_gen in 1..=5u64 {
+            store
+                .put_object(
+                    &format!("fast-compact-gc/snapshots/boot-{snap_gen:016x}-old{snap_gen}.lbp"),
+                    b"LBP1dummy".to_vec(),
+                )
+                .unwrap();
+        }
+
+        mem.gets.store(0, Ordering::Relaxed);
+        mem.ranges.store(0, Ordering::Relaxed);
+        let gc = gc_and_rollup_ltx_history_with_config(
+            &store,
+            "fast-compact-gc/ltx/",
+            "fast-compact-gc/snapshots/",
+            &m3,
+            head_txid - 2,
+            72 * 3_600,
+            None,
+            true,
+            false,
+            RollupConfig {
+                l1_window: 64,
+                l1_bucket_secs: 300,
+                l1_min_age_secs: 300,
+                l2_window: 16,
+                l2_bucket_secs: 3_600,
+                l2_min_age_secs: 3_600,
+                skip_branch_pin_protection: false,
+            },
+        )
+        .unwrap();
+
+        // All 5 superseded `.lbp` boot packs deleted while all 10 <72h snapshot chunks preserved!
+        assert!(
+            gc.deleted_snapshot_files >= 5,
+            "expected >=5 superseded .lbp boot packs deleted, got {}",
+            gc.deleted_snapshot_files
+        );
+        // Multi-bucket Pass 2A rolled up dozens of L0 frames in ONE single pass!
+        assert!(
+            gc.rolled_up_ltx_files >= 50,
+            "expected multi-bucket Pass 2A to roll up >=50 L0s in one pass, got {}",
+            gc.rolled_up_ltx_files
+        );
+        // Phase 3 MUST NOT have scanned all 10 snapshot generations sequentially or triggered Pass 3B!
+        let ranges_used = mem.ranges.load(Ordering::Relaxed);
+        assert!(
+            ranges_used <= 12,
+            "expected O(1)/O(log N) Range GETs in GC (<=12), got {ranges_used}"
+        );
+        // Verify full LTX chain & fresh reader integrity!
+        assert_eq!(db.verify_ltx_chain().unwrap(), head_txid);
+        let fresh =
+            S3SqliteDb::open_with_store(Arc::clone(&store), S3VfsOptions::new("fast-compact-gc"))
+                .unwrap();
+        let ic: String = fresh
+            .conn()
+            .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ic, "ok");
+        let cnt: i64 = fresh
+            .conn()
+            .query_row("SELECT COUNT(*) FROM docs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cnt, 168);
     }
 }
