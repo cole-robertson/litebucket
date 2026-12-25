@@ -143,7 +143,7 @@ impl Http {
             generation,
             body: None,
             request_timeout: self.request_timeout,
-            quiet: None,
+            quiet: self.request_timeout,
         }
     }
 
@@ -175,7 +175,7 @@ pub(crate) struct Request {
     generation: u64,
     body: Option<Bytes>,
     request_timeout: Duration,
-    quiet: Option<Duration>,
+    quiet: Duration,
 }
 
 impl Request {
@@ -190,10 +190,10 @@ impl Request {
     }
 
     /// Give up once `limit` has passed in which the connection took no more of the body and no answer
-    /// came, instead of `request_timeout` after the start. An upload that keeps moving may take as long
+    /// came. Without this, `request_timeout` is that limit. An upload that keeps moving may take as long
     /// as it needs.
     pub(crate) fn quiet_limit(mut self, limit: Duration) -> Self {
-        self.quiet = Some(limit);
+        self.quiet = limit;
         self
     }
 
@@ -240,18 +240,10 @@ impl Request {
             what,
         };
 
-        let quiet = self.quiet;
-        let limit = self.request_timeout;
-        match exchange.next(|| match quiet {
-            Some(quiet) => sent.quiet_until(quiet),
-            None => sent.started + limit,
-        })? {
-            Event::Head(status, headers) => Ok(Response {
-                exchange,
-                status,
-                headers,
-                body_until: Instant::now() + limit,
-            }),
+        match exchange.next(|| sent.quiet_until(self.quiet))? {
+            Event::Head(status, headers) => {
+                Ok(Response { exchange, status, headers, quiet: self.request_timeout })
+            }
             Event::End(Err(e)) => Err(S3Error::Http(e)),
             Event::Data(_) | Event::End(Ok(())) => Err(exchange.broken()),
         }
@@ -356,7 +348,7 @@ pub(crate) struct Response {
     exchange: Exchange,
     status: StatusCode,
     headers: HeaderMap,
-    body_until: Instant,
+    quiet: Duration,
 }
 
 impl Response {
@@ -368,11 +360,14 @@ impl Response {
         &self.headers
     }
 
+    /// The whole body. It may take as long as it needs, but no `request_timeout` may pass without any
+    /// of it arriving.
     pub(crate) fn bytes(self) -> Result<Bytes, S3Error> {
         let mut first = Bytes::new();
         let mut all: Vec<u8> = Vec::new();
         loop {
-            match self.exchange.next(|| self.body_until)? {
+            let quiet_until = Instant::now() + self.quiet;
+            match self.exchange.next(|| quiet_until)? {
                 Event::Data(data) if first.is_empty() && all.is_empty() => first = data,
                 Event::Data(data) => {
                     if all.is_empty() {
@@ -598,6 +593,63 @@ mod tests {
         assert_eq!(limit_after(256 * 1024, 7_000), Duration::from_secs(11));
         // No path buffers more than 4 MiB, however big the upload.
         assert_eq!(limit_after(1 << 40, 0), Duration::from_secs(34));
+    }
+
+    #[test]
+    fn a_transfer_that_keeps_moving_may_outlast_the_request_timeout() {
+        const LEN: usize = 24 * 1024 * 1024;
+        const PART: usize = 256 * 1024;
+        let mut config = endpoint(|conn| {
+            let mut conn = BufReader::new(conn);
+            let request = headers(&mut conn).unwrap();
+            let mut buf = vec![0; PART];
+            if request.starts_with("put") {
+                let mut left = content_length(&request);
+                while left > 0 {
+                    left -= conn.read(&mut buf).unwrap();
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+                conn.get_mut().write_all(OK).unwrap();
+            } else {
+                write!(conn.get_mut(), "HTTP/1.1 206 OK\r\nContent-Length: {LEN}\r\n\r\n").unwrap();
+                for _ in 0..LEN / PART {
+                    conn.get_mut().write_all(&buf).unwrap();
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+            }
+        });
+        config.request_timeout_ms -= 28_000;
+        config.max_retries = 0;
+        let client = BlockingS3Client::new(config).unwrap();
+        let timed = |transfer: &(dyn Fn() + Sync)| {
+            let started = Instant::now();
+            transfer();
+            assert!(started.elapsed() > Duration::from_secs(4), "too fast: {:?}", started.elapsed());
+        };
+        std::thread::scope(|s| {
+            s.spawn(|| timed(&|| drop(client.put_if_none_match("k", vec![7; LEN]).unwrap())));
+            s.spawn(|| {
+                timed(&|| assert_eq!(client.get_range("k", 0, LEN as u64 - 1).unwrap().len(), LEN))
+            });
+        });
+    }
+
+    #[test]
+    fn a_download_that_stops_halfway_is_tried_again() {
+        let answers = AtomicUsize::new(0);
+        let mut config = endpoint(move |conn| {
+            let mut conn = BufReader::new(conn);
+            headers(&mut conn).unwrap();
+            if answers.fetch_add(1, SeqCst) == 0 {
+                conn.get_mut().write_all(&OK[..OK.len() - 1]).unwrap();
+                std::thread::sleep(Duration::from_secs(60));
+            }
+            conn.get_mut().write_all(OK).unwrap();
+        });
+        config.request_timeout_ms -= 28_000;
+        let client = BlockingS3Client::new(config).unwrap();
+        assert_eq!(client.get_object("k").unwrap().body, "hi");
+        assert!(client.metrics().snapshot().retries > 0);
     }
 
     #[test]

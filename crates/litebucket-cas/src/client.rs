@@ -28,6 +28,9 @@ pub struct S3Config {
     /// `false` uses virtual-hosted style `{bucket}.endpoint/{key}` (AWS S3).
     pub force_path_style: bool,
     pub connect_timeout_ms: u64,
+    /// How long a request may go without progress: none of the upload taken, no answer, none of the
+    /// download arriving. A transfer that keeps moving may take longer. The async [`S3Client`], which
+    /// only carries small objects, limits the whole request instead.
     pub request_timeout_ms: u64,
     pub max_retries: u32,
 }
