@@ -13,7 +13,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3MetricsSnapshot};
 use litebucket_vfs::{
-    LogicalMergeOptions, S3SqliteDb, S3VfsOptions, branch_sqlite_prefix_with_store_ttl,
+    LogicalMergeOptions, S3SqliteDb, S3VfsOptions, SnapshotManifest, branch_sqlite_prefix_with_store_ttl,
     clone_sqlite_prefix_with_store, diff_prefixes_with_store_opts, gc_expired_branches_with_store,
     merge_branch_with_store_opts, promote_branch_with_store, pull_sqlite_file_with_store,
     push_sqlite_file_with_store, shred_prefix_with_store,
@@ -614,6 +614,65 @@ fn pull_during_a_replacement() {
 #[test]
 fn clone_during_a_replacement() {
     replace(Op::Clone);
+}
+
+/// `clone --force` onto a database that is there goes the way of `push --force`, so `clone` itself doesn't
+/// set the life. It has to be a new one all the same, and whoever was reading has to notice.
+#[test]
+fn a_clone_over_a_database_starts_a_new_life() {
+    let life = |b: &Arc<Bucket>, prefix: &str| {
+        let manifest = b.store().get_object(&format!("{prefix}/manifest.json")).unwrap();
+        serde_json::from_slice::<SnapshotManifest>(&manifest.body).unwrap().life
+    };
+    let clone_over = |b: &Arc<Bucket>, to: &str| {
+        clone_sqlite_prefix_with_store(b.store(), SIBLING, to, None, None, true, None).unwrap();
+        assert_eq!(read(b, to), read(b, SIBLING));
+    };
+    for shape in SHAPES {
+        let ((objects, _), _, _) = before_replacement(Op::Pull, shape, Killer::Clone);
+        let b = Bucket::new(objects);
+        let mut lives = vec![None, life(&b, BR), life(&b, SIBLING)];
+        for _ in 0..2 {
+            clone_over(&b, BR);
+            let now = life(&b, BR);
+            assert!(!lives.contains(&now), "{shape:?}: {now:?} is not new: {lives:?}");
+            lives.push(now);
+        }
+        // A database that an app created has none.
+        let app = open(&b, COPY).unwrap();
+        app.conn().execute_batch("CREATE TABLE app (id INTEGER PRIMARY KEY)").unwrap();
+        app.compact_and_gc().unwrap();
+        drop(app);
+        assert_eq!(life(&b, COPY), None);
+        clone_over(&b, COPY);
+        assert!(!lives.contains(&life(&b, COPY)));
+
+        for op in [Op::Merge, Op::Promote, Op::Diff, Op::Pull, Op::Clone] {
+            if !shapes(op).contains(&shape) {
+                continue;
+            }
+            let (base, want, _) = before_replacement(op, shape, Killer::Clone);
+            let mut noticed = 0;
+            for at in 1.. {
+                let b = Bucket::new(base.0.clone());
+                let replacing = Arc::clone(&b);
+                let hook: Hook = Box::new(move |i, write| {
+                    if !write && i == at {
+                        kill(Killer::Clone, replacing.store());
+                    }
+                });
+                let via = b.view(false, Some(hook));
+                match run(op, &b, Arc::clone(&via), base.1) {
+                    Ok(got) => assert!(want.contains(&got), "{op:?} {shape:?}, replaced before request {at}: {got}"),
+                    Err(e) => noticed += usize::from(e.contains("deleted or replaced")),
+                }
+                if via.requests.load(SeqCst) <= at {
+                    break;
+                }
+            }
+            assert!(noticed > 0, "{op:?} {shape:?}: nobody noticed");
+        }
+    }
 }
 
 /// A refused clone leaves the database that was at its destination as it was. Without one, it leaves an
