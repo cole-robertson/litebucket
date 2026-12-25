@@ -88,7 +88,9 @@ impl TenantDbRouter {
         format!("{}/tenants/{}", self.root_prefix.trim_end_matches('/'), tenant)
     }
 
-    fn get_or_open(&self, tenant: &str) -> Result<Arc<Mutex<S3SqliteDb>>, VfsError> {
+    /// The tenant's handle, and whether this call opened it: then it has read the bucket just now and
+    /// needs no catch-up.
+    fn get_or_open(&self, tenant: &str) -> Result<(Arc<Mutex<S3SqliteDb>>, bool), VfsError> {
         let clean = sanitize_tenant_id(tenant).map_err(|e| VfsError::S3(S3Error::Config(e)))?;
         let tenant = clean.as_str();
         {
@@ -102,13 +104,13 @@ impl TenantDbRouter {
                     Arc::clone(handle)
                 };
                 g.lru.push_back((tenant.to_string(), t));
-                return Ok(h);
+                return Ok((h, false));
             }
         }
 
         // Open outside pool lock so opening tenant A never blocks tenant B!
+        // (Opening creates the bucket if it doesn't exist.)
         let s3 = BlockingS3Client::new(self.s3_cfg.clone())?;
-        s3.ensure_bucket()?;
         let mut opts = S3VfsOptions::new(self.tenant_prefix(tenant));
         opts.cache_pages = self.cache_pages_per_tenant;
         opts.encryption_key =
@@ -128,7 +130,7 @@ impl TenantDbRouter {
                 Arc::clone(existing)
             };
             g.lru.push_back((tenant.to_string(), t));
-            return Ok(h);
+            return Ok((h, false));
         }
         g.tick += 1;
         let t = g.tick;
@@ -148,7 +150,7 @@ impl TenantDbRouter {
                 break;
             }
         }
-        Ok(handle)
+        Ok((handle, true))
     }
 
     /// Execute a read against a tenant's DB (catching up from S3 so cross-node writes are immediately visible).
@@ -159,9 +161,11 @@ impl TenantDbRouter {
     {
         let router = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
-            let handle = router.get_or_open(&tenant)?;
+            let (handle, just_opened) = router.get_or_open(&tenant)?;
             let mut db = handle.lock();
-            db.catch_up()?;
+            if !just_opened {
+                db.catch_up()?;
+            }
             ensure_schema(&mut db)?;
             let out = f(db.conn())?;
             let txid = db.current_txid();
@@ -181,10 +185,12 @@ impl TenantDbRouter {
     {
         let router = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
-            let handle = router.get_or_open(&tenant)?;
+            let (handle, just_opened) = router.get_or_open(&tenant)?;
             let mut db = handle.lock();
             let fenced_before = db.stats().fenced_events;
-            db.catch_up()?;
+            if !just_opened {
+                db.catch_up()?;
+            }
             ensure_schema(&mut db)?;
             let out = db.write_with_retry(24, f)?;
             let fenced_after = db.stats().fenced_events;
@@ -230,4 +236,128 @@ fn ensure_schema(db: &mut S3SqliteDb) -> Result<(), VfsError> {
         )?;
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Bytes;
+    use axum::extract::{Query, State};
+    use axum::http::{HeaderMap, Method, StatusCode, Uri};
+    use axum::response::{IntoResponse, Response};
+    use std::collections::BTreeMap;
+
+    /// Just enough S3 for one bucket. Remembers every request.
+    #[derive(Default)]
+    struct Bucket {
+        exists: bool,
+        objects: BTreeMap<String, (Bytes, String)>,
+        log: Vec<String>,
+    }
+
+    async fn serve(
+        State(bucket): State<Arc<Mutex<Bucket>>>,
+        method: Method,
+        uri: Uri,
+        Query(query): Query<HashMap<String, String>>,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> Response {
+        let mut b = bucket.lock();
+        let key = uri.path().trim_start_matches("/bucket").trim_start_matches('/').to_string();
+        let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+        if key.is_empty() {
+            let after = query.get("start-after");
+            b.log.push(match query.get("prefix") {
+                Some(_) => format!("LIST{}", if after.is_some() { " after" } else { "" }),
+                None => format!("{method} bucket"),
+            });
+            if method == Method::PUT {
+                b.exists = true;
+            }
+            if !b.exists {
+                return (StatusCode::NOT_FOUND, "<Error><Code>NoSuchBucket</Code></Error>").into_response();
+            }
+            let mut xml = String::from("<ListBucketResult><IsTruncated>false</IsTruncated>");
+            for (k, (v, etag)) in &b.objects {
+                if k.starts_with(query.get("prefix").map_or("", |p| p)) && after.is_none_or(|a| k > a) {
+                    xml += &format!(
+                        "<Contents><Key>{k}</Key><Size>{}</Size><ETag>{etag}</ETag></Contents>",
+                        v.len()
+                    );
+                }
+            }
+            return (xml + "</ListBucketResult>").into_response();
+        }
+        b.log.push(format!("{method} {}", key.rsplit('/').next().unwrap()));
+        let found = b.objects.get(&key).cloned();
+        if method == Method::PUT {
+            let taken = header("if-none-match").is_some() && found.is_some();
+            if taken || header("if-match").is_some_and(|m| found.as_ref().is_none_or(|(_, e)| e != m)) {
+                return StatusCode::PRECONDITION_FAILED.into_response();
+            }
+            let etag = format!("\"{}\"", b.log.len());
+            b.objects.insert(key, (body, etag.clone()));
+            return ([("etag", etag)], "").into_response();
+        }
+        let Some((data, etag)) = found else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let Some((from, to)) = header("range").and_then(|r| r.strip_prefix("bytes=")?.split_once('-')) else {
+            return ([("etag", etag)], data).into_response();
+        };
+        let (from, to) = (from.parse::<usize>().unwrap(), to.parse::<usize>().unwrap().min(data.len() - 1));
+        let range = format!("bytes {from}-{to}/{}", data.len());
+        (StatusCode::PARTIAL_CONTENT, [("content-range", range)], data.slice(from..=to)).into_response()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cold_tenant_costs_one_open_and_a_warm_one_still_catches_up() {
+        let bucket = Arc::new(Mutex::new(Bucket::default()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback(serve).with_state(Arc::clone(&bucket));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let node = |id: &str| {
+            let mut cfg = S3Config::local_dev();
+            cfg.endpoint = endpoint.clone();
+            cfg.bucket = "bucket".into();
+            Arc::new(TenantDbRouter::new(id, cfg, "app", 8, 64))
+        };
+        let insert = |key: &'static str| {
+            move |c: &Connection| {
+                c.execute("INSERT INTO items (key, written_by, created_at) VALUES (?1, 'a', 'now')", [key])
+            }
+        };
+        let count = |c: &Connection| c.query_row("SELECT COUNT(*) FROM items", [], |r| r.get::<_, i64>(0));
+        let asked = || std::mem::take(&mut bucket.lock().log);
+
+        // The bucket doesn't exist yet: opening still creates it.
+        let a = node("a");
+        a.write("t1".into(), insert("one")).await.unwrap();
+        assert!(asked().iter().any(|r| r == "PUT bucket"));
+
+        // A cold tenant on another node: the manifest, one listing, the two frames. Nothing else.
+        let b = node("b");
+        assert_eq!(b.read("t1".into(), count).await.unwrap().0, 1);
+        let mut cold = asked();
+        cold.sort();
+        assert_eq!(cold, ["GET 0000000000000001.ltx", "GET 0000000000000002.ltx", "GET manifest.json", "LIST"]);
+
+        // Open already: it has to look for what other nodes wrote since.
+        a.write("t1".into(), insert("two")).await.unwrap();
+        asked();
+        assert_eq!(b.read("t1".into(), count).await.unwrap().0, 2);
+        assert!(asked().contains(&"LIST after".to_string()));
+
+        // A cold write: the open, the look at `ltx/` that comes with the write lock, the commit.
+        let c = node("c");
+        let (_, txid, retries) = c.write("t1".into(), insert("three")).await.unwrap();
+        assert_eq!((txid, retries), (4, 0));
+        let mut cold = asked();
+        cold.retain(|r| !r.starts_with("GET"));
+        cold.sort();
+        assert_eq!(cold, ["LIST", "LIST after", "PUT 0000000000000004.ltx"]);
+        assert_eq!(b.read("t1".into(), count).await.unwrap().0, 3);
+    }
 }

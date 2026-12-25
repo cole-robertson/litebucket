@@ -68,6 +68,11 @@ pub trait BlockingObjectStore: Send + Sync {
         }
         Ok(items)
     }
+    /// First page of `list_prefix` (1,000 keys on S3) and whether more keys follow, for callers that
+    /// can skip ahead with `list_prefix_after`. Defaults to the whole listing.
+    fn list_prefix_first_page(&self, prefix: &str) -> Result<(Vec<ListedObject>, bool), S3Error> {
+        Ok((self.list_prefix(prefix)?, false))
+    }
     fn metrics_snapshot(&self) -> S3MetricsSnapshot;
     fn reset_metrics(&self);
     /// Whether callers may fan out independent read requests concurrently across OS threads.
@@ -133,6 +138,9 @@ impl BlockingObjectStore for BlockingS3Client {
         start_after: Option<&str>,
     ) -> Result<Vec<ListedObject>, S3Error> {
         BlockingS3Client::list_prefix_after(self, prefix, start_after)
+    }
+    fn list_prefix_first_page(&self, prefix: &str) -> Result<(Vec<ListedObject>, bool), S3Error> {
+        BlockingS3Client::list_prefix_first_page(self, prefix)
     }
     fn metrics_snapshot(&self) -> S3MetricsSnapshot {
         self.metrics().snapshot()

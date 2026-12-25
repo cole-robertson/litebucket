@@ -11,7 +11,7 @@ use chrono::Utc;
 use parking_lot::{Condvar, Mutex, RwLock};
 use rusqlite::ffi;
 use rusqlite::{Connection, OpenFlags};
-use litebucket_cas::{BlockingObjectStore, BlockingS3Client, S3Config, S3Error, S3MetricsSnapshot};
+use litebucket_cas::{BlockingObjectStore, BlockingS3Client, ListedObject, S3Config, S3Error, S3MetricsSnapshot};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{debug, info, warn};
@@ -26,6 +26,7 @@ use crate::ltx::{
     decode_ltx_pages_with_key, encode_boot_pack, encode_chunk_commit_ltx,
     encode_ltx_entries_with_key, encode_ltx_with_key, page_checksum, verify_full_ltx,
 };
+use crate::open_frames::{FETCHES, check_no_gap, finish_listing};
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, PageIndex, PageLocation, SnapshotChunk};
 
 #[path = "overlay.rs"]
@@ -1067,6 +1068,7 @@ pub struct VfsMutantHooks {
     pub skip_batched_should_flush_rollback_suppression: bool,
     pub skip_rekey_hotlist_clamp: bool,
     pub disable_branch_pin_protection: bool,
+    pub skip_open_gap_check: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1210,7 +1212,8 @@ struct WriteLockRecord {
 struct PrefetchedPrefixList {
     fetched_at: Instant,
     manifest_obj: Option<litebucket_cas::ObjectData>,
-    ltx_objects: Vec<litebucket_cas::ListedObject>,
+    ltx_objects: Vec<ListedObject>,
+    ltx_truncated: bool,
 }
 
 fn prefetched_lists() -> &'static parking_lot::Mutex<HashMap<(String, String), PrefetchedPrefixList>> {
@@ -1242,7 +1245,7 @@ pub fn s3_prefix_exists_and_prefetch(
     let (manifest_res, list_res) = if store.supports_parallel_io() {
         std::thread::scope(|s| {
             let h_manifest = s.spawn(|| store.get_object(&manifest_key));
-            let h_list = s.spawn(|| store.list_prefix(&ltx_prefix));
+            let h_list = s.spawn(|| store.list_prefix_first_page(&ltx_prefix));
             (
                 h_manifest.join().expect("prefetch manifest thread panicked"),
                 h_list.join().expect("prefetch list thread panicked"),
@@ -1251,8 +1254,8 @@ pub fn s3_prefix_exists_and_prefetch(
     } else {
         let m = store.get_object(&manifest_key);
         let l = match &m {
-            Ok(_) | Err(S3Error::NotFound(_)) => store.list_prefix(&ltx_prefix),
-            Err(_) => Ok(Vec::new()),
+            Ok(_) | Err(S3Error::NotFound(_)) => store.list_prefix_first_page(&ltx_prefix),
+            Err(_) => Ok((Vec::new(), false)),
         };
         (m, l)
     };
@@ -1262,7 +1265,7 @@ pub fn s3_prefix_exists_and_prefetch(
         Err(S3Error::NotFound(_)) => None,
         Err(e) => return Err(VfsError::S3(e)),
     };
-    let ltx_objects = list_res?;
+    let (ltx_objects, ltx_truncated) = list_res?;
     if manifest_obj.is_none() && ltx_objects.is_empty() {
         return Ok(false);
     }
@@ -1282,6 +1285,7 @@ pub fn s3_prefix_exists_and_prefetch(
                 fetched_at: now,
                 manifest_obj,
                 ltx_objects,
+                ltx_truncated,
             },
         );
     }
@@ -1301,7 +1305,7 @@ pub fn invalidate_prefetched_prefix(prefix: &str) {
 
 type PrefetchedWave1 = (
     Option<litebucket_cas::ObjectData>,
-    Vec<litebucket_cas::ListedObject>,
+    (Vec<ListedObject>, bool),
 );
 
 fn take_prefetched_list(bucket: &str, prefix_slash: &str) -> Option<PrefetchedWave1> {
@@ -1312,7 +1316,7 @@ fn take_prefetched_list(bucket: &str, prefix_slash: &str) -> Option<PrefetchedWa
         .lock()
         .remove(&(bucket.to_string(), prefix_slash.to_string()))?;
     if entry.fetched_at.elapsed() < PREFETCH_LIST_TTL {
-        Some((entry.manifest_obj, entry.ltx_objects))
+        Some((entry.manifest_obj, (entry.ltx_objects, entry.ltx_truncated)))
     } else {
         None
     }
@@ -1680,6 +1684,7 @@ impl DbInner {
         self.page_size = hdr.page_size as usize;
         self.page_index.set_page_size(self.page_size);
         self.dirty_pages.set_page_size(self.page_size);
+        let truncates = frame_truncates(self.commit_pages, hdr, pgnos);
         self.commit_pages = hdr.commit_pages;
         self.current_txid = hdr.max_txid;
         // Mix payload CRC64 + timestamp into the per-object L2 cache tag so shredding & recreating
@@ -1710,9 +1715,11 @@ impl DbInner {
                 self.last_committed_change_counter = None;
             }
         }
-        self.page_index.retain_up_to(self.commit_pages);
-        if !self.mutant_hooks.skip_cache_invalidation {
-            self.cache.invalidate_above(self.commit_pages);
+        if truncates {
+            self.page_index.retain_up_to(self.commit_pages);
+            if !self.mutant_hooks.skip_cache_invalidation {
+                self.cache.invalidate_above(self.commit_pages);
+            }
         }
         self.pager_reset_gen = self.pager_reset_gen.wrapping_add(1);
         self.sync_fast_read();
@@ -1886,7 +1893,26 @@ impl DbInner {
     /// Cold-boot index load: reads manifest (if present and compatible with pin_txid) + any newer LTX headers.
     /// For chunked snapshots (`manifest.chunks` non-empty), ZERO snapshot chunk headers need to be
     /// fetched on cold boot — O(1) RAM page table & 2 WAN RTTs even on a 9 GB–100 GB database!
+    ///
+    /// Starts over when a compaction deleted frames it was about to read, unless the last try already
+    /// began from the same manifest: then those frames are really gone.
     fn load_initial_index(&mut self) -> Result<(), VfsError> {
+        let mut tried = None;
+        for _ in 0..8 {
+            match self.load_index() {
+                Err(VfsError::S3(S3Error::NotFound(gone)))
+                    if tried.as_ref() != Some(&self.last_manifest_etag) =>
+                {
+                    warn!(prefix = %self.prefix, %gone, "history moved while opening; starting over");
+                    tried = Some(self.last_manifest_etag.clone());
+                }
+                res => return res,
+            }
+        }
+        self.load_index()
+    }
+
+    fn load_index(&mut self) -> Result<(), VfsError> {
         let had_prior_state = self.current_txid > 0 || self.commit_pages > 0;
         self.page_index.clear();
         self.cache.clear();
@@ -1931,7 +1957,7 @@ impl DbInner {
                     let lk = lock_key.clone();
                     let (m, l, w) = std::thread::scope(|s| {
                         let h_manifest = s.spawn(move || s3_a.get_object(&mk));
-                        let h_list = s.spawn(move || s3_b.list_prefix(&lp));
+                        let h_list = s.spawn(move || s3_b.list_prefix_first_page(&lp));
                         let h_lock = s.spawn(move || s3_c.get_object(&lk));
                         (
                             h_manifest.join().expect("manifest thread panicked"),
@@ -1947,7 +1973,7 @@ impl DbInner {
                 } else {
                     std::thread::scope(|s| {
                         let h_manifest = s.spawn(move || s3_a.get_object(&mk));
-                        let h_list = s.spawn(move || s3_b.list_prefix(&lp));
+                        let h_list = s.spawn(move || s3_b.list_prefix_first_page(&lp));
                         (
                             h_manifest.join().expect("manifest thread panicked"),
                             h_list.join().expect("list thread panicked"),
@@ -1957,8 +1983,8 @@ impl DbInner {
             } else {
                 let m = self.s3.get_object(&manifest_key);
                 let l = match &m {
-                    Err(S3Error::NotFound(_)) | Ok(_) => self.s3.list_prefix(&ltx_prefix),
-                    Err(_) => Ok(Vec::new()),
+                    Err(S3Error::NotFound(_)) | Ok(_) => self.s3.list_prefix_first_page(&ltx_prefix),
+                    Err(_) => Ok((Vec::new(), false)),
                 };
                 (m, l)
             };
@@ -2033,8 +2059,8 @@ impl DbInner {
             usable_manifest = Some(ov.clone());
         }
 
-        let mut objects = list_res?;
-        objects.sort_by(|a, b| a.key.cmp(&b.key));
+        let base_txid = usable_manifest.as_ref().map(|m| m.snapshot_txid).unwrap_or(0);
+        let objects = finish_listing(self.s3.as_ref(), &ltx_prefix, list_res?, base_txid)?;
 
         // Brand-new envelope-encrypted DB (no manifest.json and no LTX frames yet):
         // generate a random 256-bit DEK wrapped by the user's KEK so all future KEK rotations take 1 PUT!
@@ -2054,7 +2080,6 @@ impl DbInner {
             self.manifest_dek_persisted = false;
         }
 
-        let base_txid = usable_manifest.as_ref().map(|m| m.snapshot_txid).unwrap_or(0);
         let mut items_to_fetch: Vec<(String, Option<u64>)> = Vec::new();
         let mut has_legacy_snapshot = false;
         let mut has_inline_chunk = false;
@@ -2216,6 +2241,9 @@ impl DbInner {
                     Vec::new()
                 }
             };
+            if !self.mutant_hooks.skip_open_gap_check {
+                check_no_gap(&ltx_prefix, base_txid, fetched.iter().map(|(hdr, ..)| hdr))?;
+            }
             for (idx, (hdr, pgnos, inline_body)) in fetched.into_iter().enumerate() {
                 let key = &items_to_fetch[idx].0;
                 if has_inline_chunk && idx == 0 {
@@ -2228,15 +2256,6 @@ impl DbInner {
                         inline_bodies.insert(key.clone(), body);
                     }
                     continue;
-                }
-                if self.pin_txid.is_some()
-                    && hdr.min_txid > self.current_txid.saturating_add(1)
-                    && !hdr.is_chunk_commit()
-                    && !hdr.is_snapshot()
-                {
-                    return Err(VfsError::S3(S3Error::Config(
-                        "gap in pinned LTX history".into(),
-                    )));
                 }
                 if hdr.is_chunk_commit() {
                     let body = match inline_body {
@@ -5214,45 +5233,15 @@ fn fetch_ltx_entries_batch(
     s3: &Arc<dyn BlockingObjectStore>,
     items: &[(String, Option<u64>)],
 ) -> Result<Vec<FetchedLtxEntry>, VfsError> {
-    if items.is_empty() {
-        return Ok(Vec::new());
-    }
-    if items.len() == 1 || !s3.supports_parallel_io() {
-        let mut out = Vec::with_capacity(items.len());
-        for (k, sz) in items {
-            out.push(fetch_ltx_entry_store(s3.as_ref(), k, *sz)?);
-        }
-        return Ok(out);
-    }
+    FETCHES.fetch_all(s3.supports_parallel_io(), items.len(), |i| {
+        fetch_ltx_entry_store(s3.as_ref(), &items[i].0, items[i].1)
+    })
+}
 
-    let workers = items.len().min(12);
-    let next_idx = AtomicUsize::new(0);
-    let slots: Vec<Mutex<Option<Result<FetchedLtxEntry, VfsError>>>> =
-        (0..items.len()).map(|_| Mutex::new(None)).collect();
-
-    std::thread::scope(|s| {
-        for _ in 0..workers {
-            let s3 = Arc::clone(s3);
-            let next_idx = &next_idx;
-            let slots = &slots;
-            s.spawn(move || loop {
-                let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                if i >= items.len() {
-                    break;
-                }
-                let (ref k, sz) = items[i];
-                let res = fetch_ltx_entry_store(s3.as_ref(), k, sz);
-                *slots[i].lock() = Some(res);
-            });
-        }
-    });
-
-    let mut out = Vec::with_capacity(items.len());
-    for slot in slots {
-        let res = slot.into_inner().expect("missing fetched LTX entry")?;
-        out.push(res);
-    }
-    Ok(out)
+/// Whether applying this frame can leave pages past the end of the database in an index or cache that
+/// held none: it shrinks the database, or carries such pages itself.
+fn frame_truncates(commit_pages: u32, hdr: &LtxHeader, pgnos: &[u32]) -> bool {
+    hdr.commit_pages < commit_pages || pgnos.iter().any(|&pg| pg > hdr.commit_pages)
 }
 
 pub(crate) fn fetch_ltx_headers_batch_pub(
@@ -5266,44 +5255,9 @@ fn fetch_ltx_headers_batch(
     s3: &Arc<dyn BlockingObjectStore>,
     keys: &[String],
 ) -> Result<Vec<(LtxHeader, Vec<u32>)>, VfsError> {
-    if keys.is_empty() {
-        return Ok(Vec::new());
-    }
-    if keys.len() == 1 || !s3.supports_parallel_io() {
-        let mut out = Vec::with_capacity(keys.len());
-        for k in keys {
-            out.push(fetch_ltx_header_and_index_store(s3.as_ref(), k)?);
-        }
-        return Ok(out);
-    }
-
-    let workers = keys.len().min(12);
-    let next_idx = AtomicUsize::new(0);
-    type LtxHeaderSlot = Mutex<Option<Result<(LtxHeader, Vec<u32>), VfsError>>>;
-    let slots: Vec<LtxHeaderSlot> = (0..keys.len()).map(|_| Mutex::new(None)).collect();
-
-    std::thread::scope(|s| {
-        for _ in 0..workers {
-            let s3 = Arc::clone(s3);
-            let next_idx = &next_idx;
-            let slots = &slots;
-            s.spawn(move || loop {
-                let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                if i >= keys.len() {
-                    break;
-                }
-                let res = fetch_ltx_header_and_index_store(s3.as_ref(), &keys[i]);
-                *slots[i].lock() = Some(res);
-            });
-        }
-    });
-
-    let mut out = Vec::with_capacity(keys.len());
-    for slot in slots {
-        let res = slot.into_inner().expect("missing fetched LTX header")?;
-        out.push(res);
-    }
-    Ok(out)
+    FETCHES.fetch_all(s3.supports_parallel_io(), keys.len(), |i| {
+        fetch_ltx_header_and_index_store(s3.as_ref(), &keys[i])
+    })
 }
 
 type CoalescedPageRun = (Arc<str>, u64, u64, PageLocation, usize, Vec<(u32, u64)>);
@@ -9242,7 +9196,7 @@ fn fetch_full_index_off_lock(
         let lp = ltx_prefix.to_string();
         std::thread::scope(|s| {
             let h_manifest = s.spawn(move || s3_a.get_object(&mk));
-            let h_list = s.spawn(move || s3_b.list_prefix(&lp));
+            let h_list = s.spawn(move || s3_b.list_prefix_first_page(&lp));
             (
                 h_manifest.join().expect("bg reload manifest thread panicked"),
                 h_list.join().expect("bg reload list thread panicked"),
@@ -9251,8 +9205,8 @@ fn fetch_full_index_off_lock(
     } else {
         let m = s3.get_object(manifest_key);
         let l = match &m {
-            Err(S3Error::NotFound(_)) | Ok(_) => s3.list_prefix(ltx_prefix),
-            Err(_) => Ok(Vec::new()),
+            Err(S3Error::NotFound(_)) | Ok(_) => s3.list_prefix_first_page(ltx_prefix),
+            Err(_) => Ok((Vec::new(), false)),
         };
         (m, l)
     };
@@ -9269,8 +9223,8 @@ fn fetch_full_index_off_lock(
         Err(e) => return Err(VfsError::S3(e)),
     };
 
-    let mut objects = list_res?;
-    objects.sort_by(|a, b| a.key.cmp(&b.key));
+    let base_txid = usable_manifest.as_ref().map(|m| m.snapshot_txid).unwrap_or(0);
+    let objects = finish_listing(s3.as_ref(), ltx_prefix, list_res?, base_txid)?;
 
     let mut page_size = DEFAULT_PAGE_SIZE;
     let mut commit_pages = 0u32;
@@ -9281,7 +9235,6 @@ fn fetch_full_index_off_lock(
     let mut inline_bodies: HashMap<String, bytes::Bytes> = HashMap::new();
     let mut inline_candidate_pgnos: Vec<u32> = Vec::new();
 
-    let base_txid = usable_manifest.as_ref().map(|m| m.snapshot_txid).unwrap_or(0);
     let mut items_to_fetch: Vec<(String, Option<u64>)> = Vec::new();
     let mut has_legacy_snapshot = false;
     let mut has_inline_chunk = false;
@@ -9364,6 +9317,7 @@ fn fetch_full_index_off_lock(
 
     if !items_to_fetch.is_empty() {
         let fetched = fetch_ltx_entries_batch(s3, &items_to_fetch)?;
+        check_no_gap(ltx_prefix, base_txid, fetched.iter().map(|(hdr, ..)| hdr))?;
         for (idx, (hdr, pgnos, inline_body)) in fetched.into_iter().enumerate() {
             let key = &items_to_fetch[idx].0;
             if has_inline_chunk && idx == 0 {
@@ -9401,6 +9355,7 @@ fn fetch_full_index_off_lock(
             } else {
                 page_size = hdr.page_size as usize;
                 page_index.set_page_size(page_size);
+                let truncates = frame_truncates(commit_pages, &hdr, &pgnos);
                 commit_pages = hdr.commit_pages;
                 current_txid = hdr.max_txid;
                 let tag = hdr.payload_crc64 ^ (hdr.timestamp_ms as u64);
@@ -9417,7 +9372,9 @@ fn fetch_full_index_off_lock(
                         hdr.is_snapshot(),
                     );
                 }
-                page_index.retain_up_to(commit_pages);
+                if truncates {
+                    page_index.retain_up_to(commit_pages);
+                }
                 if let Some(body) = inline_body {
                     inline_candidate_pgnos.extend(pgnos.iter().copied());
                     inline_bodies.insert(key.clone(), body);
@@ -14862,6 +14819,10 @@ unsafe fn register_s3ltx_vfs() {
 }
 
 #[cfg(test)]
+#[path = "open_tests.rs"]
+mod open_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use bytes::Bytes;
@@ -15511,7 +15472,7 @@ mod tests {
         let (manifest_obj, prefetched_ltx) =
             take_prefetched_list("test-bucket", "inline-warm/").expect("prefetched list must be stashed");
         assert!(manifest_obj.is_none());
-        assert_eq!(prefetched_ltx.len(), 3);
+        assert_eq!(prefetched_ltx.0.len(), 3);
         // Single-use: a second take must return None.
         assert!(take_prefetched_list("test-bucket", "inline-warm/").is_none());
 
@@ -15714,7 +15675,7 @@ mod tests {
             prefetched_manifest.is_some(),
             "s3_prefix_exists_and_prefetch must prefetch manifest.json body in parallel with ltx/ LIST"
         );
-        assert!(!prefetched_ltx.is_empty());
+        assert!(!prefetched_ltx.0.is_empty());
 
         store.reset_metrics();
         let mut reader_opts = S3VfsOptions::new("compacted-inline");

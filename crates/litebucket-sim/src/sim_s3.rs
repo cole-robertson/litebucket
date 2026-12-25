@@ -365,3 +365,51 @@ impl BlockingObjectStore for NodeS3View {
         g.stats = SimS3Stats::default();
     }
 }
+
+/// A view that lets something else happen in the bucket after the manifest is read, before the first
+/// listing of `ltx/` is answered.
+pub struct MidOpenView {
+    pub view: Arc<NodeS3View>,
+    #[allow(clippy::type_complexity)]
+    pub before_list: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl BlockingObjectStore for MidOpenView {
+    fn ensure_bucket(&self) -> Result<(), S3Error> {
+        self.view.ensure_bucket()
+    }
+    fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
+        self.view.get_object(key)
+    }
+    fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Bytes, S3Error> {
+        self.view.get_range(key, start, end_inclusive)
+    }
+    fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+        self.view.put_object(key, body)
+    }
+    fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+        self.view.put_if_none_match(key, body)
+    }
+    fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error> {
+        self.view.put_if_match(key, body, etag)
+    }
+    fn delete_object(&self, key: &str) -> Result<(), S3Error> {
+        self.view.delete_object(key)
+    }
+    fn list_prefix(&self, prefix: &str) -> Result<Vec<ListedObject>, S3Error> {
+        let hook = self.before_list.lock().take();
+        if let Some(run) = hook {
+            run();
+        }
+        self.view.list_prefix(prefix)
+    }
+    fn supports_parallel_io(&self) -> bool {
+        self.view.supports_parallel_io()
+    }
+    fn metrics_snapshot(&self) -> S3MetricsSnapshot {
+        self.view.metrics_snapshot()
+    }
+    fn reset_metrics(&self) {
+        self.view.reset_metrics()
+    }
+}

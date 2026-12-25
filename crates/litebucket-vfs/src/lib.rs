@@ -7,6 +7,7 @@ pub mod litestream;
 pub mod local_branch;
 pub mod logical;
 pub mod ltx;
+mod open_frames;
 pub mod ops;
 pub mod overlay_logic;
 pub mod overlay_store;

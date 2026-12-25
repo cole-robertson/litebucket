@@ -62,6 +62,12 @@ impl BlockingObjectStore for ReadOnly {
     fn list_prefix(&self, k: &str) -> Result<Vec<ListedObject>, S3Error> {
         self.backend()?.list_prefix(k)
     }
+    fn list_prefix_after(&self, k: &str, after: Option<&str>) -> Result<Vec<ListedObject>, S3Error> {
+        self.backend()?.list_prefix_after(k, after)
+    }
+    fn list_prefix_first_page(&self, k: &str) -> Result<(Vec<ListedObject>, bool), S3Error> {
+        self.backend()?.list_prefix_first_page(k)
+    }
     fn ensure_bucket(&self) -> Result<(), S3Error> {
         Err(Self::denied())
     }
