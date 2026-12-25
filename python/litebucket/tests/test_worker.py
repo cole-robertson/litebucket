@@ -377,6 +377,35 @@ class TestWorker(unittest.TestCase):
         litebucket.LocalBranchRepo.init(self.db)
         app.close()
 
+    def test_a_restored_database_is_backed_up_while_the_app_writes_without_a_pause(self) -> None:
+        app = self.app("""
+            wait_for(lambda s: s["total_syncs"] >= 1)
+            rep.stop()
+            new = db + "-new"
+            rep = litebucket.start_replicator({"dbs": [{"path": new, "prefix": prefix}], "interval_ms": 50, "auto_restore": True})
+            wait_for(lambda s: os.path.exists(new))
+            app = sqlite3.connect(new, timeout=20, isolation_level=None)  # It never asks for WAL.
+            print(app.execute("PRAGMA journal_mode").fetchone()[0], flush=True)
+            while True: app.execute("INSERT INTO t DEFAULT VALUES")
+        """)
+        self.addCleanup(app.communicate)
+        self.addCleanup(app.kill)
+        assert app.stdout is not None
+        mode = app.stdout.readline()
+
+        def rows_in_the_backup() -> int:
+            cloud = litebucket.open_database(self.prefix, read_only=True, disk_cache_mb=0)
+            count = cloud.execute("SELECT count(*) FROM t").fetchone()[0]
+            cloud.close()
+            return count
+
+        for _ in range(5):
+            before, end = rows_in_the_backup(), time.time() + 5
+            while rows_in_the_backup() == before:
+                self.assertLess(time.time(), end, "the backup stands still while the app writes")
+        self.assertIsNone(app.poll(), "the app has to be still writing")
+        self.assertEqual(mode, "wal\n")
+
     def test_a_damaged_backup_is_not_restored(self) -> None:
         app = self.app("""
             app.execute("CREATE TABLE other (v)")
