@@ -382,7 +382,9 @@ fn a_compaction_that_cannot_read_the_manifest_fails() {
                     let there = b.objects.lock().unwrap()[MANIFEST].clone();
                     for _ in 0..20 {
                         let v = if matches!(app, BigCommits) { "randomblob(100000)" } else { "'app'" };
-                        let _ = db.conn().execute_batch(&format!("INSERT INTO t (v) VALUES ({v})"));
+                        if db.conn().execute_batch(&format!("INSERT INTO t (v) VALUES ({v})")).is_err() {
+                            break; // Every refused commit takes five seconds.
+                        }
                     }
                     let _ = db.flush();
                     assert!(db.compact_and_gc().is_err(), "{case}: the compaction said OK");
