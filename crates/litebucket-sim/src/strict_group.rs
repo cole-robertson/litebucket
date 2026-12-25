@@ -29,7 +29,8 @@ enum Fate {
     Lands,
     /// Lands, but every answer is a 503.
     AnswerLost,
-    /// Every attempt is refused.
+    /// Every attempt is refused, and then the bucket works again: a transaction that was staged on
+    /// top could now be uploaded without the one below it.
     Refused,
     /// A writer that ignores the lease takes the txid.
     Overtaken,
@@ -267,14 +268,15 @@ impl StrictGroupPhase<'_> {
                     }
                 }
                 s3.release_ltx_put_pause();
+                let first = early.or_else(|| rx.recv().ok());
+                s3.set_faults(SimFaultConfig::default());
                 let mut results = vec![false; n];
-                for (w, told_ok) in early.into_iter().chain(rx) {
+                for (w, told_ok) in first.into_iter().chain(rx) {
                     results[w] = told_ok;
                 }
                 results
             });
             next_id += i64::from(them.is_some());
-            s3.set_faults(SimFaultConfig::default());
 
             let lands = matches!(fate, Fate::Lands | Fate::AnswerLost | Fate::HandedOver);
             for (w, ((id, sql), told_ok)) in plan.iter().zip(&results).enumerate() {
