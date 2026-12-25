@@ -40,6 +40,7 @@ use crate::logical::{
 };
 use crate::ops::format_ts_iso;
 use crate::vfs::VfsError;
+use crate::wip_copy::WipCopy;
 
 thread_local! {
     /// Thread-local test fault-injection toggle to deterministically simulate `EIO` on durable
@@ -587,18 +588,10 @@ impl LocalBranchRepo {
         rows.collect::<Result<Vec<_>, _>>().map_err(VfsError::from)
     }
 
-    /// Sweep orphan `.tmp-snap-*` / `.tmp-br-*` files left behind by a mid-operation crash.
+    /// Remove unfinished copies that a crashed process left behind, and only those.
     fn sweep_orphan_tmp_files(&self) {
         for dir in [self.revisions_dir(), self.branches_dir()] {
-            if let Ok(entries) = fs::read_dir(dir) {
-                for ent in entries.flatten() {
-                    if let Some(name) = ent.file_name().to_str()
-                        && (name.starts_with(".tmp-snap-") || name.starts_with(".tmp-br-"))
-                    {
-                        let _ = fs::remove_file(ent.path());
-                    }
-                }
-            }
+            crate::wip_copy::sweep(&dir);
         }
     }
 
@@ -4791,10 +4784,11 @@ fn capture_consistent_snapshot_with_conn(
         )))
     })?;
     fs::create_dir_all(parent).map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
-    let tmp = parent.join(format!(
-        ".tmp-snap-{}.sqlite3",
-        uuid::Uuid::new_v4().simple()
-    ));
+    // Keeps other processes from sweeping `tmp`, and removes it if we return early.
+    let wip = WipCopy::new_in(parent).map_err(|e| {
+        VfsError::S3(S3Error::Config(format!("cannot write in '{}': {e}", parent.display())))
+    })?;
+    let tmp = wip.path().to_path_buf();
 
     // Fast zero-copy OS reflink (`FICLONE` / `clonefile`) path:
     //
@@ -4920,10 +4914,11 @@ fn clone_immutable_snapshot_to_writable(
         VfsError::S3(S3Error::Config("branch path has no parent dir".into()))
     })?;
     fs::create_dir_all(parent).map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
-    let tmp = parent.join(format!(
-        ".tmp-br-{}.sqlite3",
-        uuid::Uuid::new_v4().simple()
-    ));
+    // Keeps other processes from sweeping `tmp`, and removes it if we return early.
+    let wip = WipCopy::new_in(parent).map_err(|e| {
+        VfsError::S3(S3Error::Config(format!("cannot write in '{}': {e}", parent.display())))
+    })?;
+    let tmp = wip.path().to_path_buf();
 
     let (strategy, bytes_copied) = if try_fs_reflink(src_snap, &tmp).unwrap_or(false) {
         if let Err(e) = sync_file(&tmp) {

@@ -1,0 +1,332 @@
+//! Unfinished database copies in `.litebucket/<db>/{revisions,branches}`: written under a hidden
+//! name, renamed into place once complete, and swept up if their process died.
+//!
+//! A copy is `.wip-<id>.sqlite3`. Beside it, from before it exists until after it is renamed or
+//! removed, its writer holds an OS lock (`flock`) on `.wip-<id>.lock`. The OS drops that lock when
+//! the writer dies, however it dies, so a sweep may remove a copy exactly when it can take its lock.
+//!
+//! - The lock is on a file of its own because closing ANY descriptor of a database drops all the
+//!   POSIX locks SQLite holds on it in this process.
+//! - A copy without a lock file is never swept. That is how a writer says that its lock would mean
+//!   nothing to others: see [`only_this_machine_writes`].
+//! - Releases up to 0.8.0 use `.tmp-snap-*` and `.tmp-br-*`, and delete all files with those names
+//!   whenever they open a repo. They leave `.wip-*` alone.
+
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io;
+use std::path::{Path, PathBuf};
+
+const PREFIX: &str = ".wip-";
+const LOCK_EXT: &str = ".lock";
+const OLD_PREFIXES: [&str; 2] = [".tmp-snap-", ".tmp-br-"];
+
+/// The right to write one unfinished copy. Dropping it removes the copy, unless it was renamed.
+pub(crate) struct WipCopy {
+    path: PathBuf,
+    lock: Option<(PathBuf, File)>,
+}
+
+impl WipCopy {
+    /// Reserve a name in `dir`. The file itself is for the caller to create.
+    pub(crate) fn new_in(dir: &Path) -> io::Result<Self> {
+        let new_id = || format!("{PREFIX}{}", uuid::Uuid::new_v4().simple());
+        if only_this_machine_writes(dir) {
+            // More than one round only if a sweep hits the instant between create and lock.
+            for _ in 0..100 {
+                let id = new_id();
+                let lock_path = dir.join(format!("{id}{LOCK_EXT}"));
+                let lock = OpenOptions::new().write(true).create_new(true).open(&lock_path)?;
+                let locked = lock.try_lock();
+                // A sweep that locked the file first has removed it, or is about to. If it is still
+                // there once we hold the lock, no sweep can touch it or the copy.
+                if locked.is_ok() && lock_path.exists() {
+                    let path = dir.join(format!("{id}.sqlite3"));
+                    return Ok(Self { path, lock: Some((lock_path, lock)) });
+                }
+                let _ = fs::remove_file(&lock_path);
+                if let Err(TryLockError::Error(_)) = locked {
+                    break; // No locks here after all: go without, under a name never locked.
+                }
+            }
+        }
+        Ok(Self { path: dir.join(format!("{}.sqlite3", new_id())), lock: None })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for WipCopy {
+    fn drop(&mut self) {
+        // The lock file goes last, and is unlocked (closed) after that.
+        if remove_copy(&self.path).is_ok()
+            && let Some((lock_path, _)) = &self.lock
+        {
+            let _ = fs::remove_file(lock_path);
+        }
+    }
+}
+
+/// Remove the unfinished copies in `dir` whose writer is dead. Leaves alone whatever it can't judge.
+pub(crate) fn sweep(dir: &Path) {
+    if !only_this_machine_writes(dir) {
+        return;
+    }
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if OLD_PREFIXES.iter().any(|p| name.starts_with(p)) {
+            if !is_open_somewhere(&entry.path()) {
+                let _ = fs::remove_file(entry.path());
+            }
+        } else if name.starts_with(PREFIX)
+            && let Some(id) = name.strip_suffix(LOCK_EXT)
+            && let Ok(lock) = File::open(entry.path())
+            && lock.try_lock().is_ok()
+            && remove_copy(&dir.join(format!("{id}.sqlite3"))).is_ok()
+        {
+            // Still locked, so its writer can't start on this name. Ids are never used twice.
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Remove a copy and the files SQLite may have put beside it.
+fn remove_copy(path: &Path) -> io::Result<()> {
+    for suffix in ["", "-journal", "-wal", "-shm"] {
+        let mut file = path.as_os_str().to_os_string();
+        file.push(suffix);
+        match fs::remove_file(PathBuf::from(file)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Whether `dir` is on a filesystem that only one running kernel can have mounted, so that every
+/// process that could be writing here sees the same locks (containers included). Over a network or
+/// a host-to-VM share, a lock can look free while its holder is alive on the other side. A
+/// filesystem we don't know counts as shared.
+fn only_this_machine_writes(dir: &Path) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(dir) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let mut st = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+        // SAFETY: a NUL-terminated path and a buffer of the right type; all-zero bytes are a valid
+        // `statfs`, so it is initialized whether or not the call fills it in.
+        let (rc, st) = unsafe { (libc::statfs(dir.as_ptr(), st.as_mut_ptr()), st.assume_init()) };
+        #[cfg(target_os = "linux")]
+        let local = matches!(
+            st.f_type as u32,
+            0xEF53            // ext2, ext3, ext4
+                | 0x5846_5342 // xfs
+                | 0x9123_683E // btrfs
+                | 0xF2F5_2010 // f2fs
+                | 0x2FC1_2FC1 // zfs
+                | 0xCA45_1A4E // bcachefs
+                | 0x794C_7630 // overlayfs
+                | 0x0102_1994 // tmpfs
+        );
+        #[cfg(target_os = "macos")]
+        // SAFETY: the kernel NUL-terminates this fixed-size name, and zeroed bytes are a valid "".
+        let local = matches!(
+            unsafe { std::ffi::CStr::from_ptr(st.f_fstypename.as_ptr()) }.to_bytes(),
+            b"apfs" | b"hfs"
+        );
+        rc == 0 && local
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = dir;
+        false
+    }
+}
+
+/// Whether any process has a file of an older release open, which then is still being written: those
+/// releases take no lock we could try. Linux only grants a write lease on a file nobody else has
+/// open. Elsewhere we can't ask, and treat the file as abandoned, as those releases do.
+fn is_open_somewhere(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        const F_SETSIG: libc::c_int = 10;
+        let Ok(file) = File::open(path) else { return true };
+        // SAFETY: fcntl on a descriptor we own. If someone opens the file before we close it, the
+        // kernel signals us: ask for SIGURG, which is ignored by default. SIGIO would kill us.
+        unsafe {
+            libc::fcntl(file.as_raw_fd(), F_SETSIG, libc::SIGURG) != 0
+                || libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK) != 0
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    struct Dir(PathBuf);
+    impl Dir {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("lb-wip-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&dir).unwrap();
+            assert!(only_this_machine_writes(&dir), "run these tests on a local filesystem");
+            Self(dir)
+        }
+        fn names(&self) -> Vec<String> {
+            let mut names: Vec<_> = fs::read_dir(&self.0)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        }
+    }
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+        PathBuf::from(format!("{}{suffix}", path.display()))
+    }
+
+    /// What `SIGKILL` leaves: the files stay, the descriptor (and so the lock) goes.
+    fn die(mut copy: WipCopy) -> PathBuf {
+        drop(copy.lock.take());
+        let path = copy.path.clone();
+        std::mem::forget(copy);
+        path
+    }
+
+    #[test]
+    fn a_sweep_in_the_same_process_spares_live_copies_and_removes_dead_ones() {
+        let dir = Dir::new();
+        let live = WipCopy::new_in(&dir.0).unwrap();
+        fs::write(live.path(), b"live").unwrap();
+        fs::write(with_suffix(live.path(), "-journal"), b"live").unwrap();
+        let before = dir.names();
+        assert_eq!(before.len(), 3);
+
+        let dead = die(WipCopy::new_in(&dir.0).unwrap());
+        for suffix in ["", "-journal", "-wal", "-shm"] {
+            fs::write(with_suffix(&dead, suffix), b"dead").unwrap();
+        }
+        // Killed before it created the copy.
+        die(WipCopy::new_in(&dir.0).unwrap());
+        assert_eq!(dir.names().len(), 3 + 5 + 1);
+
+        sweep(&dir.0);
+        assert_eq!(dir.names(), before);
+
+        let done = dir.0.join("rev-1.sqlite3");
+        fs::rename(live.path(), &done).unwrap();
+        drop(live);
+        assert_eq!(dir.names(), ["rev-1.sqlite3"]);
+        assert_eq!(fs::read(done).unwrap(), b"live");
+    }
+
+    #[test]
+    fn dropping_an_unfinished_copy_removes_it() {
+        let dir = Dir::new();
+        let copy = WipCopy::new_in(&dir.0).unwrap();
+        fs::write(copy.path(), b"x").unwrap();
+        fs::write(with_suffix(copy.path(), "-wal"), b"x").unwrap();
+        drop(copy);
+        assert_eq!(dir.names(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_copy_without_a_lock_file_is_left_alone() {
+        let dir = Dir::new();
+        // What a writer leaves where locks don't work, and names that only look like ours.
+        for name in [".wip-1.sqlite3", ".wip-2.sqlite3-journal", "x.wip-3.lock", "rev-1.sqlite3"] {
+            fs::write(dir.0.join(name), b"x").unwrap();
+        }
+        let before = dir.names();
+        sweep(&dir.0);
+        assert_eq!(dir.names(), before);
+    }
+
+    /// `/proc` is a filesystem we don't know, like a network share.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unknown_filesystems_count_as_shared() {
+        assert!(!only_this_machine_writes(Path::new("/proc")));
+        assert!(!only_this_machine_writes(Path::new("/does/not/exist")));
+    }
+
+    #[test]
+    fn files_of_older_releases_go_once_nobody_has_them_open() {
+        let dir = Dir::new();
+        let snap = dir.0.join(".tmp-snap-1.sqlite3");
+        let branch = dir.0.join(".tmp-br-1.sqlite3");
+        for path in [&snap, &branch, &with_suffix(&snap, "-journal")] {
+            fs::write(path, b"x").unwrap();
+        }
+        let being_written = OpenOptions::new().append(true).open(&snap).unwrap();
+        sweep(&dir.0);
+        assert!(!branch.exists());
+        assert_eq!(snap.exists(), cfg!(target_os = "linux"));
+        drop(being_written);
+        // Another test may have forked while the file was open: its child closes it on exec.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !dir.names().is_empty() && Instant::now() < deadline {
+            sweep(&dir.0);
+        }
+        assert_eq!(dir.names(), Vec::<String>::new());
+    }
+
+    /// Hits the gaps between creating and locking, and between a sweep's check and its delete.
+    #[test]
+    fn writers_never_lose_a_copy_to_sweeps_running_all_the_time() {
+        let dir = Dir::new();
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    while !stop.load(Ordering::Relaxed) {
+                        sweep(&dir.0);
+                    }
+                });
+            }
+            let writers: Vec<_> = (0..4)
+                .map(|w| {
+                    let dir = &dir;
+                    s.spawn(move || {
+                        let until = Instant::now() + Duration::from_secs(1);
+                        let mut n = 0;
+                        while Instant::now() < until {
+                            let copy = WipCopy::new_in(&dir.0).unwrap();
+                            // Or nobody could clean up after us if we died now.
+                            assert!(copy.lock.as_ref().unwrap().0.exists());
+                            fs::write(copy.path(), b"x").unwrap();
+                            std::thread::yield_now();
+                            let done = dir.0.join(format!("rev-{w}-{n}"));
+                            fs::rename(copy.path(), &done).unwrap();
+                            fs::remove_file(done).unwrap();
+                            n += 1;
+                        }
+                    })
+                })
+                .collect();
+            let results: Vec<_> = writers.into_iter().map(|w| w.join()).collect();
+            stop.store(true, Ordering::Relaxed);
+            assert!(results.iter().all(Result::is_ok));
+        });
+        sweep(&dir.0);
+        assert_eq!(dir.names(), Vec::<String>::new());
+    }
+}
