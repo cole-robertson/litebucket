@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use bytes::Bytes;
 use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3Metrics, S3MetricsSnapshot};
 use litebucket_vfs::{
-    S3SqliteDb, S3VfsOptions, SyncMode, begin_shutdown_drain, flush_all_open_dbs, is_draining,
+    S3SqliteDb, S3VfsOptions, SyncMode, all_open_dbs_stats, begin_shutdown_drain, flush_all_open_dbs, is_draining,
     set_draining, try_flush_all_open_dbs,
 };
 use parking_lot::Mutex;
@@ -17,6 +17,7 @@ struct InMemStore {
     fail_puts: AtomicBool,
     /// Nothing gets an answer. What is uploaded lands all the same.
     no_answers: AtomicBool,
+    bucket: &'static str,
 }
 
 impl InMemStore {
@@ -32,6 +33,10 @@ impl InMemStore {
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 impl BlockingObjectStore for InMemStore {
+    fn bucket_scope(&self) -> Option<String> {
+        Some(self.bucket.to_string())
+    }
+
     fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
         if self.fail_puts.load(Ordering::SeqCst) {
             return Err(S3Error::Status {
@@ -338,5 +343,138 @@ fn shutdown_with_an_open_query_after_an_upload_without_an_answer() {
         assert_eq!(read_on, 1_002, "write_lease={write_lease}: the query has its snapshot");
         assert!(said_ok.len() > 2, "write_lease={write_lease}: after the query the application writes again");
         assert_eq!(in_bucket(), said_ok, "write_lease={write_lease}");
+    }
+}
+
+/// The commits said OK. A pool closes idle connections whenever it wants, also during an outage.
+#[test]
+fn a_database_closed_during_an_outage_still_uploads_its_commits_and_gives_back_the_lease() {
+    let _alone = ONE_AT_A_TIME.lock();
+    let store = Arc::new(InMemStore::default());
+    let db = open_batched(&store, "app", true);
+    store.fail_puts.store(true, Ordering::SeqCst);
+    db.conn().execute("INSERT INTO t VALUES (2)", []).unwrap();
+    drop(db);
+    assert_eq!(rows(&store, "app"), 1, "the outage did not work");
+    store.fail_puts.store(false, Ordering::SeqCst);
+    wait_for("a commit that said OK never reached the bucket", || rows(&store, "app") == 2);
+    wait_for("the next process has to wait for the lease", || {
+        let lease = store.objects.lock()["app/write_lock.json"].0.clone();
+        serde_json::from_slice::<serde_json::Value>(&lease).unwrap()["expires_at_ms"] == 0
+    });
+}
+
+/// Nobody would ever upload them, so they must not wait, or no commit would work until a restart.
+#[test]
+fn closed_databases_without_a_background_uploader_block_nothing() {
+    let _alone = ONE_AT_A_TIME.lock();
+    let store = Arc::new(InMemStore::default());
+    let healthy = open_batched(&store, "healthy", false);
+    for n in 0..101 {
+        let mut opts = S3VfsOptions::new(format!("by-hand/{n}"));
+        opts.sync_mode = SyncMode::Batched;
+        opts.flush_interval_ms = 0;
+        let db = S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
+        db.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY)").unwrap();
+        store.fail_puts.store(true, Ordering::SeqCst);
+        db.conn().execute("INSERT INTO t VALUES (1)", []).unwrap();
+        drop(db);
+        store.fail_puts.store(false, Ordering::SeqCst);
+    }
+    healthy.conn().execute("INSERT INTO t VALUES (2)", []).expect("commits must go on working");
+}
+
+/// `close` can't fail in SQLite, so with too many closed databases waiting, the commit has to.
+#[test]
+fn with_too_many_closed_databases_waiting_a_commit_does_not_say_ok() {
+    let _alone = ONE_AT_A_TIME.lock();
+    let store = Arc::new(InMemStore::default());
+    let names: Vec<_> = (0..100).map(|n| format!("tenants/{n}")).collect();
+    let waiting: Vec<_> = names.iter().map(|name| open_batched(&store, name, false)).collect();
+    let one_more = open_batched(&store, "tenants/100", false);
+    store.fail_puts.store(true, Ordering::SeqCst);
+    for db in waiting {
+        db.conn().execute("INSERT INTO t VALUES (2)", []).unwrap();
+    }
+    wait_for("closed databases keep their page caches", || {
+        all_open_dbs_stats().iter().filter(|db| db.cached_pages > 0).count() == 1
+    });
+    assert!(one_more.conn().execute("INSERT INTO t VALUES (2)", []).is_err());
+    store.fail_puts.store(false, Ordering::SeqCst);
+    for name in &names {
+        wait_for("a commit that said OK never reached the bucket", || rows(&store, name) == 2);
+    }
+    one_more.conn().execute("INSERT INTO t VALUES (2)", []).expect("commits must work again");
+}
+
+/// A loss is only remembered. It must not count as waiting, or no commit would work until a restart.
+#[test]
+fn lost_commits_of_closed_databases_are_reported_and_block_nothing() {
+    let _alone = ONE_AT_A_TIME.lock();
+    let store = Arc::new(InMemStore::default());
+    let names: Vec<_> = (0..101).map(|n| format!("lost/{n}")).collect(); // more than may wait
+    let waiting: Vec<_> = names.iter().map(|name| open_batched(&store, name, false)).collect();
+    let healthy = open_batched(&store, "healthy", false);
+    store.fail_puts.store(true, Ordering::SeqCst);
+    for db in &waiting {
+        db.conn().execute("INSERT INTO t VALUES (2)", []).unwrap();
+    }
+    drop(waiting);
+    // Only this process is cut off. Another one writes to all of them.
+    let elsewhere = Arc::new(InMemStore::default());
+    *elsewhere.objects.lock() = store.objects.lock().clone();
+    for name in &names {
+        let db = S3SqliteDb::open_with_store(elsewhere.clone(), S3VfsOptions::new(name)).unwrap();
+        db.conn().execute("INSERT INTO t VALUES (99)", []).unwrap();
+    }
+    *store.objects.lock() = elsewhere.objects.lock().clone();
+    store.fail_puts.store(false, Ordering::SeqCst);
+
+    wait_for("a database without anything to save stays in memory", || all_open_dbs_stats().len() == 1);
+    healthy.conn().execute("INSERT INTO t VALUES (2)", []).expect("commits must work again");
+    // The same name in another bucket has lost nothing.
+    let elsewhere = Arc::new(InMemStore { bucket: "another", ..Default::default() });
+    drop(open_batched(&elsewhere, &names[0], false));
+    let same_name = open_again(&elsewhere, &names[0]);
+    litebucket_vfs::flush_prefix(&names[0]).expect("told the wrong database");
+    drop(same_name);
+    for name in [&names[0], &names[100]] {
+        let db = open_again(&store, name);
+        assert!(litebucket_vfs::flush_prefix(name).is_err(), "nobody was told about the lost commit");
+        litebucket_vfs::flush_prefix(name).expect("told twice");
+        let ids = db.conn().query_row("SELECT group_concat(id) FROM t", [], |r| r.get::<_, String>(0)).unwrap();
+        assert_eq!(ids, "1,99", "nothing of the lost commit may get into the bucket");
+    }
+}
+
+fn open_again(store: &Arc<InMemStore>, prefix: &str) -> S3SqliteDb {
+    let mut opts = S3VfsOptions::new(prefix);
+    opts.sync_mode = SyncMode::Batched;
+    opts.flush_interval_ms = 25;
+    S3SqliteDb::open_with_store(store.clone(), opts).unwrap()
+}
+
+fn open_batched(store: &Arc<InMemStore>, prefix: &str, write_lease: bool) -> S3SqliteDb {
+    let mut opts = S3VfsOptions::new(prefix);
+    opts.sync_mode = SyncMode::Batched;
+    opts.flush_interval_ms = 25;
+    opts.write_lease = write_lease;
+    let db = S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
+    db.conn().busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+    db.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1)").unwrap();
+    db.conn().execute_batch("PRAGMA litebucket_flush").unwrap();
+    db
+}
+
+fn rows(store: &Arc<InMemStore>, prefix: &str) -> i64 {
+    let db = S3SqliteDb::open_with_store(store.clone(), S3VfsOptions::new(prefix)).unwrap();
+    db.conn().query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap()
+}
+
+fn wait_for(what: &str, done: impl Fn() -> bool) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !done() {
+        assert!(std::time::Instant::now() < end, "{what}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
