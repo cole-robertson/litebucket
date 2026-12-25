@@ -62,7 +62,7 @@ LITEBUCKET_BUCKET=my-app-sqlite
 AWS_ACCESS_KEY_ID=...
 AWS_SECRET_ACCESS_KEY=...
 # Optional: AWS_ENDPOINT_URL (R2/MinIO), AWS_REGION (default us-east-1),
-#           LITEBUCKET_ENCRYPTION_KEY, LITEBUCKET_RETAIN_HOURS (default 168 = 7d)
+#           LITEBUCKET_ENCRYPTION_KEY, LITEBUCKET_RETAIN_HOURS (default 168 = 7d, see "Known problem" below)
 ```
 
 > **How S3 vs. R2 works & isolating from other AWS services:** No provider flag is needed — omit the endpoint for AWS S3 (defaults to `https://s3.<region>.amazonaws.com`, virtual-hosted style, `us-east-1`), or set an endpoint for Cloudflare R2 (`https://<account>.r2.cloudflarestorage.com`, path-style, `auto` region) / MinIO / Tigris / B2. Public CDN vars (`AWS_URL`, `FILESYSTEM_URL`) are ignored. If your app already uses `AWS_*` for SES, Bedrock, or user file uploads, setting `LITEBUCKET_BUCKET` separates the bucket, and setting `LITEBUCKET_ACCESS_KEY_ID` + `LITEBUCKET_SECRET_ACCESS_KEY` (or `LITEBUCKET_ENDPOINT`) isolates LiteBucket into its own credential group so `AWS_SESSION_TOKEN`, `AWS_ENDPOINT_URL`, `AWS_REGION`, and `AWS_USE_PATH_STYLE_ENDPOINT` never bleed across.
@@ -91,7 +91,7 @@ servers:
     cmd: bundle exec litebucket-replicate
 ```
 
-`bundle exec litebucket-replicate` automatically discovers `/rails/storage/production.sqlite3` + dynamic `/rails/storage/tenants/*.sqlite3` (zero reboot on new tenants), coordinates zero-overlap Kamal rolling deploys via `/rails/storage/litebucket.lock` (`flock` + `O_NOFOLLOW`), streams O(delta) WAL frames every 1 s with `If-None-Match: *` split-brain fencing, rolls up immutable 5-minute L1 and 1-hour L2 PITR frames (7-day retention), and guarantees RPO = 0 on `SIGTERM`.
+`bundle exec litebucket-replicate` automatically discovers `/rails/storage/production.sqlite3` + dynamic `/rails/storage/tenants/*.sqlite3` (zero reboot on new tenants), coordinates zero-overlap Kamal rolling deploys via `/rails/storage/litebucket.lock` (`flock` + `O_NOFOLLOW`), streams O(delta) WAL frames every 1 s with `If-None-Match: *` split-brain fencing, rolls up immutable 5-minute L1 and 1-hour L2 frames, and guarantees RPO = 0 on `SIGTERM`.
 
 ### Ephemeral Cloud Containers (Zero-Disk VFS Mode)
 
@@ -199,7 +199,7 @@ curl -fsSL https://raw.githubusercontent.com/cole-robertson/litebucket/main/scri
 Or build from source: `cargo install litebucket`.
 
 ```bash
-# Auto-discover storage/production.sqlite3 + storage/tenants/*.sqlite3 and replicate (1s, 7d PITR)
+# Auto-discover storage/production.sqlite3 + storage/tenants/*.sqlite3 and replicate (every 1s)
 # Expose Prometheus /metrics, /healthz, and /ready on :9100
 litebucket replicate /rails/storage --metrics-addr 127.0.0.1:9100 --max-lag-secs 30
 
@@ -225,8 +225,10 @@ litebucket promote --from litebucket/pr-42 --to litebucket/production --expect-t
 litebucket gc-branches --prefix litebucket/production
 LITEBUCKET_PREVIOUS_ENCRYPTION_KEY=$OLD_KEK LITEBUCKET_ENCRYPTION_KEY=$NEW_KEK \
   litebucket rekey --prefix litebucket/production --envelope --kek-id kms-v2
-litebucket pull --prefix litebucket/production --at=-1h -o restored.sqlite3
+litebucket pull --prefix litebucket/production --at=-10m -o restored.sqlite3
 ```
+
+> **Known problem: a restore usually reaches back only to the last compaction.** `replicate` compacts after 64 uploads, the Cloud VFS after 16 commits. In a test of 12 days with the default 7 days of retention, a database with a write every two minutes could go back 1.5 hours at most, and one with a write every hour 32 hours at most. Older points are still listed, but restoring them stops with an error; none gave wrong data. The newest state is not affected. If you need older states, keep regular copies made with `litebucket pull`, and check them.
 
 > **Before you run `gc-branches`:** Clones that v0.8.0 or an older release made of a branch with a TTL still have that TTL, and `gc-branches` deletes them when it runs out. Read `litebucket gc-branches --dry-run` before every real run, and run `litebucket ttl --prefix <clone> --clear` on each clone you want to keep.
 
@@ -257,7 +259,7 @@ LiteBucket uses one unified **RAM-first** cache & warmup model:
 | **Multi-tenant SaaS (100s–50,000+ tenant DBs, TB total in R2)** | Cloud VFS defaults (`ram_cache_mb=64`, `disk_cache_mb=0`, `warmup=auto`) | 1-RTT LZ4 inline boot for `<=256 KB` DBs (~70–90 ms WAN), bounded shared L1 across tenants, zero cross-tenant warmup thrashing, 0 `/tmp` bloat. |
 | **Single / few DBs up to ~500 MB (e.g. `flex-1gb` pod)** | Cloud VFS with `ram_cache_mb` ≥ DB size (`128–512`), `disk_cache_mb=0`, `warmup=auto` | Parallel HTTP/2 full-DB stream straight into L1 RAM (<1 s cold start, >99% L1 hit rate). |
 | **Large DBs (1 GB – 50 GB+ indexed OLTP) on ephemeral pods** | Cloud VFS with `ram_cache_mb=256–1024`, `disk_cache_mb=0`, `warmup=auto` | 16 MB dense chunks (`<550 KB` PageIndex RAM even at 100 GB); `hot_page_ranges` warms active working set + B-tree into L1; cold leaf miss = 1 × 4 KB Range GET (~20–40 ms). Avoid cold multi-GB table scans or `VACUUM` on diskless pods. |
-| **10 GB – 100 GB+ monolithic DBs (scans, `VACUUM`) or heavy multi-writer OLTP** | **VPS / Kamal NVMe (`litebucket replicate /data -- ./app`)** or **Postgres** | Native local NVMe queries + 1 s O(delta) WAL streaming + O(dirty-chunk) compaction + 7d PITR; choose Postgres when concurrent multi-node write throughput exceeds single-primary SQLite. |
+| **10 GB – 100 GB+ monolithic DBs (scans, `VACUUM`) or heavy multi-writer OLTP** | **VPS / Kamal NVMe (`litebucket replicate /data -- ./app`)** or **Postgres** | Native local NVMe queries + 1 s O(delta) WAL streaming + O(dirty-chunk) compaction; choose Postgres when concurrent multi-node write throughput exceeds single-primary SQLite. |
 
 ## Security, Horizontal Scaling & Correctness
 
