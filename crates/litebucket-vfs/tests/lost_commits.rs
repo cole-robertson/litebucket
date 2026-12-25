@@ -94,11 +94,15 @@ impl BlockingObjectStore for Bucket {
 
 /// A batched database with its background uploader running, and its table already in the bucket.
 fn open(name: &str) -> (Arc<Bucket>, String, S3SqliteDb) {
+    open_with(name, 10)
+}
+
+fn open_with(name: &str, flush_interval_ms: u64) -> (Arc<Bucket>, String, S3SqliteDb) {
     let bucket = Arc::new(Bucket::default());
     let prefix = format!("lost-{name}-{}", std::process::id());
     let mut opts = S3VfsOptions::new(&prefix);
     opts.sync_mode = SyncMode::Batched;
-    opts.flush_interval_ms = 10;
+    opts.flush_interval_ms = flush_interval_ms;
     opts.flush_max_pages = 16;
     opts.snapshot_chunk_pages = 64;
     let db = S3SqliteDb::open_with_store(bucket.clone(), opts).unwrap();
@@ -388,5 +392,31 @@ fn a_loss_after_the_report_is_reported_too() {
         wait_until_lost(&db);
         db.conn().query_row("SELECT count(*) FROM t", [], |_| Ok(())).unwrap();
         flush(&db).expect_err("row 2 is lost too");
+    }
+}
+
+/// `catch_up()` is how a handle goes on after a loss. It uploads what waits, so it can be the first to
+/// find the loss. It must neither get stuck on it nor use up the report.
+#[test]
+fn catching_up_works_after_a_loss_and_does_not_hide_it() {
+    for way in ["pragma", "handle"] {
+        let flush = |db: &S3SqliteDb| match way {
+            "pragma" => db.conn().execute_batch("PRAGMA litebucket_flush;").map_err(VfsError::from),
+            _ => db.flush().map(drop),
+        };
+        let (bucket, prefix, mut db) = open_with(&format!("catch-up-{way}"), 0); // nothing uploads by itself
+        take_over(&bucket, &prefix);
+        db.conn().execute("INSERT INTO t VALUES (1)", []).unwrap();
+        assert!(matches!(db.catch_up(), Err(VfsError::Fenced)), "{way}: it finds the loss");
+        assert_eq!(db.catch_up().unwrap(), 1, "{way}: and then goes on");
+        db.conn().execute("INSERT INTO t VALUES (2)", []).unwrap();
+        db.catch_up().unwrap();
+        assert_eq!(rows_in_bucket(&bucket, &prefix), [2, 1000]);
+        flush(&db).expect_err("nobody has reported row 1 yet");
+
+        db.catch_up().unwrap();
+        db.conn().execute("INSERT INTO t VALUES (3)", []).unwrap();
+        flush(&db).expect("row 1 was reported, and row 3 is safe");
+        assert_eq!(rows_in_bucket(&bucket, &prefix), [2, 3, 1000]);
     }
 }

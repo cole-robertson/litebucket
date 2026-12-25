@@ -26,6 +26,7 @@ use crate::ltx::{
     decode_ltx_pages_with_key, encode_boot_pack, encode_chunk_commit_ltx,
     encode_ltx_entries_with_key, encode_ltx_with_key, page_checksum, verify_full_ltx,
 };
+use crate::local_snapshot::main_file;
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, PageIndex, PageLocation, SnapshotChunk};
 
 #[path = "overlay.rs"]
@@ -1070,6 +1071,7 @@ pub struct VfsMutantHooks {
     pub skip_cache_update_when_staged: bool,
     pub skip_batched_should_flush_rollback_suppression: bool,
     pub forget_lost_commits: bool,
+    pub later_commit_hides_lost_one: bool,
     pub catch_up_under_staged: bool,
     pub skip_rekey_hotlist_clamp: bool,
     pub disable_branch_pin_protection: bool,
@@ -1611,9 +1613,9 @@ struct DbInner {
     /// Fates of the commits in `staged_pages` and `flushing_pages`, oldest first, each with the
     /// `commits` count of its newest commit. Empty exactly when both buffers are.
     unsettled_commits: Vec<(u64, CommitFate)>,
-    /// Fate of each open connection's last batched commit, by `S3MainFile` address.
-    last_commit: HashMap<usize, CommitFate>,
-    /// The newest commits were lost, and no flush has said so yet.
+    /// The batched commits that each open connection answers for, by `S3MainFile` address.
+    connection_commits: HashMap<usize, OwnCommits>,
+    /// Commits were lost, and no flush has said so yet.
     loss_unreported: bool,
     max_unflushed_pages: usize,
     /// Pages currently being uploaded to S3 in a non-blocking `flush_staged_unlocked` call.
@@ -3324,7 +3326,6 @@ impl DbInner {
             }
             waiting
         });
-        self.loss_unreported = false;
     }
 
     /// Another writer took over, and every staged commit counted after `kept` was dropped from RAM.
@@ -8118,60 +8119,69 @@ pub fn lost_commits_for_prefix(prefix: &str) -> u64 {
     losses_by_prefix().lock().get(prefix.trim_matches('/')).copied().unwrap_or(0)
 }
 
-/// The calling thread's last batched commit to one database.
-struct ThreadCommit {
-    db: Weak<Mutex<DbInner>>,
+/// What a connection or a thread knows about its batched commits since a flush last reported on them.
+struct OwnCommits {
+    /// Fate of its last commit, or of the first one that was lost.
     fate: CommitFate,
-    /// A flush on this thread has returned the loss. Holds until its next transaction.
+    /// A flush has returned the loss. Holds until the next transaction.
     reported: bool,
 }
 
-thread_local! {
-    static THREAD_COMMITS: std::cell::RefCell<Vec<ThreadCommit>> = const { std::cell::RefCell::new(Vec::new()) };
+impl OwnCommits {
+    /// The last commit usually speaks for those before it, because a fence drops all that wait. It says
+    /// nothing about one that was lost before it was made: that loss stays until a flush reports it.
+    fn add(own: Option<Self>, fate: &CommitFate) -> Self {
+        own.filter(|own| is_lost(&own.fate) && !own.reported)
+            .unwrap_or_else(|| Self { fate: Arc::clone(fate), reported: false })
+    }
 }
 
-/// Keep, replace or drop what this thread remembers about its last commit to `inner`.
-fn set_thread_commit(inner: &Arc<Mutex<DbInner>>, fate: Option<CommitFate>) {
+thread_local! {
+    /// The calling thread's batched commits, by database.
+    static THREAD_COMMITS: std::cell::RefCell<Vec<(Weak<Mutex<DbInner>>, OwnCommits)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn add_thread_commit(inner: &Arc<Mutex<DbInner>>, fate: &CommitFate) {
     let _ = THREAD_COMMITS.try_with(|commits| {
         let mut commits = commits.borrow_mut();
-        commits.retain(|c| {
-            !std::ptr::eq(c.db.as_ptr(), Arc::as_ptr(inner))
-                && c.db.strong_count() > 0
-                && c.fate.load(Ordering::Acquire) != COMMIT_DURABLE
-        });
-        commits.extend(fate.map(|fate| ThreadCommit { db: Arc::downgrade(inner), fate, reported: false }));
+        let own = commits.iter().position(|(db, _)| std::ptr::eq(db.as_ptr(), Arc::as_ptr(inner)));
+        let own = own.map(|i| commits.swap_remove(i).1);
+        commits.retain(|(db, own)| db.strong_count() > 0 && own.fate.load(Ordering::Acquire) != COMMIT_DURABLE);
+        commits.push((Arc::downgrade(inner), OwnCommits::add(own, fate)));
     });
 }
 
-/// The caller has just been told that commits to `inner` were lost.
-fn mark_thread_loss_reported(inner: &Arc<Mutex<DbInner>>) {
+/// The calling thread has just been told that `fate` is a loss.
+fn mark_thread_loss_reported(fate: &CommitFate) {
     let _ = THREAD_COMMITS.try_with(|commits| {
-        for c in commits.borrow_mut().iter_mut() {
-            c.reported |= std::ptr::eq(c.db.as_ptr(), Arc::as_ptr(inner)) && is_lost(&c.fate);
+        for (_, own) in commits.borrow_mut().iter_mut() {
+            own.reported |= Arc::ptr_eq(&own.fate, fate);
         }
     });
 }
 
-/// A new transaction starts on this thread: losses it was told about are behind it.
-fn take_reported_thread_losses() -> Vec<CommitFate> {
+/// A transaction on `inner` starts on this thread: a loss that the thread was told about is behind it.
+fn take_reported_thread_loss(inner: &Arc<Mutex<DbInner>>) -> Option<CommitFate> {
     THREAD_COMMITS
         .try_with(|commits| {
             let mut commits = commits.borrow_mut();
-            let told = commits.iter().filter(|c| c.reported).map(|c| Arc::clone(&c.fate)).collect();
-            commits.retain(|c| !c.reported);
-            told
+            let told = commits
+                .iter()
+                .position(|(db, own)| own.reported && std::ptr::eq(db.as_ptr(), Arc::as_ptr(inner)))?;
+            Some(commits.swap_remove(told).1.fate)
         })
-        .unwrap_or_default()
+        .unwrap_or(None)
 }
 
 /// Upload everything staged on `inner`, and fail if a commit that this flush speaks for was lost:
-/// `own` (the caller's last commit), or any commit that was still waiting when the flush began.
+/// `own` (see [`OwnCommits`]), or any commit that was still waiting when the flush began.
 ///
 /// An empty buffer alone proves nothing. The background uploader is usually the first to find out
 /// that another writer took over. It drops the commits, and the flush after it has nothing to do.
 fn flush_and_confirm(
     inner: &Arc<Mutex<DbInner>>,
-    own: Option<CommitFate>,
+    own: Option<&CommitFate>,
 ) -> Result<bool, VfsError> {
     let (newest, idle) = {
         let g = inner.lock();
@@ -8179,7 +8189,7 @@ fn flush_and_confirm(
         (newest, !g.has_staged() && g.flushing_pages.is_empty())
     };
     let uploaded = !idle && drain_all_staged_unlocked(inner, false)?;
-    for fate in own.iter().chain(&newest) {
+    for fate in own.into_iter().chain(&newest) {
         match fate.load(Ordering::Acquire) {
             COMMIT_DURABLE => {}
             COMMIT_LOST => return Err(VfsError::Fenced),
@@ -8191,25 +8201,27 @@ fn flush_and_confirm(
 
 /// [`flush_and_confirm`] for a caller that names the database and not its connection.
 ///
-/// Speaks for the calling thread's last commit. A thread without one gets the loss of anybody's
-/// newest commits, once: it may be flushing on behalf of the thread that made them.
+/// Speaks for the calling thread's commits. A thread without any gets the loss of anybody's commits,
+/// once: it may be flushing on behalf of the thread that made them.
 fn flush_db_and_confirm(inner: &Arc<Mutex<DbInner>>) -> Result<bool, VfsError> {
     let own = THREAD_COMMITS
         .try_with(|commits| {
             let commits = commits.borrow();
-            commits.iter().find(|c| std::ptr::eq(c.db.as_ptr(), Arc::as_ptr(inner))).map(|c| Arc::clone(&c.fate))
+            let own = commits.iter().find(|(db, _)| std::ptr::eq(db.as_ptr(), Arc::as_ptr(inner)));
+            own.map(|(_, own)| Arc::clone(&own.fate))
         })
         .unwrap_or(None);
-    let speaks_for_others = own.is_none();
-    let mut result = flush_and_confirm(inner, own);
+    let mut result = flush_and_confirm(inner, own.as_ref());
     let mut g = inner.lock();
-    if speaks_for_others && g.loss_unreported && result.is_ok() {
+    if own.is_none() && g.loss_unreported && result.is_ok() {
         result = Err(VfsError::Fenced);
     }
     if matches!(result, Err(VfsError::Fenced)) {
         g.loss_unreported = false;
         drop(g);
-        mark_thread_loss_reported(inner);
+        if let Some(own) = own.filter(is_lost) {
+            mark_thread_loss_reported(&own);
+        }
     }
     result
 }
@@ -8563,9 +8575,6 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                 }
                 g.pending_truncate_pages = None;
                 g.commits += 1;
-                if let Some(file_id) = g.writer_owner {
-                    g.last_commit.remove(&file_id);
-                }
                 g.writer_base_commits = Some(g.commits);
                 g.writer_base_reset_gen = Some(g.pager_reset_gen);
                 g.flushes += 1;
@@ -8598,7 +8607,6 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         g.sync_fast_read();
         drop(g);
         if res.is_ok() {
-            set_thread_commit(inner, None);
             fire_commit_push_hook(&prefix, next_txid);
         }
         res
@@ -8724,30 +8732,27 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
             g.staged_since = Some(Instant::now());
         }
         let fate = g.track_staged_commit();
-        let writer = g.writer_owner;
-        if let Some(file_id) = writer {
-            g.last_commit.insert(file_id, Arc::clone(&fate));
+        let loss_unreported = g.loss_unreported;
+        // What becomes of a commit that flushes itself is SQLite's answer to `COMMIT`.
+        if !should_flush && let Some(file_id) = g.writer_owner {
+            let hide = g.mutant_hooks.later_commit_hides_lost_one;
+            let own = g.connection_commits.remove(&file_id).filter(|_| !hide);
+            g.connection_commits.insert(file_id, OwnCommits::add(own, &fate));
         }
         g.last_write_at = Some(Instant::now());
         g.last_activity_at = Instant::now();
         g.sync_fast_read();
         let bg_flush_enabled = g.flush_interval_ms > 0;
         drop(g);
-        set_thread_commit(inner, Some(Arc::clone(&fate)));
         if should_flush {
             // The background uploader may have picked this commit up first, and lost it.
             let flushed = flush_staged_unlocked(inner)
                 .and_then(|_| if is_lost(&fate) { Err(VfsError::Fenced) } else { Ok(()) });
             if let Err(e) = flushed {
-                // SQLite reports this commit as failed, so no later flush has to answer for it.
-                set_thread_commit(inner, None);
                 // Roll back this failed transaction's pages from `staged_pages` (unless already
                 // fenced and cleared) AND suppress SQLite's rollback `pager_playback` writes so
                 // rollback pages can never overwrite `staged_pages` or commit rolled-back state!
                 let mut g = wait_for_commit_publish_slot(inner);
-                if let Some(file_id) = writer {
-                    g.last_commit.remove(&file_id);
-                }
                 if !g.mutant_hooks.skip_batched_should_flush_rollback_suppression {
                     if g.pending_ambiguous_flush.is_some() {
                         // PUT may have landed in S3 before the transient error: NEVER leave
@@ -8789,7 +8794,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                     g.pending_truncate_pages = None;
                     g.failed_sync_in_txn = true;
                 }
-                g.loss_unreported = false;
+                g.loss_unreported = loss_unreported;
                 g.publishing_commit = false;
                 g.sync_fast_read();
                 return Err(e);
@@ -8798,6 +8803,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
             // Wake shared global background flusher immediately at t=0ms (zero per-DB OS threads!).
             enqueue_global_flush(inner);
         }
+        add_thread_commit(inner, &fate);
         Ok(())
     } else {
         // Strict mode (normal transaction <= 16 MB): prepare immutable LTX frame under lock, upload LOCK-FREE!
@@ -11034,7 +11040,8 @@ pub fn flush_staged_dbs() -> usize {
     };
     let mut flushed = 0usize;
     for arc in arcs {
-        match flush_db_and_confirm(&arc) {
+        // The caller doesn't see errors, so an older loss stays for a flush that can report it.
+        match flush_and_confirm(&arc, None) {
             Ok(true) => flushed += 1,
             Ok(false) => {}
             Err(e) => {
@@ -11485,7 +11492,9 @@ pub fn begin_shutdown_drain() -> usize {
     flushed
 }
 
-fn flush_all_open_dbs_inner() -> (usize, Vec<(String, VfsError)>) {
+type FlushDb = fn(&Arc<Mutex<DbInner>>) -> Result<bool, VfsError>;
+
+fn flush_all_open_dbs_inner(flush: FlushDb) -> (usize, Vec<(String, VfsError)>) {
     let arcs: Vec<Arc<Mutex<DbInner>>> = {
         let mut list = open_dbs().lock();
         list.retain(|w| w.strong_count() > 0);
@@ -11497,7 +11506,7 @@ fn flush_all_open_dbs_inner() -> (usize, Vec<(String, VfsError)>) {
     if arcs.len() == 1 {
         let arc = &arcs[0];
         let mut errors = Vec::new();
-        let flushed = match flush_db_and_confirm(arc) {
+        let flushed = match flush(arc) {
             Ok(true) => 1,
             Ok(false) => 0,
             Err(e) => {
@@ -11523,7 +11532,7 @@ fn flush_all_open_dbs_inner() -> (usize, Vec<(String, VfsError)>) {
                     break;
                 }
                 let arc = &arcs[i];
-                match flush_db_and_confirm(arc) {
+                match flush(arc) {
                     Ok(true) => {
                         flushed.fetch_add(1, Ordering::Relaxed);
                     }
@@ -11549,7 +11558,8 @@ fn flush_all_open_dbs_inner() -> (usize, Vec<(String, VfsError)>) {
 /// grace windows. For full graceful shutdown (also engaging the [`is_draining`] write barrier),
 /// call [`begin_shutdown_drain`]. For error reporting, call [`try_flush_all_open_dbs`].
 pub fn flush_all_open_dbs() -> usize {
-    flush_all_open_dbs_inner().0
+    // The caller doesn't see errors, so an older loss stays for a flush that can report it.
+    flush_all_open_dbs_inner(|db| flush_and_confirm(db, None)).0
 }
 
 /// Fallible variant of [`flush_all_open_dbs`]: synchronously flushes all staged AND in-flight
@@ -11561,7 +11571,7 @@ pub fn flush_all_open_dbs() -> usize {
 /// leases on every remaining open database so one failing DB never blocks shutdown of healthy
 /// tenants).
 pub fn try_flush_all_open_dbs() -> Result<usize, Vec<(String, VfsError)>> {
-    let (flushed, errors) = flush_all_open_dbs_inner();
+    let (flushed, errors) = flush_all_open_dbs_inner(flush_db_and_confirm);
     if errors.is_empty() {
         Ok(flushed)
     } else {
@@ -11913,7 +11923,7 @@ impl DbInner {
             staged_commits: 0,
             staged_since: None,
             unsettled_commits: Vec::new(),
-            last_commit: HashMap::new(),
+            connection_commits: HashMap::new(),
             loss_unreported: false,
             max_unflushed_pages: opts.max_unflushed_pages,
             flushing_pages: BTreeMap::new(),
@@ -12700,6 +12710,13 @@ impl S3SqliteDb {
                 ))?;
             }
         }
+        // To the caller it is still the same connection.
+        if let (Ok((old, _)), Ok((new, _))) = (main_file(&self.conn), main_file(&conn)) {
+            let mut g = self.state.inner.lock();
+            if let Some(own) = g.connection_commits.remove(&(old as usize)) {
+                g.connection_commits.insert(new as usize, own);
+            }
+        }
         self.conn = conn;
         Ok(())
     }
@@ -12884,18 +12901,19 @@ struct S3MainFile {
     shared_reset_gen: u64,
     last_seen_reset_gen: u64,
     recorded_data_read: bool,
-    /// A flush on this connection has raised for its lost commit. Holds until the next transaction.
-    loss_reported: bool,
 }
 
-/// [`flush_and_confirm`] for the connection that owns `f`.
-fn flush_connection(f: &mut S3MainFile, inner: &Arc<Mutex<DbInner>>) -> Result<bool, VfsError> {
-    let own = inner.lock().last_commit.get(&(std::ptr::from_mut(f) as usize)).cloned();
-    let result = flush_and_confirm(inner, own);
+/// [`flush_and_confirm`] for the connection whose `S3MainFile` is at `file_id`.
+fn flush_connection(file_id: usize, inner: &Arc<Mutex<DbInner>>) -> Result<bool, VfsError> {
+    let own = inner.lock().connection_commits.get(&file_id).map(|own| Arc::clone(&own.fate));
+    let result = flush_and_confirm(inner, own.as_ref());
     if matches!(result, Err(VfsError::Fenced)) {
-        f.loss_reported = true;
-        inner.lock().loss_unreported = false;
-        mark_thread_loss_reported(inner);
+        let mut g = inner.lock();
+        g.loss_unreported = false;
+        if let Some(own) = g.connection_commits.get_mut(&file_id).filter(|own| is_lost(&own.fate)) {
+            own.reported = true;
+            mark_thread_loss_reported(&own.fate);
+        }
     }
     result
 }
@@ -12966,7 +12984,7 @@ unsafe extern "C" fn main_close(file: *mut ffi::sqlite3_file) -> c_int {
                 g.shared_readers.remove(&file_id);
                 g.readers_with_data_reads.remove(&file_id);
                 g.readers_drained.notify_all();
-                g.last_commit.remove(&file_id);
+                g.connection_commits.remove(&file_id);
                 if g.writer_owner == Some(file_id) {
                     g.writer_owner = None;
                     g.writer_lock_level = ffi::SQLITE_LOCK_NONE;
@@ -13558,11 +13576,11 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                     None
                 };
                 let is_empty_db = g.effective_pages_for(false) == 0;
-                let told = take_reported_thread_losses();
-                if (std::mem::take(&mut f.loss_reported) || !told.is_empty())
-                    && g.last_commit.get(&file_id).is_some_and(is_lost)
-                {
-                    g.last_commit.remove(&file_id);
+                let told = take_reported_thread_loss(&state.inner);
+                if g.connection_commits.get(&file_id).is_some_and(|own| {
+                    own.reported || told.is_some_and(|told| Arc::ptr_eq(&told, &own.fate))
+                }) {
+                    g.connection_commits.remove(&file_id);
                 }
                 g.shared_readers.insert(file_id);
                 (bg, g.commits, g.pager_reset_gen, is_empty_db)
@@ -13699,7 +13717,7 @@ unsafe extern "C" fn main_file_control(
                 return ffi::SQLITE_NOTFOUND;
             }
             if name.eq_ignore_ascii_case("litebucket_flush") || name.eq_ignore_ascii_case("s3ltx_flush") {
-                return match flush_connection(f, &state.inner) {
+                return match flush_connection(file as usize, &state.inner) {
                     // Return SQLITE_NOTFOUND on success so SQLite emits a clean 0-column no-op
                     // without allocating via sqlite3_mprintf (cross-allocator safe in liblitebucket.so
                     // and avoids CPython sqlite3 MemoryError on NULL column names).
@@ -13709,7 +13727,7 @@ unsafe extern "C" fn main_file_control(
                 };
             }
             if name.eq_ignore_ascii_case("litebucket_compact") || name.eq_ignore_ascii_case("s3ltx_compact") {
-                if let Err(e) = flush_connection(f, &state.inner) {
+                if let Err(e) = flush_connection(file as usize, &state.inner) {
                     return match e {
                         VfsError::Fenced => ffi::SQLITE_BUSY,
                         _ => ffi::SQLITE_IOERR,
@@ -14821,7 +14839,7 @@ fn open_dynamic_uri_state(
         staged_commits: 0,
         staged_since: None,
         unsettled_commits: Vec::new(),
-        last_commit: HashMap::new(),
+        connection_commits: HashMap::new(),
         loss_unreported: false,
         max_unflushed_pages,
         flushing_pages: BTreeMap::new(),
@@ -15031,7 +15049,6 @@ unsafe extern "C" fn vfs_open(
                 f.shared_reset_gen = init_gen;
                 f.last_seen_reset_gen = init_gen;
                 f.recorded_data_read = false;
-                f.loss_reported = false;
                 return ffi::SQLITE_OK;
             }
             // Dynamic URI open (used by sqlx / Laravel Rust / Rails / Python / Ruby / sqlite3 CLI!)
@@ -15069,7 +15086,6 @@ unsafe extern "C" fn vfs_open(
                     f.shared_reset_gen = init_gen;
                     f.last_seen_reset_gen = init_gen;
                     f.recorded_data_read = false;
-                    f.loss_reported = false;
                     return ffi::SQLITE_OK;
                 }
                 Err(e) => {
