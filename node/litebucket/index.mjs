@@ -168,9 +168,13 @@ export function databaseUri(prefix, options = {}) {
     envelope: 'envelope',
     bucket: 'bucket',
     writeLease: 'write_lease',
-    pollIntervalMs: 'poll_interval_ms',
-    batchIntervalMs: 'batch_interval_ms',
-    batchMaxDirtyPages: 'batch_max_dirty_pages',
+    refreshMs: 'refresh_ms',
+    flushMs: 'flush_ms',
+    flushMaxPages: 'flush_max_pages',
+    // Older names. The library never knew them, so they had no effect until now.
+    pollIntervalMs: 'refresh_ms',
+    batchIntervalMs: 'flush_ms',
+    batchMaxDirtyPages: 'flush_max_pages',
   };
 
   for (const [k, raw] of Object.entries(options)) {
