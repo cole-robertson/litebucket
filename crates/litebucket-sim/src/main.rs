@@ -1,6 +1,7 @@
 mod mutants;
 #[cfg(test)]
 mod overlay_merge;
+mod regressions;
 mod rng;
 mod sim_s3;
 mod world_batched;
@@ -31,6 +32,15 @@ use crate::world_virtual_branch::run_virtual_branch_world;
 use crate::world_wal_replicator::run_wal_replicator_world;
 use crate::world_write_lease::run_write_lease_world;
 
+/// What `run` uses unless told otherwise.
+const DEFAULT_FAULTS: SimFaultConfig = SimFaultConfig {
+    error_503_per_mille: 30,
+    ambiguous_put_per_mille: 15,
+    late_put_per_mille: 10,
+    mutant_disable_if_none_match: false,
+    mutant_disable_if_match: false,
+};
+
 fn usage() -> ! {
     eprintln!(
         "litebucket-sim — Deterministic Simulation Testing (DST) & Mutation Suite for LiteBucket
@@ -38,6 +48,7 @@ fn usage() -> ! {
 Usage:
   litebucket-sim run --world <vfs|lease|multitenant|batched|write_lease|chunked_large|pooled_chaos|virtual_branch|wal_replicator|catch_up|all> [--seeds START..END] [--steps N] [--fault-503 PM] [--ambiguous-put PM] [--late-put PM]
   litebucket-sim replay --world <vfs|lease|multitenant|batched|write_lease|chunked_large|pooled_chaos|virtual_branch|wal_replicator|catch_up> --seed N [--steps N] [--trace]
+  litebucket-sim regressions
   litebucket-sim mutate [--seeds N]"
     );
     std::process::exit(2);
@@ -91,9 +102,9 @@ fn main() {
             let mut world = "all".to_string();
             let mut seed_range = (1u64, 50u64);
             let mut steps = 80usize;
-            let mut fault_503 = 30u64;
-            let mut ambiguous_put = 15u64;
-            let mut late_put = 10u64;
+            let mut fault_503 = DEFAULT_FAULTS.error_503_per_mille;
+            let mut ambiguous_put = DEFAULT_FAULTS.ambiguous_put_per_mille;
+            let mut late_put = DEFAULT_FAULTS.late_put_per_mille;
 
             let mut i = 2;
             while i < args.len() {
@@ -218,6 +229,23 @@ fn main() {
             }
         }
 
+        "regressions" => {
+            let mut failed = 0;
+            for &(world, seed, steps, what) in regressions::SEEDS {
+                let out = run_one(world, seed, steps, DEFAULT_FAULTS, false);
+                let ok = out.violations.is_empty();
+                println!("{} {world} seed={seed} steps={steps}: {what}", if ok { "ok    " } else { "FAILED" });
+                for v in &out.violations {
+                    println!("  - {v}");
+                }
+                failed += usize::from(!ok);
+            }
+            println!("{} seeds, {failed} failed", regressions::SEEDS.len());
+            if failed > 0 {
+                std::process::exit(1);
+            }
+        }
+
         "replay" => {
             let mut world = "vfs".to_string();
             let mut seed = 1u64;
@@ -243,14 +271,8 @@ fn main() {
                 }
                 i += 1;
             }
-            let faults = SimFaultConfig {
-                error_503_per_mille: 30,
-                ambiguous_put_per_mille: 15,
-                late_put_per_mille: 10,
-                ..Default::default()
-            };
-            let run1 = run_one(&world, seed, steps, faults, show_trace);
-            let run2 = run_one(&world, seed, steps, faults, false);
+            let run1 = run_one(&world, seed, steps, DEFAULT_FAULTS, show_trace);
+            let run2 = run_one(&world, seed, steps, DEFAULT_FAULTS, false);
             let identical = run1.trace_digest == run2.trace_digest && run1.violations == run2.violations;
             println!(
                 "{}",
