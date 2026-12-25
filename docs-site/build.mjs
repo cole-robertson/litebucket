@@ -17,11 +17,11 @@ import { createHighlighter } from 'shiki';
 const here = dirname(fileURLToPath(import.meta.url));
 
 const SITE = 'https://litebucket.dev';
-const VERSION = '0.8.0'; // laravel-litebucket
-const CLI_VERSION = '0.6.0'; // litebucket
-const GEM_VERSION = '0.6.0'; // litebucket RubyGem
-const NODE_VERSION = '0.6.0'; // litebucket for Node.js
-const PYTHON_VERSION = '0.6.0'; // litebucket for Python
+const VERSION = '0.8.1'; // laravel-litebucket
+const CLI_VERSION = '0.6.1'; // litebucket
+const GEM_VERSION = '0.6.1'; // litebucket RubyGem
+const NODE_VERSION = '0.6.1'; // litebucket for Node.js
+const PYTHON_VERSION = '0.6.1'; // litebucket for Python
 const LINKS = {
   demo: 'https://demo.litebucket.dev',
   github: 'https://github.com/cole-robertson/litebucket',
@@ -138,7 +138,7 @@ pr = repo.create_pr("agent-sales", title="Close deal #1", author="sales-agent")
 repo.merge_pr(pr["id"], granularity="column", validate_sql=["SELECT COUNT(*) FROM deals WHERE amount <= 0"], shred_after=True)`;
 
 const SNIP_RAILS_HERO = `
-# Gemfile: gem "litebucket", "~> 0.6.0"
+# Gemfile: gem "litebucket", "~> 0.6.1"
 # 1. Local Native Branching (0 S3 creds): LiteBucket::LocalRepo.init("storage/app.sqlite3")
 # 2. Optional S3/R2 WAL Replication (VPS/Kamal): cmd: bundle exec litebucket-replicate
 # 3. Direct Cloud VFS (zero local SQLite files): DATABASE_URL=litebucket://...
