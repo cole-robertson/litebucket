@@ -21,6 +21,29 @@ Choose your database the standard way — **zero mode flags**:
 - **Ephemeral cloud (Laravel Cloud, Fly, Cloud Run, K8s):** set **`DATABASE_URL=litebucket://prod/main`** (optional `?sync=strict`). Fails fast at boot if bucket credentials are missing. On Laravel Cloud, attach an Object Storage bucket (`LARAVEL_CLOUD_DISK_CONFIG` / `FILESYSTEM_*` auto-discovered; use `LITEBUCKET_DISK` to select a non-default bucket) for **0** manual S3 vars; elsewhere set `LITEBUCKET_BUCKET`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` (or `LITEBUCKET_ACCESS_KEY_ID` / `LITEBUCKET_SECRET_ACCESS_KEY` if `AWS_*` is used for other AWS services).
 - **Persistent VPS / Kamal / Fly Volume:** keep `DATABASE_URL=sqlite:///data/production.sqlite3` and run `litebucket replicate /data -- ./your-app` (Litestream precedent).
 
+## Writable overlays
+
+`with_litebucket()` recognizes `DATABASE_URL=litebucket://local?overlay=/tmp/agent.lbo` for an existing local overlay. A remote pin can use `litebucket://prod/main?overlay=/tmp/agent.lbo&overlay_create=1&txid=42` with read-only base credentials. The provider disables write forwarding for the selected overlay.
+
+```rust
+use laravel_litebucket::prelude::*;
+use std::process::Command;
+
+fn run_job() -> Result<(), Box<dyn std::error::Error>> {
+    let db = OverlaySession::create("agent.lbo", OverlayOptions {
+        source: "app.sqlite3".into(),
+        ..Default::default()
+    })?;
+    let status = SpeculativeRunner::new(db).run(Command::new("artisan").arg("rebuild"))?;
+    if !status.success() {
+        return Err("speculative job failed".into());
+    }
+    Ok(())
+}
+```
+
+The child must honor `DATABASE_URL` and queue external effects with `record_deferred_side_effect` when `LITEBUCKET_SPECULATIVE=1`. The runner does not intercept network calls.
+
 ## RAM-First Performance, Virtual CoW Branching & Sub-RTT Standby Push (`0.5.3`)
 
 Tune caching and cold-pod warmup with one 4-knob API (`.ram_cache_mb(128)`, `.disk_cache_mb(0)`, `.warmup(WarmupMode::Auto)`, `.hotlist(true)` — or `LITEBUCKET_RAM_CACHE_MB`, `LITEBUCKET_DISK_CACHE_MB`, `LITEBUCKET_WARMUP`, `LITEBUCKET_HOTLIST`). Out of the box you get 1-RTT LZ4 inline boots (`<= 256 KB` logical, plaintext or encrypted), 1-RTT B-tree spine & hot-set `.lbp` `boot_pack` hydration on multi-chunk DBs (`81 ms` cold boot + first indexed query on a 10 MB DB at 40 ms WAN RTT), whole-DB cumulative XOR rolling `db_checksum` integrity verification, causal session bookmarks (`encode_bookmark` / `decode_bookmark` / `catch_up_to_bookmark`), cold-page-fault singleflight deduplication, non-evicting free-L1 headroom warmup, 4-stream bidirectional readahead (`ORDER BY ... DESC` + `JOIN`s) with pipelined HTTP/2 lookahead, conditional `304 Not Modified` manifest polling, and Prometheus Range GET latency histograms (`metrics_prometheus()`).

@@ -27,7 +27,7 @@ module LiteBucket
       adv = LiteBucket.env_present("LITEBUCKET_ADVERTISE_ADDR")
       wf_raw = LiteBucket.env_present("LITEBUCKET_WRITE_FORWARDING")
       enabled = !%w[0 false no].include?(wf_raw&.downcase)
-      if adv && enabled
+      if adv && enabled && !LiteBucket.overlay?
         already_added = app.middleware.respond_to?(:include?) &&
                         app.middleware.include?(LiteBucket::WriteForwardingMiddleware)
         unless already_added

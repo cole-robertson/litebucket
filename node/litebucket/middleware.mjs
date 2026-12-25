@@ -9,6 +9,12 @@ import {
   notifyRemoteCommit,
 } from './index.mjs';
 
+// A speculative request must never be proxied to the live write owner.
+function localExecution() {
+  return process.env.LITEBUCKET_SPECULATIVE === '1' ||
+    /^litebucket:\/\/[^?]+\?(?:[^&]*&)*overlay=/i.test(process.env.DATABASE_URL ?? '');
+}
+
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const HOP_BY_HOP = new Set([
   'connection',
@@ -208,6 +214,7 @@ export function createWriteForwardingMiddleware(options = {}) {
   }
 
   return async function litebucketWriteForwarding(req, res, next) {
+    if (localExecution()) return next();
     const method = String(req.method || 'GET').toUpperCase();
     const urlPath = String(req.url || '/').split('?')[0];
 
@@ -361,6 +368,7 @@ export function createFetchWriteForwarding(handler, options = {}) {
   const timeoutMs = options.timeoutMs ?? 15000;
 
   return async function fetchHandler(request, ...rest) {
+    if (localExecution()) return handler(request, ...rest);
     const method = request.method.toUpperCase();
     const url = new URL(request.url);
 

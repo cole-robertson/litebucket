@@ -85,6 +85,8 @@ module LiteBucket
     end
 
     def call(env)
+      return @app.call(env) if ENV["LITEBUCKET_SPECULATIVE"] == "1" || LiteBucket.overlay?
+
       method = env["REQUEST_METHOD"].to_s.upcase
       path_info = env["PATH_INFO"].to_s
 

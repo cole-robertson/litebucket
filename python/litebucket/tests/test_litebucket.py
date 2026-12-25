@@ -76,6 +76,37 @@ class TestLiteBucketPython(unittest.TestCase):
         with self.assertRaises(ValueError):
             litebucket.database_uri("../escape")
 
+    def test_overlay_session_and_speculative_runner(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "base.sqlite3"
+            base = sqlite3.connect(source)
+            base.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+            base.close()
+            session = litebucket.OverlaySession.create(root / "one+two.lbo", source)
+            session.checkpoint("start")
+            c = session.connect()
+            c.execute("INSERT INTO t VALUES (1)")
+            c.commit()
+            c.close()
+            self.assertEqual(session.diff()["logical"]["row_diffs"][0]["table"], "t")
+            child = session.fork(root / "child.lbo")
+            session.rewind("start")
+            c = session.connect()
+            self.assertEqual(c.execute("SELECT * FROM t").fetchall(), [])
+            c.close()
+            c = child.connect()
+            self.assertEqual(c.execute("SELECT * FROM t").fetchall(), [(1,)])
+            c.close()
+            litebucket.SpeculativeRunner(session).run(
+                sys.executable, "-c",
+                "import sys, os; assert os.environ['DATABASE_URL'] == sys.argv[1]; "
+                "assert os.environ['LITEBUCKET_SPECULATIVE'] == '1'", session.url,
+            )
+            base = sqlite3.connect(source)
+            self.assertEqual(base.execute("SELECT * FROM t").fetchall(), [])
+            base.close()
+
     def test_cloud_vfs_strict_crud_cow_branch_metrics_doctor_shred(self) -> None:
         prefix = f"py-vfs/{uuid.uuid4()}"
         self.assertFalse(litebucket.prefix_exists(prefix))
@@ -182,6 +213,18 @@ print(json.dumps({{"before": before, "after": after}}))
             cloud.close()
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
+
+    def test_overlay_requests_stay_local(self) -> None:
+        from unittest.mock import patch
+        calls = []
+
+        async def app(scope, receive, send):
+            calls.append(scope["method"])
+
+        middleware = WriteForwardingMiddleware(app, owner_resolver=lambda _: self.fail("unexpected owner lookup"))
+        with patch.dict(os.environ, DATABASE_URL="litebucket://prod?overlay=/tmp/work.lbo"):
+            asyncio.run(middleware({"type": "http", "method": "POST"}, None, None))
+        self.assertEqual(calls, ["POST"])
 
     def test_asgi_write_forwarding_middleware_and_failover(self) -> None:
         self.assertIsNone(validate_peer_origin("http://169.254.169.254/latest"))

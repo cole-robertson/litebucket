@@ -2,6 +2,23 @@
 
 Durable SQLite on S3 & Cloudflare R2 — **3 env vars**, zero Dockerfile compilation, zero external sidecar images, with `If-None-Match: *` split-brain fencing, wall-clock 5-minute / 1-hour PITR rollup, dynamic multi-tenant discovery, and optional client-side AES-256-GCM encryption.
 
+## Local overlays
+
+An existing SQLite file works offline. For a remote source, pass `"litebucket://prod/main"` with read-only credentials. Use the block form to close the database before changing save states.
+
+```ruby
+require "litebucket"
+
+run = LiteBucket::OverlaySession.create("agent.lbo", "app.sqlite3")
+run.checkpoint("before")
+run.open { |db| db.execute("CREATE TABLE experiment (id INTEGER PRIMARY KEY)") }
+p run.diff
+run.rewind("before")
+LiteBucket::SpeculativeRunner.new(run).run("bin/rails", "runner", "Jobs.rebuild")
+```
+
+The Railtie reads the injected `DATABASE_URL` for the primary SQLite connection. Configure secondary databases separately. When `LITEBUCKET_SPECULATIVE=1`, queue effects with `LiteBucket.defer_side_effect` in the transaction. The runner does not intercept network calls.
+
 ## 3 Required Env Vars
 
 ```bash

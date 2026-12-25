@@ -10,6 +10,11 @@ export interface DatabaseUriOptions {
   hotlist?: boolean;
   readOnly?: boolean;
   pinTxid?: number;
+  overlay?: string;
+  overlayCreate?: boolean;
+  base?: string;
+  at?: string;
+  txid?: number;
   tenantKeyId?: string;
   bucket?: string;
   writeLease?: boolean;
@@ -17,6 +22,24 @@ export interface DatabaseUriOptions {
   batchIntervalMs?: number;
   batchMaxDirtyPages?: number;
   [key: string]: string | number | boolean | undefined;
+}
+
+export class OverlaySession {
+  readonly path: string;
+  readonly url: string;
+  constructor(file: string);
+  static create(file: string, source: string, options?: { at?: string; txid?: number }): OverlaySession;
+  connect(): DatabaseSync;
+  checkpoint(name: string): void;
+  rewind(name: string): void;
+  reset(): void;
+  diff(): Record<string, unknown>;
+  fork(file: string, checkpoint?: string): OverlaySession;
+}
+
+export class SpeculativeRunner {
+  constructor(session: OverlaySession);
+  run(command: string, ...args: string[]): void;
 }
 
 export interface BranchOptions {

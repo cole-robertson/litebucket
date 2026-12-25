@@ -22,6 +22,28 @@ console.log('txid:', effectiveTxid('myapp/primary'));
 branch('myapp/primary', 'myapp/pr-42');
 ```
 
+## Local overlays
+
+Use an existing SQLite file or a `litebucket://prod/main` source with read-only credentials. Close the connection before changing save states or running another process.
+
+```js
+import { OverlaySession, SpeculativeRunner } from 'litebucket';
+
+const run = OverlaySession.create('agent.lbo', 'app.sqlite3');
+run.checkpoint('before');
+const db = run.connect();
+try {
+  db.exec('CREATE TABLE experiment (id INTEGER PRIMARY KEY)');
+} finally {
+  db.close();
+}
+console.log(run.diff());
+run.rewind('before');
+new SpeculativeRunner(run).run(process.execPath, 'job.mjs');
+```
+
+In the child, use `openDatabase(process.env.DATABASE_URL)`. The runner sets `LITEBUCKET_SPECULATIVE=1`. Use `deferSideEffect` from `litebucket/adapters` in the transaction for effects such as webhooks. The runner does not intercept network calls.
+
 ## Persistent Disk Mode (In-Process WAL Replicator, Zero Sidecar)
 
 ```js

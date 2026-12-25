@@ -1560,11 +1560,69 @@ fn parse_logical_merge_opts_json(
     })
 }
 
-/// C-ABI JSON entrypoint for **Native Local SQLite Branching** (zero S3/R2 credentials required).
+// Keep mutating replies tiny. The adapters may repeat a read when resizing
+// their output buffer, so URL and diff lookups are separate, read-only ops.
+fn overlay_op(
+    op: &str,
+    path: &std::path::Path,
+    req: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    use litebucket_vfs::{OverlayOptions, OverlaySession, diff_overlay};
+    let required = |field: &str| {
+        req[field]
+            .as_str()
+            .ok_or_else(|| format!("expected string field {field}"))
+    };
+    match op {
+        "overlay_create" => {
+            let options = OverlayOptions {
+                source: required("source")?.to_owned(),
+                at: serde_json::from_value(req["at"].clone()).map_err(|e| e.to_string())?,
+                txid: serde_json::from_value(req["txid"].clone()).map_err(|e| e.to_string())?,
+                ..Default::default()
+            };
+            OverlaySession::create(path, options).map_err(|e| e.to_string())?;
+        }
+        "overlay_diff" => {
+            let session = OverlaySession::open(path).map_err(|e| e.to_string())?;
+            let diff = diff_overlay(&session).map_err(|e| e.to_string())?;
+            return serde_json::to_value(diff).map_err(|e| e.to_string());
+        }
+        _ => {
+            let mut store = OverlaySession::store(path).map_err(|e| e.to_string())?;
+            match op {
+                "overlay_url" => {
+                    let url =
+                        OverlaySession::url_for(path, store.header()).map_err(|e| e.to_string())?;
+                    return Ok(serde_json::Value::String(url));
+                }
+                "overlay_checkpoint" => store.checkpoint(required("name")?),
+                "overlay_rewind" => store.rewind(required("name")?),
+                "overlay_reset" => store.reset(),
+                "overlay_fork" => {
+                    let checkpoint = if req["checkpoint"].is_null() {
+                        None
+                    } else {
+                        Some(required("checkpoint")?)
+                    };
+                    let to = std::path::Path::new(required("to")?);
+                    OverlaySession::url_for(to, store.header()).map_err(|e| e.to_string())?;
+                    store.fork(to, checkpoint).map(drop)
+                }
+                _ => return Err(format!("unknown overlay operation {op}")),
+            }
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(serde_json::Value::Null)
+}
+
+/// C-ABI JSON entrypoint for local SQLite branching and overlay session operations.
 ///
 /// Accepts a JSON object `{ "op": "...", "db_path": "/path/to/app.sqlite3", ... }` supporting:
 /// `init`, `checkpoint`, `branch`, `branches`, `branch_path`, `log`, `diff`, `merge`,
-/// `ttl`, `shred`, `gc_branches`, `pr_create`, `pr_list`, `pr_merge`.
+/// `ttl`, `shred`, `gc_branches`, `pr_create`, `pr_list`, `pr_merge`. For `overlay_*` operations,
+/// `db_path` is the overlay file. Remote bases require read-only bucket credentials.
 ///
 /// # Safety
 /// `req_json` must be a valid NUL-terminated UTF-8 C string; `out_buf` must be writable for
@@ -1600,6 +1658,9 @@ pub unsafe extern "C" fn litebucket_local_op(
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| "missing 'db_path' field".to_string())?;
             let path = std::path::Path::new(db_path);
+            if op.starts_with("overlay_") {
+                return overlay_op(op, path, &req);
+            }
             let open_or_init = || -> Result<litebucket_vfs::LocalBranchRepo, String> {
                 match litebucket_vfs::LocalBranchRepo::open(path) {
                     Ok(r) => Ok(r),

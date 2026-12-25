@@ -5,7 +5,7 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-import { validatePeerOrigin } from '../middleware.mjs';
+import { createFetchWriteForwarding, createWriteForwardingMiddleware, validatePeerOrigin } from '../middleware.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const indexUrl = new URL('../index.mjs', import.meta.url).href;
@@ -226,5 +226,19 @@ test('Live 2-process Node Primary + Standby cluster: write forwarding, _lb_txid 
     if (standby) await standby.kill();
     if (primary) await primary.kill();
     await mockS3.close();
+  }
+});
+
+test('overlay requests stay local in HTTP and Fetch middleware', async () => {
+  const original = process.env.DATABASE_URL;
+  try {
+    process.env.DATABASE_URL = 'litebucket://prod/main?txid=9&overlay=/tmp/work.lbo';
+    const options = { ownerResolver: () => assert.fail('unexpected production owner lookup') };
+    const next = () => 'local';
+    assert.equal(await createWriteForwardingMiddleware(options)({ method: 'POST' }, {}, next), 'local');
+    assert.equal(await createFetchWriteForwarding(next, options)({ method: 'POST' }), 'local');
+  } finally {
+    if (original === undefined) delete process.env.DATABASE_URL;
+    else process.env.DATABASE_URL = original;
   }
 });

@@ -30,6 +30,41 @@ class LiteBucketTest < Minitest::Test
     refute_includes strict_uri, "refresh_ms="
   end
 
+  def test_overlay_uri_from_env_preserves_pin_without_credentials
+    prev = ENV["DATABASE_URL"]
+    ENV["DATABASE_URL"] = "litebucket://local?overlay=/tmp/preview.lbo"
+    assert_equal "file:local?vfs=litebucket&overlay=/tmp/preview.lbo", LiteBucket.database_uri_from_env
+    app = LiteBucket::WriteForwardingMiddleware.new(->(_) { :local }, owner_resolver: ->(_) { flunk })
+    assert_equal :local, app.call("REQUEST_METHOD" => "POST")
+    assert_equal "file:prod/main?vfs=litebucket&overlay=/tmp/p.lbo&txid=9&overlay_create=1",
+                 LiteBucket.database_uri("prod/main", overlay: "/tmp/p.lbo", txid: 9, overlay_create: true)
+    ENV["DATABASE_URL"] = "litebucket://prod?overlay=relative"
+    assert_raises(ArgumentError) { LiteBucket.database_uri_from_env }
+  ensure
+    ENV["DATABASE_URL"] = prev
+  end
+
+  def test_overlay_session_and_speculative_runner
+    skip "native liblitebucket not built" unless LiteBucket.resolve_extension_path
+
+    Dir.mktmpdir("lbo-rb") do |dir|
+      path = File.join(dir, "app.sqlite3")
+      SQLite3::Database.new(path) { |db| db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)") }
+      session = LiteBucket::OverlaySession.create(File.join(dir, "a.lbo"), path)
+      session.checkpoint("empty")
+      session.open { |db| db.execute("INSERT INTO t VALUES (10)") }
+      assert_equal "t", session.diff.dig("logical", "row_diffs", 0, "table")
+      child = session.fork(File.join(dir, "b.lbo"))
+      session.rewind("empty")
+      session.open { |db| assert_equal [], db.execute("SELECT * FROM t") }
+      child.open { |db| assert_equal [[10]], db.execute("SELECT * FROM t") }
+      LiteBucket::SpeculativeRunner.new(session).run(RbConfig.ruby, "-e", <<~'SCRIPT', session.url)
+        abort unless ENV.fetch("LITEBUCKET_SPECULATIVE") == "1" && ENV.fetch("DATABASE_URL") == ARGV[0]
+      SCRIPT
+      SQLite3::Database.new(path) { |db| assert_equal [], db.execute("SELECT * FROM t") }
+    end
+  end
+
   def test_native_platform_dir_and_lib_filename
     assert_equal "x86_64-linux", LiteBucket.native_platform_dir(host_cpu: "x86_64", host_os: "linux-gnu")
     assert_equal "aarch64-linux", LiteBucket.native_platform_dir(host_cpu: "aarch64", host_os: "linux-gnu")

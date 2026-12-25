@@ -10,6 +10,7 @@ import json
 import os
 import platform
 import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Mapping
@@ -310,6 +311,9 @@ def parse_database_url(url: str | None) -> str | None:
     clean = _sanitize_prefix(raw_prefix)
     params: list[tuple[str, str]] = [("vfs", VFS_NAME)]
     if raw_query:
+        # A native overlay URL contains a literal absolute path, not form data.
+        if "overlay=" in raw_query:
+            raw_query = raw_query.replace("+", "%2B")
         for k, v in parse_qsl(raw_query, keep_blank_values=True):
             if k != "vfs":
                 params.append((k, v))
@@ -525,6 +529,62 @@ def local_op(request: Mapping[str, Any]) -> Any:
     if not data or data.get("ok") is False:
         raise RuntimeError((data or {}).get("error") or "LiteBucket local_op failed")
     return data.get("data")
+
+
+class OverlaySession:
+    """Handle to a persistent overlay. Close SQLite connections before changing save states."""
+
+    def __init__(self, path: str | os.PathLike[str]) -> None:
+        self.path = os.path.abspath(path)
+
+    @classmethod
+    def create(
+        cls, path: str | os.PathLike[str], source: str | os.PathLike[str], *,
+        at: str | None = None, txid: int | None = None,
+    ) -> "OverlaySession":
+        session = cls(path)
+        session._op("create", source=os.fspath(source), at=at, txid=txid)
+        return session
+
+    def _op(self, op: str, **args: Any) -> Any:
+        return local_op({"op": f"overlay_{op}", "db_path": self.path, **args})
+
+    @property
+    def url(self) -> str:
+        return self._op("url")
+
+    def connect(self) -> sqlite3.Connection:
+        return open_database(self.url)
+
+    def checkpoint(self, name: str) -> None:
+        self._op("checkpoint", name=name)
+
+    def rewind(self, name: str) -> None:
+        self._op("rewind", name=name)
+
+    def reset(self) -> None:
+        self._op("reset")
+
+    def fork(self, path: str | os.PathLike[str], checkpoint: str | None = None) -> "OverlaySession":
+        child = OverlaySession(path)
+        self._op("fork", to=child.path, checkpoint=checkpoint)
+        return child
+
+    def diff(self) -> dict[str, Any]:
+        return self._op("diff")
+
+
+class SpeculativeRunner:
+    """Run a child with an overlay URL. Route effects through adapters.defer_side_effect."""
+
+    def __init__(self, session: OverlaySession) -> None:
+        self.session = session
+
+    def run(self, *argv: str) -> subprocess.CompletedProcess:
+        if not argv:
+            raise ValueError("a command is required")
+        env = dict(os.environ, DATABASE_URL=self.session.url, LITEBUCKET_SPECULATIVE="1")
+        return subprocess.run(argv, env=env, check=True)
 
 
 class LocalBranchRepo:
@@ -957,6 +1017,8 @@ __all__ = [
     "VFS_NAME",
     "BranchRepository",
     "LocalBranchRepo",
+    "OverlaySession",
+    "SpeculativeRunner",
     "ReplicatorHandle",
     "branch",
     "catch_up_prefix",
