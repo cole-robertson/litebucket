@@ -1735,6 +1735,25 @@ struct AmbiguousFlush {
     ltx: Arc<Vec<u8>>,
 }
 
+impl AmbiguousFlush {
+    /// Whether it is part of the history, after others may have written on top of it. `key` is its own.
+    /// No if nobody can tell any more: once a snapshot has passed its txid, a file there proves nothing.
+    fn landed(&self, s3: &dyn BlockingObjectStore, manifest_key: &str, key: &str) -> bool {
+        let Ok((hdr, _)) = fetch_ltx_header_and_index_store(s3, key) else {
+            return false;
+        };
+        let snapshot = match s3.get_object(manifest_key) {
+            Ok(obj) => serde_json::from_slice::<SnapshotManifest>(&obj.body).ok(),
+            Err(S3Error::NotFound(_)) => return hdr.payload_crc64 == self.payload_crc64,
+            Err(_) => None,
+        };
+        hdr.payload_crc64 == self.payload_crc64
+            && snapshot.is_some_and(|m| {
+                m.snapshot_txid < self.txid || (m.snapshot_txid == self.txid && m.last_ltx == Some(hdr.tag()))
+            })
+    }
+}
+
 impl DbInner {
     fn sync_fast_read(&self) {
         let mut fr = self.fast_read.write();
@@ -9763,21 +9782,30 @@ fn flush_staged_unlocked_impl(
                 .unwrap_or(false);
         if g.write_lease_enabled && (lapsed || g.fenced) {
             let next_txid = g.current_txid + 1;
-            Some((Arc::clone(&g.s3), g.write_lock_key(), g.node_id.clone(), g.manifest_key(), next_txid))
+            let key = g.ltx_key(next_txid);
+            Some((Arc::clone(&g.s3), g.write_lock_key(), g.node_id.clone(), g.manifest_key(), key, next_txid))
         } else {
             None
         }
     };
-    if let Some((s3_l, lock_key, my_node_id, mkey, next_txid)) = verify_lease {
+    if let Some((s3_l, lock_key, my_node_id, mkey, key, next_txid)) = verify_lease {
         match s3_l.get_object(&lock_key) {
             Ok(obj) => {
                 let stolen = serde_json::from_slice::<WriteLockRecord>(&obj.body)
                     .map(|rec| !rec.owner.is_empty() && rec.owner != my_node_id)
                     .unwrap_or(false);
                 if stolen || DbInner::snapshot_contains(s3_l.as_ref(), &mkey, next_txid)? {
-                    warn!(next_txid, "others wrote while the write lease was away: dropping the commits that wait here");
+                    let in_doubt = inner.lock().pending_ambiguous_flush.clone();
+                    let landed = in_doubt.is_some_and(|flush| flush.landed(s3_l.as_ref(), &mkey, &key));
                     let mut g = wait_for_commit_publish_slot(inner);
+                    let lost = !landed || g.staged_commits > 0;
+                    if lost {
+                        warn!(next_txid, "others wrote while the write lease was away: dropping the commits that wait here");
+                    }
                     if !g.mutant_hooks.skip_staged_clear_on_batched_fence {
+                        if landed {
+                            g.settle_uploaded_commits();
+                        }
                         g.settle_lost_commits(0);
                         g.staged_pages.clear();
                         g.staged_commit_pages = None;
@@ -9792,7 +9820,7 @@ fn flush_staged_unlocked_impl(
                     g.disown_ambiguous_flush();
                     g.publishing_commit = false;
                     g.sync_fast_read();
-                    return Err(VfsError::Fenced);
+                    return if lost || g.has_staged() { Err(VfsError::Fenced) } else { Ok(false) };
                 }
             }
             Err(S3Error::NotFound(_)) => {}
@@ -11277,6 +11305,12 @@ fn ensure_write_lease_unlocked(
                 // An upload still in flight settles its own commits.
                 let in_flight =
                     if g.flushing_pages.is_empty() { 0 } else { g.commits.saturating_sub(g.staged_commits) };
+                // Unless what we have just loaded contains an upload of ours that got no answer.
+                if let Some(flush) = g.pending_ambiguous_flush.take()
+                    && flush.landed(g.s3.as_ref(), &g.manifest_key(), &g.ltx_key(flush.txid))
+                {
+                    g.settle_uploaded_commits();
+                }
                 g.settle_lost_commits(in_flight);
                 g.staged_pages.clear();
                 g.staged_commit_pages = None;
