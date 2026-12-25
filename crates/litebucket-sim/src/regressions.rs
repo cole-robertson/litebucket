@@ -6,5 +6,6 @@
 
 /// (world, seed, steps, what it was)
 pub const SEEDS: &[(&str, u64, usize, &str)] = &[
+    ("batched", 988, 80, "the simulator took a read that failed for a missing row (fixed in #94)"),
     ("write_lease", 184, 80, "a paused writer took its lease back and uploaded to a txid that had been cleaned up"),
 ];
