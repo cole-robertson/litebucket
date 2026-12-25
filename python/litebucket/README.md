@@ -8,6 +8,8 @@ pip install ./litebucket-*.whl
 
 Durable SQLite directly on S3 & Cloudflare R2 for Python 3.10+ (FastAPI, Django, AI agent sandboxes, scripts) — zero sidecar process, zero proxy, zero runtime dependencies.
 
+**Known problem on a Mac: this package can't open a cloud database there** (`no such vfs: litebucket`). Develop with a local SQLite file. Local branches and the replicator work, if your Python can load SQLite extensions. Homebrew's can, Apple's `/usr/bin/python3` can't.
+
 ## Cloud VFS Mode (Zero Local Disk)
 
 ```python

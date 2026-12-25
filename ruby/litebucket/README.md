@@ -2,6 +2,8 @@
 
 Durable SQLite on S3 & Cloudflare R2 — **3 env vars**, zero Dockerfile compilation, zero external sidecar images, with `If-None-Match: *` split-brain fencing, wall-clock 5-minute / 1-hour PITR rollup, dynamic multi-tenant discovery, and optional client-side AES-256-GCM encryption.
 
+**Known problem on a Mac: the gem can't open a cloud database or an overlay there** (`no such vfs: litebucket`). Develop with a local SQLite file. Local branches and the replicator work.
+
 ## Local overlays
 
 An existing SQLite file works offline. For a remote source, pass `"litebucket://prod/main"` with read-only credentials. Use the block form to close the database before changing save states.

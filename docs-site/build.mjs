@@ -702,6 +702,7 @@ AWS_SECRET_ACCESS_KEY=<R2_SECRET_ACCESS_KEY>
 
 ${h3('rails-ruby', 'Ruby on Rails (<code>litebucket</code> gem v' + GEM_VERSION + ')')}
 <p>LiteBucket is published on <a href="${LINKS.rubygems}" rel="noopener">RubyGems.org</a> with prebuilt native binaries (<code>liblitebucket.so</code> / <code>.dylib</code>, ~1.7 MB) for <code>aarch64-linux</code>, <code>x86_64-linux</code>, <code>arm64-darwin</code> and <code>x86_64-darwin</code> — no Rust toolchain, no Dockerfile edits, and no external Litestream binary.</p>
+<p><strong>Known problem on a Mac: the Ruby, Node.js and Python packages can't open a cloud database there</strong> (<code>no such vfs: litebucket</code>), and Ruby can't open overlays either. Develop with a local SQLite file. Local branches, replication and the <code>litebucket</code> command work.</p>
 <p><strong>Persistent VPS / Kamal (recommended):</strong> keep local NVMe SQLite in <code>web</code> and <code>job</code> (<code>require: false</code>) and run the built-in <code>bundle exec litebucket-replicate</code> role — auto-discovers <code>production.sqlite3</code> + dynamic <code>tenants/*.sqlite3</code>, coordinates rolling deploys via <code>flock</code>, and drains with RPO = 0 on <code>SIGTERM</code>:</p>
 ${code(`# Gemfile
 gem "litebucket", "~> ${GEM_VERSION}", require: false
@@ -751,7 +752,7 @@ LiteBucket.branch(from: "prod/main", to: "preview/pr-42")
 # auto-register standbys via signed X-LiteBucket-Peer (or LITEBUCKET_STANDBY_PEERS).`, 'ruby', 'Rails 8+ Cloud VFS setup')}
 
 ${h3('node-python', 'Node.js 24+ (node:sqlite) & Python 3 (sqlite3)')}
-<p>First-class prebuilt native packages ship for <strong>Node.js 24+</strong> (single dual-load N-API + <code>node:sqlite</code> VFS) and <strong>Python 3.9+</strong> (zero-dependency <code>ctypes</code> + stdlib <code>sqlite3</code>) — including Cloud VFS, in-process Gear 1 WAL replication, multi-replica write-forwarding middleware, Drizzle / SQLAlchemy adapters, and 1-PUT CoW branching for AI agent sandboxes:</p>
+<p>First-class prebuilt native packages ship for <strong>Node.js 24+</strong> (single dual-load N-API + <code>node:sqlite</code> VFS) and <strong>Python 3.9+</strong> (zero-dependency <code>ctypes</code> + stdlib <code>sqlite3</code>) — including Cloud VFS, in-process Gear 1 WAL replication, multi-replica write-forwarding middleware, Drizzle / SQLAlchemy adapters, and 1-PUT CoW branching for AI agent sandboxes. <a href="#rails-ruby">On a Mac, cloud databases don't open yet.</a></p>
 ${tabs([
   {
     label: 'Node.js 24 + Drizzle & AI Agents',
