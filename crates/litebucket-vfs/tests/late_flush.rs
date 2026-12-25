@@ -389,3 +389,22 @@ fn catching_up_and_an_unanswered_flush_do_not_block_each_other() {
         }
     });
 }
+
+/// Both fixes together. The older of two unanswered flushes lands. That says nothing about the commit
+/// that only the newer one had, and a rival takes that one's txid.
+#[test]
+fn older_flush_that_lands_does_not_vouch_for_a_newer_commit() {
+    let (bucket, db) = writer(false, 0);
+    bucket.silent.store(true, SeqCst);
+    commit(&db, "a");
+    db.flush().unwrap_err();
+    commit(&db, "b");
+    db.flush().unwrap_err();
+    assert!(bucket.arrive(), "a, without b");
+    db.flush().unwrap_err();
+    bucket.silent.store(false, SeqCst);
+    commit(&open(&bucket, false, SyncMode::Strict, false, 0), "rival");
+    db.flush().unwrap_err();
+    db.conn().execute_batch("PRAGMA litebucket_flush").expect_err("b is lost, and the flush must say so");
+    assert_eq!(durable(&bucket), ["a", "rival"]);
+}

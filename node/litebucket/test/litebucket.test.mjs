@@ -172,6 +172,24 @@ test('Cloud VFS batched mode + flushStaged() durability barrier', () => {
   reader.close();
 });
 
+test('A flush reports a lost commit as its own error, not as a conflict', () => {
+  const prefix = `node-lost/${crypto.randomUUID()}`;
+  const db = openDatabase(prefix, { sync: 'batched', batchIntervalMs: 60000, diskCacheMb: 0 });
+  db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY)');
+  flushStaged(prefix);
+  // Another process writes first, so this one's next commit can't be uploaded.
+  const rival = `import { openDatabase } from ${JSON.stringify(new URL('../index.mjs', import.meta.url).href)};
+    openDatabase(process.argv[1], { sync: 'strict', diskCacheMb: 0 }).exec('INSERT INTO t VALUES (1000)');`;
+  const run = spawnSync(process.execPath, ['--input-type=module', '-e', rival, prefix], { encoding: 'utf8' });
+  assert.equal(run.status, 0, run.stderr);
+  db.exec('INSERT INTO t VALUES (1)');
+
+  const lost = /^LITEBUCKET_LOST_COMMIT: (?!.*(busy|locked|412))/;
+  assert.throws(() => flushStaged(prefix), { message: lost });
+  assert.throws(() => db.exec('PRAGMA litebucket_flush'), { message: lost, errcode: 516 });
+  db.close();
+});
+
 test('Single VFS registration works seamlessly across Node worker_threads', async () => {
   const prefix = `node-worker/${crypto.randomUUID()}`;
   const db = openDatabase(prefix, { sync: 'strict', diskCacheMb: 0 });

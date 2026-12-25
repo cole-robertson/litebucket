@@ -404,6 +404,38 @@ pub fn run_mutation_suite(seed_start: u64, seed_count: usize) -> Vec<MutantResul
         },
     ));
 
+    // 23. Forget commits that a fence dropped -> the next flush has nothing to upload and
+    //     reports a lost commit as durable!
+    results.push(eval_mutant(
+        "forget_lost_commits",
+        "batched",
+        seed_start,
+        seed_count,
+        |seed| {
+            let m = VfsMutantHooks {
+                forget_lost_commits: true,
+                ..Default::default()
+            };
+            run_batched_world(seed, 80, base_faults, m, false)
+        },
+    ));
+
+    // 24. Let a connection's next commit replace what it knows about a lost one -> a flush says OK
+    //     because the later commit arrived!
+    results.push(eval_mutant(
+        "later_commit_hides_lost_one",
+        "batched",
+        seed_start,
+        seed_count,
+        |seed| {
+            let m = VfsMutantHooks {
+                later_commit_hides_lost_one: true,
+                ..Default::default()
+            };
+            run_batched_world(seed, 80, base_faults, m, false)
+        },
+    ));
+
     results
 }
 

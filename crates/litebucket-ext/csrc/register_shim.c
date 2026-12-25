@@ -13,3 +13,8 @@ int litebucket_c_register_vfs(const sqlite3_api_routines *pApi, void *vfs_ptr) {
     }
     return SQLITE_OK_LOAD_PERMANENTLY;
 }
+
+/* The host's SQLite frees this text, so it has to come from the host's allocator. */
+char *litebucket_c_host_text(const char *text) {
+    return sqlite3_mprintf("%s", text);
+}

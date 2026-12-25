@@ -288,7 +288,7 @@ fn read_header(conn: &Connection) -> Result<[u8; DB_HEADER_SIZE], VfsError> {
 }
 
 /// The file object SQLite itself uses for the main database file, and its methods.
-fn main_file(conn: &Connection) -> Result<(*mut ffi::sqlite3_file, &ffi::sqlite3_io_methods), VfsError> {
+pub(crate) fn main_file(conn: &Connection) -> Result<(*mut ffi::sqlite3_file, &ffi::sqlite3_io_methods), VfsError> {
     let mut file: *mut ffi::sqlite3_file = std::ptr::null_mut();
     file_control(conn, ffi::SQLITE_FCNTL_FILE_POINTER, (&raw mut file).cast())?;
     // SAFETY: SQLite returned the file object of an open connection. It and its static method table

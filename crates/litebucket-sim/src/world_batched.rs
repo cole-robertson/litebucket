@@ -33,6 +33,36 @@ fn open_batched(
     S3SqliteDb::open_with_store(store, batched_opts(hooks, compact_every, retain_txids))
 }
 
+/// On a database of its own, a rival writes first, so our next row is lost. Nobody flushes. Then we save
+/// another row. True if the next flushes still report the loss.
+fn reports_a_loss_after_a_later_commit(
+    s3: &Arc<SimulatedS3>,
+    round: u64,
+    hooks: VfsMutantHooks,
+) -> Result<bool, VfsError> {
+    let open = |node: &str| {
+        let mut opts = batched_opts(hooks, 0, 0);
+        opts.prefix = format!("{PREFIX}-loss-{round}");
+        S3SqliteDb::open_with_store(s3.node_view(node, true), opts)
+    };
+    let mut ours = open("ours")?;
+    ours.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY)")?;
+    ours.flush()?;
+    let rival = open("rival")?;
+    rival.conn().execute_batch("INSERT INTO t VALUES (1)")?;
+    rival.flush()?;
+    ours.conn().execute_batch("INSERT INTO t VALUES (2)")?;
+    // Catching up uploads what waits, and so it finds the fence.
+    if !matches!(ours.catch_up(), Err(VfsError::Fenced)) {
+        return Ok(false);
+    }
+    ours.catch_up()?;
+    ours.conn().execute_batch("INSERT INTO t VALUES (3)")?;
+    ours.catch_up()?;
+    let by_pragma = ours.conn().execute_batch("PRAGMA litebucket_flush;");
+    Ok(by_pragma.is_err() && ours.flush().is_err())
+}
+
 fn read_all_ids(db: &S3SqliteDb) -> Result<BTreeSet<i64>, String> {
     let mut stmt = db
         .conn()
@@ -315,6 +345,14 @@ pub fn run_batched_world(
                                         primary.stats().staged_pages
                                     ));
                                 }
+                                // Invariant: the flush after the one that lost the row has nothing to
+                                // upload, and MUST still not report the row as durable (kills Mutant #23!)
+                                let by_pragma = primary.conn().execute_batch("PRAGMA litebucket_flush;");
+                                if by_pragma.is_ok() || primary.flush().is_ok() {
+                                    violations.push(format!(
+                                        "step {step}: LOST_COMMIT_REPORTED_DURABLE id={zombie_id}"
+                                    ));
+                                }
                                 // Invariant: fenced batched zombie MUST refuse subsequent writes!
                                 let extra_write = primary.conn().execute(
                                     "INSERT INTO items (id, val) VALUES (?1, 'post-fence')",
@@ -324,6 +362,14 @@ pub fn run_batched_world(
                                     violations.push(format!(
                                         "step {step}: FENCED_ZOMBIE_ACCEPTED_WRITE_AFTER_412"
                                     ));
+                                }
+                                // Invariant: a commit that arrives MUST not hide one that was lost
+                                // before it, and that nobody asked about (kills Mutant #24!)
+                                match reports_a_loss_after_a_later_commit(&s3, generation, hooks) {
+                                    Ok(true) => {}
+                                    Ok(false) => violations
+                                        .push(format!("step {step}: LOST_COMMIT_HIDDEN_BY_A_LATER_ONE")),
+                                    Err(e) => violations.push(format!("step {step}: LATER_COMMIT_ERR {e}")),
                                 }
                             }
                             // Without a write lease, a writer whose commit failed can stay locked.
