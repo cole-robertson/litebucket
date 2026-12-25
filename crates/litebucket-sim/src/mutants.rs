@@ -321,6 +321,22 @@ pub fn run_mutation_suite(seed_start: u64, seed_count: usize) -> Vec<MutantResul
         },
     ));
 
+    // 20. Skip the check that frames follow on from the snapshot -> a compaction that lands inside a
+    //     cold open leaves a hole of missing commits, and the open succeeds!
+    results.push(eval_mutant(
+        "skip_open_gap_check",
+        "chunked_large",
+        seed_start,
+        seed_count,
+        |seed| {
+            let m = VfsMutantHooks {
+                skip_open_gap_check: true,
+                ..Default::default()
+            };
+            run_chunked_large_world(seed, 10, base_faults, m, false)
+        },
+    ));
+
     results
 }
 

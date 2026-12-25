@@ -6,13 +6,14 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use litebucket_cas::BlockingObjectStore;
 use litebucket_vfs::{
     EncryptionKey, S3SqliteDb, S3VfsOptions, SyncMode, VfsMutantHooks,
     rekey_prefix_with_store_hooks, restore_in_place_with_store,
 };
 
 use crate::rng::{SimRng, TraceLog};
-use crate::sim_s3::{SimFaultConfig, SimulatedS3};
+use crate::sim_s3::{MidOpenView, SimFaultConfig, SimulatedS3};
 use crate::world_vfs::WorldOutcome;
 
 const PREFIX: &str = "sim-chunked";
@@ -45,10 +46,23 @@ fn verify_oracle(
     step_label: &str,
     violations: &mut Vec<String>,
 ) {
+    let hooks = VfsMutantHooks::default();
+    verify_cold_open(s3.oracle_view(), enc_key, hooks, expected_rows, step_label, violations);
+}
+
+fn verify_cold_open(
+    store: Arc<dyn BlockingObjectStore>,
+    enc_key: Option<EncryptionKey>,
+    hooks: VfsMutantHooks,
+    expected_rows: &BTreeMap<i64, String>,
+    step_label: &str,
+    violations: &mut Vec<String>,
+) {
     let mut opts = S3VfsOptions::new(PREFIX);
     opts.encryption_key = enc_key;
     opts.snapshot_chunk_pages = 8;
-    let cold = match S3SqliteDb::open_with_store(s3.oracle_view(), opts) {
+    opts.mutant_hooks = hooks;
+    let cold = match S3SqliteDb::open_with_store(store, opts) {
         Ok(d) => d,
         Err(e) => {
             violations.push(format!("{step_label}: COLD_OPEN_FAILED {e}"));
@@ -418,7 +432,36 @@ pub fn run_chunked_large_world(
     }
 
     s3.set_faults(clean_faults);
-    verify_oracle(&s3, active_key, &expected, "final_cold_boot", &mut violations);
+    verify_oracle(&s3, active_key.clone(), &expected, "final_cold_boot", &mut violations);
+
+    // 7. A compaction + GC of a peer lands inside a cold open: after it read the manifest, before it
+    //    listed `ltx/`. The frames right after that manifest are gone, and must not be skipped silently.
+    //    Every row fills a page, so that no later frame hides a missing one.
+    let race = (|| -> Result<(), String> {
+        let _ = primary.catch_up();
+        primary.compact_and_gc().map_err(|e| e.to_string())?;
+        for id in next_id..next_id + 8 {
+            let tag = format!("mid-open-{id}");
+            primary
+                .conn()
+                .execute("INSERT INTO items (id, tag, payload) VALUES (?1, ?2, ?3)", (id, &tag, vec![7u8; 3_000]))
+                .map_err(|e| e.to_string())?;
+            expected.insert(id, tag);
+        }
+        let mut peer = open_node(&s3, "peer", active_key.clone(), hooks)?;
+        let store = Arc::new(MidOpenView {
+            view: s3.oracle_view(),
+            before_list: parking_lot::Mutex::new(Some(Box::new(move || {
+                let _ = peer.catch_up();
+                let _ = peer.compact_and_gc();
+            }))),
+        });
+        verify_cold_open(store, active_key.clone(), hooks, &expected, "compaction_mid_open", &mut violations);
+        Ok(())
+    })();
+    if let Err(e) = race {
+        violations.push(format!("compaction_mid_open: SETUP_FAILED ({e})"));
+    }
 
     let s3_stats = s3.stats();
     WorldOutcome {
