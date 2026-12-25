@@ -16,10 +16,10 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::mpsc::{RecvTimeoutError, channel};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use litebucket_cas::fork::PerProcess;
@@ -29,9 +29,14 @@ use serde_json::{Value, json};
 /// An answer can be this long. It is only written to as far as it is needed.
 const MAX_ANSWER: usize = 64 * 1024 * 1024;
 
+/// A worker that is alive answers `status` at once, also during an upload.
+const STATUS_LIMIT: Duration = Duration::from_secs(10);
+
 struct Worker {
     input: ChildStdin,
-    output: BufReader<ChildStdout>,
+    answers: Receiver<String>,
+    /// It still owes the answer to a `status` that nobody waited for any longer.
+    late: bool,
 }
 
 impl Worker {
@@ -65,7 +70,10 @@ impl Worker {
             })?;
         let input = process.stdin.take().ok_or("no pipe to litebucket-worker")?;
         let output = BufReader::new(process.stdout.take().ok_or("no pipe from litebucket-worker")?);
-        let mut worker = Self { input, output };
+        let (sender, answers) = channel();
+        let read = move || output.lines().map_while(Result::ok).try_for_each(|line| sender.send(line));
+        std::thread::Builder::new().spawn(read).map_err(|e| e.to_string())?;
+        let mut worker = Self { input, answers, late: false };
         if let Some(answer) = worker.ask(&request.to_string()) {
             return Ok((worker, process, answer));
         }
@@ -75,10 +83,22 @@ impl Worker {
 
     /// `None` if the worker is gone.
     fn ask(&mut self, line: &str) -> Option<Value> {
-        let mut answer = String::new();
         writeln!(self.input, "{line}").ok()?;
-        self.output.read_line(&mut answer).ok()?;
-        serde_json::from_str(&answer).ok()
+        if self.late {
+            self.answers.recv().ok()?;
+        }
+        serde_json::from_str(&self.answers.recv().ok()?).ok()
+    }
+
+    /// `Timeout` if the worker does not answer. The next call then only looks for that answer.
+    fn status(&mut self) -> Result<Value, RecvTimeoutError> {
+        let limit = if self.late { Duration::ZERO } else { STATUS_LIMIT };
+        if !self.late {
+            writeln!(self.input, "status").map_err(|_| RecvTimeoutError::Disconnected)?;
+        }
+        let answer = self.answers.recv_timeout(limit);
+        self.late = answer == Err(RecvTimeoutError::Timeout);
+        serde_json::from_str(&answer?).map_err(|_| RecvTimeoutError::Disconnected)
     }
 }
 
@@ -114,13 +134,21 @@ struct Replicator {
     /// What the workers before this one had counted.
     counted: Value,
     deaths: u64,
+    stopped: bool,
 }
 
-/// Empty in a forked child: the replicators are the parent's, and so are the pipes to them.
-static REPLICATORS: PerProcess<Mutex<BTreeMap<i64, Replicator>>> = PerProcess::new();
+/// Each has a lock of its own, so that none waits for the worker of another.
+type Replicators = BTreeMap<i64, Arc<Mutex<Replicator>>>;
 
-fn replicators() -> MutexGuard<'static, BTreeMap<i64, Replicator>> {
-    REPLICATORS.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner())
+/// Empty in a forked child: the replicators are the parent's, and so are the pipes to them.
+static REPLICATORS: PerProcess<Mutex<Replicators>> = PerProcess::new();
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn replicators() -> MutexGuard<'static, Replicators> {
+    lock(REPLICATORS.get_or_init(Mutex::default))
 }
 
 const COUNTERS: [&str; 4] =
@@ -156,16 +184,18 @@ pub(crate) fn start_replicator(config: &str) -> Result<i64, String> {
     let request = json!({ "replicate": config, "app": std::process::id() });
     let (worker, process, status) = start_replicating(&request)?;
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let (counted, deaths, stopped) = (Value::Null, 0, false);
     let mut replicator =
-        Replicator { worker, request, status: Value::Null, counted: Value::Null, deaths: 0 };
+        Replicator { worker, request, status: Value::Null, counted, deaths, stopped };
     replicator.heard(status);
-    replicators().insert(id, replicator);
-    std::thread::spawn(move || keep_alive(id, process));
+    let replicator = Arc::new(Mutex::new(replicator));
+    replicators().insert(id, Arc::clone(&replicator));
+    std::thread::spawn(move || keep_alive(&replicator, process));
     Ok(id)
 }
 
 /// Starts the worker again if it dies. The app may never ask, and would have no backup from then on.
-fn keep_alive(id: i64, mut process: Child) {
+fn keep_alive(replicator: &Mutex<Replicator>, mut process: Child) {
     const LONGEST_PAUSE: Duration = Duration::from_secs(60);
     let mut pause = Duration::from_millis(500);
     loop {
@@ -174,21 +204,24 @@ fn keep_alive(id: i64, mut process: Child) {
         if started.elapsed() > LONGEST_PAUSE {
             pause = Duration::from_millis(500);
         }
-        match replicators().get_mut(&id) {
-            None => return, // The app has stopped it.
-            Some(replicator) => {
-                replicator.deaths += 1;
-                let errors = replicator.status["total_errors"].as_u64().unwrap_or(0) + 1;
-                replicator.status["total_errors"] = errors.into();
-                replicator.counted = replicator.status.clone();
+        {
+            let mut replicator = lock(replicator);
+            if replicator.stopped {
+                return;
             }
+            replicator.deaths += 1;
+            let errors = replicator.status["total_errors"].as_u64().unwrap_or(0) + 1;
+            replicator.status["total_errors"] = errors.into();
+            replicator.counted = replicator.status.clone();
         }
         log(&format!("litebucket-worker {ended}. Starting it again"));
         process = loop {
             std::thread::sleep(pause);
             pause = (pause * 2).min(LONGEST_PAUSE);
-            let mut replicators = replicators();
-            let Some(replicator) = replicators.get_mut(&id) else { return };
+            let mut replicator = lock(replicator);
+            if replicator.stopped {
+                return;
+            }
             match start_replicating(&replicator.request) {
                 Ok((worker, process, status)) => {
                     replicator.worker = worker;
@@ -202,13 +235,19 @@ fn keep_alive(id: i64, mut process: Child) {
 }
 
 pub(crate) fn replicator_status(id: i64) -> Option<String> {
-    let mut replicators = replicators();
-    let replicator = replicators.get_mut(&id)?;
-    match replicator.worker.ask("status") {
-        Some(status) => replicator.heard(status),
-        None => {
-            replicator.status["running"] = false.into();
-            replicator.status["last_error"] = "litebucket-worker died and is being started again".into();
+    let replicator = Arc::clone(replicators().get(&id)?);
+    let mut replicator = lock(&replicator);
+    if !replicator.stopped {
+        match replicator.worker.status() {
+            Ok(status) => replicator.heard(status),
+            Err(RecvTimeoutError::Timeout) => {
+                replicator.status["last_error"] = "litebucket-worker does not answer".into();
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                replicator.status["running"] = false.into();
+                replicator.status["last_error"] =
+                    "litebucket-worker died and is being started again".into();
+            }
         }
     }
     Some(replicator.status.to_string())
@@ -216,7 +255,9 @@ pub(crate) fn replicator_status(id: i64) -> Option<String> {
 
 /// Stops a replicator after its last upload, and returns its final status.
 pub(crate) fn stop_replicator(id: i64) -> Option<String> {
-    let mut replicator = replicators().remove(&id)?;
+    let replicator = replicators().remove(&id)?;
+    let mut replicator = lock(&replicator);
+    replicator.stopped = true;
     let last = replicator.worker.ask("stop").map(Ok).unwrap_or_else(|| {
         // It has just died. The app's last commits still have to be uploaded.
         let (mut worker, mut process, _) = start_replicating(&replicator.request)?;
