@@ -1557,6 +1557,7 @@ fn parse_logical_merge_opts_json(
         validate_sql,
         dirty_tables_hint: None,
         dirty_row_scopes_hint: None,
+        check_all_foreign_keys: false,
     })
 }
 

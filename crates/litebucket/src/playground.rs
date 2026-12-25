@@ -927,6 +927,7 @@ impl PlaygroundCore {
             validate_sql: validate_sql.clone(),
             dirty_tables_hint: None,
             dirty_row_scopes_hint: None,
+            check_all_foreign_keys: false,
         };
         let rep = merge_branch_with_store_opts(
             Arc::clone(&self.store),

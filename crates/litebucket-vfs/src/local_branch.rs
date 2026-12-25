@@ -2788,6 +2788,7 @@ impl LocalBranchRepo {
                 validate_sql: b.validator_sqls.clone(),
                 dirty_tables_hint: None,
                 dirty_row_scopes_hint: None,
+                check_all_foreign_keys: false,
             },
             None => LogicalMergeOptions {
                 dry_run,

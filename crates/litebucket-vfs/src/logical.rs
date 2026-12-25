@@ -203,6 +203,10 @@ pub struct LogicalMergeOptions {
     /// Optional per-table `_rowid_` range narrowing derived from modified B-tree leaf pages so
     /// sparse edits inside a huge dirty table scan only the modified leaf ranges (`O(delta)`).
     pub dirty_row_scopes_hint: Option<BTreeMap<String, TableRowScope>>,
+    /// Run `PRAGMA foreign_key_check` on every table the merge writes to, so that a violation the
+    /// target already had also refuses the merge. Reads those tables in full. By default only the
+    /// rows the merge writes, and the children of parents it deletes or re-keys, are checked.
+    pub check_all_foreign_keys: bool,
 }
 
 /// Result of a backend-agnostic logical diff between two SQLite connections.
@@ -2013,6 +2017,8 @@ pub struct LogicalMergePlan {
     pub rows_deleted: usize,
     pub columns_merged: usize,
     pub tables_skipped: usize,
+    /// See [`LogicalMergeOptions::check_all_foreign_keys`].
+    pub check_all_foreign_keys: bool,
 }
 
 impl LogicalMergePlan {
@@ -2722,6 +2728,7 @@ pub(crate) fn plan_three_way_merge_inner(
         rows_deleted,
         columns_merged,
         tables_skipped,
+        check_all_foreign_keys: opts.check_all_foreign_keys,
     })
 }
 
@@ -2758,6 +2765,34 @@ fn dump_raw_table_hash(conn: &Connection, table: &str) -> Result<[u8; 32], VfsEr
         }
     }
     Ok(hasher.finalize().into())
+}
+
+mod foreign_keys;
+
+fn violation(table: &str, rowid: Option<i64>, parent: &str, fkid: i64) -> VfsError {
+    VfsError::S3(S3Error::PreconditionFailed(format!(
+        "merge rejected by foreign key violation: table={table} rowid={rowid:?} parent={parent} fkid={fkid}"
+    )))
+}
+
+fn foreign_key_check_sql(table: &str) -> String {
+    format!("PRAGMA foreign_key_check({});", quote_sql_ident(table))
+}
+
+fn check_whole_table(conn: &Connection, table: &str) -> Result<(), VfsError> {
+    refuse_first_violation(conn, &foreign_key_check_sql(table))
+}
+
+fn refuse_first_violation(conn: &Connection, pragma: &str) -> Result<(), VfsError> {
+    let mut stmt = conn.prepare(pragma)?;
+    let mut rows = stmt.query([])?;
+    match rows.next()? {
+        Some(row) => {
+            let (table, parent): (String, String) = (row.get(0)?, row.get(2)?);
+            Err(violation(&table, row.get(1)?, &parent, row.get(3)?))
+        }
+        None => Ok(()),
+    }
 }
 
 /// Verify foreign-key constraints inside an active transaction (before `COMMIT`), scoped strictly
@@ -2863,18 +2898,7 @@ pub fn verify_foreign_keys_in_tx_scoped(
     }
 
     for tbl in tables_to_check {
-        let qtbl = quote_sql_ident(&tbl);
-        let mut stmt = conn.prepare(&format!("PRAGMA foreign_key_check({qtbl});"))?;
-        let mut rows = stmt.query([])?;
-        if let Some(row) = rows.next()? {
-            let table: String = row.get(0)?;
-            let rowid: Option<i64> = row.get(1)?;
-            let parent: String = row.get(2)?;
-            let fkid: i64 = row.get(3)?;
-            return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
-                "merge rejected by foreign key violation: table={table} rowid={rowid:?} parent={parent} fkid={fkid}"
-            ))));
-        }
+        check_whole_table(conn, &tbl)?;
     }
     Ok(())
 }
@@ -2882,24 +2906,14 @@ pub fn verify_foreign_keys_in_tx_scoped(
 /// Verify all foreign-key constraints inside an active transaction (before `COMMIT`).
 /// Fails closed with the exact violating `(table, rowid, parent, fkid)` if any violation exists.
 pub fn verify_foreign_keys_in_tx(conn: &Connection) -> Result<(), VfsError> {
-    let mut stmt = conn.prepare("PRAGMA foreign_key_check;")?;
-    let mut rows = stmt.query([])?;
-    if let Some(row) = rows.next()? {
-        let table: String = row.get(0)?;
-        let rowid: Option<i64> = row.get(1)?;
-        let parent: String = row.get(2)?;
-        let fkid: i64 = row.get(3)?;
-        return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
-            "merge rejected by foreign key violation: table={table} rowid={rowid:?} parent={parent} fkid={fkid}"
-        ))));
-    }
-    Ok(())
+    refuse_first_violation(conn, "PRAGMA foreign_key_check;")
 }
 
 /// Execute the body of a [`LogicalMergePlan`] inside an ALREADY OPEN `BEGIN IMMEDIATE` transaction
 /// (which must have had `PRAGMA foreign_keys = ON` set *outside* the transaction and
-/// `PRAGMA defer_foreign_keys = ON` set inside), followed by `PRAGMA foreign_key_check` and
-/// post-merge `validate_sql` invariant checks.
+/// `PRAGMA defer_foreign_keys = ON` set inside), followed by a foreign key check of the rows it
+/// wrote (of whole tables with [`LogicalMergeOptions::check_all_foreign_keys`]) and post-merge
+/// `validate_sql` invariant checks.
 pub fn apply_merge_plan_body_and_validate(
     conn: &Connection,
     plan: &LogicalMergePlan,
@@ -2911,6 +2925,7 @@ pub fn apply_merge_plan_body_and_validate(
     for idx_ddl in &plan.indexes_to_create {
         conn.execute(idx_ddl, [])?;
     }
+    let mut foreign_keys = foreign_keys::ForeignKeyCheck::new(conn, plan)?;
     for op in &plan.ops {
         let (table, sql, params) = match op {
             MergeRowOp::Insert {
@@ -3011,7 +3026,10 @@ pub fn apply_merge_plan_body_and_validate(
         // sqlite3_changes excludes writes done by triggers. A BEFORE trigger can
         // write elsewhere then RAISE(IGNORE), leaving total_changes unchanged
         // relative to the plan while silently skipping the reviewed operation.
+        foreign_keys.before(op)?;
+        let written_before = conn.total_changes();
         let affected = conn.execute(&sql, rusqlite::params_from_iter(params))?;
+        foreign_keys.after(conn.total_changes() - written_before);
         if affected != 1 {
             return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
                 "merge on {table} affected {affected} rows, expected exactly one"
@@ -3022,10 +3040,9 @@ pub fn apply_merge_plan_body_and_validate(
         let qtable = quote_sql_ident(tbl);
         conn.execute_batch(&format!("DROP TABLE {qtable};"))?;
     }
-    // Always verify foreign key integrity inside the transaction BEFORE COMMIT, scoped to
-    // touched tables + referencing child tables (while PRAGMA foreign_keys = ON +
-    // PRAGMA defer_foreign_keys = ON enforce all FKs natively at COMMIT).
-    verify_foreign_keys_in_tx_scoped(conn, plan)?;
+    // Always verify foreign key integrity inside the transaction BEFORE COMMIT (while PRAGMA
+    // foreign_keys = ON + PRAGMA defer_foreign_keys = ON enforce all FKs natively at COMMIT).
+    foreign_keys.finish(plan)?;
     validate_invariants(conn, validate_sql)
 }
 
@@ -3071,7 +3088,7 @@ pub(crate) fn validate_invariants(
 
 /// Execute a [`LogicalMergePlan`] atomically inside ONE `BEGIN IMMEDIATE ... COMMIT` transaction
 /// on `conn` with `PRAGMA foreign_keys = ON` (enabled *outside* the transaction so SQLite enforces
-/// it!), `PRAGMA defer_foreign_keys = ON`, `PRAGMA foreign_key_check`, and optional post-merge
+/// it!), `PRAGMA defer_foreign_keys = ON`, a foreign key check, and optional post-merge
 /// `validate_sql` invariant checks. Rolls back cleanly on any SQL, FK, or invariant violation!
 pub fn apply_merge_plan_atomic(
     conn: &Connection,
@@ -4386,6 +4403,7 @@ pub fn plan_changeset_against_target(
         rows_deleted,
         columns_merged,
         tables_skipped: 0,
+        check_all_foreign_keys: opts.check_all_foreign_keys,
     })
 }
 

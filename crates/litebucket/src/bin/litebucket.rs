@@ -55,7 +55,7 @@ LOCAL NATIVE BRANCHING (zero S3 credentials, zero sidecars — works on any .sql
   litebucket diff        <app.sqlite3> --from <base> --to <branch> [--tables] [--rows] [--limit <N>]
   litebucket merge       <app.sqlite3> --from <branch> [--to main] [--base-rev <id>] [--granularity column|row]
                                        [--on-conflict fail|branch-wins|target-wins] [--resolve <table:pk>=<policy>]...
-                                       [--validate-sql "<SQL>"]... [--dry-run]
+                                       [--validate-sql "<SQL>"]... [--check-all-foreign-keys] [--dry-run]
   litebucket pr create   <app.sqlite3> --from <branch> [--to main] --title "<title>" [--validate-sql "<SQL>"]...
   litebucket pr list     <app.sqlite3> [--status open|merged|closed]
   litebucket pr merge    <app.sqlite3> --id <N> [--granularity column|row] [--on-conflict ...] [--resolve ...] [--dry-run]
@@ -107,7 +107,8 @@ CLOUD OBJECT STORAGE & OPTIONAL S3/R2 DURABILITY:
   litebucket diff      --from <base> --to <branch> [--tables] [--rows] [--limit <N>]
   litebucket promote   --from <branch> --to <target> [--expect-txid <N>] [--force]
   litebucket merge     --from <branch> --to <target> [--base-txid <N>] [--expect-branch-txid <N>] [--granularity column|row]
-                       [--on-conflict fail|branch-wins|target-wins] [--resolve <table:pk>=<policy>]... [--validate-sql "<SQL>"]... [--dry-run]
+                       [--on-conflict fail|branch-wins|target-wins] [--resolve <table:pk>=<policy>]... [--validate-sql "<SQL>"]...
+                       [--check-all-foreign-keys] [--dry-run]
   litebucket ttl       --prefix <branch> (--ttl <30m|24h|7d> | --clear)
   litebucket gc-branches [--prefix <parent>] [--dry-run]
   litebucket playground [--listen <127.0.0.1:8080>] [--prefix <playground/main>] [--memory]
@@ -317,6 +318,7 @@ fn parse_merge_options(
         validate_sql,
         dirty_tables_hint: None,
         dirty_row_scopes_hint: None,
+        check_all_foreign_keys: args.iter().any(|a| a == "--check-all-foreign-keys"),
     })
 }
 
@@ -2421,7 +2423,7 @@ async fn cmd_merge(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Se
         ],
     ) {
         let from = flag_val(args, "--from").ok_or(
-            "usage: litebucket merge <app.sqlite3> --from <branch> [--to main] [--base-rev <id>] [--granularity column|row] [--on-conflict fail|branch-wins|target-wins] [--resolve <k>=<p>]... [--validate-sql \"<SQL>\"]... [--dry-run]",
+            "usage: litebucket merge <app.sqlite3> --from <branch> [--to main] [--base-rev <id>] [--granularity column|row] [--on-conflict fail|branch-wins|target-wins] [--resolve <k>=<p>]... [--validate-sql \"<SQL>\"]... [--check-all-foreign-keys] [--dry-run]",
         )?;
         let to = flag_val(args, "--to").unwrap_or_else(|| "main".into());
         let base_rev = flag_val(args, "--base-rev");
@@ -2432,10 +2434,10 @@ async fn cmd_merge(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Se
     }
     let s3_cfg = S3Config::from_env()?;
     let from = flag_val(args, "--from").ok_or(
-        "usage: litebucket merge --from <branch> --to <target> [--base-txid <N>] [--expect-branch-txid <N>] [--granularity column|row] [--on-conflict fail|branch-wins|target-wins] [--resolve <k>=<p>]... [--validate-sql \"<SQL>\"]... [--dry-run]",
+        "usage: litebucket merge --from <branch> --to <target> [--base-txid <N>] [--expect-branch-txid <N>] [--granularity column|row] [--on-conflict fail|branch-wins|target-wins] [--resolve <k>=<p>]... [--validate-sql \"<SQL>\"]... [--check-all-foreign-keys] [--dry-run]",
     )?;
     let to = flag_val(args, "--to").ok_or(
-        "usage: litebucket merge --from <branch> --to <target> [--base-txid <N>] [--expect-branch-txid <N>] [--granularity column|row] [--on-conflict fail|branch-wins|target-wins] [--resolve <k>=<p>]... [--validate-sql \"<SQL>\"]... [--dry-run]",
+        "usage: litebucket merge --from <branch> --to <target> [--base-txid <N>] [--expect-branch-txid <N>] [--granularity column|row] [--on-conflict fail|branch-wins|target-wins] [--resolve <k>=<p>]... [--validate-sql \"<SQL>\"]... [--check-all-foreign-keys] [--dry-run]",
     )?;
     let base_txid = match flag_val(args, "--base-txid") {
         Some(v) => Some(v.parse::<u64>().map_err(|_| format!("invalid --base-txid '{v}'"))?),

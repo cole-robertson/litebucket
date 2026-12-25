@@ -1103,8 +1103,8 @@ impl McpServer {
         }
         if self.cfg.profile >= McpProfile::Operator {
             tools.extend([
-                tool_def("apply_changeset", "Atomically apply an exact immutable reviewed changeset to target (Operator).", json!({"type":"object","properties":{"database":{"type":"string"},"changeset_id":{"type":"string"},"policy":{"type":"string"},"granularity":{"type":"string"},"validate_sql":{"type":"array","items":{"type":"string"}},"dry_run":{"type":"boolean"}},"required":["database","changeset_id"]})),
-                tool_def("merge", "Run 3-way column-level SQL merge from branch to target (Operator).", json!({"type":"object","properties":{"database":{"type":"string"},"branch":{"type":"string"},"target":{"type":"string"},"policy":{"type":"string"},"granularity":{"type":"string"},"validate_sql":{"type":"array","items":{"type":"string"}},"dry_run":{"type":"boolean"}},"required":["database","branch"]})),
+                tool_def("apply_changeset", "Atomically apply an exact immutable reviewed changeset to target (Operator).", json!({"type":"object","properties":{"database":{"type":"string"},"changeset_id":{"type":"string"},"policy":{"type":"string"},"granularity":{"type":"string"},"validate_sql":{"type":"array","items":{"type":"string"}},"dry_run":{"type":"boolean"},"check_all_foreign_keys":{"type":"boolean","description":"Also refuse when a table the merge writes to already held a foreign key violation. Reads those tables in full."}},"required":["database","changeset_id"]})),
+                tool_def("merge", "Run 3-way column-level SQL merge from branch to target (Operator).", json!({"type":"object","properties":{"database":{"type":"string"},"branch":{"type":"string"},"target":{"type":"string"},"policy":{"type":"string"},"granularity":{"type":"string"},"validate_sql":{"type":"array","items":{"type":"string"}},"dry_run":{"type":"boolean"},"check_all_foreign_keys":{"type":"boolean","description":"Also refuse when a table the merge writes to already held a foreign key violation. Reads those tables in full."}},"required":["database","branch"]})),
                 tool_def("revert", "Selectively invert changes between two revisions and apply against target (Operator).", json!({"type":"object","properties":{"database":{"type":"string"},"from_rev_id":{"type":"string"},"to_rev_id":{"type":"string"},"target":{"type":"string"}},"required":["database","from_rev_id","to_rev_id"]})),
             ]);
         }
@@ -1192,6 +1192,10 @@ fn parse_merge_opts_from_json(args: &Value) -> Result<LogicalMergeOptions, Strin
         dry_run,
         dirty_tables_hint: None,
         dirty_row_scopes_hint: None,
+        check_all_foreign_keys: args
+            .get("check_all_foreign_keys")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
     })
 }
 
