@@ -22,6 +22,16 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      - name: No new global with a lock that a forked child could inherit held
+        # Use `PerProcess` from litebucket-cas instead. The allowed ones are only written while the
+        # library loads or the program starts, or belong to a test.
+        run: |
+          git ls-files crates/litebucket-{vfs,cas,ext}/src | xargs perl -0777 -ne '
+            while (/\bstatic\s+(\w+):\s*(?:\w+::)*(?:(?:Once|Lazy)Lock<\s*)?(?:\w+::)*(?:Mutex<|RwLock<|Once\b)/g) {
+              next if $1 =~ /^(ATEXIT_INIT|COMMIT_PUSH_HOOK|DEFAULT_INIT|DEFAULT_VFS_DEFAULTS|ENV_TEST_LOCK|HOST|REGISTERING|ROUTER_INIT|VFS_INIT)$/;
+              print "$ARGV: $1\n"; $bad = 1;
+            }
+            END { exit $bad }'
       - name: Clippy (-D warnings)
         run: cargo clippy -p litebucket-cas -p litebucket-vfs -p litebucket-ext -p litebucket-node -p litebucket --all-targets -- -D warnings
       - name: Unit & write-forwarding tests
