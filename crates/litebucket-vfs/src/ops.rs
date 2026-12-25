@@ -21,6 +21,7 @@ use crate::logical::{
     DirtyScopeHint, apply_merge_plan_atomic, compute_dirty_scope_from_modified_pages,
     diff_connections_scoped, merge_dirty_scopes, plan_three_way_merge,
 };
+use crate::local_check::{CheckedVersion, check_integrity};
 use crate::ltx::{
     LTX_FLAG_INCREMENTAL, LTX_HEADER_SIZE, LtxHeader, encode_chunk_commit_ltx, encode_ltx_with_key,
 };
@@ -762,9 +763,8 @@ pub fn restore_in_place_with_store(
             "refusing to restore empty or garbage-collected historical txid {pin_txid}"
         ))));
     }
-    let check: String = old_db
-        .conn()
-        .query_row("PRAGMA integrity_check;", [], |r| r.get(0))?;
+    // `old_db` is pinned to `pin_txid`, and is what gets published below.
+    let CheckedVersion { verdict: check, .. } = check_integrity(&old_db)?;
     if check != "ok" {
         return Err(VfsError::S3(S3Error::Config(format!(
             "refusing to restore corrupt historical txid {pin_txid}: {check}"
@@ -1024,18 +1024,22 @@ pub fn rekey_prefix_with_store_hooks(
         opts.snapshot_chunk_pages = cp;
     }
     let db = S3SqliteDb::open_with_store(Arc::clone(&store), opts)?;
-    let check: String = db
-        .conn()
-        .query_row("PRAGMA integrity_check;", [], |r| r.get(0))?;
+    let CheckedVersion { txid: prev_txid, verdict: check } = check_integrity(&db)?;
     if check != "ok" {
         return Err(VfsError::S3(S3Error::Config(format!(
             "refusing to rekey corrupt DB ({check})"
         ))));
     }
-    let prev_txid = db.current_txid();
     let next_txid = prev_txid + 1;
     let manifest = db.stream_rekey_all_chunks_to_txid(next_txid, &new_key)?;
+    let streamed_txid = db.current_txid();
     drop(db);
+    if streamed_txid != prev_txid {
+        return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+            "'{prefix}' moved from txid {prev_txid} to {streamed_txid} after it was checked; \
+             nothing was rekeyed, try again"
+        ))));
+    }
 
     let manifest_json = serde_json::to_vec(&manifest).unwrap();
     let ltx_bytes = encode_chunk_commit_ltx(
@@ -2646,8 +2650,7 @@ pub fn promote_branch_with_store(
         ))));
     }
 
-    let (branch_manifest_pre, branch_head_txid, branch_tail) =
-        read_prefix_head_meta(&store, &branch_ps)?;
+    let (branch_manifest_pre, branch_head_txid, _) = read_prefix_head_meta(&store, &branch_ps)?;
     if branch_head_txid == 0 {
         return Err(VfsError::S3(S3Error::NotFound(format!(
             "branch prefix '{branch_prefix}' has no committed data"
@@ -2656,11 +2659,7 @@ pub fn promote_branch_with_store(
 
     // Verify integrity on `branch_prefix` and materialize any uncompacted tail LTX into dirty
     // branch chunks (preserving untouched `{target_ps}snapshots/` chunks for zero-copy reuse!).
-    let needs_branch_compact = branch_manifest_pre
-        .as_ref()
-        .map(|m| m.chunks.is_empty() || !branch_tail.is_empty())
-        .unwrap_or(true);
-    {
+    let checked_txid = {
         let mut b_opts = S3VfsOptions::new(branch_prefix);
         b_opts.sync_mode = crate::vfs::SyncMode::Strict;
         b_opts.encryption_key = branch_key.clone();
@@ -2671,24 +2670,35 @@ pub fn promote_branch_with_store(
             b_opts.snapshot_chunk_pages = m.chunk_pages;
         }
         let b_db = S3SqliteDb::open_with_store(Arc::clone(&store), b_opts)?;
-        let check: String = b_db
-            .conn()
-            .query_row("PRAGMA integrity_check;", [], |r| r.get(0))?;
-        if check != "ok" {
+        let CheckedVersion { txid, verdict } = check_integrity(&b_db)?;
+        if verdict != "ok" {
             return Err(VfsError::S3(S3Error::Config(format!(
-                "refusing to promote corrupt branch '{branch_prefix}' ({check})"
+                "refusing to promote corrupt branch '{branch_prefix}' ({verdict})"
             ))));
         }
-        if needs_branch_compact {
+        let already_compacted = branch_manifest_pre
+            .as_ref()
+            .is_some_and(|m| !m.chunks.is_empty() && m.snapshot_txid == txid);
+        if !already_compacted {
             b_db.compact_and_gc()?;
         }
-    }
+        txid
+    };
 
     let branch_manifest_obj = store.get_object(&format!("{branch_ps}manifest.json"))?;
     let branch_manifest: SnapshotManifest =
         serde_json::from_slice(&branch_manifest_obj.body).map_err(|e| {
             VfsError::S3(S3Error::Config(format!("invalid branch manifest: {e}")))
         })?;
+    // Publish the version that was checked, or nothing. Later commits that are still in the
+    // branch's tail are not part of this manifest, and simply stay on the branch.
+    if branch_manifest.snapshot_txid != checked_txid {
+        return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+            "branch '{branch_prefix}' moved from txid {checked_txid} to {} after it was checked; \
+             nothing was promoted, try again",
+            branch_manifest.snapshot_txid
+        ))));
+    }
     if branch_manifest.chunks.is_empty() {
         return Err(VfsError::S3(S3Error::Config(format!(
             "branch '{branch_prefix}' has no snapshot chunks to promote"
@@ -3242,7 +3252,7 @@ pub fn read_redact_sql(path: &Path) -> Result<String, VfsError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -3269,7 +3279,7 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct OpsMemStore {
+    pub(crate) struct OpsMemStore {
         objs: parking_lot::RwLock<BTreeMap<String, (Vec<u8>, String)>>,
         seq: std::sync::atomic::AtomicU64,
     }
