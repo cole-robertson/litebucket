@@ -14399,7 +14399,7 @@ unsafe extern "C" fn main_file_size(
     }
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let file_id = file as usize;
-        let f = unsafe { &*(file as *const S3MainFile) };
+        let f = unsafe { &mut *(file as *mut S3MainFile) };
         if f.state.is_null() {
             return ffi::SQLITE_IOERR_FSTAT;
         }
@@ -14423,6 +14423,9 @@ unsafe extern "C" fn main_file_size(
         let g = state.inner.lock();
         let is_writer = g.writer_owner == Some(file_id);
         let bytes = (g.effective_pages_for(is_writer) as i64).saturating_mul(g.page_size as i64);
+        if bytes == 0 {
+            f.schema_shift = 0; // SQLite makes page 1 itself, without reading it
+        }
         unsafe {
             *p_size = bytes;
         }
@@ -19009,6 +19012,26 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0))
             .unwrap();
         assert_eq!(total, 401);
+    }
+
+    /// The version of the schema that SQLite sees is shifted after a reload. If there is no page 1 any more,
+    /// SQLite makes a new one without reading it, and nothing may be taken off that.
+    #[test]
+    fn a_database_that_is_made_again_after_a_reload_has_the_usual_schema_version() {
+        let store = Arc::new(MemStore::default());
+        let mut opts = S3VfsOptions::new("made-again");
+        opts.sync_mode = SyncMode::Strict;
+        let db = S3SqliteDb::open_with_store(store.clone(), opts.clone()).unwrap();
+        let version = |db: &S3SqliteDb| db.conn().query_row("PRAGMA schema_version", [], |r| r.get::<_, i64>(0)).unwrap() as u32;
+        db.conn().execute_batch("CREATE TABLE a(v); CREATE TABLE b(v)").unwrap();
+        db.state.inner.lock().load_initial_index().unwrap();
+        assert_eq!(version(&db), SCHEMA_SHIFT.wrapping_add(2));
+        for key in store.list_prefix("made-again/").unwrap() {
+            store.delete_object(&key.key).unwrap();
+        }
+        db.state.inner.lock().load_initial_index().unwrap();
+        db.conn().execute_batch("CREATE TABLE a(v)").unwrap();
+        assert_eq!(version(&S3SqliteDb::open_with_store(store, opts).unwrap()), 1);
     }
 
     /// In a small database every commit of others can be a shift. A connection that waits in the pool must not
