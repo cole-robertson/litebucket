@@ -10,6 +10,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3MetricsSnapshot};
 use litebucket_vfs::{S3SqliteDb, S3VfsOptions, SyncMode};
+use rusqlite::{Connection, ErrorCode};
 
 type Hook = Box<dyn FnOnce(&Bucket) + Send>;
 
@@ -25,6 +26,8 @@ struct Bucket {
     /// Run once, right before the next LTX PUT, or right before the next look at an LTX.
     before_put: Mutex<Option<Hook>>,
     before_look: Mutex<Option<Hook>>,
+    /// Pages read from the bucket.
+    downloads: AtomicUsize,
 }
 
 fn no_answer(what: &str) -> S3Error {
@@ -85,6 +88,7 @@ impl BlockingObjectStore for Node {
         Ok(ObjectData { body: Bytes::copy_from_slice(body), etag: etag.clone() })
     }
     fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Bytes, S3Error> {
+        self.bucket.downloads.fetch_add(1, SeqCst);
         let body = self.get_object(key)?.body;
         let end = (end_inclusive as usize + 1).min(body.len());
         Ok(body.slice((start as usize).min(end)..end))
@@ -407,4 +411,132 @@ fn older_flush_that_lands_does_not_vouch_for_a_newer_commit() {
     db.flush().unwrap_err();
     db.conn().execute_batch("PRAGMA litebucket_flush").expect_err("b is lost, and the flush must say so");
     assert_eq!(durable(&bucket), ["a", "rival"]);
+}
+
+type Row = (i64, String);
+
+fn read(rows: &mut rusqlite::Rows, at_most: usize) -> Vec<Row> {
+    let mut got = Vec::new();
+    while got.len() < at_most {
+        let Some(row) = rows.next().unwrap() else { break };
+        got.push((row.get(0).unwrap(), row.get(1).unwrap()));
+    }
+    got
+}
+
+fn all_rows(conn: &Connection) -> Vec<Row> {
+    let mut stmt = conn.prepare("SELECT id, v FROM t ORDER BY id").unwrap();
+    read(&mut stmt.query([]).unwrap(), usize::MAX)
+}
+
+/// Runs on a thread of its own, so that a flush that never returns fails the test instead of hanging it.
+fn flush_within_10s(conn: Connection, what: &str) -> Connection {
+    let (done, answer) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let res = conn.execute_batch("PRAGMA litebucket_flush");
+        let _ = done.send((conn, res));
+    });
+    let (conn, res) = answer.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| panic!("{what}: the flush waits for the query"));
+    res.unwrap_or_else(|e| panic!("{what}: {e}"));
+    conn
+}
+
+/// A connection of the pool is in the middle of a result set when an upload without an answer turns out to
+/// have landed. Nobody waits for the query, and it gets exactly the rows of its snapshot. Plain SQLite,
+/// given the same statements, says which rows those are.
+fn query_open_while_ours_lands(journal: &str, write_lease: bool, newer: bool, landed: bool) {
+    let what = format!("journal={journal} write_lease={write_lease} newer={newer} landed={landed}");
+    let bucket = Arc::new(Bucket::default());
+    let mut opts = S3VfsOptions::new("app");
+    opts.sync_mode = SyncMode::Batched;
+    opts.write_lease = write_lease;
+    opts.flush_interval_ms = 0;
+    opts.flush_max_pages = 10_000;
+    opts.cache_pages = 8; // of about 430, so the query goes back to the bucket
+    opts.readahead_pages = 1;
+    opts.retain_txids = 0;
+    let db = S3SqliteDb::open_with_store(Arc::new(Node { bucket: Arc::clone(&bucket), faulty: true }), opts).unwrap();
+    let plain = Connection::open_in_memory().unwrap();
+    let mode: String = db.conn().query_row(&format!("PRAGMA journal_mode = {journal}"), [], |r| r.get(0)).unwrap();
+    assert_eq!(mode, journal);
+    let write = |sql: &str| {
+        db.conn().execute_batch(sql).unwrap_or_else(|e| panic!("{what}: `{sql}`: {e}"));
+        plain.execute_batch(sql).unwrap();
+    };
+    write(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+         WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 400)
+         INSERT INTO t SELECT i, printf('%d first %03000d', i, i) FROM s",
+    );
+    db.flush().unwrap();
+
+    bucket.silent.store(true, SeqCst);
+    write("UPDATE t SET v = printf('%d second %03000d', id, id) WHERE id % 3 = 0; DELETE FROM t WHERE id % 50 = 7");
+    db.flush().unwrap_err();
+    if newer {
+        write("UPDATE t SET v = printf('%d third %03000d', id, id) WHERE id % 5 = 0; INSERT INTO t VALUES(999, 'new')");
+    }
+    let expected = all_rows(&plain);
+
+    let pool = || {
+        let conn = db.open_pooled_conn().unwrap();
+        conn.execute_batch("PRAGMA cache_size = 1; PRAGMA busy_timeout = 100").unwrap();
+        conn
+    };
+    let (reader, other, flusher) = (pool(), pool(), pool());
+    let mut stmt = reader.prepare("SELECT id, v FROM t ORDER BY id").unwrap();
+    let mut query = stmt.query([]).unwrap();
+    let mut got = read(&mut query, 100);
+    // An open query refuses commits, before the upload is settled and after. Reading works all the time.
+    let others_go_on = |when: &str| {
+        assert!(all_rows(&other) == expected, "{what}: {when}: another connection reads something else");
+        let e = other.execute("UPDATE t SET v = 'refused' WHERE id = 1", []).expect_err(&what);
+        assert_eq!(e.sqlite_error_code(), Some(ErrorCode::DatabaseBusy), "{what}: {when}: {e}");
+    };
+    others_go_on("before");
+
+    if landed {
+        assert!(bucket.arrive());
+    }
+    bucket.silent.store(false, SeqCst);
+    let txid = db.current_txid();
+    let flusher = flush_within_10s(flusher, &what);
+    assert_eq!(db.current_txid(), txid + 1 + u64::from(newer), "{what}: the newer commit is uploaded too");
+    let downloads = bucket.downloads.load(SeqCst);
+    got.extend(read(&mut query, 100));
+    others_go_on("after the upload");
+
+    let frames = || bucket.objects.lock().unwrap().keys().filter(|key| key.contains("/ltx/")).count();
+    let before = frames();
+    db.compact_and_gc().unwrap();
+    assert!(frames() < before, "{what}: the uploads that the query began with are gone");
+    got.extend(read(&mut query, 100));
+    others_go_on("after the compaction");
+    got.extend(read(&mut query, usize::MAX));
+    assert!(bucket.downloads.load(SeqCst) > downloads + 100, "{what}: the query must not live from the cache");
+    assert_eq!(got.len(), expected.len(), "{what}");
+    assert!(got == expected, "{what}: the query left its snapshot");
+    drop(query);
+
+    write("UPDATE t SET v = 'after' WHERE id % 7 = 0");
+    flush_within_10s(flusher, &what);
+    assert!(all_rows(&other) == all_rows(&plain), "{what}");
+    let cold = open(&bucket, false, SyncMode::Strict, false, 0);
+    assert_eq!(cold.conn().query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)).unwrap(), "ok");
+    assert!(all_rows(cold.conn()) == all_rows(&plain), "{what}: a node that starts now");
+}
+
+#[test]
+fn an_open_query_reads_on_while_our_late_upload_is_settled() {
+    std::thread::scope(|s| {
+        for journal in ["delete", "truncate", "persist", "memory", "off"] {
+            for write_lease in [true, false] {
+                for newer in [true, false] {
+                    for landed in [true, false] {
+                        s.spawn(move || query_open_while_ours_lands(journal, write_lease, newer, landed));
+                    }
+                }
+            }
+        }
+    });
 }
