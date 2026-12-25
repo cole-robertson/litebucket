@@ -24,7 +24,8 @@ use crate::ltx::{
     BOOT_PACK_MAX_PAGES, DecodedLtxFrame, LTX_FLAG_INCREMENTAL, LTX_FLAG_SNAPSHOT, LTX_HEADER_SIZE,
     LtxError, LtxHeader, decode_boot_pack, decode_chunk_commit_payload, decode_index,
     decode_ltx_pages_with_key, encode_boot_pack, encode_chunk_commit_ltx,
-    encode_ltx_entries_with_key, encode_ltx_with_key, page_checksum, verify_full_ltx,
+    encode_ltx_entries_with_key, encode_ltx_from_reader, encode_ltx_with_key, page_checksum,
+    verify_full_ltx, verify_ltx_in_parts,
 };
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, PageIndex, PageLocation, SnapshotChunk};
 
@@ -1067,6 +1068,7 @@ pub struct VfsMutantHooks {
     pub skip_batched_should_flush_rollback_suppression: bool,
     pub skip_rekey_hotlist_clamp: bool,
     pub disable_branch_pin_protection: bool,
+    pub skip_big_commit_cache_invalidation: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1490,6 +1492,7 @@ struct DbInner {
     retain_txids: u64,
     retain_duration_secs: u64,
     snapshot_chunk_pages: u32,
+    big_commit_ltx_max_bytes: u64,
     encryption_key: Option<EncryptionKey>,
     kek_encryption_key: Option<EncryptionKey>,
     envelope_encryption: bool,
@@ -3220,10 +3223,55 @@ impl DbInner {
     }
 
     fn maybe_auto_compact(&mut self) {
-        if self.compact_every_txids == 0 || self.commit_pages == 0 {
-            return;
+        if self.current_txid.saturating_sub(self.last_compacted_txid) >= self.compact_every_txids {
+            self.start_auto_compact();
         }
-        if self.current_txid.saturating_sub(self.last_compacted_txid) < self.compact_every_txids {
+    }
+
+    /// After a big single-frame commit, start folding it right away, whatever the txid count: until
+    /// then its pages lie scattered between two objects and cold scans need several times the
+    /// requests. The same rewrite the chunk path does, but outside COMMIT.
+    /// Never inline (`async_compact = false`): that would put the rewrite back inside COMMIT.
+    fn maybe_auto_compact_after_big_commit(&mut self) {
+        if self.async_compact {
+            self.start_auto_compact();
+        } else {
+            self.maybe_auto_compact();
+        }
+    }
+
+    fn stored_page_bytes(&self) -> u64 {
+        let tag = if self.encryption_key.is_some() { AES_GCM_OVERHEAD } else { 0 };
+        (self.page_size + tag) as u64
+    }
+
+    /// Whether the buffered transaction, too big for the ordinary path, should still go out as one
+    /// LTX frame. The chunk path rewrites every 16 MB chunk that holds a dirty page (from this
+    /// transaction or from frames not compacted yet), so its cost is counted exactly.
+    fn big_commit_fits_one_ltx(&self, new_commit_pages: u32) -> bool {
+        // The first commit of a database has nothing to rewrite, and seeds the wrapped DEK.
+        if self.current_txid == 0 {
+            return false;
+        }
+        let chunk_pages = self.snapshot_chunk_pages;
+        let total_chunks = new_commit_pages.div_ceil(chunk_pages);
+        let mut chunks = self.page_index.dirty_chunk_indices(new_commit_pages, chunk_pages);
+        chunks.extend(self.dirty_pages.touched_chunks(chunk_pages).range(..total_chunks));
+        let rewrite_pages: u64 = chunks
+            .iter()
+            .map(|&c| (new_commit_pages - c * chunk_pages).min(chunk_pages) as u64)
+            .sum();
+        one_ltx_beats_chunk_rewrite(
+            self.dirty_pages.len() as u64,
+            rewrite_pages,
+            self.page_index.overlay_len() as u64,
+            self.stored_page_bytes(),
+            self.big_commit_ltx_max_bytes,
+        )
+    }
+
+    fn start_auto_compact(&mut self) {
+        if self.compact_every_txids == 0 || self.commit_pages == 0 {
             return;
         }
         if self.async_compact {
@@ -3693,6 +3741,11 @@ const DEFAULT_L2_ROLLUP_WINDOW: usize = 16;
 const DEFAULT_L2_BUCKET_SECS: i64 = 3_600;
 const DEFAULT_L2_MIN_AGE_SECS: i64 = 3_600;
 const MAX_ROLLUP_MERGED_BYTES: usize = 16 * 1024 * 1024;
+/// A frame above this size comes from one big commit (or a page size above 4 KB). Rollup merges
+/// whole windows of frames in RAM and gains nothing from one that already exceeds its output cap,
+/// so it leaves them alone; readers of whole frames take them in pieces of `BIG_LTX_PART_BYTES`.
+const BIG_LTX_BYTES: u64 = (MAX_ROLLUP_MERGED_BYTES + MAX_ROLLUP_MERGED_BYTES / 8) as u64;
+const BIG_LTX_PART_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_ROLLUP_WINDOWS_PER_PASS: usize = 4;
 const MAX_ROLLUP_WINDOWS_PER_PASS_BUCKETED: usize = 32;
 const MAX_ROLLUP_PASS_BUDGET_SECS: u64 = 15;
@@ -4426,10 +4479,14 @@ fn gc_and_rollup_ltx_history_with_config(
 
     let mut eligible: Vec<(u64, LtxLevel, String)> = Vec::new();
     let mut protected: Vec<(u64, LtxLevel, String)> = Vec::new();
+    let mut big_frames: HashSet<String> = HashSet::new();
     for obj in ltx_objs {
         let Some(t) = parse_txid_from_key(&obj.key) else {
             continue;
         };
+        if obj.size > BIG_LTX_BYTES {
+            big_frames.insert(obj.key.clone());
+        }
         let level = ltx_level_from_key(&obj.key);
         if effective_cutoff > 0 && t <= effective_cutoff {
             eligible.push((t, level, obj.key));
@@ -4650,6 +4707,7 @@ fn gc_and_rollup_ltx_history_with_config(
                 || budget_exhausted
                 || eligible[i].0 <= 1
                 || eligible[i].1 != LtxLevel::L0
+                || big_frames.contains(&eligible[i].2)
             {
                 next_eligible.push(eligible[i].clone());
                 i += 1;
@@ -4660,6 +4718,7 @@ fn gc_and_rollup_ltx_history_with_config(
             while end < eligible.len()
                 && eligible[end].1 == LtxLevel::L0
                 && eligible[end].0 == eligible[end - 1].0 + 1
+                && !big_frames.contains(&eligible[end].2)
             {
                 end += 1;
             }
@@ -4794,13 +4853,17 @@ fn gc_and_rollup_ltx_history_with_config(
                 || budget_exhausted
                 || eligible[i].0 <= 1
                 || eligible[i].1 == LtxLevel::L2
+                || big_frames.contains(&eligible[i].2)
             {
                 next_eligible.push(eligible[i].clone());
                 i += 1;
                 continue;
             }
             let mut end = i + 1;
-            while end < eligible.len() && eligible[end].1 != LtxLevel::L2 {
+            while end < eligible.len()
+                && eligible[end].1 != LtxLevel::L2
+                && !big_frames.contains(&eligible[end].2)
+            {
                 end += 1;
             }
             let run_len = end - i;
@@ -8105,6 +8168,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
     // to `/tmp`, stream ONLY the touched 16 MB chunks directly into immutable snapshot chunks
     // and commit atomically via `LTX_FLAG_CHUNK_COMMIT` (`PUT If-None-Match: *`) — peak RAM
     // stays bounded to ~32 MB even for a multi-GB single transaction!
+    // Scattered changes that would rewrite far more than they dirty go out as one LTX frame instead.
     let huge_chunk_commit = g.dirty_pages.is_spilled()
         || g.dirty_pages.len() > (g.snapshot_chunk_pages as usize);
     if huge_chunk_commit {
@@ -8115,6 +8179,9 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
             g = inner.lock();
         }
         let new_commit_pages = g.effective_pages_for(true);
+        if g.big_commit_fits_one_ltx(new_commit_pages) {
+            return commit_big_ltx_unlocked(inner, g, new_commit_pages, new_page1_cc);
+        }
         let next_txid = g.current_txid + 1;
         let s3_bucket = g.s3_bucket.clone();
         let prefix_slash = g.prefix_slash();
@@ -8717,9 +8784,207 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
     }
 }
 
+/// Largest transaction sent as one LTX frame when that beats rewriting chunks. The frame is in RAM
+/// once while it uploads. Override with `LITEBUCKET_BIG_COMMIT_LTX_MAX_MB`; 0 always uses the
+/// chunk path.
+const BIG_COMMIT_LTX_MAX_MB_DEFAULT: u64 = 128;
+/// One frame must be this many times smaller than the chunks it saves. It goes up on one
+/// connection, while the chunk path moves every chunk down and up over four, so when connections
+/// and not the link are the limit the chunk path wins below about 2.
+const BIG_COMMIT_MIN_REWRITE_RATIO: u64 = 3;
+/// Bytes not yet compacted, in multiples of the frame cap, before the chunk path folds them.
+const BIG_COMMIT_MAX_OUTSTANDING: u64 = 4;
+
+fn big_commit_ltx_max_bytes() -> u64 {
+    env_parse::<u64>("LITEBUCKET_BIG_COMMIT_LTX_MAX_MB")
+        .unwrap_or(BIG_COMMIT_LTX_MAX_MB_DEFAULT)
+        .saturating_mul(1024 * 1024)
+}
+
+fn one_ltx_beats_chunk_rewrite(
+    dirty_pages: u64,
+    rewrite_pages: u64,
+    outstanding_pages: u64,
+    stored_page_bytes: u64,
+    max_bytes: u64,
+) -> bool {
+    let bytes = |pages: u64| pages.saturating_mul(stored_page_bytes);
+    bytes(dirty_pages) <= max_bytes
+        && rewrite_pages >= dirty_pages.saturating_mul(BIG_COMMIT_MIN_REWRITE_RATIO)
+        && bytes(outstanding_pages + dirty_pages)
+            <= max_bytes.saturating_mul(BIG_COMMIT_MAX_OUTSTANDING)
+}
+
+/// Commit a large scattered transaction as one ordinary incremental LTX frame: the same format,
+/// `PUT If-None-Match: *` and fence checks as a small strict commit, in both sync modes. Pages are
+/// read back one at a time (they may be in the spill file), so RAM holds the frame and no copy.
+fn commit_big_ltx_unlocked(
+    inner: &Arc<Mutex<DbInner>>,
+    mut g: parking_lot::MutexGuard<'_, DbInner>,
+    new_commit_pages: u32,
+    new_page1_cc: Option<u32>,
+) -> Result<(), VfsError> {
+    let next_txid = g.current_txid + 1;
+    let page_size = g.page_size;
+    let key = g.ltx_key(next_txid);
+    let mkey = g.manifest_key();
+    let s3 = Arc::clone(&g.s3);
+    let s3_bucket = g.s3_bucket.clone();
+    let prefix = g.prefix.clone();
+    let enc_key = g.encryption_key.clone();
+    let disk_cache = g.disk_cache.clone();
+    let prev_manifest_etag = g.last_manifest_etag.clone();
+    let lease_deadline = g.lease_held_until.filter(|_| g.write_lease_enabled);
+    let lease_margin = Duration::from_millis(((g.write_lease_ttl_ms as u64) / 2).max(1_500));
+    let corrupt_bit = g.mutant_hooks.corrupt_uploaded_ltx_bit;
+    let mut dirty_buf = std::mem::replace(
+        &mut g.dirty_pages,
+        DirtyPageBuffer::new_with_key(page_size, DEFAULT_DIRTY_SPILL_PAGES, enc_key.clone()),
+    );
+    drop(g);
+
+    let pgnos = dirty_buf.dirty_pgnos();
+    let spill_err =
+        |e: String| VfsError::S3(S3Error::Config(format!("dirty spill read error: {e}")));
+    let encoded = encode_ltx_from_reader(
+        LTX_FLAG_INCREMENTAL,
+        page_size as u32,
+        new_commit_pages,
+        next_txid,
+        Utc::now().timestamp_millis(),
+        &pgnos,
+        enc_key.as_ref(),
+        |pgno| {
+            dirty_buf
+                .get(pgno)
+                .map_err(|e| spill_err(e.to_string()))?
+                .ok_or_else(|| spill_err(format!("page {pgno} missing")))
+        },
+    )
+    .and_then(|bytes| Ok((LtxHeader::decode(&bytes)?, bytes)));
+    let (hdr, mut ltx_bytes) = match encoded {
+        Ok(v) => v,
+        Err(e) => {
+            let mut g = inner.lock();
+            g.dirty_pages = dirty_buf;
+            g.failed_sync_in_txn = true;
+            return Err(e);
+        }
+    };
+    if corrupt_bit && let Some(last) = ltx_bytes.last_mut() {
+        *last ^= 0x01;
+    }
+
+    let put = put_commit_ltx_resolving_ambiguity(s3.as_ref(), &prefix, &key, ltx_bytes);
+    let verified_res: Result<(), VfsError> = match put {
+        Ok(()) if lease_deadline.is_some_and(|d| Instant::now() + lease_margin < d) => Ok(()),
+        Ok(()) => DbInner::check_not_behind_compacted_snapshot_conditional(
+            s3.as_ref(),
+            &mkey,
+            &key,
+            next_txid,
+            prev_manifest_etag.as_ref().map(|(e, t)| (e.as_str(), *t)),
+        ),
+        Err(S3Error::PreconditionFailed(_)) => Err(VfsError::Fenced),
+        Err(e) => Err(VfsError::S3(e)),
+    };
+
+    // Warm L2 under the new immutable key before publishing it, like the chunk path. A few pages
+    // per lock, so readers of the shared cache are not held up.
+    let tag = hdr.payload_crc64 ^ (hdr.timestamp_ms as u64);
+    if verified_res.is_ok()
+        && let Some(ref l2) = disk_cache
+        && pgnos.len() <= l2.lock().max_slots()
+    {
+        let l2_key = l2_scoped_key(
+            &s3_bucket,
+            &key,
+            &HashMap::from([(Arc::from(key.as_str()), tag)]),
+        );
+        for (batch_idx, batch) in pgnos.chunks(256).enumerate() {
+            let pages: Vec<(u64, Vec<u8>)> = batch
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &pgno)| {
+                    let start = hdr.page_byte_range(batch_idx * 256 + i).0;
+                    Some((start, dirty_buf.get(pgno).ok()??))
+                })
+                .collect();
+            l2.lock().insert_batch_with_key(
+                &l2_key,
+                enc_key.as_ref(),
+                pages.iter().map(|(start, page)| (*start, page.as_slice())),
+            );
+        }
+    }
+
+    let mut g = wait_for_commit_publish_slot(inner);
+    // Keep the caller's buffer: it carries the configured spill threshold and its counter.
+    dirty_buf.clear();
+    g.dirty_pages = dirty_buf;
+    g.pending_truncate_pages = None;
+    let res = match verified_res {
+        Ok(()) => {
+            g.object_tags.insert(Arc::from(key.as_str()), tag);
+            for (slot, &pgno) in pgnos.iter().enumerate() {
+                g.page_index.insert_overlay(
+                    pgno,
+                    &key,
+                    hdr.page_byte_range(slot).0,
+                    hdr.min_txid,
+                    hdr.max_txid,
+                    hdr.is_encrypted(),
+                    hdr.is_snapshot(),
+                );
+                // Not promoted into L1: a frame this size would flush the hot set.
+                if !g.mutant_hooks.skip_big_commit_cache_invalidation {
+                    g.cache.invalidate(pgno);
+                }
+            }
+            g.page_index.retain_up_to(new_commit_pages);
+            g.cache.invalidate_above(new_commit_pages);
+            g.commit_pages = new_commit_pages;
+            g.current_txid = next_txid;
+            if let Some(cc) = new_page1_cc {
+                g.last_committed_change_counter = Some(cc);
+            }
+            g.commits += 1;
+            g.writer_base_commits = Some(g.commits);
+            g.flushes += 1;
+            g.fenced = false;
+            g.last_write_at = Some(Instant::now());
+            g.standby_unchanged_polls = 0;
+            g.maybe_auto_compact_after_big_commit();
+            Ok(())
+        }
+        Err(e) => {
+            g.failed_sync_in_txn = true;
+            if matches!(e, VfsError::Fenced) {
+                warn!(%prefix, attempted_txid = next_txid, "BIG COMMIT FENCED BY S3 412 If-None-Match: *");
+                g.fenced = true;
+                g.fenced_events += 1;
+                g.pager_reset_gen = g.pager_reset_gen.wrapping_add(1);
+                g.lease_held_until = None;
+                g.lease_etag = None;
+            }
+            Err(e)
+        }
+    };
+    g.publishing_commit = false;
+    g.sync_fast_read();
+    drop(g);
+    if res.is_ok() {
+        fire_commit_push_hook(&prefix, next_txid);
+    }
+    res
+}
+
 /// Bounded attempts for a synchronous commit `PUT If-None-Match: *` that fails with a
 /// transient (transport / 5xx / 429) S3 error.
 const COMMIT_PUT_MAX_ATTEMPTS: u32 = 4;
+
+/// How much of a big frame is read back to tell whether a PUT with a lost answer landed.
+const BIG_COMMIT_PROBE_BYTES: usize = 256 * 1024;
 
 /// Default base per-attempt timeout for a synchronous commit PUT
 /// (override with `LITEBUCKET_COMMIT_PUT_TIMEOUT_MS`).
@@ -8762,12 +9027,14 @@ fn put_commit_ltx_resolving_ambiguity(
     key: &str,
     ltx_bytes: Vec<u8>,
 ) -> Result<(), S3Error> {
+    let ltx_bytes = bytes::Bytes::from(ltx_bytes);
+    let is_big = ltx_bytes.len() as u64 > BIG_LTX_BYTES;
     let mut may_have_landed = false;
     let mut attempt: u32 = 0;
-    let timeout = commit_put_timeout(ltx_bytes.len());
+    let mut timeout = commit_put_timeout(ltx_bytes.len());
     loop {
         attempt += 1;
-        let err = match s3.put_if_none_match_with_timeout(key, ltx_bytes.clone(), timeout) {
+        let err = match s3.put_shared_if_none_match(key, ltx_bytes.clone(), timeout) {
             Ok(_) => {
                 if attempt > 1 {
                     info!(%prefix, %key, attempt, "commit PUT succeeded after transient S3 error");
@@ -8781,8 +9048,17 @@ fn put_commit_ltx_resolving_ambiguity(
         };
         if matches!(err, S3Error::PreconditionFailed(_)) || err.is_retryable() {
             may_have_landed = true;
-            match s3.get_object(key) {
-                Ok(obj) if obj.body.as_ref() == ltx_bytes.as_slice() => {
+            // Reading a big frame back whole could outlast the client's request timeout on a slow
+            // link and fail a commit that landed. Its first part holds the CRC64 of the payload,
+            // the timestamp and the whole page index, which no other writer's frame can match.
+            let probe = if is_big {
+                s3.get_range(key, 0, BIG_COMMIT_PROBE_BYTES as u64 - 1)
+            } else {
+                s3.get_object(key).map(|obj| obj.body)
+            };
+            let ours = if is_big { &ltx_bytes[..BIG_COMMIT_PROBE_BYTES] } else { &ltx_bytes[..] };
+            match probe {
+                Ok(body) if body.as_ref() == ours => {
                     info!(%prefix, %key, attempt, error = %err, "commit PUT reported an error but landed (byte-identical LTX)");
                     return Ok(());
                 }
@@ -8799,6 +9075,10 @@ fn put_commit_ltx_resolving_ambiguity(
             return Err(err);
         }
         warn!(%prefix, %key, attempt, error = %err, "transient S3 error on commit PUT; retrying");
+        // The same time limit would cut a big frame off at the same place on a slow uplink.
+        if is_big && attempt == 1 {
+            timeout *= 2;
+        }
         std::thread::sleep(Duration::from_millis(50u64 << (attempt - 1)));
     }
 }
@@ -11562,6 +11842,7 @@ impl DbInner {
             retain_txids: opts.retain_txids,
             retain_duration_secs: opts.retain_duration_secs,
             snapshot_chunk_pages: opts.snapshot_chunk_pages.max(1),
+            big_commit_ltx_max_bytes: big_commit_ltx_max_bytes(),
             encryption_key: effective_key.clone(),
             kek_encryption_key: effective_key.clone(),
             envelope_encryption: opts.envelope_encryption
@@ -12260,7 +12541,7 @@ impl S3SqliteDb {
         objects.sort_by(|a, b| a.key.cmp(&b.key));
         let mut expected_txid: Option<u64> = if snap_txid == 0 { Some(1) } else { None };
         let mut max_verified = snap_txid;
-        let mut to_verify: Vec<(u64, String)> = Vec::new();
+        let mut to_verify: Vec<(u64, String, u64)> = Vec::new();
 
         let mut saw_snap_watermark = snap_txid == 0;
         for obj in objects {
@@ -12273,7 +12554,7 @@ impl S3SqliteDb {
                 }
                 // Superseded by the verified CRC64 snapshot at `snap_txid` (may have partial GC
                 // remnants if an earlier LTX GC hit a transient S3 503); still verify its CRC64!
-                to_verify.push((txid, obj.key));
+                to_verify.push((txid, obj.key, obj.size));
                 continue;
             }
             let exp = expected_txid.unwrap_or(snap_txid + 1);
@@ -12286,7 +12567,7 @@ impl S3SqliteDb {
             if txid > max_verified {
                 max_verified = txid;
             }
-            to_verify.push((txid, obj.key));
+            to_verify.push((txid, obj.key, obj.size));
         }
         if !saw_snap_watermark {
             return Err(VfsError::S3(S3Error::Config(format!(
@@ -12295,9 +12576,14 @@ impl S3SqliteDb {
         }
 
         // Verify full LTX CRC64 checksums (in parallel up to 8 workers on real S3/R2!)
-        let verify_one = |s3: &dyn BlockingObjectStore, txid: u64, key: &str| -> Result<(), VfsError> {
-            let raw = s3.get_object(key)?;
-            let (hdr, _pgnos) = verify_full_ltx(&raw.body)?;
+        let verify_one = |s3: &dyn BlockingObjectStore, txid: u64, key: &str, size: u64| -> Result<(), VfsError> {
+            let hdr = if size > BIG_LTX_BYTES {
+                verify_ltx_in_parts::<VfsError, _>(size, BIG_LTX_PART_BYTES, |start, end| {
+                    Ok(s3.get_range(key, start, end)?)
+                })?
+            } else {
+                verify_full_ltx(&s3.get_object(key)?.body)?.0
+            };
             let is_rolled_up = txid <= snap_txid && ltx_level_from_key(key) != LtxLevel::L0;
             let valid_txid = if is_rolled_up {
                 hdr.max_txid == txid && hdr.min_txid >= 1 && hdr.min_txid <= txid
@@ -12314,8 +12600,8 @@ impl S3SqliteDb {
         };
 
         if to_verify.len() <= 1 || !g.s3.supports_parallel_io() {
-            for (txid, key) in &to_verify {
-                verify_one(g.s3.as_ref(), *txid, key)?;
+            for (txid, key, size) in &to_verify {
+                verify_one(g.s3.as_ref(), *txid, key, *size)?;
             }
         } else {
             let workers = to_verify.len().min(8);
@@ -12335,8 +12621,8 @@ impl S3SqliteDb {
                         if i >= to_verify.len() {
                             break;
                         }
-                        let (txid, ref key) = to_verify[i];
-                        if let Err(e) = verify_one(s3.as_ref(), txid, key) {
+                        let (txid, ref key, size) = to_verify[i];
+                        if let Err(e) = verify_one(s3.as_ref(), txid, key, size) {
                             let mut err_slot = first_err.lock();
                             if err_slot.is_none() {
                                 *err_slot = Some(e);
@@ -14427,6 +14713,7 @@ fn open_dynamic_uri_state(
         retain_txids,
         retain_duration_secs,
         snapshot_chunk_pages,
+        big_commit_ltx_max_bytes: big_commit_ltx_max_bytes(),
         encryption_key: encryption_key.clone(),
         kek_encryption_key: encryption_key.clone(),
         envelope_encryption: params
@@ -20483,7 +20770,8 @@ mod tests {
 
     /// Fault-injecting store for synchronous commit PUTs (`ltx/` keys only).
     /// `mode`: 0 = off, 1 = 503 BEFORE the write lands, 2 = 503 AFTER the write lands
-    /// (lost response), 3 = a competing writer lands different bytes first, then 503.
+    /// (lost response), 3 = a competing writer lands different bytes first, then 503,
+    /// 4 = like 3, but the rival's frame is valid and differs from ours only in its timestamp.
     struct CommitPutFaultStore {
         inner: Arc<MemStore>,
         mode: std::sync::atomic::AtomicUsize,
@@ -20535,6 +20823,14 @@ mod tests {
                 1 => Err(unavailable),
                 2 => {
                     self.inner.put_if_none_match(key, body)?;
+                    Err(unavailable)
+                }
+                4 => {
+                    let mut rival = body;
+                    let mut hdr = LtxHeader::decode(&rival).unwrap();
+                    hdr.timestamp_ms += 1;
+                    rival[..LTX_HEADER_SIZE].copy_from_slice(&hdr.encode());
+                    self.inner.put_if_none_match(key, rival)?;
                     Err(unavailable)
                 }
                 _ => {
@@ -20693,6 +20989,413 @@ mod tests {
         };
         put_commit_ltx_resolving_ambiguity(&store, "p", "p/ltx/1.ltx", vec![7u8; 4096]).unwrap();
         assert_eq!(*store.seen.lock(), vec![Duration::from_secs(5)]);
+    }
+
+    #[test]
+    fn one_ltx_only_when_it_beats_the_rewrite_and_stays_bounded() {
+        const MIB: u64 = 1024 * 1024;
+        let fits = |dirty, rewrite, outstanding| {
+            one_ltx_beats_chunk_rewrite(dirty, rewrite, outstanding, 4096, 128 * MIB)
+        };
+        // 21 MB scattered over 5 GB, and over 64 MB.
+        assert!(fits(5_120, 1_310_720, 0));
+        assert!(fits(5_120, 16_384, 0));
+        // A dense load, and 21 MB in a row over two chunks.
+        assert!(!fits(51_200, 53_248, 0));
+        assert!(!fits(5_120, 8_192, 0));
+        // At and above the frame cap.
+        assert!(fits(32_768, 1_310_720, 0));
+        assert!(!fits(32_769, 1_310_720, 0));
+        // At and above the bound on everything not compacted yet.
+        assert!(fits(32_768, 1_310_720, 98_304));
+        assert!(!fits(32_768, 1_310_720, 98_305));
+        // Switched off, and no overflow.
+        assert!(!one_ltx_beats_chunk_rewrite(5_120, 1_310_720, 0, 4096, 0));
+        assert!(!fits(u64::MAX / 2, u64::MAX, 0));
+    }
+
+    /// 640 rows, one per page, compacted into 32-page chunks: an update of every 16th row dirties
+    /// 41 pages (over the 32-page limit of the ordinary path) in all 21 chunks.
+    fn wide_db(
+        store: Arc<dyn BlockingObjectStore>,
+        prefix: &str,
+        tweak: impl FnOnce(&mut S3VfsOptions),
+    ) -> S3SqliteDb {
+        let mut opts = S3VfsOptions::new(prefix);
+        opts.snapshot_chunk_pages = 32;
+        opts.flush_interval_ms = 0;
+        tweak(&mut opts);
+        let db = S3SqliteDb::open_with_store(store, opts).unwrap();
+        db.conn()
+            .execute_batch(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER NOT NULL, b BLOB);
+                 WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM s WHERE i < 640)
+                 INSERT INTO t SELECT i, 0, randomblob(3600) FROM s;",
+            )
+            .unwrap();
+        db.flush().unwrap();
+        db.compact_and_gc().unwrap();
+        db
+    }
+
+    fn update_every_16th(db: &S3SqliteDb, offset: i64) -> rusqlite::Result<usize> {
+        db.conn().execute("UPDATE t SET n = n + 1 WHERE id % 16 = ?1", [offset])
+    }
+
+    fn sum_n(conn: &Connection) -> i64 {
+        conn.query_row("SELECT SUM(n) FROM t", [], |r| r.get(0)).unwrap()
+    }
+
+    fn keys(store: &MemStore, prefix: &str) -> HashSet<String> {
+        store.list_prefix(prefix).unwrap().into_iter().map(|o| o.key).collect()
+    }
+
+    fn last_ltx_header(store: &MemStore, prefix: &str) -> LtxHeader {
+        let last = store.list_prefix(&format!("{prefix}/ltx/")).unwrap().pop().unwrap();
+        LtxHeader::decode(&store.get_object(&last.key).unwrap().body).unwrap()
+    }
+
+    #[test]
+    fn big_scattered_commit_is_one_ltx_for_every_reader() {
+        let key = EncryptionKey::parse("pass:big-commit").unwrap();
+        for (i, (enc, mode, spill)) in [
+            (None, SyncMode::Strict, 8_192),
+            (None, SyncMode::Batched, 16),
+            (Some(key.clone()), SyncMode::Strict, 16),
+            (Some(key), SyncMode::Batched, 8_192),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let case = format!("enc={} mode={mode:?} spill={spill}", enc.is_some());
+            let prefix = format!("big-one-ltx-{i}");
+            let store = Arc::new(MemStore::default());
+            let db = wide_db(store.clone(), &prefix, |o| {
+                o.sync_mode = mode;
+                o.encryption_key = enc.clone();
+                o.dirty_spill_pages = spill;
+            });
+            let reader_opts = || {
+                let mut o = S3VfsOptions::new(prefix.as_str());
+                o.encryption_key = enc.clone();
+                o
+            };
+            let mut follower = S3SqliteDb::open_with_store(store.clone(), reader_opts()).unwrap();
+            assert_eq!(sum_n(follower.conn()), 0);
+            let before_txid = db.current_txid();
+            let chunks_before = keys(&store, &format!("{prefix}/snapshots/"));
+
+            assert_eq!(update_every_16th(&db, 3).unwrap(), 40, "{case}");
+
+            assert_eq!(keys(&store, &format!("{prefix}/snapshots/")), chunks_before, "{case}");
+            let hdr = last_ltx_header(&store, &prefix);
+            assert!(!hdr.is_chunk_commit() && hdr.page_count >= 41, "{case}: {hdr:?}");
+            assert_eq!(hdr.is_encrypted(), enc.is_some());
+            assert_eq!(db.current_txid(), before_txid + 1);
+            assert_eq!(sum_n(db.conn()), 40, "{case}");
+
+            // Durable at COMMIT in both modes: a cold open sees it without a flush.
+            let cold = S3SqliteDb::open_with_store(store.clone(), reader_opts()).unwrap();
+            assert_eq!(sum_n(cold.conn()), 40, "{case}");
+            assert_eq!(cold.verify_ltx_chain().unwrap(), before_txid + 1);
+            assert_eq!(follower.catch_up().unwrap(), 1);
+            assert_eq!(sum_n(follower.conn()), 40, "{case}");
+
+            // PITR on both sides of the big frame, then after compaction folded it.
+            let pull_sum = |pin: Option<u64>| {
+                let out = std::env::temp_dir().join(format!("lb-big-{}.db", uuid::Uuid::new_v4()));
+                let rep =
+                    pull_sqlite_file_with_store_opts(store.clone(), &prefix, &out, pin, enc.clone())
+                        .unwrap();
+                assert_eq!(rep.integrity_check, "ok");
+                let sum = sum_n(&Connection::open(&out).unwrap());
+                std::fs::remove_file(&out).unwrap();
+                sum
+            };
+            assert_eq!(pull_sum(Some(before_txid)), 0, "{case}");
+            assert_eq!(pull_sum(Some(before_txid + 1)), 40, "{case}");
+            update_every_16th(&db, 4).unwrap();
+            db.compact_and_gc().unwrap();
+            assert_eq!(db.stats().overlay_pages, 0);
+            assert_eq!(pull_sum(None), 80, "{case}");
+            assert_eq!(sum_n(db.conn()), 80, "{case}");
+        }
+    }
+
+    #[test]
+    fn dense_loads_and_vacuum_keep_the_chunk_path() {
+        let store = Arc::new(MemStore::default());
+        let db = wide_db(store.clone(), "big-dense", |_| {});
+        let went_as_chunks = |what: &str| {
+            assert!(last_ltx_header(&store, "big-dense").is_chunk_commit(), "{what}");
+            assert_eq!(db.stats().overlay_pages, 0, "{what}");
+        };
+        db.conn()
+            .execute_batch(
+                "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM s WHERE i < 400)
+                 INSERT INTO t SELECT 1000 + i, 0, randomblob(3600) FROM s",
+            )
+            .unwrap();
+        went_as_chunks("bulk INSERT");
+        db.conn().execute_batch("UPDATE t SET n = 1 WHERE id <= 640").unwrap();
+        went_as_chunks("UPDATE of every row");
+        db.conn().execute_batch("DELETE FROM t WHERE id % 2 = 0; VACUUM").unwrap();
+        went_as_chunks("VACUUM");
+        let cold = S3SqliteDb::open_with_store(store.clone(), S3VfsOptions::new("big-dense")).unwrap();
+        assert_eq!(sum_n(cold.conn()), 320);
+    }
+
+    #[test]
+    fn big_commits_in_a_row_are_bounded_by_the_chunk_path() {
+        let store = Arc::new(MemStore::default());
+        let db = wide_db(store.clone(), "big-bound", |_| {});
+        // One frame of up to 50 pages, 200 pages outstanding.
+        db.state.inner.lock().big_commit_ltx_max_bytes = 50 * 4096;
+        let mut chunk_commits = 0;
+        for offset in 0..12 {
+            update_every_16th(&db, offset).unwrap();
+            assert!(db.stats().overlay_pages <= 200);
+            chunk_commits += last_ltx_header(&store, "big-bound").is_chunk_commit() as u32;
+        }
+        assert_eq!(chunk_commits, 2, "every fifth commit folds the four before it");
+        assert_eq!(sum_n(db.conn()), 12 * 40);
+
+        // Above the cap, and with the path switched off.
+        db.state.inner.lock().big_commit_ltx_max_bytes = 30 * 4096;
+        update_every_16th(&db, 13).unwrap();
+        assert!(last_ltx_header(&store, "big-bound").is_chunk_commit());
+        db.state.inner.lock().big_commit_ltx_max_bytes = 0;
+        update_every_16th(&db, 14).unwrap();
+        assert!(last_ltx_header(&store, "big-bound").is_chunk_commit());
+        let cold = S3SqliteDb::open_with_store(store.clone(), S3VfsOptions::new("big-bound")).unwrap();
+        assert_eq!(sum_n(cold.conn()), 14 * 40);
+    }
+
+    #[test]
+    fn big_commit_is_folded_in_the_background_only_when_compaction_is_on() {
+        for (every, folds) in [(1_000, true), (0, false)] {
+            let store = Arc::new(MemStore::default());
+            let db = wide_db(store.clone(), &format!("big-fold-{every}"), |o| {
+                o.compact_every_txids = every;
+                o.async_compact = true;
+            });
+            let compactions = db.stats().compactions;
+            update_every_16th(&db, 0).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while folds && db.stats().compactions == compactions && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(db.stats().compactions > compactions, folds, "every={every}");
+            assert_eq!(db.stats().overlay_pages == 0, folds, "every={every}");
+            assert_eq!(sum_n(db.conn()), 40);
+        }
+    }
+
+    #[test]
+    fn big_commit_survives_503s_and_rolls_back_cleanly_when_it_fails() {
+        for spill in [16, 8_192] {
+            let prefix = format!("big-faults-{spill}");
+            let inner = Arc::new(MemStore::default());
+            let faulty = Arc::new(CommitPutFaultStore::new(Arc::clone(&inner)));
+            let mut db = wide_db(faulty.clone(), &prefix, |o| o.dirty_spill_pages = spill);
+            let cold_sum = || {
+                let o = S3VfsOptions::new(prefix.as_str());
+                sum_n(S3SqliteDb::open_with_store(inner.clone(), o).unwrap().conn())
+            };
+
+            faulty.arm(1, 2);
+            update_every_16th(&db, 0).expect("two 503s must not fail the commit");
+            assert_eq!(faulty.ltx_puts.load(Ordering::SeqCst), 3);
+            faulty.arm(2, 1);
+            update_every_16th(&db, 1).expect("a lost answer to a landed PUT is a commit");
+            assert_eq!(faulty.ltx_puts.load(Ordering::SeqCst), 1);
+            assert_eq!(cold_sum(), 80);
+
+            faulty.arm(1, usize::MAX);
+            assert!(update_every_16th(&db, 2).is_err(), "an outage must fail the COMMIT");
+            assert_eq!(faulty.ltx_puts.load(Ordering::SeqCst), COMMIT_PUT_MAX_ATTEMPTS as usize);
+            faulty.arm(0, 0);
+            assert_eq!((sum_n(db.conn()), cold_sum()), (80, 80), "no page of it may survive");
+            update_every_16th(&db, 3).expect("the next transaction starts clean");
+            assert_eq!((sum_n(db.conn()), cold_sum()), (120, 120));
+
+            faulty.arm(4, 1);
+            assert!(update_every_16th(&db, 4).is_err(), "a rival owns the txid");
+            assert!(db.was_fenced());
+            faulty.arm(0, 0);
+            db.catch_up().unwrap();
+            assert_eq!((sum_n(db.conn()), cold_sum()), (160, 160), "the rival's frame won");
+            let check: String =
+                db.conn().query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+            assert_eq!(check, "ok");
+        }
+    }
+
+    /// A valid incremental frame of 300 pages of 64 KB: over `BIG_LTX_BYTES`.
+    fn big_frame(txid: u64, timestamp_ms: i64) -> Vec<u8> {
+        let pgnos: Vec<u32> = (1..=300).collect();
+        let frame = encode_ltx_from_reader::<LtxError>(
+            LTX_FLAG_INCREMENTAL,
+            65_536,
+            300,
+            txid,
+            timestamp_ms,
+            &pgnos,
+            None,
+            |pgno| Ok(vec![pgno as u8; 65_536]),
+        )
+        .unwrap();
+        assert!(frame.len() as u64 > BIG_LTX_BYTES);
+        frame
+    }
+
+    #[test]
+    fn big_put_with_a_lost_answer_is_settled_without_reading_it_back_whole() {
+        for (mode, landed) in [(2, true), (4, false)] {
+            let inner = Arc::new(MemStore::default());
+            let faulty = CommitPutFaultStore::new(Arc::clone(&inner));
+            faulty.arm(mode, 1);
+            let res =
+                put_commit_ltx_resolving_ambiguity(&faulty, "p", "p/ltx/2.ltx", big_frame(2, 1));
+            if landed {
+                res.expect("our own frame landed");
+            } else {
+                assert!(matches!(res, Err(S3Error::PreconditionFailed(_))), "{res:?}");
+            }
+            assert_eq!(faulty.ltx_puts.load(Ordering::SeqCst), 1);
+            assert_eq!(inner.gets.load(Ordering::Relaxed), 0, "no whole-frame GET");
+            assert_eq!(inner.ranges.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[test]
+    fn big_put_that_timed_out_gets_twice_the_time() {
+        /// An uplink that needs `needs` to send any frame.
+        struct SlowUplink {
+            inner: MemStore,
+            needs: Duration,
+            seen: Mutex<Vec<Duration>>,
+        }
+        impl BlockingObjectStore for SlowUplink {
+            fn ensure_bucket(&self) -> Result<(), S3Error> {
+                self.inner.ensure_bucket()
+            }
+            fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
+                self.inner.get_object(key)
+            }
+            fn get_range(&self, key: &str, start: u64, end: u64) -> Result<Bytes, S3Error> {
+                self.inner.get_range(key, start, end)
+            }
+            fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+                self.inner.put_object(key, body)
+            }
+            fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+                self.inner.put_if_none_match(key, body)
+            }
+            fn put_if_none_match_with_timeout(
+                &self,
+                key: &str,
+                body: Vec<u8>,
+                timeout: Duration,
+            ) -> Result<String, S3Error> {
+                self.seen.lock().push(timeout);
+                if timeout < self.needs {
+                    return Err(S3Error::Status { status: 504, key: key.into(), body: String::new() });
+                }
+                self.inner.put_if_none_match(key, body)
+            }
+            fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error> {
+                self.inner.put_if_match(key, body, etag)
+            }
+            fn delete_object(&self, key: &str) -> Result<(), S3Error> {
+                self.inner.delete_object(key)
+            }
+            fn list_prefix(&self, prefix: &str) -> Result<Vec<ListedObject>, S3Error> {
+                self.inner.list_prefix(prefix)
+            }
+            fn metrics_snapshot(&self) -> S3MetricsSnapshot {
+                self.inner.metrics_snapshot()
+            }
+            fn reset_metrics(&self) {
+                self.inner.reset_metrics()
+            }
+        }
+        let uplink = |needs| SlowUplink {
+            inner: MemStore::default(),
+            needs: Duration::from_secs(needs),
+            seen: Mutex::new(Vec::new()),
+        };
+        // 18.75 MiB: 5 s + 18 s, then twice that and no more.
+        let slow = uplink(40);
+        put_commit_ltx_resolving_ambiguity(&slow, "p", "p/ltx/2.ltx", big_frame(2, 1)).unwrap();
+        assert_eq!(*slow.seen.lock(), [23, 46].map(Duration::from_secs));
+        let dead = uplink(1_000);
+        put_commit_ltx_resolving_ambiguity(&dead, "p", "p/ltx/2.ltx", big_frame(2, 1)).unwrap_err();
+        assert_eq!(*dead.seen.lock(), [23, 46, 46, 46].map(Duration::from_secs));
+        // A small commit keeps its short limit on every attempt.
+        let small = uplink(1_000);
+        put_commit_ltx_resolving_ambiguity(&small, "p", "p/ltx/2.ltx", vec![7; 4096]).unwrap_err();
+        assert_eq!(*small.seen.lock(), [5; 4].map(Duration::from_secs));
+    }
+
+    #[test]
+    fn rollup_steps_over_a_big_frame_and_never_downloads_it() {
+        use crate::ltx::encode_ltx;
+        let mem = Arc::new(MemStore::default());
+        let store: Arc<dyn BlockingObjectStore> = mem.clone();
+        let ts = Utc::now().timestamp_millis() - 7_200_000;
+        let ts = ts - ts.rem_euclid(3_600_000);
+        for tx in 2..=9u64 {
+            let raw = if tx == 5 {
+                big_frame(tx, ts)
+            } else {
+                let pages = BTreeMap::from([(tx as u32, vec![tx as u8; 65_536])]);
+                encode_ltx(LTX_FLAG_INCREMENTAL, 65_536, 300, tx, tx, ts, &pages).unwrap()
+            };
+            store.put_object(&format!("roll/ltx/{tx:016x}.ltx"), raw).unwrap();
+        }
+        let manifest: SnapshotManifest = serde_json::from_value(serde_json::json!({
+            "snapshot_txid": 9, "page_size": 65_536, "commit_pages": 300,
+            "updated_at_ms": ts, "chunk_pages": 4096, "chunks": []
+        }))
+        .unwrap();
+        mem.reset_metrics();
+        for l1_window in [2, 64] {
+            gc_and_rollup_ltx_history_with_config(
+                &store,
+                "roll/ltx/",
+                "roll/snapshots/",
+                &manifest,
+                9,
+                u64::MAX,
+                None,
+                true,
+                false,
+                RollupConfig {
+                    l1_window,
+                    l1_bucket_secs: 300,
+                    l1_min_age_secs: 300,
+                    l2_window: 16,
+                    l2_bucket_secs: 3_600,
+                    l2_min_age_secs: 3_600,
+                    skip_branch_pin_protection: false,
+                },
+            )
+            .unwrap();
+        }
+        // The chain still covers 2..=9 without a gap, with the big frame as it was.
+        let mut next = 2;
+        for obj in store.list_prefix("roll/ltx/").unwrap() {
+            let hdr = LtxHeader::decode(&store.get_object(&obj.key).unwrap().body).unwrap();
+            assert_eq!(hdr.min_txid, next, "{}", obj.key);
+            next = hdr.max_txid + 1;
+            if hdr.min_txid <= 5 && hdr.max_txid >= 5 {
+                assert_eq!(obj.key, format!("roll/ltx/{:016x}.ltx", 5));
+                assert_eq!(hdr.page_count, 300);
+            }
+        }
+        assert_eq!(next, 10);
+        assert!(store.list_prefix("roll/ltx/").unwrap().len() <= 3, "its neighbours were merged");
     }
 
     #[test]

@@ -36,6 +36,16 @@ pub trait BlockingObjectStore: Send + Sync {
     ) -> Result<String, S3Error> {
         self.put_if_none_match(key, body)
     }
+    /// `put_if_none_match_with_timeout` for a body the caller keeps for a possible retry.
+    /// `BlockingS3Client` shares it without a copy; other backends get their own `Vec`.
+    fn put_shared_if_none_match(
+        &self,
+        key: &str,
+        body: Bytes,
+        timeout: std::time::Duration,
+    ) -> Result<String, S3Error> {
+        self.put_if_none_match_with_timeout(key, body.to_vec(), timeout)
+    }
     fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error>;
     fn delete_object(&self, key: &str) -> Result<(), S3Error>;
     /// Delete multiple keys in batches (up to 1,000 per S3 `POST /?delete` request on real S3/R2).
@@ -111,6 +121,14 @@ impl BlockingObjectStore for BlockingS3Client {
         timeout: std::time::Duration,
     ) -> Result<String, S3Error> {
         BlockingS3Client::put_if_none_match_with_timeout(self, key, body, timeout)
+    }
+    fn put_shared_if_none_match(
+        &self,
+        key: &str,
+        body: Bytes,
+        timeout: std::time::Duration,
+    ) -> Result<String, S3Error> {
+        BlockingS3Client::put_shared_if_none_match(self, key, body, timeout)
     }
     fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error> {
         BlockingS3Client::put_if_match(self, key, body, etag)

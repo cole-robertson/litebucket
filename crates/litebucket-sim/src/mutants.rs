@@ -210,6 +210,21 @@ pub fn run_mutation_suite(seed_start: u64, seed_count: usize) -> Vec<MutantResul
         },
     ));
 
+    // Forget to drop the pages of a big single-frame commit from L1 -> the writer reads its own old pages!
+    results.push(eval_mutant(
+        "skip_big_commit_cache_invalidation",
+        "chunked_large",
+        seed_start,
+        seed_count,
+        |seed| {
+            let m = VfsMutantHooks {
+                skip_big_commit_cache_invalidation: true,
+                ..Default::default()
+            };
+            run_chunked_large_world(seed, 60, base_faults, m, false)
+        },
+    ));
+
     // 13. Buggy /tmp spill file drops in-place overwrites to already-spilled dirty pages -> data corruption!
     results.push(eval_mutant(
         "skip_spill_overwrite_update",

@@ -149,6 +149,7 @@ pub fn run_chunked_large_world(
     history_snapshots.push((primary.current_txid(), expected.clone()));
 
     let mut huge_commits = 0u64;
+    let mut big_ltx_commits = 0u64;
     let mut compactions = 0u64;
     let mut restores = 0u64;
     let mut vacuumed_since_compact = false;
@@ -191,6 +192,57 @@ pub fn run_chunked_large_world(
                 s3.set_faults(faults);
                 trace.record(format!("step={step} oltp_err_recovered"));
             }
+        } else if roll < 58 && expected.len() >= 24 && roll.is_multiple_of(2) {
+            // 2a. Large scattered UPDATE: more than 10 dirty pages, spilled, over nearly every
+            //     chunk -> one ordinary LTX frame, with faults on its COMMIT only.
+            s3.set_faults(clean_faults);
+            let res = primary
+                .conn()
+                .execute_batch(&format!("BEGIN; UPDATE items SET tag = 'wide-{step}-' || id;"))
+                .and_then(|()| {
+                    s3.set_faults(faults);
+                    primary.conn().execute_batch("COMMIT;")
+                });
+            s3.set_faults(clean_faults);
+            if res.is_err() {
+                let _ = primary.conn().execute_batch("ROLLBACK;");
+                if primary.was_fenced() {
+                    // Without a lease or auto-refresh nothing un-fences a writer but a restart.
+                    match open_node(&s3, "primary", active_key.clone(), hooks) {
+                        Ok(p) => primary = p,
+                        Err(e) => {
+                            violations.push(format!("step={step}: REOPEN_AFTER_FENCE_FAILED ({e})"));
+                            break;
+                        }
+                    }
+                } else {
+                    let _ = primary.catch_up();
+                }
+            }
+            // A chunk commit leaves no overlay behind.
+            if res.is_ok() && primary.stats().overlay_pages > 10 {
+                big_ltx_commits += 1;
+            }
+            let mut seen = BTreeMap::new();
+            if let Ok(mut st) = primary.conn().prepare("SELECT id, tag FROM items")
+                && let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            {
+                seen.extend(rows.flatten());
+            }
+            let wide: BTreeMap<i64, String> =
+                expected.keys().map(|id| (*id, format!("wide-{step}-{id}"))).collect();
+            // All or nothing; a failed COMMIT may still have landed (ambiguous PUT).
+            if seen != wide && (res.is_ok() || seen != expected) {
+                violations.push(format!("step={step}: WIDE_UPDATE_TORN_OR_STALE ok={}", res.is_ok()));
+            }
+            expected = seen;
+            history_snapshots.push((primary.current_txid(), expected.clone()));
+            if let Err(e) = replica.catch_up() {
+                violations.push(format!("step={step}: REPLICA_BIG_LTX_CATCHUP_FAILED ({e})"));
+            }
+            verify_oracle(&s3, active_key.clone(), &expected, &format!("step={step}_wide"), &mut violations);
+            s3.set_faults(faults);
+            trace.record(format!("step={step} wide_update tx={}", primary.current_txid()));
         } else if roll < 58 {
             // 2. Huge spilled transaction (> 10 dirty pages -> spills to /tmp + LTX_FLAG_CHUNK_COMMIT!)
             //    Also overwrites an existing row AFTER spilling so `skip_spill_overwrite_update` is killed!
@@ -430,6 +482,7 @@ pub fn run_chunked_large_world(
         trace: trace.lines,
         stats: serde_json::json!({
             "huge_commits": huge_commits,
+            "big_ltx_commits": big_ltx_commits,
             "compactions": compactions,
             "restores": restores,
             "rekeyed": rekeyed,

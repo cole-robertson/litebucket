@@ -241,6 +241,62 @@ pub fn encode_ltx_with_key(
     Ok(out)
 }
 
+/// Encode one frame by pulling its pages from `read_page` one at a time, so a large transaction
+/// that spilled to disk never has all its pages and the encoded body in RAM together.
+/// `pgnos` must be sorted. The bytes are exactly those of [`encode_ltx_with_key`].
+#[allow(clippy::too_many_arguments)]
+pub fn encode_ltx_from_reader<E: From<LtxError>>(
+    flags: u32,
+    page_size: u32,
+    commit_pages: u32,
+    txid: u64,
+    timestamp_ms: i64,
+    pgnos: &[u32],
+    key: Option<&EncryptionKey>,
+    mut read_page: impl FnMut(u32) -> Result<Vec<u8>, E>,
+) -> Result<Vec<u8>, E> {
+    let mut hdr = LtxHeader {
+        flags: if key.is_some() {
+            flags | LTX_FLAG_ENCRYPTED
+        } else {
+            flags & !LTX_FLAG_ENCRYPTED
+        },
+        page_size,
+        commit_pages,
+        min_txid: txid,
+        max_txid: txid,
+        timestamp_ms,
+        page_count: pgnos.len() as u32,
+        payload_crc64: 0,
+    };
+    let total = hdr.data_start_offset() as usize + pgnos.len() * hdr.stored_page_size();
+    let mut out = Vec::with_capacity(total);
+    out.resize(LTX_HEADER_SIZE, 0);
+    for pgno in pgnos {
+        out.extend_from_slice(&pgno.to_be_bytes());
+    }
+    for &pgno in pgnos {
+        let page = read_page(pgno)?;
+        if page.len() != page_size as usize {
+            return Err(LtxError::BadPageSize {
+                pgno,
+                len: page.len(),
+                page_size,
+            }
+            .into());
+        }
+        if let Some(k) = key {
+            k.encrypt_page_into(txid, txid, pgno, hdr.is_snapshot(), &page, &mut out)
+                .map_err(LtxError::Crypto)?;
+        } else {
+            out.extend_from_slice(&page);
+        }
+    }
+    hdr.payload_crc64 = CRC64.checksum(&out[LTX_HEADER_SIZE..]);
+    out[..LTX_HEADER_SIZE].copy_from_slice(&hdr.encode());
+    Ok(out)
+}
+
 /// Encode a dense/chunked slice of `(pgno, page_bytes)` pairs (must be sorted by `pgno`)
 /// without needing an intermediate `BTreeMap`.
 #[allow(clippy::too_many_arguments)]
@@ -410,6 +466,54 @@ pub fn verify_full_ltx(raw: &[u8]) -> Result<(LtxHeader, Vec<u32>), LtxError> {
     }
     let pgnos = decode_index(&hdr, &raw[LTX_HEADER_SIZE..])?;
     Ok((hdr, pgnos))
+}
+
+/// [`verify_full_ltx`] for a frame too large to hold in RAM: reads `size` bytes in pieces of at
+/// most `part_bytes` through `read_range(start, end_inclusive)` and checks the same CRC64.
+pub fn verify_ltx_in_parts<E: From<LtxError>, B: AsRef<[u8]>>(
+    size: u64,
+    part_bytes: u64,
+    mut read_range: impl FnMut(u64, u64) -> Result<B, E>,
+) -> Result<LtxHeader, E> {
+    static CRC: Crc<u64> = CRC64;
+    let part_bytes = part_bytes.max(LTX_HEADER_SIZE as u64);
+    let short = |expected: u64, actual: u64| LtxError::TooShort {
+        expected: expected as usize,
+        actual: actual as usize,
+    };
+    let first = read_range(0, size.min(part_bytes).saturating_sub(1))?;
+    let first = first.as_ref();
+    let hdr = LtxHeader::decode(first)?;
+    let payload = if hdr.is_chunk_commit() {
+        hdr.page_count as u64
+    } else {
+        hdr.index_byte_len() as u64 + hdr.page_count as u64 * hdr.stored_page_size() as u64
+    };
+    let total = LTX_HEADER_SIZE as u64 + payload;
+    if size < total {
+        return Err(short(total, size).into());
+    }
+    let mut digest = CRC.digest();
+    let mut pos = (first.len() as u64).min(total);
+    digest.update(&first[LTX_HEADER_SIZE..pos as usize]);
+    while pos < total {
+        let end = (pos + part_bytes).min(total);
+        let part = read_range(pos, end - 1)?;
+        if part.as_ref().len() as u64 != end - pos {
+            return Err(short(end, pos + part.as_ref().len() as u64).into());
+        }
+        digest.update(part.as_ref());
+        pos = end;
+    }
+    let actual = digest.finalize();
+    if actual != hdr.payload_crc64 {
+        return Err(LtxError::PayloadChecksum {
+            expected: hdr.payload_crc64,
+            actual,
+        }
+        .into());
+    }
+    Ok(hdr)
 }
 
 /// A CRC64-verified and decrypted LTX1 frame: `(header, [(pgno, plaintext_page_bytes), ...])`.
@@ -626,6 +730,52 @@ pub fn decode_boot_pack(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_from_reader_matches_and_verifies_in_parts() {
+        let pages: BTreeMap<u32, Vec<u8>> =
+            (0..50u32).map(|i| (3 + i * 7, vec![i as u8; 4096])).collect();
+        let pgnos: Vec<u32> = pages.keys().copied().collect();
+        let whole = encode_ltx(LTX_FLAG_INCREMENTAL, 4096, 400, 9, 9, 77, &pages).unwrap();
+        let read = |pgno| Ok::<_, LtxError>(pages[&pgno].clone());
+        let pulled =
+            encode_ltx_from_reader(LTX_FLAG_INCREMENTAL, 4096, 400, 9, 77, &pgnos, None, read)
+                .unwrap();
+        assert_eq!(pulled, whole);
+
+        let key = EncryptionKey::parse("pass:parts").unwrap();
+        let sealed =
+            encode_ltx_from_reader(LTX_FLAG_INCREMENTAL, 4096, 400, 9, 77, &pgnos, Some(&key), read)
+                .unwrap();
+        let (hdr, plain) = decode_ltx_pages_with_key(&sealed, Some(&key)).unwrap();
+        assert!(hdr.is_encrypted());
+        assert_eq!(plain.into_iter().collect::<BTreeMap<_, _>>(), pages);
+        assert!(
+            encode_ltx_from_reader(LTX_FLAG_INCREMENTAL, 4096, 400, 9, 77, &pgnos, None, |_| {
+                Ok::<_, LtxError>(vec![0; 100])
+            })
+            .is_err(),
+            "a short page must never be framed"
+        );
+
+        let chunk_commit = encode_chunk_commit_ltx(4096, 400, 9, 77, &vec![b'x'; 9_000]);
+        for raw in [&whole, &sealed, &chunk_commit] {
+            for part in [1, 64, 1_000, 4_096, 1 << 20] {
+                let verify = |raw: &[u8]| {
+                    verify_ltx_in_parts::<LtxError, _>(raw.len() as u64, part, |s, e| {
+                        Ok(raw[s as usize..=(e as usize).min(raw.len() - 1)].to_vec())
+                    })
+                };
+                assert_eq!(verify(raw).unwrap(), LtxHeader::decode(raw).unwrap());
+                for at in [40, 64, 300, raw.len() - 1] {
+                    let mut bad = raw.to_vec();
+                    bad[at] ^= 1;
+                    assert!(verify(&bad).is_err(), "flip at {at}, parts of {part}");
+                }
+                assert!(verify(&raw[..raw.len() - 1]).is_err(), "truncated, parts of {part}");
+            }
+        }
+    }
 
     #[test]
     fn roundtrip_and_range_offsets() {

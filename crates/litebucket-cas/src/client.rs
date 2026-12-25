@@ -2569,6 +2569,7 @@ impl BlockingS3Client {
         if_none_match: Option<&str>,
         if_match: Option<&str>,
     ) -> Result<String, S3Error> {
+        let body = Bytes::from(body);
         // Conditional PUTs (`If-None-Match` / `If-Match`) are NOT idempotent under ambiguous
         // transport/5xx errors: retrying a winning write turns it into a false 412 fence!
         // Surface the error immediately so callers can run CRC/lease recovery safely.
@@ -2604,7 +2605,7 @@ impl BlockingS3Client {
     fn put_once(
         &self,
         key: &str,
-        body: &[u8],
+        body: &Bytes,
         if_none_match: Option<&str>,
         if_match: Option<&str>,
         timeout: Option<Duration>,
@@ -2641,7 +2642,7 @@ impl BlockingS3Client {
             .header("x-amz-date", signed.amz_date)
             .header("x-amz-content-sha256", signed.content_sha256)
             .header(AUTHORIZATION, signed.authorization)
-            .body(body.to_vec());
+            .body(body.clone());
         if let Some(ref tok) = creds.session_token {
             req = req.header("x-amz-security-token", tok);
         }
@@ -2698,6 +2699,17 @@ impl BlockingS3Client {
         &self,
         key: &str,
         body: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<String, S3Error> {
+        self.put_shared_if_none_match(key, Bytes::from(body), timeout)
+    }
+
+    /// [`Self::put_if_none_match_with_timeout`] without copying `body`: the caller can keep its
+    /// handle for a retry, and a large commit is in RAM once instead of once per attempt.
+    pub fn put_shared_if_none_match(
+        &self,
+        key: &str,
+        body: Bytes,
         timeout: Duration,
     ) -> Result<String, S3Error> {
         match self.put_once(key, &body, Some("*"), None, Some(timeout)) {
