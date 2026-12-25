@@ -4569,8 +4569,15 @@ mod tests {
         // The way out works, and `pull` itself still hands over a damaged copy and says so.
         let sound = pull_sqlite_file_with_store_opts(Arc::clone(&store), "shop/main", &path, Some(1), None);
         assert_eq!(sound.unwrap().integrity_check, "ok");
-        let copy = pull_sqlite_file_with_store_opts(store, "shop/main", &path, None, None).unwrap();
+        let copy = pull_sqlite_file_with_store_opts(Arc::clone(&store), "shop/main", &path, None, None).unwrap();
         assert_ne!(copy.integrity_check, "ok");
+
+        // A compaction since then has taken away what the older points build on.
+        let db = S3SqliteDb::open_with_store(Arc::clone(&store), S3VfsOptions::new("shop/main")).unwrap();
+        let live = db.compact().unwrap().snapshot_txid;
+        store.delete_object(&format!("shop/main/ltx/{:016x}.ltx", 1)).unwrap();
+        let gone = pull_sqlite_file_with_store_opts(store, "shop/main", &path, Some(1), None).unwrap_err().to_string();
+        assert!(gone.contains(&format!("The oldest point that can be restored is txid {live}")), "{gone}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
