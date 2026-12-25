@@ -9,6 +9,7 @@ use std::sync::Arc;
 use litebucket_vfs::{
     EncryptionKey, S3SqliteDb, S3VfsOptions, SyncMode, VfsMutantHooks,
     rekey_prefix_with_store_hooks, restore_in_place_with_store,
+    temp_file::{TempFileHooks, set_temp_file_hooks},
 };
 
 use crate::rng::{SimRng, TraceLog};
@@ -113,6 +114,14 @@ pub fn run_chunked_large_world(
     } else {
         None
     };
+
+    // 16 KB instead of 32 MB: rollback journals, statement journals and VACUUM's copy all spill.
+    set_temp_file_hooks(TempFileHooks {
+        spill_bytes: 16 * 1024,
+        run_blocks: 4,
+        drop_flushed_blocks: hooks.drop_spilled_journal_blocks,
+        ..Default::default()
+    });
 
     let s3 = Arc::new(SimulatedS3::new(seed ^ 0xABCD_EF01, clean_faults));
     let mut primary = open_node(&s3, "primary", active_key.clone(), hooks).expect("open primary");
@@ -419,6 +428,7 @@ pub fn run_chunked_large_world(
 
     s3.set_faults(clean_faults);
     verify_oracle(&s3, active_key, &expected, "final_cold_boot", &mut violations);
+    set_temp_file_hooks(TempFileHooks::default());
 
     let s3_stats = s3.stats();
     WorldOutcome {

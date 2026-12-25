@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tracing::warn;
 
@@ -51,6 +51,32 @@ pub(crate) fn should_spill_to_disk(dirty_bytes: u64, avail_bytes: u64) -> bool {
     avail_bytes >= required
 }
 
+/// The private cache directory, or the temp directory itself when that one is unusable.
+pub(crate) fn spill_dir() -> PathBuf {
+    let dir = default_disk_cache_dir();
+    if ensure_private_dir(&dir).is_ok() {
+        dir
+    } else {
+        std::env::temp_dir()
+    }
+}
+
+pub(crate) fn create_spill_file(dir: &Path) -> std::io::Result<(File, PathBuf)> {
+    let path = dir.join(format!("litebucket-txn-{}.spill", uuid::Uuid::new_v4()));
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(&path)?;
+    // Hold an exclusive advisory flock so `sweep_orphaned_caches` never disturbs a live spill
+    // file while immediately reclaiming orphans left behind if this process is `SIGKILL`'d.
+    let _ = file.try_lock();
+    Ok((file, path))
+}
+
 fn spill_aad(pgno: u32, off: u64) -> [u8; 12] {
     let mut aad = [0u8; 12];
     aad[0..4].copy_from_slice(&pgno.to_be_bytes());
@@ -58,7 +84,7 @@ fn spill_aad(pgno: u32, off: u64) -> [u8; 12] {
     aad
 }
 
-fn encode_spill_bytes(
+pub(crate) fn encode_spill_bytes(
     key: Option<&EncryptionKey>,
     pgno: u32,
     off: u64,
@@ -73,7 +99,7 @@ fn encode_spill_bytes(
     }
 }
 
-fn decode_spill_bytes(
+pub(crate) fn decode_spill_bytes(
     key: Option<&EncryptionKey>,
     pgno: u32,
     off: u64,
@@ -218,12 +244,7 @@ impl DirtyPageBuffer {
         if self.spill.is_some() {
             return Ok(());
         }
-        let dir = default_disk_cache_dir();
-        let spill_dir = if ensure_private_dir(&dir).is_ok() {
-            dir
-        } else {
-            std::env::temp_dir()
-        };
+        let spill_dir = spill_dir();
         let dirty_bytes = (self.ram.len() as u64).saturating_mul(self.stored_page_len() as u64);
         if let Some(avail) = available_disk_bytes(&spill_dir)
             && !should_spill_to_disk(dirty_bytes, avail)
@@ -239,18 +260,7 @@ impl DirtyPageBuffer {
             }
             return Ok(());
         }
-        let path = spill_dir.join(format!("litebucket-txn-{}.spill", uuid::Uuid::new_v4()));
-        let mut opts = OpenOptions::new();
-        opts.create_new(true).read(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut file = opts.open(&path)?;
-        // Hold an exclusive advisory flock so `sweep_orphaned_caches` never disturbs a live spill
-        // file while immediately reclaiming orphans left behind if this process is `SIGKILL`'d.
-        let _ = file.try_lock();
+        let (mut file, path) = create_spill_file(&spill_dir)?;
         struct UnlinkOnDrop(Option<PathBuf>);
         impl Drop for UnlinkOnDrop {
             fn drop(&mut self) {

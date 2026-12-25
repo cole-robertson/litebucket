@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -27,6 +27,7 @@ use crate::ltx::{
     encode_ltx_entries_with_key, encode_ltx_with_key, page_checksum, verify_full_ltx,
 };
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, PageIndex, PageLocation, SnapshotChunk};
+use crate::temp_file::TempFile;
 
 #[path = "overlay.rs"]
 pub mod overlay;
@@ -1067,6 +1068,8 @@ pub struct VfsMutantHooks {
     pub skip_batched_should_flush_rollback_suppression: bool,
     pub skip_rekey_hotlist_clamp: bool,
     pub disable_branch_pin_protection: bool,
+    /// For the simulator, which passes it on as `TempFileHooks::drop_flushed_blocks`.
+    pub drop_spilled_journal_blocks: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -8104,7 +8107,8 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
     // When a single transaction dirties > `snapshot_chunk_pages` (16 MB) or has already spilled
     // to `/tmp`, stream ONLY the touched 16 MB chunks directly into immutable snapshot chunks
     // and commit atomically via `LTX_FLAG_CHUNK_COMMIT` (`PUT If-None-Match: *`) — peak RAM
-    // stays bounded to ~32 MB even for a multi-GB single transaction!
+    // stays under 200 MB, mostly chunks being uploaded, even for a multi-GB single transaction.
+    // SQLite's rollback journal and temp files spill as well (`temp_file.rs`).
     let huge_chunk_commit = g.dirty_pages.is_spilled()
         || g.dirty_pages.len() > (g.snapshot_chunk_pages as usize);
     if huge_chunk_commit {
@@ -12589,7 +12593,7 @@ struct S3MainFile {
 #[repr(C)]
 struct MemFile {
     base: ffi::sqlite3_file,
-    data: *mut Vec<u8>,
+    data: *mut TempFile,
 }
 
 static MAIN_IO_METHODS: ffi::sqlite3_io_methods = ffi::sqlite3_io_methods {
@@ -13426,7 +13430,7 @@ unsafe extern "C" fn main_device_characteristics(_file: *mut ffi::sqlite3_file) 
     ffi::SQLITE_IOCAP_ATOMIC4K | ffi::SQLITE_IOCAP_SAFE_APPEND | ffi::SQLITE_IOCAP_SEQUENTIAL
 }
 
-// --- In-memory temporary / rollback journal file ---
+// --- Temporary / rollback journal file (RAM, then an encrypted spill file: see `temp_file.rs`) ---
 
 unsafe extern "C" fn mem_close(file: *mut ffi::sqlite3_file) -> c_int {
     if file.is_null() {
@@ -13456,19 +13460,21 @@ unsafe extern "C" fn mem_read(
         return ffi::SQLITE_IOERR_READ;
     }
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let f = unsafe { &*(file as *const MemFile) };
+        let f = unsafe { &mut *(file as *mut MemFile) };
         if f.data.is_null() {
             return ffi::SQLITE_IOERR_READ;
         }
-        let data = unsafe { &*f.data };
+        let data = unsafe { &mut *f.data };
         let out = unsafe { std::slice::from_raw_parts_mut(buf as *mut u8, i_amt as usize) };
-        let start = i_ofst as usize;
-        if start >= data.len() {
-            out.fill(0);
-            return ffi::SQLITE_IOERR_SHORT_READ;
-        }
-        let avail = (data.len() - start).min(out.len());
-        out[..avail].copy_from_slice(&data[start..start + avail]);
+        // Never report a failed spill read as `SQLITE_IOERR_SHORT_READ`: SQLite takes that for the
+        // end of the journal and would stop a rollback halfway, without an error.
+        let avail = match data.read(i_ofst as u64, out) {
+            Ok(n) => n,
+            Err(e) => {
+                set_last_vfs_error(format!("temp file spill read failed: {e}"));
+                return ffi::SQLITE_IOERR_READ;
+            }
+        };
         if avail < out.len() {
             out[avail..].fill(0);
             ffi::SQLITE_IOERR_SHORT_READ
@@ -13498,15 +13504,16 @@ unsafe extern "C" fn mem_write(
         }
         let data = unsafe { &mut *f.data };
         let src = unsafe { std::slice::from_raw_parts(buf as *const u8, i_amt as usize) };
-        let start = i_ofst as usize;
-        let Some(end) = start.checked_add(src.len()) else {
-            return ffi::SQLITE_IOERR_WRITE;
-        };
-        if data.len() < end {
-            data.resize(end, 0);
+        match data.write(i_ofst as u64, src) {
+            Ok(()) => ffi::SQLITE_OK,
+            Err(e) => {
+                set_last_vfs_error(format!("temp file spill write failed: {e}"));
+                match e.kind() {
+                    ErrorKind::StorageFull | ErrorKind::QuotaExceeded => ffi::SQLITE_FULL,
+                    _ => ffi::SQLITE_IOERR_WRITE,
+                }
+            }
         }
-        data[start..end].copy_from_slice(src);
-        ffi::SQLITE_OK
     }))
     .unwrap_or(ffi::SQLITE_IOERR_WRITE)
 }
@@ -13523,13 +13530,7 @@ unsafe extern "C" fn mem_truncate(
         if f.data.is_null() {
             return ffi::SQLITE_IOERR_TRUNCATE;
         }
-        let data = unsafe { &mut *f.data };
-        data.truncate(size as usize);
-        // Reclaim oversized heap allocations from large rollback journals / temp sorters so
-        // pooled connections never pin 50-200 MB of dead `Vec` capacity in RSS forever.
-        if data.capacity() > 1024 * 1024 && data.len() <= data.capacity() / 4 {
-            data.shrink_to(data.len().max(64 * 1024));
-        }
+        unsafe { &mut *f.data }.truncate(size as u64);
         ffi::SQLITE_OK
     }))
     .unwrap_or(ffi::SQLITE_IOERR_TRUNCATE)
@@ -14716,7 +14717,7 @@ unsafe extern "C" fn vfs_open(
                 // Allow `:memory:` / anonymous temp main DBs even when s3ltx is the default VFS!
                 let f = unsafe { &mut *(file as *mut MemFile) };
                 f.base.pMethods = &MEM_IO_METHODS;
-                f.data = Box::into_raw(Box::new(Vec::new()));
+                f.data = Box::into_raw(Box::new(TempFile::ram_only()));
                 return ffi::SQLITE_OK;
             }
             match open_dynamic_uri_state(&path, &params) {
@@ -14750,10 +14751,10 @@ unsafe extern "C" fn vfs_open(
             }
         }
 
-        // Journals / temp DBs live purely in RAM (zero ephemeral disk footprint!)
+        // Journals / temp DBs live in RAM and spill to an encrypted, unlinked file past 32 MB.
         let f = unsafe { &mut *(file as *mut MemFile) };
         f.base.pMethods = &MEM_IO_METHODS;
-        f.data = Box::into_raw(Box::new(Vec::new()));
+        f.data = Box::into_raw(Box::new(TempFile::new()));
         ffi::SQLITE_OK
     }))
     .unwrap_or(ffi::SQLITE_CANTOPEN)
@@ -14864,6 +14865,7 @@ unsafe fn register_s3ltx_vfs() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp_file::{TempFileHooks, set_temp_file_hooks, temp_file_spills};
     use bytes::Bytes;
     use litebucket_cas::{ListedObject, ObjectData};
     use std::sync::atomic::AtomicU64;
@@ -18321,7 +18323,7 @@ mod tests {
     fn mem_truncate_reclaims_oversized_journal_heap_capacity() {
         let mut mf = MemFile {
             base: unsafe { std::mem::zeroed() },
-            data: Box::into_raw(Box::new(Vec::<u8>::with_capacity(4 * 1024 * 1024))),
+            data: Box::into_raw(Box::new(TempFile::new())),
         };
         let payload = vec![0x5Au8; 2 * 1024 * 1024];
         unsafe {
@@ -18334,19 +18336,292 @@ mod tests {
                 ),
                 ffi::SQLITE_OK
             );
-            assert!((*mf.data).capacity() >= 2 * 1024 * 1024);
+            assert!((*mf.data).ram_capacity() >= 2 * 1024 * 1024);
             assert_eq!(
                 mem_truncate((&mut mf as *mut MemFile).cast(), 0),
                 ffi::SQLITE_OK
             );
             assert_eq!((*mf.data).len(), 0);
             assert!(
-                (*mf.data).capacity() <= 128 * 1024,
+                (*mf.data).ram_capacity() <= 128 * 1024,
                 "mem_truncate(0) must shrink oversized capacity, still {} bytes",
-                (*mf.data).capacity()
+                (*mf.data).ram_capacity()
             );
             assert_eq!(mem_close((&mut mf as *mut MemFile).cast()), ffi::SQLITE_OK);
         }
+    }
+
+    #[test]
+    fn a_failed_spill_read_is_never_a_short_read() {
+        set_temp_file_hooks(TempFileHooks { spill_bytes: 4096, run_blocks: 1, ..Default::default() });
+        let mut mf = MemFile {
+            base: unsafe { std::mem::zeroed() },
+            data: Box::into_raw(Box::new(TempFile::new())),
+        };
+        let file = (&mut mf as *mut MemFile).cast();
+        let mut page = [7u8; 4096];
+        let mut read = |at: i64| unsafe { mem_read(file, page.as_mut_ptr().cast(), 4096, at) };
+        unsafe {
+            for i in 0..4 {
+                assert_eq!(mem_write(file, [7u8; 4096].as_ptr().cast(), 4096, i * 4096), ffi::SQLITE_OK);
+            }
+            assert_eq!(read(0), ffi::SQLITE_OK);
+            (*mf.data).wipe_spill();
+        }
+        // SQLite ends a rollback without an error when a journal read comes up short.
+        assert_eq!(read(4096), ffi::SQLITE_IOERR_READ);
+        assert_eq!(read(4 * 4096), ffi::SQLITE_IOERR_SHORT_READ, "the real end of the file");
+        assert_eq!(unsafe { mem_close(file) }, ffi::SQLITE_OK);
+        set_temp_file_hooks(TempFileHooks::default());
+    }
+
+    /// Opens a database whose journals and temp files spill after 64 KB, with a SQLite cache small
+    /// enough that pages reach the VFS in the middle of a transaction.
+    fn open_with_tiny_temp_files(store: &Arc<MemStore>, key: Option<EncryptionKey>) -> S3SqliteDb {
+        set_temp_file_hooks(TempFileHooks { spill_bytes: 64 * 1024, ..Default::default() });
+        let mut opts = S3VfsOptions::new("spill");
+        opts.encryption_key = key;
+        opts.dirty_spill_pages = 32;
+        opts.snapshot_chunk_pages = 16;
+        // Rolling back a big transaction fences the handle, spill or not. This lets it recover.
+        opts.auto_refresh_on_lock = true;
+        let db = S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
+        db.conn().execute_batch("PRAGMA cache_size = 12; PRAGMA temp.cache_size = 12").unwrap();
+        db
+    }
+
+    fn every_row(conn: &Connection) -> Result<Vec<(i64, i64, String)>, String> {
+        conn.prepare("SELECT id, n, v FROM t ORDER BY id")
+            .and_then(|mut st| {
+                st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect()
+            })
+            .map_err(|e| e.to_string())
+    }
+
+    const SPILL_TEST_SCHEMA: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER NOT NULL, v TEXT NOT NULL);
+        CREATE INDEX t_n ON t (n, v);
+        WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 300)
+        INSERT INTO t SELECT x, x, printf('%0*d', 700, x) FROM c;";
+
+    #[test]
+    fn spilling_changes_no_result_error_or_row() {
+        let statements = [
+            "BEGIN",
+            "BEGIN",
+            "COMMIT",
+            "ROLLBACK",
+            "SAVEPOINT a",
+            "SAVEPOINT a",
+            "ROLLBACK TO a",
+            "ROLLBACK TO a",
+            "RELEASE a",
+            "UPDATE t SET n = n + 1",
+            "UPDATE t SET v = printf('%0*d', 600 + (id * 7 + n) % 300, id)",
+            // Fails on its last row, so SQLite undoes one big statement and keeps the transaction.
+            "UPDATE t SET n = CASE WHEN id = (SELECT max(id) FROM t) THEN NULL ELSE n + 5 END",
+            "INSERT INTO t SELECT id + 1000, n, v FROM t WHERE id < 150",
+            "DELETE FROM t WHERE id > 900",
+            "DELETE FROM t WHERE id % 7 = 3",
+            "INSERT OR IGNORE INTO t SELECT id + 1, n, v FROM t WHERE id % 7 = 2",
+            "DROP INDEX IF EXISTS t_n",
+            "CREATE INDEX IF NOT EXISTS t_n ON t (n, v)",
+            "CREATE TEMP TABLE IF NOT EXISTS keep AS SELECT id, n, v FROM t",
+            "UPDATE keep SET n = n + 3 WHERE id % 2 = 0",
+            "INSERT OR REPLACE INTO t SELECT id, n, v FROM keep ORDER BY v DESC, n",
+            "DROP TABLE IF EXISTS keep",
+            "VACUUM",
+        ];
+        // The last two reuse one journal file: emptied, or overwritten from the start.
+        let modes = [
+            "",
+            "PRAGMA locking_mode = EXCLUSIVE; PRAGMA journal_mode = TRUNCATE;",
+            "PRAGMA locking_mode = EXCLUSIVE; PRAGMA journal_mode = PERSIST;",
+        ];
+        let never = TempFileHooks { spill_bytes: usize::MAX, ..Default::default() };
+        let mut spills = 0;
+        for seed in 1..=6u64 {
+            let run_blocks = if seed % 4 < 2 { 1 } else { TempFileHooks::default().run_blocks };
+            let early = TempFileHooks { spill_bytes: 64 * 1024, run_blocks, ..Default::default() };
+            let key = seed.is_multiple_of(2).then(|| EncryptionKey::from_bytes([seed as u8; 32]));
+            let run = |hooks: TempFileHooks| {
+                let store = Arc::new(MemStore::default());
+                let db = open_with_tiny_temp_files(&store, key.clone());
+                set_temp_file_hooks(hooks);
+                db.conn().execute_batch(modes[seed as usize % 3]).unwrap();
+                db.conn().execute_batch(SPILL_TEST_SCHEMA).unwrap();
+                let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                let mut seen = Vec::new();
+                for step in 0..50 {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    let sql = statements[(x % statements.len() as u64) as usize];
+                    let result = db.conn().execute_batch(sql).map_err(|e| e.to_string());
+                    let state = (db.conn().is_autocommit(), every_row(db.conn()));
+                    seen.push((format!("seed {seed} step {step}: {sql}"), result, state));
+                }
+                drop(db);
+                let cold = open_with_tiny_temp_files(&store, key.clone());
+                (seen, every_row(cold.conn()))
+            };
+            let in_ram = run(never);
+            let before = temp_file_spills();
+            let on_disk = run(early);
+            spills += temp_file_spills() - before;
+            for (ram, disk) in in_ram.0.iter().zip(&on_disk.0) {
+                assert_eq!(ram.1, disk.1, "{}", ram.0);
+                assert!(ram.2 == disk.2, "{}: rows differ", ram.0);
+            }
+            assert!(in_ram.1 == on_disk.1, "seed {seed}: cold open differs");
+        }
+        assert!(spills > 20, "only {spills} spills");
+        set_temp_file_hooks(TempFileHooks::default());
+    }
+
+    #[test]
+    fn a_sort_that_spills_returns_the_right_order() {
+        let db = open_with_tiny_temp_files(&Arc::new(MemStore::default()), None);
+        // 4 MB to sort: SQLite moves to temp files after about 1 MB.
+        db.conn()
+            .execute_batch(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT NOT NULL);
+                 WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 6000)
+                 INSERT INTO t SELECT x, printf('%0*d', 700, x * 7919 % 6000) FROM c;",
+            )
+            .unwrap();
+        let spills = temp_file_spills();
+        let mut st = db.conn().prepare("SELECT id, v FROM t ORDER BY v DESC").unwrap();
+        let got: Vec<i64> = st
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let mut want: Vec<i64> = (1..=6000).collect();
+        want.sort_by_key(|x| std::cmp::Reverse(x * 7919 % 6000));
+        assert!(got == want);
+        assert!(temp_file_spills() > spills);
+        set_temp_file_hooks(TempFileHooks::default());
+    }
+
+    #[test]
+    fn full_disk_during_a_spill_fails_the_transaction_and_loses_nothing() {
+        let big = "UPDATE t SET n = n + 1, v = v || 'x'";
+        for (sql, stride) in [(big, 8), ("VACUUM", 15), ("CREATE TEMP TABLE copy AS SELECT * FROM t", 5)] {
+            let (mut failed, mut full_after) = (0, 0);
+            loop {
+                let store = Arc::new(MemStore::default());
+                let db = open_with_tiny_temp_files(&store, None);
+                db.conn().execute_batch(SPILL_TEST_SCHEMA).unwrap();
+                db.conn().execute_batch("DELETE FROM t WHERE id % 3 = 0").unwrap();
+                let before = every_row(db.conn());
+                assert!(before.is_ok());
+                let what = format!("{sql}, disk full after {full_after} blocks");
+
+                set_temp_file_hooks(TempFileHooks {
+                    spill_bytes: 64 * 1024,
+                    run_blocks: 1, // the most points to fail at
+                    disk_full_after: Some(full_after),
+                    ..Default::default()
+                });
+                // The small change before the big statement must survive or go together with it.
+                let in_txn = sql == big;
+                if in_txn {
+                    db.conn().execute_batch("BEGIN; UPDATE t SET n = -1 WHERE id = 1").unwrap();
+                }
+                let small = every_row(db.conn());
+                let result = db.conn().execute_batch(sql);
+                let after = every_row(db.conn());
+                if let Err(e) = &result {
+                    failed += 1;
+                    assert_eq!(e.sqlite_error_code(), Some(rusqlite::ErrorCode::DiskFull), "{what}: {e}");
+                    let want = if db.conn().is_autocommit() { &before } else { &small };
+                    assert!(after == *want, "{what}: a failed statement left something behind");
+                }
+                // The disk is still full, so the commit may fail as well. All or nothing, either way.
+                let mut end = &after;
+                if !db.conn().is_autocommit() && db.conn().execute_batch("COMMIT").is_err() {
+                    if !db.conn().is_autocommit() {
+                        db.conn().execute_batch("ROLLBACK").unwrap();
+                    }
+                    end = &before;
+                }
+                set_temp_file_hooks(TempFileHooks { spill_bytes: 64 * 1024, ..Default::default() });
+                assert!(every_row(db.conn()) == *end, "{what}: the transaction ended halfway");
+                // The first write after a big rollback can get SQLITE_BUSY, with or without a spill.
+                let write = || db.conn().execute_batch("UPDATE t SET n = n + 1");
+                write().or_else(|_| write()).unwrap_or_else(|e| panic!("{what}: next write: {e}"));
+                let last = every_row(db.conn());
+                drop(db);
+                let cold = open_with_tiny_temp_files(&store, None);
+                let check: String = cold.conn().query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+                assert_eq!(check, "ok", "{what}");
+                assert!(every_row(cold.conn()) == last, "{what}: cold open differs");
+                if result.is_ok() && failed > 0 {
+                    break; // the disk is now big enough
+                }
+                full_after += stride;
+                assert!(full_after < 2000, "{what}: never fails");
+            }
+            assert!(failed > 3, "{sql} failed only {failed} times");
+        }
+        set_temp_file_hooks(TempFileHooks::default());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spill_files_of_an_encrypted_database_hold_no_plaintext() {
+        // Every spill file this process has open, by content. An unlinked file may have lost its
+        // name here, but not its directory.
+        let spill_files = || -> Vec<Vec<u8>> {
+            std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .flatten()
+                .filter(|fd| {
+                    std::fs::read_link(fd.path())
+                        .is_ok_and(|to| to.to_string_lossy().contains("/litebucket-cache-"))
+                })
+                .filter_map(|fd| std::fs::read(fd.path()).ok())
+                .filter(|bytes| !bytes.is_empty())
+                .collect()
+        };
+        let secret = "PLAINTEXT-MARKER-6f1d";
+        let leaks = |files: &[Vec<u8>]| {
+            files
+                .iter()
+                .filter(|f| f.windows(secret.len()).any(|w| w == secret.as_bytes()))
+                .count()
+        };
+        let store = Arc::new(MemStore::default());
+        let db = open_with_tiny_temp_files(&store, Some(EncryptionKey::from_bytes([9; 32])));
+        db.conn().execute_batch(SPILL_TEST_SCHEMA).unwrap();
+        db.conn()
+            .execute("UPDATE t SET v = ?1 || v", [secret])
+            .unwrap();
+        let spills = temp_file_spills();
+        db.conn()
+            .execute_batch(
+                "CREATE TEMP TABLE copy AS SELECT * FROM t;
+                 BEGIN;
+                 UPDATE t SET n = n + 1;
+                 SAVEPOINT s;
+                 UPDATE t SET n = n + 1;",
+            )
+            .unwrap();
+        // The temp table, the rollback journal and the statement journal, all open right now.
+        assert!(temp_file_spills() - spills >= 3, "{} spills", temp_file_spills() - spills);
+        let files = spill_files();
+        assert!(files.len() >= 3, "{} spill files open", files.len());
+        assert_eq!(leaks(&files), 0);
+        db.conn().execute_batch("ROLLBACK").unwrap();
+
+        // The search does find plaintext: the dirty pages of an unencrypted database.
+        let open = open_with_tiny_temp_files(&Arc::new(MemStore::default()), None);
+        open.conn().execute_batch(SPILL_TEST_SCHEMA).unwrap();
+        open.conn().execute_batch("BEGIN").unwrap();
+        open.conn().execute("UPDATE t SET v = ?1 || v", [secret]).unwrap();
+        assert!(leaks(&spill_files()) >= 1);
+        set_temp_file_hooks(TempFileHooks::default());
     }
 
     #[test]

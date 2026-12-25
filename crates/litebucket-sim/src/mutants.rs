@@ -321,6 +321,22 @@ pub fn run_mutation_suite(seed_start: u64, seed_count: usize) -> Vec<MutantResul
         },
     ));
 
+    // 20. A spilled rollback journal or VACUUM copy loses the blocks it wrote to disk -> a rollback
+    //     or VACUUM publishes empty pages!
+    results.push(eval_mutant(
+        "drop_spilled_journal_blocks",
+        "chunked_large",
+        seed_start,
+        seed_count,
+        |seed| {
+            let m = VfsMutantHooks {
+                drop_spilled_journal_blocks: true,
+                ..Default::default()
+            };
+            run_chunked_large_world(seed, 30, base_faults, m, false)
+        },
+    ));
+
     results
 }
 
