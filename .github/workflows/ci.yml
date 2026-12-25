@@ -46,6 +46,7 @@ jobs:
           --test edge_case_torture
           --test failed_reload
           --test fork
+          --test killed_mid_commit
           --test late_flush
           --test live_upload_consistency
           --test lost_commits
