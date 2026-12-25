@@ -403,9 +403,12 @@ pub fn list_ltx_history_with_store(
     let fetched = fetch_ltx_headers_batch_pub(&store, &raw_keys)?;
     let named = raw_keys.iter().map(String::as_str);
     let states = frame_states(&named.zip(fetched.iter().map(|(hdr, _)| *hdr)).collect::<Vec<_>>());
+    let (live, mut damaged) = (by_txid.keys().next().copied().unwrap_or(u64::MAX), false);
     // Deduplicate by txid (prefer incremental LTX metadata if both snapshot & watermark LTX share a txid)
     for (((txid, is_snap, key), (hdr, _)), state) in keys.into_iter().zip(fetched).zip(states) {
-        if state != FrameState::Real {
+        // Nothing after a damaged one can be restored, until a whole version comes.
+        damaged = (damaged || state == FrameState::Damaged) && !hdr.is_chunk_commit() && txid < live;
+        if state != FrameState::Real || damaged {
             continue; // no point in time of its own
         }
         let info = LtxFrameInfo {

@@ -2099,10 +2099,24 @@ impl DbInner {
                     warn!(prefix = %self.prefix, %gone, "history moved while loading; starting over");
                     tried = Some(self.last_manifest_etag.clone());
                 }
-                res => return res,
+                res => return res.map_err(|e| self.no_such_point(e)),
             }
         }
-        self.load_index(had_prior_state)
+        self.load_index(had_prior_state).map_err(|e| self.no_such_point(e))
+    }
+
+    /// What a point in time builds on is gone. A compaction replaces the only snapshot, so that usually
+    /// happens to every point before it.
+    fn no_such_point(&self, e: VfsError) -> VfsError {
+        match (self.pin_txid, e, &self.last_manifest_etag) {
+            (Some(pin), VfsError::S3(S3Error::NotFound(why)), Some((_, oldest))) if pin < *oldest => {
+                VfsError::S3(S3Error::Config(format!(
+                    "txid {pin} can't be restored: the snapshot it builds on is gone ({why}). The oldest point \
+                     that can be restored is txid {oldest}"
+                )))
+            }
+            (_, e, _) => e,
+        }
     }
 
     /// Pages in L1 belong to the version before until the new index is complete.
@@ -2601,9 +2615,8 @@ impl DbInner {
         }
         if let Some(pin) = self.pin_txid
             && pin > 0 && self.current_txid == 0 {
-                return Err(VfsError::S3(S3Error::Config(format!(
-                    "requested PITR txid {pin} is unavailable or has already been garbage-collected"
-                ))));
+                let gone = S3Error::NotFound(format!("no commit up to txid {pin}"));
+                return Err(self.no_such_point(gone.into()));
             }
         // Never an older version without a word. Merging takes points away, also while we are loading.
         // `u64::MAX` asks for the newest one.
@@ -8310,9 +8323,10 @@ fn pull_file(
             Err(e) => format!("The damaged copy could not be kept: {e}"),
         };
         return Err(VfsError::S3(S3Error::Config(format!(
-            "the newest state of the backup '{prefix}' is damaged, so {path} was not restored. Get the \
+            "the newest state of the backup '{prefix}' is damaged, so {path} was not restored. Try the \
              one before it: litebucket pull --prefix {prefix} --txid {before} -o {path} (if that one is \
-             damaged too, take a smaller number). Then look at its newest rows: versions up to v0.8.0 \
+             damaged too, take a smaller number; if it can't be restored any more, this backup has no \
+             sound state left, and `sqlite3 <damaged copy> .recover` may still save rows). Then look at its newest rows: versions up to v0.8.0 \
              could also mix rows of different moments, and no check finds that. {kept}. Found: {}",
             found.lines().take(2).collect::<Vec<_>>().join(" ")
         ))));

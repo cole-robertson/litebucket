@@ -1159,6 +1159,18 @@ fn pitr_fails_closed_for_gced_txid() {
         res.is_err(),
         "opening GC'd pin_txid must fail closed instead of returning an empty 0-page DB"
     );
+    // The error names the oldest point that is left, and that one really opens.
+    let error = res.map(drop).unwrap_err().to_string();
+    let oldest = error.split("The oldest point that can be restored is txid ").nth(1).unwrap_or_else(|| panic!("{error}"));
+    let mut oldest_opts = S3VfsOptions::new(prefix);
+    oldest_opts.pin_txid = Some(oldest.parse().unwrap());
+    let then = S3SqliteDb::open_with_store(Arc::clone(&store) as Arc<dyn BlockingObjectStore>, oldest_opts).unwrap();
+    let rows: i64 = then.conn().query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap();
+    // One commit made the table, each of the others added a row.
+    assert_eq!(rows + 1, oldest.parse::<i64>().unwrap());
+    let sound: String = then.conn().query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+    assert_eq!(sound, "ok");
+    drop(then);
 
     // restore_in_place_with_store must also fail closed without wiping live data!
     let restore_res = restore_in_place_with_store(
