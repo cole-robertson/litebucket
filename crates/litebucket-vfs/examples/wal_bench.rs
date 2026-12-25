@@ -1,4 +1,4 @@
-//! Before-vs-After benchmark for Gear 1 `WalReplicator` improvements:
+//! Before-vs-After benchmark for `WalReplicator` improvements:
 //! 1. Rolling deploy / replicator restart (`persist_position = false` vs `true`) on a ~16 MB DB
 //! 2. Post-DR restore first writes (unseeded vs `prepare_restored_db_for_incremental_sync`)
 //! 3. Continuous 4-thread writers across controlled checkpoints (unlocked vs `BEGIN IMMEDIATE` + `PASSIVE`)
@@ -375,7 +375,7 @@ fn bench_concurrent_checkpoints(use_write_lock: bool) -> (u64, u64, u64, usize) 
 
 fn main() {
     let rows = 4000; // ~8 MB SQLite DB
-    println!("=== LiteBucket Gear 1 WAL Replicator Before-vs-After Benchmark (~8 MB DB, 5ms PUT latency) ===\n");
+    println!("=== LiteBucket WAL Replicator Before-vs-After Benchmark (~8 MB DB, 5ms PUT latency) ===\n");
 
     let (old_t, old_puts, old_bytes, old_full) = bench_restart(false, rows);
     let (new_t, new_puts, new_bytes, new_full) = bench_restart(true, rows);

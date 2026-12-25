@@ -2,7 +2,7 @@
 # frozen_string_literal: true
 
 # Live RustFS integration test for `LiteBucket.replicate` / `LiteBucket.start_replicator`
-# inside `liblitebucket.so` (Gear 1 Litestream-parity mode inside the Ruby gem — no CLI needed!):
+# inside `liblitebucket.so` (Litestream-parity WAL replication inside the Ruby gem — no CLI needed!):
 #   1. Combined explicit `dbs` (production.sqlite3) + dynamic `tenants_dir` in one pool
 #   2. Dynamic tenant discovery (`beta.sqlite3` created live -> replicated with ZERO restart)
 #   3. Real 2-process Kamal deploy overlap via `lock_file` (`flock`):
@@ -11,7 +11,7 @@
 #      - SIGTERM to Container A -> Ruby Signal.trap fires immediately (zero GVL blocking),
 #        runs final RPO=0 WAL drain, releases flock, exits 0
 #      - Container B acquires lock seamlessly and ships post-handoff commits with ZERO 412s
-#   4. Instant Gear 1 -> Gear 2 VFS interoperability: opens replicated `v2/primary`, `acme`,
+#   4. Instant WAL replication -> Cloud VFS interoperability: opens replicated `v2/primary`, `acme`,
 #      and `beta` directly via `LiteBucket.database_uri` and verifies 100% of rows!
 
 require "fileutils"
@@ -185,7 +185,7 @@ Dir.mktmpdir("lb-gem-rep-") do |dir|
   raise "Container B hit 412 split-brain after handoff: #{final_b.inspect}" unless final_b["fenced_prefixes"].empty?
   puts "[3/4] PASS 2-process Kamal flock handoff + SIGTERM drain (0 fenced prefixes, B syncs=#{final_b['total_syncs']})"
 
-  # 4. Gear 1 -> Gear 2 instant interoperability: read all 3 DBs directly from S3 via LiteBucket VFS!
+  # 4. WAL replication -> Cloud VFS instant interoperability: read all 3 DBs directly from S3 via LiteBucket VFS!
   flags = SQLite3::Constants::Open::READONLY | SQLite3::Constants::Open::URI
   {
     PRIMARY_PREFIX => %w[primary-boot primary-pre-sigterm-drain primary-post-handoff-b],
@@ -196,9 +196,9 @@ Dir.mktmpdir("lb-gem-rep-") do |dir|
     db = SQLite3::Database.new(uri, flags: flags)
     rows = db.execute("SELECT val FROM records ORDER BY id ASC").flatten
     db.close
-    raise "Gear 2 VFS mismatch for #{pfx}: expected #{expected.inspect}, got #{rows.inspect}" unless rows == expected
+    raise "Cloud VFS mismatch for #{pfx}: expected #{expected.inspect}, got #{rows.inspect}" unless rows == expected
   end
-  puts "[4/4] PASS Gear 1 -> Gear 2 VFS interop: primary + acme + beta 100% verified directly from S3!"
+  puts "[4/4] PASS WAL replication -> Cloud VFS interop: primary + acme + beta 100% verified directly from S3!"
   puts "ALL 4 RUBY GEM GEAR-1 REPLICATOR PROOFS PASSED!"
 ensure
   [pid_a, pid_b].compact.each do |pid|

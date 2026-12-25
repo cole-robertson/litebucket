@@ -146,7 +146,7 @@ jobs:
         run: |
           ruby -Ilib test/test_multireplica_s3.rb
           ruby -Ilib test/test_replicate_s3.rb
-      - name: Run live RustFS Gear 1 Litestream-parity proof (--exec, SIGTERM drain, checkpoint, compact, multi-tenant)
+      - name: Run live RustFS WAL-replication Litestream-parity proof (--exec, SIGTERM drain, checkpoint, compact, multi-tenant)
         env:
           AWS_ENDPOINT_URL: http://127.0.0.1:8989
           AWS_REGION: us-east-1

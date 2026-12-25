@@ -966,7 +966,7 @@ def last_error() -> str | None:
 
 
 class ReplicatorHandle:
-    """In-process Gear 1 WAL replicator handle (supports `with start_replicator(...) as rep:`)."""
+    """In-process WAL replicator handle (supports `with start_replicator(...) as rep:`)."""
 
     def __init__(self, handle_id: int) -> None:
         self.handle_id = handle_id
@@ -1005,7 +1005,7 @@ class ReplicatorHandle:
 
 
 def start_replicator(config: Mapping[str, Any]) -> ReplicatorHandle:
-    """Start an in-process Gear 1 WAL replicator pool (zero sidecar process)."""
+    """Start an in-process WAL replicator pool (zero sidecar process)."""
     cfg_json = json.dumps(dict(config)).encode("utf-8")
     err_buf = ctypes.create_string_buffer(4096)
     hid = int(_lib().litebucket_replicate_start(cfg_json, ctypes.byref(err_buf), 4096))
