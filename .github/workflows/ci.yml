@@ -63,6 +63,7 @@ jobs:
           --test killed_shred
           --test late_flush
           --test lease_keeps_commits
+          --test lease_handover
           --test live_upload_consistency
           --test local_branch_force
           --test local_merge_state
