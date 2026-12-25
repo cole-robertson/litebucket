@@ -33,7 +33,9 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::{EncryptionKey, sanitize_tenant_id};
-use crate::local_snapshot::{LocalSnapshot, read_change_counter, read_db_header};
+use crate::local_snapshot::{
+    LocalSnapshot, committed_wal_frames, read_change_counter, read_db_header,
+};
 use crate::ltx::{
     BOOT_PACK_MAX_PAGES, LTX_FLAG_INCREMENTAL, LTX_FLAG_SNAPSHOT, LTX_HEADER_SIZE, LtxHeader,
     encode_chunk_commit_ltx, encode_ltx_entries_with_key, page_checksum,
@@ -279,6 +281,7 @@ fn parse_wal_tail(
     hdr: &WalHeader,
     tail: &[u8],
     init_cksum: (u32, u32),
+    max_frames: usize,
 ) -> (Vec<WalFrame>, (u32, u32)) {
     let frame_size = WAL_FRAME_HEADER_SIZE + hdr.page_size;
     let mut frames = Vec::new();
@@ -287,7 +290,7 @@ fn parse_wal_tail(
     let mut last_commit_len = 0usize;
     let mut offset = 0usize;
 
-    while offset + frame_size <= tail.len() {
+    while frames.len() < max_frames && offset + frame_size <= tail.len() {
         let fh = &tail[offset..offset + WAL_FRAME_HEADER_SIZE];
         let page = &tail[offset + WAL_FRAME_HEADER_SIZE..offset + frame_size];
         let pgno = u32::from_be_bytes([fh[0], fh[1], fh[2], fh[3]]);
@@ -323,8 +326,14 @@ fn parse_wal_tail(
 
 /// Parse all valid, checksum-verified, committed frames from a full SQLite `-wal` byte slice.
 pub(crate) fn parse_committed_wal(raw: &[u8]) -> Option<CommittedWal> {
+    parse_committed_wal_up_to(raw, usize::MAX)
+}
+
+/// The same, but only the first `counted` frames, see [`committed_wal_frames`].
+pub(crate) fn parse_committed_wal_up_to(raw: &[u8], counted: usize) -> Option<CommittedWal> {
     let hdr = parse_wal_header(raw)?;
-    let (frames, end_cksum) = parse_wal_tail(&hdr, &raw[WAL_HEADER_SIZE..], (hdr.cksum1, hdr.cksum2));
+    let (frames, end_cksum) =
+        parse_wal_tail(&hdr, &raw[WAL_HEADER_SIZE..], (hdr.cksum1, hdr.cksum2), counted);
     Some((hdr, frames, end_cksum))
 }
 
@@ -341,13 +350,16 @@ fn read_wal_header_and_len(wal_path: &Path) -> Option<(WalHeader, u64)> {
     Some((hdr, len))
 }
 
-/// Seek directly to `start_frame` in the `-wal` file and read/verify only newly appended frames.
+/// Seek directly to `start_frame` in the `-wal` file and read/verify only newly appended frames,
+/// of the first `counted` ones. `None` if this WAL has started over, or if `start_frame` is past them.
 fn read_wal_tail_frames(
     wal_path: &Path,
     hdr: &WalHeader,
     start_frame: usize,
     init_cksum: (u32, u32),
+    counted: usize,
 ) -> Option<(Vec<WalFrame>, (u32, u32))> {
+    let new_frames = counted.checked_sub(start_frame)?;
     let mut f = File::open(wal_path).ok()?;
     let len = f.metadata().ok()?.len();
     let frame_size = (WAL_FRAME_HEADER_SIZE + hdr.page_size) as u64;
@@ -365,7 +377,7 @@ fn read_wal_tail_frames(
     f.seek(SeekFrom::Start(start_offset)).ok()?;
     let mut tail = Vec::with_capacity((len - start_offset) as usize);
     f.read_to_end(&mut tail).ok()?;
-    Some(parse_wal_tail(hdr, &tail, init_cksum))
+    Some(parse_wal_tail(hdr, &tail, init_cksum, new_frames))
 }
 
 pub(crate) fn normalize_page1_for_vfs(pgno: u32, page: &mut [u8]) {
@@ -1112,12 +1124,15 @@ impl WalReplicator {
                 // above, so any newly created WAL sits strictly on top of that exact main DB
                 // regardless of the writer connection's local `checkpoint_seq`.
             } else if let Some(ref wh) = pos.wal_header {
-                if !verify_wal_synced_boundary(
-                    wal_path,
-                    wh,
-                    pos.synced_wal_frames,
-                    pos.running_wal_cksum,
-                ) {
+                // Older releases may have uploaded, and noted, more than what counts.
+                if !committed_wal_frames(&self.db_path).is_ok_and(|n| n >= pos.synced_wal_frames)
+                    || !verify_wal_synced_boundary(
+                        wal_path,
+                        wh,
+                        pos.synced_wal_frames,
+                        pos.running_wal_cksum,
+                    )
+                {
                     return false;
                 }
             } else if read_wal_header_and_len(wal_path).is_some() {
@@ -1239,6 +1254,7 @@ impl WalReplicator {
                     &last_hdr,
                     self.synced_wal_frames,
                     self.running_wal_cksum,
+                    committed_wal_frames(&self.db_path)?,
                 )
                 && !tail_frames.is_empty()
             {
@@ -1718,9 +1734,13 @@ impl WalReplicator {
                 }
 
                 // Seek directly to `synced_wal_frames` and verify ONLY newly appended tail frames!
-                if let Some((new_frames, new_cksum)) =
-                    read_wal_tail_frames(&wal_path, &hdr, self.synced_wal_frames, self.running_wal_cksum)
-                {
+                if let Some((new_frames, new_cksum)) = read_wal_tail_frames(
+                    &wal_path,
+                    &hdr,
+                    self.synced_wal_frames,
+                    self.running_wal_cksum,
+                    committed_wal_frames(&self.db_path)?,
+                ) {
                     if new_frames.is_empty() {
                         let (checkpointed, tail_pages, tail_bytes) = self.maybe_controlled_checkpoint()?;
                         if checkpointed && !self.cleanly_truncated {
@@ -1773,8 +1793,13 @@ impl WalReplicator {
             if self.cleanly_truncated
                 && ckpt_seq_ok
                 && file_stamp(&self.db_path) == self.last_main_mtime_and_len
-                && let Some((new_frames, new_cksum)) =
-                    read_wal_tail_frames(&wal_path, &hdr, 0, (hdr.cksum1, hdr.cksum2))
+                && let Some((new_frames, new_cksum)) = read_wal_tail_frames(
+                    &wal_path,
+                    &hdr,
+                    0,
+                    (hdr.cksum1, hdr.cksum2),
+                    committed_wal_frames(&self.db_path)?,
+                )
             {
                 self.cleanly_truncated = false;
                 self.restarted_wal = None;
