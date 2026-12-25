@@ -4232,9 +4232,17 @@ fn gc_and_rollup_ltx_history_with_config(
                 continue;
             }
 
-            let slice_end = if run_len >= l1_window {
+            let busy = run_len >= l1_window;
+            let slice_end = if busy && l1_bucket_ms <= 0 {
                 (i + l1_window).min(end)
-            } else if l1_bucket_ms > 0 && !l1_age_reached {
+            } else if l1_bucket_ms > 0 && (busy || !l1_age_reached) {
+                // Look at the headers first. A merge downloads all of its sources, for nothing if the
+                // very next commit is in another bucket.
+                if busy && !header_cache.contains_key(&eligible[i + 1].2) {
+                    let ahead: Vec<String> =
+                        eligible[i..end.min(i + 17)].iter().map(|(_, _, k)| k.clone()).collect();
+                    let _ = fetch_headers_for_keys(s3, &ahead, &mut header_cache);
+                }
                 // Wall-clock 5-min bucket check: 1 Range GET on oldest L0; stop immediately if recent!
                 let Some(first_ts) = cached_ts(&eligible[i].2, &mut header_cache) else {
                     next_eligible.extend_from_slice(&eligible[i..end]);
@@ -4243,7 +4251,7 @@ fn gc_and_rollup_ltx_history_with_config(
                 };
                 let first_bucket = first_ts.div_euclid(l1_bucket_ms);
                 let bucket_end_ms = (first_bucket + 1).saturating_mul(l1_bucket_ms);
-                if bucket_end_ms > l1_age_cutoff_ms {
+                if !busy && bucket_end_ms > l1_age_cutoff_ms {
                     l1_age_reached = true;
                     next_eligible.extend_from_slice(&eligible[i..end]);
                     i = end;
