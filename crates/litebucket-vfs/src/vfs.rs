@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::hash::{Hash, Hasher};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -1547,6 +1548,34 @@ fn shift_schema_version(start: &mut [u8], shift: u32) {
     if let Some(version) = schema_version_of(start) {
         start[40..44].copy_from_slice(&version.wrapping_add(shift).to_be_bytes());
     }
+}
+
+/// A fingerprint of page 1, if the whole list of tables is there. With the same one, no table has moved, and
+/// nothing else has changed that SQLite keeps with the list. Only what every commit changes is left out: the
+/// counters and the number of pages and free pages (24 to 39), and which commit and SQLite it was (92 to 99).
+fn tables_on_page_1(page: &[u8]) -> Option<u64> {
+    let number = |at: usize| Some(usize::from(u16::from_be_bytes([*page.get(at)?, *page.get(at + 1)?])));
+    if *page.get(100)? != 13 {
+        return None; // not a leaf: the list goes on in other pages
+    }
+    let fits = page.len().checked_sub(usize::from(page[20]) + 35)?;
+    for entry in 0..number(103)? {
+        let mut size = 0; // a varint
+        for byte in page.get(number(108 + 2 * entry)?..)?.iter().take(9) {
+            size = size << 7 | usize::from(byte & 127);
+            if byte & 128 == 0 {
+                break;
+            }
+        }
+        if size > fits {
+            return None; // its end is in another page
+        }
+    }
+    let mut hasher = std::hash::DefaultHasher::new();
+    page[..24].hash(&mut hasher);
+    page[40..92].hash(&mut hasher);
+    page[100..].hash(&mut hasher);
+    Some(hasher.finish())
 }
 
 /// What a reload replaces, to put back when it fails.
@@ -13833,6 +13862,8 @@ struct S3MainFile {
     /// By how much the schema version is shifted in the page 1 that SQLite has, and what it is with that.
     schema_shift: u32,
     schema_given: u32,
+    /// The list of tables in it, see [`tables_on_page_1`]. `None`: SQLite has no page 1 yet.
+    tables: Option<Option<u64>>,
     sqlite_text: SqliteText,
     /// SQLite synced again after a failed commit: to roll back, or because COMMIT was run again.
     /// Only a commit goes on to `SQLITE_FCNTL_COMMIT_PHASETWO`, which refuses it.
@@ -14225,7 +14256,27 @@ unsafe extern "C" fn main_read(
             f.last_seen_reset_gen = f.shared_reset_gen;
         }
         if i_ofst == 0 {
-            f.schema_shift = g.schema_shift;
+            if avail > 100 {
+                // If the whole list of tables is here, we can see whether it is another one, and SQLite has to
+                // see that too. If not, only `shift_schema` tells. The same list keeps its version: in a small
+                // database every commit of others brings all pages, and if each of them shifted, SQLite could
+                // give up with "database schema has changed".
+                let tables = Some(tables_on_page_1(&out[..avail]));
+                if f.tables.is_some() && f.tables != tables {
+                    g.shift_schema();
+                }
+                if f.tables != tables || tables == Some(None) {
+                    // By chance, the next version could be the one that SQLite has.
+                    let next = |shift: u32| schema_version_of(&out[..avail]).unwrap_or(0).wrapping_add(shift);
+                    while f.tables.is_some() && f.schema_shift != g.schema_shift && counted_on(f.schema_given, next(g.schema_shift)) {
+                        g.shift_schema();
+                    }
+                    f.schema_shift = g.schema_shift;
+                }
+                f.tables = tables;
+            } else {
+                f.schema_shift = g.schema_shift;
+            }
             shift_schema_version(&mut out[..avail], f.schema_shift);
             f.schema_given = schema_version_of(&out[..avail]).unwrap_or(0);
         }
@@ -14446,6 +14497,7 @@ unsafe extern "C" fn main_file_size(
         let bytes = (g.effective_pages_for(is_writer) as i64).saturating_mul(g.page_size as i64);
         if bytes == 0 {
             f.schema_shift = 0; // SQLite makes page 1 itself, without reading it
+            f.tables = None;
         }
         unsafe {
             *p_size = bytes;
@@ -16113,6 +16165,7 @@ unsafe extern "C" fn vfs_open(
                 f.recorded_data_read = false;
                 f.schema_shift = 0;
                 f.schema_given = 0;
+                f.tables = None;
                 f.sqlite_text = sqlite_text_for(vfs);
                 f.synced_after_failure = false;
                 return ffi::SQLITE_OK;
@@ -16154,6 +16207,7 @@ unsafe extern "C" fn vfs_open(
                     f.recorded_data_read = false;
                     f.schema_shift = 0;
                     f.schema_given = 0;
+                    f.tables = None;
                     f.sqlite_text = sqlite_text_for(vfs);
                     f.synced_after_failure = false;
                     return ffi::SQLITE_OK;
@@ -19066,6 +19120,30 @@ mod tests {
             shift = shift.wrapping_add(SCHEMA_SHIFT);
             assert!(shift.min(shift.wrapping_neg()) > 1_000, "{n} shifts: {shift}");
         }
+    }
+
+    #[test]
+    fn the_list_of_tables_on_page_1() {
+        let file = std::env::temp_dir().join(format!("page-1-{}.sqlite3", uuid::Uuid::new_v4()));
+        let conn = rusqlite::Connection::open(&file).unwrap();
+        let after = |sql: &str| {
+            conn.execute_batch(sql).unwrap();
+            tables_on_page_1(&std::fs::read(&file).unwrap()[..4096])
+        };
+        let one = after("CREATE TABLE a(v)");
+        assert!(one.is_some());
+        assert_eq!(after("INSERT INTO a VALUES (randomblob(9000))"), one);
+        let two = after("CREATE TABLE b(v)");
+        assert!(two.is_some() && two != one);
+        assert_eq!(after("DELETE FROM a"), two);
+        // The end of this one is in another page, where it can change without a trace on page 1.
+        assert_eq!(after(&format!("CREATE TABLE c(v /* {} */)", "x".repeat(4_200))), None);
+        assert!(after("DROP TABLE c").is_some());
+        // And now the list goes on in other pages.
+        let many: String = (0..99).map(|i| format!("CREATE TABLE t{i}(id INTEGER PRIMARY KEY, name TEXT);")).collect();
+        assert_eq!(after(&many), None);
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!((tables_on_page_1(&[]), tables_on_page_1(&[13; 104])), (None, None));
     }
 
     #[test]
