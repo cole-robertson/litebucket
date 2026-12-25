@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use litebucket_cas::S3Error;
 use rusqlite::Connection;
+use rusqlite::config::DbConfig;
+use rusqlite::ffi;
 use rusqlite::hooks::{Action, AuthAction, AuthContext, Authorization};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -2000,6 +2002,7 @@ pub(crate) enum MergeRowOp {
 }
 
 /// Pure, inspectable logical 3-way merge plan computed from `(base, target, branch)` connections.
+#[derive(Default)]
 pub struct LogicalMergePlan {
     pub tables_to_create: Vec<(String, String)>,
     pub indexes_to_create: Vec<String>,
@@ -2896,9 +2899,61 @@ pub fn verify_foreign_keys_in_tx(conn: &Connection) -> Result<(), VfsError> {
     Ok(())
 }
 
+/// Turns triggers and `ON DELETE CASCADE` & co. off on `conn`. Call it before `BEGIN`, on a connection
+/// that is only used to write a plan.
+///
+/// They ran when the branch was written, and the plan has the rows they wrote. Here they would write
+/// them a second time, and a cascade would delete rows that only the target has.
+/// `verify_foreign_keys_in_tx_scoped` checks the foreign keys before the commit, and `ask_triggers` lets
+/// triggers refuse a row.
+pub(crate) fn only_write_the_plan(conn: &Connection) -> Result<(), VfsError> {
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY, false)?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false)?;
+    Ok(())
+}
+
+/// SQLite leaves out what a trigger inserts or updates. Otherwise that could collide with a row of the
+/// plan, and the triggers after it would not be asked.
+unsafe extern "C" fn triggers_only_look(
+    _: *mut std::ffi::c_void,
+    action: std::ffi::c_int,
+    _: *const std::ffi::c_char,
+    _: *const std::ffi::c_char,
+    _: *const std::ffi::c_char,
+    trigger: *const std::ffi::c_char,
+) -> std::ffi::c_int {
+    match action {
+        ffi::SQLITE_INSERT | ffi::SQLITE_UPDATE if !trigger.is_null() => ffi::SQLITE_IGNORE,
+        _ => ffi::SQLITE_OK,
+    }
+}
+
+/// A trigger that stops a write, `RAISE(ABORT)` for example, looks at the target as it is now: a period
+/// may have been closed since the branch was made. So write the row with triggers on, and take it back.
+/// Any error is a no, also one from a trigger that cannot run here.
+fn ask_triggers(conn: &Connection, table: &str, write: impl Fn() -> Result<(), VfsError>) -> Result<(), VfsError> {
+    conn.execute_batch("SAVEPOINT litebucket_ask")?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, true)?;
+    // SAFETY: the handle is open, and the callback has no state.
+    unsafe { ffi::sqlite3_set_authorizer(conn.handle(), Some(triggers_only_look), std::ptr::null_mut()) };
+    let answer = write();
+    // SAFETY: as above.
+    unsafe { ffi::sqlite3_set_authorizer(conn.handle(), None, std::ptr::null_mut()) };
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false)?;
+    answer.map_err(|e| match e {
+        VfsError::Sqlite(rusqlite::Error::SqliteFailure(code, Some(why)))
+            if code.extended_code == ffi::SQLITE_CONSTRAINT_TRIGGER =>
+        {
+            VfsError::S3(S3Error::PreconditionFailed(format!("merge rejected by a trigger on {table}: {why}")))
+        }
+        e => e,
+    })?;
+    conn.execute_batch("ROLLBACK TO litebucket_ask; RELEASE litebucket_ask")?;
+    Ok(())
+}
+
 /// Execute the body of a [`LogicalMergePlan`] inside an ALREADY OPEN `BEGIN IMMEDIATE` transaction
-/// (which must have had `PRAGMA foreign_keys = ON` set *outside* the transaction and
-/// `PRAGMA defer_foreign_keys = ON` set inside), followed by `PRAGMA foreign_key_check` and
+/// (with triggers and foreign key actions switched off before it began), followed by `PRAGMA foreign_key_check` and
 /// post-merge `validate_sql` invariant checks.
 pub fn apply_merge_plan_body_and_validate(
     conn: &Connection,
@@ -2911,6 +2966,14 @@ pub fn apply_merge_plan_body_and_validate(
     for idx_ddl in &plan.indexes_to_create {
         conn.execute(idx_ddl, [])?;
     }
+    // Overlays leave triggers on, and refuse if one writes anything.
+    let has_triggers: BTreeSet<String> = if conn.db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER)? {
+        BTreeSet::new()
+    } else {
+        conn.prepare("SELECT DISTINCT lower(tbl_name) FROM sqlite_schema WHERE type = 'trigger'")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?
+    };
     for op in &plan.ops {
         let (table, sql, params) = match op {
             MergeRowOp::Insert {
@@ -3011,12 +3074,19 @@ pub fn apply_merge_plan_body_and_validate(
         // sqlite3_changes excludes writes done by triggers. A BEFORE trigger can
         // write elsewhere then RAISE(IGNORE), leaving total_changes unchanged
         // relative to the plan while silently skipping the reviewed operation.
-        let affected = conn.execute(&sql, rusqlite::params_from_iter(params))?;
-        if affected != 1 {
-            return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
-                "merge on {table} affected {affected} rows, expected exactly one"
-            ))));
+        let write = || {
+            let affected = conn.execute(&sql, rusqlite::params_from_iter(&params))?;
+            if affected != 1 {
+                return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+                    "merge on {table} affected {affected} rows, expected exactly one"
+                ))));
+            }
+            Ok(())
+        };
+        if has_triggers.contains(&table.to_ascii_lowercase()) {
+            ask_triggers(conn, table, write)?;
         }
+        write()?;
     }
     for tbl in &plan.tables_to_drop {
         let qtable = quote_sql_ident(tbl);
@@ -3070,19 +3140,17 @@ pub(crate) fn validate_invariants(
 }
 
 /// Execute a [`LogicalMergePlan`] atomically inside ONE `BEGIN IMMEDIATE ... COMMIT` transaction
-/// on `conn` with `PRAGMA foreign_keys = ON` (enabled *outside* the transaction so SQLite enforces
-/// it!), `PRAGMA defer_foreign_keys = ON`, `PRAGMA foreign_key_check`, and optional post-merge
+/// on `conn`, with `PRAGMA foreign_key_check` and optional post-merge
 /// `validate_sql` invariant checks. Rolls back cleanly on any SQL, FK, or invariant violation!
 pub fn apply_merge_plan_atomic(
     conn: &Connection,
     plan: &LogicalMergePlan,
     validate_sql: &[String],
 ) -> Result<(), VfsError> {
-    let prev_fk: i64 = conn
-        .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))
-        .unwrap_or(0);
-    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-    conn.execute_batch("BEGIN IMMEDIATE; PRAGMA defer_foreign_keys = ON;")?;
+    let fkeys = conn.db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY)?;
+    let triggers = conn.db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER)?;
+    only_write_the_plan(conn)?;
+    conn.execute_batch("BEGIN IMMEDIATE;")?;
     let apply_res = apply_merge_plan_body_and_validate(conn, plan, validate_sql);
     let final_res = match apply_res {
         Ok(()) => conn.execute_batch("COMMIT;").map_err(VfsError::from),
@@ -3091,10 +3159,8 @@ pub fn apply_merge_plan_atomic(
             Err(e)
         }
     };
-    let _ = conn.execute_batch(&format!(
-        "PRAGMA foreign_keys = {};",
-        if prev_fk != 0 { "ON" } else { "OFF" }
-    ));
+    let _ = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY, fkeys);
+    let _ = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, triggers);
     final_res
 }
 

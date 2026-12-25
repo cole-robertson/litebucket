@@ -29,14 +29,15 @@ use sha2::{Digest, Sha256};
 
 use crate::logical::{
     ChangesetApplyMode, ChangesetApprovalBinding, DirtyScopeHint, LogicalChangeset,
-    LogicalMergeOptions, MergeConflict, PageMerkleIndex, PageMerkleStats, SqliteSandboxMode,
-    SqliteTableAccessPolicy, TableDiffEntry, TableRowDiff, apply_merge_plan_body_and_validate,
+    LogicalMergeOptions, LogicalMergePlan, MergeConflict, MergeRowOp, PageMerkleIndex,
+    PageMerkleStats, SqliteSandboxMode, SqliteTableAccessPolicy, TableDiffEntry, TableRowDiff,
+    apply_merge_plan_body_and_validate,
     build_logical_changeset, check_virtual_table_changes, compute_dirty_scope_from_modified_pages,
     diff_connections_scoped, diff_open_sqlite_files, install_query_budget,
     install_sqlite_authorizer, install_sqlite_authorizer_with_policy, invert_logical_changeset,
-    merge_dirty_scopes, plan_changeset_against_target, plan_three_way_merge,
+    merge_dirty_scopes, only_write_the_plan, plan_changeset_against_target, plan_three_way_merge,
     plan_three_way_merge_inner, quote_sql_ident, read_sqlite_file_page, read_sqlite_header,
-    verify_foreign_keys_in_tx, widen_non_rowid_pk_scopes,
+    widen_non_rowid_pk_scopes,
 };
 use crate::local_snapshot::borrow_main_file;
 use crate::ops::format_ts_iso;
@@ -1775,13 +1776,12 @@ impl LocalBranchRepo {
             cb();
         }
 
-        // 3. P0-04: Enable PRAGMA foreign_keys = ON *outside* the transaction (SQLite ignores
-        //    PRAGMA foreign_keys changes inside BEGIN!), then acquire BEGIN IMMEDIATE.
+        // 3. No triggers or cascades, then acquire BEGIN IMMEDIATE.
         let prev_fk: i64 = target_conn
             .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))
             .unwrap_or(0);
-        target_conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-        target_conn.execute_batch("BEGIN IMMEDIATE; PRAGMA defer_foreign_keys = ON;")?;
+        only_write_the_plan(&target_conn)?;
+        target_conn.execute_batch("BEGIN IMMEDIATE;")?;
 
         // Check in-target idempotency table FIRST inside BEGIN IMMEDIATE!
         if let Some(idem_key) = idempotency_key {
@@ -2786,8 +2786,8 @@ impl LocalBranchRepo {
             });
         }
 
-        c_sim.execute_batch("PRAGMA foreign_keys = ON;")?;
-        c_sim.execute_batch("BEGIN IMMEDIATE; PRAGMA defer_foreign_keys = ON;")?;
+        only_write_the_plan(&c_sim)?;
+        c_sim.execute_batch("BEGIN IMMEDIATE;")?;
         let res = apply_merge_plan_body_and_validate(&c_sim, &plan, &opts.validate_sql);
         let _ = c_sim.execute_batch("ROLLBACK;");
 
@@ -3724,65 +3724,40 @@ impl LocalBranchRepo {
             }
         }
 
-        // 5. Apply restored rows into the isolated repair branch inside BEGIN IMMEDIATE with
-        //    PRAGMA foreign_keys = ON + PRAGMA foreign_key_check + validate_sql!
+        // 5. Write the rows into the isolated repair branch. A row that is still there is updated, never
+        //    replaced: that would delete it first, with everything that refers to it.
         let mut tables_touched_set: BTreeSet<String> = BTreeSet::new();
-        repair_conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-        repair_conn.execute_batch("BEGIN IMMEDIATE; PRAGMA defer_foreign_keys = ON;")?;
-        let apply_res: Result<(), VfsError> = (|| {
-            for (tbl, pk_vals) in &to_restore {
-                let Some(h_snap) = hist_snaps.get(tbl) else {
-                    continue;
-                };
-                let Some(row_vals) = h_snap.rows.get(pk_vals) else {
-                    continue;
-                };
-                tables_touched_set.insert(tbl.clone());
-                let qtable = quote_sql_ident(tbl);
-                let mut col_list = Vec::with_capacity(h_snap.columns.len() + 1);
-                let mut params_v: Vec<rusqlite::types::Value> =
-                    Vec::with_capacity(row_vals.len() + 1);
-                if h_snap.uses_rowid
-                    && let Some(rid) = pk_vals.first()
-                {
-                    col_list.push("_rowid_".to_string());
-                    params_v.push(rid.to_rusqlite());
+        let mut plan = LogicalMergePlan::default();
+        for (tbl, pk_vals) in &to_restore {
+            let (Some(h_snap), Some(l_snap)) = (hist_snaps.get(tbl), live_snaps.get(tbl)) else {
+                continue;
+            };
+            let Some(row_vals) = h_snap.rows.get(pk_vals) else {
+                continue;
+            };
+            tables_touched_set.insert(tbl.clone());
+            plan.ops.push(if l_snap.rows.contains_key(pk_vals) {
+                MergeRowOp::Update {
+                    table: tbl.clone(),
+                    columns: h_snap.columns.clone(),
+                    pk_columns: h_snap.pk_columns.clone(),
+                    uses_rowid: h_snap.uses_rowid,
+                    pk_values: pk_vals.clone(),
+                    values: row_vals.clone(),
                 }
-                for c in &h_snap.columns {
-                    col_list.push(quote_sql_ident(c));
+            } else {
+                MergeRowOp::Insert {
+                    table: tbl.clone(),
+                    columns: h_snap.columns.clone(),
+                    uses_rowid: h_snap.uses_rowid,
+                    rowid: pk_vals.first().cloned(),
+                    values: row_vals.clone(),
                 }
-                for v in row_vals {
-                    params_v.push(v.to_rusqlite());
-                }
-                let placeholders = vec!["?"; params_v.len()].join(", ");
-                let sql = format!(
-                    "INSERT OR REPLACE INTO {qtable} ({}) VALUES ({placeholders})",
-                    col_list.join(", ")
-                );
-                repair_conn.execute(&sql, rusqlite::params_from_iter(params_v))?;
-            }
-            verify_foreign_keys_in_tx(&repair_conn)?;
-            for (idx, v_sql) in req.validate_sql.iter().enumerate() {
-                let mut stmt = repair_conn.prepare(v_sql)?;
-                let mut rows = stmt.query([])?;
-                if let Some(row) = rows.next()? {
-                    let first: rusqlite::types::Value = row.get(0)?;
-                    let violated = match &first {
-                        rusqlite::types::Value::Null => false,
-                        rusqlite::types::Value::Integer(i) => *i != 0,
-                        rusqlite::types::Value::Real(f) => *f != 0.0,
-                        rusqlite::types::Value::Text(s) => !s.trim().is_empty(),
-                        rusqlite::types::Value::Blob(b) => !b.is_empty(),
-                    };
-                    if violated {
-                        return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
-                            "selective recovery rejected by SQL invariant #{idx}"
-                        ))));
-                    }
-                }
-            }
-            Ok(())
-        })();
+            });
+        }
+        only_write_the_plan(&repair_conn)?;
+        repair_conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let apply_res = apply_merge_plan_body_and_validate(&repair_conn, &plan, &req.validate_sql);
         if let Err(e) = apply_res {
             let _ = repair_conn.execute_batch("ROLLBACK;");
             drop(repair_conn);
@@ -3887,8 +3862,8 @@ impl LocalBranchRepo {
         let prev_fk: i64 = target_conn
             .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))
             .unwrap_or(0);
-        target_conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-        target_conn.execute_batch("BEGIN IMMEDIATE; PRAGMA defer_foreign_keys = ON;")?;
+        only_write_the_plan(&target_conn)?;
+        target_conn.execute_batch("BEGIN IMMEDIATE;")?;
         let plan = match plan_changeset_against_target(&target_conn, &inv, opts) {
             Ok(p) => p,
             Err(e) => {
