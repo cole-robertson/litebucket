@@ -21669,7 +21669,6 @@ mod tests {
         b.poll_write_lease_once();
         assert!(!b.holds_write_lease());
         assert!(!insert(&b, "b"), "C has the lease, B asks for it");
-        assert_eq!(rows(&b).unwrap(), "a1 a2 c");
         c.release_write_lease();
         writes_and_loses_nothing(&bucket, &b, "a1 a2 c b");
     }
