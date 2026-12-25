@@ -27,12 +27,12 @@ jobs:
       - name: Unit & write-forwarding tests
         run: cargo test -p litebucket-cas -p litebucket-vfs --lib -p litebucket-handoff -p litebucket
       - name: Integration, torture, roadmap, local-ops, shutdown drain & OS chaos tests
-        run: cargo test -p litebucket-vfs --test failed_reload --test shutdown_drain --test default_vfs_local_ops --test edge_case_torture --test roadmap_features --test multiprocess_os_chaos --test missing_branch_file --test merge_history --test clone_ttl
+        run: cargo test -p litebucket-vfs --test failed_reload --test shutdown_drain --test default_vfs_local_ops --test edge_case_torture --test roadmap_features --test multiprocess_os_chaos --test missing_branch_file --test merge_history --test replicator_late_put --test clone_ttl
       - name: Rustdoc (-D warnings)
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
   test-dst-mutants:
-    name: 9-World DST (450 seeds) & 20 Mutants
+    name: 9-World DST (450 seeds) & 21 Mutants
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -42,7 +42,7 @@ jobs:
         run: cargo build --release -p litebucket-sim
       - name: Run 9-world deterministic simulation (450 seeds)
         run: ./target/release/litebucket-sim run --world all
-      - name: Verify 20/20 fault-injection mutants killed
+      - name: Verify 21/21 fault-injection mutants killed
         run: ./target/release/litebucket-sim mutate --seeds 10
 
   test-node-sqlite:
