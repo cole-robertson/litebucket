@@ -5238,11 +5238,25 @@ mod tests {
             }));
         }
 
-        // Drive continuous replicator sync + checkpoints while 4 threads hammer writes.
-        for _ in 0..45 {
+        // Drive continuous replicator sync + checkpoints while 4 threads hammer writes, for as long
+        // as it takes to see what this test is about: a loaded machine can be 100 times slower.
+        let deadline = Instant::now() + std::time::Duration::from_secs(120);
+        let mut passes = 0;
+        while passes < 45
+            || rep.checkpoint_count() < 2
+            || committed_total.load(Ordering::Relaxed) < 40
+        {
             let _ = rep.sync_once().unwrap();
+            passes += 1;
+            assert!(
+                Instant::now() < deadline,
+                "after {passes} passes: {} checkpoints, {} commits",
+                rep.checkpoint_count(),
+                committed_total.load(Ordering::Relaxed)
+            );
             std::thread::sleep(std::time::Duration::from_millis(4));
         }
+        let checkpoints_under_load = rep.checkpoint_count();
 
         stop.store(true, Ordering::Relaxed);
         for h in handles {
@@ -5263,11 +5277,7 @@ mod tests {
             .unwrap();
         assert_eq!(actual, expected, "every committed row must survive S3 replication & checkpoints");
 
-        assert!(
-            rep.checkpoint_count() >= 2,
-            "expected multiple controlled checkpoints under write load, got {}",
-            rep.checkpoint_count()
-        );
+        assert!(checkpoints_under_load >= 2);
         assert_eq!(
             rep.full_sync_count(),
             1,
