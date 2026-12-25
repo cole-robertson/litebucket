@@ -14283,6 +14283,20 @@ fn open_dynamic_uri_state(
         });
     let share_pool = (sync_mode == SyncMode::Batched || shared_strict)
         && params.get("isolated").map(|v| v.trim() != "1").unwrap_or(true);
+    // Strict connections share only when they asked for the same guarantees: a connection that wants
+    // `refresh_ms=0` must not join a view that may lag, and one opened under another key must still
+    // prove it can read the data. Batched must stay one buffer per database, whatever the options.
+    let shared_key = if share_pool && sync_mode == SyncMode::Strict {
+        let key_scope = EncryptionKey::from_env()
+            .map_err(|e| VfsError::Ltx(LtxError::Crypto(e)))?
+            .map(|k| k.overlay_cache_scope());
+        format!(
+            "{shared_key}\0{}\0{refresh_interval_ms}\0{auto_refresh}\0{key_scope:?}",
+            resolved.write_lease_enabled
+        )
+    } else {
+        shared_key
+    };
     let _open_flight_guard = if share_pool {
         loop {
             if let Some(existing) = shared_batched()

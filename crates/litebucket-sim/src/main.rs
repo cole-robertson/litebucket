@@ -15,7 +15,7 @@ mod world_write_lease;
 
 use std::time::Instant;
 
-use litebucket_vfs::{VfsMutantHooks, WalReplicatorMutantHooks};
+use litebucket_vfs::{SyncMode, VfsMutantHooks, WalReplicatorMutantHooks};
 
 use crate::mutants::run_mutation_suite;
 use crate::sim_s3::SimFaultConfig;
@@ -34,8 +34,8 @@ fn usage() -> ! {
         "litebucket-sim — Deterministic Simulation Testing (DST) & Mutation Suite for LiteBucket
 
 Usage:
-  litebucket-sim run --world <vfs|lease|multitenant|batched|write_lease|chunked_large|pooled_chaos|virtual_branch|wal_replicator|all> [--seeds START..END] [--steps N] [--fault-503 PM] [--ambiguous-put PM]
-  litebucket-sim replay --world <vfs|lease|multitenant|batched|write_lease|chunked_large|pooled_chaos|virtual_branch|wal_replicator> --seed N [--steps N] [--trace]
+  litebucket-sim run --world <vfs|lease|multitenant|batched|write_lease|chunked_large|pooled_chaos|pooled_strict|virtual_branch|wal_replicator|all> [--seeds START..END] [--steps N] [--fault-503 PM] [--ambiguous-put PM]
+  litebucket-sim replay --world <vfs|lease|multitenant|batched|write_lease|chunked_large|pooled_chaos|pooled_strict|virtual_branch|wal_replicator> --seed N [--steps N] [--trace]
   litebucket-sim mutate [--seeds N]"
     );
     std::process::exit(2);
@@ -60,7 +60,8 @@ fn run_one(world: &str, seed: u64, steps: usize, faults: SimFaultConfig, trace: 
         "batched" => run_batched_world(seed, steps, faults, VfsMutantHooks::default(), trace),
         "write_lease" => run_write_lease_world(seed, steps, faults, VfsMutantHooks::default(), trace),
         "chunked_large" => run_chunked_large_world(seed, steps, faults, VfsMutantHooks::default(), trace),
-        "pooled_chaos" => run_pooled_chaos_world(seed, steps, faults, VfsMutantHooks::default(), trace),
+        "pooled_strict" => run_pooled_chaos_world(SyncMode::Strict, seed, steps, faults, VfsMutantHooks::default(), trace),
+        "pooled_chaos" => run_pooled_chaos_world(SyncMode::Batched, seed, steps, faults, VfsMutantHooks::default(), trace),
         "virtual_branch" => run_virtual_branch_world(seed, steps, faults, VfsMutantHooks::default(), trace),
         "wal_replicator" => run_wal_replicator_world(seed, steps, faults, WalReplicatorMutantHooks::default(), trace),
         other => {
@@ -134,6 +135,7 @@ fn main() {
                     "write_lease",
                     "chunked_large",
                     "pooled_chaos",
+                    "pooled_strict",
                     "virtual_branch",
                     "wal_replicator",
                 ]

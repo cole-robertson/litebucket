@@ -143,6 +143,19 @@ function sanitizePrefix(prefix) {
   return cleaned;
 }
 
+// Connections that write to one database share one view and one writer slot unless told otherwise.
+// Read-only, pinned and overlay databases keep their own: they never compete to write, and in a
+// shared view a long read holds up every commit.
+const NOT_SHARED_KEYS = ['shared', 'pin_txid', 'overlay', 'overlay_create', 'base', 'at', 'txid'];
+
+function buildUri(cleanPrefix, params) {
+  const alone = params.get('mode') === 'ro' || NOT_SHARED_KEYS.some((k) => params.has(k));
+  if (!alone && !process.env.LITEBUCKET_SHARED_POOL) {
+    params.set('shared', '1');
+  }
+  return `file:${cleanPrefix}?${params.toString()}`;
+}
+
 /**
  * Build a `node:sqlite` URI that opens `prefix` with the LiteBucket Cloud VFS.
  *
@@ -187,7 +200,7 @@ export function databaseUri(prefix, options = {}) {
     }
   }
 
-  return `file:${cleanPrefix}?${params.toString()}`;
+  return buildUri(cleanPrefix, params);
 }
 
 /**
@@ -217,7 +230,7 @@ export function parseDatabaseUrl(url) {
       if (k !== 'vfs') params.append(k, v);
     }
   }
-  return `file:${cleanPrefix}?${params.toString()}`;
+  return buildUri(cleanPrefix, params);
 }
 
 /**

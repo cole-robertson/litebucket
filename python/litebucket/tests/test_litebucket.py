@@ -12,6 +12,7 @@ import unittest
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 PKG_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PKG_ROOT))
@@ -66,15 +67,116 @@ class TestLiteBucketPython(unittest.TestCase):
     def test_uri_builder_and_url_parser(self) -> None:
         self.assertEqual(
             litebucket.database_uri("app/main", sync="strict", ram_cache_mb=64),
-            "file:app/main?vfs=litebucket&sync=strict&ram_cache_mb=64",
+            "file:app/main?vfs=litebucket&sync=strict&ram_cache_mb=64&shared=1",
         )
         self.assertEqual(
             litebucket.parse_database_url("litebucket://prod/main?sync=strict#frag"),
-            "file:prod/main?vfs=litebucket&sync=strict",
+            "file:prod/main?vfs=litebucket&sync=strict&shared=1",
         )
         self.assertIsNone(litebucket.parse_database_url("sqlite:///local.db"))
         with self.assertRaises(ValueError):
             litebucket.database_uri("../escape")
+        for own in ({"pin_txid": 7}, {"overlay": "/tmp/a.lbo"}, {"read_only": True}):
+            self.assertNotIn("shared", litebucket.database_uri("a", **own))
+        self.assertIn("shared=0", litebucket.database_uri("a", shared=False))
+        with mock.patch.dict(os.environ, LITEBUCKET_SHARED_POOL="0"):
+            self.assertNotIn("shared", litebucket.database_uri("a"))
+
+    def test_strict_connections_share_a_view_only_with_the_same_guarantees(self) -> None:
+        prefix = f"py-shared/{uuid.uuid4()}"
+
+        def views(*option_sets: dict) -> int:
+            conns = [litebucket.open_database(prefix, sync="strict", **o) for o in option_sets]
+            try:
+                for conn in conns:
+                    conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
+                return litebucket.prometheus_metrics().count(f'litebucket_current_txid{{prefix="{prefix}"}}')
+            finally:
+                for conn in conns:
+                    conn.close()
+
+        seed = litebucket.open_database(prefix, sync="strict")
+        seed.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+        seed.commit()
+        seed.close()
+        self.assertEqual(views({}, {}, {"disk_cache_mb": 0}), 1)
+        self.assertEqual(views({}, {"isolated": 1}), 2)
+        # One asked for current reads, one for a lease. Neither may silently get the other's view.
+        now = {"refresh_ms": 0}
+        self.assertEqual(
+            views(now, {"refresh_ms": 50}, {**now, "write_lease": 1}, {**now, "auto_refresh": 0}), 4
+        )
+
+    def test_shared_strict_view_is_not_reachable_with_another_key(self) -> None:
+        prefix = f"py-shared-key/{uuid.uuid4()}"
+        with mock.patch.dict(os.environ, LITEBUCKET_ENCRYPTION_KEY="11" * 32):
+            owner = litebucket.open_database(prefix, sync="strict")
+            owner.execute("CREATE TABLE secret (v TEXT)")
+            owner.execute("INSERT INTO secret VALUES ('x')")
+            owner.commit()
+        try:
+            with mock.patch.dict(os.environ, LITEBUCKET_ENCRYPTION_KEY="22" * 32):
+                with self.assertRaises(sqlite3.Error):
+                    other = litebucket.open_database(prefix, sync="strict")
+                    other.execute("SELECT v FROM secret").fetchone()
+        finally:
+            owner.close()
+
+    def test_shared_strict_threads_readers_and_attach(self) -> None:
+        prefix = f"py-shared-rw/{uuid.uuid4()}"
+        first = litebucket.open_database(prefix, sync="strict")
+        first.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, who INTEGER)")
+        first.commit()
+        errors: list[Exception] = []
+
+        def write(who: int) -> None:
+            try:
+                conn = litebucket.open_database(prefix, sync="strict")
+                conn.execute("PRAGMA busy_timeout = 120000")  # SQLite's wait is not fair
+                for _ in range(10):
+                    conn.execute("INSERT INTO t (who) VALUES (?)", (who,))
+                    conn.commit()
+                    mine = conn.execute("SELECT count(*) FROM t WHERE who = ?", (who,)).fetchone()[0]
+                    if mine != _ + 1:
+                        raise AssertionError(f"writer {who} saw {mine} of its own rows")
+                conn.close()
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=write, args=(i,)) for i in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(first.execute("SELECT count(*) FROM t").fetchone()[0], 40)
+        # A read-only connection sees every commit at once and cannot write. It has its own view, so
+        # its open read does not hold up a commit.
+        ro = litebucket.open_database(prefix, sync="strict", read_only=True)
+        first.execute("INSERT INTO t (who) VALUES (9)")
+        first.commit()
+        self.assertEqual(ro.execute("SELECT count(*) FROM t").fetchone()[0], 41)
+        with self.assertRaises(sqlite3.OperationalError):
+            ro.execute("INSERT INTO t (who) VALUES (1)")
+        ro.rollback()  # leave the transaction Python opened for that INSERT
+        reading = ro.execute("SELECT id FROM t")
+        reading.fetchone()
+        first.execute("INSERT INTO t (who) VALUES (9)")
+        first.commit()  # in a shared view this would fail: the reader never lets go
+        reading.close()
+        # ATTACH opens a second database with its own view; one transaction can write to both.
+        first.execute("ATTACH DATABASE ? AS other", (litebucket.database_uri(f"{prefix}-b", sync="strict"),))
+        first.execute("CREATE TABLE other.log (n INTEGER)")
+        first.execute("INSERT INTO other.log SELECT count(*) FROM main.t")
+        first.commit()
+        other = litebucket.open_database(f"{prefix}-b", sync="strict")
+        self.assertEqual(other.execute("SELECT n FROM log").fetchone()[0], 42)
+        # The connection that rolls back must not disturb what the others see.
+        first.execute("DELETE FROM t")
+        first.rollback()
+        self.assertEqual(ro.execute("SELECT count(*) FROM t").fetchone()[0], 42)
+        for conn in (other, ro, first):
+            conn.close()
 
     def test_overlay_session_and_speculative_runner(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

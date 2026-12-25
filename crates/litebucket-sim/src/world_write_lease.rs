@@ -45,11 +45,11 @@ fn open_sim_node(
     Ok(db)
 }
 
-/// Expire `{PREFIX}/write_lock.json` directly in S3 (simulating TTL expiry while a SIGSTOP'd
+/// Expire `{prefix}/write_lock.json` directly in S3 (simulating TTL expiry while a SIGSTOP'd
 /// holder cannot renew its lease, without sleeping real wall-clock seconds).
-fn expire_write_lock_in_s3(s3: &Arc<SimulatedS3>) {
+pub(crate) fn expire_write_lock_in_s3(s3: &Arc<SimulatedS3>, prefix: &str) {
     let oracle = s3.oracle_view();
-    let lock_key = format!("{PREFIX}/write_lock.json");
+    let lock_key = format!("{prefix}/write_lock.json");
     if let Ok(obj) = oracle.get_object(&lock_key)
         && let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&obj.body) {
             v["expires_at_ms"] = serde_json::json!(1);
@@ -421,7 +421,7 @@ pub fn run_write_lease_world(
                 // Advance simulated time past `write_lease_ttl_ms`: expire `write_lock.json` in S3
                 // AND expire every node's in-RAM `lease_held_until` monotonic deadline (keeping
                 // `staged_pages` intact so `SIGCONT` flush fencing is still exercised!).
-                expire_write_lock_in_s3(&s3);
+                expire_write_lock_in_s3(&s3, PREFIX);
                 for node in nodes.iter().flatten() {
                     node.expire_local_lease_for_sim();
                 }
@@ -540,7 +540,7 @@ pub fn run_write_lease_world(
                 staged_per_node[actor].clear();
                 frozen[actor] = false;
                 if victim_held_lease {
-                    expire_write_lock_in_s3(&s3);
+                    expire_write_lock_in_s3(&s3, PREFIX);
                 }
                 sigkills += 1;
 

@@ -28,6 +28,18 @@ class LiteBucketTest < Minitest::Test
     refute_includes strict_uri, "flush_ms="
     refute_includes strict_uri, "write_lease="
     refute_includes strict_uri, "refresh_ms="
+    refute_includes strict_uri, "shared="
+  end
+
+  def test_strict_connections_share_one_view_by_default
+    assert_includes LiteBucket.database_uri("a", sync: :strict), "&shared=1"
+    assert_includes LiteBucket.database_uri("a", sync: "strict", shared: false), "&shared=0"
+    assert_includes LiteBucket.database_uri("a", sync: :strict, isolated: true), "&isolated=1"
+    refute_includes LiteBucket.database_uri("a"), "shared="
+    ENV["LITEBUCKET_SHARED_POOL"] = "0"
+    refute_includes LiteBucket.database_uri("a", sync: :strict), "shared="
+  ensure
+    ENV.delete("LITEBUCKET_SHARED_POOL")
   end
 
   def test_overlay_uri_from_env_preserves_pin_without_credentials

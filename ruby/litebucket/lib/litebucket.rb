@@ -357,6 +357,10 @@ module LiteBucket
     #     Dockerfile changes (guarantees RPO = 0 across overlapping v1/v2 containers!).
     #   - Use `sync: :batched` for sub-millisecond local commits (~0.007 ms/insert), paired
     #     with `LiteBucket.with_durable_commit` on critical writes or `litebucket run --mode cloud`.
+    #
+    # Connections to one database share one view and one writer slot (`shared=1`). `isolated: true`
+    # gives a strict connection its own: it then acts as a separate replica, so a long read there
+    # never holds up a commit, but writers compete for the write lease in S3.
     def database_uri(
       prefix,
       sync: :batched,
@@ -411,6 +415,9 @@ module LiteBucket
       params << "max_unflushed_mb=#{validate_uri_component!('max_unflushed_mb', max_unflushed_mb)}" if max_unflushed_mb
       params << "tenant_key_id=#{validate_uri_component!('tenant_key_id', tenant_key_id)}" if tenant_key_id
       params << "pin_txid=#{validate_uri_component!('pin_txid', pin_txid)}" if pin_txid
+      if shared.nil? && sync.to_s == "strict" && !pin_txid && !env_present("LITEBUCKET_SHARED_POOL")
+        shared = true
+      end
       params << "shared=#{truthy_value?(shared) ? 1 : 0}" unless shared.nil?
       params << "isolated=#{truthy_value?(isolated) ? 1 : 0}" unless isolated.nil?
       params << "cache_pages=#{validate_uri_component!('cache_pages', cache_pages)}" if cache_pages
