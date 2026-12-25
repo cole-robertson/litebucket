@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -40,7 +40,7 @@ thread_local! {
     static LAST_VFS_ERROR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
-fn set_last_vfs_error(msg: impl Into<String>) {
+pub(crate) fn set_last_vfs_error(msg: impl Into<String>) {
     LAST_VFS_ERROR.with(|slot| {
         *slot.borrow_mut() = Some(msg.into());
     });
@@ -198,6 +198,15 @@ pub struct SnapshotManifest {
     /// txid whether its commit is in it, or somebody else's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_ltx: Option<u64>,
+    /// A random number for one life of the database: from the `branch`, `clone` or `push` that created it
+    /// to the next one with `--force`, or to `shred`. Compactions keep it. Whoever reads for a while finds
+    /// out by it that the database was replaced. Databases without it have none on both sides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub life: Option<u64>,
+}
+
+pub(crate) fn new_life() -> Option<u64> {
+    Some(uuid::Uuid::new_v4().as_u64_pair().0)
 }
 
 /// Pin marker stored under `{parent_prefix}/branches/{hash}.json` so parent compaction GC never
@@ -1688,6 +1697,8 @@ struct DbInner {
     readers_drained: Arc<Condvar>,
     /// Distributed cross-container write lease (`{prefix}/write_lock.json`).
     write_lease_enabled: bool,
+    /// Opened by a URI without the lease, and nothing written yet: see [`warn_if_others_use_the_lease`].
+    look_for_lease: bool,
     write_lease_ttl_ms: i64,
     node_id: String,
     lease_held_until: Option<Instant>,
@@ -1731,6 +1742,25 @@ struct AmbiguousFlush {
     txid: u64,
     payload_crc64: u64,
     ltx: Arc<Vec<u8>>,
+}
+
+impl AmbiguousFlush {
+    /// Whether it is part of the history, after others may have written on top of it. `key` is its own.
+    /// No if nobody can tell any more: once a snapshot has passed its txid, a file there proves nothing.
+    fn landed(&self, s3: &dyn BlockingObjectStore, manifest_key: &str, key: &str) -> bool {
+        let Ok((hdr, _)) = fetch_ltx_header_and_index_store(s3, key) else {
+            return false;
+        };
+        let snapshot = match s3.get_object(manifest_key) {
+            Ok(obj) => serde_json::from_slice::<SnapshotManifest>(&obj.body).ok(),
+            Err(S3Error::NotFound(_)) => return hdr.payload_crc64 == self.payload_crc64,
+            Err(_) => None,
+        };
+        hdr.payload_crc64 == self.payload_crc64
+            && snapshot.is_some_and(|m| {
+                m.snapshot_txid < self.txid || (m.snapshot_txid == self.txid && m.last_ltx == Some(hdr.tag()))
+            })
+    }
 }
 
 impl DbInner {
@@ -1830,6 +1860,34 @@ impl DbInner {
         self.sync_fast_read();
     }
 
+    /// `rekey --envelope` publishes a database's first wrapped key in the commit it encrypts. Until
+    /// `manifest.json` has it as well, this is the only place to find it.
+    fn adopt_wrapped_dek(&mut self, manifest: &SnapshotManifest) -> Result<(), VfsError> {
+        let (None, Some(wd)) = (&self.manifest_wrapped_dek, &manifest.wrapped_dek) else {
+            return Ok(());
+        };
+        let Some(kek) = self.kek_encryption_key.as_ref().or(self.encryption_key.as_ref()) else {
+            return Err(VfsError::Ltx(LtxError::Crypto("encryption key required to unwrap manifest DEK".into())));
+        };
+        let mut dek =
+            kek.unwrap_dek(wd, &self.prefix).map_err(|e| VfsError::Ltx(LtxError::Crypto(e)))?;
+        if let Some(old) = self.encryption_key.take() {
+            dek = dek.with_previous(old); // for the commits before this one
+        }
+        self.dirty_pages.set_encryption_key(Some(dek.clone()));
+        self.encryption_key = Some(dek);
+        self.manifest_wrapped_dek = Some(wd.clone());
+        Ok(())
+    }
+
+    /// For a process that was running when the database got its new key. Without it, its next read of a page
+    /// fails to decrypt, which is what should happen until it is restarted with the new key.
+    fn adopt_wrapped_dek_or_warn(&mut self, manifest: &SnapshotManifest) {
+        if let Err(e) = self.adopt_wrapped_dek(manifest) {
+            warn!(prefix = %self.prefix, error = %e, "this database has a new encryption key; restart with it");
+        }
+    }
+
     fn apply_chunk_manifest(&mut self, manifest: &SnapshotManifest, is_initial: bool) {
         if self.pin_txid.is_some() {
             self.base_manifest_override = Some(manifest.clone());
@@ -1874,6 +1932,7 @@ impl DbInner {
                         && validate_snapshot_manifest(&manifest, &ps, self.require_encrypted())
                             .is_ok()
                     {
+                        self.adopt_wrapped_dek_or_warn(&manifest);
                         self.apply_chunk_manifest(&manifest, false);
                         applied += 1;
                     }
@@ -2413,6 +2472,7 @@ impl DbInner {
                         VfsError::S3(S3Error::Config(format!("invalid chunk commit manifest: {e}")))
                     })?;
                     validate_snapshot_manifest(&m, &prefix_slash, require_encrypted)?;
+                    self.adopt_wrapped_dek(&m)?;
                     self.apply_chunk_manifest(&m, false);
                     saw_full_base = true;
                     damaged = None; // a whole version: nothing before it matters
@@ -2560,6 +2620,12 @@ impl DbInner {
         Ok(())
     }
 
+    /// The database is new, and its envelope key is only in this process. If the bucket has the database
+    /// after all, somebody else has created it, with another key.
+    fn has_unsaved_key(&self) -> bool {
+        self.current_txid == 0 && self.manifest_wrapped_dek.is_some() && !self.manifest_dek_persisted
+    }
+
     /// Incrementally discover and index all LTX files with `txid > current_txid` (up to `pin_txid`).
     /// Uses server-side `start-after` on S3/R2 so retained PITR history is never re-listed.
     /// If another container compacted & GC'd intermediate LTX files since our last sync (creating a
@@ -2597,7 +2663,8 @@ impl DbInner {
 
         let mut items: Vec<(String, Option<u64>)> = Vec::new();
         let newer = frames_after(objects, self.current_txid, self.pin_txid);
-        let mut has_gap = newer.is_none();
+        // Frames under another key don't fit onto ours either: a reload loads both.
+        let mut has_gap = newer.as_ref().is_none_or(|n| !n.is_empty() && self.has_unsaved_key());
         let mut inline_budget_used: u64 = 0;
         for obj in newer.unwrap_or_default() {
             let inline_sz = if obj.size > 0
@@ -2638,7 +2705,7 @@ impl DbInner {
                 if !obj.etag.is_empty() {
                     self.last_manifest_etag = Some((obj.etag.clone(), m.snapshot_txid));
                 }
-                if m.snapshot_txid > self.current_txid {
+                if m.snapshot_txid > self.current_txid || self.has_unsaved_key() {
                     has_gap = true;
                 }
             }
@@ -2674,6 +2741,7 @@ impl DbInner {
                     })?;
                     let ps = self.prefix_slash();
                     validate_snapshot_manifest(&m, &ps, self.require_encrypted())?;
+                    self.adopt_wrapped_dek_or_warn(&m);
                     self.apply_chunk_manifest(&m, false);
                 } else {
                     if inline_body.is_some() {
@@ -3728,6 +3796,7 @@ impl DbInner {
                         if prev.fork_txid.is_some() {
                             cas_manifest.fork_txid = prev.fork_txid;
                         }
+                        cas_manifest.life = prev.life;
                     }
                     let cas_bytes = serde_json::to_vec(&cas_manifest).unwrap();
                     match self.s3.put_if_match(&mkey, cas_bytes, &existing.etag) {
@@ -5834,6 +5903,7 @@ fn build_chunked_manifest_and_upload(
                 fork_parent_prefix: None,
                 fork_txid: None,
                 last_ltx: None,
+                life: None,
             },
             BTreeSet::new(),
         ));
@@ -6297,6 +6367,7 @@ fn build_chunked_manifest_and_upload(
             fork_parent_prefix: None,
             fork_txid: None,
             last_ltx: object_tags.get(format!("{prefix_slash}ltx/{txid:016x}.ltx").as_str()).copied(),
+            life: None,
         },
         structural_set,
     ))
@@ -6859,6 +6930,7 @@ fn compact_and_gc_detached(
                     if prev.fork_txid.is_some() {
                         cas_manifest.fork_txid = prev.fork_txid;
                     }
+                    cas_manifest.life = prev.life;
                 }
                 let cas_bytes = serde_json::to_vec(&cas_manifest).unwrap();
                 match s3.put_if_match(&mkey, cas_bytes, &existing.etag) {
@@ -7572,6 +7644,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
             fork_parent_prefix: None,
             fork_txid: None,
             last_ltx: None,
+            life: new_life(),
         };
         let manifest_json = serde_json::to_vec(&manifest).unwrap();
         let ltx_bytes = encode_chunk_commit_ltx(
@@ -7914,6 +7987,7 @@ fn settle_replaced_file(path: &Path) -> Result<(), VfsError> {
     }
 }
 
+/// A damaged copy is put in place as well. `integrity_check` in the report says so.
 pub fn pull_sqlite_file_with_store_opts(
     store: Arc<dyn BlockingObjectStore>,
     prefix: &str,
@@ -7921,12 +7995,49 @@ pub fn pull_sqlite_file_with_store_opts(
     pin_txid: Option<u64>,
     encryption_key: Option<EncryptionKey>,
 ) -> Result<PullReport, VfsError> {
+    pull_file(store, prefix, out_path, pin_txid, encryption_key, false, false)
+}
+
+/// The newest state, prepared so that a replicator goes on from there without a full upload.
+pub fn pull_sqlite_file_for_replication(
+    store: Arc<dyn BlockingObjectStore>,
+    prefix: &str,
+    out_path: &Path,
+    encryption_key: Option<EncryptionKey>,
+) -> Result<PullReport, VfsError> {
+    pull_file(store, prefix, out_path, None, encryption_key, false, true)
+}
+
+/// Brings back a missing database at the start, when nobody is there to read a report. A damaged copy
+/// is an error, and never gets the name of the database, as the app may be waiting for it. It is kept as
+/// `<out_path>.damaged`. With `for_replication`, a replicator goes on from there without a full upload.
+pub fn restore_sqlite_file(
+    store: Arc<dyn BlockingObjectStore>,
+    prefix: &str,
+    out_path: &Path,
+    encryption_key: Option<EncryptionKey>,
+    for_replication: bool,
+) -> Result<PullReport, VfsError> {
+    pull_file(store, prefix, out_path, None, encryption_key, true, for_replication)
+}
+
+fn pull_file(
+    store: Arc<dyn BlockingObjectStore>,
+    prefix: &str,
+    out_path: &Path,
+    pin_txid: Option<u64>,
+    encryption_key: Option<EncryptionKey>,
+    refuse_damaged: bool,
+    for_replication: bool,
+) -> Result<PullReport, VfsError> {
     let mut opts = S3VfsOptions::new(prefix);
     opts.pin_txid = pin_txid;
     opts.readahead_pages = 64;
     opts.warmup_mode = WarmupMode::Off;
     opts.disk_cache_bytes = 0;
     opts.encryption_key = encryption_key;
+    let source_ps = crate::ops::canonical_prefix_slash(prefix, true)?;
+    let source = crate::ops::read_manifest(store.as_ref(), &source_ps)?;
     let db = S3SqliteDb::open_with_store(store, opts)?;
 
     // Remote prefix is genuinely empty (`txid == 0 && commit_pages == 0`): return cleanly without
@@ -8159,13 +8270,36 @@ pub fn pull_sqlite_file_with_store_opts(
     }
     let pulled_checksum = acc_checksum;
 
+    crate::ops::ensure_same_life(s3.as_ref(), &source_ps, source.as_ref())?;
+
+    // All of this before the copy gets its name. From then on, the app may open it and write.
+    let found = open_local_sqlite(&tmp_path)
+        .and_then(|c| c.query_row("PRAGMA integrity_check;", [], |r| r.get::<_, String>(0)))
+        .unwrap_or_else(|e| e.to_string());
+    if refuse_damaged && found != "ok" {
+        let (path, before) = (out_path.display(), txid.saturating_sub(1));
+        // It may be the only copy left. Always the same name, as we may be started again and again.
+        let kept = match std::fs::rename(&tmp_path, format!("{path}.damaged")) {
+            Ok(()) => format!("The damaged copy is {path}.damaged"),
+            Err(e) => format!("The damaged copy could not be kept: {e}"),
+        };
+        return Err(VfsError::S3(S3Error::Config(format!(
+            "the newest state of the backup '{prefix}' is damaged, so {path} was not restored. Get the \
+             one before it: litebucket pull --prefix {prefix} --txid {before} -o {path} (if that one is \
+             damaged too, take a smaller number). Then look at its newest rows: versions up to v0.8.0 \
+             could also mix rows of different moments, and no check finds that. {kept}. Found: {}",
+            found.lines().take(2).collect::<Vec<_>>().join(" ")
+        ))));
+    }
+
+    if for_replication && found == "ok" {
+        crate::wal_replicator::prepare_unnamed_db(&tmp_path, out_path, prefix, txid, commit_pages)?;
+    }
+
     settle_replaced_file(out_path)?;
     std::fs::rename(&tmp_path, out_path)
         .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
     tmp_guard.1 = false;
-
-    let verify_conn = open_local_sqlite(out_path)?;
-    let check: String = verify_conn.query_row("PRAGMA integrity_check;", [], |r| r.get(0))?;
 
     Ok(PullReport {
         prefix: prefix.to_string(),
@@ -8174,7 +8308,7 @@ pub fn pull_sqlite_file_with_store_opts(
         page_size: page_size as u32,
         commit_pages,
         bytes_written,
-        integrity_check: check,
+        integrity_check: found,
         db_checksum: Some(pulled_checksum),
     })
 }
@@ -8194,6 +8328,9 @@ pub struct DeepVerifyReport {
     pub db_checksum: Option<String>,
     pub manifest_checksum_matched: Option<bool>,
     pub sqlite_header_ok: bool,
+    /// What SQLite's `PRAGMA integrity_check` says. Checksums only prove that the bucket still holds what
+    /// was uploaded. If a damaged database was uploaded, they match. A sample can't answer this.
+    pub integrity_check: String,
     pub elapsed_ms: u64,
 }
 
@@ -8203,6 +8340,8 @@ pub struct DeepVerifyReport {
 ///   sampled pages (`Some(n)`, always including page 1 and the last page) with zero local disk I/O.
 /// - Verifies SQLite Page 1 header magic (`SQLite format 3\0`) and rolling `db_checksum` against
 ///   `manifest.json` on full scans.
+/// - Runs `PRAGMA integrity_check` on full scans, with up to 256 MB of cache, so that a database up to
+///   that size is downloaded once.
 pub fn verify_prefix_streaming_with_store(
     store: Arc<dyn BlockingObjectStore>,
     prefix: &str,
@@ -8215,6 +8354,7 @@ pub fn verify_prefix_streaming_with_store(
     opts.warmup_mode = WarmupMode::Off;
     opts.disk_cache_bytes = 0;
     opts.readahead_pages = 64;
+    opts.shared_ram_cache = Some(SharedRamCache::new(256 << 20));
     let db = S3SqliteDb::open_with_store(store, opts)?;
 
     let verified_ltx_max_txid = db.verify_ltx_chain()?;
@@ -8239,6 +8379,7 @@ pub fn verify_prefix_streaming_with_store(
             db_checksum: None,
             manifest_checksum_matched: None,
             sqlite_header_ok: false,
+            integrity_check: "empty prefix (no database found)".to_string(),
             elapsed_ms: started.elapsed().as_millis() as u64,
         });
     }
@@ -8299,9 +8440,35 @@ pub fn verify_prefix_streaming_with_store(
     } else {
         None
     };
+    drop(g);
+
+    let integrity_check = if is_sampled {
+        format!("not checked: only {} of {commit_pages} pages were read", targets.len())
+    } else {
+        let verdict = match db.conn().query_row("PRAGMA integrity_check;", [], |r| r.get(0)) {
+            Ok(verdict) => verdict,
+            Err(e)
+                if matches!(
+                    e.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+                ) =>
+            {
+                e.to_string()
+            }
+            Err(e) => return Err(e.into()),
+        };
+        // Another process may have cleaned up what we were reading. Then this handle has moved on.
+        let now = db.current_txid();
+        if now != txid {
+            return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+                "'{prefix}' moved from txid {txid} to {now} while it was verified; run it again"
+            ))));
+        }
+        verdict
+    };
 
     Ok(DeepVerifyReport {
-        ok: sqlite_header_ok && txid > 0 && commit_pages > 0,
+        ok: sqlite_header_ok && (is_sampled || integrity_check == "ok"),
         prefix: prefix.trim_matches('/').to_string(),
         mode: if is_sampled { "deep_sampled" } else { "deep_full" }.to_string(),
         txid,
@@ -8317,6 +8484,7 @@ pub fn verify_prefix_streaming_with_store(
         },
         manifest_checksum_matched,
         sqlite_header_ok,
+        integrity_check,
         elapsed_ms: started.elapsed().as_millis() as u64,
     })
 }
@@ -8378,7 +8546,29 @@ fn report_inherited_handle() {
     static SAID: AtomicBool = AtomicBool::new(false);
     set_last_vfs_error(WHY);
     if !SAID.swap(true, Ordering::Relaxed) {
-        eprintln!("[litebucket] {WHY}");
+        let _ = writeln!(std::io::stderr(), "[litebucket] {WHY}");
+    }
+}
+
+/// Before the first commit without the write lease: says so if somebody else has one, once per database and
+/// process. Costs one small GET. To stderr, because nobody sees our log in Python and Node. Not with
+/// `eprintln!`: it panics if nobody reads stderr any more, and that would fail the commit.
+#[cold]
+fn warn_if_others_use_the_lease(s3: &dyn BlockingObjectStore, lock_key: &str) {
+    static LOOKED: PerProcess<Mutex<HashSet<String>>> = PerProcess::new();
+    let first = LOOKED.get_or_init(Mutex::default).lock().insert(lock_key.to_string());
+    if first
+        && let Ok(obj) = s3.get_object(lock_key)
+        && let Ok(rec) = serde_json::from_slice::<WriteLockRecord>(&obj.body)
+        && !rec.owner.is_empty()
+        && rec.expires_at_ms > Utc::now().timestamp_millis()
+    {
+        let db = lock_key.trim_end_matches("/write_lock.json");
+        let _ = writeln!(
+            std::io::stderr(),
+            "[litebucket] {db}: another process uses the write lease for this database: set \
+             LITEBUCKET_WRITE_LEASE=1 here too, or commits can be lost"
+        );
     }
 }
 
@@ -8889,22 +9079,19 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         }
 
         let tag = LtxHeader::decode(&ltx_bytes)?.tag();
-        let verified_res: Result<(), VfsError> = match put_commit_ltx_resolving_ambiguity(
-            s3.as_ref(),
-            &prefix,
-            &ltx_key,
-            ltx_bytes,
-        ) {
-            Ok(_) => DbInner::check_not_behind_compacted_snapshot(
-                s3.as_ref(),
-                &mkey,
-                &ltx_key,
-                next_txid,
-                tag,
-            ),
-            Err(S3Error::PreconditionFailed(_)) => Err(VfsError::Fenced),
-            Err(e) => Err(VfsError::S3(e)),
-        };
+        let verified_res: Result<(), VfsError> = save_envelope_key(inner).and_then(|()| {
+            match put_commit_ltx_resolving_ambiguity(s3.as_ref(), &prefix, &ltx_key, ltx_bytes) {
+                Ok(_) => DbInner::check_not_behind_compacted_snapshot(
+                    s3.as_ref(),
+                    &mkey,
+                    &ltx_key,
+                    next_txid,
+                    tag,
+                ),
+                Err(S3Error::PreconditionFailed(_)) => Err(VfsError::Fenced),
+                Err(e) => Err(VfsError::S3(e)),
+            }
+        });
 
         // Best-effort monotonic CAS on `manifest.json` so future cold boots see the new chunks in Wave 1!
         if verified_res.is_ok() {
@@ -8952,6 +9139,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                             if prev.fork_txid.is_some() {
                                 cas_manifest.fork_txid = prev.fork_txid;
                             }
+                            cas_manifest.life = prev.life;
                         }
                         let cas_json = serde_json::to_vec(&cas_manifest).unwrap();
                         if s3.put_if_match(&mkey, cas_json, &existing.etag).is_ok() {
@@ -9285,50 +9473,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
             None
         };
         let lease_margin = Duration::from_millis(((g.write_lease_ttl_ms as u64) / 2).max(1_500));
-        let seed_envelope_manifest_bytes = if next_txid == 1
-            && !g.manifest_dek_persisted
-            && let Some(ref wd) = g.manifest_wrapped_dek
-        {
-            let seed = SnapshotManifest {
-                snapshot_txid: 0,
-                snapshot_key: String::new(),
-                page_size: g.page_size as u32,
-                commit_pages: 0,
-                updated_at_ms: now_ms,
-                chunk_pages: g.snapshot_chunk_pages.max(1),
-                chunks: Vec::new(),
-                inline_chunk_b64: None,
-                hot_page_ranges: Vec::new(),
-                db_checksum: None,
-                boot_pack_key: None,
-                parent_prefixes: Vec::new(),
-                expires_at_ms: g.manifest_expires_at_ms,
-                wrapped_dek: Some(wd.clone()),
-                fork_parent_prefix: g.manifest_fork_parent_prefix.clone(),
-                fork_txid: g.manifest_fork_txid,
-                last_ltx: None,
-            };
-            Some(serde_json::to_vec(&seed).unwrap())
-        } else {
-            None
-        };
         drop(g);
-
-        // Fail-closed ordering for brand-new envelope-encrypted DBs: atomically fence and persist
-        // `wrapped_dek` in `manifest.json` (`If-None-Match: *`) BEFORE uploading txid=1!
-        let mut envelope_seeded = false;
-        let seed_res: Result<(), VfsError> = if let Some(seed_bytes) = seed_envelope_manifest_bytes {
-            match s3.put_if_none_match(&mkey, seed_bytes) {
-                Ok(_) => {
-                    envelope_seeded = true;
-                    Ok(())
-                }
-                Err(S3Error::PreconditionFailed(_)) => Err(VfsError::Fenced),
-                Err(e) => Err(VfsError::S3(e)),
-            }
-        } else {
-            Ok(())
-        };
 
         // Blocking network PUT runs WITHOUT holding DbInner's Mutex!
         // When we hold a fresh distributed write lease (well within safety margin), no peer can
@@ -9336,7 +9481,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         // `manifest.snapshot_txid < next_txid` via conditional `304 Not Modified` GET so a paused
         // zombie can never hide a ghost LTX behind a compacted snapshot. A handle that couldn't
         // catch up verifies too: a peer may have moved on without the lease.
-        let verified_res: Result<(), VfsError> = match seed_res {
+        let verified_res: Result<(), VfsError> = match save_envelope_key(inner) {
             Err(e) => Err(e),
             Ok(()) => match put_commit_ltx_resolving_ambiguity(
                 s3.as_ref(),
@@ -9367,9 +9512,6 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         };
 
         let mut g = wait_for_commit_publish_slot(inner);
-        if envelope_seeded {
-            g.manifest_dek_persisted = true;
-        }
         let res = match verified_res {
             Ok(()) => {
                 let tag = hdr.payload_crc64 ^ (hdr.timestamp_ms as u64);
@@ -9479,6 +9621,59 @@ fn commit_put_timeout(ltx_len: usize) -> Duration {
     });
     let per_mib_ms = (ltx_len as u64 / (1024 * 1024)).saturating_mul(1_000);
     Duration::from_millis(base_ms.saturating_add(per_mib_ms))
+}
+
+/// Save the key of a new envelope-encrypted database in `manifest.json`. Every upload path calls this
+/// before the first upload: if the process ended in between, nobody could ever read the database.
+///
+/// `Fenced` if somebody else has created the database meanwhile. Their key counts, and the next query
+/// loads it.
+fn save_envelope_key(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
+    let (s3, mkey, seed) = {
+        let g = inner.lock();
+        if !g.has_unsaved_key() {
+            return Ok(());
+        }
+        let seed = SnapshotManifest {
+            snapshot_txid: 0,
+            snapshot_key: String::new(),
+            page_size: g.page_size as u32,
+            commit_pages: 0,
+            updated_at_ms: Utc::now().timestamp_millis(),
+            chunk_pages: g.snapshot_chunk_pages.max(1),
+            chunks: Vec::new(),
+            inline_chunk_b64: None,
+            hot_page_ranges: Vec::new(),
+            db_checksum: None,
+            boot_pack_key: None,
+            parent_prefixes: Vec::new(),
+            expires_at_ms: g.manifest_expires_at_ms,
+            wrapped_dek: g.manifest_wrapped_dek.clone(),
+            fork_parent_prefix: g.manifest_fork_parent_prefix.clone(),
+            fork_txid: g.manifest_fork_txid,
+            last_ltx: None,
+            // As in every database that an app creates by opening it. Only `branch`, `clone` and `push`
+            // set one: they can put a database in the place of another.
+            life: None,
+        };
+        (Arc::clone(&g.s3), g.manifest_key(), seed)
+    };
+    match s3.put_if_none_match(&mkey, serde_json::to_vec(&seed).unwrap()) {
+        Ok(_) => {}
+        Err(S3Error::PreconditionFailed(_)) => {
+            // It is our own if the answer to an earlier try got lost.
+            let there = s3.get_object(&mkey).map_err(VfsError::S3)?;
+            let ours = serde_json::from_slice::<SnapshotManifest>(&there.body)
+                .is_ok_and(|m| m.wrapped_dek == seed.wrapped_dek);
+            if !ours {
+                inner.lock().stash_pending_refresh(PendingRemoteRefresh::NeedsReload);
+                return Err(VfsError::Fenced);
+            }
+        }
+        Err(e) => return Err(VfsError::S3(e)),
+    }
+    inner.lock().manifest_dek_persisted = true;
+    Ok(())
 }
 
 /// Publish a synchronous commit LTX with `PUT If-None-Match: *`, resolving transient S3 errors
@@ -9609,21 +9804,30 @@ fn flush_staged_unlocked_impl(
                 .unwrap_or(false);
         if g.write_lease_enabled && (lapsed || g.fenced) {
             let next_txid = g.current_txid + 1;
-            Some((Arc::clone(&g.s3), g.write_lock_key(), g.node_id.clone(), g.manifest_key(), next_txid))
+            let key = g.ltx_key(next_txid);
+            Some((Arc::clone(&g.s3), g.write_lock_key(), g.node_id.clone(), g.manifest_key(), key, next_txid))
         } else {
             None
         }
     };
-    if let Some((s3_l, lock_key, my_node_id, mkey, next_txid)) = verify_lease {
+    if let Some((s3_l, lock_key, my_node_id, mkey, key, next_txid)) = verify_lease {
         match s3_l.get_object(&lock_key) {
             Ok(obj) => {
                 let stolen = serde_json::from_slice::<WriteLockRecord>(&obj.body)
                     .map(|rec| !rec.owner.is_empty() && rec.owner != my_node_id)
                     .unwrap_or(false);
                 if stolen || DbInner::snapshot_contains(s3_l.as_ref(), &mkey, next_txid)? {
-                    warn!(next_txid, "others wrote while the write lease was away: dropping the commits that wait here");
+                    let in_doubt = inner.lock().pending_ambiguous_flush.clone();
+                    let landed = in_doubt.is_some_and(|flush| flush.landed(s3_l.as_ref(), &mkey, &key));
                     let mut g = wait_for_commit_publish_slot(inner);
+                    let lost = !landed || g.staged_commits > 0;
+                    if lost {
+                        warn!(next_txid, "others wrote while the write lease was away: dropping the commits that wait here");
+                    }
                     if !g.mutant_hooks.skip_staged_clear_on_batched_fence {
+                        if landed {
+                            g.settle_uploaded_commits();
+                        }
                         g.settle_lost_commits(0);
                         g.staged_pages.clear();
                         g.staged_commit_pages = None;
@@ -9638,13 +9842,19 @@ fn flush_staged_unlocked_impl(
                     g.disown_ambiguous_flush();
                     g.publishing_commit = false;
                     g.sync_fast_read();
-                    return Err(VfsError::Fenced);
+                    return if lost || g.has_staged() { Err(VfsError::Fenced) } else { Ok(false) };
                 }
             }
             Err(S3Error::NotFound(_)) => {}
             Err(e) => return Err(VfsError::S3(e)),
         }
     }
+
+    // If this fails, the commits wait. If somebody else has created the database, they are lost (below).
+    let key_saved = match save_envelope_key(inner) {
+        Err(e) if !matches!(e, VfsError::Fenced) => return Err(e),
+        saved => saved,
+    };
 
     // Phase 0: If the previous Batched flush ended in an ambiguous 503/network error, probe
     // `ltx/{attempted_txid}` first so we distinguish OUR OWN committed PUT (same CRC64!)
@@ -9709,7 +9919,9 @@ fn flush_staged_unlocked_impl(
                     }
                     // Our own ambiguous PUT succeeded! Advance current_txid, update page_locations
                     // AND invalidate/promote L1 cache so `g.cache` never serves stale pre-PUT pages!
-                    let mut g = wait_for_commit_publish_slot(inner);
+                    // As after any upload that worked, open queries can go on: every page they can
+                    // read keeps its bytes, and only the place it is read from changes.
+                    let mut g = inner.lock();
                     g.pending_ambiguous_flush = None;
                     let tag = hdr_p.payload_crc64 ^ (hdr_p.timestamp_ms as u64);
                     g.object_tags.insert(Arc::from(key_p.as_str()), tag);
@@ -9745,7 +9957,6 @@ fn flush_staged_unlocked_impl(
                         }
                         g.staged_commit_pages = None;
                         g.staged_since = None;
-                        g.publishing_commit = false;
                         g.sync_fast_read();
                         g.maybe_auto_compact();
                         let prefix = g.prefix.clone();
@@ -9753,7 +9964,6 @@ fn flush_staged_unlocked_impl(
                         fire_commit_push_hook(&prefix, txid_p);
                         return Ok(true);
                     }
-                    g.publishing_commit = false;
                     g.sync_fast_read();
                     // Newer commits arrived after the ambiguous PUT: fall through and flush them as txid+1!
                 } else {
@@ -9842,7 +10052,7 @@ fn flush_staged_unlocked_impl(
     };
 
     let ltx = Arc::new(ltx_bytes);
-    let verified_res: Result<(), VfsError> = match s3.put_if_none_match(&key, ltx.to_vec()) {
+    let verified_res: Result<(), VfsError> = key_saved.and_then(|()| match s3.put_if_none_match(&key, ltx.to_vec()) {
         Ok(_) => {
             let lease_still_fresh = lease_deadline
                 .map(|deadline| Instant::now() + lease_margin < deadline)
@@ -9855,7 +10065,7 @@ fn flush_staged_unlocked_impl(
         }
         Err(S3Error::PreconditionFailed(_)) => Err(VfsError::Fenced),
         Err(e) => Err(VfsError::S3(e)),
-    };
+    });
 
     match verified_res {
         Ok(()) => {
@@ -10347,6 +10557,14 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                 match frames_after(objects, base_txid, pin_txid) {
                     Some(newer) => keys.extend(newer.into_iter().map(|obj| obj.key)),
                     None => has_gap = true,
+                }
+            }
+            if has_gap || !keys.is_empty() {
+                let mut g = inner.lock();
+                if g.has_unsaved_key() {
+                    // Only a reload under the lock brings the key too.
+                    g.stash_pending_refresh(PendingRemoteRefresh::NeedsReload);
+                    return;
                 }
             }
             if has_gap {
@@ -11109,6 +11327,12 @@ fn ensure_write_lease_unlocked(
                 // An upload still in flight settles its own commits.
                 let in_flight =
                     if g.flushing_pages.is_empty() { 0 } else { g.commits.saturating_sub(g.staged_commits) };
+                // Unless what we have just loaded contains an upload of ours that got no answer.
+                if let Some(flush) = g.pending_ambiguous_flush.take()
+                    && flush.landed(g.s3.as_ref(), &g.manifest_key(), &g.ltx_key(flush.txid))
+                {
+                    g.settle_uploaded_commits();
+                }
                 g.settle_lost_commits(in_flight);
                 g.staged_pages.clear();
                 g.staged_commit_pages = None;
@@ -12475,6 +12699,7 @@ impl DbInner {
             publishing_commit: false,
             readers_drained: Arc::new(Condvar::new()),
             write_lease_enabled: opts.write_lease,
+            look_for_lease: false,
             write_lease_ttl_ms: opts.write_lease_ttl_ms.max(1_000),
             node_id: format!("lv-{}", &uuid::Uuid::new_v4().to_string()[..12]),
             lease_held_until: None,
@@ -12816,6 +13041,11 @@ impl S3SqliteDb {
         Ok((ps, cp, pages))
     }
 
+    /// The key this database is encrypted with: with an envelope, the one that the caller's key unwraps.
+    pub(crate) fn data_key(&self) -> Option<EncryptionKey> {
+        self.state.inner.lock().encryption_key.clone()
+    }
+
     /// Stream this database's state into immutable 16 MB snapshot chunks at `next_txid`
     /// without buffering the entire DB in RAM (used for large-DB in-place PITR restore).
     pub(crate) fn stream_snapshot_to_txid(&self, next_txid: u64) -> Result<SnapshotManifest, VfsError> {
@@ -12878,6 +13108,7 @@ impl S3SqliteDb {
                 fork_parent_prefix: g.manifest_fork_parent_prefix.clone(),
                 fork_txid: g.manifest_fork_txid,
                 last_ltx: None,
+                life: None,
             });
         }
         let total_chunks = cp.div_ceil(chunk_pages);
@@ -12960,6 +13191,7 @@ impl S3SqliteDb {
             fork_parent_prefix: g.manifest_fork_parent_prefix.clone(),
             fork_txid: g.manifest_fork_txid,
             last_ltx: None,
+            life: None,
         })
     }
 
@@ -13316,8 +13548,13 @@ impl S3SqliteDb {
     /// concurrent SQLite readers and writers NEVER stall during compaction!
     pub fn compact_and_gc(&self) -> Result<CompactGcReport, VfsError> {
         let _ = flush_db_and_confirm(&self.state.inner)?;
+        Self::compact_without_lock(&self.state.inner)
+    }
+
+    /// What [`Self::compact_and_gc`] does once everything staged is uploaded.
+    fn compact_without_lock(inner: &Arc<Mutex<DbInner>>) -> Result<CompactGcReport, VfsError> {
         let snap = {
-            let g = self.state.inner.lock();
+            let g = inner.lock();
             let has_gc_mutant = g.mutant_hooks.gc_deletes_uncompacted_ltx
                 || g.mutant_hooks.gc_deletes_live_unchanged_chunk
                 || g.mutant_hooks.disable_branch_pin_protection
@@ -13339,7 +13576,7 @@ impl S3SqliteDb {
                     g.page_index.clone(),
                     g.object_tags.clone(),
                     g.disk_cache.clone(),
-                    Arc::downgrade(&self.state.inner),
+                    Arc::downgrade(inner),
                     g.hotlist_enabled,
                     g.manifest_hot_ranges.clone(),
                     g.structural_pages.clone(),
@@ -13393,7 +13630,7 @@ impl S3SqliteDb {
                 &live_hot_pages,
             )
         } else {
-            self.state.inner.lock().compact_and_gc()
+            inner.lock().compact_and_gc()
         }
     }
 
@@ -13977,11 +14214,15 @@ unsafe extern "C" fn main_sync(file: *mut ffi::sqlite3_file, _flags: c_int) -> c
         if state.is_inherited() {
             return ffi::SQLITE_IOERR_FSYNC;
         }
-        let pages = {
-            let g = state.inner.lock();
+        let (pages, look) = {
+            let mut g = state.inner.lock();
             f.synced_after_failure = g.failed_sync_in_txn;
-            g.dirty_pages.dirty_pgnos()
+            let look = std::mem::take(&mut g.look_for_lease).then(|| (Arc::clone(&g.s3), g.write_lock_key()));
+            (g.dirty_pages.dirty_pgnos(), look)
         };
+        if let Some((s3, lock_key)) = look {
+            warn_if_others_use_the_lease(s3.as_ref(), &lock_key);
+        }
         let res = sync_commit_unlocked(&state.inner);
         if res.is_err() {
             let mut g = state.inner.lock();
@@ -14337,6 +14578,14 @@ unsafe extern "C" fn main_file_control(
                 }
                 return ffi::SQLITE_NOTFOUND;
             }
+            if name.eq_ignore_ascii_case("synchronous") && !unsafe { *az.add(2) }.is_null() {
+                let value = unsafe { CStr::from_ptr(*az.add(2)) }.to_string_lossy();
+                if turns_sync_off(&value) {
+                    // SQLite would never call `xSync` again, and that is where a commit is uploaded.
+                    warn!(prefix = %state.inner.lock().prefix, "PRAGMA synchronous = {value} is ignored: commits would not reach the bucket");
+                    return ffi::SQLITE_OK; // handled, so SQLite keeps its setting
+                }
+            }
             if name.eq_ignore_ascii_case("litebucket_flush") || name.eq_ignore_ascii_case("s3ltx_flush") {
                 return match flush_connection(file as usize, &state.inner) {
                     // Return SQLITE_NOTFOUND on success so SQLite emits a clean 0-column no-op
@@ -14354,8 +14603,7 @@ unsafe extern "C" fn main_file_control(
                         _ => ffi::SQLITE_IOERR,
                     };
                 }
-                let mut g = state.inner.lock();
-                return match g.compact_and_gc() {
+                return match S3SqliteDb::compact_without_lock(&state.inner) {
                     Ok(_) => ffi::SQLITE_NOTFOUND,
                     Err(VfsError::Fenced) => ffi::SQLITE_BUSY,
                     Err(_) => ffi::SQLITE_IOERR,
@@ -14382,6 +14630,18 @@ unsafe extern "C" fn main_file_control(
         ffi::SQLITE_NOTFOUND
     }))
     .unwrap_or(ffi::SQLITE_IOERR)
+}
+
+/// Whether SQLite takes this value of `PRAGMA synchronous` for `OFF`. As its `getSafetyLevel` does: a
+/// number counts modulo 8, and `7` is off as well.
+fn turns_sync_off(value: &str) -> bool {
+    let value = value.trim();
+    let digits: String = value.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        return ["off", "no", "false"].iter().any(|off| value.eq_ignore_ascii_case(off));
+    }
+    let n = digits.parse::<i32>().unwrap_or(0); // too large for SQLite is 0 as well
+    (n as u8).wrapping_add(1) & 7 <= 1
 }
 
 unsafe extern "C" fn main_sector_size(_file: *mut ffi::sqlite3_file) -> c_int {
@@ -15488,6 +15748,7 @@ fn open_dynamic_uri_state(
         publishing_commit: false,
         readers_drained: Arc::new(Condvar::new()),
         write_lease_enabled,
+        look_for_lease: !write_lease_enabled,
         write_lease_ttl_ms,
         node_id: format!("lv-{}", &uuid::Uuid::new_v4().to_string()[..12]),
         lease_held_until: None,
@@ -15720,7 +15981,7 @@ unsafe extern "C" fn vfs_open(
                     set_last_vfs_error(format!("open '{path}' failed: {e}"));
                     warn!(path = %path, error = %e, "s3ltx dynamic URI open failed");
                     if std::env::var_os("LITEBUCKET_DEBUG").is_some() {
-                        eprintln!("[s3ltx] dynamic URI open failed for '{path}': {e}");
+                        let _ = writeln!(std::io::stderr(), "[s3ltx] dynamic URI open failed for '{path}': {e}");
                     }
                     return ffi::SQLITE_CANTOPEN;
                 }
@@ -17933,6 +18194,7 @@ mod tests {
             fork_parent_prefix: None,
             fork_txid: None,
             last_ltx: None,
+            life: None,
         };
         let gc_res = gc_and_rollup_ltx_history_with_config(
             &store4,
@@ -19199,6 +19461,7 @@ mod tests {
             fork_parent_prefix: None,
             fork_txid: None,
             last_ltx: None,
+            life: None,
         };
         assert!(validate_snapshot_manifest(&base, "app/", false).is_ok());
 
@@ -19523,6 +19786,7 @@ mod tests {
             fork_parent_prefix: None,
             fork_txid: None,
             last_ltx: None,
+            life: None,
         };
         validate_snapshot_manifest(&manifest, "big/", false).unwrap();
     }
@@ -20263,6 +20527,7 @@ mod tests {
             fork_parent_prefix: None,
             fork_txid: None,
             last_ltx: None,
+            life: None,
         };
         store
             .put_object("ten-gb/manifest.json", serde_json::to_vec(&manifest).unwrap())

@@ -139,6 +139,65 @@ fn try_transfer_with_handoff(
     Err("busy_exhausted".to_string())
 }
 
+/// The transactions that a process would find if it started now.
+fn ids_in_the_bucket(s3: &Arc<SimulatedS3>) -> BTreeSet<i64> {
+    let ids = || -> Result<BTreeSet<i64>, Box<dyn std::error::Error>> {
+        let db = S3SqliteDb::open_with_store(s3.quiet_copy().oracle_view(), S3VfsOptions::new(PREFIX))?;
+        let mut ids = db.conn().prepare("SELECT id FROM ledger")?;
+        Ok(ids.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
+    };
+    ids().unwrap_or_default()
+}
+
+/// What a node has said OK to since the last answer of a flush.
+struct SinceFlush {
+    node: String,
+    ids: BTreeSet<i64>,
+    /// [`SimulatedS3::doubts`] at that answer.
+    doubts: u64,
+    /// `Fenced`, but nothing was lost: an upload was in doubt, and somebody took over before it was settled.
+    needless_reports: u64,
+}
+
+/// Flushes, and compares the answer with the bucket. The answer is about every commit since the last one. OK:
+/// all of them are there. `Fenced`: at least one isn't, but not which one.
+fn flush_and_check(
+    s3: &Arc<SimulatedS3>,
+    db: &S3SqliteDb,
+    label: &str,
+    since: &mut SinceFlush,
+    durable_ids: &mut BTreeSet<i64>,
+    rolled_back_ids: &mut BTreeSet<i64>,
+    violations: &mut Vec<String>,
+) -> Result<bool, VfsError> {
+    let told = db.flush();
+    let lost = matches!(told, Err(VfsError::Fenced));
+    if told.is_err() && !lost {
+        return told;
+    }
+    let doubts = s3.doubts(&since.node);
+    let in_doubt = std::mem::replace(&mut since.doubts, doubts) != doubts;
+    if since.ids.is_empty() {
+        return told;
+    }
+    let there = ids_in_the_bucket(s3);
+    let (kept, gone): (BTreeSet<_>, BTreeSet<_>) =
+        std::mem::take(&mut since.ids).into_iter().partition(|id| there.contains(id));
+    if lost && gone.is_empty() {
+        if in_doubt {
+            since.needless_reports += 1;
+        } else {
+            violations.push(format!("{label}: LOSS_REPORTED_BUT_NOTHING_LOST ids={kept:?}"));
+        }
+    }
+    if !lost && !gone.is_empty() {
+        violations.push(format!("{label}: LOSS_NOT_REPORTED ids={gone:?}"));
+    }
+    durable_ids.extend(kept);
+    rolled_back_ids.extend(gone);
+    told
+}
+
 fn verify_cold_invariants(
     s3: &Arc<SimulatedS3>,
     durable_ledger_ids: &BTreeSet<i64>,
@@ -267,6 +326,9 @@ pub fn run_write_lease_world(
 
     let mut durable_ids: BTreeSet<i64> = BTreeSet::new();
     let mut staged_per_node: Vec<BTreeSet<i64>> = vec![BTreeSet::new(); 3];
+    let mut since_flush: Vec<SinceFlush> = (0..3)
+        .map(|j| SinceFlush { node: format!("c{j}"), ids: BTreeSet::new(), doubts: 0, needless_reports: 0 })
+        .collect();
     let mut rolled_back_ids: BTreeSet<i64> = BTreeSet::new();
     let mut next_tx_id: i64 = 1;
     let mut migrated = false;
@@ -278,6 +340,7 @@ pub fn run_write_lease_world(
     let mut vacuums = 0u64;
 
     for step in 0..steps {
+        let label = format!("step={step}");
         let roll = rng.gen_range(100);
         let actor = rng.gen_range(3);
 
@@ -287,6 +350,8 @@ pub fn run_write_lease_world(
             nodes[actor] = open_sim_node(&s3, &format!("c{actor}"), mode, hooks).ok();
             frozen[actor] = false;
             staged_per_node[actor].clear();
+            since_flush[actor].ids.clear();
+            since_flush[actor].doubts = s3.doubts(&since_flush[actor].node);
             s3.set_faults(faults);
             trace.record(format!("step={step} respawn c{actor}"));
             continue;
@@ -297,17 +362,13 @@ pub fn run_write_lease_world(
             frozen[actor] = false;
             if let Some(ref db) = nodes[actor] {
                 let had_staged = !staged_per_node[actor].is_empty();
-                match db.flush() {
-                    Ok(true) => {
-                        durable_ids.extend(std::mem::take(&mut staged_per_node[actor]));
-                    }
-                    Ok(false) => {
-                        staged_per_node[actor].clear();
-                    }
+                match flush_and_check(
+                    &s3, db, &label, &mut since_flush[actor], &mut durable_ids, &mut rolled_back_ids, &mut violations,
+                ) {
+                    Ok(_) => staged_per_node[actor].clear(),
                     Err(VfsError::Fenced) => {
                         sigstop_fences += 1;
-                        // Stale zombie staged commits MUST NOT appear in S3!
-                        rolled_back_ids.extend(std::mem::take(&mut staged_per_node[actor]));
+                        staged_per_node[actor].clear();
                         if had_staged && db.stats().staged_pages != 0 {
                             violations.push(format!(
                                 "step {step}: ZOMBIE_STAGED_NOT_CLEARED c{actor}"
@@ -353,7 +414,10 @@ pub fn run_write_lease_world(
                     && let Some(ref p) = nodes[j]
                         && p.stats().staged_pages == 0 && !staged_per_node[j].is_empty() {
                             if p.was_fenced() {
-                                rolled_back_ids.extend(std::mem::take(&mut staged_per_node[j]));
+                                let there = ids_in_the_bucket(&s3);
+                                for id in std::mem::take(&mut staged_per_node[j]) {
+                                    if there.contains(&id) { &mut durable_ids } else { &mut rolled_back_ids }.insert(id);
+                                }
                             } else {
                                 durable_ids.extend(std::mem::take(&mut staged_per_node[j]));
                                 handoffs += 1;
@@ -363,6 +427,7 @@ pub fn run_write_lease_world(
             match xfer_res {
                 Ok(true) => {
                     commits_ok += 1;
+                    since_flush[actor].ids.insert(tx_id);
                     if mode == SyncMode::Strict
                         || nodes[actor]
                             .as_ref()
@@ -400,11 +465,11 @@ pub fn run_write_lease_world(
         } else if roll < 70 {
             // 3. Explicit durability flush (or cooperative graceful lease release!)
             if let Some(ref db) = nodes[actor] {
-                match db.flush() {
-                    Ok(flushed) => {
-                        if flushed || db.stats().staged_pages == 0 {
-                            durable_ids.extend(std::mem::take(&mut staged_per_node[actor]));
-                        }
+                match flush_and_check(
+                    &s3, db, &label, &mut since_flush[actor], &mut durable_ids, &mut rolled_back_ids, &mut violations,
+                ) {
+                    Ok(_) => {
+                        staged_per_node[actor].clear();
                         if rng.chance(500, 1000) {
                             db.release_write_lease();
                             handoffs += 1;
@@ -412,7 +477,7 @@ pub fn run_write_lease_world(
                     }
                     Err(VfsError::Fenced) => {
                         sigstop_fences += 1;
-                        rolled_back_ids.extend(std::mem::take(&mut staged_per_node[actor]));
+                        staged_per_node[actor].clear();
                     }
                     Err(_) => {}
                 }
@@ -449,10 +514,13 @@ pub fn run_write_lease_world(
                     if let Ok(true) = try_transfer_with_handoff(
                         &mut nodes, &frozen, thief, 1, 2, 5, tx_id, false, &mut violations,
                     ) {
+                        since_flush[thief].ids.insert(tx_id);
                         if let Some(ref tdb) = nodes[thief]
-                            && tdb.flush().is_ok() {
-                                durable_ids.extend(std::mem::take(&mut staged_per_node[thief]));
-                                durable_ids.insert(tx_id);
+                            && flush_and_check(
+                                &s3, tdb, &label, &mut since_flush[thief], &mut durable_ids, &mut rolled_back_ids, &mut violations,
+                            )
+                            .is_ok() {
+                                staged_per_node[thief].clear();
                                 // S3 has now advanced past frozen zombie `h`: clear its unflushed
                                 // staged tracker (note: if an earlier ambiguous PUT had already
                                 // committed some of those rows before SIGSTOP, they are already in S3
@@ -471,11 +539,13 @@ pub fn run_write_lease_world(
             for (j, p) in nodes.iter().enumerate() {
                 if j != actor && !frozen[j]
                     && let Some(pdb) = p {
-                        match pdb.flush() {
-                            Ok(_) => durable_ids.extend(std::mem::take(&mut staged_per_node[j])),
+                        match flush_and_check(
+                            &s3, pdb, &label, &mut since_flush[j], &mut durable_ids, &mut rolled_back_ids, &mut violations,
+                        ) {
+                            Ok(_) => staged_per_node[j].clear(),
                             Err(VfsError::Fenced) => {
                                 sigstop_fences += 1;
-                                rolled_back_ids.extend(std::mem::take(&mut staged_per_node[j]));
+                                staged_per_node[j].clear();
                             }
                             Err(_) => {}
                         }
@@ -491,8 +561,12 @@ pub fn run_write_lease_world(
                     )
                     .is_ok()
                 {
-                    if db.flush().is_ok() {
-                        durable_ids.extend(std::mem::take(&mut staged_per_node[actor]));
+                    if flush_and_check(
+                        &s3, db, &label, &mut since_flush[actor], &mut durable_ids, &mut rolled_back_ids, &mut violations,
+                    )
+                    .is_ok()
+                    {
+                        staged_per_node[actor].clear();
                     }
                     migrated = true;
                 }
@@ -504,11 +578,13 @@ pub fn run_write_lease_world(
             for (j, p) in nodes.iter().enumerate() {
                 if j != actor && !frozen[j]
                     && let Some(pdb) = p {
-                        match pdb.flush() {
-                            Ok(_) => durable_ids.extend(std::mem::take(&mut staged_per_node[j])),
+                        match flush_and_check(
+                            &s3, pdb, &label, &mut since_flush[j], &mut durable_ids, &mut rolled_back_ids, &mut violations,
+                        ) {
+                            Ok(_) => staged_per_node[j].clear(),
                             Err(VfsError::Fenced) => {
                                 sigstop_fences += 1;
-                                rolled_back_ids.extend(std::mem::take(&mut staged_per_node[j]));
+                                staged_per_node[j].clear();
                             }
                             Err(_) => {}
                         }
@@ -523,13 +599,19 @@ pub fn run_write_lease_world(
                         .is_ok()
                 });
                 if ok_ins {
-                    let _ = db.flush();
+                    let _ = flush_and_check(
+                        &s3, db, &label, &mut since_flush[actor], &mut durable_ids, &mut rolled_back_ids, &mut violations,
+                    );
                     let pages_before = db.stats().commit_pages;
                     if db.conn().execute("DELETE FROM scratch", []).is_ok()
                         && db.conn().execute_batch("VACUUM;").is_ok()
                     {
-                        if db.flush().is_ok() {
-                            durable_ids.extend(std::mem::take(&mut staged_per_node[actor]));
+                        if flush_and_check(
+                            &s3, db, &label, &mut since_flush[actor], &mut durable_ids, &mut rolled_back_ids, &mut violations,
+                        )
+                        .is_ok()
+                        {
+                            staged_per_node[actor].clear();
                         }
                         let pages_after = db.stats().commit_pages;
                         if pages_before > 20 && pages_after >= pages_before {
@@ -549,6 +631,7 @@ pub fn run_write_lease_world(
                 let victim_held_lease = victim.holds_write_lease();
                 drop(victim);
                 staged_per_node[actor].clear();
+                since_flush[actor].ids.clear();
                 frozen[actor] = false;
                 if victim_held_lease {
                     expire_write_lock_in_s3(&s3);
@@ -577,18 +660,9 @@ pub fn run_write_lease_world(
     for (j, node) in nodes.iter().enumerate() {
         if let Some(db) = node
             && !frozen[j] {
-                match db.flush() {
-                    Ok(true) => durable_ids.extend(std::mem::take(&mut staged_per_node[j])),
-                    Ok(false) => {
-                        if !db.was_fenced() {
-                            durable_ids.extend(std::mem::take(&mut staged_per_node[j]));
-                        }
-                    }
-                    Err(VfsError::Fenced) => {
-                        rolled_back_ids.extend(std::mem::take(&mut staged_per_node[j]));
-                    }
-                    Err(_) => {}
-                }
+                let _ = flush_and_check(
+                    &s3, db, "final_flush", &mut since_flush[j], &mut durable_ids, &mut rolled_back_ids, &mut violations,
+                );
                 db.release_write_lease();
             }
     }
@@ -616,6 +690,7 @@ pub fn run_write_lease_world(
             "sigstop_fences": sigstop_fences,
             "sigkills": sigkills,
             "vacuums": vacuums,
+            "needless_loss_reports": since_flush.iter().map(|s| s.needless_reports).sum::<u64>(),
             "migrated": migrated,
             "durable_txs": durable_ids.len(),
             "s3_412s": s3_stats.precondition_failures,

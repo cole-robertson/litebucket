@@ -34,7 +34,10 @@ LiteBucket turns stock upstream SQLite into a **branchable, versioned database**
 
 ## 3. Language Quickstarts (Local Native & Cloud VFS)
 
-### Node.js 24+ (`npm install litebucket`)
+### Node.js 24+
+
+**Not on npm yet, so don't run `npm install` with the bare name.** Download `litebucket-<version>.tgz` and the `litebucket-node-…` file for the platform from the [latest release](https://github.com/cole-robertson/litebucket/releases/latest), then `npm install ./litebucket-*.tgz`.
+
 ```js
 import { LocalBranchRepo, openDatabase } from 'litebucket';
 import { withBranch, openScopedDatabase, deferSideEffect, AgentStateBrancher } from 'litebucket/adapters';
@@ -62,7 +65,10 @@ const { prefix } = agent.fork('pr-42');
 agent.merge(prefix, { granularity: 'column', onConflict: 'fail', shredAfter: true });
 ```
 
-### Python 3.9+ (`pip install litebucket`)
+### Python 3.9+
+
+**Not on PyPI yet, so don't run `pip install` with the bare name.** Download the wheel for the platform from the [latest release](https://github.com/cole-robertson/litebucket/releases/latest), then `pip install ./litebucket-*.whl`.
+
 ```python
 import litebucket
 from litebucket.adapters import branch_context, open_scoped_database, defer_side_effect, AgentCheckpointStore
@@ -147,9 +153,11 @@ litebucket playground --memory
 
 ## 6. Key Rules & Gotchas
 - **Cloud `clone` and `gc-branches`:** Clones that v0.8.0 or an older release made of a branch with a TTL still have that TTL, and `gc-branches` deletes them when it runs out. Read `litebucket gc-branches --dry-run` before every real run, and run `litebucket ttl --prefix <clone> --clear` on each clone you want to keep.
+- **Cloud `shred`:** An interrupted `shred` leaves objects behind, and nothing else removes them. For a legal deletion, repeat `shred` until it reports success.
 - **Build on primitives (`BranchRepository` / `LocalBranchRepo` + `changeset`):** Use immutable changesets when applications own custom approval models (billing adjustments, draft publications, remediation requests); `DataPullRequest` is an optional workflow adapter on top.
 - **SQL invariant queries (`--validate-sql`):** Violation-detector semantics (like `PRAGMA foreign_key_check`) — returning 0 rows, `0`, or `NULL` **passes**; returning any non-zero integer or non-empty string rolls back the merge atomically inside `BEGIN IMMEDIATE` before `COMMIT`. Foreign keys (`PRAGMA foreign_keys = ON` + `PRAGMA foreign_key_check`) are enforced automatically on every merge.
 - **PITR timestamps:** Use `-10m`, `-2h`, `-7d`, or RFC3339 with `--at=-10m` (`=` required so CLI parsers don't treat `-10m` as a flag).
 - **Never call `flush_all_open_dbs()` in HTTP handlers** — use `flush_prefix()` / `with_durable_commit()` so the write lease stays held.
+- **All writers of a database must use the write lease** (Cloud VFS). Ruby and Laravel do by default; for Python, Node and Rust turn it on (`write_lease=True`, `writeLease: true`, or `LITEBUCKET_WRITE_LEASE=1`). Otherwise commits can be lost without an error. See `docs/CORRECTNESS.md`, section 3.
 - **For `sqlx-sqlite` (Rust):** Never construct raw `?prefix=` query strings; use `laravel_litebucket::database_url(...)` / `t.litebucket()`.
 - **Full reference:** `https://litebucket.dev/llms.txt` and `https://litebucket.dev/llms-full.txt`.

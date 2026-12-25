@@ -176,8 +176,9 @@ fn a_new_database_after_shred() {
     assert_eq!(name(&b, PREVIEW), Ok("new".into()));
 }
 
-/// Wherever `shred` stops, `gc-branches` finishes, or what is left can't be opened as a database: then
-/// the branch's own chunks stay and cost storage, as they did before.
+/// Wherever `shred` stops, the branch does not come back. `shred` deletes the manifest first, so gc no
+/// longer finds a branch whose `shred` stopped after that: what is left costs storage until the next
+/// `shred`, but it can't be opened.
 #[test]
 fn a_shred_that_stopped_halfway() {
     for allowed in 0.. {
@@ -191,9 +192,14 @@ fn a_shred_that_stopped_halfway() {
         let stopped = shred_prefix_with_store(b.clone(), PREVIEW).is_err();
         *b.deletions.lock() = None;
         gc(&b, None);
-        let left = b.keys("app/preview/");
-        assert!(left.iter().all(|k| k.starts_with("app/preview/snapshots/")), "after {allowed} deletions: {left:?}");
-        assert!(name(&b, PREVIEW).unwrap_err().contains("no such table"));
+        let mut o = S3VfsOptions::new(PREVIEW);
+        o.disk_cache_bytes = 0;
+        match S3SqliteDb::open_with_store(b.clone(), o) {
+            Ok(db) => assert_eq!(db.current_txid(), 0, "after {allowed} deletions"),
+            Err(e) => assert!(e.to_string().contains("no commits for txid"), "after {allowed} deletions: {e}"),
+        }
+        shred_prefix_with_store(b.clone(), PREVIEW).unwrap();
+        assert_eq!(b.keys("app/preview/"), Vec::<String>::new());
         assert_eq!(b.keys("app/main/branches/"), Vec::<String>::new());
         assert_eq!(name(&b, MAIN).unwrap(), "main");
         if !stopped {

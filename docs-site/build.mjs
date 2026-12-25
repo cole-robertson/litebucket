@@ -20,16 +20,16 @@ const SITE = 'https://litebucket.dev';
 const VERSION = '0.8.0'; // laravel-litebucket
 const CLI_VERSION = '0.6.0'; // litebucket
 const GEM_VERSION = '0.6.0'; // litebucket RubyGem
-const NODE_VERSION = '0.6.0'; // litebucket npm
-const PYTHON_VERSION = '0.6.0'; // litebucket PyPI
+const NODE_VERSION = '0.6.0'; // litebucket for Node.js
+const PYTHON_VERSION = '0.6.0'; // litebucket for Python
 const LINKS = {
   demo: 'https://demo.litebucket.dev',
   github: 'https://github.com/cole-robertson/litebucket',
   crates: 'https://crates.io/crates/laravel-litebucket',
   cratesCli: 'https://crates.io/crates/litebucket',
   rubygems: 'https://rubygems.org/gems/litebucket',
-  npm: 'https://www.npmjs.com/package/litebucket',
-  pypi: 'https://pypi.org/project/litebucket/',
+  // Not on npm or PyPI yet: the files are attached to each release.
+  releases: 'https://github.com/cole-robertson/litebucket/releases/latest',
   docsrs: 'https://docs.rs/laravel-litebucket',
   tenanted: 'https://tenanted.dev',
   laravelRust: 'https://github.com/laravel/rust-framework',
@@ -278,7 +278,7 @@ ${table(['Builder method', 'Default', 'What it controls'], [
   ['<code>hotlist(bool)</code>', '<code>true</code>', 'Persist page 1 + hottest L1 working-set pages (priority) + B-tree interior <code>hot_page_ranges</code> in <code>manifest.json</code> on compaction &amp; shutdown. Env: <code>LITEBUCKET_HOTLIST</code>.'],
   ['<code>refresh_interval_ms(u64)</code>', '<code>500</code>', 'Background catch-up interval for readers. Env: <code>LITEBUCKET_REFRESH_MS</code>.'],
   ['<code>compact_every(u64)</code>', '<code>16</code>', 'Auto-compact into snapshot chunks every N transactions; <code>0</code> disables. Env: <code>LITEBUCKET_COMPACT_EVERY</code>.'],
-  ['<code>retain_hours(u64)</code> / <code>retain_txids(u64)</code>', '<code>32</code> txids (VFS)', 'PITR history retention window by hours or transaction count. Env: <code>LITEBUCKET_RETAIN_HOURS</code> / <code>LITEBUCKET_RETAIN_TXIDS</code>.'],
+  ['<code>retain_hours(u64)</code> / <code>retain_txids(u64)</code>', '<code>32</code> txids (VFS)', 'How long commits stay in the bucket, by hours or transaction count. Env: <code>LITEBUCKET_RETAIN_HOURS</code> / <code>LITEBUCKET_RETAIN_TXIDS</code>.'],
   ['<code>shared_pool(bool)</code>', '<code>true</code>', 'Share L1/L2 caches across pooled connections in one process.'],
   ['<code>default_vfs(bool)</code>', '<code>litebucket://</code> URL', 'Force the process-default VFS on or off explicitly.'],
   ['<code>write_forwarding(bool)</code>', 'env', 'Force write forwarding on or off. On by default when <code>LITEBUCKET_ADVERTISE_ADDR</code> is set.'],
@@ -458,7 +458,7 @@ ${table(['Workload tier', 'Recommended config', 'Behavior'], [
   ['<strong>Multi-tenant SaaS</strong> (100s–50,000+ tenant DBs, TB total in R2)', 'Cloud VFS defaults (<code>ram_cache_mb=64</code>, <code>disk_cache_mb=0</code>, <code>warmup=auto</code>)', '1-RTT LZ4 inline boot for <code>&le;256 KB</code> DBs (~70–90 ms WAN), bounded shared L1 across tenants, zero cross-tenant warmup thrashing, 0 <code>/tmp</code> bloat.'],
   ['<strong>Single / few DBs &le; 500 MB</strong> (e.g. <code>flex-1gb</code> pod)', 'Cloud VFS <code>ram_cache_mb</code> &ge; DB size (<code>128–512</code>), <code>disk_cache_mb=0</code>, <code>warmup=auto</code>', 'Parallel HTTP/2 full-DB stream into L1 RAM (&lt;1 s cold start, &gt;99% L1 hit rate).'],
   ['<strong>Large DBs (1 GB – 50 GB+ indexed OLTP)</strong> on ephemeral pods', 'Cloud VFS <code>ram_cache_mb=256–1024</code>, <code>disk_cache_mb=0</code>, <code>warmup=auto</code>', '16 MB chunks (&lt;550 KB index RAM at 100 GB); warms active working set + B-tree into free L1; cold leaf miss = 1 &times; 4 KB Range GET (~20–40 ms). Avoid cold multi-GB scans or <code>VACUUM</code> on diskless pods.'],
-  ['<strong>10 GB – 100 GB+ monolithic DBs (scans, <code>VACUUM</code>) or heavy multi-writer OLTP</strong>', '<strong>VPS / Kamal NVMe (<code>litebucket replicate</code>)</strong> or <strong>Postgres</strong>', 'Native local NVMe speed + 1 s O(delta) WAL replication + O(dirty-chunk) compaction + 7d PITR; choose Postgres when concurrent multi-node write throughput exceeds single-primary SQLite.'],
+  ['<strong>10 GB – 100 GB+ monolithic DBs (scans, <code>VACUUM</code>) or heavy multi-writer OLTP</strong>', '<strong>VPS / Kamal NVMe (<code>litebucket replicate</code>)</strong> or <strong>Postgres</strong>', 'Native local NVMe speed + 1 s O(delta) WAL replication + O(dirty-chunk) compaction; choose Postgres when concurrent multi-node write throughput exceeds single-primary SQLite.'],
 ])}
 
 ${h3('writes', 'Writes: Batched or Strict')}
@@ -525,6 +525,7 @@ cargo run -- tenant:delete acme --force
 
 # Or any prefix directly
 cargo run -- sqlite:shred --prefix tenants/acme/main --yes`, 'bash')}
+${callout('Repeat it until it succeeds', '<p>An interrupted <code>shred</code> leaves objects behind, and nothing else removes them. For a legal deletion, repeat it until it reports success.</p>', 'warn')}
 ${callout('Versioned buckets', '<p>Shredding deletes every current object under the prefix and verifies none remain. If your bucket has object versioning enabled, the provider keeps noncurrent versions. Add a lifecycle rule that expires them so erasure is complete.</p>', 'warn')}
 <a class="family" href="${LINKS.tenanted}" rel="noopener"><span class="fam-logo">${TENANTED_LOGO}</span><span><strong>tenanted.dev</strong><span>Database-per-tenant multi-tenancy for Laravel for Rust: resolution, fail-closed guards, tenant-scoped cache, queues and files.</span></span>${ICON.arrow}</a>
 `);
@@ -562,7 +563,7 @@ ${h3('key-rotation', 'Zero-downtime key rotation')}
 </ol>
 `);
 
-section('pitr', 'PITR & cloning', 'Point-in-time recovery', 'Every commit is a <em>restore point</em>.',
+section('pitr', 'PITR & cloning', 'Point-in-time recovery', 'Go back to an <em>earlier commit</em>.',
   'History lives in the bucket as immutable frames. Query it, roll back to it, or fork it without downloading the database.',
   `
 ${h3('time-travel', 'Time-travel queries')}
@@ -578,9 +579,10 @@ ${code(`
 litebucket restore --prefix prod/main --at 2026-12-04T09:30:00Z
 
 # Or take a copy to inspect locally
-litebucket pull --prefix prod/main --at=-1h -o before-incident.sqlite3`, 'bash')}
+litebucket pull --prefix prod/main --at=-10m -o before-incident.sqlite3`, 'bash')}
 <p>Restore never rewrites history. It reads the database as it was and commits that state as the next transaction, <code>head + 1</code>. Everything after it is still in the bucket, so a restore can itself be undone. <code>sqlite:restore</code> is the Artisan equivalent.</p>
-<p>In <strong>Disk WAL replication</strong>, 7 days of wall-clock PITR history are retained by default (<code>LITEBUCKET_RETAIN_HOURS=168</code>): L0 frames roll up into immutable <strong>5-minute L1</strong> and <strong>1-hour L2</strong> frames via <code>If-None-Match: *</code> with O(log N) retention GC. In <strong>Cloud VFS</strong> mode, 32 transactions are kept by default (set <code>LITEBUCKET_RETAIN_HOURS</code> for a time-based window).</p>
+<p><strong>Known problem: a restore usually reaches back only to the last compaction.</strong> <code>replicate</code> compacts after 64 uploads, the Cloud VFS after 16 commits. In a test of 12 days with the default 7 days of retention, a database with a write every two minutes could go back 1.5 hours at most, and one with a write every hour 32 hours at most. Older points are still listed, but restoring them stops with an error; none gave wrong data. The newest state is not affected. If you need older states, keep regular copies made with <code>litebucket pull</code>, and check them.</p>
+<p><code>LITEBUCKET_RETAIN_HOURS</code> (<code>168</code> in Disk WAL replication, off in Cloud VFS mode) and <code>LITEBUCKET_RETAIN_TXIDS</code> (<code>32</code>) say how long commits stay in the bucket. In Disk WAL replication, L0 frames roll up into immutable <strong>5-minute L1</strong> and <strong>1-hour L2</strong> frames via <code>If-None-Match: *</code>.</p>
 
 ${h3('cloning', 'Zero-copy clones &amp; 1-PUT virtual CoW branches')}
 ${code(`
@@ -614,6 +616,16 @@ LITEBUCKET_ADVERTISE_ADDR=http://10.0.1.42:8080`, 'dotenv', '.env')}
 </ul>
 <p>With several LiteBucket databases in one process, scope forwarding with <code>b.write_forwarding_prefix("prod/main")</code>. <code>write_owner_addr()</code> returns the current lease holder, or <code>None</code> when it's this replica.</p>
 
+${h3('write-lease', 'All writers must use the write lease')}
+<p>If one process uses the write lease, <strong>every process that writes to the same database has to</strong>. Ruby and Laravel do by default. Python, Node and Rust don't. Otherwise the process with the lease can say OK to commits that are then lost, without an error.</p>
+<ul>
+  <li><strong>Python:</strong> <code>litebucket.open_database("myapp/primary", write_lease=True)</code></li>
+  <li><strong>Node:</strong> <code>openDatabase('myapp/primary', { writeLease: true })</code>, then <code>PRAGMA busy_timeout = 5000</code></li>
+  <li><strong>Rust:</strong> <code>opts.write_lease = true</code></li>
+  <li><strong>Everything but Rust:</strong> <code>LITEBUCKET_WRITE_LEASE=1</code>, or <code>&amp;write_lease=1</code> in the URI</li>
+</ul>
+<p><code>litebucket merge</code>, <code>changeset apply</code>, <code>restore</code>, <code>rekey</code>, <code>promote</code> and <code>push --force</code> write without the lease: stop the app's writes first. Don't suspend a machine with a process that writes. <a href="https://github.com/cole-robertson/litebucket/blob/main/docs/CORRECTNESS.md#3-all-writers-of-a-database-must-use-the-write-lease">What exactly happens, and every command</a>.</p>
+
 ${h3('metrics', 'Prometheus metrics &amp; cold-path diagnostics')}
 ${code(SNIP_METRICS, 'rust', 'src/http/metrics.rs')}
 <p><code>metrics_prometheus()</code> renders live Prometheus exposition text for every open LiteBucket database in the process, including L1/L2 cache hits &amp; misses, hotlist pages warmed (<code>litebucket_hotlist_pages_warmed</code>), <code>PageIndex</code> footprint, singleflight-coalesced cold faults (<code>litebucket_singleflight_coalesced_total</code>), S3/R2 Range GET latency histograms (<code>litebucket_s3_range_get_duration_ms_{bucket,sum,count}</code> across <code>10..1000 ms</code> buckets), and cold random-scatter warnings (<code>litebucket_cold_scatter_warnings_total</code>, paired with a rate-limited <code>tracing::warn!</code> when &ge; 50 uncoalesced 1-page cold misses hit S3 within 1 s). For structured access, use <code>all_open_dbs_stats()</code>.</p>
@@ -625,7 +637,7 @@ section('cli', 'CLI & Artisan', 'Operations', 'Operate it from <em>anywhere</em>
 ${h3('cli-commands', 'The <code>litebucket</code> CLI')}
 ${code(`cargo install litebucket`, 'bash')}
 ${table(['Command', 'What it does'], [
-  ['<code>litebucket replicate [storage_dir]</code>', 'Zero-config WAL replicator &amp; supervisor (auto-discovers <code>production.sqlite3</code>, <code>tenants/</code>, and <code>litebucket.lock</code> with 1s sync + 7-day PITR retention + immutable L1/L2 rollups + <code>SIGTERM</code> zero-RPO final WAL drain). Ships directly in the Ruby gem as <code>bundle exec litebucket-replicate</code>.'],
+  ['<code>litebucket replicate [storage_dir]</code>', 'Zero-config WAL replicator &amp; supervisor (auto-discovers <code>production.sqlite3</code>, <code>tenants/</code>, and <code>litebucket.lock</code> with 1s sync + immutable L1/L2 rollups + <code>SIGTERM</code> zero-RPO final WAL drain). Ships directly in the Ruby gem as <code>bundle exec litebucket-replicate</code>.'],
   ['<code>litebucket doctor</code>', 'Proves the bucket enforces <code>If-None-Match: *</code> and <code>If-Match</code>, serves Range reads, and reports round-trip times.'],
   ['<code>litebucket push [--prefix p] [--force] app.sqlite3</code>', 'Uploads an existing SQLite file as a LiteBucket database.'],
   ['<code>litebucket pull [--prefix p] [--txid N | --at ts] -o out.sqlite3</code>', 'Downloads a consistent copy, optionally from the past.'],
@@ -880,7 +892,7 @@ ${table(['Variable', 'Default', 'Purpose'], [
   ['<code>LITEBUCKET_DISK</code>', 'default attached bucket', 'Optional disk name selector when multiple buckets are attached via <code>LARAVEL_CLOUD_DISK_CONFIG</code>.'],
   ['<code>LITEBUCKET_PREFIX</code>', 'from <code>DATABASE_URL</code> or <code>app/db</code>', 'Optional override when not using <code>DATABASE_URL=litebucket://...</code>.'],
   ['<code>LITEBUCKET_SYNC_MODE</code>', '<code>batched</code>', '<code>batched</code> or <code>strict</code> (Cloud VFS).'],
-  ['<code>LITEBUCKET_WRITE_LEASE</code>', '<code>1</code>', 'Fenced single-writer lease (Cloud VFS).'],
+  ['<code>LITEBUCKET_WRITE_LEASE</code>', '<code>1</code> (Ruby, Laravel)<br><code>0</code> (others)', 'Fenced single-writer lease (Cloud VFS). <a href="#write-lease">All writers of a database must use it</a>.'],
   ['<code>LITEBUCKET_FLUSH_INTERVAL_MS</code>', '<code>100</code>', 'Fallback flush timer in Batched mode.'],
   ['<code>LITEBUCKET_FLUSH_MAX_PAGES</code>', '<code>64</code>', 'Flush synchronously once this many pages are staged.'],
   ['<code>LITEBUCKET_RAM_CACHE_MB</code>', '<code>64</code>', 'Process-wide shared L1 RAM page cache budget across all open DBs/tenants; <code>0</code> disables.'],
@@ -893,8 +905,8 @@ ${table(['Variable', 'Default', 'Purpose'], [
   ['<code>LITEBUCKET_REFRESH_MS</code>', '<code>500</code>', 'Background catch-up interval on active standbys.'],
   ['<code>LITEBUCKET_STANDBY_IDLE_SECS</code>', '<code>30</code>', 'Pause background standby polling after N idle seconds (<code>0</code> disables).'],
   ['<code>LITEBUCKET_COMPACT_EVERY</code>', '<code>16</code>', 'Auto-compact every N transactions.'],
-  ['<code>LITEBUCKET_RETAIN_TXIDS</code>', '<code>32</code>', 'Transactions kept for PITR during GC.'],
-  ['<code>LITEBUCKET_RETAIN_HOURS</code>', '<code>168</code> (Disk) / off (VFS)', 'Wall-clock PITR retention window in hours (<code>168</code> = 7 days with 5m L1 / 1h L2 rollups).'],
+  ['<code>LITEBUCKET_RETAIN_TXIDS</code>', '<code>32</code>', 'Transactions that cleanup always keeps.'],
+  ['<code>LITEBUCKET_RETAIN_HOURS</code>', '<code>168</code> (Disk) / off (VFS)', 'Hours that commits stay in the bucket (<code>168</code> = 7 days). Restores usually reach back only to the last compaction, see <a href="#restore">Known problem</a>.'],
   ['<code>LITEBUCKET_ENCRYPTION_KEY</code>', 'off', 'AES-256-GCM key: 64-char hex, base64, or <code>pass:</code> (600k PBKDF2).'],
   ['<code>LITEBUCKET_ENCRYPTION_ENVELOPE</code>', 'off', 'Wrap a random per-DB DEK in <code>manifest.json</code> so future KEK rotations take 1 S3 PUT (<code>rekey --envelope</code>).'],
   ['<code>LITEBUCKET_AWS_IMDS</code>', 'off', 'Enable EC2 IMDSv2 dynamic IAM credentials (ECS Task Roles &amp; EKS IRSA auto-detect automatically).'],
@@ -1057,8 +1069,7 @@ ${css}
         <li><a href="${LINKS.docsrs}" rel="noopener">API reference (docs.rs)</a></li>
         <li><a href="${LINKS.crates}" rel="noopener">crates.io</a></li>
         <li><a href="${LINKS.rubygems}" rel="noopener">RubyGems</a></li>
-        <li><a href="${LINKS.npm}" rel="noopener">npm (Node 24)</a></li>
-        <li><a href="${LINKS.pypi}" rel="noopener">PyPI (Python 3)</a></li>
+        <li><a href="${LINKS.releases}" rel="noopener">Node 24 &amp; Python 3 (release files)</a></li>
         <li><a href="${LINKS.github}" rel="noopener">GitHub</a></li>
         <li><a href="/llms.txt">llms.txt</a></li>
       </ul>
@@ -1081,8 +1092,7 @@ ${sectionHtml}
       <li><a href="${LINKS.crates}" rel="noopener">laravel-litebucket (crates.io)</a></li>
       <li><a href="${LINKS.cratesCli}" rel="noopener">litebucket CLI (crates.io)</a></li>
       <li><a href="${LINKS.rubygems}" rel="noopener">litebucket (RubyGems)</a></li>
-      <li><a href="${LINKS.npm}" rel="noopener">litebucket (npm)</a></li>
-      <li><a href="${LINKS.pypi}" rel="noopener">litebucket (PyPI)</a></li>
+      <li><a href="${LINKS.releases}" rel="noopener">Node.js &amp; Python (release files)</a></li>
       <li><a href="${LINKS.github}" rel="noopener">GitHub</a></li>
     </ul></div>
     <div class="footer-col"><h4>Resources</h4><ul>
@@ -1095,7 +1105,7 @@ ${sectionHtml}
       <li><a href="/llms-full.txt">llms-full.txt</a></li>
     </ul></div>
   </div>
-  <div class="footer-base"><span>laravel-litebucket v${VERSION} · litebucket CLI v${CLI_VERSION} · RubyGem v${GEM_VERSION} · npm v${NODE_VERSION} · PyPI v${PYTHON_VERSION}</span><span>Not an official Laravel project.</span></div>
+  <div class="footer-base"><span>laravel-litebucket v${VERSION} · litebucket CLI v${CLI_VERSION} · RubyGem v${GEM_VERSION} · Node.js v${NODE_VERSION} · Python v${PYTHON_VERSION}</span><span>Not an official Laravel project.</span></div>
 </footer>
 
 <div class="search-overlay" id="search" hidden>

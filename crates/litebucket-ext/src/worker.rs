@@ -317,9 +317,10 @@ pub unsafe extern "C" fn litebucket_worker_main() -> c_int {
     }
 
     // Ctrl-C and many service managers signal the whole group. The app decides when we stop, and we
-    // still have its last commits to upload after that.
+    // still have its last commits to upload after that. The same if it dies without reading our answer.
     // SAFETY: ignoring a signal installs no handler.
     unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
         libc::signal(libc::SIGINT, libc::SIG_IGN);
         libc::signal(libc::SIGTERM, libc::SIG_IGN);
     }

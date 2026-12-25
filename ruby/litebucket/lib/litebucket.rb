@@ -854,7 +854,7 @@ module LiteBucket
       raise "liblitebucket does not export litebucket_shred_prefix (upgrade liblitebucket.so)" unless fn
 
       deleted = fn.call(prefix.to_s)
-      raise "LiteBucket.shred_prefix!(#{prefix.inspect}) failed" if deleted < 0
+      raise "LiteBucket.shred_prefix!(#{prefix.inspect}) failed. #{last_error}" if deleted < 0
 
       deleted
     end

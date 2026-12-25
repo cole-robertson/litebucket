@@ -1,4 +1,10 @@
-# LiteBucket for Python (`pip install litebucket`)
+# LiteBucket for Python
+
+**Not on PyPI yet.** Download the wheel for your platform from the [latest release](https://github.com/cole-robertson/litebucket/releases/latest), then:
+
+```sh
+pip install ./litebucket-*.whl
+```
 
 Durable SQLite directly on S3 & Cloudflare R2 for Python 3.10+ (FastAPI, Django, AI agent sandboxes, scripts) — zero sidecar process, zero proxy, zero runtime dependencies.
 
@@ -18,6 +24,8 @@ litebucket.branch("myapp/primary", "myapp/agent-run-42")
 ```
 
 **When `commit()` raises, roll back, then run the whole transaction again.** `with conn:` rolls back by itself. In SQLAlchemy, `with Session(engine) as s, s.begin():` does too, but `with Session(engine) as s: ... s.commit()` does not: call `s.rollback()` there.
+
+**Does another process write to the same database?** Then all of them must use the write lease. Ruby and Laravel do by default, Python doesn't: `litebucket.open_database("myapp/primary", write_lease=True)`, or `LITEBUCKET_WRITE_LEASE=1`. Otherwise commits can be lost without an error. [What exactly happens](https://github.com/cole-robertson/litebucket/blob/main/docs/CORRECTNESS.md#3-all-writers-of-a-database-must-use-the-write-lease)
 
 ## Local overlays
 

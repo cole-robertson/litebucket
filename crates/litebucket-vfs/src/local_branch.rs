@@ -29,14 +29,15 @@ use sha2::{Digest, Sha256};
 
 use crate::logical::{
     ChangesetApplyMode, ChangesetApprovalBinding, DirtyScopeHint, LogicalChangeset,
-    LogicalMergeOptions, MergeConflict, PageMerkleIndex, PageMerkleStats, SqliteSandboxMode,
-    SqliteTableAccessPolicy, TableDiffEntry, TableRowDiff, apply_merge_plan_body_and_validate,
+    LogicalMergeOptions, LogicalMergePlan, MergeConflict, MergeRowOp, PageMerkleIndex,
+    PageMerkleStats, SqliteSandboxMode, SqliteTableAccessPolicy, TableDiffEntry, TableRowDiff,
+    apply_merge_plan_body_and_validate,
     build_logical_changeset, check_virtual_table_changes, compute_dirty_scope_from_modified_pages,
     diff_connections_scoped, diff_open_sqlite_files, install_query_budget,
     install_sqlite_authorizer, install_sqlite_authorizer_with_policy, invert_logical_changeset,
-    merge_dirty_scopes, plan_changeset_against_target, plan_three_way_merge,
+    merge_dirty_scopes, only_write_the_plan, plan_changeset_against_target, plan_three_way_merge,
     plan_three_way_merge_inner, quote_sql_ident, read_sqlite_file_page, read_sqlite_header,
-    verify_foreign_keys_in_tx, widen_non_rowid_pk_scopes,
+    widen_non_rowid_pk_scopes,
 };
 use crate::local_snapshot::borrow_main_file;
 use crate::ops::format_ts_iso;
@@ -1057,6 +1058,8 @@ impl LocalBranchRepo {
             )));
         }
 
+        let snapshot;
+        let mut from_rev_id = from_rev_id;
         let cat = self.open_catalog()?;
         let exists: bool = cat
             .query_row(
@@ -1073,27 +1076,69 @@ impl LocalBranchRepo {
                 ))));
             }
             drop(cat);
+            if from_branch == clean {
+                return Err(VfsError::S3(S3Error::Config(format!(
+                    "local branch '{clean}' cannot be replaced by a copy of itself"
+                ))));
+            }
+            // Take the snapshot before the old branch goes. If the source is missing or damaged, or the
+            // disk is full, the old branch is still there.
+            snapshot = match from_rev_id {
+                Some(rid) => self.get_revision(rid)?,
+                None => self.checkpoint(from_branch, Some(&format!("fork:{clean}")))?,
+            };
+            from_rev_id = Some(&snapshot.rev_id);
             self.shred_branch(&clean)?;
         } else {
             drop(cat);
         }
 
-        // Capture (or reuse identical clean) immutable base revision snapshot!
-        let base_rev = match from_rev_id {
-            Some(rid) => self.get_revision(rid)?,
-            None => {
-                let reusable = self.try_reuse_unchanged_head_rev(from_branch)?;
-                match reusable {
-                    Some(rev) => rev,
-                    None => self.checkpoint(from_branch, Some(&format!("fork:{clean}")))?,
+        self.retry_if_removed(|made| {
+            // Capture (or reuse identical clean) immutable base revision snapshot!
+            let base_rev = match from_rev_id {
+                Some(rid) => self.get_revision(rid)?,
+                None => {
+                    let rev = match self.try_reuse_unchanged_head_rev(from_branch)? {
+                        Some(rev) => rev,
+                        None => self.checkpoint(from_branch, Some(&format!("fork:{clean}")))?,
+                    };
+                    *made = rev.rev_id.clone();
+                    rev
                 }
-            }
-        };
+            };
+            self.fork_from(from_branch, &clean, base_rev, ttl_secs)
+        })
+    }
 
+    /// Run `attempt`, which stores the id of the revision it made. `gc` and `prune` may remove that
+    /// one before anything in the catalog needs it. Then start over with a new one.
+    fn retry_if_removed<T>(
+        &self,
+        mut attempt: impl FnMut(&mut String) -> Result<T, VfsError>,
+    ) -> Result<T, VfsError> {
+        let mut tries = 0;
+        loop {
+            let mut made = String::new();
+            let res = attempt(&mut made);
+            tries += 1;
+            if res.is_ok() || made.is_empty() || tries == 5 || self.get_revision(&made).is_ok() {
+                return res;
+            }
+        }
+    }
+
+    /// Create the branch `clean` from the revision `base_rev`.
+    fn fork_from(
+        &self,
+        from_branch: &str,
+        clean: &str,
+        base_rev: LocalRevisionInfo,
+        ttl_secs: Option<u64>,
+    ) -> Result<LocalBranchInfo, VfsError> {
         // Fork the writable branch file directly from the immutable base snapshot (instant reflink
         // on APFS/Btrfs/XFS with 0 bytes copied, or fast clean copy on ext4!).
         let dst_path = self.branches_dir().join(format!("{clean}.sqlite3"));
-        let _ = remove_sqlite_and_sidecars(&dst_path);
+        remove_sqlite_and_sidecars(&dst_path).map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
         let (strategy, bytes_copied) =
             clone_immutable_snapshot_to_writable(Path::new(&base_rev.snapshot_path), &dst_path)?;
 
@@ -1102,9 +1147,10 @@ impl LocalBranchRepo {
         let expires_at_ms = ttl.map(|s| now_ms.saturating_add((s as i64).saturating_mul(1_000)));
 
         let cat = self.open_catalog()?;
-        cat.execute(
+        // One statement, so `gc` and `prune` see the branch or the branch sees them.
+        let recorded = cat.execute(
             "INSERT OR REPLACE INTO branches (name, path, parent_branch, fork_rev_id, head_rev_id, strategy, bytes_copied, ttl_secs, expires_at_ms, created_at_ms, status)
-             VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8, ?9, 'active')",
+             SELECT ?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8, ?9, 'active' WHERE EXISTS (SELECT 1 FROM revisions WHERE rev_id = ?4)",
             params![
                 clean,
                 dst_path.display().to_string(),
@@ -1117,9 +1163,13 @@ impl LocalBranchRepo {
                 now_ms
             ],
         )?;
+        if recorded == 0 {
+            let _ = remove_sqlite_and_sidecars(&dst_path);
+            return Err(revision_removed(&[&base_rev.rev_id]));
+        }
 
         Ok(LocalBranchInfo {
-            name: clean,
+            name: clean.to_string(),
             path: dst_path.display().to_string(),
             parent_branch: Some(from_branch.to_string()),
             fork_rev_id: Some(base_rev.rev_id.clone()),
@@ -1726,13 +1776,12 @@ impl LocalBranchRepo {
             cb();
         }
 
-        // 3. P0-04: Enable PRAGMA foreign_keys = ON *outside* the transaction (SQLite ignores
-        //    PRAGMA foreign_keys changes inside BEGIN!), then acquire BEGIN IMMEDIATE.
+        // 3. No triggers or cascades, then acquire BEGIN IMMEDIATE.
         let prev_fk: i64 = target_conn
             .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))
             .unwrap_or(0);
-        target_conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-        target_conn.execute_batch("BEGIN IMMEDIATE; PRAGMA defer_foreign_keys = ON;")?;
+        only_write_the_plan(&target_conn)?;
+        target_conn.execute_batch("BEGIN IMMEDIATE;")?;
 
         // Check in-target idempotency table FIRST inside BEGIN IMMEDIATE!
         if let Some(idem_key) = idempotency_key {
@@ -2033,8 +2082,9 @@ impl LocalBranchRepo {
         }
 
         // Reclaim auto-created `fork:*` ancestor snapshots no longer pinned by any active branch or open PR!
-        let mut reclaimed_revisions = 0usize;
-        let cat = self.open_catalog()?;
+        // In one transaction, or a branch recorded after we read the branches would lose its revision.
+        let mut cat = self.open_catalog()?;
+        let cat = cat.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut pinned_revs: BTreeSet<String> = BTreeSet::new();
         {
             let mut s = cat.prepare(
@@ -2094,14 +2144,16 @@ impl LocalBranchRepo {
                 }
             }
         }
-        for (rid, sp) in orphan_revs {
-            reclaimed_revisions += 1;
-            if !dry_run {
-                let _ = fs::remove_file(&sp);
-                let _ = cat.execute("DELETE FROM revisions WHERE rev_id = ?1", params![rid]);
-            }
-        }
+        let reclaimed_revisions = orphan_revs.len();
         if !dry_run {
+            for (rid, _) in &orphan_revs {
+                cat.execute("DELETE FROM revisions WHERE rev_id = ?1", params![rid])?;
+            }
+            cat.commit()?;
+            // Only now. A `gc` that dies before the commit must not have taken any files.
+            for (_, sp) in &orphan_revs {
+                let _ = fs::remove_file(sp);
+            }
             self.sweep_orphan_tmp_files();
         }
 
@@ -2413,6 +2465,30 @@ impl LocalBranchRepo {
         bound_opts: &LogicalMergeOptions,
         allowed_tables: Option<BTreeSet<String>>,
     ) -> Result<LocalChangesetRecord, VfsError> {
+        self.retry_if_removed(|made| {
+            self.try_create_changeset(
+                branch_name,
+                target_branch,
+                base_rev_override,
+                apply_mode,
+                bound_opts,
+                allowed_tables.clone(),
+                made,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_create_changeset(
+        &self,
+        branch_name: &str,
+        target_branch: &str,
+        base_rev_override: Option<&str>,
+        apply_mode: ChangesetApplyMode,
+        bound_opts: &LogicalMergeOptions,
+        allowed_tables: Option<BTreeSet<String>>,
+        made: &mut String,
+    ) -> Result<LocalChangesetRecord, VfsError> {
         let cat = self.open_catalog()?;
         let (br_parent, br_fork_rev, br_created_at_ms): (Option<String>, Option<String>, i64) = cat
             .query_row(
@@ -2457,6 +2533,7 @@ impl LocalBranchRepo {
         let base_rev = self.get_revision(&base_rev_id)?;
         let id = format!("cs-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
         let source_rev = self.checkpoint(branch_name, Some(&format!("changeset:{id}")))?;
+        *made = source_rev.rev_id.clone();
         let base_path = PathBuf::from(&base_rev.snapshot_path);
         let source_path = PathBuf::from(&source_rev.snapshot_path);
 
@@ -2498,9 +2575,10 @@ impl LocalBranchRepo {
         let tx = cat.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Its base, its content and its name must all have come from one and the same branch.
         check_same_branch(&tx, branch_name, br_created_at_ms)?;
-        tx.execute(
+        let recorded = tx.execute(
             "INSERT INTO changesets (id, branch_name, target_branch, base_rev_id, source_rev_id, source_sha256, changeset_sha256, status, invertible, rows_inserted, rows_updated, rows_deleted, payload_json, created_at_ms, applied_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'open', ?8, ?9, ?10, ?11, ?12, ?13, NULL)",
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, 'open', ?8, ?9, ?10, ?11, ?12, ?13, NULL
+             WHERE EXISTS (SELECT 1 FROM revisions WHERE rev_id = ?4) AND EXISTS (SELECT 1 FROM revisions WHERE rev_id = ?5)",
             params![
                 id,
                 branch_name,
@@ -2519,6 +2597,9 @@ impl LocalBranchRepo {
         )?;
         tx.commit()?;
         drop(cat);
+        if recorded == 0 {
+            return Err(revision_removed(&[&base_rev.rev_id, &source_rev.rev_id]));
+        }
 
         self.record_audit(
             "local",
@@ -2705,8 +2786,8 @@ impl LocalBranchRepo {
             });
         }
 
-        c_sim.execute_batch("PRAGMA foreign_keys = ON;")?;
-        c_sim.execute_batch("BEGIN IMMEDIATE; PRAGMA defer_foreign_keys = ON;")?;
+        only_write_the_plan(&c_sim)?;
+        c_sim.execute_batch("BEGIN IMMEDIATE;")?;
         let res = apply_merge_plan_body_and_validate(&c_sim, &plan, &opts.validate_sql);
         let _ = c_sim.execute_batch("ROLLBACK;");
 
@@ -3643,65 +3724,40 @@ impl LocalBranchRepo {
             }
         }
 
-        // 5. Apply restored rows into the isolated repair branch inside BEGIN IMMEDIATE with
-        //    PRAGMA foreign_keys = ON + PRAGMA foreign_key_check + validate_sql!
+        // 5. Write the rows into the isolated repair branch. A row that is still there is updated, never
+        //    replaced: that would delete it first, with everything that refers to it.
         let mut tables_touched_set: BTreeSet<String> = BTreeSet::new();
-        repair_conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-        repair_conn.execute_batch("BEGIN IMMEDIATE; PRAGMA defer_foreign_keys = ON;")?;
-        let apply_res: Result<(), VfsError> = (|| {
-            for (tbl, pk_vals) in &to_restore {
-                let Some(h_snap) = hist_snaps.get(tbl) else {
-                    continue;
-                };
-                let Some(row_vals) = h_snap.rows.get(pk_vals) else {
-                    continue;
-                };
-                tables_touched_set.insert(tbl.clone());
-                let qtable = quote_sql_ident(tbl);
-                let mut col_list = Vec::with_capacity(h_snap.columns.len() + 1);
-                let mut params_v: Vec<rusqlite::types::Value> =
-                    Vec::with_capacity(row_vals.len() + 1);
-                if h_snap.uses_rowid
-                    && let Some(rid) = pk_vals.first()
-                {
-                    col_list.push("_rowid_".to_string());
-                    params_v.push(rid.to_rusqlite());
+        let mut plan = LogicalMergePlan::default();
+        for (tbl, pk_vals) in &to_restore {
+            let (Some(h_snap), Some(l_snap)) = (hist_snaps.get(tbl), live_snaps.get(tbl)) else {
+                continue;
+            };
+            let Some(row_vals) = h_snap.rows.get(pk_vals) else {
+                continue;
+            };
+            tables_touched_set.insert(tbl.clone());
+            plan.ops.push(if l_snap.rows.contains_key(pk_vals) {
+                MergeRowOp::Update {
+                    table: tbl.clone(),
+                    columns: h_snap.columns.clone(),
+                    pk_columns: h_snap.pk_columns.clone(),
+                    uses_rowid: h_snap.uses_rowid,
+                    pk_values: pk_vals.clone(),
+                    values: row_vals.clone(),
                 }
-                for c in &h_snap.columns {
-                    col_list.push(quote_sql_ident(c));
+            } else {
+                MergeRowOp::Insert {
+                    table: tbl.clone(),
+                    columns: h_snap.columns.clone(),
+                    uses_rowid: h_snap.uses_rowid,
+                    rowid: pk_vals.first().cloned(),
+                    values: row_vals.clone(),
                 }
-                for v in row_vals {
-                    params_v.push(v.to_rusqlite());
-                }
-                let placeholders = vec!["?"; params_v.len()].join(", ");
-                let sql = format!(
-                    "INSERT OR REPLACE INTO {qtable} ({}) VALUES ({placeholders})",
-                    col_list.join(", ")
-                );
-                repair_conn.execute(&sql, rusqlite::params_from_iter(params_v))?;
-            }
-            verify_foreign_keys_in_tx(&repair_conn)?;
-            for (idx, v_sql) in req.validate_sql.iter().enumerate() {
-                let mut stmt = repair_conn.prepare(v_sql)?;
-                let mut rows = stmt.query([])?;
-                if let Some(row) = rows.next()? {
-                    let first: rusqlite::types::Value = row.get(0)?;
-                    let violated = match &first {
-                        rusqlite::types::Value::Null => false,
-                        rusqlite::types::Value::Integer(i) => *i != 0,
-                        rusqlite::types::Value::Real(f) => *f != 0.0,
-                        rusqlite::types::Value::Text(s) => !s.trim().is_empty(),
-                        rusqlite::types::Value::Blob(b) => !b.is_empty(),
-                    };
-                    if violated {
-                        return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
-                            "selective recovery rejected by SQL invariant #{idx}"
-                        ))));
-                    }
-                }
-            }
-            Ok(())
-        })();
+            });
+        }
+        only_write_the_plan(&repair_conn)?;
+        repair_conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let apply_res = apply_merge_plan_body_and_validate(&repair_conn, &plan, &req.validate_sql);
         if let Err(e) = apply_res {
             let _ = repair_conn.execute_batch("ROLLBACK;");
             drop(repair_conn);
@@ -3806,8 +3862,8 @@ impl LocalBranchRepo {
         let prev_fk: i64 = target_conn
             .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))
             .unwrap_or(0);
-        target_conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-        target_conn.execute_batch("BEGIN IMMEDIATE; PRAGMA defer_foreign_keys = ON;")?;
+        only_write_the_plan(&target_conn)?;
+        target_conn.execute_batch("BEGIN IMMEDIATE;")?;
         let plan = match plan_changeset_against_target(&target_conn, &inv, opts) {
             Ok(p) => p,
             Err(e) => {
@@ -4381,6 +4437,13 @@ fn file_is_missing(path: &Path) -> bool {
     path.try_exists().is_ok_and(|exists| !exists)
 }
 
+fn revision_removed(rev_ids: &[&str]) -> VfsError {
+    VfsError::S3(S3Error::NotFound(format!(
+        "gc or prune has just removed a revision this command needs ({}); try again",
+        rev_ids.join(" or ")
+    )))
+}
+
 fn missing_file_error(path: &Path) -> VfsError {
     VfsError::S3(S3Error::NotFound(format!("database file '{}' is missing", path.display())))
 }
@@ -4418,13 +4481,15 @@ fn check_same_branch(
 }
 
 fn remove_sqlite_and_sidecars(path: &Path) -> std::io::Result<()> {
-    let _ = fs::remove_file(path);
-    let mut wal = path.as_os_str().to_os_string();
-    wal.push("-wal");
-    let _ = fs::remove_file(PathBuf::from(wal));
-    let mut shm = path.as_os_str().to_os_string();
-    shm.push("-shm");
-    let _ = fs::remove_file(PathBuf::from(shm));
+    // SQLite takes a `-wal` or `-journal` that stays for one of the next file with this name.
+    for suffix in ["", "-wal", "-journal", "-shm"] {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(suffix);
+        match fs::remove_file(PathBuf::from(name)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
     Ok(())
 }
 
