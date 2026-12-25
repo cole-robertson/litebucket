@@ -1167,12 +1167,43 @@ fn list_non_user_rootpages(
 ///   If ANY modified page remains unaccounted for (for instance, an in-place `sqlite3_blob_write`
 ///   or freelist-reused overflow-page edit whose owning leaf page stayed byte-identical), returns
 ///   `None` so callers fall back safely to full scans with zero false negatives!
+///
+/// A table with more than 64 separate ranges, or a third of its leaves changed, is read in full.
 pub fn compute_dirty_scope_from_modified_pages<F1, F2>(
     base_conn: &Connection,
     other_conn: &Connection,
     modified_pages: &BTreeSet<u32>,
     read_base_page: F1,
     read_other_page: F2,
+) -> Option<DirtyScopeHint>
+where
+    F1: Fn(u32) -> Option<Vec<u8>>,
+    F2: Fn(u32) -> Option<Vec<u8>>,
+{
+    compute_dirty_scope_with_max_ranges(
+        base_conn,
+        other_conn,
+        modified_pages,
+        read_base_page,
+        read_other_page,
+        REMOTE_MAX_RANGES,
+    )
+}
+
+/// Every range is one more seek. Over the network each can be a round trip, so databases on S3 and
+/// overlays give up on ranges early. Local files have no such limit: see
+/// `local_branch::compute_local_dirty_scope`.
+const REMOTE_MAX_RANGES: usize = 64;
+
+/// [`compute_dirty_scope_from_modified_pages`] with the caller's own limit on ranges per table.
+/// Past it, or once a third of a table's leaves changed, the table is read in full.
+pub(crate) fn compute_dirty_scope_with_max_ranges<F1, F2>(
+    base_conn: &Connection,
+    other_conn: &Connection,
+    modified_pages: &BTreeSet<u32>,
+    read_base_page: F1,
+    read_other_page: F2,
+    max_ranges: usize,
 ) -> Option<DirtyScopeHint>
 where
     F1: Fn(u32) -> Option<Vec<u8>>,
@@ -1277,7 +1308,9 @@ where
                         }
                         let merged = merge_rowid_ranges(ranges);
                         let total_leaves = b_map.len().max(o_map.len()).max(1);
-                        let scope = if merged.len() > 64 || dirty_leaf_count * 3 >= total_leaves {
+                        let scope = if merged.len() > max_ranges
+                            || dirty_leaf_count * 3 >= total_leaves
+                        {
                             TableRowScope::Full
                         } else {
                             TableRowScope::RowidRanges(merged)
@@ -1434,7 +1467,15 @@ where
 }
 
 /// Union two [`DirtyScopeHint`]s (used for 3-way merge: `base↔target ∪ base↔branch`).
-pub fn merge_dirty_scopes(mut a: DirtyScopeHint, b: DirtyScopeHint) -> DirtyScopeHint {
+pub fn merge_dirty_scopes(a: DirtyScopeHint, b: DirtyScopeHint) -> DirtyScopeHint {
+    merge_dirty_scopes_with_max_ranges(a, b, REMOTE_MAX_RANGES)
+}
+
+pub(crate) fn merge_dirty_scopes_with_max_ranges(
+    mut a: DirtyScopeHint,
+    b: DirtyScopeHint,
+    max_ranges: usize,
+) -> DirtyScopeHint {
     for tbl in b.dirty_tables {
         a.dirty_tables.insert(tbl);
     }
@@ -1449,7 +1490,7 @@ pub fn merge_dirty_scopes(mut a: DirtyScopeHint, b: DirtyScopeHint) -> DirtyScop
             (Some(TableRowScope::RowidRanges(mut r1)), TableRowScope::RowidRanges(r2)) => {
                 r1.extend(r2);
                 let merged = merge_rowid_ranges(r1);
-                if merged.len() > 64 {
+                if merged.len() > max_ranges {
                     a.row_scopes.insert(tbl, TableRowScope::Full);
                 } else {
                     a.row_scopes.insert(tbl, TableRowScope::RowidRanges(merged));
@@ -1477,7 +1518,7 @@ pub(crate) fn read_table_snapshots_from_conn_scoped(
     only_tables: Option<&BTreeSet<String>>,
     row_scopes: Option<&BTreeMap<String, TableRowScope>>,
 ) -> Result<BTreeMap<String, TableSnapshot>, VfsError> {
-    read_table_snapshots(conn, only_tables, row_scopes, None)
+    read_table_snapshots(conn, only_tables, row_scopes, None, &BTreeMap::new())
 }
 
 /// Does the table have a column of its own called `_rowid_`? Then that name no longer means the row's
@@ -1498,6 +1539,7 @@ fn read_table_snapshots(
     only_tables: Option<&BTreeSet<String>>,
     row_scopes: Option<&BTreeMap<String, TableRowScope>>,
     changeset: Option<&LogicalChangeset>,
+    lookups: &BTreeMap<String, KeyLookup<'_>>,
 ) -> Result<BTreeMap<String, TableSnapshot>, VfsError> {
     let meta = list_user_tables_meta(conn)?;
     let mut out = BTreeMap::new();
@@ -1542,7 +1584,11 @@ fn read_table_snapshots(
         let narrowed_ranges: Option<&[(i64, i64)]> = if !is_without_rowid && !has_literal_rowid_col
         {
             match row_scopes.and_then(|m| m.get(&name)) {
-                Some(TableRowScope::RowidRanges(r)) if !r.is_empty() => Some(r.as_slice()),
+                Some(TableRowScope::RowidRanges(r))
+                    if !r.is_empty() && !lookups.contains_key(&name) =>
+                {
+                    Some(r.as_slice())
+                }
                 _ => None,
             }
         } else {
@@ -1566,8 +1612,11 @@ fn read_table_snapshots(
         } else {
             select_cols
         };
+        // A key only means the same thing under the same table definition. After a schema change on
+        // this side, read the whole table.
+        let lookup = lookups.get(&name).filter(|l| l.ddl == ddl);
         let mut query = format!("SELECT {projection} FROM {qname}");
-        if changeset.is_some() {
+        if changeset.is_some() || lookup.is_some() {
             let predicates = pk_columns
                 .iter()
                 .map(|c| format!("{} = ?", quote_sql_ident(c)))
@@ -1594,7 +1643,11 @@ fn read_table_snapshots(
                 };
                 // SQLite permits NULLs in ordinary PRIMARY KEY columns, including
                 // multiple indistinguishable keys. Never collapse them in the map.
-                if pk.contains(&SqlVal::Null) || rows.insert(pk, values).is_some() {
+                // A lookup may find one row twice: `=` follows the key's collation, so 'a' and 'A'
+                // can be the same row.
+                if pk.contains(&SqlVal::Null)
+                    || (rows.insert(pk, values).is_some() && lookup.is_none())
+                {
                     return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
                         "cannot safely address NULL or duplicate primary key in {name:?}"
                     ))));
@@ -1621,6 +1674,12 @@ fn read_table_snapshots(
                     }
                     collect(row_stmt.query(rusqlite::params_from_iter(key))?)?;
                 }
+            }
+        } else if let Some(lookup) = lookup {
+            for key in &lookup.keys {
+                collect(
+                    row_stmt.query(rusqlite::params_from_iter(key.iter().map(SqlVal::to_rusqlite)))?,
+                )?;
             }
         } else if let Some(ranges) = narrowed_ranges {
             for &(lo, hi) in ranges {
@@ -2108,83 +2167,48 @@ pub(crate) fn check_virtual_table_changes(
     Ok(conflicts)
 }
 
-/// For any dirty table currently narrowed to [`TableRowScope::RowidRanges`], verify that its
-/// primary key is a pure SQLite `_rowid_` alias (`uses_rowid` or single `INTEGER PRIMARY KEY`
-/// without `DESC` or `WITHOUT ROWID`). If not (e.g. `TEXT PRIMARY KEY` or composite PK), widen
-/// ONLY that table's scope to [`TableRowScope::Full`] so concurrent target inserts with colliding
-/// non-integer primary keys at a different `_rowid_` can never be missed when planning strictly
-/// from a `base -> branch` dirty scope.
-pub(crate) fn widen_non_rowid_pk_scopes(
-    conn: &Connection,
-    scope: &mut DirtyScopeHint,
-) -> Result<(), VfsError> {
-    let narrowed_tables: Vec<String> = scope
-        .dirty_tables
-        .iter()
-        .filter(|t| matches!(scope.row_scopes.get(*t), Some(TableRowScope::RowidRanges(_))))
-        .cloned()
-        .collect();
-    if narrowed_tables.is_empty() {
-        return Ok(());
+/// Is the primary key of `table` the `_rowid_` itself (no primary key, or a true `INTEGER PRIMARY
+/// KEY`)? Then a row has the same `_rowid_` in every copy of the database. With any other key (TEXT,
+/// composite, `INT`, `INTEGER ... DESC`, WITHOUT ROWID) the same key can sit at another `_rowid_`.
+fn is_keyed_by_rowid(conn: &Connection, table: &str, ddl: &str) -> Result<bool, VfsError> {
+    let norm_ddl = ddl
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_uppercase();
+    if norm_ddl.contains("WITHOUT ROWID") || has_rowid_column(conn, table)? {
+        return Ok(false);
     }
-    let meta = list_user_tables_meta(conn)?;
-    for name in narrowed_tables {
-        let Some((ddl, _)) = meta.get(&name) else {
-            scope.row_scopes.insert(name, TableRowScope::Full);
-            continue;
-        };
-        let norm_ddl = ddl
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_ascii_uppercase();
-        if norm_ddl.contains("WITHOUT ROWID") {
-            scope.row_scopes.insert(name, TableRowScope::Full);
-            continue;
-        }
-        let qname = quote_sql_ident(&name);
-        let mut stmt = conn.prepare(&format!("PRAGMA table_info({qname})"))?;
-        let col_meta: Vec<(String, String, i64)> = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2).unwrap_or_default(),
-                    r.get::<_, i64>(5)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(stmt);
+    let mut stmt = conn.prepare("SELECT type FROM pragma_table_info(?1) WHERE pk > 0")?;
+    let pk_types: Vec<String> =
+        stmt.query_map([table], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    Ok(pk_types.is_empty()
+        || (pk_types.len() == 1
+            && pk_types[0].trim().eq_ignore_ascii_case("INTEGER")
+            // A true INTEGER PRIMARY KEY alias has no separate PK index.
+            // This also handles comments and variations of PRIMARY KEY DESC.
+            && !conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_index_list(?1) WHERE origin='pk')",
+                [table],
+                |r| r.get::<_, bool>(0),
+            )?))
+}
 
-        let has_literal_rowid_col = col_meta
-            .iter()
-            .any(|(c, _, _)| c.eq_ignore_ascii_case("_rowid_"));
-        let mut pk_cols: Vec<(i64, &str)> = col_meta
-            .iter()
-            .filter(|(_, _, pk)| *pk > 0)
-            .map(|(_, ty, pk)| (*pk, ty.as_str()))
-            .collect();
-        pk_cols.sort_by_key(|(pk, _)| *pk);
+/// How a merge finds the target's version of the rows that the branch changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TargetRows {
+    /// The row ranges cover `base -> target` as well as `base -> branch`: read the same ranges.
+    SameRanges,
+    /// The row ranges come from `base -> branch` alone. They hold in `target` only for tables that
+    /// are keyed by `_rowid_`. In any other table the target may have the same key at another
+    /// `_rowid_`, outside every range, so look up each key the branch changed.
+    ByKey,
+}
 
-        let is_pure_rowid_pk = if has_literal_rowid_col {
-            false
-        } else if pk_cols.is_empty() {
-            true
-        } else {
-            pk_cols.len() == 1
-                && pk_cols[0].1.trim().eq_ignore_ascii_case("INTEGER")
-                // A true INTEGER PRIMARY KEY alias has no separate PK index.
-                // This also handles comments and variations of PRIMARY KEY DESC.
-                && !conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM pragma_index_list(?1) WHERE origin='pk')",
-                    [&name], |r| r.get::<_, bool>(0),
-                )?
-        };
-
-        if !is_pure_rowid_pk {
-            scope.row_scopes.insert(name, TableRowScope::Full);
-        }
-    }
-    Ok(())
+/// The keys to look up in one table.
+struct KeyLookup<'a> {
+    ddl: &'a str,
+    keys: Vec<&'a Vec<SqlVal>>,
 }
 
 /// Compute a pure logical 3-way merge plan from `(base_conn, target_conn, branch_conn)`.
@@ -2202,7 +2226,14 @@ pub fn plan_three_way_merge(
     branch_conn: &Connection,
     opts: &LogicalMergeOptions,
 ) -> Result<LogicalMergePlan, VfsError> {
-    plan_three_way_merge_inner(base_conn, target_conn, branch_conn, opts, true)
+    plan_three_way_merge_inner(
+        base_conn,
+        target_conn,
+        branch_conn,
+        opts,
+        true,
+        TargetRows::SameRanges,
+    )
 }
 
 pub(crate) fn plan_three_way_merge_inner(
@@ -2211,6 +2242,7 @@ pub(crate) fn plan_three_way_merge_inner(
     branch_conn: &Connection,
     opts: &LogicalMergeOptions,
     check_virtual_tables: bool,
+    target_rows: TargetRows,
 ) -> Result<LogicalMergePlan, VfsError> {
     let base_meta = list_user_tables_meta(base_conn)?;
     let target_meta = list_user_tables_meta(target_conn)?;
@@ -2231,15 +2263,45 @@ pub(crate) fn plan_three_way_merge_inner(
         opts.dirty_tables_hint.as_ref(),
         opts.dirty_row_scopes_hint.as_ref(),
     )?;
-    let target_snaps = read_table_snapshots_from_conn_scoped(
-        target_conn,
-        opts.dirty_tables_hint.as_ref(),
-        opts.dirty_row_scopes_hint.as_ref(),
-    )?;
     let branch_snaps = read_table_snapshots_from_conn_scoped(
         branch_conn,
         opts.dirty_tables_hint.as_ref(),
         opts.dirty_row_scopes_hint.as_ref(),
+    )?;
+    // Below, a key that is the same in base and branch leaves the target as it is, whatever the
+    // target holds. So the changed keys are all the merge needs to know about.
+    let mut lookups: BTreeMap<String, KeyLookup<'_>> = BTreeMap::new();
+    if target_rows == TargetRows::ByKey {
+        for (name, scope) in opts.dirty_row_scopes_hint.iter().flatten() {
+            if *scope == TableRowScope::Full {
+                continue;
+            }
+            let (Some(b), Some(br), Some((t_ddl, _))) =
+                (base_snaps.get(name), branch_snaps.get(name), target_meta.get(name))
+            else {
+                continue;
+            };
+            if is_keyed_by_rowid(base_conn, name, &b.ddl)?
+                && is_keyed_by_rowid(target_conn, name, t_ddl)?
+            {
+                continue;
+            }
+            let added = br.rows.keys().filter(|pk| !b.rows.contains_key(*pk));
+            let keys = b
+                .rows
+                .keys()
+                .chain(added)
+                .filter(|pk| b.rows.get(*pk) != br.rows.get(*pk))
+                .collect();
+            lookups.insert(name.clone(), KeyLookup { ddl: &b.ddl, keys });
+        }
+    }
+    let target_snaps = read_table_snapshots(
+        target_conn,
+        opts.dirty_tables_hint.as_ref(),
+        opts.dirty_row_scopes_hint.as_ref(),
+        None,
+        &lookups,
     )?;
 
     let mut scan_tables: BTreeSet<String> = BTreeSet::new();
@@ -4095,7 +4157,8 @@ pub fn plan_changeset_against_target(
     for tc in &cs.table_changes {
         filter.insert(tc.table.clone());
     }
-    let target_snaps = read_table_snapshots(target_conn, Some(&filter), None, Some(cs))?;
+    let target_snaps =
+        read_table_snapshots(target_conn, Some(&filter), None, Some(cs), &BTreeMap::new())?;
 
     let mut ops = Vec::new();
     let mut conflicts = Vec::new();

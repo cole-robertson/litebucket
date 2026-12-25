@@ -14,9 +14,9 @@ use litebucket_vfs::rusqlite::{Connection, params};
 
 use litebucket_vfs::local_branch::compute_local_dirty_scope;
 use litebucket_vfs::{
-    LocalBranchRepo, LogicalMergeOptions, MergeConflict, MergeConflictPolicy, MergeGranularity,
-    RecoverSelectiveRequest, TableRowScope, VfsError, apply_merge_plan_atomic,
-    build_logical_changeset, diff_connections, invert_logical_changeset,
+    LocalBranchRepo, LocalMergeReport, LogicalMergeOptions, MergeBarrierHooks, MergeConflict,
+    MergeConflictPolicy, MergeGranularity, RecoverSelectiveRequest, TableRowScope, VfsError,
+    apply_merge_plan_atomic, build_logical_changeset, diff_connections, invert_logical_changeset,
     plan_changeset_against_target, plan_three_way_merge,
 };
 
@@ -280,7 +280,7 @@ fn oracle(seed: u64) -> usize {
 
     // Edits on the branch, and other edits on main.
     let amounts = [1, 12, 80, 110, 140];
-    let n = amounts[rng.below(5) as usize];
+    let n = amounts[(seed % 5) as usize];
     let collide = seed.is_multiple_of(3);
     let work = PathBuf::from(repo.branch("main", "work", None, None, false).unwrap().path);
     edit(&work, &mut rng, n, (!collide).then_some(0), "b");
@@ -429,7 +429,7 @@ fn oracle(seed: u64) -> usize {
 /// Seeds are split over several tests so that they run side by side.
 fn seeds(range: std::ops::Range<u64>) {
     let widest = range.map(oracle).max().unwrap();
-    assert!(widest > 0, "no table was ever narrowed: this oracle compared full reads with full reads");
+    assert!(widest > 64, "never more than {widest} ranges: this oracle must go far past the old cap");
 }
 
 macro_rules! oracle_tests {
@@ -527,5 +527,366 @@ fn a_column_named_rowid_is_never_used_to_narrow() {
         Connection::open(&work.path).unwrap().execute("UPDATE t SET v = 'new' WHERE id = 1000", []).unwrap();
         let cs = repo.create_changeset("work", "main", None).unwrap();
         assert_eq!(cs.rows_updated, 1, "{column}");
+    }
+}
+
+/// A small repository: `sql` seeds main, then `work` is branched from it.
+fn small_repo(sql: &str) -> (Dir, PathBuf, LocalBranchRepo, PathBuf) {
+    let dir = Dir::new();
+    let db = dir.0.join("app.sqlite3");
+    Connection::open(&db)
+        .unwrap()
+        .execute_batch(&format!("PRAGMA page_size = 512; PRAGMA journal_mode = WAL; BEGIN; {sql}; COMMIT;"))
+        .unwrap();
+    let (repo, _) = LocalBranchRepo::init(&db).unwrap();
+    let work = repo.branch("main", "work", None, None, false).unwrap().path.into();
+    (dir, db, repo, work)
+}
+/// 2,000 rows (hundreds of leaves) for `INSERT INTO t`.
+fn rows(select: &str) -> String {
+    format!(
+        "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 2000)
+         INSERT INTO t SELECT {select} FROM s"
+    )
+}
+fn exec(path: &Path, sql: &str) {
+    Connection::open(path).unwrap().execute_batch(sql).unwrap();
+}
+fn one<T: litebucket_vfs::rusqlite::types::FromSql>(path: &Path, sql: &str) -> T {
+    Connection::open(path).unwrap().query_row(sql, [], |r| r.get(0)).unwrap()
+}
+fn merge(repo: &LocalBranchRepo) -> Result<LocalMergeReport, VfsError> {
+    repo.merge("work", "main", None, &LogicalMergeOptions::default())
+}
+
+/// The reason merges used to read whole tables with TEXT keys: the target can hold the branch's key
+/// at a rowid that is outside every range the branch changed.
+#[test]
+fn same_text_or_composite_key_at_another_rowid_is_still_a_conflict() {
+    for (table, key) in [
+        ("CREATE TABLE t (k TEXT PRIMARY KEY, v TEXT, pad TEXT)", "'new'"),
+        ("CREATE TABLE t (k TEXT, k2 INT DEFAULT 7, v TEXT, pad TEXT, PRIMARY KEY (k, k2))", "'new'"),
+        ("CREATE TABLE t (k INT PRIMARY KEY, v TEXT, pad TEXT)", "-5"),
+        ("CREATE TABLE t (k INTEGER PRIMARY KEY DESC, v TEXT, pad TEXT)", "-5"),
+    ] {
+        let fill = rows("i, 'v', hex(zeroblob(60))").replace("INTO t", "INTO t (k, v, pad)");
+        let (_dir, db, repo, work) = small_repo(&format!("{table}; {fill}"));
+        exec(&work, &format!("INSERT INTO t (k, v) VALUES ({key}, 'branch')"));
+        exec(&db, &rows("i + 5000, 'v', 'later rows'").replace("INTO t", "INTO t (k, v, pad)"));
+        exec(&db, &format!("INSERT INTO t (k, v) VALUES ({key}, 'main')"));
+        let r = merge(&repo).unwrap();
+        assert!(!r.applied, "{table}");
+        assert_eq!(r.conflicts.len(), 1, "{table}");
+        assert_eq!(r.conflicts[0].kind, "row_insert_insert", "{table}");
+        // The same row on both sides is no conflict.
+        exec(&db, &format!("UPDATE t SET v = 'branch' WHERE k = {key}"));
+        assert_eq!(merge(&repo).unwrap().mode, "noop", "{table}");
+    }
+}
+
+/// `=` follows the key's collation, so one target row can answer two lookups.
+#[test]
+fn changing_only_the_case_of_a_nocase_key_merges() {
+    let (_dir, db, repo, work) = small_repo(&format!(
+        "CREATE TABLE t (k TEXT COLLATE NOCASE PRIMARY KEY, v TEXT, pad TEXT); {}",
+        rows("'key' || i, 'v', hex(zeroblob(60))")
+    ));
+    exec(&work, "UPDATE t SET k = 'KEY1000' WHERE k = 'key1000'");
+    let plan = |repo: &LocalBranchRepo| {
+        repo.merge("work", "main", None, &LogicalMergeOptions { dry_run: true, ..Default::default() }).unwrap()
+    };
+    let r = plan(&repo);
+    assert_eq!((r.rows_inserted, r.rows_deleted, r.conflicts.len()), (1, 1, 0));
+    // An edit on main to the same row is seen through either spelling.
+    exec(&db, "UPDATE t SET v = 'main' WHERE k = 'key1000'");
+    let r = plan(&repo);
+    assert_eq!(r.conflicts.len(), 1);
+    assert_eq!(r.conflicts[0].kind, "row_update_delete");
+}
+
+/// `id INTEGER PRIMARY KEY` is the rowid, `id INT PRIMARY KEY` is not. When main was rebuilt from the
+/// first to the second, the branch's rowid ranges say nothing about main's rows. Before, the delete
+/// below was silently lost.
+#[test]
+fn a_target_rebuilt_without_the_rowid_alias_still_gets_every_change() {
+    let (_dir, db, repo, work) = small_repo(&format!(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT, pad TEXT); {}",
+        rows("i, 'v', hex(zeroblob(60))")
+    ));
+    exec(&work, "DELETE FROM t WHERE id = 10; UPDATE t SET v = 'branch' WHERE id = 1000");
+    exec(
+        &db,
+        "CREATE TABLE t2 (id INT PRIMARY KEY, v TEXT, pad TEXT);
+         INSERT INTO t2 SELECT * FROM t ORDER BY id DESC; DROP TABLE t; ALTER TABLE t2 RENAME TO t;",
+    );
+    let r = merge(&repo).unwrap();
+    assert!(r.applied, "{:?}", r.conflicts);
+    assert_eq!((r.rows_deleted, r.rows_updated), (1, 1));
+    assert_eq!(one::<i64>(&db, "SELECT COUNT(*) FROM t WHERE id = 10"), 0);
+    assert_eq!(one::<String>(&db, "SELECT v FROM t WHERE id = 1000"), "branch");
+}
+
+/// Somebody commits to the branch while it is being merged. That commit is merged in full or not at
+/// all, also when only one of its rows lies in a range the branch had already changed.
+#[test]
+fn a_commit_to_the_branch_during_its_merge_is_never_merged_in_part() {
+    for key in ["INTEGER PRIMARY KEY", "TEXT PRIMARY KEY"] {
+        let (_dir, db, repo, work) = small_repo(&format!(
+            "CREATE TABLE t (id {key}, v TEXT, pad TEXT); {}",
+            rows("i, 'v', hex(zeroblob(60))")
+        ));
+        exec(&work, "UPDATE t SET v = 'branch' WHERE id = '1000'");
+        let write = || exec(&work, "UPDATE t SET v = 'late' WHERE id IN ('1001', '3')");
+        let hooks = MergeBarrierHooks {
+            on_after_target_snapshot_before_lock: Some(&write),
+            ..Default::default()
+        };
+        let r = repo.merge_with_hooks("work", "main", None, &LogicalMergeOptions::default(), &hooks).unwrap();
+        assert!(r.applied);
+        assert_eq!(one::<String>(&db, "SELECT v FROM t WHERE id = '1000'"), "branch");
+        let late: i64 = one(&db, "SELECT COUNT(*) FROM t WHERE v = 'late'");
+        assert!(late == 0 || late == 2, "{key}: {late} of 2 rows of one transaction were merged");
+    }
+}
+
+/// SQLite allows NULL in a TEXT or composite key, and such a row can't be addressed. It only stands
+/// in the way when the branch changed that row.
+#[test]
+fn a_null_key_blocks_a_merge_only_when_that_row_changed() {
+    let (_dir, db, repo, work) = small_repo(&format!(
+        "CREATE TABLE t (k TEXT PRIMARY KEY, v TEXT, pad TEXT); {}; INSERT INTO t VALUES (NULL, 'v', 'p')",
+        rows("'key' || i, 'v', hex(zeroblob(60))")
+    ));
+    exec(&work, "UPDATE t SET v = 'branch' WHERE k = 'key1000'");
+    let r = merge(&repo).unwrap();
+    assert_eq!((r.applied, r.rows_updated), (true, 1));
+    assert_eq!(one::<i64>(&db, "SELECT COUNT(*) FROM t WHERE v = 'branch'"), 1);
+    assert_eq!(one::<i64>(&db, "SELECT COUNT(*) FROM t WHERE k IS NULL"), 1);
+
+    exec(&work, "UPDATE t SET v = 'branch' WHERE k IS NULL");
+    let err = merge(&repo).unwrap_err().to_string();
+    assert!(err.contains("NULL or duplicate primary key"), "{err}");
+}
+
+/// 100 scattered rows are more than 64 separate ranges. That was once the limit for local files, and
+/// past it every command read the whole table: `merge` while it held the write lock. Nothing else
+/// notices when the limit comes back, because the results stay right.
+///
+/// So this table has a tripwire: an untouched row whose text is not valid UTF-8. Reading that row
+/// fails, whoever reads it and however the ranges are found.
+#[test]
+fn a_hundred_scattered_rows_never_read_the_whole_table() {
+    for (table, key) in [
+        ("CREATE TABLE t (k INTEGER PRIMARY KEY, v TEXT, pad TEXT)", "i"),
+        ("CREATE TABLE t (k TEXT PRIMARY KEY, v TEXT, pad TEXT)", "printf('key-%05d', i)"),
+    ] {
+        let fill = rows(&format!("{key}, 'v', hex(zeroblob(60))")).replace("i < 2000", "i < 3000");
+        let (_dir, db, repo, work) = small_repo(&format!(
+            "{table}; {fill}; UPDATE t SET v = CAST(x'ff' AS TEXT) WHERE _rowid_ = 1516"
+        ));
+        exec(&work, "UPDATE t SET v = 'new' WHERE _rowid_ % 30 = 0");
+        let ro = |p: &Path| Connection::open(p).unwrap();
+        let ok = |what: &str, r: Result<usize, VfsError>| match r {
+            Ok(changed) => assert_eq!(changed, 100, "{what}: {table}"),
+            Err(e) => panic!("{what} read rows that did not change: {e}\n{table}"),
+        };
+
+        // The tripwire works: without ranges, the same comparison fails.
+        assert!(diff_connections(Some(&ro(&db)), Some(&ro(&work)), true, true, 10, None).is_err());
+
+        let opts = LogicalMergeOptions::default();
+        let dry = LogicalMergeOptions { dry_run: true, ..Default::default() };
+        ok("diff", repo.diff("main", "work", true, true, 10).map(|d| d.row_diffs[0].modified));
+        let cs = repo.create_changeset("work", "main", None);
+        let id = cs.as_ref().map(|c| c.id.clone()).unwrap_or_default();
+        ok("changeset create", cs.map(|c| c.rows_updated));
+        let valid = repo.validate_changeset(&id, &opts);
+        ok("changeset validate", valid.map(|v| if v.valid { 100 } else { 0 }));
+        ok("merge --dry-run", repo.merge("work", "main", None, &dry).map(|r| r.rows_updated));
+        let before = repo.checkpoint("main", None).unwrap().rev_id;
+        ok("merge", repo.merge("work", "main", None, &opts).map(|r| r.rows_updated));
+        let after = repo.checkpoint("main", None).unwrap().rev_id;
+        let recovered = repo.recover_selective(&RecoverSelectiveRequest {
+            from_rev_id: before.clone(),
+            target_branch: "main".into(),
+            repair_branch_name: None,
+            tables: vec![],
+            row_pks: BTreeMap::new(),
+            include_modified: true,
+            include_fk_dependencies: true,
+            validate_sql: vec![],
+            ttl_secs: None,
+            actor: None,
+        });
+        ok("recover", recovered.map(|r| r.rows_recovered));
+        ok("revert", repo.revert_revisions(&before, &after, "main", &opts).map(|r| r.rows_updated));
+        assert_eq!(one::<i64>(&db, "SELECT COUNT(*) FROM t WHERE v = 'v'"), 2999);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The branch goes away while it is being merged. `missing_branch_file` covers this for one small
+// table. Here 120 scattered rows change in each of two tables with hundreds of leaves, one keyed by
+// TEXT, so that the merge compares pages by path, reads many ranges and looks up keys.
+// ---------------------------------------------------------------------------------------------
+
+const RACE_ROWS: i64 = 3000;
+const RACE_CHANGED: i64 = 120;
+
+/// Change every 25th row of both tables, in one transaction.
+fn mark(path: &Path, mark: &str, start: i64) -> Result<(), litebucket_vfs::rusqlite::Error> {
+    let c = Connection::open(path)?;
+    c.busy_timeout(std::time::Duration::from_secs(5))?;
+    c.execute_batch(&format!(
+        "BEGIN; UPDATE n SET v = '{mark}' WHERE id % 25 = {start};
+         UPDATE t SET v = '{mark}' WHERE _rowid_ % 25 = {start}; COMMIT;"
+    ))
+}
+
+struct RaceRepo {
+    _dir: Dir,
+    db: PathBuf,
+    repo: LocalBranchRepo,
+}
+impl RaceRepo {
+    fn new() -> Self {
+        let dir = Dir::new();
+        let db = dir.0.join("app.sqlite3");
+        exec(
+            &db,
+            &format!(
+                "PRAGMA page_size = 512; PRAGMA journal_mode = WAL;
+                 CREATE TABLE n (id INTEGER PRIMARY KEY, v TEXT, pad TEXT);
+                 CREATE TABLE t (k TEXT PRIMARY KEY, v TEXT, pad TEXT);
+                 BEGIN;
+                 WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < {RACE_ROWS})
+                 INSERT INTO n SELECT i, 'old', hex(zeroblob(60)) FROM s;
+                 INSERT INTO t SELECT printf('key-%05d', id * 7 % {RACE_ROWS}), v, pad FROM n;
+                 COMMIT;"
+            ),
+        );
+        let repo = LocalBranchRepo::init(&db).unwrap().0;
+        Self { _dir: dir, db, repo }
+    }
+
+    /// Fork `name` and mark its rows. The branch has more ranges than the old cap of 64.
+    fn branch(&self, name: &str, tag: &str, start: i64) -> PathBuf {
+        let path: PathBuf = self.repo.branch("main", name, None, Some(1), false).unwrap().path.into();
+        mark(&path, tag, start).unwrap();
+        path
+    }
+
+    /// Was `tag` merged? Panics if only some of its rows are in main, or if a row or table is gone.
+    fn merged(&self, tag: &str, what: &str) -> bool {
+        let c = Connection::open(&self.db).unwrap();
+        c.busy_timeout(std::time::Duration::from_secs(10)).unwrap();
+        let count = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        for table in ["n", "t"] {
+            assert_eq!(count(&format!("SELECT COUNT(*) FROM {table}")), RACE_ROWS, "{what}: rows of {table}");
+        }
+        let found = ["n", "t"].map(|t| count(&format!("SELECT COUNT(*) FROM {t} WHERE v = '{tag}'")));
+        assert!(
+            found == [0, 0] || found == [RACE_CHANGED, RACE_CHANGED],
+            "{what}: {found:?} of {RACE_CHANGED} rows of '{tag}' in the two tables were merged"
+        );
+        found[0] > 0
+    }
+}
+
+/// Run `merge` against `other` on the same branch, at many offsets.
+fn merge_race(what: &str, other: impl Fn(&RaceRepo, &str, i64) + Sync) {
+    let rounds: i64 = std::env::var("LB_RACE_ROUNDS").ok().and_then(|n| n.parse().ok()).unwrap_or(60);
+    let r = RaceRepo::new();
+    let (mut merged, mut merged_other, mut refused) = (0, 0, 0);
+    for i in 0..rounds {
+        let name = format!("r{}", i % 3);
+        let work = r.branch(&name, &format!("first-{i}"), i % 25);
+        if i == 0 {
+            let base = r.repo.get_revision(&r.repo.log(Some("main"), 1).unwrap()[0].rev_id).unwrap();
+            let base = PathBuf::from(base.snapshot_path);
+            let scope = compute_local_dirty_scope(
+                &base,
+                &work,
+                &Connection::open(&base).unwrap(),
+                &Connection::open(&work).unwrap(),
+            );
+            for (table, rows) in scope.unwrap().row_scopes {
+                assert!(matches!(&rows, TableRowScope::RowidRanges(r) if r.len() > 64), "{table}: {rows:?}");
+            }
+        }
+        let start = std::sync::Barrier::new(2);
+        let res = std::thread::scope(|s| {
+            let m = s.spawn(|| {
+                start.wait();
+                r.repo.merge(&name, "main", None, &LogicalMergeOptions::default())
+            });
+            start.wait();
+            std::thread::sleep(std::time::Duration::from_micros((i as u64 * 7 % 40) * 750));
+            other(&r, &name, i);
+            m.join().unwrap()
+        });
+        // `merge` can commit and then fail to take its snapshot of main, so judge by the rows.
+        let first = r.merged(&format!("first-{i}"), what);
+        let second = r.merged(&format!("second-{i}"), what);
+        assert!(!(first && second), "{what} round {i}: one merge took rows of two branches");
+        match res {
+            Ok(rep) => {
+                assert!(rep.applied && rep.tables_dropped.is_empty(), "{what} round {i}: {rep:?}");
+                assert_eq!(rep.rows_updated > 0, first || second, "{what} round {i}: {rep:?}");
+            }
+            Err(_) if !first && !second => refused += 1,
+            Err(_) => {}
+        }
+        merged += i32::from(first);
+        merged_other += i32::from(second);
+        let _ = r.repo.shred_branch(&name);
+    }
+    eprintln!("merge against {what}: {merged} merged, {merged_other} merged the new branch, {refused} refused");
+}
+
+#[test]
+fn a_big_merge_racing_shred_merges_every_row_or_none() {
+    merge_race("shred", |r, name, _| {
+        let _ = r.repo.shred_branch(name);
+    });
+}
+
+#[test]
+fn a_big_merge_racing_gc_merges_every_row_or_none() {
+    merge_race("gc", |r, _, _| {
+        let _ = r.repo.gc_branches(Some(i64::MAX / 4), false);
+    });
+}
+
+/// The path of the branch now leads to another file, with other rows changed.
+#[test]
+fn a_big_merge_racing_a_new_branch_of_the_same_name_merges_one_of_them_or_none() {
+    merge_race("replace", |r, name, i| {
+        let _ = r.repo.shred_branch(name);
+        if let Ok(b) = r.repo.branch("main", name, None, Some(1), false) {
+            let _ = mark(Path::new(&b.path), &format!("second-{i}"), (i + 7) % 25);
+        }
+    });
+}
+
+/// The same in a fixed order. The merge has the old branch open, but the page comparison goes by
+/// path and finds a new, unchanged branch there: "nothing changed". Only the check of the branch's
+/// row, after the last read by path, keeps that from being reported as a successful empty merge.
+#[test]
+fn a_branch_replaced_before_its_pages_are_compared_is_refused() {
+    for replace in [true, false] {
+        let r = RaceRepo::new();
+        r.branch("b", "first", 3);
+        let swap = || {
+            r.repo.shred_branch("b").unwrap();
+            if replace {
+                r.repo.branch("main", "b", None, None, false).unwrap();
+            }
+        };
+        let hooks = MergeBarrierHooks { on_before_target_snapshot: Some(&swap), ..Default::default() };
+        let res = r.repo.merge_with_hooks("b", "main", None, &LogicalMergeOptions::default(), &hooks);
+        assert!(!r.merged("first", "replaced"), "replace={replace}");
+        let err = res.expect_err("a merge of a deleted or replaced branch must fail").to_string();
+        assert!(err.contains("was deleted or replaced"), "replace={replace}: {err}");
     }
 }

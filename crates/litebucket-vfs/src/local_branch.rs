@@ -30,13 +30,14 @@ use sha2::{Digest, Sha256};
 use crate::logical::{
     ChangesetApplyMode, ChangesetApprovalBinding, DirtyScopeHint, LogicalChangeset,
     LogicalMergeOptions, MergeConflict, PageMerkleIndex, PageMerkleStats, SqliteSandboxMode,
-    SqliteTableAccessPolicy, TableDiffEntry, TableRowDiff, apply_merge_plan_body_and_validate,
-    build_logical_changeset_scoped, check_virtual_table_changes,
-    compute_dirty_scope_from_modified_pages, diff_connections_scoped, diff_sqlite_file_pages,
+    SqliteTableAccessPolicy, TableDiffEntry, TableRowDiff, TargetRows,
+    apply_merge_plan_body_and_validate, build_logical_changeset_scoped,
+    check_virtual_table_changes, compute_dirty_scope_with_max_ranges, diff_connections_scoped,
+    diff_sqlite_file_pages,
     install_query_budget, install_sqlite_authorizer, install_sqlite_authorizer_with_policy,
-    invert_logical_changeset, merge_dirty_scopes, plan_changeset_against_target,
-    plan_three_way_merge, plan_three_way_merge_inner, quote_sql_ident, read_sqlite_file_page,
-    read_table_snapshots_from_conn_scoped, verify_foreign_keys_in_tx, widen_non_rowid_pk_scopes,
+    invert_logical_changeset, merge_dirty_scopes_with_max_ranges, plan_changeset_against_target,
+    plan_three_way_merge_inner, quote_sql_ident, read_sqlite_file_page,
+    read_table_snapshots_from_conn_scoped, verify_foreign_keys_in_tx,
 };
 use crate::ops::format_ts_iso;
 use crate::vfs::VfsError;
@@ -1359,16 +1360,7 @@ impl LocalBranchRepo {
         let c_base = open_existing(&snap_base)?;
         let c_branch = open_existing(&snap_branch)?;
 
-        let dirty_scope: Option<DirtyScopeHint> =
-            diff_sqlite_file_pages(&snap_base, &snap_branch).and_then(|mod_pages| {
-                compute_dirty_scope_from_modified_pages(
-                    &c_base,
-                    &c_branch,
-                    &mod_pages,
-                    |pg| read_sqlite_file_page(&snap_base, pg),
-                    |pg| read_sqlite_file_page(&snap_branch, pg),
-                )
-            });
+        let dirty_scope = compute_local_dirty_scope(&snap_base, &snap_branch, &c_base, &c_branch);
 
         let logical = diff_connections_scoped(
             Some(&c_base),
@@ -1577,6 +1569,12 @@ impl LocalBranchRepo {
         let c_base = Connection::open_with_flags(&base_snap_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let c_branch =
             Connection::open_with_flags(source_snap_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        // `source_snap_path` can be the live branch file. Read one snapshot of it from here on, or a
+        // commit between the page comparison and the row reads could be merged in part. While this
+        // snapshot is open and the WAL is empty, nothing can change the file itself.
+        c_branch.execute_batch("BEGIN;")?;
+        let _: i64 = c_branch.query_row("SELECT COUNT(*) FROM sqlite_master;", [], |r| r.get(0))?;
+        let branch_file_is_current = wal_is_empty(source_snap_path);
 
         let policy_str = opts.policy.as_str().to_string();
         let gran_str = opts.granularity.as_str().to_string();
@@ -1612,7 +1610,8 @@ impl LocalBranchRepo {
         if opts.dry_run {
             let mut plan_opts = opts.clone();
             if plan_opts.dirty_tables_hint.is_none()
-                && let Some(scope) = compute_local_two_way_dirty_scope(
+                && branch_file_is_current
+                && let Some(scope) = compute_local_dirty_scope(
                     &base_snap_path,
                     source_snap_path,
                     &c_base,
@@ -1626,8 +1625,14 @@ impl LocalBranchRepo {
             let c_target = open_existing(Path::new(&target_path_str))?;
             c_target.busy_timeout(Duration::from_secs(10))?;
             c_target.execute_batch("BEGIN DEFERRED;")?;
-            let plan_res =
-                plan_three_way_merge_inner(&c_base, &c_target, &c_branch, &plan_opts, false);
+            let plan_res = plan_three_way_merge_inner(
+                &c_base,
+                &c_target,
+                &c_branch,
+                &plan_opts,
+                false,
+                TargetRows::ByKey,
+            );
             let _ = c_target.execute_batch("ROLLBACK;");
             let plan = plan_res?;
             let mode = if plan.has_schema_conflict || plan.has_unresolved_conflict {
@@ -1698,7 +1703,7 @@ impl LocalBranchRepo {
                     "target branch '{target_branch}' advanced since exact changeset review (expected target sha {expected_tgt_sha}, got {actual_tgt_sha}, fence_intact=false); renewed approval required"
                 ))));
             }
-            if plan_opts.dirty_tables_hint.is_none() {
+            if plan_opts.dirty_tables_hint.is_none() && branch_file_is_current {
                 let c_tpre =
                     Connection::open_with_flags(&snap_target, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
                 if let Some(scope) = compute_local_three_way_dirty_scope(
@@ -1716,7 +1721,8 @@ impl LocalBranchRepo {
             Some(actual_tgt_sha)
         } else {
             if plan_opts.dirty_tables_hint.is_none()
-                && let Some(scope) = compute_local_two_way_dirty_scope(
+                && branch_file_is_current
+                && let Some(scope) = compute_local_dirty_scope(
                     &base_snap_path,
                     source_snap_path,
                     &c_base,
@@ -1832,15 +1838,21 @@ impl LocalBranchRepo {
             plan_opts.dirty_row_scopes_hint = None;
         }
 
-        let plan =
-            match plan_three_way_merge_inner(&c_base, &target_conn, &c_branch, &plan_opts, false) {
-                Ok(p) => p,
-                Err(e) => {
-                    let _ = target_conn.execute_batch("ROLLBACK;");
-                    restore_fk(&target_conn);
-                    return Err(e);
-                }
-            };
+        let plan = match plan_three_way_merge_inner(
+            &c_base,
+            &target_conn,
+            &c_branch,
+            &plan_opts,
+            false,
+            TargetRows::ByKey,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = target_conn.execute_batch("ROLLBACK;");
+                restore_fk(&target_conn);
+                return Err(e);
+            }
+        };
         let tables_created = plan.tables_created_names();
 
         if plan.has_schema_conflict || plan.has_unresolved_conflict {
@@ -2687,12 +2699,19 @@ impl LocalBranchRepo {
         let mut val_opts = opts.clone();
         if val_opts.dirty_tables_hint.is_none()
             && let Some(scope) =
-                compute_local_two_way_dirty_scope(&base_snap_path, &source_path, &c_base, &c_src)
+                compute_local_dirty_scope(&base_snap_path, &source_path, &c_base, &c_src)
         {
             val_opts.dirty_tables_hint = Some(scope.dirty_tables);
             val_opts.dirty_row_scopes_hint = Some(scope.row_scopes);
         }
-        let plan = plan_three_way_merge(&c_base, &c_sim, &c_src, &val_opts)?;
+        let plan = plan_three_way_merge_inner(
+            &c_base,
+            &c_sim,
+            &c_src,
+            &val_opts,
+            true,
+            TargetRows::ByKey,
+        )?;
         if plan.has_schema_conflict || plan.has_unresolved_conflict {
             return Ok(ChangesetValidationReport {
                 changeset_id: rec.id,
@@ -4425,6 +4444,17 @@ fn remove_sqlite_and_sidecars(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// True when every committed page of `db` is in the database file itself.
+fn wal_is_empty(db: &Path) -> bool {
+    let mut wal = db.as_os_str().to_os_string();
+    wal.push("-wal");
+    fs::metadata(PathBuf::from(wal)).map_or(true, |m| m.len() == 0)
+}
+
+/// No fixed limit on ranges per local table: up to a third of the leaves, reading the ranges beats
+/// one scan (measured in the pull request that added this).
+const LOCAL_MAX_RANGES: usize = usize::MAX;
+
 /// Which tables and rowid ranges differ between two SQLite files that nobody is writing to.
 /// `None` means "can't tell": the caller must read every table in full.
 #[doc(hidden)]
@@ -4435,25 +4465,14 @@ pub fn compute_local_dirty_scope(
     c_other: &Connection,
 ) -> Option<DirtyScopeHint> {
     let pages = diff_sqlite_file_pages(base_path, other_path)?;
-    compute_dirty_scope_from_modified_pages(
+    compute_dirty_scope_with_max_ranges(
         c_base,
         c_other,
         &pages,
         |pg| read_sqlite_file_page(base_path, pg),
         |pg| read_sqlite_file_page(other_path, pg),
+        LOCAL_MAX_RANGES,
     )
-}
-
-fn compute_local_two_way_dirty_scope(
-    base_path: &Path,
-    branch_path: &Path,
-    c_base: &Connection,
-    c_branch: &Connection,
-) -> Option<DirtyScopeHint> {
-    let mut scope = compute_local_dirty_scope(base_path, branch_path, c_base, c_branch)?;
-    widen_non_rowid_pk_scopes(c_base, &mut scope).ok()?;
-    widen_non_rowid_pk_scopes(c_branch, &mut scope).ok()?;
-    Some(scope)
 }
 
 fn compute_local_three_way_dirty_scope(
@@ -4466,7 +4485,7 @@ fn compute_local_three_way_dirty_scope(
 ) -> Option<DirtyScopeHint> {
     let s1 = compute_local_dirty_scope(base_path, target_path, c_base, c_target)?;
     let s2 = compute_local_dirty_scope(base_path, branch_path, c_base, c_branch)?;
-    Some(merge_dirty_scopes(s1, s2))
+    Some(merge_dirty_scopes_with_max_ranges(s1, s2, LOCAL_MAX_RANGES))
 }
 
 /// Stream-hash any file on disk using a fixed 64 KiB buffer (P1-05 — O(1) RAM regardless of
