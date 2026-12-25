@@ -2057,7 +2057,6 @@ impl LocalBranchRepo {
 
         // Reclaim auto-created `fork:*` ancestor snapshots no longer pinned by any active branch or open PR!
         // In one transaction, or a branch recorded after we read the branches would lose its revision.
-        let mut reclaimed_revisions = 0usize;
         let mut cat = self.open_catalog()?;
         let cat = cat.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut pinned_revs: BTreeSet<String> = BTreeSet::new();
@@ -2119,15 +2118,16 @@ impl LocalBranchRepo {
                 }
             }
         }
-        for (rid, sp) in orphan_revs {
-            reclaimed_revisions += 1;
-            if !dry_run {
-                let _ = fs::remove_file(&sp);
+        let reclaimed_revisions = orphan_revs.len();
+        if !dry_run {
+            for (rid, _) in &orphan_revs {
                 cat.execute("DELETE FROM revisions WHERE rev_id = ?1", params![rid])?;
             }
-        }
-        cat.commit()?;
-        if !dry_run {
+            cat.commit()?;
+            // Only now. A `gc` that dies before the commit must not have taken any files.
+            for (_, sp) in &orphan_revs {
+                let _ = fs::remove_file(sp);
+            }
             self.sweep_orphan_tmp_files();
         }
 
