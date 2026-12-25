@@ -1098,9 +1098,13 @@ pub struct S3VfsOptions {
     /// `Strict` (synchronous S3 PUT per COMMIT) vs `Batched` (sub-ms local commits flushed asynchronously).
     pub sync_mode: SyncMode,
     /// `SyncMode::Strict` only: let connections that share this state share one PUT per round trip
-    /// (default on; `group_commit=0` or `LITEBUCKET_GROUP_COMMIT=0` turns it off). COMMIT still
-    /// returns only once the transaction is in the bucket. With one open connection it does nothing.
-    pub strict_group_commit: bool,
+    /// (`group_commit=1|0` or `LITEBUCKET_GROUP_COMMIT`). COMMIT still returns only once the
+    /// transaction is in the bucket. With one open connection it does nothing.
+    ///
+    /// `None` (default): on with `write_lease`. Without a lease, processes race for every txid, and
+    /// callers retry a lost race on `SQLITE_BUSY`. A grouped commit can only report it as an
+    /// `SQLITE_IOERR`, and would take everybody else in the group down with it.
+    pub strict_group_commit: Option<bool>,
     /// Background flush interval in milliseconds when `sync_mode == SyncMode::Batched`.
     /// Set to `0` to disable background thread (manual `flush()` / `PRAGMA litebucket_flush` / `xClose` only, ideal for DST).
     pub flush_interval_ms: u64,
@@ -1185,7 +1189,7 @@ impl S3VfsOptions {
             auto_refresh_on_lock: false,
             refresh_interval_ms: 0,
             sync_mode: SyncMode::Strict,
-            strict_group_commit: true,
+            strict_group_commit: None,
             flush_interval_ms: 100,
             flush_max_pages: 64,
             compact_every_txids: 0,
@@ -11678,7 +11682,9 @@ impl DbInner {
             fast_read: Arc::new(RwLock::new(FastReadState::default())),
             fast_read_hits: Arc::new(AtomicU64::new(0)),
             group: StrictGroup::new(
-                opts.strict_group_commit && opts.sync_mode == SyncMode::Strict,
+                opts.sync_mode,
+                opts.strict_group_commit,
+                opts.write_lease,
             ),
         })
     }
@@ -14480,7 +14486,7 @@ fn open_dynamic_uri_state(
         .filter(|v| !v.trim().is_empty())
         .cloned()
         .or_else(|| env_non_empty("LITEBUCKET_GROUP_COMMIT"))
-        .is_none_or(|v| is_truthy_flag(&v));
+        .map(|v| is_truthy_flag(&v));
 
     let shared_key = serde_json::to_string(&(
         &s3_cfg.endpoint,
@@ -14755,7 +14761,7 @@ fn open_dynamic_uri_state(
         pending_ambiguous_flush: None,
         fast_read: Arc::new(RwLock::new(FastReadState::default())),
         fast_read_hits: Arc::new(AtomicU64::new(0)),
-        group: StrictGroup::new(group_commit && sync_mode == SyncMode::Strict),
+        group: StrictGroup::new(sync_mode, group_commit, write_lease_enabled),
     };
     match inner.load_initial_index() {
         Ok(()) => {}

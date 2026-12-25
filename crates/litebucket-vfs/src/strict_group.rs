@@ -296,9 +296,10 @@ pub(super) struct StrictGroup {
 }
 
 impl StrictGroup {
-    pub(super) fn new(enabled: bool) -> Self {
+    /// See [`S3VfsOptions::strict_group_commit`].
+    pub(super) fn new(mode: SyncMode, switch: Option<bool>, write_lease: bool) -> Self {
         Self {
-            enabled,
+            enabled: mode == SyncMode::Strict && switch.unwrap_or(write_lease),
             ..Self::default()
         }
     }

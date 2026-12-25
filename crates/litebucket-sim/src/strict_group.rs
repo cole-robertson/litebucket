@@ -61,6 +61,7 @@ impl StrictGroupPhase<'_> {
     fn open(&self, s3: &Arc<SimulatedS3>, node: &str) -> Result<Process, String> {
         let mut o = S3VfsOptions::new(self.prefix());
         o.sync_mode = SyncMode::Strict;
+        o.strict_group_commit = Some(true);
         o.auto_refresh_on_lock = true;
         o.refresh_interval_ms = 0;
         o.write_lease = self.lease;

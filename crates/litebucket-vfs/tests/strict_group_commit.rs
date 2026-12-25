@@ -189,6 +189,7 @@ fn rival_commit(bucket: &Arc<Bucket>) {
 fn options() -> S3VfsOptions {
     let mut o = S3VfsOptions::new(PREFIX);
     o.sync_mode = SyncMode::Strict;
+    o.strict_group_commit = Some(true);
     o.auto_refresh_on_lock = true;
     o.refresh_interval_ms = 500;
     o
@@ -323,7 +324,7 @@ fn a_lone_writer_sends_what_it_sent_before() {
     let count = |group: bool| {
         let bucket = seeded();
         let mut o = options();
-        o.strict_group_commit = group;
+        o.strict_group_commit = Some(group);
         o.write_lease = true;
         o.write_lease_ttl_ms = 60_000;
         let pool = Pool::on(&bucket, 0, o);
@@ -345,7 +346,7 @@ fn a_lone_writer_sends_what_it_sent_before() {
 #[test]
 fn the_switch_turns_it_off() {
     let mut o = options();
-    o.strict_group_commit = false;
+    o.strict_group_commit = Some(false);
     let pool = Pool::on(&seeded(), 0, o);
     let (mut a, b) = (pool.conn(), pool.conn());
     b.busy_timeout(Duration::ZERO).unwrap();
@@ -357,6 +358,26 @@ fn the_switch_turns_it_off() {
         assert_eq!(e.sqlite_error_code(), Some(ErrorCode::DatabaseBusy));
         pool.client.hold(false);
     });
+}
+
+/// Without a lease, processes race for txids, and applications retry a lost race on `SQLITE_BUSY`.
+/// That stays as it is. With a lease, commits are grouped.
+#[test]
+fn by_default_it_follows_the_lease() {
+    for lease in [false, true] {
+        let mut o = options();
+        o.strict_group_commit = None;
+        o.write_lease = lease;
+        let pool = Pool::on(&seeded(), 0, o);
+        let (c, _other) = (pool.conn(), pool.conn());
+        insert(&c, 1).unwrap();
+        pool.client.fail_next([Fault::Rival]);
+        let e = insert(&c, 2).unwrap_err();
+        let expected = if lease { ErrorCode::SystemIoFailure } else { ErrorCode::DatabaseBusy };
+        assert_eq!(e.sqlite_error_code(), Some(expected), "lease={lease}: {e}");
+        insert(&c, 3).unwrap();
+        assert_eq!(ids(cold(&pool.bucket).conn()), [1, 3]);
+    }
 }
 
 // ------------------------------------------------------------------------------------------------

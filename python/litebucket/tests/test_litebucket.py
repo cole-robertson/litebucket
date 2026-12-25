@@ -142,7 +142,9 @@ class TestLiteBucketPython(unittest.TestCase):
 
     def test_strict_commits_of_a_shared_pool_share_a_put(self) -> None:
         prefix = f"py-vfs/{uuid.uuid4()}"
-        connect = lambda: litebucket.open_database(prefix, sync="strict", shared=1, disk_cache_mb=0)
+        connect = lambda: litebucket.open_database(
+            prefix, sync="strict", shared=1, write_lease=1, disk_cache_mb=0
+        )
         main = connect()
         main.execute("CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
         main.commit()

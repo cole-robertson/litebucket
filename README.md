@@ -235,6 +235,7 @@ LiteBucket uses one unified **RAM-first** cache & warmup model:
 - **`disk_cache_mb` / `LITEBUCKET_DISK_CACHE_MB`** (default `0` on ephemeral cloud pods, `64` on persistent hosts): process-wide shared L2 NVMe ring, auto-clamped by `statvfs` free-space headroom.
 - **`warmup=auto|full|hotlist|off` / `LITEBUCKET_WARMUP`** (default `auto`): only uses *free* L1 RAM headroom (never evicts live hot pages from other open DBs/tenants) — hydrates a compacted **1-RTT B-tree spine & hot-set `.lbp` `boot_pack`** (LZ4 + optional AES-256-GCM) in a single Wave 2 GET on multi-chunk cold opens, runs two-phase priority warmup when the DB fits in free headroom, and falls back to selective `hot_page_ranges` warmup for multi-GB DBs.
 - **`hotlist=1|0` / `LITEBUCKET_HOTLIST`** (default `1`): persists page 1 + hottest S3-FIFO `Main` working-set pages (priority, immune to scan pollution) + B-tree interior pages into `manifest.json` (`hot_page_ranges` + `boot_pack_key`) on `litebucket push`, compaction, and graceful shutdown.
+- **`group_commit=1|0` / `LITEBUCKET_GROUP_COMMIT`** (`sync=strict` only; default: on with `write_lease=1`): connections that share one state in a process (`shared=1`) share one PUT per round trip instead of queueing for one each. `COMMIT` still returns only once the transaction is in the bucket. A commit that fails this way is reported as an I/O error, not as `database is locked`.
 
 ### Measured 40 ms WAN Benchmark (`examples/wan_bench.rs`, release)
 
