@@ -397,12 +397,6 @@ pub(crate) fn wal_path_for(db_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn shm_path_for(db_path: &Path) -> PathBuf {
-    let mut os = db_path.as_os_str().to_os_string();
-    os.push("-shm");
-    PathBuf::from(os)
-}
-
 /// Path of the persisted WAL replication position bookmark (`<db_path>-litebucket-pos.json`).
 pub fn wal_pos_path_for(db_path: &Path) -> PathBuf {
     let mut os = db_path.as_os_str().to_os_string();
@@ -643,6 +637,9 @@ fn read_persisted_position(pos_path: &Path) -> Option<PersistedWalPosition> {
 /// switches the DB to `PRAGMA journal_mode=WAL` (so opening the app later won't mutate Page 1's
 /// journal-mode bytes or file mtime) and records a clean `PersistedWalPosition` bookmark at
 /// `(txid, commit_pages)`. Subsequent writes by the app will stream only their WAL delta.
+///
+/// Only safe while nobody else can open the file. [`crate::restore_sqlite_file`] and
+/// [`crate::pull_sqlite_file_for_replication`] do it before the file gets its name.
 pub fn prepare_restored_db_for_incremental_sync(
     db_path: &Path,
     prefix: &str,
@@ -652,15 +649,28 @@ pub fn prepare_restored_db_for_incremental_sync(
     if txid == 0 || !db_path.exists() {
         return Ok(());
     }
-    let _ = std::fs::remove_file(wal_path_for(db_path));
-    let _ = std::fs::remove_file(shm_path_for(db_path));
+    // Somebody has it open. Without a position, the first sync uploads everything.
+    if wal_path_for(db_path).exists() {
+        return Ok(());
+    }
+    prepare_unnamed_db(db_path, db_path, prefix, txid, commit_pages)
+}
+
+/// The same for a file that will be renamed to `db_path`.
+pub(crate) fn prepare_unnamed_db(
+    file: &Path,
+    db_path: &Path,
+    prefix: &str,
+    txid: u64,
+    commit_pages: u32,
+) -> Result<(), VfsError> {
     {
-        let conn = open_local_sqlite(db_path)?;
+        let conn = open_local_sqlite(file)?;
         let _ = conn.busy_timeout(std::time::Duration::from_millis(250));
         let _: String = conn.query_row("PRAGMA journal_mode=WAL;", [], |r| r.get(0))?;
     }
-    let stamp = settled_file_stamp(db_path);
-    let cc = read_change_counter(db_path);
+    let stamp = settled_file_stamp(file);
+    let cc = read_change_counter(file);
     let pos = PersistedWalPosition {
         version: WAL_POS_VERSION,
         prefix: prefix.trim_matches('/').to_string(),
@@ -3085,24 +3095,15 @@ impl WalReplicatorPool {
                 (Some(k), None) => Some(k.clone()),
                 (None, _) => None,
             };
-            match restore_sqlite_file(Arc::clone(&self.store), &prefix, &target.path, key) {
+            let remember = self.config.replicator.persist_position;
+            match restore_sqlite_file(Arc::clone(&self.store), &prefix, &target.path, key, remember) {
                 Ok(rep) if rep.txid == 0 && rep.commit_pages == 0 => {
                     tracing::info!(
                         prefix = %prefix,
                         "remote prefix is empty; skipping boot auto-restore"
                     );
                 }
-                Ok(rep) => {
-                    if self.config.replicator.persist_position {
-                        let _ = prepare_restored_db_for_incremental_sync(
-                            &target.path,
-                            &prefix,
-                            rep.txid,
-                            rep.commit_pages,
-                        );
-                    }
-                    restored.push((prefix, rep.txid, rep.bytes_written));
-                }
+                Ok(rep) => restored.push((prefix, rep.txid, rep.bytes_written)),
                 Err(VfsError::S3(S3Error::Status {
                     status: 404,
                     ref body,
@@ -4395,6 +4396,90 @@ mod tests {
         );
         assert_eq!(forced.sync_once().unwrap().txid, 3);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn add_row(app: &Connection) {
+        app.execute("INSERT INTO t DEFAULT VALUES", []).unwrap();
+    }
+
+    fn count_rows(path: &Path) -> i64 {
+        Connection::open(path).unwrap().query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap()
+    }
+
+    /// The app waits for the file, and opens it as soon as it has its name.
+    #[test]
+    fn a_restored_database_can_be_opened_at_once() {
+        let dir = std::env::temp_dir().join(format!("lb-restore-early-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store: Arc<dyn BlockingObjectStore> = Arc::new(MemStore::default());
+        for round in 0..20 {
+            let prefix = format!("shop/{round}");
+            let old = dir.join(format!("old-{round}"));
+            let app = open_local_sqlite(&old).unwrap();
+            app.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t (id INTEGER PRIMARY KEY)").unwrap();
+            add_row(&app);
+            WalReplicator::new(Arc::clone(&store), &old, prefix.as_str(), None).sync_once().unwrap();
+
+            let path = dir.join(format!("new-{round}"));
+            let closes_each_time = round % 2 == 0;
+            let early = path.clone();
+            let app = std::thread::spawn(move || {
+                while !early.exists() {
+                    std::hint::spin_loop();
+                }
+                let open = || {
+                    let app = open_existing_local_sqlite(&early).unwrap();
+                    app.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+                    app
+                };
+                let mut app = open();
+                for _ in 0..10 {
+                    add_row(&app);
+                    if closes_each_time {
+                        drop(app);
+                        app = open();
+                    }
+                }
+                // Killed: nothing is closed or written back.
+                std::mem::forget(app);
+            });
+            let target =
+                ReplicateDbTarget { path: path.clone(), prefix: prefix.clone(), tenant_key_id: None };
+            let config = ReplicatePoolConfig { dbs: vec![target], ..ReplicatePoolConfig::default() };
+            let mut pool = WalReplicatorPool::new(Arc::clone(&store), None, config);
+            pool.restore_missing_explicit_dbs().unwrap();
+            app.join().unwrap();
+
+            let killed = dir.join(format!("killed-{round}"));
+            for suffix in ["", "-wal"] {
+                let file = |p: &Path| format!("{}{suffix}", p.display());
+                let _ = std::fs::copy(file(&path), file(&killed));
+            }
+            assert_eq!(count_rows(&killed), 11, "round {round}: the app's commits are gone");
+
+            pool.sync_pass().into_iter().for_each(|r| assert!(r.is_ok()));
+            let copy = dir.join(format!("copy-{round}"));
+            pull_sqlite_file_with_store_opts(Arc::clone(&store), &prefix, &copy, None, None).unwrap();
+            assert_eq!(count_rows(&copy), 11, "round {round}: they are not in the backup");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// For those who prepare a file that others can open already.
+    #[test]
+    fn preparing_a_database_that_is_open_changes_nothing() {
+        let dir = std::env::temp_dir().join(format!("lb-prepare-open-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("app.sqlite3");
+        let app = open_local_sqlite(&path).unwrap();
+        app.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t (id INTEGER PRIMARY KEY)").unwrap();
+        add_row(&app);
+        prepare_restored_db_for_incremental_sync(&path, "shop/main", 1, 2).unwrap();
+        add_row(&app);
+        assert_eq!(count_rows(&path), 2);
+        assert!(!wal_pos_path_for(&path).exists(), "the backup does not have these rows");
+        drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

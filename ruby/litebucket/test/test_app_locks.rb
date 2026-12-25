@@ -7,6 +7,7 @@
 require "minitest/autorun"
 require "open3"
 require "securerandom"
+require "timeout"
 require "tmpdir"
 require_relative "../lib/litebucket"
 
@@ -59,7 +60,9 @@ class AppLocksTest < Minitest::Test
   end
 
   def replicate
-    LiteBucket.start_replicator(dbs: [{ path: @db, prefix: "rb-locks/#{SecureRandom.hex(4)}" }], interval_ms: 50).tap { sleep 0.4 }
+    LiteBucket.start_replicator(dbs: [{ path: @db, prefix: "rb-locks/#{SecureRandom.hex(4)}" }], interval_ms: 50).tap do |rep|
+      Timeout.timeout(20) { sleep 0.02 until rep.status["total_syncs"] >= 1 } # a cold start can take a while
+    end
   end
 
   def other_process(code)

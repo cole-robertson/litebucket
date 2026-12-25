@@ -89,7 +89,7 @@ pub use vfs::{
     invalidate_prefetched_prefix, is_draining, last_vfs_error, lost_commits_for_prefix,
     notify_remote_commit,
     pull_sqlite_file, pull_sqlite_file_with_store, pull_sqlite_file_with_store_opts,
-    restore_sqlite_file,
+    pull_sqlite_file_for_replication, restore_sqlite_file,
     push_sqlite_file, push_sqlite_file_with_options, push_sqlite_file_with_store,
     push_sqlite_file_with_store_opts, register_default_vfs, register_default_vfs_with_defaults,
     register_router_default_vfs, register_router_default_vfs_with_defaults, register_uri_vfs,
