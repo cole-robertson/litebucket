@@ -167,12 +167,10 @@ async fn main() -> ExitCode {
                 .await
                 .unwrap_or_else(|error| Err(error.into()))
         }
-        // Never silently strip an overlay URL to its live cloud prefix.
-        sub if sub != "sql"
-            && workflows::env_overlay().is_some()
-            && flag_val(&args, "--prefix").is_none() =>
-        {
-            Err("overlay DATABASE_URL cannot supply a live target, unset it or pass --prefix explicitly".into())
+        // Some live commands ignore --prefix or pass it through to a child.
+        // Never infer a live target from the base portion of an overlay URL.
+        sub if sub != "sql" && workflows::env_overlay().is_some() => {
+            Err("unset the overlay DATABASE_URL before running a live command".into())
         }
         "run" => cmd_run(&args[1..]).await,
         "init" => cmd_init(&args[1..]),

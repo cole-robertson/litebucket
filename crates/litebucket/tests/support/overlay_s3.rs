@@ -56,6 +56,19 @@ async fn four_worktrees_and_dirty_only_preview() {
     cli(endpoint, dir, cache, &["compact", "--prefix", "prod/main"]);
     s3.mutations.lock().unwrap().clear();
 
+    for args in [
+        &["compact", "--prefix="][..],
+        &["compact", "--prefix", "   "],
+        &["run", "--", "true", "--prefix", "child"],
+    ] {
+        let rejected = cli_cmd(endpoint)
+            .env("DATABASE_URL", "litebucket://prod/main?overlay=/absent")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!rejected.status.success());
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("unset the overlay"));
+    }
     for key in ["OVERLAY", "overLay_create", "%6fverlay"] {
         let failed = cli_cmd(endpoint)
             .env(
