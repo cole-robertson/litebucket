@@ -184,7 +184,7 @@ Every PR runs **450+ deterministic simulation seeds + 19/19 mutant kills**, OS-l
 - **CLI (Linux & macOS):** `curl -fsSL https://raw.githubusercontent.com/cole-robertson/litebucket/main/scripts/install.sh | sh`
 - **Rust / Laravel Rust:** `cargo add laravel-litebucket` (or `cargo add litebucket-vfs`)
 - **Ruby / Rails 8+:** `bundle add litebucket`
-- **Node.js 24+ (`node:sqlite` + Drizzle):** `npm install litebucket`
-- **Python 3 (`sqlite3` + SQLAlchemy / Django):** `pip install litebucket`
+- **Node.js 24+ (`node:sqlite` + Drizzle):** not on npm yet. Download `litebucket-<version>.tgz` and the `litebucket-node-…` file for your platform from the [latest release](https://github.com/cole-robertson/litebucket/releases/latest), then `npm install ./litebucket-*.tgz`
+- **Python 3 (`sqlite3` + SQLAlchemy / Django):** not on PyPI yet. Download the wheel for your platform from the [latest release](https://github.com/cole-robertson/litebucket/releases/latest), then `pip install ./litebucket-*.whl`
 
 Full docs, benchmarks, and agent skill (`skills/litebucket/SKILL.md`) live at **[litebucket.dev](https://litebucket.dev)** and **[github.com/cole-robertson/litebucket](https://github.com/cole-robertson/litebucket)**.

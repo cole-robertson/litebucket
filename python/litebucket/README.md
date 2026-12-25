@@ -1,4 +1,10 @@
-# LiteBucket for Python (`pip install litebucket`)
+# LiteBucket for Python
+
+**Not on PyPI yet.** Download the wheel for your platform from the [latest release](https://github.com/cole-robertson/litebucket/releases/latest), then:
+
+```sh
+pip install ./litebucket-*.whl
+```
 
 Durable SQLite directly on S3 & Cloudflare R2 for Python 3.10+ (FastAPI, Django, AI agent sandboxes, scripts) — zero sidecar process, zero proxy, zero runtime dependencies.
 

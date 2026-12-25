@@ -34,7 +34,10 @@ LiteBucket turns stock upstream SQLite into a **branchable, versioned database**
 
 ## 3. Language Quickstarts (Local Native & Cloud VFS)
 
-### Node.js 24+ (`npm install litebucket`)
+### Node.js 24+
+
+**Not on npm yet, so don't run `npm install` with the bare name.** Download `litebucket-<version>.tgz` and the `litebucket-node-…` file for the platform from the [latest release](https://github.com/cole-robertson/litebucket/releases/latest), then `npm install ./litebucket-*.tgz`.
+
 ```js
 import { LocalBranchRepo, openDatabase } from 'litebucket';
 import { withBranch, openScopedDatabase, deferSideEffect, AgentStateBrancher } from 'litebucket/adapters';
@@ -62,7 +65,10 @@ const { prefix } = agent.fork('pr-42');
 agent.merge(prefix, { granularity: 'column', onConflict: 'fail', shredAfter: true });
 ```
 
-### Python 3.9+ (`pip install litebucket`)
+### Python 3.9+
+
+**Not on PyPI yet, so don't run `pip install` with the bare name.** Download the wheel for the platform from the [latest release](https://github.com/cole-robertson/litebucket/releases/latest), then `pip install ./litebucket-*.whl`.
+
 ```python
 import litebucket
 from litebucket.adapters import branch_context, open_scoped_database, defer_side_effect, AgentCheckpointStore
