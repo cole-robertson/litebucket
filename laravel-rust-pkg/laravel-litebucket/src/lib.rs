@@ -5722,7 +5722,8 @@ mod tests {
         })
         .await;
         let error = result.expect_err("the first transaction is gone").to_string();
-        assert!(error.contains("a commit was lost") && !error.contains("412"), "{error}");
+        assert!(error.starts_with("LITEBUCKET_LOST_COMMIT: "), "{error}");
+        assert!(!["busy", "locked", "412"].iter().any(|text| error.contains(text)), "with_retry repeats on {error}");
     }
 
     /// A commit that nobody flushed is lost. The next durable request is somebody else's, and its own

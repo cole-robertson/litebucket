@@ -54,17 +54,17 @@ class LostCommitsTest < Minitest::Test
 
   def test_durable_commits_raise_for_their_own_lost_commit
     take_over
-    assert_raises(SQLite3::BusyException) { Order.create(1) }
+    assert_raises(LiteBucket::LostCommitError) { Order.create(1) }
   end
 
   def test_durable_commits_raise_for_an_earlier_lost_commit_of_the_connection
     lose_row(1)
-    assert_raises(SQLite3::BusyException) { Order.create(2) }
+    assert_raises(LiteBucket::LostCommitError) { Order.create(2) }
     assert_equal [2, 1000], rows_in_bucket
   end
 
   def test_with_durable_commit_raises_when_its_first_transaction_was_lost
-    assert_raises(SQLite3::BusyException) do
+    assert_raises(LiteBucket::LostCommitError) do
       LiteBucket.with_durable_commit(@db) do
         lose_row(1)
         @db.execute("INSERT INTO t VALUES (2)")
@@ -73,11 +73,19 @@ class LostCommitsTest < Minitest::Test
     assert_equal [2, 1000], rows_in_bucket
   end
 
+  # What code that knows nothing about LiteBucket sees. "Busy" would invite it to repeat its last write.
+  def test_the_raw_error_is_not_a_conflict
+    lose_row(1)
+    error = assert_raises(SQLite3::AbortException) { @db.execute("PRAGMA litebucket_flush") }
+    assert_match(/\ALITEBUCKET_LOST_COMMIT: /, error.message)
+    refute_match(/busy|locked|412/i, error.message)
+  end
+
   # The loss is an earlier one. The block's own commit is safe, so running it again would write twice.
   def test_with_retry_does_not_repeat_a_block_because_of_an_earlier_loss
     lose_row(1)
     runs = 0
-    assert_raises(SQLite3::BusyException) do
+    assert_raises(LiteBucket::LostCommitError) do
       LiteBucket.with_retry(connection: @db) do
         LiteBucket.with_durable_commit(@db) { @db.execute("INSERT INTO t VALUES (?)", [1 + (runs += 1)]) }
       end
@@ -88,7 +96,7 @@ class LostCommitsTest < Minitest::Test
 
   def test_a_reported_loss_does_not_fail_the_next_durable_commit
     lose_row(1)
-    assert_raises(SQLite3::BusyException) { LiteBucket.flush!(@db) }
+    assert_raises(LiteBucket::LostCommitError) { LiteBucket.flush!(@db) }
     Order.create(2)
     assert_equal [2, 1000], rows_in_bucket
   end

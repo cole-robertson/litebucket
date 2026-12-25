@@ -149,7 +149,9 @@ fn flush_pragma_reports_a_commit_the_background_uploader_lost() {
 
     for attempt in ["first", "retried"] {
         let err = db.conn().execute_batch("PRAGMA litebucket_flush;").expect_err(attempt);
-        assert_eq!(err.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy), "{attempt}");
+        // Not "busy": code that repeats on a conflict would write its last row twice.
+        assert_eq!(err.sqlite_error_code(), Some(rusqlite::ErrorCode::OperationAborted), "{attempt}");
+        assert!(err.to_string().starts_with("LITEBUCKET_LOST_COMMIT: "), "{attempt}: {err}");
     }
     db.conn().execute_batch("PRAGMA litebucket_compact;").expect_err("compaction flushes first");
     assert_eq!(rows_in_bucket(&bucket, &prefix), [1000]);
