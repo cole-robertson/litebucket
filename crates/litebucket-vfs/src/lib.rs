@@ -5,6 +5,7 @@ pub mod disk_cache;
 pub mod group_commit;
 pub mod litestream;
 pub mod local_branch;
+mod local_snapshot;
 pub mod logical;
 pub mod ltx;
 pub mod ops;

@@ -1,0 +1,388 @@
+//! One consistent state of a live local SQLite database, for uploads that take minutes.
+//!
+//! **Never open the main database file yourself.** On Unix, closing *any* descriptor of a file
+//! drops every POSIX lock the process holds on it, SQLite's included. The app then believes that
+//! it is alone and writes to the file while it is being read. Everything here goes through the
+//! descriptor of a SQLite connection: SQLite keeps it open until the last lock on the file is
+//! gone. (`-wal` files carry no locks, so opening and closing those is fine.)
+//!
+//! What makes the copy one state of the database:
+//!
+//! - **WAL mode.** A read transaction is open from before the first byte is read until
+//!   [`LocalSnapshot::finish`]. Its read-mark lets a checkpoint copy only frames up to our own position
+//!   into the main file, and stops the WAL from being restarted. The committed frames of the WAL
+//!   are read once, after the read-mark is in place, and win over the main file, so whatever a
+//!   checkpoint copies meanwhile is a page we do not take from there. If the whole WAL had been
+//!   copied back already, the read-mark blocks every checkpoint and the main file stands still;
+//!   the WAL can be restarted then, which [`read_settled_wal`] deals with. Writers never wait.
+//! - **Rollback journals.** A reader blocks every commit, so the lock is held only while a range of
+//!   pages is being read, never during an upload. Each range is read under a lock *and* at the file
+//!   change counter the snapshot started with. If the app wrote in between, the upload fails.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fs::File;
+use std::io::Read;
+use std::os::raw::{c_int, c_void};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use litebucket_cas::S3Error;
+use parking_lot::Mutex;
+use rusqlite::{Connection, ffi};
+
+use crate::vfs::{VfsError, collect_schema_root_pages, open_local_sqlite_ro};
+use crate::wal_replicator::{
+    CommittedWal, WAL_HEADER_SIZE, WalHeader, normalize_page1_for_vfs, parse_committed_wal,
+    wal_path_for,
+};
+
+const DB_HEADER_SIZE: usize = 100;
+/// How much is read from the main file at a time.
+const READ_BYTES: usize = 1 << 20;
+
+fn fail(msg: impl Into<String>) -> VfsError {
+    VfsError::S3(S3Error::Config(msg.into()))
+}
+
+pub(crate) struct SnapshotWal {
+    pub(crate) header: WalHeader,
+    pub(crate) frames: usize,
+    pub(crate) cksum: (u32, u32),
+}
+
+pub(crate) struct LocalSnapshot {
+    /// Holds the read transaction, and the only descriptor pages are read through.
+    conn: Mutex<Connection>,
+    path: PathBuf,
+    wal_mode: bool,
+    pub(crate) page_size: usize,
+    pub(crate) file_len: u64,
+    main_pages: u32,
+    main_change_counter: u32,
+    pub(crate) commit_pages: u32,
+    /// Change counter of page 1 as of this snapshot.
+    pub(crate) change_counter: u32,
+    /// `(mtime, length)` of the main file when the snapshot was taken.
+    stamp: Option<(u64, u64)>,
+    stamp_of: fn(&Path) -> Option<(u64, u64)>,
+    /// How far into the WAL this snapshot reaches.
+    pub(crate) wal: Option<SnapshotWal>,
+    overlay: BTreeMap<u32, Vec<u8>>,
+    pub(crate) schema_root_pages: HashSet<u32>,
+    refused: AtomicBool,
+}
+
+impl LocalSnapshot {
+    /// `stamp_of` is only called while nobody else can put anything new into the main file, so it may
+    /// wait for the file clock.
+    pub(crate) fn open(
+        path: &Path,
+        stamp_of: fn(&Path) -> Option<(u64, u64)>,
+    ) -> Result<Self, VfsError> {
+        let conn = open_local_sqlite_ro(path)?;
+        conn.busy_timeout(Duration::from_millis(250))?;
+        begin_read(&conn)?;
+        let journal_mode: String = conn.query_row("PRAGMA journal_mode;", [], |r| r.get(0))?;
+        let wal_mode = journal_mode.eq_ignore_ascii_case("wal");
+        let schema_root_pages = collect_schema_root_pages(&conn);
+        let wal = if wal_mode { read_settled_wal(&wal_path_for(path), || {})? } else { None };
+
+        let file_len = main_file_len(&conn)?;
+        let not_a_db = || fail("file is not an initialized SQLite database");
+        if file_len < DB_HEADER_SIZE as u64 {
+            return Err(not_a_db());
+        }
+        let header = read_header(&conn)?;
+        if !header.starts_with(b"SQLite format 3\0") {
+            return Err(not_a_db());
+        }
+        let page_size = match u16::from_be_bytes([header[16], header[17]]) {
+            1 => 65536,
+            n => n as usize,
+        };
+        if !crate::ltx::LtxHeader::is_valid_page_size(page_size as u32)
+            || !file_len.is_multiple_of(page_size as u64)
+        {
+            return Err(fail(format!(
+                "unexpected sqlite file length {file_len} for page_size {page_size}"
+            )));
+        }
+        let main_pages = (file_len / page_size as u64) as u32;
+        let main_change_counter = change_counter_of(&header);
+
+        let mut overlay = BTreeMap::new();
+        let mut commit_pages = main_pages;
+        let mut change_counter = main_change_counter;
+        let wal = wal.map(|(header, frames, cksum)| {
+            let position = SnapshotWal { frames: frames.len(), header, cksum };
+            if position.header.page_size == page_size {
+                for mut frame in frames {
+                    if frame.pgno == 1 {
+                        change_counter = change_counter_of(&frame.page);
+                    }
+                    normalize_page1_for_vfs(frame.pgno, &mut frame.page);
+                    overlay.insert(frame.pgno, frame.page);
+                    if frame.db_size_after_commit > 0 {
+                        commit_pages = frame.db_size_after_commit;
+                    }
+                }
+            }
+            position
+        });
+        overlay.retain(|&pgno, _| pgno <= commit_pages);
+
+        Ok(Self {
+            conn: Mutex::new(conn),
+            path: path.to_path_buf(),
+            wal_mode,
+            page_size,
+            file_len,
+            main_pages,
+            main_change_counter,
+            commit_pages,
+            change_counter,
+            // In WAL mode, `finish` takes it.
+            stamp: if wal_mode { None } else { stamp_of(path) },
+            stamp_of,
+            wal,
+            overlay,
+            schema_root_pages,
+            refused: AtomicBool::new(false),
+        })
+    }
+
+    /// Pages `first..=last` as of this snapshot, ready to be encoded.
+    pub(crate) fn read_pages(&self, first: u32, last: u32) -> Result<Vec<(u32, Vec<u8>)>, VfsError> {
+        let count = (last - first + 1) as usize;
+        let mut pages = Vec::with_capacity(count);
+        let last_in_main = last.min(self.main_pages);
+        {
+            let conn = self.conn.lock();
+            // `open` leaves its transaction open, so that a small database is read under one lock.
+            if conn.is_autocommit() {
+                begin_read(&conn)?;
+                if change_counter_of(&read_header(&conn)?) != self.main_change_counter {
+                    let _ = conn.execute_batch("ROLLBACK;");
+                    // Other threads upload other parts of the same snapshot. Say it once.
+                    if !self.refused.swap(true, Ordering::Relaxed) {
+                        tracing::error!(
+                            path = %self.path.display(),
+                            "NO NEW BACKUP WAS MADE: the app wrote to this database while it was being uploaded, and it uses a rollback journal. Turn on WAL to fix this, once is enough: `PRAGMA journal_mode = WAL;`"
+                        );
+                    }
+                    return Err(fail(format!(
+                        "'{}' changed while it was being uploaded, so this upload was dropped; it \
+                         uses a rollback journal, which cannot be read while the app writes. Run \
+                         `PRAGMA journal_mode = WAL;` once to fix this",
+                        self.path.display()
+                    )));
+                }
+            }
+            let mut buf = vec![0u8; READ_BYTES.min(count * self.page_size)];
+            let mut pgno = first;
+            while pgno <= last_in_main {
+                let want = ((last_in_main - pgno + 1) as usize).min(buf.len() / self.page_size);
+                let buf = &mut buf[..want * self.page_size];
+                read_main_file(&conn, (pgno as u64 - 1) * self.page_size as u64, buf)?;
+                for page in buf.chunks_exact(self.page_size) {
+                    pages.push((pgno, page.to_vec()));
+                    pgno += 1;
+                }
+            }
+            if !self.wal_mode {
+                conn.execute_batch("COMMIT;")?;
+            }
+        }
+        // Allocated but never written: SQLite does not care what such a page holds.
+        pages.extend((last_in_main.max(first - 1) + 1..=last).map(|p| (p, vec![0u8; self.page_size])));
+        if let Some((1, page)) = pages.first_mut() {
+            normalize_page1_for_vfs(1, page);
+        }
+        for (&pgno, page) in self.overlay.range(first..=last) {
+            pages[(pgno - first) as usize].1.clone_from(page);
+        }
+        Ok(pages)
+    }
+
+    /// Lets go of the database once the last page has been read. Returns the `(mtime, length)` of
+    /// the main file at a moment when everything in it was part of this snapshot.
+    ///
+    /// Fails if another file has taken this one's place (a restore, a rename). What was read is
+    /// still consistent, but it is no longer the database at this path.
+    pub(crate) fn finish(self) -> Result<Option<(u64, u64)>, VfsError> {
+        // In WAL mode our read transaction is still open: checkpoints may have written to the main
+        // file since, but only frames that this snapshot has too.
+        let stamp = if self.wal_mode { (self.stamp_of)(&self.path) } else { self.stamp };
+        if has_moved(&self.conn.lock()) {
+            return Err(fail(format!(
+                "'{}' was replaced by another file while it was being uploaded",
+                self.path.display()
+            )));
+        }
+        Ok(stamp)
+    }
+}
+
+/// `BEGIN` alone locks nothing. The first read does, and it can fail.
+fn begin_read(conn: &Connection) -> Result<(), VfsError> {
+    conn.execute_batch("BEGIN;")?;
+    let locked = conn.query_row("SELECT count(*) FROM sqlite_master;", [], |_| Ok(()));
+    if locked.is_err() {
+        // Or the next caller would take the open transaction for a lock.
+        let _ = conn.execute_batch("ROLLBACK;");
+    }
+    Ok(locked?)
+}
+
+/// The committed frames of a WAL that may be restarted while we read it.
+///
+/// That can happen when every frame is in the main file already. Reading only the first part of
+/// the old frames would then put old pages over newer ones, so read again if the header changed: a
+/// writer replaces the header before it overwrites the first frame. It cannot happen twice, because
+/// our read-mark keeps the new frames from being copied back.
+fn read_settled_wal(
+    wal_path: &Path,
+    mut after_read: impl FnMut(),
+) -> Result<Option<CommittedWal>, VfsError> {
+    for _ in 0..3 {
+        let raw = read_up_to(wal_path, u64::MAX)?;
+        after_read();
+        if raw[..raw.len().min(WAL_HEADER_SIZE)] == read_up_to(wal_path, WAL_HEADER_SIZE as u64)? {
+            return Ok(parse_committed_wal(&raw));
+        }
+    }
+    Err(fail(format!("'{}' kept changing while it was being read", wal_path.display())))
+}
+
+/// The first `limit` bytes of a file, or nothing if there is no such file.
+fn read_up_to(path: &Path, limit: u64) -> Result<Vec<u8>, VfsError> {
+    let mut raw = Vec::new();
+    match File::open(path).and_then(|f| f.take(limit).read_to_end(&mut raw)) {
+        Ok(_) => Ok(raw),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(fail(format!("reading '{}' failed: {e}", path.display()))),
+    }
+}
+
+fn change_counter_of(page1: &[u8]) -> u32 {
+    u32::from_be_bytes([page1[24], page1[25], page1[26], page1[27]])
+}
+
+/// The 100-byte header and the length of the main file at `path`, without a lock.
+pub(crate) fn read_db_header(path: &Path) -> Option<([u8; DB_HEADER_SIZE], u64)> {
+    let conn = open_local_sqlite_ro(path).ok()?;
+    let header = read_header(&conn).ok()?;
+    header.starts_with(b"SQLite format 3\0").then_some((header, main_file_len(&conn).ok()?))
+}
+
+/// The change counter in the header of the main file at `path`.
+pub(crate) fn read_change_counter(path: &Path) -> Option<u32> {
+    read_db_header(path).map(|(header, _)| change_counter_of(&header))
+}
+
+fn read_header(conn: &Connection) -> Result<[u8; DB_HEADER_SIZE], VfsError> {
+    let mut header = [0u8; DB_HEADER_SIZE];
+    read_main_file(conn, 0, &mut header)?;
+    Ok(header)
+}
+
+/// The file object SQLite itself uses for the main database file, and its methods.
+fn main_file(conn: &Connection) -> Result<(*mut ffi::sqlite3_file, &ffi::sqlite3_io_methods), VfsError> {
+    let mut file: *mut ffi::sqlite3_file = std::ptr::null_mut();
+    file_control(conn, ffi::SQLITE_FCNTL_FILE_POINTER, (&raw mut file).cast())?;
+    // SAFETY: SQLite returned the file object of an open connection. It and its static method table
+    // live as long as the connection, which the caller keeps borrowed.
+    unsafe {
+        file.as_ref()
+            .and_then(|f| f.pMethods.as_ref())
+            .map(|methods| (file, methods))
+            .ok_or_else(|| fail("SQLite has no open database file"))
+    }
+}
+
+fn file_control(conn: &Connection, op: c_int, arg: *mut c_void) -> Result<(), VfsError> {
+    // SAFETY: the connection is open, and both callers pass the type that `op` writes to.
+    check(unsafe { ffi::sqlite3_file_control(conn.handle(), c"main".as_ptr(), op, arg) })
+}
+
+fn check(rc: c_int) -> Result<(), VfsError> {
+    match rc {
+        ffi::SQLITE_OK => Ok(()),
+        rc => Err(VfsError::Sqlite(rusqlite::Error::SqliteFailure(ffi::Error::new(rc), None))),
+    }
+}
+
+fn read_main_file(conn: &Connection, offset: u64, buf: &mut [u8]) -> Result<(), VfsError> {
+    let (file, methods) = main_file(conn)?;
+    let read = methods.xRead.ok_or_else(|| fail("SQLite cannot read the database file"))?;
+    // SAFETY: `file` is open, `buf` is ours for `buf.len()` bytes, and `Connection` is not `Sync`,
+    // so nobody else uses this file object now.
+    check(unsafe { read(file, buf.as_mut_ptr().cast(), buf.len() as c_int, offset as i64) })
+}
+
+fn main_file_len(conn: &Connection) -> Result<u64, VfsError> {
+    let (file, methods) = main_file(conn)?;
+    let size = methods.xFileSize.ok_or_else(|| fail("SQLite cannot size the database file"))?;
+    let mut len = 0i64;
+    // SAFETY: as in `read_main_file`.
+    check(unsafe { size(file, &mut len) })?;
+    Ok(len as u64)
+}
+
+/// Whether the path this connection was opened with now names another file, or none.
+fn has_moved(conn: &Connection) -> bool {
+    let mut moved: c_int = 0;
+    file_control(conn, ffi::SQLITE_FCNTL_HAS_MOVED, (&raw mut moved).cast()).is_ok() && moved != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vfs::open_local_sqlite;
+
+    /// The main file holds every frame, so an app may restart the WAL under us. Seeing the first
+    /// part of the old frames would bring back old pages.
+    #[test]
+    fn wal_restarted_while_it_is_read_is_read_again() {
+        let dir = std::env::temp_dir().join(format!("lb-snap-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("a.sqlite3");
+        let app = open_local_sqlite(&db).unwrap();
+        app.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE t (v); INSERT INTO t VALUES (1); PRAGMA wal_checkpoint(PASSIVE);",
+        )
+        .unwrap();
+        let wal = wal_path_for(&db);
+        let old = read_settled_wal(&wal, || {}).unwrap().unwrap();
+
+        let mut reads = 0;
+        let new = read_settled_wal(&wal, || {
+            reads += 1;
+            if reads == 1 {
+                app.execute_batch("UPDATE t SET v = 2;").unwrap();
+            }
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(reads, 2);
+        assert_ne!(old.0, new.0, "the app restarted the WAL");
+
+        // Truncated to nothing.
+        let mut reads = 0;
+        app.execute_batch("PRAGMA wal_checkpoint(PASSIVE);").unwrap();
+        let none = read_settled_wal(&wal, || {
+            reads += 1;
+            if reads == 1 {
+                app.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+            }
+        });
+        assert!(none.unwrap().is_none());
+        assert_eq!(reads, 2);
+
+        assert!(read_settled_wal(&dir.join("missing"), || {}).unwrap().is_none());
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
