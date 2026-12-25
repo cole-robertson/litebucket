@@ -57,6 +57,7 @@ jobs:
           --test killed_mid_commit
           --test late_flush
           --test live_upload_consistency
+          --test local_merge_state
           --test lost_commits
           --test merge_history
           --test missing_branch_file
