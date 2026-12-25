@@ -7759,6 +7759,59 @@ fn write_file_at(
     f.write_all(data)
 }
 
+/// Gets the journals of the file that is about to be replaced out of the way. SQLite would take a `-wal`
+/// or `-journal` that is still there for one of the new file, and write its pages into it.
+///
+/// The old file gets what they hold, as it would if somebody opened it. If it is gone or unreadable, they
+/// are renamed and kept: they may hold commits that are nowhere else.
+fn settle_replaced_file(path: &Path) -> Result<(), VfsError> {
+    let beside = |suffix: &str| {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    let left_over = || ["-wal", "-journal"].iter().any(|s| beside(s).try_exists().unwrap_or(true));
+    if !left_over() {
+        return Ok(());
+    }
+    let keep_aside = || {
+        let now = Utc::now().format("%Y%m%dT%H%M%S%3fZ");
+        for suffix in ["-wal", "-journal", "-shm"] {
+            let from = beside(suffix);
+            if from.try_exists().unwrap_or(true) {
+                std::fs::rename(&from, beside(&format!("{suffix}.orphaned-{now}")))
+                    .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+            }
+        }
+        warn!(path = %path.display(), "kept the journal files of a database that is gone, as *.orphaned-{now}");
+        Ok(())
+    };
+    if !path.try_exists().unwrap_or(true) {
+        return keep_aside();
+    }
+    let settled = open_existing_local_sqlite(path).and_then(|conn| {
+        conn.busy_timeout(Duration::from_secs(5))?;
+        // Reading rolls a journal back. Leaving WAL mode needs the file to ourselves.
+        conn.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))?;
+        conn.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get::<_, String>(0))
+    });
+    match settled {
+        Ok(_) if !left_over() => Ok(()),
+        Err(e)
+            if matches!(
+                e.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::NotADatabase | rusqlite::ErrorCode::DatabaseCorrupt)
+            ) =>
+        {
+            keep_aside()
+        }
+        _ => Err(VfsError::S3(S3Error::Config(format!(
+            "'{}' is in use, so it was not replaced. Stop what has it open, or pull to another path",
+            path.display()
+        )))),
+    }
+}
+
 pub fn pull_sqlite_file_with_store_opts(
     store: Arc<dyn BlockingObjectStore>,
     prefix: &str,
@@ -8003,6 +8056,7 @@ pub fn pull_sqlite_file_with_store_opts(
     }
     let pulled_checksum = acc_checksum;
 
+    settle_replaced_file(out_path)?;
     std::fs::rename(&tmp_path, out_path)
         .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
     tmp_guard.1 = false;
