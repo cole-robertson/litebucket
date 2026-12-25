@@ -654,10 +654,7 @@ module LiteBucket
       fn = fiddle_doctor_fn
       raise "liblitebucket does not export litebucket_doctor (upgrade liblitebucket.so)" unless fn
 
-      raw = read_c_string_from_fn(fn, initial_cap: 4096)
-      raise "LiteBucket.doctor returned empty output" if raw.nil? || raw.empty?
-
-      JSON.parse(raw)
+      JSON.parse(run_json_op { |buf, cap| fn.call(buf, cap) })
     end
 
     # Handle returned by `LiteBucket.start_replicator` for non-blocking Disk-mode (local WAL -> S3/R2)
@@ -946,15 +943,7 @@ module LiteBucket
 
       copy_i = copy ? 1 : 0
       force_i = force ? 1 : 0
-      buf = NativeABI::OutBuf.new(2048)
-      len = fn.call(from_s, to_s, copy_i, force_i, buf, buf.size)
-      if len < 0
-        buf = NativeABI::OutBuf.new(-len + 1)
-        len = fn.call(from_s, to_s, copy_i, force_i, buf, buf.size)
-      end
-      raise "LiteBucket.branch failed (empty response)" if len <= 0
-
-      parsed = JSON.parse(buf.read_bytes(len))
+      parsed = JSON.parse(run_json_op { |buf, cap| fn.call(from_s, to_s, copy_i, force_i, buf, cap) })
       unless parsed["ok"]
         raise "LiteBucket.branch(#{from_s.inspect} -> #{to_s.inspect}) failed: #{parsed['error'] || 'unknown error'}"
       end
@@ -1277,6 +1266,21 @@ module LiteBucket
 
     def fiddle_branch_fn
       bind_native(:@fiddle_branch_fn, "litebucket_branch", %i[string string int int out_buf size_t], :ssize_t, blocking: true)
+    end
+
+    MAX_ANSWER = 64 * 1024 * 1024
+
+    # Run a native operation that answers in JSON, exactly once. Yields an output buffer and its size.
+    #
+    # An answer that doesn't fit is dropped, and calling again would run the operation again. So the
+    # buffer has room for any answer from the start.
+    def run_json_op
+      buf = NativeABI::OutBuf.uninitialized(MAX_ANSWER)
+      len = yield buf, MAX_ANSWER
+      raise "LiteBucket operation finished, but its answer is larger than 64 MB" if len < -MAX_ANSWER
+      raise "LiteBucket native call failed" if len <= 0
+
+      buf.read_bytes(len)
     end
 
     def read_c_string_from_handle_fn(fn, handle_id, initial_cap: 1024)

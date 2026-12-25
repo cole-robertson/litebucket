@@ -615,6 +615,16 @@ LITEBUCKET_ADVERTISE_ADDR=http://10.0.1.42:8080`, 'dotenv', '.env')}
 </ul>
 <p>With several LiteBucket databases in one process, scope forwarding with <code>b.write_forwarding_prefix("prod/main")</code>. <code>write_owner_addr()</code> returns the current lease holder, or <code>None</code> when it's this replica.</p>
 
+${h3('write-lease', 'All writers must use the write lease')}
+<p>If one process uses the write lease, <strong>every process that writes to the same database has to</strong>. Ruby and Laravel do by default. Python, Node and Rust don't. Otherwise the process with the lease can say OK to commits that are then lost, without an error.</p>
+<ul>
+  <li><strong>Python:</strong> <code>litebucket.open_database("myapp/primary", write_lease=True)</code></li>
+  <li><strong>Node:</strong> <code>openDatabase('myapp/primary', { writeLease: true })</code>, then <code>PRAGMA busy_timeout = 5000</code></li>
+  <li><strong>Rust:</strong> <code>opts.write_lease = true</code></li>
+  <li><strong>Everything but Rust:</strong> <code>LITEBUCKET_WRITE_LEASE=1</code>, or <code>&amp;write_lease=1</code> in the URI</li>
+</ul>
+<p><code>litebucket merge</code>, <code>changeset apply</code>, <code>restore</code>, <code>rekey</code>, <code>promote</code> and <code>push --force</code> write without the lease: stop the app's writes first. Don't suspend a machine with a process that writes. <a href="https://github.com/cole-robertson/litebucket/blob/main/docs/CORRECTNESS.md#3-all-writers-of-a-database-must-use-the-write-lease">What exactly happens, and every command</a>.</p>
+
 ${h3('metrics', 'Prometheus metrics &amp; cold-path diagnostics')}
 ${code(SNIP_METRICS, 'rust', 'src/http/metrics.rs')}
 <p><code>metrics_prometheus()</code> renders live Prometheus exposition text for every open LiteBucket database in the process, including L1/L2 cache hits &amp; misses, hotlist pages warmed (<code>litebucket_hotlist_pages_warmed</code>), <code>PageIndex</code> footprint, singleflight-coalesced cold faults (<code>litebucket_singleflight_coalesced_total</code>), S3/R2 Range GET latency histograms (<code>litebucket_s3_range_get_duration_ms_{bucket,sum,count}</code> across <code>10..1000 ms</code> buckets), and cold random-scatter warnings (<code>litebucket_cold_scatter_warnings_total</code>, paired with a rate-limited <code>tracing::warn!</code> when &ge; 50 uncoalesced 1-page cold misses hit S3 within 1 s). For structured access, use <code>all_open_dbs_stats()</code>.</p>
@@ -881,7 +891,7 @@ ${table(['Variable', 'Default', 'Purpose'], [
   ['<code>LITEBUCKET_DISK</code>', 'default attached bucket', 'Optional disk name selector when multiple buckets are attached via <code>LARAVEL_CLOUD_DISK_CONFIG</code>.'],
   ['<code>LITEBUCKET_PREFIX</code>', 'from <code>DATABASE_URL</code> or <code>app/db</code>', 'Optional override when not using <code>DATABASE_URL=litebucket://...</code>.'],
   ['<code>LITEBUCKET_SYNC_MODE</code>', '<code>batched</code>', '<code>batched</code> or <code>strict</code> (Cloud VFS).'],
-  ['<code>LITEBUCKET_WRITE_LEASE</code>', '<code>1</code>', 'Fenced single-writer lease (Cloud VFS).'],
+  ['<code>LITEBUCKET_WRITE_LEASE</code>', '<code>1</code> (Ruby, Laravel)<br><code>0</code> (others)', 'Fenced single-writer lease (Cloud VFS). <a href="#write-lease">All writers of a database must use it</a>.'],
   ['<code>LITEBUCKET_FLUSH_INTERVAL_MS</code>', '<code>100</code>', 'Fallback flush timer in Batched mode.'],
   ['<code>LITEBUCKET_FLUSH_MAX_PAGES</code>', '<code>64</code>', 'Flush synchronously once this many pages are staged.'],
   ['<code>LITEBUCKET_RAM_CACHE_MB</code>', '<code>64</code>', 'Process-wide shared L1 RAM page cache budget across all open DBs/tenants; <code>0</code> disables.'],

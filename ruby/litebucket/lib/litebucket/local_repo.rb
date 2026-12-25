@@ -15,21 +15,10 @@ module LiteBucket
       raise LoadError, "litebucket_local_op symbol not found in #{path}" unless fn
 
       payload = JSON.generate(request)
-      cap = 4096
-      loop do
-        buf = NativeABI::OutBuf.new(cap)
-        n = fn.call(payload, buf, cap)
-        if n >= 0
-          parsed = JSON.parse(buf.read_bytes(n))
-          raise RuntimeError, parsed["error"] || "LiteBucket local_op failed" if parsed["ok"] == false
+      parsed = JSON.parse(run_json_op { |buf, cap| fn.call(payload, buf, cap) })
+      raise RuntimeError, parsed["error"] || "LiteBucket local_op failed" if parsed["ok"] == false
 
-          return parsed["data"]
-        end
-        needed = -n
-        raise RuntimeError, "LiteBucket local_op failed" if needed <= cap || needed > 64 * 1024 * 1024
-
-        cap = needed
-      end
+      parsed["data"]
     end
 
     # Fiber-local branch execution context (safe under Puma/Falcon/Rails threads & fibers).

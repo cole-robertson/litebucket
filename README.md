@@ -211,6 +211,7 @@ litebucket run -- ./your-app
 
 # Zero-disk streaming integrity verification & Litestream v0.5+ migration
 litebucket verify --prefix litebucket/production --deep
+# (add --sample-pages 64 for a quick look at the stored bytes; a sample can't find a corrupt database)
 litebucket import-litestream --from /path/to/litestream-replica --to litebucket/production
 
 # Operations: Git-for-SQLite (branch/diff/ttl/promote/gc-branches), time-travel SQL, 1-PUT KEK rotation

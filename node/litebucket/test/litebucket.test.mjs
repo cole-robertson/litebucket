@@ -292,6 +292,14 @@ test('Distributed multi-process Node.js load: Process A commits, Process B cold-
   check.close();
 });
 
+// A cold start can take a while.
+async function firstSync(rep) {
+  for (const end = Date.now() + 20_000; rep.status().total_syncs < 1; ) {
+    assert.ok(Date.now() < end, `no sync yet: ${JSON.stringify(rep.status())}`);
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
 test('In-process Gear 1 WAL replicator from Node: zero-sidecar replication, restart resume, and post-restore pullToFile', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lb-node-wal-'));
   const dbPath = path.join(dir, 'local.sqlite3');
@@ -308,8 +316,7 @@ test('In-process Gear 1 WAL replicator from Node: zero-sidecar replication, rest
       dbs: [{ path: dbPath, prefix }],
       interval_ms: 50,
     });
-    // Wait briefly for initial bootstrap sync
-    await new Promise((r) => setTimeout(r, 250));
+    await firstSync(rep1);
     const st1 = rep1.status();
     assert.ok(st1 && st1.total_syncs >= 1, `expected >= 1 sync, got ${JSON.stringify(st1)}`);
 
@@ -327,7 +334,7 @@ test('In-process Gear 1 WAL replicator from Node: zero-sidecar replication, rest
       dbs: [{ path: dbPath, prefix }],
       interval_ms: 50,
     });
-    await new Promise((r) => setTimeout(r, 200));
+    await firstSync(rep2);
     rep2.stop();
     db.close();
 
@@ -344,7 +351,7 @@ test('In-process Gear 1 WAL replicator from Node: zero-sidecar replication, rest
       dbs: [{ path: drPath, prefix }],
       interval_ms: 50,
     });
-    await new Promise((r) => setTimeout(r, 200));
+    await firstSync(rep3);
     rep3.stop();
     drDb.close();
 
@@ -405,7 +412,7 @@ for (const beside of ['nothing', 'a replicator', 'a branch call']) {
     const write = () => otherProcess("try { c.exec('BEGIN IMMEDIATE'); console.log('wrote'); } catch { console.log('refused'); }");
     const replicate = async () => {
       const rep = startReplicator({ dbs: [{ path: db, prefix: `node-locks/${crypto.randomUUID()}` }], interval_ms: 50 });
-      await new Promise((r) => setTimeout(r, 400));
+      await firstSync(rep);
       return rep;
     };
     try {

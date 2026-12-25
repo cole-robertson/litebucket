@@ -104,6 +104,56 @@ class TestWorker(unittest.TestCase):
         local, cloud = self.rows()
         self.assertEqual((local, cloud), ([(1,)], [(1,)]))
 
+    def test_it_uploads_the_last_commit_of_an_app_that_died_before_it_read_an_answer(self) -> None:
+        for n in range(1, 6):
+            app = self.app("""
+                import threading
+                wait_for(lambda s: s["total_syncs"] >= 1)
+                print("ready", flush=True)
+                sys.stdin.readline()
+                app.execute("INSERT INTO t DEFAULT VALUES")
+                threading.Thread(target=rep.status).start()
+                time.sleep(0.3)
+                os.kill(os.getpid(), signal.SIGKILL)
+            """, stdin=subprocess.PIPE)
+            assert app.stdout is not None
+            app.stdout.readline()
+            [pid] = self.workers()
+            os.kill(pid, signal.SIGSTOP)
+            self.addCleanup(subprocess.run, ["kill", "-CONT", str(pid)], stderr=subprocess.DEVNULL)
+            app.communicate("go\n", timeout=30)
+            os.kill(pid, signal.SIGCONT)  # Now it answers, and nobody is there.
+            self.assert_no_worker_is_left()
+            local, cloud = self.rows()
+            self.assertEqual((len(local), local), (n, cloud))
+
+    def test_it_says_on_stderr_that_another_replicator_has_shut_it_out(self) -> None:
+        log = self.tmp / "stderr"
+        with log.open("w") as stderr:
+            app = self.app("""
+                wait_for(lambda s: s["total_syncs"] >= 1)
+                print("ready", flush=True)
+                sys.stdin.readline()
+                app.execute("INSERT INTO t DEFAULT VALUES")
+                sys.stdin.readline()
+            """, stderr=stderr, stdin=subprocess.PIPE)
+            assert app.stdout is not None and app.stdin is not None
+            app.stdout.readline()
+            # The same database elsewhere, so the lock beside it does not help.
+            copy = self.tmp / "copy.sqlite3"
+            with sqlite3.connect(self.db) as source, sqlite3.connect(copy) as target:
+                source.backup(target)
+            other = litebucket.start_replicator({"dbs": [{"path": str(copy), "prefix": self.prefix}], "interval_ms": 50})
+            self.wait_until(lambda: (other.status() or {})["total_syncs"] >= 1, "the other one did not start")
+            app.stdin.write("write\n")
+            app.stdin.flush()
+            said = f"NOTHING IS BACKED UP ANY MORE for {self.prefix}: "  # without asking for the status
+            self.wait_until(lambda: said in log.read_text(), "the app was not told")
+            time.sleep(1)
+            self.assertEqual(log.read_text().count(said), 1, "said again before a minute was over")
+            other.stop()
+            app.communicate("end\n", timeout=30)
+
     def test_it_ends_with_the_app_although_a_forked_child_lives_on(self) -> None:
         app = self.app("""
             wait_for(lambda s: s["total_syncs"] >= 1)
@@ -376,6 +426,51 @@ class TestWorker(unittest.TestCase):
         os.environ["LITEBUCKET_WORKER_PATH"] = str(worker)
         litebucket.LocalBranchRepo.init(self.db)
         app.close()
+
+    def test_a_restored_database_is_backed_up_while_the_app_writes_without_a_pause(self) -> None:
+        app = self.app("""
+            wait_for(lambda s: s["total_syncs"] >= 1)
+            rep.stop()
+            new = db + "-new"
+            rep = litebucket.start_replicator({"dbs": [{"path": new, "prefix": prefix}], "interval_ms": 50, "auto_restore": True})
+            wait_for(lambda s: os.path.exists(new))
+            app = sqlite3.connect(new, timeout=20, isolation_level=None)  # It never asks for WAL.
+            print(app.execute("PRAGMA journal_mode").fetchone()[0], flush=True)
+            while True: app.execute("INSERT INTO t DEFAULT VALUES")
+        """)
+        self.addCleanup(app.communicate)
+        self.addCleanup(app.kill)
+        assert app.stdout is not None
+        mode = app.stdout.readline()
+
+        def rows_in_the_backup() -> int:
+            cloud = litebucket.open_database(self.prefix, read_only=True, disk_cache_mb=0)
+            count = cloud.execute("SELECT count(*) FROM t").fetchone()[0]
+            cloud.close()
+            return count
+
+        for _ in range(5):
+            before, end = rows_in_the_backup(), time.time() + 5
+            while rows_in_the_backup() == before:
+                self.assertLess(time.time(), end, "the backup stands still while the app writes")
+        self.assertIsNone(app.poll(), "the app has to be still writing")
+        self.assertEqual(mode, "wal\n")
+
+    def test_a_damaged_backup_is_not_restored(self) -> None:
+        app = self.app("""
+            app.execute("CREATE TABLE other (v)")
+            wait_for(lambda s: s["total_syncs"] >= 1)
+            time.sleep(0.5)
+            app.execute("PRAGMA writable_schema = ON")  # Both tables in the same page.
+            app.execute("UPDATE sqlite_schema SET rootpage = (SELECT rootpage FROM sqlite_schema WHERE name = 't')")
+            rep.stop()
+            new = db + "-new"
+            rep = litebucket.start_replicator({"dbs": [{"path": new, "prefix": prefix}], "auto_restore": True})
+            wait_for(lambda s: s["finished"])
+            print(os.path.exists(new), os.path.exists(new + ".damaged"), rep.status()["last_error"], flush=True)
+        """)
+        out, _ = app.communicate(timeout=60)
+        self.assertRegex(out, f"^False True auto-restore .*'{self.prefix}' is damaged.*litebucket pull --prefix {self.prefix} --txid")
 
 
 if __name__ == "__main__":

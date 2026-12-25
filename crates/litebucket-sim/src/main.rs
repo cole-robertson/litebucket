@@ -176,6 +176,7 @@ fn main() {
                 let mut total_ambig = 0u64;
                 let mut total_late = 0u64;
                 let mut total_landed = 0u64;
+                let mut total_needless = 0u64;
                 let mut first_fail: Option<WorldOutcome> = None;
 
                 for seed in seed_range.0..=seed_range.1 {
@@ -190,6 +191,7 @@ fn main() {
                     let count = |name: &str| out.stats.get(name).and_then(|v| v.as_u64()).unwrap_or(0);
                     total_late += count("injected_late_puts");
                     total_landed += count("late_puts_landed");
+                    total_needless += count("needless_loss_reports");
                     if out.violations.is_empty() {
                         passed += 1;
                     } else {
@@ -215,6 +217,7 @@ fn main() {
                         "total_injected_ambiguous_puts": total_ambig,
                         "total_injected_late_puts": total_late,
                         "total_late_puts_landed": total_landed,
+                        "total_needless_loss_reports": total_needless,
                     })
                 );
                 if let Some(fail) = first_fail {
