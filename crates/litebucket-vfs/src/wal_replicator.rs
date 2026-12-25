@@ -89,6 +89,10 @@ pub struct WalReplicatorMutantHooks {
     /// Skip acquiring `BEGIN IMMEDIATE` on the write-lock connection before releasing the
     /// read-mark during controlled checkpoints (re-introduces the concurrent-writer race).
     pub skip_checkpoint_write_lock: bool,
+    /// Called with the database path inside the controlled-checkpoint window: after the read-mark
+    /// is released and before `PRAGMA wal_checkpoint(PASSIVE)`. Lets the simulator attempt a write
+    /// at the one moment `BEGIN IMMEDIATE` must block it, instead of hoping a thread lands there.
+    pub in_checkpoint_window: Option<fn(&Path)>,
 }
 
 #[derive(Debug, Clone)]
@@ -1207,6 +1211,9 @@ impl WalReplicator {
         let synced_before = self.synced_wal_frames as i64;
         // Step 3: Release our read-mark while `write_guard` still blocks all writers.
         self.release_read_mark();
+        if let Some(hook) = self.mutants.in_checkpoint_window {
+            hook(&self.db_path);
+        }
 
         let pre_ckpt_salt_ok = match read_wal_header_and_len(&wal_path) {
             Some((h, _)) => h.salt1 == expected_salt.0 && h.salt2 == expected_salt.1,

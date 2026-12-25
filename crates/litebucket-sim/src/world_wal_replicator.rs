@@ -40,6 +40,20 @@ fn open_wal_conn(path: &std::path::Path) -> Result<rusqlite::Connection, String>
     Ok(conn)
 }
 
+/// A rival writer that commits one WAL frame inside the checkpoint window, if it can. With the
+/// write lock held it gets `SQLITE_BUSY` at once and changes nothing. `user_version` is not part
+/// of the row oracle, so a write that does land shows up only as the full sync it forces.
+fn write_in_checkpoint_window(path: &std::path::Path) {
+    let Ok(conn) = rusqlite::Connection::open(path) else {
+        return;
+    };
+    let _ = conn.busy_timeout(std::time::Duration::ZERO);
+    let _ = conn.execute_batch("PRAGMA wal_autocheckpoint = 0;");
+    if let Ok(v) = conn.query_row("PRAGMA user_version;", [], |r| r.get::<_, i64>(0)) {
+        let _ = conn.execute_batch(&format!("PRAGMA user_version = {};", v + 1));
+    }
+}
+
 /// World 9: Deterministic Simulation of Gear 1 `WalReplicator` under S3 503 / Ambiguous-PUT chaos,
 /// persisted WAL position rolling deploys, post-restore incremental seeding, offline external
 /// checkpoints, and concurrent-writer `BEGIN IMMEDIATE` + `PASSIVE` lossless checkpoints.
@@ -140,6 +154,10 @@ pub fn run_wal_replicator_world(
         ..Default::default()
     };
 
+    let wal_mutants = WalReplicatorMutantHooks {
+        in_checkpoint_window: Some(write_in_checkpoint_window),
+        ..wal_mutants
+    };
     let make_rep = |p: &std::path::Path| -> WalReplicator {
         let store: Arc<dyn BlockingObjectStore> = s3.node_view("wal-rep", true);
         WalReplicator::with_config(store, p, prefix, None, make_cfg()).with_mutants(wal_mutants)
