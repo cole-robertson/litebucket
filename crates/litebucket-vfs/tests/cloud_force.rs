@@ -217,6 +217,29 @@ fn a_copy_of_an_envelope_encrypted_database_can_be_read() {
     }
 }
 
+/// A clone over a database keeps the note of what the branch was forked from. The key stays the one of the
+/// database that was there, and it starts a new life.
+#[test]
+fn a_clone_of_an_envelope_encrypted_branch_can_be_merged() {
+    let b = envelope_copy(clone);
+    let manifest = |p: &str| -> SnapshotManifest {
+        serde_json::from_slice(&b.get_object(&format!("{p}/manifest.json")).unwrap().body).unwrap()
+    };
+    let br = "app/branch";
+    branch_sqlite_prefix_with_store_ttl(b.clone(), MAIN, br, None, false, key(2), key(2), true, None).unwrap();
+    open(&b, br, key(2)).unwrap().conn().execute("INSERT INTO t VALUES (3, 'branch', NULL)", []).unwrap();
+    let old = manifest(DEV);
+    clone_sqlite_prefix_with_store_keys(b.clone(), br, DEV, None, None, true, key(2), key(2), true).unwrap();
+    let (new, from) = (manifest(DEV), manifest(br));
+    assert!(old.wrapped_dek.is_some() && new.wrapped_dek == old.wrapped_dek);
+    assert!(new.life.is_some() && new.life != old.life && new.life != from.life);
+    assert_eq!((new.fork_parent_prefix, new.fork_txid), (Some(MAIN.to_string()), from.fork_txid));
+    assert_eq!(state(&b, DEV, key(2)), "ok 1main,2main,3branch");
+    let o = LogicalMergeOptions::default();
+    merge_branch_with_store_opts(b.clone(), DEV, MAIN, None, None, &o, key(2), key(2)).unwrap();
+    assert_eq!(state(&b, MAIN, key(2)), "ok 1main,2main,3branch");
+}
+
 #[test]
 fn a_wrong_key_is_noticed_before_anything_is_deleted() {
     for (what, copy) in [("clone", clone as Copy), ("branch", branch)] {
