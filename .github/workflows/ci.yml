@@ -59,6 +59,7 @@ jobs:
           --test paused_writer
           --test replicator_late_put
           --test roadmap_features
+          --test shortened_database
           --test shutdown_drain
           --test stray_upload
           --test takeover
