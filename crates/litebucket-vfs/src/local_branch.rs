@@ -771,7 +771,8 @@ impl LocalBranchRepo {
     /// Open a standard native `rusqlite::Connection` to a branch!
     pub fn open_branch_conn(&self, branch_name: &str) -> Result<Connection, VfsError> {
         let p = self.branch_path(branch_name)?;
-        let conn = Connection::open(p)?;
+        self.check_branch_file(&p)?;
+        let conn = open_existing(&p)?;
         conn.busy_timeout(Duration::from_secs(10))?;
         Ok(conn)
     }
@@ -783,11 +784,11 @@ impl LocalBranchRepo {
         label: Option<&str>,
     ) -> Result<LocalRevisionInfo, VfsError> {
         let cat = self.open_catalog()?;
-        let (br_path_str, prev_head): (String, String) = cat
+        let (br_path_str, prev_head, created_at_ms): (String, String, i64) = cat
             .query_row(
-                "SELECT path, head_rev_id FROM branches WHERE name = ?1 AND status = 'active'",
+                "SELECT path, head_rev_id, created_at_ms FROM branches WHERE name = ?1 AND status = 'active'",
                 params![branch_name],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?
             .ok_or_else(|| {
@@ -805,6 +806,7 @@ impl LocalBranchRepo {
 
         cat.execute("BEGIN IMMEDIATE", [])?;
         let res: Result<(), VfsError> = (|| {
+            check_same_branch(&cat, branch_name, created_at_ms)?;
             cat.execute(
                 "INSERT INTO revisions (rev_id, branch_name, snapshot_path, label, parent_rev_id, strategy, bytes_copied, sha256, created_at_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -868,11 +870,11 @@ impl LocalBranchRepo {
         label: Option<&str>,
     ) -> Result<(LocalRevisionInfo, PageMerkleIndex, PageMerkleStats), VfsError> {
         let cat = self.open_catalog()?;
-        let (br_path_str, prev_head): (String, String) = cat
+        let (br_path_str, prev_head, created_at_ms): (String, String, i64) = cat
             .query_row(
-                "SELECT path, head_rev_id FROM branches WHERE name = ?1 AND status = 'active'",
+                "SELECT path, head_rev_id, created_at_ms FROM branches WHERE name = ?1 AND status = 'active'",
                 params![branch_name],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?
             .ok_or_else(|| {
@@ -911,6 +913,7 @@ impl LocalBranchRepo {
         let now_ms = Utc::now().timestamp_millis();
         cat.execute("BEGIN IMMEDIATE", [])?;
         let res: Result<(), VfsError> = (|| {
+            check_same_branch(&cat, branch_name, created_at_ms)?;
             cat.execute(
                 "INSERT INTO revisions (rev_id, branch_name, snapshot_path, label, parent_rev_id, strategy, bytes_copied, sha256, created_at_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -1292,6 +1295,8 @@ impl LocalBranchRepo {
     ) -> Result<LocalDiffReport, VfsError> {
         let base_path = self.resolve_ref_path(base_branch)?;
         let branch_path = self.resolve_ref_path(branch_name)?;
+        self.check_branch_file(&base_path)?;
+        self.check_branch_file(&branch_path)?;
         let cat = self.open_catalog()?;
         let fork_rev_id: Option<String> = cat
             .query_row(
@@ -1332,7 +1337,7 @@ impl LocalBranchRepo {
                 // Fast best-effort non-blocking WAL truncate ONLY on private branch files inside
                 // `.litebucket/` — NEVER on the live `main` DB, so external WAL replicators
                 // (e.g. Litestream) keep uninterrupted ownership of the live WAL.
-                if let Ok(c) = Connection::open(p) {
+                if let Ok(c) = open_existing(p) {
                     let _ = c.busy_timeout(Duration::from_millis(5));
                     let _ = c.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |_| Ok(()));
                 }
@@ -1358,8 +1363,8 @@ impl LocalBranchRepo {
             dst
         };
 
-        let c_base = Connection::open(&snap_base)?;
-        let c_branch = Connection::open(&snap_branch)?;
+        let c_base = open_existing(&snap_base)?;
+        let c_branch = open_existing(&snap_branch)?;
 
         let dirty_scope: Option<DirtyScopeHint> =
             diff_sqlite_file_pages(&snap_base, &snap_branch).and_then(|mod_pages| {
@@ -1435,11 +1440,16 @@ impl LocalBranchRepo {
         }
 
         let cat = self.open_catalog()?;
-        let (br_path_str, br_parent, br_fork_rev): (String, Option<String>, Option<String>) = cat
+        let (br_path_str, br_parent, br_fork_rev, created_at_ms): (
+            String,
+            Option<String>,
+            Option<String>,
+            i64,
+        ) = cat
             .query_row(
-                "SELECT path, parent_branch, fork_rev_id FROM branches WHERE name = ?1 AND status = 'active'",
+                "SELECT path, parent_branch, fork_rev_id, created_at_ms FROM branches WHERE name = ?1 AND status = 'active'",
                 params![branch_name],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?
             .ok_or_else(|| {
@@ -1467,6 +1477,7 @@ impl LocalBranchRepo {
         // Fast clean-WAL path: if `branch` has an empty/absent WAL (or truncates cleanly right
         // now), diff & plan directly against `br_path` without copying the branch file!
         let br_path = PathBuf::from(&br_path_str);
+        self.check_branch_file(&br_path)?;
         let br_wal_empty = {
             let mut w = br_path.as_os_str().to_os_string();
             w.push("-wal");
@@ -1474,7 +1485,7 @@ impl LocalBranchRepo {
             if fs::metadata(&wp).map(|m| m.len() == 0).unwrap_or(true) {
                 true
             } else if self.is_private_branch_path(&br_path) {
-                if let Ok(c) = Connection::open(&br_path) {
+                if let Ok(c) = open_existing(&br_path) {
                     let _ = c.busy_timeout(Duration::from_millis(5));
                     let _ = c.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |_| Ok(()));
                 }
@@ -1508,6 +1519,7 @@ impl LocalBranchRepo {
             None,
             None,
             hooks,
+            &|| check_same_branch(&self.open_catalog()?, branch_name, created_at_ms),
         )
     }
 
@@ -1524,6 +1536,8 @@ impl LocalBranchRepo {
     ///   `_litebucket_applied_changesets(changeset_id)` inside the SAME `BEGIN IMMEDIATE`
     ///   transaction as the merged rows so crashes between target `COMMIT` and catalog update can
     ///   NEVER double-apply!
+    /// - `check_source` runs once `source_snap_path` is open and nothing reads it by path any more,
+    ///   before anything is planned or written. It fails if the file may not be what it was.
     #[allow(clippy::too_many_arguments)]
     fn merge_from_snapshot_inner(
         &self,
@@ -1535,6 +1549,7 @@ impl LocalBranchRepo {
         idempotency_key: Option<&str>,
         exact_target_sha256: Option<&str>,
         hooks: &MergeBarrierHooks<'_>,
+        check_source: &dyn Fn() -> Result<(), VfsError>,
     ) -> Result<LocalMergeReport, VfsError> {
         let cat = self.open_catalog()?;
         let target_path_str: String = cat
@@ -1614,7 +1629,8 @@ impl LocalBranchRepo {
                 plan_opts.dirty_tables_hint = Some(scope.dirty_tables);
                 plan_opts.dirty_row_scopes_hint = Some(scope.row_scopes);
             }
-            let c_target = Connection::open(&target_path_str)?;
+            check_source()?;
+            let c_target = open_existing(Path::new(&target_path_str))?;
             c_target.busy_timeout(Duration::from_secs(10))?;
             c_target.execute_batch("BEGIN DEFERRED;")?;
             let plan_res =
@@ -1651,7 +1667,7 @@ impl LocalBranchRepo {
         // 1. Open live target_conn and anchor its pager/WAL index BEFORE any pre-lock work.
         //    In SQLite, any commit by another connection after this anchored read bumps
         //    `PRAGMA data_version`, while DDL bumps `PRAGMA schema_version`.
-        let target_conn = Connection::open(&target_path_str)?;
+        let target_conn = open_existing(Path::new(&target_path_str))?;
         target_conn.busy_timeout(Duration::from_secs(10))?;
         let _: i64 =
             target_conn.query_row("SELECT COUNT(*) FROM sqlite_master;", [], |r| r.get(0))?;
@@ -1719,6 +1735,7 @@ impl LocalBranchRepo {
             }
             None
         };
+        check_source()?;
 
         if let Some(cb) = hooks.on_after_target_snapshot_before_lock {
             cb();
@@ -1910,7 +1927,7 @@ impl LocalBranchRepo {
 
         let new_rev = self.checkpoint(target_branch, Some(&format!("merge:{branch_label}")))?;
         if let Some(idem_key) = idempotency_key
-            && let Ok(c) = Connection::open(&target_path_str)
+            && let Ok(c) = open_existing(Path::new(&target_path_str))
         {
             let _ = c.execute(
                 "UPDATE _litebucket_applied_changesets SET applied_rev_id = ?1 WHERE changeset_id = ?2",
@@ -2884,6 +2901,7 @@ impl LocalBranchRepo {
             },
             exact_target_sha.as_deref(),
             hooks,
+            &|| Ok(()),
         );
 
         if !opts.dry_run {
@@ -3157,6 +3175,7 @@ impl LocalBranchRepo {
             if opts.dry_run { None } else { Some(&idem_key) },
             None,
             &MergeBarrierHooks::default(),
+            &|| Ok(()),
         );
 
         if !opts.dry_run {
@@ -3210,7 +3229,37 @@ impl LocalBranchRepo {
         dst: &Path,
         durable: bool,
     ) -> Result<(SnapshotStrategy, u64), VfsError> {
+        self.check_branch_file(src)?;
         capture_consistent_snapshot_inner(src, dst, durable, self.is_private_branch_path(src))
+    }
+
+    /// Fail if a branch has lost its file, or if the file has zero bytes although the branch was
+    /// forked from a database with content. SQLite takes both for an empty database, and a merge of
+    /// that would drop every table of the target. Dropping all tables on purpose never looks like
+    /// this: SQLite keeps at least one page.
+    fn check_branch_file(&self, path: &Path) -> Result<(), VfsError> {
+        if file_is_missing(path) {
+            return Err(missing_file_error(path));
+        }
+        if !path.starts_with(self.branches_dir()) || fs::metadata(path).is_ok_and(|m| m.len() > 0) {
+            return Ok(());
+        }
+        let fork_snapshot: Option<String> = self
+            .open_catalog()?
+            .query_row(
+                "SELECT r.snapshot_path FROM branches b JOIN revisions r ON r.rev_id = b.fork_rev_id
+                 WHERE b.path = ?1 AND b.status = 'active'",
+                params![path.display().to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if fork_snapshot.is_some_and(|p| fs::metadata(p).is_ok_and(|m| m.len() == 0)) {
+            return Ok(()); // a branch of a database that was still empty
+        }
+        Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+            "branch file '{}' has zero bytes: its content is gone",
+            path.display()
+        ))))
     }
 
     fn branch_state_fingerprint(&self, branch_name: &str) -> Result<String, VfsError> {
@@ -3449,7 +3498,7 @@ impl LocalBranchRepo {
             )
         });
         let br_info = self.branch(&req.target_branch, &repair_branch, None, req.ttl_secs, false)?;
-        let repair_conn = Connection::open(&br_info.path)?;
+        let repair_conn = open_existing(Path::new(&br_info.path))?;
         repair_conn.busy_timeout(Duration::from_secs(10))?;
 
         let hist_snaps = crate::logical::read_table_snapshots_from_conn(&hist_conn, None)?;
@@ -3735,7 +3784,7 @@ impl LocalBranchRepo {
         let policy_str = opts.policy.as_str().to_string();
         let gran_str = opts.granularity.as_str().to_string();
 
-        let target_conn = Connection::open(&target_path)?;
+        let target_conn = open_existing(&target_path)?;
         target_conn.busy_timeout(Duration::from_secs(10))?;
 
         if opts.dry_run {
@@ -3915,7 +3964,8 @@ impl LocalBranchRepo {
         let src_conn =
             Connection::open_with_flags(&src_rev.snapshot_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
 
-        // 2. Open `dst_conn` and pin an unbroken OS-level SQLite EXCLUSIVE lock!
+        // 2. Open `dst_conn` and pin an unbroken OS-level SQLite EXCLUSIVE lock! This one may create
+        //    the file: restoring is how a deleted database comes back.
         let mut dst_conn = Connection::open(&dst_path)?;
         dst_conn.busy_timeout(Duration::from_secs(10))?;
         let cur_user_ver: i64 =
@@ -4321,6 +4371,46 @@ impl Drop for TempDirGuard {
     }
 }
 
+fn file_is_missing(path: &Path) -> bool {
+    path.try_exists().is_ok_and(|exists| !exists)
+}
+
+fn missing_file_error(path: &Path) -> VfsError {
+    VfsError::S3(S3Error::NotFound(format!("database file '{}' is missing", path.display())))
+}
+
+/// Open a database that must already be there. `Connection::open` would create a missing one, and an
+/// empty database looks as if every table had been dropped.
+fn open_existing(path: &Path) -> Result<Connection, VfsError> {
+    if file_is_missing(path) {
+        return Err(missing_file_error(path));
+    }
+    let flags = OpenFlags::default().difference(OpenFlags::SQLITE_OPEN_CREATE);
+    Ok(Connection::open_with_flags(path, flags)?)
+}
+
+/// Fail if `branch_name` was deleted, or replaced by a new branch, since its row was read. Deleting a
+/// branch marks the row BEFORE it removes a file. So if this passes, everything read from the
+/// branch's files until now was complete and belonged to this branch.
+fn check_same_branch(
+    cat: &Connection,
+    branch_name: &str,
+    created_at_ms: i64,
+) -> Result<(), VfsError> {
+    let same = cat
+        .query_row(
+            "SELECT 1 FROM branches WHERE name = ?1 AND created_at_ms = ?2 AND status = 'active'",
+            params![branch_name, created_at_ms],
+            |_| Ok(()),
+        )
+        .optional()?;
+    same.ok_or_else(|| {
+        VfsError::S3(S3Error::PreconditionFailed(format!(
+            "local branch '{branch_name}' was deleted or replaced while it was being read"
+        )))
+    })
+}
+
 fn remove_sqlite_and_sidecars(path: &Path) -> std::io::Result<()> {
     let _ = fs::remove_file(path);
     let mut wal = path.as_os_str().to_os_string();
@@ -4682,7 +4772,7 @@ fn capture_consistent_snapshot_inner(
     durable: bool,
     allow_wal_truncate: bool,
 ) -> Result<(SnapshotStrategy, u64), VfsError> {
-    let src_conn = Connection::open(src)?;
+    let src_conn = open_existing(src)?;
     src_conn.busy_timeout(Duration::from_secs(10))?;
     capture_consistent_snapshot_with_conn(src, &src_conn, dst, durable, allow_wal_truncate)
 }
