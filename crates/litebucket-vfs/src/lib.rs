@@ -8,11 +8,13 @@ pub mod local_branch;
 pub mod logical;
 pub mod ltx;
 pub mod ops;
+pub mod overlay_logic;
+pub mod overlay_store;
 pub mod page_index;
+pub mod runner;
 pub mod vfs;
 pub mod wal_replicator;
 
-pub use rusqlite;
 pub use cache::{DEFAULT_SHARED_RAM_CACHE_BYTES, SharedRamCache, set_global_ram_cache_mb};
 pub use crypto::{EncryptionKey, WrappedDek, sanitize_tenant_id};
 pub use dirty_buf::DEFAULT_DIRTY_SPILL_PAGES;
@@ -65,7 +67,12 @@ pub use ltx::{
     BOOT_PACK_MAX_COMPRESSED_BYTES, BOOT_PACK_MAX_PAGES, compute_db_checksum, decode_boot_pack,
     encode_boot_pack, page_checksum,
 };
+pub use overlay_logic::*;
+pub use overlay_store::{OverlayHeader, OverlayPageStore, OverlayStore};
 pub use page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, SnapshotChunk};
+pub use runner::SpeculativeRunner;
+pub use rusqlite;
+pub use vfs::overlay::{OverlayOptions, OverlaySession};
 pub use vfs::{
     CompactGcReport, DEFAULT_HOTLIST_MAX_PAGES, DeepVerifyReport, DefaultVfsDefaults,
     MAX_HOT_PAGE_RANGES, MAX_HOT_PAGES_TOTAL, PullReport, PushIntegrityCheck, PushOptions,

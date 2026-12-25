@@ -111,6 +111,10 @@ impl PageIndex {
         &self.chunks
     }
 
+    pub(crate) fn overlay_pgnos(&self) -> BTreeSet<u32> {
+        self.overlay.keys().copied().collect()
+    }
+
     pub fn overlay_len(&self) -> usize {
         self.overlay.len()
     }

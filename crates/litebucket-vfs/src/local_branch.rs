@@ -2823,9 +2823,27 @@ impl LocalBranchRepo {
             ))));
         }
 
-        if !opts.dry_run {
+        // The catalog and the target are separate SQLite transactions. Hold an
+        // OS claim through the final catalog update so another caller cannot
+        // mistake a live writer in the COMMIT-to-catalog window for a crash.
+        // Process exit releases the lock, allowing genuine marker recovery.
+        let _claim = if !opts.dry_run {
+            let name = format!("apply-{}.lock", hex::encode(Sha256::digest(changeset_id)));
+            let claim =
+                crate::disk_cache::open_private_file(&self.catalog_dir.join(name), false, false)
+                    .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+            claim.try_lock().map_err(|e| {
+                VfsError::S3(S3Error::PreconditionFailed(format!(
+                    "cannot claim changeset '{changeset_id}': {e}"
+                )))
+            })?;
             let cat = self.open_catalog()?;
-            if rec.status == "applied" {
+            let status: String = cat.query_row(
+                "SELECT status FROM changesets WHERE id = ?1",
+                [changeset_id],
+                |row| row.get(0),
+            )?;
+            if status == "applied" {
                 return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
                     "changeset '{changeset_id}' is already applied"
                 ))));
@@ -2833,7 +2851,7 @@ impl LocalBranchRepo {
             // Atomic claim: only ONE caller transitions 'open' -> 'applying'. If status was left in
             // 'applying' from a previous crash, we allow crash-recovery ONLY via the in-target
             // `_litebucket_applied_changesets` check inside `merge_from_snapshot_inner`!
-            if rec.status == "open" {
+            if status == "open" {
                 let changed = cat.execute(
                     "UPDATE changesets SET status = 'applying' WHERE id = ?1 AND status = 'open'",
                     params![changeset_id],
@@ -2843,13 +2861,15 @@ impl LocalBranchRepo {
                         "changeset '{changeset_id}' is already claimed by a concurrent apply"
                     ))));
                 }
-            } else if rec.status != "applying" {
+            } else if status != "applying" {
                 return Err(VfsError::S3(S3Error::Config(format!(
-                    "changeset '{changeset_id}' has status '{}' (expected 'open')",
-                    rec.status
+                    "changeset '{changeset_id}' has status '{status}' (expected 'open')"
                 ))));
             }
-        }
+            Some(claim)
+        } else {
+            None
+        };
 
         let res = self.merge_from_snapshot_inner(
             &rec.branch_name,
@@ -4009,6 +4029,11 @@ impl LocalBranchRepo {
     where
         F: FnMut(&OutboxEffect) -> Result<(), String>,
     {
+        if std::env::var("LITEBUCKET_SPECULATIVE").is_ok_and(|v| crate::vfs::is_truthy_flag(&v)) {
+            return Err(VfsError::S3(S3Error::PreconditionFailed(
+                "outbox dispatch is disabled during speculative execution".into(),
+            )));
+        }
         if !opts.authorized_branches.contains(target_branch) {
             let msg = format!(
                 "outbox dispatch denied: branch '{target_branch}' is not in authorized_branches"
@@ -4498,7 +4523,7 @@ fn map_changeset_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LocalChangesetRe
     })
 }
 
-fn record_applied_changeset_marker(
+pub(crate) fn record_applied_changeset_marker(
     conn: &Connection,
     changeset_id: &str,
     applied_rev_id: &str,

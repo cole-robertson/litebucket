@@ -167,7 +167,11 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn open_private_file(path: &Path, truncate: bool, create_new: bool) -> std::io::Result<File> {
+pub(crate) fn open_private_file(
+    path: &Path,
+    truncate: bool,
+    create_new: bool,
+) -> std::io::Result<File> {
     let mut opts = OpenOptions::new();
     if create_new {
         opts.create_new(true).read(true).write(true);
@@ -327,12 +331,51 @@ pub struct DiskPageCache {
     index: HashMap<(String, u64), usize>,
     /// Reverse lookup `slot_index -> key` so ring overwrite cleanly removes the evicted key
     slot_keys: Vec<Option<(String, u64)>>,
+    direct: bool,
     pub hits: u64,
     pub misses: u64,
     pub evictions: u64,
 }
 
 impl DiskPageCache {
+    /// A direct-mapped ring lets separate processes share immutable base pages without
+    /// a mutable side index or a process-wide writer lease. Races, collisions and torn
+    /// slots are cache misses (same object hash, offset, CRC and optional AEAD as L2).
+    pub(crate) fn for_overlays(
+        dir: &Path,
+        encrypted: bool,
+        max_bytes: usize,
+    ) -> std::io::Result<Self> {
+        ensure_private_dir(dir)?;
+        let page_size = 4096;
+        let path = dir.join(format!("overlay-l2-v1-{}.bin", u8::from(encrypted)));
+        let file = open_private_file(&path, false, false)?;
+        let max_slots = (max_bytes / (page_size + SLOT_HEADER_LEN + AES_GCM_OVERHEAD)).max(1);
+        Ok(Self {
+            path,
+            index_path: None,
+            persistent: true,
+            encrypted,
+            file,
+            page_size,
+            max_slots,
+            next_slot: 0,
+            inserts_since_persist: 0,
+            encryption_key: None,
+            index: HashMap::new(),
+            slot_keys: vec![],
+            direct: true,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+        })
+    }
+
+    fn direct_slot(&self, hash: &[u8; 16], start: u64) -> usize {
+        let n = u64::from_be_bytes(hash[..8].try_into().unwrap());
+        (n.wrapping_add(start / self.page_size as u64) % self.max_slots as u64) as usize
+    }
+
     fn slot_payload_len(&self) -> usize {
         if self.encrypted {
             self.page_size + AES_GCM_OVERHEAD
@@ -483,6 +526,7 @@ impl DiskPageCache {
             encryption_key,
             index: HashMap::new(),
             slot_keys: vec![None; max_slots],
+            direct: false,
             hits: 0,
             misses: 0,
             evictions: 0,
@@ -623,6 +667,7 @@ impl DiskPageCache {
             encryption_key,
             index,
             slot_keys,
+            direct: false,
             hits: 0,
             misses: 0,
             evictions: 0,
@@ -702,6 +747,7 @@ impl DiskPageCache {
     ) -> Option<Vec<u8>> {
         let lookup = (ltx_key.to_string(), start);
         let slot = match self.index.get(&lookup).copied() {
+            _ if self.direct => self.direct_slot(&hash_key_16(ltx_key), start),
             Some(s) => s,
             None => {
                 self.misses += 1;
@@ -842,10 +888,16 @@ impl DiskPageCache {
                 page
             };
 
-            let slot = self.next_slot % self.max_slots;
+            let slot = if self.direct {
+                self.direct_slot(&key_hash, start)
+            } else {
+                self.next_slot % self.max_slots
+            };
             self.next_slot = self.next_slot.wrapping_add(1);
 
-            if let Some(old_key) = self.slot_keys[slot].take() {
+            if !self.direct
+                && let Some(old_key) = self.slot_keys[slot].take()
+            {
                 self.index.remove(&old_key);
                 self.evictions += 1;
             }
@@ -860,6 +912,9 @@ impl DiskPageCache {
             let offset = (slot as u64) * (stride as u64);
             #[cfg(unix)]
             if self.file.write_all_at(&frame, offset).is_ok() {
+                if self.direct {
+                    continue;
+                }
                 self.slot_keys[slot] = Some(k.clone());
                 self.index.insert(k, slot);
                 inserted_any = true;

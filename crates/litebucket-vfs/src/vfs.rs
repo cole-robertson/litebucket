@@ -28,6 +28,9 @@ use crate::ltx::{
 };
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, PageIndex, PageLocation, SnapshotChunk};
 
+#[path = "overlay.rs"]
+pub mod overlay;
+
 thread_local! {
     static LAST_VFS_ERROR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
@@ -233,7 +236,9 @@ pub(crate) fn release_retired_branch_pins(
         if !new_parents.iter().any(|p| p == parent)
             && let Ok(parent_ps) = crate::ops::canonical_prefix_slash(parent, false)
         {
-            let pin_key = branch_pin_object_key(&parent_ps, branch_prefix_slash);
+            let Ok(pin_key) = overlay::publish::pin_key(s3, &parent_ps, branch_prefix_slash) else {
+                continue;
+            };
             // Preserve the direct fork parent's `fork_manifest` pin across child compactions so
             // 3-way SQL `merge` can still reconstruct `parent@fork_txid` even after the child
             // compacts its own chunks; `shred_prefix_with_store` releases it when the branch ends.
@@ -1467,6 +1472,7 @@ struct FastReadState {
 }
 
 struct DbInner {
+    local: Option<overlay::LocalLayer>,
     s3: Arc<dyn BlockingObjectStore>,
     s3_bucket: String,
     prefix: String,
@@ -1713,6 +1719,9 @@ impl DbInner {
     }
 
     fn apply_chunk_manifest(&mut self, manifest: &SnapshotManifest, is_initial: bool) {
+        if self.pin_txid.is_some() {
+            self.base_manifest_override = Some(manifest.clone());
+        }
         self.page_size = manifest.page_size as usize;
         self.page_index.set_page_size(self.page_size);
         self.dirty_pages.set_page_size(self.page_size);
@@ -2220,6 +2229,15 @@ impl DbInner {
                     }
                     continue;
                 }
+                if self.pin_txid.is_some()
+                    && hdr.min_txid > self.current_txid.saturating_add(1)
+                    && !hdr.is_chunk_commit()
+                    && !hdr.is_snapshot()
+                {
+                    return Err(VfsError::S3(S3Error::Config(
+                        "gap in pinned LTX history".into(),
+                    )));
+                }
                 if hdr.is_chunk_commit() {
                     let body = match inline_body {
                         Some(b) => b,
@@ -2530,6 +2548,9 @@ impl DbInner {
     /// `304 Not Modified`, because `catch_up_inner_opts` may have already cached the new ETag when
     /// `manifest.snapshot_txid == self.current_txid` without yet pruning `page_index`!).
     fn reindex_from_manifest_on_gc_404(&mut self) -> Result<bool, VfsError> {
+        if self.pin_txid.is_some() || self.local.is_some() {
+            return Ok(false);
+        }
         let obj = match self.s3.get_object(&self.manifest_key()) {
             Ok(o) => o,
             Err(S3Error::NotFound(_)) => return Ok(false),
@@ -2637,6 +2658,15 @@ impl DbInner {
                 }
             }
         }
+        if let Some(layer) = &mut self.local {
+            return match layer.read(pgno) {
+                Ok(page) => {
+                    dst.copy_from_slice(&page[in_page..end]);
+                    CopyPageResult::Copied
+                }
+                Err(e) => CopyPageResult::Err(e),
+            };
+        }
         if let Some(staged) = self.staged_pages.get(&pgno) {
             dst.copy_from_slice(&staged[in_page..end]);
             return CopyPageResult::Copied;
@@ -2691,6 +2721,12 @@ impl DbInner {
                     ))));
                 }
             }
+        }
+        if let Some(layer) = &mut self.local {
+            return match layer.read(pgno) {
+                Ok(page) => PageLookup::Hit(page),
+                Err(e) => PageLookup::Err(e),
+            };
         }
         if let Some(staged) = self.staged_pages.get(&pgno) {
             return PageLookup::Hit(staged.clone());
@@ -4293,8 +4329,7 @@ fn gc_and_rollup_ltx_history_with_config(
         && !rollup.skip_branch_pin_protection
         && let Some(prefix_root) = snapshots_prefix.strip_suffix("snapshots/")
     {
-        let branches_prefix = format!("{prefix_root}branches/");
-        match s3.list_prefix(&branches_prefix) {
+        match overlay::publish::pins(s3.as_ref(), prefix_root) {
             Ok(pin_objs) => {
                 let owner_clean = prefix_root.trim_end_matches('/');
                 let mut min_pinned_txid: Option<u64> = None;
@@ -5096,19 +5131,34 @@ fn gc_and_rollup_ltx_history_with_config(
     }
 
     if safe_to_delete_orphans {
-        let mut snap_delete_keys: Vec<String> = Vec::with_capacity(
-            orphan_candidates.len() + orphan_lbp_keys.len(),
-        );
-        for (_, key) in orphan_candidates {
-            if !live_snap_keys.contains(key.as_str()) {
-                snap_delete_keys.push(key);
+        // Keep the announcement alive through the entire batch. A published
+        // preview may reference both immutable chunks and its parent's boot pack.
+        let mut snap_delete_keys: Vec<String> = orphan_candidates
+            .into_iter()
+            .map(|(_, key)| key)
+            .chain(orphan_lbp_keys)
+            .filter(|key| !live_snap_keys.contains(key))
+            .collect();
+        let _retirement = if !snap_delete_keys.is_empty()
+            && !skip_live_snap_protection
+            && !skip_branch_pin_protection
+        {
+            match overlay::publish::protect_late_pins(
+                s3.as_ref(),
+                snapshots_prefix,
+                &snap_delete_keys,
+                &mut live_snap_keys,
+            ) {
+                Ok(guard) => Some(guard),
+                Err(e) => {
+                    warn!(error = %e, "skipping orphan deletion because preview pins could not be verified");
+                    return Ok(stats);
+                }
             }
-        }
-        for key in orphan_lbp_keys {
-            if !live_snap_keys.contains(key.as_str()) {
-                snap_delete_keys.push(key);
-            }
-        }
+        } else {
+            None
+        };
+        snap_delete_keys.retain(|key| !live_snap_keys.contains(key));
         stats.deleted_snapshot_files +=
             delete_keys_batch(s3.as_ref(), &snap_delete_keys, fail_on_delete_err)?;
     }
@@ -8044,6 +8094,10 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         && g.dirty_pages.max_pgno().unwrap_or(0) <= hdr_db_size
     {
         g.pending_truncate_pages = Some(hdr_db_size);
+    }
+
+    if g.local.is_some() {
+        return g.commit_local(new_page1_cc);
     }
 
     // Huge transaction path (e.g. bulk load, CREATE INDEX on multi-GB table, or VACUUM):
@@ -11478,31 +11532,8 @@ pub struct S3SqliteDb {
     conn: Connection,
 }
 
-impl S3SqliteDb {
-    pub fn open(s3_cfg: S3Config, mut opts: S3VfsOptions) -> Result<Self, VfsError> {
-        if opts.encryption_key.is_none() {
-            opts.encryption_key =
-                EncryptionKey::from_env().map_err(|e| VfsError::Ltx(LtxError::Crypto(e)))?;
-        }
-        if opts.tenant_key_id.is_none() {
-            opts.tenant_key_id = std::env::var("LITEBUCKET_TENANT_KEY_ID")
-                .ok()
-                .filter(|s| !s.trim().is_empty());
-        }
-        let s3 = BlockingS3Client::new(s3_cfg)?;
-        Self::open_with_client(s3, opts)
-    }
-
-    pub fn open_with_client(s3: BlockingS3Client, opts: S3VfsOptions) -> Result<Self, VfsError> {
-        Self::open_with_store(Arc::new(s3), opts)
-    }
-
-    pub fn open_with_store(
-        s3: Arc<dyn BlockingObjectStore>,
-        opts: S3VfsOptions,
-    ) -> Result<Self, VfsError> {
-        ensure_vfs_registered();
-        let disk_cache_dir_opt = opts.disk_cache_dir.clone();
+impl DbInner {
+    fn configured(s3: Arc<dyn BlockingObjectStore>, opts: &S3VfsOptions) -> Result<Self, VfsError> {
         let effective_key = match (&opts.encryption_key, &opts.tenant_key_id) {
             (Some(k), Some(tid)) => Some(
                 k.derive_for_tenant(tid)
@@ -11512,8 +11543,9 @@ impl S3SqliteDb {
             (None, _) => None,
         };
         let s3_bucket = s3.bucket_scope().unwrap_or_default();
-        let mut inner = DbInner {
-            s3: Arc::clone(&s3),
+        Ok(Self {
+            local: None,
+            s3,
             s3_bucket,
             prefix: opts.prefix.clone(),
             page_size: DEFAULT_PAGE_SIZE,
@@ -11634,7 +11666,36 @@ impl S3SqliteDb {
             pending_ambiguous_flush: None,
             fast_read: Arc::new(RwLock::new(FastReadState::default())),
             fast_read_hits: Arc::new(AtomicU64::new(0)),
-        };
+        })
+    }
+}
+
+impl S3SqliteDb {
+    pub fn open(s3_cfg: S3Config, mut opts: S3VfsOptions) -> Result<Self, VfsError> {
+        if opts.encryption_key.is_none() {
+            opts.encryption_key =
+                EncryptionKey::from_env().map_err(|e| VfsError::Ltx(LtxError::Crypto(e)))?;
+        }
+        if opts.tenant_key_id.is_none() {
+            opts.tenant_key_id = std::env::var("LITEBUCKET_TENANT_KEY_ID")
+                .ok()
+                .filter(|s| !s.trim().is_empty());
+        }
+        let s3 = BlockingS3Client::new(s3_cfg)?;
+        Self::open_with_client(s3, opts)
+    }
+
+    pub fn open_with_client(s3: BlockingS3Client, opts: S3VfsOptions) -> Result<Self, VfsError> {
+        Self::open_with_store(Arc::new(s3), opts)
+    }
+
+    pub fn open_with_store(
+        s3: Arc<dyn BlockingObjectStore>,
+        opts: S3VfsOptions,
+    ) -> Result<Self, VfsError> {
+        ensure_vfs_registered();
+        let disk_cache_dir_opt = opts.disk_cache_dir.clone();
+        let mut inner = DbInner::configured(Arc::clone(&s3), &opts)?;
         match inner.load_initial_index() {
             Ok(()) => {}
             Err(VfsError::S3(S3Error::Status { status: 404, .. })) => {
@@ -13292,6 +13353,25 @@ unsafe extern "C" fn main_file_control(
                 return ffi::SQLITE_IOERR;
             }
             let state = unsafe { &*f.state };
+            if state.inner.lock().local.is_some() {
+                // The local journal is published by xSync. Never accept a setting that
+                // suppresses it, or route maintenance pragmas to the cloud backend.
+                let arg = unsafe { *az.add(2) };
+                if !arg.is_null() {
+                    let val = unsafe { CStr::from_ptr(arg) }.to_string_lossy();
+                    if (name.eq_ignore_ascii_case("synchronous")
+                        && !matches!(
+                            val.to_ascii_lowercase().as_str(),
+                            "full" | "normal" | "extra" | "1" | "2" | "3"
+                        ))
+                        || (name.eq_ignore_ascii_case("journal_mode")
+                            && val.eq_ignore_ascii_case("off"))
+                    {
+                        return ffi::SQLITE_AUTH;
+                    }
+                }
+                return ffi::SQLITE_NOTFOUND;
+            }
             if name.eq_ignore_ascii_case("litebucket_flush") || name.eq_ignore_ascii_case("s3ltx_flush") {
                 return match drain_all_staged_unlocked(&state.inner, false) {
                     // Return SQLITE_NOTFOUND on success so SQLite emits a clean 0-column no-op
@@ -13914,7 +13994,7 @@ fn uri_config_override_allowed() -> bool {
         .unwrap_or(false)
 }
 
-fn is_truthy_flag(v: &str) -> bool {
+pub(crate) fn is_truthy_flag(v: &str) -> bool {
     matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
 }
 
@@ -14097,7 +14177,24 @@ where
     }
 }
 
-fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Result<S3DbState, VfsError> {
+fn open_dynamic_uri_state(
+    path: &str,
+    params: &HashMap<String, String>,
+) -> Result<S3DbState, VfsError> {
+    if params
+        .keys()
+        .any(|k| k.to_ascii_lowercase().starts_with("overlay"))
+        || params.contains_key("base")
+        || params.contains_key("txid")
+        || params.contains_key("at")
+    {
+        return overlay::uri_state(path, params);
+    }
+    if env_non_empty("LITEBUCKET_SPECULATIVE").is_some_and(|v| is_truthy_flag(&v)) {
+        return Err(VfsError::S3(S3Error::Config(
+            "speculation requires an overlay URI".into(),
+        )));
+    }
     let mut s3_cfg = S3Config::from_env()?;
     let allow_override = uri_config_override_allowed();
     if let Some(ep) = params.get("endpoint") {
@@ -14312,6 +14409,7 @@ fn open_dynamic_uri_state(path: &str, params: &HashMap<String, String>) -> Resul
 
     let s3_store: Arc<dyn BlockingObjectStore> = client;
     let mut inner = DbInner {
+        local: None,
         s3: Arc::clone(&s3_store),
         s3_bucket: s3_bucket.clone(),
         prefix,
@@ -14884,6 +14982,42 @@ mod tests {
             self.puts.store(0, Ordering::Relaxed);
             self.deletes.store(0, Ordering::Relaxed);
         }
+    }
+
+    #[test]
+    fn overlay_publish_and_retirement_are_mutually_exclusive() {
+        use overlay::publish::{pin_root, protect_late_pins, verify_pin};
+        let store = MemStore::default();
+        let owner = "prod/";
+        let snapshots = "prod/snapshots/";
+        let chunk = "prod/snapshots/1.ltx".to_string();
+        let boot = "prod/snapshots/1.lbp".to_string();
+        let keys = vec![chunk.clone(), boot.clone()];
+        let mut protected = HashSet::new();
+        assert!(verify_pin(&store, owner, &keys).is_err());
+        store.put_object(&chunk, vec![1]).unwrap();
+        store.put_object(&boot, vec![1]).unwrap();
+        let guard = protect_late_pins(&store, snapshots, &keys, &mut protected).unwrap();
+        assert!(protected.is_empty());
+        assert!(verify_pin(&store, owner, &keys).is_err());
+        drop(guard);
+        let record = BranchPinRecord {
+            branch_prefix: "previews/1".into(),
+            manifest_txid: 1,
+            pinned_keys: keys.clone(),
+            created_at_ms: 1,
+            expires_at_ms: Some(2),
+            fork_txid: Some(1),
+            fork_manifest: None,
+        };
+        let pin = branch_pin_object_key(&pin_root(owner), "previews/1/");
+        store
+            .put_object(&pin, serde_json::to_vec(&record).unwrap())
+            .unwrap();
+        verify_pin(&store, owner, &keys).unwrap();
+        let _guard = protect_late_pins(&store, snapshots, &keys, &mut protected).unwrap();
+        assert!(protected.contains(&chunk));
+        assert!(protected.contains(&boot));
     }
 
     #[test]
