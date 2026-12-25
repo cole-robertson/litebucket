@@ -1,0 +1,263 @@
+//! A batched commit that another writer fenced off is gone. Nothing may report it as durable, no
+//! matter who noticed the loss first: usually the background uploader, before the caller's flush.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3Metrics, S3MetricsSnapshot};
+use litebucket_vfs::{
+    S3SqliteDb, S3VfsOptions, SyncMode, VfsError, flush_prefix, flush_staged_prefix_or_all,
+    try_flush_all_open_dbs,
+};
+use parking_lot::Mutex;
+
+#[derive(Default)]
+struct Bucket {
+    objects: Mutex<HashMap<String, (Vec<u8>, String)>>,
+    metrics: S3Metrics,
+    etags: AtomicU64,
+}
+
+impl Bucket {
+    fn store(&self, map: &mut HashMap<String, (Vec<u8>, String)>, key: &str, body: Vec<u8>) -> String {
+        let etag = format!("\"{}\"", self.etags.fetch_add(1, Ordering::Relaxed));
+        map.insert(key.to_string(), (body, etag.clone()));
+        etag
+    }
+}
+
+impl BlockingObjectStore for Bucket {
+    fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+        let mut map = self.objects.lock();
+        if map.contains_key(key) {
+            return Err(S3Error::PreconditionFailed(key.to_string()));
+        }
+        Ok(self.store(&mut map, key, body))
+    }
+
+    fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error> {
+        let mut map = self.objects.lock();
+        if map.get(key).is_none_or(|(_, current)| current != etag) {
+            return Err(S3Error::PreconditionFailed(key.to_string()));
+        }
+        Ok(self.store(&mut map, key, body))
+    }
+
+    fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+        let mut map = self.objects.lock();
+        Ok(self.store(&mut map, key, body))
+    }
+
+    fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
+        let map = self.objects.lock();
+        let (body, etag) = map.get(key).ok_or_else(|| S3Error::NotFound(key.to_string()))?;
+        Ok(ObjectData { body: Bytes::copy_from_slice(body), etag: etag.clone() })
+    }
+
+    fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Bytes, S3Error> {
+        let body = self.get_object(key)?.body;
+        Ok(body.slice(start as usize..body.len().min(end_inclusive as usize + 1)))
+    }
+
+    fn list_prefix(&self, prefix: &str) -> Result<Vec<ListedObject>, S3Error> {
+        let map = self.objects.lock();
+        let found = map.iter().filter(|(key, _)| key.starts_with(prefix));
+        Ok(found
+            .map(|(key, (body, etag))| ListedObject {
+                key: key.clone(),
+                size: body.len() as u64,
+                etag: etag.clone(),
+            })
+            .collect())
+    }
+
+    fn delete_object(&self, key: &str) -> Result<(), S3Error> {
+        self.objects.lock().remove(key);
+        Ok(())
+    }
+
+    fn metrics_snapshot(&self) -> S3MetricsSnapshot {
+        self.metrics.snapshot()
+    }
+
+    fn reset_metrics(&self) {
+        self.metrics.reset();
+    }
+
+    fn ensure_bucket(&self) -> Result<(), S3Error> {
+        Ok(())
+    }
+}
+
+/// A batched database with its background uploader running, and its table already in the bucket.
+fn open(name: &str) -> (Arc<Bucket>, String, S3SqliteDb) {
+    let bucket = Arc::new(Bucket::default());
+    let prefix = format!("lost-{name}-{}", std::process::id());
+    let mut opts = S3VfsOptions::new(&prefix);
+    opts.sync_mode = SyncMode::Batched;
+    opts.flush_interval_ms = 10;
+    let db = S3SqliteDb::open_with_store(bucket.clone(), opts).unwrap();
+    db.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY);").unwrap();
+    db.flush().unwrap();
+    (bucket, prefix, db)
+}
+
+/// Another process takes over: it publishes the transaction that this one would publish next.
+fn take_over(bucket: &Arc<Bucket>, prefix: &str) {
+    let rival = S3SqliteDb::open_with_store(bucket.clone(), S3VfsOptions::new(prefix)).unwrap();
+    rival.conn().execute_batch("INSERT INTO t VALUES (1000)").unwrap();
+}
+
+/// Commit a row, and wait until the background uploader has hit the fence and dropped it.
+fn commit_and_lose(db: &S3SqliteDb, id: i64) {
+    db.conn().execute("INSERT INTO t VALUES (?1)", [id]).unwrap();
+    wait_until_lost(db);
+}
+
+fn wait_until_lost(db: &S3SqliteDb) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !db.was_fenced() {
+        assert!(Instant::now() < deadline, "the uploader never noticed");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(db.stats().staged_commits, 0, "the commit is gone");
+}
+
+/// `try_flush_all_open_dbs` also flushes the databases of tests that run at the same time.
+static ALL_DATABASES: Mutex<()> = Mutex::new(());
+
+fn rows_in_bucket(bucket: &Arc<Bucket>, prefix: &str) -> Vec<i64> {
+    let cold = S3SqliteDb::open_with_store(bucket.clone(), S3VfsOptions::new(prefix)).unwrap();
+    let mut rows = cold.conn().prepare("SELECT id FROM t ORDER BY id").unwrap();
+    rows.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+}
+
+#[test]
+fn flush_pragma_reports_a_commit_the_background_uploader_lost() {
+    let (bucket, prefix, db) = open("pragma");
+    take_over(&bucket, &prefix);
+    commit_and_lose(&db, 1);
+
+    for attempt in ["first", "retried"] {
+        let err = db.conn().execute_batch("PRAGMA litebucket_flush;").expect_err(attempt);
+        assert_eq!(err.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy), "{attempt}");
+    }
+    db.conn().execute_batch("PRAGMA litebucket_compact;").expect_err("compaction flushes first");
+    assert_eq!(rows_in_bucket(&bucket, &prefix), [1000]);
+}
+
+#[test]
+fn every_flush_by_handle_or_prefix_reports_it() {
+    type Flush = fn(&S3SqliteDb, &str) -> Result<(), VfsError>;
+    let ways: [(&str, Flush); 5] = [
+        ("handle", |db, _| db.flush().map(drop)),
+        ("bookmark", |db, _| db.flush_and_bookmark().map(drop)),
+        ("compact", |db, _| db.compact_and_gc().map(drop)),
+        ("prefix", |_, prefix| flush_prefix(prefix).map(drop)),
+        ("staged", |_, prefix| flush_staged_prefix_or_all(Some(prefix)).map(drop)),
+    ];
+    let mut silent = Vec::new();
+    for (name, flush) in ways {
+        let (bucket, prefix, db) = open(name);
+        take_over(&bucket, &prefix);
+        commit_and_lose(&db, 1);
+        for attempt in ["first", "retried"] {
+            if !matches!(flush(&db, &prefix), Err(VfsError::Fenced)) {
+                silent.push(format!("{name} ({attempt})"));
+            }
+        }
+    }
+    assert!(silent.is_empty(), "reported a lost commit as durable: {silent:?}");
+}
+
+#[test]
+fn shutdown_reports_it() {
+    let _alone = ALL_DATABASES.lock();
+    let (bucket, prefix, db) = open("shutdown");
+    take_over(&bucket, &prefix);
+    commit_and_lose(&db, 1);
+    // Other tests' databases are open in this process too, so look for this one.
+    let failed = try_flush_all_open_dbs().expect_err("a commit was lost");
+    assert!(failed.iter().any(|(p, e)| *p == prefix && matches!(e, VfsError::Fenced)), "{failed:?}");
+}
+
+#[test]
+fn each_thread_and_connection_answers_for_its_own_commit() {
+    let (bucket, prefix, db) = open("threads");
+    let (safe, lost) = (db.open_pooled_conn().unwrap(), db.open_pooled_conn().unwrap());
+    let (committed, wait_for_commit) = std::sync::mpsc::channel();
+    let (noticed, wait_for_loss) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        let prefix = &prefix;
+        // One thread's commit reaches the bucket, and then another writer takes over.
+        safe.execute("INSERT INTO t VALUES (1)", []).unwrap();
+        flush_prefix(prefix).unwrap();
+        take_over(&bucket, prefix);
+        s.spawn(move || {
+            lost.execute("INSERT INTO t VALUES (2)", []).unwrap();
+            committed.send(()).unwrap();
+            wait_for_loss.recv().unwrap();
+            assert!(matches!(flush_prefix(prefix), Err(VfsError::Fenced)));
+            lost.execute_batch("PRAGMA litebucket_flush;").expect_err("this connection lost its commit");
+        });
+        wait_for_commit.recv().unwrap();
+        wait_until_lost(&db);
+        safe.execute_batch("PRAGMA litebucket_flush;").expect("this connection did not");
+        flush_prefix(prefix).expect("nor did this thread");
+        noticed.send(()).unwrap();
+    });
+    assert_eq!(rows_in_bucket(&bucket, &prefix), [1, 1000]);
+}
+
+#[test]
+fn a_thread_that_flushes_for_others_hears_of_a_loss_once() {
+    let _alone = ALL_DATABASES.lock();
+    let (bucket, prefix, db) = open("other-thread");
+    take_over(&bucket, &prefix);
+    commit_and_lose(&db, 1);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            assert!(matches!(flush_prefix(&prefix), Err(VfsError::Fenced)));
+            flush_prefix(&prefix).expect("a periodic flush must not fail forever");
+        });
+    });
+}
+
+#[test]
+fn the_next_transaction_is_only_about_itself() {
+    for flush in ["pragma", "handle"] {
+        let (bucket, prefix, mut db) = open(&format!("recover-{flush}"));
+        take_over(&bucket, &prefix);
+        commit_and_lose(&db, 1);
+        db.conn().execute_batch("PRAGMA litebucket_flush;").expect_err("lost");
+        db.catch_up().unwrap();
+
+        // Reading starts from what is in the bucket. The loss has been reported, by either way.
+        let n: i64 = db.conn().query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
+        db.flush().expect("told already");
+        db.conn().execute_batch("PRAGMA litebucket_flush;").expect("told already");
+
+        db.conn().execute("INSERT INTO t VALUES (2)", []).unwrap();
+        match flush {
+            "pragma" => db.conn().execute_batch("PRAGMA litebucket_flush;").unwrap(),
+            _ => drop(db.flush().unwrap()),
+        }
+        assert_eq!(rows_in_bucket(&bucket, &prefix), [2, 1000]);
+    }
+}
+
+#[test]
+fn an_old_loss_does_not_fail_a_later_commit() {
+    let (bucket, prefix, mut db) = open("old-loss");
+    take_over(&bucket, &prefix);
+    commit_and_lose(&db, 1); // nobody asks about this one
+    db.catch_up().unwrap();
+    db.conn().execute("INSERT INTO t VALUES (2)", []).unwrap();
+    db.conn().execute_batch("PRAGMA litebucket_flush;").expect("row 2 is safe");
+    flush_prefix(&prefix).expect("row 2 is safe");
+    assert_eq!(rows_in_bucket(&bucket, &prefix), [2, 1000]);
+}

@@ -270,6 +270,14 @@ pub fn run_batched_world(
                                         primary.stats().staged_pages
                                     ));
                                 }
+                                // Invariant: the flush after the one that lost the row has nothing to
+                                // upload, and MUST still not report the row as durable (kills Mutant #20!)
+                                let by_pragma = primary.conn().execute_batch("PRAGMA litebucket_flush;");
+                                if by_pragma.is_ok() || primary.flush().is_ok() {
+                                    violations.push(format!(
+                                        "step {step}: LOST_COMMIT_REPORTED_DURABLE id={zombie_id}"
+                                    ));
+                                }
                                 // Invariant: fenced batched zombie MUST refuse subsequent writes!
                                 let extra_write = primary.conn().execute(
                                     "INSERT INTO items (id, val) VALUES (?1, 'post-fence')",
