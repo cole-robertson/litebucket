@@ -249,6 +249,8 @@ jobs:
         with:
           node-version: "24"
       - name: Build pure-Ruby fallback gem & root npm tarball
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           (
             cd ruby/litebucket
@@ -257,10 +259,14 @@ jobs:
           )
           (
             cd node/litebucket
+            # While we are not on npm, our file must not ask npm for the platform packages: anybody
+            # could register their names, and npm would install that code along with ours.
+            [ -n "$NPM_TOKEN" ] || npm pkg delete optionalDependencies
             npm pack --pack-destination ../../dist-all
           )
           ls -lh dist-all/
       - name: Idempotently push unpublished RubyGems to RubyGems.org
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GEM_HOST_API_KEY: ${{ secrets.RUBYGEMS_API_KEY }}
         run: |
@@ -288,7 +294,7 @@ jobs:
             end
           '
       - name: Idempotently publish npm platform & root packages
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') }}
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
@@ -310,7 +316,7 @@ jobs:
           done
           exit $failed
       - name: Idempotently publish Python wheels to PyPI (OIDC Trusted Publishing or PYPI_API_TOKEN)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') }}
         env:
           TWINE_USERNAME: __token__
           TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
@@ -321,16 +327,17 @@ jobs:
             python3 -m twine upload --skip-existing dist-all/*.whl
           elif [ "$PYPI_OIDC_ENABLED" = "true" ]; then
             echo "PYPI_API_TOKEN not set; delegating to OIDC Trusted Publishing step."
+            mkdir dist-wheels && cp dist-all/*.whl dist-wheels/   # it stops at the first file that isn't a Python package
           else
             echo "::warning::PyPI: nothing was published, because neither PYPI_API_TOKEN nor PYPI_OIDC_ENABLED is set."
           fi
       - name: Publish Python wheels via PyPI OIDC Trusted Publishing
-        if: env.PYPI_API_TOKEN == '' && vars.PYPI_OIDC_ENABLED == 'true'
+        if: hashFiles('dist-wheels/*.whl') != ''
         uses: pypa/gh-action-pypi-publish@release/v1
         env:
           PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
         with:
-          packages-dir: dist-all/
+          packages-dir: dist-wheels/
           skip-existing: true
       - name: Create or update GitHub Release with prebuilt CLI tarballs, gems, npm & Python wheels
         if: ${{ !cancelled() }}

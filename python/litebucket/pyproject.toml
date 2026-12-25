@@ -7,7 +7,7 @@ name = "litebucket"
 version = "0.6.1"
 description = "Durable SQLite directly on S3 & Cloudflare R2 for Python (Cloud VFS + in-process Gear 1 WAL replicator + ASGI write-forwarding middleware)"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.9"
 license = { text = "MIT" }
 keywords = ["sqlite", "s3", "r2", "vfs", "litestream", "litebucket", "fastapi", "ai-agents"]
 classifiers = [

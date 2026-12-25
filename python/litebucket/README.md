@@ -6,7 +6,7 @@
 pip install ./litebucket-*.whl
 ```
 
-Durable SQLite directly on S3 & Cloudflare R2 for Python 3.10+ (FastAPI, Django, AI agent sandboxes, scripts) — zero sidecar process, zero proxy, zero runtime dependencies.
+Durable SQLite directly on S3 & Cloudflare R2 for Python 3.9+ (FastAPI, Django, AI agent sandboxes, scripts) — zero sidecar process, zero proxy, zero runtime dependencies.
 
 ## Cloud VFS Mode (Zero Local Disk)
 
