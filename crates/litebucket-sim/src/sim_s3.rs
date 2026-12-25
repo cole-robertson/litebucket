@@ -52,6 +52,8 @@ struct Inner {
     objects: BTreeMap<String, (Vec<u8>, String)>,
     late: Vec<LatePut>,
     partitioned_nodes: HashSet<String>,
+    /// How often each node was left without the answer that tells it whether its upload is good.
+    doubts: BTreeMap<String, u64>,
     faults: SimFaultConfig,
     rng: SimRng,
     stats: SimS3Stats,
@@ -85,6 +87,7 @@ impl SimulatedS3 {
                 objects: BTreeMap::new(),
                 late: Vec::new(),
                 partitioned_nodes: HashSet::new(),
+                doubts: BTreeMap::new(),
                 faults,
                 rng: SimRng::new(seed ^ 0x5333_F00D_CAFE_BEEF),
                 stats: SimS3Stats::default(),
@@ -162,6 +165,17 @@ impl SimulatedS3 {
     /// Clean (fault-free) oracle view used by invariant checkers & cold-boot verifiers.
     pub fn oracle_view(self: &Arc<Self>) -> Arc<NodeS3View> {
         self.node_view("__oracle__", false)
+    }
+
+    pub fn doubts(&self, node_id: &str) -> u64 {
+        self.inner.lock().doubts.get(node_id).copied().unwrap_or(0)
+    }
+
+    /// The bucket as it is now, for a look that changes nothing: what is still on its way stays there.
+    pub fn quiet_copy(&self) -> Arc<Self> {
+        let copy = Self::new(0, SimFaultConfig::default());
+        copy.inner.lock().objects = self.inner.lock().objects.clone();
+        copy
     }
 
     pub fn set_partitioned(&self, node_id: &str, partitioned: bool) {
@@ -243,6 +257,9 @@ impl NodeS3View {
             return Ok(());
         }
         g.stats.injected_late_puts += 1;
+        if key.contains("/ltx/") {
+            *g.doubts.entry(self.node_id.clone()).or_default() += 1;
+        }
         g.late.push(LatePut {
             key: key.to_string(),
             body: body.to_vec(),
@@ -266,6 +283,9 @@ impl NodeS3View {
         }
         if g.rng.chance(g.faults.error_503_per_mille, 1000) {
             g.stats.injected_503s += 1;
+            if key.ends_with("manifest.json") {
+                *g.doubts.entry(self.node_id.clone()).or_default() += 1;
+            }
             return Err(S3Error::Status {
                 status: 503,
                 key: key.to_string(),
@@ -278,6 +298,9 @@ impl NodeS3View {
     fn maybe_ambiguous_post_put(&self, g: &mut Inner, key: &str) -> Result<(), S3Error> {
         if self.fault_enabled && g.rng.chance(g.faults.ambiguous_put_per_mille, 1000) {
             g.stats.injected_ambiguous_puts += 1;
+            if key.contains("/ltx/") {
+                *g.doubts.entry(self.node_id.clone()).or_default() += 1;
+            }
             return Err(S3Error::Status {
                 status: 503,
                 key: key.to_string(),
