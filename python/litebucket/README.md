@@ -17,6 +17,8 @@ conn.commit()
 litebucket.branch("myapp/primary", "myapp/agent-run-42")
 ```
 
+**When `commit()` raises, roll back, then run the whole transaction again.** `with conn:` rolls back by itself. In SQLAlchemy, `with Session(engine) as s, s.begin():` does too, but `with Session(engine) as s: ... s.commit()` does not: call `s.rollback()` there.
+
 ## Local overlays
 
 Use an existing SQLite file or a `litebucket://prod/main` source with read-only credentials. Close the connection before changing save states or running another process.
