@@ -1906,6 +1906,13 @@ impl DbInner {
         self.schema_shift = self.schema_shift.wrapping_add(SCHEMA_SHIFT);
     }
 
+    /// Up to 16 MB, `restore` and the replicator replace everything with an ordinary commit of all pages.
+    fn shift_schema_if_whole(&mut self, hdr: &LtxHeader, pgnos: &[u32]) {
+        if pgnos.len() >= hdr.commit_pages as usize {
+            self.shift_schema();
+        }
+    }
+
     /// `rekey --envelope` publishes a database's first wrapped key in the commit it encrypts. Until
     /// `manifest.json` has it as well, this is the only place to find it.
     fn adopt_wrapped_dek(&mut self, manifest: &SnapshotManifest) -> Result<(), VfsError> {
@@ -1972,6 +1979,7 @@ impl DbInner {
                 FetchedRemoteFrame::Standard { key, hdr, pgnos } => {
                     if hdr.max_txid > self.current_txid {
                         self.apply_index_to_map(&key, &hdr, &pgnos);
+                        self.shift_schema_if_whole(&hdr, &pgnos);
                         applied += 1;
                     }
                 }
@@ -2825,6 +2833,7 @@ impl DbInner {
                         touched_pages.extend(pgnos.iter().copied());
                     }
                     self.apply_index_to_map(key, &hdr, &pgnos);
+                    self.shift_schema_if_whole(&hdr, &pgnos);
                     if let Some(body) = inline_body {
                         inline_bodies.insert(key.clone(), body);
                     }
