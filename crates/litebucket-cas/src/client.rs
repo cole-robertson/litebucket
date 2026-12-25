@@ -2139,6 +2139,24 @@ impl S3Client {
     }
 }
 
+/// An upload gets the request timeout plus the time its size takes at this speed. The HTTP client
+/// can't tell whether an upload still moves, so one that gets no answer takes that long to fail.
+const SLOWEST_UPLOAD_BYTES_PER_SEC: u64 = 128 * 1024;
+
+/// Read a whole body. `Response::bytes` has one request timeout for all of it, `read` one for each
+/// piece: a slow download goes on, and one that gets no more data still ends.
+fn read_body(mut resp: reqwest::blocking::Response) -> Result<Bytes, S3Error> {
+    let len = resp.content_length().unwrap_or(0).min(16 * 1024 * 1024);
+    let mut body = Vec::with_capacity(len as usize);
+    match std::io::Read::read_to_end(&mut resp, &mut body) {
+        Ok(_) => Ok(body.into()),
+        Err(e) => Err(match e.downcast::<reqwest::Error>() {
+            Ok(e) => S3Error::Http(e),
+            Err(e) => S3Error::Config(format!("cannot read the response: {e}")),
+        }),
+    }
+}
+
 fn shared_blocking_http_client(
     connect_timeout_ms: u64,
     request_timeout_ms: u64,
@@ -2500,7 +2518,7 @@ impl BlockingS3Client {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_string();
-        let body = resp.bytes()?;
+        let body = read_body(resp)?;
         self.metrics
             .bytes_downloaded
             .fetch_add(body.len() as u64, Ordering::Relaxed);
@@ -2570,7 +2588,7 @@ impl BlockingS3Client {
             let body = resp.text().unwrap_or_default();
             return Err(self.config.status_error(status, key, &headers, body));
         }
-        let body = resp.bytes()?;
+        let body = read_body(resp)?;
         let validated = validate_range_response(key, status, start, end_inclusive, &headers, body)?;
         self.metrics
             .bytes_downloaded
@@ -2667,10 +2685,11 @@ impl BlockingS3Client {
         if let Some(v) = if_match {
             req = req.header(IF_MATCH, v);
         }
-        if let Some(t) = timeout {
-            req = req.timeout(t);
-        }
-        let resp = req.send()?;
+        let timeout = timeout.unwrap_or_else(|| {
+            Duration::from_millis(self.config.request_timeout_ms)
+                + Duration::from_secs(body_len / SLOWEST_UPLOAD_BYTES_PER_SEC)
+        });
+        let resp = req.timeout(timeout).send()?;
         let status = resp.status().as_u16();
         let is_conditional = if_none_match.is_some() || if_match.is_some();
         if status == 412 || (status == 409 && is_conditional) {
