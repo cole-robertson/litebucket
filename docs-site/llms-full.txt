@@ -75,7 +75,7 @@ LiteBucket uses zero custom mode flags and never guesses between persistent disk
 
 - **Local dev & tests (`DATABASE_URL=sqlite://storage/dev.sqlite3`):** plain local SQLite with production WAL pragmas — never touches S3 even if `AWS_BUCKET` is set for file uploads.
 - **Ephemeral cloud VFS (`DATABASE_URL=litebucket://prod/main` or `DB_CONNECTION=litebucket`):** translates `litebucket://<prefix>[?sync=strict&...]` into a `sqlx-sqlite`-compatible VFS URI, registers `"litebucket"` as the process-default VFS, sets the default prefix for `sqlite:*` Artisan commands, and **fails fast at boot** if bucket credentials are missing.
-- **Persistent VPS / Kamal / Fly Volume:** keep `DATABASE_URL=sqlite:///data/production.sqlite3` and run `litebucket replicate /data -- ./your-app` (O(delta) WAL streaming, `flock` handoff, 5m/1h PITR rollups, 7-day retention, cold-start empty-DB anti-clobber guard, `SIGTERM` zero-RPO final drain).
+- **Persistent VPS / Kamal / Fly Volume:** keep `DATABASE_URL=sqlite:///data/production.sqlite3` and run `litebucket replicate /data -- ./your-app` (O(delta) WAL streaming, `flock` handoff, 5m/1h rollups, cold-start empty-DB anti-clobber guard, `SIGTERM` zero-RPO final drain).
 
 ### `LiteBucketBuilder` Methods
 
@@ -113,7 +113,7 @@ LiteBucket uses one unified RAM-first model (`ram_cache_mb`, `disk_cache_mb`, `w
 | **Multi-tenant SaaS** (100s–50,000+ tenant DBs, TB total in R2) | Cloud VFS defaults (`ram_cache_mb=64`, `disk_cache_mb=0`, `warmup=auto`) | 1-RTT LZ4 inline boot for `<=256 KB` DBs (~70–90 ms WAN), bounded shared L1 across tenants, zero cross-tenant warmup thrashing, 0 `/tmp` bloat. |
 | **Single / few DBs ≤ 500 MB** (e.g. `flex-1gb` pod) | Cloud VFS `ram_cache_mb` ≥ DB size (`128–512`), `disk_cache_mb=0`, `warmup=auto` | Parallel HTTP/2 full-DB stream straight into L1 RAM (<1 s cold start, >99% L1 hit rate). |
 | **Large DBs (1 GB – 50 GB+ indexed OLTP)** on ephemeral pods | Cloud VFS `ram_cache_mb=256–1024`, `disk_cache_mb=0`, `warmup=auto` | 16 MB dense chunks (`<550 KB` PageIndex RAM even at 100 GB); `hot_page_ranges` warms active working set + B-tree into free L1; cold leaf miss = 1 × 4 KB Range GET (~20–40 ms). Avoid cold multi-GB full scans or `VACUUM` on diskless pods. |
-| **10 GB – 100 GB+ monolithic DBs (scans, `VACUUM`) or heavy multi-writer OLTP** | **VPS / Kamal NVMe (`litebucket replicate /data -- ./app`)** or **Postgres** | Native local NVMe speed + 1 s O(delta) WAL replication + O(dirty-chunk) compaction + 7d PITR; choose Postgres when concurrent multi-node write throughput exceeds single-primary SQLite. |
+| **10 GB – 100 GB+ monolithic DBs (scans, `VACUUM`) or heavy multi-writer OLTP** | **VPS / Kamal NVMe (`litebucket replicate /data -- ./app`)** or **Postgres** | Native local NVMe speed + 1 s O(delta) WAL replication + O(dirty-chunk) compaction; choose Postgres when concurrent multi-node write throughput exceeds single-primary SQLite. |
 
 ---
 
@@ -214,7 +214,7 @@ For standard AWS S3, only **3 variables** are required (`LITEBUCKET_BUCKET`, `AW
 - `laravel_litebucket::encode_bookmark(prefix, txid)` / `decode_bookmark(token)` / `catch_up_to_bookmark(prefix, token, timeout)` — opaque prefix-bound causal session bookmarks (`lb1:<prefix_hash>:<txid>`) for explicit read-your-writes consistency across API clients, workers, and read replicas.
 - `LITEBUCKET_ADVERTISE_ADDR=http://10.0.1.42:8080` — enables automatic `WriteForwardingMiddleware` with HTTP/2 multiplexing, HMAC-SHA256 loop protection, canonical SSRF peer validation (blocking metadata IPs, IPv4-mapped IPv6, userinfo, and path injection), **Primary→Standby commit push invalidations** (`POST /_litebucket/notify`, auto-discovered from `X-LiteBucket-Peer` or configured via `LITEBUCKET_STANDBY_PEERS`) with exponential backoff during quiet periods, and **deterministic read-your-writes** via HMAC-SHA256 `_lb_txid` cookies.
 - `LITEBUCKET_STANDBY_IDLE_SECS=30` — pauses background standby polling for tenants idle longer than N seconds (`0` disables), cutting idle read-replica R2 `LIST` traffic by 95–99%.
-- **Wall-clock PITR rollups:** Disk replication retains 7 days (`LITEBUCKET_RETAIN_HOURS=168`) by default, rolling up L0 frames into immutable 5-minute L1 and 1-hour L2 frames via `PUT If-None-Match: *` with O(log N) retention GC.
+- **Known problem, point-in-time restore:** a restore usually reaches back only to the last compaction (64 uploads with `replicate`, 16 commits in the Cloud VFS), although commits stay in the bucket for 7 days (`LITEBUCKET_RETAIN_HOURS=168`). Older points are still listed, but restoring them stops with an error. If you need older states, keep regular copies made with `litebucket pull`, and check them.
 - `laravel_litebucket::metrics_prometheus()` — Prometheus exposition text (L1/L2 cache hits & misses, `litebucket_hotlist_pages_warmed`, `litebucket_singleflight_coalesced_total`, `litebucket_cold_scatter_warnings_total`, and `litebucket_s3_range_get_duration_ms_{bucket,sum,count}` latency histogram); `all_open_dbs_stats()` — structured stats per open DB. A rate-limited `tracing::warn!` also fires if `>= 50` uncoalesced 1-page cold misses hit S3 within 1 s.
 
 ---
