@@ -276,7 +276,7 @@ pub(crate) fn canonical_prefix_slash(prefix: &str, allow_empty: bool) -> Result<
 /// CAS-advance `{ps}write_lock.json` epoch with an expired fence sentinel (`"__ops_fence__"`)
 /// instead of deleting `write_lock.json` out-of-band so stale lease holders observe the epoch
 /// change immediately while allowing new legitimate writers to claim at `epoch + 2`.
-fn fence_write_lock_epoch(store: &Arc<dyn BlockingObjectStore>, ps: &str) {
+pub(crate) fn fence_write_lock_epoch(store: &Arc<dyn BlockingObjectStore>, ps: &str) {
     let lock_key = format!("{ps}write_lock.json");
     for _ in 0..4 {
         match store.get_object(&lock_key) {
@@ -603,14 +603,13 @@ pub fn clone_sqlite_prefix_with_store_keys(
                 }
                 ensure_no_active_child_branch_pins(&store, &dst_ps, to_prefix)?;
                 release_branch_pins(&store, &dst_ps)?;
+                // What is replaced may be an unredacted copy, so leaving some of it is an error.
                 for sub in ["ltx/", "snapshots/"] {
-                    if let Ok(objs) = store.list_prefix(&format!("{dst_ps}{sub}")) {
-                        for o in objs {
-                            let _ = store.delete_object(&o.key);
-                        }
+                    for o in store.list_prefix(&format!("{dst_ps}{sub}"))? {
+                        store.delete_object(&o.key)?;
                     }
                 }
-                let _ = store.delete_object(&format!("{dst_ps}manifest.json"));
+                store.delete_object(&format!("{dst_ps}manifest.json"))?;
                 fence_write_lock_epoch(&store, &dst_ps);
             }
 
@@ -677,6 +676,10 @@ pub fn clone_sqlite_prefix_with_store_keys(
         }
     }
 
+    if force {
+        // Branches of the destination would keep what is to be erased.
+        ensure_no_active_child_branch_pins(&store, &dst_ps, to_prefix)?;
+    }
     let tmp_path = std::env::temp_dir().join(format!("litebucket-clone-{}.sqlite3", uuid::Uuid::new_v4()));
     struct CloneTmpGuard(std::path::PathBuf);
     impl Drop for CloneTmpGuard {
@@ -725,6 +728,17 @@ pub fn clone_sqlite_prefix_with_store_keys(
         force,
         dst_encryption_key,
     )?;
+    // Cleanup keeps what it is not sure about. Here that may be the unredacted copy.
+    if force {
+        for sub in ["ltx/", "snapshots/"] {
+            let objs = store.list_prefix(&format!("{dst_ps}{sub}"))?;
+            if objs.iter().any(|o| parse_txid_from_key_pub(&o.key).is_some_and(|t| t < push.txid)) {
+                return Err(VfsError::S3(S3Error::Config(format!(
+                    "'{to_prefix}' now has the clone, but parts of the database it replaced are still in the bucket. Run the clone again"
+                ))));
+            }
+        }
+    }
 
     let source_ts = list_ltx_history_with_store(store, from_prefix)
         .ok()
@@ -1478,6 +1492,7 @@ fn ensure_no_active_child_branch_pins(
     let snaps_prefix = format!("{ps}snapshots/");
     let mut active_count = 0usize;
     let mut names = Vec::new();
+    let mut retired_keys = Vec::new();
     for p in &pins {
         let mut retired = false;
         let mut child_name: Option<String> = None;
@@ -1519,7 +1534,7 @@ fn ensure_no_active_child_branch_pins(
             }
         }
         if retired {
-            let _ = store.delete_object(&p.key);
+            retired_keys.push(&p.key);
             continue;
         }
         active_count += 1;
@@ -1538,6 +1553,11 @@ fn ensure_no_active_child_branch_pins(
         return Err(VfsError::S3(S3Error::Config(format!(
             "cannot shred or overwrite prefix '{display_prefix}': {detail} still pin its snapshot chunks (shred or compact child branches first)"
         ))));
+    }
+    // Not before it is clear that the caller goes ahead: until then `merge`, or a branch that is just
+    // being created, still needs them.
+    for key in retired_keys {
+        let _ = store.delete_object(key);
     }
     Ok(())
 }
@@ -1974,25 +1994,33 @@ fn try_branch(
         None,
         force,
         src_encryption_key,
-        dst_encryption_key,
+        dst_encryption_key.clone(),
         same_key,
     )?;
     // Record fork lineage (and optional TTL) on the cloned branch manifest so 3-way SQL `merge`
     // can automatically resolve the common ancestor `parent@fork_txid` even on full/--at branches.
-    {
-        let dst_ps = canonical_prefix_slash(to_prefix, false)?;
-        let dst_manifest_key = format!("{dst_ps}manifest.json");
-        if let Ok(m_obj) = store.get_object(&dst_manifest_key)
-            && let Ok(mut m) = serde_json::from_slice::<SnapshotManifest>(&m_obj.body)
-        {
-            if let Some(exp) = expires_at_ms {
-                m.expires_at_ms = Some(exp);
-            }
-            m.fork_parent_prefix = Some(src_ps.trim_end_matches('/').to_string());
-            m.fork_txid = Some(rep.source_txid);
-            let body = serde_json::to_vec(&m).unwrap();
-            store.put_object(&dst_manifest_key, body)?;
+    let mark = || -> Result<(), VfsError> {
+        let dst_manifest_key = format!("{}manifest.json", canonical_prefix_slash(to_prefix, false)?);
+        if let Err(S3Error::NotFound(_)) = store.get_object(&dst_manifest_key) {
+            // A small copy has no manifest until its first compaction.
+            let mut opts = S3VfsOptions::new(to_prefix);
+            opts.disk_cache_bytes = 0;
+            opts.encryption_key = dst_encryption_key;
+            S3SqliteDb::open_with_store(Arc::clone(store), opts)?.compact()?;
         }
+        let m_obj = store.get_object(&dst_manifest_key)?;
+        let mut m: SnapshotManifest = serde_json::from_slice(&m_obj.body)
+            .map_err(|e| VfsError::S3(S3Error::Config(format!("invalid snapshot manifest: {e}"))))?;
+        m.expires_at_ms = expires_at_ms;
+        m.fork_parent_prefix = Some(src_ps.trim_end_matches('/').to_string());
+        m.fork_txid = Some(rep.source_txid);
+        store.put_object(&dst_manifest_key, serde_json::to_vec(&m).unwrap())?;
+        Ok(())
+    };
+    if let Err(e) = mark() {
+        // Without it this would pass for a database of its own, and never expire.
+        let _ = shred_prefix_with_store(Arc::clone(store), to_prefix);
+        return Err(e);
     }
     Ok(Some(rep))
 }
