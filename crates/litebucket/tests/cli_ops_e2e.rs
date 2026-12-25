@@ -44,6 +44,7 @@ type ObjectMap = BTreeMap<String, (Vec<u8>, String)>;
 struct MockS3 {
     objects: Arc<Mutex<ObjectMap>>,
     seq: Arc<Mutex<u64>>,
+    mutations: Arc<Mutex<Vec<(String, usize)>>>,
 }
 
 impl MockS3 {
@@ -175,6 +176,7 @@ async fn s3_put_object(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    s3.mutations.lock().unwrap().push((key.clone(), body.len()));
     let mut objs = s3.objects.lock().unwrap();
     if let Some(inm) = headers.get("if-none-match").and_then(|v| v.to_str().ok())
         && inm == "*"
@@ -223,6 +225,7 @@ async fn s3_delete_object(
     State(s3): State<MockS3>,
     AxumPath((_bucket, key)): AxumPath<(String, String)>,
 ) -> StatusCode {
+    s3.mutations.lock().unwrap().push((key.clone(), 0));
     s3.objects.lock().unwrap().remove(&key);
     StatusCode::NO_CONTENT
 }
@@ -1233,3 +1236,6 @@ fn cli_local_native_branching_column_merge_pr_and_invariants_zero_s3_creds() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[path = "support/overlay_s3.rs"]
+mod overlay_s3;

@@ -17,6 +17,8 @@
 mod mcp;
 #[path = "../playground.rs"]
 mod playground;
+#[path = "../workflows.rs"]
+mod workflows;
 
 use std::path::PathBuf;
 use std::process::{ExitCode, Stdio};
@@ -67,6 +69,21 @@ LOCAL NATIVE BRANCHING (zero S3 credentials, zero sidecars — works on any .sql
   litebucket gc-branches <app.sqlite3> [--dry-run]
   litebucket prune       <app.sqlite3> [--branch main] [--label <l>]... [--keep <N>] [--protect-rev <rev_id>]... [--dry-run]
   litebucket shred       <app.sqlite3> --branch <name> --yes
+
+WRITABLE OVERLAYS (see each command's --help for options):
+  litebucket overlay create --from <db|prefix> --out <file.lbo> [--at <ts>|--txid <N>]
+  litebucket overlay status|inspect|verify|checkpoint|rewind|fork|reset|diff|push|materialize|gc <file.lbo> ...
+  litebucket push-overlay <file.lbo> --to <prefix> [--ttl 24h]
+  litebucket materialize <file.lbo> --out <file.sqlite3>
+  litebucket worktree attach --from <db|prefix> [--at <ts>|--txid <N>]
+  litebucket worktree status|env|reset|diff|push|detach ...
+  litebucket sql [litebucket://<prefix>?overlay=/path/to/file.lbo] [--rw] "<SQL>"
+  litebucket repro --from <db|prefix> (--at <ts>|--txid <N>) [--sha <rev>] [--out <file.lbo>] [-- <command>...]
+  litebucket speculate --from <db|prefix> [--validate-sql <query>]... [--changeset-out <file.lbcs>]
+                       [--report-md <path>] [--report-html <path>] [--apply-if-clean] -- <command>...
+  litebucket speculate inspect <file.lbcs>
+  litebucket speculate apply <file.lbcs> --to <db|prefix>
+  litebucket impact --from <db|prefix> [--explain-sql <query>]... [--format json|md|html] [--out <path>] -- <command>...
 
 SCOPED MCP SERVER (stdio JSON-RPC 2.0, least-privilege profiles, SQLite C authorizer):
   litebucket mcp --stdio --root <dir> [--profile observer|sandbox|operator|admin] [--actor <name>] [--allow-db <name>]...
@@ -127,7 +144,7 @@ async fn main() -> ExitCode {
         )
         .init();
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
         print_usage();
         return ExitCode::SUCCESS;
@@ -137,7 +154,26 @@ async fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    // Keep both portable-state shortcuts on the same parser and implementation.
+    if matches!(args[0].as_str(), "push-overlay" | "materialize") {
+        if args[0] == "push-overlay" {
+            args[0] = "push".into();
+        }
+        args.insert(0, "overlay".into());
+    }
     let res = match args[0].as_str() {
+        "overlay" | "worktree" | "speculate" | "repro" | "impact" => {
+            tokio::task::spawn_blocking(move || workflows::dispatch(&args))
+                .await
+                .unwrap_or_else(|error| Err(error.into()))
+        }
+        // Never silently strip an overlay URL to its live cloud prefix.
+        sub if sub != "sql"
+            && workflows::env_overlay().is_some()
+            && flag_val(&args, "--prefix").is_none() =>
+        {
+            Err("overlay DATABASE_URL cannot supply a live target, unset it or pass --prefix explicitly".into())
+        }
         "run" => cmd_run(&args[1..]).await,
         "init" => cmd_init(&args[1..]),
         "checkpoint" => cmd_checkpoint(&args[1..]),
@@ -2555,10 +2591,45 @@ async fn cmd_sql(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
     let rw = args.iter().any(|a| a == "--rw");
     let sandbox = args.iter().any(|a| a == "--sandbox");
     let allow_tables = flag_vals(args, "--allow-table");
-    if let Some(db_path) = extract_local_db_path(
+    let explicit_db = extract_local_db_path(
         args,
-        &["--db", "--branch", "--rev", "--sql", "--sql-file", "--allow-table"],
-    ) {
+        &[
+            "--db",
+            "--branch",
+            "--rev",
+            "--sql",
+            "--sql-file",
+            "--allow-table",
+        ],
+    );
+    let explicit_url = args
+        .iter()
+        .find(|arg| workflows::litebucket_scheme(arg))
+        .cloned()
+        .or_else(|| flag_val(args, "--db").filter(|s| workflows::litebucket_scheme(s)));
+    let url = explicit_url.or_else(workflows::env_overlay);
+    if url.is_none() && env_is_true("LITEBUCKET_SPECULATIVE") {
+        return Err("speculative SQL requires an overlay URL".into());
+    }
+    if let Some(url) = &url {
+        if !workflows::is_overlay(url) {
+            return Err("expected an overlay URL, use --prefix for a cloud primary".into());
+        }
+        if ["--branch", "--rev", "--prefix", "--txid", "--at"]
+            .iter()
+            .any(|f| flag_val(args, f).is_some())
+            || explicit_db
+                .as_ref()
+                .is_some_and(|db| db != std::path::Path::new(url))
+        {
+            return Err("cannot combine an overlay URL with another database target".into());
+        }
+    }
+    let Some(db_path) = url.as_ref().map(PathBuf::from).or(explicit_db) else {
+        return cmd_cloud_sql(args, rw).await;
+    };
+    // The overlay may lazily issue blocking S3 reads during any sqlite3_step.
+    tokio::task::block_in_place(|| {
         let rev_flag = flag_val(args, "--rev");
         let target = rev_flag
             .clone()
@@ -2614,8 +2685,8 @@ async fn cmd_sql(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
             }
         }
         let sql = sql_arg.ok_or(
-            "usage: litebucket sql <app.sqlite3> [--branch <name> | --rev <rev_id>] [--rw [--sandbox [--allow-table <t>]...]] [--sql-file <path>] \"<SQL>\"",
-        )?;
+        "usage: litebucket sql <app.sqlite3> [--branch <name> | --rev <rev_id>] [--rw [--sandbox [--allow-table <t>]...]] [--sql-file <path>] \"<SQL>\"",
+    )?;
         let (target_path, is_rev) = if target == "main" {
             (db_path.clone(), false)
         } else {
@@ -2630,11 +2701,11 @@ async fn cmd_sql(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
         };
         if is_rev && (rw || sandbox) {
             return Err(format!(
-                "refusing --rw on immutable historical revision '{target}' (fork a branch with `litebucket branch --rev {target}` instead)"
-            )
-            .into());
+            "refusing --rw on immutable historical revision '{target}' (fork a branch with `litebucket branch --rev {target}` instead)"
+        )
+        .into());
         }
-        if sandbox && target == "main" {
+        if sandbox && target == "main" && url.is_none() {
             return Err(
                 "refusing --sandbox on live 'main' database (specify an isolated --branch <name>)"
                     .into(),
@@ -2643,13 +2714,24 @@ async fn cmd_sql(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
         if sandbox && !rw {
             return Err("--sandbox requires --rw on an isolated branch".into());
         }
-        let mut conn = if rw {
-            rusqlite::Connection::open(&target_path)?
+        let mut session;
+        let mut local;
+        let conn = if let Some(url) = &url {
+            session = litebucket_vfs::OverlaySession::open_url(url)?;
+            session
+                .conn_mut()
+                .set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_ATTACHED, 0)?;
+            session.conn_mut()
         } else {
-            rusqlite::Connection::open_with_flags(
-                &target_path,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )?
+            local = if rw {
+                rusqlite::Connection::open(&target_path)?
+            } else {
+                rusqlite::Connection::open_with_flags(
+                    &target_path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )?
+            };
+            &mut local
         };
         conn.busy_timeout(Duration::from_secs(5))?;
         if sandbox {
@@ -2665,7 +2747,7 @@ async fn cmd_sql(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
                 denied_tables: Default::default(),
             };
             litebucket_vfs::install_sqlite_authorizer_with_policy(
-                &mut conn,
+                conn,
                 litebucket_vfs::SqliteSandboxMode::IsolatedBranchWrite,
                 &policy,
             )?;
@@ -2697,18 +2779,36 @@ async fn cmd_sql(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
             let _ = conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_ATTACHED, 0);
             let _ = conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true);
             litebucket_vfs::install_sqlite_authorizer(
-                &mut conn,
+                conn,
                 litebucket_vfs::SqliteSandboxMode::ReadOnly,
             )?;
         }
-        let mut stmt = conn.prepare(&sql)?;
-        let col_names: Vec<String> = stmt.column_names().map(|s| s.to_string()).collect();
-        if col_names.is_empty() {
-            let changed = conn.execute(&sql, [])?;
+        // An overlay migration may refer to columns introduced by an earlier
+        // statement. Compile each statement only after the preceding one ran.
+        use rusqlite::fallible_iterator::FallibleIterator as _;
+        let mut batch = rusqlite::Batch::new(conn, &sql);
+        let batch_mode = url.is_some() && rw;
+        let mut stmt = if batch_mode {
+            batch.next()?.ok_or(rusqlite::Error::Empty)?
+        } else {
+            conn.prepare(&sql)?
+        };
+        let before = conn.total_changes();
+        while stmt.column_count() == 0 {
+            let changed = stmt.execute([])?;
+            if batch_mode && let Some(next) = batch.next()? {
+                stmt = next;
+                continue;
+            }
+            let changed = if batch_mode {
+                conn.total_changes().saturating_sub(before)
+            } else {
+                changed as u64
+            };
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
-                    "mode": "local",
+                    "mode": if url.is_some() { "overlay" } else { "local" },
                     "branch": target,
                     "path": target_path.display().to_string(),
                     "rows_affected": changed,
@@ -2716,6 +2816,10 @@ async fn cmd_sql(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
             );
             return Ok(0);
         }
+        if batch_mode && batch.next()?.is_some() {
+            return Err("a row-returning statement must be last in an overlay SQL batch".into());
+        }
+        let col_names: Vec<String> = stmt.column_names().map(|s| s.to_string()).collect();
         let mut rows_out = Vec::new();
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
@@ -2739,15 +2843,21 @@ async fn cmd_sql(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
-                "mode": "local",
+                "mode": if url.is_some() { "overlay" } else { "local" },
                 "branch": target,
                 "path": target_path.display().to_string(),
                 "row_count": rows_out.len(),
                 "rows": rows_out,
             }))?
         );
-        return Ok(0);
-    }
+        Ok(0)
+    })
+}
+
+async fn cmd_cloud_sql(
+    args: &[String],
+    rw: bool,
+) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     let s3_cfg = S3Config::from_env()?;
     let prefix = default_prefix(args);
     let txid_flag = flag_val(args, "--txid");
