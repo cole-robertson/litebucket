@@ -1685,6 +1685,10 @@ struct DbInner {
     /// the txid before would be lost then, so while it is the next txid, `Batched` commits are
     /// uploaded before they are acknowledged. The first upload that succeeds settles it.
     failed_commit_in_doubt: Option<u64>,
+    /// The process that had the write lease before us did not say that all its uploads were settled.
+    /// The last one can still land, take the next txid, and cost us what we built on the txid before.
+    /// So `Batched` commits are uploaded before they are acknowledged, until one of ours has the txid.
+    unclean_takeover: bool,
     /// Shared `RwLock` fast-read state updated via `sync_fast_read()` whenever commit/staged/reset
     /// metadata changes so concurrent pooled readers hit `SharedRamCache` with zero mutex contention.
     fast_read: Arc<RwLock<FastReadState>>,
@@ -3303,6 +3307,15 @@ impl DbInner {
         if let Some(flush) = self.pending_ambiguous_flush.take() {
             self.failed_commit_in_doubt = Some(flush.txid);
         }
+    }
+
+    /// Whether an upload of this process, or of the one before it, can still land.
+    fn upload_in_doubt(&self) -> bool {
+        self.unclean_takeover
+            || self.has_staged()
+            || !self.flushing_pages.is_empty()
+            || self.pending_ambiguous_flush.is_some()
+            || self.failed_commit_in_doubt.is_some_and(|txid| txid > self.current_txid)
     }
 
     fn has_staged(&self) -> bool {
@@ -8491,6 +8504,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
             || is_draining()
             || (g.failed_commit_in_doubt == Some(g.current_txid + 1)
                 && !g.mutant_hooks.acknowledge_over_failed_commit)
+            || g.unclean_takeover
             || (g.flush_max_pages > 0 && projected_staged >= g.flush_max_pages);
         // If this commit will flush synchronously (`should_flush`) and prior batched commits are
         // still staged/in-flight/ambiguous, drain prior commits FIRST so rolling back this
@@ -8766,6 +8780,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                 g.cache.invalidate_above(new_commit_pages);
                 g.commit_pages = new_commit_pages;
                 g.current_txid = next_txid;
+                g.unclean_takeover = false;
                 if let Some(cc) = new_page1_cc {
                     g.last_committed_change_counter = Some(cc);
                 }
@@ -9073,6 +9088,7 @@ fn flush_staged_unlocked_impl(
                     g.pending_ambiguous_flush = None;
                     let tag = hdr_p.payload_crc64 ^ (hdr_p.timestamp_ms as u64);
                     g.object_tags.insert(Arc::from(key_p.as_str()), tag);
+                    g.unclean_takeover = false;
                     for (slot, &pgno) in pgnos_p.iter().enumerate() {
                         let (start, _end) = hdr_p.page_byte_range(slot);
                         g.page_index.insert_overlay(
@@ -9263,6 +9279,7 @@ fn flush_staged_unlocked_impl(
                 g.may_be_behind = false; // the manifest was checked
             }
             g.pending_ambiguous_flush = None;
+            g.unclean_takeover = false;
             if g.staged_pages.is_empty() && g.flushing_pages.is_empty() {
                 g.staged_since = None;
             }
@@ -9794,7 +9811,8 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
 }
 
 enum LeaseClaim {
-    Claimed { etag: String, epoch: u64 },
+    /// `clean`: nobody had the lease, or its last owner gave it up with everything uploaded.
+    Claimed { etag: String, epoch: u64, clean: bool },
     Busy {
         owner_id: Option<String>,
         owner_addr: Option<String>,
@@ -9822,7 +9840,7 @@ fn try_claim_or_request_yield(
             };
             let body = serde_json::to_vec(&rec).unwrap();
             match s3.put_if_none_match(lock_key, body) {
-                Ok(etag) => LeaseClaim::Claimed { etag, epoch: 1 },
+                Ok(etag) => LeaseClaim::Claimed { etag, epoch: 1, clean: true },
                 Err(S3Error::PreconditionFailed(_)) => LeaseClaim::Busy {
                     owner_id: None,
                     owner_addr: None,
@@ -9841,7 +9859,7 @@ fn try_claim_or_request_yield(
                     owner_addr: addr_opt,
                 };
                 return match s3.put_if_match(lock_key, serde_json::to_vec(&fresh).unwrap(), &obj.etag) {
-                    Ok(etag) => LeaseClaim::Claimed { etag, epoch: 1 },
+                    Ok(etag) => LeaseClaim::Claimed { etag, epoch: 1, clean: false },
                     Err(S3Error::PreconditionFailed(_)) => LeaseClaim::Busy {
                         owner_id: None,
                         owner_addr: None,
@@ -9871,6 +9889,7 @@ fn try_claim_or_request_yield(
                     Ok(etag) => LeaseClaim::Claimed {
                         etag,
                         epoch: next_epoch,
+                        clean: own_without_pending_yield || rec.owner.is_empty(),
                     },
                     Err(S3Error::PreconditionFailed(_)) => LeaseClaim::Busy {
                         owner_id: None,
@@ -10060,12 +10079,13 @@ fn poll_write_lease_unlocked(arc: &Arc<Mutex<DbInner>>) -> bool {
             let mut cur_target = target.clone();
             let mut ok = false;
             for attempt in 0..4 {
-                {
+                let in_doubt = {
                     let g = arc.lock();
                     if g.writer_owner.is_some() || g.has_staged() || !g.flushing_pages.is_empty() {
                         return false;
                     }
-                }
+                    g.upload_in_doubt()
+                };
                 if attempt > 0 {
                     match s3.get_object(&lock_key) {
                         Ok(fresh) => {
@@ -10094,9 +10114,10 @@ fn poll_write_lease_unlocked(arc: &Arc<Mutex<DbInner>>) -> bool {
                 }
                 let now = Utc::now().timestamp_millis();
                 let handoff = WriteLockRecord {
-                    owner: cur_target.clone(),
+                    // In doubt: let it expire under our name, as in `release_write_lease_unlocked`.
+                    owner: if in_doubt { node_id.clone() } else { cur_target.clone() },
                     epoch: cur_epoch.saturating_add(1),
-                    expires_at_ms: now + ttl_ms,
+                    expires_at_ms: if in_doubt { 0 } else { now + ttl_ms },
                     yield_to: None,
                     owner_addr: None,
                 };
@@ -10152,7 +10173,7 @@ fn poll_write_lease_unlocked(arc: &Arc<Mutex<DbInner>>) -> bool {
 /// Immediately release `{prefix}/write_lock.json` if owned by this process (called on graceful
 /// shutdown / `flush_all_open_dbs`) so an overlapping container takes over without waiting for TTL.
 fn release_write_lease_unlocked(inner: &Arc<Mutex<DbInner>>) {
-    let (s3, lock_key, node_id, held) = {
+    let (s3, lock_key, node_id, held, in_doubt) = {
         let mut g = inner.lock();
         let was_held = g.lease_held_until.take().is_some();
         g.lease_etag = None;
@@ -10164,6 +10185,7 @@ fn release_write_lease_unlocked(inner: &Arc<Mutex<DbInner>>) {
             g.write_lock_key(),
             g.node_id.clone(),
             was_held,
+            g.upload_in_doubt(),
         )
     };
     if !held {
@@ -10172,8 +10194,9 @@ fn release_write_lease_unlocked(inner: &Arc<Mutex<DbInner>>) {
     if let Ok(obj) = s3.get_object(&lock_key)
         && let Ok(rec) = serde_json::from_slice::<WriteLockRecord>(&obj.body)
             && rec.owner == node_id {
-                let has_yield = rec.yield_to.is_some();
-                let next_owner = rec.yield_to.unwrap_or_default();
+                // In doubt: let it expire under our name, so the next owner sees an unclean takeover.
+                let has_yield = rec.yield_to.is_some() && !in_doubt;
+                let next_owner = if in_doubt { node_id } else { rec.yield_to.unwrap_or_default() };
                 let now = Utc::now().timestamp_millis();
                 let released = WriteLockRecord {
                     owner: next_owner,
@@ -10304,7 +10327,10 @@ fn ensure_write_lease_unlocked(
 
     let req_started = Instant::now();
     match try_claim_or_request_yield(&s3, &lock_key, &node_id, advertise_addr.as_deref(), ttl_ms) {
-        LeaseClaim::Claimed { etag, epoch } => {
+        LeaseClaim::Claimed { etag, epoch, clean } => {
+            if !clean {
+                inner.lock().unclean_takeover = true;
+            }
             if prev_lock >= ffi::SQLITE_LOCK_SHARED {
                 // This connection ALREADY holds `SHARED` (or `RESERVED`) — e.g., an autocommit
                 // write, `BEGIN IMMEDIATE`, or `BEGIN DEFERRED` whose SELECT hit SQLite's `PCache`!
@@ -11815,6 +11841,7 @@ impl DbInner {
             pager_reset_gen: 0,
             pending_ambiguous_flush: None,
             failed_commit_in_doubt: None,
+            unclean_takeover: false,
             fast_read: Arc::new(RwLock::new(FastReadState::default())),
             fast_read_hits: Arc::new(AtomicU64::new(0)),
         })
@@ -14698,6 +14725,7 @@ fn open_dynamic_uri_state(
         pager_reset_gen: 0,
         pending_ambiguous_flush: None,
         failed_commit_in_doubt: None,
+        unclean_takeover: false,
         fast_read: Arc::new(RwLock::new(FastReadState::default())),
         fast_read_hits: Arc::new(AtomicU64::new(0)),
     };
@@ -19860,6 +19888,119 @@ mod tests {
     /// `commit_pages` via `xSync` + `xTruncate`) overlapping with a multi-connection `serve`
     /// process executing `INSERT OR REPLACE / UPDATE` on `sessions` with a secondary index
     /// (`sessions_last_activity_index`).
+    /// `(user_id, ip_address, user_agent, payload, last_activity)` of a row in `sessions`.
+    type SessionRow = (i64, String, String, String, i64);
+
+    /// The row that write number `i` to session `id` leaves behind. Number 0 is the seed.
+    fn session_row(id: &str, i: i64) -> SessionRow {
+        match id.strip_prefix("seed-") {
+            Some(n) => {
+                let n = n.parse().unwrap();
+                let (payload, last_activity) = if i == 0 {
+                    ("p".repeat(400), 1000 + n)
+                } else {
+                    (format!("upd-{i}"), 5000 + i)
+                };
+                (n, "127.0.0.1".into(), "ua".into(), payload, last_activity)
+            }
+            None => (i % 7, "10.0.0.1".into(), "chrome".into(), format!("sess-payload-{i}"), 2000 + i),
+        }
+    }
+
+    fn read_session(conn: &Connection, id: &str) -> rusqlite::Result<Option<SessionRow>> {
+        use rusqlite::OptionalExtension;
+        conn.query_row(
+            "SELECT user_id, ip_address, user_agent, payload, last_activity FROM sessions WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()
+    }
+
+    /// What one connection was told about its writes. Each session id has one writer.
+    #[derive(Default)]
+    struct WriterLog {
+        /// Per session id: the last acknowledged write, and the later ones that returned an error.
+        ///
+        /// A write that returned an error may still have landed: the upload can succeed and the
+        /// answer get lost. So until the next acknowledged write to that id, both values are right.
+        /// Never right: a value older than the last acknowledged one, no row after an
+        /// acknowledgement, and a value nobody wrote.
+        sessions: BTreeMap<String, (Option<i64>, Vec<i64>)>,
+        wrong: Vec<String>,
+        /// How often SQLite refused a write, by error.
+        refused: BTreeMap<String, usize>,
+        slowest: Duration,
+    }
+
+    impl WriterLog {
+        fn retry(&mut self, conn: &Connection, mut f: impl FnMut(&Connection) -> rusqlite::Result<()>) -> bool {
+            let started = Instant::now();
+            let mut done = false;
+            for _ in 0..80 {
+                match f(conn) {
+                    Ok(()) => {
+                        done = true;
+                        break;
+                    }
+                    Err(rusqlite::Error::SqliteFailure(err, _))
+                        if err.code == rusqlite::ErrorCode::DatabaseBusy
+                            || err.code == rusqlite::ErrorCode::DatabaseLocked
+                            || err.code == rusqlite::ErrorCode::SchemaChanged =>
+                    {
+                        *self.refused.entry(format!("{:?} ({})", err.code, err.extended_code)).or_default() += 1;
+                        std::thread::sleep(Duration::from_millis(4));
+                    }
+                    Err(e) => panic!("unexpected SQLite error: {e} (last_vfs_error={:?})", last_vfs_error()),
+                }
+            }
+            self.slowest = self.slowest.max(started.elapsed());
+            done
+        }
+
+        /// Look at `id` before write number `i` replaces it, so that a lost write can't hide behind
+        /// a later one, then write and remember the answer.
+        fn write_session(
+            &mut self,
+            conn: &Connection,
+            id: &str,
+            i: i64,
+            write: impl FnMut(&Connection) -> rusqlite::Result<()>,
+        ) -> bool {
+            let mut found = None;
+            if self.sessions.contains_key(id)
+                && WriterLog::default().retry(conn, |c| {
+                    found = read_session(c, id)?;
+                    Ok(())
+                })
+            {
+                self.check(id, found.as_ref(), "the server, before its next write");
+            }
+            let acknowledged = self.retry(conn, write);
+            let (last, unsure) = self.sessions.entry(id.to_string()).or_default();
+            if acknowledged {
+                *last = Some(i);
+                unsure.clear();
+            } else {
+                unsure.push(i);
+            }
+            acknowledged
+        }
+
+        fn check(&mut self, id: &str, found: Option<&SessionRow>, seen_by: &str) {
+            let (last, unsure) = &self.sessions[id];
+            let right = match found {
+                Some(row) => last.iter().chain(unsure).any(|&i| session_row(id, i) == *row),
+                None => last.is_none(),
+            };
+            if !right {
+                self.wrong.push(format!(
+                    "{id}: last acknowledged write {last:?}, later ones that failed {unsure:?}, {seen_by} found {found:?}"
+                ));
+            }
+        }
+    }
+
     #[test]
     fn concurrent_vacuum_and_sessions_index_writes_never_corrupt() {
         let store = Arc::new(MemStore::default());
@@ -19931,26 +20072,6 @@ mod tests {
             .execute_batch("PRAGMA busy_timeout = 15000; PRAGMA synchronous = FULL;")
             .unwrap();
 
-        fn exec_retry(
-            conn: &Connection,
-            mut f: impl FnMut(&Connection) -> rusqlite::Result<()>,
-        ) -> bool {
-            for _ in 0..80 {
-                match f(conn) {
-                    Ok(()) => return true,
-                    Err(rusqlite::Error::SqliteFailure(err, _))
-                        if err.code == rusqlite::ErrorCode::DatabaseBusy
-                            || err.code == rusqlite::ErrorCode::DatabaseLocked
-                            || err.code == rusqlite::ErrorCode::SchemaChanged =>
-                    {
-                        std::thread::sleep(Duration::from_millis(4));
-                    }
-                    Err(e) => panic!("unexpected SQLite error: {e} (last_vfs_error={:?})", last_vfs_error()),
-                }
-            }
-            false
-        }
-
         let stop = Arc::new(AtomicBool::new(false));
         let stop_b1 = Arc::clone(&stop);
         let stop_b2 = Arc::clone(&stop);
@@ -19958,15 +20079,64 @@ mod tests {
         let logins_1 = Arc::clone(&logins_ok);
         let logins_2 = Arc::clone(&logins_ok);
 
-        std::thread::scope(|s| {
+        /// Lets the server's threads end when the loop below panics; the scope waits for them.
+        struct StopOnDrop(Arc<AtomicBool>);
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let serve_node = serve_db.state.inner.lock().node_id.clone();
+        let started = Instant::now();
+        let mut vacuum = WriterLog::default();
+        let mut rounds = 0usize;
+        let mut writes_after_six = 0usize;
+        let mut refill_refused = 0usize;
+
+        let (login, update, (lease_ms, longest_pause)) = std::thread::scope(|s| {
+            let stopping = StopOnDrop(Arc::clone(&stop));
+            // Whom the lease record in the bucket names, looked up every 5 ms. "Asked back" means that
+            // the other side wants it already. The longest time between two looks shows how long the
+            // machine kept a thread that only sleeps from running.
+            let (lease_store, stop_lease) = (Arc::clone(&store), Arc::clone(&stop));
+            let lease = s.spawn(move || {
+                let mut held = BTreeMap::<&str, u128>::new();
+                let mut longest = Duration::ZERO;
+                let mut last = Instant::now();
+                while !stop_lease.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(5));
+                    let rec = lease_store
+                        .objects
+                        .read()
+                        .get("vacuum-sessions-stress/write_lock.json")
+                        .and_then(|(body, _)| serde_json::from_slice::<WriteLockRecord>(body).ok());
+                    let holder = match rec {
+                        Some(r) if r.owner.is_empty() => "nobody",
+                        Some(r) if r.expires_at_ms <= Utc::now().timestamp_millis() => "nobody (expired)",
+                        Some(r) if r.owner == serve_node && r.yield_to.is_some() => "server, asked back",
+                        Some(r) if r.owner == serve_node => "server",
+                        Some(r) if r.yield_to.is_some() => "vacuum, asked back",
+                        Some(_) => "vacuum",
+                        None => "nobody",
+                    };
+                    let gap = last.elapsed();
+                    last = Instant::now();
+                    longest = longest.max(gap);
+                    *held.entry(holder).or_default() += gap.as_micros();
+                }
+                held.values_mut().for_each(|us| *us /= 1000);
+                (held, longest)
+            });
+
             // Serve connection 1: POST /login (INSERT OR REPLACE + UPDATE sessions)
             let serve_state = serve_db.state.clone();
-            s.spawn(move || {
+            let login = s.spawn(move || {
+                let mut log = WriterLog::default();
                 let mut i = 0i64;
                 while !stop_b1.load(Ordering::Relaxed) {
                     i += 1;
                     let sid = format!("login-{}", i % 25);
-                    let ok = exec_retry(serve_db.conn(), |c| {
+                    let ok = log.write_session(serve_db.conn(), &sid, i, |c| {
                         c.execute(
                             "INSERT OR REPLACE INTO sessions (id, user_id, ip_address, user_agent, payload, last_activity)
                              VALUES (?1, ?2, '10.0.0.1', 'chrome', ?3, ?4)",
@@ -19980,10 +20150,15 @@ mod tests {
                     let _ = poll_write_lease_unlocked(&serve_state.inner);
                 }
                 release_write_lease_unlocked(&serve_state.inner);
+                log
             });
 
             // Serve connection 2 (same process pool!): concurrent reads + session updates
-            s.spawn(move || {
+            let update = s.spawn(move || {
+                let mut log = WriterLog {
+                    sessions: (1..=15).map(|n| (format!("seed-{n}"), (Some(0), Vec::new()))).collect(),
+                    ..Default::default()
+                };
                 let mut i = 0i64;
                 while !stop_b2.load(Ordering::Relaxed) {
                     i += 1;
@@ -19992,10 +20167,11 @@ mod tests {
                         [],
                         |r| r.get::<_, i64>(0),
                     );
-                    let ok = exec_retry(&serve_conn2, |c| {
+                    let sid = format!("seed-{}", (i % 15) + 1);
+                    let ok = log.write_session(&serve_conn2, &sid, i, |c| {
                         c.execute(
                             "UPDATE sessions SET last_activity = ?1, payload = ?2 WHERE id = ?3",
-                            rusqlite::params![5000 + i, format!("upd-{i}"), format!("seed-{}", (i % 15) + 1)],
+                            rusqlite::params![5000 + i, format!("upd-{i}"), &sid],
                         )?;
                         Ok(())
                     });
@@ -20003,10 +20179,24 @@ mod tests {
                         logins_2.fetch_add(1, Ordering::Relaxed);
                     }
                 }
+                log
             });
 
             // Process A (ephemeral command containers): repeatedly DROP TABLE bloat; VACUUM; CREATE TABLE bloat + re-seed!
-            for round in 0..6usize {
+            // Six rounds, then more until the server has got 5 writes through: how fast the machine is
+            // must not decide the result. After two more minutes the server counts as locked out.
+            let mut give_up_at = None;
+            for round in 0usize.. {
+                if round >= 6 {
+                    let writes = logins_ok.load(Ordering::Relaxed);
+                    if round == 6 {
+                        writes_after_six = writes;
+                    }
+                    if writes >= 5 || Instant::now() > *give_up_at.get_or_insert_with(|| Instant::now() + Duration::from_secs(120)) {
+                        break;
+                    }
+                }
+                rounds = round + 1;
                 let mut cmd_opts = S3VfsOptions::new(prefix);
                 cmd_opts.sync_mode = SyncMode::Strict;
                 cmd_opts.write_lease = true;
@@ -20017,25 +20207,26 @@ mod tests {
                 let cmd_db = S3SqliteDb::open_with_store(store.clone(), cmd_opts).unwrap();
 
                 assert!(
-                    exec_retry(cmd_db.conn(), |c| {
+                    vacuum.retry(cmd_db.conn(), |c| {
                         c.execute_batch("DROP TABLE IF EXISTS bloat;")
                     }),
                     "round {round}: DROP TABLE must succeed"
                 );
                 assert!(
-                    exec_retry(cmd_db.conn(), |c| c.execute_batch("VACUUM;")),
+                    vacuum.retry(cmd_db.conn(), |c| c.execute_batch("VACUUM;")),
                     "round {round}: VACUUM must succeed"
                 );
                 assert!(
-                    exec_retry(cmd_db.conn(), |c| {
+                    vacuum.retry(cmd_db.conn(), |c| {
                         c.execute_batch(
                             "CREATE TABLE bloat (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL);",
                         )
                     }),
                     "round {round}: CREATE TABLE must succeed"
                 );
+                let refused_before: usize = vacuum.refused.values().sum();
                 assert!(
-                    exec_retry(cmd_db.conn(), |c| {
+                    vacuum.retry(cmd_db.conn(), |c| {
                         let tx = c.unchecked_transaction()?;
                         let pad = "B".repeat(3200);
                         for j in 1..=40i64 {
@@ -20048,20 +20239,35 @@ mod tests {
                     }),
                     "round {round}: re-seed bloat must succeed"
                 );
+                refill_refused = vacuum.refused.values().sum::<usize>() - refused_before;
                 let _ = poll_write_lease_unlocked(&cmd_db.state.inner);
                 drop(cmd_db); // Releases lease cleanly like ephemeral container exit!
             }
-            stop.store(true, Ordering::Relaxed);
+            drop(stopping);
+            (login.join().unwrap(), update.join().unwrap(), lease.join().unwrap())
         });
 
         registry().write().remove(&serve_reg);
-        assert!(
-            logins_ok.load(Ordering::Relaxed) >= 5,
-            "serve process must have completed session writes during VACUUM rounds"
+        let writes = logins_ok.load(Ordering::Relaxed);
+        let story = format!(
+            "{writes} server writes ({writes_after_six} after six rounds) in {rounds} rounds and {:.1} s; \
+             the lease record named, ms: {lease_ms:?}; longest pause of a sleeping thread: {longest_pause:?}; \
+             logins refused {:?}, slowest {:?}; updates refused {:?}, slowest {:?}; \
+             vacuum refused {:?}, slowest {:?}",
+            started.elapsed().as_secs_f64(),
+            login.refused,
+            login.slowest,
+            update.refused,
+            update.slowest,
+            vacuum.refused,
+            vacuum.slowest,
         );
+        eprintln!("{story}");
 
+        // The data first, also when the server was locked out. Open the bucket cold.
         let mut v_opts = S3VfsOptions::new(prefix);
         v_opts.warmup_mode = WarmupMode::Off;
+        v_opts.disk_cache_bytes = 0;
         let verifier = S3SqliteDb::open_with_store(store.clone(), v_opts).unwrap();
         let checks: Vec<String> = verifier
             .conn()
@@ -20074,7 +20280,61 @@ mod tests {
         assert_eq!(
             checks,
             vec!["ok".to_string()],
-            "DB corrupted during concurrent VACUUM + sessions index writes: {checks:?}"
+            "DB corrupted during concurrent VACUUM + sessions index writes: {checks:?}\n{story}"
+        );
+
+        // Every acknowledged value is there, seen from the bucket and by the server along the way.
+        let mut wrong = Vec::new();
+        let mut known = HashSet::new();
+        for mut log in [login, update] {
+            for id in log.sessions.keys().cloned().collect::<Vec<_>>() {
+                let found = read_session(verifier.conn(), &id).unwrap();
+                log.check(&id, found.as_ref(), "a cold reader");
+                known.insert(id);
+            }
+            wrong.append(&mut log.wrong);
+        }
+        assert!(wrong.is_empty(), "acknowledged writes are gone or wrong:\n{}\n{story}", wrong.join("\n"));
+
+        // The counts: no row nobody wrote, and both indexes list every row.
+        let ids: Vec<String> = verifier
+            .conn()
+            .prepare("SELECT id FROM sessions NOT INDEXED")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        let strangers: Vec<_> = ids.iter().filter(|id| !known.contains(*id)).collect();
+        assert!(strangers.is_empty(), "rows nobody wrote: {strangers:?}\n{story}");
+        for index in ["sessions_user_id_index", "sessions_last_activity_index"] {
+            let n: i64 = verifier
+                .conn()
+                .query_row(&format!("SELECT COUNT(*) FROM sessions INDEXED BY {index}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, ids.len() as i64, "{index} and the table disagree\n{story}");
+        }
+        // The other process's last refill: 40 rows, each once. A refused try may have landed too.
+        let mut copies = BTreeMap::<String, usize>::new();
+        let mut refill = verifier.conn().prepare("SELECT body FROM bloat").unwrap();
+        for body in refill.query_map([], |r| r.get::<_, String>(0)).unwrap() {
+            *copies.entry(body.unwrap()).or_default() += 1;
+        }
+        let pad = "B".repeat(3200);
+        let last_refill: Vec<String> = (1..=40).map(|j| format!("{pad}-{}-{j}", rounds - 1)).collect();
+        assert!(
+            copies.len() == 40 && last_refill.iter().all(|b| copies.contains_key(b)),
+            "the last refill of bloat is incomplete: {} different rows\n{story}",
+            copies.len()
+        );
+        assert!(
+            copies.values().all(|&n| n <= 1 + refill_refused),
+            "rows of the last refill are there more than once, {refill_refused} tries were refused\n{story}"
+        );
+
+        assert!(
+            writes >= 5,
+            "serve process must have completed session writes during VACUUM rounds: {story}"
         );
     }
 

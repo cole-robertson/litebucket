@@ -45,6 +45,7 @@ jobs:
           --test roadmap_features
           --test shutdown_drain
           --test stray_upload
+          --test takeover
       - name: Rustdoc (-D warnings)
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
