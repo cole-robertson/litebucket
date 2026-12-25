@@ -14337,6 +14337,14 @@ unsafe extern "C" fn main_file_control(
                 }
                 return ffi::SQLITE_NOTFOUND;
             }
+            if name.eq_ignore_ascii_case("synchronous") && !unsafe { *az.add(2) }.is_null() {
+                let value = unsafe { CStr::from_ptr(*az.add(2)) }.to_string_lossy();
+                if turns_sync_off(&value) {
+                    // SQLite would never call `xSync` again, and that is where a commit is uploaded.
+                    warn!(prefix = %state.inner.lock().prefix, "PRAGMA synchronous = {value} is ignored: commits would not reach the bucket");
+                    return ffi::SQLITE_OK; // handled, so SQLite keeps its setting
+                }
+            }
             if name.eq_ignore_ascii_case("litebucket_flush") || name.eq_ignore_ascii_case("s3ltx_flush") {
                 return match flush_connection(file as usize, &state.inner) {
                     // Return SQLITE_NOTFOUND on success so SQLite emits a clean 0-column no-op
@@ -14382,6 +14390,18 @@ unsafe extern "C" fn main_file_control(
         ffi::SQLITE_NOTFOUND
     }))
     .unwrap_or(ffi::SQLITE_IOERR)
+}
+
+/// Whether SQLite takes this value of `PRAGMA synchronous` for `OFF`. As its `getSafetyLevel` does: a
+/// number counts modulo 8, and `7` is off as well.
+fn turns_sync_off(value: &str) -> bool {
+    let value = value.trim();
+    let digits: String = value.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        return ["off", "no", "false"].iter().any(|off| value.eq_ignore_ascii_case(off));
+    }
+    let n = digits.parse::<i32>().unwrap_or(0); // too large for SQLite is 0 as well
+    (n as u8).wrapping_add(1) & 7 <= 1
 }
 
 unsafe extern "C" fn main_sector_size(_file: *mut ffi::sqlite3_file) -> c_int {
