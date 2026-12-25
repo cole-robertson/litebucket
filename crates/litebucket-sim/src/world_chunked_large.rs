@@ -6,9 +6,11 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use litebucket_cas::BlockingObjectStore;
 use litebucket_vfs::{
-    EncryptionKey, S3SqliteDb, S3VfsOptions, SyncMode, VfsMutantHooks,
-    rekey_prefix_with_store_hooks, restore_in_place_with_store,
+    EncryptionKey, S3SqliteDb, S3VfsOptions, SnapshotManifest, SyncMode, VfsMutantHooks,
+    decode_boot_pack, pull_sqlite_file_with_store_opts, rekey_prefix_with_store_hooks,
+    restore_in_place_with_store,
 };
 
 use crate::rng::{SimRng, TraceLog};
@@ -38,6 +40,39 @@ fn open_node(
     Ok(db)
 }
 
+/// Readers put the pages of a boot pack straight into their cache, so each one must be exactly the
+/// page of the snapshot the pack belongs to.
+fn verify_boot_pack(
+    s3: &Arc<SimulatedS3>,
+    enc_key: Option<&EncryptionKey>,
+) -> Result<(), String> {
+    let store = s3.oracle_view();
+    let Ok(raw) = store.get_object(&format!("{PREFIX}/manifest.json")) else {
+        return Ok(());
+    };
+    let m: SnapshotManifest = serde_json::from_slice(&raw.body).map_err(|e| e.to_string())?;
+    let Some(pack_key) = m.boot_pack_key else {
+        return Ok(());
+    };
+    let raw = store.get_object(&pack_key).map_err(|e| e.to_string())?;
+    let pack = decode_boot_pack(&raw.body, m.page_size, m.snapshot_txid, enc_key, enc_key.is_some())
+        .map_err(|e| e.to_string())?;
+    let path = std::env::temp_dir().join(format!("lb-sim-pack-{}", uuid::Uuid::new_v4().simple()));
+    let pulled =
+        pull_sqlite_file_with_store_opts(store, PREFIX, &path, Some(m.snapshot_txid), enc_key.cloned());
+    let file = std::fs::read(&path);
+    let _ = std::fs::remove_file(&path);
+    pulled.map_err(|e| e.to_string())?;
+    let file = file.map_err(|e| e.to_string())?;
+    let ps = m.page_size as usize;
+    for (pg, page) in &pack {
+        if file.chunks(ps).nth(*pg as usize - 1) != Some(page.as_slice()) {
+            return Err(format!("page {pg} of {pack_key} is not the snapshot's page"));
+        }
+    }
+    Ok(())
+}
+
 fn verify_oracle(
     s3: &Arc<SimulatedS3>,
     enc_key: Option<EncryptionKey>,
@@ -45,6 +80,9 @@ fn verify_oracle(
     step_label: &str,
     violations: &mut Vec<String>,
 ) {
+    if let Err(e) = verify_boot_pack(s3, enc_key.as_ref()) {
+        violations.push(format!("{step_label}: BOOT_PACK_WRONG ({e})"));
+    }
     let mut opts = S3VfsOptions::new(PREFIX);
     opts.encryption_key = enc_key;
     opts.snapshot_chunk_pages = 8;
