@@ -105,6 +105,10 @@ impl BlockingObjectStore for Node {
             .map(|(key, (body, etag))| ListedObject { key: key.clone(), size: body.len() as u64, etag: etag.clone() })
             .collect())
     }
+    /// Overlays only start from a bucket that they would know again.
+    fn bucket_scope(&self) -> Option<String> {
+        Some(format!("{} {}", std::process::id(), self.bucket.prefix))
+    }
     fn metrics_snapshot(&self) -> S3MetricsSnapshot {
         litebucket_cas::S3Metrics::default().snapshot()
     }
@@ -778,4 +782,34 @@ fn every_point_in_time_of_a_busy_history() {
             });
         }
     });
+}
+
+/// Without a number, an overlay takes the newest version. With one, exactly that, or none is created.
+#[test]
+fn an_overlay_starts_at_the_newest_or_at_exactly_its_txid() {
+    use litebucket_vfs::{OverlayOptions, OverlaySession};
+    let bucket = bucket();
+    let db = open(&bucket, Who::Other, STRICT, |_| {});
+    db.conn().execute_batch(TABLE).unwrap();
+    let mut versions = Versions::new();
+    for i in 1..=3 {
+        insert(db.conn(), "w", i, 1).unwrap();
+        versions.insert(db.current_txid(), (now_ms(), dump(db.conn())));
+    }
+    let head = db.current_txid();
+    let dir = std::env::temp_dir().join(format!("litebucket-overlay-pin-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut files = 0;
+    let mut overlay = |txid: Option<u64>| {
+        files += 1;
+        let path = dir.join(format!("{files}.lbo"));
+        let opts = OverlayOptions { source: format!("litebucket://{}", bucket.prefix), txid, ..Default::default() };
+        let made = OverlaySession::create_with_store(&path, opts, store(&bucket), None);
+        assert_eq!(made.is_ok(), path.exists(), "{txid:?}");
+        made.map(|session| dump(session.conn())).map_err(|e| e.to_string())
+    };
+    assert!(overlay(None).unwrap() == versions[&head].1);
+    assert!(overlay(Some(head - 1)).unwrap() == versions[&(head - 1)].1);
+    assert!(overlay(Some(head + 1)).unwrap_err().contains("doesn't exist yet"));
+    let _ = std::fs::remove_dir_all(&dir);
 }
