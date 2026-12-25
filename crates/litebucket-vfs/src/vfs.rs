@@ -1471,6 +1471,62 @@ struct FastReadState {
     shared_cache: Option<(u64, SharedRamCache)>,
 }
 
+/// What a reload replaces, to put back when it fails.
+struct LoadedIndex {
+    page_index: PageIndex,
+    page_size: usize,
+    commit_pages: u32,
+    current_txid: u64,
+    last_compacted_txid: u64,
+    last_committed_change_counter: Option<u32>,
+    pager_reset_gen: u64,
+    encryption_key: Option<EncryptionKey>,
+    manifest_wrapped_dek: Option<WrappedDek>,
+    manifest_dek_persisted: bool,
+    last_manifest_etag: Option<(String, u64)>,
+    last_manifest_db_checksum: Option<(u64, u64)>,
+    base_manifest_override: Option<SnapshotManifest>,
+}
+
+impl LoadedIndex {
+    fn take(db: &mut DbInner) -> Self {
+        Self {
+            page_index: std::mem::replace(&mut db.page_index, PageIndex::new(db.page_size)),
+            page_size: db.page_size,
+            commit_pages: db.commit_pages,
+            current_txid: db.current_txid,
+            last_compacted_txid: db.last_compacted_txid,
+            last_committed_change_counter: db.last_committed_change_counter,
+            pager_reset_gen: db.pager_reset_gen,
+            encryption_key: db.encryption_key.clone(),
+            manifest_wrapped_dek: db.manifest_wrapped_dek.clone(),
+            manifest_dek_persisted: db.manifest_dek_persisted,
+            last_manifest_etag: db.last_manifest_etag.clone(),
+            last_manifest_db_checksum: db.last_manifest_db_checksum,
+            base_manifest_override: db.base_manifest_override.clone(),
+        }
+    }
+
+    fn put_back(self, db: &mut DbInner) {
+        db.page_index = self.page_index;
+        db.page_size = self.page_size;
+        db.dirty_pages.set_page_size(self.page_size);
+        db.commit_pages = self.commit_pages;
+        db.current_txid = self.current_txid;
+        db.last_compacted_txid = self.last_compacted_txid;
+        db.last_committed_change_counter = self.last_committed_change_counter;
+        db.pager_reset_gen = self.pager_reset_gen;
+        db.dirty_pages.set_encryption_key(self.encryption_key.clone());
+        db.encryption_key = self.encryption_key;
+        db.manifest_wrapped_dek = self.manifest_wrapped_dek;
+        db.manifest_dek_persisted = self.manifest_dek_persisted;
+        db.last_manifest_etag = self.last_manifest_etag;
+        db.last_manifest_db_checksum = self.last_manifest_db_checksum;
+        db.base_manifest_override = self.base_manifest_override;
+        db.sync_fast_read();
+    }
+}
+
 struct DbInner {
     local: Option<overlay::LocalLayer>,
     s3: Arc<dyn BlockingObjectStore>,
@@ -1555,6 +1611,9 @@ struct DbInner {
     compactions: u64,
     gc_deleted_files: u64,
     fenced: bool,
+    /// The last look at the bucket failed, so other nodes may be ahead of this one, whatever the
+    /// write lease says. A commit then checks the manifest even with a fresh lease.
+    may_be_behind: bool,
     fenced_events: u64,
     stale_pcache_blocks: u64,
     lease_handoffs: u64,
@@ -1886,10 +1945,28 @@ impl DbInner {
     /// Cold-boot index load: reads manifest (if present and compatible with pin_txid) + any newer LTX headers.
     /// For chunked snapshots (`manifest.chunks` non-empty), ZERO snapshot chunk headers need to be
     /// fetched on cold boot — O(1) RAM page table & 2 WAN RTTs even on a 9 GB–100 GB database!
+    ///
+    /// All or nothing: when a reload fails, an open handle still has the version it had before.
     fn load_initial_index(&mut self) -> Result<(), VfsError> {
-        let had_prior_state = self.current_txid > 0 || self.commit_pages > 0;
-        self.page_index.clear();
-        self.cache.clear();
+        let before = LoadedIndex::take(self);
+        let had_prior_state = before.current_txid > 0 || before.commit_pages > 0;
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.load_index(had_prior_state)
+        }));
+        if matches!(res, Ok(Ok(()))) {
+            // Anything fetched before this reload is older than it.
+            self.pending_refresh = None;
+        } else {
+            before.put_back(self);
+        }
+        res.unwrap_or_else(|panic| {
+            self.cache.clear(); // it may hold pages of both versions
+            std::panic::resume_unwind(panic)
+        })
+    }
+
+    /// Pages in L1 belong to the version before until the new index is complete.
+    fn load_index(&mut self, had_prior_state: bool) -> Result<(), VfsError> {
         self.last_committed_change_counter = None;
         self.current_txid = 0;
         self.commit_pages = 0;
@@ -2094,6 +2171,7 @@ impl DbInner {
                 // Under `WarmupMode::Auto`, respect shared L1 headroom so a cold tenant never
                 // thrashes live tenants on a saturated multi-tenant RAM pool.
                 let boot_pack_has_headroom = self.warmup_mode != WarmupMode::Auto
+                    || had_prior_state // a reload: our own pages are about to make room
                     || self.cache.available_bytes(m.page_size as usize) >= (m.page_size as usize);
                 if !warmed_from_manifest
                     && self.warmup_mode != WarmupMode::Off
@@ -2279,6 +2357,9 @@ impl DbInner {
             }
         }
 
+        // The new index is complete: L1 can let go of the version before.
+        self.cache.clear();
+
         // Hydrate L1 (and L2) directly from the 1-RTT B-tree spine `boot_pack` (if fetched in Wave 2)
         // for any page whose current `page_index` entry still belongs to `txid <= bp_txid`!
         if let Some((raw_bp, bp_ps, bp_txid)) = boot_pack_raw
@@ -2393,7 +2474,19 @@ impl DbInner {
         self.catch_up_inner_opts(false)
     }
 
+    /// When this fails, the handle still has its last good version.
     fn catch_up_inner_opts(&mut self, check_manifest: bool) -> Result<u64, VfsError> {
+        let res = self.catch_up_frames(check_manifest);
+        if let Err(ref e) = res
+            && !self.may_be_behind
+        {
+            warn!(prefix = %self.prefix, txid = self.current_txid, error = %e, "can't catch up; staying at the last good version");
+        }
+        self.may_be_behind = res.is_err();
+        res
+    }
+
+    fn catch_up_frames(&mut self, check_manifest: bool) -> Result<u64, VfsError> {
         let old_txid = self.current_txid;
         let ltx_prefix = self.ltx_prefix();
         let start_after = if self.current_txid > 0 {
@@ -2442,7 +2535,10 @@ impl DbInner {
         // via 0-byte `If-None-Match` (`304 Not Modified`) so a compaction/GC/restore that removed
         // all `ltx/` files <= `snapshot_txid` is NEVER missed!
         if !has_gap && items.is_empty() && check_manifest && self.pin_txid.is_none() {
-            let manifest_obj = if let Some((ref etag, _)) = self.last_manifest_etag {
+            // An ETag from ahead of this index is a version whose reload failed: a `304` would hide it.
+            let manifest_obj = if let Some((ref etag, snapshot_txid)) = self.last_manifest_etag
+                && snapshot_txid <= self.current_txid
+            {
                 match self.s3.get_object_if_none_match(&self.manifest_key(), etag) {
                     Ok(opt) => opt,
                     Err(S3Error::NotFound(_)) => None,
@@ -2470,7 +2566,13 @@ impl DbInner {
         if has_gap {
             // Intermediate LTX files were compacted & GC'd by another container: reload from the
             // latest snapshot manifest + tail LTX frames so zero history is ever skipped!
-            self.load_initial_index()?;
+            if let Err(e) = self.load_initial_index() {
+                if self.auto_refresh_on_lock && self.refresh_interval_ms == 0 {
+                    // Every read has to be fresh: none until a reload succeeds.
+                    self.pending_refresh = Some(PendingRemoteRefresh::NeedsReload);
+                }
+                return Err(e);
+            }
             return Ok(self.current_txid.saturating_sub(old_txid).max(1));
         }
 
@@ -8558,7 +8660,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         let s3 = Arc::clone(&g.s3);
         let prefix = g.prefix.clone();
         let prev_manifest_etag = g.last_manifest_etag.clone();
-        let lease_deadline = if g.write_lease_enabled {
+        let lease_deadline = if g.write_lease_enabled && !g.may_be_behind {
             g.lease_held_until
         } else {
             None
@@ -8612,7 +8714,8 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         // When we hold a fresh distributed write lease (well within safety margin), no peer can
         // compact/GC ahead of us — saving a full WAN RTT (1-RTT Strict commits!). Otherwise, verify
         // `manifest.snapshot_txid < next_txid` via conditional `304 Not Modified` GET so a paused
-        // zombie can never hide a ghost LTX behind a compacted snapshot.
+        // zombie can never hide a ghost LTX behind a compacted snapshot. A handle that couldn't
+        // catch up verifies too: a peer may have moved on without the lease.
         let verified_res: Result<(), VfsError> = match seed_res {
             Err(e) => Err(e),
             Ok(()) => match put_commit_ltx_resolving_ambiguity(
@@ -8683,6 +8786,9 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                 g.writer_base_commits = Some(g.commits);
                 g.flushes += 1;
                 g.fenced = false;
+                if lease_deadline.is_none() {
+                    g.may_be_behind = false; // the manifest was checked
+                }
                 g.last_write_at = Some(Instant::now());
                 g.standby_unchanged_polls = 0;
                 g.maybe_auto_compact();
@@ -9062,7 +9168,7 @@ fn flush_staged_unlocked_impl(
         }
         let key = g.ltx_key(next_txid);
         let mkey = g.manifest_key();
-        let lease_deadline = if g.write_lease_enabled {
+        let lease_deadline = if g.write_lease_enabled && !g.may_be_behind {
             g.lease_held_until
         } else {
             None
@@ -9146,6 +9252,9 @@ fn flush_staged_unlocked_impl(
             g.current_txid = next_txid;
             g.flushes += 1;
             g.fenced = false;
+            if lease_deadline.is_none() {
+                g.may_be_behind = false; // the manifest was checked
+            }
             g.pending_ambiguous_flush = None;
             if g.staged_pages.is_empty() && g.flushing_pages.is_empty() {
                 g.staged_since = None;
@@ -11644,6 +11753,7 @@ impl DbInner {
             compactions: 0,
             gc_deleted_files: 0,
             fenced: false,
+            may_be_behind: false,
             fenced_events: 0,
             stale_pcache_blocks: 0,
             lease_handoffs: 0,
@@ -13206,7 +13316,8 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                     }
                     if needs_reload_sync && g.pin_txid.is_none() {
                         g.pending_refresh = None;
-                        if g.load_initial_index().is_err() {
+                        if let Err(e) = g.load_initial_index() {
+                            set_last_vfs_error(format!("refresh before read failed: {e}"));
                             g.pending_refresh = Some(PendingRemoteRefresh::NeedsReload);
                             g.sync_fast_read();
                             return ffi::SQLITE_BUSY;
@@ -13222,8 +13333,12 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                     && g.flushing_pages.is_empty()
                 {
                     if (force_fence_catchup || g.refresh_interval_ms == 0) && idle_for_swap {
-                        if !needs_reload_sync {
-                            let _ = g.catch_up_inner_opts(force_fence_catchup);
+                        if !needs_reload_sync
+                            && let Err(e) = g.catch_up_inner_opts(force_fence_catchup)
+                            && g.pending_refresh.is_some()
+                        {
+                            set_last_vfs_error(format!("refresh before read failed: {e}"));
+                            return ffi::SQLITE_BUSY;
                         }
                         None
                     } else if force_fence_catchup || g.refresh_interval_ms == 0 {
@@ -14509,6 +14624,7 @@ fn open_dynamic_uri_state(
         compactions: 0,
         gc_deleted_files: 0,
         fenced: false,
+        may_be_behind: false,
         fenced_events: 0,
         stale_pcache_blocks: 0,
         lease_handoffs: 0,
