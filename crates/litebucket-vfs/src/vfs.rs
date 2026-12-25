@@ -2526,7 +2526,8 @@ impl DbInner {
             if let Some((from, to)) = damaged {
                 return Err(VfsError::S3(S3Error::Config(format!(
                     "this point in time can't be restored: the history of txid {from}..={to} contains an upload \
-                     of a commit that failed. Points before txid {from} and the current version are not affected"
+                     of a commit that failed, or it is healthy and two cleanups ran at the same time. Nothing tells \
+                     the two apart. Points before txid {from} and the current version are not affected"
                 ))));
             }
         }
@@ -5014,7 +5015,11 @@ fn gc_and_rollup_ltx_history_with_config(
             let (t, lvl, ref key) = entry;
             let superseded = match lvl {
                 LtxLevel::L0 => covered_l0_ranges.iter().any(|&(lo, hi)| t >= lo && t <= hi),
-                LtxLevel::L1 => covered_l1_ranges.iter().any(|&(lo, hi)| t >= lo && t <= hi),
+                // Its last commit alone doesn't count: two cleanups at once can leave merged frames that overlap.
+                LtxLevel::L1 => covered_l1_ranges.iter().any(|&(lo, hi)| {
+                    let begins = || fetch_ltx_header_and_index_store(s3.as_ref(), key).map(|(hdr, _)| hdr.min_txid);
+                    t >= lo && t <= hi && begins().is_ok_and(|first| first >= lo)
+                }),
                 LtxLevel::L2 => false,
             };
             if superseded {
@@ -17539,6 +17544,26 @@ mod tests {
             check(&store, &format!("{case}: killed"));
             others.iter().for_each(|&other| clean(&store, other));
             check(&store, &format!("{case}: killed, then the others"));
+        }
+
+        // One merges 2 to 18. The other had still seen 18 on its own, and merges 18 to 29. The next cleanup finds
+        // the first merged upload covered at its end, but only there: 2 to 17 are in no other one.
+        let merged = |from: u64, to: u64, window, hourly| {
+            let view = bucket(&all);
+            view.objects.write().retain(|k, _| k.contains("/ltx/") && (from..=to).contains(&parse_txid_from_key(k).unwrap()));
+            clean(&view, (to, window, hourly));
+            let objects = view.objects.read().clone();
+            assert_eq!(objects.len(), 1, "{from} to {to}: {:?}", objects.keys());
+            objects
+        };
+        let store = bucket(&all);
+        store.objects.write().retain(|k, _| !k.contains("/ltx/") || !(2..=28).contains(&parse_txid_from_key(k).unwrap()));
+        store.objects.write().extend(merged(2, 18, 64, false));
+        store.objects.write().extend(merged(18, 29, 4, true));
+        check(&store, "covered only at its end");
+        for cutoff in [30, 40, 50, 66] {
+            clean(&store, (cutoff, 64, true));
+            check(&store, &format!("covered only at its end, after a cleanup up to {cutoff}"));
         }
         assert!(refused.is_empty(), "{} refused:\n{}", refused.len(), refused.join("\n"));
     }
