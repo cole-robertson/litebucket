@@ -1,0 +1,115 @@
+//! Laravel opens databases through `litebucket-router`. SQLite's temp files (large sorts, temp tables,
+//! `VACUUM`) then went to the operating system's temp folder, readable, also for an encrypted database.
+#![cfg(target_os = "linux")]
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
+
+use bytes::Bytes;
+use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3MetricsSnapshot};
+use litebucket_vfs::rusqlite::Connection;
+use litebucket_vfs::{EncryptionKey, S3SqliteDb, S3VfsOptions, register_router_default_vfs};
+
+#[derive(Default)]
+struct Bucket {
+    objects: Mutex<BTreeMap<String, (Bytes, u64)>>,
+    tag: AtomicU64,
+}
+
+impl Bucket {
+    fn put(&self, key: &str, body: Vec<u8>, ok: impl Fn(Option<u64>) -> bool) -> Result<String, S3Error> {
+        let mut objects = self.objects.lock().unwrap();
+        if !ok(objects.get(key).map(|o| o.1)) {
+            return Err(S3Error::PreconditionFailed(key.into()));
+        }
+        let tag = self.tag.fetch_add(1, SeqCst) + 1;
+        objects.insert(key.into(), (body.into(), tag));
+        Ok(tag.to_string())
+    }
+}
+
+impl BlockingObjectStore for Bucket {
+    fn ensure_bucket(&self) -> Result<(), S3Error> {
+        Ok(())
+    }
+    fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
+        let objects = self.objects.lock().unwrap();
+        let (body, tag) = objects.get(key).ok_or_else(|| S3Error::NotFound(key.into()))?;
+        Ok(ObjectData { body: body.clone(), etag: tag.to_string() })
+    }
+    fn get_range(&self, key: &str, start: u64, end: u64) -> Result<Bytes, S3Error> {
+        let body = self.get_object(key)?.body;
+        Ok(body.slice(start as usize..(end as usize + 1).min(body.len())))
+    }
+    fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+        self.put(key, body, |_| true)
+    }
+    fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+        self.put(key, body, |tag| tag.is_none())
+    }
+    fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error> {
+        self.put(key, body, |tag| tag.is_some_and(|t| t.to_string() == etag))
+    }
+    fn delete_object(&self, key: &str) -> Result<(), S3Error> {
+        self.objects.lock().unwrap().remove(key);
+        Ok(())
+    }
+    fn list_prefix(&self, prefix: &str) -> Result<Vec<ListedObject>, S3Error> {
+        let objects = self.objects.lock().unwrap();
+        Ok(objects
+            .iter()
+            .filter(|(key, _)| key.starts_with(prefix))
+            .map(|(key, (body, tag))| ListedObject {
+                key: key.clone(),
+                size: body.len() as u64,
+                etag: tag.to_string(),
+            })
+            .collect())
+    }
+    fn metrics_snapshot(&self) -> S3MetricsSnapshot {
+        S3MetricsSnapshot {
+            bytes_downloaded: 0,
+            bytes_uploaded: 0,
+            get_requests: 0,
+            range_requests: 0,
+            put_requests: 0,
+            delete_requests: 0,
+            retries: 0,
+            precondition_failures: 0,
+        }
+    }
+    fn reset_metrics(&self) {}
+}
+
+const MARKER: &str = "plaintext-marker-";
+
+/// Opens the database the way a driver without a VFS name does, and fills a temp table that is larger
+/// than SQLite's cache for it. Returns whether an open file of this process then contains its rows.
+fn rows_are_readable_on_disk(prefix: &str, key: Option<EncryptionKey>) -> bool {
+    let mut o = S3VfsOptions::new(prefix);
+    o.encryption_key = key;
+    let db = S3SqliteDb::open_with_store(Arc::new(Bucket::default()), o).unwrap();
+    db.conn().execute_batch("CREATE TABLE t(v TEXT)").unwrap();
+    let c = Connection::open(db.conn().path().unwrap()).unwrap();
+    c.execute_batch(&format!(
+        "PRAGMA temp.cache_size = 5;
+         CREATE TEMP TABLE secret AS
+         WITH RECURSIVE i(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM i WHERE n<5000)
+         SELECT '{MARKER}' || n || hex(randomblob(100)) AS v FROM i;"
+    ))
+    .unwrap();
+    assert_eq!(c.query_row("SELECT count(*) FROM secret", [], |r| r.get::<_, i64>(0)).unwrap(), 5000);
+    std::fs::read_dir("/proc/self/fd").unwrap().flatten().any(|fd| {
+        let is_file = std::fs::metadata(fd.path()).is_ok_and(|m| m.is_file());
+        is_file && std::fs::read(fd.path()).unwrap().windows(MARKER.len()).any(|w| w == MARKER.as_bytes())
+    })
+}
+
+#[test]
+fn temp_files_of_an_encrypted_database_never_reach_the_disk() {
+    register_router_default_vfs();
+    // Without a key they do, which shows that the search finds them.
+    assert!(rows_are_readable_on_disk("plain", None));
+    assert!(!rows_are_readable_on_disk("secret", Some(EncryptionKey::from_bytes([7; 32]))));
+}
