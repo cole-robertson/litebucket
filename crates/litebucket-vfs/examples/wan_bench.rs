@@ -7,7 +7,7 @@
 //! 1. Cold boot (40ms WAN RTT): 160 KB inline LZ4 DB & 10 MB chunked DB (open + first point query)
 //! 2. Multi-core warm L1 read scaling (1 / 4 / 8 / 16 threads hitting VFS `main_read` L1 RAM)
 //! 3. Cold sequential scan throughput (40ms WAN RTT, 4 MB DB, adaptive readahead + pipelining)
-//! 4. Concurrent writes under 40ms WAN RTT: `Strict` (1t & 8t) vs `GroupCommitPool` (8t) vs `Batched` (8t)
+//! 4. Concurrent writes under 40ms WAN RTT: `Strict` (1t & 8t) vs `Batched` (8t)
 //! 5. OLTP delta upload payload size (100 session updates)
 
 use std::collections::BTreeMap;
@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3MetricsSnapshot};
 use litebucket_vfs::{
-    GroupCommitConfig, GroupCommitPool, S3SqliteDb, S3VfsOptions, SharedRamCache, SyncMode,
+    S3SqliteDb, S3VfsOptions, SharedRamCache, SyncMode,
     WarmupMode,
 };
 use parking_lot::RwLock;
@@ -555,68 +555,7 @@ fn bench_concurrent_writes(rtt_ms: u64) -> serde_json::Value {
         })
     };
 
-    // B. SyncMode::Strict + GroupCommitPool (8 concurrent tasks, 40 total commits over 40ms WAN RTT)
-    let strict_group_8t = {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
-            .enable_all()
-            .build()
-            .unwrap();
-        let store = WanSimStore::new(rtt_ms);
-        let prefix = "bench/write-group-8t";
-        let mut opts = S3VfsOptions::new(prefix);
-        opts.sync_mode = SyncMode::Strict;
-        opts.auto_refresh_on_lock = false;
-        let db = S3SqliteDb::open_with_store(dyn_store(&store), opts).unwrap();
-        db.conn()
-            .execute_batch("CREATE TABLE ev (id INTEGER PRIMARY KEY, body TEXT);")
-            .unwrap();
-        store.reset_metrics();
-        let pool = Arc::new(GroupCommitPool::spawn(
-            db,
-            GroupCommitConfig {
-                max_batch_size: 32,
-                flush_window: Duration::from_millis(5),
-                ..Default::default()
-            },
-        ));
-        let t0 = Instant::now();
-        rt.block_on(async {
-            let mut tasks = Vec::new();
-            for w in 0..8usize {
-                let p = Arc::clone(&pool);
-                tasks.push(tokio::spawn(async move {
-                    for k in 0..5usize {
-                        let id = (w * 100 + k) as i64;
-                        p.write(move |conn| {
-                            conn.execute(
-                                "INSERT INTO ev VALUES (?1, ?2)",
-                                rusqlite::params![id, format!("gc-event-{id}-{}", "g".repeat(120))],
-                            )?;
-                            Ok(serde_json::Value::Null)
-                        })
-                        .await
-                        .unwrap();
-                    }
-                }));
-            }
-            for t in tasks {
-                t.await.unwrap();
-            }
-        });
-        let secs = t0.elapsed().as_secs_f64();
-        let m = store.metrics_snapshot();
-        serde_json::json!({
-            "mode": "strict_group_commit_8t",
-            "commits": 40,
-            "elapsed_ms": (secs * 1000.0 * 10.0).round() / 10.0,
-            "tps": (40.0 / secs * 10.0).round() / 10.0,
-            "s3_puts": m.put_requests,
-            "bytes_up": m.bytes_uploaded,
-        })
-    };
-
-    // C. SyncMode::Batched (8 concurrent threads, 200 commits + final flush over 40ms WAN RTT)
+    // B. SyncMode::Batched (8 concurrent threads, 200 commits + final flush over 40ms WAN RTT)
     let batched_8t = {
         let store = WanSimStore::new(rtt_ms);
         let prefix = "bench/write-batched-8t";
@@ -670,7 +609,6 @@ fn bench_concurrent_writes(rtt_ms: u64) -> serde_json::Value {
         "rtt_ms": rtt_ms,
         "strict_1t": strict_1t,
         "strict_1t_leased": strict_1t_leased,
-        "strict_group_commit_8t": strict_group_8t,
         "batched_8t": batched_8t,
     })
 }
