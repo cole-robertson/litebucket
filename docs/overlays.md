@@ -126,3 +126,22 @@ Save states append one small record on a fresh sector and share an in-memory pag
 A repeat RustFS run on another worker took 33.64 ms to mount and 39.20 ms to diff. Checkpoint, reset and rewind medians were 1.07, 1.09 and 1.17 ms respectively. The four writers and three-row review downloaded 55,872 bytes after the initial mount. The overlay and upload byte counts matched the first run. A third run after the batch GC integration measured 128.82 ms for creation, 32.65 ms for the diff and 1.65 / 1.58 / 1.55 ms for the three save-state medians. A cold mount can exceed 100 ms even on loopback.
 
 A preview reserves its manifest with a conditional write. A reader arriving before the final conditional replacement fails closed. A collector announces candidate chunks before checking for late pins. A publisher checks for those announcements and missing chunks after installing pins. An interrupted publication can leave reservations and pins. Run `gc-branches` after TTL expiry. If a collector dies, a stale `snapshots/.retiring/` record blocks publication of its listed chunks until the operator confirms the collector has stopped and retires the stale record.
+
+### Multi-GB scale proof (2.04 GiB, 131 × 16 MiB chunks)
+
+Run `LITEBUCKET_SCALE_GB=2 scripts/bench-overlay-scale-rustfs.sh` to benchmark a release build against loopback RustFS 1.1.0 with a tight **16 MiB shared L2 disk ring** and **32 MiB L1 RAM cache**. The source holds a 200,000-row (~330 MiB) indexed `records` table alongside ~1.7 GiB of `archive_blobs` across 131 dense 16 MiB chunks:
+
+| Measurement (2.04 GiB DB, 131 chunks) | Result |
+| --- | ---: |
+| Source SQLite bytes | 2,190,213,120 (2.04 GiB) |
+| Cold overlay mount (1 GET, `34.3 KiB` downloaded) | 56.7 ms |
+| First cold indexed point query (`records.id = 150000`) | 14.2 ms |
+| Overlay file size after 3 edits in 330 MiB `records` table | 36,940 B (36.1 KiB) |
+| O(dirty) `diff_overlay` (B-tree rowid narrowing + 1.7 GiB table skipped) | 14.0 ms (`28.7 KiB` downloaded) |
+| `freeze_overlay` w/ 330 MiB unindexed `--validate-sql` scan (adaptive readahead) | 7.89 s (down from 171.2 s with `readahead=1`) |
+| Delta `push-overlay` preview upload | 116.3 ms (`86.0 KiB` uploaded) |
+| Checkpoint / rewind on 2.04 GiB overlay | 3.91 ms / 3.97 ms |
+| 4 concurrent worktrees × 400 cold reads under 16 MiB L2 eviction | 2.73 s (0 PUT/DELETE to source) |
+| Live moving-prod 3-way column merge (incl. 330 MiB invariant scan) | 2.63 s |
+
+Remote overlay mounts use LiteBucket's adaptive sequential readahead (`1 → 8 → 32 → 128 → 256` pages with async HTTP/2 pipelining): random point lookups and O(dirty) diffs fetch single 4 KiB pages, while full-table invariant scans or `materialize` ramp into pipelined chunk Range GETs (~22× faster than single-page fetching).
