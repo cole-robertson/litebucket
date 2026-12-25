@@ -428,6 +428,11 @@ fn damage_in_a_shortened_database_is_still_found() {
             wrong.db_checksum = wrong.db_checksum.map(|sum| sum ^ 1);
             b.put_manifest(&wrong);
             damage("a wrong checksum".into(), b);
+            let b = good.copy();
+            let mut no_offset = m.clone();
+            no_offset.chunks.last_mut().unwrap().data_offset = 0;
+            b.put_manifest(&no_offset);
+            damage("a last chunk with data_offset 0".into(), b);
         }
     }
     println!("accepted: {} of {}", accepted.len(), 2 * tried);

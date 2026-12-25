@@ -226,7 +226,7 @@ impl PageIndex {
     /// This index from before its last chunk was cut off, and the last page it has then.
     pub fn uncut(&self) -> Option<(Self, u32)> {
         let last = self.chunks.last()?;
-        let stored = u32::try_from((last.data_offset - LTX_HEADER_SIZE as u64) / 4).ok()?;
+        let stored = u32::try_from(last.data_offset.checked_sub(LTX_HEADER_SIZE as u64)? / 4).ok()?;
         if stored <= last.page_count || stored > self.chunk_pages {
             return None;
         }
