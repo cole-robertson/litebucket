@@ -20583,6 +20583,231 @@ mod tests {
             .unwrap()
     }
 
+    /// Every page in this database's RAM cache must be the page the bucket holds, and none may lie
+    /// past the end of the file.
+    fn assert_cache_matches_bucket(db: &S3SqliteDb, bucket: &Arc<MemStore>, prefix: &str, step: &str) {
+        let truth = S3SqliteDb::open_with_store(bucket.clone(), S3VfsOptions::new(prefix)).unwrap();
+        let mut truth = truth.state.inner.lock();
+        let g = db.state.inner.lock();
+        assert_eq!((g.current_txid, g.commit_pages), (truth.current_txid, truth.commit_pages), "{step}");
+        let cached = g.cache.cached_pgnos();
+        assert!(cached.len() > 3, "{step}: nothing cached, so nothing was checked");
+        for pgno in cached {
+            assert!(pgno <= g.commit_pages, "{step}: page {pgno} is past the end ({})", g.commit_pages);
+            let want = truth.read_page_for(pgno, false).unwrap();
+            assert!(g.cache.peek_with(pgno, |p| p == want).unwrap(), "{step}: stale page {pgno}");
+        }
+    }
+
+    /// A page that stays in RAM after its database shrank comes back as a wrong page once the file
+    /// grows over it. Shrink and regrow through every path that moves the end of the file, on both
+    /// kinds of RAM cache, in the writer and in a second node that only reloads.
+    #[test]
+    fn shrink_then_regrow_never_serves_a_page_from_before_the_shrink() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Route {
+            Strict,
+            AutoVacuum,
+            IncrementalVacuum,
+            Batched,
+            HugeChunkCommit,
+            LostResponse,
+            Compacted,
+        }
+        use Route::*;
+        for route in [
+            Strict, AutoVacuum, IncrementalVacuum, Batched, HugeChunkCommit, LostResponse, Compacted,
+        ] {
+            for shared in [true, false] {
+                let prefix = &format!("shrink-{route:?}-{shared}");
+                let bucket = Arc::new(MemStore::default());
+                let faulty = Arc::new(CommitPutFaultStore::new(Arc::clone(&bucket)));
+                let opts = || {
+                    let mut o = S3VfsOptions::new(prefix);
+                    o.cache_pages = 4096;
+                    o.shared_ram_cache = shared.then(|| SharedRamCache::new(16 << 20));
+                    o.refresh_interval_ms = 0;
+                    if matches!(route, Batched | LostResponse) {
+                        o.sync_mode = SyncMode::Batched;
+                        o.flush_interval_ms = 0;
+                        o.flush_max_pages = 0;
+                        o.write_lease = false;
+                    }
+                    if route == HugeChunkCommit {
+                        o.snapshot_chunk_pages = 32;
+                    }
+                    o
+                };
+                let db = S3SqliteDb::open_with_store(faulty.clone(), opts()).unwrap();
+                let mode = match route {
+                    AutoVacuum => "FULL",
+                    IncrementalVacuum => "INCREMENTAL",
+                    _ => "NONE",
+                };
+                db.conn()
+                    .execute_batch(&format!(
+                        "PRAGMA auto_vacuum={mode};
+                         CREATE TABLE keep (id INTEGER PRIMARY KEY, v TEXT);
+                         CREATE TABLE big (id INTEGER PRIMARY KEY, v TEXT);"
+                    ))
+                    .unwrap();
+                let fill = |table: &str, tag: &str, rows: i64| {
+                    let tx = db.conn().unchecked_transaction().unwrap();
+                    for i in 0..rows {
+                        let v = format!("{tag}-{i}-").repeat(250);
+                        tx.execute(&format!("INSERT INTO {table} (v) VALUES (?1)"), [&v]).unwrap();
+                    }
+                    tx.commit().unwrap();
+                };
+                let flush = || {
+                    if route == LostResponse {
+                        // The PUT lands and its answer is lost; the next flush finds our own bytes.
+                        faulty.arm(2, 1);
+                        assert!(db.flush().is_err());
+                        assert!(db.state.inner.lock().pending_ambiguous_flush.is_some());
+                        faulty.arm(0, 0);
+                        db.flush().unwrap();
+                        assert_eq!(db.state.inner.lock().pending_ambiguous_flush, None);
+                    } else if route == Batched {
+                        db.flush().unwrap();
+                    }
+                };
+                fill("keep", "keep", 100);
+                fill("big", "old", 300);
+                flush();
+                let mut follower = S3SqliteDb::open_with_store(bucket.clone(), opts()).unwrap();
+                let read_all = |c: &Connection| -> String {
+                    c.query_row(
+                        "SELECT (SELECT count(*) || ':' || total(length(v)) || max(v) FROM keep) ||
+                                (SELECT count(*) || ':' || total(length(v)) || ifnull(max(v), '') FROM big)",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap()
+                };
+                // The pragma frees one page per step, so it has to be stepped to its end.
+                let incremental_vacuum = || {
+                    let mut st = db.conn().prepare("PRAGMA incremental_vacuum").unwrap();
+                    let mut rows = st.query([]).unwrap();
+                    while rows.next().unwrap().is_some() {}
+                };
+                for round in 0..3 {
+                    let step = |what: &str| format!("{prefix}, round {round}, {what}");
+                    read_all(&db.open_pooled_conn().unwrap());
+                    read_all(follower.conn());
+                    let before = db.stats().commit_pages;
+                    assert!(db.state.inner.lock().cache.contains(before), "{}", step("cache is cold"));
+
+                    // A shrink that is rolled back must leave the end where it was.
+                    let tx = db.conn().unchecked_transaction().unwrap();
+                    tx.execute_batch("DELETE FROM big;").unwrap();
+                    incremental_vacuum();
+                    tx.rollback().unwrap();
+                    assert_eq!(db.stats().commit_pages, before);
+                    assert_cache_matches_bucket(&db, &bucket, prefix, &step("rollback"));
+
+                    db.conn().execute_batch("DELETE FROM big;").unwrap();
+                    match route {
+                        AutoVacuum => {}
+                        IncrementalVacuum => incremental_vacuum(),
+                        // A batched commit that shrinks uploads at once. Lose that answer: the
+                        // writer gives up, and has to reload what it wrote itself.
+                        LostResponse => {
+                            db.flush().unwrap();
+                            faulty.arm(2, 1);
+                            assert!(db.conn().execute_batch("VACUUM;").is_err());
+                            faulty.arm(0, 0);
+                            assert_eq!(db.stats().commit_pages, before);
+                            db.state.inner.lock().catch_up_inner().unwrap();
+                        }
+                        _ => db.conn().execute_batch("VACUUM;").unwrap(),
+                    }
+                    if route == Compacted {
+                        db.compact().unwrap();
+                    }
+                    let after = db.stats().commit_pages;
+                    assert!(after < before / 2, "{}: {before} -> {after}", step("did not shrink"));
+                    read_all(&db.open_pooled_conn().unwrap());
+                    assert_cache_matches_bucket(&db, &bucket, prefix, &step("shrink"));
+                    follower.catch_up().unwrap();
+                    read_all(follower.conn());
+                    assert_cache_matches_bucket(&follower, &bucket, prefix, &step("follower shrink"));
+
+                    fill("big", &format!("new{round}"), 340);
+                    flush();
+                    assert!(db.stats().commit_pages > before / 2 + after / 2, "{}", step("did not regrow"));
+                    follower.catch_up().unwrap();
+                    let fresh = S3SqliteDb::open_with_store(bucket.clone(), S3VfsOptions::new(prefix)).unwrap();
+                    let want = read_all(fresh.conn());
+                    for (who, c) in [
+                        ("writer", &db.open_pooled_conn().unwrap()),
+                        ("follower", follower.conn()),
+                    ] {
+                        assert_eq!(read_all(c), want, "{}", step(who));
+                        let ok: String =
+                            c.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+                        assert_eq!(ok, "ok", "{}", step(who));
+                    }
+                    assert_cache_matches_bucket(&db, &bucket, prefix, &step("regrow"));
+                    assert_cache_matches_bucket(&follower, &bucket, prefix, &step("follower regrow"));
+                }
+                if route == HugeChunkCommit {
+                    assert!(db.stats().snapshot_chunks > 1, "the chunk path never ran");
+                }
+            }
+        }
+    }
+
+    /// The same for a shrink that loses its race: another node's commit takes the txid, ours is
+    /// fenced, and the pages both sides had cached must still be right after the reload.
+    #[test]
+    fn fenced_shrink_leaves_no_page_past_the_end() {
+        let prefix = "shrink-fenced";
+        let bucket = Arc::new(MemStore::default());
+        let open = || {
+            let mut o = S3VfsOptions::new(prefix);
+            o.shared_ram_cache = Some(SharedRamCache::new(16 << 20));
+            o.write_lease = false;
+            o.auto_refresh_on_lock = false;
+            S3SqliteDb::open_with_store(bucket.clone(), o).unwrap()
+        };
+        let mut a = open();
+        a.conn().execute_batch("CREATE TABLE big (id INTEGER PRIMARY KEY, v TEXT);").unwrap();
+        a.conn()
+            .execute_batch(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<150)
+                 INSERT INTO big SELECT i, printf('old-%d-%01500d', i, i) FROM n;",
+            )
+            .unwrap();
+        let mut b = open();
+        for c in [a.conn(), b.conn()] {
+            let n: i64 = c.query_row("SELECT count(v) FROM big WHERE v LIKE 'old%'", [], |r| r.get(0)).unwrap();
+            assert_eq!(n, 150);
+        }
+        // B shrinks first. A, still on the old end, tries to shrink too and must lose.
+        b.conn().execute_batch("DELETE FROM big WHERE id > 40; VACUUM;").unwrap();
+        assert!(a.conn().execute_batch("DELETE FROM big WHERE id > 10;").is_err());
+        assert_cache_matches_bucket(&b, &bucket, prefix, "winner");
+        a.catch_up().unwrap();
+        let n: i64 = a.conn().query_row("SELECT count(v) FROM big", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 40);
+        assert_cache_matches_bucket(&a, &bucket, prefix, "loser after reload");
+        a.conn()
+            .execute_batch(
+                "WITH RECURSIVE n(i) AS (SELECT 41 UNION ALL SELECT i+1 FROM n WHERE i<200)
+                 INSERT INTO big SELECT i, printf('new-%d-%01500d', i, i) FROM n;",
+            )
+            .unwrap();
+        b.catch_up().unwrap();
+        for (who, db) in [("loser", &a), ("winner", &b)] {
+            let ok: String = db.conn().query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+            let n: i64 =
+                db.conn().query_row("SELECT count(*) FROM big WHERE v LIKE 'new%'", [], |r| r.get(0)).unwrap();
+            assert_eq!((ok.as_str(), n), ("ok", 160), "{who}");
+            assert_cache_matches_bucket(db, &bucket, prefix, who);
+        }
+    }
+
     #[test]
     fn strict_commit_survives_transient_503_before_put_lands() {
         let prefix = "strict-503-pre-write";
