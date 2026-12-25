@@ -664,8 +664,17 @@ fn a_stray_that_was_merged_already() {
 /// the commit they asked for, or an error, never an older one.
 #[test]
 fn a_cleanup_during_a_restore() {
+    // The smallest that can be set: then the newest commit is the only one that is never merged or deleted.
+    std::thread::scope(|s| {
+        for retain_days in [7, 0] {
+            s.spawn(move || cleanup_during_a_restore(retain_days));
+        }
+    });
+}
+
+fn cleanup_during_a_restore(retain_days: u64) {
     let first = bucket();
-    let days = |b: &Arc<Bucket>, who| open(b, who, Mode { retain_days: 7, ..STRICT }, |o| o.retain_txids = 2);
+    let days = |b: &Arc<Bucket>, who| open(b, who, Mode { retain_days, ..STRICT }, |o| o.retain_txids = 0);
     let writer = days(&first, Who::Other);
     writer.conn().execute_batch(TABLE).unwrap();
     let mut versions = Versions::new();
@@ -700,7 +709,41 @@ fn a_cleanup_during_a_restore() {
             }
         }
     }
-    assert!(exact > 20 && refused > 20, "{exact} exact, {refused} refused");
+    let newest = open(&first, Who::Other, STRICT, |o| o.pin_txid = versions.keys().last().copied());
+    assert_eq!(dump(newest.conn()), versions.values().last().unwrap().1);
+    assert!(exact > 20 && refused > 20, "{retain_days} days: {exact} exact, {refused} refused");
+}
+
+/// A number above the newest one is an error for every command, and says what the newest one is.
+#[test]
+fn a_txid_that_does_not_exist_yet() {
+    use litebucket_vfs::*;
+    let bucket = bucket();
+    let db = open(&bucket, Who::Other, STRICT, |_| {});
+    db.conn().execute_batch(TABLE).unwrap();
+    insert(db.conn(), "w", 1, 3).unwrap();
+    let head = db.current_txid();
+    let (s, p) = (|| store(&bucket) as Arc<dyn BlockingObjectStore>, bucket.prefix.as_str());
+    for compacted in [false, true] {
+        if compacted {
+            db.compact_and_gc().unwrap();
+        }
+        assert_eq!(pull(&bucket, p, Some(head)).unwrap().0, head);
+        let copy = |how: &str| format!("{p}-{how}-{compacted}");
+        let results = [
+            pull(&bucket, p, Some(999)).map(drop),
+            restore_in_place_with_store(s(), p, 999, None).map(drop).map_err(|e| e.to_string()),
+            clone_sqlite_prefix_with_store(s(), p, &copy("c"), Some(999), None, false, None).map(drop).map_err(|e| e.to_string()),
+            branch_sqlite_prefix_with_store_ttl(s(), p, &copy("b"), Some(999), false, None, None, true, None).map(drop).map_err(|e| e.to_string()),
+            S3SqliteDb::open_with_store(s(), S3VfsOptions { pin_txid: Some(head + 1), ..S3VfsOptions::new(p) }).map(drop).map_err(|e| e.to_string()),
+        ];
+        for (n, result) in results.into_iter().enumerate() {
+            let e = result.expect_err("it does not exist");
+            assert!(e.contains(&format!("doesn't exist yet, the newest one is txid {head}")), "{n}: {e}");
+        }
+        assert!(s().list_prefix(&copy("")[..p.len() + 1]).unwrap().is_empty(), "a refused copy left something");
+        assert_eq!(open(&bucket, Who::Other, STRICT, |_| {}).current_txid(), head, "a refused restore changed the database");
+    }
 }
 
 /// No stray at all: a writer that inserts, deletes, shrinks the database, commits a lot at once,

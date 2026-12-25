@@ -2606,12 +2606,17 @@ impl DbInner {
                 ))));
             }
         // Never an older version without a word. Merging takes points away, also while we are loading.
-        if let Some(pin) = self.pin_txid.filter(|pin| self.current_txid < *pin && *pin < newest_txid) {
-            return Err(VfsError::S3(S3Error::Config(format!(
-                "txid {pin} can't be restored: it is no restore point, or was merged with its neighbours. The last \
-                 one before it is txid {}. `litebucket history` lists them all",
-                self.current_txid
-            ))));
+        // `u64::MAX` asks for the newest one.
+        if let Some(pin) = self.pin_txid.filter(|pin| self.current_txid < *pin && *pin != u64::MAX) {
+            let reached = self.current_txid;
+            return Err(VfsError::S3(S3Error::Config(if pin > newest_txid {
+                format!("txid {pin} doesn't exist yet, the newest one is txid {reached}")
+            } else {
+                format!(
+                    "txid {pin} can't be restored: it is no restore point, or was merged with its neighbours. The \
+                     last one before it is txid {reached}. `litebucket history` lists them all"
+                )
+            })));
         }
         if want_write_lock
             && !fetched_write_lock
@@ -15462,9 +15467,12 @@ fn open_dynamic_uri_state(
     }
 
     let prefix = resolve_dynamic_prefix_from(path, params, |k| std::env::var(k).ok())?;
-    let pin_txid = params
-        .get("pin_txid")
-        .and_then(|s| s.trim().parse::<u64>().ok());
+    let pin_txid = match params.get("pin_txid") {
+        Some(txid) => Some(txid.trim().parse::<u64>().map_err(|e| {
+            VfsError::S3(S3Error::Config(format!("invalid pin_txid {txid:?}: {e}")))
+        })?),
+        None => None,
+    };
     let explicit_cache_pages = params
         .get("cache_pages")
         .and_then(|s| s.trim().parse::<usize>().ok())

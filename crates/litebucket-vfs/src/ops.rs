@@ -787,8 +787,6 @@ pub fn restore_in_place_with_store(
             "refusing to restore empty or garbage-collected historical txid {pin_txid}"
         ))));
     }
-    // `pin_txid` may have been merged since: then this is the point before it.
-    let pin_txid = old_db.current_txid();
     let check: String = old_db
         .conn()
         .query_row("PRAGMA integrity_check;", [], |r| r.get(0))?;
