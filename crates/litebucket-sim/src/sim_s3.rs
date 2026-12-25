@@ -45,6 +45,8 @@ struct Inner {
 
 struct PutPauseGate {
     armed: bool,
+    /// Pause the next LIST instead of the next `/ltx/` PUT.
+    on_list: bool,
     entered: bool,
     epoch: u64,
     released_epoch: u64,
@@ -76,6 +78,7 @@ impl SimulatedS3 {
             }),
             put_gate: Mutex::new(PutPauseGate {
                 armed: false,
+                on_list: false,
                 entered: false,
                 epoch: 0,
                 released_epoch: 0,
@@ -89,7 +92,14 @@ impl SimulatedS3 {
         let mut g = self.put_gate.lock();
         g.epoch += 1;
         g.armed = true;
+        g.on_list = false;
         g.entered = false;
+    }
+
+    /// Arm the same one-shot pause on the next LIST (wait and release as for a PUT).
+    pub fn arm_list_pause(&self) {
+        self.arm_ltx_put_pause();
+        self.put_gate.lock().on_list = true;
     }
 
     /// Wait until a worker thread has entered the armed `/ltx/` `put_if_none_match` call
@@ -119,12 +129,12 @@ impl SimulatedS3 {
         self.put_gate_cv.notify_all();
     }
 
-    fn maybe_pause_ltx_put(&self, key: &str) {
+    fn maybe_pause(&self, key: &str, is_list: bool) {
         if !key.contains("/ltx/") {
             return;
         }
         let mut g = self.put_gate.lock();
-        if !g.armed {
+        if !g.armed || g.on_list != is_list {
             return;
         }
         let my_epoch = g.epoch;
@@ -280,7 +290,7 @@ impl BlockingObjectStore for NodeS3View {
 
     fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
         if self.fault_enabled {
-            self.s3.maybe_pause_ltx_put(key);
+            self.s3.maybe_pause(key, false);
         }
         let mut g = self.s3.inner.lock();
         self.check_pre_fault(&mut g, key)?;
@@ -327,6 +337,9 @@ impl BlockingObjectStore for NodeS3View {
     }
 
     fn list_prefix(&self, prefix: &str) -> Result<Vec<ListedObject>, S3Error> {
+        if self.fault_enabled {
+            self.s3.maybe_pause(prefix, true);
+        }
         let mut g = self.s3.inner.lock();
         self.check_pre_fault(&mut g, prefix)?;
         let items = g

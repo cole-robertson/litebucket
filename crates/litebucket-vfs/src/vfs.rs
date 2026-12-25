@@ -1067,6 +1067,8 @@ pub struct VfsMutantHooks {
     pub skip_batched_should_flush_rollback_suppression: bool,
     pub skip_rekey_hotlist_clamp: bool,
     pub disable_branch_pin_protection: bool,
+    /// Let readers in while a catch-up is talking to S3, and swap the index under them.
+    pub skip_catch_up_gate: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1343,6 +1345,190 @@ struct PreloadedRemoteSnapshot {
     warm_pages: Vec<(u32, Vec<u8>)>,
 }
 
+/// What a catch-up needs to know to ask S3 for newer commits without the database's lock.
+struct CatchUpRequest {
+    s3: Arc<dyn BlockingObjectStore>,
+    prefix_slash: String,
+    ltx_prefix: String,
+    manifest_key: String,
+    manifest_etag: Option<String>,
+    start_after: Option<String>,
+    base_txid: u64,
+    pin_txid: Option<u64>,
+    require_encrypted: bool,
+    check_manifest: bool,
+}
+
+struct CatchUpFrame {
+    txid: u64,
+    key: String,
+    hdr: LtxHeader,
+    pgnos: Vec<u32>,
+    inline_body: Option<bytes::Bytes>,
+    chunk_manifest: Option<Box<SnapshotManifest>>,
+}
+
+/// Everything newer than `base_txid` that S3 had: consecutive `frames`, or a gap.
+struct CatchUpFetch {
+    base_txid: u64,
+    head_txid: u64,
+    has_gap: bool,
+    check_manifest: bool,
+    frames: Vec<CatchUpFrame>,
+    manifest_etag: Option<(String, u64)>,
+}
+
+impl CatchUpRequest {
+    fn fetch(&self) -> Result<CatchUpFetch, VfsError> {
+        let mut out = CatchUpFetch {
+            base_txid: self.base_txid,
+            head_txid: self.base_txid,
+            has_gap: false,
+            check_manifest: self.check_manifest,
+            frames: Vec::new(),
+            manifest_etag: None,
+        };
+        let mut objects = self
+            .s3
+            .list_prefix_after(&self.ltx_prefix, self.start_after.as_deref())?;
+        objects.sort_by(|a, b| a.key.cmp(&b.key));
+
+        let mut items: Vec<(String, Option<u64>)> = Vec::new();
+        let mut txids: Vec<u64> = Vec::new();
+        let mut inline_budget_used: u64 = 0;
+        for obj in objects {
+            let Some(txid) = parse_txid_from_key(&obj.key) else {
+                continue;
+            };
+            if txid <= self.base_txid {
+                continue;
+            }
+            if let Some(pin) = self.pin_txid
+                && txid > pin {
+                    break;
+                }
+            if txid != out.head_txid + 1 {
+                out.has_gap = true;
+            }
+            out.head_txid = txid;
+            if out.has_gap {
+                continue;
+            }
+            let inline_sz = if obj.size > 0
+                && obj.size <= INLINE_LTX_MAX_BYTES
+                && inline_budget_used.saturating_add(obj.size) <= INLINE_LTX_TOTAL_BUDGET
+            {
+                inline_budget_used = inline_budget_used.saturating_add(obj.size);
+                Some(obj.size)
+            } else {
+                None
+            };
+            items.push((obj.key, inline_sz));
+            txids.push(txid);
+        }
+
+        // If `ltx/` returned 0 newer frames during a lease claim, also verify `manifest.json`
+        // via 0-byte `If-None-Match` (`304 Not Modified`) so a compaction/GC/restore that removed
+        // all `ltx/` files <= `snapshot_txid` is NEVER missed!
+        if !out.has_gap && items.is_empty() && self.check_manifest {
+            let manifest_res = match &self.manifest_etag {
+                Some(etag) => self.s3.get_object_if_none_match(&self.manifest_key, etag),
+                None => self.s3.get_object(&self.manifest_key).map(Some),
+            };
+            let manifest_obj = match manifest_res {
+                Ok(opt) => opt,
+                Err(S3Error::NotFound(_)) => None,
+                Err(e) => return Err(VfsError::S3(e)),
+            };
+            if let Some(obj) = manifest_obj
+                && let Ok(m) = serde_json::from_slice::<SnapshotManifest>(&obj.body)
+            {
+                if !obj.etag.is_empty() {
+                    out.manifest_etag = Some((obj.etag.clone(), m.snapshot_txid));
+                }
+                if m.snapshot_txid > self.base_txid {
+                    out.has_gap = true;
+                    out.head_txid = m.snapshot_txid;
+                }
+            }
+        }
+        if out.has_gap || items.is_empty() {
+            return Ok(out);
+        }
+
+        let fetched = fetch_ltx_entries_batch(&self.s3, &items)?;
+        for (((key, _), txid), (hdr, pgnos, mut inline_body)) in
+            items.into_iter().zip(txids).zip(fetched)
+        {
+            let chunk_manifest = if hdr.is_chunk_commit() {
+                let body = match inline_body.take() {
+                    Some(b) => b,
+                    None => self.s3.get_object(&key)?.body,
+                };
+                let (_, json_bytes) = decode_chunk_commit_payload(&body)?;
+                let m: SnapshotManifest = serde_json::from_slice(json_bytes).map_err(|e| {
+                    VfsError::S3(S3Error::Config(format!("invalid chunk commit manifest: {e}")))
+                })?;
+                validate_snapshot_manifest(&m, &self.prefix_slash, self.require_encrypted)?;
+                Some(Box::new(m))
+            } else {
+                None
+            };
+            out.frames.push(CatchUpFrame {
+                txid,
+                key,
+                hdr,
+                pgnos,
+                inline_body,
+                chunk_manifest,
+            });
+        }
+        Ok(out)
+    }
+}
+
+/// Clears `catching_up` and wakes the connections waiting for it, even if the fetch panics.
+struct CatchUpGate<'a, 'g>(&'a mut parking_lot::MutexGuard<'g, DbInner>);
+
+impl Drop for CatchUpGate<'_, '_> {
+    fn drop(&mut self) {
+        self.0.catching_up = false;
+        self.0.readers_drained.notify_all();
+    }
+}
+
+/// Wait until no thread is inside [`catch_up_off_lock`] for this database.
+fn wait_for_catch_up(g: &mut parking_lot::MutexGuard<'_, DbInner>) {
+    while g.catching_up && !g.mutant_hooks.skip_catch_up_gate {
+        let cvar = Arc::clone(&g.readers_drained);
+        cvar.wait(g);
+    }
+}
+
+/// Catch up an idle database with S3, releasing its lock during the S3 calls, and return with the
+/// lock held.
+///
+/// Swapping the index is only safe while nobody reads, so `catching_up` keeps new readers out (they
+/// wait in `xLock(SHARED)`, where they used to wait for the lock) from before the LIST until this
+/// caller lets go of the lock. Everybody else gets the lock: lookups, stats, the scheduler. Only the
+/// full reload after a gap still holds it.
+///
+/// Returns `None`, with nothing applied, if the database stopped being idle during the S3 calls.
+fn catch_up_off_lock(
+    g: &mut parking_lot::MutexGuard<'_, DbInner>,
+    check_manifest: bool,
+) -> Result<Option<u64>, VfsError> {
+    debug_assert!(g.idle_for_swap() && !g.catching_up);
+    g.catching_up = true;
+    let gate = CatchUpGate(g);
+    let request = gate.0.catch_up_request(check_manifest);
+    let fetched = parking_lot::MutexGuard::unlocked(&mut *gate.0, || request.fetch())?;
+    if !gate.0.idle_for_swap() && !gate.0.mutant_hooks.skip_catch_up_gate {
+        return Ok(None);
+    }
+    gate.0.apply_catch_up(fetched).map(Some)
+}
+
 enum PendingRemoteRefresh {
     Frames(Vec<FetchedRemoteFrame>),
     Snapshot(Box<PreloadedRemoteSnapshot>),
@@ -1590,6 +1776,9 @@ struct DbInner {
     /// True during the brief in-memory commit-publish window so new `SHARED` readers wait for the
     /// publish while any reader that entered during a slow S3 `PUT` finishes cleanly first.
     publishing_commit: bool,
+    /// True while [`catch_up_off_lock`] talks to S3: new `SHARED` readers wait for its swap.
+    catching_up: bool,
+    /// Signalled when a reader unlocks and when `catching_up` ends.
     readers_drained: Arc<Condvar>,
     /// Distributed cross-container write lease (`{prefix}/write_lock.json`).
     write_lease_enabled: bool,
@@ -1619,6 +1808,7 @@ struct DbInner {
     /// metadata changes so concurrent pooled readers hit `SharedRamCache` with zero mutex contention.
     fast_read: Arc<RwLock<FastReadState>>,
     fast_read_hits: Arc<AtomicU64>,
+    open_by_prefix_entry: Option<OpenByPrefixEntry>,
 }
 
 impl DbInner {
@@ -2394,148 +2584,96 @@ impl DbInner {
     }
 
     fn catch_up_inner_opts(&mut self, check_manifest: bool) -> Result<u64, VfsError> {
+        let fetched = self.catch_up_request(check_manifest).fetch()?;
+        self.apply_catch_up(fetched)
+    }
+
+    fn catch_up_request(&self, check_manifest: bool) -> CatchUpRequest {
+        CatchUpRequest {
+            s3: Arc::clone(&self.s3),
+            prefix_slash: self.prefix_slash(),
+            ltx_prefix: self.ltx_prefix(),
+            manifest_key: self.manifest_key(),
+            manifest_etag: self.last_manifest_etag.as_ref().map(|(etag, _)| etag.clone()),
+            start_after: (self.current_txid > 0).then(|| self.ltx_key(self.current_txid)),
+            base_txid: self.current_txid,
+            pin_txid: self.pin_txid,
+            require_encrypted: self.require_encrypted(),
+            check_manifest: check_manifest && self.pin_txid.is_none(),
+        }
+    }
+
+    /// Apply what [`CatchUpRequest::fetch`] found. No S3 calls, except to reload after a gap.
+    fn apply_catch_up(&mut self, fetched: CatchUpFetch) -> Result<u64, VfsError> {
         let old_txid = self.current_txid;
-        let ltx_prefix = self.ltx_prefix();
-        let start_after = if self.current_txid > 0 {
-            Some(self.ltx_key(self.current_txid))
-        } else {
-            None
-        };
-        let mut objects = self
-            .s3
-            .list_prefix_after(&ltx_prefix, start_after.as_deref())?;
-        objects.sort_by(|a, b| a.key.cmp(&b.key));
-
-        let mut items: Vec<(String, Option<u64>)> = Vec::new();
-        let mut expected_next = self.current_txid + 1;
-        let mut has_gap = false;
-        let mut inline_budget_used: u64 = 0;
-        for obj in objects {
-            let Some(txid) = parse_txid_from_key(&obj.key) else {
-                continue;
-            };
-            if txid <= self.current_txid {
-                continue;
-            }
-            if let Some(pin) = self.pin_txid
-                && txid > pin {
-                    break;
-                }
-            if txid != expected_next {
-                has_gap = true;
-                break;
-            }
-            expected_next = txid + 1;
-            let inline_sz = if obj.size > 0
-                && obj.size <= INLINE_LTX_MAX_BYTES
-                && inline_budget_used.saturating_add(obj.size) <= INLINE_LTX_TOTAL_BUDGET
-            {
-                inline_budget_used = inline_budget_used.saturating_add(obj.size);
-                Some(obj.size)
-            } else {
-                None
-            };
-            items.push((obj.key, inline_sz));
+        if fetched.manifest_etag.is_some() {
+            self.last_manifest_etag = fetched.manifest_etag;
         }
-
-        // If `ltx/` returned 0 newer frames during a lease claim, also verify `manifest.json`
-        // via 0-byte `If-None-Match` (`304 Not Modified`) so a compaction/GC/restore that removed
-        // all `ltx/` files <= `snapshot_txid` is NEVER missed!
-        if !has_gap && items.is_empty() && check_manifest && self.pin_txid.is_none() {
-            let manifest_obj = if let Some((ref etag, _)) = self.last_manifest_etag {
-                match self.s3.get_object_if_none_match(&self.manifest_key(), etag) {
-                    Ok(opt) => opt,
-                    Err(S3Error::NotFound(_)) => None,
-                    Err(e) => return Err(VfsError::S3(e)),
-                }
-            } else {
-                match self.s3.get_object(&self.manifest_key()) {
-                    Ok(o) => Some(o),
-                    Err(S3Error::NotFound(_)) => None,
-                    Err(e) => return Err(VfsError::S3(e)),
-                }
-            };
-            if let Some(obj) = manifest_obj
-                && let Ok(m) = serde_json::from_slice::<SnapshotManifest>(&obj.body)
-            {
-                if !obj.etag.is_empty() {
-                    self.last_manifest_etag = Some((obj.etag.clone(), m.snapshot_txid));
-                }
-                if m.snapshot_txid > self.current_txid {
-                    has_gap = true;
-                }
-            }
-        }
-
-        if has_gap {
+        // If the lock was released during the fetch, a background refresh can have moved us past
+        // the gap, or a failed reload can have left us before the first fetched frame.
+        if (fetched.has_gap && fetched.head_txid > old_txid) || old_txid < fetched.base_txid {
             // Intermediate LTX files were compacted & GC'd by another container: reload from the
             // latest snapshot manifest + tail LTX frames so zero history is ever skipped!
-            self.load_initial_index()?;
+            if let Err(e) = self.load_initial_index() {
+                // The failed reload has already dropped the old index. Nobody may read that.
+                self.pending_refresh = Some(PendingRemoteRefresh::NeedsReload);
+                return Err(e);
+            }
             return Ok(self.current_txid.saturating_sub(old_txid).max(1));
         }
 
-        let applied = items.len() as u64;
-        if !items.is_empty() {
-            let fetched = fetch_ltx_entries_batch(&self.s3, &items)?;
-            let mut inline_bodies: HashMap<String, bytes::Bytes> = HashMap::new();
-            let mut touched_pages: HashSet<u32> = HashSet::new();
-            for ((key, _), (hdr, pgnos, inline_body)) in items.iter().zip(fetched) {
-                if hdr.is_chunk_commit() {
-                    let body = match inline_body {
-                        Some(b) => b,
-                        None => self.s3.get_object(key)?.body,
-                    };
-                    let (_, json_bytes) = decode_chunk_commit_payload(&body)?;
-                    let m: SnapshotManifest = serde_json::from_slice(json_bytes).map_err(|e| {
-                        VfsError::S3(S3Error::Config(format!("invalid chunk commit manifest: {e}")))
-                    })?;
-                    let ps = self.prefix_slash();
-                    validate_snapshot_manifest(&m, &ps, self.require_encrypted())?;
-                    self.apply_chunk_manifest(&m, false);
-                } else {
-                    if inline_body.is_some() {
-                        touched_pages.extend(pgnos.iter().copied());
-                    }
-                    self.apply_index_to_map(key, &hdr, &pgnos);
-                    if let Some(body) = inline_body {
-                        inline_bodies.insert(key.clone(), body);
-                    }
-                }
+        let mut applied = 0u64;
+        let mut inline_bodies: HashMap<String, bytes::Bytes> = HashMap::new();
+        let mut touched_pages: HashSet<u32> = HashSet::new();
+        for frame in fetched.frames {
+            if frame.txid <= old_txid {
+                continue;
             }
-            if !inline_bodies.is_empty() && !self.mutant_hooks.skip_cache_invalidation {
-                let mut l2_guard = self.disk_cache.as_ref().map(|l2| l2.lock());
-                for pgno in touched_pages {
-                    let Some(loc) = self.page_index.get(pgno) else {
-                        continue;
-                    };
-                    let Some(raw) = inline_bodies.get(loc.key.as_ref()) else {
-                        continue;
-                    };
-                    let start = loc.start as usize;
-                    let end = loc.end as usize;
-                    if end < raw.len() && start <= end
-                        && let Ok(plain) = decode_stored_page(
-                            &raw[start..=end],
-                            self.page_size,
-                            &loc,
-                            pgno,
-                            self.encryption_key.as_ref(),
-                            self.allow_plaintext_read,
-                        ) {
-                            if pgno == 1 {
-                                self.last_committed_change_counter = page1_change_counter(&plain);
-                            }
-                            if let Some(ref mut l2) = l2_guard {
-                                let l2_k = l2_scoped_key(&self.s3_bucket, &loc.key, &self.object_tags);
-                                l2.insert_with_key(&l2_k, loc.start, &plain, self.encryption_key.as_ref());
-                            }
-                            self.cache.insert_main(pgno, plain);
+            applied += 1;
+            if let Some(m) = frame.chunk_manifest {
+                self.apply_chunk_manifest(&m, false);
+                continue;
+            }
+            self.apply_index_to_map(&frame.key, &frame.hdr, &frame.pgnos);
+            if let Some(body) = frame.inline_body {
+                touched_pages.extend(frame.pgnos);
+                inline_bodies.insert(frame.key, body);
+            }
+        }
+        if !inline_bodies.is_empty() && !self.mutant_hooks.skip_cache_invalidation {
+            let mut l2_guard = self.disk_cache.as_ref().map(|l2| l2.lock());
+            for pgno in touched_pages {
+                let Some(loc) = self.page_index.get(pgno) else {
+                    continue;
+                };
+                let Some(raw) = inline_bodies.get(loc.key.as_ref()) else {
+                    continue;
+                };
+                let start = loc.start as usize;
+                let end = loc.end as usize;
+                if end < raw.len() && start <= end
+                    && let Ok(plain) = decode_stored_page(
+                        &raw[start..=end],
+                        self.page_size,
+                        &loc,
+                        pgno,
+                        self.encryption_key.as_ref(),
+                        self.allow_plaintext_read,
+                    ) {
+                        if pgno == 1 {
+                            self.last_committed_change_counter = page1_change_counter(&plain);
                         }
-                }
+                        if let Some(ref mut l2) = l2_guard {
+                            let l2_k = l2_scoped_key(&self.s3_bucket, &loc.key, &self.object_tags);
+                            l2.insert_with_key(&l2_k, loc.start, &plain, self.encryption_key.as_ref());
+                        }
+                        self.cache.insert_main(pgno, plain);
+                    }
             }
-            self.fenced = false;
-        } else if check_manifest {
-            // Verified against both `ltx/` and `manifest.json` that we are at S3 head.
+        }
+        if applied > 0 || fetched.check_manifest {
+            // Applied new frames, or verified against both `ltx/` and `manifest.json` that we are
+            // at S3 head.
             self.fenced = false;
         }
         self.last_refresh = Some(Instant::now());
@@ -3170,6 +3308,14 @@ impl DbInner {
 
     fn has_staged(&self) -> bool {
         !self.staged_pages.is_empty() || self.staged_commit_pages.is_some()
+    }
+
+    /// Nobody reads or writes and nothing waits to be flushed, so the index can be swapped.
+    fn idle_for_swap(&self) -> bool {
+        self.shared_readers.is_empty()
+            && self.writer_owner.is_none()
+            && !self.has_staged()
+            && self.flushing_pages.is_empty()
     }
 
     fn check_not_behind_compacted_snapshot(
@@ -7913,6 +8059,46 @@ fn open_dbs() -> &'static Mutex<Vec<Weak<Mutex<DbInner>>>> {
     OPEN_DBS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+type OpenByPrefix = HashMap<String, Vec<Weak<Mutex<DbInner>>>>;
+
+/// The databases of [`open_dbs`] by trimmed prefix, so that a lookup for one tenant never touches
+/// (or waits for) another tenant's lock.
+fn open_by_prefix() -> &'static RwLock<OpenByPrefix> {
+    static MAP: OnceLock<RwLock<OpenByPrefix>> = OnceLock::new();
+    MAP.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Held by a `DbInner`: takes it out of [`open_by_prefix`] when it drops.
+struct OpenByPrefixEntry(String);
+
+impl Drop for OpenByPrefixEntry {
+    fn drop(&mut self) {
+        let mut map = open_by_prefix().write();
+        if let Some(handles) = map.get_mut(&self.0) {
+            // The dropping database has no strong reference left. Its siblings on this prefix do.
+            handles.retain(|w| w.strong_count() > 0);
+            if handles.is_empty() {
+                map.remove(&self.0);
+            }
+        }
+    }
+}
+
+/// Open databases at `prefix` (slashes at either end do not count), oldest first, or every open
+/// database for `None`. Locks none of them.
+fn open_dbs_at(prefix: Option<&str>) -> Vec<Arc<Mutex<DbInner>>> {
+    let Some(prefix) = prefix else {
+        let mut list = open_dbs().lock();
+        list.retain(|w| w.strong_count() > 0);
+        return list.iter().filter_map(|w| w.upgrade()).collect();
+    };
+    let map = open_by_prefix().read();
+    let Some(handles) = map.get(prefix.trim_matches('/')) else {
+        return Vec::new();
+    };
+    handles.iter().filter_map(|w| w.upgrade()).collect()
+}
+
 struct AtomicClearGuard(Arc<AtomicBool>);
 impl Drop for AtomicClearGuard {
     fn drop(&mut self) {
@@ -9210,7 +9396,13 @@ fn flush_staged_unlocked_impl(
 /// `ListObjectsV2(start-after)` + parallel LTX header fetches WITHOUT holding `inner.lock()`,
 /// keeping warm `GET` reads at sub-millisecond latency even across refresh boundaries!
 fn spawn_background_catch_up(inner: Arc<Mutex<DbInner>>) {
-    let flag = Arc::clone(&inner.lock().refresh_in_flight);
+    let flag = {
+        let g = inner.lock();
+        if g.paused_bg.load(Ordering::SeqCst) {
+            return;
+        }
+        Arc::clone(&g.refresh_in_flight)
+    };
     if flag
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
@@ -10710,6 +10902,13 @@ fn track_open_db(
         list.retain(|w| w.strong_count() > 0);
         list.push(Arc::downgrade(inner));
     }
+    let prefix = inner.lock().prefix.trim_matches('/').to_string();
+    open_by_prefix()
+        .write()
+        .entry(prefix.clone())
+        .or_default()
+        .push(Arc::downgrade(inner));
+    inner.lock().open_by_prefix_entry = Some(OpenByPrefixEntry(prefix));
     if (sync_mode == SyncMode::Batched && flush_interval_ms > 0) || write_lease_enabled {
         ATEXIT_INIT.call_once(|| unsafe {
             let _ = atexit(atexit_flush_cb);
@@ -10764,15 +10963,7 @@ pub fn flush_staged_dbs() -> usize {
 /// Returns `Ok(true)` if staged writes were flushed to S3/R2, or `Ok(false)` if no open DB
 /// matched or it had nothing staged.
 pub fn flush_prefix(prefix: &str) -> Result<bool, VfsError> {
-    let clean = prefix.trim_matches('/');
-    let arcs: Vec<Arc<Mutex<DbInner>>> = {
-        let mut list = open_dbs().lock();
-        list.retain(|w| w.strong_count() > 0);
-        list.iter()
-            .filter_map(|w| w.upgrade())
-            .filter(|a| a.lock().prefix.trim_matches('/') == clean)
-            .collect()
-    };
+    let arcs = open_dbs_at(Some(prefix));
     let mut flushed_any = false;
     for arc in arcs {
         let needs_flush = {
@@ -10795,18 +10986,7 @@ pub fn flush_prefix(prefix: &str) -> Result<bool, VfsError> {
 /// Used on primary replicas when serving forwarded writes so the new LTX frame is already durable
 /// in S3/R2 before the forwarding replica triggers read-your-writes catch-up.
 pub fn flush_staged_prefix_or_all(prefix: Option<&str>) -> Result<u64, VfsError> {
-    let clean = prefix.map(|p| p.trim_matches('/'));
-    let arcs: Vec<Arc<Mutex<DbInner>>> = {
-        let mut list = open_dbs().lock();
-        list.retain(|w| w.strong_count() > 0);
-        list.iter()
-            .filter_map(|w| w.upgrade())
-            .filter(|a| match clean {
-                Some(c) => a.lock().prefix.trim_matches('/') == c,
-                None => true,
-            })
-            .collect()
-    };
+    let arcs = open_dbs_at(prefix);
     let mut max_txid = 0u64;
     for arc in arcs {
         let needs_flush = {
@@ -10854,14 +11034,7 @@ pub fn notify_remote_commit(prefix: &str, min_txid: u64) -> bool {
     if clean.is_empty() {
         return false;
     }
-    let arcs: Vec<Arc<Mutex<DbInner>>> = {
-        let mut list = open_dbs().lock();
-        list.retain(|w| w.strong_count() > 0);
-        list.iter()
-            .filter_map(|w| w.upgrade())
-            .filter(|a| a.lock().prefix.trim_matches('/') == clean)
-            .collect()
-    };
+    let arcs = open_dbs_at(Some(clean));
     let mut woke = false;
     for arc in arcs {
         let should_wake = {
@@ -10891,28 +11064,20 @@ pub fn notify_remote_commit(prefix: &str, min_txid: u64) -> bool {
 /// from S3/R2 so immediately-following reads see freshly committed remote writes (read-your-writes
 /// after horizontal write forwarding!). Returns the highest `current_txid` observed.
 pub fn catch_up_prefix(prefix: Option<&str>) -> Result<u64, VfsError> {
-    let clean = prefix.map(|p| p.trim_matches('/'));
-    let arcs: Vec<Arc<Mutex<DbInner>>> = {
-        let mut list = open_dbs().lock();
-        list.retain(|w| w.strong_count() > 0);
-        list.iter()
-            .filter_map(|w| w.upgrade())
-            .filter(|a| match clean {
-                Some(c) => a.lock().prefix.trim_matches('/') == c,
-                None => true,
-            })
-            .collect()
-    };
+    let arcs = open_dbs_at(prefix);
     let mut max_txid = 0u64;
     for arc in arcs {
         let wait_deadline = Instant::now() + Duration::from_millis(500);
         loop {
             let mut g = arc.lock();
+            wait_for_catch_up(&mut g);
             g.last_activity_at = Instant::now();
             if g.pin_txid.is_none() && !g.has_staged() && g.flushing_pages.is_empty() {
                 if g.shared_readers.is_empty() && g.writer_owner.is_none() {
                     let _ = g.apply_pending_refresh_if_idle();
-                    let _ = g.catch_up_inner()?;
+                    if catch_up_off_lock(&mut g, false)?.is_none() {
+                        continue;
+                    }
                 } else if Instant::now() < wait_deadline {
                     drop(g);
                     std::thread::sleep(Duration::from_millis(5));
@@ -10944,18 +11109,7 @@ pub fn catch_up_prefix(prefix: Option<&str>) -> Result<u64, VfsError> {
 /// Used by horizontal write-forwarding middleware to stamp a signed `_lb_txid` read-your-writes
 /// watermark cookie without blocking Primary `POST` requests on S3/R2!
 pub fn effective_txid_for_prefix(prefix: Option<&str>) -> Option<u64> {
-    let clean = prefix.map(|p| p.trim_matches('/'));
-    let arcs: Vec<Arc<Mutex<DbInner>>> = {
-        let mut list = open_dbs().lock();
-        list.retain(|w| w.strong_count() > 0);
-        list.iter()
-            .filter_map(|w| w.upgrade())
-            .filter(|a| match clean {
-                Some(c) => a.lock().prefix.trim_matches('/') == c,
-                None => true,
-            })
-            .collect()
-    };
+    let arcs = open_dbs_at(prefix);
     if arcs.is_empty() {
         return None;
     }
@@ -11030,18 +11184,7 @@ pub fn catch_up_to_txid(
     if target_txid == 0 {
         return Ok(effective_txid_for_prefix(prefix).unwrap_or(0));
     }
-    let clean = prefix.map(|p| p.trim_matches('/'));
-    let arcs: Vec<Arc<Mutex<DbInner>>> = {
-        let mut list = open_dbs().lock();
-        list.retain(|w| w.strong_count() > 0);
-        list.iter()
-            .filter_map(|w| w.upgrade())
-            .filter(|a| match clean {
-                Some(c) => a.lock().prefix.trim_matches('/') == c,
-                None => true,
-            })
-            .collect()
-    };
+    let arcs = open_dbs_at(prefix);
     if arcs.is_empty() {
         return Ok(0);
     }
@@ -11070,6 +11213,7 @@ pub fn catch_up_to_txid(
         let mut max_txid = 0u64;
         for arc in &arcs {
             let mut g = arc.lock();
+            wait_for_catch_up(&mut g);
             g.last_activity_at = Instant::now();
             let pending = u64::from(!g.flushing_pages.is_empty()) + u64::from(g.has_staged());
             let eff = g.current_txid.saturating_add(pending);
@@ -11080,7 +11224,7 @@ pub fn catch_up_to_txid(
                 && g.writer_owner.is_none()
             {
                 let _ = g.apply_pending_refresh_if_idle();
-                let _ = g.catch_up_inner()?;
+                let _ = catch_up_off_lock(&mut g, false)?;
             }
             let now_eff = g.current_txid.saturating_add(
                 u64::from(!g.flushing_pages.is_empty()) + u64::from(g.has_staged()),
@@ -11310,19 +11454,8 @@ pub fn all_open_dbs_prometheus_metrics() -> String {
 /// live replica currently holds `write_lock.json` and advertises an `owner_addr`, or `None` if
 /// this process is the active writer (or no peer owner is known).
 pub fn current_write_owner_addr(prefix_filter: Option<&str>) -> Option<String> {
-    let clean = prefix_filter.map(|p| p.trim_matches('/'));
-    let arcs: Vec<Arc<Mutex<DbInner>>> = {
-        let mut list = open_dbs().lock();
-        list.retain(|w| w.strong_count() > 0);
-        list.iter().filter_map(|w| w.upgrade()).collect()
-    };
-    for arc in arcs {
+    for arc in open_dbs_at(prefix_filter) {
         let g = arc.lock();
-        if let Some(p) = clean
-            && g.prefix.trim_matches('/') != p
-        {
-            continue;
-        }
         if g.lease_held_until
             .map(|t| t > Instant::now())
             .unwrap_or(false)
@@ -11368,34 +11501,8 @@ pub fn current_write_owner_addr_or_probe(prefix: &str) -> Option<String> {
         return None;
     }
     // 1. Fast ~50 ns check if `prefix` is already open locally in this process.
-    let mut found_open = false;
-    {
-        let arcs: Vec<Arc<Mutex<DbInner>>> = {
-            let mut list = open_dbs().lock();
-            list.retain(|w| w.strong_count() > 0);
-            list.iter().filter_map(|w| w.upgrade()).collect()
-        };
-        for arc in arcs {
-            let g = arc.lock();
-            if g.prefix.trim_matches('/') != clean {
-                continue;
-            }
-            found_open = true;
-            if g.lease_held_until
-                .map(|t| t > Instant::now())
-                .unwrap_or(false)
-            {
-                return None;
-            }
-            if let Some(ref addr) = g.known_owner_addr
-                && g.advertise_addr.as_deref() != Some(addr.as_str())
-            {
-                return Some(addr.clone());
-            }
-        }
-    }
-    if found_open {
-        return None;
+    if !open_dbs_at(Some(clean)).is_empty() {
+        return current_write_owner_addr(Some(clean));
     }
 
     // 2. Single-replica setups (no LITEBUCKET_ADVERTISE_ADDR) never probe S3.
@@ -11650,6 +11757,7 @@ impl DbInner {
             readers_with_data_reads: HashSet::new(),
             pending_refresh: None,
             publishing_commit: false,
+            catching_up: false,
             readers_drained: Arc::new(Condvar::new()),
             write_lease_enabled: opts.write_lease,
             write_lease_ttl_ms: opts.write_lease_ttl_ms.max(1_000),
@@ -11666,6 +11774,7 @@ impl DbInner {
             pending_ambiguous_flush: None,
             fast_read: Arc::new(RwLock::new(FastReadState::default())),
             fast_read_hits: Arc::new(AtomicU64::new(0)),
+            open_by_prefix_entry: None,
         })
     }
 }
@@ -12356,12 +12465,24 @@ impl S3SqliteDb {
     /// Pull any newer LTX headers/indices from S3 (invalidating modified pages in our LRU cache)
     /// and reset SQLite's lightweight pager/schema cache whenever remote txid advanced.
     pub fn catch_up(&mut self) -> Result<u64, VfsError> {
-        let mut g = wait_for_commit_publish_slot(&self.state.inner);
-        let res = g.catch_up_inner();
-        g.publishing_commit = false;
-        g.sync_fast_read();
-        drop(g);
-        let applied = res?;
+        let applied = loop {
+            let mut g = wait_for_commit_publish_slot(&self.state.inner);
+            let res = if g.idle_for_swap() && !g.catching_up {
+                // From here `catching_up` keeps readers out, and lets them wait instead of fail.
+                g.publishing_commit = false;
+                g.sync_fast_read();
+                catch_up_off_lock(&mut g, false)
+            } else {
+                let res = g.catch_up_inner().map(Some);
+                g.publishing_commit = false;
+                g.sync_fast_read();
+                res
+            };
+            drop(g);
+            if let Some(applied) = res? {
+                break applied;
+            }
+        };
         if applied > 0 {
             self.reopen_conn()?;
         }
@@ -13176,21 +13297,21 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
         if prev == ffi::SQLITE_LOCK_NONE && e_lock >= ffi::SQLITE_LOCK_SHARED {
             let (bg_refresh_arc, snap_commits, snap_reset_gen, is_empty_db) = {
                 let mut g = state.inner.lock();
+                wait_for_catch_up(&mut g);
                 // Reject new SHARED locks while another connection holds PENDING (draining
                 // existing readers before EXCLUSIVE) or is in its brief commit-publish window;
                 // allow non-blocking MVCC reads while a writer is inside a slow off-lock S3 PUT!
-                if g.publishing_commit
-                    || (g.writer_owner.is_some()
-                        && g.writer_owner != Some(file_id)
-                        && g.writer_lock_level == ffi::SQLITE_LOCK_PENDING)
-                {
+                let refuses_readers = |g: &DbInner| {
+                    g.publishing_commit
+                        || (g.writer_owner.is_some()
+                            && g.writer_owner != Some(file_id)
+                            && g.writer_lock_level == ffi::SQLITE_LOCK_PENDING)
+                };
+                if refuses_readers(&g) {
                     return ffi::SQLITE_BUSY;
                 }
                 g.last_activity_at = Instant::now();
-                let idle_for_swap = g.shared_readers.is_empty()
-                    && g.writer_owner.is_none()
-                    && !g.has_staged()
-                    && g.flushing_pages.is_empty();
+                let idle_for_swap = g.idle_for_swap();
                 let mut needs_reload_sync = false;
                 if idle_for_swap {
                     if g.apply_pending_refresh_if_idle() {
@@ -13214,10 +13335,28 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                     && g.flushing_pages.is_empty()
                 {
                     if (force_fence_catchup || g.refresh_interval_ms == 0) && idle_for_swap {
-                        if !needs_reload_sync {
-                            let _ = g.catch_up_inner_opts(force_fence_catchup);
+                        if needs_reload_sync {
+                            None
+                        } else {
+                            let caught_up = catch_up_off_lock(&mut g, force_fence_catchup);
+                            // Without an answer from S3 this read can't be fresh, unless our write
+                            // lease means that nobody else can have committed. After a failed
+                            // reload there is nothing to read at all.
+                            let is_head = !g.fenced
+                                && g.pending_refresh.is_none()
+                                && g.lease_held_until.is_some_and(|t| t > Instant::now());
+                            if let Err(e) = &caught_up
+                                && !is_head
+                            {
+                                set_last_vfs_error(format!("refresh before read failed: {e}"));
+                                return ffi::SQLITE_BUSY;
+                            }
+                            // The lock was released in between.
+                            if refuses_readers(&g) {
+                                return ffi::SQLITE_BUSY;
+                            }
+                            matches!(caught_up, Ok(None)).then(|| Arc::clone(&state.inner))
                         }
-                        None
                     } else if force_fence_catchup || g.refresh_interval_ms == 0 {
                         // Another reader currently holds SHARED: fetch off-lock and defer swap
                         // until all readers unlock!
@@ -13239,7 +13378,11 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                 };
                 let is_empty_db = g.effective_pages_for(false) == 0;
                 g.shared_readers.insert(file_id);
-                (bg, g.commits, g.pager_reset_gen, is_empty_db)
+                let seen = (bg, g.commits, g.pager_reset_gen, is_empty_db);
+                // Hand the lock to a reader that waited for our catch-up, before this connection
+                // can come back and start the next one.
+                parking_lot::MutexGuard::unlock_fair(g);
+                seen
             };
             f.lock_level = e_lock;
             f.shared_commits = snap_commits;
@@ -13399,6 +13542,7 @@ unsafe extern "C" fn main_file_control(
             if name.eq_ignore_ascii_case("litebucket_catch_up") || name.eq_ignore_ascii_case("s3ltx_catch_up") {
                 let file_id = file as usize;
                 let mut g = state.inner.lock();
+                wait_for_catch_up(&mut g);
                 let other_readers = g.shared_readers.iter().any(|&id| id != file_id);
                 if other_readers || !g.readers_with_data_reads.is_empty() {
                     drop(g);
@@ -13406,8 +13550,18 @@ unsafe extern "C" fn main_file_control(
                     return ffi::SQLITE_NOTFOUND;
                 }
                 let _ = g.apply_pending_refresh_if_idle();
-                return match g.catch_up_inner() {
-                    Ok(_) => ffi::SQLITE_NOTFOUND,
+                let caught_up = if g.idle_for_swap() {
+                    catch_up_off_lock(&mut g, false)
+                } else {
+                    g.catch_up_inner().map(Some)
+                };
+                drop(g);
+                return match caught_up {
+                    Ok(Some(_)) => ffi::SQLITE_NOTFOUND,
+                    Ok(None) => {
+                        spawn_background_catch_up(Arc::clone(&state.inner));
+                        ffi::SQLITE_NOTFOUND
+                    }
                     Err(_) => ffi::SQLITE_IOERR,
                 };
             }
@@ -14515,6 +14669,7 @@ fn open_dynamic_uri_state(
         readers_with_data_reads: HashSet::new(),
         pending_refresh: None,
         publishing_commit: false,
+        catching_up: false,
         readers_drained: Arc::new(Condvar::new()),
         write_lease_enabled,
         write_lease_ttl_ms,
@@ -14531,6 +14686,7 @@ fn open_dynamic_uri_state(
         pending_ambiguous_flush: None,
         fast_read: Arc::new(RwLock::new(FastReadState::default())),
         fast_read_hits: Arc::new(AtomicU64::new(0)),
+        open_by_prefix_entry: None,
     };
     match inner.load_initial_index() {
         Ok(()) => {}
@@ -21354,5 +21510,497 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM docs", [], |r| r.get(0))
             .unwrap();
         assert_eq!(cnt, 168);
+    }
+
+    /// `MemStore` whose `ltx/` LISTs can be held open, delayed, made to panic, and whose
+    /// `manifest.json` GETs can fail.
+    #[derive(Default)]
+    struct HeldStore {
+        mem: Arc<MemStore>,
+        hold: Mutex<bool>,
+        changed: Condvar,
+        held: AtomicUsize,
+        list_delay_us: AtomicU64,
+        panic_lists: AtomicBool,
+        fail_lists: AtomicBool,
+        fail_manifest: AtomicBool,
+    }
+
+    impl HeldStore {
+        fn over(mem: &Arc<MemStore>) -> Arc<Self> {
+            Arc::new(Self { mem: Arc::clone(mem), ..Default::default() })
+        }
+        fn hold_lists(&self, on: bool) {
+            *self.hold.lock() = on;
+            self.changed.notify_all();
+        }
+        fn wait_until_held(&self) {
+            let give_up = Instant::now() + Duration::from_secs(20);
+            while self.held.load(Ordering::SeqCst) == 0 {
+                assert!(Instant::now() < give_up, "no LIST reached the store");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        fn check_manifest(&self, key: &str) -> Result<(), S3Error> {
+            if self.fail_manifest.load(Ordering::SeqCst) && key.ends_with("manifest.json") {
+                return Err(S3Error::Status { status: 503, key: key.into(), body: "SlowDown".into() });
+            }
+            Ok(())
+        }
+    }
+
+    impl BlockingObjectStore for HeldStore {
+        fn ensure_bucket(&self) -> Result<(), S3Error> {
+            Ok(())
+        }
+        fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
+            self.check_manifest(key)?;
+            self.mem.get_object(key)
+        }
+        fn get_range(&self, key: &str, start: u64, end: u64) -> Result<Bytes, S3Error> {
+            self.mem.get_range(key, start, end)
+        }
+        fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+            self.mem.put_object(key, body)
+        }
+        fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+            self.mem.put_if_none_match(key, body)
+        }
+        fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error> {
+            self.mem.put_if_match(key, body, etag)
+        }
+        fn delete_object(&self, key: &str) -> Result<(), S3Error> {
+            self.mem.delete_object(key)
+        }
+        fn list_prefix(&self, prefix: &str) -> Result<Vec<ListedObject>, S3Error> {
+            self.list_prefix_after(prefix, None)
+        }
+        fn list_prefix_after(
+            &self,
+            prefix: &str,
+            start_after: Option<&str>,
+        ) -> Result<Vec<ListedObject>, S3Error> {
+            if self.panic_lists.swap(false, Ordering::SeqCst) {
+                panic!("LIST panicked (expected by the test)");
+            }
+            if self.fail_lists.load(Ordering::SeqCst) {
+                return Err(S3Error::Status { status: 503, key: prefix.into(), body: "SlowDown".into() });
+            }
+            let delay = self.list_delay_us.load(Ordering::Relaxed);
+            if delay > 0 {
+                std::thread::sleep(Duration::from_micros(delay));
+            }
+            {
+                let mut hold = self.hold.lock();
+                self.held.fetch_add(1, Ordering::SeqCst);
+                while *hold {
+                    self.changed.wait(&mut hold);
+                }
+                self.held.fetch_sub(1, Ordering::SeqCst);
+            }
+            self.mem.list_prefix_after(prefix, start_after)
+        }
+        fn metrics_snapshot(&self) -> S3MetricsSnapshot {
+            self.mem.metrics_snapshot()
+        }
+        fn reset_metrics(&self) {
+            self.mem.reset_metrics()
+        }
+    }
+
+    /// Every row of `pair` and `twin` holds the number of the commit that last wrote them, so a
+    /// reader that mixes two versions sees two numbers.
+    fn write_version(db: &S3SqliteDb, version: i64) {
+        db.conn()
+            .execute_batch(&format!(
+                "BEGIN; UPDATE pair SET v = {version}; UPDATE twin SET v = {version}; COMMIT;"
+            ))
+            .unwrap();
+    }
+
+    fn versioned_writer(mem: &Arc<MemStore>, prefix: &str, retain_txids: u64) -> S3SqliteDb {
+        let mut opts = S3VfsOptions::new(prefix);
+        opts.retain_txids = retain_txids;
+        let db = S3SqliteDb::open_with_store(Arc::clone(mem) as Arc<dyn BlockingObjectStore>, opts).unwrap();
+        db.conn()
+            .execute_batch(
+                "CREATE TABLE pair (id INTEGER PRIMARY KEY, v INTEGER, pad TEXT);
+                 CREATE TABLE twin (id INTEGER PRIMARY KEY, v INTEGER, pad TEXT);
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 60)
+                   INSERT INTO pair SELECT i, 0, hex(zeroblob(400)) FROM n;
+                 INSERT INTO twin SELECT * FROM pair;",
+            )
+            .unwrap();
+        db
+    }
+
+    fn refresh_every_read(store: Arc<HeldStore>, prefix: &str) -> S3SqliteDb {
+        let mut opts = S3VfsOptions::new(prefix);
+        opts.auto_refresh_on_lock = true;
+        opts.refresh_interval_ms = 0;
+        S3SqliteDb::open_with_store(store, opts).unwrap()
+    }
+
+    /// `(min, max)` over both tables, read by two statements of one transaction.
+    fn read_versions(conn: &Connection) -> Result<(i64, i64), rusqlite::Error> {
+        let tx = conn.unchecked_transaction()?;
+        let range = |t: &str| {
+            tx.query_row(&format!("SELECT MIN(v), MAX(v) FROM {t}"), [], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            })
+        };
+        let a = range("pair")?;
+        std::thread::yield_now();
+        let b = range("twin")?;
+        tx.commit()?;
+        Ok((a.0.min(b.0), a.1.max(b.1)))
+    }
+
+    #[test]
+    fn slow_list_on_a_read_blocks_no_lookup_stats_or_other_tenant() {
+        let id = uuid::Uuid::new_v4();
+        let (slow, healthy) = (format!("lookup-slow/{id}"), format!("lookup-healthy/{id}"));
+        let mem = Arc::new(MemStore::default());
+        let store = HeldStore::over(&mem);
+        versioned_writer(&mem, &slow, 32);
+        let slow_db = refresh_every_read(Arc::clone(&store), &slow);
+        let _healthy_db = versioned_writer(&mem, &healthy, 32);
+
+        store.hold_lists(true);
+        let reader = std::thread::spawn(move || read_versions(slow_db.conn()).unwrap());
+        store.wait_until_held();
+
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // The slow tenant itself is only waiting for S3, so its own lookups answer too.
+            for prefix in [Some(healthy.as_str()), Some(slow.as_str()), None] {
+                let _ = current_write_owner_addr(prefix);
+                let _ = effective_txid_for_prefix(prefix).unwrap();
+            }
+            for prefix in [&healthy, &slow] {
+                assert_eq!(current_write_owner_addr_or_probe(prefix), None);
+                assert!(!flush_prefix(prefix).unwrap());
+                let _ = flush_staged_prefix_or_all(Some(prefix)).unwrap();
+                let _ = notify_remote_commit(prefix, 1);
+            }
+            let txid = catch_up_prefix(Some(&healthy)).unwrap();
+            assert_eq!(catch_up_to_txid(Some(&healthy), txid, 100).unwrap(), txid);
+            let _ = flush_staged_dbs();
+            assert!(all_open_dbs_stats().iter().any(|s| s.prefix == slow));
+            assert!(all_open_dbs_prometheus_metrics().contains(&slow));
+            done.send(()).unwrap();
+        });
+        let in_time = finished.recv_timeout(Duration::from_secs(10));
+        store.hold_lists(false);
+        assert_eq!(reader.join().unwrap(), (0, 0));
+        in_time.expect("a lookup waited for another tenant's S3 call");
+    }
+
+    #[test]
+    fn reader_arriving_during_a_refresh_waits_for_it_and_reads_one_version() {
+        let prefix = format!("refresh-gate/{}", uuid::Uuid::new_v4());
+        let mem = Arc::new(MemStore::default());
+        let store = HeldStore::over(&mem);
+        let writer = versioned_writer(&mem, &prefix, 32);
+        let db = refresh_every_read(Arc::clone(&store), &prefix);
+        let pooled = db.open_pooled_conn().unwrap();
+        let inner = Arc::clone(&db.state.inner);
+
+        store.hold_lists(true);
+        let first = std::thread::spawn(move || (read_versions(db.conn()).unwrap(), db));
+        store.wait_until_held();
+        // Commits made while the LIST is out: the LIST will show this one.
+        write_version(&writer, 1);
+        let second = std::thread::spawn(move || read_versions(&pooled).unwrap());
+        std::thread::sleep(Duration::from_millis(80));
+        let state = inner
+            .try_lock_for(Duration::from_secs(5))
+            .map(|g| (g.catching_up, g.shared_readers.len()));
+        let second_waits = !second.is_finished();
+        store.hold_lists(false);
+
+        let (first, _db) = first.join().unwrap();
+        assert_eq!(first, (1, 1), "a refresh sees everything committed before its LIST");
+        assert_eq!(second.join().unwrap(), (1, 1));
+        assert_eq!(state, Some((true, 0)), "nobody may read while a refresh is about to swap");
+        assert!(second_waits);
+        assert!(!inner.lock().catching_up);
+    }
+
+    #[test]
+    fn refresh_zero_reads_are_fresh_and_never_mix_versions_under_load() {
+        let prefix = format!("refresh-load/{}", uuid::Uuid::new_v4());
+        let mem = Arc::new(MemStore::default());
+        let store = HeldStore::over(&mem);
+        store.list_delay_us.store(300, Ordering::Relaxed);
+        let writer = versioned_writer(&mem, &prefix, 3);
+        let pool = refresh_every_read(Arc::clone(&store), &prefix);
+        let conns: Vec<Connection> = (0..3).map(|_| pool.open_pooled_conn().unwrap()).collect();
+        let alone = refresh_every_read(Arc::clone(&store), &prefix);
+        let committed = AtomicU64::new(0);
+        let stop = AtomicBool::new(false);
+        let reads = AtomicUsize::new(0);
+
+        // A peer's GC can delete an object that a running read still needs. That read has to fail
+        // with an I/O error (or be told to retry), and may never return a mixture.
+        let read = |conn: &Connection| match read_versions(conn) {
+            Ok((min, max)) => {
+                assert_eq!(min, max, "one read transaction saw two versions");
+                reads.fetch_add(1, Ordering::Relaxed);
+                Some(max as u64)
+            }
+            Err(e) => {
+                let msg = e.to_string().to_lowercase();
+                assert!(
+                    !msg.contains("malformed") && !msg.contains("corrupt") && !msg.contains("no such"),
+                    "unexpected read error: {e}"
+                );
+                let _ = conn.execute_batch("ROLLBACK");
+                None
+            }
+        };
+        std::thread::scope(|s| {
+            for conn in conns {
+                let (read, stop) = (&read, &stop);
+                s.spawn(move || {
+                    let mut last = 0;
+                    while !stop.load(Ordering::Relaxed) {
+                        if let Some(v) = read(&conn) {
+                            assert!(v >= last, "a connection went back from {last} to {v}");
+                            last = v;
+                        }
+                    }
+                });
+            }
+            let (read, stop_ref, committed_ref) = (&read, &stop, &committed);
+            s.spawn(move || {
+                while !stop_ref.load(Ordering::Relaxed) {
+                    let before = committed_ref.load(Ordering::SeqCst);
+                    if let Some(v) = read(alone.conn()) {
+                        assert!(v >= before, "read {v}, but {before} was committed before it began");
+                    }
+                }
+            });
+            s.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = catch_up_prefix(Some(&prefix));
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+            for version in 1..=150 {
+                write_version(&writer, version);
+                committed.store(version as u64, Ordering::SeqCst);
+                if version % 10 == 0 {
+                    writer.compact_and_gc().unwrap();
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        assert!(reads.load(Ordering::Relaxed) > 100, "too few reads finished");
+        assert_eq!(read_versions(pool.conn()).unwrap(), (150, 150));
+        let check: String = pool.conn().query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+        assert_eq!(check, "ok");
+    }
+
+    #[test]
+    fn catch_up_applied_after_the_database_moved_on() {
+        let prefix = format!("refresh-moved/{}", uuid::Uuid::new_v4());
+        let mem = Arc::new(MemStore::default());
+        let store = HeldStore::over(&mem);
+        let writer = versioned_writer(&mem, &prefix, 1);
+        let mut opts = S3VfsOptions::new(&prefix);
+        opts.auto_refresh_on_lock = false;
+        let db = S3SqliteDb::open_with_store(Arc::clone(&store) as Arc<dyn BlockingObjectStore>, opts).unwrap();
+        let inner = &db.state.inner;
+        let base = inner.lock().current_txid;
+        let refresh = || {
+            run_background_catch_up(Arc::clone(inner), Arc::new(AtomicBool::new(true)));
+            inner.lock().current_txid
+        };
+
+        // Another refresh applied the first of three fetched frames: only two are left.
+        let request = inner.lock().catch_up_request(false);
+        write_version(&writer, 1);
+        assert_eq!(refresh(), base + 1);
+        write_version(&writer, 2);
+        write_version(&writer, 3);
+        let fetched = request.fetch().unwrap();
+        assert_eq!(fetched.frames.len(), 3);
+        assert_eq!(inner.lock().apply_catch_up(fetched).unwrap(), 2);
+        assert_eq!(read_versions(db.conn()).unwrap(), (3, 3));
+
+        // It applied all of them, and more: nothing is applied, and nothing goes back.
+        let request = inner.lock().catch_up_request(false);
+        write_version(&writer, 4);
+        let fetched = request.fetch().unwrap();
+        write_version(&writer, 5);
+        assert_eq!(refresh(), base + 5);
+        assert_eq!(inner.lock().apply_catch_up(fetched).unwrap(), 0);
+        assert_eq!(inner.lock().current_txid, base + 5);
+
+        // It already got past a gap: no second reload.
+        let request = inner.lock().catch_up_request(false);
+        write_version(&writer, 6);
+        write_version(&writer, 7);
+        writer.compact_and_gc().unwrap();
+        write_version(&writer, 8);
+        let fetched = request.fetch().unwrap();
+        assert!(fetched.has_gap);
+        assert_eq!(refresh(), base + 8);
+        mem.reset_metrics();
+        assert_eq!(inner.lock().apply_catch_up(fetched).unwrap(), 0);
+        assert_eq!(mem.metrics_snapshot().get_requests, 0);
+        assert_eq!(read_versions(db.conn()).unwrap(), (8, 8));
+
+        // A failed reload emptied it: frames alone would leave holes, so it has to reload.
+        let request = inner.lock().catch_up_request(false);
+        write_version(&writer, 9);
+        let fetched = request.fetch().unwrap();
+        assert!(!fetched.has_gap);
+        store.fail_manifest.store(true, Ordering::SeqCst);
+        assert!(inner.lock().load_initial_index().is_err());
+        assert_eq!(inner.lock().current_txid, 0);
+        store.fail_manifest.store(false, Ordering::SeqCst);
+        inner.lock().apply_catch_up(fetched).unwrap();
+        assert_eq!(read_versions(db.conn()).unwrap(), (9, 9));
+    }
+
+    #[test]
+    fn failed_reload_after_a_gap_is_busy_and_never_an_empty_database() {
+        let prefix = format!("refresh-gap-503/{}", uuid::Uuid::new_v4());
+        let mem = Arc::new(MemStore::default());
+        let store = HeldStore::over(&mem);
+        let writer = versioned_writer(&mem, &prefix, 1);
+        let db = refresh_every_read(Arc::clone(&store), &prefix);
+        db.conn().busy_timeout(Duration::ZERO).unwrap();
+        assert_eq!(read_versions(db.conn()).unwrap(), (0, 0));
+
+        for version in 1..=5 {
+            write_version(&writer, version);
+        }
+        writer.compact_and_gc().unwrap();
+        store.fail_manifest.store(true, Ordering::SeqCst);
+        for _ in 0..2 {
+            let err = db
+                .conn()
+                .query_row("SELECT COUNT(*) FROM pair", [], |r| r.get::<_, i64>(0))
+                .expect_err("the index could not be loaded");
+            assert_eq!(err.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy), "{err}");
+        }
+        store.fail_manifest.store(false, Ordering::SeqCst);
+        assert_eq!(read_versions(db.conn()).unwrap(), (5, 5));
+    }
+
+    #[test]
+    fn failed_list_reaches_the_reader_and_keeps_the_old_view() {
+        let prefix = format!("refresh-list-503/{}", uuid::Uuid::new_v4());
+        let mem = Arc::new(MemStore::default());
+        let store = HeldStore::over(&mem);
+        let writer = versioned_writer(&mem, &prefix, 32);
+        let db = refresh_every_read(Arc::clone(&store), &prefix);
+        db.conn().busy_timeout(Duration::ZERO).unwrap();
+        assert_eq!(read_versions(db.conn()).unwrap(), (0, 0));
+        let before = db.state.inner.lock().current_txid;
+
+        write_version(&writer, 1);
+        store.fail_lists.store(true, Ordering::SeqCst);
+        let err = read_versions(db.conn()).expect_err("the read can't know that it is stale");
+        assert_eq!(err.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy), "{err}");
+        assert!(last_vfs_error().is_some_and(|e| e.contains("503")));
+        {
+            let g = db.state.inner.lock();
+            assert_eq!(g.current_txid, before);
+            assert!(g.commit_pages > 0 && g.shared_readers.is_empty() && !g.catching_up);
+        }
+        store.fail_lists.store(false, Ordering::SeqCst);
+        assert_eq!(read_versions(db.conn()).unwrap(), (1, 1));
+    }
+
+    #[test]
+    fn lease_holder_reads_on_while_lists_fail() {
+        let prefix = format!("refresh-list-503-lease/{}", uuid::Uuid::new_v4());
+        let store = HeldStore::over(&Arc::new(MemStore::default()));
+        let mut opts = S3VfsOptions::new(&prefix);
+        opts.auto_refresh_on_lock = true;
+        opts.refresh_interval_ms = 0;
+        opts.write_lease = true;
+        opts.write_lease_ttl_ms = 60_000;
+        let db = S3SqliteDb::open_with_store(Arc::clone(&store) as Arc<dyn BlockingObjectStore>, opts).unwrap();
+        db.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);").unwrap();
+        db.conn().busy_timeout(Duration::ZERO).unwrap();
+        let count = || db.conn().query_row("SELECT COUNT(*) FROM t", [], |r| r.get::<_, i64>(0));
+
+        store.fail_lists.store(true, Ordering::SeqCst);
+        assert_eq!(count().unwrap(), 1, "nobody else can commit while we hold the lease");
+        db.state.inner.lock().lease_held_until = None;
+        assert!(count().is_err(), "without the lease a peer may have committed");
+        store.fail_lists.store(false, Ordering::SeqCst);
+        assert_eq!(count().unwrap(), 1);
+    }
+
+    #[test]
+    fn panic_during_a_refresh_does_not_lock_readers_out() {
+        let prefix = format!("refresh-panic/{}", uuid::Uuid::new_v4());
+        let mem = Arc::new(MemStore::default());
+        let store = HeldStore::over(&mem);
+        versioned_writer(&mem, &prefix, 32);
+        let db = refresh_every_read(Arc::clone(&store), &prefix);
+        store.panic_lists.store(true, Ordering::SeqCst);
+        assert!(read_versions(db.conn()).is_err());
+        assert!(!db.state.inner.lock().catching_up);
+        assert_eq!(read_versions(db.conn()).unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn prefix_lookup_follows_open_close_and_reopen() {
+        let clean = format!("lookup-map/{}", uuid::Uuid::new_v4());
+        let store = Arc::new(MemStore::default());
+        let open = |prefix: String| {
+            let mut opts = S3VfsOptions::new(prefix);
+            opts.advertise_addr = Some("http://10.0.0.1".into());
+            S3SqliteDb::open_with_store(store.clone(), opts).unwrap()
+        };
+        let known = |prefix: &str| open_by_prefix().read().contains_key(prefix);
+        // Another test's walk over all databases can keep a closed one alive for a moment.
+        let eventually = |what: &str, done: &dyn Fn() -> bool| {
+            let give_up = Instant::now() + Duration::from_secs(20);
+            while !done() {
+                assert!(Instant::now() < give_up, "{what}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        assert_eq!(effective_txid_for_prefix(Some(&clean)), None);
+
+        // Two handles on one prefix, spelled differently. The older one is behind.
+        let old = open(format!("/{clean}/"));
+        let new = open(clean.clone());
+        new.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY);").unwrap();
+        for spelling in [clean.clone(), format!("/{clean}"), format!("{clean}//")] {
+            assert_eq!(open_dbs_at(Some(&spelling)).len(), 2, "{spelling}");
+            assert_eq!(effective_txid_for_prefix(Some(&spelling)), Some(1));
+        }
+        assert_eq!(effective_txid_for_prefix(Some("lookup-map")), None);
+        assert_eq!(effective_txid_for_prefix(Some(&format!("{clean}/child"))), None);
+        assert!(open_dbs_at(None).len() >= 2);
+
+        // Any handle can know the owner. A handle that holds the lease itself wins if it is older.
+        new.state.inner.lock().known_owner_addr = Some("http://10.0.0.2".into());
+        assert_eq!(current_write_owner_addr(Some(&clean)).as_deref(), Some("http://10.0.0.2"));
+        assert_eq!(current_write_owner_addr_or_probe(&clean).as_deref(), Some("http://10.0.0.2"));
+        old.state.inner.lock().lease_held_until = Some(Instant::now() + Duration::from_secs(60));
+        assert_eq!(current_write_owner_addr(Some(&clean)), None);
+        old.state.inner.lock().lease_held_until = None;
+
+        drop(new);
+        eventually("a closed handle is still found", &|| open_dbs_at(Some(&clean)).len() == 1);
+        assert_eq!(effective_txid_for_prefix(Some(&clean)), Some(0));
+        drop(old);
+        eventually("a closed prefix is still in the map", &|| !known(&clean));
+        assert_eq!(effective_txid_for_prefix(Some(&clean)), None);
+        let again = open(clean.clone());
+        assert_eq!(effective_txid_for_prefix(Some(&clean)), Some(1));
+        drop(again);
+        eventually("a closed prefix is still in the map", &|| !known(&clean));
     }
 }
