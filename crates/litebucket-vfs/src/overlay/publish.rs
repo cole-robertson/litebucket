@@ -1,43 +1,124 @@
 use super::*;
 
+/// Pages per request (1 MiB, the widest read-ahead window) and requests in flight while
+/// a pin is checked. Together they bound the memory and bandwidth a mount can take.
+const RUN_PAGES: usize = 256;
+const RUN_GAP_PAGES: usize = 16;
+const RUNS_IN_FLIGHT: usize = 32;
+
 impl DbInner {
     // A chunk manifest already checksums all pages. Replace only tail versions in
     // the XOR, including the old contribution of every truncated page.
     pub(super) fn pinned_checksum(&mut self) -> Result<u64, VfsError> {
-        let Some(manifest) = self
+        let mut initial = PageIndex::new(4096);
+        let mut sum = 0;
+        let (old, live): (Vec<u32>, Vec<u32>) = match self
             .base_manifest_override
             .clone()
             .filter(|m| m.db_checksum.is_some() && !m.chunks.is_empty())
-        else {
-            let mut sum = 0;
-            for pg in 1..=self.commit_pages {
-                sum ^= page_checksum(pg, &self.read_page_for(pg, false)?);
-            }
-            return Ok(sum);
-        };
-        let mut sum = manifest.db_checksum.unwrap();
-        let mut initial = PageIndex::new(4096);
-        initial.set_base_chunks_at(
-            manifest.chunk_pages,
-            manifest.chunks,
-            manifest.snapshot_txid,
-        );
-        let tail = self.page_index.overlay_pgnos();
-        for pg in tail
-            .into_iter()
-            .chain(self.commit_pages.saturating_add(1)..=manifest.commit_pages)
         {
-            if let Some(loc) = initial.get(pg) {
-                let raw = self.s3.get_range(&loc.key, loc.start, loc.end)?;
-                let old =
-                    decode_stored_page(&raw, 4096, &loc, pg, self.encryption_key.as_ref(), false)?;
-                sum ^= page_checksum(pg, &old);
+            Some(m) => {
+                sum = m.db_checksum.unwrap();
+                initial.set_base_chunks_at(m.chunk_pages, m.chunks, m.snapshot_txid);
+                let tail = self.page_index.overlay_pgnos();
+                let truncated = self.commit_pages.saturating_add(1)..=m.commit_pages;
+                (
+                    tail.iter().copied().chain(truncated).collect(),
+                    tail.into_iter().filter(|pg| *pg <= self.commit_pages).collect(),
+                )
             }
-            if pg <= self.commit_pages {
-                sum ^= page_checksum(pg, &self.read_page_for(pg, false)?);
+            None => (Vec::new(), (1..=self.commit_pages).collect()),
+        };
+        // Both versions of a changed page are immutable, so both may come from L2.
+        let mut plans = Vec::new();
+        for (index, pages, is_live) in [(&initial, old, false), (&self.page_index, live, true)] {
+            let mut missing = Vec::new();
+            for pg in pages {
+                let Some(loc) = index.get(pg) else {
+                    if is_live {
+                        sum ^= page_checksum(pg, &[0; 4096]);
+                    }
+                    continue;
+                };
+                let mut page = is_live.then(|| self.cache.get_vec(pg)).flatten();
+                if page.is_none()
+                    && let Some(l2) = &self.disk_cache
+                {
+                    let object = l2_scoped_key(&self.s3_bucket, &loc.key, &self.object_tags);
+                    page = l2
+                        .lock()
+                        .get_with_key(&object, loc.start, self.encryption_key.as_ref());
+                    if is_live && let Some(page) = &page {
+                        self.cache.insert_if_room(pg, page.clone());
+                    }
+                }
+                match page {
+                    Some(page) => sum ^= page_checksum(pg, &page),
+                    None => missing.push(pg),
+                }
+            }
+            for (_, batch_start, batch_end, loc, slot_len, batch) in coalesce_selected_page_runs(
+                index,
+                &missing,
+                &HashSet::new(),
+                4096,
+                RUN_PAGES,
+                RUN_GAP_PAGES,
+            ) {
+                let loc_l2_key = l2_scoped_key(&self.s3_bucket, &loc.key, &self.object_tags);
+                let plan = ColdPageFetchPlan {
+                    s3: Arc::clone(&self.s3),
+                    loc,
+                    loc_l2_key,
+                    batch,
+                    batch_start,
+                    batch_end,
+                    slot_len,
+                    page_size: 4096,
+                    encryption_key: self.encryption_key.clone(),
+                    allow_plaintext_read: false,
+                    disk_cache: self.disk_cache.clone(),
+                };
+                plans.push((plan, is_live));
             }
         }
-        Ok(sum)
+        let workers = if self.s3.supports_parallel_io() {
+            plans.len().min(RUNS_IN_FLIGHT)
+        } else {
+            1
+        };
+        let next = AtomicUsize::new(0);
+        let fetched = AtomicU64::new(0);
+        let l1 = Mutex::new(&mut self.cache);
+        let work = || -> Result<(), VfsError> {
+            while let Some((plan, is_live)) = plans.get(next.fetch_add(1, Ordering::Relaxed)) {
+                let pages = plan
+                    .s3
+                    .get_range(&plan.loc.key, plan.batch_start, plan.batch_end)
+                    .map_err(VfsError::S3)
+                    .and_then(|raw| decode_cold_page_batch(plan, &raw))
+                    // One failure fails the mount, so stop the other workers early.
+                    .inspect_err(|_| next.store(plans.len(), Ordering::Relaxed))?;
+                for (pg, _, page) in pages {
+                    fetched.fetch_xor(page_checksum(pg, &page), Ordering::Relaxed);
+                    if *is_live {
+                        l1.lock().insert_if_room(pg, page);
+                    }
+                }
+            }
+            Ok(())
+        };
+        if workers <= 1 {
+            work()?;
+        } else {
+            std::thread::scope(|s| {
+                let running: Vec<_> = (0..workers).map(|_| s.spawn(work)).collect();
+                running
+                    .into_iter()
+                    .try_for_each(|w| w.join().expect("base checksum worker"))
+            })?;
+        }
+        Ok(sum ^ fetched.into_inner())
     }
 }
 
@@ -321,5 +402,254 @@ impl OverlaySession {
         )?;
         invalidate_prefetched_prefix(name);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+
+    /// An in-memory bucket that logs page reads and can break one of them.
+    #[derive(Default)]
+    struct Bucket {
+        name: String,
+        objects: Mutex<BTreeMap<String, Vec<u8>>>,
+        ranges: Mutex<Vec<String>>,
+        /// Reads until the broken one, and whether it fails (true) or comes back short.
+        broken: Mutex<Option<(usize, bool)>>,
+    }
+
+    fn etag(body: &[u8]) -> String {
+        hex::encode(Sha256::digest(body))
+    }
+
+    impl Bucket {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                name: format!("test-{}", uuid::Uuid::new_v4()),
+                ..Default::default()
+            })
+        }
+        fn put(&self, k: &str, b: Vec<u8>, ok: impl Fn(Option<&Vec<u8>>) -> bool) -> Result<String, S3Error> {
+            let mut objects = self.objects.lock();
+            if !ok(objects.get(k)) {
+                return Err(S3Error::PreconditionFailed(k.into()));
+            }
+            let tag = etag(&b);
+            objects.insert(k.into(), b);
+            Ok(tag)
+        }
+        /// Reads of page data. Opening the index alone reads each LTX object from byte 0.
+        fn take_reads(&self) -> usize {
+            std::mem::take(&mut *self.ranges.lock()).len()
+        }
+    }
+
+    impl BlockingObjectStore for Bucket {
+        fn ensure_bucket(&self) -> Result<(), S3Error> {
+            Ok(())
+        }
+        fn get_object(&self, k: &str) -> Result<ObjectData, S3Error> {
+            let body = self.objects.lock().get(k).cloned().ok_or_else(|| S3Error::NotFound(k.into()))?;
+            Ok(ObjectData { etag: etag(&body), body: Bytes::from(body) })
+        }
+        fn get_range(&self, k: &str, s: u64, e: u64) -> Result<Bytes, S3Error> {
+            let body = self.get_object(k)?.body;
+            let mut end = (e as usize + 1).min(body.len());
+            if s > 0 {
+                self.ranges.lock().push(k.into());
+                let mut broken = self.broken.lock();
+                match &mut *broken {
+                    Some((0, true)) => return Err(S3Error::Config("injected failure".into())),
+                    Some((0, false)) => end -= 1,
+                    Some((n, _)) => *n -= 1,
+                    None => {}
+                }
+            }
+            Ok(body.slice((s as usize).min(end)..end))
+        }
+        fn put_object(&self, k: &str, b: Vec<u8>) -> Result<String, S3Error> {
+            self.put(k, b, |_| true)
+        }
+        fn put_if_none_match(&self, k: &str, b: Vec<u8>) -> Result<String, S3Error> {
+            self.put(k, b, |old| old.is_none())
+        }
+        fn put_if_match(&self, k: &str, b: Vec<u8>, tag: &str) -> Result<String, S3Error> {
+            self.put(k, b, |old| old.is_some_and(|old| etag(old) == tag))
+        }
+        fn delete_object(&self, k: &str) -> Result<(), S3Error> {
+            self.objects.lock().remove(k);
+            Ok(())
+        }
+        fn list_prefix(&self, p: &str) -> Result<Vec<ListedObject>, S3Error> {
+            let objects = self.objects.lock();
+            Ok(objects
+                .iter()
+                .filter(|(k, _)| k.starts_with(p))
+                .map(|(k, b)| ListedObject { key: k.clone(), size: b.len() as u64, etag: etag(b) })
+                .collect())
+        }
+        fn metrics_snapshot(&self) -> S3MetricsSnapshot {
+            S3Metrics::default().snapshot()
+        }
+        fn reset_metrics(&self) {}
+        fn bucket_scope(&self) -> Option<String> {
+            Some(self.name.clone())
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Base {
+        NoManifest,
+        Tail,
+        Grown,
+        Shrunk,
+    }
+
+    /// About 400 pages. The small chunks make a chunk manifest without a 16 MB fixture. One
+    /// commit larger than a chunk would write a manifest by itself, so later ones stay below.
+    fn seed(s: &Arc<Bucket>, kind: Base, key: &Option<EncryptionKey>) {
+        let mut opts = S3VfsOptions::new("prod/db");
+        opts.encryption_key = key.clone();
+        if kind != Base::NoManifest {
+            opts.snapshot_chunk_pages = 128;
+        }
+        let db = S3SqliteDb::open_with_store(s.clone(), opts).unwrap();
+        let fill = |from: u32, to: u32| {
+            db.conn()
+                .execute(
+                    "WITH RECURSIVE n(x) AS (SELECT ?1 UNION ALL SELECT x+1 FROM n WHERE x<?2)
+                     INSERT INTO t SELECT x, 0, hex(randomblob(500)) FROM n",
+                    [from, to],
+                )
+                .unwrap();
+        };
+        db.conn()
+            .execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY, n INTEGER, body TEXT)")
+            .unwrap();
+        fill(1, 1200);
+        if kind != Base::NoManifest {
+            db.compact().unwrap();
+        }
+        for id in (7..1200).step_by(31) {
+            db.conn().execute("UPDATE t SET n=n+1 WHERE id=?1", [id]).unwrap();
+        }
+        match kind {
+            Base::Grown => fill(1201, 1500),
+            Base::Shrunk => db.conn().execute_batch("DELETE FROM t WHERE id>300; VACUUM").unwrap(),
+            _ => {}
+        }
+    }
+
+    fn pinned(s: &Arc<Bucket>, key: &Option<EncryptionKey>) -> DbInner {
+        let mut opts = S3VfsOptions::new("prod/db");
+        opts.pin_txid = Some(u64::MAX);
+        opts.encryption_key = key.clone();
+        let mut b = DbInner::configured(s.clone(), &opts).unwrap();
+        b.load_initial_index().unwrap();
+        b.pin_txid = Some(b.current_txid);
+        b
+    }
+
+    fn page_by_page(s: &Arc<Bucket>, key: &Option<EncryptionKey>) -> Vec<Vec<u8>> {
+        let mut b = pinned(s, key);
+        (1..=b.commit_pages).map(|pg| b.read_page_for(pg, false).unwrap()).collect()
+    }
+
+    fn sum(pages: &[Vec<u8>]) -> u64 {
+        crate::ltx::compute_db_checksum((1..).zip(pages.iter().map(Vec::as_slice)))
+    }
+
+    #[test]
+    fn batched_pin_checksum_equals_every_page_read_one_by_one() {
+        for key in [None, Some(EncryptionKey::generate_random())] {
+            for kind in [Base::NoManifest, Base::Tail, Base::Grown, Base::Shrunk] {
+                let s = Bucket::new();
+                seed(&s, kind, &key);
+                let pages = page_by_page(&s, &key);
+                let mut b = pinned(&s, &key);
+                let was = b.base_manifest_override.as_ref().map_or(0, |m| m.commit_pages);
+                match kind {
+                    Base::NoManifest => assert_eq!(was, 0),
+                    Base::Tail => assert_eq!(was, b.commit_pages),
+                    Base::Grown => assert!(was < b.commit_pages),
+                    Base::Shrunk => assert!(was > b.commit_pages),
+                }
+                assert!(!b.page_index.overlay_pgnos().is_empty());
+                s.take_reads();
+                assert_eq!(b.pinned_checksum().unwrap(), sum(&pages), "{kind:?}");
+                let reads = s.take_reads();
+                assert!(reads < 60, "{kind:?} took {reads} reads for {} pages", pages.len());
+                // What the check left in memory must be what the pin holds.
+                for pg in b.cache.cached_pgnos() {
+                    assert_eq!(b.cache.get_vec(pg).unwrap(), pages[pg as usize - 1]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mount_reads_base_once_and_reopens_from_the_shared_ring() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir_all(&dir).unwrap();
+        let key = Some(EncryptionKey::generate_random());
+        let s = Bucket::new();
+        seed(&s, Base::Tail, &key);
+        let expected = sum(&page_by_page(&s, &key));
+        let opts = || OverlayOptions { source: "litebucket://prod/db".into(), ..Default::default() };
+        let lbo = dir.join("a.lbo");
+        let mount = |s: &Arc<Bucket>| {
+            OverlaySession::create_with_store(&lbo, opts(), s.clone(), key.clone())
+        };
+
+        // A failed or short read must fail the mount, never record another checksum.
+        for (last, fails) in [(false, true), (true, true), (false, false), (true, false)] {
+            // Another name, so that the pages of an earlier attempt are not in the ring.
+            let s = Bucket::new();
+            seed(&s, Base::Tail, &key);
+            let expected = sum(&page_by_page(&s, &key));
+            s.take_reads();
+            pinned(&s, &key).pinned_checksum().unwrap();
+            let reads = s.take_reads();
+            assert!(reads > 1);
+            let broken = (if last { reads - 1 } else { 0 }, fails);
+            *s.broken.lock() = Some(broken);
+            assert!(mount(&s).is_err(), "{broken:?} of {reads}");
+            assert!(!lbo.exists());
+            // Trying again after a partial mount must not trust anything wrong either.
+            *s.broken.lock() = None;
+            assert_eq!(mount(&s).unwrap().header().base_db_checksum, expected);
+            fs::remove_file(&lbo).unwrap();
+        }
+        let a = mount(&s).unwrap();
+        assert_eq!(a.header().base_db_checksum, expected);
+        a.conn().execute_batch("UPDATE t SET n=99 WHERE id=5").unwrap();
+        drop(a);
+
+        s.take_reads();
+        let a = OverlaySession::open_with_store(&lbo, s.clone(), key.clone()).unwrap();
+        // Other tests share the ring and may evict a slot or two.
+        let reads = s.take_reads();
+        assert!(reads <= 4, "reopen read the base {reads} times");
+        let row = |sql: &str| a.conn().query_row(sql, [], |r| r.get::<_, String>(0)).unwrap();
+        assert_eq!(row("PRAGMA integrity_check"), "ok");
+        assert_eq!(row("SELECT group_concat(n) FROM t WHERE id IN (5,7,8)"), "99,1,0");
+        drop(a);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pin_checksum_still_notices_a_changed_object() {
+        let s = Bucket::new();
+        seed(&s, Base::Tail, &None);
+        let before = pinned(&s, &None).pinned_checksum().unwrap();
+        let (key, start) = {
+            let b = pinned(&s, &None);
+            let loc = b.page_index.get(1).unwrap();
+            (loc.key.to_string(), loc.start as usize)
+        };
+        s.objects.lock().get_mut(&key).unwrap()[start + 2000] ^= 1;
+        assert_ne!(pinned(&s, &None).pinned_checksum().unwrap(), before);
     }
 }
