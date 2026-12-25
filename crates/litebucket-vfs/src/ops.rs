@@ -636,6 +636,9 @@ pub fn clone_sqlite_prefix_with_store_keys(
             }
             let mut dst_manifest = src_manifest.clone();
             dst_manifest.parent_prefixes.clear();
+            // A clone lives on when the branch it was made from expires. It keeps the fork fields:
+            // without them it could not be merged into the branch's parent.
+            dst_manifest.expires_at_ms = None;
             dst_manifest.snapshot_key = new_chunks
                 .first()
                 .map(|c| c.key.clone())
