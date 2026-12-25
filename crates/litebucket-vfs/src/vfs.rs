@@ -62,6 +62,9 @@ pub const DEFAULT_PAGE_SIZE: usize = 4096;
 /// [`is_draining`] so load balancers stop routing traffic before the container exits.
 static DRAINING: AtomicBool = AtomicBool::new(false);
 
+/// Whether this shutdown's first drain has written the hotlists. Later drains skip them.
+static DRAIN_WROTE_HOTLISTS: AtomicBool = AtomicBool::new(false);
+
 /// Returns `true` once [`begin_shutdown_drain`] (or [`set_draining`]) has been triggered
 /// for this process. Wire into `/up` or `/ready` health checks for zero-downtime rolling deploys.
 pub fn is_draining() -> bool {
@@ -71,6 +74,9 @@ pub fn is_draining() -> bool {
 /// Set or clear the process-wide draining state (primarily for tests or custom shutdown hooks).
 pub fn set_draining(draining: bool) {
     DRAINING.store(draining, Ordering::Release);
+    if !draining {
+        DRAIN_WROTE_HOTLISTS.store(false, Ordering::Release);
+    }
 }
 
 /// Durability / commit mode for the `s3ltx` VFS:
@@ -10020,21 +10026,31 @@ fn release_write_lease_unlocked(inner: &Arc<Mutex<DbInner>>) {
     if !held {
         return;
     }
-    if let Ok(obj) = s3.get_object(&lock_key)
-        && let Ok(rec) = serde_json::from_slice::<WriteLockRecord>(&obj.body)
-            && rec.owner == node_id {
-                let has_yield = rec.yield_to.is_some();
-                let next_owner = rec.yield_to.unwrap_or_default();
-                let now = Utc::now().timestamp_millis();
-                let released = WriteLockRecord {
-                    owner: next_owner,
-                    epoch: rec.epoch.saturating_add(1),
-                    expires_at_ms: if has_yield { now + 4_000 } else { 0 },
-                    yield_to: None,
-                    owner_addr: None,
-                };
-                let _ = s3.put_if_match(&lock_key, serde_json::to_vec(&released).unwrap(), &obj.etag);
-            }
+    let mut epoch = None;
+    for _ in 0..3 {
+        let Ok(obj) = s3.get_object(&lock_key) else { return };
+        let Ok(rec) = serde_json::from_slice::<WriteLockRecord>(&obj.body) else { return };
+        // A new epoch means the lease was claimed again, maybe by a late write of this process.
+        if rec.owner != node_id || *epoch.get_or_insert(rec.epoch) != rec.epoch {
+            return;
+        }
+        let has_yield = rec.yield_to.is_some();
+        let next_owner = rec.yield_to.unwrap_or_default();
+        let now = Utc::now().timestamp_millis();
+        let released = WriteLockRecord {
+            owner: next_owner,
+            epoch: rec.epoch.saturating_add(1),
+            expires_at_ms: if has_yield { now + 4_000 } else { 0 },
+            yield_to: None,
+            owner_addr: None,
+        };
+        let res = s3.put_if_match(&lock_key, serde_json::to_vec(&released).unwrap(), &obj.etag);
+        // 412: a waiting container asked for the lease after we read it. Giving up here would
+        // leave it waiting for the TTL, so read its request and hand the lease over.
+        if !matches!(res, Err(S3Error::PreconditionFailed(_))) {
+            return;
+        }
+    }
 }
 
 /// Acquire (or verify in-RAM ownership of) the distributed `{prefix}/write_lock.json` inside
@@ -11174,85 +11190,123 @@ fn update_manifest_hotlist_unlocked(arc: &Arc<Mutex<DbInner>>) -> Result<usize, 
     }
 }
 
+/// Most requests a shutdown drain keeps in flight, one blocking thread each. Matches the S3 client's
+/// idle pool per host, so the connections the flushes open are reused to release the leases.
+const DRAIN_MAX_IN_FLIGHT: usize = 64;
+
+/// Longest [`begin_shutdown_drain`] waits for hotlists, once every commit is durable.
+const DRAIN_HOTLIST_BUDGET: Duration = Duration::from_secs(5);
+
+fn open_db_arcs() -> Vec<Arc<Mutex<DbInner>>> {
+    let mut list = open_dbs().lock();
+    list.retain(|w| w.strong_count() > 0);
+    list.iter().filter_map(|w| w.upgrade()).collect()
+}
+
 /// Begin graceful shutdown drain: sets [`is_draining`] to `true` (promoting any late in-flight
 /// `SyncMode::Batched` commits to synchronous S3/R2 flushes so no data is stranded in RAM), then
-/// drains all staged buffers, persists updated hotlists (best-effort), and releases distributed
-/// write leases in parallel across all open DBs.
+/// across all open DBs, up to 64 at a time: flushes every staged buffer, releases the distributed
+/// write leases, and persists updated hotlists (best effort, at most 5 seconds).
+///
+/// Safe to call more than once, which most apps do (a worker hook, then `at_exit`, then C `atexit`):
+/// a second call waits for the first, picks up late commits and leaves the hotlists alone.
 pub fn begin_shutdown_drain() -> usize {
+    /// Held for the whole drain, so that a process can't exit from `atexit` while a drain on
+    /// another thread is still releasing leases.
+    static ONE_DRAIN: Mutex<()> = Mutex::new(());
+
     DRAINING.store(true, Ordering::Release);
+    let _one_drain = ONE_DRAIN.lock();
     let flushed = flush_all_open_dbs();
-    let arcs: Vec<Arc<Mutex<DbInner>>> = {
-        let mut list = open_dbs().lock();
-        list.retain(|w| w.strong_count() > 0);
-        list.iter().filter_map(|w| w.upgrade()).collect()
-    };
-    for arc in arcs {
-        let should_persist = {
-            let g = arc.lock();
-            g.hotlist_enabled
-                && g.pin_txid.is_none()
-                && g.cache.hits() > 0
-                && !g.page_index.chunks().is_empty()
-        };
-        if should_persist {
-            let _ = update_manifest_hotlist_unlocked(&arc);
-        }
+    if !DRAIN_WROTE_HOTLISTS.swap(true, Ordering::AcqRel) {
+        write_hotlists(open_db_arcs());
     }
     flushed
 }
 
-fn flush_all_open_dbs_inner() -> (usize, Vec<(String, VfsError)>) {
-    let arcs: Vec<Arc<Mutex<DbInner>>> = {
-        let mut list = open_dbs().lock();
-        list.retain(|w| w.strong_count() > 0);
-        list.iter().filter_map(|w| w.upgrade()).collect()
-    };
-    if arcs.is_empty() {
-        return (0, Vec::new());
+/// Best-effort hotlist update for a shutting-down process. The threads are detached: whatever a slow
+/// or hung bucket hasn't answered within [`DRAIN_HOTLIST_BUDGET`] must not hold up the exit.
+fn write_hotlists(arcs: Vec<Arc<Mutex<DbInner>>>) {
+    let deadline = Instant::now() + DRAIN_HOTLIST_BUDGET;
+    let workers = arcs.len().min(DRAIN_MAX_IN_FLIGHT);
+    let queue = Arc::new(Mutex::new(arcs));
+    let (running, all_done) = std::sync::mpsc::channel::<()>();
+    for _ in 0..workers {
+        let (queue, running) = (Arc::clone(&queue), running.clone());
+        let _ = std::thread::Builder::new()
+            .name("litebucket-hotlist".into())
+            .spawn(move || {
+                let _running = running;
+                while Instant::now() < deadline {
+                    let Some(arc) = queue.lock().pop() else { break };
+                    let should_persist = {
+                        let g = arc.lock();
+                        g.hotlist_enabled
+                            && g.pin_txid.is_none()
+                            && g.cache.hits() > 0
+                            && !g.page_index.chunks().is_empty()
+                    };
+                    if should_persist {
+                        let _ = update_manifest_hotlist_unlocked(&arc);
+                    }
+                }
+            });
     }
-    if arcs.len() == 1 {
-        let arc = &arcs[0];
-        let mut errors = Vec::new();
-        let flushed = match drain_all_staged_unlocked(arc, false) {
-            Ok(true) => 1,
-            Ok(false) => 0,
-            Err(e) => {
-                let prefix = arc.lock().prefix.clone();
-                warn!(%prefix, error = %e, "shutdown flush_all_open_dbs error");
-                errors.push((prefix, e));
-                0
-            }
-        };
-        release_write_lease_unlocked(arc);
-        return (flushed, errors);
-    }
+    drop(running);
+    // Nothing is ever sent: this returns once every worker has dropped its sender, or at the deadline.
+    let _ = all_done.recv_timeout(DRAIN_HOTLIST_BUDGET);
+}
 
-    let next_idx = AtomicUsize::new(0);
+/// Flush every open DB, then release its write lease, up to [`DRAIN_MAX_IN_FLIGHT`] at a time.
+///
+/// Flushes go first because they are what a `SIGKILL` loses: no worker releases a lease while a DB
+/// still waits for its flush to start. There is no barrier between the two passes, so one slow or
+/// hung DB occupies one worker and holds up neither the flushes nor the leases of the others.
+fn flush_all_open_dbs_inner() -> (usize, Vec<(String, VfsError)>) {
+    let arcs = open_db_arcs();
+    let next_flush = AtomicUsize::new(0);
+    let to_release = Mutex::new(VecDeque::new());
     let flushed = AtomicUsize::new(0);
     let errors: Mutex<Vec<(String, VfsError)>> = Mutex::new(Vec::new());
-    let workers = arcs.len().min(16);
-    std::thread::scope(|s| {
-        for _ in 0..workers {
-            s.spawn(|| loop {
-                let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                if i >= arcs.len() {
-                    break;
-                }
-                let arc = &arcs[i];
-                match drain_all_staged_unlocked(arc, false) {
-                    Ok(true) => {
-                        flushed.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Ok(false) => {}
-                    Err(e) => {
-                        let prefix = arc.lock().prefix.clone();
-                        warn!(%prefix, error = %e, "shutdown flush_all_open_dbs error");
-                        errors.lock().push((prefix, e));
-                    }
-                }
-                release_write_lease_unlocked(arc);
-            });
+    let worker = || {
+        while let Some(arc) = arcs.get(next_flush.fetch_add(1, Ordering::Relaxed)) {
+            let first = drain_all_staged_unlocked(arc, false);
+            to_release.lock().push_back((arc, first));
         }
+        loop {
+            // Empty means done: a worker that is still flushing comes back here for its own DB.
+            let Some((arc, first)) = to_release.lock().pop_front() else {
+                break;
+            };
+            // Flush once more before giving the lease up. Usually a no-op without any request, but
+            // it picks up a commit acknowledged while this DB waited its turn, and gives a flush
+            // that hit a transient S3 error a second try. A fenced DB has already dropped its
+            // staged commits: another try would find nothing to do and hide the loss.
+            let res = match first {
+                Err(VfsError::Fenced) => Err(VfsError::Fenced),
+                first => drain_all_staged_unlocked(arc, false)
+                    .map(|again| again || matches!(first, Ok(true))),
+            };
+            match res {
+                Ok(true) => {
+                    flushed.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    let prefix = arc.lock().prefix.clone();
+                    warn!(%prefix, error = %e, "shutdown flush_all_open_dbs error");
+                    errors.lock().push((prefix, e));
+                }
+            }
+            release_write_lease_unlocked(arc);
+        }
+    };
+    std::thread::scope(|s| {
+        // The calling thread is a worker too, so a process at its thread limit still drains.
+        for _ in 1..arcs.len().min(DRAIN_MAX_IN_FLIGHT) {
+            let _ = std::thread::Builder::new().spawn_scoped(s, worker);
+        }
+        worker();
     });
     (flushed.load(Ordering::Relaxed), errors.into_inner())
 }
@@ -11260,10 +11314,11 @@ fn flush_all_open_dbs_inner() -> (usize, Vec<(String, VfsError)>) {
 /// Synchronously flush all staged AND in-flight write-back buffers AND release distributed write
 /// leases across every open `litebucket` database in this process.
 ///
-/// When multiple databases are open (e.g. multi-tenant deployments), drains up to 16 databases in
-/// parallel over the shared HTTP/2 connection pool so rolling deploys stay well inside `SIGTERM`
-/// grace windows. For full graceful shutdown (also engaging the [`is_draining`] write barrier),
-/// call [`begin_shutdown_drain`]. For error reporting, call [`try_flush_all_open_dbs`].
+/// When multiple databases are open (e.g. multi-tenant deployments), drains up to 64 databases in
+/// parallel over the shared HTTP connection pool, every flush before the first lease release, so
+/// rolling deploys stay inside `SIGTERM` grace windows. For full graceful shutdown (also engaging
+/// the [`is_draining`] write barrier), call [`begin_shutdown_drain`]. For error reporting, call
+/// [`try_flush_all_open_dbs`].
 pub fn flush_all_open_dbs() -> usize {
     flush_all_open_dbs_inner().0
 }
