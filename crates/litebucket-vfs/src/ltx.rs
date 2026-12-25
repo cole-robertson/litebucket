@@ -46,6 +46,11 @@ pub struct LtxHeader {
 }
 
 impl LtxHeader {
+    /// Tells this LTX from any other that was ever uploaded under the same key.
+    pub fn tag(&self) -> u64 {
+        self.payload_crc64 ^ (self.timestamp_ms as u64)
+    }
+
     pub fn is_snapshot(&self) -> bool {
         (self.flags & LTX_FLAG_SNAPSHOT) != 0
     }
