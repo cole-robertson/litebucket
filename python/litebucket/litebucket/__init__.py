@@ -273,6 +273,17 @@ def _sanitize_prefix(prefix: str) -> str:
     return cleaned
 
 
+def _build_uri(clean_prefix: str, params: list[tuple[str, str]]) -> str:
+    # Connections that write to one database share one view and one writer slot unless told
+    # otherwise. Read-only, pinned and overlay databases keep their own: they never compete to
+    # write, and in a shared view a long read holds up every commit.
+    own = {"shared", "pin_txid", "overlay", "overlay_create", "base", "at", "txid"}
+    alone = ("mode", "ro") in params or own & {k for k, _ in params}
+    if not alone and not os.environ.get("LITEBUCKET_SHARED_POOL"):
+        params.append(("shared", "1"))
+    return f"file:{clean_prefix}?{urlencode(params)}"
+
+
 def database_uri(
     prefix: str,
     *,
@@ -292,7 +303,7 @@ def database_uri(
             params.append((mapped, "1" if raw else "0"))
         else:
             params.append((mapped, str(raw)))
-    return f"file:{clean}?{urlencode(params)}"
+    return _build_uri(clean, params)
 
 
 def parse_database_url(url: str | None) -> str | None:
@@ -317,7 +328,7 @@ def parse_database_url(url: str | None) -> str | None:
         for k, v in parse_qsl(raw_query, keep_blank_values=True):
             if k != "vfs":
                 params.append((k, v))
-    return f"file:{clean}?{urlencode(params)}"
+    return _build_uri(clean, params)
 
 
 def open_database(

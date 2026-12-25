@@ -88,10 +88,13 @@ test('URL parsing, URI builder, and dual-load extension idempotency', () => {
   assert.equal(p1, p2);
   assert.equal(p1, libraryPath());
 
-  assert.equal(databaseUri('myapp/primary', { sync: 'strict', ramCacheMb: 64 }), 'file:myapp/primary?vfs=litebucket&sync=strict&ram_cache_mb=64');
+  assert.equal(databaseUri('myapp/primary', { sync: 'strict', ramCacheMb: 64 }), 'file:myapp/primary?vfs=litebucket&sync=strict&ram_cache_mb=64&shared=1');
+  assert.equal(databaseUri('a', { pinTxid: 7 }), 'file:a?vfs=litebucket&pin_txid=7');
+  assert.equal(databaseUri('a', { readOnly: true }), 'file:a?vfs=litebucket&mode=ro');
+  assert.equal(databaseUri('a', { shared: false }), 'file:a?vfs=litebucket&shared=0');
   assert.equal(
     parseDatabaseUrl('litebucket://prod/main?sync=strict&hotlist=1#frag'),
-    'file:prod/main?vfs=litebucket&sync=strict&hotlist=1'
+    'file:prod/main?vfs=litebucket&sync=strict&hotlist=1&shared=1'
   );
   assert.equal(parseDatabaseUrl('sqlite://local.db'), null);
   assert.throws(() => databaseUri('../escape'), /traversal/i);

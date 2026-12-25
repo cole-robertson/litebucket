@@ -5,6 +5,28 @@ module LiteBucket
     end
   end
 
+  # ActiveRecord 7 waits for a busy database inside SQLite, holding Ruby's global lock. When the
+  # writer it waits for is another thread here, that thread can't run to finish its commit. Wait in
+  # Ruby instead, as ActiveRecord 8 does.
+  module RubyBusyWait
+    def configure_connection
+      super
+      timeout = @config[:timeout]
+      return unless timeout && @config[:database].to_s.include?("vfs=litebucket")
+
+      seconds = Integer(timeout).fdiv(1000)
+      deadline = nil
+      (@raw_connection || @connection).busy_handler do |count|
+        now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        deadline = now + seconds if count.zero?
+        next false if now > deadline
+
+        sleep(0.001)
+        true
+      end
+    end
+  end
+
   class Railtie < Rails::Railtie
     # Intercept `DATABASE_URL=litebucket://...` before Rails parses `config/database.yml` or
     # merges `ENV["DATABASE_URL"]` via `ConnectionUrlResolver` (which would otherwise raise
@@ -75,6 +97,12 @@ module LiteBucket
       )
       LiteBucket.register!(required: need_vfs)
       at_exit { LiteBucket.begin_shutdown_drain! }
+    end
+
+    initializer "litebucket.busy_wait" do
+      ActiveSupport.on_load(:active_record_sqlite3adapter) do
+        prepend LiteBucket::RubyBusyWait if ActiveRecord::VERSION::MAJOR < 8
+      end
     end
 
     rake_tasks do

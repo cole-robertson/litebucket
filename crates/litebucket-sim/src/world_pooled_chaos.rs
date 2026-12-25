@@ -9,6 +9,8 @@
 //!   second pooled connection + external 412 fence (proves `skip_cache_update_when_staged` is killed).
 //! - Deterministic `Batched` `should_flush` S3 error + SQLite `ROLLBACK` (proves
 //!   `skip_batched_should_flush_rollback_suppression` is killed).
+//! - The same world in `SyncMode::Strict` (`pooled_strict`): while one pooled connection's commit is
+//!   still uploading, the other reads the old state and cannot write; afterwards it sees the commit.
 //! - Cooperative `write_lock.json` lease handoffs (`poll_write_lease_once`), compaction + GC,
 //!   and full `PRAGMA integrity_check` (ALL rows) + index-vs-table count parity + LTX chain oracle.
 
@@ -21,6 +23,7 @@ use rusqlite::Connection;
 use crate::rng::{SimRng, TraceLog};
 use crate::sim_s3::{SimFaultConfig, SimulatedS3};
 use crate::world_vfs::WorldOutcome;
+use crate::world_write_lease::expire_write_lock_in_s3;
 
 const PREFIX: &str = "sim-pooled-chaos";
 
@@ -31,9 +34,9 @@ struct SessionRow {
     last_activity: i64,
 }
 
-fn pooled_opts(hooks: VfsMutantHooks) -> S3VfsOptions {
+fn pooled_opts(mode: SyncMode, hooks: VfsMutantHooks) -> S3VfsOptions {
     let mut o = S3VfsOptions::new(PREFIX);
-    o.sync_mode = SyncMode::Batched;
+    o.sync_mode = mode;
     o.flush_interval_ms = 0; // Deterministic flushes driven by DST
     o.flush_max_pages = 8; // Low threshold so multi-page txns hit `should_flush` in xSync!
     o.compact_every_txids = 6;
@@ -44,6 +47,14 @@ fn pooled_opts(hooks: VfsMutantHooks) -> S3VfsOptions {
     o.auto_refresh_on_lock = true;
     o.refresh_interval_ms = 0;
     o.async_compact = false;
+    if mode == SyncMode::Strict {
+        // So that a seed always replays. Strict retries take real time, so leases must not run out
+        // by the clock: the world expires them itself. And with a refresh on every read, a read
+        // during another connection's upload starts a LIST on a background thread, which would
+        // draw from the shared fault stream at a random moment.
+        o.write_lease_ttl_ms = 3_600_000;
+        o.refresh_interval_ms = 3_600_000;
+    }
     o.mutant_hooks = hooks;
     o
 }
@@ -51,9 +62,10 @@ fn pooled_opts(hooks: VfsMutantHooks) -> S3VfsOptions {
 fn open_proc(
     s3: &Arc<SimulatedS3>,
     node: &str,
+    mode: SyncMode,
     hooks: VfsMutantHooks,
 ) -> Result<(S3SqliteDb, Connection), VfsError> {
-    let db = S3SqliteDb::open_with_store(s3.node_view(node, true), pooled_opts(hooks))?;
+    let db = S3SqliteDb::open_with_store(s3.node_view(node, true), pooled_opts(mode, hooks))?;
     db.set_simulated_sigstop(true);
     let _ = db.conn().execute_batch("PRAGMA busy_timeout = 0;");
     let pooled = db.open_pooled_conn()?;
@@ -197,12 +209,17 @@ fn verify_cold_oracle(
 }
 
 pub fn run_pooled_chaos_world(
+    mode: SyncMode,
     seed: u64,
     steps: usize,
     faults: SimFaultConfig,
     hooks: VfsMutantHooks,
     record_trace: bool,
 ) -> WorldOutcome {
+    let world = match mode {
+        SyncMode::Batched => "pooled_chaos",
+        SyncMode::Strict => "pooled_strict",
+    };
     let mut rng = SimRng::new(seed ^ 0x7001_EDCA_0500_0007);
     let mut trace = TraceLog::new(record_trace);
     let mut violations = Vec::new();
@@ -212,12 +229,12 @@ pub fn run_pooled_chaos_world(
     // Open 3 independent simulated processes, each with 2 pooled connections!
     let mut procs: Vec<(S3SqliteDb, Connection)> = Vec::new();
     for idx in 0..3 {
-        match open_proc(&s3, &format!("p{idx}"), hooks) {
+        match open_proc(&s3, &format!("p{idx}"), mode, hooks) {
             Ok(pair) => procs.push(pair),
             Err(e) => {
                 violations.push(format!("BOOTSTRAP_OPEN_P{idx}_FAILED: {e}"));
                 return WorldOutcome {
-                    world: "pooled_chaos".to_string(),
+                    world: world.to_string(),
                     seed,
                     steps,
                     violations,
@@ -270,6 +287,7 @@ pub fn run_pooled_chaos_world(
     let mut next_sess: u64 = 1;
     let mut next_ts: i64 = 200;
     let mut overlap_flushes: u64 = 0;
+    let mut lease_waits: u64 = 0;
     let mut should_flush_rollbacks: u64 = 0;
     let mut vacuum_shrinks: u64 = 0;
     let mut lease_handoffs: u64 = 0;
@@ -396,6 +414,70 @@ pub fn run_pooled_chaos_world(
             next_ts += 1;
             let payload_a = format!("overlap-a-{step}");
             let payload_b = format!("overlap-b-{step}");
+            const INSERT: &str = "INSERT INTO sessions (id, user_id, payload, last_activity) VALUES (?1, ?2, ?3, ?4)";
+
+            if mode == SyncMode::Strict {
+                s3.arm_ltx_put_pause();
+                let (committed, during, second_write) = {
+                    let (db_ref, pooled_ref) = &mut procs[active_idx];
+                    std::thread::scope(|scope| {
+                        let (gate, sid, payload) = (&s3, &sid_b, &payload_b);
+                        let handle = scope.spawn(move || {
+                            gate.wait_ltx_put_entered();
+                            let mut seen = Vec::new();
+                            let rows = read_sessions_and_check_indexes(pooled_ref, "during_put", &mut seen);
+                            let write = pooled_ref.execute(INSERT, rusqlite::params![sid, 43i64, payload, ts_b]);
+                            gate.release_ltx_put_pause();
+                            (rows, seen, write)
+                        });
+                        let res = db_ref.conn().execute(INSERT, rusqlite::params![&sid_a, 42i64, &payload_a, ts_a]);
+                        // A commit that never reached its PUT must not leave the other thread waiting.
+                        s3.release_ltx_put_pause();
+                        let (rows, seen, write) = handle.join().expect("second connection panicked");
+                        violations.extend(seen);
+                        (res, rows, write)
+                    })
+                };
+                if during.as_ref() != Some(&expected) {
+                    violations.push(format!("step={step}: UNCOMMITTED_STATE_VISIBLE_TO_POOL"));
+                }
+                if committed.is_ok() && second_write.is_ok() {
+                    violations.push(format!("step={step}: TWO_WRITERS_IN_ONE_POOL"));
+                }
+                if committed.is_err() {
+                    // A lease claim whose answer was lost can leave another process as the owner in
+                    // S3 without it knowing. Refusing is right until that lease expires, not after.
+                    lease_waits += 1;
+                    expire_write_lock_in_s3(&s3, PREFIX);
+                    if second_write.is_ok() {
+                        violations.push(format!("step={step}: SECOND_WRITER_PASSED_A_FOREIGN_LEASE"));
+                    }
+                    if let Err(e) = procs[active_idx]
+                        .0
+                        .conn()
+                        .execute(INSERT, rusqlite::params![&sid_a, 42i64, &payload_a, ts_a])
+                    {
+                        violations.push(format!("step={step}: STRICT_COMMIT_FAILED_WITHOUT_FOREIGN_LEASE: {e}"));
+                    }
+                }
+                expected.insert(sid_a, SessionRow { user_id: 42, payload: payload_a, last_activity: ts_a });
+                // The second connection sees the commit at once and can now write itself.
+                let pooled = &procs[active_idx].1;
+                if read_sessions_and_check_indexes(pooled, "after_put", &mut violations).as_ref() != Some(&expected) {
+                    violations.push(format!("step={step}: COMMIT_MISSING_IN_POOL"));
+                }
+                match pooled.execute(INSERT, rusqlite::params![&sid_b, 43i64, &payload_b, ts_b]) {
+                    Ok(_) => {
+                        expected.insert(sid_b, SessionRow { user_id: 43, payload: payload_b, last_activity: ts_b });
+                    }
+                    Err(e) => violations.push(format!("step={step}: SECOND_COMMIT_FAILED: {e}")),
+                }
+                verify_cold_oracle(&s3, &expected, &format!("step={step}_strict_overlap"), &mut violations);
+                overlap_flushes += 1;
+                s3.set_faults(faults);
+                trace.record(format!("step={step} strict_overlap count={overlap_flushes}"));
+                continue;
+            }
 
             // Stage Tx1 (`sid_a`) on conn0
             if procs[active_idx]
@@ -557,7 +639,8 @@ pub fn run_pooled_chaos_world(
             }
             s3.set_faults(faults);
             trace.record(format!("step={step} overlap_flush count={overlap_flushes}"));
-        } else if roll < 72 {
+        } else if roll < 72 && !(mode == SyncMode::Strict && should_flush_rollbacks >= 3) {
+            // (Strict waits out real retry pauses here, so three per seed are enough.)
             // 3. `Batched` `should_flush` threshold hit under S3 503 followed by SQLite ROLLBACK!
             //    Kills `skip_batched_should_flush_rollback_suppression` deterministically!
             s3.set_faults(clean_faults);
@@ -708,7 +791,7 @@ pub fn run_pooled_chaos_world(
 
     let s3_stats = s3.stats();
     WorldOutcome {
-        world: "pooled_chaos".to_string(),
+        world: world.to_string(),
         seed,
         steps,
         violations,
@@ -716,6 +799,7 @@ pub fn run_pooled_chaos_world(
         trace: trace.lines,
         stats: serde_json::json!({
             "overlap_flushes": overlap_flushes,
+            "lease_waits": lease_waits,
             "should_flush_rollbacks": should_flush_rollbacks,
             "vacuum_shrinks": vacuum_shrinks,
             "lease_handoffs": lease_handoffs,

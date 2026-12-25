@@ -1,5 +1,5 @@
 use serde::Serialize;
-use litebucket_vfs::{VfsMutantHooks, WalReplicatorMutantHooks};
+use litebucket_vfs::{SyncMode, VfsMutantHooks, WalReplicatorMutantHooks};
 
 use crate::sim_s3::SimFaultConfig;
 use crate::world_batched::run_batched_world;
@@ -237,7 +237,7 @@ pub fn run_mutation_suite(seed_start: u64, seed_count: usize) -> Vec<MutantResul
                 skip_cache_update_when_staged: true,
                 ..Default::default()
             };
-            run_pooled_chaos_world(seed, 40, base_faults, m, false)
+            run_pooled_chaos_world(SyncMode::Batched, seed, 40, base_faults, m, false)
         },
     ));
 
@@ -253,7 +253,7 @@ pub fn run_mutation_suite(seed_start: u64, seed_count: usize) -> Vec<MutantResul
                 skip_batched_should_flush_rollback_suppression: true,
                 ..Default::default()
             };
-            run_pooled_chaos_world(seed, 40, base_faults, m, false)
+            run_pooled_chaos_world(SyncMode::Batched, seed, 40, base_faults, m, false)
         },
     ));
 
