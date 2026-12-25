@@ -3375,9 +3375,16 @@ impl ServiceProvider for LiteBucketServiceProvider {
                     std::sync::atomic::Ordering::SeqCst,
                 )
                 .is_ok()
+                && let Ok(held) = laravel_console::console::signals::Listener::new(
+                    laravel::console::Signal::Terminate,
+                )
                 && let Ok(mut sigterm) =
                     tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
             {
+                // Laravel lets `SIGTERM` end the process at once when its last listener is gone, and
+                // its server drops its own while the signal is still being handled. With one held for
+                // good, the process always gets to upload its last commits.
+                std::mem::forget(held);
                 tokio::spawn(async move {
                     if sigterm.recv().await.is_some() {
                         let _ = tokio::task::spawn_blocking(begin_shutdown_drain).await;
