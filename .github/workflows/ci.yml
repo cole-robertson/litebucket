@@ -35,6 +35,7 @@ jobs:
           --test default_vfs_local_ops
           --test edge_case_torture
           --test failed_reload
+          --test fork
           --test late_flush
           --test live_upload_consistency
           --test merge_history
