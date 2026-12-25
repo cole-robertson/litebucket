@@ -1133,16 +1133,20 @@ where
     Ok(())
 }
 
-fn list_index_rootpages(conn: &Connection) -> Result<Vec<u32>, VfsError> {
-    let mut stmt = conn.prepare(
-        "SELECT rootpage FROM sqlite_master WHERE type = 'index' AND rootpage IS NOT NULL AND rootpage > 0",
-    )?;
+/// Root pages of every B-tree whose rows are never reported as user changes: indexes, SQLite's own
+/// tables (`sqlite_sequence`, `sqlite_stat1`), LiteBucket's bookkeeping, and FTS / R-Tree shadow
+/// tables. `user_tables` comes from [`list_user_tables_meta`].
+fn list_non_user_rootpages(
+    conn: &Connection,
+    user_tables: &BTreeMap<String, (String, u32)>,
+) -> Result<Vec<u32>, VfsError> {
+    let mut stmt = conn.prepare("SELECT name, rootpage FROM sqlite_master WHERE rootpage > 0")?;
     let mut out = Vec::new();
-    let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?;
     for r in rows {
-        let rp = r?;
-        if rp > 0 {
-            out.push(rp as u32);
+        let (name, rootpage) = r?;
+        if !user_tables.contains_key(&name) {
+            out.push(rootpage);
         }
     }
     Ok(out)
@@ -1158,7 +1162,8 @@ fn list_index_rootpages(conn: &Connection) -> Result<Vec<u32>, VfsError> {
 ///   `[lo, hi]` `_rowid_` intervals covering EVERY modified, split, or deleted leaf page!
 /// - Enforces a strict **page-accounting soundness invariant**: every page in `modified_pages`
 ///   must be proven to belong to page 1 / `sqlite_master`, a dirty table's B-tree or traced
-///   overflow chain, an index B-tree/overflow chain, a freelist page, or a pointer-map page.
+///   overflow chain, an index or bookkeeping (`sqlite_sequence`, shadow tables, ...) B-tree or
+///   overflow chain, a freelist page, or a pointer-map page.
 ///   If ANY modified page remains unaccounted for (for instance, an in-place `sqlite3_blob_write`
 ///   or freelist-reused overflow-page edit whose owning leaf page stayed byte-identical), returns
 ///   `None` so callers fall back safely to full scans with zero false negatives!
@@ -1389,9 +1394,10 @@ where
             )
             .ok()?;
         }
-        // 4. Account for all index B-trees (and overflow chains of modified index pages).
+        // 4. Account for all index and bookkeeping B-trees (and overflow chains of their modified
+        //    pages).
         if has_unaccounted(&accounted_pages) {
-            let base_idxs = list_index_rootpages(base_conn).ok()?;
+            let base_idxs = list_non_user_rootpages(base_conn, &base_meta).ok()?;
             for rp in base_idxs {
                 collect_all_btree_pages_and_dirty_overflows(
                     rp,
@@ -1403,7 +1409,7 @@ where
                 )
                 .ok()?;
             }
-            let other_idxs = list_index_rootpages(other_conn).ok()?;
+            let other_idxs = list_non_user_rootpages(other_conn, &other_meta).ok()?;
             for rp in other_idxs {
                 collect_all_btree_pages_and_dirty_overflows(
                     rp,
@@ -1474,6 +1480,16 @@ pub(crate) fn read_table_snapshots_from_conn_scoped(
     read_table_snapshots(conn, only_tables, row_scopes, None)
 }
 
+/// Does the table have a column of its own called `_rowid_`? Then that name no longer means the row's
+/// id. `table_xinfo` also lists generated columns, which `table_info` leaves out.
+fn has_rowid_column(conn: &Connection, table: &str) -> Result<bool, VfsError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_xinfo(?1) WHERE name = '_rowid_' COLLATE NOCASE)",
+        [table],
+        |r| r.get(0),
+    )?)
+}
+
 // When applying an immutable changeset, look up its actual primary keys under
 // the write fence, including composite and WITHOUT ROWID keys. Physical page
 // numbers from the reviewed database have no meaning on an advancing target.
@@ -1522,9 +1538,7 @@ fn read_table_snapshots(
         };
 
         let is_without_rowid = ddl.to_ascii_uppercase().contains("WITHOUT ROWID");
-        let has_literal_rowid_col = columns
-            .iter()
-            .any(|c| c.eq_ignore_ascii_case("_rowid_"));
+        let has_literal_rowid_col = has_rowid_column(conn, &name)?;
         let narrowed_ranges: Option<&[(i64, i64)]> = if !is_without_rowid && !has_literal_rowid_col
         {
             match row_scopes.and_then(|m| m.get(&name)) {
@@ -3788,6 +3802,32 @@ pub fn build_logical_changeset(
 ) -> Result<LogicalChangeset, VfsError> {
     let base_snaps = read_table_snapshots_from_conn(base_conn, dirty_tables_hint)?;
     let source_snaps = read_table_snapshots_from_conn(source_conn, dirty_tables_hint)?;
+    changeset_from_snapshots(
+        &base_snaps,
+        &source_snaps,
+        source_conn,
+        base_rev_id,
+        source_rev_id,
+        source_sha256,
+    )
+}
+
+/// Same as [`build_logical_changeset`], but reads only the rows inside `scope`, the changed leaf
+/// ranges between the two immutable files. `None` reads every table in full. The result is
+/// byte-identical either way: a row outside the ranges sits on a leaf that is the same in both
+/// files, so it can't be part of the changeset.
+pub(crate) fn build_logical_changeset_scoped(
+    base_conn: &Connection,
+    source_conn: &Connection,
+    base_rev_id: &str,
+    source_rev_id: &str,
+    source_sha256: &str,
+    scope: Option<&DirtyScopeHint>,
+) -> Result<LogicalChangeset, VfsError> {
+    let tables = scope.map(|s| &s.dirty_tables);
+    let rows = scope.map(|s| &s.row_scopes);
+    let base_snaps = read_table_snapshots_from_conn_scoped(base_conn, tables, rows)?;
+    let source_snaps = read_table_snapshots_from_conn_scoped(source_conn, tables, rows)?;
     changeset_from_snapshots(
         &base_snaps,
         &source_snaps,

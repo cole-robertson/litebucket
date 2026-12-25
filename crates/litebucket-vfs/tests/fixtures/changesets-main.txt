@@ -1,0 +1,9 @@
+every_row sha256=83603471c2ce41bb8574211e7574cf3c1f762ebff4142e9d0cb2923f738059a7 json_bytes=969104 ins=0 upd=2400 del=0
+inserts_deletes_moves sha256=c275dd542d8b1b17a26816a18e4cac2a2c419b1eea3de68794f61647e807f3bc json_bytes=94836 ins=240 upd=80 del=320
+one_row sha256=e2d9856f28a8253ed07d99aae8f2b4638dfc9dacac61aaa939a8bc85f93d9ae7 json_bytes=764 ins=0 upd=1 del=0
+one_text_key sha256=8947a835c3b28e2ed9fa596da40c0cafe1f7a67d7339979a8c0a684a66aed2e5 json_bytes=783 ins=0 upd=1 del=0
+overflow sha256=55e193c0570e8377b7bfe781a7038a36c2fa722f1bb2a1436721b1df687583e7 json_bytes=835409 ins=0 upd=98 del=6
+scattered_100 sha256=dcea1a3a01c5f723db98a083700c624cd4a319db76dca7c03af98bdce5e5bb57 json_bytes=228554 ins=0 upd=600 del=0
+scattered_20 sha256=d1d65d9549867228d30b6dda590b6a1b8e23731323c5b601039af36eb47db4e3 json_bytes=46429 ins=0 upd=120 del=0
+schema sha256=1d9fe40996cbbb6f4d0e3976c53c3dfdf6c17c89466ffa3024b893aab96d85df json_bytes=135395 ins=2 upd=350 del=0
+vacuum sha256=fae3d64870abc4c5ba4ab4c1beb6c5dba57e4edc565b99b91c575e8b93176115 json_bytes=8247 ins=0 upd=18 del=24
