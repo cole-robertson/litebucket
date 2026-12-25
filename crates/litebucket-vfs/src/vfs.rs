@@ -8194,6 +8194,9 @@ pub struct DeepVerifyReport {
     pub db_checksum: Option<String>,
     pub manifest_checksum_matched: Option<bool>,
     pub sqlite_header_ok: bool,
+    /// What SQLite's `PRAGMA integrity_check` says. Checksums only prove that the bucket still holds what
+    /// was uploaded. If a damaged database was uploaded, they match. A sample can't answer this.
+    pub integrity_check: String,
     pub elapsed_ms: u64,
 }
 
@@ -8203,6 +8206,8 @@ pub struct DeepVerifyReport {
 ///   sampled pages (`Some(n)`, always including page 1 and the last page) with zero local disk I/O.
 /// - Verifies SQLite Page 1 header magic (`SQLite format 3\0`) and rolling `db_checksum` against
 ///   `manifest.json` on full scans.
+/// - Runs `PRAGMA integrity_check` on full scans, with up to 256 MB of cache, so that a database up to
+///   that size is downloaded once.
 pub fn verify_prefix_streaming_with_store(
     store: Arc<dyn BlockingObjectStore>,
     prefix: &str,
@@ -8215,6 +8220,7 @@ pub fn verify_prefix_streaming_with_store(
     opts.warmup_mode = WarmupMode::Off;
     opts.disk_cache_bytes = 0;
     opts.readahead_pages = 64;
+    opts.shared_ram_cache = Some(SharedRamCache::new(256 << 20));
     let db = S3SqliteDb::open_with_store(store, opts)?;
 
     let verified_ltx_max_txid = db.verify_ltx_chain()?;
@@ -8239,6 +8245,7 @@ pub fn verify_prefix_streaming_with_store(
             db_checksum: None,
             manifest_checksum_matched: None,
             sqlite_header_ok: false,
+            integrity_check: "empty prefix (no database found)".to_string(),
             elapsed_ms: started.elapsed().as_millis() as u64,
         });
     }
@@ -8299,9 +8306,35 @@ pub fn verify_prefix_streaming_with_store(
     } else {
         None
     };
+    drop(g);
+
+    let integrity_check = if is_sampled {
+        format!("not checked: only {} of {commit_pages} pages were read", targets.len())
+    } else {
+        let verdict = match db.conn().query_row("PRAGMA integrity_check;", [], |r| r.get(0)) {
+            Ok(verdict) => verdict,
+            Err(e)
+                if matches!(
+                    e.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+                ) =>
+            {
+                e.to_string()
+            }
+            Err(e) => return Err(e.into()),
+        };
+        // Another process may have cleaned up what we were reading. Then this handle has moved on.
+        let now = db.current_txid();
+        if now != txid {
+            return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+                "'{prefix}' moved from txid {txid} to {now} while it was verified; run it again"
+            ))));
+        }
+        verdict
+    };
 
     Ok(DeepVerifyReport {
-        ok: sqlite_header_ok && txid > 0 && commit_pages > 0,
+        ok: sqlite_header_ok && (is_sampled || integrity_check == "ok"),
         prefix: prefix.trim_matches('/').to_string(),
         mode: if is_sampled { "deep_sampled" } else { "deep_full" }.to_string(),
         txid,
@@ -8317,6 +8350,7 @@ pub fn verify_prefix_streaming_with_store(
         },
         manifest_checksum_matched,
         sqlite_header_ok,
+        integrity_check,
         elapsed_ms: started.elapsed().as_millis() as u64,
     })
 }

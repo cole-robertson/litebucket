@@ -77,6 +77,7 @@ jobs:
           --test small_branch_mark
           --test stray_upload
           --test takeover
+          --test verify_deep
       - name: Rustdoc (-D warnings)
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
       - name: No raw open of a file that SQLite may have open
