@@ -217,7 +217,8 @@ jobs:
               for arcname, data in entries:
                   info = zipfile.ZipInfo(arcname)
                   info.compress_type = zipfile.ZIP_DEFLATED
-                  info.external_attr = (0o755 if arcname == worker else 0o644) << 16  # pip keeps the mode
+                  # pip only keeps the mode if the file type is there too (0o100000: a regular file).
+                  info.external_attr = (0o100755 if arcname == worker else 0o100644) << 16
                   zf.writestr(info, data)
                   digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
                   record_lines.append(f"{arcname},sha256={digest},{len(data)}")
