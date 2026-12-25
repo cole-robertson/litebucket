@@ -185,8 +185,7 @@ fn old(shape: Shape) -> Objects {
         commit(&db, 2);
     }
     drop(db);
-    let objects = b.objects.lock().clone();
-    objects
+    b.objects.lock().clone()
 }
 
 /// Calls `then` for every point at which a `shred` of `app/old` can stop: how many deletions worked, and
