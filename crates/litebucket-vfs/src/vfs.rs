@@ -8213,7 +8213,7 @@ fn sqlite_text_for(vfs: *mut ffi::sqlite3_vfs) -> SqliteText {
 
 /// How often this process lost commits of a database, by prefix. Outlives the open database.
 fn losses_by_prefix() -> &'static Mutex<HashMap<String, u64>> {
-    static LOSSES: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    static LOSSES: PerProcess<Mutex<HashMap<String, u64>>> = PerProcess::new();
     LOSSES.get_or_init(Mutex::default)
 }
 

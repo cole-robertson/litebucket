@@ -212,6 +212,34 @@ class TestFork(unittest.TestCase):
         self.assertEqual(reader.execute("PRAGMA integrity_check").fetchone(), ("ok",))
         reader.close()
 
+    def test_the_parents_lost_commit_is_reported_to_the_parent(self):
+        options = {"sync": "batched", "flush_ms": 20}
+        prefix, c = self.create("lost", **options)
+        # Another process writes first, so the parent's next commit can't be uploaded.
+        in_child(lambda: self.write(prefix, "rival", sync="strict"))
+        c.execute("INSERT INTO t VALUES ('lost')")
+        c.commit()
+        deadline = time.monotonic() + 10
+        while "lost" in self.rows(c):  # until the background upload is refused. Nobody is told.
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.02)
+
+        def child():
+            mine = litebucket.open_database(prefix, **options)
+            mine.execute("INSERT INTO t VALUES ('child')")
+            mine.commit()
+            litebucket.flush_staged(prefix)
+            mine.execute("PRAGMA litebucket_flush")
+            mine.close()
+
+        in_child(child)
+        with self.assertRaises(litebucket.LostCommitError):
+            litebucket.flush_staged(prefix)
+        c.close()
+        reader = litebucket.open_database(prefix, sync="strict")
+        self.assertEqual(self.rows(reader), ["rival", "child"])
+        reader.close()
+
     def test_an_inherited_connection_fails_and_changes_nothing(self):
         for sync, options in (("strict", {}), ("batched", STAGED)):
             with self.subTest(sync=sync):
