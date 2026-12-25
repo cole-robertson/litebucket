@@ -7003,10 +7003,10 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
             local_path.display()
         ))));
     }
-    // Checkpoint any WAL frames into the main DB file, verify integrity, collect schema root pages
-    // for the 1-RTT boot_pack, and HOLD a read transaction across streaming so concurrent
-    // writers/checkpoints cannot mutate pages mid-push!
-    let (_read_conn, schema_root_pages) = {
+    // Checkpoint any WAL frames into the main DB file and verify integrity. Commits that land
+    // after this are read from the WAL by the snapshot below. This connection closes last, so that
+    // SQLite tidies up the `-wal` and `-shm` files of a database nobody else has open.
+    let _conn = {
         let conn = open_local_sqlite(local_path)?;
         let _ = conn.busy_timeout(Duration::from_millis(250));
         // Avoid thrashing SQLite's default 2 MB page cache when checking multi-GB databases.
@@ -7051,41 +7051,15 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
                 "litebucket push: SQLite check passed"
             );
         }
-        conn.execute_batch("BEGIN DEFERRED;")?;
-        let roots = collect_schema_root_pages(&conn);
-        (conn, roots)
+        conn
     };
 
-    let mut file = std::fs::File::open(local_path)
-        .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
-    let file_len = file
-        .metadata()
-        .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?
-        .len();
-    if file_len < 100 {
-        return Err(VfsError::S3(S3Error::Config(
-            "input file is not a valid SQLite 3 database".into(),
-        )));
-    }
-    let mut header100 = [0u8; 100];
-    file.read_exact(&mut header100)
-        .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
-    if &header100[..16] != b"SQLite format 3\0" {
-        return Err(VfsError::S3(S3Error::Config(
-            "input file is not a valid SQLite 3 database".into(),
-        )));
-    }
-    let raw_ps = u16::from_be_bytes([header100[16], header100[17]]) as usize;
-    let page_size = if raw_ps == 1 { 65536 } else { raw_ps };
-    if !LtxHeader::is_valid_page_size(page_size as u32) || !(file_len as usize).is_multiple_of(page_size) {
-        return Err(VfsError::S3(S3Error::Config(format!(
-            "unexpected sqlite file length {} for page_size {}",
-            file_len, page_size
-        ))));
-    }
-    let commit_pages = (file_len / (page_size as u64)) as u32;
-    file.seek(SeekFrom::Start(0))
-        .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+    // One consistent state of the database for the whole upload, whatever the app does meanwhile.
+    // The caller remembers the file's time, not we.
+    let snapshot = crate::local_snapshot::LocalSnapshot::open(local_path, |_| None)?;
+    let page_size = snapshot.page_size;
+    let file_len = snapshot.file_len;
+    let commit_pages = snapshot.commit_pages;
 
     if force {
         for sub in ["ltx/", "snapshots/"] {
@@ -7108,21 +7082,8 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
     // `LTX_FLAG_CHUNK_COMMIT` txid=1 + `manifest.json` so peak RAM stays bounded and never hits
     // S3's 5 GB PUT cap!
     let (uploaded_len, boot_pack_key) = if commit_pages <= chunk_pages {
-        let mut entries = Vec::with_capacity(commit_pages as usize);
-        for pg in 1..=commit_pages {
-            let mut page = vec![0u8; page_size];
-            file.read_exact(&mut page)
-                .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
-            if pg == 1 {
-                if page[18] == 2 {
-                    page[18] = 1;
-                }
-                if page[19] == 2 {
-                    page[19] = 1;
-                }
-            }
-            entries.push((pg, page));
-        }
+        let entries = snapshot.read_pages(1, commit_pages)?;
+        snapshot.finish()?;
         let ltx_bytes = encode_ltx_entries_with_key(
             LTX_FLAG_INCREMENTAL,
             page_size as u32,
@@ -7187,45 +7148,28 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
         );
 
         let upload_push_chunk = |cidx: u32| -> Result<PushChunkOutput, VfsError> {
-            let mut f = std::fs::File::open(local_path)
-                .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
             let start_pg = cidx * chunk_pages + 1;
             let end_pg = ((cidx + 1) * chunk_pages).min(commit_pages);
             let count = (end_pg - start_pg + 1) as usize;
-            let start_byte = ((start_pg - 1) as u64) * (page_size as u64);
-            f.seek(SeekFrom::Start(start_byte))
-                .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
-            let mut entries = Vec::with_capacity(count);
+            let entries = snapshot.read_pages(start_pg, end_pg)?;
             let mut structural = Vec::new();
             let mut priority_bp: Vec<(u32, Vec<u8>)> = Vec::new();
             let mut struct_bp: Vec<(u32, Vec<u8>)> = Vec::new();
             let mut chunk_checksum = 0u64;
-            for pg in start_pg..=end_pg {
-                let mut page = vec![0u8; page_size];
-                f.read_exact(&mut page)
-                    .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
-                if pg == 1 {
-                    if page[18] == 2 {
-                        page[18] = 1;
-                    }
-                    if page[19] == 2 {
-                        page[19] = 1;
-                    }
-                }
-                chunk_checksum ^= page_checksum(pg, &page);
+            for (pg, page) in &entries {
+                chunk_checksum ^= page_checksum(*pg, page);
                 if hotlist_enabled {
-                    let is_struct = is_sqlite_btree_structural_page(pg, &page, commit_pages);
-                    let is_root = pg == 1 || schema_root_pages.contains(&pg);
+                    let is_struct = is_sqlite_btree_structural_page(*pg, page, commit_pages);
+                    let is_root = *pg == 1 || snapshot.schema_root_pages.contains(pg);
                     if is_struct || is_root {
-                        structural.push(pg);
+                        structural.push(*pg);
                     }
                     if is_root && priority_bp.len() < BOOT_PACK_MAX_PAGES {
-                        priority_bp.push((pg, page.clone()));
+                        priority_bp.push((*pg, page.clone()));
                     } else if is_struct && struct_bp.len() < BOOT_PACK_MAX_PAGES {
-                        struct_bp.push((pg, page.clone()));
+                        struct_bp.push((*pg, page.clone()));
                     }
                 }
-                entries.push((pg, page));
             }
             let snap_bytes = encode_ltx_entries_with_key(
                 LTX_FLAG_SNAPSHOT,
@@ -7327,6 +7271,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
                 record_bp(pri_bp, st_bp);
             }
         }
+        snapshot.finish()?;
         let snapshot_key = chunks.first().map(|c| c.key.clone()).unwrap_or_default();
         let hot_page_ranges = if hotlist_enabled {
             encode_hot_page_ranges(

@@ -33,6 +33,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::{EncryptionKey, sanitize_tenant_id};
+use crate::local_snapshot::{LocalSnapshot, read_change_counter, read_db_header};
 use crate::ltx::{
     BOOT_PACK_MAX_PAGES, LTX_FLAG_INCREMENTAL, LTX_FLAG_SNAPSHOT, LTX_HEADER_SIZE, LtxHeader,
     encode_chunk_commit_ltx, encode_ltx_entries_with_key, page_checksum,
@@ -41,22 +42,21 @@ use crate::ops::discover_remote_head_with_store;
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, SnapshotChunk};
 use crate::vfs::{
     DEFAULT_HOTLIST_MAX_PAGES, S3SqliteDb, S3VfsOptions, SnapshotManifest, VfsError,
-    build_and_upload_boot_pack, collect_schema_root_pages, encode_hot_page_ranges,
-    hotlist_enabled_from_env, is_sqlite_btree_structural_page, open_existing_local_sqlite,
-    open_local_sqlite,
+    build_and_upload_boot_pack, encode_hot_page_ranges, hotlist_enabled_from_env,
+    is_sqlite_btree_structural_page, open_existing_local_sqlite, open_local_sqlite,
     open_local_sqlite_ro, pull_sqlite_file_with_store_opts, push_sqlite_file_with_store_opts,
 };
 
 const WAL_MAGIC_LE: u32 = 0x377f_0682;
 const WAL_MAGIC_BE: u32 = 0x377f_0683;
-const WAL_HEADER_SIZE: usize = 32;
+pub(crate) const WAL_HEADER_SIZE: usize = 32;
 const WAL_FRAME_HEADER_SIZE: usize = 24;
 const WAL_POS_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct WalHeader {
+pub(crate) struct WalHeader {
     big_endian: bool,
-    page_size: usize,
+    pub(crate) page_size: usize,
     checkpoint_seq: u32,
     salt1: u32,
     salt2: u32,
@@ -106,11 +106,14 @@ pub struct WalReplicatorMutantHooks {
 }
 
 #[derive(Debug, Clone)]
-struct WalFrame {
-    pgno: u32,
-    db_size_after_commit: u32,
-    page: Vec<u8>,
+pub(crate) struct WalFrame {
+    pub(crate) pgno: u32,
+    pub(crate) db_size_after_commit: u32,
+    pub(crate) page: Vec<u8>,
 }
+
+/// Header, committed frames, and the running checksum after the last of them.
+pub(crate) type CommittedWal = (WalHeader, Vec<WalFrame>, (u32, u32));
 
 /// Configuration for [`WalReplicator`] controlling checkpointing, compaction, and PITR retention.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -319,7 +322,7 @@ fn parse_wal_tail(
 }
 
 /// Parse all valid, checksum-verified, committed frames from a full SQLite `-wal` byte slice.
-fn parse_committed_wal(raw: &[u8]) -> Option<(WalHeader, Vec<WalFrame>, (u32, u32))> {
+pub(crate) fn parse_committed_wal(raw: &[u8]) -> Option<CommittedWal> {
     let hdr = parse_wal_header(raw)?;
     let (frames, end_cksum) = parse_wal_tail(&hdr, &raw[WAL_HEADER_SIZE..], (hdr.cksum1, hdr.cksum2));
     Some((hdr, frames, end_cksum))
@@ -365,7 +368,7 @@ fn read_wal_tail_frames(
     Some(parse_wal_tail(hdr, &tail, init_cksum))
 }
 
-fn normalize_page1_for_vfs(pgno: u32, page: &mut [u8]) {
+pub(crate) fn normalize_page1_for_vfs(pgno: u32, page: &mut [u8]) {
     if pgno == 1 && page.len() >= 20 {
         if page[18] == 2 {
             page[18] = 1;
@@ -376,7 +379,7 @@ fn normalize_page1_for_vfs(pgno: u32, page: &mut [u8]) {
     }
 }
 
-fn wal_path_for(db_path: &Path) -> PathBuf {
+pub(crate) fn wal_path_for(db_path: &Path) -> PathBuf {
     let mut os = db_path.as_os_str().to_os_string();
     os.push("-wal");
     PathBuf::from(os)
@@ -641,7 +644,7 @@ pub fn prepare_restored_db_for_incremental_sync(
         let _: String = conn.query_row("PRAGMA journal_mode=WAL;", [], |r| r.get(0))?;
     }
     let stamp = settled_file_stamp(db_path);
-    let cc = read_main_db_change_counter(db_path);
+    let cc = read_change_counter(db_path);
     let pos = PersistedWalPosition {
         version: WAL_POS_VERSION,
         prefix: prefix.trim_matches('/').to_string(),
@@ -866,10 +869,11 @@ impl WalReplicator {
     }
 
     fn settled_stamp(&self) -> Option<(u64, u64)> {
-        if self.mutants.trust_fresh_stamps {
-            return file_stamp(&self.db_path);
-        }
-        settled_file_stamp(&self.db_path)
+        self.how_to_stamp()(&self.db_path)
+    }
+
+    fn how_to_stamp(&self) -> fn(&Path) -> Option<(u64, u64)> {
+        if self.mutants.trust_fresh_stamps { file_stamp } else { settled_file_stamp }
     }
 
     fn warn_if_not_wal_mode(&mut self) {
@@ -1019,7 +1023,7 @@ impl WalReplicator {
         {
             let _ = std::fs::create_dir_all(parent);
         }
-        let main_cc = read_main_db_change_counter(&self.db_path);
+        let main_cc = read_change_counter(&self.db_path);
         let pos = PersistedWalPosition {
             version: WAL_POS_VERSION,
             prefix: self.prefix.trim_matches('/').to_string(),
@@ -1075,7 +1079,7 @@ impl WalReplicator {
                 return false;
             }
             if pos.change_counter.is_some()
-                && read_main_db_change_counter(&self.db_path) != pos.change_counter
+                && read_change_counter(&self.db_path) != pos.change_counter
             {
                 return false;
             }
@@ -1325,7 +1329,7 @@ impl WalReplicator {
                         "this filesystem does not store file times finely enough to tell whether the database changed; the next commit will upload all of it"
                     );
                 }
-                self.last_synced_change_counter = read_main_db_change_counter(&self.db_path);
+                self.last_synced_change_counter = read_change_counter(&self.db_path);
                 self.save_position();
                 drop(write_guard);
                 Ok((true, tail_pages_shipped, tail_bytes_uploaded))
@@ -1971,7 +1975,7 @@ impl WalReplicator {
     fn upload_full_frame(
         &mut self,
         target_txid: u64,
-        parsed_wal: Option<&(WalHeader, Vec<WalFrame>, (u32, u32))>,
+        parsed_wal: Option<&CommittedWal>,
         mode: &str,
     ) -> Result<WalSyncReport, VfsError> {
         self.upload_full_frame_inner(target_txid, parsed_wal, mode, true)
@@ -1980,7 +1984,7 @@ impl WalReplicator {
     fn upload_full_frame_inner(
         &mut self,
         target_txid: u64,
-        parsed_wal: Option<&(WalHeader, Vec<WalFrame>, (u32, u32))>,
+        parsed_wal: Option<&CommittedWal>,
         mode: &str,
         allow_post_checkpoint: bool,
     ) -> Result<WalSyncReport, VfsError> {
@@ -2009,7 +2013,7 @@ impl WalReplicator {
             self.synced_wal_frames = parsed_wal.map(|(_, f, _)| f.len()).unwrap_or(0);
             self.running_wal_cksum = parsed_wal.map(|(_, _, c)| *c).unwrap_or((0, 0));
             self.last_main_mtime_and_len = pre_upload_stamp;
-            self.last_synced_change_counter = read_main_db_change_counter(&self.db_path);
+            self.last_synced_change_counter = read_change_counter(&self.db_path);
             let wal_empty_after_push = std::fs::metadata(wal_path_for(&self.db_path))
                 .map(|m| m.len() == 0)
                 .unwrap_or(true);
@@ -2035,72 +2039,16 @@ impl WalReplicator {
             });
         }
 
-        // Hold a confirmed local read snapshot (explicitly bypassing default VFS!) while streaming
-        // main DB + WAL overlay so concurrent checkpoints cannot overwrite pages mid-upload!
-        // Propagate errors on acquiring the snapshot and NEVER fall back to a stale pre-snapshot WAL.
-        let (_read_guard, schema_root_pages) = {
-            let conn = open_local_sqlite_ro(&self.db_path)?;
-            let _ = conn.busy_timeout(std::time::Duration::from_millis(250));
-            conn.execute_batch("BEGIN DEFERRED;")?;
-            let roots = collect_schema_root_pages(&conn);
-            (conn, roots)
-        };
-        let fresh_wal_bytes = std::fs::read(wal_path_for(&self.db_path)).ok();
-        let fresh_parsed_wal = fresh_wal_bytes.as_deref().and_then(parse_committed_wal);
-        let active_wal = fresh_parsed_wal.as_ref();
-
-        // Read ONLY the 100-byte SQLite header + file length (never loads a multi-GB DB into RAM!).
-        let mut f = File::open(&self.db_path)
-            .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
-        let file_len = f
-            .metadata()
-            .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?
-            .len();
-        if file_len < 100 {
-            return Err(VfsError::S3(S3Error::Config(
-                "file is not an initialized SQLite database".into(),
-            )));
-        }
-        let mut hdr100 = [0u8; 100];
-        f.read_exact(&mut hdr100)
-            .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
-        if !hdr100.starts_with(b"SQLite format 3\0") {
-            return Err(VfsError::S3(S3Error::Config(
-                "file is not an initialized SQLite database".into(),
-            )));
-        }
-        let ps_raw = u16::from_be_bytes([hdr100[16], hdr100[17]]);
-        let page_size = if ps_raw == 1 { 65536 } else { ps_raw as usize };
-        if page_size == 0 || !(file_len as usize).is_multiple_of(page_size) {
-            return Err(VfsError::S3(S3Error::Config(format!(
-                "unexpected sqlite file length {file_len} for page_size {page_size}"
-            ))));
-        }
-        let main_pages = (file_len / (page_size as u64)) as u32;
-
-        // Build WAL overlay map (only the active WAL frames — typically KB to a few MB).
-        let mut wal_overlay: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
-        let mut commit_pages = main_pages;
-        let mut latest_cc = Some(u32::from_be_bytes([
-            hdr100[24], hdr100[25], hdr100[26], hdr100[27],
-        ]));
-        if let Some((hdr, frames, _)) = active_wal
-            && hdr.page_size == page_size
-        {
-            for wf in frames {
-                let mut buf = wf.page.clone();
-                if wf.pgno == 1 && buf.len() >= 28 {
-                    latest_cc = Some(u32::from_be_bytes([buf[24], buf[25], buf[26], buf[27]]));
-                }
-                normalize_page1_for_vfs(wf.pgno, &mut buf);
-                wal_overlay.insert(wf.pgno, buf);
-                if wf.db_size_after_commit > 0 {
-                    commit_pages = wf.db_size_after_commit;
-                }
-            }
-        }
-        wal_overlay.retain(|&pg, _| pg <= commit_pages);
-
+        // One consistent state of the database, held until its last page has been read. Checkpoints,
+        // restarts of the WAL and writers may all happen meanwhile: see `local_snapshot`.
+        let snapshot = LocalSnapshot::open(&self.db_path, self.how_to_stamp())?;
+        let next_wal_header = snapshot.wal.as_ref().map(|w| w.header.clone());
+        let next_synced_frames = snapshot.wal.as_ref().map_or(0, |w| w.frames);
+        let next_wal_cksum = snapshot.wal.as_ref().map_or((0, 0), |w| w.cksum);
+        let page_size = snapshot.page_size;
+        let file_len = snapshot.file_len;
+        let commit_pages = snapshot.commit_pages;
+        let latest_cc = Some(snapshot.change_counter);
         let chunk_pages = if self.config.snapshot_chunk_pages >= 4 {
             self.config.snapshot_chunk_pages
         } else {
@@ -2112,33 +2060,6 @@ impl WalReplicator {
         };
         let now_ms = Utc::now().timestamp_millis();
         let pfx = prefix_slash(&self.prefix);
-
-        let read_page_range = |file: &mut File,
-                               start_pg: u32,
-                               end_pg: u32|
-         -> Result<Vec<(u32, Vec<u8>)>, VfsError> {
-            let count = (end_pg - start_pg + 1) as usize;
-            let mut entries = Vec::with_capacity(count);
-            for pg in start_pg..=end_pg {
-                if let Some(overlay) = wal_overlay.get(&pg) {
-                    entries.push((pg, overlay.clone()));
-                } else if pg <= main_pages {
-                    let off = ((pg - 1) as u64) * (page_size as u64);
-                    file.seek(SeekFrom::Start(off))
-                        .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
-                    let mut buf = vec![0u8; page_size];
-                    file.read_exact(&mut buf)
-                        .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
-                    normalize_page1_for_vfs(pg, &mut buf);
-                    entries.push((pg, buf));
-                } else {
-                    entries.push((pg, vec![0u8; page_size]));
-                }
-            }
-            Ok(entries)
-        };
-
-        let pre_upload_stamp = self.settled_stamp();
 
         // Passive shadow delta fast path: when an external checkpointer (e.g. Litestream)
         // rotates the WAL salt, diff local pages against our exact per-page digests from
@@ -2152,10 +2073,6 @@ impl WalReplicator {
             && prev_sp.page_size == page_size as u32
             && prev_sp.hashes.len() == self.last_commit_pages as usize
         {
-            use std::io::BufReader;
-            f.seek(SeekFrom::Start(0))
-                .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
-            let mut reader = BufReader::with_capacity(1024 * 1024, &mut f);
             let mut new_hashes = Vec::with_capacity(commit_pages as usize);
             let mut changed_entries: Vec<(u32, Vec<u8>)> = Vec::new();
             let mut too_many_changes = false;
@@ -2164,45 +2081,32 @@ impl WalReplicator {
             } else {
                 (chunk_pages as usize).min((commit_pages as usize) / 2)
             };
-            let mut main_buf = vec![0u8; page_size];
-            for pg in 1..=commit_pages {
-                if pg <= main_pages {
-                    reader
-                        .read_exact(&mut main_buf)
-                        .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
-                } else {
-                    main_buf.fill(0);
-                }
-                let page_slice: &[u8] = if let Some(overlay) = wal_overlay.get(&pg) {
-                    overlay.as_slice()
-                } else {
-                    if pg == 1 {
-                        normalize_page1_for_vfs(pg, &mut main_buf);
-                    }
-                    main_buf.as_slice()
-                };
-                let h = page_content_hash16(page_slice);
-                new_hashes.push(h);
-                let changed = (pg as usize) > prev_sp.hashes.len()
-                    || prev_sp.hashes[(pg - 1) as usize] != h;
-                if changed && !too_many_changes {
-                    if changed_entries.len() >= delta_page_limit {
-                        too_many_changes = true;
-                        changed_entries.clear();
-                    } else {
-                        changed_entries.push((pg, page_slice.to_vec()));
+            const READ_PAGES: u32 = 256;
+            for first in (1..=commit_pages).step_by(READ_PAGES as usize) {
+                let last = (first + READ_PAGES - 1).min(commit_pages);
+                for (pg, page) in snapshot.read_pages(first, last)? {
+                    let h = page_content_hash16(&page);
+                    new_hashes.push(h);
+                    let changed = (pg as usize) > prev_sp.hashes.len()
+                        || prev_sp.hashes[(pg - 1) as usize] != h;
+                    if changed && !too_many_changes {
+                        if changed_entries.len() >= delta_page_limit {
+                            too_many_changes = true;
+                            changed_entries.clear();
+                        } else {
+                            changed_entries.push((pg, page));
+                        }
                     }
                 }
             }
 
             if !too_many_changes {
-                let pre_upload_stamp = self.settled_stamp();
-                drop(_read_guard);
+                let pre_upload_stamp = snapshot.finish()?;
 
                 if changed_entries.is_empty() && commit_pages == self.last_commit_pages {
-                    self.last_wal_header = active_wal.map(|(h, _, _)| h.clone());
-                    self.synced_wal_frames = active_wal.map(|(_, f, _)| f.len()).unwrap_or(0);
-                    self.running_wal_cksum = active_wal.map(|(_, _, c)| *c).unwrap_or((0, 0));
+                    self.last_wal_header = next_wal_header.clone();
+                    self.synced_wal_frames = next_synced_frames;
+                    self.running_wal_cksum = next_wal_cksum;
                     self.last_main_mtime_and_len = pre_upload_stamp;
                     self.last_synced_change_counter = latest_cc;
                     let wal_empty_after_upload = std::fs::metadata(wal_path_for(&self.db_path))
@@ -2246,12 +2150,12 @@ impl WalReplicator {
                             txid: target_txid,
                             expected_crc,
                             commit_pages,
-                            next_wal_header: active_wal.map(|(h, _, _)| h.clone()),
-                            next_synced_wal_frames: active_wal.map(|(_, fr, _)| fr.len()).unwrap_or(0),
-                            next_running_wal_cksum: active_wal.map(|(_, _, c)| *c).unwrap_or((0, 0)),
+                            next_wal_header: next_wal_header.clone(),
+                            next_synced_wal_frames: next_synced_frames,
+                            next_running_wal_cksum: next_wal_cksum,
                             next_main_stamp: pre_upload_stamp,
                             next_cc: latest_cc,
-                            next_cleanly_truncated: active_wal.is_none(),
+                            next_cleanly_truncated: next_wal_header.is_none(),
                             is_full_sync: false,
                             is_delta_reset: true,
                             hash_update: Some(AmbiguousPageHashUpdate::Full(SyncedPageHashes {
@@ -2267,9 +2171,9 @@ impl WalReplicator {
                 let pages_shipped = changed_entries.len();
                 self.current_txid = target_txid;
                 self.last_commit_pages = commit_pages;
-                self.last_wal_header = active_wal.map(|(h, _, _)| h.clone());
-                self.synced_wal_frames = active_wal.map(|(_, f, _)| f.len()).unwrap_or(0);
-                self.running_wal_cksum = active_wal.map(|(_, _, c)| *c).unwrap_or((0, 0));
+                self.last_wal_header = next_wal_header.clone();
+                self.synced_wal_frames = next_synced_frames;
+                self.running_wal_cksum = next_wal_cksum;
                 self.last_main_mtime_and_len = pre_upload_stamp;
                 self.last_synced_change_counter = latest_cc;
                 let wal_empty_after_upload = std::fs::metadata(wal_path_for(&self.db_path))
@@ -2310,8 +2214,9 @@ impl WalReplicator {
 
         let compute_hashes_in_full_path = self.config.passive_shadow && precomputed_hashes.is_none();
         let mut built_hashes: Option<Vec<[u8; 16]>> = precomputed_hashes;
+        let pre_upload_stamp;
         let bytes_uploaded = if commit_pages <= chunk_pages {
-            let entries = read_page_range(&mut f, 1, commit_pages)?;
+            let entries = snapshot.read_pages(1, commit_pages)?;
             if compute_hashes_in_full_path {
                 built_hashes = Some(
                     entries
@@ -2320,8 +2225,7 @@ impl WalReplicator {
                         .collect(),
                 );
             }
-            let pre_upload_stamp = self.settled_stamp();
-            drop(_read_guard);
+            pre_upload_stamp = snapshot.finish()?;
             let ltx_bytes = encode_ltx_entries_with_key(
                 LTX_FLAG_INCREMENTAL,
                 page_size as u32,
@@ -2348,12 +2252,12 @@ impl WalReplicator {
                         txid: target_txid,
                         expected_crc,
                         commit_pages,
-                        next_wal_header: active_wal.map(|(h, _, _)| h.clone()),
-                        next_synced_wal_frames: active_wal.map(|(_, fr, _)| fr.len()).unwrap_or(0),
-                        next_running_wal_cksum: active_wal.map(|(_, _, c)| *c).unwrap_or((0, 0)),
+                        next_wal_header: next_wal_header.clone(),
+                        next_synced_wal_frames: next_synced_frames,
+                        next_running_wal_cksum: next_wal_cksum,
                         next_main_stamp: pre_upload_stamp,
                         next_cc: latest_cc,
-                        next_cleanly_truncated: active_wal.is_none(),
+                        next_cleanly_truncated: next_wal_header.is_none(),
                         is_full_sync: true,
                         is_delta_reset: false,
                         hash_update,
@@ -2385,12 +2289,10 @@ impl WalReplicator {
             );
 
             let upload_repl_chunk = |cidx: u32| -> Result<ReplChunkOutput, VfsError> {
-                let mut wf = File::open(&self.db_path)
-                    .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
                 let start_pg = cidx * chunk_pages + 1;
                 let end_pg = ((cidx + 1) * chunk_pages).min(commit_pages);
                 let count = (end_pg - start_pg + 1) as u32;
-                let entries = read_page_range(&mut wf, start_pg, end_pg)?;
+                let entries = snapshot.read_pages(start_pg, end_pg)?;
                 let mut structural = Vec::new();
                 let mut priority_bp: Vec<(u32, Vec<u8>)> = Vec::new();
                 let mut struct_bp: Vec<(u32, Vec<u8>)> = Vec::new();
@@ -2407,7 +2309,7 @@ impl WalReplicator {
                     }
                     if hotlist_enabled {
                         let is_struct = is_sqlite_btree_structural_page(*pg, data, commit_pages);
-                        let is_root = *pg == 1 || schema_root_pages.contains(pg);
+                        let is_root = *pg == 1 || snapshot.schema_root_pages.contains(pg);
                         if is_struct || is_root {
                             structural.push(*pg);
                         }
@@ -2535,7 +2437,7 @@ impl WalReplicator {
             if compute_hashes_in_full_path {
                 built_hashes = Some(all_chunk_hashes);
             }
-            drop(_read_guard);
+            pre_upload_stamp = snapshot.finish()?;
 
             let snapshot_key = chunks.first().map(|c| c.key.clone()).unwrap_or_default();
             let hot_page_ranges = if hotlist_enabled {
@@ -2615,12 +2517,12 @@ impl WalReplicator {
                         txid: target_txid,
                         expected_crc,
                         commit_pages,
-                        next_wal_header: active_wal.map(|(h, _, _)| h.clone()),
-                        next_synced_wal_frames: active_wal.map(|(_, fr, _)| fr.len()).unwrap_or(0),
-                        next_running_wal_cksum: active_wal.map(|(_, _, c)| *c).unwrap_or((0, 0)),
+                        next_wal_header: next_wal_header.clone(),
+                        next_synced_wal_frames: next_synced_frames,
+                        next_running_wal_cksum: next_wal_cksum,
                         next_main_stamp: pre_upload_stamp,
                         next_cc: latest_cc,
-                        next_cleanly_truncated: active_wal.is_none(),
+                        next_cleanly_truncated: next_wal_header.is_none(),
                         is_full_sync: true,
                         is_delta_reset: false,
                         hash_update,
@@ -2652,9 +2554,9 @@ impl WalReplicator {
 
         self.current_txid = target_txid;
         self.last_commit_pages = commit_pages;
-        self.last_wal_header = active_wal.map(|(h, _, _)| h.clone());
-        self.synced_wal_frames = active_wal.map(|(_, f, _)| f.len()).unwrap_or(0);
-        self.running_wal_cksum = active_wal.map(|(_, _, c)| *c).unwrap_or((0, 0));
+        self.last_wal_header = next_wal_header.clone();
+        self.synced_wal_frames = next_synced_frames;
+        self.running_wal_cksum = next_wal_cksum;
         self.last_main_mtime_and_len = pre_upload_stamp;
         self.last_synced_change_counter = latest_cc;
         let wal_empty_after_upload = std::fs::metadata(wal_path_for(&self.db_path))
@@ -2710,17 +2612,7 @@ impl WalReplicator {
     }
 }
 
-fn read_main_db_change_counter(db_path: &Path) -> Option<u32> {
-    let mut f = File::open(db_path).ok()?;
-    let mut hdr = [0u8; 28];
-    f.read_exact(&mut hdr).ok()?;
-    if !hdr.starts_with(b"SQLite format 3\0") {
-        return None;
-    }
-    Some(u32::from_be_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]))
-}
-
-fn file_stamp(path: &Path) -> Option<(u64, u64)> {
+pub(crate) fn file_stamp(path: &Path) -> Option<(u64, u64)> {
     let m = std::fs::metadata(path).ok()?;
     let mtime = m
         .modified()
@@ -2821,16 +2713,10 @@ fn on_simulated_clock(nanos: u64) -> u64 {
 /// Fast local SQLite committed page count (main DB pages + any committed WAL size update) used by
 /// the cold-start anti-clobber guard.
 fn local_db_committed_pages(db_path: &Path, wal_path: &Path) -> Option<u32> {
-    let mut f = File::open(db_path).ok()?;
-    let len = f.metadata().ok()?.len();
-    if len < 100 {
+    if std::fs::metadata(db_path).ok()?.len() < 100 {
         return Some(0);
     }
-    let mut hdr = [0u8; 100];
-    f.read_exact(&mut hdr).ok()?;
-    if !hdr.starts_with(b"SQLite format 3\0") {
-        return None;
-    }
+    let (hdr, len) = read_db_header(db_path)?;
     let ps_raw = u16::from_be_bytes([hdr[16], hdr[17]]);
     let page_size = if ps_raw == 1 { 65536u64 } else { ps_raw as u64 };
     if page_size == 0 {
