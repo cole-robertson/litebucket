@@ -205,6 +205,17 @@ pub struct SnapshotManifest {
     pub life: Option<u64>,
 }
 
+impl SnapshotManifest {
+    /// Take over what belongs to the database and not to one snapshot of it from the manifest that this one
+    /// replaces, also where that has nothing. Whoever writes this may remember a TTL that was cleared since.
+    pub(crate) fn keep_from(&mut self, prev: &SnapshotManifest) {
+        self.expires_at_ms = prev.expires_at_ms;
+        self.fork_parent_prefix = prev.fork_parent_prefix.clone();
+        self.fork_txid = prev.fork_txid;
+        self.life = prev.life;
+    }
+}
+
 pub(crate) fn new_life() -> Option<u64> {
     Some(uuid::Uuid::new_v4().as_u64_pair().0)
 }
@@ -2188,15 +2199,9 @@ impl DbInner {
                     VfsError::S3(S3Error::Config(format!("invalid snapshot manifest: {e}")))
                 })?;
                 validate_snapshot_manifest(&parsed, &prefix_slash, require_encrypted)?;
-                if parsed.expires_at_ms.is_some() {
-                    self.manifest_expires_at_ms = parsed.expires_at_ms;
-                }
-                if parsed.fork_parent_prefix.is_some() {
-                    self.manifest_fork_parent_prefix = parsed.fork_parent_prefix.clone();
-                }
-                if parsed.fork_txid.is_some() {
-                    self.manifest_fork_txid = parsed.fork_txid;
-                }
+                self.manifest_expires_at_ms = parsed.expires_at_ms;
+                self.manifest_fork_parent_prefix = parsed.fork_parent_prefix.clone();
+                self.manifest_fork_txid = parsed.fork_txid;
                 if let Some(ref wd) = parsed.wrapped_dek {
                     let kek = self
                         .kek_encryption_key
@@ -3787,16 +3792,7 @@ impl DbInner {
                         if prev.wrapped_dek.is_some() {
                             cas_manifest.wrapped_dek = prev.wrapped_dek.clone();
                         }
-                        if prev.expires_at_ms.is_some() {
-                            cas_manifest.expires_at_ms = prev.expires_at_ms;
-                        }
-                        if prev.fork_parent_prefix.is_some() {
-                            cas_manifest.fork_parent_prefix = prev.fork_parent_prefix.clone();
-                        }
-                        if prev.fork_txid.is_some() {
-                            cas_manifest.fork_txid = prev.fork_txid;
-                        }
-                        cas_manifest.life = prev.life;
+                        cas_manifest.keep_from(&prev);
                     }
                     let cas_bytes = serde_json::to_vec(&cas_manifest).unwrap();
                     match self.s3.put_if_match(&mkey, cas_bytes, &existing.etag) {
@@ -6921,16 +6917,7 @@ fn compact_and_gc_detached(
                     if prev.wrapped_dek.is_some() {
                         cas_manifest.wrapped_dek = prev.wrapped_dek.clone();
                     }
-                    if prev.expires_at_ms.is_some() {
-                        cas_manifest.expires_at_ms = prev.expires_at_ms;
-                    }
-                    if prev.fork_parent_prefix.is_some() {
-                        cas_manifest.fork_parent_prefix = prev.fork_parent_prefix.clone();
-                    }
-                    if prev.fork_txid.is_some() {
-                        cas_manifest.fork_txid = prev.fork_txid;
-                    }
-                    cas_manifest.life = prev.life;
+                    cas_manifest.keep_from(&prev);
                 }
                 let cas_bytes = serde_json::to_vec(&cas_manifest).unwrap();
                 match s3.put_if_match(&mkey, cas_bytes, &existing.etag) {
@@ -9144,16 +9131,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                             if prev.wrapped_dek.is_some() {
                                 cas_manifest.wrapped_dek = prev.wrapped_dek.clone();
                             }
-                            if prev.expires_at_ms.is_some() {
-                                cas_manifest.expires_at_ms = prev.expires_at_ms;
-                            }
-                            if prev.fork_parent_prefix.is_some() {
-                                cas_manifest.fork_parent_prefix = prev.fork_parent_prefix.clone();
-                            }
-                            if prev.fork_txid.is_some() {
-                                cas_manifest.fork_txid = prev.fork_txid;
-                            }
-                            cas_manifest.life = prev.life;
+                            cas_manifest.keep_from(&prev);
                         }
                         let cas_json = serde_json::to_vec(&cas_manifest).unwrap();
                         if s3.put_if_match(&mkey, cas_json, &existing.etag).is_ok() {

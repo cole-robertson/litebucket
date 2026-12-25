@@ -853,9 +853,9 @@ pub fn restore_in_place_with_store(
                         if cur.snapshot_txid >= next_txid {
                             break;
                         }
+                        manifest.keep_from(&cur);
                         // This is the only place that has the key of an envelope-encrypted database.
                         manifest.wrapped_dek = cur.wrapped_dek;
-                        manifest.life = cur.life;
                     }
                     let manifest_json = serde_json::to_vec(&manifest).unwrap();
                     if store.put_if_match(&mkey, manifest_json, &existing.etag).is_ok() {
@@ -1104,7 +1104,7 @@ fn rekey_prefix_wrapped(
                     if cur.snapshot_txid >= next_txid {
                         break;
                     }
-                    manifest.life = cur.life;
+                    manifest.keep_from(&cur);
                 }
                 let body = serde_json::to_vec(&manifest).unwrap();
                 if store.put_if_match(&mkey, body, &existing.etag).is_ok() {
@@ -2469,6 +2469,8 @@ pub fn set_branch_ttl_with_store(
         manifest.expires_at_ms = expires_at_ms;
         manifest.updated_at_ms = now_ms;
         parent_prefixes = manifest.parent_prefixes.clone();
+        // Once a branch is compacted, it isn't in there any more. Its marker stays with the parent for `merge`.
+        parent_prefixes.extend(manifest.fork_parent_prefix.clone().filter(|p| !manifest.parent_prefixes.contains(p)));
         let body = serde_json::to_vec(&manifest).unwrap();
         match store.put_if_match(&mkey, body, &existing.etag) {
             Ok(_) => {
@@ -3123,16 +3125,7 @@ fn promote_branch_at(
                     if prev.wrapped_dek.is_some() {
                         cas_manifest.wrapped_dek = prev.wrapped_dek.clone();
                     }
-                    if prev.expires_at_ms.is_some() {
-                        cas_manifest.expires_at_ms = prev.expires_at_ms;
-                    }
-                    if prev.fork_parent_prefix.is_some() {
-                        cas_manifest.fork_parent_prefix = prev.fork_parent_prefix.clone();
-                    }
-                    if prev.fork_txid.is_some() {
-                        cas_manifest.fork_txid = prev.fork_txid;
-                    }
-                    cas_manifest.life = prev.life;
+                    cas_manifest.keep_from(&prev);
                 }
                 let cas_bytes = serde_json::to_vec(&cas_manifest).unwrap();
                 if store.put_if_match(&mkey, cas_bytes, &existing.etag).is_ok() {
