@@ -3779,13 +3779,14 @@ impl DbInner {
                         return Ok(cur);
                     }
                     // Preserve live manifest envelope DEK, branch TTL & fork lineage across CAS updates!
+                    // Whoever can't read them must not write a manifest without them.
                     let mut cas_manifest = manifest.clone();
-                    if let Ok(prev) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
-                        if prev.wrapped_dek.is_some() {
-                            cas_manifest.wrapped_dek = prev.wrapped_dek.clone();
-                        }
-                        cas_manifest.keep_from(&prev);
+                    let prev: SnapshotManifest = serde_json::from_slice(&existing.body)
+                        .map_err(|e| VfsError::S3(S3Error::Config(format!("invalid snapshot manifest: {e}"))))?;
+                    if prev.wrapped_dek.is_some() {
+                        cas_manifest.wrapped_dek = prev.wrapped_dek.clone();
                     }
+                    cas_manifest.keep_from(&prev);
                     let cas_bytes = serde_json::to_vec(&cas_manifest).unwrap();
                     match self.s3.put_if_match(&mkey, cas_bytes, &existing.etag) {
                         Ok(_) => {
@@ -6901,12 +6902,12 @@ fn compact_and_gc_detached(
                         break;
                     }
                 let mut cas_manifest = manifest.clone();
-                if let Ok(prev) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
-                    if prev.wrapped_dek.is_some() {
-                        cas_manifest.wrapped_dek = prev.wrapped_dek.clone();
-                    }
-                    cas_manifest.keep_from(&prev);
+                let prev: SnapshotManifest = serde_json::from_slice(&existing.body)
+                    .map_err(|e| VfsError::S3(S3Error::Config(format!("invalid snapshot manifest: {e}"))))?;
+                if prev.wrapped_dek.is_some() {
+                    cas_manifest.wrapped_dek = prev.wrapped_dek.clone();
                 }
+                cas_manifest.keep_from(&prev);
                 let cas_bytes = serde_json::to_vec(&cas_manifest).unwrap();
                 match s3.put_if_match(&mkey, cas_bytes, &existing.etag) {
                     Ok(_) => {
@@ -9115,12 +9116,12 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                             }
                         }
                         let mut cas_manifest = manifest.clone();
-                        if let Ok(prev) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
-                            if prev.wrapped_dek.is_some() {
-                                cas_manifest.wrapped_dek = prev.wrapped_dek.clone();
-                            }
-                            cas_manifest.keep_from(&prev);
+                        // The commit is complete without a new manifest.
+                        let Ok(prev) = serde_json::from_slice::<SnapshotManifest>(&existing.body) else { break };
+                        if prev.wrapped_dek.is_some() {
+                            cas_manifest.wrapped_dek = prev.wrapped_dek.clone();
                         }
+                        cas_manifest.keep_from(&prev);
                         let cas_json = serde_json::to_vec(&cas_manifest).unwrap();
                         if s3.put_if_match(&mkey, cas_json, &existing.etag).is_ok() {
                             if !observed_prev_parents.is_empty() {
