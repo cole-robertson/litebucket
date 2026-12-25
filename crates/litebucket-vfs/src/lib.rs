@@ -91,7 +91,7 @@ pub use vfs::{
     register_router_default_vfs, register_router_default_vfs_with_defaults, register_uri_vfs,
     register_uri_vfs_with_defaults, resolve_and_validate_peer_url, s3_prefix_exists_and_prefetch,
     set_commit_push_hook, set_draining, try_flush_all_open_dbs, validate_http_origin_no_ssrf,
-    validate_peer_url, verify_prefix_streaming_with_store,
+    validate_peer_url, verify_prefix_streaming_with_store, verify_prefix_with_local_copy,
 };
 pub use wal_replicator::{
     ReplicateDbTarget, ReplicatePoolConfig, ReplicatePoolSnapshot, VolumeLock, WalReplicator,

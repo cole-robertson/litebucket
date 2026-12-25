@@ -24,12 +24,15 @@ use crate::ltx::{
     BOOT_PACK_MAX_PAGES, DecodedLtxFrame, LTX_FLAG_INCREMENTAL, LTX_FLAG_SNAPSHOT, LTX_HEADER_SIZE,
     LtxError, LtxHeader, decode_boot_pack, decode_chunk_commit_payload, decode_index,
     decode_ltx_pages_with_key, encode_boot_pack, encode_chunk_commit_ltx,
-    encode_ltx_entries_with_key, encode_ltx_with_key, page_checksum, verify_full_ltx,
+    encode_ltx_entries_with_key, encode_ltx_with_key, page_checksum, payload_digest, verify_full_ltx,
 };
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, PageIndex, PageLocation, SnapshotChunk};
 
 #[path = "overlay.rs"]
 pub mod overlay;
+#[path = "verify.rs"]
+mod verify;
+pub use verify::{verify_prefix_streaming_with_store, verify_prefix_with_local_copy};
 
 thread_local! {
     static LAST_VFS_ERROR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -7707,128 +7710,6 @@ pub struct DeepVerifyReport {
     pub elapsed_ms: u64,
 }
 
-/// Zero-disk streaming verification of a LiteBucket prefix directly against S3/R2:
-/// - Verifies manifest + every chunk & LTX CRC-64 chain (`verify_ltx_chain()`).
-/// - Streams and decrypts either every page (`sample_pages == None` / `Some(0)`) or evenly spaced
-///   sampled pages (`Some(n)`, always including page 1 and the last page) with zero local disk I/O.
-/// - Verifies SQLite Page 1 header magic (`SQLite format 3\0`) and rolling `db_checksum` against
-///   `manifest.json` on full scans.
-pub fn verify_prefix_streaming_with_store(
-    store: Arc<dyn BlockingObjectStore>,
-    prefix: &str,
-    sample_pages: Option<u32>,
-    encryption_key: Option<EncryptionKey>,
-) -> Result<DeepVerifyReport, VfsError> {
-    let started = Instant::now();
-    let mut opts = S3VfsOptions::new(prefix);
-    opts.encryption_key = encryption_key;
-    opts.warmup_mode = WarmupMode::Off;
-    opts.disk_cache_bytes = 0;
-    opts.readahead_pages = 64;
-    let db = S3SqliteDb::open_with_store(store, opts)?;
-
-    let verified_ltx_max_txid = db.verify_ltx_chain()?;
-
-    let mut g = db.state.inner.lock();
-    let txid = g.current_txid;
-    let commit_pages = g.commit_pages;
-    let page_size = g.page_size as u32;
-    let expected_manifest_cs = g.last_manifest_db_checksum;
-
-    if txid == 0 || commit_pages == 0 {
-        return Ok(DeepVerifyReport {
-            ok: false,
-            prefix: prefix.trim_matches('/').to_string(),
-            mode: "deep_full".to_string(),
-            txid,
-            verified_ltx_max_txid,
-            page_size,
-            commit_pages,
-            pages_verified: 0,
-            bytes_verified: 0,
-            db_checksum: None,
-            manifest_checksum_matched: None,
-            sqlite_header_ok: false,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-        });
-    }
-
-    let sample_n = sample_pages.unwrap_or(0);
-    let is_sampled = sample_n > 0 && sample_n < commit_pages;
-    let mut targets: Vec<u32> = if !is_sampled {
-        (1..=commit_pages).collect()
-    } else {
-        let mut set = std::collections::BTreeSet::new();
-        set.insert(1);
-        set.insert(commit_pages);
-        let step = (commit_pages as f64 / sample_n as f64).max(1.0);
-        for i in 0..sample_n {
-            let pg = ((i as f64 * step).floor() as u32 + 1).clamp(1, commit_pages);
-            set.insert(pg);
-        }
-        set.into_iter().collect()
-    };
-    targets.sort_unstable();
-
-    let mut bytes_verified = 0u64;
-    let mut acc_checksum = 0u64;
-    let mut sqlite_header_ok = false;
-
-    for &pgno in &targets {
-        let page = g.read_page(pgno)?;
-        if page.len() != page_size as usize {
-            return Err(VfsError::Ltx(LtxError::BadPageSize {
-                pgno,
-                len: page.len(),
-                page_size,
-            }));
-        }
-        if pgno == 1 {
-            sqlite_header_ok = page.len() >= 16 && &page[0..16] == b"SQLite format 3\0";
-        }
-        acc_checksum ^= page_checksum(pgno, &page);
-        bytes_verified += page.len() as u64;
-    }
-
-    let manifest_checksum_matched = if !is_sampled {
-        if let Some((snap_txid, expected_cs)) = expected_manifest_cs
-            && snap_txid == txid
-        {
-            if acc_checksum != expected_cs {
-                return Err(VfsError::Ltx(LtxError::PayloadChecksum {
-                    expected: expected_cs,
-                    actual: acc_checksum,
-                }));
-            }
-            Some(true)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    Ok(DeepVerifyReport {
-        ok: sqlite_header_ok && txid > 0 && commit_pages > 0,
-        prefix: prefix.trim_matches('/').to_string(),
-        mode: if is_sampled { "deep_sampled" } else { "deep_full" }.to_string(),
-        txid,
-        verified_ltx_max_txid: verified_ltx_max_txid.max(txid),
-        page_size,
-        commit_pages,
-        pages_verified: targets.len() as u32,
-        bytes_verified,
-        db_checksum: if !is_sampled {
-            Some(format!("{acc_checksum:016x}"))
-        } else {
-            None
-        },
-        manifest_checksum_matched,
-        sqlite_header_ok,
-        elapsed_ms: started.elapsed().as_millis() as u64,
-    })
-}
-
 /// Shared handle registered with our custom SQLite VFS.
 #[derive(Clone)]
 struct S3DbState {
@@ -12216,141 +12097,6 @@ impl S3SqliteDb {
 
     pub fn reset_s3_metrics(&self) {
         self.state.inner.lock().s3.reset_metrics();
-    }
-
-    /// Verify the S3 snapshot (if compacted) and every remaining LTX file in S3 for this prefix
-    /// pass full header + payload CRC64 checksums with zero missing gaps up to `max_txid`.
-    pub fn verify_ltx_chain(&self) -> Result<u64, VfsError> {
-        let g = self.state.inner.lock();
-        let mut snap_txid = 0u64;
-        match g.s3.get_object(&g.manifest_key()) {
-            Ok(obj) => {
-                let manifest: SnapshotManifest = serde_json::from_slice(&obj.body).map_err(|e| {
-                    VfsError::S3(S3Error::Config(format!("invalid snapshot manifest: {e}")))
-                })?;
-                validate_snapshot_manifest(&manifest, &g.prefix_slash(), g.require_encrypted())?;
-                if !manifest.chunks.is_empty() {
-                    for chunk in &manifest.chunks {
-                        let snap_raw = g.s3.get_object(&chunk.key)?;
-                        let (shdr, _) = verify_full_ltx(&snap_raw.body)?;
-                        if shdr.max_txid != chunk.txid {
-                            return Err(VfsError::S3(S3Error::Config(format!(
-                                "snapshot chunk {} header max_txid {} != manifest {}",
-                                chunk.chunk_idx, shdr.max_txid, chunk.txid
-                            ))));
-                        }
-                    }
-                } else if !manifest.snapshot_key.is_empty() {
-                    let snap_raw = g.s3.get_object(&manifest.snapshot_key)?;
-                    let (shdr, _) = verify_full_ltx(&snap_raw.body)?;
-                    if shdr.max_txid != manifest.snapshot_txid {
-                        return Err(VfsError::S3(S3Error::Config(format!(
-                            "snapshot header max_txid {} != manifest {}",
-                            shdr.max_txid, manifest.snapshot_txid
-                        ))));
-                    }
-                }
-                snap_txid = manifest.snapshot_txid;
-            }
-            Err(S3Error::NotFound(_)) => {}
-            Err(e) => return Err(VfsError::S3(e)),
-        }
-
-        let mut objects = g.s3.list_prefix(&g.ltx_prefix())?;
-        objects.sort_by(|a, b| a.key.cmp(&b.key));
-        let mut expected_txid: Option<u64> = if snap_txid == 0 { Some(1) } else { None };
-        let mut max_verified = snap_txid;
-        let mut to_verify: Vec<(u64, String)> = Vec::new();
-
-        let mut saw_snap_watermark = snap_txid == 0;
-        for obj in objects {
-            let Some(txid) = parse_txid_from_key(&obj.key) else {
-                continue;
-            };
-            if snap_txid > 0 && txid <= snap_txid {
-                if txid == snap_txid {
-                    saw_snap_watermark = true;
-                }
-                // Superseded by the verified CRC64 snapshot at `snap_txid` (may have partial GC
-                // remnants if an earlier LTX GC hit a transient S3 503); still verify its CRC64!
-                to_verify.push((txid, obj.key));
-                continue;
-            }
-            let exp = expected_txid.unwrap_or(snap_txid + 1);
-            if txid != exp {
-                return Err(VfsError::S3(S3Error::Config(format!(
-                    "gap in LTX chain: expected txid {exp}, found {txid}"
-                ))));
-            }
-            expected_txid = Some(txid + 1);
-            if txid > max_verified {
-                max_verified = txid;
-            }
-            to_verify.push((txid, obj.key));
-        }
-        if !saw_snap_watermark {
-            return Err(VfsError::S3(S3Error::Config(format!(
-                "snapshot watermark LTX txid {snap_txid} was erroneously deleted by GC"
-            ))));
-        }
-
-        // Verify full LTX CRC64 checksums (in parallel up to 8 workers on real S3/R2!)
-        let verify_one = |s3: &dyn BlockingObjectStore, txid: u64, key: &str| -> Result<(), VfsError> {
-            let raw = s3.get_object(key)?;
-            let (hdr, _pgnos) = verify_full_ltx(&raw.body)?;
-            let is_rolled_up = txid <= snap_txid && ltx_level_from_key(key) != LtxLevel::L0;
-            let valid_txid = if is_rolled_up {
-                hdr.max_txid == txid && hdr.min_txid >= 1 && hdr.min_txid <= txid
-            } else {
-                hdr.min_txid == txid && hdr.max_txid == txid
-            };
-            if !valid_txid {
-                return Err(VfsError::S3(S3Error::Config(format!(
-                    "mismatched LTX header txid for key {key}: header {}..{}",
-                    hdr.min_txid, hdr.max_txid
-                ))));
-            }
-            Ok(())
-        };
-
-        if to_verify.len() <= 1 || !g.s3.supports_parallel_io() {
-            for (txid, key) in &to_verify {
-                verify_one(g.s3.as_ref(), *txid, key)?;
-            }
-        } else {
-            let workers = to_verify.len().min(8);
-            let next_idx = AtomicUsize::new(0);
-            let first_err: Mutex<Option<VfsError>> = Mutex::new(None);
-            std::thread::scope(|s| {
-                for _ in 0..workers {
-                    let s3 = Arc::clone(&g.s3);
-                    let to_verify = &to_verify;
-                    let next_idx = &next_idx;
-                    let first_err = &first_err;
-                    s.spawn(move || loop {
-                        if first_err.lock().is_some() {
-                            break;
-                        }
-                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                        if i >= to_verify.len() {
-                            break;
-                        }
-                        let (txid, ref key) = to_verify[i];
-                        if let Err(e) = verify_one(s3.as_ref(), txid, key) {
-                            let mut err_slot = first_err.lock();
-                            if err_slot.is_none() {
-                                *err_slot = Some(e);
-                            }
-                            break;
-                        }
-                    });
-                }
-            });
-            if let Some(e) = first_err.into_inner() {
-                return Err(e);
-            }
-        }
-        Ok(max_verified)
     }
 
     /// Pull any newer LTX headers/indices from S3 (invalidating modified pages in our LRU cache)

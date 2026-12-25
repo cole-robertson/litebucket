@@ -35,6 +35,7 @@ use litebucket_vfs::{
     pull_sqlite_file_with_store_opts, push_sqlite_file_with_options, read_redact_sql,
     rekey_prefix_with_store, repair_prefix_with_store_opts, resolve_txid_at_timestamp,
     restore_in_place_with_store, shred_prefix_with_store, verify_prefix_streaming_with_store,
+    verify_prefix_with_local_copy,
 };
 use std::sync::Arc;
 use tokio::process::{Child, Command};
@@ -969,9 +970,8 @@ async fn cmd_verify(args: &[String]) -> Result<u8, Box<dyn std::error::Error + S
         return Ok(if report["ok"].as_bool().unwrap_or(false) { 0 } else { 1 });
     }
 
-    // Stream-pull snapshot chunks + every LTX delta in parallel (verifying every LTX1 header,
-    // CRC64 checksum, and AES-GCM tag) to a temporary file, then run `PRAGMA integrity_check`
-    // locally at NVMe speed (seconds even on 500 MB - multi-GB DBs!).
+    // Everything `--deep` checks, in the same single download, which also writes the pages to a
+    // temporary file. Then run `PRAGMA integrity_check` on that, at local disk speed.
     let report = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
         let started = std::time::Instant::now();
         let store: Arc<dyn litebucket_cas::BlockingObjectStore> =
@@ -992,30 +992,18 @@ async fn cmd_verify(args: &[String]) -> Result<u8, Box<dyn std::error::Error + S
             }
         }
         let _tmp_guard = VerifyTmpGuard(tmp_path.clone());
-        let rep = pull_sqlite_file_with_store_opts(
-            Arc::clone(&store),
-            &prefix,
-            &tmp_path,
-            None,
-            eff_key.clone(),
-        )
-        .map_err(|e| e.to_string())?;
-        // Also verify every retained historical LTX frame's CRC64 & chain integrity!
-        let mut opts = S3VfsOptions::new(&prefix);
-        opts.encryption_key = eff_key;
-        opts.warmup_mode = litebucket_vfs::WarmupMode::Off;
-        let db = S3SqliteDb::open_with_store(store, opts).map_err(|e| e.to_string())?;
-        let ltx_chain_max_txid = db.verify_ltx_chain().map_err(|e| e.to_string())?;
+        let (rep, integrity_check) =
+            verify_prefix_with_local_copy(store, &prefix, &tmp_path, eff_key).map_err(|e| e.to_string())?;
         let non_empty = rep.txid > 0 && rep.commit_pages > 0;
         Ok(serde_json::json!({
-            "ok": non_empty && rep.integrity_check == "ok",
-            "prefix": rep.prefix,
-            "integrity_check": if non_empty { rep.integrity_check } else { "empty prefix (no database found)".to_string() },
-            "verified_ltx_max_txid": ltx_chain_max_txid.max(rep.txid),
+            "ok": non_empty && integrity_check == "ok",
+            "prefix": prefix,
+            "integrity_check": if non_empty { integrity_check } else { "empty prefix (no database found)".to_string() },
+            "verified_ltx_max_txid": rep.verified_ltx_max_txid,
             "commit_pages": rep.commit_pages,
             "page_size": rep.page_size,
-            "bytes_verified": rep.bytes_written,
-            "db_checksum": rep.db_checksum.map(|c| format!("{c:016x}")),
+            "bytes_verified": rep.bytes_verified,
+            "db_checksum": rep.db_checksum,
             "elapsed_ms": started.elapsed().as_millis() as u64,
         }))
     })

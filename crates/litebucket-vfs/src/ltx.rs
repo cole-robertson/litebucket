@@ -15,7 +15,12 @@ pub const LTX_FLAG_ENCRYPTED: u32 = 1 << 2;
 /// `SnapshotManifest` directly after the 64-byte header (protected by `payload_crc64`).
 pub const LTX_FLAG_CHUNK_COMMIT: u32 = 1 << 3;
 
-const CRC64: Crc<u64> = Crc::<u64>::new(&CRC_64_XZ);
+static CRC64: Crc<u64> = Crc::<u64>::new(&CRC_64_XZ);
+
+/// For checking a payload piece by piece: everything after the header, in order.
+pub(crate) fn payload_digest() -> crc::Digest<'static, u64> {
+    CRC64.digest()
+}
 
 #[derive(Debug, Error)]
 pub enum LtxError {

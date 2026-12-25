@@ -26,6 +26,8 @@ jobs:
         run: cargo clippy -p litebucket-cas -p litebucket-vfs -p litebucket-ext -p litebucket-node -p litebucket --all-targets -- -D warnings
       - name: Unit & write-forwarding tests
         run: cargo test -p litebucket-cas -p litebucket-vfs --lib -p litebucket-handoff -p litebucket
+      - name: Damage that `verify` must notice
+        run: cargo test -p litebucket-vfs --test verify_catches_damage
       - name: Integration, torture, roadmap, local-ops, shutdown drain & OS chaos tests
         run: cargo test -p litebucket-vfs --test shutdown_drain --test default_vfs_local_ops --test edge_case_torture --test roadmap_features --test multiprocess_os_chaos --test missing_branch_file
       - name: Rustdoc (-D warnings)
