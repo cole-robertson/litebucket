@@ -78,6 +78,10 @@ struct PersistedWalPosition {
     running_wal_cksum: (u32, u32),
     cleanly_truncated: bool,
     restarted_wal: Option<(u32, u32, u32)>,
+    /// `main_mtime_nanos` comes from [`settled_file_stamp`]. Older releases took it at once, so a
+    /// commit right after it may have left it as it was.
+    #[serde(default)]
+    stamp_is_settled: bool,
 }
 
 /// Optional mutation-testing hooks for [`WalReplicator`] (always all-false in production).
@@ -94,6 +98,9 @@ pub struct WalReplicatorMutantHooks {
     /// is released and before `PRAGMA wal_checkpoint(PASSIVE)`. Lets the simulator attempt a write
     /// at the one moment `BEGIN IMMEDIATE` must block it, instead of hoping a thread lands there.
     pub in_checkpoint_window: Option<fn(&Path)>,
+    /// Remember the modification time of the main file without waiting until the next write is
+    /// sure to change it.
+    pub trust_fresh_stamps: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -631,7 +638,7 @@ pub fn prepare_restored_db_for_incremental_sync(
         let _ = conn.busy_timeout(std::time::Duration::from_millis(250));
         let _: String = conn.query_row("PRAGMA journal_mode=WAL;", [], |r| r.get(0))?;
     }
-    let stamp = file_stamp(db_path);
+    let stamp = settled_file_stamp(db_path);
     let cc = read_main_db_change_counter(db_path);
     let pos = PersistedWalPosition {
         version: WAL_POS_VERSION,
@@ -646,6 +653,7 @@ pub fn prepare_restored_db_for_incremental_sync(
         running_wal_cksum: (0, 0),
         cleanly_truncated: true,
         restarted_wal: None,
+        stamp_is_settled: true,
     };
     if let Err(e) = write_persisted_position_atomic(&wal_pos_path_for(db_path), &pos) {
         tracing::warn!(
@@ -845,6 +853,13 @@ impl WalReplicator {
         self
     }
 
+    fn settled_stamp(&self) -> Option<(u64, u64)> {
+        if self.mutants.trust_fresh_stamps {
+            return file_stamp(&self.db_path);
+        }
+        settled_file_stamp(&self.db_path)
+    }
+
     fn warn_if_not_wal_mode(&mut self) {
         if self.warned_non_wal {
             return;
@@ -1006,6 +1021,7 @@ impl WalReplicator {
             running_wal_cksum: self.running_wal_cksum,
             cleanly_truncated: self.cleanly_truncated,
             restarted_wal: self.restarted_wal,
+            stamp_is_settled: true,
         };
         if let Err(e) = write_persisted_position_atomic(&pos_path, &pos) {
             tracing::warn!(
@@ -1049,6 +1065,15 @@ impl WalReplicator {
             if pos.change_counter.is_some()
                 && read_main_db_change_counter(&self.db_path) != pos.change_counter
             {
+                return false;
+            }
+            // Without a WAL, the file's time is all we have to go by.
+            if !pos.stamp_is_settled && read_wal_header_and_len(wal_path).is_none() {
+                tracing::info!(
+                    prefix = %self.prefix,
+                    path = %self.db_path.display(),
+                    "an older release wrote this bookmark, which may have missed a commit; uploading once more"
+                );
                 return false;
             }
             if pos.cleanly_truncated {
@@ -1279,7 +1304,15 @@ impl WalReplicator {
                 // concurrent writer can mutate the DB or restart the WAL in between!
                 self.cleanly_truncated = true;
                 self.restarted_wal = Some((expected_salt.0, expected_salt.1, expected_ckpt_seq));
-                self.last_main_mtime_and_len = file_stamp(&self.db_path);
+                // Wait here, where nobody can write, and not later, when a commit may slip in.
+                self.last_main_mtime_and_len = self.settled_stamp();
+                if self.last_main_mtime_and_len.is_none() {
+                    tracing::warn!(
+                        prefix = %self.prefix,
+                        path = %self.db_path.display(),
+                        "this filesystem does not store file times finely enough to tell whether the database changed; the next commit will upload all of it"
+                    );
+                }
                 self.last_synced_change_counter = read_main_db_change_counter(&self.db_path);
                 self.save_position();
                 drop(write_guard);
@@ -1644,6 +1677,11 @@ impl WalReplicator {
                             compacted,
                         });
                     }
+                    // The WAL has grown since our last checkpoint. It does so without starting over
+                    // while a reader still uses it. Then the new frames need a checkpoint of their
+                    // own, and until that one the main file says nothing about them.
+                    self.cleanly_truncated = false;
+                    self.restarted_wal = None;
                     return self.ship_incremental_frames(&hdr, &new_frames, new_cksum);
                 }
 
@@ -1894,7 +1932,7 @@ impl WalReplicator {
             && target_txid == 1
             && parsed_wal.map(|(_, f, _)| f.is_empty()).unwrap_or(true)
         {
-            let pre_upload_stamp = file_stamp(&self.db_path);
+            let pre_upload_stamp = self.settled_stamp();
             let rep = push_sqlite_file_with_store_opts(
                 Arc::clone(&self.store),
                 &self.prefix,
@@ -2037,7 +2075,7 @@ impl WalReplicator {
             Ok(entries)
         };
 
-        let pre_upload_stamp = file_stamp(&self.db_path);
+        let pre_upload_stamp = self.settled_stamp();
 
         // Passive shadow delta fast path: when an external checkpointer (e.g. Litestream)
         // rotates the WAL salt, diff local pages against our exact per-page digests from
@@ -2095,7 +2133,7 @@ impl WalReplicator {
             }
 
             if !too_many_changes {
-                let pre_upload_stamp = file_stamp(&self.db_path).or(pre_upload_stamp);
+                let pre_upload_stamp = self.settled_stamp();
                 drop(_read_guard);
 
                 if changed_entries.is_empty() && commit_pages == self.last_commit_pages {
@@ -2219,7 +2257,7 @@ impl WalReplicator {
                         .collect(),
                 );
             }
-            let pre_upload_stamp = file_stamp(&self.db_path).or(pre_upload_stamp);
+            let pre_upload_stamp = self.settled_stamp();
             drop(_read_guard);
             let ltx_bytes = encode_ltx_entries_with_key(
                 LTX_FLAG_INCREMENTAL,
@@ -2627,7 +2665,94 @@ fn file_stamp(path: &Path) -> Option<(u64, u64)> {
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
         .as_nanos() as u64;
-    Some((mtime, m.len()))
+    Some((on_simulated_clock(mtime), m.len()))
+}
+
+/// The stamp of a file, once the next write is sure to change it.
+///
+/// Files are stamped with a clock that stands still for 1 to 10 ms at a time (always before Linux
+/// 6.13, sometimes since). Two writes in a row can leave the same time, so an equal time only proves
+/// that nothing was written if the clock had moved on when we looked. Git calls such entries "racily
+/// clean". Whoever compares stamps later must have read the file's content *after* this returns, or
+/// keep others from writing until it does.
+///
+/// `None`, which equals no stamp, if waiting does not help: the filesystem stores whole seconds.
+fn settled_file_stamp(path: &Path) -> Option<(u64, u64)> {
+    const SECOND: u64 = 1_000_000_000;
+    let deadline = Instant::now() + std::time::Duration::from_millis(200);
+    loop {
+        let stamp = file_stamp(path)?;
+        let (mtime, now) = (stamp.0, file_clock_now());
+        // FAT counts in steps of two seconds.
+        let coarse = mtime.is_multiple_of(SECOND) && now.abs_diff(mtime) <= 2 * SECOND;
+        // A time in the future was set by a tool, or the clock was set back since. The next write
+        // gets the current time, which is another one.
+        if !coarse && (now > mtime || mtime - now > SECOND) {
+            return Some(stamp);
+        }
+        if coarse || Instant::now() >= deadline {
+            return None;
+        }
+        wait_for_the_file_clock();
+    }
+}
+
+/// The time a file would be stamped with if it was written now, or a little earlier.
+fn file_clock_now() -> u64 {
+    on_simulated_clock(real_file_clock_now())
+}
+
+fn real_file_clock_now() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: `t` is a valid place to write the time to.
+        if unsafe { libc::clock_gettime(libc::CLOCK_REALTIME_COARSE, &mut t) } == 0 {
+            return t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64;
+        }
+    }
+    // We don't know how long this system's clock stands still. 10 ms is the most we know of.
+    let since_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    since_epoch.saturating_sub(10_000_000)
+}
+
+fn wait_for_the_file_clock() {
+    let now = real_file_clock_now();
+    std::thread::sleep(std::time::Duration::from_micros(300));
+    SIMULATED_TICKS.with_borrow_mut(|ticks| {
+        if let Some(ticks) = ticks {
+            while real_file_clock_now() <= now {
+                std::thread::sleep(std::time::Duration::from_micros(300));
+            }
+            ticks.push(real_file_clock_now());
+        }
+    });
+}
+
+thread_local! {
+    /// When the simulated file clock moved, in order.
+    static SIMULATED_TICKS: std::cell::RefCell<Option<Vec<u64>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Make the replicator see file times, on this thread, as if their clock moved only when it waits
+/// for that. For tests: whether two writes really leave the same time depends on the kernel and on
+/// luck, and this is the worst case.
+#[doc(hidden)]
+pub fn simulate_a_file_clock_that_stands_still(on: bool) {
+    SIMULATED_TICKS.set(on.then(Vec::new));
+    if on {
+        wait_for_the_file_clock();
+    }
+}
+
+fn on_simulated_clock(nanos: u64) -> u64 {
+    SIMULATED_TICKS.with_borrow(|ticks| match ticks {
+        Some(ticks) => ticks[..ticks.partition_point(|&t| t <= nanos)].last().copied().unwrap_or(0),
+        None => nanos,
+    })
 }
 
 /// Fast local SQLite committed page count (main DB pages + any committed WAL size update) used by
@@ -3592,6 +3717,243 @@ mod tests {
 
     /// Proves S3 412 Precondition Failed from a concurrent split-brain writer returns
     /// `VfsError::Fenced` explicitly so `litebucket replicate` can halt loudly!
+    /// An app and a replicator. The file clock moves only when the replicator waits for it, so all
+    /// that the app writes in between leaves the same time.
+    struct SameTick {
+        dir: PathBuf,
+        db: PathBuf,
+        app: Option<Connection>,
+        store: Arc<dyn BlockingObjectStore>,
+        rep: Option<WalReplicator>,
+    }
+
+    impl SameTick {
+        fn new(journal_mode: &str) -> Self {
+            simulate_a_file_clock_that_stands_still(true);
+            let dir = std::env::temp_dir().join(format!("lb-tick-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let db = dir.join("app.sqlite3");
+            let app = open_local_sqlite(&db).unwrap();
+            app.execute_batch(&format!(
+                "PRAGMA journal_mode = {journal_mode}; PRAGMA synchronous = OFF; PRAGMA wal_autocheckpoint = 0;
+                 CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT NOT NULL);"
+            ))
+            .unwrap();
+            let store: Arc<dyn BlockingObjectStore> = Arc::new(MemStore::default());
+            let mut rig = Self { dir, db, app: Some(app), store, rep: None };
+            rig.restart();
+            rig.sync();
+            rig
+        }
+
+        fn restart(&mut self) {
+            self.rep = None;
+            let cfg = WalReplicatorConfig { checkpoint_threshold_pages: 6, ..Default::default() };
+            let rep = WalReplicator::with_config(Arc::clone(&self.store), &self.db, "tick", None, cfg);
+            self.rep = Some(rep);
+        }
+
+        fn sync(&mut self) -> WalSyncReport {
+            self.rep.as_mut().unwrap().sync_once().unwrap()
+        }
+
+        fn app(&self, sql: &str) {
+            self.app.as_ref().unwrap().execute_batch(sql).unwrap();
+        }
+
+        /// Enough for a checkpoint by the replicator.
+        fn commits(&self) {
+            for _ in 0..7 {
+                self.app("INSERT INTO t (body) VALUES (hex(zeroblob(700)));");
+            }
+        }
+
+        fn checkpoint_by_replicator(&mut self) {
+            self.commits();
+            assert!(self.sync().checkpointed);
+        }
+
+        /// The same while a reader uses the end of the WAL. The checkpoint is complete, but the
+        /// WAL cannot start over until the reader is done.
+        fn checkpoint_beside_a_reader(&mut self) -> Connection {
+            self.commits();
+            let reader = open_local_sqlite_ro(&self.db).unwrap();
+            reader.execute_batch("BEGIN; SELECT count(*) FROM t;").unwrap();
+            assert!(self.sync().checkpointed);
+            reader
+        }
+
+        fn rows(path: &Path) -> Vec<(i64, String)> {
+            let conn = open_local_sqlite(path).unwrap();
+            let mut stmt = conn.prepare("SELECT id, body FROM t ORDER BY id").unwrap();
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            rows.map(Result::unwrap).collect()
+        }
+
+        fn assert_nothing_is_missing(&mut self) {
+            let copy = self.dir.join("copy.sqlite3");
+            let _ = std::fs::remove_file(&copy);
+            pull_sqlite_file_with_store_opts(Arc::clone(&self.store), "tick", &copy, None, None).unwrap();
+            let (local, restored) = (Self::rows(&self.db), Self::rows(&copy));
+            assert_eq!(local.len(), restored.len(), "rows in the database and in the backup");
+            assert!(local == restored);
+        }
+    }
+
+    impl Drop for SameTick {
+        fn drop(&mut self) {
+            simulate_a_file_clock_that_stands_still(false);
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    const COMMIT_AND_TRUNCATE: &str =
+        "INSERT INTO t (body) VALUES ('unseen'); PRAGMA wal_checkpoint(TRUNCATE);";
+
+    #[test]
+    fn a_commit_checkpointed_right_after_our_own_checkpoint_is_uploaded() {
+        for restarted in [false, true] {
+            let mut rig = SameTick::new("WAL");
+            rig.checkpoint_by_replicator();
+            rig.app(COMMIT_AND_TRUNCATE);
+            if restarted {
+                rig.restart();
+            }
+            rig.sync();
+            rig.assert_nothing_is_missing();
+        }
+    }
+
+    #[test]
+    fn a_commit_right_before_the_app_closes_is_uploaded() {
+        let mut rig = SameTick::new("WAL");
+        rig.checkpoint_by_replicator();
+        rig.rep = None;
+        rig.app("INSERT INTO t (body) VALUES ('unseen');");
+        rig.app = None;
+        assert!(!wal_path_for(&rig.db).exists(), "the last connection removes the WAL");
+        rig.restart();
+        rig.sync();
+        rig.assert_nothing_is_missing();
+    }
+
+    /// Nothing would ever have brought this row back: the WAL starts over exactly once, as it does
+    /// after a checkpoint of ours that nothing followed.
+    #[test]
+    fn a_commit_that_did_not_start_the_wal_over_is_uploaded() {
+        let mut rig = SameTick::new("WAL");
+        let reader = rig.checkpoint_beside_a_reader();
+        // Far from the row below: an upload carries all rows of the pages it has.
+        rig.app("UPDATE t SET body = 'unseen' WHERE id = 1;");
+        drop(reader);
+        rig.app("PRAGMA wal_checkpoint(TRUNCATE);");
+        rig.app("INSERT INTO t (body) VALUES ('after');");
+        rig.sync();
+        rig.assert_nothing_is_missing();
+    }
+
+    #[test]
+    fn a_rollback_journal_commit_right_after_an_upload_is_uploaded() {
+        let mut rig = SameTick::new("DELETE");
+        for _ in 0..3 {
+            rig.app("INSERT INTO t (body) VALUES ('seen');");
+            rig.sync();
+            rig.app("INSERT INTO t (body) VALUES ('unseen');");
+            rig.sync();
+            rig.assert_nothing_is_missing();
+        }
+    }
+
+    #[test]
+    fn waiting_for_the_file_clock_causes_no_extra_full_uploads() {
+        let mut rig = SameTick::new("WAL");
+        for _ in 0..12 {
+            rig.checkpoint_by_replicator();
+            rig.app("INSERT INTO t (body) VALUES ('next');");
+            rig.sync();
+        }
+        rig.checkpoint_by_replicator();
+        assert_eq!(rig.rep.as_ref().unwrap().full_sync_count(), 1, "the first upload");
+        rig.restart();
+        rig.sync();
+        rig.app("INSERT INTO t (body) VALUES ('after the restart');");
+        rig.sync();
+        assert_eq!(rig.rep.as_ref().unwrap().full_sync_count(), 0);
+        rig.assert_nothing_is_missing();
+    }
+
+    /// A commit was missed before the upgrade. The bookmark cannot tell, so it is not believed when
+    /// nothing but the time of the file speaks for it.
+    #[test]
+    fn a_bookmark_of_an_older_release_brings_back_what_it_missed() {
+        for wal_is_gone in [true, false] {
+            let mut rig = SameTick::new("WAL");
+            rig.checkpoint_by_replicator();
+            let bookmark = wal_pos_path_for(&rig.db);
+            let mut json: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&bookmark).unwrap()).unwrap();
+            json.as_object_mut().unwrap().remove("stamp_is_settled").unwrap();
+            if wal_is_gone {
+                rig.app(COMMIT_AND_TRUNCATE);
+                // The older release would have saved the bookmark in the same tick.
+                let (mtime, _) = file_stamp(&rig.db).unwrap();
+                json["main_mtime_nanos"] = mtime.into();
+            }
+            std::fs::write(&bookmark, json.to_string()).unwrap();
+            rig.restart();
+            rig.sync();
+            assert_eq!(rig.rep.as_ref().unwrap().full_sync_count(), u64::from(wal_is_gone));
+            rig.assert_nothing_is_missing();
+        }
+    }
+
+    #[test]
+    fn a_checkpoint_that_a_reader_kept_from_starting_the_wal_over_is_not_the_last_one() {
+        let mut rig = SameTick::new("WAL");
+        for _ in 0..3 {
+            let reader = rig.checkpoint_beside_a_reader();
+            // The WAL goes on behind the frames that the reader still uses.
+            rig.app("INSERT INTO t (body) VALUES ('more');");
+            rig.sync();
+            reader.execute_batch("COMMIT;").unwrap();
+            rig.checkpoint_by_replicator();
+        }
+        assert_eq!(rig.rep.as_ref().unwrap().full_sync_count(), 1);
+        rig.assert_nothing_is_missing();
+    }
+
+    #[test]
+    fn a_settled_stamp_changes_with_the_next_write() {
+        let path = std::env::temp_dir().join(format!("lb-stamp-{}", uuid::Uuid::new_v4()));
+        for simulated in [false, true] {
+            simulate_a_file_clock_that_stands_still(simulated);
+            for i in 0..40u8 {
+                std::fs::write(&path, [i; 64]).unwrap();
+                let settled = settled_file_stamp(&path);
+                std::fs::write(&path, [i + 100; 64]).unwrap();
+                assert_ne!(settled, file_stamp(&path), "simulated={simulated}, write {i}");
+            }
+        }
+        simulate_a_file_clock_that_stands_still(false);
+
+        let set = |t: std::time::SystemTime| {
+            File::options().write(true).open(&path).unwrap().set_modified(t).unwrap();
+            let started = Instant::now();
+            (settled_file_stamp(&path), started.elapsed())
+        };
+        let now = std::time::SystemTime::now();
+        let whole = now.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let whole = std::time::UNIX_EPOCH + std::time::Duration::from_secs(whole);
+        let minute = std::time::Duration::from_secs(60);
+        assert_eq!(set(whole).0, None, "a filesystem that may store whole seconds only");
+        // Times that a tool has set (`cp -p`, a restore) are as good as any, and cost no waiting.
+        for t in [whole - minute, now - minute, now + minute] {
+            let (stamp, waited) = set(t);
+            assert!(stamp.is_some() && waited < std::time::Duration::from_millis(25));
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn split_brain_412_returns_fenced_error() {
         let dir = std::env::temp_dir().join(format!("lv-wal-fence-{}", uuid::Uuid::new_v4()));
@@ -4876,11 +5238,25 @@ mod tests {
             }));
         }
 
-        // Drive continuous replicator sync + checkpoints while 4 threads hammer writes.
-        for _ in 0..45 {
+        // Drive continuous replicator sync + checkpoints while 4 threads hammer writes, for as long
+        // as it takes to see what this test is about: a loaded machine can be 100 times slower.
+        let deadline = Instant::now() + std::time::Duration::from_secs(120);
+        let mut passes = 0;
+        while passes < 45
+            || rep.checkpoint_count() < 2
+            || committed_total.load(Ordering::Relaxed) < 40
+        {
             let _ = rep.sync_once().unwrap();
+            passes += 1;
+            assert!(
+                Instant::now() < deadline,
+                "after {passes} passes: {} checkpoints, {} commits",
+                rep.checkpoint_count(),
+                committed_total.load(Ordering::Relaxed)
+            );
             std::thread::sleep(std::time::Duration::from_millis(4));
         }
+        let checkpoints_under_load = rep.checkpoint_count();
 
         stop.store(true, Ordering::Relaxed);
         for h in handles {
@@ -4901,11 +5277,7 @@ mod tests {
             .unwrap();
         assert_eq!(actual, expected, "every committed row must survive S3 replication & checkpoints");
 
-        assert!(
-            rep.checkpoint_count() >= 2,
-            "expected multiple controlled checkpoints under write load, got {}",
-            rep.checkpoint_count()
-        );
+        assert!(checkpoints_under_load >= 2);
         assert_eq!(
             rep.full_sync_count(),
             1,

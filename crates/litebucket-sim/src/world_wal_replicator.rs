@@ -6,7 +6,8 @@ use litebucket_cas::BlockingObjectStore;
 use litebucket_vfs::rusqlite;
 use litebucket_vfs::{
     WalReplicator, WalReplicatorConfig, WalReplicatorMutantHooks,
-    prepare_restored_db_for_incremental_sync, pull_sqlite_file_with_store_opts, wal_pos_path_for,
+    prepare_restored_db_for_incremental_sync, pull_sqlite_file_with_store_opts,
+    simulate_a_file_clock_that_stands_still, wal_pos_path_for,
 };
 
 use crate::rng::{SimRng, TraceLog};
@@ -54,6 +55,23 @@ fn write_in_checkpoint_window(path: &std::path::Path) {
     }
 }
 
+/// Files are stamped with a clock that stands still for up to 10 ms at a time. Here it moves only
+/// when the replicator waits for it, which is the worst case, and the same on every kernel.
+struct StandingFileClock;
+
+impl StandingFileClock {
+    fn start() -> Self {
+        simulate_a_file_clock_that_stands_still(true);
+        Self
+    }
+}
+
+impl Drop for StandingFileClock {
+    fn drop(&mut self) {
+        simulate_a_file_clock_that_stands_still(false);
+    }
+}
+
 /// World 9: Deterministic Simulation of Gear 1 `WalReplicator` under S3 503 / Ambiguous-PUT chaos,
 /// persisted WAL position rolling deploys, post-restore incremental seeding, offline external
 /// checkpoints, and concurrent-writer `BEGIN IMMEDIATE` + `PASSIVE` lossless checkpoints.
@@ -64,6 +82,7 @@ pub fn run_wal_replicator_world(
     wal_mutants: WalReplicatorMutantHooks,
     keep_trace: bool,
 ) -> WorldOutcome {
+    let _file_clock = StandingFileClock::start();
     let mut rng = SimRng::new(seed);
     let mut trace = TraceLog::new(keep_trace);
     let mut violations = Vec::new();
@@ -273,37 +292,77 @@ pub fn run_wal_replicator_world(
         } else if roll < 78 {
             // Offline write + external TRUNCATE checkpoint while replicator is down ->
             // persisted position MUST be rejected and offline rows MUST survive in S3!
-            if let Err(e) = sync_until_ok(&mut rep, &s3) {
-                violations.push(format!("step {step}: pre-ext-ckpt drain failed: {e}"));
-                break;
-            }
-            drop(rep);
-            offline_ext_ckpts += 1;
+            // Once as things are, and once right after a checkpoint of our own, when nothing but
+            // the time of the main file shows that somebody has written to it.
+            for right_after_our_checkpoint in [false, true] {
+                let mut checkpointed = !right_after_our_checkpoint;
+                for _ in 0..8 {
+                    if checkpointed {
+                        break;
+                    }
+                    for _ in 0..7 {
+                        let id = next_id;
+                        next_id += 1;
+                        let val = format!("pre-ext-ckpt-s{step}-r{id}-{pad}");
+                        conn.execute("INSERT INTO kv VALUES (?1, ?2)", rusqlite::params![id, &val])
+                            .unwrap();
+                        expected.insert(id, val);
+                    }
+                    checkpointed = sync_until_ok(&mut rep, &s3).is_ok_and(|r| r.checkpointed);
+                }
+                if let Err(e) = sync_until_ok(&mut rep, &s3) {
+                    violations.push(format!("step {step}: pre-ext-ckpt drain failed: {e}"));
+                    break;
+                }
+                drop(rep);
+                offline_ext_ckpts += 1;
 
-            let id = next_id;
-            next_id += 1;
-            let val = format!("offline-ext-ckpt-s{step}-r{id}-{pad}");
-            conn.execute("INSERT INTO kv VALUES (?1, ?2)", rusqlite::params![id, &val])
-                .unwrap();
-            expected.insert(id, val);
+                let id = next_id;
+                next_id += 1;
+                let val = format!("offline-ext-ckpt-s{step}-r{id}-{pad}");
+                conn.execute("INSERT INTO kv VALUES (?1, ?2)", rusqlite::params![id, &val])
+                    .unwrap();
+                expected.insert(id, val);
 
-            // External checkpoint mutates main DB and truncates WAL!
-            let _: (i64, i64, i64) = conn
-                .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                })
-                .unwrap();
+                // External checkpoint mutates main DB and truncates WAL!
+                let _: (i64, i64, i64) = conn
+                    .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })
+                    .unwrap();
 
-            rep = make_rep(&db_path);
-            match sync_until_ok(&mut rep, &s3) {
-                Ok(r) => {
-                    trace.record(format!(
-                        "step {step}: offline-ext-ckpt mode={} full_syncs={}",
-                        r.mode,
-                        rep.full_sync_count()
+                rep = make_rep(&db_path);
+                match sync_until_ok(&mut rep, &s3) {
+                    Ok(r) => {
+                        trace.record(format!(
+                            "step {step}: offline-ext-ckpt mode={} full_syncs={}",
+                            r.mode,
+                            rep.full_sync_count()
+                        ));
+                    }
+                    Err(e) => violations.push(format!("step {step}: offline-ext-ckpt sync failed: {e}")),
+                }
+                // Look at the backup now. The next commit often makes the replicator upload everything,
+                // and with it a row that it had missed here.
+                s3.set_faults(SimFaultConfig {
+                    error_503_per_mille: 0,
+                    ambiguous_put_per_mille: 0,
+                    ..saved_faults
+                });
+                let copy = dir.join(format!("ext-ckpt-{step}.sqlite3"));
+                let store: Arc<dyn BlockingObjectStore> = s3.node_view("ext-ckpt-verify", true);
+                let restored = pull_sqlite_file_with_store_opts(store, prefix, &copy, None, None)
+                    .map_err(|e| e.to_string())
+                    .and_then(|_| read_all_rows(&copy));
+                if restored.as_ref() != Ok(&expected) {
+                    violations.push(format!(
+                        "step {step}: after an offline commit and checkpoint, {} of {} rows restored",
+                        restored.map_or(0, |rows| rows.len()),
+                        expected.len()
                     ));
                 }
-                Err(e) => violations.push(format!("step {step}: offline-ext-ckpt sync failed: {e}")),
+                let _ = std::fs::remove_file(&copy);
+                s3.set_faults(saved_faults);
             }
         } else if roll < 88 {
             // Concurrent writer burst across checkpoint boundary -> verifies `BEGIN IMMEDIATE` +
