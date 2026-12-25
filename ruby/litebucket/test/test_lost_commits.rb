@@ -73,6 +73,19 @@ class LostCommitsTest < Minitest::Test
     assert_equal [2, 1000], rows_in_bucket
   end
 
+  # The loss is an earlier one. The block's own commit is safe, so running it again would write twice.
+  def test_with_retry_does_not_repeat_a_block_because_of_an_earlier_loss
+    lose_row(1)
+    runs = 0
+    assert_raises(SQLite3::BusyException) do
+      LiteBucket.with_retry(connection: @db) do
+        LiteBucket.with_durable_commit(@db) { @db.execute("INSERT INTO t VALUES (?)", [1 + (runs += 1)]) }
+      end
+    end
+    assert_equal 1, runs
+    assert_equal [2, 1000], rows_in_bucket
+  end
+
   def test_a_reported_loss_does_not_fail_the_next_durable_commit
     lose_row(1)
     assert_raises(SQLite3::BusyException) { LiteBucket.flush!(@db) }
