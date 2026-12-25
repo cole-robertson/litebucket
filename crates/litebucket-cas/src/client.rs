@@ -13,6 +13,7 @@ use crate::credentials::{
     CredentialProvider, DYNAMIC_IAM_ACCESS_KEY_SENTINEL, DynamicCredentialSource,
     detect_dynamic_source_from_lookup, is_expired_token_error,
 };
+use crate::http::Http;
 use crate::sigv4::{sign_request, uri_encode};
 
 #[derive(Clone)]
@@ -1021,6 +1022,9 @@ pub enum S3Error {
     PreconditionFailed(String),
     #[error("http error: {0}")]
     Http(#[from] reqwest::Error),
+    /// The connection went silent. An upload may still arrive after this.
+    #[error("no answer after {after_ms} ms: {what}")]
+    TimedOut { what: String, after_ms: u64 },
     #[error("s3 status {status} on {key}: {body}")]
     Status { status: u16, key: String, body: String },
     #[error("json error: {0}")]
@@ -1032,7 +1036,7 @@ impl S3Error {
     /// NEVER true for `PreconditionFailed (412)`, `NotFound (404)`, `301`, or `403`.
     pub fn is_retryable(&self) -> bool {
         match self {
-            S3Error::Http(_) => true,
+            S3Error::Http(_) | S3Error::TimedOut { .. } => true,
             S3Error::Status { status, .. } => {
                 matches!(status, 307 | 408 | 429 | 500 | 502 | 503 | 504)
             }
@@ -2138,58 +2142,11 @@ impl S3Client {
     }
 }
 
-fn shared_blocking_http_client(
-    connect_timeout_ms: u64,
-    request_timeout_ms: u64,
-) -> Result<reqwest::blocking::Client, S3Error> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-
-    static POOL: OnceLock<Mutex<HashMap<(u64, u64), reqwest::blocking::Client>>> = OnceLock::new();
-    let map = POOL.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = (connect_timeout_ms, request_timeout_ms);
-    if let Some(existing) = map.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-        return Ok(existing.clone());
-    }
-    // Note: `reqwest 0.12`'s `blocking::ClientBuilder` does not expose `http2_keep_alive_*`
-    // (added in `reqwest 0.13`), so we configure aggressive TCP keepalive probes alongside
-    // `pool_idle_timeout` to detect dead NAT/CDN connections quickly.
-    let build = move || {
-        reqwest::blocking::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .pool_max_idle_per_host(64)
-            .pool_idle_timeout(Duration::from_secs(20))
-            .tcp_nodelay(true)
-            .tcp_keepalive(Some(Duration::from_secs(15)))
-            .tcp_keepalive_interval(Some(Duration::from_secs(5)))
-            .tcp_keepalive_retries(3)
-            .http2_adaptive_window(true)
-            .connect_timeout(Duration::from_millis(connect_timeout_ms))
-            .timeout(Duration::from_millis(request_timeout_ms))
-            .build()
-    };
-    let client = if tokio::runtime::Handle::try_current().is_ok() {
-        std::thread::spawn(build)
-            .join()
-            .map_err(|_| S3Error::Config("blocking HTTP client builder thread panicked".into()))??
-    } else {
-        build()?
-    };
-    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(existing) = guard.get(&key) {
-        return Ok(existing.clone());
-    }
-    if guard.len() < 32 {
-        guard.insert(key, client.clone());
-    }
-    Ok(client)
-}
-
 /// Blocking S3/R2 client for synchronous SQLite VFS callbacks (no Tokio nesting hazard).
 #[derive(Clone)]
 pub struct BlockingS3Client {
     config: S3Config,
-    http: reqwest::blocking::Client,
+    http: Http,
     metrics: Arc<S3Metrics>,
     creds: CredentialProvider,
 }
@@ -2207,7 +2164,7 @@ impl BlockingS3Client {
         creds: CredentialProvider,
     ) -> Result<Self, S3Error> {
         config.validate()?;
-        let http = shared_blocking_http_client(config.connect_timeout_ms, config.request_timeout_ms)?;
+        let http = Http::shared(config.connect_timeout_ms, config.request_timeout_ms)?;
         Ok(Self {
             config,
             http,
@@ -2230,6 +2187,17 @@ impl BlockingS3Client {
 
     pub fn credential_provider(&self) -> &CredentialProvider {
         &self.creds
+    }
+
+    /// How long a read waits for its answer to start before it is sent again on a new connection: 2 s,
+    /// then 4, then 8, as AWS advises for S3. The last attempt gets the whole `request_timeout_ms`, so
+    /// an endpoint that is just slow still answers.
+    fn answer_limit(&self, attempt: u32) -> Duration {
+        let whole = Duration::from_millis(self.config.request_timeout_ms);
+        if attempt >= self.config.max_retries {
+            return whole;
+        }
+        whole.min(Duration::from_secs(2 << attempt.min(8)))
     }
 
     pub fn ensure_bucket(&self) -> Result<(), S3Error> {
@@ -2378,7 +2346,7 @@ impl BlockingS3Client {
         let mut attempt = 0;
         let mut token_refreshed = false;
         loop {
-            match self.get_object_once(key, None) {
+            match self.get_object_once(key, None, self.answer_limit(attempt)) {
                 Ok(Some(d)) => return Ok(d),
                 Ok(None) => return Err(S3Error::NotFound(key.to_string())),
                 Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) && !token_refreshed => {
@@ -2396,6 +2364,18 @@ impl BlockingS3Client {
         }
     }
 
+    /// One GET, not retried, that gives up if the answer hasn't started after `timeout`.
+    pub fn get_object_with_timeout(&self, key: &str, timeout: Duration) -> Result<ObjectData, S3Error> {
+        let found = match self.get_object_once(key, None, timeout) {
+            Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) => {
+                let _ = self.creds.force_refresh_blocking()?;
+                self.get_object_once(key, None, timeout)?
+            }
+            other => other?,
+        };
+        found.ok_or_else(|| S3Error::NotFound(key.to_string()))
+    }
+
     /// Conditional GET with `If-None-Match: <etag>`. Returns `Ok(None)` on HTTP `304 Not Modified`
     /// (zero response body downloaded), `Ok(Some(ObjectData))` on `200 OK`, or `Err(S3Error::NotFound)`.
     pub fn get_object_if_none_match(
@@ -2407,7 +2387,7 @@ impl BlockingS3Client {
         let mut attempt = 0;
         let mut token_refreshed = false;
         loop {
-            match self.get_object_once(key, cond) {
+            match self.get_object_once(key, cond, self.answer_limit(attempt)) {
                 Ok(d) => return Ok(d),
                 Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) && !token_refreshed => {
                     token_refreshed = true;
@@ -2428,6 +2408,7 @@ impl BlockingS3Client {
         &self,
         key: &str,
         if_none_match: Option<&str>,
+        answer_limit: Duration,
     ) -> Result<Option<ObjectData>, S3Error> {
         let creds = self.creds.get_blocking()?;
         let path = self.config.object_path(key)?;
@@ -2463,7 +2444,7 @@ impl BlockingS3Client {
         if let Some(ref tok) = creds.session_token {
             req = req.header("x-amz-security-token", tok);
         }
-        let resp = req.send()?;
+        let resp = req.quiet_limit(answer_limit).send()?;
         let status = resp.status().as_u16();
         if status == 304 && if_none_match.is_some() {
             let _ = resp.bytes();
@@ -2495,7 +2476,7 @@ impl BlockingS3Client {
         let mut attempt = 0;
         let mut token_refreshed = false;
         loop {
-            match self.get_range_once(key, start, end_inclusive) {
+            match self.get_range_once(key, start, end_inclusive, self.answer_limit(attempt)) {
                 Ok(b) => return Ok(b),
                 Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) && !token_refreshed => {
                     token_refreshed = true;
@@ -2512,7 +2493,13 @@ impl BlockingS3Client {
         }
     }
 
-    fn get_range_once(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Bytes, S3Error> {
+    fn get_range_once(
+        &self,
+        key: &str,
+        start: u64,
+        end_inclusive: u64,
+        answer_limit: Duration,
+    ) -> Result<Bytes, S3Error> {
         let creds = self.creds.get_blocking()?;
         let path = self.config.object_path(key)?;
         let host = self.config.host_header()?;
@@ -2543,7 +2530,7 @@ impl BlockingS3Client {
         if let Some(ref tok) = creds.session_token {
             req = req.header("x-amz-security-token", tok);
         }
-        let resp = req.send()?;
+        let resp = req.quiet_limit(answer_limit).send()?;
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
         if status == 404 {
@@ -2652,7 +2639,7 @@ impl BlockingS3Client {
             req = req.header(IF_MATCH, v);
         }
         if let Some(t) = timeout {
-            req = req.timeout(t);
+            req = req.quiet_limit(t);
         }
         let resp = req.send()?;
         let status = resp.status().as_u16();
@@ -2690,9 +2677,10 @@ impl BlockingS3Client {
         self.put_internal(key, body, Some("*"), None)
     }
 
-    /// `put_if_none_match` with a per-request timeout that overrides the client-wide
-    /// `request_timeout_ms` for this one request (e.g. a small commit LTX that must not hold a
-    /// SQLite write lock for the full default timeout when a pooled connection hangs).
+    /// `put_if_none_match` that gives up once the upload has made no progress for `timeout`, instead
+    /// of `request_timeout_ms` after it started (e.g. a commit LTX that must not hold a SQLite write
+    /// lock for the full default timeout when a pooled connection hangs). A slow upload that keeps
+    /// moving isn't cut off. The object may still land after this gave up.
     /// Not retried, like every conditional PUT.
     pub fn put_if_none_match_with_timeout(
         &self,
@@ -3053,7 +3041,7 @@ impl BlockingS3Client {
                 let mut attempt = 0;
                 let mut token_refreshed = false;
                 loop {
-                    match self.list_prefix_page(&norm_prefix, sa, continuation.as_deref()) {
+                    match self.list_prefix_page(&norm_prefix, sa, continuation.as_deref(), self.answer_limit(attempt)) {
                         Ok(pair) => break pair,
                         Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) && !token_refreshed => {
                             token_refreshed = true;
@@ -3098,6 +3086,7 @@ impl BlockingS3Client {
         prefix: &str,
         start_after: Option<&str>,
         continuation: Option<&str>,
+        answer_limit: Duration,
     ) -> Result<(Vec<ListedObject>, Option<String>), S3Error> {
         let path = self.config.bucket_path();
         let host = self.config.host_header()?;
@@ -3136,7 +3125,7 @@ impl BlockingS3Client {
         if let Some(ref tok) = creds.session_token {
             req = req.header("x-amz-security-token", tok);
         }
-        let resp = req.send()?;
+        let resp = req.quiet_limit(answer_limit).send()?;
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
         if status != 200 {

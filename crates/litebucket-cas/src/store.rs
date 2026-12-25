@@ -9,6 +9,15 @@ use crate::client::{BlockingS3Client, ListedObject, ObjectData, S3Error, S3Metri
 pub trait BlockingObjectStore: Send + Sync {
     fn ensure_bucket(&self) -> Result<(), S3Error>;
     fn get_object(&self, key: &str) -> Result<ObjectData, S3Error>;
+    /// One GET, not retried, that gives up if the answer hasn't started after `timeout`. Defaults to
+    /// plain `get_object` for in-memory/test backends.
+    fn get_object_with_timeout(
+        &self,
+        key: &str,
+        _timeout: std::time::Duration,
+    ) -> Result<ObjectData, S3Error> {
+        self.get_object(key)
+    }
     /// Conditional GET with `If-None-Match: <etag>`. Returns `Ok(None)` when the object's ETag
     /// still matches (`304 Not Modified`, zero bytes downloaded). Defaults to unconditional `get_object`.
     fn get_object_if_none_match(
@@ -26,8 +35,8 @@ pub trait BlockingObjectStore: Send + Sync {
     fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Bytes, S3Error>;
     fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error>;
     fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error>;
-    /// `put_if_none_match` bounded by a per-request `timeout` that overrides the client-wide
-    /// request timeout. Defaults to plain `put_if_none_match` for in-memory/test backends.
+    /// `put_if_none_match` that gives up once the upload has made no progress for `timeout`. The object
+    /// may still land after that. Defaults to plain `put_if_none_match` for in-memory/test backends.
     fn put_if_none_match_with_timeout(
         &self,
         key: &str,
@@ -87,6 +96,13 @@ impl BlockingObjectStore for BlockingS3Client {
     }
     fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
         BlockingS3Client::get_object(self, key)
+    }
+    fn get_object_with_timeout(
+        &self,
+        key: &str,
+        timeout: std::time::Duration,
+    ) -> Result<ObjectData, S3Error> {
+        BlockingS3Client::get_object_with_timeout(self, key, timeout)
     }
     fn get_object_if_none_match(
         &self,

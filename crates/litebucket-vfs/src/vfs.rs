@@ -1065,6 +1065,7 @@ pub struct VfsMutantHooks {
     pub skip_spill_overwrite_update: bool,
     pub skip_cache_update_when_staged: bool,
     pub skip_batched_should_flush_rollback_suppression: bool,
+    pub forget_ambiguous_flush: bool,
     pub skip_rekey_hotlist_clamp: bool,
     pub disable_branch_pin_protection: bool,
 }
@@ -1611,14 +1612,23 @@ struct DbInner {
     /// Monotonically incremented on every remote LTX apply or 412 fence so every open SQLite
     /// connection purges its internal `PCache` even if Page 1's 4-byte File Change Counter collided.
     pager_reset_gen: u64,
-    /// Tracks an in-doubt `(attempted_txid, payload_crc64)` when a `Batched` flush hits a
-    /// transient 503/network error after `PUT`, so retry distinguishes OUR OWN committed PUT
-    /// from a competing writer's `412` fence and never drops newer `staged_pages`!
-    pending_ambiguous_flush: Option<(u64, u64)>,
+    /// Tracks in-doubt `Batched` flushes that hit a transient 503/network error after `PUT`, so
+    /// retry distinguishes OUR OWN committed PUT from a competing writer's `412` fence and never
+    /// drops newer `staged_pages`!
+    pending_ambiguous_flush: Option<AmbiguousFlush>,
     /// Shared `RwLock` fast-read state updated via `sync_fast_read()` whenever commit/staged/reset
     /// metadata changes so concurrent pooled readers hit `SharedRamCache` with zero mutex contention.
     fast_read: Arc<RwLock<FastReadState>>,
     fast_read_hits: Arc<AtomicU64>,
+}
+
+/// `Batched` flushes of one txid that ended without a clear answer.
+#[derive(Clone)]
+struct AmbiguousFlush {
+    txid: u64,
+    /// `payload_crc64` of every attempt, oldest first. Any of them can still land, even after a look
+    /// at the key found nothing, so none is forgotten until something is there.
+    crcs: Vec<u64>,
 }
 
 impl DbInner {
@@ -8725,8 +8735,16 @@ const COMMIT_PUT_MAX_ATTEMPTS: u32 = 4;
 /// (override with `LITEBUCKET_COMMIT_PUT_TIMEOUT_MS`).
 const COMMIT_PUT_TIMEOUT_BASE_MS_DEFAULT: u64 = 5_000;
 
-/// Per-attempt timeout for a synchronous commit PUT of `ltx_len` bytes: a base (default 5 s)
-/// plus 1 s per whole MiB, so large chunk commits still get room to upload.
+/// The first attempt of a commit PUT gives up sooner than [`commit_put_timeout`]. AWS advises to send
+/// a small S3 PUT again after 2 s. If the endpoint is only slow, the later attempts wait longer.
+const COMMIT_PUT_FIRST_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long [`put_commit_ltx_resolving_ambiguity`] waits to hear whether its PUT landed. It comes
+/// after a failed PUT, while SQLite holds the write lock. No answer means one more PUT, which settles it.
+const COMMIT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long one attempt of a commit PUT of `ltx_len` bytes may go without progress: a base (default
+/// 5 s) plus 1 s per whole MiB. An upload that keeps moving isn't cut off, however slow the link.
 ///
 /// The commit PUT runs while SQLite holds the write lock. Without this bound a pooled connection
 /// that silently hangs blocks every other writer for the client-wide `request_timeout_ms`
@@ -8767,7 +8785,8 @@ fn put_commit_ltx_resolving_ambiguity(
     let timeout = commit_put_timeout(ltx_bytes.len());
     loop {
         attempt += 1;
-        let err = match s3.put_if_none_match_with_timeout(key, ltx_bytes.clone(), timeout) {
+        let limit = if attempt == 1 { timeout.min(COMMIT_PUT_FIRST_TIMEOUT) } else { timeout };
+        let mut err = match s3.put_if_none_match_with_timeout(key, ltx_bytes.clone(), limit) {
             Ok(_) => {
                 if attempt > 1 {
                     info!(%prefix, %key, attempt, "commit PUT succeeded after transient S3 error");
@@ -8781,14 +8800,19 @@ fn put_commit_ltx_resolving_ambiguity(
         };
         if matches!(err, S3Error::PreconditionFailed(_)) || err.is_retryable() {
             may_have_landed = true;
-            match s3.get_object(key) {
+            match s3.get_object_with_timeout(key, COMMIT_PROBE_TIMEOUT) {
                 Ok(obj) if obj.body.as_ref() == ltx_bytes.as_slice() => {
                     info!(%prefix, %key, attempt, error = %err, "commit PUT reported an error but landed (byte-identical LTX)");
                     return Ok(());
                 }
                 Ok(_) => return Err(S3Error::PreconditionFailed(key.to_string())),
                 Err(S3Error::NotFound(_)) => {}
-                Err(probe) if probe.is_retryable() => {}
+                Err(probe) if probe.is_retryable() => {
+                    // A `412` alone doesn't say whether a rival or our own earlier PUT has the txid.
+                    if matches!(err, S3Error::PreconditionFailed(_)) {
+                        err = probe;
+                    }
+                }
                 Err(probe) => return Err(probe),
             }
         } else {
@@ -8853,7 +8877,23 @@ fn flush_staged_unlocked_impl(
 ) -> Result<bool, VfsError> {
     let flush_gate = Arc::clone(&inner.lock().flush_gate);
     let _guard = flush_gate.acquire();
+    let mut lookups = 0;
+    loop {
+        match flush_staged_once(inner, lease_already_verified) {
+            // The txid is taken, perhaps by an earlier flush of ours that landed late. The pages are
+            // staged again: look who has it.
+            Err(VfsError::S3(S3Error::PreconditionFailed(_))) if lookups < 3 => lookups += 1,
+            res => return res,
+        }
+    }
+}
 
+/// One flush attempt, with the flush gate held. `PreconditionFailed` means that the txid is taken and
+/// that an earlier flush of ours may be what took it.
+fn flush_staged_once(
+    inner: &Arc<Mutex<DbInner>>,
+    lease_already_verified: bool,
+) -> Result<bool, VfsError> {
     // Lease fence guard (for `write_lease = true`):
     // Steady-state flushes pass the 50 ns in-RAM `lease_held_until > Instant::now()` check with
     // ZERO extra S3 requests. If a SIGSTOP zombie wakes up AFTER its local lease deadline expired,
@@ -8912,21 +8952,23 @@ fn flush_staged_unlocked_impl(
     let ambig_probe = {
         let g = inner.lock();
         g.pending_ambiguous_flush
-            .filter(|&(txid, _)| txid == g.current_txid + 1)
-            .map(|(txid, crc)| {
+            .as_ref()
+            .filter(|f| f.txid == g.current_txid + 1)
+            .map(|f| {
                 (
                     Arc::clone(&g.s3),
-                    g.ltx_key(txid),
+                    g.ltx_key(f.txid),
                     g.manifest_key(),
-                    txid,
-                    crc,
+                    f.txid,
+                    f.crcs.clone(),
                 )
             })
     };
-    if let Some((s3_p, key_p, mkey_p, txid_p, expected_crc)) = ambig_probe {
+    let may_have_landed = ambig_probe.is_some();
+    if let Some((s3_p, key_p, mkey_p, txid_p, our_crcs)) = ambig_probe {
         match fetch_ltx_header_and_index_store(s3_p.as_ref(), &key_p) {
             Ok((hdr_p, pgnos_p)) => {
-                if hdr_p.payload_crc64 == expected_crc {
+                if our_crcs.contains(&hdr_p.payload_crc64) {
                     if let Err(e) = DbInner::check_not_behind_compacted_snapshot(
                         s3_p.as_ref(),
                         &mkey_p,
@@ -8975,7 +9017,7 @@ fn flush_staged_unlocked_impl(
                     g.current_txid = txid_p;
                     g.flushes += 1;
                     g.fenced = false;
-                    if g.staged_commits == 0 {
+                    if g.staged_commits == 0 && our_crcs.last() == Some(&hdr_p.payload_crc64) {
                         // Zero newer commits arrived after the ambiguous PUT: promote staged pages
                         // cleanly into L1 cache and clear the staged buffer!
                         let promoted = std::mem::take(&mut g.staged_pages);
@@ -9015,8 +9057,12 @@ fn flush_staged_unlocked_impl(
                 }
             }
             Err(VfsError::S3(S3Error::NotFound(_))) => {
-                // Ambiguous PUT did NOT land in S3: safe to clear marker and retry upload at txid_p!
-                inner.lock().pending_ambiguous_flush = None;
+                // No ambiguous PUT has landed so far: retry upload at txid_p. Keep the marker, because
+                // one can still land before the new PUT does, which then gets a 412.
+                let mut g = inner.lock();
+                if g.mutant_hooks.forget_ambiguous_flush {
+                    g.pending_ambiguous_flush = None;
+                }
             }
             Err(e) => return Err(e),
         }
@@ -9078,8 +9124,9 @@ fn flush_staged_unlocked_impl(
         )
     };
 
-    let verified_res: Result<(), VfsError> = match s3.put_if_none_match(&key, ltx_bytes) {
-        Ok(_) => {
+    let put_res = put_commit_ltx_resolving_ambiguity(s3.as_ref(), &prefix, &key, ltx_bytes);
+    let verified_res: Result<(), VfsError> = match put_res {
+        Ok(()) => {
             let lease_still_fresh = lease_deadline
                 .map(|deadline| Instant::now() + lease_margin < deadline)
                 .unwrap_or(false);
@@ -9089,7 +9136,7 @@ fn flush_staged_unlocked_impl(
                 DbInner::check_not_behind_compacted_snapshot(s3.as_ref(), &mkey, &key, next_txid)
             }
         }
-        Err(S3Error::PreconditionFailed(_)) => Err(VfsError::Fenced),
+        Err(S3Error::PreconditionFailed(_)) if !may_have_landed => Err(VfsError::Fenced),
         Err(e) => Err(VfsError::S3(e)),
     };
 
@@ -9198,7 +9245,13 @@ fn flush_staged_unlocked_impl(
             if let Some(cp) = g.staged_commit_pages {
                 g.staged_pages.retain(|&pg, _| pg <= cp);
             }
-            g.pending_ambiguous_flush = Some((next_txid, hdr.payload_crc64));
+            match &mut g.pending_ambiguous_flush {
+                Some(f) if f.txid == next_txid => {
+                    f.crcs.retain(|&crc| crc != hdr.payload_crc64);
+                    f.crcs.push(hdr.payload_crc64);
+                }
+                f => *f = Some(AmbiguousFlush { txid: next_txid, crcs: vec![hdr.payload_crc64] }),
+            }
             g.sync_fast_read();
             Err(e)
         }
@@ -20692,7 +20745,7 @@ mod tests {
             seen: Mutex::new(Vec::new()),
         };
         put_commit_ltx_resolving_ambiguity(&store, "p", "p/ltx/1.ltx", vec![7u8; 4096]).unwrap();
-        assert_eq!(*store.seen.lock(), vec![Duration::from_secs(5)]);
+        assert_eq!(*store.seen.lock(), vec![Duration::from_secs(2)]);
     }
 
     #[test]
@@ -20702,7 +20755,7 @@ mod tests {
         struct FailNthPutStore {
             inner: Arc<MemStore>,
             puts: AtomicUsize,
-            fail_on_put: AtomicUsize,
+            fail_from_put: AtomicUsize,
             enabled: AtomicBool,
         }
         impl BlockingObjectStore for FailNthPutStore {
@@ -20721,7 +20774,7 @@ mod tests {
             fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
                 if self.enabled.load(Ordering::SeqCst) {
                     let n = self.puts.fetch_add(1, Ordering::SeqCst) + 1;
-                    if n == self.fail_on_put.load(Ordering::SeqCst) {
+                    if n >= self.fail_from_put.load(Ordering::SeqCst) {
                         return Err(S3Error::Status {
                             status: 503,
                             key: key.to_string(),
@@ -20752,7 +20805,7 @@ mod tests {
         let faulty = Arc::new(FailNthPutStore {
             inner: Arc::clone(&inner),
             puts: AtomicUsize::new(0),
-            fail_on_put: AtomicUsize::new(2), // 1st put = T1 drain succeeds, 2nd put = T2 fails!
+            fail_from_put: AtomicUsize::new(2), // 1st put = T1 drain succeeds, then every put of T2 fails!
             enabled: AtomicBool::new(false),
         });
         let prefix = "batched-drain-t1-before-t2";
@@ -20771,7 +20824,7 @@ mod tests {
         db.conn().execute("INSERT INTO t VALUES (1, 't1-committed')", []).unwrap();
         assert!(db.state.inner.lock().has_staged());
 
-        // Enable fault injection: PUT #1 (T1 drain) succeeds, PUT #2 (T2 DDL) hits 503!
+        // Enable fault injection: PUT #1 (T1 drain) succeeds, PUT #2 (T2 DDL) and its retries hit 503!
         faulty.enabled.store(true, Ordering::SeqCst);
         let t2_res = db
             .conn()
