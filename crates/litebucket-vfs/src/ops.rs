@@ -3018,6 +3018,7 @@ fn promote_branch_at(
         wrapped_dek: target_wrapped_dek,
         fork_parent_prefix: target_fork_parent_prefix,
         fork_txid: target_fork_txid,
+        last_ltx: None,
     };
 
     let manifest_json = serde_json::to_vec(&promoted_manifest).unwrap();

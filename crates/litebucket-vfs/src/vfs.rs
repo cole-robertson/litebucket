@@ -194,6 +194,10 @@ pub struct SnapshotManifest {
     /// resolution `parent@fork_txid` during 3-way SQL `merge` via immutable PITR history).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_txid: Option<u64>,
+    /// The [`LtxHeader::tag`] of the LTX at `snapshot_txid`. Tells a writer that finds a snapshot at its own
+    /// txid whether its commit is in it, or somebody else's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ltx: Option<u64>,
 }
 
 /// Pin marker stored under `{parent_prefix}/branches/{hash}.json` so parent compaction GC never
@@ -3449,12 +3453,14 @@ impl DbInner {
         manifest_key: &str,
         key: &str,
         next_txid: u64,
+        tag: u64,
     ) -> Result<(), VfsError> {
         Self::check_not_behind_compacted_snapshot_conditional(
             s3,
             manifest_key,
             key,
             next_txid,
+            tag,
             None,
         )
     }
@@ -3464,6 +3470,7 @@ impl DbInner {
         manifest_key: &str,
         key: &str,
         next_txid: u64,
+        tag: u64,
         prev_manifest_etag: Option<(&str, u64)>,
     ) -> Result<(), VfsError> {
         let obj_opt = if let Some((etag, etag_snapshot_txid)) = prev_manifest_etag
@@ -3479,6 +3486,9 @@ impl DbInner {
                 if let Ok(m) = serde_json::from_slice::<SnapshotManifest>(&obj.body)
                     && m.snapshot_txid >= next_txid
                 {
+                    if m.snapshot_txid == next_txid && m.last_ltx == Some(tag) {
+                        return Ok(()); // Somebody compacted right after our upload, and it is in there.
+                    }
                     // A long-paused zombie wrote a txid whose original LTX file was already
                     // compacted into `manifest.json` and GC'd! Remove the ghost LTX and fence!
                     let _ = s3.delete_object(key);
@@ -5756,6 +5766,7 @@ fn build_chunked_manifest_and_upload(
                 wrapped_dek: None,
                 fork_parent_prefix: None,
                 fork_txid: None,
+                last_ltx: None,
             },
             BTreeSet::new(),
         ));
@@ -6218,6 +6229,7 @@ fn build_chunked_manifest_and_upload(
             wrapped_dek: None,
             fork_parent_prefix: None,
             fork_txid: None,
+            last_ltx: object_tags.get(format!("{prefix_slash}ltx/{txid:016x}.ltx").as_str()).copied(),
         },
         structural_set,
     ))
@@ -7492,6 +7504,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
             wrapped_dek: None,
             fork_parent_prefix: None,
             fork_txid: None,
+            last_ltx: None,
         };
         let manifest_json = serde_json::to_vec(&manifest).unwrap();
         let ltx_bytes = encode_chunk_commit_ltx(
@@ -7781,6 +7794,59 @@ fn write_file_at(
     f.write_all(data)
 }
 
+/// Gets the journals of the file that is about to be replaced out of the way. SQLite would take a `-wal`
+/// or `-journal` that is still there for one of the new file, and write its pages into it.
+///
+/// The old file gets what they hold, as it would if somebody opened it. If it is gone or unreadable, they
+/// are renamed and kept: they may hold commits that are nowhere else.
+fn settle_replaced_file(path: &Path) -> Result<(), VfsError> {
+    let beside = |suffix: &str| {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    let left_over = || ["-wal", "-journal"].iter().any(|s| beside(s).try_exists().unwrap_or(true));
+    if !left_over() {
+        return Ok(());
+    }
+    let keep_aside = || {
+        let now = Utc::now().format("%Y%m%dT%H%M%S%3fZ");
+        for suffix in ["-wal", "-journal", "-shm"] {
+            let from = beside(suffix);
+            if from.try_exists().unwrap_or(true) {
+                std::fs::rename(&from, beside(&format!("{suffix}.orphaned-{now}")))
+                    .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+            }
+        }
+        warn!(path = %path.display(), "kept the journal files of a database that is gone, as *.orphaned-{now}");
+        Ok(())
+    };
+    if !path.try_exists().unwrap_or(true) {
+        return keep_aside();
+    }
+    let settled = open_existing_local_sqlite(path).and_then(|conn| {
+        conn.busy_timeout(Duration::from_secs(5))?;
+        // Reading rolls a journal back. Leaving WAL mode needs the file to ourselves.
+        conn.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))?;
+        conn.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get::<_, String>(0))
+    });
+    match settled {
+        Ok(_) if !left_over() => Ok(()),
+        Err(e)
+            if matches!(
+                e.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::NotADatabase | rusqlite::ErrorCode::DatabaseCorrupt)
+            ) =>
+        {
+            keep_aside()
+        }
+        _ => Err(VfsError::S3(S3Error::Config(format!(
+            "'{}' is in use, so it was not replaced. Stop what has it open, or pull to another path",
+            path.display()
+        )))),
+    }
+}
+
 pub fn pull_sqlite_file_with_store_opts(
     store: Arc<dyn BlockingObjectStore>,
     prefix: &str,
@@ -8031,6 +8097,7 @@ pub fn pull_sqlite_file_with_store_opts(
         (g.prefix_slash(), g.last_manifest_etag.as_ref().map(|(_, txid)| *txid))
     };
     crate::ops::ensure_not_deleted(s3.as_ref(), &prefix_slash, snapshot)?;
+    settle_replaced_file(out_path)?;
     std::fs::rename(&tmp_path, out_path)
         .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
     tmp_guard.1 = false;
@@ -8759,6 +8826,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
             ltx_bytes[last] ^= 0x01;
         }
 
+        let tag = LtxHeader::decode(&ltx_bytes)?.tag();
         let verified_res: Result<(), VfsError> = match put_commit_ltx_resolving_ambiguity(
             s3.as_ref(),
             &prefix,
@@ -8770,6 +8838,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                 &mkey,
                 &ltx_key,
                 next_txid,
+                tag,
             ),
             Err(S3Error::PreconditionFailed(_)) => Err(VfsError::Fenced),
             Err(e) => Err(VfsError::S3(e)),
@@ -9175,6 +9244,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                 wrapped_dek: Some(wd.clone()),
                 fork_parent_prefix: g.manifest_fork_parent_prefix.clone(),
                 fork_txid: g.manifest_fork_txid,
+                last_ltx: None,
             };
             Some(serde_json::to_vec(&seed).unwrap())
         } else {
@@ -9224,6 +9294,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                             &mkey,
                             &key,
                             next_txid,
+                            hdr.tag(),
                             prev_manifest_etag.as_ref().map(|(e, t)| (e.as_str(), *t)),
                         )
                     }
@@ -9552,6 +9623,7 @@ fn flush_staged_unlocked_impl(
                         &mkey_p,
                         &key_p,
                         txid_p,
+                        hdr_p.tag(),
                     ) {
                         if matches!(e, VfsError::Fenced) {
                             let mut g = wait_for_commit_publish_slot(inner);
@@ -9716,7 +9788,7 @@ fn flush_staged_unlocked_impl(
             if lease_still_fresh {
                 Ok(())
             } else {
-                DbInner::check_not_behind_compacted_snapshot(s3.as_ref(), &mkey, &key, next_txid)
+                DbInner::check_not_behind_compacted_snapshot(s3.as_ref(), &mkey, &key, next_txid, hdr.tag())
             }
         }
         Err(S3Error::PreconditionFailed(_)) => Err(VfsError::Fenced),
@@ -12743,6 +12815,7 @@ impl S3SqliteDb {
                 wrapped_dek: None,
                 fork_parent_prefix: g.manifest_fork_parent_prefix.clone(),
                 fork_txid: g.manifest_fork_txid,
+                last_ltx: None,
             });
         }
         let total_chunks = cp.div_ceil(chunk_pages);
@@ -12824,6 +12897,7 @@ impl S3SqliteDb {
             wrapped_dek: None,
             fork_parent_prefix: g.manifest_fork_parent_prefix.clone(),
             fork_txid: g.manifest_fork_txid,
+            last_ltx: None,
         })
     }
 
@@ -17652,6 +17726,7 @@ mod tests {
             wrapped_dek: None,
             fork_parent_prefix: None,
             fork_txid: None,
+            last_ltx: None,
         };
         let gc_res = gc_and_rollup_ltx_history_with_config(
             &store4,
@@ -18917,6 +18992,7 @@ mod tests {
             wrapped_dek: None,
             fork_parent_prefix: None,
             fork_txid: None,
+            last_ltx: None,
         };
         assert!(validate_snapshot_manifest(&base, "app/", false).is_ok());
 
@@ -19240,6 +19316,7 @@ mod tests {
             wrapped_dek: None,
             fork_parent_prefix: None,
             fork_txid: None,
+            last_ltx: None,
         };
         validate_snapshot_manifest(&manifest, "big/", false).unwrap();
     }
@@ -19979,6 +20056,7 @@ mod tests {
             wrapped_dek: None,
             fork_parent_prefix: None,
             fork_txid: None,
+            last_ltx: None,
         };
         store
             .put_object("ten-gb/manifest.json", serde_json::to_vec(&manifest).unwrap())
