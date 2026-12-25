@@ -351,6 +351,88 @@ pub(crate) fn discover_remote_head_with_store(
     Ok(head)
 }
 
+/// What a prefix's history consists of, before any frame header is read.
+struct HistoryObjects {
+    /// The chunked snapshot in `manifest.json`. Its time is that of the last manifest update.
+    snapshot: Option<LtxFrameInfo>,
+    /// `(txid, key)` of a snapshot kept as one object, which old versions wrote.
+    legacy_snapshot: Option<(u64, String)>,
+    /// The frame of each txid, in commit order.
+    frames: Vec<(u64, String)>,
+}
+
+fn list_history_objects(
+    store: &Arc<dyn BlockingObjectStore>,
+    prefix: &str,
+) -> Result<HistoryObjects, VfsError> {
+    let ps = canonical_prefix_slash(prefix, true)?;
+    let (mut snapshot, mut legacy_snapshot) = (None, None);
+    if let Ok(obj) = store.get_object(&format!("{ps}manifest.json"))
+        && let Ok(m) = serde_json::from_slice::<SnapshotManifest>(&obj.body)
+        && validate_snapshot_manifest(&m, &ps, false).is_ok()
+    {
+        if !m.chunks.is_empty() {
+            snapshot = Some(LtxFrameInfo {
+                txid: m.snapshot_txid,
+                key: format!("{ps}manifest.json"),
+                timestamp_ms: m.updated_at_ms,
+                timestamp_iso: format_ts_iso(m.updated_at_ms),
+                page_count: m.commit_pages,
+                commit_pages: m.commit_pages,
+                is_snapshot: true,
+                encrypted: m.chunks.iter().any(|c| c.encrypted),
+            });
+        } else if !m.snapshot_key.is_empty() {
+            legacy_snapshot = Some((m.snapshot_txid, m.snapshot_key));
+        }
+    }
+    let mut ltx_objs = store.list_prefix(&format!("{ps}ltx/"))?;
+    ltx_objs.sort_by(|a, b| a.key.cmp(&b.key));
+    // While a rollup replaces its frames, its last txid has two objects. The plain frame sorts last.
+    let frames: BTreeMap<u64, String> = ltx_objs
+        .into_iter()
+        .filter_map(|o| parse_txid_from_key_pub(&o.key).map(|txid| (txid, o.key)))
+        .collect();
+    Ok(HistoryObjects { snapshot, legacy_snapshot, frames: frames.into_iter().collect() })
+}
+
+fn frame_info(txid: u64, key: &str, hdr: &LtxHeader, is_snapshot: bool) -> LtxFrameInfo {
+    LtxFrameInfo {
+        txid,
+        key: key.to_string(),
+        timestamp_ms: hdr.timestamp_ms,
+        timestamp_iso: format_ts_iso(hdr.timestamp_ms),
+        page_count: if hdr.is_chunk_commit() { hdr.commit_pages } else { hdr.page_count },
+        commit_pages: hdr.commit_pages,
+        is_snapshot: is_snapshot || hdr.is_snapshot(),
+        encrypted: hdr.is_encrypted(),
+    }
+}
+
+/// The 64-byte headers of `keys`, in order, up to 32 at a time.
+fn read_frame_headers(
+    store: &Arc<dyn BlockingObjectStore>,
+    keys: &[&str],
+) -> Result<Vec<LtxHeader>, VfsError> {
+    let read = |keys: &[&str]| -> Result<Vec<LtxHeader>, VfsError> {
+        keys.iter()
+            .map(|key| Ok(LtxHeader::decode(&store.get_range(key, 0, LTX_HEADER_SIZE as u64 - 1)?)?))
+            .collect()
+    };
+    if keys.len() < 2 || !store.supports_parallel_io() {
+        return read(keys);
+    }
+    std::thread::scope(|s| {
+        let parts: Vec<_> =
+            keys.chunks(keys.len().div_ceil(32)).map(|part| s.spawn(move || read(part))).collect();
+        let mut out = Vec::with_capacity(keys.len());
+        for part in parts {
+            out.extend(part.join().expect("frame header reader panicked")?);
+        }
+        Ok(out)
+    })
+}
+
 /// List all restorable historical points (compacted snapshot + incremental LTX frames) sorted by txid.
 pub fn list_ltx_history(s3_cfg: S3Config, prefix: &str) -> Result<Vec<LtxFrameInfo>, VfsError> {
     let client = Arc::new(BlockingS3Client::new(s3_cfg)?);
@@ -361,62 +443,20 @@ pub fn list_ltx_history_with_store(
     store: Arc<dyn BlockingObjectStore>,
     prefix: &str,
 ) -> Result<Vec<LtxFrameInfo>, VfsError> {
-    let ps = canonical_prefix_slash(prefix, true)?;
-    let mut by_txid: BTreeMap<u64, LtxFrameInfo> = BTreeMap::new();
-    let mut keys: Vec<(u64, bool, String)> = Vec::new();
-
-    if let Ok(obj) = store.get_object(&format!("{ps}manifest.json"))
-        && let Ok(m) = serde_json::from_slice::<SnapshotManifest>(&obj.body)
-        && validate_snapshot_manifest(&m, &ps, false).is_ok()
-    {
-        if !m.chunks.is_empty() {
-                by_txid.insert(
-                    m.snapshot_txid,
-                    LtxFrameInfo {
-                        txid: m.snapshot_txid,
-                        key: format!("{ps}manifest.json"),
-                        timestamp_ms: m.updated_at_ms,
-                        timestamp_iso: format_ts_iso(m.updated_at_ms),
-                        page_count: m.commit_pages,
-                        commit_pages: m.commit_pages,
-                        is_snapshot: true,
-                        encrypted: m.chunks.iter().any(|c| c.encrypted),
-                    },
-                );
-            } else if !m.snapshot_key.is_empty() {
-                keys.push((m.snapshot_txid, true, m.snapshot_key));
-            }
-        }
-    let mut ltx_objs = store.list_prefix(&format!("{ps}ltx/"))?;
-    ltx_objs.sort_by(|a, b| a.key.cmp(&b.key));
-    for obj in ltx_objs {
-        if let Some(txid) = parse_txid_from_key_pub(&obj.key) {
-            keys.push((txid, false, obj.key));
-        }
-    }
-    if keys.is_empty() {
-        return Ok(by_txid.into_values().collect());
-    }
-
+    let HistoryObjects { snapshot, legacy_snapshot, frames } = list_history_objects(&store, prefix)?;
+    let mut by_txid: BTreeMap<u64, LtxFrameInfo> =
+        snapshot.into_iter().map(|s| (s.txid, s)).collect();
+    let keys: Vec<(u64, bool, String)> = legacy_snapshot
+        .into_iter()
+        .map(|(txid, key)| (txid, true, key))
+        .chain(frames.into_iter().map(|(txid, key)| (txid, false, key)))
+        .collect();
     let raw_keys: Vec<String> = keys.iter().map(|(_, _, k)| k.clone()).collect();
     let fetched = fetch_ltx_headers_batch_pub(&store, &raw_keys)?;
 
     // Deduplicate by txid (prefer incremental LTX metadata if both snapshot & watermark LTX share a txid)
     for ((txid, is_snap, key), (hdr, _)) in keys.into_iter().zip(fetched) {
-        let info = LtxFrameInfo {
-            txid,
-            key,
-            timestamp_ms: hdr.timestamp_ms,
-            timestamp_iso: format_ts_iso(hdr.timestamp_ms),
-            page_count: if hdr.is_chunk_commit() {
-                hdr.commit_pages
-            } else {
-                hdr.page_count
-            },
-            commit_pages: hdr.commit_pages,
-            is_snapshot: is_snap || hdr.is_snapshot(),
-            encrypted: hdr.is_encrypted(),
-        };
+        let info = frame_info(txid, &key, &hdr, is_snap);
         by_txid
             .entry(txid)
             .and_modify(|e| {
@@ -429,8 +469,28 @@ pub fn list_ltx_history_with_store(
     Ok(by_txid.into_values().collect())
 }
 
-/// Resolve the latest restorable `LtxFrameInfo` whose commit `timestamp_ms <= target_ms`.
+/// When the history point `txid` was committed, for the price of one header.
+fn history_point_time(
+    store: &Arc<dyn BlockingObjectStore>,
+    prefix: &str,
+    txid: u64,
+) -> Result<Option<String>, VfsError> {
+    let h = list_history_objects(store, prefix)?;
+    let frame = h.frames.into_iter().chain(h.legacy_snapshot).find(|(t, _)| *t == txid);
+    Ok(match frame {
+        Some((_, key)) => Some(format_ts_iso(read_frame_headers(store, &[&key])?[0].timestamp_ms)),
+        None => h.snapshot.filter(|s| s.txid == txid).map(|s| s.timestamp_iso),
+    })
+}
+
+/// The state of the database at `target_ms`: the last point before the first commit stamped later.
 /// E.g., if a bad migration ran at 16:00:00Z, passing `15:59:59Z` returns the exact pre-migration txid!
+///
+/// Commits are stamped by their writers' clocks, so stamps can run backwards when another node takes
+/// over. "Before the first later one" then means that no commit stamped after `target_ms` is ever
+/// included, at the price of leaving out what followed a commit whose clock was fast.
+///
+/// `None` if there is no point that old, or if it has expired.
 pub fn resolve_txid_at_timestamp(
     s3_cfg: S3Config,
     prefix: &str,
@@ -445,16 +505,104 @@ pub fn resolve_txid_at_timestamp_with_store(
     prefix: &str,
     target_ms: i64,
 ) -> Result<Option<LtxFrameInfo>, VfsError> {
-    let history = list_ltx_history_with_store(store, prefix)?;
-    let mut best: Option<LtxFrameInfo> = None;
-    for frame in history {
-        if frame.timestamp_ms <= target_ms {
-            best = Some(frame);
-        } else {
-            break;
+    let HistoryObjects { snapshot, legacy_snapshot, mut frames } =
+        list_history_objects(&store, prefix)?;
+    // A snapshot is a point of its own only once the frame of its txid is gone. Its time can be much
+    // later than that of the frames after it, so keep it out of the search.
+    let mut snapshot = match legacy_snapshot {
+        Some((txid, key)) => {
+            let hdr = read_frame_headers(&store, &[&key])?[0];
+            Some(frame_info(txid, &key, &hdr, true))
         }
+        None => snapshot,
     }
-    Ok(best)
+    .filter(|s| frames.binary_search_by_key(&s.txid, |(t, _)| *t).is_err());
+    let before_snapshot =
+        snapshot.as_ref().map(|s| frames.partition_point(|(t, _)| *t < s.txid));
+    if let Some(n) = before_snapshot
+        && snapshot.as_ref().is_some_and(|s| s.timestamp_ms > target_ms)
+    {
+        frames.truncate(n);
+        snapshot = None;
+    }
+
+    let mut times = FrameTimes { store: &store, frames: &frames, read: BTreeMap::new() };
+    let first_later = times.first_later_than(target_ms)?;
+    if let Some(s) = snapshot
+        && before_snapshot == Some(first_later)
+    {
+        return Ok(Some(s));
+    }
+    Ok(first_later.checked_sub(1).map(|i| {
+        let (txid, key) = &frames[i];
+        frame_info(*txid, key, &times.read[&i], false)
+    }))
+}
+
+/// How far apart the clocks of two writers can be. S3 refuses requests signed more than 15 minutes
+/// away from its own clock, so two clocks that both got a commit through differ by at most this.
+const MAX_CLOCK_GAP_MS: i64 = 30 * 60_000;
+
+/// The headers read so far, by position in `frames`.
+struct FrameTimes<'a> {
+    store: &'a Arc<dyn BlockingObjectStore>,
+    frames: &'a [(u64, String)],
+    read: BTreeMap<usize, LtxHeader>,
+}
+
+impl FrameTimes<'_> {
+    fn load(&mut self, at: impl IntoIterator<Item = usize>) -> Result<(), VfsError> {
+        let at: Vec<usize> = at.into_iter().filter(|i| !self.read.contains_key(i)).collect();
+        let keys: Vec<&str> = at.iter().map(|&i| self.frames[i].1.as_str()).collect();
+        self.read.extend(at.into_iter().zip(read_frame_headers(self.store, &keys)?));
+        Ok(())
+    }
+
+    /// Position of the first frame stamped later than `target_ms`, or `frames.len()`.
+    fn first_later_than(&mut self, target_ms: i64) -> Result<usize, VfsError> {
+        // 1. Search as if clocks only went forward. Frame `hi` is later, frame `lo - 1` is not.
+        let (mut lo, mut hi) = (0, self.frames.len());
+        while lo < hi {
+            let probes: BTreeSet<usize> = (1..=12).map(|i| lo + (hi - lo) * i / 13).collect();
+            self.load(probes.iter().copied())?;
+            for i in probes {
+                if self.read[&i].timestamp_ms > target_ms {
+                    hi = i;
+                    break;
+                }
+                lo = i + 1;
+            }
+        }
+        // 2. An earlier frame can still be later, if its writer's clock was ahead. Look back until a
+        //    frame so old that no writer before it can have been past the target.
+        let (mut from, mut width) = (hi, 32);
+        'back: while from > 0 {
+            let to = from;
+            from = to.saturating_sub(width);
+            width *= 2;
+            self.load(from..to)?;
+            for i in (from..to).rev() {
+                let time = self.read[&i].timestamp_ms;
+                if time > target_ms {
+                    hi = i;
+                } else if time <= target_ms.saturating_sub(MAX_CLOCK_GAP_MS) {
+                    break 'back;
+                }
+            }
+        }
+        // 3. If what we read shows clocks further apart than that, step 2 proves nothing: read all.
+        let mut latest = i64::MIN;
+        let apart = self.read.values().any(|h| {
+            latest = latest.max(h.timestamp_ms);
+            latest.saturating_sub(h.timestamp_ms) > MAX_CLOCK_GAP_MS
+        });
+        if apart {
+            self.load(0..self.frames.len())?;
+            let first = self.read.iter().find(|(_, h)| h.timestamp_ms > target_ms);
+            hi = first.map_or(self.frames.len(), |(i, _)| *i);
+        }
+        Ok(hi)
+    }
 }
 
 /// One-command "Seed from Prod" / branch clone: materializes `from_prefix` (at head, `pin_txid`,
@@ -723,10 +871,7 @@ pub fn clone_sqlite_prefix_with_store_keys(
         dst_encryption_key,
     )?;
 
-    let source_ts = list_ltx_history_with_store(store, from_prefix)
-        .ok()
-        .and_then(|h| h.into_iter().find(|f| f.txid == pull.txid))
-        .map(|f| f.timestamp_iso);
+    let source_ts = history_point_time(&store, from_prefix, pull.txid).ok().flatten();
 
     Ok(CloneReport {
         source_prefix: from_prefix.to_string(),
@@ -840,10 +985,7 @@ pub fn restore_in_place_with_store(
     // immediately and catches up to the newly restored `next_txid`!
     fence_write_lock_epoch(&store, &ps);
 
-    let source_ts = list_ltx_history_with_store(store, prefix)
-        .ok()
-        .and_then(|h| h.into_iter().find(|f| f.txid == pin_txid))
-        .map(|f| f.timestamp_iso);
+    let source_ts = history_point_time(&store, prefix, pin_txid).ok().flatten();
 
     Ok(CloneReport {
         source_prefix: prefix.to_string(),
