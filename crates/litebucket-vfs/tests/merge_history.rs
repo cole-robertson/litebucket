@@ -3,8 +3,8 @@
 //! here twice, once as a user would and once reading every table in full, and must end the same.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3MetricsSnapshot};
@@ -21,6 +21,7 @@ type Objects = BTreeMap<String, (Bytes, String)>;
 struct Bucket {
     objects: RwLock<Objects>,
     etags: AtomicU64,
+    scope: OnceLock<String>,
 }
 
 impl Bucket {
@@ -87,6 +88,10 @@ impl BlockingObjectStore for Bucket {
         }
     }
     fn reset_metrics(&self) {}
+    /// A real bucket has a scope, and with it the library caches listings for a few seconds.
+    fn bucket_scope(&self) -> Option<String> {
+        Some(self.scope.get_or_init(|| uuid::Uuid::new_v4().to_string()).clone())
+    }
 }
 
 const MAIN: &str = "t/main";
@@ -255,10 +260,29 @@ fn a_branch_at_a_txid_of_a_pushed_database() {
     for i in 1..=4 {
         w.sql(MAIN, &format!("UPDATE untouched SET v='before the fork' WHERE id={i}"));
     }
+    // The target has already moved on when the branch is made.
+    w.sql(MAIN, "UPDATE main_rows SET v='after the fork' WHERE id=1490");
     assert_eq!(w.branch(MAIN, BRANCH, Some(5)), 5);
     assert_eq!(w.head(BRANCH), 1);
-    w.edit(BRANCH, MAIN, 6);
-    w.check("--at a pushed database", BRANCH, MAIN, None, 6);
+    for (commits, all) in [(1, 1), (6, 6)] {
+        w.edit(BRANCH, MAIN, commits);
+        w.check(&format!("--at a pushed database, {all} rows"), BRANCH, MAIN, None, all);
+        let (_, _, rows) = w.merge(BRANCH, MAIN, None, false);
+        assert!(rows.contains("main_rows 1490 after the fork"));
+    }
+}
+
+#[test]
+fn a_plain_branch_of_a_database_that_was_never_compacted() {
+    // There is no snapshot to share, so `branch` makes a full copy without being asked to.
+    let w = World::new(4096);
+    w.sql(MAIN, &seed(0));
+    w.sql(MAIN, "UPDATE main_rows SET v='before the fork' WHERE id=1");
+    w.sql(MAIN, "UPDATE main_rows SET v='before the fork' WHERE id=2");
+    let fork = w.branch(MAIN, BRANCH, None);
+    assert_eq!((fork, w.head(BRANCH)), (3, 1));
+    w.edit(BRANCH, MAIN, 1);
+    w.check("plain branch, one commit", BRANCH, MAIN, Some(fork), 1);
 }
 
 #[test]
