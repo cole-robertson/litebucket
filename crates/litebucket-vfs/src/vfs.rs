@@ -8567,6 +8567,14 @@ fn warn_if_others_use_the_lease(s3: &dyn BlockingObjectStore, lock_key: &str) {
 static REGISTRY: PerProcess<RwLock<HashMap<String, S3DbState>>> = PerProcess::new();
 static SHARED_BATCHED: PerProcess<RwLock<HashMap<String, Weak<Mutex<DbInner>>>>> = PerProcess::new();
 static OPEN_DBS: PerProcess<Mutex<Vec<Weak<Mutex<DbInner>>>>> = PerProcess::new();
+/// Databases that were closed with commits that said OK and could not be uploaded. Nothing else holds
+/// them, and the background uploader goes on trying.
+static UNSAVED: PerProcess<Mutex<Vec<Arc<Mutex<DbInner>>>>> = PerProcess::new();
+/// With this many of them, batched commits are refused. Each holds less than `flush_max_pages`, 256 KB by
+/// default, and as much again while an upload is under way.
+const MAX_UNSAVED: usize = 100;
+/// [`place`] of those whose commits were lost in the end. The next flush there reports it.
+static LOST_WHILE_CLOSED: PerProcess<Mutex<HashSet<String>>> = PerProcess::new();
 static VFS_INIT: Once = Once::new();
 
 static OPEN_IN_FLIGHT: PerProcess<Mutex<HashMap<String, Arc<OpenFlight>>>> = PerProcess::new();
@@ -8623,6 +8631,89 @@ fn shared_batched() -> &'static RwLock<HashMap<String, Weak<Mutex<DbInner>>>> {
 
 fn open_dbs() -> &'static Mutex<Vec<Weak<Mutex<DbInner>>>> {
     OPEN_DBS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn unsaved() -> &'static Mutex<Vec<Arc<Mutex<DbInner>>>> {
+    UNSAVED.get_or_init(Mutex::default)
+}
+
+fn lost_while_closed() -> &'static Mutex<HashSet<String>> {
+    LOST_WHILE_CLOSED.get_or_init(Mutex::default)
+}
+
+/// Endpoint, bucket and prefix. One process can have the same prefix open in two buckets.
+fn place(db: &DbInner) -> String {
+    format!("{}|{}", db.s3.bucket_scope().unwrap_or_default(), db.prefix)
+}
+
+/// `false` if it is in the list already.
+fn hold_unsaved(inner: &Arc<Mutex<DbInner>>) -> bool {
+    let mut list = unsaved().lock();
+    let new = !list.iter().any(|db| Arc::ptr_eq(db, inner));
+    if new {
+        list.push(Arc::clone(inner));
+    }
+    new
+}
+
+/// A connection was closed, and its last upload failed.
+fn keep_until_saved(inner: &Arc<Mutex<DbInner>>) {
+    // Without a background uploader, nobody would try again, and it would stay on the list for good.
+    if inner.lock().flush_interval_ms == 0 || !hold_unsaved(inner) {
+        return;
+    }
+    let_go_if_saved(inner); // The background uploader may just have done it.
+    let waiting = {
+        let g = inner.lock();
+        (!g.unsettled_commits.is_empty()).then(|| g.prefix.clone())
+    };
+    if let Some(prefix) = waiting {
+        let _ = writeln!(
+            std::io::stderr(),
+            "[litebucket] {prefix}: closed while commits that said OK could not be uploaded. This process \
+             keeps them and goes on trying"
+        );
+    }
+}
+
+/// After every upload, and whenever a connection is closed.
+fn let_go_if_saved(inner: &Arc<Mutex<DbInner>>) {
+    let db = {
+        let mut list = unsaved().lock();
+        let Some(at) = list.iter().position(|db| Arc::ptr_eq(db, inner)) else { return };
+        list.swap_remove(at)
+    };
+    // Only now that it is off the list: somebody may open it, commit and close it again at any time, and
+    // relies on the list if it is on it.
+    let (waiting, lost, prefix, place) = {
+        let mut g = inner.lock();
+        let waiting = !g.unsettled_commits.is_empty();
+        let lost = !waiting && std::mem::take(&mut g.loss_unreported);
+        (waiting, lost, g.prefix.clone(), place(&g))
+    };
+    if waiting {
+        // Nobody has it open, and the upload doesn't need its page cache. A shared cache has one limit for
+        // all databases, and with it the app can go on during the outage when it opens this one again.
+        if Arc::strong_count(inner) == 2
+            && let DbPageCache::Local(pages) = &mut inner.lock().cache
+        {
+            pages.clear();
+        }
+        hold_unsaved(inner);
+        return;
+    }
+    if lost {
+        let _ = writeln!(
+            std::io::stderr(),
+            "[litebucket] {prefix}: commits that said OK are lost. It was closed before they were uploaded, \
+             and another process took over"
+        );
+        lost_while_closed().lock().insert(place);
+    }
+    drop(db);
+    if Arc::strong_count(inner) == 1 {
+        release_write_lease_unlocked(inner);
+    }
 }
 
 struct AtomicClearGuard(Arc<AtomicBool>);
@@ -8824,7 +8915,10 @@ fn flush_db_and_confirm(inner: &Arc<Mutex<DbInner>>) -> Result<bool, VfsError> {
         .unwrap_or(None);
     let mut result = flush_and_confirm(inner, own.as_ref());
     let mut g = inner.lock();
-    if own.is_none() && g.loss_unreported && result.is_ok() {
+    if own.is_none()
+        && result.is_ok()
+        && (lost_while_closed().lock().remove(&place(&g)) || g.loss_unreported)
+    {
         result = Err(VfsError::Fenced);
     }
     if matches!(result, Err(VfsError::Fenced)) {
@@ -9255,8 +9349,9 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         } else {
             false
         };
-        if g.max_unflushed_pages > 0
-            && g.staged_pages.len() + g.flushing_pages.len() >= g.max_unflushed_pages
+        if (g.max_unflushed_pages > 0
+            && g.staged_pages.len() + g.flushing_pages.len() >= g.max_unflushed_pages)
+            || unsaved().lock().len() >= MAX_UNSAVED
         {
             g.dirty_pages.clear();
             g.pending_truncate_pages = None;
@@ -11458,6 +11553,7 @@ fn ensure_global_flush_workers_started() {
                                 }
                             }
                         }
+                        let_go_if_saved(&arc);
                         bg_flushes().fetch_sub(1, Ordering::SeqCst);
                     }
                 });
@@ -13776,6 +13872,9 @@ unsafe extern "C" fn main_close(file: *mut ffi::sqlite3_file) -> c_int {
             if let Err(e) = flush_res {
                 let prefix = state.inner.lock().prefix.clone();
                 warn!(%prefix, error = %e, "s3ltx flush on close failed");
+                keep_until_saved(&state.inner);
+            } else {
+                let_go_if_saved(&state.inner);
             }
             // If this was the last open handle referencing this DB state, release `write_lock.json`
             // immediately so another container doesn't wait for lease TTL!
