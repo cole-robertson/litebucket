@@ -45,6 +45,14 @@ class MockS3Process:
             self.proc.kill()
 
 
+def first_sync(rep: litebucket.ReplicatorHandle) -> None:
+    """A cold start can take a while."""
+    end = time.time() + 20
+    while (rep.status() or {})["total_syncs"] < 1:
+        assert time.time() < end, rep.status()
+        time.sleep(0.02)
+
+
 class TestLiteBucketPython(unittest.TestCase):
     mock_s3: MockS3Process
 
@@ -253,7 +261,7 @@ print(",".join(row[0] for row in conn.execute("SELECT v FROM t ORDER BY v")))
             with litebucket.start_replicator(
                 {"dbs": [{"path": str(db_path), "prefix": prefix}], "interval_ms": 50}
             ) as rep:
-                time.sleep(0.25)
+                first_sync(rep)
                 st = rep.status()
                 self.assertIsNotNone(st)
                 assert st is not None
@@ -269,8 +277,8 @@ print(",".join(row[0] for row in conn.execute("SELECT v FROM t ORDER BY v")))
             local.commit()
             with litebucket.start_replicator(
                 {"dbs": [{"path": str(db_path), "prefix": prefix}], "interval_ms": 50}
-            ):
-                time.sleep(0.2)
+            ) as rep:
+                first_sync(rep)
             local.close()
 
             # Seamless Gear 1 -> Gear 2 Cloud VFS read verifies all 22 rows!
@@ -294,7 +302,7 @@ print(",".join(row[0] for row in conn.execute("SELECT v FROM t ORDER BY v")))
 
         def replicate(db: Path) -> litebucket.ReplicatorHandle:
             rep = litebucket.start_replicator({"dbs": [{"path": str(db), "prefix": f"py-locks/{uuid.uuid4()}"}], "interval_ms": 50})
-            time.sleep(0.4)
+            first_sync(rep)
             return rep
 
         with tempfile.TemporaryDirectory(prefix="lb-py-locks-") as tmp:
