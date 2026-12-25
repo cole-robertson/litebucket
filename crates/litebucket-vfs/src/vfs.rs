@@ -2537,36 +2537,16 @@ impl DbInner {
     fn catch_up_frames(&mut self, check_manifest: bool) -> Result<u64, VfsError> {
         let old_txid = self.current_txid;
         let ltx_prefix = self.ltx_prefix();
-        let start_after = if self.current_txid > 0 {
-            Some(self.ltx_key(self.current_txid))
-        } else {
-            None
-        };
-        let mut objects = self
+        let start_after = self.current_txid.checked_sub(1).map(|before| self.ltx_key(before));
+        let objects = self
             .s3
             .list_prefix_after(&ltx_prefix, start_after.as_deref())?;
-        objects.sort_by(|a, b| a.key.cmp(&b.key));
 
         let mut items: Vec<(String, Option<u64>)> = Vec::new();
-        let mut expected_next = self.current_txid + 1;
-        let mut has_gap = false;
+        let newer = frames_after(objects, self.current_txid, self.pin_txid);
+        let mut has_gap = newer.is_none();
         let mut inline_budget_used: u64 = 0;
-        for obj in objects {
-            let Some(txid) = parse_txid_from_key(&obj.key) else {
-                continue;
-            };
-            if txid <= self.current_txid {
-                continue;
-            }
-            if let Some(pin) = self.pin_txid
-                && txid > pin {
-                    break;
-                }
-            if txid != expected_next {
-                has_gap = true;
-                break;
-            }
-            expected_next = txid + 1;
+        for obj in newer.unwrap_or_default() {
             let inline_sz = if obj.size > 0
                 && obj.size <= INLINE_LTX_MAX_BYTES
                 && inline_budget_used.saturating_add(obj.size) <= INLINE_LTX_TOTAL_BUDGET
@@ -9365,6 +9345,39 @@ fn spawn_background_catch_up(inner: Arc<Mutex<DbInner>>) {
     enqueue_global_bg_task(GlobalBgTask::Refresh(inner, flag));
 }
 
+/// The frames after `base` in a listing that starts with `base`'s own. `None`: load the manifest instead.
+///
+/// Once cleanup has removed a frame, its txid is free, and a commit that failed can leave a stray there.
+/// Cleanup removes the oldest first, so while `base`'s own frame is there, everything after it is real.
+/// The exception is a merged frame (L1, L2): the ones before it that it was made of are gone too.
+fn frames_after(
+    mut objects: Vec<litebucket_cas::ListedObject>,
+    base: u64,
+    pin: Option<u64>,
+) -> Option<Vec<litebucket_cas::ListedObject>> {
+    objects.sort_by(|a, b| a.key.cmp(&b.key));
+    let mut base_is_there = false;
+    let mut newer = Vec::new();
+    for obj in objects {
+        let Some(txid) = parse_txid_from_key(&obj.key) else {
+            continue;
+        };
+        if txid <= base {
+            base_is_there |= txid == base;
+            continue;
+        }
+        if pin.is_some_and(|pin| txid > pin) {
+            break;
+        }
+        let next = base + 1 + newer.len() as u64;
+        if !base_is_there || txid != next || ltx_level_from_key(&obj.key) != LtxLevel::L0 {
+            return None;
+        }
+        newer.push(obj);
+    }
+    Some(newer)
+}
+
 /// Fail when commits between `current_txid` and the frame at `key` are missing. The manifest and the
 /// listing are read at different moments, and another node's cleanup can land in between.
 fn check_follows(key: &str, hdr: &LtxHeader, current_txid: u64) -> Result<(), VfsError> {
@@ -9659,11 +9672,7 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                 if g.has_staged() || !g.flushing_pages.is_empty() {
                     return;
                 }
-                let sa = if g.current_txid > 0 {
-                    Some(g.ltx_key(g.current_txid))
-                } else {
-                    None
-                };
+                let sa = g.current_txid.checked_sub(1).map(|before| g.ltx_key(before));
                 let force_reload = matches!(g.pending_refresh, Some(PendingRemoteRefresh::NeedsReload));
                 (
                     Arc::clone(&g.s3),
@@ -9682,29 +9691,12 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
             let mut has_gap = force_full_reload;
             let mut keys = Vec::new();
             if !has_gap {
-                let Ok(mut objects) = s3.list_prefix_after(&ltx_prefix, start_after.as_deref()) else {
+                let Ok(objects) = s3.list_prefix_after(&ltx_prefix, start_after.as_deref()) else {
                     return;
                 };
-                objects.sort_by(|a, b| a.key.cmp(&b.key));
-                let mut expected_next = base_txid + 1;
-                for obj in objects {
-                    let Some(txid) = parse_txid_from_key(&obj.key) else {
-                        continue;
-                    };
-                    if txid <= base_txid {
-                        continue;
-                    }
-                    if let Some(pin) = pin_txid
-                        && txid > pin
-                    {
-                        break;
-                    }
-                    if txid != expected_next {
-                        has_gap = true;
-                        break;
-                    }
-                    expected_next = txid + 1;
-                    keys.push(obj.key);
+                match frames_after(objects, base_txid, pin_txid) {
+                    Some(newer) => keys.extend(newer.into_iter().map(|obj| obj.key)),
+                    None => has_gap = true,
                 }
             }
             if has_gap {
