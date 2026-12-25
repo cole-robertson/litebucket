@@ -2,6 +2,7 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 
 const objects = new Map();
+const PUT_MS = Number(process.env.MOCK_S3_PUT_MS || 0);
 
 function makeEtag(buf) {
   return `"${crypto.createHash('md5').update(buf).digest('hex')}"`;
@@ -70,6 +71,7 @@ const server = http.createServer(async (req, res) => {
       }
       body = Buffer.from(src.body);
     }
+    if (PUT_MS) await new Promise((done) => setTimeout(done, PUT_MS));
 
     const existing = objects.get(fullKey);
     const ifNoneMatch = req.headers['if-none-match'];
