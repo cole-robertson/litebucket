@@ -5690,4 +5690,46 @@ mod tests {
         drop(writer);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// The database is moved away while a checkpoint is due. SQLite would create an empty one in its
+    /// place and delete the WAL, and the checkpoint would report success.
+    #[test]
+    fn checkpoint_never_creates_a_database_that_was_moved_away() {
+        for in_window in [false, true] {
+            let dir = std::env::temp_dir().join(format!("lb-ckpt-gone-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let db_path = dir.join("app.sqlite3");
+            let writer = open_local_sqlite(&db_path).unwrap();
+            writer
+                .execute_batch(
+                    "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+                     CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a');",
+                )
+                .unwrap();
+            let store: Arc<dyn BlockingObjectStore> = Arc::new(MemStore::default());
+            let cfg = WalReplicatorConfig { checkpoint_threshold_pages: 1000, ..Default::default() };
+            let mut rep = WalReplicator::with_config(store, &db_path, "moved-away", None, cfg);
+            rep.sync_once().unwrap();
+            writer.execute("INSERT INTO t VALUES (2, 'b')", []).unwrap();
+            rep.sync_once().unwrap();
+
+            fn move_away(db: &Path) {
+                std::fs::rename(db, db.with_extension("moved")).unwrap();
+            }
+            rep.config.checkpoint_threshold_pages = 1; // due now
+            if in_window {
+                rep.mutants.in_checkpoint_window = Some(move_away);
+            } else {
+                move_away(&db_path);
+            }
+            let wal = std::fs::read(wal_path_for(&db_path)).unwrap();
+            let (checkpointed, ..) = rep.maybe_controlled_checkpoint().unwrap();
+            assert!(!checkpointed, "in_window={in_window}");
+            assert!(!db_path.exists(), "in_window={in_window}: an empty database was created");
+            assert_eq!(std::fs::read(wal_path_for(&db_path)).unwrap(), wal, "the WAL must survive");
+            drop(rep);
+            drop(writer);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }
