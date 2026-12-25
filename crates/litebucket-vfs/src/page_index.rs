@@ -89,16 +89,6 @@ impl PageIndex {
         self.page_size = page_size;
     }
 
-    pub fn clear(&mut self) {
-        self.chunk_pages = 0;
-        self.base_snapshot_txid = 0;
-        self.chunks.clear();
-        self.chunk_keys.clear();
-        self.interned_keys.clear();
-        self.key_to_id.clear();
-        self.overlay.clear();
-    }
-
     pub fn base_snapshot_txid(&self) -> u64 {
         self.base_snapshot_txid
     }
