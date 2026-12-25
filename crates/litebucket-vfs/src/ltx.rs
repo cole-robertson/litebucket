@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use crc::{CRC_64_XZ, Crc};
+use crc::{CRC_64_XZ, Crc, Table};
 use thiserror::Error;
 
 use crate::crypto::{AES_GCM_OVERHEAD, EncryptionKey};
@@ -15,7 +15,9 @@ pub const LTX_FLAG_ENCRYPTED: u32 = 1 << 2;
 /// `SnapshotManifest` directly after the 64-byte header (protected by `payload_crc64`).
 pub const LTX_FLAG_CHUNK_COMMIT: u32 = 1 << 3;
 
-const CRC64: Crc<u64> = Crc::<u64>::new(&CRC_64_XZ);
+// Sixteen lookup lanes instead of the default one: the same values, 16 bytes per step. A `static`
+// so the 32 KB table exists once, however many functions use it.
+static CRC64: Crc<u64, Table<16>> = Crc::<u64, Table<16>>::new(&CRC_64_XZ);
 
 #[derive(Debug, Error)]
 pub enum LtxError {
@@ -626,6 +628,50 @@ pub fn decode_boot_pack(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixture_bytes(len: usize) -> Vec<u8> {
+        (0..len as u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect()
+    }
+
+    /// Every LTX frame, chunk and boot pack already in a bucket carries this checksum. The stored
+    /// values come from a separate bit-by-bit CRC, not from this crate.
+    #[test]
+    fn crc64_values_are_pinned() {
+        let data = fixture_bytes(65_536);
+        for (len, want) in [
+            (0, 0),
+            (1, 0x1fad_a173_6467_3f59),
+            (15, 0xc0f7_b610_dbcb_9d8d),
+            (16, 0x4516_ad93_b7e6_c041),
+            (17, 0xd937_946c_2a71_ba12),
+            (56, 0xf392_20e3_1f0f_59b9),
+            (4095, 0x26ea_06c6_1cc2_8c81),
+            (4096, 0xf107_468e_e795_a05b),
+            (4124, 0x04c9_4f24_3ac0_7d08),
+            (65_536, 0x505e_8645_cf2e_22fd),
+        ] {
+            assert_eq!(CRC64.checksum(&data[..len]), want, "{len} bytes");
+        }
+        // The one-lane table every release up to 0.8.0 used, at each alignment and short length.
+        let one_lane = Crc::<u64>::new(&CRC_64_XZ);
+        for start in 0..16 {
+            for len in 0..=130 {
+                let part = &data[start..start + len];
+                assert_eq!(CRC64.checksum(part), one_lane.checksum(part), "{start}+{len}");
+            }
+        }
+
+        // A whole frame header (both of its checksums included) and a page checksum.
+        let pages = BTreeMap::from([(1, data[1..513].to_vec()), (7, data[1000..1512].to_vec())]);
+        let frame = encode_ltx(LTX_FLAG_INCREMENTAL, 512, 7, 5, 6, 123_456, &pages).unwrap();
+        assert_eq!(
+            hex::encode(&frame[..LTX_HEADER_SIZE]),
+            "4c545831000000020000020000000007000000000000000500000000000000060000000\
+             00001e240000000020000000084cf55f872f7bb2110ceb5374b6f4c52"
+        );
+        verify_full_ltx(&frame).unwrap();
+        assert_eq!(page_checksum(7, &data[..4096]), 0x60d4_fc97_3282_2c48);
+    }
 
     #[test]
     fn roundtrip_and_range_offsets() {
