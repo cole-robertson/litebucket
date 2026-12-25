@@ -31,6 +31,9 @@ use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, PageIndex, PageLocation, S
 
 #[path = "overlay.rs"]
 pub mod overlay;
+#[cfg(test)]
+#[path = "push_tests.rs"]
+mod push_tests;
 
 thread_local! {
     static LAST_VFS_ERROR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -6912,7 +6915,8 @@ pub struct PullReport {
 
 /// Import an existing local SQLite database file into S3/R2 as `txid=1` (checkpointing any
 /// pending WAL frames first and verifying `PRAGMA integrity_check == ok`).
-/// Refuses to overwrite an existing S3 prefix unless `force == true`.
+/// Refuses to overwrite an existing S3 prefix unless `force == true`. Then the file replaces the
+/// database as its next version, and the old versions are removed once that is in place.
 pub fn push_sqlite_file(
     s3_cfg: S3Config,
     prefix: &str,
@@ -7205,17 +7209,13 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
     let file_len = snapshot.file_len;
     let commit_pages = snapshot.commit_pages;
 
-    if force {
-        for sub in ["ltx/", "snapshots/"] {
-            if let Ok(objs) = client.list_prefix(&format!("{prefix_slash}{sub}")) {
-                for o in objs {
-                    let _ = client.delete_object(&o.key);
-                }
-            }
-        }
-        let _ = client.delete_object(&format!("{prefix_slash}manifest.json"));
-        let _ = client.delete_object(&format!("{prefix_slash}write_lock.json"));
-    }
+    // `--force` commits on top of what is there and removes that last, so that a push which fails
+    // or dies leaves the old database or the new one.
+    let replaced = force
+        .then(|| ReplacedDb::read(&client, &prefix_slash, encryption_key.clone()))
+        .transpose()?;
+    let txid = replaced.as_ref().map_or(1, |old| old.head_txid.saturating_add(1));
+    let encryption_key = replaced.as_ref().map_or(encryption_key, |old| old.data_key.clone());
 
     let now_ms = Utc::now().timestamp_millis();
     let chunk_pages = chunk_pages.max(4);
@@ -7224,8 +7224,9 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
     // Large DBs (> 16 MB, e.g. 16 GB!): stream one 16 MB chunk at a time into immutable
     // `snapshots/c{idx:08x}-0000...0001.ltx` chunks + 1-RTT `.lbp` boot_pack + atomic
     // `LTX_FLAG_CHUNK_COMMIT` txid=1 + `manifest.json` so peak RAM stays bounded and never hits
-    // S3's 5 GB PUT cap!
-    let (uploaded_len, boot_pack_key) = if commit_pages <= chunk_pages {
+    // S3's 5 GB PUT cap! A forced push always goes that way: only a manifest replaces a database that
+    // may have another page size or key.
+    let (uploaded_len, boot_pack_key) = if commit_pages <= chunk_pages && !force {
         let entries = snapshot.read_pages(1, commit_pages)?;
         snapshot.finish()?;
         let ltx_bytes = encode_ltx_entries_with_key(
@@ -7240,25 +7241,21 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
         )?;
         let len = ltx_bytes.len();
         let key = format!("{prefix_slash}ltx/{:016x}.ltx", 1u64);
-        if force {
-            client.put_object(&key, ltx_bytes)?;
-        } else {
-            // Refuse to overwrite an existing compacted/GC'd database where `ltx/0000...0001.ltx`
-            // was already GC'd but `manifest.json` or newer `ltx/` objects exist!
-            let manifest_key = format!("{prefix_slash}manifest.json");
-            match client.get_object(&manifest_key) {
-                Ok(_) => return Err(VfsError::Fenced),
-                Err(S3Error::NotFound(_)) => {}
-                Err(e) => return Err(VfsError::S3(e)),
-            }
-            if !client.list_prefix(&format!("{prefix_slash}ltx/"))?.is_empty() {
-                return Err(VfsError::Fenced);
-            }
-            match client.put_if_none_match(&key, ltx_bytes) {
-                Ok(_) => {}
-                Err(S3Error::PreconditionFailed(_)) => return Err(VfsError::Fenced),
-                Err(e) => return Err(VfsError::S3(e)),
-            }
+        // Refuse to overwrite an existing compacted/GC'd database where `ltx/0000...0001.ltx`
+        // was already GC'd but `manifest.json` or newer `ltx/` objects exist!
+        let manifest_key = format!("{prefix_slash}manifest.json");
+        match client.get_object(&manifest_key) {
+            Ok(_) => return Err(VfsError::Fenced),
+            Err(S3Error::NotFound(_)) => {}
+            Err(e) => return Err(VfsError::S3(e)),
+        }
+        if !client.list_prefix(&format!("{prefix_slash}ltx/"))?.is_empty() {
+            return Err(VfsError::Fenced);
+        }
+        match client.put_if_none_match(&key, ltx_bytes) {
+            Ok(_) => {}
+            Err(S3Error::PreconditionFailed(_)) => return Err(VfsError::Fenced),
+            Err(e) => return Err(VfsError::S3(e)),
         }
         (len, None)
     } else {
@@ -7320,14 +7317,14 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
                 page_size as u32,
                 commit_pages,
                 1,
-                1,
+                txid,
                 now_ms,
                 &entries,
                 encryption_key.as_ref(),
             )?;
             let snap_hdr = LtxHeader::decode(&snap_bytes)?;
             let uniq = &uuid::Uuid::new_v4().simple().to_string()[..12];
-            let snap_key = format!("{prefix_slash}snapshots/c{cidx:08x}-{:016x}-{uniq}.ltx", 1u64);
+            let snap_key = format!("{prefix_slash}snapshots/c{cidx:08x}-{txid:016x}-{uniq}.ltx");
             let sz = snap_bytes.len();
             client.put_if_none_match(&snap_key, snap_bytes).map_err(|e| match e {
                 S3Error::PreconditionFailed(_) => VfsError::Fenced,
@@ -7351,7 +7348,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
                 SnapshotChunk {
                     chunk_idx: cidx,
                     key: snap_key,
-                    txid: 1,
+                    txid,
                     page_count: count as u32,
                     data_offset: snap_hdr.data_start_offset(),
                     encrypted: snap_hdr.is_encrypted(),
@@ -7431,7 +7428,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
             if let Some((bp_key, bp_pages, bp_bytes)) = build_and_upload_boot_pack(
                 client.as_ref(),
                 &prefix_slash,
-                1,
+                txid,
                 page_size as u32,
                 commit_pages,
                 priority_bp_map,
@@ -7460,7 +7457,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
             None
         };
         let manifest = SnapshotManifest {
-            snapshot_txid: 1,
+            snapshot_txid: txid,
             snapshot_key,
             page_size: page_size as u32,
             commit_pages,
@@ -7481,15 +7478,14 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
         let ltx_bytes = encode_chunk_commit_ltx(
             page_size as u32,
             commit_pages,
-            1,
+            txid,
             now_ms,
             &manifest_json,
         );
         total_uploaded += ltx_bytes.len();
-        let ltx_key = format!("{prefix_slash}ltx/{:016x}.ltx", 1u64);
-        if force {
-            client.put_object(&ltx_key, ltx_bytes)?;
-            client.put_object(&format!("{prefix_slash}manifest.json"), manifest_json)?;
+        let ltx_key = format!("{prefix_slash}ltx/{txid:016x}.ltx");
+        if let Some(old) = replaced {
+            old.replace_with(&client, &prefix_slash, &ltx_key, ltx_bytes, manifest)?;
         } else {
             match client.put_if_none_match(&ltx_key, ltx_bytes) {
                 Ok(_) => {}
@@ -7511,9 +7507,150 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
         page_size: page_size as u32,
         commit_pages,
         bytes_uploaded: uploaded_len,
-        txid: 1,
+        txid,
         boot_pack_key,
     })
+}
+
+/// The database a `push --force` replaces.
+struct ReplacedDb {
+    head_txid: u64,
+    key: Option<EncryptionKey>,
+    /// `key`, or the data key it unwraps. The new version keeps an envelope: the old manifest has to
+    /// open it too, until that is replaced.
+    data_key: Option<EncryptionKey>,
+    /// Chunks newer than the head: pushes that failed before their version was published.
+    unpublished: Vec<String>,
+}
+
+impl ReplacedDb {
+    fn read(
+        s3: &Arc<dyn BlockingObjectStore>,
+        ps: &str,
+        key: Option<EncryptionKey>,
+    ) -> Result<Self, VfsError> {
+        let mut head_txid = 0;
+        let mut data_key = key.clone();
+        match s3.get_object(&format!("{ps}manifest.json")) {
+            Ok(obj) => {
+                // Behind a manifest that this key does not open, the new version would not open
+                // either until the manifest is replaced.
+                let cannot_open = |why: String| {
+                    push_refused(ps, &format!(
+                        "this encryption key does not open the database that is there, or its manifest.json is damaged ({why}). To replace it all the same, delete it first with `litebucket shred`"
+                    ))
+                };
+                let m: SnapshotManifest =
+                    serde_json::from_slice(&obj.body).map_err(|e| cannot_open(e.to_string()))?;
+                validate_snapshot_manifest(&m, ps, key.is_some())
+                    .map_err(|e| cannot_open(e.to_string()))?;
+                if let Some(dek) = &m.wrapped_dek {
+                    let kek = key.as_ref().ok_or_else(|| cannot_open("it is encrypted".into()))?;
+                    data_key = Some(kek.unwrap_dek(dek, ps).map_err(cannot_open)?);
+                }
+                head_txid = m.snapshot_txid;
+            }
+            Err(S3Error::NotFound(_)) => {}
+            Err(e) => return Err(VfsError::S3(e)),
+        }
+        for o in s3.list_prefix(&format!("{ps}ltx/"))? {
+            head_txid = head_txid.max(parse_txid_from_key(&o.key).unwrap_or(0));
+        }
+        let mut unpublished = s3.list_prefix(&format!("{ps}snapshots/"))?;
+        unpublished.retain(|o| parse_txid_from_key(&o.key).is_some_and(|t| t > head_txid));
+        let unpublished = unpublished.into_iter().map(|o| o.key).collect();
+        Ok(Self { head_txid, key, data_key, unpublished })
+    }
+
+    /// Publishes the uploaded version as `head_txid + 1`, then removes the old one.
+    fn replace_with(
+        self,
+        s3: &Arc<dyn BlockingObjectStore>,
+        ps: &str,
+        ltx_key: &str,
+        ltx_bytes: Vec<u8>,
+        mut manifest: SnapshotManifest,
+    ) -> Result<(), VfsError> {
+        let txid = manifest.snapshot_txid;
+        let overtaken = || {
+            push_refused(ps, "another process wrote to this database during the push. Stop it, or push again")
+        };
+        // The upload may have taken minutes.
+        if Self::read(s3, ps, self.key)?.head_txid != self.head_txid {
+            return Err(overtaken());
+        }
+        // This is the commit: only one writer can create the frame of a txid.
+        match put_commit_ltx_resolving_ambiguity(s3.as_ref(), ps, ltx_key, ltx_bytes) {
+            Ok(()) => {}
+            Err(S3Error::PreconditionFailed(_)) => return Err(overtaken()),
+            Err(e) => return Err(VfsError::S3(e)),
+        }
+        let not_removed = |e: VfsError| {
+            VfsError::S3(S3Error::Config(format!(
+                "'{}' now has the pushed database, but the old one could not be removed ({e}). Push again to remove it",
+                ps.trim_end_matches('/')
+            )))
+        };
+        let manifest_key = format!("{ps}manifest.json");
+        let mut attempt = 0;
+        loop {
+            let put = match s3.get_object(&manifest_key) {
+                Err(S3Error::NotFound(_)) => {
+                    s3.put_if_none_match(&manifest_key, serde_json::to_vec(&manifest).unwrap())
+                }
+                Ok(cur) => {
+                    let live = serde_json::from_slice::<SnapshotManifest>(&cur.body)
+                        .map_err(|e| not_removed(VfsError::S3(S3Error::Config(e.to_string()))))?;
+                    if live.snapshot_txid == txid {
+                        break; // ours, or compacted from ours
+                    }
+                    if live.snapshot_txid > txid {
+                        // Others wrote, compacted and cleaned up since we looked. If their snapshot
+                        // was there before our frame, it hides the frame.
+                        let _ = s3.delete_object(ltx_key);
+                        return Err(VfsError::S3(S3Error::Config(format!(
+                            "another process wrote to '{}' during the push, which may have had no effect. Stop it and push again",
+                            ps.trim_end_matches('/')
+                        ))));
+                    }
+                    manifest.wrapped_dek = live.wrapped_dek;
+                    s3.put_if_match(&manifest_key, serde_json::to_vec(&manifest).unwrap(), &cur.etag)
+                }
+                Err(e) => Err(e),
+            };
+            attempt += 1;
+            match put {
+                Ok(_) => break,
+                Err(e) if attempt < 6 && (e.is_retryable() || matches!(e, S3Error::PreconditionFailed(_))) => {
+                    std::thread::sleep(Duration::from_millis(25 << attempt));
+                }
+                Err(e) => return Err(not_removed(VfsError::S3(e))),
+            }
+        }
+        // A writer that still holds the lease notices sooner than by its next commit.
+        crate::ops::fence_write_lock_epoch(s3, ps);
+        invalidate_prefetched_prefix(ps);
+        // The usual cleanup, with nothing to retain. It keeps what live branches need.
+        gc_and_rollup_ltx_history(
+            s3,
+            &format!("{ps}ltx/"),
+            &format!("{ps}snapshots/"),
+            &manifest,
+            self.head_txid,
+            0,
+            None,
+            true,
+            false,
+        )
+        .and_then(|_| delete_keys_batch(s3.as_ref(), &self.unpublished, true))
+        .map_err(not_removed)?;
+        Ok(())
+    }
+}
+
+fn push_refused(ps: &str, why: &str) -> VfsError {
+    let prefix = ps.trim_end_matches('/');
+    VfsError::S3(S3Error::Config(format!("'{prefix}' was not changed: {why}")))
 }
 
 /// Materialize an S3/R2 `s3ltx` database (either live head or a historical `pin_txid` PITR
@@ -15682,14 +15819,15 @@ mod tests {
 
         // Second push without --force MUST fail; with --force MUST succeed!
         assert!(push_sqlite_file_with_store(store.clone(), "mig8k", &wal_path, false).is_err());
-        assert!(push_sqlite_file_with_store(store.clone(), "mig8k", &wal_path, true).is_ok());
+        let forced = push_sqlite_file_with_store(store.clone(), "mig8k", &wal_path, true).unwrap();
+        assert_eq!(forced.txid, 2);
 
         // Corrupt / non-SQLite file MUST be rejected
         let bad = dir.join("corrupt.sqlite3");
         std::fs::write(&bad, b"not a sqlite database at all").unwrap();
         assert!(push_sqlite_file_with_store(store.clone(), "bad", &bad, false).is_err());
 
-        // Open pushed 8K DB in S3SqliteDb, write txid=2, then pull head AND pull --txid 1!
+        // Open pushed 8K DB in S3SqliteDb, write txid=3, then pull head AND pull --txid 2!
         let db = S3SqliteDb::open_with_store(store.clone(), S3VfsOptions::new("mig8k")).unwrap();
         db.conn().execute("INSERT INTO items (name) VALUES ('three')", []).unwrap();
         drop(db);
@@ -15702,12 +15840,13 @@ mod tests {
         let n_head: i64 = c_head.query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0)).unwrap();
         assert_eq!(n_head, 3);
 
-        let out_tx1 = dir.join("tx1.sqlite3");
-        let r_tx1 = pull_sqlite_file_with_store(store.clone(), "mig8k", &out_tx1, Some(1)).unwrap();
-        assert_eq!(r_tx1.integrity_check, "ok");
-        let c_tx1 = Connection::open(&out_tx1).unwrap();
-        let n_tx1: i64 = c_tx1.query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0)).unwrap();
-        assert_eq!(n_tx1, 2);
+        let out_tx2 = dir.join("tx2.sqlite3");
+        let r_tx2 =
+            pull_sqlite_file_with_store(store.clone(), "mig8k", &out_tx2, Some(forced.txid)).unwrap();
+        assert_eq!(r_tx2.integrity_check, "ok");
+        let c_tx2 = Connection::open(&out_tx2).unwrap();
+        let n_tx2: i64 = c_tx2.query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0)).unwrap();
+        assert_eq!(n_tx2, 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

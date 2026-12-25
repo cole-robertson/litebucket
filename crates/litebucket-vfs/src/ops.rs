@@ -276,7 +276,7 @@ pub(crate) fn canonical_prefix_slash(prefix: &str, allow_empty: bool) -> Result<
 /// CAS-advance `{ps}write_lock.json` epoch with an expired fence sentinel (`"__ops_fence__"`)
 /// instead of deleting `write_lock.json` out-of-band so stale lease holders observe the epoch
 /// change immediately while allowing new legitimate writers to claim at `epoch + 2`.
-fn fence_write_lock_epoch(store: &Arc<dyn BlockingObjectStore>, ps: &str) {
+pub(crate) fn fence_write_lock_epoch(store: &Arc<dyn BlockingObjectStore>, ps: &str) {
     let lock_key = format!("{ps}write_lock.json");
     for _ in 0..4 {
         match store.get_object(&lock_key) {
@@ -603,14 +603,13 @@ pub fn clone_sqlite_prefix_with_store_keys(
                 }
                 ensure_no_active_child_branch_pins(&store, &dst_ps, to_prefix)?;
                 release_branch_pins(&store, &dst_ps)?;
+                // What is replaced may be an unredacted copy, so leaving some of it is an error.
                 for sub in ["ltx/", "snapshots/"] {
-                    if let Ok(objs) = store.list_prefix(&format!("{dst_ps}{sub}")) {
-                        for o in objs {
-                            let _ = store.delete_object(&o.key);
-                        }
+                    for o in store.list_prefix(&format!("{dst_ps}{sub}"))? {
+                        store.delete_object(&o.key)?;
                     }
                 }
-                let _ = store.delete_object(&format!("{dst_ps}manifest.json"));
+                store.delete_object(&format!("{dst_ps}manifest.json"))?;
                 fence_write_lock_epoch(&store, &dst_ps);
             }
 
@@ -677,6 +676,10 @@ pub fn clone_sqlite_prefix_with_store_keys(
         }
     }
 
+    if force {
+        // Branches of the destination would keep what is to be erased.
+        ensure_no_active_child_branch_pins(&store, &dst_ps, to_prefix)?;
+    }
     let tmp_path = std::env::temp_dir().join(format!("litebucket-clone-{}.sqlite3", uuid::Uuid::new_v4()));
     struct CloneTmpGuard(std::path::PathBuf);
     impl Drop for CloneTmpGuard {
@@ -725,6 +728,17 @@ pub fn clone_sqlite_prefix_with_store_keys(
         force,
         dst_encryption_key,
     )?;
+    // Cleanup keeps what it is not sure about. Here that may be the unredacted copy.
+    if force {
+        for sub in ["ltx/", "snapshots/"] {
+            let objs = store.list_prefix(&format!("{dst_ps}{sub}"))?;
+            if objs.iter().any(|o| parse_txid_from_key_pub(&o.key).is_some_and(|t| t < push.txid)) {
+                return Err(VfsError::S3(S3Error::Config(format!(
+                    "'{to_prefix}' now has the clone, but parts of the database it replaced are still in the bucket. Run the clone again"
+                ))));
+            }
+        }
+    }
 
     let source_ts = list_ltx_history_with_store(store, from_prefix)
         .ok()

@@ -135,8 +135,12 @@ fn a_database_pushed_over_the_branch() {
         assert_eq!(name(&b, PREVIEW).unwrap(), "pushed");
         let report = gc(&b, parent);
         assert_eq!(name(&b, PREVIEW), Ok("pushed".into()), "{report:?}");
-        assert_eq!(name(&b, MAIN).unwrap(), "main");
+        // If `gc-branches` left the marker, the parent's next cleanup removes it.
+        let main = open(&b, MAIN);
+        main.conn().execute("UPDATE t SET name = 'main 2'", []).unwrap();
+        main.compact_and_gc().unwrap();
         assert_eq!(b.keys("app/main/branches/"), Vec::<String>::new(), "the marker stays for ever");
+        assert_eq!(name(&b, PREVIEW), Ok("pushed".into()));
     }
 }
 

@@ -58,7 +58,7 @@ jobs:
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
   test-dst-mutants:
-    name: 10-World DST (500 seeds) & 28 Mutants
+    name: 11-World DST (550 seeds) & 28 Mutants
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -66,7 +66,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build litebucket-sim (release)
         run: cargo build --release -p litebucket-sim
-      - name: Run 10-world deterministic simulation (500 seeds)
+      - name: Run 11-world deterministic simulation (550 seeds)
         run: ./target/release/litebucket-sim run --world all
       - name: Replay the seeds that once found a bug
         run: ./target/release/litebucket-sim regressions

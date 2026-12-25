@@ -7,6 +7,7 @@ mod sim_s3;
 mod world_batched;
 mod world_catch_up;
 mod world_chunked_large;
+mod world_forced_push;
 mod world_lease;
 mod world_multitenant;
 mod world_pooled_chaos;
@@ -24,6 +25,7 @@ use crate::sim_s3::SimFaultConfig;
 use crate::world_batched::run_batched_world;
 use crate::world_catch_up::run_catch_up_world;
 use crate::world_chunked_large::run_chunked_large_world;
+use crate::world_forced_push::run_forced_push_world;
 use crate::world_lease::run_lease_world;
 use crate::world_multitenant::run_multitenant_world;
 use crate::world_pooled_chaos::run_pooled_chaos_world;
@@ -46,8 +48,8 @@ fn usage() -> ! {
         "litebucket-sim — Deterministic Simulation Testing (DST) & Mutation Suite for LiteBucket
 
 Usage:
-  litebucket-sim run --world <vfs|lease|multitenant|batched|write_lease|chunked_large|pooled_chaos|virtual_branch|wal_replicator|catch_up|all> [--seeds START..END] [--steps N] [--fault-503 PM] [--ambiguous-put PM] [--late-put PM]
-  litebucket-sim replay --world <vfs|lease|multitenant|batched|write_lease|chunked_large|pooled_chaos|virtual_branch|wal_replicator|catch_up> --seed N [--steps N] [--trace]
+  litebucket-sim run --world <vfs|lease|multitenant|batched|write_lease|chunked_large|pooled_chaos|virtual_branch|wal_replicator|catch_up|forced_push|all> [--seeds START..END] [--steps N] [--fault-503 PM] [--ambiguous-put PM] [--late-put PM]
+  litebucket-sim replay --world <vfs|lease|multitenant|batched|write_lease|chunked_large|pooled_chaos|virtual_branch|wal_replicator|catch_up|forced_push> --seed N [--steps N] [--trace]
   litebucket-sim regressions
   litebucket-sim mutate [--seeds N]"
     );
@@ -77,6 +79,7 @@ fn run_one(world: &str, seed: u64, steps: usize, faults: SimFaultConfig, trace: 
         "virtual_branch" => run_virtual_branch_world(seed, steps, faults, VfsMutantHooks::default(), trace),
         "wal_replicator" => run_wal_replicator_world(seed, steps, faults, WalReplicatorMutantHooks::default(), trace),
         "catch_up" => run_catch_up_world(seed, steps, faults, VfsMutantHooks::default(), trace),
+        "forced_push" => run_forced_push_world(seed, steps, faults, trace),
         other => {
             eprintln!("unknown world: {other}");
             std::process::exit(2);
@@ -157,6 +160,7 @@ fn main() {
                     "virtual_branch",
                     "wal_replicator",
                     "catch_up",
+                    "forced_push",
                 ]
             } else {
                 vec![world.as_str()]
