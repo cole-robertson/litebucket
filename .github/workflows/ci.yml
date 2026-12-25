@@ -74,6 +74,7 @@ jobs:
           --test refused_shred
           --test replay_only_the_branch
           --test replicator_late_put
+          --test restore_envelope
           --test restore_live
           --test roadmap_features
           --test shortened_database

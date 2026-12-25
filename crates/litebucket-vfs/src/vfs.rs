@@ -12963,6 +12963,11 @@ impl S3SqliteDb {
         Ok((ps, cp, pages))
     }
 
+    /// The key this database is encrypted with: with an envelope, the one that the caller's key unwraps.
+    pub(crate) fn data_key(&self) -> Option<EncryptionKey> {
+        self.state.inner.lock().encryption_key.clone()
+    }
+
     /// Stream this database's state into immutable 16 MB snapshot chunks at `next_txid`
     /// without buffering the entire DB in RAM (used for large-DB in-place PITR restore).
     pub(crate) fn stream_snapshot_to_txid(&self, next_txid: u64) -> Result<SnapshotManifest, VfsError> {
