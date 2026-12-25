@@ -8737,7 +8737,12 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
             || (g.failed_commit_in_doubt == Some(g.current_txid + 1)
                 && !g.mutant_hooks.acknowledge_over_failed_commit)
             || g.unclean_takeover
-            || (g.flush_max_pages > 0 && projected_staged >= g.flush_max_pages);
+            || (g.flush_max_pages > 0 && projected_staged >= g.flush_max_pages)
+            // Acknowledged from RAM, a commit is lost if a peer takes the lease over before it is
+            // uploaded. So only one database may wait for a thread, and then commits upload themselves.
+            || (g.write_lease_enabled
+                && g.flush_interval_ms > 0
+                && !enqueue_global_flush(inner, &g.bg_flush_queued, GLOBAL_FLUSH_WORKERS + 1));
         // If this commit will flush synchronously (`should_flush`) and prior batched commits are
         // still staged/in-flight/ambiguous, drain prior commits FIRST so rolling back this
         // transaction on a transient S3 503 can NEVER drop already-committed prior transactions!
@@ -8818,6 +8823,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         g.last_activity_at = Instant::now();
         g.sync_fast_read();
         let bg_flush_enabled = g.flush_interval_ms > 0;
+        let bg_flush_queued = Arc::clone(&g.bg_flush_queued);
         drop(g);
         if should_flush {
             // The background uploader may have picked this commit up first, and lost it.
@@ -8876,7 +8882,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
             }
         } else if bg_flush_enabled {
             // Wake shared global background flusher immediately at t=0ms (zero per-DB OS threads!).
-            enqueue_global_flush(inner);
+            enqueue_global_flush(inner, &bg_flush_queued, usize::MAX);
         }
         add_thread_commit(inner, &fate);
         Ok(())
@@ -9609,6 +9615,10 @@ fn flush_staged_unlocked_impl(
 /// keeping warm `GET` reads at sub-millisecond latency even across refresh boundaries!
 fn spawn_background_catch_up(inner: Arc<Mutex<DbInner>>) {
     let flag = Arc::clone(&inner.lock().refresh_in_flight);
+    enqueue_catch_up(inner, flag);
+}
+
+fn enqueue_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
     if flag
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
@@ -10182,10 +10192,11 @@ fn try_claim_or_request_yield(
 /// thread and deterministic simulation (`litebucket-sim`). Returns `true` if the lease was
 /// handed off to another waiting container.
 fn poll_write_lease_unlocked(arc: &Arc<Mutex<DbInner>>) -> bool {
-    let (held, prev_held_until, prev_etag, s3, lock_key, node_id, advertise_addr, ttl_ms) = {
+    let (held, epoch, prev_held_until, prev_etag, s3, lock_key, node_id, advertise_addr, ttl_ms) = {
         let g = arc.lock();
         (
             g.lease_held_until.is_some(),
+            g.lease_epoch,
             g.lease_held_until,
             g.lease_etag.clone(),
             Arc::clone(&g.s3),
@@ -10401,6 +10412,16 @@ fn poll_write_lease_unlocked(arc: &Arc<Mutex<DbInner>>) -> bool {
     // Renew lease if less than half of TTL remains.
     let now = Utc::now().timestamp_millis();
     if rec.expires_at_ms - now <= ttl_ms / 2 {
+        if rec.epoch != epoch {
+            // Another node had the lease since our last renewal, and may have committed. The next
+            // write has to claim it again, which loads those commits.
+            let mut g = arc.lock();
+            g.lease_held_until = None;
+            g.lease_etag = None;
+            g.known_owner_id = None;
+            g.known_owner_addr = None;
+            return false;
+        }
         let req_started = Instant::now();
         let renewed = WriteLockRecord {
             owner: node_id.clone(),
@@ -10796,6 +10817,9 @@ fn standby_idle_timeout() -> Option<Duration> {
     }
 }
 
+/// Databases whose background upload is queued or running.
+static BG_FLUSHES: AtomicUsize = AtomicUsize::new(0);
+
 struct GlobalFlushQueue {
     queue: Mutex<VecDeque<Weak<Mutex<DbInner>>>>,
     cvar: Condvar,
@@ -10829,6 +10853,7 @@ fn ensure_global_flush_workers_started() {
                             }
                         };
                         let Some(arc) = weak.upgrade() else {
+                            BG_FLUSHES.fetch_sub(1, Ordering::SeqCst);
                             continue;
                         };
                         let (paused_bg, queued_flag) = {
@@ -10874,24 +10899,33 @@ fn ensure_global_flush_workers_started() {
                                 }
                             }
                         }
+                        BG_FLUSHES.fetch_sub(1, Ordering::SeqCst);
                     }
                 });
         }
     });
 }
 
-fn enqueue_global_flush(inner: &Arc<Mutex<DbInner>>) {
-    let flag = Arc::clone(&inner.lock().bg_flush_queued);
-    if flag
+/// Queue this database for the upload threads, unless it already is, or `most` others are. Says
+/// whether a commit may leave its upload to them. A database keeps its thread for as long as new
+/// commits come in, so it may not leave any while another one waits for a thread.
+fn enqueue_global_flush(inner: &Arc<Mutex<DbInner>>, queued: &AtomicBool, most: usize) -> bool {
+    if queued
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
-        return;
+        return BG_FLUSHES.load(Ordering::SeqCst) <= GLOBAL_FLUSH_WORKERS;
+    }
+    if BG_FLUSHES.fetch_add(1, Ordering::SeqCst) >= most {
+        BG_FLUSHES.fetch_sub(1, Ordering::SeqCst);
+        queued.store(false, Ordering::SeqCst);
+        return false;
     }
     ensure_global_flush_workers_started();
     let q = global_flush_queue();
     q.queue.lock().push_back(Arc::downgrade(inner));
     q.cvar.notify_one();
+    true
 }
 
 enum GlobalBgTask {
@@ -11010,7 +11044,11 @@ fn ensure_global_scheduler_started() {
                         standby_peer_probe,
                         lease_poll_flag,
                     ) = {
-                        let mut g = arc.lock();
+                        // One database that keeps its lock during a slow request must not hold up
+                        // the lease renewals of all others. Its own turn comes with the next pass.
+                        let Some(mut g) = arc.try_lock_for(Duration::from_millis(1)) else {
+                            continue;
+                        };
                         if g.paused_bg.load(Ordering::SeqCst) {
                             continue;
                         }
@@ -11022,9 +11060,10 @@ fn ensure_global_scheduler_started() {
                             && g.staged_since
                                 .map(|t| t.elapsed() >= Duration::from_millis(g.flush_interval_ms))
                                 .unwrap_or(true);
+                        let retry_flush = retry_flush.then(|| Arc::clone(&g.bg_flush_queued));
 
                         if !g.write_lease_enabled {
-                            (retry_flush, false, None, None)
+                            (retry_flush, None, None, None)
                         } else {
                             let held = g.lease_held_until.is_some();
                             if !held {
@@ -11070,7 +11109,8 @@ fn ensure_global_scheduler_started() {
                                 } else {
                                     None
                                 };
-                                (retry_flush, do_refresh, peer_flag, None)
+                                let refresh = do_refresh.then(|| Arc::clone(&g.refresh_in_flight));
+                                (retry_flush, refresh, peer_flag, None)
                             } else {
                                 let active_recently = g
                                     .last_write_at
@@ -11102,15 +11142,15 @@ fn ensure_global_scheduler_started() {
                                 } else {
                                     None
                                 };
-                                (retry_flush, false, None, poll_flag)
+                                (retry_flush, None, None, poll_flag)
                             }
                         }
                     };
-                    if needs_retry_flush {
-                        enqueue_global_flush(&arc);
+                    if let Some(queued) = needs_retry_flush {
+                        enqueue_global_flush(&arc, &queued, usize::MAX);
                     }
-                    if standby_refresh {
-                        spawn_background_catch_up(Arc::clone(&arc));
+                    if let Some(flag) = standby_refresh {
+                        enqueue_catch_up(Arc::clone(&arc), flag);
                     }
                     if let Some(flag) = standby_peer_probe {
                         enqueue_global_bg_task(GlobalBgTask::StandbyPeerProbe(
