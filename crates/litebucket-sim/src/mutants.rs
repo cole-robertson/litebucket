@@ -337,7 +337,23 @@ pub fn run_mutation_suite(seed_start: u64, seed_count: usize) -> Vec<MutantResul
         },
     ));
 
-    // 21. Forget commits that a fence dropped -> the next flush has nothing to upload and
+    // 21. Forget an upload that got no answer once a look finds nothing -> when it arrives later, the
+    //     replicator takes it for a rival's, and stops for good!
+    results.push(eval_mutant(
+        "forget_unanswered_puts",
+        "wal_replicator",
+        seed_start,
+        seed_count,
+        |seed| {
+            let m = WalReplicatorMutantHooks {
+                forget_unanswered_puts: true,
+                ..Default::default()
+            };
+            run_wal_replicator_world(seed, 35, base_faults, m, false)
+        },
+    ));
+
+    // 22. Forget commits that a fence dropped -> the next flush has nothing to upload and
     //     reports a lost commit as durable!
     results.push(eval_mutant(
         "forget_lost_commits",
