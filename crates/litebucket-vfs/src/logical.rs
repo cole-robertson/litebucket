@@ -2342,7 +2342,7 @@ pub(crate) fn plan_three_way_merge_inner(
                     if br_row == b_row {
                         continue;
                     }
-                    let t_proj = t_row.map(&project_target);
+                    let t_proj = t_row.map(project_target);
                     // Convergent edit: both sides produced the exact same row.
                     if t_proj.as_ref() == br_row {
                         continue;

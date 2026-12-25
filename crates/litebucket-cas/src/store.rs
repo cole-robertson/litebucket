@@ -38,6 +38,15 @@ pub trait BlockingObjectStore: Send + Sync {
     }
     fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error>;
     fn delete_object(&self, key: &str) -> Result<(), S3Error>;
+    /// Delete multiple keys in batches (up to 1,000 per S3 `POST /?delete` request on real S3/R2).
+    /// Defaults to sequential `delete_object` calls so deterministic simulators preserve exact
+    /// per-key fault injection and ordering.
+    fn delete_objects(&self, keys: &[String]) -> Result<(), S3Error> {
+        for key in keys {
+            self.delete_object(key)?;
+        }
+        Ok(())
+    }
     /// Server-side S3 `CopyObject` (`PUT` + `x-amz-copy-source`) for zero-download cloning.
     /// Defaults to get+put for simple in-memory/test backends; `BlockingS3Client` overrides with
     /// native zero-download server-side S3/R2 `CopyObject`.
@@ -108,6 +117,9 @@ impl BlockingObjectStore for BlockingS3Client {
     }
     fn delete_object(&self, key: &str) -> Result<(), S3Error> {
         BlockingS3Client::delete_object(self, key)
+    }
+    fn delete_objects(&self, keys: &[String]) -> Result<(), S3Error> {
+        BlockingS3Client::delete_objects(self, keys)
     }
     fn copy_object(&self, src_key: &str, dst_key: &str) -> Result<String, S3Error> {
         BlockingS3Client::copy_object(self, src_key, dst_key)

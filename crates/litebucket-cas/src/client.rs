@@ -1,7 +1,8 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use bytes::Bytes;
 use chrono::Utc;
 use reqwest::header::{AUTHORIZATION, ETAG, IF_MATCH, IF_NONE_MATCH, RANGE};
@@ -1729,6 +1730,139 @@ impl S3Client {
         }
     }
 
+    /// Delete multiple keys using S3 Multi-Object Delete (`POST /?delete`, up to 1,000 keys per
+    /// request), falling back cleanly to individual `delete_object` calls if an S3-compatible
+    /// endpoint rejects `POST /?delete` (`400`/`405`/`501`).
+    pub async fn delete_objects(&self, keys: &[String]) -> Result<(), S3Error> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        if keys.len() == 1 {
+            return self.delete_object(&keys[0]).await;
+        }
+        for chunk in keys.chunks(1_000) {
+            let mut normalized = Vec::with_capacity(chunk.len());
+            for key in chunk {
+                let clean = S3Config::validate_and_normalize_key(key)?;
+                if clean.is_empty() {
+                    return Err(S3Error::Config(format!(
+                        "invalid S3 object key {key:?}: normalized key must not be empty"
+                    )));
+                }
+                normalized.push(clean);
+            }
+            match self.delete_objects_batch_async(&normalized).await {
+                Ok(()) => {}
+                Err(S3Error::Status {
+                    status: 400 | 405 | 501,
+                    ..
+                }) => {
+                    for key in &normalized {
+                        self.delete_object(key).await?;
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    async fn delete_objects_batch_async(&self, keys: &[String]) -> Result<(), S3Error> {
+        let mut remaining: Vec<String> = keys.to_vec();
+        let mut attempt = 0;
+        let mut token_refreshed = false;
+        loop {
+            match self.delete_objects_batch_once_async(&remaining).await {
+                Ok(BatchDeleteOutcome::Complete) => return Ok(()),
+                Ok(BatchDeleteOutcome::PartialRetryable(failed_keys))
+                    if attempt < self.config.max_retries =>
+                {
+                    self.metrics.retries.fetch_add(1, Ordering::Relaxed);
+                    remaining = failed_keys;
+                    tokio::time::sleep(retry_backoff(attempt)).await;
+                    attempt += 1;
+                }
+                Ok(BatchDeleteOutcome::PartialRetryable(failed_keys)) => {
+                    return Err(S3Error::Status {
+                        status: 503,
+                        key: failed_keys.first().cloned().unwrap_or_default(),
+                        body: format!(
+                            "batch DeleteObjects failed for {} key(s) after retries",
+                            failed_keys.len()
+                        ),
+                    });
+                }
+                Err(e)
+                    if self.creds.is_dynamic()
+                        && is_expired_token_error(&e)
+                        && !token_refreshed =>
+                {
+                    token_refreshed = true;
+                    let _ = self.creds.force_refresh_async().await?;
+                    continue;
+                }
+                Err(e) if e.is_retryable() && attempt < self.config.max_retries => {
+                    self.metrics.retries.fetch_add(1, Ordering::Relaxed);
+                    tokio::time::sleep(retry_backoff(attempt)).await;
+                    attempt += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    async fn delete_objects_batch_once_async(
+        &self,
+        keys: &[String],
+    ) -> Result<BatchDeleteOutcome, S3Error> {
+        let creds = self.creds.get_async().await?;
+        let path = self.config.bucket_path();
+        let host = self.config.host_header()?;
+        let xml_body = build_delete_objects_xml(keys);
+        let content_md5 = base64::engine::general_purpose::STANDARD.encode(md5_digest(&xml_body));
+        let query = vec![("delete".to_string(), String::new())];
+        let mut extra = vec![
+            ("content-md5".to_string(), content_md5.clone()),
+            ("content-type".to_string(), "application/xml".to_string()),
+        ];
+        creds.append_session_header(&mut extra);
+        let signed = sign_request(
+            "POST",
+            &host,
+            &path,
+            &query,
+            &extra,
+            &xml_body,
+            &creds.access_key,
+            &creds.secret_key,
+            &self.config.region,
+            Utc::now(),
+        );
+        let url = self.config.full_url(&path, &query)?;
+        self.metrics.delete_requests.fetch_add(1, Ordering::Relaxed);
+        let mut req = self
+            .http
+            .post(url)
+            .header("content-md5", content_md5)
+            .header("content-type", "application/xml")
+            .header("x-amz-date", signed.amz_date)
+            .header("x-amz-content-sha256", signed.content_sha256)
+            .header(AUTHORIZATION, signed.authorization);
+        if let Some(ref tok) = creds.session_token {
+            req = req.header("x-amz-security-token", tok);
+        }
+        let resp = req.body(xml_body).send().await?;
+        let status = resp.status().as_u16();
+        let headers = resp.headers().clone();
+        let resp_body = resp.text().await.unwrap_or_default();
+        if status != 200 {
+            return Err(self
+                .config
+                .status_error(status, keys.first().map(|s| s.as_str()).unwrap_or(""), &headers, resp_body));
+        }
+        parse_delete_objects_response(&resp_body)
+    }
+
     /// List all objects under a prefix using ListObjectsV2 pagination.
     pub async fn list_prefix(&self, prefix: &str) -> Result<Vec<ListedObject>, S3Error> {
         self.list_prefix_after(prefix, None).await
@@ -2721,6 +2855,169 @@ impl BlockingS3Client {
         }
     }
 
+    /// Delete multiple keys using S3 Multi-Object Delete (`POST /?delete`, up to 1,000 keys per
+    /// request), falling back cleanly to 16-worker parallel `delete_object` calls if an
+    /// S3-compatible endpoint rejects `POST /?delete` (`400`/`405`/`501`).
+    pub fn delete_objects(&self, keys: &[String]) -> Result<(), S3Error> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        if keys.len() == 1 {
+            return self.delete_object(&keys[0]);
+        }
+        for chunk in keys.chunks(1_000) {
+            let mut normalized = Vec::with_capacity(chunk.len());
+            for key in chunk {
+                let clean = S3Config::validate_and_normalize_key(key)?;
+                if clean.is_empty() {
+                    return Err(S3Error::Config(format!(
+                        "invalid S3 object key {key:?}: normalized key must not be empty"
+                    )));
+                }
+                normalized.push(clean);
+            }
+            match self.delete_objects_batch_blocking(&normalized) {
+                Ok(()) => {}
+                Err(S3Error::Status {
+                    status: 400 | 405 | 501,
+                    ..
+                }) => {
+                    self.delete_objects_parallel_fallback(&normalized)?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn delete_objects_parallel_fallback(&self, keys: &[String]) -> Result<(), S3Error> {
+        let workers = keys.len().min(16);
+        let next_idx = AtomicUsize::new(0);
+        let first_err: std::sync::Mutex<Option<S3Error>> = std::sync::Mutex::new(None);
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let next_idx = &next_idx;
+                let first_err = &first_err;
+                s.spawn(move || loop {
+                    if first_err.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                        break;
+                    }
+                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if i >= keys.len() {
+                        break;
+                    }
+                    if let Err(e) = self.delete_object(&keys[i]) {
+                        let mut guard = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.is_none() {
+                            *guard = Some(e);
+                        }
+                        break;
+                    }
+                });
+            }
+        });
+        if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn delete_objects_batch_blocking(&self, keys: &[String]) -> Result<(), S3Error> {
+        let mut remaining: Vec<String> = keys.to_vec();
+        let mut attempt = 0;
+        let mut token_refreshed = false;
+        loop {
+            match self.delete_objects_batch_once_blocking(&remaining) {
+                Ok(BatchDeleteOutcome::Complete) => return Ok(()),
+                Ok(BatchDeleteOutcome::PartialRetryable(failed_keys))
+                    if attempt < self.config.max_retries =>
+                {
+                    self.metrics.retries.fetch_add(1, Ordering::Relaxed);
+                    remaining = failed_keys;
+                    std::thread::sleep(retry_backoff(attempt));
+                    attempt += 1;
+                }
+                Ok(BatchDeleteOutcome::PartialRetryable(failed_keys)) => {
+                    return Err(S3Error::Status {
+                        status: 503,
+                        key: failed_keys.first().cloned().unwrap_or_default(),
+                        body: format!(
+                            "batch DeleteObjects failed for {} key(s) after retries",
+                            failed_keys.len()
+                        ),
+                    });
+                }
+                Err(e)
+                    if self.creds.is_dynamic()
+                        && is_expired_token_error(&e)
+                        && !token_refreshed =>
+                {
+                    token_refreshed = true;
+                    let _ = self.creds.force_refresh_blocking()?;
+                    continue;
+                }
+                Err(e) if e.is_retryable() && attempt < self.config.max_retries => {
+                    self.metrics.retries.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(retry_backoff(attempt));
+                    attempt += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn delete_objects_batch_once_blocking(
+        &self,
+        keys: &[String],
+    ) -> Result<BatchDeleteOutcome, S3Error> {
+        let creds = self.creds.get_blocking()?;
+        let path = self.config.bucket_path();
+        let host = self.config.host_header()?;
+        let xml_body = build_delete_objects_xml(keys);
+        let content_md5 = base64::engine::general_purpose::STANDARD.encode(md5_digest(&xml_body));
+        let query = vec![("delete".to_string(), String::new())];
+        let mut extra = vec![
+            ("content-md5".to_string(), content_md5.clone()),
+            ("content-type".to_string(), "application/xml".to_string()),
+        ];
+        creds.append_session_header(&mut extra);
+        let signed = sign_request(
+            "POST",
+            &host,
+            &path,
+            &query,
+            &extra,
+            &xml_body,
+            &creds.access_key,
+            &creds.secret_key,
+            &self.config.region,
+            Utc::now(),
+        );
+        let url = self.config.full_url(&path, &query)?;
+        self.metrics.delete_requests.fetch_add(1, Ordering::Relaxed);
+        let mut req = self
+            .http
+            .post(url)
+            .header("content-md5", content_md5)
+            .header("content-type", "application/xml")
+            .header("x-amz-date", signed.amz_date)
+            .header("x-amz-content-sha256", signed.content_sha256)
+            .header(AUTHORIZATION, signed.authorization);
+        if let Some(ref tok) = creds.session_token {
+            req = req.header("x-amz-security-token", tok);
+        }
+        let resp = req.body(xml_body).send()?;
+        let status = resp.status().as_u16();
+        let headers = resp.headers().clone();
+        let resp_body = resp.text().unwrap_or_default();
+        if status != 200 {
+            return Err(self
+                .config
+                .status_error(status, keys.first().map(|s| s.as_str()).unwrap_or(""), &headers, resp_body));
+        }
+        parse_delete_objects_response(&resp_body)
+    }
+
     pub fn list_prefix(&self, prefix: &str) -> Result<Vec<ListedObject>, S3Error> {
         self.list_prefix_after(prefix, None)
     }
@@ -3021,6 +3318,146 @@ fn escape_xml(s: &str) -> String {
             other => out.push(other),
         }
     }
+    out
+}
+
+#[derive(Debug)]
+enum BatchDeleteOutcome {
+    Complete,
+    PartialRetryable(Vec<String>),
+}
+
+fn build_delete_objects_xml(keys: &[String]) -> Vec<u8> {
+    let mut xml = String::with_capacity(96 + keys.len() * 64);
+    xml.push_str("<Delete xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Quiet>true</Quiet>");
+    for key in keys {
+        xml.push_str("<Object><Key>");
+        xml.push_str(&escape_xml(key));
+        xml.push_str("</Key></Object>");
+    }
+    xml.push_str("</Delete>");
+    xml.into_bytes()
+}
+
+fn parse_delete_objects_response(xml: &str) -> Result<BatchDeleteOutcome, S3Error> {
+    if !xml.is_empty() && !xml.contains("<DeleteResult") {
+        let snippet: String = xml.chars().take(200).collect();
+        return Err(S3Error::Status {
+            status: 502,
+            key: "delete".to_string(),
+            body: format!("invalid DeleteObjects XML response: {snippet}"),
+        });
+    }
+    let mut retryable_keys: Vec<String> = Vec::new();
+    let mut rest = xml;
+    while let Some(idx) = rest.find("<Error>") {
+        let after = &rest[idx + "<Error>".len()..];
+        let Some(end) = after.find("</Error>") else {
+            return Err(S3Error::Status {
+                status: 502,
+                key: "delete".to_string(),
+                body: "truncated DeleteObjects XML response (unclosed <Error>)".to_string(),
+            });
+        };
+        let block = &after[..end];
+        let key = extract_tag(block, "Key").map(unescape_xml).unwrap_or_default();
+        let code = extract_tag(block, "Code").map(unescape_xml).unwrap_or_default();
+        let message = extract_tag(block, "Message").map(unescape_xml).unwrap_or_default();
+        if code != "NoSuchKey" {
+            let is_transient = matches!(
+                code.as_str(),
+                "InternalError" | "SlowDown" | "ServiceUnavailable" | "RequestTimeout"
+            );
+            if is_transient && !key.is_empty() {
+                retryable_keys.push(key);
+            } else {
+                let status = if code == "AccessDenied" { 403 } else { 500 };
+                return Err(S3Error::Status {
+                    status,
+                    key,
+                    body: format!("DeleteObjects error ({code}): {message}"),
+                });
+            }
+        }
+        rest = &after[end + "</Error>".len()..];
+    }
+    if retryable_keys.is_empty() {
+        Ok(BatchDeleteOutcome::Complete)
+    } else {
+        Ok(BatchDeleteOutcome::PartialRetryable(retryable_keys))
+    }
+}
+
+/// Pure-Rust RFC 1321 MD5 digest solely for the S3 `Content-MD5` header required by
+/// `POST /?delete` Multi-Object Delete across AWS S3, Cloudflare R2, MinIO, and RustFS.
+fn md5_digest(input: &[u8]) -> [u8; 16] {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20,
+        5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
+        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
+        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
+        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
+        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
+        0xeb86d391,
+    ];
+    let mut a0: u32 = 0x67452301;
+    let mut b0: u32 = 0xefcdab89;
+    let mut c0: u32 = 0x98badcfe;
+    let mut d0: u32 = 0x10325476;
+
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(input.len() + 72);
+    msg.extend_from_slice(input);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut m = [0u32; 16];
+        for (i, word) in m.iter_mut().enumerate() {
+            let off = i * 4;
+            *word = u32::from_le_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]]);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | ((!b) & d), i),
+                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | (!d)), (7 * i) % 16),
+            };
+            let temp = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(
+                a.wrapping_add(f)
+                    .wrapping_add(K[i])
+                    .wrapping_add(m[g])
+                    .rotate_left(S[i]),
+            );
+            a = temp;
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&a0.to_le_bytes());
+    out[4..8].copy_from_slice(&b0.to_le_bytes());
+    out[8..12].copy_from_slice(&c0.to_le_bytes());
+    out[12..16].copy_from_slice(&d0.to_le_bytes());
     out
 }
 
@@ -4225,5 +4662,136 @@ mod tests {
             }
         });
         assert_eq!(client.credential_provider().refresh_count(), 2);
+    }
+
+    #[test]
+    fn md5_digest_matches_rfc1321_vectors() {
+        assert_eq!(
+            hex::encode(md5_digest(b"")),
+            "d41d8cd98f00b204e9800998ecf8427e"
+        );
+        assert_eq!(
+            hex::encode(md5_digest(b"abc")),
+            "900150983cd24fb0d6963f7d28e17f72"
+        );
+        assert_eq!(
+            hex::encode(md5_digest(b"message digest")),
+            "f96b697d7cb7938d525a2f31aaf161d0"
+        );
+        assert_eq!(
+            hex::encode(md5_digest(
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+            )),
+            "d174ab98d277d9f5a5611c2c9f419d9f"
+        );
+    }
+
+    #[test]
+    fn delete_objects_xml_and_response_parser() {
+        let keys = vec!["a/b&c.ltx".to_string(), "a/<d>.ltx".to_string()];
+        let xml = String::from_utf8(build_delete_objects_xml(&keys)).unwrap();
+        assert!(xml.contains("<Quiet>true</Quiet>"));
+        assert!(xml.contains("<Key>a/b&amp;c.ltx</Key>"));
+        assert!(xml.contains("<Key>a/&lt;d&gt;.ltx</Key>"));
+
+        assert!(matches!(
+            parse_delete_objects_response(
+                "<DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"></DeleteResult>"
+            )
+            .unwrap(),
+            BatchDeleteOutcome::Complete
+        ));
+        assert!(matches!(
+            parse_delete_objects_response(
+                "<DeleteResult><Error><Key>a.ltx</Key><Code>NoSuchKey</Code><Message>gone</Message></Error></DeleteResult>"
+            )
+            .unwrap(),
+            BatchDeleteOutcome::Complete
+        ));
+        match parse_delete_objects_response(
+            "<DeleteResult><Error><Key>b.ltx</Key><Code>SlowDown</Code><Message>throttle</Message></Error></DeleteResult>",
+        )
+        .unwrap()
+        {
+            BatchDeleteOutcome::PartialRetryable(retry) => assert_eq!(retry, vec!["b.ltx"]),
+            BatchDeleteOutcome::Complete => panic!("expected retryable partial error"),
+        }
+        let err = parse_delete_objects_response(
+            "<DeleteResult><Error><Key>c.ltx</Key><Code>AccessDenied</Code><Message>denied</Message></Error></DeleteResult>",
+        )
+        .unwrap_err();
+        assert!(matches!(err, S3Error::Status { status: 403, .. }));
+        assert!(parse_delete_objects_response("<html>502</html>").is_err());
+    }
+
+    #[test]
+    fn blocking_delete_objects_batches_and_falls_back_on_501() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Batch POST /my-bucket?delete= deletes 5 keys in ONE HTTP request!
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let post_hits = Arc::new(AtomicUsize::new(0));
+        let post_hits_srv = Arc::clone(&post_hits);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(1).flatten() {
+                let mut s = stream;
+                let mut buf = [0u8; 8192];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(req.starts_with("POST /my-bucket?delete="), "req: {req}");
+                let lower = req.to_ascii_lowercase();
+                assert!(lower.contains("content-md5:"), "missing content-md5: {req}");
+                assert!(req.contains("<Key>k/1.ltx</Key>"));
+                assert!(req.contains("<Key>k/5.ltx</Key>"));
+                post_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let body = "<DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"></DeleteResult>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let client = BlockingS3Client::new(cfg(&format!("http://{addr}"), true)).unwrap();
+        let keys: Vec<String> = (1..=5).map(|i| format!("k/{i}.ltx")).collect();
+        client.delete_objects(&keys).unwrap();
+        assert_eq!(post_hits.load(Ordering::SeqCst), 1);
+
+        // 2. Endpoint returning 501 on POST /?delete cleanly falls back to parallel single DELETEs!
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let single_deletes = Arc::new(AtomicUsize::new(0));
+        let single_deletes_srv = Arc::clone(&single_deletes);
+        std::thread::spawn(move || {
+            for stream in listener2.incoming().take(5).flatten() {
+                let sd = Arc::clone(&single_deletes_srv);
+                std::thread::spawn(move || {
+                    let mut s = stream;
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("POST ") {
+                        let _ = s.write_all(
+                            b"HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    } else if req.starts_with("DELETE ") {
+                        sd.fetch_add(1, Ordering::SeqCst);
+                        let _ = s.write_all(
+                            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                });
+            }
+        });
+
+        let client2 = BlockingS3Client::new(cfg(&format!("http://{addr2}"), true)).unwrap();
+        let keys2: Vec<String> = (1..=4).map(|i| format!("fb/{i}.ltx")).collect();
+        client2.delete_objects(&keys2).unwrap();
+        assert_eq!(single_deletes.load(Ordering::SeqCst), 4);
     }
 }
