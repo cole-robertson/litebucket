@@ -22,6 +22,10 @@ use napi_derive::napi;
 // symbols in the `.node` shared library.
 pub use litebucket_ext::{sqlite3_extension_init, sqlite3_litebucket_init};
 
+/// `litebucket-worker` loads this file and calls it.
+#[used]
+static _KEEP_WORKER_SYMBOL: unsafe extern "C" fn() -> c_int = litebucket_ext::litebucket_worker_main;
+
 #[used]
 static _KEEP_SQLITE_EXT_SYMBOLS: [unsafe extern "C" fn(
     *mut std::ffi::c_void,
@@ -333,7 +337,7 @@ pub fn last_error() -> Option<String> {
     litebucket_vfs::last_vfs_error()
 }
 
-/// Start an in-process Gear 1 WAL replicator pool from JSON configuration.
+/// Start a Gear 1 WAL replicator pool from JSON configuration, in a process of its own.
 /// Returns a positive handle ID.
 #[napi]
 pub fn replicate_start(config_json: String) -> Result<i64> {

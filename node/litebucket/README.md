@@ -44,7 +44,9 @@ new SpeculativeRunner(run).run(process.execPath, 'job.mjs');
 
 In the child, use `openDatabase(process.env.DATABASE_URL)`. The runner sets `LITEBUCKET_SPECULATIVE=1`. Use `deferSideEffect` from `litebucket/adapters` in the transaction for effects such as webhooks. The runner does not intercept network calls.
 
-## Persistent Disk Mode (In-Process WAL Replicator, Zero Sidecar)
+## Persistent Disk Mode (WAL Replicator)
+
+The replicator runs in a small process of its own, `litebucket-worker`, and ends with your app. It never opens your database inside your app's process, because SQLite's locks would not survive that. If it dies, it is started again, and the status counts that in `worker_restarts`.
 
 ```js
 import { DatabaseSync } from 'node:sqlite';

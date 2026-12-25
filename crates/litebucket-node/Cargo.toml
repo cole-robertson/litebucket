@@ -17,6 +17,7 @@ napi-build = "2"
 litebucket-cas = { path = "../litebucket-cas" }
 litebucket-ext = { path = "../litebucket-ext" }
 litebucket-vfs = { path = "../litebucket-vfs" }
-napi = { version = "3", default-features = false, features = ["napi4"] }
+# `dyn-symbols`: `litebucket-worker` loads this addon too, and there is no Node in it.
+napi = { version = "3", default-features = false, features = ["napi4", "dyn-symbols"] }
 napi-derive = "3"
 serde_json.workspace = true

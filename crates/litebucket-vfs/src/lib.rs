@@ -74,7 +74,7 @@ pub use overlay_store::{OverlayHeader, OverlayPageStore, OverlayStore};
 pub use page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, SnapshotChunk};
 pub use runner::SpeculativeRunner;
 pub use rusqlite;
-pub use vfs::overlay::{OverlayOptions, OverlaySession};
+pub use vfs::overlay::{CREATE_ELSEWHERE, OverlayOptions, OverlaySession};
 pub use vfs::{
     CompactGcReport, DEFAULT_HOTLIST_MAX_PAGES, DeepVerifyReport, DefaultVfsDefaults,
     MAX_HOT_PAGE_RANGES, MAX_HOT_PAGES_TOTAL, PullReport, PushIntegrityCheck, PushOptions,

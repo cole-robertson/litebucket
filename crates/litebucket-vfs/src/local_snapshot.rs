@@ -6,6 +6,10 @@
 //! descriptor of a SQLite connection: SQLite keeps it open until the last lock on the file is
 //! gone. (`-wal` files carry no locks, so opening and closing those is fine.)
 //!
+//! That protects connections of *our* copy of SQLite only. An app with a copy of its own in the same
+//! process would still lose its locks, so nothing here may run there. The Ruby, Python and Node
+//! packages run it in `litebucket-worker` instead, see `worker.rs` in `litebucket-ext`.
+//!
 //! What makes the copy one state of the database:
 //!
 //! - **WAL mode.** A read transaction is open from before the first byte is read until

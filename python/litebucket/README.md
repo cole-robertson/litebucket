@@ -49,7 +49,9 @@ app = FastAPI()
 app.add_middleware(WriteForwardingMiddleware, prefix="myapp/primary")
 ```
 
-## Persistent Disk Mode (In-Process Gear 1 WAL Replicator)
+## Persistent Disk Mode (Gear 1 WAL Replicator)
+
+The replicator runs in a small process of its own, `litebucket-worker`, and ends with your app. It never opens your database inside your app's process, because SQLite's locks would not survive that. If it dies, it is started again, and the status counts that in `worker_restarts`.
 
 ```python
 import sqlite3

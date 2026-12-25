@@ -99,7 +99,7 @@ jobs:
         with:
           node-version: "24"
       - name: Build release litebucket-node native addon
-        run: cargo build --release -p litebucket-node
+        run: cargo build --release -p litebucket-node -p litebucket-ext
       - name: Run Node.js 24 node:sqlite VFS, middleware, worker_threads, multi-process & WAL tests
         working-directory: node/litebucket
         run: npm test

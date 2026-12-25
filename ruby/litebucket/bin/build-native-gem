@@ -42,7 +42,8 @@ mkdir -p "$STAGE_DIR" "$OUT_DIR"
 trap 'rm -rf "$GEM_DIR/lib/litebucket/native"' EXIT
 
 cp "$SRC_LIB" "$STAGE_DIR/$LIB_NAME"
-chmod 755 "$STAGE_DIR/$LIB_NAME"
+cp "$(dirname "$SRC_LIB")/litebucket-worker" "$STAGE_DIR/"
+chmod 755 "$STAGE_DIR/$LIB_NAME" "$STAGE_DIR/litebucket-worker"
 
 (
   cd "$GEM_DIR"

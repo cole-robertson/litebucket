@@ -20,8 +20,8 @@ Gem::Specification.new do |spec|
   native_platform = ENV["LITEBUCKET_PLATFORM"].to_s.strip
   if !native_platform.empty?
     spec.platform = Gem::Platform.new(native_platform)
-    native_files  = Dir["lib/litebucket/native/#{native_platform}/liblitebucket.{so,dylib}"]
-    raise "Missing prebuilt liblitebucket binary for platform #{native_platform}" if native_files.empty?
+    native_files  = Dir["lib/litebucket/native/#{native_platform}/{liblitebucket.{so,dylib},litebucket-worker}"]
+    raise "Missing prebuilt liblitebucket or litebucket-worker for platform #{native_platform}" if native_files.size < 2
 
     spec.files = base_files + native_files
   else
