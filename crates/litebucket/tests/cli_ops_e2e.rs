@@ -63,6 +63,7 @@ impl MockS3 {
                     .put(s3_put_object)
                     .delete(s3_delete_object),
             )
+            .layer(axum::extract::DefaultBodyLimit::disable())
             .with_state(self);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1237,5 +1238,8 @@ fn cli_local_native_branching_column_merge_pr_and_invariants_zero_s3_creds() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+#[cfg(unix)]
+#[path = "support/live_app.rs"]
+mod live_app;
 #[path = "support/overlay_s3.rs"]
 mod overlay_s3;

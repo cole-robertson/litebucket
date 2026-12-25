@@ -70,6 +70,8 @@ pub struct RestoreBarrierHooks<'a> {
     pub on_after_exclusive_lock: Option<&'a dyn Fn()>,
     pub on_after_pre_checkpoint: Option<&'a dyn Fn()>,
     pub on_after_backup_before_release: Option<&'a dyn Fn()>,
+    /// After the last checkpoint, right before the lock goes.
+    pub on_before_release: Option<&'a dyn Fn()>,
 }
 
 /// Options controlling fenced point-in-time restoration (P0-04).
@@ -4020,6 +4022,10 @@ impl LocalBranchRepo {
             &dst_conn,
             Some(&format!("restore:{rev_id}")),
         )?;
+
+        if let Some(cb) = hooks.on_before_release {
+            cb();
+        }
 
         let _ = dst_conn.execute_batch("PRAGMA locking_mode = NORMAL;");
         drop(dst_conn);

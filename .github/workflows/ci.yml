@@ -49,6 +49,7 @@ jobs:
           --test open_race
           --test paused_writer
           --test replicator_late_put
+          --test restore_live
           --test roadmap_features
           --test shortened_database
           --test shutdown_drain
@@ -56,6 +57,20 @@ jobs:
           --test takeover
       - name: Rustdoc (-D warnings)
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+      - name: No raw open of a file that SQLite may have open
+        # Closing it drops SQLite's locks on it, and others then write to the database or delete its WAL.
+        # Use `borrow_main_file`, or say in a `// raw open: ` comment right above why it is another file.
+        run: |
+          for file in local_branch local_snapshot logical wal_replicator; do
+            perl -ne '
+              last if /^mod tests \{/;
+              $said = $. if m{// raw open: };
+              if (/\b(File::(open|create)|OpenOptions::new|fs::(copy|read|read_to_string|write))\(/ && !/wal_path/ && $. > $said + 3) {
+                print "$ARGV:$.: $_"; $bad = 1;
+              }
+              END { exit $bad }' crates/litebucket-vfs/src/$file.rs || failed=1
+          done
+          exit ${failed:-0}
 
   test-dst-mutants:
     name: 10-World DST (500 seeds) & 28 Mutants
