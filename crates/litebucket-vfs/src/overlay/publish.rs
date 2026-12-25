@@ -107,21 +107,36 @@ pub(crate) fn protect_late_pins<'a>(
     Ok(guard)
 }
 
+/// Objects that running collectors have announced they may delete.
+pub(in crate::vfs) fn retiring_keys(
+    store: &dyn BlockingObjectStore,
+    owner: &str,
+) -> Result<HashSet<String>, VfsError> {
+    let mut keys = HashSet::new();
+    for obj in store.list_prefix(&format!("{owner}snapshots/{RETIRING}"))? {
+        match store.get_object(&obj.key) {
+            Ok(marker) => {
+                keys.extend(serde_json::from_slice::<Vec<String>>(&marker.body).map_err(invalid)?);
+            }
+            // That collector finished between the two requests.
+            Err(S3Error::NotFound(_)) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(keys)
+}
+
 pub(in crate::vfs) fn verify_pin(
     store: &dyn BlockingObjectStore,
     owner: &str,
     keys: &[String],
 ) -> Result<(), VfsError> {
     let snapshots = format!("{owner}snapshots/");
-    let expected: HashSet<_> = keys.iter().map(String::as_str).collect();
-    for obj in store.list_prefix(&format!("{snapshots}{RETIRING}"))? {
-        let retiring: Vec<String> =
-            serde_json::from_slice(&store.get_object(&obj.key)?.body).map_err(invalid)?;
-        if retiring.iter().any(|k| expected.contains(k.as_str())) {
-            return Err(invalid(
-                "snapshot being retired by GC, retry after compaction",
-            ));
-        }
+    let retiring = retiring_keys(store, owner)?;
+    if keys.iter().any(|k| retiring.contains(k)) {
+        return Err(invalid(
+            "snapshot being retired by GC, retry after compaction",
+        ));
     }
     let present: HashSet<_> = store
         .list_prefix(&snapshots)?

@@ -4,6 +4,7 @@ use litebucket_vfs::{VfsMutantHooks, WalReplicatorMutantHooks};
 use crate::sim_s3::SimFaultConfig;
 use crate::world_batched::run_batched_world;
 use crate::world_chunked_large::run_chunked_large_world;
+use crate::world_forced_push::run_forced_push_world;
 use crate::world_lease::run_lease_world;
 use crate::world_pooled_chaos::run_pooled_chaos_world;
 use crate::world_vfs::run_vfs_world;
@@ -318,6 +319,38 @@ pub fn run_mutation_suite(seed_start: u64, seed_count: usize) -> Vec<MutantResul
                 ..Default::default()
             };
             run_wal_replicator_world(seed, 35, base_faults, m, false)
+        },
+    ));
+
+    // 20. `push --force` deletes the old database before it uploads the new one -> a push that dies
+    //     leaves nothing, and live branches lose their chunks!
+    results.push(eval_mutant(
+        "push_deletes_first",
+        "forced_push",
+        seed_start,
+        seed_count,
+        |seed| {
+            let m = VfsMutantHooks {
+                push_deletes_first: true,
+                ..Default::default()
+            };
+            run_forced_push_world(seed, 40, base_faults, m, false)
+        },
+    ));
+
+    // 21. `push --force` reuses chunks without pinning them -> another process that compacts, but
+    //     commits nothing, removes one between the check and the commit!
+    results.push(eval_mutant(
+        "push_skips_pin",
+        "forced_push",
+        seed_start,
+        seed_count,
+        |seed| {
+            let m = VfsMutantHooks {
+                push_skips_pin: true,
+                ..Default::default()
+            };
+            run_forced_push_world(seed, 80, base_faults, m, false)
         },
     ));
 

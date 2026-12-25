@@ -33,6 +33,20 @@ pub struct SnapshotChunk {
     /// (enables O(1) whole-database `db_checksum` calculation across untouched CoW chunks!).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checksum: Option<u64>,
+    /// Lets `push --force` skip a chunk the bucket already holds. Releases that do not know the
+    /// field drop it, and such a chunk is simply uploaded again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<ChunkIdentity>,
+}
+
+/// What a chunk contains, and which object holds it. `checksum` is a CRC, which anyone who can
+/// write a row can make collide, so it never decides that two chunks are the same.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChunkIdentity {
+    /// SHA-256 of the plaintext pages, keyed with the data key when the chunk is encrypted.
+    pub sha256: String,
+    /// ETag the store returned for the upload.
+    pub etag: String,
 }
 
 /// Resolved byte-range location of a single SQLite page in S3/R2.
@@ -355,6 +369,7 @@ mod tests {
                 data_offset: 64 + (chunk_pages as u64) * 4,
                 encrypted: false,
                 checksum: None,
+                identity: None,
             })
             .collect();
 
