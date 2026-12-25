@@ -101,6 +101,8 @@ pub struct WalReplicatorMutantHooks {
     /// Remember the modification time of the main file without waiting until the next write is
     /// sure to change it.
     pub trust_fresh_stamps: bool,
+    /// Forget uploads that got no answer once a look at the bucket finds nothing.
+    pub forget_unanswered_puts: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -709,6 +711,16 @@ struct PendingAmbiguousPut {
     hash_update: Option<AmbiguousPageHashUpdate>,
 }
 
+/// What the bucket holds for the transaction after our last one, if we have uploads for it that got
+/// no answer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NextTransaction {
+    /// Nothing yet, or we have no such upload.
+    Missing,
+    Ours,
+    SomebodyElses,
+}
+
 /// Hardened incremental SQLite WAL-frame replicator shipping native LiteBucket `LTX1` frames to S3/R2.
 pub struct WalReplicator {
     store: Arc<dyn BlockingObjectStore>,
@@ -732,10 +744,10 @@ pub struct WalReplicator {
     last_main_mtime_and_len: Option<(u64, u64)>,
     /// SQLite Page 1 File Change Counter (bytes 24..28) from our last durably synced state.
     last_synced_change_counter: Option<u32>,
-    /// Tracks an in-doubt `(txid, payload_crc64)` when a PUT fails with a transient 503/network
-    /// error so the next `sync_once()` distinguishes our own landed PUT from a competing writer's
-    /// 412 fence!
-    pending_ambiguous_put: Option<PendingAmbiguousPut>,
+    /// Uploads of the next transaction that got no answer, oldest first. Any of them may still
+    /// arrive, at any time, until that transaction is there. Then we must know our own one from a
+    /// competing writer's.
+    unanswered_puts: Vec<PendingAmbiguousPut>,
     txids_since_compact: u64,
     /// Shared per-prefix singleflight guard ensuring at most one detached background compaction
     /// runs at a time when `config.async_compact` is enabled.
@@ -825,7 +837,7 @@ impl WalReplicator {
             restarted_wal: None,
             last_main_mtime_and_len: None,
             last_synced_change_counter: None,
-            pending_ambiguous_put: None,
+            unanswered_puts: Vec::new(),
             txids_since_compact: 0,
             compacting_in_flight: Arc::new(AtomicBool::new(false)),
             bg_compaction_count: Arc::new(AtomicU64::new(0)),
@@ -1460,6 +1472,120 @@ impl WalReplicator {
         }
     }
 
+    fn remember_unanswered_put(&mut self, put: PendingAmbiguousPut) {
+        // An outage can last for hours. One that is older than this many attempts has long arrived,
+        // or never will.
+        const MOST: usize = 1000;
+        for older in &mut self.unanswered_puts {
+            // As large as the database is long. Without them, the next comparison starts afresh.
+            older.hash_update = None;
+        }
+        if self.unanswered_puts.len() == MOST {
+            self.unanswered_puts.remove(0);
+        }
+        self.unanswered_puts.push(put);
+    }
+
+    /// Find out whether the next transaction is in the bucket by now, and whose it is. If one of our
+    /// uploads without an answer has arrived, go on from there.
+    fn settle_unanswered_puts(&mut self) -> Result<NextTransaction, VfsError> {
+        let next_txid = self.current_txid + 1;
+        // Once a transaction is there, others for the same txid are refused when they arrive.
+        self.unanswered_puts.retain(|put| put.txid == next_txid);
+        if self.unanswered_puts.is_empty() {
+            return Ok(NextTransaction::Missing);
+        }
+        let key = format!("{}ltx/{next_txid:016x}.ltx", prefix_slash(&self.prefix));
+        let header = match self.store.get_range(&key, 0, (LTX_HEADER_SIZE - 1) as u64) {
+            Ok(bytes) => LtxHeader::decode(&bytes)?,
+            Err(S3Error::NotFound(_)) => {
+                if self.mutants.forget_unanswered_puts {
+                    self.unanswered_puts.clear();
+                }
+                return Ok(NextTransaction::Missing);
+            }
+            Err(e) => return Err(VfsError::S3(e)),
+        };
+        let mut ours = std::mem::take(&mut self.unanswered_puts)
+            .into_iter()
+            .filter(|put| put.expected_crc == header.payload_crc64);
+        // Attempts with the same content are the same transaction. The newest knows most.
+        match ours.next_back() {
+            Some(landed) => {
+                self.adopt_put(landed);
+                Ok(NextTransaction::Ours)
+            }
+            None => Ok(NextTransaction::SomebodyElses),
+        }
+    }
+
+    /// Our own upload of this transaction is in the bucket, although nobody told us at the time.
+    fn adopt_put(&mut self, landed: PendingAmbiguousPut) {
+        match landed.hash_update {
+            Some(AmbiguousPageHashUpdate::Full(sp)) => {
+                self.synced_page_hashes = Some(sp);
+            }
+            Some(AmbiguousPageHashUpdate::Delta {
+                expected_prev_txid,
+                page_size,
+                commit_pages,
+                dirty,
+            }) => {
+                if let Some(ref mut sp) = self.synced_page_hashes {
+                    if sp.txid == expected_prev_txid && sp.page_size == page_size {
+                        let target_len = commit_pages as usize;
+                        if target_len > sp.hashes.len() {
+                            let zero_hash =
+                                page_content_hash16(&vec![0u8; page_size as usize]);
+                            sp.hashes.resize(target_len, zero_hash);
+                        } else if target_len < sp.hashes.len() {
+                            sp.hashes.truncate(target_len);
+                        }
+                        for (pg, h) in dirty {
+                            if pg >= 1 && (pg as usize) <= sp.hashes.len() {
+                                sp.hashes[(pg - 1) as usize] = h;
+                            }
+                        }
+                        sp.txid = landed.txid;
+                    } else {
+                        self.synced_page_hashes = None;
+                    }
+                }
+            }
+            None => {
+                self.synced_page_hashes = None;
+            }
+        }
+        self.current_txid = landed.txid;
+        self.last_commit_pages = landed.commit_pages;
+        self.last_wal_header = landed.next_wal_header;
+        self.synced_wal_frames = landed.next_synced_wal_frames;
+        self.running_wal_cksum = landed.next_running_wal_cksum;
+        self.last_main_mtime_and_len = landed.next_main_stamp;
+        self.last_synced_change_counter = landed.next_cc;
+        let wal_empty_now = std::fs::metadata(wal_path_for(&self.db_path))
+            .map(|m| m.len() == 0)
+            .unwrap_or(true);
+        self.cleanly_truncated = landed.next_cleanly_truncated
+            && wal_empty_now
+            && file_stamp(&self.db_path) == landed.next_main_stamp;
+        self.restarted_wal = None;
+        self.txids_since_compact += 1;
+        if landed.is_full_sync {
+            self.full_sync_count += 1;
+        }
+        if landed.is_delta_reset {
+            self.delta_reset_sync_count += 1;
+        }
+        if self.last_wal_header.is_some() {
+            self.pin_or_advance_read_mark();
+        }
+        self.save_position();
+        if landed.is_full_sync || landed.is_delta_reset {
+            self.save_page_hashes();
+        }
+    }
+
     /// Perform one incremental sync pass:
     /// - First run (empty S3 prefix): bootstraps `txid=1` cleanly from the local DB (+ WAL) and
     ///   pins a SQLite WAL read-mark.
@@ -1470,6 +1596,20 @@ impl WalReplicator {
     /// - Uncontrolled WAL salt rotation / non-WAL file change: safely uploads full committed state
     ///   at `current_txid + 1` so the LTX chain & PITR history remain 100% lossless.
     pub fn sync_once(&mut self) -> Result<WalSyncReport, VfsError> {
+        loop {
+            let result = self.sync_once_inner();
+            // Somebody else got there first, or an earlier upload of ours did, which had not
+            // arrived yet when we looked. In that case, upload what came after it.
+            if matches!(result, Err(VfsError::Fenced))
+                && self.settle_unanswered_puts()? == NextTransaction::Ours
+            {
+                continue;
+            }
+            return result;
+        }
+    }
+
+    fn sync_once_inner(&mut self) -> Result<WalSyncReport, VfsError> {
         if !self.db_path.exists() {
             return Err(VfsError::S3(S3Error::Config(format!(
                 "local sqlite file not found: {}",
@@ -1479,87 +1619,10 @@ impl WalReplicator {
 
         let wal_path = wal_path_for(&self.db_path);
 
-        // Resolve any prior ambiguous 503/network PUT BEFORE uploading a new txid so we never
-        // falsely self-fence with 412 when our own previous PUT actually persisted on S3!
-        if let Some(ambig) = self.pending_ambiguous_put.clone() {
-            let key = format!("{}ltx/{:016x}.ltx", prefix_slash(&self.prefix), ambig.txid);
-            match self.store.get_range(&key, 0, (LTX_HEADER_SIZE - 1) as u64) {
-                Ok(bytes) => {
-                    let hdr = LtxHeader::decode(&bytes)?;
-                    self.pending_ambiguous_put = None;
-                    if hdr.payload_crc64 == ambig.expected_crc {
-                        match ambig.hash_update {
-                            Some(AmbiguousPageHashUpdate::Full(sp)) => {
-                                self.synced_page_hashes = Some(sp);
-                            }
-                            Some(AmbiguousPageHashUpdate::Delta {
-                                expected_prev_txid,
-                                page_size,
-                                commit_pages,
-                                dirty,
-                            }) => {
-                                if let Some(ref mut sp) = self.synced_page_hashes {
-                                    if sp.txid == expected_prev_txid && sp.page_size == page_size {
-                                        let target_len = commit_pages as usize;
-                                        if target_len > sp.hashes.len() {
-                                            let zero_hash =
-                                                page_content_hash16(&vec![0u8; page_size as usize]);
-                                            sp.hashes.resize(target_len, zero_hash);
-                                        } else if target_len < sp.hashes.len() {
-                                            sp.hashes.truncate(target_len);
-                                        }
-                                        for (pg, h) in dirty {
-                                            if pg >= 1 && (pg as usize) <= sp.hashes.len() {
-                                                sp.hashes[(pg - 1) as usize] = h;
-                                            }
-                                        }
-                                        sp.txid = ambig.txid;
-                                    } else {
-                                        self.synced_page_hashes = None;
-                                    }
-                                }
-                            }
-                            None => {
-                                self.synced_page_hashes = None;
-                            }
-                        }
-                        self.current_txid = ambig.txid;
-                        self.last_commit_pages = ambig.commit_pages;
-                        self.last_wal_header = ambig.next_wal_header;
-                        self.synced_wal_frames = ambig.next_synced_wal_frames;
-                        self.running_wal_cksum = ambig.next_running_wal_cksum;
-                        self.last_main_mtime_and_len = ambig.next_main_stamp;
-                        self.last_synced_change_counter = ambig.next_cc;
-                        let wal_empty_now = std::fs::metadata(&wal_path)
-                            .map(|m| m.len() == 0)
-                            .unwrap_or(true);
-                        self.cleanly_truncated = ambig.next_cleanly_truncated
-                            && wal_empty_now
-                            && file_stamp(&self.db_path) == ambig.next_main_stamp;
-                        self.restarted_wal = None;
-                        self.txids_since_compact += 1;
-                        if ambig.is_full_sync {
-                            self.full_sync_count += 1;
-                        }
-                        if ambig.is_delta_reset {
-                            self.delta_reset_sync_count += 1;
-                        }
-                        if self.last_wal_header.is_some() {
-                            self.pin_or_advance_read_mark();
-                        }
-                        self.save_position();
-                        if ambig.is_full_sync || ambig.is_delta_reset {
-                            self.save_page_hashes();
-                        }
-                    } else {
-                        return Err(VfsError::Fenced);
-                    }
-                }
-                Err(S3Error::NotFound(_)) => {
-                    self.pending_ambiguous_put = None;
-                }
-                Err(e) => return Err(VfsError::S3(e)),
-            }
+        // An upload without an answer may have arrived since. Look before we upload the same frames
+        // again. If there is nothing yet, it can still arrive.
+        if self.settle_unanswered_puts()? == NextTransaction::SomebodyElses {
+            return Err(VfsError::Fenced);
         }
 
         // Discover existing remote head in O(1) S3 calls if we haven't bootstrapped yet (NEVER
@@ -1821,7 +1884,7 @@ impl WalReplicator {
                             .collect(),
                     }
                 });
-                self.pending_ambiguous_put = Some(PendingAmbiguousPut {
+                self.remember_unanswered_put(PendingAmbiguousPut {
                     txid: next_txid,
                     expected_crc,
                     commit_pages,
@@ -2179,7 +2242,7 @@ impl WalReplicator {
                 let len = ltx_bytes.len();
                 if let Err(e) = self.store.put_if_none_match(&key, ltx_bytes) {
                     if !matches!(e, S3Error::PreconditionFailed(_)) {
-                        self.pending_ambiguous_put = Some(PendingAmbiguousPut {
+                        self.remember_unanswered_put(PendingAmbiguousPut {
                             txid: target_txid,
                             expected_crc,
                             commit_pages,
@@ -2281,7 +2344,7 @@ impl WalReplicator {
                             hashes,
                         })
                     });
-                    self.pending_ambiguous_put = Some(PendingAmbiguousPut {
+                    self.remember_unanswered_put(PendingAmbiguousPut {
                         txid: target_txid,
                         expected_crc,
                         commit_pages,
@@ -2548,7 +2611,7 @@ impl WalReplicator {
                             hashes,
                         })
                     });
-                    self.pending_ambiguous_put = Some(PendingAmbiguousPut {
+                    self.remember_unanswered_put(PendingAmbiguousPut {
                         txid: target_txid,
                         expected_crc,
                         commit_pages,
