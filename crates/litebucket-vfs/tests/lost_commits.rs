@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3Metrics, S3MetricsSnapshot};
 use litebucket_vfs::{
-    S3SqliteDb, S3VfsOptions, SyncMode, VfsError, flush_prefix, flush_staged_prefix_or_all,
-    try_flush_all_open_dbs,
+    S3SqliteDb, S3VfsOptions, SyncMode, VfsError, flush_all_open_dbs, flush_prefix, flush_staged_dbs,
+    flush_staged_prefix_or_all, try_flush_all_open_dbs,
 };
 use parking_lot::Mutex;
 
@@ -99,6 +99,8 @@ fn open(name: &str) -> (Arc<Bucket>, String, S3SqliteDb) {
     let mut opts = S3VfsOptions::new(&prefix);
     opts.sync_mode = SyncMode::Batched;
     opts.flush_interval_ms = 10;
+    opts.flush_max_pages = 16;
+    opts.snapshot_chunk_pages = 64;
     let db = S3SqliteDb::open_with_store(bucket.clone(), opts).unwrap();
     db.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY);").unwrap();
     db.flush().unwrap();
@@ -108,7 +110,7 @@ fn open(name: &str) -> (Arc<Bucket>, String, S3SqliteDb) {
 /// Another process takes over: it publishes the transaction that this one would publish next.
 fn take_over(bucket: &Arc<Bucket>, prefix: &str) {
     let rival = S3SqliteDb::open_with_store(bucket.clone(), S3VfsOptions::new(prefix)).unwrap();
-    rival.conn().execute_batch("INSERT INTO t VALUES (1000)").unwrap();
+    rival.conn().execute_batch("INSERT INTO t SELECT max(ifnull(max(id), 0), 999) + 1 FROM t").unwrap();
 }
 
 /// Commit a row, and wait until the background uploader has hit the fence and dropped it.
@@ -255,7 +257,7 @@ fn the_next_transaction_is_only_about_itself() {
 fn lose_one_then_commit_another(db: &mut S3SqliteDb, bucket: &Arc<Bucket>, prefix: &str) {
     take_over(bucket, prefix);
     commit_and_lose(db, 1);
-    db.catch_up().unwrap();
+    db.conn().execute_batch("PRAGMA litebucket_catch_up;").unwrap();
     db.conn().execute("INSERT INTO t VALUES (2)", []).unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     while rows_in_bucket(bucket, prefix) != [2, 1000] {
@@ -307,4 +309,84 @@ fn a_reported_loss_does_not_fail_a_later_commit() {
     db.conn().execute_batch("PRAGMA litebucket_flush;").expect("row 2 is safe");
     flush_prefix(&prefix).expect("row 2 is safe");
     assert_eq!(rows_in_bucket(&bucket, &prefix), [2, 1000]);
+}
+
+/// Many rows in one commit, which then uploads itself. From 64 pages on it goes up in chunks.
+fn commit_many(db: &S3SqliteDb, pages: i64) -> rusqlite::Result<usize> {
+    let rows = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1 * 500)
+                INSERT INTO t SELECT i + 10000 + (SELECT max(id) FROM t) FROM n";
+    db.conn().execute(rows, [pages])
+}
+
+/// Only a flush that reports the loss may end it. Everything else that can happen in between must not.
+#[test]
+fn nothing_but_a_report_ends_a_loss() {
+    type Between = fn(&mut S3SqliteDb, &Arc<Bucket>, &str);
+    let cases: [(&str, Between); 7] = [
+        ("a read", |_, _, _| {}),
+        ("a commit that flushes at once", |db, _, _| assert!(commit_many(db, 20).is_ok())),
+        ("a large commit", |db, _, _| assert!(commit_many(db, 80).is_ok())),
+        ("a commit that fails", |db, bucket, prefix| {
+            take_over(bucket, prefix);
+            commit_many(db, 20).expect_err("another writer was faster");
+            db.conn().execute_batch("PRAGMA litebucket_catch_up;").unwrap();
+        }),
+        ("the handle opens a new connection", |db, bucket, prefix| {
+            take_over(bucket, prefix);
+            assert!(db.catch_up().unwrap() > 0);
+        }),
+        ("a flush that only logs errors", |_, _, _| {
+            flush_staged_dbs();
+            flush_all_open_dbs();
+        }),
+        ("a loss reported for another database", |db, _, _| {
+            let (bucket, prefix, other) = open("another-database");
+            take_over(&bucket, &prefix);
+            commit_and_lose(&other, 1);
+            other.flush().expect_err("lost");
+            db.conn().query_row("SELECT count(*) FROM t", [], |_| Ok(())).unwrap();
+        }),
+    ];
+    type Flush = fn(&S3SqliteDb) -> bool;
+    let ways: [(&str, Flush); 2] = [
+        ("pragma", |db| db.conn().execute_batch("PRAGMA litebucket_flush;").is_ok()),
+        ("handle", |db| db.flush().is_ok()),
+    ];
+    let _alone = ALL_DATABASES.lock();
+    let mut silent = Vec::new();
+    for (i, (between_name, between)) in cases.into_iter().enumerate() {
+        for (way, flush) in ways {
+            let (bucket, prefix, mut db) = open(&format!("between-{i}-{way}"));
+            take_over(&bucket, &prefix);
+            commit_and_lose(&db, 1);
+            db.conn().execute_batch("PRAGMA litebucket_catch_up;").unwrap();
+            between(&mut db, &bucket, &prefix);
+            db.conn().query_row("SELECT count(*) FROM t", [], |_| Ok(())).unwrap();
+            if flush(&db) {
+                silent.push(format!("{between_name} ({way})"));
+            }
+        }
+    }
+    assert!(silent.is_empty(), "row 1 is gone, and a flush said OK after: {silent:?}");
+}
+
+/// A report covers what was committed before it, not the transaction that is still open.
+#[test]
+fn a_loss_after_the_report_is_reported_too() {
+    for way in ["pragma", "handle"] {
+        let flush = |db: &S3SqliteDb| match way {
+            "pragma" => db.conn().execute_batch("PRAGMA litebucket_flush;").map_err(VfsError::from),
+            _ => db.flush().map(drop),
+        };
+        let (bucket, prefix, db) = open(&format!("open-transaction-{way}"));
+        take_over(&bucket, &prefix);
+        commit_and_lose(&db, 1);
+        db.conn().execute_batch("PRAGMA litebucket_catch_up; BEGIN; INSERT INTO t VALUES (2);").unwrap();
+        flush(&db).expect_err("row 1 is lost");
+        take_over(&bucket, &prefix);
+        db.conn().execute_batch("COMMIT").unwrap();
+        wait_until_lost(&db);
+        db.conn().query_row("SELECT count(*) FROM t", [], |_| Ok(())).unwrap();
+        flush(&db).expect_err("row 2 is lost too");
+    }
 }
