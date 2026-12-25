@@ -147,6 +147,7 @@ impl StrictGroupPhase<'_> {
             let n = 2 + rng.gen_range(WRITERS - 1);
             let label = format!("STRICT_GROUP round={round} fate={fate:?} writers={n}");
             tally[0] += 1;
+            let sound_so_far = violations.len();
 
             // Everybody is up to date and, with leases, this process holds it.
             us.writers[0]
@@ -196,7 +197,10 @@ impl StrictGroupPhase<'_> {
                         let _ = tx.send((w, told_ok));
                     });
                     if w == 0 {
-                        s3.wait_ltx_put_entered();
+                        // It never gets there if an earlier round left a broken database behind.
+                        if !until(|| s3.ltx_put_entered()) {
+                            violations.push(format!("{label}: WRITER_0_DID_NOT_UPLOAD"));
+                        }
                     } else if !until(|| db.stats().staged_commits == w as u64) {
                         violations.push(format!("{label}: WRITER_{w}_DID_NOT_JOIN"));
                     }
@@ -320,8 +324,8 @@ impl StrictGroupPhase<'_> {
                 }
             }
             trace.record(format!("{label} results={results:?} rows={}", durable.len()));
-            if violations.len() >= 5 {
-                return Ok(());
+            if violations.len() > sound_so_far {
+                return Ok(()); // everything after this would only be noise
             }
         }
         match self.cold(s3) {

@@ -101,6 +101,11 @@ impl SimulatedS3 {
         }
     }
 
+    /// Whether the armed `/ltx/` `put_if_none_match` call is being held right now.
+    pub fn ltx_put_entered(&self) -> bool {
+        self.put_gate.lock().entered
+    }
+
     /// Atomically release the currently paused PUT AND arm a pause for the very next PUT!
     pub fn release_and_rearm_ltx_put_pause(&self) {
         let mut g = self.put_gate.lock();
