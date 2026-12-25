@@ -324,8 +324,9 @@ pub(crate) fn main_file(conn: &Connection) -> Result<(*mut ffi::sqlite3_file, &f
 }
 
 /// SQLite's own descriptor of the main file of `conn`, on loan: for what SQLite's methods cannot do
-/// (reflinks, extent maps), without opening the file ourselves. It is never closed here, and its
-/// position does not matter to SQLite.
+/// (reflinks, extent maps), without opening the file ourselves. It is never closed here. Reading may move
+/// its position: SQLite uses `pread` and `pwrite` on Linux and macOS (`USE_PREAD` in its `os_unix.c`),
+/// and elsewhere seeks before each read and write.
 ///
 /// SQLite has no call for this. The descriptor is read from the start of its `unixFile`, and used only
 /// if the pointer before it is the VFS that made it and it is the file at the path of `conn`. `None`
