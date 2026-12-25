@@ -77,6 +77,16 @@ module LiteBucket
       at_exit { LiteBucket.begin_shutdown_drain! }
     end
 
+    # Solid Queue ends the processes that it forks with `exit!`, which skips `at_exit`.
+    # In `async` mode they are threads of this process, which drains when it ends itself.
+    config.after_initialize do
+      app = Process.pid
+      drain = proc { LiteBucket.begin_shutdown_drain! unless Process.pid == app }
+      %i[on_exit on_worker_exit on_dispatcher_exit on_scheduler_exit].each do |hook|
+        ::SolidQueue.public_send(hook, &drain) if defined?(::SolidQueue) && ::SolidQueue.respond_to?(hook)
+      end
+    end
+
     rake_tasks do
       load File.expand_path("../tasks/litebucket.rake", __dir__)
     end
