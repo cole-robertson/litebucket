@@ -17579,6 +17579,26 @@ mod tests {
             others.iter().for_each(|&other| clean(&store, other));
             check(&store, &format!("{case}: killed, then the others"));
         }
+
+        // One merges 2 to 18. The other had still seen 18 on its own, and merges 18 to 29. The next cleanup finds
+        // the first merged upload covered at its end, but only there: 2 to 17 are in no other one.
+        let merged = |from: u64, to: u64, window, hourly| {
+            let view = bucket(&all);
+            view.objects.write().retain(|k, _| k.contains("/ltx/") && (from..=to).contains(&parse_txid_from_key(k).unwrap()));
+            clean(&view, (to, window, hourly));
+            let objects = view.objects.read().clone();
+            assert_eq!(objects.len(), 1, "{from} to {to}: {:?}", objects.keys());
+            objects
+        };
+        let store = bucket(&all);
+        store.objects.write().retain(|k, _| !k.contains("/ltx/") || !(2..=28).contains(&parse_txid_from_key(k).unwrap()));
+        store.objects.write().extend(merged(2, 18, 64, false));
+        store.objects.write().extend(merged(18, 29, 4, true));
+        check(&store, "covered only at its end");
+        for cutoff in [30, 40, 50, 66] {
+            clean(&store, (cutoff, 64, true));
+            check(&store, &format!("covered only at its end, after a cleanup up to {cutoff}"));
+        }
         assert!(refused.is_empty(), "{} refused:\n{}", refused.len(), refused.join("\n"));
     }
 
