@@ -119,6 +119,10 @@ pub enum VfsError {
     Backpressure,
 }
 
+fn busy(why: &str) -> VfsError {
+    VfsError::Sqlite(rusqlite::Error::SqliteFailure(ffi::Error::new(ffi::SQLITE_BUSY), Some(why.into())))
+}
+
 /// Maximum number of coalesced `[start_pgno, count]` runs allowed in `SnapshotManifest::hot_page_ranges`.
 pub const MAX_HOT_PAGE_RANGES: usize = 4_096;
 /// Maximum total pages allowed in `SnapshotManifest::hot_page_ranges` (32,768 × 4 KB = 128 MiB).
@@ -1065,6 +1069,7 @@ pub struct VfsMutantHooks {
     pub skip_spill_overwrite_update: bool,
     pub skip_cache_update_when_staged: bool,
     pub skip_batched_should_flush_rollback_suppression: bool,
+    pub catch_up_under_staged: bool,
     pub skip_rekey_hotlist_clamp: bool,
     pub disable_branch_pin_protection: bool,
 }
@@ -2481,7 +2486,14 @@ impl DbInner {
     /// Uses server-side `start-after` on S3/R2 so retained PITR history is never re-listed.
     /// If another container compacted & GC'd intermediate LTX files since our last sync (creating a
     /// txid gap), transparently reloads the latest compacted snapshot via `load_initial_index()`.
+    ///
+    /// Refuses while batched commits wait for their upload. They were built on the state that this
+    /// replaces: moved onto another writer's commit, their upload would take the txid after it without a
+    /// 412, and leave trees made of two histories.
     fn catch_up_inner(&mut self) -> Result<u64, VfsError> {
+        if self.has_unflushed() {
+            return Err(busy("cannot catch up while commits wait for their upload: flush them first"));
+        }
         self.catch_up_inner_opts(false)
     }
 
@@ -3283,6 +3295,11 @@ impl DbInner {
 
     fn has_staged(&self) -> bool {
         !self.staged_pages.is_empty() || self.staged_commit_pages.is_some()
+    }
+
+    /// Some commit is acknowledged and not in the bucket yet.
+    fn has_unflushed(&self) -> bool {
+        (self.has_staged() || !self.flushing_pages.is_empty()) && !self.mutant_hooks.catch_up_under_staged
     }
 
     fn check_not_behind_compacted_snapshot(
@@ -7014,10 +7031,10 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
             local_path.display()
         ))));
     }
-    // Checkpoint any WAL frames into the main DB file, verify integrity, collect schema root pages
-    // for the 1-RTT boot_pack, and HOLD a read transaction across streaming so concurrent
-    // writers/checkpoints cannot mutate pages mid-push!
-    let (_read_conn, schema_root_pages) = {
+    // Checkpoint any WAL frames into the main DB file and verify integrity. Commits that land
+    // after this are read from the WAL by the snapshot below. This connection closes last, so that
+    // SQLite tidies up the `-wal` and `-shm` files of a database nobody else has open.
+    let _conn = {
         let conn = open_local_sqlite(local_path)?;
         let _ = conn.busy_timeout(Duration::from_millis(250));
         // Avoid thrashing SQLite's default 2 MB page cache when checking multi-GB databases.
@@ -7062,41 +7079,15 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
                 "litebucket push: SQLite check passed"
             );
         }
-        conn.execute_batch("BEGIN DEFERRED;")?;
-        let roots = collect_schema_root_pages(&conn);
-        (conn, roots)
+        conn
     };
 
-    let mut file = std::fs::File::open(local_path)
-        .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
-    let file_len = file
-        .metadata()
-        .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?
-        .len();
-    if file_len < 100 {
-        return Err(VfsError::S3(S3Error::Config(
-            "input file is not a valid SQLite 3 database".into(),
-        )));
-    }
-    let mut header100 = [0u8; 100];
-    file.read_exact(&mut header100)
-        .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
-    if &header100[..16] != b"SQLite format 3\0" {
-        return Err(VfsError::S3(S3Error::Config(
-            "input file is not a valid SQLite 3 database".into(),
-        )));
-    }
-    let raw_ps = u16::from_be_bytes([header100[16], header100[17]]) as usize;
-    let page_size = if raw_ps == 1 { 65536 } else { raw_ps };
-    if !LtxHeader::is_valid_page_size(page_size as u32) || !(file_len as usize).is_multiple_of(page_size) {
-        return Err(VfsError::S3(S3Error::Config(format!(
-            "unexpected sqlite file length {} for page_size {}",
-            file_len, page_size
-        ))));
-    }
-    let commit_pages = (file_len / (page_size as u64)) as u32;
-    file.seek(SeekFrom::Start(0))
-        .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+    // One consistent state of the database for the whole upload, whatever the app does meanwhile.
+    // The caller remembers the file's time, not we.
+    let snapshot = crate::local_snapshot::LocalSnapshot::open(local_path, |_| None)?;
+    let page_size = snapshot.page_size;
+    let file_len = snapshot.file_len;
+    let commit_pages = snapshot.commit_pages;
 
     if force {
         for sub in ["ltx/", "snapshots/"] {
@@ -7119,21 +7110,8 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
     // `LTX_FLAG_CHUNK_COMMIT` txid=1 + `manifest.json` so peak RAM stays bounded and never hits
     // S3's 5 GB PUT cap!
     let (uploaded_len, boot_pack_key) = if commit_pages <= chunk_pages {
-        let mut entries = Vec::with_capacity(commit_pages as usize);
-        for pg in 1..=commit_pages {
-            let mut page = vec![0u8; page_size];
-            file.read_exact(&mut page)
-                .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
-            if pg == 1 {
-                if page[18] == 2 {
-                    page[18] = 1;
-                }
-                if page[19] == 2 {
-                    page[19] = 1;
-                }
-            }
-            entries.push((pg, page));
-        }
+        let entries = snapshot.read_pages(1, commit_pages)?;
+        snapshot.finish()?;
         let ltx_bytes = encode_ltx_entries_with_key(
             LTX_FLAG_INCREMENTAL,
             page_size as u32,
@@ -7198,45 +7176,28 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
         );
 
         let upload_push_chunk = |cidx: u32| -> Result<PushChunkOutput, VfsError> {
-            let mut f = std::fs::File::open(local_path)
-                .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
             let start_pg = cidx * chunk_pages + 1;
             let end_pg = ((cidx + 1) * chunk_pages).min(commit_pages);
             let count = (end_pg - start_pg + 1) as usize;
-            let start_byte = ((start_pg - 1) as u64) * (page_size as u64);
-            f.seek(SeekFrom::Start(start_byte))
-                .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
-            let mut entries = Vec::with_capacity(count);
+            let entries = snapshot.read_pages(start_pg, end_pg)?;
             let mut structural = Vec::new();
             let mut priority_bp: Vec<(u32, Vec<u8>)> = Vec::new();
             let mut struct_bp: Vec<(u32, Vec<u8>)> = Vec::new();
             let mut chunk_checksum = 0u64;
-            for pg in start_pg..=end_pg {
-                let mut page = vec![0u8; page_size];
-                f.read_exact(&mut page)
-                    .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
-                if pg == 1 {
-                    if page[18] == 2 {
-                        page[18] = 1;
-                    }
-                    if page[19] == 2 {
-                        page[19] = 1;
-                    }
-                }
-                chunk_checksum ^= page_checksum(pg, &page);
+            for (pg, page) in &entries {
+                chunk_checksum ^= page_checksum(*pg, page);
                 if hotlist_enabled {
-                    let is_struct = is_sqlite_btree_structural_page(pg, &page, commit_pages);
-                    let is_root = pg == 1 || schema_root_pages.contains(&pg);
+                    let is_struct = is_sqlite_btree_structural_page(*pg, page, commit_pages);
+                    let is_root = *pg == 1 || snapshot.schema_root_pages.contains(pg);
                     if is_struct || is_root {
-                        structural.push(pg);
+                        structural.push(*pg);
                     }
                     if is_root && priority_bp.len() < BOOT_PACK_MAX_PAGES {
-                        priority_bp.push((pg, page.clone()));
+                        priority_bp.push((*pg, page.clone()));
                     } else if is_struct && struct_bp.len() < BOOT_PACK_MAX_PAGES {
-                        struct_bp.push((pg, page.clone()));
+                        struct_bp.push((*pg, page.clone()));
                     }
                 }
-                entries.push((pg, page));
             }
             let snap_bytes = encode_ltx_entries_with_key(
                 LTX_FLAG_SNAPSHOT,
@@ -7338,6 +7299,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
                 record_bp(pri_bp, st_bp);
             }
         }
+        snapshot.finish()?;
         let snapshot_key = chunks.first().map(|c| c.key.clone()).unwrap_or_default();
         let hot_page_ranges = if hotlist_enabled {
             encode_hot_page_ranges(
@@ -12496,9 +12458,19 @@ impl S3SqliteDb {
 
     /// Pull any newer LTX headers/indices from S3 (invalidating modified pages in our LRU cache)
     /// and reset SQLite's lightweight pager/schema cache whenever remote txid advanced.
+    ///
+    /// Batched commits that wait for their upload are uploaded first. [`VfsError::Fenced`] means that
+    /// another writer was faster and they are lost. With a transaction open on this handle the answer is
+    /// `SQLITE_BUSY`: the upload can wait for open reads, and would wait for this very handle.
     pub fn catch_up(&mut self) -> Result<u64, VfsError> {
+        if !self.conn.is_autocommit() {
+            return Err(busy("cannot catch up while this handle has a transaction open: end it first"));
+        }
+        // From here no new transaction begins, so nothing new is staged while the upload runs.
+        drop(wait_for_commit_publish_slot(&self.state.inner));
+        let flushed = self.flush();
         let mut g = wait_for_commit_publish_slot(&self.state.inner);
-        let res = g.catch_up_inner();
+        let res = flushed.and_then(|_| g.catch_up_inner());
         g.publishing_commit = false;
         g.sync_fast_read();
         drop(g);
@@ -13543,13 +13515,14 @@ unsafe extern "C" fn main_file_control(
                 };
             }
             if name.eq_ignore_ascii_case("litebucket_catch_up") || name.eq_ignore_ascii_case("s3ltx_catch_up") {
-                let file_id = file as usize;
                 let mut g = state.inner.lock();
-                let other_readers = g.shared_readers.iter().any(|&id| id != file_id);
-                if other_readers || !g.readers_with_data_reads.is_empty() {
+                // Never "caught up" when it hasn't. The upload runs in the background already, and so
+                // does the refresh once nobody reads.
+                if !g.shared_readers.is_empty() || g.has_unflushed() {
                     drop(g);
+                    set_last_vfs_error("not caught up: a transaction is open, or commits wait for their upload");
                     spawn_background_catch_up(Arc::clone(&state.inner));
-                    return ffi::SQLITE_NOTFOUND;
+                    return ffi::SQLITE_BUSY;
                 }
                 let _ = g.apply_pending_refresh_if_idle();
                 return match g.catch_up_inner() {

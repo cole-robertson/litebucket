@@ -227,6 +227,8 @@ LITEBUCKET_PREVIOUS_ENCRYPTION_KEY=$OLD_KEK LITEBUCKET_ENCRYPTION_KEY=$NEW_KEK \
 litebucket pull --prefix litebucket/production --at=-1h -o restored.sqlite3
 ```
 
+> **Before you run `gc-branches`:** Clones that v0.8.0 or an older release made of a branch with a TTL still have that TTL, and `gc-branches` deletes them when it runs out. Read `litebucket gc-branches --dry-run` before every real run, and run `litebucket ttl --prefix <clone> --clear` on each clone you want to keep.
+
 ## Caching, Warmup, Boot Packs & Verified WAN Performance (`v0.4.9`)
 
 LiteBucket uses one unified **RAM-first** cache & warmup model:

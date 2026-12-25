@@ -197,6 +197,6 @@ For standard AWS S3, only **3 variables** are required (`LITEBUCKET_BUCKET`, `AW
 - `sqlite:restore --at=-10m` (or `--txid N`) — non-destructive PITR restore committed at `head + 1`
 - `sqlite:pull [--prefix p] [--at=-1h] -o out.sqlite3` — download a consistent local `.sqlite3` copy
 - `sqlite:rekey [--prefix p] [--tenant-key-id t]` — zero-downtime AES-256-GCM key rotation
-- `sqlite:clone --from a --to b [--redact scrub.sql] [--force]` — zero-download S3 `CopyObject` or redacted clone
+- `sqlite:clone --from a --to b [--redact scrub.sql] [--force]` — zero-download S3 `CopyObject` or redacted clone. Clones that v0.8.0 or an older release made of a branch with a TTL still have that TTL, and `gc-branches` deletes them when it runs out. Read `litebucket gc-branches --dry-run` before every real run, and run `litebucket ttl --prefix <clone> --clear` on each clone you want to keep.
 - `sqlite:branch --from a --to b [--copy] [--at=-10m | --txid N] [--force]` — instant 1-PUT virtual CoW branch (0 chunk copies, fail-closed parent GC pins) or `--copy`/PITR branch
 - `sqlite:shred --prefix p --yes` — permanently delete every object under a prefix
