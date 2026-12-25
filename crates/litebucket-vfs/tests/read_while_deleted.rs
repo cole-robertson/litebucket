@@ -13,7 +13,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3MetricsSnapshot};
 use litebucket_vfs::{
-    LogicalMergeOptions, S3SqliteDb, S3VfsOptions, branch_sqlite_prefix_with_store_ttl,
+    LogicalMergeOptions, S3SqliteDb, S3VfsOptions, SnapshotManifest, branch_sqlite_prefix_with_store_ttl,
     clone_sqlite_prefix_with_store, diff_prefixes_with_store_opts, gc_expired_branches_with_store,
     merge_branch_with_store_opts, promote_branch_with_store, pull_sqlite_file_with_store,
     push_sqlite_file_with_store, shred_prefix_with_store,
@@ -616,20 +616,78 @@ fn clone_during_a_replacement() {
     replace(Op::Clone);
 }
 
-/// By the time a clone notices, its old destination is gone. It has to say so, and how to go on.
+/// `clone --force` onto a database that is there goes the way of `push --force`, so `clone` itself doesn't
+/// set the life. It has to be a new one all the same, and whoever was reading has to notice.
+#[test]
+fn a_clone_over_a_database_starts_a_new_life() {
+    let life = |b: &Arc<Bucket>, prefix: &str| {
+        let manifest = b.store().get_object(&format!("{prefix}/manifest.json")).unwrap();
+        serde_json::from_slice::<SnapshotManifest>(&manifest.body).unwrap().life
+    };
+    let clone_over = |b: &Arc<Bucket>, to: &str| {
+        clone_sqlite_prefix_with_store(b.store(), SIBLING, to, None, None, true, None).unwrap();
+        assert_eq!(read(b, to), read(b, SIBLING));
+    };
+    for shape in SHAPES {
+        let ((objects, _), _, _) = before_replacement(Op::Pull, shape, Killer::Clone);
+        let b = Bucket::new(objects);
+        let mut lives = vec![None, life(&b, BR), life(&b, SIBLING)];
+        for _ in 0..2 {
+            clone_over(&b, BR);
+            let now = life(&b, BR);
+            assert!(!lives.contains(&now), "{shape:?}: {now:?} is not new: {lives:?}");
+            lives.push(now);
+        }
+        // A database that an app created has none.
+        let app = open(&b, COPY).unwrap();
+        app.conn().execute_batch("CREATE TABLE app (id INTEGER PRIMARY KEY)").unwrap();
+        app.compact_and_gc().unwrap();
+        drop(app);
+        assert_eq!(life(&b, COPY), None);
+        clone_over(&b, COPY);
+        assert!(!lives.contains(&life(&b, COPY)));
+
+        for op in [Op::Merge, Op::Promote, Op::Diff, Op::Pull, Op::Clone] {
+            if !shapes(op).contains(&shape) {
+                continue;
+            }
+            let (base, want, _) = before_replacement(op, shape, Killer::Clone);
+            let mut noticed = 0;
+            for at in 1.. {
+                let b = Bucket::new(base.0.clone());
+                let replacing = Arc::clone(&b);
+                let hook: Hook = Box::new(move |i, write| {
+                    if !write && i == at {
+                        kill(Killer::Clone, replacing.store());
+                    }
+                });
+                let via = b.view(false, Some(hook));
+                match run(op, &b, Arc::clone(&via), base.1) {
+                    Ok(got) => assert!(want.contains(&got), "{op:?} {shape:?}, replaced before request {at}: {got}"),
+                    Err(e) => noticed += usize::from(e.contains("deleted or replaced")),
+                }
+                if via.requests.load(SeqCst) <= at {
+                    break;
+                }
+            }
+            assert!(noticed > 0, "{op:?} {shape:?}: nobody noticed");
+        }
+    }
+}
+
+/// A refused clone leaves the database that was at its destination as it was. Without one, it leaves an
+/// unfinished copy, and has to say so and how to go on.
 #[test]
 fn a_clone_that_is_refused_says_what_is_left() {
     for old_copy in [false, true] {
         let (base, _, _) = setup(Op::Clone, Shape::Tail);
-        let clone = |via: Arc<View>| {
-            clone_sqlite_prefix_with_store(via, BR, COPY, None, None, old_copy, None).map_err(|e| e.to_string())
-        };
         let mut refused = 0;
         for at in 0.. {
             let b = Bucket::new(base.0.clone());
             if old_copy {
                 clone_sqlite_prefix_with_store(b.store(), MAIN, COPY, None, None, false, None).unwrap();
             }
+            let before = read(&b, COPY);
             let replacing = Arc::clone(&b);
             let hook: Hook = Box::new(move |i, write| {
                 if !write && i == at {
@@ -637,13 +695,18 @@ fn a_clone_that_is_refused_says_what_is_left() {
                 }
             });
             let via = b.view(false, Some(hook));
-            if let Err(e) = clone(Arc::clone(&via))
-                && e.contains("unfinished copy")
+            let cloned = clone_sqlite_prefix_with_store(Arc::clone(&via) as _, BR, COPY, None, None, old_copy, None);
+            if let Err(e) = cloned.map_err(|e| e.to_string())
+                && e.contains("deleted or replaced")
             {
                 refused += 1;
-                assert_eq!(e.contains("what was there before is deleted"), old_copy, "{e}");
-                assert!(!e.contains("nothing was changed") && e.contains("run the clone again with --force"), "{e}");
-                assert!(read(&b, COPY).is_err(), "an unfinished copy must not pass for a database");
+                if old_copy {
+                    assert!(e.contains("nothing was changed"), "{e}");
+                    assert_eq!(read(&b, COPY), before);
+                } else {
+                    assert!(e.contains("unfinished copy") && e.contains("run the clone again with --force"), "{e}");
+                    assert!(read(&b, COPY).is_err(), "an unfinished copy must not pass for a database");
+                }
                 clone_sqlite_prefix_with_store(b.store(), BR, COPY, None, None, true, None).unwrap();
                 assert_eq!(read(&b, COPY), read(&b, BR));
             }

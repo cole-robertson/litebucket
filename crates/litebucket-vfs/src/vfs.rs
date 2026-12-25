@@ -7275,10 +7275,22 @@ pub fn push_sqlite_file_with_options(
     local_path: &Path,
     opts: PushOptions,
 ) -> Result<PushReport, VfsError> {
+    push_sqlite_file_with_fork(client, prefix, local_path, opts, (None, None))
+}
+
+/// `fork` is what goes into the manifest as `fork_parent_prefix` and `fork_txid`. A small database that isn't
+/// pushed with `force` has no manifest, so it is lost there.
+pub(crate) fn push_sqlite_file_with_fork(
+    client: Arc<dyn BlockingObjectStore>,
+    prefix: &str,
+    local_path: &Path,
+    opts: PushOptions,
+    fork: (Option<String>, Option<u64>),
+) -> Result<PushReport, VfsError> {
     let chunk_pages = env_parse::<u32>("LITEBUCKET_SNAPSHOT_CHUNK_PAGES")
         .filter(|&n| n >= 4)
         .unwrap_or(DEFAULT_SNAPSHOT_CHUNK_PAGES);
-    push_sqlite_file_with_store_chunk_pages_opts(client, prefix, local_path, opts, chunk_pages)
+    push_sqlite_file_with_store_chunk_pages_opts(client, prefix, local_path, opts, chunk_pages, fork)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -7301,6 +7313,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages(
             hotlist: None,
         },
         chunk_pages,
+        (None, None),
     )
 }
 
@@ -7310,6 +7323,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
     local_path: &Path,
     opts: PushOptions,
     chunk_pages: u32,
+    (fork_parent_prefix, fork_txid): (Option<String>, Option<u64>),
 ) -> Result<PushReport, VfsError> {
     let force = opts.force;
     let encryption_key = opts.encryption_key;
@@ -7641,8 +7655,8 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
             parent_prefixes: Vec::new(),
             expires_at_ms: None,
             wrapped_dek: None,
-            fork_parent_prefix: None,
-            fork_txid: None,
+            fork_parent_prefix,
+            fork_txid,
             last_ltx: None,
             life: new_life(),
         };
@@ -22568,6 +22582,7 @@ mod tests {
                 hotlist: Some(true),
             },
             8,
+            (None, None),
         )
         .unwrap();
         let bp_key = rep
@@ -22621,6 +22636,7 @@ mod tests {
                 hotlist: Some(false),
             },
             8,
+            (None, None),
         )
         .unwrap();
         assert!(rep_no_hl.boot_pack_key.is_none());
@@ -22644,6 +22660,7 @@ mod tests {
                     hotlist: Some(true),
                 },
                 8,
+                (None, None),
             )
             .is_err()
         );

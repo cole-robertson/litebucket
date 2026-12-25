@@ -48,6 +48,7 @@ jobs:
           --test branch_markers
           --test catch_up_unflushed
           --test clone_ttl
+          --test cloud_force
           --test compact_pragma
           --test compacted_right_after
           --test default_vfs_local_ops
