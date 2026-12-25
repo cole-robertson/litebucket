@@ -63,6 +63,7 @@ jobs:
           --test multiprocess_os_chaos
           --test open_race
           --test paused_writer
+          --test publish_checked
           --test refused_shred
           --test replicator_late_put
           --test restore_live

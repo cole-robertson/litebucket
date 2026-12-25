@@ -1041,17 +1041,16 @@ pub fn rekey_prefix_with_store_hooks(
         opts.snapshot_chunk_pages = cp;
     }
     let db = S3SqliteDb::open_with_store(Arc::clone(&store), opts)?;
-    let check: String = db
-        .conn()
-        .query_row("PRAGMA integrity_check;", [], |r| r.get(0))?;
+    let what = format!("'{prefix}'");
+    let (prev_txid, check) = check_integrity_at_one_txid(&db, &what)?;
     if check != "ok" {
         return Err(VfsError::S3(S3Error::Config(format!(
             "refusing to rekey corrupt DB ({check})"
         ))));
     }
-    let prev_txid = db.current_txid();
     let next_txid = prev_txid + 1;
     let manifest = db.stream_rekey_all_chunks_to_txid(next_txid, &new_key)?;
+    still_at(prev_txid, db.current_txid(), &what)?;
     drop(db);
 
     let manifest_json = serde_json::to_vec(&manifest).unwrap();
@@ -1103,6 +1102,25 @@ pub fn rekey_prefix_with_store_hooks(
         commit_pages: manifest.commit_pages,
         integrity_check: check,
     })
+}
+
+/// Runs SQLite's integrity check and returns the txid it is about. A handle can move to a newer version
+/// while it reads, when another process compacts and cleans up what it was reading. Then the verdict
+/// covers neither version, so that is an error.
+fn check_integrity_at_one_txid(db: &S3SqliteDb, what: &str) -> Result<(u64, String), VfsError> {
+    let txid = db.current_txid();
+    let verdict: String = db.conn().query_row("PRAGMA integrity_check;", [], |r| r.get(0))?;
+    still_at(txid, db.current_txid(), what)?;
+    Ok((txid, verdict))
+}
+
+fn still_at(checked: u64, now: u64, what: &str) -> Result<(), VfsError> {
+    if checked == now {
+        return Ok(());
+    }
+    Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+        "{what} moved from txid {checked} to {now} after it was checked; nothing was published, run it again"
+    ))))
 }
 
 /// Rich Litestream-style diagnostic inspection of an S3/R2 database prefix (O(1) S3 GETs, zero page downloads!).
@@ -2739,6 +2757,23 @@ pub fn promote_branch_with_store(
     branch_key: Option<EncryptionKey>,
     target_key: Option<EncryptionKey>,
 ) -> Result<PromoteReport, VfsError> {
+    promote_branch_at(
+        store, branch_prefix, target_prefix, expect_target_txid, force, branch_key, target_key, None,
+    )
+}
+
+/// [`promote_branch_with_store`], but only while the branch is at `expect_branch_txid`, if given.
+#[allow(clippy::too_many_arguments)]
+fn promote_branch_at(
+    store: Arc<dyn BlockingObjectStore>,
+    branch_prefix: &str,
+    target_prefix: &str,
+    expect_target_txid: Option<u64>,
+    force: bool,
+    branch_key: Option<EncryptionKey>,
+    target_key: Option<EncryptionKey>,
+    expect_branch_txid: Option<u64>,
+) -> Result<PromoteReport, VfsError> {
     let branch_ps = canonical_prefix_slash(branch_prefix, false)?;
     let target_ps = canonical_prefix_slash(target_prefix, false)?;
     if branch_ps == target_ps {
@@ -2757,8 +2792,7 @@ pub fn promote_branch_with_store(
         ))));
     }
 
-    let (branch_manifest_pre, branch_head_txid, branch_tail) =
-        read_prefix_head_meta(&store, &branch_ps)?;
+    let (branch_manifest_pre, branch_head_txid, _) = read_prefix_head_meta(&store, &branch_ps)?;
     if branch_head_txid == 0 {
         return Err(VfsError::S3(S3Error::NotFound(format!(
             "branch prefix '{branch_prefix}' has no committed data"
@@ -2767,11 +2801,8 @@ pub fn promote_branch_with_store(
 
     // Verify integrity on `branch_prefix` and materialize any uncompacted tail LTX into dirty
     // branch chunks (preserving untouched `{target_ps}snapshots/` chunks for zero-copy reuse!).
-    let needs_branch_compact = branch_manifest_pre
-        .as_ref()
-        .map(|m| m.chunks.is_empty() || !branch_tail.is_empty())
-        .unwrap_or(true);
-    {
+    let what = format!("branch '{branch_prefix}'");
+    let checked_txid = {
         let mut b_opts = S3VfsOptions::new(branch_prefix);
         b_opts.sync_mode = crate::vfs::SyncMode::Strict;
         b_opts.encryption_key = branch_key.clone();
@@ -2782,24 +2813,32 @@ pub fn promote_branch_with_store(
             b_opts.snapshot_chunk_pages = m.chunk_pages;
         }
         let b_db = S3SqliteDb::open_with_store(Arc::clone(&store), b_opts)?;
-        let check: String = b_db
-            .conn()
-            .query_row("PRAGMA integrity_check;", [], |r| r.get(0))?;
+        if let Some(planned) = expect_branch_txid {
+            still_at(planned, b_db.current_txid(), &what)?;
+        }
+        let (txid, check) = check_integrity_at_one_txid(&b_db, &what)?;
         if check != "ok" {
             return Err(VfsError::S3(S3Error::Config(format!(
                 "refusing to promote corrupt branch '{branch_prefix}' ({check})"
             ))));
         }
-        if needs_branch_compact {
+        let already_compacted = branch_manifest_pre
+            .as_ref()
+            .is_some_and(|m| !m.chunks.is_empty() && m.snapshot_txid == txid);
+        if !already_compacted {
             b_db.compact_and_gc()?;
         }
-    }
+        txid
+    };
 
     let branch_manifest_obj = store.get_object(&format!("{branch_ps}manifest.json"))?;
     let branch_manifest: SnapshotManifest =
         serde_json::from_slice(&branch_manifest_obj.body).map_err(|e| {
             VfsError::S3(S3Error::Config(format!("invalid branch manifest: {e}")))
         })?;
+    // Publish what was checked, or nothing. Commits that came later and are not compacted yet are not in
+    // this manifest: they stay on the branch.
+    still_at(checked_txid, branch_manifest.snapshot_txid, &what)?;
     if branch_manifest.chunks.is_empty() {
         return Err(VfsError::S3(S3Error::Config(format!(
             "branch '{branch_prefix}' has no snapshot chunks to promote"
@@ -3267,7 +3306,7 @@ pub fn merge_branch_with_store_opts(
     // Fast-forward shortcut: when target hasn't moved since base_txid and no custom SQL invariant
     // validators need transactional evaluation on target, try zero-copy CAS promote!
     if target_head_txid == base_txid && merge_opts.validate_sql.is_empty() {
-        match promote_branch_with_store(
+        match promote_branch_at(
             Arc::clone(&store),
             branch_prefix,
             target_prefix,
@@ -3275,6 +3314,7 @@ pub fn merge_branch_with_store_opts(
             false,
             branch_key.clone(),
             target_key.clone(),
+            Some(branch_head_txid), // the version the plan above is about, and the caller approved
         ) {
             Ok(promo) => {
                 return Ok(MergeReport {
