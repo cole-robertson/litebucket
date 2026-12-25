@@ -866,8 +866,14 @@ module LiteBucket
     end
 
     # Force an immediate S3/R2 durability barrier (`PRAGMA litebucket_flush`) on the given connection.
+    # Raises "busy" if a commit that the connection made since its last flush was lost to another writer.
+    # That can be an earlier one than the last: check before you repeat a write that must not happen twice.
     def flush!(connection = default_connection)
       exec_pragma(connection, "PRAGMA litebucket_flush;")
+    rescue StandardError => e
+      # `with_retry` leaves it alone: the block's own commit may be safe, and would be written twice.
+      e.instance_variable_set(:@litebucket_flush_failed, true)
+      raise
     end
 
     # Flush staged writes for `prefix` (or all open DBs when `nil`) WITHOUT releasing the
@@ -1155,10 +1161,13 @@ module LiteBucket
 
     # Multi-writer optimistic concurrency helper for `sync: :strict` (ideal for Kamal rolling
     # overlaps and multi-replica Rails deployments): catches SQLite BUSY / 412 fencing conflicts,
-    # runs `PRAGMA litebucket_catch_up;`, and retries cleanly with brief backoff.
+    # runs `PRAGMA litebucket_catch_up;`, and retries cleanly with brief backoff. Doesn't repeat the
+    # block when `flush!` or `with_durable_commit` reports a lost commit.
     def with_retry(max_retries: 6, connection: nil)
       attempt = 0
       retryable = lambda do |error|
+        next false if error.instance_variable_defined?(:@litebucket_flush_failed)
+
         msg = error.message.to_s.downcase
         error.is_a?(SQLite3::BusyException) ||
           msg.include?("database is locked") ||
