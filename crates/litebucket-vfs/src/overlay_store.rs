@@ -19,7 +19,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crc::{CRC_32_ISCSI, Crc};
+use crc::{CRC_32_ISCSI, Crc, Table};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -33,7 +33,8 @@ const SECTOR: u64 = 4096;
 const ROOT_SIZE: usize = 576;
 const MAX_HEADER: usize = 1024 * 1024;
 const MAX_DESCRIPTOR: usize = 64 * 1024 * 1024;
-const CRC: Crc<u32> = Crc::<u32>::new(&CRC_32_ISCSI);
+// Sixteen lookup lanes (a 16 KB table): the same values as the default one, 16 bytes per step.
+static CRC: Crc<u32, Table<16>> = Crc::<u32, Table<16>>::new(&CRC_32_ISCSI);
 
 fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
@@ -916,6 +917,44 @@ impl OverlayPageStore for OverlayStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every block of an `.lbo` file already on disk carries this checksum.
+    /// The stored values come from a separate bit-by-bit CRC, not from this crate.
+    #[test]
+    fn block_crc32c_values_are_pinned() {
+        let data: Vec<u8> =
+            (0..65_536u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+        for (len, want) in [
+            (0, 0),
+            (1, 0x527d_5351),
+            (15, 0x756e_3975),
+            (16, 0x62eb_74d9),
+            (17, 0x091e_d9ac),
+            (56, 0xf564_81c5),
+            (4095, 0xd4e2_da41),
+            (4096, 0x4ad8_1553),
+            (4124, 0x00f7_7c40),
+            (65_536, 0xc885_21cc),
+        ] {
+            assert_eq!(CRC.checksum(&data[..len]), want, "{len} bytes");
+        }
+        // The one-lane table every release up to 0.8.0 used, at each alignment and short length,
+        // and fed in pieces.
+        let one_lane = Crc::<u32>::new(&CRC_32_ISCSI);
+        for start in 0..16 {
+            for len in 0..=130 {
+                let part = &data[start..start + len];
+                assert_eq!(CRC.checksum(part), one_lane.checksum(part), "{start}+{len}");
+                let mut pieces = CRC.digest();
+                pieces.update(&part[..len / 3]);
+                pieces.update(&part[len / 3..]);
+                assert_eq!(pieces.finalize(), one_lane.checksum(part), "{start}+{len} split");
+            }
+        }
+        let format = Format { id: std::array::from_fn(|i| i as u8), key: None, slot0: 0 };
+        let aad = format.aad(b'P', 20_480, 7);
+        assert_eq!(Format::crc(&aad, &data[..4096]), 0x8c3d_0500u32.to_be_bytes());
+    }
 
     struct Dir(PathBuf);
     impl Dir {

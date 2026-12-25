@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, SystemTime};
 
-use crc::{CRC_32_ISCSI, Crc};
+use crc::{CRC_32_ISCSI, Crc, Table};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -16,7 +16,8 @@ use crate::crypto::{AES_GCM_OVERHEAD, EncryptionKey};
 #[cfg(unix)]
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 
-const CRC32: Crc<u32> = Crc::<u32>::new(&CRC_32_ISCSI);
+// Sixteen lookup lanes (a 16 KB table): the same values as the default one, 16 bytes per step.
+static CRC32: Crc<u32, Table<16>> = Crc::<u32, Table<16>>::new(&CRC_32_ISCSI);
 
 /// Per-slot self-verifying header stored right before each cached page in `.bin`:
 /// `key_hash[16] || start_offset[8] || crc32[4]` = 28 bytes.
@@ -943,6 +944,43 @@ impl Drop for DiskPageCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every page in a persistent ring already on disk carries this checksum.
+    /// The stored values come from a separate bit-by-bit CRC, not from this crate.
+    #[test]
+    fn slot_crc32_values_are_pinned() {
+        let data: Vec<u8> =
+            (0..65_536u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+        for (len, want) in [
+            (0, 0),
+            (1, 0x527d_5351),
+            (15, 0x756e_3975),
+            (16, 0x62eb_74d9),
+            (17, 0x091e_d9ac),
+            (56, 0xf564_81c5),
+            (4095, 0xd4e2_da41),
+            (4096, 0x4ad8_1553),
+            (4124, 0x00f7_7c40),
+            (65_536, 0xc885_21cc),
+        ] {
+            assert_eq!(CRC32.checksum(&data[..len]), want, "{len} bytes");
+        }
+        // The one-lane table every release up to 0.8.0 used, at each alignment and short length,
+        // and fed in pieces.
+        let one_lane = Crc::<u32>::new(&CRC_32_ISCSI);
+        for start in 0..16 {
+            for len in 0..=130 {
+                let part = &data[start..start + len];
+                assert_eq!(CRC32.checksum(part), one_lane.checksum(part), "{start}+{len}");
+                let mut pieces = CRC32.digest();
+                pieces.update(&part[..len / 3]);
+                pieces.update(&part[len / 3..]);
+                assert_eq!(pieces.finalize(), one_lane.checksum(part), "{start}+{len} split");
+            }
+        }
+        let key_hash: [u8; 16] = std::array::from_fn(|i| i as u8);
+        assert_eq!(slot_crc32(&key_hash, 4184, &data[..4096]), 0x1c90_8157);
+    }
 
     #[test]
     fn disk_cache_hits_evicts_and_cleans_up() {
