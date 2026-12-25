@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use litebucket_cas::S3Error;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -32,12 +32,13 @@ use crate::logical::{
     LogicalMergeOptions, MergeConflict, PageMerkleIndex, PageMerkleStats, SqliteSandboxMode,
     SqliteTableAccessPolicy, TableDiffEntry, TableRowDiff, apply_merge_plan_body_and_validate,
     build_logical_changeset, check_virtual_table_changes, compute_dirty_scope_from_modified_pages,
-    diff_connections_scoped, diff_sqlite_file_pages, install_query_budget,
+    diff_connections_scoped, diff_open_sqlite_files, install_query_budget,
     install_sqlite_authorizer, install_sqlite_authorizer_with_policy, invert_logical_changeset,
     merge_dirty_scopes, plan_changeset_against_target, plan_three_way_merge,
-    plan_three_way_merge_inner, quote_sql_ident, read_sqlite_file_page, verify_foreign_keys_in_tx,
-    widen_non_rowid_pk_scopes,
+    plan_three_way_merge_inner, quote_sql_ident, read_sqlite_file_page, read_sqlite_header,
+    verify_foreign_keys_in_tx, widen_non_rowid_pk_scopes,
 };
+use crate::local_snapshot::borrow_main_file;
 use crate::ops::format_ts_iso;
 use crate::vfs::VfsError;
 use crate::wip_copy::WipCopy;
@@ -70,6 +71,8 @@ pub struct RestoreBarrierHooks<'a> {
     pub on_after_exclusive_lock: Option<&'a dyn Fn()>,
     pub on_after_pre_checkpoint: Option<&'a dyn Fn()>,
     pub on_after_backup_before_release: Option<&'a dyn Fn()>,
+    /// After the last checkpoint, right before the lock goes.
+    pub on_before_release: Option<&'a dyn Fn()>,
 }
 
 /// Options controlling fenced point-in-time restoration (P0-04).
@@ -662,6 +665,7 @@ impl LocalBranchRepo {
         let rev_id = new_rev_id();
         let snap_path = repo.revisions_dir().join(format!("{rev_id}.sqlite3"));
         let (strategy, bytes_copied) = capture_consistent_snapshot(&main_path, &snap_path)?;
+        check_new_snapshot(&snap_path)?;
         let sha256 = stream_sha256_file(&snap_path)?;
         let now_ms = Utc::now().timestamp_millis();
 
@@ -888,6 +892,7 @@ impl LocalBranchRepo {
         let (strategy, bytes_copied) =
             self.capture_branch_snapshot(Path::new(&br_path_str), &snap_path, true)?;
 
+        // raw open: not a database.
         let parent_merkle_path = self.revisions_dir().join(format!("{prev_head}.merkle.json"));
         let (merkle, stats) = if let (Some(p_snap), Ok(raw)) =
             (parent_snap_path.as_deref(), fs::read(&parent_merkle_path))
@@ -900,6 +905,7 @@ impl LocalBranchRepo {
         };
         let merkle_path = self.revisions_dir().join(format!("{rev_id}.merkle.json"));
         if let Ok(bytes) = serde_json::to_vec(&merkle) {
+            // raw open: not a database.
             let _ = fs::write(&merkle_path, bytes);
         }
 
@@ -1360,15 +1366,7 @@ impl LocalBranchRepo {
         let c_branch = open_existing(&snap_branch)?;
 
         let dirty_scope: Option<DirtyScopeHint> =
-            diff_sqlite_file_pages(&snap_base, &snap_branch).and_then(|mod_pages| {
-                compute_dirty_scope_from_modified_pages(
-                    &c_base,
-                    &c_branch,
-                    &mod_pages,
-                    |pg| read_sqlite_file_page(&snap_base, pg),
-                    |pg| read_sqlite_file_page(&snap_branch, pg),
-                )
-            });
+            compute_changed_pages_scope(&c_base, &c_branch);
 
         let logical = diff_connections_scoped(
             Some(&c_base),
@@ -1612,12 +1610,7 @@ impl LocalBranchRepo {
         if opts.dry_run {
             let mut plan_opts = opts.clone();
             if plan_opts.dirty_tables_hint.is_none()
-                && let Some(scope) = compute_local_two_way_dirty_scope(
-                    &base_snap_path,
-                    source_snap_path,
-                    &c_base,
-                    &c_branch,
-                )
+                && let Some(scope) = compute_local_two_way_dirty_scope(&c_base, &c_branch)
             {
                 plan_opts.dirty_tables_hint = Some(scope.dirty_tables);
                 plan_opts.dirty_row_scopes_hint = Some(scope.row_scopes);
@@ -1701,14 +1694,9 @@ impl LocalBranchRepo {
             if plan_opts.dirty_tables_hint.is_none() {
                 let c_tpre =
                     Connection::open_with_flags(&snap_target, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-                if let Some(scope) = compute_local_three_way_dirty_scope(
-                    &base_snap_path,
-                    &snap_target,
-                    source_snap_path,
-                    &c_base,
-                    &c_tpre,
-                    &c_branch,
-                ) {
+                if let Some(scope) =
+                    compute_local_three_way_dirty_scope(&c_base, &c_tpre, &c_branch)
+                {
                     plan_opts.dirty_tables_hint = Some(scope.dirty_tables);
                     plan_opts.dirty_row_scopes_hint = Some(scope.row_scopes);
                 }
@@ -1716,12 +1704,7 @@ impl LocalBranchRepo {
             Some(actual_tgt_sha)
         } else {
             if plan_opts.dirty_tables_hint.is_none()
-                && let Some(scope) = compute_local_two_way_dirty_scope(
-                    &base_snap_path,
-                    source_snap_path,
-                    &c_base,
-                    &c_branch,
-                )
+                && let Some(scope) = compute_local_two_way_dirty_scope(&c_base, &c_branch)
             {
                 plan_opts.dirty_tables_hint = Some(scope.dirty_tables);
                 plan_opts.dirty_row_scopes_hint = Some(scope.row_scopes);
@@ -2419,11 +2402,11 @@ impl LocalBranchRepo {
         allowed_tables: Option<BTreeSet<String>>,
     ) -> Result<LocalChangesetRecord, VfsError> {
         let cat = self.open_catalog()?;
-        let (br_parent, br_fork_rev): (Option<String>, Option<String>) = cat
+        let (br_parent, br_fork_rev, br_created_at_ms): (Option<String>, Option<String>, i64) = cat
             .query_row(
-                "SELECT parent_branch, fork_rev_id FROM branches WHERE name = ?1 AND status = 'active'",
+                "SELECT parent_branch, fork_rev_id, created_at_ms FROM branches WHERE name = ?1 AND status = 'active'",
                 params![branch_name],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?
             .ok_or_else(|| {
@@ -2470,16 +2453,7 @@ impl LocalBranchRepo {
 
         let c_base = Connection::open_with_flags(&base_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let c_src = Connection::open_with_flags(&source_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let dirty_hint = diff_sqlite_file_pages(&base_path, &source_path).and_then(|pgs| {
-            compute_dirty_scope_from_modified_pages(
-                &c_base,
-                &c_src,
-                &pgs,
-                |pg| read_sqlite_file_page(&base_path, pg),
-                |pg| read_sqlite_file_page(&source_path, pg),
-            )
-            .map(|s| s.dirty_tables)
-        });
+        let dirty_hint = compute_changed_pages_scope(&c_base, &c_src).map(|s| s.dirty_tables);
         let mut cs = build_logical_changeset(
             &c_base,
             &c_src,
@@ -2508,8 +2482,11 @@ impl LocalBranchRepo {
             .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
         let now_ms = Utc::now().timestamp_millis();
 
-        let cat = self.open_catalog()?;
-        cat.execute(
+        let mut cat = self.open_catalog()?;
+        let tx = cat.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Its base, its content and its name must all have come from one and the same branch.
+        check_same_branch(&tx, branch_name, br_created_at_ms)?;
+        tx.execute(
             "INSERT INTO changesets (id, branch_name, target_branch, base_rev_id, source_rev_id, source_sha256, changeset_sha256, status, invertible, rows_inserted, rows_updated, rows_deleted, payload_json, created_at_ms, applied_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'open', ?8, ?9, ?10, ?11, ?12, ?13, NULL)",
             params![
@@ -2528,6 +2505,7 @@ impl LocalBranchRepo {
                 now_ms
             ],
         )?;
+        tx.commit()?;
         drop(cat);
 
         self.record_audit(
@@ -2695,8 +2673,7 @@ impl LocalBranchRepo {
         let c_sim = Connection::open(&sim_target)?;
         let mut val_opts = opts.clone();
         if val_opts.dirty_tables_hint.is_none()
-            && let Some(scope) =
-                compute_local_two_way_dirty_scope(&base_snap_path, &source_path, &c_base, &c_src)
+            && let Some(scope) = compute_local_two_way_dirty_scope(&c_base, &c_src)
         {
             val_opts.dirty_tables_hint = Some(scope.dirty_tables);
             val_opts.dirty_row_scopes_hint = Some(scope.row_scopes);
@@ -3223,7 +3200,12 @@ impl LocalBranchRepo {
         durable: bool,
     ) -> Result<(SnapshotStrategy, u64), VfsError> {
         self.check_branch_file(src)?;
-        capture_consistent_snapshot_inner(src, dst, durable, self.is_private_branch_path(src))
+        let made =
+            capture_consistent_snapshot_inner(src, dst, durable, self.is_private_branch_path(src))?;
+        if durable {
+            check_new_snapshot(dst)?;
+        }
+        Ok(made)
     }
 
     /// Fail if a branch has lost its file, or if the file has zero bytes although the branch was
@@ -4021,6 +4003,10 @@ impl LocalBranchRepo {
             Some(&format!("restore:{rev_id}")),
         )?;
 
+        if let Some(cb) = hooks.on_before_release {
+            cb();
+        }
+
         let _ = dst_conn.execute_batch("PRAGMA locking_mode = NORMAL;");
         drop(dst_conn);
 
@@ -4330,13 +4316,13 @@ fn sqlite_files_identical_clean_wal(live: &Path, snap: &Path) -> bool {
     if ml.len() != ms.len() || ml.len() < 100 {
         return false;
     }
-    let (Ok(mut fl), Ok(mut fs_)) = (File::open(live), File::open(snap)) else {
+    // raw open: a revision. The live file is read through SQLite's own descriptor.
+    let (Ok(conn), Ok(fs_)) = (open_existing(live), File::open(snap)) else {
         return false;
     };
-    use std::io::Read as _;
-    let mut hl = [0u8; 100];
-    let mut hs = [0u8; 100];
-    if !(fl.read_exact(&mut hl).is_ok() && fs_.read_exact(&mut hs).is_ok() && hl == hs) {
+    let Some(fl) = borrow_main_file(&conn) else { return false };
+    let header = read_sqlite_header(&fl);
+    if header.is_none() || header != read_sqlite_header(&fs_) {
         return false;
     }
     // P0 soundness: in SQLite WAL mode, `file_change_counter` (bytes 24..28 of the 100-byte
@@ -4344,7 +4330,7 @@ fn sqlite_files_identical_clean_wal(live: &Path, snap: &Path) -> bool {
     // length and 100-byte header byte-for-byte identical while pages 2..N changed. Verify full
     // page-level equality (O(extents) via FIEMAP on reflinked FS; stops early on first diff)
     // and re-check that no WAL frames landed concurrently.
-    let pages_equal = diff_sqlite_file_pages(live, snap).is_some_and(|p| p.is_empty());
+    let pages_equal = diff_open_sqlite_files(&fl, &fs_).is_some_and(|(p, _)| p.is_empty());
     if !pages_equal {
         return false;
     }
@@ -4361,6 +4347,20 @@ struct TempDirGuard(PathBuf);
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Which file is at `path` now, if any.
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
     }
 }
 
@@ -4415,55 +4415,46 @@ fn remove_sqlite_and_sidecars(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// What the pages say that differ between two open databases. The files may be live ones, so they are
+/// read through the descriptors of the connections.
+fn compute_changed_pages_scope(c_base: &Connection, c_other: &Connection) -> Option<DirtyScopeHint> {
+    let (f_base, f_other) = (borrow_main_file(c_base)?, borrow_main_file(c_other)?);
+    let (pages, _) = diff_open_sqlite_files(&f_base, &f_other)?;
+    compute_dirty_scope_from_modified_pages(
+        c_base,
+        c_other,
+        &pages,
+        |pg| read_sqlite_file_page(&f_base, pg),
+        |pg| read_sqlite_file_page(&f_other, pg),
+    )
+}
+
 fn compute_local_two_way_dirty_scope(
-    base_path: &Path,
-    branch_path: &Path,
     c_base: &Connection,
     c_branch: &Connection,
 ) -> Option<DirtyScopeHint> {
-    let p_br = diff_sqlite_file_pages(base_path, branch_path)?;
-    let mut scope = compute_dirty_scope_from_modified_pages(
-        c_base,
-        c_branch,
-        &p_br,
-        |pg| read_sqlite_file_page(base_path, pg),
-        |pg| read_sqlite_file_page(branch_path, pg),
-    )?;
+    let mut scope = compute_changed_pages_scope(c_base, c_branch)?;
     widen_non_rowid_pk_scopes(c_base, &mut scope).ok()?;
     widen_non_rowid_pk_scopes(c_branch, &mut scope).ok()?;
     Some(scope)
 }
 
 fn compute_local_three_way_dirty_scope(
-    base_path: &Path,
-    target_path: &Path,
-    branch_path: &Path,
     c_base: &Connection,
     c_target: &Connection,
     c_branch: &Connection,
 ) -> Option<DirtyScopeHint> {
-    let p_tgt = diff_sqlite_file_pages(base_path, target_path)?;
-    let p_br = diff_sqlite_file_pages(base_path, branch_path)?;
-    let s1 = compute_dirty_scope_from_modified_pages(
-        c_base,
-        c_target,
-        &p_tgt,
-        |pg| read_sqlite_file_page(base_path, pg),
-        |pg| read_sqlite_file_page(target_path, pg),
-    )?;
-    let s2 = compute_dirty_scope_from_modified_pages(
-        c_base,
-        c_branch,
-        &p_br,
-        |pg| read_sqlite_file_page(base_path, pg),
-        |pg| read_sqlite_file_page(branch_path, pg),
-    )?;
+    let s1 = compute_changed_pages_scope(c_base, c_target)?;
+    let s2 = compute_changed_pages_scope(c_base, c_branch)?;
     Some(merge_dirty_scopes(s1, s2))
 }
 
 /// Stream-hash any file on disk using a fixed 64 KiB buffer (P1-05 — O(1) RAM regardless of
 /// multi-GB database size!). Returns full 64-hex-char SHA-256 digest.
+///
+/// Not for a database that may be open in SQLite: closing the file drops this process's locks on it.
 pub fn stream_sha256_file(path: &Path) -> Result<String, VfsError> {
+    // raw open: a revision, or a private copy.
     let mut f = File::open(path).map_err(|e| {
         VfsError::S3(S3Error::Config(format!(
             "open '{}' for SHA-256 failed: {e}",
@@ -4649,6 +4640,7 @@ fn sync_file(path: &Path) -> Result<(), VfsError> {
             path.display()
         ))));
     }
+    // raw open: a private copy that was just written, before it gets its name.
     let f = File::open(path).map_err(|e| {
         VfsError::S3(S3Error::Config(format!(
             "open '{}' for durable fsync failed: {e}",
@@ -4674,6 +4666,7 @@ fn sync_parent_dir(path: &Path) -> Result<(), VfsError> {
     let Some(parent) = path.parent() else {
         return Ok(());
     };
+    // raw open: a directory.
     let dir = File::open(parent).map_err(|e| {
         VfsError::S3(S3Error::Config(format!(
             "open parent dir '{}' for durable fsync failed: {e}",
@@ -4692,15 +4685,27 @@ fn sync_parent_dir(path: &Path) -> Result<(), VfsError> {
 /// on macOS APFS). Returns `Ok(true)` if zero-copy reflink succeeded, `Ok(false)` if unsupported
 /// on the underlying filesystem (e.g. ext4, tmpfs, overlayfs).
 /// Note: durable `fsync` is performed explicitly by the caller so sync errors are NEVER swallowed!
-fn try_fs_reflink(src: &Path, dst: &Path) -> std::io::Result<bool> {
+///
+/// `live` is the connection that has `src` open. Without one, nobody may have it open in SQLite.
+fn try_fs_reflink(src: &Path, dst: &Path, live: Option<&Connection>) -> std::io::Result<bool> {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::io::AsRawFd;
         const FICLONE: libc::c_ulong = 0x4004_9409;
-        let src_f = File::open(src)?;
+        let (borrowed, opened);
+        let src_fd = if let Some(conn) = live {
+            borrowed = borrow_main_file(conn);
+            let Some(file) = &borrowed else { return Ok(false) };
+            file.as_raw_fd()
+        } else {
+            // raw open: a revision.
+            opened = File::open(src)?;
+            opened.as_raw_fd()
+        };
+        // raw open: a private copy.
         let dst_f = File::create(dst)?;
         // SAFETY: Valid file descriptors; FICLONE is a standard Linux ioctl taking src_fd by value.
-        let rc = unsafe { libc::ioctl(dst_f.as_raw_fd(), FICLONE as _, src_f.as_raw_fd()) };
+        let rc = unsafe { libc::ioctl(dst_f.as_raw_fd(), FICLONE as _, src_fd) };
         if rc == 0 {
             return Ok(true);
         }
@@ -4709,6 +4714,8 @@ fn try_fs_reflink(src: &Path, dst: &Path) -> std::io::Result<bool> {
     }
     #[cfg(target_os = "macos")]
     {
+        // Takes a path, and opens no descriptor that would have to be closed.
+        let _ = live;
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
         unsafe extern "C" {
@@ -4733,7 +4740,7 @@ fn try_fs_reflink(src: &Path, dst: &Path) -> std::io::Result<bool> {
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = (src, dst);
+        let _ = (src, dst, live);
         Ok(false)
     }
 }
@@ -4835,7 +4842,7 @@ fn capture_consistent_snapshot_with_conn(
             let _ = src_conn.busy_timeout(Duration::from_millis(prev_busy_ms.max(0) as u64));
             if locked {
                 let wal_empty = fs::metadata(&wal_path).map(|m| m.len() == 0).unwrap_or(true);
-                if wal_empty && try_fs_reflink(src, &tmp).unwrap_or(false) {
+                if wal_empty && try_fs_reflink(src, &tmp, Some(src_conn)).unwrap_or(false) {
                     reflink_ok = true;
                 }
                 let _ = src_conn.execute_batch("ROLLBACK;");
@@ -4856,6 +4863,7 @@ fn capture_consistent_snapshot_with_conn(
             .query_row("PRAGMA journal_mode;", [], |r| r.get::<_, String>(0))
             .map(|m| m.eq_ignore_ascii_case("wal"))
             .unwrap_or(false);
+        let wal_before = file_identity(&wal_path);
         let mut dst_conn = Connection::open(&tmp)?;
         dst_conn.execute_batch("PRAGMA synchronous = OFF; PRAGMA journal_mode = DELETE;")?;
         {
@@ -4888,6 +4896,14 @@ fn capture_consistent_snapshot_with_conn(
         }
         dst_conn.execute_batch("PRAGMA synchronous = FULL;")?;
         drop(dst_conn);
+        // `src_conn` has read, so its lock keeps the WAL where it is until it closes. If the WAL went
+        // away all the same, the lock was lost, and others wrote to the file while we copied it.
+        if file_identity(&wal_path) != wal_before {
+            return Err(VfsError::S3(S3Error::Config(format!(
+                "'{}' was changed while it was being copied, so no snapshot was stored. Try again",
+                src.display()
+            ))));
+        }
         if durable && let Err(e) = sync_file(&tmp) {
             let _ = fs::remove_file(&tmp);
             return Err(e);
@@ -4906,6 +4922,27 @@ fn capture_consistent_snapshot_with_conn(
     Ok((strategy, bytes_copied))
 }
 
+/// A snapshot that is kept has to be a whole database, whatever may have gone wrong. This takes about
+/// a second per GB, and does not notice rows that are wrong but well-formed. `verify` also compares
+/// the indexes, which takes ten times as long.
+///
+/// `restore` does not ask: it must work on a damaged database too, and keeps what was there.
+fn check_new_snapshot(snap: &Path) -> Result<(), VfsError> {
+    let check = Connection::open_with_flags(snap, OpenFlags::SQLITE_OPEN_READ_ONLY).and_then(|conn| {
+        conn.execute_batch("PRAGMA cache_size = -65536;")?;
+        conn.query_row("PRAGMA quick_check(1);", [], |r| r.get::<_, String>(0))
+    });
+    let problem = match check {
+        Ok(ok) if ok == "ok" => return Ok(()),
+        Ok(problem) => problem,
+        Err(e) => e.to_string(),
+    };
+    let _ = fs::remove_file(snap);
+    Err(VfsError::S3(S3Error::Config(format!(
+        "the snapshot is damaged, so it was not stored ({problem}). If this happens again, the database itself is damaged: see `litebucket verify`"
+    ))))
+}
+
 fn clone_immutable_snapshot_to_writable(
     src_snap: &Path,
     dst: &Path,
@@ -4920,13 +4957,14 @@ fn clone_immutable_snapshot_to_writable(
     })?;
     let tmp = wip.path().to_path_buf();
 
-    let (strategy, bytes_copied) = if try_fs_reflink(src_snap, &tmp).unwrap_or(false) {
+    let (strategy, bytes_copied) = if try_fs_reflink(src_snap, &tmp, None).unwrap_or(false) {
         if let Err(e) = sync_file(&tmp) {
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
         (SnapshotStrategy::Reflink, 0u64)
     } else {
+        // raw open: a revision.
         let copied = fs::copy(src_snap, &tmp).map_err(|e| {
             let _ = fs::remove_file(&tmp);
             VfsError::S3(S3Error::Config(format!("branch copy failed: {e}")))
@@ -5066,6 +5104,7 @@ impl ExclusiveFileLock {
             fs::create_dir_all(parent)
                 .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
         }
+        // raw open: not a database.
         let file = fs::OpenOptions::new()
             .create(true)
             .read(true)

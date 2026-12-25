@@ -3104,6 +3104,8 @@ pub fn apply_merge_plan_atomic(
 /// On Linux filesystems supporting `FS_IOC_FIEMAP` (Btrfs/XFS reflinked snapshots), shared physical
 /// extents are skipped with **zero disk I/O** (`O(changed extents)` instead of scanning both full
 /// files!). Falls back automatically to 1 MiB page-aligned SIMD chunk comparison on other filesystems.
+///
+/// Only for files that nobody has open in SQLite: closing them drops this process's locks on them.
 pub fn diff_sqlite_file_pages(
     path_a: &std::path::Path,
     path_b: &std::path::Path,
@@ -3117,16 +3119,19 @@ pub fn diff_sqlite_file_pages_with_stats(
     path_a: &std::path::Path,
     path_b: &std::path::Path,
 ) -> Option<(BTreeSet<u32>, PageDiffStats)> {
-    use std::io::{Read as _, Seek as _};
-    let mut fa = std::fs::File::open(path_a).ok()?;
-    let mut fb = std::fs::File::open(path_b).ok()?;
-    let mut hdr_a = [0u8; 100];
-    let mut hdr_b = [0u8; 100];
-    if fa.read_exact(&mut hdr_a).is_err() || fb.read_exact(&mut hdr_b).is_err() {
-        return None;
-    }
-    let ps_a = decode_sqlite_page_size(&hdr_a)?;
-    let ps_b = decode_sqlite_page_size(&hdr_b)?;
+    // raw open: for the callers of this function to know, see `diff_sqlite_file_pages`.
+    let (fa, fb) = (std::fs::File::open(path_a).ok()?, std::fs::File::open(path_b).ok()?);
+    diff_open_sqlite_files(&fa, &fb)
+}
+
+/// [`diff_sqlite_file_pages_with_stats`] for files that are open already.
+pub(crate) fn diff_open_sqlite_files(
+    mut fa: &std::fs::File,
+    mut fb: &std::fs::File,
+) -> Option<(BTreeSet<u32>, PageDiffStats)> {
+    use std::io::Seek as _;
+    let ps_a = decode_sqlite_page_size(&read_sqlite_header(fa)?)?;
+    let ps_b = decode_sqlite_page_size(&read_sqlite_header(fb)?)?;
     if ps_a != ps_b {
         return None;
     }
@@ -3137,9 +3142,8 @@ pub fn diff_sqlite_file_pages_with_stats(
     // Fast path on Linux Btrfs/XFS reflinks: query physical extents via FS_IOC_FIEMAP and skip
     // every page range backed by identical physical disk extents without reading a single byte!
     #[cfg(target_os = "linux")]
-    if let (Some(ext_a), Some(ext_b)) = (read_fiemap_extents(&fa), read_fiemap_extents(&fb))
-        && let Some(res) =
-            diff_files_using_fiemap(&mut fa, &mut fb, len_a, len_b, ps_a, &ext_a, &ext_b)
+    if let (Some(ext_a), Some(ext_b)) = (read_fiemap_extents(fa), read_fiemap_extents(fb))
+        && let Some(res) = diff_files_using_fiemap(fa, fb, len_a, len_b, ps_a, &ext_a, &ext_b)
     {
         return Some(res);
     }
@@ -3287,8 +3291,8 @@ fn read_fiemap_extents(file: &std::fs::File) -> Option<Vec<SafePhysicalExtent>> 
 
 #[cfg(target_os = "linux")]
 fn diff_files_using_fiemap(
-    fa: &mut std::fs::File,
-    fb: &mut std::fs::File,
+    mut fa: &std::fs::File,
+    mut fb: &std::fs::File,
     len_a: u64,
     len_b: u64,
     ps: usize,
@@ -3375,13 +3379,13 @@ fn diff_files_using_fiemap(
 
         let ra = if pos < len_a {
             fa.seek(std::io::SeekFrom::Start(pos)).ok()?;
-            read_full_or_eof(fa, &mut buf_a[..span]).ok()?
+            read_full_or_eof(&mut fa, &mut buf_a[..span]).ok()?
         } else {
             0
         };
         let rb = if pos < len_b {
             fb.seek(std::io::SeekFrom::Start(pos)).ok()?;
-            read_full_or_eof(fb, &mut buf_b[..span]).ok()?
+            read_full_or_eof(&mut fb, &mut buf_b[..span]).ok()?
         } else {
             0
         };
@@ -3416,15 +3420,20 @@ fn diff_files_using_fiemap(
     ))
 }
 
-pub(crate) fn read_sqlite_file_page(path: &std::path::Path, pgno: u32) -> Option<Vec<u8>> {
+pub(crate) fn read_sqlite_header(mut f: &std::fs::File) -> Option<[u8; 100]> {
     use std::io::{Read as _, Seek as _};
+    let mut hdr = [0u8; 100];
+    f.seek(std::io::SeekFrom::Start(0)).ok()?;
+    f.read_exact(&mut hdr).ok()?;
+    Some(hdr)
+}
+
+pub(crate) fn read_sqlite_file_page(mut f: &std::fs::File, pgno: u32) -> Option<Vec<u8>> {
+    use std::io::Seek as _;
     if pgno == 0 {
         return None;
     }
-    let mut f = std::fs::File::open(path).ok()?;
-    let mut hdr = [0u8; 100];
-    f.read_exact(&mut hdr).ok()?;
-    let ps = decode_sqlite_page_size(&hdr)?;
+    let ps = decode_sqlite_page_size(&read_sqlite_header(f)?)?;
     let offset = (pgno as u64 - 1).checked_mul(ps as u64)?;
     f.seek(std::io::SeekFrom::Start(offset)).ok()?;
     let mut buf = vec![0u8; ps];
@@ -3458,8 +3467,10 @@ fn read_full_or_eof<R: std::io::Read>(r: &mut R, buf: &mut [u8]) -> std::io::Res
 
 /// Read the 4-byte SQLite file change counter at header offset `24..28` (and header `schema_cookie`
 /// at `40..44`) from a raw SQLite file on disk. Used by P0-02 zero-TOCTOU snapshot fencing.
+/// Only for files that nobody has open in SQLite, as [`diff_sqlite_file_pages`].
 pub fn read_sqlite_file_header_stamp(path: &std::path::Path) -> Option<(u32, u32)> {
     use std::io::Read as _;
+    // raw open: for the callers of this function to know, nobody here calls it.
     let mut f = std::fs::File::open(path).ok()?;
     let mut hdr = [0u8; 100];
     f.read_exact(&mut hdr).ok()?;
@@ -3587,7 +3598,9 @@ impl PageMerkleIndex {
     }
 
     /// Compute a full page-level Merkle index for `path` (reads each page once in 1 MiB chunks).
+    /// Only for files that nobody has open in SQLite, as [`diff_sqlite_file_pages`].
     pub fn compute_full(path: &std::path::Path) -> Result<(Self, PageMerkleStats), VfsError> {
+        // raw open: a revision, or a private copy.
         let mut f = std::fs::File::open(path).map_err(|e| {
             VfsError::S3(S3Error::Config(format!(
                 "open '{}' for page merkle failed: {e}",
@@ -3614,6 +3627,7 @@ impl PageMerkleIndex {
             .len();
         let total_pages = (file_len as usize).div_ceil(page_size);
         let mut page_hashes = Vec::with_capacity(total_pages);
+        // raw open: as above.
         let mut f_all = std::fs::File::open(path)
             .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
         let chunk_pages = (1024 * 1024 / page_size).max(1);
@@ -3668,6 +3682,7 @@ impl PageMerkleIndex {
         else {
             return Self::compute_full(new_path);
         };
+        // raw open: a new revision.
         let mut f_new = std::fs::File::open(new_path)
             .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
         let new_len = f_new

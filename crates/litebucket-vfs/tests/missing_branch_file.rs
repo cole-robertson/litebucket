@@ -218,6 +218,42 @@ fn merge_fails_when_the_branch_is_deleted_or_replaced_meanwhile() {
     }
 }
 
+/// The branch goes away, or is replaced by a new one of the same name, after `changeset create` has
+/// read it for the last time. It then still looks at `main`, and waits here because that is locked.
+#[test]
+fn changeset_create_fails_when_the_branch_is_deleted_or_replaced_meanwhile() {
+    for replace in [false, true] {
+        let r = Repo::new("changeset");
+        // Only then does a writer keep readers out.
+        let main = Connection::open(&r.db).unwrap();
+        main.query_row("PRAGMA journal_mode = DELETE", [], |_| Ok(())).unwrap();
+        let path = r.repo.branch("main", "b", None, None, false).unwrap().path;
+        Connection::open(&path).unwrap().execute_batch("INSERT INTO t VALUES (100, 'branch')").unwrap();
+
+        main.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let res = std::thread::scope(|s| {
+            let create = s.spawn(|| r.repo.create_changeset("b", "main", None));
+            // Its snapshot of the branch is stored: that was the last read.
+            while !r.repo.log(Some("b"), 10).unwrap().iter().any(|rev| {
+                rev.label.as_deref().is_some_and(|label| label.starts_with("changeset:"))
+            }) {
+                assert!(!create.is_finished(), "it did not wait for main");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            r.repo.shred_branch("b").unwrap();
+            if replace {
+                let old = r.repo.log(Some("main"), 1).unwrap().remove(0).rev_id;
+                r.repo.branch("main", "b", Some(&old), None, false).unwrap();
+            }
+            main.execute_batch("ROLLBACK").unwrap();
+            create.join().unwrap()
+        });
+        let e = res.expect_err("the branch is gone").to_string();
+        assert!(e.contains("was deleted or replaced"), "replace={replace}: {e}");
+        assert!(r.repo.list_changesets(None).unwrap().is_empty(), "replace={replace}: it was stored");
+    }
+}
+
 /// Run `merge` against `other` on the same branch, at many offsets.
 fn race(tag: &str, other: impl Fn(&Repo, &str) + Sync) {
     let rounds: i64 = std::env::var("LB_RACE_ROUNDS").ok().and_then(|n| n.parse().ok()).unwrap_or(120);

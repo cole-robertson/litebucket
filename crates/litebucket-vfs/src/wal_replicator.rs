@@ -514,6 +514,7 @@ fn write_page_hashes_atomic(
     tmp_os.push(format!(".tmp.{}.{}", std::process::id(), uuid::Uuid::new_v4().simple()));
     let tmp_path = PathBuf::from(tmp_os);
 
+    // raw open: our own state file.
     let mut opts = OpenOptions::new();
     opts.create_new(true).write(true);
     #[cfg(unix)]
@@ -540,6 +541,7 @@ fn read_page_hashes(path: &Path, expected_prefix: &str) -> Option<SyncedPageHash
     if meta.file_type().is_symlink() || !meta.is_file() {
         return None;
     }
+    // raw open: our own state file.
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -597,6 +599,7 @@ fn write_persisted_position_atomic(pos_path: &Path, pos: &PersistedWalPosition) 
     tmp_os.push(format!(".tmp.{}.{}", std::process::id(), uuid::Uuid::new_v4().simple()));
     let tmp_path = PathBuf::from(tmp_os);
 
+    // raw open: our own state file.
     let mut opts = OpenOptions::new();
     opts.create_new(true).write(true);
     #[cfg(unix)]
@@ -622,6 +625,7 @@ fn read_persisted_position(pos_path: &Path) -> Option<PersistedWalPosition> {
     if meta.file_type().is_symlink() || !meta.is_file() {
         return None;
     }
+    // raw open: our own state file.
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -2792,6 +2796,7 @@ impl VolumeLock {
         {
             std::fs::create_dir_all(parent)?;
         }
+        // raw open: a lock file.
         let mut opts = OpenOptions::new();
         opts.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]
