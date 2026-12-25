@@ -1,13 +1,12 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, SystemTime};
 
 use crc::{CRC_32_ISCSI, Crc};
 use parking_lot::Mutex;
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tracing::warn;
 
@@ -20,14 +19,27 @@ const CRC32: Crc<u32> = Crc::<u32>::new(&CRC_32_ISCSI);
 
 /// Per-slot self-verifying header stored right before each cached page in `.bin`:
 /// `key_hash[16] || start_offset[8] || crc32[4]` = 28 bytes.
-/// Guarantees that even after an ungraceful `SIGKILL` mid-ring-wrap (when `idx.json` is stale
+/// Guarantees that even after an ungraceful `SIGKILL` mid-ring-wrap (when the index is stale
 /// relative to `.bin`), `get()` NEVER returns another page's bytes or torn writes — it detects
 /// the mismatch, drops the stale index entry, and falls back to S3.
 /// When an [`EncryptionKey`] is configured, every slot payload is additionally AES-256-GCM
 /// encrypted and authenticated with `key_hash || start_offset` as AAD so plaintext SQLite pages
 /// never touch local disk and CRC32 tampering cannot forge pages.
 const SLOT_HEADER_LEN: usize = 28;
-const INDEX_FORMAT_VERSION: u32 = 3;
+
+/// A persistent ring's index file (`l2-persist-*.idx`): a header, then one record per slot, in
+/// slot order: `page_tag[8] || sequence[8]`, big endian. The sequence counts inserts from 1, so it
+/// also says where the ring continues; 0 is an empty slot. Records are written in place, for the
+/// slots that changed.
+///
+/// Nothing here is synced, and nothing orders this file against the ring. It is only a list of
+/// where to look. `get()` believes the slot itself, so a record that is stale, torn, lost or made
+/// up costs one miss, and a slot that never reached the disk fails its own checksum.
+const INDEX_RECORD_LEN: usize = 16;
+const INDEX_HEADER_LEN: usize = 64;
+const INDEX_MAGIC: &[u8; 8] = b"LBRING\0\x04";
+/// Write the index after this many inserts: what a killed process can forget.
+const INDEX_EVERY: u64 = 128;
 
 /// Minimum free disk headroom preserved on the target filesystem before allocating a shared L2
 /// disk cache ring (64 MiB). Protects ephemeral cloud containers (such as Laravel Cloud `flex-1gb`)
@@ -82,22 +94,135 @@ pub(crate) fn clamp_l2_bytes_for_available_space(
     usize::try_from(clamped).unwrap_or(usize::MAX)
 }
 
-#[derive(Serialize, Deserialize)]
-struct PersistedIndex {
-    version: u32,
-    page_size: usize,
-    max_slots: usize,
-    next_slot: usize,
-    #[serde(default)]
-    encrypted: bool,
-    entries: Vec<(String, u64, usize)>,
-}
-
 fn hash_key_16(ltx_key: &str) -> [u8; 16] {
     let digest = Sha256::digest(ltx_key.as_bytes());
     let mut out = [0u8; 16];
     out.copy_from_slice(&digest[..16]);
     out
+}
+
+/// What the index knows a page by: its object and offset, folded to 64 bits (0 is an empty slot).
+/// Two pages of one object never share a tag. Two pages of different objects could; the slot holds
+/// the full 128-bit hash and the offset, so the second one is a miss.
+fn page_tag(key_hash: &[u8; 16], start: u64) -> u64 {
+    let (a, b) = key_hash.split_at(8);
+    let (a, b) = (u64::from_be_bytes(a.try_into().unwrap()), u64::from_be_bytes(b.try_into().unwrap()));
+    // Offsets in an object differ by whole pages, so spread them over all the bits: a ring's size is
+    // often a power of two, and [`SlotMap`] takes the tag modulo that. Every step is one to one.
+    let mut tag = a ^ start.wrapping_mul(b | 1);
+    tag = (tag ^ (tag >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    tag = (tag ^ (tag >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (tag ^ (tag >> 31)).max(1)
+}
+
+/// Which slot holds which page: a hash table whose chains run through the slots. 16 bytes per slot,
+/// allocated once. A full ring removes an entry for every one it adds, and a `HashMap` answers that
+/// by growing to twice the size and rehashing, with the ring locked.
+#[derive(Default)]
+struct SlotMap {
+    /// Each slot's [`page_tag`], 0 when it is empty.
+    tags: Vec<u64>,
+    /// `tag % slots` -> the first slot of that chain, plus one. 0 ends a chain.
+    heads: Vec<u32>,
+    next: Vec<u32>,
+    len: usize,
+}
+
+impl SlotMap {
+    fn new(slots: usize) -> Self {
+        Self { tags: vec![0; slots], heads: vec![0; slots], next: vec![0; slots], len: 0 }
+    }
+
+    fn chain(&self, tag: u64) -> usize {
+        (tag % self.heads.len() as u64) as usize
+    }
+
+    fn find(&self, tag: u64) -> Option<usize> {
+        if self.len == 0 {
+            return None;
+        }
+        let mut at = self.heads[self.chain(tag)];
+        while at != 0 {
+            let slot = at as usize - 1;
+            if self.tags[slot] == tag {
+                return Some(slot);
+            }
+            at = self.next[slot];
+        }
+        None
+    }
+
+    /// Put `tag`, which must not be in the map, into `slot`, which must be empty.
+    fn set(&mut self, slot: usize, tag: u64) {
+        debug_assert!(self.tags[slot] == 0 && self.find(tag).is_none());
+        let chain = self.chain(tag);
+        self.tags[slot] = tag;
+        self.next[slot] = std::mem::replace(&mut self.heads[chain], slot as u32 + 1);
+        self.len += 1;
+    }
+
+    /// Empty `slot`. False if it already was.
+    fn clear(&mut self, slot: usize) -> bool {
+        let tag = std::mem::take(&mut self.tags[slot]);
+        if tag == 0 {
+            return false;
+        }
+        let (chain, this) = (self.chain(tag), slot as u32 + 1);
+        if self.heads[chain] == this {
+            self.heads[chain] = self.next[slot];
+        } else {
+            let mut before = self.heads[chain] as usize - 1;
+            while self.next[before] != this {
+                before = self.next[before] as usize - 1;
+            }
+            self.next[before] = self.next[slot];
+        }
+        self.len -= 1;
+        true
+    }
+}
+
+/// The index file's header. An index written for any other ring geometry is not this one's.
+fn index_header(page_size: usize, max_slots: usize, encrypted: bool) -> [u8; INDEX_HEADER_LEN] {
+    let mut h = [0u8; INDEX_HEADER_LEN];
+    h[..8].copy_from_slice(INDEX_MAGIC);
+    h[8..16].copy_from_slice(&(page_size as u64).to_be_bytes());
+    h[16..24].copy_from_slice(&(max_slots as u64).to_be_bytes());
+    h[24] = u8::from(encrypted);
+    h
+}
+
+/// Read the records of the first `live_slots` slots (the ring file may be shorter than its index).
+/// Returns each slot's tag and how many pages were ever inserted. `None`: not this ring's index.
+fn read_index(
+    file: &File,
+    header: &[u8; INDEX_HEADER_LEN],
+    max_slots: usize,
+    live_slots: usize,
+) -> Option<(Vec<u64>, u64)> {
+    let mut r = BufReader::with_capacity(1 << 20, file);
+    let mut found = [0u8; INDEX_HEADER_LEN];
+    r.seek(SeekFrom::Start(0)).ok()?;
+    r.read_exact(&mut found).ok()?;
+    if found != *header {
+        return None;
+    }
+    let mut slot_tags = vec![0u64; max_slots];
+    let mut inserted = 0u64;
+    let mut record = [0u8; INDEX_RECORD_LEN];
+    for (slot, slot_tag) in slot_tags.iter_mut().enumerate().take(live_slots) {
+        if r.read_exact(&mut record).is_err() {
+            break;
+        }
+        let tag = u64::from_be_bytes(record[..8].try_into().unwrap());
+        let seq = u64::from_be_bytes(record[8..].try_into().unwrap());
+        // A record's sequence belongs to its slot. (The upper bound keeps the counter from wrapping.)
+        if tag != 0 && seq != 0 && seq < 1 << 62 && (seq - 1) % max_slots as u64 == slot as u64 {
+            *slot_tag = tag;
+            inserted = inserted.max(seq);
+        }
+    }
+    Some((slot_tags, inserted))
 }
 
 fn slot_crc32(key_hash: &[u8; 16], start: u64, payload: &[u8]) -> u32 {
@@ -204,7 +329,7 @@ pub(crate) fn open_private_file(
 /// `l2-persist-*.idx.json.tmp.*` files left behind in `dir` by crashed / `SIGKILL`'d processes
 /// whose advisory `flock` is no longer held.
 ///
-/// - Never touches active `l2-persist-*.bin` / `.idx.json` files, symlinks, non-regular files, or
+/// - Never touches active `l2-persist-*.bin` / `.idx` files, symlinks, non-regular files, or
 ///   files owned by another user.
 /// - Never disturbs live sibling processes (which hold an exclusive `flock` on their `l2-*.bin`
 ///   and `litebucket-txn-*.spill` files).
@@ -318,19 +443,20 @@ fn shared_disk_caches() -> &'static SharedCacheRegistry {
 /// sibling processes.
 pub struct DiskPageCache {
     path: PathBuf,
-    index_path: Option<PathBuf>,
+    /// Persistent rings only. `None` as well when it could not be opened: the ring then works, and
+    /// starts cold next time.
+    index_file: Option<File>,
     persistent: bool,
     encrypted: bool,
     file: File,
     page_size: usize,
     max_slots: usize,
-    next_slot: usize,
-    inserts_since_persist: usize,
+    /// Pages ever inserted. The next one goes into slot `inserted % max_slots`.
+    inserted: u64,
+    /// `inserted` when the index file was last written.
+    indexed: u64,
     encryption_key: Option<EncryptionKey>,
-    /// `(ltx_key, start_offset) -> slot_index`
-    index: HashMap<(String, u64), usize>,
-    /// Reverse lookup `slot_index -> key` so ring overwrite cleanly removes the evicted key
-    slot_keys: Vec<Option<(String, u64)>>,
+    slots: SlotMap,
     direct: bool,
     pub hits: u64,
     pub misses: u64,
@@ -353,17 +479,16 @@ impl DiskPageCache {
         let max_slots = (max_bytes / (page_size + SLOT_HEADER_LEN + AES_GCM_OVERHEAD)).max(1);
         Ok(Self {
             path,
-            index_path: None,
+            index_file: None,
             persistent: true,
             encrypted,
             file,
             page_size,
             max_slots,
-            next_slot: 0,
-            inserts_since_persist: 0,
+            inserted: 0,
+            indexed: 0,
             encryption_key: None,
-            index: HashMap::new(),
-            slot_keys: vec![],
+            slots: SlotMap::default(),
             direct: true,
             hits: 0,
             misses: 0,
@@ -507,7 +632,7 @@ impl DiskPageCache {
     ) -> std::io::Result<Self> {
         ensure_private_dir(dir)?;
         let _ = sweep_orphaned_caches(dir);
-        let max_slots = (max_bytes / page_size.max(512)).max(1);
+        let max_slots = (max_bytes / page_size.max(512)).clamp(1, u32::MAX as usize - 1);
         let path = dir.join(format!("l2-{}.bin", uuid::Uuid::new_v4()));
         let file = open_private_file(&path, true, true)?;
         // Hold an exclusive advisory flock for this file's lifetime so sibling processes know it
@@ -515,17 +640,16 @@ impl DiskPageCache {
         let _ = file.try_lock();
         Ok(Self {
             path,
-            index_path: None,
+            index_file: None,
             persistent: false,
             encrypted,
             file,
             page_size,
             max_slots,
-            next_slot: 0,
-            inserts_since_persist: 0,
+            inserted: 0,
+            indexed: 0,
             encryption_key,
-            index: HashMap::new(),
-            slot_keys: vec![None; max_slots],
+            slots: SlotMap::new(max_slots),
             direct: false,
             hits: 0,
             misses: 0,
@@ -577,10 +701,10 @@ impl DiskPageCache {
     ) -> std::io::Result<Self> {
         ensure_private_dir(dir)?;
         let _ = sweep_orphaned_caches(dir);
-        let max_slots = (max_bytes / page_size.max(512)).max(1);
+        let max_slots = (max_bytes / page_size.max(512)).clamp(1, u32::MAX as usize - 1);
         let name_hash = hex::encode(&Sha256::digest(cache_name.as_bytes())[..16]);
         let path = dir.join(format!("l2-persist-{name_hash}.bin"));
-        let index_path = dir.join(format!("l2-persist-{name_hash}.idx.json"));
+        let index_path = dir.join(format!("l2-persist-{name_hash}.idx"));
 
         let file = open_private_file(&path, false, false)?;
         if file.try_lock().is_err() {
@@ -624,49 +748,55 @@ impl DiskPageCache {
         };
         let stride = (SLOT_HEADER_LEN + payload_len) as u64;
 
-        let mut index = HashMap::new();
-        let mut slot_keys = vec![None; max_slots];
-        let mut next_slot = 0usize;
-
-        if let Ok(mut idx_file) = open_private_file(&index_path, false, false) {
-            let mut raw = Vec::new();
-            if std::io::Read::read_to_end(&mut idx_file, &mut raw).is_ok()
-                && let Ok(persisted) = serde_json::from_slice::<PersistedIndex>(&raw)
-                    && persisted.version == INDEX_FORMAT_VERSION
-                        && persisted.page_size == page_size
-                        && persisted.max_slots == max_slots
-                        && persisted.encrypted == encrypted
-                    {
-                        next_slot = persisted.next_slot;
-                        for (k, start, slot) in persisted.entries {
-                            let end_off = ((slot as u64) + 1).saturating_mul(stride);
-                            if slot < max_slots && end_off <= file_len {
-                                slot_keys[slot] = Some((k.clone(), start));
-                                index.insert((k, start), slot);
-                            }
-                        }
-                    }
+        // Releases up to 0.8.0 kept a JSON index. Start cold once instead of reading it; an old
+        // release that opens this ring later finds no index either, and does the same.
+        let _ = std::fs::remove_file(dir.join(format!("l2-persist-{name_hash}.idx.json")));
+        let header = index_header(page_size, max_slots, encrypted);
+        let live_slots = usize::try_from(file_len / stride).unwrap_or(usize::MAX);
+        let mut index_file = open_private_file(&index_path, false, false).ok();
+        let (tags, inserted) = index_file
+            .as_ref()
+            .and_then(|f| read_index(f, &header, max_slots, live_slots))
+            .unwrap_or_else(|| {
+                // New, damaged, or another geometry's: empty it first, so that no crash can leave
+                // old records under the new header.
+                if let Some(f) = &mut index_file {
+                    let _ = f.set_len(0).and_then(|()| f.rewind()).and_then(|()| f.write_all(&header));
+                }
+                (vec![0; max_slots], 0)
+            });
+        // Oldest slot first. A page can be on record twice (it was found damaged and fetched
+        // again); the newer slot wins.
+        let mut slots = SlotMap { tags, ..SlotMap::new(max_slots) };
+        let oldest = (inserted % max_slots as u64) as usize;
+        for slot in (oldest..max_slots).chain(0..oldest) {
+            let tag = std::mem::take(&mut slots.tags[slot]);
+            if tag != 0 {
+                if let Some(older) = slots.find(tag) {
+                    slots.clear(older);
+                }
+                slots.set(slot, tag);
+            }
         }
 
         // If the persisted index was rejected (e.g. `disk_cache_mb` was reduced) and the existing
         // file exceeds our new ring capacity, truncate it so local disk space is reclaimed.
-        if index.is_empty() && file_len > (max_slots as u64).saturating_mul(stride) {
+        if slots.len == 0 && file_len > (max_slots as u64).saturating_mul(stride) {
             let _ = file.set_len(0);
         }
 
         Ok(Self {
             path,
-            index_path: Some(index_path),
+            index_file,
             persistent: true,
             encrypted,
             file,
             page_size,
             max_slots,
-            next_slot,
-            inserts_since_persist: 0,
+            inserted,
+            indexed: inserted,
             encryption_key,
-            index,
-            slot_keys,
+            slots,
             direct: false,
             hits: 0,
             misses: 0,
@@ -678,41 +808,29 @@ impl DiskPageCache {
         self.persistent
     }
 
+    /// Write the index records of the slots filled since the last call: 2 KB per 128 pages, in one
+    /// write, or two when the ring wrapped. Best effort: a record that is lost is a page that has
+    /// to be fetched again after a restart.
     pub fn persist_index(&mut self) {
-        if !self.persistent {
-            return;
-        }
-        let Some(ref idx_path) = self.index_path else {
+        let Some(file) = &mut self.index_file else {
             return;
         };
-        // Ensure all ring slot writes hit disk BEFORE publishing the updated index file.
-        if self.file.sync_data().is_err() {
-            return;
-        }
-        let entries: Vec<(String, u64, usize)> = self
-            .index
-            .iter()
-            .map(|((k, s), &slot)| (k.clone(), *s, slot))
-            .collect();
-        let snapshot = PersistedIndex {
-            version: INDEX_FORMAT_VERSION,
-            page_size: self.page_size,
-            max_slots: self.max_slots,
-            next_slot: self.next_slot,
-            encrypted: self.encrypted,
-            entries,
-        };
-        if let Ok(bytes) = serde_json::to_vec(&snapshot) {
-            let tmp = idx_path.with_extension(format!("json.tmp.{}", uuid::Uuid::new_v4()));
-            if let Ok(mut tmp_file) = open_private_file(&tmp, false, true) {
-                if tmp_file.write_all(&bytes).is_ok() && tmp_file.sync_data().is_ok() {
-                    let _ = std::fs::rename(&tmp, idx_path);
-                } else {
-                    let _ = std::fs::remove_file(&tmp);
-                }
+        let max_slots = self.max_slots as u64;
+        let mut seq = self.indexed.max(self.inserted.saturating_sub(max_slots));
+        while seq < self.inserted {
+            let slot = seq % max_slots;
+            let run = (self.inserted - seq).min(max_slots - slot).min(65_536);
+            let mut records = Vec::with_capacity(run as usize * INDEX_RECORD_LEN);
+            for i in 0..run {
+                let tag = self.slots.tags[(slot + i) as usize];
+                records.extend_from_slice(&tag.to_be_bytes());
+                records.extend_from_slice(&(seq + i + 1).to_be_bytes());
             }
+            let offset = INDEX_HEADER_LEN as u64 + slot * INDEX_RECORD_LEN as u64;
+            let _ = file.seek(SeekFrom::Start(offset)).and_then(|_| file.write_all(&records));
+            seq += run;
         }
-        self.inserts_since_persist = 0;
+        self.indexed = self.inserted;
     }
 
     pub fn max_slots(&self) -> usize {
@@ -724,15 +842,15 @@ impl DiskPageCache {
     }
 
     pub fn len(&self) -> usize {
-        self.index.len()
+        self.slots.len
     }
 
     pub fn is_empty(&self) -> bool {
-        self.index.is_empty()
+        self.slots.len == 0
     }
 
     pub fn contains(&self, ltx_key: &str, start: u64) -> bool {
-        self.index.contains_key(&(ltx_key.to_string(), start))
+        self.slots.find(page_tag(&hash_key_16(ltx_key), start)).is_some()
     }
 
     pub fn get(&mut self, ltx_key: &str, start: u64) -> Option<Vec<u8>> {
@@ -745,14 +863,14 @@ impl DiskPageCache {
         start: u64,
         key_override: Option<&EncryptionKey>,
     ) -> Option<Vec<u8>> {
-        let lookup = (ltx_key.to_string(), start);
-        let slot = match self.index.get(&lookup).copied() {
-            _ if self.direct => self.direct_slot(&hash_key_16(ltx_key), start),
-            Some(s) => s,
-            None => {
-                self.misses += 1;
-                return None;
-            }
+        let expected_hash = hash_key_16(ltx_key);
+        let slot = if self.direct {
+            self.direct_slot(&expected_hash, start)
+        } else if let Some(slot) = self.slots.find(page_tag(&expected_hash, start)) {
+            slot
+        } else {
+            self.misses += 1;
+            return None;
         };
         let stride = self.slot_stride();
         let mut raw = vec![0u8; stride];
@@ -763,15 +881,11 @@ impl DiskPageCache {
         let ok = false;
 
         if !ok {
-            self.index.remove(&lookup);
-            if slot < self.slot_keys.len() {
-                self.slot_keys[slot] = None;
-            }
+            self.forget(slot);
             self.misses += 1;
             return None;
         }
 
-        let expected_hash = hash_key_16(ltx_key);
         let stored_hash = &raw[0..16];
         let stored_start = u64::from_be_bytes(raw[16..24].try_into().unwrap());
         let stored_crc = u32::from_be_bytes(raw[24..28].try_into().unwrap());
@@ -782,10 +896,7 @@ impl DiskPageCache {
             || stored_crc != slot_crc32(&expected_hash, start, stored_payload)
         {
             // Stale index entry (e.g. crash after ring wrap) or corrupted slot: evict & re-fetch from S3.
-            self.index.remove(&lookup);
-            if slot < self.slot_keys.len() {
-                self.slot_keys[slot] = None;
-            }
+            self.forget(slot);
             self.misses += 1;
             return None;
         }
@@ -799,10 +910,7 @@ impl DiskPageCache {
             match enc.decrypt_aead(&aad, stored_payload) {
                 Ok(pt) if pt.len() == self.page_size => pt,
                 _ => {
-                    self.index.remove(&lookup);
-                    if slot < self.slot_keys.len() {
-                        self.slot_keys[slot] = None;
-                    }
+                    self.forget(slot);
                     self.misses += 1;
                     return None;
                 }
@@ -813,6 +921,13 @@ impl DiskPageCache {
 
         self.hits += 1;
         Some(page)
+    }
+
+    /// The slot does not hold what the index said.
+    fn forget(&mut self, slot: usize) {
+        if !self.direct {
+            self.slots.clear(slot);
+        }
     }
 
     pub fn insert(&mut self, ltx_key: &str, start: u64, page: &[u8]) {
@@ -830,9 +945,8 @@ impl DiskPageCache {
     }
 
     /// Insert a batch of pages belonging to the SAME immutable `ltx_key` into L2 SSD cache:
-    /// computes `SHA-256(ltx_key)` once, reuses one frame buffer, and persists the index at most
-    /// once at the end of the batch (eliminating per-page SHA-256 + repeated fsync stalls during
-    /// chunked commits, compaction, readahead, and L2 prefetch!).
+    /// computes `SHA-256(ltx_key)` once, reuses one frame buffer, and writes the changed index
+    /// records at most once, at the end of the batch.
     pub fn insert_batch<'a, I>(&mut self, ltx_key: &str, items: I)
     where
         I: IntoIterator<Item = (u64, &'a [u8])>,
@@ -863,14 +977,13 @@ impl DiskPageCache {
         let key_hash = hash_key_16(ltx_key);
         let stride = self.slot_stride();
         let mut frame = Vec::with_capacity(stride);
-        let mut inserted_any = false;
 
         for (start, page) in iter {
             if page.len() != self.page_size {
                 continue;
             }
-            let k = (ltx_key.to_string(), start);
-            if self.index.contains_key(&k) {
+            let tag = page_tag(&key_hash, start);
+            if self.slots.find(tag).is_some() {
                 continue;
             }
 
@@ -891,16 +1004,11 @@ impl DiskPageCache {
             let slot = if self.direct {
                 self.direct_slot(&key_hash, start)
             } else {
-                self.next_slot % self.max_slots
+                let slot = (self.inserted % self.max_slots as u64) as usize;
+                self.inserted += 1;
+                self.evictions += u64::from(self.slots.clear(slot));
+                slot
             };
-            self.next_slot = self.next_slot.wrapping_add(1);
-
-            if !self.direct
-                && let Some(old_key) = self.slot_keys[slot].take()
-            {
-                self.index.remove(&old_key);
-                self.evictions += 1;
-            }
 
             let crc = slot_crc32(&key_hash, start, payload);
             frame.clear();
@@ -915,16 +1023,11 @@ impl DiskPageCache {
                 if self.direct {
                     continue;
                 }
-                self.slot_keys[slot] = Some(k.clone());
-                self.index.insert(k, slot);
-                inserted_any = true;
-                if self.persistent {
-                    self.inserts_since_persist += 1;
-                }
+                self.slots.set(slot, tag);
             }
         }
 
-        if inserted_any && self.persistent && self.inserts_since_persist >= 128 {
+        if self.inserted - self.indexed >= INDEX_EVERY {
             self.persist_index();
         }
     }
@@ -1012,11 +1115,11 @@ mod tests {
         {
             let mut c = DiskPageCache::open_persistent(&dir, "prod/ring", 4096, 4096).unwrap();
             bin_path = c.path.clone();
-            idx_path = c.index_path.clone().unwrap();
+            idx_path = bin_path.with_extension("idx");
             c.insert("prod/ring/ltx/1.ltx", 64, &p1);
             c.persist_index();
-            // Save stale idx.json pointing slot 0 to ltx/1.ltx, then overwrite slot 0 with ltx/2.ltx
-            // without updating idx.json (simulating SIGKILL mid-ring-wrap!).
+            // Save a stale index pointing slot 0 to ltx/1.ltx, then overwrite slot 0 with ltx/2.ltx
+            // without updating the index (simulating SIGKILL mid-ring-wrap!).
             let stale_idx = std::fs::read(&idx_path).unwrap();
             c.insert("prod/ring/ltx/2.ltx", 64, &p2);
             drop(c);
@@ -1268,5 +1371,429 @@ mod tests {
             clamp_l2_bytes_for_available_space(128 * mib, 4096, 40 * mib64, 0, true),
             0
         );
+    }
+
+    #[test]
+    fn slot_map_agrees_with_a_hash_map() {
+        let mut x = 77u64;
+        let mut below = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 20) % n
+        };
+        for slots in [1, 2, 7, 100] {
+            let (mut map, mut model) = (SlotMap::new(slots), HashMap::new());
+            for _ in 0..20_000 {
+                // Few tags, half of them multiples of the size, so that chains get long.
+                let tag = 1 + below(slots as u64 * 2) * [1, slots as u64][below(2) as usize];
+                let slot = below(slots as u64) as usize;
+                assert_eq!(map.find(tag), model.get(&tag).copied());
+                assert_eq!(map.clear(slot), model.values().any(|&s| s == slot));
+                model.retain(|_, s| *s != slot);
+                if !model.contains_key(&tag) && below(4) > 0 {
+                    map.set(slot, tag);
+                    model.insert(tag, slot);
+                }
+                assert_eq!(map.len, model.len());
+            }
+            for (tag, slot) in model {
+                assert_eq!(map.find(tag), Some(slot));
+            }
+        }
+    }
+
+    /// A ring full of whole 16 MB chunks, the usual content, at the usual power-of-two sizes: a
+    /// look-up must not have to walk past the other pages of the same chunk.
+    #[test]
+    fn chains_stay_short_when_a_ring_holds_whole_chunks() {
+        for (slots, page_stride) in [(16_384u64, 4096), (16_384, 4124), (262_144, 4096), (100_000, 4096)] {
+            let mut map = SlotMap::new(slots as usize);
+            for n in 0..slots {
+                let hash = hash_key_16(&format!("bucket:db/snapshots/c{:08x}.ltx", n / 4096));
+                map.set(n as usize, page_tag(&hash, 16_448 + n % 4096 * page_stride));
+            }
+            let longest = map.heads.iter().map(|&head| {
+                std::iter::successors((head != 0).then_some(head), |&at| {
+                    Some(map.next[at as usize - 1]).filter(|&next| next != 0)
+                })
+                .count()
+            });
+            // Random placement at one entry per chain gives 7 to 9.
+            assert!(longest.max().unwrap() <= 14, "{slots} slots, stride {page_stride}");
+        }
+    }
+
+    /// What page `n` of the test's bucket holds. Every hit is compared with this, so a page served
+    /// from the wrong slot, a torn page and a stale page all show.
+    fn bucket_page(n: u64) -> (String, u64, Vec<u8>) {
+        let mut x = n.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut page = Vec::with_capacity(4096);
+        while page.len() < 4096 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            page.extend_from_slice(&x.to_le_bytes());
+        }
+        (format!("bucket:tenant/ltx/{:016x}.ltx#77", n / 50), 64 + (n % 50) * 4096, page)
+    }
+    fn put(c: &mut DiskPageCache, n: u64, key: Option<&EncryptionKey>) {
+        let (object, start, page) = bucket_page(n);
+        c.insert_with_key(&object, start, &page, key);
+    }
+    /// Look up pages `0..n`: how many hit. Panics on a hit with any byte wrong.
+    fn check_all(c: &mut DiskPageCache, n: u64, key: Option<&EncryptionKey>) -> usize {
+        let mut hits = 0;
+        for i in 0..n {
+            let (object, start, want) = bucket_page(i);
+            if let Some(got) = c.get_with_key(&object, start, key) {
+                assert!(got == want, "page {i} came back wrong");
+                hits += 1;
+            }
+        }
+        hits
+    }
+    struct TestDir(PathBuf);
+    impl TestDir {
+        fn new() -> Self {
+            Self(std::env::temp_dir().join(format!("lb-ring-{}", uuid::Uuid::new_v4())))
+        }
+        fn ring(&self, slots: usize) -> DiskPageCache {
+            let c = DiskPageCache::open_persistent(&self.0, "ring", 4096, slots * 4096).unwrap();
+            assert!(c.is_persistent());
+            c
+        }
+        fn file(&self, ext: &str) -> PathBuf {
+            let name = hex::encode(&Sha256::digest(b"ring")[..16]);
+            self.0.join(format!("l2-persist-{name}.{ext}"))
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn ring_continues_where_it_stopped_after_a_restart() {
+        let dir = TestDir::new();
+        // 300 slots, 1,000 pages in 10 sittings: each restart lands somewhere else in the ring.
+        for sitting in 0..10 {
+            let mut c = dir.ring(300);
+            assert_eq!(c.len(), (sitting * 100).min(300), "nothing lost, nothing extra");
+            for n in 0..100 {
+                put(&mut c, sitting as u64 * 100 + n, None);
+            }
+        }
+        let mut c = dir.ring(300);
+        // First in, first out: exactly the last 300 are there.
+        assert_eq!(check_all(&mut c, 700, None), 0);
+        assert_eq!(check_all(&mut c, 1000, None), 300);
+        let records = std::fs::metadata(dir.file("idx")).unwrap().len();
+        assert_eq!(records, (INDEX_HEADER_LEN + 300 * INDEX_RECORD_LEN) as u64);
+    }
+
+    /// A page whose slot went bad is fetched again, into another slot. The bad slot's record stays
+    /// in the index file, so after a restart the page is on record twice: the good one must win.
+    #[test]
+    fn a_page_fetched_again_is_found_after_a_restart() {
+        let dir = TestDir::new();
+        let mut c = dir.ring(100);
+        for n in 0..90 {
+            put(&mut c, n, None);
+        }
+        c.persist_index();
+        for bad in [3, 70] {
+            c.file.write_all_at(b"damage", bad * c.slot_stride() as u64 + 500).unwrap();
+            assert_eq!(check_all(&mut c, 90, None), 89);
+            put(&mut c, bad, None);
+            assert_eq!(check_all(&mut c, 90, None), 90);
+        }
+        drop(c);
+        let mut c = dir.ring(100);
+        assert_eq!((c.len(), check_all(&mut c, 90, None)), (90, 90));
+    }
+
+    /// Only the slots that changed are written: the old index was rewritten whole every time.
+    #[test]
+    fn index_write_does_not_grow_with_the_ring() {
+        let dir = TestDir::new();
+        let mut c = dir.ring(100_000);
+        for n in 0..INDEX_EVERY - 1 {
+            put(&mut c, n, None);
+        }
+        let len = || std::fs::metadata(dir.file("idx")).unwrap().len();
+        assert_eq!(len(), INDEX_HEADER_LEN as u64, "nothing written before {INDEX_EVERY} inserts");
+        put(&mut c, INDEX_EVERY - 1, None);
+        assert_eq!(len(), INDEX_HEADER_LEN as u64 + INDEX_EVERY * INDEX_RECORD_LEN as u64);
+    }
+
+    /// A power cut is worse than a kill: nothing was synced, so each block of each file is on disk
+    /// in any version it ever had, or not at all. Build such files and read them.
+    #[test]
+    fn any_mix_of_old_and_new_disk_blocks_never_serves_a_wrong_page() {
+        let mut x = 0xD15C_0000_0001u64;
+        let mut below = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 20) % n
+        };
+        let dir = TestDir::new();
+        // What each file held at eight moments while the ring went round twice.
+        let mut moments: Vec<[Vec<u8>; 2]> = vec![[vec![], vec![]]];
+        let mut c = dir.ring(200);
+        for n in 0..480 {
+            put(&mut c, n, None);
+            if n % 60 == 59 {
+                c.persist_index();
+                moments.push(["bin", "idx"].map(|e| std::fs::read(dir.file(e)).unwrap()));
+            }
+        }
+        drop(c);
+        let (mut hits, mut misses_on_record) = (0, 0);
+        for round in 0..300 {
+            for (i, ext) in ["bin", "idx"].into_iter().enumerate() {
+                let block = [512, 4096][round % 2];
+                let mut mixed = moments.last().unwrap()[i].clone();
+                for (at, out) in mixed.chunks_mut(block).enumerate() {
+                    let from = &moments[below(moments.len() as u64) as usize][i];
+                    out.fill(0);
+                    if let Some(old) = from.get(at * block..) {
+                        let n = old.len().min(out.len());
+                        out[..n].copy_from_slice(&old[..n]);
+                    }
+                }
+                // The index header is written once, before any record: keep it, or nothing is read.
+                if ext == "idx" {
+                    mixed[..64].copy_from_slice(&moments[1][1][..64]);
+                }
+                std::fs::write(dir.file(ext), mixed).unwrap();
+            }
+            let mut c = dir.ring(200);
+            let on_record = c.len();
+            let h = check_all(&mut c, 480, None);
+            hits += h;
+            misses_on_record += on_record - h;
+            // And the ring still works on top of the damage.
+            for n in 1000..1100 {
+                put(&mut c, n, None);
+            }
+            assert_eq!(check_all(&mut c, 1100, None) - check_all(&mut c, 480, None), 100);
+        }
+        assert!(hits > 1000 && misses_on_record > 1000, "{hits} hits, {misses_on_record} misses: the mix is too tame");
+    }
+
+    #[test]
+    fn random_damage_to_either_file_is_a_miss_never_a_wrong_page() {
+        let mut x = 0xBAD_B17Eu64;
+        let mut below = move |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 20) as usize % n
+        };
+        let key = EncryptionKey::from_bytes([5; 32]);
+        for key in [None, Some(key)] {
+            let dir = TestDir::new();
+            let open = || {
+                let c = DiskPageCache::open_persistent_with_key(&dir.0, "ring", 4096, 150 * 4096, key.clone());
+                assert!(c.as_ref().unwrap().is_persistent());
+                c.unwrap()
+            };
+            let mut c = open();
+            for n in 0..200 {
+                put(&mut c, n, None);
+            }
+            drop(c);
+            let good = ["bin", "idx"].map(|e| std::fs::read(dir.file(e)).unwrap());
+            let mut lost = 0;
+            for round in 0..150u64 {
+                for (good, ext) in good.iter().zip(["bin", "idx"]) {
+                    let mut bad = good.clone();
+                    match round % 5 {
+                        // single flipped bits, overwritten runs, runs copied from elsewhere, a cut
+                        // file, garbage
+                        0 | 1 => (0..40).for_each(|_| bad[below(good.len())] ^= 1 << below(8)),
+                        2 => {
+                            let (from, to, n) = (below(good.len()), below(good.len()), below(9000));
+                            let n = n.min(good.len() - from).min(good.len() - to);
+                            bad[to..to + n].copy_from_slice(&good[from..from + n]);
+                        }
+                        3 => bad.truncate(below(good.len())),
+                        _ => {
+                            let (at, n) = (below(good.len()), below(20_000));
+                            bad[at..].iter_mut().take(n).for_each(|b| *b = below(256) as u8);
+                        }
+                    }
+                    std::fs::write(dir.file(ext), bad).unwrap();
+                }
+                let mut c = open();
+                lost += 150 - check_all(&mut c, 200, None);
+                // And the ring still works on top of the damage, over a restart too.
+                let fresh = 1000 * (round + 1);
+                for n in fresh..fresh + 20 {
+                    put(&mut c, n, None);
+                }
+                drop(c);
+                let mut c = open();
+                for n in fresh..fresh + 20 {
+                    let (object, start, page) = bucket_page(n);
+                    assert!(c.get(&object, start) == Some(page), "round {round}: lost page {n}");
+                }
+            }
+            assert!(lost > 150, "the damage never hit anything");
+        }
+    }
+
+    /// The index knows a page by 64 bits. When two pages share them, the slot settles it.
+    #[test]
+    fn colliding_index_tags_are_a_miss() {
+        let dir = TestDir::new();
+        let mut c = dir.ring(8);
+        put(&mut c, 1, None);
+        let ((a, a_start, _), (b, b_start, _)) = (bucket_page(1), bucket_page(60));
+        let (a_tag, b_tag) = (page_tag(&hash_key_16(&a), a_start), page_tag(&hash_key_16(&b), b_start));
+        // Pretend that page 60 folds to the tag of page 1.
+        let slot = c.slots.find(a_tag).unwrap();
+        c.slots.clear(slot);
+        c.slots.set(slot, b_tag);
+        assert!(c.get(&b, b_start).is_none());
+        put(&mut c, 60, None);
+        assert_eq!(check_all(&mut c, 100, None), 1);
+        // Within one object the fold cannot collide: an odd multiplier maps offsets one to one.
+        let hash = hash_key_16(&a);
+        let tags: std::collections::HashSet<u64> =
+            (0..100_000u64).map(|n| page_tag(&hash, 64 + n * 4096)).collect();
+        assert_eq!(tags.len(), 100_000);
+    }
+
+    #[test]
+    fn reopening_with_other_settings_starts_cold_and_right() {
+        let dir = TestDir::new();
+        let key = EncryptionKey::from_bytes([3; 32]);
+        let mut largest = 0;
+        // (page size, slots, encrypted, how many of the 400 pages survive the reopen)
+        for (page_size, slots, encrypted, warm) in [
+            (4096, 200, false, 0),
+            (4096, 200, false, 200), // same settings: all of it
+            (4096, 100, false, 0),   // smaller
+            (4096, 300, false, 0),   // larger
+            (4096, 300, true, 0),    // now encrypted
+            (4096, 300, true, 300),
+            (4096, 300, false, 0), // and back
+            (8192, 150, false, 0),
+            (4096, 300, false, 0),
+            (4096, 300, false, 300),
+        ] {
+            let mut c = DiskPageCache::open_persistent_with_key(
+                &dir.0, "ring", page_size, slots * page_size, encrypted.then(|| key.clone()),
+            )
+            .unwrap();
+            let what = format!("{page_size} B, {slots} slots, encrypted {encrypted}");
+            assert_eq!(c.len(), warm, "{what}");
+            if page_size == 4096 {
+                assert_eq!(check_all(&mut c, 400, None), warm, "{what}");
+            }
+            let stride = c.slot_stride();
+            for n in 0..400 {
+                let (object, start, mut page) = bucket_page(n);
+                page.resize(page_size, 7);
+                c.insert(&object, start, &page);
+            }
+            drop(c);
+            let len = std::fs::metadata(dir.file("bin")).unwrap().len();
+            assert!(len <= (largest.max(slots) * stride) as u64, "{what}: {len} bytes");
+            if slots == 100 {
+                assert_eq!(len, (slots * stride) as u64, "a smaller ring gives its disk back");
+            }
+            largest = slots;
+        }
+    }
+
+    /// 0.8.0 left `*.idx.json` behind. It is not read, not an error, and does not stay.
+    #[test]
+    fn an_old_json_index_costs_one_cold_start() {
+        let dir = TestDir::new();
+        let mut c = dir.ring(100);
+        for n in 0..50 {
+            put(&mut c, n, None);
+        }
+        drop(c);
+        // As 0.8.0 left it: the same slots, its own index, none of ours.
+        std::fs::remove_file(dir.file("idx")).unwrap();
+        let (object, start, _) = bucket_page(0);
+        let json = format!(
+            r#"{{"version":3,"page_size":4096,"max_slots":100,"next_slot":50,"encrypted":false,"entries":[["{object}",{start},0]]}}"#
+        );
+        std::fs::write(dir.file("idx.json"), json).unwrap();
+        let mut c = dir.ring(100);
+        assert_eq!(c.len(), 0);
+        assert!(!dir.file("idx.json").exists());
+        for n in 0..50 {
+            put(&mut c, n, None);
+        }
+        drop(c);
+        assert_eq!(check_all(&mut dir.ring(100), 50, None), 50);
+    }
+
+    /// A full disk, for the ring, the index or both: nothing fails, and what did fit is right.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn full_disk_costs_pages_not_correctness() {
+        let full = || OpenOptions::new().read(true).write(true).open("/dev/full").unwrap();
+        for (ring_full, index_full) in [(true, false), (false, true), (true, true)] {
+            let dir = TestDir::new();
+            let mut c = dir.ring(100);
+            for n in 0..150 {
+                put(&mut c, n, None);
+            }
+            let (ring, index) = (c.file.try_clone().unwrap(), c.index_file.take());
+            if ring_full {
+                c.file = full();
+            }
+            c.index_file = Some(if index_full { full() } else { index.unwrap() });
+            for n in 150..300 {
+                put(&mut c, n, None);
+            }
+            assert_eq!(c.len(), if ring_full { 0 } else { 100 });
+            c.persist_index();
+            c.file = ring;
+            // Space again: it goes on as if nothing had happened.
+            for n in 300..340 {
+                put(&mut c, n, None);
+            }
+            assert_eq!(check_all(&mut c, 340, None), if ring_full { 40 } else { 100 });
+            drop(c);
+            let warm = check_all(&mut dir.ring(100), 340, None);
+            assert!(if index_full { warm < 100 } else { warm >= 40 }, "{ring_full} {index_full} {warm}");
+        }
+    }
+
+    /// Two databases with the same object names, in one persistent ring, across a restart.
+    #[test]
+    fn databases_sharing_a_persistent_ring_never_see_each_other() {
+        let dir = TestDir::new();
+        let master = EncryptionKey::from_bytes([1; 32]);
+        let keys = ["a", "b"].map(|t| master.derive_for_tenant(t).unwrap());
+        for restart in [false, true] {
+            let shared = DiskPageCache::open_shared(&dir.0, 4096, 400 * 4096, true, true).unwrap();
+            let mut c = shared.lock();
+            for (tenant, key) in keys.iter().enumerate() {
+                for n in 0..100u64 {
+                    let object = format!("bucket-{tenant}:db/ltx/1.ltx");
+                    let page = vec![(tenant * 100) as u8 + n as u8; 4096];
+                    if restart {
+                        assert!(c.get_with_key(&object, n * 4096, Some(key)) == Some(page), "page {n}");
+                        assert_eq!(c.get_with_key(&format!("bucket-{tenant}:db/ltx/2.ltx"), n * 4096, Some(key)), None);
+                    } else {
+                        c.insert_with_key(&object, n * 4096, &page, Some(key));
+                    }
+                }
+            }
+            if restart {
+                assert_eq!(c.get_with_key("bucket-0:db/ltx/1.ltx", 0, Some(&keys[1])), None);
+            }
+        }
     }
 }
