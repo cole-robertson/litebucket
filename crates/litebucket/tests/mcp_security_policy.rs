@@ -269,3 +269,93 @@ fn p1_05_mcp_fine_grained_policy_authorizer_symlinks_and_approval_tokens() {
 
     let _ = std::fs::remove_dir_all(&outer);
 }
+
+#[test]
+fn overlay_tools_require_scope_and_exact_approval() {
+    let root = tmp_dir("overlay");
+    let db = root.join("acme.db");
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch("CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO users VALUES(1,'before')").unwrap();
+    let policy = root.join("policy.json");
+    std::fs::write(
+        &policy,
+        r#"{"require_approval_token_for_apply":"reviewed"}"#,
+    )
+    .unwrap();
+    let run = |profile: &str, name: &str, mut args: Value| {
+        args["database"] = json!("acme");
+        if args.get("overlay").is_none() {
+            args["overlay"] = json!("trial");
+        }
+        let result =
+            mcp_roundtrip_with_policy(&root, profile, &policy, 2000, &[call_tool(1, name, args)]);
+        result[0]["result"].clone()
+    };
+    let ok = |result: Value| {
+        assert_eq!(result["isError"], false, "{result}");
+        result["structuredContent"].clone()
+    };
+    let denied = |result: Value| assert_eq!(result["isError"], true, "{result}");
+    denied(run("observer", "overlay_create", json!({})));
+    denied(run(
+        "sandbox",
+        "overlay_create",
+        json!({"overlay":"../escape"}),
+    ));
+    ok(run("sandbox", "overlay_create", json!({})));
+    ok(run("observer", "overlay_status", json!({})));
+    ok(run(
+        "sandbox",
+        "overlay_checkpoint",
+        json!({"checkpoint":"start"}),
+    ));
+    denied(run(
+        "sandbox",
+        "speculate",
+        json!({"sql":"ATTACH 'x' AS outside"}),
+    ));
+    let review = ok(run(
+        "sandbox",
+        "speculate",
+        json!({"sql":"UPDATE users SET name='trial' WHERE id=1","validate_sql":["SELECT count(*) FROM users WHERE name IS NULL"]}),
+    ));
+    let sha = review["sha256"].as_str().unwrap();
+    ok(run("observer", "overlay_diff", json!({})));
+    ok(run(
+        "sandbox",
+        "overlay_fork",
+        json!({"destination":"sibling","checkpoint":"start"}),
+    ));
+    ok(run(
+        "sandbox",
+        "overlay_rewind",
+        json!({"checkpoint":"start"}),
+    ));
+    ok(run(
+        "observer",
+        "overlay_changeset_inspect",
+        json!({"sha256":sha}),
+    ));
+    denied(run(
+        "sandbox",
+        "overlay_changeset_apply",
+        json!({"sha256":sha,"approval_token":"reviewed"}),
+    ));
+    denied(run(
+        "operator",
+        "overlay_changeset_apply",
+        json!({"sha256":sha}),
+    ));
+    let current = || {
+        conn.query_row("SELECT name FROM users", [], |r| r.get::<_, String>(0))
+            .unwrap()
+    };
+    assert_eq!(current(), "before");
+    ok(run(
+        "operator",
+        "overlay_changeset_apply",
+        json!({"sha256":sha,"approval_token":"reviewed"}),
+    ));
+    assert_eq!(current(), "trial");
+    std::fs::remove_dir_all(root).unwrap();
+}

@@ -11,6 +11,8 @@ import { DatabaseSync } from 'node:sqlite';
 
 import {
   VFS_NAME,
+  OverlaySession,
+  SpeculativeRunner,
   load,
   libraryPath,
   databaseUri,
@@ -331,6 +333,38 @@ test('In-process Gear 1 WAL replicator from Node: zero-sidecar replication, rest
     const cloudCheck = openDatabase(prefix, { readOnly: true, diskCacheMb: 0 });
     assert.equal(cloudCheck.prepare('SELECT COUNT(*) AS c FROM events').get().c, 33);
     cloudCheck.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('overlay session, checkpoints, fork and speculative runner', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lbo-js-'));
+  try {
+    const source = path.join(dir, 'base.sqlite3');
+    const base = new DatabaseSync(source);
+    base.exec('CREATE TABLE t (id INTEGER PRIMARY KEY)');
+    base.close();
+    const session = OverlaySession.create(path.join(dir, 'main+1.lbo'), source);
+    session.checkpoint('empty');
+    const db = session.connect();
+    db.exec('INSERT INTO t VALUES (7)');
+    db.close();
+    assert.equal(session.diff().logical.row_diffs[0].table, 't');
+    const child = session.fork(path.join(dir, 'child.lbo'));
+    session.rewind('empty');
+    const reopened = session.connect();
+    assert.equal(reopened.prepare('SELECT COUNT(*) AS n FROM t').get().n, 0);
+    reopened.close();
+    const fork = child.connect();
+    assert.equal(fork.prepare('SELECT id FROM t').get().id, 7);
+    fork.close();
+    new SpeculativeRunner(session).run(process.execPath, '-e',
+      'if (process.env.DATABASE_URL !== process.argv[1] || process.env.LITEBUCKET_SPECULATIVE !== "1") process.exit(1)',
+      session.url);
+    const original = new DatabaseSync(source);
+    assert.equal(original.prepare('SELECT COUNT(*) AS n FROM t').get().n, 0);
+    original.close();
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

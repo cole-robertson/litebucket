@@ -293,7 +293,7 @@ impl SqlVal {
             Self::Integer(i) => serde_json::Value::from(*i),
             Self::Real(f) => serde_json::Number::from_f64(*f)
                 .map(serde_json::Value::Number)
-                .unwrap_or_else(|| serde_json::Value::String(f.to_string())),
+                .unwrap_or_else(|| serde_json::json!({"$real_bits": f.to_bits()})),
             Self::Text(s) => serde_json::Value::String(s.clone()),
             Self::Blob(b) => {
                 let mut m = serde_json::Map::new();
@@ -323,7 +323,9 @@ impl SqlVal {
             }
             serde_json::Value::String(s) => Ok(Self::Text(s.clone())),
             serde_json::Value::Object(m) => {
-                if let Some(b64) = m.get("$blob_b64").and_then(|x| x.as_str()) {
+                if let Some(bits) = m.get("$real_bits").and_then(|x| x.as_u64()) {
+                    Ok(Self::Real(f64::from_bits(bits)))
+                } else if let Some(b64) = m.get("$blob_b64").and_then(|x| x.as_str()) {
                     let bytes = base64::engine::general_purpose::STANDARD
                         .decode(b64)
                         .map_err(|e| {
@@ -405,7 +407,7 @@ pub(crate) fn list_virtual_tables_and_shadows(
 ) -> Result<(BTreeMap<String, String>, BTreeSet<String>), VfsError> {
     let mut stmt = conn.prepare(
         "SELECT name, COALESCE(sql, '') FROM sqlite_master \
-         WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+         WHERE type = 'table' AND name NOT GLOB 'sqlite_*' ORDER BY name",
     )?;
     let all: Vec<(String, String)> = stmt
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
@@ -448,7 +450,7 @@ pub fn list_user_tables_meta(conn: &Connection) -> Result<BTreeMap<String, (Stri
     let (vtables, shadows) = list_virtual_tables_and_shadows(conn)?;
     let mut stmt = conn.prepare(
         "SELECT name, COALESCE(sql, ''), COALESCE(rootpage, 0) FROM sqlite_master \
-         WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+         WHERE type = 'table' AND name NOT GLOB 'sqlite_*' ORDER BY name",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok((
@@ -576,14 +578,18 @@ where
     if modified_pages.contains(&rootpage) {
         return Some(true);
     }
-    let mut stack = vec![rootpage];
+    let mut stack = vec![(rootpage, 0u32)];
+    let mut leaf_depth = None;
     let mut visited = BTreeSet::new();
-    while let Some(pgno) = stack.pop() {
+    while let Some((pgno, depth)) = stack.pop() {
         if !visited.insert(pgno) {
             continue;
         }
         if modified_pages.contains(&pgno) {
             return Some(true);
+        }
+        if Some(depth) == leaf_depth {
+            continue;
         }
         let page = read_page(pgno)?;
         let hdr_off = if pgno == 1 { 100usize } else { 0usize };
@@ -593,7 +599,7 @@ where
         let page_type = page[hdr_off];
         match page_type {
             // Leaf table (0x0D) or leaf index / WITHOUT ROWID leaf (0x0A): no child pages!
-            0x0D | 0x0A => continue,
+            0x0D | 0x0A => leaf_depth = Some(depth),
             // Interior table (0x05) or interior index / WITHOUT ROWID interior (0x02):
             0x05 | 0x02 => {
                 let cell_count =
@@ -608,7 +614,7 @@ where
                     if modified_pages.contains(&right_child) {
                         return Some(true);
                     }
-                    stack.push(right_child);
+                    stack.push((right_child, depth + 1));
                 }
                 let ptr_base = hdr_off + 12;
                 if ptr_base + cell_count * 2 > page.len() {
@@ -632,7 +638,7 @@ where
                         if modified_pages.contains(&left_child) {
                             return Some(true);
                         }
-                        stack.push(left_child);
+                        stack.push((left_child, depth + 1));
                     }
                 }
             }
@@ -656,6 +662,81 @@ fn decode_sqlite_varint(buf: &[u8]) -> Option<(i64, usize)> {
         }
     }
     None
+}
+
+/// Sparse fast path. Each changed page must be a rowid leaf in BOTH versions.
+/// A leaf-like prefix alone proves nothing (it could be an overflow payload).
+/// Follow the first key down the interior spine and verify the actual page number.
+/// Any split, non-table page or unprovable ownership uses full accounting below.
+fn sparse_rowid_scope(
+    meta: &BTreeMap<String, (String, u32)>,
+    modified: &BTreeSet<u32>,
+    base: &impl Fn(u32) -> Option<Vec<u8>>,
+    other: &impl Fn(u32) -> Option<Vec<u8>>,
+) -> Option<DirtyScopeHint> {
+    fn leaf_key(page: &[u8]) -> Option<i64> {
+        if *page.first()? != 0x0d || page.get(3..5)? == [0, 0] {
+            return None;
+        }
+        let off = usize::from(u16::from_be_bytes(page.get(8..10)?.try_into().ok()?));
+        let (_, len) = decode_sqlite_varint(page.get(off..)?)?;
+        Some(decode_sqlite_varint(page.get(off + len..)?)?.0)
+    }
+
+    fn path(
+        mut page: u32,
+        leaf: u32,
+        key: i64,
+        read: &impl Fn(u32) -> Option<Vec<u8>>,
+    ) -> Option<(i64, i64)> {
+        let (mut lo, mut hi) = (i64::MIN, i64::MAX);
+        // SQLite's B-tree depth limit is 20. Bound even a malformed cycle.
+        for _ in 0..=20 {
+            if page == leaf {
+                return Some((lo, hi));
+            }
+            let bytes = read(page)?;
+            if *bytes.first()? != 0x05 {
+                return None;
+            }
+            let n = usize::from(u16::from_be_bytes(bytes.get(3..5)?.try_into().ok()?));
+            page = u32::from_be_bytes(bytes.get(8..12)?.try_into().ok()?);
+            for &raw in bytes.get(12..12 + 2 * n)?.as_chunks::<2>().0 {
+                let off = usize::from(u16::from_be_bytes(raw));
+                let boundary = decode_sqlite_varint(bytes.get(off + 4..)?)?.0;
+                if key <= boundary {
+                    page = u32::from_be_bytes(bytes.get(off..off + 4)?.try_into().ok()?);
+                    hi = boundary;
+                    break;
+                }
+                lo = boundary.checked_add(1)?;
+            }
+        }
+        None
+    }
+
+    let mut ranges: BTreeMap<String, Vec<(i64, i64)>> = BTreeMap::new();
+    for &pg in modified.range(2..) {
+        let b = leaf_key(&base(pg)?)?;
+        let o = leaf_key(&other(pg)?)?;
+        let (name, span) = meta.iter().find_map(|(name, (_, root))| {
+            let span = path(*root, pg, b, base)?;
+            (path(*root, pg, o, other)? == span).then_some((name, span))
+        })?;
+        ranges.entry(name.clone()).or_default().push(span);
+    }
+    let mut hint = DirtyScopeHint::default();
+    for (name, rows) in ranges {
+        let rows = merge_rowid_ranges(rows);
+        let scope = if rows == [(i64::MIN, i64::MAX)] {
+            TableRowScope::Full
+        } else {
+            TableRowScope::RowidRanges(rows)
+        };
+        hint.dirty_tables.insert(name.clone());
+        hint.row_scopes.insert(name, scope);
+    }
+    Some(hint)
 }
 
 /// Merge overlapping or adjacent inclusive `(lo, hi)` rowid intervals into a minimal sorted list.
@@ -710,17 +791,24 @@ where
 
     let mut leaves: LeafRowidMap = BTreeMap::new();
     let mut interiors: BTreeSet<u32> = BTreeSet::new();
-    let mut stack: Vec<(u32, i64, i64, Option<Vec<u8>>)> =
-        vec![(rootpage, i64::MIN, i64::MAX, Some(root))];
+    // All leaves of a SQLite B-tree are at the same depth. Once the
+    // first path reaches a leaf, sibling leaves need no payload reads.
+    let mut leaf_depth = None;
+    let mut stack = vec![(rootpage, i64::MIN, i64::MAX, 0u32)];
     let mut visited = BTreeSet::new();
 
-    while let Some((pgno, lo, hi, preloaded)) = stack.pop() {
-        if !visited.insert(pgno) {
+    while let Some((pgno, lo, hi, depth)) = stack.pop() {
+        if !visited.insert(pgno) || depth > 20 {
             return Err(());
         }
-        let page = match preloaded {
-            Some(p) => p,
-            None => read_page(pgno).ok_or(())?,
+        if Some(depth) == leaf_depth {
+            leaves.insert(pgno, (lo, hi));
+            continue;
+        }
+        let page = if pgno == rootpage {
+            root.clone()
+        } else {
+            read_page(pgno).ok_or(())?
         };
         let hdr_off = if pgno == 1 { 100usize } else { 0usize };
         if page.len() < hdr_off + 8 {
@@ -728,6 +816,7 @@ where
         }
         match page[hdr_off] {
             0x0D => {
+                leaf_depth = Some(depth);
                 leaves.insert(pgno, (lo, hi));
             }
             0x05 => {
@@ -765,12 +854,12 @@ where
                     let (key, _) = decode_sqlite_varint(&page[cell_off + 4..]).ok_or(())?;
                     if left_child > 0 {
                         let child_hi = key.min(hi);
-                        stack.push((left_child, cur_lo, child_hi, None));
+                        stack.push((left_child, cur_lo, child_hi, depth + 1));
                     }
                     cur_lo = key.saturating_add(1).max(lo);
                 }
                 if right_child > 0 {
-                    stack.push((right_child, cur_lo, hi, None));
+                    stack.push((right_child, cur_lo, hi, depth + 1));
                 }
             }
             _ => return Err(()),
@@ -976,13 +1065,17 @@ where
     if rootpage == 0 {
         return Ok(());
     }
-    let mut stack = vec![rootpage];
+    let mut stack = vec![(rootpage, 0u32)];
+    let mut leaf_depth = None;
     let mut visited = BTreeSet::new();
-    while let Some(pgno) = stack.pop() {
+    while let Some((pgno, depth)) = stack.pop() {
         if !visited.insert(pgno) {
             return Err(());
         }
         out.insert(pgno);
+        if Some(depth) == leaf_depth && !trace_all_overflows && !modified_pages.contains(&pgno) {
+            continue;
+        }
         let page = read_page(pgno).ok_or(())?;
         let hdr_off = if pgno == 1 { 100usize } else { 0usize };
         if page.len() < hdr_off + 8 {
@@ -995,7 +1088,7 @@ where
             collect_page_overflow_chains(pgno, usable_size, read_page, out)?;
         }
         match ptype {
-            0x0D | 0x0A => {}
+            0x0D | 0x0A => leaf_depth = Some(depth),
             0x05 | 0x02 => {
                 if page.len() < hdr_off + 12 {
                     return Err(());
@@ -1009,7 +1102,7 @@ where
                     page[hdr_off + 11],
                 ]);
                 if right_child > 0 {
-                    stack.push(right_child);
+                    stack.push((right_child, depth + 1));
                 }
                 let ptr_base = hdr_off + 12;
                 if ptr_base + cell_count * 2 > page.len() {
@@ -1030,7 +1123,7 @@ where
                         page[cell_off + 3],
                     ]);
                     if left_child > 0 {
-                        stack.push(left_child);
+                        stack.push((left_child, depth + 1));
                     }
                 }
             }
@@ -1088,6 +1181,18 @@ where
 
     if modified_pages.is_empty() && base_meta == other_meta {
         return Some(DirtyScopeHint::default());
+    }
+
+    if base_meta == other_meta
+        && modified_pages.len() <= 64
+        && let Some(hint) = sparse_rowid_scope(
+            &base_meta,
+            modified_pages,
+            &read_base_page,
+            &read_other_page,
+        )
+    {
+        return Some(hint);
     }
 
     let base_layout = parse_sqlite_header_layout(&read_base_page(1)?)?;
@@ -1366,6 +1471,18 @@ pub(crate) fn read_table_snapshots_from_conn_scoped(
     only_tables: Option<&BTreeSet<String>>,
     row_scopes: Option<&BTreeMap<String, TableRowScope>>,
 ) -> Result<BTreeMap<String, TableSnapshot>, VfsError> {
+    read_table_snapshots(conn, only_tables, row_scopes, None)
+}
+
+// When applying an immutable changeset, look up its actual primary keys under
+// the write fence, including composite and WITHOUT ROWID keys. Physical page
+// numbers from the reviewed database have no meaning on an advancing target.
+fn read_table_snapshots(
+    conn: &Connection,
+    only_tables: Option<&BTreeSet<String>>,
+    row_scopes: Option<&BTreeMap<String, TableRowScope>>,
+    changeset: Option<&LogicalChangeset>,
+) -> Result<BTreeMap<String, TableSnapshot>, VfsError> {
     let meta = list_user_tables_meta(conn)?;
     let mut out = BTreeMap::new();
 
@@ -1425,68 +1542,78 @@ pub(crate) fn read_table_snapshots_from_conn_scoped(
             .join(", ");
         let mut rows = BTreeMap::new();
 
-        if let Some(ranges) = narrowed_ranges {
-            let query = if uses_rowid {
-                format!("SELECT _rowid_, {select_cols} FROM {qname} WHERE _rowid_ BETWEEN ?1 AND ?2")
-            } else {
-                format!("SELECT {select_cols} FROM {qname} WHERE _rowid_ BETWEEN ?1 AND ?2")
-            };
-            let mut row_stmt = conn.prepare(&query)?;
-            for &(lo, hi) in ranges {
-                let mut qrows = row_stmt.query(rusqlite::params![lo, hi])?;
-                while let Some(r) = qrows.next()? {
-                    if uses_rowid {
-                        let rowid = SqlVal::from_rusqlite(r.get::<_, rusqlite::types::Value>(0)?);
-                        let mut vals = Vec::with_capacity(columns.len());
-                        for i in 0..columns.len() {
-                            vals.push(SqlVal::from_rusqlite(
-                                r.get::<_, rusqlite::types::Value>(i + 1)?,
-                            ));
-                        }
-                        rows.insert(vec![rowid], vals);
-                    } else {
-                        let mut vals = Vec::with_capacity(columns.len());
-                        for i in 0..columns.len() {
-                            vals.push(SqlVal::from_rusqlite(
-                                r.get::<_, rusqlite::types::Value>(i)?,
-                            ));
-                        }
-                        let pk_vals: Vec<SqlVal> =
-                            pk_col_indices.iter().map(|&idx| vals[idx].clone()).collect();
-                        rows.insert(pk_vals, vals);
-                    }
+        if uses_rowid && has_literal_rowid_col {
+            return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+                "cannot safely address rows of {name:?}: _rowid_ is shadowed"
+            ))));
+        }
+        let projection = if uses_rowid {
+            format!("_rowid_, {select_cols}")
+        } else {
+            select_cols
+        };
+        let mut query = format!("SELECT {projection} FROM {qname}");
+        if changeset.is_some() {
+            let predicates = pk_columns
+                .iter()
+                .map(|c| format!("{} = ?", quote_sql_ident(c)))
+                .collect::<Vec<_>>();
+            query.push_str(" WHERE ");
+            query.push_str(&predicates.join(" AND "));
+        } else if narrowed_ranges.is_some() {
+            query.push_str(" WHERE _rowid_ BETWEEN ?1 AND ?2");
+        }
+        let mut row_stmt = conn.prepare(&query)?;
+        let mut collect = |mut records: rusqlite::Rows<'_>| -> Result<(), VfsError> {
+            while let Some(r) = records.next()? {
+                let mut values = Vec::with_capacity(columns.len());
+                for i in 0..columns.len() {
+                    values.push(SqlVal::from_rusqlite(r.get(i + usize::from(uses_rowid))?));
                 }
+                let pk: Vec<_> = if uses_rowid {
+                    vec![SqlVal::from_rusqlite(r.get(0)?)]
+                } else {
+                    pk_col_indices
+                        .iter()
+                        .map(|&idx| values[idx].clone())
+                        .collect()
+                };
+                // SQLite permits NULLs in ordinary PRIMARY KEY columns, including
+                // multiple indistinguishable keys. Never collapse them in the map.
+                if pk.contains(&SqlVal::Null) || rows.insert(pk, values).is_some() {
+                    return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+                        "cannot safely address NULL or duplicate primary key in {name:?}"
+                    ))));
+                }
+            }
+            Ok(())
+        };
+        if let Some(cs) = changeset {
+            for ops in cs.table_changes.iter().filter(|t| t.table == name) {
+                let images = ops
+                    .inserts
+                    .iter()
+                    .chain(&ops.deletes)
+                    .chain(ops.updates.iter().map(|u| &u.before));
+                for image in images {
+                    let mut key = Vec::with_capacity(pk_columns.len());
+                    for col in &pk_columns {
+                        let value = image.get(col).filter(|v| !v.is_null()).ok_or_else(|| {
+                            VfsError::S3(S3Error::PreconditionFailed(format!(
+                                "missing primary key value {name:?}.{col:?} in changeset"
+                            )))
+                        })?;
+                        key.push(SqlVal::from_json(value)?.to_rusqlite());
+                    }
+                    collect(row_stmt.query(rusqlite::params_from_iter(key))?)?;
+                }
+            }
+        } else if let Some(ranges) = narrowed_ranges {
+            for &(lo, hi) in ranges {
+                collect(row_stmt.query(rusqlite::params![lo, hi])?)?;
             }
         } else {
-            let query = if uses_rowid {
-                format!("SELECT _rowid_, {select_cols} FROM {qname}")
-            } else {
-                format!("SELECT {select_cols} FROM {qname}")
-            };
-            let mut row_stmt = conn.prepare(&query)?;
-            let mut qrows = row_stmt.query([])?;
-            while let Some(r) = qrows.next()? {
-                if uses_rowid {
-                    let rowid = SqlVal::from_rusqlite(r.get::<_, rusqlite::types::Value>(0)?);
-                    let mut vals = Vec::with_capacity(columns.len());
-                    for i in 0..columns.len() {
-                        vals.push(SqlVal::from_rusqlite(
-                            r.get::<_, rusqlite::types::Value>(i + 1)?,
-                        ));
-                    }
-                    rows.insert(vec![rowid], vals);
-                } else {
-                    let mut vals = Vec::with_capacity(columns.len());
-                    for i in 0..columns.len() {
-                        vals.push(SqlVal::from_rusqlite(
-                            r.get::<_, rusqlite::types::Value>(i)?,
-                        ));
-                    }
-                    let pk_vals: Vec<SqlVal> =
-                        pk_col_indices.iter().map(|&idx| vals[idx].clone()).collect();
-                    rows.insert(pk_vals, vals);
-                }
-            }
+            collect(row_stmt.query([])?)?;
         }
 
         out.insert(
@@ -1688,88 +1815,13 @@ pub fn diff_connections_scoped(
             }
             None => BTreeMap::new(),
         };
-        let mut scan_names: BTreeSet<String> = BTreeSet::new();
-        scan_names.extend(base_snaps.keys().cloned());
-        scan_names.extend(branch_snaps.keys().cloned());
-
-        for name in scan_names {
-            let b_opt = base_snaps.get(&name);
-            let br_opt = branch_snaps.get(&name);
-            let rdiff = compute_table_row_diff(&name, b_opt, br_opt, cap);
-            let has_row_changes = rdiff.is_some();
-            if let Some(rd) = rdiff {
-                row_diffs.push(rd);
-            }
-            let is_narrowed = matches!(
-                dirty_row_scopes_hint.and_then(|m| m.get(&name)),
-                Some(TableRowScope::RowidRanges(_))
-            );
-            match (b_opt, br_opt) {
-                (None, Some(br)) => {
-                    let br_rows = br.rows.len() as i64;
-                    changed_tables.push(TableDiffEntry {
-                        table: name,
-                        status: "added".into(),
-                        base_rows: None,
-                        branch_rows: Some(br_rows),
-                        row_delta: br_rows,
-                        schema_changed: true,
-                    });
-                }
-                (Some(b), None) => {
-                    let b_rows = b.rows.len() as i64;
-                    changed_tables.push(TableDiffEntry {
-                        table: name,
-                        status: "removed".into(),
-                        base_rows: Some(b_rows),
-                        branch_rows: None,
-                        row_delta: -b_rows,
-                        schema_changed: true,
-                    });
-                }
-                (Some(b), Some(br)) => {
-                    let (b_rows, br_rows) = if is_narrowed {
-                        let q = quote_sql_ident(&name);
-                        let bc = base_conn
-                            .and_then(|c| {
-                                c.query_row(&format!("SELECT COUNT(*) FROM {q}"), [], |r| {
-                                    r.get::<_, i64>(0)
-                                })
-                                .ok()
-                            })
-                            .unwrap_or(b.rows.len() as i64);
-                        let brc = branch_conn
-                            .and_then(|c| {
-                                c.query_row(&format!("SELECT COUNT(*) FROM {q}"), [], |r| {
-                                    r.get::<_, i64>(0)
-                                })
-                                .ok()
-                            })
-                            .unwrap_or(br.rows.len() as i64);
-                        (bc, brc)
-                    } else {
-                        (b.rows.len() as i64, br.rows.len() as i64)
-                    };
-                    let schema_changed = b.ddl != br.ddl;
-                    let row_delta = br_rows - b_rows;
-                    if schema_changed || row_delta != 0 || has_row_changes {
-                        changed_tables.push(TableDiffEntry {
-                            table: name,
-                            status: if schema_changed && !has_row_changes {
-                                "schema_changed".into()
-                            } else {
-                                "modified".into()
-                            },
-                            base_rows: Some(b_rows),
-                            branch_rows: Some(br_rows),
-                            row_delta,
-                            schema_changed,
-                        });
-                    }
-                }
-                (None, None) => {}
-            }
-        }
+        (changed_tables, row_diffs) = diff_table_snapshots(
+            &base_snaps,
+            &branch_snaps,
+            dirty_row_scopes_hint,
+            cap,
+            base_conn.zip(branch_conn),
+        )?;
     } else {
         let base_tables = match base_conn {
             Some(c) => read_table_summary_from_conn(c)?,
@@ -1835,6 +1887,92 @@ pub fn diff_connections_scoped(
         changed_tables,
         row_diffs,
     })
+}
+
+pub(crate) fn diff_table_snapshots(
+    base_snaps: &BTreeMap<String, TableSnapshot>,
+    branch_snaps: &BTreeMap<String, TableSnapshot>,
+    dirty_row_scopes_hint: Option<&BTreeMap<String, TableRowScope>>,
+    cap: usize,
+    count_on: Option<(&Connection, &Connection)>,
+) -> Result<(Vec<TableDiffEntry>, Vec<TableRowDiff>), VfsError> {
+    let mut changed_tables = Vec::new();
+    let mut row_diffs = Vec::new();
+    let mut scan_names: BTreeSet<String> = BTreeSet::new();
+    scan_names.extend(base_snaps.keys().cloned());
+    scan_names.extend(branch_snaps.keys().cloned());
+
+    for name in scan_names {
+        let b_opt = base_snaps.get(&name);
+        let br_opt = branch_snaps.get(&name);
+        let rdiff = compute_table_row_diff(&name, b_opt, br_opt, cap);
+        let has_row_changes = rdiff.is_some();
+        if let Some(rd) = rdiff {
+            row_diffs.push(rd);
+        }
+        let is_narrowed = matches!(
+            dirty_row_scopes_hint.and_then(|m| m.get(&name)),
+            Some(TableRowScope::RowidRanges(_))
+        );
+        match (b_opt, br_opt) {
+            (None, Some(br)) => {
+                let br_rows = br.rows.len() as i64;
+                changed_tables.push(TableDiffEntry {
+                    table: name,
+                    status: "added".into(),
+                    base_rows: None,
+                    branch_rows: Some(br_rows),
+                    row_delta: br_rows,
+                    schema_changed: true,
+                });
+            }
+            (Some(b), None) => {
+                let b_rows = b.rows.len() as i64;
+                changed_tables.push(TableDiffEntry {
+                    table: name,
+                    status: "removed".into(),
+                    base_rows: Some(b_rows),
+                    branch_rows: None,
+                    row_delta: -b_rows,
+                    schema_changed: true,
+                });
+            }
+            (Some(b), Some(br)) => {
+                // The union of all changed leaf intervals gives the exact delta.
+                // Counting total rows is optional: SQLite's COUNT(*) fetches every
+                // leaf over the network even when one row changed.
+                let row_delta = br.rows.len() as i64 - b.rows.len() as i64;
+                let (base_rows, branch_rows) = if !is_narrowed {
+                    (Some(b.rows.len() as i64), Some(br.rows.len() as i64))
+                } else if let Some((base, branch)) = count_on {
+                    let sql = format!("SELECT COUNT(*) FROM {}", quote_sql_ident(&name));
+                    (
+                        Some(base.query_row(&sql, [], |r| r.get(0))?),
+                        Some(branch.query_row(&sql, [], |r| r.get(0))?),
+                    )
+                } else {
+                    (None, None)
+                };
+                let schema_changed = b.ddl != br.ddl;
+                if schema_changed || row_delta != 0 || has_row_changes {
+                    changed_tables.push(TableDiffEntry {
+                        table: name,
+                        status: if schema_changed && !has_row_changes {
+                            "schema_changed".into()
+                        } else {
+                            "modified".into()
+                        },
+                        base_rows,
+                        branch_rows,
+                        row_delta,
+                        schema_changed,
+                    });
+                }
+            }
+            (None, None) => {}
+        }
+    }
+    Ok((changed_tables, row_diffs))
 }
 
 pub(crate) enum MergeRowOp {
@@ -2020,7 +2158,12 @@ pub(crate) fn widen_non_rowid_pk_scopes(
         } else {
             pk_cols.len() == 1
                 && pk_cols[0].1.trim().eq_ignore_ascii_case("INTEGER")
-                && !norm_ddl.contains("PRIMARY KEY DESC")
+                // A true INTEGER PRIMARY KEY alias has no separate PK index.
+                // This also handles comments and variations of PRIMARY KEY DESC.
+                && !conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_index_list(?1) WHERE origin='pk')",
+                    [&name], |r| r.get::<_, bool>(0),
+                )?
         };
 
         if !is_pure_rowid_pk {
@@ -2681,7 +2824,7 @@ pub fn verify_foreign_keys_in_tx_scoped(
 
     if !deleted_or_dropped_parents_lower.is_empty() || !updated_parent_cols_lower.is_empty() {
         let mut tbl_stmt = conn.prepare(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT GLOB 'sqlite_*'",
         )?;
         let all_tables: Vec<String> = tbl_stmt
             .query_map([], |r| r.get::<_, String>(0))?
@@ -2763,13 +2906,13 @@ pub fn apply_merge_plan_body_and_validate(
     validate_sql: &[String],
 ) -> Result<(), VfsError> {
     for (_, ddl) in &plan.tables_to_create {
-        conn.execute_batch(ddl)?;
+        conn.execute(ddl, [])?;
     }
     for idx_ddl in &plan.indexes_to_create {
-        conn.execute_batch(idx_ddl)?;
+        conn.execute(idx_ddl, [])?;
     }
     for op in &plan.ops {
-        match op {
+        let (table, sql, params) = match op {
             MergeRowOp::Insert {
                 table,
                 columns,
@@ -2795,10 +2938,10 @@ pub fn apply_merge_plan_body_and_validate(
                 }
                 let placeholders = vec!["?"; params.len()].join(", ");
                 let sql = format!(
-                    "INSERT INTO {qtable} ({}) VALUES ({placeholders})",
+                    "INSERT OR ABORT INTO {qtable} ({}) VALUES ({placeholders})",
                     col_list.join(", ")
                 );
-                conn.execute(&sql, rusqlite::params_from_iter(params))?;
+                (table, sql, params)
             }
             MergeRowOp::Update {
                 table,
@@ -2835,10 +2978,10 @@ pub fn apply_merge_plan_body_and_validate(
                         .join(" AND ")
                 };
                 let sql = format!(
-                    "UPDATE {qtable} SET {} WHERE {where_clause}",
+                    "UPDATE OR ABORT {qtable} SET {} WHERE {where_clause}",
                     set_clauses.join(", ")
                 );
-                conn.execute(&sql, rusqlite::params_from_iter(params))?;
+                (table, sql, params)
             }
             MergeRowOp::Delete {
                 table,
@@ -2862,8 +3005,17 @@ pub fn apply_merge_plan_body_and_validate(
                         .join(" AND ")
                 };
                 let sql = format!("DELETE FROM {qtable} WHERE {where_clause}");
-                conn.execute(&sql, rusqlite::params_from_iter(params))?;
+                (table, sql, params)
             }
+        };
+        // sqlite3_changes excludes writes done by triggers. A BEFORE trigger can
+        // write elsewhere then RAISE(IGNORE), leaving total_changes unchanged
+        // relative to the plan while silently skipping the reviewed operation.
+        let affected = conn.execute(&sql, rusqlite::params_from_iter(params))?;
+        if affected != 1 {
+            return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+                "merge on {table} affected {affected} rows, expected exactly one"
+            ))));
         }
     }
     for tbl in &plan.tables_to_drop {
@@ -2874,11 +3026,25 @@ pub fn apply_merge_plan_body_and_validate(
     // touched tables + referencing child tables (while PRAGMA foreign_keys = ON +
     // PRAGMA defer_foreign_keys = ON enforce all FKs natively at COMMIT).
     verify_foreign_keys_in_tx_scoped(conn, plan)?;
-    // Run post-merge SQL invariant validators BEFORE COMMIT!
+    validate_invariants(conn, validate_sql)
+}
+
+pub(crate) fn validate_invariants(
+    conn: &Connection,
+    validate_sql: &[String],
+) -> Result<(), VfsError> {
     for (idx, v_sql) in validate_sql.iter().enumerate() {
-        let mut stmt = conn.prepare(v_sql)?;
+        // Only a query is legal inside a FROM subquery. A read-only statement
+        // check alone would also accept COMMIT, ROLLBACK and writable PRAGMAs.
+        let sql = v_sql.trim().trim_end_matches(';');
+        let mut stmt = conn.prepare(&format!("SELECT * FROM (\n{sql}\n)"))?;
+        if !stmt.readonly() || stmt.parameter_count() != 0 {
+            return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+                "SQL invariant #{idx} must be a read-only, parameter-free query"
+            ))));
+        }
         let mut rows = stmt.query([])?;
-        if let Some(row) = rows.next()? {
+        while let Some(row) = rows.next()? {
             let first: rusqlite::types::Value = row.get(0)?;
             let violated = match &first {
                 rusqlite::types::Value::Null => false,
@@ -3622,7 +3788,24 @@ pub fn build_logical_changeset(
 ) -> Result<LogicalChangeset, VfsError> {
     let base_snaps = read_table_snapshots_from_conn(base_conn, dirty_tables_hint)?;
     let source_snaps = read_table_snapshots_from_conn(source_conn, dirty_tables_hint)?;
+    changeset_from_snapshots(
+        &base_snaps,
+        &source_snaps,
+        source_conn,
+        base_rev_id,
+        source_rev_id,
+        source_sha256,
+    )
+}
 
+pub(crate) fn changeset_from_snapshots(
+    base_snaps: &BTreeMap<String, TableSnapshot>,
+    source_snaps: &BTreeMap<String, TableSnapshot>,
+    source_conn: &Connection,
+    base_rev_id: impl Into<String>,
+    source_rev_id: impl Into<String>,
+    source_sha256: impl Into<String>,
+) -> Result<LogicalChangeset, VfsError> {
     let mut all_names: BTreeSet<String> = BTreeSet::new();
     all_names.extend(base_snaps.keys().cloned());
     all_names.extend(source_snaps.keys().cloned());
@@ -3641,9 +3824,7 @@ pub fn build_logical_changeset(
         match (base_snaps.get(&name), source_snaps.get(&name)) {
             (None, Some(src)) => {
                 tables_to_create.push((name.clone(), src.ddl.clone()));
-                if let Ok(idxs) = list_indexes_for_table(source_conn, &name) {
-                    indexes_to_create.extend(idxs);
-                }
+                indexes_to_create.extend(list_indexes_for_table(source_conn, &name)?);
                 let mut inserts = Vec::with_capacity(src.rows.len());
                 for (pk, vals) in &src.rows {
                     let mut m = row_to_json_map(&src.columns, vals);
@@ -3874,7 +4055,7 @@ pub fn plan_changeset_against_target(
     for tc in &cs.table_changes {
         filter.insert(tc.table.clone());
     }
-    let target_snaps = read_table_snapshots_from_conn(target_conn, Some(&filter))?;
+    let target_snaps = read_table_snapshots(target_conn, Some(&filter), None, Some(cs))?;
 
     let mut ops = Vec::new();
     let mut conflicts = Vec::new();
@@ -3912,6 +4093,16 @@ pub fn plan_changeset_against_target(
 
     for tc in &cs.table_changes {
         let t_snap = target_snaps.get(&tc.table);
+        if let Some(t) = t_snap
+            && (tc.columns != t.columns
+                || tc.pk_columns != t.pk_columns
+                || tc.uses_rowid != t.uses_rowid)
+        {
+            return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+                "target column or primary key mismatch for table {:?}",
+                tc.table
+            ))));
+        }
         let extract_row = |m: &serde_json::Map<String, serde_json::Value>| -> Result<(Vec<SqlVal>, Vec<SqlVal>), VfsError> {
             let mut vals = Vec::with_capacity(tc.columns.len());
             for c in &tc.columns {

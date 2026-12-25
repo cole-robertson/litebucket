@@ -7,3 +7,8 @@
 .env
 __pycache__/
 *.py[cod]
+
+# Private SQLite overlay data and review bundles
+*.lbo
+*.lbi
+*.lbcs

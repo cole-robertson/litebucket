@@ -217,7 +217,11 @@ class WriteForwardingMiddleware:
         return None
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
-        if scope.get("type") != "http":
+        url = os.environ.get("DATABASE_URL", "")
+        overlay = url.startswith("litebucket://") and "overlay" in urllib.parse.parse_qs(
+            url.partition("?")[2], keep_blank_values=True
+        )
+        if scope.get("type") != "http" or overlay or os.environ.get("LITEBUCKET_SPECULATIVE") == "1":
             await self.app(scope, receive, send)
             return
 

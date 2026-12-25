@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -162,6 +163,7 @@ export function databaseUri(prefix, options = {}) {
     hotlist: 'hotlist',
     readOnly: 'mode',
     pinTxid: 'pin_txid',
+    overlayCreate: 'overlay_create',
     tenantKeyId: 'tenant_key_id',
     envelope: 'envelope',
     bucket: 'bucket',
@@ -209,8 +211,10 @@ export function parseDatabaseUrl(url) {
   const params = new URLSearchParams();
   params.set('vfs', VFS_NAME);
   if (rawQuery) {
-    for (const [k, v] of new URLSearchParams(rawQuery)) {
-      if (k !== 'vfs') params.set(k, v);
+    // The overlay URL carries a literal filesystem path, not form data.
+    const query = rawQuery.includes('overlay=') ? rawQuery.replaceAll('+', '%2B') : rawQuery;
+    for (const [k, v] of new URLSearchParams(query)) {
+      if (k !== 'vfs') params.append(k, v);
     }
   }
   return `file:${cleanPrefix}?${params.toString()}`;
@@ -349,6 +353,53 @@ export function localOp(request) {
     throw new Error((res && res.error) || 'LiteBucket localOp failed');
   }
   return res.data;
+}
+
+/** Close open SQLite connections before changing save states. */
+export class OverlaySession {
+  constructor(file) {
+    this.path = path.resolve(file);
+  }
+
+  static create(file, source, { at = null, txid = null } = {}) {
+    const session = new OverlaySession(file);
+    if (txid !== null && !Number.isSafeInteger(txid)) throw new RangeError('Invalid txid');
+    session.#op('create', { source, at, txid });
+    return session;
+  }
+
+  #op(op, options = {}) {
+    return localOp({ op: 'overlay_' + op, db_path: this.path, ...options });
+  }
+
+  get url() { return this.#op('url'); }
+  connect() { return openDatabase(this.url); }
+  checkpoint(name) { this.#op('checkpoint', { name }); }
+  rewind(name) { this.#op('rewind', { name }); }
+  reset() { this.#op('reset'); }
+  diff() { return this.#op('diff'); }
+
+  fork(file, checkpoint = null) {
+    const child = new OverlaySession(file);
+    this.#op('fork', { to: child.path, checkpoint });
+    return child;
+  }
+}
+
+/** Run a child against the overlay. Use deferSideEffect for external effects. */
+export class SpeculativeRunner {
+  constructor(session) {
+    this.session = session;
+  }
+
+  run(command, ...args) {
+    const result = spawnSync(command, args, {
+      env: { ...process.env, DATABASE_URL: this.session.url, LITEBUCKET_SPECULATIVE: '1' },
+      stdio: 'inherit',
+    });
+    if (result.error) throw result.error;
+    if (result.status !== 0) throw new Error('Speculative command failed: ' + (result.signal ?? result.status));
+  }
 }
 
 /**

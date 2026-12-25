@@ -7,6 +7,7 @@ require_relative "litebucket/write_forwarding_middleware"
 require_relative "litebucket/metrics_endpoint"
 require_relative "litebucket/durable_commits"
 require_relative "litebucket/local_repo"
+require_relative "litebucket/overlay"
 
 module LiteBucket
   DEFAULT_SEARCH_PATHS = [
@@ -162,10 +163,29 @@ module LiteBucket
           val_check = val.gsub("%{tenant}", "tenant")
           return nil if val_check.match?(/[\0\\#;&%\s]/)
 
+          return nil if params.key?(k_clean) && %w[overlay overlay_create base txid pin_txid at].include?(k_clean)
+
           params[k_clean] = val
         end
       end
       [prefix, params]
+    end
+
+    # Preserve the exact overlay pin. Never drop it while normalizing a Rails URL.
+    def overlay_uri(prefix, params)
+      allowed = %w[overlay overlay_create at txid pin_txid base]
+      unless params["overlay"]&.start_with?("/") && (params.keys - allowed).empty?
+        raise ArgumentError, "expected an absolute overlay path and only overlay options"
+      end
+
+      query = params.map { |key, value| "#{key}=#{value}" }.join("&")
+      raise ArgumentError, "invalid overlay URL" unless parse_url("litebucket://#{prefix}?#{query}") == [prefix, params]
+
+      "file:#{prefix}?vfs=litebucket&#{query}"
+    end
+
+    def overlay?
+      parse_url(effective_database_url)&.last&.key?("overlay") || false
     end
 
     # Active `DATABASE_URL` (falls back to `@raw_database_url` after Rails Railtie interception).
@@ -250,7 +270,7 @@ module LiteBucket
                     elsif env_copy.key?(sub_name.to_sym)
                       sub_name.to_sym
                     end
-          next if sub_key.nil? || sub_key == primary_key
+          next if sub_key.nil? || sub_key == primary_key || overlay?
 
           sub_entry = env_copy[sub_key]
           next unless sub_entry.is_a?(Hash)
@@ -359,8 +379,19 @@ module LiteBucket
       isolated: nil,
       cache_pages: nil,
       flush_max_pages: nil,
-      auto_refresh: nil
+      auto_refresh: nil,
+      overlay: nil,
+      overlay_create: nil,
+      base: nil,
+      txid: nil,
+      at: nil
     )
+      if overlay || overlay_create || base || txid || at
+        params = { "overlay" => overlay, "base" => base, "at" => at, "txid" => txid, "pin_txid" => pin_txid }.compact
+        params["overlay_create"] = "1" if overlay_create
+        return overlay_uri(prefix.to_s, params.transform_values(&:to_s))
+      end
+
       clean_prefix = validate_uri_component!("prefix", prefix)
       raise ArgumentError, "invalid LiteBucket URI prefix: must not be empty" if clean_prefix.strip.empty?
 
@@ -436,11 +467,17 @@ module LiteBucket
         unless parsed
           raise ArgumentError, "Invalid DATABASE_URL #{raw_db_url.inspect}: expected litebucket://<prefix>[?params]"
         end
+        url_prefix, url_params = parsed
+        if url_params.key?("overlay") || url_params.key?("overlay_create")
+          if preserve_prefix || prefix.to_s.include?("%{tenant}")
+            raise ArgumentError, "secondary and tenant databases need their own isolated overlay"
+          end
+          return overlay_uri(url_prefix, url_params)
+        end
         unless bucket_configured?
           raise "DATABASE_URL=litebucket://... requires a bucket env var (set LITEBUCKET_BUCKET, S3_BUCKET, LITESTREAM_BUCKET, FILESYSTEM_BUCKET, or AWS_BUCKET)"
         end
 
-        url_prefix, url_params = parsed
         clean_arg = present_value(prefix)
         resolved_prefix = if (preserve_prefix && clean_arg) || (clean_arg && clean_arg.include?("%{tenant}"))
                             clean_arg

@@ -191,6 +191,11 @@ impl EncryptionKey {
         key
     }
 
+    /// Domain-separated local snapshot cache partition. Never store key material.
+    pub(crate) fn overlay_cache_scope(&self) -> [u8; 32] {
+        hmac_sha256(&self.raw_bytes, b"litebucket/overlay/local-cache/v1")
+    }
+
     /// Constant-time comparison of the primary 256-bit key material.
     pub(crate) fn primary_key_eq(&self, other: &Self) -> bool {
         let mut diff = 0u8;

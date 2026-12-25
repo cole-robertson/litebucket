@@ -26,6 +26,7 @@ pub struct SimS3Stats {
     pub get_requests: u64,
     pub range_requests: u64,
     pub put_requests: u64,
+    pub delete_requests: u64,
     pub precondition_failures: u64,
     pub bytes_downloaded: u64,
     pub bytes_uploaded: u64,
@@ -54,6 +55,8 @@ struct PutPauseGate {
 /// exact HTTP Range reads, per-node network partitions, transient 503s, ambiguous PUTs,
 /// and deterministic in-flight PUT pausing for concurrent flush overlap testing.
 pub struct SimulatedS3 {
+    #[cfg(test)]
+    scope: uuid::Uuid,
     inner: Mutex<Inner>,
     put_gate: Mutex<PutPauseGate>,
     put_gate_cv: Condvar,
@@ -62,6 +65,8 @@ pub struct SimulatedS3 {
 impl SimulatedS3 {
     pub fn new(seed: u64, faults: SimFaultConfig) -> Arc<Self> {
         Arc::new(Self {
+            #[cfg(test)]
+            scope: uuid::Uuid::new_v4(),
             inner: Mutex::new(Inner {
                 objects: BTreeMap::new(),
                 partitioned_nodes: HashSet::new(),
@@ -220,6 +225,11 @@ impl NodeS3View {
 }
 
 impl BlockingObjectStore for NodeS3View {
+    #[cfg(test)]
+    fn bucket_scope(&self) -> Option<String> {
+        Some(self.s3.scope.to_string())
+    }
+
     fn ensure_bucket(&self) -> Result<(), S3Error> {
         Ok(())
     }
@@ -311,6 +321,7 @@ impl BlockingObjectStore for NodeS3View {
     fn delete_object(&self, key: &str) -> Result<(), S3Error> {
         let mut g = self.s3.inner.lock();
         self.check_pre_fault(&mut g, key)?;
+        g.stats.delete_requests += 1;
         g.objects.remove(key);
         Ok(())
     }
@@ -343,7 +354,7 @@ impl BlockingObjectStore for NodeS3View {
             get_requests: g.stats.get_requests,
             range_requests: g.stats.range_requests,
             put_requests: g.stats.put_requests,
-            delete_requests: 0,
+            delete_requests: g.stats.delete_requests,
             retries: 0,
             precondition_failures: g.stats.precondition_failures,
         }

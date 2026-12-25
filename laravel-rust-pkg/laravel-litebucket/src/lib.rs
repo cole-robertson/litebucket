@@ -65,17 +65,17 @@ pub use litebucket_vfs::{
     LocalBranchRepo, LocalChangesetRecord, LocalDiffReport, LocalGcReport, LocalMergeReport,
     LocalRepoInitReport, LocalRevisionInfo, LocalVerifyReport, LogicalChangeset,
     LogicalMergeOptions, LtxFrameInfo, MergeConflict, MergeConflictPolicy, MergeGranularity,
-    MergeReport, OutboxDispatchReport, OutboxEffect, PullReport, ReadOnlyQueryResult,
-    RecoverSelectiveReport, RecoverSelectiveRequest, RepairReport, SharedRamCache, ShredReport,
-    SnapshotStrategy, SqliteSandboxMode, SyncMode, VfsError, VfsStats, WarmupMode,
-    all_open_dbs_prometheus_metrics, all_open_dbs_stats, begin_shutdown_drain,
-    bookmark_prefix_hash, branch_sqlite_prefix_with_store_keys, catch_up_to_bookmark,
-    catch_up_to_txid, current_write_owner_addr, current_write_owner_addr_or_probe, decode_bookmark,
-    default_disk_cache_dir, effective_txid_for_prefix, encode_bookmark, flush_all_open_dbs,
-    flush_prefix, flush_staged_dbs, install_query_budget, install_sqlite_authorizer,
-    invalidate_cached_write_owner, is_draining, merge_branch_with_store_opts, notify_remote_commit,
-    parse_litebucket_url, pull_sqlite_file, record_deferred_side_effect,
-    record_deferred_side_effect_with_key, repair_prefix_with_store,
+    MergeReport, OutboxDispatchReport, OutboxEffect, OverlayOptions, OverlaySession, OverlayStore,
+    PullReport, ReadOnlyQueryResult, RecoverSelectiveReport, RecoverSelectiveRequest, RepairReport,
+    SharedRamCache, ShredReport, SnapshotStrategy, SpeculativeRunner, SqliteSandboxMode, SyncMode,
+    VfsError, VfsStats, WarmupMode, all_open_dbs_prometheus_metrics, all_open_dbs_stats,
+    begin_shutdown_drain, bookmark_prefix_hash, branch_sqlite_prefix_with_store_keys,
+    catch_up_to_bookmark, catch_up_to_txid, current_write_owner_addr,
+    current_write_owner_addr_or_probe, decode_bookmark, default_disk_cache_dir,
+    effective_txid_for_prefix, encode_bookmark, flush_all_open_dbs, flush_prefix, flush_staged_dbs,
+    install_query_budget, install_sqlite_authorizer, invalidate_cached_write_owner, is_draining,
+    merge_branch_with_store_opts, notify_remote_commit, parse_litebucket_url, pull_sqlite_file,
+    record_deferred_side_effect, record_deferred_side_effect_with_key, repair_prefix_with_store,
     repair_prefix_with_store_opts, sanitize_tenant_id, set_commit_push_hook,
     set_global_ram_cache_mb, stream_sha256_file, sweep_orphaned_caches, try_flush_all_open_dbs,
     validate_local_branch_name,
@@ -140,7 +140,10 @@ pub fn authorize_tenant_branch(
 
 /// Common imports for 1-line LiteBucket setup (`use laravel_litebucket::prelude::*;`).
 pub mod prelude {
-    pub use crate::{LiteBucketBuilder, SyncMode, WarmupMode, WithLiteBucket};
+    pub use crate::{
+        LiteBucketBuilder, OverlayOptions, OverlaySession, SpeculativeRunner, SyncMode, WarmupMode,
+        WithLiteBucket,
+    };
     #[cfg(feature = "tenanted")]
     pub use crate::LiteBucketTenancy;
 }
@@ -294,6 +297,7 @@ pub fn try_translate_litebucket_url(url: &str) -> Result<Option<String>, String>
                 "max_unflushed_mb" => "max_unflushed_mb",
                 "tenant_key_id" => "tenant_key_id",
                 "pin_txid" => "pin_txid",
+                "overlay" | "overlay_create" | "base" | "txid" | "at" => lower_key.as_str(),
                 "shared" => "shared",
                 "isolated" => "isolated",
                 "cache_pages" => "cache_pages",
@@ -319,20 +323,53 @@ pub fn try_translate_litebucket_url(url: &str) -> Result<Option<String>, String>
             }
             // Dedupe case-insensitive query keys (last wins, no duplicate matrix params).
             if let Some(pos) = deduped.iter().position(|(k, _)| k == canonical_key) {
+                if matches!(
+                    canonical_key,
+                    "overlay" | "overlay_create" | "base" | "txid" | "pin_txid" | "at"
+                ) {
+                    return Err(format!("duplicate pin parameter {canonical_key}"));
+                }
                 deduped.remove(pos);
             }
             deduped.push((canonical_key.to_string(), raw_v.to_string()));
         }
     }
 
+    let has = |key: &str| deduped.iter().any(|(k, _)| k == key);
+    if (has("base") || has("at") || has("txid") || has("overlay_create")) && !has("overlay") {
+        return Err("overlay options require an overlay path".into());
+    }
+    let pins = ["at", "txid", "pin_txid"]
+        .iter()
+        .filter(|key| has(key))
+        .count();
+    if has("overlay") && pins > 1 {
+        return Err("ambiguous overlay pin".into());
+    }
     let mut matrix = vec![format!("prefix={encoded_prefix}")];
     for (k, v) in deduped {
-        matrix.push(format!("{k}={}", percent_encode_query_value(&v)));
+        matrix.push(matrix_parameter(&k, &v)?);
     }
     Ok(Some(format!(
         "sqlite://{clean};{}?mode=rwc&vfs=litebucket",
         matrix.join(";")
     )))
+}
+
+// The router gets literal matrix values after the framework drops the query.
+// Preserve paths and timestamps across repeated provider normalization.
+fn matrix_parameter(key: &str, value: &str) -> Result<String, String> {
+    if matches!(key, "overlay" | "base") && !std::path::Path::new(value).is_absolute() {
+        return Err(format!("{key} must be an absolute path"));
+    }
+    if matches!(key, "overlay" | "base" | "at") {
+        if value.contains(['%', ';', '?', '&', '#', '\\']) {
+            return Err(format!("invalid overlay parameter {key}"));
+        }
+        Ok(format!("{key}={value}"))
+    } else {
+        Ok(format!("{key}={}", percent_encode_query_value(value)))
+    }
 }
 
 /// Normalize legacy `0.4.x` `sqlite://...?vfs=litebucket` URLs (which relied on `sqlx`'s
@@ -440,7 +477,7 @@ fn normalize_legacy_sqlite_vfs_url(url: &str) -> Result<Option<String>, String> 
     let clean_prefix = validate_prefix_template(raw_prefix.trim_matches('/'))?;
     let mut matrix = vec![format!("prefix={}", percent_encode_query_value(&clean_prefix))];
     for (k, v) in lb_params {
-        matrix.push(format!("{k}={}", percent_encode_query_value(&v)));
+        matrix.push(matrix_parameter(&k, &v)?);
     }
     if !sqlite_query_params.iter().any(|(k, _)| k == "mode") {
         sqlite_query_params.insert(0, ("mode".to_string(), "rwc".to_string()));
@@ -2269,12 +2306,22 @@ fn install_standby_push_hook() {
     })));
 }
 
+fn overlay_execution() -> bool {
+    std_env_non_empty("LITEBUCKET_SPECULATIVE").as_deref() == Some("1")
+        || std_env_non_empty("DATABASE_URL").is_some_and(|url| {
+            is_litebucket_scheme(&url) && extract_url_param(&url, &["overlay"]).is_some()
+        })
+}
+
 impl laravel::http::Middleware for WriteForwardingMiddleware {
     async fn handle(
         &self,
         request: laravel::http::Request,
         next: laravel::http::Next,
     ) -> laravel::Result<laravel::http::Response> {
+        if overlay_execution() {
+            return Ok(next.run(request).await);
+        }
         // Intercept signed Primary -> Standby commit invalidation pushes for sub-RTT freshness!
         // Completely inert when `LITEBUCKET_ADVERTISE_ADDR` is unset.
         if horizontal_mode_enabled()
@@ -2475,6 +2522,9 @@ pub async fn write_forwarding_middleware_with_resolver<F>(
 where
     F: FnOnce() -> Option<String>,
 {
+    if overlay_execution() {
+        return next.run(req).await;
+    }
     let is_mut = is_mutating_method(req.method());
     let is_read = matches!(
         *req.method(),
@@ -2623,6 +2673,7 @@ struct BuilderOverrides {
 
 #[derive(Debug, Default)]
 struct ResolvedProviderState {
+    overlay: bool,
     advertise_addr_present: bool,
     write_forwarding_prefix: Option<String>,
     cloud_mode_detected: bool,
@@ -2988,13 +3039,17 @@ impl LiteBucketBuilder {
             // service providers (including `TenantedServiceProvider::register`'s tenant resolver),
             // regardless of provider order!
             app.with_middleware(move |middleware, _config| {
-                let (adv_from_env, prefix_from_env) = {
+                let (overlay, adv_from_env, prefix_from_env) = {
                     let g = state_for_mw.lock().unwrap_or_else(|e| e.into_inner());
-                    (g.advertise_addr_present, g.write_forwarding_prefix.clone())
+                    (
+                        g.overlay,
+                        g.advertise_addr_present,
+                        g.write_forwarding_prefix.clone(),
+                    )
                 };
                 let enable_fwd =
                     enable_fwd_opt.unwrap_or_else(|| adv_from_env || horizontal_mode_enabled());
-                if enable_fwd {
+                if enable_fwd && !overlay {
                     let resolved_prefix = explicit_fwd_prefix
                         .clone()
                         .or(prefix_from_env)
@@ -3252,6 +3307,15 @@ fn apply_litebucket_config(
     let default_name = config.database.default.clone();
     let default_is_litebucket = default_name.eq_ignore_ascii_case("litebucket");
 
+    // The injected overlay must win even if a custom app config pre-populated
+    // the default connection with a live SQLite or cloud URL.
+    if let Some(url) = env_url_translated.as_ref()
+        && extract_url_param(url, &["overlay"]).is_some()
+        && let Some(conn) = config.database.connections.get_mut(&default_name)
+    {
+        conn.source = laravel::config::database::Source::Url(url.clone());
+    }
+
     // When `DB_CONNECTION=litebucket`, ensure the `"litebucket"` connection is configured as a
     // LiteBucket VFS URL even if a leftover non-litebucket `DATABASE_URL` (e.g. local SQLite)
     // existed in `.env` or the process environment.
@@ -3316,6 +3380,14 @@ fn apply_litebucket_config(
     };
     {
         let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+        g.overlay = config
+            .database
+            .connections
+            .get(&default_name)
+            .is_some_and(|conn| {
+                matches!(&conn.source, laravel::config::database::Source::Url(url)
+                if extract_url_param(url, &["overlay"]).is_some())
+            });
         g.advertise_addr_present = advertise_addr_present;
         g.write_forwarding_prefix = resolved_fwd_prefix;
         g.cloud_mode_detected |= vfs_mode;
@@ -3366,15 +3438,19 @@ impl ServiceProvider for LiteBucketServiceProvider {
 
     fn register(&self, app: &mut Registrar) {
         if !self.builder.write_forwarding_registered {
-            let (adv_from_env, prefix_from_env) = {
+            let (overlay, adv_from_env, prefix_from_env) = {
                 let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                (g.advertise_addr_present, g.write_forwarding_prefix.clone())
+                (
+                    g.overlay,
+                    g.advertise_addr_present,
+                    g.write_forwarding_prefix.clone(),
+                )
             };
             let enable_fwd = self
                 .builder
                 .write_forwarding
                 .unwrap_or_else(|| adv_from_env || horizontal_mode_enabled());
-            if enable_fwd {
+            if enable_fwd && !overlay {
                 let resolved_prefix = if self.builder.overrides.write_forwarding_prefix {
                     self.builder.write_forwarding_prefix.clone()
                 } else {
@@ -3464,6 +3540,7 @@ impl ServiceProvider for LiteBucketServiceProvider {
         // (for instance added by a later `with_config` callback) fails fast with an actionable error.
         let db_cfg = &app.config().database;
         let mut any_lb_vfs_connection = false;
+        let mut all_local_overlays = true;
         for (name, conn) in &db_cfg.connections {
             if let laravel::config::database::Source::Url(url) = &conn.source {
                 if is_litebucket_scheme(url) {
@@ -3479,6 +3556,9 @@ impl ServiceProvider for LiteBucketServiceProvider {
                 }
                 if url.to_ascii_lowercase().contains("vfs=litebucket") {
                     any_lb_vfs_connection = true;
+                    all_local_overlays &= extract_url_param(url, &["prefix"]).as_deref()
+                        == Some("local")
+                        && extract_url_param(url, &["overlay"]).is_some();
                 }
             }
         }
@@ -3489,7 +3569,7 @@ impl ServiceProvider for LiteBucketServiceProvider {
                 || cloud_from_config
                 || is_cloud_mode()
         });
-        if vfs_mode {
+        if vfs_mode && (!any_lb_vfs_connection || !all_local_overlays) {
             S3Config::from_env().map_err(|e| {
                 laravel::Error::msg(format!(
                     "LiteBucket Cloud VFS (DATABASE_URL=litebucket://...) requires valid S3/R2 bucket credentials: {e}"
@@ -4572,6 +4652,8 @@ mod tests {
 
     #[test]
     fn peer_base_url_validation_blocks_ssrf_and_metadata() {
+        // Another test temporarily restricts LITEBUCKET_ALLOWED_PEERS to loopback.
+        let _env_lock = env_test_mutex().blocking_lock();
         assert!(validate_peer_base_url("http://10.0.1.42:8080").is_ok());
         assert!(validate_peer_base_url("https://pod-2.internal:8443").is_ok());
         assert!(validate_peer_base_url("http://169.254.169.254").is_err());
@@ -5098,6 +5180,34 @@ mod tests {
         assert_eq!(mw_tpl.resolve_active_prefix().await, None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overlay_url_preserves_pins_and_disables_write_forwarding() {
+        let url = "litebucket://local?overlay=/tmp/one+two.lbo";
+        let env = Env::from_iter([("DATABASE_URL", url)]);
+        let mut config = Config::from_env(&env);
+        let provider = LiteBucketServiceProvider::new();
+        provider.config(&mut config, &env);
+        assert!(provider.state.lock().unwrap().overlay);
+        assert_eq!(
+            try_translate_litebucket_url(url).unwrap().unwrap(),
+            "sqlite://local;prefix=local;overlay=/tmp/one+two.lbo?mode=rwc&vfs=litebucket"
+        );
+        let matrix = try_translate_litebucket_url(url).unwrap().unwrap();
+        assert_eq!(normalize_legacy_sqlite_vfs_url(&matrix).unwrap(), None);
+        let pin = "litebucket://prod?overlay=/tmp/a.lbo&overlay_create=1&txid=7";
+        let translated = try_translate_litebucket_url(pin).unwrap().unwrap();
+        assert!(translated.contains(";overlay=/tmp/a.lbo;overlay_create=1;txid=7"));
+        for bad in [
+            "overlay=relative",
+            "overlay_create=1",
+            "txid=1",
+            "overlay=/tmp/a&overlay=/tmp/b",
+            "overlay=/tmp/a&txid=2&at=-1d",
+        ] {
+            assert!(try_translate_litebucket_url(&format!("litebucket://prod?{bad}")).is_err());
+        }
     }
 
     #[test]

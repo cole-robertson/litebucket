@@ -1,4 +1,6 @@
 mod mutants;
+#[cfg(test)]
+mod overlay_merge;
 mod rng;
 mod sim_s3;
 mod world_batched;

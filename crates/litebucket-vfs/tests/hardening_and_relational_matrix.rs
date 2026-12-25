@@ -926,3 +926,38 @@ fn v074_fast_reconcile_lock_hold_under_concurrent_writers_and_scoped_fk() {
         );
     }
 }
+
+#[test]
+fn active_changeset_claim_cannot_be_treated_as_crash_recovery() {
+    let dir = make_temp_dir("live-claim");
+    let path = dir.join("db.sqlite3");
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("CREATE TABLE jobs(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    let (repo, _) = LocalBranchRepo::init(&path).unwrap();
+    repo.branch("main", "job", None, None, false).unwrap();
+    repo.open_branch_conn("job")
+        .unwrap()
+        .execute("INSERT INTO jobs VALUES (1)", [])
+        .unwrap();
+    let cs = repo.create_changeset("job", "main", None).unwrap();
+    let opts = LogicalMergeOptions::default();
+    let concurrent_call = || {
+        assert_eq!(repo.get_changeset(&cs.id).unwrap().status, "applying");
+        assert!(repo.apply_changeset(&cs.id, &opts).is_err());
+    };
+    let report = repo
+        .apply_changeset_with_hooks(
+            &cs.id,
+            &opts,
+            &MergeBarrierHooks {
+                on_before_target_snapshot: Some(&concurrent_call),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(report.applied);
+    assert_eq!(report.rows_inserted, 1);
+    fs::remove_dir_all(dir).unwrap();
+}

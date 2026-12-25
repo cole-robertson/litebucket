@@ -13,6 +13,9 @@
 //!     (`install_query_budget`) + bounded row limits on every `query` and `execute` connection.
 //!   - Metadata-only audit trail recorded in the local catalog `audit_log` on every call.
 
+#[path = "mcp_overlays.rs"]
+mod overlays;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, Write};
@@ -400,6 +403,7 @@ impl McpServer {
             | "recover_selective" => McpProfile::Sandbox,
             "apply_changeset" | "merge" | "revert" => McpProfile::Operator,
             "restore" | "delete_branch" => McpProfile::Admin,
+            other if overlays::profile(other).is_some() => overlays::profile(other).unwrap(),
             other => return Err(format!("unknown MCP tool '{other}'")),
         };
         if let Err(denied) = self.require_profile(required, tool) {
@@ -418,6 +422,22 @@ impl McpServer {
             return Err(denied);
         }
 
+        if overlays::profile(tool).is_some() {
+            let outcome = self.overlay_tool(tool, &db_path, args);
+            if let Ok(repo) = LocalBranchRepo::open(&db_path) {
+                repo.record_audit(
+                    &self.cfg.actor,
+                    self.cfg.profile.as_str(),
+                    tool,
+                    &resolved_id,
+                    None,
+                    args.get("sha256").and_then(Value::as_str),
+                    if outcome.is_ok() { "allowed" } else { "denied" },
+                    None,
+                );
+            }
+            return outcome;
+        }
         let allow_auto_init = self.cfg.profile >= McpProfile::Sandbox;
         match tool {
             "inspect" => {
@@ -1094,6 +1114,7 @@ impl McpServer {
                 tool_def("delete_branch", "Delete an isolated non-main branch (Admin).", json!({"type":"object","properties":{"database":{"type":"string"},"branch":{"type":"string"}},"required":["database","branch"]})),
             ]);
         }
+        tools.extend(overlays::manifest(self.cfg.profile));
         tools.retain(|t| {
             let Some(name) = t.get("name").and_then(|v| v.as_str()) else {
                 return false;

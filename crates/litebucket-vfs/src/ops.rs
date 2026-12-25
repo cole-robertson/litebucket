@@ -1464,8 +1464,7 @@ fn ensure_no_active_child_branch_pins(
     ps: &str,
     display_prefix: &str,
 ) -> Result<(), VfsError> {
-    let pins: Vec<_> = store
-        .list_prefix(&format!("{ps}branches/"))?
+    let pins: Vec<_> = crate::vfs::overlay::publish::pins(store.as_ref(), ps)?
         .into_iter()
         .filter(|o| o.key.ends_with(".json"))
         .collect();
@@ -1564,7 +1563,8 @@ fn release_branch_pins(
                 continue;
             }
             if let Ok(parent_ps) = canonical_prefix_slash(parent, false) {
-                let pin_key = branch_pin_object_key(&parent_ps, branch_ps);
+                let pin_key =
+                    crate::vfs::overlay::publish::pin_key(store.as_ref(), &parent_ps, branch_ps)?;
                 let mut last_err = None;
                 for _ in 0..5 {
                     match store.delete_object(&pin_key) {
@@ -2006,8 +2006,7 @@ pub fn gc_expired_branches_with_store(
                 };
                 if is_db_prefix {
                     // Fast O(branches) path for a parent database prefix: avoid listing `ltx/`.
-                    let pins = store
-                        .list_prefix(&format!("{ps}branches/"))?
+                    let pins = crate::vfs::overlay::publish::pins(store.as_ref(), &ps)?
                         .into_iter()
                         .filter(|o| o.key.contains("/branches/") && o.key.ends_with(".json"))
                         .map(|o| o.key)
@@ -2327,7 +2326,7 @@ pub fn set_branch_ttl_with_store(
     let mut updated_parent_pins = 0usize;
     for parent in &parent_prefixes {
         if let Ok(parent_ps) = canonical_prefix_slash(parent, false) {
-            let pin_key = branch_pin_object_key(&parent_ps, &ps);
+            let pin_key = crate::vfs::overlay::publish::pin_key(store.as_ref(), &parent_ps, &ps)?;
             if let Ok(pin_obj) = store.get_object(&pin_key)
                 && let Ok(mut rec) = serde_json::from_slice::<BranchPinRecord>(&pin_obj.body)
             {
@@ -3000,7 +2999,11 @@ pub fn merge_branch_with_store_opts(
     // `target@base_txid` works in O(1) even if `target/manifest.json` has since compacted past
     // `base_txid` and older LTX frames were GC'd!
     let base_manifest_override = store
-        .get_object(&branch_pin_object_key(&target_ps, &branch_ps))
+        .get_object(&crate::vfs::overlay::publish::pin_key(
+            store.as_ref(),
+            &target_ps,
+            &branch_ps,
+        )?)
         .ok()
         .and_then(|o| serde_json::from_slice::<BranchPinRecord>(&o.body).ok())
         .and_then(|rec| rec.fork_manifest)

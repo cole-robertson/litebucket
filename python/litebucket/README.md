@@ -17,6 +17,26 @@ conn.commit()
 litebucket.branch("myapp/primary", "myapp/agent-run-42")
 ```
 
+## Local overlays
+
+Use an existing SQLite file or a `litebucket://prod/main` source with read-only credentials. Close the connection before changing save states or running another process.
+
+```python
+import sys
+from contextlib import closing
+from litebucket import OverlaySession, SpeculativeRunner
+
+run = OverlaySession.create("agent.lbo", "app.sqlite3")
+run.checkpoint("before")
+with closing(run.connect()) as db, db:
+    db.execute("CREATE TABLE experiment (id INTEGER PRIMARY KEY)")
+print(run.diff())
+run.rewind("before")
+SpeculativeRunner(run).run(sys.executable, "job.py")
+```
+
+In the child, use `litebucket.open_database(os.environ["DATABASE_URL"])`. When `LITEBUCKET_SPECULATIVE=1`, queue effects in the transaction with `litebucket.adapters.defer_side_effect`. The runner does not intercept network calls.
+
 ## FastAPI / Starlette Horizontal Write-Forwarding Middleware
 
 ```python
