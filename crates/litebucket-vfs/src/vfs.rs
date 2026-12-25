@@ -28,8 +28,12 @@ use crate::ltx::{
 };
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, PageIndex, PageLocation, SnapshotChunk};
 
+#[path = "boot_pack.rs"]
+mod boot_pack;
 #[path = "overlay.rs"]
 pub mod overlay;
+
+pub(crate) use boot_pack::{Want, build_and_upload_boot_pack, fill_boot_pack};
 
 thread_local! {
     static LAST_VFS_ERROR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -157,8 +161,8 @@ pub struct SnapshotManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub db_checksum: Option<u64>,
     /// Optional 1-RTT B-tree spine & hot-set boot pack (`snapshots/boot-{txid}-{uniq}.lbp`):
-    /// LZ4-compressed (and AES-256-GCM encrypted when encryption is active) bundle of Page 1,
-    /// B-tree interior pages, and hot pages (up to 256 KiB compressed) so cold boots on
+    /// LZ4-compressed (and AES-256-GCM encrypted when encryption is active) bundle of the schema
+    /// (`sqlite_master`), B-tree interior pages, and hot pages (up to 256 KiB compressed) so cold boots on
     /// 10 MB – 10 GB DBs hydrate the entire B-tree spine in ONE single GET!
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot_pack_key: Option<String>,
@@ -2168,26 +2172,23 @@ impl DbInner {
         let mut boot_pack_raw: Option<(bytes::Bytes, u32, u64)> = None;
         if !items_to_fetch.is_empty() || boot_pack_to_fetch.is_some() {
             let need_lock_w2 = want_write_lock && !fetched_write_lock;
+            let boot_pack_fetch = boot_pack_to_fetch
+                .as_ref()
+                .map(|(key, ..)| boot_pack::BootPackFetch::start(&self.s3, key));
             let fetched = if self.s3.supports_parallel_io()
-                && (!items_to_fetch.is_empty() as usize
-                    + boot_pack_to_fetch.is_some() as usize
-                    + need_lock_w2 as usize)
-                    > 1
+                && need_lock_w2
+                && (!items_to_fetch.is_empty() || boot_pack_fetch.is_some())
             {
                 let s3_a = Arc::clone(&self.s3);
                 let s3_b = Arc::clone(&self.s3);
-                let s3_c = Arc::clone(&self.s3);
                 let items_ref = &items_to_fetch;
                 let lk = lock_key.clone();
-                let bp_key_opt = boot_pack_to_fetch.as_ref().map(|(k, _, _)| k.clone());
-                let (f_res, bp_res, w_res) = std::thread::scope(|s| {
+                let (f_res, w_res) = std::thread::scope(|s| {
                     let h_items = (!items_ref.is_empty())
                         .then(|| s.spawn(move || fetch_ltx_entries_batch(&s3_a, items_ref)));
-                    let h_bp = bp_key_opt.map(|bk| s.spawn(move || s3_c.get_object(&bk)));
                     let h_lock = need_lock_w2.then(|| s.spawn(move || s3_b.get_object(&lk)));
                     (
                         h_items.map(|h| h.join().expect("wave2 items thread panicked")),
-                        h_bp.map(|h| h.join().expect("wave2 boot_pack thread panicked")),
                         h_lock.map(|h| h.join().expect("wave2 write lock thread panicked")),
                     )
                 });
@@ -2197,25 +2198,22 @@ impl DbInner {
                         lock_obj_opt = Some(obj);
                     }
                 }
-                if let (Some(Ok(bp_obj)), Some((_, bp_ps, bp_txid))) = (bp_res, boot_pack_to_fetch.as_ref()) {
-                    boot_pack_raw = Some((bp_obj.body, *bp_ps, *bp_txid));
-                }
                 match f_res {
                     Some(res) => res?,
                     None => Vec::new(),
                 }
             } else {
-                if let Some((ref bp_key, bp_ps, bp_txid)) = boot_pack_to_fetch
-                    && let Ok(bp_obj) = self.s3.get_object(bp_key)
-                {
-                    boot_pack_raw = Some((bp_obj.body, bp_ps, bp_txid));
-                }
                 if !items_to_fetch.is_empty() {
                     fetch_ltx_entries_batch(&self.s3, &items_to_fetch)?
                 } else {
                     Vec::new()
                 }
             };
+            if let Some((_, bp_ps, bp_txid)) = boot_pack_to_fetch
+                && let Some(body) = boot_pack_fetch.and_then(|f| f.finish())
+            {
+                boot_pack_raw = Some((body, bp_ps, bp_txid));
+            }
             for (idx, (hdr, pgnos, inline_body)) in fetched.into_iter().enumerate() {
                 let key = &items_to_fetch[idx].0;
                 if has_inline_chunk && idx == 0 {
@@ -2290,8 +2288,13 @@ impl DbInner {
                 require_encrypted,
             )
         {
+            // Under `Auto` the pack goes into a shared cache only if all of it fits: a tenant opened
+            // into a full one must not take the last free pages from live tenants. A cache of its
+            // own takes as much as there is room for, most useful pages first.
             let no_evict = self.warmup_mode == WarmupMode::Auto;
-            for (pgno, plain) in bp_pages {
+            let fits = matches!(self.cache, DbPageCache::Local(_))
+                || self.cache.available_bytes(self.page_size) >= bp_pages.len() * self.page_size;
+            for (pgno, plain) in bp_pages.into_iter().filter(|_| fits || !no_evict) {
                 if no_evict && self.cache.available_bytes(self.page_size) < self.page_size {
                     break;
                 }
@@ -5523,8 +5526,8 @@ fn build_chunked_manifest_and_upload(
     let rechunk_collision = index.chunk_pages() != chunk_pages
         && index.chunks().iter().any(|c| c.txid == txid);
 
-    // Capture Page 1 + B-tree structural + top live hot pages directly from chunks already in RAM
-    // (0 extra S3 GETs!) to emit a 1-RTT `.lbp` boot pack for multi-chunk DBs (> 256 KiB).
+    // Keep the schema, interior and hot pages of every rebuilt chunk while it is in RAM, for the
+    // 1-RTT `.lbp` boot pack of DBs over 256 KiB.
     let live_hot_set: HashSet<u32> = live_hot_pages
         .iter()
         .copied()
@@ -5634,7 +5637,6 @@ fn build_chunked_manifest_and_upload(
         let mut encoded_entries: Vec<(u32, Vec<u8>)> = Vec::with_capacity(count);
         let mut chunk_structural: Vec<u32> = Vec::new();
         let mut chunk_checksum: u64 = 0;
-        let mut local_bp: Vec<(u32, Vec<u8>)> = Vec::new();
         for (i, slot) in chunk_pages_vec.into_iter().enumerate() {
             let pg = start_pg + (i as u32);
             let plain = slot.unwrap_or_else(|| vec![0u8; page_size]);
@@ -5643,21 +5645,15 @@ fn build_chunked_manifest_and_upload(
             if is_struct {
                 chunk_structural.push(pg);
             }
-            if hotlist_enabled
-                && (pg == 1 || is_struct || live_hot_set.contains(&pg))
-                && local_bp.len() < BOOT_PACK_MAX_PAGES
-            {
-                local_bp.push((pg, plain.clone()));
-            }
             encoded_entries.push((pg, plain));
         }
-        if !local_bp.is_empty() {
-            let mut bp_g = boot_pack_samples.lock();
-            for (pg, bytes) in local_bp {
-                if bp_g.len() < BOOT_PACK_MAX_PAGES || pg == 1 {
-                    bp_g.insert(pg, bytes);
-                }
-            }
+        if hotlist_enabled {
+            boot_pack::capture_boot_pages(
+                &boot_pack_samples,
+                &encoded_entries,
+                &chunk_structural,
+                &live_hot_set,
+            );
         }
 
         let snap_bytes = encode_ltx_entries_with_key(
@@ -5881,29 +5877,43 @@ fn build_chunked_manifest_and_upload(
         None
     };
 
-    // Emit a 1-RTT `.lbp` B-tree spine & hot-set boot pack when the DB didn't already fit inside
-    // `inline_chunk_b64` and we have Page 1 + structural/hot pages ready in RAM!
-    let boot_pack_key = if hotlist_enabled && inline_chunk_b64.is_none() && commit_pages > 1 {
-        let mut bp_map = boot_pack_samples.into_inner();
-        bp_map.retain(|&pg, _| pg >= 1 && pg <= commit_pages);
-        if bp_map.contains_key(&1) {
-            let bp_vec: Vec<(u32, Vec<u8>)> = bp_map.into_iter().take(BOOT_PACK_MAX_PAGES).collect();
-            if let Ok(Some(bp_bytes)) =
-                encode_boot_pack(page_size as u32, txid, &bp_vec, encryption_key)
-            {
-                let uniq = &uuid::Uuid::new_v4().simple().to_string()[..12];
-                let bp_key = format!("{prefix_slash}snapshots/boot-{txid:016x}-{uniq}.lbp");
-                if s3.put_if_none_match(&bp_key, bp_bytes).is_ok() {
-                    Some(bp_key)
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
+    // Emit a 1-RTT `.lbp` boot pack when the DB didn't already fit inside `inline_chunk_b64`, unless
+    // this snapshot is the base itself: its manifest is not replaced, so no one would read the pack.
+    let is_base = dirty_chunks.is_empty() && txid == index.base_snapshot_txid();
+    let boot_pack_key = if hotlist_enabled
+        && inline_chunk_b64.is_none()
+        && commit_pages > 1
+        && !is_base
+    {
+        let mut new_index = PageIndex::new(page_size);
+        new_index.set_base_chunks_at(chunk_pages, final_chunks.clone(), txid);
+        let mut source = boot_pack::CompactionPages {
+            s3,
+            s3_bucket,
+            prefix_slash,
+            page_size,
+            encryption_key,
+            object_tags,
+            disk_cache,
+            index: new_index,
+            rebuilt: &dirty_chunks,
+            structural: &structural_set,
+            captured: boot_pack_samples.into_inner(),
+            previous: None,
+            fetched_bytes: 0,
+        };
+        let pages =
+            fill_boot_pack(commit_pages, live_hot_pages, |wanted, want| source.read(wanted, want));
+        build_and_upload_boot_pack(
+            s3,
+            prefix_slash,
+            txid,
+            page_size as u32,
+            &pages,
+            encryption_key,
+            false,
+        )
+        .map(|(key, ..)| key)
     } else {
         None
     };
@@ -6748,77 +6758,6 @@ pub(crate) fn collect_schema_root_pages(conn: &Connection) -> HashSet<u32> {
     roots
 }
 
-/// Encode and upload a 1-RTT `.lbp` B-tree spine & schema root-page boot pack, prioritizing
-/// Page 1, `sqlite_master` root pages, and lowest-numbered B-tree interior structural pages.
-/// If incompressible pages push the bundle past [`BOOT_PACK_MAX_COMPRESSED_BYTES`], trims the
-/// candidate list gracefully while retaining Page 1 + highest-priority roots.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_and_upload_boot_pack(
-    store: &dyn BlockingObjectStore,
-    prefix_slash: &str,
-    txid: u64,
-    page_size: u32,
-    commit_pages: u32,
-    priority_pages: BTreeMap<u32, Vec<u8>>,
-    structural_pages: BTreeMap<u32, Vec<u8>>,
-    encryption_key: Option<&EncryptionKey>,
-    force: bool,
-) -> Option<(String, usize, usize)> {
-    if commit_pages <= 1 {
-        return None;
-    }
-    let page1 = priority_pages
-        .get(&1)
-        .or_else(|| structural_pages.get(&1))?
-        .clone();
-    let mut bp_vec: Vec<(u32, Vec<u8>)> = Vec::with_capacity(BOOT_PACK_MAX_PAGES);
-    let mut seen: HashSet<u32> = HashSet::with_capacity(BOOT_PACK_MAX_PAGES);
-    bp_vec.push((1, page1));
-    seen.insert(1);
-    for (pg, bytes) in priority_pages {
-        if bp_vec.len() >= BOOT_PACK_MAX_PAGES {
-            break;
-        }
-        if pg >= 1 && pg <= commit_pages && seen.insert(pg) {
-            bp_vec.push((pg, bytes));
-        }
-    }
-    for (pg, bytes) in structural_pages {
-        if bp_vec.len() >= BOOT_PACK_MAX_PAGES {
-            break;
-        }
-        if pg >= 1 && pg <= commit_pages && seen.insert(pg) {
-            bp_vec.push((pg, bytes));
-        }
-    }
-
-    let mut limit = bp_vec.len();
-    let encoded = loop {
-        match encode_boot_pack(page_size, txid, &bp_vec[..limit], encryption_key) {
-            Ok(Some(bytes)) => break Some((bytes, limit)),
-            Ok(None) if limit > 1 => {
-                limit = (limit / 2).max(1);
-            }
-            _ => break None,
-        }
-    }?;
-
-    let (bp_bytes, page_count) = encoded;
-    let compressed_len = bp_bytes.len();
-    let uniq = &uuid::Uuid::new_v4().simple().to_string()[..12];
-    let bp_key = format!("{prefix_slash}snapshots/boot-{txid:016x}-{uniq}.lbp");
-    let put_res = if force {
-        store.put_object(&bp_key, bp_bytes)
-    } else {
-        store.put_if_none_match(&bp_key, bp_bytes)
-    };
-    if put_res.is_ok() {
-        Some((bp_key, page_count, compressed_len))
-    } else {
-        None
-    }
-}
-
 pub fn push_sqlite_file_with_store_opts(
     client: Arc<dyn BlockingObjectStore>,
     prefix: &str,
@@ -7003,14 +6942,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
             let mut page = vec![0u8; page_size];
             file.read_exact(&mut page)
                 .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
-            if pg == 1 {
-                if page[18] == 2 {
-                    page[18] = 1;
-                }
-                if page[19] == 2 {
-                    page[19] = 1;
-                }
-            }
+            crate::wal_replicator::normalize_page1_for_vfs(pg, &mut page);
             entries.push((pg, page));
         }
         let ltx_bytes = encode_ltx_entries_with_key(
@@ -7068,13 +7000,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
         let completed_bytes = AtomicUsize::new(0);
         let progress_step = ((total_chunks as usize) / 10).clamp(1, 32);
 
-        type PushChunkOutput = (
-            SnapshotChunk,
-            usize,
-            Vec<u32>,
-            Vec<(u32, Vec<u8>)>,
-            Vec<(u32, Vec<u8>)>,
-        );
+        type PushChunkOutput = (SnapshotChunk, usize, Vec<u32>);
 
         let upload_push_chunk = |cidx: u32| -> Result<PushChunkOutput, VfsError> {
             let mut f = std::fs::File::open(local_path)
@@ -7087,32 +7013,18 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
                 .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
             let mut entries = Vec::with_capacity(count);
             let mut structural = Vec::new();
-            let mut priority_bp: Vec<(u32, Vec<u8>)> = Vec::new();
-            let mut struct_bp: Vec<(u32, Vec<u8>)> = Vec::new();
             let mut chunk_checksum = 0u64;
             for pg in start_pg..=end_pg {
                 let mut page = vec![0u8; page_size];
                 f.read_exact(&mut page)
                     .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
-                if pg == 1 {
-                    if page[18] == 2 {
-                        page[18] = 1;
-                    }
-                    if page[19] == 2 {
-                        page[19] = 1;
-                    }
-                }
+                crate::wal_replicator::normalize_page1_for_vfs(pg, &mut page);
                 chunk_checksum ^= page_checksum(pg, &page);
                 if hotlist_enabled {
                     let is_struct = is_sqlite_btree_structural_page(pg, &page, commit_pages);
                     let is_root = pg == 1 || schema_root_pages.contains(&pg);
                     if is_struct || is_root {
                         structural.push(pg);
-                    }
-                    if is_root && priority_bp.len() < BOOT_PACK_MAX_PAGES {
-                        priority_bp.push((pg, page.clone()));
-                    } else if is_struct && struct_bp.len() < BOOT_PACK_MAX_PAGES {
-                        struct_bp.push((pg, page.clone()));
                     }
                 }
                 entries.push((pg, page));
@@ -7161,26 +7073,10 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
                 },
                 sz,
                 structural,
-                priority_bp,
-                struct_bp,
             ))
         };
 
         let mut push_structural_pages: Vec<u32> = Vec::new();
-        let mut priority_bp_map: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
-        let mut struct_bp_map: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
-        let mut record_bp = |pri: Vec<(u32, Vec<u8>)>, st: Vec<(u32, Vec<u8>)>| {
-            for (pg, bytes) in pri {
-                if priority_bp_map.len() < BOOT_PACK_MAX_PAGES || pg == 1 {
-                    priority_bp_map.insert(pg, bytes);
-                }
-            }
-            for (pg, bytes) in st {
-                if struct_bp_map.len() < BOOT_PACK_MAX_PAGES {
-                    struct_bp_map.insert(pg, bytes);
-                }
-            }
-        };
         if client.supports_parallel_io() && total_chunks > 1 {
             let workers = (total_chunks as usize).min(4);
             let next_c = AtomicUsize::new(0);
@@ -7202,19 +7098,17 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
                 }
             });
             for slot in results {
-                let (ch, sz, st, pri_bp, st_bp) = slot.into_inner().expect("push worker result")?;
+                let (ch, sz, st) = slot.into_inner().expect("push worker result")?;
                 chunks.push(ch);
                 total_uploaded += sz;
                 push_structural_pages.extend(st);
-                record_bp(pri_bp, st_bp);
             }
         } else {
             for cidx in 0..total_chunks {
-                let (ch, sz, st, pri_bp, st_bp) = upload_push_chunk(cidx)?;
+                let (ch, sz, st) = upload_push_chunk(cidx)?;
                 chunks.push(ch);
                 total_uploaded += sz;
                 push_structural_pages.extend(st);
-                record_bp(pri_bp, st_bp);
             }
         }
         let snapshot_key = chunks.first().map(|c| c.key.clone()).unwrap_or_default();
@@ -7229,14 +7123,26 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
             Vec::new()
         };
         let boot_pack_key = if hotlist_enabled {
+            let interior: HashSet<u32> = push_structural_pages.iter().copied().collect();
+            let pages = fill_boot_pack(commit_pages, &[], |wanted, want| {
+                wanted
+                    .iter()
+                    .filter(|pg| want != Want::Interior || interior.contains(pg))
+                    .filter_map(|&pg| {
+                        let mut page = vec![0u8; page_size];
+                        file.seek(SeekFrom::Start((pg as u64 - 1) * page_size as u64)).ok()?;
+                        file.read_exact(&mut page).ok()?;
+                        crate::wal_replicator::normalize_page1_for_vfs(pg, &mut page);
+                        Some((pg, page))
+                    })
+                    .collect()
+            });
             if let Some((bp_key, bp_pages, bp_bytes)) = build_and_upload_boot_pack(
                 client.as_ref(),
                 &prefix_slash,
                 1,
                 page_size as u32,
-                commit_pages,
-                priority_bp_map,
-                struct_bp_map,
+                &pages,
                 encryption_key.as_ref(),
                 force,
             ) {
@@ -21046,9 +20952,7 @@ mod tests {
             "trim-bp/",
             1,
             4096,
-            200,
-            priority,
-            BTreeMap::new(),
+            &priority.into_iter().collect::<Vec<_>>(),
             None,
             false,
         )
