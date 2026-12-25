@@ -47,6 +47,13 @@ app = FastAPI()
 app.add_middleware(WriteForwardingMiddleware, prefix="myapp/primary")
 ```
 
+## Forking (`gunicorn --preload`, `multiprocessing`)
+
+A forked child can use the same databases as its parent, but not the same connections: one from before the fork raises an error there. Open connections in the child, for example in gunicorn's `post_fork` hook. Commits that the parent has staged stay with the parent, which uploads them.
+
+- Don't fork while another thread is running a query. SQLite has global locks of its own, and the child would inherit them locked.
+- `multiprocessing` children skip the exit handlers that upload staged commits. With `sync="batched"`, close the connection or call `litebucket.flush_staged()` before the child returns.
+
 ## Persistent Disk Mode (In-Process Gear 1 WAL Replicator)
 
 ```python

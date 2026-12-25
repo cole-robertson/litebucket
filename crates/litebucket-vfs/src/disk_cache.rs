@@ -2,16 +2,17 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
 
 use crc::{CRC_32_ISCSI, Crc};
-use parking_lot::Mutex;
+use litebucket_cas::fork::PerProcess;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tracing::warn;
 
 use crate::crypto::{AES_GCM_OVERHEAD, EncryptionKey};
+use crate::sync::Mutex;
 
 #[cfg(unix)]
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -302,7 +303,7 @@ struct SharedCacheKey {
 type SharedCacheRegistry = Mutex<HashMap<SharedCacheKey, Weak<Mutex<DiskPageCache>>>>;
 
 fn shared_disk_caches() -> &'static SharedCacheRegistry {
-    static REG: OnceLock<SharedCacheRegistry> = OnceLock::new();
+    static REG: PerProcess<SharedCacheRegistry> = PerProcess::new();
     REG.get_or_init(|| Mutex::new(HashMap::new()))
 }
 

@@ -20,12 +20,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crc::{CRC_32_ISCSI, Crc};
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::crypto::{AES_GCM_OVERHEAD, EncryptionKey};
 use crate::dirty_buf::DirtyPageBuffer;
+use crate::sync::Mutex;
 
 const MAGIC: &[u8; 8] = b"LBO\0\0\0\0\x01";
 const SECTOR: u64 = 4096;

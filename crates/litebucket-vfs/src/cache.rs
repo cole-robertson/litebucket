@@ -1,8 +1,10 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
-use parking_lot::RwLock;
+use litebucket_cas::fork::{MadeIn, PerProcess};
+
+use crate::sync::RwLock;
 
 /// Default process-wide shared L1 RAM cache budget across all open LiteBucket databases:
 /// **64 MiB** (16,384 × 4 KB pages). Override via `LITEBUCKET_RAM_CACHE_MB` or
@@ -589,28 +591,36 @@ impl SharedRamInner {
 /// LiteBucket databases (e.g., 1 large DB can use the full 64 MiB RAM pool for nanosecond hits,
 /// while 500 tenant DBs stay strictly capped under the exact same 64 MiB ceiling!).
 ///
-/// Backed by scan-resistant **S3-FIFO** + `parking_lot::RwLock` + per-entry 2-bit `AtomicU8`
+/// Backed by scan-resistant **S3-FIFO** + `RwLock` + per-entry 2-bit `AtomicU8`
 /// counters so concurrent readers across all databases & tenants hit L1 in parallel with zero
 /// exclusive mutex contention and zero queue-compaction pauses.
 #[derive(Debug, Clone)]
 pub struct SharedRamCache {
     inner: Arc<RwLock<SharedRamInner>>,
+    made_in: MadeIn,
 }
 
 static NEXT_DB_CACHE_ID: AtomicU64 = AtomicU64::new(1);
+/// What [`set_global_ram_cache_mb`] asked for, which a forked child keeps. `usize::MAX`: nothing yet.
+static GLOBAL_MAX_BYTES: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 impl SharedRamCache {
     pub fn new(max_bytes: usize) -> Self {
         Self {
             inner: Arc::new(RwLock::new(SharedRamInner::new(max_bytes))),
+            made_in: MadeIn::this_process(),
         }
     }
 
     /// Process-wide singleton shared L1 RAM cache (default `64 MiB`, overridable via
     /// `LITEBUCKET_RAM_CACHE_MB` or [`set_global_ram_cache_mb`]).
     pub fn global() -> &'static Self {
-        static GLOBAL: OnceLock<SharedRamCache> = OnceLock::new();
+        static GLOBAL: PerProcess<SharedRamCache> = PerProcess::new();
         GLOBAL.get_or_init(|| {
+            let set = GLOBAL_MAX_BYTES.load(Ordering::Relaxed);
+            if set != usize::MAX {
+                return Self::new(set);
+            }
             let bytes = std::env::var("LITEBUCKET_RAM_CACHE_MB")
                 .ok()
                 .and_then(|s| s.trim().parse::<usize>().ok())
@@ -653,7 +663,12 @@ impl SharedRamCache {
         if page_size == 0 || avail == 0 {
             return true;
         }
-        let g = self.inner.read();
+        // Only a contended lock costs the check for a fork (see `S3DbState::lock_fast_read`).
+        let g = match self.inner.try_read() {
+            Some(g) => g,
+            None if self.made_in.is_this_process() => self.inner.read(),
+            None => return false,
+        };
         let mut copied = 0usize;
         while copied < avail {
             let cur = req_start + copied as u64;
@@ -688,7 +703,9 @@ impl SharedRamCache {
 
 /// Update the process-wide shared L1 RAM cache ceiling in megabytes (`0` disables shared L1).
 pub fn set_global_ram_cache_mb(mb: usize) {
-    SharedRamCache::global().set_max_bytes(mb.saturating_mul(1024 * 1024));
+    let bytes = mb.saturating_mul(1024 * 1024);
+    GLOBAL_MAX_BYTES.store(bytes, Ordering::Relaxed);
+    SharedRamCache::global().set_max_bytes(bytes);
 }
 
 /// Per-DB view into a [`SharedRamCache`], isolating keys by `db_id` while sharing the global

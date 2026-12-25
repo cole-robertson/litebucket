@@ -81,6 +81,18 @@ production:
 
 Both modes read and write the **exact same S3 LTX1 bucket format**, so you can restore, inspect, or move between a VPS and ephemeral cloud with zero migration.
 
+## Puma Clusters and Other Forking Servers
+
+```ruby
+# config/puma.rb
+preload_app!
+plugin :litebucket
+```
+
+Before Puma forks, the plugin uploads staged commits, gives the write lease back and closes ActiveRecord's connections. Other servers can call `LiteBucket.before_fork!` themselves.
+
+A worker is safe without it too. It starts with nothing open: the parent uploads its own staged commits, and a connection from before the fork raises an error in the worker instead of writing. Open a new one there, as ActiveRecord does by itself.
+
 ## Restore & Inspect
 
 ```bash
