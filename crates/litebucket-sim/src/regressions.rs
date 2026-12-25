@@ -16,3 +16,9 @@ pub const SEEDS: &[(&str, u64, usize, &str)] = &[
     ("virtual_branch", 1583, 80, "one failed read left the marker of a deleted branch in its parent"),
     ("virtual_branch", 1619, 80, "one failed read left the marker of a deleted branch in its parent"),
 ];
+
+/// The same, but found with `--late-put 0`.
+pub const SEEDS_WITHOUT_LATE_PUTS: &[(&str, u64, usize, &str)] = &[
+    ("write_lease", 105280, 80, "an upload that S3 had confirmed was in doubt again after a failed read"),
+    ("write_lease", 108030, 80, "an upload that S3 had confirmed was in doubt again after a failed read"),
+];

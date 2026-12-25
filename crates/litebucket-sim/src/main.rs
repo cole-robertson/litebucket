@@ -238,8 +238,12 @@ fn main() {
 
         "regressions" => {
             let mut failed = 0;
-            for &(world, seed, steps, what) in regressions::SEEDS {
-                let out = run_one(world, seed, steps, DEFAULT_FAULTS, false);
+            let no_late_puts = SimFaultConfig { late_put_per_mille: 0, ..DEFAULT_FAULTS };
+            let seeds = regressions::SEEDS.iter().map(|seed| (seed, DEFAULT_FAULTS));
+            let seeds = seeds.chain(regressions::SEEDS_WITHOUT_LATE_PUTS.iter().map(|seed| (seed, no_late_puts)));
+            let total = seeds.clone().count();
+            for (&(world, seed, steps, what), faults) in seeds {
+                let out = run_one(world, seed, steps, faults, false);
                 let ok = out.violations.is_empty();
                 println!("{} {world} seed={seed} steps={steps}: {what}", if ok { "ok    " } else { "FAILED" });
                 for v in &out.violations {
@@ -247,7 +251,7 @@ fn main() {
                 }
                 failed += usize::from(!ok);
             }
-            println!("{} seeds, {failed} failed", regressions::SEEDS.len());
+            println!("{total} seeds, {failed} failed");
             if failed > 0 {
                 std::process::exit(1);
             }
