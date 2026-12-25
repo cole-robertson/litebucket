@@ -187,6 +187,126 @@ pub struct SnapshotManifest {
     pub fork_txid: Option<u64>,
 }
 
+/// What `shred` and `gc-branches` put in the place of `manifest.json` before they delete anything, so
+/// that nobody takes a half-deleted database for a whole one. It does not parse as a
+/// [`SnapshotManifest`], so releases that don't know it refuse the prefix too.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct DeletionMarker {
+    pub deleting: DeletedPrefix,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct DeletedPrefix {
+    /// Whose marker this is, for a `shred` that lost the response to its PUT.
+    pub id: String,
+    /// Where the prefix may still have pins. All that is needed to finish after a crash.
+    pub parents: Vec<String>,
+}
+
+/// Every loop that replaces a manifest asks this first: a prefix that is being deleted must not come
+/// back to life.
+pub(crate) fn is_deletion_marker(body: &[u8]) -> bool {
+    serde_json::from_slice::<DeletionMarker>(body).is_ok()
+}
+
+pub(crate) fn parse_manifest(body: &[u8], prefix: &str) -> Result<SnapshotManifest, VfsError> {
+    serde_json::from_slice(body).map_err(|e| {
+        VfsError::S3(S3Error::Config(
+            if is_deletion_marker(body) {
+                format!("'{prefix}' is being deleted (if that was interrupted, `shred` finishes it)")
+            } else {
+                format!("invalid snapshot manifest: {e}")
+            },
+        ))
+    })
+}
+
+/// What an operation saw of a prefix when it began to read it.
+pub(crate) struct Seen<'a> {
+    /// Snapshot txid of the manifest, if there was one.
+    pub manifest: Option<u64>,
+    pub head_txid: u64,
+    /// Keys of the frames after the snapshot that must still be there. Can be left empty: the head
+    /// is always checked.
+    pub frames: &'a [(u64, String)],
+    /// The head is the latest commit, not an older point in time.
+    pub latest: bool,
+}
+
+/// A branch that shares chunks with its parent has at least the parent's commits up to the fork. If
+/// it ends before that, frames are missing, and what the parent did after the snapshot would look
+/// deleted. Releases up to 0.8.0 leave this behind when a `shred` is interrupted.
+pub(crate) fn ensure_reaches_fork(
+    prefix_slash: &str,
+    m: &SnapshotManifest,
+    head_txid: u64,
+) -> Result<(), VfsError> {
+    match m.fork_txid {
+        Some(fork) if head_txid < fork && !m.parent_prefixes.is_empty() => {
+            Err(VfsError::S3(S3Error::Config(format!(
+                "'{}' is incomplete: it was forked at txid {fork} but ends at {head_txid} (was it being deleted?)",
+                prefix_slash.trim_end_matches('/')
+            ))))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Whether a pin's branch is gone without a trace, which an old `shred` can leave behind. A branch
+/// that is being created looks the same until its first object is there, so only an old pin counts.
+pub(crate) fn is_orphan_pin(s3: &dyn BlockingObjectStore, pin: &BranchPinRecord) -> bool {
+    let branch = pin.branch_prefix.trim_matches('/');
+    !branch.is_empty()
+        && pin.created_at_ms < Utc::now().timestamp_millis() - 3_600_000
+        && matches!(s3.list_prefix(&format!("{branch}/")), Ok(objects) if objects.is_empty())
+}
+
+/// Call this after the last read from `prefix_slash` and before using what was read. Fails if
+/// somebody has begun to delete the prefix, because then a listing may have been incomplete.
+///
+/// `shred` swaps the manifest for a [`DeletionMarker`] first. Releases before that delete the frames
+/// first, so the frames are checked as well. A compaction that happened meanwhile is fine.
+pub(crate) fn ensure_not_deleted(
+    s3: &dyn BlockingObjectStore,
+    prefix_slash: &str,
+    seen: &Seen,
+) -> Result<(), VfsError> {
+    let gone = || {
+        VfsError::S3(S3Error::PreconditionFailed(format!(
+            "'{}' was deleted or replaced while it was being read; nothing was changed",
+            prefix_slash.trim_end_matches('/')
+        )))
+    };
+    let snapshot = seen.manifest.unwrap_or(0);
+    // The listing comes first: whatever a compaction had removed by then, the manifest shows.
+    let after = format!("{prefix_slash}ltx/{snapshot:016x}.ltx");
+    let left: HashSet<String> = s3
+        .list_prefix_after(&format!("{prefix_slash}ltx/"), Some(&after))?
+        .into_iter()
+        .map(|o| o.key)
+        .collect();
+    let compacted_to = match s3.get_object(&format!("{prefix_slash}manifest.json")) {
+        Ok(obj) => match parse_manifest(&obj.body, prefix_slash) {
+            Ok(now) if now.snapshot_txid >= snapshot => {
+                if seen.latest {
+                    ensure_reaches_fork(prefix_slash, &now, seen.head_txid)?;
+                }
+                now.snapshot_txid
+            }
+            _ => return Err(gone()),
+        },
+        Err(S3Error::NotFound(_)) if seen.manifest.is_none() => 0,
+        Err(S3Error::NotFound(_)) => return Err(gone()),
+        Err(e) => return Err(VfsError::S3(e)),
+    };
+    let head_there = seen.head_txid <= compacted_to
+        || left.iter().any(|k| parse_txid_from_key(k).is_some_and(|t| t >= seen.head_txid));
+    if !head_there || seen.frames.iter().any(|(t, k)| *t > compacted_to && !left.contains(k)) {
+        return Err(gone());
+    }
+    Ok(())
+}
+
 /// Pin marker stored under `{parent_prefix}/branches/{hash}.json` so parent compaction GC never
 /// deletes immutable snapshot chunks still referenced by a live virtual CoW branch.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1534,6 +1654,8 @@ struct DbInner {
     cold_scatter_warnings: u64,
     range_latency: RangeLatencyStats,
     last_manifest_etag: Option<(String, u64)>,
+    /// Frames were missing between the ones we opened. Pages they changed are stale or absent.
+    opened_with_gap: bool,
     /// `(snapshot_txid, db_checksum)` recorded from the latest loaded `SnapshotManifest` for
     /// end-to-end whole-database verification during `pull` / `verify`.
     last_manifest_db_checksum: Option<(u64, u64)>,
@@ -1893,6 +2015,7 @@ impl DbInner {
         self.last_committed_change_counter = None;
         self.current_txid = 0;
         self.commit_pages = 0;
+        self.opened_with_gap = false;
         if had_prior_state {
             self.pager_reset_gen = self.pager_reset_gen.wrapping_add(1);
         }
@@ -1966,9 +2089,7 @@ impl DbInner {
         let require_encrypted = self.require_encrypted();
         let mut usable_manifest: Option<SnapshotManifest> = match manifest_res {
             Ok(obj) => {
-                let parsed: SnapshotManifest = serde_json::from_slice(&obj.body).map_err(|e| {
-                    VfsError::S3(S3Error::Config(format!("invalid snapshot manifest: {e}")))
-                })?;
+                let parsed = parse_manifest(&obj.body, &prefix_slash)?;
                 validate_snapshot_manifest(&parsed, &prefix_slash, require_encrypted)?;
                 if parsed.expires_at_ms.is_some() {
                     self.manifest_expires_at_ms = parsed.expires_at_ms;
@@ -2229,14 +2350,16 @@ impl DbInner {
                     }
                     continue;
                 }
-                if self.pin_txid.is_some()
-                    && hdr.min_txid > self.current_txid.saturating_add(1)
+                if hdr.min_txid > self.current_txid.saturating_add(1)
                     && !hdr.is_chunk_commit()
                     && !hdr.is_snapshot()
                 {
-                    return Err(VfsError::S3(S3Error::Config(
-                        "gap in pinned LTX history".into(),
-                    )));
+                    if self.pin_txid.is_some() {
+                        return Err(VfsError::S3(S3Error::Config(
+                            "gap in pinned LTX history".into(),
+                        )));
+                    }
+                    self.opened_with_gap = true;
                 }
                 if hdr.is_chunk_commit() {
                     let body = match inline_body {
@@ -3385,6 +3508,9 @@ impl DbInner {
                     Err(e) => return Err(VfsError::S3(e)),
                 },
                 Ok(existing) => {
+                    if is_deletion_marker(&existing.body) {
+                        return Err(VfsError::Fenced);
+                    }
                     if let Ok(mut cur) = serde_json::from_slice::<SnapshotManifest>(&existing.body)
                         && cur.snapshot_txid >= txid
                     {
@@ -4373,7 +4499,7 @@ fn gc_and_rollup_ltx_history_with_config(
                                                 .as_deref()
                                                 .is_some_and(|k| k.starts_with(snapshots_prefix))
                                     });
-                            if retired {
+                            if retired || is_orphan_pin(s3.as_ref(), &rec) {
                                 let _ = s3.delete_object(&pin_obj.key);
                                 continue;
                             }
@@ -6492,6 +6618,9 @@ fn compact_and_gc_detached(
                 Err(e) => return Err(VfsError::S3(e)),
             },
             Ok(existing) => {
+                if is_deletion_marker(&existing.body) {
+                    return Err(VfsError::Fenced);
+                }
                 if let Ok(cur) = serde_json::from_slice::<SnapshotManifest>(&existing.body)
                     && cur.snapshot_txid >= txid {
                         applied_manifest = cur;
@@ -7475,6 +7604,11 @@ pub fn pull_sqlite_file_with_store_opts(
         }
     }
     let mut tmp_guard = UnlinkOnDrop(tmp_path.clone(), true);
+    if db.opened_with_gap() {
+        return Err(VfsError::S3(S3Error::Config(format!(
+            "the history of '{prefix}' has a gap: it is being deleted or was just compacted, try again"
+        ))));
+    }
 
     // Snapshot page locations & metadata under the lock, then drop the lock completely so
     // parallel S3 chunk downloads, AES-GCM decryption, and positional disk writes run lock-free.
@@ -7488,6 +7622,8 @@ pub fn pull_sqlite_file_with_store_opts(
         allow_plaintext_read,
         spans,
         missing_pages,
+        source_ps,
+        source_manifest,
     ) = {
         let g = db.state.inner.lock();
         let cp = g.commit_pages;
@@ -7508,6 +7644,8 @@ pub fn pull_sqlite_file_with_store_opts(
             allow_plaintext_read,
             spans,
             missing_pages,
+            g.prefix_slash(),
+            g.last_manifest_etag.clone(),
         )
     };
 
@@ -7670,6 +7808,16 @@ pub fn pull_sqlite_file_with_store_opts(
     }
     let pulled_checksum = acc_checksum;
 
+    ensure_not_deleted(
+        s3.as_ref(),
+        &source_ps,
+        &Seen {
+            manifest: source_manifest.map(|(_, txid)| txid),
+            head_txid: txid,
+            frames: &[],
+            latest: pin_txid.is_none(),
+        },
+    )?;
     std::fs::rename(&tmp_path, out_path)
         .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
     tmp_guard.1 = false;
@@ -8215,6 +8363,9 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                         }
                     }
                     Ok(existing) => {
+                        if is_deletion_marker(&existing.body) {
+                            break;
+                        }
                         if let Ok(cur) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
                             if cur.snapshot_txid >= next_txid {
                                 // Handles ambiguous 503 where our prior `put_if_match` landed in S3!
@@ -11613,6 +11764,7 @@ impl DbInner {
             cold_scatter_warnings: 0,
             range_latency: RangeLatencyStats::default(),
             last_manifest_etag: None,
+            opened_with_gap: false,
             last_manifest_db_checksum: None,
             dirty_pages: {
                 let mut dbuf = DirtyPageBuffer::new_with_key(
@@ -11887,6 +12039,10 @@ impl S3SqliteDb {
             conn.execute_batch("PRAGMA busy_timeout = 15000;")?;
         }
         Ok(conn)
+    }
+
+    pub(crate) fn opened_with_gap(&self) -> bool {
+        self.state.inner.lock().opened_with_gap
     }
 
     pub fn current_txid(&self) -> u64 {
@@ -14482,6 +14638,7 @@ fn open_dynamic_uri_state(
         cold_scatter_warnings: 0,
         range_latency: RangeLatencyStats::default(),
         last_manifest_etag: None,
+        opened_with_gap: false,
         last_manifest_db_checksum: None,
         dirty_pages: DirtyPageBuffer::new_with_key(
             DEFAULT_PAGE_SIZE,

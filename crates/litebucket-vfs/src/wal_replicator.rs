@@ -2534,7 +2534,7 @@ impl WalReplicator {
                     let cur_txid = serde_json::from_slice::<SnapshotManifest>(&existing.body)
                         .map(|m| m.snapshot_txid)
                         .unwrap_or(0);
-                    if target_txid > cur_txid {
+                    if target_txid > cur_txid && !crate::vfs::is_deletion_marker(&existing.body) {
                         let _ = self.store.put_if_match(&mkey, manifest_json, &existing.etag);
                     }
                 }

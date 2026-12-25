@@ -51,6 +51,22 @@ fn open_db(
     S3SqliteDb::open_with_store(store, opts)
 }
 
+/// Let two hours pass for every pin. A pin whose branch is gone only counts as an orphan once it is
+/// an hour old, because a branch that is being created looks the same.
+fn age_pins(s3: &std::sync::Arc<SimulatedS3>) {
+    let store = s3.oracle_view();
+    for o in store.list_prefix("").unwrap_or_default() {
+        if o.key.contains("/branches/")
+            && let Ok(obj) = store.get_object(&o.key)
+            && let Ok(mut pin) = serde_json::from_slice::<serde_json::Value>(&obj.body)
+            && let Some(created) = pin.get("created_at_ms").and_then(|v| v.as_i64())
+        {
+            pin["created_at_ms"] = (created - 7_200_000).into();
+            let _ = store.put_object(&o.key, serde_json::to_vec(&pin).unwrap());
+        }
+    }
+}
+
 /// World 8: Deterministic Simulation of 1-PUT Virtual CoW Branching & Fail-Closed Parent GC Pins.
 /// Exercises:
 /// - Multi-chunk parent DB (`snapshot_chunk_pages = 4`, `retain_txids = 1`) with large payload rows
@@ -329,6 +345,7 @@ pub fn run_virtual_branch_world(
                 ambiguous_put_per_mille: 0,
                 ..faults
             });
+            age_pins(&s3);
             let pin_objs = s3
                 .node_view("shred-chk", false)
                 .list_prefix(&format!("{candidate_prefix}/branches/"))
@@ -555,6 +572,7 @@ pub fn run_virtual_branch_world(
         }
     }
 
+    age_pins(&s3);
     // Shred branches newest-first so child branches release pins on parent branches before parents shred.
     for br in branches.into_iter().rev() {
         if let Err(e) = shred_prefix_with_store(s3.node_view("final-shred", true), &br.prefix) {
