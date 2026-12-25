@@ -851,7 +851,7 @@ fn v074_fast_reconcile_lock_hold_under_concurrent_writers_and_scoped_fk() {
     }
 
     // 2. Non-rowid TEXT PRIMARY KEY soundness: concurrent insert of the SAME TEXT PK on target
-    //    at a different `_rowid_` MUST still be detected as a conflict (widen_non_rowid_pk_scopes)!
+    //    at a different `_rowid_` MUST still be detected as a conflict (the merge looks up the branch's keys in target)!
     repo.branch("main", "text-pk-branch", None, None, false)
         .unwrap();
     {
