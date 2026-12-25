@@ -30,6 +30,7 @@ jobs:
         # One test per line, sorted: two pull requests that each add a test then rarely conflict.
         run: >-
           cargo test -p litebucket-vfs
+          --test big_rollback
           --test branch_during_compaction
           --test branch_markers
           --test catch_up_unflushed
