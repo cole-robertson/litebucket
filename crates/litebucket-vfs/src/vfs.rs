@@ -2592,6 +2592,12 @@ impl DbInner {
         Ok(())
     }
 
+    /// The database is new, and its envelope key is only in this process. If the bucket has the database
+    /// after all, somebody else has created it, with another key.
+    fn has_unsaved_key(&self) -> bool {
+        self.current_txid == 0 && self.manifest_wrapped_dek.is_some() && !self.manifest_dek_persisted
+    }
+
     /// Incrementally discover and index all LTX files with `txid > current_txid` (up to `pin_txid`).
     /// Uses server-side `start-after` on S3/R2 so retained PITR history is never re-listed.
     /// If another container compacted & GC'd intermediate LTX files since our last sync (creating a
@@ -2629,7 +2635,8 @@ impl DbInner {
 
         let mut items: Vec<(String, Option<u64>)> = Vec::new();
         let newer = frames_after(objects, self.current_txid, self.pin_txid);
-        let mut has_gap = newer.is_none();
+        // Frames under another key don't fit onto ours either: a reload loads both.
+        let mut has_gap = newer.as_ref().is_none_or(|n| !n.is_empty() && self.has_unsaved_key());
         let mut inline_budget_used: u64 = 0;
         for obj in newer.unwrap_or_default() {
             let inline_sz = if obj.size > 0
@@ -2670,7 +2677,7 @@ impl DbInner {
                 if !obj.etag.is_empty() {
                     self.last_manifest_etag = Some((obj.etag.clone(), m.snapshot_txid));
                 }
-                if m.snapshot_txid > self.current_txid {
+                if m.snapshot_txid > self.current_txid || self.has_unsaved_key() {
                     has_gap = true;
                 }
             }
@@ -8987,22 +8994,19 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         }
 
         let tag = LtxHeader::decode(&ltx_bytes)?.tag();
-        let verified_res: Result<(), VfsError> = match put_commit_ltx_resolving_ambiguity(
-            s3.as_ref(),
-            &prefix,
-            &ltx_key,
-            ltx_bytes,
-        ) {
-            Ok(_) => DbInner::check_not_behind_compacted_snapshot(
-                s3.as_ref(),
-                &mkey,
-                &ltx_key,
-                next_txid,
-                tag,
-            ),
-            Err(S3Error::PreconditionFailed(_)) => Err(VfsError::Fenced),
-            Err(e) => Err(VfsError::S3(e)),
-        };
+        let verified_res: Result<(), VfsError> = save_envelope_key(inner).and_then(|()| {
+            match put_commit_ltx_resolving_ambiguity(s3.as_ref(), &prefix, &ltx_key, ltx_bytes) {
+                Ok(_) => DbInner::check_not_behind_compacted_snapshot(
+                    s3.as_ref(),
+                    &mkey,
+                    &ltx_key,
+                    next_txid,
+                    tag,
+                ),
+                Err(S3Error::PreconditionFailed(_)) => Err(VfsError::Fenced),
+                Err(e) => Err(VfsError::S3(e)),
+            }
+        });
 
         // Best-effort monotonic CAS on `manifest.json` so future cold boots see the new chunks in Wave 1!
         if verified_res.is_ok() {
@@ -9383,50 +9387,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
             None
         };
         let lease_margin = Duration::from_millis(((g.write_lease_ttl_ms as u64) / 2).max(1_500));
-        let seed_envelope_manifest_bytes = if next_txid == 1
-            && !g.manifest_dek_persisted
-            && let Some(ref wd) = g.manifest_wrapped_dek
-        {
-            let seed = SnapshotManifest {
-                snapshot_txid: 0,
-                snapshot_key: String::new(),
-                page_size: g.page_size as u32,
-                commit_pages: 0,
-                updated_at_ms: now_ms,
-                chunk_pages: g.snapshot_chunk_pages.max(1),
-                chunks: Vec::new(),
-                inline_chunk_b64: None,
-                hot_page_ranges: Vec::new(),
-                db_checksum: None,
-                boot_pack_key: None,
-                parent_prefixes: Vec::new(),
-                expires_at_ms: g.manifest_expires_at_ms,
-                wrapped_dek: Some(wd.clone()),
-                fork_parent_prefix: g.manifest_fork_parent_prefix.clone(),
-                fork_txid: g.manifest_fork_txid,
-                last_ltx: None,
-            };
-            Some(serde_json::to_vec(&seed).unwrap())
-        } else {
-            None
-        };
         drop(g);
-
-        // Fail-closed ordering for brand-new envelope-encrypted DBs: atomically fence and persist
-        // `wrapped_dek` in `manifest.json` (`If-None-Match: *`) BEFORE uploading txid=1!
-        let mut envelope_seeded = false;
-        let seed_res: Result<(), VfsError> = if let Some(seed_bytes) = seed_envelope_manifest_bytes {
-            match s3.put_if_none_match(&mkey, seed_bytes) {
-                Ok(_) => {
-                    envelope_seeded = true;
-                    Ok(())
-                }
-                Err(S3Error::PreconditionFailed(_)) => Err(VfsError::Fenced),
-                Err(e) => Err(VfsError::S3(e)),
-            }
-        } else {
-            Ok(())
-        };
 
         // Blocking network PUT runs WITHOUT holding DbInner's Mutex!
         // When we hold a fresh distributed write lease (well within safety margin), no peer can
@@ -9434,7 +9395,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         // `manifest.snapshot_txid < next_txid` via conditional `304 Not Modified` GET so a paused
         // zombie can never hide a ghost LTX behind a compacted snapshot. A handle that couldn't
         // catch up verifies too: a peer may have moved on without the lease.
-        let verified_res: Result<(), VfsError> = match seed_res {
+        let verified_res: Result<(), VfsError> = match save_envelope_key(inner) {
             Err(e) => Err(e),
             Ok(()) => match put_commit_ltx_resolving_ambiguity(
                 s3.as_ref(),
@@ -9465,9 +9426,6 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         };
 
         let mut g = wait_for_commit_publish_slot(inner);
-        if envelope_seeded {
-            g.manifest_dek_persisted = true;
-        }
         let res = match verified_res {
             Ok(()) => {
                 let tag = hdr.payload_crc64 ^ (hdr.timestamp_ms as u64);
@@ -9577,6 +9535,56 @@ fn commit_put_timeout(ltx_len: usize) -> Duration {
     });
     let per_mib_ms = (ltx_len as u64 / (1024 * 1024)).saturating_mul(1_000);
     Duration::from_millis(base_ms.saturating_add(per_mib_ms))
+}
+
+/// Save the key of a new envelope-encrypted database in `manifest.json`. Every upload path calls this
+/// before the first upload: if the process ended in between, nobody could ever read the database.
+///
+/// `Fenced` if somebody else has created the database meanwhile. Their key counts, and the next query
+/// loads it.
+fn save_envelope_key(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
+    let (s3, mkey, seed) = {
+        let g = inner.lock();
+        if !g.has_unsaved_key() {
+            return Ok(());
+        }
+        let seed = SnapshotManifest {
+            snapshot_txid: 0,
+            snapshot_key: String::new(),
+            page_size: g.page_size as u32,
+            commit_pages: 0,
+            updated_at_ms: Utc::now().timestamp_millis(),
+            chunk_pages: g.snapshot_chunk_pages.max(1),
+            chunks: Vec::new(),
+            inline_chunk_b64: None,
+            hot_page_ranges: Vec::new(),
+            db_checksum: None,
+            boot_pack_key: None,
+            parent_prefixes: Vec::new(),
+            expires_at_ms: g.manifest_expires_at_ms,
+            wrapped_dek: g.manifest_wrapped_dek.clone(),
+            fork_parent_prefix: g.manifest_fork_parent_prefix.clone(),
+            fork_txid: g.manifest_fork_txid,
+            last_ltx: None,
+        };
+        (Arc::clone(&g.s3), g.manifest_key(), seed)
+    };
+    match s3.put_if_none_match(&mkey, serde_json::to_vec(&seed).unwrap()) {
+        Ok(_) => {}
+        Err(S3Error::PreconditionFailed(_)) => {
+            // It is our own if the answer to an earlier try got lost.
+            let there = s3.get_object(&mkey).map_err(VfsError::S3)?;
+            let ours = serde_json::from_slice::<SnapshotManifest>(&there.body)
+                .is_ok_and(|m| m.wrapped_dek == seed.wrapped_dek);
+            if !ours {
+                inner.lock().stash_pending_refresh(PendingRemoteRefresh::NeedsReload);
+                return Err(VfsError::Fenced);
+            }
+        }
+        Err(e) => return Err(VfsError::S3(e)),
+    }
+    inner.lock().manifest_dek_persisted = true;
+    Ok(())
 }
 
 /// Publish a synchronous commit LTX with `PUT If-None-Match: *`, resolving transient S3 errors
@@ -9743,6 +9751,12 @@ fn flush_staged_unlocked_impl(
             Err(e) => return Err(VfsError::S3(e)),
         }
     }
+
+    // If this fails, the commits wait. If somebody else has created the database, they are lost (below).
+    let key_saved = match save_envelope_key(inner) {
+        Err(e) if !matches!(e, VfsError::Fenced) => return Err(e),
+        saved => saved,
+    };
 
     // Phase 0: If the previous Batched flush ended in an ambiguous 503/network error, probe
     // `ltx/{attempted_txid}` first so we distinguish OUR OWN committed PUT (same CRC64!)
@@ -9940,7 +9954,7 @@ fn flush_staged_unlocked_impl(
     };
 
     let ltx = Arc::new(ltx_bytes);
-    let verified_res: Result<(), VfsError> = match s3.put_if_none_match(&key, ltx.to_vec()) {
+    let verified_res: Result<(), VfsError> = key_saved.and_then(|()| match s3.put_if_none_match(&key, ltx.to_vec()) {
         Ok(_) => {
             let lease_still_fresh = lease_deadline
                 .map(|deadline| Instant::now() + lease_margin < deadline)
@@ -9953,7 +9967,7 @@ fn flush_staged_unlocked_impl(
         }
         Err(S3Error::PreconditionFailed(_)) => Err(VfsError::Fenced),
         Err(e) => Err(VfsError::S3(e)),
-    };
+    });
 
     match verified_res {
         Ok(()) => {
@@ -10445,6 +10459,14 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                 match frames_after(objects, base_txid, pin_txid) {
                     Some(newer) => keys.extend(newer.into_iter().map(|obj| obj.key)),
                     None => has_gap = true,
+                }
+            }
+            if has_gap || !keys.is_empty() {
+                let mut g = inner.lock();
+                if g.has_unsaved_key() {
+                    // Only a reload under the lock brings the key too.
+                    g.stash_pending_refresh(PendingRemoteRefresh::NeedsReload);
+                    return;
                 }
             }
             if has_gap {
