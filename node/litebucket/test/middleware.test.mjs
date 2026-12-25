@@ -43,22 +43,29 @@ function startReplicaProcess(envOverrides) {
     import { createWriteForwardingMiddleware } from ${JSON.stringify(mwUrl)};
 
     const prefix = process.env.TEST_PREFIX;
-    const db = openDatabase(prefix, { sync: 'strict', diskCacheMb: 0, writeLease: true });
-    db.exec('PRAGMA busy_timeout = 10000');
-    if (process.env.TEST_INIT_SCHEMA === '1') {
-      db.exec('CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL)');
-    }
+    // TEST_ADVERTISE=1: advertise our own address and resolve owners from the write lease, like an app.
+    const advertise = process.env.TEST_ADVERTISE === '1';
+    let db;
+    const openDb = () => {
+      db = openDatabase(prefix, { sync: 'strict', diskCacheMb: 0, writeLease: true });
+      db.exec('PRAGMA busy_timeout = 10000');
+      if (process.env.TEST_INIT_SCHEMA === '1') {
+        db.exec('CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL)');
+      }
+    };
+    if (!advertise) openDb();
 
     const server = http.createServer();
     server.listen(0, '127.0.0.1', () => {
       const { port } = server.address();
       const selfUrl = 'http://127.0.0.1:' + port;
       process.env.LITEBUCKET_ADVERTISE_ADDR = selfUrl;
+      if (advertise) openDb();
 
       const mw = createWriteForwardingMiddleware({
         prefix,
         forwardSecret: 'test-cluster-secret',
-        ownerResolver: () => process.env.TEST_PEER_OWNER || null,
+        ownerResolver: advertise ? undefined : () => process.env.TEST_PEER_OWNER || null,
       });
 
       server.on('request', async (req, res) => {
@@ -225,6 +232,91 @@ test('Live 2-process Node Primary + Standby cluster: write forwarding, _lb_txid 
   } finally {
     if (standby) await standby.kill();
     if (primary) await primary.kill();
+    await mockS3.close();
+  }
+});
+
+test('writes on either replica keep working after the idle leader gave its write lease back', async () => {
+  const mockS3 = await startMockS3();
+  const prefix = `node-idle/${crypto.randomUUID()}`;
+  const env = {
+    LITEBUCKET_BUCKET: 'node-idle-bucket',
+    AWS_ACCESS_KEY_ID: 'testkey',
+    AWS_SECRET_ACCESS_KEY: 'testsecret',
+    AWS_REGION: 'us-east-1',
+    AWS_ENDPOINT_URL: mockS3.endpoint,
+    AWS_USE_PATH_STYLE_ENDPOINT: 'true',
+    LITEBUCKET_DEV_DEFAULTS: '1', // loopback peers
+    LITEBUCKET_LEASE_IDLE_SECS: '1', // off by default
+    TEST_PREFIX: prefix,
+    TEST_ADVERTISE: '1',
+  };
+  const replicas = [];
+  const sent = [];
+  const post = async (replica) => {
+    const body = `row-${sent.length}`;
+    sent.push(body);
+    const res = await fetch(`${replica.url}/items`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ body }),
+      signal: AbortSignal.timeout(15000),
+    });
+    assert.equal(res.status, 201, `${body} failed: ${await res.clone().text()}`);
+    return { writtenBy: (await res.json()).writtenBy, cookie: res.headers.get('set-cookie')?.split(';')[0] };
+  };
+  const until = async (what, check) => {
+    const deadline = Date.now() + 15000;
+    while (!(await check())) {
+      assert.ok(Date.now() < deadline, `timed out waiting until ${what}`);
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  };
+  const leaseOwner = async () => {
+    const res = await fetch(`${mockS3.endpoint}/node-idle-bucket/${prefix}/write_lock.json`);
+    return (await res.json()).owner;
+  };
+  try {
+    const a = await startReplicaProcess({ ...env, TEST_NODE_NAME: 'a', TEST_INIT_SCHEMA: '1' });
+    replicas.push(a);
+    const b = await startReplicaProcess({ ...env, TEST_NODE_NAME: 'b' });
+    replicas.push(b);
+
+    // While A leads, B forwards to it.
+    await until('B forwards to A', async () => {
+      await post(a);
+      return (await post(b)).writtenBy === 'a';
+    });
+
+    // Nobody holds the lease: a write works on the replica that still remembers A as the owner, and
+    // on both at once.
+    await until('the idle lease is given back', async () => (await leaseOwner()) === '');
+    const first = await post(b);
+    await until('the idle lease is given back again', async () => (await leaseOwner()) === '');
+    await Promise.all([post(a), post(b)]);
+
+    // Once writes flow again, both replicas settle on one writer.
+    let last;
+    await until('both replicas agree on one writer', async () => {
+      const writers = new Set();
+      for (const replica of [a, b, a, b]) {
+        last = await post(replica);
+        writers.add(last.writtenBy);
+      }
+      return writers.size === 1;
+    });
+
+    // Every acknowledged write is there exactly once, on both replicas.
+    for (const replica of replicas) {
+      const res = await fetch(`${replica.url}/items`, {
+        headers: { cookie: last.cookie },
+        signal: AbortSignal.timeout(15000),
+      });
+      const bodies = (await res.json()).rows.map((r) => r.body);
+      assert.deepEqual(bodies.toSorted(), sent.toSorted(), `replica rows (first writer ${first.writtenBy})`);
+    }
+  } finally {
+    for (const replica of replicas) await replica.kill();
     await mockS3.close();
   }
 });
