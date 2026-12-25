@@ -1530,6 +1530,14 @@ struct FastReadState {
 /// 1637 to where they started.
 const SCHEMA_SHIFT: u32 = 0x9E37_79B1;
 
+/// More changes to the tables than a connection makes before it reads page 1 again.
+const SCHEMA_CHANGES: u32 = 1 << 20;
+
+/// Whether SQLite can have that version if it was given this one: it counts on with each change to the tables.
+fn counted_on(given: u32, version: u32) -> bool {
+    version.wrapping_sub(given) < SCHEMA_CHANGES
+}
+
 /// `start` is what SQLite reads or writes at the start of the file.
 fn schema_version_of(start: &[u8]) -> Option<u32> {
     start.get(40..)?.first_chunk().map(|version| u32::from_be_bytes(*version))
@@ -13813,8 +13821,9 @@ struct S3MainFile {
     shared_reset_gen: u64,
     last_seen_reset_gen: u64,
     recorded_data_read: bool,
-    /// By how much the schema version is shifted in the page 1 that SQLite has.
+    /// By how much the schema version is shifted in the page 1 that SQLite has, and what it is with that.
     schema_shift: u32,
+    schema_given: u32,
     sqlite_text: SqliteText,
     /// SQLite synced again after a failed commit: to roll back, or because COMMIT was run again.
     /// Only a commit goes on to `SQLITE_FCNTL_COMMIT_PHASETWO`, which refuses it.
@@ -14209,6 +14218,7 @@ unsafe extern "C" fn main_read(
         if i_ofst == 0 {
             f.schema_shift = g.schema_shift;
             shift_schema_version(&mut out[..avail], f.schema_shift);
+            f.schema_given = schema_version_of(&out[..avail]).unwrap_or(0);
         }
 
         if avail < req_len {
@@ -14243,7 +14253,9 @@ unsafe extern "C" fn main_write(
             return ffi::SQLITE_IOERR_WRITE;
         }
         let mut src = Cow::Borrowed(unsafe { std::slice::from_raw_parts(buf as *const u8, i_amt as usize) });
-        if i_ofst == 0 && f.schema_shift != 0 {
+        // Any other version is a real one: the app has set it, or SQLite has made a new page 1.
+        let shifted = |version| f.schema_shift != 0 && counted_on(f.schema_given, version);
+        if i_ofst == 0 && schema_version_of(&src).is_some_and(shifted) {
             shift_schema_version(src.to_mut(), f.schema_shift.wrapping_neg());
         }
         let mut g = state.inner.lock();
@@ -16091,6 +16103,7 @@ unsafe extern "C" fn vfs_open(
                 f.last_seen_reset_gen = init_gen;
                 f.recorded_data_read = false;
                 f.schema_shift = 0;
+                f.schema_given = 0;
                 f.sqlite_text = sqlite_text_for(vfs);
                 f.synced_after_failure = false;
                 return ffi::SQLITE_OK;
@@ -16131,6 +16144,7 @@ unsafe extern "C" fn vfs_open(
                     f.last_seen_reset_gen = init_gen;
                     f.recorded_data_read = false;
                     f.schema_shift = 0;
+                    f.schema_given = 0;
                     f.sqlite_text = sqlite_text_for(vfs);
                     f.synced_after_failure = false;
                     return ffi::SQLITE_OK;
