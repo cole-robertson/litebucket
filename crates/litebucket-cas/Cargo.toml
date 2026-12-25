@@ -26,3 +26,8 @@ thiserror.workspace = true
 tokio = { version = "1", features = ["time"] }
 tracing.workspace = true
 uuid.workspace = true
+
+# sha2 0.10 uses ARM's SHA-256 instructions only with this feature. Cargo turns it on for every crate
+# in the build. x86 needs nothing: it always picks its own at run time. sha2-asm has no MSVC build.
+[target.'cfg(all(target_arch = "aarch64", not(target_env = "msvc")))'.dependencies]
+sha2 = { workspace = true, features = ["asm"] }

@@ -31,6 +31,20 @@ jobs:
       - name: Rustdoc (-D warnings)
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
+  # sha2 has its own code for ARM, which no other job runs.
+  test-arm-hashes:
+    name: SHA-256 on ARM (${{ matrix.os }})
+    strategy:
+      matrix:
+        os: [ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p litebucket-cas --lib sigv4
+      - run: cargo test -p litebucket-vfs --test stored_digests
+
   test-dst-mutants:
     name: 9-World DST (450 seeds) & 19 Mutants
     runs-on: ubuntu-latest
