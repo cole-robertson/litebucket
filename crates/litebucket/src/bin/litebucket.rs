@@ -28,7 +28,7 @@ use litebucket_cas::{BlockingS3Client, FencedLease, LeaseSnapshot, LeaseState, S
 use litebucket_vfs::{
     EncryptionKey, LocalBranchRepo, LogicalMergeOptions, MergeConflictPolicy, MergeGranularity,
     PushIntegrityCheck, PushOptions, ReplicateDbTarget, ReplicatePoolConfig, S3SqliteDb,
-    S3VfsOptions, SyncMode, VfsError, VolumeLock, WalReplicatorConfig, WalReplicatorPool,
+    S3VfsOptions, SyncMode, TenantRestore, VfsError, VolumeLock, WalReplicatorConfig, WalReplicatorPool,
     clone_sqlite_prefix_with_store_keys, import_litestream_dir_with_store,
     import_litestream_s3_with_store, inspect_prefix_with_store, list_ltx_history,
     parse_litebucket_url, parse_pitr_timestamp, poll_cdc_events_with_store,
@@ -3247,6 +3247,13 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
              \x20 --prefix <prefix>           Default S3/R2 prefix for a single --db (default: S3_PREFIX or \"app/db\")\n\
              \x20 --tenants-dir <dir>         Watch & replicate all tenant SQLite files in parallel (can combine with --db!)\n\
              \x20 --prefix-root <prefix>      Prefix root for --tenants-dir mode (default: \"tenants\")\n\
+             \x20 --restore-tenants <mode>    Tenants in S3 that are missing on this disk (LITEBUCKET_RESTORE_TENANTS):\n\
+             \x20                               auto    restore all on a new disk, only name them on one that has tenants (default)\n\
+             \x20                               always  restore all that are missing, also ones whose file was deleted on purpose\n\
+             \x20                               never   restore none, and give up on any that could not be restored before\n\
+             \x20 --tenant-layout <pattern>   File name of a restored tenant, such as {{id}}.sqlite3 or {{id}}/main.sqlite3, for tenants\n\
+             \x20                               uploaded by 0.8.0 or older, which did not record it, or \"skip\" to leave them out\n\
+             \x20                               (LITEBUCKET_TENANT_LAYOUT)\n\
              \x20 --per-tenant-key            Derive HKDF per-tenant AES-256-GCM keys from LITEBUCKET_ENCRYPTION_KEY\n\
              \x20 --tenant-key-id <id>        Derive HKDF key for explicit --db target(s)\n\
              \x20 --lock-file <path>          Exclusive flock path on shared volume for Kamal zero-downtime deploy handoff\n\
@@ -3280,6 +3287,12 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
     let max_lag_secs: u64 = flag_val(flag_args, "--max-lag-secs")
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(60);
+    let restore_tenants: TenantRestore = flag_val(flag_args, "--restore-tenants")
+        .or_else(|| env_non_empty("LITEBUCKET_RESTORE_TENANTS"))
+        .map_or(Ok(TenantRestore::default()), |s| s.parse())
+        .map_err(|e: String| format!("--restore-tenants: {e}"))?;
+    let tenant_layout = flag_val(flag_args, "--tenant-layout")
+        .or_else(|| env_non_empty("LITEBUCKET_TENANT_LAYOUT"));
     let mut lock_file = flag_val(flag_args, "--lock-file").map(PathBuf::from);
     let mut tenants_dir = flag_val(flag_args, "--tenants-dir").map(PathBuf::from);
     let mut prefix_root = flag_val(flag_args, "--prefix-root")
@@ -3438,12 +3451,24 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
         prefix_root,
         per_tenant_key,
         auto_restore: !passive_shadow,
+        restore_tenants,
+        tenant_layout,
         max_workers: 8,
         replicator: rep_cfg,
     };
     let pool = Arc::new(std::sync::Mutex::new(WalReplicatorPool::try_new(
         store, base_key, pool_cfg,
     )?));
+
+    // Hold the file names of tenants that S3 has and this disk does not. We have the volume lock, if one
+    // is configured, so no other container is still using this disk.
+    let tenant_plan = {
+        let p = Arc::clone(&pool);
+        tokio::task::spawn_blocking(move || {
+            p.lock().unwrap_or_else(|e| e.into_inner()).plan_tenant_restore()
+        })
+        .await??
+    };
 
     // Auto-restore missing explicit DBs from S3/R2 on boot (Litestream parity!)
     // Propagate real S3/auth/decryption errors instead of silently swallowing them.
@@ -3459,6 +3484,26 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
             info!(prefix = %pfx, txid, bytes, "restored local SQLite database from S3/R2 on boot");
         }
     }
+
+    // The app starts only when every missing tenant is back or has failed. A failed one has an empty
+    // directory in its place, so the app gets an error for that tenant, not an empty database. Where
+    // that is not possible, the app must not start.
+    let not_restored = {
+        let p = Arc::clone(&pool);
+        let report = tokio::task::spawn_blocking(move || {
+            p.lock().unwrap_or_else(|e| e.into_inner()).restore_tenants(tenant_plan)
+        })
+        .await?;
+        if !report.not_held.is_empty() {
+            return Err(format!(
+                "not starting: {} tenant(s) are in S3 but could not be restored, and the app would create empty databases in their place: {}. See the errors above. To start without any missing tenant, pass --restore-tenants never",
+                report.not_held.len(),
+                report.not_held.iter().take(20).cloned().collect::<Vec<_>>().join(", ")
+            )
+            .into());
+        }
+        report.failed.len()
+    };
 
     let run_pool_pass = {
         let pool = Arc::clone(&pool);
@@ -3507,7 +3552,7 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
     if once {
         let pass = run_pool_pass.clone();
         let all_ok = tokio::task::spawn_blocking(move || pass(single_explicit_mode)).await??;
-        return Ok(if all_ok { 0 } else { 1 });
+        return Ok(if all_ok && not_restored == 0 { 0 } else { 1 });
     }
     {
         let pass = run_pool_pass.clone();
@@ -3549,13 +3594,14 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
                 axum::routing::get({
                     let pool_m = Arc::clone(&pool_m);
                     move || async move {
-                        let fenced = !pool_m
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .fenced_prefixes()
-                            .is_empty();
-                        if fenced {
+                        let pool = pool_m.lock().unwrap_or_else(|e| e.into_inner());
+                        if !pool.fenced_prefixes().is_empty() {
                             (axum::http::StatusCode::SERVICE_UNAVAILABLE, "fenced\n")
+                        } else if !pool.not_restored().is_empty() {
+                            (
+                                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                "tenants not restored\n",
+                            )
                         } else {
                             (axum::http::StatusCode::OK, "ok\n")
                         }
@@ -3678,7 +3724,8 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
         task.abort();
     }
     drop(_volume_lock);
-    Ok(exit_code)
+    // The app may have ended well, but some tenants were never there for it.
+    Ok(if exit_code == 0 && not_restored > 0 { 1 } else { exit_code })
 }
 
 async fn cmd_import_litestream(

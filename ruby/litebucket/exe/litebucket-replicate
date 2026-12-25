@@ -46,6 +46,12 @@ parser = OptionParser.new do |o|
       LITEBUCKET_PREFIX_ROOT     S3 prefix namespace (default: litebucket)
       LITEBUCKET_REPLICATE_DBS   Comma-separated `path=prefix` overrides (overrides auto-discovery)
       LITEBUCKET_DB              Explicit single SQLite DB path override
+      LITEBUCKET_RESTORE_TENANTS Tenants in S3 that are missing on this disk: auto (default) restores
+                                 all on a new disk and only names them on one that has tenants;
+                                 always restores all; never restores none
+      LITEBUCKET_TENANT_LAYOUT   File name of a restored tenant, such as {id}.sqlite3 or
+                                 {id}/main.sqlite3, if S3 does not have it (uploaded by 0.8.0 or older);
+                                 skip leaves those tenants out
       STORAGE_ROOT               Local SQLite storage directory (default: /rails/storage or ./storage)
 
     OPTIONS:
@@ -189,6 +195,8 @@ opts = {
   retain_txids: parse_env_int("LITEBUCKET_RETAIN_TXIDS", 32),
   retain_hours: cli[:retain_hours] || parse_env_int("LITEBUCKET_RETAIN_HOURS", 168),
   auto_restore: !%w[0 false no].include?(auto_restore_raw&.downcase),
+  restore_tenants: LiteBucket.env_present("LITEBUCKET_RESTORE_TENANTS") || "auto",
+  tenant_layout: LiteBucket.env_present("LITEBUCKET_TENANT_LAYOUT"),
   once: cli[:once] || LiteBucket.truthy_env?("LITEBUCKET_REPLICATE_ONCE")
 }
 

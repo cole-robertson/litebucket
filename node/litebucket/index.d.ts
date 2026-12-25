@@ -69,6 +69,10 @@ export interface ReplicateConfig {
   prefix_root?: string;
   per_tenant_key?: boolean;
   auto_restore?: boolean;
+  /** Tenants in S3 that are missing in `tenants_dir`: restore all on a new disk (`auto`), all, or none. */
+  restore_tenants?: 'auto' | 'always' | 'never';
+  /** File name of a restored tenant, such as `{id}.sqlite3`, if S3 does not have it. */
+  tenant_layout?: string | null;
   interval_ms?: number;
   max_workers?: number;
   lock_file?: string | null;

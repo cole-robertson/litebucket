@@ -452,6 +452,10 @@ struct ReplicateFfiConfig {
     interval_ms: u64,
     #[serde(default = "default_ffi_auto_restore")]
     auto_restore: bool,
+    #[serde(default)]
+    restore_tenants: litebucket_vfs::TenantRestore,
+    #[serde(default)]
+    tenant_layout: Option<String>,
     #[serde(default = "default_ffi_max_workers")]
     max_workers: usize,
     #[serde(default)]
@@ -493,6 +497,8 @@ struct ReplicateFfiStatus {
     total_checkpoints: u64,
     total_compactions: u64,
     total_errors: u64,
+    /// Tenants that could not be restored at start. They are not replicated.
+    not_restored: Vec<String>,
     last_error: Option<String>,
 }
 
@@ -642,6 +648,8 @@ unsafe fn replicate_start_here(
         prefix_root: cfg.prefix_root,
         per_tenant_key: cfg.per_tenant_key,
         auto_restore: cfg.auto_restore,
+        restore_tenants: cfg.restore_tenants,
+        tenant_layout: cfg.tenant_layout,
         max_workers: cfg.max_workers,
         replicator: rep_cfg,
     };
@@ -686,6 +694,7 @@ unsafe fn replicate_start_here(
         total_checkpoints: 0,
         total_compactions: 0,
         total_errors: 0,
+        not_restored: Vec::new(),
         last_error: None,
     }));
 
@@ -752,6 +761,21 @@ unsafe fn replicate_start_here(
             }
 
             status_bg.lock().unwrap_or_else(|e| e.into_inner()).waiting_for_lock = false;
+
+            // Hold the file names of missing tenants first. The app is another process here, and must
+            // not create empty databases for them while we restore.
+            let tenant_plan = match pool.plan_tenant_restore() {
+                Ok(p) => p,
+                Err(e) => {
+                    let msg = format!("could not find out which tenants to restore: {e}");
+                    let _ = writeln!(std::io::stderr(), "[litebucket-replicate] {msg}");
+                    drop(_volume_lock);
+                    let mut st = status_bg.lock().unwrap_or_else(|e| e.into_inner());
+                    st.total_errors += 1;
+                    st.last_error = Some(msg);
+                    return;
+                }
+            };
 
             if pool_cfg.auto_restore {
                 let mut restored_attempted = std::collections::BTreeSet::new();
@@ -872,6 +896,26 @@ unsafe fn replicate_start_here(
                 }
             }
 
+            let tenants = pool.restore_tenants(tenant_plan);
+            for (tenant, e) in &tenants.failed {
+                let _ = writeln!(std::io::stderr(), "[litebucket-replicate] tenant {tenant} was not restored: {e}");
+            }
+            if let Some((tenant, e)) = tenants.failed.first() {
+                let mut st = status_bg.lock().unwrap_or_else(|e| e.into_inner());
+                st.last_error = Some(format!(
+                    "{} tenant(s) were not restored; first: {tenant}: {e}",
+                    tenants.failed.len()
+                ));
+            }
+            if !tenants.restored.is_empty() {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[litebucket-replicate] restored {} of {} tenants found in S3",
+                    tenants.restored.len(),
+                    tenants.found
+                );
+            }
+
             let mut told = (std::time::Instant::now(), Vec::new());
             let mut update_status = |pool: &litebucket_vfs::WalReplicatorPool,
                                  outcomes: &[Result<
@@ -903,6 +947,7 @@ unsafe fn replicate_start_here(
                 st.total_checkpoints = snap.total_checkpoints;
                 st.total_compactions = snap.total_compactions;
                 st.total_errors = snap.total_errors;
+                st.not_restored = snap.not_restored;
                 if last_err.is_some() {
                     st.last_error = last_err;
                 }

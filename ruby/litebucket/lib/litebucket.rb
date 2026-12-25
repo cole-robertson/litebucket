@@ -704,6 +704,11 @@ module LiteBucket
     # Supports explicit `dbs` (e.g. `[{ path: "storage/production.sqlite3", prefix: "v2/primary" }]`)
     # AND dynamic `tenants_dir` (`"storage/tenants"`) in one parallel pool, plus an optional
     # `lock_file` (`flock`) for zero-overlap Kamal container handoffs.
+    #
+    # `restore_tenants` says what to do about tenants that are in S3 but not in `tenants_dir`: "auto"
+    # restores all on a new disk and only names them on one that has tenants, "always" restores all,
+    # "never" none. `tenant_layout` (such as "{id}.sqlite3" or "{id}/main.sqlite3") is the file name
+    # for tenants that were uploaded by 0.8.0 or older, which did not record it.
     def start_replicator(
       dbs: [],
       tenants_dir: nil,
@@ -712,6 +717,8 @@ module LiteBucket
       lock_file: nil,
       interval_ms: 1000,
       auto_restore: true,
+      restore_tenants: "auto",
+      tenant_layout: nil,
       max_workers: 8,
       checkpoint_pages: nil,
       compact_every: nil,
@@ -745,6 +752,8 @@ module LiteBucket
         "lock_file" => lock_file&.to_s,
         "interval_ms" => interval_ms.to_i,
         "auto_restore" => !!auto_restore,
+        "restore_tenants" => restore_tenants.to_s,
+        "tenant_layout" => tenant_layout&.to_s,
         "max_workers" => max_workers.to_i,
         "checkpoint_pages" => checkpoint_pages&.to_i,
         "compact_every" => compact_every&.to_i,
