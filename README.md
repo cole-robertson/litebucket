@@ -235,6 +235,7 @@ LiteBucket uses one unified **RAM-first** cache & warmup model:
 - **`disk_cache_mb` / `LITEBUCKET_DISK_CACHE_MB`** (default `0` on ephemeral cloud pods, `64` on persistent hosts): process-wide shared L2 NVMe ring, auto-clamped by `statvfs` free-space headroom.
 - **`warmup=auto|full|hotlist|off` / `LITEBUCKET_WARMUP`** (default `auto`): only uses *free* L1 RAM headroom (never evicts live hot pages from other open DBs/tenants) — hydrates a compacted **1-RTT B-tree spine & hot-set `.lbp` `boot_pack`** (LZ4 + optional AES-256-GCM) in a single Wave 2 GET on multi-chunk cold opens, runs two-phase priority warmup when the DB fits in free headroom, and falls back to selective `hot_page_ranges` warmup for multi-GB DBs.
 - **`hotlist=1|0` / `LITEBUCKET_HOTLIST`** (default `1`): persists page 1 + hottest S3-FIFO `Main` working-set pages (priority, immune to scan pollution) + B-tree interior pages into `manifest.json` (`hot_page_ranges` + `boot_pack_key`) on `litebucket push`, compaction, and graceful shutdown.
+- **`btree_prefetch=1|0` / `LITEBUCKET_BTREE_PREFETCH`** (default `1`): on a database that is not in memory, fetches the table rows an index scan leads to and the next leaves of a scan before SQLite asks for them, up to 48 GETs at once per database and 64 per process. Also off with `readahead=1`.
 
 ### Measured 40 ms WAN Benchmark (`examples/wan_bench.rs`, release)
 

@@ -28,6 +28,8 @@ use crate::ltx::{
 };
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, PageIndex, PageLocation, SnapshotChunk};
 
+#[path = "btree_prefetch.rs"]
+mod btree_prefetch;
 #[path = "overlay.rs"]
 pub mod overlay;
 
@@ -1027,6 +1029,9 @@ pub struct VfsStats {
     pub warmup_in_progress: bool,
     pub singleflight_coalesced: u64,
     pub cold_scatter_warnings: u64,
+    /// GETs made for pages that b-tree pages in memory pointed to, and the pages they brought in.
+    pub btree_prefetch_gets: u64,
+    pub btree_prefetch_pages: u64,
     pub range_latency: RangeLatencyStats,
     pub disk_cache_pages: usize,
     pub disk_cache_hits: u64,
@@ -1129,6 +1134,10 @@ pub struct S3VfsOptions {
     /// Maximum number of contiguous pages (in the same S3/R2 LTX object) to coalesce into a
     /// single HTTP Range GET on a cold page miss (default 32 = 128 KB; set to 1 to disable).
     pub readahead_pages: usize,
+    /// Fetch the pages that b-tree pages in memory point to before SQLite asks for them: the table
+    /// rows an index scan leads to, and the next leaves of a scan (default `true`; also off when
+    /// `readahead_pages` is 1).
+    pub btree_prefetch: bool,
     /// Background startup warmup policy (`WarmupMode::Off` in `S3VfsOptions::new` for deterministic
     /// low-level tests; `WarmupMode::Auto` in dynamic URI / `laravel-litebucket` production opens).
     pub warmup_mode: WarmupMode,
@@ -1183,6 +1192,7 @@ impl S3VfsOptions {
             max_unflushed_pages: 16_384,
             async_compact: false,
             readahead_pages: 256,
+            btree_prefetch: true,
             warmup_mode: WarmupMode::Off,
             hotlist: true,
             write_lease: false,
@@ -1505,6 +1515,7 @@ struct DbInner {
     last_compacted_txid: u64,
     async_compact: bool,
     readahead_pages: usize,
+    prefetch: btree_prefetch::Prefetch,
     ra_streams: [RaStream; 4],
     ra_seq: u64,
     compacting_in_flight: Arc<AtomicBool>,
@@ -2645,6 +2656,7 @@ impl DbInner {
         is_writer: bool,
         in_page: usize,
         dst: &mut [u8],
+        predictor: &mut btree_prefetch::Predictor,
     ) -> CopyPageResult {
         let end = in_page + dst.len();
         if is_writer {
@@ -2659,7 +2671,7 @@ impl DbInner {
             }
         }
         if let Some(layer) = &mut self.local {
-            return match layer.read(pgno) {
+            return match layer.read(pgno, Some(predictor)) {
                 Ok(page) => {
                     dst.copy_from_slice(&page[in_page..end]);
                     CopyPageResult::Copied
@@ -2686,9 +2698,10 @@ impl DbInner {
         // coalesced batch containing it), wait for that fetch instead of firing a duplicate S3 GET!
         if let Some(flight) = self.in_flight_pages.get(&pgno).cloned() {
             self.singleflight_coalesced = self.singleflight_coalesced.saturating_add(1);
+            btree_prefetch::on_miss(self, predictor, pgno);
             return CopyPageResult::Wait(flight);
         }
-        match self.try_read_page_cached_or_plan(pgno, is_writer) {
+        match self.try_read_page_cached_or_plan(pgno, is_writer, Some(predictor)) {
             PageLookup::Hit(page) => {
                 dst.copy_from_slice(&page[in_page..end]);
                 CopyPageResult::Copied
@@ -2710,6 +2723,7 @@ impl DbInner {
         &mut self,
         pgno: u32,
         is_writer: bool,
+        predictor: Option<&mut btree_prefetch::Predictor>,
     ) -> PageLookup {
         if is_writer {
             match self.dirty_pages.get(pgno) {
@@ -2723,7 +2737,7 @@ impl DbInner {
             }
         }
         if let Some(layer) = &mut self.local {
-            return match layer.read(pgno) {
+            return match layer.read(pgno, predictor) {
                 Ok(page) => PageLookup::Hit(page),
                 Err(e) => PageLookup::Err(e),
             };
@@ -2746,6 +2760,9 @@ impl DbInner {
         {
             self.cache.insert(pgno, page.clone());
             return PageLookup::Hit(page);
+        }
+        if let Some(plan) = predictor.and_then(|p| btree_prefetch::on_miss(self, p, pgno)) {
+            return PageLookup::Fetch(plan);
         }
 
         // Adaptive bidirectional multi-stream read-ahead (4 independent cursor streams):
@@ -3047,7 +3064,7 @@ impl DbInner {
     }
 
     fn read_page_for(&mut self, pgno: u32, is_writer: bool) -> Result<Vec<u8>, VfsError> {
-        let plan = match self.try_read_page_cached_or_plan(pgno, is_writer) {
+        let plan = match self.try_read_page_cached_or_plan(pgno, is_writer, None) {
             PageLookup::Hit(page) => return Ok(page),
             PageLookup::Fetch(plan) => plan,
             PageLookup::Err(e) => return Err(e),
@@ -11492,6 +11509,8 @@ fn stats_from_inner(g: &DbInner) -> VfsStats {
         warmup_in_progress: g.bg_warmup_inflight.load(Ordering::Acquire) > 0,
         singleflight_coalesced: g.singleflight_coalesced,
         cold_scatter_warnings: g.cold_scatter_warnings,
+        btree_prefetch_gets: g.prefetch.gets,
+        btree_prefetch_pages: g.prefetch.pages,
         range_latency: g.range_latency,
         disk_cache_pages: dc_pages,
         disk_cache_hits: dc_hits,
@@ -11581,6 +11600,7 @@ impl DbInner {
             last_compacted_txid: 0,
             async_compact: opts.async_compact,
             readahead_pages: opts.readahead_pages.max(1),
+            prefetch: btree_prefetch::Prefetch::new(opts.btree_prefetch),
             ra_streams: std::array::from_fn(|_| RaStream::default()),
             ra_seq: 0,
             compacting_in_flight: Arc::new(AtomicBool::new(false)),
@@ -12584,6 +12604,7 @@ struct S3MainFile {
     shared_reset_gen: u64,
     last_seen_reset_gen: u64,
     recorded_data_read: bool,
+    predictor: *mut btree_prefetch::Predictor,
 }
 
 #[repr(C)]
@@ -12646,6 +12667,7 @@ unsafe extern "C" fn main_close(file: *mut ffi::sqlite3_file) -> c_int {
         if !f.state.is_null() {
             let state = unsafe { Box::from_raw(f.state) };
             f.state = ptr::null_mut();
+            drop(unsafe { Box::from_raw(std::mem::replace(&mut f.predictor, ptr::null_mut())) });
             // Release writer lock & unconditionally drain any buffered/in-flight Batched writes on close!
             {
                 let mut g = state.inner.lock();
@@ -12739,6 +12761,7 @@ unsafe extern "C" fn main_read(
             }
         }
 
+        let predictor = unsafe { &mut *f.predictor };
         let mut g = state.inner.lock();
         g.last_activity_at = Instant::now();
         let is_writer = g.writer_owner == Some(file_id);
@@ -12770,7 +12793,7 @@ unsafe extern "C" fn main_read(
             let pgno = (cur / page_size as u64) as u32 + 1;
             let in_page = (cur % page_size as u64) as usize;
             let take = (avail - copied).min(page_size - in_page);
-            let plan = match g.try_copy_page_cached(pgno, is_writer, in_page, &mut out[copied..copied + take]) {
+            let plan = match g.try_copy_page_cached(pgno, is_writer, in_page, &mut out[copied..copied + take], predictor) {
                 CopyPageResult::Copied => {
                     copied += take;
                     continue;
@@ -13272,6 +13295,9 @@ unsafe extern "C" fn main_unlock(file: *mut ffi::sqlite3_file, e_lock: c_int) ->
         f.lock_level = e_lock;
         if e_lock == ffi::SQLITE_LOCK_NONE {
             f.recorded_data_read = false;
+            if !f.predictor.is_null() {
+                unsafe { &mut *f.predictor }.statement_done();
+            }
         }
         if e_lock <= ffi::SQLITE_LOCK_SHARED && !f.state.is_null() {
             let state = unsafe { &*f.state };
@@ -14356,6 +14382,11 @@ fn open_dynamic_uri_state(
         .or_else(|| env_parse::<usize>("LITEBUCKET_READAHEAD_PAGES"))
         .unwrap_or(default_readahead)
         .max(1);
+    let btree_prefetch = params
+        .get("btree_prefetch")
+        .cloned()
+        .or_else(|| env_non_empty("LITEBUCKET_BTREE_PREFETCH"))
+        .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"));
     let warmup_mode = resolved.warmup_mode;
     let hotlist_enabled = resolved.hotlist;
     let max_unflushed_pages = params
@@ -14450,6 +14481,7 @@ fn open_dynamic_uri_state(
         last_compacted_txid: 0,
         async_compact: params.get("async_compact").map(|v| v != "0").unwrap_or(true),
         readahead_pages,
+        prefetch: btree_prefetch::Prefetch::new(btree_prefetch),
         ra_streams: std::array::from_fn(|_| RaStream::default()),
         ra_seq: 0,
         compacting_in_flight: Arc::new(AtomicBool::new(false)),
@@ -14700,6 +14732,7 @@ unsafe extern "C" fn vfs_open(
                 f.shared_reset_gen = init_gen;
                 f.last_seen_reset_gen = init_gen;
                 f.recorded_data_read = false;
+                f.predictor = Box::into_raw(Box::default());
                 return ffi::SQLITE_OK;
             }
             // Dynamic URI open (used by sqlx / Laravel Rust / Rails / Python / Ruby / sqlite3 CLI!)
@@ -14737,6 +14770,7 @@ unsafe extern "C" fn vfs_open(
                     f.shared_reset_gen = init_gen;
                     f.last_seen_reset_gen = init_gen;
                     f.recorded_data_read = false;
+                    f.predictor = Box::into_raw(Box::default());
                     return ffi::SQLITE_OK;
                 }
                 Err(e) => {

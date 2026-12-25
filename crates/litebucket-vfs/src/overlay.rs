@@ -100,7 +100,11 @@ pub(super) enum LocalLayer {
 }
 
 impl LocalLayer {
-    pub(super) fn read(&mut self, pgno: u32) -> Result<Vec<u8>, VfsError> {
+    pub(super) fn read(
+        &mut self,
+        pgno: u32,
+        predictor: Option<&mut btree_prefetch::Predictor>,
+    ) -> Result<Vec<u8>, VfsError> {
         if pgno == 0 {
             return Err(invalid("page zero"));
         }
@@ -110,6 +114,9 @@ impl LocalLayer {
             Self::Delta { store, base } => match store.read_page(pgno).map_err(invalid)? {
                 Some(page) => Ok(page),
                 None => {
+                    if let Some(p) = predictor {
+                        btree_prefetch::before_base_read(base, p, pgno);
+                    }
                     let mut b = base.lock();
                     if pgno > b.commit_pages {
                         return Ok(vec![0; DEFAULT_PAGE_SIZE]);
@@ -332,6 +339,7 @@ impl Mounted {
             OverlayStore::create(path, h.clone(), k.clone()).map_err(invalid)?
         };
         let base = Arc::new(Mutex::new(b));
+        base.lock().self_weak = Arc::downgrade(&base);
         let mut w = local_state(prefix_of(&h.source)?, k)?;
         w.current_txid = h.base_txid;
         w.commit_pages = store.db_size_pages();

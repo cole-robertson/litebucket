@@ -294,6 +294,7 @@ pub fn try_translate_litebucket_url(url: &str) -> Result<Option<String>, String>
                 "retain_txids" => "retain_txids",
                 "retain_hours" => "retain_hours",
                 "readahead" => "readahead",
+                "btree_prefetch" => "btree_prefetch",
                 "max_unflushed_mb" => "max_unflushed_mb",
                 "tenant_key_id" => "tenant_key_id",
                 "pin_txid" => "pin_txid",

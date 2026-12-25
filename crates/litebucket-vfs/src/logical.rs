@@ -649,7 +649,7 @@ where
 }
 
 /// Decode a SQLite big-endian Huffman varint (1..=9 bytes) per SQLite file format §2.1.
-fn decode_sqlite_varint(buf: &[u8]) -> Option<(i64, usize)> {
+pub(crate) fn decode_sqlite_varint(buf: &[u8]) -> Option<(i64, usize)> {
     let mut val: u64 = 0;
     for (i, &b) in buf.iter().take(9).enumerate() {
         if i == 8 {
