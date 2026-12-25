@@ -8,6 +8,7 @@ mod world_chunked_large;
 mod world_lease;
 mod world_multitenant;
 mod world_pooled_chaos;
+mod world_restore_window;
 mod world_vfs;
 mod world_virtual_branch;
 mod world_wal_replicator;
@@ -24,6 +25,7 @@ use crate::world_chunked_large::run_chunked_large_world;
 use crate::world_lease::run_lease_world;
 use crate::world_multitenant::run_multitenant_world;
 use crate::world_pooled_chaos::run_pooled_chaos_world;
+use crate::world_restore_window::run_restore_window_world;
 use crate::world_vfs::{WorldOutcome, run_vfs_world};
 use crate::world_virtual_branch::run_virtual_branch_world;
 use crate::world_wal_replicator::run_wal_replicator_world;
@@ -34,8 +36,8 @@ fn usage() -> ! {
         "litebucket-sim — Deterministic Simulation Testing (DST) & Mutation Suite for LiteBucket
 
 Usage:
-  litebucket-sim run --world <vfs|lease|multitenant|batched|write_lease|chunked_large|pooled_chaos|virtual_branch|wal_replicator|all> [--seeds START..END] [--steps N] [--fault-503 PM] [--ambiguous-put PM]
-  litebucket-sim replay --world <vfs|lease|multitenant|batched|write_lease|chunked_large|pooled_chaos|virtual_branch|wal_replicator> --seed N [--steps N] [--trace]
+  litebucket-sim run --world <vfs|lease|multitenant|batched|write_lease|chunked_large|pooled_chaos|virtual_branch|wal_replicator|restore_window|all> [--seeds START..END] [--steps N] [--fault-503 PM] [--ambiguous-put PM]
+  litebucket-sim replay --world <vfs|lease|multitenant|batched|write_lease|chunked_large|pooled_chaos|virtual_branch|wal_replicator|restore_window> --seed N [--steps N] [--trace]
   litebucket-sim mutate [--seeds N]"
     );
     std::process::exit(2);
@@ -63,6 +65,7 @@ fn run_one(world: &str, seed: u64, steps: usize, faults: SimFaultConfig, trace: 
         "pooled_chaos" => run_pooled_chaos_world(seed, steps, faults, VfsMutantHooks::default(), trace),
         "virtual_branch" => run_virtual_branch_world(seed, steps, faults, VfsMutantHooks::default(), trace),
         "wal_replicator" => run_wal_replicator_world(seed, steps, faults, WalReplicatorMutantHooks::default(), trace),
+        "restore_window" => run_restore_window_world(seed, steps, faults, VfsMutantHooks::default(), trace),
         other => {
             eprintln!("unknown world: {other}");
             std::process::exit(2);
@@ -136,6 +139,7 @@ fn main() {
                     "pooled_chaos",
                     "virtual_branch",
                     "wal_replicator",
+                    "restore_window",
                 ]
             } else {
                 vec![world.as_str()]

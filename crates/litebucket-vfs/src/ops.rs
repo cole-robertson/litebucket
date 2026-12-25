@@ -25,6 +25,7 @@ use crate::ltx::{
     LTX_FLAG_INCREMENTAL, LTX_HEADER_SIZE, LtxHeader, encode_chunk_commit_ltx, encode_ltx_with_key,
 };
 use crate::page_index::DEFAULT_SNAPSHOT_CHUNK_PAGES;
+use crate::vfs::history::{oldest_restorable, parse_base_key, replace_manifest};
 use crate::vfs::{
     BranchPinRecord, MAX_VIRTUAL_BRANCH_ANCESTORS, S3SqliteDb, S3VfsOptions, SnapshotManifest,
     VfsError, VfsStats, branch_pin_object_key, fetch_ltx_headers_batch_pub, open_local_sqlite,
@@ -430,6 +431,7 @@ pub fn list_ltx_history_with_store(
 }
 
 /// Resolve the latest restorable `LtxFrameInfo` whose commit `timestamp_ms <= target_ms`.
+/// `None` when the database has no history at all; an error when its history starts after `target_ms`.
 /// E.g., if a bad migration ran at 16:00:00Z, passing `15:59:59Z` returns the exact pre-migration txid!
 pub fn resolve_txid_at_timestamp(
     s3_cfg: S3Config,
@@ -445,7 +447,16 @@ pub fn resolve_txid_at_timestamp_with_store(
     prefix: &str,
     target_ms: i64,
 ) -> Result<Option<LtxFrameInfo>, VfsError> {
-    let history = list_ltx_history_with_store(store, prefix)?;
+    let history = list_ltx_history_with_store(Arc::clone(&store), prefix)?;
+    if history.first().is_some_and(|f| f.timestamp_ms > target_ms) {
+        let oldest = oldest_restorable(&store, &canonical_prefix_slash(prefix, true)?, false)?;
+        let (txid, ts) = oldest.unwrap_or_default();
+        return Err(VfsError::S3(S3Error::Config(format!(
+            "nothing to restore at {}: the oldest point that can be restored is txid {txid} ({})",
+            format_ts_iso(target_ms),
+            format_ts_iso(ts)
+        ))));
+    }
     let mut best: Option<LtxFrameInfo> = None;
     for frame in history {
         if frame.timestamp_ms <= target_ms {
@@ -826,7 +837,7 @@ pub fn restore_in_place_with_store(
                         && cur.snapshot_txid >= next_txid {
                             break;
                         }
-                    if store.put_if_match(&mkey, manifest_json.clone(), &existing.etag).is_ok() {
+                    if replace_manifest(store.as_ref(), &mkey, &existing, manifest_json.clone()).is_ok() {
                         break;
                     }
                 }
@@ -1059,7 +1070,7 @@ pub fn rekey_prefix_with_store_hooks(
                     && cur.snapshot_txid >= next_txid {
                         break;
                     }
-                if store.put_if_match(&mkey, manifest_json.clone(), &existing.etag).is_ok() {
+                if replace_manifest(store.as_ref(), &mkey, &existing, manifest_json.clone()).is_ok() {
                     if let Ok(prev) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
                         release_retired_branch_pins(
                             store.as_ref(),
@@ -1124,7 +1135,14 @@ pub fn inspect_prefix_with_store(
         distinct_txids.insert(m.snapshot_txid);
     }
 
-    let oldest_txid = distinct_txids.first().copied();
+    // Frames from before the oldest saved snapshot can't be restored, unless history is still whole.
+    let oldest_txid = if ltx_by_txid.contains_key(&1) {
+        Some(1)
+    } else {
+        let saved = all_objs.iter().filter_map(|o| parse_base_key(&o.key));
+        let oldest = saved.chain(valid_manifest.map(|m| m.snapshot_txid)).min().unwrap_or(0);
+        distinct_txids.range(oldest..).next().copied()
+    };
     let newest_txid = distinct_txids.last().copied();
 
     // Fetch at most 2 LTX headers (oldest + newest) instead of downloading headers for
@@ -2855,7 +2873,7 @@ pub fn promote_branch_with_store(
                     }
                 }
                 let cas_bytes = serde_json::to_vec(&cas_manifest).unwrap();
-                if store.put_if_match(&mkey, cas_bytes, &existing.etag).is_ok() {
+                if replace_manifest(store.as_ref(), &mkey, &existing, cas_bytes).is_ok() {
                     if let Ok(prev) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
                         release_retired_branch_pins(
                             store.as_ref(),

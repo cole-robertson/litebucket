@@ -6,6 +6,7 @@ use crate::world_batched::run_batched_world;
 use crate::world_chunked_large::run_chunked_large_world;
 use crate::world_lease::run_lease_world;
 use crate::world_pooled_chaos::run_pooled_chaos_world;
+use crate::world_restore_window::run_restore_window_world;
 use crate::world_vfs::run_vfs_world;
 use crate::world_virtual_branch::run_virtual_branch_world;
 use crate::world_wal_replicator::run_wal_replicator_world;
@@ -318,6 +319,37 @@ pub fn run_mutation_suite(seed_start: u64, seed_count: usize) -> Vec<MutantResul
                 ..Default::default()
             };
             run_wal_replicator_world(seed, 35, base_faults, m, false)
+        },
+    ));
+
+    // 20. Cleanup deletes the saved snapshot that the start of the retention window needs.
+    results.push(eval_mutant(
+        "gc_deletes_needed_base",
+        "restore_window",
+        seed_start,
+        seed_count,
+        |seed| {
+            let m = VfsMutantHooks {
+                gc_deletes_needed_base: true,
+                ..Default::default()
+            };
+            run_restore_window_world(seed, 80, base_faults, m, false)
+        },
+    ));
+
+    // 21. Cleanup goes by age alone, as it did before there were saved snapshots: the first commit
+    //     expires and takes the whole window with it.
+    results.push(eval_mutant(
+        "gc_ignores_restore_bases",
+        "restore_window",
+        seed_start,
+        seed_count,
+        |seed| {
+            let m = VfsMutantHooks {
+                gc_ignores_restore_bases: true,
+                ..Default::default()
+            };
+            run_restore_window_world(seed, 80, base_faults, m, false)
         },
     ));
 

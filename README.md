@@ -227,6 +227,10 @@ LITEBUCKET_PREVIOUS_ENCRYPTION_KEY=$OLD_KEK LITEBUCKET_ENCRYPTION_KEY=$NEW_KEK \
 litebucket pull --prefix litebucket/production --at=-1h -o restored.sqlite3
 ```
 
+**How far back restore goes.** Every commit inside the retention window can be restored: 7 days for the replicator (`LITEBUCKET_RETAIN_HOURS`), 32 transactions for the Cloud VFS by default. Outside the newest 32 transactions, commits are merged into 5-minute restore points after 5 minutes and into 1-hour ones after an hour. Compaction keeps the snapshot from just before the window in `snapshots/base-*.manifest`, so a little more than the window can be restored. An older or merged txid is refused, with the nearest point that works.
+
+Releases up to 0.8.0 deleted snapshots that restore needs. **Upgrade every process that compacts a database** (replicators, Cloud VFS writers, `litebucket compact` cron jobs): one old process is enough to cut the history again. After the upgrade, everything from the live snapshot on is kept. `litebucket recover-history --prefix litebucket/production` looks for older snapshots that can still be put back together, and says from which commit on restore works.
+
 ## Caching, Warmup, Boot Packs & Verified WAN Performance (`v0.4.9`)
 
 LiteBucket uses one unified **RAM-first** cache & warmup model:
