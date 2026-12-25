@@ -2405,15 +2405,42 @@ fn open_pinned_readonly_db(
     open_pinned_readonly_db_with_manifest(store, prefix, pin_txid, key, None)
 }
 
+/// Whether the frames after `base_txid` on both sides are everything that changed since `base_txid`
+/// of `parent`. Equal txids can't show that: a full copy counts from 1 again, and two compactions
+/// can happen at the same number. Both sides must be built on the same snapshot objects (a chunk key
+/// is never used twice), and `branch` must have been forked from `parent` at or after `base_txid`.
+fn shares_history(
+    parent_prefix: &str,
+    parent: Option<&SnapshotManifest>,
+    branch: Option<&SnapshotManifest>,
+    base_txid: u64,
+) -> bool {
+    let (Some(p), Some(b)) = (parent, branch) else {
+        return false;
+    };
+    let forked_from = b.fork_parent_prefix.as_deref().map(|p| p.trim_matches('/'));
+    !p.chunks.is_empty()
+        && p.snapshot_txid == b.snapshot_txid
+        && p.chunks.iter().map(|c| &c.key).eq(b.chunks.iter().map(|c| &c.key))
+        && forked_from == Some(parent_prefix.trim_matches('/'))
+        && b.fork_txid
+            .is_some_and(|fork| (p.snapshot_txid..=fork).contains(&base_txid))
+}
+
 /// Collect modified 1-based SQLite page numbers from incremental LTX frames in `(after_txid, up_to_txid]`.
-/// Returns `None` if any frame is a `CHUNK_COMMIT` or snapshot (requiring full scan fallback).
+/// Returns `None`, which callers must answer with a full scan, if the range is impossible, if the
+/// frames do not cover all of it, or if one is a `CHUNK_COMMIT` or snapshot. Only meaningful between
+/// prefixes that [`shares_history`].
 fn collect_ltx_modified_pages_range(
     store: &Arc<dyn BlockingObjectStore>,
     ps: &str,
     after_txid: u64,
     up_to_txid: u64,
 ) -> Option<BTreeSet<u32>> {
-    if up_to_txid <= after_txid {
+    if up_to_txid < after_txid {
+        return None;
+    }
+    if up_to_txid == after_txid {
         return Some(BTreeSet::new());
     }
     let ltx_objs = store.list_prefix(&format!("{ps}ltx/")).ok()?;
@@ -2426,18 +2453,18 @@ fn collect_ltx_modified_pages_range(
         })
         .map(|o| o.key)
         .collect();
-    if keys.is_empty() {
-        return None;
-    }
     let mut pages = BTreeSet::new();
-    let decoded = fetch_ltx_headers_batch_pub(store, &keys).ok()?;
+    let mut decoded = fetch_ltx_headers_batch_pub(store, &keys).ok()?;
+    decoded.sort_by_key(|(hdr, _)| hdr.min_txid);
+    let mut covered = after_txid;
     for (hdr, pgnos) in decoded {
-        if hdr.is_chunk_commit() || hdr.is_snapshot() {
+        if hdr.is_chunk_commit() || hdr.is_snapshot() || hdr.min_txid > covered + 1 {
             return None;
         }
+        covered = covered.max(hdr.max_txid);
         pages.extend(pgnos);
     }
-    Some(pages)
+    (covered >= up_to_txid).then_some(pages)
 }
 
 /// Compare a base database prefix and a branch prefix directly in S3/R2 without downloading full
@@ -2540,11 +2567,9 @@ pub fn diff_prefixes_with_store_opts(
         // all chunks with base (0 divergent chunks) and we have incremental LTX frames since
         // `fork_txid`, compute the exact modified page set, skip untouched tables in O(1), AND
         // narrow dirty rowid tables to ONLY their modified leaf-page `[lo, hi]` rowid intervals!
-        let dirty_scope: Option<DirtyScopeHint> = if divergent_chunks == 0
-            && is_virtual_descendant
-            && let (Some(ftx), Some(bdb), Some(brdb)) = (fork_txid, &base_db, &branch_db)
-            && base_manifest.as_ref().map(|m| m.snapshot_txid)
-                == branch_manifest.as_ref().map(|m| m.snapshot_txid)
+        let dirty_scope: Option<DirtyScopeHint> = if let (Some(ftx), Some(bdb), Some(brdb)) =
+            (fork_txid, &base_db, &branch_db)
+            && shares_history(&base_ps, base_manifest.as_ref(), branch_manifest.as_ref(), ftx)
         {
             let p_base = collect_ltx_modified_pages_range(&store, &base_ps, ftx, base_txid);
             let p_br = collect_ltx_modified_pages_range(&store, &branch_ps, ftx, branch_txid);
@@ -2971,14 +2996,12 @@ pub fn merge_branch_with_store_opts(
         Some(t) => t,
         None => {
             let inferred = branch_manifest_opt.as_ref().and_then(|m| {
-                let matches_target = m
-                    .fork_parent_prefix
-                    .as_deref()
-                    .map(|p| p.trim_matches('/') == target_clean)
-                    .unwrap_or(false)
-                    || m.parent_prefixes
-                        .iter()
-                        .any(|p| p.trim_matches('/') == target_clean);
+                // `fork_txid` is a txid of the direct parent. For a branch of a branch, the target
+                // may be in `parent_prefixes` too, but there the same number is another commit.
+                let matches_target = match m.fork_parent_prefix.as_deref() {
+                    Some(p) => p.trim_matches('/') == target_clean,
+                    None => m.parent_prefixes.iter().any(|p| p.trim_matches('/') == target_clean),
+                };
                 if matches_target { m.fork_txid } else { None }
             });
             inferred.ok_or_else(|| {
@@ -3035,11 +3058,15 @@ pub fn merge_branch_with_store_opts(
     )?
     .ok_or_else(|| VfsError::S3(S3Error::NotFound("branch snapshot unavailable".into())))?;
 
-    // Compute sound O(changed tables) dirty hint when base & branch share snapshot chunks
+    // Compute sound O(changed tables) dirty hint when target & branch share their history
     let mut plan_opts = merge_opts.clone();
     if plan_opts.dirty_tables_hint.is_none()
-        && target_manifest_opt.as_ref().map(|m| m.snapshot_txid)
-            == branch_manifest_opt.as_ref().map(|m| m.snapshot_txid)
+        && shares_history(
+            &target_ps,
+            target_manifest_opt.as_ref(),
+            branch_manifest_opt.as_ref(),
+            base_txid,
+        )
     {
         let p_tgt = collect_ltx_modified_pages_range(&store, &target_ps, base_txid, target_head_txid);
         let p_br = collect_ltx_modified_pages_range(&store, &branch_ps, base_txid, branch_head_txid);
