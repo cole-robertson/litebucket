@@ -11127,8 +11127,8 @@ pub fn flush_staged_dbs() -> usize {
 /// Returns `Ok(true)` if staged writes were flushed to S3/R2, or `Ok(false)` if no open DB
 /// matched or it had nothing staged.
 ///
-/// Fails with [`VfsError::Fenced`] if this thread's last commit to the database was lost to another
-/// writer. If you flush on another thread than you commit on, also compare
+/// Fails with [`VfsError::Fenced`] if a commit that this thread made to the database since its last
+/// flush was lost to another writer. If you flush on another thread than you commit on, also compare
 /// [`lost_commits_for_prefix`]: this call then reports a loss only to the first caller.
 pub fn flush_prefix(prefix: &str) -> Result<bool, VfsError> {
     let clean = prefix.trim_matches('/');
@@ -12577,7 +12577,8 @@ impl S3SqliteDb {
 
     /// Force an immediate S3 durability barrier for any staged or in-flight `SyncMode::Batched` commits.
     /// Returns `Ok(true)` if staged pages were uploaded, `Ok(false)` if already clean. Fails with
-    /// [`VfsError::Fenced`] if this thread's last commit was lost, even if there is nothing to upload.
+    /// [`VfsError::Fenced`] if a commit that this thread made since its last flush was lost, even if
+    /// there is nothing to upload.
     pub fn flush(&self) -> Result<bool, VfsError> {
         flush_db_and_confirm(&self.state.inner)
     }
