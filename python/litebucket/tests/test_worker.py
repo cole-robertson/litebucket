@@ -104,6 +104,29 @@ class TestWorker(unittest.TestCase):
         local, cloud = self.rows()
         self.assertEqual((local, cloud), ([(1,)], [(1,)]))
 
+    def test_it_uploads_the_last_commit_of_an_app_that_died_before_it_read_an_answer(self) -> None:
+        for n in range(1, 6):
+            app = self.app("""
+                import threading
+                wait_for(lambda s: s["total_syncs"] >= 1)
+                print("ready", flush=True)
+                sys.stdin.readline()
+                app.execute("INSERT INTO t DEFAULT VALUES")
+                threading.Thread(target=rep.status).start()
+                time.sleep(0.3)
+                os.kill(os.getpid(), signal.SIGKILL)
+            """, stdin=subprocess.PIPE)
+            assert app.stdout is not None
+            app.stdout.readline()
+            [pid] = self.workers()
+            os.kill(pid, signal.SIGSTOP)
+            self.addCleanup(subprocess.run, ["kill", "-CONT", str(pid)], stderr=subprocess.DEVNULL)
+            app.communicate("go\n", timeout=30)
+            os.kill(pid, signal.SIGCONT)  # Now it answers, and nobody is there.
+            self.assert_no_worker_is_left()
+            local, cloud = self.rows()
+            self.assertEqual((len(local), local), (n, cloud))
+
     def test_it_ends_with_the_app_although_a_forked_child_lives_on(self) -> None:
         app = self.app("""
             wait_for(lambda s: s["total_syncs"] >= 1)
