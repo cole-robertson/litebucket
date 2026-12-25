@@ -6,6 +6,7 @@ const SQLITE_OK_LOAD_PERMANENTLY: c_int = 256;
 
 unsafe extern "C" {
     fn litebucket_c_register_vfs(p_api: *const c_void, vfs_ptr: *mut c_void) -> c_int;
+    fn litebucket_c_host_text(text: *const c_char) -> *mut c_char;
 }
 
 static REGISTERED: AtomicBool = AtomicBool::new(false);
@@ -39,8 +40,9 @@ pub unsafe extern "C" fn sqlite3_litebucket_init(
         if REGISTERED.load(Ordering::Acquire) {
             return SQLITE_OK_LOAD_PERMANENTLY;
         }
-        let vfs_ptr = litebucket_vfs::alloc_raw_vfs() as *mut c_void;
-        let rc = unsafe { litebucket_c_register_vfs(p_api, vfs_ptr) };
+        let vfs_ptr = litebucket_vfs::alloc_raw_vfs();
+        litebucket_vfs::set_host_sqlite(vfs_ptr, litebucket_c_host_text);
+        let rc = unsafe { litebucket_c_register_vfs(p_api, vfs_ptr as *mut c_void) };
         if rc == SQLITE_OK_LOAD_PERMANENTLY {
             REGISTERED.store(true, Ordering::Release);
         }

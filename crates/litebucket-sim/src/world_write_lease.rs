@@ -69,6 +69,7 @@ fn try_transfer_with_handoff(
     amt: i64,
     tx_id: i64,
     use_pooled_conn: bool,
+    violations: &mut Vec<String>,
 ) -> Result<bool, String> {
     for _attempt in 0..8 {
         let res = {
@@ -81,8 +82,10 @@ fn try_transfer_with_handoff(
                 None
             };
             let conn = pooled.as_ref().unwrap_or_else(|| db.conn());
+            let fences = std::cell::Cell::new(0);
             let run = (|| -> Result<bool, rusqlite::Error> {
                 conn.execute_batch("BEGIN IMMEDIATE;")?;
+                fences.set(db.stats().fenced_events);
                 let bal: i64 = conn.query_row(
                     "SELECT bal FROM accounts WHERE id = ?1",
                     [from],
@@ -103,6 +106,13 @@ fn try_transfer_with_handoff(
             })();
             if run.is_err() {
                 let _ = conn.execute_batch("ROLLBACK;");
+            }
+            drop(pooled); // closing it uploads what waits
+            // `actor` had the write lease all along, so nobody else can have written since BEGIN. If the
+            // commit is dropped all the same, `actor` never was where it thought it was.
+            if matches!(run, Ok(true)) && db.stats().fenced_events > fences.get() {
+                violations.push(format!("ACKNOWLEDGED_TX_LOST id={tx_id}: c{actor} was fenced right after COMMIT"));
+                return Err("lost".into());
             }
             run
         };
@@ -334,6 +344,7 @@ pub fn run_write_lease_world(
                 amt,
                 tx_id,
                 use_pool,
+                &mut violations,
             );
             // Any peer that cooperatively yielded flushed its staged rows to S3 (even if
             // `actor`'s own transfer subsequently hit insufficient funds or a transient 503!).
@@ -436,7 +447,7 @@ pub fn run_write_lease_world(
                     next_tx_id += 1;
                     s3.set_faults(clean_faults);
                     if let Ok(true) = try_transfer_with_handoff(
-                        &mut nodes, &frozen, thief, 1, 2, 5, tx_id, false,
+                        &mut nodes, &frozen, thief, 1, 2, 5, tx_id, false, &mut violations,
                     ) {
                         if let Some(ref tdb) = nodes[thief]
                             && tdb.flush().is_ok() {
