@@ -59,6 +59,7 @@ jobs:
           --test late_flush
           --test lease_keeps_commits
           --test live_upload_consistency
+          --test local_branch_force
           --test local_merge_state
           --test lost_commits
           --test merge_history

@@ -1057,6 +1057,8 @@ impl LocalBranchRepo {
             )));
         }
 
+        let snapshot;
+        let mut from_rev_id = from_rev_id;
         let cat = self.open_catalog()?;
         let exists: bool = cat
             .query_row(
@@ -1073,6 +1075,18 @@ impl LocalBranchRepo {
                 ))));
             }
             drop(cat);
+            if from_branch == clean {
+                return Err(VfsError::S3(S3Error::Config(format!(
+                    "local branch '{clean}' cannot be replaced by a copy of itself"
+                ))));
+            }
+            // Take the snapshot before the old branch goes. If the source is missing or damaged, or the
+            // disk is full, the old branch is still there.
+            snapshot = match from_rev_id {
+                Some(rid) => self.get_revision(rid)?,
+                None => self.checkpoint(from_branch, Some(&format!("fork:{clean}")))?,
+            };
+            from_rev_id = Some(&snapshot.rev_id);
             self.shred_branch(&clean)?;
         } else {
             drop(cat);
@@ -1093,7 +1107,7 @@ impl LocalBranchRepo {
         // Fork the writable branch file directly from the immutable base snapshot (instant reflink
         // on APFS/Btrfs/XFS with 0 bytes copied, or fast clean copy on ext4!).
         let dst_path = self.branches_dir().join(format!("{clean}.sqlite3"));
-        let _ = remove_sqlite_and_sidecars(&dst_path);
+        remove_sqlite_and_sidecars(&dst_path).map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
         let (strategy, bytes_copied) =
             clone_immutable_snapshot_to_writable(Path::new(&base_rev.snapshot_path), &dst_path)?;
 
@@ -4418,13 +4432,15 @@ fn check_same_branch(
 }
 
 fn remove_sqlite_and_sidecars(path: &Path) -> std::io::Result<()> {
-    let _ = fs::remove_file(path);
-    let mut wal = path.as_os_str().to_os_string();
-    wal.push("-wal");
-    let _ = fs::remove_file(PathBuf::from(wal));
-    let mut shm = path.as_os_str().to_os_string();
-    shm.push("-shm");
-    let _ = fs::remove_file(PathBuf::from(shm));
+    // SQLite takes a `-wal` or `-journal` that stays for one of the next file with this name.
+    for suffix in ["", "-wal", "-journal", "-shm"] {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(suffix);
+        match fs::remove_file(PathBuf::from(name)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
     Ok(())
 }
 
