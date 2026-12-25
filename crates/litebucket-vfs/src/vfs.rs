@@ -1685,6 +1685,10 @@ struct DbInner {
     /// the txid before would be lost then, so while it is the next txid, `Batched` commits are
     /// uploaded before they are acknowledged. The first upload that succeeds settles it.
     failed_commit_in_doubt: Option<u64>,
+    /// The process that had the write lease before us did not say that all its uploads were settled.
+    /// The last one can still land, take the next txid, and cost us what we built on the txid before.
+    /// So `Batched` commits are uploaded before they are acknowledged, until one of ours has the txid.
+    unclean_takeover: bool,
     /// Shared `RwLock` fast-read state updated via `sync_fast_read()` whenever commit/staged/reset
     /// metadata changes so concurrent pooled readers hit `SharedRamCache` with zero mutex contention.
     fast_read: Arc<RwLock<FastReadState>>,
@@ -3323,6 +3327,15 @@ impl DbInner {
         if let Some(flush) = self.pending_ambiguous_flush.take() {
             self.failed_commit_in_doubt = Some(flush.txid);
         }
+    }
+
+    /// Whether an upload of this process, or of the one before it, can still land.
+    fn upload_in_doubt(&self) -> bool {
+        self.unclean_takeover
+            || self.has_staged()
+            || !self.flushing_pages.is_empty()
+            || self.pending_ambiguous_flush.is_some()
+            || self.failed_commit_in_doubt.is_some_and(|txid| txid > self.current_txid)
     }
 
     fn has_staged(&self) -> bool {
@@ -8511,6 +8524,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
             || is_draining()
             || (g.failed_commit_in_doubt == Some(g.current_txid + 1)
                 && !g.mutant_hooks.acknowledge_over_failed_commit)
+            || g.unclean_takeover
             || (g.flush_max_pages > 0 && projected_staged >= g.flush_max_pages);
         // If this commit will flush synchronously (`should_flush`) and prior batched commits are
         // still staged/in-flight/ambiguous, drain prior commits FIRST so rolling back this
@@ -8786,6 +8800,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                 g.cache.invalidate_above(new_commit_pages);
                 g.commit_pages = new_commit_pages;
                 g.current_txid = next_txid;
+                g.unclean_takeover = false;
                 if let Some(cc) = new_page1_cc {
                     g.last_committed_change_counter = Some(cc);
                 }
@@ -9093,6 +9108,7 @@ fn flush_staged_unlocked_impl(
                     g.pending_ambiguous_flush = None;
                     let tag = hdr_p.payload_crc64 ^ (hdr_p.timestamp_ms as u64);
                     g.object_tags.insert(Arc::from(key_p.as_str()), tag);
+                    g.unclean_takeover = false;
                     for (slot, &pgno) in pgnos_p.iter().enumerate() {
                         let (start, _end) = hdr_p.page_byte_range(slot);
                         g.page_index.insert_overlay(
@@ -9283,6 +9299,7 @@ fn flush_staged_unlocked_impl(
                 g.may_be_behind = false; // the manifest was checked
             }
             g.pending_ambiguous_flush = None;
+            g.unclean_takeover = false;
             if g.staged_pages.is_empty() && g.flushing_pages.is_empty() {
                 g.staged_since = None;
             }
@@ -9802,7 +9819,8 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
 }
 
 enum LeaseClaim {
-    Claimed { etag: String, epoch: u64 },
+    /// `clean`: nobody had the lease, or its last owner gave it up with everything uploaded.
+    Claimed { etag: String, epoch: u64, clean: bool },
     Busy {
         owner_id: Option<String>,
         owner_addr: Option<String>,
@@ -9830,7 +9848,7 @@ fn try_claim_or_request_yield(
             };
             let body = serde_json::to_vec(&rec).unwrap();
             match s3.put_if_none_match(lock_key, body) {
-                Ok(etag) => LeaseClaim::Claimed { etag, epoch: 1 },
+                Ok(etag) => LeaseClaim::Claimed { etag, epoch: 1, clean: true },
                 Err(S3Error::PreconditionFailed(_)) => LeaseClaim::Busy {
                     owner_id: None,
                     owner_addr: None,
@@ -9849,7 +9867,7 @@ fn try_claim_or_request_yield(
                     owner_addr: addr_opt,
                 };
                 return match s3.put_if_match(lock_key, serde_json::to_vec(&fresh).unwrap(), &obj.etag) {
-                    Ok(etag) => LeaseClaim::Claimed { etag, epoch: 1 },
+                    Ok(etag) => LeaseClaim::Claimed { etag, epoch: 1, clean: false },
                     Err(S3Error::PreconditionFailed(_)) => LeaseClaim::Busy {
                         owner_id: None,
                         owner_addr: None,
@@ -9879,6 +9897,7 @@ fn try_claim_or_request_yield(
                     Ok(etag) => LeaseClaim::Claimed {
                         etag,
                         epoch: next_epoch,
+                        clean: own_without_pending_yield || rec.owner.is_empty(),
                     },
                     Err(S3Error::PreconditionFailed(_)) => LeaseClaim::Busy {
                         owner_id: None,
@@ -10068,12 +10087,13 @@ fn poll_write_lease_unlocked(arc: &Arc<Mutex<DbInner>>) -> bool {
             let mut cur_target = target.clone();
             let mut ok = false;
             for attempt in 0..4 {
-                {
+                let in_doubt = {
                     let g = arc.lock();
                     if g.writer_owner.is_some() || g.has_staged() || !g.flushing_pages.is_empty() {
                         return false;
                     }
-                }
+                    g.upload_in_doubt()
+                };
                 if attempt > 0 {
                     match s3.get_object(&lock_key) {
                         Ok(fresh) => {
@@ -10102,9 +10122,10 @@ fn poll_write_lease_unlocked(arc: &Arc<Mutex<DbInner>>) -> bool {
                 }
                 let now = Utc::now().timestamp_millis();
                 let handoff = WriteLockRecord {
-                    owner: cur_target.clone(),
+                    // In doubt: let it expire under our name, as in `release_write_lease_unlocked`.
+                    owner: if in_doubt { node_id.clone() } else { cur_target.clone() },
                     epoch: cur_epoch.saturating_add(1),
-                    expires_at_ms: now + ttl_ms,
+                    expires_at_ms: if in_doubt { 0 } else { now + ttl_ms },
                     yield_to: None,
                     owner_addr: None,
                 };
@@ -10160,7 +10181,7 @@ fn poll_write_lease_unlocked(arc: &Arc<Mutex<DbInner>>) -> bool {
 /// Immediately release `{prefix}/write_lock.json` if owned by this process (called on graceful
 /// shutdown / `flush_all_open_dbs`) so an overlapping container takes over without waiting for TTL.
 fn release_write_lease_unlocked(inner: &Arc<Mutex<DbInner>>) {
-    let (s3, lock_key, node_id, held) = {
+    let (s3, lock_key, node_id, held, in_doubt) = {
         let mut g = inner.lock();
         let was_held = g.lease_held_until.take().is_some();
         g.lease_etag = None;
@@ -10172,6 +10193,7 @@ fn release_write_lease_unlocked(inner: &Arc<Mutex<DbInner>>) {
             g.write_lock_key(),
             g.node_id.clone(),
             was_held,
+            g.upload_in_doubt(),
         )
     };
     if !held {
@@ -10180,8 +10202,9 @@ fn release_write_lease_unlocked(inner: &Arc<Mutex<DbInner>>) {
     if let Ok(obj) = s3.get_object(&lock_key)
         && let Ok(rec) = serde_json::from_slice::<WriteLockRecord>(&obj.body)
             && rec.owner == node_id {
-                let has_yield = rec.yield_to.is_some();
-                let next_owner = rec.yield_to.unwrap_or_default();
+                // In doubt: let it expire under our name, so the next owner sees an unclean takeover.
+                let has_yield = rec.yield_to.is_some() && !in_doubt;
+                let next_owner = if in_doubt { node_id } else { rec.yield_to.unwrap_or_default() };
                 let now = Utc::now().timestamp_millis();
                 let released = WriteLockRecord {
                     owner: next_owner,
@@ -10312,7 +10335,10 @@ fn ensure_write_lease_unlocked(
 
     let req_started = Instant::now();
     match try_claim_or_request_yield(&s3, &lock_key, &node_id, advertise_addr.as_deref(), ttl_ms) {
-        LeaseClaim::Claimed { etag, epoch } => {
+        LeaseClaim::Claimed { etag, epoch, clean } => {
+            if !clean {
+                inner.lock().unclean_takeover = true;
+            }
             if prev_lock >= ffi::SQLITE_LOCK_SHARED {
                 // This connection ALREADY holds `SHARED` (or `RESERVED`) — e.g., an autocommit
                 // write, `BEGIN IMMEDIATE`, or `BEGIN DEFERRED` whose SELECT hit SQLite's `PCache`!
@@ -11823,6 +11849,7 @@ impl DbInner {
             pager_reset_gen: 0,
             pending_ambiguous_flush: None,
             failed_commit_in_doubt: None,
+            unclean_takeover: false,
             fast_read: Arc::new(RwLock::new(FastReadState::default())),
             fast_read_hits: Arc::new(AtomicU64::new(0)),
         })
@@ -14706,6 +14733,7 @@ fn open_dynamic_uri_state(
         pager_reset_gen: 0,
         pending_ambiguous_flush: None,
         failed_commit_in_doubt: None,
+        unclean_takeover: false,
         fast_read: Arc::new(RwLock::new(FastReadState::default())),
         fast_read_hits: Arc::new(AtomicU64::new(0)),
     };
