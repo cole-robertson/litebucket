@@ -2102,7 +2102,16 @@ pub fn gc_expired_branches_with_store(
                 }
             }
             Err(S3Error::NotFound(_)) => {
-                // Orphaned pin for an already-deleted branch — safe to remove pin!
+                // The branch is gone, only its pin is left. Objects under its name belong to a small
+                // database that was put there since: it has no manifest before its first compaction.
+                if !dry_run {
+                    match store.delete_object(&pin_key) {
+                        Ok(()) => deleted_objects += 1,
+                        Err(S3Error::NotFound(_)) => {}
+                        Err(e) => return Err(VfsError::S3(e)),
+                    }
+                }
+                continue;
             }
             Err(e) => return Err(VfsError::S3(e)),
         }

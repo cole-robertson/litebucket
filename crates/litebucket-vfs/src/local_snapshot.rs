@@ -33,7 +33,7 @@ use rusqlite::{Connection, ffi};
 
 use crate::vfs::{VfsError, collect_schema_root_pages, open_local_sqlite_ro};
 use crate::wal_replicator::{
-    CommittedWal, WAL_HEADER_SIZE, WalHeader, normalize_page1_for_vfs, parse_committed_wal,
+    CommittedWal, WAL_HEADER_SIZE, WalHeader, normalize_page1_for_vfs, parse_committed_wal_up_to,
     wal_path_for,
 };
 
@@ -86,7 +86,7 @@ impl LocalSnapshot {
         let journal_mode: String = conn.query_row("PRAGMA journal_mode;", [], |r| r.get(0))?;
         let wal_mode = journal_mode.eq_ignore_ascii_case("wal");
         let schema_root_pages = collect_schema_root_pages(&conn);
-        let wal = if wal_mode { read_settled_wal(&wal_path_for(path), || {})? } else { None };
+        let wal = if wal_mode { read_settled_wal(path, || {})? } else { None };
 
         let file_len = main_file_len(&conn)?;
         let not_a_db = || fail("file is not an initialized SQLite database");
@@ -242,17 +242,36 @@ fn begin_read(conn: &Connection) -> Result<(), VfsError> {
 /// writer replaces the header before it overwrites the first frame. It cannot happen twice, because
 /// our read-mark keeps the new frames from being copied back.
 fn read_settled_wal(
-    wal_path: &Path,
+    db_path: &Path,
     mut after_read: impl FnMut(),
 ) -> Result<Option<CommittedWal>, VfsError> {
+    let wal_path = &wal_path_for(db_path);
     for _ in 0..3 {
+        let before = read_up_to(wal_path, WAL_HEADER_SIZE as u64)?;
+        let counted = if before.is_empty() { 0 } else { committed_wal_frames(db_path)? };
         let raw = read_up_to(wal_path, u64::MAX)?;
         after_read();
-        if raw[..raw.len().min(WAL_HEADER_SIZE)] == read_up_to(wal_path, WAL_HEADER_SIZE as u64)? {
-            return Ok(parse_committed_wal(&raw));
+        if raw.starts_with(&before) && before == read_up_to(wal_path, WAL_HEADER_SIZE as u64)? {
+            return Ok(parse_committed_wal_up_to(&raw, counted));
         }
     }
     Err(fail(format!("'{}' kept changing while it was being read", wal_path.display())))
+}
+
+/// How many frames of the WAL count as committed. Ask *before* reading them: what counts now is not
+/// overwritten until the WAL starts over.
+///
+/// The file can hold more. An app that is killed after it wrote a commit, and before it told the
+/// other connections in `-shm`, leaves a complete transaction. It counts once all connections are
+/// gone and the next one reads the whole WAL. But while one stays open, and ours does, it never
+/// counts, and the next commit overwrites it.
+pub(crate) fn committed_wal_frames(db_path: &Path) -> Result<usize, VfsError> {
+    let conn = open_local_sqlite_ro(db_path)?;
+    conn.busy_timeout(Duration::from_millis(250))?;
+    // SQLite looks for a WAL when it first reads. Without one, it answers -1 below.
+    conn.query_row("PRAGMA user_version;", [], |_| Ok(()))?;
+    let frames: i64 = conn.query_row("PRAGMA wal_checkpoint(NOOP);", [], |r| r.get(1))?;
+    Ok(frames.max(0) as usize)
 }
 
 /// The first `limit` bytes of a file, or nothing if there is no such file.
@@ -354,11 +373,10 @@ mod tests {
              CREATE TABLE t (v); INSERT INTO t VALUES (1); PRAGMA wal_checkpoint(PASSIVE);",
         )
         .unwrap();
-        let wal = wal_path_for(&db);
-        let old = read_settled_wal(&wal, || {}).unwrap().unwrap();
+        let old = read_settled_wal(&db, || {}).unwrap().unwrap();
 
         let mut reads = 0;
-        let new = read_settled_wal(&wal, || {
+        let new = read_settled_wal(&db, || {
             reads += 1;
             if reads == 1 {
                 app.execute_batch("UPDATE t SET v = 2;").unwrap();
@@ -372,7 +390,7 @@ mod tests {
         // Truncated to nothing.
         let mut reads = 0;
         app.execute_batch("PRAGMA wal_checkpoint(PASSIVE);").unwrap();
-        let none = read_settled_wal(&wal, || {
+        let none = read_settled_wal(&db, || {
             reads += 1;
             if reads == 1 {
                 app.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();

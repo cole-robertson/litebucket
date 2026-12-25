@@ -196,6 +196,12 @@ pub fn run_vfs_world(
                     trace.record(format!("step={step} interleaved_commit_ok {node_id} tag={tag} txid={}", db.current_txid()));
                 }
                 Err(_) => {
+                    // SQLite allows COMMIT to be run again after SQLITE_BUSY. The pages are gone.
+                    if db.conn().execute_batch("COMMIT").is_ok() {
+                        violations.push(format!(
+                            "FAILED_COMMIT_SAID_OK_WHEN_REPEATED step={step} node={node_id} tag={tag}"
+                        ));
+                    }
                     let _ = db.conn().execute_batch("ROLLBACK");
                     let was_fenced = db.was_fenced();
                     if was_fenced {

@@ -14,6 +14,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::AES_GCM_OVERHEAD;
+use crate::ltx::LTX_HEADER_SIZE;
 
 /// Default pages per immutable snapshot chunk: `4096 × 4096 B = 16 MB`.
 pub const DEFAULT_SNAPSHOT_CHUNK_PAGES: u32 = 4_096;
@@ -297,12 +298,16 @@ impl PageIndex {
             }
         }
         // 2. Any newly grown chunks beyond the previous chunk count, or any chunk whose
-        //    expected page_count changed (e.g. last chunk grew or shrunk via VACUUM).
+        //    expected page_count changed (e.g. last chunk grew or shrunk via VACUUM). `retain_up_to`
+        //    already corrected the page_count of a chunk that was cut off, but its object and its
+        //    checksum still have the old pages. `data_offset` tells: 4 bytes of index per page.
         for c in 0..total_chunks {
             let start_pg = c * target_chunk_pages + 1;
             let expected_pages = (commit_pages - start_pg + 1).min(target_chunk_pages);
             match self.chunks.get(c as usize) {
-                Some(existing) if existing.page_count == expected_pages => {}
+                Some(existing)
+                    if existing.page_count == expected_pages
+                        && existing.data_offset <= LTX_HEADER_SIZE as u64 + 4 * u64::from(expected_pages) => {}
                 _ => {
                     dirty.insert(c);
                 }

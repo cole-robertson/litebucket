@@ -34,7 +34,10 @@ jobs:
           --test clone_ttl
           --test default_vfs_local_ops
           --test edge_case_torture
+          --test failed_commit
           --test failed_reload
+          --test gc_spares_new_database
+          --test killed_mid_commit
           --test late_flush
           --test live_upload_consistency
           --test lost_commits
@@ -45,6 +48,7 @@ jobs:
           --test paused_writer
           --test replicator_late_put
           --test roadmap_features
+          --test shortened_database
           --test shutdown_drain
           --test stray_upload
           --test takeover
@@ -52,7 +56,7 @@ jobs:
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
   test-dst-mutants:
-    name: 11-World DST (550 seeds) & 26 Mutants
+    name: 11-World DST (550 seeds) & 28 Mutants
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -64,7 +68,7 @@ jobs:
         run: ./target/release/litebucket-sim run --world all
       - name: Replay the seeds that once found a bug
         run: ./target/release/litebucket-sim regressions
-      - name: Verify 26/26 fault-injection mutants killed
+      - name: Verify 28/28 fault-injection mutants killed
         run: ./target/release/litebucket-sim mutate --seeds 10
 
   test-node-sqlite:
