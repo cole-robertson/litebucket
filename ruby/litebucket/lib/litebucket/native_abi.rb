@@ -24,7 +24,8 @@ module LiteBucket
       def initialize(size)
         @size = size
         if BACKEND == :ffi
-          @buf = FFI::MemoryPointer.new(:char, size)
+          # Zeroing would touch every page of a large buffer that may stay mostly unused.
+          @buf = FFI::MemoryPointer.new(:char, size, size <= 1024 * 1024)
         else
           @buf = +"\0" * size
         end

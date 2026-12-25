@@ -25,7 +25,7 @@ jobs:
       - name: Clippy (-D warnings)
         run: cargo clippy -p litebucket-cas -p litebucket-vfs -p litebucket-ext -p litebucket-node -p litebucket --all-targets -- -D warnings
       - name: Unit & write-forwarding tests
-        run: cargo test -p litebucket-cas -p litebucket-vfs --lib -p litebucket-handoff -p litebucket
+        run: cargo test -p litebucket-cas -p litebucket-vfs --lib -p litebucket-ext -p litebucket-handoff -p litebucket
       - name: Integration, torture, roadmap, local-ops, shutdown drain & OS chaos tests
         run: cargo test -p litebucket-vfs --test shutdown_drain --test default_vfs_local_ops --test edge_case_torture --test roadmap_features --test multiprocess_os_chaos --test missing_branch_file
       - name: Rustdoc (-D warnings)
@@ -115,6 +115,7 @@ jobs:
         working-directory: ruby/litebucket
         run: |
           ruby -Ilib test/test_litebucket.rb
+          ruby -Ilib test/test_json_once.rb
           gem build litebucket.gemspec -o /tmp/litebucket-ci.gem
       - name: Start RustFS S3 container
         run: |

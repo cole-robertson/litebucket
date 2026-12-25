@@ -71,6 +71,137 @@ fn write_c_string_to_buf(s: &str, out_buf: *mut c_char, out_cap: usize) -> isize
     bytes.len() as isize
 }
 
+/// An answer that didn't fit the caller's buffer, kept until the caller collects it.
+struct ParkedAnswer {
+    ticket: u64,
+    call: Vec<u8>,
+    thread: std::thread::ThreadId,
+    parked_at: std::time::Instant,
+    json: String,
+}
+
+/// Oldest first. Process-wide, not thread-local: a language runtime may move its threads between
+/// two native calls.
+static PARKED_ANSWERS: Mutex<Vec<ParkedAnswer>> = Mutex::new(Vec::new());
+
+/// Limits for answers nobody collects (the caller was killed or gave up). A caller that does want
+/// its answer asks for it straight away.
+const MAX_PARKED_ANSWERS: usize = 256;
+const MAX_PARKED_FOR: std::time::Duration = std::time::Duration::from_secs(600);
+
+fn parked_answers() -> std::sync::MutexGuard<'static, Vec<ParkedAnswer>> {
+    PARKED_ANSWERS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// One call of an operation that answers in JSON. The operation runs once, however small the
+/// caller's buffer is: an answer that doesn't fit is parked.
+///
+/// Bindings from before `litebucket_take_result` react to a negative length by making the same call
+/// again with room for the answer. `answer_to_retry` recognises that call, so that it gets the
+/// parked answer and not a second run.
+struct JsonCall(Vec<u8>);
+
+impl JsonCall {
+    /// # Safety
+    /// Every pointer in `strings` must be null or a valid NUL-terminated C string.
+    unsafe fn new(name: &str, strings: &[*const c_char], numbers: &[i64]) -> Self {
+        let mut call = name.as_bytes().to_vec();
+        for &s in strings {
+            call.push(0);
+            if s.is_null() {
+                call.push(0xFF); // never occurs in UTF-8, so null differs from every string
+            } else {
+                call.extend_from_slice(unsafe { CStr::from_ptr(s) }.to_bytes());
+            }
+        }
+        call.push(0);
+        for n in numbers {
+            call.extend_from_slice(&n.to_le_bytes());
+        }
+        Self(call)
+    }
+
+    fn answer_to_retry(&self, out_buf: *mut c_char, out_cap: usize) -> Option<isize> {
+        if out_buf.is_null() {
+            return None;
+        }
+        let thread = std::thread::current().id();
+        let mut parked = parked_answers();
+        // Old bindings ask for the size they were told, plus 0 to 16 bytes. A first call passes a
+        // smaller buffer than that, or a much larger one.
+        let found = parked.iter().rposition(|p| {
+            let needed = p.json.len() + 1;
+            p.thread == thread && (needed..=needed + 64).contains(&out_cap) && p.call == self.0
+        })?;
+        let answer = parked.remove(found);
+        drop(parked);
+        Some(write_c_string_to_buf(&answer.json, out_buf, out_cap))
+    }
+
+    fn answer(self, json: String, out_buf: *mut c_char, out_cap: usize) -> isize {
+        let written = write_c_string_to_buf(&json, out_buf, out_cap);
+        if written >= 0 {
+            return written;
+        }
+        static NEXT_TICKET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let ticket = NEXT_TICKET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if write_c_string_to_buf(&ticket.to_string(), out_buf, out_cap) < 0
+            && !out_buf.is_null()
+            && out_cap > 0
+        {
+            unsafe { *out_buf = 0 };
+        }
+        let mut parked = parked_answers();
+        parked.retain(|p| p.parked_at.elapsed() < MAX_PARKED_FOR);
+        if parked.len() >= MAX_PARKED_ANSWERS {
+            parked.remove(0);
+        }
+        parked.push(ParkedAnswer {
+            ticket,
+            call: self.0,
+            thread: std::thread::current().id(),
+            parked_at: std::time::Instant::now(),
+            json,
+        });
+        written
+    }
+}
+
+/// C-ABI export collecting the answer of an operation that has finished but returned
+/// `-(needed_bytes)`, because its answer didn't fit `out_buf`. Such an operation leaves a ticket in
+/// `out_buf` (NUL-terminated): pass it here, from any thread, with a buffer of `needed_bytes`.
+/// Calling the operation again instead would be asking for a second run.
+///
+/// Returns the byte length written, `-(needed_bytes)` if `out_cap` is still too small (the answer
+/// stays), or `-1` for an unknown ticket: collected before, or dropped because it was left for 10
+/// minutes or 256 others came after it.
+///
+/// # Safety
+/// `ticket` must be null or a valid NUL-terminated C string, outside `out_buf`. If `out_buf` is
+/// non-null, it must point to a writable buffer of at least `out_cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn litebucket_take_result(
+    ticket: *const c_char,
+    out_buf: *mut c_char,
+    out_cap: usize,
+) -> isize {
+    ffi_catch(-1, || {
+        if ticket.is_null() {
+            return -1;
+        }
+        let ticket = unsafe { CStr::from_ptr(ticket) }.to_str().ok().and_then(|t| t.parse().ok());
+        let mut parked = parked_answers();
+        let Some(found) = parked.iter().position(|p| Some(p.ticket) == ticket) else {
+            return -1;
+        };
+        let written = write_c_string_to_buf(&parked[found].json, out_buf, out_cap);
+        if written >= 0 {
+            parked.remove(found);
+        }
+        written
+    })
+}
+
 /// Fast (~50 ns) C-ABI lookup for in-process write-forwarding middleware in Ruby (`Fiddle`),
 /// Python (`ctypes`), PHP (`FFI`), or Node.
 ///
@@ -400,6 +531,10 @@ pub unsafe extern "C" fn litebucket_last_error(out_buf: *mut c_char, out_cap: us
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn litebucket_doctor(out_buf: *mut c_char, out_cap: usize) -> isize {
     ffi_catch(-1, || {
+        let call = unsafe { JsonCall::new("doctor", &[], &[]) };
+        if let Some(len) = call.answer_to_retry(out_buf, out_cap) {
+            return len;
+        }
         let json = match litebucket_cas::S3Config::from_env()
             .and_then(litebucket_cas::BlockingS3Client::new)
         {
@@ -415,7 +550,7 @@ pub unsafe extern "C" fn litebucket_doctor(out_buf: *mut c_char, out_cap: usize)
             })
             .to_string(),
         };
-        write_c_string_to_buf(&json, out_buf, out_cap)
+        call.answer(json, out_buf, out_cap)
     })
 }
 
@@ -526,7 +661,12 @@ unsafe fn litebucket_replicate_start_inner(
 ) -> i64 {
     let write_err = |msg: &str| {
         if !out_err_buf.is_null() && out_err_cap > 0 {
-            let _ = write_c_string_to_buf(msg, out_err_buf, out_err_cap);
+            // Half a message beats none: this call can't be repeated for a bigger buffer.
+            let mut end = msg.len().min(out_err_cap - 1);
+            while !msg.is_char_boundary(end) {
+                end -= 1;
+            }
+            let _ = write_c_string_to_buf(&msg[..end], out_err_buf, out_err_cap);
         }
     };
     if config_json.is_null() {
@@ -1052,6 +1192,12 @@ pub unsafe extern "C" fn litebucket_branch_with_ttl(
     out_cap: usize,
 ) -> isize {
     ffi_catch(-1, || {
+        let call = unsafe {
+            JsonCall::new("branch_with_ttl", &[from_prefix, to_prefix], &[copy.into(), force.into(), ttl_secs as i64])
+        };
+        if let Some(len) = call.answer_to_retry(out_buf, out_cap) {
+            return len;
+        }
         if from_prefix.is_null() || to_prefix.is_null() {
             let err = serde_json::json!({ "ok": false, "error": "from_prefix and to_prefix are required" }).to_string();
             return write_c_string_to_buf(&err, out_buf, out_cap);
@@ -1115,7 +1261,7 @@ pub unsafe extern "C" fn litebucket_branch_with_ttl(
             }
             Err(e) => serde_json::json!({ "ok": false, "error": e }).to_string(),
         };
-        write_c_string_to_buf(&json, out_buf, out_cap)
+        call.answer(json, out_buf, out_cap)
     })
 }
 
@@ -1133,6 +1279,10 @@ pub unsafe extern "C" fn litebucket_gc_branches(
     out_cap: usize,
 ) -> isize {
     ffi_catch(-1, || {
+        let call = unsafe { JsonCall::new("gc_branches", &[parent_prefix], &[dry_run.into()]) };
+        if let Some(len) = call.answer_to_retry(out_buf, out_cap) {
+            return len;
+        }
         let parent_opt = if parent_prefix.is_null() {
             None
         } else {
@@ -1168,7 +1318,7 @@ pub unsafe extern "C" fn litebucket_gc_branches(
             }
             Err(e) => serde_json::json!({ "ok": false, "error": e }).to_string(),
         };
-        write_c_string_to_buf(&json, out_buf, out_cap)
+        call.answer(json, out_buf, out_cap)
     })
 }
 
@@ -1186,6 +1336,12 @@ pub unsafe extern "C" fn litebucket_diff_prefixes(
     out_cap: usize,
 ) -> isize {
     ffi_catch(-1, || {
+        let call = unsafe {
+            JsonCall::new("diff_prefixes", &[base_prefix, branch_prefix], &[include_tables.into()])
+        };
+        if let Some(len) = call.answer_to_retry(out_buf, out_cap) {
+            return len;
+        }
         if base_prefix.is_null() || branch_prefix.is_null() {
             let err = serde_json::json!({ "ok": false, "error": "base_prefix and branch_prefix are required" }).to_string();
             return write_c_string_to_buf(&err, out_buf, out_cap);
@@ -1230,7 +1386,7 @@ pub unsafe extern "C" fn litebucket_diff_prefixes(
             }
             Err(e) => serde_json::json!({ "ok": false, "error": e }).to_string(),
         };
-        write_c_string_to_buf(&json, out_buf, out_cap)
+        call.answer(json, out_buf, out_cap)
     })
 }
 
@@ -1250,6 +1406,16 @@ pub unsafe extern "C" fn litebucket_promote_branch(
     out_cap: usize,
 ) -> isize {
     ffi_catch(-1, || {
+        let call = unsafe {
+            JsonCall::new(
+                "promote_branch",
+                &[branch_prefix, target_prefix],
+                &[expect_target_txid, force.into()],
+            )
+        };
+        if let Some(len) = call.answer_to_retry(out_buf, out_cap) {
+            return len;
+        }
         if branch_prefix.is_null() || target_prefix.is_null() {
             let err = serde_json::json!({ "ok": false, "error": "branch_prefix and target_prefix are required" }).to_string();
             return write_c_string_to_buf(&err, out_buf, out_cap);
@@ -1296,7 +1462,7 @@ pub unsafe extern "C" fn litebucket_promote_branch(
             }
             Err(e) => serde_json::json!({ "ok": false, "error": e }).to_string(),
         };
-        write_c_string_to_buf(&json, out_buf, out_cap)
+        call.answer(json, out_buf, out_cap)
     })
 }
 
@@ -1314,6 +1480,10 @@ pub unsafe extern "C" fn litebucket_set_branch_ttl(
     out_cap: usize,
 ) -> isize {
     ffi_catch(-1, || {
+        let call = unsafe { JsonCall::new("set_branch_ttl", &[prefix], &[ttl_secs as i64]) };
+        if let Some(len) = call.answer_to_retry(out_buf, out_cap) {
+            return len;
+        }
         if prefix.is_null() {
             let err = serde_json::json!({ "ok": false, "error": "prefix is required" }).to_string();
             return write_c_string_to_buf(&err, out_buf, out_cap);
@@ -1347,7 +1517,7 @@ pub unsafe extern "C" fn litebucket_set_branch_ttl(
             }
             Err(e) => serde_json::json!({ "ok": false, "error": e }).to_string(),
         };
-        write_c_string_to_buf(&json, out_buf, out_cap)
+        call.answer(json, out_buf, out_cap)
     })
 }
 
@@ -1368,6 +1538,16 @@ pub unsafe extern "C" fn litebucket_diff_prefixes_rows(
     out_cap: usize,
 ) -> isize {
     ffi_catch(-1, || {
+        let call = unsafe {
+            JsonCall::new(
+                "diff_prefixes_rows",
+                &[base_prefix, branch_prefix],
+                &[include_tables.into(), include_rows.into(), max_rows_per_table as i64],
+            )
+        };
+        if let Some(len) = call.answer_to_retry(out_buf, out_cap) {
+            return len;
+        }
         if base_prefix.is_null() || branch_prefix.is_null() {
             let err = serde_json::json!({ "ok": false, "error": "base_prefix and branch_prefix are required" }).to_string();
             return write_c_string_to_buf(&err, out_buf, out_cap);
@@ -1414,7 +1594,7 @@ pub unsafe extern "C" fn litebucket_diff_prefixes_rows(
             }
             Err(e) => serde_json::json!({ "ok": false, "error": e }).to_string(),
         };
-        write_c_string_to_buf(&json, out_buf, out_cap)
+        call.answer(json, out_buf, out_cap)
     })
 }
 
@@ -1436,6 +1616,16 @@ pub unsafe extern "C" fn litebucket_merge_branch(
     out_cap: usize,
 ) -> isize {
     ffi_catch(-1, || {
+        let call = unsafe {
+            JsonCall::new(
+                "merge_branch",
+                &[branch_prefix, target_prefix, conflict_policy],
+                &[base_txid, dry_run.into()],
+            )
+        };
+        if let Some(len) = call.answer_to_retry(out_buf, out_cap) {
+            return len;
+        }
         if branch_prefix.is_null() || target_prefix.is_null() {
             let err = serde_json::json!({ "ok": false, "error": "branch_prefix and target_prefix are required" }).to_string();
             return write_c_string_to_buf(&err, out_buf, out_cap);
@@ -1497,7 +1687,7 @@ pub unsafe extern "C" fn litebucket_merge_branch(
             }
             Err(e) => serde_json::json!({ "ok": false, "error": e }).to_string(),
         };
-        write_c_string_to_buf(&json, out_buf, out_cap)
+        call.answer(json, out_buf, out_cap)
     })
 }
 
@@ -1560,8 +1750,8 @@ fn parse_logical_merge_opts_json(
     })
 }
 
-// Keep mutating replies tiny. The adapters may repeat a read when resizing
-// their output buffer, so URL and diff lookups are separate, read-only ops.
+// Keep mutating replies tiny: with a library from before `litebucket_take_result`, an adapter
+// repeats a call whose reply didn't fit. So URL and diff lookups are separate, read-only ops.
 fn overlay_op(
     op: &str,
     path: &std::path::Path,
@@ -1634,6 +1824,10 @@ pub unsafe extern "C" fn litebucket_local_op(
     out_cap: usize,
 ) -> isize {
     ffi_catch(-1, || {
+        let call = unsafe { JsonCall::new("local_op", &[req_json], &[]) };
+        if let Some(len) = call.answer_to_retry(out_buf, out_cap) {
+            return len;
+        }
         if req_json.is_null() {
             let err = serde_json::json!({ "ok": false, "error": "req_json is required" }).to_string();
             return write_c_string_to_buf(&err, out_buf, out_cap);
@@ -2065,7 +2259,7 @@ pub unsafe extern "C" fn litebucket_local_op(
             Ok(data) => serde_json::json!({ "ok": true, "data": data }).to_string(),
             Err(e) => serde_json::json!({ "ok": false, "error": e }).to_string(),
         };
-        write_c_string_to_buf(&json, out_buf, out_cap)
+        call.answer(json, out_buf, out_cap)
     })
 }
 
@@ -2082,6 +2276,10 @@ pub unsafe extern "C" fn litebucket_merge_branch_opts(
     out_cap: usize,
 ) -> isize {
     ffi_catch(-1, || {
+        let call = unsafe { JsonCall::new("merge_branch_opts", &[req_json], &[]) };
+        if let Some(len) = call.answer_to_retry(out_buf, out_cap) {
+            return len;
+        }
         if req_json.is_null() {
             let err = serde_json::json!({ "ok": false, "error": "req_json is required" }).to_string();
             return write_c_string_to_buf(&err, out_buf, out_cap);
@@ -2144,6 +2342,117 @@ pub unsafe extern "C" fn litebucket_merge_branch_opts(
             }
             Err(e) => serde_json::json!({ "ok": false, "error": e }).to_string(),
         };
-        write_c_string_to_buf(&json, out_buf, out_cap)
+        call.answer(json, out_buf, out_cap)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+
+    /// An operation with a side effect: every run appends to `runs` and answers with the run's number.
+    fn op(name: &str, runs: &Mutex<u32>, out: &mut [u8]) -> isize {
+        let name = CString::new(name).unwrap();
+        let (buf, cap) = (out.as_mut_ptr().cast::<c_char>(), out.len());
+        let call = unsafe { JsonCall::new("op", &[name.as_ptr(), std::ptr::null()], &[7]) };
+        if let Some(len) = call.answer_to_retry(buf, cap) {
+            return len;
+        }
+        let mut runs = runs.lock().unwrap();
+        *runs += 1;
+        call.answer(format!("run {} {}", *runs, "é".repeat(100)), buf, cap)
+    }
+
+    fn take(ticket: &[u8], cap: usize) -> Result<String, isize> {
+        let mut out = vec![0u8; cap];
+        let len = unsafe {
+            litebucket_take_result(ticket.as_ptr().cast(), out.as_mut_ptr().cast(), out.len())
+        };
+        if len < 0 {
+            return Err(len);
+        }
+        out.truncate(len as usize);
+        Ok(String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn a_ticket_collects_the_answer_once_from_any_thread() {
+        let runs = Mutex::new(0);
+        let mut small = [1u8; 64];
+        let needed = -op("ticket", &runs, &mut small);
+        assert!(needed > 64);
+
+        assert_eq!(take(&small, 64), Err(-needed), "too small again: the answer stays");
+        let answer = std::thread::spawn(move || take(&small, needed as usize)).join().unwrap();
+        assert!(answer.unwrap().starts_with("run 1 "));
+        assert_eq!(take(&small, needed as usize), Err(-1));
+        assert_eq!(*runs.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn answers_in_flight_dont_mix() {
+        let runs = Mutex::new(0);
+        let (mut a, mut b) = ([0u8; 64], [0u8; 64]);
+        let needed = -op("same call", &runs, &mut a) as usize;
+        op("same call", &runs, &mut b); // before the first answer was collected
+        assert!(take(&b, needed).unwrap().starts_with("run 2 "));
+        assert!(take(&a, needed).unwrap().starts_with("run 1 "));
+    }
+
+    #[test]
+    fn an_old_bindings_retry_gets_the_answer_and_a_new_call_runs() {
+        let runs = Mutex::new(0);
+        let mut small = [0u8; 64];
+        let needed = -op("retry", &runs, &mut small) as usize;
+        for (other, cap) in [("another call", needed), ("retry", needed + 4096)] {
+            let before = *runs.lock().unwrap();
+            assert!(op(other, &runs, &mut vec![0u8; cap]) > 0);
+            assert_eq!(*runs.lock().unwrap(), before + 1, "{other} with {cap} bytes is no retry");
+        }
+        let elsewhere = std::thread::scope(|s| {
+            s.spawn(|| op("retry", &runs, &mut vec![0u8; needed])).join().unwrap()
+        });
+        assert!(elsewhere > 0);
+        assert_eq!(*runs.lock().unwrap(), 4, "another thread's call is no retry");
+
+        // The Ruby gem asks for one byte more than it needs.
+        let mut out = vec![0u8; needed + 1];
+        let len = op("retry", &runs, &mut out) as usize;
+        assert!(std::str::from_utf8(&out[..len]).unwrap().starts_with("run 1 "));
+        assert_eq!(*runs.lock().unwrap(), 4);
+        op("retry", &runs, &mut out);
+        assert_eq!(*runs.lock().unwrap(), 5, "the answer was handed out already");
+    }
+
+    #[test]
+    fn a_buffer_without_room_for_a_ticket_is_left_empty() {
+        let runs = Mutex::new(0);
+        let mut one = [1u8; 1];
+        let needed = -op("one byte", &runs, &mut one) as usize;
+        assert_eq!(one, [0]);
+        assert_eq!(take(&one, needed), Err(-1));
+        assert_eq!(unsafe { litebucket_take_result(std::ptr::null(), std::ptr::null_mut(), 0) }, -1);
+        let retry = CString::new("one byte").unwrap();
+        let call = unsafe { JsonCall::new("op", &[retry.as_ptr(), std::ptr::null()], &[7]) };
+        assert_eq!(call.answer_to_retry(std::ptr::null_mut(), needed), None, "nowhere to put it");
+        // Nothing but a real retry can get at it.
+        assert!(op("one byte", &runs, &mut vec![0u8; needed]) > 0);
+        assert_eq!(*runs.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn a_failed_start_says_why_in_whatever_room_there_is() {
+        let config = CString::new(format!(r#"{{"dbs": "{}"}}"#, "é".repeat(200))).unwrap();
+        for cap in [1usize, 40, 41, 42, 4096] {
+            let mut out = vec![1u8; cap];
+            let id = unsafe {
+                litebucket_replicate_start(config.as_ptr(), out.as_mut_ptr().cast(), out.len())
+            };
+            assert_eq!(id, -1);
+            let msg = CStr::from_bytes_until_nul(&out).unwrap().to_str().unwrap();
+            assert!("invalid replicate config JSON".starts_with(&msg[..msg.len().min(29)]), "{msg}");
+            assert!(msg.len() + 3 > cap.min(60), "{msg}");
+        }
+    }
 }
