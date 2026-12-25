@@ -2618,19 +2618,20 @@ where
     Fut: std::future::Future<Output = laravel::Result<T>>,
 {
     let target = prefix.into();
-    // `f` commits on a pool thread and other requests flush too, so the flush alone can't tell
-    // whether the commit it finds nothing left of was ours.
+    // `f` commits on a pool thread and other requests flush too, so the flush can't tell which commits
+    // were ours. It can tell whether any was lost since now.
     let losses = litebucket_vfs::lost_commits_for_prefix(&target);
     let result = f().await?;
-    let losses_now = tokio::task::spawn_blocking(move || {
-        flush_prefix(&target).map(|_| litebucket_vfs::lost_commits_for_prefix(&target))
-    })
-    .await
-    .map_err(|e| laravel::Error::msg(format!("litebucket flush task failed: {e}")))?
-    .map_err(|e| laravel::Error::msg(format!("litebucket durable flush failed: {e}")))?;
-    if losses_now != losses {
-        return Err(laravel::Error::msg("litebucket durable flush failed: a commit was lost to another writer"));
-    }
+    tokio::task::spawn_blocking(move || litebucket_vfs::flush_prefix_since(&target, losses))
+        .await
+        .map_err(|e| laravel::Error::msg(format!("litebucket flush task failed: {e}")))?
+        .map_err(|e| match e {
+            // Not `{e}`: it says "412", so `with_retry` would run `f` again, whose own commits may be safe.
+            litebucket_vfs::VfsError::Fenced => {
+                laravel::Error::msg("litebucket durable flush failed: a commit was lost to another writer")
+            }
+            e => laravel::Error::msg(format!("litebucket durable flush failed: {e}")),
+        })?;
     Ok(result)
 }
 
@@ -5721,7 +5722,7 @@ mod tests {
         })
         .await;
         let error = result.expect_err("the first transaction is gone").to_string();
-        assert!(error.contains("durable flush failed"), "{error}");
+        assert!(error.contains("a commit was lost") && !error.contains("412"), "{error}");
     }
 
     /// A commit that nobody flushed is lost. The next durable request is somebody else's, and its own

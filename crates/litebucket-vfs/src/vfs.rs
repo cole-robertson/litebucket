@@ -8145,9 +8145,8 @@ fn losses_by_prefix() -> &'static Mutex<HashMap<String, u64>> {
 
 /// How often this process has lost batched commits of the database at `prefix` to another writer.
 ///
-/// For callers that commit on one thread and flush on another: read it before the first write and
-/// again after the flush. If it went up, a commit in between may be lost, even if the flush had
-/// nothing left to upload and returned `Ok`.
+/// For callers that commit on one thread and flush on another: read it before the first write, and pass
+/// it to [`flush_prefix_since`].
 pub fn lost_commits_for_prefix(prefix: &str) -> u64 {
     losses_by_prefix().lock().get(prefix.trim_matches('/')).copied().unwrap_or(0)
 }
@@ -8231,6 +8230,8 @@ fn flush_and_confirm(
     }
     Ok(uploaded)
 }
+
+type FlushDb = fn(&Arc<Mutex<DbInner>>) -> Result<bool, VfsError>;
 
 /// [`flush_and_confirm`] for a caller that names the database and not its connection.
 ///
@@ -11128,9 +11129,26 @@ pub fn flush_staged_dbs() -> usize {
 /// matched or it had nothing staged.
 ///
 /// Fails with [`VfsError::Fenced`] if a commit that this thread made to the database since its last
-/// flush was lost to another writer. If you flush on another thread than you commit on, also compare
-/// [`lost_commits_for_prefix`]: this call then reports a loss only to the first caller.
+/// flush was lost to another writer. If you flush on another thread than you commit on, use
+/// [`flush_prefix_since`]: this call then reports a loss only to the first caller.
 pub fn flush_prefix(prefix: &str) -> Result<bool, VfsError> {
+    flush_prefix_with(prefix, flush_db_and_confirm)
+}
+
+/// [`flush_prefix`] for callers that commit and flush on different threads. `losses` is what
+/// [`lost_commits_for_prefix`] returned before the first commit.
+///
+/// Fails with [`VfsError::Fenced`] if any commit to the database was lost since then. It may have been
+/// somebody else's. Older losses are not this caller's, and stay for a flush that has to report them.
+pub fn flush_prefix_since(prefix: &str, losses: u64) -> Result<bool, VfsError> {
+    let flushed = flush_prefix_with(prefix, |db| flush_and_confirm(db, None))?;
+    if lost_commits_for_prefix(prefix) != losses {
+        return Err(VfsError::Fenced);
+    }
+    Ok(flushed)
+}
+
+fn flush_prefix_with(prefix: &str, flush: FlushDb) -> Result<bool, VfsError> {
     let clean = prefix.trim_matches('/');
     let arcs: Vec<Arc<Mutex<DbInner>>> = {
         let mut list = open_dbs().lock();
@@ -11143,7 +11161,7 @@ pub fn flush_prefix(prefix: &str) -> Result<bool, VfsError> {
     let mut flushed_any = false;
     let mut failure = None;
     for arc in arcs {
-        match flush_db_and_confirm(&arc) {
+        match flush(&arc) {
             Ok(flushed) => flushed_any |= flushed,
             Err(e) => failure = failure.or(Some(e)),
         }
@@ -11559,8 +11577,6 @@ pub fn begin_shutdown_drain() -> usize {
     }
     flushed
 }
-
-type FlushDb = fn(&Arc<Mutex<DbInner>>) -> Result<bool, VfsError>;
 
 fn flush_all_open_dbs_inner(flush: FlushDb) -> (usize, Vec<(String, VfsError)>) {
     let arcs: Vec<Arc<Mutex<DbInner>>> = {

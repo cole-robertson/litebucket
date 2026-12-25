@@ -85,7 +85,7 @@ pub use vfs::{
     current_write_owner_addr, current_write_owner_addr_or_probe,
     current_write_owner_addr_or_probe_with_store, decode_bookmark, default_vfs_defaults,
     effective_txid_for_prefix, encode_bookmark, flush_all_open_dbs, flush_prefix,
-    flush_staged_dbs, flush_staged_prefix_or_all, invalidate_cached_write_owner,
+    flush_prefix_since, flush_staged_dbs, flush_staged_prefix_or_all, invalidate_cached_write_owner,
     invalidate_prefetched_prefix, is_draining, last_vfs_error, lost_commits_for_prefix,
     notify_remote_commit,
     pull_sqlite_file, pull_sqlite_file_with_store, pull_sqlite_file_with_store_opts,
