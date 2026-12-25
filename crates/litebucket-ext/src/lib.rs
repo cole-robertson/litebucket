@@ -793,7 +793,7 @@ unsafe fn replicate_start_here(
                                 &prefix,
                                 &target.path,
                                 key,
-                                false,
+                                true,
                             ) {
                                 Ok(_) => {}
                                 Err(litebucket_vfs::VfsError::S3(
