@@ -175,4 +175,39 @@ mod tests {
         assert!(s1.authorization.contains("SignedHeaders=host;if-none-match;x-amz-content-sha256;x-amz-date;x-amz-security-token"));
         assert_eq!(s1.amz_date, "20261201T120000Z");
     }
+
+    /// Which SHA-256 code runs depends on the CPU. Stored digests must not. Expected values come from
+    /// FIPS 180-2, RFC 4231 and, for the lengths around each block boundary, Python's hashlib.
+    #[test]
+    fn sha256_matches_known_vectors_on_every_cpu() {
+        let hash = |data: &[u8]| hex::encode(Sha256::digest(data));
+        assert_eq!(hash(b""), EMPTY_SHA256_HEX);
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        let million = vec![b'a'; 1_000_000];
+        let million_hex = "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0";
+        assert_eq!(sha256_hex(&million), million_hex);
+        // The same bytes in uneven pieces, as files and changesets are hashed.
+        let mut pieces = Sha256::new();
+        million.chunks(1021).for_each(|c| pieces.update(c));
+        assert_eq!(hex::encode(pieces.finalize()), million_hex);
+
+        let data: Vec<u8> = (0..300usize).map(|i| (i * 7 + i / 256) as u8).collect();
+        let mut all = Sha256::new();
+        (0..300).for_each(|n| all.update(Sha256::digest(&data[..n])));
+        assert_eq!(
+            hex::encode(all.finalize()),
+            "8133bea06a9979f7bff0426d07c426a13c1e2d346abb91ffc80f8c5ad7a0c5c3"
+        );
+        assert_eq!(
+            hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?"),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+    }
 }

@@ -1,0 +1,85 @@
+{
+  "format_version": 1,
+  "base_rev_id": "rev-001a2ace86dc5-db6a3c7a",
+  "source_rev_id": "rev-001a2ace9c978-607e3ae2",
+  "source_sha256": "cd588dfdb20e2bae8c6b6517ed860964e28499b269ac429304f0676a453456d9",
+  "binding": {
+    "target_branch": "main",
+    "target_head_rev_id": "rev-001a2ace86dc5-db6a3c7a",
+    "target_head_sha256": "629f4537aa030cd93ff8f52e43418f68ad95dba6202cc82976d92dd166074c19",
+    "apply_mode": "reconcile",
+    "policy": "fail",
+    "granularity": "column"
+  },
+  "tables_to_create": [],
+  "tables_to_drop": [],
+  "table_changes": [
+    {
+      "table": "invoice",
+      "columns": [
+        "id",
+        "customer",
+        "cents",
+        "rate",
+        "note"
+      ],
+      "pk_columns": [
+        "id"
+      ],
+      "uses_rowid": false,
+      "inserts": [
+        {
+          "cents": 7,
+          "customer": "Dee",
+          "id": 4,
+          "note": {
+            "$blob_b64": "AQ=="
+          },
+          "rate": 2.5
+        }
+      ],
+      "updates": [
+        {
+          "pk": {
+            "id": 1
+          },
+          "before": {
+            "cents": 1200,
+            "customer": "Ådalen",
+            "id": 1,
+            "note": {
+              "$blob_b64": "AP8="
+            },
+            "rate": 0.25
+          },
+          "after": {
+            "cents": 1300,
+            "customer": "Ådalen",
+            "id": 1,
+            "note": {
+              "$blob_b64": "AP8="
+            },
+            "rate": 0.25
+          },
+          "changed_columns": [
+            "cents"
+          ]
+        }
+      ],
+      "deletes": [
+        {
+          "cents": 99,
+          "customer": "Bay",
+          "id": 2,
+          "note": null,
+          "rate": null
+        }
+      ]
+    }
+  ],
+  "rows_inserted": 1,
+  "rows_updated": 1,
+  "rows_deleted": 1,
+  "invertible": true,
+  "changeset_sha256": "23150437168e91e0d5828b3a6648d26c497f35c00e2ac0e825e754379d6f9cc2"
+}
