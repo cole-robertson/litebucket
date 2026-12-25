@@ -39,6 +39,7 @@ use crate::ltx::{
 };
 use crate::ops::discover_remote_head_with_store;
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, SnapshotChunk};
+use crate::vfs::history::replace_manifest;
 use crate::vfs::{
     DEFAULT_HOTLIST_MAX_PAGES, S3SqliteDb, S3VfsOptions, SnapshotManifest, VfsError,
     build_and_upload_boot_pack, collect_schema_root_pages, encode_hot_page_ranges,
@@ -2535,7 +2536,12 @@ impl WalReplicator {
                         .map(|m| m.snapshot_txid)
                         .unwrap_or(0);
                     if target_txid > cur_txid {
-                        let _ = self.store.put_if_match(&mkey, manifest_json, &existing.etag);
+                        let _ = replace_manifest(
+                            self.store.as_ref(),
+                            &mkey,
+                            &existing,
+                            manifest_json,
+                        );
                     }
                 }
                 Err(S3Error::NotFound(_)) => {

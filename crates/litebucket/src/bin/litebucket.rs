@@ -33,7 +33,8 @@ use litebucket_vfs::{
     import_litestream_s3_with_store, inspect_prefix_with_store, list_ltx_history,
     parse_litebucket_url, parse_pitr_timestamp, poll_cdc_events_with_store,
     pull_sqlite_file_with_store_opts, push_sqlite_file_with_options, read_redact_sql,
-    rekey_prefix_with_store, repair_prefix_with_store_opts, resolve_txid_at_timestamp,
+    recover_history_with_store, rekey_prefix_with_store, repair_prefix_with_store_opts,
+    resolve_txid_at_timestamp,
     restore_in_place_with_store, shred_prefix_with_store, verify_prefix_streaming_with_store,
 };
 use std::sync::Arc;
@@ -97,6 +98,7 @@ CLOUD OBJECT STORAGE & OPTIONAL S3/R2 DURABILITY:
   litebucket verify    [--prefix <prefix>] [--deep] [--sample-pages <N>]
   litebucket import-litestream --from <dir|s3-prefix> --to <prefix> [--txid <N>] [--force]
   litebucket repair    [--prefix <prefix>]
+  litebucket recover-history [--prefix <prefix>]
   litebucket history   [--prefix <prefix>] [--limit <N>]
   litebucket pull      [--prefix <prefix>] [--txid <N> | --at <ISO8601|-5m>] -o <out.sqlite3>
   litebucket push      [--prefix <prefix>] [--quick-check] [--force] <local.sqlite3>
@@ -187,6 +189,7 @@ async fn main() -> ExitCode {
         "bench" => cmd_bench(&args[1..]).await,
         "verify" => cmd_verify(&args[1..]).await,
         "repair" => cmd_repair(&args[1..]).await,
+        "recover-history" => cmd_recover_history(&args[1..]).await,
         "compact" => cmd_compact(&args[1..]).await,
         "history" => cmd_history(&args[1..]).await,
         "pitr" => cmd_pitr(&args[1..]).await,
@@ -1052,6 +1055,22 @@ async fn cmd_repair(args: &[String]) -> Result<u8, Box<dyn std::error::Error + S
 
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(if report["ok"].as_bool().unwrap_or(false) { 0 } else { 1 })
+}
+
+/// Make history restorable again that an older release cut by deleting its first frames.
+async fn cmd_recover_history(
+    args: &[String],
+) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
+    let s3_cfg = S3Config::from_env()?;
+    let prefix = default_prefix(args);
+    let key = resolve_encryption_key(args)?;
+    let report = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let store = Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
+        recover_history_with_store(store, &prefix, key).map_err(|e| e.to_string())
+    })
+    .await??;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(0)
 }
 
 async fn cmd_compact(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {

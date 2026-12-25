@@ -286,6 +286,20 @@ impl PageIndex {
         }
     }
 
+    /// Make the next compaction write every chunk anew instead of carrying some over.
+    pub fn rewrite_all_chunks(&mut self) {
+        for c in 0..self.chunks.len() as u32 {
+            let pg = c * self.chunk_pages + 1;
+            if !self.overlay.contains_key(&pg)
+                && let Some(l) = self.get(pg)
+            {
+                self.insert_overlay(
+                    pg, &l.key, l.start, l.min_txid, l.txid, l.encrypted, l.is_snapshot,
+                );
+            }
+        }
+    }
+
     /// Compute the exact minimal set of `chunk_idx` values that need rewriting during incremental
     /// compaction to bring the base snapshot chunks cleanly up to `commit_pages`.
     pub fn dirty_chunk_indices(&self, commit_pages: u32, target_chunk_pages: u32) -> BTreeSet<u32> {
