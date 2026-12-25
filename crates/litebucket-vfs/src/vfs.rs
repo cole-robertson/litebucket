@@ -22746,4 +22746,68 @@ mod tests {
         assert!(!libc::WIFSIGNALED(status), "the child waited for the parent's lock");
         assert_eq!(libc::WEXITSTATUS(status), 0, "the child was not refused");
     }
+
+    /// An application goes through a result set and changes each row on the same connection, one commit
+    /// per row. Returns the rows it saw, or what stopped it.
+    fn change_while_reading(conn: &Connection, change: &str) -> Result<Vec<(i64, String)>, String> {
+        let mut stmt = conn.prepare("SELECT id, v FROM t WHERE id <= 300 ORDER BY id").unwrap();
+        let mut query = stmt.query([]).unwrap();
+        let mut seen = Vec::new();
+        while let Some(row) = query.next().map_err(|e| format!("reading after {}: {e}", seen.len()))? {
+            let id: i64 = row.get(0).unwrap();
+            seen.push((id, row.get(1).unwrap()));
+            conn.execute(change, [id]).map_err(|e| format!("change {}: {e}", seen.len()))?;
+        }
+        Ok(seen)
+    }
+
+    /// Plain SQLite allows it, and gives the same rows and the same table.
+    #[test]
+    fn a_connection_writes_while_its_own_query_is_open() {
+        let table = "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);
+             WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 400)
+             INSERT INTO t SELECT i, printf('%0400d', i) FROM s;";
+        let all = |conn: &Connection| {
+            let sum = "SELECT count(*), group_concat(id || v) FROM (SELECT * FROM t ORDER BY id)";
+            conn.query_row(sum, [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))).unwrap()
+        };
+        let changes = [
+            "UPDATE t SET v = v || 'seen' WHERE id = ?1",
+            "UPDATE t SET v = hex(zeroblob(1500)) WHERE id = ?1 + 1",
+            "DELETE FROM t WHERE id = ?1 + 1",
+            "INSERT INTO t SELECT ?1 + 1000, 'new'",
+        ];
+        let mut wrong = Vec::new();
+        for change in changes {
+            let plain = Connection::open_in_memory().unwrap();
+            plain.execute_batch(table).unwrap();
+            let expected = change_while_reading(&plain, change);
+            for (sync_mode, write_lease, pooled) in [SyncMode::Strict, SyncMode::Batched]
+                .into_iter()
+                .flat_map(|sync| [false, true].map(|lease| (sync, lease)))
+                .flat_map(|(sync, lease)| [false, true].map(|pooled| (sync, lease, pooled)))
+            {
+                let store = Arc::new(MemStore::default());
+                let mut opts = S3VfsOptions::new("write-while-reading");
+                (opts.sync_mode, opts.write_lease) = (sync_mode, write_lease);
+                let db = S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
+                db.conn().execute_batch(table).unwrap();
+                let other = db.open_pooled_conn().unwrap();
+                let conn = if pooled { &other } else { db.conn() };
+                conn.busy_timeout(Duration::from_millis(100)).unwrap();
+                let got = change_while_reading(conn, change);
+                if got != expected {
+                    let said = got.map(|seen| format!("saw {} rows", seen.len()));
+                    wrong.push(format!("{sync_mode:?} lease={write_lease} pooled={pooled} `{change}`: {said:?}"));
+                    continue;
+                }
+                db.flush().unwrap();
+                let cold = S3SqliteDb::open_with_store(store, S3VfsOptions::new("write-while-reading")).unwrap();
+                for conn in [db.conn(), &other, cold.conn()] {
+                    assert_eq!(all(conn), all(&plain), "{sync_mode:?} lease={write_lease} pooled={pooled} `{change}`");
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} of 32: {wrong:#?}", wrong.len());
+    }
 }
