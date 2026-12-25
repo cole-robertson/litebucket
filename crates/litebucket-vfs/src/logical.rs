@@ -24,6 +24,8 @@ use sha2::{Digest as _, Sha256};
 
 use crate::vfs::VfsError;
 
+mod page_owners;
+
 /// Per-table schema & row-count delta returned by diff operations.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TableDiffEntry {
@@ -664,81 +666,6 @@ fn decode_sqlite_varint(buf: &[u8]) -> Option<(i64, usize)> {
     None
 }
 
-/// Sparse fast path. Each changed page must be a rowid leaf in BOTH versions.
-/// A leaf-like prefix alone proves nothing (it could be an overflow payload).
-/// Follow the first key down the interior spine and verify the actual page number.
-/// Any split, non-table page or unprovable ownership uses full accounting below.
-fn sparse_rowid_scope(
-    meta: &BTreeMap<String, (String, u32)>,
-    modified: &BTreeSet<u32>,
-    base: &impl Fn(u32) -> Option<Vec<u8>>,
-    other: &impl Fn(u32) -> Option<Vec<u8>>,
-) -> Option<DirtyScopeHint> {
-    fn leaf_key(page: &[u8]) -> Option<i64> {
-        if *page.first()? != 0x0d || page.get(3..5)? == [0, 0] {
-            return None;
-        }
-        let off = usize::from(u16::from_be_bytes(page.get(8..10)?.try_into().ok()?));
-        let (_, len) = decode_sqlite_varint(page.get(off..)?)?;
-        Some(decode_sqlite_varint(page.get(off + len..)?)?.0)
-    }
-
-    fn path(
-        mut page: u32,
-        leaf: u32,
-        key: i64,
-        read: &impl Fn(u32) -> Option<Vec<u8>>,
-    ) -> Option<(i64, i64)> {
-        let (mut lo, mut hi) = (i64::MIN, i64::MAX);
-        // SQLite's B-tree depth limit is 20. Bound even a malformed cycle.
-        for _ in 0..=20 {
-            if page == leaf {
-                return Some((lo, hi));
-            }
-            let bytes = read(page)?;
-            if *bytes.first()? != 0x05 {
-                return None;
-            }
-            let n = usize::from(u16::from_be_bytes(bytes.get(3..5)?.try_into().ok()?));
-            page = u32::from_be_bytes(bytes.get(8..12)?.try_into().ok()?);
-            for &raw in bytes.get(12..12 + 2 * n)?.as_chunks::<2>().0 {
-                let off = usize::from(u16::from_be_bytes(raw));
-                let boundary = decode_sqlite_varint(bytes.get(off + 4..)?)?.0;
-                if key <= boundary {
-                    page = u32::from_be_bytes(bytes.get(off..off + 4)?.try_into().ok()?);
-                    hi = boundary;
-                    break;
-                }
-                lo = boundary.checked_add(1)?;
-            }
-        }
-        None
-    }
-
-    let mut ranges: BTreeMap<String, Vec<(i64, i64)>> = BTreeMap::new();
-    for &pg in modified.range(2..) {
-        let b = leaf_key(&base(pg)?)?;
-        let o = leaf_key(&other(pg)?)?;
-        let (name, span) = meta.iter().find_map(|(name, (_, root))| {
-            let span = path(*root, pg, b, base)?;
-            (path(*root, pg, o, other)? == span).then_some((name, span))
-        })?;
-        ranges.entry(name.clone()).or_default().push(span);
-    }
-    let mut hint = DirtyScopeHint::default();
-    for (name, rows) in ranges {
-        let rows = merge_rowid_ranges(rows);
-        let scope = if rows == [(i64::MIN, i64::MAX)] {
-            TableRowScope::Full
-        } else {
-            TableRowScope::RowidRanges(rows)
-        };
-        hint.dirty_tables.insert(name.clone());
-        hint.row_scopes.insert(name, scope);
-    }
-    Some(hint)
-}
-
 /// Merge overlapping or adjacent inclusive `(lo, hi)` rowid intervals into a minimal sorted list.
 pub fn merge_rowid_ranges(mut ranges: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
     if ranges.len() <= 1 {
@@ -870,6 +797,7 @@ where
 
 #[derive(Debug, Clone, Copy)]
 struct SqliteHeaderLayout {
+    page_size: usize,
     usable_size: usize,
     first_freelist_trunk: u32,
     has_ptrmap: bool,
@@ -892,6 +820,7 @@ fn parse_sqlite_header_layout(page1: &[u8]) -> Option<SqliteHeaderLayout> {
     let first_freelist_trunk = u32::from_be_bytes([page1[32], page1[33], page1[34], page1[35]]);
     let largest_root_btree = u32::from_be_bytes([page1[52], page1[53], page1[54], page1[55]]);
     Some(SqliteHeaderLayout {
+        page_size,
         usable_size,
         first_freelist_trunk,
         has_ptrmap: largest_root_btree > 0,
@@ -949,18 +878,10 @@ where
     Ok(())
 }
 
-/// Trace all overflow-page chains referenced by cells on a single B-tree page (`0x0D`, `0x02`, or
-/// `0x0A`) per SQLite file format §2.3.1, inserting every visited overflow page into `out`.
-fn collect_page_overflow_chains<F>(
-    pgno: u32,
-    usable_size: usize,
-    read_page: &F,
-    out: &mut BTreeSet<u32>,
-) -> Result<(), ()>
-where
-    F: Fn(u32) -> Option<Vec<u8>>,
-{
-    let page = read_page(pgno).ok_or(())?;
+/// First page of every overflow chain that starts on a single B-tree page (`0x0D`, `0x02`, or
+/// `0x0A`) per SQLite file format §2.3.1.
+fn overflow_heads(pgno: u32, page: &[u8], usable_size: usize) -> Result<Vec<u32>, ()> {
+    let mut heads = Vec::new();
     let hdr_off = if pgno == 1 { 100usize } else { 0usize };
     if page.len() < hdr_off + 8 {
         return Err(());
@@ -970,7 +891,7 @@ where
         0x0D => (8usize, true, false),
         0x0A => (8usize, false, false),
         0x02 => (12usize, false, true),
-        0x05 => return Ok(()), // Table interior cells have no payload / overflow pages.
+        0x05 => return Ok(heads), // Table interior cells have no payload / overflow pages.
         _ => return Err(()),
     };
     if page.len() < hdr_off + hdr_len {
@@ -998,7 +919,6 @@ where
         return Err(());
     }
 
-    let mut visited_ov = BTreeSet::new();
     for i in 0..cell_count {
         let cell_off =
             u16::from_be_bytes([page[ptr_base + i * 2], page[ptr_base + i * 2 + 1]]) as usize;
@@ -1026,23 +946,41 @@ where
             if ov_off + 4 > page.len() {
                 return Err(());
             }
-            let mut ov = u32::from_be_bytes([
+            heads.push(u32::from_be_bytes([
                 page[ov_off],
                 page[ov_off + 1],
                 page[ov_off + 2],
                 page[ov_off + 3],
-            ]);
-            while ov > 0 {
-                if !visited_ov.insert(ov) {
-                    return Err(());
-                }
-                out.insert(ov);
-                let ov_page = read_page(ov).ok_or(())?;
-                if ov_page.len() < 4 {
-                    return Err(());
-                }
-                ov = u32::from_be_bytes([ov_page[0], ov_page[1], ov_page[2], ov_page[3]]);
+            ]));
+        }
+    }
+    Ok(heads)
+}
+
+/// Trace all overflow-page chains referenced by cells on a single B-tree page, inserting every
+/// visited overflow page into `out`.
+fn collect_page_overflow_chains<F>(
+    pgno: u32,
+    usable_size: usize,
+    read_page: &F,
+    out: &mut BTreeSet<u32>,
+) -> Result<(), ()>
+where
+    F: Fn(u32) -> Option<Vec<u8>>,
+{
+    let page = read_page(pgno).ok_or(())?;
+    let mut visited_ov = BTreeSet::new();
+    for mut ov in overflow_heads(pgno, &page, usable_size)? {
+        while ov > 0 {
+            if !visited_ov.insert(ov) {
+                return Err(());
             }
+            out.insert(ov);
+            let ov_page = read_page(ov).ok_or(())?;
+            if ov_page.len() < 4 {
+                return Err(());
+            }
+            ov = u32::from_be_bytes([ov_page[0], ov_page[1], ov_page[2], ov_page[3]]);
         }
     }
     Ok(())
@@ -1155,7 +1093,8 @@ fn list_non_user_rootpages(
 /// Sound B-tree interior-spine + **leaf-page `rowid` range narrowing** analyzer with **P0-02
 /// strict overflow-page & page-accounting soundness**.
 ///
-/// For every user table:
+/// Looks up the owner of each modified page first (`logical/page_owners.rs`), and walks every table
+/// only when that can't prove one. For every user table:
 /// - Skips completely untouched tables in O(1).
 /// - For multi-page rowid tables where only a sparse subset of `0x0D` leaf pages changed (or
 ///   split/merged/deleted between `base` and `other`), computes the exact merged inclusive
@@ -1180,25 +1119,47 @@ where
 {
     let base_meta = list_user_tables_meta(base_conn).ok()?;
     let other_meta = list_user_tables_meta(other_conn).ok()?;
-    let mut all_names: BTreeSet<String> = BTreeSet::new();
-    all_names.extend(base_meta.keys().cloned());
-    all_names.extend(other_meta.keys().cloned());
 
     if modified_pages.is_empty() && base_meta == other_meta {
         return Some(DirtyScopeHint::default());
     }
 
-    if base_meta == other_meta
-        && modified_pages.len() <= 64
-        && let Some(hint) = sparse_rowid_scope(
-            &base_meta,
-            modified_pages,
-            &read_base_page,
-            &read_other_page,
-        )
-    {
+    if let Some(hint) = page_owners::dirty_scope(
+        (base_conn, &read_base_page),
+        (other_conn, &read_other_page),
+        &base_meta,
+        &other_meta,
+        modified_pages,
+        64,
+    ) {
         return Some(hint);
     }
+
+    walk_dirty_scope(
+        (base_conn, &base_meta),
+        (other_conn, &other_meta),
+        modified_pages,
+        read_base_page,
+        read_other_page,
+    )
+}
+
+/// The same answer from every interior page of every table and index: O(database), but it can place
+/// pages that [`page_owners`] can't.
+fn walk_dirty_scope<F1, F2>(
+    (base_conn, base_meta): (&Connection, &BTreeMap<String, (String, u32)>),
+    (other_conn, other_meta): (&Connection, &BTreeMap<String, (String, u32)>),
+    modified_pages: &BTreeSet<u32>,
+    read_base_page: F1,
+    read_other_page: F2,
+) -> Option<DirtyScopeHint>
+where
+    F1: Fn(u32) -> Option<Vec<u8>>,
+    F2: Fn(u32) -> Option<Vec<u8>>,
+{
+    let mut all_names: BTreeSet<String> = BTreeSet::new();
+    all_names.extend(base_meta.keys().cloned());
+    all_names.extend(other_meta.keys().cloned());
 
     let base_layout = parse_sqlite_header_layout(&read_base_page(1)?)?;
     let other_layout = parse_sqlite_header_layout(&read_other_page(1)?)?;
@@ -1397,7 +1358,7 @@ where
         // 4. Account for all index and bookkeeping B-trees (and overflow chains of their modified
         //    pages).
         if has_unaccounted(&accounted_pages) {
-            let base_idxs = list_non_user_rootpages(base_conn, &base_meta).ok()?;
+            let base_idxs = list_non_user_rootpages(base_conn, base_meta).ok()?;
             for rp in base_idxs {
                 collect_all_btree_pages_and_dirty_overflows(
                     rp,
@@ -1409,7 +1370,7 @@ where
                 )
                 .ok()?;
             }
-            let other_idxs = list_non_user_rootpages(other_conn, &other_meta).ok()?;
+            let other_idxs = list_non_user_rootpages(other_conn, other_meta).ok()?;
             for rp in other_idxs {
                 collect_all_btree_pages_and_dirty_overflows(
                     rp,

@@ -33,3 +33,24 @@ It is deliberately conservative: guarantees listed here are backed by determinis
 3. **Outbox Side Effects:** LiteBucket does **not** claim exactly-once external delivery. External sinks (Stripe, QuickBooks, webhooks, email, EDI) MUST enforce receiver-side idempotency keyed by `OutboxEffect::idempotency_key` (or use a two-phase protocol).
 4. **Replication & Cloud VFS Benchmarks:** In-memory `MemoryS3Store` benchmarks measure engine CPU, manifest, and LTX planning overhead only — real S3/R2 adds network RTT (~15–60 ms per manifest/pin PUT).
 5. **Compliance:** `verify()` proves SQLite structural integrity, FK consistency, and cryptographic digest fidelity of retained snapshots. It is technical evidence for disaster-recovery drills, not by itself SOC 2 / HIPAA / ISO 27001 certification.
+
+---
+
+## 3. How `diff` Finds the Owner of a Changed Page
+
+`diff`, `merge` and overlay reviews first look up the owner of each changed page (`logical/page_owners.rs`) and walk every table only if that fails. The page-accounting invariant from section 1 holds either way, with one refinement: the lookup needs a *pointer* to each page, on both sides.
+
+| Page | Proof |
+|---|---|
+| Rowid table, `sqlite_schema`, `sqlite_sequence`, `sqlite_stat1`, shadow tables | Descending from a root with the page's own first key arrives at that page |
+| Overflow | It is on the chain of a cell on a live changed page |
+| Free | It is on the freelist |
+| Pointer map | Its page number |
+| Index | Its type byte. Neither a rowid table page nor an overflow page can carry it below 0x02000000 pages (128 GB at 4 KiB). Above that, the walk decides. `WITHOUT ROWID` tables use the same type, so all their interior pages are checked |
+
+* A free page can hold the exact bytes of a live one, so looks are never a proof, and the overflow chains of a page that is not proven live are ignored.
+* Rows on leaves that were unlinked or moved without being written are found by comparing the children of changed interior pages.
+* SQLite overwrites a value of unchanged size in place. If that touches only overflow pages, nothing leads back to the row: both methods give up and every table is read.
+* Rows of SQLite's own tables and of LiteBucket's bookkeeping are never reported. `ANALYZE` alone is an empty diff.
+
+Proving tests: `logical::page_owners::tests` compares random transactions with a diff that reads every row and with the walk, and forges free pages that look live. For a longer run, set `LITEBUCKET_OWNERS_STEPS` and `LITEBUCKET_OWNERS_SEED`.
