@@ -6744,9 +6744,17 @@ pub fn push_sqlite_file_with_store(
 /// local operations (`pull` verification, `push` checkpointing, `clone --redact`) still work
 /// reliably when `"litebucket"` has been registered as the process-default VFS (`LITEBUCKET_VFS=1`).
 pub(crate) fn open_local_sqlite(path: &Path) -> Result<Connection, rusqlite::Error> {
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-        | OpenFlags::SQLITE_OPEN_CREATE
-        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    open_local_sqlite_rw(path, OpenFlags::SQLITE_OPEN_CREATE)
+}
+
+/// [`open_local_sqlite`] for a database that must already be there. SQLite would create a missing
+/// one empty and drop the WAL it left behind.
+pub(crate) fn open_existing_local_sqlite(path: &Path) -> Result<Connection, rusqlite::Error> {
+    open_local_sqlite_rw(path, OpenFlags::empty())
+}
+
+fn open_local_sqlite_rw(path: &Path, extra: OpenFlags) -> Result<Connection, rusqlite::Error> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX | extra;
     #[cfg(unix)]
     {
         Connection::open_with_flags_and_vfs(path, flags, "unix")

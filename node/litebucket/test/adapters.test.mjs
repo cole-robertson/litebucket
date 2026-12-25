@@ -255,3 +255,29 @@ test('LocalBranchRepo + AsyncLocalStorage BranchContext + column merge + Data PR
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('LocalBranchRepo.open never creates a missing branch', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'litebucket-node-missing-'));
+  try {
+    // A new plain path is still created, by init.
+    const dbPath = path.join(dir, 'new #1 100%?.sqlite3');
+    const { repo } = LocalBranchRepo.init(dbPath);
+    assert.ok(fs.existsSync(dbPath));
+    repo.branch('work');
+    for (const name of ['work', 'main']) {
+      const db = repo.open(name);
+      db.exec(`CREATE TABLE t_${name} (id INTEGER)`);
+      db.close();
+      const ro = repo.open(name, { readOnly: true });
+      assert.equal(ro.prepare('SELECT COUNT(*) AS n FROM sqlite_master').get().n, 1);
+      ro.close();
+      const file = repo.branchPath(name);
+      assert.ok(fs.existsSync(file));
+      fs.rmSync(file);
+      assert.throws(() => repo.open(name));
+      assert.ok(!fs.existsSync(file), `an empty ${name} was created`);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

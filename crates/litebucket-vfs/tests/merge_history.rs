@@ -1,0 +1,410 @@
+//! Cloud `merge` and `diff` may look only at the frames after the common ancestor, but only when
+//! both sides count their transactions from the same history. Every way to make a branch is merged
+//! here twice, once as a user would and once reading every table in full, and must end the same.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+
+use bytes::Bytes;
+use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3MetricsSnapshot};
+use litebucket_vfs::{
+    LogicalMergeOptions, S3SqliteDb, S3VfsOptions, branch_sqlite_prefix_with_store_ttl,
+    clone_sqlite_prefix_with_store, diff_connections, diff_prefixes_with_store_opts,
+    merge_branch_with_store_opts, push_sqlite_file_with_store,
+};
+use parking_lot::RwLock;
+
+type Objects = BTreeMap<String, (Bytes, String)>;
+
+#[derive(Default)]
+struct Bucket {
+    objects: RwLock<Objects>,
+    etags: AtomicU64,
+    scope: OnceLock<String>,
+}
+
+impl Bucket {
+    fn insert(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+        let etag = format!("\"{}\"", self.etags.fetch_add(1, Ordering::Relaxed));
+        self.objects.write().insert(key.into(), (body.into(), etag.clone()));
+        Ok(etag)
+    }
+    fn etag(&self, key: &str) -> Option<String> {
+        self.objects.read().get(key).map(|(_, etag)| etag.clone())
+    }
+}
+
+impl BlockingObjectStore for Bucket {
+    fn ensure_bucket(&self) -> Result<(), S3Error> {
+        Ok(())
+    }
+    fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
+        let g = self.objects.read();
+        let (body, etag) = g.get(key).ok_or_else(|| S3Error::NotFound(key.into()))?;
+        Ok(ObjectData { body: body.clone(), etag: etag.clone() })
+    }
+    fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Bytes, S3Error> {
+        let body = self.get_object(key)?.body;
+        let end = (end_inclusive as usize + 1).min(body.len());
+        Ok(body.slice((start as usize).min(end)..end))
+    }
+    fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+        self.insert(key, body)
+    }
+    fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+        match self.etag(key) {
+            Some(_) => Err(S3Error::PreconditionFailed(key.into())),
+            None => self.insert(key, body),
+        }
+    }
+    fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error> {
+        match self.etag(key) {
+            Some(current) if current == etag => self.insert(key, body),
+            _ => Err(S3Error::PreconditionFailed(key.into())),
+        }
+    }
+    fn delete_object(&self, key: &str) -> Result<(), S3Error> {
+        self.objects.write().remove(key);
+        Ok(())
+    }
+    fn list_prefix(&self, prefix: &str) -> Result<Vec<ListedObject>, S3Error> {
+        let g = self.objects.read();
+        let listed = g.iter().filter(|(k, _)| k.starts_with(prefix));
+        Ok(listed
+            .map(|(k, (b, e))| ListedObject { key: k.clone(), size: b.len() as u64, etag: e.clone() })
+            .collect())
+    }
+    fn metrics_snapshot(&self) -> S3MetricsSnapshot {
+        S3MetricsSnapshot {
+            bytes_downloaded: 0,
+            bytes_uploaded: 0,
+            get_requests: 0,
+            range_requests: 0,
+            put_requests: 0,
+            delete_requests: 0,
+            retries: 0,
+            precondition_failures: 0,
+        }
+    }
+    fn reset_metrics(&self) {}
+    /// A real bucket has a scope, and with it the library caches listings for a few seconds.
+    fn bucket_scope(&self) -> Option<String> {
+        Some(self.scope.get_or_init(|| uuid::Uuid::new_v4().to_string()).clone())
+    }
+}
+
+const MAIN: &str = "t/main";
+const BRANCH: &str = "t/branch";
+
+struct World {
+    bucket: Arc<Bucket>,
+    chunk_pages: u32,
+}
+
+/// `branch_rows` and `main_rows` are edited on one side only, `untouched` on neither.
+fn seed(filler_mb: usize) -> String {
+    format!(
+        "BEGIN;
+         CREATE TABLE branch_rows(id INTEGER PRIMARY KEY, v TEXT);
+         CREATE TABLE main_rows(id INTEGER PRIMARY KEY, v TEXT);
+         CREATE TABLE untouched(id INTEGER PRIMARY KEY, v BLOB);
+         WITH RECURSIVE i(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM i WHERE n<1500)
+             INSERT INTO branch_rows SELECT n, 'as seeded, and long enough to need some pages' FROM i;
+         INSERT INTO main_rows SELECT * FROM branch_rows;
+         WITH RECURSIVE i(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM i WHERE n<={filler_mb})
+             INSERT INTO untouched SELECT n, zeroblob(1048576) FROM i;
+         COMMIT;"
+    )
+}
+
+impl World {
+    fn new(chunk_pages: u32) -> Self {
+        Self { bucket: Arc::default(), chunk_pages }
+    }
+
+    /// `t/main` with a compacted snapshot and two commits on top of it.
+    fn compacted() -> Self {
+        let w = Self::new(8);
+        w.sql(MAIN, &seed(0));
+        w.compact(MAIN, 32);
+        w.sql(MAIN, "UPDATE main_rows SET v='before the fork' WHERE id=1");
+        w.sql(MAIN, "UPDATE branch_rows SET v='before the fork' WHERE id=1");
+        w
+    }
+
+    fn store(&self) -> Arc<dyn BlockingObjectStore> {
+        Arc::clone(&self.bucket) as _
+    }
+
+    fn open(&self, prefix: &str, retain_txids: u64) -> S3SqliteDb {
+        let mut o = S3VfsOptions::new(prefix);
+        o.snapshot_chunk_pages = self.chunk_pages;
+        o.retain_txids = retain_txids;
+        S3SqliteDb::open_with_store(self.store(), o).unwrap()
+    }
+
+    fn sql(&self, prefix: &str, sql: &str) {
+        self.open(prefix, 32).conn().execute_batch(sql).unwrap();
+    }
+
+    fn compact(&self, prefix: &str, retain_txids: u64) {
+        self.open(prefix, retain_txids).compact_and_gc().unwrap();
+    }
+
+    fn head(&self, prefix: &str) -> u64 {
+        self.open(prefix, 32).stats().current_txid
+    }
+
+    /// `litebucket branch`, or `branch --at` with a `pin`. Returns the txid of the fork.
+    fn branch(&self, from: &str, to: &str, pin: Option<u64>) -> u64 {
+        let store = self.store();
+        branch_sqlite_prefix_with_store_ttl(store, from, to, pin, false, None, None, true, None)
+            .unwrap()
+            .source_txid
+    }
+
+    /// `n` commits on each side, each in rows and tables of its own.
+    fn edit(&self, branch: &str, target: &str, n: usize) {
+        for i in 0..n {
+            let id = 10 + i * (1400 / n);
+            self.sql(branch, &format!("UPDATE branch_rows SET v='branch' WHERE id={id}"));
+            self.sql(target, &format!("UPDATE main_rows SET v='main' WHERE id={id}"));
+        }
+    }
+
+    /// Merges on a copy of the bucket. Returns the report without the count of skipped tables, that
+    /// count, and every row of the target afterwards.
+    fn merge(&self, from: &str, to: &str, base: Option<u64>, full: bool) -> (String, usize, String) {
+        let copy = World { bucket: Arc::default(), chunk_pages: self.chunk_pages };
+        *copy.bucket.objects.write() = self.bucket.objects.read().clone();
+        copy.bucket.etags.store(1 << 32, Ordering::Relaxed);
+        let mut opts = LogicalMergeOptions::default();
+        if full {
+            // A hint that names every table and no rows makes the planner read everything.
+            let names = ["branch_rows", "main_rows", "untouched"];
+            opts.dirty_tables_hint = Some(names.iter().map(|n| n.to_string()).collect::<BTreeSet<_>>());
+        }
+        let merged = merge_branch_with_store_opts(copy.store(), from, to, base, None, &opts, None, None);
+        let (report, skipped) = match merged {
+            Ok(mut r) => {
+                let skipped = std::mem::take(&mut r.tables_skipped);
+                (serde_json::to_string(&r).unwrap(), skipped)
+            }
+            Err(e) => (format!("refused: {e}"), 0),
+        };
+        let db = copy.open(to, 32);
+        let mut rows = String::new();
+        for table in ["branch_rows", "main_rows"] {
+            let mut q = db.conn().prepare(&format!("SELECT id, v FROM {table} ORDER BY id")).unwrap();
+            let mut all = q.query([]).unwrap();
+            while let Some(r) = all.next().unwrap() {
+                let (id, v): (i64, String) = (r.get(0).unwrap(), r.get(1).unwrap());
+                rows += &format!("{table} {id} {v}\n");
+            }
+        }
+        (report, skipped, rows)
+    }
+
+    /// The merge must end as a full read does, and with all `n` edits of both sides.
+    fn check(&self, what: &str, from: &str, to: &str, base: Option<u64>, n: usize) -> usize {
+        let (report, skipped, rows) = self.merge(from, to, base, false);
+        for (side, v) in [("branch_rows", " branch\n"), ("main_rows", " main\n")] {
+            let kept = rows.split_inclusive('\n').filter(|r| r.starts_with(side) && r.ends_with(v));
+            assert_eq!(kept.count(), n, "{what}: edits in {side} after the merge\n{report}");
+        }
+        let full = self.merge(from, to, base, true);
+        assert_eq!(report, full.0, "{what}: report of a full read");
+        assert_eq!(rows, full.2, "{what}: target after a full read");
+        self.check_diff(what, to, from);
+        skipped
+    }
+
+    fn check_diff(&self, what: &str, base: &str, branch: &str) {
+        let fast = diff_prefixes_with_store_opts(self.store(), base, branch, None, None, true, true, 9999)
+            .unwrap();
+        let (a, b) = (self.open(base, 32), self.open(branch, 32));
+        let full = diff_connections(Some(a.conn()), Some(b.conn()), true, true, 9999, None).unwrap();
+        assert_eq!(
+            serde_json::to_string(&(fast.changed_tables, fast.row_diffs)).unwrap(),
+            serde_json::to_string(&(full.changed_tables, full.row_diffs)).unwrap(),
+            "{what}: diff"
+        );
+    }
+}
+
+#[test]
+fn a_virtual_branch_still_skips_untouched_tables() {
+    let w = World::compacted();
+    w.branch(MAIN, BRANCH, None);
+    w.edit(BRANCH, MAIN, 3);
+    assert_eq!(w.check("virtual", BRANCH, MAIN, None, 3), 1);
+    // An older ancestor than the fork is still an ancestor. The branch holds copies of those frames.
+    let fork = w.head(MAIN) - 3;
+    assert_eq!(w.check("virtual, older base", BRANCH, MAIN, Some(fork - 1), 3), 1);
+}
+
+#[test]
+fn a_branch_at_a_txid_of_a_pushed_database() {
+    // Larger than one 16 MB chunk, so that a push writes a manifest. Both sides then have a snapshot
+    // at txid 1, but the branch is a copy with txids of its own. No flag is needed to lose rows.
+    let w = World::new(4096);
+    let dir = std::env::temp_dir().join(format!("merge-history-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("app.sqlite3");
+    let local = rusqlite::Connection::open(&file).unwrap();
+    local.execute_batch(&seed(17)).unwrap();
+    drop(local);
+    push_sqlite_file_with_store(w.store(), MAIN, &file, false).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    for i in 1..=4 {
+        w.sql(MAIN, &format!("UPDATE untouched SET v='before the fork' WHERE id={i}"));
+    }
+    // The target has already moved on when the branch is made.
+    w.sql(MAIN, "UPDATE main_rows SET v='after the fork' WHERE id=1490");
+    assert_eq!(w.branch(MAIN, BRANCH, Some(5)), 5);
+    assert_eq!(w.head(BRANCH), 1);
+    for (commits, all) in [(1, 1), (6, 6)] {
+        w.edit(BRANCH, MAIN, commits);
+        w.check(&format!("--at a pushed database, {all} rows"), BRANCH, MAIN, None, all);
+        let (_, _, rows) = w.merge(BRANCH, MAIN, None, false);
+        assert!(rows.contains("main_rows 1490 after the fork"));
+    }
+}
+
+#[test]
+fn a_plain_branch_of_a_database_that_was_never_compacted() {
+    // There is no snapshot to share, so `branch` makes a full copy without being asked to.
+    let w = World::new(4096);
+    w.sql(MAIN, &seed(0));
+    w.sql(MAIN, "UPDATE main_rows SET v='before the fork' WHERE id=1");
+    w.sql(MAIN, "UPDATE main_rows SET v='before the fork' WHERE id=2");
+    let fork = w.branch(MAIN, BRANCH, None);
+    assert_eq!((fork, w.head(BRANCH)), (3, 1));
+    w.edit(BRANCH, MAIN, 1);
+    w.check("plain branch, one commit", BRANCH, MAIN, Some(fork), 1);
+}
+
+#[test]
+fn full_copies_merged_with_a_base_txid() {
+    // Never compacted, so neither side has a manifest.
+    let w = World::new(4096);
+    w.sql(MAIN, &seed(0));
+    for i in 1..=4 {
+        w.sql(MAIN, &format!("UPDATE main_rows SET v='before the fork' WHERE id={i}"));
+    }
+    let fork = w.branch(MAIN, BRANCH, Some(w.head(MAIN)));
+    // While the branch's own txids are still below the fork, its range ends before it starts.
+    w.edit(BRANCH, MAIN, 2);
+    w.check("--at, 2 commits", BRANCH, MAIN, Some(fork), 2);
+    w.edit(BRANCH, MAIN, 6);
+    w.check("--at, 8 commits, one row twice", BRANCH, MAIN, Some(fork), 7);
+
+    // `clone` and `branch --copy` copy the chunks and frames, and keep the txids.
+    let w = World::compacted();
+    clone_sqlite_prefix_with_store(w.store(), MAIN, BRANCH, None, None, false, None).unwrap();
+    let fork = w.head(MAIN);
+    w.edit(BRANCH, MAIN, 3);
+    w.check("clone", BRANCH, MAIN, Some(fork), 3);
+}
+
+#[test]
+fn compaction_on_either_side() {
+    for (main, branch) in [(true, false), (false, true), (true, true)] {
+        let w = World::compacted();
+        w.branch(MAIN, BRANCH, None);
+        w.edit(BRANCH, MAIN, 3);
+        if main {
+            w.compact(MAIN, 32);
+        }
+        if branch {
+            w.compact(BRANCH, 32);
+        }
+        w.check(&format!("compacted main={main} branch={branch}"), BRANCH, MAIN, None, 3);
+    }
+}
+
+#[test]
+fn both_sides_compacted_at_the_same_txid() {
+    // What a client that compacts every few commits does on both sides. The snapshot txids are equal
+    // and mean nothing, and the branch has already dropped the frames of its first commits.
+    let w = World::compacted();
+    w.branch(MAIN, BRANCH, None);
+    w.edit(BRANCH, MAIN, 6);
+    assert_eq!(w.head(MAIN), w.head(BRANCH));
+    w.compact(MAIN, 2);
+    w.compact(BRANCH, 2);
+    w.sql(BRANCH, "UPDATE branch_rows SET v='branch' WHERE id=1450");
+    w.sql(MAIN, "UPDATE main_rows SET v='main' WHERE id=1450");
+    w.check("compacted at the same txid", BRANCH, MAIN, None, 7);
+}
+
+#[test]
+fn a_branch_of_a_branch() {
+    let w = World::compacted();
+    let forked_from_main = w.branch(MAIN, "t/child", None);
+    w.sql("t/child", "UPDATE branch_rows SET v='branch' WHERE id=5");
+    w.sql("t/child", "UPDATE branch_rows SET v='branch' WHERE id=6");
+    w.branch("t/child", BRANCH, None);
+
+    // Into its parent.
+    w.edit(BRANCH, "t/child", 3);
+    let (_, _, rows) = w.merge(BRANCH, "t/child", None, false);
+    assert_eq!(rows.matches(" branch\n").count(), 5);
+    assert_eq!(rows.matches(" main\n").count(), 3);
+    w.check_diff("into the parent", "t/child", BRANCH);
+
+    // Into its grandparent. The recorded fork is a txid of `t/child`: as a txid of `t/main` it names
+    // some later commit, and using that as the ancestor undoes what `t/main` did before it.
+    for id in 20..26 {
+        w.sql(MAIN, &format!("INSERT INTO main_rows VALUES({}, 'main')", id * 1000));
+    }
+    let (report, _, rows) = w.merge(BRANCH, MAIN, None, false);
+    assert_eq!(rows.matches(" main\n").count(), 6, "rows of the grandparent\n{report}");
+    assert!(report.contains("pass --base-txid"), "{report}");
+    // With the right ancestor it works.
+    let (report, _, rows) = w.merge(BRANCH, MAIN, Some(forked_from_main), false);
+    assert_eq!(rows.matches(" main\n").count(), 6, "{report}");
+    assert_eq!(rows.matches(" branch\n").count(), 5, "{report}");
+    assert_eq!((report, rows), {
+        let full = w.merge(BRANCH, MAIN, Some(forked_from_main), true);
+        (full.0, full.2)
+    });
+}
+
+#[test]
+fn merging_again_brings_back_what_an_earlier_merge_skipped() {
+    let w = World::compacted();
+    w.branch(MAIN, BRANCH, None);
+    w.edit(BRANCH, MAIN, 4);
+    // What such a merge left behind: two of the branch's four rows, and later work on the target.
+    w.sql(MAIN, "UPDATE branch_rows SET v='branch' WHERE id IN (710, 1060)");
+    w.sql(MAIN, "UPDATE main_rows SET v='main' WHERE id=1450");
+    let (report, _, rows) = w.merge(BRANCH, MAIN, None, false);
+    assert!(report.contains("\"rows_updated\":2"), "{report}");
+    assert_eq!(rows.matches(" branch\n").count(), 4, "{report}");
+    assert_eq!(rows.matches(" main\n").count(), 5, "{report}");
+}
+
+#[test]
+fn a_target_that_was_pushed_again() {
+    // The new history starts at txid 1 and then passes the txid of the fork.
+    let w = World::compacted();
+    let fork = w.head(MAIN);
+    clone_sqlite_prefix_with_store(w.store(), MAIN, BRANCH, None, None, false, None).unwrap();
+    let dir = std::env::temp_dir().join(format!("merge-history-force-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("app.sqlite3");
+    let local = rusqlite::Connection::open(&file).unwrap();
+    local.execute_batch(&seed(0)).unwrap();
+    drop(local);
+    push_sqlite_file_with_store(w.store(), MAIN, &file, true).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    litebucket_vfs::invalidate_prefetched_prefix(MAIN);
+    w.edit(BRANCH, MAIN, 6);
+    w.compact(MAIN, 32);
+    w.check_diff("pushed again", MAIN, BRANCH);
+    let (report, _, rows) = w.merge(BRANCH, MAIN, Some(fork), false);
+    let full = w.merge(BRANCH, MAIN, Some(fork), true);
+    assert_eq!((report, rows), (full.0, full.2));
+}

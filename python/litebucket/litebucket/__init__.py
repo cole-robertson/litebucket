@@ -630,7 +630,9 @@ class LocalBranchRepo:
         return local_op({"op": "branch_path", "db_path": self.db_path, "branch": branch_name})["path"]
 
     def connect(self, branch_name: str = "main", **sqlite_kwargs: Any) -> sqlite3.Connection:
-        return sqlite3.connect(self.branch_path(branch_name), **sqlite_kwargs)
+        # `mode=rw`: if the branch's file is gone, fail instead of creating an empty database.
+        uri = f"{Path(self.branch_path(branch_name)).as_uri()}?mode=rw"
+        return sqlite3.connect(uri, **{**sqlite_kwargs, "uri": True})
 
     def log(self, *, branch: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
         return local_op({"op": "log", "db_path": self.db_path, "branch": branch, "limit": int(limit)})

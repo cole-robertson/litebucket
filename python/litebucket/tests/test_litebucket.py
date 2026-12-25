@@ -490,6 +490,26 @@ print(json.dumps({{"before": before, "after": after}}))
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
 
+    def test_connect_never_creates_a_missing_branch(self) -> None:
+        tmpdir = tempfile.mkdtemp(prefix="litebucket-py-missing-")
+        try:
+            db_path = Path(tmpdir) / "new #1 100%?.sqlite3"  # a new plain path is still created, by init
+            repo, _ = litebucket.LocalBranchRepo.init(db_path)
+            self.assertTrue(db_path.exists())
+            repo.branch("work")
+            for name in ("work", "main"):
+                conn = repo.connect(name, timeout=1.0, isolation_level=None)
+                conn.execute(f"CREATE TABLE t_{name} (id INTEGER)")
+                conn.close()
+                file = Path(repo.branch_path(name))
+                self.assertTrue(file.exists())
+                file.unlink()
+                with self.assertRaises(sqlite3.OperationalError):
+                    repo.connect(name)
+                self.assertFalse(file.exists(), f"an empty {name} was created")
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

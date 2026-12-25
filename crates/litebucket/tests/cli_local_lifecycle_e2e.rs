@@ -523,3 +523,36 @@ fn live_main_snapshots_never_block_writers_or_truncate_wal_under_litestream_read
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_sql_rw_never_creates_a_branch_but_still_creates_a_new_database() {
+    let dir = std::env::temp_dir().join(format!("litebucket-cli-rw-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("app.sqlite3");
+    let db_s = db.to_str().unwrap();
+
+    // A plain path may be a new database.
+    let (ok, _, err) = run_cli(&["sql", db_s, "--rw", "CREATE TABLE t (id INTEGER PRIMARY KEY)"]);
+    assert!(ok, "a new plain path must still be created: {err}");
+    assert!(run_cli(&["init", db_s]).0);
+
+    let (ok, out, err) = run_cli(&["branch", db_s, "--to", "work"]);
+    assert!(ok, "branch failed: {err}");
+    let file = dir.join(".litebucket/app.sqlite3/branches/work.sqlite3");
+    assert!(file.exists(), "{out}");
+    let insert = ["sql", db_s, "--branch", "work", "--rw", "INSERT INTO t VALUES (1)"];
+    let (ok, _, err) = run_cli(&insert);
+    assert!(ok, "sql --rw on a branch failed: {err}");
+
+    // The branch loses its file after the catalog was read.
+    std::fs::remove_file(&file).unwrap();
+    for sandbox in [false, true] {
+        let mut args = vec!["sql", db_s, "--branch", "work", "--rw", "CREATE TABLE lost (id INTEGER)"];
+        if sandbox {
+            args.insert(5, "--sandbox");
+        }
+        let (ok, _, _) = run_cli(&args);
+        assert!(!ok && !file.exists(), "sandbox={sandbox}: an empty branch was created");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

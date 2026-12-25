@@ -1460,4 +1460,22 @@ class LiteBucketTest < Minitest::Test
       end
     end
   end
+
+  def test_local_repo_open_never_creates_a_missing_branch
+    skip "native liblitebucket not built" unless LiteBucket.resolve_extension_path
+
+    Dir.mktmpdir do |dir|
+      db_path = File.join(dir, "new #1.sqlite3") # a new plain path is still created, by init
+      repo, _rep = LiteBucket::LocalRepo.init(db_path)
+      assert File.exist?(db_path)
+      repo.branch("work")
+      %w[work main].each do |name|
+        repo.open(name) { |db| db.execute("CREATE TABLE t_#{name} (id INTEGER)") }
+        file = repo.branch_path(name)
+        File.delete(file)
+        assert_raises(SQLite3::CantOpenException) { repo.open(name) }
+        refute File.exist?(file), "an empty #{name} was created"
+      end
+    end
+  end
 end
