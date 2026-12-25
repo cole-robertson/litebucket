@@ -166,6 +166,24 @@ fn generation(path: &Path, key: Option<&EncryptionKey>) -> Result<String, VfsErr
     Ok(hex::encode(stamp.finalize()))
 }
 
+/// A killed capture leaves its unfinished file behind, as large as the database at worst.
+/// Every version holds an image's lock for as long as it writes one, so an unfinished file
+/// whose lock is free has no owner. Never touches a published image.
+fn sweep_unfinished(dir: &Path) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let Some((id, rest)) = name.to_str().and_then(|n| n.split_once('.')) else {
+            continue;
+        };
+        if rest.ends_with(".tmp")
+            && let Ok(lock) = open_private_file(&dir.join(format!("{id}.lock")), false, false)
+            && lock.try_lock().is_ok()
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 fn capture(
     src: &Connection,
     dst: &Path,
@@ -265,6 +283,7 @@ pub(super) fn local_base(
         }
         let dst = dir.join(format!("{id}.lbi"));
         if !dst.try_exists().map_err(invalid)? {
+            sweep_unfinished(&dir);
             // Serialize the first backup across processes. Waiters retain
             // their own read transaction and recheck the published generation.
             let lock =
@@ -381,6 +400,29 @@ mod tests {
             drop((src, live));
             fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn sweep_removes_only_unfinished_files_nobody_is_writing() {
+        let dir = scratch();
+        let file = |name: &str| {
+            let path = dir.join(name);
+            open_private_file(&path, false, true).unwrap();
+            path
+        };
+        let dead = file("aa.1.tmp");
+        let dead_too = file("aa.2.tmp");
+        let live = file("bb.1.tmp");
+        let kept = [file("aa.lbi"), file("bb.lbi"), file("cc.lbi")];
+        let busy = open_private_file(&dir.join("bb.lock"), false, false).unwrap();
+        busy.lock().unwrap();
+        sweep_unfinished(&dir);
+        assert!(!dead.exists() && !dead_too.exists() && live.exists());
+        drop(busy);
+        sweep_unfinished(&dir);
+        assert!(!live.exists() && kept.iter().all(|p| p.exists()));
+        sweep_unfinished(&dir.join("missing"));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
