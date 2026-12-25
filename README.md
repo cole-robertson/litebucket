@@ -11,6 +11,20 @@ Stock upstream SQLite with **Git-like branching, row-level diffs, column-level 3
 - **Packages (`v0.7.0`):** [crates.io](https://crates.io/crates/litebucket) (`0.5.0`) · [RubyGems](https://rubygems.org/gems/litebucket) (`0.5.0`) · [npm](https://www.npmjs.com/package/litebucket) (`0.5.0`) · [PyPI](https://pypi.org/project/litebucket/) (`0.5.0`) · [`laravel-litebucket`](https://crates.io/crates/laravel-litebucket) (`0.7.0`)
 - **Multi-Tenant Partner:** [laravel-tenanted](https://tenanted.dev)
 
+## Run a job against a writable production snapshot
+
+[SQLite overlays and speculative execution](docs/overlays.md) give each agent or Git worktree a private page delta. Start with a local file or read-only access to a Cloud VFS prefix. Review the row, schema, plan and outbox changes before applying a frozen changeset.
+
+```sh
+litebucket speculate --from ./app.sqlite3 --changeset-out trial.lbcs \
+  --validate-sql 'SELECT count(*) FROM deals WHERE amount < 0' \
+  --report-md trial.md --report-html trial.html -- \
+  litebucket sql --rw "UPDATE deals SET stage='won' WHERE id=1"
+litebucket speculate inspect trial.lbcs
+```
+
+The child must use the LiteBucket URL and defer external effects through the transactional outbox. Run untrusted jobs without external network access or production write credentials.
+
 ## One Logical Versioning Engine, Three Storage Backends
 
 Object storage (S3/R2) is an **optional durability and distribution backend**, never a prerequisite for branching:

@@ -9,6 +9,14 @@ description: Integrates LiteBucket branchable, durable SQLite — local native b
 
 LiteBucket turns stock upstream SQLite into a **branchable, versioned database** with **no Postgres server, no Litestream sidecar, no FUSE, and no proxy**. Object storage (S3/R2) is an **optional durability & distribution backend** — NOT a prerequisite for branching!
 
+## Writable overlays for agents
+
+- Start with `litebucket worktree attach --from prod/main` and `eval "$(litebucket worktree env)"`, or `litebucket overlay create --from ./app.sqlite3 --out task.lbo`. Use read-only remote credentials. Never strip the overlay query from the application URL.
+- Close connections before `litebucket overlay checkpoint task.lbo --name before`, `overlay rewind task.lbo --name before` or `overlay fork task.lbo --checkpoint before --out next.lbo`.
+- For incidents use `litebucket repro --from prod/main --at=-5m --out incident.lbo -- <command>`. For migration plans use `litebucket impact --from prod/main --explain-sql "SELECT * FROM items WHERE qty=0" --format md -- <command>`.
+- Freeze with `litebucket speculate --from prod/main --validate-sql "SELECT count(*) FROM items WHERE qty<0" --changeset-out job.lbcs -- <command>`. Check the child exit status, review `litebucket speculate inspect job.lbcs`, verify the approved digest, and apply only when authorized with `litebucket speculate apply job.lbcs --to prod/main`.
+- Confirm the application consumes DATABASE_URL, defers effects with idempotency keys and disables dispatch. Block egress and separate apply credentials. An overlay cannot intercept HTTP or direct file writes. Protect reports like production data. See [storage costs, retention and adapters](../../docs/overlays.md).
+
 ## 1. Choose Your Storage Backend (One Logical Versioning Engine)
 
 - **Local Native SQLite (Zero S3 Credentials Required):** Branch any stock `.sqlite3` file locally with OS CoW reflinks (`FICLONE` / `clonefile`, verified fallback to SQLite online backup), B-tree dirty-table skipped `diff --rows`, **column-level 3-way SQL merge**, post-merge **SQL invariant checks**, **Data Pull Requests**, transactional `_litebucket_outbox` side-effect deferral, and TTL branch GC.
