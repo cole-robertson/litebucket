@@ -34,15 +34,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::crypto::{EncryptionKey, sanitize_tenant_id};
 use crate::ltx::{
-    BOOT_PACK_MAX_PAGES, LTX_FLAG_INCREMENTAL, LTX_FLAG_SNAPSHOT, LTX_HEADER_SIZE, LtxHeader,
+    LTX_FLAG_INCREMENTAL, LTX_FLAG_SNAPSHOT, LTX_HEADER_SIZE, LtxHeader,
     encode_chunk_commit_ltx, encode_ltx_entries_with_key, page_checksum,
 };
 use crate::ops::discover_remote_head_with_store;
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, SnapshotChunk};
 use crate::vfs::{
-    DEFAULT_HOTLIST_MAX_PAGES, S3SqliteDb, S3VfsOptions, SnapshotManifest, VfsError,
+    DEFAULT_HOTLIST_MAX_PAGES, S3SqliteDb, S3VfsOptions, SnapshotManifest, VfsError, Want,
     build_and_upload_boot_pack, collect_schema_root_pages, encode_hot_page_ranges,
-    hotlist_enabled_from_env, is_sqlite_btree_structural_page, open_local_sqlite,
+    fill_boot_pack, hotlist_enabled_from_env, is_sqlite_btree_structural_page, open_local_sqlite,
     open_local_sqlite_ro, pull_sqlite_file_with_store_opts, push_sqlite_file_with_store_opts,
 };
 
@@ -355,7 +355,7 @@ fn read_wal_tail_frames(
     Some(parse_wal_tail(hdr, &tail, init_cksum))
 }
 
-fn normalize_page1_for_vfs(pgno: u32, page: &mut [u8]) {
+pub(crate) fn normalize_page1_for_vfs(pgno: u32, page: &mut [u8]) {
     if pgno == 1 && page.len() >= 20 {
         if page[18] == 2 {
             page[18] = 1;
@@ -2277,8 +2277,6 @@ impl WalReplicator {
                 SnapshotChunk,
                 usize,
                 Vec<u32>,
-                Vec<(u32, Vec<u8>)>,
-                Vec<(u32, Vec<u8>)>,
                 Vec<[u8; 16]>,
             );
 
@@ -2290,8 +2288,6 @@ impl WalReplicator {
                 let count = (end_pg - start_pg + 1) as u32;
                 let entries = read_page_range(&mut wf, start_pg, end_pg)?;
                 let mut structural = Vec::new();
-                let mut priority_bp: Vec<(u32, Vec<u8>)> = Vec::new();
-                let mut struct_bp: Vec<(u32, Vec<u8>)> = Vec::new();
                 let mut chunk_hashes: Vec<[u8; 16]> = if compute_hashes_in_full_path {
                     Vec::with_capacity(entries.len())
                 } else {
@@ -2308,11 +2304,6 @@ impl WalReplicator {
                         let is_root = *pg == 1 || schema_root_pages.contains(pg);
                         if is_struct || is_root {
                             structural.push(*pg);
-                        }
-                        if is_root && priority_bp.len() < BOOT_PACK_MAX_PAGES {
-                            priority_bp.push((*pg, data.clone()));
-                        } else if is_struct && struct_bp.len() < BOOT_PACK_MAX_PAGES {
-                            struct_bp.push((*pg, data.clone()));
                         }
                     }
                 }
@@ -2361,31 +2352,15 @@ impl WalReplicator {
                     },
                     sz,
                     structural,
-                    priority_bp,
-                    struct_bp,
                     chunk_hashes,
                 ))
             };
 
             let mut structural_pages: Vec<u32> = Vec::new();
-            let mut priority_bp_map: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
-            let mut struct_bp_map: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
             let mut all_chunk_hashes: Vec<[u8; 16]> = if compute_hashes_in_full_path {
                 Vec::with_capacity(commit_pages as usize)
             } else {
                 Vec::new()
-            };
-            let mut record_bp = |pri: Vec<(u32, Vec<u8>)>, st: Vec<(u32, Vec<u8>)>| {
-                for (pg, bytes) in pri {
-                    if priority_bp_map.len() < BOOT_PACK_MAX_PAGES || pg == 1 {
-                        priority_bp_map.insert(pg, bytes);
-                    }
-                }
-                for (pg, bytes) in st {
-                    if struct_bp_map.len() < BOOT_PACK_MAX_PAGES {
-                        struct_bp_map.insert(pg, bytes);
-                    }
-                }
             };
             if self.store.supports_parallel_io() && total_chunks > 1 {
                 let workers = (total_chunks as usize).min(4);
@@ -2408,23 +2383,21 @@ impl WalReplicator {
                     }
                 });
                 for slot in results {
-                    let (ch, sz, st, pri_bp, st_bp, ch_hashes) =
+                    let (ch, sz, st, ch_hashes) =
                         slot.into_inner().expect("replicate chunk worker result")?;
                     chunks.push(ch);
                     total_uploaded += sz;
                     structural_pages.extend(st);
-                    record_bp(pri_bp, st_bp);
                     if compute_hashes_in_full_path {
                         all_chunk_hashes.extend(ch_hashes);
                     }
                 }
             } else {
                 for cidx in 0..total_chunks {
-                    let (ch, sz, st, pri_bp, st_bp, ch_hashes) = upload_repl_chunk(cidx)?;
+                    let (ch, sz, st, ch_hashes) = upload_repl_chunk(cidx)?;
                     chunks.push(ch);
                     total_uploaded += sz;
                     structural_pages.extend(st);
-                    record_bp(pri_bp, st_bp);
                     if compute_hashes_in_full_path {
                         all_chunk_hashes.extend(ch_hashes);
                     }
@@ -2433,6 +2406,19 @@ impl WalReplicator {
             if compute_hashes_in_full_path {
                 built_hashes = Some(all_chunk_hashes);
             }
+            // Chosen while the read snapshot still holds the file's pages in place.
+            let boot_pages = if hotlist_enabled {
+                let interior: HashSet<u32> = structural_pages.iter().copied().collect();
+                fill_boot_pack(commit_pages, &[], |wanted, want| {
+                    wanted
+                        .iter()
+                        .filter(|pg| want != Want::Interior || interior.contains(pg))
+                        .filter_map(|&pg| read_page_range(&mut f, pg, pg).ok()?.pop())
+                        .collect()
+                })
+            } else {
+                Vec::new()
+            };
             drop(_read_guard);
 
             let snapshot_key = chunks.first().map(|c| c.key.clone()).unwrap_or_default();
@@ -2452,9 +2438,7 @@ impl WalReplicator {
                     &pfx,
                     target_txid,
                     page_size as u32,
-                    commit_pages,
-                    priority_bp_map,
-                    struct_bp_map,
+                    &boot_pages,
                     self.encryption_key.as_ref(),
                     false,
                 ) {
