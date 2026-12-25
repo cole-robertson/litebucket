@@ -27,7 +27,7 @@ jobs:
       - name: Unit & write-forwarding tests
         run: cargo test -p litebucket-cas -p litebucket-vfs --lib -p litebucket-handoff -p litebucket
       - name: Integration, torture, roadmap, local-ops, shutdown drain & OS chaos tests
-        run: cargo test -p litebucket-vfs --test failed_reload --test shutdown_drain --test default_vfs_local_ops --test edge_case_torture --test roadmap_features --test multiprocess_os_chaos --test missing_branch_file --test merge_history --test replicator_late_put
+        run: cargo test -p litebucket-vfs --test failed_reload --test open_race --test shutdown_drain --test default_vfs_local_ops --test edge_case_torture --test roadmap_features --test multiprocess_os_chaos --test missing_branch_file --test merge_history --test replicator_late_put
       - name: Rustdoc (-D warnings)
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
