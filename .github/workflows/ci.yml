@@ -87,6 +87,7 @@ jobs:
           --test stray_upload
           --test synchronous_off
           --test takeover
+          --test ttl_while_open
           --test verify_deep
       - name: Rustdoc (-D warnings)
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps

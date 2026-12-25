@@ -205,6 +205,18 @@ pub struct SnapshotManifest {
     pub life: Option<u64>,
 }
 
+impl SnapshotManifest {
+    /// Take over what belongs to the database and not to one snapshot of it from the manifest that this one
+    /// replaces, also where that has nothing. No connection remembers any of it: it could bring back a TTL that
+    /// was cleared, or the one of a database that had this name before.
+    pub(crate) fn keep_from(&mut self, prev: &SnapshotManifest) {
+        self.expires_at_ms = prev.expires_at_ms;
+        self.fork_parent_prefix = prev.fork_parent_prefix.clone();
+        self.fork_txid = prev.fork_txid;
+        self.life = prev.life;
+    }
+}
+
 pub(crate) fn new_life() -> Option<u64> {
     Some(uuid::Uuid::new_v4().as_u64_pair().0)
 }
@@ -1587,9 +1599,6 @@ struct DbInner {
     envelope_encryption: bool,
     manifest_wrapped_dek: Option<WrappedDek>,
     manifest_dek_persisted: bool,
-    manifest_expires_at_ms: Option<i64>,
-    manifest_fork_parent_prefix: Option<String>,
-    manifest_fork_txid: Option<u64>,
     allow_plaintext_read: bool,
     advertise_addr: Option<String>,
     known_owner_id: Option<String>,
@@ -2203,15 +2212,6 @@ impl DbInner {
                     VfsError::S3(S3Error::Config(format!("invalid snapshot manifest: {e}")))
                 })?;
                 validate_snapshot_manifest(&parsed, &prefix_slash, require_encrypted)?;
-                if parsed.expires_at_ms.is_some() {
-                    self.manifest_expires_at_ms = parsed.expires_at_ms;
-                }
-                if parsed.fork_parent_prefix.is_some() {
-                    self.manifest_fork_parent_prefix = parsed.fork_parent_prefix.clone();
-                }
-                if parsed.fork_txid.is_some() {
-                    self.manifest_fork_txid = parsed.fork_txid;
-                }
                 if let Some(ref wd) = parsed.wrapped_dek {
                     let kek = self
                         .kek_encryption_key
@@ -3731,10 +3731,7 @@ impl DbInner {
             &self.structural_pages,
             &live_hot,
         )?;
-        manifest.expires_at_ms = self.manifest_expires_at_ms;
         manifest.wrapped_dek = self.manifest_wrapped_dek.clone();
-        manifest.fork_parent_prefix = self.manifest_fork_parent_prefix.clone();
-        manifest.fork_txid = self.manifest_fork_txid;
         if self.hotlist_enabled {
             self.structural_pages = discovered_structural;
             self.manifest_hot_ranges = manifest.hot_page_ranges.clone();
@@ -3814,22 +3811,14 @@ impl DbInner {
                         return Ok(cur);
                     }
                     // Preserve live manifest envelope DEK, branch TTL & fork lineage across CAS updates!
+                    // Whoever can't read them must not write a manifest without them.
                     let mut cas_manifest = manifest.clone();
-                    if let Ok(prev) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
-                        if prev.wrapped_dek.is_some() {
-                            cas_manifest.wrapped_dek = prev.wrapped_dek.clone();
-                        }
-                        if prev.expires_at_ms.is_some() {
-                            cas_manifest.expires_at_ms = prev.expires_at_ms;
-                        }
-                        if prev.fork_parent_prefix.is_some() {
-                            cas_manifest.fork_parent_prefix = prev.fork_parent_prefix.clone();
-                        }
-                        if prev.fork_txid.is_some() {
-                            cas_manifest.fork_txid = prev.fork_txid;
-                        }
-                        cas_manifest.life = prev.life;
+                    let prev: SnapshotManifest = serde_json::from_slice(&existing.body)
+                        .map_err(|e| VfsError::S3(S3Error::Config(format!("invalid snapshot manifest: {e}"))))?;
+                    if prev.wrapped_dek.is_some() {
+                        cas_manifest.wrapped_dek = prev.wrapped_dek.clone();
                     }
+                    cas_manifest.keep_from(&prev);
                     let cas_bytes = serde_json::to_vec(&cas_manifest).unwrap();
                     match self.s3.put_if_match(&mkey, cas_bytes, &existing.etag) {
                         Ok(_) => {
@@ -3842,7 +3831,6 @@ impl DbInner {
                                 );
                             }
                             self.manifest_wrapped_dek = cas_manifest.wrapped_dek.clone();
-                            self.manifest_expires_at_ms = cas_manifest.expires_at_ms;
                             self.manifest_dek_persisted = cas_manifest.wrapped_dek.is_some();
                             self.last_compacted_txid = self.last_compacted_txid.max(txid);
                             self.compactions += 1;
@@ -6914,10 +6902,7 @@ fn compact_and_gc_detached(
         && let Some(arc) = weak.upgrade()
     {
         let g = arc.lock();
-        manifest.expires_at_ms = g.manifest_expires_at_ms;
         manifest.wrapped_dek = g.manifest_wrapped_dek.clone();
-        manifest.fork_parent_prefix = g.manifest_fork_parent_prefix.clone();
-        manifest.fork_txid = g.manifest_fork_txid;
     }
     let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
     let mkey = format!("{prefix_slash}manifest.json");
@@ -6942,21 +6927,12 @@ fn compact_and_gc_detached(
                         break;
                     }
                 let mut cas_manifest = manifest.clone();
-                if let Ok(prev) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
-                    if prev.wrapped_dek.is_some() {
-                        cas_manifest.wrapped_dek = prev.wrapped_dek.clone();
-                    }
-                    if prev.expires_at_ms.is_some() {
-                        cas_manifest.expires_at_ms = prev.expires_at_ms;
-                    }
-                    if prev.fork_parent_prefix.is_some() {
-                        cas_manifest.fork_parent_prefix = prev.fork_parent_prefix.clone();
-                    }
-                    if prev.fork_txid.is_some() {
-                        cas_manifest.fork_txid = prev.fork_txid;
-                    }
-                    cas_manifest.life = prev.life;
+                let prev: SnapshotManifest = serde_json::from_slice(&existing.body)
+                    .map_err(|e| VfsError::S3(S3Error::Config(format!("invalid snapshot manifest: {e}"))))?;
+                if prev.wrapped_dek.is_some() {
+                    cas_manifest.wrapped_dek = prev.wrapped_dek.clone();
                 }
+                cas_manifest.keep_from(&prev);
                 let cas_bytes = serde_json::to_vec(&cas_manifest).unwrap();
                 match s3.put_if_match(&mkey, cas_bytes, &existing.etag) {
                     Ok(_) => {
@@ -9260,21 +9236,12 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                             }
                         }
                         let mut cas_manifest = manifest.clone();
-                        if let Ok(prev) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
-                            if prev.wrapped_dek.is_some() {
-                                cas_manifest.wrapped_dek = prev.wrapped_dek.clone();
-                            }
-                            if prev.expires_at_ms.is_some() {
-                                cas_manifest.expires_at_ms = prev.expires_at_ms;
-                            }
-                            if prev.fork_parent_prefix.is_some() {
-                                cas_manifest.fork_parent_prefix = prev.fork_parent_prefix.clone();
-                            }
-                            if prev.fork_txid.is_some() {
-                                cas_manifest.fork_txid = prev.fork_txid;
-                            }
-                            cas_manifest.life = prev.life;
+                        // The commit is complete without a new manifest.
+                        let Ok(prev) = serde_json::from_slice::<SnapshotManifest>(&existing.body) else { break };
+                        if prev.wrapped_dek.is_some() {
+                            cas_manifest.wrapped_dek = prev.wrapped_dek.clone();
                         }
+                        cas_manifest.keep_from(&prev);
                         let cas_json = serde_json::to_vec(&cas_manifest).unwrap();
                         if s3.put_if_match(&mkey, cas_json, &existing.etag).is_ok() {
                             if !observed_prev_parents.is_empty() {
@@ -9782,10 +9749,10 @@ fn save_envelope_key(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
             db_checksum: None,
             boot_pack_key: None,
             parent_prefixes: Vec::new(),
-            expires_at_ms: g.manifest_expires_at_ms,
+            expires_at_ms: None,
             wrapped_dek: g.manifest_wrapped_dek.clone(),
-            fork_parent_prefix: g.manifest_fork_parent_prefix.clone(),
-            fork_txid: g.manifest_fork_txid,
+            fork_parent_prefix: None,
+            fork_txid: None,
             last_ltx: None,
             // As in every database that an app creates by opening it. Only `branch`, `clone` and `push`
             // set one: they can put a database in the place of another.
@@ -12749,9 +12716,6 @@ impl DbInner {
                     .unwrap_or(false),
             manifest_wrapped_dek: None,
             manifest_dek_persisted: false,
-            manifest_expires_at_ms: None,
-            manifest_fork_parent_prefix: None,
-            manifest_fork_txid: None,
             allow_plaintext_read: opts.allow_plaintext_read,
             advertise_addr: opts.advertise_addr.clone(),
             known_owner_id: None,
@@ -13239,10 +13203,10 @@ impl S3SqliteDb {
                 db_checksum: Some(0),
                 boot_pack_key: None,
                 parent_prefixes: Vec::new(),
-                expires_at_ms: g.manifest_expires_at_ms,
+                expires_at_ms: None,
                 wrapped_dek: None,
-                fork_parent_prefix: g.manifest_fork_parent_prefix.clone(),
-                fork_txid: g.manifest_fork_txid,
+                fork_parent_prefix: None,
+                fork_txid: None,
                 last_ltx: None,
                 life: None,
             });
@@ -13322,10 +13286,10 @@ impl S3SqliteDb {
             db_checksum: Some(total_checksum),
             boot_pack_key: None,
             parent_prefixes: Vec::new(),
-            expires_at_ms: g.manifest_expires_at_ms,
+            expires_at_ms: None,
             wrapped_dek: None,
-            fork_parent_prefix: g.manifest_fork_parent_prefix.clone(),
-            fork_txid: g.manifest_fork_txid,
+            fork_parent_prefix: None,
+            fork_txid: None,
             last_ltx: None,
             life: None,
         })
@@ -15808,9 +15772,6 @@ fn open_dynamic_uri_state(
             }),
         manifest_wrapped_dek: None,
         manifest_dek_persisted: false,
-        manifest_expires_at_ms: None,
-        manifest_fork_parent_prefix: None,
-        manifest_fork_txid: None,
         allow_plaintext_read: false,
         advertise_addr,
         known_owner_id: None,
