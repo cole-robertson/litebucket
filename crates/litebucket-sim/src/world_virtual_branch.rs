@@ -3,7 +3,8 @@ use std::collections::BTreeMap;
 use litebucket_cas::BlockingObjectStore;
 use litebucket_vfs::{
     LogicalMergeOptions, MergeConflictPolicy, MergeGranularity, S3SqliteDb, S3VfsOptions,
-    VfsMutantHooks, branch_sqlite_prefix_with_store_keys, merge_branch_with_store_opts,
+    SnapshotManifest, VfsMutantHooks, branch_sqlite_prefix_with_store_keys, ltx::LtxHeader,
+    merge_branch_with_store_opts,
     shred_prefix_with_store,
 };
 
@@ -49,6 +50,18 @@ fn open_db(
     opts.cache_pages = 8;
     opts.mutant_hooks = mutants;
     S3SqliteDb::open_with_store(store, opts)
+}
+
+/// Whether a commit after the parent's snapshot has written whole chunks. That happens when its own
+/// update of the manifest failed. Such a commit can't be shared, so `branch` has to make a full copy.
+fn tail_has_a_chunk_commit(s3: &std::sync::Arc<SimulatedS3>, prefix: &str) -> bool {
+    let store = s3.oracle_view();
+    let manifest = store.get_object(&format!("{prefix}/manifest.json")).unwrap();
+    let snapshot = serde_json::from_slice::<SnapshotManifest>(&manifest.body).unwrap().snapshot_txid;
+    store.list_prefix(&format!("{prefix}/ltx/")).unwrap().iter().any(|o| {
+        let frame = LtxHeader::decode(&store.get_object(&o.key).unwrap().body).unwrap();
+        frame.max_txid > snapshot && frame.is_chunk_commit()
+    })
 }
 
 /// World 8: Deterministic Simulation of 1-PUT Virtual CoW Branching & Fail-Closed Parent GC Pins.
@@ -504,6 +517,7 @@ pub fn run_virtual_branch_world(
     // (`retain_txids = 1`) while a live branch edits a disjoint column (`note` vs `label`)!
     if !vfs_mutants.disable_branch_pin_protection && !vfs_mutants.gc_deletes_uncompacted_ltx {
         let merge_br_pfx = format!("vb/preview/merge-proof-{seed}");
+        let must_copy = tail_has_a_chunk_commit(&s3, parent_prefix);
         if let Ok(rep) = branch_sqlite_prefix_with_store_keys(
             s3.node_view("merge-proof-fork", true),
             parent_prefix,
@@ -514,8 +528,16 @@ pub fn run_virtual_branch_world(
             None,
             true,
         ) {
-            if !rep.virtual_branch {
-                violations.push("merge-proof branch did not use virtual CoW path".into());
+            if rep.virtual_branch == must_copy {
+                violations.push(format!(
+                    "merge-proof branch: virtual={}, but a chunk commit after the snapshot={must_copy}",
+                    rep.virtual_branch
+                ));
+            }
+            let mark = s3.oracle_view().get_object(&format!("{merge_br_pfx}/manifest.json")).ok();
+            let mark = mark.and_then(|m| serde_json::from_slice::<SnapshotManifest>(&m.body).ok());
+            if mark.and_then(|m| m.fork_parent_prefix).as_deref() != Some(parent_prefix) {
+                violations.push("merge-proof branch does not say what it was forked from".into());
             }
             if let Ok(pdb) = open_db(s3.node_view("merge-proof-parent", true), parent_prefix, vfs_mutants) {
                 for r in 0..3 {
@@ -532,6 +554,11 @@ pub fn run_virtual_branch_world(
                     [],
                 );
             }
+            let parent_docs = || {
+                let db = open_db(s3.node_view("merge-proof-check", false), parent_prefix, vfs_mutants);
+                db.map_err(|e| e.to_string()).and_then(|db| read_all_docs(&db))
+            };
+            let before = parent_docs();
             match merge_branch_with_store_opts(
                 s3.node_view("merge-proof-apply", true),
                 &merge_br_pfx,
@@ -556,6 +583,14 @@ pub fn run_virtual_branch_world(
                     mrep.columns_merged,
                     mrep.conflicts.len()
                 )),
+                // Nothing in the parent keeps the commit that a full copy was forked from. Once it is
+                // cleaned up, `merge` has to say so and leave the parent as it is.
+                Err(e)
+                    if must_copy
+                        && (e.to_string().contains("no commits for txid")
+                            || e.to_string().contains("garbage-collected"))
+                        && before.is_ok()
+                        && parent_docs() == before => {}
                 Err(e) => violations.push(format!("merge-proof failed after 3 parent compactions: {e}")),
             }
             let _ = shred_prefix_with_store(s3.node_view("merge-proof-shred", true), &merge_br_pfx);

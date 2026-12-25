@@ -68,6 +68,7 @@ jobs:
           --test roadmap_features
           --test shortened_database
           --test shutdown_drain
+          --test small_branch_mark
           --test stray_upload
           --test takeover
       - name: Rustdoc (-D warnings)
