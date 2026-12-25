@@ -25,6 +25,7 @@ use crate::ltx::{
     LTX_FLAG_INCREMENTAL, LTX_HEADER_SIZE, LtxHeader, encode_chunk_commit_ltx, encode_ltx_with_key,
 };
 use crate::page_index::DEFAULT_SNAPSHOT_CHUNK_PAGES;
+use crate::vfs::{FrameState, frame_states};
 use crate::vfs::{
     BranchPinRecord, MAX_VIRTUAL_BRANCH_ANCESTORS, S3SqliteDb, S3VfsOptions, SnapshotManifest,
     VfsError, VfsStats, branch_pin_object_key, fetch_ltx_headers_batch_pub, open_local_sqlite,
@@ -400,9 +401,13 @@ pub fn list_ltx_history_with_store(
 
     let raw_keys: Vec<String> = keys.iter().map(|(_, _, k)| k.clone()).collect();
     let fetched = fetch_ltx_headers_batch_pub(&store, &raw_keys)?;
-
+    let named = raw_keys.iter().map(String::as_str);
+    let states = frame_states(&named.zip(fetched.iter().map(|(hdr, _)| *hdr)).collect::<Vec<_>>());
     // Deduplicate by txid (prefer incremental LTX metadata if both snapshot & watermark LTX share a txid)
-    for ((txid, is_snap, key), (hdr, _)) in keys.into_iter().zip(fetched) {
+    for (((txid, is_snap, key), (hdr, _)), state) in keys.into_iter().zip(fetched).zip(states) {
+        if state != FrameState::Real {
+            continue; // no version that ever existed
+        }
         let info = LtxFrameInfo {
             txid,
             key,
