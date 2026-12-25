@@ -471,23 +471,16 @@ pub fn pull_to_file(
         }
     }
     let out = Path::new(&output_path);
-    let rep = litebucket_vfs::pull_sqlite_file_with_store_opts(
-        store,
-        &prefix,
-        out,
-        pin_txid.map(|t| t as u64),
-        key,
-    )
-    .map_err(|e| Error::from_reason(e.to_string()))?;
-    if seed_wal.unwrap_or(true) && rep.txid > 0 && pin_txid.is_none() {
-        litebucket_vfs::prepare_restored_db_for_incremental_sync(
-            out,
-            &prefix,
-            rep.txid,
-            rep.commit_pages,
-        )
-        .map_err(|e| Error::from_reason(e.to_string()))?;
+    let rep = match pin_txid {
+        None if seed_wal.unwrap_or(true) => {
+            litebucket_vfs::pull_sqlite_file_for_replication(store, &prefix, out, key)
+        }
+        _ => {
+            let txid = pin_txid.map(|t| t as u64);
+            litebucket_vfs::pull_sqlite_file_with_store_opts(store, &prefix, out, txid, key)
+        }
     }
+    .map_err(|e| Error::from_reason(e.to_string()))?;
     serde_json::to_string(&rep).map_err(|e| Error::from_reason(e.to_string()))
 }
 

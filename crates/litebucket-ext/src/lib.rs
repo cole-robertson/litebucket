@@ -789,12 +789,12 @@ unsafe fn replicate_start_here(
                             continue;
                         }
                         Ok(_) => {
-                            match litebucket_vfs::pull_sqlite_file_with_store_opts(
+                            match litebucket_vfs::restore_sqlite_file(
                                 std::sync::Arc::clone(&store),
                                 &prefix,
                                 &target.path,
-                                None,
                                 key,
+                                true,
                             ) {
                                 Ok(_) => {}
                                 Err(litebucket_vfs::VfsError::S3(
@@ -873,7 +873,8 @@ unsafe fn replicate_start_here(
                 }
             }
 
-            let update_status = |pool: &litebucket_vfs::WalReplicatorPool,
+            let mut told = (std::time::Instant::now(), Vec::new());
+            let mut update_status = |pool: &litebucket_vfs::WalReplicatorPool,
                                  outcomes: &[Result<
                 litebucket_vfs::WalSyncReport,
                 (String, litebucket_vfs::VfsError),
@@ -884,6 +885,17 @@ unsafe fn replicate_start_here(
                     if let Err((pfx, e)) = out {
                         last_err = Some(format!("{pfx}: {e}"));
                     }
+                }
+                // The app may never ask for the status. Again each minute, as nothing changes by itself.
+                let (at, fenced) = (&told.0, &snap.fenced_prefixes);
+                if !fenced.is_empty() && (told.1 != *fenced || at.elapsed().as_secs() >= 60) {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "[litebucket] NOTHING IS BACKED UP ANY MORE for {}: another replicator has \
+                         written to this backup. Once no other one is running, restart this app",
+                        fenced.join(", ")
+                    );
+                    told = (std::time::Instant::now(), fenced.clone());
                 }
                 let mut st = status_bg.lock().unwrap_or_else(|e| e.into_inner());
                 st.active_databases = snap.active_databases;

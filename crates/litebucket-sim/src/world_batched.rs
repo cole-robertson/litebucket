@@ -130,6 +130,51 @@ fn repeat_commit_into_full_buffer(s3: &Arc<SimulatedS3>, hooks: VfsMutantHooks) 
     sql("INSERT INTO items VALUES (2, 'next')")
 }
 
+/// In a bucket of its own, where most uploads land late, a query is open on another connection of the pool
+/// while the writer finds out what became of its uploads, uploads newer commits and compacts. The flush
+/// must not wait for the query, and the query must get the rows it began with.
+fn query_open_over_late_uploads(seed: u64) -> Result<(), String> {
+    let faults = SimFaultConfig { late_put_per_mille: 700, ..SimFaultConfig::default() };
+    let s3 = SimulatedS3::new(seed, faults);
+    let mut rng = SimRng::new(seed);
+    let db = open_batched(&s3, "query", true, VfsMutantHooks::default(), 5, 3).map_err(|e| e.to_string())?;
+    let sql = |sql: &str| db.conn().execute_batch(sql).map_err(|e| format!("`{sql}`: {e}"));
+    sql("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT NOT NULL)")?;
+    for round in 0..20 {
+        for commit in 0..1 + rng.gen_range(3) {
+            let id = round * 10 + commit;
+            sql(&format!("INSERT INTO items VALUES ({id}, printf('%05000d', {id}))"))?;
+            let _ = db.flush();
+        }
+        let expected = read_all_ids(&db)?;
+        let reader = db.open_pooled_conn().map_err(|e| e.to_string())?;
+        let (started, has_started) = std::sync::mpsc::channel();
+        let (flushed, has_flushed) = std::sync::mpsc::channel();
+        let got = std::thread::scope(|s| {
+            let query = s.spawn(move || {
+                let mut stmt = reader.prepare("SELECT id FROM items WHERE length(val) > 0 ORDER BY id")?;
+                let mut rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+                let first = rows.next();
+                let _ = started.send(());
+                let in_time = has_flushed.recv_timeout(std::time::Duration::from_secs(20)).is_ok();
+                let got = first.into_iter().chain(rows).collect::<Result<BTreeSet<_>, _>>()?;
+                Ok::<_, rusqlite::Error>((in_time, got))
+            });
+            let _ = has_started.recv();
+            // It takes some tries until one of the uploads has landed.
+            let _ = (0..50).any(|_| db.flush().is_ok());
+            let _ = flushed.send(());
+            query.join().expect("the query panicked")
+        });
+        match got.map_err(|e| format!("OPEN_QUERY_FAILED round={round}: {e}"))? {
+            (false, _) => return Err(format!("FLUSH_WAITS_FOR_AN_OPEN_QUERY round={round}")),
+            (true, got) if got != expected => return Err(format!("OPEN_QUERY_LEFT_ITS_SNAPSHOT round={round}")),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Deterministic simulation world for `SyncMode::Batched` write-back durability,
 /// rollback isolation, `PRAGMA litebucket_flush`, zombie 412 flush fencing, and automatic
 /// snapshot compaction + LTX garbage collection with PITR retention verification.
@@ -176,6 +221,9 @@ pub fn run_batched_world(
         violations.push(format!("BOOTSTRAP_FLUSH_FAILED: {e}"));
     }
     s3.set_faults(faults);
+    if let Err(e) = query_open_over_late_uploads(seed) {
+        violations.push(e);
+    }
 
     let mut durable_ids: BTreeSet<i64> = BTreeSet::from([0]);
     let mut staged_ids: BTreeSet<i64> = BTreeSet::new();

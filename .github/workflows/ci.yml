@@ -48,9 +48,12 @@ jobs:
           --test branch_markers
           --test catch_up_unflushed
           --test clone_ttl
+          --test compact_pragma
           --test compacted_right_after
           --test default_vfs_local_ops
           --test edge_case_torture
+          --test envelope_key
+          --test envelope_killed
           --test failed_commit
           --test failed_reload
           --test fork
@@ -59,6 +62,7 @@ jobs:
           --test late_flush
           --test lease_keeps_commits
           --test live_upload_consistency
+          --test local_branch_force
           --test local_merge_state
           --test lost_commits
           --test merge_history
@@ -69,14 +73,18 @@ jobs:
           --test publish_checked
           --test pull_over_old_file
           --test refused_shred
+          --test replay_only_the_branch
           --test replicator_late_put
+          --test restore_envelope
           --test restore_live
           --test roadmap_features
           --test shortened_database
           --test shutdown_drain
           --test small_branch_mark
           --test stray_upload
+          --test synchronous_off
           --test takeover
+          --test verify_deep
       - name: Rustdoc (-D warnings)
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
       - name: No raw open of a file that SQLite may have open

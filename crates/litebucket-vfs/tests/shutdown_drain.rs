@@ -15,7 +15,21 @@ struct InMemStore {
     objects: Mutex<HashMap<String, (Vec<u8>, String)>>,
     metrics: S3Metrics,
     fail_puts: AtomicBool,
+    /// Nothing gets an answer. What is uploaded lands all the same.
+    no_answers: AtomicBool,
 }
+
+impl InMemStore {
+    fn answer(&self, key: &str) -> Result<(), S3Error> {
+        if self.no_answers.load(Ordering::SeqCst) {
+            return Err(S3Error::Status { status: 503, key: key.to_string(), body: "no answer".into() });
+        }
+        Ok(())
+    }
+}
+
+/// Draining is for the whole process.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 impl BlockingObjectStore for InMemStore {
     fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
@@ -32,7 +46,7 @@ impl BlockingObjectStore for InMemStore {
         }
         let etag = format!("\"etag-{}\"", map.len() + 1);
         map.insert(key.to_string(), (body, etag.clone()));
-        Ok(etag)
+        self.answer(key).map(|()| etag)
     }
 
     fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error> {
@@ -55,6 +69,7 @@ impl BlockingObjectStore for InMemStore {
     }
 
     fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
+        self.answer(key)?;
         let map = self.objects.lock();
         match map.get(key) {
             Some((body, etag)) => Ok(ObjectData {
@@ -66,6 +81,7 @@ impl BlockingObjectStore for InMemStore {
     }
 
     fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Bytes, S3Error> {
+        self.answer(key)?;
         let map = self.objects.lock();
         match map.get(key) {
             Some((body, _)) => {
@@ -113,6 +129,7 @@ impl BlockingObjectStore for InMemStore {
 
 #[test]
 fn begin_shutdown_drain_sets_draining_and_promotes_late_batched_writes_to_sync() {
+    let _alone = ONE_AT_A_TIME.lock();
     assert!(!is_draining());
     let store = Arc::new(InMemStore::default());
     let prefix = format!("drain-barrier-{}", uuid::Uuid::new_v4().simple());
@@ -242,4 +259,84 @@ fn begin_shutdown_drain_sets_draining_and_promotes_late_batched_writes_to_sync()
 
     // Clear fault injection so drop flush completes cleanly.
     bad_store.fail_puts.store(false, Ordering::SeqCst);
+}
+
+/// Commits are acknowledged, the upload lands and gets no answer, and a query is open when the process is
+/// told to stop. The shutdown must not wait for the query, and every commit that said OK is in the bucket.
+#[test]
+fn shutdown_with_an_open_query_after_an_upload_without_an_answer() {
+    let _alone = ONE_AT_A_TIME.lock();
+    for write_lease in [true, false] {
+        let store = Arc::new(InMemStore::default());
+        let prefix = format!("drain-query-{write_lease}");
+        let mut opts = S3VfsOptions::new(&prefix);
+        opts.sync_mode = SyncMode::Batched;
+        opts.write_lease = write_lease;
+        let db = S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
+        db.conn()
+            .execute_batch(
+                "CREATE TABLE t(id INTEGER PRIMARY KEY);
+                 WITH RECURSIVE s(i) AS (SELECT -999 UNION ALL SELECT i + 1 FROM s WHERE i < 0) INSERT INTO t SELECT i FROM s",
+            )
+            .unwrap();
+        db.flush().unwrap();
+
+        // The uploader in the background gets no answer.
+        store.no_answers.store(true, Ordering::SeqCst);
+        let uploads = store.objects.lock().len();
+        db.conn().execute("INSERT INTO t VALUES (1)", []).unwrap();
+        while store.objects.lock().len() == uploads {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        db.conn().execute("INSERT INTO t VALUES (2)", []).unwrap();
+
+        let reader = db.open_pooled_conn().unwrap();
+        let mut stmt = reader.prepare("SELECT id FROM t ORDER BY id").unwrap();
+        let mut query = stmt.query([]).unwrap();
+        query.next().unwrap().unwrap();
+        store.no_answers.store(false, Ordering::SeqCst);
+
+        // The rest of the application goes on.
+        let stop = Arc::new(AtomicBool::new(false));
+        let app = {
+            let (conn, stop) = (db.open_pooled_conn().unwrap(), Arc::clone(&stop));
+            conn.busy_timeout(std::time::Duration::from_millis(50)).unwrap();
+            std::thread::spawn(move || {
+                let mut said_ok = vec![1, 2];
+                for id in 3.. {
+                    if stop.load(Ordering::SeqCst) {
+                        return said_ok;
+                    }
+                    if conn.execute("INSERT INTO t VALUES (?1)", [id]).is_ok() {
+                        said_ok.push(id);
+                    }
+                }
+                unreachable!()
+            })
+        };
+        let (done, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(begin_shutdown_drain()));
+        let drained = answer.recv_timeout(std::time::Duration::from_secs(10));
+        let in_bucket = || {
+            let cold = S3SqliteDb::open_with_store(store.clone(), S3VfsOptions::new(&prefix)).unwrap();
+            let mut stmt = cold.conn().prepare("SELECT id FROM t WHERE id > 0 ORDER BY id").unwrap();
+            stmt.query_map([], |r| r.get::<_, i64>(0)).unwrap().map(Result::unwrap).collect::<Vec<_>>()
+        };
+        let at_the_end = in_bucket();
+        let mut read_on = 1;
+        while query.next().unwrap().is_some() {
+            read_on += 1;
+        }
+        drop(query);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        stop.store(true, Ordering::SeqCst);
+        let said_ok = app.join().unwrap();
+        set_draining(false);
+
+        drained.unwrap_or_else(|_| panic!("write_lease={write_lease}: the shutdown waits for the query, and the bucket has {at_the_end:?}"));
+        assert!(at_the_end.starts_with(&[1, 2]), "write_lease={write_lease}: {at_the_end:?}");
+        assert_eq!(read_on, 1_002, "write_lease={write_lease}: the query has its snapshot");
+        assert!(said_ok.len() > 2, "write_lease={write_lease}: after the query the application writes again");
+        assert_eq!(in_bucket(), said_ok, "write_lease={write_lease}");
+    }
 }

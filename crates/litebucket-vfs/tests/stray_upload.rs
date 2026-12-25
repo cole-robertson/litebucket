@@ -612,7 +612,9 @@ fn a_stray_changes_no_point_in_time() {
 #[test]
 fn a_restore_across_a_stray() {
     let stray = stray(3, 40);
-    let good = stray.base + 9;
+    // On a slow machine, some of the versions after the stray are merged too, and have no point of their own.
+    let history = litebucket_vfs::list_ltx_history_with_store(store(&stray.bucket), &stray.bucket.prefix).unwrap();
+    let good = history.iter().map(|f| f.txid).find(|&t| t > stray.base + 4).unwrap();
     drop(stray.other);
     litebucket_vfs::restore_in_place_with_store(store(&stray.bucket), &stray.bucket.prefix, good, None).unwrap();
     assert!(pull(&stray.bucket, &stray.bucket.prefix, None).unwrap().1 == stray.versions[&good].1);
