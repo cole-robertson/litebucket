@@ -3334,6 +3334,17 @@ impl DbInner {
         (self.has_staged() || !self.flushing_pages.is_empty()) && !self.mutant_hooks.catch_up_under_staged
     }
 
+    /// Whether the compacted snapshot already contains `txid`. Once its LTX is cleaned up, the key is free
+    /// again: S3 would take another upload there, and nobody would ever read it.
+    fn snapshot_contains(s3: &dyn BlockingObjectStore, manifest_key: &str, txid: u64) -> Result<bool, VfsError> {
+        match s3.get_object(manifest_key) {
+            Ok(obj) => Ok(serde_json::from_slice::<SnapshotManifest>(&obj.body)
+                .is_ok_and(|m| m.snapshot_txid >= txid)),
+            Err(S3Error::NotFound(_)) => Ok(false),
+            Err(e) => Err(VfsError::S3(e)),
+        }
+    }
+
     fn check_not_behind_compacted_snapshot(
         s3: &dyn BlockingObjectStore,
         manifest_key: &str,
@@ -8981,30 +8992,33 @@ fn flush_staged_unlocked_impl(
     // ZERO extra S3 requests. If a SIGSTOP zombie wakes up AFTER its local lease deadline expired,
     // verify `write_lock.json` still belongs to us BEFORE uploading `ltx/{next_txid}` so a zombie
     // can NEVER race ahead of a new live Batched lease holder and steal `ltx/{next_txid}`!
+    // Nor may it upload to a txid that others have used and cleaned up while the lease was away. Having
+    // the lease back says nothing about that: `fenced` does.
     let verify_lease = {
         let g = inner.lock();
         if !g.has_staged() {
             return Ok(false);
         }
-        if g.write_lease_enabled
-            && !lease_already_verified
+        let lapsed = !lease_already_verified
             && !g
                 .lease_held_until
                 .map(|t| t > Instant::now())
-                .unwrap_or(false)
-        {
-            Some((Arc::clone(&g.s3), g.write_lock_key(), g.node_id.clone()))
+                .unwrap_or(false);
+        if g.write_lease_enabled && (lapsed || g.fenced) {
+            let next_txid = g.current_txid + 1;
+            Some((Arc::clone(&g.s3), g.write_lock_key(), g.node_id.clone(), g.manifest_key(), next_txid))
         } else {
             None
         }
     };
-    if let Some((s3_l, lock_key, my_node_id)) = verify_lease {
+    if let Some((s3_l, lock_key, my_node_id, mkey, next_txid)) = verify_lease {
         match s3_l.get_object(&lock_key) {
             Ok(obj) => {
                 let stolen = serde_json::from_slice::<WriteLockRecord>(&obj.body)
                     .map(|rec| !rec.owner.is_empty() && rec.owner != my_node_id)
                     .unwrap_or(false);
-                if stolen {
+                if stolen || DbInner::snapshot_contains(s3_l.as_ref(), &mkey, next_txid)? {
+                    warn!(next_txid, "others wrote while the write lease was away: dropping the commits that wait here");
                     let mut g = wait_for_commit_publish_slot(inner);
                     if !g.mutant_hooks.skip_staged_clear_on_batched_fence {
                         g.staged_pages.clear();
@@ -9194,7 +9208,7 @@ fn flush_staged_unlocked_impl(
         }
         let key = g.ltx_key(next_txid);
         let mkey = g.manifest_key();
-        let lease_deadline = if g.write_lease_enabled && !g.may_be_behind {
+        let lease_deadline = if g.write_lease_enabled && !g.may_be_behind && !g.fenced {
             g.lease_held_until
         } else {
             None
