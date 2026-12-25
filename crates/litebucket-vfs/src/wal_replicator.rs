@@ -46,7 +46,7 @@ use crate::vfs::{
     DEFAULT_HOTLIST_MAX_PAGES, S3SqliteDb, S3VfsOptions, SnapshotManifest, VfsError,
     build_and_upload_boot_pack, encode_hot_page_ranges, hotlist_enabled_from_env,
     is_sqlite_btree_structural_page, open_existing_local_sqlite, open_local_sqlite,
-    open_local_sqlite_ro, pull_sqlite_file_with_store_opts, push_sqlite_file_with_store_opts,
+    open_local_sqlite_ro, push_sqlite_file_with_store_opts, restore_sqlite_file,
 };
 
 const WAL_MAGIC_LE: u32 = 0x377f_0682;
@@ -3085,13 +3085,7 @@ impl WalReplicatorPool {
                 (Some(k), None) => Some(k.clone()),
                 (None, _) => None,
             };
-            match pull_sqlite_file_with_store_opts(
-                Arc::clone(&self.store),
-                &prefix,
-                &target.path,
-                None,
-                key,
-            ) {
+            match restore_sqlite_file(Arc::clone(&self.store), &prefix, &target.path, key) {
                 Ok(rep) if rep.txid == 0 && rep.commit_pages == 0 => {
                     tracing::info!(
                         prefix = %prefix,
@@ -3416,6 +3410,7 @@ impl WalReplicatorPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vfs::pull_sqlite_file_with_store_opts;
     use bytes::Bytes;
     use litebucket_cas::{ListedObject, ObjectData, S3MetricsSnapshot};
     use parking_lot::RwLock;
@@ -4400,6 +4395,53 @@ mod tests {
         );
         assert_eq!(forced.sync_once().unwrap().txid, 3);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Up to v0.8.0, the newest state of a backup could be damaged.
+    #[test]
+    fn a_damaged_backup_is_not_restored() {
+        let dir = std::env::temp_dir().join(format!("lb-restore-damaged-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store: Arc<dyn BlockingObjectStore> = Arc::new(MemStore::default());
+        let live = dir.join("live.sqlite3");
+        let app = open_local_sqlite(&live).unwrap();
+        app.execute_batch(
+            "PRAGMA journal_mode = WAL; CREATE TABLE a (v); CREATE TABLE b (v); INSERT INTO a VALUES (1);",
+        )
+        .unwrap();
+        let mut rep = WalReplicator::new(Arc::clone(&store), &live, "shop/main", None);
+        rep.sync_once().unwrap();
+        // Both tables in the same page.
+        app.execute_batch(
+            "PRAGMA writable_schema = ON;
+             UPDATE sqlite_schema SET rootpage = (SELECT rootpage FROM sqlite_schema WHERE name = 'a');",
+        )
+        .unwrap();
+        rep.sync_once().unwrap();
+
+        let new_server = dir.join("new-server");
+        let path = new_server.join("app.sqlite3");
+        let target =
+            ReplicateDbTarget { path: path.clone(), prefix: "shop/main".into(), tenant_key_id: None };
+        let config = ReplicatePoolConfig { dbs: vec![target], ..ReplicatePoolConfig::default() };
+        let mut pool = WalReplicatorPool::new(Arc::clone(&store), None, config);
+        // Docker starts us again and again.
+        pool.restore_missing_explicit_dbs().expect_err("it is damaged");
+        let error = pool.restore_missing_explicit_dbs().expect_err("it is damaged").to_string();
+        assert!(error.contains("'shop/main' is damaged"), "{error}");
+        let way_out = format!("litebucket pull --prefix shop/main --txid 1 -o {}", path.display());
+        assert!(error.contains(&way_out), "{error}");
+        let left: Vec<_> = std::fs::read_dir(&new_server).unwrap().map(|e| e.unwrap().path()).collect();
+        let kept = new_server.join("app.sqlite3.damaged");
+        assert_eq!(left, std::slice::from_ref(&kept), "one copy, not under the name of the database");
+        assert!(error.contains(&format!("{}", kept.display())), "{error}");
+
+        // The way out works, and `pull` itself still hands over a damaged copy and says so.
+        let sound = pull_sqlite_file_with_store_opts(Arc::clone(&store), "shop/main", &path, Some(1), None);
+        assert_eq!(sound.unwrap().integrity_check, "ok");
+        let copy = pull_sqlite_file_with_store_opts(store, "shop/main", &path, None, None).unwrap();
+        assert_ne!(copy.integrity_check, "ok");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -377,6 +377,22 @@ class TestWorker(unittest.TestCase):
         litebucket.LocalBranchRepo.init(self.db)
         app.close()
 
+    def test_a_damaged_backup_is_not_restored(self) -> None:
+        app = self.app("""
+            app.execute("CREATE TABLE other (v)")
+            wait_for(lambda s: s["total_syncs"] >= 1)
+            time.sleep(0.5)
+            app.execute("PRAGMA writable_schema = ON")  # Both tables in the same page.
+            app.execute("UPDATE sqlite_schema SET rootpage = (SELECT rootpage FROM sqlite_schema WHERE name = 't')")
+            rep.stop()
+            new = db + "-new"
+            rep = litebucket.start_replicator({"dbs": [{"path": new, "prefix": prefix}], "auto_restore": True})
+            wait_for(lambda s: s["finished"])
+            print(os.path.exists(new), os.path.exists(new + ".damaged"), rep.status()["last_error"], flush=True)
+        """)
+        out, _ = app.communicate(timeout=60)
+        self.assertRegex(out, f"^False True auto-restore .*'{self.prefix}' is damaged.*litebucket pull --prefix {self.prefix} --txid")
+
 
 if __name__ == "__main__":
     unittest.main()
