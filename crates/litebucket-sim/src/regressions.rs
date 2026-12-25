@@ -7,4 +7,10 @@
 /// (world, seed, steps, what it was)
 pub const SEEDS: &[(&str, u64, usize, &str)] = &[
     ("write_lease", 184, 80, "a paused writer took its lease back and uploaded to a txid that had been cleaned up"),
+    ("virtual_branch", 8, 80, "one failed read left the marker of a deleted branch in its parent"),
+    ("virtual_branch", 538, 80, "one failed read left the marker of a deleted branch in its parent"),
+    ("virtual_branch", 1263, 80, "one failed read left the marker of a deleted branch in its parent"),
+    ("virtual_branch", 1364, 80, "one failed read left the marker of a deleted branch in its parent"),
+    ("virtual_branch", 1583, 80, "one failed read left the marker of a deleted branch in its parent"),
+    ("virtual_branch", 1619, 80, "one failed read left the marker of a deleted branch in its parent"),
 ];

@@ -242,17 +242,24 @@ pub(crate) fn release_retired_branch_pins(
         if !new_parents.iter().any(|p| p == parent)
             && let Ok(parent_ps) = crate::ops::canonical_prefix_slash(parent, false)
         {
-            let Ok(pin_key) = overlay::publish::pin_key(s3, &parent_ps, branch_prefix_slash) else {
+            // One failed read must not decide this. A pin that stays here for no reason stops the
+            // parent's cleanup for good, and without the pin of the fork ancestor `merge` fails.
+            let found = (0..16).find_map(|_| {
+                let key = overlay::publish::pin_key(s3, &parent_ps, branch_prefix_slash).ok()?;
+                match s3.get_object(&key) {
+                    Ok(pin) => Some(Some((key, pin))),
+                    Err(S3Error::NotFound(_)) => Some(None),
+                    Err(_) => None,
+                }
+            });
+            let Some(Some((pin_key, pin))) = found else {
                 continue;
             };
             // Preserve the direct fork parent's `fork_manifest` pin across child compactions so
             // 3-way SQL `merge` can still reconstruct `parent@fork_txid` even after the child
             // compacts its own chunks; `shred_prefix_with_store` releases it when the branch ends.
-            let keeps_fork_ancestor = s3
-                .get_object(&pin_key)
-                .ok()
-                .and_then(|o| serde_json::from_slice::<BranchPinRecord>(&o.body).ok())
-                .is_some_and(|rec| rec.fork_manifest.is_some());
+            let keeps_fork_ancestor = serde_json::from_slice::<BranchPinRecord>(&pin.body)
+                .is_ok_and(|rec| rec.fork_manifest.is_some());
             if keeps_fork_ancestor {
                 continue;
             }

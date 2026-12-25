@@ -1684,6 +1684,40 @@ pub fn branch_sqlite_prefix_with_store_ttl(
     same_key: bool,
     ttl_secs: Option<u64>,
 ) -> Result<CloneReport, VfsError> {
+    for _ in 0..8 {
+        if let Some(report) = try_branch(
+            &store,
+            from_prefix,
+            to_prefix,
+            pin_txid,
+            force,
+            src_encryption_key.clone(),
+            dst_encryption_key.clone(),
+            same_key,
+            ttl_secs,
+        )? {
+            return Ok(report);
+        }
+    }
+    Err(VfsError::S3(S3Error::Config(format!(
+        "'{from_prefix}' was compacted each time while it was being branched, try again"
+    ))))
+}
+
+/// `None`: the source's manifest changed before our pins were there. Its cleanup may not have seen
+/// them, and may have deleted chunks that they name.
+#[allow(clippy::too_many_arguments)]
+fn try_branch(
+    store: &Arc<dyn BlockingObjectStore>,
+    from_prefix: &str,
+    to_prefix: &str,
+    pin_txid: Option<u64>,
+    force: bool,
+    src_encryption_key: Option<EncryptionKey>,
+    dst_encryption_key: Option<EncryptionKey>,
+    same_key: bool,
+    ttl_secs: Option<u64>,
+) -> Result<Option<CloneReport>, VfsError> {
     let src_ps = canonical_prefix_slash(from_prefix, false)?;
     let dst_ps = canonical_prefix_slash(to_prefix, false)?;
     if src_ps == dst_ps {
@@ -1771,8 +1805,8 @@ pub fn branch_sqlite_prefix_with_store_ttl(
                         "destination prefix '{to_prefix}' already exists (pass --force to overwrite)"
                     ))));
                 }
-                ensure_no_active_child_branch_pins(&store, &dst_ps, to_prefix)?;
-                release_branch_pins(&store, &dst_ps)?;
+                ensure_no_active_child_branch_pins(store, &dst_ps, to_prefix)?;
+                release_branch_pins(store, &dst_ps)?;
                 for sub in ["ltx/", "snapshots/"] {
                     if let Ok(objs) = store.list_prefix(&format!("{dst_ps}{sub}")) {
                         for o in objs {
@@ -1781,7 +1815,7 @@ pub fn branch_sqlite_prefix_with_store_ttl(
                     }
                 }
                 let _ = store.delete_object(&format!("{dst_ps}manifest.json"));
-                fence_write_lock_epoch(&store, &dst_ps);
+                fence_write_lock_epoch(store, &dst_ps);
             }
 
             // 1. Fail-closed ordering: write branch pin markers under each owning ancestor prefix
@@ -1835,6 +1869,18 @@ pub fn branch_sqlite_prefix_with_store_ttl(
                     }
                     return Err(VfsError::S3(e));
                 }
+            }
+            // From here on every cleanup sees our pins. One that didn't had replaced the manifest first.
+            let now = store.get_object(&format!("{src_ps}manifest.json"));
+            if !now.as_ref().is_ok_and(|m| m.etag == m_obj.etag) {
+                for k in &written_pin_keys {
+                    for _ in 0..16 {
+                        if matches!(store.delete_object(k), Ok(()) | Err(S3Error::NotFound(_))) {
+                            break;
+                        }
+                    }
+                }
+                return now.map(|_| None).map_err(VfsError::S3);
             }
 
             // 2. Copy only uncompacted tail LTX frames (0 snapshot chunk copies!).
@@ -1904,7 +1950,7 @@ pub fn branch_sqlite_prefix_with_store_ttl(
                 return Err(VfsError::S3(e));
             }
 
-            return Ok(CloneReport {
+            return Ok(Some(CloneReport {
                 source_prefix: from_prefix.to_string(),
                 dest_prefix: to_prefix.to_string(),
                 source_txid: head_txid,
@@ -1916,12 +1962,12 @@ pub fn branch_sqlite_prefix_with_store_ttl(
                 bytes_uploaded: uploaded,
                 dest_txid: head_txid,
                 integrity_check: "ok".into(),
-            });
+            }));
         }
     }
 
     let rep = clone_sqlite_prefix_with_store_keys(
-        Arc::clone(&store),
+        Arc::clone(store),
         from_prefix,
         to_prefix,
         pin_txid,
@@ -1948,7 +1994,7 @@ pub fn branch_sqlite_prefix_with_store_ttl(
             store.put_object(&dst_manifest_key, body)?;
         }
     }
-    Ok(rep)
+    Ok(Some(rep))
 }
 
 /// Permanently delete every object under `{prefix}/` (snapshots, LTX history, manifest, write lease)
