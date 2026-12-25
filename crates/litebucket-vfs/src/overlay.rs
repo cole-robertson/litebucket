@@ -236,7 +236,6 @@ fn remote_base(
     config.pin_txid = Some(pin.unwrap_or(u64::MAX));
     config.hotlist = false;
     config.encryption_key = k;
-    config.readahead_pages = 1;
     let mut b = DbInner::configured(ro, &config)?;
     b.load_initial_index()?;
     if b.current_txid == 0

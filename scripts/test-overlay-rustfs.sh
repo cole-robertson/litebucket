@@ -29,7 +29,7 @@ export RUSTFS_ADDRESS=127.0.0.1:18991 RUSTFS_CONSOLE_ENABLE=false
 pid=$!
 curl -sS --retry 15 --retry-delay 1 --retry-connrefused -o /dev/null "$AWS_ENDPOINT_URL/"
 export LITEBUCKET_RUSTFS_PROOF=1
-cargo test -p litebucket-vfs --test overlay_rustfs -- --ignored --nocapture
+cargo test -p litebucket-vfs --test overlay_rustfs overlay_rustfs -- --exact --ignored --nocapture
 
 # Run the real command in four separate checkout directories and processes.
 # Each gets the same remote pin and ring, and executes mutually incompatible DDL.

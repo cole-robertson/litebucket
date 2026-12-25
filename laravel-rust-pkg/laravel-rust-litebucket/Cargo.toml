@@ -1,6 +1,6 @@
 [package]
 name = "laravel-rust-litebucket"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -17,4 +17,4 @@ default = ["tenanted"]
 tenanted = ["laravel-litebucket/tenanted"]
 
 [dependencies]
-laravel-litebucket = { version = "0.7.0", path = "../laravel-litebucket", default-features = false }
+laravel-litebucket = { version = "0.8.0", path = "../laravel-litebucket", default-features = false }
