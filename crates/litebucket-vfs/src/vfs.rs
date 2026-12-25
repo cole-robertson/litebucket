@@ -8597,7 +8597,7 @@ static UNSAVED: PerProcess<Mutex<Vec<Arc<Mutex<DbInner>>>>> = PerProcess::new();
 /// With this many of them, batched commits are refused. Each holds less than `flush_max_pages`, 256 KB by
 /// default, and as much again while an upload is under way.
 const MAX_UNSAVED: usize = 100;
-/// Prefixes of those whose commits were lost in the end. The next flush there reports it.
+/// [`place`] of those whose commits were lost in the end. The next flush there reports it.
 static LOST_WHILE_CLOSED: PerProcess<Mutex<HashSet<String>>> = PerProcess::new();
 static VFS_INIT: Once = Once::new();
 
@@ -8665,6 +8665,11 @@ fn lost_while_closed() -> &'static Mutex<HashSet<String>> {
     LOST_WHILE_CLOSED.get_or_init(Mutex::default)
 }
 
+/// Endpoint, bucket and prefix. One process can have the same prefix open in two buckets.
+fn place(db: &DbInner) -> String {
+    format!("{}|{}", db.s3.bucket_scope().unwrap_or_default(), db.prefix)
+}
+
 /// `false` if it is in the list already.
 fn hold_unsaved(inner: &Arc<Mutex<DbInner>>) -> bool {
     let mut list = unsaved().lock();
@@ -8704,12 +8709,20 @@ fn let_go_if_saved(inner: &Arc<Mutex<DbInner>>) {
     };
     // Only now that it is off the list: somebody may open it, commit and close it again at any time, and
     // relies on the list if it is on it.
-    let (waiting, lost, prefix) = {
+    let (waiting, lost, prefix, place) = {
         let mut g = inner.lock();
         let waiting = !g.unsettled_commits.is_empty();
-        (waiting, !waiting && std::mem::take(&mut g.loss_unreported), g.prefix.clone())
+        let lost = !waiting && std::mem::take(&mut g.loss_unreported);
+        (waiting, lost, g.prefix.clone(), place(&g))
     };
     if waiting {
+        // Nobody has it open, and the upload doesn't need its page cache. A shared cache has one limit for
+        // all databases, and with it the app can go on during the outage when it opens this one again.
+        if Arc::strong_count(inner) == 2
+            && let DbPageCache::Local(pages) = &mut inner.lock().cache
+        {
+            pages.clear();
+        }
         hold_unsaved(inner);
         return;
     }
@@ -8719,7 +8732,7 @@ fn let_go_if_saved(inner: &Arc<Mutex<DbInner>>) {
             "[litebucket] {prefix}: commits that said OK are lost. It was closed before they were uploaded, \
              and another process took over"
         );
-        lost_while_closed().lock().insert(prefix);
+        lost_while_closed().lock().insert(place);
     }
     drop(db);
     if Arc::strong_count(inner) == 1 {
@@ -8928,7 +8941,7 @@ fn flush_db_and_confirm(inner: &Arc<Mutex<DbInner>>) -> Result<bool, VfsError> {
     let mut g = inner.lock();
     if own.is_none()
         && result.is_ok()
-        && (lost_while_closed().lock().remove(&g.prefix) || g.loss_unreported)
+        && (lost_while_closed().lock().remove(&place(&g)) || g.loss_unreported)
     {
         result = Err(VfsError::Fenced);
     }

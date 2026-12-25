@@ -17,6 +17,7 @@ struct InMemStore {
     fail_puts: AtomicBool,
     /// Nothing gets an answer. What is uploaded lands all the same.
     no_answers: AtomicBool,
+    bucket: &'static str,
 }
 
 impl InMemStore {
@@ -32,6 +33,10 @@ impl InMemStore {
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 impl BlockingObjectStore for InMemStore {
+    fn bucket_scope(&self) -> Option<String> {
+        Some(self.bucket.to_string())
+    }
+
     fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
         if self.fail_puts.load(Ordering::SeqCst) {
             return Err(S3Error::Status {
@@ -391,6 +396,9 @@ fn with_too_many_closed_databases_waiting_a_commit_does_not_say_ok() {
     for db in waiting {
         db.conn().execute("INSERT INTO t VALUES (2)", []).unwrap();
     }
+    wait_for("closed databases keep their page caches", || {
+        all_open_dbs_stats().iter().filter(|db| db.cached_pages > 0).count() == 1
+    });
     assert!(one_more.conn().execute("INSERT INTO t VALUES (2)", []).is_err());
     store.fail_puts.store(false, Ordering::SeqCst);
     for name in &names {
@@ -424,6 +432,12 @@ fn lost_commits_of_closed_databases_are_reported_and_block_nothing() {
 
     wait_for("a database without anything to save stays in memory", || all_open_dbs_stats().len() == 1);
     healthy.conn().execute("INSERT INTO t VALUES (2)", []).expect("commits must work again");
+    // The same name in another bucket has lost nothing.
+    let elsewhere = Arc::new(InMemStore { bucket: "another", ..Default::default() });
+    drop(open_batched(&elsewhere, &names[0], false));
+    let same_name = open_again(&elsewhere, &names[0]);
+    litebucket_vfs::flush_prefix(&names[0]).expect("told the wrong database");
+    drop(same_name);
     for name in [&names[0], &names[100]] {
         let db = open_again(&store, name);
         assert!(litebucket_vfs::flush_prefix(name).is_err(), "nobody was told about the lost commit");
