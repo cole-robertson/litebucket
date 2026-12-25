@@ -5026,7 +5026,11 @@ fn gc_and_rollup_ltx_history_with_config(
             let (t, lvl, ref key) = entry;
             let superseded = match lvl {
                 LtxLevel::L0 => covered_l0_ranges.iter().any(|&(lo, hi)| t >= lo && t <= hi),
-                LtxLevel::L1 => covered_l1_ranges.iter().any(|&(lo, hi)| t >= lo && t <= hi),
+                // Its last commit alone doesn't count: two cleanups at once can leave merged frames that overlap.
+                LtxLevel::L1 => covered_l1_ranges.iter().any(|&(lo, hi)| {
+                    let begins = || fetch_ltx_header_and_index_store(s3.as_ref(), key).map(|(hdr, _)| hdr.min_txid);
+                    t >= lo && t <= hi && begins().is_ok_and(|first| first >= lo)
+                }),
                 LtxLevel::L2 => false,
             };
             if superseded {
