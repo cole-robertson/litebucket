@@ -32,6 +32,7 @@ jobs:
           cargo test -p litebucket-vfs
           --test catch_up_unflushed
           --test clone_ttl
+          --test cloud_ops_cache
           --test default_vfs_local_ops
           --test edge_case_torture
           --test failed_reload

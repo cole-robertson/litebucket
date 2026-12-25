@@ -6,12 +6,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 use litebucket_cas::{BlockingObjectStore, BlockingS3Client, S3Config, S3Error};
 use serde::{Deserialize, Serialize};
 
+use crate::cache::SharedRamCache;
 use crate::crypto::EncryptionKey;
 pub use crate::logical::{
     LogicalDiffResult, LogicalMergeOptions, LogicalMergePlan, MergeConflict, MergeConflictPolicy,
@@ -756,7 +757,7 @@ pub fn restore_in_place_with_store(
     encryption_key: Option<EncryptionKey>,
 ) -> Result<CloneReport, VfsError> {
     // 1. Open exact historical state at `pin_txid` and verify integrity before restoring
-    let mut old_opts = S3VfsOptions::new(prefix);
+    let mut old_opts = whole_db_opts(prefix);
     old_opts.pin_txid = Some(pin_txid);
     old_opts.encryption_key = encryption_key.clone();
     let old_db = S3SqliteDb::open_with_store(Arc::clone(&store), old_opts)?;
@@ -911,7 +912,7 @@ pub fn repair_prefix_with_store_opts(
     encryption_key: Option<EncryptionKey>,
     tenant_key_id: Option<String>,
 ) -> Result<RepairReport, VfsError> {
-    let mut opts = S3VfsOptions::new(prefix);
+    let mut opts = whole_db_opts(prefix);
     opts.sync_mode = crate::vfs::SyncMode::Strict;
     opts.write_lease = true;
     opts.auto_refresh_on_lock = true;
@@ -1019,7 +1020,7 @@ pub fn rekey_prefix_with_store_hooks(
         .and_then(|o| serde_json::from_slice::<SnapshotManifest>(&o.body).ok())
         .map(|m| m.chunk_pages)
         .filter(|&cp| cp > 0);
-    let mut opts = S3VfsOptions::new(prefix);
+    let mut opts = whole_db_opts(prefix);
     opts.encryption_key = Some(reader_key);
     opts.allow_plaintext_read = migrating_from_plaintext;
     opts.mutant_hooks = mutant_hooks;
@@ -2381,6 +2382,19 @@ fn read_prefix_head_meta(
     Ok((manifest, head_txid, tail_ltx))
 }
 
+/// Options for work that looks at every row: integrity and foreign key checks, `diff` and `merge`. They
+/// follow indexes and so jump around the file. With the default 4 MB of cache they download the same
+/// pages over and over once the database is larger than that.
+///
+/// All of them share 256 MB, however many databases they have open. It is only used as pages are read, and
+/// a database gives its part back when it is closed.
+fn whole_db_opts(prefix: &str) -> S3VfsOptions {
+    static CACHE: OnceLock<SharedRamCache> = OnceLock::new();
+    let mut opts = S3VfsOptions::new(prefix);
+    opts.shared_ram_cache = Some(CACHE.get_or_init(|| SharedRamCache::new(256 << 20)).clone());
+    opts
+}
+
 fn open_pinned_readonly_db_with_manifest(
     store: Arc<dyn BlockingObjectStore>,
     prefix: &str,
@@ -2391,7 +2405,7 @@ fn open_pinned_readonly_db_with_manifest(
     if pin_txid == 0 {
         return Ok(None);
     }
-    let mut opts = S3VfsOptions::new(prefix);
+    let mut opts = whole_db_opts(prefix);
     opts.encryption_key = key;
     opts.pin_txid = Some(pin_txid);
     opts.base_manifest_override = base_manifest_override;
@@ -2689,7 +2703,7 @@ pub fn promote_branch_with_store(
         .map(|m| m.chunks.is_empty() || !branch_tail.is_empty())
         .unwrap_or(true);
     {
-        let mut b_opts = S3VfsOptions::new(branch_prefix);
+        let mut b_opts = whole_db_opts(branch_prefix);
         b_opts.sync_mode = crate::vfs::SyncMode::Strict;
         b_opts.encryption_key = branch_key.clone();
         b_opts.disk_cache_bytes = 0;
@@ -3223,7 +3237,7 @@ pub fn merge_branch_with_store_opts(
         }
     }
 
-    let mut t_opts = S3VfsOptions::new(target_prefix);
+    let mut t_opts = whole_db_opts(target_prefix);
     t_opts.sync_mode = crate::vfs::SyncMode::Strict;
     t_opts.encryption_key = target_key;
     t_opts.disk_cache_bytes = 0;
