@@ -11020,8 +11020,11 @@ fn standby_idle_timeout() -> Option<Duration> {
     }
 }
 
-/// Databases whose background upload is queued or running.
-static BG_FLUSHES: AtomicUsize = AtomicUsize::new(0);
+/// How many databases have a background upload queued or running.
+fn bg_flushes() -> &'static AtomicUsize {
+    static N: PerProcess<AtomicUsize> = PerProcess::new();
+    N.get_or_init(|| AtomicUsize::new(0))
+}
 
 fn global_flush_queue() -> &'static JobQueue<Weak<Mutex<DbInner>>> {
     static Q: PerProcess<JobQueue<Weak<Mutex<DbInner>>>> = PerProcess::new();
@@ -11040,7 +11043,7 @@ fn ensure_global_flush_workers_started() {
                     loop {
                         let weak = q.pop();
                         let Some(arc) = weak.upgrade() else {
-                            BG_FLUSHES.fetch_sub(1, Ordering::SeqCst);
+                            bg_flushes().fetch_sub(1, Ordering::SeqCst);
                             continue;
                         };
                         let (paused_bg, queued_flag) = {
@@ -11086,7 +11089,7 @@ fn ensure_global_flush_workers_started() {
                                 }
                             }
                         }
-                        BG_FLUSHES.fetch_sub(1, Ordering::SeqCst);
+                        bg_flushes().fetch_sub(1, Ordering::SeqCst);
                     }
                 });
         }
@@ -11101,10 +11104,10 @@ fn enqueue_global_flush(inner: &Arc<Mutex<DbInner>>, queued: &AtomicBool, most: 
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
-        return BG_FLUSHES.load(Ordering::SeqCst) <= GLOBAL_FLUSH_WORKERS;
+        return bg_flushes().load(Ordering::SeqCst) <= GLOBAL_FLUSH_WORKERS;
     }
-    if BG_FLUSHES.fetch_add(1, Ordering::SeqCst) >= most {
-        BG_FLUSHES.fetch_sub(1, Ordering::SeqCst);
+    if bg_flushes().fetch_add(1, Ordering::SeqCst) >= most {
+        bg_flushes().fetch_sub(1, Ordering::SeqCst);
         queued.store(false, Ordering::SeqCst);
         return false;
     }

@@ -222,6 +222,46 @@ fn a_commit_uploads_itself_while_another_database_waits_for_a_thread() {
     bucket.upload_ms.store(0, SeqCst);
 }
 
+/// A forked child has none of its parent's upload threads. If it counted the uploads that the parent
+/// has going on, every commit in the child would upload itself, for as long as the child lives.
+#[cfg(unix)]
+#[test]
+fn a_forked_child_does_not_count_the_uploads_of_its_parent() {
+    let _alone = alone();
+    let bucket = Arc::new(Bucket::default());
+    let dbs: Vec<_> = (0..5).map(|i| leased(&bucket, leased_opts(&format!("parent-{i}")))).collect();
+    std::thread::sleep(Duration::from_millis(200)); // the threads are done with the uploads so far
+    bucket.upload_ms.store(2_000, SeqCst);
+    for db in &dbs {
+        insert(db, 2).unwrap(); // four of these uploads run and one waits
+    }
+    let in_child = || {
+        let bucket = Arc::new(Bucket::default());
+        let db = leased(&bucket, leased_opts("child"));
+        bucket.upload_ms.store(2_000, SeqCst);
+        let started = Instant::now();
+        insert(&db, 2).unwrap();
+        let from_ram = started.elapsed() < Duration::from_millis(1_000);
+        db.flush().unwrap();
+        bucket.upload_ms.store(0, SeqCst);
+        from_ram && rows(&bucket, "child") == [1, 2]
+    };
+    // SAFETY: the child uses nothing of the parent, and exits without unwinding or running exit handlers.
+    let status = unsafe {
+        let pid = libc::fork();
+        if pid == 0 {
+            libc::alarm(30); // ends the child if it hangs
+            let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(in_child));
+            libc::_exit(if matches!(ok, Ok(true)) { 0 } else { 1 });
+        }
+        let mut status = 0;
+        assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+        status
+    };
+    bucket.upload_ms.store(0, SeqCst);
+    assert_eq!(status, 0, "the child waited for S3 although its threads are free");
+}
+
 /// Our lease ended, a peer took it, committed, and handed it back because we asked for it. We have not
 /// noticed yet. The background steps are made by hand.
 fn handed_back(bucket: &Arc<Bucket>, prefix: &str) -> (S3SqliteDb, S3SqliteDb) {
