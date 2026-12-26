@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use bytes::Bytes;
 use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3Metrics, S3MetricsSnapshot};
@@ -17,6 +18,10 @@ struct InMemStore {
     fail_puts: AtomicBool,
     /// Nothing gets an answer. What is uploaded lands all the same.
     no_answers: AtomicBool,
+    /// How long an upload takes.
+    put_ms: u64,
+    /// Runs once, during the next upload of a commit.
+    during_upload: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     bucket: &'static str,
 }
 
@@ -38,6 +43,11 @@ impl BlockingObjectStore for InMemStore {
     }
 
     fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+        std::thread::sleep(Duration::from_millis(self.put_ms));
+        let run = self.during_upload.lock().take_if(|_| key.contains("/ltx/"));
+        if let Some(run) = run {
+            run();
+        }
         if self.fail_puts.load(Ordering::SeqCst) {
             return Err(S3Error::Status {
                 status: 503,
@@ -477,4 +487,150 @@ fn wait_for(what: &str, done: impl Fn() -> bool) {
         assert!(std::time::Instant::now() < end, "{what}");
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+}
+
+/// Ruby flushes when a process ends, while its other threads may still write. What they commit after the flush has
+/// begun is not its business: during every upload there would be more of it.
+#[test]
+fn a_flush_ends_although_others_go_on_writing() {
+    let _alone = ONE_AT_A_TIME.lock();
+    let store = Arc::new(InMemStore { put_ms: 20, ..Default::default() });
+    let mut opts = S3VfsOptions::new("busy");
+    opts.sync_mode = SyncMode::Batched;
+    let db = S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
+    db.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY)").unwrap();
+
+    let (stop, committed) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+    let writer = std::thread::spawn({
+        let (stop, committed) = (Arc::clone(&stop), Arc::clone(&committed));
+        move || {
+            while !stop.load(Ordering::SeqCst) {
+                db.conn().execute("INSERT INTO t DEFAULT VALUES", []).unwrap();
+                committed.fetch_add(1, Ordering::SeqCst);
+            }
+            db
+        }
+    });
+    type Flush = fn() -> bool;
+    let flushes: [(&str, Flush); 3] = [
+        ("flush_all_open_dbs", || flush_all_open_dbs() > 0),
+        ("try_flush_all_open_dbs", || try_flush_all_open_dbs().is_ok()),
+        ("flush_prefix", || litebucket_vfs::flush_prefix("busy").is_ok()),
+    ];
+    let mut failed = Vec::new();
+    for (name, flush) in flushes {
+        while committed.load(Ordering::SeqCst) < 10 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let before = committed.load(Ordering::SeqCst);
+        let (done, is_done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(flush()));
+        match is_done.recv_timeout(Duration::from_secs(5)) {
+            Ok(true) => {}
+            Ok(false) => failed.push(format!("{name} failed")),
+            Err(_) => {
+                failed.push(format!("{name} doesn't end"));
+                continue;
+            }
+        }
+        let reader = S3SqliteDb::open_with_store(store.clone(), S3VfsOptions::new("busy")).unwrap();
+        let saved = reader.conn().query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap() as usize;
+        if saved < before {
+            failed.push(format!("{name} said OK, and {} of {before} commits are missing", before - saved));
+        }
+    }
+    stop.store(true, Ordering::SeqCst);
+    drop(writer.join().unwrap());
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// A database as Ruby and Laravel open it, which only uploads when it is told to. A second connection writes row 2
+/// while row 1 is being uploaded. It must not be closed there: that waits for the upload.
+fn commit_during_the_upload(prefix: &str, commit: impl FnOnce(&rusqlite::Connection) + Send + 'static) -> (Arc<InMemStore>, S3SqliteDb, Arc<Mutex<rusqlite::Connection>>) {
+    let store = Arc::new(InMemStore::default());
+    let mut opts = S3VfsOptions::new(prefix);
+    opts.sync_mode = SyncMode::Batched;
+    opts.write_lease = true;
+    opts.flush_interval_ms = 0;
+    let db = S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
+    db.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY)").unwrap();
+    db.flush().unwrap();
+    db.conn().execute_batch("INSERT INTO t VALUES (1)").unwrap();
+    let second = db.open_pooled_conn().unwrap();
+    second.busy_timeout(Duration::from_secs(5)).unwrap();
+    let second = Arc::new(Mutex::new(second));
+    let connection = Arc::clone(&second);
+    *store.during_upload.lock() = Some(Box::new(move || commit(&connection.lock())));
+    (store, db, second)
+}
+
+fn saved(store: &Arc<InMemStore>, prefix: &str) -> String {
+    let reader = S3SqliteDb::open_with_store(store.clone(), S3VfsOptions::new(prefix)).unwrap();
+    reader.conn().query_row("SELECT group_concat(id) FROM (SELECT id FROM t ORDER BY id)", [], |r| r.get(0)).unwrap()
+}
+
+/// Ruby flushes at the end of a process, while its threads may still commit. In a rolling deploy, the new server
+/// waits for the lease at that very moment.
+#[test]
+fn a_commit_during_the_last_flush_does_not_lose_its_place_to_another_server() {
+    let _alone = ONE_AT_A_TIME.lock();
+    let (store, db, _second) = commit_during_the_upload("rolling", |second| second.execute_batch("INSERT INTO t VALUES (2)").expect("the test's own commit"));
+    flush_all_open_dbs();
+    let mut opts = S3VfsOptions::new("rolling");
+    opts.sync_mode = SyncMode::Strict;
+    opts.write_lease = true;
+    let other = S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
+    other.conn().busy_timeout(Duration::from_secs(10)).unwrap();
+    other.conn().execute_batch("INSERT INTO t VALUES (3)").unwrap();
+    db.flush().expect("the commit is lost");
+    assert_eq!(saved(&store, "rolling"), "1,2,3");
+}
+
+/// The same with a transaction that is still open when the flush ends. If it is larger than SQLite's own cache, it has
+/// the exclusive lock already, and its `COMMIT` doesn't ask for the lease again.
+#[test]
+fn a_transaction_open_during_the_last_flush_does_not_lose_its_place_to_another_server() {
+    let _alone = ONE_AT_A_TIME.lock();
+    let mut lost = Vec::new();
+    for (prefix, write) in [
+        ("open", "BEGIN IMMEDIATE; INSERT INTO t VALUES (2)"),
+        ("large", "PRAGMA cache_size = 2; BEGIN IMMEDIATE; INSERT INTO t VALUES (2);
+          CREATE TEMP TABLE n AS WITH RECURSIVE i(n) AS (SELECT 10 UNION ALL SELECT n + 1 FROM i WHERE n < 9000) SELECT n FROM i;
+          INSERT INTO t SELECT n FROM n"),
+    ] {
+        let (store, db, second) = commit_during_the_upload(prefix, move |second| second.execute_batch(write).unwrap());
+        flush_all_open_dbs();
+        let mut opts = S3VfsOptions::new(prefix);
+        opts.sync_mode = SyncMode::Strict;
+        opts.write_lease = true;
+        let other = S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
+        other.conn().busy_timeout(Duration::from_millis(500)).unwrap();
+        let other_wrote = other.conn().execute_batch("INSERT INTO t VALUES (3)").is_ok();
+        let committed = second.lock().execute_batch("COMMIT");
+        let flushed = db.flush();
+        let there: i64 = {
+            let reader = S3SqliteDb::open_with_store(store.clone(), S3VfsOptions::new(prefix)).unwrap();
+            reader.conn().query_row("SELECT count(*) FROM t WHERE id = 2", [], |r| r.get(0)).unwrap()
+        };
+        if committed.is_ok() && there == 0 {
+            lost.push(format!("{prefix}: the other server wrote: {other_wrote}, the next flush said {flushed:?}"));
+        }
+    }
+    assert!(lost.is_empty(), "COMMIT said OK, and the row is gone: {lost:?}");
+}
+
+/// It looked whether the process drains right before that began, and says OK from memory. After the drain, the process
+/// may be gone.
+#[test]
+fn a_drain_uploads_a_commit_that_began_before_it() {
+    let _alone = ONE_AT_A_TIME.lock();
+    let (store, _db, _second) = commit_during_the_upload("late", |second| {
+        set_draining(false);
+        second.execute_batch("INSERT INTO t VALUES (2)").expect("the test's own commit");
+        set_draining(true);
+    });
+    begin_shutdown_drain();
+    let saved = saved(&store, "late");
+    set_draining(false);
+    assert_eq!(saved, "1,2");
 }

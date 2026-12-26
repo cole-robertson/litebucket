@@ -3697,6 +3697,12 @@ impl DbInner {
         !self.staged_pages.is_empty() || self.staged_commit_pages.is_some()
     }
 
+    /// Another process would take the place of these commits, or of the open transaction. A batched `COMMIT` says OK
+    /// without a look at the lease.
+    fn needs_write_lease(&self) -> bool {
+        self.writer_owner.is_some() || self.has_staged() || !self.flushing_pages.is_empty()
+    }
+
     /// Some commit is acknowledged and not in the bucket yet.
     fn has_unflushed(&self) -> bool {
         (self.has_staged() || !self.flushing_pages.is_empty()) && !self.mutant_hooks.catch_up_under_staged
@@ -3834,7 +3840,7 @@ impl DbInner {
     /// Incrementally compact ONLY modified 16 MB chunks into immutable snapshot chunk objects
     /// and update `manifest.json` using monotonic fenced CAS (`If-None-Match: *` / `If-Match`).
     /// Peak RAM is bounded to a single 16 MB chunk even for a 9 GB–100 GB database!
-    /// Callers MUST drain staged commits via `drain_all_staged_unlocked` before invoking.
+    /// Commits that still wait for their upload are not in it.
     /// `replaced` gets the chunks of the manifest that this one has replaced, if it has replaced one.
     fn compact(&mut self, replaced: &mut Option<Vec<SnapshotChunk>>) -> Result<SnapshotManifest, VfsError> {
         let txid = self.current_txid;
@@ -9105,7 +9111,14 @@ fn flush_and_confirm(
         let newest = g.unsettled_commits.last().map(|(_, fate)| Arc::clone(fate));
         (newest, !g.has_staged() && g.flushing_pages.is_empty())
     };
-    let uploaded = !idle && drain_all_staged_unlocked(inner, false)?;
+    // Once is enough for what waits now. Until nothing waits any more may be never: others go on writing.
+    // While draining it ends, because every new commit uploads itself. One that began before that can still
+    // say OK from memory, and nobody may come after us to upload it.
+    let uploaded = match idle {
+        true => false,
+        false if is_draining() => drain_all_staged_unlocked(inner, false)?,
+        false => flush_staged_unlocked(inner)?,
+    };
     for fate in own.into_iter().chain(&newest) {
         match fate.load(Ordering::Acquire) {
             COMMIT_DURABLE => {}
@@ -11260,7 +11273,7 @@ fn poll_write_lease_unlocked(arc: &Arc<Mutex<DbInner>>) -> bool {
             for attempt in 0..4 {
                 let in_doubt = {
                     let g = arc.lock();
-                    if g.writer_owner.is_some() || g.has_staged() || !g.flushing_pages.is_empty() {
+                    if g.needs_write_lease() {
                         return false;
                     }
                     g.upload_in_doubt()
@@ -11362,8 +11375,20 @@ fn poll_write_lease_unlocked(arc: &Arc<Mutex<DbInner>>) -> bool {
 /// Immediately release `{prefix}/write_lock.json` if owned by this process (called on graceful
 /// shutdown / `flush_all_open_dbs`) so an overlapping container takes over without waiting for TTL.
 fn release_write_lease_unlocked(inner: &Arc<Mutex<DbInner>>) {
+    release_write_lease(inner.lock());
+}
+
+/// After a flush in a process that goes on. Others may have committed meanwhile, or be about to: they keep the lease
+/// until the next release, or a handover, which waits for them and uploads first.
+fn release_write_lease_unless_needed(inner: &Arc<Mutex<DbInner>>) {
+    let g = inner.lock();
+    if is_draining() || !g.needs_write_lease() {
+        release_write_lease(g);
+    }
+}
+
+fn release_write_lease(mut g: MutexGuard<'_, DbInner>) {
     let (s3, lock_key, node_id, held, in_doubt) = {
-        let mut g = inner.lock();
         let was_held = g.lease_held_until.take().is_some();
         g.lease_etag = None;
         if !g.write_lease_enabled || !was_held {
@@ -11377,6 +11402,7 @@ fn release_write_lease_unlocked(inner: &Arc<Mutex<DbInner>>) {
             g.upload_in_doubt(),
         )
     };
+    drop(g);
     if !held {
         return;
     }
@@ -12592,7 +12618,7 @@ fn flush_all_open_dbs_inner(flush: FlushDb) -> (usize, Vec<(String, VfsError)>) 
                 0
             }
         };
-        release_write_lease_unlocked(arc);
+        release_write_lease_unless_needed(arc);
         return (flushed, errors);
     }
 
@@ -12619,7 +12645,7 @@ fn flush_all_open_dbs_inner(flush: FlushDb) -> (usize, Vec<(String, VfsError)>) 
                         errors.lock().push((prefix, e));
                     }
                 }
-                release_write_lease_unlocked(arc);
+                release_write_lease_unless_needed(arc);
             });
         }
     });
@@ -12628,6 +12654,9 @@ fn flush_all_open_dbs_inner(flush: FlushDb) -> (usize, Vec<(String, VfsError)>) 
 
 /// Synchronously flush all staged AND in-flight write-back buffers AND release distributed write
 /// leases across every open `litebucket` database in this process.
+///
+/// A database keeps its lease if others have written to it meanwhile: they still need it. A drain gives
+/// it back in any case.
 ///
 /// When multiple databases are open (e.g. multi-tenant deployments), drains up to 16 databases in
 /// parallel over the shared HTTP/2 connection pool so rolling deploys stay well inside `SIGTERM`

@@ -433,7 +433,7 @@ pub fn run_pooled_chaos_world(
                                 "INSERT INTO sessions (id, user_id, payload, last_activity) VALUES (?1, ?2, ?3, ?4)",
                                 rusqlite::params![sid_b_ref, 43i64, payload_b_ref, ts_b],
                             );
-                            // Stage 2: Re-arm pause for Tx2's upcoming PUT (on `flush()` loop #2),
+                            // Stage 2: Re-arm pause for Tx2's upcoming PUT (by the second `flush()`),
                             // then release Tx1 so Tx1 commits on S3 and updates (or under mutant,
                             // skips updating!) L1 cache while `staged_pages` holds Tx2!
                             if tx2.is_ok() {
@@ -472,7 +472,8 @@ pub fn run_pooled_chaos_world(
                                 (tx2, false)
                             }
                         });
-                        let fl = db_ref.flush();
+                        // The first uploads Tx1, which waited when it began. The second uploads Tx2.
+                        let fl = db_ref.flush().and_then(|_| db_ref.flush());
                         s3_ref.release_ltx_put_pause();
                         let (tx2, fenced) = handle.join().expect("tx2 thread panicked");
                         (fl, tx2, fenced)
