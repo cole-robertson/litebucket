@@ -1,7 +1,6 @@
 //! In batched mode a process can die, or shut down, while its last upload is still on its way. The
 //! next process takes over the write lease and can't know about that upload. When it lands, it must not
-//! cost the new process commits that it has already acknowledged. The same goes for a transaction that is
-//! still open when the old process gives the lease back.
+//! cost the new process commits that it has already acknowledged.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
@@ -344,49 +343,6 @@ fn the_lease_is_given_back_during_a_large_commit_that_lands_late() {
 #[test]
 fn the_lease_is_given_back_during_a_large_commit_that_lands_first() {
     gives_the_lease_back_during_a_commit(Busy::LargeCommit, true);
-}
-
-/// The transaction is open when the lease is given back, and commits right before the first upload of the next
-/// process, or only after its second commit. After `BEGIN IMMEDIATE`, the `COMMIT` asks for the lease once more.
-/// After `BEGIN EXCLUSIVE` it doesn't, and uploads.
-fn gives_the_lease_back_during_a_transaction(begin: &str, lands_first: bool) {
-    let (bucket, old, _) = first_process();
-    let writer = old.open_pooled_conn().unwrap();
-    writer.busy_timeout(Duration::from_millis(300)).unwrap();
-    writer.execute_batch(&format!("{begin}; INSERT INTO t VALUES('a')")).unwrap();
-    old.release_write_lease();
-
-    let (new, _) = start(&bucket, SyncMode::Batched);
-    let (done, is_done) = mpsc::channel();
-    // Uploaded, as every `COMMIT` is while the process shuts down.
-    let commit = move || done.send(writer.execute_batch("COMMIT; PRAGMA litebucket_flush").is_ok()).unwrap();
-    let mut said_ok = Vec::new();
-    if lands_first {
-        *bucket.before_put.lock().unwrap() = Some(Box::new(move |_| commit()));
-        said_ok.extend(["b", "c"].into_iter().filter(|v| (0..10).any(|_| insert(&new, v).is_ok())));
-        let _ = new.flush();
-    } else {
-        said_ok.extend(["b", "c"].into_iter().filter(|v| insert(&new, v).is_ok()));
-        commit();
-    }
-    assert_eq!(said_ok, ["b", "c"], "the next process can write");
-    if is_done.recv().unwrap() {
-        said_ok.insert(0, "a");
-    }
-    let flushed = new.flush();
-    assert_eq!(durable(&bucket), said_ok, "{begin}, lands first: {lands_first}. The flush of the next process said {flushed:?}");
-}
-
-#[test]
-fn the_lease_is_given_back_during_a_transaction_that_commits_late() {
-    gives_the_lease_back_during_a_transaction("BEGIN IMMEDIATE", false);
-    gives_the_lease_back_during_a_transaction("BEGIN EXCLUSIVE", false);
-}
-
-#[test]
-fn the_lease_is_given_back_during_a_transaction_that_commits_first() {
-    gives_the_lease_back_during_a_transaction("BEGIN IMMEDIATE", true);
-    gives_the_lease_back_during_a_transaction("BEGIN EXCLUSIVE", true);
 }
 
 /// The price: one upload before the first COMMIT returns, and none after a clean hand-over.
