@@ -86,6 +86,7 @@ jobs:
           --test small_branch_mark
           --test stray_upload
           --test synchronous_off
+          --test tables_after_a_replacement
           --test takeover
           --test ttl_while_open
           --test verify_deep
