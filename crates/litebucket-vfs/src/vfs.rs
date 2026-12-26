@@ -35,6 +35,9 @@ use parking_lot::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 #[path = "overlay.rs"]
 pub mod overlay;
 #[cfg(test)]
+#[path = "own_upload_tests.rs"]
+mod own_upload_tests;
+#[cfg(test)]
 #[path = "push_tests.rs"]
 mod push_tests;
 #[cfg(test)]
@@ -1844,7 +1847,8 @@ struct DbInner {
 #[derive(Clone)]
 struct AmbiguousFlush {
     txid: u64,
-    payload_crc64: u64,
+    /// [`LtxHeader::tag`]. The pages alone don't prove that it is ours: another process can have made the same change.
+    tag: u64,
     ltx: Arc<Vec<u8>>,
 }
 
@@ -1857,10 +1861,10 @@ impl AmbiguousFlush {
         };
         let snapshot = match s3.get_object(manifest_key) {
             Ok(obj) => serde_json::from_slice::<SnapshotManifest>(&obj.body).ok(),
-            Err(S3Error::NotFound(_)) => return hdr.payload_crc64 == self.payload_crc64,
+            Err(S3Error::NotFound(_)) => return hdr.tag() == self.tag,
             Err(_) => None,
         };
-        hdr.payload_crc64 == self.payload_crc64
+        hdr.tag() == self.tag
             && snapshot.is_some_and(|m| {
                 m.snapshot_txid < self.txid || (m.snapshot_txid == self.txid && m.last_ltx == Some(hdr.tag()))
             })
@@ -10248,7 +10252,7 @@ fn flush_staged_unlocked_impl(
     };
 
     // Phase 0: If the previous Batched flush ended in an ambiguous 503/network error, probe
-    // `ltx/{attempted_txid}` first so we distinguish OUR OWN committed PUT (same CRC64!)
+    // `ltx/{attempted_txid}` first so we distinguish OUR OWN committed PUT (same tag!)
     // from a competing container's 412 fence and never discard newer `staged_pages`!
     let ambig_probe = {
         let g = inner.lock();
@@ -10280,7 +10284,7 @@ fn flush_staged_unlocked_impl(
         }
         match found {
             Ok((hdr_p, pgnos_p)) => {
-                if hdr_p.payload_crc64 == flush_p.payload_crc64 {
+                if hdr_p.tag() == flush_p.tag {
                     if let Err(e) = DbInner::check_not_behind_compacted_snapshot(
                         s3_p.as_ref(),
                         &mkey_p,
@@ -10360,7 +10364,7 @@ fn flush_staged_unlocked_impl(
                     g.sync_fast_read();
                     // Newer commits arrived after the ambiguous PUT: fall through and flush them as txid+1!
                 } else {
-                    // Different CRC64 at `txid_p`: a competing writer truly beat us -> fence!
+                    // Another tag at `txid_p`: a competing writer truly beat us -> fence!
                     let mut g = wait_for_commit_publish_slot(inner);
                     g.pending_ambiguous_flush = None;
                     if !g.mutant_hooks.skip_staged_clear_on_batched_fence {
@@ -10562,7 +10566,7 @@ fn flush_staged_unlocked_impl(
                 g.staged_pages.retain(|&pg, _| pg <= cp);
             }
             g.pending_ambiguous_flush =
-                Some(AmbiguousFlush { txid: next_txid, payload_crc64: hdr.payload_crc64, ltx });
+                Some(AmbiguousFlush { txid: next_txid, tag: hdr.tag(), ltx });
             g.sync_fast_read();
             Err(e)
         }

@@ -1,0 +1,331 @@
+//! A batched upload got no answer. Later the process looks whether it is there after all. Another process may have made
+//! the same change on the same version meanwhile, and SQLite writes the same pages for that. Only the time differs.
+use super::*;
+use bytes::Bytes;
+use litebucket_cas::{ListedObject, ObjectData, S3MetricsSnapshot};
+use std::thread::{sleep, spawn};
+
+#[derive(Default)]
+struct Bucket {
+    objects: Mutex<BTreeMap<String, (Bytes, String)>>,
+    etags: AtomicU64,
+}
+
+/// What happens to the next upload of a commit.
+enum Fault {
+    /// No answer, and it never arrives.
+    NotStored(Box<dyn FnOnce() + Send>),
+    /// No answer, but it is there.
+    Stored,
+    /// The one before it was still on its way, and arrives first.
+    Overtaken,
+}
+
+/// One process's way to the bucket.
+#[derive(Default)]
+struct Node {
+    bucket: Arc<Bucket>,
+    fault: Mutex<Option<Fault>>,
+    /// Everything that was sent as a commit.
+    sent: Mutex<Vec<Vec<u8>>>,
+}
+
+impl Node {
+    fn put(&self, key: &str, body: Vec<u8>, allowed: impl Fn(Option<&str>) -> bool) -> Result<String, S3Error> {
+        let mut objects = self.bucket.objects.lock();
+        if !allowed(objects.get(key).map(|(_, etag)| etag.as_str())) {
+            return Err(S3Error::PreconditionFailed(key.into()));
+        }
+        let etag = format!("\"{}\"", self.bucket.etags.fetch_add(1, Ordering::SeqCst));
+        objects.insert(key.into(), (body.into(), etag.clone()));
+        Ok(etag)
+    }
+}
+
+impl BlockingObjectStore for Node {
+    fn ensure_bucket(&self) -> Result<(), S3Error> {
+        Ok(())
+    }
+    fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
+        let found = self.bucket.objects.lock().get(key).cloned();
+        let (body, etag) = found.ok_or_else(|| S3Error::NotFound(key.into()))?;
+        Ok(ObjectData { body, etag })
+    }
+    fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Bytes, S3Error> {
+        let body = self.get_object(key)?.body;
+        let end = (end_inclusive as usize + 1).min(body.len());
+        Ok(body.slice((start as usize).min(end)..end))
+    }
+    fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+        self.put(key, body, |_| true)
+    }
+    fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+        if !key.contains("/ltx/") {
+            return self.put(key, body, |there| there.is_none());
+        }
+        self.sent.lock().push(body.clone());
+        let fault = self.fault.lock().take();
+        match fault {
+            None => return self.put(key, body, |there| there.is_none()),
+            Some(Fault::NotStored(meanwhile)) => meanwhile(),
+            Some(Fault::Stored) => drop(self.put(key, body, |there| there.is_none())?),
+            Some(Fault::Overtaken) => {
+                let earlier = self.sent.lock().iter().nth_back(1).unwrap().clone();
+                self.put(key, earlier, |there| there.is_none())?;
+                return self.put(key, body, |there| there.is_none());
+            }
+        }
+        Err(S3Error::Status { status: 503, key: key.into(), body: "no answer".into() })
+    }
+    fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error> {
+        self.put(key, body, |there| there == Some(etag))
+    }
+    fn delete_object(&self, key: &str) -> Result<(), S3Error> {
+        self.bucket.objects.lock().remove(key);
+        Ok(())
+    }
+    fn list_prefix(&self, prefix: &str) -> Result<Vec<ListedObject>, S3Error> {
+        let objects = self.bucket.objects.lock();
+        let found = objects.iter().filter(|(key, _)| key.starts_with(prefix));
+        Ok(found
+            .map(|(key, (body, etag))| ListedObject { key: key.clone(), size: body.len() as u64, etag: etag.clone() })
+            .collect())
+    }
+    fn metrics_snapshot(&self) -> S3MetricsSnapshot {
+        litebucket_cas::S3Metrics::default().snapshot()
+    }
+    fn reset_metrics(&self) {}
+}
+
+const ADD_ONE: &str = "UPDATE c SET n = n + 1";
+
+fn open(bucket: &Arc<Bucket>, write_lease: bool, key: Option<&EncryptionKey>) -> (Arc<Node>, S3SqliteDb) {
+    let node = Arc::new(Node { bucket: Arc::clone(bucket), ..Default::default() });
+    let mut o = S3VfsOptions::new("app");
+    o.sync_mode = SyncMode::Batched;
+    o.flush_interval_ms = 0; // the test uploads by itself
+    o.write_lease = write_lease;
+    o.write_lease_ttl_ms = 60_000;
+    o.auto_refresh_on_lock = true;
+    o.disk_cache_bytes = 0;
+    o.encryption_key = key.cloned();
+    let db = S3SqliteDb::open_with_store(node.clone(), o).unwrap();
+    // Other tests flush every open database of the process, and some keep the lease afterwards.
+    let inner = Arc::downgrade(&db.state.inner);
+    open_dbs().lock().retain(|db| !db.ptr_eq(&inner));
+    db.conn().busy_timeout(Duration::from_secs(10)).unwrap();
+    (node, db)
+}
+
+fn first_process(write_lease: bool, key: Option<&EncryptionKey>) -> (Arc<Bucket>, Arc<Node>, S3SqliteDb) {
+    let bucket = Arc::new(Bucket::default());
+    let (node, db) = open(&bucket, write_lease, key);
+    db.conn().execute_batch("CREATE TABLE c(n INTEGER); INSERT INTO c VALUES(0)").unwrap();
+    db.flush().unwrap();
+    (bucket, node, db)
+}
+
+/// Our process stands still until its lease has run out.
+fn lease_runs_out(bucket: &Bucket, db: &S3SqliteDb) {
+    db.state.inner.lock().paused_bg.store(true, Ordering::SeqCst);
+    let mut objects = bucket.objects.lock();
+    let (body, etag) = objects.get_mut("app/write_lock.json").unwrap();
+    let mut lock: WriteLockRecord = serde_json::from_slice(body).unwrap();
+    lock.expires_at_ms = 1;
+    (*body, *etag) = (serde_json::to_vec(&lock).unwrap().into(), "\"expired\"".into());
+    db.expire_local_lease_for_sim();
+}
+
+/// Our process goes on. A write waits until its uploader has settled what still waits.
+fn write_again(ours: &S3SqliteDb) {
+    {
+        let mut g = ours.state.inner.lock();
+        g.flush_interval_ms = 20;
+        g.paused_bg.store(false, Ordering::SeqCst);
+    }
+    open_dbs().lock().push(Arc::downgrade(&ours.state.inner)); // the uploader goes through this list
+    ours.conn().execute_batch(ADD_ONE).unwrap();
+}
+
+fn counter(bucket: &Arc<Bucket>, key: Option<&EncryptionKey>) -> i64 {
+    let (_, new) = open(bucket, false, key);
+    let ok: String = new.conn().query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+    assert_eq!(ok, "ok");
+    new.conn().query_row("SELECT n FROM c", [], |r| r.get(0)).unwrap()
+}
+
+/// We said OK, nothing was stored, and another process has made the same change. Ours is lost, and we have to say so.
+fn the_same_change(write_lease: bool, next_write: bool) {
+    let (bucket, node, ours) = first_process(write_lease, None);
+    let (_, theirs) = open(&bucket, write_lease, None);
+    theirs.conn().query_row("SELECT n FROM c", [], |r| r.get::<_, i64>(0)).unwrap();
+    ours.conn().execute_batch(ADD_ONE).unwrap();
+    *node.fault.lock() = Some(Fault::NotStored(Box::new(|| ())));
+    ours.flush().unwrap_err();
+    sleep(Duration::from_millis(5)); // the others come later: with the lease by seconds
+    if write_lease {
+        lease_runs_out(&bucket, &ours);
+    }
+    theirs.conn().execute_batch(ADD_ONE).unwrap();
+    theirs.flush().unwrap();
+    theirs.release_write_lease();
+    let last = node.bucket.objects.lock().iter().rfind(|(key, _)| key.contains("/ltx/")).unwrap().1.0.clone();
+    let crc = |ltx: &[u8]| LtxHeader::decode(ltx).unwrap().payload_crc64;
+    assert_eq!(crc(&last), crc(node.sent.lock().last().unwrap()), "the test needs the same pages");
+
+    let mut expected = 1;
+    if next_write {
+        write_again(&ours);
+        expected += 1;
+    }
+    let told = ours.flush();
+    assert_eq!(counter(&bucket, None), expected);
+    assert!(matches!(told, Err(VfsError::Fenced)), "one of our changes is gone, and the flush says {told:?}");
+}
+
+#[test]
+fn a_flush_does_not_take_the_same_change_of_another_process_for_ours() {
+    the_same_change(true, false);
+}
+
+#[test]
+fn the_next_write_does_not_take_the_same_change_of_another_process_for_ours() {
+    the_same_change(true, true);
+}
+
+#[test]
+fn without_the_lease_a_flush_does_not_take_the_same_change_of_another_process_for_ours() {
+    the_same_change(false, false);
+}
+
+/// The others still have the lease when we come back, so the flush looks before it tries anything. There may not be a
+/// snapshot yet.
+#[test]
+fn a_flush_knows_whose_change_it_is_while_the_others_have_the_lease() {
+    for snapshot in [true, false] {
+        for ours_is_there in [true, false] {
+            let case = format!("snapshot {snapshot}, ours is there {ours_is_there}");
+            let (bucket, node, ours) = first_process(true, None);
+            if snapshot {
+                ours.compact_and_gc().unwrap();
+            }
+            assert_eq!(bucket.objects.lock().contains_key("app/manifest.json"), snapshot, "{case}");
+            ours.conn().execute_batch(ADD_ONE).unwrap();
+            *node.fault.lock() = Some(if ours_is_there { Fault::Stored } else { Fault::NotStored(Box::new(|| ())) });
+            ours.flush().unwrap_err();
+            sleep(Duration::from_millis(5));
+            lease_runs_out(&bucket, &ours);
+            let (_, theirs) = open(&bucket, true, None);
+            theirs.conn().execute_batch(ADD_ONE).unwrap();
+            theirs.flush().unwrap();
+            assert!(theirs.holds_write_lease(), "{case}");
+            let told = ours.flush();
+            assert_eq!(counter(&bucket, None), 1 + i64::from(ours_is_there), "{case}");
+            if ours_is_there {
+                assert!(told.is_ok(), "{case}: nothing is lost, and the flush says {told:?}");
+            } else {
+                assert!(matches!(told, Err(VfsError::Fenced)), "{case}: our change is gone, and the flush says {told:?}");
+            }
+        }
+    }
+}
+
+/// A `COMMIT` that uploads itself, but another flush of this process is first, and gets no answer.
+#[test]
+fn a_commit_does_not_take_the_same_change_of_another_process_for_ours() {
+    for _ in 0..50 {
+        let (bucket, node, ours) = first_process(true, None);
+        let inner = Arc::clone(&ours.state.inner);
+        inner.lock().flush_max_pages = 1;
+        let (_, theirs) = open(&bucket, false, None);
+        theirs.conn().query_row("SELECT n FROM c", [], |r| r.get::<_, i64>(0)).unwrap();
+        *node.fault.lock() = Some(Fault::NotStored(Box::new(move || {
+            sleep(Duration::from_millis(5));
+            theirs.conn().execute_batch(ADD_ONE).unwrap();
+            theirs.flush().unwrap();
+        })));
+        // Both wait for the gate, and the flush was there first.
+        let gate = Arc::clone(&inner.lock().flush_gate);
+        let held = gate.acquire();
+        let flush = spawn({ let inner = Arc::clone(&inner); move || flush_staged_unlocked(&inner) });
+        sleep(Duration::from_millis(20));
+        let commit = spawn(move || (ours.conn().execute_batch(ADD_ONE), ours));
+        while !inner.lock().has_staged() {
+            sleep(Duration::from_millis(1));
+        }
+        drop(held);
+        let flush_was_first = flush.join().unwrap().is_err();
+        let (told, _ours) = commit.join().unwrap();
+        assert_eq!(counter(&bucket, None), 1);
+        assert!(told.is_err(), "our change is gone, and COMMIT says OK");
+        if flush_was_first {
+            return;
+        }
+    }
+    panic!("the other flush was never first");
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Meanwhile {
+    /// It is there, and only its answer was lost.
+    Nothing,
+    /// It is not there. The next flush sends it again.
+    SentAgain,
+    /// It is not there when the next flush looks, but arrives before that one's second try.
+    ArrivesLate,
+    /// The lease runs out, and another process commits on top of ours.
+    TheyCommit,
+    /// The same, and we hear of it from our next write.
+    TheyCommitAndWeWrite,
+    /// The lease runs out, and another process puts ours into a snapshot.
+    TheyCompact,
+}
+
+/// The other way round: an upload of ours that did land is ours, whatever has happened since.
+#[test]
+fn our_own_upload_is_recognised() {
+    use Meanwhile::*;
+    let secret = EncryptionKey::from_bytes([7; 32]);
+    for key in [None, Some(&secret)] {
+        for commits in [1, 3] {
+            for meanwhile in [Nothing, SentAgain, ArrivesLate, TheyCommit, TheyCommitAndWeWrite, TheyCompact] {
+                let case = format!("encrypted {}, {commits} commits in one upload, {meanwhile:?}", key.is_some());
+                let (bucket, node, ours) = first_process(true, key);
+                (0..commits).for_each(|_| ours.conn().execute_batch(ADD_ONE).unwrap());
+                let mut expected = commits;
+                let before = node.sent.lock().len();
+                let sends_again = matches!(meanwhile, SentAgain | ArrivesLate);
+                *node.fault.lock() = Some(if sends_again { Fault::NotStored(Box::new(|| ())) } else { Fault::Stored });
+                ours.flush().unwrap_err();
+                sleep(Duration::from_millis(5)); // whatever is made anew now has another time in it
+                if matches!(meanwhile, TheyCommit | TheyCommitAndWeWrite | TheyCompact) {
+                    lease_runs_out(&bucket, &ours);
+                    let (_, theirs) = open(&bucket, true, key);
+                    if meanwhile == TheyCompact {
+                        theirs.compact_and_gc().unwrap();
+                    } else {
+                        theirs.conn().execute_batch(ADD_ONE).unwrap();
+                        theirs.flush().unwrap();
+                        expected += 1;
+                    }
+                    theirs.release_write_lease();
+                }
+                if meanwhile == TheyCommitAndWeWrite {
+                    write_again(&ours);
+                    expected += 1;
+                }
+                if meanwhile == ArrivesLate {
+                    *node.fault.lock() = Some(Fault::Overtaken);
+                }
+                let told = ours.flush();
+                assert!(told.is_ok(), "{case}: nothing is lost, and the flush says {told:?}");
+                assert_eq!(counter(&bucket, key), expected, "{case}");
+                if sends_again {
+                    let sent = node.sent.lock();
+                    assert_eq!(sent.len() - before, 2, "{case}");
+                    assert!(sent[before] == sent[before + 1], "{case}: not the same bytes, so nobody could recognise the first one");
+                }
+            }
+        }
+    }
+}
