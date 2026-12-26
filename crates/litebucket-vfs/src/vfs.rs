@@ -3632,13 +3632,24 @@ impl DbInner {
     fn settle_lost_commits(&mut self, kept: u64) {
         let forget = self.mutant_hooks.forget_lost_commits;
         let before = self.unsettled_commits.len();
+        let mut said_ok = false;
         self.unsettled_commits.retain(|(last, fate)| {
             let keep = *last <= kept;
             if !keep {
-                fate.store(if forget { COMMIT_DURABLE } else { COMMIT_LOST }, Ordering::Release);
+                let was = fate.swap(if forget { COMMIT_DURABLE } else { COMMIT_LOST }, Ordering::AcqRel);
+                said_ok |= was != COMMIT_UPLOADS_ITSELF;
             }
             keep
         });
+        if said_ok {
+            // An app that never flushes learns it from nobody else.
+            let db = self.prefix.trim_matches('/');
+            let _ = writeln!(
+                std::io::stderr(),
+                "[litebucket] {db}: commits that had not reached the bucket yet are lost. Look for their rows \
+                 before you write them again."
+            );
+        }
         if self.unsettled_commits.len() < before {
             // Tables that they made or moved: others can have the same schema version for something else.
             self.shift_schema();
@@ -8877,11 +8888,11 @@ fn let_go_if_saved(inner: &Arc<Mutex<DbInner>>) {
     };
     // Only now that it is off the list: somebody may open it, commit and close it again at any time, and
     // relies on the list if it is on it.
-    let (waiting, lost, prefix, place) = {
+    let (waiting, lost, place) = {
         let mut g = inner.lock();
         let waiting = !g.unsettled_commits.is_empty();
         let lost = !waiting && std::mem::take(&mut g.loss_unreported);
-        (waiting, lost, g.prefix.clone(), place(&g))
+        (waiting, lost, place(&g))
     };
     if waiting {
         // Nobody has it open, and the upload doesn't need its page cache. A shared cache has one limit for
@@ -8895,11 +8906,6 @@ fn let_go_if_saved(inner: &Arc<Mutex<DbInner>>) {
         return;
     }
     if lost {
-        let _ = writeln!(
-            std::io::stderr(),
-            "[litebucket] {prefix}: commits that said OK are lost. It was closed before they were uploaded, \
-             and another process took over"
-        );
         lost_while_closed().lock().insert(place);
     }
     drop(db);
@@ -8959,6 +8965,9 @@ const COMMIT_PENDING: u8 = 0;
 const COMMIT_DURABLE: u8 = 1;
 /// Dropped from RAM before it reached the bucket, because another writer took over.
 const COMMIT_LOST: u8 = 2;
+/// Waits like `COMMIT_PENDING`, but hasn't said OK: `COMMIT` itself does the upload, and tells the app. It has sent
+/// off everything that waited before it, so it never shares its fate with commits that had said OK.
+const COMMIT_UPLOADS_ITSELF: u8 = 3;
 
 fn is_lost(fate: &CommitFate) -> bool {
     fate.load(Ordering::Acquire) == COMMIT_LOST
@@ -9636,6 +9645,9 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
             g.staged_since = Some(Instant::now());
         }
         let fate = g.track_staged_commit();
+        if should_flush {
+            fate.store(COMMIT_UPLOADS_ITSELF, Ordering::Release);
+        }
         let loss_unreported = g.loss_unreported;
         // What becomes of a commit that flushes itself is SQLite's answer to `COMMIT`.
         if !should_flush && let Some(file_id) = g.writer_owner {
