@@ -1761,6 +1761,8 @@ struct DbInner {
     /// Pre-fetched remote refresh deferred because `shared_readers` was non-empty when the
     /// background refresh finished; applied in ~1 µs as soon as `shared_readers` becomes empty.
     pending_refresh: Option<PendingRemoteRefresh>,
+    /// How many of our own commits have failed.
+    failed_commits: u64,
     /// True during the brief in-memory commit-publish window so new `SHARED` readers wait for the
     /// publish while any reader that entered during a slow S3 `PUT` finishes cleanly first.
     publishing_commit: bool,
@@ -2070,6 +2072,16 @@ impl DbInner {
         self.pager_reset_gen = self.pager_reset_gen.wrapping_add(1);
         self.sync_fast_read();
         true
+    }
+
+    /// Its upload may still be in the bucket, at the next number. What a refresh has fetched before that can hold
+    /// the same number from when it was another process's commit, freed by a cleanup since. We would read our
+    /// refused commit as theirs. So load it all again.
+    fn own_commit_failed(&mut self) {
+        self.failed_commits += 1;
+        if self.pending_refresh.is_some() {
+            self.pending_refresh = Some(PendingRemoteRefresh::NeedsReload);
+        }
     }
 
     fn stash_pending_refresh(&mut self, incoming: PendingRemoteRefresh) {
@@ -3612,6 +3624,7 @@ impl DbInner {
         if self.unsettled_commits.len() < before {
             // Tables that they made or moved: others can have the same schema version for something else.
             self.shift_schema();
+            self.own_commit_failed();
         }
         if self.unsettled_commits.len() < before && !forget {
             self.loss_unreported = true;
@@ -9418,6 +9431,9 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                 Err(e)
             }
         };
+        if res.is_err() {
+            g.own_commit_failed();
+        }
         g.publishing_commit = false;
         g.sync_fast_read();
         drop(g);
@@ -9778,6 +9794,9 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                 Err(e)
             }
         };
+        if res.is_err() {
+            g.own_commit_failed();
+        }
         g.publishing_commit = false;
         g.sync_fast_read();
         drop(g);
@@ -10720,6 +10739,7 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                 encryption_key,
                 allow_plaintext_read,
                 force_full_reload,
+                failed_commits,
             ) = {
                 let g = inner.lock();
                 if g.has_staged() || !g.flushing_pages.is_empty() {
@@ -10739,6 +10759,7 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                     g.encryption_key.clone(),
                     g.allow_plaintext_read,
                     force_reload,
+                    g.failed_commits,
                 )
             };
             let mut has_gap = force_full_reload;
@@ -10779,6 +10800,10 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                 let mut g = inner.lock();
                 if g.has_staged() || !g.flushing_pages.is_empty() {
                     return;
+                }
+                // After a gap, it can't have seen the number. But it also comes here for `NeedsReload`.
+                if g.failed_commits != failed_commits {
+                    return g.stash_pending_refresh(PendingRemoteRefresh::NeedsReload);
                 }
                 if g.shared_readers.is_empty() && g.writer_owner.is_none() {
                     g.pending_refresh = None;
@@ -10830,6 +10855,9 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
             let mut g = inner.lock();
             if g.has_staged() || !g.flushing_pages.is_empty() {
                 return;
+            }
+            if g.failed_commits != failed_commits {
+                return g.stash_pending_refresh(PendingRemoteRefresh::NeedsReload);
             }
             // Drop any frames already superseded by a local commit that landed while this
             // background refresh was in flight, so we never stash a no-op pending refresh.
@@ -12888,6 +12916,7 @@ impl DbInner {
             shared_readers: HashSet::new(),
             readers_with_data_reads: HashSet::new(),
             pending_refresh: None,
+            failed_commits: 0,
             publishing_commit: false,
             readers_drained: Arc::new(Condvar::new()),
             write_lease_enabled: opts.write_lease,
@@ -15981,6 +16010,7 @@ fn open_dynamic_uri_state(
         shared_readers: HashSet::new(),
         readers_with_data_reads: HashSet::new(),
         pending_refresh: None,
+        failed_commits: 0,
         publishing_commit: false,
         readers_drained: Arc::new(Condvar::new()),
         write_lease_enabled,
