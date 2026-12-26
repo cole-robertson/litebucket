@@ -13,6 +13,15 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  package-numbers:
+    name: Changed packages have new numbers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: scripts/check-package-numbers.sh
+
   test-core:
     name: Core Crates, Torture Tests, Clippy & Docs
     runs-on: ubuntu-latest

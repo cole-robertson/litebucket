@@ -24,8 +24,19 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  numbers:
+    name: Every changed package has a new number
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - if: startsWith(github.ref, 'refs/tags/v')
+        run: scripts/check-package-numbers.sh --release
+
   build-artifacts:
     name: Build CLI, Native Gem, npm & Python Wheel (${{ matrix.platform }})
+    needs: numbers
     strategy:
       fail-fast: false
       matrix:
@@ -206,7 +217,8 @@ jobs:
               for arcname, data in entries:
                   info = zipfile.ZipInfo(arcname)
                   info.compress_type = zipfile.ZIP_DEFLATED
-                  info.external_attr = (0o755 if arcname == worker else 0o644) << 16  # pip keeps the mode
+                  # pip only keeps the mode if the file type is there too (0o100000: a regular file).
+                  info.external_attr = (0o100755 if arcname == worker else 0o100644) << 16
                   zf.writestr(info, data)
                   digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
                   record_lines.append(f"{arcname},sha256={digest},{len(data)}")
@@ -238,6 +250,8 @@ jobs:
         with:
           node-version: "24"
       - name: Build pure-Ruby fallback gem & root npm tarball
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           (
             cd ruby/litebucket
@@ -246,16 +260,20 @@ jobs:
           )
           (
             cd node/litebucket
+            # While we are not on npm, our file must not ask npm for the platform packages: anybody
+            # could register their names, and npm would install that code along with ours.
+            [ -n "$NPM_TOKEN" ] || npm pkg delete optionalDependencies
             npm pack --pack-destination ../../dist-all
           )
           ls -lh dist-all/
       - name: Idempotently push unpublished RubyGems to RubyGems.org
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GEM_HOST_API_KEY: ${{ secrets.RUBYGEMS_API_KEY }}
         run: |
           if [ -z "$GEM_HOST_API_KEY" ]; then
-            echo "RUBYGEMS_API_KEY secret not set — skipping RubyGems push."
-            exit 0
+            echo "::error::RubyGems: nothing was pushed, because RUBYGEMS_API_KEY is not set."
+            exit 1
           fi
           ruby -rjson -rnet/http -rrubygems/package -e '
             uri = URI("https://rubygems.org/api/v1/versions/litebucket.json")
@@ -269,7 +287,7 @@ jobs:
               spec = Gem::Package.new(path).spec
               key = [spec.version.to_s, spec.platform.to_s]
               if existing.include?(key)
-                puts "Skipping already-published gem: litebucket #{key.join(" ")}"
+                puts "::warning::The gem litebucket #{key.join(" ")} is already on RubyGems and was not pushed."
                 next
               end
               puts "Pushing #{path}..."
@@ -277,20 +295,29 @@ jobs:
             end
           '
       - name: Idempotently publish npm platform & root packages
+        if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') }}
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           if [ -z "$NODE_AUTH_TOKEN" ]; then
-            echo "NPM_TOKEN secret not set — skipping npm publish."
+            echo "::warning::npm: nothing was published, because NPM_TOKEN is not set."
             exit 0
           fi
           echo "//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}" > ~/.npmrc
-          for tgz in dist-all/litebucket-node-*.tgz dist-all/litebucket-*.tgz; do
+          failed=0
+          for tgz in dist-all/litebucket-node-*.tgz dist-all/litebucket-[0-9]*.tgz; do
             [ -e "$tgz" ] || continue
-            echo "Publishing $tgz..."
-            npm publish "$tgz" --access public --provenance || echo "Already published or skipped: $tgz"
+            pkg=$(tar -xzOf "$tgz" package/package.json | jq -r '.name + "@" + .version')
+            if [ -n "$(npm view "$pkg" version 2>/dev/null)" ]; then
+              echo "::warning::$pkg is already on npm and was not published."
+              continue
+            fi
+            echo "Publishing $pkg..."
+            npm publish "$tgz" --access public --provenance || { echo "::error::$pkg could not be published on npm."; failed=1; }
           done
+          exit $failed
       - name: Idempotently publish Python wheels to PyPI (OIDC Trusted Publishing or PYPI_API_TOKEN)
+        if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') }}
         env:
           TWINE_USERNAME: __token__
           TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
@@ -301,18 +328,20 @@ jobs:
             python3 -m twine upload --skip-existing dist-all/*.whl
           elif [ "$PYPI_OIDC_ENABLED" = "true" ]; then
             echo "PYPI_API_TOKEN not set; delegating to OIDC Trusted Publishing step."
+            mkdir dist-wheels && cp dist-all/*.whl dist-wheels/   # it stops at the first file that isn't a Python package
           else
-            echo "Neither PYPI_API_TOKEN secret nor PYPI_OIDC_ENABLED var is set — skipping PyPI publish."
+            echo "::warning::PyPI: nothing was published, because neither PYPI_API_TOKEN nor PYPI_OIDC_ENABLED is set."
           fi
       - name: Publish Python wheels via PyPI OIDC Trusted Publishing
-        if: env.PYPI_API_TOKEN == '' && vars.PYPI_OIDC_ENABLED == 'true'
+        if: hashFiles('dist-wheels/*.whl') != ''
         uses: pypa/gh-action-pypi-publish@release/v1
         env:
           PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
         with:
-          packages-dir: dist-all/
+          packages-dir: dist-wheels/
           skip-existing: true
       - name: Create or update GitHub Release with prebuilt CLI tarballs, gems, npm & Python wheels
+        if: ${{ !cancelled() }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_INPUT: ${{ inputs.release_tag }}
@@ -351,8 +380,8 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
           if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
-            echo "CARGO_REGISTRY_TOKEN secret not set — skipping crates.io publish."
-            exit 0
+            echo "::error::crates.io: nothing was published, because CARGO_REGISTRY_TOKEN is not set."
+            exit 1
           fi
           publish_if_new() {
             local manifest="$1"
@@ -366,7 +395,7 @@ jobs:
               -A "litebucket-release-ci" \
               "https://crates.io/api/v1/crates/${crate}/${ver}")
             if [ "$code" = "200" ]; then
-              echo "Skipping already-published crate: ${crate} ${ver}"
+              echo "::warning::${crate} ${ver} is already on crates.io and was not published."
               return 0
             fi
             echo "Publishing ${crate} ${ver}..."

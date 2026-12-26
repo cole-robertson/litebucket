@@ -6,7 +6,7 @@
 pip install ./litebucket-*.whl
 ```
 
-Durable SQLite directly on S3 & Cloudflare R2 for Python 3.10+ (FastAPI, Django, AI agent sandboxes, scripts) — zero sidecar process, zero proxy, zero runtime dependencies.
+Durable SQLite directly on S3 & Cloudflare R2 for Python 3.9+ (FastAPI, Django, AI agent sandboxes, scripts) — zero sidecar process, zero proxy, zero runtime dependencies.
 
 **Known problem on a Mac: this package can't open a cloud database there** (`no such vfs: litebucket`). Develop with a local SQLite file. Local branches and the replicator work, if your Python can load SQLite extensions. Homebrew's can, Apple's `/usr/bin/python3` can't.
 
@@ -27,7 +27,9 @@ litebucket.branch("myapp/primary", "myapp/agent-run-42")
 
 **When `commit()` raises, roll back, then run the whole transaction again.** `with conn:` rolls back by itself. In SQLAlchemy, `with Session(engine) as s, s.begin():` does too, but `with Session(engine) as s: ... s.commit()` does not: call `s.rollback()` there.
 
-**Does another process write to the same database?** Then all of them must use the write lease. Ruby and Laravel do by default, Python doesn't: `litebucket.open_database("myapp/primary", write_lease=True)`, or `LITEBUCKET_WRITE_LEASE=1`. Otherwise commits can be lost without an error. [What exactly happens](https://github.com/cole-robertson/litebucket/blob/main/docs/CORRECTNESS.md#3-all-writers-of-a-database-must-use-the-write-lease)
+**Does another process write to the same database?** Then all of them must use the write lease. Ruby and Laravel do by default, Python doesn't: `litebucket.open_database("myapp/primary", write_lease=True)`, or `LITEBUCKET_WRITE_LEASE=1`. This also goes for strict mode, if anything compacts the database (`compact_every`, `litebucket compact`). Otherwise commits can be lost without an error. [What exactly happens](https://github.com/cole-robertson/litebucket/blob/main/docs/CORRECTNESS.md#3-all-writers-of-a-database-must-use-the-write-lease)
+
+**Several connections in one process, strict mode and the write lease:** set `LITEBUCKET_SHARED_POOL=1`, or `shared=1` in the URI. Then they share one lease. Without it, each connection has a lease of its own, and commits nearly stand still or fail with `database is locked`.
 
 ## Local overlays
 
@@ -67,6 +69,7 @@ async def lifespan(app: FastAPI):
     with app.state.db as db:
         db.execute("CREATE TABLE IF NOT EXISTS notes (text TEXT)")
     yield
+    # Stop your own threads that write first. What they commit after the flush is not covered by it.
     litebucket.flush_staged()  # after the last request, before uvicorn ends the process
 
 

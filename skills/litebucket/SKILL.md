@@ -135,7 +135,7 @@ litebucket replicate /data --metrics-addr 127.0.0.1:9100 --max-lag-secs 30 -- ./
 
 # CLOUD VFS BRANCHING, PITR, ENVELOPE REKEY & OPS
 litebucket doctor
-litebucket verify --prefix prod/main --deep
+litebucket verify --prefix prod/main --deep   # a new cloud branch can fail with "snapshot watermark LTX … deleted by GC" although it is whole: check it with `litebucket pull`
 litebucket import-litestream --from /var/backups/litestream --to prod/main
 litebucket branch --from prod/main --to preview/pr-42 --ttl 24h
 litebucket diff --from prod/main --to preview/pr-42 --rows
@@ -153,12 +153,13 @@ litebucket playground --memory
 
 ## 6. Key Rules & Gotchas
 - **Cloud `clone` and `gc-branches`:** Clones that v0.8.0 or an older release made of a branch with a TTL still have that TTL, and `gc-branches` deletes them when it runs out. Read `litebucket gc-branches --dry-run` before every real run, and run `litebucket ttl --prefix <clone> --clear` on each clone you want to keep. Stop the apps that have it open first, and start them again afterwards: up to v0.8.0, an app that is running writes the old TTL back.
-- **Cloud `shred`:** An interrupted `shred` leaves objects behind, and nothing else removes them. For a legal deletion, repeat `shred` until it reports success.
+- **Cloud `shred`:** The prefix has to be exactly one database: everything below it is deleted, other databases too. An interrupted `shred` leaves objects behind, and nothing else removes them. For a legal deletion, repeat `shred` until it reports success.
 - **Before you delete or replace a cloud database:** Stop every app that has the database open before you `shred` it, let `gc-branches` delete it, or replace it with `--force`, also with a nightly `push --force`. Start them again afterwards. A running app doesn't notice in time. It can write its old database back over the new one, or show rows of both databases in one answer, and `integrity_check` doesn't find all of that. **As long as an app runs v0.8.0 or older, stop it before a `restore` too:** it could write rows into the wrong table afterwards.
 - **Build on primitives (`BranchRepository` / `LocalBranchRepo` + `changeset`):** Use immutable changesets when applications own custom approval models (billing adjustments, draft publications, remediation requests); `DataPullRequest` is an optional workflow adapter on top.
 - **SQL invariant queries (`--validate-sql`):** Violation-detector semantics (like `PRAGMA foreign_key_check`) — returning 0 rows, `0`, or `NULL` **passes**; returning any non-zero integer or non-empty string rolls back the merge atomically inside `BEGIN IMMEDIATE` before `COMMIT`. Foreign keys (`PRAGMA foreign_keys = ON` + `PRAGMA foreign_key_check`) are enforced automatically on every merge.
 - **PITR timestamps:** Use `-10m`, `-2h`, `-7d`, or RFC3339 with `--at=-10m` (`=` required so CLI parsers don't treat `-10m` as a flag).
 - **Never call `flush_all_open_dbs()` in HTTP handlers** — use `flush_prefix()` / `with_durable_commit()` so the write lease stays held.
-- **All writers of a database must use the write lease** (Cloud VFS). Ruby and Laravel do by default; for Python, Node and Rust turn it on (`write_lease=True`, `writeLease: true`, or `LITEBUCKET_WRITE_LEASE=1`). Otherwise commits can be lost without an error. See `docs/CORRECTNESS.md`, section 3.
+- **Flush a cloud database only after the `COMMIT`,** never inside an open transaction: it can hang if another process has taken over.
+- **All writers of a database must use the write lease** (Cloud VFS). Ruby and Laravel do by default; for Python, Node and Rust turn it on (`write_lease=True`, `writeLease: true`, or `LITEBUCKET_WRITE_LEASE=1`). Otherwise commits can be lost without an error. In strict mode with several connections in one process, set `LITEBUCKET_SHARED_POOL=1` too, or commits nearly stand still (Laravel does it by default). See `docs/CORRECTNESS.md`, section 3.
 - **For `sqlx-sqlite` (Rust):** Never construct raw `?prefix=` query strings; use `laravel_litebucket::database_url(...)` / `t.litebucket()`.
 - **Full reference:** `https://litebucket.dev/llms.txt` and `https://litebucket.dev/llms-full.txt`.

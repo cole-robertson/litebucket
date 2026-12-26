@@ -110,14 +110,14 @@ laravel::Application::configure()
 - `sqlite:doctor` — verify bucket access, 412 CAS fencing, Range 206 GETs, and RTT
 - `sqlite:status [--prefix p] [--tenant-key-id t]` — live write-lease & LTX chain status
 - `sqlite:inspect [--prefix p]` — chunks, size, PITR window, encryption
-- `sqlite:verify [--prefix p]` — `PRAGMA integrity_check` + CRC64 LTX chain verification
+- `sqlite:verify [--prefix p]` — `PRAGMA integrity_check` + CRC64 LTX chain verification. On a new cloud branch, it can report a fault that isn't one (`snapshot watermark LTX txid … was erroneously deleted by GC`): check the branch with `sqlite:pull --prefix <branch> -o copy.sqlite3` instead.
 - `sqlite:compact [--prefix p] [--retain 32]` — compact frames into snapshot chunks & GC
 - `sqlite:history [--prefix p] [--limit 20]` — list restorable PITR transactions
 - `sqlite:pitr --at=-10m --sql "SELECT ..."` (or `--txid N`) — read-only time-travel query
 - `sqlite:restore --at=-10m` (or `--txid N`) — non-destructive restore at `head + 1`
-- `sqlite:rekey [--prefix p] [--tenant-key-id t]` — zero-downtime AES-256-GCM key rotation
+- `sqlite:rekey [--prefix p] [--tenant-key-id t]` — Re-encrypts under a new key. With both keys set, the app reads old and new pages, but stop its writes while this runs, and check with `sqlite:verify` and only the new key before you remove the old one
 - `sqlite:clone --from a --to b [--redact scrub.sql]` — zero-download S3 `CopyObject` or redacted clone
-- `sqlite:shred --prefix p --yes` — permanently delete every object under a prefix
+- `sqlite:shred --prefix p --yes` — permanently delete every object under a prefix. The prefix has to be exactly one database: everything below it is deleted, other databases too.
 
 ## 5. Verification Checklist
 

@@ -17,11 +17,11 @@ import { createHighlighter } from 'shiki';
 const here = dirname(fileURLToPath(import.meta.url));
 
 const SITE = 'https://litebucket.dev';
-const VERSION = '0.8.0'; // laravel-litebucket
-const CLI_VERSION = '0.6.0'; // litebucket
-const GEM_VERSION = '0.6.0'; // litebucket RubyGem
-const NODE_VERSION = '0.6.0'; // litebucket for Node.js
-const PYTHON_VERSION = '0.6.0'; // litebucket for Python
+const VERSION = '0.8.1'; // laravel-litebucket
+const CLI_VERSION = '0.6.1'; // litebucket
+const GEM_VERSION = '0.6.1'; // litebucket RubyGem
+const NODE_VERSION = '0.6.1'; // litebucket for Node.js
+const PYTHON_VERSION = '0.6.1'; // litebucket for Python
 const LINKS = {
   demo: 'https://demo.litebucket.dev',
   github: 'https://github.com/cole-robertson/litebucket',
@@ -138,7 +138,7 @@ pr = repo.create_pr("agent-sales", title="Close deal #1", author="sales-agent")
 repo.merge_pr(pr["id"], granularity="column", validate_sql=["SELECT COUNT(*) FROM deals WHERE amount <= 0"], shred_after=True)`;
 
 const SNIP_RAILS_HERO = `
-# Gemfile: gem "litebucket", "~> 0.6.0"
+# Gemfile: gem "litebucket", "~> 0.6.1"
 # 1. Local Native Branching (0 S3 creds): LiteBucket::LocalRepo.init("storage/app.sqlite3")
 # 2. Optional S3/R2 WAL Replication (VPS/Kamal): cmd: bundle exec litebucket-replicate
 # 3. Direct Cloud VFS (zero local SQLite files): DATABASE_URL=litebucket://...
@@ -483,10 +483,10 @@ ${h3('shutdown', 'Which servers upload the last commits on <code>SIGTERM</code>'
 ${table(['Server', 'By itself', 'What you add'], [
   [`Laravel for Rust, web server`, `yes`, `&ndash;`],
   [`Puma, single and cluster`, `yes`, `&ndash;`],
-  [`Falcon, with and without Rails`, `yes`, `&ndash;`],
+  [`Falcon, with and without Rails`, `yes`, `Start <code>falcon serve</code> with <code>--graceful-stop 20</code>: by default it kills its worker after 1 second, even if an upload is still running. Without Rails, stop your own threads that write first.`],
   [`Solid Queue`, `yes`, `Its processes get 5 seconds to stop. If your jobs run longer, raise <code>SolidQueue.shutdown_timeout</code>, and give your container at least as much time.`],
   [`gunicorn with <code>sync</code> or <code>gthread</code> workers`, `yes`, `&ndash;`],
-  [`uvicorn, and gunicorn with uvicorn workers`, `<strong>no</strong>`, `Call <code>litebucket.flush_staged()</code> at the end of the app's lifespan (<a href="https://github.com/cole-robertson/litebucket/blob/main/python/litebucket/README.md#fastapi-upload-the-last-commits-at-shutdown">example</a>).`],
+  [`uvicorn, and gunicorn with uvicorn workers`, `<strong>no</strong>`, `Stop your own threads that write first, then call <code>litebucket.flush_staged()</code> at the end of the app's lifespan (<a href="https://github.com/cole-robertson/litebucket/blob/main/python/litebucket/README.md#fastapi-upload-the-last-commits-at-shutdown">example</a>).`],
   [`Node.js`, `<strong>no</strong>`, `Handle <code>SIGTERM</code>: <code>server.close()</code> or <code>process.exit(0)</code>. Without a handler, Node ends at once.`],
   [`Your own Rust program`, `<strong>no</strong>`, `Handle <code>SIGTERM</code> and return from <code>main</code> or call <code>process::exit</code>.`],
   [`<code>litebucket replicate</code>, <code>litebucket-replicate</code>`, `yes`, `&ndash;`],
@@ -505,7 +505,7 @@ ${h3('bucket-layout', 'Bucket layout')}
 ├── <span class="k">snapshots/c00000000-0000000000000040-3f9a1c2e7b4d.ltx</span>  <span class="c">compacted chunk</span>
 ├── <span class="k">manifest.json</span>                               <span class="c">current snapshot + chunk map</span>
 └── <span class="k">write_lock.json</span>                             <span class="c">fenced write lease + owner address</span></div>
-<p>Every 16 transactions (<code>compact_every</code>) history is compacted into 16 MB snapshot chunks. Untouched chunks are reused, small compacted databases (&le; 256 KB logical, &le; 64 KB LZ4-compressed) are embedded inside <code>manifest.json</code> (AES-256-GCM encrypted when enabled) for 1-RTT cold boots, unchanged lease/manifest polls use conditional <code>If-None-Match</code> (<code>304 Not Modified</code>, 0 bytes downloaded), and frames outside the retention window are garbage-collected. A fixed process-wide background scheduler (shared flush &amp; lease worker pools with activity-gated standby polling) handles thousands of open tenant databases without spawning per-database OS threads.</p>
+<p>In Rails and Laravel, history is compacted into 16 MB snapshot chunks every 16 transactions (<code>compact_every</code>). Python, Node and the Rust library only do that if you set it. Untouched chunks are reused, small compacted databases (&le; 256 KB logical, &le; 64 KB LZ4-compressed) are embedded inside <code>manifest.json</code> (AES-256-GCM encrypted when enabled) for 1-RTT cold boots, unchanged lease/manifest polls use conditional <code>If-None-Match</code> (<code>304 Not Modified</code>, 0 bytes downloaded), and frames outside the retention window are garbage-collected. A fixed process-wide background scheduler (shared flush &amp; lease worker pools with activity-gated standby polling) handles thousands of open tenant databases without spawning per-database OS threads.</p>
 `);
 
 section('multi-tenancy', 'Multi-tenancy', 'Multi-tenancy', 'One database per tenant. <em>One bucket.</em>',
@@ -542,8 +542,8 @@ cargo run -- tenant:delete acme --force
 
 # Or any prefix directly
 cargo run -- sqlite:shred --prefix tenants/acme/main --yes`, 'bash')}
-${callout('Repeat it until it succeeds', '<p>An interrupted <code>shred</code> leaves objects behind, and nothing else removes them. For a legal deletion, repeat it until it reports success.</p>', 'warn')}
-${callout('Before you delete or replace a database', `<p>Stop every app that has the database open before you <code>shred</code> it, let <code>gc-branches</code> delete it, or replace it with <code>--force</code>, also with a nightly <code>push --force</code>. Start them again afterwards. A running app doesn't notice in time. It can write its old database back over the new one, or show rows of both databases in one answer, and <code>integrity_check</code> doesn't find all of that. <strong>As long as an app runs v0.8.0 or older, stop it before a <code>restore</code> too:</strong> it could write rows into the wrong table afterwards.</p>`, 'warn')}
+${callout('Repeat it until it succeeds', '<p><strong>The prefix has to be exactly one database: everything below it is deleted, other databases too.</strong> An interrupted <code>shred</code> leaves objects behind, and nothing else removes them. For a legal deletion, repeat it until it reports success.</p>', 'warn')}
+${callout('Before you delete or replace a database', `<p>Stop every app that has the database open before you <code>shred</code> it, let <code>gc-branches</code> delete it, or replace it with <code>--force</code>, also with a nightly <code>push --force</code>. Start them again afterwards. A running app doesn't notice in time. It can write its old database back over the new one, or show rows of both databases in one answer, and <code>integrity_check</code> doesn't find all of that. <strong>As long as an app runs v0.8.0 or older, stop it before a <code>restore</code> too:</strong> it could write rows into the wrong table afterwards. With v0.8.1, a running app reads its tables again instead, and <code>PRAGMA schema_version</code> can then show it another number than the file has, also a negative one.</p>`, 'warn')}
 ${callout('Versioned buckets', '<p>Shredding deletes every current object under the prefix and verifies none remain. If your bucket has object versioning enabled, the provider keeps noncurrent versions. Add a lifecycle rule that expires them so erasure is complete.</p>', 'warn')}
 <a class="family" href="${LINKS.tenanted}" rel="noopener"><span class="fam-logo">${TENANTED_LOGO}</span><span><strong>tenanted.dev</strong><span>Database-per-tenant multi-tenancy for Laravel for Rust: resolution, fail-closed guards, tenant-scoped cache, queues and files.</span></span>${ICON.arrow}</a>
 `);
@@ -573,11 +573,13 @@ ${table(['Format', 'Example', 'Notes'], [
   ['Passphrase', '<code>pass:correct horse battery staple</code>', 'Stretched with PBKDF2-HMAC-SHA256, <strong>600,000 iterations</strong>. Fine for development; use a random key in production.'],
 ])}
 
-${h3('key-rotation', 'Zero-downtime key rotation')}
+${h3('key-rotation', 'Key rotation')}
+<p>Changing the key needs no downtime: with both keys set, the app reads old and new pages. Only while <code>rekey</code> runs, nothing else may write.</p>
 <ol class="steps">
-  <li><strong>Deploy both keys.</strong> Put the new key in <code>LITEBUCKET_ENCRYPTION_KEY</code> and the old one in <code>LITEBUCKET_PREVIOUS_ENCRYPTION_KEY</code>. New writes use the new key; reads fall back to the old one.</li>
-  <li><strong>Re-encrypt.</strong> Run <code>litebucket rekey --prefix prod/main</code> (or <code>sqlite:rekey</code>). It checks <code>PRAGMA integrity_check</code>, re-encrypts every chunk under the new key at <code>head + 1</code>, and commits atomically. Add <code>--tenant-key-id acme</code> for tenant databases.</li>
-  <li><strong>Retire the old key.</strong> Remove <code>LITEBUCKET_PREVIOUS_ENCRYPTION_KEY</code>.</li>
+  <li><strong>Give the app both keys.</strong> Put the new key in <code>LITEBUCKET_ENCRYPTION_KEY</code> and the old one in <code>LITEBUCKET_PREVIOUS_ENCRYPTION_KEY</code>, and restart it. New writes use the new key; reads fall back to the old one.</li>
+  <li><strong>Stop the writes, and re-encrypt.</strong> Run <code>litebucket rekey --prefix prod/main</code> (or <code>sqlite:rekey</code>) with both keys set. It checks <code>PRAGMA integrity_check</code>, re-encrypts every chunk under the new key at <code>head + 1</code>, and commits atomically. Add <code>--tenant-key-id acme</code> for tenant databases. If others write meanwhile, it is refused.</li>
+  <li><strong>Check it with only the new key.</strong> Without <code>LITEBUCKET_PREVIOUS_ENCRYPTION_KEY</code>, <code>litebucket verify --prefix prod/main --deep</code> has to end without an error. Then the app can write again.</li>
+  <li><strong>Take the old key out of the app,</strong> but keep it somewhere safe as long as you may want to go back to a point in time from before the rotation.</li>
 </ol>
 `);
 
@@ -642,6 +644,8 @@ ${h3('write-lease', 'All writers must use the write lease')}
   <li><strong>Rust:</strong> <code>opts.write_lease = true</code></li>
   <li><strong>Everything but Rust:</strong> <code>LITEBUCKET_WRITE_LEASE=1</code>, or <code>&amp;write_lease=1</code> in the URI</li>
 </ul>
+<p><strong>Several connections in one process, in strict mode:</strong> set <code>LITEBUCKET_SHARED_POOL=1</code> too, or <code>shared=1</code> in the URI. Without it, each connection has a lease of its own, and commits nearly stand still. Laravel does it by default, and batched mode always shares.</p>
+<p><strong>Flush only after the <code>COMMIT</code>,</strong> never inside an open transaction: if another process has taken over, the flush can hang.</p>
 <p><code>litebucket merge</code>, <code>changeset apply</code>, <code>restore</code>, <code>rekey</code>, <code>promote</code> and <code>push --force</code> write without the lease: stop the app's writes first. Don't suspend a machine with a process that writes. <a href="https://github.com/cole-robertson/litebucket/blob/main/docs/CORRECTNESS.md#3-all-writers-of-a-database-must-use-the-write-lease">What exactly happens, and every command</a>.</p>
 
 ${h3('metrics', 'Prometheus metrics &amp; cold-path diagnostics')}
@@ -666,7 +670,7 @@ ${table(['Command', 'What it does'], [
   ['<code>litebucket clone --from a --to b [--redact f.sql] [--force]</code>', 'Zero-copy or redacted clone.'],
   ['<code>litebucket branch --from a --to b [--copy] [--at ts | --txid N] [--force]</code>', 'Instant 1-PUT virtual CoW branch (0 chunk copies) or PITR/materialized branch.'],
   ['<code>litebucket rekey [--prefix p] [--tenant-key-id t]</code>', 'Re-encrypts under the new key.'],
-  ['<code>litebucket shred --prefix p --yes</code>', 'Permanently deletes every object under a prefix.'],
+  ['<code>litebucket shred --prefix p --yes</code>', 'Permanently deletes every object under a prefix. The prefix has to be exactly one database: everything below it is deleted, other databases too.'],
 ])}
 <p>Also included: <code>run</code>, <code>init</code>, <code>bench</code>, <code>verify</code>, <code>compact</code>, <code>pitr</code>, <code>tail</code>, <code>forward</code>, <code>sync-local</code>, <code>replicate</code>, <code>serve-metrics</code> and <code>watch-compact</code>. Run <code>litebucket help</code> for usage.</p>
 
@@ -676,17 +680,17 @@ ${table(['Command', 'What it does'], [
   ['<code>sqlite:doctor</code>', 'Verifies bucket access, 412 fencing, <code>If-Match</code> CAS, Range reads and RTT.'],
   ['<code>sqlite:status [--prefix] [--lease-key]</code>', 'Live write-lease and LTX chain status.'],
   ['<code>sqlite:inspect [--prefix]</code>', 'Health, size, chunks, PITR window and encryption.'],
-  ['<code>sqlite:verify [--prefix]</code>', 'Full multi-row <code>PRAGMA integrity_check</code> + CRC64 LTX chain + cumulative whole-DB rolling <code>db_checksum</code>.'],
+  ['<code>sqlite:verify [--prefix]</code>', 'Full multi-row <code>PRAGMA integrity_check</code> + CRC64 LTX chain + cumulative whole-DB rolling <code>db_checksum</code>. On a new cloud branch, it can report a fault that isn\'t one (<code>snapshot watermark LTX txid … was erroneously deleted by GC</code>): check the branch with <code>sqlite:pull</code> instead.'],
   ['<code>sqlite:repair [--prefix]</code>', 'Auto-repairs corrupt secondary indexes/freelists via <code>REINDEX</code> (+ fallback <code>VACUUM; REINDEX</code>) under write lease.'],
   ['<code>sqlite:compact [--prefix] [--retain 32]</code>', 'Compacts history into snapshot chunks &amp; <code>boot_pack</code> and garbage-collects old frames.'],
   ['<code>sqlite:history [--prefix]</code>', 'Restorable transactions and timestamps.'],
   ['<code>sqlite:pitr (--txid N | --at ts) [--sql "…"]</code>', 'Read-only time-travel query.'],
   ['<code>sqlite:restore (--txid N | --at ts)</code>', 'Non-destructive restore at <code>head + 1</code>.'],
   ['<code>sqlite:pull [--prefix] [--at ts] -o out.sqlite3</code>', 'Downloads a consistent local copy with <code>db_checksum</code> verification.'],
-  ['<code>sqlite:rekey [--prefix]</code>', 'Zero-downtime key rotation.'],
+  ['<code>sqlite:rekey [--prefix]</code>', 'Re-encrypts under the new key. Stop the app\'s writes first.'],
   ['<code>sqlite:clone --from a --to b [--redact f.sql] [--force]</code>', 'Zero-copy or redacted clone.'],
   ['<code>sqlite:branch --from a --to b [--copy] [--at ts | --txid N] [--force]</code>', 'Instant 1-PUT virtual CoW branch (0 chunk copies) or PITR/materialized branch.'],
-  ['<code>sqlite:shred --prefix p --yes</code>', 'Permanently deletes a prefix.'],
+  ['<code>sqlite:shred --prefix p --yes</code>', 'Permanently deletes a prefix. The prefix has to be exactly one database: everything below it is deleted, other databases too.'],
 ])}
 <p>Commands that open an encrypted database (<code>status</code>, <code>verify</code>, <code>compact</code>, <code>pitr</code>, <code>restore</code>, <code>rekey</code>, <code>clone</code>) also accept <code>--tenant-key-id &lt;tenant&gt;</code>, defaulting to <code>LITEBUCKET_TENANT_KEY_ID</code>. Relative times start with a dash, so write them as <code>--at=-10m</code>.</p>
 `);
@@ -883,7 +887,7 @@ ${table(['Workload', 'Measured (release, 40 ms WAN)', 'Network I/O'], [
   ['<strong>Small DB cold boot (144 KB LZ4 inline)</strong>', '<code>42.0 ms</code> (1.05 RTTs)', '1 GET, 0 Ranges, 10.4 KB'],
   ['<strong>10 MB DB cold boot + indexed query (<code>boot_pack</code>)</strong>', '<code>81.2 ms</code> (2.03 RTTs)', '2 GETs, 0 Ranges, 28.3 KB'],
   ['<strong>4 MB cold full table scan (pipelined HTTP/2)</strong>', '<code>205.6 ms</code>', '7 Ranges, 4,012 KB, 0 dup bytes'],
-  ['<strong>Strict 1-thread leased commits (RPO = 0)</strong>', '<code>24.8 TPS</code> (exact 1.0 RTT/commit)', '1 PUT/txn (2× faster than unleased)'],
+  ['<strong>Strict 1-thread commits (RPO = 0), measured with <code>v0.8.1</code></strong>', '<code>12.5 TPS</code> (2 round trips/commit)', '1 PUT/txn, with or without the write lease'],
   ['<strong>Batched 8-thread commits + flush (200 txns)</strong>', '<code>1,217.6 TPS</code> (<code>164.3 ms</code>)', '2 S3 PUTs'],
   ['<strong>Multi-core warm L1 reads (16 threads)</strong>', '<code>1.12M–1.25M QPS</code>', '0 S3 misses (lock-free S3-FIFO RAM)'],
   ['<strong>Instant CoW branch / Envelope KEK rotation</strong>', '<code>~50 ms</code> (1 S3 PUT)', '0 chunk copies / 0 chunks rewritten'],

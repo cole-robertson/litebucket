@@ -4411,7 +4411,7 @@ impl SqliteBranch {
 
 /// `sqlite:shred` — permanently delete every S3/R2 object under `--prefix` or `--tenant` (GDPR offboarding).
 #[derive(clap::Parser)]
-#[command(name = "sqlite:shred", about = "Permanently shred a LiteBucket S3/R2 prefix (GDPR offboarding)")]
+#[command(name = "sqlite:shred", about = "Permanently delete the LiteBucket database at --prefix (GDPR offboarding), and every other database below it")]
 pub struct SqliteShred {
     #[arg(long)]
     pub prefix: Option<String>,
