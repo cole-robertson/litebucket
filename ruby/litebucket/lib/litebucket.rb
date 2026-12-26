@@ -734,7 +734,9 @@ module LiteBucket
         case entry
         when Hash
           h = entry.transform_keys(&:to_s)
-          h.transform_values { nil }.merge({ # the replicator names the keys that it doesn't know
+          # The replicator names the keys that it doesn't know. JSON can't take one that isn't valid UTF-8.
+          names = h.keys.map { |key| key.encode("UTF-8", invalid: :replace, undef: :replace).scrub }
+          names.to_h { |name| [name, nil] }.merge({
             "path" => h.fetch("path").to_s,
             "prefix" => h.fetch("prefix").to_s,
             "tenant_key_id" => h["tenant_key_id"]&.to_s

@@ -492,6 +492,8 @@ impl ReplicateFfiConfig {
         }
         // Apps may have these, and they have never done anything. An upgrade must not switch them on.
         let mut set = |name: &str| other.remove(name).filter(|value| !matches!(value, Value::Null | Value::Bool(false)));
+        // Read as for the retention.
+        let hours_in_env = std::env::var("LITEBUCKET_RETAIN_HOURS").is_ok_and(|s| s.trim().parse::<u64>().is_ok());
         for (name, works, is_set, unit) in [
             ("checkpoint_threshold_pages", "checkpoint_pages", self.checkpoint_pages.is_some(), 1),
             ("compact_every_txids", "compact_every", self.compact_every.is_some(), 1),
@@ -499,8 +501,12 @@ impl ReplicateFfiConfig {
         ] {
             let Some(value) = set(name) else { continue };
             let same = value.as_u64().filter(|n| n % unit == 0).map(|n| format!(": {}", n / unit)).unwrap_or_default();
-            // Taking over the value would change what the app does today.
-            let instead = if is_set { format!("{works:?} counts") } else { format!("Use {works:?}{same}") };
+            // No value if something else counts today: taking it over could delete old states.
+            let instead = match works {
+                _ if is_set => format!("{works:?} counts"),
+                "retain_hours" if hours_in_env => "LITEBUCKET_RETAIN_HOURS counts".into(),
+                _ => format!("Use {works:?}{same}"),
+            };
             lines.push(format!("{name:?} has no effect, as before. {instead}"));
         }
         for name in ["allow_destructive_shrink", "force_overwrite"] {

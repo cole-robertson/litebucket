@@ -81,6 +81,14 @@ class ReplicateOptionsTest < Minitest::Test
     assert_empty start(@large, "", "tenant_key_id: nil")
   end
 
+  def test_a_key_in_dbs_that_is_not_valid_utf_8_does_not_stop_the_start
+    ['"note\xFF"', '"note\xFF".b', '"note\xE9".dup.force_encoding("ISO-8859-1")'].each_with_index do |key, i|
+      SQLite3::Database.new(@large) { |db| db.execute("INSERT INTO t (x) VALUES ('one more')") }
+      assert_includes start(@large, "", "#{key} => 1"), 'dbs[0]."note'
+      assert_equal 301 + i, saved, key
+    end
+  end
+
   private
 
   def database(name, rows)
