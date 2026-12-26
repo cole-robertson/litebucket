@@ -11555,6 +11555,11 @@ fn ensure_write_lease_unlocked(
                 // if S3 advanced, save our claimed lease, mark `fenced = true` so the next
                 // `NONE -> SHARED` lock catches up cleanly after `SHARED` unlocks, and return
                 // `SQLITE_BUSY`!
+                // Without an answer, nobody knows. The next try claims the lease again, and looks again.
+                let no_answer = || {
+                    release_tentative_writer(&mut inner.lock());
+                    ffi::SQLITE_BUSY
+                };
                 let remote_unchanged = match s3.list_prefix_after(&ltx_prefix, start_after.as_deref())
                 {
                     Ok(objs) => {
@@ -11582,14 +11587,14 @@ fn ensure_write_lease_unlocked(
                                             .map(|m| m.snapshot_txid <= base_txid)
                                             .unwrap_or(false)
                                     }
-                                    Err(_) => false,
+                                    Err(_) => return Err(no_answer()),
                                 }
                             }
                         } else {
                             true
                         }
                     }
-                    Err(_) => false,
+                    Err(_) => return Err(no_answer()),
                 };
                 let mut g = inner.lock();
                 let safety_ms = ((ttl_ms * 3) / 4).min(ttl_ms - 800).max(400) as u64;

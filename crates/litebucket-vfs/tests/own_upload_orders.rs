@@ -596,6 +596,10 @@ fn others_write_right_before_or_after_the_look() {
 enum Why {
     /// Its own upload is found, and nobody else has written.
     OwnUpload,
+    /// The same, and the next look for others gets one 503.
+    OwnUploadAndLookFails,
+    /// Nothing in doubt, and nobody else has written. The look gets one 503.
+    OnlyLookFails,
     /// Its own upload is found, and B has written on top.
     OwnUploadAndOthers,
     /// Nothing in doubt: B was faster, and the upload gets a 412.
@@ -618,13 +622,18 @@ fn case(why: Why, readers: u64, pause_ms: u64) -> Option<String> {
     // One upload without an answer, and then the process stands still.
     a.set_simulated_sigstop(true);
     insert(a.conn(), "a").unwrap();
-    if why != Why::OrdinaryFence {
+    if why == Why::OnlyLookFails {
+        a.flush().unwrap();
+    } else if why != Why::OrdinaryFence {
         node.rule("put", ltx(n + 1), 1, Act::LoseAnswer);
         a.flush().unwrap_err();
     }
     lease_runs_out();
     if matches!(why, Why::OwnUploadAndOthers | Why::OrdinaryFence) {
         b_writes(&bucket, 1, false);
+    }
+    if matches!(why, Why::OwnUploadAndLookFails | Why::OnlyLookFails) {
+        node.rule("list", ltx(n + 1), 1, Act::Refuse);
     }
     let stop = Arc::new(AtomicBool::new(false));
     let threads: Vec<_> = (0..readers)
@@ -669,7 +678,7 @@ fn case(why: Why, readers: u64, pause_ms: u64) -> Option<String> {
 #[test]
 fn writes_go_on_while_queries_overlap() {
     let mut cases = Vec::new();
-    for why in [Why::OwnUpload, Why::OwnUploadAndOthers, Why::OrdinaryFence] {
+    for why in [Why::OwnUpload, Why::OwnUploadAndLookFails, Why::OnlyLookFails, Why::OwnUploadAndOthers, Why::OrdinaryFence] {
         for (readers, pause_ms) in [(0, 0), (4, 0), (4, 15)] {
             cases.push((why, readers, pause_ms));
         }
