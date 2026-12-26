@@ -271,3 +271,139 @@ fn a_copy_without_a_mark_is_never_collected() {
     assert_eq!(gc(&b, Some(FAR)).reaped_prefixes, ["app/old-preview"]);
     assert_eq!(rows(&b, MAIN).unwrap(), "1=a 2=b 3=c");
 }
+
+/// Databases below the name of the branch, one of them compacted, and a file that is none.
+fn databases_below(b: &Arc<Bucket>) {
+    for name in ["pr-1", "pr-2"] {
+        let prefix = format!("{BR}/{name}");
+        sql(b, &prefix, &format!("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, '{name}')"));
+        if name == "pr-1" {
+            try_open(b, &prefix, None).unwrap().compact_and_gc().unwrap();
+            sql(b, &prefix, "INSERT INTO t VALUES (2, 'more')");
+        }
+        b.put(&format!("{prefix}/write_lock.json"), Bytes::from_static(b"somebody's lease"));
+    }
+    b.put(&format!("{BR}/notes.txt"), Bytes::from_static(b"no database"));
+}
+
+/// The files of the branch itself.
+fn own(key: &str) -> bool {
+    ["manifest.json", "write_lock.json", "ltx/", "snapshots/"].iter().any(|n| key.starts_with(&format!("{BR}/{n}")))
+}
+
+/// Every other file, with its content and its ETag.
+fn others(b: &Arc<Bucket>) -> BTreeMap<String, (Bytes, String)> {
+    b.objects.lock().clone().into_iter().filter(|(k, _)| !own(k)).collect()
+}
+
+fn assert_the_databases_below_can_be_read(b: &Arc<Bucket>, what: &str) {
+    assert_eq!(rows(b, "app/preview/pr-1").as_deref(), Ok("1=pr-1 2=more"), "{what}");
+    assert_eq!(rows(b, "app/preview/pr-2").as_deref(), Ok("1=pr-2"), "{what}");
+}
+
+/// What lies in `branches/` below the name: pins, which say that a branch still needs the files of the database there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum InBranches {
+    Nothing,
+    /// The pin of a branch that is gone.
+    DeadPin,
+    /// The pin of a branch that isn't.
+    Pin,
+    /// Somebody has a database there: its manifest looks like a pin that nobody can read.
+    Database,
+    /// A small one, without a manifest.
+    SmallDatabase,
+}
+
+/// If the last step of a branch fails, its copy is cleared away, and nothing else.
+#[test]
+fn a_branch_that_fails_spares_the_databases_below_its_name() {
+    const PIN: &str = "app/preview/branches/0123456789abcdef.json";
+    use InBranches::*;
+    // Copies: of a small database, and of a point in time. The last one copies nothing.
+    for (compacted, at) in [(false, None), (false, Some(2)), (true, Some(2)), (true, None)] {
+        for in_branches in [Nothing, DeadPin, Pin, Database, SmallDatabase] {
+            let what = format!("compacted {compacted}, at {at:?}, {in_branches:?}");
+            let b = small_db(None);
+            if compacted {
+                try_open(&b, MAIN, None).unwrap().compact_and_gc().unwrap();
+            }
+            databases_below(&b);
+            match in_branches {
+                Nothing => {}
+                Database | SmallDatabase => {
+                    sql(&b, "app/preview/branches/pr-3", "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");
+                    if in_branches == Database {
+                        try_open(&b, "app/preview/branches/pr-3", None).unwrap().compact_and_gc().unwrap();
+                    }
+                }
+                DeadPin | Pin => {
+                    let pin = br#"{"branch_prefix":"app/child","manifest_txid":1,"pinned_keys":[],"created_at_ms":0}"#;
+                    b.put(PIN, Bytes::from_static(pin));
+                }
+            }
+            if in_branches == Pin {
+                b.put("app/child/ltx/0000000000000001.ltx", Bytes::from_static(b"a commit"));
+            }
+            let mut had = others(&b);
+            *b.refuse.lock() = Some(format!("{BR}/manifest.json"));
+            branch_sqlite_prefix_with_store_ttl(b.clone(), MAIN, BR, at, false, None, None, true, Some(60))
+                .expect_err("the manifest can't be written");
+            let copies = !compacted || at.is_some();
+            if copies && in_branches == DeadPin {
+                had.remove(PIN);
+            }
+            let now = others(&b);
+            assert!(now == had, "{what}: of {} other files these are left: {:?}", had.len(), now.keys());
+            assert_the_databases_below_can_be_read(&b, &what);
+            // A living branch may need the files, and so may a pin that nobody can read. Then nothing is deleted.
+            let stays = copies && matches!(in_branches, Pin | Database);
+            let left: Vec<_> = keys(&b, BR).into_iter().filter(|k| own(k)).collect();
+            assert_eq!(left.is_empty(), !stays, "{what}: {left:?}");
+        }
+    }
+}
+
+/// `gc-branches` deletes the one database whose time is up. A branch below its name goes too if its own time is up.
+#[test]
+fn an_expired_branch_spares_the_databases_below_its_name() {
+    const BELOW: &str = "app/preview/pr-3";
+    for compacted in [false, true] {
+        for folder in [None, Some("app")] {
+            let what = format!("compacted {compacted}, looks below {folder:?}");
+            let b = small_db(None);
+            if compacted {
+                try_open(&b, MAIN, None).unwrap().compact_and_gc().unwrap();
+            }
+            databases_below(&b);
+            let had = b.objects.lock().clone();
+            for branch in [BR, BELOW] {
+                let made = branch_sqlite_prefix_with_store_ttl(b.clone(), MAIN, branch, None, false, None, None, true, Some(3_600));
+                assert_eq!(made.unwrap().virtual_branch, compacted, "{what}");
+                sql(&b, branch, "INSERT INTO t VALUES (9, 'mine')");
+            }
+            let everything = b.objects.lock().clone();
+            let gc = |now_ms, dry_run| gc_expired_branches_with_store(b.clone(), folder, now_ms, dry_run).unwrap();
+            assert_eq!(gc(None, false).expired_branches, 0, "{what}: too early");
+            assert_eq!(gc(Some(FAR), true).reaped_prefixes, [BR, BELOW], "{what}");
+            assert!(*b.objects.lock() == everything, "{what}: a dry run has changed something");
+            assert_eq!(gc(Some(FAR), false).reaped_prefixes, [BR, BELOW], "{what}");
+            // As it was before the two branches: nothing of theirs is left, and nothing else is gone.
+            let now = b.objects.lock().clone();
+            assert!(now == had, "{what}: before {:?}, now {:?}", had.keys(), now.keys());
+            assert_the_databases_below_can_be_read(&b, &what);
+        }
+    }
+}
+
+/// The command means everything below the prefix.
+#[test]
+fn shred_deletes_the_databases_below_the_name_too() {
+    let b = small_db(None);
+    branch(&b, None, None);
+    databases_below(&b);
+    let report = shred_prefix_with_store(b.clone(), BR).unwrap();
+    assert_eq!(keys(&b, BR), Vec::<String>::new());
+    assert!(report.deleted_objects > 8 && report.remaining_objects == 0, "{report:?}");
+    assert_eq!(rows(&b, MAIN).unwrap(), "1=a 2=b 3=c");
+}

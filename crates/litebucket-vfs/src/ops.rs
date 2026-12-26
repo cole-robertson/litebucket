@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use chrono::{DateTime, NaiveDateTime, Utc};
-use litebucket_cas::{BlockingObjectStore, BlockingS3Client, S3Config, S3Error};
+use litebucket_cas::{BlockingObjectStore, BlockingS3Client, ListedObject, S3Config, S3Error};
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::EncryptionKey;
@@ -2070,7 +2070,7 @@ fn try_branch(
     };
     if let Err(e) = mark() {
         // Without it this would pass for a database of its own, and never expire.
-        let _ = shred_prefix_with_store(Arc::clone(store), to_prefix);
+        let _ = shred(store, to_prefix, true);
         return Err(e);
     }
     Ok(Some(rep))
@@ -2099,13 +2099,23 @@ pub fn shred_prefix_with_store(
     store: Arc<dyn BlockingObjectStore>,
     prefix: &str,
 ) -> Result<ShredReport, VfsError> {
+    shred(&store, prefix, false)
+}
+
+/// `only_this_one`: not the databases that lie below its name, such as `preview/pr-1` below `preview`. The command deletes
+/// those too.
+fn shred(store: &Arc<dyn BlockingObjectStore>, prefix: &str, only_this_one: bool) -> Result<ShredReport, VfsError> {
     let ps = canonical_prefix_slash(prefix, false)?;
     // Fail closed if live child virtual CoW branches still pin snapshot chunks under this prefix!
-    ensure_no_active_child_branch_pins(&store, &ps, prefix)?;
+    ensure_no_active_child_branch_pins(store, &ps, prefix)?;
     crate::vfs::invalidate_prefetched_prefix(prefix);
     // Release any parent virtual-branch GC pin markers BEFORE deleting our manifest.json.
-    release_branch_pins(&store, &ps)?;
+    release_branch_pins(store, &ps)?;
+    // The pins in `branches/` are none of its files: those of dead branches are gone by now, and one that comes later is
+    // somebody's.
+    let meant = |o: &ListedObject| !only_this_one || database_of(&o.key) == Some(ps.as_str());
     let mut objs = store.list_prefix(&ps)?;
+    objs.retain(meant);
     // The manifest goes first: whoever still finds it after their last read has read all of it. Then
     // the commits, oldest first: without its first commit nothing opens as a database.
     objs.sort_by_key(|o| !o.key.ends_with("/manifest.json"));
@@ -2123,13 +2133,24 @@ pub fn shred_prefix_with_store(
         deleted_objects += 1;
         deleted_bytes += obj.size;
     }
-    let remaining_objects = store.list_prefix(&ps)?.len();
+    let remaining_objects = store.list_prefix(&ps)?.into_iter().filter(meant).count();
     Ok(ShredReport {
         prefix: prefix.to_string(),
         deleted_objects,
         deleted_bytes,
         remaining_objects,
     })
+}
+
+/// The prefix, with a slash, of the database that a file belongs to. `None`: it is no file of one.
+fn database_of(key: &str) -> Option<&str> {
+    for name in ["manifest.json", "write_lock.json"] {
+        if let Some(ps) = key.strip_suffix(name).filter(|ps| ps.ends_with('/')) {
+            return Some(ps);
+        }
+    }
+    let end = ["/ltx/", "/snapshots/"].iter().filter_map(|dir| key.rfind(dir)).max()?;
+    Some(&key[..=end])
 }
 
 /// Reap expired ephemeral CoW branches (`litebucket branch --ttl ...` -> `litebucket gc-branches`).
@@ -2277,7 +2298,7 @@ pub fn gc_expired_branches_with_store(
             continue;
         }
 
-        let shred_rep = shred_prefix_with_store(Arc::clone(&store), &branch_pfx)?;
+        let shred_rep = shred(&store, &branch_pfx, true)?;
         deleted_objects += shred_rep.deleted_objects;
         // Also ensure this pin key is deleted even if the branch manifest had already vanished
         match store.delete_object(&pin_key) {
@@ -2324,7 +2345,7 @@ pub fn gc_expired_branches_with_store(
             reaped_prefixes.push(branch_pfx);
             continue;
         }
-        let shred_rep = shred_prefix_with_store(Arc::clone(&store), &branch_pfx)?;
+        let shred_rep = shred(&store, &branch_pfx, true)?;
         deleted_objects += shred_rep.deleted_objects;
         reaped_set.insert(branch_pfx.clone());
         reaped_prefixes.push(branch_pfx);
