@@ -3252,6 +3252,8 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
              \n\
              OPTIONS:\n\
              \x20 --db <path>[=<prefix>]      Local SQLite file to replicate (repeatable; auto-restored on boot if absent)\n\
+             \x20                             Give each file a prefix of its own. Without one, it goes to the default below, whatever\n\
+             \x20                             the file is called, and replaces the backup of another file there\n\
              \x20 --prefix <prefix>           Default S3/R2 prefix for a single --db (default: S3_PREFIX or \"app/db\")\n\
              \x20 --tenants-dir <dir>         Watch & replicate all tenant SQLite files in parallel (can combine with --db!)\n\
              \x20 --prefix-root <prefix>      Prefix root for --tenants-dir mode (default: \"tenants\")\n\

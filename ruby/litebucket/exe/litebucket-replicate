@@ -45,7 +45,8 @@ parser = OptionParser.new do |o|
       LITEBUCKET_RETAIN_HOURS    Hours that commits stay in the bucket (default: 168)
       LITEBUCKET_PREFIX_ROOT     S3 prefix namespace (default: litebucket)
       LITEBUCKET_REPLICATE_DBS   Comma-separated `path=prefix` overrides (overrides auto-discovery)
-      LITEBUCKET_DB              Explicit single SQLite DB path override
+      LITEBUCKET_DB              Explicit single SQLite DB path override. It is backed up as <prefix>/production,
+                                 whatever the file is called. For another database, use LITEBUCKET_REPLICATE_DBS
       STORAGE_ROOT               Local SQLite storage directory (default: /rails/storage or ./storage)
 
     OPTIONS:
@@ -54,7 +55,7 @@ parser = OptionParser.new do |o|
   o.on("--prefix PREFIX", "--prefix-root PREFIX", "S3 prefix namespace (overrides LITEBUCKET_PREFIX_ROOT)") do |v|
     cli[:prefix_root] = v
   end
-  o.on("--db PATH", "Explicit single SQLite DB path (overrides LITEBUCKET_DB)") do |v|
+  o.on("--db PATH", "Explicit single SQLite DB path (overrides LITEBUCKET_DB).", "It is backed up as <prefix>/production, whatever the file is called.", "For another database, use LITEBUCKET_REPLICATE_DBS") do |v|
     cli[:db] = v
   end
   o.on("--lock-file PATH", "Path to flock file (overrides LITEBUCKET_LOCK_FILE)") do |v|
