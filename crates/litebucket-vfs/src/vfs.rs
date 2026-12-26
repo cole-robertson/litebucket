@@ -8874,7 +8874,7 @@ fn warn_if_others_use_the_lease(s3: &dyn BlockingObjectStore, lock_key: &str) {
 // would commit, flush and hold the lease under the parent's node id.
 static REGISTRY: PerProcess<RwLock<HashMap<String, S3DbState>>> = PerProcess::new();
 static SHARED_BATCHED: PerProcess<RwLock<HashMap<String, Weak<Mutex<DbInner>>>>> = PerProcess::new();
-static OPEN_DBS: PerProcess<Mutex<Vec<Weak<Mutex<DbInner>>>>> = PerProcess::new();
+static OPEN_DBS: PerProcess<Mutex<Vec<OpenDb>>> = PerProcess::new();
 /// Databases that were closed with commits that said OK and could not be uploaded. Nothing else holds
 /// them, and the background uploader goes on trying.
 static UNSAVED: PerProcess<Mutex<Vec<Arc<Mutex<DbInner>>>>> = PerProcess::new();
@@ -8937,7 +8937,22 @@ fn shared_batched() -> &'static RwLock<HashMap<String, Weak<Mutex<DbInner>>>> {
     SHARED_BATCHED.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-fn open_dbs() -> &'static Mutex<Vec<Weak<Mutex<DbInner>>>> {
+/// An open database, and its prefix, which can be read while the database is busy.
+struct OpenDb {
+    prefix: String,
+    db: Weak<Mutex<DbInner>>,
+}
+
+impl OpenDb {
+    fn strong_count(&self) -> usize {
+        self.db.strong_count()
+    }
+    fn upgrade(&self) -> Option<Arc<Mutex<DbInner>>> {
+        self.db.upgrade()
+    }
+}
+
+fn open_dbs() -> &'static Mutex<Vec<OpenDb>> {
     OPEN_DBS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
@@ -12173,6 +12188,7 @@ fn ensure_global_scheduler_started() {
 
 fn track_open_db(
     inner: &Arc<Mutex<DbInner>>,
+    prefix: String,
     sync_mode: SyncMode,
     flush_interval_ms: u64,
     write_lease_enabled: bool,
@@ -12182,7 +12198,7 @@ fn track_open_db(
         let _ = begin_shutdown_drain();
         // Nobody uploads what still waits now, or looks whether an upload without an answer has landed. An app that just
         // ends learns it from nobody else.
-        let dbs: Vec<_> = open_dbs().lock().iter().filter_map(Weak::upgrade).collect();
+        let dbs: Vec<_> = open_dbs().lock().iter().filter_map(OpenDb::upgrade).collect();
         let waits = |(_, _, fate): &(u64, u64, CommitFate)| fate.load(Ordering::Acquire) != COMMIT_UPLOADS_ITSELF;
         let unconfirmed = dbs.iter().filter_map(|db| {
             let g = db.lock();
@@ -12206,7 +12222,7 @@ fn track_open_db(
     {
         let mut list = open_dbs().lock();
         list.retain(|w| w.strong_count() > 0);
-        list.push(Arc::downgrade(inner));
+        list.push(OpenDb { prefix, db: Arc::downgrade(inner) });
     }
     if (sync_mode == SyncMode::Batched && flush_interval_ms > 0) || write_lease_enabled {
         ATEXIT_INIT.call_once(|| unsafe {
@@ -12796,6 +12812,9 @@ pub fn try_flush_all_open_dbs() -> Result<usize, Vec<(String, VfsError)>> {
 }
 
 /// Snapshot `VfsStats` for every currently open `litebucket` database in this process.
+///
+/// Waits for each database, and one can be busy with the bucket for minutes. A status with a time limit needs
+/// [`all_open_dbs_stats_within`].
 pub fn all_open_dbs_stats() -> Vec<VfsStats> {
     let arcs: Vec<Arc<Mutex<DbInner>>> = {
         let mut list = open_dbs().lock();
@@ -12810,10 +12829,53 @@ pub fn all_open_dbs_stats() -> Vec<VfsStats> {
         .collect()
 }
 
+/// What [`all_open_dbs_stats_within`] found out in time.
+#[derive(Debug, Clone, Default)]
+pub struct OpenDbsStats {
+    pub stats: Vec<VfsStats>,
+    /// The prefixes of open databases that stayed busy, for example with a request to the bucket. They are not in
+    /// `stats`.
+    pub busy: Vec<String>,
+}
+
+/// [`all_open_dbs_stats`], but it waits for `limit` at most, for all databases together.
+pub fn all_open_dbs_stats_within(limit: Duration) -> OpenDbsStats {
+    let until = Instant::now() + limit;
+    let open: Vec<_> =
+        open_dbs().lock().iter().filter_map(|open| Some((open.prefix.clone(), open.upgrade()?))).collect();
+    // First whoever is free: a database that is stuck must not use up the time of the others.
+    let (mut found, mut later) = (OpenDbsStats::default(), Vec::new());
+    for (prefix, db) in open {
+        let stats = db.try_lock().map(|g| stats_from_inner(&g));
+        match stats {
+            Some(stats) => found.stats.push(stats),
+            None => later.push((prefix, db)),
+        }
+    }
+    for (prefix, db) in later {
+        let stats = db.try_lock_until(until).map(|g| stats_from_inner(&g));
+        match stats {
+            Some(stats) => found.stats.push(stats),
+            None => found.busy.push(prefix),
+        }
+    }
+    found
+}
+
 /// Render Prometheus exposition metrics (`text/plain; version=0.0.4`) for all open LiteBucket DBs.
+///
+/// Never waits for the bucket: a database that is busy with it has only `litebucket_database_busy 1`, and none of the
+/// other lines.
 pub fn all_open_dbs_prometheus_metrics() -> String {
-    let stats = all_open_dbs_stats();
-    crate::ops::format_prometheus_metrics(&stats)
+    let OpenDbsStats { stats, busy } = all_open_dbs_stats_within(Duration::from_millis(50));
+    let mut out = crate::ops::format_prometheus_metrics(&stats);
+    out.push_str("# HELP litebucket_database_busy 1 if the database was busy, for example with a request to S3/R2. Its other metrics are missing then.\n");
+    out.push_str("# TYPE litebucket_database_busy gauge\n");
+    for (prefix, busy) in stats.iter().map(|s| (&s.prefix, 0)).chain(busy.iter().map(|p| (p, 1))) {
+        let p = crate::ops::escape_prom_label(prefix);
+        out.push_str(&format!("litebucket_database_busy{{prefix=\"{p}\"}} {busy}\n"));
+    }
+    out
 }
 
 /// Fast ~50 ns lookup for write-forwarding middleware: returns `Some(peer_http_url)` if another
@@ -13317,6 +13379,7 @@ impl S3SqliteDb {
         };
 
         let is_empty_db = inner.commit_pages == 0;
+        let prefix = inner.prefix.clone();
         let inner_arc = Arc::new(Mutex::new(inner));
         inner_arc.lock().self_weak = Arc::downgrade(&inner_arc);
         if let Some((s3_bucket, index, object_tags, commit_pages, page_size, expected_txid, encryption_key)) =
@@ -13347,6 +13410,7 @@ impl S3SqliteDb {
         }
         track_open_db(
             &inner_arc,
+            prefix,
             opts.sync_mode,
             opts.flush_interval_ms,
             opts.write_lease,
@@ -16381,6 +16445,7 @@ fn open_dynamic_uri_state(
         None
     };
 
+    let prefix = inner.prefix.clone();
     let inner_arc = Arc::new(Mutex::new(inner));
     inner_arc.lock().self_weak = Arc::downgrade(&inner_arc);
     if let Some((s3_bucket, index, object_tags, commit_pages, page_size, expected_txid, encryption_key)) =
@@ -16411,6 +16476,7 @@ fn open_dynamic_uri_state(
     }
     track_open_db(
         &inner_arc,
+        prefix,
         sync_mode,
         flush_interval_ms,
         write_lease_enabled,

@@ -11,8 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
-use axum::extract::{Path as AxumPath, Query, State};
+use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
@@ -47,6 +48,40 @@ struct MockS3 {
     mutations: Arc<Mutex<Vec<(String, usize)>>>,
     /// Refuse to delete keys that contain this.
     undeletable: Arc<Mutex<Option<&'static str>>>,
+    /// Requests with this in their path or query get no answer for as long as it is set.
+    silent: Arc<Mutex<Option<&'static str>>>,
+    /// The ones that are waiting, by number.
+    waiting: Arc<Mutex<BTreeMap<u64, String>>>,
+    /// Answer these with 503.
+    refused: Arc<Mutex<Option<&'static str>>>,
+}
+
+async fn s3_silent_or_refusing(State(s3): State<MockS3>, req: Request, next: Next) -> Response {
+    let asked = req.uri().to_string().replace("%2F", "/");
+    let silent = || s3.silent.lock().unwrap().is_some_and(|what| asked.contains(what));
+    if silent() {
+        /// The client may give up, and then nothing after the wait runs.
+        struct Waiting(MockS3, u64);
+        impl Drop for Waiting {
+            fn drop(&mut self) {
+                self.0.waiting.lock().unwrap().remove(&self.1);
+            }
+        }
+        let number = {
+            let mut seq = s3.seq.lock().unwrap();
+            *seq += 1;
+            *seq
+        };
+        s3.waiting.lock().unwrap().insert(number, asked.clone());
+        let _waiting = Waiting(s3.clone(), number);
+        while silent() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    if s3.refused.lock().unwrap().is_some_and(|what| asked.contains(what)) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    next.run(req).await
 }
 
 impl MockS3 {
@@ -66,6 +101,7 @@ impl MockS3 {
                     .delete(s3_delete_object),
             )
             .layer(axum::extract::DefaultBodyLimit::disable())
+            .layer(axum::middleware::from_fn_with_state(self.clone(), s3_silent_or_refusing))
             .with_state(self);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -706,6 +742,240 @@ async fn cli_replicate_metrics_healthz_ready_and_sigterm_rpo_zero() {
     assert_eq!(sql_json["rows"][0]["msg"], "boot-event");
     assert_eq!(sql_json["rows"][1]["msg"], "live-wal-event");
     assert_eq!(sql_json["rows"][2]["msg"], "final-rpo-zero-event");
+}
+
+#[cfg(unix)]
+async fn until(what: &str, mut is_so: impl FnMut() -> bool) {
+    let begun = Instant::now();
+    while !is_so() {
+        assert!(begun.elapsed() < Duration::from_secs(60), "never happened: {what}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// `litebucket replicate` for the databases `e2e/db0`, `e2e/db1`, ..., with its endpoints.
+#[cfg(unix)]
+struct Replicate {
+    s3: MockS3,
+    process: std::process::Child,
+    dbs: Vec<PathBuf>,
+    stderr: PathBuf,
+}
+
+#[cfg(unix)]
+impl Replicate {
+    async fn start(s3: &MockS3, tmp: &TempDirGuard, databases: usize, args: &[&str]) -> Self {
+        Self::start_with_limit(s3, tmp, databases, args, "30000").await
+    }
+    /// `limit`: how many milliseconds it waits for an answer to one request
+    async fn start_with_limit(s3: &MockS3, tmp: &TempDirGuard, databases: usize, args: &[&str], limit: &str) -> Self {
+        let (addr, _srv) = s3.clone().start().await;
+        let dbs: Vec<_> = (0..databases).map(|n| tmp.path().join(format!("db{n}.sqlite3"))).collect();
+        let targets = dbs.iter().enumerate().map(|(n, db)| format!("{}=e2e/db{n}", db.display()));
+        let stderr = tmp.path().join("stderr");
+        let process = cli_cmd(&format!("http://{addr}"))
+            .args(["replicate", "--interval-ms", "50", "--metrics-addr", "127.0.0.1:0"])
+            .args(targets.flat_map(|target| ["--db".to_string(), target]))
+            .args(args)
+            .env("S3_REQUEST_TIMEOUT_MS", limit)
+            .env("RUST_LOG", "info")
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&stderr).unwrap())
+            .spawn()
+            .unwrap();
+        Self { s3: s3.clone(), process, dbs, stderr }
+    }
+    fn write(&self) {
+        for db in &self.dbs {
+            let db = rusqlite::Connection::open(db).unwrap();
+            db.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE IF NOT EXISTS t (v); INSERT INTO t VALUES (1)").unwrap();
+        }
+    }
+    /// From now on, requests with this in them get no answer. Returns the first one that waits.
+    async fn silence(&self, what: &'static str) -> (u64, String) {
+        *self.s3.silent.lock().unwrap() = Some(what);
+        self.somebody_waits().await
+    }
+    async fn somebody_waits(&self) -> (u64, String) {
+        let mut first = None;
+        until("a request waits", || {
+            first = self.s3.waiting.lock().unwrap().iter().next().map(|(number, asked)| (*number, asked.clone()));
+            first.is_some()
+        })
+        .await;
+        first.unwrap()
+    }
+    fn speak_again(&self) {
+        *self.s3.silent.lock().unwrap() = None;
+    }
+    /// `None` until it serves them. A port that this test had picked for it could be taken again by then.
+    fn url(&self, path: &str) -> Option<String> {
+        let said = std::fs::read_to_string(&self.stderr).unwrap();
+        let port = said.split_once("serving /metrics")?.1.split_once("127.0.0.1:")?.1;
+        Some(format!("http://127.0.0.1:{}{path}", port.split_once(|c: char| !c.is_ascii_digit())?.0))
+    }
+    async fn ask(&self, path: &str, limit: Duration) -> Option<(u16, String)> {
+        let answer = reqwest::Client::new().get(self.url(path)?).timeout(limit).send().await.ok()?;
+        Some((answer.status().as_u16(), answer.text().await.ok()?))
+    }
+    /// A full machine can be late once, but whoever waits for the bucket is late every time.
+    async fn at_once(&self, path: &str) -> (u16, String) {
+        for _ in 0..10 {
+            if let Some(answer) = self.ask(path, Duration::from_millis(100)).await {
+                return answer;
+            }
+        }
+        panic!("{path} waits for the bucket");
+    }
+    fn sigterm(&self) {
+        unsafe { libc::kill(self.process.id() as libc::pid_t, libc::SIGTERM) };
+    }
+    fn exit_code(&mut self) -> Option<i32> {
+        self.process.wait().unwrap().code()
+    }
+    async fn until(&self, path: &str, status: u16) {
+        let begun = Instant::now();
+        while self.ask(path, Duration::from_secs(1)).await.is_none_or(|(now, _)| now != status) {
+            assert!(begun.elapsed() < Duration::from_secs(30), "{path} never said {status}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    async fn until_metrics(&self, line: &str) -> String {
+        let begun = Instant::now();
+        loop {
+            let metrics = self.ask("/metrics", Duration::from_secs(1)).await.unwrap_or_default().1;
+            if metrics.lines().any(|there| there == line) {
+                return metrics;
+            }
+            assert!(begun.elapsed() < Duration::from_secs(30), "/metrics never said {line}:\n{metrics}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Replicate {
+    fn drop(&mut self) {
+        self.speak_again();
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+        if std::thread::panicking() {
+            eprintln!("it said:\n{}", std::fs::read_to_string(&self.stderr).unwrap());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_replicate_status_never_waits_for_the_bucket() {
+    let (s3, tmp) = (MockS3::default(), TempDirGuard::new("replicate-status"));
+    let app = Replicate::start(&s3, &tmp, 3, &["--max-lag-secs", "2"]).await;
+    app.write();
+    app.until_metrics("litebucket_wal_active_databases 3").await;
+    app.until("/ready", 200).await;
+
+    // One of the three databases is stuck.
+    *s3.silent.lock().unwrap() = Some("e2e/db1/");
+    app.write();
+    app.somebody_waits().await;
+    assert_eq!(app.at_once("/ready").await.0, 200, "the last upload was a moment ago");
+    assert_eq!(app.at_once("/healthz").await.0, 200);
+    let metrics = app.at_once("/metrics").await.1;
+    assert!(metrics.contains("litebucket_wal_active_databases 3\n"), "{metrics}");
+
+    // Nothing new has happened, only time has passed.
+    app.until("/ready", 503).await;
+    assert_eq!(app.at_once("/healthz").await.0, 200, "it is alive, and must not be restarted for this");
+    let metrics = app.at_once("/metrics").await.1;
+    let lag = metrics.lines().find_map(|line| line.strip_prefix("litebucket_wal_lag_seconds ")).unwrap();
+    assert!(lag.parse::<u64>().unwrap() >= 2, "{metrics}");
+
+    app.speak_again();
+    app.until("/ready", 200).await;
+
+    // One of them keeps failing. `/ready` leaves that to `/metrics`, which says which one it is.
+    let failing = |n: u8, yes: u8| format!("litebucket_wal_prefix_failing{{prefix=\"e2e/db{n}\"}} {yes}");
+    *s3.refused.lock().unwrap() = Some("e2e/db1/");
+    app.write();
+    let metrics = app.until_metrics(&failing(1, 1)).await;
+    assert!(metrics.contains(&failing(0, 0)) && metrics.contains(&failing(2, 0)), "{metrics}");
+    *s3.refused.lock().unwrap() = None;
+    app.until_metrics(&failing(1, 0)).await;
+
+    // One of them is gone. The other two don't hide that.
+    let (db, away) = (&app.dbs[2], tmp.path().join("away"));
+    std::fs::rename(db, &away).unwrap();
+    app.until("/ready", 503).await;
+    app.until_metrics(&failing(2, 1)).await;
+    std::fs::rename(&away, db).unwrap();
+    app.until("/ready", 200).await;
+    app.until_metrics(&failing(2, 0)).await;
+}
+
+/// People wait for `/ready` before they start their app or rely on the backup.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_replicate_is_not_ready_before_it_has_uploaded_or_restored() {
+    let (s3, tmp) = (MockS3::default(), TempDirGuard::new("replicate-first"));
+    let db = tmp.path().join("db0.sqlite3");
+    rusqlite::Connection::open(&db).unwrap().execute_batch("CREATE TABLE t (v)").unwrap();
+    // The first upload stands still. Nobody says yes, not even `/healthz`.
+    *s3.silent.lock().unwrap() = Some("e2e/db0/");
+    let app = Replicate::start(&s3, &tmp, 1, &[]).await;
+    app.somebody_waits().await;
+    for path in ["/ready", "/healthz"] {
+        let answer = app.ask(path, Duration::from_secs(1)).await;
+        assert!(answer.as_ref().is_none_or(|(status, _)| *status != 200), "{path}: {answer:?}");
+    }
+    drop(app);
+
+    // The first upload fails.
+    *s3.refused.lock().unwrap() = Some("e2e/db0/");
+    let app = Replicate::start(&s3, &tmp, 1, &["--max-lag-secs", "0"]).await;
+    app.until("/healthz", 200).await;
+    let answer = app.ask("/ready", Duration::from_secs(30)).await.unwrap();
+    assert!(s3.objects.lock().unwrap().is_empty());
+    assert_eq!(answer.0, 503, "nothing is in the bucket: {answer:?}");
+    *s3.refused.lock().unwrap() = None;
+    app.until("/ready", 200).await;
+    assert!(!s3.objects.lock().unwrap().is_empty());
+    // From then on it doesn't matter how long ago the last good pass was, with `--max-lag-secs 0`.
+    app.write();
+    app.silence("e2e/db0/").await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(app.at_once("/ready").await.0, 200);
+    drop(app);
+
+    // A new server, and its first restore stands still. Whoever started the app now would get an empty database.
+    for end in ["", "-wal", "-shm", "-litebucket-pos.json"] {
+        let _ = std::fs::remove_file(format!("{}{end}", db.display()));
+    }
+    *s3.silent.lock().unwrap() = Some("e2e/db0/");
+    let app = Replicate::start(&s3, &tmp, 1, &[]).await;
+    app.somebody_waits().await;
+    for path in ["/ready", "/healthz"] {
+        let answer = app.ask(path, Duration::from_secs(1)).await;
+        assert!(answer.as_ref().is_none_or(|(status, _)| *status != 200), "{path}: {answer:?}");
+    }
+    assert!(!db.exists());
+    app.speak_again();
+    app.until("/ready", 200).await;
+    assert!(db.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_replicate_is_not_ready_while_its_app_ends() {
+    let (s3, tmp) = (MockS3::default(), TempDirGuard::new("replicate-draining"));
+    let up = tmp.path().join("up");
+    let app = format!("trap 'sleep 3; exit 3' TERM; : > {}; while :; do sleep 0.1; done", up.display());
+    let mut app = Replicate::start(&s3, &tmp, 1, &["--", "sh", "-c", &app]).await;
+    until("the app is up", || up.exists()).await;
+    app.until("/ready", 200).await;
+    app.sigterm();
+    app.until("/ready", 503).await;
+    assert_eq!(app.at_once("/ready").await.1, "draining\n");
+    assert_eq!(app.exit_code(), Some(3), "the app's own");
 }
 
 /// A `shred` that could not delete everything must not look finished, and the next one finishes it.

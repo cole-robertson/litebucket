@@ -1543,7 +1543,7 @@ pub fn format_prometheus_metrics(stats: &[VfsStats]) -> String {
     out
 }
 
-fn escape_prom_label(s: &str) -> String {
+pub(crate) fn escape_prom_label(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
 }
 

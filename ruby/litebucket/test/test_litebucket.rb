@@ -507,6 +507,25 @@ class LiteBucketTest < Minitest::Test
     assert_includes hdrs["content-type"], "text/plain"
   end
 
+  # A database that stops being busy makes the page longer, also between two calls.
+  def test_a_metrics_page_that_does_not_fit_is_never_answered_as_an_empty_one
+    skip "native liblitebucket not built" unless LiteBucket.resolve_extension_path
+    LiteBucket.register!(required: true)
+    native = LiteBucket.method(:fiddle_metrics_fn)
+    ask = -> { LiteBucket::MetricsEndpoint.new(token: nil).call("REQUEST_METHOD" => "GET") }
+    size = 20_000
+    LiteBucket.define_singleton_method(:fiddle_metrics_fn) { ->(_buf, cap) { (size += 500) < cap ? size : -(size + 1) } }
+    status, _headers, body = ask.call
+    assert_equal [200, size], [status, body.join.bytesize]
+
+    [->(_buf, _cap) { -1 }, ->(_buf, cap) { -(cap + 1) }].each do |never|
+      LiteBucket.define_singleton_method(:fiddle_metrics_fn) { never }
+      assert_raises(RuntimeError) { ask.call }
+    end
+  ensure
+    LiteBucket.define_singleton_method(:fiddle_metrics_fn, native) if native
+  end
+
   def test_durable_commits_concern_hooks_after_commit
     hooked = []
     fake_model = Class.new do

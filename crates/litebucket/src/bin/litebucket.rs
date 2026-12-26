@@ -3269,7 +3269,8 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
              \x20 --retain-hours <H>          Time-based PITR retention window in hours (default: 168 / LITEBUCKET_RETAIN_HOURS)\n\
              \x20 --force-overwrite           Let much smaller databases replace their backups: ALL of them, tenants too (only for one start)\n\
              \x20 --metrics-addr <host:port>  Expose Gear 1 Prometheus /metrics, /healthz, and /ready HTTP endpoints\n\
-             \x20 --max-lag-secs <N>          Unhealthy threshold for /ready lag check in seconds (default: 60)\n\
+             \x20 --max-lag-secs <N>          /ready says 503 until the first pass was good, and once the last good one is more than\n\
+             \x20                             N seconds ago (default: 60; 0: however long ago)\n\
              \x20 --once                      Run one replication pass (and auto-restore if absent) then exit\n\
              \x20 --exec \"<shell cmd>\"        Supervise app process, forward SIGTERM/SIGINT, and drain final WAL before exit\n\
              \x20 -- <cmd...>                 Supervise app argv directly (alternative to --exec)"
@@ -3452,9 +3453,10 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
         max_workers: 8,
         replicator: rep_cfg,
     };
-    let pool = Arc::new(std::sync::Mutex::new(WalReplicatorPool::try_new(
-        store, base_key, pool_cfg,
-    )?));
+    let pool = WalReplicatorPool::try_new(store, base_key, pool_cfg)?;
+    // What the endpoints answer with. The pool itself is locked for as long as a pass takes.
+    let status = Arc::new(std::sync::Mutex::new(pool.status()));
+    let pool = Arc::new(std::sync::Mutex::new(pool));
 
     // Auto-restore missing explicit DBs from S3/R2 on boot (Litestream parity!)
     // Propagate real S3/auth/decryption errors instead of silently swallowing them.
@@ -3472,10 +3474,11 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
     }
 
     let run_pool_pass = {
-        let pool = Arc::clone(&pool);
+        let (pool, status) = (Arc::clone(&pool), Arc::clone(&status));
         move |emit_noop: bool| -> Result<bool, VfsError> {
             let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
             let outcomes = guard.sync_pass();
+            *status.lock().unwrap_or_else(|e| e.into_inner()) = guard.status();
             let mut single_fenced = false;
             let mut had_error = false;
             for out in outcomes {
@@ -3530,7 +3533,7 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
     let mut child = spawn_replicate_child(exec_cmd.as_deref(), trailing_cmd)?;
     let draining_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let metrics_task = if let Some(addr_str) = metrics_addr {
-        let pool_m = Arc::clone(&pool);
+        let pool_m = Arc::clone(&status);
         let draining_m = Arc::clone(&draining_flag);
         let listener = tokio::net::TcpListener::bind(&addr_str).await?;
         let bound = listener.local_addr()?;
