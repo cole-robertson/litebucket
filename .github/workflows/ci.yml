@@ -80,6 +80,8 @@ jobs:
           --test missing_branch_file
           --test multiprocess_os_chaos
           --test open_race
+          --test own_leftover
+          --test paused_lease
           --test paused_writer
           --test publish_checked
           --test pull_over_old_file
@@ -95,9 +97,11 @@ jobs:
           --test small_branch_mark
           --test stray_upload
           --test synchronous_off
+          --test tables_after_a_replacement
           --test takeover
           --test ttl_while_open
           --test verify_deep
+          --test writer_without_lease
       - name: Rustdoc (-D warnings)
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
       - name: No raw open of a file that SQLite may have open

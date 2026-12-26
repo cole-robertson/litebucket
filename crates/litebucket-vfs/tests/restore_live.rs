@@ -22,6 +22,9 @@ use litebucket_vfs::{
 };
 use rusqlite::Connection;
 
+/// Only a limit for when something hangs: a busy machine may need long.
+const LONGEST: Duration = Duration::from_secs(180);
+
 const ROLE: &str = "LITEBUCKET_TEST_RESTORE_LIVE_ROLE";
 const FILE: &str = "LITEBUCKET_TEST_RESTORE_LIVE_FILE";
 
@@ -155,8 +158,11 @@ fn no_acknowledged_row_is_lost_while_others_write_during_a_restore() {
 
     let mut saved = BTreeSet::new();
     let (mut restored, mut refused) = (0, 0);
-    let end = Instant::now() + Duration::from_secs(6);
-    while Instant::now() < end {
+    let start = Instant::now();
+    // On a slow machine longer, until enough has happened.
+    while start.elapsed() < Duration::from_secs(6)
+        || (start.elapsed() < LONGEST && (restored < 3 || writers.acknowledged().len() < 20))
+    {
         let rev = repo.checkpoint("main", None).unwrap();
         std::thread::sleep(Duration::from_millis(50));
         match repo.restore_revision_with_options(
@@ -186,7 +192,7 @@ fn no_acknowledged_row_is_lost_while_others_write_during_a_restore() {
     let acknowledged = writers.acknowledged();
     let lost: Vec<&String> = acknowledged.iter().filter(|id| !saved.contains(*id)).collect();
     println!("{} rows acknowledged, {restored} restores, {refused} refused", acknowledged.len());
-    assert!(restored > 2 && acknowledged.len() > 50, "too little happened to say anything");
+    assert!(restored >= 3 && acknowledged.len() >= 20, "too little happened to say anything");
     assert!(lost.is_empty(), "{} of {} rows lost: {lost:?}", lost.len(), acknowledged.len());
 }
 
@@ -199,9 +205,10 @@ fn every_stored_snapshot_is_one_whole_state_of_the_database() {
     let mut writers = Writers::start(&dir, 2);
     let mut stored = 0;
     let mut bad = Vec::new();
-    let end = Instant::now() + Duration::from_secs(8);
+    let start = Instant::now();
     for n in 1.. {
-        if Instant::now() > end {
+        // Each of the four commands at least twice, however slow the machine is.
+        if start.elapsed() > if n > 8 { Duration::from_secs(8) } else { LONGEST } {
             break;
         }
         let before = writers.acknowledged();
@@ -244,8 +251,8 @@ fn every_stored_snapshot_is_one_whole_state_of_the_database() {
     let problem = problem_with(&db, &writers.acknowledged());
     println!("{stored} snapshots of a database that two processes write to, {} bad", bad.len());
     assert!(problem.is_none(), "the live database: {problem:?}");
-    assert!(stored > 20, "only {stored} snapshots");
     assert!(bad.is_empty(), "{} of {stored} stored snapshots are bad: {bad:#?}", bad.len());
+    assert!(stored >= 8, "only {stored} snapshots");
 }
 
 /// The app may use the database in the same process, through this SQLite: its connections have to

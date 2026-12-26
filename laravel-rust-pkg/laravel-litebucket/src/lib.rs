@@ -4117,9 +4117,9 @@ impl SqlitePull {
     }
 }
 
-/// `sqlite:rekey` — zero-downtime AES-256-GCM key rotation (`LITEBUCKET_PREVIOUS_ENCRYPTION_KEY` -> `LITEBUCKET_ENCRYPTION_KEY`).
+/// `sqlite:rekey` — re-encrypts a database under a new key (`LITEBUCKET_PREVIOUS_ENCRYPTION_KEY` -> `LITEBUCKET_ENCRYPTION_KEY`).
 #[derive(clap::Parser)]
-#[command(name = "sqlite:rekey", about = "Zero-downtime AES-256-GCM key rotation for a LiteBucket prefix")]
+#[command(name = "sqlite:rekey", about = "Re-encrypt a LiteBucket prefix under a new key. Stop the app's writes first")]
 pub struct SqliteRekey {
     #[arg(long)]
     pub prefix: Option<String>,

@@ -41,7 +41,10 @@ class LostCommitsTest < Minitest::Test
 
   def setup
     @prefix = "t#{SecureRandom.hex(4)}/main"
-    @db = SQLite3::Database.new(LiteBucket.database_uri(@prefix, disk_cache_mb: 0, compact_every: 0))
+    # Without a refresh in the background: it could load the other process's row before the next INSERT commits,
+    # and then nothing gets lost.
+    uri = LiteBucket.database_uri(@prefix, disk_cache_mb: 0, compact_every: 0, refresh_ms: nil, auto_refresh: false)
+    @db = SQLite3::Database.new(uri)
     @db.busy_handler_timeout = 5000
     @db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
     LiteBucket.flush!(@db)

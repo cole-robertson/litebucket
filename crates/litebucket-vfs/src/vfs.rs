@@ -1,5 +1,7 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::hash::{Hash, Hasher};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -35,6 +37,12 @@ pub mod overlay;
 #[cfg(test)]
 #[path = "push_tests.rs"]
 mod push_tests;
+#[cfg(test)]
+#[path = "random_history_tests.rs"]
+mod random_history_tests;
+#[cfg(test)]
+#[path = "waiting_commit_tests.rs"]
+mod waiting_commit_tests;
 
 thread_local! {
     static LAST_VFS_ERROR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -214,6 +222,20 @@ impl SnapshotManifest {
         self.fork_parent_prefix = prev.fork_parent_prefix.clone();
         self.fork_txid = prev.fork_txid;
         self.life = prev.life;
+    }
+
+    /// Whether another process has written this chunk again since we did. Then cleanup deletes ours. A chunk that
+    /// is newer than this manifest comes from a commit that brought its own. Chunks are listed in their order.
+    fn has_replaced(&self, chunk: &SnapshotChunk) -> bool {
+        chunk.txid <= self.snapshot_txid
+            && self.chunks.get(chunk.chunk_idx as usize).is_none_or(|live| live.key != chunk.key)
+    }
+
+    /// The same pages under the name that they have here.
+    fn same_chunk(&self, chunk: &SnapshotChunk) -> Option<&SnapshotChunk> {
+        let content = |c: &SnapshotChunk| (c.chunk_idx, c.page_count, c.encrypted, c.checksum);
+        chunk.checksum?;
+        self.chunks.get(chunk.chunk_idx as usize).filter(|live| content(live) == content(chunk))
     }
 }
 
@@ -1519,6 +1541,63 @@ struct FastReadState {
     shared_cache: Option<(u64, SharedRamCache)>,
 }
 
+/// A connection reads the list of tables again only if the version of the schema, in page 1, is another one
+/// than before. But a database that replaces another one can have the same version, and its tables in other
+/// places. So SQLite sees the version plus this, once more after each replacement and each reload. The bucket
+/// always has the real one.
+///
+/// It is odd, so no shift comes back before there were 2^32 of them: a connection can wait in the pool for as
+/// long as it likes. And it is 2^32 divided by the golden ratio: none of the first million shifts is closer than
+/// 1637 to where they started.
+const SCHEMA_SHIFT: u32 = 0x9E37_79B1;
+
+/// More changes to the tables than a connection makes before it reads page 1 again.
+const SCHEMA_CHANGES: u32 = 1 << 20;
+
+/// Whether SQLite can have that version if it was given this one: it counts on with each change to the tables.
+fn counted_on(given: u32, version: u32) -> bool {
+    version.wrapping_sub(given) < SCHEMA_CHANGES
+}
+
+/// `start` is what SQLite reads or writes at the start of the file.
+fn schema_version_of(start: &[u8]) -> Option<u32> {
+    start.get(40..)?.first_chunk().map(|version| u32::from_be_bytes(*version))
+}
+
+fn shift_schema_version(start: &mut [u8], shift: u32) {
+    if let Some(version) = schema_version_of(start) {
+        start[40..44].copy_from_slice(&version.wrapping_add(shift).to_be_bytes());
+    }
+}
+
+/// A fingerprint of page 1, if the whole list of tables is there. With the same one, no table has moved, and
+/// nothing else has changed that SQLite keeps with the list. Only what every commit changes is left out: the
+/// counters and the number of pages and free pages (24 to 39), and which commit and SQLite it was (92 to 99).
+fn tables_on_page_1(page: &[u8]) -> Option<u64> {
+    let number = |at: usize| Some(usize::from(u16::from_be_bytes([*page.get(at)?, *page.get(at + 1)?])));
+    if *page.get(100)? != 13 {
+        return None; // not a leaf: the list goes on in other pages
+    }
+    let fits = page.len().checked_sub(usize::from(page[20]) + 35)?;
+    for entry in 0..number(103)? {
+        let mut size = 0; // a varint
+        for byte in page.get(number(108 + 2 * entry)?..)?.iter().take(9) {
+            size = size << 7 | usize::from(byte & 127);
+            if byte & 128 == 0 {
+                break;
+            }
+        }
+        if size > fits {
+            return None; // its end is in another page
+        }
+    }
+    let mut hasher = std::hash::DefaultHasher::new();
+    page[..24].hash(&mut hasher);
+    page[40..92].hash(&mut hasher);
+    page[100..].hash(&mut hasher);
+    Some(hasher.finish())
+}
+
 /// What a reload replaces, to put back when it fails.
 struct LoadedIndex {
     page_index: PageIndex,
@@ -1635,6 +1714,8 @@ struct DbInner {
     cold_scatter_warnings: u64,
     range_latency: RangeLatencyStats,
     last_manifest_etag: Option<(String, u64)>,
+    /// See [`SCHEMA_SHIFT`].
+    schema_shift: u32,
     /// `(snapshot_txid, db_checksum)` recorded from the latest loaded `SnapshotManifest` for
     /// end-to-end whole-database verification during `pull` / `verify`.
     last_manifest_db_checksum: Option<(u64, u64)>,
@@ -1663,9 +1744,10 @@ struct DbInner {
     compactions: u64,
     gc_deleted_files: u64,
     fenced: bool,
-    /// The last look at the bucket failed, so other nodes may be ahead of this one, whatever the
-    /// write lease says. A commit then checks the manifest even with a fresh lease.
+    /// The last look at the bucket failed, and that has been logged.
     may_be_behind: bool,
+    /// The manifest of the last [`Self::check_not_behind_compacted_snapshot`]: ETag and snapshot txid.
+    checked_manifest: Option<(String, u64)>,
     fenced_events: u64,
     stale_pcache_blocks: u64,
     lease_handoffs: u64,
@@ -1700,6 +1782,8 @@ struct DbInner {
     /// Pre-fetched remote refresh deferred because `shared_readers` was non-empty when the
     /// background refresh finished; applied in ~1 µs as soon as `shared_readers` becomes empty.
     pending_refresh: Option<PendingRemoteRefresh>,
+    /// How many of our own commits have failed.
+    failed_commits: u64,
     /// True during the brief in-memory commit-publish window so new `SHARED` readers wait for the
     /// publish while any reader that entered during a slow S3 `PUT` finishes cleanly first.
     publishing_commit: bool,
@@ -1869,6 +1953,18 @@ impl DbInner {
         self.sync_fast_read();
     }
 
+    /// The pages that come next don't follow from the ones before, commit by commit. See [`SCHEMA_SHIFT`].
+    fn shift_schema(&mut self) {
+        self.schema_shift = self.schema_shift.wrapping_add(SCHEMA_SHIFT);
+    }
+
+    /// Up to 16 MB, `restore` and the replicator replace everything with an ordinary commit of all pages.
+    fn shift_schema_if_whole(&mut self, hdr: &LtxHeader, pgnos: &[u32]) {
+        if pgnos.len() >= hdr.commit_pages as usize {
+            self.shift_schema();
+        }
+    }
+
     /// `rekey --envelope` publishes a database's first wrapped key in the commit it encrypts. Until
     /// `manifest.json` has it as well, this is the only place to find it.
     fn adopt_wrapped_dek(&mut self, manifest: &SnapshotManifest) -> Result<(), VfsError> {
@@ -1920,6 +2016,9 @@ impl DbInner {
             self.cache.clear();
             self.last_committed_change_counter = None;
         }
+        if !is_initial {
+            self.shift_schema();
+        }
         self.last_compacted_txid = self.last_compacted_txid.max(manifest.snapshot_txid);
         self.pager_reset_gen = self.pager_reset_gen.wrapping_add(1);
         self.sync_fast_read();
@@ -1932,6 +2031,7 @@ impl DbInner {
                 FetchedRemoteFrame::Standard { key, hdr, pgnos } => {
                     if hdr.max_txid > self.current_txid {
                         self.apply_index_to_map(&key, &hdr, &pgnos);
+                        self.shift_schema_if_whole(&hdr, &pgnos);
                         applied += 1;
                     }
                 }
@@ -1977,6 +2077,7 @@ impl DbInner {
         self.current_txid = snap.current_txid;
         self.last_compacted_txid = self.last_compacted_txid.max(snap.last_compacted_txid);
         self.object_tags = snap.object_tags;
+        self.shift_schema();
         if !self.mutant_hooks.skip_cache_invalidation {
             self.cache.clear();
             self.last_committed_change_counter = None;
@@ -1992,6 +2093,29 @@ impl DbInner {
         self.pager_reset_gen = self.pager_reset_gen.wrapping_add(1);
         self.sync_fast_read();
         true
+    }
+
+    /// For a commit that has waited without the lock: others may have been first, and an upload that found out has
+    /// dropped what the commit was made on.
+    fn refuse_if_overtaken(&mut self, made_on: u64) -> Result<(), VfsError> {
+        if !self.fenced && self.pager_reset_gen == made_on {
+            return Ok(());
+        }
+        self.dirty_pages.clear();
+        self.pending_truncate_pages = None;
+        self.failed_sync_in_txn = true;
+        self.sync_fast_read();
+        Err(VfsError::Fenced)
+    }
+
+    /// Its upload may still be in the bucket, at the next number. What a refresh has fetched before that can hold
+    /// the same number from when it was another process's commit, freed by a cleanup since. We would read our
+    /// refused commit as theirs. So load it all again.
+    fn own_commit_failed(&mut self) {
+        self.failed_commits += 1;
+        if self.pending_refresh.is_some() {
+            self.pending_refresh = Some(PendingRemoteRefresh::NeedsReload);
+        }
     }
 
     fn stash_pending_refresh(&mut self, incoming: PendingRemoteRefresh) {
@@ -2087,6 +2211,9 @@ impl DbInner {
         if matches!(res, Ok(Ok(()))) {
             // Anything fetched before this reload is older than it.
             self.pending_refresh = None;
+            if had_prior_state {
+                self.shift_schema();
+            }
         } else {
             before.put_back(self);
         }
@@ -2781,6 +2908,7 @@ impl DbInner {
                         touched_pages.extend(pgnos.iter().copied());
                     }
                     self.apply_index_to_map(key, &hdr, &pgnos);
+                    self.shift_schema_if_whole(&hdr, &pgnos);
                     if let Some(body) = inline_body {
                         inline_bodies.insert(key.clone(), body);
                     }
@@ -3520,13 +3648,29 @@ impl DbInner {
     fn settle_lost_commits(&mut self, kept: u64) {
         let forget = self.mutant_hooks.forget_lost_commits;
         let before = self.unsettled_commits.len();
+        let mut said_ok = false;
         self.unsettled_commits.retain(|(last, fate)| {
             let keep = *last <= kept;
             if !keep {
-                fate.store(if forget { COMMIT_DURABLE } else { COMMIT_LOST }, Ordering::Release);
+                let was = fate.swap(if forget { COMMIT_DURABLE } else { COMMIT_LOST }, Ordering::AcqRel);
+                said_ok |= was != COMMIT_UPLOADS_ITSELF;
             }
             keep
         });
+        if said_ok {
+            // An app that never flushes learns it from nobody else.
+            let db = self.prefix.trim_matches('/');
+            let _ = writeln!(
+                std::io::stderr(),
+                "[litebucket] {db}: commits that had not reached the bucket yet are lost. Look for their rows \
+                 before you write them again."
+            );
+        }
+        if self.unsettled_commits.len() < before {
+            // Tables that they made or moved: others can have the same schema version for something else.
+            self.shift_schema();
+            self.own_commit_failed();
+        }
         if self.unsettled_commits.len() < before && !forget {
             self.loss_unreported = true;
             *losses_by_prefix().lock().entry(self.prefix.trim_matches('/').to_string()).or_default() += 1;
@@ -3569,57 +3713,42 @@ impl DbInner {
         }
     }
 
+    /// After an upload to `key` (`next_txid`): is it part of the history? Others may have used that txid,
+    /// compacted and cleaned up without us, even while we hold the write lease. Then S3 took our upload
+    /// under a txid that is in the past, and nobody would ever read it: remove it and fence.
+    ///
+    /// `seen`: the manifest of the last check, so that an unchanged one costs no download.
     fn check_not_behind_compacted_snapshot(
         s3: &dyn BlockingObjectStore,
         manifest_key: &str,
         key: &str,
         next_txid: u64,
         tag: u64,
+        seen: &mut Option<(String, u64)>,
     ) -> Result<(), VfsError> {
-        Self::check_not_behind_compacted_snapshot_conditional(
-            s3,
-            manifest_key,
-            key,
-            next_txid,
-            tag,
-            None,
-        )
-    }
-
-    fn check_not_behind_compacted_snapshot_conditional(
-        s3: &dyn BlockingObjectStore,
-        manifest_key: &str,
-        key: &str,
-        next_txid: u64,
-        tag: u64,
-        prev_manifest_etag: Option<(&str, u64)>,
-    ) -> Result<(), VfsError> {
-        let obj_opt = if let Some((etag, etag_snapshot_txid)) = prev_manifest_etag
-            && etag_snapshot_txid < next_txid
-        {
-            s3.get_object_if_none_match(manifest_key, etag)
-        } else {
-            s3.get_object(manifest_key).map(Some)
-        };
-        match obj_opt {
-            Ok(None) => Ok(()), // 304 Not Modified: manifest unchanged & snapshot_txid < next_txid!
-            Ok(Some(obj)) => {
-                if let Ok(m) = serde_json::from_slice::<SnapshotManifest>(&obj.body)
-                    && m.snapshot_txid >= next_txid
-                {
-                    if m.snapshot_txid == next_txid && m.last_ltx == Some(tag) {
-                        return Ok(()); // Somebody compacted right after our upload, and it is in there.
-                    }
-                    // A long-paused zombie wrote a txid whose original LTX file was already
-                    // compacted into `manifest.json` and GC'd! Remove the ghost LTX and fence!
-                    let _ = s3.delete_object(key);
-                    return Err(VfsError::Fenced);
-                }
-                Ok(())
+        let found = match seen {
+            Some((etag, snapshot_txid)) if *snapshot_txid < next_txid => {
+                s3.get_object_if_none_match(manifest_key, etag)
             }
-            Err(S3Error::NotFound(_)) => Ok(()),
-            Err(e) => Err(VfsError::S3(e)),
+            _ => s3.get_object(manifest_key).map(Some),
+        };
+        let obj = match found {
+            Ok(Some(obj)) => obj,
+            Ok(None) | Err(S3Error::NotFound(_)) => return Ok(()),
+            Err(e) => return Err(VfsError::S3(e)),
+        };
+        let Ok(m) = serde_json::from_slice::<SnapshotManifest>(&obj.body) else {
+            return Ok(());
+        };
+        *seen = Some((obj.etag, m.snapshot_txid));
+        if m.snapshot_txid < next_txid {
+            return Ok(());
         }
+        if m.snapshot_txid == next_txid && m.last_ltx == Some(tag) {
+            return Ok(()); // Somebody compacted right after our upload, and it is in there.
+        }
+        let _ = s3.delete_object(key);
+        Err(VfsError::Fenced)
     }
 
     fn maybe_auto_compact(&mut self) {
@@ -3706,7 +3835,8 @@ impl DbInner {
     /// and update `manifest.json` using monotonic fenced CAS (`If-None-Match: *` / `If-Match`).
     /// Peak RAM is bounded to a single 16 MB chunk even for a 9 GB–100 GB database!
     /// Callers MUST drain staged commits via `drain_all_staged_unlocked` before invoking.
-    fn compact(&mut self) -> Result<SnapshotManifest, VfsError> {
+    /// `replaced` gets the chunks of the manifest that this one has replaced, if it has replaced one.
+    fn compact(&mut self, replaced: &mut Option<Vec<SnapshotChunk>>) -> Result<SnapshotManifest, VfsError> {
         let txid = self.current_txid;
         let prefix_slash = self.prefix_slash();
         let live_hot = if self.hotlist_enabled {
@@ -3746,6 +3876,7 @@ impl DbInner {
             let _ = self.s3.put_object(&mkey, manifest_bytes)?;
             self.last_compacted_txid = self.last_compacted_txid.max(txid);
             self.compactions += 1;
+            *replaced = Some(Vec::new());
             if !manifest.chunks.is_empty() && txid > self.page_index.base_snapshot_txid() {
                 self.page_index
                     .set_base_chunks_at(manifest.chunk_pages, manifest.chunks.clone(), txid);
@@ -3762,6 +3893,7 @@ impl DbInner {
                     Ok(_) => {
                         self.last_compacted_txid = self.last_compacted_txid.max(txid);
                         self.compactions += 1;
+                        *replaced = Some(Vec::new());
                         if !manifest.chunks.is_empty() && txid > self.page_index.base_snapshot_txid()
                         {
                             self.page_index.set_base_chunks_at(
@@ -3816,6 +3948,9 @@ impl DbInner {
                     let mut cas_manifest = manifest.clone();
                     let prev: SnapshotManifest = serde_json::from_slice(&existing.body)
                         .map_err(|e| VfsError::S3(S3Error::Config(format!("invalid snapshot manifest: {e}"))))?;
+                    if manifest.chunks.iter().any(|c| prev.has_replaced(c)) {
+                        return Ok(prev); // others have just compacted, and the next one starts from there
+                    }
                     if prev.wrapped_dek.is_some() {
                         cas_manifest.wrapped_dek = prev.wrapped_dek.clone();
                     }
@@ -3823,18 +3958,17 @@ impl DbInner {
                     let cas_bytes = serde_json::to_vec(&cas_manifest).unwrap();
                     match self.s3.put_if_match(&mkey, cas_bytes, &existing.etag) {
                         Ok(_) => {
-                            if let Ok(prev) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
-                                release_retired_branch_pins(
-                                    self.s3.as_ref(),
-                                    &prefix_slash,
-                                    &prev.parent_prefixes,
-                                    &cas_manifest.parent_prefixes,
-                                );
-                            }
+                            release_retired_branch_pins(
+                                self.s3.as_ref(),
+                                &prefix_slash,
+                                &prev.parent_prefixes,
+                                &cas_manifest.parent_prefixes,
+                            );
                             self.manifest_wrapped_dek = cas_manifest.wrapped_dek.clone();
                             self.manifest_dek_persisted = cas_manifest.wrapped_dek.is_some();
                             self.last_compacted_txid = self.last_compacted_txid.max(txid);
                             self.compactions += 1;
+                            *replaced = Some(prev.chunks);
                             if !cas_manifest.chunks.is_empty()
                                 && txid > self.page_index.base_snapshot_txid()
                             {
@@ -3892,7 +4026,8 @@ impl DbInner {
     /// chunk files outside the `retain_txids` / `retain_duration_secs` PITR retention window,
     /// while rolling up older retained LTX history into immutable L1/L2 frames.
     fn compact_and_gc(&mut self) -> Result<CompactGcReport, VfsError> {
-        let manifest = self.compact()?;
+        let mut replaced = None;
+        let manifest = self.compact(&mut replaced)?;
         let snap_txid = manifest.snapshot_txid;
         let cutoff = if self.mutant_hooks.gc_deletes_uncompacted_ltx {
             snap_txid.saturating_add(10)
@@ -3909,6 +4044,7 @@ impl DbInner {
             &self.ltx_prefix(),
             &self.snapshots_prefix(),
             &manifest,
+            replaced.as_deref(),
             cutoff,
             self.retain_duration_secs,
             self.encryption_key.as_ref(),
@@ -4698,12 +4834,16 @@ fn collect_chunk_commit_keys_for_subset(
 }
 
 /// Unified, O(log N) expiration GC + multi-level L1/L2 LTX rollup + O(1) orphan snapshot chunk GC.
+///
+/// `replaced`: the chunks of the manifest that the caller has just replaced with `manifest`, or `None` if it has
+/// not replaced one.
 #[allow(clippy::too_many_arguments)]
 fn gc_and_rollup_ltx_history(
     s3: &Arc<dyn BlockingObjectStore>,
     ltx_prefix: &str,
     snapshots_prefix: &str,
     manifest: &SnapshotManifest,
+    replaced: Option<&[SnapshotChunk]>,
     cutoff: u64,
     retain_duration_secs: u64,
     encryption_key: Option<&EncryptionKey>,
@@ -4715,6 +4855,7 @@ fn gc_and_rollup_ltx_history(
         ltx_prefix,
         snapshots_prefix,
         manifest,
+        replaced,
         cutoff,
         retain_duration_secs,
         encryption_key,
@@ -4730,6 +4871,7 @@ fn gc_and_rollup_ltx_history_with_config(
     ltx_prefix: &str,
     snapshots_prefix: &str,
     manifest: &SnapshotManifest,
+    replaced: Option<&[SnapshotChunk]>,
     cutoff: u64,
     retain_duration_secs: u64,
     encryption_key: Option<&EncryptionKey>,
@@ -5343,6 +5485,13 @@ fn gc_and_rollup_ltx_history_with_config(
         }
     }
 
+    // Somebody can be in the middle of a large commit that uses chunks of the manifest from before, and we only see
+    // that once its frame is there. So they stay until the next swap. By then there are new commits, and theirs is
+    // refused. Without a swap of our own we don't know which manifest that was.
+    let Some(replaced) = replaced else { return Ok(stats) };
+    if !skip_live_snap_protection {
+        live_snap_keys.extend(replaced.iter().map(|c| c.key.clone()));
+    }
     let snap_objs = s3.list_prefix(snapshots_prefix)?;
     // Separate `.lbp` boot-pack hints from `.ltx` snapshot chunks: `.lbp` files are never
     // referenced by `LTX_FLAG_CHUNK_COMMIT` L0 frames, so keeping them separate prevents
@@ -5876,6 +6025,17 @@ fn coalesce_selected_page_runs(
     runs
 }
 
+/// The manifest in the bucket right now.
+fn live_manifest(s3: &dyn BlockingObjectStore, prefix_slash: &str) -> Result<Option<SnapshotManifest>, VfsError> {
+    match s3.get_object(&format!("{prefix_slash}manifest.json")) {
+        Ok(obj) => serde_json::from_slice(&obj.body)
+            .map(Some)
+            .map_err(|e| VfsError::S3(S3Error::Config(format!("invalid snapshot manifest: {e}")))),
+        Err(S3Error::NotFound(_)) => Ok(None),
+        Err(e) => Err(VfsError::S3(e)),
+    }
+}
+
 /// Incrementally build and upload ONLY the dirty 16 MB chunks (`chunk_pages` pages per chunk)
 /// into immutable `snapshots/c{idx:08x}-{txid:016x}.ltx` objects. Untouched chunks keep their
 /// existing immutable S3 keys & txids. Peak RAM is strictly bounded to ONE chunk (~16–32 MB)
@@ -6264,6 +6424,26 @@ fn build_chunked_manifest_and_upload(
                 structural_set.insert(pg);
             }
             out_chunks[cidx as usize] = Some(chunk);
+        }
+    }
+
+    // Two processes that compact give the same chunk two names. Only the one in the live manifest stays, and ours
+    // may have been replaced at any time, also while we were uploading. So this comes last. It ends: without new
+    // commits, others can't replace the manifest again and again, and with new ones ours is refused.
+    while out_chunks.iter().flatten().any(|c| c.txid < txid)
+        && let Some(live) = live_manifest(s3, prefix_slash)?
+        && live.snapshot_txid < txid
+    {
+        let replaced: Vec<SnapshotChunk> = out_chunks.iter().flatten().filter(|c| live.has_replaced(c)).cloned().collect();
+        if replaced.is_empty() {
+            break;
+        }
+        for ours in replaced {
+            let now = match live.same_chunk(&ours) {
+                Some(live) => live.clone(),
+                None => upload_one_chunk(ours.chunk_idx, None)?.0,
+            };
+            out_chunks[ours.chunk_idx as usize] = Some(now);
         }
     }
 
@@ -6914,10 +7094,12 @@ fn compact_and_gc_detached(
 
     let mut applied_manifest = manifest.clone();
     let mut cas_committed = false;
+    let mut replaced = None;
     for _ in 0..4 {
         match s3.get_object(&mkey) {
             Err(S3Error::NotFound(_)) => match s3.put_if_none_match(&mkey, manifest_bytes.clone()) {
                 Ok(_) => {
+                    replaced = Some(Vec::new());
                     cas_committed = true;
                     break;
                 }
@@ -6934,6 +7116,11 @@ fn compact_and_gc_detached(
                 let mut cas_manifest = manifest.clone();
                 let prev: SnapshotManifest = serde_json::from_slice(&existing.body)
                     .map_err(|e| VfsError::S3(S3Error::Config(format!("invalid snapshot manifest: {e}"))))?;
+                if manifest.chunks.iter().any(|c| prev.has_replaced(c)) {
+                    applied_manifest = prev; // others have just compacted, and the next one starts from there
+                    cas_committed = true;
+                    break;
+                }
                 if prev.wrapped_dek.is_some() {
                     cas_manifest.wrapped_dek = prev.wrapped_dek.clone();
                 }
@@ -6941,14 +7128,13 @@ fn compact_and_gc_detached(
                 let cas_bytes = serde_json::to_vec(&cas_manifest).unwrap();
                 match s3.put_if_match(&mkey, cas_bytes, &existing.etag) {
                     Ok(_) => {
-                        if let Ok(prev) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
-                            release_retired_branch_pins(
-                                s3.as_ref(),
-                                prefix_slash,
-                                &prev.parent_prefixes,
-                                &cas_manifest.parent_prefixes,
-                            );
-                        }
+                        release_retired_branch_pins(
+                            s3.as_ref(),
+                            prefix_slash,
+                            &prev.parent_prefixes,
+                            &cas_manifest.parent_prefixes,
+                        );
+                        replaced = Some(prev.chunks);
                         applied_manifest = cas_manifest;
                         cas_committed = true;
                         break;
@@ -7023,6 +7209,7 @@ fn compact_and_gc_detached(
         &format!("{prefix_slash}ltx/"),
         &format!("{prefix_slash}snapshots/"),
         &applied_manifest,
+        replaced.as_deref(),
         cutoff,
         retain_duration_secs,
         encryption_key,
@@ -7828,6 +8015,7 @@ impl ReplacedDb {
             &format!("{ps}ltx/"),
             &format!("{ps}snapshots/"),
             &manifest,
+            Some(&[]),
             self.head_txid,
             0,
             None,
@@ -8716,11 +8904,11 @@ fn let_go_if_saved(inner: &Arc<Mutex<DbInner>>) {
     };
     // Only now that it is off the list: somebody may open it, commit and close it again at any time, and
     // relies on the list if it is on it.
-    let (waiting, lost, prefix, place) = {
+    let (waiting, lost, place) = {
         let mut g = inner.lock();
         let waiting = !g.unsettled_commits.is_empty();
         let lost = !waiting && std::mem::take(&mut g.loss_unreported);
-        (waiting, lost, g.prefix.clone(), place(&g))
+        (waiting, lost, place(&g))
     };
     if waiting {
         // Nobody has it open, and the upload doesn't need its page cache. A shared cache has one limit for
@@ -8734,11 +8922,6 @@ fn let_go_if_saved(inner: &Arc<Mutex<DbInner>>) {
         return;
     }
     if lost {
-        let _ = writeln!(
-            std::io::stderr(),
-            "[litebucket] {prefix}: commits that said OK are lost. It was closed before they were uploaded, \
-             and another process took over"
-        );
         lost_while_closed().lock().insert(place);
     }
     drop(db);
@@ -8798,6 +8981,9 @@ const COMMIT_PENDING: u8 = 0;
 const COMMIT_DURABLE: u8 = 1;
 /// Dropped from RAM before it reached the bucket, because another writer took over.
 const COMMIT_LOST: u8 = 2;
+/// Waits like `COMMIT_PENDING`, but hasn't said OK: `COMMIT` itself does the upload, and tells the app. It has sent
+/// off everything that waited before it, so it never shares its fate with commits that had said OK.
+const COMMIT_UPLOADS_ITSELF: u8 = 3;
 
 fn is_lost(fate: &CommitFate) -> bool {
     fate.load(Ordering::Acquire) == COMMIT_LOST
@@ -9105,6 +9291,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
     if g.local.is_some() {
         return g.commit_local(new_page1_cc);
     }
+    let made_on = g.pager_reset_gen;
 
     // Huge transaction path (e.g. bulk load, CREATE INDEX on multi-GB table, or VACUUM):
     // When a single transaction dirties > `snapshot_chunk_pages` (16 MB) or has already spilled
@@ -9119,6 +9306,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
             drop(g);
             drain_all_staged_unlocked(inner, false)?;
             g = inner.lock();
+            g.refuse_if_overtaken(made_on)?;
         }
         let new_commit_pages = g.effective_pages_for(true);
         let next_txid = g.current_txid + 1;
@@ -9202,6 +9390,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                     &ltx_key,
                     next_txid,
                     tag,
+                    &mut None,
                 ),
                 Err(S3Error::PreconditionFailed(_)) => Err(VfsError::Fenced),
                 Err(e) => Err(VfsError::S3(e)),
@@ -9332,6 +9521,9 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                 Err(e)
             }
         };
+        if res.is_err() {
+            g.own_commit_failed();
+        }
         g.publishing_commit = false;
         g.sync_fast_read();
         drop(g);
@@ -9420,13 +9612,6 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                 return Err(e);
             }
             g = inner.lock();
-            if g.fenced {
-                g.dirty_pages.clear();
-                g.pending_truncate_pages = None;
-                g.failed_sync_in_txn = true;
-                g.sync_fast_read();
-                return Err(VfsError::Fenced);
-            }
             if g.shared_readers.iter().any(|&id| Some(id) != g.writer_owner) {
                 g.publishing_commit = true;
                 g.sync_fast_read();
@@ -9438,6 +9623,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                 g.publishing_commit = false;
             }
         }
+        g.refuse_if_overtaken(made_on)?;
         let new_commit_pages = g.effective_pages_for(true);
         let dirty = g
             .dirty_pages
@@ -9471,6 +9657,9 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
             g.staged_since = Some(Instant::now());
         }
         let fate = g.track_staged_commit();
+        if should_flush {
+            fate.store(COMMIT_UPLOADS_ITSELF, Ordering::Release);
+        }
         let loss_unreported = g.loss_unreported;
         // What becomes of a commit that flushes itself is SQLite's answer to `COMMIT`.
         if !should_flush && let Some(file_id) = g.writer_owner {
@@ -9573,21 +9762,11 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         let mkey = g.manifest_key();
         let s3 = Arc::clone(&g.s3);
         let prefix = g.prefix.clone();
-        let prev_manifest_etag = g.last_manifest_etag.clone();
-        let lease_deadline = if g.write_lease_enabled && !g.may_be_behind {
-            g.lease_held_until
-        } else {
-            None
-        };
-        let lease_margin = Duration::from_millis(((g.write_lease_ttl_ms as u64) / 2).max(1_500));
+        let mut seen = g.checked_manifest.clone();
         drop(g);
 
         // Blocking network PUT runs WITHOUT holding DbInner's Mutex!
-        // When we hold a fresh distributed write lease (well within safety margin), no peer can
-        // compact/GC ahead of us — saving a full WAN RTT (1-RTT Strict commits!). Otherwise, verify
-        // `manifest.snapshot_txid < next_txid` via conditional `304 Not Modified` GET so a paused
-        // zombie can never hide a ghost LTX behind a compacted snapshot. A handle that couldn't
-        // catch up verifies too: a peer may have moved on without the lease.
+        // Then the upload has to turn out to be part of the history, whatever the write lease says.
         let verified_res: Result<(), VfsError> = match save_envelope_key(inner) {
             Err(e) => Err(e),
             Ok(()) => match put_commit_ltx_resolving_ambiguity(
@@ -9596,23 +9775,14 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                 &key,
                 ltx_bytes,
             ) {
-                Ok(_) => {
-                    let lease_still_fresh = lease_deadline
-                        .map(|deadline| Instant::now() + lease_margin < deadline)
-                        .unwrap_or(false);
-                    if lease_still_fresh {
-                        Ok(())
-                    } else {
-                        DbInner::check_not_behind_compacted_snapshot_conditional(
-                            s3.as_ref(),
-                            &mkey,
-                            &key,
-                            next_txid,
-                            hdr.tag(),
-                            prev_manifest_etag.as_ref().map(|(e, t)| (e.as_str(), *t)),
-                        )
-                    }
-                }
+                Ok(_) => DbInner::check_not_behind_compacted_snapshot(
+                    s3.as_ref(),
+                    &mkey,
+                    &key,
+                    next_txid,
+                    hdr.tag(),
+                    &mut seen,
+                ),
                 Err(S3Error::PreconditionFailed(_)) => Err(VfsError::Fenced),
                 Err(e) => Err(VfsError::S3(e)),
             },
@@ -9657,9 +9827,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                 g.writer_base_commits = Some(g.commits);
                 g.flushes += 1;
                 g.fenced = false;
-                if lease_deadline.is_none() {
-                    g.may_be_behind = false; // the manifest was checked
-                }
+                g.checked_manifest = seen;
                 g.last_write_at = Some(Instant::now());
                 g.standby_unchanged_polls = 0;
                 g.maybe_auto_compact();
@@ -9692,6 +9860,9 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                 Err(e)
             }
         };
+        if res.is_err() {
+            g.own_commit_failed();
+        }
         g.publishing_commit = false;
         g.sync_fast_read();
         drop(g);
@@ -9841,18 +10012,68 @@ fn put_commit_ltx_resolving_ambiguity(
     }
 }
 
+/// Commits a whole new version of a database, as `rekey`, `promote` and `restore` make one. S3 also takes it under a
+/// txid that others have used and cleaned up meanwhile, so the manifest has to confirm it, as for every commit. After
+/// that, whoever publishes a newer manifest has it in there: its txid is taken.
+///
+/// `uploaded`: what was written for it. That goes again if nothing was committed, but never after an unclear answer:
+/// too many chunks only cost storage. `if_unclear`: what else to say after an unclear answer.
+pub(crate) fn commit_version(
+    s3: &dyn BlockingObjectStore,
+    ps: &str,
+    txid: u64,
+    ltx: Vec<u8>,
+    uploaded: &[String],
+    if_unclear: &str,
+) -> Result<(), VfsError> {
+    let prefix = ps.trim_end_matches('/');
+    let (key, mkey) = (format!("{ps}ltx/{txid:016x}.ltx"), format!("{ps}manifest.json"));
+    let tag = LtxHeader::decode(&ltx)?.tag();
+    // Others had the whole upload to write on. Before our commit, it is certain that nothing has changed.
+    let put = match DbInner::snapshot_contains(s3, &mkey, txid)? {
+        true => Err(S3Error::PreconditionFailed(key.clone())),
+        false => put_commit_ltx_resolving_ambiguity(s3, prefix, &key, ltx),
+    };
+    if let Err(S3Error::PreconditionFailed(_)) = put {
+        for key in uploaded {
+            let _ = s3.delete_object(key);
+        }
+        return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+            "others have written to '{prefix}' meanwhile, so nothing was changed. Stop the app's writes and run it again"
+        ))));
+    }
+    put.map_err(VfsError::S3)
+        .and_then(|()| DbInner::check_not_behind_compacted_snapshot(s3, &mkey, &key, txid, tag, &mut None))
+        .map_err(|e| {
+            VfsError::S3(S3Error::Config(format!(
+                "it is not clear whether '{prefix}' has changed ({e}). Stop the app's writes and run it again.{if_unclear}"
+            )))
+        })
+}
+
 /// Acquire `inner`'s mutex for publishing a committed transaction, briefly waiting for any
 /// concurrent MVCC reader that entered `SHARED` during an off-lock S3 `PUT` to finish its query
 /// so publishing new pages can NEVER tear an active reader's B-tree scan.
 fn wait_for_commit_publish_slot(
     inner: &Arc<Mutex<DbInner>>,
 ) -> MutexGuard<'_, DbInner> {
+    // A reader that becomes the writer meanwhile needs the pages it has seen, until its `COMMIT`. That may wait for us.
+    let at_first = inner.lock().writer_owner;
+    wait_for_readers_but(inner, |g| {
+        let commits = g.writer_lock_level == ffi::SQLITE_LOCK_EXCLUSIVE;
+        g.writer_owner.filter(|&writer| commits || Some(writer) == at_first)
+    })
+}
+
+fn wait_for_readers_but(
+    inner: &Arc<Mutex<DbInner>>,
+    writer: impl Fn(&DbInner) -> Option<usize>,
+) -> MutexGuard<'_, DbInner> {
     let mut g = inner.lock();
     g.publishing_commit = true;
     g.sync_fast_read();
     let cvar = Arc::clone(&g.readers_drained);
-    let writer = g.writer_owner;
-    while g.shared_readers.iter().any(|&id| Some(id) != writer) {
+    while g.shared_readers.iter().any(|&id| Some(id) != writer(&g)) {
         cvar.wait_for(&mut g, Duration::from_millis(50));
     }
     g
@@ -10003,6 +10224,7 @@ fn flush_staged_unlocked_impl(
                         &key_p,
                         txid_p,
                         hdr_p.tag(),
+                        &mut None,
                     ) {
                         if matches!(e, VfsError::Fenced) {
                             let mut g = wait_for_commit_publish_slot(inner);
@@ -10102,7 +10324,7 @@ fn flush_staged_unlocked_impl(
         }
     }
 
-    let (s3, key, mkey, ltx_bytes, hdr, next_txid, new_commit_pages, prefix, lease_deadline, lease_margin) = {
+    let (s3, key, mkey, ltx_bytes, hdr, next_txid, new_commit_pages, prefix, mut seen) = {
         let mut g = inner.lock();
         if !g.has_staged() {
             return Ok(false);
@@ -10134,12 +10356,6 @@ fn flush_staged_unlocked_impl(
         }
         let key = g.ltx_key(next_txid);
         let mkey = g.manifest_key();
-        let lease_deadline = if g.write_lease_enabled && !g.may_be_behind && !g.fenced {
-            g.lease_held_until
-        } else {
-            None
-        };
-        let lease_margin = Duration::from_millis(((g.write_lease_ttl_ms as u64) / 2).max(1_500));
         g.flushing_pages = std::mem::take(&mut g.staged_pages);
         g.flushing_commit_pages = g.staged_commit_pages.take();
         g.staged_commits = 0;
@@ -10153,23 +10369,20 @@ fn flush_staged_unlocked_impl(
             next_txid,
             new_commit_pages,
             g.prefix.clone(),
-            lease_deadline,
-            lease_margin,
+            g.checked_manifest.clone(),
         )
     };
 
     let ltx = Arc::new(ltx_bytes);
     let verified_res: Result<(), VfsError> = key_saved.and_then(|()| match s3.put_if_none_match(&key, ltx.to_vec()) {
-        Ok(_) => {
-            let lease_still_fresh = lease_deadline
-                .map(|deadline| Instant::now() + lease_margin < deadline)
-                .unwrap_or(false);
-            if lease_still_fresh {
-                Ok(())
-            } else {
-                DbInner::check_not_behind_compacted_snapshot(s3.as_ref(), &mkey, &key, next_txid, hdr.tag())
-            }
-        }
+        Ok(_) => DbInner::check_not_behind_compacted_snapshot(
+            s3.as_ref(),
+            &mkey,
+            &key,
+            next_txid,
+            hdr.tag(),
+            &mut seen,
+        ),
         Err(S3Error::PreconditionFailed(_)) => Err(VfsError::Fenced),
         Err(e) => Err(VfsError::S3(e)),
     });
@@ -10220,9 +10433,7 @@ fn flush_staged_unlocked_impl(
             g.settle_uploaded_commits();
             g.flushes += 1;
             g.fenced = false;
-            if lease_deadline.is_none() {
-                g.may_be_behind = false; // the manifest was checked
-            }
+            g.checked_manifest = seen;
             g.pending_ambiguous_flush = None;
             g.unclean_takeover = false;
             if g.staged_pages.is_empty() && g.flushing_pages.is_empty() {
@@ -10634,6 +10845,7 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                 encryption_key,
                 allow_plaintext_read,
                 force_full_reload,
+                failed_commits,
             ) = {
                 let g = inner.lock();
                 if g.has_staged() || !g.flushing_pages.is_empty() {
@@ -10653,6 +10865,7 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                     g.encryption_key.clone(),
                     g.allow_plaintext_read,
                     force_reload,
+                    g.failed_commits,
                 )
             };
             let mut has_gap = force_full_reload;
@@ -10693,6 +10906,10 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                 let mut g = inner.lock();
                 if g.has_staged() || !g.flushing_pages.is_empty() {
                     return;
+                }
+                // After a gap, it can't have seen the number. But it also comes here for `NeedsReload`.
+                if g.failed_commits != failed_commits {
+                    return g.stash_pending_refresh(PendingRemoteRefresh::NeedsReload);
                 }
                 if g.shared_readers.is_empty() && g.writer_owner.is_none() {
                     g.pending_refresh = None;
@@ -10744,6 +10961,9 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
             let mut g = inner.lock();
             if g.has_staged() || !g.flushing_pages.is_empty() {
                 return;
+            }
+            if g.failed_commits != failed_commits {
+                return g.stash_pending_refresh(PendingRemoteRefresh::NeedsReload);
             }
             // Drop any frames already superseded by a local commit that landed while this
             // background refresh was in flight, so we never stash a no-op pending refresh.
@@ -12760,6 +12980,7 @@ impl DbInner {
             cold_scatter_warnings: 0,
             range_latency: RangeLatencyStats::default(),
             last_manifest_etag: None,
+            schema_shift: 0,
             last_manifest_db_checksum: None,
             dirty_pages: {
                 let mut dbuf = DirtyPageBuffer::new_with_key(
@@ -12787,6 +13008,7 @@ impl DbInner {
             gc_deleted_files: 0,
             fenced: false,
             may_be_behind: false,
+            checked_manifest: None,
             fenced_events: 0,
             stale_pcache_blocks: 0,
             lease_handoffs: 0,
@@ -12801,6 +13023,7 @@ impl DbInner {
             shared_readers: HashSet::new(),
             readers_with_data_reads: HashSet::new(),
             pending_refresh: None,
+            failed_commits: 0,
             publishing_commit: false,
             readers_drained: Arc::new(Condvar::new()),
             write_lease_enabled: opts.write_lease,
@@ -13182,7 +13405,7 @@ impl S3SqliteDb {
     }
 
     /// Stream ALL chunks of this database re-encrypted with `new_key` at `next_txid`
-    /// (used for zero-downtime AES-256-GCM key rotation `litebucket rekey`).
+    /// (used for the AES-256-GCM key rotation `litebucket rekey`).
     pub(crate) fn stream_rekey_all_chunks_to_txid(
         &self,
         next_txid: u64,
@@ -13529,11 +13752,13 @@ impl S3SqliteDb {
         if !self.conn.is_autocommit() {
             return Err(busy("cannot catch up while this handle has a transaction open: end it first"));
         }
+        // Whoever reads now and writes later needs the version it has read to the end.
+        let writer = self.state.inner.lock().writer_owner;
         // From here no new transaction begins, so nothing new is staged while the upload runs.
-        drop(wait_for_commit_publish_slot(&self.state.inner));
+        drop(wait_for_readers_but(&self.state.inner, |_| writer));
         // Not `flush()`: that also reports older losses, and catching up is how to go on after one.
         let flushed = drain_all_staged_unlocked(&self.state.inner, false);
-        let mut g = wait_for_commit_publish_slot(&self.state.inner);
+        let mut g = wait_for_readers_but(&self.state.inner, |_| writer);
         let res = flushed.and_then(|_| g.catch_up_inner());
         g.publishing_commit = false;
         g.sync_fast_read();
@@ -13643,7 +13868,7 @@ impl S3SqliteDb {
     /// Compact LTX history into a single snapshot file + manifest.json in S3.
     pub fn compact(&self) -> Result<SnapshotManifest, VfsError> {
         let _ = flush_db_and_confirm(&self.state.inner)?;
-        self.state.inner.lock().compact()
+        self.state.inner.lock().compact(&mut None)
     }
 
     /// Compact LTX history into a snapshot AND delete superseded LTX/snapshot files outside `retain_txids`.
@@ -13776,6 +14001,11 @@ struct S3MainFile {
     shared_reset_gen: u64,
     last_seen_reset_gen: u64,
     recorded_data_read: bool,
+    /// By how much the schema version is shifted in the page 1 that SQLite has, and what it is with that.
+    schema_shift: u32,
+    schema_given: u32,
+    /// The list of tables in it, see [`tables_on_page_1`]. `None`: SQLite has no page 1 yet.
+    tables: Option<Option<u64>>,
     sqlite_text: SqliteText,
     /// SQLite synced again after a failed commit: to roll back, or because COMMIT was run again.
     /// Only a commit goes on to `SQLITE_FCNTL_COMMIT_PHASETWO`, which refuses it.
@@ -13942,7 +14172,8 @@ unsafe extern "C" fn main_read(
 
         // Zero-mutex concurrent warm L1 read fast path (shared `RwLock::read` into SharedRamCache):
         // Multiple pooled reader threads execute in parallel across cores without acquiring `Mutex<DbInner>`!
-        if f.lock_level == ffi::SQLITE_LOCK_SHARED && (f.recorded_data_read || is_header_version_probe) {
+        // Not page 1: its schema version may have to be shifted.
+        if i_ofst != 0 && f.lock_level == ffi::SQLITE_LOCK_SHARED && (f.recorded_data_read || is_header_version_probe) {
             let fr = state.lock_fast_read();
             if let Some(fr) = fr
                 && fr.enabled
@@ -13957,9 +14188,6 @@ unsafe extern "C" fn main_read(
                     let avail = (total_bytes - req_start).min(req_len as u64) as usize;
                     if pool.copy_range_fast(db_id, page_size, req_start, avail, out) {
                         state.fast_read_hits.fetch_add(1, Ordering::Relaxed);
-                        if i_ofst == 0 && avail >= 100 && f.last_seen_reset_gen != f.shared_reset_gen {
-                            f.last_seen_reset_gen = f.shared_reset_gen;
-                        }
                         if avail < req_len {
                             out[avail..].fill(0);
                             return ffi::SQLITE_IOERR_SHORT_READ;
@@ -14169,6 +14397,31 @@ unsafe extern "C" fn main_read(
             // the generation observed when `SHARED` was acquired so `RESERVED` never livelocks.
             f.last_seen_reset_gen = f.shared_reset_gen;
         }
+        if i_ofst == 0 {
+            if avail > 100 {
+                // If the whole list of tables is here, we can see whether it is another one, and SQLite has to
+                // see that too. If not, only `shift_schema` tells. The same list keeps its version: in a small
+                // database every commit of others brings all pages, and if each of them shifted, SQLite could
+                // give up with "database schema has changed".
+                let tables = Some(tables_on_page_1(&out[..avail]));
+                if f.tables.is_some() && f.tables != tables {
+                    g.shift_schema();
+                }
+                if f.tables != tables || tables == Some(None) {
+                    // By chance, the next version could be the one that SQLite has.
+                    let next = |shift: u32| schema_version_of(&out[..avail]).unwrap_or(0).wrapping_add(shift);
+                    while f.tables.is_some() && f.schema_shift != g.schema_shift && counted_on(f.schema_given, next(g.schema_shift)) {
+                        g.shift_schema();
+                    }
+                    f.schema_shift = g.schema_shift;
+                }
+                f.tables = tables;
+            } else {
+                f.schema_shift = g.schema_shift;
+            }
+            shift_schema_version(&mut out[..avail], f.schema_shift);
+            f.schema_given = schema_version_of(&out[..avail]).unwrap_or(0);
+        }
 
         if avail < req_len {
             out[avail..].fill(0);
@@ -14193,7 +14446,7 @@ unsafe extern "C" fn main_write(
         return ffi::SQLITE_IOERR_WRITE;
     }
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let f = unsafe { &*(file as *const S3MainFile) };
+        let f = unsafe { &mut *(file as *mut S3MainFile) };
         if f.state.is_null() {
             return ffi::SQLITE_IOERR_WRITE;
         }
@@ -14201,7 +14454,15 @@ unsafe extern "C" fn main_write(
         if state.is_inherited() {
             return ffi::SQLITE_IOERR_WRITE;
         }
-        let src = unsafe { std::slice::from_raw_parts(buf as *const u8, i_amt as usize) };
+        let mut src = Cow::Borrowed(unsafe { std::slice::from_raw_parts(buf as *const u8, i_amt as usize) });
+        // Any other version is a real one: the app has set it, or SQLite has made a new page 1.
+        let shifted = |version| f.schema_shift != 0 && counted_on(f.schema_given, version);
+        if i_ofst == 0 && schema_version_of(&src).is_some_and(shifted) {
+            shift_schema_version(src.to_mut(), f.schema_shift.wrapping_neg());
+        }
+        if i_ofst == 0 && f.tables != Some(tables_on_page_1(&src)) {
+            f.tables = Some(None); // SQLite has made or changed its list itself, and we haven't seen it
+        }
         let mut g = state.inner.lock();
         if g.pin_txid.is_some() {
             return ffi::SQLITE_READONLY;
@@ -14212,7 +14473,7 @@ unsafe extern "C" fn main_write(
         if g.failed_sync_in_txn && !g.mutant_hooks.disable_rollback_sync_suppression {
             // Ignore rollback page restorations after a failed xSync so local state stays pristine.
             let pgno = (i_ofst as u64 / g.page_size.max(1) as u64) as u32 + 1;
-            if g.has_page(pgno, src) {
+            if g.has_page(pgno, &src) {
                 g.lost_pages.remove(&pgno);
             } else {
                 g.lost_pages.insert(pgno);
@@ -14355,7 +14616,7 @@ unsafe extern "C" fn main_file_size(
     }
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let file_id = file as usize;
-        let f = unsafe { &*(file as *const S3MainFile) };
+        let f = unsafe { &mut *(file as *mut S3MainFile) };
         if f.state.is_null() {
             return ffi::SQLITE_IOERR_FSTAT;
         }
@@ -14379,6 +14640,10 @@ unsafe extern "C" fn main_file_size(
         let g = state.inner.lock();
         let is_writer = g.writer_owner == Some(file_id);
         let bytes = (g.effective_pages_for(is_writer) as i64).saturating_mul(g.page_size as i64);
+        if bytes == 0 {
+            f.schema_shift = 0; // SQLite makes page 1 itself, without reading it
+            f.tables = None;
+        }
         unsafe {
             *p_size = bytes;
         }
@@ -15816,6 +16081,7 @@ fn open_dynamic_uri_state(
         cold_scatter_warnings: 0,
         range_latency: RangeLatencyStats::default(),
         last_manifest_etag: None,
+        schema_shift: 0,
         last_manifest_db_checksum: None,
         dirty_pages: DirtyPageBuffer::new_with_key(
             DEFAULT_PAGE_SIZE,
@@ -15839,6 +16105,7 @@ fn open_dynamic_uri_state(
         gc_deleted_files: 0,
         fenced: false,
         may_be_behind: false,
+        checked_manifest: None,
         fenced_events: 0,
         stale_pcache_blocks: 0,
         lease_handoffs: 0,
@@ -15853,6 +16120,7 @@ fn open_dynamic_uri_state(
         shared_readers: HashSet::new(),
         readers_with_data_reads: HashSet::new(),
         pending_refresh: None,
+        failed_commits: 0,
         publishing_commit: false,
         readers_drained: Arc::new(Condvar::new()),
         write_lease_enabled,
@@ -16042,6 +16310,9 @@ unsafe extern "C" fn vfs_open(
                 f.shared_reset_gen = init_gen;
                 f.last_seen_reset_gen = init_gen;
                 f.recorded_data_read = false;
+                f.schema_shift = 0;
+                f.schema_given = 0;
+                f.tables = None;
                 f.sqlite_text = sqlite_text_for(vfs);
                 f.synced_after_failure = false;
                 return ffi::SQLITE_OK;
@@ -16081,6 +16352,9 @@ unsafe extern "C" fn vfs_open(
                     f.shared_reset_gen = init_gen;
                     f.last_seen_reset_gen = init_gen;
                     f.recorded_data_read = false;
+                    f.schema_shift = 0;
+                    f.schema_given = 0;
+                    f.tables = None;
                     f.sqlite_text = sqlite_text_for(vfs);
                     f.synced_after_failure = false;
                     return ffi::SQLITE_OK;
@@ -16258,9 +16532,12 @@ mod tests {
             Ok(etag)
         }
         fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
-            let delay = self.put_delay_ms.load(Ordering::Relaxed);
-            if delay > 0 && key.contains("/ltx/") {
-                std::thread::sleep(Duration::from_millis(delay));
+            // Setting it to 0 lets an upload that is waiting go on.
+            let started = Instant::now();
+            while key.contains("/ltx/")
+                && started.elapsed() < Duration::from_millis(self.put_delay_ms.load(Ordering::Relaxed))
+            {
+                std::thread::sleep(Duration::from_millis(1));
             }
             self.puts.fetch_add(1, Ordering::Relaxed);
             let mut g = self.objects.write();
@@ -16976,15 +17253,14 @@ mod tests {
         db.state.inner.lock().paused_bg.store(true, Ordering::Relaxed);
         std::thread::sleep(Duration::from_millis(20));
 
-        // Next write + flush_staged_dbs must perform ONLY 1 LTX PUT and 0 GETs
-        // (active write lease with >1s margin skips both write_lock.json AND redundant manifest GET!).
+        // Next write + flush_staged_dbs: 1 PUT of the LTX and 1 GET of the manifest, nothing for the lease.
         store.reset_metrics();
         db.conn().execute("INSERT INTO t VALUES (2)", []).unwrap();
         assert!(flush_staged_dbs() >= 1);
         let m = store.metrics_snapshot();
         assert_eq!(
-            m.get_requests, 0,
-            "active fresh write lease must perform 0 GETs (no write_lock.json and no redundant manifest GET)"
+            m.get_requests, 1,
+            "with an active write lease only the manifest is looked at, not write_lock.json"
         );
         assert_eq!(m.put_requests, 1, "expected only 1 LTX frame PUT, no lease thrashing");
         assert!(db.state.inner.lock().lease_held_until.is_some());
@@ -17440,6 +17716,309 @@ mod tests {
         }
     }
 
+    type Turn = Box<dyn FnOnce() + Send>;
+    /// Before the first upload to a key with this in it, others get a turn.
+    struct Held {
+        mem: Arc<MemStore>,
+        others: Mutex<Option<(&'static str, Turn)>>,
+    }
+    impl BlockingObjectStore for Held {
+        fn ensure_bucket(&self) -> Result<(), S3Error> {
+            Ok(())
+        }
+        fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
+            self.mem.get_object(key)
+        }
+        fn get_range(&self, key: &str, start: u64, end: u64) -> Result<Bytes, S3Error> {
+            self.mem.get_range(key, start, end)
+        }
+        fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+            self.mem.put_object(key, body)
+        }
+        fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+            let now = self.others.lock().take_if(|(at, _)| key.contains(*at));
+            if let Some((_, others)) = now {
+                others();
+            }
+            self.mem.put_if_none_match(key, body)
+        }
+        fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error> {
+            self.mem.put_if_match(key, body, etag)
+        }
+        fn delete_object(&self, key: &str) -> Result<(), S3Error> {
+            self.mem.delete_object(key)
+        }
+        fn list_prefix(&self, prefix: &str) -> Result<Vec<ListedObject>, S3Error> {
+            self.mem.list_prefix(prefix)
+        }
+        fn metrics_snapshot(&self) -> S3MetricsSnapshot {
+            self.mem.metrics_snapshot()
+        }
+        fn reset_metrics(&self) {}
+    }
+
+    /// Processes that share a database of six chunks, with about one row on each page.
+    struct Sharing {
+        mem: Arc<MemStore>,
+        sync_mode: SyncMode,
+        want: Vec<i64>,
+    }
+    impl Sharing {
+        fn new(sync_mode: SyncMode) -> Self {
+            let new = Self { mem: Arc::default(), sync_mode, want: vec![0; 80] };
+            new.open().conn().execute_batch(
+                "BEGIN; CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER, body TEXT);
+                 WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 80)
+                 INSERT INTO t SELECT i, 0, hex(zeroblob(1800)) FROM s; COMMIT",
+            ).unwrap();
+            new
+        }
+        fn open(&self) -> S3SqliteDb {
+            self.open_through(self.mem.clone())
+        }
+        fn open_through(&self, store: Arc<dyn BlockingObjectStore>) -> S3SqliteDb {
+            let opts = S3VfsOptions {
+                sync_mode: self.sync_mode,
+                write_lease: self.sync_mode == SyncMode::Batched,
+                write_lease_ttl_ms: 50,
+                snapshot_chunk_pages: 16,
+                compact_every_txids: 0,
+                refresh_interval_ms: 0,
+                auto_refresh_on_lock: true,
+                ..S3VfsOptions::new("sharing")
+            };
+            let db = S3SqliteDb::open_with_store(store, opts).unwrap();
+            db.conn().busy_timeout(Duration::from_secs(5)).unwrap();
+            db
+        }
+        fn rows(db: &S3SqliteDb) -> rusqlite::Result<Vec<i64>> {
+            db.conn().prepare("SELECT n FROM t ORDER BY id")?.query_map([], |r| r.get(0))?.collect()
+        }
+        /// More than 16 rows are more than one chunk of pages, so a large commit.
+        fn add(&mut self, db: &S3SqliteDb, from: usize, to: usize) {
+            assert_eq!(Self::rows(db).unwrap(), self.want);
+            db.conn().execute("UPDATE t SET n = n + 1 WHERE id BETWEEN ?1 AND ?2", [from as i64, to as i64]).unwrap();
+            db.flush().unwrap();
+            self.want[from - 1..to].iter_mut().for_each(|n| *n += 1);
+        }
+        /// Every row, for those who run and for somebody who opens the database now.
+        fn check(&self, running: &[&S3SqliteDb], case: &str, broken: &mut Vec<String>) {
+            for (i, db) in running.iter().copied().chain([&self.open()]).enumerate() {
+                match Self::rows(db) {
+                    Ok(rows) if rows == self.want => {}
+                    Ok(_) => broken.push(format!("{case}: reader {i} has other rows")),
+                    Err(e) => broken.push(format!("{case}: reader {i}: {e}")),
+                }
+            }
+        }
+    }
+
+    /// Two processes change the same chunk, and both compact. Each one gives it a name of its own, and only one of
+    /// them is in the manifest. Then the chunk rests until cleanup deletes the other one. Whoever wrote that one
+    /// must not put it into a manifest or a commit again.
+    #[test]
+    fn a_chunk_that_another_process_has_written_again_is_not_used_any_more() {
+        let mut broken = Vec::new();
+        for sync_mode in [SyncMode::Strict, SyncMode::Batched] {
+            for large_commit in [false, true] {
+                let mut db = Sharing::new(sync_mode);
+                let (a, b) = (db.open(), db.open());
+                // Different rows of the same chunk.
+                db.add(&a, 40, 40);
+                db.add(&b, 41, 41);
+                Sharing::rows(&a).unwrap();
+                a.compact_and_gc().unwrap();
+                db.add(&b, 1, 1);
+                b.compact_and_gc().unwrap();
+                // Now only the first chunk changes, for longer than commits are kept.
+                for i in 1..=80 {
+                    db.add(&b, 1, 1);
+                    Sharing::rows(&a).unwrap();
+                    match i {
+                        20 | 60 => drop(a.compact_and_gc().unwrap()),
+                        40 | 80 => drop(b.compact_and_gc().unwrap()),
+                        _ => {}
+                    }
+                }
+                if large_commit {
+                    db.add(&a, 55, 78);
+                } else {
+                    db.add(&a, 1, 1);
+                    a.compact_and_gc().unwrap();
+                }
+                db.check(&[&a, &b], &format!("{sync_mode:?}, large commit: {large_commit}"), &mut broken);
+            }
+        }
+        assert!(broken.is_empty(), "{broken:#?}");
+    }
+
+    /// The same, but the others replace and delete the chunk while the first one is in the middle of it.
+    #[test]
+    fn others_can_compact_during_a_compaction_and_a_large_commit() {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Does {
+            LargeCommit,
+            Compact,
+            CompactUnderTheLock,
+        }
+        let mut broken = Vec::new();
+        // What it does, before which upload it is held, and up to which commit the two others have followed when
+        // they compact. The first one has compacted at 3, and everybody else is at 43.
+        for (does, held_at, others) in [
+            // Before its chunks: the second one of the others deletes what the first one has replaced.
+            (Does::LargeCommit, "/snapshots/c", [30, 43]),
+            // Before the commit itself. With two at 43, the second one has just opened the database, and has nothing
+            // to swap.
+            (Does::LargeCommit, "/ltx/", [43, 0]),
+            (Does::LargeCommit, "/ltx/", [43, 43]),
+            (Does::Compact, "/snapshots/c", [30, 40]),
+            // After its chunks and before the swap.
+            (Does::Compact, "/snapshots/boot-", [30, 40]),
+            (Does::CompactUnderTheLock, "/snapshots/boot-", [30, 40]),
+        ] {
+            let mut db = Sharing::new(SyncMode::Strict);
+            let store = Arc::new(Held { mem: db.mem.clone(), others: Mutex::new(None) });
+            let a = db.open_through(store.clone());
+            let (b, c) = (Arc::new(Mutex::new(db.open())), Arc::new(Mutex::new(db.open())));
+            db.add(&a, 40, 40);
+            db.add(&b.lock(), 41, 41);
+            Sharing::rows(&a).unwrap();
+            assert_eq!(a.compact_and_gc().unwrap().manifest.snapshot_txid, 3);
+            for txid in 4..=43 {
+                db.add(&a, 1, 1);
+                for (other, until) in [&b, &c].into_iter().zip(others) {
+                    if txid <= until {
+                        Sharing::rows(&other.lock()).unwrap();
+                    }
+                }
+            }
+            if others == [43, 43] {
+                *c.lock() = db.open();
+            }
+            let ran = Arc::new(AtomicU64::new(0));
+            let turn = {
+                let (b, c, ran) = (b.clone(), c.clone(), ran.clone());
+                move || {
+                    for (other, until) in [b, c].into_iter().zip(others).filter(|(_, until)| *until > 0) {
+                        let done = other.lock().compact_and_gc().is_ok_and(|done| done.manifest.snapshot_txid == until);
+                        ran.fetch_add(u64::from(done), Ordering::SeqCst);
+                    }
+                }
+            };
+            *store.others.lock() = Some((held_at, Box::new(turn)));
+            match does {
+                Does::LargeCommit => db.add(&a, 55, 78),
+                Does::Compact => drop(a.compact_and_gc().unwrap()),
+                Does::CompactUnderTheLock => drop(a.compact().unwrap()),
+            }
+            let case = format!("{does:?}, held before {held_at}, the others at {others:?}");
+            if ran.load(Ordering::SeqCst) != others.iter().filter(|until| **until > 0).count() as u64 {
+                broken.push(format!("{case}: one of the others could not compact"));
+            }
+            db.check(&[&a, &b.lock(), &c.lock()], &case, &mut broken);
+        }
+        assert!(broken.is_empty(), "{broken:#?}");
+    }
+
+    /// Above 16 MB, `restore` in place is a large commit as well.
+    #[test]
+    fn others_can_compact_during_a_large_restore() {
+        let mem = Arc::new(MemStore::default());
+        let open = || {
+            let opts = S3VfsOptions {
+                compact_every_txids: 0,
+                refresh_interval_ms: 0,
+                auto_refresh_on_lock: true,
+                write_lease: false,
+                ..S3VfsOptions::new("restored")
+            };
+            S3SqliteDb::open_with_store(mem.clone(), opts).unwrap()
+        };
+        let read = |db: &S3SqliteDb| {
+            db.conn().query_row("SELECT sum(n), sum(length(body)) FROM t", [], |r| Ok((r.get(0)?, r.get(1)?)))
+        };
+        let add = |db: &S3SqliteDb, id: i64| {
+            read(db).unwrap();
+            db.conn().execute("UPDATE t SET n = n + 1 WHERE id = ?1", [id]).unwrap();
+        };
+        let a = open();
+        a.conn().execute_batch(
+            "BEGIN; CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER, body TEXT);
+             WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 4500)
+             INSERT INTO t SELECT i, 0, hex(zeroblob(1800)) FROM s; COMMIT",
+        ).unwrap();
+        let b = Arc::new(Mutex::new(open()));
+        // Both change the second chunk, and then it rests.
+        add(&a, 4400);
+        add(&b.lock(), 4401);
+        read(&a).unwrap();
+        a.compact_and_gc().unwrap();
+        for _ in 0..40 {
+            add(&a, 1);
+        }
+        let then: (i64, i64) = (2, 4500 * 3600);
+        assert_eq!(read(&b.lock()).unwrap(), (42, then.1));
+        let last = open();
+        let turn = move || {
+            b.lock().compact_and_gc().unwrap();
+            last.compact_and_gc().unwrap();
+        };
+        let store = Arc::new(Held { mem: mem.clone(), others: Mutex::new(Some(("/ltx/", Box::new(turn)))) });
+        crate::ops::restore_in_place_with_store(store.clone(), "restored", 3, None).unwrap();
+        assert!(store.others.lock().is_none());
+        assert_eq!(read(&open()).unwrap(), then);
+        assert_eq!(read(&a).unwrap(), then);
+    }
+
+    /// Without the live manifest nobody knows which chunks others have replaced.
+    #[test]
+    fn nothing_is_reused_or_deleted_while_the_manifest_is_unreadable() {
+        let mut db = Sharing::new(SyncMode::Strict);
+        let a = db.open();
+        db.add(&a, 40, 40);
+        a.compact_and_gc().unwrap();
+        (0..40).for_each(|_| db.add(&a, 1, 1));
+        let good = db.mem.get_object("sharing/manifest.json").unwrap().body.to_vec();
+        db.mem.put_object("sharing/manifest.json", b"{".to_vec()).unwrap();
+        let before = db.mem.list_prefix("sharing/").unwrap();
+        a.compact_and_gc().unwrap_err();
+        a.compact().unwrap_err();
+        a.conn().execute("UPDATE t SET n = n + 1 WHERE id BETWEEN 55 AND 78", []).unwrap_err();
+        let after = db.mem.list_prefix("sharing/").unwrap();
+        for obj in before {
+            assert!(after.iter().any(|o| (&o.key, &o.etag) == (&obj.key, &obj.etag)), "{} is gone", obj.key);
+        }
+        db.mem.put_object("sharing/manifest.json", good).unwrap();
+        let mut broken = Vec::new();
+        db.check(&[&a], "with the manifest again", &mut broken);
+        db.add(&a, 55, 78);
+        a.compact_and_gc().unwrap();
+        db.check(&[&a], "after a large commit and a compaction", &mut broken);
+        assert!(broken.is_empty(), "{broken:#?}");
+    }
+
+    /// What a cleanup spares, or can't delete because its process dies after the swap, goes with a later one.
+    #[test]
+    fn replaced_chunks_do_not_stay_for_good() {
+        let mut db = Sharing::new(SyncMode::Strict);
+        let a = db.open();
+        for round in 0..6 {
+            (0..40).for_each(|_| db.add(&a, 1 + 13 * round, 1 + 13 * round));
+            // Every second one swaps, and dies before its cleanup.
+            if round % 2 == 0 { drop(a.compact().unwrap()) } else { drop(a.compact_and_gc().unwrap()) }
+        }
+        (0..80).for_each(|_| db.add(&a, 1, 1));
+        a.compact_and_gc().unwrap();
+        (0..40).for_each(|_| db.add(&a, 1, 1));
+        let live = a.compact_and_gc().unwrap().manifest;
+        let left: Vec<String> = db.mem.list_prefix("sharing/snapshots/c").unwrap().into_iter().map(|o| o.key).collect();
+        let more = left.iter().filter(|key| !live.chunks.iter().any(|c| c.key == **key)).count();
+        assert!(more <= 1, "{} chunks are live, and {more} more are left: {left:#?}", live.chunks.len());
+        let mut broken = Vec::new();
+        db.check(&[&a], "at the end", &mut broken);
+        assert!(broken.is_empty(), "{broken:#?}");
+    }
+
     /// Cleanups that overlap: at the same time, one of them slow, or killed halfway. None of them fails a
     /// commit, so every point in time stays what it was, and none that is listed is refused.
     #[test]
@@ -17484,7 +18063,7 @@ mod tests {
             };
             let store: Arc<dyn BlockingObjectStore> = store.clone();
             gc_and_rollup_ltx_history_with_config(
-                &store, "two/ltx/", "two/snapshots/", &manifest, cutoff, 7 * 86_400, None, false, false, config,
+                &store, "two/ltx/", "two/snapshots/", &manifest, Some(&[]), cutoff, 7 * 86_400, None, false, false, config,
             )
             .unwrap();
         };
@@ -17737,6 +18316,7 @@ mod tests {
             "rollup-l2/ltx/",
             "rollup-l2/snapshots/",
             &manifest2,
+            Some(&[]),
             38,
             3_600,
             None,
@@ -17752,6 +18332,7 @@ mod tests {
             "rollup-l2/ltx/",
             "rollup-l2/snapshots/",
             &manifest2,
+            Some(&[]),
             38,
             3_600,
             None,
@@ -17894,6 +18475,7 @@ mod tests {
             "rollup-crash/ltx/",
             "rollup-crash/snapshots/",
             &manifest,
+            Some(&[]),
             14,
             3_600,
             None,
@@ -17926,6 +18508,7 @@ mod tests {
             "rollup-crash/ltx/",
             "rollup-crash/snapshots/",
             &manifest,
+            Some(&[]),
             14,
             3_600,
             None,
@@ -18335,6 +18918,7 @@ mod tests {
             "skew/ltx/",
             "skew/snapshots/",
             &dummy_manifest,
+            Some(&[]),
             5,
             3_600,
             None,
@@ -18962,6 +19546,62 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0))
             .unwrap();
         assert_eq!(total, 401);
+    }
+
+    /// The version of the schema that SQLite sees is shifted after a reload. If there is no page 1 any more,
+    /// SQLite makes a new one without reading it, and nothing may be taken off that.
+    #[test]
+    fn a_database_that_is_made_again_after_a_reload_has_the_usual_schema_version() {
+        let store = Arc::new(MemStore::default());
+        let mut opts = S3VfsOptions::new("made-again");
+        opts.sync_mode = SyncMode::Strict;
+        let db = S3SqliteDb::open_with_store(store.clone(), opts.clone()).unwrap();
+        let version = |db: &S3SqliteDb| db.conn().query_row("PRAGMA schema_version", [], |r| r.get::<_, i64>(0)).unwrap() as u32;
+        db.conn().execute_batch("CREATE TABLE a(v); CREATE TABLE b(v)").unwrap();
+        db.state.inner.lock().load_initial_index().unwrap();
+        // Once for the reload, and once because SQLite had its list from its own CREATE TABLE.
+        assert_eq!(version(&db), SCHEMA_SHIFT.wrapping_mul(2).wrapping_add(2));
+        for key in store.list_prefix("made-again/").unwrap() {
+            store.delete_object(&key.key).unwrap();
+        }
+        db.state.inner.lock().load_initial_index().unwrap();
+        db.conn().execute_batch("CREATE TABLE a(v)").unwrap();
+        assert_eq!(version(&S3SqliteDb::open_with_store(store, opts).unwrap()), 1);
+    }
+
+    /// In a small database every commit of others can be a shift. A connection that waits in the pool must not
+    /// get a version again that it had before, or one that changes to the tables lead to.
+    #[test]
+    fn the_shift_does_not_come_back() {
+        let mut shift = 0u32;
+        for n in 1..1_000_000 {
+            shift = shift.wrapping_add(SCHEMA_SHIFT);
+            assert!(shift.min(shift.wrapping_neg()) > 1_000, "{n} shifts: {shift}");
+        }
+    }
+
+    #[test]
+    fn the_list_of_tables_on_page_1() {
+        let file = std::env::temp_dir().join(format!("page-1-{}.sqlite3", uuid::Uuid::new_v4()));
+        let conn = rusqlite::Connection::open(&file).unwrap();
+        let after = |sql: &str| {
+            conn.execute_batch(sql).unwrap();
+            tables_on_page_1(&std::fs::read(&file).unwrap()[..4096])
+        };
+        let one = after("CREATE TABLE a(v)");
+        assert!(one.is_some());
+        assert_eq!(after("INSERT INTO a VALUES (randomblob(9000))"), one);
+        let two = after("CREATE TABLE b(v)");
+        assert!(two.is_some() && two != one);
+        assert_eq!(after("DELETE FROM a"), two);
+        // The end of this one is in another page, where it can change without a trace on page 1.
+        assert_eq!(after(&format!("CREATE TABLE c(v /* {} */)", "x".repeat(4_200))), None);
+        assert!(after("DROP TABLE c").is_some());
+        // And now the list goes on in other pages.
+        let many: String = (0..99).map(|i| format!("CREATE TABLE t{i}(id INTEGER PRIMARY KEY, name TEXT);")).collect();
+        assert_eq!(after(&many), None);
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!((tables_on_page_1(&[]), tables_on_page_1(&[13; 104])), (None, None));
     }
 
     #[test]
@@ -22001,14 +22641,14 @@ mod tests {
             )
             .unwrap();
 
-        // 4. Start Flush #1 on a background thread with a 120ms simulated R2 PUT delay so Tx 2
-        //    commits into `staged_pages` while Flush #1 is in flight!
-        store.put_delay_ms.store(120, Ordering::Relaxed);
+        // 4. Start Flush #1 on a background thread. Its PUT waits until Tx 2 has committed into
+        //    `staged_pages`, so Flush #1 is in flight then, however slow this machine is.
+        store.put_delay_ms.store(120_000, Ordering::Relaxed);
         let b_inner = Arc::clone(&b.state.inner);
         let flush1 = std::thread::spawn(move || flush_staged_unlocked(&b_inner));
 
         // Wait until Flush #1 has moved Tx 1 into `flushing_pages` and dropped the mutex.
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while b.state.inner.lock().flushing_pages.is_empty() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -22023,9 +22663,10 @@ mod tests {
             .execute("UPDATE sessions SET payload = 'v2' WHERE id = 's1'", [])
             .unwrap();
 
-        // Wait for Flush #1 to succeed (`txid = N`).
-        assert!(flush1.join().unwrap().unwrap(), "Flush #1 must succeed");
+        // Let Flush #1 succeed (`txid = N`).
+        assert!(!b.state.inner.lock().flushing_pages.is_empty(), "Flush #1 must still be in flight");
         store.put_delay_ms.store(0, Ordering::Relaxed);
+        assert!(flush1.join().unwrap().unwrap(), "Flush #1 must succeed");
 
         // 6. Process A commits an unrelated table (`jobs`) at `txid = N+1` (does NOT touch `sessions`!).
         {
@@ -23065,6 +23706,7 @@ mod tests {
             "fast-compact-gc/ltx/",
             "fast-compact-gc/snapshots/",
             &m3,
+            Some(&[]),
             head_txid - 2,
             72 * 3_600,
             None,
