@@ -220,7 +220,7 @@ class TestWorker(unittest.TestCase):
                 cloud.close()
 
     def test_it_names_options_without_effect_and_a_stderr_that_nobody_reads_stops_nothing(self) -> None:
-        options = '"checkpoint_page": "secret", "compact_every": 6, "compact_every_txids": 5, "force_overwrite": True, "interval_ms": 50'
+        options = '"checkpoint_page": "secret", "compact_every": 6, "compact_every_txids": 5, "force_overwrite": True, "replace_larger_backup": True, "interval_ms": 50'
         head = HEAD.replace('"interval_ms": 50', options).replace('"prefix": prefix', '"prefix": prefix, "tenant_key": "secret"')
         code = head.replace("import litebucket", "import litebucket\nsignal.signal(signal.SIGPIPE, signal.SIG_DFL)") + textwrap.dedent("""
             app.execute("INSERT INTO t DEFAULT VALUES")
@@ -254,9 +254,10 @@ class TestWorker(unittest.TestCase):
                 self.assertEqual(self.rows(), ([(1,)], [(1,)]))
                 if kind == "read":
                     said = log.read_text()
-                    for part in ('"compact_every_txids" has no effect', '"force_overwrite" is on', '"checkpoint_page", dbs[0]."tenant_key"'):
+                    for part in ('"compact_every_txids" has no effect', '"force_overwrite" has no effect',
+                                 '"replace_larger_backup" (--force-overwrite) is on', '"checkpoint_page", dbs[0]."tenant_key"'):
                         self.assertIn(part, said)
-                    self.assertEqual((said.count("\n"), said.count("secret")), (3, 0), said)
+                    self.assertEqual((said.count("\n"), said.count("secret")), (4, 0), said)
 
     def test_it_ends_with_the_app_although_a_forked_child_lives_on(self) -> None:
         app = self.app("""

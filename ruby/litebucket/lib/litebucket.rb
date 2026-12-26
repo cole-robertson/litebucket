@@ -708,7 +708,7 @@ module LiteBucket
     # AND dynamic `tenants_dir` (`"storage/tenants"`) in one parallel pool, plus an optional
     # `lock_file` (`flock`) for zero-overlap Kamal container handoffs.
     #
-    # `force_overwrite: true` lets a database replace its backup although it is much smaller. It counts
+    # `replace_larger_backup: true` lets a database replace its backup although it is much smaller. It counts
     # for ALL databases and tenants until it ends, also for a new, empty one. So set it for one start only.
     def start_replicator(
       dbs: [],
@@ -724,7 +724,7 @@ module LiteBucket
       retain_txids: nil,
       retain_hours: nil,
       once: false,
-      force_overwrite: false
+      replace_larger_backup: false
     )
       register!(required: true)
       fn = fiddle_replicate_start_fn
@@ -758,7 +758,7 @@ module LiteBucket
         "retain_txids" => retain_txids&.to_i,
         "retain_hours" => retain_hours&.to_i,
         "once" => !!once,
-        "force_overwrite" => force_overwrite # not `!!`: only `true` may destroy
+        "replace_larger_backup" => replace_larger_backup # not `!!`: only `true` may destroy
       }.compact
 
       json = JSON.generate(payload)

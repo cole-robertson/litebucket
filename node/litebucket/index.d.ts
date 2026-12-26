@@ -72,23 +72,29 @@ export interface ReplicateConfig {
   interval_ms?: number;
   max_workers?: number;
   lock_file?: string | null;
+  /**
+   * After how many pages the `-wal` file is shortened (1000 by default). `0`: never, so it grows. A very small number can
+   * cause many "database is locked" errors in an app that doesn't wait for locks, as in `node:sqlite` by default.
+   */
   checkpoint_pages?: number;
-  /** The same as `checkpoint_pages`, which counts if both are set. */
+  /** The same as `checkpoint_pages`, also `0`. That one counts if both are set. */
   checkpoint_threshold_pages?: number;
+  /** After how many uploads the bucket is compacted and cleaned up (64 by default). `0`: never, so it grows. */
   compact_every?: number;
-  /** The same as `compact_every`, which counts if both are set. */
+  /** The same as `compact_every`, also `0`. That one counts if both are set. */
   compact_every_txids?: number;
   retain_txids?: number;
+  /** How long commits stay in the bucket (168 by default, or `LITEBUCKET_RETAIN_HOURS`). `0`: only `retain_txids` counts. */
   retain_hours?: number;
-  /** The same as `retain_hours`, which counts if both are set, but in seconds. */
+  /** The same in seconds, also `0`. `retain_hours` counts if both are set, and so does `LITEBUCKET_RETAIN_HOURS`. */
   retain_duration_secs?: number;
   once?: boolean;
   /**
    * Lets a database replace its backup in the bucket although it is much smaller. It counts for ALL databases and
    * tenants until the app ends, also for a new, empty one. So set it for one start only.
    */
-  force_overwrite?: boolean;
-  /** @deprecated Has no effect. `force_overwrite` lets a much smaller database replace its backup in the bucket. */
+  replace_larger_backup?: boolean;
+  /** @deprecated Has no effect. `replace_larger_backup` lets a much smaller database replace its backup in the bucket. */
   allow_destructive_shrink?: boolean;
 }
 

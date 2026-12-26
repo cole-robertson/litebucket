@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# What the replicator does with `force_overwrite`, and with keys in `dbs` that it doesn't know.
+# What the replicator does with `replace_larger_backup`, and with keys in `dbs` that it doesn't know.
 # Needs `node`, for the in-memory S3 server.
 
 require "minitest/autorun"
@@ -42,16 +42,29 @@ class ReplicateOptionsTest < Minitest::Test
 
     said, status = replicate(@small, "--force-overwrite")
     assert_predicate status, :success?, said
-    assert_includes said, '"force_overwrite" is on'
+    assert_includes said, '"replace_larger_backup" (--force-overwrite) is on'
     assert_equal 1, saved
+  end
+
+  # OptionParser completes what is unique. For this one, only the full name may count.
+  def test_no_short_form_of_force_overwrite_counts
+    %w[-f --f --force --force-overwrit --force_overwrite --FORCE-OVERWRITE].each do |flag|
+      said, status = replicate(@small, flag)
+      assert_equal [2, 300], [status.exitstatus, saved], "#{flag}: #{said}"
+      assert_includes said, "invalid option: #{flag}"
+    end
+    said, status = replicate(@large, "--int", "20", "--retain", "24") # as before
+    assert_predicate status, :success?, said
   end
 
   def test_only_true_counts_for_start_replicator
     ["\"true\"", "1", "false", "nil"].each do |value|
-      assert_includes start(@small, "force_overwrite: #{value}"), "refusing to overwrite"
+      assert_includes start(@small, "replace_larger_backup: #{value}"), "refusing to overwrite"
       assert_equal 300, saved, value
     end
-    start(@small, "force_overwrite: true")
+    error = assert_raises(ArgumentError) { LiteBucket.start_replicator(dbs: [], force_overwrite: true) }
+    assert_includes error.message, "unknown keyword"
+    start(@small, "replace_larger_backup: true")
     assert_equal 1, saved
   end
 

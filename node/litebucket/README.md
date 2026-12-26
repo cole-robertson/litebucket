@@ -61,7 +61,7 @@ The replicator runs in a small process of its own, `litebucket-worker`, and ends
 
 Its options are in the type file (`ReplicateConfig`). An option without effect, for example a misspelled one, is named on stderr. `retain_hours` or `retain_duration_secs` says how long commits stay in the bucket (7 days by default).
 
-The replicator refuses to upload a very small database (up to 64 pages, usually 256 KB) if its backup is more than four times as large, and says so on stderr. If yours is the right one, set `force_overwrite: true` for one start and take it out again. **It counts for all databases and all tenants until the app ends, also for tenants that appear later: each new, empty one replaces its backup too.**
+When the replicator starts with a database, it refuses to upload a very small one (up to 64 pages, usually 256 KB) if the backup has at least 8 pages (usually 32 KB) and is more than four times as large. It says so on stderr. It looks only once: a file that is replaced while the replicator runs replaces the backup too. If yours is the right one, set `replace_larger_backup: true` for one start and take it out again. **It counts for all databases and all tenants until the app ends, also for tenants that appear later: each new, empty one replaces its backup too.**
 
 ```js
 import { DatabaseSync } from 'node:sqlite';

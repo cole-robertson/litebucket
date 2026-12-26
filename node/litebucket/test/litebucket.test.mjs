@@ -601,14 +601,20 @@ test('The names in the type file that nobody read do what they say', async () =>
     [{ retain_duration_secs: 1 }, {}, false],
     [{ retain_duration_secs: 600 }, {}, true], // rounded to hours, it would be 0
     [{}, { LITEBUCKET_RETAIN_HOURS: '0' }, false],
-    [{ retain_duration_secs: 600 }, { LITEBUCKET_RETAIN_HOURS: '0' }, true],
+    // The variable has always worked.
+    [{ retain_duration_secs: 1 }, { LITEBUCKET_RETAIN_HOURS: '720' }, true, 'LITEBUCKET_RETAIN_HOURS'],
+    [{ retain_duration_secs: 600 }, { LITEBUCKET_RETAIN_HOURS: '0' }, false, 'LITEBUCKET_RETAIN_HOURS'],
+    [{ retain_duration_secs: 1 }, { LITEBUCKET_RETAIN_HOURS: '30 days' }, false], // it never did with that value
+    [{ retain_hours: 0 }, { LITEBUCKET_RETAIN_HOURS: '720' }, false],
+    [{ retain_hours: 0, retain_duration_secs: 600 }, { LITEBUCKET_RETAIN_HOURS: '720' }, false, 'retain_hours'],
   ];
-  await Promise.all(cases.map(async ([options, env, all]) => {
+  await Promise.all(cases.map(async ([options, env, all, counts]) => {
     const end = await replicate(newPrefix(), { ...often, ...options }, { commits: 8, pause: 2_000, env });
     const what = `${JSON.stringify(options)} ${JSON.stringify(env)}: ${end.transactions} of 9 transactions left`;
     assert.equal(end.transactions === 9, all, what);
     assert.equal(end.saved, 9, what);
-    assert.deepEqual(end.said, [], what);
+    const line = `[litebucket] "retain_duration_secs" has no effect, because "${counts}" is set too`;
+    assert.deepEqual(end.said, counts ? [line] : [], what);
   }));
 });
 
@@ -652,31 +658,33 @@ test('An option that the replicator does not know is named on stderr, and stops 
   assert.ok(more.length === 0 && line.length < 4_000, `${line.length} characters`); // a pipe takes that in one piece
 });
 
-test('Only force_overwrite: true replaces a backup by a much smaller database', async () => {
+test('Only replace_larger_backup: true replaces a backup by a much smaller database', async () => {
   const prefix = newPrefix();
   assert.equal((await replicate(prefix, {}, { rows: 300 })).saved, 300);
-  for (const [options, line] of [
-    [{}, null],
-    [{ force_overwrite: false, allow_destructive_shrink: false }, null],
-    [{ force_overwrite: null, allow_destructive_shrink: null }, null],
-    [{ force_overwrite: 'true' }, `"force_overwrite" has no effect, because it isn't true`],
-    [{ force_overwrite: 1 }, `"force_overwrite" has no effect, because it isn't true`],
-    [{ allow_destructive_shrink: true }, `"allow_destructive_shrink" has no effect`],
+  const off = (name) => `"${name}" has no effect. "replace_larger_backup": true`;
+  for (const [options, ...lines] of [
+    [{}],
+    [{ replace_larger_backup: false, force_overwrite: false, allow_destructive_shrink: false }],
+    [{ replace_larger_backup: null, force_overwrite: null, allow_destructive_shrink: null }],
+    [{ replace_larger_backup: 'true' }, `"replace_larger_backup" has no effect, because it isn't true`],
+    [{ replace_larger_backup: 1 }, `"replace_larger_backup" has no effect, because it isn't true`],
+    // These may be in a config, because they did nothing. An upgrade must not switch them on.
+    [{ force_overwrite: true }, off('force_overwrite')],
+    [{ allow_destructive_shrink: true, force_overwrite: true }, off('allow_destructive_shrink'), off('force_overwrite')],
   ]) {
     const { said, saved } = await replicate(prefix, options);
     const what = `${JSON.stringify(options)}: ${said.join('\n')}`;
     assert.equal(saved, 300, what);
-    assert.ok(said.at(-1).includes('refusing to overwrite') && said.at(-1).includes('force_overwrite'), what);
-    assert.equal(said.length, line ? 2 : 1, what);
-    if (line) assert.ok(said[0].includes(line) && said[0].includes('force_overwrite'), what);
+    assert.equal(said.length, lines.length + 1, what);
+    for (const [i, line] of [...lines, 'refusing to overwrite'].entries()) assert.ok(said[i].includes(line), what);
   }
-  const { said, saved } = await replicate(prefix, { force_overwrite: true });
+  const { said, saved } = await replicate(prefix, { replace_larger_backup: true });
   assert.equal(saved, 1);
   assert.equal(said.length, 1, said.join('\n'));
-  assert.ok(said[0].includes('"force_overwrite" is on'), said[0]);
+  assert.ok(said[0].includes('"replace_larger_backup" (--force-overwrite) is on'), said[0]);
 });
 
-test('force_overwrite counts for every database of the start, and keeps the key of each tenant', () => {
+test('replace_larger_backup counts for every database of the start, and keeps the key of each tenant', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lb-node-force-'));
   const root = newPrefix();
   // Each in a process of its own, so that no page is still in memory.
@@ -731,7 +739,7 @@ test('force_overwrite counts for every database of the start, and keeps the key 
     assert.equal(replicate(1), 4);
     assert.deepEqual(read(own), [101, 101, 101, 101], 'refused');
 
-    assert.equal(replicate(1, { force_overwrite: true }), 0);
+    assert.equal(replicate(1, { replace_larger_backup: true }), 0);
     assert.deepEqual(read(own), [1, 1, 1, 1]);
     assert.deepEqual(read(own, 2), [101, 101, 101, 101], 'the state before');
     assert.deepEqual(read(() => undefined), [1, 'unreadable', 'unreadable', 'unreadable'], 'with the main key');
