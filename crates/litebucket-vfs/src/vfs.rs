@@ -10025,6 +10025,32 @@ fn put_commit_ltx_resolving_ambiguity(
     }
 }
 
+/// For a batched `COMMIT` that uploads itself: it tells the app whether it is saved, so it has to find out. (Commits that
+/// have said OK already can wait: the next flush looks for this upload first.)
+///
+/// Without an answer it sends the same bytes again. If something is there by then, its bytes tell whether it is ours.
+/// It doesn't look before that, as [`put_commit_ltx_resolving_ambiguity`] does: if the bucket never answers, the
+/// client's own retries would keep the `COMMIT` waiting for minutes. For the same reason it stops after a while.
+fn put_for_a_waiting_commit(s3: &dyn BlockingObjectStore, key: &str, ltx: &[u8]) -> Result<String, S3Error> {
+    let started = Instant::now();
+    let mut sent = s3.put_if_none_match(key, ltx.to_vec());
+    for wait_ms in [50, 100, 200] {
+        if !sent.as_ref().is_err_and(S3Error::is_retryable) || started.elapsed() > Duration::from_secs(5) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(wait_ms));
+        sent = s3.put_if_none_match_with_timeout(key, ltx.to_vec(), commit_put_timeout(ltx.len()));
+        if let Err(S3Error::PreconditionFailed(_)) = sent {
+            match s3.get_object(key) {
+                Ok(there) if there.body == ltx => sent = Ok(there.etag),
+                Ok(_) => {}
+                Err(e) => sent = Err(e),
+            }
+        }
+    }
+    sent
+}
+
 /// Commits a whole new version of a database, as `rekey`, `promote` and `restore` make one. S3 also takes it under a
 /// txid that others have used and cleaned up meanwhile, so the manifest has to confirm it, as for every commit. After
 /// that, whoever publishes a newer manifest has it in there: its txid is taken.
@@ -10387,7 +10413,12 @@ fn flush_staged_unlocked_impl(
     };
 
     let ltx = Arc::new(ltx_bytes);
-    let verified_res: Result<(), VfsError> = key_saved.and_then(|()| match s3.put_if_none_match(&key, ltx.to_vec()) {
+    let newest = inner.lock().unsettled_commits.last().map(|(_, fate)| fate.load(Ordering::Acquire));
+    let upload = || match newest {
+        Some(COMMIT_UPLOADS_ITSELF) => put_for_a_waiting_commit(s3.as_ref(), &key, &ltx),
+        _ => s3.put_if_none_match(&key, ltx.to_vec()),
+    };
+    let verified_res: Result<(), VfsError> = key_saved.and_then(|()| match upload() {
         Ok(_) => DbInner::check_not_behind_compacted_snapshot(
             s3.as_ref(),
             &mkey,
