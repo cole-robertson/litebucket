@@ -492,14 +492,16 @@ impl ReplicateFfiConfig {
         }
         // Apps may have these, and they have never done anything. An upgrade must not switch them on.
         let mut set = |name: &str| other.remove(name).filter(|value| !matches!(value, Value::Null | Value::Bool(false)));
-        for (name, works, unit) in [
-            ("checkpoint_threshold_pages", "checkpoint_pages", 1),
-            ("compact_every_txids", "compact_every", 1),
-            ("retain_duration_secs", "retain_hours", 3600),
+        for (name, works, is_set, unit) in [
+            ("checkpoint_threshold_pages", "checkpoint_pages", self.checkpoint_pages.is_some(), 1),
+            ("compact_every_txids", "compact_every", self.compact_every.is_some(), 1),
+            ("retain_duration_secs", "retain_hours", self.retain_hours.is_some(), 3600),
         ] {
             let Some(value) = set(name) else { continue };
             let same = value.as_u64().filter(|n| n % unit == 0).map(|n| format!(": {}", n / unit)).unwrap_or_default();
-            lines.push(format!("{name:?} has no effect, as before. Use {works:?}{same}"));
+            // Taking over the value would change what the app does today.
+            let instead = if is_set { format!("{works:?} counts") } else { format!("Use {works:?}{same}") };
+            lines.push(format!("{name:?} has no effect, as before. {instead}"));
         }
         for name in ["allow_destructive_shrink", "force_overwrite"] {
             if set(name).is_some() {

@@ -585,7 +585,8 @@ test('Three old names stay without effect, whatever else is set, and a line name
     Object.keys(works).filter((name) => options[name] != null).map((name) => {
       const value = name === 'retain_duration_secs' ? options[name] / 3600 : options[name];
       const same = Number.isInteger(value) && value >= 0 ? `: ${value}` : '';
-      return `[litebucket] "${name}" has no effect, as before. Use "${works[name]}"${same}`;
+      const instead = options[works[name]] == null ? `Use "${works[name]}"${same}` : `"${works[name]}" counts`;
+      return `[litebucket] "${name}" has no effect, as before. ${instead}`;
     });
   const plain = await replicate(newPrefix(), {}, { commits: 12 });
   assert.deepEqual([counts(plain), plain.said], [[13, 0, 0, 13], []]);
@@ -605,7 +606,14 @@ test('Three old names stay without effect, whatever else is set, and a line name
     { checkpoint_threshold_pages: null, compact_every_txids: null, retain_duration_secs: null },
   ].map(same));
 
-  // Beside the names that work, these count.
+  // Beside the names that work, these count, and no line says to change them.
+  const both = { checkpoint_pages: 1000, checkpoint_threshold_pages: 1, compact_every: 64, compact_every_txids: 1, retain_hours: 168, retain_duration_secs: 0 };
+  const end = await replicate(newPrefix(), both, { commits: 12 });
+  assert.deepEqual([counts(end), end.said], [counts(plain), [
+    '[litebucket] "checkpoint_threshold_pages" has no effect, as before. "checkpoint_pages" counts',
+    '[litebucket] "compact_every_txids" has no effect, as before. "compact_every" counts',
+    '[litebucket] "retain_duration_secs" has no effect, as before. "retain_hours" counts',
+  ]]);
   const working = async (options, counter) => {
     const end = await replicate(newPrefix(), options, { commits: 12 });
     assert.ok(end[counter] > 0, `${JSON.stringify(options)}: ${end[counter]} ${counter}`);

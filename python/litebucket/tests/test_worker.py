@@ -254,7 +254,7 @@ class TestWorker(unittest.TestCase):
                 self.assertEqual(self.rows(), ([(1,)], [(1,)]))
                 if kind == "read":
                     said = log.read_text()
-                    for part in ('"compact_every_txids" has no effect, as before. Use "compact_every": 5', '"force_overwrite" has no effect',
+                    for part in ('"compact_every_txids" has no effect, as before. "compact_every" counts', '"force_overwrite" has no effect',
                                  '"replace_larger_backup" (--force-overwrite) is on', '"checkpoint_page", dbs[0]."tenant_key"'):
                         self.assertIn(part, said)
                     self.assertEqual((said.count("\n"), said.count("secret")), (4, 0), said)
