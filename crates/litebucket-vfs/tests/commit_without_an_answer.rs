@@ -35,8 +35,8 @@ enum Next {
     Vanishes,
     /// It lands right before the process sends it again.
     LandsLate,
-    /// It vanishes, and others get a turn before the answer.
-    Others(Box<dyn FnOnce() + Send>),
+    /// Others get a turn before the answer. They hear its key.
+    Others { lands: bool, run: Box<dyn FnOnce(&str) + Send> },
 }
 
 /// One process's way to the bucket.
@@ -73,7 +73,8 @@ impl BlockingObjectStore for Node {
     }
     fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
         self.ask(key)?;
-        if key.contains("/ltx/") && self.unread.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok() {
+        if key.contains("/ltx/") && self.unread.load(SeqCst) > 0 {
+            self.unread.fetch_sub(1, SeqCst);
             return Err(no_answer(key));
         }
         let objects = self.bucket.objects.lock().unwrap();
@@ -111,7 +112,12 @@ impl BlockingObjectStore for Node {
             Some(Next::Lands) => drop(self.bucket.put(key, body, free)?),
             Some(Next::Vanishes) => {}
             Some(Next::LandsLate) => *self.late.lock().unwrap() = Some((key.into(), body)),
-            Some(Next::Others(run)) => run(),
+            Some(Next::Others { lands, run }) => {
+                if lands {
+                    self.bucket.put(key, body, free)?;
+                }
+                run(key);
+            }
         }
         self.down.store(down, SeqCst);
         Err(no_answer(key))
@@ -167,9 +173,11 @@ enum Why {
     Shutdown,
     /// Four threads upload for all databases of a process, and five others have work for them.
     ManyDatabases,
+    /// The upload of the commit before it failed, and can still land.
+    AfterAFailedOne,
 }
 use Why::*;
-const EVERY: [Why; 6] = [Takeover, NewTable, Shorter, ManyPages, Shutdown, ManyDatabases];
+const EVERY: [Why; 7] = [Takeover, NewTable, Shorter, ManyPages, Shutdown, ManyDatabases, AfterAFailedOne];
 
 /// `set_draining` and the upload threads are for the whole process.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
@@ -214,6 +222,12 @@ impl Case {
         }
         let (node, db) = open(&bucket, "app", SyncMode::Batched, |o| o.flush_interval_ms = u64::from(why == ManyDatabases));
         db.conn().query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap();
+        if why == AfterAFailedOne {
+            *node.next.lock().unwrap() = (0..4).map(|_| Next::Vanishes).collect();
+            db.conn().execute_batch("CREATE TABLE failed (v)").unwrap_err();
+            node.next.lock().unwrap().clear();
+            node.uploads.store(0, SeqCst);
+        }
         let sql = match why {
             NewTable => "BEGIN IMMEDIATE; INSERT INTO t (v) VALUES ('mine'); CREATE TABLE new (v); COMMIT",
             Shorter => "BEGIN IMMEDIATE; INSERT INTO t (v) VALUES ('mine'); DELETE FROM old; COMMIT",
@@ -238,7 +252,9 @@ impl Case {
 
     /// Everything after it still works. How often the row is there, as a new process sees it.
     fn saved(&self) -> Result<i64, String> {
-        self.others.iter().for_each(|(go_on, _)| drop(go_on.send(())));
+        for (go_on, _) in &self.others {
+            let _ = go_on.send(());
+        }
         let next = || self.db.conn().execute_batch("INSERT INTO t (v) VALUES ('next'); PRAGMA litebucket_flush");
         if !(0..5).any(|_| next().is_ok()) {
             return Err("it can't go on".into());
@@ -386,7 +402,7 @@ fn others_have_taken_its_txid() {
         for (theirs, commits, cleans_up) in [("theirs", 1, false), ("theirs", 3, true), ("mine", 1, false)] {
             let case = Case::new(why);
             let (bucket, sql) = (Arc::clone(&case.bucket), case.sql.replace("mine", theirs));
-            let run = move || {
+            let run = move |_: &str| {
                 std::thread::sleep(Duration::from_millis(2)); // a commit has the time in it, in milliseconds
                 let (_, db) = open(&bucket, "app", SyncMode::Strict, |o| o.retain_txids = 1);
                 db.conn().execute_batch(&sql).unwrap();
@@ -397,11 +413,62 @@ fn others_have_taken_its_txid() {
                     db.compact_and_gc().unwrap();
                 }
             };
-            *case.node.next.lock().unwrap() = vec![Next::Others(Box::new(run))];
+            *case.node.next.lock().unwrap() = vec![Next::Others { lands: false, run: Box::new(run) }];
             let (said, _) = case.commit(why);
             let saved = case.saved();
             if said.is_ok() || saved != Ok(i64::from(theirs == "mine")) {
                 return Err(format!("{commits} commits with '{theirs}', cleaned up: {cleans_up}: it said {said:?}, saved: {saved:?}"));
+            }
+        }
+        Ok(())
+    });
+}
+
+/// It has landed. Before the second try, others put it into the snapshot, and its file goes away: the second lands too.
+#[test]
+fn it_is_in_the_snapshot_already() {
+    every_reason(|why| {
+        for (gone, says_which, further) in [
+            (true, true, false),
+            (false, true, false),
+            (true, false, false),
+            (false, false, false),
+            (true, true, true),
+            (true, false, true),
+        ] {
+            let case = Case::new(why);
+            let bucket = Arc::clone(&case.bucket);
+            let (tell, key) = channel();
+            let run = move |key: &str| {
+                let (_, db) = open(&bucket, "app", SyncMode::Strict, |o| o.retain_txids = 1);
+                if further {
+                    db.conn().execute_batch("INSERT INTO t (v) VALUES ('more')").unwrap();
+                }
+                db.compact_and_gc().unwrap();
+                let mut objects = bucket.objects.lock().unwrap();
+                // A cleanup keeps the last commit. Once that is somebody else's, it deletes this one.
+                assert_eq!(objects.contains_key(key), !further);
+                if gone {
+                    objects.remove(key);
+                }
+                let (manifest, etag) = objects.get_mut("app/manifest.json").unwrap();
+                let mut m: serde_json::Value = serde_json::from_slice(manifest).unwrap();
+                assert!(m["last_ltx"].is_u64());
+                if !says_which {
+                    m.as_object_mut().unwrap().remove("last_ltx"); // v0.8.0 doesn't write it
+                    (*manifest, *etag) = (m.to_string().into(), "\"v0.8.0\"".into());
+                }
+                tell.send(key.to_string()).unwrap();
+            };
+            *case.node.next.lock().unwrap() = vec![Next::Others { lands: true, run: Box::new(run) }];
+            let (said, _) = case.commit(why);
+            let key = key.try_recv().map_err(|_| "it has not uploaded itself")?;
+            let there = case.bucket.objects.lock().unwrap().contains_key(&key);
+            let saved = case.saved();
+            // Without `last_ltx`, or one commit further, it can't tell its own upload from a stray one: that stays an error.
+            let knows = says_which && !further;
+            if said.is_ok() != knows || there != knows || saved != Ok(1) {
+                return Err(format!("gone: {gone}, says which: {says_which}, further: {further}: it said {said:?}, the file is there: {there}, saved: {saved:?}"));
             }
         }
         Ok(())
@@ -417,7 +484,7 @@ fn its_lease_runs_out() {
             let bucket = Arc::clone(&case.bucket);
             let kept = Arc::new(Mutex::new(None));
             let keep = Arc::clone(&kept);
-            let run = move || {
+            let run = move |_: &str| {
                 std::thread::sleep(Duration::from_millis(TTL_MS as u64 + 200));
                 set_draining(false); // the other one isn't
                 let (_, db) = open(&bucket, "app", SyncMode::Batched, |_| ());
@@ -428,7 +495,7 @@ fn its_lease_runs_out() {
                 db.conn().execute_batch("COMMIT").unwrap();
                 *keep.lock().unwrap() = Some(db);
             };
-            *case.node.next.lock().unwrap() = vec![Next::Others(Box::new(run))];
+            *case.node.next.lock().unwrap() = vec![Next::Others { lands: false, run: Box::new(run) }];
             let (said, _) = case.commit(why);
             // The other one had said OK, or says it now.
             let other = kept.lock().unwrap().take().unwrap();
