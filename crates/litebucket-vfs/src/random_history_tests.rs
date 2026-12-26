@@ -1,8 +1,11 @@
-//! Random cleanups of one history: some overlap, some are killed, some deletes fail, and now and then a commit
-//! fails and its upload stays. After each step, no commit may be gone, and a restore gives exactly the commit
-//! it was asked for, or an error.
+//! 1. Random cleanups of one history: some overlap, some are killed, some deletes fail, and now and then a commit
+//!    fails and its upload stays. After each step, no commit may be gone, and a restore gives exactly the commit
+//!    it was asked for, or an error.
+//! 2. Two or three processes write to one database, and compact in the middle of each other's uploads. Parts of
+//!    it are busy for a while and then rest. After each step, a new process has to find every row.
 //!
-//! The same 1,000 histories every time, and no new one after 20 s. To look for longer:
+//! The same histories every time. After 20 s only the first ones still run, which found the bugs we had. To look
+//! for longer:
 //! `FIRST=5000 HISTORIES=100000 SECONDS=600 cargo test --release -p litebucket-vfs --lib random_history`
 use super::*;
 use crate::ltx::encode_ltx;
@@ -39,8 +42,13 @@ struct Process {
     /// After that many uploads and deletes, others run.
     others: Mutex<Option<(u64, Others)>>,
 }
+fn etag(body: &[u8]) -> String {
+    let mut hasher = std::hash::DefaultHasher::new();
+    std::hash::Hash::hash(body, &mut hasher);
+    format!("{:016x}", std::hash::Hasher::finish(&hasher))
+}
 impl Process {
-    fn reads(bucket: &Arc<Mutex<Objects>>) -> Arc<dyn BlockingObjectStore> {
+    fn reads(bucket: &Arc<Mutex<Objects>>) -> Arc<Self> {
         Arc::new(Self { bucket: bucket.clone(), rng: Mutex::new(Rng(1)), left: Mutex::new(u64::MAX), fail: 0, others: Mutex::new(None) })
     }
     fn alive(&self, key: &str, writes: bool) -> Result<(), S3Error> {
@@ -78,18 +86,29 @@ impl BlockingObjectStore for Process {
     }
     fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
         self.alive(key, true)?;
-        let etag = format!("{:016x}", LtxHeader::decode(&body).map_or(0, |hdr| hdr.tag()));
+        let etag = etag(&body);
         self.bucket.lock().insert(key.into(), (body, etag.clone()));
         Ok(etag)
     }
     fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
-        if self.bucket.lock().contains_key(key) {
+        self.alive(key, true)?;
+        let mut objects = self.bucket.lock();
+        if objects.contains_key(key) {
             return Err(S3Error::PreconditionFailed(key.into()));
         }
-        self.put_object(key, body)
+        let etag = etag(&body);
+        objects.insert(key.into(), (body, etag.clone()));
+        Ok(etag)
     }
-    fn put_if_match(&self, key: &str, _: Vec<u8>, _: &str) -> Result<String, S3Error> {
-        Err(S3Error::PreconditionFailed(key.into())) // a cleanup never does this
+    fn put_if_match(&self, key: &str, body: Vec<u8>, before: &str) -> Result<String, S3Error> {
+        self.alive(key, true)?;
+        let mut objects = self.bucket.lock();
+        if objects.get(key).is_none_or(|(_, etag)| etag != before) {
+            return Err(S3Error::PreconditionFailed(key.into()));
+        }
+        let etag = etag(&body);
+        objects.insert(key.into(), (body, etag.clone()));
+        Ok(etag)
     }
     fn delete_object(&self, key: &str) -> Result<(), S3Error> {
         self.alive(key, true)?;
@@ -134,7 +153,7 @@ struct History {
 impl History {
     fn new() -> Self {
         let bucket = Arc::default();
-        let store: Arc<dyn BlockingObjectStore> = Process::reads(&bucket);
+        let store = Process::reads(&bucket);
         let db = S3SqliteDb::open_with_store(store, S3VfsOptions::new("f")).unwrap();
         db.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)").unwrap();
         let mut versions = BTreeMap::from([(1, Vec::new())]);
@@ -161,7 +180,7 @@ impl History {
         let (hdr, pages) = decode_ltx_pages_with_key(&self.uploads[&key(of)].0, None).unwrap();
         let pages: BTreeMap<u32, Vec<u8>> = pages.into_iter().collect();
         let body = encode_ltx(hdr.flags, hdr.page_size, hdr.commit_pages, txid, txid, at, &pages).unwrap();
-        let etag = format!("{:016x}", LtxHeader::decode(&body).unwrap().tag());
+        let etag = etag(&body);
         (key(txid), (body, etag))
     }
 }
@@ -226,7 +245,7 @@ fn cleanup(history: &Arc<History>, bucket: &Arc<Mutex<Objects>>, rng: &mut Rng, 
     let store: Arc<dyn BlockingObjectStore> =
         Arc::new(Process { bucket: bucket.clone(), rng, left: Mutex::new(left), fail, others: Mutex::new(others) });
     let _ = gc_and_rollup_ltx_history_with_config(
-        &store, "f/ltx/", "f/snapshots/", &history.manifest, cutoff, 7 * 86_400, None, false, false, config,
+        &store, "f/ltx/", "f/snapshots/", &history.manifest, Some(&[]), cutoff, 7 * 86_400, None, false, false, config,
     );
 }
 
@@ -250,14 +269,42 @@ fn check(history: &History, bucket: &Arc<Mutex<Objects>>, rng: &mut Rng) -> Resu
     Ok(())
 }
 
+fn env(name: &str, or: u64) -> u64 {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or)
+}
+/// Side by side, until all are done or the time is up. The first `at_least` always run.
+fn run_histories(name: &str, at_least: u64, histories: u64, run: impl Fn(u64) + Sync) {
+    let (first, histories) = (env("FIRST", 1), env("HISTORIES", histories));
+    let begun = Instant::now();
+    let until = begun + Duration::from_secs(env("SECONDS", 20));
+    let (next, done) = (AtomicU64::new(first), AtomicU64::new(0));
+    std::thread::scope(|scope| {
+        for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get()) {
+            scope.spawn(|| {
+                loop {
+                    let seed = next.fetch_add(1, Ordering::SeqCst);
+                    if seed >= first + histories || seed >= first + at_least && Instant::now() > until {
+                        break;
+                    }
+                    run(seed);
+                    if done.fetch_add(1, Ordering::SeqCst) + 1 == at_least {
+                        say(&format!("{name}: the first {at_least} histories took {:.1?}", begun.elapsed()));
+                    }
+                }
+            });
+        }
+    });
+    say(&format!("{name}: {} of {histories} histories in {:.1?}", done.load(Ordering::SeqCst), begun.elapsed()));
+}
+/// Into the log also if the test is green, so that one can see how far a slow machine gets.
+fn say(line: &str) {
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("{line}\n").as_bytes());
+}
+
 #[test]
 fn random_cleanups_lose_no_commit_and_change_no_point_in_time() {
-    let env = |name: &str, or: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
-    let (first, histories) = (env("FIRST", 1), env("HISTORIES", 1_000));
-    let until = Instant::now() + Duration::from_secs(env("SECONDS", 20));
     let history = Arc::new(History::new());
-    let next = AtomicU64::new(first);
-    let run = |seed: u64| {
+    run_histories("random cleanups", 100, 1_000, |seed| {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         // Quiet and busy times: from several commits in five minutes to one an hour. All of it two days ago.
         let mut at = (Utc::now().timestamp_millis() / 3_600_000 - 48) * 3_600_000;
@@ -281,18 +328,83 @@ fn random_cleanups_lose_no_commit_and_change_no_point_in_time() {
                 panic!("history {seed}: {e}\n  {}\n  left: {:?}", log.lock().join("\n  "), spans(&bucket));
             }
         }
+    });
+}
+
+/// Only 8 commits are kept, so that a part that rests soon has pieces that cleanup may delete.
+#[test]
+fn random_compactions_keep_the_current_version_whole() {
+    const ROWS: usize = 70; // about one on each page, so five chunks
+    let read = |db: &S3SqliteDb| -> rusqlite::Result<Vec<i64>> {
+        db.conn().prepare("SELECT n FROM t ORDER BY id")?.query_map([], |r| r.get(0))?.collect()
     };
-    std::thread::scope(|scope| {
-        for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get()) {
-            scope.spawn(|| {
-                loop {
-                    let seed = next.fetch_add(1, Ordering::SeqCst);
-                    if seed >= first + histories || Instant::now() > until {
-                        break;
-                    }
-                    run(seed);
+    run_histories("random compactions", 40, 60, |seed| {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let bucket = Arc::default();
+        let open = || {
+            let store = Process::reads(&bucket);
+            let opts = S3VfsOptions {
+                snapshot_chunk_pages: 16,
+                compact_every_txids: 0,
+                retain_txids: 8,
+                refresh_interval_ms: 0,
+                auto_refresh_on_lock: true,
+                write_lease: false,
+                ..S3VfsOptions::new("f")
+            };
+            (store.clone(), Arc::new(Mutex::new(S3SqliteDb::open_with_store(store, opts).unwrap())))
+        };
+        let first = open();
+        first.1.lock().conn().execute_batch(&format!(
+            "BEGIN; CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER, body TEXT);
+             WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < {ROWS})
+             INSERT INTO t SELECT i, 0, hex(zeroblob(1800)) FROM s; COMMIT"
+        )).unwrap();
+        let mut all = vec![first, open()];
+        all.extend((rng.below(3) == 0).then(open));
+        let (mut want, mut busy) = (vec![0i64; ROWS], 0);
+        let mut log = Vec::new();
+        for _ in 0..30 {
+            // Everybody follows, or they would load the database anew and know everything again.
+            all.iter().for_each(|(_, db)| drop(read(&db.lock())));
+            let who = rng.below(all.len() as u64) as usize;
+            let (store, db) = &all[who];
+            let mut then = String::new();
+            if rng.below(2) == 0 {
+                let after = rng.below(12);
+                let others: Vec<_> = (0..1 + rng.below(2)).map(|_| (who + 1 + rng.below(all.len() as u64 - 1) as usize) % all.len()).collect();
+                then = format!(", and after {after} uploads {others:?} compact");
+                let others: Vec<_> = others.into_iter().map(|i| all[i].1.clone()).collect();
+                let run = move || others.iter().for_each(|db| drop(db.lock().compact_and_gc()));
+                *store.others.lock() = Some((after, Box::new(run)));
+            }
+            if rng.below(3) == 0 {
+                busy = rng.below(5) as usize * 14;
+            }
+            let commits = 1 + rng.below(6);
+            let large = rng.below(6) == 0;
+            for i in 0..commits {
+                // A commit of more than 16 pages is larger than a chunk.
+                let one = busy + rng.below(14) as usize;
+                let rows = if large && i == 0 { let from = rng.below(40) as usize; from..from + 25 } else { one..one + 1 };
+                let sql = format!("UPDATE t SET n = n + 1 WHERE id BETWEEN {} AND {}", rows.start + 1, rows.end);
+                // It can fail if another process has cleaned up pages that it needs. Then nothing may have changed.
+                if db.lock().conn().execute_batch(&sql).is_ok() {
+                    want[rows].iter_mut().for_each(|n| *n += 1);
                 }
-            });
+            }
+            let compacts = rng.below(2) == 0;
+            if compacts {
+                let _ = db.lock().compact_and_gc();
+            }
+            *store.others.lock() = None;
+            log.push(format!("{who}: {commits} commits{}{}{then}", if large { ", one is large" } else { "" }, if compacts { ", compacts" } else { "" }));
+            let now = open();
+            match read(&now.1.lock()) {
+                Ok(rows) if rows == want => {}
+                Ok(_) => panic!("history {seed}: a new process has other rows\n  {}", log.join("\n  ")),
+                Err(e) => panic!("history {seed}: a new process can't read the database: {e}\n  {}", log.join("\n  ")),
+            }
         }
     });
 }
