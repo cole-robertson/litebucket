@@ -30,7 +30,7 @@ use crate::vfs::{
     BranchPinRecord, MAX_VIRTUAL_BRANCH_ANCESTORS, PushOptions, S3SqliteDb, S3VfsOptions, SnapshotManifest,
     VfsError, VfsStats, branch_pin_object_key, commit_version, fetch_ltx_headers_batch_pub, new_life, open_local_sqlite,
     parse_txid_from_key_pub, pull_sqlite_file_with_store_opts, push_sqlite_file_with_fork,
-    release_retired_branch_pins, validate_snapshot_manifest,
+    release_retired_branch_pins, txid_in_name, validate_snapshot_manifest,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -738,11 +738,13 @@ pub fn clone_sqlite_prefix_with_store_keys(
 
     let opts = PushOptions { force, encryption_key: dst_encryption_key, ..Default::default() };
     let push = push_sqlite_file_with_fork(Arc::clone(&store), to_prefix, &tmp_path, opts, fork)?;
-    // Cleanup keeps what it is not sure about. Here that may be the unredacted copy.
+    // Cleanup keeps what it is not sure about. Here that may be the unredacted copy, and so may a file whose name has no
+    // txid. Only the list that a cleanup leaves if it dies holds no data, and nothing ever deletes it.
     if force {
+        let old = |key: &str| !key.contains("/.retiring/") && txid_in_name(key).is_none_or(|t| t < push.txid);
         for sub in ["ltx/", "snapshots/"] {
             let objs = store.list_prefix(&format!("{dst_ps}{sub}"))?;
-            if objs.iter().any(|o| parse_txid_from_key_pub(&o.key).is_some_and(|t| t < push.txid)) {
+            if objs.iter().any(|o| old(&o.key)) {
                 return Err(VfsError::S3(S3Error::Config(format!(
                     "'{to_prefix}' now has the clone, but parts of the database it replaced are still in the bucket. Run the clone again"
                 ))));

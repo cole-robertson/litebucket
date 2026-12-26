@@ -18004,7 +18004,7 @@ mod tests {
         }
     }
 
-    /// Every form of name that a chunk or a boot pack was ever given, and the txid that went in.
+    /// Every form of name that a chunk, a boot pack or a commit was ever given, and the txid that went in.
     #[test]
     fn the_name_of_a_chunk_tells_its_txid() {
         for key in [
@@ -18013,6 +18013,9 @@ mod tests {
             "a/snapshots/chunk-000003-tx000000000000002a-01234567.ltx", // promote
             "a/snapshots/boot-000000000000002a-0123456789ab.lbp",
             "a/snapshots/c00000003-000000000000002a.ltx",
+            "a/ltx/000000000000002a.ltx",
+            "a/ltx/000000000000002a-l1-000000000000002a.ltx",
+            "a/ltx/000000000000002a-l2-000000000000002a.ltx",
             "0000000000000007/snapshots/c00000003-000000000000002a-0123456789ab.ltx", // a database with such a name
         ] {
             assert_eq!(txid_in_name(key), Some(42), "{key}");
