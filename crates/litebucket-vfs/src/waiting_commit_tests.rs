@@ -398,6 +398,75 @@ fn a_commit_long_after_the_refused_upload_fails() {
     }
 }
 
+/// X waits in its `COMMIT` for a reader, and so does `catch_up` on another thread. That goes first and loads the version
+/// that others have written. Nothing of ours is dropped, so only the generation says that X's pages are old.
+#[test]
+fn a_commit_is_not_saved_on_a_version_that_was_loaded_meanwhile() {
+    let bucket = Arc::new(Bucket::default());
+    let (_, app) = open(&bucket, batched);
+    app.conn().execute_batch(TABLES).unwrap();
+    app.conn().execute_batch(&add(20, "old", 200)).unwrap();
+    app.flush().unwrap();
+    app.conn().execute_batch("PRAGMA cache_size = 2; BEGIN IMMEDIATE").unwrap();
+    app.conn().execute_batch(&add(3, "x", 1_900)).unwrap();
+    let (_, other) = open(&bucket, |_| ());
+    other.conn().execute_batch(&add(30, "other", 200)).unwrap();
+    let (inner, reader) = (Arc::clone(&app.state.inner), usize::MAX);
+    {
+        let mut g = inner.lock();
+        assert_eq!(g.writer_lock_level, ffi::SQLITE_LOCK_EXCLUSIVE, "X has written pages already");
+        g.shared_readers.insert(reader);
+        g.snapshot_chunk_pages = 1_000; // large commits don't wait for readers
+        g.flush_max_pages = 1;
+    }
+    let x = commit(app);
+    wait_until("X waits for the reader", || inner.lock().publishing_commit);
+    {
+        // The reader is done. Who gets the lock first is chance, so this is what `catch_up` does with it.
+        let mut g = inner.lock();
+        g.shared_readers.remove(&reader);
+        assert!(g.catch_up_inner().unwrap() > 0 && !g.fenced);
+    }
+    let (said, app) = x.recv_timeout(Duration::from_secs(20)).expect("COMMIT hangs");
+    assert!(said.is_err(), "COMMIT said OK");
+    app.conn().execute_batch("ROLLBACK").unwrap();
+    can_go_on(&bucket, app.conn(), &[("after", 1), ("old", 20), ("other", 30)]);
+}
+
+/// X's `COMMIT` was refused after it had waited, and the transaction is still open. Somebody catches up, and then nothing
+/// says any more that others were first. X tries again: there is nothing left that it could save.
+#[test]
+fn a_refused_commit_does_not_say_ok_the_second_time() {
+    let Case { bucket, mut app, inner, f, go_on } = refused();
+    let x = app.open_pooled_conn().unwrap();
+    x.execute_batch("BEGIN IMMEDIATE").unwrap();
+    x.execute_batch(&add(1, "x", 20)).unwrap();
+    inner.lock().flush_max_pages = 1;
+    let (done, is_done) = channel();
+    spawn(move || done.send((x.execute_batch("COMMIT"), x)).unwrap());
+    wait_until("X commits", || inner.lock().writer_lock_level == ffi::SQLITE_LOCK_EXCLUSIVE);
+    sleep(Duration::from_millis(100)); // now it waits for F
+    go_on.send(()).unwrap();
+    let (said, x) = is_done.recv_timeout(Duration::from_secs(20)).expect("COMMIT hangs");
+    assert!(said.is_err(), "COMMIT said OK");
+    assert!(matches!(f.join().unwrap(), Err(VfsError::Fenced)), "F was not refused");
+    assert!(app.catch_up().unwrap() > 0 && !inner.lock().fenced);
+    assert!(x.execute_batch("COMMIT").is_err(), "the second COMMIT said OK, and nothing was saved");
+    let _ = x.execute_batch("ROLLBACK");
+    can_go_on(&bucket, &x, &[("after", 1), ("other", 1)]);
+}
+
+/// This connection can write again, and a new process finds exactly these rows.
+fn can_go_on(bucket: &Arc<Bucket>, c: &Connection, all: &[(&str, i64)]) {
+    c.execute_batch(&add(1, "after", 20)).unwrap();
+    c.execute_batch("PRAGMA litebucket_flush").unwrap();
+    let (_, new) = open(bucket, |_| ());
+    let ok: String = new.conn().query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+    let mut rows = new.conn().prepare("SELECT who, count(*) FROM t NOT INDEXED GROUP BY who").unwrap();
+    let rows: Vec<(String, i64)> = rows.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
+    assert_eq!((ok.as_str(), rows.iter().map(|(who, n)| (who.as_str(), *n)).collect()), ("ok", all.to_vec()));
+}
+
 /// `catch_up` loads what others have written. Whoever started to read before that may write now, on the old version:
 /// it must keep it to the end.
 #[test]

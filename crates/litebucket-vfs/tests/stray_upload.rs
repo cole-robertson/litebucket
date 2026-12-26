@@ -393,7 +393,7 @@ fn keeping_up_costs_no_extra_request() {
 /// The newest version has no upload of its own, as in a new branch: one reload, and then never again.
 #[test]
 fn the_first_commits_in_a_new_branch() {
-    let mut main = bucket();
+    let main = bucket();
     let store = |bucket: &Arc<Bucket>| Arc::new(Node { bucket: Arc::clone(bucket), who: Who::Other });
     let first = open(&main, Who::Other, STRICT, |_| ());
     first.conn().execute_batch(TABLE).unwrap();
@@ -402,9 +402,8 @@ fn the_first_commits_in_a_new_branch() {
     drop(first);
     let (from, to) = (main.prefix.clone(), format!("{}-branch", main.prefix));
     litebucket_vfs::branch_sqlite_prefix_with_store_keys(store(&main), &from, &to, None, false, None, None, true).unwrap();
-    Arc::get_mut(&mut main).unwrap().prefix = to;
-    let writer = open(&main, Who::Other, STRICT, |_| ());
-    let mut follower = open(&main, Who::Follower, STRICT, |o| o.auto_refresh_on_lock = false);
+    let writer = open(&main, Who::Other, STRICT, |o| o.prefix = to.clone());
+    let mut follower = open(&main, Who::Follower, STRICT, |o| (o.prefix, o.auto_refresh_on_lock) = (to, false));
     for i in 1..=3 {
         insert(writer.conn(), "new", i, 10).unwrap();
         main.asked.lock().unwrap().clear();
