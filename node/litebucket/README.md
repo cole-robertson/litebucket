@@ -86,6 +86,26 @@ process.on('SIGTERM', () => {
 });
 ```
 
+**On a new server, fetch the backup before your app opens the database.** Otherwise the app creates an empty one, and the replicator can upload it over your backup. Starting the replicator and waiting isn't enough: with an empty bucket, its status never says that it's done.
+
+```js
+import { existsSync } from 'node:fs';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { startReplicator } from 'litebucket';
+
+// Call it before the app opens its database. Fetches what is missing here, if there is a backup of it.
+export async function fetchBackup(dbs) {
+  const missing = dbs.filter((db) => !existsSync(db.path));
+  if (!missing.length) return;
+  const run = startReplicator({ dbs: missing, once: true });
+  while (!run.status().finished) await sleep(100);
+  const end = run.stop();
+  if (end.total_errors) throw new Error(`The backup could not be fetched: ${end.last_error}`);
+}
+```
+
+Call it first, with the same `dbs` as `startReplicator` gets later. If there is no backup yet, it just goes on. If the bucket can't be reached, the app doesn't start.
+
 ## Multi-Replica Write-Forwarding Middleware (Express / Node `http` & Hono / Fetch)
 
 Serve reads locally from the in-process S3-FIFO L1 cache (~1 µs) on every replica, automatically forward `POST`/`PUT`/`PATCH`/`DELETE` requests to the active lease holder, stamp HMAC-signed `_lb_txid` read-your-writes cookies, and fail over with zero 502s if the primary crashes:

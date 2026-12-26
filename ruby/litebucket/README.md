@@ -64,6 +64,31 @@ The replicator refuses to upload a very small database (up to 64 pages, usually 
 
 If yours is the right one, start it once with `--force-overwrite`. **That counts for all databases and all tenants until it ends, also for tenants that appear later: each new, empty one replaces its backup too.**
 
+### Moving to a new server
+
+**On a new server, let the app fetch the backup before it creates its databases.** Kamal starts the replicator only after `web` is healthy. By then, `db:prepare` has created empty databases, and the replicator uploads them over your backup. It refuses that only if the new database has less than a quarter of the backup's size. After 64 uploads, a backup that is older than 7 days is then gone for good.
+
+Put this into `bin/docker-entrypoint`, directly before `./bin/rails db:prepare`:
+
+```sh
+  # New server: fetch the backup first. Otherwise db:prepare creates empty databases, and they replace it.
+  until bundle exec ruby -rlitebucket -e 'exit %w[production production_queue production_cache production_cable].all? { |db| File.exist?("storage/#{db}.sqlite3") || !LiteBucket.prefix_exists?("litebucket/#{db}") }'; do
+    bundle exec litebucket-replicate --once
+  done
+```
+
+The app only starts if each database is there or has no backup yet. If the bucket can't be reached, the container stops and says why. In an ordinary deploy, the files are there, and `web` doesn't ask the bucket at all.
+
+- **`web` needs the keys too:** `LITEBUCKET_BUCKET`, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, for R2 or MinIO also `AWS_ENDPOINT_URL`, and `LITEBUCKET_ENCRYPTION_KEY` if you use it. In `config/deploy.yml`, put them under the `env:` that all roles share.
+- **Change the names in it** if your databases have others, or if you set `LITEBUCKET_PREFIX_ROOT` (`litebucket` by default).
+- **Raise `deploy_timeout` in `config/deploy.yml` before you move.** Kamal gives `web` 30 seconds, and fetching a large backup counts towards that.
+- **Databases in `storage/tenants/` aren't fetched.** Fetch them by hand, before the replicator starts:
+
+  ```sh
+  LITEBUCKET_REPLICATE_DBS="storage/tenants/a.sqlite3=litebucket/tenants/a,storage/tenants/b.sqlite3=litebucket/tenants/b" \
+    bundle exec litebucket-replicate --once --lock-file /tmp/tenants.lock
+  ```
+
 ---
 
 ## Ephemeral / Multi-Pod Cloud (No Persistent Disk)

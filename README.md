@@ -95,6 +95,8 @@ servers:
 
 `bundle exec litebucket-replicate` automatically discovers `/rails/storage/production.sqlite3` + dynamic `/rails/storage/tenants/*.sqlite3` (zero reboot on new tenants), coordinates zero-overlap Kamal rolling deploys via `/rails/storage/litebucket.lock` (`flock` + `O_NOFOLLOW`), streams O(delta) WAL frames every 1 s with `If-None-Match: *` split-brain fencing, rolls up immutable 5-minute L1 and 1-hour L2 frames, and guarantees RPO = 0 on `SIGTERM`.
 
+**Moving to a new server? Let the app fetch the backup before it creates its databases.** Otherwise `db:prepare` creates empty ones there, and they can replace your backup for good: [the lines for `bin/docker-entrypoint`](ruby/litebucket/README.md#moving-to-a-new-server).
+
 ### Ephemeral Cloud Containers (Zero-Disk VFS Mode)
 
 ```yaml
@@ -238,7 +240,8 @@ Or build from source: `cargo install litebucket`.
 # set an alert for litebucket_wal_prefix_failing, which says 1 for that one
 litebucket replicate /rails/storage --metrics-addr 127.0.0.1:9100 --max-lag-secs 30
 
-# Supervise an app process with zero-RPO SIGTERM drain
+# Supervise an app process with zero-RPO SIGTERM drain. On a new server, it fetches production.sqlite3 first
+# and starts the app only then
 litebucket replicate /data -- ./your-app
 
 # Run an app in Cloud VFS mode with fenced lease handoff (sets DATABASE_URL=litebucket://<prefix>)

@@ -748,11 +748,12 @@ servers:
     hosts:
       - 192.168.0.1
     cmd: bundle exec litebucket-replicate
-    env:
-      secret:
-        - LITEBUCKET_BUCKET
-        - AWS_ACCESS_KEY_ID
-        - AWS_SECRET_ACCESS_KEY`, 'yaml', 'Kamal VPS (0 scripts, 3 secrets)')}
+env:
+  secret:
+    - LITEBUCKET_BUCKET
+    - AWS_ACCESS_KEY_ID
+    - AWS_SECRET_ACCESS_KEY`, 'yaml', 'Kamal VPS (3 secrets)')}
+<p><strong>Moving to a new server? Let the app fetch the backup before it creates its databases.</strong> Otherwise <code>db:prepare</code> creates empty ones there, and they can replace your backup for good: <a href="https://github.com/cole-robertson/litebucket/blob/main/ruby/litebucket/README.md#moving-to-a-new-server">the lines for <code>bin/docker-entrypoint</code></a>.</p>
 <p><strong>Ephemeral cloud containers (zero disk):</strong> set <code>DATABASE_URL=litebucket://myapp/primary</code>, also if you write down the databases yourself as below, and let the Rails Railtie mount the in-process Cloud VFS directly (with <code>DATABASE_URL</code>, the app doesn't start if the bucket's name is missing; without it, it writes to local files without a message; skips cleanly during <code>SECRET_KEY_BASE_DUMMY=1</code> Docker builds):</p>
 ${code(`# Gemfile
 gem "litebucket", "~> ${GEM_VERSION}"
@@ -889,7 +890,7 @@ LITEBUCKET_PREVIOUS_ENCRYPTION_KEY=$OLD_KEK LITEBUCKET_ENCRYPTION_KEY=$NEW_KEK \
 ])}
 
 ${h3('kamal', 'Kamal or any VPS (CLI or Cloud VFS)')}
-<p>For non-Ruby apps on a VPS, supervise your process with one command (auto-discovers <code>production.sqlite3</code> + <code>tenants/</code> + <code>litebucket.lock</code>):</p>
+<p>For non-Ruby apps on a VPS, supervise your process with one command (auto-discovers <code>production.sqlite3</code> + <code>tenants/</code> + <code>litebucket.lock</code>). On a new server, it fetches <code>production.sqlite3</code> first and starts your app only then:</p>
 ${code(`litebucket replicate /data -- ./your-app`, 'bash')}
 <p>Or use Cloud VFS with a persistent L2 cache across restarts:</p>
 ${code(`

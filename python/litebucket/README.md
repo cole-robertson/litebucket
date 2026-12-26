@@ -128,3 +128,23 @@ with litebucket.start_replicator({"dbs": [{"path": "/data/app.sqlite3", "prefix"
 ```
 
 A `SIGTERM` doesn't leave the `with` block. In a container, stop the replicator yourself when it comes, otherwise it ends together with your app: keep what `start_replicator` returns and call its `stop()`.
+
+**On a new server, fetch the backup before your app opens the database.** Otherwise the app creates an empty one, and the replicator can upload it over your backup. Starting the replicator and waiting isn't enough: with an empty bucket, its status never says that it's done.
+
+```python
+import os, sys, time
+import litebucket
+
+def fetch_backup(dbs):
+    """Call it before the app opens its database. Fetches what is missing here, if there is a backup of it."""
+    missing = [db for db in dbs if not os.path.exists(db["path"])]
+    if missing:
+        run = litebucket.start_replicator({"dbs": missing, "once": True})
+        while not run.status()["finished"]:
+            time.sleep(0.1)
+        end = run.stop()
+        if end["total_errors"]:
+            sys.exit(f"The backup could not be fetched: {end['last_error']}")
+```
+
+Call it first, with the same `dbs` as `start_replicator` gets later. If there is no backup yet, it just goes on. If the bucket can't be reached, the app doesn't start.
