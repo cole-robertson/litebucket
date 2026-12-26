@@ -71,8 +71,8 @@ struct World {
     gates: Mutex<Vec<Arc<Gate>>>,
     log: Mutex<Vec<String>>,
     latency: Latency,
-    /// Commits of this process get a 503 until then, and are not stored.
-    outage: Mutex<Option<(&'static str, Instant)>>,
+    /// So many commits of the old process still get a 503, and are not stored.
+    failing_uploads: Mutex<usize>,
 }
 
 impl World {
@@ -86,7 +86,7 @@ impl World {
             gates: Mutex::default(),
             log: Mutex::default(),
             latency,
-            outage: Mutex::default(),
+            failing_uploads: Mutex::default(),
         });
         let weak = Arc::downgrade(&world);
         std::thread::spawn(move || {
@@ -131,14 +131,18 @@ impl World {
             let s = g.state.lock().unwrap();
             let _open = g.cv.wait_timeout_while(s, Duration::from_secs(40), |s| !s.1).unwrap();
         }
-        if req.op == "put_none"
-            && req.key.contains("/ltx/")
-            && self.outage.lock().unwrap().is_some_and(|(who, end)| req.who == who && Instant::now() < end)
-        {
+        let wait = (self.latency)(&req);
+        let fails = req.who == "old" && req.op == "put_none" && req.key.contains("/ltx/") && {
+            let mut left = self.failing_uploads.lock().unwrap();
+            let fails = *left > 0;
+            *left = left.saturating_sub(1);
+            fails
+        };
+        if fails {
+            std::thread::sleep(wait);
             self.note(&format!("{}/{} {} {} -> 503", req.who, req.thread, req.op, req.key));
             return Rep { code: 503, ..Rep::default() };
         }
-        let wait = (self.latency)(&req);
         std::thread::sleep(wait / 2);
         let rep = self.apply(&req);
         let lock = req.key.ends_with("write_lock.json").then(|| {
@@ -328,8 +332,9 @@ impl BlockingObjectStore for Remote {
 }
 
 /// As the Ruby and Laravel packages open it.
-fn options(db: &str) -> S3VfsOptions {
+fn options(db: &str, flush_interval_ms: Option<u64>) -> S3VfsOptions {
     let mut opts = S3VfsOptions::new(db);
+    opts.flush_interval_ms = flush_interval_ms.unwrap_or(opts.flush_interval_ms);
     opts.sync_mode = SyncMode::Batched;
     opts.write_lease = true;
     opts.auto_refresh_on_lock = true;
@@ -411,8 +416,10 @@ fn child() {
         let (cmd, on, tag, rest) = (next(), next(), next(), next());
         match cmd.as_str() {
             "open" => {
-                let db = S3SqliteDb::open_with_store(store.clone(), options(&on)).unwrap();
-                for n in 0..rest.parse::<usize>().unwrap() {
+                let mut numbers = rest.split(' ').map(|n| n.parse::<u64>().unwrap());
+                let connections = numbers.next().unwrap();
+                let db = S3SqliteDb::open_with_store(store.clone(), options(&on, numbers.next())).unwrap();
+                for n in 0..connections {
                     let conn = db.open_pooled_conn().unwrap();
                     let (tx, rx) = channel::<Job>();
                     conns.insert(format!("{on}{n}"), tx);
@@ -567,9 +574,13 @@ fn no_latency() -> Latency {
 
 /// The old process has the lease and three connections, the new one has just started.
 fn deploy(latency: Latency) -> (Arc<World>, Proc, Proc) {
+    deploy_with(latency, "3")
+}
+
+fn deploy_with(latency: Latency, connections: &str) -> (Arc<World>, Proc, Proc) {
     let world = World::new(latency);
     let mut old = Proc::start(&world, "old");
-    old.ask("open", "app", "open", "3");
+    old.ask("open", "app", "open", connections);
     old.must("app0", "make", "CREATE TABLE t(id INTEGER PRIMARY KEY, pad)");
     old.must("app0", "one", "INSERT INTO t VALUES(1, NULL)");
     old.must("app0", "flush", "PRAGMA litebucket_flush");
@@ -587,9 +598,9 @@ fn rows(world: &Arc<World>, db: &str) -> Vec<i64> {
 }
 
 /// Wait until everything is uploaded, then compare what said OK with what is in the bucket.
-fn verdict(name: &str, world: &Arc<World>, old: &mut Proc, new: &mut Proc, acked: &[(&str, i64, bool)]) {
+fn verdict(name: &str, world: &Arc<World>, old: Option<&mut Proc>, new: &mut Proc, acked: &[(&str, i64, bool)]) {
     let told_new = new.ask("sql", "app2", "last-flush", "PRAGMA litebucket_flush");
-    let told_old = old.ask("sql", "app2", "last-flush", "PRAGMA litebucket_flush");
+    let told_old = old.map(|old| old.ask("sql", "app2", "last-flush", "PRAGMA litebucket_flush"));
     let there = rows(world, "app");
     let lost: Vec<_> = acked.iter().filter(|(_, id, ok)| *ok && !there.contains(id)).collect();
     let said: Vec<_> = acked.iter().map(|(who, id, ok)| format!("{who}:{id}={}", if *ok { "OK" } else { "error" })).collect();
@@ -598,7 +609,7 @@ fn verdict(name: &str, world: &Arc<World>, old: &mut Proc, new: &mut Proc, acked
         "RESULT {name}: {} | {} | lost: {lost:?} | at the next flush old {}, new {}",
         if lost.is_empty() { "fine" } else { "A CONFIRMED COMMIT IS LOST" },
         said.join(" "),
-        hears(&told_old),
+        told_old.as_ref().map_or("is gone", hears),
         hears(&told_new)
     );
     if !lost.is_empty() {
@@ -632,7 +643,7 @@ fn a_transaction_begins_while_the_lease_is_given_back() {
     let a = old.ask("sql", "app0", "commit", "COMMIT");
     uploads.open();
     let b = new.heard("b", LONG).expect("HANGS: new INSERT");
-    verdict(name, &world, &mut old, &mut new, &[("old", 50, a.ok), ("new", 100, b.ok)]);
+    verdict(name, &world, Some(&mut old), &mut new, &[("old", 50, a.ok), ("new", 100, b.ok)]);
     assert!(a.ok, "the transaction has the lease, and its COMMIT failed: {a:?}");
     assert_eq!(after, claimed, "the shutdown has given away a lease that a transaction needs");
 }
@@ -656,7 +667,7 @@ fn transactions_run_while_the_lease_is_given_back() {
     uploads.open();
     look.open();
     let b = new.heard("b", LONG).expect("HANGS: new INSERT");
-    verdict(name, &world, &mut old, &mut new, &[("old", 50, a1.ok), ("old", 51, a2.ok), ("new", 100, b.ok)]);
+    verdict(name, &world, Some(&mut old), &mut new, &[("old", 50, a1.ok), ("old", 51, a2.ok), ("new", 100, b.ok)]);
     assert!(a1.ok && a2.ok, "they had the lease: {a1:?} {a2:?}");
 }
 
@@ -678,7 +689,7 @@ fn the_new_process_waits_and_a_transaction_is_open(name: &str, begin: &str) {
     if !a.ok {
         old.ask("sql", "app0", "rollback", "ROLLBACK");
     }
-    verdict(name, &world, &mut old, &mut new, &[("old", 50, a.ok), ("new", 100, b.ok)]);
+    verdict(name, &world, Some(&mut old), &mut new, &[("old", 50, a.ok), ("new", 100, b.ok)]);
 }
 
 /// The old process looks at the lease every 200 ms. It has seen that the new one asks for it when the signal comes.
@@ -711,7 +722,7 @@ fn writes_after_the_lease_is_gone(name: &str, world: &Arc<World>, mut old: Proc,
     let a = old.ask("sql", "app1", "a", "PRAGMA busy_timeout = 300; INSERT INTO t VALUES(51, NULL)");
     uploads.open();
     let c = new.heard("c", LONG).expect("HANGS: new INSERT");
-    verdict(name, world, &mut old, &mut new, &[("old", 51, a.ok), ("new", 100, b.ok), ("new", 101, c.ok)]);
+    verdict(name, world, Some(&mut old), &mut new, &[("old", 51, a.ok), ("new", 100, b.ok), ("new", 101, c.ok)]);
 }
 
 #[test]
@@ -728,27 +739,102 @@ fn the_old_process_does_not_go_on_with_a_lease_it_gave_back() {
     next_check.open();
 }
 
-/// The same, but the transaction ends in time. The check goes on to upload what waits, and the bucket answers 503.
+/// A commit that said OK waits, and the new process has asked for the lease. The shutdown's upload fails, and a
+/// handover is next in line with the same commit. The shutdown must leave the lease to it, and not to the new process.
+/// `handover_fails`: how many of its uploads fail as well. `exits`: the old process ends right after the shutdown.
+fn the_shutdowns_upload_fails_during_a_handover(name: &str, handover_fails: usize, exits: bool) {
+    let (world, mut old, mut new) = deploy_with(no_latency(), "3 0"); // it doesn't upload by itself
+    old.must("app0", "a", "INSERT INTO t VALUES(50, NULL)");
+    *world.failing_uploads.lock().unwrap() = handover_fails + 1;
+    let shutdowns = world.gate("old", "sigterm", "put_none", "/ltx/");
+    old.signal(libc::SIGTERM);
+    assert!(shutdowns.arrived(LONG));
+    let handovers = world.gate("old", "litebucket-bg", "put_none", "/ltx/");
+    new.cmd("sql", "app0", "b", "PRAGMA busy_timeout = 20000; INSERT INTO t VALUES(100, NULL)");
+    assert!(world.until(LONG, || world.lock("app").contains("\"yield_to\":\"")), "{}", world.lock("app"));
+    std::thread::sleep(Duration::from_millis(500)); // the old process looks every 200 ms
+    shutdowns.open();
+    old.heard("drained", LONG).expect("HANGS: the shutdown");
+    assert!(handovers.arrived(LONG), "no handover");
+    if exits {
+        old.cmd("exit", "", "", "");
+    }
+    std::thread::sleep(Duration::from_millis(400)); // it takes that long
+    handovers.open();
+    let b = new.heard("b", LONG).expect("HANGS: new INSERT");
+    if exits {
+        assert!(world.until(LONG, || matches!(old.child.try_wait(), Ok(Some(_)))), "HANGS: the old process doesn't end");
+    }
+    verdict(name, &world, (!exits).then_some(&mut old), &mut new, &[("old", 50, true), ("new", 100, b.ok)]);
+}
+
 #[test]
-fn the_old_process_does_not_go_on_with_a_lease_it_gave_back_during_an_outage() {
+fn a_shutdown_leaves_the_lease_to_a_handover_that_uploads() {
+    the_shutdowns_upload_fails_during_a_handover("the shutdown's upload fails during a handover", 0, false);
+}
+
+#[test]
+fn a_shutdown_leaves_the_lease_to_a_handover_that_uploads_and_the_process_exits() {
+    the_shutdowns_upload_fails_during_a_handover("the same, and the process exits", 0, true);
+}
+
+/// Nobody has given the lease back then. The next check tries again.
+#[test]
+fn a_shutdown_leaves_the_lease_to_a_handover_whose_uploads_fail_too() {
+    the_shutdowns_upload_fails_during_a_handover("the handover's uploads fail too", 2, false);
+}
+
+/// The handover doesn't upload yet, it waits for a transaction. The commit that waits needs the lease all the same.
+#[test]
+fn a_shutdown_leaves_the_lease_to_a_handover_that_waits_for_a_transaction() {
     let (world, mut old, mut new) = deploy(no_latency());
-    *world.outage.lock().unwrap() = Some(("old", Instant::now() + LONG));
-    old.must("app1", "waits", "INSERT INTO t VALUES(49, NULL)");
+    *world.failing_uploads.lock().unwrap() = usize::MAX;
+    old.must("app1", "a", "INSERT INTO t VALUES(49, NULL)");
     old.must("app0", "begin", OPEN);
-    new.cmd("sql", "app0", "b", "INSERT INTO t VALUES(100, NULL)");
+    new.cmd("sql", "app0", "b", "PRAGMA busy_timeout = 20000; INSERT INTO t VALUES(100, NULL)");
     stop_during_the_check(&world, &old);
-    let uploads = world.gate("new", "", "put_none", "/ltx/");
+    std::thread::sleep(Duration::from_millis(100));
+    *world.failing_uploads.lock().unwrap() = 0;
     old.must("app0", "rollback", "ROLLBACK");
-    let next_check = world.gate("old", "litebucket-bg", "get", "write_lock.json");
-    next_check.arrived(Duration::from_millis(1_200));
-    // The outage ends, and the commit that waited lands first.
-    *world.outage.lock().unwrap() = None;
-    let commits = || world.objects.lock().unwrap().keys().filter(|k| k.contains("/ltx/")).count();
-    let before = commits();
-    world.until(Duration::from_millis(1_500), || commits() > before);
-    uploads.open();
-    writes_after_the_lease_is_gone("the same during an outage", &world, old, new);
-    next_check.open();
+    let b = new.heard("b", LONG).expect("HANGS: new INSERT");
+    verdict("a handover waits for a transaction", &world, Some(&mut old), &mut new, &[("old", 49, true), ("new", 100, b.ok)]);
+}
+
+/// Nothing is held back: uploads take 250 ms, and the old process's fail for a while. How often is its commit gone, for
+/// each moment of the signal?
+#[test]
+fn a_shutdown_during_a_short_outage() {
+    let rounds = std::env::var("ROLLING_SWEEPS").map_or(1, |n| n.parse().unwrap());
+    let cells: Vec<(u64, u64)> = (0..rounds).flat_map(|_| [900, 1_300].into_iter().flat_map(|outage| (0..6).map(move |n| (outage, n * 100)))).collect();
+    let (next, lost) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
+    std::thread::scope(|s| {
+        for _ in 0..12 {
+            s.spawn(|| {
+                while let Some(&(outage, signal)) = cells.get(next.fetch_add(1, SeqCst)) {
+                    let upload = |r: &Req| r.op == "put_none" && r.key.contains("/ltx/");
+                    let latency: Latency = Box::new(move |r| Duration::from_millis(if upload(r) { 250 } else { 10 }));
+                    let (world, mut old, mut new) = deploy_with(latency, "3 10");
+                    *world.failing_uploads.lock().unwrap() = usize::MAX;
+                    old.must("app0", "a", "INSERT INTO t VALUES(50, NULL)");
+                    new.cmd("sql", "app0", "b", "PRAGMA busy_timeout = 20000; INSERT INTO t VALUES(100, NULL)");
+                    std::thread::sleep(Duration::from_millis(signal));
+                    old.signal(libc::SIGTERM);
+                    std::thread::sleep(Duration::from_millis(outage - signal));
+                    *world.failing_uploads.lock().unwrap() = 0;
+                    let b = new.heard("b", LONG).expect("HANGS: new INSERT");
+                    std::thread::sleep(Duration::from_millis(600));
+                    new.ask("sql", "app0", "flush", "PRAGMA litebucket_flush");
+                    let there = rows(&world, "app");
+                    if !there.contains(&50) || b.ok && !there.contains(&100) {
+                        lost.lock().unwrap().push((outage, signal));
+                    }
+                }
+            });
+        }
+    });
+    let lost = lost.into_inner().unwrap();
+    println!("RESULT a shutdown during a short outage: lost in {} of {}: {lost:?}", lost.len(), cells.len());
+    assert!(lost.is_empty(), "(length of the outage, moment of the signal) in ms: {lost:?}");
 }
 
 fn rolling_deploys(name: &str, modes: [&'static str; 3], rounds: usize, new_waits_for_the_end: bool) {
