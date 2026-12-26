@@ -198,6 +198,38 @@ fn without_the_lease_a_flush_does_not_take_the_same_change_of_another_process_fo
     the_same_change(false, false);
 }
 
+/// The others still have the lease when we come back, so the flush looks before it tries anything. There may not be a
+/// snapshot yet.
+#[test]
+fn a_flush_knows_whose_change_it_is_while_the_others_have_the_lease() {
+    for snapshot in [true, false] {
+        for ours_is_there in [true, false] {
+            let case = format!("snapshot {snapshot}, ours is there {ours_is_there}");
+            let (bucket, node, ours) = first_process(true, None);
+            if snapshot {
+                ours.compact_and_gc().unwrap();
+            }
+            assert_eq!(bucket.objects.lock().contains_key("app/manifest.json"), snapshot, "{case}");
+            ours.conn().execute_batch(ADD_ONE).unwrap();
+            *node.fault.lock() = Some(if ours_is_there { Fault::Stored } else { Fault::NotStored(Box::new(|| ())) });
+            ours.flush().unwrap_err();
+            sleep(Duration::from_millis(5));
+            lease_runs_out(&bucket, &ours);
+            let (_, theirs) = open(&bucket, true, None);
+            theirs.conn().execute_batch(ADD_ONE).unwrap();
+            theirs.flush().unwrap();
+            assert!(theirs.holds_write_lease(), "{case}");
+            let told = ours.flush();
+            assert_eq!(counter(&bucket, None), 1 + i64::from(ours_is_there), "{case}");
+            if ours_is_there {
+                assert!(told.is_ok(), "{case}: nothing is lost, and the flush says {told:?}");
+            } else {
+                assert!(matches!(told, Err(VfsError::Fenced)), "{case}: our change is gone, and the flush says {told:?}");
+            }
+        }
+    }
+}
+
 /// A `COMMIT` that uploads itself, but another flush of this process is first, and gets no answer.
 #[test]
 fn a_commit_does_not_take_the_same_change_of_another_process_for_ours() {
