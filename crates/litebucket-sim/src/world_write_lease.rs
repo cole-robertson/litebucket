@@ -194,7 +194,10 @@ fn flush_and_check(
         violations.push(format!("{label}: LOSS_NOT_REPORTED ids={gone:?}"));
     }
     durable_ids.extend(kept);
-    rolled_back_ids.extend(gone);
+    // What is on its way can land after this look. Then `Fenced` was a false alarm, which is documented.
+    if !s3.commit_on_its_way() {
+        rolled_back_ids.extend(gone);
+    }
     told
 }
 
@@ -415,8 +418,13 @@ pub fn run_write_lease_world(
                         && p.stats().staged_pages == 0 && !staged_per_node[j].is_empty() {
                             if p.was_fenced() {
                                 let there = ids_in_the_bucket(&s3);
+                                let on_its_way = s3.commit_on_its_way();
                                 for id in std::mem::take(&mut staged_per_node[j]) {
-                                    if there.contains(&id) { &mut durable_ids } else { &mut rolled_back_ids }.insert(id);
+                                    if there.contains(&id) {
+                                        durable_ids.insert(id);
+                                    } else if !on_its_way {
+                                        rolled_back_ids.insert(id);
+                                    }
                                 }
                             } else {
                                 durable_ids.extend(std::mem::take(&mut staged_per_node[j]));
