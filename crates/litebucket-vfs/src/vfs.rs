@@ -17607,6 +17607,309 @@ mod tests {
         }
     }
 
+    type Turn = Box<dyn FnOnce() + Send>;
+    /// Before the first upload to a key with this in it, others get a turn.
+    struct Held {
+        mem: Arc<MemStore>,
+        others: Mutex<Option<(&'static str, Turn)>>,
+    }
+    impl BlockingObjectStore for Held {
+        fn ensure_bucket(&self) -> Result<(), S3Error> {
+            Ok(())
+        }
+        fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
+            self.mem.get_object(key)
+        }
+        fn get_range(&self, key: &str, start: u64, end: u64) -> Result<Bytes, S3Error> {
+            self.mem.get_range(key, start, end)
+        }
+        fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+            self.mem.put_object(key, body)
+        }
+        fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+            let now = self.others.lock().take_if(|(at, _)| key.contains(*at));
+            if let Some((_, others)) = now {
+                others();
+            }
+            self.mem.put_if_none_match(key, body)
+        }
+        fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error> {
+            self.mem.put_if_match(key, body, etag)
+        }
+        fn delete_object(&self, key: &str) -> Result<(), S3Error> {
+            self.mem.delete_object(key)
+        }
+        fn list_prefix(&self, prefix: &str) -> Result<Vec<ListedObject>, S3Error> {
+            self.mem.list_prefix(prefix)
+        }
+        fn metrics_snapshot(&self) -> S3MetricsSnapshot {
+            self.mem.metrics_snapshot()
+        }
+        fn reset_metrics(&self) {}
+    }
+
+    /// Processes that share a database of six chunks, with about one row on each page.
+    struct Sharing {
+        mem: Arc<MemStore>,
+        sync_mode: SyncMode,
+        want: Vec<i64>,
+    }
+    impl Sharing {
+        fn new(sync_mode: SyncMode) -> Self {
+            let new = Self { mem: Arc::default(), sync_mode, want: vec![0; 80] };
+            new.open().conn().execute_batch(
+                "BEGIN; CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER, body TEXT);
+                 WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 80)
+                 INSERT INTO t SELECT i, 0, hex(zeroblob(1800)) FROM s; COMMIT",
+            ).unwrap();
+            new
+        }
+        fn open(&self) -> S3SqliteDb {
+            self.open_through(self.mem.clone())
+        }
+        fn open_through(&self, store: Arc<dyn BlockingObjectStore>) -> S3SqliteDb {
+            let opts = S3VfsOptions {
+                sync_mode: self.sync_mode,
+                write_lease: self.sync_mode == SyncMode::Batched,
+                write_lease_ttl_ms: 50,
+                snapshot_chunk_pages: 16,
+                compact_every_txids: 0,
+                refresh_interval_ms: 0,
+                auto_refresh_on_lock: true,
+                ..S3VfsOptions::new("sharing")
+            };
+            let db = S3SqliteDb::open_with_store(store, opts).unwrap();
+            db.conn().busy_timeout(Duration::from_secs(5)).unwrap();
+            db
+        }
+        fn rows(db: &S3SqliteDb) -> rusqlite::Result<Vec<i64>> {
+            db.conn().prepare("SELECT n FROM t ORDER BY id")?.query_map([], |r| r.get(0))?.collect()
+        }
+        /// More than 16 rows are more than one chunk of pages, so a large commit.
+        fn add(&mut self, db: &S3SqliteDb, from: usize, to: usize) {
+            assert_eq!(Self::rows(db).unwrap(), self.want);
+            db.conn().execute("UPDATE t SET n = n + 1 WHERE id BETWEEN ?1 AND ?2", [from as i64, to as i64]).unwrap();
+            db.flush().unwrap();
+            self.want[from - 1..to].iter_mut().for_each(|n| *n += 1);
+        }
+        /// Every row, for those who run and for somebody who opens the database now.
+        fn check(&self, running: &[&S3SqliteDb], case: &str, broken: &mut Vec<String>) {
+            for (i, db) in running.iter().copied().chain([&self.open()]).enumerate() {
+                match Self::rows(db) {
+                    Ok(rows) if rows == self.want => {}
+                    Ok(_) => broken.push(format!("{case}: reader {i} has other rows")),
+                    Err(e) => broken.push(format!("{case}: reader {i}: {e}")),
+                }
+            }
+        }
+    }
+
+    /// Two processes change the same chunk, and both compact. Each one gives it a name of its own, and only one of
+    /// them is in the manifest. Then the chunk rests until cleanup deletes the other one. Whoever wrote that one
+    /// must not put it into a manifest or a commit again.
+    #[test]
+    fn a_chunk_that_another_process_has_written_again_is_not_used_any_more() {
+        let mut broken = Vec::new();
+        for sync_mode in [SyncMode::Strict, SyncMode::Batched] {
+            for large_commit in [false, true] {
+                let mut db = Sharing::new(sync_mode);
+                let (a, b) = (db.open(), db.open());
+                // Different rows of the same chunk.
+                db.add(&a, 40, 40);
+                db.add(&b, 41, 41);
+                Sharing::rows(&a).unwrap();
+                a.compact_and_gc().unwrap();
+                db.add(&b, 1, 1);
+                b.compact_and_gc().unwrap();
+                // Now only the first chunk changes, for longer than commits are kept.
+                for i in 1..=80 {
+                    db.add(&b, 1, 1);
+                    Sharing::rows(&a).unwrap();
+                    match i {
+                        20 | 60 => drop(a.compact_and_gc().unwrap()),
+                        40 | 80 => drop(b.compact_and_gc().unwrap()),
+                        _ => {}
+                    }
+                }
+                if large_commit {
+                    db.add(&a, 55, 78);
+                } else {
+                    db.add(&a, 1, 1);
+                    a.compact_and_gc().unwrap();
+                }
+                db.check(&[&a, &b], &format!("{sync_mode:?}, large commit: {large_commit}"), &mut broken);
+            }
+        }
+        assert!(broken.is_empty(), "{broken:#?}");
+    }
+
+    /// The same, but the others replace and delete the chunk while the first one is in the middle of it.
+    #[test]
+    fn others_can_compact_during_a_compaction_and_a_large_commit() {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Does {
+            LargeCommit,
+            Compact,
+            CompactUnderTheLock,
+        }
+        let mut broken = Vec::new();
+        // What it does, before which upload it is held, and up to which commit the two others have followed when
+        // they compact. The first one has compacted at 3, and everybody else is at 43.
+        for (does, held_at, others) in [
+            // Before its chunks: the second one of the others deletes what the first one has replaced.
+            (Does::LargeCommit, "/snapshots/c", [30, 43]),
+            // Before the commit itself. With two at 43, the second one has just opened the database, and has nothing
+            // to swap.
+            (Does::LargeCommit, "/ltx/", [43, 0]),
+            (Does::LargeCommit, "/ltx/", [43, 43]),
+            (Does::Compact, "/snapshots/c", [30, 40]),
+            // After its chunks and before the swap.
+            (Does::Compact, "/snapshots/boot-", [30, 40]),
+            (Does::CompactUnderTheLock, "/snapshots/boot-", [30, 40]),
+        ] {
+            let mut db = Sharing::new(SyncMode::Strict);
+            let store = Arc::new(Held { mem: db.mem.clone(), others: Mutex::new(None) });
+            let a = db.open_through(store.clone());
+            let (b, c) = (Arc::new(Mutex::new(db.open())), Arc::new(Mutex::new(db.open())));
+            db.add(&a, 40, 40);
+            db.add(&b.lock(), 41, 41);
+            Sharing::rows(&a).unwrap();
+            assert_eq!(a.compact_and_gc().unwrap().manifest.snapshot_txid, 3);
+            for txid in 4..=43 {
+                db.add(&a, 1, 1);
+                for (other, until) in [&b, &c].into_iter().zip(others) {
+                    if txid <= until {
+                        Sharing::rows(&other.lock()).unwrap();
+                    }
+                }
+            }
+            if others == [43, 43] {
+                *c.lock() = db.open();
+            }
+            let ran = Arc::new(AtomicU64::new(0));
+            let turn = {
+                let (b, c, ran) = (b.clone(), c.clone(), ran.clone());
+                move || {
+                    for (other, until) in [b, c].into_iter().zip(others).filter(|(_, until)| *until > 0) {
+                        let done = other.lock().compact_and_gc().is_ok_and(|done| done.manifest.snapshot_txid == until);
+                        ran.fetch_add(u64::from(done), Ordering::SeqCst);
+                    }
+                }
+            };
+            *store.others.lock() = Some((held_at, Box::new(turn)));
+            match does {
+                Does::LargeCommit => db.add(&a, 55, 78),
+                Does::Compact => drop(a.compact_and_gc().unwrap()),
+                Does::CompactUnderTheLock => drop(a.compact().unwrap()),
+            }
+            let case = format!("{does:?}, held before {held_at}, the others at {others:?}");
+            if ran.load(Ordering::SeqCst) != others.iter().filter(|until| **until > 0).count() as u64 {
+                broken.push(format!("{case}: one of the others could not compact"));
+            }
+            db.check(&[&a, &b.lock(), &c.lock()], &case, &mut broken);
+        }
+        assert!(broken.is_empty(), "{broken:#?}");
+    }
+
+    /// Above 16 MB, `restore` in place is a large commit as well.
+    #[test]
+    fn others_can_compact_during_a_large_restore() {
+        let mem = Arc::new(MemStore::default());
+        let open = || {
+            let opts = S3VfsOptions {
+                compact_every_txids: 0,
+                refresh_interval_ms: 0,
+                auto_refresh_on_lock: true,
+                write_lease: false,
+                ..S3VfsOptions::new("restored")
+            };
+            S3SqliteDb::open_with_store(mem.clone(), opts).unwrap()
+        };
+        let read = |db: &S3SqliteDb| {
+            db.conn().query_row("SELECT sum(n), sum(length(body)) FROM t", [], |r| Ok((r.get(0)?, r.get(1)?)))
+        };
+        let add = |db: &S3SqliteDb, id: i64| {
+            read(db).unwrap();
+            db.conn().execute("UPDATE t SET n = n + 1 WHERE id = ?1", [id]).unwrap();
+        };
+        let a = open();
+        a.conn().execute_batch(
+            "BEGIN; CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER, body TEXT);
+             WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 4500)
+             INSERT INTO t SELECT i, 0, hex(zeroblob(1800)) FROM s; COMMIT",
+        ).unwrap();
+        let b = Arc::new(Mutex::new(open()));
+        // Both change the second chunk, and then it rests.
+        add(&a, 4400);
+        add(&b.lock(), 4401);
+        read(&a).unwrap();
+        a.compact_and_gc().unwrap();
+        for _ in 0..40 {
+            add(&a, 1);
+        }
+        let then: (i64, i64) = (2, 4500 * 3600);
+        assert_eq!(read(&b.lock()).unwrap(), (42, then.1));
+        let last = open();
+        let turn = move || {
+            b.lock().compact_and_gc().unwrap();
+            last.compact_and_gc().unwrap();
+        };
+        let store = Arc::new(Held { mem: mem.clone(), others: Mutex::new(Some(("/ltx/", Box::new(turn)))) });
+        crate::ops::restore_in_place_with_store(store.clone(), "restored", 3, None).unwrap();
+        assert!(store.others.lock().is_none());
+        assert_eq!(read(&open()).unwrap(), then);
+        assert_eq!(read(&a).unwrap(), then);
+    }
+
+    /// Without the live manifest nobody knows which chunks others have replaced.
+    #[test]
+    fn nothing_is_reused_or_deleted_while_the_manifest_is_unreadable() {
+        let mut db = Sharing::new(SyncMode::Strict);
+        let a = db.open();
+        db.add(&a, 40, 40);
+        a.compact_and_gc().unwrap();
+        (0..40).for_each(|_| db.add(&a, 1, 1));
+        let good = db.mem.get_object("sharing/manifest.json").unwrap().body.to_vec();
+        db.mem.put_object("sharing/manifest.json", b"{".to_vec()).unwrap();
+        let before = db.mem.list_prefix("sharing/").unwrap();
+        a.compact_and_gc().unwrap_err();
+        a.compact().unwrap_err();
+        a.conn().execute("UPDATE t SET n = n + 1 WHERE id BETWEEN 55 AND 78", []).unwrap_err();
+        let after = db.mem.list_prefix("sharing/").unwrap();
+        for obj in before {
+            assert!(after.iter().any(|o| (&o.key, &o.etag) == (&obj.key, &obj.etag)), "{} is gone", obj.key);
+        }
+        db.mem.put_object("sharing/manifest.json", good).unwrap();
+        let mut broken = Vec::new();
+        db.check(&[&a], "with the manifest again", &mut broken);
+        db.add(&a, 55, 78);
+        a.compact_and_gc().unwrap();
+        db.check(&[&a], "after a large commit and a compaction", &mut broken);
+        assert!(broken.is_empty(), "{broken:#?}");
+    }
+
+    /// What a cleanup spares, or can't delete because its process dies after the swap, goes with a later one.
+    #[test]
+    fn replaced_chunks_do_not_stay_for_good() {
+        let mut db = Sharing::new(SyncMode::Strict);
+        let a = db.open();
+        for round in 0..6 {
+            (0..40).for_each(|_| db.add(&a, 1 + 13 * round, 1 + 13 * round));
+            // Every second one swaps, and dies before its cleanup.
+            if round % 2 == 0 { drop(a.compact().unwrap()) } else { drop(a.compact_and_gc().unwrap()) }
+        }
+        (0..80).for_each(|_| db.add(&a, 1, 1));
+        a.compact_and_gc().unwrap();
+        (0..40).for_each(|_| db.add(&a, 1, 1));
+        let live = a.compact_and_gc().unwrap().manifest;
+        let left: Vec<String> = db.mem.list_prefix("sharing/snapshots/c").unwrap().into_iter().map(|o| o.key).collect();
+        let more = left.iter().filter(|key| !live.chunks.iter().any(|c| c.key == **key)).count();
+        assert!(more <= 1, "{} chunks are live, and {more} more are left: {left:#?}", live.chunks.len());
+        let mut broken = Vec::new();
+        db.check(&[&a], "at the end", &mut broken);
+        assert!(broken.is_empty(), "{broken:#?}");
+    }
+
     /// Cleanups that overlap: at the same time, one of them slow, or killed halfway. None of them fails a
     /// commit, so every point in time stays what it was, and none that is listed is refused.
     #[test]
