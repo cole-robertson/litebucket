@@ -31,6 +31,7 @@ Gem::Specification.new do |spec|
   spec.bindir        = "exe"
   spec.executables   = ["litebucket-replicate"]
   spec.require_paths = ["lib"]
-  spec.add_dependency "sqlite3", ">= 2.0"
+  # Before 2.10.2, a process never ends if one of its threads is waiting for a locked database.
+  spec.add_dependency "sqlite3", ">= 2.10.2"
   spec.add_dependency "ffi", "~> 1.17"
 end
