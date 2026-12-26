@@ -574,11 +574,12 @@ ${table(['Format', 'Example', 'Notes'], [
 ])}
 
 ${h3('key-rotation', 'Key rotation')}
+<p>Changing the key needs no downtime: with both keys set, the app reads old and new pages. Only while <code>rekey</code> runs, nothing else may write.</p>
 <ol class="steps">
-  <li><strong>Stop everything that writes to the database.</strong></li>
-  <li><strong>Re-encrypt.</strong> Put the new key in <code>LITEBUCKET_ENCRYPTION_KEY</code> and the old one in <code>LITEBUCKET_PREVIOUS_ENCRYPTION_KEY</code>, and run <code>litebucket rekey --prefix prod/main</code> (or <code>sqlite:rekey</code>). It checks <code>PRAGMA integrity_check</code>, re-encrypts every chunk under the new key at <code>head + 1</code>, and commits atomically. Add <code>--tenant-key-id acme</code> for tenant databases.</li>
-  <li><strong>Check it with only the new key.</strong> Remove <code>LITEBUCKET_PREVIOUS_ENCRYPTION_KEY</code> and run <code>litebucket verify --prefix prod/main --deep</code>. It has to end without an error.</li>
-  <li><strong>Start the app with the new key.</strong> Keep the old key until that has worked, and as long as you may want to go back to a point in time from before the rotation.</li>
+  <li><strong>Give the app both keys.</strong> Put the new key in <code>LITEBUCKET_ENCRYPTION_KEY</code> and the old one in <code>LITEBUCKET_PREVIOUS_ENCRYPTION_KEY</code>, and restart it. New writes use the new key; reads fall back to the old one.</li>
+  <li><strong>Stop the writes, and re-encrypt.</strong> Run <code>litebucket rekey --prefix prod/main</code> (or <code>sqlite:rekey</code>) with both keys set. It checks <code>PRAGMA integrity_check</code>, re-encrypts every chunk under the new key at <code>head + 1</code>, and commits atomically. Add <code>--tenant-key-id acme</code> for tenant databases. If others write meanwhile, it is refused.</li>
+  <li><strong>Check it with only the new key.</strong> Without <code>LITEBUCKET_PREVIOUS_ENCRYPTION_KEY</code>, <code>litebucket verify --prefix prod/main --deep</code> has to end without an error. Then the app can write again.</li>
+  <li><strong>Take the old key out of the app,</strong> but keep it somewhere safe as long as you may want to go back to a point in time from before the rotation.</li>
 </ol>
 `);
 

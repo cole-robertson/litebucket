@@ -80,7 +80,7 @@ Need local SQLite in dev/tests and R2 in production? Use `t.litebucket_from_env(
 - `sqlite:pitr` — read-only time-travel query at `--txid` or `--at=-10m`
 - `sqlite:restore` — non-destructive in-place PITR rollback (`head + 1`)
 - `sqlite:pull` — download a consistent local `.sqlite3` copy (live or PITR `--at` / `--txid`)
-- `sqlite:rekey` — AES-256-GCM key rotation. Stop the app's writes first, and check with `sqlite:verify` and only the new key before you remove the old one (also takes `--tenant-key-id`)
+- `sqlite:rekey` — Re-encrypts under a new key. With both keys set, the app reads old and new pages, but stop its writes while this runs, and check with `sqlite:verify` and only the new key before you remove the old one (also takes `--tenant-key-id`)
 - `sqlite:clone` — zero-download S3 `CopyObject` or redacted SQL clone
 - `sqlite:branch` — instant 1-PUT virtual CoW database branch (0 chunk copies, fail-closed parent GC pins; `--copy` to materialize via `CopyObject`, `--at`/`--txid` for PITR)
 - `sqlite:shred` — permanently delete a prefix (GDPR offboarding)

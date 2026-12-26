@@ -122,7 +122,7 @@ laravel::Application::configure()
 - `sqlite:pitr --at=-10m --sql "SELECT ..."` (or `--txid N`) — read-only time-travel query
 - `sqlite:restore --at=-10m` (or `--txid N`) — non-destructive restore at `head + 1`
 - `sqlite:pull [--prefix p] [--at=-1h] -o out.sqlite3` — download a consistent local `.sqlite3` copy
-- `sqlite:rekey [--prefix p] [--tenant-key-id t]` — AES-256-GCM key rotation. Stop the app's writes first, and check with `sqlite:verify` and only the new key before you remove the old one
+- `sqlite:rekey [--prefix p] [--tenant-key-id t]` — Re-encrypts under a new key. With both keys set, the app reads old and new pages, but stop its writes while this runs, and check with `sqlite:verify` and only the new key before you remove the old one
 - `sqlite:clone --from a --to b [--redact scrub.sql]` — zero-download S3 `CopyObject` or redacted clone
 - `sqlite:branch --from a --to b [--copy] [--at=-10m | --txid N]` — instant 1-PUT virtual CoW branch (0 chunk copies) or `--copy`/PITR branch
 - `sqlite:shred --prefix p --yes` — permanently delete every object under a prefix

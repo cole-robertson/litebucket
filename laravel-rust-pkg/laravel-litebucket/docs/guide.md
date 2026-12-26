@@ -144,7 +144,7 @@ Never pass custom `?prefix=` query parameters in `sqlite://` URLs (`sqlx-sqlite 
 ## 4. Encryption, LTX2 AAD & Per-Tenant HKDF
 
 - `LITEBUCKET_ENCRYPTION_KEY`: 64-char hex (recommended, `openssl rand -hex 32`), 44-char base64 256-bit key, or `pass:<passphrase>` (stretched with **600,000 iterations** of PBKDF2-HMAC-SHA256).
-- `LITEBUCKET_PREVIOUS_ENCRYPTION_KEY`: Old key, only needed while `sqlite:rekey` runs and to read points in time from before it.
+- `LITEBUCKET_PREVIOUS_ENCRYPTION_KEY`: The old key during a rotation: the app reads old and new pages with both keys set. Also needed for points in time from before the rotation.
 - Every 4 KB page is encrypted with AES-256-GCM + CSPRNG 12-byte random nonce and **LTX2 AAD** binding `(min_txid, max_txid, pgno, page_size, is_snapshot)` before leaving the container. Plaintext downgrade frames are rejected whenever an encryption key is configured.
 - Multi-tenant DBs derive unique per-tenant 256-bit keys via RFC 5869 HKDF-SHA256 (salt `litebucket-tenant-v1`, info `tenant:<id>`).
 - Dirty-page spill files in `/tmp` are encrypted with AES-256-GCM and created with `0600` + `O_NOFOLLOW`; secret keys and SigV4 credentials are zeroized on drop.
@@ -196,7 +196,7 @@ For standard AWS S3, only **3 variables** are required (`LITEBUCKET_BUCKET`, `AW
 - `sqlite:pitr --at=-10m --sql "SELECT ..."` (or `--txid N`) — read-only time-travel query (always use `--at=-10m` with `=`)
 - `sqlite:restore --at=-10m` (or `--txid N`) — non-destructive PITR restore committed at `head + 1`
 - `sqlite:pull [--prefix p] [--at=-1h] -o out.sqlite3` — download a consistent local `.sqlite3` copy
-- `sqlite:rekey [--prefix p] [--tenant-key-id t]` — AES-256-GCM key rotation. Stop the app's writes first, and check with `sqlite:verify` and only the new key before you remove the old one
+- `sqlite:rekey [--prefix p] [--tenant-key-id t]` — Re-encrypts under a new key. With both keys set, the app reads old and new pages, but stop its writes while this runs, and check with `sqlite:verify` and only the new key before you remove the old one
 - `sqlite:clone --from a --to b [--redact scrub.sql] [--force]` — zero-download S3 `CopyObject` or redacted clone. Clones that v0.8.0 or an older release made of a branch with a TTL still have that TTL, and `gc-branches` deletes them when it runs out. Read `litebucket gc-branches --dry-run` before every real run, and run `litebucket ttl --prefix <clone> --clear` on each clone you want to keep. Stop the apps that have it open first, and start them again afterwards: up to v0.8.0, an app that is running writes the old TTL back.
 - `sqlite:branch --from a --to b [--copy] [--at=-10m | --txid N] [--force]` — instant 1-PUT virtual CoW branch (0 chunk copies, fail-closed parent GC pins) or `--copy`/PITR branch
 - `sqlite:shred --prefix p --yes` — permanently delete every object under a prefix. An interrupted `sqlite:shred` leaves objects behind, and nothing else removes them. For a legal deletion, repeat `sqlite:shred` until it reports success. Stop every app that has the database open before you shred it, let `gc-branches` delete it, or replace it with `--force`, also with a nightly `push --force`. Start them again afterwards. A running app doesn't notice in time. It can write its old database back over the new one, or show rows of both databases in one answer, and `integrity_check` doesn't find all of that. **As long as an app runs v0.8.0 or older, stop it before a `restore` too:** it could write rows into the wrong table afterwards.
