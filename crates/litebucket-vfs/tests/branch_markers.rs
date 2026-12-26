@@ -170,3 +170,41 @@ fn the_marker_that_merge_needs_stays() {
         assert_eq!(open(&b, MAIN).conn().query_row(row, [], |r| r.get::<_, String>(0)).unwrap(), "39 dev");
     }
 }
+
+/// A branch of a branch that had nothing of its own yet. Its parent has compacted since.
+#[test]
+fn a_branch_of_a_branch_can_be_merged_into_it() {
+    for (before, after) in [(0, 5), (0, 40), (3, 5), (3, 40), (40, 40)] {
+        let b = main_db();
+        branch(&b, MAIN, DEV);
+        let dev = open(&b, DEV);
+        let change = |n: i32| (0..n).for_each(|i| assert_eq!(dev.conn().execute("UPDATE t SET a = ?1", [i]).unwrap(), 1));
+        change(before);
+        branch(&b, DEV, PREVIEW);
+        drop(sql(&b, PREVIEW, "UPDATE t SET b = 'preview'"));
+        change(after);
+        dev.compact_and_gc().unwrap();
+        drop(dev);
+        let r = merge_branch_with_store_opts(b.clone(), PREVIEW, DEV, None, None, &LogicalMergeOptions::default(), None, None);
+        assert!(r.as_ref().is_ok_and(|r| r.applied), "{before} commits before, {after} after: {r:?}");
+        let row = open(&b, DEV).conn().query_row("SELECT a || ' ' || b FROM t", [], |r| r.get::<_, String>(0)).unwrap();
+        assert_eq!(row, format!("{} preview", after - 1));
+    }
+}
+
+/// The marker that only `merge` needs doesn't stop anybody from deleting the parent.
+#[test]
+fn a_branch_that_nobody_reads_from_can_be_deleted() {
+    let b = main_db();
+    branch(&b, MAIN, DEV);
+    branch(&b, DEV, PREVIEW);
+    let preview = sql(&b, PREVIEW, "UPDATE t SET b = 'preview'");
+    assert_eq!(keys(&b, "app/dev/branches/").len(), 1);
+    shred_prefix_with_store(b.clone(), DEV).unwrap();
+    assert_eq!(keys(&b, "app/dev/"), Vec::<String>::new());
+    busy_main(&b);
+    assert!(shred_prefix_with_store(b.clone(), MAIN).is_err(), "the branch still reads from there");
+    drop(preview);
+    let row = open(&b, PREVIEW).conn().query_row("SELECT a || ' ' || b FROM t", [], |r| r.get::<_, String>(0)).unwrap();
+    assert_eq!(row, "x preview");
+}
