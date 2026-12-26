@@ -269,7 +269,7 @@ LiteBucket uses one unified **RAM-first** cache & warmup model:
 | **Small DB cold boot (144 KB LZ4 inline)** | **`42.0 ms`** (1.05 RTTs) | 1 GET, 0 Ranges, 10.4 KB |
 | **10 MB DB cold boot + first indexed query (`boot_pack`)** | **`81.2 ms`** (2.03 RTTs) | 2 GETs, 0 Ranges, 28.3 KB |
 | **4 MB cold full table scan (pipelined HTTP/2 readahead)** | **`205.6 ms`** | 7 Ranges, 4,012 KB, 0 dup bytes |
-| **Strict 1-thread leased commits (10 txns, RPO = 0)** | **`402.5 ms`** (`24.8 TPS`) | Exact 1.0 RTT/commit (2× faster than unleased) |
+| **Strict 1-thread commits (10 txns, RPO = 0), measured with `v0.8.1`** | **`803 ms`** (`12.5 TPS`) | 2 round trips/commit, with or without the write lease |
 | **Batched 8-thread commits + flush (200 txns)** | **`1,217.6 TPS`** (`164.3 ms`) | 2 S3 PUTs |
 | **Multi-core warm L1 reads (16 threads)** | **`1.12M–1.25M QPS`** | 0 S3 misses (`833K QPS` 4-thread autocommit) |
 

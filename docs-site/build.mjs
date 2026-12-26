@@ -885,7 +885,7 @@ ${table(['Workload', 'Measured (release, 40 ms WAN)', 'Network I/O'], [
   ['<strong>Small DB cold boot (144 KB LZ4 inline)</strong>', '<code>42.0 ms</code> (1.05 RTTs)', '1 GET, 0 Ranges, 10.4 KB'],
   ['<strong>10 MB DB cold boot + indexed query (<code>boot_pack</code>)</strong>', '<code>81.2 ms</code> (2.03 RTTs)', '2 GETs, 0 Ranges, 28.3 KB'],
   ['<strong>4 MB cold full table scan (pipelined HTTP/2)</strong>', '<code>205.6 ms</code>', '7 Ranges, 4,012 KB, 0 dup bytes'],
-  ['<strong>Strict 1-thread leased commits (RPO = 0)</strong>', '<code>24.8 TPS</code> (exact 1.0 RTT/commit)', '1 PUT/txn (2× faster than unleased)'],
+  ['<strong>Strict 1-thread commits (RPO = 0), measured with <code>v0.8.1</code></strong>', '<code>12.5 TPS</code> (2 round trips/commit)', '1 PUT/txn, with or without the write lease'],
   ['<strong>Batched 8-thread commits + flush (200 txns)</strong>', '<code>1,217.6 TPS</code> (<code>164.3 ms</code>)', '2 S3 PUTs'],
   ['<strong>Multi-core warm L1 reads (16 threads)</strong>', '<code>1.12M–1.25M QPS</code>', '0 S3 misses (lock-free S3-FIFO RAM)'],
   ['<strong>Instant CoW branch / Envelope KEK rotation</strong>', '<code>~50 ms</code> (1 S3 PUT)', '0 chunk copies / 0 chunks rewritten'],
