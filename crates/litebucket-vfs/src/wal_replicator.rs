@@ -4389,8 +4389,14 @@ mod tests {
             err.to_string().contains("refusing to overwrite populated remote DB"),
             "unexpected error: {err}"
         );
-        // The app may have written rows that are nowhere else.
-        assert!(err.to_string().contains("move the local file away, with its -wal and -shm,"), "{err}");
+        for way_out in [
+            // Not "delete": the app may have written rows that are nowhere else.
+            "move the local file away together with its -wal, -shm and -litebucket-pos.json: the next start restores it, \
+             unless the app creates it again first",
+            "set force_overwrite to true (command line: --force-overwrite) for one start and take it out again",
+        ] {
+            assert!(err.to_string().contains(way_out), "{err}");
+        }
         // Must KEEP refusing on subsequent retries too!
         assert!(rogue.sync_once().is_err());
 
