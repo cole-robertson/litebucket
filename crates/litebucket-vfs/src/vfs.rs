@@ -14322,8 +14322,8 @@ unsafe extern "C" fn main_write(
         if i_ofst == 0 && schema_version_of(&src).is_some_and(shifted) {
             shift_schema_version(src.to_mut(), f.schema_shift.wrapping_neg());
         }
-        if i_ofst == 0 && f.tables.is_none() {
-            f.tables = Some(None); // SQLite has made its list itself, and we haven't seen it
+        if i_ofst == 0 && f.tables != Some(tables_on_page_1(&src)) {
+            f.tables = Some(None); // SQLite has made or changed its list itself, and we haven't seen it
         }
         let mut g = state.inner.lock();
         if g.pin_txid.is_some() {
