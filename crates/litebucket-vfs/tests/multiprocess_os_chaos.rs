@@ -1051,7 +1051,9 @@ fn a_branch_from_a_revision_that_is_pruned_meanwhile_fails() {
     resume(&child);
     let out = child.wait_with_output().unwrap();
     assert!(!out.status.success(), "it made a branch that can never be merged");
-    assert!(String::from_utf8_lossy(&out.stderr).contains(&first), "{out:?}");
+    // If the file goes before the copy opens it, the error is about the copy, and names no revision.
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains(&first) || said.contains("branch copy failed: No such file"), "{out:?}");
     assert!(f.repo.branch_path(&name).is_err());
     f.assert_whole();
 }
