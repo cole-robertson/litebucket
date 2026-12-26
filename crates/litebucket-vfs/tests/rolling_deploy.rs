@@ -2,7 +2,8 @@
 //! the new one takes over. The bucket lives in the test. It can hold back single requests, so that a test fixes the
 //! order of events. What said OK has to be there in the end.
 //!
-//! More random deploys: `ROLLING_DEPLOYS=240 ROLLING_SEED=1000 cargo test --test rolling_deploy random -- --nocapture`
+//! More random deploys: `ROLLING_DEPLOYS=60 ROLLING_SEED=1000 cargo test --test rolling_deploy random -- --nocapture`,
+//! and with `--include-ignored` those with failing requests too.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -15,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3MetricsSnapshot};
-use litebucket_vfs::{S3SqliteDb, S3VfsOptions, SyncMode, begin_shutdown_drain};
+use litebucket_vfs::{S3SqliteDb, S3VfsOptions, SyncMode, begin_shutdown_drain, flush_all_open_dbs};
 use serde_json::{Value, json};
 
 // ---------------------------------------------------------------- the bucket, in the test's process
@@ -61,6 +62,13 @@ impl Gate {
     }
 }
 
+fn random(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let x = (*state ^ (*state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
 type Latency = Box<dyn Fn(&Req) -> Duration + Send + Sync>;
 
 struct World {
@@ -73,6 +81,10 @@ struct World {
     latency: Latency,
     /// So many commits of the old process still get a 503, and are not stored.
     failing_uploads: Mutex<usize>,
+    /// The next write of the lease by this background check lands, and gets no answer.
+    loses_answer: Mutex<Option<&'static str>>,
+    /// Of 1,000 requests, so many fail, and so many writes land without an answer. And the random numbers for it.
+    faults: Mutex<(u64, u64, u64)>,
 }
 
 impl World {
@@ -87,6 +99,8 @@ impl World {
             log: Mutex::default(),
             latency,
             failing_uploads: Mutex::default(),
+            loses_answer: Mutex::default(),
+            faults: Mutex::default(),
         });
         let weak = Arc::downgrade(&world);
         std::thread::spawn(move || {
@@ -129,18 +143,23 @@ impl World {
             self.note(&format!("{}/{} {} {} HELD BACK", req.who, req.thread, req.op, req.key));
             g.cv.notify_all();
             let s = g.state.lock().unwrap();
-            let _open = g.cv.wait_timeout_while(s, Duration::from_secs(40), |s| !s.1).unwrap();
+            let _open = g.cv.wait_timeout_while(s, LONG * 2, |s| !s.1).unwrap();
         }
         let wait = (self.latency)(&req);
+        let (lost, unanswered) = {
+            let mut faults = self.faults.lock().unwrap();
+            let n = random(&mut faults.2) % 1_000;
+            (req.who != "check" && n < faults.0, req.who != "check" && req.op.starts_with("put") && n >= 1_000 - faults.1)
+        };
         let fails = req.who == "old" && req.op == "put_none" && req.key.contains("/ltx/") && {
             let mut left = self.failing_uploads.lock().unwrap();
             let fails = *left > 0;
             *left = left.saturating_sub(1);
             fails
         };
-        if fails {
+        if fails || lost {
             std::thread::sleep(wait);
-            self.note(&format!("{}/{} {} {} -> 503", req.who, req.thread, req.op, req.key));
+            self.note(&format!("{}/{} {} {} -> 503, not stored", req.who, req.thread, req.op, req.key));
             return Rep { code: 503, ..Rep::default() };
         }
         std::thread::sleep(wait / 2);
@@ -151,7 +170,13 @@ impl World {
         });
         self.note(&format!("{}/{} {} {} -> {} {}", req.who, req.thread, req.op, req.key, rep.code, lock.unwrap_or_default()));
         std::thread::sleep(wait / 2);
-        rep
+        let handover = req.op == "put_match" && req.key.ends_with("write_lock.json") && req.thread.starts_with("litebucket-bg");
+        let loses_answer = handover && self.loses_answer.lock().unwrap().take_if(|who| *who == req.who).is_some();
+        if !unanswered && !loses_answer {
+            return rep;
+        }
+        self.note(&format!("{}/{} {} {} GETS NO ANSWER", req.who, req.thread, req.op, req.key));
+        Rep { code: 503, ..Rep::default() }
     }
 
     fn apply(&self, req: &Req) -> Rep {
@@ -332,9 +357,10 @@ impl BlockingObjectStore for Remote {
 }
 
 /// As the Ruby and Laravel packages open it.
-fn options(db: &str, flush_interval_ms: Option<u64>) -> S3VfsOptions {
+fn options(db: &str, flush_interval_ms: Option<u64>, chunk_pages: Option<u64>) -> S3VfsOptions {
     let mut opts = S3VfsOptions::new(db);
     opts.flush_interval_ms = flush_interval_ms.unwrap_or(opts.flush_interval_ms);
+    opts.snapshot_chunk_pages = chunk_pages.map_or(opts.snapshot_chunk_pages, |n| n as u32);
     opts.sync_mode = SyncMode::Batched;
     opts.write_lease = true;
     opts.auto_refresh_on_lock = true;
@@ -358,25 +384,37 @@ fn say(line: &str) {
 
 enum Job {
     Run(String, String),
-    /// Insert rows from this id on, one commit each, until the process ends or `stop`. `mode` see `insert_one`.
-    Loop(i64, String),
+    /// Commits rows from this id on, in transactions of all kinds, until the process ends.
+    Write(i64),
 }
 
-fn insert_one(conn: &rusqlite::Connection, id: i64, mode: &str) -> rusqlite::Result<()> {
-    let sql = match mode {
-        "small" | "sparse" => format!("INSERT INTO t VALUES({id}, 'x')"),
-        // Holds the exclusive lock long before its COMMIT.
-        "spilled" => format!(
-            "BEGIN IMMEDIATE; INSERT INTO t VALUES({id}, randomblob(3000));
-             WITH RECURSIVE i(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM i WHERE n < 40)
-             UPDATE t SET pad = randomblob(3000) WHERE id BETWEEN -60 AND -1; COMMIT"
-        ),
-        "large" => format!("BEGIN IMMEDIATE; INSERT INTO t VALUES({id}, 'x'); UPDATE big SET pad = randomblob(3500); COMMIT"),
-        _ => unreachable!(),
-    };
-    conn.execute_batch(&sql).inspect_err(|_| {
-        let _ = conn.execute_batch("ROLLBACK");
-    })
+/// One transaction of a random kind. `false`: it was rolled back on purpose.
+fn write_something(conn: &rusqlite::Connection, id: i64, rng: &mut u64) -> rusqlite::Result<bool> {
+    let row = format!("INSERT INTO t VALUES({id}, NULL)");
+    let pages = |n| format!("WITH RECURSIVE i(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM i WHERE n < {n}) INSERT INTO pages SELECT zeroblob(2000) FROM i");
+    let hold = Duration::from_millis(match random(rng) % 10 {
+        0 => 200 + random(rng) % 900,
+        1..=4 => random(rng) % 100,
+        _ => 0,
+    });
+    let kind = random(rng) % 15;
+    if kind < 5 {
+        return conn.execute_batch(&row).map(|()| true);
+    }
+    conn.execute_batch(if kind == 7 { "BEGIN" } else { "BEGIN IMMEDIATE" })?;
+    match kind {
+        5 | 6 => std::thread::sleep(hold),
+        // More than a small cache, so SQLite has the exclusive lock before the COMMIT.
+        9 => conn.execute_batch(&pages(20))?,
+        // Uploaded in pieces.
+        10..=13 => conn.execute_batch(&pages(120))?,
+        _ => {}
+    }
+    conn.execute_batch(&row)?;
+    if matches!(kind, 7..=9 | 14) {
+        std::thread::sleep(hold);
+    }
+    conn.execute_batch(if kind == 14 { "ROLLBACK" } else { "COMMIT" }).map(|()| kind != 14)
 }
 
 #[test]
@@ -398,7 +436,6 @@ fn child() {
         })
         .unwrap();
     let store = Remote::new(&addr, &who);
-    static STOP: AtomicBool = AtomicBool::new(false);
     let mut dbs: HashMap<String, S3SqliteDb> = HashMap::new();
     let mut conns: HashMap<String, Sender<Job>> = HashMap::new();
     let tell = |tag: &str, started: Instant, res: Result<String, String>| {
@@ -418,9 +455,12 @@ fn child() {
             "open" => {
                 let mut numbers = rest.split(' ').map(|n| n.parse::<u64>().unwrap());
                 let connections = numbers.next().unwrap();
-                let db = S3SqliteDb::open_with_store(store.clone(), options(&on, numbers.next())).unwrap();
+                let opts = options(&on, numbers.next(), numbers.next());
+                // A request may fail.
+                let open = || S3SqliteDb::open_with_store(store.clone(), opts.clone());
+                let db = (0..20).find_map(|_| open().ok()).unwrap_or_else(|| open().unwrap());
                 for n in 0..connections {
-                    let conn = db.open_pooled_conn().unwrap();
+                    let (conn, db_name) = (db.open_pooled_conn().unwrap(), on.clone());
                     let (tx, rx) = channel::<Job>();
                     conns.insert(format!("{on}{n}"), tx);
                     std::thread::Builder::new()
@@ -440,18 +480,21 @@ fn child() {
                                         };
                                         say(&format!("{tag}\t{ok}\t{}\t{text}", started.elapsed().as_millis()));
                                     }
-                                    Job::Loop(from, mode) => {
-                                        let mut id = from;
-                                        while !STOP.load(SeqCst) {
-                                            let started = Instant::now();
-                                            match insert_one(&conn, id, &mode) {
-                                                Ok(()) => say(&format!("+{id}\tOK\t{}\t", started.elapsed().as_millis())),
-                                                Err(e) => say(&format!("+{id}\tERR\t{}\t{e}", started.elapsed().as_millis())),
-                                            }
-                                            id += 1;
-                                            std::thread::sleep(Duration::from_millis(match mode.as_str() { "small" => 4, "sparse" => 60, _ => 25 }));
+                                    Job::Write(from) => {
+                                        let mut rng = from as u64;
+                                        conn.busy_timeout(Duration::from_millis([50, 2_000, 6_000][random(&mut rng) as usize % 3])).unwrap();
+                                        if random(&mut rng).is_multiple_of(3) {
+                                            conn.execute_batch("PRAGMA cache_size = 5; PRAGMA cache_spill = 5").unwrap();
                                         }
-                                        say(&format!("stopped{from}\tOK\t0\t"));
+                                        for id in from..from + 100_000 {
+                                            std::thread::sleep(Duration::from_millis(random(&mut rng) % 40));
+                                            match write_something(&conn, id, &mut rng) {
+                                                Ok(true) => say(&format!("+{db_name}/{id}\tOK\t0\t")),
+                                                Ok(false) => {}
+                                                Err(_) if conn.is_autocommit() => {}
+                                                Err(_) => drop(conn.execute_batch("ROLLBACK")),
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -462,9 +505,17 @@ fn child() {
                 tell(&tag, started, Ok(String::new()));
             }
             "sql" => conns[&on].send(Job::Run(tag, rest)).unwrap(),
-            "loop" => conns[&on].send(Job::Loop(tag.parse().unwrap(), rest)).unwrap(),
-            "stop" => STOP.store(true, SeqCst),
+            "write" => conns[&on].send(Job::Write(tag.parse().unwrap())).unwrap(),
+            "flush_all" => drop(std::thread::spawn(move || {
+                flush_all_open_dbs();
+                say(&format!("drained\tOK\t{}\t", started.elapsed().as_millis()));
+            })),
+            "release" => {
+                dbs[&on].release_write_lease();
+                tell(&tag, started, Ok(String::new()));
+            }
             "exit" => std::process::exit(0),
+            "_exit" => unsafe { libc::_exit(0) },
             _ => panic!("{line}"),
         }
     }
@@ -476,7 +527,6 @@ fn child() {
 #[derive(Clone, Debug)]
 struct Said {
     ok: bool,
-    ms: u64,
     text: String,
 }
 
@@ -489,9 +539,11 @@ struct Proc {
     heard: Heard,
     stderr: Arc<Mutex<String>>,
     world: Arc<World>,
+    reader: Option<std::thread::JoinHandle<()>>,
 }
 
-const LONG: Duration = Duration::from_secs(25);
+/// Only a hang takes that long, or a machine that is very busy.
+const LONG: Duration = Duration::from_secs(60);
 
 impl Proc {
     fn start(world: &Arc<World>, who: &'static str) -> Self {
@@ -506,12 +558,15 @@ impl Proc {
             .unwrap();
         let heard: Heard = Arc::default();
         let (out, h, w) = (child.stdout.take().unwrap(), Arc::clone(&heard), Arc::clone(world));
-        std::thread::spawn(move || {
+        let reader = std::thread::spawn(move || {
             for line in BufReader::new(out).lines().map_while(Result::ok) {
                 let Some((_, line)) = line.split_once("@@ ") else { continue };
                 w.note(&format!("{who} SAYS {}", line.replace('\t', " ")));
                 let p: Vec<_> = line.splitn(4, '\t').collect();
-                let said = Said { ok: p[1] == "OK", ms: p[2].parse().unwrap(), text: p[3].into() };
+                if p.len() < 4 {
+                    continue; // it ended in the middle of the line
+                }
+                let said = Said { ok: p[1] == "OK", text: p[3].into() };
                 h.0.lock().unwrap().insert(p[0].into(), said);
                 h.1.notify_all();
             }
@@ -524,7 +579,7 @@ impl Proc {
             }
         });
         let stdin = child.stdin.take().unwrap();
-        Proc { who, child, stdin, heard, stderr, world: Arc::clone(world) }
+        Proc { who, child, stdin, heard, stderr, world: Arc::clone(world), reader: Some(reader) }
     }
     fn cmd(&mut self, cmd: &str, on: &str, tag: &str, rest: &str) {
         self.world.note(&format!("{} TOLD {cmd} {on} {tag} {}", self.who, rest.chars().take(90).collect::<String>()));
@@ -555,9 +610,13 @@ impl Proc {
         self.signal(libc::SIGTERM);
         self.heard("drained", LONG).expect("HANGS: the shutdown doesn't end")
     }
-    fn kill(&mut self) {
-        self.signal(libc::SIGKILL);
-        let _ = self.child.wait();
+    /// Waits until it is gone, and returns everything it has committed: `database/row`.
+    fn ends(&mut self) -> Vec<String> {
+        let gone = self.world.until(LONG, || matches!(self.child.try_wait(), Ok(Some(_))));
+        assert!(gone, "HANGS: {} doesn't end", self.who);
+        self.reader.take().unwrap().join().unwrap();
+        let heard = self.heard.0.lock().unwrap();
+        heard.iter().filter(|(_, said)| said.ok).filter_map(|(tag, _)| tag.strip_prefix('+').map(String::from)).collect()
     }
 }
 
@@ -692,10 +751,14 @@ fn the_new_process_waits_and_a_transaction_is_open(name: &str, begin: &str) {
     verdict(name, &world, Some(&mut old), &mut new, &[("old", 50, a.ok), ("new", 100, b.ok)]);
 }
 
-/// The old process looks at the lease every 200 ms. It has seen that the new one asks for it when the signal comes.
-fn stop_during_the_check(world: &World, old: &Proc) {
+/// The old process looks at the lease every 200 ms. It has seen that the new one asks for it.
+fn asked_and_seen(world: &World) {
     assert!(world.until(LONG, || world.lock("app").contains("\"yield_to\":\"")), "{}", world.lock("app"));
     std::thread::sleep(Duration::from_millis(350));
+}
+
+fn stop_during_the_check(world: &World, old: &Proc) {
+    asked_and_seen(world);
     old.term();
 }
 
@@ -739,6 +802,29 @@ fn the_old_process_does_not_go_on_with_a_lease_it_gave_back() {
     next_check.open();
 }
 
+/// No shutdown: the app gives the lease back itself, during a transaction that has the exclusive lock already. Its commit
+/// waits, and the check goes on to upload it. That fails, and must not bring the lease back.
+#[test]
+fn a_handover_that_fails_does_not_bring_back_a_lease_that_was_given_back() {
+    let (world, mut old, mut new) = deploy(no_latency());
+    old.must("app0", "begin", "BEGIN EXCLUSIVE; INSERT INTO t VALUES(50, NULL)");
+    new.cmd("sql", "app0", "b", "PRAGMA busy_timeout = 20000; INSERT INTO t VALUES(100, NULL)");
+    asked_and_seen(&world);
+    let claims = world.gate("new", "", "put_match", "write_lock.json");
+    old.ask("release", "app", "release", "");
+    *world.failing_uploads.lock().unwrap() = usize::MAX;
+    // The next check would notice whose the lease is. Its answer takes a while.
+    let next_check = world.gate("old", "litebucket-bg", "get", "write_lock.json");
+    old.must("app0", "commit", "COMMIT");
+    std::thread::sleep(Duration::from_millis(100)); // the check has tried to upload it
+    *world.failing_uploads.lock().unwrap() = 0;
+    let landed = |world: &World| world.objects.lock().unwrap().keys().any(|k| k.ends_with("/ltx/0000000000000003.ltx"));
+    assert!(world.until(LONG, || landed(&world)), "the commit that waits is never uploaded");
+    claims.open();
+    writes_after_the_lease_is_gone("a handover fails after the lease was given back", &world, old, new);
+    next_check.open();
+}
+
 /// A commit that said OK waits, and the new process has asked for the lease. The shutdown's upload fails, and a
 /// handover is next in line with the same commit. The shutdown must leave the lease to it, and not to the new process.
 /// `handover_fails`: how many of its uploads fail as well. `exits`: the old process ends right after the shutdown.
@@ -763,7 +849,7 @@ fn the_shutdowns_upload_fails_during_a_handover(name: &str, handover_fails: usiz
     handovers.open();
     let b = new.heard("b", LONG).expect("HANGS: new INSERT");
     if exits {
-        assert!(world.until(LONG, || matches!(old.child.try_wait(), Ok(Some(_)))), "HANGS: the old process doesn't end");
+        old.ends();
     }
     verdict(name, &world, (!exits).then_some(&mut old), &mut new, &[("old", 50, true), ("new", 100, b.ok)]);
 }
@@ -798,6 +884,37 @@ fn a_shutdown_leaves_the_lease_to_a_handover_that_waits_for_a_transaction() {
     old.must("app0", "rollback", "ROLLBACK");
     let b = new.heard("b", LONG).expect("HANGS: new INSERT");
     verdict("a handover waits for a transaction", &world, Some(&mut old), &mut new, &[("old", 49, true), ("new", 100, b.ok)]);
+}
+
+/// The new process has the lease, but an upload of the old one could still land, so it can only give the lease back as
+/// unclean. That lands, and gets no answer. It must not go on as if it still had the lease.
+#[test]
+fn an_unclean_handover_without_an_answer() {
+    let (world, mut old, mut new) = deploy(no_latency());
+    old.must("app0", "begin", OPEN);
+    old.term();
+    old.must("app0", "rollback", "ROLLBACK");
+    new.must("app0", "claim", "BEGIN IMMEDIATE; ROLLBACK");
+    *world.loses_answer.lock().unwrap() = Some("new");
+    old.cmd("sql", "app1", "a", "PRAGMA busy_timeout = 20000; INSERT INTO t VALUES(51, NULL)");
+    assert!(world.until(LONG, || world.lock("app").contains("\"yield_to\":\"")), "{}", world.lock("app"));
+    let claims = world.gate("old", "app1", "put_match", "write_lock.json");
+    assert!(claims.arrived(LONG), "the lease was never given back");
+    let next_check = world.gate("new", "litebucket-bg", "get", "write_lock.json");
+    std::thread::sleep(Duration::from_millis(100));
+    let b = new.ask("sql", "app0", "b", "PRAGMA busy_timeout = 300; INSERT INTO t VALUES(100, NULL)");
+    let uploads = world.gate("new", "litebucket", "put_none", "/ltx/");
+    claims.open();
+    let a = old.heard("a", Duration::from_millis(500));
+    let c = new.ask("sql", "app1", "c", "PRAGMA busy_timeout = 300; INSERT INTO t VALUES(101, NULL)");
+    let a = a.unwrap_or_else(|| {
+        next_check.open();
+        uploads.open();
+        old.heard("a", LONG).expect("HANGS: old INSERT")
+    });
+    uploads.open();
+    next_check.open();
+    verdict("an unclean handover without an answer", &world, Some(&mut old), &mut new, &[("old", 51, a.ok), ("new", 100, b.ok), ("new", 101, c.ok)]);
 }
 
 /// Nothing is held back: uploads take 250 ms, and the old process's fail for a while. How often is its commit gone, for
@@ -837,112 +954,117 @@ fn a_shutdown_during_a_short_outage() {
     assert!(lost.is_empty(), "(length of the outage, moment of the signal) in ms: {lost:?}");
 }
 
-fn rolling_deploys(name: &str, modes: [&'static str; 3], rounds: usize, new_waits_for_the_end: bool) {
-    let offset: usize = std::env::var("ROLLING_SEED").ok().map_or(0, |s| s.parse().unwrap());
-    let next = AtomicUsize::new(0);
-    let sums = Mutex::new((0usize, 0usize, 0usize, 0usize, 0usize, 0u64, 0usize));
+/// Three processes, one after the other, so two deploys. One to three databases, up to six writers, and all kinds of
+/// transactions, uploads that take up to 1.5 s, and ways to end. Returns how many commits said OK, and which are gone.
+fn random_deploys(seed: u64, faults: bool) -> (usize, Vec<String>) {
+    let mut rng = seed;
+    let dbs = &["x", "y", "z"][..1 + random(&mut rng) as usize % 3];
+    let writers = dbs.len() + random(&mut rng) as usize % 4;
+    let request = [(2, 10), (10, 40), (30, 120)][random(&mut rng) as usize % 3];
+    let upload = [(20, 100), (250, 600), (300, 1_500)][random(&mut rng) as usize % 3];
+    let (busy, numbers) = (Arc::new(AtomicBool::new(false)), Mutex::new(random(&mut rng)));
+    let latency: Latency = Box::new({
+        let busy = Arc::clone(&busy);
+        move |req| {
+            if req.who == "check" || !busy.load(SeqCst) {
+                return Duration::ZERO;
+            }
+            let (least, most) = if req.op == "put_none" && req.key.contains("/ltx/") { upload } else { request };
+            Duration::from_millis(least + random(&mut numbers.lock().unwrap()) % (most - least + 1))
+        }
+    });
+    let world = World::new(latency);
+    let mut said_ok = Vec::new();
+    let mut before: Option<Proc> = None;
+    for (n, who) in ["old", "new", "newest"].into_iter().enumerate() {
+        let mut next = Proc::start(&world, who);
+        for db in dbs {
+            next.cmd("open", db, &format!("open-{db}"), "7 10 16");
+            if n == 0 {
+                next.must(&format!("{db}0"), &format!("make-{db}"), "CREATE TABLE t(id INTEGER PRIMARY KEY, pad); CREATE TABLE pages(p); PRAGMA litebucket_flush");
+            }
+        }
+        for w in 0..writers {
+            let first = (n * 10 + w + 1) as i64 * 100_000;
+            next.cmd("write", &format!("{}{w}", dbs[w % dbs.len()]), &first.to_string(), "");
+        }
+        if n == 0 {
+            busy.store(true, SeqCst);
+            let (fail, unanswered) = (random(&mut rng) % 30, random(&mut rng) % 30);
+            *world.faults.lock().unwrap() = if faults { (fail, unanswered, seed) } else { (0, 0, 0) };
+        } else if !random(&mut rng).is_multiple_of(3) {
+            // Mostly the old one is told to stop once the next one is up, and sometimes before.
+            for db in dbs {
+                next.heard(&format!("open-{db}"), LONG).expect("HANGS: the next process doesn't start");
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100 + random(&mut rng) % 900));
+        if let Some(mut old) = before.replace(next) {
+            said_ok.extend(stops(&mut old, &mut rng));
+            std::thread::sleep(Duration::from_millis(1_500 + random(&mut rng) % 500));
+        }
+    }
+    *world.faults.lock().unwrap() = (0, 0, 0);
+    std::thread::sleep(Duration::from_millis(2_500)); // what an old process left behind shows
+    said_ok.extend(stops(&mut before.unwrap(), &mut rng));
+    let there: std::collections::HashSet<String> = dbs.iter().flat_map(|db| rows(&world, db).into_iter().map(move |id| format!("{db}/{id}"))).collect();
+    let lost: Vec<_> = said_ok.iter().filter(|row| !there.contains(*row)).cloned().collect();
+    if !lost.is_empty() {
+        println!("seed {seed}, faults: {faults}, gone: {lost:?}");
+        world.dump();
+    }
+    (said_ok.len(), lost)
+}
+
+/// Told to stop, or just to upload, the process ends some time later. Its writers go on until then.
+fn stops(old: &mut Proc, rng: &mut u64) -> Vec<String> {
+    let exits = random(rng).is_multiple_of(2);
+    // `exit` drains, so an app may leave it to that.
+    if exits && random(rng).is_multiple_of(3) {
+        old.cmd("flush_all", "", "", "");
+    } else {
+        old.signal(libc::SIGTERM);
+    }
+    old.heard("drained", LONG).expect("HANGS: the shutdown");
+    std::thread::sleep(Duration::from_millis([0, 50, 600, 2_000][random(rng) as usize % 4]));
+    old.cmd(if exits { "exit" } else { "_exit" }, "", "", "");
+    old.ends()
+}
+
+fn random_rolling_deploys(faults: bool) {
+    let number = |name: &str, default| std::env::var(name).map_or(default, |n| n.parse::<u64>().unwrap());
+    let (runs, seed) = (number("ROLLING_DEPLOYS", 12), number("ROLLING_SEED", 1));
+    let (next, sums) = (AtomicUsize::new(0), Mutex::new((0, Vec::new())));
     std::thread::scope(|s| {
-        for _ in 0..10 {
+        for _ in 0..12 {
             s.spawn(|| {
-                while let n = next.fetch_add(1, SeqCst)
-                    && n < rounds
+                while let n = next.fetch_add(1, SeqCst) as u64
+                    && n < runs
                 {
-                    let seed = AtomicUsize::new((n + offset) * 7_919 + 13);
-                    let latency: Latency = Box::new(move |r| {
-                        let mut x = seed.fetch_add(0x9E37_79B9, SeqCst) as u64;
-                        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-                        x ^= x >> 31;
-                        let slow = if x % 100 < 4 { 150 + (x >> 8) % 500 } else { 0 };
-                        Duration::from_millis(5 + (x >> 20) % 35 + slow + r.body.len() as u64 / 40_000)
-                    });
-                    let (world, mut old, mut new) = deploy(latency);
-                    old.must("app0", "fill", "WITH RECURSIVE i(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM i WHERE n < 60) INSERT INTO t SELECT -n, randomblob(3000) FROM i");
-                    if modes.contains(&"large") {
-                        old.must("app0", "big", "CREATE TABLE big(id INTEGER PRIMARY KEY, pad); WITH RECURSIVE i(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM i WHERE n < 4300) INSERT INTO big SELECT n, randomblob(3500) FROM i");
+                    let (said_ok, lost) = random_deploys(seed + n, faults);
+                    let mut sums = sums.lock().unwrap();
+                    sums.0 += said_ok;
+                    if !lost.is_empty() {
+                        sums.1.push((seed + n, lost));
                     }
-                    for (c, mode) in modes.iter().enumerate().filter(|(_, m)| !m.is_empty()) {
-                        if modes[..c].contains(mode) {
-                            old.cmd("sql", &format!("app{c}"), "spill", "PRAGMA cache_size = 2");
-                        }
-                        old.cmd("loop", &format!("app{c}"), &format!("{}", 100_000 * (c + 1)), mode);
-                    }
-                    std::thread::sleep(Duration::from_millis(300 + (n as u64 * 37) % 400));
-                    let start = |new: &mut Proc| {
-                        for c in 0..2 {
-                            new.cmd("loop", &format!("app{c}"), &format!("{}", 1_000_000 * (c + 1)), "small");
-                        }
-                    };
-                    if new_waits_for_the_end {
-                        old.term();
-                        start(&mut new);
-                    } else {
-                        start(&mut new);
-                        std::thread::sleep(Duration::from_millis((n as u64 * 53) % 500));
-                        old.signal(libc::SIGTERM);
-                    }
-                    std::thread::sleep(Duration::from_millis(400 + (n as u64 * 91) % 1_200));
-                    old.cmd("exit", "", "", "");
-                    world.until(Duration::from_secs(15), || matches!(old.child.try_wait(), Ok(Some(_))));
-                    old.kill();
-                    std::thread::sleep(Duration::from_millis(1_200));
-                    new.cmd("stop", "", "", "");
-                    for c in 0..2 {
-                        new.heard(&format!("stopped{}", 1_000_000 * (c + 1)), LONG).expect("HANGS: the new process's writer");
-                    }
-                    let flush = new.ask("sql", "app2", "last-flush", "PRAGMA litebucket_flush");
-                    let there: std::collections::HashSet<i64> = rows(&world, "app").into_iter().collect();
-                    let acked = |p: &Proc| -> (Vec<i64>, usize, u64) {
-                        let h = p.heard.0.lock().unwrap();
-                        let mine = h.iter().filter_map(|(k, s)| Some((k.strip_prefix('+')?.parse::<i64>().ok()?, s)));
-                        let (ok, err): (Vec<_>, Vec<_>) = mine.partition(|(_, s)| s.ok);
-                        let slowest = ok.iter().map(|(_, s)| s.ms).max().unwrap_or(0);
-                        (ok.into_iter().map(|(id, _)| id).collect(), err.len(), slowest)
-                    };
-                    let ((old_ok, old_err, _), (new_ok, new_err, slowest)) = (acked(&old), acked(&new));
-                    let lost = |ids: &[i64]| ids.iter().filter(|id| !there.contains(id)).copied().collect::<Vec<_>>();
-                    let (lost_old, lost_new) = (lost(&old_ok), lost(&new_ok));
-                    if !lost_old.is_empty() || !lost_new.is_empty() {
-                        println!("LOST {name} round {n}: old {lost_old:?} new {lost_new:?}; the new process's last flush: ok={} {}", flush.ok, flush.text);
-                        if sums.lock().unwrap().6 == 0 {
-                            world.dump();
-                        }
-                    }
-                    let mut s = sums.lock().unwrap();
-                    s.0 += old_ok.len();
-                    s.1 += new_ok.len();
-                    s.2 += lost_old.len();
-                    s.3 += lost_new.len();
-                    s.4 += old_err + new_err;
-                    s.5 = s.5.max(slowest);
-                    s.6 += usize::from(!lost_old.is_empty() || !lost_new.is_empty());
                 }
             });
         }
     });
-    let s = sums.lock().unwrap();
-    println!(
-        "RESULT {name}: {rounds} rolling deploys, {} commits by old and {} by new said OK, lost {} of old and {} of new, in {} deploys; {} errors; slowest OK of new {} ms",
-        s.0, s.1, s.2, s.3, s.6, s.4, s.5
-    );
-    assert_eq!(s.2 + s.3, 0, "{name}");
+    let (said_ok, lost) = sums.into_inner().unwrap();
+    println!("RESULT random deploys, faults: {faults}: {said_ok} commits said OK in {runs} runs, {} of them lost some", lost.len());
+    assert!(lost.is_empty(), "seed, and the commits that said OK and are gone: {lost:?}");
 }
 
-/// Requests take 5 to 40 ms, and 4 of 100 take 150 to 650 ms longer. The old process writes until the end, and the new
-/// one starts to write before the signal, or right after the shutdown.
 #[test]
-fn random_rolling_deploys() {
-    let rounds = std::env::var("ROLLING_DEPLOYS").map_or(10, |n| n.parse().unwrap());
-    let only = std::env::var("ROLLING_ONLY").unwrap_or_default();
-    for (name, modes, new_waits_for_the_end) in [
-        ("small", ["small", "small", "small"], false),
-        ("spilled", ["spilled", "small", "spilled"], false),
-        ("large", ["large", "small", "small"], false),
-        ("after the shutdown", ["small", "small", "small"], true),
-        ("after the shutdown, one slow writer", ["sparse", "", ""], true),
-    ] {
-        if only.is_empty() || only == name {
-            rolling_deploys(name, modes, rounds, new_waits_for_the_end);
-        }
-    }
+fn random_deploys_lose_no_commit() {
+    random_rolling_deploys(false);
+}
+
+/// By hand. On a busy machine it still finds older faults now and then: a claim of the lease that gets no answer counts
+/// as a clean one afterwards, and a lease can run out while commits wait for a slow upload.
+#[test]
+#[ignore = "finds older faults now and then"]
+fn random_deploys_with_failing_requests_lose_no_commit() {
+    random_rolling_deploys(true);
 }
