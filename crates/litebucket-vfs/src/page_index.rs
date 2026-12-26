@@ -118,11 +118,6 @@ impl PageIndex {
         self.overlay.len()
     }
 
-    /// True if `pgno` has an incremental overlay written strictly after `txid`.
-    pub fn is_overlay_after_txid(&self, pgno: u32, txid: u64) -> bool {
-        self.overlay.get(&pgno).is_some_and(|ov| ov.txid > txid)
-    }
-
     /// Replace the O(1) dense base snapshot chunks (e.g. on cold boot, compaction, or chunk-commit).
     /// Any existing overlay entries for `txid <= max_base_txid` can be pruned via `prune_overlay_up_to_txid`.
     #[cfg(test)]

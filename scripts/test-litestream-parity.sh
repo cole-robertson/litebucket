@@ -100,7 +100,6 @@ PY
   --interval-ms 40 \
   --checkpoint-pages 12 \
   --compact-every 3 \
-  --compact-min-interval-secs 0 \
   --retain 2 \
   -- python3 -u "$WRITER_PY" "$DB_PATH" "$READY_FILE" "$COUNT_FILE" \
   >"$LOG_FILE" 2>"$TMP_DIR/replicate.stderr" &

@@ -40,7 +40,7 @@ use crate::ltx::{
     BOOT_PACK_MAX_PAGES, LTX_FLAG_INCREMENTAL, LTX_FLAG_SNAPSHOT, LTX_HEADER_SIZE, LtxHeader,
     encode_chunk_commit_ltx, encode_ltx_entries_with_key, page_checksum,
 };
-use crate::ops::discover_remote_head_info_with_store;
+use crate::ops::discover_remote_head_with_store;
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, SnapshotChunk};
 use crate::vfs::{
     DEFAULT_HOTLIST_MAX_PAGES, S3SqliteDb, S3VfsOptions, SnapshotManifest, VfsError,
@@ -125,15 +125,8 @@ pub struct WalReplicatorConfig {
     /// durably synced to S3/R2 (default `1000` ≈ 4 MB; `0` disables automatic checkpointing).
     pub checkpoint_threshold_pages: usize,
     /// Automatically compact LTX frames into snapshot chunks & run GC every N synced transactions
-    /// (default `0` in `Default::default()` for unit tests; `256` in [`Self::production`]).
+    /// (default `0` in `Default::default()` for unit tests; `64` in [`Self::production`]).
     pub compact_every_txids: u64,
-    /// Minimum wall-clock interval in seconds between periodic compactions (`0` = txid-count only;
-    /// `3600` = 1 hour in [`Self::production`] and [`Self::passive_shadow_production`]). Prevents
-    /// steady-trickle apps from rebuilding 16 MB snapshot chunks every few minutes.
-    pub compact_min_interval_secs: u64,
-    /// Hard transaction-count ceiling that overrides `compact_min_interval_secs` during heavy write
-    /// bursts so L0 LTX history never grows unbounded (`0` = disabled; `2048` in [`Self::production`]).
-    pub compact_max_txids: u64,
     /// Minimum historical LTX transactions retained across compaction GC (default `32`).
     pub retain_txids: u64,
     /// Minimum time-based PITR retention window in seconds (`0` = txid-count only).
@@ -172,8 +165,6 @@ impl Default for WalReplicatorConfig {
         Self {
             checkpoint_threshold_pages: 1000,
             compact_every_txids: 0,
-            compact_min_interval_secs: 0,
-            compact_max_txids: 0,
             retain_txids: 32,
             retain_duration_secs: 0,
             snapshot_chunk_pages: 0,
@@ -189,14 +180,11 @@ impl Default for WalReplicatorConfig {
 impl WalReplicatorConfig {
     /// Production defaults for `litebucket replicate`: controlled checkpointing every 1,000 WAL
     /// pages (~4 MB), automatic non-blocking background snapshot compaction + wall-clock L1/L2
-    /// rollup at most once per hour (after >= 256 synced transactions, or on a 2,048-txid burst
-    /// cap), and 7-day (`168h`) time-based PITR retention.
+    /// rollup every 64 synced transactions, and 7-day (`168h`) time-based PITR retention.
     pub fn production() -> Self {
         Self {
             checkpoint_threshold_pages: 1000,
-            compact_every_txids: 256,
-            compact_min_interval_secs: 3_600,
-            compact_max_txids: 2_048,
+            compact_every_txids: 64,
             retain_txids: 32,
             retain_duration_secs: 168 * 3_600,
             snapshot_chunk_pages: 0,
@@ -486,7 +474,7 @@ struct SyncedPageHashes {
     hashes: Vec<[u8; 16]>,
 }
 
-pub(crate) fn page_content_hash16(data: &[u8]) -> [u8; 16] {
+fn page_content_hash16(data: &[u8]) -> [u8; 16] {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(data);
     let mut out = [0u8; 16];
@@ -790,18 +778,12 @@ pub struct WalReplicator {
     /// competing writer's.
     unanswered_puts: Vec<PendingAmbiguousPut>,
     txids_since_compact: u64,
-    /// `(txid, payload_crc64)` of the most recent LTX object uploaded by this replicator, used to
-    /// cryptographically verify S3 matches our local SQLite snapshot before zero-egress compaction.
-    last_uploaded_ltx: Option<(u64, u64)>,
-    /// Wall-clock timestamp of the most recent completed (or startup) compaction window.
-    last_compact_at: Option<Instant>,
     /// Shared per-prefix singleflight guard ensuring at most one detached background compaction
     /// runs at a time when `config.async_compact` is enabled.
     compacting_in_flight: Arc<AtomicBool>,
     bg_compaction_count: Arc<AtomicU64>,
     bg_compacted_txid: Arc<AtomicU64>,
     bg_compact_last_err_secs: Arc<AtomicU64>,
-    local_compaction_count: Arc<AtomicU64>,
     last_reported_bg_compactions: u64,
     last_bg_compacted_txid: u64,
     /// Persistent read-only SQLite connection holding an open read-mark (`BEGIN DEFERRED; SELECT 1`)
@@ -836,7 +818,7 @@ impl Drop for WriteLockGuard {
 
 impl Drop for WalReplicator {
     fn drop(&mut self) {
-        if self.tracks_page_hashes() && self.config.persist_position {
+        if self.config.passive_shadow && self.config.persist_position {
             self.save_page_hashes();
         }
         self.release_read_mark();
@@ -869,11 +851,6 @@ impl WalReplicator {
         if config.passive_shadow {
             config.checkpoint_threshold_pages = 0;
         }
-        let last_compact_at = if config.compact_min_interval_secs > 0 {
-            Some(Instant::now())
-        } else {
-            None
-        };
         Self {
             store,
             db_path: db_path.into(),
@@ -891,13 +868,10 @@ impl WalReplicator {
             last_synced_change_counter: None,
             unanswered_puts: Vec::new(),
             txids_since_compact: 0,
-            last_uploaded_ltx: None,
-            last_compact_at,
             compacting_in_flight: Arc::new(AtomicBool::new(false)),
             bg_compaction_count: Arc::new(AtomicU64::new(0)),
             bg_compacted_txid: Arc::new(AtomicU64::new(0)),
             bg_compact_last_err_secs: Arc::new(AtomicU64::new(0)),
-            local_compaction_count: Arc::new(AtomicU64::new(0)),
             last_reported_bg_compactions: 0,
             last_bg_compacted_txid: 0,
             read_mark_conn: None,
@@ -974,10 +948,6 @@ impl WalReplicator {
         self.compaction_count + self.bg_compaction_count.load(Ordering::Acquire)
     }
 
-    pub fn local_compaction_count(&self) -> u64 {
-        self.local_compaction_count.load(Ordering::Acquire)
-    }
-
     /// True while a detached background compaction is currently running for this prefix.
     pub fn is_compacting(&self) -> bool {
         self.compacting_in_flight.load(Ordering::Acquire)
@@ -1028,12 +998,8 @@ impl WalReplicator {
         self.position_file_path().with_extension("hashes")
     }
 
-    fn tracks_page_hashes(&self) -> bool {
-        self.config.passive_shadow || self.config.compact_every_txids > 0
-    }
-
     fn save_page_hashes(&self) {
-        if !self.tracks_page_hashes() || !self.config.persist_position {
+        if !self.config.passive_shadow || !self.config.persist_position {
             return;
         }
         let Some(ref sp) = self.synced_page_hashes else {
@@ -1053,13 +1019,13 @@ impl WalReplicator {
                 prefix = %self.prefix,
                 path = %self.db_path.display(),
                 error = %e,
-                "failed to persist synced page hashes"
+                "failed to persist passive shadow page hashes"
             );
         }
     }
 
     fn try_load_page_hashes(&mut self, remote_txid: u64, remote_commit_pages: u32) {
-        if !self.tracks_page_hashes() || !self.config.persist_position || remote_txid == 0 {
+        if !self.config.passive_shadow || !self.config.persist_position || remote_txid == 0 {
             return;
         }
         let path = self.page_hashes_file_path();
@@ -1423,7 +1389,6 @@ impl WalReplicator {
             return false;
         }
         self.last_reported_bg_compactions = done_count;
-        self.last_compact_at = Some(Instant::now());
         let snap_txid = self.bg_compacted_txid.load(Ordering::Acquire);
         if snap_txid > self.last_bg_compacted_txid {
             self.last_bg_compacted_txid = snap_txid;
@@ -1434,66 +1399,12 @@ impl WalReplicator {
         true
     }
 
-    fn should_compact(&self) -> bool {
-        if self.config.compact_every_txids == 0
-            || self.txids_since_compact < self.config.compact_every_txids
-        {
-            return false;
-        }
-        if self.config.compact_min_interval_secs > 0 {
-            let hard_cap = if self.config.compact_max_txids > 0 {
-                self.config
-                    .compact_max_txids
-                    .max(self.config.compact_every_txids)
-            } else {
-                0
-            };
-            if hard_cap > 0 && self.txids_since_compact >= hard_cap {
-                return true;
-            }
-            if let Some(last) = self.last_compact_at
-                && last.elapsed() < std::time::Duration::from_secs(self.config.compact_min_interval_secs)
-            {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// Build a zero-I/O descriptor for local zero-egress compaction ONLY when we hold both the
-    /// exact LTX CRC64 and the complete 128-bit per-page digest table for `self.current_txid`.
-    ///
-    /// Performs ZERO disk I/O and opens ZERO SQLite connections on the main sync thread; the
-    /// compactor opens a short-lived `LocalSnapshot` per dirty chunk, verifies every page byte
-    /// against `expected_page_hashes`, and closes the snapshot *before* any S3 upload.
-    fn build_local_compaction_source(&self) -> Option<crate::vfs::LocalCompactionSource> {
-        let (crc_txid, expected_ltx_crc) = self.last_uploaded_ltx?;
-        if crc_txid != self.current_txid {
-            return None;
-        }
-        let sp = self.synced_page_hashes.as_ref()?;
-        if sp.txid != self.current_txid
-            || sp.hashes.len() != self.last_commit_pages as usize
-            || sp.page_size < 512
-        {
-            return None;
-        }
-        Some(crate::vfs::LocalCompactionSource {
-            db_path: self.db_path.clone(),
-            stamp_of: self.how_to_stamp(),
-            expected_txid: self.current_txid,
-            expected_ltx_crc,
-            page_size: sp.page_size,
-            commit_pages: self.last_commit_pages,
-            expected_page_hashes: sp.hashes.clone(),
-            used_local_pages: AtomicU64::new(0),
-        })
-    }
-
     fn maybe_compact(&mut self) -> bool {
         const BG_COMPACT_RETRY_BACKOFF_SECS: u64 = 30;
         let bg_completed = self.reap_bg_compaction();
-        if !self.should_compact() {
+        if self.config.compact_every_txids == 0
+            || self.txids_since_compact < self.config.compact_every_txids
+        {
             return bg_completed;
         }
 
@@ -1511,18 +1422,15 @@ impl WalReplicator {
                 return bg_completed;
             }
 
-            let local_source = self.build_local_compaction_source();
             let store = Arc::clone(&self.store);
             let prefix = self.prefix.clone();
             let encryption_key = self.encryption_key.clone();
             let retain_txids = self.config.retain_txids;
             let retain_duration_secs = self.config.retain_duration_secs;
-            let snapshot_chunk_pages = self.config.snapshot_chunk_pages;
             let in_flight = Arc::clone(&self.compacting_in_flight);
             let bg_count = Arc::clone(&self.bg_compaction_count);
             let bg_txid = Arc::clone(&self.bg_compacted_txid);
             let bg_err_secs = Arc::clone(&self.bg_compact_last_err_secs);
-            let local_count = Arc::clone(&self.local_compaction_count);
 
             let spawn_res = std::thread::Builder::new()
                 .name("litebucket-wal-compact".into())
@@ -1539,17 +1447,12 @@ impl WalReplicator {
                     opts.encryption_key = encryption_key;
                     opts.retain_txids = retain_txids;
                     opts.retain_duration_secs = retain_duration_secs;
-                    if snapshot_chunk_pages >= 4 {
-                        opts.snapshot_chunk_pages = snapshot_chunk_pages;
-                    }
-                    match S3SqliteDb::compact_prefix_with_local_source(store, opts, local_source) {
-                        Ok((report, used_local)) => {
+                    match S3SqliteDb::open_with_store(store, opts).and_then(|db| db.compact_and_gc())
+                    {
+                        Ok(report) => {
                             bg_err_secs.store(0, Ordering::Release);
                             bg_txid.fetch_max(report.manifest.snapshot_txid, Ordering::AcqRel);
                             bg_count.fetch_add(1, Ordering::AcqRel);
-                            if used_local {
-                                local_count.fetch_add(1, Ordering::AcqRel);
-                            }
                             tracing::info!(
                                 prefix = %prefix,
                                 snapshot_txid = report.manifest.snapshot_txid,
@@ -1557,7 +1460,6 @@ impl WalReplicator {
                                 deleted_ltx = report.deleted_ltx_files,
                                 rolled_up_ltx = report.rolled_up_ltx_files,
                                 deleted_snapshots = report.deleted_snapshot_files,
-                                local_source = used_local,
                                 elapsed_ms = started.elapsed().as_millis() as u64,
                                 "WalReplicator background compaction complete"
                             );
@@ -1585,26 +1487,16 @@ impl WalReplicator {
             return bg_completed;
         }
 
-        let local_source = self.build_local_compaction_source();
         let mut opts = S3VfsOptions::new(&self.prefix);
         opts.encryption_key = self.encryption_key.clone();
         opts.retain_txids = self.config.retain_txids;
         opts.retain_duration_secs = self.config.retain_duration_secs;
-        if self.config.snapshot_chunk_pages >= 4 {
-            opts.snapshot_chunk_pages = self.config.snapshot_chunk_pages;
-        }
-        match S3SqliteDb::compact_prefix_with_local_source(
-            Arc::clone(&self.store),
-            opts,
-            local_source,
-        ) {
-            Ok((_, used_local)) => {
+        match S3SqliteDb::open_with_store(Arc::clone(&self.store), opts)
+            .and_then(|db| db.compact_and_gc())
+        {
+            Ok(_) => {
                 self.txids_since_compact = 0;
                 self.compaction_count += 1;
-                self.last_compact_at = Some(Instant::now());
-                if used_local {
-                    self.local_compaction_count.fetch_add(1, Ordering::AcqRel);
-                }
                 true
             }
             Err(e) => {
@@ -1713,7 +1605,6 @@ impl WalReplicator {
             && file_stamp(&self.db_path) == landed.next_main_stamp;
         self.restarted_wal = None;
         self.txids_since_compact += 1;
-        self.last_uploaded_ltx = Some((landed.txid, landed.expected_crc));
         if landed.is_full_sync {
             self.full_sync_count += 1;
         }
@@ -1771,10 +1662,8 @@ impl WalReplicator {
         // Discover existing remote head in O(1) S3 calls if we haven't bootstrapped yet (NEVER
         // swallow S3 errors here or a transient network blip could attempt to bootstrap at txid=1!)
         if self.current_txid == 0 {
-            match discover_remote_head_info_with_store(&self.store, &self.prefix) {
-                Ok(Some(info)) => {
-                    let txid = info.txid;
-                    let commit_pages = info.commit_pages;
+            match discover_remote_head_with_store(&self.store, &self.prefix) {
+                Ok(Some((txid, commit_pages))) => {
                     // Cold-start anti-clobber guard: refuse to silently overwrite a populated
                     // remote production DB with a brand-new tiny/empty local SQLite file (e.g.
                     // fresh migrations before restore, or accidental dev laptop run).
@@ -1796,26 +1685,6 @@ impl WalReplicator {
                     }
                     self.current_txid = txid;
                     self.last_commit_pages = commit_pages;
-                    // Seed compaction backlog & wall-clock cooldown from remote `manifest.json` so
-                    // frequent container restarts never reset scheduling limits to zero.
-                    self.txids_since_compact = txid.saturating_sub(info.snapshot_txid);
-                    if self.config.compact_min_interval_secs > 0 {
-                        if info.manifest_updated_at_ms > 0 {
-                            let elapsed_ms = Utc::now()
-                                .timestamp_millis()
-                                .saturating_sub(info.manifest_updated_at_ms)
-                                .max(0) as u64;
-                            let min_ms = self.config.compact_min_interval_secs.saturating_mul(1000);
-                            self.last_compact_at = if elapsed_ms >= min_ms {
-                                None
-                            } else {
-                                Instant::now()
-                                    .checked_sub(std::time::Duration::from_millis(elapsed_ms))
-                            };
-                        } else {
-                            self.last_compact_at = None;
-                        }
-                    }
                     self.try_hydrate_from_persisted_position(txid, commit_pages, &wal_path);
                     self.try_load_page_hashes(txid, commit_pages);
                 }
@@ -1864,7 +1733,7 @@ impl WalReplicator {
                             false,
                         );
                     }
-                    let compacted = self.maybe_compact();
+                    let compacted = self.reap_bg_compaction();
                     return Ok(WalSyncReport {
                         prefix: self.prefix.clone(),
                         mode: if tail_pages > 0 { "incremental_wal" } else { "noop" }.into(),
@@ -1965,7 +1834,7 @@ impl WalReplicator {
                 self.running_wal_cksum = (hdr.cksum1, hdr.cksum2);
                 if new_frames.is_empty() {
                     self.pin_or_advance_read_mark();
-                    let compacted = self.maybe_compact();
+                    let compacted = self.reap_bg_compaction();
                     return Ok(WalSyncReport {
                         prefix: self.prefix.clone(),
                         mode: "noop".into(),
@@ -2000,7 +1869,7 @@ impl WalReplicator {
             && cur_stamp == self.last_main_mtime_and_len
             && (self.cleanly_truncated || self.last_wal_header.is_none())
         {
-            let compacted = self.maybe_compact();
+            let compacted = self.reap_bg_compaction();
             return Ok(WalSyncReport {
                 prefix: self.prefix.clone(),
                 mode: "noop".into(),
@@ -2115,7 +1984,6 @@ impl WalReplicator {
         self.last_main_mtime_and_len = pre_upload_stamp;
         self.last_synced_change_counter = latest_cc;
         self.txids_since_compact += 1;
-        self.last_uploaded_ltx = Some((next_txid, expected_crc));
         self.save_position();
         Ok((entries.len(), bytes_uploaded))
     }
@@ -2175,11 +2043,10 @@ impl WalReplicator {
 
         // For initial txid=1 without an active WAL overlay, reuse our streaming chunked pusher
         // (supports multi-GB files with 4-worker parallel upload!).
-        // Never use this shortcut when tracking per-page hashes (`passive_shadow` or periodic
-        // compaction) because `push_sqlite_file_with_store_opts` both issues
-        // `PRAGMA wal_checkpoint(TRUNCATE)` and skips populating `synced_page_hashes`; fall
-        // through to the read-only `LocalSnapshot` streaming 4-worker uploader instead.
-        if !self.tracks_page_hashes()
+        // Never use this shortcut in `passive_shadow` mode because `push_sqlite_file_with_store_opts`
+        // issues `PRAGMA wal_checkpoint(TRUNCATE)`; fall through to the 100% read-only `BEGIN DEFERRED`
+        // streaming snapshot uploader instead.
+        if !self.config.passive_shadow
             && target_txid == 1
             && parsed_wal.map(|(_, f, _)| f.is_empty()).unwrap_or(true)
         {
@@ -2369,7 +2236,6 @@ impl WalReplicator {
                 self.restarted_wal = None;
                 self.delta_reset_sync_count += 1;
                 self.txids_since_compact += 1;
-                self.last_uploaded_ltx = Some((target_txid, expected_crc));
                 self.synced_page_hashes = Some(SyncedPageHashes {
                     txid: target_txid,
                     page_size: page_size as u32,
@@ -2397,11 +2263,10 @@ impl WalReplicator {
             precomputed_hashes = Some(new_hashes);
         }
 
-        let compute_hashes_in_full_path =
-            self.tracks_page_hashes() && precomputed_hashes.is_none();
+        let compute_hashes_in_full_path = self.config.passive_shadow && precomputed_hashes.is_none();
         let mut built_hashes: Option<Vec<[u8; 16]>> = precomputed_hashes;
         let pre_upload_stamp;
-        let (bytes_uploaded, full_expected_crc) = if commit_pages <= chunk_pages {
+        let bytes_uploaded = if commit_pages <= chunk_pages {
             let entries = snapshot.read_pages(1, commit_pages)?;
             if compute_hashes_in_full_path {
                 built_hashes = Some(
@@ -2451,7 +2316,7 @@ impl WalReplicator {
                 }
                 return Err(map_put_err(e));
             }
-            (len, expected_crc)
+            len
         } else {
             // Stream 16 MB chunks (up to 4 parallel HTTP/2 workers when supported, bounded RAM
             // even on multi-GB live DBs!), emit 1-RTT `.lbp` boot_pack + `hot_page_ranges`, then
@@ -2735,7 +2600,7 @@ impl WalReplicator {
                 }
                 Err(_) => {}
             }
-            (total_uploaded, expected_crc)
+            total_uploaded
         };
 
         let pages_shipped = commit_pages as usize;
@@ -2756,7 +2621,6 @@ impl WalReplicator {
         self.restarted_wal = None;
         self.full_sync_count += 1;
         self.txids_since_compact += 1;
-        self.last_uploaded_ltx = Some((target_txid, full_expected_crc));
         if let Some(hashes) = built_hashes
             && hashes.len() == commit_pages as usize
         {
@@ -6486,1034 +6350,5 @@ mod tests {
             drop(writer);
             let _ = std::fs::remove_dir_all(&dir);
         }
-    }
-
-    /// `BlockingObjectStore` wrapper that counts exact bytes downloaded from `snapshots/` vs `ltx/`
-    /// via both `get_object` and `get_range`, so compaction-egress tests prove 0 S3 chunk downloads.
-    struct CountingCompactionStore {
-        inner: Arc<MemStore>,
-        parallel_io: bool,
-        snapshot_get_bytes: AtomicU64,
-        snapshot_get_calls: AtomicU64,
-        ltx_get_bytes: AtomicU64,
-        ltx_get_calls: AtomicU64,
-    }
-
-    impl CountingCompactionStore {
-        fn new(inner: Arc<MemStore>, parallel_io: bool) -> Self {
-            Self {
-                inner,
-                parallel_io,
-                snapshot_get_bytes: AtomicU64::new(0),
-                snapshot_get_calls: AtomicU64::new(0),
-                ltx_get_bytes: AtomicU64::new(0),
-                ltx_get_calls: AtomicU64::new(0),
-            }
-        }
-
-        fn reset_counts(&self) {
-            self.snapshot_get_bytes.store(0, Ordering::SeqCst);
-            self.snapshot_get_calls.store(0, Ordering::SeqCst);
-            self.ltx_get_bytes.store(0, Ordering::SeqCst);
-            self.ltx_get_calls.store(0, Ordering::SeqCst);
-        }
-
-        fn record_read(&self, key: &str, len: usize) {
-            if key.contains("/snapshots/") || key.starts_with("snapshots/") {
-                self.snapshot_get_bytes.fetch_add(len as u64, Ordering::SeqCst);
-                self.snapshot_get_calls.fetch_add(1, Ordering::SeqCst);
-            } else if key.contains("/ltx/") || key.starts_with("ltx/") {
-                self.ltx_get_bytes.fetch_add(len as u64, Ordering::SeqCst);
-                self.ltx_get_calls.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-
-        fn snapshot_get_bytes(&self) -> u64 {
-            self.snapshot_get_bytes.load(Ordering::SeqCst)
-        }
-
-        fn snapshot_get_calls(&self) -> u64 {
-            self.snapshot_get_calls.load(Ordering::SeqCst)
-        }
-
-        fn ltx_get_bytes(&self) -> u64 {
-            self.ltx_get_bytes.load(Ordering::SeqCst)
-        }
-    }
-
-    impl BlockingObjectStore for CountingCompactionStore {
-        fn ensure_bucket(&self) -> Result<(), S3Error> {
-            self.inner.ensure_bucket()
-        }
-        fn get_object(&self, key: &str) -> Result<litebucket_cas::ObjectData, S3Error> {
-            let res = self.inner.get_object(key)?;
-            self.record_read(key, res.body.len());
-            Ok(res)
-        }
-        fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<bytes::Bytes, S3Error> {
-            let res = self.inner.get_range(key, start, end_inclusive)?;
-            self.record_read(key, res.len());
-            Ok(res)
-        }
-        fn get_object_if_none_match(
-            &self,
-            key: &str,
-            etag: &str,
-        ) -> Result<Option<litebucket_cas::ObjectData>, S3Error> {
-            let res = self.inner.get_object_if_none_match(key, etag)?;
-            if let Some(ref payload) = res {
-                self.record_read(key, payload.body.len());
-            }
-            Ok(res)
-        }
-        fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
-            self.inner.put_object(key, body)
-        }
-        fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
-            self.inner.put_if_none_match(key, body)
-        }
-        fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error> {
-            self.inner.put_if_match(key, body, etag)
-        }
-        fn delete_object(&self, key: &str) -> Result<(), S3Error> {
-            self.inner.delete_object(key)
-        }
-        fn list_prefix(&self, prefix: &str) -> Result<Vec<litebucket_cas::ListedObject>, S3Error> {
-            self.inner.list_prefix(prefix)
-        }
-        fn metrics_snapshot(&self) -> litebucket_cas::S3MetricsSnapshot {
-            self.inner.metrics_snapshot()
-        }
-        fn reset_metrics(&self) {
-            self.inner.reset_metrics();
-        }
-        fn supports_parallel_io(&self) -> bool {
-            self.parallel_io
-        }
-    }
-
-    fn seed_multi_chunk_wal_db(db_path: &Path, row_count: i64) -> Connection {
-        let writer = open_local_sqlite(db_path).unwrap();
-        writer
-            .execute_batch(
-                "PRAGMA page_size=4096;
-                 PRAGMA journal_mode=WAL;
-                 PRAGMA wal_autocheckpoint=0;
-                 CREATE TABLE items (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);",
-            )
-            .unwrap();
-        let tx = writer.unchecked_transaction().unwrap();
-        for i in 1..=row_count {
-            let body = format!("row-{i:04}-{}", "x".repeat(2048));
-            tx.execute("INSERT INTO items VALUES (?1, ?2)", rusqlite::params![i, body])
-                .unwrap();
-        }
-        tx.commit().unwrap();
-        writer
-    }
-
-    fn assert_restored_items_match(
-        store: Arc<dyn BlockingObjectStore>,
-        prefix: &str,
-        restored: &Path,
-        enc: Option<EncryptionKey>,
-        live: &Connection,
-    ) {
-        let _ = std::fs::remove_file(restored);
-        pull_sqlite_file_with_store_opts(store, prefix, restored, None, enc).unwrap();
-        let vconn = open_local_sqlite(restored).unwrap();
-        let ic: String = vconn
-            .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(ic, "ok");
-        let fetch = |conn: &Connection| -> Vec<(i64, String)> {
-            let mut stmt = conn
-                .prepare("SELECT id, payload FROM items ORDER BY id")
-                .unwrap();
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-                .unwrap()
-                .map(|r| r.unwrap())
-                .collect()
-        };
-        assert_eq!(fetch(&vconn), fetch(live));
-    }
-
-    #[test]
-    fn zero_egress_local_compaction_avoids_s3_chunk_downloads_and_restores_identically() {
-        let dir = std::env::temp_dir().join(format!("lb-local-compact-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("app.sqlite3");
-        let restored = dir.join("restored.sqlite3");
-        let prefix = "local-compact-plain";
-
-        let writer = seed_multi_chunk_wal_db(&db_path, 120);
-        let inner = Arc::new(MemStore::default());
-        let counting = Arc::new(CountingCompactionStore::new(Arc::clone(&inner), false));
-
-        let cfg = WalReplicatorConfig {
-            checkpoint_threshold_pages: 0,
-            compact_every_txids: 4,
-            compact_min_interval_secs: 0,
-            compact_max_txids: 0,
-            retain_txids: 2,
-            retain_duration_secs: 0,
-            snapshot_chunk_pages: 16,
-            async_compact: false,
-            ..WalReplicatorConfig::default()
-        };
-        let mut rep = WalReplicator::with_config(
-            Arc::clone(&counting) as Arc<dyn BlockingObjectStore>,
-            &db_path,
-            prefix,
-            None,
-            cfg,
-        );
-        let r1 = rep.sync_once().unwrap();
-        assert_eq!(r1.txid, 1);
-        assert!(r1.commit_pages > 48, "expected multi-chunk DB (>3 chunks), got {} pages", r1.commit_pages);
-
-        counting.reset_counts();
-        for step in 1i64..=3 {
-            let target_id = step * 35;
-            writer
-                .execute(
-                    "UPDATE items SET payload = ?1 WHERE id = ?2",
-                    rusqlite::params![format!("updated-{step}-{}", "y".repeat(2048)), target_id],
-                )
-                .unwrap();
-            let r = rep.sync_once().unwrap();
-            assert_eq!(r.txid, (step + 1) as u64);
-        }
-
-        assert_eq!(rep.compaction_count(), 1, "should have compacted on txid 4");
-        assert_eq!(rep.local_compaction_count(), 1, "compaction should have used LocalSnapshot");
-        assert_eq!(
-            counting.snapshot_get_bytes(),
-            0,
-            "zero-egress local compaction must download 0 bytes from snapshots/"
-        );
-        assert_eq!(
-            counting.snapshot_get_calls(),
-            0,
-            "zero-egress local compaction must make 0 GET calls to snapshots/"
-        );
-        // 3 uncompacted incremental LTX files fetch only their 4 KB header+index window (3 × 4096 B)
-        // plus the 64 B `LtxHeader` CRC verification GET — zero snapshot chunk or page body downloads.
-        assert!(
-            counting.ltx_get_bytes() <= 16_384,
-            "expected only small LTX header/index GETs, got {} bytes",
-            counting.ltx_get_bytes()
-        );
-
-        assert_restored_items_match(
-            Arc::clone(&inner) as Arc<dyn BlockingObjectStore>,
-            prefix,
-            &restored,
-            None,
-            &writer,
-        );
-
-        drop(rep);
-        drop(writer);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn zero_egress_local_compaction_works_with_aes256_gcm_encryption() {
-        let dir = std::env::temp_dir().join(format!("lb-local-compact-enc-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("app.sqlite3");
-        let restored = dir.join("restored.sqlite3");
-        let prefix = "local-compact-enc";
-        let key = EncryptionKey::from_bytes([0x5a; 32]);
-
-        let writer = seed_multi_chunk_wal_db(&db_path, 120);
-        let inner = Arc::new(MemStore::default());
-        let counting = Arc::new(CountingCompactionStore::new(Arc::clone(&inner), false));
-
-        let cfg = WalReplicatorConfig {
-            checkpoint_threshold_pages: 0,
-            compact_every_txids: 3,
-            compact_min_interval_secs: 0,
-            compact_max_txids: 0,
-            retain_txids: 2,
-            retain_duration_secs: 0,
-            snapshot_chunk_pages: 16,
-            async_compact: false,
-            ..WalReplicatorConfig::default()
-        };
-        let mut rep = WalReplicator::with_config(
-            Arc::clone(&counting) as Arc<dyn BlockingObjectStore>,
-            &db_path,
-            prefix,
-            Some(key.clone()),
-            cfg,
-        );
-        assert_eq!(rep.sync_once().unwrap().txid, 1);
-
-        counting.reset_counts();
-        for step in 1i64..=2 {
-            writer
-                .execute(
-                    "UPDATE items SET payload = ?1 WHERE id = ?2",
-                    rusqlite::params![format!("enc-updated-{step}-{}", "z".repeat(2048)), step * 40],
-                )
-                .unwrap();
-            assert_eq!(rep.sync_once().unwrap().txid, (step + 1) as u64);
-        }
-
-        assert_eq!(rep.compaction_count(), 1);
-        assert_eq!(rep.local_compaction_count(), 1);
-        assert_eq!(
-            counting.snapshot_get_bytes(),
-            0,
-            "encrypted local compaction must download 0 bytes from snapshots/"
-        );
-
-        assert_restored_items_match(
-            Arc::clone(&inner) as Arc<dyn BlockingObjectStore>,
-            prefix,
-            &restored,
-            Some(key),
-            &writer,
-        );
-
-        drop(rep);
-        drop(writer);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn local_compaction_with_concurrent_newer_txid_reads_unchanged_from_disk_and_newer_from_s3() {
-        let dir = std::env::temp_dir().join(format!("lb-local-compact-newer-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("app.sqlite3");
-        let restored = dir.join("restored.sqlite3");
-        let prefix = "local-compact-newer";
-
-        let writer = seed_multi_chunk_wal_db(&db_path, 120);
-        let inner = Arc::new(MemStore::default());
-        let counting = Arc::new(CountingCompactionStore::new(Arc::clone(&inner), false));
-
-        let cfg = WalReplicatorConfig {
-            checkpoint_threshold_pages: 0,
-            compact_every_txids: 100,
-            retain_txids: 2,
-            retain_duration_secs: 0,
-            snapshot_chunk_pages: 16,
-            async_compact: false,
-            ..WalReplicatorConfig::default()
-        };
-        let mut rep = WalReplicator::with_config(
-            Arc::clone(&counting) as Arc<dyn BlockingObjectStore>,
-            &db_path,
-            prefix,
-            None,
-            cfg,
-        );
-        assert_eq!(rep.sync_once().unwrap().txid, 1);
-
-        // txid = 2: update row 10, then build a verified LocalCompactionSource at txid = 2.
-        writer
-            .execute(
-                "UPDATE items SET payload = ?1 WHERE id = 10",
-                rusqlite::params![format!("at-tx2-{}", "a".repeat(2048))],
-            )
-            .unwrap();
-        assert_eq!(rep.sync_once().unwrap().txid, 2);
-        let local_at_t2 = rep
-            .build_local_compaction_source()
-            .expect("must build verified LocalCompactionSource at txid=2");
-        assert_eq!(local_at_t2.expected_txid, 2);
-
-        // txid = 3: concurrent write arrives AFTER local_at_t2 was captured, touching row 10 and
-        // adding row 121. Compaction opens S3 at txid=3 while holding local_at_t2.
-        writer
-            .execute(
-                "UPDATE items SET payload = ?1 WHERE id = 10",
-                rusqlite::params![format!("at-tx3-{}", "b".repeat(2048))],
-            )
-            .unwrap();
-        writer
-            .execute(
-                "INSERT INTO items VALUES (121, ?1)",
-                rusqlite::params![format!("new-tx3-{}", "c".repeat(2048))],
-            )
-            .unwrap();
-        assert_eq!(rep.sync_once().unwrap().txid, 3);
-
-        counting.reset_counts();
-        let mut opts = S3VfsOptions::new(prefix);
-        opts.snapshot_chunk_pages = 16;
-        opts.retain_txids = 2;
-        opts.retain_duration_secs = 0;
-        let (report, used_local) = S3SqliteDb::compact_prefix_with_local_source(
-            Arc::clone(&counting) as Arc<dyn BlockingObjectStore>,
-            opts,
-            Some(local_at_t2),
-        )
-        .unwrap();
-        assert!(used_local, "compaction at txid=3 must still use local_at_t2 for clean pages");
-        assert_eq!(report.manifest.snapshot_txid, 3);
-        assert_eq!(
-            counting.snapshot_get_bytes(),
-            0,
-            "unchanged pages must come from local_at_t2 with 0 bytes downloaded from snapshots/"
-        );
-
-        assert_restored_items_match(
-            Arc::clone(&inner) as Arc<dyn BlockingObjectStore>,
-            prefix,
-            &restored,
-            None,
-            &writer,
-        );
-
-        drop(rep);
-        drop(writer);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn local_compaction_fails_closed_to_s3_on_crc_mismatch() {
-        let dir = std::env::temp_dir().join(format!("lb-local-compact-crc-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("app.sqlite3");
-        let restored = dir.join("restored.sqlite3");
-        let prefix = "local-compact-crc";
-
-        let writer = seed_multi_chunk_wal_db(&db_path, 120);
-        let inner = Arc::new(MemStore::default());
-        let counting = Arc::new(CountingCompactionStore::new(Arc::clone(&inner), false));
-
-        let cfg = WalReplicatorConfig {
-            checkpoint_threshold_pages: 0,
-            compact_every_txids: 100,
-            retain_txids: 2,
-            retain_duration_secs: 0,
-            snapshot_chunk_pages: 16,
-            async_compact: false,
-            ..WalReplicatorConfig::default()
-        };
-        let mut rep = WalReplicator::with_config(
-            Arc::clone(&counting) as Arc<dyn BlockingObjectStore>,
-            &db_path,
-            prefix,
-            None,
-            cfg,
-        );
-        assert_eq!(rep.sync_once().unwrap().txid, 1);
-
-        writer
-            .execute(
-                "UPDATE items SET payload = ?1 WHERE id = 20",
-                rusqlite::params![format!("crc-test-{}", "d".repeat(2048))],
-            )
-            .unwrap();
-        assert_eq!(rep.sync_once().unwrap().txid, 2);
-
-        let mut bad_local = rep
-            .build_local_compaction_source()
-            .expect("must build valid local source before tampering");
-        bad_local.expected_ltx_crc ^= 1;
-
-        counting.reset_counts();
-        let mut opts = S3VfsOptions::new(prefix);
-        opts.snapshot_chunk_pages = 16;
-        opts.retain_txids = 2;
-        opts.retain_duration_secs = 0;
-        let (report, used_local) = S3SqliteDb::compact_prefix_with_local_source(
-            Arc::clone(&counting) as Arc<dyn BlockingObjectStore>,
-            opts,
-            Some(bad_local),
-        )
-        .unwrap();
-        assert!(!used_local, "CRC mismatch must fail closed to S3 compaction");
-        assert_eq!(report.manifest.snapshot_txid, 2);
-        assert!(
-            counting.snapshot_get_bytes() > 0,
-            "S3 fallback must download dirty snapshot chunk from snapshots/"
-        );
-
-        assert_restored_items_match(
-            Arc::clone(&inner) as Arc<dyn BlockingObjectStore>,
-            prefix,
-            &restored,
-            None,
-            &writer,
-        );
-
-        drop(rep);
-        drop(writer);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn local_compaction_detects_local_bitflip_and_preserves_good_s3_page() {
-        use std::io::{Read, Seek, SeekFrom, Write};
-
-        let dir = std::env::temp_dir().join(format!("lb-local-compact-bitflip-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("app.sqlite3");
-        let restored = dir.join("restored.sqlite3");
-        let prefix = "local-compact-bitflip";
-
-        let writer = seed_multi_chunk_wal_db(&db_path, 120);
-        // Checkpoint all seeded rows into the main file so untouched rows live directly on disk.
-        let _: (i64, i64, i64) = writer
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
-            .unwrap();
-        let inner = Arc::new(MemStore::default());
-        let counting = Arc::new(CountingCompactionStore::new(Arc::clone(&inner), false));
-
-        let cfg = WalReplicatorConfig {
-            checkpoint_threshold_pages: 0,
-            compact_every_txids: 100,
-            retain_txids: 2,
-            retain_duration_secs: 0,
-            snapshot_chunk_pages: 16,
-            async_compact: false,
-            ..WalReplicatorConfig::default()
-        };
-        let mut rep = WalReplicator::with_config(
-            Arc::clone(&counting) as Arc<dyn BlockingObjectStore>,
-            &db_path,
-            prefix,
-            None,
-            cfg,
-        );
-        assert_eq!(rep.sync_once().unwrap().txid, 1);
-
-        // Touch row 1 (in chunk 0) so chunk 0 becomes dirty, while other pages in chunk 0 remain
-        // untouched in the main SQLite file.
-        let expected_row1 = format!("clean-update-{}", "u".repeat(2048));
-        writer
-            .execute("UPDATE items SET payload = ?1 WHERE id = 1", rusqlite::params![&expected_row1])
-            .unwrap();
-        assert_eq!(rep.sync_once().unwrap().txid, 2);
-
-        // Capture expected clean rows before corrupting the local disk file.
-        let expected_rows: Vec<(i64, String)> = {
-            let mut stmt = writer
-                .prepare("SELECT id, payload FROM items ORDER BY id")
-                .unwrap();
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-                .unwrap()
-                .map(|r| r.unwrap())
-                .collect()
-        };
-
-        let local = rep
-            .build_local_compaction_source()
-            .expect("must build verified local compaction source");
-
-        // Simulate silent local SSD bit-rot on an untouched page inside dirty chunk 0 (page 15,
-        // byte offset 14 * 4096 + 512 — far from row 1's leftmost B-tree leaf). Must NOT be
-        // promoted into the compacted S3 snapshot!
-        {
-            let mut f = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&db_path)
-                .unwrap();
-            let offset = 14 * 4096 + 512;
-            f.seek(SeekFrom::Start(offset)).unwrap();
-            let mut b = [0u8; 1];
-            f.read_exact(&mut b).unwrap();
-            b[0] ^= 0xff;
-            f.seek(SeekFrom::Start(offset)).unwrap();
-            f.write_all(&b).unwrap();
-            f.sync_all().unwrap();
-        }
-
-        counting.reset_counts();
-        let mut opts = S3VfsOptions::new(prefix);
-        opts.snapshot_chunk_pages = 16;
-        opts.retain_txids = 2;
-        opts.retain_duration_secs = 0;
-        let (report, used_local) = S3SqliteDb::compact_prefix_with_local_source(
-            Arc::clone(&counting) as Arc<dyn BlockingObjectStore>,
-            opts,
-            Some(local),
-        )
-        .unwrap();
-        assert!(used_local, "uncorrupted pages in chunk 0 should still use local disk");
-        assert_eq!(report.manifest.snapshot_txid, 2);
-        assert!(
-            counting.snapshot_get_bytes() > 0 && counting.snapshot_get_bytes() <= 8192,
-            "only the single corrupted page should fall back to S3, got {} bytes",
-            counting.snapshot_get_bytes()
-        );
-
-        // Restored backup from S3 must be 100% intact and contain the UNDAMAGED rows!
-        pull_sqlite_file_with_store_opts(
-            Arc::clone(&inner) as Arc<dyn BlockingObjectStore>,
-            prefix,
-            &restored,
-            None,
-            None,
-        )
-        .unwrap();
-        let vconn = open_local_sqlite(&restored).unwrap();
-        let ic: String = vconn
-            .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(ic, "ok");
-        let restored_rows: Vec<(i64, String)> = {
-            let mut stmt = vconn
-                .prepare("SELECT id, payload FROM items ORDER BY id")
-                .unwrap();
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-                .unwrap()
-                .map(|r| r.unwrap())
-                .collect()
-        };
-        assert_eq!(restored_rows, expected_rows);
-
-        drop(rep);
-        drop(writer);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn async_passive_shadow_compaction_never_blocks_wal_checkpoint_during_s3_upload() {
-        use std::sync::Condvar;
-        use std::time::Duration;
-
-        struct GatedCountingStore {
-            inner: Arc<MemStore>,
-            gate: Arc<(std::sync::Mutex<(bool, bool)>, Condvar)>,
-            snapshot_get_bytes: AtomicU64,
-        }
-
-        impl BlockingObjectStore for GatedCountingStore {
-            fn ensure_bucket(&self) -> Result<(), S3Error> {
-                self.inner.ensure_bucket()
-            }
-            fn get_object(&self, key: &str) -> Result<litebucket_cas::ObjectData, S3Error> {
-                let res = self.inner.get_object(key)?;
-                if key.contains("/snapshots/") {
-                    self.snapshot_get_bytes
-                        .fetch_add(res.body.len() as u64, Ordering::SeqCst);
-                }
-                Ok(res)
-            }
-            fn get_range(
-                &self,
-                key: &str,
-                start: u64,
-                end_inclusive: u64,
-            ) -> Result<bytes::Bytes, S3Error> {
-                let res = self.inner.get_range(key, start, end_inclusive)?;
-                if key.contains("/snapshots/") {
-                    self.snapshot_get_bytes
-                        .fetch_add(res.len() as u64, Ordering::SeqCst);
-                }
-                Ok(res)
-            }
-            fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
-                self.inner.put_object(key, body)
-            }
-            fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
-                if key.contains("/snapshots/c") {
-                    let (lock, cv) = &*self.gate;
-                    let mut st = lock.lock().unwrap();
-                    if !st.1 {
-                        st.0 = true;
-                        cv.notify_all();
-                        while !st.1 {
-                            st = cv.wait(st).unwrap();
-                        }
-                    }
-                }
-                self.inner.put_if_none_match(key, body)
-            }
-            fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error> {
-                self.inner.put_if_match(key, body, etag)
-            }
-            fn delete_object(&self, key: &str) -> Result<(), S3Error> {
-                self.inner.delete_object(key)
-            }
-            fn list_prefix(&self, prefix: &str) -> Result<Vec<litebucket_cas::ListedObject>, S3Error> {
-                self.inner.list_prefix(prefix)
-            }
-            fn metrics_snapshot(&self) -> litebucket_cas::S3MetricsSnapshot {
-                self.inner.metrics_snapshot()
-            }
-            fn reset_metrics(&self) {
-                self.inner.reset_metrics();
-            }
-            fn supports_parallel_io(&self) -> bool {
-                true
-            }
-        }
-
-        let dir = std::env::temp_dir().join(format!("lb-shadow-no-pin-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("app.sqlite3");
-        let restored = dir.join("restored.sqlite3");
-        let prefix = "shadow-no-pin";
-
-        let writer = seed_multi_chunk_wal_db(&db_path, 120);
-        let inner = Arc::new(MemStore::default());
-        let gate = Arc::new((std::sync::Mutex::new((false, true)), Condvar::new()));
-        let store = Arc::new(GatedCountingStore {
-            inner: Arc::clone(&inner),
-            gate: Arc::clone(&gate),
-            snapshot_get_bytes: AtomicU64::new(0),
-        });
-
-        let cfg = WalReplicatorConfig {
-            checkpoint_threshold_pages: 0,
-            compact_every_txids: 3,
-            compact_min_interval_secs: 0,
-            compact_max_txids: 0,
-            retain_txids: 2,
-            retain_duration_secs: 0,
-            snapshot_chunk_pages: 16,
-            passive_shadow: true,
-            async_compact: true,
-            ..WalReplicatorConfig::default()
-        };
-        let mut rep = WalReplicator::with_config(
-            Arc::clone(&store) as Arc<dyn BlockingObjectStore>,
-            &db_path,
-            prefix,
-            None,
-            cfg,
-        );
-        assert_eq!(rep.sync_once().unwrap().txid, 1);
-
-        // Arm the gate so the compaction thread blocks right inside the S3 chunk upload.
-        {
-            let (lock, _) = &*gate;
-            let mut st = lock.lock().unwrap();
-            st.0 = false;
-            st.1 = false;
-        }
-        store.snapshot_get_bytes.store(0, Ordering::SeqCst);
-
-        for step in 1i64..=2 {
-            writer
-                .execute(
-                    "UPDATE items SET payload = ?1 WHERE id = ?2",
-                    rusqlite::params![format!("shadow-{step}-{}", "s".repeat(2048)), step * 30],
-                )
-                .unwrap();
-            assert_eq!(rep.sync_once().unwrap().txid, (step + 1) as u64);
-        }
-
-        // Wait until the background compaction thread is blocked inside the S3 chunk PUT.
-        {
-            let (lock, cv) = &*gate;
-            let st = lock.lock().unwrap();
-            let (st_after, timeout) = cv
-                .wait_timeout_while(st, Duration::from_secs(5), |s| !s.0)
-                .unwrap();
-            assert!(!timeout.timed_out(), "compaction never reached S3 snapshot PUT");
-            assert!(st_after.0 && !st_after.1);
-        }
-
-        // While the S3 chunk upload is blocked, an external TRUNCATE checkpoint (e.g. Litestream)
-        // MUST succeed with busy == 0 because `LocalSnapshot::finish()` already released its read-mark!
-        let (busy, _log, _ckpt): (i64, i64, i64) = writer
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
-            .unwrap();
-        assert_eq!(
-            busy, 0,
-            "passive-shadow async compaction must NOT hold a WAL read-mark during S3 network uploads"
-        );
-
-        // Release the gate and confirm compaction finishes with 0 S3 snapshot GET bytes.
-        {
-            let (lock, cv) = &*gate;
-            let mut st = lock.lock().unwrap();
-            st.1 = true;
-            cv.notify_all();
-        }
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline {
-            let r = rep.sync_once().unwrap();
-            if r.compacted || (rep.compaction_count() >= 1 && !rep.is_compacting()) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(rep.compaction_count(), 1);
-        assert_eq!(rep.local_compaction_count(), 1);
-        assert_eq!(store.snapshot_get_bytes.load(Ordering::SeqCst), 0);
-
-        assert_restored_items_match(
-            Arc::clone(&inner) as Arc<dyn BlockingObjectStore>,
-            prefix,
-            &restored,
-            None,
-            &writer,
-        );
-
-        drop(rep);
-        drop(writer);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn restart_preserves_remote_compaction_backlog_and_idle_tick_triggers_compaction() {
-        let dir = std::env::temp_dir().join(format!("lb-restart-compact-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("app.sqlite3");
-        let writer = seed_multi_chunk_wal_db(&db_path, 60);
-        let inner = Arc::new(MemStore::default());
-        let prefix = "restart-compact-test";
-
-        // First replicator uploads chunked manifest at txid=1 and 3 incremental txids (2..=4)
-        // without compacting (min interval = 3600s, burst cap = 100).
-        {
-            let cfg = WalReplicatorConfig {
-                checkpoint_threshold_pages: 0,
-                compact_every_txids: 3,
-                compact_min_interval_secs: 3_600,
-                compact_max_txids: 100,
-                retain_txids: 2,
-                retain_duration_secs: 0,
-                snapshot_chunk_pages: 16,
-                async_compact: false,
-                ..WalReplicatorConfig::default()
-            };
-            let mut rep1 = WalReplicator::with_config(
-                Arc::clone(&inner) as Arc<dyn BlockingObjectStore>,
-                &db_path,
-                prefix,
-                None,
-                cfg,
-            );
-            assert_eq!(rep1.sync_once().unwrap().txid, 1);
-            for step in 2i64..=4 {
-                writer
-                    .execute(
-                        "UPDATE items SET payload = ?1 WHERE id = ?2",
-                        rusqlite::params![format!("r1-{step}-{}", "k".repeat(2048)), step],
-                    )
-                    .unwrap();
-                assert_eq!(rep1.sync_once().unwrap().txid, step as u64);
-            }
-            assert_eq!(rep1.compaction_count(), 0);
-        }
-
-        // Backdate `manifest.json` updated_at_ms by 2 hours so the restarted replicator sees an
-        // expired cooldown alongside the 3 uncompacted remote txids (4 - 1 = 3 >= compact_every=3).
-        {
-            let mkey = format!("{prefix}/manifest.json");
-            let obj = inner.get_object(&mkey).unwrap();
-            let mut m: SnapshotManifest = serde_json::from_slice(&obj.body).unwrap();
-            m.updated_at_ms -= 7_200_000;
-            inner
-                .put_object(&mkey, serde_json::to_vec(&m).unwrap())
-                .unwrap();
-        }
-
-        // Second replicator (fresh restart) does an IDLE sync tick (zero new writes!).
-        // It must seed `txids_since_compact = 3` and elapsed cooldown from remote `manifest.json`
-        // and compact immediately on the idle tick!
-        let cfg2 = WalReplicatorConfig {
-            checkpoint_threshold_pages: 0,
-            compact_every_txids: 3,
-            compact_min_interval_secs: 3_600,
-            compact_max_txids: 100,
-            retain_txids: 2,
-            retain_duration_secs: 0,
-            snapshot_chunk_pages: 16,
-            async_compact: false,
-            ..WalReplicatorConfig::default()
-        };
-        let mut rep2 = WalReplicator::with_config(
-            Arc::clone(&inner) as Arc<dyn BlockingObjectStore>,
-            &db_path,
-            prefix,
-            None,
-            cfg2,
-        );
-        let idle = rep2.sync_once().unwrap();
-        assert_eq!(idle.mode, "noop");
-        assert!(
-            idle.compacted,
-            "idle sync tick after restart must trigger overdue compaction seeded from remote manifest"
-        );
-        assert_eq!(rep2.compaction_count(), 1);
-
-        drop(rep2);
-        drop(writer);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn time_gated_and_burst_capped_compaction_schedule() {
-        let prod = WalReplicatorConfig::production();
-        assert_eq!(prod.compact_every_txids, 256);
-        assert_eq!(prod.compact_min_interval_secs, 3_600);
-        assert_eq!(prod.compact_max_txids, 2_048);
-
-        let shadow = WalReplicatorConfig::passive_shadow_production();
-        assert_eq!(shadow.compact_every_txids, 256);
-        assert_eq!(shadow.compact_min_interval_secs, 3_600);
-        assert_eq!(shadow.compact_max_txids, 2_048);
-
-        let dir = std::env::temp_dir().join(format!("lb-time-compact-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("app.sqlite3");
-        let writer = seed_multi_chunk_wal_db(&db_path, 20);
-        let inner = Arc::new(MemStore::default());
-
-        let cfg = WalReplicatorConfig {
-            checkpoint_threshold_pages: 0,
-            compact_every_txids: 3,
-            compact_min_interval_secs: 3_600,
-            compact_max_txids: 6,
-            retain_txids: 2,
-            retain_duration_secs: 0,
-            async_compact: false,
-            ..WalReplicatorConfig::default()
-        };
-        let mut rep = WalReplicator::with_config(
-            Arc::clone(&inner) as Arc<dyn BlockingObjectStore>,
-            &db_path,
-            "time-gate-test",
-            None,
-            cfg,
-        );
-
-        // Initial full sync counts as txids_since_compact = 1.
-        assert_eq!(rep.sync_once().unwrap().txid, 1);
-        assert_eq!(rep.compaction_count(), 0);
-
-        // 4 more writes reach txids_since_compact = 5 (> compact_every_txids=3, < compact_max_txids=6).
-        // Must stay suppressed because compact_min_interval_secs=3600 has not elapsed.
-        for step in 2..=5 {
-            writer
-                .execute(
-                    "UPDATE items SET payload = ?1 WHERE id = 1",
-                    rusqlite::params![format!("step-{step}")],
-                )
-                .unwrap();
-            assert_eq!(rep.sync_once().unwrap().txid, step as u64);
-            assert_eq!(
-                rep.compaction_count(),
-                0,
-                "must hold off compaction at txid {step} while under min interval & burst cap"
-            );
-        }
-
-        // 6th txid hits compact_max_txids = 6 -> burst cap overrides min interval!
-        writer
-            .execute("UPDATE items SET payload = 'step-6' WHERE id = 1", [])
-            .unwrap();
-        assert_eq!(rep.sync_once().unwrap().txid, 6);
-        assert_eq!(
-            rep.compaction_count(),
-            1,
-            "burst cap compact_max_txids=6 must trigger compaction"
-        );
-
-        // Once min interval elapses, hitting compact_every_txids=3 triggers compaction immediately.
-        rep.last_compact_at = Some(Instant::now() - std::time::Duration::from_secs(3_601));
-        for step in 7..=9 {
-            writer
-                .execute(
-                    "UPDATE items SET payload = ?1 WHERE id = 2",
-                    rusqlite::params![format!("step-{step}")],
-                )
-                .unwrap();
-            assert_eq!(rep.sync_once().unwrap().txid, step as u64);
-        }
-        assert_eq!(
-            rep.compaction_count(),
-            2,
-            "elapsed min interval + compact_every_txids=3 must trigger 2nd compaction"
-        );
-
-        drop(rep);
-        drop(writer);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn async_background_compaction_uses_local_source_with_zero_snapshot_egress() {
-        let dir = std::env::temp_dir().join(format!("lb-async-local-compact-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("app.sqlite3");
-        let restored = dir.join("restored.sqlite3");
-        let prefix = "async-local-compact";
-
-        let writer = seed_multi_chunk_wal_db(&db_path, 120);
-        let inner = Arc::new(MemStore::default());
-        let counting = Arc::new(CountingCompactionStore::new(Arc::clone(&inner), true));
-
-        let cfg = WalReplicatorConfig {
-            checkpoint_threshold_pages: 0,
-            compact_every_txids: 3,
-            compact_min_interval_secs: 0,
-            compact_max_txids: 0,
-            retain_txids: 2,
-            retain_duration_secs: 0,
-            snapshot_chunk_pages: 16,
-            passive_shadow: true,
-            async_compact: true,
-            ..WalReplicatorConfig::default()
-        };
-        let mut rep = WalReplicator::with_config(
-            Arc::clone(&counting) as Arc<dyn BlockingObjectStore>,
-            &db_path,
-            prefix,
-            None,
-            cfg,
-        );
-        assert_eq!(rep.sync_once().unwrap().txid, 1);
-
-        counting.reset_counts();
-        for step in 1i64..=2 {
-            writer
-                .execute(
-                    "UPDATE items SET payload = ?1 WHERE id = ?2",
-                    rusqlite::params![format!("async-{step}-{}", "w".repeat(2048)), step * 30],
-                )
-                .unwrap();
-            assert_eq!(rep.sync_once().unwrap().txid, (step + 1) as u64);
-        }
-
-        let deadline = Instant::now() + std::time::Duration::from_secs(10);
-        while Instant::now() < deadline {
-            let r = rep.sync_once().unwrap();
-            if r.compacted || (rep.compaction_count() >= 1 && !rep.is_compacting()) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-
-        assert_eq!(rep.compaction_count(), 1);
-        assert_eq!(
-            rep.local_compaction_count(),
-            1,
-            "async background compaction must use LocalSnapshot"
-        );
-        assert_eq!(
-            counting.snapshot_get_bytes(),
-            0,
-            "async local compaction must download 0 bytes from snapshots/"
-        );
-
-        assert_restored_items_match(
-            Arc::clone(&inner) as Arc<dyn BlockingObjectStore>,
-            prefix,
-            &restored,
-            None,
-            &writer,
-        );
-
-        drop(rep);
-        drop(writer);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
