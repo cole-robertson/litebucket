@@ -11233,7 +11233,8 @@ fn poll_write_lease_unlocked(arc: &Arc<Mutex<DbInner>>) -> bool {
             // 3. Unconditionally drain ALL staged AND in-flight `flushing_pages` commits so
             //    the target container gets 100% of our writes before handoff!
             match drain_all_staged_unlocked(arc, true) {
-                Ok(_) => {}
+                // Forget the lease before its record is written: the write can land, and its answer get lost.
+                Ok(_) => arc.lock().lease_held_until = None,
                 Err(VfsError::Fenced) => {
                     let mut g = arc.lock();
                     g.lease_held_until = None;
