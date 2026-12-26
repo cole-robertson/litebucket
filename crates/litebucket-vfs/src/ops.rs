@@ -1016,7 +1016,7 @@ const LOOK_FOR_THE_NEW_VERSION: &str = ": is something there that only the new v
 
 /// The chunks that were uploaded for `manifest`, without the ones that it has taken over.
 pub(crate) fn written_for(manifest: &SnapshotManifest) -> Vec<String> {
-    let new = manifest.chunks.iter().filter(|c| c.txid == manifest.snapshot_txid);
+    let new = manifest.chunks.iter().filter(|c| c.published_at() == manifest.snapshot_txid);
     new.map(|c| c.key.clone()).chain(manifest.boot_pack_key.clone()).collect()
 }
 

@@ -238,7 +238,7 @@ impl SnapshotManifest {
     /// Whether another process has written this chunk again since we did. Then cleanup deletes ours. A chunk that
     /// is newer than this manifest comes from a commit that brought its own. Chunks are listed in their order.
     fn has_replaced(&self, chunk: &SnapshotChunk) -> bool {
-        chunk.txid <= self.snapshot_txid
+        chunk.published_at() <= self.snapshot_txid
             && self.chunks.get(chunk.chunk_idx as usize).is_none_or(|live| live.key != chunk.key)
     }
 
@@ -4223,6 +4223,9 @@ fn parse_txid_from_key(key: &str) -> Option<u64> {
     // - `c00000000-000000000000002a.ltx`
     // - `c00000000-000000000000002a-<uniq12>.ltx`
     // - `c00000000-r4096-000000000000002a-<uniq12>.ltx`
+    // Not the names that `promote` gives, see `txid_in_name`. It takes their random part for a txid, so a compaction
+    // never deletes such a chunk. That has to stay as long as v0.8.0 may be running next to us: it doesn't notice that
+    // others have replaced the chunk, and would publish it again.
     if !stem.contains('-') {
         return u64::from_str_radix(stem, 16).ok();
     }
@@ -4238,6 +4241,14 @@ fn parse_txid_from_key(key: &str) -> Option<u64> {
     // Fallback for any legacy shorter hex txid without suffix
     let hex_part = parts.last()?;
     u64::from_str_radix(hex_part, 16).ok()
+}
+
+/// The txid in the name of a snapshot chunk, also in `chunk-000000-tx000000000000002a-<uniq8>.ltx` from `promote`.
+pub(crate) fn txid_in_name(key: &str) -> Option<u64> {
+    let parts = key.rsplit('/').next()?.split(['-', '.']);
+    let mut digits = parts.map(|part| part.strip_prefix("tx").unwrap_or(part));
+    let txid = digits.find(|part| part.len() == 16 && part.bytes().all(|b| b.is_ascii_hexdigit()))?;
+    u64::from_str_radix(txid, 16).ok()
 }
 
 const DEFAULT_L1_ROLLUP_WINDOW: usize = 64;
@@ -6456,7 +6467,7 @@ fn build_chunked_manifest_and_upload(
     // Two processes that compact give the same chunk two names. Only the one in the live manifest stays, and ours
     // may have been replaced at any time, also while we were uploading. So this comes last. It ends: without new
     // commits, others can't replace the manifest again and again, and with new ones ours is refused.
-    while out_chunks.iter().flatten().any(|c| c.txid < txid)
+    while out_chunks.iter().flatten().any(|c| c.published_at() < txid)
         && let Some(live) = live_manifest(s3, prefix_slash)?
         && live.snapshot_txid < txid
     {
@@ -7924,7 +7935,8 @@ struct ReplacedDb {
     /// `key`, or the data key it unwraps. The new version keeps an envelope: the old manifest has to
     /// open it too, until that is replaced.
     data_key: Option<EncryptionKey>,
-    /// Chunks newer than the head: pushes that failed before their version was published.
+    /// Chunks newer than the head: pushes that failed before their version was published. And what `promote` has put
+    /// here, which seems newer, see [`parse_txid_from_key`].
     unpublished: Vec<String>,
 }
 
@@ -8048,7 +8060,18 @@ impl ReplacedDb {
             true,
             false,
         )
-        .and_then(|_| delete_keys_batch(s3.as_ref(), &self.unpublished, true))
+        .and_then(|_| {
+            let mut old = self.unpublished;
+            if !old.is_empty() {
+                // A branch may need what `promote` has put here. The cleanup has just removed the markers of dead ones.
+                for marker in overlay::publish::pins(s3.as_ref(), ps)? {
+                    let branch: BranchPinRecord = serde_json::from_slice(&s3.get_object(&marker.key)?.body)
+                        .map_err(|e| VfsError::S3(S3Error::Config(format!("{}: {e}", marker.key))))?;
+                    old.retain(|key| !branch.pinned_keys.contains(key));
+                }
+            }
+            delete_keys_batch(s3.as_ref(), &old, true)
+        })
         .map_err(not_removed)?;
         Ok(())
     }
@@ -17823,10 +17846,30 @@ mod tests {
             ).unwrap();
             new
         }
+        /// Promoted from a branch that has made 100 commits. `promote` copies its chunks under new names, and they keep
+        /// the txid from the branch, which is far above the ones here.
+        fn promoted(sync_mode: SyncMode) -> Self {
+            let mut new = Self::new(sync_mode);
+            new.open().compact_and_gc().unwrap();
+            let store: Arc<dyn BlockingObjectStore> = new.mem.clone();
+            crate::ops::branch_sqlite_prefix_with_store_ttl(store.clone(), "sharing", "branch", None, false, None, None, true, None).unwrap();
+            let branch = new.open_as("branch", store.clone());
+            (0..100).for_each(|_| new.add(&branch, 40, 40));
+            new.add(&branch, 1, 80);
+            drop(branch);
+            crate::ops::promote_branch_with_store(store.clone(), "branch", "sharing", None, false, None, None).unwrap();
+            crate::ops::shred_prefix_with_store(store, "branch").unwrap();
+            let live = live_manifest(new.mem.as_ref(), "sharing/").unwrap().unwrap();
+            assert!(live.chunks.iter().all(|c| c.txid > live.snapshot_txid + 80 && c.published_at() == live.snapshot_txid), "{live:?}");
+            new
+        }
         fn open(&self) -> S3SqliteDb {
             self.open_through(self.mem.clone())
         }
         fn open_through(&self, store: Arc<dyn BlockingObjectStore>) -> S3SqliteDb {
+            self.open_as("sharing", store)
+        }
+        fn open_as(&self, prefix: &str, store: Arc<dyn BlockingObjectStore>) -> S3SqliteDb {
             let opts = S3VfsOptions {
                 sync_mode: self.sync_mode,
                 write_lease: self.sync_mode == SyncMode::Batched,
@@ -17835,11 +17878,22 @@ mod tests {
                 compact_every_txids: 0,
                 refresh_interval_ms: 0,
                 auto_refresh_on_lock: true,
-                ..S3VfsOptions::new("sharing")
+                ..S3VfsOptions::new(prefix)
             };
             let db = S3SqliteDb::open_with_store(store, opts).unwrap();
             db.conn().busy_timeout(Duration::from_secs(5)).unwrap();
             db
+        }
+        /// A disk cache keeps pages of chunks that are gone. Without one, a process that is behind gets an error instead.
+        fn open_with_cache(&self, dir: &Path) -> S3SqliteDb {
+            let opts = S3VfsOptions {
+                snapshot_chunk_pages: 16,
+                auto_refresh_on_lock: true,
+                disk_cache_dir: Some(dir.to_path_buf()),
+                disk_cache_bytes: 16 << 20,
+                ..S3VfsOptions::new("sharing")
+            };
+            S3SqliteDb::open_with_store(self.mem.clone(), opts).unwrap()
         }
         fn rows(db: &S3SqliteDb) -> rusqlite::Result<Vec<i64>> {
             db.conn().prepare("SELECT n FROM t ORDER BY id")?.query_map([], |r| r.get(0))?.collect()
@@ -17869,9 +17923,14 @@ mod tests {
     #[test]
     fn a_chunk_that_another_process_has_written_again_is_not_used_any_more() {
         let mut broken = Vec::new();
-        for sync_mode in [SyncMode::Strict, SyncMode::Batched] {
+        for (sync_mode, new) in [
+            (SyncMode::Strict, Sharing::new as fn(_) -> _),
+            (SyncMode::Batched, Sharing::new),
+            (SyncMode::Strict, Sharing::promoted),
+            (SyncMode::Batched, Sharing::promoted),
+        ] {
             for large_commit in [false, true] {
-                let mut db = Sharing::new(sync_mode);
+                let mut db = new(sync_mode);
                 let (a, b) = (db.open(), db.open());
                 // Different rows of the same chunk.
                 db.add(&a, 40, 40);
@@ -17900,6 +17959,69 @@ mod tests {
             }
         }
         assert!(broken.is_empty(), "{broken:#?}");
+    }
+
+    /// A promoted chunk that others have replaced counts as replaced, although its `txid` is far above the snapshot. No
+    /// compaction deletes it yet, because v0.8.0 would publish it again. The next release can, if this one never does.
+    #[test]
+    fn a_promoted_chunk_that_others_have_replaced_is_not_published_again() {
+        for large_commit in [false, true] {
+            let mut db = Sharing::promoted(SyncMode::Strict);
+            let cache = std::env::temp_dir().join(format!("litebucket-replaced-{}-{large_commit}", std::process::id()));
+            std::fs::create_dir_all(&cache).unwrap();
+            let (a, b) = (db.open_with_cache(&cache), db.open());
+            Sharing::rows(&a).unwrap();
+            let theirs = |b: &S3SqliteDb| b.compact_and_gc().unwrap().manifest.chunks;
+            // Others use another size, so they write every chunk again. The first one only sees their commits.
+            b.state.inner.lock().snapshot_chunk_pages = 8;
+            for _ in 0..2 {
+                (0..5).for_each(|_| { db.add(&b, 1, 1); Sharing::rows(&a).unwrap(); });
+                theirs(&b);
+            }
+            if large_commit { db.add(&a, 1, 40) } else { db.add(&a, 1, 1); a.compact_and_gc().unwrap(); }
+            let live = live_manifest(db.mem.as_ref(), "sharing/").unwrap().unwrap();
+            let again: Vec<_> = live.chunks.iter().filter(|c| c.key.contains("/chunk-")).collect();
+            assert!(again.is_empty(), "large commit: {large_commit}, replaced and published again: {again:#?}");
+            let mut broken = Vec::new();
+            db.check(&[&a, &b], "at the end", &mut broken);
+            assert!(broken.is_empty(), "{broken:#?}");
+            let _ = std::fs::remove_dir_all(&cache);
+        }
+    }
+
+    /// Nobody has replaced anything: a compaction writes the chunk that has changed, and leaves the promoted ones alone.
+    #[test]
+    fn a_compaction_does_not_write_promoted_chunks_again() {
+        for (new, promoted) in [(Sharing::new as fn(_) -> _, false), (Sharing::promoted, true)] {
+            let mut db = new(SyncMode::Strict);
+            let a = db.open();
+            a.compact_and_gc().unwrap();
+            let before = db.mem.list_prefix("sharing/snapshots/c").unwrap().len();
+            db.add(&a, 1, 1);
+            a.compact_and_gc().unwrap();
+            let after = db.mem.list_prefix("sharing/snapshots/c").unwrap().len();
+            assert_eq!(after - before, 1, "promoted: {promoted}");
+        }
+    }
+
+    /// Every form of name that a chunk or a boot pack was ever given, and the txid that went in.
+    #[test]
+    fn the_name_of_a_chunk_tells_its_txid() {
+        for key in [
+            "a/snapshots/c00000003-000000000000002a-0123456789ab.ltx", // compaction, push, rekey, the replicator
+            "a/snapshots/c00000003-r4096-000000000000002a-0123456789ab.ltx", // the same with another size
+            "a/snapshots/chunk-000003-tx000000000000002a-01234567.ltx", // promote
+            "a/snapshots/boot-000000000000002a-0123456789ab.lbp",
+            "a/snapshots/c00000003-000000000000002a.ltx",
+            "0000000000000007/snapshots/c00000003-000000000000002a-0123456789ab.ltx", // a database with such a name
+        ] {
+            assert_eq!(txid_in_name(key), Some(42), "{key}");
+        }
+        let mut chunk = Sharing::promoted(SyncMode::Strict).open().compact_and_gc().unwrap().manifest.chunks.remove(5);
+        assert_eq!(txid_in_name(&chunk.key), Some(chunk.published_at()), "{}", chunk.key);
+        assert!(chunk.txid > chunk.published_at() + 80);
+        chunk.key = "a/snapshots/chunk.ltx".into();
+        assert_eq!(chunk.published_at(), chunk.txid, "a name without a txid");
     }
 
     /// The same, but the others replace and delete the chunk while the first one is in the middle of it.

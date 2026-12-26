@@ -36,6 +36,14 @@ pub struct SnapshotChunk {
     pub checksum: Option<u64>,
 }
 
+impl SnapshotChunk {
+    /// The txid with which it got into this database. `promote` copies a chunk of the branch under a new name, and
+    /// leaves it its `txid`, which can be far above the ones here: it is in the file, and in the encryption.
+    pub(crate) fn published_at(&self) -> u64 {
+        crate::vfs::txid_in_name(&self.key).unwrap_or(self.txid)
+    }
+}
+
 /// Resolved byte-range location of a single SQLite page in S3/R2.
 #[derive(Debug, Clone)]
 pub(crate) struct PageLocation {
