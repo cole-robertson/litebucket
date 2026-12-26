@@ -482,6 +482,9 @@ fn a_snapshot_that_failed_to_load_is_still_new_the_next_time() {
                 if !c.is_autocommit() {
                     let _ = c.execute_batch("ROLLBACK");
                 }
+                if e.to_string().contains("UNIQUE constraint failed") {
+                    break; // the upload before went well, and the look at the manifest after it failed
+                }
                 tries += 1;
                 assert!(tries < 10 && !e.to_string().contains("no such table"), "{mode:?} #{n}: {e}");
             }

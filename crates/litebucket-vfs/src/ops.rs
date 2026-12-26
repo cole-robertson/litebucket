@@ -288,7 +288,6 @@ pub(crate) fn fence_write_lock_epoch(store: &Arc<dyn BlockingObjectStore>, ps: &
                     .and_then(|v| v.get("epoch").and_then(|e| e.as_u64()))
                     .unwrap_or(0);
                 // Preserve the previous owner's `expires_at_ms` so NO new peer can claim the lease
-                // and compact/GC out from under the old holder's local `lease_still_fresh` window
                 // before its original lease TTL has actually expired!
                 let cur_expires_at_ms = parsed
                     .as_ref()
@@ -3677,7 +3676,7 @@ mod tests {
 
         // MED-2: rekey advances write_lock.json epoch with `__ops_fence__` preserving the old
         // holder's `expires_at_ms` (never zeroing it early!) so no peer can claim the lease while
-        // the old holder's local `lease_still_fresh` window is still active.
+        // the old holder still counts on it.
         let old_expires = Utc::now().timestamp_millis() + 60_000;
         let lock_body = serde_json::json!({
             "owner": "stale-pod",

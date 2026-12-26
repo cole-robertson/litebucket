@@ -57,6 +57,9 @@ fn expire_write_lock_in_s3(s3: &Arc<SimulatedS3>) {
         }
 }
 
+/// The transfer was acknowledged and then dropped by a fence, with everything that waited before it.
+const LOST: &str = "lost";
+
 /// Execute a single transfer on `nodes[actor]`, deterministically driving cooperative
 /// `yield_to` handoffs on any other live (non-frozen) node that holds the write lease!
 #[allow(clippy::too_many_arguments)]
@@ -69,6 +72,8 @@ fn try_transfer_with_handoff(
     amt: i64,
     tx_id: i64,
     use_pooled_conn: bool,
+    // The last txid that somebody wrote without the lease.
+    written_without_lease: u64,
     violations: &mut Vec<String>,
 ) -> Result<bool, String> {
     for _attempt in 0..8 {
@@ -83,9 +88,11 @@ fn try_transfer_with_handoff(
             };
             let conn = pooled.as_ref().unwrap_or_else(|| db.conn());
             let fences = std::cell::Cell::new(0);
+            let up_to_date = std::cell::Cell::new(false);
             let run = (|| -> Result<bool, rusqlite::Error> {
                 conn.execute_batch("BEGIN IMMEDIATE;")?;
                 fences.set(db.stats().fenced_events);
+                up_to_date.set(db.current_txid() >= written_without_lease);
                 let bal: i64 = conn.query_row(
                     "SELECT bal FROM accounts WHERE id = ?1",
                     [from],
@@ -109,10 +116,13 @@ fn try_transfer_with_handoff(
             }
             drop(pooled); // closing it uploads what waits
             // `actor` had the write lease all along, so nobody else can have written since BEGIN. If the
-            // commit is dropped all the same, `actor` never was where it thought it was.
+            // commit is dropped all the same, `actor` never was where it thought it was. (It can't know
+            // about a writer without the lease, and may lose what it said OK to from RAM.)
             if matches!(run, Ok(true)) && db.stats().fenced_events > fences.get() {
-                violations.push(format!("ACKNOWLEDGED_TX_LOST id={tx_id}: c{actor} was fenced right after COMMIT"));
-                return Err("lost".into());
+                if up_to_date.get() {
+                    violations.push(format!("ACKNOWLEDGED_TX_LOST id={tx_id}: c{actor} was fenced right after COMMIT"));
+                }
+                return Err(LOST.into());
             }
             run
         };
@@ -137,6 +147,21 @@ fn try_transfer_with_handoff(
         }
     }
     Err("busy_exhausted".to_string())
+}
+
+/// A process that writes without the lease, as Python, Node and plain URIs do by default, and then
+/// cleans up like `litebucket compact`. Returns the last txid, if every commit was told to be safe.
+fn write_without_the_lease(s3: &Arc<SimulatedS3>, tx_ids: std::ops::Range<i64>) -> Result<u64, String> {
+    let mut o = S3VfsOptions::new(PREFIX);
+    o.retain_txids = 3;
+    let db = S3SqliteDb::open_with_store(s3.node_view("no-lease", true), o).map_err(|e| e.to_string())?;
+    for id in tx_ids {
+        db.conn()
+            .execute("INSERT INTO ledger (id, src, dst, amt) VALUES (?1, 1, 1, 0)", [id])
+            .map_err(|e| e.to_string())?;
+    }
+    db.compact_and_gc().map_err(|e| e.to_string())?;
+    Ok(db.current_txid())
 }
 
 /// The transactions that a process would find if it started now.
@@ -338,9 +363,29 @@ pub fn run_write_lease_world(
     let mut sigstop_fences = 0u64;
     let mut sigkills = 0u64;
     let mut vacuums = 0u64;
+    let mut written_without_lease = 0u64;
+    // Drawn apart, and only in every third seed: the others stay what they were.
+    let mut other_rng = SimRng::new(seed ^ 0x0E1E_A5E0_0000_0006);
+    let has_writer_without_lease = seed.is_multiple_of(3);
 
     for step in 0..steps {
         let label = format!("step={step}");
+        if has_writer_without_lease && other_rng.chance(80, 1000) {
+            let first = next_tx_id;
+            next_tx_id += 4 + other_rng.gen_range(6) as i64;
+            s3.set_faults(clean_faults);
+            match write_without_the_lease(&s3, first..next_tx_id) {
+                Ok(head) => {
+                    written_without_lease = head;
+                    durable_ids.extend(first..next_tx_id);
+                }
+                Err(e) => violations.push(format!("{label}: WRITER_WITHOUT_LEASE {e}")),
+            }
+            s3.set_faults(faults);
+            trace.record(format!("step={step} written_without_lease up_to={written_without_lease}"));
+            continue;
+        }
+
         let roll = rng.gen_range(100);
         let actor = rng.gen_range(3);
 
@@ -405,8 +450,19 @@ pub fn run_write_lease_world(
                 amt,
                 tx_id,
                 use_pool,
+                written_without_lease,
                 &mut violations,
             );
+            // Next to a writer without the lease, a commit that waited can be gone in every step, and the
+            // process may have caught up since. So only the bucket tells.
+            if has_writer_without_lease {
+                let there = ids_in_the_bucket(&s3);
+                for (node, staged) in nodes.iter().zip(&mut staged_per_node) {
+                    if node.as_ref().is_some_and(|db| db.stats().staged_pages == 0) {
+                        durable_ids.extend(std::mem::take(staged).intersection(&there));
+                    }
+                }
+            }
             // Any peer that cooperatively yielded flushed its staged rows to S3 (even if
             // `actor`'s own transfer subsequently hit insufficient funds or a transient 503!).
             for j in 0..3 {
@@ -444,7 +500,11 @@ pub fn run_write_lease_world(
                 Ok(false) => {
                     trace.record(format!("step={step} xfer_insuff c{actor} {from}->{to}"));
                 }
-                Err(_) => {
+                Err(e) => {
+                    if e == LOST {
+                        staged_per_node[actor].clear();
+                        since_flush[actor].ids.insert(tx_id); // it was told OK, so the loss has to be reported
+                    }
                     trace.record(format!("step={step} xfer_err c{actor}"));
                 }
             }
@@ -512,7 +572,7 @@ pub fn run_write_lease_world(
                     next_tx_id += 1;
                     s3.set_faults(clean_faults);
                     if let Ok(true) = try_transfer_with_handoff(
-                        &mut nodes, &frozen, thief, 1, 2, 5, tx_id, false, &mut violations,
+                        &mut nodes, &frozen, thief, 1, 2, 5, tx_id, false, written_without_lease, &mut violations,
                     ) {
                         since_flush[thief].ids.insert(tx_id);
                         if let Some(ref tdb) = nodes[thief]
@@ -689,6 +749,7 @@ pub fn run_write_lease_world(
             "handoffs": handoffs,
             "sigstop_fences": sigstop_fences,
             "sigkills": sigkills,
+            "written_without_lease": written_without_lease,
             "vacuums": vacuums,
             "needless_loss_reports": since_flush.iter().map(|s| s.needless_reports).sum::<u64>(),
             "migrated": migrated,
