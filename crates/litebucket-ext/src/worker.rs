@@ -13,6 +13,7 @@
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, OsStr, c_char, c_int};
 use std::io::{BufRead, BufReader, Write};
+use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -47,6 +48,10 @@ impl Worker {
             .map_or_else(|| library.with_file_name("litebucket-worker"), PathBuf::from);
         let spawn = || {
             let mut command = Command::new(&program);
+            // Node closes its stderr for every program that it doesn't start itself.
+            if let Ok(stderr) = std::io::stderr().as_fd().try_clone_to_owned() {
+                command.stderr(stderr);
+            }
             command.arg(&library).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()
         };
         let mut process = spawn()
