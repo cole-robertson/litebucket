@@ -11399,7 +11399,8 @@ fn release_write_lease(mut g: MutexGuard<'_, DbInner>) {
             g.write_lock_key(),
             g.node_id.clone(),
             was_held,
-            g.upload_in_doubt(),
+            // A transaction that is open, or in the middle of its COMMIT, can still upload.
+            g.upload_in_doubt() || g.writer_owner.is_some(),
         )
     };
     drop(g);
