@@ -28,7 +28,7 @@ use crate::page_index::DEFAULT_SNAPSHOT_CHUNK_PAGES;
 use crate::vfs::{FrameState, frame_states};
 use crate::vfs::{
     BranchPinRecord, MAX_VIRTUAL_BRANCH_ANCESTORS, PushOptions, S3SqliteDb, S3VfsOptions, SnapshotManifest,
-    VfsError, VfsStats, branch_pin_object_key, fetch_ltx_headers_batch_pub, new_life, open_local_sqlite,
+    VfsError, VfsStats, branch_pin_object_key, commit_version, fetch_ltx_headers_batch_pub, new_life, open_local_sqlite,
     parse_txid_from_key_pub, pull_sqlite_file_with_store_opts, push_sqlite_file_with_fork,
     release_retired_branch_pins, validate_snapshot_manifest,
 };
@@ -806,7 +806,6 @@ pub fn restore_in_place_with_store(
     drop(head_db);
 
     let ps = canonical_prefix_slash(prefix, true)?;
-    let key = format!("{ps}ltx/{next_txid:016x}.ltx");
     let (old_commit_pages, uploaded) = if old_db.commit_pages_count() <= DEFAULT_SNAPSHOT_CHUNK_PAGES {
         let (page_size, cp, pages) = old_db.snapshot_all_pages()?;
         let data_key = old_db.data_key();
@@ -823,7 +822,7 @@ pub fn restore_in_place_with_store(
             data_key.as_ref(),
         )?;
         let len = ltx_bytes.len();
-        store.put_if_none_match(&key, ltx_bytes)?;
+        commit_version(store.as_ref(), &ps, next_txid, ltx_bytes, &[], "")?;
         (cp, len)
     } else {
         // Large DB (> 16 MB): stream 16 MB chunks directly into immutable snapshot chunks
@@ -839,7 +838,7 @@ pub fn restore_in_place_with_store(
             &manifest_json,
         );
         let len = ltx_bytes.len();
-        store.put_if_none_match(&key, ltx_bytes)?;
+        commit_version(store.as_ref(), &ps, next_txid, ltx_bytes, &written_for(&manifest), "")?;
         let mkey = format!("{ps}manifest.json");
         // Best-effort monotonic CAS on manifest.json (never overwrite a newer snapshot!)
         for _ in 0..4 {
@@ -1010,11 +1009,17 @@ pub fn repair_prefix_with_store_opts(
     })
 }
 
-/// Zero-downtime AES-256-GCM key rotation: opens `prefix` with `new_key` (attached with
+/// The chunks that were uploaded for `manifest`, without the ones that it has taken over.
+fn written_for(manifest: &SnapshotManifest) -> Vec<String> {
+    let new = manifest.chunks.iter().filter(|c| c.txid == manifest.snapshot_txid);
+    new.map(|c| c.key.clone()).chain(manifest.boot_pack_key.clone()).collect()
+}
+
+/// Re-encrypts a database under a new key. Stop the app's writes first: opens `prefix` with `new_key` (attached with
 /// `previous_key` fallback if provided), verifies `PRAGMA integrity_check == ok`, streams ALL
 /// chunks re-encrypted under `new_key` at `head + 1`, commits atomically via
 /// `LTX_FLAG_CHUNK_COMMIT` + `manifest.json`, and returns a `RekeyReport`.
-/// After this finishes, `LITEBUCKET_PREVIOUS_ENCRYPTION_KEY` can be safely retired!
+/// Points in time from before it still need the old key.
 pub fn rekey_prefix_with_store(
     store: Arc<dyn BlockingObjectStore>,
     prefix: &str,
@@ -1092,7 +1097,8 @@ fn rekey_prefix_wrapped(
         manifest.updated_at_ms,
         &manifest_json,
     );
-    store.put_if_none_match(&format!("{ps}ltx/{next_txid:016x}.ltx"), ltx_bytes)?;
+    let if_unclear = " Keep the old key until it has said OK.";
+    commit_version(store.as_ref(), &ps, next_txid, ltx_bytes, &written_for(&manifest), if_unclear)?;
     let mkey = format!("{ps}manifest.json");
     for _ in 0..4 {
         match store.get_object(&mkey) {
@@ -3098,14 +3104,7 @@ fn promote_branch_at(
         now_ms,
         &manifest_json,
     );
-    let ltx_key = format!("{target_ps}ltx/{next_txid:016x}.ltx");
-    if let Err(e) = store.put_if_none_match(&ltx_key, ltx_bytes) {
-        // Atomic CAS failed (concurrent writer committed `next_txid` first): roll back copied chunks!
-        for k in &copied_keys {
-            let _ = store.delete_object(k);
-        }
-        return Err(VfsError::S3(e));
-    }
+    commit_version(store.as_ref(), &target_ps, next_txid, ltx_bytes, &copied_keys, "")?;
 
     // Advance `{target_ps}manifest.json` via `If-Match` CAS (preserving live `wrapped_dek` / TTL).
     let mkey = format!("{target_ps}manifest.json");

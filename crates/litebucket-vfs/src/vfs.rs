@@ -10012,6 +10012,45 @@ fn put_commit_ltx_resolving_ambiguity(
     }
 }
 
+/// Commits a whole new version of a database, as `rekey`, `promote` and `restore` make one. S3 also takes it under a
+/// txid that others have used and cleaned up meanwhile, so the manifest has to confirm it, as for every commit. After
+/// that, whoever publishes a newer manifest has it in there: its txid is taken.
+///
+/// `uploaded`: what was written for it. That goes again if nothing was committed, but never after an unclear answer:
+/// too many chunks only cost storage. `if_unclear`: what else to say after an unclear answer.
+pub(crate) fn commit_version(
+    s3: &dyn BlockingObjectStore,
+    ps: &str,
+    txid: u64,
+    ltx: Vec<u8>,
+    uploaded: &[String],
+    if_unclear: &str,
+) -> Result<(), VfsError> {
+    let prefix = ps.trim_end_matches('/');
+    let (key, mkey) = (format!("{ps}ltx/{txid:016x}.ltx"), format!("{ps}manifest.json"));
+    let tag = LtxHeader::decode(&ltx)?.tag();
+    // Others had the whole upload to write on. Before our commit, it is certain that nothing has changed.
+    let put = match DbInner::snapshot_contains(s3, &mkey, txid)? {
+        true => Err(S3Error::PreconditionFailed(key.clone())),
+        false => put_commit_ltx_resolving_ambiguity(s3, prefix, &key, ltx),
+    };
+    if let Err(S3Error::PreconditionFailed(_)) = put {
+        for key in uploaded {
+            let _ = s3.delete_object(key);
+        }
+        return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+            "others have written to '{prefix}' meanwhile, so nothing was changed. Stop the app's writes and run it again"
+        ))));
+    }
+    put.map_err(VfsError::S3)
+        .and_then(|()| DbInner::check_not_behind_compacted_snapshot(s3, &mkey, &key, txid, tag, &mut None))
+        .map_err(|e| {
+            VfsError::S3(S3Error::Config(format!(
+                "it is not clear whether '{prefix}' has changed ({e}). Stop the app's writes and run it again.{if_unclear}"
+            )))
+        })
+}
+
 /// Acquire `inner`'s mutex for publishing a committed transaction, briefly waiting for any
 /// concurrent MVCC reader that entered `SHARED` during an off-lock S3 `PUT` to finish its query
 /// so publishing new pages can NEVER tear an active reader's B-tree scan.
@@ -13366,7 +13405,7 @@ impl S3SqliteDb {
     }
 
     /// Stream ALL chunks of this database re-encrypted with `new_key` at `next_txid`
-    /// (used for zero-downtime AES-256-GCM key rotation `litebucket rekey`).
+    /// (used for the AES-256-GCM key rotation `litebucket rekey`).
     pub(crate) fn stream_rekey_all_chunks_to_txid(
         &self,
         next_txid: u64,
