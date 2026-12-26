@@ -314,7 +314,9 @@ fn a_that_is_alone_looks_for_others_once_after_an_outage_and_never_otherwise() {
             run();
             assert_eq!(node.lists.load(SeqCst), expected, "lease {lease}, claims {claims}: {what}");
         };
-        let flush = || drop(a.flush().unwrap());
+        let flush = || {
+            let _ = a.flush().unwrap();
+        };
         let write = || assert_eq!(tries(a.conn(), None, "a3"), Some(1));
         looks("finding the upload", 0, &flush);
         looks("the next write", usize::from(lease), &write);
