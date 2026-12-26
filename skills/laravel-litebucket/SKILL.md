@@ -117,7 +117,7 @@ laravel::Application::configure()
 - `sqlite:restore --at=-10m` (or `--txid N`) — non-destructive restore at `head + 1`
 - `sqlite:rekey [--prefix p] [--tenant-key-id t]` — Re-encrypts under a new key. With both keys set, the app reads old and new pages, but stop its writes while this runs, and check with `sqlite:verify` and only the new key before you remove the old one
 - `sqlite:clone --from a --to b [--redact scrub.sql]` — zero-download S3 `CopyObject` or redacted clone
-- `sqlite:shred --prefix p --yes` — permanently delete every object under a prefix
+- `sqlite:shred --prefix p --yes` — permanently delete every object under a prefix. The prefix has to be exactly one database: everything below it is deleted, other databases too.
 
 ## 5. Verification Checklist
 

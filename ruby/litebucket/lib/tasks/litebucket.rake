@@ -40,7 +40,7 @@ namespace :litebucket do
     puts "Flushed #{count} LiteBucket database(s)."
   end
 
-  desc "Permanently GDPR-shred every S3/R2 object under PREFIX (requires CONFIRM=1)"
+  desc "Permanently delete the database at PREFIX in S3/R2, and every other one below it (GDPR, requires CONFIRM=1)"
   task :shred, [:prefix] => :environment do |_t, args|
     prefix = args[:prefix].to_s.strip
     abort("Usage: bin/rails 'litebucket:shred[tenants/acme/main]' CONFIRM=1") if prefix.empty?

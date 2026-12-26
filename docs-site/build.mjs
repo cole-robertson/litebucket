@@ -542,7 +542,7 @@ cargo run -- tenant:delete acme --force
 
 # Or any prefix directly
 cargo run -- sqlite:shred --prefix tenants/acme/main --yes`, 'bash')}
-${callout('Repeat it until it succeeds', '<p>An interrupted <code>shred</code> leaves objects behind, and nothing else removes them. For a legal deletion, repeat it until it reports success.</p>', 'warn')}
+${callout('Repeat it until it succeeds', '<p><strong>The prefix has to be exactly one database: everything below it is deleted, other databases too.</strong> An interrupted <code>shred</code> leaves objects behind, and nothing else removes them. For a legal deletion, repeat it until it reports success.</p>', 'warn')}
 ${callout('Before you delete or replace a database', `<p>Stop every app that has the database open before you <code>shred</code> it, let <code>gc-branches</code> delete it, or replace it with <code>--force</code>, also with a nightly <code>push --force</code>. Start them again afterwards. A running app doesn't notice in time. It can write its old database back over the new one, or show rows of both databases in one answer, and <code>integrity_check</code> doesn't find all of that. <strong>As long as an app runs v0.8.0 or older, stop it before a <code>restore</code> too:</strong> it could write rows into the wrong table afterwards. With v0.8.1, a running app reads its tables again instead, and <code>PRAGMA schema_version</code> can then show it another number than the file has, also a negative one.</p>`, 'warn')}
 ${callout('Versioned buckets', '<p>Shredding deletes every current object under the prefix and verifies none remain. If your bucket has object versioning enabled, the provider keeps noncurrent versions. Add a lifecycle rule that expires them so erasure is complete.</p>', 'warn')}
 <a class="family" href="${LINKS.tenanted}" rel="noopener"><span class="fam-logo">${TENANTED_LOGO}</span><span><strong>tenanted.dev</strong><span>Database-per-tenant multi-tenancy for Laravel for Rust: resolution, fail-closed guards, tenant-scoped cache, queues and files.</span></span>${ICON.arrow}</a>
@@ -668,7 +668,7 @@ ${table(['Command', 'What it does'], [
   ['<code>litebucket clone --from a --to b [--redact f.sql] [--force]</code>', 'Zero-copy or redacted clone.'],
   ['<code>litebucket branch --from a --to b [--copy] [--at ts | --txid N] [--force]</code>', 'Instant 1-PUT virtual CoW branch (0 chunk copies) or PITR/materialized branch.'],
   ['<code>litebucket rekey [--prefix p] [--tenant-key-id t]</code>', 'Re-encrypts under the new key.'],
-  ['<code>litebucket shred --prefix p --yes</code>', 'Permanently deletes every object under a prefix.'],
+  ['<code>litebucket shred --prefix p --yes</code>', 'Permanently deletes every object under a prefix. The prefix has to be exactly one database: everything below it is deleted, other databases too.'],
 ])}
 <p>Also included: <code>run</code>, <code>init</code>, <code>bench</code>, <code>verify</code>, <code>compact</code>, <code>pitr</code>, <code>tail</code>, <code>forward</code>, <code>sync-local</code>, <code>replicate</code>, <code>serve-metrics</code> and <code>watch-compact</code>. Run <code>litebucket help</code> for usage.</p>
 
@@ -688,7 +688,7 @@ ${table(['Command', 'What it does'], [
   ['<code>sqlite:rekey [--prefix]</code>', 'Re-encrypts under the new key. Stop the app\'s writes first.'],
   ['<code>sqlite:clone --from a --to b [--redact f.sql] [--force]</code>', 'Zero-copy or redacted clone.'],
   ['<code>sqlite:branch --from a --to b [--copy] [--at ts | --txid N] [--force]</code>', 'Instant 1-PUT virtual CoW branch (0 chunk copies) or PITR/materialized branch.'],
-  ['<code>sqlite:shred --prefix p --yes</code>', 'Permanently deletes a prefix.'],
+  ['<code>sqlite:shred --prefix p --yes</code>', 'Permanently deletes a prefix. The prefix has to be exactly one database: everything below it is deleted, other databases too.'],
 ])}
 <p>Commands that open an encrypted database (<code>status</code>, <code>verify</code>, <code>compact</code>, <code>pitr</code>, <code>restore</code>, <code>rekey</code>, <code>clone</code>) also accept <code>--tenant-key-id &lt;tenant&gt;</code>, defaulting to <code>LITEBUCKET_TENANT_KEY_ID</code>. Relative times start with a dash, so write them as <code>--at=-10m</code>.</p>
 `);

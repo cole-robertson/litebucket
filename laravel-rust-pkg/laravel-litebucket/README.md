@@ -83,7 +83,7 @@ Need local SQLite in dev/tests and R2 in production? Use `t.litebucket_from_env(
 - `sqlite:rekey` — Re-encrypts under a new key. With both keys set, the app reads old and new pages, but stop its writes while this runs, and check with `sqlite:verify` and only the new key before you remove the old one (also takes `--tenant-key-id`)
 - `sqlite:clone` — zero-download S3 `CopyObject` or redacted SQL clone
 - `sqlite:branch` — instant 1-PUT virtual CoW database branch (0 chunk copies, fail-closed parent GC pins; `--copy` to materialize via `CopyObject`, `--at`/`--txid` for PITR)
-- `sqlite:shred` — permanently delete a prefix (GDPR offboarding)
+- `sqlite:shred` — permanently delete a prefix (GDPR offboarding). The prefix has to be exactly one database: everything below it is deleted, other databases too.
 
 ## Agent Skill & LLM Docs
 
