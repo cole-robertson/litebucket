@@ -115,7 +115,7 @@ laravel::Application::configure()
 - `sqlite:history [--prefix p] [--limit 20]` — list restorable PITR transactions
 - `sqlite:pitr --at=-10m --sql "SELECT ..."` (or `--txid N`) — read-only time-travel query
 - `sqlite:restore --at=-10m` (or `--txid N`) — non-destructive restore at `head + 1`
-- `sqlite:rekey [--prefix p] [--tenant-key-id t]` — zero-downtime AES-256-GCM key rotation
+- `sqlite:rekey [--prefix p] [--tenant-key-id t]` — AES-256-GCM key rotation. Stop the app's writes first, and check with `sqlite:verify` and only the new key before you remove the old one
 - `sqlite:clone --from a --to b [--redact scrub.sql]` — zero-download S3 `CopyObject` or redacted clone
 - `sqlite:shred --prefix p --yes` — permanently delete every object under a prefix
 

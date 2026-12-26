@@ -573,11 +573,12 @@ ${table(['Format', 'Example', 'Notes'], [
   ['Passphrase', '<code>pass:correct horse battery staple</code>', 'Stretched with PBKDF2-HMAC-SHA256, <strong>600,000 iterations</strong>. Fine for development; use a random key in production.'],
 ])}
 
-${h3('key-rotation', 'Zero-downtime key rotation')}
+${h3('key-rotation', 'Key rotation')}
 <ol class="steps">
-  <li><strong>Deploy both keys.</strong> Put the new key in <code>LITEBUCKET_ENCRYPTION_KEY</code> and the old one in <code>LITEBUCKET_PREVIOUS_ENCRYPTION_KEY</code>. New writes use the new key; reads fall back to the old one.</li>
-  <li><strong>Re-encrypt.</strong> Run <code>litebucket rekey --prefix prod/main</code> (or <code>sqlite:rekey</code>). It checks <code>PRAGMA integrity_check</code>, re-encrypts every chunk under the new key at <code>head + 1</code>, and commits atomically. Add <code>--tenant-key-id acme</code> for tenant databases.</li>
-  <li><strong>Retire the old key.</strong> Remove <code>LITEBUCKET_PREVIOUS_ENCRYPTION_KEY</code>.</li>
+  <li><strong>Stop everything that writes to the database.</strong></li>
+  <li><strong>Re-encrypt.</strong> Put the new key in <code>LITEBUCKET_ENCRYPTION_KEY</code> and the old one in <code>LITEBUCKET_PREVIOUS_ENCRYPTION_KEY</code>, and run <code>litebucket rekey --prefix prod/main</code> (or <code>sqlite:rekey</code>). It checks <code>PRAGMA integrity_check</code>, re-encrypts every chunk under the new key at <code>head + 1</code>, and commits atomically. Add <code>--tenant-key-id acme</code> for tenant databases.</li>
+  <li><strong>Check it with only the new key.</strong> Remove <code>LITEBUCKET_PREVIOUS_ENCRYPTION_KEY</code> and run <code>litebucket verify --prefix prod/main --deep</code>. It has to end without an error.</li>
+  <li><strong>Start the app with the new key.</strong> Keep the old key until that has worked, and as long as you may want to go back to a point in time from before the rotation.</li>
 </ol>
 `);
 
@@ -683,7 +684,7 @@ ${table(['Command', 'What it does'], [
   ['<code>sqlite:pitr (--txid N | --at ts) [--sql "…"]</code>', 'Read-only time-travel query.'],
   ['<code>sqlite:restore (--txid N | --at ts)</code>', 'Non-destructive restore at <code>head + 1</code>.'],
   ['<code>sqlite:pull [--prefix] [--at ts] -o out.sqlite3</code>', 'Downloads a consistent local copy with <code>db_checksum</code> verification.'],
-  ['<code>sqlite:rekey [--prefix]</code>', 'Zero-downtime key rotation.'],
+  ['<code>sqlite:rekey [--prefix]</code>', 'Re-encrypts under the new key. Stop the app\'s writes first.'],
   ['<code>sqlite:clone --from a --to b [--redact f.sql] [--force]</code>', 'Zero-copy or redacted clone.'],
   ['<code>sqlite:branch --from a --to b [--copy] [--at ts | --txid N] [--force]</code>', 'Instant 1-PUT virtual CoW branch (0 chunk copies) or PITR/materialized branch.'],
   ['<code>sqlite:shred --prefix p --yes</code>', 'Permanently deletes a prefix.'],
