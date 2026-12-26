@@ -37,6 +37,9 @@ pub mod overlay;
 #[cfg(test)]
 #[path = "push_tests.rs"]
 mod push_tests;
+#[cfg(test)]
+#[path = "random_history_tests.rs"]
+mod random_history_tests;
 
 thread_local! {
     static LAST_VFS_ERROR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
