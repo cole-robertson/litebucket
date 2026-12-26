@@ -15,6 +15,10 @@ Part of [LiteBucket](https://litebucket.dev).
 - **Per-Page AES-256-GCM Encryption (LTX2 AAD)**: CSPRNG 96-bit nonces per page, LTX2 AAD binding `(min_txid, max_txid, pgno, page_size, is_snapshot)`, 600,000-iteration PBKDF2-HMAC-SHA256 `pass:` KDF, encrypted `/tmp` dirty-page spills (`0600` + `O_NOFOLLOW`), per-tenant HKDF-SHA256 key derivation (`tenant_key_id`), and zero-downtime key rotation (`rekey`).
 - **Self-Verifying L2 NVMe Page Cache**, **Point-in-Time Recovery (PITR)** ([usually only back to the last compaction](https://github.com/cole-robertson/litebucket#standalone-cli-litebucket)), zero-download `CopyObject` cloning, and GDPR prefix shredding.
 
+## Several Processes, One Database
+
+**Turn on the write lease (`opts.write_lease = true`) in every process that writes,** if any of them uses it, or if anything compacts the database (`compact_every_txids`, `litebucket compact`, a Ruby or Laravel process). It's off by default in Rust. Otherwise commits can be lost, or a process can very rarely read a wrong page, without an error. [What exactly happens](https://github.com/cole-robertson/litebucket/blob/main/docs/CORRECTNESS.md#3-all-writers-of-a-database-must-use-the-write-lease)
+
 ## License
 
 MIT

@@ -69,6 +69,8 @@ In a test with a Rails-like process and one that wrote with Python's or Node's d
 
 If no process uses the lease, every commit looks whether somebody else has written. In strict mode, a conflict then shows up as `database is locked`.
 
+**If anything compacts the database, turn the lease on in every process that writes, also in strict mode.** That is `compact_every`, `litebucket compact`, or a Ruby or Laravel process. Without the lease, a commit that is refused after a long transaction can, very rarely, make another process read a wrong page, without an error.
+
 | | How to turn it on |
 |---|---|
 | Ruby, Laravel | On by default. Don't set `write_lease` or `LITEBUCKET_WRITE_LEASE` to `0` |

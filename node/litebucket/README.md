@@ -24,7 +24,7 @@ console.log('txid:', effectiveTxid('myapp/primary'));
 branch('myapp/primary', 'myapp/pr-42');
 ```
 
-**Does another process write to the same database?** Then all of them must use the write lease. Ruby and Laravel do by default, Node doesn't. Otherwise commits can be lost without an error. [What exactly happens](https://github.com/cole-robertson/litebucket/blob/main/docs/CORRECTNESS.md#3-all-writers-of-a-database-must-use-the-write-lease)
+**Does another process write to the same database?** Then all of them must use the write lease. Ruby and Laravel do by default, Node doesn't. This also goes for strict mode, if anything compacts the database (`compact_every`, `litebucket compact`). Otherwise commits can be lost without an error. [What exactly happens](https://github.com/cole-robertson/litebucket/blob/main/docs/CORRECTNESS.md#3-all-writers-of-a-database-must-use-the-write-lease)
 
 ```js
 const db = openDatabase('myapp/primary', { writeLease: true }); // or LITEBUCKET_WRITE_LEASE=1
