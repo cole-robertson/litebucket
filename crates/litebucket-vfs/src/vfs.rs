@@ -2095,6 +2095,15 @@ impl DbInner {
         true
     }
 
+    /// An upload of ours is in the bucket. A claim of the write lease may have seen it and set the fence, but it can't
+    /// tell ours from others'. So forget the lease: the next write claims it again, and looks for what came after ours.
+    fn own_upload_landed(&mut self) {
+        if std::mem::take(&mut self.fenced) && self.write_lease_enabled {
+            self.lease_held_until = None;
+            self.lease_etag = None;
+        }
+    }
+
     /// For a commit that has waited without the lock: others may have been first, and an upload that found out has
     /// dropped what the commit was made on.
     fn refuse_if_overtaken(&mut self, made_on: u64) -> Result<(), VfsError> {
@@ -10267,7 +10276,6 @@ fn flush_staged_unlocked_impl(
                     g.pending_ambiguous_flush = None;
                     let tag = hdr_p.payload_crc64 ^ (hdr_p.timestamp_ms as u64);
                     g.object_tags.insert(Arc::from(key_p.as_str()), tag);
-                    g.unclean_takeover = false;
                     for (slot, &pgno) in pgnos_p.iter().enumerate() {
                         let (start, _end) = hdr_p.page_byte_range(slot);
                         g.page_index.insert_overlay(
@@ -10287,7 +10295,7 @@ fn flush_staged_unlocked_impl(
                     g.current_txid = txid_p;
                     g.settle_uploaded_commits();
                     g.flushes += 1;
-                    g.fenced = false;
+                    g.own_upload_landed();
                     if g.staged_commits == 0 {
                         // Zero newer commits arrived after the ambiguous PUT: promote staged pages
                         // cleanly into L1 cache and clear the staged buffer!
@@ -10337,7 +10345,7 @@ fn flush_staged_unlocked_impl(
         }
     }
 
-    let (s3, key, mkey, ltx_bytes, hdr, next_txid, new_commit_pages, prefix, mut seen) = {
+    let (s3, key, mkey, ltx_bytes, hdr, next_txid, new_commit_pages, prefix, mut seen, unclean_takeover) = {
         let mut g = inner.lock();
         if !g.has_staged() {
             return Ok(false);
@@ -10383,6 +10391,7 @@ fn flush_staged_unlocked_impl(
             new_commit_pages,
             g.prefix.clone(),
             g.checked_manifest.clone(),
+            g.unclean_takeover,
         )
     };
 
@@ -10445,10 +10454,13 @@ fn flush_staged_unlocked_impl(
             g.current_txid = next_txid;
             g.settle_uploaded_commits();
             g.flushes += 1;
-            g.fenced = false;
+            // Unless a claim has set it during the upload: that is about the next number.
+            if unclean_takeover && !g.fenced {
+                g.unclean_takeover = false;
+            }
+            g.own_upload_landed();
             g.checked_manifest = seen;
             g.pending_ambiguous_flush = None;
-            g.unclean_takeover = false;
             if g.staged_pages.is_empty() && g.flushing_pages.is_empty() {
                 g.staged_since = None;
             }
