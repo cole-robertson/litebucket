@@ -3252,6 +3252,8 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
              \n\
              OPTIONS:\n\
              \x20 --db <path>[=<prefix>]      Local SQLite file to replicate (repeatable; auto-restored on boot if absent)\n\
+             \x20                             Give each file a prefix of its own. Without one, it goes to the default below, whatever\n\
+             \x20                             the file is called, and replaces the backup of another file there\n\
              \x20 --prefix <prefix>           Default S3/R2 prefix for a single --db (default: S3_PREFIX or \"app/db\")\n\
              \x20 --tenants-dir <dir>         Watch & replicate all tenant SQLite files in parallel (can combine with --db!)\n\
              \x20 --prefix-root <prefix>      Prefix root for --tenants-dir mode (default: \"tenants\")\n\
@@ -3265,6 +3267,7 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
              \x20 --compact-every <N>         Periodic S3 LTX compaction cadence in txids (default: 64; 0 disables)\n\
              \x20 --retain <N>                Minimum recent LTX txids retained for PITR during GC (default: 32 / LITEBUCKET_RETAIN_TXIDS)\n\
              \x20 --retain-hours <H>          Time-based PITR retention window in hours (default: 168 / LITEBUCKET_RETAIN_HOURS)\n\
+             \x20 --force-overwrite           Let much smaller databases replace their backups: ALL of them, tenants too (only for one start)\n\
              \x20 --metrics-addr <host:port>  Expose Gear 1 Prometheus /metrics, /healthz, and /ready HTTP endpoints\n\
              \x20 --max-lag-secs <N>          Unhealthy threshold for /ready lag check in seconds (default: 60)\n\
              \x20 --once                      Run one replication pass (and auto-restore if absent) then exit\n\

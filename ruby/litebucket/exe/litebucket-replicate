@@ -26,6 +26,7 @@ $stdout.sync = true
 $stderr.sync = true
 
 cli = {}
+given = ARGV.take_while { |arg| arg != "--" }
 parser = OptionParser.new do |o|
   o.banner = <<~HELP
     litebucket-replicate #{LiteBucket::VERSION} — Zero-config SQLite WAL replicator for Ruby & Rails
@@ -45,7 +46,8 @@ parser = OptionParser.new do |o|
       LITEBUCKET_RETAIN_HOURS    Hours that commits stay in the bucket (default: 168)
       LITEBUCKET_PREFIX_ROOT     S3 prefix namespace (default: litebucket)
       LITEBUCKET_REPLICATE_DBS   Comma-separated `path=prefix` overrides (overrides auto-discovery)
-      LITEBUCKET_DB              Explicit single SQLite DB path override
+      LITEBUCKET_DB              Explicit single SQLite DB path override. It is backed up as <prefix>/production,
+                                 whatever the file is called. For another database, use LITEBUCKET_REPLICATE_DBS
       STORAGE_ROOT               Local SQLite storage directory (default: /rails/storage or ./storage)
 
     OPTIONS:
@@ -54,7 +56,7 @@ parser = OptionParser.new do |o|
   o.on("--prefix PREFIX", "--prefix-root PREFIX", "S3 prefix namespace (overrides LITEBUCKET_PREFIX_ROOT)") do |v|
     cli[:prefix_root] = v
   end
-  o.on("--db PATH", "Explicit single SQLite DB path (overrides LITEBUCKET_DB)") do |v|
+  o.on("--db PATH", "Explicit single SQLite DB path (overrides LITEBUCKET_DB).", "It is backed up as <prefix>/production, whatever the file is called.", "For another database, use LITEBUCKET_REPLICATE_DBS") do |v|
     cli[:db] = v
   end
   o.on("--lock-file PATH", "Path to flock file (overrides LITEBUCKET_LOCK_FILE)") do |v|
@@ -68,6 +70,12 @@ parser = OptionParser.new do |o|
   end
   o.on("--once", "Run a single replication pass and exit") do
     cli[:once] = true
+  end
+  o.on("--force-overwrite", "Let much smaller databases replace their backups: ALL of them, tenants too (only for one start)") do
+    # OptionParser also takes `-f`, `--force` and `--force_overwrite` for it.
+    raise OptionParser::InvalidOption unless given.include?("--force-overwrite")
+
+    cli[:force_overwrite] = true
   end
   o.on("-v", "--version", "Print version and exit") do
     puts "litebucket-replicate #{LiteBucket::VERSION}"
@@ -189,7 +197,8 @@ opts = {
   retain_txids: parse_env_int("LITEBUCKET_RETAIN_TXIDS", 32),
   retain_hours: cli[:retain_hours] || parse_env_int("LITEBUCKET_RETAIN_HOURS", 168),
   auto_restore: !%w[0 false no].include?(auto_restore_raw&.downcase),
-  once: cli[:once] || LiteBucket.truthy_env?("LITEBUCKET_REPLICATE_ONCE")
+  once: cli[:once] || LiteBucket.truthy_env?("LITEBUCKET_REPLICATE_ONCE"),
+  replace_larger_backup: cli[:force_overwrite]
 }
 
 bucket = LiteBucket::BUCKET_ENV_KEYS.map { |k| LiteBucket.env_present(k) }.find { |v| !v.nil? }

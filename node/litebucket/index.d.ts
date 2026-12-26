@@ -72,10 +72,33 @@ export interface ReplicateConfig {
   interval_ms?: number;
   max_workers?: number;
   lock_file?: string | null;
+  /**
+   * After how many pages a checkpoint runs, so that the `-wal` file is used again from the start (1000 by default). `0`:
+   * never, so it grows. With a smaller number, already with 100, an app that doesn't wait for locks gets more "database
+   * is locked" errors. `node:sqlite` doesn't wait by default.
+   */
+  checkpoint_pages?: number;
+  /** @deprecated Has no effect. Use `checkpoint_pages`. */
   checkpoint_threshold_pages?: number;
+  /** After how many uploads the bucket is compacted and cleaned up (64 by default). `0`: never, so it grows. */
+  compact_every?: number;
+  /** @deprecated Has no effect. Use `compact_every`. */
   compact_every_txids?: number;
   retain_txids?: number;
+  /**
+   * How many hours commits stay in the bucket (168 by default, or `LITEBUCKET_RETAIN_HOURS`), but a restore usually
+   * reaches back only to the last compaction. `0`: only `retain_txids` counts.
+   */
+  retain_hours?: number;
+  /** @deprecated Has no effect. Use `retain_hours`, in hours. */
   retain_duration_secs?: number;
+  once?: boolean;
+  /**
+   * Lets a database replace its backup in the bucket although it is much smaller. It counts for ALL databases and
+   * tenants until the app ends, also for a new, empty one. So set it for one start only.
+   */
+  replace_larger_backup?: boolean;
+  /** @deprecated Has no effect. `replace_larger_backup` lets a much smaller database replace its backup in the bucket. */
   allow_destructive_shrink?: boolean;
 }
 

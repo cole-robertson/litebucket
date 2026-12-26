@@ -464,6 +464,75 @@ struct ReplicateFfiConfig {
     retain_hours: Option<u64>,
     #[serde(default)]
     once: bool,
+    #[serde(skip)]
+    replace_larger_backup: bool,
+    #[serde(flatten)]
+    other: serde_json::Map<String, serde_json::Value>,
+}
+
+impl ReplicateFfiConfig {
+    /// Reads `replace_larger_backup`. Returns a line for stderr if it is on, and one about each option without effect. That
+    /// is no error, because apps run with such options today.
+    fn read_other_names(&mut self, json: &str) -> Vec<String> {
+        use serde_json::Value;
+        let (mut other, mut lines) = (std::mem::take(&mut self.other), Vec::new());
+        // It destroys, so nothing but `true` means yes.
+        match other.remove("replace_larger_backup") {
+            None | Some(Value::Null | Value::Bool(false)) => {}
+            Some(Value::Bool(true)) => {
+                self.replace_larger_backup = true;
+                lines.push(
+                    "\"replace_larger_backup\" (--force-overwrite) is on, for all databases and tenants: each one that is \
+                     much smaller than its backup in the bucket replaces it, also a new, empty one. Take it out again \
+                     after this start"
+                        .into(),
+                );
+            }
+            Some(_) => lines.push("\"replace_larger_backup\" has no effect, because it isn't true".into()),
+        }
+        // Apps may have these, and they have never done anything. An upgrade must not switch them on.
+        let mut set = |name: &str| other.remove(name).filter(|value| !matches!(value, Value::Null | Value::Bool(false)));
+        // Read as for the retention.
+        let hours_in_env = std::env::var("LITEBUCKET_RETAIN_HOURS").is_ok_and(|s| s.trim().parse::<u64>().is_ok());
+        for (name, works, is_set, unit) in [
+            ("checkpoint_threshold_pages", "checkpoint_pages", self.checkpoint_pages.is_some(), 1),
+            ("compact_every_txids", "compact_every", self.compact_every.is_some(), 1),
+            ("retain_duration_secs", "retain_hours", self.retain_hours.is_some(), 3600),
+        ] {
+            let Some(value) = set(name) else { continue };
+            let same = value.as_u64().filter(|n| n % unit == 0).map(|n| format!(": {}", n / unit)).unwrap_or_default();
+            // No value if something else counts today: taking it over could delete old states.
+            let instead = match works {
+                _ if is_set => format!("{works:?} counts"),
+                "retain_hours" if hours_in_env => "LITEBUCKET_RETAIN_HOURS counts".into(),
+                _ => format!("Use {works:?}{same}"),
+            };
+            lines.push(format!("{name:?} has no effect, as before. {instead}"));
+        }
+        for name in ["allow_destructive_shrink", "force_overwrite"] {
+            if set(name).is_some() {
+                lines.push(format!(
+                    "{name:?} has no effect, as before. \"replace_larger_backup\": true lets a much smaller database \
+                     replace its backup in the bucket"
+                ));
+            }
+        }
+
+        let mut unknown: Vec<_> = other.keys().map(|name| format!("{name:?}")).collect();
+        let config: Value = serde_json::from_str(json).unwrap_or_default();
+        for (i, db) in config["dbs"].as_array().into_iter().flatten().enumerate() {
+            let names = db.as_object().into_iter().flat_map(|db| db.keys());
+            let names = names.filter(|name| !["path", "prefix", "tenant_key_id"].contains(&name.as_str()));
+            unknown.extend(names.map(|name| format!("dbs[{i}].{name:?}")));
+        }
+        if !unknown.is_empty() {
+            // Cut off, because a pipe takes only a short line in one piece.
+            let names: String = unknown.join(", ").chars().take(900).collect();
+            let n = unknown.len();
+            lines.push(format!("{n} option(s) without effect, because the replicator doesn't know them: {names}"));
+        }
+        lines
+    }
 }
 
 fn default_ffi_prefix_root() -> String {
@@ -518,8 +587,9 @@ fn replicate_handles()
 ///
 /// Accepts JSON config (`dbs`, `tenants_dir`, `prefix_root`, `per_tenant_key`, `lock_file`,
 /// `interval_ms`, `auto_restore`, `max_workers`, `checkpoint_pages`, `compact_every`,
-/// `retain_txids`, `retain_hours`, `once`). Returns a positive handle id (`> 0`) on success, or
-/// `-1` on invalid config / missing credentials (writing the error message to `out_err_buf`).
+/// `retain_txids`, `retain_hours`, `once`, `replace_larger_backup`). An option without effect is named
+/// on stderr. Returns a positive handle id (`> 0`) on success, or `-1` on invalid config / missing
+/// credentials (writing the error message to `out_err_buf`).
 ///
 /// # Safety
 /// `config_json` must be a valid NUL-terminated UTF-8 C string; if `out_err_buf` is non-null, it
@@ -566,13 +636,17 @@ unsafe fn replicate_start_here(
         write_err("config_json is not valid UTF-8");
         return -1;
     };
-    let cfg: ReplicateFfiConfig = match serde_json::from_str(cfg_str) {
+    let mut cfg: ReplicateFfiConfig = match serde_json::from_str(cfg_str) {
         Ok(c) => c,
         Err(e) => {
             write_err(&format!("invalid replicate config JSON: {e}"));
             return -1;
         }
     };
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    for line in cfg.read_other_names(cfg_str) {
+        litebucket_vfs::vfs::say_on_stderr(&line, until);
+    }
     if cfg.dbs.is_empty() && cfg.tenants_dir.is_none() {
         write_err("replicate config requires at least one entry in `dbs` or a `tenants_dir`");
         return -1;
@@ -617,6 +691,7 @@ unsafe fn replicate_start_here(
             .unwrap_or(168)
     });
     rep_cfg.retain_duration_secs = retain_hours.saturating_mul(3600);
+    rep_cfg.allow_destructive_shrink = cfg.replace_larger_backup;
 
     let mut seen_prefixes = std::collections::HashSet::new();
     for target in &cfg.dbs {

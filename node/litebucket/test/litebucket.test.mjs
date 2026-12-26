@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { DatabaseSync } from 'node:sqlite';
@@ -513,3 +514,238 @@ for (const beside of ['nothing', 'a replicator', 'a branch call']) {
     }
   });
 }
+
+// An app with a replicator, in a process of its own, so that we can read what is said on stderr.
+async function replicate(prefix, options, { entry = {}, rows = 1, commits = 0, pause = 0, env = {} } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lb-node-options-'));
+  const app = `
+    import { DatabaseSync } from 'node:sqlite';
+    import { setTimeout as sleep } from 'node:timers/promises';
+    const [library, file, config, rows, commits, pause] = JSON.parse(process.argv[1]);
+    const { startReplicator } = await import(library);
+    const db = new DatabaseSync(file);
+    db.exec('PRAGMA journal_mode = WAL; CREATE TABLE t (id INTEGER PRIMARY KEY, x TEXT)');
+    db.prepare("WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < ?) INSERT INTO t (x) SELECT hex(zeroblob(1500)) FROM s").run(rows);
+    const rep = startReplicator(config);
+    const uploads = async (n) => {
+      const end = Date.now() + 60_000;
+      let status = rep.status();
+      for (; status.total_syncs + status.total_errors < n; status = rep.status()) {
+        if (Date.now() > end) throw new Error(JSON.stringify(status));
+        await sleep(5);
+      }
+      return status;
+    };
+    await uploads(1);
+    for (let i = 1; i <= commits; i++) {
+      if (i === commits) await sleep(pause);
+      const before = rep.status().total_syncs;
+      db.exec('INSERT INTO t DEFAULT VALUES');
+      await uploads(before + 1);
+    }
+    await sleep(300); // a compaction that is still running
+    console.log(JSON.stringify(rep.stop()));
+  `;
+  const config = { dbs: [{ path: path.join(dir, 'app.sqlite3'), prefix, ...entry }], interval_ms: 10, ...options };
+  const args = JSON.stringify([new URL('../index.mjs', import.meta.url).href, config.dbs[0].path, config, rows, commits, pause]);
+  try {
+    const run = spawn(process.execPath, ['--no-warnings', '--input-type=module', '-e', app, args], {
+      env: { ...process.env, ...env },
+      timeout: 120_000,
+    });
+    let [stdout, stderr] = ['', ''];
+    run.stdout.on('data', (part) => (stdout += part));
+    run.stderr.on('data', (part) => (stderr += part));
+    const [status] = await once(run, 'close');
+    assert.equal(status, 0, stderr);
+    const list = await fetch(`${mockS3.endpoint}/node-test-bucket?list-type=2&prefix=${prefix}/ltx/`);
+    const copy = path.join(dir, 'copy.sqlite3');
+    pullToFile(prefix, copy);
+    const backup = new DatabaseSync(copy);
+    const saved = backup.prepare('SELECT count(*) AS n FROM t').get().n;
+    backup.close();
+    return {
+      ...JSON.parse(stdout),
+      said: stderr.split('\n').filter(Boolean),
+      transactions: (await list.text()).split('<Key>').length - 1, // how far back the bucket goes
+      saved,
+    };
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const newPrefix = () => `node-options/${crypto.randomUUID()}`;
+
+// Apps may have them, and they have never done anything. An upgrade must not switch them on.
+test('Three old names stay without effect, whatever else is set, and a line names the one that works', async () => {
+  const works = { checkpoint_threshold_pages: 'checkpoint_pages', compact_every_txids: 'compact_every', retain_duration_secs: 'retain_hours' };
+  const counts = (end) => [end.total_syncs, end.total_checkpoints, end.total_compactions, end.transactions];
+  const lines = (options) =>
+    Object.keys(works).filter((name) => options[name] != null).map((name) => {
+      const value = name === 'retain_duration_secs' ? options[name] / 3600 : options[name];
+      const same = Number.isInteger(value) && value >= 0 ? `: ${value}` : '';
+      const instead = options[works[name]] == null ? `Use "${works[name]}"${same}` : `"${works[name]}" counts`;
+      return `[litebucket] "${name}" has no effect, as before. ${instead}`;
+    });
+  const plain = await replicate(newPrefix(), {}, { commits: 12 });
+  assert.deepEqual([counts(plain), plain.said], [[13, 0, 0, 13], []]);
+  const same = async (options) => {
+    const end = await replicate(newPrefix(), options, { commits: 12 });
+    assert.deepEqual([counts(end), end.said], [counts(plain), lines(options)], JSON.stringify(options));
+  };
+  assert.deepEqual(lines({ retain_duration_secs: 2_592_000 }), ['[litebucket] "retain_duration_secs" has no effect, as before. Use "retain_hours": 720']);
+  await Promise.all([
+    { retain_duration_secs: 2_592_000 },
+    { checkpoint_threshold_pages: 1 },
+    { checkpoint_threshold_pages: 0 },
+    { compact_every_txids: 1 },
+    { retain_duration_secs: 0 },
+    { checkpoint_threshold_pages: '1', compact_every_txids: 1.5, retain_duration_secs: -1 },
+    { checkpoint_threshold_pages: 1, compact_every_txids: 1, retain_duration_secs: 0 },
+    { checkpoint_threshold_pages: null, compact_every_txids: null, retain_duration_secs: null },
+  ].map(same));
+
+  // Beside the names that work, these count, and no line says to change them.
+  const both = { checkpoint_pages: 1000, checkpoint_threshold_pages: 1, compact_every: 64, compact_every_txids: 1, retain_hours: 168, retain_duration_secs: 0 };
+  const end = await replicate(newPrefix(), both, { commits: 12 });
+  assert.deepEqual([counts(end), end.said], [counts(plain), [
+    '[litebucket] "checkpoint_threshold_pages" has no effect, as before. "checkpoint_pages" counts',
+    '[litebucket] "compact_every_txids" has no effect, as before. "compact_every" counts',
+    '[litebucket] "retain_duration_secs" has no effect, as before. "retain_hours" counts',
+  ]]);
+  const working = async (options, counter) => {
+    const end = await replicate(newPrefix(), options, { commits: 12 });
+    assert.ok(end[counter] > 0, `${JSON.stringify(options)}: ${end[counter]} ${counter}`);
+    assert.deepEqual(end.said, lines(options));
+  };
+  await Promise.all([
+    working({ checkpoint_pages: 4, checkpoint_threshold_pages: 0 }, 'total_checkpoints'),
+    working({ compact_every: 4, compact_every_txids: 0 }, 'total_compactions'),
+  ]);
+  // All commits but the last are 2 s old when the last compaction looks for what may go.
+  const kept = async (options, env, all, instead) => {
+    const often = { compact_every: 1, retain_txids: 1, ...options };
+    const end = await replicate(newPrefix(), often, { commits: 8, pause: 2_000, env });
+    const what = `${JSON.stringify(options)} ${JSON.stringify(env)}: ${end.transactions} of 9 transactions left`;
+    assert.equal(end.transactions === 9, all, what);
+    assert.equal(end.saved, 9, what);
+    assert.deepEqual(end.said, [`[litebucket] "retain_duration_secs" has no effect, as before. ${instead}`], what);
+  };
+  await Promise.all([
+    kept({ retain_duration_secs: 0 }, {}, true, 'Use "retain_hours": 0'), // 7 days
+    // `retain_hours` would beat the variable, so no line may say to set it.
+    kept({ retain_duration_secs: 86_400 }, { LITEBUCKET_RETAIN_HOURS: '2160' }, true, 'LITEBUCKET_RETAIN_HOURS counts'),
+    kept({ retain_duration_secs: 600 }, { LITEBUCKET_RETAIN_HOURS: ' 0 ' }, false, 'LITEBUCKET_RETAIN_HOURS counts'),
+    kept({ retain_duration_secs: 86_400 }, { LITEBUCKET_RETAIN_HOURS: '90 days' }, true, 'Use "retain_hours": 24'), // 7 days
+    kept({ retain_duration_secs: 600, retain_hours: 0 }, { LITEBUCKET_RETAIN_HOURS: '720' }, false, '"retain_hours" counts'),
+  ]);
+});
+
+test('An option that the replicator does not know is named on stderr, and stops nothing', async () => {
+  const known = { tenants_dir: null, prefix_root: 'tenants', per_tenant_key: false, lock_file: null, auto_restore: true, max_workers: 8, retain_txids: 32, once: false };
+  assert.deepEqual((await replicate(newPrefix(), known, { entry: { tenant_key_id: null } })).said, []);
+
+  const typos = { checkpoint_page: 'secret-1', 'a\nb': 'secret-2' };
+  const end = await replicate(newPrefix(), typos, { entry: { tenant_key: 'secret-3' }, commits: 2 });
+  assert.equal(end.saved, 3);
+  assert.equal(end.said.length, 1, end.said.join('\n'));
+  for (const name of ['"checkpoint_page"', '"a\\nb"', 'dbs[0]."tenant_key"']) assert.ok(end.said[0].includes(name), end.said[0]);
+  assert.ok(!end.said[0].includes('secret'), end.said[0]);
+
+  const many = Object.fromEntries(Array.from({ length: 5_000 }, (_, i) => [`option_${i}`, i]));
+  const [line, ...more] = (await replicate(newPrefix(), many)).said;
+  assert.ok(more.length === 0 && line.length < 4_000, `${line.length} characters`); // a pipe takes that in one piece
+});
+
+test('Only replace_larger_backup: true replaces a backup by a much smaller database', async () => {
+  const prefix = newPrefix();
+  assert.equal((await replicate(prefix, {}, { rows: 300 })).saved, 300);
+  const off = (name) => `"${name}" has no effect, as before. "replace_larger_backup": true`;
+  for (const [options, ...lines] of [
+    [{}],
+    [{ replace_larger_backup: false, force_overwrite: false, allow_destructive_shrink: false }],
+    [{ replace_larger_backup: null, force_overwrite: null, allow_destructive_shrink: null }],
+    [{ replace_larger_backup: 'true' }, `"replace_larger_backup" has no effect, because it isn't true`],
+    [{ replace_larger_backup: 1 }, `"replace_larger_backup" has no effect, because it isn't true`],
+    // These may be in a config, because they did nothing. An upgrade must not switch them on.
+    [{ force_overwrite: true }, off('force_overwrite')],
+    [{ allow_destructive_shrink: true, force_overwrite: true }, off('allow_destructive_shrink'), off('force_overwrite')],
+  ]) {
+    const { said, saved } = await replicate(prefix, options);
+    const what = `${JSON.stringify(options)}: ${said.join('\n')}`;
+    assert.equal(saved, 300, what);
+    assert.equal(said.length, lines.length + 1, what);
+    for (const [i, line] of [...lines, 'refusing to overwrite'].entries()) assert.ok(said[i].includes(line), what);
+  }
+  const { said, saved } = await replicate(prefix, { replace_larger_backup: true });
+  assert.equal(saved, 1);
+  assert.equal(said.length, 1, said.join('\n'));
+  assert.ok(said[0].includes('"replace_larger_backup" (--force-overwrite) is on'), said[0]);
+});
+
+test('replace_larger_backup counts for every database of the start, and keeps the key of each tenant', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lb-node-force-'));
+  const root = newPrefix();
+  // Each in a process of its own, so that no page is still in memory.
+  const node = (code, ...args) => {
+    const head = `
+      import fs from 'node:fs';
+      import { DatabaseSync } from 'node:sqlite';
+      import { openDatabase, startReplicator } from ${JSON.stringify(new URL('../index.mjs', import.meta.url).href)};
+      const args = process.argv.slice(1).map((arg) => JSON.parse(arg));`;
+    const run = spawnSync(process.execPath, ['--no-warnings', '--input-type=module', '-e', head + code, ...args.map((a) => JSON.stringify(a))], {
+      encoding: 'utf8',
+      env: { ...process.env, LITEBUCKET_ENCRYPTION_KEY: '7'.repeat(64) },
+      timeout: 120_000,
+    });
+    assert.equal(run.status, 0, run.stderr);
+    return JSON.parse(run.stdout);
+  };
+  // `path`, prefix and key: two in `dbs`, two in `tenants_dir`
+  const all = [
+    [path.join(dir, 'main.sqlite3'), `${root}/main`, undefined],
+    [path.join(dir, 'shop.sqlite3'), `${root}/shop`, 'shop-key'],
+    [path.join(dir, 'tenants', 'a.sqlite3'), `${root}/tenants/a`, 'a'],
+    [path.join(dir, 'tenants', 'b.sqlite3'), `${root}/tenants/b`, 'b'],
+  ];
+  const dbs = all.slice(0, 2).map(([file, prefix, key]) => ({ path: file, prefix, tenant_key_id: key }));
+  const config = { dbs, tenants_dir: path.join(dir, 'tenants'), prefix_root: `${root}/tenants`, per_tenant_key: true, once: true };
+  const replicate = (rows, options = {}) => node(`
+    const [files, rows, config] = args;
+    for (const file of files) {
+      if (rows) for (const end of ['', '-wal', '-shm', '-litebucket-pos.json']) fs.rmSync(file + end, { force: true });
+      const db = new DatabaseSync(file);
+      db.exec('PRAGMA journal_mode = WAL; CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY, x TEXT)');
+      for (let i = 0; i < (rows || 1); i++) db.exec('INSERT INTO t (x) VALUES (hex(zeroblob(1500)))');
+      db.close();
+    }
+    const rep = startReplicator(config);
+    while (!rep.status().finished) await new Promise((r) => setTimeout(r, 20));
+    console.log(JSON.stringify(rep.stop()));`, all.map(([file]) => file), rows, { ...config, ...options }).total_errors;
+  const read = (key, pinTxid) => node(`
+    console.log(JSON.stringify(args[0].map(([prefix, tenantKeyId]) => {
+      try {
+        const db = openDatabase(prefix, { readOnly: true, diskCacheMb: 0, tenantKeyId, pinTxid: args[1] ?? undefined });
+        return db.prepare('SELECT count(*) AS n FROM t').get().n;
+      } catch { return 'unreadable'; }
+    })));`, all.map(([, prefix, own]) => [prefix, key(own)]), pinTxid ?? null);
+  const own = (key) => key;
+  try {
+    fs.mkdirSync(path.join(dir, 'tenants'));
+    assert.equal(replicate(100), 0);
+    assert.equal(replicate(0), 0); // one more row
+    assert.deepEqual(read(own), [101, 101, 101, 101]);
+    assert.equal(replicate(1), 4);
+    assert.deepEqual(read(own), [101, 101, 101, 101], 'refused');
+
+    assert.equal(replicate(1, { replace_larger_backup: true }), 0);
+    assert.deepEqual(read(own), [1, 1, 1, 1]);
+    assert.deepEqual(read(own, 2), [101, 101, 101, 101], 'the state before');
+    assert.deepEqual(read(() => undefined), [1, 'unreadable', 'unreadable', 'unreadable'], 'with the main key');
+    assert.equal(replicate(0, { compact_every: 1 }), 0); // it goes on without the option, and compacts
+    assert.deepEqual(read(own), [2, 2, 2, 2]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

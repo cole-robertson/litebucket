@@ -219,6 +219,46 @@ class TestWorker(unittest.TestCase):
                 self.assertEqual(cloud.execute("SELECT count(*) FROM t").fetchone(), (1,))
                 cloud.close()
 
+    def test_it_names_options_without_effect_and_a_stderr_that_nobody_reads_stops_nothing(self) -> None:
+        options = '"checkpoint_page": "secret", "compact_every": 6, "compact_every_txids": 5, "force_overwrite": True, "replace_larger_backup": True, "interval_ms": 50'
+        head = HEAD.replace('"interval_ms": 50', options).replace('"prefix": prefix', '"prefix": prefix, "tenant_key": "secret"')
+        code = head.replace("import litebucket", "import litebucket\nsignal.signal(signal.SIGPIPE, signal.SIG_DFL)") + textwrap.dedent("""
+            app.execute("INSERT INTO t DEFAULT VALUES")
+            rep.stop()
+        """)
+        for kind in ("read", "full", "nobody reads"):
+            with self.subTest(kind):
+                self.db.unlink(missing_ok=True)
+                self.prefix = f"py-worker/{uuid.uuid4()}"
+                log = self.tmp / "stderr"
+                reader, stderr = os.pipe()
+                if kind == "read":
+                    os.close(stderr)
+                    stderr = os.open(log, os.O_CREAT | os.O_WRONLY)
+                elif kind == "full":
+                    os.set_blocking(stderr, False)
+                    with contextlib.suppress(BlockingIOError):
+                        while True:
+                            os.write(stderr, b"." * 4096)
+                    os.set_blocking(stderr, True)
+                else:
+                    os.close(reader)
+                app = subprocess.run(
+                    [sys.executable, "-c", code, str(PKG_ROOT), str(self.db), self.prefix], stderr=stderr, timeout=200,
+                    env=os.environ | {"LITEBUCKET_WORKER_PATH": str(self.worker)},
+                )
+                os.close(stderr)
+                if kind != "nobody reads":
+                    os.close(reader)
+                self.assertEqual(app.returncode, 0)
+                self.assertEqual(self.rows(), ([(1,)], [(1,)]))
+                if kind == "read":
+                    said = log.read_text()
+                    for part in ('"compact_every_txids" has no effect, as before. "compact_every" counts', '"force_overwrite" has no effect',
+                                 '"replace_larger_backup" (--force-overwrite) is on', '"checkpoint_page", dbs[0]."tenant_key"'):
+                        self.assertIn(part, said)
+                    self.assertEqual((said.count("\n"), said.count("secret")), (4, 0), said)
+
     def test_it_ends_with_the_app_although_a_forked_child_lives_on(self) -> None:
         app = self.app("""
             wait_for(lambda s: s["total_syncs"] >= 1)
