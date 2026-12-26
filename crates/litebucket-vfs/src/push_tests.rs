@@ -654,6 +654,101 @@ fn a_forced_clone_that_cannot_erase_the_old_copy_fails() {
     }
 }
 
+/// Puts the secret into chunks that `promote` names, and nothing else needs the old ones.
+fn promote_into_staging(b: &Arc<Bucket>) {
+    branch(b, "staging", "work");
+    let db = open(b, "work", None).unwrap();
+    db.conn().execute("UPDATE t SET v = 'SECRET-NAME', pad = randomblob(1000)", []).unwrap();
+    db.compact_and_gc().unwrap();
+    drop(db);
+    crate::ops::promote_branch_with_store(dy(b), "work", "staging", None, true, None, None).unwrap();
+    crate::ops::shred_prefix_with_store(dy(b), "work").unwrap();
+    assert!(!b.keys("staging/snapshots/chunk-").is_empty());
+}
+
+/// While a redacted clone runs, somebody makes a branch of what it replaces. The branch needs the old chunks, so they
+/// stay, and the clone has to say so, whatever they are called.
+#[test]
+fn a_forced_clone_says_if_a_new_branch_keeps_the_old_copy() {
+    let f = Files::new();
+    let (seed, _) = with_unredacted_copy(&f, 150);
+    for promoted in [false, true] {
+        let seed = seed.fork();
+        if promoted {
+            promote_into_staging(&seed);
+        }
+        let (mut kept, mut silent) = (None, Vec::new());
+        for at in 1.. {
+            let b = seed.fork();
+            let other = Arc::clone(&b);
+            *b.hook.lock() = Some((
+                at,
+                Box::new(move || {
+                    let _ = crate::ops::branch_sqlite_prefix_with_store_keys(
+                        dy(&other), "staging", "preview", None, false, None, None, true,
+                    );
+                }),
+            ));
+            let said = clone(&b, REDACT, true).map_err(|e| e.to_string());
+            if b.hook.lock().take().is_some() {
+                break;
+            }
+            match said {
+                Ok(_) if leaked(&b) => silent.push(at),
+                Err(e) if e.contains("still in the bucket. Run the clone again") => kept = Some(b),
+                _ => {}
+            }
+        }
+        assert!(silent.is_empty(), "promoted {promoted}: OK with old data left, branch made before request {silent:?}");
+
+        // Running it again says what is in the way, and works once that is gone.
+        let b = kept.expect("in some order, the branch keeps them");
+        assert!(leaked(&b));
+        let e = clone(&b, REDACT, true).unwrap_err().to_string();
+        assert!(e.contains("active child branch(es): preview"), "{e}");
+        crate::ops::shred_prefix_with_store(dy(&b), "preview").unwrap();
+        clone(&b, REDACT, true).unwrap();
+        assert!(!leaked(&b));
+        assert_no_leftovers(&b, "staging", "once the branch is gone");
+    }
+}
+
+/// Every kind of file that a database can have: none of them makes a clone say that something is left.
+#[test]
+fn a_forced_redacted_clone_is_fine_over_every_kind_of_file() {
+    let f = Files::new();
+    let (b, _) = with_unredacted_copy(&f, 150);
+    promote_into_staging(&b);
+    let db = open(&b, "staging", None).unwrap();
+    db.conn().execute("UPDATE t SET v = 'SECRET-NAME' WHERE id = 9", []).unwrap();
+    db.compact_and_gc().unwrap();
+    db.conn().execute("UPDATE t SET v = 'SECRET-NAME' WHERE id = 10", []).unwrap();
+    drop(db);
+    let newest = b.keys("staging/ltx/").pop().unwrap();
+    let (frame, _) = b.objects.read()[&newest].clone();
+    let txid = newest.strip_prefix("staging/ltx/").unwrap().strip_suffix(".ltx").unwrap();
+    for level in ["l1", "l2"] {
+        b.store(&format!("staging/ltx/{txid}-{level}-{txid}.ltx"), frame.to_vec()).unwrap();
+    }
+    // A cleanup that died has left its list. That holds names, no data, and nothing ever deletes it.
+    let list = format!("staging/snapshots/.retiring/{}", uuid::Uuid::new_v4());
+    b.store(&list, serde_json::to_vec(&b.keys("staging/snapshots/c")).unwrap()).unwrap();
+    for kind in ["snapshots/chunk-", "snapshots/c0", "snapshots/boot-"] {
+        assert!(!b.keys(&format!("staging/{kind}")).is_empty(), "{kind}");
+    }
+    for again in [false, true] {
+        clone(&b, REDACT, true).unwrap_or_else(|e| panic!("again {again}: {e}"));
+        assert!(!leaked(&b));
+        assert_no_leftovers(&b, "staging", "after the clone");
+    }
+    assert_eq!(b.keys(&list).len(), 1);
+
+    // What we can't place may be old data.
+    b.store("staging/snapshots/unknown", b"?".to_vec()).unwrap();
+    let e = clone(&b, REDACT, true).unwrap_err().to_string();
+    assert!(e.contains("still in the bucket"), "{e}");
+}
+
 #[test]
 fn a_push_that_cannot_clean_up_says_that_it_is_live() {
     let f = Files::new();

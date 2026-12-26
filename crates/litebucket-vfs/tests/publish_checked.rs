@@ -15,9 +15,10 @@ use std::time::Duration;
 use bytes::Bytes;
 use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3MetricsSnapshot};
 use litebucket_vfs::{
-    EncryptionKey, LogicalMergeOptions, S3SqliteDb, S3VfsOptions, branch_sqlite_prefix_with_store_ttl,
-    merge_branch_with_store_opts, promote_branch_with_store, rekey_prefix_with_store, restore_in_place_with_store,
-    shred_prefix_with_store,
+    EncryptionKey, LogicalMergeOptions, S3SqliteDb, S3VfsOptions, SyncMode, branch_sqlite_prefix_with_store_ttl,
+    merge_branch_with_store_opts, promote_branch_with_store, push_sqlite_file_with_store, rekey_prefix_with_store,
+    restore_in_place_with_store,
+    shred_prefix_with_store, verify_prefix_streaming_with_store,
 };
 use parking_lot::{Mutex, RwLock};
 
@@ -36,6 +37,8 @@ struct Bucket {
     down: AtomicBool,
     /// Right before this object is written.
     before_put: Mutex<Option<(String, Rival)>>,
+    /// Right after it.
+    after_put: Mutex<Option<(String, Rival)>>,
 }
 
 impl Bucket {
@@ -101,7 +104,14 @@ impl BlockingObjectStore for Bucket {
                 self.insert(key, body)?;
                 Err(S3Error::PreconditionFailed(key.into()))
             }
-            Err(_) => self.insert(key, body),
+            Err(_) => {
+                let etag = self.insert(key, body);
+                let due = self.after_put.lock().take_if(|(at, _)| at == key);
+                if let Some((_, strike)) = due {
+                    strike();
+                }
+                etag
+            }
         }
     }
     fn put_if_none_match_with_timeout(&self, key: &str, body: Vec<u8>, _: Duration) -> Result<String, S3Error> {
@@ -498,8 +508,10 @@ fn a_lost_answer_breaks_nothing() {
 fn can_run_again(command: Command) {
     let (b, old, said) = with_a_lost_answer(command, true);
     let e = said.expect_err("nobody can know");
-    assert!(e.contains("not clear whether") && e.contains("run it again."), "{command:?} said {e}");
+    assert!(e.contains("not clear whether") && e.contains("before you run it again"), "{command:?} said {e}");
     let rekeys = matches!(command, Command::Encrypt | Command::NewKey);
+    assert_eq!(e.contains("only the new version has"), !rekeys, "{command:?} said {e}");
+    assert_eq!(e.contains("fine with only the new key"), rekeys, "{command:?} said {e}");
     assert_eq!(e.contains("Keep the old key until it has said OK."), rekeys, "{command:?} said {e}");
     command.run(&b, old).unwrap_or_else(|again| panic!("{command:?} said {e}, and again: {again}"));
     command.in_effect(&b).unwrap_or_else(|now| panic!("{command:?} said OK the second time, and now: {now}"));
@@ -541,4 +553,464 @@ fn a_large_restore_that_says_ok_has_taken_effect() {
         }
     }
     assert!(b.before_put.lock().is_none(), "nobody has struck");
+}
+
+/// What goes up in pieces, with an app next to it that has both keys during a `rekey`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Big {
+    Rekey,
+    Promote,
+    /// All its pieces are there already, because the branch has not changed.
+    PromoteUnchanged,
+    Restore,
+    /// All its pieces are there already, because the old version was compacted.
+    RestoreCompacted,
+    /// So large that it goes to disk first.
+    Commit,
+    /// Every second row of a large table.
+    CommitScattered,
+    /// 20 MB into a small database: two pieces. The next `INSERT` writes both again, the first page and the last one.
+    CommitInTwoPieces,
+}
+use Big::*;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Others {
+    Compact,
+    /// One more commit first, so the snapshot is past ours.
+    CommitAndCompact,
+}
+
+/// The default, 16 MB.
+const PIECE: u32 = 4096;
+/// 35 MB.
+const MUCH: &str = "INSERT INTO big WITH RECURSIVE i(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM i WHERE n<9000) SELECT zeroblob(3900) FROM i";
+
+/// An app with `piece` pages in a piece, which keeps `retain` commits. 0 is `--retain-hours 0`.
+fn app(b: &Arc<Bucket>, prefix: &str, piece: u32, retain: u64, key: Option<EncryptionKey>) -> S3SqliteDb {
+    let mut o = S3VfsOptions::new(prefix);
+    o.snapshot_chunk_pages = piece;
+    o.retain_txids = retain;
+    o.encryption_key = key;
+    o.auto_refresh_on_lock = true; // the default everywhere but in Rust
+    S3SqliteDb::open_with_store(dy(b), o).unwrap()
+}
+
+fn small_commit(db: &S3SqliteDb) {
+    db.conn().execute("UPDATE t SET a = a + 1 WHERE id = 2", []).unwrap();
+}
+
+fn commit_of_others(big: Big, db: &S3SqliteDb) {
+    small_commit(db);
+    if big == CommitInTwoPieces {
+        db.conn().execute("INSERT INTO big VALUES (zeroblob(3900))", []).unwrap();
+    }
+}
+
+/// Versions up to v0.8.0 don't say which commit a snapshot ends with.
+fn as_v080_writes_it(b: &Arc<Bucket>) {
+    let (body, _) = b.find("main/manifest.json").unwrap();
+    let mut manifest: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    manifest.as_object_mut().unwrap().remove("last_ltx");
+    b.insert("main/manifest.json", serde_json::to_vec(&manifest).unwrap()).unwrap();
+}
+
+impl Big {
+    fn old_key(self) -> Option<EncryptionKey> {
+        (self == Rekey).then(|| EncryptionKey::from_bytes(OLD_KEY))
+    }
+    fn key(self) -> Option<EncryptionKey> {
+        self.old_key().map(|old| EncryptionKey::from_bytes(KEY).with_previous(old))
+    }
+    /// The database before it, the txid that `restore` goes back to, and the file that it will commit.
+    fn world(self, piece: u32) -> (Arc<Bucket>, u64, String) {
+        let b = Arc::new(Bucket::default());
+        let db = app(&b, "main", piece, 32, self.old_key());
+        let run = |sql: &str| db.conn().execute_batch(sql).unwrap();
+        run("CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, pad TEXT);
+             INSERT INTO t WITH RECURSIVE i(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM i WHERE n<1500) SELECT n, 0, hex(randomblob(40)) FROM i;
+             CREATE TABLE big (v BLOB);");
+        if matches!(self, Restore | RestoreCompacted | CommitScattered) {
+            run(MUCH); // `restore` only makes pieces from 16 MB on
+        }
+        db.compact_and_gc().unwrap();
+        // Changes its first piece and its last one. The next commit always changes the first.
+        let change = "UPDATE t SET pad='changed' WHERE id IN (1, 1500); INSERT INTO big VALUES (zeroblob(3900));";
+        if self == Restore {
+            run(&format!("BEGIN; {change} COMMIT"));
+        }
+        let old = db.current_txid();
+        if matches!(self, Promote | PromoteUnchanged) {
+            branch_sqlite_prefix_with_store_ttl(dy(&b), "main", "br", None, false, None, None, true, None).unwrap();
+        }
+        if self == Promote {
+            let br = app(&b, "br", piece, 32, None);
+            br.conn().execute_batch(change).unwrap();
+            br.compact_and_gc().unwrap();
+        }
+        run("UPDATE t SET pad='new' WHERE id=1");
+        (b, old, format!("main/ltx/{:016x}.ltx", db.current_txid() + 1))
+    }
+    fn run(self, b: &Arc<Bucket>, piece: u32, old: u64) -> Result<(), String> {
+        let said = match self {
+            Rekey => rekey_prefix_with_store(dy(b), "main", EncryptionKey::from_bytes(KEY), self.old_key()).map(drop),
+            Promote | PromoteUnchanged => promote_branch_with_store(dy(b), "br", "main", None, true, None, None).map(drop),
+            Restore | RestoreCompacted => restore_in_place_with_store(dy(b), "main", old, None).map(drop),
+            Commit | CommitScattered | CommitInTwoPieces => {
+                let db = app(b, "main", piece, 32, None);
+                let sql = match self {
+                    CommitScattered => "UPDATE big SET v = v || 'x' WHERE rowid % 2 = 0",
+                    CommitInTwoPieces => &MUCH.replace("9000", "5000"),
+                    _ => MUCH,
+                };
+                let sql = format!("BEGIN IMMEDIATE; UPDATE t SET a = a + 1; {sql}; COMMIT");
+                // As apps do when the database is locked.
+                let mut tries = (0..5).map(|_| {
+                    db.conn().execute_batch(&sql).inspect_err(|_| drop(db.conn().execute_batch("ROLLBACK")))
+                });
+                return tries.find(Result::is_ok).map(drop).ok_or("locked".into());
+            }
+        };
+        said.map_err(|e| e.to_string())
+    }
+}
+
+type Rows = Vec<(i64, i64, String)>;
+
+fn rows(db: &S3SqliteDb) -> Rows {
+    let sql = "SELECT id, a, pad FROM t UNION ALL SELECT -1, count(*), CAST(total(length(v)) AS TEXT) FROM big ORDER BY id";
+    let mut q = db.conn().prepare(sql).unwrap();
+    q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// What a new process finds, if `verify --deep` has nothing against it.
+fn verified(b: &Arc<Bucket>, key: Option<EncryptionKey>) -> Result<Rows, String> {
+    let report = verify_prefix_streaming_with_store(dy(b), "main", None, key.clone()).map_err(|e| e.to_string())?;
+    if !report.ok {
+        return Err(format!("{report:?}"));
+    }
+    Ok(rows(&app(b, "main", PIECE, 32, key)))
+}
+
+fn same(now: &Result<Rows, String>, want: &Rows) -> Result<(), String> {
+    match now {
+        Err(e) => Err(e.clone()),
+        Ok(now) if now != want => {
+            let wrong = now.iter().zip(want).find(|(now, want)| now != want);
+            Err(format!("{} rows instead of {}, first: {wrong:?}", now.len(), want.len()))
+        }
+        Ok(_) => Ok(()),
+    }
+}
+
+/// A real cleanup right after the commit file has landed, before its writer has looked at the manifest. The rows
+/// afterwards are the same as without it.
+fn cleaned_up_right_after(big: Big, piece: u32, others: Others, v080: bool, retain: u64) -> (Result<(), String>, Result<(), String>) {
+    let (b, old, file) = big.world(piece);
+    let undisturbed = Arc::new(Bucket::default());
+    *undisturbed.objects.write() = b.objects.read().clone();
+    big.run(&undisturbed, piece, old).unwrap();
+
+    let weak = Arc::downgrade(&b);
+    let strike = move || {
+        let Some(b) = weak.upgrade() else { return };
+        let db = app(&b, "main", piece, retain, big.key());
+        if others == Others::CommitAndCompact {
+            commit_of_others(big, &db);
+        }
+        db.compact_and_gc().unwrap();
+        if v080 {
+            as_v080_writes_it(&b);
+        }
+    };
+    *b.after_put.lock() = Some((file.clone(), Box::new(strike)));
+    let said = big.run(&b, piece, old);
+    assert!(b.after_put.lock().is_none(), "{big:?}: nobody has struck");
+
+    if others == Others::CommitAndCompact {
+        commit_of_others(big, &app(&undisturbed, "main", piece, 32, big.key()));
+    }
+    let mut found = same(&verified(&b, big.key()), &verified(&undisturbed, big.key()).unwrap());
+    let cleaned = others == Others::CommitAndCompact && retain == 0;
+    if said.is_ok() && !cleaned && !b.objects.read().contains_key(&file) {
+        found = found.and(Err("its commit file is gone".into()));
+    }
+    // It has to stay that way.
+    for b in [&b, &undisturbed] {
+        let db = app(b, "main", piece, retain, big.key());
+        (0..3).for_each(|_| small_commit(&db));
+        db.compact_and_gc().unwrap();
+    }
+    let later = same(&verified(&b, big.key()), &verified(&undisturbed, big.key()).unwrap());
+    (said, found.and(later.map_err(|e| format!("later: {e}"))))
+}
+
+/// All at once, each with its own bucket. Says every case that failed, not only the first.
+fn all_cases(cases: &[(Big, u32)], check: impl Fn(Big, u32) -> Vec<String> + Sync) {
+    let check = &check;
+    let wrong: Vec<String> = std::thread::scope(|s| {
+        let running: Vec<_> = cases.iter().map(|&(big, piece)| (big, s.spawn(move || check(big, piece)))).collect();
+        let done = running.into_iter().flat_map(|(big, t)| t.join().unwrap_or_else(|_| vec![format!("{big:?} panicked")]));
+        done.collect()
+    });
+    assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
+}
+
+const EVERY: [(Big, u32); 10] = [
+    (Rekey, 8), (Rekey, PIECE), (Promote, 8), (Promote, PIECE), (PromoteUnchanged, 8), (PromoteUnchanged, PIECE),
+    (Restore, PIECE), (RestoreCompacted, PIECE), (Commit, PIECE), (CommitScattered, PIECE),
+];
+
+#[test]
+fn a_cleanup_right_after_it_takes_nothing_away() {
+    all_cases(&EVERY, |big, piece| {
+        let mut wrong = Vec::new();
+        for (v080, retain) in [(false, 32), (true, 32), (false, 0), (true, 0)] {
+            let (said, found) = cleaned_up_right_after(big, piece, Others::Compact, v080, retain);
+            if said.is_err() || found.is_err() {
+                wrong.push(format!("{big:?}, {piece} pages, v0.8.0: {v080}, keeps {retain}: said {said:?}, {found:?}"));
+            }
+        }
+        wrong
+    });
+}
+
+/// The snapshot is past our commit, and still has one of its pieces.
+#[test]
+fn one_more_commit_before_that_cleanup_takes_nothing_away_either() {
+    all_cases(&[(Rekey, 8), (Promote, 8), (Restore, PIECE), (Commit, PIECE), (CommitScattered, PIECE)], |big, piece| {
+        let mut wrong = Vec::new();
+        for (v080, retain) in [(false, 32), (true, 32), (false, 0), (true, 0)] {
+            let (said, found) = cleaned_up_right_after(big, piece, Others::CommitAndCompact, v080, retain);
+            if said.is_err() || found.is_err() {
+                wrong.push(format!("{big:?}, {piece} pages, v0.8.0: {v080}, keeps {retain}: said {said:?}, {found:?}"));
+            }
+        }
+        wrong
+    });
+}
+
+/// Of a small database, that commit has written the only piece again. Then the command can't know whether it is in there,
+/// and says so. The database is right either way.
+#[test]
+fn without_a_piece_left_it_says_that_it_does_not_know() {
+    all_cases(&[(Rekey, PIECE), (Promote, PIECE), (PromoteUnchanged, PIECE), (RestoreCompacted, PIECE)], |big, piece| {
+        let (said, found) = cleaned_up_right_after(big, piece, Others::CommitAndCompact, false, 32);
+        let honest = said.as_ref().is_err_and(|e| e.contains("not clear whether"));
+        if honest && found.is_ok() { vec![] } else { vec![format!("{big:?}: said {said:?}, {found:?}")] }
+    });
+}
+
+/// The same for a `COMMIT`. It says "database is locked" although it is saved, so the app makes it again.
+#[test]
+#[ignore = "known and still open: nothing in the manifest tells"]
+fn without_a_piece_left_a_large_commit_is_not_made_twice() {
+    all_cases(&[(CommitInTwoPieces, PIECE)], |big, piece| {
+        let (_, found) = cleaned_up_right_after(big, piece, Others::CommitAndCompact, false, 32);
+        found.err().map(|e| format!("{big:?}: {e}")).into_iter().collect()
+    });
+}
+
+/// Others are one commit further when a large one hears that it is saved. In batched mode, the next small one would say
+/// OK on what the process still has, and get lost.
+#[test]
+fn after_a_large_commit_the_next_one_builds_on_what_others_have_written() {
+    let (b, _, file) = Commit.world(PIECE);
+    let mut o = S3VfsOptions::new("main");
+    (o.sync_mode, o.write_lease, o.flush_interval_ms) = (SyncMode::Batched, true, 0);
+    let db = S3SqliteDb::open_with_store(dy(&b), o).unwrap();
+    db.conn().busy_timeout(Duration::from_secs(5)).unwrap();
+    let weak = Arc::downgrade(&b);
+    let strike = move || {
+        let Some(b) = weak.upgrade() else { return };
+        let other = app(&b, "main", PIECE, 32, None); // without the lease, like the commands
+        small_commit(&other);
+        other.compact_and_gc().unwrap();
+    };
+    *b.after_put.lock() = Some((file, Box::new(strike)));
+    db.conn().execute_batch(&format!("BEGIN; {MUCH}; COMMIT")).unwrap();
+    assert!(b.after_put.lock().is_none(), "nobody has struck");
+    db.conn().execute("UPDATE t SET pad = 'next' WHERE id = 5", []).unwrap();
+    db.flush().unwrap();
+    let now = verified(&b, None).unwrap();
+    let row = |id: i64| now.iter().find(|row| row.0 == id).unwrap();
+    assert_eq!((row(2).1, row(5).2.as_str(), row(-1).1), (1, "next", 9000));
+}
+
+/// v0.8.0 takes its own commit for a stray one if somebody compacts right after it, and deletes the file. The snapshot
+/// ends with that commit, and ours fits into its place. It must be refused, and must not stay there: whoever is at
+/// the version before would take it for the real one, with the next commits on top.
+#[test]
+fn a_commit_in_the_place_of_one_that_v080_deleted_is_refused_and_removed() {
+    all_cases(&EVERY, |big, piece| {
+        let (b, old, file) = big.world(piece);
+        let mut follower = app(&b, "main", piece, 32, big.old_key());
+        let before = rows(&follower);
+        let (weak, deleted) = (Arc::downgrade(&b), file.clone());
+        let strike = move || {
+            let Some(b) = weak.upgrade() else { return };
+            let db = app(&b, "main", piece, 32, big.old_key());
+            db.conn().execute("UPDATE t SET pad='theirs' WHERE id=3", []).unwrap();
+            db.compact_and_gc().unwrap();
+            as_v080_writes_it(&b);
+            b.objects.write().remove(&deleted).unwrap();
+            small_commit(&db);
+        };
+        *b.before_put.lock() = Some((file.clone(), Box::new(strike)));
+        // Not again: a `COMMIT` that is refused may be made again.
+        let said = match big {
+            Commit | CommitScattered | CommitInTwoPieces => follower.conn().execute_batch(&format!("BEGIN; {MUCH}; COMMIT")).map_err(|e| e.to_string()),
+            _ => big.run(&b, piece, old),
+        };
+        assert!(b.before_put.lock().is_none(), "{big:?}: nobody has struck");
+        let _ = follower.conn().execute_batch("ROLLBACK");
+        let mut want = before;
+        for (id, a, pad) in &mut want {
+            (*a, *pad) = (*a + i64::from(*id == 2), if *id == 3 { "theirs".into() } else { std::mem::take(pad) });
+        }
+        let _ = follower.catch_up();
+        let seen = same(&Ok(rows(&follower)), &want);
+        let there = b.objects.read().contains_key(&file);
+        if said.is_err() && !there && seen.is_ok() { vec![] } else {
+            vec![format!("{big:?}, {piece} pages: said {said:?}, its file is there: {there}, a follower finds: {seen:?}")]
+        }
+    });
+}
+
+/// Only one of them can have the txid. The other one says OK only if the database is what it wanted.
+#[test]
+fn two_restores_to_the_same_version_at_the_same_time() {
+    all_cases(&[(Restore, PIECE), (RestoreCompacted, PIECE)], |big, piece| {
+        let mut wrong = Vec::new();
+        // With `gap`, v0.8.0 has deleted the file of the first one, so the second one lands too.
+        for (compacts, gap) in [(false, false), (true, false), (true, true)] {
+            let (b, old, file) = big.world(piece);
+            let undisturbed = Arc::new(Bucket::default());
+            *undisturbed.objects.write() = b.objects.read().clone();
+            big.run(&undisturbed, piece, old).unwrap();
+            let (weak, deleted) = (Arc::downgrade(&b), file.clone());
+            let strike = move || {
+                let Some(b) = weak.upgrade() else { return };
+                big.run(&b, piece, old).unwrap();
+                if compacts {
+                    app(&b, "main", piece, 32, None).compact_and_gc().unwrap();
+                }
+                if gap {
+                    as_v080_writes_it(&b);
+                    b.objects.write().remove(&deleted).unwrap();
+                }
+            };
+            *b.before_put.lock() = Some((file.clone(), Box::new(strike)));
+            let said = big.run(&b, piece, old);
+            assert!(b.before_put.lock().is_none(), "nobody has struck");
+            let now = Ok(rows(&app(&b, "main", piece, 32, None)));
+            let found = same(&now, &verified(&undisturbed, None).unwrap());
+            if found.is_err() || said.is_ok() != (gap && big == RestoreCompacted) {
+                wrong.push(format!("{big:?}, compacts {compacts}, gap {gap}: said {said:?}, {found:?}"));
+            }
+        }
+        wrong
+    });
+}
+
+/// `main` was promoted from a branch that was four commits further. The pieces that came from there keep the txid of the
+/// branch, and `main` gets there with its next commit. Such a piece is in every manifest from now on.
+fn promoted_world(big: Big, piece: u32) -> (Arc<Bucket>, u64, String) {
+    let (b, _, _) = big.world(piece);
+    let main = app(&b, "main", piece, 32, big.old_key());
+    main.compact_and_gc().unwrap();
+    let head = main.current_txid();
+    drop(main);
+    let key = big.old_key();
+    branch_sqlite_prefix_with_store_ttl(dy(&b), "main", "from", None, false, key.clone(), key.clone(), true, None).unwrap();
+    {
+        let from = app(&b, "from", piece, 32, key.clone());
+        for _ in 0..4 {
+            from.conn().execute_batch("INSERT INTO big VALUES (zeroblob(3900))").unwrap();
+        }
+    }
+    promote_branch_with_store(dy(&b), "from", "main", None, true, key.clone(), key.clone()).unwrap();
+    shred_prefix_with_store(dy(&b), "from").unwrap();
+    let main = app(&b, "main", piece, 32, key.clone());
+    small_commit(&main);
+    let old = main.current_txid();
+    small_commit(&main);
+    if matches!(big, Promote | PromoteUnchanged) {
+        shred_prefix_with_store(dy(&b), "br").unwrap();
+        branch_sqlite_prefix_with_store_ttl(dy(&b), "main", "br", None, false, None, None, true, None).unwrap();
+    }
+    assert_eq!(main.current_txid() + 1, head + 4);
+    let live: serde_json::Value = serde_json::from_slice(&b.find("main/manifest.json").unwrap().0).unwrap();
+    let from_there = live["chunks"].as_array().unwrap().iter().filter(|c| c["txid"] == head + 4).count();
+    assert!(from_there > 0, "no piece with the txid of the next commit");
+    (b, old, format!("main/ltx/{:016x}.ltx", head + 4))
+}
+
+/// Others use the txid, write on and clean up. An old piece with the same number must not pass for one of ours, and
+/// refusing ours must not delete it.
+#[test]
+fn a_piece_that_was_promoted_long_ago_proves_nothing_and_stays() {
+    all_cases(&EVERY, |big, piece| {
+        let mut wrong = Vec::new();
+        for (commits, cleans_up) in [(1, false), (3, true)] {
+            let (b, old, file) = promoted_world(big, piece);
+            let weak = Arc::downgrade(&b);
+            let strike = move || {
+                let Some(b) = weak.upgrade() else { return };
+                let db = app(&b, "main", piece, 0, big.old_key());
+                (0..commits).for_each(|_| small_commit(&db));
+                if cleans_up {
+                    db.compact_and_gc().unwrap();
+                }
+            };
+            let undisturbed = Arc::new(Bucket::default());
+            *undisturbed.objects.write() = b.objects.read().clone();
+            let theirs = app(&undisturbed, "main", piece, 32, big.old_key());
+            (0..commits).for_each(|_| small_commit(&theirs));
+            *b.before_put.lock() = Some((file, Box::new(strike)));
+            let said = match big {
+                Commit | CommitScattered => {
+                    let db = app(&b, "main", piece, 32, None);
+                    db.conn().execute_batch(&format!("BEGIN IMMEDIATE; {MUCH}; COMMIT")).map_err(|e| e.to_string())
+                }
+                _ => big.run(&b, piece, old),
+            };
+            assert!(b.before_put.lock().is_none(), "{big:?}: nobody has struck");
+            let found = same(&verified(&b, big.old_key()), &rows(&theirs));
+            if said.is_ok() || found.is_err() {
+                wrong.push(format!("{big:?}, {piece} pages, {commits} commits of others: said {said:?}, {found:?}"));
+            }
+        }
+        wrong
+    });
+}
+
+/// The branch still needs pieces that `promote` had put into the database that is replaced.
+#[test]
+fn a_forced_push_over_a_promoted_database_leaves_its_branch_alone() {
+    let dir = std::env::temp_dir().join(format!("litebucket-forced-push-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let new = dir.join("new.sqlite3");
+    let _ = std::fs::remove_file(&new);
+    litebucket_vfs::rusqlite::Connection::open(&new).unwrap().execute_batch("CREATE TABLE other (id)").unwrap();
+    for branch in [true, false] {
+        let (b, _, _) = promoted_world(Commit, 8);
+        let promoted = |b: &Arc<Bucket>| b.objects.read().keys().filter(|k| k.starts_with("main/snapshots/chunk-")).count();
+        assert!(promoted(&b) > 0);
+        app(&b, "main", 8, 32, None).compact_and_gc().unwrap();
+        if branch {
+            branch_sqlite_prefix_with_store_ttl(dy(&b), "main", "live", None, false, None, None, true, None).unwrap();
+        }
+        let before = branch.then(|| rows(&app(&b, "live", 8, 32, None)));
+        push_sqlite_file_with_store(dy(&b), "main", &new, true).unwrap();
+        match before {
+            Some(before) => assert!(rows(&app(&b, "live", 8, 32, None)) == before, "the branch has other rows"),
+            // Nobody needs it: whoever replaces a database may count on its content being gone.
+            None => assert_eq!(promoted(&b), 0, "pieces of the old database are left"),
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }
