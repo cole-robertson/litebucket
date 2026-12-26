@@ -19,7 +19,8 @@ EXT_PATH = ENV.fetch("LITEBUCKET_EXT_PATH") do
 end
 raise "Missing liblitebucket shared library at #{EXT_PATH}" unless File.exist?(EXT_PATH)
 
-MOCK_S3 = IO.popen(["node", File.expand_path("../../../node/litebucket/test/mock_s3.mjs", __dir__)])
+# Slow uploads: a bucket that answers at once has everything before Puma ends, also without a drain.
+MOCK_S3 = IO.popen({ "MOCK_S3_PUT_MS" => "250" }, ["node", File.expand_path("../../../node/litebucket/test/mock_s3.mjs", __dir__)])
 ENDPOINT = MOCK_S3.gets.to_s[/\AREADY (\S+)/, 1] or raise "mock_s3.mjs failed to start"
 Minitest.after_run { Process.kill("TERM", MOCK_S3.pid) }
 
@@ -35,7 +36,7 @@ class PumaShutdownTest < Minitest::Test
   APP = <<~RUBY
     require "litebucket"
     LiteBucket.register!(required: true)
-    # Uploads nothing by itself for a minute: what is in the bucket at the end, the shutdown put there.
+    # The last commits still wait for their upload when Puma gets the signal.
     DB = Hash.new do |h, pid|
       h[pid] = SQLite3::Database.new(LiteBucket.database_uri(ENV.fetch("PREFIX"), flush_ms: 60_000, disk_cache_mb: 0))
       h[pid].busy_handler_timeout = 5000
