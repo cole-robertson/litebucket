@@ -2481,10 +2481,11 @@ impl DbInner {
                 {
                     boot_pack_to_fetch = Some((bp_key.clone(), m.page_size, m.snapshot_txid));
                 }
+                let allow_inline_cache = self.cache.capacity() > 0 || self.disk_cache.is_some();
                 // Fallback (2-RTT): for older manifests or chunks 64..=128 KB, fetch the single
                 // chunk inline in Wave 2 in parallel with any tail LTX frames so cold boot still
                 // warms L1 with 0 cold page-fault RTTs.
-                if !warmed_from_manifest && m.chunks.len() == 1 {
+                if allow_inline_cache && !warmed_from_manifest && m.chunks.len() == 1 {
                     let c = &m.chunks[0];
                     let slot_bytes = (m.page_size as u64)
                         + if c.encrypted {
@@ -2516,6 +2517,7 @@ impl DbInner {
                 has_legacy_snapshot = true;
             }
         }
+        let allow_inline_ltx = self.cache.capacity() > 0 || self.disk_cache.is_some();
         let mut merged_later: Vec<String> = Vec::new();
         for obj in objects {
             let Some(txid) = parse_txid_from_key(&obj.key) else {
@@ -2532,7 +2534,8 @@ impl DbInner {
                     }
                     continue;
                 }
-            let inline_sz = if obj.size > 0
+            let inline_sz = if allow_inline_ltx
+                && obj.size > 0
                 && obj.size <= INLINE_LTX_MAX_BYTES
                 && inline_budget_used.saturating_add(obj.size) <= INLINE_LTX_TOTAL_BUDGET
             {
@@ -3886,6 +3889,7 @@ impl DbInner {
             &self.page_index,
             &self.object_tags,
             self.disk_cache.as_ref(),
+            None,
             None,
             self.hotlist_enabled,
             &self.manifest_hot_ranges,
@@ -6077,6 +6081,29 @@ fn live_manifest(s3: &dyn BlockingObjectStore, prefix_slash: &str) -> Result<Opt
     }
 }
 
+/// Verified local SQLite page source passed from [`crate::wal_replicator::WalReplicator`] so
+/// background compaction can read clean pages of dirty 16 MB chunks from local SSD (0 S3 GET
+/// egress) instead of downloading entire 16 MB base chunks back over the internet.
+///
+/// Safety guarantees:
+/// 1. **Zero WAL pinning across network I/O**: no SQLite connection or WAL read-mark is held
+///    while fetching S3 metadata or uploading chunks. Each dirty chunk opens a short-lived
+///    `LocalSnapshot`, reads its local pages, and calls `finish()` *before* any S3 I/O begins.
+/// 2. **Cryptographic per-page verification**: every local page read from disk MUST match its
+///    128-bit `page_content_hash16` recorded at upload time (`expected_page_hashes[pg - 1]`).
+///    Any mismatch — whether from a concurrent local write after `expected_txid` OR silent local
+///    disk corruption — is rejected and fetched cleanly from S3 instead.
+pub(crate) struct LocalCompactionSource {
+    pub(crate) db_path: std::path::PathBuf,
+    pub(crate) stamp_of: fn(&std::path::Path) -> Option<(u64, u64)>,
+    pub(crate) expected_txid: u64,
+    pub(crate) expected_ltx_crc: u64,
+    pub(crate) page_size: u32,
+    pub(crate) commit_pages: u32,
+    pub(crate) expected_page_hashes: Vec<[u8; 16]>,
+    pub(crate) used_local_pages: AtomicU64,
+}
+
 /// Incrementally build and upload ONLY the dirty 16 MB chunks (`chunk_pages` pages per chunk)
 /// into immutable `snapshots/c{idx:08x}-{txid:016x}.ltx` objects. Untouched chunks keep their
 /// existing immutable S3 keys & txids. Peak RAM is strictly bounded to ONE chunk (~16–32 MB)
@@ -6094,6 +6121,7 @@ fn build_chunked_manifest_and_upload(
     index: &PageIndex,
     object_tags: &HashMap<Arc<str>, u64>,
     disk_cache: Option<&Arc<Mutex<DiskPageCache>>>,
+    local_source: Option<&LocalCompactionSource>,
     mut dirty_override: Option<&mut DirtyPageBuffer>,
     hotlist_enabled: bool,
     prev_hot_ranges: &[[u32; 2]],
@@ -6200,6 +6228,85 @@ fn build_chunked_manifest_and_upload(
                     if let Some(p) = l2_g.get_with_key(&l2_k, loc.start, encryption_key) {
                         chunk_pages_vec[(pg - start_pg) as usize] = Some(p);
                         have_pages.insert(pg);
+                    }
+                }
+            }
+        }
+
+        // Read verified local pages for every page in this chunk that is live in `index` and was
+        // not modified strictly after `local.expected_txid`.
+        //
+        // Opens a short-lived WAL `LocalSnapshot`, reads ONLY this chunk from local disk, and
+        // calls `finish()` immediately (releasing the SQLite read-mark *before* any S3 I/O so
+        // external checkpoints / passive-shadow mode are never pinned across network uploads).
+        // Every page byte is then checked against its 128-bit `expected_page_hashes` digest
+        // recorded when uploaded to S3; any mismatch (concurrent local write OR silent local disk
+        // bit-flip) is rejected and fetched authoritatively from S3 instead!
+        if let Some(local) = local_source {
+            let local_end = end_pg.min(local.commit_pages);
+            if start_pg <= local_end {
+                let needs_local = (start_pg..=local_end).any(|pg| {
+                    !have_pages.contains(&pg)
+                        && index.get(pg).is_some()
+                        && !index.is_overlay_after_txid(pg, local.expected_txid)
+                });
+                if needs_local {
+                    let read_res = (|| -> Result<Vec<(u32, Vec<u8>)>, VfsError> {
+                        let snap = crate::local_snapshot::LocalSnapshot::open(
+                            &local.db_path,
+                            local.stamp_of,
+                        )?;
+                        if !snap.wal_mode || snap.page_size != page_size {
+                            let _ = snap.finish();
+                            return Ok(Vec::new());
+                        }
+                        let read_end = local_end.min(snap.commit_pages);
+                        let pages = if start_pg <= read_end {
+                            snap.read_pages(start_pg, read_end)?
+                        } else {
+                            Vec::new()
+                        };
+                        snap.finish()?;
+                        Ok(pages)
+                    })();
+                    match read_res {
+                        Ok(pages) => {
+                            let mut mismatched = 0usize;
+                            for (pg, page) in pages {
+                                if !have_pages.contains(&pg)
+                                    && index.get(pg).is_some()
+                                    && !index.is_overlay_after_txid(pg, local.expected_txid)
+                                    && let Some(&expected_hash) =
+                                        local.expected_page_hashes.get((pg - 1) as usize)
+                                {
+                                    if crate::wal_replicator::page_content_hash16(&page)
+                                        == expected_hash
+                                    {
+                                        chunk_pages_vec[(pg - start_pg) as usize] = Some(page);
+                                        have_pages.insert(pg);
+                                        local.used_local_pages.fetch_add(1, Ordering::Relaxed);
+                                    } else {
+                                        mismatched += 1;
+                                    }
+                                }
+                            }
+                            if mismatched > 0 {
+                                warn!(
+                                    prefix = %prefix_slash,
+                                    chunk_idx = cidx,
+                                    mismatched_pages = mismatched,
+                                    "local compaction skipped pages whose digest differed from S3 (concurrent write or local corruption); fetching those pages from S3"
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            warn!(
+                                prefix = %prefix_slash,
+                                chunk_idx = cidx,
+                                error = %e,
+                                "short-lived local compaction snapshot failed; falling back to S3 Range GETs for this chunk"
+                            );
+                        }
                     }
                 }
             }
@@ -6709,13 +6816,14 @@ fn ensure_global_compaction_workers_started() {
                             &job.index_snap,
                             &job.object_tags_snap,
                             job.disk_cache.as_ref(),
+                            None,
                             Some(&job.db_weak),
                             job.hotlist_enabled,
                             &job.prev_hot_ranges,
                             &job.prev_structural_pages,
                             &job.live_hot_pages,
                         ) {
-                            Ok(rep) => info!(
+                            Ok((rep, _)) => info!(
                                 prefix = %job.prefix,
                                 snapshot_txid = rep.manifest.snapshot_txid,
                                 chunks = rep.manifest.chunks.len(),
@@ -7100,12 +7208,35 @@ fn compact_and_gc_detached(
     index: &PageIndex,
     object_tags: &HashMap<Arc<str>, u64>,
     disk_cache: Option<&Arc<Mutex<DiskPageCache>>>,
+    local_source: Option<LocalCompactionSource>,
     db_weak: Option<&Weak<Mutex<DbInner>>>,
     hotlist_enabled: bool,
     prev_hot_ranges: &[[u32; 2]],
     prev_structural_pages: &BTreeSet<u32>,
     live_hot_pages: &[u32],
-) -> Result<CompactGcReport, VfsError> {
+) -> Result<(CompactGcReport, bool), VfsError> {
+    // Fail-closed cryptographic verification before trusting a local SQLite page source:
+    // prove S3's `expected_txid` is our exact upload (matching CRC64, page size, and page count),
+    // our 128-bit per-page digest table covers all `commit_pages`, and no newer compaction has
+    // superseded `expected_txid`. Otherwise drop the local source and fall back to S3 Range GETs.
+    let verified_local = local_source.filter(|src| {
+        src.page_size == page_size as u32
+            && src.expected_page_hashes.len() == src.commit_pages as usize
+            && txid >= src.expected_txid
+            && index.base_snapshot_txid() <= src.expected_txid
+            && {
+                let ltx_key = format!("{prefix_slash}ltx/{:016x}.ltx", src.expected_txid);
+                s3.get_range(&ltx_key, 0, (LTX_HEADER_SIZE - 1) as u64)
+                    .ok()
+                    .and_then(|bytes| LtxHeader::decode(&bytes).ok())
+                    .is_some_and(|hdr| {
+                        hdr.payload_crc64 == src.expected_ltx_crc
+                            && hdr.page_size == page_size as u32
+                            && hdr.commit_pages == src.commit_pages
+                            && hdr.max_txid == src.expected_txid
+                    })
+            }
+    });
     let (mut manifest, discovered_structural) = build_chunked_manifest_and_upload(
         s3.as_ref(),
         s3_bucket,
@@ -7118,12 +7249,16 @@ fn compact_and_gc_detached(
         index,
         object_tags,
         disk_cache,
+        verified_local.as_ref(),
         None,
         hotlist_enabled,
         prev_hot_ranges,
         prev_structural_pages,
         live_hot_pages,
     )?;
+    let used_local = verified_local
+        .as_ref()
+        .is_some_and(|local| local.used_local_pages.load(Ordering::Relaxed) > 0);
     if let Some(weak) = db_weak
         && let Some(arc) = weak.upgrade()
     {
@@ -7263,12 +7398,15 @@ fn compact_and_gc_detached(
             && let Some(arc) = weak.upgrade() {
                 arc.lock().gc_deleted_files += total_reduced;
             }
-    Ok(CompactGcReport {
-        manifest: applied_manifest,
-        deleted_ltx_files: gc.deleted_ltx_files,
-        deleted_snapshot_files: gc.deleted_snapshot_files,
-        rolled_up_ltx_files: gc.rolled_up_ltx_files,
-    })
+    Ok((
+        CompactGcReport {
+            manifest: applied_manifest,
+            deleted_ltx_files: gc.deleted_ltx_files,
+            deleted_snapshot_files: gc.deleted_snapshot_files,
+            rolled_up_ltx_files: gc.rolled_up_ltx_files,
+        },
+        used_local,
+    ))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -9435,6 +9573,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
             &index_snap,
             &object_tags_snap,
             disk_cache.as_ref(),
+            None,
             Some(&mut dirty_buf),
             hotlist_enabled,
             &prev_hot_ranges,
@@ -13518,6 +13657,7 @@ impl S3SqliteDb {
             &g.object_tags,
             g.disk_cache.as_ref(),
             None,
+            None,
             g.hotlist_enabled,
             &g.manifest_hot_ranges,
             &g.structural_pages,
@@ -14003,6 +14143,47 @@ impl S3SqliteDb {
         Self::compact_without_lock(&self.state.inner)
     }
 
+    /// Compact a bucket prefix directly without opening a throwaway SQLite VFS connection (avoids
+    /// Page 1 S3 read, registry lock churn, and SQLite pager startup overhead).
+    pub(crate) fn compact_prefix_with_local_source(
+        s3: Arc<dyn BlockingObjectStore>,
+        mut opts: S3VfsOptions,
+        local_source: Option<LocalCompactionSource>,
+    ) -> Result<(CompactGcReport, bool), VfsError> {
+        // Throwaway compaction index load never serves SQLite reads, so skip L1/L2 inline page
+        // preloads and only fetch LTX headers/indices.
+        opts.cache_pages = 0;
+        opts.disk_cache_bytes = 0;
+        opts.warmup_mode = WarmupMode::Off;
+        let mut inner = DbInner::configured(Arc::clone(&s3), &opts)?;
+        inner.load_initial_index()?;
+        if inner.current_txid == 0 || inner.commit_pages == 0 {
+            return inner.compact_and_gc().map(|r| (r, false));
+        }
+        let prefix_slash = inner.prefix_slash();
+        compact_and_gc_detached(
+            s3,
+            &inner.s3_bucket,
+            &prefix_slash,
+            inner.page_size,
+            inner.commit_pages,
+            inner.current_txid,
+            inner.retain_txids,
+            inner.retain_duration_secs,
+            inner.snapshot_chunk_pages,
+            inner.encryption_key.as_ref(),
+            &inner.page_index,
+            &inner.object_tags,
+            None,
+            local_source,
+            None,
+            inner.hotlist_enabled,
+            &inner.manifest_hot_ranges,
+            &inner.structural_pages,
+            &[],
+        )
+    }
+
     /// What [`Self::compact_and_gc`] does once everything staged is uploaded.
     fn compact_without_lock(inner: &Arc<Mutex<DbInner>>) -> Result<CompactGcReport, VfsError> {
         let snap = {
@@ -14075,12 +14256,14 @@ impl S3SqliteDb {
                 &index_snap,
                 &object_tags_snap,
                 disk_cache.as_ref(),
+                None,
                 Some(&db_weak),
                 hotlist_enabled,
                 &prev_hot_ranges,
                 &prev_structural_pages,
                 &live_hot_pages,
             )
+            .map(|(r, _)| r)
         } else {
             inner.lock().compact_and_gc()
         }
