@@ -701,3 +701,53 @@ pub fn run_write_lease_world(
         }),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The upload of a commit gets no answer. Another node takes the lease, but writes nothing, so the txid stays
+    /// free. The flush doesn't find the commit and says that it is lost. Then the upload lands.
+    #[test]
+    fn a_commit_can_land_after_the_flush_that_says_it_is_lost() {
+        let quiet = SimFaultConfig::default();
+        let mut landed_late = 0;
+        for seed in 0..40 {
+            let s3 = SimulatedS3::new(seed, quiet);
+            let open = |name| open_sim_node(&s3, name, SyncMode::Batched, VfsMutantHooks::default()).unwrap();
+            let db = open("c0");
+            db.conn()
+                .execute_batch(&format!(
+                    "CREATE TABLE accounts (id INTEGER PRIMARY KEY, bal INTEGER NOT NULL);
+                     CREATE TABLE ledger (id INTEGER PRIMARY KEY);
+                     INSERT INTO accounts VALUES (1, {INITIAL_TOTAL_BALANCE});"
+                ))
+                .unwrap();
+            db.flush().unwrap();
+            let other = open("c1");
+
+            s3.set_faults(SimFaultConfig { late_put_per_mille: 1000, ..quiet });
+            db.conn().execute("INSERT INTO ledger VALUES (1)", []).unwrap();
+            db.flush().unwrap_err();
+            // From here on every request gets its answer, but the upload stays on its way.
+            s3.set_faults(SimFaultConfig { late_put_per_mille: 1, ..quiet });
+            expire_write_lock_in_s3(&s3);
+            db.expire_local_lease_for_sim();
+            let took_over = (0..8).any(|_| other.conn().execute_batch("BEGIN IMMEDIATE; ROLLBACK;").is_ok());
+            assert!(took_over, "seed {seed}");
+
+            let mut since = SinceFlush { node: "c0".into(), ids: [1].into(), doubts: 0, needless_reports: 0 };
+            let (mut durable_ids, mut rolled_back_ids, mut violations) = Default::default();
+            let told =
+                flush_and_check(&s3, &db, "flush", &mut since, &mut durable_ids, &mut rolled_back_ids, &mut violations);
+            s3.set_faults(quiet); // Now it arrives, unless it already has.
+            if !matches!(told, Err(VfsError::Fenced)) || durable_ids.contains(&1) || !ids_in_the_bucket(&s3).contains(&1) {
+                continue;
+            }
+            landed_late += 1;
+            verify_cold_invariants(&s3, &durable_ids, &rolled_back_ids, false, "cold boot", &mut violations);
+            assert!(violations.is_empty(), "seed {seed}: {violations:?}");
+        }
+        assert!(landed_late > 0, "the upload never arrived after the answer");
+    }
+}

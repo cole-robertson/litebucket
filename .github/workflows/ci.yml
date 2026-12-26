@@ -117,6 +117,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build litebucket-sim (release)
         run: cargo build --release -p litebucket-sim
+      - name: Test the simulator itself
+        run: cargo test --release -p litebucket-sim
       - name: Run 11-world deterministic simulation (550 seeds)
         run: ./target/release/litebucket-sim run --world all
       - name: Replay the seeds that once found a bug
