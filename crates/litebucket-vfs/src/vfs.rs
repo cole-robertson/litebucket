@@ -12169,6 +12169,24 @@ fn track_open_db(
     static ATEXIT_INIT: Once = Once::new();
     extern "C" fn atexit_flush_cb() {
         let _ = begin_shutdown_drain();
+        // Nobody uploads what still waits now, or looks whether an upload without an answer has landed. An app that just
+        // ends learns it from nobody else.
+        let dbs: Vec<_> = open_dbs().lock().iter().filter_map(Weak::upgrade).collect();
+        let waits = |(_, fate): &(u64, CommitFate)| fate.load(Ordering::Acquire) != COMMIT_UPLOADS_ITSELF;
+        let unconfirmed = dbs.iter().filter_map(|db| {
+            let g = db.lock();
+            g.unsettled_commits.iter().any(waits).then(|| g.prefix.trim_matches('/').to_string())
+        });
+        let until = Instant::now() + STDERR_WAIT; // for all databases together
+        for db in unconfirmed {
+            let line = format!(
+                "{db}: the process ends, and the upload of commits that said OK isn't confirmed. They may be lost. Look \
+                 for their rows before you write them again."
+            );
+            if !say_on_stderr(&line, until) {
+                break;
+            }
+        }
     }
     unsafe extern "C" {
         fn atexit(cb: extern "C" fn()) -> c_int;
