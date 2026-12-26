@@ -588,6 +588,7 @@ pub fn run_virtual_branch_world(
                 Err(e)
                     if must_copy
                         && (e.to_string().contains("no commits for txid")
+                            || e.to_string().contains("the snapshot it builds on is gone")
                             || e.to_string().contains("garbage-collected"))
                         && before.is_ok()
                         && parent_docs() == before => {}
