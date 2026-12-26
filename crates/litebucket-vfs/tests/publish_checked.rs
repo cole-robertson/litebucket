@@ -16,7 +16,8 @@ use bytes::Bytes;
 use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3MetricsSnapshot};
 use litebucket_vfs::{
     EncryptionKey, LogicalMergeOptions, S3SqliteDb, S3VfsOptions, SyncMode, branch_sqlite_prefix_with_store_ttl,
-    merge_branch_with_store_opts, promote_branch_with_store, rekey_prefix_with_store, restore_in_place_with_store,
+    merge_branch_with_store_opts, promote_branch_with_store, push_sqlite_file_with_store, rekey_prefix_with_store,
+    restore_in_place_with_store,
     shred_prefix_with_store, verify_prefix_streaming_with_store,
 };
 use parking_lot::{Mutex, RwLock};
@@ -913,4 +914,103 @@ fn two_restores_to_the_same_version_at_the_same_time() {
         }
         wrong
     });
+}
+
+/// `main` was promoted from a branch that was four commits further. The pieces that came from there keep the txid of the
+/// branch, and `main` gets there with its next commit. Such a piece is in every manifest from now on.
+fn promoted_world(big: Big, piece: u32) -> (Arc<Bucket>, u64, String) {
+    let (b, _, _) = big.world(piece);
+    let main = app(&b, "main", piece, 32, big.old_key());
+    main.compact_and_gc().unwrap();
+    let head = main.current_txid();
+    drop(main);
+    let key = big.old_key();
+    branch_sqlite_prefix_with_store_ttl(dy(&b), "main", "from", None, false, key.clone(), key.clone(), true, None).unwrap();
+    {
+        let from = app(&b, "from", piece, 32, key.clone());
+        for _ in 0..4 {
+            from.conn().execute_batch("INSERT INTO big VALUES (zeroblob(3900))").unwrap();
+        }
+    }
+    promote_branch_with_store(dy(&b), "from", "main", None, true, key.clone(), key.clone()).unwrap();
+    shred_prefix_with_store(dy(&b), "from").unwrap();
+    let main = app(&b, "main", piece, 32, key.clone());
+    small_commit(&main);
+    let old = main.current_txid();
+    small_commit(&main);
+    if matches!(big, Promote | PromoteUnchanged) {
+        shred_prefix_with_store(dy(&b), "br").unwrap();
+        branch_sqlite_prefix_with_store_ttl(dy(&b), "main", "br", None, false, None, None, true, None).unwrap();
+    }
+    assert_eq!(main.current_txid() + 1, head + 4);
+    let live: serde_json::Value = serde_json::from_slice(&b.find("main/manifest.json").unwrap().0).unwrap();
+    let from_there = live["chunks"].as_array().unwrap().iter().filter(|c| c["txid"] == head + 4).count();
+    assert!(from_there > 0, "no piece with the txid of the next commit");
+    (b, old, format!("main/ltx/{:016x}.ltx", head + 4))
+}
+
+/// Others use the txid, write on and clean up. An old piece with the same number must not pass for one of ours, and
+/// refusing ours must not delete it.
+#[test]
+fn a_piece_that_was_promoted_long_ago_proves_nothing_and_stays() {
+    all_cases(&EVERY, |big, piece| {
+        let mut wrong = Vec::new();
+        for (commits, cleans_up) in [(1, false), (3, true)] {
+            let (b, old, file) = promoted_world(big, piece);
+            let weak = Arc::downgrade(&b);
+            let strike = move || {
+                let Some(b) = weak.upgrade() else { return };
+                let db = app(&b, "main", piece, 0, big.old_key());
+                (0..commits).for_each(|_| small_commit(&db));
+                if cleans_up {
+                    db.compact_and_gc().unwrap();
+                }
+            };
+            let undisturbed = Arc::new(Bucket::default());
+            *undisturbed.objects.write() = b.objects.read().clone();
+            let theirs = app(&undisturbed, "main", piece, 32, big.old_key());
+            (0..commits).for_each(|_| small_commit(&theirs));
+            *b.before_put.lock() = Some((file, Box::new(strike)));
+            let said = match big {
+                Commit | CommitScattered => {
+                    let db = app(&b, "main", piece, 32, None);
+                    db.conn().execute_batch(&format!("BEGIN IMMEDIATE; {MUCH}; COMMIT")).map_err(|e| e.to_string())
+                }
+                _ => big.run(&b, piece, old),
+            };
+            assert!(b.before_put.lock().is_none(), "{big:?}: nobody has struck");
+            let found = same(&verified(&b, big.old_key()), &rows(&theirs));
+            if said.is_ok() || found.is_err() {
+                wrong.push(format!("{big:?}, {piece} pages, {commits} commits of others: said {said:?}, {found:?}"));
+            }
+        }
+        wrong
+    });
+}
+
+/// The branch still needs pieces that `promote` had put into the database that is replaced.
+#[test]
+fn a_forced_push_over_a_promoted_database_leaves_its_branch_alone() {
+    let dir = std::env::temp_dir().join(format!("litebucket-forced-push-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let new = dir.join("new.sqlite3");
+    let _ = std::fs::remove_file(&new);
+    litebucket_vfs::rusqlite::Connection::open(&new).unwrap().execute_batch("CREATE TABLE other (id)").unwrap();
+    for branch in [true, false] {
+        let (b, _, _) = promoted_world(Commit, 8);
+        let promoted = |b: &Arc<Bucket>| b.objects.read().keys().filter(|k| k.starts_with("main/snapshots/chunk-")).count();
+        assert!(promoted(&b) > 0);
+        app(&b, "main", 8, 32, None).compact_and_gc().unwrap();
+        if branch {
+            branch_sqlite_prefix_with_store_ttl(dy(&b), "main", "live", None, false, None, None, true, None).unwrap();
+        }
+        let before = branch.then(|| rows(&app(&b, "live", 8, 32, None)));
+        push_sqlite_file_with_store(dy(&b), "main", &new, true).unwrap();
+        match before {
+            Some(before) => assert!(rows(&app(&b, "live", 8, 32, None)) == before, "the branch has other rows"),
+            // Nobody needs it: whoever replaces a database may count on its content being gone.
+            None => assert_eq!(promoted(&b), 0, "pieces of the old database are left"),
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }
