@@ -12,6 +12,7 @@ pub mod ops;
 pub mod overlay_logic;
 pub mod overlay_store;
 pub mod page_index;
+mod restore_base;
 pub mod runner;
 pub mod vfs;
 pub mod wal_replicator;

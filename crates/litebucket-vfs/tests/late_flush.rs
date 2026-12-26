@@ -551,6 +551,7 @@ fn query_open_while_ours_lands(journal: &str, write_lease: bool, newer: bool, la
          INSERT INTO t SELECT i, printf('%d first %03000d', i, i) FROM s",
     );
     db.flush().unwrap();
+    db.compact().unwrap(); // Cleanup deletes up to an older snapshot.
 
     bucket.silent.store(true, SeqCst);
     write("UPDATE t SET v = printf('%d second %03000d', id, id) WHERE id % 3 = 0; DELETE FROM t WHERE id % 50 = 7");

@@ -81,6 +81,7 @@ jobs:
           --test replicator_late_put
           --test restore_envelope
           --test restore_live
+          --test restore_window
           --test roadmap_features
           --test shortened_database
           --test shutdown_drain

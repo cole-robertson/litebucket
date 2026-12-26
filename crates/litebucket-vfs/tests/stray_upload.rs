@@ -516,15 +516,16 @@ fn every_point_is_right(bucket: &Arc<Bucket>, versions: &Versions, case: &str) {
     assert!(listed.len() > 5 && listed.last() == versions.keys().last(), "{case}: {listed:?}");
     let (&first, last) = (listed.first().unwrap(), *listed.last().unwrap());
     for (&txid, (at, _)) in versions.range(first..) {
-        // Inside a merged upload there are no points any more.
+        // Inside a merged upload there are no points any more, but for snapshots that were kept since.
         let point = *listed.iter().rfind(|&&t| t <= txid).unwrap();
         match pull(bucket, &bucket.prefix, Some(txid)) {
             Ok((got, rows)) => {
-                assert_eq!((got, point), (txid, txid), "{case}, txid {txid}");
+                assert_eq!(got, txid, "{case}, txid {txid}");
                 assert!(rows == versions[&txid].1, "{case}, txid {txid}: {} rows, not its own", rows.len());
             }
             Err(e) => {
-                assert!(point < txid && e.contains(&format!("The last one before it is txid {point}.")), "{case}, txid {txid}: {e}");
+                let last = e.split("The last one before it is txid ").nth(1).and_then(|e| e.split('.').next()?.parse().ok());
+                assert!(point < txid && last.is_some_and(|t: u64| (point..txid).contains(&t)), "{case}, txid {txid}: {e}");
             }
         }
         let found = litebucket_vfs::resolve_txid_at_timestamp_with_store(store(bucket), &bucket.prefix, *at).unwrap();

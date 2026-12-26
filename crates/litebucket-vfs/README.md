@@ -13,7 +13,7 @@ Part of [LiteBucket](https://litebucket.dev).
 - **O(delta) Incremental WAL Replication (Disk Mode)**: persistent SQLite WAL read-mark, lossless controlled `TRUNCATE` checkpoints, dynamic multi-tenant directory discovery (symlink-safe), `VolumeLock` (`flock` + `0600` + `O_NOFOLLOW`), wall-clock 5-minute L1 & 1-hour L2 immutable rollups, and zero-RPO `SIGTERM` final drain.
 - **S3 Conditional CAS Fencing (`If-None-Match: *`)**: prevents split-brain writes across rolling deploys and ephemeral containers.
 - **Per-Page AES-256-GCM Encryption (LTX2 AAD)**: CSPRNG 96-bit nonces per page, LTX2 AAD binding `(min_txid, max_txid, pgno, page_size, is_snapshot)`, 600,000-iteration PBKDF2-HMAC-SHA256 `pass:` KDF, encrypted `/tmp` dirty-page spills (`0600` + `O_NOFOLLOW`), per-tenant HKDF-SHA256 key derivation (`tenant_key_id`), and zero-downtime key rotation (`rekey`).
-- **Self-Verifying L2 NVMe Page Cache**, **Point-in-Time Recovery (PITR)** ([usually only back to the last compaction](https://github.com/cole-robertson/litebucket#standalone-cli-litebucket)), zero-download `CopyObject` cloning, and GDPR prefix shredding.
+- **Self-Verifying L2 NVMe Page Cache**, **Point-in-Time Recovery (PITR)** ([how far back](https://github.com/cole-robertson/litebucket#standalone-cli-litebucket)), zero-download `CopyObject` cloning, and GDPR prefix shredding.
 
 ## License
 

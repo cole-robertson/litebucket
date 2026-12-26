@@ -25,6 +25,7 @@ use crate::ltx::{
     LTX_FLAG_INCREMENTAL, LTX_HEADER_SIZE, LtxHeader, encode_chunk_commit_ltx, encode_ltx_with_key,
 };
 use crate::page_index::DEFAULT_SNAPSHOT_CHUNK_PAGES;
+use crate::restore_base::{self, Bases, Runs};
 use crate::vfs::{FrameState, frame_states};
 use crate::vfs::{
     BranchPinRecord, MAX_VIRTUAL_BRANCH_ANCESTORS, PushOptions, S3SqliteDb, S3VfsOptions, SnapshotManifest,
@@ -358,6 +359,19 @@ pub fn list_ltx_history(s3_cfg: S3Config, prefix: &str) -> Result<Vec<LtxFrameIn
     list_ltx_history_with_store(client, prefix)
 }
 
+fn snapshot_info(m: &SnapshotManifest, key: String) -> LtxFrameInfo {
+    LtxFrameInfo {
+        txid: m.snapshot_txid,
+        key,
+        timestamp_ms: m.updated_at_ms,
+        timestamp_iso: format_ts_iso(m.updated_at_ms),
+        page_count: m.commit_pages,
+        commit_pages: m.commit_pages,
+        is_snapshot: true,
+        encrypted: m.chunks.iter().any(|c| c.encrypted),
+    }
+}
+
 pub fn list_ltx_history_with_store(
     store: Arc<dyn BlockingObjectStore>,
     prefix: &str,
@@ -371,19 +385,7 @@ pub fn list_ltx_history_with_store(
         && validate_snapshot_manifest(&m, &ps, false).is_ok()
     {
         if !m.chunks.is_empty() {
-                by_txid.insert(
-                    m.snapshot_txid,
-                    LtxFrameInfo {
-                        txid: m.snapshot_txid,
-                        key: format!("{ps}manifest.json"),
-                        timestamp_ms: m.updated_at_ms,
-                        timestamp_iso: format_ts_iso(m.updated_at_ms),
-                        page_count: m.commit_pages,
-                        commit_pages: m.commit_pages,
-                        is_snapshot: true,
-                        encrypted: m.chunks.iter().any(|c| c.encrypted),
-                    },
-                );
+                by_txid.insert(m.snapshot_txid, snapshot_info(&m, format!("{ps}manifest.json")));
             } else if !m.snapshot_key.is_empty() {
                 keys.push((m.snapshot_txid, true, m.snapshot_key));
             }
@@ -403,13 +405,43 @@ pub fn list_ltx_history_with_store(
     let fetched = fetch_ltx_headers_batch_pub(&store, &raw_keys)?;
     let named = raw_keys.iter().map(String::as_str);
     let states = frame_states(&named.zip(fetched.iter().map(|(hdr, _)| *hdr)).collect::<Vec<_>>());
-    let (live, mut damaged) = (by_txid.keys().next().copied().unwrap_or(u64::MAX), false);
+    let live = by_txid.keys().next().copied().or(keys.first().filter(|k| k.1).map(|k| k.0)).unwrap_or(u64::MAX);
+    let mut bases = Bases::new(&store.list_prefix(&format!("{ps}snapshots/"))?);
+    let spans = keys.iter().zip(&fetched).filter(|(k, _)| !k.1).map(|(_, (hdr, _))| (hdr.min_txid, hdr.max_txid));
+    let runs = Runs::new(spans.collect());
+    // The last frame, the oldest snapshot that does because of a gap or damage, and one that is whole.
+    let (mut last, mut after_gap, mut after_damage, mut base) = (0, 0, 0, None);
     // Deduplicate by txid (prefer incremental LTX metadata if both snapshot & watermark LTX share a txid)
     for (((txid, is_snap, key), (hdr, _)), state) in keys.into_iter().zip(fetched).zip(states) {
-        // Nothing after a damaged one can be restored, until a whole version comes.
-        damaged = (damaged || state == FrameState::Damaged) && !hdr.is_chunk_commit() && txid < live;
-        if state != FrameState::Real || damaged {
+        if state == FrameState::Covered {
             continue; // no point in time of its own
+        }
+        if !is_snap {
+            // The same as opening this point does.
+            if hdr.is_chunk_commit() {
+                after_damage = 0;
+            } else if !hdr.is_snapshot() && hdr.min_txid > last + 1 {
+                after_gap = hdr.min_txid - 1;
+            }
+            last = txid;
+            if state == FrameState::Damaged {
+                after_damage = txid;
+                continue;
+            }
+            let from = after_gap.max(after_damage);
+            let whole = if txid >= live {
+                live >= from
+            } else if from == 0 && (live == u64::MAX || runs.joins(txid, bases.after(txid).unwrap_or(live))) {
+                true
+            } else {
+                if base.is_none_or(|b| b < from) {
+                    base = bases.newest(store.as_ref(), &ps, from, txid)?.map(|b| b.snapshot_txid);
+                }
+                base.is_some()
+            };
+            if !whole {
+                continue;
+            }
         }
         let info = LtxFrameInfo {
             txid,
@@ -434,7 +466,24 @@ pub fn list_ltx_history_with_store(
             })
             .or_insert(info);
     }
-    Ok(by_txid.into_values().collect())
+    // The snapshot from before the retention period. Commits after it can be merged into one that ends inside.
+    if let Some(base) = bases.oldest(store.as_ref(), &ps)?
+        && by_txid.keys().next().is_some_and(|first| base.snapshot_txid < *first)
+    {
+        let key = restore_base::key(&ps, base.snapshot_txid);
+        by_txid.insert(base.snapshot_txid, snapshot_info(&base, key));
+    }
+    // A manifest only knows when its compaction ended, and others may have committed since it began.
+    let mut history: Vec<_> = by_txid.into_values().collect();
+    for i in (1..history.len()).rev() {
+        let next = history[i].timestamp_ms;
+        let this = &mut history[i - 1];
+        if this.key.starts_with(&format!("{ps}snapshots/base-")) || this.key == format!("{ps}manifest.json") {
+            this.timestamp_ms = this.timestamp_ms.min(next);
+            this.timestamp_iso = format_ts_iso(this.timestamp_ms);
+        }
+    }
+    Ok(history)
 }
 
 /// Resolve the latest restorable `LtxFrameInfo` whose commit `timestamp_ms <= target_ms`.
@@ -454,15 +503,8 @@ pub fn resolve_txid_at_timestamp_with_store(
     target_ms: i64,
 ) -> Result<Option<LtxFrameInfo>, VfsError> {
     let history = list_ltx_history_with_store(store, prefix)?;
-    let mut best: Option<LtxFrameInfo> = None;
-    for frame in history {
-        if frame.timestamp_ms <= target_ms {
-            best = Some(frame);
-        } else {
-            break;
-        }
-    }
-    Ok(best)
+    // The newest one, and not the last before the first that is too late: clocks can differ, or run back.
+    Ok(history.into_iter().rfind(|frame| frame.timestamp_ms <= target_ms))
 }
 
 /// One-command "Seed from Prod" / branch clone: materializes `from_prefix` (at head, `pin_txid`,
@@ -3131,7 +3173,9 @@ fn promote_branch_at(
                     cas_manifest.keep_from(&prev);
                 }
                 let cas_bytes = serde_json::to_vec(&cas_manifest).unwrap();
-                if store.put_if_match(&mkey, cas_bytes, &existing.etag).is_ok() {
+                if crate::restore_base::keep(store.as_ref(), &mkey, &existing).is_ok()
+                    && store.put_if_match(&mkey, cas_bytes, &existing.etag).is_ok()
+                {
                     if let Ok(prev) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
                         release_retired_branch_pins(
                             store.as_ref(),
