@@ -422,9 +422,10 @@ test('What the replicator says on stderr arrives in Node, and an app without one
     assert.match(shutOut.stderr, new RegExp(`^\\[litebucket\\] NOTHING IS BACKED UP ANY MORE for ${shutOut.prefix}: `));
 
     for (const [close, stderr] of [['fs.closeSync(2);', 'pipe'], ['', 'ignore']]) {
+      // Closed after the database is open: SQLite puts /dev/null there if it finds number 2 closed.
       const quiet = app(`
-        ${close}
         const db = database(file, 1);
+        ${close}
         const rep = replicate(file);
         await until(() => rep.status().total_syncs);
         db.exec('INSERT INTO t DEFAULT VALUES');
