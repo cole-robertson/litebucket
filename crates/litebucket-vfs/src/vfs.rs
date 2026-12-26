@@ -224,6 +224,17 @@ impl SnapshotManifest {
         self.life = prev.life;
     }
 
+    /// Whether `commit` is in here, which went up in pieces. `new`: the ones that were uploaded for it. Only somebody who
+    /// has read it can name one of those: part of the name is random. And the same pieces at the same txid are the
+    /// same database, whoever has put them together.
+    fn has_pieces_of(&self, commit: &Self, new: &[String]) -> bool {
+        let whole = |m: &Self| {
+            let pieces: Vec<_> = m.chunks.iter().map(|c| (c.key.clone(), c.page_count)).collect();
+            (m.snapshot_txid, m.page_size, m.commit_pages, pieces)
+        };
+        self.chunks.iter().any(|c| new.contains(&c.key)) || whole(self) == whole(commit)
+    }
+
     /// Whether another process has written this chunk again since we did. Then cleanup deletes ours. A chunk that
     /// is newer than this manifest comes from a commit that brought its own. Chunks are listed in their order.
     fn has_replaced(&self, chunk: &SnapshotChunk) -> bool {
@@ -3723,6 +3734,8 @@ impl DbInner {
     /// compacted and cleaned up without us, even while we hold the write lease. Then S3 took our upload
     /// under a txid that is in the past, and nobody would ever read it: remove it and fence.
     ///
+    /// `pieces`: for a commit in pieces, its own manifest, and the chunks that were uploaded for it.
+    ///
     /// `seen`: the manifest of the last check, so that an unchanged one costs no download.
     fn check_not_behind_compacted_snapshot(
         s3: &dyn BlockingObjectStore,
@@ -3730,6 +3743,7 @@ impl DbInner {
         key: &str,
         next_txid: u64,
         tag: u64,
+        pieces: Option<(&SnapshotManifest, &[String])>,
         seen: &mut Option<(String, u64)>,
     ) -> Result<(), VfsError> {
         let found = match seen {
@@ -3750,9 +3764,15 @@ impl DbInner {
         if m.snapshot_txid < next_txid {
             return Ok(());
         }
-        if m.snapshot_txid == next_txid && m.last_ltx == Some(tag) {
-            return Ok(()); // Somebody compacted right after our upload, and it is in there.
+        // Somebody compacted right after our upload, and it is in there.
+        if m.snapshot_txid == next_txid && m.last_ltx == Some(tag)
+            || pieces.is_some_and(|(commit, new)| m.has_pieces_of(commit, new))
+        {
+            return Ok(());
         }
+        // Without proof it has to go, also at the snapshot's own txid, where no cleanup ever frees the key: v0.8.0 takes
+        // its own commit for a stray one if somebody compacts right after it, and deletes the file. Ours fits in there.
+        // Left there, whoever is at the version before takes it for the real one, and mixes both.
         let _ = s3.delete_object(key);
         Err(VfsError::Fenced)
     }
@@ -9395,6 +9415,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         }
 
         let tag = LtxHeader::decode(&ltx_bytes)?.tag();
+        let mut seen = None;
         let verified_res: Result<(), VfsError> = save_envelope_key(inner).and_then(|()| {
             match put_commit_ltx_resolving_ambiguity(s3.as_ref(), &prefix, &ltx_key, ltx_bytes) {
                 Ok(_) => DbInner::check_not_behind_compacted_snapshot(
@@ -9403,7 +9424,8 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                     &ltx_key,
                     next_txid,
                     tag,
-                    &mut None,
+                    Some((&manifest, &crate::ops::written_for(&manifest))),
+                    &mut seen,
                 ),
                 Err(S3Error::PreconditionFailed(_)) => Err(VfsError::Fenced),
                 Err(e) => Err(VfsError::S3(e)),
@@ -9508,7 +9530,8 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                 g.writer_base_commits = Some(g.commits);
                 g.writer_base_reset_gen = Some(g.pager_reset_gen);
                 g.flushes += 1;
-                g.fenced = false;
+                // If others are further already, the next write has to load that first.
+                g.fenced = seen.is_some_and(|(_, snapshot_txid)| snapshot_txid > next_txid);
                 g.last_write_at = Some(Instant::now());
                 Ok(())
             }
@@ -9794,6 +9817,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                     &key,
                     next_txid,
                     hdr.tag(),
+                    None,
                     &mut seen,
                 ),
                 Err(S3Error::PreconditionFailed(_)) => Err(VfsError::Fenced),
@@ -10029,13 +10053,15 @@ fn put_commit_ltx_resolving_ambiguity(
 /// txid that others have used and cleaned up meanwhile, so the manifest has to confirm it, as for every commit. After
 /// that, whoever publishes a newer manifest has it in there: its txid is taken.
 ///
-/// `uploaded`: what was written for it. That goes again if nothing was committed, but never after an unclear answer:
-/// too many chunks only cost storage. `if_unclear`: what else to say after an unclear answer.
+/// `commit`: its own manifest, if it went up in pieces. `uploaded`: what was written for it. That goes again if nothing
+/// was committed, but never after an unclear answer: too many chunks only cost storage. `if_unclear`: what to look for
+/// after an unclear answer.
 pub(crate) fn commit_version(
     s3: &dyn BlockingObjectStore,
     ps: &str,
     txid: u64,
     ltx: Vec<u8>,
+    commit: Option<&SnapshotManifest>,
     uploaded: &[String],
     if_unclear: &str,
 ) -> Result<(), VfsError> {
@@ -10055,11 +10081,12 @@ pub(crate) fn commit_version(
             "others have written to '{prefix}' meanwhile, so nothing was changed. Stop the app's writes and run it again"
         ))));
     }
+    let pieces = commit.map(|commit| (commit, uploaded));
     put.map_err(VfsError::S3)
-        .and_then(|()| DbInner::check_not_behind_compacted_snapshot(s3, &mkey, &key, txid, tag, &mut None))
+        .and_then(|()| DbInner::check_not_behind_compacted_snapshot(s3, &mkey, &key, txid, tag, pieces, &mut None))
         .map_err(|e| {
             VfsError::S3(S3Error::Config(format!(
-                "it is not clear whether '{prefix}' has changed ({e}). Stop the app's writes and run it again.{if_unclear}"
+                "it is not clear whether '{prefix}' has changed ({e}). Stop the app's writes and look before you run it again{if_unclear}"
             )))
         })
 }
@@ -10237,6 +10264,7 @@ fn flush_staged_unlocked_impl(
                         &key_p,
                         txid_p,
                         hdr_p.tag(),
+                        None,
                         &mut None,
                     ) {
                         if matches!(e, VfsError::Fenced) {
@@ -10394,6 +10422,7 @@ fn flush_staged_unlocked_impl(
             &key,
             next_txid,
             hdr.tag(),
+            None,
             &mut seen,
         ),
         Err(S3Error::PreconditionFailed(_)) => Err(VfsError::Fenced),

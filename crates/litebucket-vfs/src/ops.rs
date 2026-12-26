@@ -822,7 +822,7 @@ pub fn restore_in_place_with_store(
             data_key.as_ref(),
         )?;
         let len = ltx_bytes.len();
-        commit_version(store.as_ref(), &ps, next_txid, ltx_bytes, &[], "")?;
+        commit_version(store.as_ref(), &ps, next_txid, ltx_bytes, None, &[], LOOK_FOR_THE_NEW_VERSION)?;
         (cp, len)
     } else {
         // Large DB (> 16 MB): stream 16 MB chunks directly into immutable snapshot chunks
@@ -838,7 +838,7 @@ pub fn restore_in_place_with_store(
             &manifest_json,
         );
         let len = ltx_bytes.len();
-        commit_version(store.as_ref(), &ps, next_txid, ltx_bytes, &written_for(&manifest), "")?;
+        commit_version(store.as_ref(), &ps, next_txid, ltx_bytes, Some(&manifest), &written_for(&manifest), LOOK_FOR_THE_NEW_VERSION)?;
         let mkey = format!("{ps}manifest.json");
         // Best-effort monotonic CAS on manifest.json (never overwrite a newer snapshot!)
         for _ in 0..4 {
@@ -1009,8 +1009,13 @@ pub fn repair_prefix_with_store_opts(
     })
 }
 
+/// For a command that puts another version in the place of the newest one. The history can't tell: the file of a commit
+/// that worked may be gone, and without it, the snapshot at its txid can be somebody else's.
+const LOOK_FOR_THE_NEW_VERSION: &str = ": is something there that only the new version has, for example a row? Then it \
+     worked, and a second run would throw away what has been written since. `litebucket history` doesn't always show it.";
+
 /// The chunks that were uploaded for `manifest`, without the ones that it has taken over.
-fn written_for(manifest: &SnapshotManifest) -> Vec<String> {
+pub(crate) fn written_for(manifest: &SnapshotManifest) -> Vec<String> {
     let new = manifest.chunks.iter().filter(|c| c.txid == manifest.snapshot_txid);
     new.map(|c| c.key.clone()).chain(manifest.boot_pack_key.clone()).collect()
 }
@@ -1097,8 +1102,9 @@ fn rekey_prefix_wrapped(
         manifest.updated_at_ms,
         &manifest_json,
     );
-    let if_unclear = " Keep the old key until it has said OK.";
-    commit_version(store.as_ref(), &ps, next_txid, ltx_bytes, &written_for(&manifest), if_unclear)?;
+    let if_unclear = ": is `litebucket verify --deep` fine with only the new key? Then it worked. Keep the old key until it \
+                      has said OK.";
+    commit_version(store.as_ref(), &ps, next_txid, ltx_bytes, Some(&manifest), &written_for(&manifest), if_unclear)?;
     let mkey = format!("{ps}manifest.json");
     for _ in 0..4 {
         match store.get_object(&mkey) {
@@ -3104,7 +3110,7 @@ fn promote_branch_at(
         now_ms,
         &manifest_json,
     );
-    commit_version(store.as_ref(), &target_ps, next_txid, ltx_bytes, &copied_keys, "")?;
+    commit_version(store.as_ref(), &target_ps, next_txid, ltx_bytes, Some(&promoted_manifest), &copied_keys, LOOK_FOR_THE_NEW_VERSION)?;
 
     // Advance `{target_ps}manifest.json` via `If-Match` CAS (preserving live `wrapped_dek` / TTL).
     let mkey = format!("{target_ps}manifest.json");
