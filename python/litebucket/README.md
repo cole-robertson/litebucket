@@ -29,6 +29,8 @@ litebucket.branch("myapp/primary", "myapp/agent-run-42")
 
 **Does another process write to the same database?** Then all of them must use the write lease. Ruby and Laravel do by default, Python doesn't: `litebucket.open_database("myapp/primary", write_lease=True)`, or `LITEBUCKET_WRITE_LEASE=1`. This also goes for strict mode, if anything compacts the database (`compact_every`, `litebucket compact`). Otherwise commits can be lost without an error. [What exactly happens](https://github.com/cole-robertson/litebucket/blob/main/docs/CORRECTNESS.md#3-all-writers-of-a-database-must-use-the-write-lease)
 
+**Several connections in one process, strict mode and the write lease:** set `LITEBUCKET_SHARED_POOL=1`, or `shared=1` in the URI. Then they share one lease. Without it, each connection has a lease of its own, and commits nearly stand still or fail with `database is locked`.
+
 ## Local overlays
 
 Use an existing SQLite file or a `litebucket://prod/main` source with read-only credentials. Close the connection before changing save states or running another process.

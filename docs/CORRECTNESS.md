@@ -83,6 +83,8 @@ If no process uses the lease, every commit looks whether somebody else has writt
 | Any URI | `&write_lease=1` |
 | Everything but Rust's `S3VfsOptions` | `LITEBUCKET_WRITE_LEASE=1` in the environment |
 
+**Several connections in one process, strict mode and the write lease:** set `LITEBUCKET_SHARED_POOL=1`, or `shared=1` in the URI. Then they share one lease. Without it, each connection has a lease of its own, and commits nearly stand still or fail with `database is locked`. Laravel does that by default, and batched mode always does.
+
 **Our own commands:**
 
 | Command | Write lease | Next to a running app |
@@ -92,5 +94,7 @@ If no process uses the lease, every commit looks whether somebody else has writt
 | `litebucket merge`, `litebucket changeset apply` | **Writes without it** | One commit. The app's next upload can be refused, so stop its writes first |
 | `litebucket restore`, `rekey`, `promote`, `push --force`, `branch --force`, `clone --force` | **Writes without it**, and tells the holder to read everything again | They replace the database. Stop the app's writes first |
 | `litebucket replicate` | Doesn't use it | It has to be the only writer of its prefix |
+
+**Known limit: flush only after the `COMMIT`, never inside an open transaction.** If another process has taken over and a transaction or a query is still open, a flush, closing the database or ending the process can wait for that very transaction, and hang. With the write lease, that takes a process that stood still for longer than its lease.
 
 **Known limit: a suspended machine.** The lease is timed with a clock that stands still while a machine is suspended (a laptop that sleeps, a VM that is paused). Right after waking up, a process can still trust a lease that ran out long ago and that somebody else has taken over. For about a second it can then say OK to batched commits that are dropped afterwards. The next flush says so, and a line on stderr. A flush or a strict `COMMIT` notices at once.

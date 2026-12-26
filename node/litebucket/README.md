@@ -31,6 +31,8 @@ const db = openDatabase('myapp/primary', { writeLease: true }); // or LITEBUCKET
 db.exec('PRAGMA busy_timeout = 5000'); // wait while another process hands the lease over
 ```
 
+**Several connections in one process, strict mode and the write lease:** set `LITEBUCKET_SHARED_POOL=1`, or `shared=1` in the URI. Then they share one lease. Without it, each connection has a lease of its own, and commits nearly stand still or fail with `database is locked`.
+
 ## Local overlays
 
 Use an existing SQLite file or a `litebucket://prod/main` source with read-only credentials. Close the connection before changing save states or running another process.
