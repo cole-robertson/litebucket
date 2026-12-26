@@ -138,6 +138,9 @@ fn refused() -> Case {
 fn refused_after(before: &str, first: &str) -> Case {
     let bucket = Arc::new(Bucket::default());
     let (node, app) = open(&bucket, batched);
+    // A test that runs next to this one flushes every open database of the process. It must not do F's work.
+    let ours = Arc::downgrade(&app.state.inner);
+    open_dbs().lock().retain(|db| !db.ptr_eq(&ours));
     app.conn().execute_batch(TABLES).unwrap();
     app.conn().execute_batch(before).unwrap();
     app.flush().unwrap();
@@ -264,7 +267,8 @@ fn a_transaction_keeps_its_state_until_its_commit_is_refused() {
     let (said, app) = commit(app).recv_timeout(Duration::from_secs(20)).expect("COMMIT hangs");
     assert!(said.is_err(), "COMMIT said OK");
     assert!(matches!(f.join().unwrap(), Err(VfsError::Fenced)), "F was not refused");
-    app.conn().execute_batch("ROLLBACK").unwrap();
+    // SQLite has done it already if F went on while the COMMIT was writing its pages.
+    let _ = app.conn().execute_batch("ROLLBACK");
     assert_eq!(sees(&app), [("old".into(), 300), ("other".into(), 1)]);
 }
 

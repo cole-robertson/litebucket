@@ -4237,11 +4237,29 @@ mod tests {
 
     #[test]
     fn explicit_compact_and_gc_does_not_stall_concurrent_reads() {
-        struct SlowSnapPutStore {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+        /// The upload of a snapshot stands still until the test lets it go on.
+        #[derive(Default)]
+        struct HeldSnapPutStore {
             inner: OpsMemStore,
-            snap_put_delay: std::time::Duration,
+            is_there: AtomicBool,
+            may_go_on: AtomicBool,
         }
-        impl BlockingObjectStore for SlowSnapPutStore {
+        impl HeldSnapPutStore {
+            fn hold(&self, key: &str) {
+                if key.contains("/snapshots/") {
+                    self.is_there.store(true, SeqCst);
+                    wait_until(|| self.may_go_on.load(SeqCst));
+                }
+            }
+        }
+        fn wait_until(is_so: impl Fn() -> bool) {
+            while !is_so() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        impl BlockingObjectStore for HeldSnapPutStore {
             fn ensure_bucket(&self) -> Result<(), S3Error> {
                 self.inner.ensure_bucket()
             }
@@ -4252,15 +4270,11 @@ mod tests {
                 self.inner.get_range(key, start, end_inclusive)
             }
             fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
-                if key.contains("/snapshots/") {
-                    std::thread::sleep(self.snap_put_delay);
-                }
+                self.hold(key);
                 self.inner.put_object(key, body)
             }
             fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
-                if key.contains("/snapshots/") {
-                    std::thread::sleep(self.snap_put_delay);
-                }
+                self.hold(key);
                 self.inner.put_if_none_match(key, body)
             }
             fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error> {
@@ -4280,13 +4294,10 @@ mod tests {
             }
         }
 
-        let store: Arc<dyn BlockingObjectStore> = Arc::new(SlowSnapPutStore {
-            inner: OpsMemStore::default(),
-            snap_put_delay: std::time::Duration::from_millis(120),
-        });
+        let store = Arc::new(HeldSnapPutStore::default());
         let mut opts = S3VfsOptions::new("nonblock/compact");
         opts.sync_mode = crate::vfs::SyncMode::Strict;
-        let db = S3SqliteDb::open_with_store(store, opts).unwrap();
+        let db = S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
         db.conn()
             .execute_batch("CREATE TABLE k (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO k VALUES (1, 'ok');")
             .unwrap();
@@ -4297,19 +4308,17 @@ mod tests {
             db.compact_and_gc().unwrap();
             db
         });
-        std::thread::sleep(std::time::Duration::from_millis(25));
+        wait_until(|| store.is_there.load(SeqCst) || h.is_finished());
 
-        // While compact_and_gc is sleeping 120ms inside snapshot PUT, `effective_txid_for_prefix`
-        // (which locks `DbInner` via the VFS registry) MUST NOT stall!
-        let t0 = std::time::Instant::now();
-        let tx = crate::vfs::effective_txid_for_prefix(Some("nonblock/compact")).unwrap_or(0);
-        let elapsed = t0.elapsed();
-        assert!(tx >= 1);
-        assert!(
-            elapsed < std::time::Duration::from_millis(60),
-            "explicit compact_and_gc stalled concurrent DbInner lock acquisition for {:?}",
-            elapsed
-        );
+        // While compact_and_gc stands still inside its snapshot PUT, `effective_txid_for_prefix` (which locks
+        // `DbInner` via the VFS registry) MUST NOT stall! No stopwatch: if it waits for the PUT, it never ends.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(crate::vfs::effective_txid_for_prefix(Some("nonblock/compact"))));
+        let txid = rx.recv_timeout(std::time::Duration::from_secs(60));
+        assert!(!h.is_finished(), "compact_and_gc ended without uploading a snapshot");
+        store.may_go_on.store(true, SeqCst);
+        let txid = txid.expect("explicit compact_and_gc stalled concurrent DbInner lock acquisition");
+        assert!(txid.unwrap_or(0) >= 1);
         let _db = h.join().unwrap();
     }
 
