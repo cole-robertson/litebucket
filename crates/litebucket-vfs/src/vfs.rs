@@ -217,6 +217,20 @@ impl SnapshotManifest {
         self.fork_txid = prev.fork_txid;
         self.life = prev.life;
     }
+
+    /// Whether another process has written this chunk again since we did. Then cleanup deletes ours. A chunk that
+    /// is newer than this manifest comes from a commit that brought its own. Chunks are listed in their order.
+    fn has_replaced(&self, chunk: &SnapshotChunk) -> bool {
+        chunk.txid <= self.snapshot_txid
+            && self.chunks.get(chunk.chunk_idx as usize).is_none_or(|live| live.key != chunk.key)
+    }
+
+    /// The same pages under the name that they have here.
+    fn same_chunk(&self, chunk: &SnapshotChunk) -> Option<&SnapshotChunk> {
+        let content = |c: &SnapshotChunk| (c.chunk_idx, c.page_count, c.encrypted, c.checksum);
+        chunk.checksum?;
+        self.chunks.get(chunk.chunk_idx as usize).filter(|live| content(live) == content(chunk))
+    }
 }
 
 pub(crate) fn new_life() -> Option<u64> {
@@ -3805,7 +3819,8 @@ impl DbInner {
     /// and update `manifest.json` using monotonic fenced CAS (`If-None-Match: *` / `If-Match`).
     /// Peak RAM is bounded to a single 16 MB chunk even for a 9 GB–100 GB database!
     /// Callers MUST drain staged commits via `drain_all_staged_unlocked` before invoking.
-    fn compact(&mut self) -> Result<SnapshotManifest, VfsError> {
+    /// `replaced` gets the chunks of the manifest that this one has replaced, if it has replaced one.
+    fn compact(&mut self, replaced: &mut Option<Vec<SnapshotChunk>>) -> Result<SnapshotManifest, VfsError> {
         let txid = self.current_txid;
         let prefix_slash = self.prefix_slash();
         let live_hot = if self.hotlist_enabled {
@@ -3845,6 +3860,7 @@ impl DbInner {
             let _ = self.s3.put_object(&mkey, manifest_bytes)?;
             self.last_compacted_txid = self.last_compacted_txid.max(txid);
             self.compactions += 1;
+            *replaced = Some(Vec::new());
             if !manifest.chunks.is_empty() && txid > self.page_index.base_snapshot_txid() {
                 self.page_index
                     .set_base_chunks_at(manifest.chunk_pages, manifest.chunks.clone(), txid);
@@ -3861,6 +3877,7 @@ impl DbInner {
                     Ok(_) => {
                         self.last_compacted_txid = self.last_compacted_txid.max(txid);
                         self.compactions += 1;
+                        *replaced = Some(Vec::new());
                         if !manifest.chunks.is_empty() && txid > self.page_index.base_snapshot_txid()
                         {
                             self.page_index.set_base_chunks_at(
@@ -3915,6 +3932,9 @@ impl DbInner {
                     let mut cas_manifest = manifest.clone();
                     let prev: SnapshotManifest = serde_json::from_slice(&existing.body)
                         .map_err(|e| VfsError::S3(S3Error::Config(format!("invalid snapshot manifest: {e}"))))?;
+                    if manifest.chunks.iter().any(|c| prev.has_replaced(c)) {
+                        return Ok(prev); // others have just compacted, and the next one starts from there
+                    }
                     if prev.wrapped_dek.is_some() {
                         cas_manifest.wrapped_dek = prev.wrapped_dek.clone();
                     }
@@ -3922,18 +3942,17 @@ impl DbInner {
                     let cas_bytes = serde_json::to_vec(&cas_manifest).unwrap();
                     match self.s3.put_if_match(&mkey, cas_bytes, &existing.etag) {
                         Ok(_) => {
-                            if let Ok(prev) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
-                                release_retired_branch_pins(
-                                    self.s3.as_ref(),
-                                    &prefix_slash,
-                                    &prev.parent_prefixes,
-                                    &cas_manifest.parent_prefixes,
-                                );
-                            }
+                            release_retired_branch_pins(
+                                self.s3.as_ref(),
+                                &prefix_slash,
+                                &prev.parent_prefixes,
+                                &cas_manifest.parent_prefixes,
+                            );
                             self.manifest_wrapped_dek = cas_manifest.wrapped_dek.clone();
                             self.manifest_dek_persisted = cas_manifest.wrapped_dek.is_some();
                             self.last_compacted_txid = self.last_compacted_txid.max(txid);
                             self.compactions += 1;
+                            *replaced = Some(prev.chunks);
                             if !cas_manifest.chunks.is_empty()
                                 && txid > self.page_index.base_snapshot_txid()
                             {
@@ -3991,7 +4010,8 @@ impl DbInner {
     /// chunk files outside the `retain_txids` / `retain_duration_secs` PITR retention window,
     /// while rolling up older retained LTX history into immutable L1/L2 frames.
     fn compact_and_gc(&mut self) -> Result<CompactGcReport, VfsError> {
-        let manifest = self.compact()?;
+        let mut replaced = None;
+        let manifest = self.compact(&mut replaced)?;
         let snap_txid = manifest.snapshot_txid;
         let cutoff = if self.mutant_hooks.gc_deletes_uncompacted_ltx {
             snap_txid.saturating_add(10)
@@ -4008,6 +4028,7 @@ impl DbInner {
             &self.ltx_prefix(),
             &self.snapshots_prefix(),
             &manifest,
+            replaced.as_deref(),
             cutoff,
             self.retain_duration_secs,
             self.encryption_key.as_ref(),
@@ -4797,12 +4818,16 @@ fn collect_chunk_commit_keys_for_subset(
 }
 
 /// Unified, O(log N) expiration GC + multi-level L1/L2 LTX rollup + O(1) orphan snapshot chunk GC.
+///
+/// `replaced`: the chunks of the manifest that the caller has just replaced with `manifest`, or `None` if it has
+/// not replaced one.
 #[allow(clippy::too_many_arguments)]
 fn gc_and_rollup_ltx_history(
     s3: &Arc<dyn BlockingObjectStore>,
     ltx_prefix: &str,
     snapshots_prefix: &str,
     manifest: &SnapshotManifest,
+    replaced: Option<&[SnapshotChunk]>,
     cutoff: u64,
     retain_duration_secs: u64,
     encryption_key: Option<&EncryptionKey>,
@@ -4814,6 +4839,7 @@ fn gc_and_rollup_ltx_history(
         ltx_prefix,
         snapshots_prefix,
         manifest,
+        replaced,
         cutoff,
         retain_duration_secs,
         encryption_key,
@@ -4829,6 +4855,7 @@ fn gc_and_rollup_ltx_history_with_config(
     ltx_prefix: &str,
     snapshots_prefix: &str,
     manifest: &SnapshotManifest,
+    replaced: Option<&[SnapshotChunk]>,
     cutoff: u64,
     retain_duration_secs: u64,
     encryption_key: Option<&EncryptionKey>,
@@ -5442,6 +5469,13 @@ fn gc_and_rollup_ltx_history_with_config(
         }
     }
 
+    // Somebody can be in the middle of a large commit that uses chunks of the manifest from before, and we only see
+    // that once its frame is there. So they stay until the next swap. By then there are new commits, and theirs is
+    // refused. Without a swap of our own we don't know which manifest that was.
+    let Some(replaced) = replaced else { return Ok(stats) };
+    if !skip_live_snap_protection {
+        live_snap_keys.extend(replaced.iter().map(|c| c.key.clone()));
+    }
     let snap_objs = s3.list_prefix(snapshots_prefix)?;
     // Separate `.lbp` boot-pack hints from `.ltx` snapshot chunks: `.lbp` files are never
     // referenced by `LTX_FLAG_CHUNK_COMMIT` L0 frames, so keeping them separate prevents
@@ -5975,6 +6009,17 @@ fn coalesce_selected_page_runs(
     runs
 }
 
+/// The manifest in the bucket right now.
+fn live_manifest(s3: &dyn BlockingObjectStore, prefix_slash: &str) -> Result<Option<SnapshotManifest>, VfsError> {
+    match s3.get_object(&format!("{prefix_slash}manifest.json")) {
+        Ok(obj) => serde_json::from_slice(&obj.body)
+            .map(Some)
+            .map_err(|e| VfsError::S3(S3Error::Config(format!("invalid snapshot manifest: {e}")))),
+        Err(S3Error::NotFound(_)) => Ok(None),
+        Err(e) => Err(VfsError::S3(e)),
+    }
+}
+
 /// Incrementally build and upload ONLY the dirty 16 MB chunks (`chunk_pages` pages per chunk)
 /// into immutable `snapshots/c{idx:08x}-{txid:016x}.ltx` objects. Untouched chunks keep their
 /// existing immutable S3 keys & txids. Peak RAM is strictly bounded to ONE chunk (~16–32 MB)
@@ -6363,6 +6408,26 @@ fn build_chunked_manifest_and_upload(
                 structural_set.insert(pg);
             }
             out_chunks[cidx as usize] = Some(chunk);
+        }
+    }
+
+    // Two processes that compact give the same chunk two names. Only the one in the live manifest stays, and ours
+    // may have been replaced at any time, also while we were uploading. So this comes last. It ends: without new
+    // commits, others can't replace the manifest again and again, and with new ones ours is refused.
+    while out_chunks.iter().flatten().any(|c| c.txid < txid)
+        && let Some(live) = live_manifest(s3, prefix_slash)?
+        && live.snapshot_txid < txid
+    {
+        let replaced: Vec<SnapshotChunk> = out_chunks.iter().flatten().filter(|c| live.has_replaced(c)).cloned().collect();
+        if replaced.is_empty() {
+            break;
+        }
+        for ours in replaced {
+            let now = match live.same_chunk(&ours) {
+                Some(live) => live.clone(),
+                None => upload_one_chunk(ours.chunk_idx, None)?.0,
+            };
+            out_chunks[ours.chunk_idx as usize] = Some(now);
         }
     }
 
@@ -7013,10 +7078,12 @@ fn compact_and_gc_detached(
 
     let mut applied_manifest = manifest.clone();
     let mut cas_committed = false;
+    let mut replaced = None;
     for _ in 0..4 {
         match s3.get_object(&mkey) {
             Err(S3Error::NotFound(_)) => match s3.put_if_none_match(&mkey, manifest_bytes.clone()) {
                 Ok(_) => {
+                    replaced = Some(Vec::new());
                     cas_committed = true;
                     break;
                 }
@@ -7033,6 +7100,11 @@ fn compact_and_gc_detached(
                 let mut cas_manifest = manifest.clone();
                 let prev: SnapshotManifest = serde_json::from_slice(&existing.body)
                     .map_err(|e| VfsError::S3(S3Error::Config(format!("invalid snapshot manifest: {e}"))))?;
+                if manifest.chunks.iter().any(|c| prev.has_replaced(c)) {
+                    applied_manifest = prev; // others have just compacted, and the next one starts from there
+                    cas_committed = true;
+                    break;
+                }
                 if prev.wrapped_dek.is_some() {
                     cas_manifest.wrapped_dek = prev.wrapped_dek.clone();
                 }
@@ -7040,14 +7112,13 @@ fn compact_and_gc_detached(
                 let cas_bytes = serde_json::to_vec(&cas_manifest).unwrap();
                 match s3.put_if_match(&mkey, cas_bytes, &existing.etag) {
                     Ok(_) => {
-                        if let Ok(prev) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
-                            release_retired_branch_pins(
-                                s3.as_ref(),
-                                prefix_slash,
-                                &prev.parent_prefixes,
-                                &cas_manifest.parent_prefixes,
-                            );
-                        }
+                        release_retired_branch_pins(
+                            s3.as_ref(),
+                            prefix_slash,
+                            &prev.parent_prefixes,
+                            &cas_manifest.parent_prefixes,
+                        );
+                        replaced = Some(prev.chunks);
                         applied_manifest = cas_manifest;
                         cas_committed = true;
                         break;
@@ -7122,6 +7193,7 @@ fn compact_and_gc_detached(
         &format!("{prefix_slash}ltx/"),
         &format!("{prefix_slash}snapshots/"),
         &applied_manifest,
+        replaced.as_deref(),
         cutoff,
         retain_duration_secs,
         encryption_key,
@@ -7927,6 +7999,7 @@ impl ReplacedDb {
             &format!("{ps}ltx/"),
             &format!("{ps}snapshots/"),
             &manifest,
+            Some(&[]),
             self.head_txid,
             0,
             None,
@@ -13759,7 +13832,7 @@ impl S3SqliteDb {
     /// Compact LTX history into a single snapshot file + manifest.json in S3.
     pub fn compact(&self) -> Result<SnapshotManifest, VfsError> {
         let _ = flush_db_and_confirm(&self.state.inner)?;
-        self.state.inner.lock().compact()
+        self.state.inner.lock().compact(&mut None)
     }
 
     /// Compact LTX history into a snapshot AND delete superseded LTX/snapshot files outside `retain_txids`.
@@ -17954,7 +18027,7 @@ mod tests {
             };
             let store: Arc<dyn BlockingObjectStore> = store.clone();
             gc_and_rollup_ltx_history_with_config(
-                &store, "two/ltx/", "two/snapshots/", &manifest, cutoff, 7 * 86_400, None, false, false, config,
+                &store, "two/ltx/", "two/snapshots/", &manifest, Some(&[]), cutoff, 7 * 86_400, None, false, false, config,
             )
             .unwrap();
         };
@@ -18207,6 +18280,7 @@ mod tests {
             "rollup-l2/ltx/",
             "rollup-l2/snapshots/",
             &manifest2,
+            Some(&[]),
             38,
             3_600,
             None,
@@ -18222,6 +18296,7 @@ mod tests {
             "rollup-l2/ltx/",
             "rollup-l2/snapshots/",
             &manifest2,
+            Some(&[]),
             38,
             3_600,
             None,
@@ -18364,6 +18439,7 @@ mod tests {
             "rollup-crash/ltx/",
             "rollup-crash/snapshots/",
             &manifest,
+            Some(&[]),
             14,
             3_600,
             None,
@@ -18396,6 +18472,7 @@ mod tests {
             "rollup-crash/ltx/",
             "rollup-crash/snapshots/",
             &manifest,
+            Some(&[]),
             14,
             3_600,
             None,
@@ -18805,6 +18882,7 @@ mod tests {
             "skew/ltx/",
             "skew/snapshots/",
             &dummy_manifest,
+            Some(&[]),
             5,
             3_600,
             None,
@@ -23592,6 +23670,7 @@ mod tests {
             "fast-compact-gc/ltx/",
             "fast-compact-gc/snapshots/",
             &m3,
+            Some(&[]),
             head_txid - 2,
             72 * 3_600,
             None,
