@@ -53,357 +53,6 @@ impl PageEntry {
     }
 }
 
-/// Scan-resistant S3-FIFO page cache (`Small 10%` probationary FIFO + `Main 90%` working-set FIFO
-/// + metadata-only `Ghost` FIFO).
-///
-/// Compared to pure LRU:
-/// - **Scan resistant:** a large sequential table scan churns only inside the 10% `Small` queue,
-///   preserving 90% of hot B-tree roots, indexes, and other tenants' working sets in `Main`.
-/// - **Zero hit-path queue mutations:** hits only bump a 2-bit `AtomicU8` saturating counter
-///   (no `VecDeque::push_back`, no periodic `O(N)` queue compaction stalls).
-/// - **Accurate `hottest_pages`:** prioritizes `Main` working-set pages with highest `freq` so
-///   `manifest.json` `hot_page_ranges` is never polluted by a pre-shutdown sequential scan.
-#[derive(Debug)]
-pub struct LruPageCache {
-    capacity: usize,
-    pages: HashMap<u32, PageEntry>,
-    small: VecDeque<(u32, u64)>,
-    main: VecDeque<(u32, u64)>,
-    small_len: usize,
-    main_len: usize,
-    ghost: VecDeque<u32>,
-    ghost_set: HashSet<u32>,
-    next_seq: u64,
-    pub hits: u64,
-    pub misses: u64,
-    pub evictions: u64,
-}
-
-impl LruPageCache {
-    pub fn new(capacity: usize) -> Self {
-        Self {
-            capacity: capacity.max(16),
-            pages: HashMap::new(),
-            small: VecDeque::new(),
-            main: VecDeque::new(),
-            small_len: 0,
-            main_len: 0,
-            ghost: VecDeque::new(),
-            ghost_set: HashSet::new(),
-            next_seq: 0,
-            hits: 0,
-            misses: 0,
-            evictions: 0,
-        }
-    }
-
-    #[inline]
-    fn small_cap(&self) -> usize {
-        (self.capacity / 10).max(1).min(self.capacity)
-    }
-
-    #[inline]
-    fn ghost_cap(&self) -> usize {
-        self.capacity.clamp(64, 65_536)
-    }
-
-    pub fn capacity(&self) -> usize {
-        self.capacity
-    }
-
-    pub fn len(&self) -> usize {
-        self.pages.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.pages.is_empty()
-    }
-
-    pub fn contains(&self, pgno: u32) -> bool {
-        self.pages.contains_key(&pgno)
-    }
-
-    pub fn peek(&self, pgno: u32) -> Option<&[u8]> {
-        self.pages.get(&pgno).map(|e| e.data.as_slice())
-    }
-
-    pub fn cached_pgnos(&self) -> Vec<u32> {
-        self.pages.keys().copied().collect()
-    }
-
-    pub fn get(&mut self, pgno: u32) -> Option<&[u8]> {
-        if let Some(entry) = self.pages.get(&pgno) {
-            entry.touch();
-            self.hits += 1;
-            return Some(entry.data.as_slice());
-        }
-        self.misses += 1;
-        None
-    }
-
-    pub fn insert(&mut self, pgno: u32, data: Vec<u8>) {
-        self.insert_with_tier(pgno, data, false);
-    }
-
-    /// Insert directly into the scan-protected `Main` working-set queue (used for Page 1,
-    /// B-tree interior pages, manifest hotlist warmup, and newly committed writes).
-    pub fn insert_main(&mut self, pgno: u32, data: Vec<u8>) {
-        self.insert_with_tier(pgno, data, true);
-    }
-
-    fn insert_with_tier(&mut self, pgno: u32, data: Vec<u8>, prefer_main: bool) {
-        if let Some(entry) = self.pages.get_mut(&pgno) {
-            entry.data = data;
-            if prefer_main && entry.queue == QueueKind::Small {
-                self.next_seq = self.next_seq.wrapping_add(1);
-                let seq = self.next_seq;
-                self.small_len = self.small_len.saturating_sub(1);
-                self.main_len = self.main_len.saturating_add(1);
-                entry.queue = QueueKind::Main;
-                entry.seq = seq;
-                self.main.push_back((pgno, seq));
-            } else {
-                entry.touch();
-            }
-            self.evict_to_capacity();
-            return;
-        }
-
-        let in_ghost = self.ghost_set.remove(&pgno);
-        let queue = if prefer_main || in_ghost {
-            QueueKind::Main
-        } else {
-            QueueKind::Small
-        };
-        self.next_seq = self.next_seq.wrapping_add(1);
-        let seq = self.next_seq;
-        self.pages.insert(pgno, PageEntry::new(data, queue, seq));
-        match queue {
-            QueueKind::Small => {
-                self.small_len += 1;
-                self.small.push_back((pgno, seq));
-            }
-            QueueKind::Main => {
-                self.main_len += 1;
-                self.main.push_back((pgno, seq));
-            }
-        }
-        self.evict_to_capacity();
-    }
-
-    fn evict_to_capacity(&mut self) {
-        let s_cap = self.small_cap();
-        while self.pages.len() > self.capacity {
-            if self.small_len >= s_cap || self.main_len == 0 {
-                if !self.evict_one_from_small(s_cap) && !self.evict_one_from_main() {
-                    break;
-                }
-            } else if !self.evict_one_from_main() && !self.evict_one_from_small(s_cap) {
-                break;
-            }
-        }
-    }
-
-    fn evict_one_from_small(&mut self, s_cap: usize) -> bool {
-        while let Some((cand, seq)) = self.small.pop_front() {
-            let is_live = self
-                .pages
-                .get(&cand)
-                .is_some_and(|e| e.queue == QueueKind::Small && e.seq == seq);
-            if !is_live {
-                continue;
-            }
-            let freq = self.pages[&cand].freq();
-            if freq > 0 && self.capacity > s_cap {
-                self.next_seq = self.next_seq.wrapping_add(1);
-                let new_seq = self.next_seq;
-                if let Some(entry) = self.pages.get_mut(&cand) {
-                    entry.queue = QueueKind::Main;
-                    entry.seq = new_seq;
-                    entry.freq.store(0, Ordering::Relaxed);
-                }
-                self.small_len = self.small_len.saturating_sub(1);
-                self.main_len = self.main_len.saturating_add(1);
-                self.main.push_back((cand, new_seq));
-                // Promoted out of Small; if Main is now over budget, evict from Main.
-                if self.small_len < s_cap {
-                    return self.evict_one_from_main();
-                }
-                continue;
-            }
-            self.pages.remove(&cand);
-            self.small_len = self.small_len.saturating_sub(1);
-            self.evictions += 1;
-            self.record_ghost(cand);
-            return true;
-        }
-        false
-    }
-
-    fn evict_one_from_main(&mut self) -> bool {
-        while let Some((cand, seq)) = self.main.pop_front() {
-            let is_live = self
-                .pages
-                .get(&cand)
-                .is_some_and(|e| e.queue == QueueKind::Main && e.seq == seq);
-            if !is_live {
-                continue;
-            }
-            let freq = self.pages[&cand].freq();
-            if freq > 0 {
-                self.pages[&cand].freq.store(freq - 1, Ordering::Relaxed);
-                self.main.push_back((cand, seq));
-                continue;
-            }
-            self.pages.remove(&cand);
-            self.main_len = self.main_len.saturating_sub(1);
-            self.evictions += 1;
-            return true;
-        }
-        false
-    }
-
-    fn record_ghost(&mut self, pgno: u32) {
-        let g_cap = self.ghost_cap();
-        if g_cap == 0 || !self.ghost_set.insert(pgno) {
-            return;
-        }
-        self.ghost.push_back(pgno);
-        while self.ghost_set.len() > g_cap {
-            let Some(old) = self.ghost.pop_front() else {
-                break;
-            };
-            self.ghost_set.remove(&old);
-        }
-    }
-
-    pub fn available_bytes(&self, page_size: usize) -> usize {
-        self.capacity
-            .saturating_sub(self.pages.len())
-            .saturating_mul(page_size)
-    }
-
-    /// Insert `pgno` ONLY if free capacity remains (never evicts existing cached pages).
-    pub fn insert_if_room(&mut self, pgno: u32, data: Vec<u8>) -> bool {
-        self.insert_if_room_with_tier(pgno, data, false)
-    }
-
-    /// Insert `pgno` into `Main` ONLY if free capacity remains (used by non-evicting hotlist warmup).
-    pub fn insert_main_if_room(&mut self, pgno: u32, data: Vec<u8>) -> bool {
-        self.insert_if_room_with_tier(pgno, data, true)
-    }
-
-    fn insert_if_room_with_tier(&mut self, pgno: u32, data: Vec<u8>, prefer_main: bool) -> bool {
-        if self.capacity == 0
-            || self.pages.contains_key(&pgno)
-            || self.pages.len() >= self.capacity
-        {
-            return false;
-        }
-        let queue = if prefer_main || self.ghost_set.remove(&pgno) {
-            QueueKind::Main
-        } else {
-            QueueKind::Small
-        };
-        self.next_seq = self.next_seq.wrapping_add(1);
-        let seq = self.next_seq;
-        self.pages.insert(pgno, PageEntry::new(data, queue, seq));
-        match queue {
-            QueueKind::Small => {
-                self.small_len += 1;
-                self.small.push_back((pgno, seq));
-            }
-            QueueKind::Main => {
-                self.main_len += 1;
-                self.main.push_back((pgno, seq));
-            }
-        }
-        true
-    }
-
-    fn prune_stale_queues_if_bloated(&mut self) {
-        let threshold = self.pages.len().max(64).saturating_mul(3);
-        if self.small.len() > threshold {
-            let pages = &self.pages;
-            self.small.retain(|(pg, seq)| {
-                pages
-                    .get(pg)
-                    .is_some_and(|e| e.queue == QueueKind::Small && e.seq == *seq)
-            });
-        }
-        if self.main.len() > threshold {
-            let pages = &self.pages;
-            self.main.retain(|(pg, seq)| {
-                pages
-                    .get(pg)
-                    .is_some_and(|e| e.queue == QueueKind::Main && e.seq == *seq)
-            });
-        }
-    }
-
-    pub fn invalidate(&mut self, pgno: u32) {
-        if let Some(old) = self.pages.remove(&pgno) {
-            match old.queue {
-                QueueKind::Small => self.small_len = self.small_len.saturating_sub(1),
-                QueueKind::Main => self.main_len = self.main_len.saturating_sub(1),
-            }
-            self.prune_stale_queues_if_bloated();
-        }
-    }
-
-    pub fn invalidate_above(&mut self, max_pgno: u32) {
-        let mut s_dec = 0usize;
-        let mut m_dec = 0usize;
-        self.pages.retain(|&pg, entry| {
-            if pg > max_pgno {
-                match entry.queue {
-                    QueueKind::Small => s_dec += 1,
-                    QueueKind::Main => m_dec += 1,
-                }
-                false
-            } else {
-                true
-            }
-        });
-        self.small_len = self.small_len.saturating_sub(s_dec);
-        self.main_len = self.main_len.saturating_sub(m_dec);
-        if s_dec > 0 || m_dec > 0 {
-            self.prune_stale_queues_if_bloated();
-        }
-    }
-
-    pub fn clear(&mut self) {
-        self.pages.clear();
-        self.small.clear();
-        self.main.clear();
-        self.small_len = 0;
-        self.main_len = 0;
-        self.ghost.clear();
-        self.ghost_set.clear();
-    }
-
-    /// Return up to `limit` cached page numbers ordered hottest-first:
-    /// proven `Main` working-set pages first, then higher `freq`, then newer generation.
-    pub fn hottest_pages(&self, limit: usize) -> Vec<u32> {
-        if limit == 0 || self.pages.is_empty() {
-            return Vec::new();
-        }
-        let mut entries: Vec<(bool, u8, u64, u32)> = self
-            .pages
-            .iter()
-            .map(|(&pg, e)| (e.queue == QueueKind::Main, e.freq(), e.seq, pg))
-            .collect();
-        entries.sort_unstable_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| b.1.cmp(&a.1))
-                .then_with(|| b.2.cmp(&a.2))
-                .then_with(|| a.3.cmp(&b.3))
-        });
-        entries.truncate(limit);
-        entries.into_iter().map(|(_, _, _, pg)| pg).collect()
-    }
-}
-
 #[derive(Debug)]
 struct SharedRamInner {
     max_bytes: usize,
@@ -473,7 +122,8 @@ impl SharedRamInner {
             return;
         }
         self.ghost.push_back(key);
-        while self.ghost_set.len() > g_cap {
+        // By the queue, not the set: a page that comes back leaves the set but not the queue.
+        while self.ghost.len() > g_cap {
             let Some(old) = self.ghost.pop_front() else {
                 break;
             };
@@ -591,7 +241,9 @@ impl SharedRamInner {
 /// LiteBucket databases (e.g., 1 large DB can use the full 64 MiB RAM pool for nanosecond hits,
 /// while 500 tenant DBs stay strictly capped under the exact same 64 MiB ceiling!).
 ///
-/// Backed by scan-resistant **S3-FIFO** + `parking_lot::RwLock` + per-entry 2-bit `AtomicU8`
+/// Backed by scan-resistant **S3-FIFO** (a `Small` queue with 10% of the bytes for new pages, a `Main`
+/// queue for pages that were read again, and a `Ghost` list of page numbers evicted lately, so one large
+/// table scan can't push out the pages in use) + `parking_lot::RwLock` + per-entry 2-bit `AtomicU8`
 /// counters so concurrent readers across all databases & tenants hit L1 in parallel with zero
 /// exclusive mutex contention and zero queue-compaction pauses.
 #[derive(Debug, Clone)]
@@ -610,6 +262,11 @@ impl SharedRamCache {
             inner: Arc::new(RwLock::new(SharedRamInner::new(max_bytes))),
             made_in: MadeIn::this_process(),
         }
+    }
+
+    /// A cache for one database with an explicit `cache_pages`: room for that many 4 KB pages, 16 at least.
+    pub(crate) fn private(cache_pages: usize) -> SharedRamCacheHandle {
+        Self::new(cache_pages.max(16).saturating_mul(4096)).handle()
     }
 
     /// Process-wide singleton shared L1 RAM cache (default `64 MiB`, overridable via
@@ -726,6 +383,11 @@ impl Drop for SharedRamCacheHandle {
 }
 
 impl SharedRamCacheHandle {
+    /// What concurrent readers need to read this database's pages without its lock.
+    pub(crate) fn shared_fast_handle(&self) -> (u64, SharedRamCache) {
+        (self.db_id, self.pool.clone())
+    }
+
     pub fn capacity(&self) -> usize {
         self.pool.max_bytes() / 4096
     }
@@ -980,182 +642,6 @@ impl SharedRamCacheHandle {
     }
 }
 
-/// Unified L1 cache used by `DbInner`: either a dedicated local [`LruPageCache`] (when an explicit
-/// per-DB `cache_pages` limit is configured) or a handle into the process-wide [`SharedRamCache`].
-#[derive(Debug)]
-pub(crate) enum DbPageCache {
-    Local(Box<LruPageCache>),
-    Shared(SharedRamCacheHandle),
-}
-
-impl DbPageCache {
-    pub fn local(capacity: usize) -> Self {
-        Self::Local(Box::new(LruPageCache::new(capacity)))
-    }
-
-    pub fn shared_global() -> Self {
-        Self::Shared(SharedRamCache::global().handle())
-    }
-
-    pub fn shared_pool(pool: &SharedRamCache) -> Self {
-        Self::Shared(pool.handle())
-    }
-
-    pub fn shared_fast_handle(&self) -> Option<(u64, SharedRamCache)> {
-        match self {
-            Self::Local(_) => None,
-            Self::Shared(c) => Some((c.db_id, c.pool.clone())),
-        }
-    }
-
-    pub fn available_bytes(&self, page_size: usize) -> usize {
-        match self {
-            Self::Local(c) => c.available_bytes(page_size),
-            Self::Shared(c) => c.available_bytes(),
-        }
-    }
-
-    pub fn capacity(&self) -> usize {
-        match self {
-            Self::Local(c) => c.capacity(),
-            Self::Shared(c) => c.capacity(),
-        }
-    }
-
-    pub fn len(&self) -> usize {
-        match self {
-            Self::Local(c) => c.len(),
-            Self::Shared(c) => c.len(),
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        match self {
-            Self::Local(c) => c.is_empty(),
-            Self::Shared(c) => c.is_empty(),
-        }
-    }
-
-    pub fn contains(&self, pgno: u32) -> bool {
-        match self {
-            Self::Local(c) => c.contains(pgno),
-            Self::Shared(c) => c.contains(pgno),
-        }
-    }
-
-    pub fn cached_pgnos(&self) -> Vec<u32> {
-        match self {
-            Self::Local(c) => c.cached_pgnos(),
-            Self::Shared(c) => c.cached_pgnos(),
-        }
-    }
-
-    pub fn peek_with<R>(&self, pgno: u32, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
-        match self {
-            Self::Local(c) => c.peek(pgno).map(f),
-            Self::Shared(c) => c.peek_with(pgno, f),
-        }
-    }
-
-    pub fn get_into(&mut self, pgno: u32, start: usize, end: usize, dst: &mut [u8]) -> bool {
-        match self {
-            Self::Local(c) => {
-                if let Some(page) = c.get(pgno) {
-                    dst.copy_from_slice(&page[start..end]);
-                    true
-                } else {
-                    false
-                }
-            }
-            Self::Shared(c) => c.get_into(pgno, start, end, dst),
-        }
-    }
-
-    pub fn get_vec(&mut self, pgno: u32) -> Option<Vec<u8>> {
-        match self {
-            Self::Local(c) => c.get(pgno).map(|b| b.to_vec()),
-            Self::Shared(c) => c.get_vec(pgno),
-        }
-    }
-
-    pub fn insert(&mut self, pgno: u32, data: Vec<u8>) {
-        match self {
-            Self::Local(c) => c.insert(pgno, data),
-            Self::Shared(c) => c.insert(pgno, data),
-        }
-    }
-
-    pub fn insert_main(&mut self, pgno: u32, data: Vec<u8>) {
-        match self {
-            Self::Local(c) => c.insert_main(pgno, data),
-            Self::Shared(c) => c.insert_main(pgno, data),
-        }
-    }
-
-    pub fn insert_if_room(&mut self, pgno: u32, data: Vec<u8>) -> bool {
-        match self {
-            Self::Local(c) => c.insert_if_room(pgno, data),
-            Self::Shared(c) => c.insert_if_room(pgno, data),
-        }
-    }
-
-    pub fn insert_main_if_room(&mut self, pgno: u32, data: Vec<u8>) -> bool {
-        match self {
-            Self::Local(c) => c.insert_main_if_room(pgno, data),
-            Self::Shared(c) => c.insert_main_if_room(pgno, data),
-        }
-    }
-
-    pub fn invalidate(&mut self, pgno: u32) {
-        match self {
-            Self::Local(c) => c.invalidate(pgno),
-            Self::Shared(c) => c.invalidate(pgno),
-        }
-    }
-
-    pub fn invalidate_above(&mut self, max_pgno: u32) {
-        match self {
-            Self::Local(c) => c.invalidate_above(max_pgno),
-            Self::Shared(c) => c.invalidate_above(max_pgno),
-        }
-    }
-
-    pub fn clear(&mut self) {
-        match self {
-            Self::Local(c) => c.clear(),
-            Self::Shared(c) => c.clear(),
-        }
-    }
-
-    pub fn hits(&self) -> u64 {
-        match self {
-            Self::Local(c) => c.hits,
-            Self::Shared(c) => c.hits,
-        }
-    }
-
-    pub fn misses(&self) -> u64 {
-        match self {
-            Self::Local(c) => c.misses,
-            Self::Shared(c) => c.misses,
-        }
-    }
-
-    pub fn evictions(&self) -> u64 {
-        match self {
-            Self::Local(c) => c.evictions,
-            Self::Shared(c) => c.evictions,
-        }
-    }
-
-    pub fn hottest_pages(&self, limit: usize) -> Vec<u32> {
-        match self {
-            Self::Local(c) => c.hottest_pages(limit),
-            Self::Shared(c) => c.hottest_pages(limit),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1250,11 +736,11 @@ mod tests {
 
         // Also verify hottest_pages() for a single DB with mixed hot + scan pages never lets
         // one-hit scan pages displace the true hot working set in manifest hot_page_ranges.
-        let mut local = LruPageCache::new(100);
+        let mut local = SharedRamCache::private(100);
         for pg in 1..=40u32 {
             local.insert(pg, vec![1; 4096]);
-            let _ = local.get(pg);
-            let _ = local.get(pg);
+            let _ = local.get_vec(pg);
+            let _ = local.get_vec(pg);
         }
         for pg in 500..1500u32 {
             local.insert(pg, vec![2; 4096]);
@@ -1288,6 +774,24 @@ mod tests {
             db.contains(77),
             "ghost-recalled page must enter Main and survive subsequent sequential scans"
         );
+    }
+
+    /// Reading a database a little larger than the cache over and over sends the same pages through the
+    /// ghost list each time. The list must not grow with every round.
+    #[test]
+    fn ghost_list_stays_bounded_when_the_same_pages_come_back() {
+        let pool = SharedRamCache::new(1_024 * 4096);
+        let mut db = pool.handle();
+        for _ in 0..50 {
+            for pg in 1..=1_500u32 {
+                if db.get_vec(pg).is_none() {
+                    db.insert(pg, vec![0; 4096]);
+                }
+            }
+        }
+        let g = pool.inner.read();
+        assert!(g.ghost.len() <= g.ghost_cap(), "{} entries, {} allowed", g.ghost.len(), g.ghost_cap());
+        assert!(g.ghost_set.len() <= g.ghost.len());
     }
 
     #[test]

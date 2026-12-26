@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{debug, info, warn};
 
-use crate::cache::{DbPageCache, SharedRamCache};
+use crate::cache::{SharedRamCache, SharedRamCacheHandle};
 use crate::crypto::{AES_GCM_OVERHEAD, EncryptionKey, WrappedDek};
 use crate::dirty_buf::{DEFAULT_DIRTY_SPILL_PAGES, DirtyPageBuffer};
 use crate::disk_cache::DiskPageCache;
@@ -1122,6 +1122,8 @@ pub struct VfsMutantHooks {
 #[derive(Debug, Clone)]
 pub struct S3VfsOptions {
     pub prefix: String,
+    /// RAM for this database's own page cache, counted in 4 KB pages (1,024 = 4 MB). Larger pages take
+    /// more of it each. `shared_ram_cache` overrides it.
     pub cache_pages: usize,
     /// If `Some(txid)`, opens a read-only point-in-time (PITR) snapshot pinned at `txid`.
     pub pin_txid: Option<u64>,
@@ -1678,7 +1680,7 @@ struct DbInner {
     commit_pages: u32,
     page_index: PageIndex,
     object_tags: HashMap<Arc<str>, u64>,
-    cache: DbPageCache,
+    cache: SharedRamCacheHandle,
     disk_cache: Option<Arc<Mutex<DiskPageCache>>>,
     warmup_mode: WarmupMode,
     hotlist_enabled: bool,
@@ -1837,7 +1839,7 @@ impl DbInner {
     fn sync_fast_read(&self) {
         let mut fr = self.fast_read.write();
         if fr.shared_cache.is_none() {
-            fr.shared_cache = self.cache.shared_fast_handle();
+            fr.shared_cache = Some(self.cache.shared_fast_handle());
         }
         fr.enabled = self.page_size > 0
             && !self.has_staged()
@@ -2411,7 +2413,7 @@ impl DbInner {
                 // thrashes live tenants on a saturated multi-tenant RAM pool.
                 let boot_pack_has_headroom = self.warmup_mode != WarmupMode::Auto
                     || had_prior_state // a reload: our own pages are about to make room
-                    || self.cache.available_bytes(m.page_size as usize) >= (m.page_size as usize);
+                    || self.cache.available_bytes() >= (m.page_size as usize);
                 if !warmed_from_manifest
                     && self.warmup_mode != WarmupMode::Off
                     && self.cache.capacity() > 0
@@ -2629,7 +2631,7 @@ impl DbInner {
         {
             let no_evict = self.warmup_mode == WarmupMode::Auto;
             for (pgno, plain) in bp_pages {
-                if no_evict && self.cache.available_bytes(self.page_size) < self.page_size {
+                if no_evict && self.cache.available_bytes() < self.page_size {
                     break;
                 }
                 if pgno >= 1
@@ -3988,7 +3990,7 @@ impl DbInner {
             snap_txid.saturating_sub(self.retain_txids.max(1))
         };
 
-        let mut rollup_cfg = rollup_settings();
+        let mut rollup_cfg = ROLLUP;
         rollup_cfg.skip_branch_pin_protection = self.mutant_hooks.disable_branch_pin_protection;
         let gc = gc_and_rollup_ltx_history_with_config(
             &self.s3,
@@ -4164,12 +4166,6 @@ fn parse_txid_from_key(key: &str) -> Option<u64> {
     u64::from_str_radix(hex_part, 16).ok()
 }
 
-const DEFAULT_L1_ROLLUP_WINDOW: usize = 64;
-const DEFAULT_L1_BUCKET_SECS: i64 = 300;
-const DEFAULT_L1_MIN_AGE_SECS: i64 = 300;
-const DEFAULT_L2_ROLLUP_WINDOW: usize = 16;
-const DEFAULT_L2_BUCKET_SECS: i64 = 3_600;
-const DEFAULT_L2_MIN_AGE_SECS: i64 = 3_600;
 const MAX_ROLLUP_MERGED_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ROLLUP_WINDOWS_PER_PASS: usize = 4;
 const MAX_ROLLUP_WINDOWS_PER_PASS_BUCKETED: usize = 32;
@@ -4246,47 +4242,15 @@ struct RollupConfig {
     skip_branch_pin_protection: bool,
 }
 
-fn rollup_settings() -> RollupConfig {
-    let l1_window = std::env::var("LITEBUCKET_L1_ROLLUP_WINDOW")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .map(|v| if v == 0 { 0 } else { v.max(2) })
-        .unwrap_or(DEFAULT_L1_ROLLUP_WINDOW);
-    let l1_bucket_secs = std::env::var("LITEBUCKET_L1_BUCKET_SECS")
-        .ok()
-        .and_then(|v| v.trim().parse::<i64>().ok())
-        .map(|v| v.max(0))
-        .unwrap_or(DEFAULT_L1_BUCKET_SECS);
-    let l1_min_age_secs = std::env::var("LITEBUCKET_L1_MIN_AGE_SECS")
-        .ok()
-        .and_then(|v| v.trim().parse::<i64>().ok())
-        .map(|v| v.max(0))
-        .unwrap_or(DEFAULT_L1_MIN_AGE_SECS);
-    let l2_window = std::env::var("LITEBUCKET_L2_ROLLUP_WINDOW")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .map(|v| if v == 0 { 0 } else { v.max(2) })
-        .unwrap_or(DEFAULT_L2_ROLLUP_WINDOW);
-    let l2_bucket_secs = std::env::var("LITEBUCKET_L2_BUCKET_SECS")
-        .ok()
-        .and_then(|v| v.trim().parse::<i64>().ok())
-        .map(|v| v.max(0))
-        .unwrap_or(DEFAULT_L2_BUCKET_SECS);
-    let l2_min_age_secs = std::env::var("LITEBUCKET_L2_MIN_AGE_SECS")
-        .ok()
-        .and_then(|v| v.trim().parse::<i64>().ok())
-        .map(|v| v.max(0))
-        .unwrap_or(DEFAULT_L2_MIN_AGE_SECS);
-    RollupConfig {
-        l1_window,
-        l1_bucket_secs,
-        l1_min_age_secs,
-        l2_window,
-        l2_bucket_secs,
-        l2_min_age_secs,
-        skip_branch_pin_protection: false,
-    }
-}
+const ROLLUP: RollupConfig = RollupConfig {
+    l1_window: 64,
+    l1_bucket_secs: 300,
+    l1_min_age_secs: 300,
+    l2_window: 16,
+    l2_bucket_secs: 3_600,
+    l2_min_age_secs: 3_600,
+    skip_branch_pin_protection: false,
+};
 
 #[derive(Debug, Clone, Copy, Default)]
 struct GcRollupStats {
@@ -4806,7 +4770,7 @@ fn gc_and_rollup_ltx_history(
         encryption_key,
         fail_on_delete_err,
         skip_live_snap_protection,
-        rollup_settings(),
+        ROLLUP,
     )
 }
 
@@ -6730,7 +6694,7 @@ fn run_bg_warmup_job(job: BgWarmupJob) {
                     return false;
                 }
                 if warm_l1 && !warm_l2 {
-                    if no_evict && g.cache.available_bytes(page_size) < page_size {
+                    if no_evict && g.cache.available_bytes() < page_size {
                         return false;
                     }
                     if entries
@@ -12426,7 +12390,7 @@ pub fn begin_shutdown_drain() -> usize {
             let g = arc.lock();
             g.hotlist_enabled
                 && g.pin_txid.is_none()
-                && g.cache.hits() > 0
+                && g.cache.hits > 0
                 && !g.page_index.chunks().is_empty()
         };
         if should_persist {
@@ -12721,9 +12685,9 @@ fn stats_from_inner(g: &DbInner) -> VfsStats {
         commit_pages: g.commit_pages,
         db_logical_bytes: (g.commit_pages as u64) * (g.page_size as u64),
         cached_pages: g.cache.len(),
-        cache_hits: g.cache.hits().saturating_add(g.fast_read_hits.load(Ordering::Relaxed)),
-        cache_misses: g.cache.misses(),
-        cache_evictions: g.cache.evictions(),
+        cache_hits: g.cache.hits.saturating_add(g.fast_read_hits.load(Ordering::Relaxed)),
+        cache_misses: g.cache.misses,
+        cache_evictions: g.cache.evictions,
         hotlist_pages_warmed: g.hotlist_pages_warmed,
         warmup_in_progress: g.bg_warmup_inflight.load(Ordering::Acquire) > 0,
         singleflight_coalesced: g.singleflight_coalesced,
@@ -12828,8 +12792,8 @@ impl DbInner {
             page_index: PageIndex::new(DEFAULT_PAGE_SIZE),
             object_tags: HashMap::new(),
             cache: match opts.shared_ram_cache {
-                Some(ref pool) => DbPageCache::shared_pool(pool),
-                None => DbPageCache::local(opts.cache_pages),
+                Some(ref pool) => pool.handle(),
+                None => SharedRamCache::private(opts.cache_pages),
             },
             disk_cache: None,
             warmup_mode: opts.warmup_mode,
@@ -12976,7 +12940,7 @@ impl S3SqliteDb {
         // `WarmupMode::Auto` only fills *free* L1 headroom so opening a new tenant/DB never
         // evicts live hot pages belonging to other active DBs in a shared L1 pool.
         let l1_budget_bytes = if no_evict {
-            inner.cache.available_bytes(inner.page_size)
+            inner.cache.available_bytes()
         } else {
             l1_cap_bytes
         };
@@ -13630,10 +13594,6 @@ impl S3SqliteDb {
             self.reopen_conn()?;
         }
         Ok(applied)
-    }
-
-    pub(crate) fn recover_conn(&mut self) -> Result<(), VfsError> {
-        self.reopen_conn()
     }
 
     /// Reopen the lightweight rusqlite Connection on the same registered `S3DbState`
@@ -15925,8 +15885,8 @@ fn open_dynamic_uri_state(
         page_index: PageIndex::new(DEFAULT_PAGE_SIZE),
         object_tags: HashMap::new(),
         cache: match explicit_cache_pages {
-            Some(pages) => DbPageCache::local(pages),
-            None => DbPageCache::shared_global(),
+            Some(pages) => SharedRamCache::private(pages),
+            None => SharedRamCache::global().handle(),
         },
         disk_cache: None,
         warmup_mode,
@@ -16039,7 +15999,7 @@ fn open_dynamic_uri_state(
     // `WarmupMode::Auto` only fills *free* L1 headroom so opening a new tenant/DB never
     // evicts live hot pages belonging to other active DBs in a shared L1 pool.
     let l1_budget_bytes = if no_evict {
-        inner.cache.available_bytes(inner.page_size)
+        inner.cache.available_bytes()
     } else {
         l1_cap_bytes
     };

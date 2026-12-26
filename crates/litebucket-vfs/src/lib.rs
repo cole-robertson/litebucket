@@ -2,7 +2,6 @@ pub mod cache;
 pub mod crypto;
 pub mod dirty_buf;
 pub mod disk_cache;
-pub mod group_commit;
 pub mod litestream;
 pub mod local_branch;
 mod local_snapshot;
@@ -21,7 +20,6 @@ pub use cache::{DEFAULT_SHARED_RAM_CACHE_BYTES, SharedRamCache, set_global_ram_c
 pub use crypto::{EncryptionKey, WrappedDek, sanitize_tenant_id};
 pub use dirty_buf::DEFAULT_DIRTY_SPILL_PAGES;
 pub use disk_cache::{DiskPageCache, default_disk_cache_dir, sweep_orphaned_caches};
-pub use group_commit::{GroupCommitConfig, GroupCommitMetrics, GroupCommitPool};
 pub use local_branch::{
     BranchRepository, ChangesetValidationReport, DataPullRequest, LocalAuditEntry, LocalBranchInfo,
     LocalBranchRepo, LocalChangesetRecord, LocalDiffReport, LocalGcReport, LocalMergeReport,
