@@ -16561,6 +16561,7 @@ mod tests {
             Ok(etag)
         }
         fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+            self.puts.fetch_add(1, Ordering::Relaxed);
             // Setting it to 0 lets an upload that is waiting go on.
             let started = Instant::now();
             while key.contains("/ltx/")
@@ -16568,7 +16569,6 @@ mod tests {
             {
                 std::thread::sleep(Duration::from_millis(1));
             }
-            self.puts.fetch_add(1, Ordering::Relaxed);
             let mut g = self.objects.write();
             if g.contains_key(key) {
                 return Err(S3Error::PreconditionFailed(key.to_string()));
@@ -16876,60 +16876,52 @@ mod tests {
         assert_eq!(n_final, 3);
     }
 
+    /// The upload of a commit stands still, and reads go on. A read that waits for it would never end, however
+    /// fast the machine is.
     #[test]
-    fn non_blocking_put_allows_concurrent_sub_ms_reads() {
+    fn non_blocking_put_allows_concurrent_reads() {
         let store = Arc::new(MemStore::default());
         let db = S3SqliteDb::open_with_store(store.clone(), S3VfsOptions::new("nonblock-put")).unwrap();
         db.conn()
             .execute_batch("CREATE TABLE items (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO items VALUES (1, 'committed');")
             .unwrap();
 
-        // Open a second connection sharing the exact same registered S3DbState (just like sqlx::SqlitePool!)
-        let reader_conn = Connection::open_with_flags_and_vfs(
-            &db.reg_key,
-            OpenFlags::SQLITE_OPEN_READ_WRITE,
-            VFS_NAME,
-        )
-        .unwrap();
-
-        // Inject a 180 ms S3 PUT latency and launch a concurrent write
-        store.put_delay_ms.store(180, Ordering::Relaxed);
+        // Connections that share the exact same registered S3DbState (just like sqlx::SqlitePool!)
         let reg_key = db.reg_key.clone();
-        let writer_handle = std::thread::spawn(move || {
-            let writer_conn = Connection::open_with_flags_and_vfs(
-                &reg_key,
-                OpenFlags::SQLITE_OPEN_READ_WRITE,
-                VFS_NAME,
-            )
-            .unwrap();
-            writer_conn
-                .execute("INSERT INTO items VALUES (2, 'in-flight')", [])
-                .unwrap();
+        let open = move || {
+            Connection::open_with_flags_and_vfs(&reg_key, OpenFlags::SQLITE_OPEN_READ_WRITE, VFS_NAME).unwrap()
+        };
+        let count = |conn: &Connection| conn.query_row("SELECT COUNT(*) FROM items", [], |r| r.get::<_, i64>(0));
+        let reader_conn = open();
+
+        store.put_delay_ms.store(u64::MAX, Ordering::Relaxed);
+        let puts = store.puts.load(Ordering::Relaxed);
+        let writer = std::thread::spawn(move || {
+            open().execute("INSERT INTO items VALUES (2, 'in-flight')", []).unwrap();
         });
-
-        // Wait briefly so the writer is squarely inside the 180 ms S3 PUT
-        std::thread::sleep(Duration::from_millis(35));
-
-        // Execute 5 concurrent reads: they MUST NOT block behind the 180 ms PUT AND MUST NOT see uncommitted row 2!
-        let t0 = Instant::now();
-        for _ in 0..5 {
-            let cnt: i64 = reader_conn
-                .query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0))
-                .unwrap();
-            assert_eq!(cnt, 1, "reader must see committed snapshot (no dirty read!)");
+        while store.puts.load(Ordering::Relaxed) == puts {
+            assert!(!writer.is_finished(), "the commit ended without an upload");
+            std::thread::sleep(Duration::from_millis(1));
         }
-        let read_elapsed_ms = t0.elapsed().as_millis();
-        assert!(
-            read_elapsed_ms < 50,
-            "5 concurrent reads blocked behind 180 ms S3 PUT! elapsed={read_elapsed_ms}ms"
-        );
 
-        writer_handle.join().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            for _ in 0..5 {
+                let _ = tx.send(count(&reader_conn));
+            }
+            reader_conn
+        });
+        let seen: Result<Vec<_>, _> = (0..5).map(|_| rx.recv_timeout(Duration::from_secs(60))).collect();
+        // Whatever came out, the upload goes on now, so that both threads can end.
+        store.put_delay_ms.store(0, Ordering::Relaxed);
+        writer.join().unwrap();
+        let reader_conn = reader.join().unwrap();
+
+        for cnt in seen.expect("a read waited for the upload of another connection's commit") {
+            assert_eq!(cnt.unwrap(), 1, "reader must see committed snapshot (no dirty read!)");
+        }
         // Once the writer's PUT completes, the reader sees row 2 cleanly!
-        let cnt_after: i64 = reader_conn
-            .query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(cnt_after, 2);
+        assert_eq!(count(&reader_conn).unwrap(), 2);
     }
 
     #[test]
