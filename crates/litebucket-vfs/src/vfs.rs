@@ -10072,6 +10072,44 @@ fn put_commit_ltx_resolving_ambiguity(
     }
 }
 
+/// For a batched `COMMIT` that uploads itself: it tells the app whether it is saved, so it has to find out. (Commits that
+/// have said OK already can wait: the next flush looks for this upload first.)
+///
+/// Without an answer it sends the same bytes again. If something is there by then, its bytes tell whether it is ours.
+/// Only under the write lease: without it, others can write the very same in the same millisecond. `COMMIT` and a
+/// shutdown wait for this, so nothing is sent again after a second, and no second try takes longer than a small commit may.
+///
+/// `unanswered` is what a try without an answer said.
+fn put_for_a_waiting_commit(
+    s3: &dyn BlockingObjectStore,
+    manifest_key: &str,
+    (key, txid): (&str, u64),
+    ltx: &[u8],
+    unanswered: &mut Option<S3Error>,
+) -> Result<String, S3Error> {
+    let started = Instant::now();
+    let mut sent = s3.put_if_none_match(key, ltx.to_vec());
+    for wait_ms in [50, 100, 200] {
+        match sent {
+            Err(e) if e.is_retryable() && started.elapsed() < Duration::from_secs(1) => *unanswered = Some(e),
+            _ => break,
+        }
+        std::thread::sleep(Duration::from_millis(wait_ms));
+        sent = s3.put_if_none_match_with_timeout(key, ltx.to_vec(), commit_put_timeout(0));
+        if let Err(S3Error::PreconditionFailed(_)) = sent {
+            match s3.get_object(key) {
+                // If others have gone on from it, that doesn't prove it, but it isn't ours to delete any more.
+                Ok(there) if there.body == ltx && !DbInner::snapshot_contains(s3, manifest_key, txid + 1).unwrap_or(true) => {
+                    sent = Ok(there.etag);
+                }
+                Ok(_) => {}
+                Err(e) => sent = Err(e),
+            }
+        }
+    }
+    sent
+}
+
 /// Commits a whole new version of a database, as `rekey`, `promote` and `restore` make one. S3 also takes it under a
 /// txid that others have used and cleaned up meanwhile, so the manifest has to confirm it, as for every commit. After
 /// that, whoever publishes a newer manifest has it in there: its txid is taken.
@@ -10438,7 +10476,19 @@ fn flush_staged_unlocked_impl(
     };
 
     let ltx = Arc::new(ltx_bytes);
-    let verified_res: Result<(), VfsError> = key_saved.and_then(|()| match s3.put_if_none_match(&key, ltx.to_vec()) {
+    let commit_waits = {
+        let g = inner.lock();
+        let newest = g.unsettled_commits.last().map(|(_, fate)| fate.load(Ordering::Acquire));
+        g.write_lease_enabled && newest == Some(COMMIT_UPLOADS_ITSELF)
+    };
+    let mut unanswered = None;
+    let mut upload = || {
+        if commit_waits {
+            return put_for_a_waiting_commit(s3.as_ref(), &mkey, (&key, next_txid), &ltx, &mut unanswered);
+        }
+        s3.put_if_none_match(&key, ltx.to_vec())
+    };
+    let verified_res: Result<(), VfsError> = key_saved.and_then(|()| match upload() {
         Ok(_) => DbInner::check_not_behind_compacted_snapshot(
             s3.as_ref(),
             &mkey,
@@ -10451,6 +10501,11 @@ fn flush_staged_unlocked_impl(
         Err(S3Error::PreconditionFailed(_)) => Err(VfsError::Fenced),
         Err(e) => Err(VfsError::S3(e)),
     });
+    // `Fenced` is a clear no, and the app may run it again. But the try without an answer can have landed.
+    let verified_res = match (verified_res, unanswered) {
+        (Err(VfsError::Fenced), Some(e)) => Err(VfsError::S3(e)),
+        (res, _) => res,
+    };
 
     match verified_res {
         Ok(()) => {
@@ -23295,7 +23350,7 @@ mod tests {
             fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
                 if self.enabled.load(Ordering::SeqCst) {
                     let n = self.puts.fetch_add(1, Ordering::SeqCst) + 1;
-                    if n == self.fail_on_put.load(Ordering::SeqCst) {
+                    if n >= self.fail_on_put.load(Ordering::SeqCst) {
                         return Err(S3Error::Status {
                             status: 503,
                             key: key.to_string(),
@@ -23326,7 +23381,7 @@ mod tests {
         let faulty = Arc::new(FailNthPutStore {
             inner: Arc::clone(&inner),
             puts: AtomicUsize::new(0),
-            fail_on_put: AtomicUsize::new(2), // 1st put = T1 drain succeeds, 2nd put = T2 fails!
+            fail_on_put: AtomicUsize::new(2), // 1st put = T1 drain succeeds, from the 2nd on = every try of T2 fails!
             enabled: AtomicBool::new(false),
         });
         let prefix = "batched-drain-t1-before-t2";
@@ -23345,7 +23400,7 @@ mod tests {
         db.conn().execute("INSERT INTO t VALUES (1, 't1-committed')", []).unwrap();
         assert!(db.state.inner.lock().has_staged());
 
-        // Enable fault injection: PUT #1 (T1 drain) succeeds, PUT #2 (T2 DDL) hits 503!
+        // Enable fault injection: PUT #1 (T1 drain) succeeds, every PUT after it (T2 DDL) hits 503!
         faulty.enabled.store(true, Ordering::SeqCst);
         let t2_res = db
             .conn()

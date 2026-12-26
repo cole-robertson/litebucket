@@ -58,6 +58,7 @@ jobs:
           --test catch_up_unflushed
           --test clone_ttl
           --test cloud_force
+          --test commit_without_an_answer
           --test compact_pragma
           --test compacted_right_after
           --test default_vfs_local_ops
