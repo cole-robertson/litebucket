@@ -1475,11 +1475,18 @@ pub fn format_prometheus_metrics(stats: &[VfsStats]) -> String {
         let p = escape_prom_label(&s.prefix);
         out.push_str(&format!("litebucket_lease_handoffs_total{{prefix=\"{p}\"}} {}\n", s.lease_handoffs));
     }
-    out.push_str("# HELP litebucket_batched_fences_total Batched write-back flushes fenced by S3 412 If-None-Match.\n");
+    out.push_str("# HELP litebucket_batched_fences_total How often batched commits that had said OK were lost to another writer.\n");
     out.push_str("# TYPE litebucket_batched_fences_total counter\n");
     for s in stats {
         let p = escape_prom_label(&s.prefix);
         out.push_str(&format!("litebucket_batched_fences_total{{prefix=\"{p}\"}} {}\n", s.batched_fences));
+    }
+    out.push_str("# HELP litebucket_lost_commits_total Batched commits that had said OK and were lost to another writer.\n");
+    out.push_str("# TYPE litebucket_lost_commits_total counter\n");
+    for s in stats {
+        let p = escape_prom_label(&s.prefix);
+        let lost = crate::vfs::number_of_lost_commits(&s.prefix);
+        out.push_str(&format!("litebucket_lost_commits_total{{prefix=\"{p}\"}} {lost}\n"));
     }
     out.push_str("# HELP litebucket_singleflight_coalesced_total Concurrent cold page faults coalesced onto an in-flight S3 Range GET.\n");
     out.push_str("# TYPE litebucket_singleflight_coalesced_total counter\n");

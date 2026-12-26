@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3MetricsSnapshot};
-use litebucket_vfs::{S3SqliteDb, S3VfsOptions, SyncMode};
+use litebucket_vfs::{S3SqliteDb, S3VfsOptions, SyncMode, number_of_lost_commits};
 
 #[derive(Default)]
 struct Bucket {
@@ -416,4 +416,22 @@ fn nothing_is_counted_if_no_commit_that_said_ok_is_lost() {
     ];
     let wrong: Vec<_> = run(&cases).into_iter().filter(|r| r.1 != (0, Some(0)) || r.2 != 0).collect();
     assert!(wrong.is_empty(), "nothing is lost. Wrong (times, commits) and rows missing: {wrong:#?}");
+}
+
+/// The app that asks later still learns it, and each database has its own number.
+#[test]
+fn the_number_can_be_asked_for_after_the_database_was_closed() {
+    let _alone = alone();
+    let mut other = Server::start("other", false, NEVER_UPLOADS_BY_ITSELF);
+    other.insert(1..=3);
+    let mut server = Server::start("closed", false, NEVER_UPLOADS_BY_ITSELF);
+    server.insert(1..=7);
+    server.another_takes_over(false);
+    server.db.flush().expect_err("lost");
+    assert_eq!(server.numbers(), (1, Some(7)));
+    let prefix = server.prefix.clone();
+    drop(server);
+    assert_eq!(number_of_lost_commits(&prefix), 7);
+    assert_eq!(number_of_lost_commits(&format!("/{prefix}/")), 7);
+    assert_eq!((number_of_lost_commits(&other.prefix), number_of_lost_commits("never-opened")), (0, 0));
 }

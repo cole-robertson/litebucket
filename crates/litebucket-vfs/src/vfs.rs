@@ -1122,6 +1122,7 @@ pub struct VfsStats {
     pub fenced_events: u64,
     pub stale_pcache_blocks: u64,
     pub lease_handoffs: u64,
+    /// How often batched commits that had said OK were lost to another writer. [`number_of_lost_commits`] says how many.
     pub batched_fences: u64,
     pub s3: S3MetricsSnapshot,
 }
@@ -1743,8 +1744,8 @@ struct DbInner {
     staged_commits: u64,
     staged_since: Option<Instant>,
     /// Fates of the commits in `staged_pages` and `flushing_pages`, oldest first, each with the
-    /// `commits` count of its newest commit. Empty exactly when both buffers are.
-    unsettled_commits: Vec<(u64, CommitFate)>,
+    /// `commits` count of its newest commit, and how many share it. Empty exactly when both buffers are.
+    unsettled_commits: Vec<(u64, u64, CommitFate)>,
     /// The batched commits that each open connection answers for, by `S3MainFile` address.
     connection_commits: HashMap<usize, OwnCommits>,
     /// Commits were lost, and no flush has said so yet.
@@ -3637,20 +3638,21 @@ impl DbInner {
     fn track_staged_commit(&mut self) -> CommitFate {
         // `staged_commits` restarts at every upload, so 1 means this commit opens a new batch.
         if self.staged_commits > 1
-            && let Some((last, fate)) = self.unsettled_commits.last_mut()
+            && let Some((last, commits, fate)) = self.unsettled_commits.last_mut()
         {
             *last = self.commits;
+            *commits += 1;
             return Arc::clone(fate);
         }
         let fate = Arc::new(AtomicU8::new(COMMIT_PENDING));
-        self.unsettled_commits.push((self.commits, Arc::clone(&fate)));
+        self.unsettled_commits.push((self.commits, 1, Arc::clone(&fate)));
         fate
     }
 
     /// An upload succeeded: every commit is in the bucket except those staged since it started.
     fn settle_uploaded_commits(&mut self) {
         let uploaded = self.commits.saturating_sub(self.staged_commits);
-        self.unsettled_commits.retain(|(last, fate)| {
+        self.unsettled_commits.retain(|(last, _, fate)| {
             let waiting = *last > uploaded;
             if !waiting {
                 fate.store(COMMIT_DURABLE, Ordering::Release);
@@ -3663,16 +3665,20 @@ impl DbInner {
     fn settle_lost_commits(&mut self, kept: u64) {
         let forget = self.mutant_hooks.forget_lost_commits;
         let before = self.unsettled_commits.len();
-        let mut said_ok = false;
-        self.unsettled_commits.retain(|(last, fate)| {
+        // Those that said OK. One that uploads itself tells the app.
+        let mut lost = 0;
+        self.unsettled_commits.retain(|(last, commits, fate)| {
             let keep = *last <= kept;
             if !keep {
                 let was = fate.swap(if forget { COMMIT_DURABLE } else { COMMIT_LOST }, Ordering::AcqRel);
-                said_ok |= was != COMMIT_UPLOADS_ITSELF;
+                if was != COMMIT_UPLOADS_ITSELF {
+                    lost += *commits;
+                }
             }
             keep
         });
-        if said_ok {
+        if lost > 0 {
+            self.batched_fences += 1;
             // An app that never flushes learns it from nobody else.
             let db = self.prefix.trim_matches('/');
             let line = format!(
@@ -3688,7 +3694,10 @@ impl DbInner {
         }
         if self.unsettled_commits.len() < before && !forget {
             self.loss_unreported = true;
-            *losses_by_prefix().lock().entry(self.prefix.trim_matches('/').to_string()).or_default() += 1;
+            let mut losses = losses_by_prefix().lock();
+            let (times, commits) = losses.entry(self.prefix.trim_matches('/').to_string()).or_default();
+            *times += 1;
+            *commits += lost;
         }
     }
 
@@ -9101,9 +9110,10 @@ fn sqlite_text_for(vfs: *mut ffi::sqlite3_vfs) -> SqliteText {
     HOST.read().filter(|(host, _)| *host == vfs as usize).map_or(own_sqlite_text, |(_, text)| text)
 }
 
-/// How often this process lost commits of a database, by prefix. Outlives the open database.
-fn losses_by_prefix() -> &'static Mutex<HashMap<String, u64>> {
-    static LOSSES: PerProcess<Mutex<HashMap<String, u64>>> = PerProcess::new();
+/// How often this process lost commits of a database, and how many that had said OK, by prefix. Outlives the open
+/// database.
+fn losses_by_prefix() -> &'static Mutex<HashMap<String, (u64, u64)>> {
+    static LOSSES: PerProcess<Mutex<HashMap<String, (u64, u64)>>> = PerProcess::new();
     LOSSES.get_or_init(Mutex::default)
 }
 
@@ -9112,7 +9122,17 @@ fn losses_by_prefix() -> &'static Mutex<HashMap<String, u64>> {
 /// For callers that commit on one thread and flush on another: read it before the first write, and pass
 /// it to [`flush_prefix_since`].
 pub fn lost_commits_for_prefix(prefix: &str) -> u64 {
-    losses_by_prefix().lock().get(prefix.trim_matches('/')).copied().unwrap_or(0)
+    losses_by_prefix().lock().get(prefix.trim_matches('/')).map_or(0, |(times, _)| *times)
+}
+
+/// How many batched commits of the database at `prefix` said OK in this process and were then lost to another writer.
+///
+/// Counts a loss once this process has noticed it, and remembers it after the database was closed. It can be too high:
+/// an upload that got no answer may have landed, and once a snapshot has passed it, nobody can tell. So look for the
+/// rows before you write them again. [`all_open_dbs_prometheus_metrics`] has it for open databases, as
+/// `litebucket_lost_commits_total`.
+pub fn number_of_lost_commits(prefix: &str) -> u64 {
+    losses_by_prefix().lock().get(prefix.trim_matches('/')).map_or(0, |(_, commits)| *commits)
 }
 
 /// What a connection or a thread knows about its batched commits since a flush last reported on them.
@@ -9181,7 +9201,7 @@ fn flush_and_confirm(
 ) -> Result<bool, VfsError> {
     let (newest, idle) = {
         let g = inner.lock();
-        let newest = g.unsettled_commits.last().map(|(_, fate)| Arc::clone(fate));
+        let newest = g.unsettled_commits.last().map(|(_, _, fate)| Arc::clone(fate));
         (newest, !g.has_staged() && g.flushing_pages.is_empty())
     };
     // Once is enough for what waits now. Until nothing waits any more may be never: others go on writing.
@@ -10401,7 +10421,6 @@ fn flush_staged_unlocked_impl(
                     }
                     g.fenced = true;
                     g.fenced_events += 1;
-                    g.batched_fences += 1;
                     g.pager_reset_gen = g.pager_reset_gen.wrapping_add(1);
                     g.last_committed_change_counter = None;
                     g.lease_held_until = None;
@@ -10565,7 +10584,6 @@ fn flush_staged_unlocked_impl(
             }
             g.fenced = true;
             g.fenced_events += 1;
-            g.batched_fences += 1;
             g.pager_reset_gen = g.pager_reset_gen.wrapping_add(1);
             g.last_committed_change_counter = None;
             g.lease_held_until = None;
@@ -12165,7 +12183,7 @@ fn track_open_db(
         // Nobody uploads what still waits now, or looks whether an upload without an answer has landed. An app that just
         // ends learns it from nobody else.
         let dbs: Vec<_> = open_dbs().lock().iter().filter_map(Weak::upgrade).collect();
-        let waits = |(_, fate): &(u64, CommitFate)| fate.load(Ordering::Acquire) != COMMIT_UPLOADS_ITSELF;
+        let waits = |(_, _, fate): &(u64, u64, CommitFate)| fate.load(Ordering::Acquire) != COMMIT_UPLOADS_ITSELF;
         let unconfirmed = dbs.iter().filter_map(|db| {
             let g = db.lock();
             g.unsettled_commits.iter().any(waits).then(|| g.prefix.trim_matches('/').to_string())
