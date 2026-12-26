@@ -229,6 +229,8 @@ litebucket run -- ./your-app
 # Zero-disk streaming integrity verification & Litestream v0.5+ migration
 litebucket verify --prefix litebucket/production --deep
 # (add --sample-pages 64 for a quick look at the stored bytes; a sample can't find a corrupt database)
+# On a new cloud branch, verify can report "snapshot watermark LTX txid … was erroneously deleted by GC" although
+# nothing is missing. Check the branch with `litebucket pull --prefix <branch> -o copy.sqlite3` instead.
 litebucket import-litestream --from /path/to/litestream-replica --to litebucket/production
 
 # Operations: Git-for-SQLite (branch/diff/ttl/promote/gc-branches), time-travel SQL, 1-PUT KEK rotation

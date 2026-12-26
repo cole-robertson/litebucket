@@ -135,7 +135,7 @@ litebucket replicate /data --metrics-addr 127.0.0.1:9100 --max-lag-secs 30 -- ./
 
 # CLOUD VFS BRANCHING, PITR, ENVELOPE REKEY & OPS
 litebucket doctor
-litebucket verify --prefix prod/main --deep
+litebucket verify --prefix prod/main --deep   # a new cloud branch can fail with "snapshot watermark LTX … deleted by GC" although it is whole: check it with `litebucket pull`
 litebucket import-litestream --from /var/backups/litestream --to prod/main
 litebucket branch --from prod/main --to preview/pr-42 --ttl 24h
 litebucket diff --from prod/main --to preview/pr-42 --rows

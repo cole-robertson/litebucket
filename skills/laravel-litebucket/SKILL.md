@@ -110,7 +110,7 @@ laravel::Application::configure()
 - `sqlite:doctor` — verify bucket access, 412 CAS fencing, Range 206 GETs, and RTT
 - `sqlite:status [--prefix p] [--tenant-key-id t]` — live write-lease & LTX chain status
 - `sqlite:inspect [--prefix p]` — chunks, size, PITR window, encryption
-- `sqlite:verify [--prefix p]` — `PRAGMA integrity_check` + CRC64 LTX chain verification
+- `sqlite:verify [--prefix p]` — `PRAGMA integrity_check` + CRC64 LTX chain verification. On a new cloud branch, it can report a fault that isn't one (`snapshot watermark LTX txid … was erroneously deleted by GC`): check the branch with `sqlite:pull --prefix <branch> -o copy.sqlite3` instead.
 - `sqlite:compact [--prefix p] [--retain 32]` — compact frames into snapshot chunks & GC
 - `sqlite:history [--prefix p] [--limit 20]` — list restorable PITR transactions
 - `sqlite:pitr --at=-10m --sql "SELECT ..."` (or `--txid N`) — read-only time-travel query

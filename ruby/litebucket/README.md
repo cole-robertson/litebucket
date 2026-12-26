@@ -96,4 +96,6 @@ litebucket pull    --prefix litebucket/production --at=-10m -o before-mistake.sq
 litebucket verify  --prefix litebucket/production
 ```
 
+On a new cloud branch, `verify` can report a fault that isn't one (`snapshot watermark LTX txid … was erroneously deleted by GC`): check the branch with `litebucket pull --prefix <branch> -o copy.sqlite3` instead.
+
 > **Known problem: a restore usually reaches back only to the last compaction.** `replicate` compacts after 64 uploads, the Cloud VFS after 16 commits. In a test of 12 days with the default 7 days of retention, a database with a write every two minutes could go back 1.5 hours at most, and one with a write every hour 32 hours at most. Older points are still listed, but restoring them stops with an error; none gave wrong data. A listed point can go away a moment later, when a cleanup merges it with its neighbours. Then the restore stops with an error that names the last point before it. The newest state is not affected. If you need older states, keep regular copies made with `litebucket pull`, and check them.

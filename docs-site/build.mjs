@@ -678,7 +678,7 @@ ${table(['Command', 'What it does'], [
   ['<code>sqlite:doctor</code>', 'Verifies bucket access, 412 fencing, <code>If-Match</code> CAS, Range reads and RTT.'],
   ['<code>sqlite:status [--prefix] [--lease-key]</code>', 'Live write-lease and LTX chain status.'],
   ['<code>sqlite:inspect [--prefix]</code>', 'Health, size, chunks, PITR window and encryption.'],
-  ['<code>sqlite:verify [--prefix]</code>', 'Full multi-row <code>PRAGMA integrity_check</code> + CRC64 LTX chain + cumulative whole-DB rolling <code>db_checksum</code>.'],
+  ['<code>sqlite:verify [--prefix]</code>', 'Full multi-row <code>PRAGMA integrity_check</code> + CRC64 LTX chain + cumulative whole-DB rolling <code>db_checksum</code>. On a new cloud branch, it can report a fault that isn\'t one (<code>snapshot watermark LTX txid … was erroneously deleted by GC</code>): check the branch with <code>sqlite:pull</code> instead.'],
   ['<code>sqlite:repair [--prefix]</code>', 'Auto-repairs corrupt secondary indexes/freelists via <code>REINDEX</code> (+ fallback <code>VACUUM; REINDEX</code>) under write lease.'],
   ['<code>sqlite:compact [--prefix] [--retain 32]</code>', 'Compacts history into snapshot chunks &amp; <code>boot_pack</code> and garbage-collects old frames.'],
   ['<code>sqlite:history [--prefix]</code>', 'Restorable transactions and timestamps.'],
