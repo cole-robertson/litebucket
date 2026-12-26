@@ -464,6 +464,74 @@ struct ReplicateFfiConfig {
     retain_hours: Option<u64>,
     #[serde(default)]
     once: bool,
+    #[serde(skip)]
+    retain_duration_secs: Option<u64>,
+    #[serde(skip)]
+    force_overwrite: bool,
+    #[serde(flatten)]
+    other: serde_json::Map<String, serde_json::Value>,
+}
+
+impl ReplicateFfiConfig {
+    /// Reads the names that had no effect up to v0.8.0. Returns a line for stderr about each option that still has none,
+    /// and about one that is dangerous. Not an error, because apps run with them today. If two names for the same thing
+    /// are set, the one that has always worked counts.
+    fn read_other_names(&mut self, json: &str) -> Vec<String> {
+        use serde_json::Value;
+        let (mut other, mut lines) = (std::mem::take(&mut self.other), Vec::new());
+        let mut number = |name: &str, same: &str, same_is_set: bool| {
+            let value = other.remove(name).filter(|value| !value.is_null())?;
+            let why = match value.as_u64() {
+                _ if same_is_set => format!("{same:?} is set too"),
+                None => "it must be a whole number, 0 or more".into(),
+                n => return n,
+            };
+            lines.push(format!("{name:?} has no effect, because {why}"));
+            None
+        };
+        let pages = number("checkpoint_threshold_pages", "checkpoint_pages", self.checkpoint_pages.is_some());
+        let txids = number("compact_every_txids", "compact_every", self.compact_every.is_some());
+        let secs = number("retain_duration_secs", "retain_hours", self.retain_hours.is_some());
+        self.checkpoint_pages = self.checkpoint_pages.or(pages.map(|n| n as usize));
+        self.compact_every = self.compact_every.or(txids);
+        self.retain_duration_secs = self.retain_hours.map(|hours| hours.saturating_mul(3600)).or(secs);
+
+        // It destroys, so nothing but `true` means yes, and the name that did nothing until now still does nothing.
+        match other.remove("force_overwrite") {
+            None | Some(Value::Null | Value::Bool(false)) => {}
+            Some(Value::Bool(true)) => {
+                self.force_overwrite = true;
+                lines.push(
+                    "\"force_overwrite\" is on, for all databases and tenants: each one that is much smaller than its \
+                     backup in the bucket replaces it, also a new, empty one. Take it out again after this start"
+                        .into(),
+                );
+            }
+            Some(_) => lines.push("\"force_overwrite\" has no effect, because it isn't true".into()),
+        }
+        if !matches!(other.remove("allow_destructive_shrink"), None | Some(Value::Null | Value::Bool(false))) {
+            lines.push(
+                "\"allow_destructive_shrink\" has no effect. \"force_overwrite\": true lets a much smaller database \
+                 replace its backup in the bucket"
+                    .into(),
+            );
+        }
+
+        let mut unknown: Vec<_> = other.keys().map(|name| format!("{name:?}")).collect();
+        let config: Value = serde_json::from_str(json).unwrap_or_default();
+        for (i, db) in config["dbs"].as_array().into_iter().flatten().enumerate() {
+            let names = db.as_object().into_iter().flat_map(|db| db.keys());
+            let names = names.filter(|name| !["path", "prefix", "tenant_key_id"].contains(&name.as_str()));
+            unknown.extend(names.map(|name| format!("dbs[{i}].{name:?}")));
+        }
+        if !unknown.is_empty() {
+            // Cut off, because a pipe takes only a short line in one piece.
+            let names: String = unknown.join(", ").chars().take(900).collect();
+            let n = unknown.len();
+            lines.push(format!("{n} option(s) without effect, because the replicator doesn't know them: {names}"));
+        }
+        lines
+    }
 }
 
 fn default_ffi_prefix_root() -> String {
@@ -518,8 +586,10 @@ fn replicate_handles()
 ///
 /// Accepts JSON config (`dbs`, `tenants_dir`, `prefix_root`, `per_tenant_key`, `lock_file`,
 /// `interval_ms`, `auto_restore`, `max_workers`, `checkpoint_pages`, `compact_every`,
-/// `retain_txids`, `retain_hours`, `once`). Returns a positive handle id (`> 0`) on success, or
-/// `-1` on invalid config / missing credentials (writing the error message to `out_err_buf`).
+/// `retain_txids`, `retain_hours`, `once`, `force_overwrite`), and `checkpoint_threshold_pages`,
+/// `compact_every_txids` and `retain_duration_secs` for the same things. An option without effect is
+/// named on stderr. Returns a positive handle id (`> 0`) on success, or `-1` on invalid config /
+/// missing credentials (writing the error message to `out_err_buf`).
 ///
 /// # Safety
 /// `config_json` must be a valid NUL-terminated UTF-8 C string; if `out_err_buf` is non-null, it
@@ -566,13 +636,17 @@ unsafe fn replicate_start_here(
         write_err("config_json is not valid UTF-8");
         return -1;
     };
-    let cfg: ReplicateFfiConfig = match serde_json::from_str(cfg_str) {
+    let mut cfg: ReplicateFfiConfig = match serde_json::from_str(cfg_str) {
         Ok(c) => c,
         Err(e) => {
             write_err(&format!("invalid replicate config JSON: {e}"));
             return -1;
         }
     };
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    for line in cfg.read_other_names(cfg_str) {
+        litebucket_vfs::vfs::say_on_stderr(&line, until);
+    }
     if cfg.dbs.is_empty() && cfg.tenants_dir.is_none() {
         write_err("replicate config requires at least one entry in `dbs` or a `tenants_dir`");
         return -1;
@@ -610,13 +684,14 @@ unsafe fn replicate_start_here(
     if let Some(n) = cfg.retain_txids {
         rep_cfg.retain_txids = n;
     }
-    let retain_hours = cfg.retain_hours.unwrap_or_else(|| {
+    rep_cfg.retain_duration_secs = cfg.retain_duration_secs.unwrap_or_else(|| {
         std::env::var("LITEBUCKET_RETAIN_HOURS")
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
             .unwrap_or(168)
+            .saturating_mul(3600)
     });
-    rep_cfg.retain_duration_secs = retain_hours.saturating_mul(3600);
+    rep_cfg.allow_destructive_shrink = cfg.force_overwrite;
 
     let mut seen_prefixes = std::collections::HashSet::new();
     for target in &cfg.dbs {

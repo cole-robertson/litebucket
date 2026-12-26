@@ -59,6 +59,10 @@ In the child, use `openDatabase(process.env.DATABASE_URL)`. The runner sets `LIT
 
 The replicator runs in a small process of its own, `litebucket-worker`, and ends with your app. It never opens your database inside your app's process, because SQLite's locks would not survive that. If it dies, it is started again, and the status counts that in `worker_restarts`.
 
+Its options are in the type file (`ReplicateConfig`). An option without effect, for example a misspelled one, is named on stderr. `retain_hours` or `retain_duration_secs` says how long commits stay in the bucket (7 days by default).
+
+The replicator refuses to upload a very small database (up to 64 pages, usually 256 KB) if its backup is more than four times as large, and says so on stderr. If yours is the right one, set `force_overwrite: true` for one start and take it out again. **It counts for all databases and all tenants until the app ends, also for tenants that appear later: each new, empty one replaces its backup too.**
+
 ```js
 import { DatabaseSync } from 'node:sqlite';
 import { startReplicator } from 'litebucket';

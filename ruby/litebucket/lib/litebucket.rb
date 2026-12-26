@@ -707,6 +707,9 @@ module LiteBucket
     # Supports explicit `dbs` (e.g. `[{ path: "storage/production.sqlite3", prefix: "v2/primary" }]`)
     # AND dynamic `tenants_dir` (`"storage/tenants"`) in one parallel pool, plus an optional
     # `lock_file` (`flock`) for zero-overlap Kamal container handoffs.
+    #
+    # `force_overwrite: true` lets a database replace its backup although it is much smaller. It counts
+    # for ALL databases and tenants until it ends, also for a new, empty one. So set it for one start only.
     def start_replicator(
       dbs: [],
       tenants_dir: nil,
@@ -720,7 +723,8 @@ module LiteBucket
       compact_every: nil,
       retain_txids: nil,
       retain_hours: nil,
-      once: false
+      once: false,
+      force_overwrite: false
     )
       register!(required: true)
       fn = fiddle_replicate_start_fn
@@ -730,11 +734,11 @@ module LiteBucket
         case entry
         when Hash
           h = entry.transform_keys(&:to_s)
-          {
+          h.transform_values { nil }.merge({ # the replicator names the keys that it doesn't know
             "path" => h.fetch("path").to_s,
             "prefix" => h.fetch("prefix").to_s,
             "tenant_key_id" => h["tenant_key_id"]&.to_s
-          }.compact
+          }.compact)
         else
           raise ArgumentError, "each dbs entry must be a Hash with :path and :prefix"
         end
@@ -753,7 +757,8 @@ module LiteBucket
         "compact_every" => compact_every&.to_i,
         "retain_txids" => retain_txids&.to_i,
         "retain_hours" => retain_hours&.to_i,
-        "once" => !!once
+        "once" => !!once,
+        "force_overwrite" => force_overwrite # not `!!`: only `true` may destroy
       }.compact
 
       json = JSON.generate(payload)

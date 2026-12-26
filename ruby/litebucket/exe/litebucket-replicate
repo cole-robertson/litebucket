@@ -69,6 +69,9 @@ parser = OptionParser.new do |o|
   o.on("--once", "Run a single replication pass and exit") do
     cli[:once] = true
   end
+  o.on("--force-overwrite", "Let much smaller databases replace their backups: ALL of them, tenants too (only for one start)") do
+    cli[:force_overwrite] = true
+  end
   o.on("-v", "--version", "Print version and exit") do
     puts "litebucket-replicate #{LiteBucket::VERSION}"
     exit 0
@@ -189,7 +192,8 @@ opts = {
   retain_txids: parse_env_int("LITEBUCKET_RETAIN_TXIDS", 32),
   retain_hours: cli[:retain_hours] || parse_env_int("LITEBUCKET_RETAIN_HOURS", 168),
   auto_restore: !%w[0 false no].include?(auto_restore_raw&.downcase),
-  once: cli[:once] || LiteBucket.truthy_env?("LITEBUCKET_REPLICATE_ONCE")
+  once: cli[:once] || LiteBucket.truthy_env?("LITEBUCKET_REPLICATE_ONCE"),
+  force_overwrite: cli[:force_overwrite]
 }
 
 bucket = LiteBucket::BUCKET_ENV_KEYS.map { |k| LiteBucket.env_present(k) }.find { |v| !v.nil? }

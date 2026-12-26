@@ -72,10 +72,23 @@ export interface ReplicateConfig {
   interval_ms?: number;
   max_workers?: number;
   lock_file?: string | null;
+  checkpoint_pages?: number;
+  /** The same as `checkpoint_pages`, which counts if both are set. */
   checkpoint_threshold_pages?: number;
+  compact_every?: number;
+  /** The same as `compact_every`, which counts if both are set. */
   compact_every_txids?: number;
   retain_txids?: number;
+  retain_hours?: number;
+  /** The same as `retain_hours`, which counts if both are set, but in seconds. */
   retain_duration_secs?: number;
+  once?: boolean;
+  /**
+   * Lets a database replace its backup in the bucket although it is much smaller. It counts for ALL databases and
+   * tenants until the app ends, also for a new, empty one. So set it for one start only.
+   */
+  force_overwrite?: boolean;
+  /** @deprecated Has no effect. `force_overwrite` lets a much smaller database replace its backup in the bucket. */
   allow_destructive_shrink?: boolean;
 }
 
