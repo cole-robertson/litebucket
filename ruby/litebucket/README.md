@@ -87,6 +87,16 @@ Both modes read and write the **exact same S3 LTX1 bucket format**, so you can r
 
 If `with_durable_commit` raises an error during an outage of the bucket, the row is still there and gets uploaded later. Don't simply write it again: look first whether it's there, or use a unique key. `LiteBucket::LostCommitError` means that another process took over and the commit is gone; look there too, because in rare cases it isn't. Look and write in one transaction that starts with `BEGIN IMMEDIATE`, and if it fails, start again with the look: very rarely, the lost commit only arrives after you have looked, and the row would then be there twice.
 
+In Rails, that is one `transaction` block that looks and writes. If it fails, run the whole block again:
+
+```ruby
+Order.transaction do
+  Order.find_by(uuid: uuid) || Order.create!(uuid: uuid, total: 42)
+end
+```
+
+Rails 8 starts it with `BEGIN IMMEDIATE` by itself. With Rails 7.1 and 7.2, add `default_transaction_mode: immediate` to `config/database.yml`. It has to be the outermost `transaction`: one inside another only joins it. `with_durable_commit` opens this transaction for you: put the look and the write into its block.
+
 ## Restore & Inspect
 
 ```bash
