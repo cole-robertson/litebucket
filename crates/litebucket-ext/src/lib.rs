@@ -491,17 +491,22 @@ impl ReplicateFfiConfig {
             Some(_) => lines.push("\"replace_larger_backup\" has no effect, because it isn't true".into()),
         }
         // Apps may have these, and they have never done anything. An upgrade must not switch them on.
-        const REPLACE: &str =
-            "\"replace_larger_backup\": true lets a much smaller database replace its backup in the bucket";
-        for (name, instead) in [
-            ("checkpoint_threshold_pages", "Use \"checkpoint_pages\""),
-            ("compact_every_txids", "Use \"compact_every\""),
-            ("retain_duration_secs", "Use \"retain_hours\", in hours"),
-            ("allow_destructive_shrink", REPLACE),
-            ("force_overwrite", REPLACE),
+        let mut set = |name: &str| other.remove(name).filter(|value| !matches!(value, Value::Null | Value::Bool(false)));
+        for (name, works, unit) in [
+            ("checkpoint_threshold_pages", "checkpoint_pages", 1),
+            ("compact_every_txids", "compact_every", 1),
+            ("retain_duration_secs", "retain_hours", 3600),
         ] {
-            if !matches!(other.remove(name), None | Some(Value::Null | Value::Bool(false))) {
-                lines.push(format!("{name:?} has no effect. {instead}"));
+            let Some(value) = set(name) else { continue };
+            let same = value.as_u64().filter(|n| n % unit == 0).map(|n| format!(": {}", n / unit)).unwrap_or_default();
+            lines.push(format!("{name:?} has no effect, as before. Use {works:?}{same}"));
+        }
+        for name in ["allow_destructive_shrink", "force_overwrite"] {
+            if set(name).is_some() {
+                lines.push(format!(
+                    "{name:?} has no effect, as before. \"replace_larger_backup\": true lets a much smaller database \
+                     replace its backup in the bucket"
+                ));
             }
         }
 

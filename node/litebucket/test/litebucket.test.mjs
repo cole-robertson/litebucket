@@ -579,21 +579,23 @@ const newPrefix = () => `node-options/${crypto.randomUUID()}`;
 
 // Apps may have them, and they have never done anything. An upgrade must not switch them on.
 test('Three old names stay without effect, whatever else is set, and a line names the one that works', async () => {
-  const use = {
-    checkpoint_threshold_pages: 'Use "checkpoint_pages"',
-    compact_every_txids: 'Use "compact_every"',
-    retain_duration_secs: 'Use "retain_hours", in hours',
-  };
+  const works = { checkpoint_threshold_pages: 'checkpoint_pages', compact_every_txids: 'compact_every', retain_duration_secs: 'retain_hours' };
   const counts = (end) => [end.total_syncs, end.total_checkpoints, end.total_compactions, end.transactions];
   const lines = (options) =>
-    Object.keys(use).filter((name) => options[name] != null).map((name) => `[litebucket] "${name}" has no effect. ${use[name]}`);
+    Object.keys(works).filter((name) => options[name] != null).map((name) => {
+      const value = name === 'retain_duration_secs' ? options[name] / 3600 : options[name];
+      const same = Number.isInteger(value) && value >= 0 ? `: ${value}` : '';
+      return `[litebucket] "${name}" has no effect, as before. Use "${works[name]}"${same}`;
+    });
   const plain = await replicate(newPrefix(), {}, { commits: 12 });
   assert.deepEqual([counts(plain), plain.said], [[13, 0, 0, 13], []]);
   const same = async (options) => {
     const end = await replicate(newPrefix(), options, { commits: 12 });
     assert.deepEqual([counts(end), end.said], [counts(plain), lines(options)], JSON.stringify(options));
   };
+  assert.deepEqual(lines({ retain_duration_secs: 2_592_000 }), ['[litebucket] "retain_duration_secs" has no effect, as before. Use "retain_hours": 720']);
   await Promise.all([
+    { retain_duration_secs: 2_592_000 },
     { checkpoint_threshold_pages: 1 },
     { checkpoint_threshold_pages: 0 },
     { compact_every_txids: 1 },
@@ -649,7 +651,7 @@ test('An option that the replicator does not know is named on stderr, and stops 
 test('Only replace_larger_backup: true replaces a backup by a much smaller database', async () => {
   const prefix = newPrefix();
   assert.equal((await replicate(prefix, {}, { rows: 300 })).saved, 300);
-  const off = (name) => `"${name}" has no effect. "replace_larger_backup": true`;
+  const off = (name) => `"${name}" has no effect, as before. "replace_larger_backup": true`;
   for (const [options, ...lines] of [
     [{}],
     [{ replace_larger_backup: false, force_overwrite: false, allow_destructive_shrink: false }],

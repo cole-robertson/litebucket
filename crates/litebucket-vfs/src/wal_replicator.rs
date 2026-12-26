@@ -1678,7 +1678,7 @@ impl WalReplicator {
                             txid == 1 && local_pages <= 16 && local_pages < commit_pages;
                         if fresh_vs_populated || tx1_tiny_vs_populated {
                             return Err(VfsError::S3(S3Error::Config(format!(
-                                "refusing to overwrite populated remote DB '{}' (txid={}, {} pages) with tiny/empty local DB ({} pages). To get the backup back, stop the app and move the local file away together with its -wal, -shm and -litebucket-pos.json: the next start restores it, unless the app creates it again first (in tenants_dir, pull it yourself). If the local DB is the right one, start once with replace_larger_backup: true (start_replicator, startReplicator) or --force-overwrite (command line), then take it out again",
+                                "refusing to overwrite populated remote DB '{}' (txid={}, {} pages) with tiny/empty local DB ({} pages). That lasts only until the local DB has grown, past 64 pages at the latest: then it replaces the backup. So stop the app at once. To get the backup back, move the local file away together with its -wal, -shm and -litebucket-pos.json: the next start restores it, unless the app creates it again first (in tenants_dir, pull it yourself). If the local DB is the right one, start once with replace_larger_backup: true (start_replicator, startReplicator) or --force-overwrite (command line), then take it out again",
                                 self.prefix, txid, commit_pages, local_pages
                             ))));
                         }
@@ -4389,14 +4389,15 @@ mod tests {
             err.to_string().contains("refusing to overwrite populated remote DB"),
             "unexpected error: {err}"
         );
-        for way_out in [
+        for part in [
+            "only until the local DB has grown, past 64 pages at the latest: then it replaces the backup. So stop the app at once",
             // Not "delete": the app may have written rows that are nowhere else.
             "move the local file away together with its -wal, -shm and -litebucket-pos.json: the next start restores it, \
              unless the app creates it again first",
             "start once with replace_larger_backup: true (start_replicator, startReplicator) or --force-overwrite \
              (command line), then take it out again",
         ] {
-            assert!(err.to_string().contains(way_out), "{err}");
+            assert!(err.to_string().contains(part), "{err}");
         }
         // Must KEEP refusing on subsequent retries too!
         assert!(rogue.sync_once().is_err());
