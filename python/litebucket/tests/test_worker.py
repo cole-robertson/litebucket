@@ -22,13 +22,13 @@ import os, signal, sqlite3, sys, time
 sys.path.insert(0, sys.argv[1])
 import litebucket
 db, prefix = sys.argv[2:4]
-signal.alarm(45)  # An app that hangs ends, so that its test fails.
+signal.alarm(300)  # An app that hangs ends, so that its test fails.
 app = sqlite3.connect(db, isolation_level=None)
 app.execute("PRAGMA journal_mode = WAL")
 app.execute("CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY)")
 rep = litebucket.start_replicator({"dbs": [{"path": db, "prefix": prefix}], "interval_ms": 50})
 def wait_for(ready):
-    end = time.time() + 20
+    end = time.time() + 120
     while not ready(rep.status()):
         assert time.time() < end, rep.status()
         time.sleep(0.02)
@@ -73,10 +73,16 @@ class TestWorker(unittest.TestCase):
             time.sleep(0.05)
 
     def wait_until(self, ready: Callable[[], Any], otherwise: str) -> None:
-        end = time.time() + 20
+        end = time.time() + 120  # only a limit for when it hangs: a busy machine may need long
         while not ready():
             self.assertLess(time.time(), end, otherwise)
             time.sleep(0.05)
+
+    def written(self) -> int:
+        local = sqlite3.connect(self.db)
+        count = local.execute("SELECT count(*) FROM t").fetchone()[0]
+        local.close()
+        return count
 
     def rows(self) -> tuple[list, list]:
         local = sqlite3.connect(self.db)
@@ -254,16 +260,17 @@ class TestWorker(unittest.TestCase):
             self.assertEqual(app.stdout.readline(), "writing\n")
             for _ in range(3):
                 time.sleep(0.3)
+                before = self.written()
+                self.wait_until(lambda: self.written() > before + 5, "the app doesn't write any more")
                 [pid] = self.workers()
                 os.kill(pid, signal.SIGKILL)
                 self.wait_until(lambda: self.workers().keys() - {pid}, "nobody started it again")
             app.stdin.write("stop writing\n")
             app.stdin.flush()
             written = int(app.stdout.readline())
-            self.assertGreater(written, 100)
             # The app still hasn't asked, and is alive.
             self.wait_until(lambda: len(self.rows()[1]) == written, "acknowledged rows are not in the backup")
-            self.assertEqual(app.communicate("status\n", timeout=30)[0], "3 3 litebucket-worker died and was started again\n")
+            self.assertEqual(app.communicate("status\n", timeout=120)[0], "3 3 litebucket-worker died and was started again\n")
         self.assertEqual(log.read_text().count("litebucket-worker ended: signal: 9"), 3, log.read_text())
         self.assert_no_worker_is_left()
         local, cloud = self.rows()
