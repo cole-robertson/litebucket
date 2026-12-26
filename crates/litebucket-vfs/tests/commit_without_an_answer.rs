@@ -29,14 +29,17 @@ impl Bucket {
     }
 }
 
+/// What others do in their turn. They hear the key of the upload and what is in it.
+type Turn = Box<dyn FnOnce(&str, &[u8]) + Send>;
+
 /// What happens to the next upload of a commit. All but the first get the answer 503.
 enum Next {
     Lands,
     Vanishes,
     /// It lands right before the process sends it again.
     LandsLate,
-    /// Others get a turn before the answer. They hear its key and what is in it.
-    Others { lands: bool, run: Box<dyn FnOnce(&str, &[u8]) + Send> },
+    /// Others get a turn before the answer.
+    Others { lands: bool, run: Turn },
 }
 
 /// One process's way to the bucket.
