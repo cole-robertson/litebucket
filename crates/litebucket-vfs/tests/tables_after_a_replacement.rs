@@ -995,6 +995,116 @@ fn an_empty_database_after_an_unlucky_version() {
     the_bucket_has(&bucket, 3, "ok | new x1 | new x1 | new x1");
 }
 
+/// The database is deleted while the app has it open, and the app loads the empty bucket: it has to load
+/// everything again, can't, and when it can, there is nothing left. It only runs this SQL.
+fn empty_while_open(bucket: &Arc<Bucket>, app: &S3SqliteDb, sql: &str) {
+    let mut o = opts(SyncMode::Strict, false);
+    o.retain_txids = 1;
+    let other = open(bucket, o);
+    for _ in 0..3 {
+        other.conn().execute_batch(A_COMMIT).unwrap();
+    }
+    other.compact_and_gc().unwrap();
+    drop(other);
+    app.conn().busy_timeout(Duration::from_millis(100)).unwrap();
+    bucket.is_down.store(2, SeqCst);
+    assert!(app.conn().execute_batch(sql).is_err());
+    bucket.objects.lock().unwrap().clear();
+    bucket.is_down.store(0, SeqCst);
+    wait_until("it has seen that", || {
+        let _ = app.conn().execute_batch(sql);
+        app.current_txid() == 0
+    });
+    app.conn().busy_timeout(Duration::from_secs(5)).unwrap();
+}
+
+/// Where SQLite has its list of tables from, before the database is deleted and made again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum From {
+    /// It has read page 1.
+    Page1,
+    /// The bucket was empty when the app started, and the app made its tables itself, as every app does once.
+    Itself,
+    /// The app had a database and that was deleted. Then the app made its tables again.
+    ItselfAgain,
+}
+
+/// SQLite has a list of tables, but we have never given it a page 1. Then one commit of a new database lands on
+/// the app's old pages, because it has just the txid that comes next. SQLite takes the new page 1 for its own if
+/// the version is the same, and we have seen the new list. When all of it is there, that is no other list.
+#[test]
+fn an_app_that_made_its_tables_itself() {
+    let cases = [From::Page1, From::Itself, From::ItselfAgain].into_iter().flat_map(|from| List::BOTH.map(|list| (from, list)));
+    let cases = cases.flat_map(|(from, list)| MODES.map(|mode| (from, list, mode)));
+    all(cases.flat_map(|(from, list, mode)| [true, false].map(|lease| (from, list, mode, lease))).collect(), |(from, list, mode, lease)| {
+        let bucket = Arc::new(Bucket::default());
+        let make = |c: &Connection, night: u32, order: [&str; 3]| {
+            for t in order {
+                c.execute_batch(&format!("CREATE TABLE {t}(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO {t} VALUES (1, '{t} {night}')")).unwrap();
+            }
+            c.execute_batch(&format!("BEGIN; {} COMMIT", list.more())).unwrap();
+        };
+        let mut o = opts(mode, lease);
+        o.refresh_interval_ms = 0;
+        if from != From::Itself {
+            make(open(&bucket, opts(SyncMode::Strict, false)).conn(), 1, USUAL);
+        }
+        let app = open(&bucket, o);
+        if from != From::Itself {
+            assert_eq!(tables(app.conn()), "ok | users 1 x1 | orders 1 x1 | prices 1 x1");
+        }
+        if from == From::ItselfAgain {
+            empty_while_open(&bucket, &app, "SELECT * FROM orders");
+        }
+        if from != From::Page1 {
+            make(app.conn(), 1, USUAL);
+        }
+        for _ in 0..12 {
+            app.conn().execute_batch(A_COMMIT).unwrap();
+            app.flush().unwrap();
+        }
+        app.release_write_lease();
+        let knows = app.current_txid();
+
+        shred_prefix_with_store(bucket.clone(), DB).unwrap();
+        let mut o = opts(SyncMode::Strict, false);
+        o.retain_txids = 0;
+        let new = open(&bucket, o);
+        make(new.conn(), 2, ["prices", "users", "orders"]);
+        while new.current_txid() < knows + 1 {
+            new.conn().execute_batch(A_COMMIT).unwrap();
+        }
+        let _ = tables(app.conn());
+        assert_eq!(app.current_txid(), knows + 1, "it has put one commit on its old pages");
+        new.compact_and_gc().unwrap();
+        bucket.objects.lock().unwrap().retain(|key, _| !key.contains("/ltx/"));
+        new.conn().execute_batch(A_COMMIT).unwrap();
+        let _ = tables(app.conn());
+        assert_eq!(app.current_txid(), new.current_txid(), "it has loaded all of the new one");
+        assert_eq!(tables(app.conn()), "ok | users 2 x1 | orders 2 x1 | prices 2 x1");
+    });
+}
+
+/// The database is deleted, and all that the app does is `BEGIN IMMEDIATE; ROLLBACK`. For that, SQLite sees that
+/// the file is empty, but doesn't look at its list of tables: it still has the old one. Then somebody makes the
+/// database again, with the same version.
+#[test]
+fn an_old_list_over_an_empty_file() {
+    all(List::BOTH.to_vec(), |list| {
+        let bucket = Arc::new(Bucket::default());
+        let old = push_and(&bucket, 1, 3000, USUAL, &list.more());
+        list.check(&bucket);
+        let mut o = opts(SyncMode::Strict, false);
+        o.refresh_interval_ms = 0;
+        let app = open(&bucket, o);
+        assert_eq!(tables(app.conn()), night(1, 3000, ""));
+        empty_while_open(&bucket, &app, "BEGIN IMMEDIATE; ROLLBACK");
+        let new = push_and(&bucket, 2, 3000, ["prices", "users", "orders"], &list.more());
+        assert_eq!(old[16..], new[16..], "the version of the schema");
+        assert_eq!(tables(app.conn()), night(2, 3000, ""));
+    });
+}
+
 /// The same tables in the same places, but one file has the old format. There, `DESC` in an index is ignored.
 /// SQLite keeps the format together with the list.
 #[test]
