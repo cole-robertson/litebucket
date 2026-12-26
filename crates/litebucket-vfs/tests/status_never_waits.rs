@@ -11,7 +11,12 @@ use bytes::Bytes;
 use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3MetricsSnapshot};
 use litebucket_vfs::{
     S3SqliteDb, S3VfsOptions, SyncMode, all_open_dbs_prometheus_metrics, all_open_dbs_stats, all_open_dbs_stats_within,
+    catch_up_prefix, catch_up_to_txid, effective_txid_for_prefix, flush_prefix, flush_staged_prefix_or_all,
+    notify_remote_commit,
 };
+
+/// The open databases belong to the whole process.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 /// While `silent`, no request gets an answer.
 #[derive(Default)]
@@ -111,6 +116,7 @@ fn at_once<T: Send + 'static>(what: &str, ask: impl Fn() -> T + Send + Copy + 's
 
 #[test]
 fn asking_for_the_status_never_waits_for_the_bucket() {
+    let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let (stuck, fine) = (Arc::new(Bucket::default()), Arc::new(Bucket::default()));
     let (stuck_db, fine_db) = (open(&stuck, "shop/stuck"), open(&fine, "shop/fine"));
     for db in [&stuck_db, &fine_db] {
@@ -145,4 +151,61 @@ fn asking_for_the_status_never_waits_for_the_bucket() {
     assert_eq!(within.stats.iter().map(|s| s.prefix.as_str()).collect::<Vec<_>>(), ["shop/fine"]);
     assert!(text.contains(&line("shop/stuck", 1)) && !text.contains(&numbers("shop/stuck")), "{text}");
     assert!(text.contains(&line("shop/fine", 0)) && text.contains(&numbers("shop/fine")), "{text}");
+}
+
+/// Whoever looks for one database by its prefix must not wait for another one that is busy, and with it hold up
+/// everybody who needs the list of open databases.
+#[test]
+fn looking_for_a_database_waits_for_no_other_one() {
+    let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (stuck, fine) = (Arc::new(Bucket::default()), Arc::new(Bucket::default()));
+    let (stuck_db, fine_db) = (open(&stuck, "shop/stuck"), open(&fine, "shop/fine"));
+    for db in [&stuck_db, &fine_db] {
+        db.conn().execute_batch("CREATE TABLE t (v); INSERT INTO t VALUES (1)").unwrap();
+    }
+    type Ask = fn() -> String;
+    let ask: [(&str, Ask); 7] = [
+        ("flush_prefix", || format!("{:?}", flush_prefix("shop/fine"))),
+        ("flush_staged_prefix_or_all", || format!("{:?}", flush_staged_prefix_or_all(Some("shop/fine")))),
+        ("notify_remote_commit", || format!("{:?}", notify_remote_commit("shop/fine", 0))),
+        ("catch_up_prefix", || format!("{:?}", catch_up_prefix(Some("shop/fine")))),
+        ("effective_txid_for_prefix", || format!("{:?}", effective_txid_for_prefix(Some("shop/fine")))),
+        ("the same with slashes", || format!("{:?}", effective_txid_for_prefix(Some("/shop/fine/")))),
+        ("catch_up_to_txid", || format!("{:?}", catch_up_to_txid(Some("shop/fine"), 1, 100))),
+    ];
+    let before = ask.map(|(what, ask)| (what, ask()));
+    assert!(before[4].1.starts_with("Some(") && before[4].1 == before[5].1, "{before:?}");
+    assert_eq!(effective_txid_for_prefix(Some("shop/none")), None);
+
+    stuck.silent.store(true, SeqCst);
+    let reader = std::thread::spawn(move || {
+        stuck_db.conn().query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap()
+    });
+    while stuck.waiting.load(SeqCst) == 0 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let busy = within(Duration::from_millis(300), all_open_dbs_stats).is_none();
+    let (done, answers) = channel();
+    for (nth, (_, ask)) in ask.into_iter().enumerate() {
+        let done = done.clone();
+        std::thread::spawn(move || done.send((nth, ask())));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    let status = std::panic::catch_unwind(|| {
+        at_once("the statistics", || all_open_dbs_stats_within(Duration::from_millis(20)));
+        at_once("the Prometheus output", all_open_dbs_prometheus_metrics);
+    });
+    let another = within(Duration::from_secs(2), || open(&Arc::new(Bucket::default()), "shop/new").conn().is_autocommit());
+    let mut meanwhile = before.clone().map(|(what, _)| (what, "no answer".to_string()));
+    while let Ok((nth, answer)) = answers.recv_timeout(Duration::from_secs(1)) {
+        meanwhile[nth].1 = answer;
+    }
+
+    stuck.silent.store(false, SeqCst);
+    assert_eq!(reader.join().unwrap(), 1);
+    assert!(busy, "the database was not busy, so this test shows nothing");
+    println!("status in time: {}, another database opened: {}, answers: {meanwhile:?}", status.is_ok(), another.is_some());
+    status.unwrap_or_else(|e| std::panic::resume_unwind(e));
+    assert!(another.is_some(), "nobody could open a database");
+    assert_eq!(meanwhile, before);
 }

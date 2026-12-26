@@ -8937,7 +8937,8 @@ fn shared_batched() -> &'static RwLock<HashMap<String, Weak<Mutex<DbInner>>>> {
     SHARED_BATCHED.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-/// An open database, and its prefix, which can be read while the database is busy.
+/// An open database, and its prefix, which never changes and can be read while the database is busy.
+#[derive(Clone)]
 struct OpenDb {
     prefix: String,
     db: Weak<Mutex<DbInner>>,
@@ -8954,6 +8955,16 @@ impl OpenDb {
 
 fn open_dbs() -> &'static Mutex<Vec<OpenDb>> {
     OPEN_DBS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// The open databases with this prefix, or all of them. Nobody may wait for a database while the list is locked: whoever
+/// opens one, or asks for the status, needs the list too.
+fn open_dbs_with(prefix: Option<&str>) -> Vec<Arc<Mutex<DbInner>>> {
+    let clean = prefix.map(|p| p.trim_matches('/'));
+    let mut list = open_dbs().lock();
+    list.retain(|open| open.strong_count() > 0);
+    let wanted = |open: &&OpenDb| clean.is_none_or(|clean| open.prefix.trim_matches('/') == clean);
+    list.iter().filter(wanted).filter_map(OpenDb::upgrade).collect()
 }
 
 fn unsaved() -> &'static Mutex<Vec<Arc<Mutex<DbInner>>>> {
@@ -12293,15 +12304,7 @@ pub fn flush_prefix_since(prefix: &str, losses: u64) -> Result<bool, VfsError> {
 }
 
 fn flush_prefix_with(prefix: &str, flush: FlushDb) -> Result<bool, VfsError> {
-    let clean = prefix.trim_matches('/');
-    let arcs: Vec<Arc<Mutex<DbInner>>> = {
-        let mut list = open_dbs().lock();
-        list.retain(|w| w.strong_count() > 0);
-        list.iter()
-            .filter_map(|w| w.upgrade())
-            .filter(|a| a.lock().prefix.trim_matches('/') == clean)
-            .collect()
-    };
+    let arcs = open_dbs_with(Some(prefix));
     let mut flushed_any = false;
     let mut failure = None;
     for arc in arcs {
@@ -12322,18 +12325,7 @@ fn flush_prefix_with(prefix: &str, flush: FlushDb) -> Result<bool, VfsError> {
 /// Reports a lost commit like [`flush_prefix`]. One failing database doesn't keep the others from
 /// being flushed.
 pub fn flush_staged_prefix_or_all(prefix: Option<&str>) -> Result<u64, VfsError> {
-    let clean = prefix.map(|p| p.trim_matches('/'));
-    let arcs: Vec<Arc<Mutex<DbInner>>> = {
-        let mut list = open_dbs().lock();
-        list.retain(|w| w.strong_count() > 0);
-        list.iter()
-            .filter_map(|w| w.upgrade())
-            .filter(|a| match clean {
-                Some(c) => a.lock().prefix.trim_matches('/') == c,
-                None => true,
-            })
-            .collect()
-    };
+    let arcs = open_dbs_with(prefix);
     let mut max_txid = 0u64;
     let mut failure = None;
     for arc in arcs {
@@ -12372,18 +12364,10 @@ pub(crate) fn fire_commit_push_hook(prefix: &str, txid: u64) {
 /// `current_txid < min_txid`, bypassing adaptive standby polling backoff for sub-RTT freshness.
 /// Returns `true` if at least one open DB was woken.
 pub fn notify_remote_commit(prefix: &str, min_txid: u64) -> bool {
-    let clean = prefix.trim_matches('/');
-    if clean.is_empty() {
+    if prefix.trim_matches('/').is_empty() {
         return false;
     }
-    let arcs: Vec<Arc<Mutex<DbInner>>> = {
-        let mut list = open_dbs().lock();
-        list.retain(|w| w.strong_count() > 0);
-        list.iter()
-            .filter_map(|w| w.upgrade())
-            .filter(|a| a.lock().prefix.trim_matches('/') == clean)
-            .collect()
-    };
+    let arcs = open_dbs_with(Some(prefix));
     let mut woke = false;
     for arc in arcs {
         let should_wake = {
@@ -12413,18 +12397,7 @@ pub fn notify_remote_commit(prefix: &str, min_txid: u64) -> bool {
 /// from S3/R2 so immediately-following reads see freshly committed remote writes (read-your-writes
 /// after horizontal write forwarding!). Returns the highest `current_txid` observed.
 pub fn catch_up_prefix(prefix: Option<&str>) -> Result<u64, VfsError> {
-    let clean = prefix.map(|p| p.trim_matches('/'));
-    let arcs: Vec<Arc<Mutex<DbInner>>> = {
-        let mut list = open_dbs().lock();
-        list.retain(|w| w.strong_count() > 0);
-        list.iter()
-            .filter_map(|w| w.upgrade())
-            .filter(|a| match clean {
-                Some(c) => a.lock().prefix.trim_matches('/') == c,
-                None => true,
-            })
-            .collect()
-    };
+    let arcs = open_dbs_with(prefix);
     let mut max_txid = 0u64;
     for arc in arcs {
         let wait_deadline = Instant::now() + Duration::from_millis(500);
@@ -12466,18 +12439,7 @@ pub fn catch_up_prefix(prefix: Option<&str>) -> Result<u64, VfsError> {
 /// Used by horizontal write-forwarding middleware to stamp a signed `_lb_txid` read-your-writes
 /// watermark cookie without blocking Primary `POST` requests on S3/R2!
 pub fn effective_txid_for_prefix(prefix: Option<&str>) -> Option<u64> {
-    let clean = prefix.map(|p| p.trim_matches('/'));
-    let arcs: Vec<Arc<Mutex<DbInner>>> = {
-        let mut list = open_dbs().lock();
-        list.retain(|w| w.strong_count() > 0);
-        list.iter()
-            .filter_map(|w| w.upgrade())
-            .filter(|a| match clean {
-                Some(c) => a.lock().prefix.trim_matches('/') == c,
-                None => true,
-            })
-            .collect()
-    };
+    let arcs = open_dbs_with(prefix);
     if arcs.is_empty() {
         return None;
     }
@@ -12552,18 +12514,7 @@ pub fn catch_up_to_txid(
     if target_txid == 0 {
         return Ok(effective_txid_for_prefix(prefix).unwrap_or(0));
     }
-    let clean = prefix.map(|p| p.trim_matches('/'));
-    let arcs: Vec<Arc<Mutex<DbInner>>> = {
-        let mut list = open_dbs().lock();
-        list.retain(|w| w.strong_count() > 0);
-        list.iter()
-            .filter_map(|w| w.upgrade())
-            .filter(|a| match clean {
-                Some(c) => a.lock().prefix.trim_matches('/') == c,
-                None => true,
-            })
-            .collect()
-    };
+    let arcs = open_dbs_with(prefix);
     if arcs.is_empty() {
         return Ok(0);
     }
@@ -12841,22 +12792,24 @@ pub struct OpenDbsStats {
 /// [`all_open_dbs_stats`], but it waits for `limit` at most, for all databases together.
 pub fn all_open_dbs_stats_within(limit: Duration) -> OpenDbsStats {
     let until = Instant::now() + limit;
-    let open: Vec<_> =
-        open_dbs().lock().iter().filter_map(|open| Some((open.prefix.clone(), open.upgrade()?))).collect();
+    let open = open_dbs().lock().clone();
     // First whoever is free: a database that is stuck must not use up the time of the others.
     let (mut found, mut later) = (OpenDbsStats::default(), Vec::new());
-    for (prefix, db) in open {
+    // Only one at a time: a database that is closed meanwhile keeps its write lease if it still seems to be in use.
+    for open in open {
+        let Some(db) = open.upgrade() else { continue };
         let stats = db.try_lock().map(|g| stats_from_inner(&g));
         match stats {
             Some(stats) => found.stats.push(stats),
-            None => later.push((prefix, db)),
+            None => later.push(open),
         }
     }
-    for (prefix, db) in later {
+    for open in later {
+        let Some(db) = open.upgrade() else { continue };
         let stats = db.try_lock_until(until).map(|g| stats_from_inner(&g));
         match stats {
             Some(stats) => found.stats.push(stats),
-            None => found.busy.push(prefix),
+            None => found.busy.push(open.prefix),
         }
     }
     found
