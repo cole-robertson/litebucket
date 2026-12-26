@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use litebucket_cas::*;
-use litebucket_vfs::{S3SqliteDb, S3VfsOptions, VfsError};
+use litebucket_vfs::{EncryptionKey, S3SqliteDb, S3VfsOptions, VfsError};
 use parking_lot::Mutex;
 
 type Hook = Box<dyn FnOnce() + Send>;
@@ -263,4 +263,95 @@ fn commits_that_are_really_gone_fail_the_open_after_one_more_try() {
     assert_eq!(bucket.lists.load(SeqCst), 2);
     // Everything before the hole can still be read.
     assert_eq!(whole(&open(&bucket, |o| o.pin_txid = Some(6)).unwrap()), Ok(5));
+}
+
+/// A transaction larger than a snapshot chunk writes whole chunks, with the old pages around what it changed.
+/// Another process has cleaned up: this one still knows those pages by uploads that are gone.
+#[test]
+fn a_large_transaction_works_after_somebody_else_cleaned_up() {
+    // The packages refresh before a transaction, the Rust library doesn't by default.
+    for (vacuum, encrypted, refresh) in [(false, false, false), (false, false, true), (true, false, true), (false, true, false)] {
+        let bucket = Arc::new(Bucket::default());
+        let set = |o: &mut S3VfsOptions, retain| {
+            o.snapshot_chunk_pages = 16;
+            o.compact_every_txids = 0;
+            o.retain_txids = retain;
+            o.encryption_key = encrypted.then(|| EncryptionKey::from_bytes([7; 32]));
+        };
+        let app = open(&bucket, |o| {
+            set(o, 1_000);
+            (o.auto_refresh_on_lock, o.refresh_interval_ms) = (refresh, 0);
+        })
+        .unwrap();
+        app.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)").unwrap();
+        commit(&app, 60);
+        if vacuum {
+            app.conn().execute_batch("CREATE TABLE old AS SELECT * FROM t; DROP TABLE old").unwrap();
+        }
+        open(&bucket, |o| set(o, 1)).unwrap().compact_and_gc().unwrap();
+        let large = if vacuum {
+            "VACUUM"
+        } else {
+            "WITH RECURSIVE n(i) AS (SELECT 61 UNION ALL SELECT i + 1 FROM n WHERE i < 200)
+             INSERT INTO t SELECT i, hex(randomblob(700)) FROM n;"
+        };
+        app.conn().execute_batch(large).unwrap_or_else(|e| panic!("vacuum={vacuum} encrypted={encrypted} refresh={refresh}: {e}"));
+        let rows = if vacuum { 60 } else { 200 };
+        assert_eq!(whole(&app), Ok(rows), "vacuum={vacuum} encrypted={encrypted} refresh={refresh}");
+        assert_eq!(whole(&open(&bucket, |o| set(o, 1)).unwrap()), Ok(rows), "vacuum={vacuum} encrypted={encrypted} refresh={refresh}");
+    }
+}
+
+/// The same, but the other process has also committed. Its commit must not be lost.
+#[test]
+fn a_large_transaction_is_refused_if_somebody_else_committed_too() {
+    let bucket = Arc::new(Bucket::default());
+    let set = |o: &mut S3VfsOptions, retain| {
+        o.snapshot_chunk_pages = 16;
+        o.compact_every_txids = 0;
+        o.retain_txids = retain;
+    };
+    let app = open(&bucket, |o| {
+        set(o, 1_000);
+        (o.auto_refresh_on_lock, o.refresh_interval_ms) = (true, 0);
+    })
+    .unwrap();
+    app.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)").unwrap();
+    commit(&app, 60);
+    let large = "WITH RECURSIVE n(i) AS (SELECT 100 UNION ALL SELECT i + 1 FROM n WHERE i < 250)
+                 INSERT INTO t SELECT i, hex(randomblob(700)) FROM n;";
+    app.conn().execute_batch("BEGIN IMMEDIATE").unwrap();
+    app.conn().execute_batch(large).unwrap();
+    let other = open(&bucket, |o| set(o, 1)).unwrap();
+    commit(&other, 1);
+    other.compact_and_gc().unwrap();
+    app.conn().execute_batch("COMMIT").unwrap_err();
+    app.conn().execute_batch("ROLLBACK").unwrap();
+    app.conn().execute_batch(&format!("BEGIN IMMEDIATE; {large} COMMIT")).unwrap();
+    for db in [&app, &open(&bucket, |o| set(o, 1)).unwrap()] {
+        let count = |sql: &str| db.conn().query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!((count("SELECT count(*) FROM t WHERE id < 100"), count("SELECT count(*) FROM t")), (61, 212));
+    }
+}
+
+/// The same for our own compactions. They would fail for as long as this process runs, and nothing would be merged.
+#[test]
+fn a_compaction_works_after_somebody_else_cleaned_up() {
+    for detached in [true, false] {
+        let bucket = Arc::new(Bucket::default());
+        let set = |o: &mut S3VfsOptions, retain| {
+            o.snapshot_chunk_pages = 16;
+            o.compact_every_txids = 0;
+            o.retain_txids = retain;
+        };
+        let app = open(&bucket, |o| set(o, 1_000)).unwrap();
+        app.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)").unwrap();
+        commit(&app, 60);
+        open(&bucket, |o| set(o, 1)).unwrap().compact_and_gc().unwrap();
+        commit(&app, 3);
+        let compacted = if detached { app.compact_and_gc().map(|r| r.manifest.snapshot_txid) } else { app.compact().map(|m| m.snapshot_txid) };
+        assert_eq!(compacted.unwrap_or_else(|e| panic!("detached={detached}: {e}")), 64);
+        assert_eq!(whole(&app), Ok(63));
+        assert_eq!(whole(&open(&bucket, |_| {}).unwrap()), Ok(63));
+    }
 }
