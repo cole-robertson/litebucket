@@ -11302,31 +11302,21 @@ fn poll_write_lease_unlocked(arc: &Arc<Mutex<DbInner>>) -> bool {
             let _yield_guard = YieldingGuard(Arc::clone(arc));
             // 2. Wait briefly for any active in-flight SQLite commit to finish.
             for _ in 0..80 {
-                let mut g = arc.lock();
-                if g.writer_owner.is_none() {
-                    // Atomically revoke local lease under the mutex now that no writer is active!
-                    g.lease_held_until = None;
+                if arc.lock().writer_owner.is_none() {
                     break;
                 }
-                drop(g);
                 std::thread::sleep(Duration::from_millis(10));
             }
-            {
-                let mut g = arc.lock();
-                if g.writer_owner.is_some() {
-                    // Active SQLite write transaction is still open — NEVER hand off `write_lock.json`
-                    // while a local writer holds `RESERVED`/`EXCLUSIVE`; retry on next poll tick!
-                    if g.lease_held_until.is_none() {
-                        g.lease_held_until = prev_held_until;
-                    }
-                    return false;
-                }
-                g.lease_held_until = None;
+            if arc.lock().writer_owner.is_some() {
+                // Active SQLite write transaction is still open — NEVER hand off `write_lock.json`
+                // while a local writer holds `RESERVED`/`EXCLUSIVE`; retry on next poll tick!
+                return false;
             }
             // 3. Unconditionally drain ALL staged AND in-flight `flushing_pages` commits so
             //    the target container gets 100% of our writes before handoff!
             match drain_all_staged_unlocked(arc, true) {
-                Ok(_) => {}
+                // Forget the lease before its record is written: the write can land, and its answer get lost.
+                Ok(_) => arc.lock().lease_held_until = None,
                 Err(VfsError::Fenced) => {
                     let mut g = arc.lock();
                     g.lease_held_until = None;
@@ -11334,12 +11324,8 @@ fn poll_write_lease_unlocked(arc: &Arc<Mutex<DbInner>>) -> bool {
                     return false;
                 }
                 Err(_) => {
-                    // Transient 503 during pre-handoff drain: keep lease ownership so
-                    // the next tick retries draining before handing off to target!
-                    let mut g = arc.lock();
-                    if g.lease_held_until.is_none() {
-                        g.lease_held_until = prev_held_until;
-                    }
+                    // Transient 503 during pre-handoff drain: the next tick retries it. Leave the lease in memory
+                    // as it is: if it is gone, a shutdown has given it back meanwhile.
                     return false;
                 }
             }
@@ -11470,7 +11456,11 @@ fn release_write_lease_unless_needed(inner: &Arc<Mutex<DbInner>>) {
 }
 
 fn release_write_lease(mut g: MutexGuard<'_, DbInner>) {
-    let (s3, lock_key, node_id, held, in_doubt) = {
+    // A handover is under way, and still uploads commits that said OK. It gives the lease back once they are saved.
+    if g.yielding && (g.has_staged() || !g.flushing_pages.is_empty()) {
+        return;
+    }
+    let (s3, lock_key, node_id, epoch, held, in_doubt) = {
         let was_held = g.lease_held_until.take().is_some();
         g.lease_etag = None;
         if !g.write_lease_enabled || !was_held {
@@ -11480,8 +11470,10 @@ fn release_write_lease(mut g: MutexGuard<'_, DbInner>) {
             Arc::clone(&g.s3),
             g.write_lock_key(),
             g.node_id.clone(),
+            g.lease_epoch,
             was_held,
-            g.upload_in_doubt(),
+            // A transaction that is open, or in the middle of its COMMIT, can still upload.
+            g.upload_in_doubt() || g.writer_owner.is_some(),
         )
     };
     drop(g);
@@ -11490,7 +11482,8 @@ fn release_write_lease(mut g: MutexGuard<'_, DbInner>) {
     }
     if let Ok(obj) = s3.get_object(&lock_key)
         && let Ok(rec) = serde_json::from_slice::<WriteLockRecord>(&obj.body)
-            && rec.owner == node_id {
+            // With another epoch, a transaction has claimed the lease again since, and needs it.
+            && rec.owner == node_id && rec.epoch == epoch {
                 // In doubt: let it expire under our name, so the next owner sees an unclean takeover.
                 let has_yield = rec.yield_to.is_some() && !in_doubt;
                 let next_owner = if in_doubt { node_id } else { rec.yield_to.unwrap_or_default() };

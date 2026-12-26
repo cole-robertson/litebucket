@@ -92,6 +92,7 @@ jobs:
           --test restore_envelope
           --test restore_live
           --test roadmap_features
+          --test rolling_deploy
           --test shortened_database
           --test shutdown_drain
           --test small_branch_mark
