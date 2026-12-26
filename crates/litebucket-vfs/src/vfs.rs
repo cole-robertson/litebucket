@@ -40,6 +40,9 @@ mod push_tests;
 #[cfg(test)]
 #[path = "random_history_tests.rs"]
 mod random_history_tests;
+#[cfg(test)]
+#[path = "waiting_commit_tests.rs"]
+mod waiting_commit_tests;
 
 thread_local! {
     static LAST_VFS_ERROR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
