@@ -11373,6 +11373,10 @@ fn release_write_lease_unless_needed(inner: &Arc<Mutex<DbInner>>) {
 }
 
 fn release_write_lease(mut g: MutexGuard<'_, DbInner>) {
+    // A handover is under way, and still uploads commits that said OK. It gives the lease back once they are saved.
+    if g.yielding && (g.has_staged() || !g.flushing_pages.is_empty()) {
+        return;
+    }
     let (s3, lock_key, node_id, epoch, held, in_doubt) = {
         let was_held = g.lease_held_until.take().is_some();
         g.lease_etag = None;
