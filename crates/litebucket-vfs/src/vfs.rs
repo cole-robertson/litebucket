@@ -1176,6 +1176,12 @@ pub struct S3VfsOptions {
     pub flush_max_pages: usize,
     /// Automatically compact + GC every N S3 txids (0 = manual compaction only).
     pub compact_every_txids: u64,
+    /// Minimum wall-clock seconds between automatic compactions (0 = txid-count only).
+    /// Prevents write-heavy DBs from rewriting multi-chunk snapshots every few minutes.
+    pub compact_min_interval_secs: u64,
+    /// Hard upper bound on uncompacted txids that overrides `compact_min_interval_secs`
+    /// (0 = no force threshold).
+    pub compact_max_txids: u64,
     /// Number of historical LTX frames to keep before the compacted snapshot for PITR (default 32).
     pub retain_txids: u64,
     /// Minimum age in seconds before an old LTX frame may be garbage-collected (0 = txid-count only).
@@ -1256,6 +1262,8 @@ impl S3VfsOptions {
             flush_interval_ms: 100,
             flush_max_pages: 64,
             compact_every_txids: 0,
+            compact_min_interval_secs: 0,
+            compact_max_txids: 0,
             retain_txids: 32,
             retain_duration_secs: 0,
             encryption_key: None,
@@ -1685,6 +1693,8 @@ struct DbInner {
     flush_interval_ms: u64,
     flush_max_pages: usize,
     compact_every_txids: u64,
+    compact_min_interval_secs: u64,
+    compact_max_txids: u64,
     retain_txids: u64,
     retain_duration_secs: u64,
     snapshot_chunk_pages: u32,
@@ -1698,6 +1708,7 @@ struct DbInner {
     known_owner_id: Option<String>,
     known_owner_addr: Option<String>,
     last_compacted_txid: u64,
+    last_compacted_at: Option<Instant>,
     async_compact: bool,
     readahead_pages: usize,
     ra_streams: [RaStream; 4],
@@ -2408,6 +2419,51 @@ impl DbInner {
                 self.manifest_wrapped_dek = Some(wd.clone());
             }
             usable_manifest = Some(ov.clone());
+        }
+        // Daily PITR anchor lookup: when `open_at(pin_txid)` targets a txid older than the current
+        // `manifest.json`, load the newest retained anchor manifest `<= pin_txid` under
+        // `{prefix}/snapshots/anchors/{txid:016x}.json` so multi-week PITR succeeds even after
+        // `txid=1` has aged out of LTX history!
+        if usable_manifest.is_none()
+            && let Some(pin) = self.pin_txid
+        {
+            let anchors_prefix = format!("{prefix_slash}snapshots/anchors/");
+            let anchor_objs = self.s3.list_prefix(&anchors_prefix)?;
+            let best_anchor_key = anchor_objs
+                .into_iter()
+                .filter_map(|o| parse_anchor_txid_from_key(&o.key).map(|t| (t, o.key)))
+                .filter(|(t, _)| *t <= pin)
+                .max_by_key(|(t, _)| *t)
+                .map(|(_, k)| k);
+            if let Some(anchor_key) = best_anchor_key {
+                let obj = self.s3.get_object(&anchor_key)?;
+                let anchor: SnapshotManifest = serde_json::from_slice(&obj.body).map_err(|e| {
+                    VfsError::S3(S3Error::Config(format!("invalid PITR anchor manifest: {e}")))
+                })?;
+                if anchor.snapshot_txid <= pin {
+                    validate_snapshot_manifest(&anchor, &prefix_slash, require_encrypted)?;
+                    if self.manifest_wrapped_dek.is_none()
+                        && let Some(ref wd) = anchor.wrapped_dek
+                    {
+                        let kek = self
+                            .kek_encryption_key
+                            .as_ref()
+                            .or(self.encryption_key.as_ref())
+                            .ok_or_else(|| {
+                                VfsError::Ltx(LtxError::Crypto(
+                                    "encryption key required to unwrap anchor manifest DEK".into(),
+                                ))
+                            })?;
+                        let dek = kek
+                            .unwrap_dek(wd, &self.prefix)
+                            .map_err(|e| VfsError::Ltx(LtxError::Crypto(e)))?;
+                        self.encryption_key = Some(dek.clone());
+                        self.dirty_pages.set_encryption_key(Some(dek));
+                        self.manifest_wrapped_dek = Some(wd.clone());
+                    }
+                    usable_manifest = Some(anchor);
+                }
+            }
         }
 
         let mut objects = list_res?;
@@ -3794,8 +3850,18 @@ impl DbInner {
         if self.compact_every_txids == 0 || self.commit_pages == 0 {
             return;
         }
-        if self.current_txid.saturating_sub(self.last_compacted_txid) < self.compact_every_txids {
+        let txids_since = self.current_txid.saturating_sub(self.last_compacted_txid);
+        if txids_since < self.compact_every_txids {
             return;
+        }
+        if self.compact_min_interval_secs > 0
+            && let Some(last_at) = self.last_compacted_at
+            && last_at.elapsed() < Duration::from_secs(self.compact_min_interval_secs)
+        {
+            let force_by_max = self.compact_max_txids > 0 && txids_since >= self.compact_max_txids;
+            if !force_by_max {
+                return;
+            }
         }
         if self.async_compact {
             // Non-blocking background compaction: snapshot immutable page locations (zero Mutex
@@ -3824,6 +3890,7 @@ impl DbInner {
             let db_weak = self.self_weak.clone();
             let flag = Arc::clone(&self.compacting_in_flight);
             self.last_compacted_txid = txid;
+            self.last_compacted_at = Some(Instant::now());
 
             enqueue_global_compaction(CompactionJob {
                 s3,
@@ -3856,6 +3923,7 @@ impl DbInner {
 
         match self.compact_and_gc() {
             Ok(rep) => {
+                self.last_compacted_at = Some(Instant::now());
                 debug!(
                     prefix = %self.prefix,
                     txid = rep.manifest.snapshot_txid,
@@ -4226,6 +4294,16 @@ pub(crate) fn parse_txid_from_key_pub(key: &str) -> Option<u64> {
     parse_txid_from_key(key)
 }
 
+fn parse_anchor_txid_from_key(key: &str) -> Option<u64> {
+    let fname = key.rsplit('/').next()?;
+    let stem = fname.strip_suffix(".json")?;
+    if stem.len() == 16 && stem.bytes().all(|b| b.is_ascii_hexdigit()) {
+        u64::from_str_radix(stem, 16).ok()
+    } else {
+        None
+    }
+}
+
 fn parse_txid_from_key(key: &str) -> Option<u64> {
     let fname = key.rsplit('/').next()?;
     let stem = fname
@@ -4272,8 +4350,14 @@ const DEFAULT_L2_BUCKET_SECS: i64 = 3_600;
 const DEFAULT_L2_MIN_AGE_SECS: i64 = 3_600;
 const MAX_ROLLUP_MERGED_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ROLLUP_WINDOWS_PER_PASS: usize = 4;
-const MAX_ROLLUP_WINDOWS_PER_PASS_BUCKETED: usize = 32;
-const MAX_ROLLUP_PASS_BUDGET_SECS: u64 = 15;
+const MAX_ROLLUP_WINDOWS_PER_PASS_BUCKETED: usize = 128;
+const MAX_ROLLUP_PASS_BUDGET_SECS: u64 = 30;
+/// Default daily PITR anchor cadence when multi-day time-based retention (`> 24h`) is active.
+const DEFAULT_PITR_ANCHOR_INTERVAL_SECS: u64 = 86_400;
+/// Short concurrent-reader grace period for unreferenced intermediate snapshot chunks once
+/// daily PITR anchors are active. Chunks referenced by the live manifest, replaced manifest,
+/// retained daily PITR anchors, branch pins, or retained `CHUNK_COMMIT` L0s stay pinned separately.
+const INTERMEDIATE_CHUNK_GRACE_SECS: u64 = 3_600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LtxLevel {
@@ -4344,6 +4428,9 @@ struct RollupConfig {
     l2_bucket_secs: i64,
     l2_min_age_secs: i64,
     skip_branch_pin_protection: bool,
+    /// Override for daily PITR anchor cadence in seconds (`Some(0)` disables anchors,
+    /// `None` auto-enables daily 86,400s anchors whenever `retain_duration_secs > 86_400`).
+    pitr_anchor_interval_secs: Option<u64>,
 }
 
 fn rollup_settings() -> RollupConfig {
@@ -4377,6 +4464,9 @@ fn rollup_settings() -> RollupConfig {
         .and_then(|v| v.trim().parse::<i64>().ok())
         .map(|v| v.max(0))
         .unwrap_or(DEFAULT_L2_MIN_AGE_SECS);
+    let pitr_anchor_interval_secs = std::env::var("LITEBUCKET_PITR_ANCHOR_INTERVAL_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok());
     RollupConfig {
         l1_window,
         l1_bucket_secs,
@@ -4385,6 +4475,7 @@ fn rollup_settings() -> RollupConfig {
         l2_bucket_secs,
         l2_min_age_secs,
         skip_branch_pin_protection: false,
+        pitr_anchor_interval_secs,
     }
 }
 
@@ -5056,12 +5147,28 @@ fn gc_and_rollup_ltx_history_with_config(
         }
     }
 
+    let anchor_interval_secs = match rollup.pitr_anchor_interval_secs {
+        Some(v) => v,
+        None if retain_duration_secs > DEFAULT_PITR_ANCHOR_INTERVAL_SECS => {
+            DEFAULT_PITR_ANCHOR_INTERVAL_SECS
+        }
+        None => 0,
+    };
+
     let keep_from = if eligible.is_empty() {
         0
     } else if retain_duration_secs == 0 {
         eligible.len()
     } else {
-        let retain_ms = i64::try_from(retain_duration_secs)
+        // When daily PITR anchors are active, retain one extra anchor interval of LTX frames so
+        // every timestamp inside `retain_duration_secs` always has a gap-free replay path from the
+        // floor anchor immediately preceding the retention boundary.
+        let ltx_retain_secs = if anchor_interval_secs > 0 {
+            retain_duration_secs.saturating_add(anchor_interval_secs)
+        } else {
+            retain_duration_secs
+        };
+        let retain_ms = i64::try_from(ltx_retain_secs)
             .ok()
             .and_then(|s| s.checked_mul(1_000))
             .unwrap_or(i64::MAX);
@@ -5236,6 +5343,7 @@ fn gc_and_rollup_ltx_history_with_config(
         l2_bucket_secs,
         l2_min_age_secs,
         skip_branch_pin_protection,
+        pitr_anchor_interval_secs: _,
     } = rollup;
     let l1_bucket_ms = l1_bucket_secs.saturating_mul(1_000);
     let l1_min_age_ms = l1_min_age_secs.saturating_mul(1_000);
@@ -5543,12 +5651,21 @@ fn gc_and_rollup_ltx_history_with_config(
         live_snap_keys.extend(replaced.iter().map(|c| c.key.clone()));
     }
     let snap_objs = s3.list_prefix(snapshots_prefix)?;
-    // Separate `.lbp` boot-pack hints from `.ltx` snapshot chunks: `.lbp` files are never
-    // referenced by `LTX_FLAG_CHUNK_COMMIT` L0 frames, so keeping them separate prevents
-    // superseded boot packs from triggering Pass 3A/3B L0 header scans on every compaction!
+    let anchors_prefix = format!("{snapshots_prefix}anchors/");
+    // Partition `snapshots/` into:
+    //   1. `anchors/{txid:016x}.json` (daily PITR anchor manifests)
+    //   2. `.lbp` boot-pack hints (never referenced by `CHUNK_COMMIT` L0s)
+    //   3. `.ltx` immutable snapshot chunks
+    let mut anchor_keys: Vec<(u64, String)> = Vec::new();
     let mut orphan_candidates: Vec<(u64, String)> = Vec::new();
     let mut orphan_lbp_keys: Vec<String> = Vec::new();
     for obj in snap_objs {
+        if obj.key.starts_with(anchors_prefix.as_str()) {
+            if let Some(t) = parse_anchor_txid_from_key(&obj.key) {
+                anchor_keys.push((t, obj.key));
+            }
+            continue;
+        }
         if live_snap_keys.contains(obj.key.as_str()) {
             continue;
         }
@@ -5570,6 +5687,108 @@ fn gc_and_rollup_ltx_history_with_config(
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Phase 3.0: Daily PITR Anchor Manifest Management
+    //   When multi-day retention is active (`anchor_interval_secs > 0`), write at most one
+    //   lightweight anchor manifest per `anchor_interval_secs` (default 24h), pin all chunks
+    //   referenced by anchors inside `retain_duration_secs` (plus 1 floor anchor before the
+    //   cutoff), expire older anchor manifests, and allow unreferenced intermediate compaction
+    //   chunks to be reclaimed after a short concurrent-reader grace window (`1h`) instead of
+    //   accumulating for the full 7–30 day PITR retention window!
+    // -------------------------------------------------------------------------
+    let mut expired_anchor_keys: Vec<String> = Vec::new();
+    let mut anchors_active = false;
+    if !skip_live_snap_protection
+        && retain_duration_secs > 0
+        && anchor_interval_secs > 0
+        && !manifest.chunks.is_empty()
+    {
+        anchor_keys.sort_by_key(|(t, _)| *t);
+        let mut loaded_anchors: Vec<(u64, String, SnapshotManifest)> =
+            Vec::with_capacity(anchor_keys.len() + 1);
+        let mut anchor_read_ok = true;
+        for (t, key) in &anchor_keys {
+            match s3
+                .get_object(key)
+                .ok()
+                .and_then(|o| serde_json::from_slice::<SnapshotManifest>(&o.body).ok())
+            {
+                Some(m) => loaded_anchors.push((*t, key.clone(), m)),
+                None => {
+                    // Fail-closed: never delete snapshot chunks if an anchor manifest could not be read!
+                    anchor_read_ok = false;
+                    safe_to_delete_orphans = false;
+                    break;
+                }
+            }
+        }
+        if anchor_read_ok {
+            let interval_ms = i64::try_from(anchor_interval_secs)
+                .ok()
+                .and_then(|s| s.checked_mul(1_000))
+                .unwrap_or(i64::MAX);
+            let should_write_anchor = match loaded_anchors.last() {
+                None => true,
+                Some((last_tx, _, last_m)) => {
+                    manifest.snapshot_txid > *last_tx
+                        && manifest.updated_at_ms.saturating_sub(last_m.updated_at_ms)
+                            >= interval_ms
+                }
+            };
+            if should_write_anchor {
+                let mut anchor = manifest.clone();
+                anchor.inline_chunk_b64 = None;
+                anchor.boot_pack_key = None;
+                anchor.hot_page_ranges.clear();
+                let anchor_key = format!("{anchors_prefix}{:016x}.json", anchor.snapshot_txid);
+                let anchor_bytes = serde_json::to_vec(&anchor).unwrap();
+                match s3.put_if_none_match(&anchor_key, anchor_bytes) {
+                    Ok(_) | Err(S3Error::PreconditionFailed(_)) => {
+                        loaded_anchors.push((anchor.snapshot_txid, anchor_key, anchor));
+                    }
+                    Err(e) => {
+                        warn!(error = %e, key = %anchor_key, "failed to write daily PITR anchor manifest");
+                        safe_to_delete_orphans = false;
+                    }
+                }
+            }
+
+            if !loaded_anchors.is_empty() {
+                let retain_ms = i64::try_from(retain_duration_secs)
+                    .ok()
+                    .and_then(|s| s.checked_mul(1_000))
+                    .unwrap_or(i64::MAX);
+                let min_anchor_ts = Utc::now().timestamp_millis().saturating_sub(retain_ms);
+                // Keep every anchor inside `retain_duration_secs`, PLUS the newest anchor older
+                // than `min_anchor_ts` (the floor anchor), PLUS always the newest anchor overall.
+                let last_idx = loaded_anchors.len() - 1;
+                let floor_idx = loaded_anchors
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, (_, _, m))| m.updated_at_ms < min_anchor_ts)
+                    .map(|(i, _)| i);
+                for (idx, (_, key, anchor)) in loaded_anchors.iter().enumerate() {
+                    let keep = idx == last_idx
+                        || Some(idx) == floor_idx
+                        || anchor.updated_at_ms >= min_anchor_ts;
+                    if keep {
+                        if !anchor.snapshot_key.is_empty() {
+                            live_snap_keys.insert(anchor.snapshot_key.clone());
+                        }
+                        for c in &anchor.chunks {
+                            live_snap_keys.insert(c.key.clone());
+                        }
+                    } else {
+                        expired_anchor_keys.push(key.clone());
+                    }
+                }
+                orphan_candidates.retain(|(_, k)| !live_snap_keys.contains(k.as_str()));
+                anchors_active = true;
+            }
+        }
+    }
+
     // Apply Phase 0 branch pin chunk protection with 0 extra S3 calls (covers both chunks & `.lbp`)!
     if (!orphan_candidates.is_empty() || !orphan_lbp_keys.is_empty())
         && !skip_live_snap_protection
@@ -5582,11 +5801,20 @@ fn gc_and_rollup_ltx_history_with_config(
         orphan_lbp_keys.retain(|k| !live_snap_keys.contains(k.as_str()));
     }
 
-    // Respect `retain_duration_secs` for superseded snapshot chunks in O(log N) GETs (grouped by
-    // compaction `txid` — all chunks from one compaction share the same creation timestamp!).
+    // Respect retention for superseded snapshot chunks in O(log N) GETs (grouped by compaction
+    // `txid` — all chunks from one compaction share the same creation timestamp!).
+    // When daily PITR anchors are active, every PITR base chunk is pinned in `live_snap_keys`
+    // above, so unreferenced intermediate compaction chunks only need the short concurrent-reader
+    // grace window (`INTERMEDIATE_CHUNK_GRACE_SECS = 1h`) rather than the full 7–30 day retention!
     // Fail-closed on unreadable headers so readers/PITR within the retention window never lose chunks.
-    if retain_duration_secs > 0 && !orphan_candidates.is_empty() && !skip_live_snap_protection {
-        let retain_ms = i64::try_from(retain_duration_secs)
+    let effective_chunk_retain_secs = if anchors_active {
+        INTERMEDIATE_CHUNK_GRACE_SECS.min(retain_duration_secs)
+    } else {
+        retain_duration_secs
+    };
+    if effective_chunk_retain_secs > 0 && !orphan_candidates.is_empty() && !skip_live_snap_protection
+    {
+        let retain_ms = i64::try_from(effective_chunk_retain_secs)
             .ok()
             .and_then(|s| s.checked_mul(1_000))
             .unwrap_or(i64::MAX);
@@ -5772,6 +6000,7 @@ fn gc_and_rollup_ltx_history_with_config(
             .into_iter()
             .map(|(_, key)| key)
             .chain(orphan_lbp_keys)
+            .chain(expired_anchor_keys)
             .filter(|key| !live_snap_keys.contains(key))
             .collect();
         let _retirement = if !snap_delete_keys.is_empty()
@@ -13084,6 +13313,8 @@ impl DbInner {
             flush_interval_ms: opts.flush_interval_ms,
             flush_max_pages: opts.flush_max_pages,
             compact_every_txids: opts.compact_every_txids,
+            compact_min_interval_secs: opts.compact_min_interval_secs,
+            compact_max_txids: opts.compact_max_txids,
             retain_txids: opts.retain_txids,
             retain_duration_secs: opts.retain_duration_secs,
             snapshot_chunk_pages: opts.snapshot_chunk_pages.max(1),
@@ -13101,6 +13332,7 @@ impl DbInner {
             known_owner_id: None,
             known_owner_addr: None,
             last_compacted_txid: 0,
+            last_compacted_at: None,
             async_compact: opts.async_compact,
             readahead_pages: opts.readahead_pages.max(1),
             ra_streams: std::array::from_fn(|_| RaStream::default()),
@@ -15394,6 +15626,8 @@ pub struct DefaultVfsDefaults {
     pub warmup_mode: WarmupMode,
     pub hotlist: bool,
     pub compact_every_txids: u64,
+    pub compact_min_interval_secs: u64,
+    pub compact_max_txids: u64,
     pub retain_txids: Option<u64>,
     pub retain_hours: u64,
 }
@@ -15411,6 +15645,8 @@ impl Default for DefaultVfsDefaults {
             warmup_mode: WarmupMode::Auto,
             hotlist: true,
             compact_every_txids: 0,
+            compact_min_interval_secs: 0,
+            compact_max_txids: 0,
             retain_txids: None,
             retain_hours: 0,
         }
@@ -15758,6 +15994,8 @@ pub(crate) fn is_truthy_flag(v: &str) -> bool {
 struct ResolvedDynamicKnobs {
     sync_mode: SyncMode,
     compact_every_txids: u64,
+    compact_min_interval_secs: u64,
+    compact_max_txids: u64,
     retain_txids: u64,
     retain_duration_secs: u64,
     refresh_interval_ms: u64,
@@ -15786,6 +16024,16 @@ fn resolve_dynamic_knobs(
         .and_then(|s| s.trim().parse::<u64>().ok())
         .or_else(|| env_parse::<u64>("LITEBUCKET_COMPACT_EVERY"))
         .unwrap_or(vfs_defaults.compact_every_txids);
+    let compact_min_interval_secs = params
+        .get("compact_min_interval_secs")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .or_else(|| env_parse::<u64>("LITEBUCKET_COMPACT_MIN_INTERVAL_SECS"))
+        .unwrap_or(vfs_defaults.compact_min_interval_secs);
+    let compact_max_txids = params
+        .get("compact_max_txids")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .or_else(|| env_parse::<u64>("LITEBUCKET_COMPACT_MAX_TXIDS"))
+        .unwrap_or(vfs_defaults.compact_max_txids);
     let retain_txids = params
         .get("retain_txids")
         .and_then(|s| s.trim().parse::<u64>().ok())
@@ -15849,6 +16097,8 @@ fn resolve_dynamic_knobs(
     ResolvedDynamicKnobs {
         sync_mode,
         compact_every_txids,
+        compact_min_interval_secs,
+        compact_max_txids,
         retain_txids,
         retain_duration_secs,
         refresh_interval_ms,
@@ -16183,6 +16433,8 @@ fn open_dynamic_uri_state(
         flush_interval_ms,
         flush_max_pages,
         compact_every_txids,
+        compact_min_interval_secs: resolved.compact_min_interval_secs,
+        compact_max_txids: resolved.compact_max_txids,
         retain_txids,
         retain_duration_secs,
         snapshot_chunk_pages,
@@ -16204,6 +16456,7 @@ fn open_dynamic_uri_state(
         known_owner_id: None,
         known_owner_addr: None,
         last_compacted_txid: 0,
+        last_compacted_at: None,
         async_compact: params.get("async_compact").map(|v| v != "0").unwrap_or(true),
         readahead_pages,
         ra_streams: std::array::from_fn(|_| RaStream::default()),
@@ -17743,6 +17996,8 @@ mod tests {
             warmup_mode: WarmupMode::Full,
             hotlist: true,
             compact_every_txids: 24,
+            compact_min_interval_secs: 3_600,
+            compact_max_txids: 2_048,
             retain_txids: Some(64),
             retain_hours: 168,
         };
@@ -18313,6 +18568,7 @@ mod tests {
                 l2_bucket_secs: 3_600,
                 l2_min_age_secs: -7_200,
                 skip_branch_pin_protection: false,
+                pitr_anchor_interval_secs: Some(0),
             };
             let store: Arc<dyn BlockingObjectStore> = store.clone();
             gc_and_rollup_ltx_history_with_config(
@@ -18563,6 +18819,7 @@ mod tests {
             l2_bucket_secs: 0,
             l2_min_age_secs: 0,
             skip_branch_pin_protection: false,
+            pitr_anchor_interval_secs: None,
         };
         let st1 = gc_and_rollup_ltx_history_with_config(
             &store2,
@@ -18722,6 +18979,7 @@ mod tests {
             l2_bucket_secs: 0,
             l2_min_age_secs: 3_600,
             skip_branch_pin_protection: false,
+            pitr_anchor_interval_secs: None,
         };
         let st = gc_and_rollup_ltx_history_with_config(
             &store,
@@ -19185,6 +19443,7 @@ mod tests {
                 l2_bucket_secs: 0,
                 l2_min_age_secs: 0,
                 skip_branch_pin_protection: false,
+                pitr_anchor_interval_secs: None,
             },
         )
         .unwrap();
@@ -19339,6 +19598,8 @@ mod tests {
             warmup_mode: WarmupMode::Auto,
             hotlist: true,
             compact_every_txids: 16,
+            compact_min_interval_secs: 0,
+            compact_max_txids: 0,
             retain_txids: Some(32),
             retain_hours: 168,
         };
@@ -23973,6 +24234,7 @@ mod tests {
                 l2_bucket_secs: 3_600,
                 l2_min_age_secs: 3_600,
                 skip_branch_pin_protection: false,
+                pitr_anchor_interval_secs: None,
             },
         )
         .unwrap();
@@ -24253,5 +24515,200 @@ mod tests {
         drop(held);
         assert!(!libc::WIFSIGNALED(status), "the child waited for the parent's lock");
         assert_eq!(libc::WEXITSTATUS(status), 0, "the child was not refused");
+    }
+
+    #[test]
+    fn pitr_daily_anchors_bound_intermediate_chunks_and_preserve_pitr_after_txid1_gc() {
+        let mem = Arc::new(MemStore::default());
+        let store: Arc<dyn BlockingObjectStore> = Arc::clone(&mem) as Arc<dyn BlockingObjectStore>;
+        let mut opts = S3VfsOptions::new("anchor-pitr");
+        opts.compact_every_txids = 0;
+        opts.retain_txids = 1;
+        opts.retain_duration_secs = 30 * 86_400;
+        let db = S3SqliteDb::open_with_store(Arc::clone(&store), opts).unwrap();
+        let conn = db.conn();
+        conn.execute_batch("CREATE TABLE kv (k INTEGER PRIMARY KEY, v TEXT NOT NULL);")
+            .unwrap();
+        conn.execute("INSERT INTO kv VALUES (1, 'day0')", []).unwrap();
+
+        // Compaction 1: creates the initial Day 0 anchor under `snapshots/anchors/`.
+        let m1 = db.compact_and_gc().unwrap().manifest;
+        let anchor1_key = format!("anchor-pitr/snapshots/anchors/{:016x}.json", m1.snapshot_txid);
+        let anchor1_chunk = m1.chunks[0].key.clone();
+        assert!(
+            store.get_object(&anchor1_key).is_ok(),
+            "first multi-day compaction must write a daily PITR anchor manifest"
+        );
+
+        // Compaction 2 (same day -> NOT an anchor): creates an intermediate snapshot chunk.
+        conn.execute("UPDATE kv SET v = 'mid-day'", []).unwrap();
+        let m2 = db.compact_and_gc().unwrap().manifest;
+        let mid_chunk = m2.chunks[0].key.clone();
+        assert_ne!(mid_chunk, anchor1_chunk);
+        let anchors_after_m2: Vec<_> = store
+            .list_prefix("anchor-pitr/snapshots/anchors/")
+            .unwrap()
+            .into_iter()
+            .map(|o| o.key)
+            .collect();
+        assert_eq!(
+            anchors_after_m2,
+            vec![anchor1_key.clone()],
+            "compaction within 24h must not create a duplicate daily anchor"
+        );
+
+        // Backdate the intermediate chunk header by 2h (> 1h grace, << 30d retention) and backdate
+        // the Day 0 anchor by 25h so the next compaction writes a Day 1 anchor and reclaims the
+        // intermediate chunk while pinning Day 0's chunk!
+        let now_ms = Utc::now().timestamp_millis();
+        let mid_raw = store.get_object(&mid_chunk).unwrap();
+        let (mid_hdr, mid_pages) = decode_ltx_pages_with_key(&mid_raw.body, None).unwrap();
+        let mid_map: BTreeMap<u32, Vec<u8>> = mid_pages.into_iter().collect();
+        let aged_mid = encode_ltx_with_key(
+            mid_hdr.flags,
+            mid_hdr.page_size,
+            mid_hdr.commit_pages,
+            mid_hdr.min_txid,
+            mid_hdr.max_txid,
+            now_ms - 2 * 3_600 * 1_000,
+            &mid_map,
+            None,
+        )
+        .unwrap();
+        store.put_object(&mid_chunk, aged_mid).unwrap();
+
+        let mut a1: SnapshotManifest =
+            serde_json::from_slice(&store.get_object(&anchor1_key).unwrap().body).unwrap();
+        a1.updated_at_ms = now_ms - 25 * 3_600 * 1_000;
+        store
+            .put_object(&anchor1_key, serde_json::to_vec(&a1).unwrap())
+            .unwrap();
+
+        // Write two more txns (m2+1 and m2+2) and run Compaction 3.
+        conn.execute("UPDATE kv SET v = 'day1-pre'", []).unwrap();
+        let tx_after_m2 = db.current_txid();
+        conn.execute("UPDATE kv SET v = 'day1-final'", []).unwrap();
+        let m3 = db.compact_and_gc().unwrap().manifest;
+        // Run one more compaction so `mid_chunk` is no longer in `replaced` either.
+        conn.execute("UPDATE kv SET v = 'day1-head'", []).unwrap();
+        let m4 = db.compact_and_gc().unwrap().manifest;
+        let anchor2_key = format!("anchor-pitr/snapshots/anchors/{:016x}.json", m3.snapshot_txid);
+        assert!(
+            store.get_object(&anchor2_key).is_ok(),
+            "compaction >=24h after previous anchor must write a new daily PITR anchor"
+        );
+        assert!(
+            store.get_object(&mid_chunk).is_err(),
+            "unreferenced intermediate chunk >1h old must be reclaimed even under 30d retention"
+        );
+        assert!(
+            store.get_object(&anchor1_chunk).is_ok(),
+            "chunk referenced by retained Day 0 anchor must stay pinned"
+        );
+
+        // Simulate `txid=1` aging out of LTX history!
+        let _ = store.delete_object("anchor-pitr/ltx/0000000000000001.ltx");
+        // PITR at Day 0 anchor AND at an intermediate txid replayed from Day 0 anchor MUST succeed!
+        let mut pin1_opts = S3VfsOptions::new("anchor-pitr");
+        pin1_opts.pin_txid = Some(m1.snapshot_txid);
+        let db_pin1 = S3SqliteDb::open_with_store(Arc::clone(&store), pin1_opts).unwrap();
+        let v1: String = db_pin1
+            .conn()
+            .query_row("SELECT v FROM kv WHERE k = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v1, "day0");
+
+        let mut pin_mid_opts = S3VfsOptions::new("anchor-pitr");
+        pin_mid_opts.pin_txid = Some(tx_after_m2);
+        let db_pin_mid = S3SqliteDb::open_with_store(Arc::clone(&store), pin_mid_opts).unwrap();
+        let v_mid: String = db_pin_mid
+            .conn()
+            .query_row("SELECT v FROM kv WHERE k = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v_mid, "day1-pre");
+
+        // Now age Day 0 anchor to 40 days old and Day 1 anchor to 32 days old (becomes floor anchor)
+        // plus Day 2 anchor to 1 day old -> Day 0 anchor & its chunk MUST expire while floor stays!
+        a1.updated_at_ms = now_ms - 40 * 86_400 * 1_000;
+        store
+            .put_object(&anchor1_key, serde_json::to_vec(&a1).unwrap())
+            .unwrap();
+        let mut a2: SnapshotManifest =
+            serde_json::from_slice(&store.get_object(&anchor2_key).unwrap().body).unwrap();
+        a2.updated_at_ms = now_ms - 32 * 86_400 * 1_000;
+        store
+            .put_object(&anchor2_key, serde_json::to_vec(&a2).unwrap())
+            .unwrap();
+        // Backdate anchor1_chunk header so the 1h grace check treats it as expired too.
+        let a1_raw = store.get_object(&anchor1_chunk).unwrap();
+        let (a1_hdr, a1_pages) = decode_ltx_pages_with_key(&a1_raw.body, None).unwrap();
+        let a1_map: BTreeMap<u32, Vec<u8>> = a1_pages.into_iter().collect();
+        let aged_a1_chunk = encode_ltx_with_key(
+            a1_hdr.flags,
+            a1_hdr.page_size,
+            a1_hdr.commit_pages,
+            a1_hdr.min_txid,
+            a1_hdr.max_txid,
+            now_ms - 40 * 86_400 * 1_000,
+            &a1_map,
+            None,
+        )
+        .unwrap();
+        store.put_object(&anchor1_chunk, aged_a1_chunk).unwrap();
+
+        conn.execute("UPDATE kv SET v = 'day40'", []).unwrap();
+        let m5 = db.compact_and_gc().unwrap().manifest;
+        assert!(m5.snapshot_txid > m4.snapshot_txid);
+        assert!(
+            store.get_object(&anchor1_key).is_err(),
+            "expired anchor older than floor anchor must be deleted"
+        );
+        assert!(
+            store.get_object(&anchor1_chunk).is_err(),
+            "chunk only referenced by expired anchor must be reclaimed"
+        );
+        assert!(
+            store.get_object(&anchor2_key).is_ok(),
+            "newest pre-cutoff floor anchor must stay pinned"
+        );
+    }
+
+    #[test]
+    fn auto_compact_respects_min_interval_and_max_txids() {
+        let mem = Arc::new(MemStore::default());
+        let store: Arc<dyn BlockingObjectStore> = Arc::clone(&mem) as Arc<dyn BlockingObjectStore>;
+        let mut opts = S3VfsOptions::new("compact-schedule");
+        opts.sync_mode = SyncMode::Strict;
+        opts.async_compact = false;
+        opts.compact_every_txids = 2;
+        opts.compact_min_interval_secs = 3_600;
+        opts.compact_max_txids = 5;
+        let db = S3SqliteDb::open_with_store(Arc::clone(&store), opts).unwrap();
+        let conn = db.conn();
+        conn.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY);")
+            .unwrap();
+        // txid 2 reaches `compact_every_txids = 2` -> initial compaction runs!
+        conn.execute("INSERT INTO t VALUES (1)", []).unwrap();
+        assert_eq!(db.stats().compactions, 1);
+
+        // Next 3 commits (`txids_since = 3 < compact_max_txids = 5`) must be held by the 1h
+        // cooldown even though `txids_since >= compact_every_txids = 2`.
+        for i in 2..=4 {
+            conn.execute("INSERT INTO t VALUES (?1)", [i]).unwrap();
+        }
+        assert_eq!(
+            db.stats().compactions,
+            1,
+            "compaction must wait for compact_min_interval_secs while below compact_max_txids"
+        );
+
+        // Two more commits reach `txids_since = 5 == compact_max_txids` -> forces compaction!
+        conn.execute("INSERT INTO t VALUES (5)", []).unwrap();
+        conn.execute("INSERT INTO t VALUES (6)", []).unwrap();
+        assert_eq!(
+            db.stats().compactions,
+            2,
+            "reaching compact_max_txids must override compact_min_interval_secs"
+        );
     }
 }

@@ -293,6 +293,8 @@ pub fn try_translate_litebucket_url(url: &str) -> Result<Option<String>, String>
                 "warmup" => "warmup",
                 "hotlist" => "hotlist",
                 "compact_every" => "compact_every",
+                "compact_min_interval_secs" => "compact_min_interval_secs",
+                "compact_max_txids" => "compact_max_txids",
                 "retain_txids" => "retain_txids",
                 "retain_hours" => "retain_hours",
                 "readahead" => "readahead",
@@ -2677,6 +2679,8 @@ struct BuilderOverrides {
     hotlist: bool,
     refresh_interval_ms: bool,
     compact_every_txids: bool,
+    compact_min_interval_secs: bool,
+    compact_max_txids: bool,
     retain_txids: bool,
     retain_hours: bool,
     write_forwarding_prefix: bool,
@@ -2752,6 +2756,12 @@ impl LiteBucketBuilder {
         let compact_every_txids = std_env_non_empty("LITEBUCKET_COMPACT_EVERY")
             .and_then(|s| s.parse().ok())
             .unwrap_or(16);
+        let compact_min_interval_secs = std_env_non_empty("LITEBUCKET_COMPACT_MIN_INTERVAL_SECS")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let compact_max_txids = std_env_non_empty("LITEBUCKET_COMPACT_MAX_TXIDS")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
         let retain_txids = std_env_non_empty("LITEBUCKET_RETAIN_TXIDS")
             .and_then(|s| s.parse().ok());
         let retain_hours = std_env_non_empty("LITEBUCKET_RETAIN_HOURS")
@@ -2770,6 +2780,8 @@ impl LiteBucketBuilder {
                 warmup_mode,
                 hotlist,
                 compact_every_txids,
+                compact_min_interval_secs,
+                compact_max_txids,
                 retain_txids,
                 retain_hours,
             },
@@ -2853,6 +2865,18 @@ impl LiteBucketBuilder {
                 env_non_empty(env, "LITEBUCKET_COMPACT_EVERY").and_then(|s| s.parse().ok())
         {
             d.compact_every_txids = c;
+        }
+        if !self.overrides.compact_min_interval_secs
+            && let Some(s) = env_non_empty(env, "LITEBUCKET_COMPACT_MIN_INTERVAL_SECS")
+                .and_then(|s| s.parse().ok())
+        {
+            d.compact_min_interval_secs = s;
+        }
+        if !self.overrides.compact_max_txids
+            && let Some(m) =
+                env_non_empty(env, "LITEBUCKET_COMPACT_MAX_TXIDS").and_then(|s| s.parse().ok())
+        {
+            d.compact_max_txids = m;
         }
         if !self.overrides.retain_txids
             && let Some(r) =
@@ -2940,6 +2964,24 @@ impl LiteBucketBuilder {
     pub fn compact_every(&mut self, txids: u64) -> &mut Self {
         self.defaults.compact_every_txids = txids;
         self.overrides.compact_every_txids = true;
+        self
+    }
+
+    /// Set the minimum wall-clock interval in seconds between automatic compactions
+    /// (default `0`, disabled unless configured).
+    /// Env: `LITEBUCKET_COMPACT_MIN_INTERVAL_SECS`.
+    pub fn compact_min_interval_secs(&mut self, secs: u64) -> &mut Self {
+        self.defaults.compact_min_interval_secs = secs;
+        self.overrides.compact_min_interval_secs = true;
+        self
+    }
+
+    /// Set the hard upper bound on uncompacted txids that overrides
+    /// `compact_min_interval_secs` (default `0`, disabled unless configured).
+    /// Env: `LITEBUCKET_COMPACT_MAX_TXIDS`.
+    pub fn compact_max_txids(&mut self, txids: u64) -> &mut Self {
+        self.defaults.compact_max_txids = txids;
+        self.overrides.compact_max_txids = true;
         self
     }
 
