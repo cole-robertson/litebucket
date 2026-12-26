@@ -362,6 +362,20 @@ pub fn list_ltx_history_with_store(
     store: Arc<dyn BlockingObjectStore>,
     prefix: &str,
 ) -> Result<Vec<LtxFrameInfo>, VfsError> {
+    let mut gone = None;
+    loop {
+        match list_ltx_history_once(&store, prefix) {
+            // A cleanup has deleted it since we listed it. If it is still listed, that is not the reason.
+            Err(VfsError::S3(S3Error::NotFound(key))) if gone.as_ref() != Some(&key) => gone = Some(key),
+            res => return res,
+        }
+    }
+}
+
+fn list_ltx_history_once(
+    store: &Arc<dyn BlockingObjectStore>,
+    prefix: &str,
+) -> Result<Vec<LtxFrameInfo>, VfsError> {
     let ps = canonical_prefix_slash(prefix, true)?;
     let mut by_txid: BTreeMap<u64, LtxFrameInfo> = BTreeMap::new();
     let mut keys: Vec<(u64, bool, String)> = Vec::new();
@@ -400,7 +414,7 @@ pub fn list_ltx_history_with_store(
     }
 
     let raw_keys: Vec<String> = keys.iter().map(|(_, _, k)| k.clone()).collect();
-    let fetched = fetch_ltx_headers_batch_pub(&store, &raw_keys)?;
+    let fetched = fetch_ltx_headers_batch_pub(store, &raw_keys)?;
     let named = raw_keys.iter().map(String::as_str);
     let states = frame_states(&named.zip(fetched.iter().map(|(hdr, _)| *hdr)).collect::<Vec<_>>());
     let (live, mut damaged) = (by_txid.keys().next().copied().unwrap_or(u64::MAX), false);
