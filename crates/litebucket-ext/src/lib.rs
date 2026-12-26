@@ -459,6 +459,10 @@ struct ReplicateFfiConfig {
     #[serde(default)]
     compact_every: Option<u64>,
     #[serde(default)]
+    compact_min_interval_secs: Option<u64>,
+    #[serde(default)]
+    compact_max_txids: Option<u64>,
+    #[serde(default)]
     retain_txids: Option<u64>,
     #[serde(default)]
     retain_hours: Option<u64>,
@@ -606,6 +610,12 @@ unsafe fn replicate_start_here(
     }
     if let Some(n) = cfg.compact_every {
         rep_cfg.compact_every_txids = n;
+    }
+    if let Some(n) = cfg.compact_min_interval_secs {
+        rep_cfg.compact_min_interval_secs = n;
+    }
+    if let Some(n) = cfg.compact_max_txids {
+        rep_cfg.compact_max_txids = n;
     }
     if let Some(n) = cfg.retain_txids {
         rep_cfg.retain_txids = n;

@@ -135,6 +135,12 @@ namespace :litebucket do
     if (v = LiteBucket.env_present("LITEBUCKET_COMPACT_EVERY"))
       opts[:compact_every] = parse_int.call("LITEBUCKET_COMPACT_EVERY", v)
     end
+    if (v = LiteBucket.env_present("LITEBUCKET_COMPACT_MIN_INTERVAL_SECS"))
+      opts[:compact_min_interval_secs] = parse_int.call("LITEBUCKET_COMPACT_MIN_INTERVAL_SECS", v)
+    end
+    if (v = LiteBucket.env_present("LITEBUCKET_COMPACT_MAX_TXIDS"))
+      opts[:compact_max_txids] = parse_int.call("LITEBUCKET_COMPACT_MAX_TXIDS", v)
+    end
     if (v = LiteBucket.env_present("LITEBUCKET_RETAIN_TXIDS"))
       opts[:retain_txids] = parse_int.call("LITEBUCKET_RETAIN_TXIDS", v)
     end

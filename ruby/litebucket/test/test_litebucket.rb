@@ -1526,4 +1526,57 @@ class LiteBucketTest < Minitest::Test
       end
     end
   end
+
+  def test_replicator_cli_passes_time_gated_compaction_defaults_and_overrides
+    require "open3"
+    exe = File.expand_path("../exe/litebucket-replicate", __dir__)
+    lib_dir = File.expand_path("../lib", __dir__)
+
+    Dir.mktmpdir do |dir|
+      captured_path = File.join(dir, "captured.json")
+      stub_rb = File.join(dir, "stub_capture.rb")
+      File.write(stub_rb, <<~RUBY)
+        require "json"
+        require "litebucket"
+        fake_handle = Object.new
+        fake_handle.define_singleton_method(:finished?) { true }
+        fake_handle.define_singleton_method(:status) { nil }
+        fake_handle.define_singleton_method(:stop!) { { "total_errors" => 0, "fenced_prefixes" => [] } }
+        LiteBucket.define_singleton_method(:start_replicator) do |**opts|
+          File.write(#{captured_path.inspect}, JSON.generate(opts))
+          fake_handle
+        end
+      RUBY
+
+      _out, err, st = Open3.capture3(
+        {
+          "LITEBUCKET_DB" => "/tmp/only.sqlite3",
+          "LITEBUCKET_COMPACT_EVERY" => nil,
+          "LITEBUCKET_COMPACT_MIN_INTERVAL_SECS" => nil,
+          "LITEBUCKET_COMPACT_MAX_TXIDS" => nil
+        },
+        RbConfig.ruby, "-I#{lib_dir}", "-r#{stub_rb}", exe, "--once"
+      )
+      assert_equal 0, st.exitstatus, "default run failed: #{err}"
+      defaults = JSON.parse(File.read(captured_path))
+      assert_equal 256, defaults["compact_every"]
+      assert_equal 3600, defaults["compact_min_interval_secs"]
+      assert_equal 2048, defaults["compact_max_txids"]
+
+      _out2, err2, st2 = Open3.capture3(
+        {
+          "LITEBUCKET_DB" => "/tmp/only.sqlite3",
+          "LITEBUCKET_COMPACT_EVERY" => "512",
+          "LITEBUCKET_COMPACT_MIN_INTERVAL_SECS" => "7200",
+          "LITEBUCKET_COMPACT_MAX_TXIDS" => "4096"
+        },
+        RbConfig.ruby, "-I#{lib_dir}", "-r#{stub_rb}", exe, "--once"
+      )
+      assert_equal 0, st2.exitstatus, "override run failed: #{err2}"
+      overrides = JSON.parse(File.read(captured_path))
+      assert_equal 512, overrides["compact_every"]
+      assert_equal 7200, overrides["compact_min_interval_secs"]
+      assert_equal 4096, overrides["compact_max_txids"]
+    end
+  end
 end

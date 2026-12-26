@@ -42,8 +42,11 @@ parser = OptionParser.new do |o|
       AWS_ENDPOINT_URL           Custom S3 endpoint (Cloudflare R2 / MinIO; omitted for AWS S3)
       AWS_REGION                 AWS region (default: us-east-1; auto for R2)
       LITEBUCKET_ENCRYPTION_KEY  32-byte AES-256-GCM key (64-char hex, base64, or pass:<secret>)
-      LITEBUCKET_RETAIN_HOURS    Hours that commits stay in the bucket (default: 168)
-      LITEBUCKET_PREFIX_ROOT     S3 prefix namespace (default: litebucket)
+      LITEBUCKET_RETAIN_HOURS              Hours that commits stay in the bucket (default: 168)
+      LITEBUCKET_COMPACT_EVERY             Minimum txids before compacting (default: 256)
+      LITEBUCKET_COMPACT_MIN_INTERVAL_SECS Minimum seconds between compactions (default: 3600)
+      LITEBUCKET_COMPACT_MAX_TXIDS         Hard txid burst cap overriding min interval (default: 2048)
+      LITEBUCKET_PREFIX_ROOT               S3 prefix namespace (default: litebucket)
       LITEBUCKET_REPLICATE_DBS   Comma-separated `path=prefix` overrides (overrides auto-discovery)
       LITEBUCKET_DB              Explicit single SQLite DB path override
       STORAGE_ROOT               Local SQLite storage directory (default: /rails/storage or ./storage)
@@ -185,7 +188,9 @@ opts = {
   lock_file: lock_file,
   interval_ms: cli[:interval_ms] || parse_env_int("LITEBUCKET_REPLICATE_INTERVAL_MS", 1000),
   checkpoint_pages: parse_env_int("LITEBUCKET_CHECKPOINT_PAGES", 1000),
-  compact_every: parse_env_int("LITEBUCKET_COMPACT_EVERY", 64),
+  compact_every: parse_env_int("LITEBUCKET_COMPACT_EVERY", 256),
+  compact_min_interval_secs: parse_env_int("LITEBUCKET_COMPACT_MIN_INTERVAL_SECS", 3600),
+  compact_max_txids: parse_env_int("LITEBUCKET_COMPACT_MAX_TXIDS", 2048),
   retain_txids: parse_env_int("LITEBUCKET_RETAIN_TXIDS", 32),
   retain_hours: cli[:retain_hours] || parse_env_int("LITEBUCKET_RETAIN_HOURS", 168),
   auto_restore: !%w[0 false no].include?(auto_restore_raw&.downcase),

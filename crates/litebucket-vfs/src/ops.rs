@@ -315,17 +315,36 @@ pub(crate) fn fence_write_lock_epoch(store: &Arc<dyn BlockingObjectStore>, ps: &
 /// Discover only the latest remote `(txid, commit_pages)` in O(1) S3 calls (`manifest.json` +
 /// `list_prefix_after(manifest_txid)` + 1 Range GET on the highest LTX frame), avoiding an O(N)
 /// scan of retained PITR history on replicator cold start.
-pub(crate) fn discover_remote_head_with_store(
+/// Summary of the remote prefix head returned by [`discover_remote_head_info_with_store`] in O(1)
+/// S3 calls (one `manifest.json` GET + one `ltx/` LIST after `snapshot_txid`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RemoteHeadInfo {
+    pub txid: u64,
+    pub commit_pages: u32,
+    pub snapshot_txid: u64,
+    pub manifest_updated_at_ms: i64,
+}
+
+pub(crate) fn discover_remote_head_info_with_store(
     store: &Arc<dyn BlockingObjectStore>,
     prefix: &str,
-) -> Result<Option<(u64, u32)>, VfsError> {
+) -> Result<Option<RemoteHeadInfo>, VfsError> {
     let ps = canonical_prefix_slash(prefix, true)?;
-    let mut head: Option<(u64, u32)> = None;
+    let mut head: Option<RemoteHeadInfo> = None;
     let mut start_after: Option<String> = None;
+    let mut snapshot_txid = 0u64;
+    let mut manifest_updated_at_ms = 0i64;
     match store.get_object(&format!("{ps}manifest.json")) {
         Ok(obj) => {
             if let Ok(m) = serde_json::from_slice::<SnapshotManifest>(&obj.body) {
-                head = Some((m.snapshot_txid, m.commit_pages));
+                snapshot_txid = m.snapshot_txid;
+                manifest_updated_at_ms = m.updated_at_ms;
+                head = Some(RemoteHeadInfo {
+                    txid: m.snapshot_txid,
+                    commit_pages: m.commit_pages,
+                    snapshot_txid,
+                    manifest_updated_at_ms,
+                });
                 if m.snapshot_txid > 0 {
                     start_after = Some(format!("{ps}ltx/{:016x}.ltx", m.snapshot_txid));
                 }
@@ -341,11 +360,16 @@ pub(crate) fn discover_remote_head_with_store(
         .rev()
         .find_map(|o| parse_txid_from_key_pub(&o.key).map(|tx| (tx, o.key)));
     if let Some((tx, key)) = latest
-        && tx > head.map(|h| h.0).unwrap_or(0)
+        && tx > head.map(|h| h.txid).unwrap_or(0)
     {
         let fetched = fetch_ltx_headers_batch_pub(store, &[key])?;
         if let Some((hdr, _)) = fetched.into_iter().next() {
-            return Ok(Some((hdr.max_txid, hdr.commit_pages)));
+            return Ok(Some(RemoteHeadInfo {
+                txid: hdr.max_txid,
+                commit_pages: hdr.commit_pages,
+                snapshot_txid,
+                manifest_updated_at_ms,
+            }));
         }
     }
     Ok(head)
