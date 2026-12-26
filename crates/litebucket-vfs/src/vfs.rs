@@ -14308,7 +14308,7 @@ unsafe extern "C" fn main_write(
         return ffi::SQLITE_IOERR_WRITE;
     }
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let f = unsafe { &*(file as *const S3MainFile) };
+        let f = unsafe { &mut *(file as *mut S3MainFile) };
         if f.state.is_null() {
             return ffi::SQLITE_IOERR_WRITE;
         }
@@ -14321,6 +14321,9 @@ unsafe extern "C" fn main_write(
         let shifted = |version| f.schema_shift != 0 && counted_on(f.schema_given, version);
         if i_ofst == 0 && schema_version_of(&src).is_some_and(shifted) {
             shift_schema_version(src.to_mut(), f.schema_shift.wrapping_neg());
+        }
+        if i_ofst == 0 && f.tables.is_none() {
+            f.tables = Some(None); // SQLite has made its list itself, and we haven't seen it
         }
         let mut g = state.inner.lock();
         if g.pin_txid.is_some() {
@@ -19106,7 +19109,8 @@ mod tests {
         let version = |db: &S3SqliteDb| db.conn().query_row("PRAGMA schema_version", [], |r| r.get::<_, i64>(0)).unwrap() as u32;
         db.conn().execute_batch("CREATE TABLE a(v); CREATE TABLE b(v)").unwrap();
         db.state.inner.lock().load_initial_index().unwrap();
-        assert_eq!(version(&db), SCHEMA_SHIFT.wrapping_add(2));
+        // Once for the reload, and once because SQLite had its list from its own CREATE TABLE.
+        assert_eq!(version(&db), SCHEMA_SHIFT.wrapping_mul(2).wrapping_add(2));
         for key in store.list_prefix("made-again/").unwrap() {
             store.delete_object(&key.key).unwrap();
         }
