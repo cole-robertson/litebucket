@@ -9,12 +9,14 @@
 //! - **EC2 IMDSv2** (`LITEBUCKET_AWS_IMDS=1` or `AWS_EC2_METADATA_SERVICE_ENDPOINT`, using
 //!   `PUT /latest/api/token` + `GET /latest/meta-data/iam/security-credentials/<role>`).
 //!
-//! Refreshes credentials singleflight 5 minutes before expiry (and immediately on `403 ExpiredToken`).
+//! From 5 minutes before expiry, requests keep using the cached credentials while one background
+//! attempt at a time fetches new ones. Requests wait only when there are no credentials, when they
+//! have expired, or after a `403 ExpiredToken`. Then one caller fetches and the rest share its result.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, Weak};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -27,6 +29,8 @@ use crate::fork::PerProcess;
 pub const DYNAMIC_IAM_ACCESS_KEY_SENTINEL: &str = "__litebucket_aws_iam_dynamic__";
 
 const DEFAULT_REFRESH_MARGIN_SECS: i64 = 300;
+/// Time between the end of one fetch and the start of a background refresh.
+const REFRESH_PAUSE: Duration = Duration::from_secs(10);
 const ECS_LINK_LOCAL_HOST: &str = "http://169.254.170.2";
 const IMDS_DEFAULT_BASE_URL: &str = "http://169.254.169.254";
 
@@ -344,13 +348,231 @@ fn shared_imds_blocking_client() -> Result<&'static reqwest::blocking::Client, S
 
 enum ProviderMode {
     Static(AwsCredentials),
-    Dynamic {
-        source: DynamicCredentialSource,
-        cache: RwLock<Option<AwsCredentials>>,
-        refresh_lock: Mutex<()>,
-        refresh_margin_secs: i64,
-        refresh_count: AtomicU64,
-    },
+    Dynamic(Arc<Dynamic>),
+}
+
+struct Dynamic {
+    source: Arc<DynamicCredentialSource>,
+    cache: RwLock<Option<AwsCredentials>>,
+    refresh: Mutex<Refresh>,
+    fetch_ended: Condvar,
+    refresh_margin_secs: i64,
+    refresh_pause: Duration,
+    refresh_count: AtomicU64,
+}
+
+/// The running fetch and the outcome of the last one. Never locked while a fetch runs.
+#[derive(Default)]
+struct Refresh {
+    /// Fetches started so far.
+    started: u64,
+    /// The process whose fetch is running. A forked child copies this but not the thread that
+    /// would clear it, so it only counts in the process that set it.
+    running_in: Option<u32>,
+    last: Option<Ended>,
+}
+
+struct Ended {
+    at: Instant,
+    failure: Option<Failure>,
+}
+
+/// Why a fetch failed, for the callers that waited for it and for the log.
+#[derive(Clone)]
+struct Failure {
+    why: String,
+    retryable: bool,
+}
+
+impl Refresh {
+    fn is_running(&self) -> bool {
+        self.running_in == Some(std::process::id())
+    }
+
+    fn ended_within(&self, pause: Duration) -> Option<&Ended> {
+        self.last.as_ref().filter(|last| last.at.elapsed() < pause)
+    }
+}
+
+impl Failure {
+    /// Leaves out what the endpoint sent, which can hold a secret, and its URL, which can hold the
+    /// id that ECS hands out credentials for.
+    fn new(err: &S3Error) -> Self {
+        let why = match err {
+            S3Error::Http(e) if e.is_timeout() => "the credential endpoint timed out",
+            S3Error::Http(e) if e.is_connect() => "cannot connect to the credential endpoint",
+            S3Error::Http(_) => "the request to the credential endpoint failed",
+            // Our own words come before the first ": ", the endpoint's after it.
+            S3Error::Config(msg) => msg.split(": ").next().unwrap_or_default(),
+            _ => "credential fetch failed",
+        };
+        Self { why: why.to_string(), retryable: err.is_retryable() }
+    }
+}
+
+impl From<Failure> for S3Error {
+    fn from(f: Failure) -> Self {
+        if f.retryable {
+            // The caller that fetched got a `reqwest::Error`, which cannot be cloned. This is
+            // retried the same way.
+            S3Error::Status { status: 503, key: "credential endpoint".into(), body: f.why }
+        } else {
+            S3Error::Config(f.why)
+        }
+    }
+}
+
+/// A fetch in progress. Others wait for it to end, so dropping it ends it too, as a failure: the
+/// fetch panicked, or its thread could not start.
+struct Fetch {
+    /// Weak, so that a hanging background fetch doesn't keep the secrets of a dropped provider.
+    provider: Weak<Dynamic>,
+    failure: Option<Failure>,
+}
+
+impl Fetch {
+    /// `background` means that the cached credentials still work, so an older answer (a stale
+    /// metadata service) must not replace them.
+    fn end(mut self, result: &Result<AwsCredentials, S3Error>, background: bool) {
+        self.failure = result.as_ref().err().map(Failure::new);
+        let (Some(provider), Ok(fresh)) = (self.provider.upgrade(), result) else {
+            return;
+        };
+        let mut cache = provider.cache.write().unwrap_or_else(|e| e.into_inner());
+        let cached_until = cache.as_ref().and_then(|c| c.expires_at);
+        let older = fresh.expires_at.is_some() && fresh.expires_at < cached_until;
+        if !(background && older) {
+            *cache = Some(fresh.clone());
+        }
+        drop(cache);
+        provider.refresh_count.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Fetch {
+    fn drop(&mut self) {
+        let Some(provider) = self.provider.upgrade() else {
+            return;
+        };
+        let mut refresh = provider.lock_refresh();
+        refresh.running_in = None;
+        refresh.last = Some(Ended { at: Instant::now(), failure: self.failure.take() });
+        drop(refresh);
+        provider.fetch_ended.notify_all();
+    }
+}
+
+impl Dynamic {
+    fn lock_refresh(&self) -> MutexGuard<'_, Refresh> {
+        self.refresh.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Cached credentials for which `usable` holds.
+    fn cached(&self, usable: impl FnOnce(&AwsCredentials) -> bool) -> Option<AwsCredentials> {
+        let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
+        cache.as_ref().filter(|c| usable(c)).cloned()
+    }
+
+    fn start_fetch(self: &Arc<Self>, refresh: &mut Refresh) -> Fetch {
+        refresh.started += 1;
+        refresh.running_in = Some(std::process::id());
+        Fetch {
+            provider: Arc::downgrade(self),
+            failure: Some(Failure { why: "credential fetch did not finish".into(), retryable: false }),
+        }
+    }
+
+    /// Credentials that need no waiting. Refreshes them in the background if they expire soon.
+    fn ready(self: &Arc<Self>) -> Option<AwsCredentials> {
+        let now = Utc::now();
+        if let Some(c) = self.cached(|c| c.is_valid_at(now, self.refresh_margin_secs)) {
+            return Some(c);
+        }
+        let c = self.cached(|c| c.is_valid_at(now, 0))?;
+        self.refresh_in_background();
+        Some(c)
+    }
+
+    fn refresh_in_background(self: &Arc<Self>) {
+        let mut refresh = self.lock_refresh();
+        if refresh.is_running() || refresh.ended_within(self.refresh_pause).is_some() {
+            return;
+        }
+        let fetch = self.start_fetch(&mut refresh);
+        drop(refresh);
+        let source = Arc::clone(&self.source);
+        // A thread for this one attempt: a long-lived one would be missing in a forked child. If it
+        // can't start, dropping `fetch` ends the attempt and a request after the pause tries again.
+        let spawned = std::thread::Builder::new().name("litebucket-creds".into()).spawn(move || {
+            let result = fetch_credentials(&source);
+            if let Err(e) = &result {
+                let why = Failure::new(e).why;
+                tracing::warn!(why, "credential refresh failed; the current ones are used until they expire");
+            }
+            fetch.end(&result, true);
+        });
+        if let Err(error) = spawned {
+            tracing::warn!(%error, "cannot start a thread to refresh credentials");
+        }
+    }
+
+    /// Waits for a fetch by another caller, or makes one, until `usable` finds credentials.
+    fn wait_or_fetch(
+        self: &Arc<Self>,
+        usable: impl Fn(&Refresh) -> Option<AwsCredentials>,
+    ) -> Result<AwsCredentials, S3Error> {
+        let mut refresh = self.lock_refresh();
+        let asked_at = refresh.started;
+        loop {
+            if let Some(c) = usable(&refresh) {
+                return Ok(c);
+            }
+            if refresh.is_running() {
+                refresh = self.fetch_ended.wait(refresh).unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+            // A failure is shared only if that fetch began after this call.
+            let failure = refresh.last.as_ref().and_then(|last| last.failure.clone());
+            match failure {
+                Some(f) if refresh.started > asked_at => return Err(f.into()),
+                _ => break,
+            }
+        }
+        let fetch = self.start_fetch(&mut refresh);
+        drop(refresh);
+        let result = fetch_credentials(&self.source);
+        fetch.end(&result, false);
+        result
+    }
+
+    fn get(self: &Arc<Self>) -> Result<AwsCredentials, S3Error> {
+        if let Some(c) = self.ready() {
+            return Ok(c);
+        }
+        self.wait_or_fetch(|refresh| {
+            // Expired by our clock, yet just handed out: our clock is off or the endpoint is behind.
+            // S3 decides, instead of every request fetching the same credentials again.
+            let just_fetched =
+                refresh.ended_within(self.refresh_pause).is_some_and(|last| last.failure.is_none());
+            let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+            // Expired secrets have no use, so don't keep them for as long as the endpoint is down.
+            drop(cache.take_if(|c| !just_fetched && !c.is_valid_at(Utc::now(), 0)));
+            cache.clone()
+        })
+    }
+
+    /// S3 rejected the cached credentials, so only a fetch that began after this call, or one that
+    /// brought different ones, will do.
+    fn force(self: &Arc<Self>) -> Result<AwsCredentials, S3Error> {
+        let asked_at = self.lock_refresh().started;
+        let rejected = self.cached(|_| true).map(|c| c.access_key.clone());
+        self.wait_or_fetch(|refresh| {
+            let fetched_since = !refresh.is_running()
+                && refresh.started > asked_at
+                && refresh.last.as_ref().is_some_and(|last| last.failure.is_none());
+            self.cached(|c| fetched_since || Some(&c.access_key) != rejected.as_ref())
+        })
+    }
 }
 
 /// Thread-safe, zero-bloat AWS credential provider shared across [`crate::S3Client`] and
@@ -377,7 +599,7 @@ impl CredentialProvider {
         }
     }
 
-    /// Dynamic IAM credential provider with singleflight refresh 5 minutes before expiry.
+    /// Dynamic IAM credential provider that refreshes in the background from 5 minutes before expiry.
     pub fn dynamic(source: DynamicCredentialSource) -> Result<Self, S3Error> {
         Self::dynamic_with_margin(source, DEFAULT_REFRESH_MARGIN_SECS)
     }
@@ -389,13 +611,15 @@ impl CredentialProvider {
     ) -> Result<Self, S3Error> {
         source.validate()?;
         Ok(Self {
-            inner: Arc::new(ProviderMode::Dynamic {
-                source,
+            inner: Arc::new(ProviderMode::Dynamic(Arc::new(Dynamic {
+                source: Arc::new(source),
                 cache: RwLock::new(None),
-                refresh_lock: Mutex::new(()),
+                refresh: Mutex::default(),
+                fetch_ended: Condvar::new(),
                 refresh_margin_secs: refresh_margin_secs.max(0),
+                refresh_pause: REFRESH_PAUSE,
                 refresh_count: AtomicU64::new(0),
-            }),
+            }))),
         })
     }
 
@@ -417,47 +641,23 @@ impl CredentialProvider {
 
     /// True if backed by a dynamic rotating IAM source (ECS / EKS IRSA / EC2 IMDSv2).
     pub fn is_dynamic(&self) -> bool {
-        matches!(*self.inner, ProviderMode::Dynamic { .. })
+        matches!(*self.inner, ProviderMode::Dynamic(_))
     }
 
     /// Number of dynamic credential fetches performed by this provider (observability/tests).
     pub fn refresh_count(&self) -> u64 {
         match &*self.inner {
             ProviderMode::Static(_) => 0,
-            ProviderMode::Dynamic { refresh_count, .. } => refresh_count.load(Ordering::Relaxed),
+            ProviderMode::Dynamic(d) => d.refresh_count.load(Ordering::Relaxed),
         }
     }
 
-    /// Return currently valid credentials, refreshing singleflight if missing or near expiry.
+    /// Return valid credentials. Waits only when there are none or they have expired; ones that
+    /// expire soon are returned at once and refreshed in the background.
     pub fn get_blocking(&self) -> Result<AwsCredentials, S3Error> {
         match &*self.inner {
             ProviderMode::Static(c) => Ok(c.clone()),
-            ProviderMode::Dynamic {
-                source,
-                cache,
-                refresh_lock,
-                refresh_margin_secs,
-                refresh_count,
-            } => {
-                let now = Utc::now();
-                if let Some(c) = cache.read().unwrap_or_else(|e| e.into_inner()).as_ref()
-                    && c.is_valid_at(now, *refresh_margin_secs)
-                {
-                    return Ok(c.clone());
-                }
-                let _guard = refresh_lock.lock().unwrap_or_else(|e| e.into_inner());
-                let now2 = Utc::now();
-                if let Some(c) = cache.read().unwrap_or_else(|e| e.into_inner()).as_ref()
-                    && c.is_valid_at(now2, *refresh_margin_secs)
-                {
-                    return Ok(c.clone());
-                }
-                let http = shared_imds_blocking_client()?;
-                let fresh = fetch_credentials_with_retries(http, source)?;
-                refresh_count.fetch_add(1, Ordering::Relaxed);
-                *cache.write().unwrap_or_else(|e| e.into_inner()) = Some(fresh.clone());
-                Ok(fresh)
-            }
+            ProviderMode::Dynamic(d) => d.get(),
         }
     }
 
@@ -466,20 +666,7 @@ impl CredentialProvider {
     pub fn force_refresh_blocking(&self) -> Result<AwsCredentials, S3Error> {
         match &*self.inner {
             ProviderMode::Static(c) => Ok(c.clone()),
-            ProviderMode::Dynamic {
-                source,
-                cache,
-                refresh_lock,
-                refresh_count,
-                ..
-            } => {
-                let _guard = refresh_lock.lock().unwrap_or_else(|e| e.into_inner());
-                let http = shared_imds_blocking_client()?;
-                let fresh = fetch_credentials_with_retries(http, source)?;
-                refresh_count.fetch_add(1, Ordering::Relaxed);
-                *cache.write().unwrap_or_else(|e| e.into_inner()) = Some(fresh.clone());
-                Ok(fresh)
-            }
+            ProviderMode::Dynamic(d) => d.force(),
         }
     }
 
@@ -487,17 +674,10 @@ impl CredentialProvider {
     pub async fn get_async(&self) -> Result<AwsCredentials, S3Error> {
         match &*self.inner {
             ProviderMode::Static(c) => Ok(c.clone()),
-            ProviderMode::Dynamic {
-                cache,
-                refresh_margin_secs,
-                ..
-            } => {
-                // Fast lock-free read check avoids `spawn_blocking` on 99.99% of S3 requests!
-                let now = Utc::now();
-                if let Some(c) = cache.read().unwrap_or_else(|e| e.into_inner()).as_ref()
-                    && c.is_valid_at(now, *refresh_margin_secs)
-                {
-                    return Ok(c.clone());
+            ProviderMode::Dynamic(d) => {
+                // Avoids `spawn_blocking` on 99.99% of S3 requests!
+                if let Some(c) = d.ready() {
+                    return Ok(c);
                 }
                 let me = self.clone();
                 tokio::task::spawn_blocking(move || me.get_blocking())
@@ -535,10 +715,8 @@ pub fn is_expired_token_error(err: &S3Error) -> bool {
     }
 }
 
-fn fetch_credentials_with_retries(
-    http: &reqwest::blocking::Client,
-    source: &DynamicCredentialSource,
-) -> Result<AwsCredentials, S3Error> {
+fn fetch_credentials(source: &DynamicCredentialSource) -> Result<AwsCredentials, S3Error> {
+    let http = shared_imds_blocking_client()?;
     let mut last_err = None;
     for attempt in 0..3u32 {
         match fetch_credentials_once(http, source) {
@@ -995,5 +1173,304 @@ mod tests {
             region: "us-east-1".into(),
         };
         assert!(bad_sts.validate().is_err());
+    }
+
+    /// The JSON of the `n`-th credentials, valid for `ttl_s` seconds from now.
+    fn answer(n: u64, ttl_s: i64) -> (u16, String) {
+        let exp = Utc::now() + chrono::Duration::seconds(ttl_s);
+        let body = serde_json::json!({
+            "AccessKeyId": format!("KEY_{n}"),
+            "SecretAccessKey": format!("SECRET_{n}"),
+            "Token": format!("TOKEN_{n}"),
+            "Expiration": exp.to_rfc3339(),
+        });
+        (200, body.to_string())
+    }
+
+    /// A provider with the usual 300 s margin. `reply(n)` answers its `n`-th request, from 1.
+    fn provider(
+        pause: Duration,
+        reply: impl Fn(u64) -> (u16, String) + Send + Sync + 'static,
+    ) -> (CredentialProvider, Arc<AtomicU64>) {
+        let requests = Arc::new(AtomicU64::new(0));
+        let seen = Arc::clone(&requests);
+        let url = spawn_http_mock(move |_, _| reply(seen.fetch_add(1, Ordering::SeqCst) + 1));
+        let source =
+            DynamicCredentialSource::EcsContainer { url, auth_token: None, auth_token_file: None };
+        let mut provider = CredentialProvider::dynamic(source).unwrap();
+        match Arc::get_mut(&mut provider.inner) {
+            Some(ProviderMode::Dynamic(d)) => Arc::get_mut(d).unwrap().refresh_pause = pause,
+            _ => unreachable!(),
+        }
+        (provider, requests)
+    }
+
+    fn dynamic(p: &CredentialProvider) -> &Arc<Dynamic> {
+        match &*p.inner {
+            ProviderMode::Dynamic(d) => d,
+            ProviderMode::Static(_) => unreachable!(),
+        }
+    }
+
+    const LONG: Duration = Duration::from_secs(600);
+
+    fn key(p: &CredentialProvider) -> String {
+        p.get_blocking().unwrap().access_key.clone()
+    }
+
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(10), "timed out: {what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// 16 threads call `f` at once.
+    fn sixteen<T: Send>(f: impl Fn() -> T + Sync) -> Vec<T> {
+        let start = std::sync::Barrier::new(16);
+        std::thread::scope(|s| {
+            let threads: Vec<_> = (0..16)
+                .map(|_| {
+                    s.spawn(|| {
+                        start.wait();
+                        f()
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        })
+    }
+
+    #[test]
+    fn a_failing_endpoint_fails_no_one_while_the_credentials_still_work() {
+        let (p, requests) = provider(LONG, |n| match n {
+            1 => answer(1, 60),
+            _ => (500, "down".into()),
+        });
+        assert_eq!(key(&p), "KEY_1");
+        dynamic(&p).lock_refresh().last = None;
+        assert!(sixteen(|| key(&p)).iter().all(|k| k == "KEY_1"));
+        wait_until("the attempt ends", || !dynamic(&p).lock_refresh().is_running());
+        assert!(sixteen(|| key(&p)).iter().all(|k| k == "KEY_1"));
+        assert_eq!(requests.load(Ordering::SeqCst), 1 + 3, "one attempt of three tries, then a pause");
+    }
+
+    #[test]
+    fn a_hanging_endpoint_delays_no_one_while_the_credentials_still_work() {
+        let (p, requests) = provider(Duration::ZERO, |n| {
+            if n > 1 {
+                std::thread::sleep(Duration::from_secs(3));
+            }
+            answer(n, 60)
+        });
+        assert_eq!(key(&p), "KEY_1");
+        let start = Instant::now();
+        assert!(sixteen(|| key(&p)).iter().all(|k| k == "KEY_1"));
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        assert_eq!(rt.block_on(p.get_async()).unwrap().access_key, "KEY_1");
+        assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+        wait_until("the attempt reaches the endpoint", || requests.load(Ordering::SeqCst) == 2);
+
+        // The provider is dropped while the attempt hangs. Its secrets must not wait for that.
+        let cached = Arc::downgrade(dynamic(&p));
+        drop(p);
+        assert!(cached.upgrade().is_none());
+    }
+
+    #[test]
+    fn new_credentials_replace_the_old_ones_in_the_background() {
+        let (p, requests) = provider(Duration::ZERO, |n| answer(n, if n == 1 { 60 } else { 3600 }));
+        assert_eq!(key(&p), "KEY_1");
+        assert_eq!(key(&p), "KEY_1", "served while the refresh runs");
+        wait_until("the new credentials arrive", || key(&p) == "KEY_2");
+        sixteen(|| assert_eq!(key(&p), "KEY_2"));
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        wait_until("it is counted", || p.refresh_count() == 2);
+    }
+
+    #[test]
+    fn unchanged_credentials_are_asked_for_again_only_after_the_pause() {
+        let (p, requests) = provider(LONG, |_| answer(1, 60));
+        key(&p);
+        sixteen(|| key(&p));
+        assert_eq!(requests.load(Ordering::SeqCst), 1, "just fetched");
+        dynamic(&p).lock_refresh().last = None; // the pause is over
+        sixteen(|| key(&p));
+        wait_until("one more attempt", || p.refresh_count() == 2);
+        sixteen(|| key(&p));
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_background_answer_that_expires_sooner_is_not_used() {
+        let (p, _) = provider(Duration::ZERO, |n| answer(n, if n == 1 { 60 } else { -60 }));
+        assert_eq!(key(&p), "KEY_1");
+        key(&p);
+        wait_until("the stale answer arrives", || p.refresh_count() >= 2);
+        assert_eq!(key(&p), "KEY_1");
+    }
+
+    #[test]
+    fn expired_credentials_are_fetched_by_one_caller_for_all() {
+        let (p, requests) = provider(Duration::ZERO, |n| {
+            std::thread::sleep(Duration::from_millis(200));
+            answer(n, if n == 1 { 1 } else { 3600 })
+        });
+        assert_eq!(key(&p), "KEY_1");
+        std::thread::sleep(Duration::from_millis(1100));
+        assert!(sixteen(|| key(&p)).iter().all(|k| k == "KEY_2"));
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_failure_after_expiry_is_shared_and_the_expired_secret_is_dropped() {
+        let (p, requests) = provider(Duration::ZERO, |n| match n {
+            1 => answer(1, 1),
+            _ => {
+                std::thread::sleep(Duration::from_millis(100));
+                (500, "SECRET_IN_BODY".into())
+            }
+        });
+        assert_eq!(key(&p), "KEY_1");
+        std::thread::sleep(Duration::from_millis(1100));
+        let errors = sixteen(|| p.get_blocking().unwrap_err().to_string());
+        assert!(errors.iter().all(|e| e.contains("returned HTTP 500")), "{errors:?}");
+        let shared = errors.iter().filter(|e| !e.contains("SECRET_IN_BODY")).count();
+        assert!(shared >= 14, "{errors:?}");
+        // Callers that came during the first attempt share a second one: 2 attempts, 3 tries each.
+        assert!(requests.load(Ordering::SeqCst) <= 1 + 6);
+        assert!(dynamic(&p).cached(|_| true).is_none());
+    }
+
+    #[test]
+    fn callers_that_find_expired_credentials_wait_for_the_running_background_fetch() {
+        let (p, requests) = provider(Duration::ZERO, |n| {
+            if n == 2 {
+                std::thread::sleep(Duration::from_secs(3));
+            }
+            answer(n, if n == 1 { 2 } else { 3600 })
+        });
+        assert_eq!(key(&p), "KEY_1");
+        assert_eq!(key(&p), "KEY_1", "starts the refresh");
+        std::thread::sleep(Duration::from_millis(2100));
+        assert!(sixteen(|| key(&p)).iter().all(|k| k == "KEY_2"));
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+    }
+
+    /// Our clock is ahead, or the metadata service hands out old credentials during an outage.
+    #[test]
+    fn credentials_that_arrive_expired_are_left_for_s3_to_judge() {
+        let (p, requests) = provider(LONG, |n| answer(n, -60));
+        assert!(sixteen(|| key(&p)).iter().all(|k| k == "KEY_1"));
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert_eq!(p.force_refresh_blocking().unwrap().access_key, "KEY_2");
+        assert_eq!(key(&p), "KEY_2");
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn credentials_without_an_expiry_are_replaced_only_when_s3_rejects_them() {
+        let (p, requests) = provider(Duration::ZERO, |n| {
+            (200, format!(r#"{{"AccessKeyId":"KEY_{n}","SecretAccessKey":"S"}}"#))
+        });
+        assert!(sixteen(|| key(&p)).iter().all(|k| k == "KEY_1"));
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert_eq!(p.force_refresh_blocking().unwrap().access_key, "KEY_2");
+        assert_eq!(key(&p), "KEY_2");
+    }
+
+    #[test]
+    fn requests_rejected_together_share_the_forced_refresh() {
+        let (p, requests) = provider(Duration::ZERO, |n| {
+            std::thread::sleep(Duration::from_millis(500));
+            answer(if n < 3 { 1 } else { n }, 3600)
+        });
+        assert_eq!(key(&p), "KEY_1");
+        // The endpoint has nothing new yet: a caller that came during the first fetch wants its own.
+        assert!(sixteen(|| p.force_refresh_blocking().unwrap()).len() == 16);
+        assert!(requests.load(Ordering::SeqCst) <= 1 + 2);
+        let before = requests.load(Ordering::SeqCst);
+        let keys = sixteen(|| p.force_refresh_blocking().unwrap().access_key.clone());
+        assert!(keys.iter().all(|k| k != "KEY_1"), "{keys:?}");
+        assert_eq!(requests.load(Ordering::SeqCst), before + 1);
+    }
+
+    #[test]
+    fn a_fetch_that_never_ran_or_belongs_to_the_parent_process_blocks_no_one() {
+        let (p, requests) = provider(Duration::ZERO, |n| answer(n, 3600));
+        // The thread could not start, or panicked.
+        let fetch = dynamic(&p).start_fetch(&mut dynamic(&p).lock_refresh());
+        drop(fetch);
+        assert_eq!(key(&p), "KEY_1");
+        // A fork while the parent was fetching: the child has the mark but not the thread.
+        dynamic(&p).lock_refresh().running_in = Some(std::process::id() + 1);
+        *dynamic(&p).cache.write().unwrap() = None;
+        assert_eq!(key(&p), "KEY_2");
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_logged_failure_never_holds_what_the_endpoint_sent() {
+        for reply in [
+            (500, "SECRET".to_string()),
+            (201, answer(1, 60).1),
+            (200, "\"SECRET\"".to_string()),
+            (200, r#"{"AccessKeyId":"SECRET","SecretAccessKey":["SECRET"]}"#.to_string()),
+            (200, r#"{"AccessKeyId":"SECRET","SecretAccessKey":""}"#.to_string()),
+        ] {
+            let (p, _) = provider(Duration::ZERO, move |_| reply.clone());
+            let why = Failure::new(&p.get_blocking().unwrap_err()).why;
+            assert!(!why.is_empty() && !why.contains("SECRET"), "{why}");
+        }
+        let source = DynamicCredentialSource::EcsContainer {
+            url: "http://127.0.0.1:1/v2/credentials/TASK_ID".into(),
+            auth_token: None,
+            auth_token_file: None,
+        };
+        let refused = CredentialProvider::dynamic(source).unwrap().get_blocking().unwrap_err();
+        assert!(refused.is_retryable());
+        let shared = S3Error::from(Failure::new(&refused));
+        assert!(shared.is_retryable(), "{shared}");
+        assert!(!shared.to_string().contains("TASK_ID"), "{shared}");
+    }
+
+    /// The whole path, through both clients: a request near expiry, and one that S3 answers with
+    /// `403 ExpiredToken` because our clock is behind.
+    #[test]
+    fn both_clients_read_through_a_dead_endpoint_and_recover_from_expired_token() {
+        let s3 = spawn_http_mock(|_, req| {
+            if req.contains("TOKEN_2") {
+                (403, "<Error><Code>ExpiredToken</Code></Error>".into())
+            } else {
+                (200, "body".into())
+            }
+        });
+        let mut config = crate::S3Config::local_dev();
+        config.endpoint = s3;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        for blocking in [true, false] {
+            let (p, requests) = provider(Duration::ZERO, |n| match n {
+                1 => answer(1, 60),
+                2..=4 => (500, "down".into()),
+                5 => answer(2, 3600),
+                _ => answer(3, 3600),
+            });
+            let read = || {
+                if blocking {
+                    let c = crate::BlockingS3Client::with_credential_provider(config.clone(), p.clone());
+                    c.unwrap().get_object("k").map(|o| o.body)
+                } else {
+                    let c = crate::S3Client::with_credential_provider(config.clone(), p.clone());
+                    rt.block_on(async { c.unwrap().get_object("k").await.map(|o| o.body) })
+                }
+            };
+            while p.refresh_count() < 2 {
+                assert_eq!(&read().unwrap()[..], b"body");
+            }
+            assert_eq!(&read().unwrap()[..], b"body", "recovers from ExpiredToken");
+            assert_eq!(key(&p), "KEY_3");
+            assert_eq!(requests.load(Ordering::SeqCst), 6);
+        }
     }
 }
