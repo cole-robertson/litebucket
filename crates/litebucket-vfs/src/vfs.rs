@@ -1811,6 +1811,8 @@ struct DbInner {
     lease_held_until: Option<Instant>,
     lease_etag: Option<String>,
     lease_epoch: u64,
+    /// The epoch that our last claim wrote, whether or not it was in time to be used.
+    last_claim_epoch: u64,
     /// True while `poll_write_lease_unlocked` is actively draining & handing off `write_lock.json`
     /// to another peer. Local writers immediately return `SQLITE_BUSY` so they cannot re-claim
     /// the lease or commit new `staged_pages` mid-handoff.
@@ -11099,6 +11101,7 @@ fn try_claim_or_request_yield(
     node_id: &str,
     advertise_addr: Option<&str>,
     ttl_ms: i64,
+    last_claim: u64,
 ) -> LeaseClaim {
     let now = Utc::now().timestamp_millis();
     let addr_opt = advertise_addr.map(|s| s.to_string());
@@ -11141,28 +11144,27 @@ fn try_claim_or_request_yield(
                 };
             };
 
-            // Already handed off to us (with NO pending yield request from another peer),
-            // or free, or expired (e.g., old container SIGKILLed)!
-            let own_without_pending_yield = rec.owner == node_id
-                && rec
-                    .yield_to
-                    .as_deref()
-                    .map(|t| t == node_id)
-                    .unwrap_or(true);
-            if own_without_pending_yield || rec.owner.is_empty() || rec.expires_at_ms <= now {
+            // Ours (handed off to us), or free, or expired (e.g., old container SIGKILLed)!
+            // Another peer may want it back already. Its wish stays in the record, so
+            // `poll_write_lease_unlocked` hands the lease on once we had our turn. We get one: on a slow
+            // network a claim can be over before it is used, and claiming again would never end.
+            let ours = rec.owner == node_id;
+            let wanted = rec.yield_to.as_deref().is_some_and(|peer| peer != node_id);
+            let had_our_turn = ours && wanted && rec.epoch == last_claim;
+            if (ours && !had_our_turn) || rec.owner.is_empty() || rec.expires_at_ms <= now {
                 let next_epoch = rec.epoch.saturating_add(1);
                 let claimed = WriteLockRecord {
                     owner: node_id.to_string(),
                     epoch: next_epoch,
                     expires_at_ms: now + ttl_ms,
-                    yield_to: None,
+                    yield_to: rec.yield_to.filter(|peer| ours && peer != node_id),
                     owner_addr: addr_opt,
                 };
                 match s3.put_if_match(lock_key, serde_json::to_vec(&claimed).unwrap(), &obj.etag) {
                     Ok(etag) => LeaseClaim::Claimed {
                         etag,
                         epoch: next_epoch,
-                        clean: own_without_pending_yield || rec.owner.is_empty(),
+                        clean: ours || rec.owner.is_empty(),
                     },
                     Err(S3Error::PreconditionFailed(_)) => LeaseClaim::Busy {
                         owner_id: None,
@@ -11170,9 +11172,7 @@ fn try_claim_or_request_yield(
                     },
                     Err(_) => LeaseClaim::Error,
                 }
-            } else if rec.owner == node_id {
-                // Another peer wrote `yield_to = Some(peer)` onto our lease: DO NOT overwrite
-                // `yield_to`! Return Busy so `poll_write_lease_unlocked` completes the handoff.
+            } else if ours {
                 LeaseClaim::Busy {
                     owner_id: Some(rec.owner),
                     owner_addr: sanitize_owner_addr(rec.owner_addr),
@@ -11180,8 +11180,10 @@ fn try_claim_or_request_yield(
             } else {
                 let owner_id = Some(rec.owner.clone());
                 let owner_addr = sanitize_owner_addr(rec.owner_addr.clone());
-                // Another live container currently owns the lease: request cooperative handoff!
-                if rec.yield_to.as_deref() != Some(node_id) {
+                // Another live container currently owns the lease: request cooperative handoff! Unless
+                // somebody else waits already: writing over its wish changes the record, and the owner
+                // could hardly claim or hand it on while two of us do that.
+                if rec.yield_to.is_none() {
                     rec.yield_to = Some(node_id.to_string());
                     let _ = s3.put_if_match(lock_key, serde_json::to_vec(&rec).unwrap(), &obj.etag);
                 }
@@ -11623,10 +11625,13 @@ fn ensure_write_lease_unlocked(
     };
 
     let req_started = Instant::now();
-    match try_claim_or_request_yield(&s3, &lock_key, &node_id, advertise_addr.as_deref(), ttl_ms) {
+    let last_claim = inner.lock().last_claim_epoch;
+    match try_claim_or_request_yield(&s3, &lock_key, &node_id, advertise_addr.as_deref(), ttl_ms, last_claim) {
         LeaseClaim::Claimed { etag, epoch, clean } => {
-            if !clean {
-                inner.lock().unclean_takeover = true;
+            {
+                let mut g = inner.lock();
+                g.last_claim_epoch = epoch;
+                g.unclean_takeover |= !clean;
             }
             if prev_lock >= ffi::SQLITE_LOCK_SHARED {
                 // This connection ALREADY holds `SHARED` (or `RESERVED`) — e.g., an autocommit
@@ -13162,6 +13167,7 @@ impl DbInner {
             lease_held_until: None,
             lease_etag: None,
             lease_epoch: 0,
+            last_claim_epoch: 0,
             yielding: false,
             last_write_at: None,
             last_activity_at: Instant::now(),
@@ -16259,6 +16265,7 @@ fn open_dynamic_uri_state(
         lease_held_until: None,
         lease_etag: None,
         lease_epoch: 0,
+        last_claim_epoch: 0,
         yielding: false,
         last_write_at: None,
         last_activity_at: Instant::now(),
@@ -19375,7 +19382,8 @@ mod tests {
             .expect_err("HIGH-6: truncated unencrypted page must error instead of zero-padding");
         assert!(matches!(short_err, VfsError::Ltx(LtxError::BadPageSize { .. })));
 
-        // CRIT-2: try_claim_or_request_yield MUST NOT overwrite pending `yield_to` when `owner == node_id`
+        // CRIT-2: try_claim_or_request_yield takes a lease that is ours, but MUST NOT overwrite a
+        // pending `yield_to`
         let store = Arc::new(MemStore::default());
         let lock_rec = WriteLockRecord {
             owner: "node-a".into(),
@@ -19394,10 +19402,11 @@ mod tests {
             "node-a",
             None,
             5_000,
+            0,
         );
         assert!(
-            matches!(claim, LeaseClaim::Busy { .. }),
-            "CRIT-2: self-claim while yield_to=Some(peer) must return Busy"
+            matches!(claim, LeaseClaim::Claimed { epoch: 4, clean: true, .. }),
+            "CRIT-2: self-claim while yield_to=Some(peer) must succeed"
         );
         let stored: WriteLockRecord =
             serde_json::from_slice(&store.get_object("crit2/write_lock.json").unwrap().body).unwrap();
