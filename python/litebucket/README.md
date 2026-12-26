@@ -69,6 +69,7 @@ async def lifespan(app: FastAPI):
     with app.state.db as db:
         db.execute("CREATE TABLE IF NOT EXISTS notes (text TEXT)")
     yield
+    # Stop your own threads that write first. What they commit after the flush is not covered by it.
     litebucket.flush_staged()  # after the last request, before uvicorn ends the process
 
 

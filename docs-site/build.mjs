@@ -486,7 +486,7 @@ ${table(['Server', 'By itself', 'What you add'], [
   [`Falcon, with and without Rails`, `yes`, `&ndash;`],
   [`Solid Queue`, `yes`, `Its processes get 5 seconds to stop. If your jobs run longer, raise <code>SolidQueue.shutdown_timeout</code>, and give your container at least as much time.`],
   [`gunicorn with <code>sync</code> or <code>gthread</code> workers`, `yes`, `&ndash;`],
-  [`uvicorn, and gunicorn with uvicorn workers`, `<strong>no</strong>`, `Call <code>litebucket.flush_staged()</code> at the end of the app's lifespan (<a href="https://github.com/cole-robertson/litebucket/blob/main/python/litebucket/README.md#fastapi-upload-the-last-commits-at-shutdown">example</a>).`],
+  [`uvicorn, and gunicorn with uvicorn workers`, `<strong>no</strong>`, `Stop your own threads that write first, then call <code>litebucket.flush_staged()</code> at the end of the app's lifespan (<a href="https://github.com/cole-robertson/litebucket/blob/main/python/litebucket/README.md#fastapi-upload-the-last-commits-at-shutdown">example</a>).`],
   [`Node.js`, `<strong>no</strong>`, `Handle <code>SIGTERM</code>: <code>server.close()</code> or <code>process.exit(0)</code>. Without a handler, Node ends at once.`],
   [`Your own Rust program`, `<strong>no</strong>`, `Handle <code>SIGTERM</code> and return from <code>main</code> or call <code>process::exit</code>.`],
   [`<code>litebucket replicate</code>, <code>litebucket-replicate</code>`, `yes`, `&ndash;`],
