@@ -21,10 +21,12 @@ struct Bucket {
     etags: AtomicUsize,
     /// The keys of the objects that somebody read, or tried to.
     reads: Mutex<Vec<String>>,
-    /// With 1, no commit gets through. With 2, nothing can be read.
+    /// With 1, no commit gets through.
     is_down: AtomicUsize,
     /// Runs once, right before the next commit is uploaded.
     before_a_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Everything is deleted right after this thread has listed the commits the next time.
+    empty_after_a_listing: Mutex<Option<std::thread::ThreadId>>,
 }
 
 impl Bucket {
@@ -45,9 +47,6 @@ impl BlockingObjectStore for Bucket {
     }
     fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
         self.reads.lock().unwrap().push(key.into());
-        if self.is_down.load(SeqCst) == 2 {
-            return Err(S3Error::Status { status: 503, key: key.into(), body: "SlowDown".into() });
-        }
         let found = self.objects.lock().unwrap().get(key).cloned();
         found.map(|(body, etag)| ObjectData { body, etag }).ok_or_else(|| S3Error::NotFound(key.into()))
     }
@@ -77,9 +76,14 @@ impl BlockingObjectStore for Bucket {
         Ok(())
     }
     fn list_prefix(&self, prefix: &str) -> Result<Vec<ListedObject>, S3Error> {
-        let objects = self.objects.lock().unwrap();
+        let mut objects = self.objects.lock().unwrap();
         let found = objects.iter().filter(|(key, _)| key.starts_with(prefix));
-        Ok(found.map(|(k, (b, e))| ListedObject { key: k.clone(), size: b.len() as u64, etag: e.clone() }).collect())
+        let found = found.map(|(k, (b, e))| ListedObject { key: k.clone(), size: b.len() as u64, etag: e.clone() }).collect();
+        let me = std::thread::current().id();
+        if prefix.ends_with("/ltx/") && self.empty_after_a_listing.lock().unwrap().take_if(|by| *by == me).is_some() {
+            objects.clear();
+        }
+        Ok(found)
     }
     fn metrics_snapshot(&self) -> S3MetricsSnapshot {
         litebucket_cas::S3Metrics::default().snapshot()
@@ -964,7 +968,7 @@ fn an_empty_database_after_an_unlucky_version() {
     push_and(&bucket, 1, 9, USUAL, &more);
     let mut o = opts(SyncMode::Strict, false);
     o.refresh_interval_ms = 0;
-    let app = open(&bucket, o.clone());
+    let app = open(&bucket, o);
     assert_eq!(tables(app.conn()), night(1, 9, ""));
     // Each replacement shifts by the same. So after the second one, the version and the shift make -5.
     push_and(&bucket, 2, 9, USUAL, &format!("{more} PRAGMA schema_version = 100"));
@@ -973,30 +977,16 @@ fn an_empty_database_after_an_unlucky_version() {
     push_and(&bucket, 3, 9, USUAL, &format!("{more} PRAGMA schema_version = {}", shift.wrapping_mul(2).wrapping_add(5).wrapping_neg() as i32));
     assert_eq!((tables(app.conn()), schema_version(app.conn()) as i32), (night(3, 9, ""), -5));
 
-    // It has to load the database again, and can't. When it can, there is nothing left.
-    o.retain_txids = 1;
-    let other = open(&bucket, o);
-    for _ in 0..3 {
-        other.conn().execute_batch(A_COMMIT).unwrap();
-    }
-    other.compact_and_gc().unwrap();
-    drop(other);
-    app.conn().busy_timeout(Duration::from_millis(100)).unwrap();
-    bucket.is_down.store(2, SeqCst);
-    assert!(app.conn().execute_batch("SELECT * FROM orders").is_err());
-    bucket.objects.lock().unwrap().clear();
-    bucket.is_down.store(0, SeqCst);
-    wait_until("it has seen that", || {
-        app.conn().execute_batch("SELECT * FROM orders").is_err_and(|e| e.to_string().contains("no such table: orders"))
-    });
+    empty_while_open(&bucket, &app, "SELECT * FROM orders");
     for table in USUAL {
         app.conn().execute_batch(&format!("CREATE TABLE {table}(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO {table} VALUES (1, 'new')")).unwrap();
     }
     the_bucket_has(&bucket, 3, "ok | new x1 | new x1 | new x1");
 }
 
-/// The database is deleted while the app has it open, and the app loads the empty bucket: it has to load
-/// everything again, can't, and when it can, there is nothing left. It only runs this SQL.
+/// The database is deleted while the app has it open, and the app loads the empty bucket. It takes a moment like
+/// this one for that: the app looks for new commits and finds that it has to load everything again, and until it
+/// does, there is nothing left. An app that only finds no new commits keeps what it has. It only runs this SQL.
 fn empty_while_open(bucket: &Arc<Bucket>, app: &S3SqliteDb, sql: &str) {
     let mut o = opts(SyncMode::Strict, false);
     o.retain_txids = 1;
@@ -1006,16 +996,10 @@ fn empty_while_open(bucket: &Arc<Bucket>, app: &S3SqliteDb, sql: &str) {
     }
     other.compact_and_gc().unwrap();
     drop(other);
-    app.conn().busy_timeout(Duration::from_millis(100)).unwrap();
-    bucket.is_down.store(2, SeqCst);
-    assert!(app.conn().execute_batch(sql).is_err());
-    bucket.objects.lock().unwrap().clear();
-    bucket.is_down.store(0, SeqCst);
-    wait_until("it has seen that", || {
-        let _ = app.conn().execute_batch(sql);
-        app.current_txid() == 0
-    });
-    app.conn().busy_timeout(Duration::from_secs(5)).unwrap();
+    *bucket.empty_after_a_listing.lock().unwrap() = Some(std::thread::current().id());
+    let _ = app.conn().execute_batch(sql);
+    assert!(bucket.empty_after_a_listing.lock().unwrap().is_none(), "it has looked for new commits");
+    assert_eq!(app.current_txid(), 0, "it has loaded the empty bucket");
 }
 
 /// Where SQLite has its list of tables from, before the database is deleted and made again.
