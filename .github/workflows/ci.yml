@@ -72,6 +72,7 @@ jobs:
           --test multiprocess_os_chaos
           --test open_race
           --test own_leftover
+          --test paused_lease
           --test paused_writer
           --test publish_checked
           --test pull_over_old_file
