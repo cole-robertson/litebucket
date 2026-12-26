@@ -23172,7 +23172,7 @@ mod tests {
             fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
                 if self.enabled.load(Ordering::SeqCst) {
                     let n = self.puts.fetch_add(1, Ordering::SeqCst) + 1;
-                    if n == self.fail_on_put.load(Ordering::SeqCst) {
+                    if n >= self.fail_on_put.load(Ordering::SeqCst) {
                         return Err(S3Error::Status {
                             status: 503,
                             key: key.to_string(),
@@ -23203,7 +23203,7 @@ mod tests {
         let faulty = Arc::new(FailNthPutStore {
             inner: Arc::clone(&inner),
             puts: AtomicUsize::new(0),
-            fail_on_put: AtomicUsize::new(2), // 1st put = T1 drain succeeds, 2nd put = T2 fails!
+            fail_on_put: AtomicUsize::new(2), // 1st put = T1 drain succeeds, from the 2nd on = every try of T2 fails!
             enabled: AtomicBool::new(false),
         });
         let prefix = "batched-drain-t1-before-t2";
@@ -23222,7 +23222,7 @@ mod tests {
         db.conn().execute("INSERT INTO t VALUES (1, 't1-committed')", []).unwrap();
         assert!(db.state.inner.lock().has_staged());
 
-        // Enable fault injection: PUT #1 (T1 drain) succeeds, PUT #2 (T2 DDL) hits 503!
+        // Enable fault injection: PUT #1 (T1 drain) succeeds, every PUT after it (T2 DDL) hits 503!
         faulty.enabled.store(true, Ordering::SeqCst);
         let t2_res = db
             .conn()
