@@ -35,6 +35,9 @@ use parking_lot::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 #[path = "overlay.rs"]
 pub mod overlay;
 #[cfg(test)]
+#[path = "own_upload_tests.rs"]
+mod own_upload_tests;
+#[cfg(test)]
 #[path = "push_tests.rs"]
 mod push_tests;
 #[cfg(test)]
