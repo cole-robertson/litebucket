@@ -11794,6 +11794,11 @@ fn ensure_write_lease_unlocked(
                     Err(_) => return Err(no_answer()),
                 };
                 let mut g = inner.lock();
+                // An upload of ours has landed meanwhile, and may be all that the look has seen. The next try starts after it.
+                if g.current_txid != base_txid {
+                    release_tentative_writer(&mut g);
+                    return Err(ffi::SQLITE_BUSY);
+                }
                 let safety_ms = ((ttl_ms * 3) / 4).min(ttl_ms - 800).max(400) as u64;
                 let candidate = req_started + Duration::from_millis(safety_ms);
                 if g.yielding || candidate <= Instant::now() {

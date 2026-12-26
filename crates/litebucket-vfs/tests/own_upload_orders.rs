@@ -744,6 +744,64 @@ fn a_transaction_from_before_does_not_commit_on_the_old_state() {
     at_once(jobs);
 }
 
+/// Nobody else has written. A write claims the lease and looks for others while A's uploads land. What it sees is only
+/// A's own, so it must not lock A out, however long a query stays open. `queued`: another commit waits behind the first.
+#[test]
+fn a_look_that_sees_only_our_own_uploads_locks_nobody_out() {
+    let mut jobs: Vec<Box<dyn FnOnce() -> Option<String> + Send>> = Vec::new();
+    for queued in [false, true] {
+        for upload in ["found", "ordinary"] {
+            jobs.push(Box::new(move || {
+                let (bucket, node, a) = first(None);
+                let n = a.current_txid();
+                insert(a.conn(), "a").unwrap();
+                if upload == "found" {
+                    node.rule("put", ltx(n + 1), 1, Act::LoseAnswer);
+                    a.flush().unwrap_err();
+                }
+                if queued {
+                    insert(a.conn(), "b").unwrap();
+                }
+                lease_runs_out();
+                let conn = || {
+                    let c = a.open_pooled_conn().unwrap();
+                    c.busy_timeout(Duration::ZERO).unwrap();
+                    c
+                };
+                let (query, x, flusher) = (conn(), conn(), conn());
+                query.execute_batch("BEGIN; SELECT count(*) FROM t").unwrap();
+                // The upload lands, and its answer waits. Then the look, whose answer waits too. The upload is done first.
+                let (landed, answer) = node.hold(if upload == "found" { "range" } else { "put" }, ltx(n + 1), true);
+                let flush = std::thread::spawn(move || flusher.execute_batch("PRAGMA litebucket_flush"));
+                landed.recv_timeout(Duration::from_secs(10)).expect("the upload");
+                let (looked, seen) = node.hold("list", ltx(n), true);
+                let write = std::thread::spawn(move || (x.execute_batch("BEGIN IMMEDIATE").is_ok(), x));
+                looked.recv_timeout(Duration::from_secs(10)).expect("the look");
+                answer.send(()).unwrap();
+                flush.join().unwrap().unwrap();
+                seen.send(()).unwrap();
+                let (first_try, x) = write.join().unwrap();
+                let tries = (1..=20).find(|_| {
+                    std::thread::sleep(Duration::from_millis(5));
+                    first_try || x.execute_batch("BEGIN IMMEDIATE").is_ok()
+                });
+                let what = format!("{upload}, queued={queued}");
+                println!("\nRESULT only our own, {what}: first try {first_try}, then try {tries:?}, fenced {}", a.was_fenced());
+                if tries.is_none() {
+                    return Some(format!("{what}: locked while a query is open, and nobody else has written"));
+                }
+                x.execute_batch("INSERT INTO t (v) VALUES ('x')").unwrap();
+                query.execute_batch("COMMIT").unwrap();
+                x.execute_batch("COMMIT").unwrap();
+                a.flush().unwrap();
+                let expected = 2 + usize::from(queued);
+                (durable(&bucket).len() != expected).then(|| format!("{what}: rows are missing"))
+            }));
+        }
+    }
+    at_once(jobs);
+}
+
 /// A finds its upload and forgets the lease, which it still has in the bucket. C has asked for it meanwhile. Nobody
 /// waits longer than the lease lasts.
 #[test]
