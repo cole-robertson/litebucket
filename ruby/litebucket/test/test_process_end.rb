@@ -48,6 +48,19 @@ class ProcessEndTest < Minitest::Test
     assert_equal [1, 2], rows
   end
 
+  # The handler uploads what is there when it begins. Waiting until nothing is left to upload may take forever.
+  def test_a_thread_that_goes_on_writing_does_not_keep_the_process_from_ending
+    committed = run_app(<<~RUBY).first.to_i
+      LiteBucket.register!
+      db, n = open_db, 0
+      Thread.new { loop { add(db, n + 1); n += 1; sleep 0.005 } }
+      sleep 0.5
+      at_exit { say n }
+    RUBY
+    assert_operator committed, :>, 0
+    assert_empty (1..committed).to_a - rows
+  end
+
   def test_after_process_daemon_too
     run_app("LiteBucket.register!; Process.daemon(true, true); $app = Process.pid; add(open_db, 1)")
     assert_equal [1], rows
@@ -93,6 +106,7 @@ class ProcessEndTest < Minitest::Test
     app.close
     Timeout.timeout(60) { out.readlines(chomp: true) }
   ensure
+    Process.kill(:KILL, pid)
     Process.wait(pid)
   end
 
