@@ -1085,6 +1085,139 @@ fn an_app_that_made_its_tables_itself() {
     });
 }
 
+/// How the app's own number gets back to the one that SQLite was given.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Back {
+    /// The documented way to empty a database. Then it is built again, with one change less.
+    Reset,
+    /// `PRAGMA schema_version = n`
+    Pragma,
+    /// It doesn't. For comparison.
+    No,
+}
+
+fn root(conn: &Connection, table: &str) -> i64 {
+    conn.query_row("SELECT rootpage FROM sqlite_schema WHERE name = ?1", [table], |r| r.get(0)).unwrap()
+}
+
+/// The app makes other tables, and its number is the same as before. Returns the txid of the ones before.
+fn other_tables(app: &S3SqliteDb, back: Back, list: List) -> u64 {
+    let c = app.conn();
+    let (good, given, was) = (app.current_txid(), schema_version(c), root(c, "orders"));
+    let fill = |order: &[&str]| {
+        for t in order {
+            c.execute_batch(&format!("CREATE TABLE {t}(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO {t} VALUES (1, '{t} 5')")).unwrap();
+        }
+    };
+    if back == Back::Reset {
+        c.set_db_config(DbConfig::SQLITE_DBCONFIG_RESET_DATABASE, true).unwrap();
+        c.execute_batch("VACUUM").unwrap();
+        c.set_db_config(DbConfig::SQLITE_DBCONFIG_RESET_DATABASE, false).unwrap();
+        fill(&["orders", "users"]);
+        c.execute_batch(&format!("BEGIN; {} COMMIT", list.more())).unwrap();
+    } else {
+        c.execute_batch("DROP TABLE users; DROP TABLE orders; DROP TABLE prices").unwrap();
+        fill(&["prices", "users", "orders"]);
+        if root(c, "orders") == was {
+            c.execute_batch("DROP TABLE prices; DROP TABLE orders").unwrap();
+            fill(&["orders", "prices"]);
+        }
+        if back == Back::Pragma {
+            c.execute_batch(&format!("PRAGMA schema_version = {}", given as i32)).unwrap();
+        }
+    }
+    assert_ne!(root(c, "orders"), was);
+    assert_eq!(schema_version(c) == given, back != Back::No);
+    good
+}
+
+/// The app changes its tables, and its number doesn't count on but goes back. Then a `restore` brings the tables
+/// from before. The page 1 is the one that SQLite was given, but by now SQLite has another list for its number.
+#[test]
+fn the_apps_own_number_goes_back() {
+    let mut cases = Vec::new();
+    for back in [Back::Reset, Back::Pragma, Back::No] {
+        for mode in MODES {
+            for (lease, list) in [true, false].into_iter().flat_map(|lease| List::BOTH.map(|list| (lease, list))) {
+                // Whether it reads page 1 again before the restore.
+                cases.extend([false, true].map(|looks| (back, mode, lease, list, looks)));
+            }
+        }
+    }
+    all(cases, |(back, mode, lease, list, looks)| {
+        let bucket = Arc::new(Bucket::default());
+        push_and(&bucket, 1, 9, USUAL, &list.more());
+        list.check(&bucket);
+        let mut o = opts(mode, lease);
+        o.refresh_interval_ms = 0;
+        let app = open(&bucket, o);
+        assert_eq!(tables(app.conn()), night(1, 9, ""));
+        let good = other_tables(&app, back, list);
+        app.flush().unwrap();
+        app.release_write_lease();
+        let newer = |knows: u64| {
+            wait_until("it has the new one", || {
+                let _ = app.conn().execute_batch("SELECT * FROM sqlite_schema");
+                app.current_txid() > knows
+            });
+        };
+        if looks {
+            let knows = app.current_txid();
+            open(&bucket, opts(SyncMode::Strict, false)).conn().execute_batch(A_COMMIT).unwrap();
+            newer(knows);
+        }
+        let knows = app.current_txid();
+        restore_in_place_with_store(bucket.clone(), DB, good, None).unwrap();
+        newer(knows);
+        assert_eq!(tables(app.conn()), night(1, 9, ""));
+    });
+}
+
+/// The same, and the first thing that the app does after the `restore` is to write.
+#[test]
+fn the_apps_own_number_goes_back_and_it_writes() {
+    all(vec![Back::Reset, Back::Pragma, Back::No], |back| {
+        let bucket = Arc::new(Bucket::default());
+        push(&bucket, 1, 9, USUAL);
+        let mut o = opts(SyncMode::Strict, false);
+        o.refresh_interval_ms = 0;
+        let app = open(&bucket, o);
+        assert_eq!(tables(app.conn()), night(1, 9, ""));
+        let good = other_tables(&app, back, List::Short);
+        restore_in_place_with_store(bucket.clone(), DB, good, None).unwrap();
+        app.conn().execute("INSERT INTO orders VALUES (100, 'mine')", []).unwrap();
+        the_bucket_has(&bucket, 3, &night(1, 9, "mine x1, "));
+    });
+}
+
+/// After a replacement, SQLite has a shifted page 1. The app's own commits don't change its tables, so no
+/// connection has to read the list again: the version that it sees stays. Two take turns, or neither would ever
+/// read page 1 again.
+#[test]
+fn own_commits_keep_the_version() {
+    for mode in MODES {
+        let bucket = Arc::new(Bucket::default());
+        push(&bucket, 1, 9, USUAL);
+        let mut o = opts(mode, false);
+        o.refresh_interval_ms = 0;
+        let app = open(&bucket, o);
+        let pooled = app.open_pooled_conn().unwrap();
+        pooled.busy_timeout(Duration::from_secs(5)).unwrap();
+        let both = [app.conn(), &pooled];
+        assert_eq!(both.map(tables), [night(1, 9, ""), night(1, 9, "")]);
+        push(&bucket, 2, 9, ["prices", "users", "orders"]);
+        assert_eq!(both.map(tables), [night(2, 9, ""), night(2, 9, "")]);
+        let seen = both.map(schema_version);
+        assert!(seen.iter().all(|v| *v != 3), "it is shifted: {seen:?}");
+        for n in 0..20i64 {
+            both[n as usize % 2].execute("INSERT INTO orders VALUES (?1, 'mine')", [100 + n]).unwrap();
+            assert_eq!(both.map(schema_version), seen, "{mode:?}, after {} commits", n + 1);
+        }
+        app.flush().unwrap();
+        the_bucket_has(&bucket, 3, &night(2, 9, "mine x20, "));
+    }
+}
+
 /// The database is deleted, and all that the app does is `BEGIN IMMEDIATE; ROLLBACK`. For that, SQLite sees that
 /// the file is empty, but doesn't look at its list of tables: it still has the old one. Then somebody makes the
 /// database again, with the same version.
