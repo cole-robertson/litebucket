@@ -66,7 +66,28 @@ If yours is the right one, start it once with `--force-overwrite`. **That counts
 
 ### Moving to a new server
 
-**On a new server, let the app fetch the backup before it creates its databases.** Kamal starts the replicator only after `web` is healthy. By then, `db:prepare` has created empty databases, and the replicator uploads them over your backup. It refuses that only if the new database has less than a quarter of the backup's size. After 64 uploads, a backup that is older than 7 days is then gone for good.
+**First stop the old server, or its last changes aren't in the backup that the new one fetches:**
+
+1. Stop the app, then the replicator. With Kamal, `kamal app stop` does both.
+2. Upload what is left. In the app's folder on the old server:
+
+   ```sh
+   [ -f storage/production.sqlite3 ] && bundle exec litebucket-replicate --once
+   ```
+
+   With Kamal, before you change the server in `config/deploy.yml`. It needs the `sh -c`, or only the first half runs in the container:
+
+   ```sh
+   kamal app exec --roles replicator "sh -c '[ -f storage/production.sqlite3 ] && bundle exec litebucket-replicate --once'"
+   ```
+
+   In a script, write `[ -f storage/production.sqlite3 ] || exit 1` on a line of its own instead of the `&&`. Otherwise the script goes on if the file is missing.
+
+   Go on only if it ends with exit code 0. The replicator's last line, "drained & stopped", isn't enough: it also comes if the last upload failed.
+3. Only then start the new server. **Don't run step 2 any more after that:** the two servers could replace each other's changes, without a message.
+4. Keep the old server's files until you have checked your data on the new one, and don't start anything there again.
+
+**On the new server, let the app fetch the backup before it creates its databases.** Kamal starts the replicator only after `web` is healthy. By then, `db:prepare` has created empty databases, and the replicator uploads them over your backup. It refuses that only if the new database has less than a quarter of the backup's size. If the old server had been running for more than a week, its state is then gone for good after 64 uploads.
 
 Put this into `bin/docker-entrypoint`, directly before `./bin/rails db:prepare`:
 
