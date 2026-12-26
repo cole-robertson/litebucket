@@ -96,7 +96,7 @@ agent.merge(branch_prefix, granularity="column", on_conflict="fail", shred_after
 ### Ruby on Rails 8+ (`bundle add litebucket`)
 - **Local Native Branching (0 S3 creds):** `repo, _ = LiteBucket::LocalRepo.init("storage/app.sqlite3")`, `LiteBucket.with_branch("agent-1") { repo.open { |db| ... } }`, `repo.create_pr(...)`, `repo.merge_pr(pr["id"], granularity: "column", validate_sql: [...])`
 - **Optional S3/R2 WAL Replication (VPS/Kamal):** `gem "litebucket", require: false` + `cmd: bundle exec litebucket-replicate`
-- **Direct Cloud VFS (Zero-disk):** `database: <%= LiteBucket.database_uri_from_env("myapp/primary") %>` + `plugin :litebucket` in `config/puma.rb`
+- **Direct Cloud VFS (Zero-disk):** `database: <%= LiteBucket.database_uri_from_env("myapp/primary") %>`. Solid Queue then only works well in `async` mode inside a single Puma process, see the gem's README
 
 ### Rust (`laravel-litebucket` / `litebucket-vfs`)
 - **Local Native + BranchScope:** `LocalBranchRepo::init("./app.sqlite3")`, `laravel_litebucket::with_branch("acme-pr-1", async { ... })`, `authorize_tenant_branch(...)`.

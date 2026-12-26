@@ -103,19 +103,30 @@ production:
   primary:
     <<: *default
     database: <%= LiteBucket.database_uri_from_env("myapp/primary") %>
+  cache:
+    <<: *default
+    database: <%= LiteBucket.cache_database_uri_from_env("myapp/cache") %>
+    migrations_paths: db/cache_migrate
   queue:
     <<: *default
-    database: <%= LiteBucket.queue_database_uri_from_env %>
+    database: <%= LiteBucket.queue_database_uri_from_env("myapp/queue") %>
+    migrations_paths: db/queue_migrate
+  cable:
+    <<: *default
+    database: <%= LiteBucket.cable_database_uri_from_env("myapp/cable") %>
+    migrations_paths: db/cable_migrate
 ```
 
-```ruby
-# config/puma.rb — automatic before_fork & parallel SIGTERM drain barrier
-plugin :litebucket
+Set `DATABASE_URL=litebucket://myapp/primary` as well: without it, an app whose bucket name is missing starts without a message and writes to files inside the container.
 
+```ruby
 # config/routes.rb — Prometheus /metrics & draining-aware readiness check
+# /metrics is open to everyone unless you set LITEBUCKET_METRICS_TOKEN
 mount LiteBucket::MetricsEndpoint => "/metrics"
 get "/ready" => ->(_env) { LiteBucket.draining? ? [503, {}, ["draining"]] : [200, {}, ["ok"]] }
 ```
+
+**Solid Queue with its database in the bucket has to run inside the web server, in a single Puma process.** With Solid Queue's default, several processes share that database and keep waiting for each other: in our tests, a new Rails app got 7 to 12 jobs done per minute out of 106. [What to change, and what to watch out for](ruby/litebucket/README.md#solid-queue-with-its-database-in-the-bucket).
 
 ## 1-Line `laravel-rust` Quick Start
 
