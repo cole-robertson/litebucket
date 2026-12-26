@@ -35,8 +35,8 @@ enum Next {
     Vanishes,
     /// It lands right before the process sends it again.
     LandsLate,
-    /// Others get a turn before the answer. They hear its key.
-    Others { lands: bool, run: Box<dyn FnOnce(&str) + Send> },
+    /// Others get a turn before the answer. They hear its key and what is in it.
+    Others { lands: bool, run: Box<dyn FnOnce(&str, &[u8]) + Send> },
 }
 
 /// One process's way to the bucket.
@@ -53,6 +53,8 @@ struct Node {
     /// How long an upload takes, and how many there were.
     slow_ms: AtomicU64,
     uploads: AtomicU64,
+    /// The longest that a second upload may take.
+    limit_ms: AtomicU64,
     /// Uploads say that they are there, and wait.
     held: Mutex<Option<(Sender<()>, Receiver<()>)>>,
 }
@@ -114,13 +116,17 @@ impl BlockingObjectStore for Node {
             Some(Next::LandsLate) => *self.late.lock().unwrap() = Some((key.into(), body)),
             Some(Next::Others { lands, run }) => {
                 if lands {
-                    self.bucket.put(key, body, free)?;
+                    self.bucket.put(key, body.clone(), free)?;
                 }
-                run(key);
+                run(key, &body);
             }
         }
         self.down.store(down, SeqCst);
         Err(no_answer(key))
+    }
+    fn put_if_none_match_with_timeout(&self, key: &str, body: Vec<u8>, limit: Duration) -> Result<String, S3Error> {
+        self.limit_ms.fetch_max(limit.as_millis() as u64, SeqCst);
+        self.put_if_none_match(key, body)
     }
     fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error> {
         self.ask(key)?;
@@ -193,8 +199,12 @@ struct Case {
 
 impl Case {
     fn new(why: Why) -> Self {
+        Self::with(why, true)
+    }
+
+    fn with(why: Why, write_lease: bool) -> Self {
         let bucket = Arc::new(Bucket::default());
-        let (first_node, first) = open(&bucket, "app", SyncMode::Batched, |_| ());
+        let (first_node, first) = open(&bucket, "app", SyncMode::Batched, |o| o.write_lease = write_lease);
         first.conn().execute_batch("PRAGMA auto_vacuum = FULL; CREATE TABLE t (v TEXT, pad BLOB); CREATE TABLE old (pad BLOB)").unwrap();
         first.conn().execute_batch("INSERT INTO old SELECT zeroblob(40000)").unwrap();
         first.flush().unwrap();
@@ -220,11 +230,14 @@ impl Case {
                 others.push((go_on, db));
             }
         }
-        let (node, db) = open(&bucket, "app", SyncMode::Batched, |o| o.flush_interval_ms = u64::from(why == ManyDatabases));
+        let (node, db) = open(&bucket, "app", SyncMode::Batched, |o| {
+            o.flush_interval_ms = u64::from(why == ManyDatabases);
+            o.write_lease = write_lease;
+        });
         db.conn().query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap();
         if why == AfterAFailedOne {
             *node.next.lock().unwrap() = (0..4).map(|_| Next::Vanishes).collect();
-            db.conn().execute_batch("CREATE TABLE failed (v)").unwrap_err();
+            db.conn().execute_batch("INSERT INTO t VALUES ('failed', zeroblob(400000))").unwrap_err();
             node.next.lock().unwrap().clear();
             node.uploads.store(0, SeqCst);
         }
@@ -349,16 +362,46 @@ fn it_cannot_read_what_is_there() {
     });
 }
 
-/// Every try takes long. A `COMMIT` that waits for all of them would hold up the app.
+/// `COMMIT` holds up the app, and a shutdown with it. So nothing is sent again after a second, and no try may take longer
+/// than five, however large the commit is.
 #[test]
 fn it_does_not_try_for_long() {
     let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let case = Case::new(NewTable);
-    case.node.slow_ms.store(2_600, SeqCst);
-    *case.node.next.lock().unwrap() = vec![Next::Vanishes, Next::Vanishes, Next::Vanishes, Next::Vanishes];
-    let (said, took) = case.commit(NewTable);
-    assert!(said.is_err() && took < Duration::from_secs(8), "it said {said:?} after {took:?}");
-    assert_eq!(case.node.uploads.load(SeqCst), 2, "uploads");
+    for (takes_ms, uploads) in [(1_100, 1), (600, 2)] {
+        let mut case = Case::new(ManyPages);
+        case.sql = "INSERT INTO t VALUES ('mine', zeroblob(3000000))".into();
+        case.node.slow_ms.store(takes_ms, SeqCst);
+        *case.node.next.lock().unwrap() = (0..4).map(|_| Next::Vanishes).collect();
+        let (said, took) = case.commit(ManyPages);
+        assert!(said.is_err() && took < Duration::from_secs(3), "it said {said:?} after {took:?}");
+        assert_eq!(case.node.uploads.load(SeqCst), uploads, "uploads that take {takes_ms} ms");
+        assert_eq!(case.node.limit_ms.load(SeqCst), if uploads > 1 { 5_000 } else { 0 });
+    }
+}
+
+/// Without the write lease, others can write the very same in the same millisecond. Its bytes don't tell whose it is then:
+/// `COMMIT` would say OK to both, and one change is gone. So there it stays an error. (Without it, only these reasons lead to an upload in `COMMIT`.)
+#[test]
+fn without_the_write_lease_it_does_not_try_again() {
+    let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for why in [Shorter, ManyPages, Shutdown] {
+        for by_others in [true, false] {
+            let case = Case::with(why, false);
+            let bucket = Arc::clone(&case.bucket);
+            let run = move |key: &str, body: &[u8]| {
+                bucket.put(key, body.to_vec(), |there| there.is_none()).unwrap();
+            };
+            *case.node.next.lock().unwrap() =
+                vec![if by_others { Next::Others { lands: false, run: Box::new(run) } } else { Next::Lands }];
+            let (said, _) = case.commit(why);
+            let uploads = case.node.uploads.load(SeqCst);
+            let saved = case.saved();
+            assert!(
+                said == Err("disk I/O error".into()) && uploads == 1 && saved == Ok(1),
+                "{why:?}, by others: {by_others}: it said {said:?} after {uploads} uploads, saved: {saved:?}"
+            );
+        }
+    }
 }
 
 /// The connection that commits still reads. Nobody may wait for that query: it can't go on before the `COMMIT` returns.
@@ -402,7 +445,7 @@ fn others_have_taken_its_txid() {
         for (theirs, commits, cleans_up) in [("theirs", 1, false), ("theirs", 3, true), ("mine", 1, false)] {
             let case = Case::new(why);
             let (bucket, sql) = (Arc::clone(&case.bucket), case.sql.replace("mine", theirs));
-            let run = move |_: &str| {
+            let run = move |_: &str, _: &[u8]| {
                 std::thread::sleep(Duration::from_millis(2)); // a commit has the time in it, in milliseconds
                 let (_, db) = open(&bucket, "app", SyncMode::Strict, |o| o.retain_txids = 1);
                 db.conn().execute_batch(&sql).unwrap();
@@ -416,7 +459,7 @@ fn others_have_taken_its_txid() {
             *case.node.next.lock().unwrap() = vec![Next::Others { lands: false, run: Box::new(run) }];
             let (said, _) = case.commit(why);
             let saved = case.saved();
-            if said.is_ok() || saved != Ok(i64::from(theirs == "mine")) {
+            if said != Err("disk I/O error".into()) || saved != Ok(i64::from(theirs == "mine")) {
                 return Err(format!("{commits} commits with '{theirs}', cleaned up: {cleans_up}: it said {said:?}, saved: {saved:?}"));
             }
         }
@@ -424,31 +467,33 @@ fn others_have_taken_its_txid() {
     });
 }
 
-/// It has landed. Before the second try, others put it into the snapshot, and its file goes away: the second lands too.
+/// It has landed. Before the second try, others put it into the snapshot. A cleanup can take its file away: then the second
+/// lands too. `COMMIT` may not say "database is locked": that is a clear no, and the app would write the row again.
 #[test]
 fn it_is_in_the_snapshot_already() {
     every_reason(|why| {
-        for (gone, says_which, further) in [
-            (true, true, false),
-            (false, true, false),
-            (true, false, false),
-            (false, false, false),
-            (true, true, true),
-            (true, false, true),
+        // Without `last_ltx`, or one commit further, it can't tell its own upload from a stray one.
+        for (cleaned_up, says_which, further, ok, stays) in [
+            (false, true, false, true, true),
+            (true, true, false, true, true),
+            (false, false, false, false, false),
+            (true, false, false, false, false),
+            (false, true, true, false, true),
+            (true, true, true, false, false),
         ] {
             let case = Case::new(why);
             let bucket = Arc::clone(&case.bucket);
             let (tell, key) = channel();
-            let run = move |key: &str| {
-                let (_, db) = open(&bucket, "app", SyncMode::Strict, |o| o.retain_txids = 1);
+            let run = move |key: &str, _: &[u8]| {
+                let (_, db) = open(&bucket, "app", SyncMode::Strict, |o| o.retain_txids = if cleaned_up { 1 } else { 32 });
                 if further {
                     db.conn().execute_batch("INSERT INTO t (v) VALUES ('more')").unwrap();
                 }
                 db.compact_and_gc().unwrap();
                 let mut objects = bucket.objects.lock().unwrap();
                 // A cleanup keeps the last commit. Once that is somebody else's, it deletes this one.
-                assert_eq!(objects.contains_key(key), !further);
-                if gone {
+                assert_eq!(objects.contains_key(key), !(cleaned_up && further));
+                if cleaned_up {
                     objects.remove(key);
                 }
                 let (manifest, etag) = objects.get_mut("app/manifest.json").unwrap();
@@ -465,10 +510,9 @@ fn it_is_in_the_snapshot_already() {
             let key = key.try_recv().map_err(|_| "it has not uploaded itself")?;
             let there = case.bucket.objects.lock().unwrap().contains_key(&key);
             let saved = case.saved();
-            // Without `last_ltx`, or one commit further, it can't tell its own upload from a stray one: that stays an error.
-            let knows = says_which && !further;
-            if said.is_ok() != knows || there != knows || saved != Ok(1) {
-                return Err(format!("gone: {gone}, says which: {says_which}, further: {further}: it said {said:?}, the file is there: {there}, saved: {saved:?}"));
+            let right = if ok { Ok(()) } else { Err("disk I/O error".into()) };
+            if said != right || there != stays || saved != Ok(1) {
+                return Err(format!("cleaned up: {cleaned_up}, says which: {says_which}, further: {further}: it said {said:?}, the file is there: {there}, saved: {saved:?}"));
             }
         }
         Ok(())
@@ -484,7 +528,7 @@ fn its_lease_runs_out() {
             let bucket = Arc::clone(&case.bucket);
             let kept = Arc::new(Mutex::new(None));
             let keep = Arc::clone(&kept);
-            let run = move |_: &str| {
+            let run = move |_: &str, _: &[u8]| {
                 std::thread::sleep(Duration::from_millis(TTL_MS as u64 + 200));
                 set_draining(false); // the other one isn't
                 let (_, db) = open(&bucket, "app", SyncMode::Batched, |_| ());
