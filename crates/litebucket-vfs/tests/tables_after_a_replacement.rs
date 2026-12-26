@@ -21,7 +21,7 @@ struct Bucket {
     etags: AtomicUsize,
     /// The keys of the objects that somebody read, or tried to.
     reads: Mutex<Vec<String>>,
-    /// No commit gets through.
+    /// With 1, no commit gets through. With 2, nothing can be read.
     is_down: AtomicUsize,
     /// Runs once, right before the next commit is uploaded.
     before_a_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -45,6 +45,9 @@ impl BlockingObjectStore for Bucket {
     }
     fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
         self.reads.lock().unwrap().push(key.into());
+        if self.is_down.load(SeqCst) == 2 {
+            return Err(S3Error::Status { status: 503, key: key.into(), body: "SlowDown".into() });
+        }
         let found = self.objects.lock().unwrap().get(key).cloned();
         found.map(|(body, etag)| ObjectData { body, etag }).ok_or_else(|| S3Error::NotFound(key.into()))
     }
@@ -108,13 +111,17 @@ fn temp() -> std::path::PathBuf {
     std::env::temp_dir().join(format!("tables-{}.sqlite3", uuid::Uuid::new_v4()))
 }
 
-/// Runs each case on a thread of its own, and says which of them went wrong.
+/// Runs each case on a thread of its own, and says which of them went wrong. Thirty at a time, or they wait for
+/// each other's uploads.
 fn all<T: Copy + Send + std::fmt::Debug>(cases: Vec<T>, run: impl Fn(T) + Sync) {
     let run = &run;
-    let wrong: Vec<String> = std::thread::scope(|s| {
-        let started: Vec<_> = cases.iter().map(|&case| (case, s.spawn(move || run(case)))).collect();
-        started.into_iter().filter_map(|(case, t)| t.join().is_err().then(|| format!("{case:?}"))).collect()
-    });
+    let mut wrong = Vec::new();
+    for some in cases.chunks(30) {
+        std::thread::scope(|s| {
+            let started: Vec<_> = some.iter().map(|&case| (case, s.spawn(move || run(case)))).collect();
+            wrong.extend(started.into_iter().filter_map(|(case, t)| t.join().is_err().then(|| format!("{case:?}"))));
+        });
+    }
     assert!(wrong.is_empty(), "{} of {} cases: {wrong:#?}", wrong.len(), cases.len());
 }
 
@@ -154,6 +161,34 @@ fn push_and(bucket: &Arc<Bucket>, night: u32, users: u32, order: [&str; 3], sql:
 
 /// A commit that changes nothing in the tables. (For `SET v = v`, SQLite writes nothing, and there is none.)
 const A_COMMIT: &str = "BEGIN IMMEDIATE; INSERT INTO orders VALUES (5000, ''); DELETE FROM orders WHERE id = 5000; COMMIT";
+
+/// Where the list of tables is when the app opens the database: all of it on page 1, or on other pages, and page
+/// 1 only says on which. Then a connection can't compare it, and only the triggers tell that it is another one.
+/// It has to be long already when the app reads it: from short to long is another list by itself.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum List {
+    Short,
+    Long,
+}
+
+impl List {
+    const BOTH: [Self; 2] = [Self::Short, Self::Long];
+
+    /// More tables, if it has to be long.
+    fn more(self) -> String {
+        let tables = if self == Self::Long { 90 } else { 0 };
+        (0..tables).map(|i| format!("CREATE TABLE t{i}(id INTEGER PRIMARY KEY, name TEXT);")).collect()
+    }
+
+    /// Whether it really is so in the bucket.
+    fn check(self, bucket: &Arc<Bucket>) {
+        let file = temp();
+        pull_sqlite_file_with_store(bucket.clone(), DB, &file, None).unwrap();
+        let leaf = std::fs::read(&file).unwrap()[100] == 13;
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(leaf, self == Self::Short, "{self:?}");
+    }
+}
 
 const USUAL: [&str; 3] = ["users", "orders", "prices"];
 
@@ -197,12 +232,16 @@ fn each_night_a_new_file() {
     let mut cases = Vec::new();
     for sync_mode in MODES {
         for write_lease in [true, false] {
-            cases.extend([(1000, 1000), (1000, 1100), (1000, 3000), (3000, 1000)].map(|(a, b)| (sync_mode, write_lease, a, b)));
+            for list in List::BOTH {
+                cases.extend([(1000, 1000), (1000, 1100), (1000, 3000), (3000, 1000)].map(|(a, b)| (sync_mode, write_lease, a, b, list)));
+            }
         }
     }
-    all(cases, |(sync_mode, write_lease, users, then)| {
+    all(cases, |(sync_mode, write_lease, users, then, list)| {
         let bucket = Arc::new(Bucket::default());
-        push(&bucket, 1, users, USUAL);
+        push_and(&bucket, 1, users, USUAL, &list.more());
+        list.check(&bucket);
+        let version = schema_version(open(&bucket, opts(SyncMode::Strict, false)).conn());
         let app = open(&bucket, opts(sync_mode, write_lease));
         let (reads, idle) = (app.open_pooled_conn().unwrap(), app.open_pooled_conn().unwrap());
         for conn in [app.conn(), &reads, &idle] {
@@ -214,7 +253,7 @@ fn each_night_a_new_file() {
         let mut half = half.query([]).unwrap();
         let mut seen = vec![half.next().unwrap().unwrap().get::<_, String>(0).unwrap()];
 
-        push(&bucket, 2, then, USUAL);
+        push_and(&bucket, 2, then, USUAL, &list.more());
         // As long as somebody reads, everybody stays on the old one.
         for _ in 0..6 {
             std::thread::sleep(Duration::from_millis(30));
@@ -239,7 +278,7 @@ fn each_night_a_new_file() {
         for (who, conn) in [("the one that wrote", &reads), ("the one that did nothing", &idle), ("the first one", app.conn())] {
             assert_eq!(tables(conn), night(2, then, "mine x3, "), "{who}");
         }
-        the_bucket_has(&bucket, 3, &night(2, then, "mine x3, "));
+        the_bucket_has(&bucket, version, &night(2, then, "mine x3, "));
     });
 }
 
@@ -419,21 +458,21 @@ const SHORTER: &str = "DELETE FROM users WHERE id > 100; VACUUM";
 /// A bad migration is undone with `restore`, and another one is deployed. The last server of the old release
 /// is still running. What the bad one did `besides` makes the database longer, or shorter. What was there
 /// `before` belongs to both.
-fn restored(mut o: S3VfsOptions, before: &str, besides: &str, seen: Seen, writes: bool) {
+fn restored(mut o: S3VfsOptions, list: List, before: &str, besides: &str, seen: Seen, writes: bool) {
     let waits = o.flush_interval_ms == 0; // nothing is uploaded unless it is told to
     if seen != Seen::OneByOne {
         o.refresh_interval_ms = 0; // or it looks in the background, before all of it is there
     }
     let bucket = Arc::new(Bucket::default());
-    push(&bucket, 1, 1000, USUAL);
+    // Free pages belong to the database too.
+    push_and(&bucket, 1, 1000, USUAL, &format!("{} CREATE TABLE gone AS SELECT * FROM users; DROP TABLE gone; {before}", list.more()));
+    list.check(&bucket);
     let app = open(&bucket, o);
+    assert_eq!(tables(app.conn()), night(1, 1000, ""));
     let run = |sql: &str| {
         app.conn().execute_batch(sql).unwrap();
         app.flush().unwrap();
     };
-    // Free pages belong to the database too.
-    run("CREATE TABLE gone AS SELECT * FROM users; DROP TABLE gone");
-    run(before);
     let in_the_bucket = || schema_version(open(&bucket, opts(SyncMode::Strict, false)).conn());
     let (good, version) = (app.current_txid(), in_the_bucket());
     run(besides);
@@ -540,31 +579,27 @@ fn merge_at_once() {
 fn another_migration_after_a_restore() {
     merge_at_once();
     let mut cases = Vec::new();
-    // With this many tables, page 1 only says in which other pages the list is.
-    let many: String = (0..90).map(|i| format!("CREATE TABLE t{i}(id INTEGER PRIMARY KEY, name TEXT);")).collect();
     for sync_mode in MODES {
         for besides in ["", LONGER, SHORTER] {
             for seen in [Seen::OneByOne, Seen::InOneGo, Seen::Compacted, Seen::Merged, Seen::MergedAndGrown] {
-                for list in ["short", "long"] {
+                for list in List::BOTH {
                     cases.extend([true, false].map(|writes| (sync_mode, besides, seen, writes, list)));
                 }
             }
         }
     }
-    // In turns, or a hundred databases wait for each other's uploads.
-    for some in cases.chunks(30) {
-        all(some.to_vec(), |(sync_mode, besides, seen, writes, list)| {
-            restored(opts(sync_mode, true), if list == "long" { &many } else { "" }, besides, seen, writes);
-        });
-    }
+    all(cases, |(sync_mode, besides, seen, writes, list)| restored(opts(sync_mode, true), list, "", besides, seen, writes));
 }
 
 /// The app runs the restore itself, as a console or a job does. Its other connections have to notice too.
 #[test]
 fn a_restore_inside_the_app() {
-    all(MODES.to_vec(), |sync_mode| {
+    let cases = List::BOTH.iter().flat_map(|&list| MODES.map(|sync_mode| (sync_mode, list))).collect();
+    all(cases, |(sync_mode, list)| {
         let bucket = Arc::new(Bucket::default());
-        push(&bucket, 1, 1000, USUAL);
+        push_and(&bucket, 1, 1000, USUAL, &list.more());
+        list.check(&bucket);
+        let version = schema_version(open(&bucket, opts(SyncMode::Strict, false)).conn());
         let app = open(&bucket, opts(sync_mode, true));
         let conn = app.open_pooled_conn().unwrap();
         let good = app.current_txid();
@@ -579,7 +614,7 @@ fn a_restore_inside_the_app() {
             wait_until("it is there", || c.execute_batch("SELECT * FROM better").is_ok());
             assert!(c.execute_batch("INSERT INTO bad VALUES ('for the bad one')").unwrap_err().to_string().contains("no such table: bad"));
         }
-        the_bucket_has(&bucket, 4, &night(1, 1000, ""));
+        the_bucket_has(&bucket, version + 1, &night(1, 1000, ""));
     });
 }
 
@@ -587,9 +622,10 @@ fn a_restore_inside_the_app() {
 #[test]
 fn another_migration_after_a_restore_above_16_mb() {
     merge_at_once();
-    let cases = vec![(LONGER, Seen::OneByOne, true), ("", Seen::InOneGo, true), (SHORTER, Seen::InOneGo, false), ("", Seen::Compacted, false)];
+    let some = [(LONGER, Seen::OneByOne, true), ("", Seen::InOneGo, true), (SHORTER, Seen::InOneGo, false), ("", Seen::Compacted, false)];
+    let cases = List::BOTH.iter().flat_map(|&list| some.map(|(besides, seen, writes)| (list, besides, seen, writes))).collect();
     let big = "CREATE TABLE big(b); INSERT INTO big VALUES (zeroblob(17000000))";
-    all(cases, |(besides, seen, writes)| restored(opts(SyncMode::Batched, true), big, besides, seen, writes));
+    all(cases, |(list, besides, seen, writes)| restored(opts(SyncMode::Batched, true), list, big, besides, seen, writes));
 }
 
 /// The app has a commit that was acknowledged and waits for its upload. It belongs to what was undone, and is
@@ -597,11 +633,11 @@ fn another_migration_after_a_restore_above_16_mb() {
 #[test]
 fn another_migration_after_a_restore_while_a_commit_waits() {
     merge_at_once();
-    all(vec![Seen::InOneGo, Seen::Compacted, Seen::MergedAndGrown], |seen| {
+    let cases = List::BOTH.iter().flat_map(|&list| [Seen::InOneGo, Seen::Compacted, Seen::MergedAndGrown].map(|seen| (list, seen))).collect();
+    all(cases, |(list, seen)| {
         let mut o = opts(SyncMode::Batched, true);
         o.flush_interval_ms = 0;
-        let many: String = (0..90).map(|i| format!("CREATE TABLE t{i}(id INTEGER PRIMARY KEY, name TEXT);")).collect();
-        restored(o, &many, "", seen, true);
+        restored(o, list, "", "", seen, true);
     });
 }
 
@@ -612,9 +648,12 @@ fn another_migration_after_a_restore_while_a_commit_waits() {
 /// it, and only other connections of the process can have seen it before.
 #[test]
 fn a_migration_that_is_lost() {
-    all(vec![false, true], |write_lease| {
+    let cases = List::BOTH.iter().flat_map(|&list| [false, true].map(|write_lease| (write_lease, list))).collect();
+    all(cases, |(write_lease, list)| {
         let bucket = Arc::new(Bucket::default());
-        push(&bucket, 1, 1000, USUAL);
+        push_and(&bucket, 1, 1000, USUAL, &list.more());
+        list.check(&bucket);
+        let version = schema_version(open(&bucket, opts(SyncMode::Strict, false)).conn());
         let mut o = opts(SyncMode::Batched, write_lease);
         o.flush_interval_ms = 0;
         let app = open(&bucket, o);
@@ -669,7 +708,7 @@ fn a_migration_that_is_lost() {
         for conn in [new.conn(), app.conn(), &writes, &reads, &idle] {
             assert_eq!(look(conn, "theirs"), Ok("theirs x1".into()), "with the lease: {write_lease}");
         }
-        the_bucket_has(&bucket, 4, &night(1, 1000, "mine x1, "));
+        the_bucket_has(&bucket, version + 1, &night(1, 1000, "mine x1, "));
     });
 }
 
@@ -790,32 +829,36 @@ fn the_new_list_came_before_the_rest() {
 /// another connection has already read its table. The next migration, another one, works.
 #[test]
 fn a_migration_that_fails() {
-    let bucket = Arc::new(Bucket::default());
-    push(&bucket, 1, 1000, USUAL);
-    let app = open(&bucket, opts(SyncMode::Batched, true));
-    let second = app.open_pooled_conn().unwrap();
-    app.conn().execute("INSERT INTO orders VALUES (100, 'mine')", []).unwrap();
-    app.flush().unwrap();
-    let (tx, rx) = std::sync::mpsc::channel();
-    let down = Arc::clone(&bucket);
-    *bucket.before_a_commit.lock().unwrap() = Some(Box::new(move || {
-        second.execute_batch("SELECT * FROM bad").unwrap();
-        down.is_down.store(1, SeqCst);
-        tx.send(second).unwrap();
-    }));
-    assert!(app.conn().execute_batch("CREATE TABLE bad(v)").is_err());
-    let second = rx.recv().unwrap();
-    bucket.is_down.store(0, SeqCst);
-    wait_until("it can write", || app.conn().execute_batch("CREATE TABLE better(v)").is_ok());
-    app.flush().unwrap();
-    for sql in ["SELECT * FROM bad", "INSERT INTO bad VALUES ('for the bad one')"] {
-        let told = second.execute_batch(sql).map_err(|e| e.to_string());
-        assert!(told.as_ref().is_err_and(|e| e.contains("no such table: bad")), "{told:?}");
+    for list in List::BOTH {
+        let bucket = Arc::new(Bucket::default());
+        push_and(&bucket, 1, 1000, USUAL, &list.more());
+        list.check(&bucket);
+        let version = schema_version(open(&bucket, opts(SyncMode::Strict, false)).conn());
+        let app = open(&bucket, opts(SyncMode::Batched, true));
+        let second = app.open_pooled_conn().unwrap();
+        app.conn().execute("INSERT INTO orders VALUES (100, 'mine')", []).unwrap();
+        app.flush().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let down = Arc::clone(&bucket);
+        *bucket.before_a_commit.lock().unwrap() = Some(Box::new(move || {
+            second.execute_batch("SELECT * FROM bad").unwrap();
+            down.is_down.store(1, SeqCst);
+            tx.send(second).unwrap();
+        }));
+        assert!(app.conn().execute_batch("CREATE TABLE bad(v)").is_err());
+        let second = rx.recv().unwrap();
+        bucket.is_down.store(0, SeqCst);
+        wait_until("it can write", || app.conn().execute_batch("CREATE TABLE better(v)").is_ok());
+        app.flush().unwrap();
+        for sql in ["SELECT * FROM bad", "INSERT INTO bad VALUES ('for the bad one')"] {
+            let told = second.execute_batch(sql).map_err(|e| e.to_string());
+            assert!(told.as_ref().is_err_and(|e| e.contains("no such table: bad")), "{told:?}");
+        }
+        app.flush().unwrap();
+        let better: i64 = open(&bucket, opts(SyncMode::Strict, false)).conn().query_row("SELECT count(*) FROM better", [], |r| r.get(0)).unwrap();
+        assert_eq!(better, 0);
+        the_bucket_has(&bucket, version + 1, &night(1, 1000, "mine x1, "));
     }
-    app.flush().unwrap();
-    let better: i64 = open(&bucket, opts(SyncMode::Strict, false)).conn().query_row("SELECT count(*) FROM better", [], |r| r.get(0)).unwrap();
-    assert_eq!(better, 0);
-    the_bucket_has(&bucket, 4, &night(1, 1000, "mine x1, "));
 }
 
 /// The app has a database that has replaced another one, so it sees another version than the bucket has.
@@ -908,6 +951,48 @@ fn the_shift_leads_to_the_version_from_before() {
             now == night(2, 3000, "")
         });
     });
+}
+
+/// The database is deleted, and the app makes a new one in its place. SQLite makes page 1 itself then, without
+/// reading it, and no shift may come off its version. Nearly always that shows by the version alone: it has
+/// nothing to do with the one that SQLite was given. But here SQLite was given -5, and 1 looks like a bit
+/// further on.
+#[test]
+fn an_empty_database_after_an_unlucky_version() {
+    let bucket = Arc::new(Bucket::default());
+    let more = List::Long.more();
+    push_and(&bucket, 1, 9, USUAL, &more);
+    let mut o = opts(SyncMode::Strict, false);
+    o.refresh_interval_ms = 0;
+    let app = open(&bucket, o.clone());
+    assert_eq!(tables(app.conn()), night(1, 9, ""));
+    // Each replacement shifts by the same. So after the second one, the version and the shift make -5.
+    push_and(&bucket, 2, 9, USUAL, &format!("{more} PRAGMA schema_version = 100"));
+    assert_eq!(tables(app.conn()), night(2, 9, ""));
+    let shift = schema_version(app.conn()).wrapping_sub(100);
+    push_and(&bucket, 3, 9, USUAL, &format!("{more} PRAGMA schema_version = {}", shift.wrapping_mul(2).wrapping_add(5).wrapping_neg() as i32));
+    assert_eq!((tables(app.conn()), schema_version(app.conn()) as i32), (night(3, 9, ""), -5));
+
+    // It has to load the database again, and can't. When it can, there is nothing left.
+    o.retain_txids = 1;
+    let other = open(&bucket, o);
+    for _ in 0..3 {
+        other.conn().execute_batch(A_COMMIT).unwrap();
+    }
+    other.compact_and_gc().unwrap();
+    drop(other);
+    app.conn().busy_timeout(Duration::from_millis(100)).unwrap();
+    bucket.is_down.store(2, SeqCst);
+    assert!(app.conn().execute_batch("SELECT * FROM orders").is_err());
+    bucket.objects.lock().unwrap().clear();
+    bucket.is_down.store(0, SeqCst);
+    wait_until("it has seen that", || {
+        app.conn().execute_batch("SELECT * FROM orders").is_err_and(|e| e.to_string().contains("no such table: orders"))
+    });
+    for table in USUAL {
+        app.conn().execute_batch(&format!("CREATE TABLE {table}(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO {table} VALUES (1, 'new')")).unwrap();
+    }
+    the_bucket_has(&bucket, 3, "ok | new x1 | new x1 | new x1");
 }
 
 /// The same tables in the same places, but one file has the old format. There, `DESC` in an index is ignored.
