@@ -81,6 +81,8 @@ jobs:
           --test multiprocess_os_chaos
           --test open_race
           --test own_leftover
+          --test own_upload_found
+          --test own_upload_orders
           --test paused_lease
           --test paused_writer
           --test publish_checked
@@ -92,6 +94,7 @@ jobs:
           --test restore_envelope
           --test restore_live
           --test roadmap_features
+          --test rolling_deploy
           --test shortened_database
           --test shutdown_drain
           --test small_branch_mark

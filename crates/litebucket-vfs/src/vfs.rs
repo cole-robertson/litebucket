@@ -2095,6 +2095,15 @@ impl DbInner {
         true
     }
 
+    /// An upload of ours is in the bucket. A claim of the write lease may have seen it and set the fence, but it can't
+    /// tell ours from others'. So forget the lease: the next write claims it again, and looks for what came after ours.
+    fn own_upload_landed(&mut self) {
+        if std::mem::take(&mut self.fenced) && self.write_lease_enabled {
+            self.lease_held_until = None;
+            self.lease_etag = None;
+        }
+    }
+
     /// For a commit that has waited without the lock: others may have been first, and an upload that found out has
     /// dropped what the commit was made on.
     fn refuse_if_overtaken(&mut self, made_on: u64) -> Result<(), VfsError> {
@@ -10267,7 +10276,6 @@ fn flush_staged_unlocked_impl(
                     g.pending_ambiguous_flush = None;
                     let tag = hdr_p.payload_crc64 ^ (hdr_p.timestamp_ms as u64);
                     g.object_tags.insert(Arc::from(key_p.as_str()), tag);
-                    g.unclean_takeover = false;
                     for (slot, &pgno) in pgnos_p.iter().enumerate() {
                         let (start, _end) = hdr_p.page_byte_range(slot);
                         g.page_index.insert_overlay(
@@ -10287,7 +10295,7 @@ fn flush_staged_unlocked_impl(
                     g.current_txid = txid_p;
                     g.settle_uploaded_commits();
                     g.flushes += 1;
-                    g.fenced = false;
+                    g.own_upload_landed();
                     if g.staged_commits == 0 {
                         // Zero newer commits arrived after the ambiguous PUT: promote staged pages
                         // cleanly into L1 cache and clear the staged buffer!
@@ -10337,7 +10345,7 @@ fn flush_staged_unlocked_impl(
         }
     }
 
-    let (s3, key, mkey, ltx_bytes, hdr, next_txid, new_commit_pages, prefix, mut seen) = {
+    let (s3, key, mkey, ltx_bytes, hdr, next_txid, new_commit_pages, prefix, mut seen, unclean_takeover) = {
         let mut g = inner.lock();
         if !g.has_staged() {
             return Ok(false);
@@ -10383,6 +10391,7 @@ fn flush_staged_unlocked_impl(
             new_commit_pages,
             g.prefix.clone(),
             g.checked_manifest.clone(),
+            g.unclean_takeover,
         )
     };
 
@@ -10445,10 +10454,13 @@ fn flush_staged_unlocked_impl(
             g.current_txid = next_txid;
             g.settle_uploaded_commits();
             g.flushes += 1;
-            g.fenced = false;
+            // Unless a claim has set it during the upload: that is about the next number.
+            if unclean_takeover && !g.fenced {
+                g.unclean_takeover = false;
+            }
+            g.own_upload_landed();
             g.checked_manifest = seen;
             g.pending_ambiguous_flush = None;
-            g.unclean_takeover = false;
             if g.staged_pages.is_empty() && g.flushing_pages.is_empty() {
                 g.staged_since = None;
             }
@@ -11220,26 +11232,15 @@ fn poll_write_lease_unlocked(arc: &Arc<Mutex<DbInner>>) -> bool {
             let _yield_guard = YieldingGuard(Arc::clone(arc));
             // 2. Wait briefly for any active in-flight SQLite commit to finish.
             for _ in 0..80 {
-                let mut g = arc.lock();
-                if g.writer_owner.is_none() {
-                    // Atomically revoke local lease under the mutex now that no writer is active!
-                    g.lease_held_until = None;
+                if arc.lock().writer_owner.is_none() {
                     break;
                 }
-                drop(g);
                 std::thread::sleep(Duration::from_millis(10));
             }
-            {
-                let mut g = arc.lock();
-                if g.writer_owner.is_some() {
-                    // Active SQLite write transaction is still open — NEVER hand off `write_lock.json`
-                    // while a local writer holds `RESERVED`/`EXCLUSIVE`; retry on next poll tick!
-                    if g.lease_held_until.is_none() {
-                        g.lease_held_until = prev_held_until;
-                    }
-                    return false;
-                }
-                g.lease_held_until = None;
+            if arc.lock().writer_owner.is_some() {
+                // Active SQLite write transaction is still open — NEVER hand off `write_lock.json`
+                // while a local writer holds `RESERVED`/`EXCLUSIVE`; retry on next poll tick!
+                return false;
             }
             // 3. Unconditionally drain ALL staged AND in-flight `flushing_pages` commits so
             //    the target container gets 100% of our writes before handoff!
@@ -11252,12 +11253,8 @@ fn poll_write_lease_unlocked(arc: &Arc<Mutex<DbInner>>) -> bool {
                     return false;
                 }
                 Err(_) => {
-                    // Transient 503 during pre-handoff drain: keep lease ownership so
-                    // the next tick retries draining before handing off to target!
-                    let mut g = arc.lock();
-                    if g.lease_held_until.is_none() {
-                        g.lease_held_until = prev_held_until;
-                    }
+                    // Transient 503 during pre-handoff drain: the next tick retries it. Leave the lease in memory
+                    // as it is: if it is gone, a shutdown has given it back meanwhile.
                     return false;
                 }
             }
@@ -11388,7 +11385,7 @@ fn release_write_lease_unless_needed(inner: &Arc<Mutex<DbInner>>) {
 }
 
 fn release_write_lease(mut g: MutexGuard<'_, DbInner>) {
-    let (s3, lock_key, node_id, held, in_doubt) = {
+    let (s3, lock_key, node_id, epoch, held, in_doubt) = {
         let was_held = g.lease_held_until.take().is_some();
         g.lease_etag = None;
         if !g.write_lease_enabled || !was_held {
@@ -11398,8 +11395,10 @@ fn release_write_lease(mut g: MutexGuard<'_, DbInner>) {
             Arc::clone(&g.s3),
             g.write_lock_key(),
             g.node_id.clone(),
+            g.lease_epoch,
             was_held,
-            g.upload_in_doubt(),
+            // A transaction that is open, or in the middle of its COMMIT, can still upload.
+            g.upload_in_doubt() || g.writer_owner.is_some(),
         )
     };
     drop(g);
@@ -11408,7 +11407,8 @@ fn release_write_lease(mut g: MutexGuard<'_, DbInner>) {
     }
     if let Ok(obj) = s3.get_object(&lock_key)
         && let Ok(rec) = serde_json::from_slice::<WriteLockRecord>(&obj.body)
-            && rec.owner == node_id {
+            // With another epoch, a transaction has claimed the lease again since, and needs it.
+            && rec.owner == node_id && rec.epoch == epoch {
                 // In doubt: let it expire under our name, so the next owner sees an unclean takeover.
                 let has_yield = rec.yield_to.is_some() && !in_doubt;
                 let next_owner = if in_doubt { node_id } else { rec.yield_to.unwrap_or_default() };
@@ -11555,6 +11555,11 @@ fn ensure_write_lease_unlocked(
                 // if S3 advanced, save our claimed lease, mark `fenced = true` so the next
                 // `NONE -> SHARED` lock catches up cleanly after `SHARED` unlocks, and return
                 // `SQLITE_BUSY`!
+                // Without an answer, nobody knows. The next try claims the lease again, and looks again.
+                let no_answer = || {
+                    release_tentative_writer(&mut inner.lock());
+                    ffi::SQLITE_BUSY
+                };
                 let remote_unchanged = match s3.list_prefix_after(&ltx_prefix, start_after.as_deref())
                 {
                     Ok(objs) => {
@@ -11582,14 +11587,14 @@ fn ensure_write_lease_unlocked(
                                             .map(|m| m.snapshot_txid <= base_txid)
                                             .unwrap_or(false)
                                     }
-                                    Err(_) => false,
+                                    Err(_) => return Err(no_answer()),
                                 }
                             }
                         } else {
                             true
                         }
                     }
-                    Err(_) => false,
+                    Err(_) => return Err(no_answer()),
                 };
                 let mut g = inner.lock();
                 let safety_ms = ((ttl_ms * 3) / 4).min(ttl_ms - 800).max(400) as u64;
