@@ -83,6 +83,7 @@ jobs:
           --test restore_envelope
           --test restore_live
           --test roadmap_features
+          --test router_temp_files
           --test shortened_database
           --test shutdown_drain
           --test small_branch_mark

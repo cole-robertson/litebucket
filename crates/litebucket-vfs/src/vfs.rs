@@ -15302,7 +15302,21 @@ unsafe extern "C" fn router_open(
     flags: c_int,
     p_out_flags: *mut c_int,
 ) -> c_int {
+    /// SQLite doesn't say whose temp file it opens. So once this process has an encrypted database, all
+    /// of them stay in memory, as they do without the router.
+    static ENCRYPTED: AtomicBool = AtomicBool::new(false);
     if unsafe { is_litebucket_routed_path(z_name) } {
+        let rc = unsafe { vfs_open(vfs, z_name, file, flags, p_out_flags) };
+        if rc == ffi::SQLITE_OK && (flags & ffi::SQLITE_OPEN_MAIN_DB) != 0 {
+            // SAFETY: a routed main database that opened is an `S3MainFile` with a state.
+            let state = unsafe { &*(*file.cast::<S3MainFile>()).state };
+            if state.inner.lock().encryption_key.is_some() {
+                ENCRYPTED.store(true, Ordering::Release);
+            }
+        }
+        return rc;
+    }
+    if z_name.is_null() && ENCRYPTED.load(Ordering::Acquire) {
         return unsafe { vfs_open(vfs, z_name, file, flags, p_out_flags) };
     }
     let parent = unsafe { (*vfs).pAppData as *mut ffi::sqlite3_vfs };
