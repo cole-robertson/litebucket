@@ -3675,11 +3675,11 @@ impl DbInner {
         if said_ok {
             // An app that never flushes learns it from nobody else.
             let db = self.prefix.trim_matches('/');
-            let _ = writeln!(
-                std::io::stderr(),
-                "[litebucket] {db}: commits that had not reached the bucket yet are lost. Look for their rows \
-                 before you write them again."
+            let line = format!(
+                "{db}: commits that had not reached the bucket yet are lost. Look for their rows before you write them \
+                 again."
             );
+            say_on_stderr(&line, Instant::now() + STDERR_WAIT);
         }
         if self.unsettled_commits.len() < before {
             // Tables that they made or moved: others can have the same schema version for something else.
@@ -8799,6 +8799,34 @@ impl S3DbState {
     }
 }
 
+/// How long a line for stderr may wait for its reader.
+const STDERR_WAIT: Duration = Duration::from_secs(1);
+
+/// To stderr, because nobody sees our log in Python and Node. If its reader is gone, the line is left out: writing would
+/// end every process that doesn't ignore SIGPIPE, and `eprintln!` would panic. If the pipe is full and nobody reads it
+/// until `until`, too: writing would wait for good. `false`: left out.
+fn say_on_stderr(line: &str, until: Instant) -> bool {
+    stderr_takes_a_line(until) && std::io::stderr().write_all(format!("[litebucket] {line}\n").as_bytes()).is_ok()
+}
+
+#[cfg(unix)]
+fn stderr_takes_a_line(until: Instant) -> bool {
+    loop {
+        let mut stderr = libc::pollfd { fd: libc::STDERR_FILENO, events: libc::POLLOUT, revents: 0 };
+        let left = until.saturating_duration_since(Instant::now()).as_millis() as c_int;
+        let ready = unsafe { libc::poll(&mut stderr, 1, left) };
+        if ready >= 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            // With an error beside it, nobody has the other end any more.
+            return ready == 1 && stderr.revents == libc::POLLOUT;
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn stderr_takes_a_line(_: Instant) -> bool {
+    true
+}
+
 /// SQLite has a fixed text for each error code, so the reason goes to [`last_vfs_error`] and, once
 /// per process, to stderr.
 #[cold]
@@ -8808,13 +8836,12 @@ fn report_inherited_handle() {
     static SAID: AtomicBool = AtomicBool::new(false);
     set_last_vfs_error(WHY);
     if !SAID.swap(true, Ordering::Relaxed) {
-        let _ = writeln!(std::io::stderr(), "[litebucket] {WHY}");
+        say_on_stderr(WHY, Instant::now() + STDERR_WAIT);
     }
 }
 
 /// Before the first commit without the write lease: says so if somebody else has one, once per database and
-/// process. Costs one small GET. To stderr, because nobody sees our log in Python and Node. Not with
-/// `eprintln!`: it panics if nobody reads stderr any more, and that would fail the commit.
+/// process. Costs one small GET.
 #[cold]
 fn warn_if_others_use_the_lease(s3: &dyn BlockingObjectStore, lock_key: &str) {
     static LOOKED: PerProcess<Mutex<HashSet<String>>> = PerProcess::new();
@@ -8826,11 +8853,11 @@ fn warn_if_others_use_the_lease(s3: &dyn BlockingObjectStore, lock_key: &str) {
         && rec.expires_at_ms > Utc::now().timestamp_millis()
     {
         let db = lock_key.trim_end_matches("/write_lock.json");
-        let _ = writeln!(
-            std::io::stderr(),
-            "[litebucket] {db}: another process uses the write lease for this database: set \
-             LITEBUCKET_WRITE_LEASE=1 here too, or commits can be lost"
+        let line = format!(
+            "{db}: another process uses the write lease for this database: set LITEBUCKET_WRITE_LEASE=1 here too, or \
+             commits can be lost"
         );
+        say_on_stderr(&line, Instant::now() + STDERR_WAIT);
     }
 }
 
@@ -8940,11 +8967,10 @@ fn keep_until_saved(inner: &Arc<Mutex<DbInner>>) {
         (!g.unsettled_commits.is_empty()).then(|| g.prefix.clone())
     };
     if let Some(prefix) = waiting {
-        let _ = writeln!(
-            std::io::stderr(),
-            "[litebucket] {prefix}: closed while commits that said OK could not be uploaded. This process \
-             keeps them and goes on trying"
+        let line = format!(
+            "{prefix}: closed while commits that said OK could not be uploaded. This process keeps them and goes on trying"
         );
+        say_on_stderr(&line, Instant::now() + STDERR_WAIT);
     }
 }
 
@@ -12143,6 +12169,24 @@ fn track_open_db(
     static ATEXIT_INIT: Once = Once::new();
     extern "C" fn atexit_flush_cb() {
         let _ = begin_shutdown_drain();
+        // Nobody uploads what still waits now, or looks whether an upload without an answer has landed. An app that just
+        // ends learns it from nobody else.
+        let dbs: Vec<_> = open_dbs().lock().iter().filter_map(Weak::upgrade).collect();
+        let waits = |(_, fate): &(u64, CommitFate)| fate.load(Ordering::Acquire) != COMMIT_UPLOADS_ITSELF;
+        let unconfirmed = dbs.iter().filter_map(|db| {
+            let g = db.lock();
+            g.unsettled_commits.iter().any(waits).then(|| g.prefix.trim_matches('/').to_string())
+        });
+        let until = Instant::now() + STDERR_WAIT; // for all databases together
+        for db in unconfirmed {
+            let line = format!(
+                "{db}: the process ends, and the upload of commits that said OK isn't confirmed. They may be lost. Look \
+                 for their rows before you write them again."
+            );
+            if !say_on_stderr(&line, until) {
+                break;
+            }
+        }
     }
     unsafe extern "C" {
         fn atexit(cb: extern "C" fn()) -> c_int;

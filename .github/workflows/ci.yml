@@ -95,6 +95,7 @@ jobs:
           --test shortened_database
           --test shutdown_drain
           --test small_branch_mark
+          --test stderr_lines
           --test stray_upload
           --test synchronous_off
           --test tables_after_a_replacement
