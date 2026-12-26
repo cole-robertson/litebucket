@@ -404,6 +404,33 @@ class LiteBucketTest < Minitest::Test
     end
   end
 
+  # In its own process, with the real ActiveRecord: here it would stay loaded for the other tests.
+  def test_with_durable_commit_takes_a_model_and_both_kinds_of_connection
+    skip "ActiveRecord isn't installed" if Gem::Specification.find_all_by_name("activerecord").empty?
+    Dir.mktmpdir do |dir|
+      script = <<~RUBY
+        require "active_record"
+        require "sqlite3"
+        require "litebucket"
+        flushed = []
+        LiteBucket.define_singleton_method(:flush!) { |conn = nil| flushed << conn }
+        ActiveRecord::Base.establish_connection(adapter: "sqlite3", database: "#{dir}/ar.sqlite3")
+        adapter = ActiveRecord::Base.connection
+        adapter.execute("CREATE TABLE t (v)")
+        plain = SQLite3::Database.new("#{dir}/plain.sqlite3")
+        plain.execute("CREATE TABLE t (v)")
+        LiteBucket.with_durable_commit(plain) { |c| c.execute("INSERT INTO t VALUES (1)") }
+        LiteBucket.with_durable_commit(adapter) { adapter.execute("INSERT INTO t VALUES (2)") }
+        LiteBucket.with_durable_commit(ActiveRecord::Base) { adapter.execute("INSERT INTO t VALUES (3)") }
+        LiteBucket.with_durable_commit { adapter.execute("INSERT INTO t VALUES (4)") }
+        LiteBucket.with_durable_commit(adapter) { adapter.execute("INSERT INTO t VALUES (5)"); raise ActiveRecord::Rollback }
+        p flushed == [plain, adapter, adapter, adapter], plain.execute("SELECT v FROM t").flatten, adapter.select_values("SELECT v FROM t")
+      RUBY
+      out = IO.popen([RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), "-e", script], err: [:child, :out], &:read)
+      assert_equal "true\n[1]\n[2, 3, 4]\n", out
+    end
+  end
+
   def test_with_durable_commit_skips_flush_on_rollback
     flushes = 0
     fake_conn = Object.new
