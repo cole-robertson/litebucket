@@ -16258,9 +16258,12 @@ mod tests {
             Ok(etag)
         }
         fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
-            let delay = self.put_delay_ms.load(Ordering::Relaxed);
-            if delay > 0 && key.contains("/ltx/") {
-                std::thread::sleep(Duration::from_millis(delay));
+            // Setting it to 0 lets an upload that is waiting go on.
+            let started = Instant::now();
+            while key.contains("/ltx/")
+                && started.elapsed() < Duration::from_millis(self.put_delay_ms.load(Ordering::Relaxed))
+            {
+                std::thread::sleep(Duration::from_millis(1));
             }
             self.puts.fetch_add(1, Ordering::Relaxed);
             let mut g = self.objects.write();
@@ -22001,14 +22004,14 @@ mod tests {
             )
             .unwrap();
 
-        // 4. Start Flush #1 on a background thread with a 120ms simulated R2 PUT delay so Tx 2
-        //    commits into `staged_pages` while Flush #1 is in flight!
-        store.put_delay_ms.store(120, Ordering::Relaxed);
+        // 4. Start Flush #1 on a background thread. Its PUT waits until Tx 2 has committed into
+        //    `staged_pages`, so Flush #1 is in flight then, however slow this machine is.
+        store.put_delay_ms.store(120_000, Ordering::Relaxed);
         let b_inner = Arc::clone(&b.state.inner);
         let flush1 = std::thread::spawn(move || flush_staged_unlocked(&b_inner));
 
         // Wait until Flush #1 has moved Tx 1 into `flushing_pages` and dropped the mutex.
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while b.state.inner.lock().flushing_pages.is_empty() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -22023,9 +22026,10 @@ mod tests {
             .execute("UPDATE sessions SET payload = 'v2' WHERE id = 's1'", [])
             .unwrap();
 
-        // Wait for Flush #1 to succeed (`txid = N`).
-        assert!(flush1.join().unwrap().unwrap(), "Flush #1 must succeed");
+        // Let Flush #1 succeed (`txid = N`).
+        assert!(!b.state.inner.lock().flushing_pages.is_empty(), "Flush #1 must still be in flight");
         store.put_delay_ms.store(0, Ordering::Relaxed);
+        assert!(flush1.join().unwrap().unwrap(), "Flush #1 must succeed");
 
         // 6. Process A commits an unrelated table (`jobs`) at `txid = N+1` (does NOT touch `sessions`!).
         {
