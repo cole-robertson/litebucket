@@ -2095,6 +2095,19 @@ impl DbInner {
         true
     }
 
+    /// For a commit that has waited without the lock: others may have been first, and an upload that found out has
+    /// dropped what the commit was made on.
+    fn refuse_if_overtaken(&mut self, made_on: u64) -> Result<(), VfsError> {
+        if !self.fenced && self.pager_reset_gen == made_on {
+            return Ok(());
+        }
+        self.dirty_pages.clear();
+        self.pending_truncate_pages = None;
+        self.failed_sync_in_txn = true;
+        self.sync_fast_read();
+        Err(VfsError::Fenced)
+    }
+
     /// Its upload may still be in the bucket, at the next number. What a refresh has fetched before that can hold
     /// the same number from when it was another process's commit, freed by a cleanup since. We would read our
     /// refused commit as theirs. So load it all again.
@@ -9278,6 +9291,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
     if g.local.is_some() {
         return g.commit_local(new_page1_cc);
     }
+    let made_on = g.pager_reset_gen;
 
     // Huge transaction path (e.g. bulk load, CREATE INDEX on multi-GB table, or VACUUM):
     // When a single transaction dirties > `snapshot_chunk_pages` (16 MB) or has already spilled
@@ -9292,6 +9306,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
             drop(g);
             drain_all_staged_unlocked(inner, false)?;
             g = inner.lock();
+            g.refuse_if_overtaken(made_on)?;
         }
         let new_commit_pages = g.effective_pages_for(true);
         let next_txid = g.current_txid + 1;
@@ -9597,13 +9612,6 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                 return Err(e);
             }
             g = inner.lock();
-            if g.fenced {
-                g.dirty_pages.clear();
-                g.pending_truncate_pages = None;
-                g.failed_sync_in_txn = true;
-                g.sync_fast_read();
-                return Err(VfsError::Fenced);
-            }
             if g.shared_readers.iter().any(|&id| Some(id) != g.writer_owner) {
                 g.publishing_commit = true;
                 g.sync_fast_read();
@@ -9615,6 +9623,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                 g.publishing_commit = false;
             }
         }
+        g.refuse_if_overtaken(made_on)?;
         let new_commit_pages = g.effective_pages_for(true);
         let dirty = g
             .dirty_pages
@@ -10009,12 +10018,23 @@ fn put_commit_ltx_resolving_ambiguity(
 fn wait_for_commit_publish_slot(
     inner: &Arc<Mutex<DbInner>>,
 ) -> MutexGuard<'_, DbInner> {
+    // A reader that becomes the writer meanwhile needs the pages it has seen, until its `COMMIT`. That may wait for us.
+    let at_first = inner.lock().writer_owner;
+    wait_for_readers_but(inner, |g| {
+        let commits = g.writer_lock_level == ffi::SQLITE_LOCK_EXCLUSIVE;
+        g.writer_owner.filter(|&writer| commits || Some(writer) == at_first)
+    })
+}
+
+fn wait_for_readers_but(
+    inner: &Arc<Mutex<DbInner>>,
+    writer: impl Fn(&DbInner) -> Option<usize>,
+) -> MutexGuard<'_, DbInner> {
     let mut g = inner.lock();
     g.publishing_commit = true;
     g.sync_fast_read();
     let cvar = Arc::clone(&g.readers_drained);
-    let writer = g.writer_owner;
-    while g.shared_readers.iter().any(|&id| Some(id) != writer) {
+    while g.shared_readers.iter().any(|&id| Some(id) != writer(&g)) {
         cvar.wait_for(&mut g, Duration::from_millis(50));
     }
     g
@@ -13693,11 +13713,13 @@ impl S3SqliteDb {
         if !self.conn.is_autocommit() {
             return Err(busy("cannot catch up while this handle has a transaction open: end it first"));
         }
+        // Whoever reads now and writes later needs the version it has read to the end.
+        let writer = self.state.inner.lock().writer_owner;
         // From here no new transaction begins, so nothing new is staged while the upload runs.
-        drop(wait_for_commit_publish_slot(&self.state.inner));
+        drop(wait_for_readers_but(&self.state.inner, |_| writer));
         // Not `flush()`: that also reports older losses, and catching up is how to go on after one.
         let flushed = drain_all_staged_unlocked(&self.state.inner, false);
-        let mut g = wait_for_commit_publish_slot(&self.state.inner);
+        let mut g = wait_for_readers_but(&self.state.inner, |_| writer);
         let res = flushed.and_then(|_| g.catch_up_inner());
         g.publishing_commit = false;
         g.sync_fast_read();
