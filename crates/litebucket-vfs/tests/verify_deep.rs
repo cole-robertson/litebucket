@@ -7,7 +7,12 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use bytes::Bytes;
 use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3MetricsSnapshot};
-use litebucket_vfs::{S3SqliteDb, S3VfsOptions, verify_prefix_streaming_with_store};
+use litebucket_vfs::{
+    EncryptionKey, MergeConflictPolicy, S3SqliteDb, S3VfsOptions, branch_sqlite_prefix_with_store_keys,
+    clone_sqlite_prefix_with_store_keys, merge_branch_with_store, promote_branch_with_store,
+    rekey_envelope_with_store, rekey_prefix_with_store, restore_in_place_with_store,
+    verify_prefix_streaming_with_store,
+};
 use parking_lot::RwLock;
 
 #[derive(Default)]
@@ -160,4 +165,103 @@ fn it_downloads_the_database_about_once() {
     assert!(size > 16 << 20, "too small to tell: {size}");
     // Twice for what `verify_ltx_chain` and the page walk both read.
     assert!(read < size * 5 / 2, "{read} bytes downloaded for a database of {size}");
+}
+
+type Key = Option<EncryptionKey>;
+
+fn open(bucket: &Arc<Bucket>, prefix: &str, key: &Key) -> S3SqliteDb {
+    let mut opts = S3VfsOptions::new(prefix);
+    (opts.retain_txids, opts.compact_every_txids, opts.encryption_key) = (4, 0, key.clone());
+    S3SqliteDb::open_with_store(Arc::clone(bucket) as _, opts).unwrap()
+}
+
+fn write(bucket: &Arc<Bucket>, prefix: &str, key: &Key, commits: u64, compact: bool) {
+    let db = open(bucket, prefix, key);
+    for _ in 0..commits {
+        db.conn().execute("INSERT INTO t(a) VALUES (hex(randomblob(16)))", []).unwrap();
+    }
+    if compact {
+        db.compact_and_gc().unwrap();
+    }
+}
+
+fn branch(bucket: &Arc<Bucket>, from: &str, to: &str, key: &Key, txid: Option<u64>) {
+    branch_sqlite_prefix_with_store_keys(Arc::clone(bucket) as _, from, to, txid, false, key.clone(), key.clone(), true).unwrap();
+}
+
+/// Whatever our own commands make of a healthy database is healthy.
+#[test]
+fn no_false_alarm() {
+    let mut wrong = Vec::new();
+    for (compacted, encrypted) in [(true, false), (false, false), (true, true)] {
+        let mut key: Key = encrypted.then(|| EncryptionKey::from_bytes([1; 32]));
+        let bucket = Arc::new(Bucket::default());
+        let store = || Arc::clone(&bucket) as Arc<dyn BlockingObjectStore>;
+        open(&bucket, "db", &key).conn().execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT)").unwrap();
+        write(&bucket, "db", &key, 30, compacted);
+        write(&bucket, "db", &key, 3, false);
+        let mut check = |what: &str, prefix: &str, key: &Key| {
+            match verify_prefix_streaming_with_store(Arc::clone(&bucket) as _, prefix, None, key.clone()) {
+                Ok(report) if report.ok => {}
+                res => wrong.push(format!("{what}, compacted={compacted} encrypted={encrypted}: {res:?}")),
+            }
+        };
+        check("a database", "db", &key);
+        branch(&bucket, "db", "new", &key, None);
+        check("a new branch", "new", &key);
+        branch(&bucket, "db", "old", &key, Some(32));
+        check("a branch of an older state", "old", &key);
+        write(&bucket, "new", &key, 6, false);
+        check("a branch with commits", "new", &key);
+        branch(&bucket, "new", "second", &key, None);
+        check("a branch of a branch", "second", &key);
+        write(&bucket, "new", &key, 6, true);
+        check("a compacted branch", "new", &key);
+        branch(&bucket, "new", "third", &key, None);
+        check("a new branch of a compacted branch", "third", &key);
+        write(&bucket, "third", &key, 6, true);
+        check("a compacted branch of a compacted branch", "third", &key);
+        clone_sqlite_prefix_with_store_keys(store(), "db", "clone", None, None, false, key.clone(), key.clone(), true).unwrap();
+        check("a clone", "clone", &key);
+        clone_sqlite_prefix_with_store_keys(store(), "old", "clone2", None, None, false, key.clone(), key.clone(), true).unwrap();
+        check("a clone of a branch", "clone2", &key);
+        merge_branch_with_store(store(), "old", "db", None, MergeConflictPolicy::Fail, false, key.clone(), key.clone()).unwrap();
+        check("after a merge", "db", &key);
+        restore_in_place_with_store(store(), "db", 33, key.clone()).unwrap();
+        check("after a restore", "db", &key);
+        write(&bucket, "db", &key, 6, true);
+        promote_branch_with_store(store(), "new", "db", None, true, key.clone(), key.clone()).unwrap();
+        check("after a promote", "db", &key);
+        if encrypted {
+            let [next, last] = [2, 3].map(|n| EncryptionKey::from_bytes([n; 32]));
+            rekey_prefix_with_store(store(), "db", next.clone(), key).unwrap();
+            check("after a rekey", "db", &Some(next.clone()));
+            rekey_envelope_with_store(store(), "db", next, last.clone(), None).unwrap();
+            key = Some(last);
+            check("after a move to an envelope key", "db", &key);
+        }
+        write(&bucket, "db", &key, 6, true);
+        check("compacted again", "db", &key);
+    }
+    assert!(wrong.is_empty(), "{} false alarms:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// An upload that is really missing is still found, in a branch as well.
+#[test]
+fn a_missing_upload_is_found() {
+    let bucket = Arc::new(Bucket::default());
+    open(&bucket, "db", &None).conn().execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT)").unwrap();
+    write(&bucket, "db", &None, 30, true);
+    branch(&bucket, "db", "b", &None, None);
+    write(&bucket, "b", &None, 6, false);
+    let without = |prefix: &str, txid: u64| {
+        let copy = Bucket { objects: RwLock::new(bucket.objects.read().clone()), ..Default::default() };
+        copy.delete_object(&format!("{prefix}/ltx/{txid:016x}.ltx")).unwrap();
+        verify_prefix_streaming_with_store(Arc::new(copy), prefix, None, None).is_ok_and(|report| report.ok)
+    };
+    assert!(without("b", 99), "nothing is missing here");
+    assert!(!without("b", 32) && !without("b", 34), "a commit of the branch");
+    write(&bucket, "b", &None, 0, true);
+    assert!(!without("b", 37), "the upload its own snapshot was made from");
+    assert!(!without("db", 31), "the same for a database that is no branch");
 }

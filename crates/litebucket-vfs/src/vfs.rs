@@ -13475,7 +13475,7 @@ impl S3SqliteDb {
     /// pass full header + payload CRC64 checksums with zero missing gaps up to `max_txid`.
     pub fn verify_ltx_chain(&self) -> Result<u64, VfsError> {
         let g = self.state.inner.lock();
-        let mut snap_txid = 0u64;
+        let (mut snap_txid, mut from_parent) = (0u64, false);
         match g.s3.get_object(&g.manifest_key()) {
             Ok(obj) => {
                 let manifest: SnapshotManifest = serde_json::from_slice(&obj.body).map_err(|e| {
@@ -13504,6 +13504,8 @@ impl S3SqliteDb {
                     }
                 }
                 snap_txid = manifest.snapshot_txid;
+                // Up to the fork, the commits are the parent's and not in this prefix.
+                from_parent = manifest.fork_txid.is_some_and(|fork| snap_txid <= fork);
             }
             Err(S3Error::NotFound(_)) => {}
             Err(e) => return Err(VfsError::S3(e)),
@@ -13515,7 +13517,7 @@ impl S3SqliteDb {
         let mut max_verified = snap_txid;
         let mut to_verify: Vec<(u64, String)> = Vec::new();
 
-        let mut saw_snap_watermark = snap_txid == 0;
+        let mut saw_snap_watermark = snap_txid == 0 || from_parent;
         for obj in objects {
             let Some(txid) = parse_txid_from_key(&obj.key) else {
                 continue;
