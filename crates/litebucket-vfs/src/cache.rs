@@ -74,6 +74,8 @@ pub struct LruPageCache {
     ghost: VecDeque<u32>,
     ghost_set: HashSet<u32>,
     next_seq: u64,
+    /// No page above this one is cached (see [`SharedRamCacheHandle::invalidate_above`]).
+    high_water: u32,
     pub hits: u64,
     pub misses: u64,
     pub evictions: u64,
@@ -91,6 +93,7 @@ impl LruPageCache {
             ghost: VecDeque::new(),
             ghost_set: HashSet::new(),
             next_seq: 0,
+            high_water: 0,
             hits: 0,
             misses: 0,
             evictions: 0,
@@ -152,6 +155,7 @@ impl LruPageCache {
     }
 
     fn insert_with_tier(&mut self, pgno: u32, data: Vec<u8>, prefer_main: bool) {
+        self.high_water = self.high_water.max(pgno);
         if let Some(entry) = self.pages.get_mut(&pgno) {
             entry.data = data;
             if prefer_main && entry.queue == QueueKind::Small {
@@ -294,6 +298,7 @@ impl LruPageCache {
     }
 
     fn insert_if_room_with_tier(&mut self, pgno: u32, data: Vec<u8>, prefer_main: bool) -> bool {
+        self.high_water = self.high_water.max(pgno);
         if self.capacity == 0
             || self.pages.contains_key(&pgno)
             || self.pages.len() >= self.capacity
@@ -352,6 +357,10 @@ impl LruPageCache {
     }
 
     pub fn invalidate_above(&mut self, max_pgno: u32) {
+        if self.high_water <= max_pgno {
+            return;
+        }
+        self.high_water = max_pgno;
         let mut s_dec = 0usize;
         let mut m_dec = 0usize;
         self.pages.retain(|&pg, entry| {
@@ -694,6 +703,7 @@ impl SharedRamCache {
         SharedRamCacheHandle {
             db_id: NEXT_DB_CACHE_ID.fetch_add(1, Ordering::Relaxed),
             pool: self.clone(),
+            high_water: 0,
             hits: 0,
             misses: 0,
             evictions: 0,
@@ -714,6 +724,9 @@ pub fn set_global_ram_cache_mb(mb: usize) {
 pub struct SharedRamCacheHandle {
     db_id: u64,
     pool: SharedRamCache,
+    /// No page of this database above this one is cached. Only this handle inserts under `db_id`,
+    /// so it needs no lock; evictions can only leave it too high, which costs one extra look.
+    high_water: u32,
     pub hits: u64,
     pub misses: u64,
     pub evictions: u64,
@@ -800,6 +813,7 @@ impl SharedRamCacheHandle {
     }
 
     fn insert_with_tier(&mut self, pgno: u32, data: Vec<u8>, prefer_main: bool) {
+        self.high_water = self.high_water.max(pgno);
         let g = &mut *self.pool.inner.write();
         let len = data.len();
         if g.max_bytes == 0 || len > g.max_bytes {
@@ -878,6 +892,7 @@ impl SharedRamCacheHandle {
     }
 
     fn insert_if_room_with_tier(&mut self, pgno: u32, data: Vec<u8>, prefer_main: bool) -> bool {
+        self.high_water = self.high_water.max(pgno);
         let mut g = self.pool.inner.write();
         let len = data.len();
         let key = (self.db_id, pgno);
@@ -917,13 +932,23 @@ impl SharedRamCacheHandle {
         }
     }
 
+    /// Drop every cached page above `max_pgno`, the new end of the file. Every commit calls this,
+    /// and the pool's lock stops the reads of every other database. So a file that did not shrink
+    /// takes no lock at all, and one that did costs the smaller of the pages cut off and the pages
+    /// cached.
     pub fn invalidate_above(&mut self, max_pgno: u32) {
+        if self.high_water <= max_pgno {
+            return;
+        }
+        let old = std::mem::replace(&mut self.high_water, max_pgno);
         let mut g = self.pool.inner.write();
-        let to_remove: Vec<u32> = g
-            .by_db
-            .get(&self.db_id)
-            .map(|set| set.iter().copied().filter(|&pg| pg > max_pgno).collect())
-            .unwrap_or_default();
+        let to_remove: Vec<u32> = match g.by_db.get(&self.db_id) {
+            None => return,
+            Some(set) if (old - max_pgno) as usize <= set.len() => {
+                (max_pgno + 1..=old).filter(|pg| set.contains(pg)).collect()
+            }
+            Some(set) => set.iter().copied().filter(|&pg| pg > max_pgno).collect(),
+        };
         if to_remove.is_empty() {
             return;
         }
@@ -1200,6 +1225,71 @@ mod tests {
         pool.set_max_bytes(0);
         assert_eq!(pool.current_bytes(), 0);
         assert_eq!(pool.total_pages(), 0);
+    }
+
+    /// `invalidate_above` skips its walk when it knows nothing is cached past the end. Whatever ran
+    /// before it, no page past the end may stay, and no other page may go: checked against a plain
+    /// walk over 60,000 random operations, on both caches, with evictions.
+    #[test]
+    fn invalidate_above_never_leaves_a_page_past_the_end() {
+        for seed in 1..=20u64 {
+            let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut below = move |n: u32| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                ((x >> 33) % n as u64) as u32
+            };
+            let pool = SharedRamCache::new(60 * 512);
+            let mut dbs = [
+                DbPageCache::shared_pool(&pool),
+                DbPageCache::shared_pool(&pool),
+                DbPageCache::local(40),
+            ];
+            for _ in 0..3_000 {
+                let db = below(3) as usize;
+                let pgno = below(120) + 1;
+                let page = vec![pgno as u8; 512];
+                match below(12) {
+                    0..=2 => dbs[db].insert(pgno, page),
+                    3 | 4 => dbs[db].insert_main(pgno, page),
+                    5 => _ = dbs[db].insert_if_room(pgno, page),
+                    6 => _ = dbs[db].insert_main_if_room(pgno, page),
+                    7 => _ = dbs[db].get_vec(pgno),
+                    8 => dbs[db].invalidate(pgno),
+                    9 if below(20) == 0 => dbs[db].clear(),
+                    _ => {
+                        let sorted = |c: &DbPageCache| {
+                            let mut v = c.cached_pgnos();
+                            v.sort_unstable();
+                            v
+                        };
+                        let mut want = dbs.each_ref().map(sorted);
+                        want[db].retain(|&pg| pg <= pgno);
+                        dbs[db].invalidate_above(pgno);
+                        assert_eq!(dbs.each_ref().map(sorted), want, "seed {seed}, end {pgno}");
+                    }
+                }
+                assert_eq!(pool.current_bytes(), pool.total_pages() * 512);
+            }
+        }
+    }
+
+    /// The point of the high-water mark: a commit that does not shrink its file must not wait for,
+    /// or hold up, the readers of the other databases in the pool.
+    #[test]
+    fn invalidate_above_takes_no_lock_unless_the_file_shrank() {
+        let pool = SharedRamCache::new(1 << 20);
+        let mut db = pool.handle();
+        for pg in 1..=50 {
+            db.insert(pg, vec![0; 4096]);
+        }
+        let reader = pool.inner.read();
+        db.invalidate_above(50); // would deadlock here if it took the write lock
+        db.invalidate_above(51);
+        drop(reader);
+        db.invalidate_above(49);
+        assert_eq!(db.len(), 49);
     }
 
     #[test]
