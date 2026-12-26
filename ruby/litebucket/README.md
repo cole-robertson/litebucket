@@ -85,6 +85,8 @@ Both modes read and write the **exact same S3 LTX1 bucket format**, so you can r
 
 **Batched mode, the gem's default, answers before the commit is in the bucket.** If the process is killed, or paused for more than a few seconds while another one takes over, its last commits can be lost. Your app only hears of it when it flushes. For writes that must not be lost, use `LiteBucket.with_durable_commit { … }` or `sync: :strict`.
 
+If `with_durable_commit` raises an error during an outage of the bucket, the row is still there and gets uploaded later. Don't simply write it again: look first whether it's there, or use a unique key. `LiteBucket::LostCommitError` means that another process took over and the commit is gone; look there too, because in rare cases it isn't.
+
 ## Restore & Inspect
 
 ```bash
