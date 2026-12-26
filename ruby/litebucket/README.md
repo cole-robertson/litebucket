@@ -64,7 +64,7 @@ That's it — `bundle exec litebucket-replicate` boots with zero Rails overhead 
 
 ## Ephemeral / Multi-Pod Cloud (No Persistent Disk)
 
-When deploying to ephemeral containers without a persistent volume (Laravel Cloud, Fly, Cloud Run, Render, DigitalOcean App Platform, Kubernetes), set `DATABASE_URL=litebucket://myapp/primary` (or use `LiteBucket.database_uri_from_env` in `config/database.yml` `production:`) so LiteBucket mounts its native SQLite VFS directly in-process via the Rails Railtie (and fails fast if bucket credentials are missing):
+When deploying to ephemeral containers without a persistent volume (Laravel Cloud, Fly, Cloud Run, Render, DigitalOcean App Platform, Kubernetes), set `DATABASE_URL=litebucket://myapp/primary`. LiteBucket then opens the databases directly in the bucket, inside your app's process:
 
 1. Add the gem:
 
@@ -73,13 +73,32 @@ When deploying to ephemeral containers without a persistent volume (Laravel Clou
 gem "litebucket"
 ```
 
-2. Point `config/database.yml` to LiteBucket:
+2. Leave `config/database.yml` as it is: with `DATABASE_URL`, the gem keeps all four databases of a new Rails app in the bucket, `myapp/primary`, `myapp/queue`, `myapp/cache` and `myapp/cable`. Or write them down yourself:
 
 ```yaml
 production:
-  adapter: sqlite3
-  database: <%= LiteBucket.database_uri_from_env("app/primary", fallback: "storage/production.sqlite3") %>
+  primary:
+    <<: *default
+    database: <%= LiteBucket.database_uri_from_env("myapp/primary") %>
+  cache:
+    <<: *default
+    database: <%= LiteBucket.cache_database_uri_from_env("myapp/cache") %>
+    migrations_paths: db/cache_migrate
+  queue:
+    <<: *default
+    database: <%= LiteBucket.queue_database_uri_from_env("myapp/queue") %>
+    migrations_paths: db/queue_migrate
+  cable:
+    <<: *default
+    database: <%= LiteBucket.cable_database_uri_from_env("myapp/cable") %>
+    migrations_paths: db/cable_migrate
 ```
+
+**Set `DATABASE_URL` in both cases.** With it, the app doesn't start if the bucket's name is missing. With `config/database.yml` alone, it starts without a message and writes to files inside the container, which are lost with it. If the app stops with `unable to open database file`, check the two keys.
+
+With Kamal, add the three names from above under `env: secret:` in `config/deploy.yml`, and lines like `AWS_ACCESS_KEY_ID=$AWS_ACCESS_KEY_ID` in `.kamal/secrets` (that file is in Git, so no real values). `DATABASE_URL` and `AWS_ENDPOINT_URL` go under `env: clear:`.
+
+The generated `bin/docker-entrypoint` creates the tables at the first start. If your host starts the app with anything else than `./bin/rails server`, run `bin/rails db:prepare` before it.
 
 Both modes read and write the **exact same S3 LTX1 bucket format**, so you can restore, inspect, or move between a VPS and ephemeral cloud with zero migration.
 
@@ -98,6 +117,44 @@ end
 Rails 8 starts it with `BEGIN IMMEDIATE` by itself. With Rails 7.1 and 7.2, add `default_transaction_mode: immediate` to `config/database.yml`. It has to be the outermost `transaction`: one inside another only joins it. `with_durable_commit` opens this transaction for you: put the look and the write into its block.
 
 **Ruby without Rails:** stop your own threads that write, and wait for them, before the process ends. A thread that is waiting for a locked database when the process stops can keep it from ending, with `sqlite3` older than 2.10.2 also without LiteBucket.
+
+### Solid Queue with its database in the bucket
+
+Run it inside the web server, in a single Puma process. That needs Solid Queue 1.3.1 or newer (a new Rails app has it) and one change: in `config/puma.rb`, replace the line `plugin :solid_queue if ENV["SOLID_QUEUE_IN_PUMA"]` with
+
+```ruby
+if ENV["SOLID_QUEUE_IN_PUMA"]
+  plugin :solid_queue
+  solid_queue_mode :async
+end
+```
+
+With Kamal, the generated `config/deploy.yml` already sets `SOLID_QUEUE_IN_PUMA`. Everywhere else, set `SOLID_QUEUE_IN_PUMA=true` yourself: without it, no job runs. **Leave out `plugin :litebucket`, and remove it from `config/puma.rb` if you have it:** with it, Puma ends with an error at every stop, and jobs that were interrupted don't run again by themselves.
+
+**Use `async` only inside Puma, not in a job container of its own.** There, Solid Queue ends its process hard whenever a job is still running after 5 seconds: in our test, the newest commits were missing in 12 of 12 such stops.
+
+- **It has to be exactly one process.** By default, Solid Queue starts several. They share its database and keep waiting for each other: in our tests, a new Rails app got 7 to 12 jobs done per minute out of 106, and 35 to 46% of the attempts to enqueue a job failed with "database is locked". In one process, it kept up with 106 jobs per minute without an error, like plain SQLite. More than that we didn't try.
+- **You have more than one process if** `WEB_CONCURRENCY` is set (`1` is already one worker next to the main process), `config/puma.rb` contains `workers`, `config/deploy.yml` has a role that runs `bin/jobs`, or a second server is up all the time. You notice it by `SQLite3::BusyException: database is locked` in the log, by pages that take many seconds or end with an error, and by jobs that fail with the same message. With `workers`, Puma also says `Puma starting in cluster mode` when it starts. In a rolling deploy, the old and the new process overlap for some seconds. No row was missing in our deploys, but pages can take several seconds then, and now and then one ends with an error.
+- **Jobs that are still running when the app stops:** Solid Queue gives them 5 seconds, then it may end the process hard. In batched mode, the newest commits can then be missing without a message; the only sign is exit code 1 instead of 143. In our tests, that was 7 to 58% of the stops with such jobs, and none of 56 stops without. **So keep jobs under 5 seconds, or split long ones into short steps.** You can raise the limit (`config.solid_queue.shutdown_timeout = 20.seconds` in `config/environments/production.rb`) if the container gets longer than that to stop. The whole stop takes some seconds more than the limit: Puma finishes its requests first, and the last commits are uploaded at the end. In Kamal, a role behind the proxy has 10 seconds, so set `stop_timeout: 30`.
+- **If you can't afford to lose these rows, put your app's own database in strict mode.** In `config/database.yml`, change this one line under `production:`, also if you use `DATABASE_URL`:
+
+  ```yaml
+    primary:
+      <<: *default
+      database: <%= LiteBucket.database_uri_from_env("myapp/primary", sync: :strict, shared: true) %>
+  ```
+
+  Don't write `?sync=strict` into `DATABASE_URL`: that puts the queue, the cache and the cable database in strict mode, too. To check, run this. It must say `sync=strict` for `primary` only:
+
+  ```bash
+  bin/rails runner 'ActiveRecord::Base.configurations.configs_for(env_name: Rails.env).each { |c| puts "#{c.name}: #{c.database}" }'
+  ```
+
+  In our tests, no row was missing in 52 stops with running jobs. Each write then takes as long as two requests to the bucket, about 85 ms at 40 ms per request and 505 ms at 250, instead of a few milliseconds. Writes wait for each other: with a slow bucket, a few per second are already too many. It protects your app's database only: a job that was enqueued right before the end may still be lost.
+- **To restart, stop Puma and start it again.** Don't use `bin/rails restart`, `pumactl restart` or the signal `SIGUSR2`: they replace the process without ending it. If a job is running, that can end the server, with plain SQLite too, and without Solid Queue it loses the newest rows.
+- **A job that is running when the app stops runs a second time after the restart, even if it finished in time.** Write jobs so that a second run does no harm. Very rarely, Solid Queue marks such a job as failed instead. If the process is killed without a SIGTERM, it does that with all running jobs, after about 5 minutes. Failed jobs don't run again by themselves: look for them in `SolidQueue::FailedExecution`.
+
+Databases in local files with `litebucket-replicate` aren't affected by any of this. You can also keep only the queue in a local file, but waiting jobs are then gone with the server's disk, and with `DATABASE_URL=litebucket://…` the gem moves the queue, the cache and the cable database into the bucket without a message.
 
 ## Restore & Inspect
 

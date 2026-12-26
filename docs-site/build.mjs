@@ -146,9 +146,18 @@ production:
   primary:
     <<: *default
     database: <%= LiteBucket.database_uri_from_env("myapp/primary") %>
+  cache:
+    <<: *default
+    database: <%= LiteBucket.cache_database_uri_from_env("myapp/cache") %>
+    migrations_paths: db/cache_migrate
   queue:
     <<: *default
-    database: <%= LiteBucket.queue_database_uri_from_env %>`;
+    database: <%= LiteBucket.queue_database_uri_from_env("myapp/queue") %>
+    migrations_paths: db/queue_migrate
+  cable:
+    <<: *default
+    database: <%= LiteBucket.cable_database_uri_from_env("myapp/cable") %>
+    migrations_paths: db/cable_migrate`;
 
 const SNIP_GIT_SQLITE_CLI = `
 # Local Native Branching (ZERO S3 creds, CoW reflinks, immutable changesets, surgical recovery & MCP!)
@@ -479,12 +488,13 @@ ${code(SNIP_FLUSH, 'rust', 'src/http/checkout.rs')}
 
 ${h3('shutdown', 'Which servers upload the last commits on <code>SIGTERM</code>')}
 <p>In Batched mode, a deploy only keeps the last commits if the process ends normally. Not every server does that on <code>SIGTERM</code>. We tested these with a slow bucket (250 ms per upload), in a release build.</p>
-<p><strong>This is how v0.8.1 behaves.</strong> Up to v0.8.0, Laravel's web server, Solid Queue and Falcon without Rails can lose the last commits, too.</p>
+<p><strong>This is how v0.8.1 (Ruby gem 0.6.1) behaves.</strong> Up to v0.8.0, Laravel's web server, Solid Queue and Falcon without Rails can lose the last commits, too.</p>
 ${table(['Server', 'By itself', 'What you add'], [
   [`Laravel for Rust, web server`, `yes`, `&ndash;`],
   [`Puma, single and cluster`, `yes`, `&ndash;`],
   [`Falcon, with and without Rails`, `yes`, `Start <code>falcon serve</code> with <code>--graceful-stop 20</code>: by default it kills its worker after 1 second, even if an upload is still running. Without Rails, stop your own threads that write first.`],
-  [`Solid Queue`, `yes`, `Its processes get 5 seconds to stop. If your jobs run longer, raise <code>SolidQueue.shutdown_timeout</code>, and give your container at least as much time.`],
+  [`Solid Queue, <a href="#rails-ruby">inside a single Puma process</a>`, `yes, if its jobs end within 5 seconds`, `If a job is still running then, Solid Queue may end the process hard, and the newest commits can be missing without a message. Raise <code>config.solid_queue.shutdown_timeout</code> only if your container gets longer than that to stop. In Kamal, a role behind the proxy has 10 seconds unless you set its <code>stop_timeout</code>.`],
+  [`Solid Queue with processes of its own (its default)`, `<strong>not always</strong>`, `Its processes wait for each other while they stop, and some are ended hard. In a new Rails app, the newest commits were missing in 3 of 60 stops, and in 41 of 56 if a job was still running.`],
   [`gunicorn with <code>sync</code> or <code>gthread</code> workers`, `yes`, `&ndash;`],
   [`uvicorn, and gunicorn with uvicorn workers`, `<strong>no</strong>`, `Stop your own threads that write first, then call <code>litebucket.flush_staged()</code> at the end of the app's lifespan (<a href="https://github.com/cole-robertson/litebucket/blob/main/python/litebucket/README.md#fastapi-upload-the-last-commits-at-shutdown">example</a>).`],
   [`Node.js`, `<strong>no</strong>`, `Handle <code>SIGTERM</code>: <code>server.close()</code> or <code>process.exit(0)</code>. Without a handler, Node ends at once.`],
@@ -742,27 +752,40 @@ servers:
         - LITEBUCKET_BUCKET
         - AWS_ACCESS_KEY_ID
         - AWS_SECRET_ACCESS_KEY`, 'yaml', 'Kamal VPS (0 scripts, 3 secrets)')}
-<p><strong>Ephemeral cloud containers (zero disk):</strong> set <code>DATABASE_URL=litebucket://myapp/primary</code> and let the Rails Railtie mount the in-process Cloud VFS directly (fails fast if bucket credentials are missing; skips cleanly during <code>SECRET_KEY_BASE_DUMMY=1</code> Docker builds):</p>
+<p><strong>Ephemeral cloud containers (zero disk):</strong> set <code>DATABASE_URL=litebucket://myapp/primary</code>, also if you write down the databases yourself as below, and let the Rails Railtie mount the in-process Cloud VFS directly (with <code>DATABASE_URL</code>, the app doesn't start if the bucket's name is missing; without it, it writes to local files without a message; skips cleanly during <code>SECRET_KEY_BASE_DUMMY=1</code> Docker builds):</p>
 ${code(`# Gemfile
 gem "litebucket", "~> ${GEM_VERSION}"
 
-# config/database.yml (works with Rails 8 Solid Queue / Cable too)
+# config/database.yml (Solid Queue: only inside a single Puma process, see below)
 production:
   primary:
     <<: *default
     database: <%= LiteBucket.database_uri_from_env("myapp/primary") %>
+  cache:
+    <<: *default
+    database: <%= LiteBucket.cache_database_uri_from_env("myapp/cache") %>
+    migrations_paths: db/cache_migrate
   queue:
     <<: *default
-    database: <%= LiteBucket.queue_database_uri_from_env %>
+    database: <%= LiteBucket.queue_database_uri_from_env("myapp/queue") %>
+    migrations_paths: db/queue_migrate
+  cable:
+    <<: *default
+    database: <%= LiteBucket.cable_database_uri_from_env("myapp/cable") %>
+    migrations_paths: db/cable_migrate
 
-# config/puma.rb — automatic before_fork & parallel SIGTERM drain barrier
-plugin :litebucket
+# config/puma.rb: Solid Queue in the same process. Replaces the generated line \`plugin :solid_queue if ENV["SOLID_QUEUE_IN_PUMA"]\`
+if ENV["SOLID_QUEUE_IN_PUMA"]
+  plugin :solid_queue
+  solid_queue_mode :async
+end
 
 # config/routes.rb — Prometheus /metrics & draining-aware readiness check
+# /metrics is open to everyone unless you set LITEBUCKET_METRICS_TOKEN
 mount LiteBucket::MetricsEndpoint => "/metrics"
 get "/ready" => ->(_env) { LiteBucket.draining? ? [503, {}, ["draining"]] : [200, {}, ["ok"]] }
 
-# Critical models: automatic RPO = 0 flush on commit (skips rollback)
+# app/models/order.rb: for models that must not lose a row. Each commit then waits for the bucket
 class Order < ApplicationRecord
   include LiteBucket::DurableCommits
 end
@@ -772,6 +795,15 @@ LiteBucket.branch(from: "prod/main", to: "preview/pr-42")
 # or from CLI: bin/rails "litebucket:branch[prod/main,preview/pr-42]"
 # Multi-replica Primary->Standby push invalidations (POST /_litebucket/notify)
 # auto-register standbys via signed X-LiteBucket-Peer (or LITEBUCKET_STANDBY_PEERS).`, 'ruby', 'Rails 8+ Cloud VFS setup')}
+<p><strong>Solid Queue with its database in the bucket has to run inside the web server, in a single Puma process,</strong> as above (Solid Queue 1.3.1 or newer). By default, it starts several processes that share its database and keep waiting for each other: in our tests, a new Rails app got 7 to 12 jobs done per minute out of 106, and 35 to 46% of the attempts to enqueue a job failed. In one process, it kept up with 106 jobs per minute without an error. <strong>Use <code>async</code> only inside Puma, not in a job container of its own:</strong> there, the newest commits were missing in 12 of 12 stops with a running job.</p>
+<ul>
+  <li><strong>You have more than one process if</strong> <code>WEB_CONCURRENCY</code> is set (<code>1</code> is already one worker next to the main process), <code>config/puma.rb</code> contains <code>workers</code>, <code>config/deploy.yml</code> has a role that runs <code>bin/jobs</code>, or a second server is up all the time. You notice it by <code>database is locked</code> in the log and by pages that take many seconds. In a rolling deploy, two overlap for some seconds: no row was missing in ours, but pages can take several seconds then, and now and then one ends with an error.</li>
+  <li><strong>Leave out <code>plugin :litebucket</code>, and remove it from <code>config/puma.rb</code> if you have it.</strong> With it, Puma ends with an error at every stop, and jobs that were interrupted don't run again by themselves.</li>
+  <li><strong>Jobs that are still running after 5 seconds when the app stops:</strong> the newest commits can be missing without a message, in our tests in 7 to 58% of the stops with such jobs. Keep jobs shorter, or split long ones into short steps. With your app's own database in strict mode, no row was missing in 52 such stops, but each write then takes as long as two requests to the bucket.</li>
+  <li><strong>To restart, stop Puma and start it again.</strong> Don't use <code>bin/rails restart</code>, <code>pumactl restart</code> or <code>SIGUSR2</code>: they replace the process without ending it.</li>
+  <li><strong>A job that is running when the app stops runs a second time after the restart,</strong> even if it finished in time.</li>
+</ul>
+<p>Databases in local files with <code>litebucket-replicate</code> aren't affected. <a href="https://github.com/cole-robertson/litebucket/blob/main/ruby/litebucket/README.md#solid-queue-with-its-database-in-the-bucket">More about this</a> in the gem's README.</p>
 
 ${h3('node-python', 'Node.js 24+ (node:sqlite) & Python 3 (sqlite3)')}
 <p>First-class prebuilt native packages ship for <strong>Node.js 24+</strong> (single dual-load N-API + <code>node:sqlite</code> VFS) and <strong>Python 3.9+</strong> (zero-dependency <code>ctypes</code> + stdlib <code>sqlite3</code>) — including Cloud VFS, in-process Gear 1 WAL replication, multi-replica write-forwarding middleware, Drizzle / SQLAlchemy adapters, and 1-PUT CoW branching for AI agent sandboxes. <a href="#rails-ruby">On a Mac, cloud databases don't open yet.</a></p>
