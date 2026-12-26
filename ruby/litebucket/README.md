@@ -83,6 +83,8 @@ production:
 
 Both modes read and write the **exact same S3 LTX1 bucket format**, so you can restore, inspect, or move between a VPS and ephemeral cloud with zero migration.
 
+**Batched mode, the gem's default, answers before the commit is in the bucket.** If the process is killed, or paused for more than a few seconds while another one takes over, its last commits can be lost. Your app only hears of it when it flushes. For writes that must not be lost, use `LiteBucket.with_durable_commit { … }` or `sync: :strict`.
+
 ## Restore & Inspect
 
 ```bash
