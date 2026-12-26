@@ -1071,9 +1071,7 @@ impl LocalBranchRepo {
             .unwrap_or(false);
         if exists {
             if !force {
-                return Err(VfsError::S3(S3Error::Config(format!(
-                    "local branch '{clean}' already exists (pass --force to overwrite)"
-                ))));
+                return Err(branch_exists(&clean));
             }
             drop(cat);
             if from_branch == clean {
@@ -1138,15 +1136,20 @@ impl LocalBranchRepo {
         // Fork the writable branch file directly from the immutable base snapshot (instant reflink
         // on APFS/Btrfs/XFS with 0 bytes copied, or fast clean copy on ext4!).
         let dst_path = self.branches_dir().join(format!("{clean}.sqlite3"));
-        remove_sqlite_and_sidecars(&dst_path).map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
-        let (strategy, bytes_copied) =
-            clone_immutable_snapshot_to_writable(Path::new(&base_rev.snapshot_path), &dst_path)?;
+        let (copy, strategy, bytes_copied) =
+            clone_immutable_snapshot_to_writable(Path::new(&base_rev.snapshot_path), &self.branches_dir())?;
 
         let now_ms = Utc::now().timestamp_millis();
         let ttl = ttl_secs.filter(|&s| s > 0);
         let expires_at_ms = ttl.map(|s| now_ms.saturating_add((s as i64).saturating_mul(1_000)));
 
-        let cat = self.open_catalog()?;
+        // Several can want the same name at once. Whoever records it here first has it, and nobody touches the
+        // file without this lock on the catalog.
+        let mut cat = self.open_catalog()?;
+        let cat = cat.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if cat.query_row("SELECT EXISTS (SELECT 1 FROM branches WHERE name = ?1 AND status = 'active')", params![clean], |r| r.get(0))? {
+            return Err(branch_exists(clean));
+        }
         // One statement, so `gc` and `prune` see the branch or the branch sees them.
         let recorded = cat.execute(
             "INSERT OR REPLACE INTO branches (name, path, parent_branch, fork_rev_id, head_rev_id, strategy, bytes_copied, ttl_secs, expires_at_ms, created_at_ms, status)
@@ -1164,9 +1167,13 @@ impl LocalBranchRepo {
             ],
         )?;
         if recorded == 0 {
-            let _ = remove_sqlite_and_sidecars(&dst_path);
             return Err(revision_removed(&[&base_rev.rev_id]));
         }
+        remove_sqlite_and_sidecars(&dst_path).map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+        fs::rename(copy.path(), &dst_path)
+            .map_err(|e| VfsError::S3(S3Error::Config(format!("atomic branch rename failed: {e}"))))?;
+        sync_parent_dir(&dst_path)?;
+        cat.commit()?;
 
         Ok(LocalBranchInfo {
             name: clean.to_string(),
@@ -2011,35 +2018,29 @@ impl LocalBranchRepo {
                 "refusing to shred 'main' branch".into(),
             )));
         }
-        let cat = self.open_catalog()?;
-        let live_children: i64 = cat.query_row(
-            "SELECT COUNT(*) FROM branches WHERE parent_branch = ?1 AND status = 'active'",
-            params![branch_name],
+        // Until the file is gone, or we would delete that of the next branch with this name.
+        let mut cat = self.open_catalog()?;
+        let cat = cat.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        shred_in(&cat, branch_name)?;
+        cat.commit()?;
+        Ok(())
+    }
+
+    /// Shred a branch that has expired, if it still has when we get to it: somebody may have created a new one
+    /// with its name, or given it more time.
+    fn shred_expired(&self, branch: &LocalBranchInfo, now_ms: i64) -> Result<bool, VfsError> {
+        let mut cat = self.open_catalog()?;
+        let cat = cat.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let still: bool = cat.query_row(
+            "SELECT EXISTS (SELECT 1 FROM branches WHERE name = ?1 AND created_at_ms = ?2 AND status = 'active' AND expires_at_ms <= ?3)",
+            params![branch.name, branch.created_at_ms, now_ms],
             |r| r.get(0),
         )?;
-        if live_children > 0 {
-            return Err(VfsError::S3(S3Error::Config(format!(
-                "cannot shred local branch '{branch_name}': {live_children} active child branch(es) still depend on it"
-            ))));
+        if still {
+            shred_in(&cat, &branch.name)?;
+            cat.commit()?;
         }
-        let path_str: Option<String> = cat
-            .query_row(
-                "SELECT path FROM branches WHERE name = ?1 AND status = 'active'",
-                params![branch_name],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(path_str) = path_str else {
-            return Err(VfsError::S3(S3Error::NotFound(format!(
-                "local branch '{branch_name}' not found"
-            ))));
-        };
-        cat.execute(
-            "UPDATE branches SET status = 'deleted' WHERE name = ?1",
-            params![branch_name],
-        )?;
-        let _ = remove_sqlite_and_sidecars(Path::new(&path_str));
-        Ok(())
+        Ok(still)
     }
 
     /// Reap expired TTL branches AND safely garbage-collect unreferenced `fork:*` revision snapshots
@@ -2077,8 +2078,9 @@ impl LocalBranchRepo {
                 reaped_branches.push(b.name.clone());
                 continue;
             }
-            self.shred_branch(&b.name)?;
-            reaped_branches.push(b.name.clone());
+            if self.shred_expired(b, now_ms)? {
+                reaped_branches.push(b.name.clone());
+            }
         }
 
         // Reclaim auto-created `fork:*` ancestor snapshots no longer pinned by any active branch or open PR!
@@ -4480,6 +4482,42 @@ fn check_same_branch(
     })
 }
 
+/// `cat` holds the catalog's write lock.
+fn shred_in(cat: &Connection, branch_name: &str) -> Result<(), VfsError> {
+    let live_children: i64 = cat.query_row(
+        "SELECT COUNT(*) FROM branches WHERE parent_branch = ?1 AND status = 'active'",
+        params![branch_name],
+        |r| r.get(0),
+    )?;
+    if live_children > 0 {
+        return Err(VfsError::S3(S3Error::Config(format!(
+            "cannot shred local branch '{branch_name}': {live_children} active child branch(es) still depend on it"
+        ))));
+    }
+    let path_str: Option<String> = cat
+        .query_row(
+            "SELECT path FROM branches WHERE name = ?1 AND status = 'active'",
+            params![branch_name],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(path_str) = path_str else {
+        return Err(VfsError::S3(S3Error::NotFound(format!(
+            "local branch '{branch_name}' not found"
+        ))));
+    };
+    cat.execute(
+        "UPDATE branches SET status = 'deleted' WHERE name = ?1",
+        params![branch_name],
+    )?;
+    let _ = remove_sqlite_and_sidecars(Path::new(&path_str));
+    Ok(())
+}
+
+fn branch_exists(name: &str) -> VfsError {
+    VfsError::S3(S3Error::Config(format!("local branch '{name}' already exists (pass --force to overwrite)")))
+}
+
 fn remove_sqlite_and_sidecars(path: &Path) -> std::io::Result<()> {
     // SQLite takes a `-wal` or `-journal` that stays for one of the next file with this name.
     for suffix in ["", "-wal", "-journal", "-shm"] {
@@ -5042,11 +5080,8 @@ fn check_new_snapshot(snap: &Path) -> Result<(), VfsError> {
 
 fn clone_immutable_snapshot_to_writable(
     src_snap: &Path,
-    dst: &Path,
-) -> Result<(SnapshotStrategy, u64), VfsError> {
-    let parent = dst.parent().ok_or_else(|| {
-        VfsError::S3(S3Error::Config("branch path has no parent dir".into()))
-    })?;
+    parent: &Path,
+) -> Result<(WipCopy, SnapshotStrategy, u64), VfsError> {
     fs::create_dir_all(parent).map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
     // Keeps other processes from sweeping `tmp`, and removes it if we return early.
     let wip = WipCopy::new_in(parent).map_err(|e| {
@@ -5073,12 +5108,7 @@ fn clone_immutable_snapshot_to_writable(
         (SnapshotStrategy::Backup, copied)
     };
 
-    fs::rename(&tmp, dst).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        VfsError::S3(S3Error::Config(format!("atomic branch rename failed: {e}")))
-    })?;
-    sync_parent_dir(dst)?;
-    Ok((strategy, bytes_copied))
+    Ok((wip, strategy, bytes_copied))
 }
 
 fn ensure_outbox_columns(conn: &Connection) -> Result<(), VfsError> {

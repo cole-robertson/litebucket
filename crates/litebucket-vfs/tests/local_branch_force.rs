@@ -91,3 +91,71 @@ fn an_old_journal_never_gets_into_the_new_branch() {
         assert_eq!(state(&Connection::open(&new.path).unwrap()), "ok new=2667", "force: {force}");
     }
 }
+
+/// Several agents that pick the same name. One gets the branch, and what it does there stays.
+#[test]
+fn only_one_of_several_gets_a_name() {
+    let (d, r) = repo("WAL");
+    for round in 0..15 {
+        let name = format!("feat{round}");
+        let start = std::sync::Barrier::new(4);
+        let winners: Vec<String> = std::thread::scope(|s| {
+            let agents: Vec<_> = (0..4)
+                .map(|agent| {
+                    let (d, name, start) = (&d, &name, &start);
+                    s.spawn(move || {
+                        let r = LocalBranchRepo::open(d.0.join("app.sqlite3")).unwrap();
+                        start.wait();
+                        // Not all at the same moment: one may be done while another is still at it.
+                        std::thread::sleep(std::time::Duration::from_micros(agent * 700 * (round % 5)));
+                        r.branch("main", name, None, None, false).map_err(|e| assert!(e.to_string().contains("already exists"), "{e}")).ok()?;
+                        run(&r, name, &format!("UPDATE t SET v = 'agent{agent}'"));
+                        Some(format!("ok agent{agent}=4000"))
+                    })
+                })
+                .collect();
+            agents.into_iter().filter_map(|a| a.join().unwrap()).collect()
+        });
+        assert_eq!(winners.len(), 1, "round {round}: {winners:?} were told that the branch is theirs");
+        assert_eq!(state(&r.open_branch_conn(&name).unwrap()), winners[0], "round {round}");
+    }
+}
+
+/// `shred` and somebody who takes the name as soon as it is free.
+#[test]
+fn a_shred_does_not_take_the_next_branch_along() {
+    let (d, r) = repo("WAL");
+    for round in 0..40 {
+        r.branch("main", "feat", None, None, false).unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| LocalBranchRepo::open(d.0.join("app.sqlite3")).unwrap().shred_branch("feat").unwrap());
+            while r.branch("main", "feat", None, None, false).is_err() {}
+        });
+        let path = r.list_branches().unwrap().into_iter().find(|b| b.name == "feat").unwrap().path;
+        assert!(std::path::Path::new(&path).exists(), "round {round}: the new branch has no file");
+        assert_eq!(state(&r.open_branch_conn("feat").unwrap()), "ok old=4000", "round {round}");
+        r.shred_branch("feat").unwrap();
+    }
+}
+
+/// `gc` reads which branches have expired, and deletes them after that.
+#[test]
+fn gc_does_not_take_a_new_branch_for_the_expired_one() {
+    let (d, r) = repo("WAL");
+    for round in 0..40 {
+        for n in 0..4 {
+            r.branch("main", &format!("old{n}"), None, Some(1), false).unwrap();
+        }
+        // In an hour they have expired. The new `old3` never does.
+        let later = chrono::Utc::now().timestamp_millis() + 3_600_000;
+        std::thread::scope(|s| {
+            s.spawn(|| LocalBranchRepo::open(d.0.join("app.sqlite3")).unwrap().gc_branches(Some(later), false).unwrap());
+            while r.branch("main", "old3", None, None, true).is_err() {}
+        });
+        let left = r.list_branches().unwrap();
+        assert!(left.iter().any(|b| b.name == "old3"), "round {round}: gc deleted the new branch");
+        assert_eq!(state(&r.open_branch_conn("old3").unwrap()), "ok old=4000", "round {round}");
+        r.shred_branch("old3").unwrap();
+        r.gc_branches(Some(later), false).unwrap();
+    }
+}
