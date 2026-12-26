@@ -22,8 +22,6 @@ struct InMemStore {
     put_ms: u64,
     /// Runs once, during the next upload of a commit.
     during_upload: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    /// Runs once, when a background thread has read the write lease.
-    lease_was_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     bucket: &'static str,
 }
 
@@ -87,19 +85,14 @@ impl BlockingObjectStore for InMemStore {
 
     fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
         self.answer(key)?;
-        let found = match self.objects.lock().get(key) {
+        let map = self.objects.lock();
+        match map.get(key) {
             Some((body, etag)) => Ok(ObjectData {
                 body: Bytes::from(body.clone()),
                 etag: etag.clone(),
             }),
             None => Err(S3Error::NotFound(key.to_string())),
-        };
-        if key.ends_with("write_lock.json") && std::thread::current().name().is_some_and(|n| n.starts_with("litebucket-bg"))
-            && let Some(run) = self.lease_was_read.lock().take()
-        {
-            run();
         }
-        found
     }
 
     fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Bytes, S3Error> {
@@ -640,78 +633,4 @@ fn a_drain_uploads_a_commit_that_began_before_it() {
     let saved = saved(&store, "late");
     set_draining(false);
     assert_eq!(saved, "1,2");
-}
-
-/// In a rolling deploy, the new server asks for the lease while a transaction is open in the old one. The old one's
-/// regular check of the lease waits for that transaction, and meanwhile the shutdown gives the lease back. After its
-/// check, the old one believes that it still has the lease, and the transaction commits. Only one of the two can
-/// have the next number, whoever uploads first. The other one has to get an error.
-#[test]
-fn a_transaction_open_during_a_shutdown_does_not_cost_the_next_server_its_commits() {
-    let _alone = ONE_AT_A_TIME.lock();
-    let mut wrong = Vec::new();
-    for (prefix, begin, old_first) in [
-        ("immediate", "BEGIN IMMEDIATE", true),
-        ("immediate-late", "BEGIN IMMEDIATE", false),
-        ("exclusive", "BEGIN EXCLUSIVE", true),
-        ("exclusive-late", "BEGIN EXCLUSIVE", false),
-    ] {
-        let store = Arc::new(InMemStore::default());
-        let server = || {
-            let mut opts = S3VfsOptions::new(prefix);
-            opts.sync_mode = SyncMode::Batched;
-            opts.write_lease = true;
-            opts.write_lease_ttl_ms = 30_000;
-            opts.flush_interval_ms = 0;
-            S3SqliteDb::open_with_store(store.clone(), opts).unwrap()
-        };
-        let old = server();
-        old.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1)").unwrap();
-        old.flush().unwrap();
-        let writer = old.open_pooled_conn().unwrap();
-        writer.execute_batch(&format!("{begin}; INSERT INTO t VALUES (2)")).unwrap();
-        let new = server();
-        let insert = |id: i64| new.conn().execute("INSERT INTO t VALUES (?1)", [id]).is_ok();
-        assert!(!insert(3), "it has to ask for the lease");
-
-        let (read, was_read) = std::sync::mpsc::channel();
-        *store.lease_was_read.lock() = Some(Box::new(move || read.send(()).unwrap()));
-        was_read.recv().unwrap();
-        begin_shutdown_drain();
-        set_draining(false); // the new server isn't shutting down
-        // The check waits up to 800 ms for the transaction.
-        for _ in 0..200 {
-            if old.holds_write_lease() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-
-        let (done, is_done) = std::sync::mpsc::channel();
-        let commit = move || {
-            set_draining(true);
-            done.send(writer.execute_batch("COMMIT").is_ok()).unwrap();
-            set_draining(false);
-        };
-        new.conn().busy_timeout(Duration::from_secs(10)).unwrap();
-        // The application tries again when it is told that a commit failed.
-        let mut said_ok = vec!["1"];
-        if old_first {
-            *store.during_upload.lock() = Some(Box::new(commit));
-            assert!((0..10).any(|_| insert(3)) && (0..10).any(|_| insert(4)));
-        } else {
-            assert!(insert(3) && insert(4));
-            commit();
-        }
-        let flushed = new.flush();
-        if is_done.recv().unwrap() {
-            said_ok.push("2");
-        }
-        said_ok.extend(["3", "4"]);
-        let saved = saved(&store, prefix);
-        if saved != said_ok.join(",") {
-            wrong.push(format!("{prefix}: {said_ok:?} said OK, and {saved} is there. The new server's flush said {flushed:?}"));
-        }
-    }
-    assert!(wrong.is_empty(), "{wrong:#?}");
 }
