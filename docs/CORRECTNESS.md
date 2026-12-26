@@ -64,7 +64,7 @@ It is deliberately conservative: guarantees listed here are backed by determinis
 
 With the write lease, only one process writes at a time, and it hands the lease over when another one asks. **If one process uses the lease, every process that writes to the same database has to.** Ruby and Laravel use it by default. Python, Node, Rust and plain `file:…?vfs=litebucket` URIs don't.
 
-**What happens otherwise:** in batched mode, a `COMMIT` says OK while the commit still waits in memory. If another process writes without the lease in that moment, everything that waits is dropped. The next flush says so, but an app that never flushes doesn't hear of it.
+**What happens otherwise:** in batched mode, a `COMMIT` says OK while the commit still waits in memory. If another process writes without the lease in that moment, everything that waits is dropped. The next flush says so, and so does a line on stderr, for an app that never flushes.
 
 A flush or a strict `COMMIT` that says OK is safe: after every upload, the process looks whether the upload is part of the history, whatever its lease says. Up to v0.8.0 it didn't always look, and such a commit could be lost too, if the other process had written more than 32 commits (`retain_txids`) and old ones were cleaned up.
 
@@ -89,4 +89,4 @@ If no process uses the lease, every commit looks whether somebody else has writt
 | `litebucket restore`, `rekey`, `promote`, `push --force`, `branch --force`, `clone --force` | **Writes without it**, and tells the holder to read everything again | They replace the database. Stop the app's writes first |
 | `litebucket replicate` | Doesn't use it | It has to be the only writer of its prefix |
 
-**Known limit: a suspended machine.** The lease is timed with a clock that stands still while a machine is suspended (a laptop that sleeps, a VM that is paused). Right after waking up, a process can still trust a lease that ran out long ago and that somebody else has taken over. For about a second it can then say OK to batched commits that are dropped afterwards. The next flush says so. A flush or a strict `COMMIT` notices at once.
+**Known limit: a suspended machine.** The lease is timed with a clock that stands still while a machine is suspended (a laptop that sleeps, a VM that is paused). Right after waking up, a process can still trust a lease that ran out long ago and that somebody else has taken over. For about a second it can then say OK to batched commits that are dropped afterwards. The next flush says so, and a line on stderr. A flush or a strict `COMMIT` notices at once.

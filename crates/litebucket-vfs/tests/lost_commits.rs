@@ -3,7 +3,8 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -14,11 +15,18 @@ use litebucket_vfs::{
 };
 use parking_lot::Mutex;
 
+const UP: u8 = 0;
+const DOWN: u8 = 1;
+/// The background's uploads fail, and a commit that uploads itself works: so a rival can be first.
+const DOWN_FOR_THE_UPLOADER: u8 = 2;
+
 #[derive(Default)]
 struct Bucket {
     objects: Mutex<HashMap<String, (Vec<u8>, String)>>,
     metrics: S3Metrics,
     etags: AtomicU64,
+    /// Which uploads fail: [`UP`], [`DOWN`] or [`DOWN_FOR_THE_UPLOADER`].
+    outage: AtomicU8,
 }
 
 impl Bucket {
@@ -31,6 +39,11 @@ impl Bucket {
 
 impl BlockingObjectStore for Bucket {
     fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+        let in_background = std::thread::current().name().is_some_and(|n| n.starts_with("litebucket-"));
+        let outage = self.outage.load(Ordering::SeqCst);
+        if outage == DOWN || outage == DOWN_FOR_THE_UPLOADER && in_background {
+            return Err(S3Error::Status { status: 503, key: key.into(), body: "down".into() });
+        }
         let mut map = self.objects.lock();
         if map.contains_key(key) {
             return Err(S3Error::PreconditionFailed(key.to_string()));
@@ -420,5 +433,138 @@ fn catching_up_works_after_a_loss_and_does_not_hide_it() {
         db.conn().execute("INSERT INTO t VALUES (3)", []).unwrap();
         flush(&db).expect("row 1 was reported, and row 3 is safe");
         assert_eq!(rows_in_bucket(&bucket, &prefix), [2, 3, 1000]);
+    }
+}
+
+/// What a process writes to stderr when commits that said OK are lost: one line for each loss, also if nobody
+/// flushes. Nothing for a `COMMIT` that has told the app itself.
+#[test]
+fn a_loss_is_told_on_stderr() {
+    if let Ok(scene) = std::env::var("LOST_COMMITS_SCENE") {
+        return scene_for_stderr(&scene);
+    }
+    let scenes = [
+        ("nobody flushes", 1),
+        ("two losses", 2),
+        ("the next write finds it", 1),
+        ("closed", 1),
+        ("a commit that uploads itself", 0),
+        ("a strict commit", 0),
+        ("an outage with many databases", 0),
+    ];
+    let mut wrong = Vec::new();
+    for (scene, want) in scenes {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "a_loss_is_told_on_stderr", "--nocapture"])
+            .env("LOST_COMMITS_SCENE", scene)
+            .stdout(Stdio::piped())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let line = |l: &&str| {
+            l.starts_with("[litebucket] lost-")
+                && l.ends_with(": commits that had not reached the bucket yet are lost. Look for their rows before you write them again.")
+        };
+        let lines = stderr.lines().filter(line).count();
+        if !out.status.success() || lines != want || stderr.matches("are lost").count() != want {
+            wrong.push(format!("{scene}: {lines} lines instead of {want}, {}\n{stderr}", out.status));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+fn scene_for_stderr(scene: &str) {
+    match scene {
+        "nobody flushes" => {
+            let (bucket, prefix, db) = open("a");
+            let second = db.open_pooled_conn().unwrap();
+            bucket.outage.store(DOWN_FOR_THE_UPLOADER, Ordering::SeqCst);
+            for id in 1..=5 {
+                db.conn().execute("INSERT INTO t VALUES (?1)", [id]).unwrap();
+                second.execute("INSERT INTO t VALUES (?1)", [id + 100]).unwrap();
+            }
+            take_over(&bucket, &prefix);
+            bucket.outage.store(UP, Ordering::SeqCst);
+            wait_until_lost(&db);
+            drop(second);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        "two losses" => {
+            let (bucket, prefix, db) = open("b");
+            for id in 1..=2 {
+                take_over(&bucket, &prefix);
+                commit_and_lose(&db, id);
+                db.conn().execute_batch("PRAGMA litebucket_catch_up;").unwrap();
+            }
+        }
+        "the next write finds it" => {
+            let bucket = Arc::new(Bucket::default());
+            let mut opts = S3VfsOptions::new("lost-c");
+            opts.sync_mode = SyncMode::Batched;
+            opts.flush_interval_ms = 0;
+            opts.write_lease = true;
+            opts.write_lease_ttl_ms = 1_000;
+            let db = S3SqliteDb::open_with_store(bucket.clone(), opts).unwrap();
+            db.conn().busy_timeout(Duration::from_secs(10)).unwrap();
+            db.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY);").unwrap();
+            db.flush().unwrap();
+            db.conn().execute("INSERT INTO t VALUES (1)", []).unwrap();
+            db.set_simulated_sigstop(true);
+            std::thread::sleep(Duration::from_millis(1_200));
+            take_over(&bucket, "lost-c");
+            db.set_simulated_sigstop(false);
+            let _ = db.conn().execute("INSERT INTO t VALUES (2)", []);
+            let _ = db.flush();
+            assert!(!rows_in_bucket(&bucket, "lost-c").contains(&1));
+        }
+        "closed" => {
+            let (bucket, prefix, db) = open("d");
+            bucket.outage.store(DOWN, Ordering::SeqCst);
+            db.conn().execute("INSERT INTO t VALUES (1)", []).unwrap();
+            drop(db);
+            bucket.outage.store(DOWN_FOR_THE_UPLOADER, Ordering::SeqCst);
+            take_over(&bucket, &prefix);
+            bucket.outage.store(UP, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_secs(3));
+            assert_eq!(rows_in_bucket(&bucket, &prefix), [1000]);
+        }
+        "a commit that uploads itself" => {
+            let (bucket, prefix, db) = open("e");
+            take_over(&bucket, &prefix);
+            commit_many(&db, 20).expect_err("another writer was faster");
+        }
+        "a strict commit" => {
+            let (bucket, prefix, _batched) = open("f");
+            let db = S3SqliteDb::open_with_store(bucket.clone(), S3VfsOptions::new(&prefix)).unwrap();
+            db.conn().execute_batch("BEGIN IMMEDIATE; INSERT INTO t VALUES (1)").unwrap();
+            take_over(&bucket, &prefix);
+            db.conn().execute_batch("COMMIT").expect_err("another writer was faster");
+        }
+        "an outage with many databases" => {
+            let all: Vec<_> = (0..40).map(|i| open(&format!("g{i}"))).collect();
+            all.iter().for_each(|(bucket, ..)| bucket.outage.store(DOWN, Ordering::SeqCst));
+            let mut waiting = vec![Vec::new(); all.len()];
+            let mut refused = 0;
+            for id in 1..=5 {
+                for ((_, _, db), waiting) in all.iter().zip(&mut waiting) {
+                    match db.conn().execute("INSERT INTO t VALUES (?1)", [id]) {
+                        Ok(_) => waiting.push(id),
+                        Err(_) => refused += 1,
+                    }
+                    refused += usize::from(commit_many(db, 20).is_err());
+                    let _ = db.conn().execute_batch("ROLLBACK");
+                }
+            }
+            assert!(refused >= 200, "only {refused} commits have uploaded themselves");
+            all.iter().for_each(|(bucket, ..)| bucket.outage.store(UP, Ordering::SeqCst));
+            for ((bucket, prefix, db), waiting) in all.iter().zip(waiting) {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while db.flush().is_err() {
+                    assert!(Instant::now() < deadline, "{prefix} can't be flushed");
+                }
+                assert!(waiting.iter().all(|id| rows_in_bucket(bucket, prefix).contains(id)), "{prefix} has lost {waiting:?}");
+            }
+        }
+        other => panic!("{other}"),
     }
 }
