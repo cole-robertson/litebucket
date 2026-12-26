@@ -60,7 +60,9 @@ servers:
 
 That's it — `bundle exec litebucket-replicate` boots with zero Rails overhead (~32 MiB RAM), replicates `/rails/storage/production.sqlite3` + `/rails/storage/tenants/*.sqlite3` every 1s with 5m L1 / 1h L2 rollups, and drains cleanly on `SIGTERM`.
 
-When it starts with a database, it refuses to upload a very small one (up to 64 pages, usually 256 KB) if the backup has at least 8 pages (usually 32 KB) and is more than four times as large. It says so on stderr. It looks only once: a file that is replaced while it runs replaces the backup too. If yours is the right one, start it once with `--force-overwrite`. **That counts for all databases and all tenants until it ends, also for tenants that appear later: each new, empty one replaces its backup too.**
+The replicator refuses to upload a very small database (up to 64 pages, usually 256 KB) if its backup has at least 8 pages (usually 32 KB) and is more than four times as large. If the backup is a single upload, it also refuses a database of up to 16 pages that is only a little smaller. It says so on stderr. **Then stop it and your app at once.** The replicator looks again at every pass. As soon as the database has grown past one of these limits, at 65 pages at the latest, it's uploaded and replaces the backup without another word. A file that is replaced while the replicator runs isn't refused at all.
+
+If yours is the right one, start it once with `--force-overwrite`. **That counts for all databases and all tenants until it ends, also for tenants that appear later: each new, empty one replaces its backup too.**
 
 ---
 

@@ -73,20 +73,24 @@ export interface ReplicateConfig {
   max_workers?: number;
   lock_file?: string | null;
   /**
-   * After how many pages the `-wal` file is shortened (1000 by default). `0`: never, so it grows. A very small number can
-   * cause many "database is locked" errors in an app that doesn't wait for locks, as in `node:sqlite` by default.
+   * After how many pages a checkpoint runs, so that the `-wal` file is used again from the start (1000 by default). `0`:
+   * never, so it grows. With a smaller number, already with 100, an app that doesn't wait for locks gets more "database
+   * is locked" errors. `node:sqlite` doesn't wait by default.
    */
   checkpoint_pages?: number;
-  /** The same as `checkpoint_pages`, also `0`. That one counts if both are set. */
+  /** @deprecated Has no effect. Use `checkpoint_pages`. */
   checkpoint_threshold_pages?: number;
   /** After how many uploads the bucket is compacted and cleaned up (64 by default). `0`: never, so it grows. */
   compact_every?: number;
-  /** The same as `compact_every`, also `0`. That one counts if both are set. */
+  /** @deprecated Has no effect. Use `compact_every`. */
   compact_every_txids?: number;
   retain_txids?: number;
-  /** How long commits stay in the bucket (168 by default, or `LITEBUCKET_RETAIN_HOURS`). `0`: only `retain_txids` counts. */
+  /**
+   * How many hours commits stay in the bucket (168 by default, or `LITEBUCKET_RETAIN_HOURS`), but a restore usually
+   * reaches back only to the last compaction. `0`: only `retain_txids` counts.
+   */
   retain_hours?: number;
-  /** The same in seconds, also `0`. `retain_hours` counts if both are set, and so does `LITEBUCKET_RETAIN_HOURS`. */
+  /** @deprecated Has no effect. Use `retain_hours`, in hours. */
   retain_duration_secs?: number;
   once?: boolean;
   /**

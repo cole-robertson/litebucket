@@ -53,6 +53,12 @@ class ReplicateOptionsTest < Minitest::Test
       assert_equal [2, 300], [status.exitstatus, saved], "#{flag}: #{said}"
       assert_includes said, "invalid option: #{flag}"
     end
+    # After `--` comes the folder, whatever it is called.
+    Dir.mkdir(File.join(@dir, "--force-overwrite"))
+    args = ["--once", "--db", @small, "--prefix", @root, "-f", "--", "--force-overwrite"]
+    said, status = Open3.capture2e(RbConfig.ruby, "-I#{LIB}", EXE, *args, chdir: @dir)
+    assert_equal [2, 300], [status.exitstatus, saved], said
+
     said, status = replicate(@large, "--int", "20", "--retain", "24") # as before
     assert_predicate status, :success?, said
   end

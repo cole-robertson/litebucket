@@ -577,61 +577,57 @@ async function replicate(prefix, options, { entry = {}, rows = 1, commits = 0, p
 
 const newPrefix = () => `node-options/${crypto.randomUUID()}`;
 
-test('The names in the type file that nobody read do what they say', async () => {
-  const counts = async (options, counter, some) => {
+// Apps may have them, and they have never done anything. An upgrade must not switch them on.
+test('Three old names stay without effect, whatever else is set, and a line names the one that works', async () => {
+  const use = {
+    checkpoint_threshold_pages: 'Use "checkpoint_pages"',
+    compact_every_txids: 'Use "compact_every"',
+    retain_duration_secs: 'Use "retain_hours", in hours',
+  };
+  const counts = (end) => [end.total_syncs, end.total_checkpoints, end.total_compactions, end.transactions];
+  const lines = (options) =>
+    Object.keys(use).filter((name) => options[name] != null).map((name) => `[litebucket] "${name}" has no effect. ${use[name]}`);
+  const plain = await replicate(newPrefix(), {}, { commits: 12 });
+  assert.deepEqual([counts(plain), plain.said], [[13, 0, 0, 13], []]);
+  const same = async (options) => {
     const end = await replicate(newPrefix(), options, { commits: 12 });
-    assert.equal(end[counter] > 0, some, `${JSON.stringify(options)}: ${end[counter]} ${counter}`);
-    assert.deepEqual(end.said, [], JSON.stringify(options));
+    assert.deepEqual([counts(end), end.said], [counts(plain), lines(options)], JSON.stringify(options));
   };
   await Promise.all([
-    counts({}, 'total_checkpoints', false),
-    counts({ checkpoint_pages: 4 }, 'total_checkpoints', true),
-    counts({ checkpoint_threshold_pages: 4 }, 'total_checkpoints', true),
-    counts({ checkpoint_threshold_pages: null }, 'total_checkpoints', false),
-    counts({}, 'total_compactions', false),
-    counts({ compact_every: 4 }, 'total_compactions', true),
-    counts({ compact_every_txids: 4 }, 'total_compactions', true),
+    { checkpoint_threshold_pages: 1 },
+    { checkpoint_threshold_pages: 0 },
+    { compact_every_txids: 1 },
+    { retain_duration_secs: 0 },
+    { checkpoint_threshold_pages: '1', compact_every_txids: 1.5, retain_duration_secs: -1 },
+    { checkpoint_threshold_pages: 1, compact_every_txids: 1, retain_duration_secs: 0 },
+    { checkpoint_threshold_pages: null, compact_every_txids: null, retain_duration_secs: null },
+  ].map(same));
+
+  // Beside the names that work, these count.
+  const working = async (options, counter) => {
+    const end = await replicate(newPrefix(), options, { commits: 12 });
+    assert.ok(end[counter] > 0, `${JSON.stringify(options)}: ${end[counter]} ${counter}`);
+    assert.deepEqual(end.said, lines(options));
+  };
+  await Promise.all([
+    working({ checkpoint_pages: 4, checkpoint_threshold_pages: 0 }, 'total_checkpoints'),
+    working({ compact_every: 4, compact_every_txids: 0 }, 'total_compactions'),
   ]);
   // All commits but the last are 2 s old when the last compaction looks for what may go.
-  const often = { compact_every_txids: 1, retain_txids: 1 };
-  const cases = [
-    [{}, {}, true],
-    [{ retain_hours: 0 }, {}, false],
-    [{ retain_duration_secs: 0 }, {}, false],
-    [{ retain_duration_secs: 1 }, {}, false],
-    [{ retain_duration_secs: 600 }, {}, true], // rounded to hours, it would be 0
-    [{}, { LITEBUCKET_RETAIN_HOURS: '0' }, false],
-    // The variable has always worked.
-    [{ retain_duration_secs: 1 }, { LITEBUCKET_RETAIN_HOURS: '720' }, true, 'LITEBUCKET_RETAIN_HOURS'],
-    [{ retain_duration_secs: 600 }, { LITEBUCKET_RETAIN_HOURS: '0' }, false, 'LITEBUCKET_RETAIN_HOURS'],
-    [{ retain_duration_secs: 1 }, { LITEBUCKET_RETAIN_HOURS: '30 days' }, false], // it never did with that value
-    [{ retain_hours: 0 }, { LITEBUCKET_RETAIN_HOURS: '720' }, false],
-    [{ retain_hours: 0, retain_duration_secs: 600 }, { LITEBUCKET_RETAIN_HOURS: '720' }, false, 'retain_hours'],
-  ];
-  await Promise.all(cases.map(async ([options, env, all, counts]) => {
-    const end = await replicate(newPrefix(), { ...often, ...options }, { commits: 8, pause: 2_000, env });
+  const kept = async (options, env, all) => {
+    const often = { compact_every: 1, retain_txids: 1, ...options };
+    const end = await replicate(newPrefix(), often, { commits: 8, pause: 2_000, env });
     const what = `${JSON.stringify(options)} ${JSON.stringify(env)}: ${end.transactions} of 9 transactions left`;
     assert.equal(end.transactions === 9, all, what);
     assert.equal(end.saved, 9, what);
-    const line = `[litebucket] "retain_duration_secs" has no effect, because "${counts}" is set too`;
-    assert.deepEqual(end.said, counts ? [line] : [], what);
-  }));
-});
-
-test('With both names, the one that has always worked counts, and a line says so', async () => {
-  const both = { checkpoint_pages: 4, checkpoint_threshold_pages: 0, compact_every: 0, compact_every_txids: 1, retain_hours: 168, retain_duration_secs: 0 };
-  const end = await replicate(newPrefix(), both, { commits: 12 });
-  assert.ok(end.total_checkpoints > 0);
-  assert.equal(end.total_compactions, 0);
-  assert.equal(end.transactions, 13);
-  assert.equal(end.said.length, 3, end.said.join('\n'));
-  for (const [i, [name, counts]] of [
-    ['checkpoint_threshold_pages', 'checkpoint_pages'],
-    ['compact_every_txids', 'compact_every'],
-    ['retain_duration_secs', 'retain_hours'],
-  ].entries()) {
-    assert.ok(end.said[i].includes(`"${name}" has no effect, because "${counts}" is set too`), end.said[i]);
-  }
+    assert.deepEqual(end.said, lines(options), what);
+  };
+  await Promise.all([
+    kept({ retain_duration_secs: 0 }, {}, true), // 7 days
+    kept({ retain_duration_secs: 0 }, { LITEBUCKET_RETAIN_HOURS: '720' }, true),
+    kept({ retain_duration_secs: 600 }, { LITEBUCKET_RETAIN_HOURS: '0' }, false),
+    kept({ retain_duration_secs: 600, retain_hours: 0 }, { LITEBUCKET_RETAIN_HOURS: '720' }, false),
+  ]);
 });
 
 test('An option that the replicator does not know is named on stderr, and stops nothing', async () => {
@@ -645,14 +641,6 @@ test('An option that the replicator does not know is named on stderr, and stops 
   for (const name of ['"checkpoint_page"', '"a\\nb"', 'dbs[0]."tenant_key"']) assert.ok(end.said[0].includes(name), end.said[0]);
   assert.ok(!end.said[0].includes('secret'), end.said[0]);
 
-  // The dead names could have any value without an error, and an app that runs with one must still start.
-  const wrong = { checkpoint_threshold_pages: '4', compact_every_txids: 1.5, retain_duration_secs: -1 };
-  const same = await replicate(newPrefix(), wrong, { commits: 12 });
-  assert.deepEqual([same.total_checkpoints, same.total_compactions, same.saved], [0, 0, 13]);
-  assert.equal(same.said.length, 3, same.said.join('\n'));
-  for (const [i, name] of Object.keys(wrong).entries()) {
-    assert.ok(same.said[i].includes(`"${name}" has no effect, because it must be a whole number`), same.said[i]);
-  }
   const many = Object.fromEntries(Array.from({ length: 5_000 }, (_, i) => [`option_${i}`, i]));
   const [line, ...more] = (await replicate(newPrefix(), many)).said;
   assert.ok(more.length === 0 && line.length < 4_000, `${line.length} characters`); // a pipe takes that in one piece
