@@ -97,6 +97,8 @@ end
 
 Rails 8 starts it with `BEGIN IMMEDIATE` by itself. With Rails 7.1 and 7.2, add `default_transaction_mode: immediate` to `config/database.yml`. It has to be the outermost `transaction`: one inside another only joins it. `with_durable_commit` opens this transaction for you: put the look and the write into its block.
 
+**Ruby without Rails:** stop your own threads that write, and wait for them, before the process ends. A thread that is waiting for a locked database when the process stops can keep it from ending, with `sqlite3` older than 2.10.2 also without LiteBucket.
+
 ## Restore & Inspect
 
 ```bash
