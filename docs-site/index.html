@@ -1005,6 +1005,8 @@ kbd { font: 500 11px/1 var(--mono); color: var(--muted); border: 1px solid var(-
   <li><strong>Rust:</strong> <code>opts.write_lease = true</code></li>
   <li><strong>Everything but Rust:</strong> <code>LITEBUCKET_WRITE_LEASE=1</code>, or <code>&amp;write_lease=1</code> in the URI</li>
 </ul>
+<p><strong>Several connections in one process, in strict mode:</strong> set <code>LITEBUCKET_SHARED_POOL=1</code> too, or <code>shared=1</code> in the URI. Without it, each connection has a lease of its own, and commits nearly stand still. Laravel does it by default, and batched mode always shares.</p>
+<p><strong>Flush only after the <code>COMMIT</code>,</strong> never inside an open transaction: if another process has taken over, the flush can hang.</p>
 <p><code>litebucket merge</code>, <code>changeset apply</code>, <code>restore</code>, <code>rekey</code>, <code>promote</code> and <code>push --force</code> write without the lease: stop the app's writes first. Don't suspend a machine with a process that writes. <a href="https://github.com/cole-robertson/litebucket/blob/main/docs/CORRECTNESS.md#3-all-writers-of-a-database-must-use-the-write-lease">What exactly happens, and every command</a>.</p>
 
 <h3 id="metrics"><a class="anchor" href="#metrics" aria-hidden="true" tabindex="-1">#</a>Prometheus metrics &amp; cold-path diagnostics</h3>
