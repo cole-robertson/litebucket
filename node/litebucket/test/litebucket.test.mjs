@@ -364,6 +364,82 @@ test('In-process Gear 1 WAL replicator from Node: zero-sidecar replication, rest
   }
 });
 
+// The replicator is a process of its own, and Node closes its stderr for every program that it doesn't start itself.
+test('What the replicator says on stderr arrives in Node, and an app without one goes on', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lb-node-stderr-'));
+  // An app ends by itself once its code is through. None of them stops its replicator.
+  const app = (code, { stderr = 'pipe', ...env } = {}) => {
+    const prefix = `node-stderr/${crypto.randomUUID()}`;
+    const head = `
+      import fs from 'node:fs';
+      import { DatabaseSync } from 'node:sqlite';
+      import { startReplicator } from ${JSON.stringify(new URL('../index.mjs', import.meta.url).href)};
+      const [file, prefix] = process.argv.slice(1);
+      const replicate = (path) => startReplicator({ dbs: [{ path, prefix }], interval_ms: 50 });
+      const until = async (ready) => { while (!ready()) await new Promise((r) => setTimeout(r, 20)); };
+      const database = (path, rows) => {
+        const db = new DatabaseSync(path);
+        db.exec('PRAGMA journal_mode = WAL; CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)');
+        for (let i = 0; i < rows; i++) db.exec("INSERT INTO t (v) VALUES (hex(zeroblob(1500)))");
+        return db;
+      };`;
+    const args = ['--no-warnings', '--input-type=module', '-e', head + code, path.join(dir, crypto.randomUUID()), prefix];
+    const run = spawnSync(process.execPath, args, {
+      encoding: 'utf8', timeout: 120_000, stdio: ['ignore', 'pipe', stderr], env: { ...process.env, ...env },
+    });
+    assert.equal(run.status, 0, `${run.signal} ${run.stderr}`);
+    return { ...run, prefix };
+  };
+  try {
+    const failed = app(`
+      const rep = replicate(file);
+      await until(() => rep.status().finished);
+      console.log(rep.status().last_error);`, { AWS_ENDPOINT_URL: 'http://127.0.0.1:9' }); // nobody is there
+    assert.match(failed.stdout, /^auto-restore /);
+    assert.equal(failed.stderr, `[litebucket-replicate] ${failed.stdout}`);
+
+    const refused = app(`
+      database(file, 100);
+      const first = replicate(file);
+      await until(() => first.status().total_syncs);
+      first.stop();
+      database(file + '-new', 0);
+      const rep = replicate(file + '-new');
+      await until(() => rep.status().last_error);
+      console.log(rep.status().last_error);`);
+    assert.match(refused.stdout, /refusing to overwrite populated remote DB/);
+    assert.equal(refused.stderr, `[litebucket] ${refused.stdout}`);
+
+    const shutOut = app(`
+      const db = database(file, 1);
+      const rep = replicate(file);
+      await until(() => rep.status().total_syncs);
+      db.exec(\`VACUUM INTO '\${file}-copy'\`);
+      const other = replicate(file + '-copy');
+      await until(() => other.status().total_syncs);
+      db.exec('INSERT INTO t DEFAULT VALUES');
+      await until(() => rep.status().fenced_prefixes.length);`);
+    assert.match(shutOut.stderr, new RegExp(`^\\[litebucket\\] NOTHING IS BACKED UP ANY MORE for ${shutOut.prefix}: `));
+
+    for (const [close, stderr] of [['fs.closeSync(2);', 'pipe'], ['', 'ignore']]) {
+      // Closed after the database is open: SQLite puts /dev/null there if it finds number 2 closed.
+      const quiet = app(`
+        const db = database(file, 1);
+        ${close}
+        const rep = replicate(file);
+        await until(() => rep.status().total_syncs);
+        db.exec('INSERT INTO t DEFAULT VALUES');
+        console.log(rep.stop().last_error);`, { stderr });
+      assert.equal(quiet.stdout, 'null\n');
+      const cloud = openDatabase(quiet.prefix, { readOnly: true, diskCacheMb: 0 });
+      assert.equal(cloud.prepare('SELECT count(*) AS n FROM t').get().n, 2);
+      cloud.close();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('overlay session, checkpoints, fork and speculative runner', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lbo-js-'));
   try {
