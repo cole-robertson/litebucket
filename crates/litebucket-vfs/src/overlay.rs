@@ -12,6 +12,7 @@ use std::io::{self, Write};
 mod image;
 #[path = "overlay/publish.rs"]
 pub(crate) mod publish;
+pub(crate) use image::Capture;
 
 #[derive(Default, Clone, Debug)]
 pub struct OverlayOptions {
@@ -93,6 +94,8 @@ impl BlockingObjectStore for ReadOnly {
 
 pub(super) enum LocalLayer {
     Image(image::Image),
+    /// The destination of one SQLite backup. Its pages live in the dirty page buffer.
+    Capture,
     Delta {
         store: Box<OverlayStore>,
         base: Arc<Mutex<DbInner>>,
@@ -106,6 +109,7 @@ impl LocalLayer {
         }
         match self {
             Self::Image(i) => i.read(pgno),
+            Self::Capture => Err(invalid("page not captured yet")),
             Self::Delta { store, .. } if pgno > store.db_size_pages() => Ok(vec![0; 4096]),
             Self::Delta { store, base } => match store.read_page(pgno).map_err(invalid)? {
                 Some(page) => Ok(page),
@@ -134,7 +138,8 @@ impl DbInner {
             LocalLayer::Delta { store, .. } => store
                 .commit_dirty(count, &mut self.dirty_pages)
                 .map_err(invalid),
-            LocalLayer::Image(image) => image.publish(count, &mut self.dirty_pages),
+            LocalLayer::Capture => self.dirty_pages.publish_capture(count),
+            LocalLayer::Image(_) => Err(invalid("a published local base is read-only")),
         };
         self.dirty_pages.clear();
         self.pending_truncate_pages = None;

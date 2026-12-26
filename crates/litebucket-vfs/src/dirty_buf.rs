@@ -11,12 +11,15 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
+use litebucket_cas::S3Error;
 use tracing::warn;
 
 use crate::crypto::{AES_GCM_OVERHEAD, EncryptionKey};
 use crate::disk_cache::{
     MIN_FREE_DISK_HEADROOM_BYTES, available_disk_bytes, default_disk_cache_dir, ensure_private_dir,
 };
+use crate::vfs::VfsError;
+use crate::vfs::overlay::Capture;
 
 /// Default dirty-page spill threshold: `8,192` pages × 4 KB = **32 MB**.
 pub const DEFAULT_DIRTY_SPILL_PAGES: usize = 8_192;
@@ -40,6 +43,9 @@ pub(crate) struct DirtyPageBuffer {
     encryption_key: Option<EncryptionKey>,
     ram: BTreeMap<u32, Vec<u8>>,
     spill: Option<SpillFile>,
+    /// Set while a local overlay base is captured: pages go straight into the image file,
+    /// never into RAM or a spill file that would have to be copied afterwards.
+    capture: Option<Capture>,
     spill_events: u64,
     spill_skipped_low_disk: bool,
     /// Mutation-testing hook (always `false` in production): drops overwrites to already-spilled pages.
@@ -105,9 +111,21 @@ impl DirtyPageBuffer {
             encryption_key,
             ram: BTreeMap::new(),
             spill: None,
+            capture: None,
             spill_events: 0,
             spill_skipped_low_disk: false,
             skip_spill_overwrite_update: false,
+        }
+    }
+
+    pub fn capture_into(&mut self, capture: Capture) {
+        self.capture = Some(capture);
+    }
+
+    pub fn publish_capture(&mut self, pages: u32) -> Result<(), VfsError> {
+        match &mut self.capture {
+            Some(c) => c.publish(pages),
+            None => Err(VfsError::S3(S3Error::Config("overlay: no open capture".into()))),
         }
     }
 
@@ -128,6 +146,9 @@ impl DirtyPageBuffer {
     }
 
     pub fn is_empty(&self) -> bool {
+        if let Some(c) = &self.capture {
+            return c.last_page().is_none();
+        }
         self.ram.is_empty() && self.spill.as_ref().map(|s| s.offsets.is_empty()).unwrap_or(true)
     }
 
@@ -148,6 +169,9 @@ impl DirtyPageBuffer {
     }
 
     pub fn contains_key(&self, pgno: u32) -> bool {
+        if let Some(c) = &self.capture {
+            return c.contains(pgno);
+        }
         if let Some(ref s) = self.spill {
             s.offsets.contains_key(&pgno)
         } else {
@@ -156,6 +180,9 @@ impl DirtyPageBuffer {
     }
 
     pub fn max_pgno(&self) -> Option<u32> {
+        if let Some(c) = &self.capture {
+            return c.last_page();
+        }
         if let Some(ref s) = self.spill {
             s.offsets.keys().next_back().copied()
         } else {
@@ -167,6 +194,10 @@ impl DirtyPageBuffer {
     /// Fails closed with `Err(io::Error)` if a spilled page fails disk read or AEAD authentication
     /// instead of silently returning `None` and falling back to stale committed pages!
     pub fn get(&mut self, pgno: u32) -> std::io::Result<Option<Vec<u8>>> {
+        if let Some(c) = &mut self.capture {
+            let page = c.contains(pgno).then(|| c.read(pgno));
+            return page.transpose().map_err(std::io::Error::other);
+        }
         let stored_len = self.stored_page_len();
         if let Some(ref mut s) = self.spill {
             let Some(&off) = s.offsets.get(&pgno) else {
@@ -190,7 +221,7 @@ impl DirtyPageBuffer {
         dst: &mut [u8],
     ) -> std::io::Result<bool> {
         let end = in_page + dst.len();
-        if self.spill.is_none() {
+        if self.spill.is_none() && self.capture.is_none() {
             if let Some(page) = self.ram.get(&pgno) {
                 dst.copy_from_slice(&page[in_page..end]);
                 return Ok(true);
@@ -281,6 +312,9 @@ impl DirtyPageBuffer {
     }
 
     pub fn insert(&mut self, pgno: u32, data: Vec<u8>) -> std::io::Result<()> {
+        if let Some(c) = &mut self.capture {
+            return c.write(pgno, &data).map_err(std::io::Error::other);
+        }
         if self.spill.is_none()
             && !self.ram.contains_key(&pgno)
             && self.ram.len() >= self.spill_threshold_pages
@@ -307,6 +341,9 @@ impl DirtyPageBuffer {
     }
 
     pub fn retain_up_to(&mut self, max_pages: u32) {
+        if let Some(c) = &mut self.capture {
+            return c.truncate(max_pages);
+        }
         if let Some(ref mut s) = self.spill {
             s.offsets.retain(|&pg, _| pg <= max_pages);
         } else {
@@ -318,6 +355,7 @@ impl DirtyPageBuffer {
         self.ram.clear();
         // Dropping `SpillFile` automatically unlinks the temporary spill file!
         self.spill = None;
+        self.capture = None;
         self.spill_skipped_low_disk = false;
     }
 
