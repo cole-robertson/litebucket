@@ -10029,20 +10029,32 @@ fn put_commit_ltx_resolving_ambiguity(
 /// have said OK already can wait: the next flush looks for this upload first.)
 ///
 /// Without an answer it sends the same bytes again. If something is there by then, its bytes tell whether it is ours.
-/// It doesn't look before that, as [`put_commit_ltx_resolving_ambiguity`] does: if the bucket never answers, the
-/// client's own retries would keep the `COMMIT` waiting for minutes. For the same reason it stops after a while.
-fn put_for_a_waiting_commit(s3: &dyn BlockingObjectStore, key: &str, ltx: &[u8]) -> Result<String, S3Error> {
+/// Only under the write lease: without it, others can write the very same in the same millisecond. `COMMIT` and a
+/// shutdown wait for this, so nothing is sent again after a second, and no second try takes longer than a small commit may.
+///
+/// `unanswered` is what a try without an answer said.
+fn put_for_a_waiting_commit(
+    s3: &dyn BlockingObjectStore,
+    manifest_key: &str,
+    (key, txid): (&str, u64),
+    ltx: &[u8],
+    unanswered: &mut Option<S3Error>,
+) -> Result<String, S3Error> {
     let started = Instant::now();
     let mut sent = s3.put_if_none_match(key, ltx.to_vec());
     for wait_ms in [50, 100, 200] {
-        if !sent.as_ref().is_err_and(S3Error::is_retryable) || started.elapsed() > Duration::from_secs(5) {
-            break;
+        match sent {
+            Err(e) if e.is_retryable() && started.elapsed() < Duration::from_secs(1) => *unanswered = Some(e),
+            _ => break,
         }
         std::thread::sleep(Duration::from_millis(wait_ms));
-        sent = s3.put_if_none_match_with_timeout(key, ltx.to_vec(), commit_put_timeout(ltx.len()));
+        sent = s3.put_if_none_match_with_timeout(key, ltx.to_vec(), commit_put_timeout(0));
         if let Err(S3Error::PreconditionFailed(_)) = sent {
             match s3.get_object(key) {
-                Ok(there) if there.body == ltx => sent = Ok(there.etag),
+                // If others have gone on from it, that doesn't prove it, but it isn't ours to delete any more.
+                Ok(there) if there.body == ltx && !DbInner::snapshot_contains(s3, manifest_key, txid + 1).unwrap_or(true) => {
+                    sent = Ok(there.etag);
+                }
                 Ok(_) => {}
                 Err(e) => sent = Err(e),
             }
@@ -10413,10 +10425,17 @@ fn flush_staged_unlocked_impl(
     };
 
     let ltx = Arc::new(ltx_bytes);
-    let newest = inner.lock().unsettled_commits.last().map(|(_, fate)| fate.load(Ordering::Acquire));
-    let upload = || match newest {
-        Some(COMMIT_UPLOADS_ITSELF) => put_for_a_waiting_commit(s3.as_ref(), &key, &ltx),
-        _ => s3.put_if_none_match(&key, ltx.to_vec()),
+    let commit_waits = {
+        let g = inner.lock();
+        let newest = g.unsettled_commits.last().map(|(_, fate)| fate.load(Ordering::Acquire));
+        g.write_lease_enabled && newest == Some(COMMIT_UPLOADS_ITSELF)
+    };
+    let mut unanswered = None;
+    let mut upload = || {
+        if commit_waits {
+            return put_for_a_waiting_commit(s3.as_ref(), &mkey, (&key, next_txid), &ltx, &mut unanswered);
+        }
+        s3.put_if_none_match(&key, ltx.to_vec())
     };
     let verified_res: Result<(), VfsError> = key_saved.and_then(|()| match upload() {
         Ok(_) => DbInner::check_not_behind_compacted_snapshot(
@@ -10430,6 +10449,11 @@ fn flush_staged_unlocked_impl(
         Err(S3Error::PreconditionFailed(_)) => Err(VfsError::Fenced),
         Err(e) => Err(VfsError::S3(e)),
     });
+    // `Fenced` is a clear no, and the app may run it again. But the try without an answer can have landed.
+    let verified_res = match (verified_res, unanswered) {
+        (Err(VfsError::Fenced), Some(e)) => Err(VfsError::S3(e)),
+        (res, _) => res,
+    };
 
     match verified_res {
         Ok(()) => {
