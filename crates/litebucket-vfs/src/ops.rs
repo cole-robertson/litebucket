@@ -1559,10 +1559,9 @@ fn ensure_no_active_child_branch_pins(
                 match store.get_object(&format!("{child_ps}manifest.json")) {
                     Ok(m_obj) => {
                         if let Ok(bm) = serde_json::from_slice::<SnapshotManifest>(&m_obj.body) {
-                            let still_refs = bm
-                                .parent_prefixes
-                                .iter()
-                                .any(|par| par.trim_matches('/') == owner_clean)
+                            // A marker without chunks only helps to merge the child. Nothing it reads is here.
+                            let still_refs = !rec.pinned_keys.is_empty()
+                                && bm.parent_prefixes.iter().any(|par| par.trim_matches('/') == owner_clean)
                                 || bm.chunks.iter().any(|c| c.key.starts_with(&snaps_prefix))
                                 || bm
                                     .boot_pack_key
@@ -1918,6 +1917,9 @@ fn try_branch(
                 .max()
                 .unwrap_or(src_manifest.snapshot_txid)
                 .max(src_manifest.snapshot_txid);
+            // The direct parent always gets one, also a branch that has no chunks of its own yet: `merge` needs
+            // its state at the fork, and after its next compaction only this marker still has it.
+            pins_by_owner.entry(src_ps.clone()).or_default();
             let mut written_pin_keys: Vec<String> = Vec::new();
             for (owner_ps, pinned_keys) in pins_by_owner {
                 let pin_key = branch_pin_object_key(&owner_ps, &dst_ps);
