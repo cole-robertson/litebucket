@@ -1111,9 +1111,10 @@ module LiteBucket
     # (gives RPO = 0 on critical operations like checkout/billing while keeping batched speed everywhere else!).
     # Skips the R2 flush automatically if the transaction rolls back (e.g. `raise ActiveRecord::Rollback`).
     def with_durable_commit(model_or_connection = nil, &block)
-      if defined?(ActiveRecord::Base) && (model_or_connection.nil? || model_or_connection.respond_to?(:transaction))
+      plain = defined?(SQLite3::Database) && model_or_connection.is_a?(SQLite3::Database)
+      if defined?(ActiveRecord::Base) && !plain && (model_or_connection.nil? || model_or_connection.respond_to?(:transaction))
         target = model_or_connection || ActiveRecord::Base
-        conn = target.connection
+        conn = target.respond_to?(:connection) ? target.connection : target # a model, or a connection itself
         nested = conn.respond_to?(:open_transactions) && conn.open_transactions.to_i > 0
         committed = false
         hooked_after_commit = false
