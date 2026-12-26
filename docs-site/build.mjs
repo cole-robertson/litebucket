@@ -483,7 +483,7 @@ ${h3('shutdown', 'Which servers upload the last commits on <code>SIGTERM</code>'
 ${table(['Server', 'By itself', 'What you add'], [
   [`Laravel for Rust, web server`, `yes`, `&ndash;`],
   [`Puma, single and cluster`, `yes`, `&ndash;`],
-  [`Falcon, with and without Rails`, `yes`, `&ndash;`],
+  [`Falcon, with and without Rails`, `yes`, `Start <code>falcon serve</code> with <code>--graceful-stop 20</code>: by default it kills its worker after 1 second, even if an upload is still running. Without Rails, stop your own threads that write first.`],
   [`Solid Queue`, `yes`, `Its processes get 5 seconds to stop. If your jobs run longer, raise <code>SolidQueue.shutdown_timeout</code>, and give your container at least as much time.`],
   [`gunicorn with <code>sync</code> or <code>gthread</code> workers`, `yes`, `&ndash;`],
   [`uvicorn, and gunicorn with uvicorn workers`, `<strong>no</strong>`, `Stop your own threads that write first, then call <code>litebucket.flush_staged()</code> at the end of the app's lifespan (<a href="https://github.com/cole-robertson/litebucket/blob/main/python/litebucket/README.md#fastapi-upload-the-last-commits-at-shutdown">example</a>).`],
