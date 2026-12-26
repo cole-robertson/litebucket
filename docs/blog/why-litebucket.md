@@ -148,7 +148,7 @@ We believe systems software earns trust by being upfront about physics, not hidi
 |---|---|---|---|
 | **Warm reads** | ~10–50 µs (native SQLite) | **0.06–0.28 ms p95** (lock-free shared L1 RAM) | **0.06–0.28 ms p95** (lock-free shared L1 RAM) |
 | **Cold boot (10 MB – 10 GB)** | Instant (local disk) | **O(hot set)** via 1-RTT boot pack + 4 KB Range GETs | **O(hot set)** via 1-RTT boot pack + 4 KB Range GETs |
-| **Write latency** | ~50–200 µs local; async 1 s S3 flush | **Sub-ms local commit** + group-committed S3 flush | **1 S3 PUT RTT (~40–180 ms)**, **RPO = 0** |
+| **Write latency** | ~50–200 µs local; async 1 s S3 flush | **Sub-ms local commit** + group-committed S3 flush | **1 S3 PUT RTT (~40–180 ms)**, **RPO = 0** ([limits](https://github.com/cole-robertson/litebucket/blob/main/docs/CORRECTNESS.md#3-all-writers-of-a-database-must-use-the-write-lease)) |
 | **Instant CoW branch** | **1 S3 PUT (~50 ms)** | **1 S3 PUT (~50 ms)** | **1 S3 PUT (~50 ms)** |
 | **Master KEK rotation** | **1 S3 PUT** (`rekey --envelope`) | **1 S3 PUT** (`rekey --envelope`) | **1 S3 PUT** (`rekey --envelope`) |
 | **Idle cost (1,000 DBs)** | Disk + R2 storage (~$0.015/GB/mo) | **$0 compute** (pure object storage) | **$0 compute** (pure object storage) |

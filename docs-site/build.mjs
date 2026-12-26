@@ -239,8 +239,9 @@ const SNIP_RETRY = `
 use laravel_litebucket::with_retry;
 
 // Strict mode with several writers: on SQLITE_BUSY / 412 it catches up and retries.
+// Setting a value may run twice, counting up may not.
 with_retry(3, || async {
-    db::query!("UPDATE counters SET n = n + 1 WHERE id = 1").statement().await
+    db::query!("UPDATE orders SET status = 'paid' WHERE id = 1").statement().await
 })
 .await?;`;
 
@@ -349,7 +350,7 @@ ${table(['Helper', 'What it returns / does'], [
   ['<code>flush_prefix(prefix)</code> / <code>flush_staged_dbs()</code>', 'Request-boundary flush of staged Batched commits without releasing distributed write leases.'],
   ['<code>flush_all_open_dbs()</code> / <code>begin_shutdown_drain()</code>', 'Graceful shutdown / <code>SIGTERM</code> handoff: drains up to 16 open DBs in parallel over HTTP/2 and releases every <code>write_lock.json</code> lease. <code>begin_shutdown_drain()</code> also engages the <code>is_draining()</code> write barrier so late in-flight writes flush synchronously.'],
   ['<code>is_draining()</code>', 'Returns <code>true</code> once <code>begin_shutdown_drain()</code> has been called. Laravel, Rails and the Puma plugin call it when they stop — wire into <code>/up</code> or <code>/ready</code> readiness probes to return <code>503</code> immediately during rolling deploys.'],
-  ['<code>with_retry(3, || async { … })</code>', 'Retries transient <code>SQLITE_BUSY</code> / 412 contention errors in Strict multi-writer mode.'],
+  ['<code>with_retry(3, || async { … })</code>', 'Retries transient <code>SQLITE_BUSY</code> / 412 contention errors in Strict multi-writer mode. Only for writes that may run twice.'],
   ['<code>encode_bookmark(prefix, txid)</code> / <code>decode_bookmark(token)</code> / <code>catch_up_to_bookmark(…)</code>', 'Opaque prefix-bound causal session bookmarks (<code>lb1:&lt;hash&gt;:&lt;txid&gt;</code>) for explicit cross-replica / API read-your-writes consistency.'],
   ['<code>write_owner_addr()</code> / <code>write_owner_addr_for(prefix)</code>', 'Returns the private URL of the replica holding the write lease (~50 ns in RAM), or <code>None</code> when local. Cold multi-tenant DBs automatically probe <code>write_lock.json</code> via a 3 s RAM cache.'],
 ])}
@@ -480,7 +481,7 @@ ${h3('writes', 'Writes: Batched or Strict')}
   <div>
     <h4><code>SyncMode::Strict</code></h4>
     <div class="big">RPO = 0<small> per commit</small></div>
-    <p>Every <code>COMMIT</code> uploads its LTX frame with <code>If-None-Match: *</code> before returning. Nothing acknowledged is lost, even on <code>SIGKILL</code>. Set <code>LITEBUCKET_SYNC_MODE=strict</code>.</p>
+    <p>Every <code>COMMIT</code> uploads its LTX frame with <code>If-None-Match: *</code> before returning, so a <code>SIGKILL</code> can't take back what it has confirmed. <a href="https://github.com/cole-robertson/litebucket/blob/main/docs/CORRECTNESS.md#3-all-writers-of-a-database-must-use-the-write-lease">The limits, above all without the write lease</a>. Set <code>LITEBUCKET_SYNC_MODE=strict</code>.</p>
   </div>
 </div>
 <p>Batched mode survives deploys, stops and hibernation if the process ends normally: then it uploads what is still in the buffer. <a href="#shutdown">Most servers do that on <code>SIGTERM</code>, some don't.</a> A hard <code>SIGKILL</code>, a power loss, or an end while the bucket can't be reached drops commits that were still staged. When a single write must be durable before you respond, flush just that one:</p>
@@ -506,7 +507,7 @@ ${table(['Server', 'By itself', 'What you add'], [
 
 ${h3('fencing', 'Fencing: no split-brain')}
 <p>Each commit is written to <code>ltx/{txid}.ltx</code> with <code>If-None-Match: *</code>. S3 lets exactly one writer create a given key, so two containers can never both commit transaction 42. The loser gets <code>412 Precondition Failed</code> and catches up. The write lease in <code>write_lock.json</code> moves with <code>If-Match</code> ETag compare-and-swap, so during a rolling deploy the old container drains, releases the lease, and the new one takes over.</p>
-<p><code>sqlite:doctor</code> checks that your bucket really enforces both conditions before you trust it with data. With several Strict writers, wrap contended writes in <code>with_retry</code>:</p>
+<p><code>sqlite:doctor</code> checks that your bucket really enforces both conditions before you trust it with data. With several Strict writers, <code>with_retry</code> repeats a write that was refused. In rare cases the first try was saved all the same, so use it only for writes that may run twice, like this one:</p>
 ${code(SNIP_RETRY, 'rust')}
 
 ${h3('bucket-layout', 'Bucket layout')}

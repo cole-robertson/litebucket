@@ -43,7 +43,7 @@ If the crate is not yet in `Cargo.toml`, fetch `https://litebucket.dev/llms.txt`
    - Wrap high-value writes (e.g., payments/signups/org creation) in `laravel_litebucket::with_durable_commit("tenants/acme/main", || async { ... }).await?` (or `laravel_litebucket::flush_prefix("...")` / `flush_staged_dbs()`) for immediate RPO = 0 bucket durability **without releasing the active write lease**.
    - **NEVER call `flush_all_open_dbs()` inside HTTP handlers** — `flush_all_open_dbs()` is for graceful `SIGTERM` shutdown and releases `write_lock.json` on every open DB, forcing 2–4 extra S3 RTTs on the next write.
 7. **Strict multi-writer retries:**
-   - Wrap contended writes in `laravel_litebucket::with_retry(3, || async { ... }).await?` to retry transient `SQLITE_BUSY` / HTTP `412` lease/CAS conflicts (non-transient errors like `UNIQUE constraint failed` are never retried).
+   - Wrap contended writes that may run twice (never `n = n + 1`: in rare cases the first try was saved all the same) in `laravel_litebucket::with_retry(3, || async { ... }).await?` to retry transient `SQLITE_BUSY` / HTTP `412` lease/CAS conflicts (non-transient errors like `UNIQUE constraint failed` are never retried).
 8. **Metrics & stats endpoints:**
    - Return `Cache-Control: no-store` on `/api/litebucket-stats` and `/metrics` so CDNs (like Cloudflare) never cache live telemetry.
 

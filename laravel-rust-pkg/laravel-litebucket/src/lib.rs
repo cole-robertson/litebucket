@@ -3124,7 +3124,8 @@ impl WithLiteBucket for ApplicationBuilder {
 /// - Otherwise on local SQLite connections (`sqlite:` URLs only; never Postgres/MySQL):
 ///   configures WAL + `synchronous=NORMAL` + `busy_timeout=5000` + `foreign_keys=ON`.
 /// - Registers all 12 `sqlite:*` Artisan commands and installs a `SIGTERM` flush hook calling
-///   [`begin_shutdown_drain`] so batched writes are never lost on container shutdown/redeploy.
+///   [`begin_shutdown_drain`], so an ordinary stop uploads the last batched writes. It can't if the
+///   bucket is out of reach until the end, or if the process is killed first.
 pub struct LiteBucketServiceProvider {
     builder: LiteBucketBuilder,
     state: Arc<std::sync::Mutex<ResolvedProviderState>>,
