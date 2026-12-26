@@ -1,5 +1,6 @@
 """The replicator and the branch calls run in `litebucket-worker`, a process of its own."""
 
+import contextlib
 import os
 import shutil
 import signal
@@ -159,6 +160,64 @@ class TestWorker(unittest.TestCase):
             self.assertEqual(log.read_text().count(said), 1, "said again before a minute was over")
             other.stop()
             app.communicate("end\n", timeout=30)
+
+    def test_it_says_once_on_stderr_that_a_database_is_refused(self) -> None:
+        """A new, small database where the backup is a large one. The app's other database goes on, whatever stderr is."""
+        old = self.tmp / "old.sqlite3"
+        large = sqlite3.connect(old, isolation_level=None)
+        large.execute("PRAGMA journal_mode = WAL")
+        large.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+        large.executemany("INSERT INTO t (v) VALUES (?)", [("x" * 3000,)] * 100)
+        first = litebucket.start_replicator({"dbs": [{"path": str(old), "prefix": self.prefix}], "interval_ms": 50})
+        self.wait_until(lambda: (first.status() or {})["total_syncs"] >= 1, "the backup was not made")
+        first.stop()
+        large.close()
+        one = '"dbs": [{"path": db, "prefix": prefix}]'
+        two = one[:-1] + ', {"path": db + "-2", "prefix": sys.argv[4]}]'
+        head = HEAD.replace(one, two).replace("import litebucket", "import litebucket\nsignal.signal(signal.SIGPIPE, signal.SIG_DFL)")
+        code = head + textwrap.dedent("""
+            other = sqlite3.connect(db + "-2", isolation_level=None)
+            other.execute("PRAGMA journal_mode = WAL")
+            other.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+            wait_for(lambda s: s["total_syncs"] >= 1 and s["total_errors"] >= 3)
+            before = rep.status()["total_syncs"]
+            other.execute("INSERT INTO t DEFAULT VALUES")
+            wait_for(lambda s: s["total_syncs"] > before)
+            print(rep.status()["last_error"], flush=True)
+            rep.stop()
+        """)
+        for kind in ("read", "full", "nobody reads"):
+            with self.subTest(kind):
+                other = f"{self.prefix}-{kind.split()[0]}"
+                for file in self.tmp.glob("app.sqlite3*"):
+                    file.unlink()
+                log = self.tmp / "stderr"
+                reader, stderr = os.pipe()
+                if kind == "read":
+                    os.close(stderr)
+                    stderr = os.open(log, os.O_CREAT | os.O_WRONLY)
+                elif kind == "full":
+                    os.set_blocking(stderr, False)
+                    with contextlib.suppress(BlockingIOError):
+                        while True:
+                            os.write(stderr, b"." * 4096)
+                    os.set_blocking(stderr, True)
+                else:
+                    os.close(reader)
+                app = subprocess.run(
+                    [sys.executable, "-c", code, str(PKG_ROOT), str(self.db), self.prefix, other], stderr=stderr,
+                    stdout=subprocess.PIPE, text=True, env=os.environ | {"LITEBUCKET_WORKER_PATH": str(self.worker)}, timeout=200,
+                )
+                os.close(stderr)
+                if kind != "nobody reads":
+                    os.close(reader)
+                self.assertEqual(app.returncode, 0)
+                self.assertIn(f"refusing to overwrite populated remote DB '{self.prefix}'", app.stdout)
+                if kind == "read":
+                    self.assertEqual(log.read_text(), f"[litebucket] {app.stdout}", "once, and the same as in last_error")
+                cloud = litebucket.open_database(other, read_only=True, disk_cache_mb=0)
+                self.assertEqual(cloud.execute("SELECT count(*) FROM t").fetchone(), (1,))
+                cloud.close()
 
     def test_it_ends_with_the_app_although_a_forked_child_lives_on(self) -> None:
         app = self.app("""

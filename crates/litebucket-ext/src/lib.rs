@@ -874,6 +874,7 @@ unsafe fn replicate_start_here(
             }
 
             let mut told = (std::time::Instant::now(), Vec::new());
+            let mut refused = std::collections::HashSet::new();
             let mut update_status = |pool: &litebucket_vfs::WalReplicatorPool,
                                  outcomes: &[Result<
                 litebucket_vfs::WalSyncReport,
@@ -881,9 +882,15 @@ unsafe fn replicate_start_here(
             >]| {
                 let snap = pool.snapshot();
                 let mut last_err = None;
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
                 for out in outcomes {
                     if let Err((pfx, e)) = out {
-                        last_err = Some(format!("{pfx}: {e}"));
+                        let line = format!("{pfx}: {e}");
+                        // Once per database and start. The others go on, also if nobody reads stderr.
+                        if line.contains("refusing to overwrite populated remote DB") && refused.insert(pfx.clone()) {
+                            litebucket_vfs::vfs::say_on_stderr(&line, until);
+                        }
+                        last_err = Some(line);
                     }
                 }
                 // The app may never ask for the status. Again each minute, as nothing changes by itself.

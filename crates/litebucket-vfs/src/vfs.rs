@@ -8805,7 +8805,7 @@ const STDERR_WAIT: Duration = Duration::from_secs(1);
 /// To stderr, because nobody sees our log in Python and Node. If its reader is gone, the line is left out: writing would
 /// end every process that doesn't ignore SIGPIPE, and `eprintln!` would panic. If the pipe is full and nobody reads it
 /// until `until`, too: writing would wait for good. `false`: left out.
-fn say_on_stderr(line: &str, until: Instant) -> bool {
+pub fn say_on_stderr(line: &str, until: Instant) -> bool {
     stderr_takes_a_line(until) && std::io::stderr().write_all(format!("[litebucket] {line}\n").as_bytes()).is_ok()
 }
 
