@@ -28,6 +28,12 @@ struct Bucket {
     /// Deleting an object is refused.
     keeps_all: AtomicBool,
     parallel: AtomicBool,
+    /// Snapshot chunks are stored, but nobody answers: their upload fails after this many ms. 0 = never.
+    silent_ms: AtomicU64,
+    /// The chunk with this number is refused at once. 0 = none.
+    refused_chunk: AtomicUsize,
+    /// Uploads of snapshot chunks that were started.
+    chunk_uploads: AtomicUsize,
 }
 
 impl Bucket {
@@ -97,6 +103,19 @@ impl BlockingObjectStore for Bucket {
         self.step()?;
         if self.objects.read().contains_key(key) {
             return Err(S3Error::PreconditionFailed(key.into()));
+        }
+        if key.contains("/snapshots/c") {
+            self.chunk_uploads.fetch_add(1, Ordering::SeqCst);
+            let refused = self.refused_chunk.load(Ordering::SeqCst);
+            if refused > 0 && key.contains(&format!("/c{refused:08x}-")) {
+                return Err(S3Error::Status { status: 403, key: key.into(), body: "refused".into() });
+            }
+            let limit = self.silent_ms.load(Ordering::SeqCst);
+            if limit > 0 {
+                self.store(key, body)?;
+                std::thread::sleep(Duration::from_millis(limit));
+                return Err(S3Error::Status { status: 408, key: key.into(), body: "no answer".into() });
+            }
         }
         self.store(key, body)
     }
@@ -423,6 +442,11 @@ impl Case {
 
 /// Nothing but what the live version consists of.
 fn assert_no_leftovers(b: &Bucket, prefix: &str, when: &str) {
+    assert_no_leftover_chunks(b, prefix, when);
+    assert_eq!(b.keys(&format!("{prefix}/ltx/")).len(), 1, "{when}");
+}
+
+fn assert_no_leftover_chunks(b: &Bucket, prefix: &str, when: &str) {
     let m: SnapshotManifest =
         serde_json::from_slice(&b.objects.read()[&format!("{prefix}/manifest.json")].0).unwrap();
     let mut live: Vec<String> = m.chunks.into_iter().map(|c| c.key).chain(m.boot_pack_key).collect();
@@ -431,7 +455,6 @@ fn assert_no_leftovers(b: &Bucket, prefix: &str, when: &str) {
     // What a cleanup that died had on its list. It holds names, no data.
     there.retain(|k| !k.contains("/.retiring/"));
     assert_eq!(there, live, "{when}");
-    assert_eq!(b.keys(&format!("{prefix}/ltx/")).len(), 1, "{when}");
 }
 
 #[test]
@@ -666,4 +689,101 @@ fn a_push_that_cannot_clean_up_says_that_it_is_live() {
     b.keeps_all.store(false, Ordering::SeqCst);
     push(&b, "staging", &next, true, None).unwrap();
     assert_no_leftovers(&b, "staging", "after pushing again");
+}
+
+// ------------------------------------------------------------------ a bucket that never answers
+
+/// A bucket that takes every chunk and never answers: an upload costs its whole time limit.
+fn silent_bucket() -> Arc<Bucket> {
+    let b = Arc::new(Bucket::default());
+    b.parallel.store(true, Ordering::SeqCst);
+    b.silent_ms.store(100, Ordering::SeqCst);
+    b
+}
+
+/// Four uploads run at a time. None may start after one has failed.
+fn assert_waited_once(b: &Bucket, started: Instant) {
+    let (uploads, took) = (b.chunk_uploads.load(Ordering::SeqCst), started.elapsed());
+    assert!(uploads <= 4 && took < Duration::from_secs(5), "{uploads} uploads in {took:?}");
+    b.silent_ms.store(0, Ordering::SeqCst);
+    b.refused_chunk.store(0, Ordering::SeqCst);
+}
+
+/// Writes on, compacts, and checks that the chunks of the failed upload are gone.
+fn assert_cleaned_up_later(b: &Arc<Bucket>, prefix: &str) {
+    let db = open(b, prefix, None).unwrap();
+    for _ in 0..3 {
+        db.conn().execute("UPDATE t SET v = v || '+' WHERE id = 1", []).unwrap();
+    }
+    db.compact_and_gc().unwrap();
+    assert_no_leftover_chunks(b, prefix, "after a compaction");
+}
+
+#[test]
+fn a_big_commit_waits_only_once_for_a_silent_bucket() {
+    let b = silent_bucket();
+    let db = open(&b, "prod", None).unwrap();
+    db.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT, pad BLOB)").unwrap();
+    let forty_mb = "BEGIN;
+        WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 40)
+        INSERT INTO t SELECT i, 'big', randomblob(1000000) FROM s;";
+    db.conn().execute_batch(forty_mb).unwrap();
+    let started = Instant::now();
+    db.conn().execute_batch("COMMIT").unwrap_err();
+    assert_waited_once(&b, started);
+    let _ = db.conn().execute_batch("ROLLBACK");
+
+    db.conn().execute_batch(forty_mb).unwrap();
+    db.conn().execute_batch("COMMIT").unwrap();
+    assert_eq!(remote(&b, "prod", None).unwrap().len(), 40);
+    drop(db);
+    assert_cleaned_up_later(&b, "prod");
+}
+
+#[test]
+fn a_push_stops_at_its_first_failed_chunk() {
+    let f = Files::new();
+    let src = f.db("src", 2000, 4096);
+    for force in [false, true] {
+        let b = silent_bucket();
+        // This one fails first, long before the others give up.
+        b.silent_ms.store(500, Ordering::SeqCst);
+        b.refused_chunk.store(2, Ordering::SeqCst);
+        let started = Instant::now();
+        let err = push(&b, "prod", &src, false, None).unwrap_err().to_string();
+        assert_waited_once(&b, started);
+        assert!(err.contains("refused"), "the first error is the one to report: {err}");
+        // Only chunks, and no manifest that would name them.
+        assert!(!b.keys("prod/snapshots/c").is_empty());
+        assert_eq!(b.keys("prod/"), b.keys("prod/snapshots/c"));
+
+        push(&b, "prod", &src, force, None).unwrap();
+        assert_eq!(remote(&b, "prod", None).unwrap(), local(&src));
+        if force {
+            assert_no_leftovers(&b, "prod", "after a forced push");
+        }
+        assert_cleaned_up_later(&b, "prod");
+    }
+}
+
+#[test]
+fn a_first_replication_waits_only_once_for_a_silent_bucket() {
+    use crate::wal_replicator::{WalReplicator, WalReplicatorConfig};
+    let f = Files::new();
+    let src = f.db("src", 2000, 4096);
+    // Without anything in the WAL, the replicator leaves its first upload to `push`.
+    let app = open_local_sqlite(&src).unwrap();
+    app.execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; UPDATE t SET v = 'new' WHERE id = 7")
+        .unwrap();
+    let b = silent_bucket();
+    let cfg = WalReplicatorConfig { snapshot_chunk_pages: CHUNK, ..WalReplicatorConfig::default() };
+    let mut rep = WalReplicator::with_config(dy(&b), &src, "prod", None, cfg);
+    let started = Instant::now();
+    rep.sync_once().unwrap_err();
+    assert_waited_once(&b, started);
+
+    rep.sync_once().unwrap();
+    drop(rep);
+    assert_eq!(remote(&b, "prod", None).unwrap(), local(&src));
+    assert_cleaned_up_later(&b, "prod");
 }

@@ -6364,17 +6364,20 @@ fn build_chunked_manifest_and_upload(
             Mutex<Option<Result<(SnapshotChunk, Option<String>, Vec<u32>), VfsError>>>;
         let workers = dirty_list.len().min(4);
         let next_pos = AtomicUsize::new(0);
-        let results: Vec<ChunkUploadSlot> =
+        let mut results: Vec<ChunkUploadSlot> =
             (0..dirty_list.len()).map(|_| Mutex::new(None)).collect();
         let dirty_lock = Mutex::new(&mut dirty_override);
+        let first_failed = OnceLock::new();
         std::thread::scope(|scope| {
             for _ in 0..workers {
+                let first_failed = &first_failed;
                 let next_pos = &next_pos;
                 let dirty_list = &dirty_list;
                 let results = &results;
                 let dirty_lock = &dirty_lock;
                 let upload_one_chunk = &upload_one_chunk;
-                scope.spawn(move || loop {
+                // Without all its chunks a snapshot is useless: after an error no new upload starts.
+                scope.spawn(move || while first_failed.get().is_none() {
                     let pos = next_pos.fetch_add(1, Ordering::Relaxed);
                     if pos >= dirty_list.len() {
                         break;
@@ -6396,10 +6399,16 @@ fn build_chunked_manifest_and_upload(
                         Ok(slice) => upload_one_chunk(cidx, slice),
                         Err(e) => Err(e),
                     };
+                    if res.is_err() {
+                        let _ = first_failed.set(pos);
+                    }
                     *results[pos].lock() = Some(res);
                 });
             }
         });
+        if let Some(&pos) = first_failed.get() {
+            results.swap(0, pos); // the error to report, and before all that never started
+        }
         for (pos, slot) in results.into_iter().enumerate() {
             let (chunk, b64, chunk_struct) = slot.into_inner().expect("chunk worker result")?;
             if b64.is_some() {
@@ -7763,22 +7772,32 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
             let workers = (total_chunks as usize).min(4);
             let next_c = AtomicUsize::new(0);
             type ChunkUploadSlot = Mutex<Option<Result<PushChunkOutput, VfsError>>>;
-            let results: Vec<ChunkUploadSlot> =
+            let mut results: Vec<ChunkUploadSlot> =
                 (0..total_chunks).map(|_| Mutex::new(None)).collect();
+            let first_failed = OnceLock::new();
             std::thread::scope(|scope| {
                 for _ in 0..workers {
+                    let first_failed = &first_failed;
                     let next_c = &next_c;
                     let results = &results;
                     let upload_push_chunk = &upload_push_chunk;
-                    scope.spawn(move || loop {
+                    // Without all its chunks a push is useless: after an error no new upload starts.
+                    scope.spawn(move || while first_failed.get().is_none() {
                         let c = next_c.fetch_add(1, Ordering::Relaxed) as u32;
                         if c >= total_chunks {
                             break;
                         }
-                        *results[c as usize].lock() = Some(upload_push_chunk(c));
+                        let res = upload_push_chunk(c);
+                        if res.is_err() {
+                            let _ = first_failed.set(c as usize);
+                        }
+                        *results[c as usize].lock() = Some(res);
                     });
                 }
             });
+            if let Some(&c) = first_failed.get() {
+                results.swap(0, c); // the error to report, and before all that never started
+            }
             for slot in results {
                 let (ch, sz, st, pri_bp, st_bp) = slot.into_inner().expect("push worker result")?;
                 chunks.push(ch);

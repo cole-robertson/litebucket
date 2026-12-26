@@ -2446,22 +2446,32 @@ impl WalReplicator {
                 let workers = (total_chunks as usize).min(4);
                 let next_c = AtomicUsize::new(0);
                 type ChunkSlot = Mutex<Option<Result<ReplChunkOutput, VfsError>>>;
-                let results: Vec<ChunkSlot> =
+                let mut results: Vec<ChunkSlot> =
                     (0..total_chunks).map(|_| Mutex::new(None)).collect();
+                let first_failed = std::sync::OnceLock::new();
                 std::thread::scope(|scope| {
                     for _ in 0..workers {
+                        let first_failed = &first_failed;
                         let next_c = &next_c;
                         let results = &results;
                         let upload_repl_chunk = &upload_repl_chunk;
-                        scope.spawn(move || loop {
+                        // Without all its chunks a pass is useless: after an error no new upload starts.
+                        scope.spawn(move || while first_failed.get().is_none() {
                             let c = next_c.fetch_add(1, Ordering::Relaxed) as u32;
                             if c >= total_chunks {
                                 break;
                             }
-                            *results[c as usize].lock() = Some(upload_repl_chunk(c));
+                            let res = upload_repl_chunk(c);
+                            if res.is_err() {
+                                let _ = first_failed.set(c as usize);
+                            }
+                            *results[c as usize].lock() = Some(res);
                         });
                     }
                 });
+                if let Some(&c) = first_failed.get() {
+                    results.swap(0, c); // the error to report, and before all that never started
+                }
                 for slot in results {
                     let (ch, sz, st, pri_bp, st_bp, ch_hashes) =
                         slot.into_inner().expect("replicate chunk worker result")?;

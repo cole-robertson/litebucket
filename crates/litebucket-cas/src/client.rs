@@ -2139,6 +2139,24 @@ impl S3Client {
     }
 }
 
+/// An upload gets the request timeout plus the time its size takes at this speed. The HTTP client
+/// can't tell whether an upload still moves, so one that gets no answer takes that long to fail.
+const SLOWEST_UPLOAD_BYTES_PER_SEC: u64 = 128 * 1024;
+
+/// Read a whole body. `Response::bytes` has one request timeout for all of it, `read` one for each
+/// piece: a slow download goes on, and one that gets no more data still ends.
+fn read_body(mut resp: reqwest::blocking::Response) -> Result<Bytes, S3Error> {
+    let len = resp.content_length().unwrap_or(0).min(16 * 1024 * 1024);
+    let mut body = Vec::with_capacity(len as usize);
+    match std::io::Read::read_to_end(&mut resp, &mut body) {
+        Ok(_) => Ok(body.into()),
+        Err(e) => Err(match e.downcast::<reqwest::Error>() {
+            Ok(e) => S3Error::Http(e),
+            Err(e) => S3Error::Config(format!("cannot read the response: {e}")),
+        }),
+    }
+}
+
 fn shared_blocking_http_client(
     connect_timeout_ms: u64,
     request_timeout_ms: u64,
@@ -2500,7 +2518,7 @@ impl BlockingS3Client {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_string();
-        let body = resp.bytes()?;
+        let body = read_body(resp)?;
         self.metrics
             .bytes_downloaded
             .fetch_add(body.len() as u64, Ordering::Relaxed);
@@ -2570,7 +2588,7 @@ impl BlockingS3Client {
             let body = resp.text().unwrap_or_default();
             return Err(self.config.status_error(status, key, &headers, body));
         }
-        let body = resp.bytes()?;
+        let body = read_body(resp)?;
         let validated = validate_range_response(key, status, start, end_inclusive, &headers, body)?;
         self.metrics
             .bytes_downloaded
@@ -2667,10 +2685,11 @@ impl BlockingS3Client {
         if let Some(v) = if_match {
             req = req.header(IF_MATCH, v);
         }
-        if let Some(t) = timeout {
-            req = req.timeout(t);
-        }
-        let resp = req.send()?;
+        let timeout = timeout.unwrap_or_else(|| {
+            Duration::from_millis(self.config.request_timeout_ms)
+                + Duration::from_secs(body_len / SLOWEST_UPLOAD_BYTES_PER_SEC)
+        });
+        let resp = req.timeout(timeout).send()?;
         let status = resp.status().as_u16();
         let is_conditional = if_none_match.is_some() || if_match.is_some();
         if status == 412 || (status == 409 && is_conditional) {
@@ -4542,6 +4561,97 @@ mod tests {
         assert_eq!(client.metrics().snapshot().put_requests, 1);
         done_tx.send(()).unwrap();
         srv.join().unwrap();
+    }
+
+    /// A client with this request timeout and no retries. `serve` gets every request with its
+    /// headers already read, and the length of its body.
+    fn client_of(timeout_ms: u64, serve: fn(std::io::BufReader<std::net::TcpStream>, usize)) -> BlockingS3Client {
+        use std::io::BufRead;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = cfg(&format!("http://{}", listener.local_addr().unwrap()), true);
+        config.request_timeout_ms = timeout_ms;
+        config.max_retries = 0;
+        std::thread::spawn(move || {
+            for sock in listener.incoming() {
+                std::thread::spawn(move || {
+                    let mut sock = std::io::BufReader::new(sock.unwrap());
+                    let (mut body_len, mut line) = (0, String::new());
+                    while sock.read_line(&mut line).unwrap() > 2 {
+                        if let Some(len) = line.to_lowercase().strip_prefix("content-length:") {
+                            body_len = len.trim().parse().unwrap();
+                        }
+                        line.clear();
+                    }
+                    serve(sock, body_len);
+                });
+            }
+        });
+        BlockingS3Client::new(config).unwrap()
+    }
+
+    #[test]
+    fn a_slow_but_steady_upload_is_not_cut_off() {
+        use std::io::{Read, Write};
+        // 512 KiB in 1.6 s, with a request timeout of 0.5 s.
+        let client = client_of(500, |mut sock, body_len| {
+            let mut piece = vec![0; body_len / 8];
+            for _ in 0..8 {
+                std::thread::sleep(Duration::from_millis(200));
+                sock.read_exact(&mut piece).unwrap();
+            }
+            let _ = sock.get_mut().write_all(b"HTTP/1.1 200 OK\r\netag: \"v1\"\r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
+        });
+        let body = vec![7; 512 * 1024];
+        assert_eq!(client.put_object("chunk", body.clone()).unwrap(), "\"v1\"");
+        assert_eq!(client.put_if_none_match("chunk", body).unwrap(), "\"v1\"");
+    }
+
+    #[test]
+    fn an_upload_that_gets_no_answer_still_ends() {
+        use std::io::Read;
+        let client = client_of(500, |mut sock, body_len| {
+            sock.read_exact(&mut vec![0; body_len]).unwrap();
+            std::thread::sleep(Duration::from_secs(60));
+        });
+        // A small upload has only the request timeout, a big one gets the time for its size on top.
+        for (len, at_most) in [(1024, 1_500), (256 * 1024, 10_000)] {
+            let started = Instant::now();
+            let err = client.put_object("chunk", vec![7; len]).unwrap_err();
+            let took = started.elapsed().as_millis();
+            assert!(err.is_retryable(), "{err:?}");
+            assert!(took < at_most, "{len} bytes took {took} ms");
+        }
+    }
+
+    #[test]
+    fn a_slow_but_steady_download_is_not_cut_off() {
+        use std::io::Write;
+        // 512 KiB in 1.6 s, with a request timeout of 1 s.
+        let client = client_of(1_000, |mut sock, _| {
+            let _ = sock.get_mut().write_all(b"HTTP/1.1 200 OK\r\netag: \"v1\"\r\nconnection: close\r\ncontent-length: 524288\r\n\r\n");
+            for i in 0..8 {
+                std::thread::sleep(Duration::from_millis(200));
+                let _ = sock.get_mut().write_all(&[i; 64 * 1024]);
+            }
+        });
+        let expected: Vec<u8> = (0..8).flat_map(|i| [i; 64 * 1024]).collect();
+        assert!(client.get_object("chunk").unwrap().body == expected);
+        assert!(client.get_range("chunk", 0, 524_287).unwrap() == expected);
+    }
+
+    #[test]
+    fn a_download_that_stops_in_the_middle_still_ends() {
+        use std::io::Write;
+        let client = client_of(500, |mut sock, _| {
+            let _ = sock.get_mut().write_all(b"HTTP/1.1 200 OK\r\netag: \"v1\"\r\ncontent-length: 524288\r\n\r\n");
+            let _ = sock.get_mut().write_all(&[7; 64 * 1024]);
+            std::thread::sleep(Duration::from_secs(60));
+        });
+        let started = Instant::now();
+        let whole = client.get_object("chunk").unwrap_err();
+        let range = client.get_range("chunk", 0, 524_287).unwrap_err();
+        assert!(whole.is_retryable() && range.is_retryable(), "{whole:?}, {range:?}");
+        assert!(started.elapsed() < Duration::from_secs(10), "took {:?}", started.elapsed());
     }
 
     #[test]
