@@ -4,7 +4,8 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::mpsc::channel;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -17,13 +18,24 @@ fn alone() -> MutexGuard<'static, ()> {
     ONE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Uploads of commits that wait until the test lets them go.
+#[derive(Default)]
+struct Held {
+    on: bool,
+    /// Uploads of these databases don't wait any more.
+    let_go: Vec<String>,
+    /// The database, and the thread that uploads.
+    waiting: Vec<(String, String)>,
+}
+
 #[derive(Default)]
 struct Bucket {
     objects: Mutex<BTreeMap<String, (Bytes, u64)>>,
     tag: AtomicU64,
-    /// What every request takes, and what uploading a commit takes on top.
+    /// What every request takes.
     request_ms: AtomicU64,
-    upload_ms: AtomicU64,
+    held: Mutex<Held>,
+    changed: Condvar,
     /// Listing the database `stuck` takes this long.
     stuck_ms: AtomicU64,
 }
@@ -34,8 +46,19 @@ impl Bucket {
     }
     fn put(&self, key: &str, body: Vec<u8>, ok: impl Fn(Option<u64>) -> bool) -> Result<String, S3Error> {
         self.wait(&self.request_ms);
-        if key.contains("/ltx/") {
-            self.wait(&self.upload_ms);
+        if let Some((db, _)) = key.split_once("/ltx/") {
+            let me = (db.to_string(), std::thread::current().name().unwrap_or_default().to_string());
+            let mut held = self.held.lock().unwrap();
+            if held.on {
+                held.waiting.push(me.clone());
+                self.changed.notify_all();
+                let limit = Duration::from_secs(120);
+                let until = |h: &mut Held| h.on && !h.let_go.contains(&me.0);
+                let (h, late) = self.changed.wait_timeout_while(held, limit, until).unwrap();
+                assert!(!late.timed_out(), "HANGS: nobody lets the upload of {me:?} go");
+                held = h;
+                held.waiting.retain(|w| *w != me);
+            }
         }
         let mut objects = self.objects.lock().unwrap();
         if !ok(objects.get(key).map(|o| o.1)) {
@@ -44,6 +67,28 @@ impl Bucket {
         let tag = self.tag.fetch_add(1, SeqCst) + 1;
         objects.insert(key.into(), (body.into(), tag));
         Ok(tag.to_string())
+    }
+    /// From now on, every upload of a commit waits.
+    fn hold(&self) {
+        self.held.lock().unwrap().on = true;
+    }
+    fn let_all_go(&self) {
+        self.held.lock().unwrap().on = false;
+        self.changed.notify_all();
+    }
+    /// Whether an upload of this database waits here.
+    fn holds(&self, db: &str) -> bool {
+        self.held.lock().unwrap().waiting.iter().any(|w| w.0 == db)
+    }
+    /// Until each of the four upload threads waits here, one of them with this database.
+    fn holds_all_threads(&self, db: &str) {
+        let missing = |h: &mut Held| {
+            let threads = h.waiting.iter().filter(|w| w.1.starts_with("litebucket-flush-"));
+            threads.clone().count() < 4 || !threads.clone().any(|w| w.0 == db)
+        };
+        let held = self.held.lock().unwrap();
+        let (held, late) = self.changed.wait_timeout_while(held, Duration::from_secs(60), missing).unwrap();
+        assert!(!late.timed_out(), "HANGS: only {:?} upload", held.waiting);
     }
     /// How many commits of this database are in the bucket.
     fn saved(&self, prefix: &str) -> usize {
@@ -196,30 +241,58 @@ fn a_rolling_deploy_loses_no_acknowledged_commit() {
     drop(new);
 }
 
+/// The bucket holds an upload of each of the four threads, one of them for `busy`, and `next` waits for a
+/// thread. All in a fixed order, so it doesn't matter how slow the machine is.
+fn all_threads_are_busy(bucket: &Arc<Bucket>, busy: &S3SqliteDb, next: &S3SqliteDb) -> Vec<S3SqliteDb> {
+    // Without a lease, a commit never uploads itself, whatever the threads still have to do from before.
+    let without_lease = |i| S3VfsOptions { write_lease: false, ..leased_opts(&format!("other-{i}")) };
+    let others: Vec<_> = (0..4).map(|i| leased(bucket, without_lease(i))).collect();
+    bucket.hold();
+    for db in &others {
+        insert(db, 2).unwrap();
+    }
+    bucket.holds_all_threads("other-3"); // so they are done with everything before
+    bucket.held.lock().unwrap().let_go.push("other-3".into());
+    bucket.changed.notify_all();
+    insert(busy, 2).unwrap();
+    bucket.holds_all_threads("busy");
+    insert(next, 2).unwrap();
+    others
+}
+
 /// Four threads upload, and one more database may wait for them. After that, a commit uploads itself:
 /// that of a sixth database, and that of one that has a thread already and would keep it for longer.
 #[test]
 fn a_commit_uploads_itself_while_another_database_waits_for_a_thread() {
     let _alone = alone();
     let bucket = Arc::new(Bucket::default());
-    let name = |i: usize| format!("tenant-{i}");
-    let dbs: Vec<_> = (0..6).map(|i| Mutex::new(leased(&bucket, leased_opts(&name(i))))).collect();
-    std::thread::sleep(Duration::from_millis(200)); // the threads are done with the uploads so far
-    let before = bucket.saved(&name(0));
-    bucket.upload_ms.store(2_000, SeqCst);
+    let [busy, next, sixth] = ["busy", "next", "sixth"].map(|name| leased(&bucket, leased_opts(name)));
+    let _others = all_threads_are_busy(&bucket, &busy, &next);
+    let before = bucket.saved("sixth");
 
-    let started = Instant::now();
-    for db in &dbs[..5] {
-        insert(&db.lock().unwrap(), 2).unwrap();
-    }
-    assert!(started.elapsed() < Duration::from_millis(1_500), "these are acknowledged from RAM");
-    let saved = parallel(2, 2, |k| {
-        let i = [5, 0][k];
-        insert(&dbs[i].lock().unwrap(), 3).unwrap();
-        bucket.saved(&name(i)) - before
+    let (says_ok, said_ok) = channel();
+    let writers = [("busy", busy), ("sixth", sixth)].map(|(name, db)| {
+        let says_ok = says_ok.clone();
+        std::thread::spawn(move || {
+            insert(&db, 3).unwrap();
+            says_ok.send(name).unwrap();
+        })
     });
-    assert_eq!(saved, [1, 2], "acknowledged, but only in RAM and in a queue");
-    bucket.upload_ms.store(0, SeqCst);
+    // Nothing gets into the bucket meanwhile, so neither may say OK.
+    let started = Instant::now();
+    let too_early = loop {
+        match said_ok.recv_timeout(Duration::from_millis(500)) {
+            Ok(name) => break Some(name),
+            Err(_) if bucket.holds("sixth") => break None,
+            Err(_) => assert!(started.elapsed() < Duration::from_secs(60), "HANGS: the sixth never uploads"),
+        }
+    };
+    bucket.let_all_go();
+    assert_eq!(too_early, None, "acknowledged, but only in RAM and in a queue");
+    for writer in writers {
+        writer.join().unwrap();
+    }
+    assert_eq!(bucket.saved("sixth"), before + 1);
 }
 
 /// A forked child has none of its parent's upload threads. If it counted the uploads that the parent
@@ -229,28 +302,22 @@ fn a_commit_uploads_itself_while_another_database_waits_for_a_thread() {
 fn a_forked_child_does_not_count_the_uploads_of_its_parent() {
     let _alone = alone();
     let bucket = Arc::new(Bucket::default());
-    let dbs: Vec<_> = (0..5).map(|i| leased(&bucket, leased_opts(&format!("parent-{i}")))).collect();
-    std::thread::sleep(Duration::from_millis(200)); // the threads are done with the uploads so far
-    bucket.upload_ms.store(2_000, SeqCst);
-    for db in &dbs {
-        insert(db, 2).unwrap(); // four of these uploads run and one waits
-    }
+    let [busy, next] = ["busy", "next"].map(|name| leased(&bucket, leased_opts(name)));
+    let _others = all_threads_are_busy(&bucket, &busy, &next);
     let in_child = || {
         let bucket = Arc::new(Bucket::default());
         let db = leased(&bucket, leased_opts("child"));
-        bucket.upload_ms.store(2_000, SeqCst);
-        let started = Instant::now();
-        insert(&db, 2).unwrap();
-        let from_ram = started.elapsed() < Duration::from_millis(1_000);
+        bucket.hold();
+        insert(&db, 2).unwrap(); // hangs if it uploads itself
+        bucket.let_all_go();
         db.flush().unwrap();
-        bucket.upload_ms.store(0, SeqCst);
-        from_ram && rows(&bucket, "child") == [1, 2]
+        rows(&bucket, "child") == [1, 2]
     };
     // SAFETY: the child uses nothing of the parent, and exits without unwinding or running exit handlers.
     let status = unsafe {
         let pid = libc::fork();
         if pid == 0 {
-            libc::alarm(30); // ends the child if it hangs
+            libc::alarm(60); // ends the child if it hangs
             let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(in_child));
             libc::_exit(if matches!(ok, Ok(true)) { 0 } else { 1 });
         }
@@ -258,7 +325,7 @@ fn a_forked_child_does_not_count_the_uploads_of_its_parent() {
         assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
         status
     };
-    bucket.upload_ms.store(0, SeqCst);
+    bucket.let_all_go();
     assert_eq!(status, 0, "the child waited for S3 although its threads are free");
 }
 
