@@ -30,8 +30,27 @@ use rusqlite::Connection;
 
 const MAX_FETCH_BATCH_BYTES: usize = 16 * 1024 * 1024;
 
+/// Owned byte buffer whose drop decrements live retained LTX bytes, giving an exact measurement
+/// of peak simultaneously live `ObjectData.body` bytes across ALL batch slots and inline caches.
+struct TrackedBytes {
+    data: Vec<u8>,
+    live: Arc<AtomicUsize>,
+}
+
+impl AsRef<[u8]> for TrackedBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+impl Drop for TrackedBytes {
+    fn drop(&mut self) {
+        self.live.fetch_sub(self.data.len(), Ordering::SeqCst);
+    }
+}
+
 /// Store wrapper that tracks full `get_object` vs Range `get_range` calls on `ltx/`, records
-/// peak concurrent `get_object` bytes across parallel worker threads, and exposes every key read.
+/// peak simultaneously retained `ObjectData.body` heap bytes until dropped, and exposes every key read.
 struct TrackingStore {
     inner: Arc<Bucket>,
     parallel_io: bool,
@@ -39,9 +58,9 @@ struct TrackingStore {
     ltx_get_object_bytes: AtomicU64,
     ltx_get_object_keys: Mutex<Vec<String>>,
     ltx_range_calls: AtomicU64,
-    ltx_max_range_bytes: AtomicU64,
-    inflight_get_bytes: AtomicUsize,
-    peak_inflight_get_bytes: AtomicUsize,
+    ltx_range_sizes: Mutex<Vec<(String, usize)>>,
+    live_ltx_bytes: Arc<AtomicUsize>,
+    peak_live_ltx_bytes: AtomicUsize,
 }
 
 impl TrackingStore {
@@ -53,9 +72,9 @@ impl TrackingStore {
             ltx_get_object_bytes: AtomicU64::new(0),
             ltx_get_object_keys: Mutex::new(Vec::new()),
             ltx_range_calls: AtomicU64::new(0),
-            ltx_max_range_bytes: AtomicU64::new(0),
-            inflight_get_bytes: AtomicUsize::new(0),
-            peak_inflight_get_bytes: AtomicUsize::new(0),
+            ltx_range_sizes: Mutex::new(Vec::new()),
+            live_ltx_bytes: Arc::new(AtomicUsize::new(0)),
+            peak_live_ltx_bytes: AtomicUsize::new(0),
         }
     }
 
@@ -64,9 +83,9 @@ impl TrackingStore {
         self.ltx_get_object_bytes.store(0, Ordering::SeqCst);
         self.ltx_get_object_keys.lock().clear();
         self.ltx_range_calls.store(0, Ordering::SeqCst);
-        self.ltx_max_range_bytes.store(0, Ordering::SeqCst);
-        self.inflight_get_bytes.store(0, Ordering::SeqCst);
-        self.peak_inflight_get_bytes.store(0, Ordering::SeqCst);
+        self.ltx_range_sizes.lock().clear();
+        self.live_ltx_bytes.store(0, Ordering::SeqCst);
+        self.peak_live_ltx_bytes.store(0, Ordering::SeqCst);
     }
 
     fn is_ltx(key: &str) -> bool {
@@ -80,19 +99,19 @@ impl BlockingObjectStore for TrackingStore {
     }
 
     fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
-        let obj = self.inner.get_object(key)?;
+        let mut obj = self.inner.get_object(key)?;
         if Self::is_ltx(key) {
             let len = obj.body.len();
             self.ltx_get_object_calls.fetch_add(1, Ordering::SeqCst);
             self.ltx_get_object_bytes
                 .fetch_add(len as u64, Ordering::SeqCst);
             self.ltx_get_object_keys.lock().push(key.to_string());
-            let cur = self.inflight_get_bytes.fetch_add(len, Ordering::SeqCst) + len;
-            self.peak_inflight_get_bytes
-                .fetch_max(cur, Ordering::SeqCst);
-            // Brief yield so parallel threads overlap in-flight accounting deterministically.
-            std::thread::yield_now();
-            self.inflight_get_bytes.fetch_sub(len, Ordering::SeqCst);
+            let cur = self.live_ltx_bytes.fetch_add(len, Ordering::SeqCst) + len;
+            self.peak_live_ltx_bytes.fetch_max(cur, Ordering::SeqCst);
+            obj.body = Bytes::from_owner(TrackedBytes {
+                data: obj.body.to_vec(),
+                live: Arc::clone(&self.live_ltx_bytes),
+            });
         }
         Ok(obj)
     }
@@ -101,8 +120,9 @@ impl BlockingObjectStore for TrackingStore {
         let res = self.inner.get_range(key, start, end_inclusive)?;
         if Self::is_ltx(key) {
             self.ltx_range_calls.fetch_add(1, Ordering::SeqCst);
-            self.ltx_max_range_bytes
-                .fetch_max(res.len() as u64, Ordering::SeqCst);
+            self.ltx_range_sizes
+                .lock()
+                .push((key.to_string(), res.len()));
         }
         Ok(res)
     }
@@ -269,14 +289,22 @@ fn snapshots_in_rollup_window_never_download_full_bodies() {
         *store.ltx_get_object_keys.lock()
     );
     assert_eq!(store.ltx_get_object_bytes.load(Ordering::SeqCst), 0);
+    let head_key = format!("{prefix}/ltx/{:016x}.ltx", 70u64);
+    let rollup_range_sizes: Vec<usize> = store
+        .ltx_range_sizes
+        .lock()
+        .iter()
+        .filter(|(k, _)| k != &head_key)
+        .map(|(_, sz)| *sz)
+        .collect();
     assert!(
-        store.ltx_range_calls.load(Ordering::SeqCst) > 0,
+        !rollup_range_sizes.is_empty(),
         "rollup must inspect 64-byte LTX headers via get_range"
     );
-    assert!(
-        store.ltx_max_range_bytes.load(Ordering::SeqCst) <= LTX_HEADER_SIZE as u64
-            || store.ltx_max_range_bytes.load(Ordering::SeqCst) <= 1024 * 1024,
-        "header probe must stay small"
+    let max_rollup_range = rollup_range_sizes.into_iter().max().unwrap_or(0);
+    assert_eq!(
+        max_rollup_range, LTX_HEADER_SIZE,
+        "every rollup header probe must read strictly 64 bytes, got {max_rollup_range}"
     );
 
     // Every snapshot L0 stays intact and head restores cleanly row-for-row.
@@ -412,10 +440,15 @@ fn large_incremental_uploads_stream_under_byte_cap_plain_and_encrypted() {
             "all 20 large incremental L0s (txids 2..=21) must collapse into 1 L1 (encrypted={encrypted})"
         );
 
-        let peak_bytes = store.peak_inflight_get_bytes.load(Ordering::SeqCst);
+        let peak_bytes = store.peak_live_ltx_bytes.load(Ordering::SeqCst);
         assert!(
             peak_bytes <= MAX_FETCH_BATCH_BYTES,
-            "peak in-flight get_object bytes ({peak_bytes}) exceeded 16 MiB cap (encrypted={encrypted})"
+            "peak live retained get_object bytes ({peak_bytes}) exceeded 16 MiB cap (encrypted={encrypted})"
+        );
+        assert_eq!(
+            store.live_ltx_bytes.load(Ordering::SeqCst),
+            0,
+            "all fetched LTX bodies must be dropped after compaction"
         );
 
         // Verify the bucket has the exact expected L1 key (`0000000000000015-l1-0000000000000015.ltx`)
@@ -717,10 +750,15 @@ fn batch_64_large_incremental_uploads_stay_under_byte_cap_and_handle_corrupt_bod
     let report = db.compact_and_gc().unwrap();
     assert_eq!(report.manifest.snapshot_txid, 71);
 
-    let peak_bytes = store.peak_inflight_get_bytes.load(Ordering::SeqCst);
+    let peak_bytes = store.peak_live_ltx_bytes.load(Ordering::SeqCst);
     assert!(
         peak_bytes <= MAX_FETCH_BATCH_BYTES,
-        "batch-64 peak in-flight get_object bytes ({peak_bytes}) exceeded 16 MiB cap"
+        "batch-64 peak live retained get_object bytes ({peak_bytes}) exceeded 16 MiB cap"
+    );
+    assert_eq!(
+        store.live_ltx_bytes.load(Ordering::SeqCst),
+        0,
+        "all fetched LTX bodies must be dropped after batch-64 compaction"
     );
 
     let ltx_keys: BTreeSet<String> = inner
@@ -755,5 +793,105 @@ fn batch_64_large_incremental_uploads_stay_under_byte_cap_and_handle_corrupt_bod
     assert_eq!(rows.len(), 260);
     assert!(rows[0].1.starts_with("b2-0001-"));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression test for transient S3 errors during header prefetch in `rollup_l0_batch_into_l1`:
+/// A transient 503 on a header probe inside an open trailing bucket MUST preserve the whole batch
+/// untouched rather than treating the missing header as a group boundary that prematurely closes
+/// and merges the open bucket!
+#[test]
+fn transient_header_read_error_does_not_prematurely_close_open_bucket() {
+    let inner = Bucket::new();
+    let store = Arc::new(TrackingStore::new(Arc::clone(&inner), true));
+    let prefix = "rollup-open-503";
+
+    let (commit_pages, pages) = make_sqlite_pages(30, "open");
+    let now_ms = Utc::now().timestamp_millis();
+    let open_bucket = (now_ms / 300_000) * 300_000;
+    let old_bucket = open_bucket - 3_600_000;
+
+    // txid 1: bootstrap snapshot.
+    let ltx1 = encode_ltx_with_key(
+        LTX_FLAG_SNAPSHOT,
+        4096,
+        commit_pages,
+        1,
+        1,
+        old_bucket,
+        &pages,
+        None,
+    )
+    .unwrap();
+    inner
+        .put_object(&format!("{prefix}/ltx/{:016x}.ltx", 1u64), ltx1)
+        .unwrap();
+
+    // Put 66 consecutive L0 frames (> 64 so `rollup_l0_batch_into_l1` runs!):
+    // - txids 2..=60 in one old closed bucket (59 frames)
+    // - txids 61..=67 in the CURRENT OPEN 5-minute bucket (7 frames, last 5 in this batch)
+    // Inject a transient 503 when reading txid 64's header inside the open bucket!
+    for tx in 2u64..=67 {
+        let ts = if tx <= 60 {
+            old_bucket + 300_000 + (tx as i64) * 100
+        } else {
+            open_bucket + ((tx - 60) as i64) * 100
+        };
+        let ltx = encode_ltx_with_key(
+            LTX_FLAG_INCREMENTAL,
+            4096,
+            commit_pages,
+            tx,
+            tx,
+            ts,
+            &pages,
+            None,
+        )
+        .unwrap();
+        inner
+            .put_object(&format!("{prefix}/ltx/{tx:016x}.ltx"), ltx)
+            .unwrap();
+    }
+
+    let mut opts = S3VfsOptions::new(prefix);
+    opts.retain_txids = 2;
+    opts.retain_duration_secs = 7 * 24 * 3_600;
+    let db = S3SqliteDb::open_with_store(
+        Arc::clone(&store) as Arc<dyn BlockingObjectStore>,
+        opts,
+    )
+    .unwrap();
+
+    // Inject transient 503 ONLY on txid 64 during cleanup!
+    let fault_key = format!("{prefix}/ltx/{:016x}.ltx", 64u64);
+    inner.on_request(move |op, key| {
+        if op == common::Op::Read && key == fault_key {
+            return Err(common::unavailable(key));
+        }
+        Ok(())
+    });
+
+    let report = db.compact_and_gc().unwrap();
+    assert_eq!(report.manifest.snapshot_txid, 67);
+
+    // Every frame in the open bucket (txids 61..=65) MUST still exist untouched as L0s (never
+    // prematurely merged into an L1 because txid 64 returned 503!).
+    let ltx_keys: BTreeSet<String> = inner
+        .list_prefix(&format!("{prefix}/ltx/"))
+        .unwrap()
+        .into_iter()
+        .map(|o| o.key)
+        .collect();
+    for tx in 61u64..=67 {
+        assert!(
+            ltx_keys.contains(&format!("{prefix}/ltx/{tx:016x}.ltx")),
+            "open-bucket txid {tx} was prematurely merged/deleted after transient header 503"
+        );
+    }
+    assert!(
+        !ltx_keys.iter().any(|k| k.contains("-l1-000000000000003f")
+            || k.contains("-l1-0000000000000040")
+            || k.contains("-l1-0000000000000041")),
+        "no L1 may be created inside the open bucket when a header read fails transiently: {ltx_keys:?}"
+    );
 }
 

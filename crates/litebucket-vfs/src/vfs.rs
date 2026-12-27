@@ -4293,8 +4293,13 @@ const DEFAULT_L2_MIN_AGE_SECS: i64 = 3_600;
 const MAX_ROLLUP_MERGED_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum combined raw S3 object bytes held in memory at once while fetching rollup inputs.
 /// Limits rollup memory by byte size instead of frame count so 64 large incremental uploads
-/// cannot spike process RSS.
+/// cannot spike process RSS. (If a single valid incremental frame exceeds this cap, it is loaded
+/// alone as a 1-frame batch rather than skipped.)
 const MAX_ROLLUP_FETCH_BATCH_BYTES: usize = 16 * 1024 * 1024;
+/// Cap on combined bytes of tiny (`<= INLINE_LTX_MAX_BYTES`) LTX objects fetched inline during
+/// header inspection so normal small L0 rollups cost 1 S3 GET per file (0 extra Range GETs)
+/// while any object `> 64 KiB` (or unknown size) is inspected strictly via 64-byte Range GET.
+const MAX_ROLLUP_INLINE_PREFETCH_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_ROLLUP_WINDOWS_PER_PASS: usize = 4;
 const MAX_ROLLUP_WINDOWS_PER_PASS_BUCKETED: usize = 32;
 const MAX_ROLLUP_PASS_BUDGET_SECS: u64 = 15;
@@ -4475,56 +4480,137 @@ fn fetch_ltx_header_only_store(
     Ok(LtxHeader::decode(&bytes)?)
 }
 
-/// Populate `header_cache` for every missing key in `keys` using ONLY 64-byte Range GETs.
-/// Keys whose header cannot be read or decoded are omitted from `header_cache` so rollup callers
-/// skip them without downloading full object bodies.
-fn fetch_ltx_headers_only_best_effort(
+/// Populate `header_cache` for every missing key in `keys`, returning any tiny inline bodies
+/// (`0 < size <= INLINE_LTX_MAX_BYTES`, total `<= MAX_ROLLUP_INLINE_PREFETCH_BYTES`) already
+/// fetched in 1 GET so normal small L0 rollups never pay a second S3 GET or extra Range GETs.
+///
+/// Any object `> 64 KiB`, of unknown size (`0`), or beyond the inline prefetch budget is read via
+/// a 64-byte Range GET ONLY — never downloading full snapshot or large-frame bodies up front.
+///
+/// Transient S3 read errors return `Err` so callers preserve the whole batch untouched (never
+/// treating a transient 503 as a group boundary that prematurely closes an open bucket). Corrupt
+/// header bytes after a successful S3 read are omitted from `header_cache` so callers skip only
+/// that frame, matching baseline behavior.
+fn prefetch_rollup_headers(
     s3: &Arc<dyn BlockingObjectStore>,
     keys: &[String],
     header_cache: &mut HashMap<String, LtxHeader>,
-) {
-    let missing: Vec<&str> = keys
-        .iter()
-        .map(String::as_str)
-        .filter(|k| !header_cache.contains_key(*k))
-        .collect();
-    if missing.is_empty() {
-        return;
+    object_sizes: &HashMap<String, u64>,
+) -> Result<HashMap<String, bytes::Bytes>, VfsError> {
+    let mut plan: Vec<(&str, bool)> = Vec::new();
+    let mut inline_budget: u64 = 0;
+    for k in keys {
+        if header_cache.contains_key(k.as_str()) {
+            continue;
+        }
+        let sz = object_sizes.get(k.as_str()).copied().unwrap_or(0);
+        let use_inline = sz > 0
+            && sz <= INLINE_LTX_MAX_BYTES
+            && inline_budget.saturating_add(sz) <= MAX_ROLLUP_INLINE_PREFETCH_BYTES;
+        if use_inline {
+            inline_budget = inline_budget.saturating_add(sz);
+        }
+        plan.push((k.as_str(), use_inline));
     }
-    if missing.len() == 1 || !s3.supports_parallel_io() {
-        for k in missing {
-            if let Ok(hdr) = fetch_ltx_header_only_store(s3.as_ref(), k) {
+    if plan.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let fetch_one = |store: &dyn BlockingObjectStore,
+                     key: &str,
+                     use_inline: bool|
+     -> Result<Option<(LtxHeader, Option<bytes::Bytes>)>, VfsError> {
+        if use_inline {
+            let obj = store.get_object(key)?;
+            let Ok(hdr) = LtxHeader::decode(&obj.body) else {
+                return Ok(None);
+            };
+            let keep_body = (!hdr.is_snapshot() && !hdr.is_chunk_commit()).then_some(obj.body);
+            Ok(Some((hdr, keep_body)))
+        } else {
+            let bytes = store.get_range(key, 0, (LTX_HEADER_SIZE - 1) as u64)?;
+            let Ok(hdr) = LtxHeader::decode(&bytes) else {
+                return Ok(None);
+            };
+            Ok(Some((hdr, None)))
+        }
+    };
+
+    let mut inline_bodies: HashMap<String, bytes::Bytes> = HashMap::new();
+    if plan.len() == 1 || !s3.supports_parallel_io() {
+        for (k, use_inline) in plan {
+            if let Some((hdr, body)) = fetch_one(s3.as_ref(), k, use_inline)? {
                 header_cache.insert(k.to_string(), hdr);
+                if let Some(b) = body {
+                    inline_bodies.insert(k.to_string(), b);
+                }
             }
         }
-        return;
+        return Ok(inline_bodies);
     }
-    let workers = missing.len().min(8);
+
+    type PrefetchRes = Result<Option<(LtxHeader, Option<bytes::Bytes>)>, VfsError>;
+    let workers = plan.len().min(8);
     let next_idx = AtomicUsize::new(0);
-    let slots: Vec<Mutex<Option<LtxHeader>>> =
-        (0..missing.len()).map(|_| Mutex::new(None)).collect();
+    let slots: Vec<Mutex<Option<PrefetchRes>>> =
+        (0..plan.len()).map(|_| Mutex::new(None)).collect();
     std::thread::scope(|scope| {
         for _ in 0..workers {
             let s3 = Arc::clone(s3);
             let next_idx = &next_idx;
             let slots = &slots;
-            let missing = &missing;
+            let plan = &plan;
             scope.spawn(move || loop {
                 let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                if i >= missing.len() {
+                if i >= plan.len() {
                     break;
                 }
-                if let Ok(hdr) = fetch_ltx_header_only_store(s3.as_ref(), missing[i]) {
-                    *slots[i].lock() = Some(hdr);
-                }
+                let (k, use_inline) = plan[i];
+                let res = fetch_one(s3.as_ref(), k, use_inline);
+                *slots[i].lock() = Some(res);
             });
         }
     });
-    for (k, slot) in missing.into_iter().zip(slots) {
-        if let Some(hdr) = slot.into_inner() {
+    for ((k, _), slot) in plan.into_iter().zip(slots) {
+        if let Some((hdr, body)) = slot.into_inner().expect("prefetch header result")? {
             header_cache.insert(k.to_string(), hdr);
+            if let Some(b) = body {
+                inline_bodies.insert(k.to_string(), b);
+            }
         }
     }
+    Ok(inline_bodies)
+}
+
+/// Load a micro-batch of full LTX object bodies, reusing any tiny bodies already prefetched in
+/// `inline_bodies` and downloading only missing keys via `fetch_full_objects_batch`.
+fn fetch_rollup_micro_batch(
+    s3: &Arc<dyn BlockingObjectStore>,
+    batch_keys: &[String],
+    inline_bodies: &mut HashMap<String, bytes::Bytes>,
+) -> Result<Vec<bytes::Bytes>, VfsError> {
+    let mut out: Vec<Option<bytes::Bytes>> = Vec::with_capacity(batch_keys.len());
+    let mut missing_positions: Vec<usize> = Vec::new();
+    let mut missing_keys: Vec<String> = Vec::new();
+    for (idx, k) in batch_keys.iter().enumerate() {
+        if let Some(body) = inline_bodies.remove(k.as_str()) {
+            out.push(Some(body));
+        } else {
+            out.push(None);
+            missing_positions.push(idx);
+            missing_keys.push(k.clone());
+        }
+    }
+    if !missing_keys.is_empty() {
+        let fetched = fetch_full_objects_batch(s3, &missing_keys)?;
+        for (pos, obj) in missing_positions.into_iter().zip(fetched) {
+            out[pos] = Some(obj.body);
+        }
+    }
+    Ok(out
+        .into_iter()
+        .map(|b| b.expect("micro-batch body populated"))
+        .collect())
 }
 
 fn estimated_ltx_object_bytes(
@@ -4561,7 +4647,10 @@ fn merge_and_write_rollup_window(
         return Ok(RollupStepResult::SkipPast(entries.len()));
     }
     let keys: Vec<String> = entries.iter().map(|(_, _, k)| k.clone()).collect();
-    fetch_ltx_headers_only_best_effort(s3, &keys, header_cache);
+    let mut inline_bodies = match prefetch_rollup_headers(s3, &keys, header_cache, object_sizes) {
+        Ok(b) => b,
+        Err(_) => return Ok(RollupStepResult::SkipPast(entries.len())),
+    };
 
     // Decide strictly from 64-byte headers which prefix is eligible to merge BEFORE downloading
     // any full object body (so snapshots, chunk-commits, or mismatched frames never get fetched).
@@ -4679,15 +4768,15 @@ fn merge_and_write_rollup_window(
             .iter()
             .map(|(_, _, k)| k.clone())
             .collect();
-        let fetched = match fetch_full_objects_batch(s3, &batch_keys) {
+        let fetched = match fetch_rollup_micro_batch(s3, &batch_keys, &mut inline_bodies) {
             Ok(v) => v,
             Err(_) => return Ok(RollupStepResult::SkipPast(entries.len())),
         };
 
         let mut hit_cap = false;
-        for (offset, obj) in fetched.into_iter().enumerate() {
+        for (offset, body) in fetched.into_iter().enumerate() {
             let idx = cur + offset;
-            let Ok((hdr, pages)) = decode_ltx_pages_with_key(&obj.body, encryption_key) else {
+            let Ok((hdr, pages)) = decode_ltx_pages_with_key(&body, encryption_key) else {
                 return Ok(RollupStepResult::SkipPast(idx + 1));
             };
             if hdr != header_ok[idx] {
@@ -4813,7 +4902,18 @@ fn rollup_l0_batch_into_l1(
         });
     }
     let keys: Vec<String> = entries.iter().map(|(_, _, k)| k.clone()).collect();
-    fetch_ltx_headers_only_best_effort(s3, &keys, header_cache);
+    let mut inline_bodies = match prefetch_rollup_headers(s3, &keys, header_cache, object_sizes) {
+        Ok(b) => b,
+        Err(_) => {
+            return Ok(L0BatchRollupResult {
+                consumed_batch: entries.len(),
+                produced: entries.to_vec(),
+                reduced_files: 0,
+                windows_used: 0,
+                reached_open_bucket: false,
+            });
+        }
+    };
 
     let mut valid_hdrs: Vec<Option<LtxHeader>> = Vec::with_capacity(entries.len());
     for &(entry_txid, _, ref key) in entries {
@@ -4943,7 +5043,7 @@ fn rollup_l0_batch_into_l1(
                 .iter()
                 .map(|(_, _, k)| k.clone())
                 .collect();
-            let fetched = match fetch_full_objects_batch(s3, &batch_keys) {
+            let fetched = match fetch_rollup_micro_batch(s3, &batch_keys, &mut inline_bodies) {
                 Ok(v) => v,
                 Err(_) => {
                     fetch_err = true;
@@ -4952,10 +5052,10 @@ fn rollup_l0_batch_into_l1(
             };
 
             let mut stop_group = false;
-            for (offset, obj) in fetched.into_iter().enumerate() {
+            for (offset, body) in fetched.into_iter().enumerate() {
                 let idx = cur + offset;
                 let expected_hdr = valid_hdrs[idx].expect("validated group header");
-                let Ok((hdr, pages)) = decode_ltx_pages_with_key(&obj.body, encryption_key) else {
+                let Ok((hdr, pages)) = decode_ltx_pages_with_key(&body, encryption_key) else {
                     valid_hdrs[idx] = None;
                     stop_group = true;
                     break;
@@ -5102,6 +5202,7 @@ fn collect_chunk_commit_keys_for_subset(
     s3: &Arc<dyn BlockingObjectStore>,
     candidate_keys: &[String],
     header_cache: &mut HashMap<String, LtxHeader>,
+    object_sizes: &HashMap<String, u64>,
     out_keys: &mut HashSet<String>,
 ) -> Result<(), VfsError> {
     if candidate_keys.is_empty() {
@@ -5121,20 +5222,45 @@ fn collect_chunk_commit_keys_for_subset(
     if chunk_commit_keys.is_empty() {
         return Ok(());
     }
-    let objs = fetch_full_objects_batch(s3, &chunk_commit_keys)?;
-    for obj in objs {
-        let (_, json_bytes) = decode_chunk_commit_payload(&obj.body)?;
-        let m: SnapshotManifest = serde_json::from_slice(json_bytes).map_err(|e| {
-            VfsError::S3(S3Error::Config(format!(
-                "invalid retained chunk commit manifest: {e}"
-            )))
-        })?;
-        if !m.snapshot_key.is_empty() {
-            out_keys.insert(m.snapshot_key);
+    // Fetch retained chunk-commit manifests in strictly byte-bounded micro-batches too.
+    let mut cur = 0usize;
+    while cur < chunk_commit_keys.len() {
+        let mut batch_end = cur;
+        let mut batch_bytes = 0usize;
+        while batch_end < chunk_commit_keys.len() {
+            let k = &chunk_commit_keys[batch_end];
+            let est = object_sizes
+                .get(k.as_str())
+                .copied()
+                .and_then(|s| usize::try_from(s).ok())
+                .unwrap_or_else(|| {
+                    header_cache
+                        .get(k.as_str())
+                        .map(|h| LTX_HEADER_SIZE.saturating_add(h.page_count as usize))
+                        .unwrap_or(0)
+                });
+            if batch_end > cur && batch_bytes.saturating_add(est) > MAX_ROLLUP_FETCH_BATCH_BYTES {
+                break;
+            }
+            batch_bytes = batch_bytes.saturating_add(est);
+            batch_end += 1;
         }
-        for c in m.chunks {
-            out_keys.insert(c.key);
+        let objs = fetch_full_objects_batch(s3, &chunk_commit_keys[cur..batch_end])?;
+        for obj in objs {
+            let (_, json_bytes) = decode_chunk_commit_payload(&obj.body)?;
+            let m: SnapshotManifest = serde_json::from_slice(json_bytes).map_err(|e| {
+                VfsError::S3(S3Error::Config(format!(
+                    "invalid retained chunk commit manifest: {e}"
+                )))
+            })?;
+            if !m.snapshot_key.is_empty() {
+                out_keys.insert(m.snapshot_key);
+            }
+            for c in m.chunks {
+                out_keys.insert(c.key);
+            }
         }
+        cur = batch_end;
     }
     Ok(())
 }
@@ -6029,6 +6155,7 @@ fn gc_and_rollup_ltx_history_with_config(
                 s3,
                 &birth_keys,
                 &mut header_cache,
+                &object_sizes,
                 &mut live_snap_keys,
             )
             .is_err()
@@ -6053,6 +6180,7 @@ fn gc_and_rollup_ltx_history_with_config(
                     s3,
                     &remaining_keys,
                     &mut header_cache,
+                    &object_sizes,
                     &mut live_snap_keys,
                 )
                 .is_err()
