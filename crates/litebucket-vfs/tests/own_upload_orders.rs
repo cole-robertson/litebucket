@@ -92,6 +92,9 @@ impl Node {
         self.rule(op, key, 1, act);
         (is_there, go_on)
     }
+    fn heal(&self) {
+        self.rules.lock().unwrap().clear();
+    }
     fn perform<T>(&self, op: &'static str, key: &str, body: Option<&[u8]>, act: impl FnOnce() -> Result<T, S3Error>) -> Result<T, S3Error> {
         if let Some(left) = self.until_refusal.lock().unwrap().as_mut() {
             if *left == 0 {
@@ -701,8 +704,8 @@ fn writes_go_on_while_queries_overlap() {
     assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
 }
 
-/// X began before A knew of B, and commits after A has found its upload. Forgetting the lease doesn't stop X: it has the
-/// write lock already, or has read the old state.
+/// X began before A knew of B, and commits after A has found its upload. That the next write looks again doesn't stop X:
+/// it has the write lock already, or has read the old state.
 #[test]
 fn a_transaction_from_before_does_not_commit_on_the_old_state() {
     let mut jobs: Vec<Box<dyn FnOnce() -> Option<String> + Send>> = Vec::new();
@@ -802,40 +805,111 @@ fn a_look_that_sees_only_our_own_uploads_locks_nobody_out() {
     at_once(jobs);
 }
 
-/// A finds its upload and forgets the lease, which it still has in the bucket. C has asked for it meanwhile. Nobody
-/// waits longer than the lease lasts.
-#[test]
-fn a_forgotten_lease_that_others_ask_for() {
-    for others in [0, 1] {
-        let (bucket, node, a) = first(None);
-        let n = a.current_txid();
-        insert(a.conn(), "a").unwrap();
+/// A has the lease back, but has to look for others again: its look has met A's own upload, or got no answer.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Look {
+    OwnUpload,
+    /// To the list of commits.
+    NoList,
+    /// To the manifest.
+    NoManifest,
+}
+
+/// Brings A there. `waits`: a commit has said OK, and can't be uploaded until `node.heal()`.
+fn has_to_look_again(look: Look, waits: bool, others: usize) -> (Arc<Bucket>, Arc<Node>, S3SqliteDb) {
+    let (bucket, node, a) = first(None);
+    let n = a.current_txid();
+    insert(a.conn(), "a").unwrap();
+    if look == Look::OwnUpload {
         node.rule("put", ltx(n + 1), 1, Act::LoseAnswer);
         a.flush().unwrap_err();
-        lease_runs_out();
-        b_writes(&bucket, others, false);
-        insert(a.conn(), "x").unwrap_err();
-        let c = open(&Node::new(&bucket, "c"), None);
-        insert(c.conn(), "c").unwrap_err();
+    } else {
         a.flush().unwrap();
-        a.set_simulated_sigstop(false);
-        let t = Instant::now();
-        let mut done = [None, None];
-        while done.contains(&None) {
-            assert!(t.elapsed() < Duration::from_secs(20), "stuck: {done:?}");
-            for (db, v, i) in [(&a, "a2", 0), (&c, "c", 1)] {
-                if done[i].is_none() && insert(db.conn(), v).is_ok() {
-                    db.flush().unwrap();
-                    done[i] = Some(t.elapsed().as_millis());
-                }
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        println!("\nRESULT forgotten lease, others={others}: A writes after {:?} ms, C after {:?} ms", done[0], done[1]);
-        assert_eq!(durable(&bucket).len(), 3 + others);
-        // Both need it one after the other, and the first one may keep it for a while.
-        assert!(done.iter().flatten().all(|ms| *ms < 2 * TTL_MS as u128 + 1_000), "{done:?}");
     }
+    if waits {
+        insert(a.conn(), "waits").unwrap();
+        node.rule("put", "app/ltx/", usize::MAX, Act::Refuse);
+    }
+    lease_runs_out();
+    b_writes(&bucket, others, false);
+    match look {
+        Look::OwnUpload => {}
+        Look::NoList => node.rule("list", "app/ltx/", usize::MAX, Act::Refuse),
+        Look::NoManifest => node.rule("get", "manifest.json", usize::MAX, Act::Refuse),
+    }
+    insert(a.conn(), "x").unwrap_err();
+    if look == Look::OwnUpload {
+        assert!(a.was_fenced(), "the look has not met the upload");
+        assert_eq!(a.flush().is_err(), waits);
+    }
+    assert!(!a.was_fenced());
+    (bucket, node, a)
+}
+
+/// A still has the lease, so it has to give it to C when C asks. In time, not only when it runs out. `a_writes`: A tries
+/// all the time, but while it gets no answer, it must not ask for the lease again.
+#[test]
+fn others_get_the_lease_from_a_process_that_has_to_look_again() {
+    let mut jobs: Vec<Box<dyn FnOnce() -> Option<String> + Send>> = Vec::new();
+    for (look, others) in [(Look::OwnUpload, 0), (Look::OwnUpload, 1), (Look::NoList, 0), (Look::NoManifest, 0)] {
+        for a_writes in [false, look != Look::OwnUpload] {
+            jobs.push(Box::new(move || {
+                let (bucket, node, a) = has_to_look_again(look, false, others);
+                let c = open(&Node::new(&bucket, "c"), None);
+                a.set_simulated_sigstop(false);
+                let t = Instant::now();
+                let (mut a_done, mut c_done) = (!a_writes, None);
+                while c_done.is_none() || !a_done {
+                    assert!(t.elapsed() < Duration::from_secs(20), "stuck: a {a_done}, c {c_done:?}");
+                    if !a_done && insert(a.conn(), "a2").is_ok() {
+                        a.flush().unwrap();
+                        a_done = true;
+                    }
+                    if c_done.is_none() && insert(c.conn(), "c").is_ok() {
+                        c.flush().unwrap();
+                        c_done = Some(t.elapsed());
+                        c.set_simulated_sigstop(false);
+                        node.heal();
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let what = format!("{look:?}, others={others}, a_writes={a_writes}");
+                println!("\nRESULT look again, {what}: C writes after {c_done:?}");
+                assert_eq!(durable(&bucket).len(), 2 + others + usize::from(a_writes));
+                (c_done.unwrap() > Duration::from_millis(TTL_MS as u64 / 2)).then(|| format!("{what}: C waited {c_done:?}"))
+            }));
+        }
+    }
+    at_once(jobs);
+}
+
+/// A commit has said OK, and its upload fails for longer than the lease lasts. A keeps the lease for it, so C can't take
+/// its place.
+#[test]
+fn a_commit_that_waits_keeps_the_lease_of_a_process_that_has_to_look_again() {
+    let mut jobs: Vec<Box<dyn FnOnce() -> Option<String> + Send>> = Vec::new();
+    for look in [Look::OwnUpload, Look::NoList, Look::NoManifest] {
+        jobs.push(Box::new(move || {
+            let (bucket, node, a) = has_to_look_again(look, true, 0);
+            a.set_simulated_sigstop(false);
+            std::thread::sleep(Duration::from_millis(TTL_MS as u64 + 500));
+            let c = open(&Node::new(&bucket, "c"), None);
+            let t = Instant::now();
+            while insert(c.conn(), "c").is_err() {
+                assert!(t.elapsed() < Duration::from_secs(20), "stuck");
+                if t.elapsed() > Duration::from_millis(1_000) {
+                    node.heal();
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let waited = t.elapsed();
+            c.flush().unwrap();
+            let (flushed, rows) = (a.flush().map_err(|e| e.to_string()), durable(&bucket));
+            println!("\nRESULT a commit waits, {look:?}: C writes after {waited:?}, A's flush {flushed:?}, rows {rows:?}");
+            (flushed.is_err() || rows != ["a", "waits", "c"]).then(|| format!("{look:?}: C wrote after {waited:?}, A's flush {flushed:?}, rows {rows:?}"))
+        }));
+    }
+    at_once(jobs);
 }
 
 /// For the random orders, which wait for it often.

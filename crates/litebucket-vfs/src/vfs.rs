@@ -1813,6 +1813,8 @@ struct DbInner {
     lease_held_until: Option<Instant>,
     lease_etag: Option<String>,
     lease_epoch: u64,
+    /// We hold the write lease, but others may have written after our state. The next write looks before it goes on.
+    look_again: bool,
     /// True while `poll_write_lease_unlocked` is actively draining & handing off `write_lock.json`
     /// to another peer. Local writers immediately return `SQLITE_BUSY` so they cannot re-claim
     /// the lease or commit new `staged_pages` mid-handoff.
@@ -2113,12 +2115,10 @@ impl DbInner {
     }
 
     /// An upload of ours is in the bucket. A claim of the write lease may have seen it and set the fence, but it can't
-    /// tell ours from others'. So forget the lease: the next write claims it again, and looks for what came after ours.
+    /// tell ours from others'. So the next write looks again, for what came after ours. We keep the lease meanwhile:
+    /// commits that wait need its protection, and who asks for it gets it at once.
     fn own_upload_landed(&mut self) {
-        if std::mem::take(&mut self.fenced) && self.write_lease_enabled {
-            self.lease_held_until = None;
-            self.lease_etag = None;
-        }
+        self.look_again |= std::mem::take(&mut self.fenced);
     }
 
     /// For a commit that has waited without the lock: others may have been first, and an upload that found out has
@@ -10333,7 +10333,7 @@ fn flush_staged_unlocked_impl(
     // verify `write_lock.json` still belongs to us BEFORE uploading `ltx/{next_txid}` so a zombie
     // can NEVER race ahead of a new live Batched lease holder and steal `ltx/{next_txid}`!
     // Nor may it upload to a txid that others have used and cleaned up while the lease was away. Having
-    // the lease back says nothing about that: `fenced` does.
+    // the lease back says nothing about that: `fenced` and `look_again` do.
     let verify_lease = {
         let g = inner.lock();
         if !g.has_staged() {
@@ -10344,7 +10344,7 @@ fn flush_staged_unlocked_impl(
                 .lease_held_until
                 .map(|t| t > Instant::now())
                 .unwrap_or(false);
-        if g.write_lease_enabled && (lapsed || g.fenced) {
+        if g.write_lease_enabled && (lapsed || g.fenced || g.look_again) {
             let next_txid = g.current_txid + 1;
             let key = g.ltx_key(next_txid);
             Some((Arc::clone(&g.s3), g.write_lock_key(), g.node_id.clone(), g.manifest_key(), key, next_txid))
@@ -11645,7 +11645,7 @@ fn ensure_write_lease_unlocked(
             g.writer_base_reset_gen = None;
         }
     };
-    let (s3, lock_key, node_id, advertise_addr, ttl_ms, ltx_prefix, start_after, base_txid, manifest_key, last_manifest_etag, pin_txid) = {
+    let (s3, lock_key, node_id, advertise_addr, ttl_ms, ltx_prefix, start_after, base_txid, manifest_key, last_manifest_etag, pin_txid, held, look_first) = {
         let mut g = inner.lock();
         if let Some(owner) = g.writer_owner
             && owner != file_id {
@@ -11693,11 +11693,8 @@ fn ensure_write_lease_unlocked(
             g.writer_base_reset_gen = Some(g.pager_reset_gen);
             return Ok(());
         }
-        if !g.fenced
-            && g.lease_held_until
-                .map(|t| t > Instant::now())
-                .unwrap_or(false)
-        {
+        let lease_is_valid = g.lease_held_until.is_some_and(|t| t > Instant::now());
+        if !g.fenced && !g.look_again && lease_is_valid {
             g.writer_owner = Some(file_id);
             g.writer_lock_level = g.writer_lock_level.max(ffi::SQLITE_LOCK_RESERVED);
             g.writer_base_commits = Some(g.commits);
@@ -11714,6 +11711,7 @@ fn ensure_write_lease_unlocked(
         if g.yielding {
             return Err(ffi::SQLITE_BUSY);
         }
+        let look_again = g.look_again && prev_lock >= ffi::SQLITE_LOCK_SHARED;
         // Reserve local writer slot while acquiring remote lease lock-free.
         g.writer_owner = Some(file_id);
         g.writer_lock_level = g.writer_lock_level.max(ffi::SQLITE_LOCK_RESERVED);
@@ -11734,11 +11732,61 @@ fn ensure_write_lease_unlocked(
             g.manifest_key(),
             g.last_manifest_etag.clone(),
             g.pin_txid,
+            // Still ours: a look is enough. Another claim would get in the way of the renewal.
+            (look_again && lease_is_valid).then_some(g.lease_epoch),
+            look_again && !lease_is_valid,
         )
     };
 
+    // Has nobody else committed after our state? `None`: no answer, so nobody knows.
+    let look = || match s3.list_prefix_after(&ltx_prefix, start_after.as_deref()) {
+        Ok(objs) => {
+            let any_newer_ltx = objs.iter().any(|o| {
+                parse_txid_from_key(&o.key).is_some_and(|t| t > base_txid)
+            });
+            if any_newer_ltx {
+                Some(false)
+            } else if pin_txid.is_none() {
+                if last_manifest_etag
+                    .as_ref()
+                    .is_some_and(|(_, stx)| *stx > base_txid)
+                {
+                    Some(false)
+                } else {
+                    let m_res = if let Some((ref et, _)) = last_manifest_etag {
+                        s3.get_object_if_none_match(&manifest_key, et)
+                    } else {
+                        s3.get_object(&manifest_key).map(Some)
+                    };
+                    match m_res {
+                        Ok(None) | Err(S3Error::NotFound(_)) => Some(true),
+                        Ok(Some(obj)) => Some(
+                            serde_json::from_slice::<SnapshotManifest>(&obj.body)
+                                .map(|m| m.snapshot_txid <= base_txid)
+                                .unwrap_or(false),
+                        ),
+                        Err(_) => None,
+                    }
+                }
+            } else {
+                Some(true)
+            }
+        }
+        Err(_) => None,
+    };
+    // The last look didn't settle it. Look before we ask for the lease: while we get no answer, we couldn't use it, and
+    // others would have to wait for it.
+    if look_first && look().is_none() {
+        release_tentative_writer(&mut inner.lock());
+        return Err(ffi::SQLITE_BUSY);
+    }
+
     let req_started = Instant::now();
-    match try_claim_or_request_yield(&s3, &lock_key, &node_id, advertise_addr.as_deref(), ttl_ms) {
+    let claim = match held {
+        Some(epoch) => LeaseClaim::Claimed { etag: String::new(), epoch, clean: true },
+        None => try_claim_or_request_yield(&s3, &lock_key, &node_id, advertise_addr.as_deref(), ttl_ms),
+    };
+    match claim {
         LeaseClaim::Claimed { etag, epoch, clean } => {
             if !clean {
                 inner.lock().unclean_takeover = true;
@@ -11752,72 +11800,40 @@ fn ensure_write_lease_unlocked(
                 // if S3 advanced, save our claimed lease, mark `fenced = true` so the next
                 // `NONE -> SHARED` lock catches up cleanly after `SHARED` unlocks, and return
                 // `SQLITE_BUSY`!
-                // Without an answer, nobody knows. The next try claims the lease again, and looks again.
-                let no_answer = || {
-                    release_tentative_writer(&mut inner.lock());
-                    ffi::SQLITE_BUSY
-                };
-                let remote_unchanged = match s3.list_prefix_after(&ltx_prefix, start_after.as_deref())
-                {
-                    Ok(objs) => {
-                        let any_newer_ltx = objs.iter().any(|o| {
-                            parse_txid_from_key(&o.key).is_some_and(|t| t > base_txid)
-                        });
-                        if any_newer_ltx {
-                            false
-                        } else if pin_txid.is_none() {
-                            if last_manifest_etag
-                                .as_ref()
-                                .is_some_and(|(_, stx)| *stx > base_txid)
-                            {
-                                false
-                            } else {
-                                let m_res = if let Some((ref et, _)) = last_manifest_etag {
-                                    s3.get_object_if_none_match(&manifest_key, et)
-                                } else {
-                                    s3.get_object(&manifest_key).map(Some)
-                                };
-                                match m_res {
-                                    Ok(None) | Err(S3Error::NotFound(_)) => true,
-                                    Ok(Some(obj)) => {
-                                        serde_json::from_slice::<SnapshotManifest>(&obj.body)
-                                            .map(|m| m.snapshot_txid <= base_txid)
-                                            .unwrap_or(false)
-                                    }
-                                    Err(_) => return Err(no_answer()),
-                                }
-                            }
-                        } else {
-                            true
-                        }
-                    }
-                    Err(_) => return Err(no_answer()),
-                };
+                let remote_unchanged = look();
                 let mut g = inner.lock();
-                // An upload of ours has landed meanwhile, and may be all that the look has seen. The next try starts after it.
-                if g.current_txid != base_txid {
-                    release_tentative_writer(&mut g);
-                    return Err(ffi::SQLITE_BUSY);
-                }
                 let safety_ms = ((ttl_ms * 3) / 4).min(ttl_ms - 800).max(400) as u64;
                 let candidate = req_started + Duration::from_millis(safety_ms);
-                if g.yielding || candidate <= Instant::now() {
+                if g.yielding || (held.is_none() && candidate <= Instant::now()) {
                     if !held_reserved_before {
                         release_tentative_writer(&mut g);
                     }
-                    if candidate <= Instant::now() {
+                    if held.is_none() && candidate <= Instant::now() {
                         g.lease_held_until = None;
                         g.lease_etag = None;
                     }
                     return Err(ffi::SQLITE_BUSY);
                 }
-                // Record the newly claimed lease so the immediate retry after `SHARED` unlocks
-                // catches up via `force_fence_catchup` and re-enters `RESERVED` in ~50 ns!
-                g.lease_held_until = Some(candidate);
-                g.lease_etag = Some(etag);
-                g.lease_epoch = epoch;
-                g.known_owner_id = Some(g.node_id.clone());
-                g.known_owner_addr = g.advertise_addr.clone();
+                if held.is_none() {
+                    // Record the newly claimed lease so the immediate retry after `SHARED` unlocks
+                    // catches up via `force_fence_catchup` and re-enters `RESERVED` in ~50 ns!
+                    g.lease_held_until = Some(candidate);
+                    g.lease_etag = Some(etag);
+                    g.lease_epoch = epoch;
+                    g.known_owner_id = Some(g.node_id.clone());
+                    g.known_owner_addr = g.advertise_addr.clone();
+                } else if g.lease_epoch != epoch || g.lease_held_until.is_none_or(|t| t <= Instant::now()) {
+                    // Gone during the look, so others may have written since.
+                    release_tentative_writer(&mut g);
+                    return Err(ffi::SQLITE_BUSY);
+                }
+                // An upload of ours that has landed meanwhile may be all that the look has seen. The next one starts after it.
+                let Some(remote_unchanged) = remote_unchanged.filter(|_| g.current_txid == base_txid) else {
+                    g.look_again = true;
+                    release_tentative_writer(&mut g);
+                    return Err(ffi::SQLITE_BUSY);
+                };
+                g.look_again = false;
                 if !remote_unchanged
                     || (!held_reserved_before && g.pending_refresh.is_some())
                     || g.commits != shared_commits
@@ -11916,6 +11932,7 @@ fn ensure_write_lease_unlocked(
             g.known_owner_id = Some(g.node_id.clone());
             g.known_owner_addr = g.advertise_addr.clone();
             g.fenced = false;
+            g.look_again = false;
             g.last_write_at = Some(Instant::now());
             // CRITICAL SQLITE PAGER SAFETY (applies to SHARED, RESERVED, PENDING, AND stale NONE!):
             // If ANY remote txid or pending_refresh advanced `pager_reset_gen` since this
@@ -13285,6 +13302,7 @@ impl DbInner {
             pending_ambiguous_flush: None,
             failed_commit_in_doubt: None,
             unclean_takeover: false,
+            look_again: false,
             fast_read: Arc::new(RwLock::new(FastReadState::default())),
             fast_read_hits: Arc::new(AtomicU64::new(0)),
         })
@@ -16386,6 +16404,7 @@ fn open_dynamic_uri_state(
         pending_ambiguous_flush: None,
         failed_commit_in_doubt: None,
         unclean_takeover: false,
+        look_again: false,
         fast_read: Arc::new(RwLock::new(FastReadState::default())),
         fast_read_hits: Arc::new(AtomicU64::new(0)),
     };
