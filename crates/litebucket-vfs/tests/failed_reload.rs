@@ -243,7 +243,9 @@ fn scene(mode: Mode, first: bool, leader: bool) -> Scene {
     }
     node.cut_off.store(true, SeqCst);
     let frame1 = bucket.objects.lock().iter().find(|(k, _)| k.ends_with("0001.ltx")).map(|(k, v)| (k.clone(), v.0.to_vec())).unwrap();
-    insert(if leader { 18 } else { 19 });
+    insert(if leader { 17 } else { 18 });
+    w.compact().unwrap(); // Cleanup deletes up to an older snapshot.
+    insert(1);
     w.compact_and_gc().unwrap();
     insert(3);
     if first {

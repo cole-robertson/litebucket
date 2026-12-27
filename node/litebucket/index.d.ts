@@ -86,8 +86,8 @@ export interface ReplicateConfig {
   compact_every_txids?: number;
   retain_txids?: number;
   /**
-   * How many hours commits stay in the bucket (168 by default, or `LITEBUCKET_RETAIN_HOURS`), but a restore usually
-   * reaches back only to the last compaction. `0`: only `retain_txids` counts.
+   * How many hours back a restore reaches (168 by default, or `LITEBUCKET_RETAIN_HOURS`). `0`: only `retain_txids`
+   * counts.
    */
   retain_hours?: number;
   /** @deprecated Has no effect. Use `retain_hours`, in hours. */

@@ -115,6 +115,12 @@ impl BlockingObjectStore for Node {
     fn reset_metrics(&self) {}
 }
 
+impl Bucket {
+    fn has_commit(&self, txid: u64) -> bool {
+        self.objects.lock().unwrap().contains_key(&format!("{}/ltx/{txid:016x}.ltx", self.prefix))
+    }
+}
+
 fn bucket() -> Arc<Bucket> {
     static MERGE_SOON: Once = Once::new();
     // With days of retention, cleanup merges the commits of five minutes into one upload once they are
@@ -217,6 +223,9 @@ fn case(mode: Mode, failing: &'static str, others: (i64, i64), how: How) {
     let commit = |i: i64| {
         insert(other.conn(), "other", 2 + i * 1_000_000, 20).unwrap();
         other.flush().unwrap();
+        if i == 0 && mode.retain_days == 0 {
+            other.compact().unwrap(); // a cleanup keeps the commits since the snapshot before
+        }
     };
     if mode.retain_days > 0 {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().subsec_millis() as u64;
@@ -228,6 +237,8 @@ fn case(mode: Mode, failing: &'static str, others: (i64, i64), how: How) {
     }
     (others.0..others.0 + others.1).for_each(commit);
     other.compact_and_gc().unwrap();
+    let free = !bucket.has_commit(behind.current_txid() + 1);
+    assert!(mode.retain_days > 0 || free == (others.0 > 32), "{mode:?}, {others:?} others: free is {free}");
     other.release_write_lease();
     drop(other);
 
@@ -328,10 +339,12 @@ fn the_first_number_of_all() {
     let once = "CREATE TABLE once AS WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 90) \
                 SELECT i, hex(randomblob(500)) AS v FROM s";
     other.conn().execute_batch(&format!("BEGIN; {once}; {TABLE}; COMMIT")).unwrap();
+    other.compact().unwrap(); // a cleanup keeps the commits since the snapshot before
     for i in 0..32 {
         insert(other.conn(), "other", i * 1_000_000, 20).unwrap();
     }
     other.compact_and_gc().unwrap();
+    assert!(!bucket.has_commit(1), "the number is not free");
     *bucket.failing.lock().unwrap() = "delete";
     behind.conn().execute_batch("COMMIT").unwrap_err();
     let _ = behind.conn().execute_batch("ROLLBACK");
@@ -350,6 +363,9 @@ fn a_stray_that_is_already_there() {
     other.conn().execute_batch(TABLE).unwrap();
     for i in 0..40 {
         insert(other.conn(), "other", i * 1_000_000, 20).unwrap();
+        if i == 0 {
+            other.compact().unwrap(); // a cleanup keeps the commits since the snapshot before
+        }
     }
     other.compact_and_gc().unwrap();
     let numbers = || -> Vec<String> {
@@ -357,6 +373,7 @@ fn a_stray_that_is_already_there() {
         objects.keys().filter_map(|k| k.split("/ltx/").nth(1)).map(String::from).collect()
     };
     let first = u64::from_str_radix(&numbers()[0][..16], 16).unwrap();
+    assert!(first > 1, "nothing was cleaned up");
     let stray = format!("{:016x}.ltx", first - 1);
     {
         let mut objects = bucket.objects.lock().unwrap();
@@ -515,15 +532,16 @@ fn every_point_is_right(bucket: &Arc<Bucket>, versions: &Versions, case: &str) {
     assert!(listed.len() > 5 && listed.last() == versions.keys().last(), "{case}: {listed:?}");
     let (&first, last) = (listed.first().unwrap(), *listed.last().unwrap());
     for (&txid, (at, _)) in versions.range(first..) {
-        // Inside a merged upload there are no points any more.
+        // Inside a merged upload there are no points any more, but for snapshots that were kept since.
         let point = *listed.iter().rfind(|&&t| t <= txid).unwrap();
         match pull(bucket, &bucket.prefix, Some(txid)) {
             Ok((got, rows)) => {
-                assert_eq!((got, point), (txid, txid), "{case}, txid {txid}");
+                assert_eq!(got, txid, "{case}, txid {txid}");
                 assert!(rows == versions[&txid].1, "{case}, txid {txid}: {} rows, not its own", rows.len());
             }
             Err(e) => {
-                assert!(point < txid && e.contains(&format!("The last one before it is txid {point}.")), "{case}, txid {txid}: {e}");
+                let last = e.split("The last one before it is txid ").nth(1).and_then(|e| e.split('.').next()?.parse().ok());
+                assert!(point < txid && last.is_some_and(|t: u64| (point..txid).contains(&t)), "{case}, txid {txid}: {e}");
             }
         }
         let found = litebucket_vfs::resolve_txid_at_timestamp_with_store(store(bucket), &bucket.prefix, *at).unwrap();

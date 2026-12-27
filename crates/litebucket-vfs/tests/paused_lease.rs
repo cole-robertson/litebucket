@@ -169,6 +169,9 @@ fn b_writes(case: Case, bucket: &Arc<Bucket>, a: &Node, next: &str) -> Vec<Strin
     let rows: Vec<_> = (0..case.b_commits).map(|i| format!("b{i}")).collect();
     for v in &rows {
         insert(&b, v).unwrap();
+        if v == "b0" && case.b_commits > 32 {
+            b.compact().unwrap(); // a cleanup keeps every commit that comes after the oldest snapshot
+        }
     }
     if case.b_commits > 32 {
         b.compact_and_gc().unwrap();
