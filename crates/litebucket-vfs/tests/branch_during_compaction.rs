@@ -5,12 +5,12 @@
 //! between can delete the first of these.
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 
 use bytes::Bytes;
 use litebucket_cas::*;
 use litebucket_vfs::{
-    S3SqliteDb, S3VfsOptions, branch_sqlite_prefix_with_store_ttl, clone_sqlite_prefix_with_store,
+    S3SqliteDb, S3VfsOptions, SnapshotManifest, branch_sqlite_prefix_with_store_ttl, clone_sqlite_prefix_with_store,
 };
 use parking_lot::Mutex;
 
@@ -136,6 +136,26 @@ fn branch_while(b: &Arc<Bucket>, main: S3SqliteDb, parent_does: impl Fn(&S3Sqlit
     Ok(())
 }
 
+/// Writes until a cleanup has deleted this file. A cleanup keeps what the snapshots before it need, so one isn't enough,
+/// and without a deleted file the test would check nothing. `by_hand`: nothing compacts by itself.
+fn go_on_until_deleted(b: &Arc<Bucket>, main: &S3SqliteDb, sql: &str, by_hand: bool, key: &str) {
+    assert!(b.objects.lock().contains_key(key), "{key}");
+    for i in 0..200 {
+        main.conn().execute(sql, []).unwrap();
+        if by_hand && i % 10 == 9 {
+            main.compact_and_gc().unwrap();
+        }
+        if !b.objects.lock().contains_key(key) {
+            return;
+        }
+    }
+    panic!("no cleanup deletes {key}");
+}
+
+fn manifest(b: &Arc<Bucket>) -> SnapshotManifest {
+    serde_json::from_slice(&b.objects.lock()[&format!("{MAIN}/manifest.json")].0).unwrap()
+}
+
 /// A small database that is compacted by hand (`litebucket compact`), as with Python, Node and Rust.
 fn small(b: &Arc<Bucket>) -> S3SqliteDb {
     let main = open(b, MAIN, 0);
@@ -151,8 +171,11 @@ fn small(b: &Arc<Bucket>) -> S3SqliteDb {
 fn a_compaction_by_hand_while_branching() {
     let b = Arc::new(Bucket::default());
     let main = small(&b);
-    branch_while(&b, main, |main| {
-        main.compact_and_gc().unwrap();
+    let (bucket, first) = (b.clone(), AtomicBool::new(true));
+    branch_while(&b, main, move |main| {
+        if first.swap(false, SeqCst) {
+            go_on_until_deleted(&bucket, main, "UPDATE t SET n = n + 1", true, &manifest(&bucket).chunks[0].key);
+        }
     })
     .unwrap();
 }
@@ -172,9 +195,13 @@ fn an_automatic_compaction_while_branching() {
     while main.current_txid() < 79 {
         main.conn().execute("UPDATE t SET n = n + 1 WHERE id = 1", []).unwrap();
     }
-    branch_while(&b, main, |main| {
-        // One ordinary commit, to a row in the second chunk.
-        main.conn().execute("UPDATE t SET n = n + 1 WHERE id = 5000", []).unwrap();
+    let (bucket, first) = (b.clone(), AtomicBool::new(true));
+    branch_while(&b, main, move |main| {
+        if first.swap(false, SeqCst) {
+            // Ordinary commits, to a row in the second chunk.
+            let second = &manifest(&bucket).chunks[1].key;
+            go_on_until_deleted(&bucket, main, "UPDATE t SET n = n + 1 WHERE id = 5000", false, second);
+        }
     })
     .unwrap();
 }
@@ -201,9 +228,10 @@ fn a_compaction_while_cloning() {
     let b = Arc::new(Bucket::default());
     let main = small(&b);
     let held = Arc::new(Mutex::new(String::new()));
-    let holds = held.clone();
+    let (holds, bucket) = (held.clone(), b.clone());
     *b.before_list.lock() = Some(Box::new(move || {
-        main.compact_and_gc().unwrap();
+        let next = manifest(&bucket).snapshot_txid + 1;
+        go_on_until_deleted(&bucket, &main, "UPDATE t SET n = n + 1", true, &format!("{MAIN}/ltx/{next:016x}.ltx"));
         *holds.lock() = rows(&main).unwrap();
     }));
     clone(&b).unwrap();
