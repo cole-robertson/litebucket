@@ -205,6 +205,7 @@ fn flush_and_check(
     if since.ids.is_empty() {
         return told;
     }
+    let on_its_way = s3.commit_on_its_way(); // before the look, or it can land in between
     let there = ids_in_the_bucket(s3);
     let (kept, gone): (BTreeSet<_>, BTreeSet<_>) =
         std::mem::take(&mut since.ids).into_iter().partition(|id| there.contains(id));
@@ -220,7 +221,7 @@ fn flush_and_check(
     }
     durable_ids.extend(kept);
     // What is on its way can land after this look. Then `Fenced` was a false alarm, which is documented.
-    if !s3.commit_on_its_way() {
+    if !on_its_way {
         rolled_back_ids.extend(gone);
     }
     told
@@ -473,8 +474,8 @@ pub fn run_write_lease_world(
                     && let Some(ref p) = nodes[j]
                         && p.stats().staged_pages == 0 && !staged_per_node[j].is_empty() {
                             if p.was_fenced() {
-                                let there = ids_in_the_bucket(&s3);
                                 let on_its_way = s3.commit_on_its_way();
+                                let there = ids_in_the_bucket(&s3);
                                 for id in std::mem::take(&mut staged_per_node[j]) {
                                     if there.contains(&id) {
                                         durable_ids.insert(id);
