@@ -2279,6 +2279,7 @@ impl DbInner {
 
     /// Pages in L1 belong to the version before until the new index is complete.
     fn load_index(&mut self, had_prior_state: bool) -> Result<(), VfsError> {
+        let unsaved_key = self.has_unsaved_key();
         self.page_index = PageIndex::new(self.page_size);
         self.last_committed_change_counter = None;
         self.current_txid = 0;
@@ -2428,6 +2429,13 @@ impl DbInner {
         let mut objects = list_res?;
         objects.sort_by(|a, b| a.key.cmp(&b.key));
         let newest_txid = objects.last().and_then(|o| parse_txid_from_key(&o.key)).unwrap_or(0).max(live_txid);
+
+        // Somebody else has created the database, and without a key of its own: it uses the main one. Nothing was ever
+        // encrypted with ours.
+        if unsaved_key && !self.manifest_dek_persisted && (usable_manifest.is_some() || !objects.is_empty()) {
+            self.encryption_key = self.kek_encryption_key.clone();
+            self.manifest_wrapped_dek = None;
+        }
 
         // Brand-new envelope-encrypted DB (no manifest.json and no LTX frames yet):
         // generate a random 256-bit DEK wrapped by the user's KEK so all future KEK rotations take 1 PUT!
@@ -2820,6 +2828,10 @@ impl DbInner {
     /// after all, somebody else has created it, with another key.
     fn has_unsaved_key(&self) -> bool {
         self.current_txid == 0 && self.manifest_wrapped_dek.is_some() && !self.manifest_dek_persisted
+    }
+
+    fn unsaved_key(&self) -> Option<WrappedDek> {
+        self.manifest_wrapped_dek.clone().filter(|_| self.has_unsaved_key())
     }
 
     /// Incrementally discover and index all LTX files with `txid > current_txid` (up to `pin_txid`).
@@ -7585,7 +7597,7 @@ pub fn push_sqlite_file_with_options(
 }
 
 /// `fork` is what goes into the manifest as `fork_parent_prefix` and `fork_txid`. A small database that isn't
-/// pushed with `force` has no manifest, so it is lost there.
+/// pushed with `force` has no manifest or an empty one, so it is lost there.
 pub(crate) fn push_sqlite_file_with_fork(
     client: Arc<dyn BlockingObjectStore>,
     prefix: &str,
@@ -7731,16 +7743,9 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
         )?;
         let len = ltx_bytes.len();
         let key = format!("{prefix_slash}ltx/{:016x}.ltx", 1u64);
-        // Refuse to overwrite an existing compacted/GC'd database where `ltx/0000...0001.ltx`
-        // was already GC'd but `manifest.json` or newer `ltx/` objects exist!
-        let manifest_key = format!("{prefix_slash}manifest.json");
-        match client.get_object(&manifest_key) {
-            Ok(_) => return Err(VfsError::Fenced),
-            Err(S3Error::NotFound(_)) => {}
-            Err(e) => return Err(VfsError::S3(e)),
-        }
-        if !client.list_prefix(&format!("{prefix_slash}ltx/"))?.is_empty() {
-            return Err(VfsError::Fenced);
+        let empty_manifest = nothing_there(client.as_ref(), &prefix_slash)?;
+        if encryption_key.is_some() && empty_manifest.is_none() {
+            put_empty_manifest(client.as_ref(), &prefix_slash, page_size as u32, chunk_pages)?;
         }
         match client.put_if_none_match(&key, ltx_bytes) {
             Ok(_) => {}
@@ -7751,17 +7756,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
     } else {
         // Check prefix isn't already populated unless `--force` (including compacted DBs whose
         // `ltx/0000...0001.ltx` was already GC'd!).
-        if !force {
-            let manifest_key = format!("{prefix_slash}manifest.json");
-            match client.get_object(&manifest_key) {
-                Ok(_) => return Err(VfsError::Fenced),
-                Err(S3Error::NotFound(_)) => {}
-                Err(e) => return Err(VfsError::S3(e)),
-            }
-            if !client.list_prefix(&format!("{prefix_slash}ltx/"))?.is_empty() {
-                return Err(VfsError::Fenced);
-            }
-        }
+        let mut empty_manifest = if force { None } else { nothing_there(client.as_ref(), &prefix_slash)? };
         let total_chunks = commit_pages.div_ceil(chunk_pages);
         let mut chunks = Vec::with_capacity(total_chunks as usize);
         let mut total_uploaded = 0usize;
@@ -7979,12 +7974,22 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
         if let Some(old) = replaced {
             old.replace_with(&client, &prefix_slash, &ltx_key, ltx_bytes, manifest)?;
         } else {
+            // Only now: the upload may have taken minutes, and until then the name stays free.
+            if encryption_key.is_some() && empty_manifest.is_none() {
+                empty_manifest =
+                    Some(put_empty_manifest(client.as_ref(), &prefix_slash, page_size as u32, chunk_pages)?);
+            }
             match client.put_if_none_match(&ltx_key, ltx_bytes) {
                 Ok(_) => {}
                 Err(S3Error::PreconditionFailed(_)) => return Err(VfsError::Fenced),
                 Err(e) => return Err(VfsError::S3(e)),
             }
-            match client.put_if_none_match(&format!("{prefix_slash}manifest.json"), manifest_json) {
+            let manifest_key = format!("{prefix_slash}manifest.json");
+            let put = match empty_manifest {
+                Some(etag) => client.put_if_match(&manifest_key, manifest_json, &etag),
+                None => client.put_if_none_match(&manifest_key, manifest_json),
+            };
+            match put {
                 Ok(_) => {}
                 Err(S3Error::PreconditionFailed(_)) => return Err(VfsError::Fenced),
                 Err(e) => return Err(VfsError::S3(e)),
@@ -8002,6 +8007,66 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
         txid,
         boot_pack_key,
     })
+}
+
+/// Refuses if there is a database, also one whose first commits were cleaned up. Returns the ETag of a manifest
+/// from [`put_empty_manifest`] that has no commit yet: its `push` has failed, and this one goes on from there.
+fn nothing_there(s3: &dyn BlockingObjectStore, ps: &str) -> Result<Option<String>, VfsError> {
+    let empty_manifest = match s3.get_object(&format!("{ps}manifest.json")) {
+        Ok(obj) => match serde_json::from_slice::<SnapshotManifest>(&obj.body) {
+            Ok(m) if m.snapshot_txid == 0 && m.wrapped_dek.is_none() => Some(obj.etag),
+            _ => return Err(VfsError::Fenced),
+        },
+        Err(S3Error::NotFound(_)) => None,
+        Err(e) => return Err(VfsError::S3(e)),
+    };
+    if !s3.list_prefix(&format!("{ps}ltx/"))?.is_empty() {
+        return Err(VfsError::Fenced);
+    }
+    Ok(empty_manifest)
+}
+
+/// What `push` encrypts, it encrypts with the main key. So it takes the place where an app with envelope encryption
+/// saves the key of a new database, before it uploads its commit: whoever comes second finds out while nothing is
+/// lost. In the other order, that app could save its key after our look, and nobody could read the pushed commit.
+/// Apps take the same two steps in the same order, see [`save_envelope_key`]. Returns the ETag.
+fn put_empty_manifest(
+    s3: &dyn BlockingObjectStore,
+    ps: &str,
+    page_size: u32,
+    chunk_pages: u32,
+) -> Result<String, VfsError> {
+    let empty = manifest_without_commits(page_size, chunk_pages, None);
+    match s3.put_if_none_match(&format!("{ps}manifest.json"), serde_json::to_vec(&empty).unwrap()) {
+        Ok(etag) => Ok(etag),
+        Err(S3Error::PreconditionFailed(_)) => Err(VfsError::Fenced),
+        Err(e) => Err(VfsError::S3(e)),
+    }
+}
+
+fn manifest_without_commits(page_size: u32, chunk_pages: u32, wrapped_dek: Option<WrappedDek>) -> SnapshotManifest {
+    SnapshotManifest {
+        snapshot_txid: 0,
+        snapshot_key: String::new(),
+        page_size,
+        commit_pages: 0,
+        updated_at_ms: Utc::now().timestamp_millis(),
+        chunk_pages,
+        chunks: Vec::new(),
+        inline_chunk_b64: None,
+        hot_page_ranges: Vec::new(),
+        db_checksum: None,
+        boot_pack_key: None,
+        parent_prefixes: Vec::new(),
+        expires_at_ms: None,
+        wrapped_dek,
+        fork_parent_prefix: None,
+        fork_txid: None,
+        last_ltx: None,
+        // Only `branch`, `clone` and `push` set one, together with their data: they can put a database in the place
+        // of another.
+        life: None,
+    }
 }
 
 /// The database a `push --force` replaces.
@@ -9512,6 +9577,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         let chunk_pages = g.snapshot_chunk_pages;
         let s3 = Arc::clone(&g.s3);
         let enc_key = g.encryption_key.clone();
+        let unsaved_key = g.unsaved_key();
         let disk_cache = g.disk_cache.clone();
         let index_snap = g.page_index.clone();
         let object_tags_snap = g.object_tags.clone();
@@ -9579,7 +9645,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
 
         let tag = LtxHeader::decode(&ltx_bytes)?.tag();
         let mut seen = None;
-        let verified_res: Result<(), VfsError> = save_envelope_key(inner).and_then(|()| {
+        let verified_res: Result<(), VfsError> = save_envelope_key(inner, unsaved_key).and_then(|()| {
             match put_commit_ltx_resolving_ambiguity(s3.as_ref(), &prefix, &ltx_key, ltx_bytes) {
                 Ok(_) => DbInner::check_not_behind_compacted_snapshot(
                     s3.as_ref(),
@@ -9964,11 +10030,12 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         let s3 = Arc::clone(&g.s3);
         let prefix = g.prefix.clone();
         let mut seen = g.checked_manifest.clone();
+        let unsaved_key = g.unsaved_key();
         drop(g);
 
         // Blocking network PUT runs WITHOUT holding DbInner's Mutex!
         // Then the upload has to turn out to be part of the history, whatever the write lease says.
-        let verified_res: Result<(), VfsError> = match save_envelope_key(inner) {
+        let verified_res: Result<(), VfsError> = match save_envelope_key(inner, unsaved_key) {
             Err(e) => Err(e),
             Ok(()) => match put_commit_ltx_resolving_ambiguity(
                 s3.as_ref(),
@@ -10107,35 +10174,19 @@ fn commit_put_timeout(ltx_len: usize) -> Duration {
 /// before the first upload: if the process ended in between, nobody could ever read the database.
 ///
 /// `Fenced` if somebody else has created the database meanwhile. Their key counts, and the next query
-/// loads it.
-fn save_envelope_key(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
+/// loads it. `used`: the unsaved key that the upload is encrypted with already. Another connection may have
+/// loaded the database since, and then this one doesn't count any more.
+fn save_envelope_key(inner: &Arc<Mutex<DbInner>>, used: Option<WrappedDek>) -> Result<(), VfsError> {
     let (s3, mkey, seed) = {
         let g = inner.lock();
+        if used.is_some() && used != g.manifest_wrapped_dek {
+            return Err(VfsError::Fenced);
+        }
         if !g.has_unsaved_key() {
             return Ok(());
         }
-        let seed = SnapshotManifest {
-            snapshot_txid: 0,
-            snapshot_key: String::new(),
-            page_size: g.page_size as u32,
-            commit_pages: 0,
-            updated_at_ms: Utc::now().timestamp_millis(),
-            chunk_pages: g.snapshot_chunk_pages.max(1),
-            chunks: Vec::new(),
-            inline_chunk_b64: None,
-            hot_page_ranges: Vec::new(),
-            db_checksum: None,
-            boot_pack_key: None,
-            parent_prefixes: Vec::new(),
-            expires_at_ms: None,
-            wrapped_dek: g.manifest_wrapped_dek.clone(),
-            fork_parent_prefix: None,
-            fork_txid: None,
-            last_ltx: None,
-            // As in every database that an app creates by opening it. Only `branch`, `clone` and `push`
-            // set one: they can put a database in the place of another.
-            life: None,
-        };
+        let seed =
+            manifest_without_commits(g.page_size as u32, g.snapshot_chunk_pages.max(1), g.manifest_wrapped_dek.clone());
         (Arc::clone(&g.s3), g.manifest_key(), seed)
     };
     match s3.put_if_none_match(&mkey, serde_json::to_vec(&seed).unwrap()) {
@@ -10384,7 +10435,7 @@ fn flush_staged_unlocked_impl(
     }
 
     // If this fails, the commits wait. If somebody else has created the database, they are lost (below).
-    let key_saved = match save_envelope_key(inner) {
+    let key_saved = match save_envelope_key(inner, None) {
         Err(e) if !matches!(e, VfsError::Fenced) => return Err(e),
         saved => saved,
     };
