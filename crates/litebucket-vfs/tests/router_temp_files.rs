@@ -113,3 +113,14 @@ fn temp_files_of_an_encrypted_database_never_reach_the_disk() {
     assert!(rows_are_readable_on_disk("plain", None));
     assert!(!rows_are_readable_on_disk("secret", Some(EncryptionKey::from_bytes([7; 32]))));
 }
+
+/// The router's own names, but the database is in memory: there is no bucket and no key.
+#[test]
+fn a_database_in_memory_opens_behind_the_router() {
+    register_router_default_vfs();
+    for name in [";prefix=a", ":memory:;prefix=a"] {
+        let c = Connection::open(name).unwrap();
+        c.execute_batch("CREATE TABLE t(v); INSERT INTO t VALUES (1);").unwrap();
+        assert_eq!(c.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap(), 1, "{name}");
+    }
+}

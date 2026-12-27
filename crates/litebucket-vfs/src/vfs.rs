@@ -16258,8 +16258,9 @@ unsafe extern "C" fn router_open(
     static ENCRYPTED: AtomicBool = AtomicBool::new(false);
     if unsafe { is_litebucket_routed_path(z_name) } {
         let rc = unsafe { vfs_open(vfs, z_name, file, flags, p_out_flags) };
-        if rc == ffi::SQLITE_OK && (flags & ffi::SQLITE_OPEN_MAIN_DB) != 0 {
-            // SAFETY: a routed main database that opened is an `S3MainFile` with a state.
+        // An empty path and `:memory:` get a `MemFile`, which has no state.
+        if rc == ffi::SQLITE_OK && ptr::eq(unsafe { (*file).pMethods }, &raw const MAIN_IO_METHODS) {
+            // SAFETY: only an `S3MainFile` that opened has these methods, and then it has a state.
             let state = unsafe { &*(*file.cast::<S3MainFile>()).state };
             if state.inner.lock().encryption_key.is_some() {
                 ENCRYPTED.store(true, Ordering::Release);
