@@ -64,6 +64,54 @@ The replicator refuses to upload a very small database (up to 64 pages, usually 
 
 If yours is the right one, start it once with `--force-overwrite`. **That counts for all databases and all tenants until it ends, also for tenants that appear later: each new, empty one replaces its backup too.**
 
+**Without containers, for example with Capistrano: give it the shared folder,** as in `bundle exec litebucket-replicate /var/www/app/shared/storage`, and restart it with each deploy. Without a path, it uses `./storage` in the release where it was started. Once that release is deleted, nothing is backed up any more, without a message.
+
+### Moving to a new server
+
+**First stop the old server, or its last changes aren't in the backup that the new one fetches:**
+
+1. Stop the app, then the replicator. With Kamal, `kamal app stop` does both.
+2. Upload what is left. In the app's folder on the old server:
+
+   ```sh
+   [ -f storage/production.sqlite3 ] && bundle exec litebucket-replicate --once
+   ```
+
+   With Kamal, before you change the server in `config/deploy.yml`. It needs the `sh -c`, or only the first half runs in the container:
+
+   ```sh
+   kamal app exec --roles replicator "sh -c '[ -f storage/production.sqlite3 ] && bundle exec litebucket-replicate --once'"
+   ```
+
+   In a script, write `[ -f storage/production.sqlite3 ] || exit 1` on a line of its own instead of the `&&`. Otherwise the script goes on if the file is missing.
+
+   Go on only if it ends with exit code 0. The replicator's last line, "drained & stopped", isn't enough: it also comes if the last upload failed.
+3. Only then start the new server. **Don't run step 2 any more after that:** the two servers could replace each other's changes, without a message.
+4. Keep the old server's files until you have checked your data on the new one, and don't start anything there again.
+
+**On the new server, let the app fetch the backup before it creates its databases.** Kamal starts the replicator only after `web` is healthy. By then, `db:prepare` has created empty databases, and the replicator uploads them over your backup. It only refuses that for a tiny new database (up to 256 KB) and a backup of at least 32 KB that is much larger, and only as long as both stay true. A new Rails app with its tables is usually larger than 256 KB. If the old server had been running for more than a week, its state is then gone for good after 64 uploads.
+
+Put this into `bin/docker-entrypoint`, directly before `./bin/rails db:prepare`:
+
+```sh
+  # New server: fetch the backup first. Otherwise db:prepare creates empty databases, and they replace it.
+  until bundle exec ruby -rlitebucket -e 'exit %w[production production_queue production_cache production_cable].all? { |db| File.exist?("storage/#{db}.sqlite3") || !LiteBucket.prefix_exists?("litebucket/#{db}") }'; do
+    bundle exec litebucket-replicate --once
+  done
+```
+
+The app only starts if each database is there or has no backup yet. If the bucket can't be reached, the container stops and says why. In an ordinary deploy, the files are there, and `web` doesn't ask the bucket at all.
+
+- **`web` needs the keys too:** `LITEBUCKET_BUCKET`, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, for R2 or MinIO also `AWS_ENDPOINT_URL`, and `LITEBUCKET_ENCRYPTION_KEY` if you use it. In `config/deploy.yml`, put them under the `env:` that all roles share.
+- **Change the names in it** if your databases have others, or if you set `LITEBUCKET_PREFIX_ROOT` (`litebucket` by default).
+- **Raise `deploy_timeout` in `config/deploy.yml` before you move.** Kamal gives `web` 30 seconds, and fetching a large backup counts towards that.
+- **Databases in `storage/tenants/` aren't fetched.** Fetch them by hand, before the replicator starts:
+
+  ```sh
+  LITEBUCKET_REPLICATE_DBS="storage/tenants/a.sqlite3=litebucket/tenants/a,storage/tenants/b.sqlite3=litebucket/tenants/b" \
+    bundle exec litebucket-replicate --once --lock-file /tmp/tenants.lock
+  ```
+
 ---
 
 ## Ephemeral / Multi-Pod Cloud (No Persistent Disk)
@@ -139,7 +187,7 @@ With Kamal, the generated `config/deploy.yml` already sets `SOLID_QUEUE_IN_PUMA`
 
 - **It has to be exactly one process.** By default, Solid Queue starts several. They share its database and keep waiting for each other: in our tests, a new Rails app got 7 to 12 jobs done per minute out of 106, and 35 to 46% of the attempts to enqueue a job failed with "database is locked". In one process, it kept up with 106 jobs per minute without an error, like plain SQLite. More than that we didn't try.
 - **You have more than one process if** `WEB_CONCURRENCY` is set (`1` is already one worker next to the main process), `config/puma.rb` contains `workers`, `config/deploy.yml` has a role that runs `bin/jobs`, or a second server is up all the time. You notice it by `SQLite3::BusyException: database is locked` in the log, by pages that take many seconds or end with an error, and by jobs that fail with the same message. With `workers`, Puma also says `Puma starting in cluster mode` when it starts. In a rolling deploy, the old and the new process overlap for some seconds. No row was missing in our 16 test deploys, but pages can take several seconds then, and now and then one ends with an error.
-- **Jobs that are still running when the app stops:** Solid Queue gives them 5 seconds, then it may end the process hard. In batched mode, the newest commits can then be missing without a message; the only sign is exit code 1 instead of 143. In our tests, that was 7 to 58% of the stops with such jobs, and none of 71 stops without. **So keep jobs under 5 seconds, or split long ones into short steps.** You can raise the limit (`config.solid_queue.shutdown_timeout = 20.seconds` in `config/environments/production.rb`) if the container gets longer than that to stop. The whole stop takes some seconds more than the limit: Puma finishes its requests first, and the last commits are uploaded at the end. In Kamal, a role behind the proxy has 10 seconds, so set `stop_timeout: 30`.
+- **Jobs that are still running when the app stops:** Solid Queue gives them 5 seconds, then it may end the process hard. In batched mode, the newest commits can then be missing without a message; the only sign is exit code 1 instead of 143. In our tests, commits were missing at 7 to 58% of the stops with such jobs, and at none of 71 stops without. In a rolling deploy, the old process was often ended hard without such jobs, too, because it was waiting for the database, but nothing was missing there in 56 stops. **So keep jobs under 5 seconds, or split long ones into short steps.** You can raise the limit (`config.solid_queue.shutdown_timeout = 20.seconds` in `config/environments/production.rb`) if the container gets longer than that to stop. The whole stop takes some seconds more than the limit: Puma finishes its requests first, and the last commits are uploaded at the end. In Kamal, a role behind the proxy has 10 seconds, so set `stop_timeout: 30`.
 - **If you can't afford to lose these rows, put your app's own database in strict mode.** In `config/database.yml`, change this one line under `production:`, also if you use `DATABASE_URL`:
 
   ```yaml

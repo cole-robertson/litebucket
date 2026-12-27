@@ -95,6 +95,8 @@ servers:
 
 `bundle exec litebucket-replicate` automatically discovers `/rails/storage/production.sqlite3` + dynamic `/rails/storage/tenants/*.sqlite3` (zero reboot on new tenants), coordinates zero-overlap Kamal rolling deploys via `/rails/storage/litebucket.lock` (`flock` + `O_NOFOLLOW`), streams O(delta) WAL frames every 1 s with `If-None-Match: *` split-brain fencing, rolls up immutable 5-minute L1 and 1-hour L2 frames, and guarantees RPO = 0 on `SIGTERM`.
 
+**Moving to a new server? Stop the old one first, and let the app on the new one fetch the backup before it creates its databases.** Otherwise `db:prepare` creates empty ones there, and they can replace your backup for good: [all steps, and the lines for `bin/docker-entrypoint`](ruby/litebucket/README.md#moving-to-a-new-server).
+
 ### Ephemeral Cloud Containers (Zero-Disk VFS Mode)
 
 ```yaml
@@ -238,7 +240,8 @@ Or build from source: `cargo install litebucket`.
 # set an alert for litebucket_wal_prefix_failing, which says 1 for that one
 litebucket replicate /rails/storage --metrics-addr 127.0.0.1:9100 --max-lag-secs 30
 
-# Supervise an app process with zero-RPO SIGTERM drain
+# Supervise an app process with zero-RPO SIGTERM drain. On a new server, it fetches production.sqlite3 first
+# and starts the app only then
 litebucket replicate /data -- ./your-app
 
 # Run an app in Cloud VFS mode with fenced lease handoff (sets DATABASE_URL=litebucket://<prefix>)
@@ -271,7 +274,7 @@ litebucket pull --prefix litebucket/production --at=-10m -o restored.sqlite3
 
 > **Deleting for good:** The prefix has to be exactly one database: everything below it is deleted, other databases too. An interrupted `shred` leaves objects behind, and nothing else removes them. For a legal deletion, repeat `shred` until it reports success.
 
-> **Before you delete or replace a database:** Stop every app that has the database open before you `shred` it, let `gc-branches` delete it, or replace it with `--force`, also with a nightly `push --force`. Start them again afterwards. A running app doesn't notice in time. It can write its old database back over the new one, or show rows of both databases in one answer, and `integrity_check` doesn't find all of that. **As long as an app runs v0.8.0 or older, stop it before a `restore` too:** it could write rows into the wrong table afterwards.
+> **Before you delete or replace a database:** Stop every app that has the database open before you `shred` it, let `gc-branches` delete it, or replace it with `--force`, also with a nightly `push --force`. Start them again afterwards. A running app doesn't notice in time. It can write its old database back over the new one, or show rows of both databases in one answer, and `integrity_check` doesn't find all of that. **The replicator counts too** (`litebucket replicate`, the gem's `litebucket-replicate`, or one that your app starts): if it runs while you `shred` its backup, it goes on and says OK, but the backup can't be restored any more. To get a good backup again **as long as the live database file is there**, stop it, run `shred` once more, and start it. **If that file is gone, don't run `shred` again:** it would delete the last copy. Try `litebucket pull` of v0.8.0 first (`cargo install litebucket --version 0.6.0 --root old`). **As long as an app runs v0.8.0 or older, stop it before a `restore` too:** it could write rows into the wrong table afterwards.
 
 ## Caching, Warmup, Boot Packs & Verified WAN Performance (`v0.4.9`)
 
@@ -289,7 +292,7 @@ LiteBucket uses one unified **RAM-first** cache & warmup model:
 | **Small DB cold boot (144 KB LZ4 inline)** | **`42.0 ms`** (1.05 RTTs) | 1 GET, 0 Ranges, 10.4 KB |
 | **10 MB DB cold boot + first indexed query (`boot_pack`)** | **`81.2 ms`** (2.03 RTTs) | 2 GETs, 0 Ranges, 28.3 KB |
 | **4 MB cold full table scan (pipelined HTTP/2 readahead)** | **`205.6 ms`** | 7 Ranges, 4,012 KB, 0 dup bytes |
-| **Strict 1-thread commits (10 txns, RPO = 0), measured with `v0.8.1`** | **`803 ms`** (`12.5 TPS`) | 2 round trips/commit, with or without the write lease |
+| **Strict 1-thread commits (10 txns, RPO = 0), measured with `v0.8.1`** | **`803 ms`** (`12.5 TPS`) | 2 round trips/commit, with or without the write lease ([limits](docs/CORRECTNESS.md#3-all-writers-of-a-database-must-use-the-write-lease)) |
 | **Batched 8-thread commits + flush (200 txns)** | **`1,217.6 TPS`** (`164.3 ms`) | 2 S3 PUTs |
 | **Multi-core warm L1 reads (16 threads)** | **`1.12M–1.25M QPS`** | 0 S3 misses (`833K QPS` 4-thread autocommit) |
 

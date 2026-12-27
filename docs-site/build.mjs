@@ -239,8 +239,9 @@ const SNIP_RETRY = `
 use laravel_litebucket::with_retry;
 
 // Strict mode with several writers: on SQLITE_BUSY / 412 it catches up and retries.
+// Setting a value may run twice, counting up may not.
 with_retry(3, || async {
-    db::query!("UPDATE counters SET n = n + 1 WHERE id = 1").statement().await
+    db::query!("UPDATE orders SET status = 'paid' WHERE id = 1").statement().await
 })
 .await?;`;
 
@@ -287,7 +288,7 @@ ${table(['Builder method', 'Default', 'What it controls'], [
   ['<code>hotlist(bool)</code>', '<code>true</code>', 'Persist page 1 + hottest L1 working-set pages (priority) + B-tree interior <code>hot_page_ranges</code> in <code>manifest.json</code> on compaction &amp; shutdown. Env: <code>LITEBUCKET_HOTLIST</code>.'],
   ['<code>refresh_interval_ms(u64)</code>', '<code>500</code>', 'Background catch-up interval for readers. Env: <code>LITEBUCKET_REFRESH_MS</code>.'],
   ['<code>compact_every(u64)</code>', '<code>16</code>', 'Auto-compact into snapshot chunks every N transactions; <code>0</code> disables. Env: <code>LITEBUCKET_COMPACT_EVERY</code>.'],
-  ['<code>retain_hours(u64)</code> / <code>retain_txids(u64)</code>', '<code>32</code> txids (VFS)', 'How long commits stay in the bucket, by hours or transaction count. Env: <code>LITEBUCKET_RETAIN_HOURS</code> / <code>LITEBUCKET_RETAIN_TXIDS</code>.'],
+  ['<code>retain_hours(u64)</code> / <code>retain_txids(u64)</code>', '<code>32</code> txids (VFS)', 'How long commits stay in the bucket, by hours or transaction count. A restore usually reaches back only to the last compaction, see <a href="#restore">Known problem</a>. Env: <code>LITEBUCKET_RETAIN_HOURS</code> / <code>LITEBUCKET_RETAIN_TXIDS</code>.'],
   ['<code>shared_pool(bool)</code>', '<code>true</code>', 'Share L1/L2 caches across pooled connections in one process.'],
   ['<code>default_vfs(bool)</code>', '<code>litebucket://</code> URL', 'Force the process-default VFS on or off explicitly.'],
   ['<code>write_forwarding(bool)</code>', 'env', 'Force write forwarding on or off. On by default when <code>LITEBUCKET_ADVERTISE_ADDR</code> is set.'],
@@ -349,7 +350,7 @@ ${table(['Helper', 'What it returns / does'], [
   ['<code>flush_prefix(prefix)</code> / <code>flush_staged_dbs()</code>', 'Request-boundary flush of staged Batched commits without releasing distributed write leases.'],
   ['<code>flush_all_open_dbs()</code> / <code>begin_shutdown_drain()</code>', 'Graceful shutdown / <code>SIGTERM</code> handoff: drains up to 16 open DBs in parallel over HTTP/2 and releases every <code>write_lock.json</code> lease. <code>begin_shutdown_drain()</code> also engages the <code>is_draining()</code> write barrier so late in-flight writes flush synchronously.'],
   ['<code>is_draining()</code>', 'Returns <code>true</code> once <code>begin_shutdown_drain()</code> has been called. Laravel, Rails and the Puma plugin call it when they stop — wire into <code>/up</code> or <code>/ready</code> readiness probes to return <code>503</code> immediately during rolling deploys.'],
-  ['<code>with_retry(3, || async { … })</code>', 'Retries transient <code>SQLITE_BUSY</code> / 412 contention errors in Strict multi-writer mode.'],
+  ['<code>with_retry(3, || async { … })</code>', 'Retries transient <code>SQLITE_BUSY</code> / 412 contention errors in Strict multi-writer mode. Only for writes that may run twice.'],
   ['<code>encode_bookmark(prefix, txid)</code> / <code>decode_bookmark(token)</code> / <code>catch_up_to_bookmark(…)</code>', 'Opaque prefix-bound causal session bookmarks (<code>lb1:&lt;hash&gt;:&lt;txid&gt;</code>) for explicit cross-replica / API read-your-writes consistency.'],
   ['<code>write_owner_addr()</code> / <code>write_owner_addr_for(prefix)</code>', 'Returns the private URL of the replica holding the write lease (~50 ns in RAM), or <code>None</code> when local. Cold multi-tenant DBs automatically probe <code>write_lock.json</code> via a 3 s RAM cache.'],
 ])}
@@ -480,7 +481,7 @@ ${h3('writes', 'Writes: Batched or Strict')}
   <div>
     <h4><code>SyncMode::Strict</code></h4>
     <div class="big">RPO = 0<small> per commit</small></div>
-    <p>Every <code>COMMIT</code> uploads its LTX frame with <code>If-None-Match: *</code> before returning. Nothing acknowledged is lost, even on <code>SIGKILL</code>. Set <code>LITEBUCKET_SYNC_MODE=strict</code>.</p>
+    <p>Every <code>COMMIT</code> uploads its LTX frame with <code>If-None-Match: *</code> before returning, so a <code>SIGKILL</code> can't take back what it has confirmed. <a href="https://github.com/cole-robertson/litebucket/blob/main/docs/CORRECTNESS.md#3-all-writers-of-a-database-must-use-the-write-lease">The limits, above all without the write lease</a>. Set <code>LITEBUCKET_SYNC_MODE=strict</code>.</p>
   </div>
 </div>
 <p>Batched mode survives deploys, stops and hibernation if the process ends normally: then it uploads what is still in the buffer. <a href="#shutdown">Most servers do that on <code>SIGTERM</code>, some don't.</a> A hard <code>SIGKILL</code>, a power loss, or an end while the bucket can't be reached drops commits that were still staged. When a single write must be durable before you respond, flush just that one:</p>
@@ -506,7 +507,7 @@ ${table(['Server', 'By itself', 'What you add'], [
 
 ${h3('fencing', 'Fencing: no split-brain')}
 <p>Each commit is written to <code>ltx/{txid}.ltx</code> with <code>If-None-Match: *</code>. S3 lets exactly one writer create a given key, so two containers can never both commit transaction 42. The loser gets <code>412 Precondition Failed</code> and catches up. The write lease in <code>write_lock.json</code> moves with <code>If-Match</code> ETag compare-and-swap, so during a rolling deploy the old container drains, releases the lease, and the new one takes over.</p>
-<p><code>sqlite:doctor</code> checks that your bucket really enforces both conditions before you trust it with data. With several Strict writers, wrap contended writes in <code>with_retry</code>:</p>
+<p><code>sqlite:doctor</code> checks that your bucket really enforces both conditions before you trust it with data. With several Strict writers, <code>with_retry</code> repeats a write that was refused. In rare cases the first try was saved all the same, so use it only for writes that may run twice, like this one:</p>
 ${code(SNIP_RETRY, 'rust')}
 
 ${h3('bucket-layout', 'Bucket layout')}
@@ -553,7 +554,7 @@ cargo run -- tenant:delete acme --force
 # Or any prefix directly
 cargo run -- sqlite:shred --prefix tenants/acme/main --yes`, 'bash')}
 ${callout('Repeat it until it succeeds', '<p><strong>The prefix has to be exactly one database: everything below it is deleted, other databases too.</strong> An interrupted <code>shred</code> leaves objects behind, and nothing else removes them. For a legal deletion, repeat it until it reports success.</p>', 'warn')}
-${callout('Before you delete or replace a database', `<p>Stop every app that has the database open before you <code>shred</code> it, let <code>gc-branches</code> delete it, or replace it with <code>--force</code>, also with a nightly <code>push --force</code>. Start them again afterwards. A running app doesn't notice in time. It can write its old database back over the new one, or show rows of both databases in one answer, and <code>integrity_check</code> doesn't find all of that. <strong>As long as an app runs v0.8.0 or older, stop it before a <code>restore</code> too:</strong> it could write rows into the wrong table afterwards. With v0.8.1, a running app reads its tables again instead, and <code>PRAGMA schema_version</code> can then show it another number than the file has, also a negative one.</p>`, 'warn')}
+${callout('Before you delete or replace a database', `<p>Stop every app that has the database open before you <code>shred</code> it, let <code>gc-branches</code> delete it, or replace it with <code>--force</code>, also with a nightly <code>push --force</code>. Start them again afterwards. A running app doesn't notice in time. It can write its old database back over the new one, or show rows of both databases in one answer, and <code>integrity_check</code> doesn't find all of that. <strong>The replicator counts too</strong> (<code>litebucket replicate</code>, the gem's <code>litebucket-replicate</code>, or one that your app starts): if it runs while you <code>shred</code> its backup, it goes on and says OK, but the backup can't be restored any more. To get a good backup again <strong>as long as the live database file is there</strong>, stop it, run <code>shred</code> once more, and start it. <strong>If that file is gone, don't run <code>shred</code> again:</strong> it would delete the last copy. Try <code>litebucket pull</code> of v0.8.0 first (<code>cargo install litebucket --version 0.6.0 --root old</code>). <strong>As long as an app runs v0.8.0 or older, stop it before a <code>restore</code> too:</strong> it could write rows into the wrong table afterwards. With v0.8.1, a running app reads its tables again instead, and <code>PRAGMA schema_version</code> can then show it another number than the file has, also a negative one.</p>`, 'warn')}
 ${callout('Versioned buckets', '<p>Shredding deletes every current object under the prefix and verifies none remain. If your bucket has object versioning enabled, the provider keeps noncurrent versions. Add a lifecycle rule that expires them so erasure is complete.</p>', 'warn')}
 <a class="family" href="${LINKS.tenanted}" rel="noopener"><span class="fam-logo">${TENANTED_LOGO}</span><span><strong>tenanted.dev</strong><span>Database-per-tenant multi-tenancy for Laravel for Rust: resolution, fail-closed guards, tenant-scoped cache, queues and files.</span></span>${ICON.arrow}</a>
 `);
@@ -747,11 +748,12 @@ servers:
     hosts:
       - 192.168.0.1
     cmd: bundle exec litebucket-replicate
-    env:
-      secret:
-        - LITEBUCKET_BUCKET
-        - AWS_ACCESS_KEY_ID
-        - AWS_SECRET_ACCESS_KEY`, 'yaml', 'Kamal VPS (0 scripts, 3 secrets)')}
+env:
+  secret:
+    - LITEBUCKET_BUCKET
+    - AWS_ACCESS_KEY_ID
+    - AWS_SECRET_ACCESS_KEY`, 'yaml', 'Kamal VPS (3 secrets)')}
+<p><strong>Moving to a new server? Stop the old one first, and let the app on the new one fetch the backup before it creates its databases.</strong> Otherwise <code>db:prepare</code> creates empty ones there, and they can replace your backup for good: <a href="https://github.com/cole-robertson/litebucket/blob/main/ruby/litebucket/README.md#moving-to-a-new-server">all steps, and the lines for <code>bin/docker-entrypoint</code></a>.</p>
 <p><strong>Ephemeral cloud containers (zero disk):</strong> set <code>DATABASE_URL=litebucket://myapp/primary</code>, also if you write down the databases yourself as below, and let the Rails Railtie mount the in-process Cloud VFS directly (with <code>DATABASE_URL</code>, the app doesn't start if the bucket's name is missing; without it, it writes to local files without a message; skips cleanly during <code>SECRET_KEY_BASE_DUMMY=1</code> Docker builds):</p>
 ${code(`# Gemfile
 gem "litebucket", "~> ${GEM_VERSION}"
@@ -888,7 +890,7 @@ LITEBUCKET_PREVIOUS_ENCRYPTION_KEY=$OLD_KEK LITEBUCKET_ENCRYPTION_KEY=$NEW_KEK \
 ])}
 
 ${h3('kamal', 'Kamal or any VPS (CLI or Cloud VFS)')}
-<p>For non-Ruby apps on a VPS, supervise your process with one command (auto-discovers <code>production.sqlite3</code> + <code>tenants/</code> + <code>litebucket.lock</code>):</p>
+<p>For non-Ruby apps on a VPS, supervise your process with one command (auto-discovers <code>production.sqlite3</code> + <code>tenants/</code> + <code>litebucket.lock</code>). On a new server, it fetches <code>production.sqlite3</code> first and starts your app only then:</p>
 ${code(`litebucket replicate /data -- ./your-app`, 'bash')}
 <p>Or use Cloud VFS with a persistent L2 cache across restarts:</p>
 ${code(`

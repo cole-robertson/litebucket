@@ -69,13 +69,13 @@ If yours is the right one, set `replace_larger_backup: true` for one start and t
 import { DatabaseSync } from 'node:sqlite';
 import { startReplicator } from 'litebucket';
 
+const dbs = [{ path: '/data/app.sqlite3', prefix: 'myapp/primary' }];
+await fetchBackup(dbs); // on a new server, before anything opens the database: see below
+
 const db = new DatabaseSync('/data/app.sqlite3');
 db.exec('PRAGMA journal_mode = WAL');
 
-const rep = startReplicator({
-  dbs: [{ path: '/data/app.sqlite3', prefix: 'myapp/primary' }],
-  interval_ms: 1000,
-});
+const rep = startReplicator({ dbs, interval_ms: 1000 });
 
 // ... run your app ...
 
@@ -85,6 +85,28 @@ process.on('SIGTERM', () => {
   process.exit(0);
 });
 ```
+
+**Moving to a new server? Stop the app on the old one first, and upload what is left there.** Check that the database files are at the paths you give: a wrong path isn't an error. Then call `startReplicator` with your `dbs` and `once` once more, and wait until `status()` says `finished`. Go on only if `total_errors` is 0 and `active_databases` is the number of your databases. Never do that after the new server has started, and keep the old files until you have checked your data.
+
+**On the new server, fetch the backup before your app opens the database.** Otherwise the app creates an empty one, and the replicator can upload it over your backup. Starting the replicator and waiting isn't enough: with an empty bucket, its status never says that it's done.
+
+```js
+import { existsSync } from 'node:fs';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { startReplicator } from 'litebucket';
+
+// Call it before the app opens its database. Fetches what is missing here, if there is a backup of it.
+export async function fetchBackup(dbs) {
+  const missing = dbs.filter((db) => !existsSync(db.path));
+  if (!missing.length) return;
+  const run = startReplicator({ dbs: missing, once: true });
+  while (!run.status().finished) await sleep(100);
+  const end = run.stop();
+  if (end.total_errors) throw new Error(`The backup could not be fetched: ${end.last_error}`);
+}
+```
+
+Call it first, with the same `dbs` as `startReplicator` gets later. If there is no backup yet, it just goes on. If the bucket can't be reached, the app doesn't start.
 
 ## Multi-Replica Write-Forwarding Middleware (Express / Node `http` & Hono / Fetch)
 

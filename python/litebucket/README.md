@@ -118,13 +118,38 @@ If yours is the right one, set `"replace_larger_backup": True` for one start and
 import sqlite3
 import litebucket
 
+dbs = [{"path": "/data/app.sqlite3", "prefix": "myapp/primary"}]
+fetch_backup(dbs)  # on a new server, before anything opens the database: see below
+
 conn = sqlite3.connect("/data/app.sqlite3")
 conn.execute("PRAGMA journal_mode = WAL")
 
-with litebucket.start_replicator({"dbs": [{"path": "/data/app.sqlite3", "prefix": "myapp/primary"}]}):
+with litebucket.start_replicator({"dbs": dbs}):
     conn.execute("INSERT INTO events (body) VALUES ('durable')")
     conn.commit()
 # Leaving the `with` block uploads the last changes.
 ```
 
 A `SIGTERM` doesn't leave the `with` block. In a container, stop the replicator yourself when it comes, otherwise it ends together with your app: keep what `start_replicator` returns and call its `stop()`.
+
+**Moving to a new server? Stop the app on the old one first, and upload what is left there.** Check that the database files are at the paths you give: a wrong path isn't an error. Then call `start_replicator` with your `dbs` and `once` once more, and wait until `status()` says `finished`. Go on only if `total_errors` is 0 and `active_databases` is the number of your databases. Never do that after the new server has started, and keep the old files until you have checked your data.
+
+**On the new server, fetch the backup before your app opens the database.** Otherwise the app creates an empty one, and the replicator can upload it over your backup. Starting the replicator and waiting isn't enough: with an empty bucket, its status never says that it's done.
+
+```python
+import os, sys, time
+import litebucket
+
+def fetch_backup(dbs):
+    """Call it before the app opens its database. Fetches what is missing here, if there is a backup of it."""
+    missing = [db for db in dbs if not os.path.exists(db["path"])]
+    if missing:
+        run = litebucket.start_replicator({"dbs": missing, "once": True})
+        while not run.status()["finished"]:
+            time.sleep(0.1)
+        end = run.stop()
+        if end["total_errors"]:
+            sys.exit(f"The backup could not be fetched: {end['last_error']}")
+```
+
+Call it first, with the same `dbs` as `start_replicator` gets later. If there is no backup yet, it just goes on. If the bucket can't be reached, the app doesn't start.
