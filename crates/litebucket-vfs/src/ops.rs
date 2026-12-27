@@ -2122,7 +2122,7 @@ fn try_branch(
     let mark = || -> Result<(), VfsError> {
         let dst_manifest_key = format!("{}manifest.json", canonical_prefix_slash(to_prefix, false)?);
         if let Err(S3Error::NotFound(_)) = store.get_object(&dst_manifest_key) {
-            // A small copy has no manifest until its first compaction.
+            // A small copy without a key has no manifest until its first compaction. With a key, it has an empty one.
             let mut opts = S3VfsOptions::new(to_prefix);
             opts.disk_cache_bytes = 0;
             opts.encryption_key = dst_encryption_key;
@@ -2334,7 +2334,7 @@ pub fn gc_expired_branches_with_store(
             }
             Err(S3Error::NotFound(_)) => {
                 // The branch is gone, only its pin is left. Objects under its name belong to a small
-                // database that was put there since: it has no manifest before its first compaction.
+                // database without a key that was put there since: it has no manifest before its first compaction.
                 if !dry_run {
                     match store.delete_object(&pin_key) {
                         Ok(()) => deleted_objects += 1,
