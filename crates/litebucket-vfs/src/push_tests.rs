@@ -49,13 +49,23 @@ impl Bucket {
     }
 
     fn store(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+        self.store_if(key, body, |_| true)
+    }
+
+    /// If `allowed` agrees with the ETag that is there. Both in one step, as S3 does it: otherwise, two writers at once could
+    /// both be told OK.
+    fn store_if(&self, key: &str, body: Vec<u8>, allowed: impl Fn(Option<&str>) -> bool) -> Result<String, S3Error> {
+        let mut objects = self.objects.write();
+        if !allowed(objects.get(key).map(|(_, etag)| etag.as_str())) {
+            return Err(S3Error::PreconditionFailed(key.into()));
+        }
         let sent = self.uploaded.fetch_add(body.len(), Ordering::SeqCst) + body.len();
         let cap = self.outage_after_bytes.load(Ordering::SeqCst);
         if cap > 0 && sent > cap {
             return Err(S3Error::Status { status: 503, key: key.into(), body: String::new() });
         }
         let etag = format!("\"{}\"", hex::encode(&Sha256::digest(&body)[..16]));
-        self.objects.write().insert(key.into(), (body.into(), etag.clone()));
+        objects.insert(key.into(), (body.into(), etag.clone()));
         Ok(etag)
     }
 
@@ -96,17 +106,11 @@ impl BlockingObjectStore for Bucket {
     }
     fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
         self.step()?;
-        if self.objects.read().contains_key(key) {
-            return Err(S3Error::PreconditionFailed(key.into()));
-        }
-        self.store(key, body)
+        self.store_if(key, body, |there| there.is_none())
     }
     fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error> {
         self.step()?;
-        if self.objects.read().get(key).is_none_or(|(_, cur)| cur != etag) {
-            return Err(S3Error::PreconditionFailed(key.into()));
-        }
-        self.store(key, body)
+        self.store_if(key, body, |there| there == Some(etag))
     }
     fn delete_object(&self, key: &str) -> Result<(), S3Error> {
         self.step()?;
