@@ -895,3 +895,111 @@ fn transient_header_read_error_does_not_prematurely_close_open_bucket() {
     );
 }
 
+/// Regression test for mixed large + tiny inline frames in a single 64-frame batch:
+/// Two ~8.1 MiB large frames followed by 62 ~60 KiB tiny inline frames (~3.7 MiB prefetched
+/// inline) would exceed 16 MiB (`8.1 + 8.1 + 3.7 = 19.9 MiB`) if the micro-batch budget ignored
+/// retained `inline_bodies`. Verifies `peak_live_ltx_bytes <= 16 MiB` while still rolling up all 64.
+#[test]
+fn mixed_inline_and_large_frames_respect_16mb_live_cap() {
+    let inner = Bucket::new();
+    let store = Arc::new(TrackingStore::new(Arc::clone(&inner), true));
+    let prefix = "rollup-mixed-inline-large";
+
+    // Build an ~8.1 MiB SQLite database (~2,000 pages).
+    let (commit_pages, large_pages) = make_sqlite_pages(1980, "lg");
+    assert!(commit_pages >= 1980);
+    // Tiny 14-page incremental update (~57 KiB <= 64 KiB inline threshold).
+    let tiny_pages: BTreeMap<u32, Vec<u8>> = large_pages
+        .iter()
+        .take(14)
+        .map(|(&k, v)| (k, v.clone()))
+        .collect();
+
+    let now_ms = Utc::now().timestamp_millis();
+    let bucket_start = ((now_ms - 25 * 60_000) / 300_000) * 300_000 + 1_000;
+
+    // txid 1: bootstrap snapshot.
+    let ltx1 = encode_ltx_with_key(
+        LTX_FLAG_SNAPSHOT,
+        4096,
+        commit_pages,
+        1,
+        1,
+        bucket_start - 600_000,
+        &large_pages,
+        None,
+    )
+    .unwrap();
+    inner
+        .put_object(&format!("{prefix}/ltx/{:016x}.ltx", 1u64), ltx1)
+        .unwrap();
+
+    // txids 2, 3: two ~8.1 MiB large incremental frames; txids 4..=65: 62 ~57 KiB inline frames.
+    for tx in 2u64..=65 {
+        let pages_ref = if tx <= 3 { &large_pages } else { &tiny_pages };
+        let ltx = encode_ltx_with_key(
+            LTX_FLAG_INCREMENTAL,
+            4096,
+            commit_pages,
+            tx,
+            tx,
+            bucket_start + (tx as i64) * 100,
+            pages_ref,
+            None,
+        )
+        .unwrap();
+        if tx <= 3 {
+            assert!(ltx.len() > 7 * 1024 * 1024);
+        } else {
+            assert!(ltx.len() <= 64 * 1024);
+        }
+        inner
+            .put_object(&format!("{prefix}/ltx/{tx:016x}.ltx"), ltx)
+            .unwrap();
+    }
+
+    // Recent tail txids 66..=67 so txids 2..=65 are eligible (`retain_txids = 2`).
+    for tx in 66u64..=67 {
+        let mut single = BTreeMap::new();
+        single.insert(1u32, large_pages[&1].clone());
+        let ltx = encode_ltx_with_key(
+            LTX_FLAG_INCREMENTAL,
+            4096,
+            commit_pages,
+            tx,
+            tx,
+            now_ms - 5_000 + (tx as i64) * 100,
+            &single,
+            None,
+        )
+        .unwrap();
+        inner
+            .put_object(&format!("{prefix}/ltx/{tx:016x}.ltx"), ltx)
+            .unwrap();
+    }
+
+    let mut opts = S3VfsOptions::new(prefix);
+    opts.retain_txids = 2;
+    opts.retain_duration_secs = 7 * 24 * 3_600;
+    let db = S3SqliteDb::open_with_store(
+        Arc::clone(&store) as Arc<dyn BlockingObjectStore>,
+        opts,
+    )
+    .unwrap();
+
+    store.reset();
+    let report = db.compact_and_gc().unwrap();
+    assert_eq!(report.manifest.snapshot_txid, 67);
+    assert_eq!(
+        report.rolled_up_ltx_files, 63,
+        "all 64 mixed large+inline frames must still collapse into 1 L1"
+    );
+
+    let peak_bytes = store.peak_live_ltx_bytes.load(Ordering::SeqCst);
+    assert!(
+        peak_bytes <= MAX_FETCH_BATCH_BYTES,
+        "mixed large+inline peak live retained bytes ({peak_bytes}) exceeded 16 MiB cap"
+    );
+    assert_eq!(store.live_ltx_bytes.load(Ordering::SeqCst), 0);
+}
+
