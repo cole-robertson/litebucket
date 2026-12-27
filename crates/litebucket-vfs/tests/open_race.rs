@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use litebucket_cas::*;
-use litebucket_vfs::{S3SqliteDb, SharedRamCache, S3VfsOptions, VfsError, list_ltx_history_with_store};
+use litebucket_vfs::{EncryptionKey, S3SqliteDb, SharedRamCache, S3VfsOptions, VfsError, list_ltx_history_with_store};
 use parking_lot::Mutex;
 
 type Hook = Box<dyn FnOnce() + Send>;
@@ -706,5 +706,178 @@ fn catching_up_waits_for_a_short_query() {
         });
         app.write_with_retry(3, |c| c.execute("INSERT INTO f (pad) VALUES (x'00')", [])).unwrap();
         reading.join().unwrap();
+    }
+}
+
+/// A transaction larger than a snapshot chunk writes whole chunks, with the old pages around what it changed.
+/// Another process has cleaned up: this one still knows those pages by uploads that are gone.
+#[test]
+fn a_large_transaction_works_after_somebody_else_cleaned_up() {
+    // The packages refresh before a transaction, the Rust library doesn't by default.
+    for (encrypted, refresh) in [(false, false), (false, true), (true, false)] {
+        let bucket = Arc::new(Bucket::default());
+        let set = |o: &mut S3VfsOptions, retain| {
+            o.snapshot_chunk_pages = 16;
+            o.compact_every_txids = 0;
+            o.retain_txids = retain;
+            o.encryption_key = encrypted.then(|| EncryptionKey::from_bytes([7; 32]));
+        };
+        let app = open(&bucket, |o| {
+            set(o, 1_000);
+            (o.auto_refresh_on_lock, o.refresh_interval_ms) = (refresh, 0);
+        })
+        .unwrap();
+        app.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)").unwrap();
+        commit(&app, 59);
+        open(&bucket, |o| set(o, 1)).unwrap().compact().unwrap(); // Cleanup deletes up to an older snapshot.
+        commit(&app, 1);
+        open(&bucket, |o| set(o, 1)).unwrap().compact_and_gc().unwrap();
+        let large = "WITH RECURSIVE n(i) AS (SELECT 61 UNION ALL SELECT i + 1 FROM n WHERE i < 200)
+                     INSERT INTO t SELECT i, hex(randomblob(700)) FROM n";
+        app.conn().execute_batch(large).unwrap_or_else(|e| panic!("encrypted={encrypted} refresh={refresh}: {e}"));
+        assert_eq!(whole(&app), Ok(200), "encrypted={encrypted} refresh={refresh}");
+        assert_eq!(whole(&open(&bucket, |o| set(o, 1)).unwrap()), Ok(200), "encrypted={encrypted} refresh={refresh}");
+    }
+}
+
+/// The same, but the other process has also committed. Its commit must not be lost.
+#[test]
+fn a_large_transaction_is_refused_if_somebody_else_committed_too() {
+    let bucket = Arc::new(Bucket::default());
+    let set = |o: &mut S3VfsOptions, retain| {
+        o.snapshot_chunk_pages = 16;
+        o.compact_every_txids = 0;
+        o.retain_txids = retain;
+    };
+    let app = open(&bucket, |o| {
+        set(o, 1_000);
+        (o.auto_refresh_on_lock, o.refresh_interval_ms) = (true, 0);
+    })
+    .unwrap();
+    app.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)").unwrap();
+    commit(&app, 60);
+    let large = "WITH RECURSIVE n(i) AS (SELECT 100 UNION ALL SELECT i + 1 FROM n WHERE i < 250)
+                 INSERT INTO t SELECT i, hex(randomblob(700)) FROM n;";
+    app.conn().execute_batch("BEGIN IMMEDIATE").unwrap();
+    app.conn().execute_batch(large).unwrap();
+    let other = open(&bucket, |o| set(o, 1)).unwrap();
+    other.compact().unwrap(); // Cleanup deletes up to an older snapshot.
+    commit(&other, 1);
+    other.compact_and_gc().unwrap();
+    app.conn().execute_batch("COMMIT").unwrap_err();
+    app.conn().execute_batch("ROLLBACK").unwrap();
+    app.conn().execute_batch(&format!("BEGIN IMMEDIATE; {large} COMMIT")).unwrap();
+    for db in [&app, &open(&bucket, |o| set(o, 1)).unwrap()] {
+        let count = |sql: &str| db.conn().query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!((count("SELECT count(*) FROM t WHERE id < 100"), count("SELECT count(*) FROM t")), (61, 212));
+    }
+}
+
+/// The same for our own compactions. They would fail for as long as this process runs, and nothing would be merged.
+#[test]
+fn a_compaction_works_after_somebody_else_cleaned_up() {
+    for detached in [true, false] {
+        let bucket = Arc::new(Bucket::default());
+        let set = |o: &mut S3VfsOptions, retain| {
+            o.snapshot_chunk_pages = 16;
+            o.compact_every_txids = 0;
+            o.retain_txids = retain;
+        };
+        let app = open(&bucket, |o| set(o, 1_000)).unwrap();
+        app.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)").unwrap();
+        commit(&app, 59);
+        open(&bucket, |o| set(o, 1)).unwrap().compact().unwrap(); // Cleanup deletes up to an older snapshot.
+        commit(&app, 1);
+        open(&bucket, |o| set(o, 1)).unwrap().compact_and_gc().unwrap();
+        commit(&app, 3);
+        let compacted = if detached { app.compact_and_gc().map(|r| r.manifest.snapshot_txid) } else { app.compact().map(|m| m.snapshot_txid) };
+        assert_eq!(compacted.unwrap_or_else(|e| panic!("detached={detached}: {e}")), 64);
+        assert_eq!(whole(&app), Ok(63));
+        assert_eq!(whole(&open(&bucket, |_| {}).unwrap()), Ok(63));
+    }
+}
+
+/// With the shipped settings, in a server that has only followed so far and read everything in between. It
+/// knows the pages by the other one's uploads, and the other one's cleanup deletes all but the last 32.
+#[test]
+fn a_server_that_only_followed_can_write_much_and_compact() {
+    for what in ["a large transaction", "compact", "compact and clean up"] {
+        let bucket = Arc::new(Bucket::default());
+        let set = |o: &mut S3VfsOptions| {
+            (o.snapshot_chunk_pages, o.compact_every_txids) = (16, 0);
+            (o.auto_refresh_on_lock, o.refresh_interval_ms) = (true, 0);
+        };
+        let other = open(&bucket, set).unwrap();
+        other.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)").unwrap();
+        let follower = open(&bucket, set).unwrap();
+        for n in 1..=6 {
+            commit(&other, 10);
+            assert_eq!(whole(&follower), Ok(n * 10));
+            if n == 2 {
+                other.compact().unwrap(); // Cleanup deletes up to an older snapshot.
+            }
+        }
+        other.compact_and_gc().unwrap();
+        let uploads = bucket.objects.lock().keys().filter(|k| k.contains("/ltx/")).count();
+        assert!((40..=41).contains(&uploads), "{uploads} of 61 uploads are left");
+
+        let rows = match what {
+            "a large transaction" => {
+                let large = "WITH RECURSIVE n(i) AS (SELECT 61 UNION ALL SELECT i + 1 FROM n WHERE i < 200)
+                             INSERT INTO t SELECT i, hex(randomblob(700)) FROM n";
+                follower.conn().execute_batch(large).unwrap_or_else(|e| panic!("{what}: {e}"));
+                200
+            }
+            _ => {
+                let done = if what == "compact" { follower.compact().map(|_| ()) } else { follower.compact_and_gc().map(|_| ()) };
+                done.unwrap_or_else(|e| panic!("{what}: {e}"));
+                60
+            }
+        };
+        for db in [&follower, &other, &open(&bucket, set).unwrap()] {
+            assert_eq!(whole(db), Ok(rows), "{what}");
+        }
+    }
+}
+
+/// Our own compaction finds an upload gone. One connection is in the middle of a transaction, another one waits.
+#[test]
+fn a_compaction_loads_nothing_newer_under_a_transaction() {
+    for refresh in [false, true] {
+        for detached in [false, true] {
+            for others_commit in [false, true] {
+                let what = format!("refresh {refresh}, detached {detached}, others commit {others_commit}");
+                let bucket = Arc::new(Bucket::default());
+                let app = open(&bucket, |o| {
+                    (o.retain_txids, o.snapshot_chunk_pages, o.compact_every_txids) = (1_000, 16, 0);
+                    (o.auto_refresh_on_lock, o.refresh_interval_ms) = (refresh, 0);
+                })
+                .unwrap();
+                accounts(&app);
+                open(&bucket, |o| (o.snapshot_chunk_pages, o.retain_txids) = (16, 1)).unwrap().compact().unwrap(); // Cleanup deletes up to an older snapshot.
+                app.conn().execute_batch("INSERT INTO f (pad) VALUES (x'00')").unwrap();
+                let (reader, second) = (app.open_pooled_conn().unwrap(), app.open_pooled_conn().unwrap());
+                let n = |c: &rusqlite::Connection, table: &str| {
+                    c.query_row(&format!("SELECT n FROM {table}"), [], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())
+                };
+                assert_eq!(n(&reader, "a"), Ok(100)); // now it is in SQLite's own cache
+                reader.execute_batch("BEGIN").unwrap();
+                assert_eq!(n(&reader, "a"), Ok(100));
+                if others_commit {
+                    transfer_and_clean_up(&bucket);
+                } else {
+                    open(&bucket, |o| (o.snapshot_chunk_pages, o.retain_txids) = (16, 1)).unwrap().compact_and_gc().unwrap();
+                }
+                let done = if detached { app.compact_and_gc().map(drop) } else { app.compact().map(drop) };
+                assert_eq!(done.is_err(), others_commit, "{what}: {done:?}");
+                let b = n(&reader, "b");
+                assert!(b == Ok(0) || others_commit && b.is_err(), "{what}: a = 100 and b = {b:?} in one transaction");
+                let _ = reader.execute_batch("COMMIT");
+                for c in [&reader, &second, app.conn()] {
+                    let now = (n(c, "a"), n(c, "b"));
+                    assert!(matches!(now, (Ok(a), Ok(b)) if a + b == 100), "{what}: afterwards {now:?}");
+                }
+            }
+        }
     }
 }

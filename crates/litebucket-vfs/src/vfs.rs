@@ -3102,21 +3102,11 @@ impl DbInner {
     /// `304 Not Modified`, because `catch_up_inner_opts` may have already cached the new ETag when
     /// `manifest.snapshot_txid == self.current_txid` without yet pruning `page_index`!).
     fn reindex_from_manifest_on_gc_404(&mut self) -> Result<bool, VfsError> {
-        if self.pin_txid.is_some() || self.local.is_some() {
-            return Ok(false);
-        }
-        let obj = match self.s3.get_object(&self.manifest_key()) {
-            Ok(o) => o,
-            Err(S3Error::NotFound(_)) => return Ok(false),
-            Err(e) => return Err(VfsError::S3(e)),
-        };
-        let Ok(manifest) = serde_json::from_slice::<SnapshotManifest>(&obj.body) else {
+        let Some((manifest, etag)) = self.live_manifest()? else {
             return Ok(false);
         };
-        let ps = self.prefix_slash();
-        validate_snapshot_manifest(&manifest, &ps, self.require_encrypted())?;
-        if !obj.etag.is_empty() {
-            self.last_manifest_etag = Some((obj.etag.clone(), manifest.snapshot_txid));
+        if !etag.is_empty() {
+            self.last_manifest_etag = Some((etag, manifest.snapshot_txid));
         }
         if manifest.snapshot_txid > self.current_txid {
             if self.dirty_pages.is_empty()
@@ -3147,6 +3137,39 @@ impl DbInner {
             self.sync_fast_read();
             return Err(VfsError::Fenced);
         }
+        self.reindex_same_version(&manifest)
+    }
+
+    fn live_manifest(&self) -> Result<Option<(SnapshotManifest, String)>, VfsError> {
+        if self.pin_txid.is_some() || self.local.is_some() {
+            return Ok(None);
+        }
+        let obj = match self.s3.get_object(&self.manifest_key()) {
+            Ok(o) => o,
+            Err(S3Error::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(VfsError::S3(e)),
+        };
+        let Ok(manifest) = serde_json::from_slice::<SnapshotManifest>(&obj.body) else {
+            return Ok(None);
+        };
+        validate_snapshot_manifest(&manifest, &self.prefix_slash(), self.require_encrypted())?;
+        Ok(Some((manifest, obj.etag)))
+    }
+
+    /// For our own compaction of `txid`. If others have committed since, it fails, and the next one tries again. It
+    /// must not load their version: somebody can be in the middle of a transaction, or of a commit.
+    fn reindex_for_compaction(&mut self, txid: u64) -> Result<bool, VfsError> {
+        match self.live_manifest()? {
+            Some((manifest, _)) if self.current_txid == txid && manifest.snapshot_txid <= txid => {
+                self.reindex_same_version(&manifest)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// `manifest` is not newer than we are. Every page stays the same, only the place that it is read from changes, so
+    /// open queries can go on.
+    fn reindex_same_version(&mut self, manifest: &SnapshotManifest) -> Result<bool, VfsError> {
         if !manifest.chunks.is_empty() {
             let cp = if manifest.chunk_pages > 0 {
                 manifest.chunk_pages
@@ -3994,24 +4017,31 @@ impl DbInner {
         } else {
             Vec::new()
         };
-        let (mut manifest, discovered_structural) = build_chunked_manifest_and_upload(
-            self.s3.as_ref(),
-            &self.s3_bucket,
-            &prefix_slash,
-            self.page_size,
-            self.commit_pages,
-            txid,
-            self.snapshot_chunk_pages,
-            self.encryption_key.as_ref(),
-            &self.page_index,
-            &self.object_tags,
-            self.disk_cache.as_ref(),
-            None,
-            self.hotlist_enabled,
-            &self.manifest_hot_ranges,
-            &self.structural_pages,
-            &live_hot,
-        )?;
+        let build = |db: &Self| {
+            build_chunked_manifest_and_upload(
+                db.s3.as_ref(),
+                &db.s3_bucket,
+                &prefix_slash,
+                db.page_size,
+                db.commit_pages,
+                txid,
+                db.snapshot_chunk_pages,
+                db.encryption_key.as_ref(),
+                &db.page_index,
+                &db.object_tags,
+                db.disk_cache.as_ref(),
+                None,
+                db.hotlist_enabled,
+                &db.manifest_hot_ranges,
+                &db.structural_pages,
+                &live_hot,
+            )
+        };
+        let mut built = build(self);
+        if matches!(built, Err(VfsError::S3(S3Error::NotFound(_)))) && self.reindex_for_compaction(txid)? {
+            built = build(self);
+        }
+        let (mut manifest, discovered_structural) = built?;
         manifest.wrapped_dek = self.manifest_wrapped_dek.clone();
         if self.hotlist_enabled {
             self.structural_pages = discovered_structural;
@@ -7666,24 +7696,39 @@ fn compact_and_gc_detached(
     prev_structural_pages: &BTreeSet<u32>,
     live_hot_pages: &[u32],
 ) -> Result<CompactGcReport, VfsError> {
-    let (mut manifest, discovered_structural) = build_chunked_manifest_and_upload(
-        s3.as_ref(),
-        s3_bucket,
-        prefix_slash,
-        page_size,
-        commit_pages,
-        txid,
-        chunk_pages,
-        encryption_key,
-        index,
-        object_tags,
-        disk_cache,
-        None,
-        hotlist_enabled,
-        prev_hot_ranges,
-        prev_structural_pages,
-        live_hot_pages,
-    )?;
+    let build = |index: &PageIndex, object_tags: &HashMap<Arc<str>, u64>| {
+        build_chunked_manifest_and_upload(
+            s3.as_ref(),
+            s3_bucket,
+            prefix_slash,
+            page_size,
+            commit_pages,
+            txid,
+            chunk_pages,
+            encryption_key,
+            index,
+            object_tags,
+            disk_cache,
+            None,
+            hotlist_enabled,
+            prev_hot_ranges,
+            prev_structural_pages,
+            live_hot_pages,
+        )
+    };
+    let mut built = build(index, object_tags);
+    if matches!(built, Err(VfsError::S3(S3Error::NotFound(_))))
+        && let Some(db) = db_weak.and_then(Weak::upgrade)
+    {
+        let found = {
+            let mut g = db.lock();
+            g.reindex_for_compaction(txid)?.then(|| (g.page_index.clone(), g.object_tags.clone()))
+        };
+        if let Some((index, object_tags)) = found {
+            built = build(&index, &object_tags);
+        }
+    }
+    let (mut manifest, discovered_structural) = built?;
     if let Some(weak) = db_weak
         && let Some(arc) = weak.upgrade()
     {
@@ -10077,24 +10122,43 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         );
         drop(g);
 
-        let (manifest, discovered_structural) = match build_chunked_manifest_and_upload(
-            s3.as_ref(),
-            &s3_bucket,
-            &prefix_slash,
-            page_size,
-            new_commit_pages,
-            next_txid,
-            chunk_pages,
-            enc_key.as_ref(),
-            &index_snap,
-            &object_tags_snap,
-            disk_cache.as_ref(),
-            Some(&mut dirty_buf),
-            hotlist_enabled,
-            &prev_hot_ranges,
-            &prev_structural,
-            &live_hot,
-        ) {
+        let build = |index: &PageIndex, object_tags: &HashMap<Arc<str>, u64>, dirty: &mut DirtyPageBuffer| {
+            build_chunked_manifest_and_upload(
+                s3.as_ref(),
+                &s3_bucket,
+                &prefix_slash,
+                page_size,
+                new_commit_pages,
+                next_txid,
+                chunk_pages,
+                enc_key.as_ref(),
+                index,
+                object_tags,
+                disk_cache.as_ref(),
+                Some(dirty),
+                hotlist_enabled,
+                &prev_hot_ranges,
+                &prev_structural,
+                &live_hot,
+            )
+        };
+        let mut built = build(&index_snap, &object_tags_snap, &mut dirty_buf);
+        if matches!(built, Err(VfsError::S3(S3Error::NotFound(_)))) {
+            // Another process has compacted, and cleaned up pages that we need around the changed ones. Its
+            // snapshot has them, as in `read_page_for`. If it has newer commits as well, we are fenced.
+            let mut g = inner.lock();
+            std::mem::swap(&mut g.dirty_pages, &mut dirty_buf);
+            let found = g.reindex_from_manifest_on_gc_404();
+            std::mem::swap(&mut g.dirty_pages, &mut dirty_buf);
+            let (index, object_tags) = (g.page_index.clone(), g.object_tags.clone());
+            drop(g);
+            match found {
+                Ok(true) => built = build(&index, &object_tags, &mut dirty_buf),
+                Ok(false) => {}
+                Err(e) => built = Err(e),
+            }
+        }
+        let (manifest, discovered_structural) = match built {
             Ok(res) => res,
             Err(e) => {
                 let mut g = inner.lock();
