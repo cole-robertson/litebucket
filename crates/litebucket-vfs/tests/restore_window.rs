@@ -272,16 +272,19 @@ fn a_kept_snapshot_is_not_older_than_its_commit() {
 }
 
 /// A branch doesn't have the file of the commit that it began with, so only the manifest knows its time. Somebody gives the
-/// branch a new TTL or a new key: that is no new state of the database.
+/// branch a new TTL or a new key, or it compacts without a new commit and only notes which pages are read most: that is no
+/// new state of the database.
 #[test]
 fn a_new_ttl_or_key_hides_no_time_of_a_branch() {
     let keys = [7, 9].map(|k| EncryptionKey::from_bytes([k; 32]));
-    for change in ["nothing", "ttl", "key"] {
+    for change in ["nothing", "ttl", "key", "first envelope key", "hot pages"] {
+        let has_key = change.ends_with("key");
         let set = |prefix: &str, key: &EncryptionKey| {
             let mut opts = one_day(prefix);
             opts.compact_every_txids = 0; // the test says when
-            if change == "key" {
-                (opts.encryption_key, opts.envelope_encryption) = (Some(key.clone()), true);
+            opts.hotlist = change != "hot pages" || prefix == "pr"; // so that it has something new to note
+            if has_key {
+                (opts.encryption_key, opts.envelope_encryption) = (Some(key.clone()), change == "key");
             }
             opts
         };
@@ -289,18 +292,51 @@ fn a_new_ttl_or_key_hides_no_time_of_a_branch() {
         let mut app = Writer::open(&s, set("app", &keys[0]));
         app.small_commits(20);
         app.db.compact_and_gc().unwrap();
-        let key = (change == "key").then(|| keys[0].clone());
+        let key = has_key.then(|| keys[0].clone());
         let made = branch_sqlite_prefix_with_store_keys(s.clone(), "app", "pr", None, false, key.clone(), key, true).unwrap();
         assert!(made.virtual_branch);
         let mut x = Timed::on(s.clone(), set("pr", &keys[0]), "pr");
+        let (fork, begun) = x.really.first_key_value().map(|(&txid, &time)| (txid, time)).unwrap();
+        let manifest = || s.objects.lock()["pr/manifest.json"].0.clone();
+        if change == "hot pages" {
+            x.pass(2 * HOUR);
+            x.w.db.conn().query_row("PRAGMA integrity_check", [], |_| Ok(())).unwrap();
+            let before = manifest();
+            x.w.db.compact().unwrap();
+            assert_eq!(x.w.db.current_txid(), fork);
+            assert!(manifest() != before, "it has noted nothing");
+        }
         for _ in 0..24 {
             x.pass(5 * MINUTE);
             x.commit(0);
         }
+        x.pass(5 * MINUTE);
         match change {
             "ttl" => drop(litebucket_vfs::set_branch_ttl_with_store(s.clone(), "pr", Some(7 * 86_400)).unwrap()),
             "key" => {
                 rekey_envelope_with_store(s.clone(), "pr", keys[0].clone(), keys[1].clone(), None).unwrap();
+                x.w.db = S3SqliteDb::open_with_store(s.clone(), set("pr", &keys[1])).unwrap();
+            }
+            "first envelope key" => {
+                // The bucket fails once after the commit and the look that follows it, so that the key gets into the manifest
+                // in a second step.
+                let step = Arc::new(AtomicU64::new(0));
+                let at = Arc::clone(&step);
+                s.on_request(move |op, key| {
+                    let next = match op {
+                        Op::Put => key.starts_with("pr/ltx/") && at.load(Relaxed) == 0,
+                        _ => key == "pr/manifest.json" && (1..3).contains(&at.load(Relaxed)),
+                    };
+                    match next && at.fetch_add(1, Relaxed) == 2 {
+                        true => Err(unavailable(key)),
+                        false => Ok(()),
+                    }
+                });
+                let done = rekey_envelope_with_store(s.clone(), "pr", keys[0].clone(), keys[1].clone(), None).unwrap();
+                *s.hook.lock() = None;
+                assert_eq!((done.mode.as_str(), step.load(Relaxed)), ("migrated_to_envelope", 3));
+                let now: serde_json::Value = serde_json::from_slice(&manifest()).unwrap();
+                assert_eq!((now["snapshot_txid"].as_u64(), now["wrapped_dek"].is_null()), (Some(fork), false));
                 x.w.db = S3SqliteDb::open_with_store(s.clone(), set("pr", &keys[1])).unwrap();
             }
             _ => {}
@@ -315,6 +351,7 @@ fn a_new_ttl_or_key_hides_no_time_of_a_branch() {
             let got = x.at(time + MINUTE);
             assert!(got.is_some_and(|got| got <= txid && got + 12 >= txid), "new {change}: a minute after txid {txid}, got {got:?}");
         }
+        assert_eq!(x.at(begun + MINUTE), Some(fork), "new {change}: a minute after the branch was made");
     }
 }
 
