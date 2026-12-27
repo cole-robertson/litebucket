@@ -28,7 +28,8 @@ use crate::page_index::DEFAULT_SNAPSHOT_CHUNK_PAGES;
 use crate::vfs::{FrameState, frame_states};
 use crate::vfs::{
     BranchPinRecord, MAX_VIRTUAL_BRANCH_ANCESTORS, PushOptions, S3SqliteDb, S3VfsOptions, SnapshotManifest,
-    VfsError, VfsStats, branch_pin_object_key, check_follows, commit_version, fetch_ltx_headers_batch_pub, new_life,
+    UNFINISHED_COPY, VfsError, VfsStats, branch_pin_object_key, check_follows, commit_version,
+    fetch_ltx_headers_batch_pub, new_life,
     open_local_sqlite, parse_txid_from_key_pub, pull_sqlite_file_with_store_opts, push_sqlite_file_with_fork,
     release_retired_branch_pins, txid_in_name, validate_snapshot_manifest,
 };
@@ -620,10 +621,14 @@ pub fn clone_sqlite_prefix_with_store_keys(
             && (!store.list_prefix(&format!("{dst_ps}ltx/"))?.is_empty()
                 || !store.list_prefix(&format!("{dst_ps}snapshots/"))?.is_empty()
                 || store.get_object(&format!("{dst_ps}manifest.json")).is_ok());
+        let exists = || {
+            VfsError::S3(S3Error::Config(match read_manifest(store.as_ref(), &dst_ps) {
+                Ok(Some(m)) if m.is_unfinished_copy() => format!("'{to_prefix}' is {UNFINISHED_COPY}"),
+                _ => format!("destination prefix '{to_prefix}' already exists (pass --force to overwrite)"),
+            }))
+        };
         if dst_exists && !force {
-            return Err(VfsError::S3(S3Error::Config(format!(
-                "destination prefix '{to_prefix}' already exists (pass --force to overwrite)"
-            ))));
+            return Err(exists());
         }
         // Only use server-side CopyObject when source and destination use the same
         // uniform encryption state (same key), no tail frame is a CHUNK_COMMIT, and every
@@ -631,6 +636,15 @@ pub fn clone_sqlite_prefix_with_store_keys(
         // replaced below, as `push --force` does it: it stays until the new one is complete.
         if tail_compatible && !dst_exists {
             let wrapped_dek = rewrap_dek(&src_manifest, from_prefix, to_prefix, &src_encryption_key, &dst_encryption_key)?;
+            let mut unfinished = src_manifest.clone();
+            unfinished.parent_prefixes.clear();
+            unfinished.expires_at_ms = None;
+            // Not `--force`: what is there is only a moment old, and probably meant to be there.
+            let name = HeldName::take(store.as_ref(), &dst_ps, unfinished)?.ok_or_else(|| {
+                VfsError::S3(S3Error::PreconditionFailed(format!(
+                    "somebody has just created a database at '{to_prefix}'. It was not changed, and nothing was copied"
+                )))
+            })?;
             // Copy all immutable snapshot chunks server-side inside S3/R2!
             let mut new_chunks = Vec::with_capacity(src_manifest.chunks.len());
             for c in &src_manifest.chunks {
@@ -683,7 +697,7 @@ pub fn clone_sqlite_prefix_with_store_keys(
             };
             let manifest_bytes = serde_json::to_vec(&dst_manifest).unwrap();
             let uploaded = manifest_bytes.len();
-            store.put_object(&format!("{dst_ps}manifest.json"), manifest_bytes)?;
+            name.replace(store.as_ref(), manifest_bytes)?;
 
             return Ok(CloneReport {
                 source_prefix: from_prefix.to_string(),
@@ -789,6 +803,60 @@ pub fn clone_sqlite_prefix_with_store_keys(
         dest_txid: push.txid,
         integrity_check: pull.integrity_check,
     })
+}
+
+/// The name of a new database, held while a copy is being made there.
+///
+/// An app can create its own database under that name meanwhile. After each upload, it looks whether the manifest is
+/// ahead of it. So this one is, and nobody can open it: the app gives up with an error. Otherwise it would be told OK
+/// for rows that the finished copy replaces.
+pub(crate) struct HeldName {
+    key: String,
+    etag: String,
+}
+
+impl HeldName {
+    /// `None` if there is a database. `manifest`: the source's, with what others have to see already. A branch names its
+    /// parents there, or their next cleanup takes its marker for a leftover.
+    pub(crate) fn take(
+        store: &dyn BlockingObjectStore,
+        ps: &str,
+        mut manifest: SnapshotManifest,
+    ) -> Result<Option<Self>, VfsError> {
+        manifest.snapshot_key = UNFINISHED_COPY.into();
+        manifest.updated_at_ms = Utc::now().timestamp_millis();
+        manifest.chunks.clear();
+        manifest.boot_pack_key = None;
+        manifest.wrapped_dek = None;
+        manifest.life = None;
+        let key = format!("{ps}manifest.json");
+        let etag = match store.put_if_none_match(&key, serde_json::to_vec(&manifest).unwrap()) {
+            Err(S3Error::PreconditionFailed(_)) => return Ok(None),
+            res => res?,
+        };
+        let name = Self { key, etag };
+        // An app that didn't see our manifest has uploaded its commit before it was there.
+        if !store.list_prefix(&format!("{ps}ltx/"))?.is_empty() {
+            name.give_back(store)?;
+            return Ok(None);
+        }
+        Ok(Some(name))
+    }
+
+    /// Publishes the finished copy.
+    pub(crate) fn replace(self, store: &dyn BlockingObjectStore, manifest: Vec<u8>) -> Result<(), VfsError> {
+        store.put_if_match(&self.key, manifest, &self.etag)?;
+        Ok(())
+    }
+
+    /// Only for a copy that has left nothing under the name.
+    pub(crate) fn give_back(self, store: &dyn BlockingObjectStore) -> Result<(), VfsError> {
+        match store.get_object(&self.key) {
+            Ok(there) if there.etag == self.etag => Ok(store.delete_object(&self.key)?),
+            Ok(_) | Err(S3Error::NotFound(_)) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
 }
 
 /// Non-destructive in-place PITR restore: reads the exact historical database state at `pin_txid`

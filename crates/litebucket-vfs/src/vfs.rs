@@ -217,6 +217,11 @@ pub struct SnapshotManifest {
 }
 
 impl SnapshotManifest {
+    /// Whether this only holds the name for a copy: nobody can open it.
+    pub(crate) fn is_unfinished_copy(&self) -> bool {
+        self.snapshot_key == UNFINISHED_COPY
+    }
+
     /// Take over what belongs to the database and not to one snapshot of it from the manifest that this one
     /// replaces, also where that has nothing. No connection remembers any of it: it could bring back a TTL that
     /// was cleared, or the one of a database that had this name before.
@@ -497,6 +502,11 @@ fn is_safe_snapshot_object_key(key: &str, snapshots_prefix: &str) -> bool {
         && !key.split('/').any(|seg| seg == "..")
 }
 
+/// The `snapshot_key` of a manifest that only holds the name for a copy, see [`crate::ops::HeldName`]. Older versions
+/// refuse to open it because this is no key of a chunk, and show it.
+pub(crate) const UNFINISHED_COPY: &str =
+    "a copy that isn't finished. If nobody is making it any more, make it again with --force";
+
 /// Strictly validate an untrusted [`SnapshotManifest`] (from `manifest.json` or an
 /// `LTX_FLAG_CHUNK_COMMIT` frame) before trusting its `page_size`, `snapshot_key`, or `chunks`.
 /// Blocks cross-prefix S3 object redirection, path traversal, division-by-zero `page_size`,
@@ -506,6 +516,10 @@ pub(crate) fn validate_snapshot_manifest(
     prefix_slash: &str,
     require_encrypted: bool,
 ) -> Result<(), VfsError> {
+    if manifest.is_unfinished_copy() {
+        let prefix = prefix_slash.trim_end_matches('/');
+        return Err(VfsError::S3(S3Error::Config(format!("'{prefix}' is {UNFINISHED_COPY}"))));
+    }
     if !LtxHeader::is_valid_page_size(manifest.page_size) {
         return Err(VfsError::S3(S3Error::Config(format!(
             "invalid manifest page_size {}",
@@ -7960,6 +7974,7 @@ impl ReplacedDb {
         key: Option<EncryptionKey>,
     ) -> Result<Self, VfsError> {
         let mut head_txid = 0;
+        let mut unfinished = false;
         let mut data_key = key.clone();
         match s3.get_object(&format!("{ps}manifest.json")) {
             Ok(obj) => {
@@ -7972,8 +7987,11 @@ impl ReplacedDb {
                 };
                 let m: SnapshotManifest =
                     serde_json::from_slice(&obj.body).map_err(|e| cannot_open(e.to_string()))?;
-                validate_snapshot_manifest(&m, ps, key.is_some())
-                    .map_err(|e| cannot_open(e.to_string()))?;
+                unfinished = m.is_unfinished_copy();
+                if !unfinished {
+                    validate_snapshot_manifest(&m, ps, key.is_some())
+                        .map_err(|e| cannot_open(e.to_string()))?;
+                }
                 if let Some(dek) = &m.wrapped_dek {
                     let kek = key.as_ref().ok_or_else(|| cannot_open("it is encrypted".into()))?;
                     data_key = Some(kek.unwrap_dek(dek, ps).map_err(cannot_open)?);
@@ -7984,7 +8002,14 @@ impl ReplacedDb {
             Err(e) => return Err(VfsError::S3(e)),
         }
         for o in s3.list_prefix(&format!("{ps}ltx/"))? {
-            head_txid = head_txid.max(parse_txid_from_key(&o.key).unwrap_or(0));
+            let txid = parse_txid_from_key(&o.key).unwrap_or(0);
+            // A copy has no commits from before its snapshot.
+            if unfinished && txid < head_txid {
+                return Err(push_refused(ps, &format!(
+                    "an app had created a database there just before a copy that was never finished. To get that database back, delete `{ps}manifest.json`. To delete everything there, use `litebucket shred`"
+                )));
+            }
+            head_txid = head_txid.max(txid);
         }
         let mut unpublished = s3.list_prefix(&format!("{ps}snapshots/"))?;
         unpublished.retain(|o| parse_txid_from_key(&o.key).is_some_and(|t| t > head_txid));
