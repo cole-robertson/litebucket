@@ -10,10 +10,11 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use litebucket_cas::BlockingObjectStore;
 use litebucket_vfs::{
-    VfsError, WalReplicator, WalReplicatorConfig, pull_sqlite_file_with_store,
+    DEFAULT_SNAPSHOT_CHUNK_PAGES, VfsError, WalReplicator, WalReplicatorConfig, pull_sqlite_file_with_store,
     push_sqlite_file_with_store, wal_pos_path_for,
 };
 use parking_lot::Mutex;
@@ -138,6 +139,134 @@ fn later_full_upload_keeps_its_lock_and_so_does_every_other_connection() {
         take_over(&db).is_err(),
         "the replicator dropped the lock of another connection in its process"
     );
+}
+
+const ALL_IN_ONE: u32 = DEFAULT_SNAPSHOT_CHUNK_PAGES * 8;
+const IN_CHUNKS: u32 = 1024;
+
+fn first_replicator(store: &Arc<dyn BlockingObjectStore>, db: &Path, chunk_pages: u32) -> WalReplicator {
+    let _ = std::fs::remove_file(wal_pos_path_for(db));
+    let cfg = WalReplicatorConfig { checkpoint_threshold_pages: 0, snapshot_chunk_pages: chunk_pages, ..Default::default() };
+    WalReplicator::with_config(Arc::clone(store), db, "live/db", None, cfg)
+}
+
+/// A full upload has read its last page, and is still on its way. What the app does now must not cost the replicator its
+/// place in the WAL, or it uploads the whole database a second time.
+fn goes_on_from_its_place(app_does: fn(Connection) -> Option<Connection>, chunk_pages: u32, later: bool) {
+    let what = format!("{chunk_pages} pages per chunk, later: {later}");
+    let dir = Scratch::new("place");
+    let db = dir.file("app.sqlite3");
+    make_db(&db, "WAL");
+    let (hooks, store) = hook_store();
+    if later {
+        first_replicator(&store, &db, chunk_pages).sync_once().unwrap();
+    }
+    let app = Connection::open(&db).unwrap();
+    app.execute_batch(WRITE).unwrap();
+    let still_open = Arc::new(Mutex::new(None));
+    let app_after = Arc::clone(&still_open);
+    hooks.at_the_next_commit(move || *app_after.lock() = app_does(app));
+    let mut rep = first_replicator(&store, &db, chunk_pages);
+    let whole = rep.sync_once().unwrap();
+    assert_eq!(whole.mode, if later { "wal_reset_sync" } else { "bootstrap" }, "{what}");
+    let next = rep.sync_once().unwrap();
+    assert_eq!(next.mode, "incremental_wal", "{what}: {next:?} after {whole:?}");
+    assert_eq!(rep.sync_once().unwrap().mode, "noop", "{what}");
+    assert_eq!(assert_one_version(&store, "live/db", &dir.file("copy.sqlite3")), 2, "{what}");
+
+    // The next app gets the database for itself again once the replicator is gone.
+    drop((rep, still_open.lock().take()));
+    take_over(&db).unwrap();
+}
+
+/// SQLite deletes the WAL with the last connection.
+#[test]
+fn an_app_that_closes_during_a_full_upload_does_not_cause_a_second_one() {
+    for (chunk_pages, later) in [(ALL_IN_ONE, false), (IN_CHUNKS, false), (IN_CHUNKS, true)] {
+        let close = |app: Connection| {
+            app.execute_batch(WRITE).unwrap();
+            app.close().unwrap();
+            None
+        };
+        goes_on_from_its_place(close, chunk_pages, later);
+    }
+}
+
+/// More than SQLite checkpoints by itself, so that the WAL would start over.
+#[test]
+fn an_app_that_writes_a_lot_during_a_full_upload_does_not_cause_a_second_one() {
+    for chunk_pages in [ALL_IN_ONE, IN_CHUNKS] {
+        let write_a_lot = |app: Connection| {
+            app.execute_batch("UPDATE t SET pad = randomblob(3600) WHERE id <= 2000; UPDATE t SET pad = x'00' WHERE id = 1;").unwrap();
+            app.execute_batch(WRITE).unwrap();
+            Some(app)
+        };
+        goes_on_from_its_place(write_a_lot, chunk_pages, false);
+    }
+}
+
+/// Nobody may pay for our place in the WAL while the bucket refuses all uploads: the app's WAL would fill the disk.
+#[test]
+fn the_wal_does_not_grow_while_full_uploads_fail() {
+    for chunk_pages in [ALL_IN_ONE, IN_CHUNKS] {
+        let dir = Scratch::new("refused");
+        let db = dir.file("app.sqlite3");
+        make_db(&db, "WAL");
+        let (hooks, store) = hook_store();
+        hooks.no_commits.store(true, Ordering::SeqCst);
+        let app = Connection::open(&db).unwrap();
+        app.execute_batch(WRITE).unwrap();
+        let mut rep = first_replicator(&store, &db, chunk_pages);
+        for _ in 0..12 {
+            rep.sync_once().unwrap_err();
+            for _ in 0..3 {
+                app.execute_batch("UPDATE t SET pad = randomblob(3600) WHERE id <= 400;").unwrap();
+            }
+        }
+        let wal = std::fs::metadata(dir.file("app.sqlite3-wal")).unwrap().len();
+        assert!(wal < 4 * 1200 * 4096, "{chunk_pages} pages per chunk: {wal} bytes, of {} written", 12 * 3 * 400 * 4096);
+        hooks.no_commits.store(false, Ordering::SeqCst);
+        assert_eq!(rep.sync_once().unwrap().mode, "bootstrap");
+        assert_one_version(&store, "live/db", &dir.file("copy.sqlite3"));
+    }
+}
+
+/// If there was no WAL to have a place in, a read-mark would only be in the way of the app's checkpoints.
+#[test]
+fn a_full_upload_without_a_wal_leaves_no_reader_behind() {
+    for chunk_pages in [ALL_IN_ONE, IN_CHUNKS] {
+        let dir = Scratch::new("no-place");
+        let db = dir.file("app.sqlite3");
+        make_db(&db, "WAL");
+        let (_, store) = hook_store();
+        first_replicator(&store, &db, chunk_pages).sync_once().unwrap();
+        other_process(&db, WRITE).unwrap();
+        assert!(!dir.file("app.sqlite3-wal").exists());
+        let mut rep = first_replicator(&store, &db, chunk_pages);
+        assert_eq!(rep.sync_once().unwrap().mode, "wal_reset_sync");
+        let app = Connection::open(&db).unwrap();
+        app.execute_batch(WRITE).unwrap();
+        let busy: i64 = app.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0)).unwrap();
+        assert_eq!(busy, 0, "{chunk_pages} pages per chunk");
+    }
+}
+
+/// There, a reader blocks every commit.
+#[test]
+fn an_app_without_a_wal_commits_while_a_full_upload_is_on_its_way() {
+    for chunk_pages in [ALL_IN_ONE, IN_CHUNKS] {
+        let dir = Scratch::new("no-wal");
+        let db = dir.file("app.sqlite3");
+        make_db(&db, "DELETE");
+        let (hooks, store) = hook_store();
+        first_replicator(&store, &db, chunk_pages).sync_once().unwrap();
+        other_process(&db, WRITE).unwrap();
+        let (said, path) = (Arc::new(Mutex::new(None)), db.clone());
+        let answer = Arc::clone(&said);
+        hooks.at_the_next_commit(move || *answer.lock() = Some(other_process(&path, WRITE)));
+        first_replicator(&store, &db, chunk_pages).sync_once().unwrap();
+        assert_eq!(said.lock().take(), Some(Ok(())), "{chunk_pages} pages per chunk");
+    }
 }
 
 #[test]
