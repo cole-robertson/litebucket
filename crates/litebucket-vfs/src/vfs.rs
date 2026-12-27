@@ -15452,6 +15452,7 @@ pub fn register_default_vfs_with_defaults(defaults: DefaultVfsDefaults) {
 }
 
 const ROUTER_VFS_NAME: &str = "litebucket-router";
+const GUARD_VFS_NAME: &str = "litebucket-guard";
 
 unsafe fn find_os_parent_vfs() -> *mut ffi::sqlite3_vfs {
     #[cfg(unix)]
@@ -15472,7 +15473,7 @@ unsafe fn find_os_parent_vfs() -> *mut ffi::sqlite3_vfs {
         let z = unsafe { (*cur).zName };
         if !z.is_null() {
             let s = unsafe { CStr::from_ptr(z) }.to_string_lossy();
-            if s != VFS_NAME && s != ROUTER_VFS_NAME {
+            if s != VFS_NAME && s != ROUTER_VFS_NAME && s != GUARD_VFS_NAME {
                 return cur;
             }
         }
@@ -15508,6 +15509,39 @@ unsafe extern "C" fn router_open(
         return unsafe { x_open(parent, z_name, file, flags, p_out_flags) };
     }
     unsafe { vfs_open(vfs, z_name, file, flags, p_out_flags) }
+}
+
+/// Opens everything with the operating system's VFS, but refuses a database in the bucket: without
+/// `vfs=litebucket` it would become an empty local file, and every write would stay on this machine.
+unsafe extern "C" fn guard_open(
+    vfs: *mut ffi::sqlite3_vfs,
+    z_name: *const c_char,
+    file: *mut ffi::sqlite3_file,
+    flags: c_int,
+    p_out_flags: *mut c_int,
+) -> c_int {
+    if file.is_null() {
+        return ffi::SQLITE_CANTOPEN;
+    }
+    if unsafe { is_litebucket_routed_path(z_name) } {
+        // SQLite closes a file whose open failed, unless it has no methods.
+        unsafe { (*file).pMethods = ptr::null() };
+        let name = unsafe { CStr::from_ptr(z_name) }.to_string_lossy();
+        // The prefix is enough to find it. Options after it stay out of the logs.
+        let database = name.split(';').next().unwrap_or_default();
+        let message = format!(
+            "{database} is a database in the bucket, but its address doesn't name LiteBucket's VFS. It was not \
+             opened, because it would have become an empty local file. Add `vfs=litebucket` to the address"
+        );
+        eprintln!("litebucket: {message}");
+        set_last_vfs_error(message);
+        return ffi::SQLITE_CANTOPEN;
+    }
+    let parent = unsafe { (*vfs).pAppData as *mut ffi::sqlite3_vfs };
+    match unsafe { (*parent).xOpen } {
+        Some(x_open) => unsafe { x_open(parent, z_name, file, flags, p_out_flags) },
+        None => ffi::SQLITE_CANTOPEN,
+    }
 }
 
 unsafe extern "C" fn router_delete(
@@ -15577,12 +15611,38 @@ pub fn register_router_default_vfs() {
         return;
     }
     static ROUTER_INIT: Once = Once::new();
-    ROUTER_INIT.call_once(|| unsafe {
+    ROUTER_INIT.call_once(|| unsafe { register_default_over_os(ROUTER_VFS_NAME, router_open) });
+}
+
+/// Register `"litebucket"` as a named VFS, and a process default that leaves every local file to the
+/// operating system's VFS but refuses to open a database in the bucket (`...;prefix=...`). For
+/// drivers that open the VFS an address names, such as `laravel-rust` 0.6 and up.
+///
+/// A default registered before with [`register_default_vfs`] stays.
+pub fn register_uri_vfs_with_guard(defaults: DefaultVfsDefaults) {
+    register_uri_vfs_with_defaults(defaults);
+    if DEFAULT_VFS_EXPLICIT.load(Ordering::Acquire) {
+        return;
+    }
+    static GUARD_INIT: Once = Once::new();
+    GUARD_INIT.call_once(|| unsafe { register_default_over_os(GUARD_VFS_NAME, guard_open) });
+}
+
+type OpenFn = unsafe extern "C" fn(
+    *mut ffi::sqlite3_vfs,
+    *const c_char,
+    *mut ffi::sqlite3_file,
+    c_int,
+    *mut c_int,
+) -> c_int;
+
+unsafe fn register_default_over_os(name: &str, x_open: OpenFn) {
+    unsafe {
         let parent = find_os_parent_vfs();
         if parent.is_null() {
             return;
         }
-        let name = CString::new(ROUTER_VFS_NAME).expect("valid router vfs name");
+        let name = CString::new(name).expect("valid vfs name");
         let parent_sz = (*parent).szOsFile.max(0) as usize;
         let sz_os_file = std::mem::size_of::<S3MainFile>()
             .max(std::mem::size_of::<MemFile>())
@@ -15595,7 +15655,7 @@ pub fn register_router_default_vfs() {
             pNext: ptr::null_mut(),
             zName: name.into_raw(),
             pAppData: parent as *mut c_void,
-            xOpen: Some(router_open),
+            xOpen: Some(x_open),
             xDelete: Some(router_delete),
             xAccess: Some(router_access),
             xFullPathname: Some(router_full_pathname),
@@ -15614,8 +15674,8 @@ pub fn register_router_default_vfs() {
         });
         let raw = Box::into_raw(vfs);
         let rc = ffi::sqlite3_vfs_register(raw, 1);
-        assert_eq!(rc, ffi::SQLITE_OK, "failed to register litebucket-router SQLite VFS");
-    });
+        assert_eq!(rc, ffi::SQLITE_OK, "failed to register LiteBucket's default SQLite VFS");
+    }
 }
 
 /// Like [`register_router_default_vfs`], also updating the process-wide [`DefaultVfsDefaults`].
