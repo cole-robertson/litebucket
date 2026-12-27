@@ -3161,6 +3161,7 @@ impl WalReplicatorPool {
     /// Discover new explicit/tenant DBs, prune deleted dynamic tenant DBs, and execute one parallel
     /// replication pass (up to `config.max_workers` concurrent HTTP/2 workers).
     pub fn sync_pass(&mut self) -> Vec<Result<WalSyncReport, (String, VfsError)>> {
+        let errors_before = self.total_errors;
         // 1. Register explicit DB targets once their local files exist
         for target in &self.config.dbs {
             if !target.path.exists() {
@@ -3255,8 +3256,9 @@ impl WalReplicatorPool {
             }
         }
         if active.is_empty() {
-            // Good only as long as there has never been a database. Later, all of them are gone or can't be found.
-            if self.last_success_unix_secs == 0 && self.total_errors == 0 {
+            // Good only as long as no database has ever been uploaded. Later, all of them are gone or can't be found. One
+            // that failed before and is gone is a deleted tenant, unless it is an explicit one.
+            if self.last_success_unix_secs == 0 && self.total_errors == errors_before && !gone {
                 self.last_good_pass = Some(Instant::now());
             }
             return Vec::new();

@@ -830,6 +830,9 @@ impl Replicate {
     fn sigterm(&self) {
         unsafe { libc::kill(self.process.id() as libc::pid_t, libc::SIGTERM) };
     }
+    fn said(&self, what: &str) -> bool {
+        std::fs::read_to_string(&self.stderr).unwrap().contains(what)
+    }
     fn exit_code(&mut self) -> Option<i32> {
         self.process.wait().unwrap().code()
     }
@@ -976,6 +979,55 @@ async fn cli_replicate_is_not_ready_while_its_app_ends() {
     app.until("/ready", 503).await;
     assert_eq!(app.at_once("/ready").await.1, "draining\n");
     assert_eq!(app.exit_code(), Some(3), "the app's own");
+}
+
+/// The same if the app ends by itself: its last commits are not in the bucket yet.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_replicate_is_not_ready_once_its_app_has_ended() {
+    let (s3, tmp) = (MockS3::default(), TempDirGuard::new("replicate-ended"));
+    let end = tmp.path().join("end");
+    let app = format!("until [ -e {} ]; do sleep 0.05; done; exit 7", end.display());
+    let mut app = Replicate::start(&s3, &tmp, 1, &["--", "sh", "-c", &app]).await;
+    app.until("/ready", 200).await;
+    *s3.refused.lock().unwrap() = Some("e2e/db0/");
+    app.write();
+    std::fs::write(&end, "").unwrap();
+    until("the end of the app is noticed", || app.said("supervised process exited")).await;
+    app.silence("e2e/db0/").await;
+    assert_eq!(app.at_once("/ready").await, (503, "draining\n".to_string()));
+    *s3.refused.lock().unwrap() = None;
+    app.speak_again();
+    assert_eq!(app.exit_code(), Some(7), "the app's own");
+}
+
+/// The first database can't be uploaded, and then it is gone. If it was a tenant, that is a server without a database
+/// again. A `--db` file has to be there.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_replicate_is_ready_again_once_a_failing_tenant_is_deleted() {
+    for (databases, ready) in [(0, 200), (1, 503)] {
+        let (s3, tmp) = (MockS3::default(), TempDirGuard::new("replicate-tenant"));
+        let tenants = tmp.path().join("tenants");
+        std::fs::create_dir(&tenants).unwrap();
+        let db = [tenants.join("t.sqlite3"), tmp.path().join("db0.sqlite3")][databases].clone();
+        rusqlite::Connection::open(&db).unwrap().execute_batch("CREATE TABLE t (v)").unwrap();
+        *s3.refused.lock().unwrap() = Some("/");
+        let args = ["--max-lag-secs", "0", "--tenants-dir", tenants.to_str().unwrap()];
+        let app = Replicate::start(&s3, &tmp, databases, &args).await;
+        app.until("/healthz", 200).await;
+        assert_eq!(app.ask("/ready", Duration::from_secs(30)).await.unwrap().0, 503, "no pass was good");
+        // The pass that is running still knows the file, and must not upload it after all.
+        let failed = || std::fs::read_to_string(&app.stderr).unwrap().matches("WAL replication pass failed").count();
+        app.silence(["tenants/t/", "e2e/db0/"][databases]).await;
+        let before = failed();
+        std::fs::remove_file(&db).unwrap();
+        app.speak_again();
+        until("the running pass is over", || failed() > before).await;
+        *s3.refused.lock().unwrap() = None;
+        tokio::time::sleep(Duration::from_millis(500)).await; // some passes later
+        app.until("/ready", ready).await;
+    }
 }
 
 /// A `shred` that could not delete everything must not look finished, and the next one finishes it.

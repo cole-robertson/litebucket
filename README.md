@@ -233,9 +233,9 @@ Or build from source: `cargo install litebucket`.
 ```bash
 # Auto-discover storage/production.sqlite3 + storage/tenants/*.sqlite3 and replicate (every 1s)
 # Expose Prometheus /metrics, /healthz, and /ready on :9100. They never wait for an upload.
-# /ready answers 200 once the first pass was good, and 503 if the last good one is more than 30 s ago, also because a
-# database file is gone. It stays at 200 if only one of several databases keeps failing: set an alert for
-# litebucket_wal_prefix_failing, which says 1 for that one
+# /ready answers 200 once the first pass was good, and 503 if the last good one is more than 30 s ago, also because
+# production.sqlite3 or a --db file was there and is gone. It stays at 200 if only one of several databases keeps failing:
+# set an alert for litebucket_wal_prefix_failing, which says 1 for that one
 litebucket replicate /rails/storage --metrics-addr 127.0.0.1:9100 --max-lag-secs 30
 
 # Supervise an app process with zero-RPO SIGTERM drain

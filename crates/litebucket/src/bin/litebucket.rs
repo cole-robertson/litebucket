@@ -3270,7 +3270,8 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
              \x20 --force-overwrite           Let much smaller databases replace their backups: ALL of them, tenants too (only for one start)\n\
              \x20 --metrics-addr <host:port>  Expose Gear 1 Prometheus /metrics, /healthz, and /ready HTTP endpoints\n\
              \x20 --max-lag-secs <N>          /ready says 503 until the first pass was good, and once the last good one is more than\n\
-             \x20                             N seconds ago (default: 60; 0: however long ago)\n\
+             \x20                             N seconds ago (default: 60; 0: however long ago). Also when another writer has taken\n\
+             \x20                             over a database, and while replicate is ending\n\
              \x20 --once                      Run one replication pass (and auto-restore if absent) then exit\n\
              \x20 --exec \"<shell cmd>\"        Supervise app process, forward SIGTERM/SIGINT, and drain final WAL before exit\n\
              \x20 -- <cmd...>                 Supervise app argv directly (alternative to --exec)"
@@ -3649,6 +3650,7 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
                 }
             } => {
                 let code = status_res.map(exit_status_to_code).unwrap_or(1);
+                draining_flag.store(true, std::sync::atomic::Ordering::Release);
                 info!(exit_code = code, "supervised process exited; running final WAL drain");
                 for attempt in 0..3 {
                     let final_pass = run_pool_pass.clone();
