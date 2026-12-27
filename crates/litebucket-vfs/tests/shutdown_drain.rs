@@ -634,3 +634,130 @@ fn a_drain_uploads_a_commit_that_began_before_it() {
     set_draining(false);
     assert_eq!(saved, "1,2");
 }
+
+/// Of every database: an upload has landed without an answer, another server has written after it, and this one has seen
+/// that when it took the lease back. And a query is open.
+fn overtaken(store: &Arc<InMemStore>, prefixes: &[String]) -> Vec<(S3SqliteDb, rusqlite::Connection)> {
+    let dbs: Vec<_> = prefixes
+        .iter()
+        .map(|prefix| {
+            let mut opts = S3VfsOptions::new(prefix);
+            opts.sync_mode = SyncMode::Batched;
+            opts.flush_interval_ms = 0; // the test uploads
+            opts.write_lease = true;
+            opts.write_lease_ttl_ms = 1_000;
+            let db = S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
+            db.set_simulated_sigstop(true); // nothing renews the lease
+            db.conn().busy_timeout(Duration::ZERO).unwrap();
+            db.conn().execute_batch("CREATE TABLE t (v TEXT)").unwrap();
+            db.flush().unwrap();
+            db.conn().execute("INSERT INTO t VALUES ('in doubt')", []).unwrap();
+            db
+        })
+        .collect();
+    store.no_answers.store(true, Ordering::SeqCst);
+    dbs.iter().for_each(|db| drop(db.flush().unwrap_err()));
+    store.no_answers.store(false, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(1_100));
+    let open = |(db, prefix): (S3SqliteDb, &String)| {
+        let other = S3SqliteDb::open_with_store(store.clone(), S3VfsOptions::new(prefix)).unwrap();
+        other.conn().execute("INSERT INTO t VALUES ('other')", []).unwrap();
+        db.conn().execute("INSERT INTO t VALUES ('x')", []).unwrap_err();
+        let query = db.open_pooled_conn().unwrap();
+        query.execute_batch("BEGIN; SELECT count(*) FROM t").unwrap();
+        (db, query)
+    };
+    dbs.into_iter().zip(prefixes).map(open).collect()
+}
+
+/// How long it takes on a thread of its own, because it may hang.
+fn takes<T: Send + 'static>(what: &str, run: impl FnOnce() -> T + Send + 'static) -> (T, Duration) {
+    let (done, is_done) = std::sync::mpsc::channel();
+    let started = std::time::Instant::now();
+    std::thread::spawn(move || done.send(run()));
+    let res = is_done.recv_timeout(Duration::from_secs(30)).unwrap_or_else(|_| panic!("it hangs: {what}"));
+    (res, started.elapsed())
+}
+
+/// Whoever waits for the upload may be the one with the open query. And 50 databases don't add up: a platform that stops
+/// a server gives it 10 seconds.
+#[test]
+fn no_upload_waits_for_open_queries_after_another_server_has_written() {
+    let _alone = ONE_AT_A_TIME.lock();
+    type Dbs = Vec<(S3SqliteDb, rusqlite::Connection)>;
+    type End = fn(Dbs) -> Dbs;
+    let ends: [(&str, End); 5] = [
+        ("in the transaction of the query", |dbs| {
+            dbs.iter().for_each(|(_, query)| query.execute_batch("PRAGMA litebucket_flush").unwrap());
+            dbs
+        }),
+        ("on the thread of the query", |dbs| {
+            dbs.iter().for_each(|(db, _)| db.conn().execute_batch("PRAGMA litebucket_flush").unwrap());
+            dbs
+        }),
+        ("all databases", |dbs| {
+            assert_eq!(litebucket_vfs::flush_staged_dbs(), 50);
+            dbs
+        }),
+        ("the process ends", |dbs| {
+            assert_eq!(begin_shutdown_drain(), 50);
+            set_draining(false);
+            dbs
+        }),
+        ("closing", |dbs| dbs.into_iter().map(|(db, _query)| drop(db)).filter_map(|()| None).collect()),
+    ];
+    for (what, end) in ends {
+        let store = Arc::new(InMemStore::default());
+        let prefixes: Vec<_> = (0..50).map(|i| format!("overtaken-{i}")).collect();
+        let dbs = overtaken(&store, &prefixes);
+        let (dbs, time) = takes(what, move || end(dbs));
+        assert!(time < Duration::from_secs(5), "{what}: {time:?} for 50 databases");
+        let mut expected = 2;
+        if let Some((db, query)) = dbs.first() {
+            // New queries come through next to the open one, and writes as soon as it ends. Nobody opens anything again.
+            let next = db.open_pooled_conn().unwrap();
+            next.busy_timeout(Duration::from_secs(5)).unwrap();
+            next.query_row("SELECT count(*) FROM t", [], |_| Ok(())).unwrap();
+            query.execute_batch("COMMIT").unwrap();
+            let writes = |_: &i32| db.conn().execute("INSERT INTO t VALUES ('after')", []).is_ok();
+            let tries = (1..=3).find(writes);
+            println!("{what}: {time:?} for 50 databases, then writes at try {tries:?}");
+            assert!(tries.is_some(), "{what}: the open query has ended, and writes are still refused");
+            db.flush().unwrap();
+            expected = 3;
+        }
+        assert_eq!(rows(&store, &prefixes[0]), expected, "{what}");
+        assert_eq!(rows(&store, &prefixes[49]), 2, "{what}");
+    }
+}
+
+/// The open query wants to write now, and its COMMIT would have to wait for the upload.
+#[test]
+fn a_query_that_becomes_a_writer_after_another_server_has_written_does_not_hang() {
+    let _alone = ONE_AT_A_TIME.lock();
+    let large = "INSERT INTO t WITH RECURSIVE i(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM i WHERE n<20000) SELECT hex(randomblob(500)) FROM i";
+    for (sql, draining) in [("CREATE TABLE u (x)", false), (large, false), ("INSERT INTO t VALUES ('w')", true)] {
+        let store = Arc::new(InMemStore::default());
+        let prefix = "becomes-a-writer".to_string();
+        let (db, query) = overtaken(&store, std::slice::from_ref(&prefix)).remove(0);
+        takes(sql, move || {
+            let writer = std::thread::spawn(move || {
+                query.busy_timeout(Duration::from_secs(1)).unwrap();
+                for _ in 0..20 {
+                    let _ = query.execute_batch(sql);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                query.execute_batch("COMMIT").or_else(|_| query.execute_batch("ROLLBACK")).unwrap();
+            });
+            if draining {
+                begin_shutdown_drain();
+            } else {
+                db.flush().unwrap();
+            }
+            writer.join().unwrap();
+            set_draining(false);
+            db.flush().unwrap();
+        });
+        assert_eq!(rows(&store, &prefix), 2, "{sql}: the query began before the other server wrote");
+    }
+}
