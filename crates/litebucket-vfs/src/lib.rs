@@ -77,10 +77,10 @@ pub use rusqlite;
 pub use vfs::overlay::{CREATE_ELSEWHERE, OverlayOptions, OverlaySession};
 pub use vfs::{
     CompactGcReport, DEFAULT_HOTLIST_MAX_PAGES, DeepVerifyReport, DefaultVfsDefaults,
-    MAX_HOT_PAGE_RANGES, MAX_HOT_PAGES_TOTAL, PullReport, PushIntegrityCheck, PushOptions,
+    MAX_HOT_PAGE_RANGES, MAX_HOT_PAGES_TOTAL, OpenDbsStats, PullReport, PushIntegrityCheck, PushOptions,
     PushReport, RANGE_LATENCY_BUCKET_BOUNDS_MS, RangeLatencyStats, S3SqliteDb, S3VfsOptions,
     SnapshotManifest, SyncMode, VFS_NAME, VfsError, VfsMutantHooks, VfsStats, WarmupMode,
-    all_open_dbs_prometheus_metrics, all_open_dbs_stats, alloc_raw_vfs, begin_shutdown_drain,
+    all_open_dbs_prometheus_metrics, all_open_dbs_stats, all_open_dbs_stats_within, alloc_raw_vfs, begin_shutdown_drain,
     bookmark_prefix_hash, catch_up_prefix, catch_up_to_bookmark, catch_up_to_txid,
     current_write_owner_addr, current_write_owner_addr_or_probe,
     current_write_owner_addr_or_probe_with_store, decode_bookmark, default_vfs_defaults,
@@ -98,7 +98,7 @@ pub use vfs::{
     validate_peer_url, verify_prefix_streaming_with_store,
 };
 pub use wal_replicator::{
-    ReplicateDbTarget, ReplicatePoolConfig, ReplicatePoolSnapshot, VolumeLock, WalReplicator,
+    ReplicateDbTarget, ReplicatePoolConfig, ReplicatePoolSnapshot, ReplicatePoolStatus, VolumeLock, WalReplicator,
     WalReplicatorConfig, WalReplicatorMutantHooks, WalReplicatorPool, WalSyncReport,
     discover_tenant_dbs, prepare_restored_db_for_incremental_sync,
     simulate_a_file_clock_that_stands_still, wal_pos_path_for,

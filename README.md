@@ -126,6 +126,10 @@ mount LiteBucket::MetricsEndpoint => "/metrics"
 get "/ready" => ->(_env) { LiteBucket.draining? ? [503, {}, ["draining"]] : [200, {}, ["ok"]] }
 ```
 
+`/metrics` doesn't wait for a database that is busy, for example with a request to the bucket. Such a database has only `litebucket_database_busy 1`: its other numbers are missing until the next time, and the database is still there. So set an alert for `litebucket_database_busy` staying at 1, too. An alert on one of the other numbers says nothing while that number is missing.
+
+One wait is left in Ruby: while a `SELECT` or a strict `COMMIT` waits for the bucket, the `sqlite3` gem lets no other thread of the process run, and `/metrics` answers only after that.
+
 **Solid Queue with its database in the bucket has to run inside the web server, in a single Puma process.** With Solid Queue's default, several processes share that database and keep waiting for each other: in our tests, a new Rails app got 7 to 12 jobs done per minute out of 106. [What to change, and what to watch out for](ruby/litebucket/README.md#solid-queue-with-its-database-in-the-bucket).
 
 ## 1-Line `laravel-rust` Quick Start
@@ -228,7 +232,10 @@ Or build from source: `cargo install litebucket`.
 
 ```bash
 # Auto-discover storage/production.sqlite3 + storage/tenants/*.sqlite3 and replicate (every 1s)
-# Expose Prometheus /metrics, /healthz, and /ready on :9100
+# Expose Prometheus /metrics, /healthz, and /ready on :9100. They never wait for an upload.
+# /ready answers 200 once the first pass was good, and 503 if the last good one is more than 30 s ago, also because
+# production.sqlite3 or a --db file was there and is gone. It stays at 200 if only one of several databases keeps failing:
+# set an alert for litebucket_wal_prefix_failing, which says 1 for that one
 litebucket replicate /rails/storage --metrics-addr 127.0.0.1:9100 --max-lag-secs 30
 
 # Supervise an app process with zero-RPO SIGTERM drain

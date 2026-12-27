@@ -1102,16 +1102,15 @@ module LiteBucket
       return "" unless fn
 
       cap = 16_384
-      2.times do
+      8.times do
         buf = NativeABI::OutBuf.new(cap)
         n = fn.call(buf, cap)
         return buf.read_bytes(n) if n >= 0
+        break if -n <= cap # an error, and not "too small"
 
-        cap = (-n) + 16
+        cap = -n * 2 # by the next try, the page can be longer: a database that was busy has all its numbers again
       end
-      ""
-    rescue StandardError
-      ""
+      raise "LiteBucket could not read its metrics" # an empty page would look as if all was well
     end
 
     # Execute a block inside a transaction and immediately flush to S3/R2 before returning

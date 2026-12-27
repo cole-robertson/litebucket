@@ -3023,6 +3023,10 @@ pub struct WalReplicatorPool {
     total_errors: u64,
     total_bytes_uploaded: u64,
     last_success_unix_secs: u64,
+    /// When a pass last uploaded something, or found nothing to upload.
+    last_good_pass: Option<Instant>,
+    /// The databases whose last sync failed.
+    failing: HashSet<String>,
 }
 
 impl WalReplicatorPool {
@@ -3070,6 +3074,8 @@ impl WalReplicatorPool {
             total_errors: 0,
             total_bytes_uploaded: 0,
             last_success_unix_secs: 0,
+            last_good_pass: None,
+            failing: HashSet::new(),
         })
     }
 
@@ -3155,6 +3161,7 @@ impl WalReplicatorPool {
     /// Discover new explicit/tenant DBs, prune deleted dynamic tenant DBs, and execute one parallel
     /// replication pass (up to `config.max_workers` concurrent HTTP/2 workers).
     pub fn sync_pass(&mut self) -> Vec<Result<WalSyncReport, (String, VfsError)>> {
+        let errors_before = self.total_errors;
         // 1. Register explicit DB targets once their local files exist
         for target in &self.config.dbs {
             if !target.path.exists() {
@@ -3230,6 +3237,7 @@ impl WalReplicatorPool {
 
         // 4. Collect unfenced, existing replicators for parallel execution
         let mut active: Vec<(String, WalReplicator)> = Vec::new();
+        let mut gone = false;
         let keys: Vec<String> = self.replicators.keys().cloned().collect();
         for k in keys {
             if self.fenced_prefixes.contains(&k) {
@@ -3238,6 +3246,9 @@ impl WalReplicatorPool {
             if let Some(rep) = self.replicators.get(&k)
                 && !rep.db_path().exists()
             {
+                // An explicit one, and it was there: step 3 has forgotten the tenants that are gone.
+                self.failing.insert(k);
+                gone = true;
                 continue;
             }
             if let Some(rep) = self.replicators.remove(&k) {
@@ -3245,6 +3256,11 @@ impl WalReplicatorPool {
             }
         }
         if active.is_empty() {
+            // Good only as long as no database has ever been uploaded. Later, all of them are gone or can't be found. One
+            // that failed before and is gone is a deleted tenant, unless it is an explicit one.
+            if self.last_success_unix_secs == 0 && self.total_errors == errors_before && !gone {
+                self.last_good_pass = Some(Instant::now());
+            }
             return Vec::new();
         }
 
@@ -3279,6 +3295,10 @@ impl WalReplicatorPool {
         }
         for res in &results {
             match res {
+                Ok(r) => self.failing.remove(&r.prefix),
+                Err((prefix, _)) => self.failing.insert(prefix.clone()),
+            };
+            match res {
                 Ok(r) => {
                     if r.mode != "noop" {
                         self.total_syncs += 1;
@@ -3292,6 +3312,9 @@ impl WalReplicatorPool {
                     self.total_bytes_uploaded =
                         self.total_bytes_uploaded.saturating_add(r.bytes_uploaded as u64);
                     self.last_success_unix_secs = Utc::now().timestamp().max(0) as u64;
+                    if !gone {
+                        self.last_good_pass = Some(Instant::now());
+                    }
                 }
                 Err((pfx, VfsError::Fenced)) => {
                     self.fenced_prefixes.insert(pfx.clone());
@@ -3322,6 +3345,54 @@ impl WalReplicatorPool {
         }
     }
 
+    /// What the pool has reached so far, to be asked while it is busy with the next pass.
+    pub fn status(&self) -> ReplicatePoolStatus {
+        let sum = |count: fn(&WalReplicator) -> u64| self.replicators.values().map(count).sum();
+        ReplicatePoolStatus {
+            pool: self.snapshot(),
+            total_bytes_uploaded: self.total_bytes_uploaded,
+            total_full_syncs: sum(WalReplicator::full_sync_count),
+            total_resumed: sum(WalReplicator::resumed_from_position_count),
+            total_tail_flushes: sum(WalReplicator::checkpoint_tail_flushes),
+            last_success_unix_secs: self.last_success_unix_secs,
+            last_good_pass: self.last_good_pass,
+            txids: self.replicators.iter().map(|(prefix, rep)| (prefix.clone(), rep.current_txid())).collect(),
+            failing: self.failing.clone(),
+        }
+    }
+
+    /// [`ReplicatePoolStatus::lag_seconds`]
+    pub fn lag_seconds(&self) -> u64 {
+        self.status().lag_seconds()
+    }
+
+    /// [`ReplicatePoolStatus::is_healthy`]
+    pub fn is_healthy(&self, max_lag_secs: u64) -> bool {
+        self.status().is_healthy(max_lag_secs)
+    }
+
+    /// [`ReplicatePoolStatus::prometheus_metrics`]
+    pub fn prometheus_metrics(&self) -> String {
+        self.status().prometheus_metrics()
+    }
+}
+
+/// What a [`WalReplicatorPool`] had reached after its last pass. The pool itself is busy for as long as its uploads
+/// take, and this can be asked at any time. The lag is worked out when it is asked, so it grows while a pass stands still.
+#[derive(Debug, Clone)]
+pub struct ReplicatePoolStatus {
+    pool: ReplicatePoolSnapshot,
+    total_bytes_uploaded: u64,
+    total_full_syncs: u64,
+    total_resumed: u64,
+    total_tail_flushes: u64,
+    last_success_unix_secs: u64,
+    last_good_pass: Option<Instant>,
+    txids: Vec<(String, u64)>,
+    failing: HashSet<String>,
+}
+
+impl ReplicatePoolStatus {
     /// Seconds since the last successful replication pass (`0` if no pass has run yet).
     pub fn lag_seconds(&self) -> u64 {
         if self.last_success_unix_secs == 0 {
@@ -3331,59 +3402,56 @@ impl WalReplicatorPool {
         now.saturating_sub(self.last_success_unix_secs)
     }
 
-    /// True when zero databases are fenced and lag is within `max_lag_secs`.
+    /// True when zero databases are fenced, and the last pass that uploaded something or found nothing to upload was
+    /// at most `max_lag_secs` ago (`0`: however long ago). False as long as there was none. A pass doesn't count if the
+    /// file of an explicit database that was there is gone.
     pub fn is_healthy(&self, max_lag_secs: u64) -> bool {
-        self.fenced_prefixes.is_empty() && (max_lag_secs == 0 || self.lag_seconds() <= max_lag_secs)
+        let in_time = |last: Instant| max_lag_secs == 0 || last.elapsed().as_secs() <= max_lag_secs;
+        self.pool.fenced_prefixes.is_empty() && self.last_good_pass.is_some_and(in_time)
+    }
+
+    pub fn fenced_prefixes(&self) -> &[String] {
+        &self.pool.fenced_prefixes
     }
 
     /// Render Prometheus metrics (`text/plain; version=0.0.4`) for Gear 1 WAL replication.
     pub fn prometheus_metrics(&self) -> String {
         let mut out = String::with_capacity(2048);
-        let total_full_syncs: u64 = self.replicators.values().map(|r| r.full_sync_count()).sum();
-        let total_resumed: u64 = self
-            .replicators
-            .values()
-            .map(|r| r.resumed_from_position_count())
-            .sum();
-        let total_tail_flushes: u64 = self
-            .replicators
-            .values()
-            .map(|r| r.checkpoint_tail_flushes())
-            .sum();
+        let Self { total_full_syncs, total_resumed, total_tail_flushes, .. } = self;
         let lag = self.lag_seconds();
 
         out.push_str("# HELP litebucket_wal_active_databases Number of active SQLite databases tracked by Gear 1 replicator\n");
         out.push_str("# TYPE litebucket_wal_active_databases gauge\n");
         out.push_str(&format!(
             "litebucket_wal_active_databases {}\n",
-            self.replicators.len()
+            self.pool.active_databases
         ));
         out.push_str("# HELP litebucket_wal_fenced_databases Number of split-brain fenced (412) databases\n");
         out.push_str("# TYPE litebucket_wal_fenced_databases gauge\n");
         out.push_str(&format!(
             "litebucket_wal_fenced_databases {}\n",
-            self.fenced_prefixes.len()
+            self.pool.fenced_prefixes.len()
         ));
         out.push_str("# HELP litebucket_wal_syncs_total Total non-noop WAL sync uploads\n");
         out.push_str("# TYPE litebucket_wal_syncs_total counter\n");
-        out.push_str(&format!("litebucket_wal_syncs_total {}\n", self.total_syncs));
+        out.push_str(&format!("litebucket_wal_syncs_total {}\n", self.pool.total_syncs));
         out.push_str("# HELP litebucket_wal_checkpoints_total Total controlled WAL checkpoints\n");
         out.push_str("# TYPE litebucket_wal_checkpoints_total counter\n");
         out.push_str(&format!(
             "litebucket_wal_checkpoints_total {}\n",
-            self.total_checkpoints
+            self.pool.total_checkpoints
         ));
         out.push_str("# HELP litebucket_wal_compactions_total Total periodic snapshot compactions\n");
         out.push_str("# TYPE litebucket_wal_compactions_total counter\n");
         out.push_str(&format!(
             "litebucket_wal_compactions_total {}\n",
-            self.total_compactions
+            self.pool.total_compactions
         ));
         out.push_str("# HELP litebucket_wal_errors_total Total replication errors\n");
         out.push_str("# TYPE litebucket_wal_errors_total counter\n");
         out.push_str(&format!(
             "litebucket_wal_errors_total {}\n",
-            self.total_errors
+            self.pool.total_errors
         ));
         out.push_str("# HELP litebucket_wal_bytes_uploaded_total Total bytes uploaded to S3/R2\n");
         out.push_str("# TYPE litebucket_wal_bytes_uploaded_total counter\n");
@@ -3418,12 +3486,18 @@ impl WalReplicatorPool {
 
         out.push_str("# HELP litebucket_wal_prefix_txid Current replicated TXID per prefix\n");
         out.push_str("# TYPE litebucket_wal_prefix_txid gauge\n");
-        for (pfx, rep) in &self.replicators {
+        for (pfx, txid) in &self.txids {
             let esc = pfx.replace('\\', "\\\\").replace('"', "\\\"");
             out.push_str(&format!(
-                "litebucket_wal_prefix_txid{{prefix=\"{esc}\"}} {}\n",
-                rep.current_txid()
+                "litebucket_wal_prefix_txid{{prefix=\"{esc}\"}} {txid}\n"
             ));
+        }
+        out.push_str("# HELP litebucket_wal_prefix_failing 1 if the last sync of this database failed, or its file is gone\n");
+        out.push_str("# TYPE litebucket_wal_prefix_failing gauge\n");
+        for (pfx, _) in &self.txids {
+            let esc = pfx.replace('\\', "\\\\").replace('"', "\\\"");
+            let failing = u8::from(self.failing.contains(pfx));
+            out.push_str(&format!("litebucket_wal_prefix_failing{{prefix=\"{esc}\"}} {failing}\n"));
         }
         out
     }
@@ -4108,6 +4182,65 @@ mod tests {
             .unwrap();
         assert_eq!(val, "gamma");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `/ready` may not say yes because there is nothing left to look at.
+    #[test]
+    fn a_pass_without_a_database_is_only_good_if_there_never_was_one() {
+        let dir = std::env::temp_dir().join(format!("lv-pool-good-{}", uuid::Uuid::new_v4()));
+        let (a, b, tenants) = (dir.join("a.sqlite3"), dir.join("b.sqlite3"), dir.join("tenants"));
+        let (tenant, away) = (tenants.join("t.sqlite3"), dir.join("away"));
+        std::fs::create_dir_all(&tenants).unwrap();
+        let create = |path: &Path| Connection::open(path).unwrap().execute_batch("CREATE TABLE t (v)").unwrap();
+        let db = |path: &Path, prefix: &str, tenant_key_id: Option<&str>| ReplicateDbTarget {
+            path: path.to_path_buf(),
+            prefix: prefix.into(),
+            tenant_key_id: tenant_key_id.map(Into::into),
+        };
+        let pool = |dbs: Vec<ReplicateDbTarget>, tenants_dir: Option<&PathBuf>| {
+            let config = ReplicatePoolConfig { dbs, tenants_dir: tenants_dir.cloned(), ..Default::default() };
+            WalReplicatorPool::new(Arc::new(MemStore::default()), Some(EncryptionKey::from_bytes([7; 32])), config)
+        };
+        let good = |pool: &mut WalReplicatorPool| {
+            pool.last_good_pass = None;
+            pool.sync_pass();
+            pool.status().is_healthy(60)
+        };
+        let failing = |pool: &WalReplicatorPool, n: u8| {
+            pool.prometheus_metrics().contains(&format!("litebucket_wal_prefix_failing{{prefix=\"b\"}} {n}\n"))
+        };
+
+        let mut all = pool(vec![db(&a, "a", None), db(&b, "b", None)], Some(&tenants));
+        assert!(good(&mut all), "no database yet");
+        create(&a);
+        create(&tenant);
+        assert!(good(&mut all), "b has never been there");
+        std::fs::remove_file(&tenant).unwrap();
+        assert!(good(&mut all), "a tenant may go");
+        create(&b);
+        assert!(good(&mut all) && failing(&all, 0));
+        std::fs::rename(&b, &away).unwrap();
+        assert!(!good(&mut all) && failing(&all, 1), "b is gone, and a doesn't hide that");
+        std::fs::rename(&away, &b).unwrap();
+        assert!(good(&mut all) && failing(&all, 0), "b is back");
+        std::fs::remove_file(&a).unwrap();
+        std::fs::remove_file(&b).unwrap();
+        assert!(!good(&mut all), "both are gone");
+
+        create(&tenant);
+        let mut only_tenants = pool(vec![], Some(&tenants));
+        assert!(good(&mut only_tenants));
+        std::fs::rename(&tenants, &away).unwrap();
+        assert!(!good(&mut only_tenants), "the directory is gone");
+
+        create(&a);
+        assert!(!good(&mut pool(vec![db(&a, "a", Some("/"))], None)), "a is there, but its key can't be derived");
+
+        let mut fenced = pool(vec![db(&a, "a", None)], None);
+        assert!(good(&mut fenced));
+        fenced.fenced_prefixes.insert("a".into());
+        assert!(!fenced.status().is_healthy(0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

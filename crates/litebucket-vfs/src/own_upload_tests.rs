@@ -112,7 +112,7 @@ fn open(bucket: &Arc<Bucket>, write_lease: bool, key: Option<&EncryptionKey>) ->
     let db = S3SqliteDb::open_with_store(node.clone(), o).unwrap();
     // Other tests flush every open database of the process, and some keep the lease afterwards.
     let inner = Arc::downgrade(&db.state.inner);
-    open_dbs().lock().retain(|db| !db.ptr_eq(&inner));
+    open_dbs().lock().retain(|open| !open.db.ptr_eq(&inner));
     db.conn().busy_timeout(Duration::from_secs(10)).unwrap();
     (node, db)
 }
@@ -143,7 +143,8 @@ fn write_again(ours: &S3SqliteDb) {
         g.flush_interval_ms = 20;
         g.paused_bg.store(false, Ordering::SeqCst);
     }
-    open_dbs().lock().push(Arc::downgrade(&ours.state.inner)); // the uploader goes through this list
+    let db = Arc::downgrade(&ours.state.inner);
+    open_dbs().lock().push(OpenDb { prefix: "app".into(), db }); // the uploader goes through this list
     ours.conn().execute_batch(ADD_ONE).unwrap();
 }
 

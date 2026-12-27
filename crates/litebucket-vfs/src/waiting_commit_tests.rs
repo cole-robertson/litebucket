@@ -140,7 +140,7 @@ fn refused_after(before: &str, first: &str) -> Case {
     let (node, app) = open(&bucket, batched);
     // A test that runs next to this one flushes every open database of the process. It must not do F's work.
     let ours = Arc::downgrade(&app.state.inner);
-    open_dbs().lock().retain(|db| !db.ptr_eq(&ours));
+    open_dbs().lock().retain(|open| !open.db.ptr_eq(&ours));
     app.conn().execute_batch(TABLES).unwrap();
     app.conn().execute_batch(before).unwrap();
     app.flush().unwrap();
