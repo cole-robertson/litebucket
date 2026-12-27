@@ -2039,6 +2039,33 @@ impl WalReplicator {
         mode: &str,
         allow_post_checkpoint: bool,
     ) -> Result<WalSyncReport, VfsError> {
+        let result = self.upload_whole_database(target_txid, parsed_wal, mode, allow_post_checkpoint);
+        if result.is_err() {
+            // The next try reads everything again anyway. Until then, the app's WAL has to be able to start over, or it
+            // grows for as long as the bucket is away.
+            self.release_read_mark();
+        }
+        result
+    }
+
+    /// Lets go of `snapshot`, but not of our place in the WAL: it takes a while until the upload is done. Without the
+    /// read-mark, the app could start the WAL over meanwhile, or SQLite deletes it when the app closes its last
+    /// connection. Then the next pass would have to upload the whole database again.
+    fn finish_and_keep_our_place(&mut self, snapshot: LocalSnapshot) -> Result<Option<(u64, u64)>, VfsError> {
+        // Without a WAL, an open read transaction would block the app's commits.
+        if snapshot.wal_mode {
+            self.pin_or_advance_read_mark();
+        }
+        snapshot.finish()
+    }
+
+    fn upload_whole_database(
+        &mut self,
+        target_txid: u64,
+        parsed_wal: Option<&CommittedWal>,
+        mode: &str,
+        allow_post_checkpoint: bool,
+    ) -> Result<WalSyncReport, VfsError> {
         self.release_read_mark();
 
         // For initial txid=1 without an active WAL overlay, reuse our streaming chunked pusher
@@ -2276,7 +2303,7 @@ impl WalReplicator {
                         .collect(),
                 );
             }
-            pre_upload_stamp = snapshot.finish()?;
+            pre_upload_stamp = self.finish_and_keep_our_place(snapshot)?;
             let ltx_bytes = encode_ltx_entries_with_key(
                 LTX_FLAG_INCREMENTAL,
                 page_size as u32,
@@ -2488,7 +2515,7 @@ impl WalReplicator {
             if compute_hashes_in_full_path {
                 built_hashes = Some(all_chunk_hashes);
             }
-            pre_upload_stamp = snapshot.finish()?;
+            pre_upload_stamp = self.finish_and_keep_our_place(snapshot)?;
 
             let snapshot_key = chunks.first().map(|c| c.key.clone()).unwrap_or_default();
             let hot_page_ranges = if hotlist_enabled {
@@ -2647,8 +2674,12 @@ impl WalReplicator {
                 false,
             );
         }
-        if !checkpointed && self.last_wal_header.is_some() {
-            self.pin_or_advance_read_mark();
+        if !checkpointed {
+            if self.last_wal_header.is_some() {
+                self.pin_or_advance_read_mark();
+            } else {
+                self.release_read_mark();
+            }
         }
         let compacted = self.maybe_compact();
 
