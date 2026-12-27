@@ -512,8 +512,8 @@ fn mixed_history_skips_unmergeable_without_full_get_and_restores_every_point() {
         };
         let key = encrypted.then(|| EncryptionKey::from_bytes([0x3cu8; 32]));
 
-        let (commit_pages, pages_a) = make_sqlite_pages(20, "alpha");
-        let (commit_pages_b, pages_b) = make_sqlite_pages(20, "beta");
+        let (commit_pages, pages_a) = make_sqlite_pages(40, "alpha");
+        let (commit_pages_b, pages_b) = make_sqlite_pages(40, "beta");
         assert_eq!(commit_pages, commit_pages_b);
 
         let now_ms = Utc::now().timestamp_millis();
@@ -629,7 +629,7 @@ fn mixed_history_skips_unmergeable_without_full_get_and_restores_every_point() {
             )
             .unwrap();
             let rows = read_items(&out);
-            assert_eq!(rows.len(), 20, "txid {} row count mismatch", pt.txid);
+            assert_eq!(rows.len(), 40, "txid {} row count mismatch", pt.txid);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -4296,12 +4296,11 @@ const MAX_ROLLUP_MERGED_BYTES: usize = 16 * 1024 * 1024;
 /// cannot spike process RSS. (If a single valid incremental frame exceeds this cap, it is loaded
 /// alone as a 1-frame batch rather than skipped.)
 const MAX_ROLLUP_FETCH_BATCH_BYTES: usize = 16 * 1024 * 1024;
-/// Cap on a single tiny LTX object fetched inline during rollup header inspection (64 KiB).
-/// Any object larger than this (or of unknown size `0`) is inspected strictly via 64-byte Range GET.
-const MAX_ROLLUP_INLINE_OBJECT_BYTES: u64 = 64 * 1024;
-/// Cap on combined bytes of tiny (`<= MAX_ROLLUP_INLINE_OBJECT_BYTES`) LTX objects fetched inline
+/// Cap on combined bytes of tiny (`<= INLINE_LTX_MAX_BYTES`, 128 KiB) LTX objects fetched inline
 /// during header inspection so normal small L0 rollups cost 1 S3 GET per file (0 extra Range GETs)
-/// while total prefetched memory stays strictly bounded (`<= 4 MiB`).
+/// while total prefetched memory stays strictly bounded (`<= 4 MiB`). Any object larger than
+/// `INLINE_LTX_MAX_BYTES`, of unknown size `0`, or beyond this cap is inspected strictly via
+/// 64-byte Range GET.
 const MAX_ROLLUP_INLINE_PREFETCH_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_ROLLUP_WINDOWS_PER_PASS: usize = 4;
 const MAX_ROLLUP_WINDOWS_PER_PASS_BUCKETED: usize = 32;
@@ -4487,8 +4486,9 @@ fn fetch_ltx_header_only_store(
 /// (`0 < size <= INLINE_LTX_MAX_BYTES`, total `<= MAX_ROLLUP_INLINE_PREFETCH_BYTES`) already
 /// fetched in 1 GET so normal small L0 rollups never pay a second S3 GET or extra Range GETs.
 ///
-/// Any object `> 64 KiB`, of unknown size (`0`), or beyond the inline prefetch budget is read via
-/// a 64-byte Range GET ONLY — never downloading full snapshot or large-frame bodies up front.
+/// Any object `> INLINE_LTX_MAX_BYTES` (128 KiB), of unknown size (`0`), or beyond the inline
+/// prefetch budget is read via a 64-byte Range GET ONLY — never downloading full snapshot or
+/// large-frame bodies up front.
 ///
 /// Transient S3 read errors return `Err` so callers preserve the whole batch untouched (never
 /// treating a transient 503 as a group boundary that prematurely closes an open bucket). Corrupt
@@ -4508,7 +4508,7 @@ fn prefetch_rollup_headers(
         }
         let sz = object_sizes.get(k.as_str()).copied().unwrap_or(0);
         let use_inline = sz > 0
-            && sz <= MAX_ROLLUP_INLINE_OBJECT_BYTES
+            && sz <= INLINE_LTX_MAX_BYTES
             && inline_budget.saturating_add(sz) <= MAX_ROLLUP_INLINE_PREFETCH_BYTES;
         if use_inline {
             inline_budget = inline_budget.saturating_add(sz);
