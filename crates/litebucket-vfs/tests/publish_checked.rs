@@ -427,8 +427,11 @@ fn open_with(b: &Arc<Bucket>, key: Option<EncryptionKey>) -> Result<S3SqliteDb, 
 fn write_on(b: &Arc<Bucket>, key: Option<EncryptionKey>) {
     let _ = shred_prefix_with_store(dy(b), "br");
     let Ok(db) = open_with(b, key) else { return };
-    for _ in 0..4 {
+    for i in 0..4 {
         let _ = db.conn().execute("UPDATE t SET a = a + 1 WHERE id = 2", []);
+        if i == 1 {
+            let _ = db.compact(); // a cleanup keeps every commit that comes after the oldest snapshot
+        }
     }
     let _ = db.compact_and_gc();
 }
@@ -961,7 +964,12 @@ fn a_piece_that_was_promoted_long_ago_proves_nothing_and_stays() {
             let strike = move || {
                 let Some(b) = weak.upgrade() else { return };
                 let db = app(&b, "main", piece, 0, big.old_key());
-                (0..commits).for_each(|_| small_commit(&db));
+                for i in 0..commits {
+                    small_commit(&db);
+                    if i == 1 {
+                        db.compact().unwrap(); // a cleanup keeps every commit that comes after the oldest snapshot
+                    }
+                }
                 if cleans_up {
                     db.compact_and_gc().unwrap();
                 }

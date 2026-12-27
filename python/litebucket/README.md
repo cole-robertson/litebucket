@@ -108,7 +108,7 @@ app.add_middleware(WriteForwardingMiddleware, prefix="myapp/primary")
 
 The replicator runs in a small process of its own, `litebucket-worker`, and ends with your app. It never opens your database inside your app's process, because SQLite's locks would not survive that. If it dies, it is started again, and the status counts that in `worker_restarts`.
 
-An option without effect, for example a misspelled one, is named on stderr. `retain_hours` says how long commits stay in the bucket (7 days by default), but a restore usually reaches back only to the last compaction.
+An option without effect, for example a misspelled one, is named on stderr. `retain_hours` says how far back a restore reaches (7 days by default). After an upgrade from v0.8.1 or older, that period fills up from then on.
 
 The replicator refuses to upload a very small database (up to 64 pages, usually 256 KB) if its backup has at least 8 pages (usually 32 KB) and is more than four times as large. If the backup is a single upload, it also refuses a database of up to 16 pages that is only a little smaller. It says so on stderr. **Then stop your app at once.** The replicator looks again at every pass. As soon as the database has grown past one of these limits, at 65 pages at the latest, it's uploaded and replaces the backup without another word. A file that is replaced while the replicator runs isn't refused at all.
 

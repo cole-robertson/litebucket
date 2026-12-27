@@ -2592,7 +2592,8 @@ impl WalReplicator {
                     if target_txid > cur.as_ref().map_or(0, |m| m.snapshot_txid) {
                         manifest.life = cur.and_then(|m| m.life);
                         let body = serde_json::to_vec(&manifest).unwrap();
-                        let _ = self.store.put_if_match(&mkey, body, &existing.etag);
+                        let _ = crate::restore_base::keep(self.store.as_ref(), &mkey, &existing)
+                            .and_then(|()| self.store.put_if_match(&mkey, body, &existing.etag));
                     }
                 }
                 Err(S3Error::NotFound(_)) => {

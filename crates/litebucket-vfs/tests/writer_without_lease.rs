@@ -174,6 +174,9 @@ fn others_write(bucket: &Arc<Bucket>) {
     let (_, other) = start(bucket, without_a_lease());
     for i in 0..40 {
         insert(&other, &format!("other {i}")).unwrap();
+        if i == 4 {
+            other.compact().unwrap(); // a cleanup keeps every commit that comes after the oldest snapshot
+        }
     }
 }
 

@@ -129,6 +129,7 @@ CLOUD OBJECT STORAGE & OPTIONAL S3/R2 DURABILITY:
   and start it again afterwards. A running app can write its old database back over the new one, or show rows of
   both databases, and integrity_check doesn't find all of that. If the app runs v0.8.0 or older, stop it before a
   restore, too: it could write rows into the wrong table afterwards.
+  After shred, restore points of its branches that build on it are gone, too.
 
   Stop litebucket replicate, too, before you shred its backup. Otherwise it goes on and says OK, but the backup
   can't be restored any more. To get a good backup again as long as the live database file is there, stop it, run

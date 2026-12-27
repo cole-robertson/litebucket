@@ -991,9 +991,11 @@ fn empty_while_open(bucket: &Arc<Bucket>, app: &S3SqliteDb, sql: &str) {
     let mut o = opts(SyncMode::Strict, false);
     o.retain_txids = 1;
     let other = open(bucket, o);
-    for _ in 0..3 {
+    for _ in 0..2 {
         other.conn().execute_batch(A_COMMIT).unwrap();
     }
+    other.compact().unwrap(); // Cleanup deletes up to an older snapshot.
+    other.conn().execute_batch(A_COMMIT).unwrap();
     other.compact_and_gc().unwrap();
     drop(other);
     *bucket.empty_after_a_listing.lock().unwrap() = Some(std::thread::current().id());
