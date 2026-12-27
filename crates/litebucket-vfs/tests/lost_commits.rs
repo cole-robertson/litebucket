@@ -13,7 +13,7 @@ use litebucket_vfs::{
     S3SqliteDb, S3VfsOptions, SyncMode, VfsError, flush_all_open_dbs, flush_prefix, flush_staged_dbs,
     flush_staged_prefix_or_all, try_flush_all_open_dbs,
 };
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 
 const UP: u8 = 0;
 const DOWN: u8 = 1;
@@ -145,8 +145,9 @@ fn wait_until_lost(db: &S3SqliteDb) {
     assert_eq!(db.stats().staged_commits, 0, "the commit is gone");
 }
 
-/// `try_flush_all_open_dbs` also flushes the databases of tests that run at the same time.
-static ALL_DATABASES: Mutex<()> = Mutex::new(());
+/// `try_flush_all_open_dbs` also flushes the databases of tests that run at the same time. It can find a loss before they
+/// do. So whoever calls it writes, and all others read.
+static ALL_DATABASES: RwLock<()> = RwLock::new(());
 
 fn rows_in_bucket(bucket: &Arc<Bucket>, prefix: &str) -> Vec<i64> {
     let cold = S3SqliteDb::open_with_store(bucket.clone(), S3VfsOptions::new(prefix)).unwrap();
@@ -156,6 +157,7 @@ fn rows_in_bucket(bucket: &Arc<Bucket>, prefix: &str) -> Vec<i64> {
 
 #[test]
 fn flush_pragma_reports_a_commit_the_background_uploader_lost() {
+    let _others = ALL_DATABASES.read();
     let (bucket, prefix, db) = open("pragma");
     take_over(&bucket, &prefix);
     commit_and_lose(&db, 1);
@@ -172,6 +174,7 @@ fn flush_pragma_reports_a_commit_the_background_uploader_lost() {
 
 #[test]
 fn every_flush_by_handle_or_prefix_reports_it() {
+    let _others = ALL_DATABASES.read();
     type Flush = fn(&S3SqliteDb, &str) -> Result<(), VfsError>;
     let ways: [(&str, Flush); 5] = [
         ("handle", |db, _| db.flush().map(drop)),
@@ -196,7 +199,7 @@ fn every_flush_by_handle_or_prefix_reports_it() {
 
 #[test]
 fn shutdown_reports_it() {
-    let _alone = ALL_DATABASES.lock();
+    let _alone = ALL_DATABASES.write();
     let (bucket, prefix, db) = open("shutdown");
     take_over(&bucket, &prefix);
     commit_and_lose(&db, 1);
@@ -207,6 +210,7 @@ fn shutdown_reports_it() {
 
 #[test]
 fn each_thread_and_connection_answers_for_its_own_commit() {
+    let _others = ALL_DATABASES.read();
     let (bucket, prefix, db) = open("threads");
     let (safe, lost) = (db.open_pooled_conn().unwrap(), db.open_pooled_conn().unwrap());
     let (committed, wait_for_commit) = std::sync::mpsc::channel();
@@ -235,7 +239,7 @@ fn each_thread_and_connection_answers_for_its_own_commit() {
 
 #[test]
 fn a_thread_that_flushes_for_others_hears_of_a_loss_once() {
-    let _alone = ALL_DATABASES.lock();
+    let _alone = ALL_DATABASES.write();
     let (bucket, prefix, db) = open("other-thread");
     take_over(&bucket, &prefix);
     commit_and_lose(&db, 1);
@@ -249,6 +253,7 @@ fn a_thread_that_flushes_for_others_hears_of_a_loss_once() {
 
 #[test]
 fn the_next_transaction_is_only_about_itself() {
+    let _others = ALL_DATABASES.read();
     for flush in ["pragma", "handle"] {
         let (bucket, prefix, mut db) = open(&format!("recover-{flush}"));
         take_over(&bucket, &prefix);
@@ -305,7 +310,7 @@ fn a_later_commit_does_not_hide_a_lost_one() {
             Err(failed) => !failed.iter().any(|(p, _)| p == prefix),
         }),
     ];
-    let _alone = ALL_DATABASES.lock();
+    let _alone = ALL_DATABASES.write();
     let mut silent = Vec::new();
     for (i, (name, flush)) in ways.into_iter().enumerate() {
         let (bucket, prefix, mut db) = open(&format!("hidden-{i}"));
@@ -319,6 +324,7 @@ fn a_later_commit_does_not_hide_a_lost_one() {
 
 #[test]
 fn a_reported_loss_does_not_fail_a_later_commit() {
+    let _others = ALL_DATABASES.read();
     let (bucket, prefix, mut db) = open("old-loss");
     take_over(&bucket, &prefix);
     commit_and_lose(&db, 1);
@@ -371,7 +377,7 @@ fn nothing_but_a_report_ends_a_loss() {
         ("pragma", |db| db.conn().execute_batch("PRAGMA litebucket_flush;").is_ok()),
         ("handle", |db| db.flush().is_ok()),
     ];
-    let _alone = ALL_DATABASES.lock();
+    let _alone = ALL_DATABASES.write();
     let mut silent = Vec::new();
     for (i, (between_name, between)) in cases.into_iter().enumerate() {
         for (way, flush) in ways {
@@ -392,6 +398,7 @@ fn nothing_but_a_report_ends_a_loss() {
 /// A report covers what was committed before it, not the transaction that is still open.
 #[test]
 fn a_loss_after_the_report_is_reported_too() {
+    let _others = ALL_DATABASES.read();
     for way in ["pragma", "handle"] {
         let flush = |db: &S3SqliteDb| match way {
             "pragma" => db.conn().execute_batch("PRAGMA litebucket_flush;").map_err(VfsError::from),
@@ -414,6 +421,7 @@ fn a_loss_after_the_report_is_reported_too() {
 /// find the loss. It must neither get stuck on it nor use up the report.
 #[test]
 fn catching_up_works_after_a_loss_and_does_not_hide_it() {
+    let _others = ALL_DATABASES.read();
     for way in ["pragma", "handle"] {
         let flush = |db: &S3SqliteDb| match way {
             "pragma" => db.conn().execute_batch("PRAGMA litebucket_flush;").map_err(VfsError::from),
@@ -422,7 +430,8 @@ fn catching_up_works_after_a_loss_and_does_not_hide_it() {
         let (bucket, prefix, mut db) = open_with(&format!("catch-up-{way}"), 0); // nothing uploads by itself
         take_over(&bucket, &prefix);
         db.conn().execute("INSERT INTO t VALUES (1)", []).unwrap();
-        assert!(matches!(db.catch_up(), Err(VfsError::Fenced)), "{way}: it finds the loss");
+        let found = db.catch_up();
+        assert!(matches!(found, Err(VfsError::Fenced)), "{way}: it finds the loss, but got {found:?}");
         assert_eq!(db.catch_up().unwrap(), 1, "{way}: and then goes on");
         db.conn().execute("INSERT INTO t VALUES (2)", []).unwrap();
         db.catch_up().unwrap();
