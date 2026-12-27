@@ -15871,6 +15871,13 @@ unsafe extern "C" fn main_file_control(
                     return ffi::SQLITE_OK; // handled, so SQLite keeps its setting
                 }
             }
+            if name.eq_ignore_ascii_case("temp_store") && !unsafe { *az.add(2) }.is_null() {
+                let value = unsafe { CStr::from_ptr(*az.add(2)) }.to_string_lossy();
+                let files = value.eq_ignore_ascii_case("file") || value.starts_with('1'); // as SQLite reads it
+                if files && state.inner.lock().encryption_key.is_some() {
+                    TEMP_FILES_IN_MEMORY.store(2, Ordering::Release);
+                }
+            }
             if name.eq_ignore_ascii_case("litebucket_flush") || name.eq_ignore_ascii_case("s3ltx_flush") {
                 return match flush_connection(file as usize, &state.inner) {
                     // Return SQLITE_NOTFOUND on success so SQLite emits a clean 0-column no-op
@@ -16246,6 +16253,17 @@ unsafe fn is_litebucket_routed_path(z_name: *const c_char) -> bool {
         || registry().read().contains_key(name.as_ref())
 }
 
+/// SQLite doesn't say whose temp file it opens. So behind the router, all of them stay in memory once this process has
+/// an encrypted database (`1`), as they always do without the router. `2`: the app has asked for files, with
+/// `PRAGMA temp_store = FILE` on a connection to an encrypted one.
+static TEMP_FILES_IN_MEMORY: AtomicU8 = AtomicU8::new(0);
+
+fn keep_temp_files_in_memory(opened: &DbInner) {
+    if opened.encryption_key.is_some() {
+        let _ = TEMP_FILES_IN_MEMORY.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire);
+    }
+}
+
 unsafe extern "C" fn router_open(
     vfs: *mut ffi::sqlite3_vfs,
     z_name: *const c_char,
@@ -16253,22 +16271,8 @@ unsafe extern "C" fn router_open(
     flags: c_int,
     p_out_flags: *mut c_int,
 ) -> c_int {
-    /// SQLite doesn't say whose temp file it opens. So once this process has an encrypted database, all
-    /// of them stay in memory, as they do without the router.
-    static ENCRYPTED: AtomicBool = AtomicBool::new(false);
-    if unsafe { is_litebucket_routed_path(z_name) } {
-        let rc = unsafe { vfs_open(vfs, z_name, file, flags, p_out_flags) };
-        // An empty path and `:memory:` get a `MemFile`, which has no state.
-        if rc == ffi::SQLITE_OK && ptr::eq(unsafe { (*file).pMethods }, &raw const MAIN_IO_METHODS) {
-            // SAFETY: only an `S3MainFile` that opened has these methods, and then it has a state.
-            let state = unsafe { &*(*file.cast::<S3MainFile>()).state };
-            if state.inner.lock().encryption_key.is_some() {
-                ENCRYPTED.store(true, Ordering::Release);
-            }
-        }
-        return rc;
-    }
-    if z_name.is_null() && ENCRYPTED.load(Ordering::Acquire) {
+    let temp_in_memory = z_name.is_null() && TEMP_FILES_IN_MEMORY.load(Ordering::Acquire) == 1;
+    if temp_in_memory || unsafe { is_litebucket_routed_path(z_name) } {
         return unsafe { vfs_open(vfs, z_name, file, flags, p_out_flags) };
     }
     let parent = unsafe { (*vfs).pAppData as *mut ffi::sqlite3_vfs };
@@ -17234,7 +17238,11 @@ unsafe extern "C" fn vfs_open(
         if is_main && !z_name.is_null() {
             let name = unsafe { CStr::from_ptr(z_name) }.to_string_lossy();
             if let Some(state) = registry().read().get(name.as_ref()).cloned() {
-                let init_gen = state.inner.lock().pager_reset_gen;
+                let init_gen = {
+                    let g = state.inner.lock();
+                    keep_temp_files_in_memory(&g);
+                    g.pager_reset_gen
+                };
                 let f = unsafe { &mut *(file as *mut S3MainFile) };
                 f.base.pMethods = &MAIN_IO_METHODS;
                 f.state = Box::into_raw(Box::new(state));
@@ -17276,7 +17284,11 @@ unsafe extern "C" fn vfs_open(
                                 (flags & !ffi::SQLITE_OPEN_READWRITE) | ffi::SQLITE_OPEN_READONLY;
                         }
                     }
-                    let init_gen = state.inner.lock().pager_reset_gen;
+                    let init_gen = {
+                        let g = state.inner.lock();
+                        keep_temp_files_in_memory(&g);
+                        g.pager_reset_gen
+                    };
                     let f = unsafe { &mut *(file as *mut S3MainFile) };
                     f.base.pMethods = &MAIN_IO_METHODS;
                     f.state = Box::into_raw(Box::new(state));

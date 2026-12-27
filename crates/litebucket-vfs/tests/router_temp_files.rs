@@ -3,6 +3,7 @@
 #![cfg(target_os = "linux")]
 
 use std::collections::BTreeMap;
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 
@@ -84,14 +85,21 @@ impl BlockingObjectStore for Bucket {
 
 const MARKER: &str = "plaintext-marker-";
 
-/// Opens the database the way a driver without a VFS name does, and fills a temp table that is larger
-/// than SQLite's cache for it. Returns whether an open file of this process then contains its rows.
-fn rows_are_readable_on_disk(prefix: &str, key: Option<EncryptionKey>) -> bool {
+fn database(prefix: &str, key: Option<EncryptionKey>) -> S3SqliteDb {
     let mut o = S3VfsOptions::new(prefix);
     o.encryption_key = key;
     let db = S3SqliteDb::open_with_store(Arc::new(Bucket::default()), o).unwrap();
     db.conn().execute_batch("CREATE TABLE t(v TEXT)").unwrap();
-    let c = Connection::open(db.conn().path().unwrap()).unwrap();
+    db
+}
+
+fn key() -> Option<EncryptionKey> {
+    Some(EncryptionKey::from_bytes([7; 32]))
+}
+
+/// Fills a temp table that is larger than SQLite's cache for it. Returns whether an open file of this process then
+/// contains its rows.
+fn rows_are_readable_on_disk(c: &Connection) -> bool {
     c.execute_batch(&format!(
         "PRAGMA temp.cache_size = 5;
          CREATE TEMP TABLE secret AS
@@ -106,12 +114,63 @@ fn rows_are_readable_on_disk(prefix: &str, key: Option<EncryptionKey>) -> bool {
     })
 }
 
+/// Opened the way a driver without a VFS name does.
+fn connect(db: &S3SqliteDb) -> Connection {
+    Connection::open(db.conn().path().unwrap()).unwrap()
+}
+
+/// The process remembers that it has an encrypted database, so each case gets one of its own.
 #[test]
 fn temp_files_of_an_encrypted_database_never_reach_the_disk() {
+    for case in ["opened", "attached_to_a_local_database", "the_app_asks_for_files"] {
+        let run = Command::new(std::env::current_exe().unwrap()).args(["--exact", case, "--ignored"]).output().unwrap();
+        let out = String::from_utf8_lossy(&run.stdout);
+        assert!(run.status.success() && out.contains("1 passed"), "{case}: {out}{}", String::from_utf8_lossy(&run.stderr));
+    }
+}
+
+#[test]
+#[ignore = "runs in a process of its own"]
+fn opened() {
     register_router_default_vfs();
     // Without a key they do, which shows that the search finds them.
-    assert!(rows_are_readable_on_disk("plain", None));
-    assert!(!rows_are_readable_on_disk("secret", Some(EncryptionKey::from_bytes([7; 32]))));
+    let plain = database("plain", None);
+    assert!(rows_are_readable_on_disk(&connect(&plain)));
+    let secret = database("secret", key());
+    assert!(!rows_are_readable_on_disk(&connect(&secret)));
+    // Also next to it, because SQLite doesn't say whose file it opens.
+    assert!(!rows_are_readable_on_disk(&connect(&plain)));
+}
+
+/// With a VFS name in its address, the encrypted database doesn't go through the router.
+#[test]
+#[ignore = "runs in a process of its own"]
+fn attached_to_a_local_database() {
+    register_router_default_vfs();
+    let secret = database("secret", key());
+    let file = std::env::temp_dir().join(format!("router-temp-files-{}.sqlite3", std::process::id()));
+    let c = Connection::open(&file).unwrap();
+    c.execute("ATTACH ? AS s", [format!("file:{}?vfs=litebucket", secret.conn().path().unwrap())]).unwrap();
+    assert!(!rows_are_readable_on_disk(&c));
+    let _ = std::fs::remove_file(file);
+}
+
+/// The app's own choice wins, on a connection to the encrypted database.
+#[test]
+#[ignore = "runs in a process of its own"]
+fn the_app_asks_for_files() {
+    register_router_default_vfs();
+    let (plain, secret) = (database("plain", None), database("secret", key()));
+    for (db, sql, readable) in [
+        (&plain, "PRAGMA temp_store = FILE", false),
+        (&secret, "PRAGMA temp_store = MEMORY; PRAGMA temp_store = 0", false),
+        (&secret, "PRAGMA temp_store = FILE", true),
+        (&secret, "", true),
+    ] {
+        let c = connect(db);
+        c.execute_batch(sql).unwrap();
+        assert_eq!(rows_are_readable_on_disk(&c), readable, "{sql:?} on {:?}", c.path());
+    }
 }
 
 /// The router's own names, but the database is in memory: there is no bucket and no key.
