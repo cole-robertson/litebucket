@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use litebucket_cas::*;
-use litebucket_vfs::{S3SqliteDb, S3VfsOptions, VfsError, list_ltx_history_with_store};
+use litebucket_vfs::{S3SqliteDb, SharedRamCache, S3VfsOptions, VfsError, list_ltx_history_with_store};
 use parking_lot::Mutex;
 
 type Hook = Box<dyn FnOnce() + Send>;
@@ -23,6 +23,8 @@ struct Bucket {
     lists: AtomicUsize,
     list_hook: Mutex<Option<(usize, Hook)>>,
     frame_hook: Mutex<Option<Hook>>,
+    /// Runs once a commit is there, before whoever has uploaded it hears of that.
+    uploaded_hook: Mutex<Option<Hook>>,
 }
 
 impl Bucket {
@@ -73,7 +75,10 @@ impl BlockingObjectStore for Bucket {
         if self.objects.lock().contains_key(key) {
             return Err(S3Error::PreconditionFailed(key.into()));
         }
-        Ok(self.put(key, body))
+        let etag = self.put(key, body);
+        let hook = self.uploaded_hook.lock().take_if(|_| key.contains("/ltx/"));
+        hook.into_iter().for_each(|run| run());
+        Ok(etag)
     }
     fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error> {
         if self.objects.lock().get(key).is_none_or(|(_, e)| e != etag) {
@@ -283,4 +288,423 @@ fn a_cleanup_does_not_fail_the_history() {
     let history = list().unwrap();
     assert!(bucket.hooks_ran());
     assert_eq!(history.last().unwrap().txid, 21);
+}
+
+/// `a.n + b.n` is 100 in every version. No commit is large enough for chunks of its own.
+fn accounts(db: &S3SqliteDb) {
+    db.conn()
+        .execute_batch(
+            "CREATE TABLE a (n INT, pad BLOB); INSERT INTO a VALUES (100, randomblob(3000));
+             CREATE TABLE b (n INT, pad BLOB); INSERT INTO b VALUES (0, randomblob(3000));
+             CREATE TABLE f (id INTEGER PRIMARY KEY, pad BLOB);",
+        )
+        .unwrap();
+    for _ in 0..20 {
+        db.conn().execute("INSERT INTO f (pad) VALUES (randomblob(3000))", []).unwrap();
+    }
+}
+
+/// Another process moves 30 from one to the other, and cleans up all uploads from before that.
+fn transfer_and_clean_up(bucket: &Arc<Bucket>) {
+    let other = open(bucket, |o| (o.snapshot_chunk_pages, o.retain_txids) = (16, 1)).unwrap();
+    other.compact().unwrap(); // Cleanup deletes up to an older snapshot.
+    other.conn().execute_batch("BEGIN IMMEDIATE; UPDATE a SET n = n - 30; UPDATE b SET n = n + 30; COMMIT").unwrap();
+    other.compact_and_gc().unwrap();
+}
+
+/// One connection is in the middle of a transaction, and has found everything in SQLite's own cache so far. Another one
+/// begins to read. Other databases share the memory cache, so page 1 isn't there any more, nor in the bucket.
+#[test]
+fn nobody_loads_a_newer_version_under_a_transaction() {
+    let mut wrong = Vec::new();
+    for refresh in [false, true] {
+        let bucket = Arc::new(Bucket::default());
+        let memory = SharedRamCache::new(64 * 4096);
+        let set = |o: &mut S3VfsOptions| {
+            (o.retain_txids, o.snapshot_chunk_pages, o.compact_every_txids) = (1_000, 16, 0);
+            (o.shared_ram_cache, o.disk_cache_bytes) = (Some(memory.clone()), 0);
+            (o.auto_refresh_on_lock, o.refresh_interval_ms) = (refresh, 0);
+        };
+        let app = open(&bucket, set).unwrap();
+        accounts(&app);
+        let (reader, second) = (app.open_pooled_conn().unwrap(), app.open_pooled_conn().unwrap());
+        let n = |c: &rusqlite::Connection, table: &str| {
+            c.query_row(&format!("SELECT n FROM {table}"), [], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())
+        };
+        assert_eq!(n(&reader, "a"), Ok(100)); // now it is in SQLite's own cache
+        reader.execute_batch("BEGIN").unwrap();
+        let a = n(&reader, "a").unwrap();
+        transfer_and_clean_up(&bucket);
+        let tenants: Vec<_> = (0..8)
+            .map(|tenant| {
+                let db = open(&Arc::new(Bucket::default()), |o| {
+                    set(o);
+                    o.prefix = format!("tenant-{tenant}");
+                });
+                db.inspect(accounts).unwrap()
+            })
+            .collect();
+        assert_eq!(app.stats().cached_pages, 0, "the others need the memory");
+        let other = (n(&second, "a"), n(&second, "b"));
+        let b = n(&reader, "b");
+        println!("refresh {refresh}: a = {a}, b = {b:?}; the second connection reads {other:?}");
+        if b.as_ref().is_ok_and(|b| a + b != 100) {
+            wrong.push(format!("refresh {refresh}: a = {a} and b = {b:?} in one transaction"));
+        }
+        let _ = reader.execute_batch("COMMIT");
+        drop(tenants);
+        // Once nobody is in the middle of anything, everybody can go on.
+        for c in [&reader, &second] {
+            let now = (n(c, "a"), n(c, "b"));
+            if !matches!(now, (Ok(a), Ok(b)) if a + b == 100) {
+                wrong.push(format!("refresh {refresh}: afterwards {now:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Several begin at the same moment, and what they need first is gone. None of them has read anything yet, so the first
+/// one loads the newer version, and all go on. If each of them waited for the others, none would ever get through under
+/// load.
+#[test]
+fn those_who_begin_together_all_get_the_newer_version() {
+    for refresh in [false, true] {
+        let bucket = Arc::new(Bucket::default());
+        let memory = SharedRamCache::new(64 * 4096);
+        let set = |o: &mut S3VfsOptions| {
+            (o.retain_txids, o.snapshot_chunk_pages, o.compact_every_txids) = (1_000, 16, 0);
+            (o.shared_ram_cache, o.disk_cache_bytes) = (Some(memory.clone()), 0);
+            (o.auto_refresh_on_lock, o.refresh_interval_ms) = (refresh, 60_000);
+        };
+        let app = open(&bucket, set).unwrap();
+        accounts(&app);
+        let sum = |c: &rusqlite::Connection| {
+            c.query_row("SELECT (SELECT n FROM a) || '+' || (SELECT n FROM b)", [], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())
+        };
+        let (first, second) = (app.open_pooled_conn().unwrap(), app.open_pooled_conn().unwrap());
+        assert_eq!((sum(&first), sum(&second)), (Ok("100+0".into()), Ok("100+0".into())));
+        transfer_and_clean_up(&bucket);
+        let tenants: Vec<_> = (0..8)
+            .map(|tenant| {
+                let db = open(&Arc::new(Bucket::default()), |o| {
+                    set(o);
+                    o.prefix = format!("tenant-{tenant}");
+                });
+                db.inspect(accounts).unwrap()
+            })
+            .collect();
+        assert_eq!(app.stats().cached_pages, 0, "the others need the memory");
+        // While the first one waits for the answer to its first request, the second one begins.
+        let (began, begins) = std::sync::mpsc::channel();
+        let meanwhile = std::thread::spawn(move || {
+            begins.recv().unwrap();
+            second.query_row("SELECT n FROM b", [], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())
+        });
+        bucket.on_frame(move || {
+            began.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+        });
+        let now = sum(&first);
+        assert!(bucket.hooks_ran(), "it has asked for nothing");
+        assert_eq!((meanwhile.join().unwrap(), now), (Ok(30), Ok("70+30".into())), "refresh {refresh}");
+        drop(tenants);
+    }
+}
+
+/// `write_with_retry` was too late, and tries again on the newer version. Another connection is in the middle of a
+/// transaction: it must not get into that version, and least of all write something that comes from both.
+#[test]
+fn a_second_try_waits_for_open_transactions() {
+    let bucket = Arc::new(Bucket::default());
+    let memory = SharedRamCache::new(64 * 4096);
+    let set = |o: &mut S3VfsOptions| {
+        (o.retain_txids, o.snapshot_chunk_pages, o.compact_every_txids) = (1_000, 16, 0);
+        (o.shared_ram_cache, o.disk_cache_bytes) = (Some(memory.clone()), 0);
+    };
+    let mut app = open(&bucket, set).unwrap();
+    accounts(&app);
+    app = open(&bucket, set).unwrap(); // nothing is in SQLite's cache
+    app.conn().busy_timeout(Duration::from_secs(10)).unwrap();
+    let mut reader = Some(app.open_pooled_conn().unwrap());
+    let n = |c: &rusqlite::Connection, table: &str| c.query_row(&format!("SELECT n FROM {table}"), [], |r| r.get::<_, i64>(0));
+    assert_eq!(n(reader.as_ref().unwrap(), "a").unwrap(), 100);
+    let (mut reading, mut tenants) = (None, Vec::new());
+    let mut tries = 0;
+    let done = app.write_with_retry(5, |c| {
+        tries += 1;
+        if let Some(reader) = reader.take() {
+            reader.execute_batch("BEGIN").unwrap();
+            let a = n(&reader, "a").unwrap(); // from SQLite's own cache
+            transfer_and_clean_up(&bucket);
+            for tenant in 0..8 {
+                let db = open(&Arc::new(Bucket::default()), |o| {
+                    set(o);
+                    o.prefix = format!("tenant-{tenant}");
+                });
+                tenants.push(db.inspect(accounts).unwrap()); // the others need the memory
+            }
+            reading = Some(std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(500)); // the other one tries again by now, if it doesn't wait
+                let b = n(&reader, "b").map_err(|e| e.to_string());
+                let _ = reader.execute_batch("COMMIT");
+                (a, b)
+            }));
+        }
+        let b = n(c, "b")?;
+        c.execute("UPDATE b SET n = ?1", [b + 1])
+    });
+    let (a, b) = reading.unwrap().join().unwrap();
+    assert!(tries > 1, "the first one was in time");
+    assert!(b == Ok(0) || b.is_err(), "a = {a} and b = {b:?} in one transaction; the write said {done:?} after {tries} tries");
+    done.unwrap();
+    assert_eq!((n(app.conn(), "a").unwrap(), n(app.conn(), "b").unwrap()), (70, 31));
+}
+
+/// Another connection has a transaction open and forgets about it. Catching up waits for it for five seconds, and then
+/// says so. Everything else goes on.
+#[test]
+fn catching_up_does_not_wait_forever() {
+    let bucket = Arc::new(Bucket::default());
+    let mut app = open(&bucket, |_| ()).unwrap();
+    accounts(&app);
+    let reader = app.open_pooled_conn().unwrap();
+    let n = |c: &rusqlite::Connection| c.query_row("SELECT n FROM a", [], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string());
+    reader.execute_batch("BEGIN").unwrap();
+    assert_eq!(n(&reader), Ok(100));
+    app.conn().busy_timeout(Duration::from_millis(300)).unwrap();
+    let (said, says) = std::sync::mpsc::channel();
+    let waiting = std::thread::spawn(move || {
+        let insert = |c: &rusqlite::Connection| c.execute("INSERT INTO f (pad) VALUES (randomblob(10))", []);
+        said.send((app.catch_up().map_err(|e| e.to_string()), app.write_with_retry(3, insert).map_err(|e| e.to_string()))).unwrap();
+        app
+    });
+    let got = says.recv_timeout(Duration::from_secs(60)).expect("it waits forever");
+    let busy = |e: &String| e.contains("another connection reads");
+    assert!(matches!(&got, (Err(a), Err(b)) if busy(a) && busy(b)), "{got:?}");
+    let mut app = waiting.join().unwrap();
+    assert_eq!((n(&reader), n(app.conn())), (Ok(100), Ok(100)));
+    reader.execute_batch("COMMIT").unwrap();
+    app.catch_up().unwrap();
+    app.write_with_retry(3, |c| c.execute("INSERT INTO f (pad) VALUES (randomblob(10))", [])).unwrap();
+}
+
+/// A `COMMIT` is in the bucket, but its answer is slow. Meanwhile another process commits on top of it, and this one
+/// catches up. Then the answer must not set this process back to the version of that commit.
+#[test]
+fn a_late_answer_does_not_bring_back_an_older_version() {
+    let mut wrong = Vec::new();
+    for large in [false, true] {
+        for clean_up in [false, true] {
+            let bucket = Arc::new(Bucket::default());
+            let mut app = open(&bucket, |o| (o.retain_txids, o.snapshot_chunk_pages, o.compact_every_txids) = (1_000, 16, 0)).unwrap();
+            accounts(&app);
+            let (writer, second) = (app.open_pooled_conn().unwrap(), app.open_pooled_conn().unwrap());
+            let state = |c: &rusqlite::Connection| {
+                let sql = "SELECT (SELECT n FROM a) || ' ' || (SELECT n FROM b) || ' ' || (SELECT count(*) || ' ' || sum(length(pad)) FROM f) || ' '
+                           || (SELECT group_concat(integrity_check) FROM pragma_integrity_check)";
+                c.query_row(sql, [], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())
+            };
+            assert_eq!(state(&second).unwrap(), "100 0 20 60000 ok");
+            let (there, is_there) = std::sync::mpsc::channel();
+            let (answer, answered) = std::sync::mpsc::channel::<()>();
+            *bucket.uploaded_hook.lock() = Some(Box::new(move || {
+                there.send(()).unwrap();
+                answered.recv().unwrap();
+            }));
+            let rows = if large { 100 } else { 1 };
+            let commit = std::thread::spawn(move || {
+                let sql = format!(
+                    "BEGIN; UPDATE a SET n = n - 10; UPDATE b SET n = n + 10;
+                     WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {rows}) INSERT INTO f (pad) SELECT randomblob(3000) FROM n; COMMIT"
+                );
+                (writer.execute_batch(&sql).map_err(|e| e.to_string()), writer)
+            });
+            is_there.recv_timeout(Duration::from_secs(20)).unwrap();
+            if clean_up {
+                transfer_and_clean_up(&bucket);
+            } else {
+                open(&bucket, |_| ()).unwrap().conn().execute_batch("BEGIN; UPDATE a SET n = n - 30; UPDATE b SET n = n + 30; COMMIT").unwrap();
+            }
+            let caught_up = app.catch_up().map_err(|e| e.to_string());
+            answer.send(()).unwrap();
+            let (committed, writer) = commit.join().unwrap();
+            let in_bucket = |bucket| state(open(bucket, |_| ()).unwrap().conn());
+            let truth = in_bucket(&bucket);
+            let what = format!("large {large}, clean up {clean_up}: catch_up {caught_up:?}, COMMIT {committed:?}");
+            println!("{what}; {truth:?}");
+            assert_eq!(truth, Ok(format!("60 40 {} {} ok", 20 + rows, (20 + rows) * 3000)));
+            if !writer.is_autocommit() {
+                writer.execute_batch("ROLLBACK").unwrap();
+            }
+            let now = [state(&second), state(&writer), state(app.conn())];
+            // If the others have cleaned up its file, nobody can prove any more that the commit is a part of the history.
+            let unclear = clean_up && committed.is_err();
+            if (committed.is_err() && !unclear) || now.iter().any(|now| *now != truth) {
+                wrong.push(format!("{what}, now {now:?} instead of {truth:?}"));
+            }
+            // And the next one is made on top of both.
+            let sql = "BEGIN IMMEDIATE; UPDATE a SET n = n + 1; UPDATE b SET n = n - 1; COMMIT";
+            if unclear {
+                app.catch_up().unwrap(); // as always after a refused one
+            }
+            let next = writer.execute_batch(sql);
+            let now = [state(&second), state(&writer), in_bucket(&bucket)];
+            if next.is_err() || now.iter().any(|now| !now.as_ref().is_ok_and(|now| now.starts_with("61 39 ") && now.ends_with(" ok"))) {
+                wrong.push(format!("{what}, then {next:?} and {now:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// SQLite reads page 1 again only when a transaction begins. Not in the middle of one either, if it has next to no cache,
+/// or has to give it away: then somebody who was left behind would pass for one who has just begun.
+#[test]
+fn page_1_is_not_read_again_in_the_middle() {
+    let mut wrong = Vec::new();
+    let mut refused = 0;
+    for cache in ["cache_size = 1000", "cache_size = 1", "cache_size = 0", "mmap_size = 100000000"] {
+        for between in ["SELECT 1", "PRAGMA shrink_memory", "PRAGMA schema_version", "SELECT count(*) FROM sqlite_schema", "PRAGMA integrity_check", "SAVEPOINT s; ROLLBACK TO s"] {
+            for after in [false, true] {
+                let bucket = Arc::new(Bucket::default());
+                let memory = SharedRamCache::new(64 * 4096);
+                let set = |o: &mut S3VfsOptions| {
+                    (o.retain_txids, o.snapshot_chunk_pages, o.compact_every_txids) = (1_000, 16, 0);
+                    (o.shared_ram_cache, o.disk_cache_bytes) = (Some(memory.clone()), 0);
+                };
+                let app = open(&bucket, set).unwrap();
+                accounts(&app);
+                let (reader, second) = (app.open_pooled_conn().unwrap(), app.open_pooled_conn().unwrap());
+                let n = |c: &rusqlite::Connection, table: &str| {
+                    c.query_row(&format!("SELECT n FROM {table}"), [], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())
+                };
+                let run = |sql: &str| {
+                    for sql in sql.split(';') {
+                        let mut statement = reader.prepare(sql).unwrap();
+                        let mut rows = statement.query([]).unwrap();
+                        while let Ok(Some(_)) = rows.next() {}
+                    }
+                };
+                run(&format!("PRAGMA {cache}"));
+                n(&reader, "a").unwrap();
+                reader.execute_batch("BEGIN").unwrap();
+                let a = n(&reader, "a").unwrap();
+                if !after {
+                    run(between);
+                }
+                transfer_and_clean_up(&bucket);
+                let _tenants: Vec<_> = (0..8)
+                    .map(|tenant| {
+                        let db = open(&Arc::new(Bucket::default()), |o| {
+                            set(o);
+                            o.prefix = format!("tenant-{tenant}");
+                        });
+                        db.inspect(accounts).unwrap()
+                    })
+                    .collect();
+                let other = n(&second, "b");
+                if after {
+                    run(between);
+                }
+                // An error ends the transaction, and what comes next is a new one.
+                let ended = reader.is_autocommit();
+                let b = n(&reader, "b");
+                refused += usize::from(ended || b.is_err());
+                if !ended && b.as_ref().is_ok_and(|b| a + b != 100) {
+                    wrong.push(format!("{cache}, {between}, after {after}: a = {a}, second reads {other:?}, b = {b:?}"));
+                }
+                let _ = reader.execute_batch("ROLLBACK");
+                assert_eq!((n(&reader, "a"), n(&reader, "b")), (Ok(70), Ok(30)), "afterwards");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(refused > 10, "only {refused}");
+}
+
+/// A statement can go on after its transaction has lost the write lock with `ROLLBACK`. It must not read on in the version
+/// that was loaded meanwhile, also if that is in memory.
+#[test]
+fn a_statement_that_goes_on_after_rollback_reads_one_version() {
+    let mut wrong = Vec::new();
+    for end in ["COMMIT", "ROLLBACK"] {
+        for in_memory in [false, true] {
+            let bucket = Arc::new(Bucket::default());
+            let mut app = open(&bucket, |o| (o.retain_txids, o.snapshot_chunk_pages, o.compact_every_txids) = (1_000, 16, 0)).unwrap();
+            accounts(&app);
+            let (writer, second) = (app.open_pooled_conn().unwrap(), app.open_pooled_conn().unwrap());
+            let both = "SELECT n FROM a UNION ALL SELECT n FROM b";
+            writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let mut statement = writer.prepare(both).unwrap();
+            let mut rows = statement.query([]).unwrap();
+            let a: i64 = rows.next().unwrap().unwrap().get(0).unwrap();
+            transfer_and_clean_up(&bucket);
+            app.catch_up().unwrap();
+            let ended = writer.execute_batch(end).map_err(|e| e.to_string());
+            if in_memory {
+                let now: Vec<i64> = second.prepare(both).unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+                assert_eq!(now, [70, 30]);
+            }
+            let b = rows.next().map(|row| row.unwrap().get::<_, i64>(0).unwrap()).map_err(|e| e.to_string());
+            if b.as_ref().is_ok_and(|b| a + b != 100) {
+                wrong.push(format!("{end} {ended:?}, in memory {in_memory}: one statement reads {a} and {b:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The late answer is for a commit that makes the database smaller. SQLite then also cuts the file, but others have written
+/// on top of it meanwhile, and made it larger again.
+#[test]
+fn a_late_answer_to_vacuum() {
+    let bucket = Arc::new(Bucket::default());
+    let mut app = open(&bucket, |o| (o.retain_txids, o.snapshot_chunk_pages, o.compact_every_txids) = (1_000, 1_000, 0)).unwrap();
+    accounts(&app);
+    app.conn().execute_batch("DELETE FROM f WHERE id > 2").unwrap();
+    let (writer, second) = (app.open_pooled_conn().unwrap(), app.open_pooled_conn().unwrap());
+    let (there, is_there) = std::sync::mpsc::channel();
+    let (answer, answered) = std::sync::mpsc::channel::<()>();
+    *bucket.uploaded_hook.lock() = Some(Box::new(move || {
+        there.send(()).unwrap();
+        answered.recv().unwrap();
+    }));
+    let vacuum = std::thread::spawn(move || (writer.execute_batch("VACUUM").map_err(|e| e.to_string()), writer));
+    is_there.recv_timeout(Duration::from_secs(20)).unwrap();
+    let more = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 40) INSERT INTO f (pad) SELECT randomblob(3000) FROM n";
+    open(&bucket, |_| ()).unwrap().conn().execute_batch(more).unwrap();
+    assert!(app.catch_up().unwrap() > 0);
+    answer.send(()).unwrap();
+    let (done, writer) = vacuum.join().unwrap();
+    assert_eq!(done, Ok(()), "it is in the bucket");
+    let state = |c: &rusqlite::Connection| {
+        let sql = "SELECT count(*) || ' ' || sum(length(pad)) || ' ' || (SELECT group_concat(integrity_check) FROM pragma_integrity_check) FROM f";
+        c.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap()
+    };
+    for c in [&second, &writer, open(&bucket, |_| ()).unwrap().conn()] {
+        assert_eq!(state(c), "42 126000 ok");
+    }
+    writer.execute_batch("INSERT INTO f (pad) VALUES (randomblob(3000))").unwrap();
+    for c in [&second, &writer, open(&bucket, |_| ()).unwrap().conn()] {
+        assert_eq!(state(c), "43 129000 ok");
+    }
+}
+
+/// A handle has no `busy_timeout` by default. Somebody who only reads for a moment is waited for all the same.
+#[test]
+fn catching_up_waits_for_a_short_query() {
+    let bucket = Arc::new(Bucket::default());
+    let mut app = open(&bucket, |_| ()).unwrap();
+    accounts(&app);
+    for _ in 0..3 {
+        let reader = app.open_pooled_conn().unwrap();
+        reader.execute_batch("BEGIN; SELECT * FROM a").unwrap();
+        let reading = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            reader.execute_batch("COMMIT").unwrap();
+        });
+        app.write_with_retry(3, |c| c.execute("INSERT INTO f (pad) VALUES (x'00')", [])).unwrap();
+        reading.join().unwrap();
+    }
 }
