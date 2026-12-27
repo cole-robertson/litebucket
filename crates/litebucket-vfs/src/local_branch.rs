@@ -522,6 +522,20 @@ impl LocalBranchRepo {
         self.catalog_dir.join("branches")
     }
 
+    /// Never the path in the catalog: that is where the branch was created. If somebody has copied the folder since,
+    /// it is the original's file, and if they have moved it, there is none. Only v0.8.1 and older use that one.
+    fn branch_file(&self, name: &str) -> PathBuf {
+        if name == "main" {
+            return self.main_path.clone();
+        }
+        self.branches_dir().join(format!("{name}.sqlite3"))
+    }
+
+    /// Not the one in the catalog either, see [`Self::branch_file`].
+    fn revision_file(&self, rev_id: &str) -> PathBuf {
+        self.revisions_dir().join(format!("{rev_id}.sqlite3"))
+    }
+
     fn open_catalog(&self) -> Result<Connection, VfsError> {
         let conn = Connection::open(self.catalog_db_path())?;
         conn.busy_timeout(Duration::from_secs(10))?;
@@ -664,7 +678,7 @@ impl LocalBranchRepo {
 
         let db_id = uuid::Uuid::new_v4().to_string();
         let rev_id = new_rev_id();
-        let snap_path = repo.revisions_dir().join(format!("{rev_id}.sqlite3"));
+        let snap_path = repo.revision_file(&rev_id);
         let (strategy, bytes_copied) = capture_consistent_snapshot(&main_path, &snap_path)?;
         check_new_snapshot(&snap_path)?;
         let sha256 = stream_sha256_file(&snap_path)?;
@@ -752,14 +766,14 @@ impl LocalBranchRepo {
     /// Resolve the live filesystem path of a branch (`"main"` or any active branch name).
     pub fn branch_path(&self, branch_name: &str) -> Result<PathBuf, VfsError> {
         let cat = self.open_catalog()?;
-        let p: Option<String> = cat
+        let name: Option<String> = cat
             .query_row(
-                "SELECT path FROM branches WHERE name = ?1 AND status = 'active'",
+                "SELECT name FROM branches WHERE name = ?1 AND status = 'active'",
                 params![branch_name],
                 |r| r.get(0),
             )
             .optional()?;
-        p.map(PathBuf::from).ok_or_else(|| {
+        name.map(|name| self.branch_file(&name)).ok_or_else(|| {
             VfsError::S3(S3Error::NotFound(format!(
                 "local branch '{branch_name}' not found"
             )))
@@ -782,11 +796,11 @@ impl LocalBranchRepo {
         label: Option<&str>,
     ) -> Result<LocalRevisionInfo, VfsError> {
         let cat = self.open_catalog()?;
-        let (br_path_str, prev_head, created_at_ms): (String, String, i64) = cat
+        let (prev_head, created_at_ms): (String, i64) = cat
             .query_row(
-                "SELECT path, head_rev_id, created_at_ms FROM branches WHERE name = ?1 AND status = 'active'",
+                "SELECT head_rev_id, created_at_ms FROM branches WHERE name = ?1 AND status = 'active'",
                 params![branch_name],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?
             .ok_or_else(|| {
@@ -796,9 +810,9 @@ impl LocalBranchRepo {
             })?;
 
         let rev_id = new_rev_id();
-        let snap_path = self.revisions_dir().join(format!("{rev_id}.sqlite3"));
+        let snap_path = self.revision_file(&rev_id);
         let (strategy, bytes_copied) =
-            self.capture_branch_snapshot(Path::new(&br_path_str), &snap_path, true)?;
+            self.capture_branch_snapshot(&self.branch_file(branch_name), &snap_path, true)?;
         let sha256 = stream_sha256_file(&snap_path)?;
         let now_ms = Utc::now().timestamp_millis();
 
@@ -868,11 +882,11 @@ impl LocalBranchRepo {
         label: Option<&str>,
     ) -> Result<(LocalRevisionInfo, PageMerkleIndex, PageMerkleStats), VfsError> {
         let cat = self.open_catalog()?;
-        let (br_path_str, prev_head, created_at_ms): (String, String, i64) = cat
+        let (prev_head, created_at_ms): (String, i64) = cat
             .query_row(
-                "SELECT path, head_rev_id, created_at_ms FROM branches WHERE name = ?1 AND status = 'active'",
+                "SELECT head_rev_id, created_at_ms FROM branches WHERE name = ?1 AND status = 'active'",
                 params![branch_name],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?
             .ok_or_else(|| {
@@ -880,27 +894,19 @@ impl LocalBranchRepo {
                     "local branch '{branch_name}' not found"
                 )))
             })?;
-        let parent_snap_path: Option<String> = cat
-            .query_row(
-                "SELECT snapshot_path FROM revisions WHERE rev_id = ?1",
-                params![prev_head],
-                |r| r.get(0),
-            )
-            .optional()?;
-
         let rev_id = new_rev_id();
-        let snap_path = self.revisions_dir().join(format!("{rev_id}.sqlite3"));
+        let snap_path = self.revision_file(&rev_id);
         let (strategy, bytes_copied) =
-            self.capture_branch_snapshot(Path::new(&br_path_str), &snap_path, true)?;
+            self.capture_branch_snapshot(&self.branch_file(branch_name), &snap_path, true)?;
 
         // raw open: not a database.
         let parent_merkle_path = self.revisions_dir().join(format!("{prev_head}.merkle.json"));
-        let (merkle, stats) = if let (Some(p_snap), Ok(raw)) =
-            (parent_snap_path.as_deref(), fs::read(&parent_merkle_path))
+        let parent_snap_path = self.revision_file(&prev_head);
+        let (merkle, stats) = if let Ok(raw) = fs::read(&parent_merkle_path)
             && let Ok(parent_idx) = serde_json::from_slice::<PageMerkleIndex>(&raw)
-            && Path::new(p_snap).exists()
+            && parent_snap_path.exists()
         {
-            PageMerkleIndex::compute_incremental(Path::new(p_snap), &snap_path, &parent_idx)?
+            PageMerkleIndex::compute_incremental(&parent_snap_path, &snap_path, &parent_idx)?
         } else {
             PageMerkleIndex::compute_full(&snap_path)?
         };
@@ -991,7 +997,7 @@ impl LocalBranchRepo {
                 )))
             })?;
         let rev_id = new_rev_id();
-        let snap_path = self.revisions_dir().join(format!("{rev_id}.sqlite3"));
+        let snap_path = self.revision_file(&rev_id);
         let (strategy, bytes_copied) =
             capture_consistent_snapshot_with_conn(br_path, conn, &snap_path, true, false)?;
         let sha256 = stream_sha256_file(&snap_path)?;
@@ -1135,7 +1141,7 @@ impl LocalBranchRepo {
     ) -> Result<LocalBranchInfo, VfsError> {
         // Fork the writable branch file directly from the immutable base snapshot (instant reflink
         // on APFS/Btrfs/XFS with 0 bytes copied, or fast clean copy on ext4!).
-        let dst_path = self.branches_dir().join(format!("{clean}.sqlite3"));
+        let dst_path = self.branch_file(clean);
         let (copy, strategy, bytes_copied) =
             clone_immutable_snapshot_to_writable(Path::new(&base_rev.snapshot_path), &self.branches_dir())?;
 
@@ -1194,50 +1200,52 @@ impl LocalBranchRepo {
     pub fn list_branches(&self) -> Result<Vec<LocalBranchInfo>, VfsError> {
         let cat = self.open_catalog()?;
         let mut stmt = cat.prepare(
-            "SELECT name, path, parent_branch, fork_rev_id, head_rev_id, strategy, bytes_copied, ttl_secs, expires_at_ms, created_at_ms, status
+            "SELECT name, parent_branch, fork_rev_id, head_rev_id, strategy, bytes_copied, ttl_secs, expires_at_ms, created_at_ms, status
              FROM branches WHERE status = 'active' ORDER BY CASE WHEN name = 'main' THEN 0 ELSE 1 END, name",
         )?;
         let rows = stmt.query_map([], |r| {
-            let exp: Option<i64> = r.get(8)?;
+            let exp: Option<i64> = r.get(7)?;
             Ok(LocalBranchInfo {
                 name: r.get(0)?,
-                path: r.get(1)?,
-                parent_branch: r.get(2)?,
-                fork_rev_id: r.get(3)?,
-                head_rev_id: r.get(4)?,
-                strategy: r.get(5)?,
-                bytes_copied: r.get::<_, i64>(6)?.max(0) as u64,
-                ttl_secs: r.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u64),
+                path: self.branch_file(&r.get::<_, String>(0)?).display().to_string(),
+                parent_branch: r.get(1)?,
+                fork_rev_id: r.get(2)?,
+                head_rev_id: r.get(3)?,
+                strategy: r.get(4)?,
+                bytes_copied: r.get::<_, i64>(5)?.max(0) as u64,
+                ttl_secs: r.get::<_, Option<i64>>(6)?.map(|v| v.max(0) as u64),
                 expires_at_ms: exp,
                 expires_at_iso: exp.map(format_ts_iso),
-                created_at_ms: r.get(9)?,
-                status: r.get(10)?,
+                created_at_ms: r.get(8)?,
+                status: r.get(9)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(VfsError::from)
     }
 
+    fn revision_from(&self, r: &rusqlite::Row<'_>) -> rusqlite::Result<LocalRevisionInfo> {
+        let ts: i64 = r.get(7)?;
+        Ok(LocalRevisionInfo {
+            rev_id: r.get(0)?,
+            branch_name: r.get(1)?,
+            snapshot_path: self.revision_file(&r.get::<_, String>(0)?).display().to_string(),
+            label: r.get(2)?,
+            parent_rev_id: r.get(3)?,
+            strategy: r.get(4)?,
+            bytes_copied: r.get::<_, i64>(5)?.max(0) as u64,
+            sha256: r.get(6)?,
+            created_at_ms: ts,
+            created_at_iso: format_ts_iso(ts),
+        })
+    }
+
     pub fn get_revision(&self, rev_id: &str) -> Result<LocalRevisionInfo, VfsError> {
         let cat = self.open_catalog()?;
         cat.query_row(
-            "SELECT rev_id, branch_name, snapshot_path, label, parent_rev_id, strategy, bytes_copied, COALESCE(sha256, ''), created_at_ms
+            "SELECT rev_id, branch_name, label, parent_rev_id, strategy, bytes_copied, COALESCE(sha256, ''), created_at_ms
              FROM revisions WHERE rev_id = ?1",
             params![rev_id],
-            |r| {
-                let ts: i64 = r.get(8)?;
-                Ok(LocalRevisionInfo {
-                    rev_id: r.get(0)?,
-                    branch_name: r.get(1)?,
-                    snapshot_path: r.get(2)?,
-                    label: r.get(3)?,
-                    parent_rev_id: r.get(4)?,
-                    strategy: r.get(5)?,
-                    bytes_copied: r.get::<_, i64>(6)?.max(0) as u64,
-                    sha256: r.get(7)?,
-                    created_at_ms: ts,
-                    created_at_iso: format_ts_iso(ts),
-                })
-            },
+            |r| self.revision_from(r),
         )
         .optional()?
         .ok_or_else(|| {
@@ -1253,47 +1261,19 @@ impl LocalBranchRepo {
         let mut out = Vec::new();
         if let Some(b) = branch_name {
             let mut stmt = cat.prepare(
-                "SELECT rev_id, branch_name, snapshot_path, label, parent_rev_id, strategy, bytes_copied, COALESCE(sha256, ''), created_at_ms
+                "SELECT rev_id, branch_name, label, parent_rev_id, strategy, bytes_copied, COALESCE(sha256, ''), created_at_ms
                  FROM revisions WHERE branch_name = ?1 ORDER BY created_at_ms DESC, rowid DESC LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![b, lim], |r| {
-                let ts: i64 = r.get(8)?;
-                Ok(LocalRevisionInfo {
-                    rev_id: r.get(0)?,
-                    branch_name: r.get(1)?,
-                    snapshot_path: r.get(2)?,
-                    label: r.get(3)?,
-                    parent_rev_id: r.get(4)?,
-                    strategy: r.get(5)?,
-                    bytes_copied: r.get::<_, i64>(6)?.max(0) as u64,
-                    sha256: r.get(7)?,
-                    created_at_ms: ts,
-                    created_at_iso: format_ts_iso(ts),
-                })
-            })?;
+            let rows = stmt.query_map(params![b, lim], |r| self.revision_from(r))?;
             for r in rows {
                 out.push(r?);
             }
         } else {
             let mut stmt = cat.prepare(
-                "SELECT rev_id, branch_name, snapshot_path, label, parent_rev_id, strategy, bytes_copied, COALESCE(sha256, ''), created_at_ms
+                "SELECT rev_id, branch_name, label, parent_rev_id, strategy, bytes_copied, COALESCE(sha256, ''), created_at_ms
                  FROM revisions ORDER BY created_at_ms DESC, rowid DESC LIMIT ?1",
             )?;
-            let rows = stmt.query_map(params![lim], |r| {
-                let ts: i64 = r.get(8)?;
-                Ok(LocalRevisionInfo {
-                    rev_id: r.get(0)?,
-                    branch_name: r.get(1)?,
-                    snapshot_path: r.get(2)?,
-                    label: r.get(3)?,
-                    parent_rev_id: r.get(4)?,
-                    strategy: r.get(5)?,
-                    bytes_copied: r.get::<_, i64>(6)?.max(0) as u64,
-                    sha256: r.get(7)?,
-                    created_at_ms: ts,
-                    created_at_iso: format_ts_iso(ts),
-                })
-            })?;
+            let rows = stmt.query_map(params![lim], |r| self.revision_from(r))?;
             for r in rows {
                 out.push(r?);
             }
@@ -1488,16 +1468,15 @@ impl LocalBranchRepo {
         }
 
         let cat = self.open_catalog()?;
-        let (br_path_str, br_parent, br_fork_rev, created_at_ms): (
-            String,
+        let (br_parent, br_fork_rev, created_at_ms): (
             Option<String>,
             Option<String>,
             i64,
         ) = cat
             .query_row(
-                "SELECT path, parent_branch, fork_rev_id, created_at_ms FROM branches WHERE name = ?1 AND status = 'active'",
+                "SELECT parent_branch, fork_rev_id, created_at_ms FROM branches WHERE name = ?1 AND status = 'active'",
                 params![branch_name],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?
             .ok_or_else(|| {
@@ -1524,7 +1503,7 @@ impl LocalBranchRepo {
 
         // Fast clean-WAL path: if `branch` has an empty/absent WAL (or truncates cleanly right
         // now), diff & plan directly against `br_path` without copying the branch file!
-        let br_path = PathBuf::from(&br_path_str);
+        let br_path = self.branch_file(branch_name);
         self.check_branch_file(&br_path)?;
         let br_wal_empty = {
             let mut w = br_path.as_os_str().to_os_string();
@@ -1600,18 +1579,17 @@ impl LocalBranchRepo {
         check_source: &dyn Fn() -> Result<(), VfsError>,
     ) -> Result<LocalMergeReport, VfsError> {
         let cat = self.open_catalog()?;
-        let target_path_str: String = cat
-            .query_row(
-                "SELECT path FROM branches WHERE name = ?1 AND status = 'active'",
-                params![target_branch],
-                |r| r.get(0),
-            )
-            .optional()?
-            .ok_or_else(|| {
-                VfsError::S3(S3Error::NotFound(format!(
-                    "local target branch '{target_branch}' not found"
-                )))
-            })?;
+        let known: bool = cat.query_row(
+            "SELECT EXISTS (SELECT 1 FROM branches WHERE name = ?1 AND status = 'active')",
+            params![target_branch],
+            |r| r.get(0),
+        )?;
+        if !known {
+            return Err(VfsError::S3(S3Error::NotFound(format!(
+                "local target branch '{target_branch}' not found"
+            ))));
+        }
+        let target_path = self.branch_file(target_branch);
         drop(cat);
 
         let base_rev = self.get_revision(base_rev_id)?;
@@ -1680,7 +1658,7 @@ impl LocalBranchRepo {
                 plan_opts.dirty_row_scopes_hint = Some(scope.row_scopes);
             }
             check_source()?;
-            let c_target = open_existing(Path::new(&target_path_str))?;
+            let c_target = open_existing(&target_path)?;
             c_target.busy_timeout(Duration::from_secs(10))?;
             c_target.execute_batch("BEGIN DEFERRED;")?;
             let plan_res = widen_scopes_for_target(&c_target, &mut plan_opts).and_then(|()| {
@@ -1718,7 +1696,7 @@ impl LocalBranchRepo {
         // 1. Open live target_conn and anchor its pager/WAL index BEFORE any pre-lock work.
         //    In SQLite, any commit by another connection after this anchored read bumps
         //    `PRAGMA data_version`, while DDL bumps `PRAGMA schema_version`.
-        let target_conn = open_existing(Path::new(&target_path_str))?;
+        let target_conn = open_existing(&target_path)?;
         target_conn.busy_timeout(Duration::from_secs(10))?;
         let _: i64 =
             target_conn.query_row("SELECT COUNT(*) FROM sqlite_master;", [], |r| r.get(0))?;
@@ -1743,12 +1721,11 @@ impl LocalBranchRepo {
             exact_target_sha256
         {
             let snap_target = tmp_dir.join("target-pre.sqlite3");
-            let target_path = Path::new(&target_path_str);
             capture_consistent_snapshot_ephemeral_with_conn(
-                target_path,
+                &target_path,
                 &target_conn,
                 &snap_target,
-                self.is_private_branch_path(target_path),
+                self.is_private_branch_path(&target_path),
             )?;
             let actual_tgt_sha = stream_sha256_file(&snap_target)?;
             if actual_tgt_sha != expected_tgt_sha {
@@ -1971,7 +1948,7 @@ impl LocalBranchRepo {
 
         let new_rev = self.checkpoint(target_branch, Some(&format!("merge:{branch_label}")))?;
         if let Some(idem_key) = idempotency_key
-            && let Ok(c) = open_existing(Path::new(&target_path_str))
+            && let Ok(c) = open_existing(&target_path)
         {
             let _ = c.execute(
                 "UPDATE _litebucket_applied_changesets SET applied_rev_id = ?1 WHERE changeset_id = ?2",
@@ -2021,8 +1998,29 @@ impl LocalBranchRepo {
         // Until the file is gone, or we would delete that of the next branch with this name.
         let mut cat = self.open_catalog()?;
         let cat = cat.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        shred_in(&cat, branch_name)?;
+        self.shred_in(&cat, branch_name)?;
         cat.commit()?;
+        Ok(())
+    }
+
+    /// `cat` holds the catalog's write lock.
+    fn shred_in(&self, cat: &Connection, branch_name: &str) -> Result<(), VfsError> {
+        let live_children: i64 = cat.query_row(
+            "SELECT COUNT(*) FROM branches WHERE parent_branch = ?1 AND status = 'active'",
+            params![branch_name],
+            |r| r.get(0),
+        )?;
+        if live_children > 0 {
+            return Err(VfsError::S3(S3Error::Config(format!(
+                "cannot shred local branch '{branch_name}': {live_children} active child branch(es) still depend on it"
+            ))));
+        }
+        if cat.execute("UPDATE branches SET status = 'deleted' WHERE name = ?1 AND status = 'active'", params![branch_name])? == 0 {
+            return Err(VfsError::S3(S3Error::NotFound(format!(
+                "local branch '{branch_name}' not found"
+            ))));
+        }
+        let _ = remove_sqlite_and_sidecars(&self.branch_file(branch_name));
         Ok(())
     }
 
@@ -2037,7 +2035,7 @@ impl LocalBranchRepo {
             |r| r.get(0),
         )?;
         if still {
-            shred_in(&cat, &branch.name)?;
+            self.shred_in(&cat, &branch.name)?;
             cat.commit()?;
         }
         Ok(still)
@@ -2131,30 +2129,27 @@ impl LocalBranchRepo {
                 pinned_revs.insert(src);
             }
         }
-        let mut orphan_revs: Vec<(String, String)> = Vec::new();
+        let mut orphan_revs: Vec<String> = Vec::new();
         {
             let mut s = cat.prepare(
-                "SELECT rev_id, snapshot_path FROM revisions WHERE label LIKE 'fork:%' OR label LIKE 'review:%' OR label LIKE 'changeset:%'",
+                "SELECT rev_id FROM revisions WHERE label LIKE 'fork:%' OR label LIKE 'review:%' OR label LIKE 'changeset:%'",
             )?;
-            let rows = s.query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?;
-            for r in rows {
-                let (rid, sp) = r?;
+            for rid in s.query_map([], |r| r.get::<_, String>(0))? {
+                let rid = rid?;
                 if !pinned_revs.contains(&rid) {
-                    orphan_revs.push((rid, sp));
+                    orphan_revs.push(rid);
                 }
             }
         }
         let reclaimed_revisions = orphan_revs.len();
         if !dry_run {
-            for (rid, _) in &orphan_revs {
+            for rid in &orphan_revs {
                 cat.execute("DELETE FROM revisions WHERE rev_id = ?1", params![rid])?;
             }
             cat.commit()?;
             // Only now. A `gc` that dies before the commit must not have taken any files.
-            for (_, sp) in &orphan_revs {
-                let _ = fs::remove_file(sp);
+            for rid in &orphan_revs {
+                let _ = fs::remove_file(self.revision_file(rid));
             }
             self.sweep_orphan_tmp_files();
         }
@@ -2275,7 +2270,7 @@ impl LocalBranchRepo {
         let mut all_rows: Vec<(String, String, String, String, u64)> = Vec::new();
         {
             let mut s = tx.prepare(
-                "SELECT rev_id, branch_name, COALESCE(label, ''), snapshot_path, COALESCE(bytes_copied, 0)
+                "SELECT rev_id, branch_name, COALESCE(label, ''), COALESCE(bytes_copied, 0)
                  FROM revisions ORDER BY created_at_ms ASC, rowid ASC",
             )?;
             let rows = s.query_map([], |r| {
@@ -2283,8 +2278,8 @@ impl LocalBranchRepo {
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, i64>(4)?.max(0) as u64,
+                    self.revision_file(&r.get::<_, String>(0)?).display().to_string(),
+                    r.get::<_, i64>(3)?.max(0) as u64,
                 ))
             })?;
             for r in rows {
@@ -3315,16 +3310,15 @@ impl LocalBranchRepo {
         if !path.starts_with(self.branches_dir()) || fs::metadata(path).is_ok_and(|m| m.len() > 0) {
             return Ok(());
         }
-        let fork_snapshot: Option<String> = self
+        let fork: Option<Option<String>> = self
             .open_catalog()?
             .query_row(
-                "SELECT r.snapshot_path FROM branches b JOIN revisions r ON r.rev_id = b.fork_rev_id
-                 WHERE b.path = ?1 AND b.status = 'active'",
-                params![path.display().to_string()],
+                "SELECT fork_rev_id FROM branches WHERE name = ?1 AND status = 'active'",
+                params![path.file_stem().and_then(|name| name.to_str())],
                 |r| r.get(0),
             )
             .optional()?;
-        if fork_snapshot.is_some_and(|p| fs::metadata(p).is_ok_and(|m| m.len() == 0)) {
+        if fork.flatten().is_some_and(|rev| fs::metadata(self.revision_file(&rev)).is_ok_and(|m| m.len() == 0)) {
             return Ok(()); // a branch of a database that was still empty
         }
         Err(VfsError::S3(S3Error::PreconditionFailed(format!(
@@ -4346,15 +4340,15 @@ impl LocalBranchRepo {
         branch_name: &str,
     ) -> Result<Option<LocalRevisionInfo>, VfsError> {
         let cat = self.open_catalog()?;
-        let row: Option<(String, String)> = cat
+        let row: Option<String> = cat
             .query_row(
-                "SELECT path, head_rev_id FROM branches WHERE name = ?1 AND status = 'active'",
+                "SELECT head_rev_id FROM branches WHERE name = ?1 AND status = 'active'",
                 params![branch_name],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| r.get(0),
             )
             .optional()?;
         drop(cat);
-        let Some((br_path_str, head_rev_id)) = row else {
+        let Some(head_rev_id) = row else {
             return Ok(None);
         };
         let Ok(rev) = self.get_revision(&head_rev_id) else {
@@ -4363,7 +4357,7 @@ impl LocalBranchRepo {
         if rev.branch_name != branch_name {
             return Ok(None);
         }
-        let br_path = Path::new(&br_path_str);
+        let br_path = &self.branch_file(branch_name);
         let snap_path = Path::new(&rev.snapshot_path);
         if sqlite_files_identical_clean_wal(br_path, snap_path) {
             Ok(Some(rev))
@@ -4480,38 +4474,6 @@ fn check_same_branch(
             "local branch '{branch_name}' was deleted or replaced while it was being read"
         )))
     })
-}
-
-/// `cat` holds the catalog's write lock.
-fn shred_in(cat: &Connection, branch_name: &str) -> Result<(), VfsError> {
-    let live_children: i64 = cat.query_row(
-        "SELECT COUNT(*) FROM branches WHERE parent_branch = ?1 AND status = 'active'",
-        params![branch_name],
-        |r| r.get(0),
-    )?;
-    if live_children > 0 {
-        return Err(VfsError::S3(S3Error::Config(format!(
-            "cannot shred local branch '{branch_name}': {live_children} active child branch(es) still depend on it"
-        ))));
-    }
-    let path_str: Option<String> = cat
-        .query_row(
-            "SELECT path FROM branches WHERE name = ?1 AND status = 'active'",
-            params![branch_name],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let Some(path_str) = path_str else {
-        return Err(VfsError::S3(S3Error::NotFound(format!(
-            "local branch '{branch_name}' not found"
-        ))));
-    };
-    cat.execute(
-        "UPDATE branches SET status = 'deleted' WHERE name = ?1",
-        params![branch_name],
-    )?;
-    let _ = remove_sqlite_and_sidecars(Path::new(&path_str));
-    Ok(())
 }
 
 fn branch_exists(name: &str) -> VfsError {
