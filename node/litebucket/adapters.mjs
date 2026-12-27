@@ -90,17 +90,17 @@ export function wrapBetterSqlite3(db) {
         txDepth += 1;
         try {
           const result = fn(...args);
-          txDepth -= 1;
           db.exec(isRoot ? 'COMMIT' : `RELEASE SAVEPOINT ${sp}`);
           return result;
         } catch (err) {
-          txDepth -= 1;
           try {
             db.exec(isRoot ? 'ROLLBACK' : `ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp}`);
           } catch {
             // ignore rollback error if connection closed
           }
           throw err;
+        } finally {
+          txDepth -= 1;
         }
       };
     },

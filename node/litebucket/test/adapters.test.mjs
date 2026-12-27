@@ -76,6 +76,17 @@ test('Drizzle sqlite-proxy, better-sqlite3 compat, AgentStateBrancher CoW sandbo
     });
     assert.throws(() => failTx(), /boom/);
     assert.equal(bdb.prepare('SELECT COUNT(*) AS c FROM tasks').get().c, 2);
+    // A COMMIT that fails: the deferred foreign key is only checked there. The wrapper goes on working.
+    bdb.exec('PRAGMA foreign_keys = ON');
+    bdb.exec('CREATE TABLE notes (task INTEGER REFERENCES tasks(id) DEFERRABLE INITIALLY DEFERRED)');
+    const orphan = bdb.transaction(() => bdb.exec('INSERT INTO notes VALUES (999)'));
+    assert.throws(() => orphan(), /FOREIGN KEY/);
+    const nested = bdb.transaction(() => insertNote());
+    const insertNote = bdb.transaction(() => bdb.exec('INSERT INTO notes VALUES (1)'));
+    nested();
+    insertNote();
+    assert.equal(bdb.prepare('SELECT COUNT(*) AS c FROM notes').get().c, 2);
+    bdb.exec('DROP TABLE notes');
     assert.ok(bdb.pragma('page_size', { simple: true }) >= 4096);
 
     // 2. Drizzle sqlite-proxy callback (`run`, `get`, `all`, `values`)
