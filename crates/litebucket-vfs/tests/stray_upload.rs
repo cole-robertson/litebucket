@@ -44,7 +44,13 @@ impl Node {
             self.bucket.asked.lock().unwrap().push(format!("{what} {name}"));
             let mut cleaner = self.bucket.cleaner.lock().unwrap();
             match &mut *cleaner {
-                Some((0, _)) => cleaner.take().unwrap().1.compact_and_gc().map(drop).unwrap(),
+                Some((0, _)) => {
+                    let db = cleaner.take().unwrap().1;
+                    db.compact_and_gc().unwrap();
+                    // The first one keeps every commit since the snapshot before. With no days to keep, this deletes those too.
+                    insert(db.conn(), "cleaner", 99, 1).unwrap();
+                    db.compact_and_gc().unwrap();
+                }
                 Some((n, _)) => *n -= 1,
                 None => {}
             }
@@ -733,6 +739,8 @@ fn cleanup_during_a_restore(retain_days: u64) {
             if bucket.cleaner.lock().unwrap().is_some() {
                 break; // it was done before
             }
+            let there = |txid: u64| bucket.objects.lock().unwrap().contains_key(&format!("{}/ltx/{txid:016x}.ltx", bucket.prefix));
+            assert!(retain_days > 0 || !(1..=25).any(there), "the cleanup leaves commits that the restore needs");
         }
     }
     let newest = open(&first, Who::Other, STRICT, |o| o.pin_txid = versions.keys().last().copied());
