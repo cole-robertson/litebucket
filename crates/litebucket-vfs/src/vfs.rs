@@ -120,6 +120,43 @@ pub struct CompactGcReport {
     pub deleted_snapshot_files: u64,
     #[serde(default)]
     pub rolled_up_ltx_files: u64,
+    /// The first old file that could not be deleted, and why. If it is a commit, cleanup keeps every piece that it may need
+    /// as well.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cannot_delete: Option<String>,
+}
+
+/// Whether the bucket grows because compactions fail, or because something can't be deleted. An app doesn't see our log.
+#[derive(Debug, Default)]
+pub(crate) struct GrowingBucket {
+    in_a_row: u32,
+    since: Option<Instant>,
+    told: bool,
+}
+
+impl GrowingBucket {
+    /// After each automatic compaction. One that fails is nothing special. Three in a row, and for five seconds, are: then
+    /// it says so, once until one has worked again.
+    pub(crate) fn after(&mut self, db: &str, compaction: &Result<CompactGcReport, VfsError>) {
+        let why = match compaction {
+            Ok(CompactGcReport { cannot_delete: None, .. }) => {
+                *self = Self::default();
+                return;
+            }
+            Ok(CompactGcReport { cannot_delete: Some(why), .. }) => why.clone(),
+            // Others were faster. Then theirs did the work.
+            Err(VfsError::Fenced | VfsError::S3(S3Error::PreconditionFailed(_))) => return,
+            Err(e) => format!("the last compactions failed ({e})"),
+        };
+        self.in_a_row += 1;
+        let since = *self.since.get_or_insert_with(Instant::now);
+        if self.in_a_row >= 3 && since.elapsed() >= Duration::from_secs(5) && !self.told {
+            // The reason can be a whole page from a proxy.
+            let why: String = why.chars().map(|c| if c.is_control() { ' ' } else { c }).take(300).collect();
+            // A commit can be waiting for us. If there is no room on stderr now, the next compaction tries again.
+            self.told = say_on_stderr(&format!("{}: the bucket grows, because {why}", db.trim_matches('/')), Instant::now());
+        }
+    }
 }
 
 #[derive(Debug, Error)]
@@ -1795,6 +1832,7 @@ struct DbInner {
     /// Subset of `shared_readers` that have already read at least one data page (beyond SQLite's
     /// initial 16-byte `dbFileVers` header probe at offset 24) in their active `SHARED` transaction.
     readers_with_data_reads: HashSet<usize>,
+    growing: Arc<Mutex<GrowingBucket>>,
     /// Pre-fetched remote refresh deferred because `shared_readers` was non-empty when the
     /// background refresh finished; applied in ~1 µs as soon as `shared_readers` becomes empty.
     pending_refresh: Option<PendingRemoteRefresh>,
@@ -3886,7 +3924,9 @@ impl DbInner {
             return;
         }
 
-        match self.compact_and_gc() {
+        let compaction = self.compact_and_gc();
+        self.growing.lock().after(&self.prefix, &compaction);
+        match compaction {
             Ok(rep) => {
                 debug!(
                     prefix = %self.prefix,
@@ -4146,6 +4186,7 @@ impl DbInner {
             deleted_ltx_files: gc.deleted_ltx_files,
             deleted_snapshot_files: gc.deleted_snapshot_files,
             rolled_up_ltx_files: gc.rolled_up_ltx_files,
+            cannot_delete: gc.cannot_delete,
         })
     }
 }
@@ -4423,11 +4464,12 @@ fn rollup_settings() -> RollupConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct GcRollupStats {
     deleted_ltx_files: u64,
     deleted_snapshot_files: u64,
     rolled_up_ltx_files: u64,
+    cannot_delete: Option<String>,
 }
 
 fn fetch_full_objects_batch(
@@ -4644,6 +4686,27 @@ fn delete_keys_batch(
         let _ = s3.delete_objects(keys);
     }
     Ok(keys.len() as u64)
+}
+
+/// `false`: some of them stay. The first such file goes into `note`, with the reason.
+fn delete_or_note(
+    s3: &dyn BlockingObjectStore,
+    folder: &str,
+    keys: &[String],
+    fail_on_delete_err: bool,
+    note: &mut Option<String>,
+) -> Result<bool, VfsError> {
+    let Err(e) = s3.delete_objects(keys) else { return Ok(true) };
+    if fail_on_delete_err {
+        return Err(e.into());
+    }
+    if note.is_none() {
+        // The error need not say which one.
+        let there = s3.list_prefix(folder).unwrap_or_default();
+        let first = there.iter().map(|o| &o.key).find(|key| keys.contains(key));
+        *note = Some(format!("{} can't be deleted ({e})", first.map_or(folder, |key| key.as_str())));
+    }
+    Ok(false)
 }
 
 struct L0BatchRollupResult {
@@ -5190,16 +5253,13 @@ fn gc_and_rollup_ltx_history_with_config(
         )?
     };
     // Before the commits, so that no base is left without the commits after it.
-    delete_keys_batch(s3.as_ref(), &floor.stale, fail_on_delete_err)?;
+    delete_or_note(s3.as_ref(), snapshots_prefix, &floor.stale, fail_on_delete_err, &mut stats.cannot_delete)?;
     let (expired, kept): (Vec<_>, Vec<_>) =
         eligible.into_iter().partition(|f| f.0 <= floor.txid && f.0 <= effective_cutoff);
     let expired_keys: Vec<String> = expired.into_iter().map(|(_, _, k)| k).collect();
     let (mut eligible, held): (Vec<_>, Vec<_>) = kept.into_iter().partition(|f| f.0 <= effective_cutoff);
     protected.extend(held);
-    let some_stay = match s3.delete_objects(&expired_keys) {
-        Err(e) if fail_on_delete_err => return Err(e.into()),
-        deleted => deleted.is_err(),
-    };
+    let some_stay = !delete_or_note(s3.as_ref(), ltx_prefix, &expired_keys, fail_on_delete_err, &mut stats.cannot_delete)?;
     stats.deleted_ltx_files += expired_keys.len() as u64;
 
     // -------------------------------------------------------------------------
@@ -5868,8 +5928,8 @@ fn gc_and_rollup_ltx_history_with_config(
             None
         };
         snap_delete_keys.retain(|key| !live_snap_keys.contains(key));
-        stats.deleted_snapshot_files +=
-            delete_keys_batch(s3.as_ref(), &snap_delete_keys, fail_on_delete_err)?;
+        stats.deleted_snapshot_files += snap_delete_keys.len() as u64;
+        delete_or_note(s3.as_ref(), snapshots_prefix, &snap_delete_keys, fail_on_delete_err, &mut stats.cannot_delete)?;
     }
 
     Ok(stats)
@@ -6778,7 +6838,7 @@ fn ensure_global_compaction_workers_started() {
                         if job.db_weak.strong_count() == 0 {
                             continue;
                         }
-                        match compact_and_gc_detached(
+                        let compaction = compact_and_gc_detached(
                             job.s3,
                             &job.s3_bucket,
                             &job.prefix_slash,
@@ -6797,7 +6857,11 @@ fn ensure_global_compaction_workers_started() {
                             &job.prev_hot_ranges,
                             &job.prev_structural_pages,
                             &job.live_hot_pages,
-                        ) {
+                        );
+                        if let Some(growing) = job.db_weak.upgrade().map(|db| Arc::clone(&db.lock().growing)) {
+                            growing.lock().after(&job.prefix, &compaction);
+                        }
+                        match compaction {
                             Ok(rep) => info!(
                                 prefix = %job.prefix,
                                 snapshot_txid = rep.manifest.snapshot_txid,
@@ -7352,6 +7416,7 @@ fn compact_and_gc_detached(
         deleted_ltx_files: gc.deleted_ltx_files,
         deleted_snapshot_files: gc.deleted_snapshot_files,
         rolled_up_ltx_files: gc.rolled_up_ltx_files,
+        cannot_delete: gc.cannot_delete,
     })
 }
 
@@ -13300,6 +13365,7 @@ impl DbInner {
             last_committed_change_counter: None,
             shared_readers: HashSet::new(),
             readers_with_data_reads: HashSet::new(),
+            growing: Arc::default(),
             pending_refresh: None,
             failed_commits: 0,
             publishing_commit: false,
@@ -16401,6 +16467,7 @@ fn open_dynamic_uri_state(
         last_committed_change_counter: None,
         shared_readers: HashSet::new(),
         readers_with_data_reads: HashSet::new(),
+        growing: Arc::default(),
         pending_refresh: None,
         failed_commits: 0,
         publishing_commit: false,

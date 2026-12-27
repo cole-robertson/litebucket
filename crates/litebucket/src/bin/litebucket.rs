@@ -1115,7 +1115,8 @@ fn resolve_cli_target_txid(
             .map_err(|e| e.to_string())?
             .ok_or_else(|| {
                 format!(
-                    "no historical LTX frame found at or before '{at_spec}' (check `litebucket history --prefix {prefix}`)"
+                    "no historical LTX frame found at or before '{at_spec}'. `litebucket history --prefix {prefix}` lists what \
+                     can be restored, and `--txid` takes one of those"
                 )
             })?;
         return Ok(Some((resolved.txid, Some(resolved.timestamp_iso))));
