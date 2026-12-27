@@ -375,9 +375,9 @@ pub fn run_virtual_branch_world(
                         else {
                             return true;
                         };
-                        bm.parent_prefixes
-                            .iter()
-                            .any(|par| par.trim_matches('/') == candidate_prefix)
+                        // A marker that names no chunks is only there for `merge`.
+                        let names_chunks = val["pinned_keys"].as_array().is_none_or(|keys| !keys.is_empty());
+                        names_chunks && bm.parent_prefixes.iter().any(|par| par.trim_matches('/') == candidate_prefix)
                             || bm.chunks.iter().any(|c| c.key.starts_with(&snaps_pfx))
                             || bm
                                 .boot_pack_key
