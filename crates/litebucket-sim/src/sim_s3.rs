@@ -167,6 +167,12 @@ impl SimulatedS3 {
         self.node_view("__oracle__", false)
     }
 
+    /// Whether a commit that got no answer is still on its way, and its txid still free.
+    pub fn commit_on_its_way(&self) -> bool {
+        let g = self.inner.lock();
+        g.late.iter().any(|put| put.key.contains("/ltx/") && !g.objects.contains_key(&put.key))
+    }
+
     pub fn doubts(&self, node_id: &str) -> u64 {
         self.inner.lock().doubts.get(node_id).copied().unwrap_or(0)
     }
