@@ -39,6 +39,9 @@ impl Bucket {
         let (key, body, who) = self.late.lock().unwrap().remove(0);
         self.put(who, &key, body, |there| there.is_none()).is_ok()
     }
+    fn has_commit(&self, txid: u64) -> bool {
+        self.objects.lock().unwrap().contains_key(&ltx(txid))
+    }
     /// Files of other processes after `txid`.
     fn others_after(&self, me: &str, txid: u64) -> Vec<String> {
         let after = ltx(txid);
@@ -258,7 +261,11 @@ fn first(refresh: Option<u64>) -> (Arc<Bucket>, Arc<Node>, S3SqliteDb) {
 fn b_writes(bucket: &Arc<Bucket>, n: usize, compact: bool) -> Vec<String> {
     let b = open(&Node::new(bucket, "b"), None);
     let rows: Vec<_> = (0..n).map(|i| format!("b{i}")).collect();
-    for v in &rows {
+    let next = b.current_txid() + 1;
+    for (i, v) in rows.iter().enumerate() {
+        if i == 1 && compact {
+            b.compact_and_gc().unwrap(); // a cleanup keeps the commits since the snapshot before
+        }
         let t = Instant::now();
         while let Err(e) = insert(b.conn(), v) {
             assert!(t.elapsed() < Duration::from_secs(20), "b can't write: {e}");
@@ -268,6 +275,8 @@ fn b_writes(bucket: &Arc<Bucket>, n: usize, compact: bool) -> Vec<String> {
     }
     if compact {
         b.compact_and_gc().unwrap();
+        // The last 32 stay in any case. With more, the number that A would use next is free again.
+        assert_eq!(bucket.has_commit(next), n <= 32, "{n} commits, cleaned up");
     }
     rows
 }
@@ -975,6 +984,8 @@ impl Proc {
 #[derive(Default)]
 struct Tally {
     said_ok: usize,
+    /// How many commits a cleanup has deleted.
+    deleted: u64,
     found: Vec<String>,
 }
 
@@ -1050,9 +1061,19 @@ fn run(seed: u64) -> Tally {
                 trace.push(format!("{} poll, handed over: {handed}", p.name));
             }
             92..=94 => {
-                if p.flush(pauses) {
-                    let done = p.db.compact_and_gc().is_ok();
-                    trace.push(format!("{} compact {done}", p.name));
+                // A cleanup keeps the commits since the snapshot before. So it takes two, with a commit in between.
+                for v in [None, Some(format!("{}{step}", p.name))] {
+                    if let Some(v) = v {
+                        if !p.insert(&v) {
+                            break;
+                        }
+                        p.open.push((v, pauses));
+                    }
+                    if p.flush(pauses) {
+                        let deleted = p.db.compact_and_gc().map(|r| r.deleted_ltx_files);
+                        trace.push(format!("{} compact {deleted:?}", p.name));
+                        tally.deleted += deleted.unwrap_or_default();
+                    }
                 }
             }
             _ => {
@@ -1123,7 +1144,7 @@ fn run(seed: u64) -> Tally {
 #[test]
 fn random_orders() {
     let next = AtomicUsize::new(100_000);
-    let found = Mutex::new((0, Vec::<String>::new()));
+    let found = Mutex::new((0, Vec::<String>::new(), 0));
     std::thread::scope(|s| {
         for _ in 0..200 {
             s.spawn(|| {
@@ -1136,12 +1157,14 @@ fn random_orders() {
                         .unwrap_or_else(|e| Tally { found: vec![format!("seed {seed} PANIC: {:?}", e.downcast_ref::<String>())], ..Default::default() });
                     let mut all = found.lock().unwrap();
                     all.0 += t.said_ok;
+                    all.2 += (t.deleted > 0) as usize;
                     all.1.extend(t.found);
                 }
             });
         }
     });
-    let (said_ok, found) = found.into_inner().unwrap();
-    println!("RESULT random orders: {said_ok} commits said OK, {} wrong", found.len());
+    let (said_ok, found, cleaned_up) = found.into_inner().unwrap();
+    println!("RESULT random orders: {said_ok} commits said OK, {} wrong, a cleanup deleted commits in {cleaned_up}", found.len());
+    assert!(cleaned_up > 100, "a cleanup deleted commits in only {cleaned_up} orders");
     assert!(said_ok > 4_000 && found.is_empty(), "{said_ok} commits, {} wrong:\n{}", found.len(), found.join("\n"));
 }
