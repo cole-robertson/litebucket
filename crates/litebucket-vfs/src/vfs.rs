@@ -23,7 +23,7 @@ use crate::crypto::{AES_GCM_OVERHEAD, EncryptionKey, WrappedDek};
 use crate::dirty_buf::{DEFAULT_DIRTY_SPILL_PAGES, DirtyPageBuffer};
 use crate::disk_cache::DiskPageCache;
 use crate::ltx::{
-    BOOT_PACK_MAX_PAGES, DecodedLtxFrame, LTX_FLAG_INCREMENTAL, LTX_FLAG_SNAPSHOT, LTX_HEADER_SIZE,
+    BOOT_PACK_MAX_PAGES, LTX_FLAG_INCREMENTAL, LTX_FLAG_SNAPSHOT, LTX_HEADER_SIZE,
     LtxError, LtxHeader, decode_boot_pack, decode_chunk_commit_payload, decode_index,
     decode_ltx_pages_with_key, encode_boot_pack, encode_chunk_commit_ltx,
     encode_ltx_entries_with_key, encode_ltx_with_key, page_checksum, verify_full_ltx,
@@ -4291,6 +4291,10 @@ const DEFAULT_L2_ROLLUP_WINDOW: usize = 16;
 const DEFAULT_L2_BUCKET_SECS: i64 = 3_600;
 const DEFAULT_L2_MIN_AGE_SECS: i64 = 3_600;
 const MAX_ROLLUP_MERGED_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum combined raw S3 object bytes held in memory at once while fetching rollup inputs.
+/// Limits rollup memory by byte size instead of frame count so 64 large incremental uploads
+/// cannot spike process RSS.
+const MAX_ROLLUP_FETCH_BATCH_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ROLLUP_WINDOWS_PER_PASS: usize = 4;
 const MAX_ROLLUP_WINDOWS_PER_PASS_BUCKETED: usize = 32;
 const MAX_ROLLUP_PASS_BUDGET_SECS: u64 = 15;
@@ -4463,6 +4467,84 @@ enum RollupStepResult {
     SkipPast(usize),
 }
 
+fn fetch_ltx_header_only_store(
+    s3: &dyn BlockingObjectStore,
+    key: &str,
+) -> Result<LtxHeader, VfsError> {
+    let bytes = s3.get_range(key, 0, (LTX_HEADER_SIZE - 1) as u64)?;
+    Ok(LtxHeader::decode(&bytes)?)
+}
+
+/// Populate `header_cache` for every missing key in `keys` using ONLY 64-byte Range GETs.
+/// Keys whose header cannot be read or decoded are omitted from `header_cache` so rollup callers
+/// skip them without downloading full object bodies.
+fn fetch_ltx_headers_only_best_effort(
+    s3: &Arc<dyn BlockingObjectStore>,
+    keys: &[String],
+    header_cache: &mut HashMap<String, LtxHeader>,
+) {
+    let missing: Vec<&str> = keys
+        .iter()
+        .map(String::as_str)
+        .filter(|k| !header_cache.contains_key(*k))
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+    if missing.len() == 1 || !s3.supports_parallel_io() {
+        for k in missing {
+            if let Ok(hdr) = fetch_ltx_header_only_store(s3.as_ref(), k) {
+                header_cache.insert(k.to_string(), hdr);
+            }
+        }
+        return;
+    }
+    let workers = missing.len().min(8);
+    let next_idx = AtomicUsize::new(0);
+    let slots: Vec<Mutex<Option<LtxHeader>>> =
+        (0..missing.len()).map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let s3 = Arc::clone(s3);
+            let next_idx = &next_idx;
+            let slots = &slots;
+            let missing = &missing;
+            scope.spawn(move || loop {
+                let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                if i >= missing.len() {
+                    break;
+                }
+                if let Ok(hdr) = fetch_ltx_header_only_store(s3.as_ref(), missing[i]) {
+                    *slots[i].lock() = Some(hdr);
+                }
+            });
+        }
+    });
+    for (k, slot) in missing.into_iter().zip(slots) {
+        if let Some(hdr) = slot.into_inner() {
+            header_cache.insert(k.to_string(), hdr);
+        }
+    }
+}
+
+fn estimated_ltx_object_bytes(
+    key: &str,
+    hdr: &LtxHeader,
+    object_sizes: &HashMap<String, u64>,
+) -> usize {
+    let stored_slot = (hdr.page_size as usize)
+        .saturating_add(if hdr.is_encrypted() { AES_GCM_OVERHEAD } else { 0 })
+        .saturating_add(4);
+    let from_hdr = LTX_HEADER_SIZE
+        .saturating_add((hdr.page_count as usize).saturating_mul(stored_slot));
+    let from_list = object_sizes
+        .get(key)
+        .copied()
+        .and_then(|s| usize::try_from(s).ok())
+        .unwrap_or(0);
+    from_list.max(from_hdr)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn merge_and_write_rollup_window(
     s3: &Arc<dyn BlockingObjectStore>,
@@ -4471,6 +4553,7 @@ fn merge_and_write_rollup_window(
     entries: &[(u64, LtxLevel, String)],
     encryption_key: Option<&EncryptionKey>,
     header_cache: &mut HashMap<String, LtxHeader>,
+    object_sizes: &mut HashMap<String, u64>,
     fail_on_delete_err: bool,
     max_bucket_ms: i64,
 ) -> Result<RollupStepResult, VfsError> {
@@ -4478,23 +4561,21 @@ fn merge_and_write_rollup_window(
         return Ok(RollupStepResult::SkipPast(entries.len()));
     }
     let keys: Vec<String> = entries.iter().map(|(_, _, k)| k.clone()).collect();
-    let fetched = match fetch_full_objects_batch(s3, &keys) {
-        Ok(v) => v,
-        Err(_) => return Ok(RollupStepResult::SkipPast(entries.len())),
-    };
+    fetch_ltx_headers_only_best_effort(s3, &keys, header_cache);
 
-    let mut decoded: Vec<DecodedLtxFrame> = Vec::with_capacity(fetched.len());
+    // Decide strictly from 64-byte headers which prefix is eligible to merge BEFORE downloading
+    // any full object body (so snapshots, chunk-commits, or mismatched frames never get fetched).
+    let mut header_ok: Vec<LtxHeader> = Vec::with_capacity(entries.len());
     let mut expected_page_size: Option<u32> = None;
     let mut expected_encrypted: Option<bool> = None;
-    for (idx, obj) in fetched.iter().enumerate() {
-        let Ok(hdr) = LtxHeader::decode(&obj.body) else {
+    for (idx, &(entry_txid, _, ref key)) in entries.iter().enumerate() {
+        let Some(&hdr) = header_cache.get(key.as_str()) else {
             return Ok(RollupStepResult::SkipPast(idx + 1));
         };
-        header_cache.insert(entries[idx].2.clone(), hdr);
         if hdr.is_chunk_commit() || hdr.is_snapshot() {
             return Ok(RollupStepResult::SkipPast(idx + 1));
         }
-        if hdr.max_txid != entries[idx].0 || hdr.min_txid > hdr.max_txid {
+        if hdr.max_txid != entry_txid || hdr.min_txid > hdr.max_txid {
             return Ok(RollupStepResult::SkipPast(idx + 1));
         }
         if target_level == LtxLevel::L1 && hdr.min_txid != hdr.max_txid {
@@ -4518,13 +4599,36 @@ fn merge_and_write_rollup_window(
             expected_page_size = Some(hdr.page_size);
             expected_encrypted = Some(hdr.is_encrypted());
         }
-        match decode_ltx_pages_with_key(&obj.body, encryption_key) {
-            Ok(pair) => decoded.push(pair),
-            Err(_) => return Ok(RollupStepResult::SkipPast(idx + 1)),
-        }
+        header_ok.push(hdr);
     }
 
-    if decoded.len() < 2 {
+    if header_ok.len() < 2 {
+        return Ok(RollupStepResult::SkipPast(1));
+    }
+
+    let first_bucket = if max_bucket_ms > 0 {
+        Some(header_ok[0].timestamp_ms.div_euclid(max_bucket_ms))
+    } else {
+        None
+    };
+    let mut mergeable_len = 1usize;
+    let mut prev_max_txid = header_ok[0].max_txid;
+    while mergeable_len < header_ok.len() {
+        let h = &header_ok[mergeable_len];
+        // Strictly enforce txid contiguity across both L1 and L2 rollups so a gap can never
+        // be silently bridged by a merged frame claiming `first_min_txid..=final_max_txid`.
+        if h.min_txid != prev_max_txid.saturating_add(1) {
+            break;
+        }
+        if let Some(b0) = first_bucket
+            && h.timestamp_ms.div_euclid(max_bucket_ms) != b0
+        {
+            break;
+        }
+        prev_max_txid = h.max_txid;
+        mergeable_len += 1;
+    }
+    if mergeable_len < 2 {
         return Ok(RollupStepResult::SkipPast(1));
     }
 
@@ -4538,37 +4642,74 @@ fn merge_and_write_rollup_window(
     let mut final_commit_pages = 0u32;
     let mut final_max_txid = 0u64;
     let mut final_timestamp_ms = 0i64;
-    let first_min_txid = decoded[0].0.min_txid;
-    let first_bucket = if max_bucket_ms > 0 {
-        Some(decoded[0].0.timestamp_ms.div_euclid(max_bucket_ms))
-    } else {
-        None
-    };
+    let first_min_txid = header_ok[0].min_txid;
 
-    for (hdr, pages) in decoded {
-        if consumed >= 1 {
-            // Strictly enforce txid contiguity across both L1 and L2 rollups so a gap can never
-            // be silently bridged by a merged frame claiming `first_min_txid..=final_max_txid`.
-            if hdr.min_txid != final_max_txid.saturating_add(1) {
-                break;
-            }
-            if let Some(b0) = first_bucket
-                && hdr.timestamp_ms.div_euclid(max_bucket_ms) != b0
+    let mut cur = 0usize;
+    while cur < mergeable_len {
+        if consumed >= 2
+            && merged_pages
+                .len()
+                .saturating_add(header_ok[cur].page_count as usize)
+                > max_pages_cap
+        {
+            break;
+        }
+        let mut batch_end = cur;
+        let mut batch_bytes = 0usize;
+        let mut worst_pages = merged_pages.len();
+        while batch_end < mergeable_len {
+            let h = &header_ok[batch_end];
+            let frame_pages = h.page_count as usize;
+            if batch_end > cur
+                && consumed + (batch_end - cur) >= 2
+                && worst_pages.saturating_add(frame_pages) > max_pages_cap
             {
                 break;
             }
+            let est = estimated_ltx_object_bytes(&entries[batch_end].2, h, object_sizes);
+            if batch_end > cur && batch_bytes.saturating_add(est) > MAX_ROLLUP_FETCH_BATCH_BYTES {
+                break;
+            }
+            batch_bytes = batch_bytes.saturating_add(est);
+            worst_pages = worst_pages.saturating_add(frame_pages);
+            batch_end += 1;
         }
-        if consumed >= 2 && merged_pages.len().saturating_add(pages.len()) > max_pages_cap {
+
+        let batch_keys: Vec<String> = entries[cur..batch_end]
+            .iter()
+            .map(|(_, _, k)| k.clone())
+            .collect();
+        let fetched = match fetch_full_objects_batch(s3, &batch_keys) {
+            Ok(v) => v,
+            Err(_) => return Ok(RollupStepResult::SkipPast(entries.len())),
+        };
+
+        let mut hit_cap = false;
+        for (offset, obj) in fetched.into_iter().enumerate() {
+            let idx = cur + offset;
+            let Ok((hdr, pages)) = decode_ltx_pages_with_key(&obj.body, encryption_key) else {
+                return Ok(RollupStepResult::SkipPast(idx + 1));
+            };
+            if hdr != header_ok[idx] {
+                return Ok(RollupStepResult::SkipPast(idx + 1));
+            }
+            if consumed >= 2 && merged_pages.len().saturating_add(pages.len()) > max_pages_cap {
+                hit_cap = true;
+                break;
+            }
+            for (pgno, page_bytes) in pages {
+                merged_pages.insert(pgno, page_bytes);
+            }
+            merged_pages.retain(|&pgno, _| pgno <= hdr.commit_pages);
+            final_commit_pages = hdr.commit_pages;
+            final_max_txid = hdr.max_txid;
+            final_timestamp_ms = hdr.timestamp_ms;
+            consumed += 1;
+        }
+        if hit_cap {
             break;
         }
-        for (pgno, page_bytes) in pages {
-            merged_pages.insert(pgno, page_bytes);
-        }
-        merged_pages.retain(|&pgno, _| pgno <= hdr.commit_pages);
-        final_commit_pages = hdr.commit_pages;
-        final_max_txid = hdr.max_txid;
-        final_timestamp_ms = hdr.timestamp_ms;
-        consumed += 1;
+        cur = batch_end;
     }
 
     if consumed < 2 {
@@ -4586,6 +4727,7 @@ fn merge_and_write_rollup_window(
         &merged_pages,
         enc_key,
     )?;
+    let merged_len = merged_bytes.len();
     let merged_hdr = LtxHeader::decode(&merged_bytes)?;
     let rollup_key = ltx_rollup_key(ltx_prefix, target_level, final_max_txid);
 
@@ -4602,6 +4744,7 @@ fn merge_and_write_rollup_window(
     }
 
     header_cache.insert(rollup_key.clone(), merged_hdr);
+    object_sizes.insert(rollup_key.clone(), merged_len as u64);
 
     // Delete all `consumed` superseded source frames ONLY AFTER the immutable rollup frame is durable.
     // Newest first: whatever stays if we are interrupted still follows on from the commits before it.
@@ -4642,9 +4785,10 @@ struct L0BatchRollupResult {
     reached_open_bucket: bool,
 }
 
-/// Fetch one batch of contiguous L0 frames ONCE and roll up every closed wall-clock bucket inside
-/// the batch into immutable L1 frames — eliminating wasted full-object downloads past the first
-/// bucket boundary and preventing `SkipPast(1)` re-download loops on single-frame buckets.
+/// Inspect one batch of contiguous L0 frames from their 64-byte headers first, then stream-load
+/// ONLY mergeable closed-bucket frames in byte-bounded micro-batches (`<= MAX_ROLLUP_FETCH_BATCH_BYTES`)
+/// into immutable L1 frames — never downloading full snapshots, chunk-commits, single-frame
+/// buckets, or open trailing buckets, and never holding 64 large uploads in memory at once.
 #[allow(clippy::too_many_arguments)]
 fn rollup_l0_batch_into_l1(
     s3: &Arc<dyn BlockingObjectStore>,
@@ -4653,6 +4797,7 @@ fn rollup_l0_batch_into_l1(
     is_end_of_run: bool,
     encryption_key: Option<&EncryptionKey>,
     header_cache: &mut HashMap<String, LtxHeader>,
+    object_sizes: &mut HashMap<String, u64>,
     fail_on_delete_err: bool,
     bucket_ms: i64,
     age_cutoff_ms: i64,
@@ -4668,39 +4813,24 @@ fn rollup_l0_batch_into_l1(
         });
     }
     let keys: Vec<String> = entries.iter().map(|(_, _, k)| k.clone()).collect();
-    let fetched = match fetch_full_objects_batch(s3, &keys) {
-        Ok(v) => v,
-        Err(_) => {
-            return Ok(L0BatchRollupResult {
-                consumed_batch: entries.len(),
-                produced: entries.to_vec(),
-                reduced_files: 0,
-                windows_used: 0,
-                reached_open_bucket: false,
-            });
-        }
-    };
+    fetch_ltx_headers_only_best_effort(s3, &keys, header_cache);
 
-    let mut decoded: Vec<Option<DecodedLtxFrame>> = Vec::with_capacity(fetched.len());
-    for (idx, obj) in fetched.iter().enumerate() {
-        let Ok(hdr) = LtxHeader::decode(&obj.body) else {
-            decoded.push(None);
+    let mut valid_hdrs: Vec<Option<LtxHeader>> = Vec::with_capacity(entries.len());
+    for &(entry_txid, _, ref key) in entries {
+        let Some(&hdr) = header_cache.get(key.as_str()) else {
+            valid_hdrs.push(None);
             continue;
         };
-        header_cache.insert(entries[idx].2.clone(), hdr);
         let valid_meta = !hdr.is_chunk_commit()
             && !hdr.is_snapshot()
-            && hdr.max_txid == entries[idx].0
+            && hdr.max_txid == entry_txid
             && hdr.min_txid == hdr.max_txid
             && (hdr.is_encrypted() == encryption_key.is_some());
         if !valid_meta {
-            decoded.push(None);
+            valid_hdrs.push(None);
             continue;
         }
-        match decode_ltx_pages_with_key(&obj.body, encryption_key) {
-            Ok(pair) => decoded.push(Some(pair)),
-            Err(_) => decoded.push(None),
-        }
+        valid_hdrs.push(Some(hdr));
     }
 
     let mut out_entries: Vec<(u64, LtxLevel, String)> = Vec::new();
@@ -4710,7 +4840,7 @@ fn rollup_l0_batch_into_l1(
     let mut pos = 0usize;
 
     while pos < entries.len() && windows_used < max_windows {
-        let Some((ref first_hdr, _)) = decoded[pos] else {
+        let Some(first_hdr) = valid_hdrs[pos] else {
             out_entries.push(entries[pos].clone());
             pos += 1;
             continue;
@@ -4725,7 +4855,7 @@ fn rollup_l0_batch_into_l1(
         let mut group_end = pos + 1;
         let mut prev_txid = first_hdr.max_txid;
         while group_end < entries.len() {
-            let Some((ref h, _)) = decoded[group_end] else {
+            let Some(h) = valid_hdrs[group_end] else {
                 break;
             };
             if h.min_txid != prev_txid.saturating_add(1)
@@ -4756,13 +4886,13 @@ fn rollup_l0_batch_into_l1(
 
         let group_len = group_end - pos;
         if group_len < 2 {
-            // Closed single-frame bucket: keep as-is and move on with zero re-downloads!
+            // Closed single-frame bucket: keep as-is and move on with zero full-object downloads!
             out_entries.push(entries[pos].clone());
             pos = group_end;
             continue;
         }
 
-        // Merge up to `max_pages_cap` frames within this closed bucket.
+        // Stream-load and merge up to `max_pages_cap` frames in strictly byte-bounded micro-batches.
         let mut merged_pages: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
         let mut consumed = 0usize;
         let mut final_commit_pages = 0u32;
@@ -4770,21 +4900,99 @@ fn rollup_l0_batch_into_l1(
         let mut final_timestamp_ms = 0i64;
         let first_min_txid = first_hdr.min_txid;
 
-        for slot in &decoded[pos..group_end] {
-            let Some((hdr, pages)) = slot else {
+        let mut cur = pos;
+        let mut fetch_err = false;
+        while cur < group_end {
+            let Some(cur_hdr) = valid_hdrs[cur] else {
                 break;
             };
-            if consumed >= 2 && merged_pages.len().saturating_add(pages.len()) > max_pages_cap {
+            if consumed >= 2
+                && merged_pages
+                    .len()
+                    .saturating_add(cur_hdr.page_count as usize)
+                    > max_pages_cap
+            {
                 break;
             }
-            for (pgno, page_bytes) in pages {
-                merged_pages.insert(*pgno, page_bytes.clone());
+            let mut batch_end = cur;
+            let mut batch_bytes = 0usize;
+            let mut worst_pages = merged_pages.len();
+            while batch_end < group_end {
+                let Some(h) = valid_hdrs[batch_end] else {
+                    break;
+                };
+                let frame_pages = h.page_count as usize;
+                if batch_end > cur
+                    && consumed + (batch_end - cur) >= 2
+                    && worst_pages.saturating_add(frame_pages) > max_pages_cap
+                {
+                    break;
+                }
+                let est = estimated_ltx_object_bytes(&entries[batch_end].2, &h, object_sizes);
+                if batch_end > cur
+                    && batch_bytes.saturating_add(est) > MAX_ROLLUP_FETCH_BATCH_BYTES
+                {
+                    break;
+                }
+                batch_bytes = batch_bytes.saturating_add(est);
+                worst_pages = worst_pages.saturating_add(frame_pages);
+                batch_end += 1;
             }
-            merged_pages.retain(|&pgno, _| pgno <= hdr.commit_pages);
-            final_commit_pages = hdr.commit_pages;
-            final_max_txid = hdr.max_txid;
-            final_timestamp_ms = hdr.timestamp_ms;
-            consumed += 1;
+
+            let batch_keys: Vec<String> = entries[cur..batch_end]
+                .iter()
+                .map(|(_, _, k)| k.clone())
+                .collect();
+            let fetched = match fetch_full_objects_batch(s3, &batch_keys) {
+                Ok(v) => v,
+                Err(_) => {
+                    fetch_err = true;
+                    break;
+                }
+            };
+
+            let mut stop_group = false;
+            for (offset, obj) in fetched.into_iter().enumerate() {
+                let idx = cur + offset;
+                let expected_hdr = valid_hdrs[idx].expect("validated group header");
+                let Ok((hdr, pages)) = decode_ltx_pages_with_key(&obj.body, encryption_key) else {
+                    valid_hdrs[idx] = None;
+                    stop_group = true;
+                    break;
+                };
+                if hdr != expected_hdr {
+                    valid_hdrs[idx] = None;
+                    stop_group = true;
+                    break;
+                }
+                if consumed >= 2 && merged_pages.len().saturating_add(pages.len()) > max_pages_cap {
+                    stop_group = true;
+                    break;
+                }
+                for (pgno, page_bytes) in pages {
+                    merged_pages.insert(pgno, page_bytes);
+                }
+                merged_pages.retain(|&pgno, _| pgno <= hdr.commit_pages);
+                final_commit_pages = hdr.commit_pages;
+                final_max_txid = hdr.max_txid;
+                final_timestamp_ms = hdr.timestamp_ms;
+                consumed += 1;
+            }
+            if stop_group {
+                break;
+            }
+            cur = batch_end;
+        }
+
+        if fetch_err {
+            out_entries.extend_from_slice(&entries[pos..]);
+            return Ok(L0BatchRollupResult {
+                consumed_batch: entries.len(),
+                produced: out_entries,
+                reduced_files,
+                windows_used,
+                reached_open_bucket: false,
+            });
         }
 
         if consumed < 2 {
@@ -4804,12 +5012,14 @@ fn rollup_l0_batch_into_l1(
             &merged_pages,
             enc_key,
         )?;
+        let merged_len = merged_bytes.len();
         let merged_hdr = LtxHeader::decode(&merged_bytes)?;
         let rollup_key = ltx_rollup_key(ltx_prefix, LtxLevel::L1, final_max_txid);
 
         match s3.put_if_none_match(&rollup_key, merged_bytes) {
             Ok(_) => {
                 header_cache.insert(rollup_key.clone(), merged_hdr);
+                object_sizes.insert(rollup_key.clone(), merged_len as u64);
                 let src_keys: Vec<String> = entries[pos..pos + consumed]
                     .iter()
                     .rev()
@@ -4853,13 +5063,33 @@ fn fetch_headers_for_keys(
     }
     if missing.len() == 1 || !s3.supports_parallel_io() {
         for k in &missing {
-            let (hdr, _) = fetch_ltx_header_and_index_store(s3.as_ref(), k)?;
+            let hdr = fetch_ltx_header_only_store(s3.as_ref(), k)?;
             header_cache.insert(k.clone(), hdr);
         }
         return Ok(());
     }
-    let fetched = fetch_ltx_headers_batch_pub(s3, &missing)?;
-    for (k, (hdr, _)) in missing.into_iter().zip(fetched) {
+    let workers = missing.len().min(8);
+    let next_idx = AtomicUsize::new(0);
+    let slots: Vec<Mutex<Option<Result<LtxHeader, VfsError>>>> =
+        (0..missing.len()).map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let s3 = Arc::clone(s3);
+            let next_idx = &next_idx;
+            let slots = &slots;
+            let missing = &missing;
+            scope.spawn(move || loop {
+                let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                if i >= missing.len() {
+                    break;
+                }
+                let res = fetch_ltx_header_only_store(s3.as_ref(), &missing[i]);
+                *slots[i].lock() = Some(res);
+            });
+        }
+    });
+    for (k, slot) in missing.into_iter().zip(slots) {
+        let hdr = slot.into_inner().expect("batch header result")?;
         header_cache.insert(k, hdr);
     }
     Ok(())
@@ -5070,6 +5300,7 @@ fn gc_and_rollup_ltx_history_with_config(
 
     let mut eligible: Vec<(u64, LtxLevel, String)> = Vec::new();
     let mut protected: Vec<(u64, LtxLevel, String)> = Vec::new();
+    let mut object_sizes: HashMap<String, u64> = HashMap::with_capacity(ltx_objs.len());
     // Branches hold commits back below. What a restore needs follows from the window alone, or a branch
     // that lives for long would keep every old snapshot.
     let window_cutoff = if safe_to_delete_orphans { cutoff } else { 0 };
@@ -5077,6 +5308,7 @@ fn gc_and_rollup_ltx_history_with_config(
         let Some(t) = parse_txid_from_key(&obj.key) else {
             continue;
         };
+        object_sizes.insert(obj.key.clone(), obj.size);
         let level = ltx_level_from_key(&obj.key);
         if window_cutoff > 0 && t <= window_cutoff {
             eligible.push((t, level, obj.key));
@@ -5102,8 +5334,8 @@ fn gc_and_rollup_ltx_history_with_config(
             }
             // Fail CLOSED on transient header read error so we never delete an LTX frame whose
             // PITR timestamp could not be verified!
-            match fetch_ltx_header_and_index_store(s3.as_ref(), key) {
-                Ok((hdr, _)) => {
+            match fetch_ltx_header_only_store(s3.as_ref(), key) {
+                Ok(hdr) => {
                     let ts = hdr.timestamp_ms;
                     header_cache.insert(key.clone(), hdr);
                     Some(ts)
@@ -5162,7 +5394,7 @@ fn gc_and_rollup_ltx_history_with_config(
     let snap_objs = s3.list_prefix(snapshots_prefix)?;
     let prefix_slash = snapshots_prefix.strip_suffix("snapshots/").unwrap_or_default();
     let whole = || match eligible.first().or(protected.first()) {
-        Some((_, _, key)) => Ok(fetch_ltx_header_and_index_store(s3.as_ref(), key)?.0.min_txid <= 1),
+        Some((_, _, key)) => Ok(fetch_ltx_header_only_store(s3.as_ref(), key)?.min_txid <= 1),
         None => Ok(false),
     };
     let floor = if rollup.another_database {
@@ -5215,7 +5447,7 @@ fn gc_and_rollup_ltx_history_with_config(
         || eligible.windows(2).any(|w| {
             w[0].1 == LtxLevel::L0
                 && w[1].1 != LtxLevel::L0
-                && fetch_ltx_header_and_index_store(s3.as_ref(), &w[1].2).is_ok_and(|(hdr, _)| hdr.min_txid <= w[0].0)
+                && fetch_ltx_header_only_store(s3.as_ref(), &w[1].2).is_ok_and(|hdr| hdr.min_txid <= w[0].0)
         });
     let has_dup_l1 = eligible
         .iter()
@@ -5266,7 +5498,7 @@ fn gc_and_rollup_ltx_history_with_config(
                 LtxLevel::L0 => covered_l0_ranges.iter().any(|&(lo, hi)| t >= lo && t <= hi),
                 // Its last commit alone doesn't count: two cleanups at once can leave merged frames that overlap.
                 LtxLevel::L1 => covered_l1_ranges.iter().any(|&(lo, hi)| {
-                    let begins = || fetch_ltx_header_and_index_store(s3.as_ref(), key).map(|(hdr, _)| hdr.min_txid);
+                    let begins = || fetch_ltx_header_only_store(s3.as_ref(), key).map(|hdr| hdr.min_txid);
                     t >= lo && t <= hi && begins().is_ok_and(|first| first >= lo)
                 }),
                 LtxLevel::L2 => false,
@@ -5315,7 +5547,7 @@ fn gc_and_rollup_ltx_history_with_config(
         if let Some(h) = cache.get(key) {
             return Some(h.timestamp_ms);
         }
-        let (h, _) = fetch_ltx_header_and_index_store(s3.as_ref(), key).ok()?;
+        let h = fetch_ltx_header_only_store(s3.as_ref(), key).ok()?;
         let ts = h.timestamp_ms;
         cache.insert(key.to_string(), h);
         Some(ts)
@@ -5366,6 +5598,7 @@ fn gc_and_rollup_ltx_history_with_config(
                     batch_end == end,
                     encryption_key,
                     &mut header_cache,
+                    &mut object_sizes,
                     fail_on_delete_err,
                     l1_bucket_ms,
                     l1_age_cutoff_ms,
@@ -5441,6 +5674,7 @@ fn gc_and_rollup_ltx_history_with_config(
                 &eligible[i..slice_end],
                 encryption_key,
                 &mut header_cache,
+                &mut object_sizes,
                 fail_on_delete_err,
                 l1_bucket_ms,
             )? {
@@ -5556,6 +5790,7 @@ fn gc_and_rollup_ltx_history_with_config(
                 &eligible[i..slice_end],
                 encryption_key,
                 &mut header_cache,
+                &mut object_sizes,
                 fail_on_delete_err,
                 l2_bucket_ms,
             )? {
@@ -19166,6 +19401,7 @@ mod tests {
             .map(|tx| (tx, LtxLevel::L0, format!("dg/ltx/{tx:016x}.ltx")))
             .collect();
         let mut hcache = HashMap::new();
+        let mut sizes = HashMap::new();
         let step = merge_and_write_rollup_window(
             &store2,
             "dg/ltx/",
@@ -19173,6 +19409,7 @@ mod tests {
             &entries,
             Some(&key),
             &mut hcache,
+            &mut sizes,
             true,
             0,
         )
@@ -19193,6 +19430,7 @@ mod tests {
             (7, LtxLevel::L1, "gap/ltx/0000000000000007-l1-b.ltx".to_string()),
         ];
         let mut hcache3 = HashMap::new();
+        let mut sizes3 = HashMap::new();
         let gap_step = merge_and_write_rollup_window(
             &store3,
             "gap/ltx/",
@@ -19200,6 +19438,7 @@ mod tests {
             &gap_entries,
             None,
             &mut hcache3,
+            &mut sizes3,
             true,
             0,
         )
