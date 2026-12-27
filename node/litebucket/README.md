@@ -69,13 +69,13 @@ If yours is the right one, set `replace_larger_backup: true` for one start and t
 import { DatabaseSync } from 'node:sqlite';
 import { startReplicator } from 'litebucket';
 
+const dbs = [{ path: '/data/app.sqlite3', prefix: 'myapp/primary' }];
+await fetchBackup(dbs); // on a new server, before anything opens the database: see below
+
 const db = new DatabaseSync('/data/app.sqlite3');
 db.exec('PRAGMA journal_mode = WAL');
 
-const rep = startReplicator({
-  dbs: [{ path: '/data/app.sqlite3', prefix: 'myapp/primary' }],
-  interval_ms: 1000,
-});
+const rep = startReplicator({ dbs, interval_ms: 1000 });
 
 // ... run your app ...
 

@@ -288,7 +288,7 @@ ${table(['Builder method', 'Default', 'What it controls'], [
   ['<code>hotlist(bool)</code>', '<code>true</code>', 'Persist page 1 + hottest L1 working-set pages (priority) + B-tree interior <code>hot_page_ranges</code> in <code>manifest.json</code> on compaction &amp; shutdown. Env: <code>LITEBUCKET_HOTLIST</code>.'],
   ['<code>refresh_interval_ms(u64)</code>', '<code>500</code>', 'Background catch-up interval for readers. Env: <code>LITEBUCKET_REFRESH_MS</code>.'],
   ['<code>compact_every(u64)</code>', '<code>16</code>', 'Auto-compact into snapshot chunks every N transactions; <code>0</code> disables. Env: <code>LITEBUCKET_COMPACT_EVERY</code>.'],
-  ['<code>retain_hours(u64)</code> / <code>retain_txids(u64)</code>', '<code>32</code> txids (VFS)', 'How long commits stay in the bucket, by hours or transaction count. Env: <code>LITEBUCKET_RETAIN_HOURS</code> / <code>LITEBUCKET_RETAIN_TXIDS</code>.'],
+  ['<code>retain_hours(u64)</code> / <code>retain_txids(u64)</code>', '<code>32</code> txids (VFS)', 'How long commits stay in the bucket, by hours or transaction count. A restore usually reaches back only to the last compaction, see <a href="#restore">Known problem</a>. Env: <code>LITEBUCKET_RETAIN_HOURS</code> / <code>LITEBUCKET_RETAIN_TXIDS</code>.'],
   ['<code>shared_pool(bool)</code>', '<code>true</code>', 'Share L1/L2 caches across pooled connections in one process.'],
   ['<code>default_vfs(bool)</code>', '<code>litebucket://</code> URL', 'Force the process-default VFS on or off explicitly.'],
   ['<code>write_forwarding(bool)</code>', 'env', 'Force write forwarding on or off. On by default when <code>LITEBUCKET_ADVERTISE_ADDR</code> is set.'],

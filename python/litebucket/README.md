@@ -118,10 +118,13 @@ If yours is the right one, set `"replace_larger_backup": True` for one start and
 import sqlite3
 import litebucket
 
+dbs = [{"path": "/data/app.sqlite3", "prefix": "myapp/primary"}]
+fetch_backup(dbs)  # on a new server, before anything opens the database: see below
+
 conn = sqlite3.connect("/data/app.sqlite3")
 conn.execute("PRAGMA journal_mode = WAL")
 
-with litebucket.start_replicator({"dbs": [{"path": "/data/app.sqlite3", "prefix": "myapp/primary"}]}):
+with litebucket.start_replicator({"dbs": dbs}):
     conn.execute("INSERT INTO events (body) VALUES ('durable')")
     conn.commit()
 # Leaving the `with` block uploads the last changes.
