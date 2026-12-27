@@ -1833,6 +1833,12 @@ struct DbInner {
     /// initial 16-byte `dbFileVers` header probe at offset 24) in their active `SHARED` transaction.
     readers_with_data_reads: HashSet<usize>,
     growing: Arc<Mutex<GrowingBucket>>,
+    /// Subset of `shared_readers` that had their lock when a newer version was loaded. What SQLite has in its own cache is
+    /// still the old one, so they must not read any more from here. While there are any, nobody reads without our lock.
+    left_behind: HashSet<usize>,
+    /// The writer's commit is in the version that we have loaded meanwhile, and others may have written on top of it. After
+    /// a commit that makes the database smaller, SQLite also cuts the file. It must not cut off theirs.
+    own_commit_loaded: bool,
     /// Pre-fetched remote refresh deferred because `shared_readers` was non-empty when the
     /// background refresh finished; applied in ~1 µs as soon as `shared_readers` becomes empty.
     pending_refresh: Option<PendingRemoteRefresh>,
@@ -1924,6 +1930,7 @@ impl DbInner {
             && self.flushing_pages.is_empty()
             && self.flushing_commit_pages.is_none()
             && !self.publishing_commit
+            && self.left_behind.is_empty()
             && self.last_committed_change_counter.is_some();
         fr.page_size = self.page_size;
         fr.commit_pages = self.commit_pages;
@@ -2170,6 +2177,23 @@ impl DbInner {
         self.failed_sync_in_txn = true;
         self.sync_fast_read();
         Err(VfsError::Fenced)
+    }
+
+    /// It ends its transaction, or begins with the version that there is now.
+    fn no_longer_left_behind(&mut self, file_id: usize) {
+        if self.left_behind.remove(&file_id) && self.left_behind.is_empty() {
+            self.sync_fast_read();
+        }
+    }
+
+    /// While the answer to its upload was on its way, we have loaded a version that has the commit in it.
+    fn own_commit_is_loaded(&mut self) {
+        self.pending_truncate_pages = None;
+        self.commits += 1;
+        self.writer_base_commits = Some(self.commits);
+        self.flushes += 1;
+        self.last_write_at = Some(Instant::now());
+        self.own_commit_loaded = true;
     }
 
     /// Its upload may still be in the bucket, at the next number. What a refresh has fetched before that can hold
@@ -2893,7 +2917,8 @@ impl DbInner {
         if self.has_unflushed() {
             return Err(busy("cannot catch up while commits wait for their upload: flush them first"));
         }
-        self.catch_up_inner_opts(false)
+        // After a refused commit we can be at the newest version already. Without that look, nobody could write any more.
+        self.catch_up_inner_opts(self.fenced)
     }
 
     /// When this fails, the handle still has its last good version.
@@ -3099,7 +3124,12 @@ impl DbInner {
                 && self.flushing_pages.is_empty()
                 && self.readers_with_data_reads.is_empty()
             {
-                self.load_initial_index()?;
+                let before = std::mem::replace(&mut self.left_behind, self.shared_readers.clone());
+                if let Err(e) = self.load_initial_index() {
+                    self.left_behind = before; // it still has the old version
+                    self.sync_fast_read();
+                    return Err(e);
+                }
                 return Ok(true);
             }
             // Active reader that already read B-tree pages (or uncommitted/staged writer) hit a
@@ -10190,6 +10220,10 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         dirty_buf.clear();
         g.dirty_pages = dirty_buf;
         let res = match verified_res {
+            Ok(()) if g.current_txid >= next_txid => {
+                g.own_commit_is_loaded();
+                Ok(())
+            }
             Ok(()) => {
                 // Local huge_chunk_commit: untouched clean pages in L1 remain 100% valid, and
                 // dirty pages were already warmed into L2 under the new chunk keys! Invalidate
@@ -10507,6 +10541,10 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
 
         let mut g = wait_for_commit_publish_slot(inner);
         let res = match verified_res {
+            Ok(()) if g.current_txid >= next_txid => {
+                g.own_commit_is_loaded();
+                Ok(())
+            }
             Ok(()) => {
                 let tag = hdr.payload_crc64 ^ (hdr.timestamp_ms as u64);
                 g.object_tags.insert(Arc::from(key.as_str()), tag);
@@ -10763,24 +10801,39 @@ fn wait_for_commit_publish_slot(
 ) -> MutexGuard<'_, DbInner> {
     // A reader that becomes the writer meanwhile needs the pages it has seen, until its `COMMIT`. That may wait for us.
     let at_first = inner.lock().writer_owner;
-    wait_for_readers_but(inner, |g| {
+    let until = None;
+    wait_for_readers_but(inner, until, |g| {
         let commits = g.writer_lock_level == ffi::SQLITE_LOCK_EXCLUSIVE;
         g.writer_owner.filter(|&writer| commits || Some(writer) == at_first)
     })
+    .expect("it waits as long as it takes")
 }
 
+/// How long [`S3SqliteDb::catch_up`] waits for others to end their transactions, at least.
+const CATCH_UP_WAITS: Duration = Duration::from_secs(5);
+
+/// `None`: somebody still reads, and it is too late.
 fn wait_for_readers_but(
     inner: &Arc<Mutex<DbInner>>,
+    until: Option<Instant>,
     writer: impl Fn(&DbInner) -> Option<usize>,
-) -> MutexGuard<'_, DbInner> {
+) -> Option<MutexGuard<'_, DbInner>> {
     let mut g = inner.lock();
-    g.publishing_commit = true;
-    g.sync_fast_read();
     let cvar = Arc::clone(&g.readers_drained);
-    while g.shared_readers.iter().any(|&id| Some(id) != writer(&g)) {
+    loop {
+        // Each time: somebody else who waited may have let them in again.
+        g.publishing_commit = true;
+        g.sync_fast_read();
+        if g.shared_readers.iter().all(|&id| Some(id) == writer(&g)) {
+            return Some(g);
+        }
+        if until.is_some_and(|until| Instant::now() >= until) {
+            g.publishing_commit = false;
+            g.sync_fast_read();
+            return None;
+        }
         cvar.wait_for(&mut g, Duration::from_millis(50));
     }
-    g
 }
 
 /// Lock-free `SyncMode::Batched` flush: moves `staged_pages` into `flushing_pages`, drops
@@ -12138,6 +12191,7 @@ fn ensure_write_lease_unlocked(
             g.writer_owner = None;
             g.writer_lock_level = ffi::SQLITE_LOCK_NONE;
             g.writer_base_commits = None;
+            g.own_commit_loaded = false;
             g.writer_base_reset_gen = None;
         }
     };
@@ -13779,6 +13833,8 @@ impl DbInner {
             shared_readers: HashSet::new(),
             readers_with_data_reads: HashSet::new(),
             growing: Arc::default(),
+            left_behind: HashSet::new(),
+            own_commit_loaded: false,
             pending_refresh: None,
             failed_commits: 0,
             publishing_commit: false,
@@ -14509,19 +14565,32 @@ impl S3SqliteDb {
     ///
     /// Batched commits that wait for their upload are uploaded first. [`VfsError::Fenced`] means that
     /// another writer was faster and they are lost. With a transaction open on this handle the answer is
-    /// `SQLITE_BUSY`: the upload can wait for open reads, and would wait for this very handle.
+    /// `SQLITE_BUSY`: the upload can wait for open reads, and would wait for this very handle. It is the same if
+    /// another connection still reads after five seconds, or after the `busy_timeout` of this one if that is longer.
     pub fn catch_up(&mut self) -> Result<u64, VfsError> {
         if !self.conn.is_autocommit() {
             return Err(busy("cannot catch up while this handle has a transaction open: end it first"));
         }
         // Whoever reads now and writes later needs the version it has read to the end.
         let writer = self.state.inner.lock().writer_owner;
+        // By default, a handle has none.
+        let patience: i64 = self.conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap_or(0);
+        let until = || Some(Instant::now() + Duration::from_millis(patience as u64).max(CATCH_UP_WAITS));
+        let too_late = || busy("cannot catch up while another connection reads: end its transaction, and try again");
         // From here no new transaction begins, so nothing new is staged while the upload runs.
-        drop(wait_for_readers_but(&self.state.inner, |_| writer));
+        if wait_for_readers_but(&self.state.inner, until(), |_| writer).is_none() {
+            return Err(too_late());
+        }
         // Not `flush()`: that also reports older losses, and catching up is how to go on after one.
         let flushed = drain_all_staged_unlocked(&self.state.inner, false);
-        let mut g = wait_for_readers_but(&self.state.inner, |_| writer);
+        let Some(mut g) = wait_for_readers_but(&self.state.inner, until(), |_| writer) else {
+            return Err(flushed.err().unwrap_or_else(too_late));
+        };
         let res = flushed.and_then(|_| g.catch_up_inner());
+        if res.as_ref().is_ok_and(|applied| *applied > 0) {
+            let writer = g.shared_readers.clone();
+            g.left_behind = writer; // it can't commit any more, either
+        }
         g.publishing_commit = false;
         g.sync_fast_read();
         drop(g);
@@ -14601,7 +14670,7 @@ impl S3SqliteDb {
                         let _ = self.conn.execute_batch("ROLLBACK");
                         let fenced = self.was_fenced();
                         if fenced && attempt < max_retries {
-                            self.state.inner.lock().catch_up_inner()?;
+                            self.catch_up()?;
                             self.reopen_conn()?;
                             continue;
                         }
@@ -14616,7 +14685,7 @@ impl S3SqliteDb {
                 Err(e) => {
                     let _ = self.conn.execute_batch("ROLLBACK");
                     if self.was_fenced() && attempt < max_retries {
-                        self.state.inner.lock().catch_up_inner()?;
+                        self.catch_up()?;
                         self.reopen_conn()?;
                         continue;
                     }
@@ -14868,12 +14937,14 @@ unsafe extern "C" fn main_close(file: *mut ffi::sqlite3_file) -> c_int {
                 let mut g = state.inner.lock();
                 g.shared_readers.remove(&file_id);
                 g.readers_with_data_reads.remove(&file_id);
+                g.no_longer_left_behind(file_id);
                 g.readers_drained.notify_all();
                 g.connection_commits.remove(&file_id);
                 if g.writer_owner == Some(file_id) {
                     g.writer_owner = None;
                     g.writer_lock_level = ffi::SQLITE_LOCK_NONE;
                     g.writer_base_commits = None;
+                    g.own_commit_loaded = false;
                     g.writer_base_reset_gen = None;
                     g.failed_sync_in_txn = false;
                     g.lost_pages.clear();
@@ -14966,6 +15037,11 @@ unsafe extern "C" fn main_read(
         let mut g = state.inner.lock();
         g.last_activity_at = Instant::now();
         let is_writer = g.writer_owner == Some(file_id);
+        // SQLite begins with the version, or with all of page 1 if its cache is empty, and doesn't read them again later.
+        if i_ofst != 0 && !is_header_version_probe && g.left_behind.contains(&file_id) {
+            set_last_vfs_error("a newer version was loaded in the middle of this transaction: run it again");
+            return ffi::SQLITE_IOERR_READ;
+        }
         if !is_header_version_probe && f.lock_level >= ffi::SQLITE_LOCK_SHARED {
             g.readers_with_data_reads.insert(file_id);
             f.recorded_data_read = true;
@@ -14982,6 +15058,7 @@ unsafe extern "C" fn main_read(
         if req_start >= total_bytes {
             if is_header_version_probe {
                 f.last_seen_reset_gen = g.pager_reset_gen;
+                g.no_longer_left_behind(file_id);
             }
             out.fill(0);
             return ffi::SQLITE_IOERR_SHORT_READ;
@@ -15136,6 +15213,10 @@ unsafe extern "C" fn main_read(
             if prev_cc_missing {
                 g.sync_fast_read();
             }
+        }
+
+        if i_ofst == 0 || is_header_version_probe {
+            g.no_longer_left_behind(file_id);
         }
 
         // CRITICAL SQLITE PCACHE INVALIDATION:
@@ -15307,6 +15388,9 @@ unsafe extern "C" fn main_truncate(
             }
             if g.failed_sync_in_txn && !g.mutant_hooks.disable_rollback_sync_suppression {
                 // Ignore rollback page restorations after a failed xSync so local state stays pristine.
+                return ffi::SQLITE_OK;
+            }
+            if g.own_commit_loaded {
                 return ffi::SQLITE_OK;
             }
             if g.page_size == 0 {
@@ -15596,6 +15680,7 @@ unsafe extern "C" fn main_unlock(file: *mut ffi::sqlite3_file, e_lock: c_int) ->
                     g.writer_owner = None;
                     g.writer_lock_level = ffi::SQLITE_LOCK_NONE;
                     g.writer_base_commits = None;
+                    g.own_commit_loaded = false;
                     g.writer_base_reset_gen = None;
                     g.failed_sync_in_txn = false;
                     g.lost_pages.clear();
@@ -15612,6 +15697,7 @@ unsafe extern "C" fn main_unlock(file: *mut ffi::sqlite3_file, e_lock: c_int) ->
                 if e_lock == ffi::SQLITE_LOCK_NONE {
                     g.shared_readers.remove(&file_id);
                     g.readers_with_data_reads.remove(&file_id);
+                    g.no_longer_left_behind(file_id);
                     g.readers_drained.notify_all();
                 }
                 g.apply_pending_refresh_if_idle()
@@ -16882,6 +16968,8 @@ fn open_dynamic_uri_state(
         shared_readers: HashSet::new(),
         readers_with_data_reads: HashSet::new(),
         growing: Arc::default(),
+        left_behind: HashSet::new(),
+        own_commit_loaded: false,
         pending_refresh: None,
         failed_commits: 0,
         publishing_commit: false,
