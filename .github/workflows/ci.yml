@@ -43,8 +43,8 @@ jobs:
             END { exit $bad }'
       - name: Clippy (-D warnings)
         run: cargo clippy -p litebucket-cas -p litebucket-vfs -p litebucket-ext -p litebucket-node -p litebucket --all-targets -- -D warnings
-      - name: Unit & write-forwarding tests
-        run: cargo test -p litebucket-cas -p litebucket-vfs --lib -p litebucket-handoff -p litebucket
+      - name: Unit tests
+        run: cargo test -p litebucket-vfs --lib
       - name: Run the unit test that forks, alone
         run: |
           cargo test -p litebucket-vfs --lib -- --ignored --exact \
@@ -124,6 +124,29 @@ jobs:
           done
           exit ${failed:-0}
 
+  test-program:
+    name: The Program, All Other Packages & Slow Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Every package but litebucket-vfs, with all its tests
+        run: cargo test --workspace --exclude litebucket-vfs
+      - name: Tests of litebucket-vfs for which test-core has no time
+        run: >-
+          cargo test -p litebucket-vfs
+          --test hardening_and_relational_matrix
+          --test large_db_profile
+          --test local_branch_torture
+          --test overlay_logic
+          --test p0_p1_hardening_suite
+          --test perf_oracle_and_fiemap
+          --test rebulk_billing_and_recovery_pilot
+          --test router_vfs
+      - name: Overlays against a live RustFS
+        run: scripts/test-overlay-rustfs.sh
+
   test-dst-mutants:
     name: 11-World DST (550 seeds) & 28 Mutants
     runs-on: ubuntu-latest
@@ -154,7 +177,12 @@ jobs:
         run: cargo build --release -p litebucket-node -p litebucket-ext
       - name: Run Node.js 24 node:sqlite VFS, middleware, worker_threads, multi-process & WAL tests
         working-directory: node/litebucket
-        run: npm test
+        run: for test in test/*.test.mjs; do echo "Running node/litebucket/$test"; node --test "$test"; done
+      - name: Run the tests of the site's playground
+        working-directory: docs-site
+        run: |
+          npm ci
+          for test in test/*.test.mjs; do echo "Running docs-site/$test"; node --test "$test"; done
 
   test-python-sqlite:
     name: Python 3 (stdlib sqlite3) Cloud VFS, CoW Branching, WAL & ASGI Middleware
@@ -169,7 +197,11 @@ jobs:
       - name: Build release liblitebucket.so
         run: cargo build --release -p litebucket-ext
       - name: Run Python 3 VFS, multi-process, WAL replicator & ASGI middleware tests
-        run: python3 -m unittest discover -s python/litebucket/tests -v
+        run: |
+          for test in python/litebucket/tests/test_*.py; do
+            echo "Running $test"
+            python3 -m unittest discover -s python/litebucket/tests -p "${test##*/}" -v
+          done
 
   test-laravel-rust:
     name: laravel-litebucket Tests, Clippy & Docs
@@ -188,7 +220,7 @@ jobs:
       - name: Clippy (-D warnings)
         run: cargo clippy -p laravel-litebucket --all-targets -- -D warnings
       - name: Tests
-        run: cargo test -p laravel-litebucket
+        run: cargo test --workspace
       - name: Rustdoc (-D warnings)
         run: RUSTDOCFLAGS="-D warnings" cargo doc -p laravel-litebucket --no-deps
 
@@ -212,13 +244,11 @@ jobs:
           # Without it, every test that needs the native library is skipped.
           LITEBUCKET_EXT_PATH: ${{ github.workspace }}/target/release/liblitebucket.so
         run: |
-          ruby -Ilib test/test_json_once.rb
-          ruby -Ilib test/test_litebucket.rb
-          ruby -Ilib test/test_lost_commits.rb
-          ruby -Ilib test/test_app_locks.rb
-          ruby -Ilib test/test_replicate_options.rb
-          ruby -Ilib test/test_process_end.rb
-          ruby -Ilib test/test_solid_queue.rb
+          for test in test/test_*.rb; do
+            case $test in *_s3.rb) continue ;; esac # they need the bucket that is started below
+            echo "Running ruby/litebucket/$test"
+            ruby -Ilib "$test"
+          done
           gem build litebucket.gemspec -o /tmp/litebucket-ci.gem
       - name: Start RustFS S3 container
         run: |
@@ -245,8 +275,10 @@ jobs:
           AWS_USE_PATH_STYLE_ENDPOINT: "true"
           LITEBUCKET_BUCKET: litebucket-ci
         run: |
-          ruby -Ilib test/test_multireplica_s3.rb
-          ruby -Ilib test/test_replicate_s3.rb
+          for test in test/test_*_s3.rb; do
+            echo "Running ruby/litebucket/$test"
+            ruby -Ilib "$test"
+          done
       - name: Run live RustFS Gear 1 Litestream-parity proof (--exec, SIGTERM drain, checkpoint, compact, multi-tenant)
         env:
           AWS_ENDPOINT_URL: http://127.0.0.1:8989
@@ -260,3 +292,17 @@ jobs:
       - name: Stop RustFS container
         if: always()
         run: docker rm -f ci-rustfs >/dev/null 2>&1 || true
+
+  every-test-ran:
+    name: Every test file has run
+    # Every job that runs tests belongs here: the check reads their logs.
+    needs: [test-core, test-program, test-dst-mutants, test-node-sqlite, test-python-sqlite, test-laravel-rust, test-ruby-multireplica-s3]
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - run: scripts/check-every-test-ran.py "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+        env:
+          GH_TOKEN: ${{ github.token }}
