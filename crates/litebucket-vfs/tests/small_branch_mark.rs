@@ -288,7 +288,7 @@ fn databases_below(b: &Arc<Bucket>) {
 
 /// The files of the branch itself.
 fn own(key: &str) -> bool {
-    ["manifest.json", "write_lock.json", "ltx/", "snapshots/"].iter().any(|n| key.starts_with(&format!("{BR}/{n}")))
+    ["manifest.json", "write_lock.json", "lease.json", "ltx/", "snapshots/"].iter().any(|n| key.starts_with(&format!("{BR}/{n}")))
 }
 
 /// Every other file, with its content and its ETag.
@@ -381,6 +381,8 @@ fn an_expired_branch_spares_the_databases_below_its_name() {
                 let made = branch_sqlite_prefix_with_store_ttl(b.clone(), MAIN, branch, None, false, None, None, true, Some(3_600));
                 assert_eq!(made.unwrap().virtual_branch, compacted, "{what}");
                 sql(&b, branch, "INSERT INTO t VALUES (9, 'mine')");
+                // `litebucket run` writes it. If it stayed, the next `overlay push` to this name would be refused.
+                b.put(&format!("{branch}/lease.json"), Bytes::from_static(b"{}"));
             }
             let everything = b.objects.lock().clone();
             let gc = |now_ms, dry_run| gc_expired_branches_with_store(b.clone(), folder, now_ms, dry_run).unwrap();

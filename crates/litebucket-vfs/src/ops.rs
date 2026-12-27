@@ -2143,8 +2143,10 @@ fn shred(store: &Arc<dyn BlockingObjectStore>, prefix: &str, only_this_one: bool
 }
 
 /// The prefix, with a slash, of the database that a file belongs to. `None`: it is no file of one.
+///
+/// `lease.json` is what `litebucket run` writes.
 fn database_of(key: &str) -> Option<&str> {
-    for name in ["manifest.json", "write_lock.json"] {
+    for name in ["manifest.json", "write_lock.json", "lease.json"] {
         if let Some(ps) = key.strip_suffix(name).filter(|ps| ps.ends_with('/')) {
             return Some(ps);
         }
@@ -3552,6 +3554,31 @@ pub fn read_redact_sql(path: &Path) -> Result<String, VfsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whoever clears up one database deletes exactly what this says.
+    #[test]
+    fn it_knows_which_database_a_file_belongs_to() {
+        for (key, db) in [
+            ("a/manifest.json", Some("a/")),
+            ("a/write_lock.json", Some("a/")),
+            ("a/lease.json", Some("a/")),
+            ("a/ltx/0000000000000001.ltx", Some("a/")),
+            ("a/snapshots/c00000000-0000000000000001-0123456789ab.ltx", Some("a/")),
+            ("a/snapshots/boot-0000000000000001-0123456789ab.lbp", Some("a/")),
+            // One below another, also with such a name itself.
+            ("a/b/ltx/0000000000000001.ltx", Some("a/b/")),
+            ("a/b/manifest.json", Some("a/b/")),
+            ("a/ltx/ltx/0000000000000001.ltx", Some("a/ltx/")),
+            ("a/snapshots/b/ltx/0000000000000001.ltx", Some("a/snapshots/b/")),
+            ("a/ltx/b/snapshots/c00000000-0000000000000001-0123456789ab.ltx", Some("a/ltx/b/")),
+            // A pin says that another branch still needs files of `a`.
+            ("a/branches/b.json", None),
+            ("a/my-manifest.json", None),
+            ("a/notes.txt", None),
+        ] {
+            assert_eq!(database_of(key), db, "{key}");
+        }
+    }
 
     #[test]
     fn parses_relative_rfc3339_and_epoch_timestamps() {
