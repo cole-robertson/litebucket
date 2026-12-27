@@ -10697,7 +10697,7 @@ fn frames_after(
 
 /// Fail when commits between `current_txid` and the frame at `key` are missing. The manifest and the
 /// listing are read at different moments, and another node's cleanup can land in between.
-fn check_follows(key: &str, hdr: &LtxHeader, current_txid: u64) -> Result<(), VfsError> {
+pub(crate) fn check_follows(key: &str, hdr: &LtxHeader, current_txid: u64) -> Result<(), VfsError> {
     let next = current_txid.saturating_add(1);
     if hdr.min_txid <= next || hdr.is_chunk_commit() || hdr.is_snapshot() {
         return Ok(());
