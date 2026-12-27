@@ -1063,6 +1063,85 @@ async fn cli_shred_says_when_it_is_not_finished() {
     assert_eq!(left(), Vec::<String>::new());
 }
 
+/// The app would go on without a backup.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_replicate_starts_no_app_if_its_port_is_taken() {
+    let (s3, tmp) = (MockS3::default(), TempDirGuard::new("replicate-port"));
+    let (addr, _srv) = s3.start().await;
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (db, started) = (tmp.path().join("db0.sqlite3"), tmp.path().join("started"));
+    let out = cli_cmd(&format!("http://{addr}"))
+        .args(["replicate", "--metrics-addr", &taken.local_addr().unwrap().to_string()])
+        .args(["--db", &format!("{}=e2e/db0", db.display()), "--", "touch", started.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains("Address already in use"), "{said}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!started.exists());
+}
+
+/// If the app's program doesn't exist, nobody must take this for a server that has started. The port stays taken here
+/// all the time, so that no other test gets it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_replicate_opens_no_port_if_its_app_cannot_start() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let (s3, tmp) = (MockS3::default(), TempDirGuard::new("replicate-no-app"));
+    let (addr, _srv) = s3.start().await;
+    let taken = tokio::net::TcpSocket::new_v4().unwrap();
+    taken.set_reuseaddr(true).unwrap();
+    taken.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = taken.local_addr().unwrap();
+    let over = Arc::new(AtomicBool::new(false));
+    let client = std::thread::spawn({
+        let over = Arc::clone(&over);
+        move || {
+            let mut connected = 0;
+            while !over.load(SeqCst) {
+                connected += usize::from(std::net::TcpStream::connect(port).is_ok());
+            }
+            connected
+        }
+    });
+    for _ in 0..10 {
+        let out = cli_cmd(&format!("http://{addr}"))
+            .args(["replicate", "--metrics-addr", &port.to_string()])
+            .args(["--db", &format!("{}=e2e/db0", tmp.path().join("db0.sqlite3").display()), "--", "/no/such/program"])
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && said.contains("No such file or directory"), "{said}");
+    }
+    over.store(true, SeqCst);
+    assert_eq!(client.join().unwrap(), 0);
+}
+
+/// This program has the port when the app starts. If the app had it too, the next `litebucket replicate` couldn't start.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_replicate_does_not_hand_its_port_to_the_app() {
+    let (s3, tmp) = (MockS3::default(), TempDirGuard::new("replicate-inherit"));
+    let up = tmp.path().join("up");
+    let app = format!("echo $$ > {0}.new; mv {0}.new {0}; exec sleep 100", up.display());
+    let mut replicate = Replicate::start(&s3, &tmp, 1, &["--", "sh", "-c", &app]).await;
+    until("the app is up", || up.exists()).await;
+    replicate.until("/ready", 200).await;
+    let port = replicate.url("").unwrap().replace("http://", "");
+    replicate.process.kill().unwrap();
+    replicate.process.wait().unwrap();
+    // Not at the first try: a connection of another test can have it for a moment.
+    let begun = Instant::now();
+    while std::net::TcpListener::bind(&port).is_err() && begun.elapsed() < Duration::from_secs(20) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let free = std::net::TcpListener::bind(&port);
+    let app: libc::pid_t = std::fs::read_to_string(up).unwrap().trim().parse().unwrap();
+    assert_eq!(unsafe { libc::kill(app, libc::SIGKILL) }, 0, "the app has ended, so this test shows nothing");
+    free.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_branch_ttl_gc_and_envelope_1put_rekey() {
     let s3 = MockS3::default();

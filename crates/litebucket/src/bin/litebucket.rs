@@ -3166,6 +3166,34 @@ fn flag_vals(args: &[String], name: &str) -> Vec<String> {
     out
 }
 
+/// The port for the endpoints, not open yet: whether somebody else has it shows here, but nobody can connect.
+async fn take_port(addr: &str) -> std::io::Result<tokio::net::TcpSocket> {
+    use tokio::net::TcpSocket;
+    let mut taken = Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{addr} has no address")));
+    for addr in tokio::net::lookup_host(addr).await? {
+        let socket = if addr.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() };
+        taken = socket.and_then(|socket| {
+            #[cfg(not(windows))] // there it would let two programs have the same port
+            socket.set_reuseaddr(true)?;
+            socket.bind(addr).map(|()| socket)
+        });
+        if taken.is_ok() {
+            break;
+        }
+    }
+    taken
+}
+
+/// The app runs, so the port may be open. If another program that had taken it as well was faster, the app has to end
+/// too: it would go on without a backup.
+async fn open_port(port: tokio::net::TcpSocket, app: Option<&mut Child>) -> std::io::Result<tokio::net::TcpListener> {
+    let open = port.listen(1024);
+    if let (Err(_), Some(app)) = (&open, app) {
+        terminate_pgroup_gracefully(app, Duration::from_secs(25)).await;
+    }
+    open
+}
+
 fn spawn_replicate_child(
     exec_cmd: Option<&str>,
     trailing_cmd: &[String],
@@ -3536,12 +3564,17 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
         }
     }
 
+    // If the port is taken, this program ends, and an app that runs already would go on without a backup.
+    let port = match metrics_addr {
+        Some(addr) => Some(take_port(&addr).await?),
+        None => None,
+    };
     let mut child = spawn_replicate_child(exec_cmd.as_deref(), trailing_cmd)?;
     let draining_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let metrics_task = if let Some(addr_str) = metrics_addr {
+    let metrics_task = if let Some(port) = port {
+        let listener = open_port(port, child.as_mut()).await?;
         let pool_m = Arc::clone(&status);
         let draining_m = Arc::clone(&draining_flag);
-        let listener = tokio::net::TcpListener::bind(&addr_str).await?;
         let bound = listener.local_addr()?;
         info!(metrics_addr = %bound, "litebucket replicate serving /metrics, /healthz, /ready");
         let router = axum::Router::new()
@@ -4033,6 +4066,23 @@ mod tests {
         assert_eq!(flag_val(&args, "--missing"), None);
         let trailing = s(&["--prefix"]);
         assert_eq!(flag_val(&trailing, "--prefix"), None);
+    }
+
+    #[tokio::test]
+    async fn a_port_is_taken_before_the_app_starts_and_open_after_it() {
+        let port = take_port("localhost:0").await.unwrap();
+        let addr = port.local_addr().unwrap();
+        assert!(tokio::net::TcpStream::connect(addr).await.is_err(), "nobody can connect yet");
+        let late = take_port(&addr.to_string()).await.unwrap();
+        let _open = open_port(port, None).await.unwrap();
+        tokio::net::TcpStream::connect(addr).await.unwrap();
+        let taken = std::io::ErrorKind::AddrInUse;
+        assert_eq!(take_port(&addr.to_string()).await.unwrap_err().kind(), taken);
+
+        // Two had taken it at the same time. The slower one's app doesn't go on without a backup.
+        let mut app = spawn_replicate_child(Some("sleep 100"), &[]).unwrap().unwrap();
+        assert_eq!(open_port(late, Some(&mut app)).await.unwrap_err().kind(), taken);
+        assert!(app.try_wait().unwrap().is_some(), "its app has ended");
     }
 
     #[test]
