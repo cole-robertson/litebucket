@@ -343,17 +343,27 @@ impl BlockingObjectStore for NodeS3View {
     }
 
     fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Bytes, S3Error> {
+        self.get_range_with_etag(key, start, end_inclusive).map(|(bytes, _)| bytes)
+    }
+
+    fn get_range_with_etag(
+        &self,
+        key: &str,
+        start: u64,
+        end_inclusive: u64,
+    ) -> Result<(Bytes, Option<String>), S3Error> {
         let mut g = self.s3.inner.lock();
         self.check_pre_fault(&mut g, key)?;
         g.stats.range_requests += 1;
         match g.objects.get(key) {
-            Some((body, _)) => {
+            Some((body, etag)) => {
+                let etag = etag.clone();
                 let s = (start as usize).min(body.len());
                 let e = ((end_inclusive as usize) + 1).min(body.len());
                 let slice = if s <= e { &body[s..e] } else { &[] };
                 let b = Bytes::copy_from_slice(slice);
                 g.stats.bytes_downloaded += b.len() as u64;
-                Ok(b)
+                Ok((b, Some(etag)))
             }
             None => Err(S3Error::NotFound(key.to_string())),
         }

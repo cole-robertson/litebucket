@@ -84,6 +84,8 @@ jobs:
           --test merge_history
           --test missing_branch_file
           --test multiprocess_os_chaos
+          --test one_file_one_name
+          --test one_version
           --test open_race
           --test other_page_sizes
           --test overtaken_compaction

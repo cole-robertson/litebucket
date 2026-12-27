@@ -22,6 +22,7 @@ use crate::cache::{DbPageCache, SharedRamCache};
 use crate::crypto::{AES_GCM_OVERHEAD, EncryptionKey, WrappedDek};
 use crate::dirty_buf::{DEFAULT_DIRTY_SPILL_PAGES, DirtyPageBuffer};
 use crate::disk_cache::DiskPageCache;
+use crate::files::{ETag, FileId, Listed, Listing, manifest_if_newer, read_file};
 use crate::ltx::{
     BOOT_PACK_MAX_PAGES, LTX_FLAG_INCREMENTAL, LTX_FLAG_SNAPSHOT, LTX_HEADER_SIZE,
     LtxError, LtxHeader, decode_boot_pack, decode_chunk_commit_payload, decode_index,
@@ -1446,11 +1447,36 @@ fn take_prefetched_list(bucket: &str, prefix_slash: &str) -> Option<PrefetchedWa
 const INLINE_LTX_MAX_BYTES: u64 = 128 * 1024;
 const INLINE_LTX_TOTAL_BUDGET: u64 = 1024 * 1024;
 
+/// What an open needs first.
+struct Wave1 {
+    manifest: Result<litebucket_cas::ObjectData, S3Error>,
+    listing: Vec<litebucket_cas::ListedObject>,
+}
+
+impl Wave1 {
+    /// With the manifest from after the listing. `None` if the database was deleted or replaced: start over.
+    fn after(
+        used: Option<&litebucket_cas::ObjectData>,
+        manifest: Result<litebucket_cas::ObjectData, S3Error>,
+        listing: Vec<litebucket_cas::ListedObject>,
+    ) -> Option<Self> {
+        let life = |obj: &litebucket_cas::ObjectData| serde_json::from_slice::<SnapshotManifest>(&obj.body).ok().map(|m| m.life);
+        let same = match (used, &manifest) {
+            (Some(used), Ok(now)) => life(used) == life(now),
+            // The first compaction of a small database.
+            (None, Ok(now)) => life(now) == Some(None),
+            (_, Err(_)) => false,
+        };
+        same.then_some(Wave1 { manifest, listing })
+    }
+}
+
 enum FetchedRemoteFrame {
     Standard {
         key: String,
         hdr: LtxHeader,
         pgnos: Vec<u32>,
+        etag: ETag,
     },
     ChunkCommit {
         max_txid: u64,
@@ -1977,7 +2003,7 @@ impl DbInner {
         fetch_ltx_header_and_index_store(self.s3.as_ref(), key)
     }
 
-    fn apply_index_to_map(&mut self, key: &str, hdr: &LtxHeader, pgnos: &[u32]) {
+    fn apply_index_to_map(&mut self, key: &str, hdr: &LtxHeader, pgnos: &[u32], etag: ETag) {
         self.page_size = hdr.page_size as usize;
         self.page_index.set_page_size(self.page_size);
         self.dirty_pages.set_page_size(self.page_size);
@@ -2011,6 +2037,7 @@ impl DbInner {
                 self.last_committed_change_counter = None;
             }
         }
+        self.page_index.set_file(key, FileId::new(hdr, etag));
         self.page_index.retain_up_to(self.commit_pages);
         if !self.mutant_hooks.skip_cache_invalidation {
             self.cache.invalidate_above(self.commit_pages);
@@ -2094,9 +2121,9 @@ impl DbInner {
         let mut applied = 0u64;
         for frame in frames {
             match frame {
-                FetchedRemoteFrame::Standard { key, hdr, pgnos } => {
+                FetchedRemoteFrame::Standard { key, hdr, pgnos, etag } => {
                     if hdr.max_txid > self.current_txid {
-                        self.apply_index_to_map(&key, &hdr, &pgnos);
+                        self.apply_index_to_map(&key, &hdr, &pgnos, etag);
                         self.shift_schema_if_whole(&hdr, &pgnos);
                         applied += 1;
                     }
@@ -2317,8 +2344,10 @@ impl DbInner {
     /// manifest before it deletes anything, so if that is still the same one, they are really gone.
     fn load_index_retrying(&mut self, had_prior_state: bool) -> Result<(), VfsError> {
         let mut tried = None;
+        let mut newer = None;
         for _ in 0..8 {
-            match self.load_index(had_prior_state) {
+            match self.load_index(had_prior_state, &mut newer) {
+                Err(_) if newer.is_some() => debug!(prefix = %self.prefix, "a cleanup came in between; the same listing, with the newer manifest"),
                 Err(VfsError::S3(S3Error::NotFound(gone)))
                     if tried.as_ref() != Some(&self.last_manifest_etag) =>
                 {
@@ -2328,7 +2357,7 @@ impl DbInner {
                 res => return res.map_err(|e| self.no_such_point(e)),
             }
         }
-        self.load_index(had_prior_state).map_err(|e| self.no_such_point(e))
+        self.load_index(had_prior_state, &mut newer).map_err(|e| self.no_such_point(e))
     }
 
     /// What a point in time builds on is gone. That happens to every point before the retention window.
@@ -2351,7 +2380,12 @@ impl DbInner {
     }
 
     /// Pages in L1 belong to the version before until the new index is complete.
-    fn load_index(&mut self, had_prior_state: bool) -> Result<(), VfsError> {
+    ///
+    /// The manifest and the listing are fetched at the same time, so the manifest can be the older one. Then a cleanup may
+    /// have freed numbers in between, and the listing has a rejected upload under one of them. Whoever deletes commits has
+    /// published a manifest with them first: so one from after the listing tells which of the listed ones still count.
+    /// If there is a newer one, this fails and leaves it in `newer`, with the listing. That is all the next try needs.
+    fn load_index(&mut self, had_prior_state: bool, newer: &mut Option<Wave1>) -> Result<(), VfsError> {
         let unsaved_key = self.has_unsaved_key();
         self.page_index = PageIndex::new(self.page_size);
         self.last_committed_change_counter = None;
@@ -2376,8 +2410,12 @@ impl DbInner {
         let lock_key = self.write_lock_key();
         let mut lock_obj_opt: Option<litebucket_cas::ObjectData> = None;
         let mut fetched_write_lock = false;
+        let given = newer.take();
+        let manifest_is_newer = given.is_some();
         let (manifest_res, list_res) =
-            if let Some((manifest_obj, prefetched_ltx)) =
+            if let Some(given) = given {
+                (given.manifest, Ok(given.listing))
+            } else if let Some((manifest_obj, prefetched_ltx)) =
                 take_prefetched_list(&self.s3_bucket, &prefix_slash)
             {
                 let m = match manifest_obj {
@@ -2427,6 +2465,7 @@ impl DbInner {
                 (m, l)
             };
 
+        let used_manifest = manifest_res.as_ref().ok().cloned();
         let require_encrypted = self.require_encrypted();
         let (mut live_txid, mut next_snapshot) = (0, None);
         let mut usable_manifest: Option<SnapshotManifest> = match manifest_res {
@@ -2613,6 +2652,10 @@ impl DbInner {
                 has_legacy_snapshot = true;
             }
         }
+        // The commits after the snapshot, as they were listed. A newer manifest needs no others.
+        let not_commits = items_to_fetch.len();
+        let mut listed = Vec::new();
+        let listing: Vec<_> = objects.iter().filter(|obj| parse_txid_from_key(&obj.key) > Some(base_txid)).cloned().collect();
         let mut merged_later: Vec<String> = Vec::new();
         let mut spans: Vec<(u64, u64)> = Vec::new();
         for obj in objects {
@@ -2641,8 +2684,12 @@ impl DbInner {
             } else {
                 None
             };
+            listed.push(ETag::new(&obj.etag));
             items_to_fetch.push((obj.key, inline_sz));
         }
+        let looks = !listed.is_empty() && !manifest_is_newer;
+        let look = |s3: &dyn BlockingObjectStore| manifest_if_newer(s3, &manifest_key, used_manifest.as_ref());
+        let mut newer_manifest = None;
 
         // Wave 2: fetch legacy snapshot header (if any) + uncompacted LTX entries + optional
         // 1-RTT `boot_pack` concurrently (plus `write_lock.json` if Wave 1 came from prefetch and
@@ -2653,7 +2700,8 @@ impl DbInner {
             let fetched = if self.s3.supports_parallel_io()
                 && (!items_to_fetch.is_empty() as usize
                     + boot_pack_to_fetch.is_some() as usize
-                    + need_lock_w2 as usize)
+                    + need_lock_w2 as usize
+                    + looks as usize)
                     > 1
             {
                 let s3_a = Arc::clone(&self.s3);
@@ -2662,15 +2710,18 @@ impl DbInner {
                 let items_ref = &items_to_fetch;
                 let lk = lock_key.clone();
                 let bp_key_opt = boot_pack_to_fetch.as_ref().map(|(k, _, _)| k.clone());
-                let (f_res, bp_res, w_res) = std::thread::scope(|s| {
+                let (s3_d, look) = (Arc::clone(&self.s3), &look);
+                let (f_res, bp_res, w_res, m_res) = std::thread::scope(|s| {
                     let h_items = (!items_ref.is_empty())
                         .then(|| s.spawn(move || fetch_ltx_entries_batch(&s3_a, items_ref)));
                     let h_bp = bp_key_opt.map(|bk| s.spawn(move || s3_c.get_object(&bk)));
                     let h_lock = need_lock_w2.then(|| s.spawn(move || s3_b.get_object(&lk)));
+                    let h_look = looks.then(|| s.spawn(move || look(s3_d.as_ref())));
                     (
                         h_items.map(|h| h.join().expect("wave2 items thread panicked")),
                         h_bp.map(|h| h.join().expect("wave2 boot_pack thread panicked")),
                         h_lock.map(|h| h.join().expect("wave2 write lock thread panicked")),
+                        h_look.map(|h| h.join().expect("wave2 manifest thread panicked")),
                     )
                 });
                 if let Some(w) = w_res {
@@ -2682,7 +2733,10 @@ impl DbInner {
                 if let (Some(Ok(bp_obj)), Some((_, bp_ps, bp_txid))) = (bp_res, boot_pack_to_fetch.as_ref()) {
                     boot_pack_raw = Some((bp_obj.body, *bp_ps, *bp_txid));
                 }
+                // Both can fail for the same reason, and the newer manifest helps.
+                newer_manifest = m_res.transpose()?.flatten();
                 match f_res {
+                    Some(_) if newer_manifest.is_some() => Vec::new(),
                     Some(res) => res?,
                     None => Vec::new(),
                 }
@@ -2692,12 +2746,24 @@ impl DbInner {
                 {
                     boot_pack_raw = Some((bp_obj.body, bp_ps, bp_txid));
                 }
-                if !items_to_fetch.is_empty() {
+                let fetched = if !items_to_fetch.is_empty() {
                     fetch_ltx_entries_batch(&self.s3, &items_to_fetch)?
                 } else {
                     Vec::new()
+                };
+                if looks {
+                    newer_manifest = look(self.s3.as_ref())?;
                 }
+                fetched
             };
+            // One of them was read after its number had been freed, perhaps. Not if the manifest is still the same now.
+            if newer_manifest.is_none() && !as_listed(&listed, &fetched[not_commits..]) {
+                newer_manifest = look(self.s3.as_ref())?;
+            }
+            if let Some(manifest) = newer_manifest {
+                *newer = Wave1::after(used_manifest.as_ref(), manifest, listing);
+                return Err(S3Error::NotFound("commits that a cleanup has deleted".into()).into());
+            }
             let keys = items_to_fetch.iter().map(|(key, _)| key.as_str());
             let later = fetch_ltx_headers_batch(&self.s3, &merged_later)?;
             if let (Some(pin), Some(next), true) = (self.pin_txid, next_snapshot, usable_manifest.is_none()) {
@@ -2711,7 +2777,8 @@ impl DbInner {
             let later = merged_later.iter().map(String::as_str).zip(later.iter().map(|f| f.0));
             let states = frame_states(&keys.zip(fetched.iter().map(|f| f.0)).chain(later).collect::<Vec<_>>());
             let mut damaged = None;
-            for (idx, (hdr, pgnos, inline_body)) in fetched.into_iter().enumerate() {
+            for (idx, (hdr, pgnos, inline_body, etag)) in fetched.into_iter().enumerate() {
+                let etag = etag.unwrap_or_default();
                 let key = &items_to_fetch[idx].0;
                 if has_inline_chunk && idx == 0 {
                     // Chunk is already indexed in O(1) RAM via `apply_chunk_manifest`; only stash
@@ -2734,7 +2801,7 @@ impl DbInner {
                 if hdr.is_chunk_commit() {
                     let body = match inline_body {
                         Some(b) => b,
-                        None => self.s3.get_object(key)?.body,
+                        None => read_file(self.s3.as_ref(), key, 0, hdr.chunk_commit_len() - 1, Some(FileId::new(&hdr, etag)))?,
                     };
                     let (_, json_bytes) = decode_chunk_commit_payload(&body)?;
                     let m: SnapshotManifest = serde_json::from_slice(json_bytes).map_err(|e| {
@@ -2745,7 +2812,7 @@ impl DbInner {
                     self.apply_chunk_manifest(&m, false);
                     damaged = None; // a whole version: nothing before it matters
                 } else {
-                    self.apply_index_to_map(key, &hdr, &pgnos);
+                    self.apply_index_to_map(key, &hdr, &pgnos, etag);
                     if let Some(body) = inline_body {
                         inline_candidate_pgnos.extend(pgnos.iter().copied());
                         inline_bodies.insert(key.clone(), body);
@@ -2944,7 +3011,10 @@ impl DbInner {
             .list_prefix_after(&ltx_prefix, start_after.as_deref())?;
 
         let mut items: Vec<(String, Option<u64>)> = Vec::new();
-        let newer = frames_after(objects, self.current_txid, self.pin_txid);
+        let mut listed = Vec::new();
+        let (manifest_key, ours) = (self.manifest_key(), self.last_etag());
+        let after = |objects| frames_after(self.s3.as_ref(), &manifest_key, objects, self.current_txid, ours, self.pin_txid);
+        let newer = after(objects)?;
         // Frames under another key don't fit onto ours either: a reload loads both.
         let mut has_gap = newer.as_ref().is_none_or(|n| !n.is_empty() && self.has_unsaved_key());
         let mut inline_budget_used: u64 = 0;
@@ -2958,6 +3028,7 @@ impl DbInner {
             } else {
                 None
             };
+            listed.push(ETag::new(&obj.etag));
             items.push((obj.key, inline_sz));
         }
 
@@ -2993,6 +3064,14 @@ impl DbInner {
             }
         }
 
+        let mut fetched = Vec::new();
+        if !has_gap && !items.is_empty() {
+            fetched = fetch_ltx_entries_batch(&self.s3, &items)?;
+            // Was one of them freed and used again since the listing? Not if our own last commit is still there.
+            has_gap = !as_listed(&listed, &fetched)
+                && after(self.s3.list_prefix_after(&ltx_prefix, start_after.as_deref())?)?.is_none();
+        }
+
         if has_gap {
             // Intermediate LTX files were compacted & GC'd by another container: reload from the
             // latest snapshot manifest + tail LTX frames so zero history is ever skipped!
@@ -3008,14 +3087,14 @@ impl DbInner {
 
         let applied = items.len() as u64;
         if !items.is_empty() {
-            let fetched = fetch_ltx_entries_batch(&self.s3, &items)?;
             let mut inline_bodies: HashMap<String, bytes::Bytes> = HashMap::new();
             let mut touched_pages: HashSet<u32> = HashSet::new();
-            for ((key, _), (hdr, pgnos, inline_body)) in items.iter().zip(fetched) {
+            for ((key, _), (hdr, pgnos, inline_body, etag)) in items.iter().zip(fetched) {
+                let etag = etag.unwrap_or_default();
                 if hdr.is_chunk_commit() {
                     let body = match inline_body {
                         Some(b) => b,
-                        None => self.s3.get_object(key)?.body,
+                        None => read_file(self.s3.as_ref(), key, 0, hdr.chunk_commit_len() - 1, Some(FileId::new(&hdr, etag)))?,
                     };
                     let (_, json_bytes) = decode_chunk_commit_payload(&body)?;
                     let m: SnapshotManifest = serde_json::from_slice(json_bytes).map_err(|e| {
@@ -3029,7 +3108,7 @@ impl DbInner {
                     if inline_body.is_some() {
                         touched_pages.extend(pgnos.iter().copied());
                     }
-                    self.apply_index_to_map(key, &hdr, &pgnos);
+                    self.apply_index_to_map(key, &hdr, &pgnos, etag);
                     self.shift_schema_if_whole(&hdr, &pgnos);
                     if let Some(body) = inline_body {
                         inline_bodies.insert(key.clone(), body);
@@ -3060,7 +3139,7 @@ impl DbInner {
                                 self.last_committed_change_counter = page1_change_counter(&plain);
                             }
                             if let Some(ref mut l2) = l2_guard {
-                                let l2_k = l2_scoped_key(&self.s3_bucket, &loc.key, &self.object_tags);
+                                let l2_k = l2_scoped_key(&self.s3_bucket, &loc.key, loc.file, &self.object_tags);
                                 l2.insert_with_key(&l2_k, loc.start, &plain, self.encryption_key.as_ref());
                             }
                             self.cache.insert_main(pgno, plain);
@@ -3086,7 +3165,7 @@ impl DbInner {
         };
         let mut sum = 0;
         for span in plan_parallel_pull_spans(&whole, self.commit_pages + 1..=end).0 {
-            let raw = self.s3.get_range(&span.key, span.fetch_start, span.fetch_end)?;
+            let raw = span.fetch(self.s3.as_ref())?;
             for (pgno, loc) in &span.pages {
                 let at = (loc.start - span.fetch_start) as usize;
                 let slot = raw.get(at..at + (loc.end - loc.start + 1) as usize).unwrap_or(&[]);
@@ -3324,7 +3403,7 @@ impl DbInner {
         let Some(loc) = self.page_index.get(pgno) else {
             return PageLookup::Hit(vec![0u8; self.page_size]);
         };
-        let loc_l2_key = l2_scoped_key(&self.s3_bucket, &loc.key, &self.object_tags);
+        let loc_l2_key = l2_scoped_key(&self.s3_bucket, &loc.key, loc.file, &self.object_tags);
         if let Some(ref l2) = self.disk_cache
             && let Some(page) = l2.lock().get_with_key(&loc_l2_key, loc.start, self.encryption_key.as_ref())
         {
@@ -3637,7 +3716,7 @@ impl DbInner {
             PageLookup::Err(e) => return Err(e),
         };
         let started = Instant::now();
-        let bytes = match plan.s3.get_range(&plan.loc.key, plan.batch_start, plan.batch_end) {
+        let bytes = match plan.fetch() {
             Ok(b) => {
                 self.range_latency.record(started.elapsed());
                 b
@@ -3649,7 +3728,7 @@ impl DbInner {
                     && let Some(new_loc) = self.page_index.get(pgno)
                 {
                     let page_bytes =
-                        self.s3.get_range(&new_loc.key, new_loc.start, new_loc.end)?;
+                        read_file(self.s3.as_ref(), &new_loc.key, new_loc.start, new_loc.end, new_loc.file)?;
                     let page = decode_stored_page(
                         &page_bytes,
                         self.page_size,
@@ -3659,7 +3738,7 @@ impl DbInner {
                         self.allow_plaintext_read,
                     )?;
                     if let Some(ref l2) = self.disk_cache {
-                        let new_l2_key = l2_scoped_key(&self.s3_bucket, &new_loc.key, &self.object_tags);
+                        let new_l2_key = l2_scoped_key(&self.s3_bucket, &new_loc.key, new_loc.file, &self.object_tags);
                         l2.lock().insert_with_key(
                             &new_l2_key,
                             new_loc.start,
@@ -3704,7 +3783,7 @@ impl DbInner {
             if let Some(loc) = self.page_index.get(pgno) {
                 if let Some(ref mut l2_g) = l2_guard {
                     let _ = self.cache.peek_with(pgno, |plain| {
-                        let l2_k = l2_scoped_key(&self.s3_bucket, &loc.key, &self.object_tags);
+                        let l2_k = l2_scoped_key(&self.s3_bucket, &loc.key, loc.file, &self.object_tags);
                         l2_g.insert_with_key(
                             &l2_k,
                             loc.start,
@@ -3849,6 +3928,15 @@ impl DbInner {
         }
     }
 
+    /// The file with our last commit. Unknown after a compaction, and for a commit in pieces.
+    fn last_file(&self) -> Option<FileId> {
+        self.page_index.file(&self.ltx_key(self.current_txid))
+    }
+
+    fn last_etag(&self) -> ETag {
+        self.last_file().map(FileId::etag).unwrap_or_default()
+    }
+
     /// Whether an upload of this process, or of the one before it, can still land.
     fn upload_in_doubt(&self) -> bool {
         self.unclean_takeover
@@ -3884,9 +3972,11 @@ impl DbInner {
         }
     }
 
-    /// After an upload to `key` (`next_txid`): is it part of the history? Others may have used that txid,
+    /// After an upload to `key`: is it part of the history? Others may have used that txid,
     /// compacted and cleaned up without us, even while we hold the write lease. Then S3 took our upload
     /// under a txid that is in the past, and nobody would ever read it: remove it and fence.
+    ///
+    /// `before`: the file of the commit that ours was made on, if we know it.
     ///
     /// `pieces`: for a commit in pieces, its own manifest, and the chunks that were uploaded for it.
     ///
@@ -3895,11 +3985,12 @@ impl DbInner {
         s3: &dyn BlockingObjectStore,
         manifest_key: &str,
         key: &str,
-        next_txid: u64,
         tag: u64,
+        before: Option<FileId>,
         pieces: Option<(&SnapshotManifest, &[String])>,
         seen: &mut Option<(String, u64)>,
     ) -> Result<(), VfsError> {
+        let next_txid = parse_txid_from_key(key).unwrap_or(0);
         let found = match seen {
             Some((etag, snapshot_txid)) if *snapshot_txid < next_txid => {
                 s3.get_object_if_none_match(manifest_key, etag)
@@ -3927,7 +4018,22 @@ impl DbInner {
         // Without proof it has to go, also at the snapshot's own txid, where no cleanup ever frees the key: v0.8.0 takes
         // its own commit for a stray one if somebody compacts right after it, and deletes the file. Ours fits in there.
         // Left there, whoever is at the version before takes it for the real one, and mixes both.
-        let _ = s3.delete_object(key);
+        //
+        // But not if others have gone on since, and the commit before it is there. Cleanup removes the oldest first, so nobody
+        // has freed our number, and ours counts. It would be free then for an upload that was refused, and `frames_after` relies
+        // on that it isn't. If the snapshot ends with our number, a newer version has written down whose commit that is.
+        let is_there = |txid: u64| {
+            let (ltx, _) = key.rsplit_once('/')?;
+            Some(match s3.get_range(&format!("{ltx}/{txid:016x}.ltx"), 0, LTX_HEADER_SIZE as u64 - 1) {
+                Ok(header) => before.is_none_or(|file| LtxHeader::decode(&header).is_ok_and(|header| header.tag() == file.tag())),
+                Err(S3Error::NotFound(_)) => false,
+                Err(_) => true, // nobody knows
+            })
+        };
+        let counts = m.snapshot_txid > next_txid && next_txid.checked_sub(1).and_then(is_there).unwrap_or(false);
+        if !counts {
+            let _ = s3.delete_object(key);
+        }
         Err(VfsError::Fenced)
     }
 
@@ -4272,7 +4378,12 @@ impl DbInner {
     }
 }
 
-fn l2_scoped_key(bucket: &str, key: &str, tags: &HashMap<Arc<str>, u64>) -> String {
+fn l2_scoped_key(bucket: &str, key: &str, file: Option<FileId>, tags: &HashMap<Arc<str>, u64>) -> String {
+    // A commit's file. Not with `#`: up to v0.8.1, a page of another file under the same name could get in there, and a
+    // persistent cache survives an update. Chunks are not affected, so theirs stay valid.
+    if let Some(file) = file {
+        return format!("{bucket}:{key}@{:016x}", file.tag());
+    }
     match (bucket.is_empty(), tags.get(key)) {
         (true, Some(&tag)) => format!("{key}#{tag:016x}"),
         (true, None) => key.to_string(),
@@ -4293,6 +4404,12 @@ struct ColdPageFetchPlan {
     encryption_key: Option<EncryptionKey>,
     allow_plaintext_read: bool,
     disk_cache: Option<Arc<Mutex<DiskPageCache>>>,
+}
+
+impl ColdPageFetchPlan {
+    fn fetch(&self) -> Result<bytes::Bytes, S3Error> {
+        read_file(self.s3.as_ref(), &self.loc.key, self.batch_start, self.batch_end, self.loc.file)
+    }
 }
 
 enum PageLookup {
@@ -4633,15 +4750,15 @@ fn prefetch_rollup_headers(
     s3: &Arc<dyn BlockingObjectStore>,
     keys: &[String],
     header_cache: &mut HashMap<String, LtxHeader>,
-    object_sizes: &HashMap<String, u64>,
-) -> Result<HashMap<String, bytes::Bytes>, VfsError> {
+    listing: &Listing,
+) -> Result<HashMap<String, litebucket_cas::ObjectData>, VfsError> {
     let mut plan: Vec<(&str, bool)> = Vec::new();
     let mut inline_budget: u64 = 0;
     for k in keys {
         if header_cache.contains_key(k.as_str()) {
             continue;
         }
-        let sz = object_sizes.get(k.as_str()).copied().unwrap_or(0);
+        let sz = listing.size(k).unwrap_or(0);
         let use_inline = sz > 0
             && sz <= INLINE_LTX_MAX_BYTES
             && inline_budget.saturating_add(sz) <= MAX_ROLLUP_INLINE_PREFETCH_BYTES;
@@ -4657,13 +4774,13 @@ fn prefetch_rollup_headers(
     let fetch_one = |store: &dyn BlockingObjectStore,
                      key: &str,
                      use_inline: bool|
-     -> Result<Option<(LtxHeader, Option<bytes::Bytes>)>, VfsError> {
+     -> Result<Option<(LtxHeader, Option<litebucket_cas::ObjectData>)>, VfsError> {
         if use_inline {
             let obj = store.get_object(key)?;
             let Ok(hdr) = LtxHeader::decode(&obj.body) else {
                 return Ok(None);
             };
-            let keep_body = (!hdr.is_snapshot() && !hdr.is_chunk_commit()).then_some(obj.body);
+            let keep_body = (!hdr.is_snapshot() && !hdr.is_chunk_commit()).then_some(obj);
             Ok(Some((hdr, keep_body)))
         } else {
             let bytes = store.get_range(key, 0, (LTX_HEADER_SIZE - 1) as u64)?;
@@ -4674,7 +4791,7 @@ fn prefetch_rollup_headers(
         }
     };
 
-    let mut inline_bodies: HashMap<String, bytes::Bytes> = HashMap::new();
+    let mut inline_bodies: HashMap<String, litebucket_cas::ObjectData> = HashMap::new();
     if plan.len() == 1 || !s3.supports_parallel_io() {
         for (k, use_inline) in plan {
             if let Some((hdr, body)) = fetch_one(s3.as_ref(), k, use_inline)? {
@@ -4687,7 +4804,7 @@ fn prefetch_rollup_headers(
         return Ok(inline_bodies);
     }
 
-    type PrefetchRes = Result<Option<(LtxHeader, Option<bytes::Bytes>)>, VfsError>;
+    type PrefetchRes = Result<Option<(LtxHeader, Option<litebucket_cas::ObjectData>)>, VfsError>;
     let workers = plan.len().min(8);
     let next_idx = AtomicUsize::new(0);
     let slots: Vec<Mutex<Option<PrefetchRes>>> =
@@ -4724,10 +4841,12 @@ fn prefetch_rollup_headers(
 /// `inline_bodies` and downloading only missing keys via `fetch_full_objects_batch`.
 fn fetch_rollup_micro_batch(
     s3: &Arc<dyn BlockingObjectStore>,
+    ltx_prefix: &str,
     batch_keys: &[String],
-    inline_bodies: &mut HashMap<String, bytes::Bytes>,
+    inline_bodies: &mut HashMap<String, litebucket_cas::ObjectData>,
+    listing: &Listing,
 ) -> Result<Vec<bytes::Bytes>, VfsError> {
-    let mut out: Vec<Option<bytes::Bytes>> = Vec::with_capacity(batch_keys.len());
+    let mut out: Vec<Option<litebucket_cas::ObjectData>> = Vec::with_capacity(batch_keys.len());
     let mut missing_positions: Vec<usize> = Vec::new();
     let mut missing_keys: Vec<String> = Vec::new();
     for (idx, k) in batch_keys.iter().enumerate() {
@@ -4742,28 +4861,27 @@ fn fetch_rollup_micro_batch(
     if !missing_keys.is_empty() {
         let fetched = fetch_full_objects_batch(s3, &missing_keys)?;
         for (pos, obj) in missing_positions.into_iter().zip(fetched) {
-            out[pos] = Some(obj.body);
+            out[pos] = Some(obj);
         }
     }
-    Ok(out
-        .into_iter()
-        .map(|b| b.expect("micro-batch body populated"))
-        .collect())
+    let out: Vec<_> = out.into_iter().map(|obj| obj.expect("micro-batch body populated")).collect();
+    let read: Vec<_> = batch_keys.iter().zip(&out).map(|(key, obj)| (key.as_str(), obj.etag.as_str())).collect();
+    listing.check(s3.as_ref(), ltx_prefix, &read)?;
+    Ok(out.into_iter().map(|obj| obj.body).collect())
 }
 
 fn estimated_ltx_object_bytes(
     key: &str,
     hdr: &LtxHeader,
-    object_sizes: &HashMap<String, u64>,
+    listing: &Listing,
 ) -> usize {
     let stored_slot = (hdr.page_size as usize)
         .saturating_add(if hdr.is_encrypted() { AES_GCM_OVERHEAD } else { 0 })
         .saturating_add(4);
     let from_hdr = LTX_HEADER_SIZE
         .saturating_add((hdr.page_count as usize).saturating_mul(stored_slot));
-    let from_list = object_sizes
-        .get(key)
-        .copied()
+    let from_list = listing
+        .size(key)
         .and_then(|s| usize::try_from(s).ok())
         .unwrap_or(0);
     from_list.max(from_hdr)
@@ -4777,7 +4895,7 @@ fn merge_and_write_rollup_window(
     entries: &[(u64, LtxLevel, String)],
     encryption_key: Option<&EncryptionKey>,
     header_cache: &mut HashMap<String, LtxHeader>,
-    object_sizes: &mut HashMap<String, u64>,
+    listing: &mut Listing,
     fail_on_delete_err: bool,
     max_bucket_ms: i64,
 ) -> Result<RollupStepResult, VfsError> {
@@ -4785,7 +4903,7 @@ fn merge_and_write_rollup_window(
         return Ok(RollupStepResult::SkipPast(entries.len()));
     }
     let keys: Vec<String> = entries.iter().map(|(_, _, k)| k.clone()).collect();
-    let mut inline_bodies = match prefetch_rollup_headers(s3, &keys, header_cache, object_sizes) {
+    let mut inline_bodies = match prefetch_rollup_headers(s3, &keys, header_cache, listing) {
         Ok(b) => b,
         Err(_) => return Ok(RollupStepResult::SkipPast(entries.len())),
     };
@@ -4882,7 +5000,7 @@ fn merge_and_write_rollup_window(
             break;
         }
         let mut batch_end = cur;
-        let mut batch_bytes: usize = inline_bodies.values().map(bytes::Bytes::len).sum();
+        let mut batch_bytes: usize = inline_bodies.values().map(|obj| obj.body.len()).sum();
         let mut worst_pages = merged_pages.len();
         while batch_end < mergeable_len {
             let h = &header_ok[batch_end];
@@ -4896,7 +5014,7 @@ fn merge_and_write_rollup_window(
             let est = if inline_bodies.contains_key(entries[batch_end].2.as_str()) {
                 0
             } else {
-                estimated_ltx_object_bytes(&entries[batch_end].2, h, object_sizes)
+                estimated_ltx_object_bytes(&entries[batch_end].2, h, listing)
             };
             if batch_end > cur && batch_bytes.saturating_add(est) > MAX_ROLLUP_FETCH_BATCH_BYTES {
                 break;
@@ -4910,7 +5028,7 @@ fn merge_and_write_rollup_window(
             .iter()
             .map(|(_, _, k)| k.clone())
             .collect();
-        let fetched = match fetch_rollup_micro_batch(s3, &batch_keys, &mut inline_bodies) {
+        let fetched = match fetch_rollup_micro_batch(s3, ltx_prefix, &batch_keys, &mut inline_bodies, listing) {
             Ok(v) => v,
             Err(_) => return Ok(RollupStepResult::SkipPast(entries.len())),
         };
@@ -4975,7 +5093,7 @@ fn merge_and_write_rollup_window(
     }
 
     header_cache.insert(rollup_key.clone(), merged_hdr);
-    object_sizes.insert(rollup_key.clone(), merged_len as u64);
+    listing.add(rollup_key.clone(), merged_len as u64);
 
     // Delete all `consumed` superseded source frames ONLY AFTER the immutable rollup frame is durable.
     // Newest first: whatever stays if we are interrupted still follows on from the commits before it.
@@ -5049,7 +5167,7 @@ fn rollup_l0_batch_into_l1(
     is_end_of_run: bool,
     encryption_key: Option<&EncryptionKey>,
     header_cache: &mut HashMap<String, LtxHeader>,
-    object_sizes: &mut HashMap<String, u64>,
+    listing: &mut Listing,
     fail_on_delete_err: bool,
     bucket_ms: i64,
     age_cutoff_ms: i64,
@@ -5065,7 +5183,7 @@ fn rollup_l0_batch_into_l1(
         });
     }
     let keys: Vec<String> = entries.iter().map(|(_, _, k)| k.clone()).collect();
-    let mut inline_bodies = match prefetch_rollup_headers(s3, &keys, header_cache, object_sizes) {
+    let mut inline_bodies = match prefetch_rollup_headers(s3, &keys, header_cache, listing) {
         Ok(b) => b,
         Err(_) => {
             return Ok(L0BatchRollupResult {
@@ -5178,7 +5296,7 @@ fn rollup_l0_batch_into_l1(
                 break;
             }
             let mut batch_end = cur;
-            let mut batch_bytes: usize = inline_bodies.values().map(bytes::Bytes::len).sum();
+            let mut batch_bytes: usize = inline_bodies.values().map(|obj| obj.body.len()).sum();
             let mut worst_pages = merged_pages.len();
             while batch_end < group_end {
                 let Some(h) = valid_hdrs[batch_end] else {
@@ -5194,7 +5312,7 @@ fn rollup_l0_batch_into_l1(
                 let est = if inline_bodies.contains_key(entries[batch_end].2.as_str()) {
                     0
                 } else {
-                    estimated_ltx_object_bytes(&entries[batch_end].2, &h, object_sizes)
+                    estimated_ltx_object_bytes(&entries[batch_end].2, &h, listing)
                 };
                 if batch_end > cur
                     && batch_bytes.saturating_add(est) > MAX_ROLLUP_FETCH_BATCH_BYTES
@@ -5210,7 +5328,7 @@ fn rollup_l0_batch_into_l1(
                 .iter()
                 .map(|(_, _, k)| k.clone())
                 .collect();
-            let fetched = match fetch_rollup_micro_batch(s3, &batch_keys, &mut inline_bodies) {
+            let fetched = match fetch_rollup_micro_batch(s3, ltx_prefix, &batch_keys, &mut inline_bodies, listing) {
                 Ok(v) => v,
                 Err(_) => {
                     fetch_err = true;
@@ -5286,7 +5404,7 @@ fn rollup_l0_batch_into_l1(
         match s3.put_if_none_match(&rollup_key, merged_bytes) {
             Ok(_) => {
                 header_cache.insert(rollup_key.clone(), merged_hdr);
-                object_sizes.insert(rollup_key.clone(), merged_len as u64);
+                listing.add(rollup_key.clone(), merged_len as u64);
                 let src_keys: Vec<String> = entries[pos..pos + consumed]
                     .iter()
                     .rev()
@@ -5369,7 +5487,7 @@ fn collect_chunk_commit_keys_for_subset(
     s3: &Arc<dyn BlockingObjectStore>,
     candidate_keys: &[String],
     header_cache: &mut HashMap<String, LtxHeader>,
-    object_sizes: &HashMap<String, u64>,
+    listing: &Listing,
     out_keys: &mut HashSet<String>,
 ) -> Result<(), VfsError> {
     if candidate_keys.is_empty() {
@@ -5396,9 +5514,8 @@ fn collect_chunk_commit_keys_for_subset(
         let mut batch_bytes = 0usize;
         while batch_end < chunk_commit_keys.len() {
             let k = &chunk_commit_keys[batch_end];
-            let from_list = object_sizes
-                .get(k.as_str())
-                .copied()
+            let from_list = listing
+                .size(k.as_str())
                 .and_then(|s| usize::try_from(s).ok())
                 .unwrap_or(0);
             let from_hdr = header_cache
@@ -5593,7 +5710,7 @@ fn gc_and_rollup_ltx_history_with_config(
 
     let mut eligible: Vec<(u64, LtxLevel, String)> = Vec::new();
     let mut protected: Vec<(u64, LtxLevel, String)> = Vec::new();
-    let mut object_sizes: HashMap<String, u64> = HashMap::with_capacity(ltx_objs.len());
+    let mut listing = Listing { files: HashMap::with_capacity(ltx_objs.len()), snapshot_txid: manifest.snapshot_txid };
     // Branches hold commits back below. What a restore needs follows from the window alone, or a branch
     // that lives for long would keep every old snapshot.
     let window_cutoff = if safe_to_delete_orphans { cutoff } else { 0 };
@@ -5601,7 +5718,7 @@ fn gc_and_rollup_ltx_history_with_config(
         let Some(t) = parse_txid_from_key(&obj.key) else {
             continue;
         };
-        object_sizes.insert(obj.key.clone(), obj.size);
+        listing.files.insert(obj.key.clone(), Listed { size: obj.size, etag: Some(obj.etag) });
         let level = ltx_level_from_key(&obj.key);
         if window_cutoff > 0 && t <= window_cutoff {
             eligible.push((t, level, obj.key));
@@ -5888,7 +6005,7 @@ fn gc_and_rollup_ltx_history_with_config(
                     batch_end == end,
                     encryption_key,
                     &mut header_cache,
-                    &mut object_sizes,
+                    &mut listing,
                     fail_on_delete_err,
                     l1_bucket_ms,
                     l1_age_cutoff_ms,
@@ -5964,7 +6081,7 @@ fn gc_and_rollup_ltx_history_with_config(
                 &eligible[i..slice_end],
                 encryption_key,
                 &mut header_cache,
-                &mut object_sizes,
+                &mut listing,
                 fail_on_delete_err,
                 l1_bucket_ms,
             )? {
@@ -6080,7 +6197,7 @@ fn gc_and_rollup_ltx_history_with_config(
                 &eligible[i..slice_end],
                 encryption_key,
                 &mut header_cache,
-                &mut object_sizes,
+                &mut listing,
                 fail_on_delete_err,
                 l2_bucket_ms,
             )? {
@@ -6319,7 +6436,7 @@ fn gc_and_rollup_ltx_history_with_config(
                 s3,
                 &birth_keys,
                 &mut header_cache,
-                &object_sizes,
+                &listing,
                 &mut live_snap_keys,
             )
             .is_err()
@@ -6344,7 +6461,7 @@ fn gc_and_rollup_ltx_history_with_config(
                     s3,
                     &remaining_keys,
                     &mut header_cache,
-                    &object_sizes,
+                    &listing,
                     &mut live_snap_keys,
                 )
                 .is_err()
@@ -6394,45 +6511,51 @@ fn fetch_ltx_header_and_index_store(
     s3: &dyn BlockingObjectStore,
     key: &str,
 ) -> Result<(LtxHeader, Vec<u32>), VfsError> {
+    fetch_ltx_entry_store(s3, key, None).map(|(hdr, pgnos, ..)| (hdr, pgnos))
+}
+
+/// Header, page numbers, the whole file if it is small, and the ETag. `None` for that: the store can't tell.
+type FetchedLtxEntry = (LtxHeader, Vec<u32>, Option<bytes::Bytes>, Option<ETag>);
+
+fn fetch_ltx_entry_store(
+    s3: &dyn BlockingObjectStore,
+    key: &str,
+    inline_size: Option<u64>,
+) -> Result<FetchedLtxEntry, VfsError> {
+    if let Some(sz) = inline_size
+        && sz > 0 && sz <= INLINE_LTX_MAX_BYTES {
+            let (chunk, etag) = s3.get_range_with_etag(key, 0, sz - 1)?;
+            let hdr = LtxHeader::decode(&chunk)?;
+            let needed = LTX_HEADER_SIZE + hdr.index_byte_len();
+            if chunk.len() >= needed {
+                let pgnos = decode_index(&hdr, &chunk[LTX_HEADER_SIZE..needed])?;
+                return Ok((hdr, pgnos, Some(chunk), etag.as_deref().map(ETag::new)));
+            }
+        }
     // Optimistically read first 4096 bytes (covers header + up to 1,008 dirty pages in 1 RTT!)
-    let chunk = s3.get_range(key, 0, 4095)?;
+    let (chunk, etag) = s3.get_range_with_etag(key, 0, 4095)?;
+    let etag = etag.as_deref().map(ETag::new);
     let hdr = LtxHeader::decode(&chunk)?;
     let needed = LTX_HEADER_SIZE + hdr.index_byte_len();
     if chunk.len() >= needed {
         let pgnos = decode_index(&hdr, &chunk[LTX_HEADER_SIZE..needed])?;
-        return Ok((hdr, pgnos));
+        return Ok((hdr, pgnos, None, etag));
     }
     // Large snapshot index (> 1,008 pages): fetch the remainder of the index in 1 extra Range GET
     let mut idx_buf = Vec::with_capacity(hdr.index_byte_len());
     idx_buf.extend_from_slice(&chunk[LTX_HEADER_SIZE..]);
     let start = chunk.len() as u64;
     let end = (needed - 1) as u64;
-    let rest = s3.get_range(key, start, end)?;
+    let rest = read_file(s3, key, start, end, Some(FileId::new(&hdr, etag.unwrap_or_default())))?;
     idx_buf.extend_from_slice(&rest);
     let pgnos = decode_index(&hdr, &idx_buf)?;
-    Ok((hdr, pgnos))
+    Ok((hdr, pgnos, None, etag))
 }
 
-fn fetch_ltx_entry_store(
-    s3: &dyn BlockingObjectStore,
-    key: &str,
-    inline_size: Option<u64>,
-) -> Result<(LtxHeader, Vec<u32>, Option<bytes::Bytes>), VfsError> {
-    if let Some(sz) = inline_size
-        && sz > 0 && sz <= INLINE_LTX_MAX_BYTES {
-            let chunk = s3.get_range(key, 0, sz - 1)?;
-            let hdr = LtxHeader::decode(&chunk)?;
-            let needed = LTX_HEADER_SIZE + hdr.index_byte_len();
-            if chunk.len() >= needed {
-                let pgnos = decode_index(&hdr, &chunk[LTX_HEADER_SIZE..needed])?;
-                return Ok((hdr, pgnos, Some(chunk)));
-            }
-        }
-    let (hdr, pgnos) = fetch_ltx_header_and_index_store(s3, key)?;
-    Ok((hdr, pgnos, None))
+/// Whether each file was still the one from the listing when it was read. `false`: some weren't, or nobody can tell.
+fn as_listed(listed: &[ETag], fetched: &[FetchedLtxEntry]) -> bool {
+    listed.iter().zip(fetched).all(|(listed, (.., etag))| etag.is_none_or(|etag| etag.proves(*listed)))
 }
-
-type FetchedLtxEntry = (LtxHeader, Vec<u32>, Option<bytes::Bytes>);
 
 fn fetch_ltx_entries_batch(
     s3: &Arc<dyn BlockingObjectStore>,
@@ -6794,7 +6917,7 @@ fn build_chunked_manifest_and_upload(
                     continue;
                 }
                 if let Some(loc) = index.get(pg) {
-                    let l2_k = l2_scoped_key(s3_bucket, &loc.key, object_tags);
+                    let l2_k = l2_scoped_key(s3_bucket, &loc.key, loc.file, object_tags);
                     if let Some(p) = l2_g.get_with_key(&l2_k, loc.start, encryption_key) {
                         chunk_pages_vec[(pg - start_pg) as usize] = Some(p);
                         have_pages.insert(pg);
@@ -6812,7 +6935,7 @@ fn build_chunked_manifest_and_upload(
         );
         if !spans.is_empty() {
             let fetch_span = |span: &PullSpan| -> Result<Vec<(u32, Vec<u8>)>, VfsError> {
-                let bytes = s3.get_range(&span.key, span.fetch_start, span.fetch_end)?;
+                let bytes = span.fetch(s3)?;
                 let mut decoded = Vec::with_capacity(span.pages.len());
                 for (pgno, loc) in &span.pages {
                     let off = loc.start.saturating_sub(span.fetch_start) as usize;
@@ -6940,7 +7063,7 @@ fn build_chunked_manifest_and_upload(
                     } else {
                         0
                     }) as u64;
-                let snap_l2_key = l2_scoped_key(s3_bucket, &snap_key, object_tags);
+                let snap_l2_key = l2_scoped_key(s3_bucket, &snap_key, None, object_tags);
                 l2_g.insert_batch_with_key(
                     &snap_l2_key,
                     encryption_key,
@@ -7502,11 +7625,11 @@ fn run_bg_warmup_job(job: BgWarmupJob) {
             drop(arc);
 
             let started = Instant::now();
-            let Ok(bytes) = s3.get_range(key, *start, *end) else {
+            let Ok(bytes) = read_file(s3.as_ref(), key, *start, *end, sample_loc.file) else {
                 return false;
             };
             let elapsed = started.elapsed();
-            let l2_k = l2_scoped_key(&s3_bucket, key, &object_tags);
+            let l2_k = l2_scoped_key(&s3_bucket, key, sample_loc.file, &object_tags);
             let mut decoded: Vec<(u32, u64, Vec<u8>)> = Vec::with_capacity(entries.len());
             for &(pgno, p_start) in entries {
                 let off = p_start.saturating_sub(*start) as usize;
@@ -8701,7 +8824,7 @@ impl ReplacedDb {
         }
         // This is the commit: only one writer can create the frame of a txid.
         match put_commit_ltx_resolving_ambiguity(s3.as_ref(), ps, ltx_key, ltx_bytes) {
-            Ok(()) => {}
+            Ok(_) => {}
             Err(S3Error::PreconditionFailed(_)) => return Err(overtaken()),
             Err(e) => return Err(VfsError::S3(e)),
         }
@@ -8815,6 +8938,13 @@ struct PullSpan {
     fetch_end: u64,
     /// `(pgno, loc)` sorted by `loc.start` ascending.
     pages: Vec<(u32, PageLocation)>,
+}
+
+impl PullSpan {
+    fn fetch(&self, s3: &dyn BlockingObjectStore) -> Result<bytes::Bytes, S3Error> {
+        let file = self.pages.first().and_then(|(_, loc)| loc.file);
+        read_file(s3, &self.key, self.fetch_start, self.fetch_end, file)
+    }
 }
 
 /// Group a set of target pages by backing S3 object key and coalesce nearby ranges into
@@ -10149,6 +10279,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         let object_tags_snap = g.object_tags.clone();
         let mkey = g.manifest_key();
         let ltx_key = g.ltx_key(next_txid);
+        let before = g.last_file();
         let corrupt_chunk_crc = g.mutant_hooks.corrupt_chunk_commit_manifest_crc;
         let prefix = g.prefix.clone();
         let hotlist_enabled = g.hotlist_enabled;
@@ -10236,8 +10367,8 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                     s3.as_ref(),
                     &mkey,
                     &ltx_key,
-                    next_txid,
                     tag,
+                    before,
                     Some((&manifest, &crate::ops::written_for(&manifest))),
                     &mut seen,
                 ),
@@ -10627,11 +10758,13 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         let s3 = Arc::clone(&g.s3);
         let prefix = g.prefix.clone();
         let mut seen = g.checked_manifest.clone();
+        let before = g.last_file();
         let unsaved_key = g.unsaved_key();
         drop(g);
 
         // Blocking network PUT runs WITHOUT holding DbInner's Mutex!
         // Then the upload has to turn out to be part of the history, whatever the write lease says.
+        let mut etag = ETag::default();
         let verified_res: Result<(), VfsError> = match save_envelope_key(inner, unsaved_key) {
             Err(e) => Err(e),
             Ok(()) => match put_commit_ltx_resolving_ambiguity(
@@ -10640,15 +10773,18 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                 &key,
                 ltx_bytes,
             ) {
-                Ok(_) => DbInner::check_not_behind_compacted_snapshot(
-                    s3.as_ref(),
-                    &mkey,
-                    &key,
-                    next_txid,
-                    hdr.tag(),
-                    None,
-                    &mut seen,
-                ),
+                Ok(uploaded) => {
+                    etag = uploaded;
+                    DbInner::check_not_behind_compacted_snapshot(
+                        s3.as_ref(),
+                        &mkey,
+                        &key,
+                        hdr.tag(),
+                        before,
+                        None,
+                        &mut seen,
+                    )
+                }
                 Err(S3Error::PreconditionFailed(_)) => Err(VfsError::Fenced),
                 Err(e) => Err(VfsError::S3(e)),
             },
@@ -10663,7 +10799,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
             Ok(()) => {
                 let tag = hdr.payload_crc64 ^ (hdr.timestamp_ms as u64);
                 g.object_tags.insert(Arc::from(key.as_str()), tag);
-                let l2_k = l2_scoped_key(&g.s3_bucket, &key, &g.object_tags);
+                let l2_k = l2_scoped_key(&g.s3_bucket, &key, Some(FileId::new(&hdr, etag)), &g.object_tags);
                 let enc_key = g.encryption_key.clone();
                 let l2_arc = g.disk_cache.clone();
                 let mut l2_guard = l2_arc.as_ref().map(|d| d.lock());
@@ -10684,6 +10820,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                     g.cache.insert_main(pgno, page_bytes);
                 }
                 drop(l2_guard);
+                g.page_index.set_file(&key, FileId::new(&hdr, etag));
                 g.page_index.retain_up_to(new_commit_pages);
                 g.cache.invalidate_above(new_commit_pages);
                 g.commit_pages = new_commit_pages;
@@ -10824,18 +10961,18 @@ fn put_commit_ltx_resolving_ambiguity(
     prefix: &str,
     key: &str,
     ltx_bytes: Vec<u8>,
-) -> Result<(), S3Error> {
+) -> Result<ETag, S3Error> {
     let mut may_have_landed = false;
     let mut attempt: u32 = 0;
     let timeout = commit_put_timeout(ltx_bytes.len());
     loop {
         attempt += 1;
         let err = match s3.put_if_none_match_with_timeout(key, ltx_bytes.clone(), timeout) {
-            Ok(_) => {
+            Ok(etag) => {
                 if attempt > 1 {
                     info!(%prefix, %key, attempt, "commit PUT succeeded after transient S3 error");
                 }
-                return Ok(());
+                return Ok(ETag::new(&etag));
             }
             Err(S3Error::PreconditionFailed(msg)) if !may_have_landed => {
                 return Err(S3Error::PreconditionFailed(msg));
@@ -10847,7 +10984,7 @@ fn put_commit_ltx_resolving_ambiguity(
             match s3.get_object(key) {
                 Ok(obj) if obj.body.as_ref() == ltx_bytes.as_slice() => {
                     info!(%prefix, %key, attempt, error = %err, "commit PUT reported an error but landed (byte-identical LTX)");
-                    return Ok(());
+                    return Ok(ETag::new(&obj.etag));
                 }
                 Ok(_) => return Err(S3Error::PreconditionFailed(key.to_string())),
                 Err(S3Error::NotFound(_)) => {}
@@ -10900,7 +11037,7 @@ pub(crate) fn commit_version(
     }
     let pieces = commit.map(|commit| (commit, uploaded));
     put.map_err(VfsError::S3)
-        .and_then(|()| DbInner::check_not_behind_compacted_snapshot(s3, &mkey, &key, txid, tag, pieces, &mut None))
+        .and_then(|_| DbInner::check_not_behind_compacted_snapshot(s3, &mkey, &key, tag, None, pieces, &mut None))
         .map_err(|e| {
             VfsError::S3(S3Error::Config(format!(
                 "it is not clear whether '{prefix}' has changed ({e}). Stop the app's writes and look before you run it again{if_unclear}"
@@ -11078,38 +11215,39 @@ fn flush_staged_unlocked_impl(
                     g.ltx_key(f.txid),
                     g.manifest_key(),
                     f,
+                    g.last_file(),
                     g.mutant_hooks.forget_ambiguous_flush,
                 )
             })
     };
-    if let Some((s3_p, key_p, mkey_p, flush_p, forget)) = ambig_probe {
+    if let Some((s3_p, key_p, mkey_p, flush_p, before_p, forget)) = ambig_probe {
         let txid_p = flush_p.txid;
-        let mut found = fetch_ltx_header_and_index_store(s3_p.as_ref(), &key_p);
+        let mut found = fetch_ltx_entry_store(s3_p.as_ref(), &key_p, None);
         if matches!(found, Err(VfsError::S3(S3Error::NotFound(_)))) && !forget {
             // It has not landed so far, but still can. Send the same bytes again: whichever of the
             // two lands, it is this flush, and newer commits go to the next txid.
             match s3_p.put_if_none_match(&key_p, flush_p.ltx.to_vec()) {
                 // S3 has it, so there is nothing to read back: a read that fails would leave it in doubt.
-                Ok(_) => {
+                Ok(etag) => {
                     let hdr = LtxHeader::decode(&flush_p.ltx)?;
                     let index = &flush_p.ltx[LTX_HEADER_SIZE..LTX_HEADER_SIZE + hdr.index_byte_len()];
-                    found = Ok((hdr, decode_index(&hdr, index)?));
+                    found = Ok((hdr, decode_index(&hdr, index)?, None, Some(ETag::new(&etag))));
                 }
                 Err(S3Error::PreconditionFailed(_)) => {
-                    found = fetch_ltx_header_and_index_store(s3_p.as_ref(), &key_p);
+                    found = fetch_ltx_entry_store(s3_p.as_ref(), &key_p, None);
                 }
                 Err(e) => return Err(VfsError::S3(e)),
             }
         }
         match found {
-            Ok((hdr_p, pgnos_p)) => {
+            Ok((hdr_p, pgnos_p, _, etag_p)) => {
                 if hdr_p.tag() == flush_p.tag {
                     if let Err(e) = DbInner::check_not_behind_compacted_snapshot(
                         s3_p.as_ref(),
                         &mkey_p,
                         &key_p,
-                        txid_p,
                         hdr_p.tag(),
+                        before_p,
                         None,
                         &mut None,
                     ) {
@@ -11166,6 +11304,7 @@ fn flush_staged_unlocked_impl(
                         );
                         g.cache.invalidate(pgno);
                     }
+                    g.page_index.set_file(&key_p, FileId::new(&hdr_p, etag_p.unwrap_or_default()));
                     g.page_index.retain_up_to(hdr_p.commit_pages);
                     g.cache.invalidate_above(hdr_p.commit_pages);
                     g.commit_pages = hdr_p.commit_pages;
@@ -11228,7 +11367,7 @@ fn flush_staged_unlocked_impl(
         }
     }
 
-    let (s3, key, mkey, ltx_bytes, hdr, next_txid, new_commit_pages, prefix, mut seen, unclean_takeover) = {
+    let (s3, key, mkey, ltx_bytes, hdr, next_txid, new_commit_pages, prefix, mut seen, before, unclean_takeover) = {
         let mut g = inner.lock();
         if !g.has_staged() {
             return Ok(false);
@@ -11274,21 +11413,26 @@ fn flush_staged_unlocked_impl(
             new_commit_pages,
             g.prefix.clone(),
             g.checked_manifest.clone(),
+            g.last_file(),
             g.unclean_takeover,
         )
     };
 
     let ltx = Arc::new(ltx_bytes);
+    let mut etag = ETag::default();
     let verified_res: Result<(), VfsError> = key_saved.and_then(|()| match s3.put_if_none_match(&key, ltx.to_vec()) {
-        Ok(_) => DbInner::check_not_behind_compacted_snapshot(
-            s3.as_ref(),
-            &mkey,
-            &key,
-            next_txid,
-            hdr.tag(),
-            None,
-            &mut seen,
-        ),
+        Ok(uploaded) => {
+            etag = ETag::new(&uploaded);
+            DbInner::check_not_behind_compacted_snapshot(
+                s3.as_ref(),
+                &mkey,
+                &key,
+                hdr.tag(),
+                before,
+                None,
+                &mut seen,
+            )
+        }
         Err(S3Error::PreconditionFailed(_)) => Err(VfsError::Fenced),
         Err(e) => Err(VfsError::S3(e)),
     });
@@ -11300,7 +11444,7 @@ fn flush_staged_unlocked_impl(
             g.flushing_commit_pages = None;
             let tag = hdr.payload_crc64 ^ (hdr.timestamp_ms as u64);
             g.object_tags.insert(Arc::from(key.as_str()), tag);
-            let l2_k = l2_scoped_key(&g.s3_bucket, &key, &g.object_tags);
+            let l2_k = l2_scoped_key(&g.s3_bucket, &key, Some(FileId::new(&hdr, etag)), &g.object_tags);
             let enc_key = g.encryption_key.clone();
             let l2_arc = g.disk_cache.clone();
             let mut l2_guard = l2_arc.as_ref().map(|d| d.lock());
@@ -11331,6 +11475,7 @@ fn flush_staged_unlocked_impl(
                     g.cache.insert_main(pgno, page_bytes);
                 }
             }
+            g.page_index.set_file(&key, FileId::new(&hdr, etag));
             drop(l2_guard);
             g.page_index.retain_up_to(new_commit_pages);
             g.cache.invalidate_above(new_commit_pages);
@@ -11433,16 +11578,23 @@ fn enqueue_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
 
 /// The frames after `base` in a listing that starts with `base`'s own. `None`: load the manifest instead.
 ///
-/// Once cleanup has removed a frame, its txid is free, and a commit that failed can leave a stray there.
-/// Cleanup removes the oldest first, so while `base`'s own frame is there, everything after it is real.
-/// The exception is a merged frame (L1, L2): the ones before it that it was made of are gone too.
+/// Once cleanup has removed a frame, its txid is free, and a commit that was refused can land there. Cleanup removes the
+/// oldest first, so while `base`'s own frame is there, everything after it is real. The exception is a merged frame (L1,
+/// L2): the ones before it that it was made of are gone too.
+///
+/// `ours`: the ETag of the frame that we have for `base`. Another one can be under its name by now, too. If the listing
+/// doesn't prove that it is ours, the manifest from after the listing tells: whoever deletes commits has published one
+/// with them first.
 fn frames_after(
+    s3: &dyn BlockingObjectStore,
+    manifest_key: &str,
     mut objects: Vec<litebucket_cas::ListedObject>,
     base: u64,
+    ours: ETag,
     pin: Option<u64>,
-) -> Option<Vec<litebucket_cas::ListedObject>> {
+) -> Result<Option<Vec<litebucket_cas::ListedObject>>, VfsError> {
     objects.sort_by(|a, b| a.key.cmp(&b.key));
-    let mut base_is_there = false;
+    let (mut base_is_there, mut base_is_ours) = (false, false);
     let mut newer = Vec::new();
     for obj in objects {
         let Some(txid) = parse_txid_from_key(&obj.key) else {
@@ -11450,6 +11602,7 @@ fn frames_after(
         };
         if txid <= base {
             base_is_there |= txid == base;
+            base_is_ours |= txid == base && ours.proves(ETag::new(&obj.etag));
             continue;
         }
         if pin.is_some_and(|pin| txid > pin) {
@@ -11457,11 +11610,16 @@ fn frames_after(
         }
         let next = base + 1 + newer.len() as u64;
         if !base_is_there || txid != next || ltx_level_from_key(&obj.key) != LtxLevel::L0 {
-            return None;
+            return Ok(None);
         }
         newer.push(obj);
     }
-    Some(newer)
+    // More than 1,000 come in several answers, and the first one is older than the last.
+    let sure = newer.is_empty() || base_is_ours && newer.len() < 1_000;
+    if !sure && DbInner::snapshot_contains(s3, manifest_key, base + 1)? {
+        return Ok(None);
+    }
+    Ok(Some(newer))
 }
 
 /// Fail when commits between `current_txid` and the frame at `key` are missing. The manifest and the
@@ -11490,7 +11648,7 @@ fn fetch_full_index_off_lock(
     allow_plaintext_read: bool,
 ) -> Result<PreloadedRemoteSnapshot, VfsError> {
     let require_encrypted = encryption_key.is_some() && !allow_plaintext_read;
-    let (manifest_res, list_res) = if s3.supports_parallel_io() {
+    let (mut manifest_res, list_res) = if s3.supports_parallel_io() {
         let s3_a = Arc::clone(s3);
         let s3_b = Arc::clone(s3);
         let mk = manifest_key.to_string();
@@ -11512,6 +11670,22 @@ fn fetch_full_index_off_lock(
         (m, l)
     };
 
+    let mut objects = list_res?;
+    objects.sort_by(|a, b| a.key.cmp(&b.key));
+    // As in `load_index`: the manifest has to be from after the listing. Nobody waits here, so one after the other.
+    if let Err(e) = &manifest_res
+        && !matches!(e, S3Error::NotFound(_))
+    {
+        return Err(VfsError::S3(manifest_res.unwrap_err()));
+    }
+    let used = manifest_res.as_ref().ok();
+    let snapshot = used.and_then(|obj| serde_json::from_slice::<SnapshotManifest>(&obj.body).ok()).map_or(0, |m| m.snapshot_txid);
+    if objects.iter().any(|obj| parse_txid_from_key(&obj.key) > Some(snapshot))
+        && let Some(newer) = manifest_if_newer(s3.as_ref(), manifest_key, used)?
+    {
+        manifest_res = Wave1::after(used, newer, Vec::new()).ok_or_else(|| S3Error::NotFound(manifest_key.into()))?.manifest;
+    }
+    let used_manifest = manifest_res.as_ref().ok().cloned();
     let usable_manifest: Option<SnapshotManifest> = match manifest_res {
         Ok(obj) => {
             let parsed: SnapshotManifest = serde_json::from_slice(&obj.body).map_err(|e| {
@@ -11523,9 +11697,6 @@ fn fetch_full_index_off_lock(
         Err(S3Error::NotFound(_)) => None,
         Err(e) => return Err(VfsError::S3(e)),
     };
-
-    let mut objects = list_res?;
-    objects.sort_by(|a, b| a.key.cmp(&b.key));
 
     let mut page_size = DEFAULT_PAGE_SIZE;
     let mut commit_pages = 0u32;
@@ -11593,6 +11764,8 @@ fn fetch_full_index_off_lock(
         }
     }
 
+    let not_commits = items_to_fetch.len();
+    let mut listed = Vec::new();
     for obj in objects {
         let Some(txid) = parse_txid_from_key(&obj.key) else {
             continue;
@@ -11614,12 +11787,19 @@ fn fetch_full_index_off_lock(
         } else {
             None
         };
+        listed.push(ETag::new(&obj.etag));
         items_to_fetch.push((obj.key, inline_sz));
     }
 
     if !items_to_fetch.is_empty() {
         let fetched = fetch_ltx_entries_batch(s3, &items_to_fetch)?;
-        for (idx, (hdr, pgnos, inline_body)) in fetched.into_iter().enumerate() {
+        // The next refresh tries again.
+        if !as_listed(&listed, &fetched[not_commits..])
+            && manifest_if_newer(s3.as_ref(), manifest_key, used_manifest.as_ref())?.is_some()
+        {
+            return Err(S3Error::NotFound("commits that a cleanup has deleted".into()).into());
+        }
+        for (idx, (hdr, pgnos, inline_body, etag)) in fetched.into_iter().enumerate() {
             let key = &items_to_fetch[idx].0;
             if has_inline_chunk && idx == 0 {
                 let tag = hdr.payload_crc64 ^ (hdr.timestamp_ms as u64);
@@ -11634,7 +11814,7 @@ fn fetch_full_index_off_lock(
             if hdr.is_chunk_commit() {
                 let body = match inline_body {
                     Some(b) => b,
-                    None => s3.get_object(key)?.body,
+                    None => read_file(s3.as_ref(), key, 0, hdr.chunk_commit_len() - 1, Some(FileId::new(&hdr, etag.unwrap_or_default())))?,
                 };
                 let (_, json_bytes) = decode_chunk_commit_payload(&body)?;
                 let m: SnapshotManifest = serde_json::from_slice(json_bytes).map_err(|e| {
@@ -11673,6 +11853,7 @@ fn fetch_full_index_off_lock(
                         hdr.is_snapshot(),
                     );
                 }
+                page_index.set_file(key, FileId::new(&hdr, etag.unwrap_or_default()));
                 page_index.retain_up_to(commit_pages);
                 if let Some(body) = inline_body {
                     inline_candidate_pgnos.extend(pgnos.iter().copied());
@@ -11748,6 +11929,7 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                 ltx_prefix,
                 start_after,
                 base_txid,
+                ours,
                 pin_txid,
                 snapshot_chunk_pages,
                 encryption_key,
@@ -11768,6 +11950,7 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                     g.ltx_prefix(),
                     sa,
                     g.current_txid,
+                    g.last_etag(),
                     g.pin_txid,
                     g.snapshot_chunk_pages,
                     g.encryption_key.clone(),
@@ -11777,17 +11960,42 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                 )
             };
             let mut has_gap = force_full_reload;
-            let mut keys = Vec::new();
+            let mut items = Vec::new();
+            let mut listed = Vec::new();
+            let mut fetched = Vec::new();
             if !has_gap {
                 let Ok(objects) = s3.list_prefix_after(&ltx_prefix, start_after.as_deref()) else {
                     return;
                 };
-                match frames_after(objects, base_txid, pin_txid) {
-                    Some(newer) => keys.extend(newer.into_iter().map(|obj| obj.key)),
+                let after = |objects| frames_after(s3.as_ref(), &manifest_key, objects, base_txid, ours, pin_txid);
+                let Ok(newer) = after(objects) else {
+                    return;
+                };
+                match newer {
+                    Some(newer) => {
+                        listed.extend(newer.iter().map(|obj| ETag::new(&obj.etag)));
+                        items.extend(newer.into_iter().map(|obj| (obj.key, None)));
+                    }
                     None => has_gap = true,
                 }
+                if !items.is_empty() {
+                    let Ok(frames) = fetch_ltx_entries_batch(&s3, &items) else {
+                        return;
+                    };
+                    fetched = frames;
+                    // Was one of them freed and used again since the listing? Not if our own last commit is still there.
+                    if !as_listed(&listed, &fetched) {
+                        let Ok(objects) = s3.list_prefix_after(&ltx_prefix, start_after.as_deref()) else {
+                            return;
+                        };
+                        let Ok(newer) = after(objects) else {
+                            return;
+                        };
+                        has_gap = newer.is_none();
+                    }
+                }
             }
-            if has_gap || !keys.is_empty() {
+            if has_gap || !items.is_empty() {
                 let mut g = inner.lock();
                 if g.has_unsaved_key() {
                     // Only a reload under the lock brings the key too.
@@ -11836,23 +12044,21 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                 }
                 return;
             }
-            if keys.is_empty() {
+            if items.is_empty() {
                 let mut g = inner.lock();
                 g.standby_unchanged_polls = g.standby_unchanged_polls.saturating_add(1).min(3);
                 return;
             }
-            let Ok(fetched) = fetch_ltx_headers_batch(&s3, &keys) else {
-                return;
-            };
             // Pre-fetch any `LTX_FLAG_CHUNK_COMMIT` manifests OFF-LOCK so we never block readers
             // and never skip applying chunked manifests (>16 MB txns, restores, or rekeys)!
-            let mut frames = Vec::with_capacity(keys.len());
-            for (key, (hdr, pgnos)) in keys.into_iter().zip(fetched) {
+            let mut frames = Vec::with_capacity(items.len());
+            for ((key, _), (hdr, pgnos, _, etag)) in items.into_iter().zip(fetched) {
+                let etag = etag.unwrap_or_default();
                 if hdr.is_chunk_commit() {
-                    let Ok(obj) = s3.get_object(&key) else {
+                    let Ok(body) = read_file(s3.as_ref(), &key, 0, hdr.chunk_commit_len() - 1, Some(FileId::new(&hdr, etag))) else {
                         return;
                     };
-                    let Ok((_, json_bytes)) = decode_chunk_commit_payload(&obj.body) else {
+                    let Ok((_, json_bytes)) = decode_chunk_commit_payload(&body) else {
                         return;
                     };
                     let Ok(manifest) = serde_json::from_slice::<SnapshotManifest>(json_bytes) else {
@@ -11863,7 +12069,7 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                         manifest: Box::new(manifest),
                     });
                 } else {
-                    frames.push(FetchedRemoteFrame::Standard { key, hdr, pgnos });
+                    frames.push(FetchedRemoteFrame::Standard { key, hdr, pgnos, etag });
                 }
             }
             let mut g = inner.lock();
@@ -15270,7 +15476,7 @@ unsafe extern "C" fn main_read(
             // `g_inner` BEFORE `flight_guard` and can never self-deadlock on `state.inner.lock()`.
             drop(g);
             let started = Instant::now();
-            let page = match plan.s3.get_range(&plan.loc.key, plan.batch_start, plan.batch_end) {
+            let page = match plan.fetch() {
                 Ok(bytes) => {
                     let elapsed = started.elapsed();
                     let decoded = match decode_cold_page_batch(&plan, &bytes) {
@@ -17650,14 +17856,22 @@ mod tests {
             })
         }
         fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Bytes, S3Error> {
+            self.get_range_with_etag(key, start, end_inclusive).map(|(bytes, _)| bytes)
+        }
+        fn get_range_with_etag(
+            &self,
+            key: &str,
+            start: u64,
+            end_inclusive: u64,
+        ) -> Result<(Bytes, Option<String>), S3Error> {
             self.ranges.fetch_add(1, Ordering::Relaxed);
             let g = self.objects.read();
-            let (body, _) = g
+            let (body, etag) = g
                 .get(key)
                 .ok_or_else(|| S3Error::NotFound(key.to_string()))?;
             let s = (start as usize).min(body.len());
             let e = ((end_inclusive as usize) + 1).min(body.len());
-            Ok(Bytes::copy_from_slice(&body[s..e]))
+            Ok((Bytes::copy_from_slice(&body[s..e]), Some(etag.clone())))
         }
         fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
             self.puts.fetch_add(1, Ordering::Relaxed);
@@ -18204,6 +18418,7 @@ mod tests {
             min_txid: 1,
             txid: 1,
             is_snapshot: false,
+            file: None,
         };
 
         // 1. Encryption downgrade attack: unencrypted page MUST fail closed when key is set!
@@ -20073,7 +20288,7 @@ mod tests {
             .map(|tx| (tx, LtxLevel::L0, format!("dg/ltx/{tx:016x}.ltx")))
             .collect();
         let mut hcache = HashMap::new();
-        let mut sizes = HashMap::new();
+        let mut sizes = Listing { files: HashMap::new(), snapshot_txid: 0 };
         let step = merge_and_write_rollup_window(
             &store2,
             "dg/ltx/",
@@ -20102,7 +20317,7 @@ mod tests {
             (7, LtxLevel::L1, "gap/ltx/0000000000000007-l1-b.ltx".to_string()),
         ];
         let mut hcache3 = HashMap::new();
-        let mut sizes3 = HashMap::new();
+        let mut sizes3 = Listing { files: HashMap::new(), snapshot_txid: 0 };
         let gap_step = merge_and_write_rollup_window(
             &store3,
             "gap/ltx/",
@@ -20387,6 +20602,7 @@ mod tests {
             min_txid: 1,
             txid: 1,
             is_snapshot: false,
+            file: None,
         };
         let short_err = decode_stored_page(&[0x42u8; 100], 4096, &loc, 1, None, false)
             .expect_err("HIGH-6: truncated unencrypted page must error instead of zero-padding");
@@ -22730,6 +22946,7 @@ mod tests {
                                     key: o.key,
                                     hdr,
                                     pgnos,
+                                    etag: ETag::default(),
                                 });
                             }
                         }

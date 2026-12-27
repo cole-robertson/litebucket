@@ -85,9 +85,12 @@ impl BlockingObjectStore for Node {
         Ok(ObjectData { body: Bytes::copy_from_slice(body), etag: etag.clone() })
     }
     fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Bytes, S3Error> {
-        let body = self.get_object(key)?.body;
+        self.get_range_with_etag(key, start, end_inclusive).map(|(bytes, _)| bytes)
+    }
+    fn get_range_with_etag(&self, key: &str, start: u64, end_inclusive: u64) -> Result<(Bytes, Option<String>), S3Error> {
+        let ObjectData { body, etag } = self.get_object(key)?;
         let end = (end_inclusive as usize + 1).min(body.len());
-        Ok(body.slice((start as usize).min(end)..end))
+        Ok((body.slice((start as usize).min(end)..end), Some(etag)))
     }
     fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
         self.put(key, body, |_| true)
