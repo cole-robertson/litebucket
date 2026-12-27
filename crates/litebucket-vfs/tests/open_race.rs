@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use litebucket_cas::*;
-use litebucket_vfs::{S3SqliteDb, S3VfsOptions, VfsError};
+use litebucket_vfs::{S3SqliteDb, S3VfsOptions, VfsError, list_ltx_history_with_store};
 use parking_lot::Mutex;
 
 type Hook = Box<dyn FnOnce() + Send>;
@@ -263,4 +263,20 @@ fn commits_that_are_really_gone_fail_the_open_after_one_more_try() {
     assert_eq!(bucket.lists.load(SeqCst), 2);
     // Everything before the hole can still be read.
     assert_eq!(whole(&open(&bucket, |o| o.pin_txid = Some(6)).unwrap()), Ok(5));
+}
+
+/// `litebucket history` and `--at` first list the commits, and then read each one's time.
+#[test]
+fn a_cleanup_does_not_fail_the_history() {
+    let bucket = Arc::new(Bucket::default());
+    let db = writer(&bucket);
+    commit(&db, 9);
+    db.compact_and_gc().unwrap();
+    commit(&db, 9);
+    let list = || list_ltx_history_with_store(Arc::clone(&bucket) as Arc<dyn BlockingObjectStore>, "db");
+    assert_eq!(list().unwrap().last().unwrap().txid, 19);
+    bucket.on_frame(compact_and_commit(&bucket, 1));
+    let history = list().unwrap();
+    assert!(bucket.hooks_ran());
+    assert_eq!(history.last().unwrap().txid, 20);
 }
