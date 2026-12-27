@@ -10,6 +10,8 @@ use litebucket_cas::*;
 use litebucket_vfs::*;
 use parking_lot::Mutex;
 
+type Hook = Box<dyn FnOnce() + Send>;
+
 #[derive(Default)]
 struct Bucket {
     objects: Mutex<BTreeMap<String, (Bytes, String)>>,
@@ -19,6 +21,8 @@ struct Bucket {
     changes: Mutex<Vec<String>>,
     /// Deletes below this fail, everything else works.
     keeps: Mutex<Option<&'static str>>,
+    /// Runs before this write or delete below `app/dev/`.
+    before: Mutex<Option<(usize, Hook)>>,
 }
 
 impl Bucket {
@@ -28,6 +32,10 @@ impl Bucket {
         etag
     }
     fn refused(&self, op: &str, key: &str) -> Result<(), S3Error> {
+        let due = self.before.lock().take_if(|(n, _)| key.starts_with("app/dev/") && self.changes.lock().len() >= *n);
+        if let Some((_, run)) = due {
+            run();
+        }
         let mut changes = self.changes.lock();
         let dead = self.dies_at.lock().is_some_and(|n| changes.len() >= n);
         let kept = op == "delete" && self.keeps.lock().is_some_and(|k| key.starts_with(k));
@@ -250,4 +258,89 @@ fn a_wrong_key_is_noticed_before_anything_is_deleted() {
         assert!(changed.is_empty(), "{what}: {changed:?}");
         assert_eq!(state(&b, DEV, key(2)), "ok 1main,2main", "{what}");
     }
+}
+
+/// `app/main` is compacted and has two commits after that. There is no `app/dev`.
+fn only_main() -> Arc<Bucket> {
+    let b = Arc::new(Bucket::default());
+    let main = open(&b, MAIN, None).unwrap();
+    main.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, pad BLOB); INSERT INTO t VALUES (1, 'main', randomblob(3000000));").unwrap();
+    main.compact_and_gc().unwrap();
+    main.conn().execute_batch("UPDATE t SET a = 'main2'").unwrap();
+    main.conn().execute_batch("INSERT INTO t VALUES (100, 'main2', randomblob(9000))").unwrap();
+    drop(main);
+    assert_eq!(state(&b, MAIN, None), NEW);
+    b.changes.lock().clear();
+    b
+}
+
+/// An app creates its own database under the new name while the copy is being made. Both were told OK, and the copy
+/// replaced everything that the app had written until then.
+#[test]
+fn a_clone_next_to_a_new_app() {
+    for at in 0.. {
+        let b = only_main();
+        let app = open(&b, DEV, None).unwrap();
+        let (told, tell) = std::sync::mpsc::channel();
+        let write = move || {
+            let sql = "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT); INSERT INTO t VALUES (7, 'app')";
+            told.send(app.conn().execute_batch(sql).is_ok()).unwrap();
+        };
+        *b.before.lock() = Some((at, Box::new(write)));
+        let copied = clone(&b, false, None);
+        let Ok(told) = tell.try_recv() else {
+            copied.unwrap();
+            assert!(at > 3, "{at}");
+            break;
+        };
+        let now = state(&b, DEV, None);
+        let right = match (copied.is_ok(), told) {
+            (true, false) => now == NEW,
+            (false, true) => now == "ok 7app",
+            _ => false,
+        };
+        assert!(copied.as_ref().map_or_else(|e| !e.to_string().contains("--force"), |_| true), "{copied:?}");
+        assert!(right, "before change {at}: clone {copied:?}, the app was told OK: {told}, and there is now: {now}");
+    }
+}
+
+/// What it leaves behind looks like nobody's database, and can be replaced.
+#[test]
+fn a_clone_that_dies() {
+    let b = only_main();
+    clone(&b, false, None).unwrap();
+    let changes = b.changes.lock().len();
+    assert!(changes > 3, "{changes}");
+    for at in 1..changes {
+        let b = only_main();
+        *b.dies_at.lock() = Some(at);
+        clone(&b, false, None).unwrap_err();
+        *b.dies_at.lock() = None;
+        let now = state(&b, DEV, None);
+        assert!(now.contains("is a copy that isn't finished"), "change {at}: {now}");
+        assert!(clone(&b, false, None).unwrap_err().to_string().contains("make it again with --force"));
+        clone(&b, true, None).unwrap();
+        assert_eq!(state(&b, DEV, None), NEW);
+        shred_prefix_with_store(b.clone(), DEV).unwrap();
+        clone(&b, false, None).unwrap();
+        assert_eq!(state(&b, DEV, None), NEW);
+    }
+}
+
+/// The app was first, and then the copy died before it had looked. The way out must not cost the app its rows.
+#[test]
+fn a_clone_that_dies_on_top_of_a_new_app() {
+    let b = only_main();
+    let app = open(&b, DEV, None).unwrap();
+    app.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT); INSERT INTO t VALUES (7, 'app')").unwrap();
+    drop(app);
+    let mut held: SnapshotManifest = serde_json::from_slice(&b.get_object("app/main/manifest.json").unwrap().body).unwrap();
+    held.snapshot_txid = 50;
+    held.snapshot_key = "a copy that isn't finished. If nobody is making it any more, make it again with --force".into();
+    held.chunks.clear();
+    b.put_object("app/dev/manifest.json", serde_json::to_vec(&held).unwrap()).unwrap();
+    let error = clone(&b, true, None).unwrap_err().to_string();
+    assert!(error.contains("delete `app/dev/manifest.json`"), "{error}");
+    b.delete_object("app/dev/manifest.json").unwrap();
+    assert_eq!(state(&b, DEV, None), "ok 7app");
 }
