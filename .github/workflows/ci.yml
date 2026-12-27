@@ -60,6 +60,7 @@ jobs:
           --test cloud_force
           --test compact_pragma
           --test compacted_right_after
+          --test count_lost_commits
           --test default_vfs_local_ops
           --test edge_case_torture
           --test envelope_key

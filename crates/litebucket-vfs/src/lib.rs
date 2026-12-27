@@ -87,7 +87,7 @@ pub use vfs::{
     effective_txid_for_prefix, encode_bookmark, flush_all_open_dbs, flush_error_message, flush_prefix,
     flush_prefix_since, flush_staged_dbs, flush_staged_prefix_or_all, invalidate_cached_write_owner,
     invalidate_prefetched_prefix, is_draining, last_vfs_error, lost_commits_for_prefix,
-    notify_remote_commit,
+    notify_remote_commit, number_of_lost_commits,
     pull_sqlite_file, pull_sqlite_file_with_store, pull_sqlite_file_with_store_opts,
     pull_sqlite_file_for_replication, restore_sqlite_file,
     push_sqlite_file, push_sqlite_file_with_options, push_sqlite_file_with_store,
