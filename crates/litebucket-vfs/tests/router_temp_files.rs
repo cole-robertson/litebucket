@@ -122,17 +122,30 @@ fn connect(db: &S3SqliteDb) -> Connection {
 /// The process remembers that it has an encrypted database, so each case gets one of its own.
 #[test]
 fn temp_files_of_an_encrypted_database_never_reach_the_disk() {
-    for case in ["opened", "attached_to_a_local_database", "the_app_asks_for_files"] {
-        let run = Command::new(std::env::current_exe().unwrap()).args(["--exact", case, "--ignored"]).output().unwrap();
+    let cases: [(&str, fn()); 3] = [
+        ("opened", opened),
+        ("attached to a local database", attached_to_a_local_database),
+        ("the app asks for files", the_app_asks_for_files),
+    ];
+    if let Ok(name) = std::env::var("ROUTER_TEMP_FILES_CASE") {
+        register_router_default_vfs();
+        cases.iter().find(|(case, _)| *case == name).unwrap().1();
+        println!("done: {name}");
+        return;
+    }
+    for (name, _) in cases {
+        let run = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "temp_files_of_an_encrypted_database_never_reach_the_disk", "--nocapture"])
+            .env("ROUTER_TEMP_FILES_CASE", name)
+            .output()
+            .unwrap();
         let out = String::from_utf8_lossy(&run.stdout);
-        assert!(run.status.success() && out.contains("1 passed"), "{case}: {out}{}", String::from_utf8_lossy(&run.stderr));
+        let done = run.status.success() && out.contains(&format!("done: {name}"));
+        assert!(done, "{name}: {out}{}", String::from_utf8_lossy(&run.stderr));
     }
 }
 
-#[test]
-#[ignore = "runs in a process of its own"]
 fn opened() {
-    register_router_default_vfs();
     // Without a key they do, which shows that the search finds them.
     let plain = database("plain", None);
     assert!(rows_are_readable_on_disk(&connect(&plain)));
@@ -143,10 +156,7 @@ fn opened() {
 }
 
 /// With a VFS name in its address, the encrypted database doesn't go through the router.
-#[test]
-#[ignore = "runs in a process of its own"]
 fn attached_to_a_local_database() {
-    register_router_default_vfs();
     let secret = database("secret", key());
     let file = std::env::temp_dir().join(format!("router-temp-files-{}.sqlite3", std::process::id()));
     let c = Connection::open(&file).unwrap();
@@ -156,10 +166,7 @@ fn attached_to_a_local_database() {
 }
 
 /// The app's own choice wins, on a connection to the encrypted database.
-#[test]
-#[ignore = "runs in a process of its own"]
 fn the_app_asks_for_files() {
-    register_router_default_vfs();
     let (plain, secret) = (database("plain", None), database("secret", key()));
     for (db, sql, readable) in [
         (&plain, "PRAGMA temp_store = FILE", false),
