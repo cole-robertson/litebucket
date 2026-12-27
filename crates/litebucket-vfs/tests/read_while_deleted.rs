@@ -41,11 +41,19 @@ impl Bucket {
     }
     /// As in S3, the same content has the same ETag.
     fn put(&self, key: &str, body: Bytes) -> String {
+        self.put_if(key, body, |_| true).unwrap()
+    }
+    /// Looks and writes in one step, as S3 does. Otherwise two processes can both be told that a name is theirs.
+    fn put_if(&self, key: &str, body: Bytes, allowed: impl Fn(Option<&str>) -> bool) -> Result<String, S3Error> {
         let mut hash = DefaultHasher::new();
         body.hash(&mut hash);
         let etag = format!("\"{:x}\"", hash.finish());
-        self.objects.lock().insert(key.into(), (body, etag.clone()));
-        etag
+        let mut objects = self.objects.lock();
+        if !allowed(objects.get(key).map(|(_, e)| e.as_str())) {
+            return Err(S3Error::PreconditionFailed(key.into()));
+        }
+        objects.insert(key.into(), (body, etag.clone()));
+        Ok(etag)
     }
     fn store(self: &Arc<Self>) -> Arc<View> {
         self.view(true, None)
@@ -103,17 +111,11 @@ impl BlockingObjectStore for View {
     }
     fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
         self.step(true);
-        if self.bucket.objects.lock().contains_key(key) {
-            return Err(S3Error::PreconditionFailed(key.into()));
-        }
-        Ok(self.bucket.put(key, body.into()))
+        self.bucket.put_if(key, body.into(), |there| there.is_none())
     }
     fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error> {
         self.step(true);
-        if self.bucket.objects.lock().get(key).is_none_or(|(_, e)| e != etag) {
-            return Err(S3Error::PreconditionFailed(key.into()));
-        }
-        Ok(self.bucket.put(key, body.into()))
+        self.bucket.put_if(key, body.into(), |there| there == Some(etag))
     }
     fn delete_object(&self, key: &str) -> Result<(), S3Error> {
         self.step(true);
