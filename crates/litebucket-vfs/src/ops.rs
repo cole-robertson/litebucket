@@ -28,8 +28,8 @@ use crate::page_index::DEFAULT_SNAPSHOT_CHUNK_PAGES;
 use crate::vfs::{FrameState, frame_states};
 use crate::vfs::{
     BranchPinRecord, MAX_VIRTUAL_BRANCH_ANCESTORS, PushOptions, S3SqliteDb, S3VfsOptions, SnapshotManifest,
-    VfsError, VfsStats, branch_pin_object_key, commit_version, fetch_ltx_headers_batch_pub, new_life, open_local_sqlite,
-    parse_txid_from_key_pub, pull_sqlite_file_with_store_opts, push_sqlite_file_with_fork,
+    VfsError, VfsStats, branch_pin_object_key, check_follows, commit_version, fetch_ltx_headers_batch_pub, new_life,
+    open_local_sqlite, parse_txid_from_key_pub, pull_sqlite_file_with_store_opts, push_sqlite_file_with_fork,
     release_retired_branch_pins, txid_in_name, validate_snapshot_manifest,
 };
 
@@ -589,6 +589,7 @@ pub fn clone_sqlite_prefix_with_store_keys(
                 }
             }
             if !tail_objs.is_empty() {
+                let mut last = src_manifest.snapshot_txid;
                 for (_, key) in &tail_objs {
                     match store
                         .get_range(key, 0, (LTX_HEADER_SIZE - 1) as u64)
@@ -596,12 +597,16 @@ pub fn clone_sqlite_prefix_with_store_keys(
                         .and_then(|b| LtxHeader::decode(&b).ok())
                     {
                         Some(hdr) => {
+                            // A cleanup between our two reads can have deleted commits that this manifest still
+                            // needs. The streaming clone reads both anew, and refuses a source that lacks some.
                             if hdr.is_chunk_commit()
                                 || hdr.is_encrypted() != src_encryption_key.is_some()
+                                || check_follows(key, &hdr, last).is_err()
                             {
                                 tail_compatible = false;
                                 break;
                             }
+                            last = last.max(hdr.max_txid);
                         }
                         None => {
                             tail_compatible = false;
