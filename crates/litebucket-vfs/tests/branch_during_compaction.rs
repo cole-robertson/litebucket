@@ -1,12 +1,17 @@
 //! `branch` shares the parent's chunks. It reads the parent's manifest, and then writes a marker that
 //! tells the parent's cleanup to keep them. A compaction can land in between and delete them.
+//!
+//! `clone` copies the chunks. It reads the manifest, and then lists the commits after it. A compaction in
+//! between can delete the first of these.
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
 use bytes::Bytes;
 use litebucket_cas::*;
-use litebucket_vfs::{S3SqliteDb, S3VfsOptions, branch_sqlite_prefix_with_store_ttl};
+use litebucket_vfs::{
+    S3SqliteDb, S3VfsOptions, branch_sqlite_prefix_with_store_ttl, clone_sqlite_prefix_with_store,
+};
 use parking_lot::Mutex;
 
 type Hook = Box<dyn FnMut() + Send>;
@@ -17,6 +22,8 @@ struct Bucket {
     writes: AtomicU64,
     /// Runs each time before a marker (`branches/*.json`) is written.
     before_marker: Mutex<Option<Hook>>,
+    /// Runs once, before the next list of the parent's commits.
+    before_list: Mutex<Option<Hook>>,
 }
 
 impl Bucket {
@@ -67,6 +74,12 @@ impl BlockingObjectStore for Bucket {
         Ok(())
     }
     fn list_prefix(&self, prefix: &str) -> Result<Vec<ListedObject>, S3Error> {
+        if prefix == format!("{MAIN}/ltx/") {
+            let hook = self.before_list.lock().take();
+            if let Some(mut run) = hook {
+                run();
+            }
+        }
         let objects = self.objects.lock();
         let found = objects.iter().filter(|(k, _)| k.starts_with(prefix));
         Ok(found.map(|(k, (b, e))| ListedObject { key: k.clone(), size: b.len() as u64, etag: e.clone() }).collect())
@@ -175,4 +188,47 @@ fn a_parent_that_is_compacted_all_the_time() {
         main.compact_and_gc().unwrap();
     });
     assert!(failed.unwrap_err().contains("try again"));
+}
+
+fn clone(b: &Arc<Bucket>) -> Result<litebucket_vfs::CloneReport, String> {
+    clone_sqlite_prefix_with_store(b.clone(), MAIN, COPY, None, None, false, None).map_err(|e| e.to_string())
+}
+
+/// Without days of retention, a cleanup keeps the last 32 commits. The copy got the manifest from before it,
+/// the commits from after it, and none of those in between. `clone` said "ok", and nobody could open the copy.
+#[test]
+fn a_compaction_while_cloning() {
+    let b = Arc::new(Bucket::default());
+    let main = small(&b);
+    let held = Arc::new(Mutex::new(String::new()));
+    let holds = held.clone();
+    *b.before_list.lock() = Some(Box::new(move || {
+        main.compact_and_gc().unwrap();
+        *holds.lock() = rows(&main).unwrap();
+    }));
+    clone(&b).unwrap();
+    assert!(b.before_list.lock().is_none(), "no compaction ran while cloning");
+    assert_eq!(rows(&open(&b, COPY, 0)), Ok(held.lock().clone()));
+}
+
+/// The same gap for good: one of the source's uploads is gone. A copy of that is no backup.
+#[test]
+fn a_clone_of_a_database_with_a_missing_commit() {
+    let b = Arc::new(Bucket::default());
+    let main = small(&b);
+    let gone = format!("{MAIN}/ltx/{:016x}.ltx", main.current_txid() - 5);
+    assert!(b.objects.lock().remove(&gone).is_some(), "{gone}");
+    let error = clone(&b).unwrap_err();
+    assert!(error.contains("no commits for txid"), "{error}");
+    let left: Vec<_> = b.objects.lock().keys().filter(|k| k.starts_with(COPY)).cloned().collect();
+    assert_eq!(left, Vec::<String>::new());
+}
+
+/// Nothing happens in between: the bucket copies the files itself, as before.
+#[test]
+fn an_ordinary_clone_downloads_nothing() {
+    let b = Arc::new(Bucket::default());
+    let main = small(&b);
+    assert!(clone(&b).unwrap().zero_copy);
+    assert_eq!(rows(&open(&b, COPY, 0)), rows(&main));
 }
