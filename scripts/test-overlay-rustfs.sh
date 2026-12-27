@@ -64,7 +64,12 @@ t1=$(date +%s%3N)
 "$cli" sql --prefix prod/db --rw "UPDATE items SET value=-99 WHERE id=1"
 "$cli" repro --from prod/db --at "$t1" --out "$root/repro.lbo" -- \
   "$cli" sql --rw 'UPDATE items SET value=value+1 WHERE id=1' >"$root/repro.json"
-jq -e '.diff.logical.row_diffs[0].changes[0] | .before.value == 17 and .after.value == 18' "$root/repro.json"
+if ! jq -e '.diff.logical.row_diffs[0].changes[0] | .before.value == 17 and .after.value == 18' "$root/repro.json"; then
+  echo "asked for the state at $t1, now it is $(date +%s%3N)" >&2
+  cat "$root/repro.json" >&2
+  "$cli" history --prefix prod/db >&2
+  exit 1
+fi
 "$cli" sql --prefix prod/db 'SELECT value FROM items WHERE id=1' | jq -e '.rows[0].value == -99'
 echo "Historical command and row review verified"
 
