@@ -376,8 +376,8 @@ fn matrix_parameter(key: &str, value: &str) -> Result<String, String> {
 
 /// Normalize legacy `0.4.x` `sqlite://...?vfs=litebucket` URLs (which relied on `sqlx`'s
 /// `SQLITE_OPEN_URI` query parsing) into canonical matrix `;prefix=...` URLs so `laravel-rust 0.3`
-/// (`rusqlite`) + `"litebucket-router"` never silently drops `?vfs=litebucket` or query-string
-/// LiteBucket knobs onto the local OS filesystem!
+/// and up carry every LiteBucket option in the file name: the framework only passes `vfs` on, and
+/// drops query parameters it doesn't know.
 fn normalize_legacy_sqlite_vfs_url(url: &str) -> Result<Option<String>, String> {
     let trimmed = url.trim();
     if !trimmed.to_ascii_lowercase().contains("vfs=litebucket") {
@@ -3173,6 +3173,20 @@ fn is_sqlite_source(source: &laravel::config::database::Source) -> bool {
     }
 }
 
+/// Whether an address is meant for the bucket (`;prefix=`) but doesn't name the `litebucket` VFS. SQLite
+/// would open an empty local file with that name, and every write would stay on this machine.
+fn is_bucket_address_without_vfs(url: &str) -> bool {
+    let (file, query) = url.split_once('?').unwrap_or((url, ""));
+    // Read as the framework reads it: exact names, and the last one wins.
+    let vfs = query
+        .split('&')
+        .filter_map(|pair| pair.strip_prefix("vfs="))
+        .next_back();
+    is_sqlite_url(url)
+        && file.to_ascii_lowercase().replace("%3b", ";").replace("%3d", "=").contains(";prefix=")
+        && vfs != Some("litebucket")
+}
+
 fn source_uses_litebucket_vfs(source: &laravel::config::database::Source) -> bool {
     match source {
         laravel::config::database::Source::Url(url) => {
@@ -3268,13 +3282,12 @@ fn apply_litebucket_config(
     env: &Env,
 ) {
     // Resolve VFS defaults using `env: &Env` (includes `.env` before `dotenv::export`) merged under
-    // explicit `LiteBucketBuilder` overrides, and register the selective `"litebucket-router"`
-    // default VFS (plus named `"litebucket"` URI VFS) so `laravel-rust 0.3`'s `rusqlite` driver
-    // routes LiteBucket `;prefix=` URIs to S3/R2 while passing plain local SQLite files directly
-    // to the native OS VFS without ever hijacking them into S3!
+    // explicit `LiteBucketBuilder` overrides. Only the named `"litebucket"` VFS is registered:
+    // `laravel-rust` 0.6 and up open the VFS that an address names with `vfs`, so SQLite's own
+    // default stays in place for local files.
     let resolved_defaults = builder.resolve_defaults_with_env(env);
     litebucket_vfs::set_global_ram_cache_mb(resolved_defaults.ram_cache_mb);
-    litebucket_vfs::register_router_default_vfs_with_defaults(resolved_defaults);
+    litebucket_vfs::register_uri_vfs_with_defaults(resolved_defaults);
 
     let mut config_error: Option<String> = None;
     let mut translated_any_connection = false;
@@ -3558,6 +3571,14 @@ impl ServiceProvider for LiteBucketServiceProvider {
         // Inspect resolved `app.config().database` so any raw/untranslated `litebucket://` URL
         // (for instance added by a later `with_config` callback) fails fast with an actionable error.
         let db_cfg = &app.config().database;
+        for name in ["TENANT_DATABASE_URL", "TENANT_DATABASE_URL_TEMPLATE"] {
+            if std_env_non_empty(name).is_some_and(|url| is_bucket_address_without_vfs(&url)) {
+                return Err(laravel::Error::msg(format!(
+                    "{name} is meant for the bucket (`;prefix=`) but doesn't name LiteBucket's VFS, so every \
+                     tenant would get an empty local file. Add `vfs=litebucket` to it"
+                )));
+            }
+        }
         let mut any_lb_vfs_connection = false;
         let mut all_local_overlays = true;
         for (name, conn) in &db_cfg.connections {
@@ -3571,6 +3592,13 @@ impl ServiceProvider for LiteBucketServiceProvider {
                     return Err(laravel::Error::msg(format!(
                         "database connection {name:?} still contains an untranslated litebucket:// URL ({url:?}); \
                          call `.with_litebucket()` after `.with_config(...)` or translate it with `laravel_litebucket::translate_litebucket_url(...)`"
+                    )));
+                }
+                if is_bucket_address_without_vfs(url) {
+                    return Err(laravel::Error::msg(format!(
+                        "database connection {name:?} is meant for the bucket (`;prefix=`) but doesn't name \
+                         LiteBucket's VFS, so it would open an empty local file. Add `vfs=litebucket` to its \
+                         address, or write it as `litebucket://<prefix>`"
                     )));
                 }
                 if url.to_ascii_lowercase().contains("vfs=litebucket") {
@@ -6043,9 +6071,37 @@ mod tests {
     }
 
     #[test]
-    fn legacy_sqlite_vfs_urls_normalize_to_matrix_prefix_for_router_vfs() {
+    fn a_bucket_address_without_the_vfs_is_recognized() {
+        for wrong in [
+            "sqlite://prod/main;prefix=prod/main",
+            "sqlite://prod/main;prefix=prod/main?mode=rwc",
+            "sqlite://prod/main;prefix=prod/main;vfs=litebucket?mode=rwc",
+            "sqlite://prod/main;prefix=prod/main?vfs=unix",
+            "sqlite://prod/main;prefix=prod/main?vfs=litebucket&vfs=unix",
+            "sqlite://prod/main%3Bprefix=prod/main?mode=rwc",
+            "sqlite://tenants/{tenant}/main;prefix=tenants/{tenant}/main?mode=rwc",
+        ] {
+            assert!(is_bucket_address_without_vfs(wrong), "{wrong}");
+        }
+        // Every address that this crate builds names it, and local files are left alone.
+        for right in [
+            database_url("prod/main"),
+            tenanted_database_url_with_opts("tenants/{tenant}/main", true),
+            try_translate_litebucket_url("litebucket://prod/main?sync=strict").unwrap().unwrap(),
+            normalize_legacy_sqlite_vfs_url("sqlite://prod/main?vfs=litebucket").unwrap().unwrap(),
+            normalize_legacy_sqlite_vfs_url("sqlite://file:prod/main?vfs=litebucket&sync=strict").unwrap().unwrap(),
+            "sqlite://database/database.sqlite?mode=rwc".to_owned(),
+            "sqlite::memory:".to_owned(),
+            "postgres://localhost/app;prefix=x".to_owned(),
+        ] {
+            assert!(!is_bucket_address_without_vfs(&right), "{right}");
+        }
+    }
+
+    #[test]
+    fn legacy_sqlite_vfs_urls_normalize_to_matrix_prefix() {
         // 0.4.x legacy `sqlite://prod/main?vfs=litebucket` (no `;prefix=`) MUST be promoted
-        // so `laravel-rust 0.3` / `rusqlite` never strips `?vfs=litebucket` and falls back to local disk!
+        // so the prefix and the options reach LiteBucket in the file name.
         assert_eq!(
             normalize_legacy_sqlite_vfs_url("sqlite://prod/main?vfs=litebucket").unwrap(),
             Some("sqlite://prod/main;prefix=prod/main?mode=rwc&vfs=litebucket".to_string())
