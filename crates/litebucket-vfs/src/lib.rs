@@ -93,7 +93,7 @@ pub use vfs::{
     push_sqlite_file, push_sqlite_file_with_options, push_sqlite_file_with_store,
     push_sqlite_file_with_store_opts, register_default_vfs, register_default_vfs_with_defaults,
     register_router_default_vfs, register_router_default_vfs_with_defaults, register_uri_vfs,
-    register_uri_vfs_with_defaults, resolve_and_validate_peer_url, s3_prefix_exists_and_prefetch,
+    register_uri_vfs_with_defaults, register_uri_vfs_with_guard, resolve_and_validate_peer_url, s3_prefix_exists_and_prefetch,
     set_commit_push_hook, set_draining, set_host_sqlite, try_flush_all_open_dbs, validate_http_origin_no_ssrf,
     validate_peer_url, verify_prefix_streaming_with_store,
 };

@@ -3282,12 +3282,12 @@ fn apply_litebucket_config(
     env: &Env,
 ) {
     // Resolve VFS defaults using `env: &Env` (includes `.env` before `dotenv::export`) merged under
-    // explicit `LiteBucketBuilder` overrides. Only the named `"litebucket"` VFS is registered:
-    // `laravel-rust` 0.6 and up open the VFS that an address names with `vfs`, so SQLite's own
-    // default stays in place for local files.
+    // explicit `LiteBucketBuilder` overrides. `laravel-rust` 0.6 and up open the VFS that an
+    // address names with `vfs`, so nothing is routed. SQLite's default only refuses an address for the
+    // bucket that doesn't name it, wherever that address was built.
     let resolved_defaults = builder.resolve_defaults_with_env(env);
     litebucket_vfs::set_global_ram_cache_mb(resolved_defaults.ram_cache_mb);
-    litebucket_vfs::register_uri_vfs_with_defaults(resolved_defaults);
+    litebucket_vfs::register_uri_vfs_with_guard(resolved_defaults);
 
     let mut config_error: Option<String> = None;
     let mut translated_any_connection = false;
