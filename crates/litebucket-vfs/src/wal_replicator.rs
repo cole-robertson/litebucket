@@ -43,7 +43,7 @@ use crate::ltx::{
 use crate::ops::discover_remote_head_with_store;
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, SnapshotChunk};
 use crate::vfs::{
-    DEFAULT_HOTLIST_MAX_PAGES, S3SqliteDb, S3VfsOptions, SnapshotManifest, VfsError,
+    DEFAULT_HOTLIST_MAX_PAGES, GrowingBucket, S3SqliteDb, S3VfsOptions, SnapshotManifest, VfsError,
     build_and_upload_boot_pack, encode_hot_page_ranges, hotlist_enabled_from_env,
     is_sqlite_btree_structural_page, open_existing_local_sqlite, open_local_sqlite,
     open_local_sqlite_ro, push_sqlite_file_with_store_opts, restore_sqlite_file,
@@ -784,6 +784,7 @@ pub struct WalReplicator {
     bg_compaction_count: Arc<AtomicU64>,
     bg_compacted_txid: Arc<AtomicU64>,
     bg_compact_last_err_secs: Arc<AtomicU64>,
+    growing: Arc<Mutex<GrowingBucket>>,
     last_reported_bg_compactions: u64,
     last_bg_compacted_txid: u64,
     /// Persistent read-only SQLite connection holding an open read-mark (`BEGIN DEFERRED; SELECT 1`)
@@ -872,6 +873,7 @@ impl WalReplicator {
             bg_compaction_count: Arc::new(AtomicU64::new(0)),
             bg_compacted_txid: Arc::new(AtomicU64::new(0)),
             bg_compact_last_err_secs: Arc::new(AtomicU64::new(0)),
+            growing: Arc::default(),
             last_reported_bg_compactions: 0,
             last_bg_compacted_txid: 0,
             read_mark_conn: None,
@@ -1431,6 +1433,7 @@ impl WalReplicator {
             let bg_count = Arc::clone(&self.bg_compaction_count);
             let bg_txid = Arc::clone(&self.bg_compacted_txid);
             let bg_err_secs = Arc::clone(&self.bg_compact_last_err_secs);
+            let growing = Arc::clone(&self.growing);
 
             let spawn_res = std::thread::Builder::new()
                 .name("litebucket-wal-compact".into())
@@ -1447,8 +1450,9 @@ impl WalReplicator {
                     opts.encryption_key = encryption_key;
                     opts.retain_txids = retain_txids;
                     opts.retain_duration_secs = retain_duration_secs;
-                    match S3SqliteDb::open_with_store(store, opts).and_then(|db| db.compact_and_gc())
-                    {
+                    let compaction = S3SqliteDb::open_with_store(store, opts).and_then(|db| db.compact_and_gc());
+                    growing.lock().after(&prefix, &compaction);
+                    match compaction {
                         Ok(report) => {
                             bg_err_secs.store(0, Ordering::Release);
                             bg_txid.fetch_max(report.manifest.snapshot_txid, Ordering::AcqRel);
@@ -1491,9 +1495,9 @@ impl WalReplicator {
         opts.encryption_key = self.encryption_key.clone();
         opts.retain_txids = self.config.retain_txids;
         opts.retain_duration_secs = self.config.retain_duration_secs;
-        match S3SqliteDb::open_with_store(Arc::clone(&self.store), opts)
-            .and_then(|db| db.compact_and_gc())
-        {
+        let compaction = S3SqliteDb::open_with_store(Arc::clone(&self.store), opts).and_then(|db| db.compact_and_gc());
+        self.growing.lock().after(&self.prefix, &compaction);
+        match compaction {
             Ok(_) => {
                 self.txids_since_compact = 0;
                 self.compaction_count += 1;

@@ -737,13 +737,18 @@ fn a_commit_that_cannot_be_deleted_keeps_its_chunks() {
     let mut opts = one_day("app");
     opts.compact_every_txids = 0;
     let mut w = Writer::open(&s, opts);
+    let mut said = Vec::new();
     for _ in 0..12 {
         w.commits(30, 20 * MINUTE);
         s.on_request(|op, key| if op == Op::Delete && key.contains("/ltx/") { Err(unavailable(key)) } else { Ok(()) });
-        w.db.compact_and_gc().unwrap();
+        let report = w.db.compact_and_gc().unwrap();
         *s.hook.lock() = None;
+        // It says which one, once there is something to delete.
+        said.push(report.cannot_delete);
         assert_restores(&s, "app", None, &w.wrote, points(&s, "app"));
     }
+    let first = format!("app/ltx/{:016x}.ltx can't be deleted (", 1);
+    assert!(said.last().unwrap().as_ref().is_some_and(|why| why.starts_with(&first)), "{said:?}");
     // Once they can be deleted, the chunks go too.
     let (before, _) = s.usage("app/", "snapshots/");
     for _ in 0..2 {

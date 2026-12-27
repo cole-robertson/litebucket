@@ -26,6 +26,14 @@ const NO_ANSWER: u8 = 2;
 const DOWN: u8 = 3;
 /// Commits wait on their way, until this changes.
 const UPLOADS_WAIT: u8 = 4;
+/// Commits can't be deleted, because of a legal hold for example.
+const COMMITS_STAY: u8 = 5;
+/// The lists of older snapshots can't be written.
+const NO_OLD_LISTS: u8 = 6;
+/// The same, for compactions that run in the background.
+const NO_OLD_LISTS_LATER: u8 = 7;
+/// What compactions have replaced can't be deleted. They run in the background.
+const SNAPSHOTS_STAY: u8 = 8;
 
 struct Folder {
     path: PathBuf,
@@ -60,8 +68,10 @@ impl Folder {
             std::thread::sleep(Duration::from_millis(2));
         }
         let state = self.state.load(SeqCst);
-        if state == DOWN || state == UPLOADS_FAIL && key.contains("/ltx/") {
-            return Err(no_answer(key));
+        let no_lists = state == NO_OLD_LISTS || state == NO_OLD_LISTS_LATER;
+        if state == DOWN || state == UPLOADS_FAIL && key.contains("/ltx/") || no_lists && key.contains("/base-") {
+            let page = if no_lists { "<p>a page from a proxy</p>\n".repeat(400) } else { "no answer".into() };
+            return Err(S3Error::Status { status: 503, key: key.into(), body: page });
         }
         if !allowed(std::fs::read(self.file(key)).ok().map(|there| etag(&there))) {
             return Err(S3Error::PreconditionFailed(key.into()));
@@ -97,6 +107,10 @@ impl BlockingObjectStore for Folder {
         self.put(key, &body, |there| there.as_deref() == Some(etag))
     }
     fn delete_object(&self, key: &str) -> Result<(), S3Error> {
+        let state = self.state.load(SeqCst);
+        if state == COMMITS_STAY && key.contains("/ltx/") || state == SNAPSHOTS_STAY && key.contains("/snapshots/") {
+            return Err(S3Error::Status { status: 403, key: key.into(), body: "legal hold".into() });
+        }
         let _ = std::fs::remove_file(self.file(key));
         Ok(())
     }
@@ -159,6 +173,11 @@ fn child() {
     match what.as_str() {
         "loses commits while it runs" => loses_commits_while_it_runs(&bucket),
         "a commit is still running" => ends_during_a_commit(&bucket),
+        "commits stay" => compacts(&bucket, COMMITS_STAY, 60),
+        "commits stay for a moment" => compacts(&bucket, COMMITS_STAY, 20),
+        "no old lists" => compacts(&bucket, NO_OLD_LISTS, 60),
+        "no old lists, in the background" => compacts(&bucket, NO_OLD_LISTS_LATER, 60),
+        "snapshots stay" => compacts(&bucket, SNAPSHOTS_STAY, 60),
         _ => ends_with_commits_that_wait(&bucket, &what),
     }
 }
@@ -210,6 +229,21 @@ fn loses_commits_while_it_runs(bucket: &Arc<Folder>) {
     tell("goes on");
     db.conn().execute_batch("INSERT INTO t VALUES(3)").unwrap();
     db.flush().unwrap();
+    tell("ends");
+    std::process::exit(ITS_OWN_CODE);
+}
+
+/// Compacts after each commit, for ten seconds. The first few work, and the next `trouble` don't.
+fn compacts(bucket: &Arc<Folder>, state: u8, trouble: usize) {
+    let mut opts = S3VfsOptions::new("app");
+    (opts.compact_every_txids, opts.retain_txids, opts.async_compact) = (1, 1, state >= NO_OLD_LISTS_LATER);
+    let db = S3SqliteDb::open_with_store(Arc::clone(bucket) as _, opts).unwrap();
+    db.conn().execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY)").unwrap();
+    for i in 0..70 {
+        bucket.state.store(if (5..5 + trouble).contains(&i) { state } else { WORKS }, SeqCst);
+        db.conn().execute_batch("INSERT INTO t VALUES(NULL)").unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+    }
     tell("ends");
     std::process::exit(ITS_OWN_CODE);
 }
@@ -426,4 +460,39 @@ fn a_process_that_loses_commits_goes_on() {
             assert_eq!(process.said(), lost);
         }
     }
+}
+
+/// Nobody should have to find out from the bill. It says so once, and not because of something that was over soon. If
+/// nobody reads stderr, the app goes on all the same.
+#[test]
+fn says_that_the_bucket_grows() {
+    let cases = [
+        ("commits stay", Pipe::IsRead, Some(["app/ltx/", "403", "legal hold"])),
+        ("no old lists", Pipe::IsRead, Some(["the last compactions failed", "snapshots/base-", "503"])),
+        ("no old lists, in the background", Pipe::IsRead, Some(["the last compactions failed", "snapshots/base-", "503"])),
+        ("snapshots stay", Pipe::IsRead, Some(["app/snapshots/", "403", "legal hold"])),
+        ("commits stay for a moment", Pipe::IsRead, None),
+        ("no old lists", Pipe::Full, None),
+        ("no old lists, in the background", Pipe::Full, None),
+    ];
+    std::thread::scope(|s| {
+        for (what, stderr, why) in cases {
+            s.spawn(move || {
+                let mut process = Process::start(what, stderr);
+                process.is_about_to_end();
+                assert!(process.ends() < Duration::from_secs(3), "{what}, {stderr:?}");
+                let said = process.said();
+                let lines: Vec<_> = said.lines().filter(|line| line.starts_with("[litebucket]")).collect();
+                match why {
+                    None => assert_eq!(lines, Vec::<&str>::new(), "{what}, {stderr:?}"),
+                    Some(why) => {
+                        assert_eq!(lines.len(), 1, "{what}: {said}");
+                        assert!(lines[0].starts_with("[litebucket] app: the bucket grows, because ") && lines[0].len() < 500, "{what}: {said}");
+                        why.iter().for_each(|part| assert!(lines[0].contains(part), "{what}: {part} is missing in {said}"));
+                    }
+                }
+                assert_eq!(process.rows("app").len(), 70, "{what}");
+            });
+        }
+    });
 }
