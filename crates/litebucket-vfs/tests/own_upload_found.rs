@@ -28,6 +28,8 @@ struct Node {
     lists: AtomicUsize,
     /// Happens right after the next list of the commits.
     after_list: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Happens after the next upload of a commit. Then its answer gets lost.
+    meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 fn down(key: &str) -> S3Error {
@@ -51,6 +53,13 @@ impl Node {
         }
         let etag = format!("\"{}\"", self.bucket.etags.fetch_add(1, SeqCst));
         objects.insert(key.into(), (body.into(), etag.clone()));
+        drop(objects);
+        if key.contains("/ltx/")
+            && let Some(meanwhile) = self.meanwhile.lock().unwrap().take()
+        {
+            meanwhile();
+            return Err(down(key));
+        }
         if key.contains("/ltx/") && self.lose_answer.swap(false, SeqCst) { Err(down(key)) } else { Ok(etag) }
     }
 }
@@ -181,7 +190,7 @@ fn after_the_outage(case: Case) -> (Arc<Bucket>, Arc<Node>, S3SqliteDb, Option<C
     });
     a.set_simulated_sigstop(true); // nothing renews the lease
     a.conn().busy_timeout(Duration::ZERO).unwrap();
-    a.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)").unwrap();
+    a.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); CREATE TABLE u (n INT)").unwrap();
     assert!(tries(a.conn(), None, "a0").is_some());
     a.flush().unwrap();
     assert!(tries(a.conn(), None, "a1").is_some());
@@ -323,4 +332,99 @@ fn a_that_is_alone_looks_for_others_once_after_an_outage_and_never_otherwise() {
         looks("its flush", 0, &flush);
         looks("the write after that", 0, &write);
     }
+}
+
+/// B commits, and with `cleanup`, it goes on until its first commit is deleted: the one that A needs next. Only that one
+/// changes `u`, so A has an old page of it if nobody notices.
+fn b_commits(bucket: &Arc<Bucket>, lease: bool, cleanup: bool) -> usize {
+    let newest = || bucket.objects.lock().unwrap().keys().rfind(|key| key.contains("/ltx/")).unwrap().clone();
+    let b = open(&Node::new(bucket), |o| {
+        o.write_lease = lease;
+        o.retain_txids = 0;
+    });
+    let from_a = newest();
+    let start = Instant::now();
+    while let Err(e) = b.conn().execute("INSERT INTO u VALUES (1)", []) {
+        assert!(start.elapsed() < Duration::from_secs(5), "{e}");
+    }
+    let first = newest();
+    assert!(first > from_a);
+    let mut commits = 0;
+    while cleanup && bucket.objects.lock().unwrap().contains_key(&first) {
+        assert!(commits < 50, "no cleanup deletes {first}");
+        b.compact_and_gc().unwrap();
+        assert!(tries(b.conn(), None, "b").is_some());
+        commits += 1;
+    }
+    b.release_write_lease();
+    commits
+}
+
+/// The answer to A's upload is late, and B has committed after it. If A catches up now, it has all of that, or it says
+/// that it hasn't. A second time it has it for certain, and what it writes then stays.
+fn catch_up_after_a_late_answer(how: &str, lease: bool, refresh: bool, cleanup: bool) {
+    let case = format!("{how}, lease {lease}, refresh {refresh}, cleanup {cleanup}");
+    let count = |db: &S3SqliteDb, v: &str| {
+        db.conn().query_row("SELECT count(*) FROM t WHERE v = ?1", [v], |r| r.get::<_, i64>(0)).unwrap()
+    };
+    let (bucket, mut a, theirs) = if how == "strict" {
+        let bucket = Arc::new(Bucket::default());
+        let node = Node::new(&bucket);
+        let a = open(&node, |o| {
+            o.write_lease = lease;
+            o.auto_refresh_on_lock = refresh;
+        });
+        a.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); CREATE TABLE u (n INT)").unwrap();
+        let theirs = Arc::new(AtomicUsize::new(0));
+        let (there, n) = (Arc::clone(&bucket), Arc::clone(&theirs));
+        // B has no lease: A still holds it.
+        *node.meanwhile.lock().unwrap() = Some(Box::new(move || n.store(b_commits(&there, false, cleanup), SeqCst)));
+        let _ = insert(a.conn(), None, "a1");
+        assert!(node.meanwhile.lock().unwrap().is_none(), "{case}: B has written");
+        let theirs = theirs.load(SeqCst);
+        (bucket, a, theirs)
+    } else {
+        let (bucket, _, a, _) = after_the_outage(Case { lease, refresh, reader: false, waiting: false });
+        let theirs = b_commits(&bucket, lease, cleanup);
+        if how.contains("claimed") {
+            let _ = insert(a.conn(), None, "x");
+        }
+        if how.contains("found") {
+            let _ = a.flush();
+        }
+        (bucket, a, theirs)
+    };
+    let theirs = theirs as i64;
+    let u = |db: &S3SqliteDb| db.conn().query_row("SELECT count(*) FROM u", [], |r| r.get::<_, i64>(0)).unwrap();
+    let x = i64::from(durable(&bucket).contains(&"x".into()));
+
+    let first = a.catch_up();
+    if first.is_ok() {
+        assert_eq!((count(&a, "a1"), u(&a), count(&a, "b")), (1, 1, theirs), "{case}: it says that it has caught up");
+    }
+    a.catch_up().unwrap_or_else(|e| panic!("{case}: never catches up: {first:?}, then {e}"));
+    assert_eq!((count(&a, "a1"), u(&a), count(&a, "b"), count(&a, "x")), (1, 1, theirs, x), "{case}: {first:?}");
+
+    assert!(tries(a.conn(), None, "a3").is_some(), "{case}: A never gets out");
+    let told = a.flush(); // may still be what B's commits have cost
+    assert!(tries(a.conn(), None, "a4").is_some(), "{case}: A never gets out");
+    a.flush().unwrap_or_else(|e| panic!("{case}: {told:?}, then {e}"));
+    let there = durable(&bucket);
+    assert_eq!(there[there.len() - 2..], ["a3", "a4"], "{case}");
+    assert_eq!(there.iter().filter(|v| *v == "b").count() as i64, theirs, "{case}");
+    assert_eq!(u(&open(&Node::new(&bucket), |_| ())), 1, "{case}");
+}
+
+#[test]
+fn catching_up_after_a_late_answer() {
+    let both = [false, true];
+    std::thread::scope(|s| {
+        for how in ["strict", "late", "claimed", "found", "claimed and found"] {
+            for (lease, refresh) in both.into_iter().flat_map(|lease| both.map(|refresh| (lease, refresh))) {
+                for cleanup in both {
+                    s.spawn(move || catch_up_after_a_late_answer(how, lease, refresh, cleanup));
+                }
+            }
+        }
+    });
 }
