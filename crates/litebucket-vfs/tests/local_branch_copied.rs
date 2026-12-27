@@ -229,3 +229,71 @@ fn a_link_to_the_folder_leads_to_the_same_branches() {
     }
     assert!(!dir.0.join("project/.litebucket/app.sqlite3/branches/feat.sqlite3").exists());
 }
+
+/// What v0.8.1 does: it writes to where the catalog says that the branch is.
+fn as_v081(dir: &Path, branch: &str, sql: &str) {
+    let catalog = Connection::open(dir.join(".litebucket/app.sqlite3/catalog.sqlite3")).unwrap();
+    let path: String = catalog.query_row("SELECT path FROM branches WHERE name = ?1", [branch], |r| r.get(0)).unwrap();
+    Connection::open(path).unwrap().execute_batch(sql).unwrap();
+}
+
+fn paths(dir: &Path) -> Vec<String> {
+    let c = Connection::open(dir.join(".litebucket/app.sqlite3/catalog.sqlite3")).unwrap();
+    let mut s = c.prepare("SELECT path FROM branches UNION ALL SELECT snapshot_path FROM revisions").unwrap();
+    s.query_map([], |r| r.get::<_, String>(0)).unwrap().map(Result::unwrap).collect()
+}
+
+/// After `init` in the copy, v0.8.1 stays in there, too. Nothing else changes a path: somebody who only looks into a backup
+/// may put it back to where it was.
+#[test]
+fn only_init_makes_a_copy_its_own() {
+    let dir = Tmp::new();
+    let (original, copied) = (dir.0.join("project"), dir.0.join("copy"));
+    drop(project(&original));
+    copy(&original, &copied);
+    let before = (paths(&copied), files(&original));
+    let r = LocalBranchRepo::open(copied.join("app.sqlite3")).unwrap();
+    assert_eq!(says(&r, "feat"), "feat ok");
+    r.list_branches().unwrap();
+    assert_eq!(paths(&copied), before.0);
+
+    LocalBranchRepo::init(copied.join("app.sqlite3")).unwrap();
+    let here = copied.display().to_string();
+    assert!(paths(&copied).iter().all(|path| path.starts_with(&here)), "{:?}", paths(&copied));
+    as_v081(&copied, "feat", "UPDATE t SET v = 'here' WHERE id = 1");
+    assert_eq!(says(&r, "feat"), "here ok");
+    assert!(r.merge("feat", "main", None, &LogicalMergeOptions::default()).unwrap().applied);
+    assert_eq!(says(&r, "main"), "here ok");
+    assert_eq!(files(&original), before.1);
+}
+
+/// The original itself, also when it is reached by a link: its catalog stays as it is, for whoever uses the other path.
+#[cfg(unix)]
+#[test]
+fn a_link_to_the_folder_changes_no_path() {
+    let dir = Tmp::new();
+    drop(project(&dir.0.join("project")));
+    std::os::unix::fs::symlink(dir.0.join("project"), dir.0.join("link")).unwrap();
+    let before = paths(&dir.0.join("project"));
+    LocalBranchRepo::open(dir.0.join("link/app.sqlite3")).unwrap();
+    LocalBranchRepo::init(dir.0.join("link/app.sqlite3")).unwrap();
+    assert_eq!(paths(&dir.0.join("project")), before);
+}
+
+/// Somebody has put a path into the catalog where a name belongs.
+#[test]
+fn a_manipulated_name_does_not_lead_out_of_the_folder() {
+    let dir = Tmp::new();
+    let r = project(&dir.0.join("project"));
+    let victim = dir.0.join("victim.sqlite3");
+    let catalog = Connection::open(r.catalog_dir().join("catalog.sqlite3")).unwrap();
+    for name in ["../../../../victim".to_string(), dir.0.join("victim").display().to_string()] {
+        std::fs::write(&victim, "somebody else's").unwrap();
+        catalog.execute("UPDATE branches SET name = ?1 WHERE name = 'old'", [&name]).unwrap();
+        catalog.execute("UPDATE revisions SET rev_id = ?1, label = 'fork:x' WHERE rowid = (SELECT max(rowid) FROM revisions)", [&name]).unwrap();
+        let _ = r.shred_branch(&name);
+        let _ = r.gc_branches(Some(i64::MAX / 2), false);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "somebody else's", "{name}");
+        catalog.execute("INSERT OR REPLACE INTO branches SELECT 'old', path, parent_branch, fork_rev_id, head_rev_id, strategy, bytes_copied, 1, 1, 1, 'active' FROM branches WHERE name = 'feat'", []).unwrap();
+    }
+}

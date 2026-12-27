@@ -556,3 +556,40 @@ fn cli_sql_rw_never_creates_a_branch_but_still_creates_a_new_database() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Up to v0.8.1, whoever worked with branches in a copied folder changed the original. Each command says so, until `init`.
+#[test]
+fn says_that_a_folder_is_a_copy() {
+    let dir = std::env::temp_dir().join(format!("litebucket-cli-copy-{}", uuid::Uuid::new_v4().simple()));
+    let (original, copy) = (dir.join("project"), dir.join("copy"));
+    std::fs::create_dir_all(&original).unwrap();
+    let db = |dir: &std::path::Path| dir.join("app.sqlite3").display().to_string();
+    Connection::open(db(&original)).unwrap().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'main')").unwrap();
+    let run = |args: &[&str]| {
+        let (ok, _, err) = run_cli(args);
+        assert!(ok, "{args:?}: {err}");
+        err.lines().filter(|line| line.starts_with("[litebucket]")).map(String::from).collect::<Vec<_>>()
+    };
+    run(&["init", &db(&original)]);
+    run(&["branch", &db(&original), "--to", "feat"]);
+    assert!(Command::new("cp").arg("-r").args([&original, &copy]).status().unwrap().success());
+
+    let feat = original.join(".litebucket/app.sqlite3/branches/feat.sqlite3").display().to_string();
+    for command in [&["branches", &db(&copy)][..], &["merge", &db(&copy), "--from", "feat"][..]] {
+        let said = run(command);
+        assert_eq!(said.len(), 1, "{command:?}: {said:?}");
+        for part in ["this folder is a copy", &feat, &format!("litebucket init {}", db(&copy))] {
+            assert!(said[0].contains(part), "{part} is missing: {said:?}");
+        }
+    }
+    let said = run(&["init", &db(&copy)]);
+    assert!(said.len() == 1 && said[0].contains("uses its own branches from now on") && said[0].contains(&feat), "{said:?}");
+    for quiet in [&["init", &db(&copy)][..], &["branches", &db(&copy)][..], &["branches", &db(&original)][..]] {
+        assert_eq!(run(quiet), Vec::<String>::new(), "{quiet:?}");
+    }
+    // Nor does it say so if the folder was only moved.
+    let moved = dir.join("moved");
+    std::fs::rename(&original, &moved).unwrap();
+    assert_eq!(run(&["branches", &db(&moved)]), Vec::<String>::new());
+    std::fs::remove_dir_all(&dir).unwrap();
+}

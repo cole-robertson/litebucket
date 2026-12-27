@@ -528,12 +528,54 @@ impl LocalBranchRepo {
         if name == "main" {
             return self.main_path.clone();
         }
-        self.branches_dir().join(format!("{name}.sqlite3"))
+        file_in(&self.branches_dir(), name)
     }
 
     /// Not the one in the catalog either, see [`Self::branch_file`].
     fn revision_file(&self, rev_id: &str) -> PathBuf {
-        self.revisions_dir().join(format!("{rev_id}.sqlite3"))
+        file_in(&self.revisions_dir(), rev_id)
+    }
+
+    /// Where a file is that belongs to one of our branches, says the catalog, if that is another one than ours. So this
+    /// folder is a copy, and up to v0.8.1, whoever worked with branches in here changed that file.
+    fn original(&self, cat: &Connection) -> Result<Option<PathBuf>, VfsError> {
+        let mut branches = cat.prepare("SELECT name, path FROM branches WHERE status = 'active' ORDER BY name = 'main', name")?;
+        let branches = branches.query_map([], |r| Ok((r.get::<_, String>(0)?, PathBuf::from(r.get::<_, String>(1)?))))?;
+        for branch in branches {
+            let (name, there) = branch?;
+            if is_another_file(&there, &self.branch_file(&name)) {
+                return Ok(Some(there));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The catalog of a copy names the files in here from now on, so older versions stay in here, too.
+    fn is_its_own(&self, cat: &mut Connection) -> Result<(), VfsError> {
+        let Some(original) = self.original(cat)? else { return Ok(()) };
+        let cat = cat.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        for (all, update, file) in [
+            ("SELECT name, path FROM branches", "UPDATE branches SET path = ?1 WHERE name = ?2", Self::branch_file as fn(&Self, &str) -> PathBuf),
+            ("SELECT rev_id, snapshot_path FROM revisions", "UPDATE revisions SET snapshot_path = ?1 WHERE rev_id = ?2", Self::revision_file),
+        ] {
+            let all = cat
+                .prepare(all)?
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, PathBuf::from(r.get::<_, String>(1)?))))?
+                .collect::<Result<Vec<_>, _>>()?;
+            for (id, there) in all {
+                let here = file(self, &id);
+                if is_another_file(&there, &here) {
+                    cat.execute(update, params![here.display().to_string(), id])?;
+                }
+            }
+        }
+        cat.commit()?;
+        say(&format!(
+            "this folder is a copy, and uses its own branches from now on. If you worked with branches in here with v0.8.1 or \
+             older, that work is in the original: {}",
+            original.display()
+        ));
+        Ok(())
     }
 
     fn open_catalog(&self) -> Result<Connection, VfsError> {
@@ -646,8 +688,9 @@ impl LocalBranchRepo {
         fs::create_dir_all(repo.branches_dir())
             .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
 
-        let cat = repo.open_catalog()?;
+        let mut cat = repo.open_catalog()?;
         repo.sweep_orphan_tmp_files();
+        repo.is_its_own(&mut cat)?;
 
         if let Some(existing_db_id) = cat
             .query_row(
@@ -760,6 +803,20 @@ impl LocalBranchRepo {
             ))));
         }
         repo.sweep_orphan_tmp_files();
+        // Only a look: it changes nothing, and doesn't wait for long.
+        let look = || -> Result<Option<PathBuf>, VfsError> {
+            let cat = Connection::open_with_flags(repo.catalog_db_path(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            cat.busy_timeout(Duration::from_millis(100))?;
+            repo.original(&cat)
+        };
+        if let Ok(Some(original)) = look() {
+            say(&format!(
+                "this folder is a copy. If you worked with branches in here with v0.8.1 or older, that work is in the original: \
+                 {}. Get what you need from there. Then `litebucket init {}` ends this message",
+                original.display(),
+                repo.main_path.display()
+            ));
+        }
         Ok(repo)
     }
 
@@ -4474,6 +4531,32 @@ fn check_same_branch(
             "local branch '{branch_name}' was deleted or replaced while it was being read"
         )))
     })
+}
+
+/// A name comes from the catalog. If somebody has manipulated that, it still doesn't lead out of the folder. No real name
+/// has a `%`.
+fn file_in(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{}.sqlite3", name.replace(['/', '\\'], "%")))
+}
+
+/// Both exist, and it isn't the same one reached in another way.
+fn is_another_file(there: &Path, here: &Path) -> bool {
+    there != here && matches!((fs::canonicalize(there), fs::canonicalize(here)), (Ok(there), Ok(here)) if there != here) && !same_inode(there, here)
+}
+
+#[cfg(unix)]
+fn same_inode(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    matches!((fs::metadata(a), fs::metadata(b)), (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
+}
+
+#[cfg(not(unix))]
+fn same_inode(_: &Path, _: &Path) -> bool {
+    false
+}
+
+fn say(line: &str) {
+    crate::vfs::say_on_stderr(line, Instant::now() + Duration::from_millis(100));
 }
 
 fn branch_exists(name: &str) -> VfsError {
