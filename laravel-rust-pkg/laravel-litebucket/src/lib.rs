@@ -5865,9 +5865,11 @@ mod tests {
             "commit_pages": 10,
             "chunks": []
         });
-        let ltx_keys: Vec<String> = (1..=100u64)
+        let mut ltx_keys: Vec<String> = (1..=100u64)
             .map(|t| format!("app/main/ltx/{t:016x}.ltx"))
             .collect();
+        // Another database, `app/main/ltx/b`, has come further. Its commits don't count here.
+        ltx_keys.push(format!("app/main/ltx/b/ltx/{:016x}.ltx", 5000));
         let store = CountingMockStore {
             manifest_body: serde_json::to_vec(&manifest).unwrap(),
             ltx_keys,

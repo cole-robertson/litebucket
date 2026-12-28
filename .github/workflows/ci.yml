@@ -53,6 +53,7 @@ jobs:
         # One test per line, sorted: two pull requests that each add a test then rarely conflict.
         run: >-
           cargo test -p litebucket-vfs
+          --test backups_of_v081
           --test branch_during_compaction
           --test branch_markers
           --test broken_backup
@@ -83,6 +84,8 @@ jobs:
           --test merge_history
           --test missing_branch_file
           --test multiprocess_os_chaos
+          --test names_with_double_slashes
+          --test only_its_own_files
           --test open_race
           --test other_page_sizes
           --test overtaken_compaction

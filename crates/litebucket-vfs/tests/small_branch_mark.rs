@@ -309,7 +309,9 @@ enum InBranches {
     DeadPin,
     /// The pin of a branch that isn't.
     Pin,
-    /// Somebody has a database there: its manifest looks like a pin that nobody can read.
+    /// A pin that nobody can read.
+    UnreadablePin,
+    /// Somebody has a database there. Its manifest is no pin.
     Database,
     /// A small one, without a manifest.
     SmallDatabase,
@@ -322,7 +324,7 @@ fn a_branch_that_fails_spares_the_databases_below_its_name() {
     use InBranches::*;
     // Copies: of a small database, and of a point in time. The last one copies nothing.
     for (compacted, at) in [(false, None), (false, Some(2)), (true, Some(2)), (true, None)] {
-        for in_branches in [Nothing, DeadPin, Pin, Database, SmallDatabase] {
+        for in_branches in [Nothing, DeadPin, Pin, UnreadablePin, Database, SmallDatabase] {
             let what = format!("compacted {compacted}, at {at:?}, {in_branches:?}");
             let b = small_db(None);
             if compacted {
@@ -341,6 +343,9 @@ fn a_branch_that_fails_spares_the_databases_below_its_name() {
                     let pin = br#"{"branch_prefix":"app/child","manifest_txid":1,"pinned_keys":[],"created_at_ms":0}"#;
                     b.put(PIN, Bytes::from_static(pin));
                 }
+                UnreadablePin => {
+                    b.put(PIN, Bytes::from_static(b"half a pin"));
+                }
             }
             if in_branches == Pin {
                 b.put("app/child/ltx/0000000000000001.ltx", Bytes::from_static(b"a commit"));
@@ -357,7 +362,7 @@ fn a_branch_that_fails_spares_the_databases_below_its_name() {
             assert!(now == had, "{what}: of {} other files these are left: {:?}", had.len(), now.keys());
             assert_the_databases_below_can_be_read(&b, &what);
             // A living branch may need the files, and so may a pin that nobody can read. Then nothing is deleted.
-            let stays = copies && matches!(in_branches, Pin | Database);
+            let stays = copies && matches!(in_branches, Pin | UnreadablePin);
             let left: Vec<_> = keys(&b, BR).into_iter().filter(|k| own(k)).collect();
             assert_eq!(left.is_empty(), !stays, "{what}: {left:?}");
         }
